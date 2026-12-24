@@ -347,14 +347,14 @@ pub(crate) fn cleartext_auth_allowed(peer: IpAddr, allow_cleartext: bool) -> boo
     loopback || allow_cleartext
 }
 
-/// Refuses an address with CR, LF, spaces or angle brackets: they could
-/// inject a new SMTP command.
+/// Refuses an address with control characters, spaces or angle brackets: they
+/// could inject a new SMTP command.
 fn check_address(command: &'static str, address: &str) -> Result<(), Error> {
     if address.is_empty() {
         return Err(Error::BadRequest("an address is empty"));
     }
     for c in address.chars() {
-        if matches!(c, '\r' | '\n' | ' ' | '<' | '>' | '\0') {
+        if c.is_ascii_control() || matches!(c, ' ' | '<' | '>') {
             return Err(Error::BadRequest(match command {
                 "MAIL FROM" => "the sender address contains a character that could inject a command",
                 _ => "a recipient address contains a character that could inject a command",

@@ -94,12 +94,22 @@ fn scheme() -> String {
     SHARED.with_borrow(|shared| shared.as_ref().map(|shared| shared.scheme.clone()).unwrap_or_default())
 }
 
+/// The origin of a URL: up to its first `/`, `?`, or `#`.
+pub(crate) fn origin_of(url: &str) -> &str {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    &url[..url[host..].find(['/', '?', '#']).map_or(url.len(), |at| host + at)]
+}
+
+/// Rejects control bytes (other than HTAB) and DEL so headers cannot be split or truncated.
+pub(crate) fn valid_content_type(ct: &str) -> bool {
+    !ct.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f)
+}
+
 /// The origin of the program's pages: their URL up to its path.
 fn origin() -> String {
     SHARED.with_borrow(|shared| {
         let Some(Shared { url, .. }) = shared else { return String::new() };
-        let host = url.find("://").map_or(0, |at| at + 3);
-        url[..url[host..].find('/').map_or(url.len(), |at| host + at)].to_owned()
+        origin_of(url).to_owned()
     })
 }
 
@@ -336,13 +346,19 @@ fn resource_requested(window: u64, _: usize, event: Id) {
         let url = com::text(|url| com::request_url(request.id(), url));
         let method = com::text(|method| com::request_method(request.id(), method));
         let body = com::object(|body| com::request_body(request.id(), body));
-        let body = body.map(|body| contents(&body)).unwrap_or_default();
-        let request = Request { method: &method, url: &url, body: &body };
+        let body = body.and_then(|body| contents(&body));
         let own = url.starts_with(&format!("{}/", origin()));
-        let answer = if own { program(|program| program.serve(window, &request)) } else { None };
+        let answer = if own {
+            body.as_deref().and_then(|body| {
+                let request = Request { method: &method, url: &url, body };
+                program(|program| program.serve(window, &request))
+            })
+        } else {
+            None
+        };
         // A page of another site, or the program is gone, or a request arrived while another is being answered, or the
-        // answer is longer than a stream can be.
-        let answer = answer.filter(|answer| u32::try_from(answer.body.len()).is_ok());
+        // answer is longer than a stream can be, or its Content-Type carries control bytes.
+        let answer = answer.filter(|answer| u32::try_from(answer.body.len()).is_ok() && valid_content_type(&answer.content_type));
         let none = || Response { status: 503, content_type: "text/plain".to_owned(), body: Vec::new() };
         let answer = answer.unwrap_or_else(none);
         let fields = wide(&format!("Content-Type: {}\r\nCache-Control: no-store", answer.content_type));
@@ -360,19 +376,24 @@ fn resource_requested(window: u64, _: usize, event: Id) {
     wake();
 }
 
-/// All that is left in a stream.
+/// All that is left in a stream, up to `MAX_REQUEST_BODY`.
 ///
 /// # Safety
 /// `stream` has the interface `ISequentialStream`.
-unsafe fn contents(stream: &Com) -> Vec<u8> {
+unsafe fn contents(stream: &Com) -> Option<Vec<u8>> {
+    const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
     let (mut all, mut part) = (Vec::new(), [0; 4096]);
     loop {
         let mut got = 0;
         // SAFETY: by the contract, and `part` has room for as much as is asked.
         let outcome = unsafe { com::read(stream.id(), part.as_mut_ptr(), part.len() as u32, &mut got) };
-        all.extend_from_slice(&part[..part.len().min(got as usize)]);
+        let chunk = &part[..part.len().min(got as usize)];
+        if all.len().checked_add(chunk.len()).is_none_or(|n| n > MAX_REQUEST_BODY) {
+            return None;
+        }
+        all.extend_from_slice(chunk);
         if outcome < 0 || got == 0 {
-            return all;
+            return Some(all);
         }
     }
 }

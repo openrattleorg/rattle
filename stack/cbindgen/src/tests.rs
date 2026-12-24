@@ -285,12 +285,14 @@ fn each_module_has_one_file() {
     for name in ["a", "c", "d"] {
         has(&text, &format!("void {name}(void);"));
     }
+    let bad_mod = format!("{}: a `]` closes nothing", std::path::Path::new("src").join("a.rs").display());
+    let missing_mod = format!("module a: no {}", std::path::Path::new("src").join("b.rs").display());
     for (files, reason) in [
         (vec![("src/lib.rs", "mod a;")], "module a: it has no file"),
         (vec![("src/lib.rs", "mod a;"), ("src/a.rs", ""), ("src/a/mod.rs", "")], "module a: both"),
-        (vec![("src/lib.rs", "mod a;"), ("src/a.rs", "fn f() { (] }")], "src/a.rs: a `]` closes nothing"),
+        (vec![("src/lib.rs", "mod a;"), ("src/a.rs", "fn f() { (] }")], bad_mod.as_str()),
         (vec![("src/lib.rs", "/* /* */")], "a comment has no end"),
-        (vec![("src/lib.rs", "#[path = \"b.rs\"] mod a;")], "module a: no src/b.rs"),
+        (vec![("src/lib.rs", "#[path = \"b.rs\"] mod a;")], missing_mod.as_str()),
     ] {
         let error = read(&files).err().unwrap_or_default();
         assert!(error.contains(reason), "{error}");

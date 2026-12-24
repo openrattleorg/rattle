@@ -193,7 +193,7 @@ fn a_plain_post_goes_back_and_a_form_from_elsewhere_never_runs() {
     let done = post(&own, b"name=x");
     assert_eq!((done.status, header(&done, "location")), (303, Some("/a/b?c=d")));
     // A page elsewhere, or no page, goes to `/`; the body may choose.
-    for referer in ["https://shop.test.evil/x", "http://shop.test:8080/x", "http://evil.test/x", "http://shop.test//evil.test/x", "/relative"] {
+    for referer in ["https://shop.test.evil/x", "http://shop.test:8080/x", "http://evil.test/x", "http://shop.test//evil.test/x", "http://shop.test/\\evil.test/x", "/relative"] {
         let done = post(&[host, ("content-type", FORM), ("referer", referer)], b"name=x");
         assert_eq!((done.status, header(&done, "location")), (303, Some("/")), "{referer}");
     }
@@ -209,7 +209,7 @@ fn a_plain_post_goes_back_and_a_form_from_elsewhere_never_runs() {
     let json = post(&[host, ("content-type", FORM), ("accept", "text/html, application/json;q=0.9")], b"name=");
     assert_eq!((json.status, header(&json, "content-type")), (200, Some("application/json")));
     assert_eq!(json.body, b"{\"err\":\"a name is needed\"}");
-    assert_eq!(ran(), before + 9);
+    assert_eq!(ran(), before + 10);
 }
 
 struct Plain;

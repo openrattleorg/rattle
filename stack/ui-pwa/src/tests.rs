@@ -133,7 +133,8 @@ fn a_listed_manifest_is_the_one_that_is_written() {
 }
 
 fn cache_name(worker: &str) -> &str {
-    let start = worker.find("const CACHE = \"").unwrap() + "const CACHE = \"".len();
+    let prefix = "const CACHE = PREFIX + \"";
+    let start = worker.find(prefix).unwrap() + prefix.len();
     let rest = &worker[start..];
     &rest[..rest.find('"').unwrap()]
 }
@@ -156,8 +157,9 @@ fn write_refuses_and_writes_nothing_when_a_listing_is_wrong() {
 #[test]
 fn the_worker_deletes_only_its_own_older_caches_and_keeps_other_origins_out() {
     let sw = worker("0123456789abcdef", &["index.html".into()], "index.html");
-    assert!(sw.contains(r#"const CACHE = "ui-pwa-0123456789abcdef";"#), "{sw}");
-    assert!(sw.contains(r#"key.startsWith("ui-pwa-") && key !== CACHE"#), "{sw}");
+    assert!(sw.contains(r#"const PREFIX = "ui-pwa-" + self.registration.scope + "-";"#), "{sw}");
+    assert!(sw.contains(r#"const CACHE = PREFIX + "0123456789abcdef";"#), "{sw}");
+    assert!(sw.contains(r#"key.startsWith(PREFIX) && key !== CACHE"#), "{sw}");
     assert!(sw.contains(r#"request.method !== "GET" || new URL(request.url).origin !== self.location.origin"#), "{sw}");
     assert!(sw.contains(r#"event.data === "ui-pwa:apply""#), "{sw}");
     assert!(sw.contains(r#"cache: "reload""#), "{sw}");

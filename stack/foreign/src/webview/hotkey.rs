@@ -86,9 +86,24 @@ const DONE: Status = 0;
 
 thread_local! {
     static CARBON: Option<Carbon> = load();
-    /// The shortcuts that are registered: the number of each, and what macOS knows it by.
-    static HOLDING: RefCell<Vec<(u64, Id)>> = const { RefCell::new(Vec::new()) };
+    /// The shortcuts that are registered: caller's u64 number, unique Carbon u32 id, and macOS handle.
+    static HOLDING: RefCell<Vec<(u64, u32, Id)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_ID: Cell<u32> = const { Cell::new(1) };
     static LISTENING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn next_carbon_id() -> Option<u32> {
+    HOLDING.with_borrow(|holding| {
+        let mut id = NEXT_ID.get();
+        for _ in 0..u32::MAX {
+            if id != 0 && holding.iter().all(|(_, used, _)| *used != id) {
+                NEXT_ID.set(id.wrapping_add(1).max(1));
+                return Some(id);
+            }
+            id = id.wrapping_add(1).max(1);
+        }
+        None
+    })
 }
 
 /// Called for every press of a registered shortcut.
@@ -99,8 +114,8 @@ unsafe extern "C" fn pressed(_: Id, event: Id, _: *mut c_void) -> Status {
     // SAFETY: Carbon passes the live event, and copies at most the size of `name` into it.
     let got =
         unsafe { (carbon.get)(event, DIRECT, NAME, null_mut(), size_of::<Name>(), null_mut(), &raw mut name) };
-    let find = |holding: &Vec<(u64, Id)>| holding.iter().find(|(number, _)| *number as u32 == name.id).copied();
-    let Some((number, _)) = HOLDING.with_borrow(find) else { return NOT_HANDLED };
+    let find = |holding: &Vec<(u64, u32, Id)>| holding.iter().find(|(_, id, _)| *id == name.id).copied();
+    let Some((number, _, _)) = HOLDING.with_borrow(find) else { return NOT_HANDLED };
     if got != DONE || name.signature != SIGNATURE {
         return NOT_HANDLED;
     }
@@ -117,6 +132,7 @@ pub(super) unsafe fn hold(new: &Hotkey) -> Result<(), Refusal> {
     const ALONE: u32 = 1;
     const EXISTS: Status = -9878;
     let carbon = CARBON.with(|carbon| *carbon).ok_or(Refusal::Failed)?;
+    let carbon_id = next_carbon_id().ok_or(Refusal::Failed)?;
     // SAFETY: by the contract. Carbon copies the one `Kind` and writes one pointer; `pressed` is a function and
     // so lives as long as the handler, which is never removed.
     unsafe {
@@ -133,10 +149,10 @@ pub(super) unsafe fn hold(new: &Hotkey) -> Result<(), Refusal> {
             }
             LISTENING.set(true);
         }
-        let name = Name { signature: SIGNATURE, id: new.number as u32 };
+        let name = Name { signature: SIGNATURE, id: carbon_id };
         let mut held_as = null_mut();
         match (carbon.register)(code, held, name, target, ALONE, &raw mut held_as) {
-            DONE => HOLDING.with_borrow_mut(|holding| holding.push((new.number, held_as))),
+            DONE => HOLDING.with_borrow_mut(|holding| holding.push((new.number, carbon_id, held_as))),
             EXISTS => return Err(Refusal::Taken),
             _ => return Err(Refusal::Failed),
         }
@@ -148,7 +164,7 @@ pub(super) unsafe fn hold(new: &Hotkey) -> Result<(), Refusal> {
 pub(super) fn let_go(which: impl Fn(u64) -> bool) {
     let Some(carbon) = CARBON.with(|carbon| *carbon) else { return };
     HOLDING.with_borrow_mut(|holding| {
-        for (_, held_as) in holding.extract_if(.., |(number, _)| which(*number)) {
+        for (_, _, held_as) in holding.extract_if(.., |(number, _, _)| which(*number)) {
             // SAFETY: `register` gave it to this thread, and it leaves the list, so it is given back once.
             unsafe { (carbon.unregister)(held_as) };
         }
@@ -163,10 +179,11 @@ pub(super) fn let_go(which: impl Fn(u64) -> bool) {
 pub(super) unsafe fn press(number: u64) {
     const STANDARD: i16 = 1;
     let Some(carbon) = CARBON.with(|carbon| *carbon) else { return };
-    if !HOLDING.with_borrow(|holding| holding.iter().any(|(held, _)| *held == number)) {
+    let find = |holding: &Vec<(u64, u32, Id)>| holding.iter().find(|(held, _, _)| *held == number).map(|(_, id, _)| *id);
+    let Some(carbon_id) = HOLDING.with_borrow(find) else {
         return;
-    }
-    let name = Name { signature: SIGNATURE, id: number as u32 };
+    };
+    let name = Name { signature: SIGNATURE, id: carbon_id };
     // SAFETY: by the contract. The event is this function's until `release`, the queue takes a count of its own,
     // and the parameter is copied.
     unsafe {

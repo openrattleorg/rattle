@@ -44,14 +44,14 @@ fn read(event: &Value) -> Result<(Request, Vec<u8>), BadEvent> {
         .and_then(Value::as_str)
         .ok_or(BadEvent::Missing("requestContext.http.method"))?;
     let path = event.get("rawPath").and_then(Value::as_str).ok_or(BadEvent::Missing("rawPath"))?;
-    if !path.starts_with('/') || !path.bytes().all(is_target) {
+    if !path.starts_with('/') || !path.bytes().all(|b| is_target(b) && b != b'?' && b != b'#') {
         return Err(BadEvent::Unsafe("rawPath"));
     }
     let query = match event.get("rawQueryString") {
         None => "",
         Some(q) => q.as_str().ok_or(BadEvent::Missing("rawQueryString"))?,
     };
-    if !query.bytes().all(is_target) {
+    if !query.bytes().all(|b| is_target(b) && b != b'#') {
         return Err(BadEvent::Unsafe("rawQueryString"));
     }
     let mut request = Request::new(method, &format!("{path}{}{query}", if query.is_empty() { "" } else { "?" }))?;

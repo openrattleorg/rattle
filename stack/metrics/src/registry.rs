@@ -205,16 +205,16 @@ impl Family {
         if values.len() != self.labels.len() {
             return Err(Error::LabelCount { want: self.labels.len(), got: values.len() });
         }
-        let key: Vec<String> = values.iter().map(|v| v.to_string()).collect();
-        if let Some(cell) = self.series.read().unwrap_or_else(|p| p.into_inner()).get(&key) {
-            return Ok(cell.clone());
-        }
         let refuse = |error| {
             self.refused.inc();
             Err(error)
         };
         if values.iter().any(|v| v.len() > MAX_LABEL_VALUE) {
             return refuse(Error::ValueTooLong(self.name.clone()));
+        }
+        let key: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+        if let Some(cell) = self.series.read().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return Ok(cell.clone());
         }
         let mut series = self.series.write().unwrap_or_else(|p| p.into_inner());
         if let Some(cell) = series.get(&key) {

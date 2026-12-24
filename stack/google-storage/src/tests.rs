@@ -227,7 +227,7 @@ fn a_token_goes_to_this_machine_or_over_tls() {
     for good in ["https://storage.googleapis.com", "https://10.0.0.1/", "http://127.0.0.1:9000", "http://[::1]:9000", "http://localhost:9000/"] {
         assert_eq!(at(good, "my-bucket"), Ok(()), "{good}");
     }
-    for bad in ["http://storage.googleapis.com", "http://10.0.0.1", "http://localhost.example", "https://example.org/x", "ftp://localhost", ""] {
+    for bad in ["http://storage.googleapis.com", "http://10.0.0.1", "http://localhost.example", "https://example.org/x", "https://storage.googleapis.com#x", "ftp://localhost", ""] {
         assert!(matches!(at(bad, "my-bucket"), Err(Error::BadName(_))), "{bad}");
     }
     for bad in ["", "ab", "a/b", "My-Bucket", "..", "bucket-", ".bucket", "a?b", &"x".repeat(223)] {

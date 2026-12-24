@@ -210,3 +210,9 @@ fn base64_is_written_and_read_strictly() {
         assert_eq!(base64::decode(text), None, "{text:?}");
     }
 }
+
+#[test]
+fn fragment_in_address_is_refused() {
+    let err = Api::at("https://dynamodb.us-east-1.amazonaws.com#x", "dynamodb", KIND, "us-east-1", keys(None), Arc::new(Roots::new())).unwrap_err();
+    assert!(matches!(err, Error::BadAddress(_)), "{err:?}");
+}

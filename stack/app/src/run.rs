@@ -96,7 +96,10 @@ pub const MAX_PAGE: usize = 4 << 20;
 /// that lets a browser keep it, since it must ask again after each change.
 /// Any other answer is `response` as it was.
 pub fn with_reload(response: Response) -> Response {
-    let html = response.headers().iter().any(|(n, v)| n.eq_ignore_ascii_case("content-type") && v.starts_with("text/html"));
+    let html = response.headers().iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("content-type")
+            && v.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("text/html"))
+    });
     if response.status != 200 || !html || !response.is_streamed() {
         return response;
     }
@@ -301,7 +304,17 @@ pub fn package(ask: &Package) -> Result<Packaged, String> {
     let put = |path: PathBuf, bytes: &[u8]| fs::write(&path, bytes).map_err(|e| shown(&path, e));
     put(contents.join("Info.plist"), package::info_plist(&config, program).as_bytes())?;
     if let Some(folder) = &config.resources {
-        let folder = beside_config.join(folder);
+        let rel = Path::new(folder);
+        if folder.chars().any(char::is_control)
+            || rel.is_absolute()
+            || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            return Err(format!("resources: {folder:?} must stay inside the config folder"));
+        }
+        let folder = beside_config.join(rel);
+        if fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{}: a symbolic link is not followed", folder.display()));
+        }
         let whole = |path: &Path| fs::canonicalize(path).map_err(|e| shown(path, e));
         if whole(&work.0)?.starts_with(whole(&folder)?) {
             return Err(format!("{} would be copied into itself: write outside it", folder.display()));
@@ -309,7 +322,17 @@ pub fn package(ask: &Package) -> Result<Packaged, String> {
         copy_folder(&folder, &resources)?;
     }
     if let Some(icon) = &config.icon {
-        let path = beside_config.join(icon);
+        let rel = Path::new(icon);
+        if icon.chars().any(char::is_control)
+            || rel.is_absolute()
+            || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            return Err(format!("icon: {icon:?} must stay inside the config folder"));
+        }
+        let path = beside_config.join(rel);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{}: a symbolic link is not followed", path.display()));
+        }
         let png = fs::read(&path).map_err(|e| shown(&path, e))?;
         put(resources.join(package::ICON), &package::icns(&png).map_err(|e| format!("{}: {e}", path.display()))?)?;
     }
@@ -389,20 +412,44 @@ fn installer(
     let beside_config = config.parent().unwrap_or(Path::new(""));
     let name = program.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{}: its name is not plain text", program.display()))?;
     let bytes = read(program)?;
-    let icon = settings.icon.as_ref().map(|icon| read(&beside_config.join(icon))).transpose()?;
+    let icon = match &settings.icon {
+        None => None,
+        Some(icon) => {
+            let rel = Path::new(icon);
+            if icon.chars().any(char::is_control)
+                || rel.is_absolute()
+                || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+            {
+                return Err(format!("icon: {icon:?} must stay inside the config folder"));
+            }
+            let path = beside_config.join(rel);
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("{}: a symbolic link is not followed", path.display()));
+            }
+            Some(read(&path)?)
+        }
+    };
+    fs::create_dir_all(out).map_err(|e| shown(out, e))?;
     let mut resources = Vec::new();
     if let Some(folder) = &settings.resources {
-        collect(&beside_config.join(folder), "", &mut resources)?;
-    }
-    let (made, contents) = build(&settings, name, &bytes, icon.as_deref(), &resources)?;
-    fs::create_dir_all(out).map_err(|e| shown(out, e))?;
-    if let Some(folder) = &settings.resources {
+        let rel = Path::new(folder);
+        if folder.chars().any(char::is_control)
+            || rel.is_absolute()
+            || rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            return Err(format!("resources: {folder:?} must stay inside the config folder"));
+        }
+        let folder = beside_config.join(rel);
+        if fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{}: a symbolic link is not followed", folder.display()));
+        }
         let whole = |path: &Path| fs::canonicalize(path).map_err(|e| shown(path, e));
-        let folder = beside_config.join(folder);
         if whole(out)?.starts_with(whole(&folder)?) {
             return Err(format!("{} would be packed into the next package: write outside it", folder.display()));
         }
+        collect(&folder, "", &mut resources)?;
     }
+    let (made, contents) = build(&settings, name, &bytes, icon.as_deref(), &resources)?;
     let (place, partial) = (out.join(&made), out.join(format!("{made}.partial")));
     let written = fs::write(&partial, &contents).and_then(|()| fs::rename(&partial, &place));
     if let Err(e) = written {

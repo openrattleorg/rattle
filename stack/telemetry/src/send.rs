@@ -39,7 +39,7 @@ pub(crate) enum Sent {
 
 impl Worker {
     pub(crate) fn run(self) {
-        let mut tick = Instant::now() + self.settings.interval;
+        let mut tick = Instant::now().checked_add(self.settings.interval).unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
         loop {
             let closing = self.queue.wait_for_batch(tick);
             loop {
@@ -53,7 +53,7 @@ impl Worker {
             }
             if closing || Instant::now() >= tick {
                 self.send_metrics();
-                tick = Instant::now() + self.settings.interval;
+                tick = Instant::now().checked_add(self.settings.interval).unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
             }
             if closing {
                 break;

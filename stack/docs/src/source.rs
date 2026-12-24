@@ -84,9 +84,12 @@ fn blank(line: &[char], mut open: Open) -> (Vec<char>, Open) {
                 }
             }
             Open::Raw(hashes) => {
-                if c == '"' && line[i + 1..].iter().take(hashes).filter(|&&h| h == '#').count() == hashes {
-                    open = Open::Code;
-                    i += 1 + hashes;
+                if c == '"' {
+                    let matched = line[i + 1..].iter().take(hashes).take_while(|&&h| h == '#').count();
+                    if matched == hashes {
+                        open = Open::Code;
+                    }
+                    i += 1 + matched;
                 } else {
                     i += 1;
                 }

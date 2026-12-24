@@ -253,27 +253,27 @@ impl Message {
     }
 }
 
-/// Refuses CR, LF and NUL in a header value: they could inject a new
-/// header.
+/// Refuses ASCII control bytes other than HTAB in a header value: CR, LF,
+/// NUL and other controls could inject or corrupt headers.
 fn check_header_value(name: &'static str, value: &str) -> Result<(), Error> {
     if value.is_empty() {
         return Err(Error::Empty(name));
     }
     for c in value.chars() {
-        if matches!(c, '\r' | '\n' | '\0') {
+        if c.is_ascii_control() && c != '\t' {
             return Err(Error::HeaderInjection(name));
         }
     }
     Ok(())
 }
 
-/// Refuses CR, LF and NUL in an attachment field: they are written into
-/// MIME headers and could inject a new header. The content type is also
-/// refused `"` and `\`, because it is written as an unquoted token; a
-/// filename may contain them (they are escaped when written).
+/// Refuses ASCII control bytes other than HTAB in an attachment field: they
+/// are written into MIME headers and could inject or corrupt a header. The
+/// content type is also refused `"` and `\`, because it is written as an
+/// unquoted token; a filename may contain them (they are escaped when written).
 fn check_attachment_field(name: &'static str, value: &str, unquoted: bool) -> Result<(), Error> {
     for c in value.chars() {
-        if matches!(c, '\r' | '\n' | '\0') || (unquoted && matches!(c, '"' | '\\')) {
+        if (c.is_ascii_control() && c != '\t') || (unquoted && matches!(c, '"' | '\\')) {
             return Err(Error::HeaderInjection(name));
         }
     }
@@ -448,7 +448,7 @@ fn default_message_id(from: &str) -> String {
     // Extract the addr-spec from `From`: everything inside <...>, or the
     // whole value if there are no angle brackets. The closing `>` is
     // searched after the `<`, so a reversed pair cannot panic the slice.
-    let addr = match from.find('<') {
+    let addr = match angle_addr_start(from) {
         Some(start) => match from[start + 1..].find('>') {
             Some(end) => &from[start + 1..start + 1 + end],
             None => &from[start + 1..],

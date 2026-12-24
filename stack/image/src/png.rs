@@ -271,11 +271,30 @@ pub fn decode(bytes: &[u8]) -> Result<Image, Error> {
             }
             b"iCCP" => {
                 before_idat("an iCCP chunk after IDAT")?;
+                if colour.icc.is_some() || colour.srgb {
+                    return Err(Error::Invalid("duplicate iCCP chunk or iCCP with sRGB"));
+                }
                 colour.icc = Some(profile(data)?);
             }
-            b"sRGB" => colour.srgb = true,
-            b"gAMA" if data.len() == 4 => colour.gamma = Some(be32(data)),
+            b"sRGB" => {
+                before_idat("an sRGB chunk after IDAT")?;
+                if colour.srgb || colour.icc.is_some() {
+                    return Err(Error::Invalid("duplicate sRGB chunk or sRGB with iCCP"));
+                }
+                colour.srgb = true;
+            }
+            b"gAMA" if data.len() == 4 => {
+                before_idat("a gAMA chunk after IDAT")?;
+                if colour.gamma.is_some() {
+                    return Err(Error::Invalid("duplicate gAMA chunk"));
+                }
+                colour.gamma = Some(be32(data));
+            }
             b"cHRM" if data.len() == 32 => {
+                before_idat("a cHRM chunk after IDAT")?;
+                if colour.chroma.is_some() {
+                    return Err(Error::Invalid("duplicate cHRM chunk"));
+                }
                 let mut c = [0u32; 8];
                 for (i, v) in c.iter_mut().enumerate() {
                     *v = be32(&data[i * 4..]);
@@ -283,6 +302,7 @@ pub fn decode(bytes: &[u8]) -> Result<Image, Error> {
                 colour.chroma = Some(c);
             }
             b"cICP" => {
+                before_idat("a cICP chunk after IDAT")?;
                 // sRGB: BT.709 primaries, the sRGB transfer, RGB, full range.
                 if *data != [1, 13, 0, 1] {
                     return Err(Error::Unsupported("a cICP colour space other than sRGB"));

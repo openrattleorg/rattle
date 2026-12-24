@@ -55,8 +55,8 @@ impl Bucket {
         if !safe(&url) {
             return Err(Error::BadName("a token goes out over https only"));
         }
-        if url.target != "/" {
-            return Err(Error::BadName("the address has a path"));
+        if url.target != "/" || address.contains('#') {
+            return Err(Error::BadName("the address has a path or fragment"));
         }
         let known = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b);
         let ends = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);

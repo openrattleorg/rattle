@@ -299,11 +299,11 @@ fn each_kind_of_metric_has_its_form() {
     registry.gauge_vec("empty", "No series.", &["l"]).unwrap();
     let histogram = registry.histogram("h", "Histogram.", &[1.0, 2.5]).unwrap();
     [0.5, 1.0, 2.0, 9.0].iter().for_each(|x| histogram.observe(*x));
-    let (started, now) = (UNIX_EPOCH + Duration::from_secs(1), UNIX_EPOCH + Duration::new(2, 5));
+    let (started, now) = (UNIX_EPOCH + Duration::from_secs(1), UNIX_EPOCH + Duration::new(2, 500));
     let families: Vec<_> = registry.snapshot().into_iter().filter(|family| family.name.len() < 6).collect();
     let (points, message) = otlp::metrics("shop", &families, started, now);
     assert_eq!(points, 6);
-    let times = r#""startTimeUnixNano":"1000000000","timeUnixNano":"2000000005""#;
+    let times = r#""startTimeUnixNano":"1000000000","timeUnixNano":"2000000500""#;
     let label = |v: &str| format!(r#""attributes":[{{"key":"l","value":{{"stringValue":"{v}"}}}}]"#);
     let gauges = [("a", "1.5"), ("b", r#""NaN""#), ("c", r#""Infinity""#), ("d", r#""-Infinity""#)];
     let gauges = gauges.map(|(l, x)| format!(r#"{{{},{times},"asDouble":{x}}}"#, label(l))).join(",");

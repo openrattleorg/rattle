@@ -317,17 +317,16 @@ fn bulk_string(bytes: &[u8], limits: &Limits) -> Result<Parsed, Error> {
         return Err(Error::TooLarge("a bulk string from the server"));
     }
     let data_start = 1 + header_used;
-    // A `max_bulk` near `usize::MAX` on a 32-bit target must not overflow.
-    if len > usize::MAX - data_start - 2 {
-        return Err(Error::TooLarge("a bulk string from the server"));
-    }
-    if bytes.len() < data_start + len + 2 {
+    // A `max_bulk` or `max_line` near `usize::MAX` must not overflow or underflow.
+    let end = data_start.checked_add(len).and_then(|v| v.checked_add(2))
+        .ok_or(Error::TooLarge("a bulk string from the server"))?;
+    if bytes.len() < end {
         return Ok(Parsed::NeedMore);
     }
-    if &bytes[data_start + len..data_start + len + 2] != b"\r\n" {
+    if &bytes[data_start + len..end] != b"\r\n" {
         return Err(Error::Protocol("a bulk string is not followed by \\r\\n"));
     }
-    Ok(Parsed::Done(Value::BulkString(Some(bytes[data_start..data_start + len].to_vec())), data_start + len + 2))
+    Ok(Parsed::Done(Value::BulkString(Some(bytes[data_start..data_start + len].to_vec())), end))
 }
 
 /// Reads the count of an aggregate header and checks it against the element

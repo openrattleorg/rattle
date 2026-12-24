@@ -154,16 +154,18 @@ impl Rule {
 
     fn at(&self, t: i64) -> Local {
         let Some((daylight, start, end)) = &self.daylight else { return self.standard.clone() };
-        let standard = i64::from(self.standard.offset.0);
-        let year = Date::from_days((t + standard).div_euclid(86_400)).year();
+        let standard = i128::from(self.standard.offset.0);
+        let t128 = i128::from(t);
+        let day_num = (t128 + standard).div_euclid(86_400);
+        let year = Date::from_days(day_num.clamp(i128::from(i64::MIN) + 719_468, i128::from(i64::MAX) - 719_468) as i64).year();
         // Each change is at a local time: the start in standard time, the end in daylight time.
-        let instant = |change: &Change, offset: i64| {
+        let instant = |change: &Change, offset: i128| {
             let day = Date::nth_weekday(year, change.month, change.week, change.weekday).expect("a checked rule");
-            day.days() * 86_400 + i64::from(change.at) - offset
+            i128::from(day.days()) * 86_400 + i128::from(change.at) - offset
         };
         let starts = instant(start, standard);
-        let ends = instant(end, i64::from(daylight.offset.0));
-        let in_daylight = if starts < ends { starts <= t && t < ends } else { !(ends <= t && t < starts) };
+        let ends = instant(end, i128::from(daylight.offset.0));
+        let in_daylight = if starts < ends { starts <= t128 && t128 < ends } else { !(ends <= t128 && t128 < starts) };
         if in_daylight { daylight.clone() } else { self.standard.clone() }
     }
 }
@@ -290,8 +292,19 @@ fn header(input: &mut Input) -> Result<(u8, Counts), ZoneError> {
 
 fn block_len(counts: Counts, width: usize) -> Result<usize, ZoneError> {
     let [isutc, isstd, leap, time, types, chars] = counts;
-    let parts = [time * width, time, types * 6, chars, leap * (width + 4), isstd, isutc];
-    parts.iter().try_fold(0usize, |sum, part| sum.checked_add(*part)).ok_or(ZoneError::Truncated)
+    let parts = [
+        time.checked_mul(width),
+        Some(time),
+        types.checked_mul(6),
+        Some(chars),
+        leap.checked_mul(width.checked_add(4).ok_or(ZoneError::Truncated)?),
+        Some(isstd),
+        Some(isutc),
+    ];
+    parts
+        .into_iter()
+        .try_fold(0usize, |sum, part| sum.checked_add(part?))
+        .ok_or(ZoneError::Truncated)
 }
 
 fn block(input: &mut Input, counts: Counts, width: usize) -> Result<Zone, ZoneError> {
@@ -303,7 +316,10 @@ fn block(input: &mut Input, counts: Counts, width: usize) -> Result<Zone, ZoneEr
     if !fits {
         return Err(ZoneError::Malformed);
     }
-    let mut times = Vec::with_capacity(time.min(input.0.len()));
+    if block_len(counts, width)? > input.0.len() {
+        return Err(ZoneError::Truncated);
+    }
+    let mut times = Vec::with_capacity(time.min(input.0.len() / width));
     for _ in 0..time {
         times.push(input.time(width)?);
     }

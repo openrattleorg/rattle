@@ -305,6 +305,12 @@ impl Request {
     }
 
     fn asked(&self, router: &Router<Handler>) -> Result<Response, BadEvent> {
+        if !self.path.starts_with('/') || !self.path.bytes().all(|b| is_target(b) && b != b'?' && b != b'#') {
+            return Err(BadEvent::Unsafe("uri"));
+        }
+        if !self.query.bytes().all(|b| is_target(b) && b != b'#') {
+            return Err(BadEvent::Unsafe("querystring"));
+        }
         let mark = if self.query.is_empty() { "" } else { "?" };
         let mut request = crate::request::Request::new(&self.method, &format!("{}{mark}{}", self.path, self.query))?;
         for (name, value) in self.headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("cookie")) {

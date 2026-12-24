@@ -93,7 +93,7 @@ impl Cron {
 
     /// Whether a wall-clock date and time match.
     pub fn matches(&self, date: Date, hour: u32, minute: u32) -> bool {
-        self.matches_day(date) && self.hours & 1 << hour != 0 && self.minutes & 1 << minute != 0
+        hour < 24 && minute < 60 && self.matches_day(date) && self.hours & 1 << hour != 0 && self.minutes & 1 << minute != 0
     }
 
     /// The first matching wall-clock minute in `zone` strictly after

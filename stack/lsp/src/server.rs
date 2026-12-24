@@ -288,15 +288,15 @@ impl Server {
         let path = ended.shadow.original(&self.workspace.root, Path::new(&place.path));
         let uri = self.uri(&path)?;
         let line = place.line - 1;
-        let source = self.workspace.source(&path);
+        let source = self.asked(&path);
         let shown = source.as_ref().map_or("", |s| s.lines.line(&s.text, line));
         // The report counts characters, and the protocol UTF-16 units.
         let column = |chars: usize| {
             let known: String = shown.chars().take(chars).collect();
-            units(&known) + chars.saturating_sub(known.chars().count())
+            units(&known).saturating_add(chars.saturating_sub(known.chars().count()))
         };
         let start = place.column - 1;
-        Some((uri, range([line, column(start)], [line, column(start + place.width)])))
+        Some((uri, range([line, column(start)], [line, column(start.saturating_add(place.width))])))
     }
 
     /// A file's URI, as the editor writes it if the file is open.

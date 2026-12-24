@@ -77,19 +77,30 @@ pub fn serve(path: &Path, router: Router<Handler>, limit: Option<usize>) -> io::
 struct Socket {
     listener: UnixListener,
     made: PathBuf,
+    name: PathBuf,
     link: PathBuf,
 }
 
 impl Socket {
     /// The platform connects as soon as the file is there, and as another
-    /// user. So the socket is made beside it, gets its permissions, and only
-    /// then its name.
+    /// user. So the socket is made beside it with a unique name, gets its
+    /// permissions, and only then is linked to `path`.
     fn new(path: &Path) -> io::Result<Socket> {
-        let made = path.with_file_name(".fn");
-        let listener = UnixListener::bind(&made)?;
-        let socket = Socket { listener, made, link: path.to_owned() };
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let (listener, made, name) = loop {
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = PathBuf::from(format!(".fn.{pid}.{seq}"));
+            let made = path.with_file_name(&name);
+            match UnixListener::bind(&made) {
+                Ok(listener) => break (listener, made, name),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let socket = Socket { listener, made, name, link: path.to_owned() };
         fs::set_permissions(&socket.made, fs::Permissions::from_mode(0o666))?;
-        symlink(".fn", path)?;
+        symlink(&socket.name, path)?;
         Ok(socket)
     }
 }
@@ -97,7 +108,7 @@ impl Socket {
 impl Drop for Socket {
     fn drop(&mut self) {
         // Only a link of ours: what was there before stays.
-        if fs::read_link(&self.link).is_ok_and(|to| to == Path::new(".fn")) {
+        if fs::read_link(&self.link).is_ok_and(|to| to == self.name) {
             let _ = fs::remove_file(&self.link);
         }
         let _ = fs::remove_file(&self.made);

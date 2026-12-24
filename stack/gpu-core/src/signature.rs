@@ -96,9 +96,15 @@ pub fn check(declared: &[Param], arguments: &[Arg]) -> Result<(), ArgError> {
 pub fn kernel_parameters(ptx: &str, kernel: &str) -> Option<Vec<Param>> {
     let text = without_comments(ptx);
     let mut rest = text.as_str();
-    loop {
-        let at = rest.find(".entry")?;
-        rest = rest[at + ".entry".len()..].trim_start();
+    while let Some(at) = rest.find(".entry") {
+        let before_ok = at == 0 || rest.as_bytes()[at - 1].is_ascii_whitespace();
+        let after_kw = &rest[at + ".entry".len()..];
+        let after_ok = after_kw.as_bytes().first().is_some_and(u8::is_ascii_whitespace);
+        rest = after_kw;
+        if !before_ok || !after_ok {
+            continue;
+        }
+        rest = rest.trim_start();
         let name_end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))?;
         if &rest[..name_end] != kernel {
             continue;
@@ -113,6 +119,7 @@ pub fn kernel_parameters(ptx: &str, kernel: &str) -> Option<Vec<Param>> {
         }
         return list.split(',').map(parameter).collect();
     }
+    None
 }
 
 /// One `.param .TYPE NAME`.
@@ -135,23 +142,45 @@ fn parameter(declaration: &str) -> Option<Param> {
     })
 }
 
-/// PTX has the comments of C.
+/// Strip PTX C-style comments and double-quoted string literals.
 fn without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('/') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some(comment) = rest.strip_prefix("//") {
-            rest = comment.find('\n').map_or("", |end| &comment[end..]);
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            rest = comment.find("*/").map_or("", |end| &comment[end + 2..]);
+    let mut chars = text.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
+        if c == '/' {
+            match chars.peek().map(|&(_, n)| n) {
+                Some('/') => {
+                    for (_, n) in chars.by_ref() {
+                        if n == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    while let Some((_, n)) = chars.next() {
+                        if n == '*' && chars.peek().map(|&(_, m)| m) == Some('/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    out.push(' ');
+                }
+                _ => out.push('/'),
+            }
+        } else if c == '"' {
             out.push(' ');
+            while let Some((_, n)) = chars.next() {
+                if n == '\\' {
+                    chars.next();
+                } else if n == '"' {
+                    break;
+                }
+            }
         } else {
-            out.push('/');
-            rest = &rest[1..];
+            out.push(c);
         }
     }
-    out.push_str(rest);
     out
 }

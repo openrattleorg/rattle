@@ -180,6 +180,8 @@ pub struct SignedIn {
 
 struct Keys {
     set: Arc<KeySet>,
+    /// When the provider last answered with these keys.
+    fetched: u64,
     /// When the provider was last asked for them.
     asked: u64,
 }
@@ -227,7 +229,7 @@ impl SignIn {
         let options = Options { timeout: TIMEOUT, max_body: discovery::MAX_DOCUMENT, tls: Some(roots), ..Options::default() };
         let document = discovery::read(&get(&url, &options)?, &names.in_document(&app)).map_err(Error::Discovery)?;
         let set = Arc::new(fetch_keys(&document, &options)?);
-        let keys = Mutex::new(Keys { set, asked: now });
+        let keys = Mutex::new(Keys { set, fetched: now, asked: now });
         let flow = Flow { app, document, options, agent: None, waiting: Waiting::new(MAX_WAITING) };
         Ok(SignIn { flow, names, keys, fetching: Mutex::new(()) })
     }
@@ -297,12 +299,12 @@ impl SignIn {
 
     fn check_from(&self, issuer: Issuer, token: &str, nonce: &Nonce, now: u64) -> Result<IdToken, Error> {
         let expected = Expected::new(issuer, &self.flow.app.client_id, nonce.as_str());
-        let (mut set, asked) = {
+        let (mut set, fetched) = {
             let keys = lock(&self.keys);
-            (Arc::clone(&keys.set), keys.asked)
+            (Arc::clone(&keys.set), keys.fetched)
         };
-        if now.abs_diff(asked) > KEY_AGE {
-            set = self.fresh_keys(&set, now)?.unwrap_or(set);
+        if now.abs_diff(fetched) > KEY_AGE {
+            set = self.fresh_keys(&set, now)?.ok_or(Error::IdToken(id_token::Failure::UnknownKey))?;
         }
         match id_token::verify(&set, token, now, &expected) {
             Err(id_token::Failure::UnknownKey) => {
@@ -328,7 +330,9 @@ impl SignIn {
             keys.asked = now;
         }
         let set = Arc::new(fetch_keys(&self.flow.document, &self.flow.options)?);
-        lock(&self.keys).set = Arc::clone(&set);
+        let mut keys = lock(&self.keys);
+        keys.set = Arc::clone(&set);
+        keys.fetched = now;
         Ok(Some(set))
     }
 }

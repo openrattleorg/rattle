@@ -113,7 +113,17 @@ pub fn read_crate(root: &Path, read: &dyn Fn(&Path) -> Result<Option<String>, St
                 (Some(inside), None) => (inside, next.file.clone(), next.folder.join(&child.name)),
                 (Some(_), Some(_)) => return Err(format!("{}: `#[path]` on `mod {} {{ .. }}` isn't read", next.file.display(), child.name)),
                 (None, Some(place)) => {
-                    let file = next.file.parent().unwrap_or(Path::new("")).join(place);
+                    let place_path = Path::new(&place);
+                    if place_path.is_absolute() || place_path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))) {
+                        return Err(format!("{}: `#[path = \"{}\"]` leaves the crate", next.file.display(), place));
+                    }
+                    let file = next.file.parent().unwrap_or(Path::new("")).join(place_path);
+                    let root_dir = root.parent().unwrap_or(Path::new(""));
+                    if let (Ok(canon_root), Ok(canon_file)) = (root_dir.canonicalize(), file.canonicalize()) {
+                        if !canon_file.starts_with(&canon_root) {
+                            return Err(format!("{}: `#[path = \"{}\"]` leaves the crate", next.file.display(), place));
+                        }
+                    }
                     match read(&file)? {
                         Some(text) => (parsed(&file, &text)?, file.clone(), file.parent().unwrap_or(Path::new("")).to_path_buf()),
                         None if condition.is_some() => continue,

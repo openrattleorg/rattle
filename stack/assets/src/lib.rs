@@ -266,11 +266,15 @@ fn gather(source: &Path) -> Result<BTreeMap<String, Vec<u8>>, AssetError> {
                 return Err(AssetError::BadPath { path });
             }
             let kind = entry.file_type().map_err(error)?;
-            let meta = fs::metadata(&full).map_err(error)?;
-            if meta.is_dir() {
-                if kind.is_symlink() {
+            if kind.is_symlink() {
+                let meta = fs::metadata(&full).map_err(error);
+                if meta.is_ok_and(|m| m.is_dir()) {
                     return Err(AssetError::LinkedFolder { path });
                 }
+                return Err(AssetError::BadPath { path });
+            }
+            let meta = fs::metadata(&full).map_err(error)?;
+            if meta.is_dir() {
                 folders.push((full, path));
             } else if meta.is_file() {
                 let bytes = fs::read(&full).map_err(error)?;
@@ -568,6 +572,7 @@ fn visit(
 
 /// Write `bytes` beside `path` and move them into place.
 fn put(path: &Path, bytes: &[u8]) -> Result<(), AssetError> {
+    use std::io::Write;
     let error = |e: std::io::Error| AssetError::Write { path: path.to_path_buf(), error: e.to_string() };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(error)?;
@@ -575,8 +580,12 @@ fn put(path: &Path, bytes: &[u8]) -> Result<(), AssetError> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".partial");
     let beside = PathBuf::from(beside);
-    fs::write(&beside, bytes).map_err(error)?;
-    fs::rename(&beside, path).map_err(|e| {
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&beside).map_err(error)?;
+    let res = out.write_all(bytes).and_then(|()| out.sync_all()).and_then(|()| {
+        drop(out);
+        fs::rename(&beside, path)
+    });
+    res.map_err(|e| {
         let _ = fs::remove_file(&beside);
         error(e)
     })

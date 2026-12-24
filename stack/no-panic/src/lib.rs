@@ -246,7 +246,13 @@ fn blanked(source: &str) -> Vec<(String, String)> {
                     } else if c == '"' {
                         code.push(' ');
                         state = In::Str;
-                    } else if c == 'r' && (next == Some('"') || next == Some('#')) && !prev_is_word(&chars, i) {
+                    } else if c == 'r'
+                        && (next == Some('"') || next == Some('#'))
+                        && (!prev_is_word(&chars, i)
+                            || (i >= 1
+                                && matches!(chars[i - 1], 'b' | 'c')
+                                && (i == 1 || !prev_is_word(&chars, i - 1))))
+                    {
                         let hashes = chars[i + 1..].iter().take_while(|h| **h == '#').count();
                         if chars.get(i + 1 + hashes) == Some(&'"') {
                             for _ in 0..hashes + 2 {
@@ -259,7 +265,19 @@ fn blanked(source: &str) -> Vec<(String, String)> {
                         }
                     } else if c == '\'' {
                         // A character literal is 'x' or '\..' ; a lifetime has no closing quote.
-                        let close = if next == Some('\\') { chars[i + 2..].iter().position(|q| *q == '\'').map(|p| i + 2 + p) } else if chars.get(i + 2) == Some(&'\'') { Some(i + 2) } else { None };
+                        let close = if next == Some('\\') {
+                            if chars.get(i + 2) == Some(&'x') || chars.get(i + 2) == Some(&'u') {
+                                chars[i + 3..].iter().position(|q| *q == '\'').map(|p| i + 3 + p)
+                            } else if chars.get(i + 3) == Some(&'\'') {
+                                Some(i + 3)
+                            } else {
+                                None
+                            }
+                        } else if chars.get(i + 2) == Some(&'\'') {
+                            Some(i + 2)
+                        } else {
+                            None
+                        };
                         match close {
                             Some(end) => {
                                 for _ in i..=end {

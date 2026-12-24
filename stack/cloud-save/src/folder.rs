@@ -190,7 +190,13 @@ impl Own<'_> {
             settle(&self.all.root)?;
         }
         let partial = self.folder.join(format!("{slot}.partial"));
-        let written = fs::File::create(&partial).and_then(|mut file| {
+        if let Ok(meta) = fs::symlink_metadata(&partial) {
+            if !meta.file_type().is_file() {
+                return Err(failed(&partial)(io::Error::new(io::ErrorKind::AlreadyExists, "partial path is not a regular file")));
+            }
+            fs::remove_file(&partial).map_err(failed(&partial))?;
+        }
+        let written = fs::OpenOptions::new().write(true).create_new(true).open(&partial).and_then(|mut file| {
             file.write_all(describe(slot, versions).as_bytes())?;
             for kept in versions {
                 file.write_all(&kept.version.bytes)?;

@@ -182,3 +182,34 @@ fn no_tree_leaves_the_page_or_drives_the_terminal() {
         }
     }
 }
+
+#[test]
+fn extreme_progress_range_does_not_render_nan() {
+    let row_text = |node: &Element| -> String {
+        page(node, 40)
+            .rows
+            .into_iter()
+            .flat_map(|row| row.into_iter().map(|c| c.lead))
+            .collect()
+    };
+    let full = el("progress", &[("min", "-1e308"), ("max", "1e308"), ("value", "1e308")], Vec::new());
+    let text_full = row_text(&full);
+    assert!(!text_full.contains("NaN"), "{text_full}");
+    assert!(text_full.contains("100%"), "{text_full}");
+
+    let half = el("progress", &[("min", "-1e308"), ("max", "1e308"), ("value", "0")], Vec::new());
+    let text_half = row_text(&half);
+    assert!(!text_half.contains("NaN"), "{text_half}");
+    assert!(text_half.contains("50%"), "{text_half}");
+}
+
+#[test]
+fn deeply_nested_flex_rows_finish_in_linear_time() {
+    // A chain of 80 flex rows has only ~81 nodes, avoiding exponential cloning while exercising natural-width memoization.
+    let mut node = el("span", &[], vec![t("ok")]);
+    for _ in 0..80 {
+        node = el("div", &[("style", "display:flex")], vec![node]);
+    }
+    let rows = page(&node, 80).rows;
+    assert!(!rows.is_empty());
+}

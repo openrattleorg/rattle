@@ -109,6 +109,9 @@ impl Queue {
 
     /// Waits for `finish`, at most `limit`.
     pub(crate) fn finished(&self, limit: Duration) -> bool {
-        self.wait(Instant::now() + limit, |state| state.finished).finished
+        let Some(deadline) = Instant::now().checked_add(limit) else {
+            return self.lock().finished;
+        };
+        self.wait(deadline, |state| state.finished).finished
     }
 }

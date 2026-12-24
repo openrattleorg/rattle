@@ -475,7 +475,9 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
             // a pair of signed coordinates or the remaining UTF-8 bytes. A
             // custom event's name comes first, after its length.
             const short = events.indexOf(type);
-            const kind = call !== undefined ? ANSWER : short >= 0 && short < CUSTOM ? short : isTyped(event) ? typed.get(type)[0] : CUSTOM;
+            const custom = event instanceof CustomEvent;
+            if (call === undefined && custom && short >= 0 && short < CUSTOM) return;
+            const kind = call !== undefined ? ANSWER : !custom && short >= 0 && short < CUSTOM ? short : isTyped(event) ? typed.get(type)[0] : CUSTOM;
             const text = kind === 1 ? draft ?? inputValue(target) : kind === 3 ? event.key :
                 kind === CUSTOM || kind === ANSWER ? detailJson(event) : "";
             const name = kind === CUSTOM ? encoder.encode(type) : null;

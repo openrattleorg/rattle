@@ -167,6 +167,14 @@ fn a_colour_space_that_is_not_srgb_is_unsupported_unless_srgb_or_iccp_comes_firs
     assert!(decode(&small(&[(b"cICP", vec![1, 13, 0, 1])])).is_ok());
     // BT.2100 PQ.
     assert!(matches!(decode(&small(&[(b"cICP", vec![9, 16, 0, 1])])), Err(Error::Unsupported(_))));
+    // Duplicate iCCP, sRGB+iCCP together, and trailing sRGB after IDAT are refused.
+    let mut iccp = b"sRGB\0\0".to_vec();
+    iccp.extend_from_slice(&compress::zlib(b"p"));
+    assert!(matches!(decode(&small(&[(b"iCCP", iccp.clone()), (b"iCCP", iccp.clone())])), Err(Error::Invalid(_))));
+    assert!(matches!(decode(&small(&[(b"sRGB", vec![0]), (b"iCCP", iccp)])), Err(Error::Invalid(_))));
+    let idat = (b"IDAT", compress::zlib(&[0, 1, 2, 3, 4]));
+    let trailing_srgb = file(&[(b"IHDR", ihdr(1, 1, 8, 6)), gamma(100_000), idat, (b"sRGB", vec![0]), (b"IEND", Vec::new())]);
+    assert!(matches!(decode(&trailing_srgb), Err(Error::Invalid(_))));
 }
 
 #[test]

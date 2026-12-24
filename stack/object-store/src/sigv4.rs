@@ -161,14 +161,22 @@ fn canonical_request(
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut canonical_headers = String::new();
     let mut signed_headers = String::new();
-    for (i, h) in sorted.iter().enumerate() {
+    let mut i = 0;
+    while i < sorted.len() {
+        let name = &sorted[i].name;
         if i > 0 {
             signed_headers.push(';');
         }
-        signed_headers.push_str(&h.name);
-        canonical_headers.push_str(&h.name);
+        signed_headers.push_str(name);
+        canonical_headers.push_str(name);
         canonical_headers.push(':');
-        canonical_headers.push_str(&h.value);
+        canonical_headers.push_str(&sorted[i].value);
+        i += 1;
+        while i < sorted.len() && &sorted[i].name == name {
+            canonical_headers.push(',');
+            canonical_headers.push_str(&sorted[i].value);
+            i += 1;
+        }
         canonical_headers.push('\n');
     }
     let request = format!(

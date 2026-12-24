@@ -318,7 +318,9 @@ pub fn reset(a: &mut Arena, c: &mut Cells, bytes: usize) {
         a.size = KEPT;
     } else if used(a) > KEPT {
         // SAFETY: the same.
-        unsafe { madvise(a.base + KEPT, used(a) - KEPT, 4) };
+        if unsafe { madvise(a.base + KEPT, used(a) - KEPT, 4) } != 0 {
+            hint::no_room();
+        }
     }
     a.limit = bytes.min(a.most);
     (a.next, a.end, c.from, c.clean) = (a.base, a.base + bytes.min(a.size), a.base, a.base);

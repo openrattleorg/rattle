@@ -260,7 +260,9 @@ fn checked_headers(headers: &[Header]) -> Result<Vec<Header>, Error> {
     let mut checked: Vec<Header> = Vec::with_capacity(headers.len());
     for header in headers {
         let header = Header::new(&header.name, &header.value);
-        if ["authorization", "x-amz-date", "x-amz-content-sha256"].contains(&header.name.as_str()) {
+        if ["authorization", "x-amz-date", "x-amz-content-sha256", "host", "content-length", "transfer-encoding", "connection"]
+            .contains(&header.name.as_str())
+        {
             return Err(Error::BadHeader("a name that is not one to set"));
         }
         if checked.iter().any(|other| other.name == header.name) {

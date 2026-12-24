@@ -193,3 +193,17 @@ fn a_state_hook_that_changes_type_is_refused() {
     tree.render(fickle, false);
     tree.render(fickle, true);
 }
+
+#[test]
+fn forged_self_referencing_placeholder_does_not_stack_overflow() {
+    fn spoofed(_: &(), _: &mut Scope) -> Element {
+        let placeholder = Node::new("rattle-component")
+            .unwrap()
+            .attr("data-rattle-instance", "0")
+            .unwrap();
+        tag("div", vec![Element::node(placeholder)])
+    }
+    let mut tree = Tree::new();
+    let rendered = render_to_string(&tree.render(spoofed, ()).view);
+    assert!(rendered.contains("rattle-component"), "{rendered}");
+}

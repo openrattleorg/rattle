@@ -80,7 +80,10 @@ pub struct Id(String);
 
 impl Id {
     pub fn parse(text: &str) -> Option<Id> {
-        let fits = (1..=128).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+        let fits = (1..=128).contains(&text.len())
+            && text != "."
+            && text != ".."
+            && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
         fits.then(|| Id(text.to_string()))
     }
 

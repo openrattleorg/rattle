@@ -252,3 +252,17 @@ mod prng {
         assert!(ones.abs_diff(4_194_304) < 8_700, "{ones} one bits in a MiB");
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn webview_origin_and_content_type_guards() {
+    use crate::webview::{origin_of, valid_content_type};
+    assert_eq!(origin_of("app://localhost/index.html"), "app://localhost");
+    assert_eq!(origin_of("app://localhost?mode=1"), "app://localhost");
+    assert_eq!(origin_of("app://localhost#top"), "app://localhost");
+    assert!(valid_content_type("text/html; charset=utf-8"));
+    assert!(valid_content_type("text/plain\t; charset=utf-8"));
+    for bad in ["text/plain\r\nCache-Control: public", "text/plain\nX: 1", "text/plain\0", "text/\x0bplain", "text/\x7f"] {
+        assert!(!valid_content_type(bad), "{bad:?}");
+    }
+}

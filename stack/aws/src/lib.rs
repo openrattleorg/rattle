@@ -134,6 +134,9 @@ impl Api {
         if url.target != "/" {
             return Err(Error::BadAddress("the address has a path"));
         }
+        if address.contains('#') {
+            return Err(Error::BadAddress("the address has a fragment"));
+        }
         let options = Options { timeout: Duration::from_secs(10), max_body: 1 << 20, tls: Some(roots), ..Options::default() };
         let address = address.trim_end_matches('/').to_string();
         Ok(Api { address, host: url.authority(), region: region.to_string(), service, kind, keys, options, now })

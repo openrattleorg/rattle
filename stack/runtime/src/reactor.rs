@@ -184,10 +184,11 @@ mod sys {
         pub(crate) fn new() -> io::Result<Notify> {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let write = TcpStream::connect(listener.local_addr()?)?;
+            let local = write.local_addr()?;
             // Another process may connect to the port first: only our own connection is taken.
             let read = loop {
                 let (stream, peer) = listener.accept()?;
-                if Some(peer) == write.local_addr().ok() {
+                if peer == local {
                     break stream;
                 }
             };

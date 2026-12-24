@@ -58,7 +58,11 @@ pub(crate) fn mark(series: usize, x: f64, y: f64) -> Result<Element, BuildError>
 }
 
 fn hatch_id(id: &str, series: usize) -> String {
-    format!("{id}-hatch-{series}")
+    let safe: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    format!("{safe}-hatch-{series}")
 }
 
 /// The first series is filled, the others are hatched.

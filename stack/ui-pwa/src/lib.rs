@@ -183,7 +183,8 @@ pub fn worker(version: &str, files: &[String], shell: &str) -> String {
     let list = json::encode(&Value::Array(files.iter().map(|f| Value::String(format!("./{f}"))).collect()));
     format!(
         "// Written by ui-pwa (issue #352). Do not edit: it is written again with each version.\n\
-const CACHE = {cache};\n\
+const PREFIX = {prefix} + self.registration.scope + \"-\";\n\
+const CACHE = PREFIX + {version};\n\
 const FILES = {list};\n\
 const SHELL = {shell};\n\
 self.addEventListener(\"install\", (event) => {{\n\
@@ -192,7 +193,7 @@ self.addEventListener(\"install\", (event) => {{\n\
 }});\n\
 self.addEventListener(\"activate\", (event) => {{\n\
   event.waitUntil(caches.keys().then((keys) => Promise.all(keys\n\
-    .filter((key) => key.startsWith({prefix}) && key !== CACHE)\n\
+    .filter((key) => key.startsWith(PREFIX) && key !== CACHE)\n\
     .map((key) => caches.delete(key)))).then(() => self.clients.claim()));\n\
 }});\n\
 self.addEventListener(\"message\", (event) => {{\n\
@@ -213,7 +214,7 @@ self.addEventListener(\"fetch\", (event) => {{\n\
     }}\n\
   }}));\n\
 }});\n",
-        cache = quoted(&format!("{CACHE_PREFIX}{version}")),
+        version = quoted(version),
         shell = quoted(&format!("./{shell}")),
         prefix = quoted(CACHE_PREFIX),
     )
@@ -241,7 +242,11 @@ pub fn write(dir: &Path, manifest: &Manifest, shell: &str, files: &[&str]) -> Re
             cached.push(fresh.clone());
             continue;
         }
-        let bytes = fs::read(dir.join(path)).map_err(|e| PwaError::Read { path: path.to_owned(), error: e.to_string() })?;
+        let full = dir.join(path);
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(PwaError::BadPath { path: path.to_owned() });
+        }
+        let bytes = fs::read(&full).map_err(|e| PwaError::Read { path: path.to_owned(), error: e.to_string() })?;
         cached.push((path.to_owned(), bytes));
     }
     if !files.contains(&shell) {
@@ -263,12 +268,17 @@ pub fn write(dir: &Path, manifest: &Manifest, shell: &str, files: &[&str]) -> Re
 
 /// Write `bytes` beside `path` and move them into place.
 fn put(path: &Path, bytes: &[u8]) -> Result<(), PwaError> {
+    use std::io::Write;
     let error = |e: std::io::Error| PwaError::Write { path: path.to_path_buf(), error: e.to_string() };
     let mut beside = path.as_os_str().to_owned();
     beside.push(".partial");
     let beside = PathBuf::from(beside);
-    fs::write(&beside, bytes).map_err(error)?;
-    fs::rename(&beside, path).map_err(|e| {
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&beside).map_err(error)?;
+    let res = out.write_all(bytes).and_then(|()| out.sync_all()).and_then(|()| {
+        drop(out);
+        fs::rename(&beside, path)
+    });
+    res.map_err(|e| {
         let _ = fs::remove_file(&beside);
         error(e)
     })

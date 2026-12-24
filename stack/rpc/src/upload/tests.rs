@@ -189,3 +189,28 @@ fn a_quiet_client_makes_the_body_read_fail() {
         assert_eq!(crate::read_answer::<u64, String>(crate::Format::Json, &end.body), Err(Error::Failed("no part came in time".to_string())));
     });
 }
+
+#[test]
+fn upload_ids_are_distinct_hex_and_stalled_part_does_not_block_start() {
+    let uploads = super::Uploads::new(Box::new(|_| Ok(Box::new(|_| crate::Outcome::Ok(crate::Value::Null)))));
+    let a = uploads.new_id().unwrap();
+    let b = uploads.new_id().unwrap();
+    assert_eq!((a.len(), b.len()), (32, 32));
+    assert_ne!(a, b);
+    assert!(a.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    assert!(b.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    // Simulate a stalled upload whose per-upload mutex is held by another thread; `start` must not block.
+    serving(|t| {
+        let start = post(t, "quiet", "application/json", b"[]", &[("rpc-upload", "start")]);
+        assert_eq!(start.status, 200);
+        let id: String = crate::read_answer::<String, String>(crate::Format::Json, &start.body).unwrap();
+        let part0 = post(t, "quiet", "application/octet-stream", b"a", &[("rpc-upload", &id), ("rpc-offset", "0")]);
+        assert_eq!(part0.status, 200);
+        let part1 = post(t, "quiet", "application/octet-stream", b"b", &[("rpc-upload", &id), ("rpc-offset", "1")]);
+        assert_eq!(part1.status, 200);
+        let t0 = std::time::Instant::now();
+        let start2 = post(t, "quiet", "application/json", b"[]", &[("rpc-upload", "start")]);
+        assert_eq!(start2.status, 200);
+        assert!(t0.elapsed() < IDLE, "start blocked behind another upload: {:?}", t0.elapsed());
+    });
+}

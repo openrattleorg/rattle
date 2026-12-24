@@ -121,7 +121,10 @@ def _skip(path, folder):
 def file_url_path(url):
     """The local path of a file:/// URL. Percent escapes are decoded, and on
     Windows `file:///C:/x` becomes `C:\\x`, not `/C:/x` (RFC 8089, appendix E.2)."""
-    return urllib.request.url2pathname(urlsplit(url).path)
+    parsed = urlsplit(url)
+    if parsed.netloc or parsed.path.startswith("//"):
+        die("refused file URL with host or UNC path: %s" % q(url))
+    return urllib.request.url2pathname(parsed.path)
 
 
 def die(msg):
@@ -2036,8 +2039,8 @@ def cmd_vendor(args):
     # A vendored folder may not be, or hold, a package that is a `path` already.
     for name, _entry in todo:
         dest = out / name
-        if (dest.exists() or dest.is_symlink()) and (
-                dest.is_symlink() or not (dest / CHECKSUM_FILE).is_file()):
+        if (dest.exists() or is_link(dest)) and (
+                is_link(dest) or not (dest / CHECKSUM_FILE).is_file()):
             problems.append((name, "%s exists and was not written by `cargo rattle "
                              "vendor`; move it away" % dest))
         for other, _e, folder in kept:
@@ -2086,7 +2089,7 @@ def cmd_vendor(args):
         keep = set(packages) | {f.relative_to(out).parts[0] for _n, _e, f in kept
                                 if f != out and out in f.parents}
         for child in sorted(out.iterdir()):
-            if child.name not in keep and child.is_dir() and not child.is_symlink() \
+            if child.name not in keep and child.is_dir() and not is_link(child) \
                     and (child / CHECKSUM_FILE).is_file():
                 shutil.rmtree(child)
                 print("cargo rattle: removed %s (no entry names it)" % child.name,
@@ -5732,10 +5735,10 @@ def cmd_install(args):
         if name in record:
             die("%s is already installed (from %s); add --force to replace it"
                 % (name, record[name]["path"]))
-        if dest.exists() or dest.is_symlink():
+        if dest.exists() or is_link(dest):
             die("%s exists and was not installed by `cargo rattle`; add --force to replace it"
                 % dest)
-    if dest.is_dir() and not dest.is_symlink():
+    if dest.is_dir() and not is_link(dest):
         die("%s is a folder" % dest)
 
     print("cargo rattle: building %s in %s" % (label, folder))
@@ -5792,7 +5795,7 @@ def cmd_uninstall(args):
             "removed" % (root, ", ".join(q(m) for m in missing)))
     for name in args.name:
         dest = root / "bin" / name
-        if dest.is_dir() and not dest.is_symlink():
+        if dest.is_dir() and not is_link(dest):
             die("%s is a folder, not a program; it was left alone" % dest)
     for name in args.name:
         dest = root / "bin" / name
@@ -6170,16 +6173,16 @@ def _holds_archive(folder, data):
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             want = {rel: entry_bytes(z, info) for rel, info in files}
         have = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*")
-                if p.is_symlink() or not p.is_dir()}
-        return not folder.is_symlink() and have.keys() == want.keys() \
-            and all(not p.is_symlink() and p.read_bytes() == want[k] for k, p in have.items())
+                if is_link(p) or not p.is_dir()}
+        return not is_link(folder) and have.keys() == want.keys() \
+            and all(not is_link(p) and p.read_bytes() == want[k] for k, p in have.items())
     except (OSError, Refusal, *_ZIP_ERRORS):
         return False
 
 
 def _put_away(path):
     """Remove what is at `path`, a link itself and not what it leads to."""
-    if path.is_symlink() or path.is_file():
+    if is_link(path) or path.is_file():
         path.unlink()
     elif path.exists():
         shutil.rmtree(path)
@@ -8109,15 +8112,15 @@ def cmd_clean(args):
     root, target = target_root(project, args)
     if args.release:
         target = own_path(target, root) / "release"
-    if not target.exists() and not target.is_symlink():
+    if not target.exists() and not is_link(target):
         say("Removed", "0 files", False)
         return
     files, size = 0, 0
-    if target.is_symlink() or not target.is_dir():
+    if is_link(target) or not target.is_dir():
         target.unlink()
     else:
         for path in target.rglob("*"):
-            if path.is_file() and not path.is_symlink():
+            if path.is_file() and not is_link(path):
                 files += 1
                 size += path.stat().st_size
         if sys.version_info >= (3, 12):
@@ -8139,6 +8142,8 @@ def load_project_for_clean(args):
 
 def _make_writable(function, path, _error):
     """A read-only file (Windows keeps the flag on what it copies) must not stop `clean`."""
+    if is_link(Path(path)):
+        return
     os.chmod(path, 0o700)
     function(path)
 
@@ -8366,13 +8371,13 @@ def installed_toolchains():
     if not folder.is_dir():
         return []
     return sorted(p.name for p in folder.iterdir()
-                  if _TOOLCHAIN_NAME.fullmatch(p.name) and (p.is_dir() or p.is_symlink()))
+                  if _TOOLCHAIN_NAME.fullmatch(p.name) and (p.is_dir() or is_link(p)))
 
 
 def installed_sha256(folder):
     """The sha256 of the archive that an installed toolchain came from, or None for one that
     was linked."""
-    if folder.is_symlink():
+    if is_link(folder):
         return None
     try:
         data = read_json(folder / TOOLCHAIN_RECORD)
@@ -8585,7 +8590,7 @@ def cmd_toolchain_uninstall(args):
         die("not installed: %s; nothing was removed" % ", ".join(missing))
     for name in names:
         folder = toolchain_folder(name)
-        if folder.is_symlink():
+        if is_link(folder):
             folder.unlink()  # the link; the folder that you built stays
         else:
             # Renamed first, so a removal that is cut short leaves no half toolchain.
@@ -8604,7 +8609,7 @@ def cmd_toolchain_list(_args):
     for name in names:
         folder = toolchain_folder(name)
         print(name + (" (default)" if name == default else "")
-              + (" -> %s" % os.readlink(folder) if folder.is_symlink() else ""))
+              + (" -> %s" % os.readlink(folder) if is_link(folder) else ""))
 
 
 def cmd_toolchain_default(args):

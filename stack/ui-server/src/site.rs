@@ -46,7 +46,14 @@ pub struct Site {
 pub fn file_for(dir: &Path, link: &str, segments: &[String]) -> Result<PathBuf, SiteError> {
     let mut path = dir.to_path_buf();
     for segment in segments {
-        let bad = segment.is_empty() || segment == "." || segment == ".." || segment.contains(['/', '\\', '\0']);
+        let mut components = Path::new(segment).components();
+        let single_normal =
+            matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
+        let bad = segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains(['/', '\\', '\0', ':'])
+            || !single_normal;
         if bad {
             return Err(SiteError::BadSegment { link: link.to_owned(), segment: segment.clone() });
         }
@@ -121,11 +128,19 @@ impl Site {
 
 /// Write `bytes` to a file beside `path`, then move it into place.
 fn put(path: &Path, bytes: &[u8]) -> Result<(), SiteError> {
+    use std::io::Write;
     let failed = |error: std::io::Error| SiteError::Write { path: path.to_path_buf(), error: error.to_string() };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(failed)?;
     }
     let partial = path.with_extension("html.partial");
-    fs::write(&partial, bytes).map_err(failed)?;
-    fs::rename(&partial, path).map_err(failed)
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(failed)?;
+    let res = out.write_all(bytes).and_then(|()| out.sync_all()).and_then(|()| {
+        drop(out);
+        fs::rename(&partial, path)
+    });
+    res.map_err(|error| {
+        let _ = fs::remove_file(&partial);
+        failed(error)
+    })
 }

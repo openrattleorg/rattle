@@ -35,12 +35,16 @@ fn valid_ident(name: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn read(path: &Path) -> Result<String, String> {
-    let size = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+fn read(path: &Path, src_canon: &Path) -> Result<String, String> {
+    let canon = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !canon.starts_with(src_canon) {
+        return Err(format!("{}: escapes the crate's src directory", path.display()));
+    }
+    let size = fs::metadata(&canon).map_err(|e| format!("{}: {e}", path.display()))?.len();
     if size > MAX_FILE {
         return Err(format!("{}: larger than {MAX_FILE} bytes", path.display()));
     }
-    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+    fs::read_to_string(&canon).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The file of module `name` declared in `parent` (a file under `src`):
@@ -66,6 +70,7 @@ pub fn module_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
 /// public module it reaches, each as its path and what it says.
 pub fn read_crate(dir: &Path) -> Result<Vec<(Vec<String>, Module)>, String> {
     let src = dir.join("src");
+    let src_canon = src.canonicalize().map_err(|e| format!("{}: {e}", src.display()))?;
     let root = [src.join("lib.rs"), src.join("main.rs")]
         .into_iter()
         .find(|p| p.is_file())
@@ -76,7 +81,7 @@ pub fn read_crate(dir: &Path) -> Result<Vec<(Vec<String>, Module)>, String> {
         if out.len() >= MAX_MODULES {
             return Err(format!("{}: more than {MAX_MODULES} modules", dir.display()));
         }
-        let module = source::parse(&read(&file)?);
+        let module = source::parse(&read(&file, &src_canon)?);
         for name in module.mods.iter().rev() {
             if !valid_ident(name) {
                 return Err(format!("{}: module name {name} is not an identifier", file.display()));
@@ -98,10 +103,24 @@ pub fn generate(dir: &Path, out: &Path) -> Result<Vec<String>, String> {
     let krate = crate_name(dir)?;
     let src = dir.join("src").canonicalize().map_err(|e| format!("{}: {e}", dir.join("src").display()))?;
     let out_full = std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    // `canonicalize` gives a `\\?\C:\...` path on Windows, which `absolute` never does, so `out`
-    // is also compared with `src` in the form that `absolute` gives.
     let src_absolute = std::path::absolute(dir.join("src")).map_err(|e| format!("{}: {e}", dir.join("src").display()))?;
-    if out_full.starts_with(&src) || out_full.starts_with(&src_absolute) {
+    // Resolve symlinks on the deepest existing ancestor of `out` so symlinked output paths cannot escape into `src`.
+    let mut probe = out_full.as_path();
+    let mut tail = Vec::new();
+    let out_resolved = loop {
+        if let Ok(canon) = probe.canonicalize() {
+            let mut joined = canon;
+            for part in tail.into_iter().rev() {
+                joined.push(part);
+            }
+            break joined;
+        }
+        let Some(name) = probe.file_name() else { break out_full.clone() };
+        let Some(parent) = probe.parent() else { break out_full.clone() };
+        tail.push(name.to_os_string());
+        probe = parent;
+    };
+    if out_full.starts_with(&src) || out_full.starts_with(&src_absolute) || out_resolved.starts_with(&src) {
         return Err(format!("{}: the pages may not go inside the crate's src", out.display()));
     }
     let modules = read_crate(dir)?;

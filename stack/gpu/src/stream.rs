@@ -50,8 +50,11 @@ impl Stream<'_> {
 
     /// Marks this point of the stream: the event happens when the device gets there.
     pub fn record(&self, event: &Event<'_>) -> Result<(), Error> {
+        if !std::ptr::eq(event.gpu, self.gpu) {
+            return Err(Error::Driver { call: "cuEventRecord", code: 1 });
+        }
         self.gpu.enter()?;
-        // SAFETY: the event and the stream are live, and of the same GPU or refused by the driver.
+        // SAFETY: the event and the stream are live, and belong to the same GPU.
         result("cuEventRecord", unsafe { (self.gpu.api.event_record)(event.handle, self.handle) })
     }
 }
@@ -59,6 +62,9 @@ impl Stream<'_> {
 impl<'scope, 'env> Scope<'scope, 'env> {
     /// Copies to the device, after what is already on the stream.
     pub fn write<T: Element>(&self, to: &'env Buffer<'_, T>, from: &'env Pinned<'_, T>) -> Result<(), Error> {
+        if !std::ptr::eq(to.gpu, self.stream.gpu) || !std::ptr::eq(from.gpu, self.stream.gpu) {
+            return Err(Error::Driver { call: "cuMemcpyHtoDAsync_v2", code: 1 });
+        }
         let size = to.matching(from.len())?;
         self.stream.gpu.enter()?;
         if size == 0 {
@@ -73,6 +79,9 @@ impl<'scope, 'env> Scope<'scope, 'env> {
 
     /// Copies to the host, after what is already on the stream.
     pub fn read<T: Element>(&self, from: &'env Buffer<'_, T>, to: &'env mut Pinned<'_, T>) -> Result<(), Error> {
+        if !std::ptr::eq(from.gpu, self.stream.gpu) || !std::ptr::eq(to.gpu, self.stream.gpu) {
+            return Err(Error::Driver { call: "cuMemcpyDtoHAsync_v2", code: 1 });
+        }
         let size = from.matching(to.len())?;
         self.stream.gpu.enter()?;
         if size == 0 {
@@ -98,6 +107,9 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         launch: &Launch,
         arguments: &[Arg],
     ) -> Result<(), Error> {
+        if !std::ptr::eq(module.gpu, self.stream.gpu) {
+            return Err(Error::Driver { call: "cuLaunchKernel", code: 1 });
+        }
         // SAFETY: as the caller says.
         unsafe { module.start(kernel, launch, arguments, self.stream.handle) }
     }
@@ -127,6 +139,9 @@ impl Event<'_> {
 
     /// The milliseconds from `earlier` to this one. Both have to have been recorded, and to have happened.
     pub fn since(&self, earlier: &Event<'_>) -> Result<f32, Error> {
+        if !std::ptr::eq(earlier.gpu, self.gpu) {
+            return Err(Error::Driver { call: "cuEventElapsedTime", code: 1 });
+        }
         self.gpu.enter()?;
         let mut milliseconds = 0.0;
         // SAFETY: the events are live, and the driver refuses those that haven't happened.

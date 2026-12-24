@@ -56,7 +56,15 @@ pub fn on_event<E>(f: impl Fn(&Event) -> Result<(), E> + Send + Sync + 'static) 
 /// Reads the CloudEvent in `call`: its attributes in `ce-` headers and its
 /// data in the body, or all of it in the body as JSON.
 pub fn event(call: &Call) -> Result<Event, BadEvent> {
-    let content_type = call.request.header("Content-Type");
+    let single = |header: &'static str| -> Result<Option<&str>, BadEvent> {
+        let mut all = call.request.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(header)).map(|(_, v)| v.as_str());
+        let first = all.next();
+        if all.next().is_some() {
+            return Err(BadEvent::Unsafe(header));
+        }
+        Ok(first)
+    };
+    let content_type = single("Content-Type")?;
     let media = media_type(content_type.unwrap_or_default());
     if media == "application/cloudevents+json" {
         return in_json(call.body);
@@ -64,7 +72,7 @@ pub fn event(call: &Call) -> Result<Event, BadEvent> {
     if media.starts_with("application/cloudevents") {
         return Err(BadEvent::Unsupported("Content-Type"));
     }
-    let attribute = |header: &'static str| match call.request.header(header) {
+    let attribute = |header: &'static str| match single(header)? {
         None => Ok(None),
         Some(value) => percent_decode(value).map(Some).ok_or(BadEvent::Unsafe(header)),
     };

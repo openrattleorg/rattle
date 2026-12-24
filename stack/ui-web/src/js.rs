@@ -241,6 +241,16 @@ pub(crate) fn settle(id: u32, detail: &str) {
     }
 }
 
+/// Drops any pending awaited page calls from an earlier app instance.
+pub(crate) fn clear() {
+    WAITING.with_borrow_mut(|waiting| waiting.clear());
+}
+
+#[cfg(test)]
+pub(crate) fn waiting_count() -> usize {
+    WAITING.with_borrow(|waiting| waiting.len())
+}
+
 /// `call`, awaited: the function's value (awaited, if a promise). Spawn it
 /// from a handler with `Outbox::spawn`.
 pub fn call_async(function: &str, args: &[Value]) -> Reply {

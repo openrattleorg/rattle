@@ -82,7 +82,10 @@ pub struct Sleep {
 
 /// Ends `duration` from now.
 pub fn sleep(duration: Duration) -> Sleep {
-    sleep_until(Instant::now() + duration)
+    let at = Instant::now()
+        .checked_add(duration)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(100 * 365 * 86_400));
+    sleep_until(at)
 }
 
 /// Ends at `at`, or at once if it has passed.

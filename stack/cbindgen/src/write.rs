@@ -707,8 +707,10 @@ pub fn header(all: &Crate, title: &str) -> Written {
         }
     }
 
-    let guard: String = title.to_ascii_uppercase().chars().map(|letter| if letter.is_ascii_alphanumeric() { letter } else { '_' }).collect();
-    let mut out = format!("/* Written by cbindgen from the crate `{title}`. Don't change it by hand. */\n");
+    let raw_guard: String = title.to_ascii_uppercase().chars().map(|letter| if letter.is_ascii_alphanumeric() { letter } else { '_' }).collect();
+    let guard = if raw_guard.as_bytes().first().is_some_and(u8::is_ascii_digit) { format!("_{raw_guard}") } else { raw_guard };
+    let safe_title = title.replace("*/", "* /").replace("/*", "/ *").replace(['\r', '\n'], " ");
+    let mut out = format!("/* Written by cbindgen from the crate `{safe_title}`. Don't change it by hand. */\n");
     if !left_out.is_empty() {
         out.push_str("\n/*\n * Left out:\n");
         for (name, reason) in &left_out {

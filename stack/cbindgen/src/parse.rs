@@ -745,11 +745,18 @@ impl<'a> Reader<'a> {
 }
 
 impl Attributes {
-    fn add(&mut self, mut inside: Reader<'_>) {
+    fn add(&mut self, inside: Reader<'_>) {
+        self.add_depth(inside, 0);
+    }
+
+    fn add_depth(&mut self, mut inside: Reader<'_>, depth: usize) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
         if inside.is_word(0, "unsafe") && inside.is_sign(1, '(') {
             inside.at += 1;
             if let Some(held) = inside.group('(') {
-                self.add(held);
+                self.add_depth(held, depth + 1);
             }
             return;
         }
@@ -796,7 +803,7 @@ impl Attributes {
                 let condition = text_of(words.until(',').rest());
                 let mut held = Attributes { docs: Vec::new(), repr: Vec::new(), export: None, path: None, condition: None, test: false };
                 while words.eat_sign(',') {
-                    held.add(words.until(','));
+                    held.add_depth(words.until(','), depth + 1);
                 }
                 if held.export.is_some() || !held.repr.is_empty() || held.path.is_some() || held.condition.is_some() {
                     self.condition = Some(format!("cfg({condition})"));

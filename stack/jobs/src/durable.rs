@@ -327,8 +327,14 @@ impl Durable {
             return Err(broken_error());
         }
         let tmp = with_suffix(&self.path, ".compact");
-        {
-            let mut out = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
+            if !meta.file_type().is_file() {
+                return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "compact path is not a regular file")));
+            }
+            std::fs::remove_file(&tmp)?;
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             for entry in &self.entries {
                 if entry.state == State::Done {
                     continue;
@@ -339,7 +345,11 @@ impl Durable {
                 }
             }
             out.write_all(&record(&mark_body(4, self.next_id)))?;
-            out.sync_all()?;
+            out.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::Io(e));
         }
         std::fs::rename(&tmp, &self.path)?;
         if let Err(e) = sync_directory(&self.path) {

@@ -113,9 +113,15 @@ pub(crate) fn span(line: &Value) -> Option<Value> {
     }
     let (method, route) = (line.get("method")?.as_str()?, line.get("route")?.as_str()?);
     let (status, duration) = (line.get("status")?.as_f64()?, line.get("duration_ms")?.as_f64()?);
+    if !status.is_finite() || status.fract() != 0.0 || !(0.0..=999.0).contains(&status) {
+        return None;
+    }
+    if !duration.is_finite() || duration < 0.0 {
+        return None;
+    }
     let end = time_of(line)?;
     let start = end.saturating_sub((duration * 1e6) as u64);
-    let code = attribute("http.response.status_code", object([("intValue", text(&status.to_string()))]));
+    let code = attribute("http.response.status_code", object([("intValue", text(&(status as i64).to_string()))]));
     let attributes = vec![string("http.request.method", method), string("http.route", route), code];
     Some(object([
         ("traceId", text(id(line, "trace_id", 32)?)),

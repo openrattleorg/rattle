@@ -523,6 +523,19 @@ fn head_returns_the_headers() {
 }
 
 #[test]
+fn sigv4_merges_duplicate_header_names() {
+    let (canonical, signed) = sigv4::canonical_request_for_test(
+        "GET",
+        "/",
+        "",
+        &[Header::new("x-amz-meta-a", "1"), Header::new("X-Amz-Meta-A", "2"), Header::new("host", "example.com")],
+        "UNSIGNED-PAYLOAD",
+    );
+    assert_eq!(signed, "host;x-amz-meta-a");
+    assert!(canonical.contains("host:example.com\nx-amz-meta-a:1,2\n"), "{canonical}");
+}
+
+#[test]
 fn delete_sends_a_delete_request() {
     let script = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec();
     let (address, thread) = fake_server(script);

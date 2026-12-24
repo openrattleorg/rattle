@@ -89,7 +89,7 @@ impl<T: Element> Drop for Buffer<'_, T> {
 
 /// Numbers in pages of the host that the system doesn't move, so the device can copy them by itself.
 pub struct Pinned<'g, T: Element> {
-    gpu: &'g Gpu,
+    pub(crate) gpu: &'g Gpu,
     start: *mut T,
     length: usize,
 }

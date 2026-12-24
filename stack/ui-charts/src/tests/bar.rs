@@ -31,3 +31,17 @@ fn bars_stand_side_by_side_and_differ_without_their_colours() {
     }
     assert_eq!(texts(&chart, "legend"), ["TeaMilkRiceSaltCornEggs"]);
 }
+
+#[test]
+fn chart_id_is_sanitized_in_svg_hatch_references() {
+    let chart = crate::Chart::new("a)b\"#c d", "Sales", &["Jan"])
+        .series("Tea", &[Some(1.0)])
+        .series("Milk", &[Some(2.0)])
+        .bar(&words())
+        .unwrap();
+    let fills = attrs(&chart, "bar", "fill");
+    assert_eq!(fills[1], "url(#a-b--c-d-hatch-1)");
+    let html = ui::render::render_to_string(&chart);
+    assert!(html.contains(r#"id="a-b--c-d-hatch-1""#), "{html}");
+    assert!(!html.contains("url(#a)b"), "{html}");
+}
