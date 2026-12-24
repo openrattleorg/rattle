@@ -21,7 +21,8 @@
 #                        folder is STACK_DIRTY or it depends on a rebuilt one
 #   STACK_DIRTY=FOLDER   the folder that holds the change
 # A crate named on the command line must be rebuilt: when the change can't
-# reach it, the run fails instead of testing the clean code.
+# reach it, the run fails instead of testing the clean code. reach.sh makes
+# that choice, for this script and for rattle.sh.
 #
 # Crypto is built with -C opt-level=1: its tests (and those of every crate
 # that calls it) spend most of their time in the cipher and hash loops, and
@@ -136,16 +137,8 @@ fi
 out=${STACK_OUT:-$(mktemp -d)}
 mkdir -p "$out"
 want=" $* "
-# The crates to build, by name: the named ones and, walking back through the
-# list, whatever each of them uses.
-needed=" "
-for ((i = ${#CRATES[@]} - 1; i >= 0; i--)); do
-  IFS=: read -r folder name deps <<< "${CRATES[i]}"
-  if [[ $want == *" $folder "* || $needed == *" $name "* ]]; then
-    needed+="$name ${deps//,/ } "
-  fi
-done
-rebuilt=" "
+source ./reach.sh
+needed=$(needed_crates)
 # The crates, by name, that have no library, so nothing that uses them can be built.
 missing=" "
 for spec in "${CRATES[@]}"; do
@@ -161,22 +154,12 @@ for spec in "${CRATES[@]}"; do
     fi
   done
   externs=()
-  stale=
-  # Without STACK_REUSE every library is built; with it, only those the change reaches.
-  if [ -z "${STACK_REUSE:-}" ] || [ "$folder" = "${STACK_DIRTY:-}" ]; then
-    stale=1
-  fi
   for dep in ${deps//,/ }; do
     externs+=(--extern "$dep=$out/lib$dep.rlib")
-    if [[ $rebuilt == *" $dep "* ]]; then
-      stale=1
-    fi
   done
-  if [ -n "$stale" ]; then
-    rebuilt+="$name "
-  elif [[ $want == *" $folder "* ]]; then
-    printf 'test.sh: STACK_DIRTY=%q does not reach %s, so its tests would run on the clean code\n' "${STACK_DIRTY:-}" "$folder" >&2
-    exit 2
+  stale=
+  if must_rebuild test.sh "$folder" "$name" "$deps"; then
+    stale=1
   fi
   # STACK_RUSTFLAGS adds flags, e.g. "-C opt-level=3" for a release build.
   flags=(--edition 2024 -D warnings -L "$out" ${externs[@]+"${externs[@]}"} ${STACK_RUSTFLAGS:-})

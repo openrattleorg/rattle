@@ -19,6 +19,13 @@
 # own (the harness of rattle/bazel/harness, as the Bazel rule rattle_test runs it), and the programs
 # (src/main.rs) of the crates that have one. notes is also started and asked for /health.
 #
+# controls.py tests one planted change at a time, and uses the three variables of test.sh to rebuild only what the
+# change can reach. STACK_BUILD_ONLY=1 builds every library and runs no tests and no programs (the clean build).
+# STACK_REUSE=DIR takes a library from DIR, the STACK_OUT of a clean build, unless its folder is STACK_DIRTY or it
+# depends on a rebuilt one; of the others it builds only those that the crates named on the command line use.
+# A crate named there must be rebuilt: when the change cannot reach it, the run fails instead of testing the clean
+# code. reach.sh makes that choice, for this script and for test.sh.
+#
 # What does not pass yet is listed below, each with its reason. The list has to stay true in both directions:
 # a crate or a test that fails and is not listed is an error, and one that is listed and passes is an error,
 # so whoever fixes it also deletes its line. The exit status is 0 only when both hold.
@@ -124,6 +131,15 @@ for crate in "$@"; do
   exit 2
 done
 want=" $* "
+if [ -n "${STACK_BUILD_ONLY:-}" ] && [ -n "${STACK_REUSE:-}" ]; then
+  echo "rattle.sh: STACK_BUILD_ONLY makes a clean build, and STACK_REUSE takes one: give one of them" >&2
+  exit 2
+fi
+reuse=
+if [ -n "${STACK_REUSE:-}" ] && ! reuse=$(cd "$STACK_REUSE/lib" 2> /dev/null && cd .. && pwd); then
+  printf 'rattle.sh: STACK_REUSE=%q holds no clean build\n' "$STACK_REUSE" >&2
+  exit 2
+fi
 
 jobs_limit=${STACK_JOBS:-4}
 if ! [ "$jobs_limit" -gt 0 ] 2>/dev/null; then
@@ -200,12 +216,30 @@ link_program() {
 }
 
 first_error() { grep -m1 '^error' "$1" | cut -c1-200; }
-selected() { [ -z "${want// /}" ] || [[ $want == *" $1 "* ]]; }
+# The crates whose tests and programs are asked for: none in a build of the libraries alone.
+selected() { [ -z "${STACK_BUILD_ONLY:-}" ] && { [ -z "${want// /}" ] || [[ $want == *" $1 "* ]]; }; }
 
 # ---- the libraries, in order ------------------------------------------------------------------------------
+source ./reach.sh
+needed=$(needed_crates)
+# take_clean NAME: the library as the clean build left it: what that build said of it, and its files when it was built
+take_clean() {
+  cp "$reuse/log/$1.lib"* "$out/log/" || return
+  [ "$(cat "$out/log/$1.lib")" != ok ] || ln -sf "$reuse/lib/$1".* "$out/lib/"
+}
 echo "== libraries"
 for spec in "${CRATES[@]}"; do
   IFS=: read -r folder name deps <<< "$spec"
+  if ! must_rebuild rattle.sh "$folder" "$name" "$deps"; then
+    if ! take_clean "$name" 2> /dev/null; then
+      printf 'rattle.sh: STACK_REUSE=%q holds no clean build of %s\n' "$STACK_REUSE" "$name" >&2
+      exit 2
+    fi
+    continue
+  fi
+  # With a clean build to take from, the rebuilt libraries that no named crate uses are left out. Without one, every
+  # library is built and judged, whatever is named.
+  if [ -n "$reuse" ] && [ -n "${want// /}" ] && [[ $needed != *" $name "* ]]; then continue; fi
   blocked=
   for dep in ${deps//,/ }; do
     [ "$(cat "$out/log/$dep.lib" 2>/dev/null)" = ok ] || blocked=$dep

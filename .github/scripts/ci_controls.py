@@ -202,6 +202,42 @@ CONTROLS = [
      "test_stack_controls", "test_a_program_that_fills_the_memory_is_stopped"),
     ("../stack/controls.py", "os.killpg(process.pid, signal.SIGKILL)", "process.kill()",
      "test_stack_controls", "test_a_program_that_takes_too_long_is_stopped_with_what_it_started"),
+    # A planted bug that is built with Rattle rebuilt every library of the stack (7 seconds of each control, 24 Dec 2026).
+    # test.sh and rattle.sh make one choice of what to build (stack/reach.sh), so a test of each watches it.
+    ("CODEOWNERS", "/stack/test.sh                 @noler-projects @openrattleorg/core-maintainers\n", "",
+     "test_trusted_base", "test_what_decides_which_tests_of_the_stack_run_is_trusted"),
+    ("CODEOWNERS", "/stack/reach.sh                @noler-projects @openrattleorg/core-maintainers\n", "",
+     "test_trusted_base", "test_what_decides_which_tests_of_the_stack_run_is_trusted"),
+    ("../stack/reach.sh", 'if [ -z "${STACK_REUSE:-}" ] || [ "$folder" = "${STACK_DIRTY:-}" ]; then', "if true; then",
+     "test_stack_controls", ("test_only_the_changed_crate_and_what_uses_it_are_rebuilt",
+                             "test_only_the_changed_crate_and_what_the_named_crate_uses_of_it_are_rebuilt",
+                             "test_the_links_to_a_clean_build_hold_when_its_path_is_not_absolute",
+                             "test_a_library_that_the_clean_build_could_not_build_is_as_it_was_there",
+                             "test_a_folder_that_holds_no_clean_build_is_an_error",
+                             "test_a_named_crate_that_the_change_cannot_reach_is_an_error_not_a_pass",
+                             "test_a_reuse_without_a_changed_folder_is_an_error_for_the_named_crate")),
+    ("../stack/reach.sh", 'if [[ $rebuilt == *" $dep "* ]]; then', "if false; then",
+     "test_stack_controls", ("test_only_the_changed_crate_and_what_uses_it_are_rebuilt",
+                             "test_only_the_changed_crate_and_what_the_named_crate_uses_of_it_are_rebuilt")),
+    ("../stack/reach.sh", '  if [[ $want == *" $folder "* ]]; then', "  if false; then",
+     "test_stack_controls", ("test_a_named_crate_that_the_change_cannot_reach_is_an_error_not_a_pass",
+                             "test_a_reuse_without_a_changed_folder_is_an_error_for_the_named_crate")),
+    ("../stack/reach.sh", 'needed+="$name ${deps//,/ } "', 'needed+="$name "',
+     "test_stack_controls", ("test_only_the_named_crates_and_what_they_use_are_built",
+                             "test_only_the_changed_crate_and_what_uses_it_are_rebuilt",
+                             "test_only_the_changed_crate_and_what_the_named_crate_uses_of_it_are_rebuilt")),
+    ("../stack/rattle.sh", '[[ $needed != *" $name "* ]]; then continue; fi', "false; then continue; fi",
+     "test_stack_controls", ("test_only_the_changed_crate_and_what_the_named_crate_uses_of_it_are_rebuilt",
+                             "test_the_links_to_a_clean_build_hold_when_its_path_is_not_absolute",
+                             "test_a_library_that_the_clean_build_could_not_build_is_as_it_was_there")),
+    ("../stack/rattle.sh", 'selected() { [ -z "${STACK_BUILD_ONLY:-}" ] && {', "selected() { true && {",
+     "test_stack_controls", "test_a_clean_build_is_what_the_stand_in_compiler_lets_it_be"),
+    ("../stack/rattle.sh", 'cp "$reuse/log/$1.lib"* "$out/log/"', 'cp "$reuse/log/$1.lib" "$out/log/"',
+     "test_stack_controls", "test_a_library_that_the_clean_build_could_not_build_is_as_it_was_there"),
+    ("../stack/rattle.sh", 'if [ -n "${STACK_BUILD_ONLY:-}" ] && [ -n "${STACK_REUSE:-}" ]; then', "if false; then",
+     "test_stack_controls", "test_a_clean_build_and_a_build_from_one_are_not_asked_for_at_once"),
+    ("../stack/rattle.sh", '! reuse=$(cd "$STACK_REUSE/lib" 2> /dev/null && cd .. && pwd)', '! reuse=$STACK_REUSE',
+     "test_stack_controls", "test_the_links_to_a_clean_build_hold_when_its_path_is_not_absolute"),
     # A folder that moved goes unseen in each mount of it.
     ("scripts/rattle_refs.py", "if not WRITTEN.search(path) and not tree.has(path):", "if not WRITTEN.search(path) and not path:",
      "test_rattle_refs", ("test_logic_a_mounted_folder_that_moved", "test_reference_a_mount_of_nothing",
@@ -976,7 +1012,7 @@ def run(control):
                         ignore=shutil.ignore_patterns("__pycache__"))  # root_yaml.py reads with its reader
         shutil.copy2(ROOT / "AGENTS.md", base / "AGENTS.md")  # test_check_branch.py reads the rules for maintainers
         (base / "stack").mkdir()
-        for name in ("test.sh", "rattle.sh"):  # stack_scope.py reads the first and the scripts below, test_rustc_uses.py both
+        for name in ("test.sh", "reach.sh", "rattle.sh"):  # stack_scope.py, test_stack_controls.py and test_rustc_uses.py read them
             shutil.copy2(ROOT / "stack" / name, base / "stack" / name)
         for source in (ROOT / "stack").rglob("*.py"):
             copy = base / source.relative_to(ROOT)

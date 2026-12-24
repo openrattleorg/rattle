@@ -22,6 +22,11 @@ class Paths(unittest.TestCase):
     def test_the_real_list_reads(self):
         self.assertIn("/antt/kernels/", T.patterns())
 
+    def test_what_decides_which_tests_of_the_stack_run_is_trusted(self):
+        """test.sh and rattle.sh run the tests; reach.sh says for both which crates a planted bug builds again."""
+        for path in ("stack/test.sh", "stack/reach.sh", "stack/rattle.sh", "stack/controls.py"):
+            self.assertTrue(T.trusted(path, T.patterns()), path)
+
 
 class FailsClosed(unittest.TestCase):
     def test_unknown_pattern_forms_are_refused(self):
