@@ -573,14 +573,20 @@ impl<'a, 't> Scoper<'a, 't> {
         if leaves.is_empty() && u.applied.is_some() && !two_dots {
             self.waiting_lines.push((u, (public, unfoldable)));
         }
+        let mut applied_per_leaf = Vec::with_capacity(leaves.len());
+        let mut any_waits = false;
+        for leaf in &leaves {
+            let applied = self.applied_on_the_way(u, leaf)?;
+            any_waits |= applied.is_none();
+            applied_per_leaf.push(applied);
+        }
+        if any_waits {
+            self.waiting_lines.push((u, (public, unfoldable)));
+        }
         // (what this line has been refused for already: a module, and its missing child if that was the cause)
         let mut told_of = Vec::new();
-        for (k, leaf) in leaves.iter().enumerate() {
-            let applied = self.applied_on_the_way(u, leaf)?;
-            let (waits, applied) = (applied.is_none(), applied.unwrap_or_default());
-            if waits && k == 0 {
-                self.waiting_lines.push((u, (public, unfoldable)));
-            }
+        for (k, (leaf, applied)) in leaves.iter().zip(applied_per_leaf).enumerate() {
+            let (waits, applied) = (any_waits, applied.unwrap_or_default());
             let (mut whole, more, settled) = self.path_from_a_library_on(leaf);
             let mounted = self.by_its_mount(leaf);
             let fewer = mounted.as_ref().map_or(0, |(_, names)| names - 1);
@@ -1936,7 +1942,7 @@ impl<'a, 't> Scoper<'a, 't> {
             // the same row listed twice (or by two lines) is one, with the marks of both
             let a_type = matches!(kind, ResKind::Sort | ResKind::Record);
             let lines = self.frames.lines_mut(self.lines_of);
-            if a_type && self.toks.in_blocks.get().is_some() {
+            if a_type && (self.toks.in_blocks.get().is_some() || self.lines_of == HEADER) {
                 let from = (Arc::clone(&exports), h.spelling.clone());
                 lines.types.entry(local.clone()).or_default().push(from);
             }
