@@ -17,6 +17,7 @@ require those files to be present.
 | `src/Interp.antt` | `PTXModel/Interp.lean` | `State`, `step`, fuel-bounded `run` |
 | `src/VectorAdd.antt` | `PTXModel/VectorAdd.lean` | The vector-add kernel and thread composition |
 | `src/Tests.antt` | `PTXModel/Tests.lean` | Checked examples |
+| `src/VectorAddProof.antt` | | Sequential vector-add correctness |
 
 ## Design notes
 
@@ -90,8 +91,31 @@ All five tests in `src/Tests.antt` are proved with `refl` and the public
   executions at fuel 32.
 
 With the standard-library links resolved, both `antt check src` and
-`antt check --no-cache src` pass: 49 declarations admitted, 0 rejected, and
-0 holes. No test remains a hole or is documented as unverified.
+`antt check --no-cache src` pass with 81 declarations admitted, 0 rejected,
+and 0 holes.
+
+## Vector-add correctness
+
+`vector-add-correct` checks the sequential interpreter for every covered
+length that fits three contiguous vectors in 32-bit byte addresses. The two
+inputs and initial output must have the same length. Each in-range index
+must occur in the thread list. The theorem allows zero length, repeated
+indices, any order of that list, and threads past the end.
+
+`vector-add-grid-correct` derives coverage for the ordered grid. For length
+`n` and a positive block width `w`, the grid has `(n + w - 1) / w` blocks.
+It runs all their linear thread indices in ascending order. Length zero
+gives an empty thread list. Both theorems use 12 steps of fuel per thread,
+including the final halt check.
+
+The model's natural-number addresses never wrap, so the proof holds
+without the 32-bit bound. The bound restricts the statement to layouts
+the real kernel can address without wrapping.
+
+The expected memory contains the original inputs, their pointwise `fadd`
+sums, and the original padding. The claim uses the model's nonnegative,
+whole-number floats and its natural-number arithmetic. It concerns the
+included vector-add program and the sequential interpreter.
 
 ## Native computation and semantic limits
 
