@@ -20,6 +20,7 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/select.rs`](src/select.rs) | A combobox over a listbox: opens on the choice, Up/Down, typeahead, Enter chooses, Escape cancels |
 | [`src/combobox.rs`](src/combobox.rs) | A text box that filters a list: matches any part of a label, arrows go round the matches, Enter chooses, Escape or leaving puts the choice back |
 | [`src/number_field.rs`](src/number_field.rs) | A whole number typed or stepped by arrows and buttons: kept within its limits, half-typed text left alone until the user is done |
+| [`src/otp_field.rs`](src/otp_field.rs) | A one-time code in one named text box, with decorative slots, filtered paste and a completion signal |
 | [`src/calendar.rs`](src/calendar.rs) | A month as a grid: arrows by day and week, Page Up/Down by month, Home/End in the week, disabled days and limits |
 | [`src/date_picker.rs`](src/date_picker.rs) | A button showing the chosen day that opens a calendar; choosing or Escape closes it |
 | [`src/week.rs`](src/week.rs) | The day a week starts on, by the place or the language of a locale |
@@ -79,6 +80,14 @@ The components hold state and markup; the app passes them what happened. For tho
 | Resizable panels | `drag` with the position of the pointer, and `resize` with the room for the panels, without the dividers |
 | Carousel | Pointer and focus going in and out, the time that passed (`tick`), whether the user asks for less motion, and clicks: `press_play`, `previous`, `next`, `show` |
 | Tree view | A click on a name (`click`) or beside it, where the stylesheet draws the open or closed mark (`toggle`) |
+
+## One-time codes
+
+`OtpField::new("code", 6, Characters::Digits)` keeps ASCII digits. Choose `Characters::Alphanumeric` for ASCII letters and digits. The field has between 1 and 32 slots. Input such as `123 456` or `123-456` loses its separators and keeps any leading zeros. Digits from other scripts are omitted.
+
+Pass the browser's whole input value to `type_text`, including for autofill. If the renderer knows the selection and the replacement text, use `replace` so a paste in the middle keeps the unselected suffix. An overlong edit fills only the available slots, and a nonempty edit with no allowed characters leaves the input alone. Backspace can use the native input, or call `replace` with the deleted range and empty text. Both methods return true only when an incomplete code becomes full. Read `text` and submit it from the app.
+
+Give `view` the field label in the app's language. Style `data-part="slots"` and its `slot` children to draw boxes. Keep the native input focusable and give it a visible focus indication when drawing the slots over it. The field sets `autocomplete="one-time-code"`, with no native length limit so the browser passes an uncut paste. Browser support for filling codes depends on the platform. The renderer owns the caret, selection and input listeners. When an edit is refused, the text on the screen goes back to `text`: in [`ui-web`](../ui-web/README.md) the input's `data-ui-field` does that, and a renderer of your own has to do the same.
 
 ## Rich text
 

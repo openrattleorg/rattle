@@ -44,6 +44,8 @@ An unchanged signal can refuse an edit even when there are no patches.
 The host reconciles the live field with its rendered default, skips
 matching values to keep the caret, and lets the IME finish composing
 before replacing a draft. Ordinary inputs keep their existing behavior.
+The code field of [`ui-primitives`](../ui-primitives/README.md) carries the
+mark too, since it refuses characters.
 
 ## Where the work happens
 

@@ -38,6 +38,7 @@ pub mod loading;
 pub mod menu;
 pub mod navigation_menu;
 pub mod number_field;
+pub mod otp_field;
 pub mod pagination;
 mod part;
 pub mod popover;

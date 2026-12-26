@@ -19,6 +19,7 @@ mod loading;
 mod menu;
 mod navigation_menu;
 mod number_field;
+mod otp_field;
 mod pagination;
 mod popover;
 mod progress;
