@@ -238,7 +238,7 @@ Those marked "after Rust" follow Rust's own rule.
    *A name and a module may share a spelling*.
    `use c.List` and `from c.List use List` stand together, in either order.
    `List` alone is the type.
-   `List.x` is the type's member `x` if the type has one (a constructor, a field, a definition that AnTT has derived for it), and else the module's name `x`: the type's members cover the module's names, but in operator form (a known fault).
+   `List.x` is the type's member `x` if the type has one (a constructor, a field, a definition that AnTT has derived for it), and else the module's name `x`: the type's members cover the module's names. That holds in operator form too: `a List.⊕ b` is refused if the module and the type both have a `◌⊕◌`, unless the two are one thing.
    A longer path, `List.Sub.f`, goes to the module. Where it ends in projections it is read as its brackets are: `List.x.f` is `(List.x).f`.
    What is covered is written `package.c.List.x`, or behind another name for the module (`use c.List as L`).
    A warning names it, at the second of the two lines (for a type of the prelude, at the module's line; where a glob brings one of the two, or both, at the glob): "`R.f` means the member of `R`, not the name of the module `c.R`, …". Its words show three names and count the others; `antt report` has them all. It refuses nothing. A member that is the very thing that the module has under the name is one thing by both roads, and draws none: so a constructor in its type's own module. Beside another module, `from c.D use L` with `use c.M as L`, a constructor `nil` covers that module's `nil` like any member.

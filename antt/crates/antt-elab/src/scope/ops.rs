@@ -54,6 +54,7 @@ impl<'a, 't> Scoper<'a, 't> {
         &mut self,
         (name, span): (Dotted<'_>, Span),
         (table, first): (&ModuleExports, &str),
+        beside: Option<GlobalId>,
     ) -> SResult<bool> {
         if first.contains('.') || self.asked.has_a_row(table, first) {
             return Ok(false);
@@ -74,6 +75,23 @@ impl<'a, 't> Scoper<'a, 't> {
         };
         let near = from(first.to_string()).chain(from(format!("{}{first}", atoms::HOLE)));
         let mut rows = Vec::from_iter(near.filter(begins_so));
+        if let Some(item) = beside
+            && let Some(row) = rows.iter().find(|row| self.covers(item, row))
+        {
+            return self.finds_cold(span, |s| {
+                let owner_names =
+                    name.names[..name.names.len() - first.len()].trim_end_matches('.');
+                crate::matter::scope::Finding::CoveredModuleOperator {
+                    written: Self::dotted_name(name),
+                    owner: Box::new(Self::dotted_name(Dotted {
+                        names: owner_names,
+                        ..name
+                    })),
+                    operator: Box::new(Self::name_spelling(&row.spelling)),
+                    of_type: Box::new(s.item_by_its_own_name(item)),
+                }
+            });
+        }
         rows.dedup_by_key(|row| &row.spelling);
         let dot = text.rfind('.').expect("a qualified operator has a dot");
         let module = &text[..=dot];

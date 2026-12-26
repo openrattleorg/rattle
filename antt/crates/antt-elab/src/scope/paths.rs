@@ -444,13 +444,13 @@ impl<'a, 't> Scoper<'a, 't> {
     /// If the path of which `begins` tells comes to a value and names are left: those names, `x.y` of `M.d.x.y`. Such a value is a definition. A constructor and a
     /// member have no fields: names behind those are refused as a path's.
     fn names_behind_a_value<'x>(&self, begins: &Begins<'x>) -> Option<&'x str> {
-        let (Begins::Modules(_, rest) | Begins::Own(rest)) = begins else {
+        let (Begins::Modules(_, rest, _) | Begins::Own(rest)) = begins else {
             return None;
         };
         let (item, labels) = rest.split_once('.')?;
         let value = match begins {
-            Begins::Modules(table, _) if self.has_a_block(Some(table), item) => return None,
-            Begins::Modules(table, _) => match self.asked.named(table, item)[..] {
+            Begins::Modules(table, _, _) if self.has_a_block(Some(table), item) => return None,
+            Begins::Modules(table, _, _) => match self.asked.named(table, item)[..] {
                 [row] if !self.asked.is_namespace(table, row) => row.global,
                 _ => return None,
             },
@@ -490,8 +490,8 @@ impl<'a, 't> Scoper<'a, 't> {
                 return Ok(Named::Term(self.projections(text, span, "")?));
             }
             let begins = self.path_read(name, span)?;
-            if let Begins::Modules(table, rest) = &begins
-                && self.begins_an_operator((name, span), (table, rest))?
+            if let Begins::Modules(table, rest, beside) = &begins
+                && self.begins_an_operator((name, span), (table, rest), *beside)?
             {
                 return Ok(Named::Part);
             }
@@ -507,7 +507,7 @@ impl<'a, 't> Scoper<'a, 't> {
                 let path = Dotted { names, ..name };
                 // (A term that a front end hands over goes down no `mod` line, and no walk goes from a row to a mount at the top. To read the field there would
                 // give the text a second meaning.)
-                if let Begins::Modules(table, rest) = &begins
+                if let Begins::Modules(table, rest, _) = &begins
                     && let (Some((item, _)), Some((way, _))) =
                         (rest.split_once('.'), rest.rsplit_once('.'))
                     && (self.asked.is_beside_a_child(table, item)
@@ -591,7 +591,7 @@ impl<'a, 't> Scoper<'a, 't> {
                     }
                     refusal
                 })?)
-            } else if let Begins::Modules(exports, rest) = begins {
+            } else if let Begins::Modules(exports, rest, _) = begins {
                 self.module_member(&exports, rest, span, name)?
             } else if let Begins::NotHad(module, rest) = begins {
                 return self.err(span, self.not_had_for_a_term(&module, rest, name));

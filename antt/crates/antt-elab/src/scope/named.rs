@@ -617,23 +617,32 @@ impl<'a, 't> Scoper<'a, 't> {
         }
     }
 
-    /// The table of the block that `names` begin with, behind the file's own module or an open block: `module`.
-    pub(super) fn block_below(&self, module: &str, names: &[&str]) -> Option<Arc<ModuleExports>> {
+    /// The table of the block that `names` begin with, behind the file's own module or an open block: `module`, and any co-named type beside it when one name remains.
+    pub(super) fn block_below(
+        &self,
+        module: &str,
+        names: &[&str],
+    ) -> Option<(Arc<ModuleExports>, Option<GlobalId>)> {
         let own = self.is_the_own_module(module);
         let open = || self.named.all[*self.named.by_module.get(module)?].open;
         let frame = &self.frames[if own { FILE } else { open()? }];
         let k = *frame.blocks.get(names[0])?;
         let header = || self.header().imports.denotes(names[0]).filter(|_| own);
         let beside = (frame.names.get(names[0])).or(frame.lines.imports.denotes(names[0]));
-        if let (Some(Visible::Global(g)), [_, member]) = (beside.or_else(header), names)
+        let beside_item = beside.or_else(header);
+        if let (Some(Visible::Global(g)), [_, member]) = (beside_item, names)
             && self.has_member(*g, member)
         {
             return None;
         }
+        let beside_type = match (beside_item, names) {
+            (Some(Visible::Global(g)), [_, _]) if self.globals.looks().is_namespace(*g) => Some(*g),
+            _ => None,
+        };
         let outside = own || self.named.by_the_own_path.get();
         let table = self.table_of_a_block(k, &names[1..], outside)?;
         self.named.by_the_own_path.set(outside);
-        Some(table)
+        Some((table, beside_type))
     }
 
     /// `table`, for a line: behind the file's own path only a block with which the place shares nothing.

@@ -931,7 +931,7 @@ impl Scoper<'_, '_> {
             };
             if before.contains('.') {
                 let begins = self.path_begins(Dotted::plain(&dashed));
-                let found = matches!(begins, Begins::Modules(e, name) if has_it(&e, name));
+                let found = matches!(begins, Begins::Modules(e, name, _) if has_it(&e, name));
                 return found.then_some(None);
             }
             match self.lookup_frames(&dashed) {

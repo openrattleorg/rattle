@@ -137,6 +137,13 @@ pub enum Finding in Scope {
         /// the name under which the module is brought in
         module: Box<NamedItem>,
     },
+    /// A qualified operator part leads into a module that shares its name with a record or data type whose member covers that operator.
+    CoveredModuleOperator = "covered-module-operator" {
+        written: NamedItem,
+        owner: Box<NamedItem>,
+        operator: Box<NamedItem>,
+        of_type: Box<NamedItem>,
+    },
     /// A host lends a name behind a type that has a member of that name.
     LentNameIsAMemberToo = "lent-name-is-a-member-too" { written: NamedItem, owner: NamedItem },
     /// A path goes on behind a definition that is spelled like a child of its module, in a term that a host hands over; or like the next name of a mount's path, behind a row.
@@ -3710,6 +3717,27 @@ impl Worded for Finding {
                     .words(
                         "`; rename it, or bring the module in under another name (`use … as …`)",
                     );
+            }
+            Finding::CoveredModuleOperator {
+                written,
+                owner,
+                operator,
+                of_type,
+            } => {
+                ticked(to, written);
+                to.words(": `")
+                    .name(owner)
+                    .words(".")
+                    .name(operator)
+                    .words("` is a member of ");
+                ticked(to, of_type);
+                to.words(", which covers the module's ");
+                ticked(to, operator);
+                to.words(" (write `")
+                    .name(owner)
+                    .words(".")
+                    .name(operator)
+                    .words("` prefix for the member, or bring the module in under another name)");
             }
             Finding::LentNameIsAMemberToo { written, owner } => {
                 ticked(to, written);
