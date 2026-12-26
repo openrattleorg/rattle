@@ -2,9 +2,10 @@ name: queue-trial
 on:
   pull_request:
   merge_group:
+  workflow_dispatch:
   push:
     branches: [queue-trial-bot]
-permissions: {contents: write, pull-requests: write}
+permissions: {contents: write, pull-requests: write, actions: write}
 jobs:
   queue-ok:
     name: queue-ok
@@ -22,3 +23,9 @@ jobs:
       - run: |
           id=$(gh pr list --head queue-trial-b --json id --jq '.[0].id')
           gh api graphql -f query='mutation($i:ID!){enqueuePullRequest(input:{pullRequestId:$i}){mergeQueueEntry{state position}}}' -f i="$id"
+          for i in $(seq 1 20); do
+            ref=$(gh api "repos/$GH_REPO/git/matching-refs/heads/gh-readonly-queue/queue-trial/" --jq '.[-1].ref // ""')
+            [ -n "$ref" ] && break; sleep 3
+          done
+          echo "ref $ref"
+          gh workflow run queue-trial.yml --ref "${ref#refs/heads/}"
