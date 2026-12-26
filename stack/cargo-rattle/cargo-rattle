@@ -3688,6 +3688,10 @@ def cmd_test(args):
     if args.doc:
         return run_doc_command(args)
     jobs = [] if args.target else integration_jobs(args)  # refuse before anything runs
+    if not (args.target or args.test or args.no_doc or args.no_run):
+        package = package_root(Path.cwd().resolve())
+        if package is not None:
+            doc_crates(package)  # the doc tests come last, and refuse a broken manifest: do it now
     root = None if args.test else bazel_module_root(Path.cwd().resolve())
     if root is None and jobs:
         run_integration_tests(jobs, args)
@@ -4073,14 +4077,14 @@ def doc_crates(package):
         return []
     found = []
     for name in sorted(crates):
+        where = "the crate `%s` of %s" % (name, package / MANIFEST)
         entry = crates[name] if type(crates[name]) is dict else {}
-        folder = _crate_path(package, entry.get("path", "."), "the crate `%s` of %s"
-                             % (name, package / MANIFEST))
+        deps, _ = _crate_deps(entry, where)
+        folder = _crate_path(package, entry.get("path", "."), where)
         source_files(folder / "src", package)  # dies on a link or a pipe
         root = next((folder / "src" / ("lib" + ext) for ext in (".rt", ".rs")
                      if (folder / "src" / ("lib" + ext)).is_file()), None)
         if root is not None:
-            deps = [d for d in entry.get("deps", []) if type(d) is str]
             found.append((name, root, deps))
     return found
 
@@ -6178,6 +6182,15 @@ def _crate_path(folder, text, where):
     return folder if text == "." else folder.joinpath(*[p for p in text.split("/") if p != "."])
 
 
+def _crate_deps(entry, where):
+    """The `deps` and `test_deps` of a crate entry, both lists of crate names."""
+    deps, test_deps = entry.get("deps", []), entry.get("test_deps", [])
+    for key, names in (("deps", deps), ("test_deps", test_deps)):
+        if type(names) is not list or any(type(d) is not str for d in names):
+            die("`%s` of %s has to be a list of crate names" % (key, where))
+    return deps, test_deps
+
+
 def _read_crates(project, package, manifest, manifest_file):
     crates = manifest.get("crates")
     if type(crates) is not dict or not crates:
@@ -6188,10 +6201,7 @@ def _read_crates(project, package, manifest, manifest_file):
         if type(entry) is not dict or not _CRATE_NAME.match(name):
             die("%s has to be an object, named with lowercase letters, digits and `_`" % where)
         folder = _crate_path(package.folder, entry.get("path", "."), where)
-        deps, test_deps = entry.get("deps", []), entry.get("test_deps", [])
-        for key, names in (("deps", deps), ("test_deps", test_deps)):
-            if type(names) is not list or any(type(d) is not str for d in names):
-                die("`%s` of %s has to be a list of crate names" % (key, where))
+        deps, test_deps = _crate_deps(entry, where)
         source_files(folder / "src", package.folder)  # dies on a link or a pipe, before anything runs
         found = [(kind, folder / "src" / (kind_file + ext))
                  for kind, kind_file in (("bin", "main"), ("lib", "lib")) for ext in (".rt", ".rs")

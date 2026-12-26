@@ -15,6 +15,7 @@ Run: python3 -m unittest discover -s tests -v
 
 import os
 import random
+import shutil
 import stat
 import sys
 import tempfile
@@ -547,6 +548,26 @@ with open("ran.txt", "a") as ran:
         self.assertEqual(code, 1)
         self.assertIn("no Rattle compiler found to build the fuzz target `magic`:", err)
         self.assertFalse((self.package / "fuzz" / "corpus").exists())
+
+    def test_invalid_deps_are_refused_before_any_output_or_folder(self):
+        self.targets(quiet="print(1)\n")
+        for key in ("deps", "test_deps"):
+            for value in ("5", '"std"', '["std", 5]', "null", '{"std": true}'):
+                with self.subTest(key=key, value=value):
+                    manifest = MANIFEST.replace('"deps": ["std"]', '"%s": %s' % (key, value))
+                    write(self.package, {"Rattle.json": manifest})
+                    shutil.rmtree(self.package / "target", ignore_errors=True)
+                    shutil.rmtree(self.package / "fuzz" / "corpus", ignore_errors=True)
+                    self.log.write_text("")
+                    code, out, err = self.fuzz("run", "quiet", "--runs", "1", "--seed", "1")
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertIn("`%s` of the crate `tiny`" % key, err)
+                    self.assertIn("has to be a list of crate names", err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(self.calls("build"), [])
+                    self.assertFalse((self.package / "target").exists())
+                    self.assertFalse((self.package / "fuzz" / "corpus").exists())
 
     def test_an_unknown_target_a_build_error_and_bad_options(self):
         self.targets(bad="COMPILE_ERROR\n")

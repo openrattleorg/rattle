@@ -550,6 +550,40 @@ class Running(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("depends on ascii", err)
 
+    def test_invalid_deps_are_refused_before_any_doc_test_runs(self):
+        self.lib(("", "assert!(true);"))
+        for key in ("deps", "test_deps"):
+            for value in ("5", '"std"', '["std", 5]', "null", '{"std": true}'):
+                with self.subTest(key=key, value=value):
+                    manifest = MANIFEST.replace('"deps": ["std"]', '"%s": %s' % (key, value))
+                    write(self.package, {"Rattle.json": manifest})
+                    self.log.write_text("")
+                    code, out, err = self.run_doc()
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertIn("`%s` of the crate `tiny`" % key, err)
+                    self.assertIn("has to be a list of crate names", err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(self.calls(), [])
+
+    def test_invalid_deps_on_a_binary_crate_are_refused_too(self):
+        for key in ("deps", "test_deps"):
+            with self.subTest(key=key):
+                write(self.package, {
+                    "Rattle.json": '{"name": "tiny", "version": "0.1.0", "crates": {'
+                                   '"tiny": {"path": ".", "deps": ["std"]},'
+                                   '"tool": {"path": "tool", "%s": 5}}}' % key,
+                    "src/lib.rt": "/// ```\n/// 1\n/// ```\nfn f() {}\n",
+                    "tool/src/main.rt": "fn main() {}\n"})
+                self.log.write_text("")
+                code, out, err = self.run_doc()
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn("`%s` of the crate `tool`" % key, err)
+                self.assertIn("has to be a list of crate names", err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.calls(), [])
+
     def test_the_other_crates_of_the_package_are_built_first(self):
         write(self.package, {
             "Rattle.json": '{"name": "tiny", "version": "0.1.0", "crates": {'
@@ -608,6 +642,14 @@ class AfterTheTargets(unittest.TestCase):
             code, out, _ = run_cargo_rattle("test")
         self.assertEqual(code, 101)
         self.assertNotIn("Doc-tests", out)
+
+    def test_an_invalid_dependency_list_is_refused_before_bazel_runs(self):
+        write(self.root, {"Rattle.json": MANIFEST.replace('"deps": ["std"]', '"test_deps": 5')})
+        cargo_rattle.run_bazel = lambda *args, **more: self.fail("Bazel ran")
+        with _cwd(self.root):
+            code, out, err = run_cargo_rattle("test")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("`test_deps` of the crate `tiny`", err)
 
 
 REAL = os.environ.get("RATTLE_COMPILER")

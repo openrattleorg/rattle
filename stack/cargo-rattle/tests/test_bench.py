@@ -16,6 +16,7 @@ Run: python3 -m unittest discover -s tests -v
 import json
 import os
 import random
+import shutil
 import stat
 import sys
 import tempfile
@@ -529,6 +530,24 @@ class Running(unittest.TestCase):
         code, out, err = self.bench()
         self.assertEqual(code, 1)
         self.assertIn("depends on serde", err)
+
+    def test_invalid_deps_are_refused_before_any_output_or_folder(self):
+        self.benches(fib="fn main() {}\n")
+        for key in ("deps", "test_deps"):
+            for value in ("5", '"std"', '["std", 5]', "null", '{"std": true}'):
+                with self.subTest(key=key, value=value):
+                    manifest = MANIFEST.replace('"deps": ["std"]', '"%s": %s' % (key, value))
+                    write(self.package, {"Rattle.json": manifest})
+                    shutil.rmtree(self.package / "target", ignore_errors=True)
+                    self.log.write_text("")
+                    code, out, err = self.bench("--no-run")
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertIn("`%s` of the crate `tiny`" % key, err)
+                    self.assertIn("has to be a list of crate names", err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(self.calls("build"), [])
+                    self.assertFalse((self.package / "target").exists())
 
     def test_outside_a_package_it_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp, _cwd(Path(tmp).resolve()):
