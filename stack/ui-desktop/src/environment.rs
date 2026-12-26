@@ -22,9 +22,7 @@ pub fn environment() -> Option<Environment> {
 /// changed. Leaves `window` as it is outside of a window's app.
 pub fn report(window: &mut Window) {
     if let Some(now) = environment() {
-        window.resize(now.size);
-        window.color_scheme(now.color_scheme);
-        window.reduced_motion(now.reduced_motion);
+        window.report(now);
     }
 }
 

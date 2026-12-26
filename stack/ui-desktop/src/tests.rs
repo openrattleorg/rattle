@@ -259,6 +259,11 @@ fn a_report_wakes_the_readers_of_what_changed() {
         report(&mut window);
         assert_eq!(window.take_woken(), [woken], "{body}");
     }
+    let wide_calm = window.watch(Query::all([Condition::MinWidth(500.0), Condition::ReducedMotion(true)]));
+    assert_eq!(window.read_query(wide_calm, 3), Some(false));
+    environment::exchange(environment::read(b"800 600 light no-preference"));
+    report(&mut window);
+    assert_eq!(window.take_woken(), [0, 1], "the larger window never asked for reduced motion");
 }
 
 /// Tests run off the main thread, so this opens nothing. On Windows it would: there any thread can have windows.

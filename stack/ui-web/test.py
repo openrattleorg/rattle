@@ -106,6 +106,13 @@ def run(directory):
     languages = directory / "languages.wasm"
     build(HERE / "examples/languages.rs", languages)
     languages_wasm = base64.b64encode(languages.read_bytes()).decode()
+    panes = HERE / "examples/panes.rs"
+    panes_server = directory / "panes-server"
+    build(panes, panes_server, native=True)
+    markup += subprocess.check_output([panes_server], text=True, encoding="utf-8")
+    panes_client = directory / "panes.wasm"
+    build(panes, panes_client)
+    panes_wasm = base64.b64encode(panes_client.read_bytes()).decode()
     stopwatch = directory / "stopwatch.wasm"
     build(HERE / "examples/stopwatch.rs", stopwatch)
     stopwatch_wasm = base64.b64encode(stopwatch.read_bytes()).decode()
@@ -136,7 +143,7 @@ try {{
     svg_integration_points_and_html_attributes(host);
     rendering_cannot_trigger_another_dispatch(host);
     const client = Uint8Array.from(atob("{snapshot}"), c => c.charCodeAt(0));
-    const [plain, joined, shop] = document.querySelectorAll("[data-ui-state]");
+    const [plain, joined, shop, panesHost] = document.querySelectorAll("[data-ui-state]");
     const wasm = new WebAssembly.Module(client);
     hydrate_and_click(plain, wasm);
     hydrate_joined_text(joined, wasm);
@@ -160,6 +167,8 @@ try {{
     await notifications_and_places_reach_the_app(new WebAssembly.Module(device));
     const languages = Uint8Array.from(atob("{languages_wasm}"), c => c.charCodeAt(0));
     the_app_speaks_the_browsers_languages(new WebAssembly.Module(languages));
+    const panes = Uint8Array.from(atob("{panes_wasm}"), c => c.charCodeAt(0));
+    the_app_follows_the_window_and_the_users_preferences(panesHost, new WebAssembly.Module(panes));
     const stopwatch = Uint8Array.from(atob("{stopwatch_wasm}"), c => c.charCodeAt(0));
     await timers_tick_and_stop(new WebAssembly.Module(stopwatch));
     const later = Uint8Array.from(atob("{later_wasm}"), c => c.charCodeAt(0));
@@ -177,7 +186,7 @@ try {{
     dom = result.stdout.decode()
     if result.returncode or "<body>passed</body>" not in dom:
         raise SystemExit(dom[:500] + result.stderr.decode(errors="replace")[-500:])
-    print("counter, forms, patches, SVG, SVG integration points, nested dispatch, hydration, text boundaries, early edits, custom elements, scripts, replaced snippets, console logs, JavaScript interop, every standard event, touch gestures, notifications, geolocation, the browser's languages, timers and waiting handlers passed")
+    print("counter, forms, patches, SVG, SVG integration points, nested dispatch, hydration, text boundaries, early edits, custom elements, scripts, replaced snippets, console logs, JavaScript interop, every standard event, touch gestures, notifications, geolocation, the browser's languages, the window's size and preferences, timers and waiting handlers passed")
 
 
 if __name__ == "__main__":

@@ -94,8 +94,9 @@ impl Query {
 /// Keep one `Window` where the renderer can reach it. Read the size with
 /// `read_size` and each query's match with `read_query`; between renders, hand
 /// the woken readers on with `take_woken`, as `Selector` does, and call
-/// `unsubscribe` for every reader that leaves. The renderer reports changes
-/// with `resize`, `color_scheme` and `reduced_motion`; nothing polls.
+/// `unsubscribe` for every reader that leaves. The renderer calls `report`
+/// for a complete environment, or `resize`, `color_scheme` and `reduced_motion`
+/// for individual changes; nothing polls.
 pub struct Window {
     env: Environment,
     sizes: Signals<Size>,
@@ -135,16 +136,24 @@ impl Window {
         *self.sizes.peek(self.size_signal).expect("the window's own size signal is live")
     }
 
+    /// Reports the size and preferences together. Watched queries see only
+    /// the complete report, never a new size with the old preferences.
+    pub fn report(&mut self, env: Environment) {
+        if env == self.env {
+            return;
+        }
+        if env.size != self.env.size {
+            // The signal is live: it belongs to this window and is never dropped.
+            let _ = self.sizes.set(self.size_signal, env.size);
+        }
+        self.env = env;
+        self.reevaluate();
+    }
+
     /// The renderer reports the window's new size. Readers of the size signal
     /// are woken when it changed, and every watched query is re-evaluated.
     pub fn resize(&mut self, size: Size) {
-        if size == self.env.size {
-            return;
-        }
-        self.env.size = size;
-        // The signal is live: it belongs to this window and is never dropped.
-        let _ = self.sizes.set(self.size_signal, size);
-        self.reevaluate();
+        self.report(Environment { size, ..self.env });
     }
 
     /// The renderer reports the preferred color scheme. Watched queries are

@@ -15,6 +15,7 @@ use ui_state::runtime::{App, Runtime};
 mod clock;
 pub mod console;
 pub mod emit;
+pub mod environment;
 pub mod frames;
 pub mod geo;
 pub mod hydration;
@@ -30,12 +31,11 @@ pub mod stream;
 mod touch;
 mod typed;
 pub mod vibrate;
-pub mod window;
 pub mod workers;
 
 pub use clock::ui_clock;
+pub use environment::{environment, report};
 pub use languages::languages;
-pub use window::{environment, report};
 
 /// The browser host, `ui.js`: it mounts an app and draws its frames. A
 /// server that sends the page serves this text as `/ui.js`.
@@ -417,7 +417,7 @@ pub extern "C" fn ui_log() -> usize {
 pub extern "C" fn ui_stop() {
     hydration::SEED.set(Vec::new());
     languages::clear();
-    window::clear();
+    environment::clear();
     emit::take();
     console::take();
     devtools::detach_all();

@@ -180,10 +180,10 @@ so that both render the same text. The list is empty outside a browser.
 ## Follow the window's size, dark mode and less motion
 
 `ui_web::environment()` gives the window's size in CSS pixels, its color
-scheme and whether the user asked for less motion, and `ui_web::report`
-passes them to a `ui_state::window::Window`
-([`ui-state`](../ui-state/README.md)), which wakes only the readers of what
-changed:
+scheme and whether the user asked for less motion, as
+`ui_desktop::environment()` does for a native window. `ui_web::report` passes
+them to a `ui_state::window::Window` ([`ui-state`](../ui-state/README.md)),
+which wakes only the readers of what changed:
 
 ```rust
 fn first() -> State {
@@ -198,15 +198,29 @@ fn first() -> State {
 "changed" => ui_web::report(&mut state.window),
 ```
 
-The host hands the size, color scheme and motion preference over before
-`ui_start` or `ui_hydrate`, so the first frame already follows them. When the
-window resizes or either media query changes while the app runs, its root
-element gets a `window-change` event: listen with `data-on-window-change`,
-report again and read again each query whose reader woke. A woken reader is
-not subscribed until it reads again. `environment()` is `None` outside a
-browser and on a page that sent nothing valid. [The theme example](examples/theme.rs)
-follows all three. `test_theme.py` checks in Chrome or Chromium that dark and
-light, less motion and resizing change the app and its styles while it runs.
+The host hands the three over together before `ui_start` or `ui_hydrate`, so
+the first frame already follows them, and again when one of them changes. Then
+the root element gets a `window-change` event: listen with
+`data-on-window-change`, report again and read again each query whose reader
+woke. A woken reader is not subscribed until it reads again. A query sees the
+new size and the new preferences at once, never one with the old value of the
+other. [The theme example](examples/theme.rs) follows all three, and
+`test_theme.py` changes them in Chrome or Chromium while it runs.
+
+For [server HTML](#start-from-server-html), restore the server's layout first:
+the server cannot know the window. After `mount` has added its listeners and
+replayed early edits, it sends one `window-change`, and the app reports the
+browser's values. [The panes example](examples/panes.rs) corrects its layout
+in place this way, without waiting for a resize.
+
+Ship `ui.js` and the Wasm app from the same build. The host now calls
+`ui_environment` instead of `ui_window`. If a browser loads one file from
+each version, the app gets no window updates and can keep the server's
+layout even after a resize. Give both files versioned URLs and switch
+them together when deploying or rolling back.
+
+`environment()` is `None` outside a browser, and `report` then changes
+nothing.
 
 ## Run JavaScript and talk to it
 
@@ -470,7 +484,7 @@ earlier handler.
 If one handler suggests a default for a later field, a pending edit in that
 field takes priority. If a patch changes a pending field's identity or
 input handler, the host discards the old edit before rebinding the node.
-The host sends no synthetic DOM events. Passwords and other input types are excluded.
+The host sends no synthetic DOM input events. Passwords and other input types are excluded.
 
 An element with a different id is replaced. The same goes
 for a field whose name, form owner attribute or input type changed. This

@@ -403,6 +403,7 @@ fn malformed_snapshots_do_not_start_an_app() {
     }
 }
 
+mod environment;
 #[cfg(not(target_arch = "wasm32"))]
 mod clock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -416,7 +417,6 @@ mod share;
 mod stream;
 mod typed;
 mod vibrate;
-mod window;
 mod workers;
 
 struct Chatty;

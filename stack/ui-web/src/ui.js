@@ -351,20 +351,25 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
         host.firstElementChild?.dispatchEvent(new CustomEvent("languagechange", {detail: navigator.languages}));
     }
 
-    // The window's size and preferences, for `ui_web::window`. They are there
-    // before `ui_start` and again on each change.
+    // The window's size and the user's preferences, for `environment()`.
+    // They go before the app starts, and again when one changes, so the app
+    // reads them all at once. Only a changed value is sent.
     const dark = view?.matchMedia?.("(prefers-color-scheme: dark)");
     const calm = view?.matchMedia?.("(prefers-reduced-motion: reduce)");
-    function sendWindow() {
-        const scheme = dark?.matches ? "dark" : "light";
-        const motion = calm?.matches ? "reduce" : "no-preference";
-        const text = encoder.encode(`${view?.innerWidth ?? 0} ${view?.innerHeight ?? 0} ${scheme} ${motion}`);
-        const address = app.ui_window(text.length);
-        new Uint8Array(app.memory.buffer, address, text.length).set(text);
+    let told = "";
+    function tellEnvironment() {
+        const now = [view?.innerWidth ?? 0, view?.innerHeight ?? 0, dark?.matches ? 1 : 0, calm?.matches ? 1 : 0];
+        const key = now.join(" ");
+        if (key === told) return false;
+        told = key;
+        app.ui_environment(...now);
+        return true;
     }
-    function windowChanged() {
-        sendWindow();
+    function sayEnvironment() {
         host.firstElementChild?.dispatchEvent(new CustomEvent("window-change", {detail: {}}));
+    }
+    function environmentChanged() {
+        if (tellEnvironment()) sayEnvironment();
     }
 
     // An attribute callback can fire before later moves in the same
@@ -625,11 +630,8 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
         clearTimeout(alarm);
         listening.clear();
         view?.removeEventListener("languagechange", languagesChanged);
-        if (app.ui_window) {
-            view?.removeEventListener("resize", windowChanged);
-            dark?.removeEventListener("change", windowChanged);
-            calm?.removeEventListener("change", windowChanged);
-        }
+        view?.removeEventListener("resize", environmentChanged);
+        for (const preference of [dark, calm]) preference?.removeEventListener?.("change", environmentChanged);
         release(host);
         app.ui_stop();
         host.replaceChildren(saved);
@@ -638,7 +640,7 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
     try {
         // An app that gets its frames from another program has no such export.
         if (app.ui_languages) sendLanguages();
-        if (app.ui_window) sendWindow();
+        if (app.ui_environment) tellEnvironment();
         tellTime();
         const first = hydrate ? null : frame(app.ui_start());
         const root = hydrate ? null : build(host.ownerDocument, first, childSpace(host));
@@ -657,10 +659,9 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
         if (root) host.replaceChildren(root);
         for (const type of events) host.addEventListener(type, handle);
         if (app.ui_languages) view?.addEventListener("languagechange", languagesChanged);
-        if (app.ui_window) {
-            view?.addEventListener("resize", windowChanged);
-            dark?.addEventListener("change", windowChanged);
-            calm?.addEventListener("change", windowChanged);
+        if (app.ui_environment) {
+            view?.addEventListener("resize", environmentChanged);
+            for (const preference of [dark, calm]) preference?.addEventListener?.("change", environmentChanged);
         }
         drain();
         if (first) listen(customNames(first, new Set()));
@@ -679,6 +680,8 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
                 if (host.contains(field)) deliver("input", field, undefined, pending, drafts.get(field));
             }
         }
+        // Wasm already has the browser's values, but the restored Window still has the server's.
+        if (hydrate && live && app.ui_environment) sayEnvironment();
         // The first frame does not say when a timer it started is due. An app
         // that takes no time has none.
         if (live && app.ui_clock) tick();

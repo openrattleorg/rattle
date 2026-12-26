@@ -78,6 +78,28 @@ fn reporting_the_same_values_again_wakes_no_one() {
 }
 
 #[test]
+fn a_query_sees_the_whole_report_at_once() {
+    let mut window = Window::new(size(400.0, 600.0));
+    let wide_light = window.watch(Query::all([Condition::MinWidth(500.0), Condition::ColorScheme(ColorScheme::Light)]));
+    let wide_calm = window.watch(Query::all([Condition::MinWidth(500.0), Condition::ReducedMotion(true)]));
+    assert_eq!(window.read_query(wide_light, 1), Some(false));
+    assert_eq!(window.read_query(wide_calm, 2), Some(false));
+    window.read_size(3);
+
+    let now = Environment { size: size(800.0, 600.0), color_scheme: ColorScheme::Dark, reduced_motion: true };
+    window.report(now);
+    assert_eq!(window.take_woken(), [3, 2]);
+    assert_eq!(window.read_size(3), now.size);
+    assert_eq!(window.read_query(wide_calm, 2), Some(true));
+    assert_eq!(window.peek_query(wide_light), Some(false));
+    window.report(now);
+    assert!(window.take_woken().is_empty());
+
+    window.report(Environment { color_scheme: ColorScheme::Light, ..now });
+    assert_eq!(window.take_woken(), [1], "the unchanged query kept its reader");
+}
+
+#[test]
 fn a_query_wakes_its_readers_only_when_it_starts_or_stops_matching() {
     let mut window = Window::new(size(800.0, 600.0));
     let narrow = window.watch(Query::all([Condition::MaxWidth(700.0)]));
