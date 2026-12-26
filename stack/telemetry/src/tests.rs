@@ -310,6 +310,23 @@ fn the_line_of_a_request_becomes_a_span() {
 }
 
 #[test]
+fn rejected_request_spans_increment_trace_drops() {
+    let ((address, _got), registry) = (collector(&[(200, "")]), Registry::new());
+    let exporter = Exporter::start(settings(&address), &registry).unwrap();
+    let mut sink = exporter.copy(io::sink());
+    let bad_status = format!(
+        r#"{{"time":"2026-12-23T09:30:00.125Z","level":"info","msg":"request","trace_id":"{TRACE}","span_id":"00f067aa0ba902b7","method":"GET","route":"/a","status":1000,"duration_ms":1.0}}"#
+    );
+    let bad_duration = format!(
+        r#"{{"time":"2026-12-23T09:30:00.125Z","level":"info","msg":"request","trace_id":"{TRACE}","span_id":"00f067aa0ba902b7","method":"GET","route":"/a","status":200,"duration_ms":-1.0}}"#
+    );
+    let normal_log = r#"{"time":"2026-12-23T09:30:00.125Z","level":"info","msg":"hello"}"#;
+    writeln!(sink, "{bad_status}\n{bad_duration}\n{normal_log}").unwrap();
+    assert!(exporter.shutdown(LONG));
+    assert_eq!(dropped(&registry), [0, 2, 0]);
+}
+
+#[test]
 fn each_kind_of_metric_has_its_form() {
     let registry = Registry::new();
     registry.counter_vec("c", "Count.", &["l"]).unwrap().with(&["v"]).unwrap().add(u64::MAX);
@@ -320,11 +337,11 @@ fn each_kind_of_metric_has_its_form() {
     registry.gauge_vec("empty", "No series.", &["l"]).unwrap();
     let histogram = registry.histogram("h", "Histogram.", &[1.0, 2.5]).unwrap();
     [0.5, 1.0, 2.0, 9.0].iter().for_each(|x| histogram.observe(*x));
-    let (started, now) = (UNIX_EPOCH + Duration::from_secs(1), UNIX_EPOCH + Duration::new(2, 5));
+    let (started, now) = (UNIX_EPOCH + Duration::from_secs(1), UNIX_EPOCH + Duration::new(2, 500));
     let families: Vec<_> = registry.snapshot().into_iter().filter(|family| family.name.len() < 6).collect();
     let (points, message) = otlp::metrics("shop", &families, started, now);
     assert_eq!(points, 6);
-    let times = r#""startTimeUnixNano":"1000000000","timeUnixNano":"2000000005""#;
+    let times = r#""startTimeUnixNano":"1000000000","timeUnixNano":"2000000500""#;
     let label = |v: &str| format!(r#""attributes":[{{"key":"l","value":{{"stringValue":"{v}"}}}}]"#);
     let gauges = [("a", "1.5"), ("b", r#""NaN""#), ("c", r#""Infinity""#), ("d", r#""-Infinity""#)];
     let gauges = gauges.map(|(l, x)| format!(r#"{{{},{times},"asDouble":{x}}}"#, label(l))).join(",");

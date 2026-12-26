@@ -506,3 +506,22 @@ fn an_offset_with_seconds_is_written_in_whole_minutes_and_utc_keeps_the_instant(
     let utc = DateTime::from_unix(time.unix(), time.nanos(), Offset::UTC).unwrap();
     assert_eq!(DateTime::parse_rfc3339(&utc.rfc3339()).map(|t| t.unix()), Some(time.unix()));
 }
+
+#[test]
+fn rfc850_picks_latest_candidate_within_cutoff_and_skips_i64_overflow() {
+    use crate::calendar::days_from_civil;
+    use crate::http;
+
+    // 2000-01-01 00:00:00 UTC: 2050-01-01 is 18,263 days ahead (leap year 2000)
+    // and still within the 50-calendar-year cutoff, while 1950-01-01 is 18,262 days back.
+    let y2k = days_from_civil(2000, 1, 1) * 86_400;
+    let y2050 = days_from_civil(2050, 1, 1) * 86_400;
+    assert_eq!(http::parse("Saturday, 01-Jan-50 00:00:00 GMT", y2k), Some(y2050));
+
+    // At now = i64::MIN, candidate year -292277022750 overflows i64 and must be skipped
+    // so the valid candidate -292277022650 is returned without panicking.
+    assert_eq!(
+        http::parse("Sunday, 01-Jan-50 00:00:00 GMT", i64::MIN),
+        Some(-9_223_372_036_636_128_000)
+    );
+}

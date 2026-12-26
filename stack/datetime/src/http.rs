@@ -57,9 +57,19 @@ pub fn parse(s: &str, now: i64) -> Option<i64> {
                 return None;
             }
             let (day, year) = (number(day, 2)?, number(year, 2)?);
-            let t = instant(whole_century(now) + year, month, day, time)?;
-            let t = if t > fifty_years_after(now) { instant(whole_century(now) + year - 100, month, day, time)? } else { t };
-            Some(t)
+            let century = whole_century(now);
+            let limit = fifty_years_after(now);
+            let mut best: Option<(i128, i64)> = None;
+            for delta in [-100i64, 0, 100] {
+                let candidate_year = century + delta + year;
+                if let Some(t) = instant(candidate_year, month, day, time) {
+                    let t128 = i128::from(t);
+                    if t128 <= limit && best.is_none_or(|(bt, _)| t128 > bt) {
+                        best = Some((t128, t));
+                    }
+                }
+            }
+            best.map(|(_, t)| t)
         }
         // asctime-date, whose day is two digits or a blank and one digit
         [name, month, day, time, year] if short_day(name) => instant(number(year, 4)?, month, number(day, 2)?, time),
@@ -85,11 +95,11 @@ fn whole_century(now: i64) -> i64 {
     civil(now.div_euclid(86_400)).0.div_euclid(100) * 100
 }
 
-/// `now` plus 50 years, by the calendar.
-fn fifty_years_after(now: i64) -> i64 {
+/// `now` plus 50 years, by the calendar (computed in `i128` to avoid overflow).
+fn fifty_years_after(now: i64) -> i128 {
     let (y, m, d) = civil(now.div_euclid(86_400));
     let (y, d) = (y + 50, d.min(days_in_month(y + 50, m)));
-    days(y, m, d) * 86_400 + now.rem_euclid(86_400)
+    i128::from(days(y, m, d)) * 86_400 + i128::from(now.rem_euclid(86_400))
 }
 
 /// The instant of a date and a `hh:mm:ss` time, if both exist.
@@ -106,5 +116,6 @@ fn instant(year: i64, month: &str, day: i64, time: &str) -> Option<i64> {
     if h > 23 || m > 59 || s > 59 {
         return None;
     }
-    Some(days(year, month, day as u32) * 86_400 + h * 3600 + m * 60 + s)
+    let t128 = i128::from(days(year, month, day as u32)) * 86_400 + i128::from(h * 3600 + m * 60 + s);
+    i64::try_from(t128).ok()
 }

@@ -98,10 +98,24 @@ pub fn generate(dir: &Path, out: &Path) -> Result<Vec<String>, String> {
     let krate = crate_name(dir)?;
     let src = dir.join("src").canonicalize().map_err(|e| format!("{}: {e}", dir.join("src").display()))?;
     let out_full = std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    // `canonicalize` gives a `\\?\C:\...` path on Windows, which `absolute` never does, so `out`
-    // is also compared with `src` in the form that `absolute` gives.
     let src_absolute = std::path::absolute(dir.join("src")).map_err(|e| format!("{}: {e}", dir.join("src").display()))?;
-    if out_full.starts_with(&src) || out_full.starts_with(&src_absolute) {
+    // Resolve symlinks on the deepest existing ancestor of `out` so symlinked output paths cannot escape into `src`.
+    let mut probe = out_full.as_path();
+    let mut tail = Vec::new();
+    let out_resolved = loop {
+        if let Ok(canon) = probe.canonicalize() {
+            let mut joined = canon;
+            for part in tail.into_iter().rev() {
+                joined.push(part);
+            }
+            break joined;
+        }
+        let Some(name) = probe.file_name() else { break out_full.clone() };
+        let Some(parent) = probe.parent() else { break out_full.clone() };
+        tail.push(name.to_os_string());
+        probe = parent;
+    };
+    if out_full.starts_with(&src) || out_full.starts_with(&src_absolute) || out_resolved.starts_with(&src) {
         return Err(format!("{}: the pages may not go inside the crate's src", out.display()));
     }
     let modules = read_crate(dir)?;

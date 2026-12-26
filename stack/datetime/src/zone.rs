@@ -337,8 +337,19 @@ fn header(input: &mut Input) -> Result<(u8, Counts), ZoneError> {
 
 fn block_len(counts: Counts, width: usize) -> Result<usize, ZoneError> {
     let [isutc, isstd, leap, time, types, chars] = counts;
-    let parts = [time * width, time, types * 6, chars, leap * (width + 4), isstd, isutc];
-    parts.iter().try_fold(0usize, |sum, part| sum.checked_add(*part)).ok_or(ZoneError::Truncated)
+    let parts = [
+        time.checked_mul(width),
+        Some(time),
+        types.checked_mul(6),
+        Some(chars),
+        leap.checked_mul(width.checked_add(4).ok_or(ZoneError::Truncated)?),
+        Some(isstd),
+        Some(isutc),
+    ];
+    parts
+        .into_iter()
+        .try_fold(0usize, |sum, part| sum.checked_add(part?))
+        .ok_or(ZoneError::Truncated)
 }
 
 fn block(input: &mut Input, counts: Counts, width: usize) -> Result<Zone, ZoneError> {
@@ -350,7 +361,10 @@ fn block(input: &mut Input, counts: Counts, width: usize) -> Result<Zone, ZoneEr
     if !fits {
         return Err(ZoneError::Malformed);
     }
-    let mut times = Vec::with_capacity(time.min(input.0.len()));
+    if block_len(counts, width)? > input.0.len() {
+        return Err(ZoneError::Truncated);
+    }
+    let mut times = Vec::with_capacity(time.min(input.0.len() / width));
     for _ in 0..time {
         times.push(input.time(width)?);
     }

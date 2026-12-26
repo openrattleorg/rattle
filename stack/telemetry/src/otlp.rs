@@ -106,18 +106,25 @@ pub(crate) fn record(line: &Value) -> Option<Value> {
     Some(Value::Object(entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect()))
 }
 
-/// The span of a line that `log::Requests` wrote; none for any other line.
-pub(crate) fn span(line: &Value) -> Option<Value> {
+/// The span of a line that `log::Requests` wrote; `None` if the line is not a request span,
+/// `Some(Err(()))` if a request span was rejected by validation, `Some(Ok(span))` otherwise.
+pub(crate) fn classify_span(line: &Value) -> Option<Result<Value, ()>> {
     if line.get("msg")?.as_str()? != "request" {
         return None;
     }
     let (method, route) = (line.get("method")?.as_str()?, line.get("route")?.as_str()?);
     let (status, duration) = (line.get("status")?.as_f64()?, line.get("duration_ms")?.as_f64()?);
+    if !status.is_finite() || status.fract() != 0.0 || !(0.0..=999.0).contains(&status) {
+        return Some(Err(()));
+    }
+    if !duration.is_finite() || duration < 0.0 {
+        return Some(Err(()));
+    }
     let end = time_of(line)?;
     let start = end.saturating_sub((duration * 1e6) as u64);
-    let code = attribute("http.response.status_code", object([("intValue", text(&status.to_string()))]));
+    let code = attribute("http.response.status_code", object([("intValue", text(&(status as i64).to_string()))]));
     let attributes = vec![string("http.request.method", method), string("http.route", route), code];
-    Some(object([
+    Some(Ok(object([
         ("traceId", text(id(line, "trace_id", 32)?)),
         ("spanId", text(id(line, "span_id", 16)?)),
         ("parentSpanId", text(id(line, "parent_id", 16).unwrap_or(""))),
@@ -127,7 +134,13 @@ pub(crate) fn span(line: &Value) -> Option<Value> {
         ("endTimeUnixNano", text(&end.to_string())),
         ("attributes", Value::Array(attributes)),
         ("status", if status >= 500.0 { object([("code", Value::Number(FAILED))]) } else { object([]) }),
-    ]))
+    ])))
+}
+
+/// The span of a line that `log::Requests` wrote; none for any other line.
+#[cfg(test)]
+pub(crate) fn span(line: &Value) -> Option<Value> {
+    classify_span(line).and_then(Result::ok)
 }
 
 fn nanos(time: SystemTime) -> Value {
