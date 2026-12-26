@@ -128,8 +128,8 @@ pub enum Finding in NotYetSupported {
     // TODO: keep such a variable within reach of the term that waits
     /// A term whose check waited mentions a variable that was left behind where it began to wait. (No text is known to reach it.)
     MentionsAnArgumentNotShared = "mentions-an-argument-not-shared" { argument: NamedItem },
-    // TODO: derive `NoConfusion` and its helpers over general indices, and the two `by_fields` under premises on the index types
-    /// `NoConfusion`, `no_confusion`, `diag`, `set_by_fields`, `discrete_by_fields`, a congruence or a tail helper of an indexed family is named.
+    // TODO: derive the two `by_fields` under premises on the index types
+    /// `set_by_fields` or `discrete_by_fields` of an indexed family is named; or `NoConfusion`, `no_confusion`, `diag`, a congruence or a tail helper of one for which making them met a limit.
     NoConfusionNotDerivedForAnIndexedFamily = "no-confusion-not-derived-for-an-indexed-family" { sort: NamedItem },
     // TODO: derive what holds there: the congruences, and all of it for a type with no path constructor of its own
     /// A derived definition of a sort is named, and the sort's signature is of a shape for which nothing is derived, or its host asked for nothing.
@@ -394,7 +394,7 @@ impl Worded for Finding {
             Finding::NoConfusionNotDerivedForAnIndexedFamily { sort } => {
                 to.words("`")
                     .name(sort)
-                    .words("` is an indexed family, or declared together with one, for which `NoConfusion`, `no_confusion`, `diag`, `set_by_fields`, `discrete_by_fields`, the `ap_c` congruences and their `tail_c_d` helpers are not derived (they would need K-free unification over general indices) — only its course-of-values memo `Below`, `below`, `rec_below` is");
+                    .words("` is an indexed family, or declared together with one, for which `set_by_fields` and `discrete_by_fields` are not derived (they would need a premise on the index types); `NoConfusion`, `no_confusion`, `diag`, the `ap_c` congruences and their `tail_c_d` helpers are, except where making them met a limit");
             }
             Finding::NothingIsDerivedForTheSort { sort, why } => {
                 to.words("`")

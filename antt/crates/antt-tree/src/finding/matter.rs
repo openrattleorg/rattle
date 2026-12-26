@@ -466,8 +466,8 @@ super::matters! {
         InSOrOutSWritten = "ins-or-outs-written" { ins: bool },
         /// A term whose check waited mentions a variable that was left behind where it began to wait.
         MentionsAnArgumentNotShared = "mentions-an-argument-not-shared" { argument: Thing },
-        /// `NoConfusion`, `no_confusion`, `diag`, `set_by_fields`, `discrete_by_fields`, a congruence or a tail helper of an indexed
-        /// family is named.
+        /// `set_by_fields` or `discrete_by_fields` of an indexed family is named; or `NoConfusion`, `no_confusion`, `diag`, a congruence or
+        /// a tail helper of one for which making them met a limit.
         NoConfusionNotDerivedForAnIndexedFamily = "no-confusion-not-derived-for-an-indexed-family" { sort: Thing },
         /// A derived definition of a sort is named, and the sort's signature is of a shape for which nothing is derived.
         NothingIsDerivedForTheSort = "nothing-is-derived-for-the-sort" { sort: Thing },

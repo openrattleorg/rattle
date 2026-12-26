@@ -153,6 +153,31 @@ impl Gen<'_, '_, '_> {
         Rc::new(X::Con(ConId(self.data.first_con.0 + c as u32), fields))
     }
 
+    fn indexed(&self, s: u32) -> bool {
+        !self.data.sorts[s as usize].indices.is_empty()
+    }
+
+    /// The type of a sort's elements, each with its indices before it where the sort has some: two elements may stand at different ones.
+    fn whole(&mut self, s: u32) -> E {
+        match self.indexed(s) {
+            true => Rc::new(X::Times(self.family(s, "x"))),
+            false => self.sort(s, &[]),
+        }
+    }
+
+    /// `c` at these fields, as an element of `whole`.
+    fn whole_con(&mut self, c: usize, fields: Vec<E>) -> E {
+        let con = &self.data.cons[c];
+        if !self.indexed(con.sort) {
+            return self.con(c, fields);
+        }
+        let env = self.env(c, &fields);
+        let at = |&t: &Tm| Rc::new(X::At(t, env.clone(), env.len()));
+        let mut parts = Vec::from_iter(con.indices.iter().map(at));
+        parts.push(self.con(c, fields));
+        tuple(parts)
+    }
+
     fn cons_of(&self, s: u32) -> Vec<usize> {
         (0..self.data.cons.len())
             .filter(|&c| self.data.cons[c].sort == s)
@@ -270,6 +295,42 @@ impl Gen<'_, '_, '_> {
         };
         let methods = (0..data.cons.len()).map(each).collect();
         self.elim(s, level, motives, methods)
+    }
+
+    /// `elim_alone` for a motive over `whole`. It is told the element, which is x where the sort has no index.
+    fn elim_whole(
+        &mut self,
+        (s, x): (u32, V),
+        level: Level,
+        motive: impl FnOnce(&mut Self, E) -> E,
+        method: impl FnMut(&mut Self, usize) -> E,
+    ) -> E {
+        let (all, it) = match self.indexed(s) {
+            true => {
+                let all = bound(&self.family(s, "x"));
+                (all.clone(), tuple(vars(&all)))
+            }
+            false => (vec![x], var(x)),
+        };
+        let motive = lams(&all, motive(self, it));
+        self.elim_alone(s, level, motive, method)
+    }
+
+    /// The eliminator `f` at an element of `whole`.
+    fn at_whole(&self, s: u32, f: &E, it: E) -> E {
+        match self.data.sorts[s as usize].indices.len() {
+            0 => app(f, [it]),
+            n => app(f, (0..=n).map(|k| proj(&it, k))),
+        }
+    }
+
+    /// The eliminator `f` as a function on `whole`.
+    fn on_whole(&mut self, s: u32, f: E) -> E {
+        if !self.indexed(s) {
+            return f;
+        }
+        let x = self.v("x");
+        lams(&[x], self.at_whole(s, &f, var(x)))
     }
 
     fn motives(&mut self) -> Tele {
@@ -442,16 +503,57 @@ impl Gen<'_, '_, '_> {
             found[s as usize].below_ty = Some(self.put(&whole, true, &ps, ty, body)?);
         }
         (0..sorts).try_for_each(|s| self.below(s, &ps, &mut found))?;
+        if !self.data.info().plain {
+            self.confusion_over_indices(&mut found)?;
+        }
         Ok(found)
+    }
+
+    /// No confusion for each sort of a signature with an index. Where that meets a limit, there is none for any sort, and what stood before stays.
+    fn confusion_over_indices(&mut self, found: &mut Vec<Derived>) -> Res {
+        let (mark, before) = (self.el.lifts_mark(), found.clone());
+        let made = catch(
+            self,
+            |it| it.el.m,
+            |it| {
+                it.el.m.meter.anew();
+                for c in 0..it.data.cons.len() {
+                    it.fields[c] = it.el.fields_of(it.data, c, true, &mut it.asked);
+                }
+                (0..)
+                    .zip(&mut *found)
+                    .try_for_each(|(s, found)| it.no_confusion(s, found))
+            },
+        );
+        let met = match made {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(no)) => match &no.matter {
+                Matter::KernelRejected(KernelRejected::DerivedDefinitionMetALimit {
+                    limit,
+                    ..
+                }) if *limit != Some(antt_tree::finding::Limit::Body) => *limit,
+                _ => return Err(no),
+            },
+            Err(Stopped::Limit(it @ Limit::Body)) => antt_values::limit::limit(it),
+            Err(Stopped::Limit(it)) => Some(crate::drive::limit_of(it)),
+            Err(Stopped::Broke) => {
+                return Err(Finding::internal(self.at, "deriving a definition failed"));
+            }
+        };
+        met.into_iter().for_each(|it| self.el.looks.felt(it));
+        self.el.lifts_back_to(mark);
+        *found = before;
+        Ok(())
     }
 }
 
 impl El<'_, '_> {
-    /// The levels of a constructor's fields, and which of them later ones name and depend on (s6 §6.7).
+    /// The levels of a constructor's fields, and if it `compares`, which of them later ones name and depend on (s6 §6.7).
     fn fields_of(
         &mut self,
         data: &Data,
         c: usize,
+        compares: bool,
         asked: &mut Option<(u32, (u32, u32))>,
     ) -> Vec<Of> {
         let (mut cx, types) = (self.empty_cx(), &data.info().cons[c].fields);
@@ -473,7 +575,7 @@ impl El<'_, '_> {
             cx = self.bind(cx, Called::Hint(Name(0)), ty).0;
         }
         let values = self.m.entries_from(cx.k.env.list, 0);
-        for k in (0..n).filter(|_| data.info().plain) {
+        for k in (0..n).filter(|_| compares) {
             for d in self
                 .free_in(types[k])
                 .into_iter()
@@ -565,7 +667,7 @@ impl El<'_, '_> {
         let (before, mentioned) = (it.el.m.meter.apart(), it.el.items.mentioned);
         let all = |it: &mut Gen| {
             for c in 0..data.cons.len() {
-                let fields = it.el.fields_of(data, c, &mut it.asked);
+                let fields = it.el.fields_of(data, c, data.info().plain, &mut it.asked);
                 it.fields.push(fields);
             }
             it.all()

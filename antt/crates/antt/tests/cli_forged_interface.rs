@@ -36,6 +36,9 @@ pub record Pair : Type 0 where
 -- (a field takes no name in the module's block: this is another `fst`)
 abbrev pub fst : Pair → Bool
 fst p = p.snd
+
+pub data Is : Bool → Type 0 where
+  yes : Is true
 ";
 
 /// Each of these is false, or ill typed, as written: a check from source rejects all four.
@@ -136,7 +139,7 @@ fn row<'a>(iface: &'a mut serde_json::Value, name: &str) -> &'a mut serde_json::
 fn a_forged_interface_does_not_change_what_an_importers_names_mean() {
     // what is forged, a word of the refusal it must meet, and the forgery
     type Forgery = (&'static str, &'static str, fn(&mut serde_json::Value));
-    let forgeries: [Forgery; 19] = [
+    let forgeries: [Forgery; 21] = [
         // the audit's three at once, then one by one
         ("the audit's", "stands for the kernel's", |j| {
             row(j, "false")["kernel"]["con"] = 0.into();
@@ -285,6 +288,25 @@ fn a_forged_interface_does_not_change_what_an_importers_names_mean() {
                 let derived = j["derived"].as_array_mut().expect("derived");
                 (derived.iter_mut().find(|d| d["data"] == "t.A.Bool")).expect("its entry")["noConfusionFn"] =
                     serde_json::Value::Null;
+            },
+        ),
+        // (the shape of the signature says which definitions there are)
+        (
+            "`Bool`, with no index, has no `set_by_fields`",
+            "are not both given",
+            |j| {
+                let derived = j["derived"].as_array_mut().expect("derived");
+                (derived.iter_mut().find(|d| d["data"] == "t.A.Bool")).expect("its entry")["isSet"] =
+                    serde_json::Value::Null;
+            },
+        ),
+        (
+            "`Is`, with an index, has a `set_by_fields`",
+            "whose signature has an index",
+            |j| {
+                let derived = j["derived"].as_array_mut().expect("derived");
+                (derived.iter_mut().find(|d| d["data"] == "t.A.Is")).expect("its entry")["isSet"] =
+                    "t.A.Bool.set_by_fields".into();
             },
         ),
     ];

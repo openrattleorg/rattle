@@ -3142,7 +3142,7 @@ fn what_a_dotted_name_does_not_lead_to_has_its_fields_and_its_words() {
         (
             "t : ℕ\nt = ℕ.rec\n",
             r#"{"code":"no-such-member","member":"rec","of":"ℕ = L.Main.ℕ","of_is":{"constructors":["zero","suc"],"form":"data-type","like_a_derived_name":true},"written":"ℕ.rec"}"#,
-            "`ℕ.rec`: data type `ℕ` has no constructor `rec` and no derived definition `rec` — its constructors are `zero`, `suc`. The derived names are `ℕ.NoConfusion`, `ℕ.no_confusion`, `ℕ.diag`, `ℕ.set_by_fields`, `ℕ.discrete_by_fields`, `ℕ.ap_c` for each constructor `c`, and `ℕ.tail_c_d` where a later field's type mentions constructor `c`'s field `d` (counted from 0) and two or more fields come after it — all for an unindexed type only — and `ℕ.Below`, `ℕ.below`, `ℕ.rec_below`, indexed or not",
+            "`ℕ.rec`: data type `ℕ` has no constructor `rec` and no derived definition `rec` — its constructors are `zero`, `suc`. The derived names are `ℕ.NoConfusion`, `ℕ.no_confusion`, `ℕ.diag`, `ℕ.ap_c` for each constructor `c`, and `ℕ.tail_c_d` where a later field's type mentions constructor `c`'s field `d` (counted from 0) and two or more fields come after it; `ℕ.set_by_fields`, `ℕ.discrete_by_fields`, for an unindexed type only; and `ℕ.Below`, `ℕ.below`, `ℕ.rec_below`",
         ),
         (
             "t : ℕ → ℕ\nt package.L.Main.f.x = zero\n",

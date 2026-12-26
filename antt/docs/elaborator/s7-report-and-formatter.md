@@ -564,7 +564,7 @@ The rules (argument positions counted past the level arguments; `crates/antt-ela
 | `Prim.tr A a P b refl x …` | `x …` |
 | `Prim.J A a P d b refl …` | `d …` |
 | `Prim.J' A b P d a refl …` | `d …` |
-| `Y.no_confusion ps R (c ā) t refl k …` (`c` written, or a variable the context defines as `c ā`) | `k refl … refl …` — one `refl` per field of `c`, and one more |
+| `Y.no_confusion ps R (c ā) t refl k …` (`c` written, or a variable the context defines as `c ā`; not where Y has an index, since a tuple stands there) | `k refl … refl …` — one `refl` per field of `c`, and one more |
 | `Y.ap_c ps s̄ t̄ refl … refl …` (every equation `refl`; the bare `Y.ap_c` of a parameterless type's fieldless constructor is `refl` itself) | `refl …` |
 | `(λ x. b) a …` | `b[a/x] …` |
 | `(λ𝕀 i. b) j …`, `(⟨i⟩ b) @ j` — `j` a dimension VARIABLE, never `0`/`1`, so no cofibration in `b` is decided | `b[j/i] …` |

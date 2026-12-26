@@ -11,8 +11,7 @@ use antt_terms::syntax::{DefId, Ix, Name, SortRef, Terms, Tm, TmId};
 pub struct SortDerived {
     pub sort: SortRef,
     /// `Y.ap_c` per constructor of THIS sort, by the constructor's index in the signature — empty
-    /// for an INDEXED sort, whose `NoConfusion`/`diag`/`no_confusion` are `None` too (K-free
-    /// conflict/injectivity over general indices is not derived, matches §7.3)
+    /// where `NoConfusion`/`diag`/`no_confusion` are `None`, as in a signature with an index for which making them met a limit
     pub ap: std::collections::BTreeMap<u32, DefId>,
     /// per constructor of THIS sort, by its index in the signature: its tail helpers
     /// `Y.tail_c_d` as (dependent position `d`, definition) pairs, in order (§6.7)
@@ -28,7 +27,7 @@ pub struct SortDerived {
     pub rec: Option<DefId>,
     /// `Y.@belows`, of the first sort of a `mutual` signature: the record of all its sorts' `Below`s
     pub belows: Option<DefId>,
-    /// `Y.set_by_fields`, of an unindexed sort
+    /// `Y.set_by_fields`, of a sort whose signature has no index
     pub is_set: Option<DefId>,
     /// `Y.discrete_by_fields`, of such a sort that reaches no recursive field which is a function
     pub discrete: Option<DefId>,

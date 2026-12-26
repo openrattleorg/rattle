@@ -4624,9 +4624,17 @@ fn derived_answers(g: &Globals, sd: &crate::elab::derived::SortDerived) -> Resul
             }
         }
     }
+    // (no sort of a signature with an index has the two `by_fields`)
+    let indexed = decl.sorts.iter().any(|it| it.nindices > 0);
     match (sd.is_set, sd.no_confusion) {
+        _ if indexed && (sd.is_set.is_some() || sd.discrete.is_some()) => {
+            return Err(format!(
+                "`set_by_fields` or `discrete_by_fields` is given for `{sort}`, whose signature has an index"
+            ));
+        }
         (Some(d), Some(_)) => named(d, "set_by_fields".to_string())?,
         (None, None) => {}
+        (None, Some(_)) if indexed => {}
         _ => {
             return Err(format!(
                 "of `{sort}`, `set_by_fields` and `NoConfusion` are not both given"

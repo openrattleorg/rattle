@@ -2602,24 +2602,22 @@ fn no_such_member(
             }
             to.words(". The derived names are ");
             to.list(
-                &[
-                    "NoConfusion",
-                    "no_confusion",
-                    "diag",
-                    "set_by_fields",
-                    "discrete_by_fields",
-                    "ap_c",
-                ],
+                &["NoConfusion", "no_confusion", "diag", "ap_c"],
                 ", ",
                 |to, name| behind(to, *name),
             );
             to.words(" for each constructor `c`, and ");
             behind(to, "tail_c_d");
-            to.words(" where a later field's type mentions constructor `c`'s field `d` (counted from 0) and two or more fields come after it — all for an unindexed type only — and ");
+            to.words(" where a later field's type mentions constructor `c`'s field `d` (counted from 0) and two or more fields come after it; ");
+            to.list(
+                &["set_by_fields", "discrete_by_fields"],
+                ", ",
+                |to, name| behind(to, *name),
+            );
+            to.words(", for an unindexed type only; and ");
             to.list(&["Below", "below", "rec_below"], ", ", |to, name| {
                 behind(to, *name)
             });
-            to.words(", indexed or not");
             if member.spelled().contains('\'') {
                 to.words("; where a constructor has such a name, the definition takes primes until its name is free, as in ");
                 to.list(&["below'", "ap'_c"], ", ", |to, name| behind(to, *name));
