@@ -297,18 +297,23 @@ impl Door {
             answer.extend([3, 7, 0, 0, 0, 0, 0, 0, 0]);
             return true;
         };
+        let start = answer.len();
         let whole = || {
             let mut hand = shared.hand(floor);
             (hand.floor, hand.m.adv.floor) = (floor, floor.saturating_add(1 << 17));
-            match hand.frame(shared, &mut self.told, frame) {
+            let reusable = match hand.frame(shared, &mut self.told, frame) {
                 Err(why @ (Said::Broke | Said::No(NO_FRAME))) => return Err(why),
                 said => books::answer(&mut hand, said, answer),
+            };
+            if reusable {
+                shared.hands.lock().expect("hands").push(hand);
             }
-            shared.hands.lock().expect("hands").push(hand);
             Ok(())
         };
         if let Some(Err(why)) = (!self.shut).then(|| within(whole).flatten()) {
             if let Said::Limit(_) = why {
+                // Discard any partial response bytes before appending the limit reply.
+                answer.truncate(start);
                 // (`told` may lack some of the frame, so from here on every answer of this door is the limit of memory)
                 self.shared = None;
                 return self.exchange(frame, floor, answer);

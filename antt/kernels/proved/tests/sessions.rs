@@ -171,3 +171,77 @@ fn threads_shelve_bodies_and_take_them_back() {
         }
     });
 }
+
+#[test]
+fn malformed_varints_and_huge_wire_counts_are_refused() {
+    let kernel = Kernel::open();
+    // 11-byte LEB128 varint (exceeds u64 max 10 bytes) as built-in id
+    let mut eleven = vec![0];
+    eleven.extend([0x80; 10]);
+    eleven.push(0x01);
+    assert_eq!(ask(&kernel, &eleven), 255);
+
+    // 10-byte LEB128 varint with 10th byte = 2 (overflows u64)
+    let mut overflow = vec![0];
+    overflow.extend([0x80; 9]);
+    overflow.push(0x02);
+    assert_eq!(ask(&kernel, &overflow), 255);
+
+    // Built-in with huge claimed text length (must refuse without huge allocation)
+    let huge_text = [0, 0, 0xff, 0xff, 0xff, 0xff, 0x0f];
+    assert_eq!(ask(&kernel, &huge_text), 255);
+
+    // Definition with huge claimed node count
+    let huge_nodes = [1, 0, 0xff, 0xff, 0xff, 0xff, 0x0f];
+    assert_eq!(ask(&kernel, &huge_nodes), 255);
+
+    // Judgment with huge claimed `first` list count
+    let huge_list = [5, 0, 0xff, 0xff, 0xff, 0xff, 0x0f];
+    assert_eq!(ask(&kernel, &huge_list), 255);
+
+    // Data item with huge claimed constructor count
+    let huge_cons = [2, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x0f];
+    assert_eq!(ask(&kernel, &huge_cons), 255);
+
+    // Valid normal built-in still parses cleanly
+    assert_eq!(ask(&kernel, b"\0\0\x0aPrim.Fiber"), 0);
+
+    // Valid 10-byte LEB128 (u64::MAX) in built-in id is refused by admit::own_id (`assert!(p.id < PAIR)`)
+    let mut valid_10 = vec![0];
+    valid_10.extend([0xff; 9]);
+    valid_10.push(0x01);
+    valid_10.extend_from_slice(b"\x0aPrim.Fiber");
+    assert_eq!(ask(&kernel, &valid_10), 255);
+
+    // Definition ranks are u128 LEB128 (up to 19 bytes, last byte <= 3), matching books.rs.
+    let encode_u128 = |mut v: u128| {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+        out
+    };
+    let def_with_rank = |rank: &[u8]| {
+        let mut p = vec![1, 9, 1, 11, 0, 0, 0, 0];
+        p.extend_from_slice(rank);
+        p.extend_from_slice(&[0, 0, 0]);
+        p
+    };
+    assert_eq!(ask(&kernel, EMPTY), 0);
+    assert_eq!(ask(&kernel, &def_with_rank(&encode_u128(1u128 << 64))), 2);
+    assert_eq!(ask(&kernel, &def_with_rank(&encode_u128(u128::MAX))), 2);
+    let mut rank_over_u128 = vec![0x80; 18];
+    rank_over_u128.push(0x04);
+    assert_eq!(ask(&kernel, &def_with_rank(&rank_over_u128)), 255);
+    let mut rank_20 = vec![0x80; 19];
+    rank_20.push(0x01);
+    assert_eq!(ask(&kernel, &def_with_rank(&rank_20)), 255);
+}

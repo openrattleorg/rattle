@@ -255,3 +255,32 @@ fn threads_read_nodes_while_their_neighbors_and_links_are_written() {
         }
     });
 }
+
+#[cfg(all(windows, not(miri)))]
+#[test]
+fn windows_munmap_releases_a_reservation_split_by_decommit() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualFree(at: *mut std::ffi::c_void, len: usize, how: u32) -> i32;
+    }
+    const DECOMMIT: u32 = 0x4000;
+    let len = 3 * 65_536;
+    // SAFETY: allocates a fresh 192 KiB reservation owned solely by this test.
+    let at = unsafe { super::windows::mmap(0, len, 0, 0, 0, 0) };
+    assert_ne!(at, usize::MAX);
+    // Split the single reservation into [COMMIT, RESERVE, COMMIT], as a failed recommit in madvise does.
+    // SAFETY: the middle 64 KiB lies inside the reservation allocated above.
+    assert_ne!(
+        unsafe { VirtualFree((at + 65_536) as *mut std::ffi::c_void, 65_536, DECOMMIT) },
+        0
+    );
+    // An interior address still must not release anything.
+    // SAFETY: probes an interior address of the live reservation.
+    assert_eq!(
+        unsafe { super::windows::munmap(at + 65_536, 2 * 65_536) },
+        -1
+    );
+    // Releasing from the reservation base must release the whole split reservation.
+    // SAFETY: releases the reservation allocated above.
+    assert_eq!(unsafe { super::windows::munmap(at, len) }, 0);
+}

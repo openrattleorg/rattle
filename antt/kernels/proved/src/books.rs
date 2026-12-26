@@ -237,7 +237,10 @@ pub fn put(out: &mut Vec<u8>, numbers: &[u64]) {
     }
 }
 
-pub fn answer(hand: &mut Hand, said: Result<(), Said>, out: &mut Vec<u8>) {
+/// Writes the reply for `said` and resets large arenas. Returns `false` if a post-reply
+/// arena reset hit `NoRoom` so the caller drops `hand` instead of returning it to the pool,
+/// while preserving the already-written reply (and any committed admission acknowledgment).
+pub fn answer(hand: &mut Hand, said: Result<(), Said>, out: &mut Vec<u8>) -> bool {
     let [steps, bytes] = hand.cost;
     match said {
         Ok(()) => out.push(0),
@@ -266,14 +269,24 @@ pub fn answer(hand: &mut Hand, said: Result<(), Said>, out: &mut Vec<u8>) {
             .filter(|k| kinds >> k & 1 == 1)
             .for_each(|k| put(out, &[(it & 3) << 2 | k, it >> 2]));
     }
+    let mut reusable = true;
     for (h, memo) in [
         (&mut hand.m.h, &mut hand.m.memo),
         (&mut hand.draft.h, &mut hand.draft.memo),
     ] {
         if store::used(h) > 1 << 24 {
-            store::reset(h, memo, 0);
+            if let Err(why) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store::reset(h, memo, 0);
+            })) {
+                if !why.is::<store::NoRoom>() {
+                    std::panic::resume_unwind(why);
+                }
+                reusable = false;
+                break;
+            }
         }
     }
+    reusable
 }
 
 /// The part that defines a built-in name. It is checked like any other.

@@ -94,11 +94,25 @@ pub fn uint(b: &[u8], pos: &mut usize) -> u64 {
     sum + x * scale
 }
 
+/// Skip a `u128` LEB128 varint (definition ranks take up to 19 bytes; last byte <= 3).
 fn skip_uint(b: &[u8], pos: &mut usize) {
-    while byte(b, pos) >= 128 {}
+    let mut x = byte(b, pos);
+    let mut count = 0u64;
+    while x >= 128 {
+        want(count < 18, NO_FRAME);
+        count += 1;
+        x = byte(b, pos);
+    }
+    want(count < 18 || x <= 3, NO_FRAME);
+}
+
+#[inline(always)]
+fn bound_count(b: &[u8], pos: &usize, n: u64, min_item_bytes: u64) {
+    want(n <= ((b.len() - *pos) as u64) / min_item_bytes, NO_FRAME);
 }
 
 fn uints(b: &[u8], pos: &mut usize, mut out: Vec<u64>, mut n: u64) -> Vec<u64> {
+    bound_count(b, pos, n, 1);
     while n > 0 {
         out.push(uint(b, pos));
         n -= 1;
@@ -113,6 +127,7 @@ fn list(b: &[u8], pos: &mut usize) -> Vec<u64> {
 
 fn text(b: &[u8], pos: &mut usize) -> Vec<u8> {
     let (mut n, mut out) = (uint(b, pos), Vec::new());
+    bound_count(b, pos, n, 1);
     while n > 0 {
         out.push(byte(b, pos));
         n -= 1;
@@ -122,6 +137,7 @@ fn text(b: &[u8], pos: &mut usize) -> Vec<u8> {
 
 fn payload(b: &[u8], pos: &mut usize) -> Vec<u64> {
     let (mut n, mut out) = (uint(b, pos), Vec::new());
+    bound_count(b, pos, n, 1);
     while n > 0 {
         out.push(byte(b, pos) as u64);
         n -= 1;
@@ -132,6 +148,7 @@ fn payload(b: &[u8], pos: &mut usize) -> Vec<u64> {
 /// How many names there are.
 fn texts(b: &[u8], pos: &mut usize) -> u64 {
     let count = uint(b, pos);
+    bound_count(b, pos, count, 1);
     let mut n = count;
     while n > 0 {
         text(b, pos);
@@ -193,6 +210,7 @@ fn level(b: &[u8], pos: &mut usize) -> Vec<u64> {
     let mut out = Vec::new();
     out.push(uint(b, pos));
     let pairs = uint(b, pos);
+    bound_count(b, pos, pairs, 2);
     uints(b, pos, out, 2 * pairs)
 }
 
@@ -206,6 +224,7 @@ fn told_level(b: &[u8], pos: &mut usize, told: &mut Told) -> u64 {
 }
 
 fn told_levels(b: &[u8], pos: &mut usize, told: &mut Told, mut n: u64) -> Vec<u64> {
+    bound_count(b, pos, n, 1);
     let mut out = Vec::new();
     while n > 0 {
         out.push(told_level(b, pos, told));
@@ -217,6 +236,7 @@ fn told_levels(b: &[u8], pos: &mut usize, told: &mut Told, mut n: u64) -> Vec<u6
 /// Label, child, label, child…
 fn labeled(known: &Names, b: &[u8], pos: &mut usize, told: &mut Told) -> Vec<u64> {
     let (mut n, mut out) = (uint(b, pos), Vec::new());
+    bound_count(b, pos, n, 2);
     while n > 0 {
         out.push(told_name(known, b, pos, told));
         out.push(uint(b, pos));
@@ -323,7 +343,7 @@ fn one_node(known: &Names, b: &[u8], pos: &mut usize, told: &mut Told) -> Node {
 
 fn all_nodes(known: &Names, b: &[u8], pos: &mut usize, told: &mut Told) -> Vec<Node> {
     let mut n = uint(b, pos);
-    want(n <= b.len() as u64, NO_FRAME);
+    bound_count(b, pos, n, 1);
     let mut out = Vec::with_capacity(n as usize);
     while n > 0 {
         out.push(one_node(known, b, pos, told));
@@ -334,6 +354,7 @@ fn all_nodes(known: &Names, b: &[u8], pos: &mut usize, told: &mut Told) -> Vec<N
 
 fn tele(known: &Names, b: &[u8], pos: &mut usize) -> Tele {
     let (mut n, mut names, mut roots) = (uint(b, pos), Vec::new(), Vec::new());
+    bound_count(b, pos, n, 2);
     while n > 0 {
         names.push(label(known, &text(b, pos)));
         roots.push(uint(b, pos));
@@ -344,6 +365,7 @@ fn tele(known: &Names, b: &[u8], pos: &mut usize) -> Tele {
 
 fn teles(known: &Names, b: &[u8], pos: &mut usize) -> Vec<Tele> {
     let (mut n, mut out) = (uint(b, pos), Vec::new());
+    bound_count(b, pos, n, 1);
     while n > 0 {
         out.push(tele(known, b, pos));
         n -= 1;
@@ -373,6 +395,7 @@ fn field(known: &Names, b: &[u8], pos: &mut usize) -> Field {
 
 fn all_fields(known: &Names, b: &[u8], pos: &mut usize) -> Vec<Field> {
     let (mut n, mut out) = (uint(b, pos), Vec::new());
+    bound_count(b, pos, n, 3);
     while n > 0 {
         out.push(field(known, b, pos));
         n -= 1;
@@ -392,6 +415,7 @@ fn con(known: &Names, b: &[u8], pos: &mut usize) -> Con {
 
 fn all_cons(known: &Names, b: &[u8], pos: &mut usize) -> Vec<Con> {
     let (mut n, mut out) = (uint(b, pos), Vec::new());
+    bound_count(b, pos, n, 5);
     while n > 0 {
         out.push(con(known, b, pos));
         n -= 1;

@@ -180,23 +180,39 @@ mod windows {
 
     /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all, and
     /// nothing goes unless `at` begins one. All of it is looked at first, since a heap keeps what is not given back.
+    /// A single reservation split into committed and decommitted regions (for example after a failed recommit in
+    /// `madvise`) still shares one `AllocationBase` and is released once by that base.
     pub unsafe fn munmap(at: usize, len: usize) -> i32 {
         for free in [false, true] {
             let mut seen = 0;
+            let mut cur_alloc: *mut c_void = std::ptr::null_mut();
             while seen < len {
                 let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
                 let from = (at + seen) as *mut c_void;
                 // SAFETY: it writes to `pages` alone, and says how much; the caller's range is mapped.
-                seen += unsafe {
+                let step = unsafe {
                     if VirtualQuery(from, pages.as_mut_ptr(), size_of::<Pages>()) == 0 {
                         return -1;
                     }
                     let pages = pages.assume_init();
-                    if pages.allocation != from || free && VirtualFree(from, 0, RELEASE) == 0 {
+                    if pages.len == 0 || (pages.allocation != from && pages.allocation != cur_alloc)
+                    {
                         return -1;
                     }
+                    if free
+                        && !cur_alloc.is_null()
+                        && pages.allocation != cur_alloc
+                        && VirtualFree(cur_alloc, 0, RELEASE) == 0
+                    {
+                        return -1;
+                    }
+                    cur_alloc = pages.allocation;
                     pages.len
                 };
+                seen += step;
+            }
+            if free && !cur_alloc.is_null() && unsafe { VirtualFree(cur_alloc, 0, RELEASE) } == 0 {
+                return -1;
             }
         }
         0
@@ -318,7 +334,9 @@ pub fn reset(a: &mut Arena, c: &mut Cells, bytes: usize) {
         a.size = KEPT;
     } else if used(a) > KEPT {
         // SAFETY: the same.
-        unsafe { madvise(a.base + KEPT, used(a) - KEPT, 4) };
+        if unsafe { madvise(a.base + KEPT, used(a) - KEPT, 4) } != 0 {
+            hint::no_room();
+        }
     }
     a.limit = bytes.min(a.most);
     (a.next, a.end, c.from, c.clean) = (a.base, a.base + bytes.min(a.size), a.base, a.base);
