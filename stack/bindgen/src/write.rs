@@ -105,35 +105,65 @@ fn keyword(kind: Kind) -> &'static str {
 
 impl<'a> Writer<'a> {
     /// Why no value of this type can lie in memory as Rattle would write it.
-    fn refusal(&self, kind: &Type) -> Option<String> {
+    fn refusal_inner(&self, kind: &Type, seen_names: &mut Vec<String>, seen_tags: &mut Vec<usize>) -> Option<String> {
         match kind {
             Type::Refused(reason) => Some(format!("it has {reason}")),
             Type::Void | Type::Function(_) => Some("it has a value of a type without a size".to_string()),
             Type::Scalar(_) | Type::Pointer { .. } => None,
-            Type::Named(name) => match self.header.typedefs.get(name) {
-                Some(kind) => self.refusal(kind),
-                None => Some(format!("the type `{name}` is unknown")),
-            },
-            Type::Array(of, _) => self.refusal(of),
-            Type::Tag(index) => match &self.header.tags[*index].body {
-                Body::Unknown => Some(format!("`{}` isn't defined", self.names[*index])),
-                Body::Refused(reason) => Some(format!("`{}` has {reason}", self.names[*index])),
-                Body::Constants { .. } => None,
-                Body::Fields(fields) => fields.iter().find_map(|(_, field)| self.refusal(field)),
-            },
+            Type::Named(name) => {
+                if seen_names.contains(name) {
+                    return Some(format!("the typedef `{name}` refers to itself"));
+                }
+                seen_names.push(name.clone());
+                let out = match self.header.typedefs.get(name) {
+                    Some(kind) => self.refusal_inner(kind, seen_names, seen_tags),
+                    None => Some(format!("the type `{name}` is unknown")),
+                };
+                seen_names.pop();
+                out
+            }
+            Type::Array(of, _) => self.refusal_inner(of, seen_names, seen_tags),
+            Type::Tag(index) => {
+                if seen_tags.contains(index) {
+                    return Some(format!("`{}` contains itself", self.names[*index]));
+                }
+                seen_tags.push(*index);
+                let out = match &self.header.tags[*index].body {
+                    Body::Unknown => Some(format!("`{}` isn't defined", self.names[*index])),
+                    Body::Refused(reason) => Some(format!("`{}` has {reason}", self.names[*index])),
+                    Body::Constants { .. } => None,
+                    Body::Fields(fields) => fields.iter().find_map(|(_, field)| self.refusal_inner(field, seen_names, seen_tags)),
+                };
+                seen_tags.pop();
+                out
+            }
         }
+    }
+
+    fn refusal(&self, kind: &Type) -> Option<String> {
+        self.refusal_inner(kind, &mut Vec::new(), &mut Vec::new())
     }
 
     /// Whether a value holds a union, or an array without a length. In memory that's settled, but not in a call's registers.
     fn has_union(&self, kind: &Type) -> bool {
+        self.has_union_inner(kind, &mut Vec::new())
+    }
+
+    fn has_union_inner(&self, kind: &Type, seen_tags: &mut Vec<usize>) -> bool {
         match self.header.resolve(kind) {
-            Type::Array(of, length) => length.unwrap_or(0) == 0 || self.has_union(of),
+            Type::Array(of, length) => length.unwrap_or(0) == 0 || self.has_union_inner(of, seen_tags),
             Type::Tag(index) => {
-                let tag = &self.header.tags[*index];
-                match &tag.body {
-                    Body::Fields(fields) => tag.kind == Kind::Union || fields.is_empty() || fields.iter().any(|(_, field)| self.has_union(field)),
-                    _ => false,
+                if seen_tags.contains(index) {
+                    return true;
                 }
+                seen_tags.push(*index);
+                let tag = &self.header.tags[*index];
+                let out = match &tag.body {
+                    Body::Fields(fields) => tag.kind == Kind::Union || fields.is_empty() || fields.iter().any(|(_, field)| self.has_union_inner(field, seen_tags)),
+                    _ => false,
+                };
+                seen_tags.pop();
+                out
             }
             _ => false,
         }

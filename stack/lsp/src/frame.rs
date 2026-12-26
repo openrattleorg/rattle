@@ -12,15 +12,21 @@ pub const MAX_BODY: usize = 64 << 20;
 
 /// The longest header line that is read.
 const MAX_LINE: u64 = 4096;
+/// The most header lines accepted in one message.
+const MAX_HEADERS: usize = 64;
 
 /// The next body, or `None` at the end of the input.
 pub fn read(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut length = None;
+    let mut headers = 0usize;
     loop {
         let mut line = Vec::new();
         input.by_ref().take(MAX_LINE).read_until(b'\n', &mut line)?;
         if line.is_empty() {
-            return Ok(None);
+            if headers == 0 {
+                return Ok(None);
+            }
+            return Err(invalid("unexpected EOF in headers"));
         }
         if line.last() != Some(&b'\n') {
             return Err(invalid("a header line that does not end"));
@@ -30,19 +36,40 @@ pub fn read(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         if line.is_empty() {
             break;
         }
+        headers += 1;
+        if headers > MAX_HEADERS {
+            return Err(invalid("too many header lines"));
+        }
         let Some((name, value)) = line.split_once(':') else {
             return Err(invalid("a header line without a colon"));
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
-            length = Some(value.trim().parse::<usize>().map_err(|_| invalid("a bad Content-Length"))?);
+            if length.is_some() {
+                return Err(invalid("duplicate Content-Length"));
+            }
+            let raw = value.trim();
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("a bad Content-Length"));
+            }
+            length = Some(raw.parse::<usize>().map_err(|_| invalid("a bad Content-Length"))?);
         }
     }
     let length = length.ok_or_else(|| invalid("a message without Content-Length"))?;
     if length > MAX_BODY {
         return Err(invalid("a message that is too long"));
     }
-    let mut body = vec![0; length];
-    input.read_exact(&mut body)?;
+    let mut body = Vec::new();
+    let mut left = length;
+    let mut chunk = [0u8; 65_536];
+    while left > 0 {
+        let want = left.min(chunk.len());
+        let got = input.read(&mut chunk[..want])?;
+        if got == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated body"));
+        }
+        body.extend_from_slice(&chunk[..got]);
+        left -= got;
+    }
     Ok(Some(body))
 }
 

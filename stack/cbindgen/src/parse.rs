@@ -119,6 +119,7 @@ struct Reader<'a> {
     at: usize,
     end: usize,
     depth: usize,
+    too_deep: &'a std::cell::Cell<bool>,
 }
 
 /// The tokens as text, for a reason that names them.
@@ -258,7 +259,9 @@ impl<'a> Reader<'a> {
                 self.at += 1;
                 let inner = self.eat_sign('!');
                 if let Some(inside) = self.group('[') && !inner {
-                    found.add(inside);
+                    if found.add(inside).is_err() {
+                        self.too_deep.set(true);
+                    }
                 }
             } else {
                 return found;
@@ -745,15 +748,22 @@ impl<'a> Reader<'a> {
 }
 
 impl Attributes {
-    fn add(&mut self, mut inside: Reader<'_>) {
+    fn add(&mut self, inside: Reader<'_>) -> Result<(), String> {
+        self.add_depth(inside, 0)
+    }
+
+    fn add_depth(&mut self, mut inside: Reader<'_>, depth: usize) -> Result<(), String> {
+        if depth >= MAX_DEPTH {
+            return Err("attributes are nested too deeply".to_string());
+        }
         if inside.is_word(0, "unsafe") && inside.is_sign(1, '(') {
             inside.at += 1;
             if let Some(held) = inside.group('(') {
-                self.add(held);
+                return self.add_depth(held, depth + 1);
             }
-            return;
+            return Ok(());
         }
-        let Some(name) = inside.word() else { return };
+        let Some(name) = inside.word() else { return Ok(()) };
         let value = if inside.eat_sign('=') { inside.token(0) } else { None };
         match name.as_str() {
             "no_mangle" => self.export = Some(None),
@@ -774,7 +784,7 @@ impl Attributes {
             }
             "test" => self.test = true,
             "repr" => {
-                let Some(mut words) = inside.group('(') else { return };
+                let Some(mut words) = inside.group('(') else { return Ok(()) };
                 while words.at < words.end {
                     let word = text_of(words.until(',').rest());
                     words.eat_sign(',');
@@ -792,11 +802,11 @@ impl Attributes {
                 }
             }
             "cfg_attr" => {
-                let Some(mut words) = inside.group('(') else { return };
+                let Some(mut words) = inside.group('(') else { return Ok(()) };
                 let condition = text_of(words.until(',').rest());
                 let mut held = Attributes { docs: Vec::new(), repr: Vec::new(), export: None, path: None, condition: None, test: false };
                 while words.eat_sign(',') {
-                    held.add(words.until(','));
+                    held.add_depth(words.until(','), depth + 1)?;
                 }
                 if held.export.is_some() || !held.repr.is_empty() || held.path.is_some() || held.condition.is_some() {
                     self.condition = Some(format!("cfg({condition})"));
@@ -805,11 +815,17 @@ impl Attributes {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
 pub fn read(source: &str) -> Result<Module, String> {
     let tokens = lex::read(source)?;
     let ends = lex::pairs(&tokens)?;
-    Ok(Reader { tokens: &tokens, ends: &ends, at: 0, end: tokens.len(), depth: 0 }.module(false))
+    let too_deep = std::cell::Cell::new(false);
+    let module = Reader { tokens: &tokens, ends: &ends, at: 0, end: tokens.len(), depth: 0, too_deep: &too_deep }.module(false);
+    if too_deep.get() {
+        return Err("attributes are nested too deeply".to_string());
+    }
+    Ok(module)
 }

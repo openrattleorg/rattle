@@ -188,9 +188,14 @@ pub fn evaluate(tokens: Vec<Token>, header: Header) -> (Option<Value>, Header) {
 }
 
 impl Header {
-    /// A type with the typedefs at its top taken away.
+    /// A type with the typedefs at its top taken away (bounded against typedef cycles).
     pub fn resolve<'a>(&'a self, mut kind: &'a Type) -> &'a Type {
+        let mut seen: Vec<&'a str> = Vec::new();
         while let Type::Named(name) = kind {
+            if seen.contains(&name.as_str()) {
+                return kind;
+            }
+            seen.push(name.as_str());
             match self.typedefs.get(name) {
                 Some(target) => kind = target,
                 None => return kind,
@@ -201,6 +206,12 @@ impl Header {
 
     /// Its size and alignment in bytes, on a system with 64-bit pointers and `long`s.
     pub fn layout(&self, kind: &Type) -> Option<(u64, u64)> {
+        let mut seen_names = Vec::new();
+        let mut seen_tags = Vec::new();
+        self.layout_inner(kind, &mut seen_names, &mut seen_tags)
+    }
+
+    fn layout_inner(&self, kind: &Type, seen_names: &mut Vec<String>, seen_tags: &mut Vec<usize>) -> Option<(u64, u64)> {
         match kind {
             Type::Void | Type::Function(_) | Type::Refused(_) => None,
             Type::Scalar(name) => {
@@ -212,30 +223,46 @@ impl Header {
                 };
                 Some((size, size))
             }
-            Type::Named(name) => self.layout(self.typedefs.get(name)?),
+            Type::Named(name) => {
+                if seen_names.contains(name) {
+                    return None;
+                }
+                seen_names.push(name.clone());
+                let out = self.layout_inner(self.typedefs.get(name)?, seen_names, seen_tags);
+                seen_names.pop();
+                out
+            }
             Type::Pointer { .. } => Some((8, 8)),
             Type::Array(of, length) => {
-                let (size, align) = self.layout(of)?;
+                let (size, align) = self.layout_inner(of, seen_names, seen_tags)?;
                 Some((size.checked_mul(length.unwrap_or(0))?, align))
             }
-            Type::Tag(index) => match &self.tags[*index].body {
-                Body::Unknown | Body::Refused(_) => None,
-                Body::Constants { of, .. } => self.layout(&Type::Scalar(*of)),
-                Body::Fields(fields) => {
-                    let mut size: u64 = 0;
-                    let mut align = 1;
-                    for (_, field) in fields {
-                        let (field_size, field_align) = self.layout(field)?;
-                        align = align.max(field_align);
-                        if self.tags[*index].kind == Kind::Union {
-                            size = size.max(field_size);
-                        } else {
-                            size = size.checked_next_multiple_of(field_align)?.checked_add(field_size)?;
-                        }
-                    }
-                    Some((size.checked_next_multiple_of(align)?, align))
+            Type::Tag(index) => {
+                if seen_tags.contains(index) {
+                    return None;
                 }
-            },
+                seen_tags.push(*index);
+                let out = match &self.tags[*index].body {
+                    Body::Unknown | Body::Refused(_) => None,
+                    Body::Constants { of, .. } => self.layout_inner(&Type::Scalar(*of), seen_names, seen_tags),
+                    Body::Fields(fields) => {
+                        let mut size: u64 = 0;
+                        let mut align = 1;
+                        for (_, field) in fields {
+                            let (field_size, field_align) = self.layout_inner(field, seen_names, seen_tags)?;
+                            align = align.max(field_align);
+                            if self.tags[*index].kind == Kind::Union {
+                                size = size.max(field_size);
+                            } else {
+                                size = size.checked_next_multiple_of(field_align)?.checked_add(field_size)?;
+                            }
+                        }
+                        Some((size.checked_next_multiple_of(align)?, align))
+                    }
+                };
+                seen_tags.pop();
+                out
+            }
         }
     }
 }

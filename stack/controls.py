@@ -69,7 +69,7 @@ CONTROLS = [
      "if argument.param() != *param {", "if argument.param() != *param && at == 0 {",
      "arguments_have_to_match_the_parameters"),
     ("gpu-core", "gpu-core/src/signature.rs",
-     'rest.strip_prefix("//") {', 'rest.strip_prefix("//!") {',
+     "Some('/') => {", "Some('!') => {",
      "a_kernels_parameters_are_those_of_its_entry"),
     ("ui", "ui/src/diff.rs",
      "chain(new.children()).any", "chain(new.children()).all",

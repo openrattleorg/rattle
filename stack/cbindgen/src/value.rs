@@ -148,7 +148,9 @@ impl Reader<'_> {
             if self.shifted && value.ty.is_none() {
                 return None;
             }
-            value = Value { number: ty.0 + (value.number - ty.0).rem_euclid(ty.1 - ty.0 + 1), ty: Some(ty) };
+            let span = ty.1 - ty.0 + 1;
+            let num = ((value.number.rem_euclid(span)) - ty.0.rem_euclid(span)).rem_euclid(span);
+            value = Value { number: ty.0 + num, ty: Some(ty) };
         }
         Some(value)
     }
