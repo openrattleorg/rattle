@@ -28,7 +28,8 @@
 //!   fenced code, `code` spans and links;
 //! - a link goes to an item of the crate that its path names from where the
 //!   comment is, or to an `http` or `https` address, and any other bracket
-//!   stays text;
+//!   stays text; enum variants and public named struct fields have their
+//!   own anchors under their type;
 //! - the search list has every module and item that has a place on a page,
 //!   with its address, and the search script adds text only;
 //! - each public module gets its own page, linked from its parent's, and a
@@ -37,8 +38,7 @@
 //!   `NAME/mod.rs`) stops the run before any page is written, and the
 //!   pages never go inside the crate's `src`.
 //!
-//! Not read: `#[path]` on a module, `/** */` doc comments, `pub use`, and
-//! struct fields and enum variants on their own.
+//! Not read: `#[path]` on a module, `/** */` doc comments, or `pub use`.
 
 pub mod links;
 pub mod page;

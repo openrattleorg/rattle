@@ -33,8 +33,11 @@ def main():
                        env={**os.environ, "STACK_OUT": str(out)})
         source = tmp / "sample" / "src"
         source.mkdir(parents=True)
-        (source / "lib.rs").write_text("//! See [`part::Gear`].\npub mod part;\n/// <img src=x> Turns.\npub fn turn() {}\n")
-        (source / "part.rs").write_text("/// Has teeth.\npub struct Gear {}\n")
+        (source / "lib.rs").write_text(
+            "//! See [`part::Gear`], [`part::Gear::teeth`] and [`part::Mode::Slow`].\npub mod part;\n"
+            "/// <img src=x> Turns.\npub fn turn() {}\n"
+        )
+        (source / "part.rs").write_text("/// Has teeth.\npub struct Gear { pub teeth: u8 }\npub enum Mode { Slow }\n")
         pages = tmp / "pages"
         subprocess.run([str(out / "docs"), str(tmp / "sample"), str(pages)], check=True, stdout=subprocess.DEVNULL)
         chrome = Chrome(tmp / "profile")
@@ -52,7 +55,7 @@ def main():
             chrome.evaluate("document.querySelector('#results a').click()")
             chrome.wait("location.hash + document.querySelectorAll('#results li').length", "#fn.turn0", "a result on this page")
             chrome.evaluate(TYPE % "sample")
-            chrome.wait(FOUND, "sample sample::part sample::turn sample::part::Gear", "a search for the crate")
+            chrome.wait(FOUND, "sample sample::part sample::turn sample::part::Gear sample::part::Mode", "a search for the crate")
             chrome.evaluate(KEY % "/")
             chrome.evaluate("document.querySelector('input').focus()")
             chrome.evaluate(KEY % "Escape")
@@ -61,6 +64,12 @@ def main():
             chrome.wait(FOUND, "sample::part::Gear", "another search")
             chrome.evaluate("document.querySelector('#results a').click()")
             chrome.wait("location.href", (pages / "sample.part.html").as_uri() + "#struct.Gear", "a result on another page")
+            for anchor, name in [("field.Gear.teeth", "teeth"), ("variant.Mode.Slow", "Slow")]:
+                chrome.page("Page.navigate", {"url": (pages / "index.html").as_uri()})
+                link = f"document.querySelector('p a[href=\"sample.part.html#{anchor}\"]')"
+                chrome.wait(f"Boolean({link})", True, f"the {name} link")
+                chrome.evaluate(f"{link}.click()")
+                chrome.wait("document.querySelector(':target')?.textContent", name, f"the {name} anchor")
         finally:
             chrome.close()
     print("ok search and links in Chrome")

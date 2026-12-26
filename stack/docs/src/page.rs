@@ -12,7 +12,7 @@
 
 use crate::links::{self, Links, Place};
 use crate::search;
-use crate::source::{Item, Module};
+use crate::source::{Item, Member, Module};
 
 /// The file a module's page is written to: `index.html` for the crate's
 /// root (`path` empty), else the crate's name and the module path joined
@@ -197,6 +197,11 @@ pub fn anchor(item: &Item) -> String {
     format!("{}.{}", item.kind, item.name.replace("::", "."))
 }
 
+/// The anchor of a variant or field, scoped to its type.
+pub fn member_anchor(item: &Item, member: &Member) -> String {
+    format!("{}.{}.{}", member.kind, item.name, member.name)
+}
+
 /// The page of the module at `path` in crate `krate`.
 pub fn render(krate: &str, path: &[String], module: &Module, links: &Links) -> String {
     let full = std::iter::once(krate.to_string()).chain(path.iter().cloned()).collect::<Vec<_>>().join("::");
@@ -228,13 +233,23 @@ pub fn render(krate: &str, path: &[String], module: &Module, links: &Links) -> S
         out.push_str("<h2>Items</h2>\n");
         for item in items {
             out.push_str(&format!(
-                "<section id=\"{}\">\n<h3><code>{}</code> {}</h3>\n<pre><code>{}</code></pre>\n{}</section>\n",
+                "<section id=\"{}\">\n<h3><code>{}</code> {}</h3>\n<pre><code>{}</code></pre>\n{}",
                 escape(&anchor(item)),
                 escape(&item.kind),
                 escape(&item.name),
                 escape(&item.signature),
                 doc_html(&item.doc, &Place { links, module: path, owner: links::owner(item) })
             ));
+            if !item.members.is_empty() {
+                let name = if item.kind == "enum" { "Variants" } else { "Fields" };
+                out.push_str(&format!("<h4>{name}</h4>\n<ul>\n"));
+                for member in &item.members {
+                    out.push_str(&format!("<li id=\"{}\"><code>{}</code></li>\n",
+                        escape(&member_anchor(item, member)), escape(&member.name)));
+                }
+                out.push_str("</ul>\n");
+            }
+            out.push_str("</section>\n");
         }
     }
     out.push_str("</body>\n</html>\n");

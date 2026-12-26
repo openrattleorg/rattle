@@ -37,7 +37,11 @@ impl Links {
             for item in page::items(module) {
                 let mut full = path.clone();
                 full.push(item.name.clone());
-                links.add(full.join("::"), &item.kind, format!("{file}#{}", page::anchor(item)));
+                let full = full.join("::");
+                links.add(full.clone(), &item.kind, format!("{file}#{}", page::anchor(item)));
+                for member in &item.members {
+                    links.add(format!("{full}::{}", member.name), member.kind, format!("{file}#{}", page::member_anchor(item, member)));
+                }
             }
         }
         links
@@ -58,6 +62,8 @@ fn kinds_of(word: &str) -> Option<&'static [&'static str]> {
         "fn" | "function" | "method" => &["fn"],
         "struct" => &["struct"],
         "enum" => &["enum"],
+        "variant" => &["variant"],
+        "field" => &["field"],
         "trait" => &["trait"],
         "const" | "constant" => &["const"],
         "static" => &["static"],

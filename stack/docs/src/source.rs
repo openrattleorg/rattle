@@ -33,6 +33,14 @@ pub struct Item {
     pub signature: String,
     /// Its `///` lines, without the marker.
     pub doc: String,
+    /// Its enum variants or public named struct fields, in source order.
+    pub members: Vec<Member>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub kind: &'static str,
+    pub name: String,
 }
 
 const KINDS: [&str; 8] = ["fn", "struct", "enum", "trait", "const", "static", "type", "mod"];
@@ -223,6 +231,90 @@ struct Pending {
     brackets: i32,
 }
 
+/// The blanked code inside a public struct or enum's braces.
+struct TypeBody {
+    item: usize,
+    braces: usize,
+    code: String,
+}
+
+impl TypeBody {
+    fn read(mut self, code: &[char], module: &mut Module) -> Option<Self> {
+        for &c in code {
+            match c {
+                '{' => self.braces += 1,
+                '}' => {
+                    self.braces -= 1;
+                    if self.braces == 0 {
+                        let item = &mut module.items[self.item];
+                        let kind = if item.kind == "struct" { "field" } else { "variant" };
+                        item.members = members(&self.code, kind);
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            self.code.push(c);
+        }
+        self.code.push('\n');
+        Some(self)
+    }
+}
+
+/// One member name, after any attributes and, for fields, plain `pub`.
+fn member(entry: &str, kind: &'static str) -> Option<Member> {
+    let mut entry = entry.trim_start();
+    while let Some(attr) = entry.strip_prefix("#[") {
+        let mut depth = 1;
+        let end = attr.char_indices().find_map(|(i, c)| {
+            if c == '[' {
+                depth += 1;
+            } else if c == ']' {
+                depth -= 1;
+            }
+            (depth == 0).then_some(i)
+        })?;
+        entry = attr[end + 1..].trim_start();
+    }
+    if kind == "field" {
+        entry = entry.strip_prefix("pub")?;
+        if !entry.starts_with(char::is_whitespace) {
+            return None;
+        }
+        entry = entry.trim_start();
+    }
+    let name: String = entry.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    if name.is_empty() || (kind == "field" && !entry[name.len()..].trim_start().starts_with(':')) {
+        return None;
+    }
+    Some(Member { kind, name })
+}
+
+/// Separate members at commas outside their attributes, payloads and types.
+fn members(body: &str, kind: &'static str) -> Vec<Member> {
+    let mut out = Vec::new();
+    let mut closes = Vec::new();
+    let mut start = 0;
+    for (i, c) in body.char_indices() {
+        match c {
+            '(' => closes.push(')'),
+            '[' => closes.push(']'),
+            '{' => closes.push('}'),
+            '<' if closes.last() == Some(&'>')
+                || (closes.is_empty() && (kind == "field" || body[..i].ends_with("::"))) => closes.push('>'),
+            '>' if body[..i].ends_with('-') => {} // A function type's return arrow.
+            ',' if closes.is_empty() => {
+                out.extend(member(&body[start..i], kind));
+                start = i + 1;
+            }
+            _ if closes.last() == Some(&c) => { closes.pop(); }
+            _ => {}
+        }
+    }
+    out.extend(member(&body[start..], kind));
+    out
+}
+
 /// Reads one source file.
 pub fn parse(text: &str) -> Module {
     let mut module = Module::default();
@@ -231,6 +323,7 @@ pub fn parse(text: &str) -> Module {
     let mut doc: Vec<String> = Vec::new();
     let mut module_doc: Vec<String> = Vec::new();
     let mut pending: Option<Pending> = None;
+    let mut type_body: Option<TypeBody> = None;
     let mut impl_type: Option<String> = None;
     for raw in text.lines() {
         let chars: Vec<char> = raw.chars().collect();
@@ -241,8 +334,10 @@ pub fn parse(text: &str) -> Module {
         let code_text: String = code.iter().collect();
         let trimmed = raw.trim();
 
-        if let Some(item) = pending.take() {
-            pending = step(&mut module, item, &chars, &code);
+        if let Some(body) = type_body.take() {
+            type_body = body.read(&code, &mut module);
+        } else if let Some(item) = pending.take() {
+            pending = step(&mut module, item, &chars, &code, &mut type_body);
         } else if starts_in_code && at == 0 && doc_text(trimmed, "//!").is_some() {
             module_doc.push(doc_text(trimmed, "//!").unwrap_or("").to_string());
         } else if starts_in_code && doc_text(trimmed, "///").is_some() {
@@ -258,7 +353,7 @@ pub fn parse(text: &str) -> Module {
             if let Some((kind, name)) = item_head(code_trim).filter(|(kind, _)| at == 0 || (in_impl && kind == "fn")) {
                 let method_of = if at == 0 { None } else { impl_type.clone() };
                 let item = Pending { method_of, kind, name, lines: Vec::new(), doc: doc.join("\n"), brackets: 0 };
-                pending = step(&mut module, item, &chars, &code);
+                pending = step(&mut module, item, &chars, &code, &mut type_body);
             }
             doc.clear();
         }
@@ -283,11 +378,16 @@ pub fn parse(text: &str) -> Module {
 
 /// Adds one line to `item`: finished when its declaration ends on it (or
 /// it reached `MAX_SIGNATURE_LINES`), else handed back to read on.
-fn step(module: &mut Module, mut item: Pending, chars: &[char], code: &[char]) -> Option<Pending> {
+fn step(module: &mut Module, mut item: Pending, chars: &[char], code: &[char], type_body: &mut Option<TypeBody>) -> Option<Pending> {
     match declaration_end(code, &item.kind, &mut item.brackets) {
         Some(end) => {
             item.lines.push(chars[..end].iter().collect());
+            let read_body = code[end] == '{' && matches!(item.kind.as_str(), "struct" | "enum");
+            let item_index = module.items.len();
             finish(module, item, Some(code[end]));
+            if read_body {
+                *type_body = TypeBody { item: item_index, braces: 1, code: String::new() }.read(&code[end + 1..], module);
+            }
             None
         }
         None if item.lines.len() + 1 >= MAX_SIGNATURE_LINES => {
@@ -313,5 +413,5 @@ fn finish(module: &mut Module, item: Pending, end: Option<char>) {
         Some(ty) => format!("{ty}::{}", item.name),
         None => item.name,
     };
-    module.items.push(Item { kind: item.kind, name, signature: dedent(&item.lines), doc: item.doc.trim().to_string() });
+    module.items.push(Item { kind: item.kind, name, signature: dedent(&item.lines), doc: item.doc.trim().to_string(), members: Vec::new() });
 }

@@ -328,3 +328,58 @@ fn a_search_finds_names_the_best_match_first() {
     ];
     assert_eq!(found.lines().collect::<Vec<_>>(), want);
 }
+
+#[test]
+fn public_type_members_have_links_on_their_types_page() {
+    let root = source::parse("//! See [types::Choice::Value] and [types::Point::x].\npub mod types;");
+    let types = source::parse(
+        r#"
+pub enum Choice {
+    Empty,
+    Value(Result<u8, u16>),
+    Named { left: u8, right: u8 },
+}
+pub struct Point<T> {
+    #[allow(dead_code)]
+    pub x: Result<T, u8>,
+    pub y: fn(u8) -> u8,
+    private: T,
+    pub(crate) restricted: T,
+}
+pub enum Compact { First, Last }
+"#,
+    );
+    let modules = vec![(vec![], root), (path("types"), types)];
+    let links = Links::new("k", &modules);
+    let home = page::render("k", &modules[0].0, &modules[0].1, &links);
+    let members = page::render("k", &modules[1].0, &modules[1].1, &links);
+    for (name, anchor) in [("types::Choice::Value", "variant.Choice.Value"), ("types::Point::x", "field.Point.x")] {
+        assert!(home.contains(&format!("<a href=\"k.types.html#{anchor}\">{name}</a>")), "{name}");
+    }
+    for anchor in [
+        "variant.Choice.Empty", "variant.Choice.Value", "variant.Choice.Named", "field.Point.x",
+        "field.Point.y", "variant.Compact.First", "variant.Compact.Last",
+    ] {
+        assert!(members.contains(&format!("id=\"{anchor}\"")), "expected {anchor}");
+    }
+    for anchor in ["field.Point.private", "field.Point.restricted", "field.Choice.left"] {
+        assert!(!members.contains(anchor), "unexpected {anchor}");
+    }
+}
+
+#[test]
+fn variant_and_method_with_the_same_name_remain_distinct() {
+    let module = source::parse(
+        "pub enum Choice { Same, Other }\nimpl Choice {\n    pub fn Same() -> Self { Self::Other }\n}\n",
+    );
+    let modules = vec![(vec![], module)];
+    let links = Links::new("k", &modules);
+    let place = Place { links: &links, module: &[], owner: Some("Choice") };
+    assert_eq!(place.href("Choice::Same"), None);
+    assert_eq!(place.href("Choice::Same()"), Some("index.html#fn.Choice.Same"));
+    assert_eq!(place.href("variant@Self::Same"), Some("index.html#variant.Choice.Same"));
+    assert_eq!(place.href("Self::Other"), Some("index.html#variant.Choice.Other"));
+    let html = page::render("k", &[], &modules[0].1, &links);
+    assert!(html.contains("id=\"fn.Choice.Same\""));
+    assert!(html.contains("id=\"variant.Choice.Same\""));
+}
