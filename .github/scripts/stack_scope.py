@@ -45,7 +45,8 @@ PER_PART = 300
 # Files outside stack/ that decide how the controls run: changing one runs them all.
 RUNS_ALL = {".github/workflows/antt.yml", ".github/scripts/stack_scope.py", ".github/scripts/stack_browser.py"}
 # In stack/, but no crate builds or reads them, so no control can notice them.
-NO_CONTROL = ("stack/cargo-rattle/", "stack/README.md")
+# `stack/db-proofs/` is a standalone Bazel crate checked by `crypto-proofs.yml`.
+NO_CONTROL = ("stack/cargo-rattle/", "stack/db-proofs/", "stack/README.md")
 # What a test says when it opens Chrome: with stack/chrome.py, or with a finder of its own.
 OPENS_BROWSER = re.compile(r"^from chrome import|^import chrome\b|\bbrowser\(\)", re.M)
 # Folders with a browser test and no crate.

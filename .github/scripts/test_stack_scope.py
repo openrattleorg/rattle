@@ -135,13 +135,14 @@ class SharedFiles(unittest.TestCase):
         self.assertEqual(S.changed_crates(test_sh, test_sh), set())
 
     def test_no_crate_reads_what_no_control_can_notice(self):
-        self.assertEqual(S.scope(["stack/cargo-rattle/cargo-rattle", "stack/README.md"], GRAPH), set())
+        self.assertEqual(S.scope(["stack/cargo-rattle/cargo-rattle", "stack/db-proofs/BUILD.bazel", "stack/README.md"], GRAPH), set())
         graph = S.crates((ROOT / "stack/test.sh").read_text(encoding="utf-8"))
         self.assertNotIn("cargo-rattle", graph)
+        self.assertNotIn("db-proofs", graph)
         readers = [ROOT / "stack/test.sh"]
         readers += [f for folder in graph for f in (ROOT / "stack" / folder).rglob("*") if f.suffix in (".rs", ".rt")]
         for f in readers:
-            self.assertNotRegex(f.read_text(encoding="utf-8"), r"cargo-rattle/|\.\./\.\./README", str(f))
+            self.assertNotRegex(f.read_text(encoding="utf-8"), r"cargo-rattle/|db-proofs/|\.\./\.\./README", str(f))
 
 
 class Plan(unittest.TestCase):
