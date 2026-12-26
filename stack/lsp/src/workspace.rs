@@ -250,6 +250,10 @@ impl Workspace {
         let name = &decl.name;
         let names = [format!("{name}.rt"), format!("{name}.rs"), format!("{name}/mod.rt"), format!("{name}/mod.rs")];
         let file = names.iter().map(|n| inside.join(n)).find(|p| self.has(p))?;
+        // A module path can cross a link even when the file declaring it is ours.
+        if !self.open.contains_key(&file) && !self.holds(&file) {
+            return None;
+        }
         Some(Found { path: file, at: 0..0, code: format!("mod {name}"), docs: decl.docs.clone() })
     }
 }

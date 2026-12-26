@@ -74,16 +74,19 @@ fn reach(source: &Source, token: usize) -> Reach {
     Reach::Plain
 }
 
+/// The preceding name in a path, also across the braces of a use item.
+fn prefix(source: &Source, token: usize) -> Option<usize> {
+    if token >= 3 && source.is(token - 2, "::") && source.word(token - 3).is_some() {
+        return Some(token - 3);
+    }
+    let open = source.opening(token).filter(|&o| starts_group(source, o))?;
+    Some(open - 3)
+}
+
 /// `a` of `a::b::name`, unless the file declares that itself.
 pub fn first_of_path(source: &Source, mut token: usize) -> Option<&str> {
-    loop {
-        if token >= 3 && source.is(token - 2, "::") && source.word(token - 3).is_some() {
-            token -= 3;
-        } else if let Some(open) = source.opening(token).filter(|&o| starts_group(source, o)) {
-            token = open;
-        } else {
-            break;
-        }
+    while let Some(before) = prefix(source, token) {
+        token = before;
     }
     source.word(token).filter(|first| !source.decls.iter().any(|d| d.what == What::Mod && d.name == *first))
 }
@@ -95,6 +98,10 @@ pub enum Named {
     Variable(usize),
     /// Which of the file's `decls` it declares.
     Declared(usize),
+    /// The local name of a use item, by the token after `as`.
+    Alias(usize),
+    /// The second name of `alias::name`, with the same token as above.
+    ThroughAlias(usize),
     Other(Key),
 }
 
@@ -112,7 +119,7 @@ pub fn token_at(source: &Source, offset: usize) -> Option<(usize, &str)> {
     near.find_map(|i| Some((i, source.word(i).filter(|_| touches(&source.tokens[i]))?)))
 }
 
-/// What a word is, or `None` for a name of AnTT, of a macro's rule or after `as`.
+/// What a word is, or `None` for a name of AnTT or of a macro's rule.
 pub fn named(source: &Source, token: usize) -> Option<Named> {
     let name = source.word(token)?;
     let at = source.tokens[token].start;
@@ -121,8 +128,11 @@ pub fn named(source: &Source, token: usize) -> Option<Named> {
     }
     let before = token.checked_sub(1);
     let is_fragment = token >= 3 && source.is(token - 1, ":") && source.is(token - 3, "$");
-    if is_fragment || before.is_some_and(|b| source.is(b, "$") || (source.word(b) == Some("as") && source.in_import(at))) {
+    if is_fragment || before.is_some_and(|b| source.is(b, "$")) {
         return None;
+    }
+    if before.is_some_and(|b| source.word(b) == Some("as")) && source.in_import(at) {
+        return source.alias(token).map(Named::Alias);
     }
     let in_clause = source.in_clause(at);
     if in_clause && is_part(source, token) {
@@ -139,19 +149,43 @@ pub fn named(source: &Source, token: usize) -> Option<Named> {
     let is_macro = source.is(token + 1, "!") && !source.is(token + 1, "!=");
     let is_path = source.is(token + 1, "::");
     if (reach == Reach::Plain || in_clause || is_label) && !is_macro {
+        let alias = if reach == Reach::Plain && !in_clause && !source.in_import(at) && !source.in_attribute(at) {
+            source.alias(token)
+        } else {
+            None
+        };
         let live = source.binds.iter().enumerate();
         let live = live.filter(|(_, b)| b.name == name && (b.at.start == at || b.live.contains(&at)));
         let live = live.filter(|(_, b)| if b.is_type {
             !in_clause && !source.in_import(at) && !source.in_attribute(at) && (!is_label || in_where(source, token))
         } else {
-            !is_path && !is_label
+            !is_path && !is_label && (b.at.start == at || alias.is_none() || source.is_value(token) || is_shorthand(source, token))
         });
         // The variable itself, if this is where it starts, or else the last one before.
         if let Some((bind, _)) = live.max_by_key(|(_, b)| (b.at.start == at, b.at.start)) {
             return Some(Named::Variable(bind));
         }
+        if let Some(local) = alias {
+            return Some(Named::Alias(local));
+        }
+    }
+    // Ask only about the first word of a path. A type parameter can hide an import.
+    if !in_clause && !is_macro && token >= 3 && source.is(token - 2, "::")
+        && !(token >= 5 && source.is(token - 5, "::"))
+        && let Some(Named::Alias(local)) = named(source, token - 3)
+    {
+        return Some(Named::ThroughAlias(local));
     }
     (!in_clause).then_some(Named::Other(Key { reach, is_macro }))
+}
+
+/// Whether it is the `x` of `Point { x, y }`.
+pub fn is_shorthand(source: &Source, token: usize) -> bool {
+    let starts = token > 0 && (source.is(token - 1, "{") || source.is(token - 1, ",") || matches!(source.word(token - 1), Some("ref" | "mut")));
+    if !starts || !(source.is(token + 1, ",") || source.is(token + 1, "}")) {
+        return false;
+    }
+    source.in_fields(token)
 }
 
 /// A later predicate in a where clause looks like a field label: `, T: Bound`.
@@ -183,6 +217,17 @@ fn starts_group(source: &Source, open: usize) -> bool {
     open >= 3 && source.is(open, "{") && source.is(open - 2, "::") && source.in_import(source.tokens[open].start)
 }
 
+/// The name before `as`. In `use a::{self as b}` it is the name of the group.
+fn original(source: &Source, local: usize) -> usize {
+    let word = local - 2;
+    if source.word(word) == Some("self")
+        && let Some(open) = source.opening(word).filter(|&o| starts_group(source, o))
+    {
+        return open - 3;
+    }
+    word
+}
+
 /// A declaration that a name could mean, wherever that name is.
 pub struct Declared {
     pub found: Found,
@@ -192,12 +237,21 @@ pub struct Declared {
 
 /// Every declaration of a name in some files.
 pub fn declared(workspace: &mut Workspace, files: Vec<PathBuf>, name: &str) -> Vec<Declared> {
+    declared_in(workspace, files, name, |_, _, _| true)
+}
+
+fn declared_in(
+    workspace: &mut Workspace, files: Vec<PathBuf>, name: &str, accepts: impl Fn(&Source, &Path, usize) -> bool,
+) -> Vec<Declared> {
     let mut all = Vec::new();
     for file in files {
         let Some(source) = workspace.source(&file) else {
             continue;
         };
         for decl in source.decls.iter().filter(|d| d.name == name) {
+            if !accepts(&source, &file, decl.at.start) {
+                continue;
+            }
             let found = shown(workspace, &file, &source, decl);
             all.push(Declared { found, file: file.clone(), decl: (decl.owner.clone(), decl.what, decl.member) });
         }
@@ -231,7 +285,7 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
     let Some((token, name)) = token_at(&source, offset) else {
         return Vec::new();
     };
-    let key = match named(&source, token) {
+    let (name, key) = match named(&source, token) {
         None => return Vec::new(),
         Some(Named::Declared(own)) => return vec![shown(workspace, path, &source, &source.decls[own])],
         Some(Named::Variable(bind)) => {
@@ -240,7 +294,11 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
             let code = line.trim().to_owned();
             return vec![Found { path: path.to_owned(), at: bind.at.clone(), code, docs: String::new() }];
         }
-        Some(Named::Other(key)) => key,
+        Some(Named::Alias(local)) => return imported(workspace, path, &source, original(&source, local)),
+        Some(Named::ThroughAlias(local)) => {
+            return through_import(workspace, path, &source, original(&source, local), name);
+        }
+        Some(Named::Other(key)) => (name, key),
     };
     let name = own_name(&source, token, name);
     for is_near in [true, false] {
@@ -252,6 +310,170 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
         }
     }
     Vec::new()
+}
+
+/// The modules from the inside out. Both `a.rt` and `a/mod.rt` name `a`.
+fn modules_of<'a>(source: &'a Source, file: &'a Path, root: &Path, at: usize) -> Vec<&'a str> {
+    let inside = source.decls.iter().rev().filter(|d| d.what == What::Mod && d.whole.contains(&at) && d.at.start != at);
+    let mut names: Vec<_> = inside.map(|d| d.name.as_str()).collect();
+    if let Some(stem) = file.file_stem().and_then(|s| s.to_str())
+        && !matches!(stem, "lib" | "main" | "mod")
+    {
+        names.push(stem);
+    }
+    if let Some(folder) = file.parent().and_then(|p| p.strip_prefix(root).ok()) {
+        names.extend(folder.iter().rev().filter_map(|s| s.to_str()));
+    }
+    names
+}
+
+/// Resolve the path before `as`, also used to identify the type of an impl.
+fn imported(workspace: &mut Workspace, path: &Path, source: &Source, at: usize) -> Vec<Found> {
+    resolve(workspace, path, source, at, None)
+}
+
+fn resolve(workspace: &mut Workspace, path: &Path, source: &Source, at: usize, target: Option<&Path>) -> Vec<Found> {
+    let reach = in_group(source, at).unwrap_or_else(|| reach(source, at));
+    let key = Key { reach, is_macro: false };
+    let root = workspace.crate_folder(path);
+    let mut modules = Vec::new();
+    let mut part = at;
+    let mut anchored = false;
+    while let Some(before) = prefix(source, part) {
+        part = before;
+        match source.word(part) {
+            Some("crate" | "self" | "super") => {
+                anchored = true;
+                break;
+            }
+            Some(word) => modules.push(word),
+            None => break,
+        }
+    }
+    if anchored && source.word(part) != Some("crate") {
+        let here = modules_of(source, path, &root, source.tokens[at].start);
+        let mut up = 0;
+        while source.word(part) == Some("super") {
+            up += 1;
+            let Some(before) = prefix(source, part) else { break };
+            part = before;
+        }
+        let Some(parent) = here.get(up..) else { return Vec::new() };
+        modules.extend_from_slice(parent);
+    }
+    // A block item can hide one of the crate's items.
+    let local = if !anchored { source.local_item(part, at) } else { None };
+    // An inline module owns its contents even if a file of that name remains on disk.
+    let inline = modules.len() == 1 && source.decls.iter().any(|d| {
+        d.what == What::Mod && d.owner.is_none() && !d.elsewhere && d.name == modules[0] && !source.in_function(d.at.start, None)
+    });
+    for near in [true, false] {
+        let files = if inline || local.is_some() {
+            vec![path.to_owned()]
+        } else if let Some(target) = target {
+            // For an impl we already know the file of the type we are
+            // testing. Only a plain name in the impl's file can hide it.
+            if key.reach == Reach::Plain && path != target {
+                vec![path.to_owned(), target.to_owned()]
+            } else {
+                vec![target.to_owned()]
+            }
+        } else if near {
+            workspace.crate_of(path)
+        } else {
+            workspace.files()
+        };
+        let items = declared_in(workspace, files, source.word(at).unwrap_or(""), |source, file, start| {
+            if let Some(item) = local {
+                if part == at {
+                    return item.at.start == start;
+                }
+                if !item.whole.contains(&start) {
+                    return false;
+                }
+            }
+            if source.in_function(start, local) {
+                return false;
+            }
+            if anchored {
+                return modules_of(source, file, &root, start) == modules;
+            }
+            modules.len() <= 1 || modules_of(source, file, &root, start).starts_with(&modules)
+        });
+        let mut targets = choose(&items, path, &key);
+        if anchored || inline || local.is_some() || target.is_some() || !targets.is_empty() {
+            targets.truncate(MAX_FOUND);
+            return targets;
+        }
+    }
+    Vec::new()
+}
+
+/// A module or a named-field struct has no value constructor that a parameter
+/// pattern could name. A constant, a unit struct or an unknown import is not safe.
+pub fn imports_only_type(workspace: &mut Workspace, path: &Path, source: &Source, local: usize) -> bool {
+    let targets = imported(workspace, path, source, original(source, local));
+    let [one] = targets.as_slice() else { return false };
+    // A module in a file of its own points at the start of that file.
+    if one.at.is_empty() {
+        return true;
+    }
+    let Some(file) = workspace.source(&one.path) else { return false };
+    let Some(item) = file.decls.iter().find(|d| d.at == one.at) else { return false };
+    item.what == What::Mod || (item.what == What::Struct && file.text[item.whole.clone()].ends_with('}'))
+}
+
+/// Modules keep their members in one place. An impl can be elsewhere in
+/// the crate and can itself spell the type with an import alias.
+fn through_import(workspace: &mut Workspace, path: &Path, source: &Source, at: usize, name: &str) -> Vec<Found> {
+    let targets = imported(workspace, path, source, at);
+    let mut found = Vec::new();
+    for target in &targets {
+        let Some(file) = workspace.source(&target.path) else { continue };
+        let item = file.decls.iter().find(|d| d.at == target.at);
+        if target.at.is_empty() || item.is_some_and(|d| d.what == What::Mod) {
+            for d in file.decls.iter().filter(|d| d.name == name && !d.member && d.what != What::Macro) {
+                if d.owner.as_deref() == item.map(|m| m.name.as_str()) && item.is_none_or(|m| m.whole.contains(&d.at.start)) {
+                    found.push(shown(workspace, &target.path, &file, d));
+                }
+            }
+        } else if let Some(ty) = item.filter(|d| matches!(d.what, What::Struct | What::Enum | What::Union | What::Trait | What::Type)) {
+            let files = workspace.crate_of(&target.path);
+            for d in declared(workspace, files, name) {
+                if member_of(workspace, &d, target, ty) && !found.contains(&d.found) {
+                    found.push(d.found);
+                }
+            }
+        }
+    }
+    found.truncate(MAX_FOUND);
+    found
+}
+
+/// Variants and trait items are in the declaration itself. For an impl,
+/// look up its type where the impl is written, not at the call.
+fn member_of(workspace: &mut Workspace, d: &Declared, target: &Found, ty: &Decl) -> bool {
+    let (owner, what, member) = &d.decl;
+    if !member || matches!(what, What::Field | What::Macro) {
+        return false;
+    }
+    let Some(source) = workspace.source(&d.file) else { return false };
+    let around = source.impls.iter().filter(|i| i.whole.contains(&d.found.at.start));
+    let Some(block) = around.min_by_key(|i| i.whole.len()) else {
+        return d.file == target.path && ty.whole.contains(&d.found.at.start);
+    };
+    let Some(at) = block.ty else { return false };
+    let qualified = at >= 2 && source.is(at - 2, "::");
+    if !qualified && let Some(local) = source.alias(at) {
+        return resolve(workspace, &d.file, &source, original(&source, local), Some(&target.path)).contains(target);
+    }
+    if owner.as_ref() != Some(&ty.name) {
+        return false;
+    }
+    if !qualified && d.file == target.path {
+        return source.owner_at(block.head.start) == ty.owner.as_deref();
+    }
+    resolve(workspace, &d.file, &source, at, Some(&target.path)).contains(target)
 }
 
 /// The name itself, or the type's for `Self`.

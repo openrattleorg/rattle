@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::lexer::{is_word, Kind};
-use crate::lookup::{choose, declared, definitions, first_of_path, named, own_name, shown, token_at, Declared, Found, Key, Named, Reach};
+use crate::lookup::{choose, declared, definitions, first_of_path, is_shorthand, named, own_name, shown, token_at, Declared, Found, Key, Named, Reach};
 use crate::source::{Decl, Source, What, KEYWORDS};
 use crate::workspace::{is_source, Missed, Workspace};
 
@@ -73,27 +73,42 @@ pub fn references(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<
     let Some((token, name)) = token_at(&source, offset) else {
         return Vec::new();
     };
-    if let Some(Named::Variable(bind)) = named(&source, token) {
-        let same = tokens(&source, name).filter(|&t| matches!(named(&source, t), Some(Named::Variable(b)) if b == bind));
-        let start = source.binds[bind].at.start;
+    let local = named(&source, token);
+    let declaration = match local {
+        Some(Named::Variable(bind)) => Some(source.binds[bind].at.start),
+        Some(Named::Alias(alias)) => Some(source.tokens[alias].start),
+        _ => None,
+    };
+    if let Some(start) = declaration {
+        let same = tokens(&source, name).filter(|&t| named(&source, t) == local);
         return same.map(|t| place(path, &source, t, source.tokens[t].start == start)).collect();
     }
     let targets = definitions(workspace, path, offset);
     let name = own_name(&source, token, name).to_owned();
     let files = scope(workspace, &targets, &name);
     let mut finder = Finder { workspace, name: name.clone(), near: HashMap::new(), far: None };
+    let matches = |found: &Found| targets.iter().any(|t| (&t.path, &t.at) == (&found.path, &found.at));
     let mut uses = Vec::new();
     for file in files {
         let Some(source) = finder.workspace.source(&file) else {
             continue;
         };
+        // The member name is fixed for this request. Within a file, the
+        // token of the import distinguishes aliases even in nested scopes.
+        let mut aliases = HashMap::new();
         for token in tokens(&source, &name) {
             let (found, is_declaration) = match named(&source, token) {
-                Some(Named::Declared(decl)) => (vec![shown(finder.workspace, &file, &source, &source.decls[decl])], true),
-                Some(Named::Other(key)) => (finder.definitions(&file, &key), false),
-                Some(Named::Variable(_)) | None => continue,
+                Some(Named::Declared(decl)) => (matches(&shown(finder.workspace, &file, &source, &source.decls[decl])), true),
+                Some(Named::Other(key)) => (finder.definitions(&file, &key).iter().any(matches), false),
+                Some(Named::ThroughAlias(local)) => {
+                    let same = aliases.entry(local).or_insert_with(|| {
+                        definitions(finder.workspace, &file, source.tokens[token].start).iter().any(matches)
+                    });
+                    (*same, false)
+                }
+                Some(Named::Variable(_) | Named::Alias(_)) | None => continue,
             };
-            if found.iter().any(|f| targets.iter().any(|t| (&t.path, &t.at) == (&f.path, &f.at))) {
+            if found {
                 uses.push(place(&file, &source, token, is_declaration));
             }
         }
@@ -141,7 +156,9 @@ pub fn rename(workspace: &mut Workspace, path: &Path, offset: usize, new: Option
     }
     let name = name.to_owned();
     let edits = match named(&source, token) {
-        None => return Err(format!("`{name}` is not a name of the program here")),
+        Some(Named::Alias(local)) if token != local => return Err(format!("`{name}` is an import alias")),
+        Some(Named::ThroughAlias(_)) => return Err(format!("`{name}` is reached through an import alias")),
+        None | Some(Named::Alias(_)) => return Err(format!("`{name}` is not a name of the program here")),
         Some(Named::Variable(bind)) => variable(workspace, path, &source, bind, new)?,
         Some(_) => item(workspace, path, offset, &name, new)?,
     };
@@ -188,6 +205,7 @@ fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize
     if let Some(twin) = source.binds.iter().find(|b| b.name == name && b.at != own.at && b.live == own.live) {
         return refuse(workspace, twin.at.start, "a second pattern has it for the same code");
     }
+    let mut checked = None;
     let mut edits = Vec::new();
     for token in (0..source.tokens.len()).filter(|&t| around.contains(&source.tokens[t].start)) {
         let at = source.tokens[token].start;
@@ -202,6 +220,16 @@ fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize
         }
         match named(source, token) {
             Some(Named::Variable(of)) if of == bind => {
+                // A value and an imported type can have the same name.
+                if let Some(local) = source.alias(token) {
+                    if source.in_attribute(at) || source.in_import(at) || source.in_clause(at) || in_macro(source, token) {
+                        return refuse(workspace, at, OTHER_NAME);
+                    }
+                    if checked != Some(local) && !crate::lookup::imports_only_type(workspace, path, source, local) {
+                        return refuse(workspace, at, OTHER_NAME);
+                    }
+                    checked = Some(local);
+                }
                 if is_shorthand(source, token) {
                     return refuse(workspace, at, FIELD_TOO);
                 }
@@ -210,7 +238,7 @@ fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize
                 }
                 edits.push(at..source.tokens[token].end);
             }
-            None => return refuse(workspace, at, OTHER_NAME),
+            None | Some(Named::Alias(_)) => return refuse(workspace, at, OTHER_NAME),
             Some(Named::Other(key)) if key.reach == Reach::Plain && !key.is_macro && !source.is(token + 1, "::") && !source.in_attribute(at) => {
                 if definitions(workspace, path, at).is_empty() {
                     return refuse(workspace, at, "it is not clear what it means");
@@ -233,7 +261,8 @@ fn item(workspace: &mut Workspace, path: &Path, offset: usize, name: &str, new: 
         more => return Err(format!("`{name}` is declared in {} places, and it is not clear which one is meant", more.len())),
     };
     let home = workspace.source(&target.path).ok_or("the file can't be read")?;
-    let Some(decl) = home.decls.iter().find(|d| d.at == target.at) else {
+    // Lookup can return the declaration itself when the module file is outside the workspace.
+    let Some(decl) = home.decls.iter().find(|d| d.at == target.at && !d.elsewhere) else {
         return Err(format!("`{name}` is a module with a file of its own, which would need a new name too"));
     };
     let refuse = |workspace: &Workspace, path: &Path, source: &Source, at: usize, why: &str| {
@@ -271,7 +300,7 @@ fn item(workspace: &mut Workspace, path: &Path, offset: usize, name: &str, new: 
                     return refuse(finder.workspace, &file, &source, at, TYPE_PARAMETER);
                 }
                 Some(Named::Variable(_) | Named::Declared(_)) => continue,
-                None => return refuse(finder.workspace, &file, &source, at, OTHER_NAME),
+                None | Some(Named::Alias(_) | Named::ThroughAlias(_)) => return refuse(finder.workspace, &file, &source, at, OTHER_NAME),
                 Some(Named::Other(key)) => key,
             };
             if source.in_attribute(at) {
@@ -395,20 +424,6 @@ fn label_owner(source: &Source, token: usize) -> Option<&str> {
     }
     let owner = source.word(source.opening(token)?.checked_sub(1)?)?;
     if owner == "Self" { source.owner_at(source.tokens[token].start) } else { Some(owner) }
-}
-
-/// Whether it is the `x` of `Point { x, y }`.
-fn is_shorthand(source: &Source, token: usize) -> bool {
-    let starts = token > 0 && (source.is(token - 1, "{") || source.is(token - 1, ",") || matches!(source.word(token - 1), Some("ref" | "mut")));
-    if !starts || !(source.is(token + 1, ",") || source.is(token + 1, "}")) {
-        return false;
-    }
-    let Some(open) = source.opening(token).filter(|&open| source.is(open, "{")) else {
-        return false;
-    };
-    // Not the braces of a block, as in `if a { x }`.
-    let of = open.checked_sub(1).and_then(|before| source.word(before));
-    of.is_some_and(|of| of.starts_with(char::is_uppercase)) || (open > 0 && source.is(open - 1, ">"))
 }
 
 /// Whether a contract declares it there: `(x : T) → ..` or `λ x. ..`.
