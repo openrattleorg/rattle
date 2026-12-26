@@ -925,9 +925,15 @@ fn a_connection_that_goes_back_to_the_pool_keeps_its_statements() {
         p.trust_login();
         assert_eq!(p.batch(), new(&[], &name(1, A), A, &["1"]));
         p.answer_new(0, &[("a", 25)], &[&["a"]], "SELECT 1", b'I');
+        // The pool asks the server for its channels with a plain unnamed query before reusing the connection.
+        assert_eq!(p.batch(), plain("SELECT pg_catalog.pg_listening_channels()", &[]));
+        p.answer(&[("pg_listening_channels", 25)], &[], "SELECT 0", b'I');
         // The next borrower has the same session, and with it the statement.
         assert_eq!(p.batch(), kept(&[], &name(1, A), &["2"]));
         p.answer_kept(0, &[("a", 25)], &[&["a"]], "SELECT 1", b'I');
+        // The same plain channel check runs when the second borrower returns it.
+        assert_eq!(p.batch(), plain("SELECT pg_catalog.pg_listening_channels()", &[]));
+        p.answer(&[("pg_listening_channels", 25)], &[], "SELECT 0", b'I');
         assert_eq!(p.msg().0, b'X');
     });
     let pool = Pool::new(&many.config(), &keeping(8), &PoolOptions { max_size: 1, checkout_timeout: Duration::from_secs(5), max_lifetime: None, max_idle_age: None }).unwrap();

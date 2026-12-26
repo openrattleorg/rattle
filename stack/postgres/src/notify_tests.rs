@@ -107,6 +107,32 @@ impl Peer {
         self.send(&out);
     }
 
+    /// The answer to `SELECT pg_catalog.pg_listening_channels()` with
+    /// `channels` as its one-column rows.
+    fn answer_channels(&mut self, channels: &[&str]) {
+        let mut desc = 1i16.to_be_bytes().to_vec();
+        desc.extend(cstr("pg_listening_channels"));
+        desc.extend_from_slice(&0i32.to_be_bytes()); // table OID
+        desc.extend_from_slice(&0i16.to_be_bytes()); // attribute number
+        desc.extend_from_slice(&25u32.to_be_bytes()); // text
+        desc.extend_from_slice(&(-1i16).to_be_bytes()); // type size
+        desc.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
+        desc.extend_from_slice(&0i16.to_be_bytes()); // text format
+        let mut out = frame(b'1', &[]);
+        out.extend(frame(b'2', &[]));
+        out.extend(frame(b'T', &desc));
+        for channel in channels {
+            let bytes = channel.as_bytes();
+            let mut row = 1i16.to_be_bytes().to_vec();
+            row.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+            row.extend_from_slice(bytes);
+            out.extend(frame(b'D', &row));
+        }
+        out.extend(frame(b'C', &cstr(&format!("SELECT {}", channels.len()))));
+        out.extend(ready(b'I'));
+        self.send(&out);
+    }
+
     /// A non-fatal error, then ReadyForQuery with `status`.
     fn fail(&mut self, code: &str, message: &str, status: u8) {
         let body = error_body(&[(b'S', "ERROR"), (b'V', "ERROR"), (b'C', code), (b'M', message)]);
@@ -160,6 +186,8 @@ impl Fake {
                 } else {
                     assert_eq!(peer.query(), "SELECT 1");
                     peer.answer("SELECT 1", &[]);
+                    assert_eq!(peer.query(), "SELECT pg_catalog.pg_listening_channels()");
+                    peer.answer_channels(&[]);
                     peer.expect_terminate();
                 }
             }
@@ -361,6 +389,53 @@ fn a_pool_does_not_reuse_a_connection_that_listens() {
 }
 
 #[test]
+fn a_listen_from_a_do_block_is_seen_when_the_connection_comes_back_to_the_pool() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let thread = std::thread::spawn(move || {
+        // First session: a DO block runs LISTEN behind query's back. The pool
+        // asks the server, sees the channel, and closes the connection.
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer = Peer { stream };
+        peer.trust_login();
+        assert_eq!(peer.query(), "DO $$ BEGIN EXECUTE 'LISTEN \"chan\"'; END $$");
+        peer.answer("DO", &[]);
+        assert_eq!(peer.query(), "SELECT pg_catalog.pg_listening_channels()");
+        peer.answer_channels(&["chan"]);
+        peer.expect_terminate();
+        // Second session: the pool did not hand the listener to the next caller.
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer = Peer { stream };
+        peer.trust_login();
+        assert_eq!(peer.query(), "SELECT 1");
+        peer.answer("SELECT 1", &[]);
+        assert_eq!(peer.query(), "SELECT pg_catalog.pg_listening_channels()");
+        peer.answer_channels(&[]);
+        peer.expect_terminate();
+    });
+    let pool = Pool::new(
+        &Config::new("127.0.0.1", port, "alice"),
+        &options(),
+        &PoolOptions { max_size: 1, checkout_timeout: Duration::from_secs(2), ..PoolOptions::default() },
+    )
+    .unwrap();
+    {
+        let mut db = pool.get().unwrap();
+        let sql = "DO $$ BEGIN EXECUTE 'LISTEN \"chan\"'; END $$";
+        db.query(sql, &[]).unwrap();
+        assert!(!db.is_listening(), "the DO block bypassed the client-side record");
+    }
+    {
+        let mut db = pool.get().unwrap();
+        db.query("SELECT 1", &[]).unwrap();
+    }
+    pool.close();
+    thread.join().expect("the script of the fake server failed");
+}
+
+#[test]
 fn a_server_error_while_waiting_is_drained_to_ready_for_query() {
     let fake = Fake::start(|peer| {
         peer.trust_login();
@@ -549,6 +624,8 @@ fn a_refused_raw_listen_leaves_the_connection_reusable_by_the_pool() {
         peer.trust_login();
         assert_eq!(peer.query(), "SELECT 1");
         peer.answer("SELECT 1", &[]);
+        assert_eq!(peer.query(), "SELECT pg_catalog.pg_listening_channels()");
+        peer.answer_channels(&[]);
         peer.expect_terminate();
     });
     let pool = Pool::new(
@@ -630,9 +707,13 @@ fn a_pooled_connection_does_not_hand_on_notifications() {
         peer.answer("SELECT 1", &notification(7, "pq", "secret of the first caller"));
         assert_eq!(peer.query(), "UNLISTEN \"pq\"");
         peer.answer("UNLISTEN", &[]);
+        assert_eq!(peer.query(), "SELECT pg_catalog.pg_listening_channels()");
+        peer.answer_channels(&[]);
         // A notification nobody listened for, on the next caller's query.
         assert_eq!(peer.query(), "SELECT 2");
         peer.answer("SELECT 1", &notification(7, "pq", "late"));
+        assert_eq!(peer.query(), "SELECT pg_catalog.pg_listening_channels()");
+        peer.answer_channels(&[]);
         peer.expect_terminate();
     });
     let pool = Pool::new(

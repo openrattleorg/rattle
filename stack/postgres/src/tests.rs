@@ -1649,6 +1649,9 @@ impl Peer {
                             status = b'E';
                             self.fail("42601", "syntax error", status);
                         }
+                        b"SELECT pg_catalog.pg_listening_channels()" => {
+                            self.answer(&[("pg_listening_channels", 25)], &[], "SELECT 0", status);
+                        }
                         sql => {
                             status = match sql {
                                 b"BEGIN" => b'T',

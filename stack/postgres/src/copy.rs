@@ -428,6 +428,8 @@ impl Connection {
         if self.unusable {
             return Err(Error::Unusable);
         }
+        // A trigger or function in the COPY can execute LISTEN.
+        self.listen_stale = true;
         match self.start_copy_in(sql) {
             Ok(()) => Ok(CopyIn { conn: self, exchange: CopyInExchange::new(), done: false }),
             Err(e) => {
@@ -447,6 +449,8 @@ impl Connection {
         if self.unusable {
             return Err(Error::Unusable);
         }
+        // The COPY query can call a function that executes LISTEN.
+        self.listen_stale = true;
         let result = self.run_copy_out(sql);
         if let Err(e) = &result && !e.leaves_connection_usable() {
             self.make_unusable();

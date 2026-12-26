@@ -41,7 +41,10 @@
 //! bytes, and delivered in order, also when they arrive in the middle of a
 //! COPY; a raw `LISTEN` or `UNLISTEN` in `query` is refused, `listen` and
 //! `unlisten` are refused while a transaction is open (PostgreSQL applies them
-//! at commit), and a connection that listens is never handed out by the pool.
+//! at commit), and a connection that listens is never handed out by the pool:
+//! a listener started from a `DO` block, a function or a trigger is found by
+//! asking the server for its channels before a connection that ran a
+//! statement goes back to the pool.
 //!
 //! `Pool` (module `pool`, decisions in `reuse`) keeps connections to use again;
 //! its doc lists what it keeps and the test of each.
@@ -471,6 +474,8 @@ pub struct Connection {
     key: Option<(i32, Vec<u8>)>,
     notifications: notify::Queue,
     channels: Vec<String>,
+    /// A statement has run since `channels` was last known to match the server.
+    listen_stale: bool,
 }
 
 impl Connection {
@@ -550,15 +555,15 @@ impl Connection {
         let mut token = [0u8; 8];
         let max_statements = if options.max_statements > 0 && (options.nonce)(&mut token).is_ok() { options.max_statements } else { 0 };
         let statements = Statements::new(max_statements, &token);
-        Ok(Connection { wire, options: *options, tx, statements, unusable: false, ended: false, params: login.params, key: login.key, notifications, channels: Vec::new() })
+        Ok(Connection { wire, options: *options, tx, statements, unusable: false, ended: false, params: login.params, key: login.key, notifications, channels: Vec::new(), listen_stale: false })
     }
 
     /// Runs one statement. `$1`, `$2`, ... in `sql` stand for `params`; the
     /// values are sent apart from the SQL, so nothing in them can change
     /// what the statement does. Only one statement at a time (the extended
     /// protocol refuses `a; b`). A raw `LISTEN` or `UNLISTEN` is refused:
-    /// use `listen` and `unlisten`, so the pool can tell a connection that
-    /// listens.
+    /// use `listen` and `unlisten` for the recorded channels; the pool also
+    /// asks the server before keeping a connection that ran a statement.
     pub fn query(&mut self, sql: &str, params: &[&dyn ToParam]) -> Result<Rows, Error> {
         if self.unusable {
             return Err(Error::Unusable);
@@ -566,6 +571,7 @@ impl Connection {
         if notify::is_listen_statement(sql) {
             return Err(Error::BadRequest("LISTEN and UNLISTEN go through listen and unlisten, so the pool can tell a listening connection"));
         }
+        self.listen_stale = true;
         self.statement(sql, params)
     }
 
@@ -651,6 +657,38 @@ impl Connection {
         Ok(())
     }
 
+    /// For the pool: a query or COPY has run since the server's channels were
+    /// last read, and it may have started or stopped a listener through other
+    /// SQL (a `DO` block, a function, a trigger).
+    pub(crate) fn listening_may_have_changed(&self) -> bool {
+        self.listen_stale
+    }
+
+    /// Reads the channels the server says this session listens on and records
+    /// them. A failure leaves the connection unusable, so the pool closes it.
+    pub(crate) fn refresh_listening(&mut self) {
+        let result = self.read_listening();
+        match result {
+            Ok(channels) => {
+                self.channels = channels;
+                self.listen_stale = false;
+            }
+            Err(_) => self.make_unusable(),
+        }
+    }
+
+    fn read_listening(&mut self) -> Result<Vec<String>, Error> {
+        // Plain and unnamed: the internal check must not use or evict a kept statement.
+        let bytes = frontend::query("SELECT pg_catalog.pg_listening_channels()", &[])?;
+        let rows = self.run(&bytes)?;
+        let mut channels = Vec::new();
+        for row in rows.iter() {
+            let name = row.get_text(0)?.ok_or(Error::Protocol("pg_listening_channels returned NULL"))?;
+            channels.push(name.to_string());
+        }
+        Ok(channels)
+    }
+
     /// For the pool: a connection handed to another caller carries no
     /// notification of the one before.
     pub(crate) fn drop_notifications(&mut self) {
@@ -699,7 +737,10 @@ impl Connection {
         result
     }
 
-    /// Whether this session has an active `LISTEN` channel.
+    /// Whether the client has recorded an active `LISTEN` channel (`listen`
+    /// without a matching `unlisten`). SQL run from a `DO` block, a function
+    /// or a trigger can still start one; the pool asks the server for the
+    /// real channels before reusing that connection.
     pub fn is_listening(&self) -> bool {
         !self.channels.is_empty()
     }

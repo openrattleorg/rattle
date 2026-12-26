@@ -49,7 +49,9 @@
 //! - a waiting `get` gets a connection when one is returned
 //!   (`a_waiting_get_is_woken_when_a_connection_comes_back`);
 //! - a connection returned while it listens is closed, never handed to the
-//!   next caller (`a_pool_does_not_reuse_a_connection_that_listens`);
+//!   next caller (`a_pool_does_not_reuse_a_connection_that_listens`), also
+//!   when the listener was started from a `DO` block
+//!   (`a_listen_from_a_do_block_is_seen_when_the_connection_comes_back_to_the_pool`);
 //! - a returned connection is used again: one sign-in serves many calls
 //!   (`a_returned_connection_is_used_again_with_one_sign_in`);
 //! - a connection that saw an I/O error, a timeout, a protocol error or a
@@ -89,7 +91,7 @@
 
 use crate::error::Error;
 use crate::reuse::{self, Next, PoolOptions};
-use crate::{Config, Connection, Options};
+use crate::{Config, Connection, Options, TxStatus};
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -318,6 +320,11 @@ impl DerefMut for PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         let Some(mut conn) = self.conn.take() else { return };
+        // A query can LISTEN through a DO block, a function or a trigger:
+        // ask the server before the connection may go back to the pool.
+        if conn.is_usable() && conn.tx_status() == TxStatus::Idle && !conn.is_listening() && conn.listening_may_have_changed() {
+            conn.refresh_listening();
+        }
         conn.drop_notifications();
         let shared = &*self.shared;
         let mut state = shared.lock();
