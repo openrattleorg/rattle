@@ -1,6 +1,7 @@
 //! The rich text editor: its edits and its view here; links, pasted HTML,
 //! undo and random edits each in a file of `rich_text/`.
 
+mod browser;
 mod html;
 mod link;
 mod random;

@@ -103,6 +103,15 @@ impl History {
         !self.redo.is_empty()
     }
 
+    /// The inclusive block range a history command will replace.
+    pub(super) fn affected(&self, redo: bool) -> Option<(usize, usize)> {
+        let step = if redo { self.redo.last()? } else { self.undo.back()? };
+        Some(match &step.change {
+            Change::Text { start, end, .. } => (start.block, end.block),
+            Change::Kinds { first, other } => (*first, *first + other.len() - 1),
+        })
+    }
+
     /// Takes in a step. `text` is what it typed or deleted, in the order
     /// the caret went.
     pub(super) fn record(&mut self, act: Act, step: Step, text: impl Iterator<Item = char>) {

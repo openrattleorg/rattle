@@ -107,6 +107,7 @@ python3 -B stack/ui-web/test_work.py
 python3 -B stack/ui-web/test_motion.py
 python3 -B stack/ui-web/test_print.py
 python3 -B stack/ui-web/test_theme.py
+python3 -B stack/ui-web/test_rich_text.py
 ```
 
 The [native tests](src/tests.rs) check both frame shapes, dispatch and teardown.
@@ -159,6 +160,42 @@ define("rattle-dial", () => new WebAssembly.Instance(module).exports, {attribute
 | Dispatches `ui-error` with the thrown error in `detail` when loading fails, and tries again on a later connect | A page waiting for `ui-ready` hears why the app stayed empty |
 | Dispatches each emitted event from itself, bubbling and composed | A page or another app listens as it would to any element |
 | Keeps its app when moved, stops it when removed | A move is a disconnect and a connect in one task |
+
+## Edit rich text
+
+Serve [`rich-text.js`](rich-text.js) beside `ui.js` on pages with the
+editor. [The example](examples/rich_text.rs) connects two documents to
+[a page with editing buttons](examples/rich_text.html).
+
+- Give each model an empty `<rattle-rich-text>` with its own `id`,
+  `aria-label`, and `data-on-rich-text` handler. Keep the slot childless in
+  every app view. The module manages its editable children in the light DOM.
+  The slot forwards key, pointer, mouse and focus events to the app. App
+  handlers can cancel a forwarded event to prevent its edit or shortcut.
+  Set `white-space: pre-wrap` on the editable child to display typed spaces.
+- Pass the handler's JSON string to `ui_primitives::rich_text::browser::receive`.
+  Emit its block delta as `rich-text-patch` with the slot id, directed
+  selection and undo availability. Wire `mount`'s `emit` callback to
+  `richTextOutput(root, name, detail)`, then call `startRichText(root)`
+  after mounting or hydrating. An edit within one block sends that block.
+- Use `editor.command(action, argument)` from a toolbar. It supports
+  `bold`, `italic`, `undo`, `redo`, `kind` (with `p`, `h1`–`h6`,
+  `ul` or `ol`), and `link` (a checked address, or empty to remove).
+  The slot sends `rich-text-state` with `undo` and `redo` availability.
+- In server HTML, keep the empty slot for hydration and render any read-only
+  fallback after it. A rule such as `rattle-rich-text:not(:empty) + .fallback`
+  can hide that fallback once the editor starts. For an app in an open shadow root, start the editors
+  in that root after `ui-ready` and route the emitted patches back to it.
+  Selection inside that root uses the browser's composed ranges.
+
+The editor supports typing, native caret motion and selection, Enter and
+Shift+Enter, deletion, copy, cut, and model undo and redo. It accepts a
+native correction when it can read it as a plain replacement of one text
+node. Browser paste, input methods and drag editing are pending. Paste and
+drop are blocked. Everything that arrives by composition is thrown away,
+including Chinese or Japanese input, accents by dead key (´ then e), and
+nearly all typing on Android. Wait for input method support before shipping
+the editor for those uses.
 
 ## The user's languages
 

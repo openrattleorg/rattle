@@ -36,7 +36,7 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/carousel.rs`](src/carousel.rs) | Slides that move on by themselves, but not under the pointer or focus, nor for people who ask for less motion; a slide the user goes to stays |
 | [`src/data_table.rs`](src/data_table.rs) | A table whose column names sort up, down and not at all, with a filter under each; equal rows keep their order, empty cells come last |
 | [`src/tree_view.rs`](src/tree_view.rs) | Names inside names: Right opens or goes in, Left closes or goes out, a letter finds a visible name |
-| [`src/rich_text.rs`](src/rich_text.rs) and [`src/rich_text/`](src/rich_text/) | The document of a rich text editor: paragraphs, headings and lists with bold, italic and links, a selection, undo by the word, compositions, and pasted HTML read down to those. [Not editable in a browser yet](#rich-text) |
+| [`src/rich_text.rs`](src/rich_text.rs) and [`src/rich_text/`](src/rich_text/) | The document of a rich text editor: paragraphs, headings and lists with bold, italic and links, a selection, undo by the word, compositions, and pasted HTML read down to those. [Browser editing](#rich-text) |
 | [`src/toast.rs`](src/toast.rs) | Toasts in a polite region, errors in an assertive one, closing on time, by button or by Escape |
 | [`src/progress.rs`](src/progress.rs) | A read-only progress bar: a value in a range, or no value while it is indeterminate |
 | [`src/loading.rs`](src/loading.rs) | A spinner and a skeleton: announced waits that take no focus |
@@ -100,7 +100,7 @@ The components hold state and markup; the app passes them what happened. For tho
 
 ## Rich text
 
-`RichText` is an editor without its surface. The app tells it what the user did (`insert_text`, `split` for Enter, `backspace`, `toggle(Mark::Bold)`, `set_kind`, `set_link`, `paste_html`, `undo` ...) and shows its `view`; `document()` is the text to keep.
+`RichText` holds the document, selection and undo history. The app tells it what the user did (`insert_text`, `split` for Enter, `backspace`, `toggle(Mark::Bold)`, `set_kind`, `set_link`, `paste_html`, `undo` ...) and can show the read-only `view`. Save the text from `document()`.
 
 ```rust
 use ui_primitives::rich_text::{Mark, RichText};
@@ -121,10 +121,15 @@ editor.undo();                        // without " now"
 
 Pass `text/plain` to `paste_text` when `paste_html` is refused or finds nothing. Plain text takes the marks at the insertion point. Each linked run counts its address against the character limit. In the middle of a composition, a paste that not even an empty document has room for is refused, and the composition goes on. Any other edit makes the text composed so far final first, also when it is then refused. Positions count characters. When the platform says which range a key deletes, pass that to `delete_range`: `backspace` and `delete` know letters with combining marks, joined emoji and flags, but not the vowel signs of every script.
 
-Not there yet:
+For browser editing, pass the page's messages to
+[`rich_text::browser::receive`](src/rich_text/browser.rs). It checks both
+selection endpoints, any target range and each command argument before
+applying the edit. Its patch describes the affected blocks. Render those
+blocks with `block_html` and send them with the model selection.
+[The ui-web example](../ui-web/README.md#edit-rich-text) shows the connection.
 
-- The surface that takes typing in a browser, its shortcuts and its browser tests (the second part of [#1458](https://github.com/openrattleorg/rattle/issues/1458)). Until then the view is not `contenteditable`.
-- Lists inside lists: pasted ones become one level.
+Browser paste and input methods are pending for [#1458](https://github.com/openrattleorg/rattle/issues/1458).
+Programmatic paste and composition are available on the model. Lists have one level.
 
 ## Right to left
 
