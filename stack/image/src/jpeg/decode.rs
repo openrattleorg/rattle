@@ -96,6 +96,8 @@ struct Decoder<'a> {
     frame: Option<Frame>,
     meta: Meta,
     scans: usize,
+    /// Bitplanes already decoded per (component, zigzag coefficient) for progressive scans.
+    seen_bits: [[u16; 64]; 4],
 }
 
 /// The picture in `bytes`, a JPEG file.
@@ -114,6 +116,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Image, Error> {
         frame: None,
         meta: Meta::default(),
         scans: 0,
+        seen_bits: [[0u16; 64]; 4],
     };
     while decoder.segment()? {}
     decoder.finish()
@@ -330,6 +333,22 @@ impl<'a> Decoder<'a> {
             return Err(Error::Invalid("too many scans"));
         }
         let scan = parse_scan(frame, &self.tables, body)?;
+        if frame.progressive {
+            let mask: u16 = match scan.kind {
+                Kind::DcFirst | Kind::AcFirst => (!0u16 << scan.shift) & 0x3FFF,
+                Kind::DcRefine | Kind::AcRefine => 1u16 << scan.shift,
+                Kind::Sequential => 0,
+            };
+            for &(index, ..) in &scan.components {
+                for coef in scan.start..=scan.end {
+                    let bits = &mut self.seen_bits[index][coef];
+                    if (*bits & mask) != 0 {
+                        return Err(Error::Invalid("repeated or overlapping progressive scan"));
+                    }
+                    *bits |= mask;
+                }
+            }
+        }
         for &(index, ..) in &scan.components {
             let component = &mut frame.components[index];
             if component.quant.is_none() {

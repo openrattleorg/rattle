@@ -270,22 +270,35 @@ pub fn decode(bytes: &[u8]) -> Result<Image, Error> {
                 transparency = Some(data);
             }
             b"iCCP" => {
-                before_idat("an iCCP chunk after IDAT")?;
-                colour.icc = Some(profile(data)?);
-            }
-            b"sRGB" => colour.srgb = true,
-            b"gAMA" if data.len() == 4 => colour.gamma = Some(be32(data)),
-            b"cHRM" if data.len() == 32 => {
-                let mut c = [0u32; 8];
-                for (i, v) in c.iter_mut().enumerate() {
-                    *v = be32(&data[i * 4..]);
+                if idat.is_empty() && colour.icc.is_none() && !colour.srgb {
+                    colour.icc = Some(profile(data)?);
                 }
-                colour.chroma = Some(c);
+            }
+            b"sRGB" => {
+                if idat.is_empty() && !colour.srgb && colour.icc.is_none() {
+                    colour.srgb = true;
+                }
+            }
+            b"gAMA" if data.len() == 4 => {
+                if idat.is_empty() && colour.gamma.is_none() {
+                    colour.gamma = Some(be32(data));
+                }
+            }
+            b"cHRM" if data.len() == 32 => {
+                if idat.is_empty() && colour.chroma.is_none() {
+                    let mut c = [0u32; 8];
+                    for (i, v) in c.iter_mut().enumerate() {
+                        *v = be32(&data[i * 4..]);
+                    }
+                    colour.chroma = Some(c);
+                }
             }
             b"cICP" => {
-                // sRGB: BT.709 primaries, the sRGB transfer, RGB, full range.
-                if *data != [1, 13, 0, 1] {
-                    return Err(Error::Unsupported("a cICP colour space other than sRGB"));
+                if idat.is_empty() {
+                    // sRGB: BT.709 primaries, the sRGB transfer, RGB, full range.
+                    if *data != [1, 13, 0, 1] {
+                        return Err(Error::Unsupported("a cICP colour space other than sRGB"));
+                    }
                 }
             }
             b"acTL" => return Err(Error::Unsupported("an animated PNG")),

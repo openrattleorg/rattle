@@ -167,6 +167,31 @@ fn a_colour_space_that_is_not_srgb_is_unsupported_unless_srgb_or_iccp_comes_firs
     assert!(decode(&small(&[(b"cICP", vec![1, 13, 0, 1])])).is_ok());
     // BT.2100 PQ.
     assert!(matches!(decode(&small(&[(b"cICP", vec![9, 16, 0, 1])])), Err(Error::Unsupported(_))));
+    // Duplicate or late colour chunks, and a second sRGB/iCCP chunk, are ignored (first wins).
+    let mut iccp1 = b"p1\0\0".to_vec();
+    iccp1.extend_from_slice(&compress::zlib(b"first"));
+    let mut iccp2 = b"p2\0\0".to_vec();
+    iccp2.extend_from_slice(&compress::zlib(b"second"));
+    assert_eq!(decode(&small(&[(b"iCCP", iccp1.clone()), (b"iCCP", iccp2.clone())])).unwrap().icc(), Some(&b"first"[..]));
+    assert!(decode(&small(&[(b"sRGB", vec![0]), (b"sRGB", vec![1]), gamma(100_000)])).is_ok());
+    assert!(decode(&small(&[gamma(45_455), gamma(100_000)])).is_ok());
+    assert!(decode(&small(&[chrm(srgb), chrm(p3)])).is_ok());
+    assert_eq!(decode(&small(&[(b"sRGB", vec![0]), (b"iCCP", iccp1.clone())])).unwrap().icc(), None);
+    assert_eq!(decode(&small(&[(b"iCCP", iccp1.clone()), (b"sRGB", vec![0])])).unwrap().icc(), Some(&b"first"[..]));
+    let idat = (b"IDAT", compress::zlib(&[0, 1, 2, 3, 4]));
+    let trailing_srgb = file(&[(b"IHDR", ihdr(1, 1, 8, 6)), gamma(100_000), idat.clone(), (b"sRGB", vec![0]), (b"IEND", Vec::new())]);
+    assert!(matches!(decode(&trailing_srgb), Err(Error::Unsupported(_))));
+    let trailing_ok = file(&[
+        (b"IHDR", ihdr(1, 1, 8, 6)),
+        idat,
+        (b"iCCP", iccp1),
+        (b"sRGB", vec![0]),
+        (b"gAMA", 100_000u32.to_be_bytes().to_vec()),
+        (b"cHRM", p3.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>()),
+        (b"cICP", vec![9, 16, 0, 1]),
+        (b"IEND", Vec::new()),
+    ]);
+    assert_eq!(decode(&trailing_ok).unwrap().icc(), None);
 }
 
 #[test]

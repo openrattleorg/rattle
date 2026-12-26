@@ -124,4 +124,5 @@ fn the_icc_profile_is_kept_and_the_shape_is_kept_by_height_for() {
     assert_eq!(height_for(&image, 20), 15);
     assert_eq!(height_for(&image, 7), 5);
     assert_eq!(height_for(&picture(1000, 1, |_, _| [0; 4]), 10), 1);
+    assert_eq!(height_for(&picture(1, 2, |_, _| [0; 4]), 1 << 31), u32::MAX);
 }

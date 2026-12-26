@@ -90,55 +90,94 @@ pub fn resize(image: &Image, width: u32, height: u32) -> Option<Image> {
         return Some(image.clone());
     }
     let (w, h) = (image.width() as usize, image.height() as usize);
+    let (nw, nh) = (width as usize, height as usize);
+    let max_px = crate::MAX_PIXELS as usize;
+    let horiz_first = nw.checked_mul(h).filter(|&px| px <= max_px);
+    let vert_first = w.checked_mul(nh).filter(|&px| px <= max_px);
+    let do_horiz_first = match (horiz_first, vert_first) {
+        (Some(a), Some(b)) => a <= b,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => return None,
+    };
     let table = to_linear_table();
     // Linear light, colour multiplied by alpha, four floats a pixel.
-    let mut light = Vec::with_capacity(w * h * 4);
+    let light_len = w.checked_mul(h)?.checked_mul(4)?;
+    let mut light = Vec::with_capacity(light_len);
     for p in image.pixels().chunks_exact(4) {
         let a = p[3] as f32 / 255.0;
         light.extend_from_slice(&[table[p[0] as usize] * a, table[p[1] as usize] * a, table[p[2] as usize] * a, a]);
     }
-    // Across first, to the new width, then down.
     let across = taps(image.width(), width);
-    let nw = width as usize;
-    let mut wide = vec![0f32; nw * h * 4];
-    for y in 0..h {
-        let row = &light[y * w * 4..(y + 1) * w * 4];
-        for x in 0..nw {
-            let mut sum = [0f32; 4];
-            for (k, weight) in across.weights[x].iter().enumerate() {
-                let at = (across.first[x] + k) * 4;
-                for c in 0..4 {
-                    sum[c] += row[at + c] * weight;
-                }
-            }
-            wide[(y * nw + x) * 4..(y * nw + x) * 4 + 4].copy_from_slice(&sum);
-        }
-    }
     let down = taps(image.height(), height);
-    let nh = height as usize;
-    let mut pixels = vec![0u8; nw * nh * 4];
-    for y in 0..nh {
-        for x in 0..nw {
-            let mut sum = [0f32; 4];
-            for (k, weight) in down.weights[y].iter().enumerate() {
-                let at = ((down.first[y] + k) * nw + x) * 4;
-                for c in 0..4 {
-                    sum[c] += wide[at + c] * weight;
+    let mut pixels = vec![0u8; nw.checked_mul(nh)?.checked_mul(4)?];
+    let write_pixel = |out: &mut [u8], sum: [f32; 4]| {
+        // The filter's negative lobes can overshoot: alpha stays in 0..1
+        // and colour in 0..alpha.
+        let a = sum[3].clamp(0.0, 1.0);
+        let alpha = (a * 255.0).round() as u8;
+        if alpha == 0 {
+            out.copy_from_slice(&[0, 0, 0, 0]);
+            return;
+        }
+        for c in 0..3 {
+            out[c] = to_srgb(sum[c].clamp(0.0, a) / a);
+        }
+        out[3] = alpha;
+    };
+    if do_horiz_first {
+        let mut mid = vec![0f32; nw.checked_mul(h)?.checked_mul(4)?];
+        for y in 0..h {
+            let row = &light[y * w * 4..(y + 1) * w * 4];
+            for x in 0..nw {
+                let mut sum = [0f32; 4];
+                for (k, weight) in across.weights[x].iter().enumerate() {
+                    let at = (across.first[x] + k) * 4;
+                    for c in 0..4 {
+                        sum[c] += row[at + c] * weight;
+                    }
                 }
+                mid[(y * nw + x) * 4..(y * nw + x) * 4 + 4].copy_from_slice(&sum);
             }
-            // The filter's negative lobes can overshoot: alpha stays in 0..1
-            // and colour in 0..alpha.
-            let a = sum[3].clamp(0.0, 1.0);
-            let out = &mut pixels[(y * nw + x) * 4..(y * nw + x) * 4 + 4];
-            let alpha = (a * 255.0).round() as u8;
-            if alpha == 0 {
-                out.copy_from_slice(&[0, 0, 0, 0]);
-                continue;
+        }
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut sum = [0f32; 4];
+                for (k, weight) in down.weights[y].iter().enumerate() {
+                    let at = ((down.first[y] + k) * nw + x) * 4;
+                    for c in 0..4 {
+                        sum[c] += mid[at + c] * weight;
+                    }
+                }
+                write_pixel(&mut pixels[(y * nw + x) * 4..(y * nw + x) * 4 + 4], sum);
             }
-            for c in 0..3 {
-                out[c] = to_srgb(sum[c].clamp(0.0, a) / a);
+        }
+    } else {
+        let mut mid = vec![0f32; w.checked_mul(nh)?.checked_mul(4)?];
+        for y in 0..nh {
+            for x in 0..w {
+                let mut sum = [0f32; 4];
+                for (k, weight) in down.weights[y].iter().enumerate() {
+                    let at = ((down.first[y] + k) * w + x) * 4;
+                    for c in 0..4 {
+                        sum[c] += light[at + c] * weight;
+                    }
+                }
+                mid[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&sum);
             }
-            out[3] = alpha;
+        }
+        for y in 0..nh {
+            let row = &mid[y * w * 4..(y + 1) * w * 4];
+            for x in 0..nw {
+                let mut sum = [0f32; 4];
+                for (k, weight) in across.weights[x].iter().enumerate() {
+                    let at = (across.first[x] + k) * 4;
+                    for c in 0..4 {
+                        sum[c] += row[at + c] * weight;
+                    }
+                }
+                write_pixel(&mut pixels[(y * nw + x) * 4..(y * nw + x) * 4 + 4], sum);
+            }
         }
     }
     Image::new(width, height, pixels).map(|resized| resized.with_icc(image.icc().map(<[u8]>::to_vec)))
@@ -147,5 +186,5 @@ pub fn resize(image: &Image, width: u32, height: u32) -> Option<Image> {
 /// The height that keeps `image`'s shape at `width`: rounded, at least 1.
 pub fn height_for(image: &Image, width: u32) -> u32 {
     let h = (image.height() as u64 * width as u64 + image.width() as u64 / 2) / image.width() as u64;
-    h.max(1) as u32
+    h.clamp(1, u32::MAX as u64) as u32
 }

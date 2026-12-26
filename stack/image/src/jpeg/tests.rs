@@ -208,6 +208,18 @@ fn a_smooth_picture_comes_back_close_after_encoding_at_quality_90() {
     assert!(mean < 2.0 && max < 16, "mean {mean}, max {max}");
 }
 
+#[test]
+fn repeated_progressive_ac_refine_scan_is_refused() {
+    let mut file = hex(YCC_440.file);
+    // Find the last SOS marker (`ff da`) before EOI (`ff d9`).
+    let eoi = file.len() - 2;
+    let last_sos = (0..eoi).rev().find(|&i| file[i] == 0xFF && file[i + 1] == 0xDA).unwrap();
+    let dup = file[last_sos..eoi].to_vec();
+    file.splice(eoi..eoi, dup);
+    let err = decode(&file).unwrap_err();
+    assert_eq!(err, Error::Invalid("repeated or overlapping progressive scan"));
+}
+
 /// The number of components the frame of a file says it has.
 fn components(file: &[u8]) -> u8 {
     file[find(file, 0xC0) + 9]
