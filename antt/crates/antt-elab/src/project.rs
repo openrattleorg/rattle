@@ -41,7 +41,9 @@ pub enum Source {
     /// From files: the module `A.B` is the file `A/B.antt` under `src`. So it is for every library that is read from a
     /// project file.
     Folder {
-        /// the `src/` root, absolute (or as absolute as the project file's own path)
+        /// the `src/` root, absolute (or as absolute as the project file's own path). For a mounted
+        /// library whose project file lies below it: the folder of that file, then `..` up to the root
+        /// ([`Project::holds_the_file_of`])
         src: PathBuf,
     },
     /// From code: the plug-in that the host registers for the root of the library's name says what each module's children
@@ -879,7 +881,7 @@ impl Project {
     }
 
     /// Why module `m` cannot be read, where the reason is what stands on the way to its file or in its
-    /// place: a folder between the source root and the file is a symbolic link, or what stands at its
+    /// place: a folder between the source root and the file is a symbolic link or contains another project file, or what stands at its
     /// path is no file (a link that leads to none, a FIFO, a socket, a device, a folder). `None`
     /// otherwise: the file is there, or reading it will say what is wrong ("not found", "permission
     /// denied").
@@ -907,6 +909,21 @@ impl Project {
                 return Some(format!(
                     "its file would be reached through {}, a symbolic link: no folder of modules is a link (a module's file stands at its real place under the source root)",
                     folder.display()
+                ));
+            }
+            // A command on this file would find the nearer project and could read the
+            // same import through different mounts. Record even absence for editor changes.
+            let project = folder.join(PROJECT_FILE);
+            let seen = look(&project);
+            if let Err(e) = look_at(&project) {
+                return Some(format!("cannot inspect {}: {e}", project.display()));
+            }
+            // With src = "..", the declaring project itself can lie below src.
+            if seen.is_some() && !self.holds_the_file_of(&folder, m.library) {
+                return Some(format!(
+                    "{} lies below another project file, {}: a module must belong to the same project when checked on its own",
+                    file.display(),
+                    project.display()
                 ));
             }
         }
@@ -1023,6 +1040,23 @@ impl Project {
         let over = (library.src()).and_then(|src| project_file_above(&resolved(src)));
         let other = over.filter(|file| resolved(file) != resolved(&self.file));
         other.unwrap_or_else(|| self.file.clone())
+    }
+
+    /// Whether `folder`, which lies below the source root of the library `library`, is the one that holds the project
+    /// file which declares it. The folder counts, and not what the file leads to if it is a link: the paths in a
+    /// project file go from the folder in which it was found.
+    fn holds_the_file_of(&self, folder: &Path, library: usize) -> bool {
+        let own = match library {
+            0 => file::folder_of(&self.file),
+            // (`Reading::admit` writes the root so if, and only if, the file lies below it)
+            _ => match self.libraries[library].src() {
+                Some(src) if src.ends_with("..") => (src.ancestors())
+                    .find(|it| !it.ends_with(".."))
+                    .unwrap_or(src),
+                _ => return false,
+            },
+        };
+        resolved(folder) == resolved(own)
     }
 
     /// Module `m`'s NAME, `<library>.<module>`: what names it in every session that meets it, its

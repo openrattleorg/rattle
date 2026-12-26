@@ -69,7 +69,7 @@ fn keys_in_order(json: &str) -> Result<Vec<(usize, String)>, String> {
     Ok(keys)
 }
 
-fn folder_of(file: &Path) -> &Path {
+pub(super) fn folder_of(file: &Path) -> &Path {
     let parent = file.parent().filter(|it| !it.as_os_str().is_empty());
     parent.unwrap_or(Path::new("."))
 }
@@ -163,6 +163,26 @@ impl Declared {
     }
 }
 
+/// The source root `src` of a mounted library whose project file lies in `home`, written so that
+/// [`Project::holds_the_file_of`] can tell that folder: if it lies below the root, it comes first, with no `..` in it, and then
+/// `..` up to the root. No other root ends in `..`.
+fn root_from(home: &Path, src: &Path) -> PathBuf {
+    let (real, real_home) = (resolved(src), resolved(home));
+    let below = (real_home.strip_prefix(&real).ok()).map_or(0, |it| it.components().count());
+    if below == 0 && !src.ends_with("..") {
+        return src.to_path_buf();
+    }
+    let leads_to = |path: &Path, to: &Path| std::fs::canonicalize(path).is_ok_and(|it| it == to);
+    // (as it is written, if no `..` behind a link leads elsewhere)
+    let homes = [super::normalize(home), real_home.clone()].into_iter();
+    let mut roots = homes.filter(|it| below > 0 && leads_to(it, &real_home));
+    let up = |mut root: PathBuf| {
+        root.extend(std::iter::repeat_n("..", below));
+        leads_to(&root, &real).then_some(root)
+    };
+    roots.find_map(up).unwrap_or(real)
+}
+
 /// The project while its files are read.
 struct Reading {
     project: Project,
@@ -189,16 +209,33 @@ impl Reading {
                 other.display()
             ));
         }
-        let home = project_file_above(&resolved(&it.src));
-        if let Some(home) = home.filter(|home| resolved(home) != resolved(&it.file)) {
-            return Err(format!(
-                "{file}: the project file nearest to the source root {} is {}, so a file there would be checked under that one; a library's sources lie where its own file is the nearest",
-                it.src.display(),
-                home.display()
-            ));
+        // A command on a file searches its written ancestors first. Resolving a
+        // source-root link can skip a project file on that route.
+        let real = resolved(&it.src);
+        let written = super::absolute(&it.src);
+        // (The folders are compared: a link to this file in another folder is another project, whose paths go from there.
+        // But where links lead to the sources and to this file, as `mathlib/GUIDE.md` sets a project up, the file found over the sources may be the one that this one leads to.)
+        let own = resolved(folder_of(&it.file));
+        let is_other = |home: &PathBuf, behind_a_link: bool| {
+            resolved(folder_of(home)) != own
+                && !(behind_a_link && resolved(home) == resolved(&it.file))
+        };
+        for (root, behind_a_link) in [(&real, written != real), (&written, false)] {
+            let home = project_file_above(root);
+            if let Some(home) = home.filter(|home| is_other(home, behind_a_link)) {
+                return Err(format!(
+                    "{file}: the project file nearest to the source root {} is {}, so a file there would be checked under that one; a library's sources lie where its own file is the nearest",
+                    it.src.display(),
+                    home.display()
+                ));
+            }
         }
         let library = self.project.libraries.len();
-        (self.project.libraries).push(Library::of_files(name, &it.src, Vec::new()));
+        let src = match library {
+            0 => it.src.clone(),
+            _ => root_from(folder_of(&it.file), &it.src),
+        };
+        (self.project.libraries).push(Library::of_files(name, src, Vec::new()));
         let of = (library > 0).then_some(name);
         (self.project.unread).extend(it.unread.iter().map(|key| (of.cloned(), key.clone())));
         self.met.insert(resolved(folder_of(&it.file)), library);

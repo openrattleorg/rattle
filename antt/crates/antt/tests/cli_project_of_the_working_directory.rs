@@ -232,3 +232,215 @@ fn the_source_root_of_such_a_library_can_be_given_as_the_folder() {
         );
     }
 }
+
+/// E288: the nearest project below a source root can give the same import a different meaning.
+#[test]
+fn a_folder_check_cannot_read_through_a_second_project_file() {
+    let tree = Tree::new("second-project");
+    tree.write(
+        "outer/antt-project.json",
+        r#"{"name":"outer","mounts":{"dep":"../one"}}"#,
+    );
+    tree.write("outer/src/Lib.antt", "pub mod child\n");
+    tree.write(
+        "outer/src/child/Lib.antt",
+        "from dep use U\n\nabbrev pub f : U → U\nf x = x\n",
+    );
+    for folder in ["one", "two"] {
+        tree.write(&format!("{folder}/antt-project.json"), r#"{"name":"dep"}"#);
+    }
+    tree.write("one/src/Lib.antt", "pub data U : Type 0 where\n  u : U\n");
+    tree.write("two/src/Lib.antt", "pub data V : Type 0 where\n  v : V\n");
+    let file = "src/child/Lib.antt";
+    let check = |path| tree.antt("outer", &["check", "--no-cache", path]);
+    for path in ["src", file] {
+        let (code, out, err) = check(path);
+        assert_eq!(code, Some(0), "{path}: {out}{err}");
+    }
+    tree.write(
+        "outer/src/child/antt-project.json",
+        r#"{"name":"inner","src":".","mounts":{"dep":"../../../two"}}"#,
+    );
+    let (code, out, err) = check(file);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        format!("{out}{err}").contains("module `dep` has no `U`"),
+        "{out}{err}"
+    );
+    let (code, out, err) = check("src");
+    assert_ne!(
+        code,
+        Some(0),
+        "the outer project accepted the child: {out}{err}"
+    );
+    assert!(
+        format!("{out}{err}").contains("another project file"),
+        "{out}{err}"
+    );
+}
+
+/// E288: a link to the project's own file is a second project file: its relative paths go from the folder of the link.
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_projects_own_file_is_a_second_project_file() {
+    let tree = Tree::new("linked-file");
+    tree.write(
+        "p/outer/antt-project.json",
+        r#"{"name":"outer","src":".","mounts":{"dep":"../../x"}}"#,
+    );
+    for folder in ["x", "p/x"] {
+        tree.write(&format!("{folder}/antt-project.json"), r#"{"name":"dep"}"#);
+    }
+    tree.write("x/src/Lib.antt", "pub data U : Type 0 where\n  u : U\n");
+    tree.write("p/x/src/Lib.antt", "pub data V : Type 0 where\n  v : V\n");
+    tree.write("p/outer/Lib.antt", "pub mod child\n");
+    tree.write(
+        "p/outer/child/Lib.antt",
+        "from dep use U\n\nabbrev pub f : U → U\nf x = x\n",
+    );
+    let check = |path| tree.antt("p/outer", &["check", "--no-cache", path]);
+    for path in [".", "child/Lib.antt"] {
+        let (code, out, err) = check(path);
+        assert_eq!(code, Some(0), "{path}: {out}{err}");
+    }
+    let link = tree.0.join("p/outer/child/antt-project.json");
+    std::os::unix::fs::symlink("../antt-project.json", link).expect("a link");
+    let (code, out, err) = check("child/Lib.antt");
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        format!("{out}{err}").contains("module `dep` has no `U`"),
+        "{out}{err}"
+    );
+    let (code, out, err) = check(".");
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(
+        format!("{out}{err}").contains("another project file"),
+        "{out}{err}"
+    );
+}
+
+/// `ln -s ../real/{src,antt-project.json} box`, as `mathlib/GUIDE.md` sets a project up: `box` is a project of its own, whose mounts go from there.
+/// But a link to the project's file that stands over the source root as it is written is another project.
+#[cfg(unix)]
+#[test]
+fn a_project_can_be_a_folder_of_links_to_anothers_file_and_sources() {
+    use std::os::unix::fs::symlink;
+    let tree = Tree::new("box-of-links");
+    tree.write(
+        "real/antt-project.json",
+        r#"{"name":"a","mounts":{"dep":"dep"}}"#,
+    );
+    tree.write(
+        "real/src/Lib.antt",
+        "from dep use U\n\nabbrev pub f : U → U\nf x = x\n",
+    );
+    tree.write("box/dep/antt-project.json", r#"{"name":"dep"}"#);
+    tree.write(
+        "box/dep/src/Lib.antt",
+        "pub data U : Type 0 where\n  u : U\n",
+    );
+    for it in ["src", "antt-project.json"] {
+        symlink(format!("../real/{it}"), tree.0.join("box").join(it)).expect("a link");
+    }
+    tree.write(
+        "app/antt-project.json",
+        r#"{"name":"app","mounts":{"a":"../box"}}"#,
+    );
+    tree.write("app/src/Lib.antt", "from a use f\n");
+    for (from, path) in [("box", "."), ("box", "src/Lib.antt"), ("app", ".")] {
+        let (code, out, err) = tree.antt(from, &["check", "--no-cache", path]);
+        assert_eq!(code, Some(0), "{from} {path}: {out}{err}");
+    }
+    tree.write("top/antt-project.json", r#"{"name":"t","src":"in/src"}"#);
+    tree.write(
+        "top/in/src/Lib.antt",
+        "pub data U : Type 0 where\n  u : U\n",
+    );
+    let check = || tree.antt("top", &["check", "--no-cache", "."]);
+    let (code, out, err) = check();
+    assert_eq!(code, Some(0), "{out}{err}");
+    symlink(
+        "../antt-project.json",
+        tree.0.join("top/in/antt-project.json"),
+    )
+    .expect("a link");
+    let (code, out, err) = check();
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(
+        format!("{out}{err}").contains("nearest to the source root"),
+        "{out}{err}"
+    );
+}
+
+/// The file of a mounted library may lie below its source root, however the mount is written; any other project file there is refused.
+#[test]
+fn a_mounted_librarys_own_file_can_lie_below_its_source_root() {
+    let tree = Tree::new("mounted-below");
+    tree.write("dep/Lib.antt", "pub mod proofs\npub mod other\n");
+    tree.write("dep/proofs.antt", "pub mod f\n");
+    tree.write("dep/proofs/f.antt", "pub data U : Type 0 where\n  u : U\n");
+    tree.write("dep/other.antt", "pub mod g\n");
+    tree.write("dep/other/g.antt", "pub data V : Type 0 where\n  v : V\n");
+    tree.write(
+        "dep/proofs/antt-project.json",
+        r#"{"name":"dep","src":".."}"#,
+    );
+    tree.write(
+        "app/src/Lib.antt",
+        "from dep.proofs.f use U\nfrom dep.other.g use V\n\nabbrev pub h : U → V → U\nh x y = x\n",
+    );
+    let mut mounts = vec!["../dep/proofs", "../dep/other/../proofs"];
+    if cfg!(unix) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("dep/other", tree.0.join("far")).expect("a link");
+        // (`..` behind the link leads to `dep`)
+        mounts.push("../far/../proofs");
+    }
+    for mount in mounts {
+        tree.write(
+            "app/antt-project.json",
+            &format!(r#"{{"name":"app","mounts":{{"dep":"{mount}"}}}}"#),
+        );
+        let _ = std::fs::remove_file(tree.0.join("dep/other/antt-project.json"));
+        for path in ["src", "src/Lib.antt"] {
+            let (code, out, err) = tree.antt("app", &["check", "--no-cache", path]);
+            assert_eq!(code, Some(0), "{mount} {path}: {out}{err}");
+        }
+        // (it claims the same library and the same root)
+        tree.write(
+            "dep/other/antt-project.json",
+            r#"{"name":"dep","src":".."}"#,
+        );
+        for path in ["src", "src/Lib.antt"] {
+            let (code, out, err) = tree.antt("app", &["check", "--no-cache", path]);
+            assert_eq!(code, Some(1), "{mount} {path}: {out}{err}");
+            let said = format!("{out}{err}");
+            assert!(
+                said.contains("another project file") && said.contains("dep.other.g"),
+                "{mount} {path}: {said}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_projects_own_file_can_lie_below_its_source_root() {
+    let tree = Tree::new("own-below");
+    tree.write(
+        "gen/l/proofs/antt-project.json",
+        r#"{"name":"l","src":".."}"#,
+    );
+    tree.write(
+        "gen/l/proofs.antt",
+        "pub mod f\nfrom l.proofs.f use p\nfrom l use U\n\nabbrev pub q : U → U\nq x = p x\n",
+    );
+    for args in [
+        &["check", "--no-cache", "."][..],
+        &["check", "--no-cache", "../proofs.antt"],
+        &["type", "--no-cache", "../proofs.antt", "q"],
+        &["nf", "--no-cache", "../proofs.antt", "q"],
+    ] {
+        let (code, out, err) = tree.antt("gen/l/proofs", args);
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+    }
+}
