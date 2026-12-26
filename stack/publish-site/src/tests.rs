@@ -297,3 +297,14 @@ fn a_bucket_that_refuses_to_answer_is_not_an_empty_bucket() {
     assert_eq!(requests, ["HEAD /site/index.html"]);
     assert!(matches!(result, Err(Error::Store { key, error: StoreError::Server(e), .. }) if (key.as_str(), e.status) == ("index.html", 403)));
 }
+
+#[test]
+fn folder_read_refuses_directories_and_oversized_files() {
+    let site = Site::new(&[("dir/index.html", b"hi")]);
+    assert!(matches!(folder::read(&site.0.join("dir")), Err(Error::NotAFile(_))));
+    let big = site.0.join("huge.bin");
+    let f = fs::File::create(&big).unwrap();
+    f.set_len(object_store::MAX_BODY as u64 + 1).unwrap();
+    drop(f);
+    assert!(matches!(folder::read(&big), Err(Error::TooLarge(_))));
+}

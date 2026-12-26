@@ -328,7 +328,7 @@ impl Reader<'_> {
                 return Ok((self.tokens, self.gaps));
             };
             if word_start(b) || (b == b'#' && s.get(j + 1).is_some_and(|&c| word_start(c))) {
-                let end = self.word(j + 1)?;
+                let end = self.word(if b == b'\\' { j } else { j + 1 })?;
                 self.push(Kind::Word, end, gap);
             } else if b.is_ascii_digit() || (b == b'.' && s.get(j + 1).is_some_and(u8::is_ascii_digit)) {
                 let end = self.number(j);

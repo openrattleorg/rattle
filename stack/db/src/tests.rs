@@ -3,11 +3,11 @@
 
 //! Tests for each property named in the docs of `lib.rs`.
 
-use crate::engine::{self, Output, Tables};
+use crate::engine::{self, Output, Table, Tables};
 use crate::file::{self, MAGIC};
-use crate::parse::{self, MAX_DEPTH};
+use crate::parse::{self, ColumnDef, MAX_DEPTH};
 use crate::store::Database;
-use crate::value::Value;
+use crate::value::{Type, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -454,6 +454,64 @@ fn a_crafted_file_with_a_good_sum_is_still_checked() {
     assert!(file::decode(&resum(bytes)).unwrap_err().contains("UTF-8"));
     // Something that is not a database file at all.
     assert!(file::decode(b"SQLite format 3\0").is_err());
+    // Duplicate column name, two primary keys, 0 columns, and dotted names are refused.
+    let mut dup_col = Tables::new();
+    let t_dup = Table::from_parts(
+        vec![
+            ColumnDef { name: "x".into(), ty: Type::Integer, primary_key: false, not_null: false },
+            ColumnDef { name: "x".into(), ty: Type::Integer, primary_key: false, not_null: false },
+        ],
+        Vec::new(),
+    );
+    dup_col.insert("a".into(), t_dup);
+    assert!(file::decode(&file::encode(&dup_col)).unwrap_err().contains("named twice"));
+    let mut two_pk = Tables::new();
+    let t_pk = Table::from_parts(
+        vec![
+            ColumnDef { name: "x".into(), ty: Type::Integer, primary_key: true, not_null: false },
+            ColumnDef { name: "y".into(), ty: Type::Integer, primary_key: true, not_null: false },
+        ],
+        Vec::new(),
+    );
+    two_pk.insert("a".into(), t_pk);
+    assert!(file::decode(&file::encode(&two_pk)).unwrap_err().contains("more than one primary key"));
+    let mut no_cols = Tables::new();
+    no_cols.insert("a".into(), Table::from_parts(Vec::new(), Vec::new()));
+    assert!(file::decode(&file::encode(&no_cols)).unwrap_err().contains("no columns"));
+    let mut dotted = Tables::new();
+    dotted.insert(
+        "a.b".into(),
+        Table::from_parts(vec![ColumnDef { name: "x".into(), ty: Type::Integer, primary_key: false, not_null: false }], Vec::new()),
+    );
+    assert!(file::decode(&file::encode(&dotted)).unwrap_err().contains("invalid table name"));
+    let mut empty_tbl = Tables::new();
+    empty_tbl.insert(
+        "".into(),
+        Table::from_parts(vec![ColumnDef { name: "x".into(), ty: Type::Integer, primary_key: false, not_null: false }], Vec::new()),
+    );
+    assert!(file::decode(&file::encode(&empty_tbl)).unwrap_err().contains("invalid table name"));
+    let mut dotted_col = Tables::new();
+    dotted_col.insert(
+        "a".into(),
+        Table::from_parts(vec![ColumnDef { name: "x.y".into(), ty: Type::Integer, primary_key: false, not_null: false }], Vec::new()),
+    );
+    assert!(file::decode(&file::encode(&dotted_col)).unwrap_err().contains("invalid column name"));
+}
+
+#[test]
+fn save_recovers_from_regular_partial_file() {
+    let path = scratch("preexisting_partial");
+    let mut db = Database::open(&path).unwrap();
+    db.execute("CREATE TABLE a (x INTEGER)", &[]).unwrap();
+    let mut partial = path.clone().into_os_string();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    fs::write(&partial, b"leftover").unwrap();
+    db.execute("INSERT INTO a VALUES (1)", &[]).unwrap();
+    assert!(!partial.exists());
+    let mut reopened = Database::open(&path).unwrap();
+    assert_eq!(reopened.execute("SELECT x FROM a", &[]).unwrap().rows.len(), 1);
+    let _ = fs::remove_file(&path);
 }
 
 #[test]

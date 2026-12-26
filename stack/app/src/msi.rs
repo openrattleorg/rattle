@@ -163,6 +163,9 @@ impl<'a> Layout<'a> {
         if whole.encode_utf16().count() > MAX_PATH {
             return Err(format!("{path}: more than {MAX_PATH} characters once installed, which Windows Installer can't write"));
         }
+        if path.split('/').any(|seg| seg.len() > 255) {
+            return Err(format!("{path}: a file or folder name exceeds 255 UTF-8 bytes"));
+        }
         let mut folder = 0;
         for (at, _) in path.match_indices('/') {
             let lower = path[..at].to_lowercase();

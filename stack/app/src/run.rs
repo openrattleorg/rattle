@@ -102,7 +102,10 @@ pub const MAX_PAGE: usize = 4 << 20;
 /// that lets a browser keep it, since it must ask again after each change.
 /// Any other answer is `response` as it was.
 pub fn with_reload(response: Response, mark: &str) -> Response {
-    let html = response.headers().iter().any(|(n, v)| n.eq_ignore_ascii_case("content-type") && v.starts_with("text/html"));
+    let html = response.headers().iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("content-type")
+            && v.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("text/html"))
+    });
     if response.status != 200 || !html || !response.is_streamed() {
         return response;
     }
@@ -400,19 +403,17 @@ fn installer(
     let name = program.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{}: its name is not plain text", program.display()))?;
     let bytes = read(program)?;
     let icon = settings.icon.as_ref().map(|icon| read(&beside_config.join(icon))).transpose()?;
-    let mut resources = Vec::new();
-    if let Some(folder) = &settings.resources {
-        collect(&beside_config.join(folder), "", &mut resources)?;
-    }
-    let (made, contents) = build(&settings, name, &bytes, icon.as_deref(), &resources)?;
     fs::create_dir_all(out).map_err(|e| shown(out, e))?;
+    let mut resources = Vec::new();
     if let Some(folder) = &settings.resources {
         let whole = |path: &Path| fs::canonicalize(path).map_err(|e| shown(path, e));
         let folder = beside_config.join(folder);
         if whole(out)?.starts_with(whole(&folder)?) {
             return Err(format!("{} would be packed into the next package: write outside it", folder.display()));
         }
+        collect(&folder, "", &mut resources)?;
     }
+    let (made, contents) = build(&settings, name, &bytes, icon.as_deref(), &resources)?;
     let (place, partial) = (out.join(&made), out.join(format!("{made}.partial")));
     let written = fs::write(&partial, &contents).and_then(|()| fs::rename(&partial, &place));
     if let Err(e) = written {

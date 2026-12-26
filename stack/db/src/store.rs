@@ -13,7 +13,7 @@
 //! One process at a time: two that open the same file each keep their own
 //! copy, and the last commit wins.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -104,11 +104,26 @@ impl Database {
         let mut partial = self.path.clone().into_os_string();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
-        let mut out = fs::File::create(&partial).map_err(shown)?;
-        out.write_all(&file::encode(tables)).map_err(shown)?;
-        out.sync_all().map_err(shown)?;
-        drop(out);
-        fs::rename(&partial, &self.path).map_err(shown)?;
+        // Remove a regular leftover `.partial` from an earlier crash, but refuse links/special files.
+        if let Ok(meta) = fs::symlink_metadata(&partial) {
+            if !meta.file_type().is_file() {
+                return Err(shown(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "partial path is not a regular file")));
+            }
+            fs::remove_file(&partial).map_err(shown)?;
+        }
+        // `create_new` refuses to follow or overwrite a pre-existing symlink or file raced into place.
+        let mut out = OpenOptions::new().write(true).create_new(true).open(&partial).map_err(shown)?;
+        let encoded = file::encode(tables);
+        let result = (|| -> std::io::Result<()> {
+            out.write_all(&encoded)?;
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&partial, &self.path)
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&partial);
+            return Err(shown(e));
+        }
         // Make the rename itself last; a folder can't be opened to flush on
         // every system, and the data is already on the disk.
         if let Some(folder) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {

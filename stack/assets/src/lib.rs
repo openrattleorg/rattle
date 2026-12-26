@@ -568,6 +568,7 @@ fn visit(
 
 /// Write `bytes` beside `path` and move them into place.
 fn put(path: &Path, bytes: &[u8]) -> Result<(), AssetError> {
+    use std::io::Write;
     let error = |e: std::io::Error| AssetError::Write { path: path.to_path_buf(), error: e.to_string() };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(error)?;
@@ -575,8 +576,18 @@ fn put(path: &Path, bytes: &[u8]) -> Result<(), AssetError> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".partial");
     let beside = PathBuf::from(beside);
-    fs::write(&beside, bytes).map_err(error)?;
-    fs::rename(&beside, path).map_err(|e| {
+    if let Ok(meta) = fs::symlink_metadata(&beside) {
+        if !meta.file_type().is_file() {
+            return Err(AssetError::BadPath { path: beside.to_string_lossy().into_owned() });
+        }
+        fs::remove_file(&beside).map_err(error)?;
+    }
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&beside).map_err(error)?;
+    let res = out.write_all(bytes).and_then(|()| out.sync_all()).and_then(|()| {
+        drop(out);
+        fs::rename(&beside, path)
+    });
+    res.map_err(|e| {
         let _ = fs::remove_file(&beside);
         error(e)
     })

@@ -10,7 +10,9 @@
 //! file is refused whole and never half read. The sum finds damage, not
 //! tampering: whoever can write the file can write a good sum.
 
-use crate::engine::{Table, Tables};
+use std::collections::BTreeSet;
+
+use crate::engine::{MAX_ROWS, Table, Tables};
 use crate::parse::ColumnDef;
 use crate::value::{Type, Value};
 
@@ -130,9 +132,20 @@ pub fn decode(bytes: &[u8]) -> Result<Tables, String> {
     let mut tables = Tables::new();
     for _ in 0..reader.len(16)? {
         let name = reader.text()?;
+        if name.is_empty() || name.contains('.') {
+            return Err(format!("invalid table name {name:?}"));
+        }
         let mut columns = Vec::new();
+        let mut seen_cols = BTreeSet::new();
+        let mut pk_count = 0usize;
         for _ in 0..reader.len(10)? {
             let column = reader.text()?;
+            if column.is_empty() || column.contains('.') {
+                return Err(format!("table {name}: invalid column name {column:?}"));
+            }
+            if !seen_cols.insert(column.clone()) {
+                return Err(format!("table {name}: column {column} is named twice"));
+            }
             let ty = match reader.byte()? {
                 0 => Type::Integer,
                 1 => Type::Text,
@@ -142,11 +155,25 @@ pub fn decode(bytes: &[u8]) -> Result<Tables, String> {
             if flags > 3 {
                 return Err(format!("column {column}: unknown flags"));
             }
-            columns.push(ColumnDef { name: column, ty, primary_key: flags & 1 != 0, not_null: flags & 2 != 0 });
+            let primary_key = flags & 1 != 0;
+            if primary_key {
+                pk_count += 1;
+                if pk_count > 1 {
+                    return Err(format!("table {name}: more than one primary key column"));
+                }
+            }
+            columns.push(ColumnDef { name: column, ty, primary_key, not_null: flags & 2 != 0 });
+        }
+        if columns.is_empty() {
+            return Err(format!("table {name}: no columns"));
         }
         let mut rows = Vec::new();
         let width = columns.len();
-        for _ in 0..reader.len(width.max(1))? {
+        let row_count = reader.len(width)?;
+        if row_count > MAX_ROWS {
+            return Err(format!("table {name}: too many rows"));
+        }
+        for _ in 0..row_count {
             let mut row = Vec::with_capacity(width);
             for _ in 0..width {
                 row.push(match reader.byte()? {
