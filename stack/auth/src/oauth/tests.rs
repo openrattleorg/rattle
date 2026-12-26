@@ -27,6 +27,32 @@ fn state() -> State {
 }
 
 #[test]
+fn public_redirect_checks_state_then_issuer_then_the_answer() {
+    let state = state();
+    let right = state.as_str();
+    let issuer = "https://provider.example";
+    let bad = "https://other.example";
+    let check = |query: &str, require: bool| check_public_redirect(query, &state, issuer, require);
+    assert_eq!(check(&format!("state=wrong&iss={bad}&code=a&error=denied"), true).unwrap_err(), RedirectRefused::State);
+    assert_eq!(check(&format!("state={right}&iss={bad}&code=a&error=denied"), true).unwrap_err(), RedirectRefused::Issuer);
+    assert_eq!(check(&format!("state={right}&iss={issuer}&code=a&error=denied"), true).unwrap_err(), RedirectRefused::Query);
+    assert_eq!(check(&format!("state={right}&error=denied"), true).unwrap_err(), RedirectRefused::Issuer);
+    assert_eq!(check(&format!("state={right}&iss={bad}&error=denied"), false).unwrap_err(), RedirectRefused::Issuer);
+    assert!(matches!(check(&format!("state={right}&error=access_denied"), false), Ok(PublicRedirect::Denied)));
+    assert!(matches!(check(&format!("state={right}&iss={issuer}&error=access_denied"), true), Ok(PublicRedirect::Denied)));
+    for error in ["invalid_scope", "temporarily_unavailable", "provider-specific"] {
+        let answer = check(&format!("state={right}&iss={issuer}&error={error}&error_description=private"), true).unwrap();
+        assert!(matches!(answer, PublicRedirect::Provider));
+        assert_eq!(format!("{answer:?}"), "Provider");
+    }
+    let PublicRedirect::Code(code) = check(&format!("state={right}&iss={issuer}&code=private-code"), true).unwrap() else {
+        panic!("the valid response has a code");
+    };
+    assert_eq!(code.as_str(), "private-code");
+    assert!(!format!("{code:?}").contains("private-code"));
+}
+
+#[test]
 fn the_rfc_7636_appendix_b_vector() {
     // The verifier of appendix B is 43 base64url characters: 32 bytes.
     // Decoding it and making a Verifier of those bytes gives it back.

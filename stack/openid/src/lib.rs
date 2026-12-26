@@ -55,6 +55,7 @@ use waiting::{Pending, Waiting};
 
 mod account;
 mod apple;
+pub mod desktop;
 mod known;
 mod profile;
 mod waiting;
@@ -422,10 +423,7 @@ impl Flow {
         };
         let secret = secret.as_deref();
         let body = body(secret.filter(|_| self.document.client_auth == ClientAuth::Parameters)).map_err(Error::Request)?;
-        let mut request = client::request::Request::new("POST", url)
-            .and_then(|r| r.header("Content-Type", "application/x-www-form-urlencoded"))
-            .and_then(|r| r.header("Accept", "application/json"))
-            .map_err(Error::Http)?;
+        let mut request = form_request(url).map_err(Error::Http)?;
         if let (Some(secret), ClientAuth::Basic) = (secret, self.document.client_auth) {
             let basic = oauth::basic_authorization(&self.app.client_id, secret).map_err(Error::Request)?;
             request = request.header("Authorization", &basic).map_err(Error::Http)?;
@@ -477,7 +475,17 @@ fn state_of(query: &str) -> Option<String> {
 }
 
 fn fetch_keys(document: &Document, options: &Options) -> Result<KeySet, Error> {
-    KeySet::from_json(&get(&document.jwks_uri, options)?).map_err(Error::Keys)
+    key_set(&document.jwks_uri, options)
+}
+
+fn key_set(url: &str, options: &Options) -> Result<KeySet, Error> {
+    KeySet::from_json(&get(url, options)?).map_err(Error::Keys)
+}
+
+fn form_request(url: &str) -> Result<client::request::Request, client::Error> {
+    client::request::Request::new("POST", url)
+        .and_then(|request| request.header("Content-Type", "application/x-www-form-urlencoded"))
+        .and_then(|request| request.header("Accept", "application/json"))
 }
 
 /// The text at `url`. Anything but a 200 is an error, a redirect too.

@@ -390,12 +390,8 @@ pub fn check_redirect(
     expected_issuer: Option<&str>,
 ) -> Result<RedirectResult, RedirectRefused> {
     let pairs = parse_query(query).map_err(|_| RedirectRefused::Query)?;
-    let get = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
-    // The state is checked first, in constant time, on every response.
-    let state = get("state").ok_or(RedirectRefused::State)?;
-    if !ct::eq(state.as_bytes(), expected_state.as_str().as_bytes()) {
-        return Err(RedirectRefused::State);
-    }
+    check_state(&pairs, expected_state)?;
+    let get = |name: &str| value(&pairs, name);
     // RFC 9207 section 2.4: an expected issuer has to be there and match.
     if let Some(expected) = expected_issuer {
         if !get("iss").is_some_and(|iss| ct::eq(iss.as_bytes(), expected.as_bytes())) {
@@ -413,6 +409,68 @@ pub fn check_redirect(
         Some(code) => Ok(RedirectResult::Code(code.to_string())),
         None => Err(RedirectRefused::Missing),
     }
+}
+
+/// A checked authorization code. Debug output keeps the code hidden.
+pub struct AuthorizationCode(String);
+
+impl AuthorizationCode {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AuthorizationCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthorizationCode(hidden)")
+    }
+}
+
+/// A public client's checked answer, with provider error text discarded.
+#[derive(Debug)]
+pub enum PublicRedirect {
+    Code(AuthorizationCode),
+    /// The provider returned access_denied.
+    Denied,
+    /// The provider returned a different OAuth error.
+    Provider,
+}
+
+/// Checks a public client's query response. An advertised issuer is required
+/// and an issuer that is present must always match.
+pub fn check_public_redirect(
+    query: &str,
+    expected_state: &State,
+    issuer: &str,
+    require_issuer: bool,
+) -> Result<PublicRedirect, RedirectRefused> {
+    let pairs = parse_query(query).map_err(|_| RedirectRefused::Query)?;
+    check_state(&pairs, expected_state)?;
+    match value(&pairs, "iss") {
+        Some(got) if ct::eq(got.as_bytes(), issuer.as_bytes()) => {}
+        None if !require_issuer => {}
+        _ => return Err(RedirectRefused::Issuer),
+    }
+    match (value(&pairs, "code"), value(&pairs, "error")) {
+        (Some(code), None) if !code.is_empty() => Ok(PublicRedirect::Code(AuthorizationCode(code.to_string()))),
+        (None, Some("access_denied")) => Ok(PublicRedirect::Denied),
+        (None, Some(error)) if !error.is_empty() => Ok(PublicRedirect::Provider),
+        (None, None) => Err(RedirectRefused::Missing),
+        _ => Err(RedirectRefused::Query),
+    }
+}
+
+fn value<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    pairs.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+}
+
+fn check_state(pairs: &[(String, String)], expected: &State) -> Result<(), RedirectRefused> {
+    // Every response checks state first, including a provider denial.
+    let state = value(pairs, "state").ok_or(RedirectRefused::State)?;
+    if !ct::eq(state.as_bytes(), expected.as_str().as_bytes()) {
+        return Err(RedirectRefused::State);
+    }
+    Ok(())
 }
 
 /// Another parameter of the redirect back, such as Apple's `user`. Ask only
