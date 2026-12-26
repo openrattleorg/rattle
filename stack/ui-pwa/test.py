@@ -68,6 +68,93 @@ def write_worker(program, site):
                     "index.html", "app.js", "pwa.js"], check=True, stdout=subprocess.DEVNULL)
 
 
+LEGACY_CACHE = "ui-pwa-0123456789abcdef"
+LEGACY_WORKER = f"""const PREFIX = "ui-pwa-";
+const CACHE = "{LEGACY_CACHE}";
+const FILES = ["./index.html", "./app.js", "./pwa.js"];
+const SHELL = "./index.html";
+self.addEventListener("install", (event) => {{
+  event.waitUntil(caches.open(CACHE).then((cache) =>
+    cache.addAll(FILES.map((file) => new Request(file, {{ cache: "reload" }})))));
+}});
+self.addEventListener("activate", (event) => {{
+  event.waitUntil(caches.keys().then((keys) => Promise.all(keys
+    .filter((key) => key !== CACHE && key.startsWith(PREFIX))
+    .map((key) => caches.delete(key)))).then(() => self.clients.claim()));
+}});
+self.addEventListener("fetch", (event) => {{
+  const request = event.request;
+  if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
+  event.respondWith(caches.open(CACHE).then(async (cache) => {{
+    const kept = await cache.match(request);
+    if (kept) return kept;
+    try {{
+      return await fetch(request);
+    }} catch (error) {{
+      const shell = request.mode === "navigate" && await cache.match(SHELL);
+      if (shell) return shell;
+      throw error;
+    }}
+  }}));
+}});
+"""
+
+
+def check_mixed_version(program, tmp):
+    """A new scoped worker under /a/ must preserve a legacy unscoped cache used by /b/."""
+    mixed = tmp / "mixed"
+    app_a = mixed / "a"
+    app_b = mixed / "b"
+    app_a.mkdir(parents=True)
+    app_b.mkdir(parents=True)
+
+    for folder, label in ((app_a, "a-v1"), (app_b, "b-v1")):
+        (folder / "index.html").write_text(INDEX)
+        (folder / "app.js").write_text(f'export const text = "{label}";\n')
+        shutil.copy(HERE / "pwa.js", folder / "pwa.js")
+
+    write_worker(program, app_a)
+    (app_b / "manifest.webmanifest").write_text(
+        '{"name":"Legacy App B","start_url":"./","scope":"./","display":"standalone"}'
+    )
+    (app_b / "sw.js").write_text(LEGACY_WORKER)
+
+    server = Site(mixed)
+    chrome = Chrome(tmp / "profile-mixed")
+    try:
+        origin = f"http://127.0.0.1:{server.port}"
+        chrome.page("Runtime.enable")
+        chrome.page("Page.navigate", {"url": f"{origin}/b/index.html"})
+        chrome.wait("document.getElementById('out')?.textContent", "b-v1", "legacy /b/ load")
+        chrome.wait("navigator.serviceWorker.ready.then(() => !!navigator.serviceWorker.controller)",
+                    True, "legacy /b/ worker controls page")
+
+        server.stop()
+        chrome.page("Page.reload")
+        chrome.wait("document.getElementById('out')?.textContent", "b-v1", "legacy /b/ offline reload")
+
+        server.start()
+        chrome.page("Page.navigate", {"url": f"{origin}/a/index.html"})
+        chrome.wait("document.getElementById('out')?.textContent", "a-v1", "scoped /a/ load")
+        chrome.wait("navigator.serviceWorker.ready.then(() => !!navigator.serviceWorker.controller)",
+                    True, "scoped /a/ worker controls page")
+        chrome.wait(f'caches.keys().then((k) => k.includes("{LEGACY_CACHE}"))',
+                    True, "legacy /b/ cache kept after /a/ activates")
+        chrome.wait("caches.keys().then((k) => k.length)", 2, "both scoped /a/ and legacy /b/ caches kept")
+
+        server.stop()
+        chrome.page("Page.navigate", {"url": f"{origin}/b/index.html"})
+        chrome.wait("document.getElementById('out')?.textContent", "b-v1", "legacy /b/ offline after /a/ upgrade")
+        chrome.page("Page.navigate", {"url": f"{origin}/b/never-cached"})
+        chrome.wait("document.getElementById('out')?.textContent", "b-v1", "legacy /b/ offline shell after /a/ upgrade")
+        chrome.page("Page.navigate", {"url": f"{origin}/a/index.html"})
+        chrome.wait("document.getElementById('out')?.textContent", "a-v1", "scoped /a/ offline")
+        print("ok mixed-version /a/ upgrade preserves legacy /b/ offline cache")
+    finally:
+        chrome.close()
+        server.stop()
+
+
 def main():
     # Chrome's children may still write to its profile for a moment after it was killed.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -119,6 +206,8 @@ def main():
         finally:
             chrome.close()
             server.stop()
+
+        check_mixed_version(program, tmp)
     return 0
 
 

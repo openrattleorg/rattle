@@ -79,6 +79,25 @@ fn a_long_paste_comes_in_parts_that_lose_nothing() {
 }
 
 #[test]
+fn a_long_paste_with_stray_continuations_does_not_split_a_valid_utf8_char() {
+    let mut raw = b"\x1b[200~".to_vec();
+    let pad = (1 << 20) - 6;
+    raw.resize(raw.len() + pad, b'a');
+    raw.extend_from_slice("€".as_bytes());
+    raw.extend(std::iter::repeat_n(0x80u8, 12));
+    // Feed without PASTE_END so paste() takes the LONGEST_PASTE cut path.
+    let mut decoder = Decoder::new();
+    let inputs = decoder.feed(&raw);
+    assert_eq!(inputs.len(), 1, "expected one chunk cut at LONGEST_PASTE");
+    let Input::Paste(first) = &inputs[0] else { panic!("expected Paste") };
+    assert!(first.contains('€'), "valid € before stray continuation bytes was split/corrupted");
+    assert_eq!(first.chars().last(), Some('\u{fffd}'));
+    let mut rest = decoder.feed(b"\x1b[201~");
+    assert!(!rest.is_empty());
+    let _ = rest.pop();
+}
+
+#[test]
 fn an_unknown_sequence_gives_nothing() {
     let mut decoder = Decoder::new();
     assert_eq!(decoder.feed(b"\x1b[?1;2c\x1b[99~\x1b[5n\xff\xc3(b"), [key("(", NONE), key("b", NONE)]);

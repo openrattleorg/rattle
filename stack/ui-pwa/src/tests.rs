@@ -133,7 +133,8 @@ fn a_listed_manifest_is_the_one_that_is_written() {
 }
 
 fn cache_name(worker: &str) -> &str {
-    let start = worker.find("const CACHE = \"").unwrap() + "const CACHE = \"".len();
+    let prefix = "const CACHE = PREFIX + \"";
+    let start = worker.find(prefix).unwrap() + prefix.len();
     let rest = &worker[start..];
     &rest[..rest.find('"').unwrap()]
 }
@@ -156,9 +157,18 @@ fn write_refuses_and_writes_nothing_when_a_listing_is_wrong() {
 #[test]
 fn the_worker_deletes_only_its_own_older_caches_and_keeps_other_origins_out() {
     let sw = worker("0123456789abcdef", &["index.html".into()], "index.html");
-    assert!(sw.contains(r#"const CACHE = "ui-pwa-0123456789abcdef";"#), "{sw}");
-    assert!(sw.contains(r#"key.startsWith("ui-pwa-") && key !== CACHE"#), "{sw}");
+    assert!(sw.contains(r#"const BASE = "ui-pwa-";"#), "{sw}");
+    assert!(sw.contains(r#"const SCOPE = self.registration.scope;"#), "{sw}");
+    assert!(sw.contains(r#"const PREFIX = BASE + SCOPE.length + ":" + SCOPE + "-";"#), "{sw}");
+    assert!(sw.contains(r#"const CACHE = PREFIX + "0123456789abcdef";"#), "{sw}");
+    assert!(sw.contains(r#"key !== CACHE && key.startsWith(PREFIX)"#), "{sw}");
+    assert!(!sw.contains(r#"/^[0-9a-f]+$/"#), "legacy unscoped caches must be preserved: {sw}");
     assert!(sw.contains(r#"request.method !== "GET" || new URL(request.url).origin !== self.location.origin"#), "{sw}");
     assert!(sw.contains(r#"event.data === "ui-pwa:apply""#), "{sw}");
     assert!(sw.contains(r#"cache: "reload""#), "{sw}");
+    // Two scopes where one is a string prefix of the other must produce disjoint cache prefixes.
+    let scope_prefix = |s: &str| format!("{CACHE_PREFIX}{}:{s}-", s.len());
+    let a = scope_prefix("https://example.test/a/");
+    let ab_cache = format!("{}0123456789abcdef", scope_prefix("https://example.test/a/-b/"));
+    assert!(!ab_cache.starts_with(&a), "{ab_cache} matched {a}");
 }

@@ -32,8 +32,16 @@ impl Picture {
     /// The picture as a PNG file. The same pixels always give the same bytes.
     pub fn png(&self) -> Vec<u8> {
         const EIGHT_BITS_RGBA: [u8; 5] = [8, 6, 0, 0, 0];
-        let mut rows = Vec::with_capacity(self.rgba.len() + self.height);
-        for row in self.rgba.chunks(self.width.max(1) * 4) {
+        let row_bytes = self.width.max(1).checked_mul(4).expect("picture width overflows");
+        let cap = self.rgba.len().checked_add(self.height).expect("picture size overflows");
+        assert!(
+            u32::try_from(self.width).is_ok()
+                && u32::try_from(self.height).is_ok()
+                && self.height.checked_mul(self.width).and_then(|p| p.checked_mul(4)) == Some(self.rgba.len()),
+            "picture dimensions do not match rgba buffer"
+        );
+        let mut rows = Vec::with_capacity(cap);
+        for row in self.rgba.chunks(row_bytes) {
             rows.push(0); // no filter
             rows.extend_from_slice(row);
         }
@@ -52,7 +60,8 @@ impl Picture {
 
 /// The length of the data, the kind, the data, and a CRC-32 of the last two.
 fn chunk(file: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    file.extend((data.len() as u32).to_be_bytes());
+    let len = u32::try_from(data.len()).expect("PNG chunk exceeds 4 GiB");
+    file.extend(len.to_be_bytes());
     let start = file.len();
     file.extend_from_slice(kind);
     file.extend_from_slice(data);

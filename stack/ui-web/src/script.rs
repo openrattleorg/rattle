@@ -86,10 +86,15 @@ fn push(fill: impl FnOnce(&mut String)) -> Result<(), ScriptError> {
 /// Runs `handle` as an event `ui-web` delivered, in which scripts may be
 /// queued.
 pub(crate) fn in_page_event<T>(handle: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PAGE_EVENT.set(false);
+        }
+    }
     PAGE_EVENT.set(true);
-    let result = handle();
-    PAGE_EVENT.set(false);
-    result
+    let _reset = Reset;
+    handle()
 }
 
 /// Every queued script and message, oldest first, emptying the queue.

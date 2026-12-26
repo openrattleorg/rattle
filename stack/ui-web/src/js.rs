@@ -242,6 +242,25 @@ pub(crate) fn settle(id: u32, detail: &str) {
     }
 }
 
+/// Pending awaited page calls owned by a single app instance, set aside with `ui_web::Aside`.
+#[derive(Default)]
+pub(crate) struct Waiting(BTreeMap<u32, Slot>);
+
+/// Swaps the current app's pending awaited calls with `next`, returning the previous app's map.
+pub(crate) fn exchange(next: Waiting) -> Waiting {
+    Waiting(WAITING.replace(next.0))
+}
+
+/// Drops any pending awaited page calls from an earlier app instance.
+pub(crate) fn clear() {
+    WAITING.with_borrow_mut(|waiting| waiting.clear());
+}
+
+#[cfg(test)]
+pub(crate) fn waiting_count() -> usize {
+    WAITING.with_borrow(|waiting| waiting.len())
+}
+
 /// `call`, awaited: the function's value (awaited, if a promise). Spawn it
 /// from a handler with `Outbox::spawn`.
 pub fn call_async(function: &str, args: &[Value]) -> Reply {

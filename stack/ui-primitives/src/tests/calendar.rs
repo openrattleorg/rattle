@@ -147,3 +147,14 @@ fn the_tree_is_a_named_grid_with_one_tab_stop_among_the_days() {
     assert_eq!(stops[2], days[27].path, "the focused day");
     assert_eq!(nodes(&shown).iter().filter(|node| node.role == Role::Row).count(), 6, "the weekdays and five weeks");
 }
+
+#[test]
+fn turning_past_i64_max_year_clamps_to_december_without_wrapping() {
+    let june = date(i64::MAX, 6, 1);
+    let dec = date(i64::MAX, 12, 31);
+    let mut calendar = Calendar::new("c", june, "de").between(june, dec);
+    calendar.turn(6);
+    assert_eq!((calendar.focused().year(), calendar.focused().month()), (i64::MAX, 12));
+    calendar.turn(1);
+    assert_eq!((calendar.focused().year(), calendar.focused().month()), (i64::MAX, 12));
+}

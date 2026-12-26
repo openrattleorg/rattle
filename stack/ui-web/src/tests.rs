@@ -516,3 +516,71 @@ fn an_app_that_is_set_aside_goes_on_where_it_was() {
     ui_event();
     assert_eq!(contents(), br#"[false,false,[["text",[0],"1"]]]"#);
 }
+
+#[test]
+fn start_and_stop_clear_pending_scripts_and_js_waiters() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
+
+    let mut reply1 = crate::js::call_async("fetch", &[]);
+    let mut reply2 = crate::js::call_async("fetch", &[]);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    script::in_page_event(|| {
+        script::run("ch", "return 1;").unwrap();
+        assert!(Pin::new(&mut reply1).poll(&mut cx).is_pending());
+    });
+    assert_eq!(crate::js::waiting_count(), 1);
+    ui_stop();
+    assert!(script::take().is_empty(), "ui_stop must clear queued scripts");
+    assert_eq!(crate::js::waiting_count(), 0, "ui_stop must clear pending js waiters");
+    drop(reply1);
+
+    script::in_page_event(|| {
+        script::run("ch", "return 2;").unwrap();
+        assert!(Pin::new(&mut reply2).poll(&mut cx).is_pending());
+    });
+    assert_eq!(crate::js::waiting_count(), 1);
+    assert!(start::<Counter>(0) > 0);
+    assert!(script::take().is_empty(), "start must clear queued scripts");
+    assert_eq!(crate::js::waiting_count(), 0, "start must clear pending js waiters");
+    drop(reply2);
+    ui_stop();
+}
+
+#[test]
+fn starting_another_window_preserves_aside_js_waiters() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let mut reply_a = crate::js::call_async("fetch", &[]);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    assert!(start::<Counter>(0) > 0);
+    script::in_page_event(|| {
+        assert!(Pin::new(&mut reply_a).poll(&mut cx).is_pending());
+    });
+    assert_eq!(crate::js::waiting_count(), 1);
+
+    // Put window A aside and start window B (which clears only B's waiters).
+    let window_a = exchange(Aside::default());
+    assert_eq!(crate::js::waiting_count(), 0);
+    assert!(start::<Counter>(1) > 0);
+    assert_eq!(crate::js::waiting_count(), 0);
+
+    // Restore window A: its pending waiter must still be registered and settle cleanly.
+    let window_b = exchange(window_a);
+    assert_eq!(crate::js::waiting_count(), 1);
+    crate::js::settle(0, r#"{"result":42}"#);
+    match Pin::new(&mut reply_a).poll(&mut cx) {
+        Poll::Ready(Ok(val)) => assert_eq!(val.as_f64(), Some(42.0)),
+        other => panic!("expected settled reply for window A, got {other:?}"),
+    }
+    assert_eq!(crate::js::waiting_count(), 0);
+    drop(window_b);
+    ui_stop();
+}

@@ -93,10 +93,27 @@ fn paste(bytes: &[u8]) -> Step {
         return Step::Open;
     }
     // Cut before a character's first byte, and before a CR that may have its
-    // LF, or an escape that may open the end, in the bytes to come.
+    // LF in the bytes to come. Only back up past a real 2..=4 byte UTF-8 char.
     let mut cut = LONGEST_PASTE;
-    while cut > 1 && (bytes[cut] & 0xc0 == 0x80 || matches!(bytes[cut - 1], b'\r')) {
+    if bytes[cut - 1] == b'\r' {
         cut -= 1;
+    } else if bytes[cut] & 0xc0 == 0x80 {
+        for back in 1..=3.min(cut) {
+            let lead = bytes[cut - back];
+            if lead & 0xc0 == 0x80 {
+                continue;
+            }
+            let len = match lead {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 0,
+            };
+            if len > back {
+                cut -= back;
+            }
+            break;
+        }
     }
     Step::Took(cut, text(&bytes[..cut]))
 }
@@ -191,6 +208,9 @@ fn control(bytes: &[u8]) -> Step {
         return Step::Took(taken, None);
     };
     if let Some(mouse) = parameters.strip_prefix('<') {
+        if !matches!(last, b'M' | b'm') {
+            return Step::Took(taken, None);
+        }
         return Step::Took(taken, mouse_event(mouse, last == b'M'));
     }
     let mut numbers = parameters.split(';').map(|number| number.parse::<u32>().unwrap_or(0));

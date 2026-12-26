@@ -215,7 +215,10 @@ impl Calendar {
 
 /// The same day `months` later, or the last day of a month too short for it.
 fn months_later(day: Date, months: i64) -> Date {
-    let count = day.year() * 12 + i64::from(day.month()) - 1 + months;
-    let (year, month) = (count.div_euclid(12), count.rem_euclid(12) as u32 + 1);
+    let min = i128::from(i64::MIN) * 12;
+    let max = i128::from(i64::MAX) * 12 + 11;
+    let count = (i128::from(day.year()) * 12 + i128::from(day.month()) - 1 + i128::from(months)).clamp(min, max);
+    let year = count.div_euclid(12) as i64;
+    let month = count.rem_euclid(12) as u32 + 1;
     Date::new(year, month, day.day().min(days_in_month(year, month))).unwrap_or(day)
 }

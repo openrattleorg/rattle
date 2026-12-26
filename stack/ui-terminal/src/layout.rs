@@ -7,6 +7,7 @@
 //! the page; no character that could drive a terminal is in a cell; a wide
 //! character is never cut in half; each cell knows the element it belongs to.
 
+use std::collections::HashMap;
 use crate::fields::{Drafts, Kind, attr, checked, kind, options, value};
 use crate::style::{Box as Shape, Display, Style};
 use crate::width::{cluster_width, clusters, drives_terminal};
@@ -77,7 +78,7 @@ impl Page {
 /// Lays `root` out in `width` columns, on as many rows as it needs.
 pub fn layout(root: &Element, width: usize, look: &Look<'_>) -> Page {
     let width = width.max(1);
-    let mut layout = Layout { look, owners: vec![Path::new()], measuring: false, room: width };
+    let mut layout = Layout { look, owners: vec![Path::new()], measuring: false, room: width, natural_cache: HashMap::new() };
     let ink = Ink { style: Style::default(), owner: 0, pre: false, ordered: false };
     let rows = layout.flow(&[Part { element: root, path: Path::new() }], width, ink);
     Page { rows, owners: layout.owners }
@@ -332,7 +333,19 @@ fn bar(node: &Node, ink: Ink) -> Option<Vec<Cell>> {
     let low = of("min", "aria-valuemin").unwrap_or(0.0);
     let high = of("max", "aria-valuemax").unwrap_or(if native { 1.0 } else { 100.0 });
     let Some(now) = of("value", "aria-valuenow") else { return Some(line("[working]", ink)) };
-    let share = if high > low { ((now - low) / (high - low)).clamp(0.0, 1.0) } else { 0.0 };
+    let share = if !(high > low) || now <= low {
+        0.0
+    } else if now >= high {
+        1.0
+    } else {
+        let span = high - low;
+        let raw = if span.is_finite() {
+            (now - low) / span
+        } else {
+            (now / 2.0 - low / 2.0) / (high / 2.0 - low / 2.0)
+        };
+        if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 }
+    };
     let full = (share * LENGTH).round() as usize;
     let text = format!("{}{} {}%", "\u{2588}".repeat(full), "\u{2591}".repeat(LENGTH as usize - full), (share * 100.0).round());
     Some(line(&text, ink))
@@ -358,6 +371,8 @@ struct Layout<'a> {
     measuring: bool,
     /// The columns of the block being laid out.
     room: usize,
+    /// Memoized natural widths for blocks, preventing exponential recomputation on nested flex rows.
+    natural_cache: HashMap<(Path, usize, bool, bool), usize>,
 }
 
 impl Layout<'_> {
@@ -720,30 +735,37 @@ impl Layout<'_> {
     }
 
     fn natural_block(&mut self, node: &Node, path: &Path, ink: Ink) -> usize {
-        let shape = shape(node);
-        if let Some(width) = shape.width {
-            return width;
+        let key = (path.clone(), self.room, ink.pre, ink.ordered);
+        if let Some(&cached) = self.natural_cache.get(&key) {
+            return cached;
         }
-        let ink = self.enter(node, path, ink);
-        let around = 2 * usize::from(shape.border) + shape.padding[1] + shape.padding[3];
-        let children = parts(node, path);
-        around
-            + if node.tag() == "textarea" {
-                count(node, "cols", 40)
-            } else if let Some(cells) = self.whole(node, path, ink) {
-                cells.len()
-            } else if node.tag() == "table" {
-                let (mut lines, mut above) = (Vec::new(), Stack::default());
-                self.table_rows(node, path, self.room, ink, &mut lines, &mut above);
-                let widths = self.column_widths(&lines);
-                widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1)
-            } else if shape.display == Some(Display::Flex) && !shape.column {
-                let widths: Vec<usize> =
-                    children.iter().filter(|part| takes_room(part.element)).map(|part| self.natural(part, ink).max(1)).collect();
-                widths.iter().sum::<usize>() + shape.gap.1 * widths.len().saturating_sub(1)
-            } else {
-                self.natural_flow(&children, ink)
-            }
+        let shape = shape(node);
+        let result = if let Some(width) = shape.width {
+            width
+        } else {
+            let ink = self.enter(node, path, ink);
+            let around = 2 * usize::from(shape.border) + shape.padding[1] + shape.padding[3];
+            let children = parts(node, path);
+            around
+                + if node.tag() == "textarea" {
+                    count(node, "cols", 40)
+                } else if let Some(cells) = self.whole(node, path, ink) {
+                    cells.len()
+                } else if node.tag() == "table" {
+                    let (mut lines, mut above) = (Vec::new(), Stack::default());
+                    self.table_rows(node, path, self.room, ink, &mut lines, &mut above);
+                    let widths = self.column_widths(&lines);
+                    widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1)
+                } else if shape.display == Some(Display::Flex) && !shape.column {
+                    let widths: Vec<usize> =
+                        children.iter().filter(|part| takes_room(part.element)).map(|part| self.natural(part, ink).max(1)).collect();
+                    widths.iter().sum::<usize>() + shape.gap.1 * widths.len().saturating_sub(1)
+                } else {
+                    self.natural_flow(&children, ink)
+                }
+        };
+        self.natural_cache.insert(key, result);
+        result
     }
 }
 

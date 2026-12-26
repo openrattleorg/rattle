@@ -17,9 +17,14 @@ pub struct Scale {
 impl Scale {
     /// A scale that holds all of `numbers`, and zero too if `with_zero`. No
     /// number at all gives 0 to 1, and one number gives it some room.
+    ///
+    /// Callers passing values directly should keep magnitudes within `1e300`
+    /// (as `Chart` does): if `high - low` overflows `f64`, the scale falls
+    /// back to `-1.0..=1.0`, so [`Scale::share`] for those endpoints is
+    /// infinite.
     pub fn of(numbers: impl Iterator<Item = f64>, with_zero: bool) -> Scale {
         let zero = with_zero.then_some(0.0);
-        let ends = numbers.chain(zero).fold(None, |ends: Option<(f64, f64)>, number| {
+        let ends = numbers.filter(|n| n.is_finite()).chain(zero).fold(None, |ends: Option<(f64, f64)>, number| {
             Some(ends.map_or((number, number), |(low, high)| (low.min(number), high.max(number))))
         });
         let (mut low, mut high) = ends.unwrap_or((0.0, 1.0));
@@ -27,7 +32,11 @@ impl Scale {
         // f64 can tell apart.
         let largest = low.abs().max(high.abs());
         let tiny = largest < 1e-290;
-        if tiny || high - low <= largest * 1e-9 {
+        let span = high - low;
+        if !span.is_finite() {
+            low = -1.0;
+            high = 1.0;
+        } else if tiny || span <= largest * 1e-9 {
             let room = if tiny { 1.0 } else { largest / 10.0 };
             if !with_zero || low < 0.0 {
                 low -= room;
@@ -36,7 +45,7 @@ impl Scale {
                 high += room;
             }
         }
-        let rough = (high - low) / STEPS;
+        let rough = ((high - low) / STEPS).max(1e-300);
         let power = rough.log10().floor();
         let size = rough / 10f64.powf(power);
         let times = [1.0, 2.0, 5.0].into_iter().find(|times| *times >= size).unwrap_or(10.0);
