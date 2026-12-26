@@ -47,6 +47,13 @@ fn normalize(word: &str) -> String {
 
 This only shows that the program is safe, so it may still panic, run forever or print the wrong answer. The two dialects can call each other, and [the dialect's README](../tests/dialect/README.md) describes how it differs from Rust. The rest of this guide is about plain Rattle.
 
+## Checking warnings
+
+Run `rattle lint ROOT --crate-name NAME --output FILE` to check a crate without
+building it. For example, `while_true` recommends `loop` in place of
+`while true`; `#[allow(while_true)]` suppresses it where needed. See
+[Warnings](REFERENCE.md#warnings) for the other lints and how to set their levels.
+
 ## Contracts
 
 A contract states what a function assumes and what it guarantees.

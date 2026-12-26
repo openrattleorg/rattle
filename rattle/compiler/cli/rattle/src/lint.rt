@@ -1,7 +1,7 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Warns about what a crate has and never uses, and about its uses of what it calls deprecated.
+//! Warns about unused and deprecated code and about simple style issues, without type checking.
 //! It knows no types. A name counts as used wherever else its word is written, except in a comment, so
 //! each warning is meant to be right, and some unused things get none.
 
@@ -9,6 +9,7 @@ mod crate_items;
 mod deprecated;
 mod imports;
 mod levels;
+mod loops;
 mod mutable;
 mod page;
 mod results;
@@ -91,7 +92,7 @@ pub fn run(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
                 fulfilled.append(&mut page.expectations_around(span));
                 continue;
             }
-            let bound = bound_by(page, function, &mut scratch, &mut doubts)?;
+            let bound = bound_by(page, function, &mut scratch, &mut findings, &mut doubts)?;
             if let Some(tokens) = Tokens::within(page.text, start_of(span), end_of(span)) {
                 add_unused_variables(page, entry.item, &bound, &mut findings);
                 add_doubtful_variables(&bound, &tokens, &items, &mut doubts);
@@ -280,6 +281,7 @@ fn bound_by(
     page: &Page<'_>,
     function: Function<'_>,
     scratch: &mut Scratch,
+    findings: &mut Vec<Finding>,
     doubts: &mut Vec<Doubt>,
 ) -> Result<Vec<Span>, String> {
     let Some(text) = function.body() else {
@@ -310,7 +312,10 @@ fn bound_by(
             }
         }
     }
-    for it in bound_in(body.root()) {
+    // Use this same parsed body for the style lint.
+    let root = body.root();
+    loops::add_while_true(page.text, start_of(text.span()), root, findings);
+    for it in bound_in(root) {
         names.push(Span::new(start.saturating_add(it.start()), it.len()));
     }
     Ok(names)
