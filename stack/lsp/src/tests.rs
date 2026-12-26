@@ -636,6 +636,111 @@ fn errors_come_from_the_text_in_the_editor_and_go_with_it() {
 
 #[cfg(unix)]
 #[test]
+fn the_compiler_distinguishes_methods_with_the_same_name() {
+    let a = "impl A { fn len(&self) {} }";
+    let b = "impl B { fn len(&self) {} }";
+    let calls = "fn f(x: &A, y: &B) { /* 𝄞 */ x.len(); y.len(); x.len(); }";
+    let text = format!("{a}\n{b}\n{calls}");
+    // The check writes byte offsets. The editor asks in UTF-16.
+    let x = text.find("x.len()").unwrap();
+    let y = text.find("y.len()").unwrap();
+    let last = text.rfind("x.len()").unwrap();
+    let left = text.find("len").unwrap();
+    let right = text.find("impl B").unwrap() + b.find("len").unwrap();
+    let mut report = String::new();
+    for (kind, call, target) in [
+        ("method", x, left), ("future", x, right), ("method", y, right),
+        // Conflicting records for a site must not select either definition.
+        ("method", last, left), ("method", last, right),
+    ] {
+        let end = call + "x.len()".len();
+        let stop = target + "len".len();
+        report.push_str(&format!("{kind}\tsrc/lib.rt\t{call}\t{end}\tsrc/lib.rt\t{target}\t{stop}\n"));
+    }
+    let script = format!("printf '%s' '{report}' > \"$1\"
+        printf 'warning: checked\\n --> src/lib.rt:1:1\\n'
+        grep -q 'x: &A' src/lib.rt");
+    let mut editor = Editor::new(&["sh", "-c", &script, "check", "{analysis}"], &[("src/lib.rt", "")]);
+    let uri = editor.folder.uri("src/lib.rt");
+    let ask = |editor: &mut Editor, line: &str, call: &str| {
+        let column = line[..line.find(call).unwrap() + 3].encode_utf16().count();
+        let place = format!(r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":{column}}}}}"#);
+        let answer = json::decode(&editor.ask("textDocument/definition", &place)).unwrap();
+        let Value::Array(found) = answer.get("result").unwrap() else { panic!("{answer:?}") };
+        found.iter().map(|f| {
+            let start = f.get("range").unwrap().get("start").unwrap();
+            start.get("line").unwrap().as_f64().unwrap() as usize
+        }).collect::<Vec<_>>()
+    };
+    editor.open("src/lib.rt", &text);
+    assert_eq!(ask(&mut editor, calls, "x.len"), [0, 1]);
+    assert!(editor.check()[0].contains("checked"));
+    assert_eq!(ask(&mut editor, calls, "x.len"), [0]);
+    assert_eq!(ask(&mut editor, calls, "y.len"), [1]);
+    assert_eq!(ask(&mut editor, calls, "x.len(); }"), [0, 1]);
+    // The second call now ends exactly where the first one did.
+    let shifted = calls.replacen("x.len(); ", "", 1);
+    editor.change("src/lib.rt", &text.replace(calls, &shifted));
+    assert_eq!(ask(&mut editor, &shifted, "y.len"), [0, 1]);
+    editor.change("src/lib.rt", &text.replace("x: &A", "x: &B"));
+    assert_eq!(ask(&mut editor, calls, "x.len"), [0, 1]);
+    // A failed check may have left its output behind.
+    assert!(editor.check()[0].contains("checked"));
+    assert_eq!(ask(&mut editor, calls, "x.len"), [0, 1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_on_disk_invalidates_method_answers() {
+    let source = "mod model;\nimpl A { fn len(&self) {} }\nimpl B { fn len(&self) {} }\nfn f(x: &model::Picked) { x.len(); }";
+    let call = source.find("x.len()").unwrap();
+    let record = |at: usize| {
+        let end = call + "x.len()".len();
+        let stop = at + "len".len();
+        format!("method\tsrc/lib.rt\t{call}\t{end}\tsrc/lib.rt\t{at}\t{stop}\n")
+    };
+    let a = record(source.find("len").unwrap());
+    let b = record(source.rfind("len(&self)").unwrap());
+    let script = format!("if grep -q '= A' src/model.rt; then printf '%s' '{a}'; else printf '%s' '{b}'; fi > \"$1\"
+        printf 'warning: checked\\n --> src/lib.rt:1:1\\n'");
+    let files = [("src/lib.rt", ""), ("src/model.rt", "pub type Picked = A;")];
+    let mut editor = Editor::new(&["sh", "-c", &script, "check", "{analysis}"], &files);
+    let uri = editor.folder.uri("src/lib.rt");
+    let column = source.lines().last().unwrap().find("len").unwrap();
+    let place = format!(r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":3,"character":{column}}}}}"#);
+    editor.open("src/lib.rt", source);
+    assert!(editor.check()[0].contains("checked"));
+    // The editor's copy of lib.rt still takes precedence.
+    fs::write(editor.folder.0.join("src/lib.rt"), "on disk").unwrap();
+    let definition = |editor: &mut Editor| editor.ask("textDocument/definition", &place);
+    let first = definition(&mut editor);
+    assert_eq!(first.matches("start").count(), 1);
+    assert!(first.contains(r#""line":1"#));
+
+    // Neither the call nor the two declarations move. The editor sends no notification.
+    let model = editor.folder.0.join("src/model.rt");
+    let replacement = editor.folder.0.join("replacement");
+    fs::write(&replacement, "pub type Picked = B;").unwrap();
+    fs::rename(replacement, &model).unwrap();
+    assert_eq!(editor.ask("textDocument/hover", &place).matches("fn len").count(), 2);
+    assert_eq!(definition(&mut editor).matches("start").count(), 2);
+    assert!(editor.check()[0].contains("checked"));
+    let second = definition(&mut editor);
+    assert_eq!(second.matches("start").count(), 1);
+    assert!(second.contains(r#""line":2"#));
+
+    // The change can also arrive between starting the check and using its result.
+    editor.tell("textDocument/didSave", "src/lib.rt", "}");
+    let early = editor.server.tick(editor.now + PAUSE);
+    fs::write(model, "pub type Picked = A;\n").unwrap();
+    if early.is_empty() {
+        assert!(editor.check()[0].contains("checked"));
+    }
+    assert_eq!(definition(&mut editor).matches("start").count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_change_stops_the_check_of_the_old_text() {
     let check = ["sh", "-c", "grep -q slow src/lib.rt && sleep 30; echo \"error: $(cat src/lib.rt)\"; echo ' --> src/lib.rt:1:1'; exit 1"];
     let mut editor = Editor::new(&check, &[("src/lib.rt", "")]);

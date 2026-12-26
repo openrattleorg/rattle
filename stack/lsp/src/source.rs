@@ -161,6 +161,12 @@ impl Source {
         is(&self.tokens, token, marks)
     }
 
+    /// Byte just after the closing parenthesis of a call at this name.
+    pub fn call_end(&self, name: usize) -> Option<usize> {
+        let close = *self.pairs.get(name + 1)?;
+        (self.is(name + 1, "(") && self.is(close, ")")).then(|| self.tokens[close].end)
+    }
+
     /// The type, trait or module whose braces are the closest around a place.
     pub fn owner_at(&self, offset: usize) -> Option<&str> {
         let around = self.owners.iter().filter(|(_, r)| r.contains(&offset));

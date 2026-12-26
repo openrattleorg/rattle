@@ -43,7 +43,7 @@ for script in incremental sessions entries; do
     test_script "$script"
     test_script "$script" --baseline
 done
-for script in by_item few_files macro_modules pointers; do
+for script in analysis by_item few_files macro_modules pointers; do
     test_script "$script"
 done
 echo "$passed of $((passed + ${#failed[@]})) scripts passed"

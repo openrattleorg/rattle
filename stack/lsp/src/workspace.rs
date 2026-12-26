@@ -113,6 +113,43 @@ impl Workspace {
         self.under(&self.crate_folder(path), is_source)
     }
 
+    /// The closed sources a check can read from disk. Changes to open ones
+    /// already reach the server through the editor.
+    pub fn snapshot(&self, folder: &Path) -> Option<Snapshot> {
+        let below = self.below(folder, is_source);
+        if below.missed.is_some() || !below.links.is_empty() {
+            return None;
+        }
+        let mut files = Vec::new();
+        for path in below.files {
+            if !self.open.contains_key(&path) {
+                let about = path.symlink_metadata().ok()?;
+                if !about.is_file() {
+                    return None;
+                }
+                // A replacement or a write can preserve both size and mtime.
+                #[cfg(unix)]
+                let change = {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((about.ino(), about.ctime(), about.ctime_nsec()))
+                };
+                #[cfg(not(unix))]
+                let change = None;
+                files.push((path, (about.modified().ok(), about.len()), change));
+            }
+        }
+        Some(files)
+    }
+
+    /// Drop any cached texts that may also have gone stale.
+    pub fn unchanged(&mut self, folder: &Path, checked: &Snapshot) -> bool {
+        if self.snapshot(folder).as_ref() == Some(checked) {
+            return true;
+        }
+        self.read.retain(|path, _| !path.starts_with(folder));
+        false
+    }
+
     pub fn crate_folder(&self, path: &Path) -> PathBuf {
         if !path.starts_with(&self.root) {
             return path.to_owned();
@@ -253,6 +290,9 @@ impl Workspace {
         Some(Found { path: file, at: 0..0, code: format!("mod {name}"), docs: decl.docs.clone() })
     }
 }
+
+/// Closed source paths in order, with their stamps and Unix inode and change time.
+pub type Snapshot = Vec<(PathBuf, Stamp, Option<(u64, i64, i64)>)>;
 
 /// The path without links, also of a file that is not on the disk yet. There is
 /// none for a link that leads nowhere.

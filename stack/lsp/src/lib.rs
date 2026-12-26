@@ -9,8 +9,8 @@
 //! gives, such as a `rattle mir` step: `check` runs it in `shadow`, a copy of
 //! the workspace in which each unsaved file has the editor's text, and `report`
 //! reads what it printed. Hover, go to definition and completion come from
-//! `source` and `lookup`, which read the text alone. They go by names and
-//! scopes and never by types, so they can offer more than one answer. `uses`
+//! `source` and `lookup`, which go by names and scopes. For a method call,
+//! `rattle analysis` can narrow the first two to one declaration. `uses`
 //! finds references and renames, and refuses a rename that it is not sure of;
 //! `symbols` lists what a file declares.
 //!

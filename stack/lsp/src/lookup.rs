@@ -3,8 +3,8 @@
 
 //! What a name in a file means, and which names can be written at a place.
 //!
-//! By names alone: `x.len` finds every field and method `len` of the crate,
-//! as the type of `x` is not known here. A path to something that the
+//! By name, `x.len` finds every field and method `len` of the crate.
+//! A checked call can narrow that choice. A path to something that the
 //! workspace does not declare finds nothing, rather than its namesakes.
 
 use std::collections::HashSet;
@@ -225,6 +225,13 @@ pub fn shown(workspace: &Workspace, path: &Path, source: &Source, decl: &Decl) -
 
 /// The declarations of the name at a place, the likeliest kind only.
 pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<Found> {
+    with_calls(workspace, path, offset, None)
+}
+
+/// Narrow a method lookup only to a declaration that the workspace already found.
+pub fn with_calls(
+    workspace: &mut Workspace, path: &Path, offset: usize, check: Option<&mut crate::check::Check>,
+) -> Vec<Found> {
     let Some(source) = workspace.source(path) else {
         return Vec::new();
     };
@@ -243,10 +250,18 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
         Some(Named::Other(key)) => key,
     };
     let name = own_name(&source, token, name);
+    let target = check.and_then(|check| check.method(workspace, path, source.call_end(token)?));
     for is_near in [true, false] {
         let files = if is_near { workspace.crate_of(path) } else { workspace.files() };
         let mut found = choose(&declared(workspace, files, name), path, &key);
         if !found.is_empty() {
+            if key.reach == Reach::Dot(None)
+                && let Some(method) = target
+                && method.call_start <= source.tokens[token].start
+                && let Some(at) = found.iter().position(|f| f.path == method.file && f.at == method.name)
+            {
+                return vec![found.swap_remove(at)];
+            }
             found.truncate(MAX_FOUND);
             return found;
         }
