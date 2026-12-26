@@ -24,6 +24,15 @@ class Verdict(unittest.TestCase):
         self.assertEqual(fails, set())
         self.assertIn("SyntaxError", errors.pop())
 
+    def test_a_push_runs_the_controls_of_what_it_changes_and_the_new_rows(self):
+        rows = [("scripts/a.py", "x", "y", "test_a", "test_one"), ("../tools/check.py", "x", "y", "test_b.Case", "test_two"),
+                ("scripts/c.py", "x", "y", "test_c", "test_three"), ("scripts/d.py", "x", "y", "test_d", "test_four")]
+        self.assertEqual(C.touched(rows, {".github/scripts/a.py"}, rows), rows[:1])
+        self.assertEqual(C.touched(rows, {"tools/check.py"}, rows), rows[1:2])
+        self.assertEqual(C.touched(rows, {".github/scripts/test_b.py"}, rows), rows[1:2])
+        self.assertEqual(C.touched(rows, {".github/scripts/ci_controls.py"}, rows[:3]), rows[3:])
+        self.assertEqual(C.touched(rows, set(), []), rows)
+
 
 if __name__ == "__main__":
     unittest.main()

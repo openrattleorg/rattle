@@ -3,6 +3,9 @@
 
     python3 -B .github/scripts/ci_controls.py           # run every control
     python3 -B .github/scripts/ci_controls.py --list    # name them
+    python3 -B .github/scripts/ci_controls.py --changed REV
+        # only those of the files that differ from REV, and the rows that REV
+        # doesn't have: what the pre-push hook runs. The repo checks job runs all.
 
 Each control is (file under .github/, exact text, replacement, test module,
 the one test that must fail, or a tuple of the tests that must all fail when
@@ -19,6 +22,7 @@ This is the negative-control harness of the REDTEST-CHECKLIST.yaml check
 """
 
 import pathlib
+import posixpath
 import re
 import shutil
 import subprocess
@@ -870,6 +874,15 @@ CONTROLS = [
     # The required check leaves the reviews out.
     ("scripts/trusted_base.py", "max(code, holds(head), proofs(argv[0], head), runs(head))", "max(code, proofs(argv[0], head), runs(head))",
      "test_trusted_base", "test_standing_request_fails_the_required_check"),
+    # The required check judges by main as it was at the last push, and a proof from a newer main never counts.
+    ("workflows/trusted-base.yml", 'echo "base=$base"', 'echo "base=$(jq -r .base.sha "$RUNNER_TEMP/pr.json")"',
+     "test_trusted_base", "test_the_pull_request_is_judged_by_the_base_branch_as_it_is_now"),
+    # A landing goes round land-pr.sh.
+    ("../tools/maintainer/land-queue.py", '"tools/maintainer/land-pr.sh", str(pull["number"])', '"-c", "gh pr merge", str(pull["number"])',
+     "test_land_queue", "test_every_landing_goes_through_land_pr"),
+    # A pull request that waits for its checks is landed all the same.
+    ("../tools/maintainer/land-queue.py", 'waits_for_a_person(pull) or waits_for_ci(checks(pull["headRefOid"]))', "waits_for_a_person(pull)",
+     "test_land_queue", "test_a_pull_request_that_waits_never_holds_a_ready_one"),
     # The required check leaves the proof runs out.
     ("scripts/trusted_base.py", "max(code, holds(head), proofs(argv[0], head), runs(head))", "max(code, holds(head), runs(head))",
      "test_trusted_base", "test_a_missing_proof_run_fails_the_required_check"),
@@ -1069,6 +1082,9 @@ CONTROLS = [
         'reasons |= r & {"mode", "binary", "invisible", "opaque", "path", "size"}',
      "test_automerge_gate", ("test_ci_approval_refused_for_a_workflow_edit",
                              "test_ci_approval_refused_for_every_owned_path")),
+    # The push runs only the controls of changed files, and leaves the new rows out.
+    ("scripts/ci_controls.py", "if row not in " "known or target", "if target",
+     "test_ci_controls", "test_a_push_runs_the_controls_of_what_it_changes_and_the_new_rows"),
     # An error in another folder of the same name is taken for the planted file, and dropped.
     ("scripts/model_checks.py",
      "    found = {posixpath.normpath(f) for f in ERROR.findall(said)}\n"
@@ -1146,13 +1162,40 @@ def names(test):
     return "+".join(test) if isinstance(test, tuple) else test
 
 
+def target(rel):
+    """The path in the repository of the file that a control plants its bug in."""
+    return posixpath.normpath(f".github/{rel}")
+
+
+def touched(controls, files, known):
+    """The controls whose planted file or test module is among the changed files, or that are not among the known ones."""
+    return [row for row in controls if row not in known or target(row[0]) in files
+            or f".github/scripts/{row[3].split('.')[0]}.py" in files]
+
+
+def rows_at(rev):
+    """The controls as the commit has them. None at all if it can't be read, so every control runs."""
+    said = subprocess.run(["git", "show", f"{rev}:.github/scripts/ci_controls.py"], cwd=ROOT, capture_output=True, text=True)
+    if said.returncode:
+        return []
+    old = {"__name__": "ci_controls_before", "__file__": str(ROOT / ".github/scripts/ci_controls.py")}
+    exec(compile(said.stdout, f"{rev}:ci_controls.py", "exec"), old)
+    return old["CONTROLS"]
+
+
 def main(argv):
+    controls = CONTROLS
+    if argv[:1] == ["--changed"]:
+        rev, = argv[1:]
+        files = subprocess.run(["git", "diff", "--name-only", rev, "HEAD"], cwd=ROOT, check=True, capture_output=True,
+                               text=True).stdout.splitlines()
+        controls = touched(CONTROLS, set(files), rows_at(rev))
     if "--list" in argv:
         for rel, _, _, module, test in CONTROLS:
             print(f"{rel}: {module}.{names(test)}")
         return 0
     bad = 0
-    for control in CONTROLS:
+    for control in controls:
         rel, _, _, module, test = control
         fails, errors = run(control)
         want = set(test) if isinstance(test, tuple) else {test}
@@ -1163,7 +1206,7 @@ def main(argv):
         why = "no test failed" if not fails and not errors else \
             f"failed {sorted(fails)}, errored {sorted(errors)}"
         print(f"MISSED  {module}.{names(test)} ({rel}): {why}")
-    print(f"ci-controls: {len(CONTROLS) - bad} of {len(CONTROLS)} caught")
+    print(f"ci-controls: {len(controls) - bad} of {len(controls)} caught")
     return 1 if bad else 0
 
 

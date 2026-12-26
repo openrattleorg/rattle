@@ -90,6 +90,21 @@ class PrePushHookTest(unittest.TestCase):
                                      env=self.env, check=True, capture_output=True, text=True).stdout.strip()
         self.assertEqual(remote_main, self.base_sha)
 
+    def test_a_failed_control_is_named_in_what_the_push_prints(self):
+        """The hook threw the output away, so a push of 15 minutes ended without saying which control failed."""
+        (self.repo / "MISTAKES.yaml").unlink()
+        (self.repo / ".github/scripts/mistakes.py").unlink()
+        (self.repo / ".github/scripts/ci_controls.py").write_text(
+            "import sys\nprint('MISSED  test_x.test_y', *sys.argv[1:])\nsys.exit(1)\n")
+        self.git("-C", str(self.repo), "config", "--unset", "core.hooksPath")
+        self.git("-C", str(self.repo), "add", "-A")
+        self.commit("a control that is missed")
+        self.git("-C", str(self.repo), "config", "core.hooksPath", str(ROOT / "tools/hooks"))
+        push = subprocess.run(["git", "-C", str(self.repo), "push", "origin", "main"],
+                              env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(push.returncode, 0, push.stdout + push.stderr)
+        self.assertIn(f"MISSED  test_x.test_y --changed {self.base_sha}", push.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

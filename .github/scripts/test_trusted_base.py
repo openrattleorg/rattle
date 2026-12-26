@@ -211,6 +211,30 @@ class CoreSelfMerge(unittest.TestCase):
         text = (T.ROOT / ".github/workflows/trusted-base.yml").read_text()
         self.assertIn("\n  actions: read\n", text[text.index("\npermissions:"):text.index("\nconcurrency:")])
 
+    def test_the_pull_request_is_judged_by_the_base_branch_as_it_is_now(self):
+        """GitHub's .base.sha is main at the last push, so a proof that ran from a newer main never counted."""
+        import pathlib, subprocess, tempfile, textwrap
+        text = (T.ROOT / ".github/workflows/trusted-base.yml").read_text()
+        step = text[text.index("- name: Read the PR"):text.index("- uses: actions/checkout")]
+        script = textwrap.dedent(step[step.index("run: |\n") + len("run: |\n"):])
+        old, new, head = "1" * 40, "2" * 40, "3" * 40
+        with tempfile.TemporaryDirectory() as folder:
+            top = pathlib.Path(folder)
+            gh = top / "gh"
+            gh.write_text(f"""#!/bin/sh
+case "$2" in
+  repos/o/r/pulls/7) echo '{{"head": {{"sha": "{head}"}}, "base": {{"sha": "{old}", "ref": "main"}}}}' ;;
+  repos/o/r/git/ref/heads/main) echo {new} ;;
+  *) echo "no answer for $2" >&2; exit 1 ;;
+esac
+""")
+            gh.chmod(0o755)
+            said = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={
+                **os.environ, "PATH": f"{top}:{os.environ['PATH']}", "RUNNER_TEMP": folder, "GITHUB_OUTPUT": f"{top}/out",
+                "GH_REPO": "o/r", "PR": "7", "SHA": head, "EVENT": "pull_request"})
+            self.assertEqual(said.returncode, 0, said.stderr)
+            self.assertEqual((top / "out").read_text(), f"base={new}\n")
+
     def test_the_reviews_of_the_pull_request_in_the_environment_are_read(self):
         import contextlib, io
         from unittest import mock

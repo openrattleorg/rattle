@@ -23,9 +23,13 @@ if grep -q '^antt/.*\.rs$' <<< "$changed"; then
   (cd "$top/antt" && cargo fmt --all --check > /dev/null) || { echo "pre-push: run (cd antt && cargo fmt --all)" >&2; exit 1; }
 fi
 # ci-queue negative controls: a planted bug in the CI automation must still
-# fail its named tests, or those tests stopped guarding it.
-if grep -qE '^\.github/(workflows/(antt|pr-closed|ci-sweep)\.yml|scripts/(ci_queue|automerge_gate|automerge_bot|ci_controls|test_ci_queue|test_pr_closed|test_automerge_gate)\.py)$' <<< "$changed"; then
-  python3 -B "$top/.github/scripts/ci_controls.py" > /dev/null 2>&1 || { echo "pre-push: a CI-automation negative control was not caught; run python3 -B .github/scripts/ci_controls.py" >&2; exit 1; }
+# fail its named tests, or those tests stopped guarding it. Only those of the
+# changed files run here; the repo checks job runs them all. A failure prints
+# its last lines (MISTAKES: a-hook-failed-without-a-name).
+if grep -qE '^(\.github/(workflows|scripts)|tools/(maintainer|hooks))/' <<< "$changed"; then
+  said=$(python3 -B "$top/.github/scripts/ci_controls.py" --changed "${base:-HEAD~1}" 2>&1) || {
+    tail -n 20 <<< "$said" >&2
+    echo "pre-push: a CI-automation negative control was not caught; run python3 -B .github/scripts/ci_controls.py --changed ${base:-HEAD~1}" >&2; exit 1; }
 fi
 # workflow-group-not-stopped, ci-queue-grew-unbounded: each workflow keeps the
 # concurrency group and triggers that keep the queue of runs short, and a

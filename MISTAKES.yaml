@@ -4,9 +4,15 @@ document: MISTAKES
 enforcement:
   a-check-ran-a-file-nobody-owns:
   - test:.github/scripts/test_tree_checks.py::test_every_file_a_check_runs_has_an_owner
+  a-hook-failed-without-a-name:
+  - test:.github/scripts/test_pre_push_hook.py::test_a_failed_control_is_named_in_what_the_push_prints
+  - test:.github/scripts/test_ci_controls.py::test_a_push_runs_the_controls_of_what_it_changes_and_the_new_rows
   a-proof-not-tried-was-called-failed:
   - test:.github/scripts/test_prove_crates.py::test_a_program_is_proved_by_its_verdict
   - test:.github/scripts/test_prove_crates.py::test_a_proof_that_was_not_tried_is_not_called_failed
+  - gate:.github/scripts/ci_controls.py
+  a-proof-was-judged-by-an-old-main:
+  - test:.github/scripts/test_trusted_base.py::test_the_pull_request_is_judged_by_the_base_branch_as_it_is_now
   - gate:.github/scripts/ci_controls.py
   a-run-on-a-mac-kept-a-test-slot:
   - test:.github/scripts/test_ci_slots.py::test_a_run_with_only_mac_jobs_left_takes_no_slot
@@ -182,6 +188,10 @@ enforcement:
   - test:.github/scripts/test_land_pr.py::test_reviews_are_read_after_the_checks_and_before_the_merge
   - test:.github/scripts/test_trusted_base.py::test_standing_request_fails_the_required_check
   - gate:.github/scripts/ci_controls.py
+  landing-lived-in-a-session:
+  - test:.github/scripts/test_land_queue.py::test_a_pull_request_that_waits_never_holds_a_ready_one
+  - test:.github/scripts/test_land_queue.py::test_every_landing_goes_through_land_pr
+  - gate:.github/scripts/ci_controls.py
   ledger-only-its-own-reader-could-read:
   - test:.github/scripts/test_mistakes.py::test_the_real_file_is_plain_yaml
   - test:.github/scripts/test_mistakes.py::test_text_another_yaml_reader_refuses_is_named
@@ -265,6 +275,8 @@ enforcement:
   - workflow:.github/workflows/plan-drift.yml::Nothing open points at a closed issue (.github/scripts/plan.py)
   platform-numbers-in-syscalls:
   - test:antt/kernels/proved/store/src/raw/tests.rs::what_a_reset_gives_back_reads_as_zero
+  proofs-waited-for-a-hand:
+  - test:.github/scripts/test_land_queue.py::test_a_missing_proof_is_started_once
   pull-request-nobody-ran-the-checks-on:
   - test:.github/scripts/test_pr_box.py::test_no_line_is_sent_back_with_the_command
   - test:.github/scripts/test_pr_box.py::test_the_agent_declares_it_too
@@ -441,10 +453,18 @@ lessons:
     cause: A check of the whole tree ran a program that CODEOWNERS gave no owner, so a change of it needed no person to read it
     prevention: Every program that a check runs has an owner, held by a test over the list of checks
     guards: [.github/scripts/test_tree_checks.py in the repo checks job]
+  a-hook-failed-without-a-name:
+    cause: 'The pre-push hook ran every planted bug, 15 minutes and more, on each push that touched one CI file, and threw the output away: a failed push named no control, so the whole run had to be made again to learn which one it was (26 Dec 2026)'
+    prevention: A hook runs what the push changes and prints the last lines of what failed; the repo checks job runs all of it
+    guards: [.github/scripts/test_pre_push_hook.py, .github/scripts/test_ci_controls.py, its planted bug in ci_controls.py]
   a-proof-not-tried-was-called-failed:
     cause: prove_crates.py gave every crate to a theorem_test, which takes only a library, so Bazel stopped at the program compiler/cli/verified before it proved anything, and the report said that its proof had failed (24 Dec 2026)
     prevention: Call a proof failed only when a step of that crate's own proof failed, and everything else that stops the build not tried, with Bazel's reason; prove a program by its verdict
     guards: [.github/scripts/test_prove_crates.py, its planted bugs in ci_controls.py]
+  a-proof-was-judged-by-an-old-main:
+    cause: 'trusted-base read the base commit from the pull request, where GitHub keeps main as it was at the last push. A proof run counts only if its scripts are an ancestor of that commit, so a proof started from a newer main never counted, and the check stayed red however often it ran again (26 Dec 2026, #1890)'
+    prevention: A check that judges by the base branch asks for the branch as it is now, never for the commit that the pull request remembers
+    guards: [.github/scripts/test_trusted_base.py, its planted bug in ci_controls.py]
   a-run-on-a-mac-kept-a-test-slot:
     cause: 'A run gave its test slot back while its last job waited for a Mac and took it again when the Mac started, and it kept the slot while only ci-ok was left; so on 24 Dec 2026 three runs that held no Linux machine took three of the four slots, and 15 runs waited'
     prevention: 'A run takes a slot only while a job other than ci-ok that runs on no Mac is unfinished; the admit step, the pump and the cancelling of the sweep all count with in_the_way of ci_slots.py, which reads the labels of the jobs'
@@ -633,6 +653,10 @@ lessons:
     cause: The landing script waited for the checks and never read the reviews, no required check read them either, and the merge bot forgot a request once it was dismissed, whoever dismissed it. So a request for changes by a maintainer did not stop a merge (23 Dec 2026)
     prevention: review_hold.py says which requests still hold; trusted-base, a required check, fails on one, the merge bot waits for it, and land-pr.sh reads the reviews right before the merge call, with the roles from main. Only the reviewer's approval ends a request, or a dismissal or a substitute's approval by a core maintainer outside the author's side that answers each point at the exact head
     guards: [.github/scripts/test_review_hold.py, .github/scripts/test_land_pr.py Landing tests, .github/scripts/ci_controls.py]
+  landing-lived-in-a-session:
+    cause: 'Landings by the owner''s account were made by loops in a working session, outside the repository. Each loop waited for one pull request and kept the ready ones behind it waiting, and when the session ended nothing landed at all: 4 merges in 12 hours with 28 green pull requests open (26 Dec 2026)'
+    prevention: 'One pass over all open pull requests lives in the repository: tools/maintainer/land-queue.py lands what is ready through land-pr.sh, and names for each other one what it waits for. It never waits itself'
+    guards: [.github/scripts/test_land_queue.py, its planted bugs in ci_controls.py]
   ledger-only-its-own-reader-could-read:
     cause: 'MISTAKES.yaml is read by a small reader of its own, which took any text after the first colon. Ten values held a colon or a # that ends a value in YAML, so every other YAML reader refused the file or lost the end of a lesson, and no check said so.'
     prevention: mistakes.py refuses a value that plain YAML would not read as written, and says to put it in quotes.
@@ -701,6 +725,10 @@ lessons:
     cause: The proved kernel's heap passed Linux's mmap flag and madvise advice numbers on every Unix, so macOS refused it; and macOS's MADV_DONTNEED keeps the bytes that Linux's zeroes, which the memo cells rely on
     prevention: Give each system its own named constants for mmap and madvise, and check what a call promises (pages read as zero) with a test on that system, not only that it returns 0
     guards: [antt/kernels/proved/store/src/raw/tests.rs what_a_reset_gives_back_reads_as_zero on macOS]
+  proofs-waited-for-a-hand:
+    cause: 'A pull request that changes proved code lands only with a passed proof run, and only a person started one, for each commit by hand. Green pull requests waited for days for a run that nobody had started (26 Dec 2026)'
+    prevention: The pass that lands also starts the proof run that a green and approved commit lacks, once for each commit, and says when one failed
+    guards: [.github/scripts/test_land_queue.py]
   pull-request-nobody-ran-the-checks-on:
     cause: The guides said a pull request needs no checks first, and every push started all CI jobs at once, so changes that a local run would have refused took hours of the shared runners and about 70 runs waited (22 Dec 2026); the box that asks for a green run then sat for a day in a large unmerged pull request while the owner believed it was on
     prevention: tools/check.py runs what the required jobs run and prints a line naming the commit; until a pull request's description has it no long job starts and trusted-base fails, and the long jobs also wait for the quick checks. A new required CI step joins tools/check.py in the same change, and a gate the owner asked for lands as a pull request of its own
