@@ -220,6 +220,17 @@ class Run(Targets):
         self.assertEqual(self.cargo("run")[0], 0)
 
 
+class TestOutput(unittest.TestCase):
+    def test_chunks_stay_in_read_order_and_only_a_stream_change_can_break_a_line(self):
+        # Pipes can both be ready. Supply their read order rather than timing two writes.
+        chunks = [(True, "error: bad input\n"), (False, "pro"), (False, "gress"), (True, "done")]
+        self.assertEqual(cargo_rattle._test_output(3, chunks), "error: bad input\nprogress\ndone")
+
+    def test_a_split_panic_header_on_stderr_is_not_interrupted_by_stdout(self):
+        chunks = [(True, "panic"), (False, "progress\n"), (True, "ked: boom\n")]
+        self.assertEqual(cargo_rattle._test_output(-5, chunks), "panic\nprogress\nked: boom\n")
+
+
 @unittest.skipUnless(POSIX, "the stand-in writes shell scripts")
 class Test(Targets):
     def test_it_builds_and_runs_the_test_with_no_bazel(self):
@@ -247,6 +258,41 @@ class Test(Targets):
         self.assertIn("exit status: 3", out)
         self.assertIn("what it said", out)
         self.assertIn("test result: FAILED. 1 passed; 1 failed", out)
+
+    def test_a_failure_does_not_join_unterminated_stdout_and_stderr(self):
+        self.scripts(test_api="echo 'error: bad input' >&2; printf progress; exit 3")
+        code, out, _ = self.cargo("test")
+        self.assertEqual(code, 101)
+        lines = out.split("(exit status: 3)\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertCountEqual(lines, ["error: bad input", "progress"])
+        self.assertNotIn("runtime limit", out)
+
+    def test_a_timeout_still_applies_after_the_test_closes_both_streams(self):
+        self.scripts(test_api="exec >/dev/null 2>&1; exec /bin/sleep 10")
+        with mock.patch.object(cargo_rattle, "_TEST_RUN_SECONDS", 2):
+            code, out, _ = self.cargo("test")
+        self.assertEqual(code, 101)
+        self.assertIn("the test ran for more than 2 seconds", out)
+
+    def test_only_a_sigtrap_without_panic_text_gets_the_note(self):
+        write(self.folder / "tests/zeta.rt")
+        trap = "ulimit -c 0; kill -TRAP $$"
+        self.scripts(test_api="printf progress >&2; " + trap,
+                     test_zeta="echo 'panicked: boom' >&2; " + trap)
+        code, out, _ = self.cargo("test")
+        self.assertEqual(code, 101)
+        self.assertIn("(signal: 5, SIGTRAP)\nprogress\nnote: if no panic message is printed above, "
+                      "the program probably ran out of stack or heap", out)
+        self.assertEqual(out.count("runtime limit"), 1)
+        self.assertIn("\nprogress\n", out)
+        self.assertIn("\npanicked: boom\n", out)
+
+    def test_a_sigtrap_does_not_count_panic_words_on_stdout_as_a_panic_message(self):
+        self.scripts(test_api="echo 'panicked: data'; ulimit -c 0; kill -TRAP $$")
+        code, out, _ = self.cargo("test")
+        self.assertEqual(code, 101)
+        self.assertIn("panicked: data\n", out)
+        self.assertIn("note: if no panic message is printed above, the program probably ran out of stack or heap", out)
 
     def test_a_panic_is_named(self):
         self.scripts(test_api="kill -ILL $$")

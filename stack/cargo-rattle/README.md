@@ -224,6 +224,20 @@ decides, and the command ends with the program. No command uses a shell; a path 
 outside ASCII is one argument. The compiler splits `NAME=ROOT,DEPENDENCY` at commas, so a crate's root file with a comma in its path
 (counted from the project's folder) is refused.
 
+**SIGTRAP.** When `SIGTRAP` stops the program, `cargo rattle run` always prints a note after
+it exits. `run` leaves the program's standard error untouched, so it cannot tell whether the
+program printed a panic message. If it did not, the program probably ran out of stack or heap
+or hit another runtime limit. `breakpoint()` raises the same signal. On Linux a panic ends with
+`SIGILL`; on a Mac it can end with `SIGTRAP`. A shell usually reports a direct run stopped by
+`SIGTRAP` as status 133 (128 + signal 5). An ordinary exit with status 133 gets no note.
+
+When an integration test, doc test or benchmark fails with `SIGTRAP`, `cargo rattle` puts the note
+after the captured output unless it found a panic header on standard error. Panic-like text on
+standard output does not count. On systems with `SIGTRAP`, tests show the two streams as they
+become readable, separating unfinished lines when the stream changes. If both pipes already hold
+data, the exact order of individual writes across them is not available. Windows keeps one merged
+stream.
+
 Not yet: other C libraries and C sources for a program that calls foreign code, `fix`, `--features`, a build of a program
 and a library in one crate, a cache across crates (each build compiles the crates below the program
 again; for a small program that is 0.3 seconds), and a dependency's `requires`.

@@ -325,11 +325,13 @@ done
 echo "build $bench" >> "$FAKE_LOG"
 echo "$all" >> "$FAKE_LOG.args"
 if grep -q COMPILE_ERROR "$bench"; then echo "error: the stand-in refuses this"; exit 1; fi
-status=0
-grep -q PANIC "$bench" && status=132
-grep -q FAIL "$bench" && status=1
+end="exit 0"
+grep -q PANIC "$bench" && end="exit 132"
+grep -q FAIL "$bench" && end="exit 1"
+grep -q TRAP "$bench" && end='ulimit -c 0; kill -TRAP $$'
+grep -q TRAP_WITH_TEXT "$bench" && end="echo 'panicked: boom' >&2; $end"
 mkdir -p "$(dirname "$out")"
-printf '#!/bin/sh\\necho "run %s" >> "$FAKE_LOG"\\npwd >> "$FAKE_LOG.cwd"\\necho "chatter on stdout"\\necho "chatter on stderr" >&2\\nsleep 0.005\\nexit %s\\n' "$bench" "$status" > "$out"
+printf '#!/bin/sh\\necho "run %s" >> "$FAKE_LOG"\\npwd >> "$FAKE_LOG.cwd"\\necho "chatter on stdout"\\necho "chatter on stderr" >&2\\nsleep 0.005\\n%s\\n' "$bench" "$end" > "$out"
 chmod +x "$out"
 """
 
@@ -554,6 +556,27 @@ class Running(unittest.TestCase):
         self.assertNotIn("time:", out)
         self.assertEqual(len(self.calls("build")), 1)  # b is not even built
         self.assertFalse(self.saved("a").exists())
+
+    def test_only_a_sigtrap_without_panic_text_gets_the_note(self):
+        for body in ("TRAP", "TRAP_WITH_TEXT"):
+            with self.subTest(body=body):
+                self.benches(a=body)
+                code, out, err = self.bench("--sample-size", "10")
+                self.assertEqual(code, 101, err)
+                self.assertIn("(status -5)\n", out)
+                self.assertIn("chatter on stderr", out)
+                if body == "TRAP":
+                    self.assertIn("chatter on stderr\nnote: if no panic message is printed above, "
+                                  "the program probably ran out of stack or heap", out)
+                    self.assertTrue(out.endswith("A call to breakpoint() can also cause SIGTRAP.\n"), out)
+                else:
+                    self.assertIn("panicked: boom", out)
+                    self.assertNotIn("runtime limit", out)
+
+    def test_a_panic_header_before_the_displayed_tail_still_suppresses_the_note(self):
+        tail = "x" * 2000
+        report = cargo_rattle._run_failure("a", -5, "panicked: boom\n" + tail)
+        self.assertEqual(report.split("\n", 1)[1], tail)
 
     def test_a_panic_is_called_a_panic(self):
         self.benches(a="PANIC\n")

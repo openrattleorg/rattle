@@ -341,10 +341,13 @@ echo "build $example" >> "$FAKE_LOG"
 echo "$all" >> "$FAKE_LOG.args"
 cat "$example" >> "$FAKE_LOG.src"
 if grep -q COMPILE_ERROR "$example"; then echo "error: the stand-in refuses this"; exit 1; fi
-status=0
-grep -q PANIC "$example" && status=132
-grep -q FAIL "$example" && status=1
-printf '#!/bin/sh\\necho "run %s" >> "$FAKE_LOG"\\necho "output of the example"\\nexit %s\\n' "$example" "$status" > "$out"
+end="exit 0"
+grep -q PANIC "$example" && end="exit 132"
+grep -q FAIL "$example" && end="exit 1"
+if grep -q TRAP_STDOUT_PANIC "$example"; then end='echo "panicked: data"; ulimit -c 0; kill -TRAP $$'
+elif grep -q TRAP "$example"; then end='ulimit -c 0; kill -TRAP $$'; fi
+grep -q TRAP_WITH_TEXT "$example" && end="echo 'panicked: boom' >&2; $end"
+printf '#!/bin/sh\\necho "run %s" >> "$FAKE_LOG"\\necho "output of the example"\\n%s\\n' "$example" "$end" > "$out"
 chmod +x "$out"
 """
 
@@ -481,6 +484,33 @@ class Running(unittest.TestCase):
         self.assertIn("f1 (line 5) ... FAILED", out)
         self.assertIn("f2 (line 9) ... FAILED", out)
         self.assertIn("did not panic as expected (status 1)", out)
+
+    def test_a_failing_example_does_not_join_stderr_to_unterminated_stdout(self):
+        self.lib(("", "FAIL"))
+        (self.compiler / "rattle").write_text(FAKE_COMPILER.replace(
+            'echo "output of the example"', 'echo "error: bad input" >&2; printf progress'))
+        code, out, _ = self.run_doc()
+        self.assertEqual(code, 101)
+        lines = out.split("(status 1)\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertCountEqual(lines, ["error: bad input", "progress"])
+        self.assertNotIn("runtime limit", out)
+
+    def test_only_a_sigtrap_without_panic_text_gets_the_note(self):
+        self.lib(("", "TRAP"), ("", "TRAP_WITH_TEXT"))
+        code, out, _ = self.run_doc()
+        self.assertEqual(code, 101)
+        self.assertEqual(out.count("(status -5)\n"), 2)
+        self.assertIn("(status -5)\noutput of the example\nnote: if no panic message is printed above, "
+                      "the program probably ran out of stack or heap", out)
+        self.assertEqual(out.count("runtime limit"), 1)
+        self.assertIn("panicked: boom", out)
+
+    def test_a_sigtrap_does_not_count_panic_words_on_stdout_as_a_panic_message(self):
+        self.lib(("", "TRAP_STDOUT_PANIC"))
+        code, out, _ = self.run_doc()
+        self.assertEqual(code, 101)
+        self.assertIn("panicked: data", out)
+        self.assertIn("note: if no panic message is printed above, the program probably ran out of stack or heap", out)
 
     def test_a_panic_fails_an_ordinary_example(self):
         self.lib(("", "PANIC"))
