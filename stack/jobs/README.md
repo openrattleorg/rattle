@@ -36,6 +36,8 @@ Times are wall-clock times in the scheduler's zone (see [`datetime`](../datetime
 
 `due(now)` returns the job of each task whose time has come, in the order the tasks were added, and moves each to its first time after `now`. A task asleep past several of its times (the machine slept) runs once, not once per missed time. The thread from `spawn` reads its clock about once a second, so a job can be pushed a second late, and a time in every second (`* * * * * *`) loses one now and then; `Running::stop` (or dropping it) stops it.
 
+If `now` is earlier than the latest `now` seen by `add` or `due`, the clock was set back: every task is scheduled again from `now`, so it runs at its next cron time by the corrected clock (a time it had already run before the correction can run again, including after a small correction).
+
 ## Durable queue
 
 `durable` keeps a queue on one append-only file, so jobs survive restarts. A job is a kind and a byte payload given to `enqueue`, with a bound on how many times it may fail. The file holds one record per event — enqueue, done, failed and forget — each with a length, its complement and a checksum, and every record is fsynced before the call that added it returns.
