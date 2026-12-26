@@ -1,0 +1,97 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Start a stack local at the move from its initializer. The first store can then
+//! share the call's return slot even when evaluating the arguments took several steps.
+
+ghost { from Rattle.elaborate.specs.Internal.Drafting use Edits, IsWhole };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, Fits };
+
+use crate::draft::Draft;
+use crate::op::{Name, Op, Rvalue, Value};
+use crate::place::Use;
+
+impl Draft {
+    pub(crate) fn scope_results(&mut self, cx: &mut crate::context::Context<'_>)
+        requires known { Fits cx.old.types self.old × IsWhole self.old }
+        ensures {
+            Edits self.old self.new × (self.old.places ≤ self.new.places)
+            × Extends cx.old.types cx.new.types × Fits cx.new.types self.new
+        }
+    {
+        // Bound repeated scans and splices in functions with many initializers.
+        let mut budget = 16;
+        let mut i = self.ops.len();
+        while i > 0 {
+            i -= 1;
+            let Some((Op::Call(place, callee, args), span, name)) = self.op(i) else {
+                continue;
+            };
+            if !matches!(self.op(i + 1), Some((Op::Close(_), _, _)))
+                || !matches!(name, Name::Written(_))
+                || !self.places.has_children(place)
+                || !cx.is_trivial(self.places.ty(place))
+                || !crate::drops::needs_memory(cx, self.places(), place)
+                || self.places.is(place, Use::Unassigned)
+                || self.places.is(place, Use::Stored)
+                || self.places.is(place, Use::Pinned)
+                || self.places.is(place, Use::PinnedLater)
+                || self.places.is(place, Use::Dropped)
+                || self.places.is(place, Use::HoldsTracked)
+            {
+                continue;
+            }
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let mut open = self.open_at(i);
+            let Some(inner) = open.pop() else {
+                continue;
+            };
+            let Some(start) = open.pop() else {
+                continue;
+            };
+            if !matches!(self.op(inner), Some((Op::Scope(_), _, _))) {
+                continue;
+            }
+            let Some((Op::Scope(scope), _, _)) = self.op(start) else {
+                continue;
+            };
+            let declared = self.only(self.variables_of(scope), place, true);
+            if declared.len() != 1 || self.is_used_in(place, start + 1, i)
+                || self.variables_at(i).iter().filter(|p| **p == place).count() != 1
+            {
+                continue;
+            }
+            // The new scope ends before the parent drops its locals. A later
+            // destructor could still read a borrow of this result.
+            let mut later = false;
+            let mut has_later_drop = false;
+            for variable in self.variables_of(scope) {
+                if later && !cx.is_trivial(self.places.ty(variable.place)) {
+                    has_later_drop = true;
+                    break;
+                }
+                if variable.place == place {
+                    later = true;
+                }
+            }
+            if has_later_drop {
+                continue;
+            }
+            let end = self.close_of(start);
+            if i + 2 > end {
+                continue;
+            }
+            self.set_variables(scope, self.others_in(scope, &declared));
+            let local = crate::walk::unnamed(span);
+            let temp = self.declare(scope, local, self.places.ty(place));
+            self.mark(temp, Use::Written);
+            self.mark(temp, Use::Moved);
+            self.replace_plain(i, Op::Call(temp, callee, args), span, Name::None);
+            self.insert_plain(i + 2, Op::Assign(place, Rvalue::Value(Value::Move(temp))), span, name);
+            self.add_scope(i + 2, end + 1, declared, span);
+        }
+    }
+}
