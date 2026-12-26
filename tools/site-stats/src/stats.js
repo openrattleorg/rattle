@@ -414,9 +414,11 @@ export const collect = async ({ fetch, token, previous, now, tally = { calls: 0 
     }];
     if (state.turn % 2 === 0) steps.reverse();
     for (const step of steps) await step();
-    // The table is whole once every fork has been looked at and measured.
-    if (state.sweep.sweeps >= 1 && state.queue.length === 0) state.sweep.complete = true;
   }
+
+  // A later sweep can still have pages to read or forks to measure.
+  const s = state.sweep;
+  s.complete = s.sweeps > 0 && s.started === null && state.queue.length === 0;
 
   // The document.
   const measured = mine.ahead !== null && mine.checked !== null;

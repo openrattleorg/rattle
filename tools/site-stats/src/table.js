@@ -21,7 +21,7 @@ export const THEMES = {
 const esc = (text) => String(text).replace(/[^A-Za-z0-9 .,:\/_-]/gu, (c) => `&#${c.codePointAt(0)};`);
 const clip = (text, most) => (text.length > most ? `${text.slice(0, most - 1)}…` : text);
 
-// The SVG, or null until every fork has been looked at once.
+// Keep the previous drawing while a sweep or its measurements are unfinished.
 export const table = (doc, theme) => {
   const rows = doc && doc.as_of && doc.forks && doc.forks.complete === true ? doc.forks.rows : [];
   if (!rows.length) return null;

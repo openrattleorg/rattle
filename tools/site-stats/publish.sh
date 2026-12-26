@@ -16,12 +16,12 @@ set -euo pipefail
 data=${1:?usage: publish.sh DATA}
 here=$(cd "$(dirname "$0")" && pwd)
 
-# Until every fork has been looked at once, the fork table is not whole, so a
-# run then does up to four rounds (156 calls). After that a run is one round:
+# Allow up to four rounds for the first table. Its drawing stays in place
+# during later sweeps, when even an incomplete table gets just one round:
 # 39 calls x 12 runs an hour is 468 of the token's 1000.
 for _ in 1 2 3 4; do
   node "$here/src/main.mjs" "$data/stats.json"
-  if grep -q '^  "complete": true' "$data/stats.json"; then break; fi
+  if [ -f "$data/forks.svg" ] || grep -q '^  "complete": true' "$data/stats.json"; then break; fi
 done
 # The support tables, counted from the checklist on rattle's main: this is what
 # turns a feature green on the README and the web page minutes after the pull

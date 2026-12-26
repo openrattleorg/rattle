@@ -39,7 +39,7 @@ The tests fail when the list, the file, the page and the script disagree.
 
 - **A page view costs nothing.** Visitors read a static file from GitHub's raw file CDN. No Cloudflare Worker, bucket or KV is involved, so nothing here spends Cloudflare quota.
 - **The data has its own repo.** A commit every few minutes would bloat every clone of rattle, so `stats.json` lives in `openrattleorg/stats`, which holds only the workflow and what the job writes: that file, its `README.md`, the two drawn fork tables, the three sponsor files and `tables/`. Only its admins and its own Actions token can push there.
-- **No secret in GitHub.** The workflow uses GitHub's built-in token, which reads public data (1,000 calls an hour) and pushes to its own repo. One round makes at most 39 calls; the sponsor list is one more question a run, which GitHub counts apart. A run is one round, so an hour of twelve runs stays under 470; until every fork has been looked at once, a run is up to four rounds.
+- **No secret in GitHub.** The workflow uses GitHub's built-in token, which reads public data (1,000 calls an hour) and pushes to its own repo. One round makes at most 39 calls. The sponsor list is one more question a run, which GitHub counts apart. A run can take up to four rounds until the first fork table is drawn. After that, each run takes one round even during a new sweep, so twelve runs an hour stay under 470 calls.
 - **One chain of runs.** One run goes at a time and at most one waits, so the chain never doubles. Nobody force-pushes.
 - **Nobody's computer.** All of it runs on GitHub, and no maintainer keeps a machine on or a token for it.
 - **A visitor sends GitHub nothing of their own.** The page's requests carry no cookie, no referrer and no header of ours, read public data only, and are made only when the file is old.
@@ -68,7 +68,7 @@ GitHub starts a timed workflow late, and in December 2026 ran this one every thr
 | `as_of` | The oldest check behind any number in it. The page's "updated N min ago" uses this one |
 | `repo` | Our own numbers. `null` until the first measure is done |
 | `forks.rows` | The top ten forks in rank order: most commits ahead, then contributors, then stars, then name |
-| `forks.complete` | `true` once every fork of upstream has been looked at. The page rewrites its table only then |
+| `forks.complete` | `true` only when the current sweep has reached its last page and no fork is waiting to be measured. Until then the page keeps its table and the job keeps the last complete README and drawings |
 | `state` | The job's own notes for its next run: the forks it tracks, where the sweep is. The page ignores it |
 
 For Open Rattle, commits ahead is GitHub's `ahead_by` for upstream's default branch against ours, and contributors are the people with commits on ours who have none on upstream's, bots left out. Every other fork is measured against our main instead: a fork that merged our work would otherwise be credited with our commits and our people. Ours holds every upstream commit, so what is left is the fork's own work: its `ahead_by` against our main, and the distinct authors of those commits (an account, else an email held only for the count), bots left out.

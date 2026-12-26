@@ -25,8 +25,8 @@ JOB = ROOT / "tools/site-stats"
 OURS, UPSTREAM = "openrattleorg/rattle", "anthropics/rattle"
 T0 = "2026-12-20T12:00:00Z"
 
-# A made-up GitHub, and a made-up stored file: the file is replaced only by a good run.
-HARNESS = r"""
+# A made-up GitHub shared by the collector and file tests.
+GITHUB = r"""
 const job = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const w = job.world;
 const answer = (status, body) => ({
@@ -87,6 +87,9 @@ const github = (path, run) => {
   }
   return answer(500, "unknown path " + path);
 };
+"""
+
+HARNESS = GITHUB + r"""
 (async () => {
   const { run, valid, LIMITS } = await import(process.argv.at(-1));
   let stored = job.stored ?? null;
@@ -197,13 +200,37 @@ class Collect(unittest.TestCase):
                     self.assertEqual(run["calls"], len(run["asked"]))
                     self.assertLessEqual(len(run["wrote"]["state"]["tracked"]), limits["tracked"])
                     self.assertLessEqual(len(run["wrote"]["state"]["queue"]), limits["queue"])
-                doc = got["stored"]
-                self.assertTrue(doc["forks"]["complete"])
+                # The last run can be partway through another sweep. Check
+                # every complete ranking as well as the last stored rows.
+                complete = [r["wrote"] for r in got["runs"] if r["wrote"]["forks"]["complete"]]
+                self.assertTrue(complete)
                 want = sorted(({"name": f["name"], "ahead": f["ahead"], "contributors": len(f["people"]), "stars": f["stars"]}
                                for f in many if f["ahead"] and f["pushed_at"] > "2026-12-17T18:59:46Z"),
                               key=lambda r: (-r["ahead"], -r["contributors"], -r["stars"], r["name"]))[:9]
-                self.assertEqual(doc["forks"]["rows"][0]["name"], OURS)
-                self.assertEqual(doc["forks"]["rows"][1:], want)
+                for doc in [*complete, got["stored"]]:
+                    self.assertEqual(doc["forks"]["rows"][0]["name"], OURS)
+                    self.assertEqual(doc["forks"]["rows"][1:], want)
+
+    def test_a_second_sweep_must_reach_the_last_page_too(self):
+        # Two full pages per run, with no fork to measure.
+        quiet = [fork(f"q{i}/rattle", 0, pushed="2026-12-01T00:00:00Z") for i in range(100)]
+        docs = [r["wrote"] for r in play(world(quiet), runs=4, token="tok")["runs"]]
+        self.assertEqual([d["state"]["sweep"]["sweeps"] for d in docs], [0, 1, 1, 2])
+        self.assertEqual(docs[2]["state"]["queue"], [])
+        self.assertEqual([d["state"]["sweep"]["complete"] for d in docs], [False, True, False, True])
+        self.assertEqual([d["forks"]["complete"] for d in docs], [False, True, False, True])
+
+    def test_a_finished_sweep_waits_for_the_last_fork_to_be_measured(self):
+        # Without a token, refreshing the tracked fork leaves too few calls
+        # to measure the newly active one on the same run.
+        w = world([fork("old/rattle", 17), fork("new/rattle", 3, pushed="2026-12-01T00:00:00Z")])
+        changes = [{"at": 2, "name": "new/rattle", "set": {"pushed_at": "2026-12-20T12:09:00Z"}}]
+        docs = [r["wrote"] for r in play(w, runs=4, changes=changes)["runs"]]
+        self.assertIsNone(docs[2]["state"]["sweep"]["started"])
+        self.assertEqual([q["name"] for q in docs[2]["state"]["queue"]], ["new/rattle"])
+        self.assertEqual([d["state"]["sweep"]["complete"] for d in docs], [False, True, False, True])
+        self.assertEqual([d["forks"]["complete"] for d in docs], [False, True, False, True])
+        self.assertEqual([r["name"] for r in docs[3]["forks"]["rows"]], [OURS, "old/rattle", "new/rattle"])
 
     def test_without_a_token_it_still_works_only_slower_and_says_how_old(self):
         got = play(world(SMALL), runs=12)
@@ -320,6 +347,36 @@ class Collect(unittest.TestCase):
 
 
 class Files(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node") or os.environ.get("CI"), "node is not installed")
+    def test_a_partial_sweep_keeps_the_text_and_drawings_of_the_last_table(self):
+        code = GITHUB + """
+globalThis.fetch = async (url) => github(url.slice("https://api.github.com".length), 0);
+import(process.argv[1]);
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "stats.json"
+
+            def collect(forks, stars):
+                subprocess.run(["node", "-e", code, str(JOB / "src/main.mjs"), str(file)],
+                               input=json.dumps({"world": world(forks, stars=stars)}), text=True,
+                               env={"PATH": os.environ["PATH"], "GITHUB_TOKEN": "tok"},
+                               check=True, timeout=60, stdout=subprocess.PIPE)
+                doc = json.loads(file.read_text(encoding="utf-8"))
+                self.assertEqual(doc["repo"]["stars"], stars)
+                return doc["forks"]["complete"]
+
+            def tables():
+                return [(Path(tmp) / name).read_bytes() for name in ("README.md", "forks.svg", "forks-dark.svg")]
+
+            self.assertTrue(collect([], 24))
+            previous = tables()
+            quiet = [fork(f"q{i}/rattle", 0, pushed="2026-12-01T00:00:00Z") for i in range(100)]
+            self.assertFalse(collect(quiet, 25))
+            self.assertEqual(tables(), previous)
+            self.assertTrue(collect(quiet, 26))
+            for before, after in zip(previous, tables()):
+                self.assertNotEqual(before, after)
+
     def test_the_job_writes_only_after_a_good_run_and_never_prints_the_token(self):
         text = (JOB / "src/main.mjs").read_text(encoding="utf-8")
         self.assertEqual(text.count("writeFile("), 3)  # the file, its text table, its drawn one: all after the check
@@ -416,6 +473,16 @@ class Files(unittest.TestCase):
         return done, rounds, git("log", "-1", "--format=%an", "main", cwd=bare)
 
     extra = {}
+
+    @unittest.skipUnless(shutil.which("node") or os.environ.get("CI"), "node is not installed")
+    def test_a_later_partial_sweep_still_spends_only_one_round(self):
+        def previous_table(git, bare, tmp):
+            (tmp / "data/forks.svg").write_text("previous table", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            done, rounds, _ = self.publish(tmp, previous_table)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(rounds, 1)
 
     @unittest.skipUnless(shutil.which("node") or os.environ.get("CI"), "node is not installed")
     def test_a_refused_push_is_harmless_only_when_another_writer_pushed(self):
