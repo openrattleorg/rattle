@@ -1,0 +1,127 @@
+# The compiler's Bazel proof tests (#640). syntax_test is tagged manual, so
+# no wild card reaches it: main went red with no signal (#425) and nothing
+# checked it. This lane runs it and the compiler's own proof suite
+# (//compiler:proved, //compiler:verdicts) on free GitHub-hosted runners.
+#
+# A free runner has 4 CPUs and 16 GB, and a from-scratch bootstrap does not
+# fit one job of it: measured on run 50823111905, stage 0 (antt) takes 17 min,
+# stage 1 (antt compiles the first compiler) 4 h 40 m, and stages 2 to 5 add
+# hours more, against a 6 h job cap; a job killed at the cap saves no cache,
+# so a cold run can never seed itself. The lane therefore caches the
+# bootstrapped compiler build/rattle and only rebuilds what it has:
+#
+#   - nothing changed under rattle/ or x86-model/: the cache key hits, the
+#     bootstrap is skipped, and Bazel's disk cache makes the run quick;
+#   - the sources changed: ./bootstrap.sh build/rattle rebuilds from the
+#     cached compiler, the about-45-minute path rattle/README.md gives;
+#   - nothing is cached yet: the job skips with a notice instead of running.
+#     Seeding the first compiler needs a decision this PR does not make:
+#     publishing a prebuilt rattle for the lane to download (reviews/
+#     2026-12-19-mythos-structural-review.md, item 230), or running the
+#     bootstrap once on a larger or self-hosted runner. The cold bootstrap
+#     cannot finish on a free runner and a job killed at the cap saves no
+#     cache, so trying here could never seed the next run either. Splitting
+#     the bootstrap across jobs would need bootstrap.sh to resume between
+#     stages, which it does not (it removes build/stage1 to 5 at the start).
+#     Until a seed exists the lane skips green: the tests did not run.
+#
+# Not a required check while the lane is new: a green run that skipped means
+# the tests did not run; the notice says so.
+name: compiler-proofs
+
+on:
+  pull_request:
+    # A warm run is hours of shared free runners, so a pull request runs the
+    # lane only when it carries the compiler-proofs label (as platforms.yml
+    # gates its long lanes); nightly on main and dispatch cover the rest.
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - "rattle/compiler/**"
+      - ".github/workflows/compiler-proofs.yml"
+  schedule:
+    - cron: "29 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Adding any other label must not cancel a run, so that event gets a group of its own.
+concurrency:
+  group: compiler-proofs-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'compiler-proofs' && format('-{0}', github.run_id) || '' }}
+  # a nightly run finishes, so main is known green or red at each commit; a PR keeps only its newest
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  proofs:
+    name: compiler proof tests
+    # the schedule runs in this repository only, not in every fork; on a pull
+    # request the lane runs only when the compiler-proofs label asks for it
+    if: >-
+      (github.event_name != 'schedule' || github.repository == 'openrattleorg/rattle') &&
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'compiler-proofs'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The compiler needs a CPU with AVX2, as rattle/README.md says
+        run: grep -q avx2 /proc/cpuinfo || { echo "::error::this runner lacks the AVX2 rattle/README.md requires"; exit 1; }
+      - name: Install the pinned toolchain
+        working-directory: antt
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install the musl target
+        working-directory: antt
+        run: rustup target add x86_64-unknown-linux-musl
+      - uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2 # v3.0.0
+      # Restored before the compiler so this key hashes only the sources: the
+      # compiler restore puts build/rattle on disk, which rattle/** would then
+      # fold in and move the key between cold and warm runs of one source set.
+      - name: Restore the Bazel disk cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bazel-disk-cache
+          # The sources, not just the lock file: actions/cache saves a key once,
+          # so a lock-only key freezes while the sources drift under it. The
+          # restore-key fallback still warms from the previous cache.
+          key: bazel-disk-${{ runner.os }}-${{ hashFiles('rattle/**', 'x86-model/**') }}
+          restore-keys: bazel-disk-${{ runner.os }}-
+      - name: Restore the bootstrapped compiler
+        id: compiler
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rattle/build/rattle
+          key: compiler-${{ runner.os }}-${{ hashFiles('rattle/**', 'x86-model/**') }}
+          restore-keys: compiler-${{ runner.os }}-
+      - name: Bootstrap the compiler
+        id: bootstrap
+        run: |
+          cd rattle
+          if [ -x build/rattle ]; then
+            if [ "${{ steps.compiler.outputs.cache-hit }}" = "true" ]; then
+              echo "The cached compiler matches these sources; the bootstrap is skipped."
+            else
+              # The sources changed. Rebuild from the cached compiler, as rattle/README.md says.
+              ./bootstrap.sh build/rattle
+            fi
+          else
+            # Nothing was restored. A from-scratch bootstrap does not fit one
+            # job of a free runner (the workflow header has the measured
+            # stages) and a job killed at the cap saves no cache, so trying
+            # here could never seed the next run. Skip with a notice instead
+            # of failing: the lane is advisory, and red on every run only
+            # burns queue attention (MISTAKES.yaml ci-queue-grew-unbounded).
+            # Seeding is a decision this lane does not make; the header names
+            # the options. The static text below interpolates nothing.
+            echo "::notice::no cached compiler for these sources: the cold bootstrap does not fit a free runner, so the proof tests did not run. Seeding the cache needs a larger or self-hosted runner, or a published prebuilt rattle (see the workflow header and #640)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run the proof tests
+        if: steps.bootstrap.outputs.skip != 'true'
+        run: |
+          cd rattle
+          # A free runner has 4 CPUs and 16 GB; cap Bazel's RAM budget and job
+          # count below the machine so the server JVM and any single heavy test
+          # action keep headroom instead of tripping the OOM killer. These are
+          # unmeasured: tune them against the first warm run that gets this far.
+          bazel test --disk_cache="${{ runner.temp }}/bazel-disk-cache" --test_output=errors \
+            --local_ram_resources="HOST_RAM*.5" --jobs=3 \
+            //compiler/syntax:syntax_test //compiler:proved //compiler:verdicts
