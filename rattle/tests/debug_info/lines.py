@@ -1,7 +1,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Just enough of an ELF and DWARF 5 reader to check the line tables of `rattle build -g`, so the test
+"""Just enough of an ELF and DWARF 5 reader to check the tables of `rattle build -g`, so the test
 needs no binutils.
 
     lines.py loaded FILE           each loaded segment's header, and the place, size and hash of what it
@@ -11,6 +11,8 @@ needs no binutils.
     lines.py unloaded FILE         the .debug_* sections; fails if a segment shows one, or one is missing
     lines.py line FILE SYMBOL      the file, line and column of the row at the function SYMBOL's address
     lines.py symbols FILE          each function symbol and its address
+    lines.py function FILE SYMBOL  the parameters' types and the result's of the function at SYMBOL's address
+    lines.py type FILE TYPE        the size of a type, and the place and type of each field, or its numbers
 """
 
 import hashlib
@@ -214,6 +216,136 @@ def line_at(elf, address):
     return None
 
 
+class Entry:
+    """An entry of .debug_info: its place, tag, attributes, parent and children."""
+
+    def __init__(self, at, tag, attributes, parent):
+        self.at, self.tag, self.attributes, self.parent, self.children = at, tag, attributes, parent, []
+
+    def having(self, tag):
+        return [child for child in self.children if child.tag == tag]
+
+
+def attribute(data, at, form):
+    """Only the forms that Rattle writes."""
+    if form == 0x08:
+        return string(data, at)
+    if form == 0x0F:
+        return unsigned(data, at)
+    if form == 0x0D:
+        return signed(data, at)
+    if form == 0x19:
+        return True, at
+    size = {0x01: 8, 0x05: 2, 0x07: 8, 0x0B: 1, 0x13: 4, 0x17: 4}.get(form)
+    if size is None:
+        sys.exit(f"form {form:#x} isn't read here")
+    return int.from_bytes(data[at:at + size], "little"), at + size
+
+
+def kinds(data):
+    """The table of .debug_abbrev: each number's tag, whether it has children, and its attributes."""
+    at, found = 0, {}
+    while data[at]:
+        number, at = unsigned(data, at)
+        tag, at = unsigned(data, at)
+        has_children, at = data[at], at + 1
+        attributes = []
+        while True:
+            name, at = unsigned(data, at)
+            form, at = unsigned(data, at)
+            if name == form == 0:
+                break
+            attributes.append((name, form))
+        found[number] = tag, has_children, attributes
+    if at + 1 != len(data):
+        sys.exit(".debug_abbrev goes on after its table")
+    return found
+
+
+class Types:
+    """What .debug_info says, for one unit."""
+
+    def __init__(self, elf):
+        data, _ = elf.section(".debug_info")
+        table = kinds(elf.section(".debug_abbrev")[0])
+        length, version, kind, address_size, _ = struct.unpack_from("<IHBBI", data)
+        if (length + 4, version, kind, address_size) != (len(data), 5, 1, 8):
+            sys.exit(".debug_info isn't one compile unit of version 5")
+        self.entries, parent, at = {}, None, 12
+        while at < len(data):
+            start = at
+            number, at = unsigned(data, at)
+            if number == 0:
+                if parent is None:
+                    sys.exit(".debug_info ends more entries than it starts")
+                parent = parent.parent
+                continue
+            tag, has_children, attributes = table[number]
+            values = {}
+            for name, form in attributes:
+                values[name], at = attribute(data, at, form)
+            entry = Entry(start, tag, values, parent)
+            self.entries[start] = entry
+            if parent is not None:
+                parent.children.append(entry)
+            if has_children:
+                parent = entry
+        if parent is not None:
+            sys.exit(".debug_info leaves an entry open")
+
+    def name(self, entry):
+        """With the namespaces around it. An array has no name in DWARF."""
+        if entry.tag == 0x01:
+            return f"[{self.type_name(entry)}; {entry.having(0x21)[0].attributes[0x37]}]"
+        name, parent = entry.attributes[0x03], entry.parent
+        while parent.tag == 0x39:
+            name, parent = f"{parent.attributes[0x03]}::{name}", parent.parent
+        return name
+
+    def type_of(self, entry):
+        return self.entries[entry.attributes[0x49]]
+
+    def type_name(self, entry):
+        return self.name(self.type_of(entry))
+
+    def function(self, address):
+        for entry in self.entries.values():
+            if entry.tag == 0x2E and entry.attributes[0x11] == address:
+                parameters = ", ".join(self.type_name(it) for it in entry.having(0x05))
+                result = f" -> {self.type_name(entry)}" if 0x49 in entry.attributes else ""
+                return f"{self.name(entry)}({parameters}){result}"
+        return None
+
+    def fields(self, entry):
+        members = entry.having(0x0D)
+        return "{" + ", ".join(
+            f"{it.attributes[0x03]}: {self.type_name(it)} @{it.attributes[0x38]}" for it in members
+        ) + "}"
+
+    def described(self, name):
+        found = [it for it in self.entries.values() if it.tag in (0x04, 0x13, 0x24) and self.name(it) == name]
+        found = [it for it in found if it.parent.tag != 0x13]
+        if len(found) != 1:
+            sys.exit(f"{len(found)} types are named {name}")
+        entry = found[0]
+        size = entry.attributes.get(0x0B, "unknown")
+        if entry.tag == 0x04:
+            numbers = [f"{it.attributes[0x1C]} {it.attributes[0x03]}" for it in entry.having(0x28)]
+            return f"{size}, {self.type_name(entry)}: {', '.join(numbers)}"
+        variants = entry.having(0x33)
+        if not variants:
+            return f"{size} {self.fields(entry)}"
+        [part] = variants
+        tag = self.entries[part.attributes[0x15]] if 0x15 in part.attributes else None
+        shown = []
+        for variant in part.having(0x19):
+            [member] = variant.having(0x0D)
+            number = variant.attributes.get(0x16, "other")
+            shown.append(f"{number} {member.attributes[0x03]} {self.fields(self.type_of(member))}")
+        of = f"{self.type_name(tag)} @{tag.attributes[0x38]}" if tag else "no tag"
+        return f"{size}, {of}: {', '.join(shown)}"
+
+
 def main(arguments):
     command, path = arguments[0], arguments[1]
     elf = Elf(path)
@@ -242,6 +374,14 @@ def main(arguments):
                 print(line_at(elf, address))
                 return
         sys.exit(f"no function is named {arguments[2]}")
+    elif command == "function":
+        for name, address, _ in elf.functions():
+            if name == arguments[2]:
+                print(Types(elf).function(address))
+                return
+        sys.exit(f"no function is named {arguments[2]}")
+    elif command == "type":
+        print(Types(elf).described(arguments[2]))
     elif command == "symbols":
         for name, address, _ in elf.functions():
             print(f"{address:#x} {name}")

@@ -2,13 +2,15 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Checks `rattle build -g`. At each level, the program is built with and without line tables, and:
+# Checks `rattle build -g`. At each level, the program is built with and without the tables, and:
 #  * every loaded segment, and so every byte that the program sees, is the same in both: the whole
 #    pages it maps, as the x86 model reads them;
 #  * the new sections, .debug_abbrev, .debug_info and .debug_line, are in no loaded segment;
 #  * both programs run, and end the same;
 #  * where nothing is inlined, each function's address maps to the line and the column of its name, and
-#    `main`'s does at every level. The thunk of a generic function maps to that function.
+#    `main`'s does at every level. The thunk of a generic function maps to that function;
+#  * there too, a function's entry has the types of its parameters and its result, and those types have
+#    the fields that the source gives them.
 # `lines.py` reads the tables, so no binutils are needed. If `addr2line` is there, it has to agree.
 # Steps and options that can't give line tables refuse `-g`. It runs the programs, so it needs a sandbox.
 set -euo pipefail
@@ -36,6 +38,13 @@ maps() {
         found=$(addr2line --exe "$1" "$address")
         [[ $found == */"$(at "$3" | cut -d: -f1,2)" ]] || { echo "$1: addr2line puts $2 at $found"; exit 1; }
     fi
+}
+
+# says COMMAND PROGRAM NAME TEXT: what `lines.py` reads about a function or a type.
+says() {
+    local found
+    found=$(python3 -B "$here/lines.py" "$1" "$2" "$3")
+    [[ $found == "$4" ]] || { echo "$2: $1 $3 is $found, not $4"; exit 1; }
 }
 
 # same PLAIN WITH: both run and end the same, and load the same bytes.
@@ -76,6 +85,21 @@ for program in app--baseline.g app--fuel0.g; do
     maps "$program" app::impl-Counter::bump bump
     maps "$program" app::inner::first first
     maps "$program" app::inner::first.thunk first
+
+    says function "$program" app::square "app::square(u64) -> u64"
+    says function "$program" app::impl-Counter::bump "app::impl-Counter::bump(&mut app::Counter, u64)"
+    says function "$program" app::describe \
+        "app::describe(&app::Counter, app::Figure, app::Level, (u8, [u16; 3])) -> core::option::Option<u64>"
+    says function "$program" app::look "app::look(&(u32, u8), &app::Held<app::Steps>) -> u64"
+    says function "$program" app::inner::first "app::inner::first()"
+    says type "$program" app::Counter "8 {total: u64 @0}"
+    says type "$program" app::Level "1, u8: 0 Low, 1 High"
+    says type "$program" app::Sign "1, i8: -1 Minus, 1 Plus"
+    says type "$program" app::Late "4 {count: u32 @0}"
+    says type "$program" "(u32, u8)" "8 {__0: u32 @0, __1: u8 @4}"
+    says type "$program" "app::Held<app::Steps>" "8 {item: char @0, count: u32 @4}"
+    says type "$program" app::Figure \
+        "16, u8 @0: 0 Dot {}, 1 Square {__0: u32 @4}, 2 Named {side: u64 @8, is_big: bool @1}"
 done
 
 # refuses MESSAGE STEP OPTION...: the step fails with that message.

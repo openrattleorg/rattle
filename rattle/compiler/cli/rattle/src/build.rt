@@ -26,9 +26,9 @@ use cli::arguments::Arguments;
 use cli::exports::Export;
 use cli::{disk, messages, steps, stored};
 use crates::Crate;
+use debug_info::DebugInfo;
 use jobs::Compiled;
 use limits::CRATES_PER_OPENING_THREAD;
-use link::elf::lines::Position;
 use link_versions::Versions;
 use mir_library::Bodies;
 use object::Object;
@@ -104,7 +104,7 @@ fn build_listed<'a>(
             if arguments.platform.is_windows() {
                 link_optimized(arguments, listed, build, pool)?;
             } else {
-                whole::write_executable(arguments, &build.bodies, &build.positions, pool)?;
+                whole::write_executable(arguments, &build.bodies, &build.debug_info, pool)?;
             }
         }
     }
@@ -145,12 +145,12 @@ fn link(
 
     let mut objects = std::mem::replace(&mut build.objects, Vec::new());
     objects.push(stored::Input::Loaded(own));
-    let positions = std::mem::replace(&mut build.positions, Vec::new());
+    let debug_info = std::mem::replace(&mut build.debug_info, DebugInfo::new());
 
     parallel::leave(pool, std::mem::replace(&mut build.bodies, Vec::new()));
     parallel::leave(pool, std::mem::replace(&mut build.exports, Vec::new()));
     parallel::leave(pool, vec![build]);
-    steps::link_inputs(arguments, objects, &positions, pool)
+    steps::link_inputs(arguments, objects, &debug_info, pool)
 }
 
 /// Compiles every crate at O3 and links the objects, since only that link can write a Windows program.
@@ -172,7 +172,7 @@ fn link_optimized(
     for object in objects {
         inputs.push(stored::Input::Loaded(object));
     }
-    steps::link_inputs(arguments, inputs, &build.positions, pool)
+    steps::link_inputs(arguments, inputs, &build.debug_info, pool)
 }
 
 #[never_panics]
@@ -217,8 +217,8 @@ struct Build {
     wanted: Vec<Vec<ItemId>>,
     /// In a dev build, what the built crates export.
     exports: Vec<Export>,
-    /// With `-g`, where the sources' functions are.
-    positions: Vec<Position>,
+    /// With `-g`, what debuggers are told of the sources' functions.
+    debug_info: DebugInfo,
 }
 
 /// What two threads make at once.
@@ -260,7 +260,7 @@ impl Build {
             bodies: Vec::new(),
             wanted: Vec::new(),
             exports: Vec::new(),
-            positions: Vec::new(),
+            debug_info: DebugInfo::new(),
         }
     }
 
@@ -318,14 +318,14 @@ impl Build {
     #[never_panics]
     fn keep(&mut self, compiled: Compiled) {
         match compiled {
-            Compiled::Code(object, mut positions) => {
+            Compiled::Code(object, debug_info) => {
                 self.own.push(object);
-                self.positions.append(&mut positions);
+                self.debug_info.append(debug_info);
             }
-            Compiled::ToOptimize(bodies, wanted, mut positions) => {
+            Compiled::ToOptimize(bodies, wanted, debug_info) => {
                 self.bodies.push(bodies);
                 self.wanted.push(wanted);
-                self.positions.append(&mut positions);
+                self.debug_info.append(debug_info);
             }
             Compiled::Built(versions, object, export) => {
                 self.versions.push(versions);

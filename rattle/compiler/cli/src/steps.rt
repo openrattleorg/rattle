@@ -10,13 +10,14 @@ use crate::stored::{self, Input};
 use crate::{disk, messages, render, windows_link};
 use base::{ItemId, Name};
 use codegen::{BuildError, Unit};
+use debug_info::DebugInfo;
 use driver::{Diagnostic, Loaded, Session, Tests};
 use encoding::Encode;
 use engine::Mode;
 use files::Disk;
 use hosted::{Archive, Boundary, Image};
 use link::Rope;
-use link::elf::lines::{self, Position};
+use link::elf::lines;
 use link_versions::Versions;
 use mir_library::{Foreign, Layouts};
 use object::Object;
@@ -193,7 +194,7 @@ pub fn imports(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 pub fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     let (versions, inputs) = open_objects(arguments, pool)?;
     check_versions(&versions)?;
-    link_inputs(arguments, inputs, &[], pool)
+    link_inputs(arguments, inputs, &DebugInfo::new(), pool)
 }
 
 pub fn check_versions(objects: &[Versions]) -> Result<(), String> {
@@ -203,12 +204,12 @@ pub fn check_versions(objects: &[Versions]) -> Result<(), String> {
 }
 
 /// Loads only the code that stays, unless the program has an image. With `-g`, the functions that
-/// `positions` place get line tables.
+/// `debug_info` describes get tables for debuggers.
 #[unconfined]
 pub fn link_inputs(
     arguments: &Arguments<'_>,
     inputs: Vec<Input>,
-    positions: &[Position],
+    debug_info: &DebugInfo,
     pool: &Pool,
 ) -> Result<(), String> {
     if arguments.platform.is_windows() {
@@ -227,20 +228,20 @@ pub fn link_inputs(
     let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
         |error| link_error(arguments, &error),
     )?;
-    let program = with_debug_info(arguments, program, positions)?;
+    let program = with_debug_info(arguments, program, debug_info)?;
 
     let outcome = disk::write_executable(arguments.output, &program);
     parallel::leave(pool, program.into_runs());
     outcome
 }
 
-/// With `-g`, the file gets line tables for the functions that `positions` place, whose relative paths
-/// start at the working directory. No segment loads them, so the bytes that are loaded stay the same.
+/// With `-g`, the file gets tables for the functions that `debug_info` describes, whose files' relative
+/// paths start at the working directory. No segment loads them, so the bytes that are loaded stay the same.
 #[unconfined]
 pub fn with_debug_info(
     arguments: &Arguments<'_>,
     program: Rope,
-    positions: &[Position],
+    debug_info: &DebugInfo,
 ) -> Result<Rope, String> {
     if !arguments.has_debug_info {
         return Ok(program);
@@ -249,9 +250,9 @@ pub fn with_debug_info(
         Ok(path) => String::from(path.as_path().to_str().unwrap_or("")),
         Err(_) => String::new(),
     };
-    match lines::with_lines(program, positions, &directory) {
+    match lines::with_lines(program, debug_info, &directory) {
         Some(program) => Ok(program),
-        None => Err(format!("error: can't add line tables to {}", arguments.output)),
+        None => Err(format!("error: can't add debug information to {}", arguments.output)),
     }
 }
 

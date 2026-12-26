@@ -1,42 +1,33 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A debug build's line tables, in DWARF 5, which tools such as `addr2line`, `gdb` and `perf` read and
-//! Linux doesn't.
+//! A debug build's tables, in DWARF 5, which tools such as `addr2line`, `gdb` and `perf` read and Linux
+//! doesn't.
 //!
 //! A function that has a position gets one row, at its first instruction: the line and the column of
 //! its name. The statements inside it have no rows yet. Each function is a sequence of its own, so code
 //! without a position, such as that of a crate that was built before, maps to no line. The rows are in
-//! `.debug_line`, which one compile unit in `.debug_info` points to. That unit spans all of `.text`.
+//! `.debug_line`, which one compile unit in `.debug_info` points to. That unit spans all of `.text`, and
+//! has the functions with their types (`entries.rt`).
 //!
 //! This runs on the file that `elf::write` wrote. It fills in the three headers that `write` left
 //! empty, writes `.shstrtab` again with their names, and puts the new sections after the header
 //! table. The table keeps its size and its place, so the bytes before it stay as they were, the
 //! first page and every segment included, and so does the build id.
 
+use super::entries::{ABBREVIATIONS, debug_entries};
 use super::format::*;
 use super::sections::{
     DEBUG_COUNT, SECTION_COUNT, SHSTRTAB_INDEX, STRTAB_INDEX, SYMTAB_INDEX, index_of,
 };
 use crate::Rope;
 use crate::section::Section;
+use debug_info::{DebugInfo, Function};
 use object::Run;
 use std::collections::HashMap;
 
-/// `DW_LANG_Rust`, since Rattle is written like Rust.
-const LANGUAGE: u16 = 0x1c;
-
-const PRODUCER: &str = "rattle";
-
 /// The names of the sections, in the order of their headers.
 const NAMES: [&str; 3] = [".debug_abbrev", ".debug_info", ".debug_line"];
-
-/// One compile unit, which has no children: its producer, language, name, directory, range of
-/// addresses and line table. Then the end of the table.
-const ABBREVIATIONS: [u8; 20] = [
-    1, 0x11, 0, 0x25, 0x08, 0x13, 0x05, 0x03, 0x08, 0x1b, 0x08, 0x11, 0x01, 0x12, 0x07, 0x10, 0x17,
-    0, 0, 0,
-];
 
 /// From `minimum_instruction_length` to `standard_opcode_lengths`, with a `line_base` of -5.
 const LINE_PARAMETERS: [u8; 18] = [1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
@@ -63,33 +54,21 @@ const DW_FORM_STRING: u8 = 0x08;
 
 const DW_FORM_UDATA: u8 = 0x0f;
 
-const DW_UT_COMPILE: u8 = 1;
-
-/// Where a function is written. Its name is its symbol's, without the suffix of a copy or a thunk.
-/// The line and the column count from 1.
-#[derive(Clone, Debug, Drop)]
-pub struct Position {
-    pub name: String,
-    pub file: String,
-    pub line: u32,
-    pub column: u32,
-}
-
 /// Where a section is in the file, and in memory if it is loaded.
 #[derive(Clone, Copy)]
-struct Header {
-    address: u64,
+pub(super) struct Header {
+    pub(super) address: u64,
     offset: usize,
-    size: usize,
+    pub(super) size: usize,
 }
 
-/// A function's first address, its size, and its position's index.
-type Found = (u64, u64, usize);
+/// A function's first address, its size, and its index in the list of those described.
+pub(super) type Found = (u64, u64, usize);
 
-/// `file` with line tables for the functions that `positions` place, whose relative paths start at
-/// `directory`. Gives `None` for a file that `elf::write` didn't write, or that has line tables
-/// already, and for line tables of 4 GiB or more.
-pub fn with_lines(file: Rope, positions: &[Position], directory: &str) -> Option<Rope> {
+/// `file` with tables for the functions that `info` describes, whose files' relative paths start at
+/// `directory`. Gives `None` for a file that `elf::write` didn't write, or that has such tables
+/// already, and for tables of 4 GiB or more.
+pub fn with_lines(file: Rope, info: &DebugInfo, directory: &str) -> Option<Rope> {
     let header = read(&file, 0, HEADER_BYTES as usize)?;
     let table_at = number(&header, 40, 8)?;
     let table_bytes = SECTION_COUNT as usize * SECTION_BYTES as usize;
@@ -110,10 +89,10 @@ pub fn with_lines(file: Rope, positions: &[Position], directory: &str) -> Option
     let names = read_section(&file, &table, STRTAB_INDEX)?;
     let section_names = read_section(&file, &table, SHSTRTAB_INDEX)?;
 
-    let found = functions_in(&symbols, &names, index_of(Section::Text), positions);
-    let files = files_of(&found, positions);
-    let lines = line_table(&found, positions, &files, directory)?;
-    let unit = compile_unit(first_of(&files), directory, text)?;
+    let found = functions_in(&symbols, &names, index_of(Section::Text), &info.functions);
+    let files = files_of(&found, &info.functions);
+    let lines = line_table(&found, &info.functions, &files, directory)?;
+    let unit = debug_entries(&found, info, &files, directory, text)?;
 
     // The new sections follow the table, in the order of their headers, and then their names.
     let abbreviations_at = file.len();
@@ -247,12 +226,12 @@ fn read_section(file: &Rope, table: &[u8], index: u16) -> Option<Vec<u8>> {
     read(file, header.offset, header.size)
 }
 
-/// The functions in `.text` that have positions, by address. Of two that overlap, the first stays.
-fn functions_in(symbols: &[u8], names: &[u8], text: u16, positions: &[Position]) -> Vec<Found> {
+/// The functions in `.text` that are described, by address. Of two that overlap, the first stays.
+fn functions_in(symbols: &[u8], names: &[u8], text: u16, functions: &[Function]) -> Vec<Found> {
     let mut by_name = HashMap::new();
-    for index in 0..positions.len() {
-        if let Some(position) = positions.get(index) {
-            by_name.insert(position.name.as_str(), index);
+    for index in 0..functions.len() {
+        if let Some(function) = functions.get(index) {
+            by_name.insert(function.name.as_str(), index);
         }
     }
 
@@ -318,13 +297,13 @@ fn function_of(symbol: &str) -> &str {
 }
 
 /// The files of the functions, in the order in which they first appear.
-fn files_of<'a>(found: &[Found], positions: &'a [Position]) -> Vec<&'a str> {
+fn files_of<'a>(found: &[Found], functions: &'a [Function]) -> Vec<&'a str> {
     let mut files: Vec<&str> = Vec::new();
     for it in found {
-        if let Some(position) = positions.get(it.2)
-            && file_number(&files, &position.file) == 0
+        if let Some(function) = functions.get(it.2)
+            && file_number(&files, &function.file) == 0
         {
-            files.push(position.file.as_str());
+            files.push(function.file.as_str());
         }
     }
     files
@@ -340,7 +319,7 @@ fn first_of<'a>(files: &[&'a str]) -> &'a str {
 
 /// Its number in the line table, from 1. Number 0 is the unit's own file, which is the first again, as
 /// DWARF 5 has it. Gives 0 for a file that isn't there.
-fn file_number(files: &[&str], file: &str) -> u64 {
+pub(super) fn file_number(files: &[&str], file: &str) -> u64 {
     for index in 0..files.len() {
         if files.get(index) == Some(&file) {
             return (index as u64).saturating_add(1);
@@ -351,7 +330,7 @@ fn file_number(files: &[&str], file: &str) -> u64 {
 
 fn line_table(
     found: &[Found],
-    positions: &[Position],
+    functions: &[Function],
     files: &[&str],
     directory: &str,
 ) -> Option<Vec<u8>> {
@@ -371,12 +350,12 @@ fn line_table(
 
     let mut program = Vec::new();
     for it in found {
-        if let Some(position) = positions.get(it.2) {
+        if let Some(function) = functions.get(it.2) {
             put_sequence(
                 &mut program,
                 it,
-                position,
-                file_number(files, &position.file),
+                function,
+                file_number(files, &function.file),
             );
         }
     }
@@ -393,45 +372,28 @@ fn line_table(
 }
 
 /// A function's row, and the end of its code.
-fn put_sequence(out: &mut Vec<u8>, found: &Found, position: &Position, file: u64) {
+fn put_sequence(out: &mut Vec<u8>, found: &Found, function: &Function, file: u64) {
     out.extend_from_slice(&[0, 9, DW_LNE_SET_ADDRESS]);
     put_u64s(out, &[found.0]);
     out.push(DW_LNS_SET_FILE);
     put_unsigned(out, file);
     out.push(DW_LNS_SET_COLUMN);
-    put_unsigned(out, u64::from(position.column));
+    put_unsigned(out, u64::from(function.column));
     out.push(DW_LNS_ADVANCE_LINE);
-    put_positive(out, u64::from(position.line.saturating_sub(1)));
+    put_signed(out, u64::from(function.line.saturating_sub(1)));
     out.push(DW_LNS_COPY);
     out.push(DW_LNS_ADVANCE_PC);
     put_unsigned(out, found.1);
     out.extend_from_slice(&[0, 1, DW_LNE_END_SEQUENCE]);
 }
 
-fn compile_unit(name: &str, directory: &str, text: Header) -> Option<Vec<u8>> {
-    let mut unit = Vec::new();
-    put_u16s(&mut unit, &[5]);
-    unit.extend_from_slice(&[DW_UT_COMPILE, 8, 0, 0, 0, 0, 1]);
-    put_string(&mut unit, PRODUCER);
-    put_u16s(&mut unit, &[LANGUAGE]);
-    put_string(&mut unit, name);
-    put_string(&mut unit, directory);
-    put_u64s(&mut unit, &[text.address, text.size as u64]);
-    put_u32s(&mut unit, &[0]);
-
-    let mut section = Vec::new();
-    put_u32s(&mut section, &[u32::try_from(unit.len()).ok()?]);
-    section.append(&mut unit);
-    Some(section)
-}
-
-fn put_string(out: &mut Vec<u8>, text: &str) {
+pub(super) fn put_string(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
     out.push(0);
 }
 
 /// As LEB128. A `u64` takes at most 10 bytes.
-fn put_unsigned(out: &mut Vec<u8>, value: u64) {
+pub(super) fn put_unsigned(out: &mut Vec<u8>, value: u64) {
     let mut rest = value;
     for _ in 0..10 {
         let low = (rest % 128) as u8;
@@ -444,13 +406,16 @@ fn put_unsigned(out: &mut Vec<u8>, value: u64) {
     }
 }
 
-/// As signed LEB128, whose last byte has the sign in its bit 6.
-fn put_positive(out: &mut Vec<u8>, value: u64) {
+/// As signed LEB128, whose last byte has the sign in its bit 6. The value is in two's complement.
+pub(super) fn put_signed(out: &mut Vec<u8>, value: u64) {
+    let is_negative = value >= 1 << 63;
+    // What the bits above the number are, and those that a step moves in.
+    let (end, above) = if is_negative { (u64::MAX, 0xfe00_0000_0000_0000) } else { (0u64, 0u64) };
     let mut rest = value;
     for _ in 0..10 {
         let low = (rest % 128) as u8;
-        rest /= 128;
-        if rest == 0 && low < 64 {
+        rest = (rest / 128) | above;
+        if rest == end && (low >= 64) == is_negative {
             out.push(low);
             return;
         }

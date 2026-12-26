@@ -9,11 +9,11 @@ use base::ItemId;
 use cli::arguments::Level;
 use cli::exports::Export;
 use cli::{messages, render, stored};
+use debug_info::DebugInfo;
 use driver::{Diagnostic, Loaded, Scratches, Session};
 use engine::Mode;
 use files::Disk;
 use limits::{CompilationConfig, EffortConfig};
-use link::elf::lines::Position;
 use link_versions::Versions;
 use mir_library::{Bodies, Layouts};
 use object::Object;
@@ -250,10 +250,10 @@ pub type Finished = (usize, Result<Compiled, String>);
 
 #[derive(Drop)]
 pub enum Compiled {
-    /// With its functions' positions, for `-g`.
-    Code(Object, Vec<Position>),
-    /// With the ids that it has or names, and its functions' positions.
-    ToOptimize(Bodies, Vec<ItemId>, Vec<Position>),
+    /// With what `-g` tells debuggers.
+    Code(Object, DebugInfo),
+    /// With the ids that it has or names, and what `-g` tells debuggers.
+    ToOptimize(Bodies, Vec<ItemId>, DebugInfo),
     /// Read from files. In a dev build, it has what the crate exports.
     Built(Versions, stored::Input, Option<Export>),
     /// Read from a file, for O3 to compile again.
@@ -346,35 +346,27 @@ fn compile(
     if let Level::Baseline = level {
         let outcome = session.object(pool);
         let object = worded(session, outcome)?;
-        return Ok(Compiled::Code(object, positions_of(session, has_debug_info)));
+        return Ok(Compiled::Code(object, described(session, has_debug_info, pool)));
     }
     if is_windows {
         // O3 compiles each crate by itself there, so the bodies need the roots that its dependents use.
         let outcome = session.bodies(pool);
         let bodies = worded(session, outcome)?;
         let wanted = mir_library::wanted_by(&bodies);
-        return Ok(Compiled::ToOptimize(bodies, wanted, positions_of(session, has_debug_info)));
+        return Ok(Compiled::ToOptimize(bodies, wanted, described(session, has_debug_info, pool)));
     }
     let outcome = session.bodies_in_program(pool);
     let (bodies, wanted) = worded(session, outcome)?;
-    Ok(Compiled::ToOptimize(bodies, wanted, positions_of(session, has_debug_info)))
+    Ok(Compiled::ToOptimize(bodies, wanted, described(session, has_debug_info, pool)))
 }
 
 #[never_panics]
-fn positions_of(session: &Session, has_debug_info: bool) -> Vec<Position> {
-    let mut positions = Vec::new();
-    if !has_debug_info {
-        return positions;
+fn described(session: &mut Session, has_debug_info: bool, pool: &Pool) -> DebugInfo {
+    if has_debug_info {
+        session.debug_info(pool)
+    } else {
+        DebugInfo::new()
     }
-    for it in session.function_positions() {
-        positions.push(Position {
-            name: it.name,
-            file: it.file,
-            line: it.line,
-            column: it.column,
-        });
-    }
-    positions
 }
 
 #[never_panics]
