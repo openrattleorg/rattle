@@ -76,3 +76,99 @@ fn an_arguments_bytes_start_with_its_value() {
     assert_eq!(Arg::F32(1.0).bytes()[..4], 1.0f32.to_le_bytes());
     assert_eq!(Arg::F64(-2.5).bytes(), (-2.5f64).to_le_bytes());
 }
+
+#[test]
+fn devices_get_balanced_parts_in_order() {
+    let mut out = [0; 8];
+    parts::distribute(&[7, 2, 5], &mut out, |device, start, part| {
+        for (i, word) in part.iter_mut().enumerate() {
+            *word = device * 10 + start + i;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(out, [70, 71, 72, 23, 24, 25, 56, 57]);
+}
+
+#[test]
+fn empty_parts_do_not_start_workers() {
+    let mut out = [0; 2];
+    parts::distribute(&[5, 1, 3], &mut out, |device, _, part| {
+        assert_eq!(part.len(), 1);
+        part[0] = *device;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(out, [5, 1]);
+    parts::distribute(&[1], &mut out[..0], |_, _, _| panic!()).unwrap();
+    assert!(parts::distribute(&[] as &[u32], &mut out, |_, _, _| Ok(())).is_err());
+}
+
+#[test]
+fn a_missing_part_fails_the_whole_calculation() {
+    let mut out = [0; 9];
+    let result = parts::distribute(&[0, 1], &mut out, |device, _, _| {
+        if *device == 1 { Err(std::io::Error::other("missing")) } else { Ok(()) }
+    });
+    assert_eq!(result.unwrap_err().to_string(), "missing");
+}
+
+fn connected() -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    (client, listener.accept().unwrap().0)
+}
+
+#[test]
+fn remote_parts_return_to_their_own_places() {
+    let a = [1.0, -2.0, 3.0, 4.0, 5.0];
+    let b = [9.0, 1.5, 7.0, 2.0, 0.5];
+    let mut sums = [0.0; 5];
+    parts::distribute(&[0, 1], &mut sums, |_, start, out| {
+        let (client, server) = connected();
+        let worker = std::thread::spawn(move || {
+            parts::serve(server, 3, |left, right, result| {
+                for i in 0..result.len() {
+                    result[i] = left[i] + right[i];
+                }
+                Ok(())
+            })
+        });
+        let end = start + out.len();
+        parts::request(client, start as u32, &a[start..end], &b[start..end], out)?;
+        worker.join().unwrap()
+    })
+    .unwrap();
+    assert_eq!(sums, [10.0, -0.5, 10.0, 6.0, 5.5]);
+}
+
+#[test]
+fn a_wrong_or_truncated_reply_is_refused() {
+    use std::io::{ErrorKind, Read, Write};
+    for (offset, count, error) in
+        [(0u32, 1u32, ErrorKind::InvalidData), (7, 2, ErrorKind::InvalidData), (7, 1, ErrorKind::UnexpectedEof)]
+    {
+        let (client, mut server) = connected();
+        let worker = std::thread::spawn(move || {
+            let mut input = [0; 16];
+            server.read_exact(&mut input).unwrap();
+            server.write_all(&offset.to_le_bytes()).unwrap();
+            server.write_all(&count.to_le_bytes()).unwrap();
+        });
+        let result = parts::request(client, 7, &[1.0], &[2.0], &mut [0.0]);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), error);
+    }
+}
+
+#[test]
+fn the_worker_refuses_oversized_or_incomplete_inputs_before_launch() {
+    use std::io::{ErrorKind, Write};
+    for (limit, error) in [(1, ErrorKind::InvalidData), (2, ErrorKind::UnexpectedEof)] {
+        let (mut client, server) = connected();
+        client.write_all(&[0, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+        drop(client);
+        let result = parts::serve(server, limit, |_, _, _| panic!());
+        assert_eq!(result.unwrap_err().kind(), error);
+    }
+}

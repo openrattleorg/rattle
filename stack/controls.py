@@ -53,6 +53,12 @@ LIVE_SERVER = (
 
 # (crate folder, file, exact text, replacement, the test that must fail or a tuple of them)
 CONTROLS = [
+    ("gpu-core", "gpu-core/src/parts.rs",
+     "if reply != part {", "if reply[4..] != part[4..] {",
+     "a_wrong_or_truncated_reply_is_refused"),
+    ("gpu-core", "gpu-core/src/parts.rs",
+     "if count > limit {", "if count > limit + 1 {",
+     "the_worker_refuses_oversized_or_incomplete_inputs_before_launch"),
     ("gpu-core", "gpu-core/src/launch.rs",
      "|| threads > MAX_BLOCK_THREADS {", "{",
      "a_launch_over_items_rounds_up_to_whole_blocks"),
