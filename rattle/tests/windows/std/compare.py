@@ -6,10 +6,11 @@ of TESTS (library/std/tests) asks of its program: the exit status and the exact 
 Prints one line for each program, then the number that matched. Exits 1 if any differs in a way that DIFFERENT does not name, or
 if a program has no result.
 
-Two programs differ on Windows for a reason of Windows, and each is compared with what it should print there:
+Three programs differ on Windows for a reason of Windows, and each is compared with what it should print there:
   system_dns__messages    a nameserver of /etc/resolv.conf can have a zone that is an interface's name (`fe80::1%lo`). Linux has an
                           interface `lo`, which is number 1; Windows' loopback has another name, so that nameserver is dropped, as for
                           `%no-such`. The test's expected line is that without its first entry.
+  system_dns__zones       the same: only the index of an interface is known on Windows, so the two addresses with `%lo` are errors.
   system_signals__signals  `Signals::new` needs `signalfd`; Windows has no signals to take. It reports the error and the program
                           ends with 1, before it prints `ready`.
 
@@ -22,8 +23,10 @@ result to compare: they are counted apart.
 import base64, codecs, json, os, sys
 from pathlib import Path
 
+NO_INTERFACE = b"failed to lookup address information: the zone names no known interface"
 DIFFERENT = {
     "system_dns__messages": (0, lambda text: text.replace(b"[[fe80::1%1]:53, [fe80::2%7]:53]", b"[[fe80::2%7]:53]")),
+    "system_dns__zones": (0, lambda text: text.replace(b"[[fe80::1%1]:53]", NO_INTERFACE)),
     "system_signals__signals": (1, lambda text: b""),
 }
 

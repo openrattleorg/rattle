@@ -11,7 +11,7 @@ use core::iter::{Once, once};
 use crate::fs;
 use crate::io::{self, Error, ErrorKind, message};
 use crate::net::dns::Resolver;
-use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, parse};
+use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, parse, zone};
 use crate::os::windows::net::{names, resolve};
 use crate::slice::ToVec;
 use crate::string::String;
@@ -158,13 +158,16 @@ fn look_up_with_port(text: &str) -> io::Result<IntoIter<SocketAddr>> {
 #[unconfined]
 fn look_up(host: &str, port: u16) -> io::Result<IntoIter<SocketAddr>> {
     let mut found = Vec::new();
-    if let Some(ip) = parse::ip(host) {
-        found.push(SocketAddr::new(ip, port));
+    if let Some(address) = zone::address(host, port) {
+        found.push(address);
+    } else if zone::split(host).is_some() {
+        let text = message!(Uncategorized, "failed to lookup address information: the zone names no known interface");
+        return Err(Error::with_message(text));
     } else {
         let hosts = read_hosts(host)?;
         for line in hosts.as_slice().split(|byte| *byte == b'\n') {
-            if let Some(ip) = listed_ip(line, host.as_bytes()) {
-                found.push(SocketAddr::new(ip, port));
+            if let Some(address) = listed_address(line, host.as_bytes(), port) {
+                found.push(address);
             }
         }
     }
@@ -205,13 +208,14 @@ fn is_localhost(host: &str) -> bool {
 /// A line of `/etc/hosts` is an address, its names, and perhaps a comment.
 #[partial]
 #[never_panics]
-fn listed_ip(line: &[u8], host: &[u8]) -> Option<IpAddr> {
+#[unconfined]
+fn listed_address(line: &[u8], host: &[u8], port: u16) -> Option<SocketAddr> {
     let entry = line.split(|byte| *byte == b'#').next()?;
     let mut words = entry.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
     let ip = words.next()?;
     for name in words {
         if name.eq_ignore_ascii_case(host) {
-            return parse::ip(core::str::from_utf8(ip).ok()?);
+            return zone::address(core::str::from_utf8(ip).ok()?, port);
         }
     }
     None
