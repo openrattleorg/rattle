@@ -4,6 +4,7 @@
 """Runs the kernels of kernels/lib.rt on an NVIDIA GPU, and compares each result with the CPU's, bit for bit.
 
     run.py KERNELS.ptx CPU
+    python3 narrow.py NARROW.ptx  # FP16 and BF16 on sm_80 or newer
 
 KERNELS.ptx is what `emit_ptx` wrote, and CPU is the program of cpu/main.rt. It needs an NVIDIA driver and nothing
 else. No CI job runs it, since none has a GPU.
@@ -34,6 +35,14 @@ class Gpu:
         name = C.create_string_buffer(256)
         self.call("cuDeviceGetName", name, 256, device)
         self.name = name.value.decode()
+        # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR and _MINOR.
+        major, minor = C.c_int(), C.c_int()
+        self.call("cuDeviceGetAttribute", C.byref(major), 75, device)
+        self.call("cuDeviceGetAttribute", C.byref(minor), 76, device)
+        target = int(ptx.split(b".target sm_", 1)[1].split()[0])
+        arch = major.value * 10 + minor.value
+        if arch < target:
+            raise RuntimeError(f"{self.name} is sm_{arch}, this module requires sm_{target} or newer")
         self.call("cuCtxCreate_v2", C.byref(context), 0, device)
 
         # CU_JIT_ERROR_LOG_BUFFER and its size.
@@ -288,6 +297,9 @@ def floats(random_numbers: random.Random, pack: str, unpack: str, width: int, fr
     edges += [x | top for x in edges]
     pairs = [(a, b) for a in edges for b in edges]
     pairs += [(random_numbers.getrandbits(width), random_numbers.getrandbits(width)) for _ in range(2000)]
+    # An exact halfway sum above 1, with either parity of the low bit.
+    one, half_ulp = bits(1.0), bits(2.0 ** (-fraction - 1))
+    pairs += [(one, half_ulp), (one + 1, half_ulp)]
     # Numbers that are near each other, where the rounding shows.
     near = lambda: bits(random_numbers.uniform(-1000, 1000))
     pairs += [(near(), near()) for _ in range(2000)]
@@ -296,8 +308,9 @@ def floats(random_numbers: random.Random, pack: str, unpack: str, width: int, fr
 
 # The results of `of_f32` and `of_f64` that are floats, so that any NaN is as good as another, with their widths.
 FLOATS = {
-    "of_f32": {**{i: 32 for i in [*range(14), 31]}, 29: 32, 30: 64},
-    "of_f64": {**{i: 64 for i in [*range(14), 31]}, 29: 32, 30: 64},
+    # Negation, abs and copysign must preserve even the payload bits.
+    "of_f32": {**{i: 32 for i in [*range(4), *range(6, 14)]}, 29: 32, 30: 64},
+    "of_f64": {**{i: 64 for i in [*range(4), *range(6, 14)]}, 29: 32, 30: 64},
     "of_calls": {5: 64},
 }
 
@@ -350,7 +363,11 @@ def main() -> int:
     compared += block_sums(gpu, random_numbers, failures)
     compared += atomics(gpu, random_numbers, failures)
     numbers = integers(random_numbers)
-    for ty in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"]:
+    # Every pair of bytes, as well as conversions from random wider numbers.
+    byte_pairs = [(x, y) for x in range(256) for y in range(256)]
+    for ty in ["u8", "i8"]:
+        compared += compare(gpu, cpu, f"of_{ty}", numbers + byte_pairs, failures)
+    for ty in ["u16", "i16", "u32", "i32", "u64", "i64"]:
         compared += compare(gpu, cpu, f"of_{ty}", numbers, failures)
     compared += compare(gpu, cpu, "of_f32", floats(random_numbers, "<f", "<I", 32, 23), failures)
     compared += compare(gpu, cpu, "of_f64", floats(random_numbers, "<d", "<Q", 64, 52), failures)

@@ -1,0 +1,88 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The same operations on two formats. Each arithmetic result is rounded back to the input format.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_thread_index_x() -> u32;
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_block_dim_x() -> u32;
+    safe fn rattle_gpu_f16_to_f32(bits: u16) -> f32;
+    safe fn rattle_gpu_f32_to_f16(value: f32) -> u16;
+    safe fn rattle_gpu_bf16_to_f32(bits: u16) -> f32;
+    safe fn rattle_gpu_f32_to_bf16(value: f32) -> u16;
+    safe fn rattle_gpu_add_f16(a: u16, b: u16) -> u16;
+    safe fn rattle_gpu_sub_f16(a: u16, b: u16) -> u16;
+    safe fn rattle_gpu_mul_f16(a: u16, b: u16) -> u16;
+    safe fn rattle_gpu_fma_f16(a: u16, b: u16, c: u16) -> u16;
+    safe fn rattle_gpu_add_bf16(a: u16, b: u16) -> u16;
+    safe fn rattle_gpu_sub_bf16(a: u16, b: u16) -> u16;
+    safe fn rattle_gpu_mul_bf16(a: u16, b: u16) -> u16;
+    safe fn rattle_gpu_fma_bf16(a: u16, b: u16, c: u16) -> u16;
+}
+
+#[inline]
+fn index() -> usize {
+    let block = rattle_gpu_block_index_x().wrapping_mul(rattle_gpu_block_dim_x());
+    block.wrapping_add(rattle_gpu_thread_index_x()) as usize
+}
+
+macro_rules! narrow {
+    ($name:ident, $widen:ident, $round:ident) => {
+        /// # Safety
+        ///
+        /// Each thread has two input halves, one float and thirteen words of its own for the results.
+        #[kernel]
+        pub unsafe fn $name(pairs: *const u16, floats: *const f32, results: *mut u32) {
+            let i = index();
+            unsafe {
+                let x = $widen(*pairs.add(2 * i));
+                let y = $widen(*pairs.add(2 * i + 1));
+                let out = results.add(13 * i);
+                *out = x.to_bits();
+                *out.add(1) = $round(x) as u32;
+                *out.add(2) = $round(*floats.add(i)) as u32;
+                *out.add(3) = $round(x + y) as u32;
+                *out.add(4) = $round(x - y) as u32;
+                *out.add(5) = $round(x * y) as u32;
+                *out.add(6) = $round(x / y) as u32;
+                *out.add(7) = (x == y) as u32;
+                *out.add(8) = (x != y) as u32;
+                *out.add(9) = (x < y) as u32;
+                *out.add(10) = (x <= y) as u32;
+                *out.add(11) = (x > y) as u32;
+                *out.add(12) = (x >= y) as u32;
+            }
+        }
+    };
+}
+
+narrow!(of_f16, rattle_gpu_f16_to_f32, rattle_gpu_f32_to_f16);
+narrow!(of_bf16, rattle_gpu_bf16_to_f32, rattle_gpu_f32_to_bf16);
+
+/// Keep these separate from the widened operations so the PTX test can rule out any f32 intermediate.
+macro_rules! native {
+    ($name:ident, $add:ident, $sub:ident, $mul:ident, $fma:ident) => {
+        /// # Safety
+        ///
+        /// Each thread has three input halves and four output halves of its own.
+        #[kernel]
+        pub unsafe fn $name(inputs: *const u16, results: *mut u16) {
+            let i = index();
+            unsafe {
+                let at = inputs.add(3 * i);
+                let (a, b, c) = (*at, *at.add(1), *at.add(2));
+                let out = results.add(4 * i);
+                *out = $add(a, b);
+                *out.add(1) = $sub(a, b);
+                *out.add(2) = $mul(a, b);
+                *out.add(3) = $fma(a, b, c);
+            }
+        }
+    };
+}
+
+native!(native_f16, rattle_gpu_add_f16, rattle_gpu_sub_f16, rattle_gpu_mul_f16, rattle_gpu_fma_f16);
+native!(native_bf16, rattle_gpu_add_bf16, rattle_gpu_sub_bf16, rattle_gpu_mul_bf16, rattle_gpu_fma_bf16);

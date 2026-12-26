@@ -15,14 +15,19 @@ use mir_library::{Bodies, Declared, Library};
 use mir_optimizer::Budget;
 use pool::Pool;
 
-/// PTX 8.0 for Volta, which drivers compile for that and every later processor.
+/// The oldest processor the driver may compile this module for.
+#[derive(Clone, Copy)]
+pub enum Target {
+    Sm70,
+    Sm80,
+    Sm90,
+}
+
 const HEADER: &str = "\
 //
 // Written by rattle's emit_ptx. No theorem covers this code.
 //
 .version 8.0
-.target sm_70
-.address_size 64
 ";
 
 /// Gives the text of a module with every kernel of the first crate, which is this one. Those after it are the crates
@@ -32,6 +37,7 @@ pub fn compile(
     crates: Vec<Bodies>,
     limits: CompilationConfig,
     pool: &Pool,
+    target: Target,
 ) -> Result<String, String> {
     let Some(own) = crates.first() else {
         return Err(String::from("there is no crate to compile"));
@@ -64,7 +70,7 @@ pub fn compile(
         pool,
     );
 
-    let mut module = Module::new(names, library.declarations().items(), &program[0], &rewrite);
+    let mut module = Module::new(names, library.declarations().items(), &program[0], &rewrite, target);
     let mut texts = String::new();
     for (symbol, id) in &kernels {
         let refused = |reason: String| refused(symbol, &reason);
@@ -80,7 +86,12 @@ pub fn compile(
     } else {
         String::new()
     };
-    Ok(format!("{HEADER}{shared}{}{texts}", module.text))
+    let arch = match target {
+        Target::Sm70 => "sm_70",
+        Target::Sm80 => "sm_80",
+        Target::Sm90 => "sm_90",
+    };
+    Ok(format!("{HEADER}.target {arch}\n.address_size 64\n{shared}{}{texts}", module.text))
 }
 
 fn refused(symbol: &str, reason: &str) -> String {
