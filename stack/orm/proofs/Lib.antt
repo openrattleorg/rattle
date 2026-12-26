@@ -1,0 +1,93 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌
+from Fills use names_of_numbered
+from Names use other_heads, other_length, same_heads
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Theorem use asks
+from Rows use both_found, no_first, no_later
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.sql.crate.needs use
+    impl-Fields-for-A-B-take-returns-else-read-goal, impl-Fields-for-A-B-take-returns-else-take-goal,
+    impl-Fields-for-A-B-take-returns-goal, write-returns-clause-asks-goal, insert-returns-clause-text-goal, same-loop-i-preserved-goal, same-returns-then-a-b-goal, same-returns-then-len-len-goal
+from Rattle.sql.specs.Request use can_ask, cells_of, number_request, request_of, same_text, unref, unref_append, values_request
+from Rattle.sql.specs.Text use request_text
+from native.List use drop
+from std.Bool use false, true
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub mod Names
+pub mod Fills
+pub mod Lexing
+pub mod Parts
+pub mod Parsing
+pub mod Theorem
+pub mod Rows
+pub mod Examples
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, unref_append)
+
+pub same-returns-then-len-len {𝓁} : same-returns-then-len-len-goal {𝓁}
+same-returns-then-len-len known =
+    sym (other_length known.args.a.now known.args.b.now
+        (λ e. known.if-len-len.is (known.len.ensures.value ∙ e ∙ sym known.len-2.ensures.value)))
+
+pub same-returns-then-a-b {𝓁} : same-returns-then-a-b-goal {𝓁}
+same-returns-then-a-b known =
+    let i = known.loop-i.i in
+    sym (sym (known.loop-i.invariant.1)
+        ∙ rw (drop_next known.args.a.now i known.element-a.is, drop_next known.args.b.now i known.element-b.is)
+            (other_heads _ _ (drop (i + 1) known.args.a.now) (drop (i + 1) known.args.b.now) known.if-a-b.is))
+
+pub same-loop-i-preserved {𝓁} : same-loop-i-preserved-goal {𝓁}
+same-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let next = known.i.is in
+    (known.loop-i.invariant.0,
+      rw next (sym (rw (drop_next known.args.a.now i known.element-a.is, drop_next known.args.b.now i known.element-b.is)
+            (same_heads _ _ (drop (i + 1) known.args.a.now) (drop (i + 1) known.args.b.now) known.if-a-b.is)
+          ) ∙ known.loop-i.invariant.1))
+
+pub insert-returns-clause-text {𝓁} : insert-returns-clause-text-goal {𝓁}
+insert-returns-clause-text known =
+    rw (known.push_str-4.ensures.value, known.cell_values.ensures.text, known.push_str-3.ensures.value,
+        known.cell_names.ensures.value, known.push_str-2.ensures.value, known.name.ensures.value,
+        known.push_str.ensures.value, known.requires,
+        names_of_numbered known.args.dialect false 0 (cells_of known.args.cells.now))
+      (simp append_assoc refl)
+
+-- The theorem of the crate: `Theorem.asks` for the text and the values that `request` leaves.
+pub write-returns-clause-asks {𝓁} : write-returns-clause-asks-goal {𝓁}
+write-returns-clause-asks known sql is =
+    let d = known.args.dialect in
+    let r = request_of d known.args.statement.now in
+    let text : sql.text ≡ request_text d (number_request r) =
+        cc only (is, known.request.ensures.text, known.new-text.ensures.value) in
+    let values : unref sql.values ≡ values_request r =
+        ap unref (cc only is) ∙ known.request.ensures.kept in
+    let can : can_ask r ≡ true = sym known.can_ask.ensures.value ∙ known.if-not-can_ask.is in
+    rw (text, values) (asks d r can)
+
+pub impl-Fields-for-A-B-take-returns-else-read {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → impl-Fields-for-A-B-take-returns-else-read-goal {𝓁}
+impl-Fields-for-A-B-take-returns-else-read generics known =
+    no_first _ _ _ _ _ (drop_next known.args.values.now known.args.at known.element-values.is) _ known.in-None.is
+      known.read-first.ensures.value
+
+pub impl-Fields-for-A-B-take-returns-else-take {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → impl-Fields-for-A-B-take-returns-else-take-goal {𝓁}
+impl-Fields-for-A-B-take-returns-else-take generics known =
+    no_later _ _ _ _ _ (drop_next known.args.values.now known.args.at known.element-values.is) _ known.in-None-take.is
+      known.take-rest.ensures.value
+
+pub impl-Fields-for-A-B-take-returns {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → impl-Fields-for-A-B-take-returns-goal {𝓁}
+impl-Fields-for-A-B-take-returns generics known =
+    both_found _ _ _ _ _ (drop_next known.args.values.now known.args.at known.element-values.is) _ _ known.in-Some.is
+      known.read-first.ensures.value _ _ known.in-Some-take.is known.take-rest.ensures.value

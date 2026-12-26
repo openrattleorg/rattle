@@ -1,0 +1,409 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the app asks for: the program's `Statement`, over any kind of value. The app's has the values themselves. What the
+-- grammar reads from a text has the number of a placeholder in place of each.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.sql.types use Cell, Column, Dialect, Filter, Op, Order, Statement, «Type» as Kind, Value
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use not as negated
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+from text.TextBytes use bytes
+
+pub data Condition (V : Type 0) : Type 0 where
+  compare : (column : List ℕ) (op : Op) (value : V) → Condition V
+  is_null : (column : List ℕ) → Condition V
+  negation : Condition V → Condition V
+  both : Condition V → Condition V → Condition V
+  either : Condition V → Condition V → Condition V
+
+-- A column, and the value it gets.
+abbrev pub Given : Type 0 → Type 0
+Given V = List ℕ × V
+
+-- A column, and whether the order is descending.
+abbrev pub Ordering : Type 0
+Ordering = List ℕ × Bool
+
+-- What a column of a new table keeps to
+pub data Rule : Type 0 where
+  key_rule : Rule
+  not_null_rule : Rule
+  no_rule : Rule
+
+pub record Field : Type 0 where
+  pub column : List ℕ
+  pub sql_type : List ℕ
+  pub rule : Rule
+
+pub data Request (V : Type 0) : Type 0 where
+  create : (table : List ℕ) (fields : List Field) → Request V
+  insert : (table : List ℕ) (cells : List (Given V)) → Request V
+  select :
+      (table : List ℕ) (columns : List (List ℕ)) (filter : Option (Condition V))
+      (order : List Ordering) (limit offset : Option V)
+      → Request V
+  count : (table : List ℕ) (filter : Option (Condition V)) → Request V
+  update : (table : List ℕ) (cells : List (Given V)) (filter : Option (Condition V)) → Request V
+  delete : (table : List ℕ) (filter : Option (Condition V)) → Request V
+
+-- ---- The program's types, as these
+
+abbrev pub names_of : List (RefValue (List ℕ)) → List (List ℕ)
+names_of [] = []
+names_of (c ∷ rest) = c.now ∷ names_of rest
+
+abbrev pub cells_of : List Cell → List (Given Value)
+cells_of [] = []
+cells_of (c ∷ rest) = (c.column.now, c.value) ∷ cells_of rest
+
+abbrev pub order_of : List Order → List Ordering
+order_of [] = []
+order_of (o ∷ rest) = (o.column.now, o.descending) ∷ order_of rest
+
+abbrev pub sql_type : Dialect → Kind → List ℕ
+sql_type d Kind.Bool = d.bool_type.now
+sql_type d Kind.Int = d.int_type.now
+sql_type d Kind.Text = d.text_type.now
+
+abbrev pub rule_of : (key nullable : Bool) → Rule
+rule_of key nullable = cond key key_rule (cond nullable no_rule not_null_rule)
+
+abbrev pub fields_of : Dialect → List Column → List Field
+fields_of d [] = []
+fields_of d (c ∷ rest) =
+    record { column = c.name.now; sql_type = sql_type d c.ty; rule = rule_of c.key c.nullable } ∷ fields_of d rest
+
+abbrev pub condition_of : Filter → Condition Value
+condition_of (Filter.Compare c op v) = compare c.now op v
+condition_of (Filter.IsNull c) = is_null c.now
+condition_of (Filter.Not a) = negation (condition_of a)
+condition_of (Filter.And a b) = both (condition_of a) (condition_of b)
+condition_of (Filter.Or a b) = either (condition_of a) (condition_of b)
+
+abbrev pub filter_of : Option Filter → Option (Condition Value)
+filter_of none = none
+filter_of (some f) = some (condition_of f)
+
+-- ---- The same request with other values
+
+abbrev pub map_option : {A B : Type 0} → (A → B) → Option A → Option B
+map_option f none = none
+map_option f (some a) = some (f a)
+
+abbrev pub map_condition : {A B : Type 0} → (A → B) → Condition A → Condition B
+map_condition f (compare c op v) = compare c op (f v)
+map_condition f (is_null c) = is_null c
+map_condition f (negation a) = negation (map_condition f a)
+map_condition f (both a b) = both (map_condition f a) (map_condition f b)
+map_condition f (either a b) = either (map_condition f a) (map_condition f b)
+
+abbrev pub map_cells : {A B : Type 0} → (A → B) → List (Given A) → List (Given B)
+map_cells f [] = []
+map_cells f (c ∷ rest) = (c.0, f c.1) ∷ map_cells f rest
+
+abbrev pub map_request : {A B : Type 0} → (A → B) → Request A → Request B
+map_request f (create t fields) = create t fields
+map_request f (insert t cells) = insert t (map_cells f cells)
+map_request f (select t cs w o l s) =
+    select t cs (map_option (map_condition f) w) o (map_option f l) (map_option f s)
+map_request f (count t w) = count t (map_option (map_condition f) w)
+map_request f (update t cells w) = update t (map_cells f cells) (map_option (map_condition f) w)
+map_request f (delete t w) = delete t (map_option (map_condition f) w)
+
+-- The value that placeholder `k` stands for. The first is 1.
+abbrev pub value_at : {V : Type 0} → List V → ℕ → Option V
+value_at values zero = none
+value_at values (suc k) = get_elem? values k
+
+-- ---- What can be asked
+
+abbrev pub is_between : (low high byte : ℕ) → Bool
+is_between low high byte = leb low byte && leb byte high
+
+abbrev pub is_digit : ℕ → Bool
+is_digit b = is_between 48 57 b
+
+abbrev pub is_upper : ℕ → Bool
+is_upper b = is_between 65 90 b
+
+-- a to z, and _
+abbrev pub starts_name : ℕ → Bool
+starts_name b = is_between 97 122 b || eqb b 95
+
+abbrev pub in_name_byte : ℕ → Bool
+in_name_byte b = starts_name b || is_digit b
+
+abbrev pub all_bytes : (ℕ → Bool) → List ℕ → Bool
+all_bytes p [] = true
+all_bytes p (b ∷ rest) = p b && all_bytes p rest
+
+abbrev pub same_text : List ℕ → List ℕ → Bool
+same_text [] [] = true
+same_text (a ∷ x) (b ∷ y) = eqb a b && same_text x y
+same_text _ _ = false
+
+abbrev pub is_one_of : List (List ℕ) → List ℕ → Bool
+is_one_of [] n = false
+is_one_of (r ∷ rest) n = same_text r n || is_one_of rest n
+
+abbrev pub reserved : List (List ℕ)
+reserved =
+  [ bytes "and", bytes "as", bytes "asc", bytes "begin", bytes "by", bytes "commit", bytes "create",
+    bytes "delete", bytes "desc", bytes "drop", bytes "exists", bytes "from", bytes "group",
+    bytes "having", bytes "if", bytes "inner", bytes "insert", bytes "into", bytes "is",
+    bytes "join", bytes "key", bytes "limit", bytes "not", bytes "null", bytes "offset", bytes "on",
+    bytes "or", bytes "order", bytes "primary", bytes "rollback", bytes "select", bytes "set",
+    bytes "table", bytes "update", bytes "values", bytes "where" ]
+
+abbrev pub is_plain : List ℕ → Bool
+is_plain [] = false
+is_plain (b ∷ rest) = starts_name b && all_bytes in_name_byte (b ∷ rest)
+
+-- A name of a table or a column: small letters, digits and _, not first a digit, at most 63, and no reserved word.
+abbrev pub is_name : List ℕ → Bool
+is_name n = is_plain n && (leb (length n) 63 && negated (is_one_of reserved n))
+
+-- The words of a statement, all in capitals
+abbrev pub keyword_texts : List (List ℕ)
+keyword_texts =
+  [ bytes "AND", bytes "ASC", bytes "BY", bytes "COUNT", bytes "DELETE", bytes "DESC", bytes "FIRST",
+    bytes "FROM", bytes "INSERT", bytes "INTO", bytes "IS", bytes "LAST", bytes "LIMIT", bytes "NOT",
+    bytes "NULL", bytes "NULLS", bytes "OFFSET", bytes "OR", bytes "ORDER", bytes "SELECT",
+    bytes "SET", bytes "UPDATE", bytes "VALUES", bytes "WHERE", bytes "CREATE", bytes "EXISTS",
+    bytes "IF", bytes "KEY", bytes "PRIMARY", bytes "TABLE", bytes "TRUE" ]
+
+abbrev pub in_word_byte : ℕ → Bool
+in_word_byte b = is_upper b || is_digit b
+
+-- What follows the `(` of a type's size, such as `255)`
+abbrev pub is_size : List ℕ → Bool
+is_size [] = false
+is_size (b ∷ []) = eqb b 41
+is_size (b ∷ (c ∷ rest)) = in_word_byte b && is_size (c ∷ rest)
+
+-- What follows the first letter of a type
+abbrev pub ends_type : List ℕ → Bool
+ends_type [] = true
+ends_type (b ∷ rest) = cond (in_word_byte b) (ends_type rest) (eqb b 40 && is_size rest)
+
+-- A type without its size
+abbrev pub type_name : List ℕ → List ℕ
+type_name [] = []
+type_name (b ∷ rest) = cond (eqb b 40) [] (b ∷ type_name rest)
+
+-- A type, which each database names in its own way: capitals and digits, not first a digit, and no word of a statement. A
+-- size may follow, as in `STRING(MAX)`.
+abbrev pub is_type : List ℕ → Bool
+is_type [] = false
+is_type (b ∷ rest) = is_upper b && (ends_type rest && negated (is_one_of keyword_texts (type_name (b ∷ rest))))
+
+-- ---- The values of a request, in the order in which its text has their placeholders
+
+abbrev pub values_condition : {V : Type 0} → Condition V → List V
+values_condition (compare c op v) = [ v ]
+values_condition (is_null c) = []
+values_condition (negation a) = values_condition a
+values_condition (both a b) = values_condition a ++ values_condition b
+values_condition (either a b) = values_condition a ++ values_condition b
+
+abbrev pub values_filter : {V : Type 0} → Option (Condition V) → List V
+values_filter none = []
+values_filter (some c) = values_condition c
+
+abbrev pub values_option : {V : Type 0} → Option V → List V
+values_option none = []
+values_option (some v) = [ v ]
+
+abbrev pub values_cells : {V : Type 0} → List (Given V) → List V
+values_cells [] = []
+values_cells (c ∷ rest) = c.1 ∷ values_cells rest
+
+abbrev pub values_request : {V : Type 0} → Request V → List V
+values_request (create t fields) = []
+values_request (insert t cells) = values_cells cells
+values_request (select t cs w o l s) = values_filter w ++ (values_option l ++ values_option s)
+values_request (count t w) = values_filter w
+values_request (update t cells w) = values_cells cells ++ values_filter w
+values_request (delete t w) = values_filter w
+
+-- ---- The request with the number of a placeholder for each value: `before` + 1, `before` + 2, and so on
+
+abbrev pub number_condition : {V : Type 0} → (before : ℕ) → Condition V → Condition ℕ
+number_condition n (compare c op v) = compare c op (suc n)
+number_condition n (is_null c) = is_null c
+number_condition n (negation a) = negation (number_condition n a)
+number_condition n (both a b) =
+    both (number_condition n a) (number_condition (n + length (values_condition a)) b)
+number_condition n (either a b) =
+    either (number_condition n a) (number_condition (n + length (values_condition a)) b)
+
+abbrev pub number_filter : {V : Type 0} → (before : ℕ) → Option (Condition V) → Option (Condition ℕ)
+number_filter n none = none
+number_filter n (some c) = some (number_condition n c)
+
+abbrev pub number_option : {V : Type 0} → (before : ℕ) → Option V → Option ℕ
+number_option n none = none
+number_option n (some v) = some (suc n)
+
+abbrev pub number_cells : {V : Type 0} → (before : ℕ) → List (Given V) → List (Given ℕ)
+number_cells n [] = []
+number_cells n (c ∷ rest) = (c.0, suc n) ∷ number_cells (suc n) rest
+
+abbrev pub number_request : {V : Type 0} → Request V → Request ℕ
+number_request (create t fields) = create t fields
+number_request (insert t cells) = insert t (number_cells 0 cells)
+number_request (select t cs w o l s) =
+    let n = length (values_filter w) in
+    select t cs (number_filter 0 w) o (number_option n l) (number_option (n + length (values_option l)) s)
+number_request (count t w) = count t (number_filter 0 w)
+number_request (update t cells w) = update t (number_cells 0 cells) (number_filter (length (values_cells cells)) w)
+number_request (delete t w) = delete t (number_filter 0 w)
+
+abbrev pub unref : {V : Type 0} → List (RefValue V) → List V
+unref [] = []
+unref (v ∷ rest) = v.now ∷ unref rest
+
+pub unref_append : {V : Type 0} (a b : List (RefValue V)) → unref (a ++ b) ≡ unref a ++ unref b
+unref_append [] b = refl
+unref_append (v ∷ a) b = ap (λ r. v.now ∷ r) (unref_append a b)
+
+-- ---- Which requests can be asked
+
+abbrev pub all_names : List (List ℕ) → Bool
+all_names [] = true
+all_names (c ∷ rest) = is_name c && all_names rest
+
+abbrev pub all_given : {V : Type 0} → List (Given V) → Bool
+all_given [] = true
+all_given (c ∷ rest) = is_name c.0 && all_given rest
+
+-- Whether a column is among these.
+abbrev pub is_given : {V : Type 0} → (column : List ℕ) → List (Given V) → Bool
+is_given n [] = false
+is_given n (c ∷ rest) = same_text c.0 n || is_given n rest
+
+-- No column gets two values.
+abbrev pub all_different : {V : Type 0} → List (Given V) → Bool
+all_different [] = true
+all_different (c ∷ rest) = negated (is_given c.0 rest) && all_different rest
+
+abbrev pub all_fields : List Field → Bool
+all_fields [] = true
+all_fields (f ∷ rest) = (is_name f.column && is_type f.sql_type) && all_fields rest
+
+abbrev pub all_order : List Ordering → Bool
+all_order [] = true
+all_order (c ∷ rest) = is_name c.0 && all_order rest
+
+abbrev pub is_some_of : {A : Type 0} → List A → Bool
+is_some_of [] = false
+is_some_of (_ ∷ _) = true
+
+-- Its names are names, and it nests at most so deep.
+abbrev pub fits : {V : Type 0} → (levels : ℕ) → Condition V → Bool
+fits zero c = false
+fits (suc n) (compare c op v) = is_name c
+fits (suc n) (is_null c) = is_name c
+fits (suc n) (negation a) = fits n a
+fits (suc n) (both a b) = fits n a && fits n b
+fits (suc n) (either a b) = fits n a && fits n b
+
+abbrev pub most_levels : ℕ
+most_levels = 30
+
+abbrev pub fits_filter : {V : Type 0} → Option (Condition V) → Bool
+fits_filter none = true
+fits_filter (some c) = fits most_levels c
+
+-- An offset comes only with a limit.
+abbrev pub is_window : {V : Type 0} → (limit offset : Option V) → Bool
+is_window none none = true
+is_window none (some _) = false
+is_window (some _) s = true
+
+abbrev pub can_ask : {V : Type 0} → Request V → Bool
+can_ask (create t fields) = is_name t && (is_some_of fields && all_fields fields)
+can_ask (insert t cells) = is_name t && ((is_some_of cells && all_given cells) && all_different cells)
+can_ask (select t cs w o l s) =
+    is_name t && ((is_some_of cs && all_names cs) && (fits_filter w && (all_order o && is_window l s)))
+can_ask (count t w) = is_name t && fits_filter w
+can_ask (update t cells w) = is_name t && ((is_some_of cells && all_given cells) && (all_different cells && fits_filter w))
+can_ask (delete t w) = is_name t && fits_filter w
+
+abbrev pub insert_of : (table : List ℕ) → List Cell → Request Value
+insert_of t cells = insert t (cells_of cells)
+
+abbrev pub count_of : (table : List ℕ) → Option Filter → Request Value
+count_of t w = count t (filter_of w)
+
+abbrev pub update_of : (table : List ℕ) → List Cell → Option Filter → Request Value
+update_of t cells w = update t (cells_of cells) (filter_of w)
+
+abbrev pub delete_of : (table : List ℕ) → Option Filter → Request Value
+delete_of t w = delete t (filter_of w)
+
+abbrev pub request_of : Dialect → Statement → Request Value
+request_of d (Statement.CreateTable t cs) = create t.now (fields_of d cs)
+request_of d (Statement.Insert t cells) = insert t.now (cells_of cells)
+request_of d (Statement.Select t cs w o l s) =
+    select t.now (names_of cs) (filter_of w) (order_of o) l s
+request_of d (Statement.Count t w) = count t.now (filter_of w)
+request_of d (Statement.Update t cells w) = update t.now (cells_of cells) (filter_of w)
+request_of d (Statement.Delete t w) = delete t.now (filter_of w)
+
+-- ---- Rows
+
+abbrev pub same_kind : Kind → Kind → Bool
+same_kind Kind.Bool Kind.Bool = true
+same_kind Kind.Int Kind.Int = true
+same_kind Kind.Text Kind.Text = true
+same_kind _ _ = false
+
+-- Whether a column of this kind may hold a value.
+abbrev pub holds : Kind → (nullable : Bool) → Value → Bool
+holds k nullable (Value.Null l) = nullable && same_kind k l
+holds Kind.Bool nullable (Value.Bool _) = true
+holds Kind.Int nullable (Value.Int _) = true
+holds Kind.Text nullable (Value.Text _) = true
+holds _ nullable _ = false
+
+pub kind_is_itself : (k : Kind) → same_kind k k ≡ true
+kind_is_itself Kind.Bool = refl
+kind_is_itself Kind.Int = refl
+kind_is_itself Kind.Text = refl
+
+pub same_kind_is : (a b : Kind) → same_kind a b ≡ true → a ≡ b
+same_kind_is Kind.Bool Kind.Bool h = refl
+same_kind_is Kind.Int Kind.Int h = refl
+same_kind_is Kind.Text Kind.Text h = refl
+same_kind_is Kind.Bool Kind.Int h = absurd (cc only h)
+same_kind_is Kind.Bool Kind.Text h = absurd (cc only h)
+same_kind_is Kind.Int Kind.Bool h = absurd (cc only h)
+same_kind_is Kind.Int Kind.Text h = absurd (cc only h)
+same_kind_is Kind.Text Kind.Bool h = absurd (cc only h)
+same_kind_is Kind.Text Kind.Int h = absurd (cc only h)
+
+-- An `Option` fits a column that may be NULL, if what is in it fits one that may not.
+pub fits_option : {A : Type 0} (k : Kind) (shown : A → Value) → ((x : A) → holds k false (shown x) ≡ true)
+    → (x : Option A) → holds k true (elim x [ none ↦ Value.Null k | some y ↦ shown y ]) ≡ true
+fits_option k shown fits none = kind_is_itself k
+fits_option k shown fits (some y) = wider k (shown y) (fits y)
+  where
+    wider : (k : Kind) (v : Value) → holds k false v ≡ true → holds k true v ≡ true
+    wider k (Value.Null l) h = absurd (cc only h)
+    wider Kind.Bool (Value.Bool _) h = h
+    wider Kind.Bool (Value.Int _) h = h
+    wider Kind.Bool (Value.Text _) h = h
+    wider Kind.Int (Value.Bool _) h = h
+    wider Kind.Int (Value.Int _) h = h
+    wider Kind.Int (Value.Text _) h = h
+    wider Kind.Text (Value.Bool _) h = h
+    wider Kind.Text (Value.Int _) h = h
+    wider Kind.Text (Value.Text _) h = h

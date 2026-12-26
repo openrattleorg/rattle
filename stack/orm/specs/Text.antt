@@ -1,0 +1,130 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The text that `src/sql.rt` writes, where each value is the number of its placeholder. The theorem does not rest on this
+-- file: it says what the grammar reads from the text, and the proof goes through here.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.sql.specs.Request use
+    Condition, Field, Given, Ordering, Request, Rule, both, compare, count, create, delete, either, insert, is_null, key_rule, negation, no_rule, not_null_rule, select, update
+from Rattle.sql.types use Dialect, Names, Op, Places
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+abbrev pub place_text : Places → ℕ → List ℕ
+place_text Places.Question k = bytes "?"
+place_text Places.Dollar k = bytes "$" ++ of_natural k
+place_text Places.Colon k = bytes ":" ++ of_natural k
+place_text Places.At k = bytes "@p" ++ of_natural k
+
+abbrev pub mark_text : Dialect → ℕ → List ℕ
+mark_text d k = place_text d.places k
+
+abbrev pub written_name : Names → List ℕ → List ℕ
+written_name Names.Plain n = n
+written_name Names.Quotes n = bytes "\"" ++ (n ++ bytes "\"")
+written_name Names.Backticks n = bytes "`" ++ (n ++ bytes "`")
+
+abbrev pub name_text : Dialect → List ℕ → List ℕ
+name_text d n = written_name d.names n
+
+abbrev pub op_text : Op → List ℕ
+op_text Op.Eq = bytes " = "
+op_text Op.Ne = bytes " <> "
+op_text Op.Lt = bytes " < "
+op_text Op.Le = bytes " <= "
+op_text Op.Gt = bytes " > "
+op_text Op.Ge = bytes " >= "
+
+abbrev pub condition_text : Dialect → Condition ℕ → List ℕ
+condition_text d (compare c op k) = name_text d c ++ (op_text op ++ mark_text d k)
+condition_text d (is_null c) = name_text d c ++ bytes " IS NULL"
+condition_text d (negation a) = bytes "(NOT " ++ (condition_text d a ++ bytes ")")
+condition_text d (both a b) =
+    bytes "(" ++ (condition_text d a ++ (bytes " AND " ++ (condition_text d b ++ bytes ")")))
+condition_text d (either a b) =
+    bytes "(" ++ (condition_text d a ++ (bytes " OR " ++ (condition_text d b ++ bytes ")")))
+
+abbrev pub filter_text : Dialect → Option (Condition ℕ) → List ℕ
+filter_text d none = []
+filter_text d (some c) = bytes " WHERE " ++ condition_text d c
+
+abbrev pub changed_text : Dialect → Option (Condition ℕ) → List ℕ
+changed_text d none = cond d.needs_where (bytes " WHERE TRUE") []
+changed_text d (some c) = filter_text d (some c)
+
+-- `comma` says that something comes before, so that a comma is needed first.
+abbrev pub comma_text : Bool → List ℕ
+comma_text comma = cond comma (bytes ", ") []
+
+abbrev pub names_text : Dialect → (comma : Bool) → List (List ℕ) → List ℕ
+names_text d comma [] = []
+names_text d comma (n ∷ rest) = comma_text comma ++ (name_text d n ++ names_text d true rest)
+
+abbrev pub columns_text : {V : Type 0} → Dialect → (comma : Bool) → List (Given V) → List ℕ
+columns_text d comma [] = []
+columns_text d comma (c ∷ rest) = comma_text comma ++ (name_text d c.0 ++ columns_text d true rest)
+
+abbrev pub marks_text : Dialect → (comma : Bool) → List (Given ℕ) → List ℕ
+marks_text d comma [] = []
+marks_text d comma (c ∷ rest) = comma_text comma ++ (mark_text d c.1 ++ marks_text d true rest)
+
+abbrev pub changes_text : Dialect → (comma : Bool) → List (Given ℕ) → List ℕ
+changes_text d comma [] = []
+changes_text d comma (c ∷ rest) =
+    comma_text comma ++ (name_text d c.0 ++ (bytes " = " ++ (mark_text d c.1 ++ changes_text d true rest)))
+
+abbrev pub direction_text : Dialect → (descending : Bool) → List ℕ
+direction_text d descending =
+    cond descending (bytes " DESC" ++ cond d.orders_nulls (bytes " NULLS LAST") [])
+      (bytes " ASC" ++ cond d.orders_nulls (bytes " NULLS FIRST") [])
+
+abbrev pub order_text : Dialect → (comma : Bool) → List Ordering → List ℕ
+order_text d comma [] = []
+order_text d comma (o ∷ rest) =
+    cond comma (bytes ", ") (bytes " ORDER BY ")
+    ++ (name_text d o.0 ++ (direction_text d o.1 ++ order_text d true rest))
+
+abbrev pub option_text : Dialect → List ℕ → Option ℕ → List ℕ
+option_text d word none = []
+option_text d word (some k) = word ++ mark_text d k
+
+-- A SELECT, up to its LIMIT
+abbrev pub rows_text :
+    Dialect → (table : List ℕ) (columns : List (List ℕ)) (filter : Option (Condition ℕ)) (order : List Ordering) → List ℕ
+rows_text d t cs w o =
+    bytes "SELECT " ++ (names_text d false cs ++ (bytes " FROM " ++ (name_text d t ++ (filter_text d w
+      ++ order_text d false o))))
+
+abbrev pub type_text : List ℕ → List ℕ
+type_text w = bytes " " ++ w
+
+abbrev pub rule_text : Rule → List ℕ
+rule_text key_rule = bytes " PRIMARY KEY"
+rule_text not_null_rule = bytes " NOT NULL"
+rule_text no_rule = []
+
+abbrev pub fields_text : Dialect → (comma : Bool) → List Field → List ℕ
+fields_text d comma [] = []
+fields_text d comma (f ∷ rest) =
+    comma_text comma
+    ++ (name_text d f.column ++ (type_text f.sql_type ++ (rule_text f.rule ++ fields_text d true rest)))
+
+abbrev pub create_text : Dialect → (table : List ℕ) → List Field → List ℕ
+create_text d t fields =
+    bytes "CREATE TABLE IF NOT EXISTS " ++ (name_text d t ++ (bytes " (" ++ (fields_text d false fields ++ bytes ")")))
+
+abbrev pub request_text : Dialect → Request ℕ → List ℕ
+request_text d (create t fields) = create_text d t fields
+request_text d (insert t cells) =
+    bytes "INSERT INTO " ++ (name_text d t ++ (bytes " (" ++ (columns_text d false cells
+      ++ (bytes ") VALUES (" ++ (marks_text d false cells ++ bytes ")")))))
+request_text d (select t cs w o l s) =
+    rows_text d t cs w o ++ (option_text d (bytes " LIMIT ") l ++ option_text d (bytes " OFFSET ") s)
+request_text d (count t w) = bytes "SELECT COUNT(*) FROM " ++ (name_text d t ++ filter_text d w)
+request_text d (update t cells w) =
+    bytes "UPDATE " ++ (name_text d t ++ (bytes " SET " ++ (changes_text d false cells ++ changed_text d w)))
+request_text d (delete t w) = bytes "DELETE FROM " ++ (name_text d t ++ changed_text d w)

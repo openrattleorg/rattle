@@ -88,6 +88,7 @@ CRATES=(
   "mail:mail:crypto,tls,x509"
   "db:db:"
   "migrate:migrate:crypto,postgres,db"
+  "orm:orm:postgres,db"
   "auth:auth:http,json,crypto,session,no_panic"
   "openid:openid:json,http,crypto,x509,server,https,client,session,auth,tls"
   "notes:notes:ui,http,json,server,crypto,session,db,auth,middleware,https,no_panic"

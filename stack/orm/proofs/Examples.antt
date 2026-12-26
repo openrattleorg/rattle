@@ -1,0 +1,128 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the grammar of `specs/Grammar.antt` reads in texts that are written out, and what it refuses. Each holds by
+-- computing. The texts are those of the prototype, and tries to say more than one statement.
+
+from Rattle.sql.specs.Grammar use
+    and_then, ended, listed, optional, paired, read, read_change, read_changed, read_needed, read_condition, read_count, read_create, read_delete,
+    read_field, read_filter, read_insert, read_list, read_mark, read_name, read_offset, read_order, read_ordering, read_request,
+    read_rule, read_second, read_select, read_test, read_type, read_update, skip, skip_equals, skip_nulls, starts, tokens
+from Rattle.sql.specs.Request use Request, both, compare, create, delete, insert, key_rule, no_rule, not_null_rule, select, update
+from Rattle.sql.types use Dialect, Names, Op, Places
+from Prim.Native.Nat use ℕ
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+
+unfolding reading = (and_then, ended, listed, optional, paired, read, read_change, read_changed, read_needed, read_condition, read_count,
+    read_create, read_delete, read_field, read_filter, read_insert, read_list, read_mark, read_name, read_offset, read_order,
+    read_ordering, read_request, read_rule, read_second, read_select, read_test, read_type, read_update, skip,
+    skip_equals, skip_nulls, starts, tokens)
+
+abbrev embedded : Dialect
+embedded = record {
+  names = Names.Plain; places = Places.Question; orders_nulls = false; needs_where = false;
+  bool_type = record { now = bytes "INTEGER" }; int_type = record { now = bytes "INTEGER" }; text_type = record { now = bytes "TEXT" };
+}
+
+abbrev server : Dialect
+server = record {
+  names = Names.Quotes; places = Places.Dollar; orders_nulls = true; needs_where = false;
+  bool_type = record { now = bytes "BOOLEAN" }; int_type = record { now = bytes "BIGINT" }; text_type = record { now = bytes "TEXT" };
+}
+
+-- Spanner's own SQL
+abbrev cloud : Dialect
+cloud = record {
+  names = Names.Backticks; places = Places.At; orders_nulls = false; needs_where = true;
+  bool_type = record { now = bytes "BOOL" }; int_type = record { now = bytes "INT64" }; text_type = record { now = bytes "STRING(MAX)" };
+}
+
+abbrev asked : Request ℕ
+asked =
+    select (bytes "notes") [ bytes "id", bytes "body" ] (some (both (compare (bytes "owner_id") Op.Eq 1) (compare (bytes "body") Op.Ne 2)))
+      [ (bytes "id", true) ] (some 3) none
+
+reads_embedded :
+    read embedded (bytes "SELECT id, body FROM notes WHERE (owner_id = ? AND body <> ?) ORDER BY id DESC LIMIT ?") ≡ some asked
+unfolding reading
+reads_embedded = refl
+
+reads_server :
+    read server (bytes "SELECT \"id\", \"body\" FROM \"notes\" WHERE (\"owner_id\" = $1 AND \"body\" <> $2) ORDER BY \"id\" DESC NULLS LAST LIMIT $3")
+      ≡ some asked
+unfolding reading
+reads_server = refl
+
+-- `$2 = $1` is another request: the numbers say which value goes where.
+reads_other_order :
+    read server (bytes "DELETE FROM \"notes\" WHERE (\"id\" = $2 AND \"owner_id\" = $1)")
+      ≡ some (delete (bytes "notes") (some (both (compare (bytes "id") Op.Eq 2) (compare (bytes "owner_id") Op.Eq 1))))
+unfolding reading
+reads_other_order = refl
+
+reads_cloud :
+    read cloud (bytes "UPDATE `notes` SET `body` = @p1 WHERE `id` = @p2")
+      ≡ some (update (bytes "notes") [ (bytes "body", 1) ] (some (compare (bytes "id") Op.Eq 2)))
+unfolding reading
+reads_cloud = refl
+
+-- The name of a type is the database's own.
+reads_types :
+    read cloud (bytes "CREATE TABLE IF NOT EXISTS `notes` (`id` INT64 PRIMARY KEY, `body` STRING(MAX) NOT NULL, `folder` STRING(MAX))")
+      ≡ some (create (bytes "notes")
+        [ record { column = bytes "id"; sql_type = bytes "INT64"; rule = key_rule },
+          record { column = bytes "body"; sql_type = bytes "STRING(MAX)"; rule = not_null_rule },
+          record { column = bytes "folder"; sql_type = bytes "STRING(MAX)"; rule = no_rule } ])
+unfolding reading
+reads_types = refl
+
+-- Spanner and BigQuery take no `DELETE` without a `WHERE`, so a whole table is said in words.
+reads_whole_table : read cloud (bytes "DELETE FROM `notes` WHERE TRUE") ≡ some (delete (bytes "notes") none)
+unfolding reading
+reads_whole_table = refl
+
+refuses_no_where : read cloud (bytes "DELETE FROM `notes`") ≡ none
+unfolding reading
+refuses_no_where = refl
+
+-- Each dialect reads its own names and places only: `"id"` is a text to Spanner.
+refuses_other_quotes : read cloud (bytes "DELETE FROM `notes` WHERE \"id\" = @p1") ≡ none
+unfolding reading
+refuses_other_quotes = refl
+
+refuses_other_places : read cloud (bytes "DELETE FROM `notes` WHERE `id` = $1") ≡ none
+unfolding reading
+refuses_other_places = refl
+
+refuses_second_statement : read embedded (bytes "DELETE FROM notes WHERE id = ?; DROP TABLE notes") ≡ none
+unfolding reading
+refuses_second_statement = refl
+
+refuses_comment : read embedded (bytes "DELETE FROM notes -- WHERE id = ?") ≡ none
+unfolding reading
+refuses_comment = refl
+
+refuses_literal : read embedded (bytes "SELECT id FROM notes WHERE id = '1'") ≡ none
+unfolding reading
+refuses_literal = refl
+
+refuses_reserved : read embedded (bytes "SELECT id FROM notes WHERE null = ?") ≡ none
+unfolding reading
+refuses_reserved = refl
+
+refuses_joined_words : read embedded (bytes "DELETE FROM notesWHERE id = ?") ≡ none
+unfolding reading
+refuses_joined_words = refl
+
+-- `db`, SQLite and MySQL read no such text either.
+refuses_offset_alone : read embedded (bytes "SELECT id FROM notes OFFSET ?") ≡ none
+unfolding reading
+refuses_offset_alone = refl
+
+refuses_unequal_lists : read embedded (bytes "INSERT INTO notes (id, body) VALUES (?)") ≡ none
+unfolding reading
+refuses_unequal_lists = refl
