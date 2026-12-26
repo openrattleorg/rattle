@@ -570,6 +570,15 @@ impl<'a> Frames<'a> {
         waits
     }
 
+    /// Whether a block around, the file included, declares `name` further down, nearer than any block that has it.
+    pub(super) fn declares_below(&self, name: &str) -> bool {
+        (self.outward())
+            .take_while(|(_, f)| !f.names.contains_key(name))
+            .any(|(_, f)| {
+                (f.below.get(name)).is_some_and(|all| all.iter().any(|it| it.1.declares()))
+            })
+    }
+
     /// From now on the block `at` takes these names further down.
     pub(super) fn cover(&mut self, at: usize, names: Below<'a>) {
         for (name, mut all) in names.into_sorted() {

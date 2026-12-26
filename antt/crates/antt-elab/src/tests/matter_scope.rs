@@ -2457,7 +2457,7 @@ const DECLARATIONS_AND_PATTERNS: &[(&str, &str)] = &[
         r#"{"code":"name-part-cannot-be-bound","name":"⊕"}"#,
     ),
     (
-        "infixl 6 ◌⊕◌\n◌⊕◌ : ℕ → ℕ → ℕ\na ⊕ b = a\n\n⊕ : ℕ\n(⊕) = zero\n\nt : ℕ\nt = zero ⊕ zero\n",
+        "infixl 6 ◌⊕◌\n⊕ : ℕ\n(⊕) = zero\n\n◌⊕◌ : ℕ → ℕ → ℕ\n(◌⊕◌) a b = a\n\nt : ℕ\nt = zero ⊕ zero\n",
         r#"{"code":"name-part-is-a-name-too","name":"⊕","operator":"◌⊕◌","the_name_is_refused_here":false}"#,
     ),
     (

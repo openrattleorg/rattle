@@ -1171,6 +1171,155 @@ mod X where
   q n = record { f = record { it = n } ; g = refl }
   t : Id N it it
   t = (q (s it)).g
+### part-that-the-block-declares-below no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+mod X where
+  t : Id N (z ⊢ k ! one) z
+  t = refl
+  ! : N
+  ! = z
+### part-that-the-file-declares-below no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (z ⊢ k ! one) z
+t = refl
+! : N
+! = z
+### part-that-the-file-declares-below-a-block no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+mod X where
+  t : Id N (z ⊢ k ! one) z
+  t = refl
+! : N
+! = z
+### part-that-a-block-around-declares-below no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+mod X where
+  mod Y where
+    t : Id N (z ⊢ k ! one) z
+    t = refl
+  ! : N
+  ! = z
+### part-that-is-a-constructor-below no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (z ⊢ k ! one) z
+t = refl
+data D : Type 0 where
+  ! : D
+### part-that-a-block-below-keeps-to-itself ok
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (z ⊢ k ! one) z
+t = refl
+mod X where
+  ! : N
+  ! = z
+### operator-in-front-above-the-name-of-a-part ok
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (◌⊢◌!◌ z k one) z
+t = refl
+! : N
+! = z
+### part-above-another-name ok
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (z ⊢ k ! one) z
+t = refl
+!! : N
+!! = z
 ### restated-above-a-line-that-waits ok
 == M
 mod M (n : L.O.N) where
@@ -1433,7 +1582,7 @@ data M : Type 0 where
 == B
 pub data T : Type 0 where
   nil one : T
-### part-above-a-name ok
+### part-above-a-name no both a name and a part
 == A
 from L.O use N, z
 record R : Type 0 where

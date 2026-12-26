@@ -150,11 +150,11 @@ impl<'a, 't> Scoper<'a, 't> {
         self.is_hidden(name) || self.covered_below(name).is_some()
     }
 
-    /// [`Self::is_refused_here`] of an operator's part. A declaration further down does not count: from there on the part is refused as a name too.
+    /// [`Self::is_refused_here`] of an operator's part. Whatever the file declares further down counts, outside named blocks too: the text could be
+    /// meant to be read with that name.
     pub(super) fn is_refused_beside_an_operator(&self, part: &str) -> bool {
-        self.is_hidden(part)
-            || (self.covered_below(part))
-                .is_some_and(|it| !it.1.declares() || self.is_the_preludes(part))
+        self.is_refused_here(part)
+            || self.lookup_pending(part).is_none() && self.frames.declares_below(part)
     }
 
     /// What `name`, a name to unfold, means with no variable in scope. It is refused if it is being declared, is taken further down, or the host refuses it.
