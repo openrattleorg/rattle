@@ -68,7 +68,7 @@ fn fill(real: &Path, copy: &Path, texts: &HashMap<PathBuf, String>) -> io::Resul
     for entry in fs::read_dir(real)? {
         let entry = entry?;
         let (path, to) = (entry.path(), copy.join(entry.file_name()));
-        if below(&path) && path.is_dir() {
+        if below(&path) && entry.file_type()?.is_dir() {
             fill(&path, &to, texts)?;
         } else {
             link(&path, &to)?;

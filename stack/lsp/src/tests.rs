@@ -813,6 +813,30 @@ fn a_copy_never_writes_to_the_workspace() {
 
 #[cfg(unix)]
 #[test]
+fn a_copy_does_not_follow_a_linked_folder() {
+    use std::os::unix::fs::symlink;
+    let outside = Folder::new(&[("secret.rt", "old"), ("other.rt", "other")]);
+    let workspace = Folder::new(&[("src/lib.rt", "lib")]);
+    symlink(&outside.0, workspace.0.join("linked")).unwrap();
+    // Also plant a cycle back to the workspace root.
+    symlink(&workspace.0, workspace.0.join("cycle")).unwrap();
+    let texts = HashMap::from([
+        (workspace.0.join("linked/secret.rt"), "new".to_owned()),
+        (workspace.0.join("cycle/cycle/src/lib.rt"), "loop".to_owned()),
+    ]);
+    let shadow = Shadow::new(&workspace.0, &texts).unwrap();
+    let linked = shadow.root().join("linked");
+    assert!(fs::symlink_metadata(&linked).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_link(&linked).unwrap(), workspace.0.join("linked"));
+    let cycle = shadow.root().join("cycle");
+    assert!(fs::symlink_metadata(&cycle).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_link(&cycle).unwrap(), workspace.0.join("cycle"));
+    assert_eq!(fs::read_to_string(outside.0.join("secret.rt")).unwrap(), "old");
+    assert_eq!(fs::read_to_string(workspace.0.join("src/lib.rt")).unwrap(), "lib");
+}
+
+#[cfg(unix)]
+#[test]
 fn nothing_outside_the_workspace_is_read_for_a_request() {
     use std::os::unix::fs::symlink;
     let other = Folder::new(&[("a.rt", "fn go() {}"), ("b/c.rt", "fn stay() {}")]);
