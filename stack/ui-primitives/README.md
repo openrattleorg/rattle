@@ -86,6 +86,8 @@ outside the grid. A cell containing `details` needs an authored
 column when the browser would generate its own disclosure control. Give a
 box in a cell that scrolls `tabindex="-1"`: Chrome makes it a Tab stop
 otherwise, and the grid can't see from a stylesheet that it scrolls.
+For an `iframe`, `embed` or `object` in a cell, the grid sets `tabindex="-1"` on the embedding element and the embedded
+document controls its own Tab stops.
 
 Tab enters the last used row, or the first row on a new grid. Up/Down and
 Home/End move among visible rows. Right opens a closed parent or enters

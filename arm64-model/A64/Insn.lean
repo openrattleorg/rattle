@@ -178,6 +178,14 @@ inductive Instr
   | ldrPart (size : Fin 3) (rt rn : Fin 32) (imm12 : Nat)
   /-- `STRB`, `STRH` and `STR Wt`, `[Xn|SP, #imm12 * 2^size]`. -/
   | strPart (size : Fin 3) (rt rn : Fin 32) (imm12 : Nat)
+  /-- `LDRSB`, `[Xn|SP, #imm12]`: a signed byte, sign-extended to 64 bits when
+  `wide` and to 32 bits otherwise. -/
+  | ldrsb (wide : Bool) (rt rn : Fin 32) (imm12 : Nat)
+  /-- `LDRSH`, `[Xn|SP, #imm12 * 2]`: a signed halfword, sign-extended as
+  `ldrsb`. -/
+  | ldrsh (wide : Bool) (rt rn : Fin 32) (imm12 : Nat)
+  /-- `LDRSW`, `[Xn|SP, #imm12 * 4]`: a signed word, sign-extended to 64 bits. -/
+  | ldrsw (rt rn : Fin 32) (imm12 : Nat)
   /-- `LDUR` of any width, `[Xn|SP, #imm9]` with imm9 signed and in bytes. -/
   | ldur (size : Fin 4) (rt rn : Fin 32) (imm9 : Nat)
   /-- `STUR` of any width, as `ldur`. -/
@@ -258,6 +266,10 @@ inductive Instr
   | frinta (double : Bool) (rd rn : Fin 32)
   /-- `FCMP Fn, Fm`: sets NZCV. -/
   | fcmp (double : Bool) (rn rm : Fin 32)
+  /-- `FCMPE Fn, Fm`: as `FCMP`, but signals for a NaN. -/
+  | fcmpe (double : Bool) (rn rm : Fin 32)
+  /-- `FCSEL Fd, Fn, Fm, cond`: `Fn` when `cond` holds, otherwise `Fm`. -/
+  | fcsel (double : Bool) (rd rn rm : Fin 32) (cond : Fin 16)
   /-- `FCVT Dd, Sn`, or without `double` `FCVT Sd, Dn`: to the other precision. -/
   | fcvt (double : Bool) (rd rn : Fin 32)
   /-- `FMOV Dd, Xn` and `FMOV Sd, Wn`: the bits as they are. -/

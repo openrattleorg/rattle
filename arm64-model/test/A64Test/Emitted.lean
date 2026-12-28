@@ -129,6 +129,16 @@ theorem sturCrosses : inMemory (.stur 3 2 1 4) 0xA1A2A3A4A5A6A7A8 =
     some (0, some 0xA5A6A7A855667788, some 0x99AABBCCA1A2A3A4) := by decide
 theorem ldrhReads : inMemory (.ldrPart 1 0 1 1) 0 =
     some (0x5566, some 0x1122334455667788, some 0x99AABBCCDDEEFF00) := by decide
+theorem ldrsbXSignExtends : inMemory (.ldrsb true 0 1 0) 0 =
+    some (0xFFFFFFFFFFFFFF88, some 0x1122334455667788, some 0x99AABBCCDDEEFF00) := by decide
+theorem ldrsbWSignExtends : inMemory (.ldrsb false 0 1 0) 0 =
+    some (0x00000000FFFFFF88, some 0x1122334455667788, some 0x99AABBCCDDEEFF00) := by decide
+theorem ldrshXSignExtends : inMemory (.ldrsh true 0 1 4) 0 =
+    some (0xFFFFFFFFFFFFFF00, some 0x1122334455667788, some 0x99AABBCCDDEEFF00) := by decide
+theorem ldrshWSignExtends : inMemory (.ldrsh false 0 1 4) 0 =
+    some (0x00000000FFFFFF00, some 0x1122334455667788, some 0x99AABBCCDDEEFF00) := by decide
+theorem ldrswSignExtends : inMemory (.ldrsw 0 1 2) 0 =
+    some (0xFFFFFFFFDDEEFF00, some 0x1122334455667788, some 0x99AABBCCDDEEFF00) := by decide
 theorem strbWrites : inMemory (.strPart 0 2 1 7) 0xFFF =
     some (0, some 0xFF22334455667788, some 0x99AABBCCDDEEFF00) := by decide
 

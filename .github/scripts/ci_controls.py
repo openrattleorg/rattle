@@ -1424,6 +1424,11 @@ CONTROLS = [
     # A command asks for more crates than a run may name.
     ("scripts/landing_proofs.py", "    if len(asked) <= LONGEST or len(needed) == 1:\n", "    if True:\n",
      "test_landing_proofs.Verdict", "test_crates_too_long_for_one_run_are_split_between_runs"),
+    # A night names its concurrency group after all of its crates, and GitHub starts no such run.
+    ("workflows/prove-main.yml", "      group: night-${{ github.sha }}\n", "",
+     "test_landing_proofs.Night", "test_github_starts_a_full_night"),
+    ("workflows/prove-crates.yml", "inputs.group || format(", "format(",
+     "test_landing_proofs.Night", "test_github_starts_a_full_night"),
     # A run that proved another commit counts.
     ("scripts/landing_proofs.py", "        if commit in heads:\n", "        if True:\n",
      "test_landing_proofs.Runs", ("test_a_run_of_another_commit_does_not_count",
@@ -1489,16 +1494,41 @@ CONTROLS = [
      "test_fork_changes_parts", "test_a_line_the_reader_would_skip_is_refused"),
     # A scheduled run that a person stopped is taken for a red one, so an issue opens for nothing.
     (N, 'if said == "cancelled" and S.ended_by_limit(text, jobs_of(run["id"])):', 'if said == "cancelled":',
-     "test_nightly", "test_a_cancelled_run_opens_nothing_and_closes_nothing"),
+     "test_nightly", ("test_a_cancelled_run_opens_nothing_and_closes_nothing",
+                      "test_a_cancelled_run_counts_only_if_it_hit_its_time_limit",
+                      "test_a_cancelled_run_is_retried_if_github_cannot_list_its_jobs")),
     # A job that its time limit ended is taken for one that a person stopped, so nobody hears of it.
     (S, "and minutes(job)[0] >= limit\n", "and minutes(job)[0] > limit\n",
-     "test_nightly", "test_a_run_its_time_limit_ended_is_red"),
+     "test_nightly", ("test_a_run_its_time_limit_ended_is_red",
+                      "test_a_cancelled_run_counts_only_if_it_hit_its_time_limit")),
     # Runs without an answer count as green, so a stopped run closes the issue.
     (N, "return bool(red), red", "return True, red",
      "test_nightly", "test_a_cancelled_run_opens_nothing_and_closes_nothing"),
     # A red commit is not tried again, and its skipped run closes the issue as if it were green.
-    (N, '"status=success&per_page=1"', '"status=completed&per_page=1"',
-     "test_nightly", "test_a_new_commit_a_red_one_and_an_unknown_one_run"),
+    (N, 'return said != GREEN or run["head_sha"] != commit', 'return run["head_sha"] != commit',
+     "test_nightly", ("test_a_new_commit_a_red_one_and_an_unknown_one_run",
+                      "test_a_newer_failure_overrides_a_pass_of_the_same_commit",
+                      "test_a_timeout_or_a_failed_start_overrides_a_pass",
+                      "test_a_cancelled_run_counts_only_if_it_hit_its_time_limit",
+                      "test_a_skipped_run_gives_no_answer")),
+    # Looking only for a pass hides a newer failure of the same commit.
+    (N, "if said is not None:", "if said == GREEN:",
+     "test_nightly", ("test_a_newer_failure_overrides_a_pass_of_the_same_commit",
+                      "test_a_timeout_or_a_failed_start_overrides_a_pass",
+                      "test_a_cancelled_run_counts_only_if_it_hit_its_time_limit",
+                      "test_a_skipped_run_gives_no_answer")),
+    # One run cannot tell us what happened before a cancellation, or how long a job has been red.
+    (N, "status=completed&per_page={READ}", "status=completed&per_page=1",
+     "test_nightly", ("test_a_cancelled_run_counts_only_if_it_hit_its_time_limit",
+                      "test_a_cancelled_run_is_retried_if_github_cannot_list_its_jobs",
+                      "test_a_skipped_run_gives_no_answer",
+                      "test_red_days_have_one_issue_and_no_comment")),
+    # An unreadable job list is mistaken for a cancellation that tells us nothing.
+    (N, "S.jobs_reader(read_jobs, repo)", "S.jobs_reader(api, repo)",
+     "test_nightly", "test_a_cancelled_run_is_retried_if_github_cannot_list_its_jobs"),
+    # A run started by hand or on another branch decides whether the daily job runs.
+    (N, "event=schedule&branch=main&status=completed", "status=completed",
+     "test_nightly", "test_only_completed_scheduled_runs_of_main_are_read"),
     # A workflow that the clock starts is on nobody's list.
     ("workflows/nightly.yml", "slow-kernel, ", "", "test_nightly", "test_every_workflow_that_runs_by_the_clock_is_watched"),
     # The long daily job runs whatever the question's answer is.

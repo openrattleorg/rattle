@@ -106,6 +106,7 @@ RFC_URL = "https://github.com/openrattleorg/rattle/blob/main/rfcs/0554-package-i
 MAIN_URL = "https://openrattle.org/"
 INDEX_REPO_URL = "https://github.com/openrattleorg/crates-index"  # true wherever the site is hosted
 CARGO_RATTLE_URL = "https://github.com/openrattleorg/rattle/tree/main/stack/cargo-rattle"
+PUBLISH_URL = "https://github.com/openrattleorg/rattle/blob/main/stack/cargo-rattle/GUIDE.md#publish-a-package"
 # What the page says of a version that has `requires`. rattle/bazel/crates.bzl line 53 is `_LATER = ["requires"]` ("The
 # RFC has this, and no code reads it yet"), and `_check_keys` (lines 66 and 67) refuses a manifest that has a key of
 # it: "has `requires`, which cargo rattle does not support yet". When that changes, change this sentence.
@@ -661,8 +662,9 @@ def home_page(packages, decl):
     body = """<div class="lead">
   <h1>Rattle packages</h1>
   <p class="muted num" id="status" role="status">%s</p>
+  <p>Anyone can add a package: <a href="%s" rel="%s">how to publish one</a>.</p>
 </div>
-%s""" % (count, listing)
+%s""" % (count, PUBLISH_URL, REL, listing)
     return shell("Rattle crates", "The packages of Open Rattle, a language whose compiler checks proofs.", body, "")
 
 

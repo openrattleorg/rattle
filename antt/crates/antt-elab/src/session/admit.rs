@@ -1832,6 +1832,25 @@ impl Elaborating {
                 }
                 // (its blocks have no parameter)
                 _ if instances => entry.passes.at((0, 0), &passes),
+                // A direct use line in this file can outlive an anonymous block.
+                // Drop the entire line if any argument needs a departed binder.
+                _ if file(at) == self.file
+                    && passes.is_empty()
+                    && matches!(entry.passes.steps(), [antt_text::show::Step::Terms(_)])
+                    && around
+                        .iter()
+                        .skip(
+                            around
+                                .iter()
+                                .zip(&*here.blocks)
+                                .take_while(|(a, b)| a == b)
+                                .count(),
+                        )
+                        .all(|b| b.1 == 0 && b.0.module.0 < Block::NAMED) =>
+                {
+                    crate::elab::seen::Seen::new(&self.table, &self.globals, &self.recorder)
+                        .line_after_block(&entry.passes, here)
+                }
                 _ => Default::default(),
             };
             // (levels over parameters for which nothing is given are the tactic's to find)

@@ -161,6 +161,9 @@ def decodeFloat (x : Nat) : Option Instr :=
   else if x &&& 0xFFA08000 == 0x1F008000 then some (.fmsub double rd rn rm (register x 10))
   else if x &&& 0xFFA08000 == 0x1F200000 then some (.fnmadd double rd rn rm (register x 10))
   else if x &&& 0xFFA0FC1F == 0x1E202000 then some (.fcmp double rn rm)
+  else if x &&& 0xFFA0FC1F == 0x1E202010 then some (.fcmpe double rn rm)
+  else if x &&& 0xFFA00C00 == 0x1E200C00 then
+    some (.fcsel (x.testBit 22) (register x 0) (register x 5) (register x 16) (Fin.ofNat 16 (field x 15 12)))
   else none
 
 /-- Loads and stores of one register with their width in [31:30]. The 64-bit forms with an unsigned
@@ -175,6 +178,13 @@ def decodeSized (x : Nat) : Option Instr :=
   else if x &&& 0x3FFFFC00 == 0x089FFC00 then some (.stlr size rt rn)
   else if x &&& 0x3FE00C00 == 0x38400000 then some (.ldur size rt rn (f 20 12))
   else if x &&& 0x3FE00C00 == 0x38000000 then some (.stur size rt rn (f 20 12))
+  else if x &&& 0x3F800000 == 0x39800000 then
+    let wide := !x.testBit 22
+    match mkFin (f 31 30) 3 with
+    | some 0 => some (.ldrsb wide rt rn (f 21 10))
+    | some 1 => some (.ldrsh wide rt rn (f 21 10))
+    | some 2 => if wide then some (.ldrsw rt rn (f 21 10)) else none
+    | _ => none
   else match mkFin (f 31 30) 3 with
     | none => none
     | some part =>

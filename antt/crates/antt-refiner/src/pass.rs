@@ -151,7 +151,7 @@ impl El<'_, '_> {
                         let item = Thing::Item(line);
                         return Err(DependsOnUnadmitted::NotAdmitted { item }.at(at));
                     };
-                    let (levels, terms) = match so_far {
+                    let (levels, mut terms) = match so_far {
                         Some(s) => s,
                         None => {
                             let all = row.shared_with(&self.looks.around().blocks);
@@ -167,6 +167,18 @@ impl El<'_, '_> {
                     }
                     // (it may stand in a block further out than the one that was applied)
                     let takes = (row.level_names.len(), row.block_params() as usize);
+                    // The set keeps a direct line only when its missing slots are unused.
+                    // Preserve the indices of outer parameters, never fill a live slot.
+                    if terms.len() < takes.1 && matches!(self.tree[passes.steps], [Step::Terms(_)])
+                    {
+                        let (under, value) = self.m.terms.lams(body);
+                        if under == row.block_params() && levels.len() >= takes.0 {
+                            let missing = under - terms.len() as u32;
+                            if self.free_in(value).iter().all(|&ix| ix >= missing) {
+                                terms.resize(takes.1, Val::STAR);
+                            }
+                        }
+                    }
                     let (Some(levels), Some(terms)) = (levels.get(..takes.0), terms.get(..takes.1))
                     else {
                         return Ok(None);

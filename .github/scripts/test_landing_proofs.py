@@ -12,6 +12,7 @@ from unittest import mock
 
 import landing_proofs as L
 import prove_crates
+from test_ci_queue import fill, group_of, jobs
 
 HEAD, OLD, MAIN, OTHER, MERGED = "a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40
 LIBRARY = 'rattle_library(name = "x")\n'
@@ -519,13 +520,12 @@ class Verdict(unittest.TestCase):
     def test_crates_too_long_for_one_run_are_split_between_runs(self):
         crates = [f"compiler/backend/passes/number-{i}/executable" for i in range(25)]
         text = (L.ROOT / ".github/workflows/prove-crates.yml").read_text()
-        group = re.search(r"^concurrency:\n  group: (.*)$", text, re.M)[1]
         found = []
         for command in L.commands(crates, HEAD, MAIN, "o/r", False):
             asked = re.search(r'crates="(.*)"', command)[1]
-            name = group.replace("${{ inputs.commit }}", HEAD).replace("${{ inputs.crates }}", asked)
-            self.assertNotIn("${{", name)
-            self.assertLessEqual(len(name), 400)  # GitHub's limit
+            name = group_of(text, {"inputs": {"commit": HEAD, "crates": asked}})[0]
+            self.assertEqual(name, f"prove-crates-{HEAD}-{asked}")
+            self.assertLess(len(name), 400)  # GitHub's limit
             found += [it for machine in prove_crates.machines(asked) for it in machine]
         self.assertEqual(sorted(found), sorted(crates))
 
@@ -595,6 +595,18 @@ class Night(unittest.TestCase):
         groups = prove_crates.machines(L.machines([f"compiler/c{i}" for i in range(L.NIGHTLY * L.IN_A_GROUP)], L.NIGHTLY))
         self.assertEqual({len(it) for it in groups}, {L.IN_A_GROUP})
         self.assertEqual(L.machines([], L.NIGHTLY), "")
+
+    def test_github_starts_a_full_night(self):
+        # Every night was red before its first machine (#1973): the crates of a full night named the concurrency group.
+        crates = L.machines([f"compiler/backend/passes/number-{i}/executable" for i in range(L.NIGHTLY * L.IN_A_GROUP)], L.NIGHTLY)
+        night, called = ((L.ROOT / f".github/workflows/{it}.yml").read_text() for it in ("prove-main", "prove-crates"))
+        given = re.findall(r"^      (\w+): (.*)$", jobs(night)["prove"].partition("    with:\n")[2], re.M)
+        context = {"github": {"sha": HEAD}, "needs": {"due": {"outputs": {"crates": crates}}}}
+        inputs = {name: fill(value, context) for name, value in given}
+        self.assertEqual((inputs["commit"], inputs["crates"]), (HEAD, crates))
+        name = group_of(called, {"inputs": inputs})[0]
+        self.assertLess(len(name), 400)  # GitHub's limit
+        self.assertIn(HEAD, name)
 
 
 if __name__ == "__main__":

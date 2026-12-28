@@ -123,6 +123,105 @@ private def ctaTwoPow24 : Float32 := Float32.ofBits 0x4b800000 -- 16777216.0
   | some (ts', _, _, _, none) => getCtaU32 ts'.regs .tmp0 == some 0
   | _ => false
 
+-- 9. Scopes of atomics. Four CTAs of two threads count on one global cell. The count is 8 in the
+-- order that the model runs, and whether it is a race depends on the scopes alone.
+private def countedRaceFree (code : List CtaInstr) (ctas : UInt32) : Option (AtomMem × Bool) :=
+  match runCtas code ctas 2 [] [] [0] with
+  | .ok res => some (res.atomMem, checkPhaseRaceFree res.trace)
+  | .error _ => none
+
+#guard countedRaceFree (atomicAddCode .gpu) 4 == some ([8], true)
+#guard countedRaceFree (atomicAddCode .sys) 4 == some ([8], true)
+#guard countedRaceFree (atomicAddCode .cta) 4 == some ([8], false)
+-- `cta` scope is enough while there is one CTA.
+#guard countedRaceFree (atomicAddCode .cta) 1 == some ([2], true)
+-- One side that fits is not enough: CTA 0 adds with `cta` scope, CTA 1 with `gpu` scope.
+#guard match runCtas mixedScopeAddCode 2 2 [] [] [0] with
+  | .ok res =>
+      res.atomMem == [4] &&
+      match findPhaseDataRace res.trace with
+      | some (e1, e2) =>
+          e1.kind == .atomicReadWrite .cta && e1.cta == 0 &&
+          e2.kind == .atomicReadWrite .gpu && e2.cta == 1
+      | none => false
+  | .error _ => false
+
+-- A barrier separates the threads of its own CTA, not two CTAs: thread 0 of each CTA stores to
+-- global cell 0 in phase 0, and thread 1 loads it in phase 1.
+private def storeBarrierLoadCode : List CtaInstr :=
+  [ .ldSharedF32 .acc .sAddr          -- 0
+  , .movU32 .count 1                  -- 1
+  , .setpGeU32 .p .tid .count         -- 2
+  , .braIf .p 7                       -- 3
+  , .stGlobalF32 .gAddr .acc          -- 4
+  , .barSync 0                        -- 5
+  , .ret                              -- 6
+  , .barSync 0                        -- 7
+  , .ldGlobalF32 .tmp1 .gAddr         -- 8
+  , .ret ]                            -- 9
+#guard match runCtas storeBarrierLoadCode 1 2 [0.0] [1.0] [] with
+  | .ok res => checkPhaseRaceFree res.trace && res.trace.any (·.phase == 1)
+  | .error _ => false
+#guard match runCtas storeBarrierLoadCode 2 2 [0.0] [1.0] [] with
+  | .ok res => !checkPhaseRaceFree res.trace
+  | .error _ => false
+
+-- Every CTA has its own `.shared` memory: the reductions of two CTAs only meet at the global cell
+-- where each stores its sum.
+#guard match runCtas (reduceSumCtaCode 4) 2 4 [1.0, 2.0, 3.0, 4.0] [0.0, 0.0, 0.0, 0.0] [] with
+  | .ok res =>
+      checkPhaseRaceFree (res.trace.filter (·.space == .shared)) &&
+      res.trace.any (·.space == .shared) &&
+      !checkPhaseRaceFree res.trace
+  | .error _ => false
+
+-- The two CTAs above also write in the same phase. Here their only conflict is across phases, on a
+-- written trace: CTA 0 writes in phase 0, CTA 1 reads in phase 1.
+#guard checkPhaseRaceFree
+  [ { threadIdx := 0, space := .global, address := 0, kind := .write, phase := 0 }
+  , { threadIdx := 0, space := .global, address := 0, kind := .read, phase := 1, cta := 1 } ] == false
+
+-- A CTA that reads its `.shared` cell before it writes it gets `sharedInit`, not what the CTA
+-- before it left there: CTA 0 leaves 5 behind, and CTA 1 still reads 0.
+private def sharedLeftBehindCode : List CtaInstr :=
+  [ .movU32 .sAddr 0
+  , .movU32 .gAddr 0
+  , .ldGlobalF32 .tmp1 .gAddr
+  , .ldSharedF32 .acc .sAddr
+  , .stSharedF32 .sAddr .tmp1
+  , .stGlobalF32 .gAddr .acc
+  , .ret ]
+#guard match runCtas sharedLeftBehindCode 2 1 [5.0] [0.0] [] with
+  | .ok res => res.globalMem == [0.0]
+  | .error _ => false
+
+-- Two devices, on written traces since a launch runs on one device: `gpu` scope ends at the
+-- device, also for CTAs of the same number, and only `sys` reaches the other one.
+private def atomicOn (device : Nat) (scope : AtomScope) : CtaAccessEvent :=
+  { threadIdx := 0, space := .global, address := 0, kind := .atomicReadWrite scope, phase := 0, device }
+#guard ctaConflicts (atomicOn 0 .sys) (atomicOn 1 .sys) == false
+#guard ctaConflicts (atomicOn 0 .gpu) (atomicOn 1 .gpu) == true
+#guard ctaConflicts (atomicOn 0 .cta) (atomicOn 1 .cta) == true
+#guard ctaConflicts (atomicOn 0 .sys) (atomicOn 1 .gpu) == true
+
+-- An atomic against a plain access stays a race whatever the scope says.
+#guard ctaConflicts (atomicOn 0 .sys) { atomicOn 1 .sys with kind := .write } == true
+#guard ctaConflicts (atomicOn 0 .sys) { atomicOn 1 .sys with kind := .read } == true
+
+-- Launches that the model refuses.
+#guard match runCtas (atomicAddCode .gpu) 0 2 [] [] [0] with
+  | .error .noCta => true
+  | _ => false
+#guard match runCtas (atomicAddCode .gpu) 2 0 [] [] [0] with
+  | .error (.inCta 0 (.trap 0)) => true
+  | _ => false
+#guard match runCtas [.atomAddU32 .cta .shared .old .gAddr .tid, .ret] 2 2 [] [] [0] with
+  | .error .sharedAtomic => true
+  | _ => false
+#guard match runCtas divergentBarrierCode 2 4 [] [] [] with
+  | .error (.inCta 0 (.divergentBarrier 0)) => true
+  | _ => false
+
 -- Count the lanes that take the true branch. The last lanes exit before
 -- voting, and the vote overwrites its own input predicate.
 private def voteCount (mode : VoteMode) (threads live yes : UInt32) : Option UInt32 :=

@@ -43,9 +43,11 @@ class GitHub:
             if self.runs is None:
                 return None
             passed = "status=success" in path  # else every one that ended
-            return {"workflow_runs": [r for r in self.runs if not passed or r["conclusion"] == "success"]}
+            runs = [r for r in self.runs if not passed or r["conclusion"] == "success"]
+            limit = re.search(r"[?&]per_page=(\d+)", path)
+            return {"workflow_runs": runs[:int(limit[1])] if limit else runs}
         if path.endswith("/jobs?per_page=100"):
-            return {"jobs": self.jobs}
+            return None if self.jobs is None else {"jobs": self.jobs}
         if "/issues?" in path:
             return [i for i in self.issues if i["open"]]
         fields = dict(a.split("=", 1) for a in args if "=" in a)
@@ -107,13 +109,45 @@ class Watch(unittest.TestCase):
 
 
 class Needed(unittest.TestCase):
-    def needed(self, *runs):
+    def needed(self, *runs, jobs=()):
         hub = GitHub()
+        hub.jobs = jobs
         hub.runs = None if runs == (None,) else list(runs)
         return N.needed("o/r", NAME, "a" * 40, hub)
 
     def test_a_commit_that_passed_is_not_run_again(self):
         self.assertFalse(self.needed(run(1, "success")))
+
+    def test_a_newer_failure_overrides_a_pass_of_the_same_commit(self):
+        self.assertTrue(self.needed(run(2, "failure"), run(1, "success")))
+        self.assertFalse(self.needed(run(2, "success"), run(1, "failure")))
+
+    def test_a_timeout_or_a_failed_start_overrides_a_pass(self):
+        for conclusion in ("timed_out", "startup_failure"):
+            self.assertTrue(self.needed(run(2, conclusion), run(1, "success")), conclusion)
+
+    def test_a_cancelled_run_counts_only_if_it_hit_its_time_limit(self):
+        runs = run(2, "cancelled"), run(1, "success")
+        self.assertFalse(self.needed(*runs, jobs=[job("cargo test (Windows x86-64)", 10)]))
+        self.assertTrue(self.needed(*runs, jobs=[job("cargo test (Windows x86-64)", 240)]))
+
+    def test_a_cancelled_run_is_retried_if_github_cannot_list_its_jobs(self):
+        runs = run(2, "cancelled"), run(1, "success")
+        self.assertTrue(self.needed(*runs, jobs=None))
+        self.assertFalse(self.needed(*runs, jobs=[]))
+
+    def test_a_skipped_run_gives_no_answer(self):
+        self.assertTrue(self.needed(run(1, "skipped")))
+        self.assertTrue(self.needed(run(3, "skipped"), run(2, "failure"), run(1, "success")))
+        self.assertFalse(self.needed(run(2, "skipped"), run(1, "success")))
+
+    def test_only_completed_scheduled_runs_of_main_are_read(self):
+        api = mock.Mock(wraps=GitHub())
+        self.assertTrue(N.needed("o/r", NAME, "a" * 40, api))
+        query = api.call_args.args[0].split("?", 1)[1].split("&")
+        self.assertIn("event=schedule", query)
+        self.assertIn("branch=main", query)
+        self.assertIn("status=completed", query)
 
     def test_a_new_commit_a_red_one_and_an_unknown_one_run(self):
         self.assertTrue(self.needed(run(1, "success", sha="b" * 40)))

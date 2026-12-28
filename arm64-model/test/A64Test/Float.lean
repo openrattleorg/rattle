@@ -37,6 +37,10 @@ def floats : List (BitVec 32 × Instr) := [
   (0x1E264041, .frinta false 1 2), -- frinta s1, s2
   (0x1E622020, .fcmp true 1 2), -- fcmp d1, d2
   (0x1E2023E0, .fcmp false 31 0), -- fcmp s31, s0
+  (0x1E622030, .fcmpe true 1 2), -- fcmpe d1, d2
+  (0x1E222030, .fcmpe false 1 2), -- fcmpe s1, s2
+  (0x1E630C41, .fcsel true 1 2 3 0), -- fcsel d1, d2, d3, eq
+  (0x1E230C41, .fcsel false 1 2 3 0), -- fcsel s1, s2, s3, eq
   (0x1E22C041, .fcvt true 1 2), -- fcvt d1, s2
   (0x1E624041, .fcvt false 1 2), -- fcvt s1, d2
   (0x9E670041, .fmovTo true 1 2), -- fmov d1, x2
@@ -130,6 +134,19 @@ theorem fcmpLess : flagsOf 0xBFF0000000000000 0x3FF0000000000000 = some 8 := by 
 theorem fcmpZeros : flagsOf 0 0x8000000000000000 = some 6 := by decide +kernel
 theorem fcmpGreater : flagsOf 0x7FF0000000000000 0 = some 2 := by decide +kernel
 theorem fcmpUnordered : flagsOf 0x7FF8000000000000 0 = some 3 := by decide +kernel
+
+/-- N, Z, C and V after an FCMPE, as one digit. -/
+def fcmpeFlags (a b : Nat) : Option Nat :=
+  let s := { (initSt 0) with vregs := fun r : Fin 32 => BitVec.ofNat 128 (bif r == 1 then a else b) }
+  (step (withCode 0 (encode (.fcmpe true 1 2)) s)).map fun s =>
+      8 * s.flags.n.toNat + 4 * s.flags.z.toNat + 2 * s.flags.c.toNat + s.flags.v.toNat
+
+theorem fcmpeUnordered : fcmpeFlags 0x7FF8000000000000 0 = some 3 := by decide +kernel
+
+theorem fcselAlways : v0 (.fcsel true 0 1 2 14) 0x4000000000000000 0x3FF0000000000000 =
+    some 0x4000000000000000 := by decide +kernel
+theorem fcselOtherwise : v0 (.fcsel true 0 1 2 0) 0x4000000000000000 0x3FF0000000000000 =
+    some 0x3FF0000000000000 := by decide +kernel
 
 theorem fcvtWidens : v0 (.fcvt true 0 1) 0x00000001 0 0 32 = some 0x36A0000000000000 := by decide +kernel
 theorem fcvtNarrowsNan : v0 (.fcvt false 0 1) 0xFFF0000020000000 = some 0xFFC00001 := by decide +kernel

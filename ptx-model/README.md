@@ -13,7 +13,7 @@ executable model and a set of checked examples, not a complete PTX ISA model.
 - 1D grid/block launch structures, overflow-free launch validation and ceiling division matching RFC #74 (`PTXModel/Grid.lean`);
 - traced sequential grid execution (`runGridTraced`) and data-race / bounds checking (`PTXModel/RaceCheck.lean`);
 - an executable co-simulation driver (`ptx-cosim` in `PTXModel/Main.lean`) and Python CUDA Driver API harness (`cosim/run_cosim.py`);
-- a CTA-level model (`PTXModel/Barrier.lean`, checked tests in `PTXModel/BarrierTests.lean`) with `.shared` and `.global` address spaces (`MemSpace`), explicit `AtomMem` (`List UInt32`) atomic counter cells, phase-locked `bar.sync` execution (`runCtaPhased`), barrier-divergence detection (early `ret` vs `bar.sync`, mismatched barrier IDs), phase-scoped data-race detection (`checkPhaseRaceFree`, with pure proofs `ctaConflicts_symm` and `ctaConflicts_irrefl`), scoped `atom.add.u32` (`cta` | `gpu` | `sys`), and generic power-of-two tree reduction (`reduceSumCtaCode`).
+- a CTA-level model (`PTXModel/Barrier.lean`, checked tests in `PTXModel/BarrierTests.lean`) with `.shared` and `.global` address spaces (`MemSpace`), explicit `AtomMem` (`List UInt32`) atomic counter cells, phase-locked `bar.sync` execution (`runCtaPhased`), barrier-divergence detection (early `ret` vs `bar.sync`, mismatched barrier IDs), phase-scoped data-race detection (`checkPhaseRaceFree`, with pure proofs `ctaConflicts_symm` and `ctaConflicts_irrefl`), scoped `atom.add.u32` (`cta` | `gpu` | `sys`) and launches of several CTAs (`runCtas`) that check whether the scopes fit, and generic power-of-two tree reduction (`reduceSumCtaCode`).
 
 The vector-add example stores three contiguous vectors in one memory allocation.
 The tests check the result, out-of-bounds threads, sentinel cells beyond `count`,
@@ -66,6 +66,22 @@ elan run leanprover/lean4:v4.33.1 lake exe ptx-cosim --reduce 4 3f800000,4000000
 `globs` to `#[.one `PTXModel]` so `lake build PTXModel` stays library-clean.
 No `lakefile.lean` changes are needed to add `Barrier.lean` and
 `BarrierTests.lean` because both are imported by `PTXModel.lean`.
+
+## Scopes of atomics
+
+An atomic names the threads that it is atomic for: `cta` the threads of its own CTA, `gpu` those of its device, `sys` all.
+Two atomics on one cell are free of a race only if **both** scopes include the other thread. That is the rule for
+"morally strong" operations of the
+[PTX memory consistency model](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#memory-consistency-model).
+
+| Four CTAs add to one global counter | Verdict of `checkPhaseRaceFree` |
+|---|---|
+| all with `gpu` or `sys` scope | free of a race |
+| all with `cta` scope | a race between two CTAs |
+| CTA 0 with `cta`, the others with `gpu` | a race: one side does not include the other |
+
+Inside one CTA every scope fits (`ctaConflicts_same_cta`). `bar.sync` orders the threads of one CTA only, so between two
+CTAs the phases do not count, and `.shared` memory is never common to two CTAs.
 
 ## Hardware co-simulation (#22, #297)
 
@@ -223,7 +239,9 @@ is not a general semantic twin.
 full axiomatic PTX weak memory-consistency model (Lustig et al.):
 
 - In each round, threads run in `tid` order up to the next collective or return. The model does not enumerate all concurrent interleavings, weak reorderings, or fence/acquire-release visibility edges.
-- `ctaConflicts` treats any two atomic accesses to the same `(phase, space, address)` as race-free; full PTX memory consistency additionally requires compatible scopes (`cta` / `gpu` / `sys`) for inter-CTA or host-visible synchronization.
+- Two atomic accesses to one cell are free of a race when the scope of each includes the thread of the other (`atomicsFit`). `cluster` scope, proxies, fences and acquire/release order are not modeled. So two CTAs that are ordered only by a fence or by acquire/release are reported as a race, and a race through different proxies is not found.
+- `runCtas` runs the CTAs of one device one after another. The check takes no order between them for granted, but it only sees the accesses of that one run: another order could take another branch. Two devices can be compared in a written trace, not launched.
+- `runCtas` refuses a kernel with an atomic on `.shared` memory, because `atomMem` is one memory for the whole launch.
 - `atomMem` (`List UInt32`) is stored separately from `globalMem`/`sharedMem` (`List Float32`) so integer atomic counters and exact binary32 cells do not alias silently; non-atomic vs atomic conflicts are still caught when `space` and `address` match in the same phase.
 - Warp ballots, independent thread scheduling and inter-CTA barriers are not modeled.
 - NaN payload bits are intentionally omitted from the cross-hardware bit-exact matrix.

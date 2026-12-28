@@ -27,7 +27,7 @@ theorem addsHighIsNone : decode 0xB1400420 = none := by decide -- adds x0, x1, #
 theorem ornLsrIsNone : decode 0xAA620C20 = none := by decide -- orn x0, x1, x2, lsr #3
 theorem mul32IsNone : decode 0x1B027C20 = none := by decide -- mul w0, w1, w2
 theorem ubfx32IsNone : decode 0x53001C20 = none := by decide -- uxtb w0, w1
-theorem ldrswIsNone : decode 0xB9800020 = none := by decide -- ldrsw x0, [x1]
+theorem ldrswWIsNone : decode 0xB9C00020 = none := by decide -- ldrsw w0, [x1] (reserved)
 theorem ldrPostIsNone : decode 0xF8408420 = none := by decide -- ldr x0, [x1], #8
 theorem ldrOffsetIsNone : decode 0xF8626820 = none := by decide -- ldr x0, [x1, x2]
 theorem ldrDoubleIsNone : decode 0xFD400020 = none := by decide -- ldr d0, [x1]
@@ -38,8 +38,7 @@ theorem svcIsNone : decode 0xD4000001 = none := by decide -- svc #0
 theorem faddHalfIsNone : decode 0x1EE32841 = none := by decide -- fadd h1, h2, h3
 theorem faddLanesIsNone : decode 0x4E63D441 = none := by decide -- fadd v1.2d, v2.2d, v3.2d
 theorem fnmsubIsNone : decode 0x1F639041 = none := by decide -- fnmsub d1, d2, d3, d4
-theorem fcselIsNone : decode 0x1E630C41 = none := by decide -- fcsel d1, d2, d3, eq
-theorem fcmpeIsNone : decode 0x1E622030 = none := by decide -- fcmpe d1, d2
+-- fcsel and fcmpe are now in scope.
 theorem fcmpZeroIsNone : decode 0x1E602028 = none := by decide -- fcmp d1, #0.0
 theorem fcvtHalfIsNone : decode 0x1E63C041 = none := by decide -- fcvt h1, d2
 theorem frintxIsNone : decode 0x1E674041 = none := by decide -- frintx d1, d2

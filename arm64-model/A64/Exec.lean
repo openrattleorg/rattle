@@ -326,6 +326,19 @@ def exec (s : State) (i : Instr) : State :=
   | .ldrPart size rt rn imm =>
     let size := size.castSucc
     writeReg (nextPc s) rt (load s size (dataAddress s rn (BitVec.ofNat 64 (imm <<< size.val))))
+  | .ldrsb wide rt rn imm =>
+    let loaded := load s 0 (dataAddress s rn (BitVec.ofNat 64 imm))
+    let value := if wide then (loaded.setWidth 8).signExtend 64
+      else ((loaded.setWidth 8).signExtend 32).setWidth 64
+    writeReg (nextPc s) rt value
+  | .ldrsh wide rt rn imm =>
+    let loaded := load s 1 (dataAddress s rn (BitVec.ofNat 64 (imm <<< 1)))
+    let value := if wide then (loaded.setWidth 16).signExtend 64
+      else ((loaded.setWidth 16).signExtend 32).setWidth 64
+    writeReg (nextPc s) rt value
+  | .ldrsw rt rn imm =>
+    let loaded := load s 2 (dataAddress s rn (BitVec.ofNat 64 (imm <<< 2)))
+    writeReg (nextPc s) rt ((loaded.setWidth 32).signExtend 64)
   | .strPart size rt rn imm =>
     let size := size.castSucc
     store (nextPc s) size (dataAddress s rn (BitVec.ofNat 64 (imm <<< size.val))) (readReg s rt)
@@ -380,6 +393,12 @@ def exec (s : State) (i : Instr) : State :=
   | .fcmp double rn rm =>
     let read := readFloat s (widthOf double)
     { nextPc s with flags := compareFlags (format double) (read rn) (read rm) }
+  | .fcmpe double rn rm =>
+    let read := readFloat s (widthOf double)
+    { nextPc s with flags := compareFlags (format double) (read rn) (read rm) }
+  | .fcsel double rd rn rm cond =>
+    writeFloat (nextPc s) rd (if condHolds s.flags cond
+      then readFloat s (widthOf double) rn else readFloat s (widthOf double) rm)
   | .fcvt double rd rn => float1 s (!double) rd rn (·.convert (format double))
   | .fmovTo double rd rn => writeFloat (nextPc s) rd ((readReg s rn).toNat % (1 <<< widthOf double))
   | .fmovFrom double rd rn => writeReg (nextPc s) rd (BitVec.ofNat 64 (readFloat s (widthOf double) rn))

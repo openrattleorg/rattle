@@ -19,6 +19,8 @@ has no dependencies beyond Lean core. Tracking issue:
 - `CSEL`/`CSINC` (so `CSET`)
 - `LDR`/`STR` of 8, 16, 32 and 64 bits, unsigned offset scaled by the width,
   and `LDUR`/`STUR` of the same widths; the narrow loads fill with zeros
+- `LDRSB`, `LDRSH` and `LDRSW`, unsigned offset scaled by the width, signed
+  loads that extend the sign (to 32 or 64 bits)
 - `LDAR`/`STLR`, and `SWPAL`, `CASAL`, `LDADDAL`, `LDCLRAL`, `LDEORAL`,
   `LDSETAL` and signed and unsigned `LDMAXAL`/`LDMINAL`, of every width, as one
   thread sees them
@@ -43,8 +45,9 @@ has no dependencies beyond Lean core. Tracking issue:
 
 - In double and single precision: `FADD`, `FSUB`, `FMUL`, `FDIV`, `FMADD`,
   `FMSUB`, `FNMADD`, `FMAX`/`FMIN`, `FMAXNM`/`FMINNM`, `FABS`, `FNEG`, `FSQRT`,
-  `FRINTN`/`FRINTP`/`FRINTM`/`FRINTZ`/`FRINTA`, `FCMP` of two registers,
-  `FCVT` between the two, `FMOV` to and from a general register, and
+  `FRINTN`/`FRINTP`/`FRINTM`/`FRINTZ`/`FRINTA`, `FCMP` and `FCMPE` of two
+  registers, `FCSEL` of three registers and a condition, `FCVT` between the
+  two, `FMOV` to and from a general register, and
   `FCVTZS`/`FCVTZU`/`SCVTF`/`UCVTF` with W and X registers
 - `CNT Vd.8B`, `ADDV Bd, Vn.8B` and `UMOV Wd, Vn.B[0]`, which together count
   the bits of a register
@@ -80,11 +83,11 @@ yield zero and writes are discarded. An SP that is not 16-byte aligned is
 not checked; hardware faults on a load or store through one.
 
 Out of scope: other 32-bit variants, shifted-register forms beyond LSL,
-other loads and stores (`LDNP`/`STNP`, sign-extending loads, register
+other loads and stores (`LDNP`/`STNP`, register
 offsets, pre- and post-index `LDR`/`STR`), exclusive loads and stores and
 `CLREX` (the state has no monitor), other orderings of the atomic forms, the
 rest of the system instructions, floating point in half precision and on
-vectors, `FCSEL`, `FCMPE` and the other floating-point and
+vectors, the other floating-point and
 SIMD forms not listed above, and faults, including
 the SP alignment fault and that of an atomic form at an unaligned address.
 

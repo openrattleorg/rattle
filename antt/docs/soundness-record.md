@@ -644,7 +644,7 @@ Outputs of two states of the sources, mixed by a build, are left to the build.
 | E211 | Dec 11 | `first_of` goes on after a refused inner call inside a type in a shut body | N | Dec 11: gone with the old elaborator |
 | E212 | Dec 11 | the type that a plug-in's call states is never compared, so a record with a private field is built outside its module | S | Dec 11: gone with the old elaborator |
 | E213 | Dec 11 | a short constructor leaves its parameter unsaid in a binder group's type, which is read again | N | open (listed) |
-| E214 | Dec 11 | a member of a block's `ruleset` loses the arguments of its `use` line after the block | S | open (listed) |
+| E214 | Dec 11 | a member of a block's `ruleset` loses the arguments of its `use` line after the block | S | open (listed): narrowed on Dec 26: a line written straight in the set keeps its arguments if none uses a parameter of the block that ended and no level parameter was lost; one that mixes them still loses them all |
 | E215 | Dec 11 | a path that the host refuses passes in operator form behind its module's name | N | Dec 12 |
 | E216 | Dec 11 | a `use` line that is refused does not hide the instance that it covers | N | open (listed) |
 | E217 | Dec 11 | a blank whose spine repeats a projection is solved, unforced | S | Dec 11: gone with the old elaborator |
