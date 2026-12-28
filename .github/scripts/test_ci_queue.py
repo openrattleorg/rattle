@@ -146,6 +146,8 @@ class Expression:
                 if self.peek() == ("op", ","):
                     self.take()
             self.take(")")
+            if token == "startsWith":
+                return shown(args[0]).lower().startswith(shown(args[1]).lower())
             if token != "format":
                 raise ValueError(f"unknown function {token}")
             return re.sub(r"\{(\d+)\}", lambda m: shown(args[1 + int(m[1])]), args[0])
@@ -286,6 +288,17 @@ class Sweep(unittest.TestCase):
         got = planned(runs, open_prs=[a_pr(3, ref="upstream-sync"), a_pr(4, ref="land-7", repo="fork/r")])
         self.assertEqual(sorted(got), [1, 2, 6])
 
+    def test_a_run_for_a_commit_the_merge_queue_dropped_is_cancelled(self):
+        branch = "gh-readonly-queue/main/pr-7-" + "c" * 40
+        runs = [a_run(1, "merge_group", branch, "kept", minutes=300), a_run(2, "workflow_dispatch", branch, "kept", minutes=300),
+                a_run(3, "merge_group", branch, "gone", minutes=1), a_run(4, "workflow_dispatch", branch, "gone", minutes=1)]
+        cancelled = Q.plan(runs, [], [], REPO, NOW, lambda r: False, queued={"kept", None})
+        self.assertEqual([i for i, _, _ in cancelled], [3, 4])
+        self.assertEqual(planned(runs), {})  # not known what the queue holds
+        # Someone started this one by hand and waits for it.
+        other = dict(a_run(5, "workflow_dispatch", branch, "gone", minutes=1), path=".github/workflows/check-branch.yml@main")
+        self.assertEqual(Q.plan([other], [], [], REPO, NOW, lambda r: False, queued={"kept"}), [])
+
     def test_a_run_started_by_hand_on_a_branch_is_never_cancelled(self):
         # They take longer than the grace period: the check of a branch hours, the compiler's build most of a day.
         gates = {Path(gate).name for gate in Q.BRANCH_GATES}
@@ -312,9 +325,10 @@ class Sweep(unittest.TestCase):
         runs = [a_run(1, sha="gone"), a_run(2, sha="gone", status="completed")]
         self.assertEqual(planned(runs, own=1), {})
 
-    def fake(self, runs, still=(), open_prs=(), closed_prs=(), caches=()):
+    def fake(self, runs, still=(), open_prs=(), closed_prs=(), caches=(), jobless=()):
         """An API with `runs` active; after the cancels only `still` are."""
         calls, state = [], {"runs": runs}
+        self.reads = []
         quiet = mock.patch.object(Q, "log", lambda msg: None)   # not into the job's summary
         quiet.start()
         self.addCleanup(quiet.stop)
@@ -333,6 +347,9 @@ class Sweep(unittest.TestCase):
                 return {}
             if path.endswith("/jobs?per_page=100"):
                 return {"jobs": []}
+            if path.endswith("/jobs?per_page=1"):   # does the run have a job at all?
+                self.reads.append(int(path.split("/")[-2]))
+                return {"total_count": 0 if self.reads[-1] in jobless else 1}
             return list(closed_prs)
 
         def sleep(seconds):
@@ -378,6 +395,68 @@ class Sweep(unittest.TestCase):
         calls, fake = self.fake([scan, main], open_prs=[a_pr(7)])
         Q.sweep(REPO, False, **fake)
         self.assertEqual(calls, [["1", "force-cancel"], ["2", "force-cancel"]])
+
+    def test_default_setup_turned_on_again_fails_the_sweep_and_old_runs_are_said(self):
+        new = dict(a_run(1, "dynamic", "main", minutes=5), path="dynamic/github-code-scanning/codeql")
+        old = dict(a_run(3, "dynamic", "main", minutes=60 * 25), path="dynamic/github-code-scanning/codeql")
+        for dry_run in (True, False):
+            self.assertEqual(Q.sweep(REPO, dry_run, **self.fake([new])[1]), 1)
+        said = []
+        fake = self.fake([old])[1]
+        with mock.patch.object(Q, "log", said.append):
+            self.assertEqual(Q.sweep(REPO, False, **fake), 0)
+        self.assertIn("1 run(s) of 20 December 2026 wait for GitHub", "\n".join(said))
+
+    def test_a_run_of_any_workflow_left_queued_for_a_day_fails_the_sweep(self):
+        lost = dict(a_run(5, "schedule", "main", minutes=-60 * 24), status="queued")
+        waiting = dict(a_run(6, "schedule", "main", minutes=-60 * 80), status="queued")
+        said = []
+        fake = self.fake([lost, waiting])[1]
+        with mock.patch.object(Q, "log", said.append):
+            self.assertEqual(Q.sweep(REPO, True, **{**fake, "now": NOW + dt.timedelta(days=4)}), 1)
+        text = "\n".join(said)
+        self.assertIn("1 run(s) queued for over 24 hours", text)
+        self.assertIn("check suites", text)
+        self.assertIn("5187676", text)
+        self.assertNotIn("Community", text)
+
+    def test_a_run_queued_for_an_hour_with_no_jobs_fails_the_sweep(self):
+        # Made on 21 December, after the known batch, and read 70 minutes later.
+        now = Q.LOST_KNOWN_BEFORE + dt.timedelta(minutes=70)
+        made = {"minutes": (NOW - Q.LOST_KNOWN_BEFORE).total_seconds() / 60}
+        runs = [a_run(n, "schedule", "main", **made) for n in range(1, Q.MAX_ORPHAN_READS + 4)]
+        for dry_run in (True, False):
+            self.assertEqual(Q.sweep(REPO, dry_run, **{**self.fake(runs, jobless=[2])[1], "now": now}), 1)
+            self.assertEqual(len(self.reads), Q.MAX_ORPHAN_READS)
+        said = []
+        fake = self.fake(runs, jobless=[2])[1]
+        with mock.patch.object(Q, "log", said.append):
+            Q.sweep(REPO, True, **{**fake, "now": now})
+        self.assertIn("1 run(s) queued for over 60 minutes with no jobs, such as 2:", "\n".join(said))
+        # The same runs with a job each only wait for a machine; a younger one without a job may still get it.
+        self.assertEqual(Q.sweep(REPO, True, **{**self.fake(runs)[1], "now": now}), 0)
+        soon = Q.LOST_KNOWN_BEFORE + dt.timedelta(minutes=50)
+        self.assertEqual(Q.sweep(REPO, True, **{**self.fake(runs, jobless=[2])[1], "now": soon}), 0)
+
+    def test_the_report_lists_each_lost_run_with_its_check_suite(self):
+        lost = [dict(a_run(n, "schedule", "main", minutes=-60 * 24 + n), check_suite_id=900 + n) for n in range(1, 61)]
+        rows = Q.lost_report(lost)
+        self.assertEqual(rows[0], ("60", "960", lost[-1]["created_at"], ".github/workflows/antt.yml", "main"))
+        self.assertEqual(len(rows), 60)
+        said = []
+        fake = self.fake(lost)[1]
+        with mock.patch.object(Q, "log", said.append):
+            Q.sweep(REPO, True, **{**fake, "now": NOW + dt.timedelta(days=4)})
+        text = "\n".join(said)
+        self.assertIn("| 60 | 960 |", text)
+        self.assertEqual(text.count("| 9"), Q.MAX_REPORT_ROWS)
+        self.assertIn("60 in all", text)
+
+    def test_the_known_batch_fails_the_sweep_after_its_end_date(self):
+        old = dict(a_run(3, "dynamic", "main"), path="dynamic/github-code-scanning/codeql")
+        fake = self.fake([old])[1]
+        for when, failed in ((Q.LOST_KNOWN_UNTIL - dt.timedelta(minutes=1), 0), (Q.LOST_KNOWN_UNTIL, 1)):
+            self.assertEqual(Q.sweep(REPO, True, **{**fake, "now": when}), failed)
 
     def test_caches_of_closed_pull_requests_are_deleted(self):
         caches = [{"id": 1, "ref": "refs/pull/7/merge"}, {"id": 2, "ref": "refs/pull/8/merge"},
@@ -428,7 +507,7 @@ class GcYaml(unittest.TestCase):
         # A collector rule this file lacks is policy no one reviewed.
         source = Path(Q.__file__).read_text(encoding="utf-8")
         kinds = set(re.findall(r'what == "(\w+)"', source))
-        self.assertEqual(kinds, {"scan", "pull", "branch", "main"})
+        self.assertEqual(kinds, {"scan", "pull", "branch", "main", "queue"})
         self.assertIn("stale_caches", source)
         self.assertIn("closed-pr-caches", self.TEXT)
 
@@ -498,19 +577,91 @@ class PassedBase(unittest.TestCase):
         self.assertEqual(self.base([main_run(1, event="workflow_dispatch")]), "sha1")
 
 
+class PassedMerges(unittest.TestCase):
+    def runs(self, **events):
+        return lambda sha: [{"head_sha": sha, "event": e, "conclusion": "success",
+                             "display_title": "T [tested as %s]" % ("a" * 40)} for e in events.get(sha, ())]
+
+    def test_only_the_run_that_let_a_merge_in_counts(self):
+        log = "m1 m0 p1\nm2 m1 p2\nm3 m2 p3\nc4 m3\n"
+        runs = self.runs(p1=["pull_request"], p2=["workflow_dispatch", "push"], m3=["merge_group"], c4=["push"])
+        self.assertEqual(Q.passed_merges(log, runs, lambda commit, head: ("m0", head)), [("m0", "p1"), ("m2", "m3")])
+
+    def test_a_pull_request_counts_as_it_was_merged_for_its_test(self):
+        name = re.search(r"(?m)^run-name: .\$\{\{ github.event_name == 'pull_request' && format\('(.*)', "
+                         r"github.event.pull_request.title, github.sha\) \|\| '' \}\}.$",
+                         (WORKFLOWS / "antt.yml").read_text(encoding="utf-8"))[1]
+        test = "ab" * 20
+
+        def tested(title, as_what):
+            run = {"head_sha": "p1", "event": "pull_request", "conclusion": "success", "display_title": title}
+            return Q.passed_merges("m1 m0 p1", lambda sha: [run] if sha == "p1" else [], as_what)
+
+        self.assertEqual(tested(name.format("A title", test), lambda *of: of), [(test, "p1")])
+        # Where it is not known what was tested, the run counts for nothing: not for its head either.
+        self.assertEqual(tested("A title", None), [])
+        self.assertEqual(tested(name.format("A title", test), lambda *of: None), [])
+
+    def test_the_tested_merge_counts_only_when_it_is_the_one_that_git_makes(self):
+        def asked(*parents, tree="t1", made="t1"):
+            said = {"parents": [{"sha": p} for p in parents], "commit": {"tree": {"sha": tree}}}
+            with mock.patch.object(Q, "merged_tree", lambda base, head: made):
+                return Q.tested_as("o/r", "c1", "p1", lambda path, check: said if path == "repos/o/r/commits/c1" else None)
+
+        self.assertEqual(asked("b1", "p1"), ("b1", "t1"))
+        for unsure in (asked("b1", "p2"), asked("p1"), asked("b1", "p1", tree="t2"), asked("b1", "p1", made=None),
+                       Q.tested_as("o/r", "c1", "p1", lambda path, check: None)):
+            self.assertIsNone(unsure)
+
+    def test_a_run_that_was_not_green_or_of_another_commit_proves_nothing(self):
+        for run in ({"head_sha": "p1", "conclusion": "failure"}, {"head_sha": "p0", "conclusion": "success"}):
+            self.assertEqual(Q.passed_merges("m1 m0 p1", lambda sha: [{"event": "pull_request", **run}], None), [])
+
+
 def step_script(workflow, step_id):
     """The `run:` text of one step, as the runner would get it."""
     text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-    block = re.search(rf"^      - id: {step_id}\n(?:        .*\n)*?        run: \|\n((?:(?:          .*)?\n)+)", text, re.M)[1]
+    block = re.search(rf"^      - (?:name: .*\n        )?id: {step_id}\n(?:        .*\n)*?        run: \|\n((?:(?:          .*)?\n)+)", text, re.M)[1]
     return "".join(line[10:] if line.strip() else "\n" for line in block.splitlines(keepends=True))
 
 
 STUB = "import os, sys\nb = os.environ.get('STUB_BASE')\n" \
+       "if b and sys.argv[1:] == ['passed-merges', 'antt.yml', b]: sys.exit(print(os.environ.get('STUB_MERGES', '')))\n" \
        "if sys.argv[1:] != ['passed-base', 'antt.yml'] or not b: sys.exit(1)\nprint(b)\n"
 
 
 STACK_TEST_SH = 'CRATES=(\n  "a:rattle_a:"\n  "b:rattle_b:rattle_a"\n  "c:rattle_c:"\n)\n'
 STACK_CONTROLS = 'CONTROLS = [("a", "a/x.rs"), ("b", "b/x.rs"), ("b", "a/x.rs"), ("c", "c/x.rs")] + [("c", "c/y.rs")] * 900\n'
+
+
+class MergedTree(unittest.TestCase):
+    def test_only_a_base_that_the_checkout_holds_gives_a_tree(self):
+        # The base of a tested merge has to be a commit of main. One from elsewhere says nothing about main.
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=tmp, check=True,
+                                      capture_output=True, text=True, env=dict(
+                                          os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)).stdout.strip()
+
+            def commit(name):
+                Path(tmp, name).write_text(name)
+                git("add", "-A")
+                git("commit", "-qm", name)
+                return git("rev-parse", "HEAD")
+            git("init", "-q", "-b", "main")
+            base = commit("a")
+            git("switch", "-q", "-c", "topic")
+            head = commit("b")
+            git("switch", "-q", "-c", "elsewhere", "main")
+            other = commit("c")
+            git("switch", "-q", "main")
+            before = os.getcwd()
+            os.chdir(tmp)
+            try:
+                made = Q.merged_tree(base, head), Q.merged_tree(other, head)
+            finally:
+                os.chdir(before)
+            self.assertEqual(made, (git("rev-parse", f"{head}^{{tree}}"), None))
 
 
 class WhatAPushToMainStarts(unittest.TestCase):
@@ -525,7 +676,8 @@ class WhatAPushToMainStarts(unittest.TestCase):
         self.first = self.commit({"antt/a.rs": "1", "stack/s.rs": "1", "docs/d.md": "1",
                                   ".github/scripts/ci_queue.py": STUB, ".gitignore": "run.sh\nout\n",
                                   ".github/scripts/stack_scope.py": (HERE / "stack_scope.py").read_text(),
-                                  "stack/test.sh": STACK_TEST_SH, "stack/controls.py": STACK_CONTROLS})
+                                  "stack/test.sh": STACK_TEST_SH, "stack/controls.py": STACK_CONTROLS,
+                                  ".github/rattle-compiler.json": '{"targets": [{"name": "browser-wasm32", "state": "required"}]}'})
 
     def git(self, *args):
         env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
@@ -541,19 +693,20 @@ class WhatAPushToMainStarts(unittest.TestCase):
         self.git("commit", "-qm", "c")
         return self.git("rev-parse", "HEAD")
 
-    def outputs(self, event="push", ref="main", passed=None, base="", head=""):
+    def outputs(self, event="push", ref="main", passed=None, base="", head="", whole="", merges=()):
         out = self.dir / "out"
         out.write_text("")
         env = {k: v for k, v in os.environ.items() if k != "STUB_BASE"}
-        env.update(EVENT=event, REF=ref, BASE=base, HEAD=head, GITHUB_OUTPUT=str(out))
+        env.update(EVENT=event, REF=ref, BASE=base, HEAD=head, WHOLE=whole, GITHUB_OUTPUT=str(out))
         if passed:
             env["STUB_BASE"] = passed
+        env["STUB_MERGES"] = "\n".join(f"{base}:{tested}" for base, tested in merges)
         subprocess.run(["bash", "-e", "run.sh"], cwd=self.dir, env=env, check=True, capture_output=True)
         self.all = dict(line.split("=", 1) for line in out.read_text().splitlines())
         return {k: v for k, v in self.all.items() if k in ("antt", "stack")}
 
     def scope(self):
-        return self.all["stack_crates"], self.all["stack_controls"], self.all["stack_parts"]
+        return self.all["stack_planted"], self.all["stack_controls"], self.all["stack_parts"]
 
     def test_a_pull_request_runs_only_the_controls_its_crates_can_break(self):
         self.git("checkout", "-q", "-b", "topic")
@@ -572,6 +725,17 @@ class WhatAPushToMainStarts(unittest.TestCase):
         self.assertEqual(self.scope(), ("a", "true", "[1]"))
         runner = self.commit({"stack/controls.py": STACK_CONTROLS + "PER_RUN = 1\n"})
         self.outputs("pull_request", "7/merge", base=control, head=runner)
+        self.assertEqual(self.scope(), ("", "true", "[1,2,3,4]"))
+
+    def test_the_merge_queue_runs_what_its_pull_request_ran(self):
+        base = self.commit({"stack/c/x.rs": "2"})   # what is ahead in the queue
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit({"stack/a/x.rs": "2"})
+        for event in ("merge_group", "workflow_dispatch"):
+            self.outputs(event, f"gh-readonly-queue/main/pr-7-{base}")
+            self.assertEqual(self.scope(), ("a b", "true", "[1]"), event)
+        # A name that ends with no commit hides nothing.
+        self.outputs("workflow_dispatch", "gh-readonly-queue/x")
         self.assertEqual(self.scope(), ("", "true", "[1,2,3,4]"))
 
     def test_a_pull_request_opens_a_browser_only_for_the_crates_it_reaches(self):
@@ -608,12 +772,100 @@ class WhatAPushToMainStarts(unittest.TestCase):
         self.move("antt/a.rs", "docs/a.rs")
         self.assertEqual(self.outputs(passed=base), {"antt": "true", "stack": "false"})
 
-    def test_main_runs_every_control(self):
-        self.commit({"stack/c/y.rs": "2"})
+    def test_a_push_to_main_runs_only_its_scope(self):
+        # Every control on every push took three machine-hours a merge, to test again what the pull request had tested.
+        self.commit({"stack/a/x.rs": "2"})
         self.assertEqual(self.outputs(passed=self.first), {"antt": "false", "stack": "true"})
-        self.assertEqual(self.scope(), ("", "true", "[1,2,3,4]"))
+        self.assertEqual(self.scope(), ("a b", "true", "[1]"))
+        # What main changed since its last green run counts, not the newest push alone.
+        self.commit({"stack/c/y.rs": "2"})
+        self.outputs(passed=self.first)
+        self.assertEqual(self.scope(), ("a b c", "true", "[1,2,3,4]"))
+        self.outputs("workflow_dispatch", passed=self.first)
+        self.assertEqual(self.scope(), ("a b c", "true", "[1,2,3,4]"))
         self.outputs()  # no commit passed: everything()
         self.assertEqual(self.scope(), ("", "true", "[1,2,3,4]"))
+
+    def merged(self, files, start="main"):
+        """Merge a branch that changes these files; (where its run started, the branch's head)."""
+        self.git("checkout", "-q", "-B", "topic", start)
+        head = self.commit(files)
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "m", "topic")
+        return self.git("merge-base", "HEAD^1", head), head
+
+    def test_main_plants_no_bug_again_that_a_merged_pull_request_caught(self):
+        one = self.merged({"stack/a/x.rs": "2"})
+        self.outputs(passed=self.first, merges=[one])
+        self.assertEqual(self.scope(), ("", "false", "[1]"))
+        # The tests themselves still run on main; only the planted bugs are left out.
+        self.assertEqual((self.all["stack"], self.all["stack_crates"]), ("true", "a b"))
+        two = self.merged({"stack/c/y.rs": "2"}, start=self.first)
+        self.outputs(passed=self.first, merges=[one, two])
+        self.assertEqual(self.scope(), ("", "false", "[1]"))
+        # A merge whose run was not green is planted here.
+        self.outputs(passed=self.first, merges=[two])
+        self.assertEqual(self.scope(), ("a b", "true", "[1]"))
+        # A change of a shared file ran everything in its pull request, once is enough.
+        shared = self.merged({"stack/test.sh": STACK_TEST_SH + "\n"})
+        self.outputs(passed=self.first, merges=[shared])
+        self.assertEqual(self.scope(), ("", "false", "[1]"))
+        # The run of a day leaves nothing out.
+        self.outputs("workflow_dispatch", passed=self.first, whole="true", merges=[one, two, shared])
+        self.assertEqual(self.scope(), ("", "true", "[1,2,3,4]"))
+
+    def test_what_changed_beside_the_tested_commit_is_planted_again(self):
+        one = self.merged({"stack/b/x.rs": "2"})
+        after = self.git("rev-parse", "HEAD")
+        two = self.merged({"stack/a/x.rs": "2"}, start=self.first)
+        # b builds on a: neither run saw b's change on top of a's.
+        self.outputs(passed=self.first, merges=[one, two])
+        self.assertEqual(self.scope(), ("b", "true", "[1]"))
+        # The run of a, merged into a main that held b's change, saw both.
+        tree = self.git("merge-tree", "--write-tree", "--no-messages", after, two[1])
+        self.outputs(passed=self.first, merges=[one, (after, tree)])
+        self.assertEqual(self.scope(), ("", "false", "[1]"))
+        # A control that main gained since, and a runner that main changed since.
+        control = STACK_CONTROLS.replace('("a", "a/x.rs")', '("a", "a/y.rs")')
+        self.commit({"stack/controls.py": control})
+        self.outputs(passed=self.first, merges=[one, two])
+        self.assertEqual(self.scope(), ("a b", "true", "[1]"))
+        self.commit({"stack/controls.py": control + "PER_RUN = 1\n"})
+        self.outputs(passed=self.first, merges=[one, two])
+        self.assertEqual(self.scope(), ("", "true", "[1,2,3,4]"))
+
+    def test_what_the_merge_changes_and_the_run_did_not_is_planted(self):
+        # The branch brings a change that main has too, so its run plants nothing of it. Main takes its own back,
+        # and then the merge brings the change in.
+        start = self.commit({"stack/a/x.rs": "1"})
+        held = self.commit({"stack/a/x.rs": "2"})
+        self.commit({"stack/a/x.rs": "1"})
+        _, head = self.merged({"stack/a/x.rs": "2", "docs/d.md": "2"}, start=start)
+        tree = self.git("merge-tree", "--write-tree", "--no-messages", held, head)
+        self.outputs(passed=start, merges=[(held, tree)])
+        self.assertEqual(self.scope(), ("a b", "true", "[1]"))
+
+    def test_another_compiler_or_harness_plants_everything_again(self):
+        one = self.merged({"stack/a/x.rs": "2"})
+        for judge in (".github/rattle-compiler.json", "rattle/bazel/harness/plain.rt"):
+            before = self.git("rev-parse", "HEAD")
+            self.commit({judge: "{\"targets\": []}"})
+            self.assertEqual(self.outputs(passed=self.first, merges=[one])["stack"], "true")
+            self.assertEqual(self.scope(), ("", "true", "[1,2,3,4]"), judge)
+            self.git("reset", "-q", "--hard", before)
+
+    def test_a_merge_that_git_does_not_know_proves_nothing(self):
+        self.merged({"stack/a/x.rs": "2"})
+        self.outputs(passed=self.first, merges=[("1" * 40, "2" * 40)])
+        self.assertEqual(self.scope(), ("a b", "true", "[1]"))
+
+    def test_a_run_asked_to_be_whole_runs_everything(self):
+        self.commit({"docs/d.md": "2"})
+        for event, ref in (("workflow_dispatch", "main"), ("workflow_dispatch", "topic")):
+            self.assertEqual(self.outputs(event, ref, passed=self.first, whole="true"), {"antt": "true", "stack": "true"})
+            self.assertEqual(self.scope(), ("", "true", "[1,2,3,4]"))
+        # GitHub writes `false` for the input that was not set.
+        self.assertEqual(self.outputs("workflow_dispatch", passed=self.first, whole="false"), {"antt": "false", "stack": "false"})
 
     def test_a_push_of_only_pages_and_docs_starts_no_heavy_job(self):
         self.commit({"docs/d.md": "2", "site/index.html": "2", "rfcs/r.md": "2", "README.md": "2"})
@@ -715,7 +967,9 @@ class Workflows(unittest.TestCase):
     def test_every_workflow_that_can_pile_up_has_a_group(self):
         for name, on in self.on.items():
             if set(on) & {"push", "pull_request", "schedule", "workflow_run"}:
-                self.assertIsNotNone(concurrency(self.texts[name]), f"{name} has no concurrency group")
+                text = self.texts[name]  # one for the whole workflow, or each job its own
+                self.assertTrue(concurrency(text) or all("    concurrency:\n" in body for body in jobs(text).values()),
+                                f"{name} has no concurrency group")
 
     def test_the_required_checks_always_report(self):
         # Never a path filter on the workflow of a required check: the check

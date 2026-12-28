@@ -1,0 +1,50 @@
+#![dialect(Rust)]
+
+//! `ui-live`: a server-driven page. The app runs on the server and drives
+//! the browser over a WebSocket. See issue #343.
+//!
+//! Owns: the sessions (one `ui_state` runtime each, kept on the server), the
+//! socket loop that turns an event from the browser into patches, and
+//! resyncing a browser that reconnects. The browser gets `live.js`, a tiny
+//! client that applies the frames with `ui-web`'s own `apply` and sends
+//! events back; it needs no wasm, and the app's code and data never leave
+//! the server.
+//! Never absorbs: diffing (`ui`), running the app (`ui_state::runtime`), the
+//! frame format of trees, patches and events (`ui_web`), and sockets (`ws`,
+//! `server`).
+//!
+//! The wire, all over one socket:
+//! - The browser opens with a text message `{"session": id}`, or `{}` for a
+//!   new session.
+//! - The server answers `{"session": id, "seq": n, "tree": tree}`: the whole
+//!   view, for a new session and for one that reconnects alike.
+//! - Each event is a binary message: `seq` as a little-endian `u32`, then an
+//!   event frame as `ui_web::event` reads it.
+//! - The server answers `{"seq": n, "stop": bool, "prevent": bool,
+//!   "patches": [...]}`. An event sent against an older `seq` than the
+//!   server's, or one that runs away, gets the whole tree again instead, so
+//!   the browser never applies a patch to a tree it does not have.
+//!
+//! The properties it keeps, tested in `tests.rt`: the view in the browser,
+//! after the tree and each frame, is the server's view; a dropped connection
+//! that comes back with its session gets the state it left and the whole
+//! view again; an unknown or expired session gets a new one, never another
+//! browser's; a second connection to a session takes it over, and the first
+//! one's events no longer reach it; a page of another site cannot open the
+//! socket; past `MAX_SESSIONS` a new session is refused.
+//!
+//! Like `ui`, these files are Rattle's Rust dialect, so Rattle builds
+//! them; contracts come when a file is renamed to `.rt`.
+
+mod id;
+mod session;
+
+pub use session::{Live, KEEP, MAX_MESSAGE, MAX_SESSIONS};
+
+/// The browser client. Serve it next to `ui-web`'s `ui.js`, which it imports.
+pub const CLIENT: &str = include_str!("live.js");
+/// `ui-web`'s renderer, which `CLIENT` imports as `./ui.js`.
+pub const UI: &str = ui_web::UI;
+
+#[cfg(test)]
+mod tests;

@@ -60,8 +60,8 @@ crate against them with an account; if you do, please say in
 
 ## The properties it keeps
 
-Tested in `src/tests.rs` over loopback sockets against a scripted fake
-server, and in `src/tests/secure.rs` against a bucket that speaks real TLS and
+Tested in `src/tests.rt` over loopback sockets against a scripted fake
+server, and in `src/tests/secure.rt` against a bucket that speaks real TLS and
 checks each signature:
 
 - a store made with `new` sends nothing to a server whose certificate is for

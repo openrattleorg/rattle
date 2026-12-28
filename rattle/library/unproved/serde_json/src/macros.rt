@@ -1,0 +1,69 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `json!`, which writes a value as JSON does, with any expression for a part.
+
+#[macro_export]
+macro_rules! json {
+    (null) => { $crate::Value::Null };
+    ([]) => { $crate::Value::Array(::std::vec::Vec::new()) };
+    ([ $($all:tt)+ ]) => { $crate::json_parts!(@array [] $($all)+) };
+    ({}) => { $crate::Value::Object($crate::Map::new()) };
+    ({ $($all:tt)+ }) => {{
+        let mut members = $crate::Map::new();
+        $crate::json_parts!(@object members () $($all)+);
+        $crate::Value::Object(members)
+    }};
+    ($it:expr) => { $crate::to_value(&$it).unwrap() };
+}
+
+/// The parts of an array or an object, one after another. Null, an array and an object are no expressions that
+/// give a value, so they come first.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! json_parts {
+    (@array [$($done:expr,)*]) => { $crate::Value::Array(::std::vec![$($done),*]) };
+    (@array [$($done:expr,)*] null $($rest:tt)*) => {
+        $crate::json_parts!(@next [$($done,)* $crate::json!(null),] $($rest)*)
+    };
+    (@array [$($done:expr,)*] [$($it:tt)*] $($rest:tt)*) => {
+        $crate::json_parts!(@next [$($done,)* $crate::json!([$($it)*]),] $($rest)*)
+    };
+    (@array [$($done:expr,)*] {$($it:tt)*} $($rest:tt)*) => {
+        $crate::json_parts!(@next [$($done,)* $crate::json!({$($it)*}),] $($rest)*)
+    };
+    (@array [$($done:expr,)*] $it:expr, $($rest:tt)*) => {
+        $crate::json_parts!(@array [$($done,)* $crate::json!($it),] $($rest)*)
+    };
+    (@array [$($done:expr,)*] $it:expr) => {
+        $crate::json_parts!(@array [$($done,)* $crate::json!($it),])
+    };
+    (@next [$($done:expr,)*]) => { $crate::json_parts!(@array [$($done,)*]) };
+    (@next [$($done:expr,)*] , $($rest:tt)*) => { $crate::json_parts!(@array [$($done,)*] $($rest)*) };
+
+    (@object $members:ident ()) => {};
+    (@object $members:ident ($($key:tt)+) : null $($rest:tt)*) => {
+        $members.insert(($($key)+).into(), $crate::json!(null));
+        $crate::json_parts!(@member $members $($rest)*);
+    };
+    (@object $members:ident ($($key:tt)+) : [$($it:tt)*] $($rest:tt)*) => {
+        $members.insert(($($key)+).into(), $crate::json!([$($it)*]));
+        $crate::json_parts!(@member $members $($rest)*);
+    };
+    (@object $members:ident ($($key:tt)+) : {$($it:tt)*} $($rest:tt)*) => {
+        $members.insert(($($key)+).into(), $crate::json!({$($it)*}));
+        $crate::json_parts!(@member $members $($rest)*);
+    };
+    (@object $members:ident ($($key:tt)+) : $it:expr, $($rest:tt)*) => {
+        $members.insert(($($key)+).into(), $crate::json!($it));
+        $crate::json_parts!(@object $members () $($rest)*);
+    };
+    (@object $members:ident ($($key:tt)+) : $it:expr) => {
+        $members.insert(($($key)+).into(), $crate::json!($it));
+    };
+    (@object $members:ident ($($key:tt)*) $more:tt $($rest:tt)*) => {
+        $crate::json_parts!(@object $members ($($key)* $more) $($rest)*);
+    };
+    (@member $members:ident) => {};
+    (@member $members:ident , $($rest:tt)*) => { $crate::json_parts!(@object $members () $($rest)*); };
+}

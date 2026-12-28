@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measures hello world in Rattle and in Rust. See ../../docs/hello-world-timing.md.
+# Measures hello world in Rattle. See ../../docs/hello-world-timing.md.
 # Run it from the rattle/ folder:  examples/hello-world-timing/measure.sh SCENARIO [RUNS]
 # It appends one line per run to $OUT (default /tmp/hw/results.tsv):
 #   scenario  run  wall_s  user_s  sys_s  max_rss_kb  cgroup_peak_kb  load1
@@ -13,13 +13,6 @@ WORK=${WORK:-/tmp/hw}
 LOCK=${BAZEL_LOCK:-$WORK/bazel.lock}   # set BAZEL_LOCK to share one lock with other Bazel jobs
 LIBS=(core os access heap global alloc std)
 mkdir -p "$WORK" "$(dirname "$OUT")"
-
-# Rust without the user's sccache wrapper and mold linker: a plain toolchain with cc and GNU ld.
-export CARGO_HOME=$WORK/cargo-home
-export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
-mkdir -p "$CARGO_HOME"
-RUST_BIN=$(dirname "$(rustup which rustc)")
-export PATH=$RUST_BIN:$PATH
 
 # measure SCENARIO RUN COMMAND...   runs COMMAND in a fresh cgroup scope and records it.
 measure() {
@@ -75,28 +68,6 @@ case $1 in
         for i in $(seq "$runs"); do
             (cd "$RATTLE_ROOT" && flock -o "$LOCK" bash -c 'bazel --batch clean >/dev/null 2>&1
                 measure "$@"' _ rattle-hello-proved-cold "$i" bazel --batch build --jobs=6 //examples/hello-world-timing/rattle)
-        done ;;
-    rust-cold)             # cargo, debug, empty target folder
-        for i in $(seq "$runs"); do
-            rm -rf "$WORK/rust-target"
-            measure rust-cargo-debug-cold "$i" cargo build --manifest-path "$HERE/rust/Cargo.toml" --target-dir "$WORK/rust-target"
-        done ;;
-    rust-warm)             # cargo, debug, after an edit, incremental
-        cargo build --manifest-path "$HERE/rust/Cargo.toml" --target-dir "$WORK/rust-target" >/dev/null 2>&1
-        for i in $(seq "$runs"); do
-            echo "// edit $i" >> "$HERE/rust/src/main.rs"
-            measure rust-cargo-debug-warm "$i" cargo build --manifest-path "$HERE/rust/Cargo.toml" --target-dir "$WORK/rust-target"
-        done
-        sed -i '/^\/\/ edit [0-9]*$/d' "$HERE/rust/src/main.rs" ;;
-    rustc-cold)            # rustc alone, debug
-        for i in $(seq "$runs"); do
-            rm -rf "$WORK/rustc-out"; mkdir -p "$WORK/rustc-out"
-            measure rustc-debug "$i" rustc --edition 2024 -o "$WORK/rustc-out/hello" "$HERE/rust/src/main.rs"
-        done ;;
-    rust-release)
-        for i in $(seq "$runs"); do
-            rm -rf "$WORK/rustc-out"; mkdir -p "$WORK/rustc-out"
-            measure rustc-O "$i" rustc --edition 2024 -C opt-level=3 -o "$WORK/rustc-out/hello-O" "$HERE/rust/src/main.rs"
         done ;;
     *) echo "unknown scenario $1" >&2; exit 2 ;;
 esac

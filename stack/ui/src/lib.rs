@@ -8,8 +8,8 @@
 //! Renderers for the browser, desktop and mobile live elsewhere and only read
 //! patches.
 //!
-//! These files are in Rattle's Rust dialect (`.rs`), so the same source also
-//! builds with rustc. Contracts come when a file is renamed to `.rt`.
+//! These files are in Rattle's Rust dialect, which it builds as they
+//! are. Contracts come when a file is renamed to `.rt`.
 
 pub mod a11y;
 pub mod css_module;
@@ -19,6 +19,7 @@ pub mod format;
 pub mod head;
 pub mod html;
 pub mod i18n;
+pub mod island;
 pub mod lint;
 pub mod page_assets;
 pub mod markup;

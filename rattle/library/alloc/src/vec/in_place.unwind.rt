@@ -1,0 +1,25 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Replacing a vector by what a closure makes of it, where the closure may panic.
+
+use super::Vec;
+use crate::intrinsics;
+use core::alloc::Allocator;
+use core::mem::size_of;
+use core::unwinding::Unfinished;
+
+/// The place holds an empty vector while `work` has the elements, so a panic loses them and nothing is dropped twice.
+#[inline]
+pub(super) fn replace_with<T, A: Allocator, F: FnOnce(Vec<T, A>) -> Vec<T, A>>(place: &mut Vec<T, A>, work: F) {
+    // The empty vector has a copy of the allocator, as `Global` allows. One that holds something may not be copied, so
+    // there a panic ends the program.
+    let _unfinished = if size_of::<A>() != 0 { Some(Unfinished::new()) } else { None };
+    let place: *mut Vec<T, A> = place;
+    let empty: Vec<T> = Vec::new();
+    let elements = unsafe { intrinsics::load(place) };
+    unsafe { (*place).header = empty.header };
+    intrinsics::forget(empty);
+    let value = work(elements);
+    unsafe { intrinsics::store(place, value) };
+}

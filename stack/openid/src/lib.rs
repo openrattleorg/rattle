@@ -55,6 +55,7 @@ use waiting::{Pending, Waiting};
 
 mod account;
 mod apple;
+pub mod desktop;
 mod known;
 mod profile;
 mod waiting;
@@ -180,6 +181,8 @@ pub struct SignedIn {
 
 struct Keys {
     set: Arc<KeySet>,
+    /// When the provider last answered with these keys.
+    fetched: u64,
     /// When the provider was last asked for them.
     asked: u64,
 }
@@ -227,7 +230,7 @@ impl SignIn {
         let options = Options { timeout: TIMEOUT, max_body: discovery::MAX_DOCUMENT, tls: Some(roots), ..Options::default() };
         let document = discovery::read(&get(&url, &options)?, &names.in_document(&app)).map_err(Error::Discovery)?;
         let set = Arc::new(fetch_keys(&document, &options)?);
-        let keys = Mutex::new(Keys { set, asked: now });
+        let keys = Mutex::new(Keys { set, fetched: now, asked: now });
         let flow = Flow { app, document, options, agent: None, waiting: Waiting::new(MAX_WAITING) };
         Ok(SignIn { flow, names, keys, fetching: Mutex::new(()) })
     }
@@ -297,12 +300,12 @@ impl SignIn {
 
     fn check_from(&self, issuer: Issuer, token: &str, nonce: &Nonce, now: u64) -> Result<IdToken, Error> {
         let expected = Expected::new(issuer, &self.flow.app.client_id, nonce.as_str());
-        let (mut set, asked) = {
+        let (mut set, fetched) = {
             let keys = lock(&self.keys);
-            (Arc::clone(&keys.set), keys.asked)
+            (Arc::clone(&keys.set), keys.fetched)
         };
-        if now.abs_diff(asked) > KEY_AGE {
-            set = self.fresh_keys(&set, now)?.unwrap_or(set);
+        if now.abs_diff(fetched) > KEY_AGE {
+            set = self.fresh_keys(&set, now)?.ok_or(Error::IdToken(id_token::Failure::UnknownKey))?;
         }
         match id_token::verify(&set, token, now, &expected) {
             Err(id_token::Failure::UnknownKey) => {
@@ -328,7 +331,9 @@ impl SignIn {
             keys.asked = now;
         }
         let set = Arc::new(fetch_keys(&self.flow.document, &self.flow.options)?);
-        lock(&self.keys).set = Arc::clone(&set);
+        let mut keys = lock(&self.keys);
+        keys.set = Arc::clone(&set);
+        keys.fetched = now;
         Ok(Some(set))
     }
 }
@@ -422,10 +427,7 @@ impl Flow {
         };
         let secret = secret.as_deref();
         let body = body(secret.filter(|_| self.document.client_auth == ClientAuth::Parameters)).map_err(Error::Request)?;
-        let mut request = client::request::Request::new("POST", url)
-            .and_then(|r| r.header("Content-Type", "application/x-www-form-urlencoded"))
-            .and_then(|r| r.header("Accept", "application/json"))
-            .map_err(Error::Http)?;
+        let mut request = form_request(url).map_err(Error::Http)?;
         if let (Some(secret), ClientAuth::Basic) = (secret, self.document.client_auth) {
             let basic = oauth::basic_authorization(&self.app.client_id, secret).map_err(Error::Request)?;
             request = request.header("Authorization", &basic).map_err(Error::Http)?;
@@ -477,7 +479,17 @@ fn state_of(query: &str) -> Option<String> {
 }
 
 fn fetch_keys(document: &Document, options: &Options) -> Result<KeySet, Error> {
-    KeySet::from_json(&get(&document.jwks_uri, options)?).map_err(Error::Keys)
+    key_set(&document.jwks_uri, options)
+}
+
+fn key_set(url: &str, options: &Options) -> Result<KeySet, Error> {
+    KeySet::from_json(&get(url, options)?).map_err(Error::Keys)
+}
+
+fn form_request(url: &str) -> Result<client::request::Request, client::Error> {
+    client::request::Request::new("POST", url)
+        .and_then(|request| request.header("Content-Type", "application/x-www-form-urlencoded"))
+        .and_then(|request| request.header("Accept", "application/json"))
 }
 
 /// The text at `url`. Anything but a 200 is an error, a redirect too.

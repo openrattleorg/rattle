@@ -24,8 +24,9 @@ export const CODECS = {
   "libdeflate": { builds: ["-gcc", "-clang"], first: 1, last: 12 },
   "isa-l": { builds: ["-gcc", "-clang"], first: 0, last: 3 },
   "zlib-ng": { builds: ["-gcc", "-clang", "-gcc-no-lto"], first: 1, last: 9 },
-  "zlib-rs": { builds: [""], first: 1, last: 9 },
-  "miniz_oxide": { builds: [""], first: 1, last: 10 },
+  // Timed once and kept for the saved results: nothing builds them here any more.
+  "zlib-rs": { builds: [], first: 1, last: 9 },
+  "miniz_oxide": { builds: [], first: 1, last: 10 },
   "zlib": { builds: ["-gcc", "-clang"], first: 1, last: 9 },
 };
 

@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from statistics import median, quantiles
+from statistics import quantiles
 
 HERE = Path(__file__).resolve().parent
 RATTLE = HERE.parents[1]
@@ -34,14 +34,14 @@ SECONDS_BUILDING = 1200
 SECONDS_RUNNING = 120
 
 # name: the source, the turns of one sample, the operations of one turn, the checksum of that many turns,
-# the features of the program, and the crates that it uses besides `std`. rustc gives the same checksums
-# (test_bench.py), except for `zlib`, whose checksum the test computes.
+# the features of the program, and the crates that it uses besides `std`. The checksum of `zlib`
+# is computed by test_bench.py too.
 WORKLOADS = {
-    "router": ("router.rs", 400_000, 1, 14597251327917467792, [], []),
-    "router_small": ("router.rs", 400_000, 1, 14597251327917467792, ["small"], []),
-    "scalar": ("scalar.rs", 10_000, 4096, 12575466579338276790, [], []),
-    "matmul": ("matmul.rs", 200, 48 ** 3, 16251658284488943515, [], []),
-    "zlib": ("zlib.rs", 20, 65536, 13926794914936839339, [], ["//examples/zlib/zip:zip"]),
+    "router": ("router.rt", 400_000, 1, 14597251327917467792, [], []),
+    "router_small": ("router.rt", 400_000, 1, 14597251327917467792, ["small"], []),
+    "scalar": ("scalar.rt", 10_000, 4096, 12575466579338276790, [], []),
+    "matmul": ("matmul.rt", 200, 48 ** 3, 16251658284488943515, [], []),
+    "zlib": ("zlib.rt", 20, 65536, 13926794914936839339, [], ["//examples/zlib/zip:zip"]),
 }
 
 

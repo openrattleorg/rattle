@@ -570,6 +570,15 @@ impl<'a> Frames<'a> {
         waits
     }
 
+    /// Whether a block around, the file included, declares `name` further down, nearer than any block that has it.
+    pub(super) fn declares_below(&self, name: &str) -> bool {
+        (self.outward())
+            .take_while(|(_, f)| !f.names.contains_key(name))
+            .any(|(_, f)| {
+                (f.below.get(name)).is_some_and(|all| all.iter().any(|it| it.1.declares()))
+            })
+    }
+
     /// From now on the block `at` takes these names further down.
     pub(super) fn cover(&mut self, at: usize, names: Below<'a>) {
         for (name, mut all) in names.into_sorted() {
@@ -845,7 +854,29 @@ impl Pendings {
 #[derive(Default)]
 pub(super) struct Hiddens {
     names: Vec<(String, Hidden)>,
+    /// for each of them
+    blocks: Vec<HiddenAt>,
     places: Places,
+    /// the names that a glob offers and the file names itself: they are the file's, so until it has named them nothing can be read by them
+    not_yet: TextMap<String, Offered>,
+}
+
+/// What globs offer under a name that the file gives to something of its own.
+#[derive(Default)]
+pub(super) struct Offered {
+    /// each fixity that a glob gives it, once. The order of the globs decides nothing, so of several none is the name's
+    pub(super) fixities: Vec<Fixity>,
+    /// the glob's items of that name, several only if they are constructors
+    pub(super) items: Vec<GlobalId>,
+}
+
+/// The blocks that a hidden name has to do with, by their places among the open ones.
+#[derive(Copy, Clone, Default)]
+pub(super) struct HiddenAt {
+    /// the block that declares its fixity, if it is declared in the text
+    pub(super) declared: Option<usize>,
+    /// the innermost block where it was hidden: of a `where` block's function, that block
+    pub(super) hidden: usize,
 }
 
 impl std::ops::Deref for Hiddens {
@@ -856,16 +887,80 @@ impl std::ops::Deref for Hiddens {
 }
 
 impl Hiddens {
-    pub(super) fn push(&mut self, name: String, why: Hidden) {
+    /// From now on `name` cannot be used. An operator is still read ([`Layer::Hidden`]).
+    pub(super) fn hide(&mut self, name: String, why: Hidden, at: HiddenAt, ops: &mut OpIndex) {
+        ops.bind(&name, Layer::Hidden);
+        self.push(name, why);
+        *self.blocks.last_mut().expect("just pushed") = at;
+    }
+
+    /// The names hidden since there were `n` can be used again.
+    pub(super) fn show_again(&mut self, n: usize, ops: &mut OpIndex) {
+        for (name, _) in &self.names[n..] {
+            ops.unbind(name, Layer::Hidden);
+        }
+        self.truncate(n);
+    }
+
+    fn push(&mut self, name: String, why: Hidden) {
         self.names.push((name, why));
+        self.blocks.push(HiddenAt::default());
         (self.places).grown(self.names.len(), |at| self.names[at].0.as_str());
     }
 
-    pub(super) fn truncate(&mut self, n: usize) {
+    fn truncate(&mut self, n: usize) {
+        self.blocks.truncate(n);
         while self.names.len() > n {
             let (name, _) = self.names.pop().expect("nonempty");
             (self.places).shrunk(&name, self.names.len(), |at| self.names[at].0.as_str());
         }
+    }
+
+    /// A glob offers `rows` under `name`, and the file names it itself, here or further down.
+    pub(super) fn not_yet(&mut self, name: &str, rows: &[Import], ops: &mut OpIndex) {
+        if !self.not_yet.contains_key(name) {
+            if is_operator_name(name) {
+                ops.bind(name, Layer::Hidden);
+            }
+            self.not_yet.insert(name.to_string(), Offered::default());
+        }
+        let offered = self.not_yet.get_mut(name).expect("just made");
+        for fixity in rows.iter().filter_map(|row| row.fixity) {
+            if !offered.fixities.contains(&fixity) {
+                offered.fixities.push(fixity);
+            }
+        }
+        offered.items.extend(rows.iter().map(|row| row.global));
+    }
+
+    /// What a glob offers as `name`, if the file names it itself.
+    pub(super) fn offered(&self, name: &str) -> Option<&Offered> {
+        self.not_yet.get(name)
+    }
+
+    /// Every name that the operator index counts for this list.
+    pub(super) fn counted(&self) -> impl Iterator<Item = &str> {
+        let not_yet = self.not_yet.sorted().map(|it| it.0.as_str());
+        let not_yet = not_yet.filter(|name| is_operator_name(name));
+        self.names.iter().map(|it| it.0.as_str()).chain(not_yet)
+    }
+
+    /// Whether `name` cannot be used in the blocks `frames`: not a constructor's, in its own type, that other types share.
+    pub(super) fn hides(&self, name: &str, frames: &Frames<'_>) -> bool {
+        let shared = |why| {
+            why == Hidden::Own(crate::matter::scope::OwnPart::Type)
+                && frames.constructors(name).is_some()
+        };
+        self.why(name).is_some_and(|why| !shared(why))
+    }
+
+    /// The blocks of the outermost entry of `name`, with [`Self::why`].
+    pub(super) fn blocks(&self, name: &str) -> Option<(Hidden, HiddenAt)> {
+        let at = match self.places.places(name) {
+            None => self.names.iter().position(|(hidden, _)| hidden == name)?,
+            Some(places) => *places.first()? as usize,
+        };
+        Some((self.names[at].1, self.blocks[at]))
     }
 
     /// Why `name` is hidden: the reasons of the entries of that spelling, outermost first.

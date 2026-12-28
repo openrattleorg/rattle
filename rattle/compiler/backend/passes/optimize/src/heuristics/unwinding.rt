@@ -1,0 +1,94 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Knows the tests that a build whose panics unwind makes after its calls. They almost never hold.
+
+use mir::{BinaryOp, FunctionRef, Local, Operand, Rvalue, Statement};
+
+/// The ids of `core::unwinding`'s word, and of the functions that read it. A wrong one only changes prices.
+const WORD: u64 = 0x3dbe_a89e_7d57_c4c8;
+const IS_UNWINDING: u64 = 0xb68f_11d8_c4ec_cb0c;
+const IS_SET: u64 = 0x6b6d_4cc7_9391_02fd;
+
+const NONE: Local = Local::MAX;
+
+/// What a statement is to such a test.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    Other,
+    /// It computes what is tested.
+    Step,
+    /// It branches, and takes its first arm if a panic unwinds.
+    Test,
+}
+
+/// Is shown the statements in written order. It holds the locals with the word's address, the word and the answer.
+#[derive(Clone, Copy)]
+pub struct Watch {
+    pointer: Local,
+    word: Local,
+    test: Local,
+}
+
+impl Watch {
+    pub const NOTHING: Watch = Watch {
+        pointer: NONE,
+        word: NONE,
+        test: NONE,
+    };
+
+    pub fn see(&mut self, statement: &Statement<'_>) -> Seen {
+        match statement {
+            Statement::Assign(target, rvalue) => self.assign(*target, rvalue),
+            Statement::Call(target, FunctionRef::Function(id, _), _)
+                if matches!(id.to_bits(), IS_UNWINDING | IS_SET) =>
+            {
+                self.test = *target;
+                Seen::Step
+            }
+            Statement::Cond(Operand::Copy(test), _, _) if *test == self.test && *test != NONE => {
+                Seen::Test
+            }
+            _ => Seen::Other,
+        }
+    }
+
+    fn assign(&mut self, target: Local, rvalue: &Rvalue<'_>) -> Seen {
+        match rvalue {
+            Rvalue::ThreadLocalPointer(id) if id.to_bits() == WORD => self.pointer = target,
+            Rvalue::Load(place) if self.is_pointer(place.pointer) => self.word = target,
+            Rvalue::Binary(BinaryOp::Ne, _, Operand::Copy(word), Operand::Constant(_, 0))
+                if *word == self.word && *word != NONE =>
+            {
+                self.test = target
+            }
+            Rvalue::Operand(from) | Rvalue::Cast(_, _, from) if self.is_pointer(*from) => {
+                self.pointer = target
+            }
+            Rvalue::Operand(Operand::Copy(from)) if *from == self.test && *from != NONE => {
+                self.test = target
+            }
+            _ => {
+                self.forget(target);
+                return Seen::Other;
+            }
+        }
+        Seen::Step
+    }
+
+    fn is_pointer(&self, operand: Operand) -> bool {
+        matches!(operand, Operand::Copy(local) if local == self.pointer && local != NONE)
+    }
+
+    fn forget(&mut self, target: Local) {
+        if self.pointer == target {
+            self.pointer = NONE;
+        }
+        if self.word == target {
+            self.word = NONE;
+        }
+        if self.test == target {
+            self.test = NONE;
+        }
+    }
+}

@@ -137,6 +137,27 @@ fn our_own_text_names_a_file() {
 }
 
 #[test]
+fn a_file_with_conditions_is_led_to_and_one_with_contracts_is_not() {
+    let root = "#![conditional] low::first!({ mod a; } mod a;);";
+    let below = "#![conditional] mod b;";
+    for (a, b, read) in [
+        (below, "#![conditional]", "src/a.rt src/a/b.rt src/lib.rt"),
+        (below, "", "src/a.rt src/lib.rt"),
+        ("mod b;", "#![conditional]", "src/lib.rt"),
+    ] {
+        let files = memory(&[("src/lib.rt", root), ("src/a.rt", a), ("src/a/b.rt", b)]);
+        let mut session = open(Mode::OneShot);
+        assert!(session.load(&files, "src/lib.rt", &Pool::new(1)).is_ok());
+        assert!(session.load_asked(&files, "src/lib.rt", &Pool::new(1)).is_ok());
+        let mut found = paths(&session);
+        found.sort();
+        assert_eq!(found.join(" "), read);
+        let has_all = found.len() == 3;
+        assert_eq!(checked(&mut session).is_ok(), has_all);
+    }
+}
+
+#[test]
 fn a_file_below_stays_in_the_crate() {
     let files = memory(&[
         (ROOT, "low::first!({ mod inner; });"),

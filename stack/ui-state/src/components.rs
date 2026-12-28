@@ -7,7 +7,7 @@
 //! reader id and `child` to use another component like a tag) and
 //! `State<T>` handles. Never absorbs: signals, diffing or the renderer; a
 //! caller wakes instances with `wake` from `Signals::take_woken` and diffs
-//! the assembled view with `ui::diff`. Tested in `tests/components.rs`.
+//! the assembled view with `ui::diff`. Tested in `tests/components.rt`.
 //!
 //! A component is any `Fn(&P, &mut Scope) -> Element`, usually a plain
 //! `fn`. Props are checked at compile time like any argument; children
@@ -332,8 +332,15 @@ impl Tree {
     }
 
     fn assemble_instance(&self, id: u64) -> Element {
+        let mut visiting = Vec::new();
+        self.assemble_instance_inner(id, &mut visiting)
+    }
+
+    fn assemble_instance_inner(&self, id: u64, visiting: &mut Vec<u64>) -> Element {
+        visiting.push(id);
         let instance = &self.instances[&id];
-        let mut view = self.assemble(&instance.output);
+        let mut view = self.assemble_inner(&instance.output, visiting);
+        visiting.pop();
         if let (Slot::Key(key), Element::Node(node)) = (&instance.slot, &view)
             && node.key_of().is_none()
         {
@@ -343,17 +350,18 @@ impl Tree {
     }
 
     /// Put each child's output where its placeholder stands.
-    fn assemble(&self, element: &Element) -> Element {
+    fn assemble_inner(&self, element: &Element, visiting: &mut Vec<u64>) -> Element {
         let Element::Node(node) = element else {
             return element.clone();
         };
         if node.tag() == PLACEHOLDER
             && let Some(id) = placeholder_id(node)
             && self.instances.contains_key(&id)
+            && !visiting.contains(&id)
         {
-            return self.assemble_instance(id);
+            return self.assemble_instance_inner(id, visiting);
         }
-        let children: Vec<Element> = node.children().iter().map(|child| self.assemble(child)).collect();
+        let children: Vec<Element> = node.children().iter().map(|child| self.assemble_inner(child, visiting)).collect();
         if children == node.children() {
             return element.clone();
         }

@@ -1,0 +1,51 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A `&mut` that a closure is called with is only reserved until the other arguments are read, as
+//! in a call of a function.
+
+#![dialect(Rust)]
+
+struct Table { rows: Vec<u64>, at: usize }
+
+impl Table {
+    fn part(&self, k: usize) -> u64 { self.rows[k] + self.at as u64 }
+
+    fn sum(&mut self) -> u64 {
+        let add = |table: &mut Table, more: u64, by: u64| { table.rows.push(more); more * by };
+        let mut all = 0;
+        for k in 0..3 { all += add(self, self.part(k), self.rows[k]); }
+        all
+    }
+
+    fn under<R>(&mut self, f: impl Fn(&mut Table, usize) -> R) -> R {
+        f(self, self.rows.len())
+    }
+
+    fn lent<R>(&mut self, f: &mut dyn FnMut(&mut Table, usize) -> R) -> R {
+        f(self, self.rows.len())
+    }
+
+    fn once<R>(&mut self, f: impl FnOnce(&mut Table, usize) -> R) -> R {
+        f(self, self.at)
+    }
+}
+
+fn main() {
+    let mut table = Table { rows: vec![2, 3, 5], at: 0 };
+    assert_eq!(table.sum(), 4 + 9 + 25);
+    table.at = 3;
+    assert_eq!(table.rows, [2, 3, 5, 2, 3, 5]);
+    assert_eq!(table.under(|it, len| { it.rows.push(7); len + it.rows.len() }), 6 + 7);
+    assert_eq!(table.once(|it, at| { it.at = 0; at }), 3);
+    let mut calls = 0;
+    assert_eq!(table.lent(&mut |it, len| { calls += 1; it.rows.pop(); len }), 7);
+    assert_eq!((calls, table.rows.len()), (1, 6));
+    let kept = String::from("kept");
+    let say = |out: &mut Vec<usize>, len: usize| out.push(len + kept.len());
+    let mut out = vec![1, 2];
+    say(&mut out, 0);
+    let lent = &mut out;
+    say(lent, lent.len());
+    assert_eq!(out, [1, 2, 4, 7]);
+}

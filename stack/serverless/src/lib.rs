@@ -10,7 +10,7 @@
 //! 404 and 405, the body limit, `HEAD` and a handler that panics (500) behave
 //! exactly as they do behind a socket.
 //!
-//! The properties it keeps, tested in `tests.rs`: a method, path, query,
+//! The properties it keeps, tested in `tests.rt`: a method, path, query,
 //! header or cookie that could end its line or smuggle a second field is
 //! refused as a bad event, and the app never sees it; the client's own
 //! `Content-Length`, `Transfer-Encoding` and `Connection` are dropped, the
@@ -32,8 +32,8 @@
 //! Cloudflare Workers run wasm, not a native binary, so they are not this
 //! crate's: `worker` runs a stack app there.
 //!
-//! Like `ui`, these files are Rattle's Rust dialect (`.rs`), so rustc builds
-//! them today; contracts come when a file is renamed to `.rt`.
+//! Like `ui`, these files are Rattle's Rust dialect, so Rattle builds
+//! them; contracts come when a file is renamed to `.rt`.
 
 pub mod azure;
 mod base64;

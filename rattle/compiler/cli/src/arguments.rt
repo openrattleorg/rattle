@@ -4,7 +4,7 @@
 //! The command line.
 
 use crate::{host, paths};
-use driver::Tests;
+use driver::{Platform, Tests};
 use limits::{CompilationConfig, EffortConfig};
 use runtime::RuntimeConfig;
 
@@ -54,9 +54,10 @@ steps:
 
 options:
   --unproved                allow an executable with no verdict; build, link and archive require this
-  -g, --debug-info          make build write line tables, which map each function's first
-                            instruction to the line of its `fn`, for addr2line, gdb and perf; the
-                            lines inside a function have none yet, and no segment loads them
+  -g, --debug-info          make build write tables for addr2line, gdb and perf, which map each
+                            function's first instruction to the line of its `fn`, and say which
+                            types it takes and gives; the lines inside a function and its variables
+                            have none yet, and no segment loads the tables
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
   --watch                   the same, but each time that one of its files changes
@@ -73,10 +74,17 @@ options:
   --lossy-casts CRATE       make `as` keep the low bits of a number that doesn't fit in that crate's
                             `.rt` files, as it does in `.rs` files and always in build; a step that
                             makes or checks a proof refuses it
+  --panic abort|unwind      what `cfg(panic = \"..\")` says a panic does (default: abort). With either
+                            one it still ends the process. Every step for one program needs the
+                            same one, and only a program with no verdict takes unwind
   --edition CRATE/YEAR      the edition of that crate's `.rs` files; an older one
                             changes captures, temporaries, the prelude, `into_iter`,
                             `panic!`, what macros match, and the paths of 2015
   --env CRATE/NAME=VALUE    what `env!(\"NAME\")` gives in that crate
+  --source-folder CRATE/FOLDER
+                            let that crate's `#[path]`, `include_str!` and `include_bytes!` lead
+                            to any file in this folder, which its root's path has to start with;
+                            otherwise they stay in the root's folder
   --interface FILE          the interface of a dependency
   --codegen-interface FILE  the codegen interface of a dependency
   --codegen-output FILE     where the interface step also writes the codegen interface
@@ -171,13 +179,15 @@ mir, bodies, expand, test-list, and object with --baseline or -O3), and of link:
   --target NAME     x86_64-linux (default), or x86_64-windows, for which a file NAME.windows.rt
                     takes the place of NAME.rt where both are there. A step that makes or checks
                     a proof refuses it, since nothing models Windows yet. build takes it only in a
-                    rattle that runs on Windows, with --unproved and --baseline, and says that no proof
-                    covers the program. `link` takes it only through the program `link_windows`
-                    (compiler/cli/link_windows), which writes a PE executable with no theorem. With
-                    an `--image` it is a DLL, whose functions the program calls in C's convention.
-                    The other programs refuse the target. For object -O3 it only makes
+                    rattle that runs on Windows, with --unproved and either --baseline or -O3, and says
+                    that no proof covers the program. `link` takes it only through the program
+                    `link_windows` (compiler/cli/link_windows), which writes a PE executable with no
+                    theorem. With an `--image` it is a DLL, whose functions the program calls in C's
+                    convention. The other programs refuse the target. For object -O3 it only makes
                     the optimizing generator keep nothing below the stack pointer, since Windows
-                    has no red zone; the bodies it reads are those of `bodies --target x86_64-windows`
+                    has no red zone; the bodies it reads are those of `bodies --target x86_64-windows`.
+                    For wasm32-unknown-unknown, a file NAME.wasm.rt takes the place of NAME.rt, and no
+                    step makes machine code: compiler/backend/wasm writes a module from what bodies wrote
 
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
@@ -233,7 +243,10 @@ pub struct Arguments<'a> {
     without_debug_assertions: Vec<&'a str>,
     /// The crates whose `as` keeps the low bits. No proof is made of them.
     lossy_casts: Vec<&'a str>,
+    /// `--panic unwind`, which holds for all of a program's crates.
+    pub unwinds: bool,
     editions: Vec<(&'a str, u16)>,
+    source_folders: Vec<(&'a str, &'a str)>,
     pub output: &'a str,
     pub inputs: Vec<&'a str>,
     /// Where in the words each of them was.
@@ -250,7 +263,7 @@ pub struct Arguments<'a> {
     pub logic_hashes: Option<&'a str>,
     pub is_incremental: bool,
     pub watches: bool,
-    /// `-g`: line tables for the functions of the crates that build compiles from source.
+    /// `-g`: tables for debuggers, of the functions of the crates that build compiles from source.
     pub has_debug_info: bool,
     pub is_untracked: bool,
     pub is_sliced: bool,
@@ -277,8 +290,7 @@ pub struct Arguments<'a> {
     table_space: u64,
     pub uses_avx512: bool,
     pub foreign_stack: u64,
-    /// Whether a `.windows.rt` file stands in for its `.rt` file.
-    pub is_windows: bool,
+    pub platform: Platform,
     search_depth: u32,
     effort: EffortConfig,
     pub tests: Tests,
@@ -304,7 +316,9 @@ impl<'a> Arguments<'a> {
             variables: Vec::new(),
             without_debug_assertions: Vec::new(),
             lossy_casts: Vec::new(),
+            unwinds: false,
             editions: Vec::new(),
+            source_folders: Vec::new(),
             output: "",
             inputs: Vec::new(),
             input_at: Vec::new(),
@@ -345,7 +359,7 @@ impl<'a> Arguments<'a> {
             table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
             uses_avx512: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
-            is_windows: false,
+            platform: Platform::Linux,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
             tests: Tests::Erased,
@@ -414,6 +428,11 @@ impl<'a> Arguments<'a> {
         {
             return Err(String::from(
                 "error: this step makes or checks a proof, so it takes no `--lossy-casts`",
+            ));
+        }
+        if arguments.unwinds && !allows_unwinding(arguments.step) {
+            return Err(String::from(
+                "error: only a program with no verdict unwinds, so this step takes no `--panic unwind`",
             ));
         }
         arguments.check_incremental()?;
@@ -500,6 +519,9 @@ impl<'a> Arguments<'a> {
         for &(krate, _) in &self.editions {
             self.check_listed(krate)?;
         }
+        for &(krate, _) in &self.source_folders {
+            self.check_listed(krate)?;
+        }
         Ok(())
     }
 
@@ -542,7 +564,7 @@ impl<'a> Arguments<'a> {
                 "error: only `build` takes `-g`, so a proved program has no line tables yet",
             ));
         }
-        if self.is_incremental || self.is_windows || self.image.is_some() {
+        if self.is_incremental || self.platform.is_windows() || self.image.is_some() {
             return Err(String::from(
                 "error: `-g` doesn't go with `--incremental`, `--watch`, `--image` or Windows yet",
             ));
@@ -613,12 +635,33 @@ impl<'a> Arguments<'a> {
         }
     }
 
-    /// A step that makes or checks a proof refuses Windows, so that no Windows source stands behind a verdict. A
-    /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
-    /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), with or without an
-    /// `--image`, which for Windows is a DLL.
+    /// A step that makes or checks a proof takes only Linux, so that no other source stands behind a verdict. A
+    /// step that reads no source has nothing for the target to change, so it refuses the others too, except `link`,
+    /// which is parsed so that `link_windows` can take it (the other programs refuse it when they link), with or
+    /// without an `--image`, which for Windows is a DLL. For WebAssembly there are only the steps before machine code:
+    /// the program that writes a module (`compiler/backend/wasm`) reads what `bodies` wrote.
     fn check_target(&self, links_windows: bool) -> Result<(), String> {
-        let reads_source = match self.step {
+        let name = match self.platform {
+            Platform::Linux => return Ok(()),
+            Platform::Windows => {
+                if matches!(self.step, Step::Build) {
+                    self.check_windows_build(links_windows)?;
+                }
+                if matches!(self.step, Step::Link) {
+                    return Ok(());
+                }
+                "x86_64-windows"
+            }
+            Platform::Web => {
+                if matches!(self.step, Step::Build | Step::Object | Step::Link | Step::Archive) {
+                    return Err(String::from(
+                        "error: this step writes x86-64 code, so it takes no `--target wasm32-unknown-unknown`; the program in `compiler/backend/wasm/dev` writes a module from what `bodies` wrote",
+                    ));
+                }
+                "wasm32-unknown-unknown"
+            }
+        };
+        match self.step {
             Step::Build
             | Step::Interface
             | Step::CodegenInterface
@@ -627,55 +670,34 @@ impl<'a> Arguments<'a> {
             | Step::Bodies
             | Step::Expand
             | Step::Lint
-            | Step::TestList => true,
-            Step::Object => matches!(self.level(), Level::Baseline | Level::O3),
-            Step::Export
-            | Step::Imports
-            | Step::Link
-            | Step::Archive
-            | Step::Interpret
-            | Step::Logic
-            | Step::Contracts
-            | Step::Theorem
-            | Step::Typing
-            | Step::Verdict => false,
-        };
-        if self.is_windows && matches!(self.step, Step::Build) {
-            self.check_windows_build(links_windows)?;
+            | Step::TestList => Ok(()),
+            Step::Object if matches!(self.level(), Level::Baseline | Level::O3) => Ok(()),
+            Step::Object => Err(format!(
+                "error: `object` takes `--target {name}` only with `--baseline` or `-O3`"
+            )),
+            Step::Logic | Step::Contracts | Step::Theorem | Step::Typing | Step::Verdict => Err(
+                format!(
+                    "error: this step makes or checks a proof, and nothing proves yet how Rattle relates to this target, so it refuses `--target {name}`"
+                ),
+            ),
+            Step::Export | Step::Imports | Step::Link | Step::Archive | Step::Interpret => Err(
+                format!("error: this step reads no source, so it takes no `--target {name}`"),
+            ),
         }
-        if !self.is_windows || reads_source || matches!(self.step, Step::Link) {
-            return Ok(());
-        }
-        if matches!(
-            self.step,
-            Step::Logic | Step::Contracts | Step::Theorem | Step::Typing | Step::Verdict
-        ) {
-            return Err(String::from(
-                "error: this step makes or checks a proof, and no model of Windows or proof of how it relates to Rattle exists yet, so it refuses `--target x86_64-windows`",
-            ));
-        }
-        if matches!(self.step, Step::Object) {
-            return Err(String::from(
-                "error: `object` takes `--target x86_64-windows` only with `--baseline` or `-O3`",
-            ));
-        }
-        Err(String::from(
-            "error: this step reads no source, so it takes no `--target x86_64-windows`",
-        ))
     }
 
     /// `build` makes a Windows program only with `--unproved` (which `check_unproved` has seen), in a `rattle` that
-    /// runs on Windows, and with the one generator that makes code for Windows. A program with a verdict never
-    /// links for Windows, and the others write ELF files.
+    /// runs on Windows, and with `--baseline` or `-O3`, the two levels that make code for Windows. A program with a
+    /// verdict never links for Windows, and the others write ELF files.
     fn check_windows_build(&self, links_windows: bool) -> Result<(), String> {
         if !links_windows {
             return Err(String::from(
                 "error: `build --target x86_64-windows` is done only by a `rattle` that runs on Windows. Here `object --baseline --target x86_64-windows` compiles a crate, and the program `link_windows` (compiler/cli/link_windows) links them",
             ));
         }
-        if !matches!(self.level(), Level::Baseline) {
+        if !matches!(self.level(), Level::Baseline | Level::O3) {
             return Err(String::from(
-                "error: `build --target x86_64-windows` takes `--baseline`, the one generator that makes code for Windows yet",
+                "error: `build --target x86_64-windows` takes `--baseline` or `-O3`, since a dev build makes no code for Windows yet",
             ));
         }
         if self.is_incremental {
@@ -735,7 +757,7 @@ impl<'a> Arguments<'a> {
         // A Windows `build` links in the same process as a `link` does, so it takes the DLL that the program's
         // foreign calls name (`rattle` itself calls the host's functions).
         let takes_image = matches!(self.step, Step::Link | Step::Verdict)
-            || self.is_windows && matches!(self.step, Step::Build);
+            || self.platform.is_windows() && matches!(self.step, Step::Build);
         if self.image.is_some() && !takes_image {
             return Err(String::from("error: only `link` and `verdict` take an `--image`"));
         }
@@ -774,7 +796,12 @@ impl<'a> Arguments<'a> {
     /// Whether to tell of each function that a pass gave up on. A default build doesn't, and nor
     /// does the library's, which every user's first build runs.
     pub fn wants_notes(&self) -> bool {
-        let is_library = has_name(&self.library_crates, self.crate_name);
+        self.wants_notes_of(self.crate_name)
+    }
+
+    /// The same for one crate of a `build`.
+    pub fn wants_notes_of(&self, crate_name: &str) -> bool {
+        let is_library = has_name(&self.library_crates, crate_name);
         self.asks_for_notes || matches!(self.level(), Level::O3) && !is_library
     }
 
@@ -813,6 +840,13 @@ impl<'a> Arguments<'a> {
         Some(given.1)
     }
 
+    /// The same holds here. No proof records it: it only says which files may be read, and a proof
+    /// records what was in those.
+    pub fn source_folder_of(&self, krate: &str) -> Option<String> {
+        let given = self.source_folders.iter().rfind(|it| it.0 == krate)?;
+        Some(String::from(given.1))
+    }
+
     pub fn variables_of(&self, krate: &str) -> Vec<(String, String)> {
         let mut variables = Vec::new();
         for &(owner, setting) in &self.variables {
@@ -841,7 +875,9 @@ impl<'a> Arguments<'a> {
             "--feature" => self.features.push(parse_feature(value)?),
             "--no-debug-assertions" => self.without_debug_assertions.push(parse_name(value)?),
             "--lossy-casts" => self.lossy_casts.push(parse_name(value)?),
+            "--panic" => self.unwinds = parse_panic(value)?,
             "--edition" => self.editions.push(parse_edition(value)?),
+            "--source-folder" => self.source_folders.push(parse_folder(value)?),
             "--env" => self.variables.push(parse_variable(value)?),
             "--output" => self.output = value,
             "--interface" => self.interfaces.push(value),
@@ -872,7 +908,7 @@ impl<'a> Arguments<'a> {
             "--table-space" => self.table_space = parse_size(value)?,
             "--processor" => self.uses_avx512 = parse_processor(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
-            "--target" => self.is_windows = parse_target(value)?,
+            "--target" => self.platform = parse_target(value)?,
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
             _ => set_effort(&mut self.effort, option, value)?,
@@ -913,6 +949,20 @@ fn check_unproved(step: Step, is_allowed: bool) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Whether what the step writes can be a part of a program that unwinds. The interpreter runs none.
+fn allows_unwinding(step: Step) -> bool {
+    !matches!(
+        step,
+        Step::Logic
+            | Step::Contracts
+            | Step::Theorem
+            | Step::Typing
+            | Step::Verdict
+            | Step::Mir
+            | Step::Interpret
+    )
 }
 
 /// Whether the step writes an executable with no verdict.
@@ -1018,6 +1068,17 @@ pub(crate) fn parse_feature(word: &str) -> Result<(&str, &str), String> {
     }
 }
 
+/// Says whether a panic unwinds.
+pub(crate) fn parse_panic(word: &str) -> Result<bool, String> {
+    match word {
+        "abort" => Ok(false),
+        "unwind" => Ok(true),
+        _ => Err(format!(
+            "error: `--panic` takes `abort` or `unwind`, and not `{word}`"
+        )),
+    }
+}
+
 fn parse_edition(word: &str) -> Result<(&str, u16), String> {
     if let Some((krate, year)) = word.split_once('/')
         && let Ok(year @ (2015 | 2018 | 2021 | 2024)) = year.parse::<u16>()
@@ -1027,6 +1088,13 @@ fn parse_edition(word: &str) -> Result<(&str, u16), String> {
     Err(format!(
         "error: expected CRATE/YEAR with 2015, 2018, 2021 or 2024, and found `{word}`"
     ))
+}
+
+fn parse_folder(word: &str) -> Result<(&str, &str), String> {
+    match word.split_once('/') {
+        Some((krate, folder)) if !folder.is_empty() => Ok((parse_name(krate)?, folder)),
+        _ => Err(format!("error: expected CRATE/FOLDER, and found `{word}`")),
+    }
 }
 
 fn parse_variable(word: &str) -> Result<(&str, &str), String> {
@@ -1093,14 +1161,17 @@ fn parse_processor(word: &str) -> Result<bool, String> {
     }
 }
 
-/// Each target's name, and whether it is Windows. The first is the default.
-pub(crate) const TARGETS: &[(&str, bool)] = &[("x86_64-linux", false), ("x86_64-windows", true)];
+/// Each target's name. The first is the default.
+pub(crate) const TARGETS: &[(&str, Platform)] = &[
+    ("x86_64-linux", Platform::Linux),
+    ("x86_64-windows", Platform::Windows),
+    ("wasm32-unknown-unknown", Platform::Web),
+];
 
-/// Whether it is Windows.
-pub(crate) fn parse_target(word: &str) -> Result<bool, String> {
-    for &(name, is_windows) in TARGETS {
+pub(crate) fn parse_target(word: &str) -> Result<Platform, String> {
+    for &(name, platform) in TARGETS {
         if name == word {
-            return Ok(is_windows);
+            return Ok(platform);
         }
     }
     Err(format!("error: unknown target `{word}`"))

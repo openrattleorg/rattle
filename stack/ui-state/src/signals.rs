@@ -2,7 +2,7 @@
 //! those readers.
 //!
 //! Owns: `Signals<T>`, the `Signal` handle, subscriptions and the woken list.
-//! Never absorbs: rendering or message scheduling, which are `runtime.rs`.
+//! Never absorbs: rendering or message scheduling, which are `runtime.rt`.
 //! The properties it keeps, tested in `tests.rs` and to become contracts:
 //! a write wakes every reader of that signal once, in the order they first
 //! read it, and no one else; a handle to a dropped signal reads nothing,

@@ -1,0 +1,268 @@
+#![dialect(Rust)]
+
+//! Developer tools: one logging call for every platform, the sinks it
+//! writes to, a dev overlay for build errors and an inspector of the
+//! component tree.
+//!
+//! Owns: `log` and its `Level`, the per-thread list of `Sink`s and the
+//! minimum level, the sinks that need no platform (`Memory`, `Terminal`
+//! for a desktop or server process, `DeviceLog` in the priority and tag
+//! form a phone's system log takes), `overlay`, which shows build errors
+//! over the app, and `inspector`, which shows `Tree::outline` and a
+//! `Signals::census`. Never absorbs: the browser console (a page host
+//! such as `ui-web` adds its own sink), opening a device's log or a
+//! window, and reading compiler output (the caller gives `Problem`s).
+//!
+//! The properties it keeps, tested in `tests/devtools.rt`: a record reaches
+//! every attached sink once, in the order they were attached; a record
+//! below the minimum reaches none and its message is never built; a log
+//! made while a sink is writing is dropped, never recursed into or
+//! panicked on; no text from a message or a source can end a terminal or
+//! device line or reach a terminal as a control sequence; the overlay is
+//! absent with no problems and names each one in order.
+
+use crate::components::Outline;
+use crate::signals::Signal;
+use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
+use std::io::Write;
+use std::rc::Rc;
+use ui::element::{Element, Node};
+
+/// How much a record matters, least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Trace => "trace",
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }
+    }
+}
+
+/// One thing a component said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub level: Level,
+    /// Who said it, usually the component's name or path.
+    pub source: String,
+    pub message: String,
+}
+
+/// Where records go.
+pub trait Sink {
+    fn write(&mut self, record: &Record);
+}
+
+thread_local! {
+    static SINKS: RefCell<Vec<Box<dyn Sink>>> = RefCell::new(Vec::new());
+    static MINIMUM: Cell<Level> = const { Cell::new(Level::Debug) };
+}
+
+/// Sends every later record to `sink` too, after the sinks attached before.
+pub fn attach(sink: impl Sink + 'static) {
+    SINKS.with_borrow_mut(|sinks| sinks.push(Box::new(sink)));
+}
+
+/// Takes every sink away, as when an app stops.
+pub fn detach_all() {
+    SINKS.take();
+}
+
+/// Records below `level` go nowhere. The default is `Debug`.
+pub fn set_minimum(level: Level) {
+    MINIMUM.set(level);
+}
+
+/// Logs from `source`. `message` runs only when the record goes somewhere.
+/// A log made by a sink while it writes is dropped.
+pub fn log(level: Level, source: &str, message: impl FnOnce() -> String) {
+    if level < MINIMUM.get() {
+        return;
+    }
+    SINKS.with(|sinks| {
+        let Ok(mut sinks) = sinks.try_borrow_mut() else { return };
+        if sinks.is_empty() {
+            return;
+        }
+        let record = Record { level, source: source.to_owned(), message: message() };
+        for sink in sinks.iter_mut() {
+            sink.write(&record);
+        }
+    });
+}
+
+/// Keeps records for a test to read. Clones share one list.
+#[derive(Clone, Default)]
+pub struct Memory(Rc<RefCell<Vec<Record>>>);
+
+impl Memory {
+    pub fn new() -> Memory {
+        Memory::default()
+    }
+
+    pub fn records(&self) -> Vec<Record> {
+        self.0.borrow().clone()
+    }
+}
+
+impl Sink for Memory {
+    fn write(&mut self, record: &Record) {
+        self.0.borrow_mut().push(record.clone());
+    }
+}
+
+/// `text` with every control character, DEL, the C1 controls, the line and
+/// paragraph separators and the bidirectional marks written as `\u{..}`,
+/// so it stays on one line and drives no terminal.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let unsafe_char = c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if unsafe_char {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// One line per record, `warn  source: message`, for a desktop or server
+/// process's stderr. A write that fails is dropped: logging never stops
+/// the app.
+pub struct Terminal<W: Write>(pub W);
+
+impl<W: Write> Sink for Terminal<W> {
+    fn write(&mut self, record: &Record) {
+        let line = format!("{:<5} {}: {}\n", record.level.name(), escape(&record.source), escape(&record.message));
+        let _ = self.0.write_all(line.as_bytes());
+    }
+}
+
+/// The longest tag a phone's system log keeps, in bytes.
+pub const TAG_LIMIT: usize = 23;
+
+/// One line per record in a phone's system-log form, `W/source: message`:
+/// the priority letter (V, D, I, W, E) and the tag cut to `TAG_LIMIT`
+/// bytes on a character boundary. A device bridge passes each line on.
+pub struct DeviceLog<W: Write>(pub W);
+
+impl Level {
+    /// The system-log priority: 2 (verbose) to 6 (error).
+    pub fn priority(self) -> u8 {
+        self as u8 + 2
+    }
+}
+
+impl<W: Write> Sink for DeviceLog<W> {
+    fn write(&mut self, record: &Record) {
+        let letter = ['V', 'D', 'I', 'W', 'E'][record.level as usize];
+        let mut tag = escape(&record.source);
+        let end = (0..=tag.len().min(TAG_LIMIT)).rev().find(|&i| tag.is_char_boundary(i)).unwrap_or(0);
+        tag.truncate(end);
+        let line = format!("{letter}/{tag}: {}\n", escape(&record.message));
+        let _ = self.0.write_all(line.as_bytes());
+    }
+}
+
+/// A build error to show over the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub message: String,
+}
+
+fn node(tag: &str, attrs: &[(&str, &str)], children: Vec<Element>) -> Element {
+    let mut node = Node::new(tag).expect("a fixed tag");
+    for (name, value) in attrs {
+        node = node.attr(name, value).expect("a fixed attribute");
+    }
+    Element::node(node.with_children(children).expect("children of a normal element"))
+}
+
+/// The dev overlay: nothing when the build is clean, else a dialog that
+/// names every problem in order, where it is and what it says.
+pub fn overlay(problems: &[Problem]) -> Option<Element> {
+    if problems.is_empty() {
+        return None;
+    }
+    let count = match problems.len() {
+        1 => "1 problem".to_owned(),
+        n => format!("{n} problems"),
+    };
+    let items = problems.iter().map(|p| {
+        let place = format!("{}:{}:{}", p.file, p.line, p.column);
+        node(
+            "li",
+            &[],
+            vec![node("code", &[], vec![Element::text(&place)]), node("pre", &[], vec![Element::text(&p.message)])],
+        )
+    });
+    Some(node(
+        "div",
+        &[("role", "alertdialog"), ("aria-label", "Build failed"), ("data-rattle-overlay", "")],
+        vec![
+            node("h2", &[], vec![Element::text(&format!("Build failed: {count}"))]),
+            node("ol", &[], items.collect()),
+        ],
+    ))
+}
+
+/// The inspector: every component instance as a nested list, each with
+/// its state count and whether it reruns next, then the signals and how
+/// many readers each would wake.
+pub fn inspector(outline: &[Outline], signals: &[(Signal, usize)]) -> Element {
+    // Turn the flat, ordered outline back into nested lists.
+    fn level(outline: &[Outline], at: &mut usize, depth: usize) -> Element {
+        let mut items = Vec::new();
+        while let Some(item) = outline.get(*at).filter(|item| item.depth == depth) {
+            *at += 1;
+            let label = format!(
+                "{} ({} state{}{})",
+                item.path,
+                item.hooks,
+                if item.hooks == 1 { "" } else { "s" },
+                if item.dirty { ", reruns" } else { "" }
+            );
+            let mut children = vec![Element::text(&label)];
+            if outline.get(*at).is_some_and(|next| next.depth > depth) {
+                children.push(level(outline, at, depth + 1));
+            }
+            items.push(node("li", &[], children));
+        }
+        node("ul", &[], items)
+    }
+    let mut at = 0;
+    let tree = level(outline, &mut at, 0);
+    let census = signals.iter().enumerate().map(|(i, (_, readers))| {
+        let label = format!("signal {i}: {readers} reader{}", if *readers == 1 { "" } else { "s" });
+        node("li", &[], vec![Element::text(&label)])
+    });
+    node(
+        "section",
+        &[("aria-label", "Inspector"), ("data-rattle-inspector", "")],
+        vec![
+            node("h2", &[], vec![Element::text("Components")]),
+            tree,
+            node("h2", &[], vec![Element::text("Signals")]),
+            node("ul", &[], census.collect()),
+        ],
+    )
+}

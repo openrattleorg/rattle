@@ -20,6 +20,8 @@ pub struct CrateItems<'a> {
     placed: HashSet<ItemId>,
     /// The path that each imported name stands for.
     imports: HashMap<ItemId, Vec<&'a str>>,
+    /// Names brought in by a use, either directly or with an alias.
+    imported: HashSet<&'a str>,
     /// Those of a type, by its name and theirs.
     methods: HashMap<(&'a str, &'a str), Vec<Item<'a>>>,
     named: HashMap<&'a str, Vec<Item<'a>>>,
@@ -35,6 +37,7 @@ impl<'a> CrateItems<'a> {
             functions: HashMap::new(),
             placed: HashSet::new(),
             imports: HashMap::new(),
+            imported: HashSet::new(),
             methods: HashMap::new(),
             named: HashMap::new(),
         };
@@ -43,6 +46,7 @@ impl<'a> CrateItems<'a> {
                 if let ItemKind::Use(import) = item.kind() {
                     for (path, name, _) in names_in(import) {
                         all.imports.insert(module.child(name), path);
+                        all.imported.insert(name);
                     }
                 }
                 let Some(name) = name_of(item) else {
@@ -93,6 +97,12 @@ impl<'a> CrateItems<'a> {
     #[never_panics]
     pub fn named(&self, name: &str) -> &[Item<'a>] {
         self.named.get(name).map_or(&[], |all| all.as_slice())
+    }
+
+    /// Whether the name may be that of an item, defined here or imported.
+    #[never_panics]
+    pub fn may_be_item(&self, name: &str) -> bool {
+        !self.named(name).is_empty() || self.imported.contains(name)
     }
 
     /// The functions that a path in `module` means, if only the crate's modules and imports lead there.

@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+
+use super::{attrs, months, texts, words};
+use crate::Chart;
+
+#[test]
+fn a_log_line_joins_neighbours_and_leaves_a_gap_where_a_value_is_missing() {
+    let chart = months(&[[Some(1.0), Some(10.0), None, Some(100.0)]]).log_line(&words()).unwrap();
+    assert_eq!(attrs(&chart, "line", "d"), ["M134 332L274 174M554 16"]);
+    let marks = ["translate(134 332)", "translate(274 174)", "translate(554 16)"];
+    assert_eq!(attrs(&chart, "mark", "transform"), marks);
+    // Marks at powers of ten, and between them when the range is small.
+    let numbers = texts(&chart, "number");
+    assert_eq!(numbers.first().map(String::as_str), Some("1"));
+    assert_eq!(numbers.last().map(String::as_str), Some("100"));
+    assert!(numbers.contains(&"10".to_string()));
+    assert!(numbers.contains(&"20".to_string()), "small range also marks between powers of ten");
+    assert_eq!(texts(&chart, "label"), ["Jan", "Feb", "Mar", "Apr"]);
+    assert!(texts(&chart, "missing").is_empty() && texts(&chart, "legend").is_empty());
+}
+
+#[test]
+fn an_empty_chart_says_so_and_one_point_is_drawn() {
+    let empty = Chart::new("none", "None", &[]).log_line(&words()).unwrap();
+    assert_eq!(texts(&empty, "missing"), ["No data"]);
+    let numbers = texts(&empty, "number");
+    assert!(numbers.contains(&"1".to_string()));
+    assert!(numbers.contains(&"10".to_string()));
+    let unknown = months(&[[None, Some(f64::NAN), Some(f64::INFINITY), Some(1e301)]])
+        .log_line(&words())
+        .unwrap();
+    assert_eq!(texts(&unknown, "missing"), ["No data"]);
+    assert_eq!(attrs(&unknown, "line", "d"), [""]);
+    let point = Chart::new("one", "One", &["Jan"]).series("Tea", &[Some(5.0)]).log_line(&words()).unwrap();
+    assert_eq!(attrs(&point, "mark", "transform").len(), 1);
+}
+
+#[test]
+fn zero_and_negative_numbers_give_a_clear_error() {
+    let zero = Chart::new("z", "Z", &["A"]).series("S", &[Some(0.0)]).log_line(&words()).unwrap_err();
+    let negative = Chart::new("n", "N", &["A"]).series("S", &[Some(-1.0)]).log_line(&words()).unwrap_err();
+    let zero_msg = format!("{zero:?}");
+    let negative_msg = format!("{negative:?}");
+    assert!(zero_msg.contains("positive"), "{zero_msg}");
+    assert!(negative_msg.contains("positive"), "{negative_msg}");
+}
+
+#[test]
+fn a_missing_value_leaves_a_gap() {
+    let chart = months(&[[Some(1.0), None, Some(10.0), Some(100.0)]]).log_line(&words()).unwrap();
+    assert_eq!(attrs(&chart, "line", "d"), ["M134 332M414 174L554 16"]);
+}

@@ -37,6 +37,10 @@ limits:
   # A default-setup scan run older than this is one GitHub never queued: it
   # cannot be cancelled, holds no runner, and is passed over.
   ghost_after_hours: 24
+  # A run queued this long with no job at all is one GitHub lost; the sweep
+  # reads the jobs of only the oldest few such runs and fails when one has none.
+  orphan_after_minutes: 60
+  max_orphan_reads: 5
 rules:
   - id: closed-pr-runs
     removes: runs of a pull request that is closed
@@ -54,6 +58,10 @@ rules:
     removes: runs on a branch of this repository with no open pull request, past branch_grace_minutes; of the dispatched ones only the gates antt.yml and trusted-base.yml
     action: cancel
     test: test_a_branch_without_an_open_pull_request_runs_nothing
+  - id: dropped-queue-runs
+    removes: runs on a branch of the merge queue (gh-readonly-queue/) whose commit is no longer in it; the queue builds a new one when a change ahead leaves
+    action: cancel, then force-cancel if it still waits
+    test: test_a_run_for_a_commit_the_merge_queue_dropped_is_cancelled
   - id: code-scanning-default-runs
     removes: runs of GitHub's code scanning default setup (event dynamic, path dynamic/github-code-scanning), which is off; code scanning is codeql.yml
     action: force-cancel at once (a plain cancel does nothing to them); one older than ghost_after_hours GitHub never queued, answers 409 and is passed over
@@ -68,5 +76,6 @@ never:
   - the newest run of each workflow on main, and a dispatched run on main
   - scheduled runs, runs started by another run, and runs for issues and comments
   - any other dispatched run, such as check-branch.yml or bootstrap.yml on a branch without a pull request; whoever started it waits for it
+  - a run for a commit that is in the merge queue, or any run of the queue when GitHub does not say what is in it
   - the sweep's own run
   - a cache of main or of an open pull request

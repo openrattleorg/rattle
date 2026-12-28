@@ -13,6 +13,22 @@ pub enum Lint {
     DeadCode,
     Deprecated,
     UnfulfilledExpectation,
+    UnusedParens,
+    UnreachableCode,
+    NonCamelCaseTypes,
+    NonSnakeCase,
+    NonUpperCaseGlobals,
+    CollapsibleElseIf,
+    CollapsibleIf,
+    EqOp,
+    NeedlessBool,
+    NeedlessReturn,
+    NeverLoop,
+    RedundantFieldNames,
+    RedundantStaticLifetimes,
+    SelfAssignment,
+    UnusedUnit,
+    WildcardInOrPatterns,
 }
 
 impl Lint {
@@ -26,13 +42,57 @@ impl Lint {
             Lint::DeadCode => "dead_code",
             Lint::Deprecated => "deprecated",
             Lint::UnfulfilledExpectation => "unfulfilled_lint_expectations",
+            Lint::UnusedParens => "unused_parens",
+            Lint::UnreachableCode => "unreachable_code",
+            Lint::NonCamelCaseTypes => "non_camel_case_types",
+            Lint::NonSnakeCase => "non_snake_case",
+            Lint::NonUpperCaseGlobals => "non_upper_case_globals",
+            Lint::CollapsibleElseIf => "clippy::collapsible_else_if",
+            Lint::CollapsibleIf => "clippy::collapsible_if",
+            Lint::EqOp => "clippy::eq_op",
+            Lint::NeedlessBool => "clippy::needless_bool",
+            Lint::NeedlessReturn => "clippy::needless_return",
+            Lint::NeverLoop => "clippy::never_loop",
+            Lint::RedundantFieldNames => "clippy::redundant_field_names",
+            Lint::RedundantStaticLifetimes => "clippy::redundant_static_lifetimes",
+            Lint::SelfAssignment => "clippy::self_assignment",
+            Lint::UnusedUnit => "clippy::unused_unit",
+            Lint::WildcardInOrPatterns => "clippy::wildcard_in_or_patterns",
         }
     }
 
     /// Whether the name `unused` stands for it too.
     #[never_panics]
     fn is_of_unused(self) -> bool {
-        self != Lint::Deprecated && self != Lint::UnfulfilledExpectation
+        matches!(
+            self,
+            Lint::UnusedVariables
+                | Lint::UnusedImports
+                | Lint::UnusedMut
+                | Lint::UnusedMustUse
+                | Lint::DeadCode
+                | Lint::UnusedParens
+                | Lint::UnreachableCode
+        )
+    }
+
+    /// The other name that stands for it and those like it.
+    #[never_panics]
+    fn group(self) -> Option<Group> {
+        match self {
+            Lint::NonCamelCaseTypes | Lint::NonSnakeCase | Lint::NonUpperCaseGlobals => {
+                Some(Group::Names)
+            }
+            Lint::CollapsibleElseIf
+            | Lint::CollapsibleIf
+            | Lint::NeedlessReturn
+            | Lint::RedundantFieldNames
+            | Lint::RedundantStaticLifetimes
+            | Lint::UnusedUnit => Some(Group::Style),
+            Lint::NeedlessBool | Lint::WildcardInOrPatterns => Some(Group::Complexity),
+            Lint::EqOp | Lint::NeverLoop | Lint::SelfAssignment => Some(Group::Correctness),
+            _ => None,
+        }
     }
 }
 
@@ -45,12 +105,23 @@ pub enum Level {
     Forbid,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Names,
+    Style,
+    Complexity,
+    Correctness,
+}
+
 /// What a lint's name in an attribute stands for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Subject {
     One(Lint),
     /// Those that find something unused.
     Unused,
+    Of(Group),
+    /// Each that has `clippy::` before its name.
+    Clippy,
     /// Whatever would warn.
     Warnings,
 }
@@ -81,14 +152,24 @@ pub fn level_of(lint: Lint, settings: &[Setting]) -> (Level, Option<Expectation>
         let changed = match it.subject {
             Subject::One(one) if one != lint => continue,
             Subject::Unused if !lint.is_of_unused() => continue,
-            Subject::One(_) | Subject::Unused => &mut own,
+            Subject::Of(group) if lint.group() != Some(group) => continue,
+            Subject::Clippy if matches!(lint.group(), None | Some(Group::Names)) => continue,
+            Subject::One(_) | Subject::Unused | Subject::Of(_) | Subject::Clippy => &mut own,
             Subject::Warnings => &mut of_warnings,
         };
         // What an `expect` below a `forbid` expects is still there.
-        let level = if changed.0 == Level::Forbid { Level::Forbid } else { it.level };
+        let level = if changed.0 == Level::Forbid {
+            Level::Forbid
+        } else {
+            it.level
+        };
         *changed = (level, it.expectation);
     }
-    if own.0 == Level::Warn { of_warnings } else { own }
+    if own.0 == Level::Warn {
+        of_warnings
+    } else {
+        own
+    }
 }
 
 #[derive(Drop)]
@@ -192,9 +273,15 @@ fn attribute_at(text: &str, start: usize, page: usize) -> Option<Attribute<'_>> 
     let mut position = at.saturating_add(1);
     let name = token_from(text, position).1;
     let is_conditional = name == "cfg_attr";
-    let mut deprecated = if name == "deprecated" && !is_inner { Some("") } else { None };
+    let mut deprecated = if name == "deprecated" && !is_inner {
+        Some("")
+    } else {
+        None
+    };
     let (mut settings, mut depth, mut open) = (Vec::new(), 1usize, None);
     let (mut before, mut last, mut last_at) = ("", "[", position);
+    // The two tokens before those, for the `clippy` of `clippy::all`.
+    let (mut first, mut second) = ("", "");
     let mut expects = false;
     while depth > 0 {
         let (at, token) = token_from(text, position);
@@ -205,18 +292,21 @@ fn attribute_at(text: &str, start: usize, page: usize) -> Option<Attribute<'_>> 
 
         match token {
             "(" => {
-                open = level_named(last).filter(
-                    |level| before == "[" || (is_conditional && *level == Level::Allow),
-                );
+                open = level_named(last).filter(|level| before == "["
+                    || (is_conditional && *level == Level::Allow));
                 expects = last == "expect" && !is_conditional;
                 depth = depth.saturating_add(1);
             }
             "[" | "{" => depth = depth.saturating_add(1),
             ")" | "," if open.is_some() => {
-                // A `clippy::` lint, or a `reason = ".."`, has something else before its last token.
-                if matches!(before, "(" | ",")
-                    && let Some(level) = open
-                    && let Some(subject) = subject_named(last)
+                // Another tool's lint, or a `reason = ".."`, has something else before its last token.
+                let subject = match (first, second, before) {
+                    (_, _, "(" | ",") => subject_named(last),
+                    ("(" | ",", "clippy", "::") => clippy_subject_named(last),
+                    _ => None,
+                };
+                if let Some(level) = open
+                    && let Some(subject) = subject
                 {
                     let may_expect = expects && is_checked(subject);
                     let (start, len) = (last_at, last.len());
@@ -238,6 +328,7 @@ fn attribute_at(text: &str, start: usize, page: usize) -> Option<Attribute<'_>> 
                 }
             }
         }
+        (first, second) = (second, before);
         (before, last, last_at) = (last, token, at);
     }
     Some(Attribute {
@@ -260,7 +351,10 @@ fn is_checked(subject: Subject) -> bool {
 /// Its escapes stay as they are.
 #[never_panics]
 fn in_quotes(literal: &str) -> &str {
-    let text = literal.strip_prefix('r').unwrap_or(literal).trim_matches('#');
+    let text = literal
+        .strip_prefix('r')
+        .unwrap_or(literal)
+        .trim_matches('#');
     let text = text.strip_prefix('"').unwrap_or(text);
     text.strip_suffix('"').unwrap_or(text)
 }
@@ -278,6 +372,29 @@ fn level_named(word: &str) -> Option<Level> {
 
 /// It gives `None` for a lint that only another tool has.
 #[never_panics]
+fn clippy_subject_named(word: &str) -> Option<Subject> {
+    match word {
+        "collapsible_else_if" => Some(Subject::One(Lint::CollapsibleElseIf)),
+        "collapsible_if" => Some(Subject::One(Lint::CollapsibleIf)),
+        "eq_op" => Some(Subject::One(Lint::EqOp)),
+        "needless_bool" => Some(Subject::One(Lint::NeedlessBool)),
+        "needless_return" => Some(Subject::One(Lint::NeedlessReturn)),
+        "never_loop" => Some(Subject::One(Lint::NeverLoop)),
+        "redundant_field_names" => Some(Subject::One(Lint::RedundantFieldNames)),
+        "redundant_static_lifetimes" => Some(Subject::One(Lint::RedundantStaticLifetimes)),
+        "self_assignment" => Some(Subject::One(Lint::SelfAssignment)),
+        "unused_unit" => Some(Subject::One(Lint::UnusedUnit)),
+        "wildcard_in_or_patterns" => Some(Subject::One(Lint::WildcardInOrPatterns)),
+        "all" => Some(Subject::Clippy),
+        "complexity" => Some(Subject::Of(Group::Complexity)),
+        "correctness" => Some(Subject::Of(Group::Correctness)),
+        "style" => Some(Subject::Of(Group::Style)),
+        _ => None,
+    }
+}
+
+/// It gives `None` for a lint that only another tool has.
+#[never_panics]
 fn subject_named(word: &str) -> Option<Subject> {
     match word {
         "unused_variables" => Some(Subject::One(Lint::UnusedVariables)),
@@ -287,6 +404,12 @@ fn subject_named(word: &str) -> Option<Subject> {
         "dead_code" => Some(Subject::One(Lint::DeadCode)),
         "deprecated" => Some(Subject::One(Lint::Deprecated)),
         "unfulfilled_lint_expectations" => Some(Subject::One(Lint::UnfulfilledExpectation)),
+        "unused_parens" => Some(Subject::One(Lint::UnusedParens)),
+        "unreachable_code" => Some(Subject::One(Lint::UnreachableCode)),
+        "non_camel_case_types" => Some(Subject::One(Lint::NonCamelCaseTypes)),
+        "non_snake_case" => Some(Subject::One(Lint::NonSnakeCase)),
+        "non_upper_case_globals" => Some(Subject::One(Lint::NonUpperCaseGlobals)),
+        "nonstandard_style" => Some(Subject::Of(Group::Names)),
         "unused" => Some(Subject::Unused),
         "warnings" => Some(Subject::Warnings),
         _ => None,

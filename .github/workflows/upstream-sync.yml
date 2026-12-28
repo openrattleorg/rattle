@@ -90,6 +90,14 @@ jobs:
             tell "Upstream has new commits that conflict" "$body"
             exit 0
           fi
+          # What a maintainer wrote about the earlier commits stays in the text. Read it before the push: a run that
+          # stops here has changed nothing, and the next one starts again.
+          open=$(gh pr list --head upstream-sync --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .number')
+          kept=""
+          if [ -n "$open" ]; then
+            gh pr view "$open" --json body --jq .body > "$body.old"
+            kept=$(python3 .github/scripts/kept_soundness.py < "$body.old")
+          fi
           git push --force origin upstream-sync
 
           # A PR opened with GITHUB_TOKEN starts no workflows. Start the gate on
@@ -126,7 +134,8 @@ jobs:
               echo "These commits are upstream's, taken as they are. None of them changes a trusted-base path (.github/CODEOWNERS)."
             fi
           } > "$body"
-          if gh pr view upstream-sync --json state --jq .state 2>/dev/null | grep OPEN > /dev/null; then
+          if [ -n "$open" ]; then
+            echo "$kept" >> "$body"
             gh pr edit upstream-sync --body-file "$body"
           elif ! gh pr create --base main --head upstream-sync --title "Merge upstream anthropics/rattle" --body-file "$body"; then
             # The organization may not let Actions open pull requests. Then a maintainer opens it in one click.

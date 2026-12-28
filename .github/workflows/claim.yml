@@ -1,6 +1,6 @@
 # /claim and /release on an issue, after rustbot's `@rustbot claim`:
 # anyone can take an issue without waiting for a maintainer.
-# Never checks out code; comment text reaches the shell only through env.
+# Runs main's claim.py; comment text reaches the shell only through env.
 name: claim
 
 on:
@@ -8,6 +8,7 @@ on:
     types: [created]
 
 permissions:
+  contents: read
   issues: write
 
 jobs:
@@ -27,6 +28,10 @@ jobs:
       group: claim-${{ github.event.issue.number }}
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
       - name: Assign or unassign the commenter
         env:
           GH_TOKEN: ${{ github.token }}
@@ -34,55 +39,4 @@ jobs:
           ISSUE: ${{ github.event.issue.number }}
           WHO: ${{ github.event.comment.user.login }}
           BODY: ${{ github.event.comment.body }}
-        run: |
-          set -euo pipefail
-          # Git Bash on Windows turns a leading /claim into "C:/Program
-          # Files/Git/claim" when the comment is sent with gh; undo that.
-          first=$(printf '%s\n' "$BODY" | head -n1 | tr -d '\r' |
-            sed -E 's#^[A-Za-z]:/.*/Git/(claim|release)([[:space:]]|$)#/\1\2#' | awk '{print $1}')
-          # Assignees other than the commenter; the login goes to jq as data.
-          others() { gh issue view "$ISSUE" --json assignees | jq -r --arg who "$WHO" '[.assignees[].login | select(. != $who)] | join(", ")'; }
-          case "$first" in
-            /claim)
-              # Refusal 1: the issue is closed.
-              state=$(gh issue view "$ISSUE" --json state --jq .state)
-              if [ "$state" != OPEN ]; then
-                gh issue comment "$ISSUE" --body "@$WHO this issue is closed, so there is nothing to claim."
-                exit 0
-              fi
-              # Refusal 2: a tracking issue is too big for one person — point at the sub-issues.
-              if gh issue view "$ISSUE" --json labels --jq '.labels[].name' | grep -x 'C-tracking-issue' > /dev/null; then
-                gh issue comment "$ISSUE" --body "@$WHO tracking issues are too big for one person — pick one of the sub-issues linked above instead."
-                exit 0
-              fi
-              # Refusal 3: the commenter already has two open claimed issues.
-              open_claims=$(gh api "repos/$GH_REPO/issues?assignee=$WHO&labels=claimed&state=open" --jq '[.[] | select(.pull_request == null)] | length')
-              if [ "$open_claims" -ge 2 ]; then
-                gh issue comment "$ISSUE" --body "@$WHO you already have $open_claims open claimed issues; finish or \`/release\` one before claiming another."
-                exit 0
-              fi
-              others=$(others)
-              gh issue edit "$ISSUE" --add-assignee "$WHO" --add-label claimed
-              if [ -n "$others" ]; then
-                note="Also assigned: $others. Please coordinate here so the work isn't done twice."
-              else
-                note="Thanks! Comment here if you get stuck, and \`/release\` if you stop, so someone else can pick it up."
-              fi
-              gh issue comment "$ISSUE" --body "@$WHO claimed this issue. $note"
-              ;;
-            /release)
-              mine=$(gh issue view "$ISSUE" --json assignees | jq -r --arg who "$WHO" 'any(.assignees[]; .login == $who)')
-              if [ "$mine" != true ]; then
-                gh issue comment "$ISSUE" --body "@$WHO you aren't assigned to this issue, so there was nothing to release."
-                exit 0
-              fi
-              gh issue edit "$ISSUE" --remove-assignee "$WHO"
-              left=$(others)
-              if [ -z "$left" ]; then
-                gh issue edit "$ISSUE" --remove-label claimed
-                gh issue comment "$ISSUE" --body "@$WHO released this issue; it's open for anyone to \`/claim\`."
-              else
-                gh issue comment "$ISSUE" --body "@$WHO released this issue. Still assigned: $left."
-              fi
-              ;;
-          esac
+        run: python3 -B .github/scripts/claim.py

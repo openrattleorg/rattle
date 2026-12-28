@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # The longest takes about a minute; a page that never answers must not hold the runner.
 SECONDS = 300
 # (test, the file with the bug, its text, the text with the bug, what the failing test says)
-PLANTED = ("ui-web/test_lazy.py", "ui-web/examples/settings.rs",
+PLANTED = ("ui-web/test_lazy.py", "ui-web/examples/settings.rt",
            '            .attr("data-on-click", "toggle")\n            .unwrap()\n', "", "chunk did not update")
 
 

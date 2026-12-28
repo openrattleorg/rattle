@@ -31,6 +31,46 @@ class FloorDocs(unittest.TestCase):
     def test_a_bound_rule_passes(self):
         self.assertEqual(floor_docs.check(required=(), root=tree(GOOD)), [])
 
+    def test_a_rule_held_only_by_a_step_that_needs_a_secret_is_refused(self):
+        workflow = "jobs:\n  a:\n    steps:\n      - name: Publish\n        env:\n          T: ${{ secrets.%s }}\n      - name: Build\n        run: b\n"
+        def said(refs, secret="DEPLOY"):
+            root = tree("enforcement:\n  a-rule:\n" + "".join(f"  - {r}\n" for r in refs) + "body:\n  a-rule: Words.\n")
+            (root / "w.yml").write_text(workflow % secret)
+            return floor_docs.check(required=(), root=root)
+        self.assertEqual(said(["workflow:w.yml::Publish"]),
+                         ["CICD.yaml: a-rule: its only check is a workflow step that needs a secret, and is skipped without it"])
+        self.assertEqual(said(["workflow:w.yml::Publish", "gate:check.sh"]), [])
+        self.assertEqual(said(["workflow:w.yml::Build"]), [])
+        self.assertEqual(said(["workflow:w.yml::Publish"], "GITHUB_TOKEN"), [])
+
+    def test_a_secret_from_the_env_of_the_job_or_the_workflow_counts(self):
+        secret, plain = "${{ secrets.DEPLOY }}", "words"
+        def said(top="words", job="words", own="", name="Publish", ref="Publish"):
+            root = tree("enforcement:\n  a-rule:\n  - workflow:w.yml::" + ref + "\nbody:\n  a-rule: Words.\n")
+            (root / "w.yml").write_text(
+                f"on: push\nenv:\n  TOP: {top}\n\njobs:\n  other:\n    env:\n      JOB: {secret}\n    steps:\n      - name: Else\n        run: x\n"
+                f"  a:\n    env:\n      JOB: {job}\n    steps:\n      - id: p\n        name: {name}\n{own}        run: put $TOP $JOB\n")
+            return floor_docs.check(required=(), root=root)
+        self.assertEqual(said(), [])
+        self.assertEqual(len(said(top=secret)), 1)
+        self.assertEqual(len(said(job=secret)), 1)
+        self.assertEqual(len(said(job=secret, name='"Publish: it"', ref="Publish: it")), 1)
+        self.assertEqual(len(said(job="${{ secrets['DEPLOY'] }}")), 1)
+        self.assertEqual(said(job=secret, own=f"        env:\n          JOB: {plain}\n"), [])
+
+    def test_the_nearest_env_decides_and_an_input_of_the_step_is_none(self):
+        secret = "${{ secrets.DEPLOY }}"
+        def said(job, own):
+            root = tree("enforcement:\n  a-rule:\n  - workflow:w.yml::Publish\nbody:\n  a-rule: Words.\n")
+            (root / "w.yml").write_text(
+                f"on: push\nenv:\n  KEY: {secret}\n\njobs:\n  a:\n    env:\n      {job}: words\n    steps:\n"
+                f"      - name: Publish\n{own}        run: put $KEY\n")
+            return floor_docs.check(required=(), root=root)
+        self.assertEqual(said("KEY", ""), [])
+        self.assertEqual(len(said("OTHER", "")), 1)
+        self.assertEqual(len(said("OTHER", "        with:\n          KEY: words\n")), 1)
+        self.assertEqual(said("OTHER", "        env:\n          KEY: words\n"), [])
+
     def test_a_rule_with_no_check_is_refused(self):
         p = floor_docs.check(required=(), root=tree(GOOD + "  other: More words.\n"))
         self.assertEqual(len(p), 1)

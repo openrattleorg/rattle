@@ -2,10 +2,10 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 """Records the first TLS records of real programs, and writes them as
-`src/real_hellos.rs`, the file that `tests.rs` reads them from.
+`src/real_hellos.rt`, the file that `tests.rt` reads them from.
 
     capture.py            # prints what it records, writes nothing
-    capture.py --write    # writes src/real_hellos.rs
+    capture.py --write    # writes src/real_hellos.rt
 
 It needs the `openssl` and `curl` command lines and Python 3, and talks only
 to its own sockets on 127.0.0.1. For each client it starts a listener, lets the
@@ -28,7 +28,7 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "src", "real_hellos.rs")
+OUT = os.path.join(HERE, "src", "real_hellos.rt")
 
 
 def run_text(args):

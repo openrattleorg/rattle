@@ -6,7 +6,7 @@
 //! `Callback` (one identity across renders, the latest body) and `Pure`
 //! (a child's view, kept while its props are equal). Never absorbs: the
 //! component tree or the renderer; a component keeps these in its own
-//! state and passes them on. Tested in `tests/props.rs`.
+//! state and passes them on. Tested in `tests/props.rt`.
 
 use crate::reactive::{Error, Reactive};
 use crate::signals::Signal;

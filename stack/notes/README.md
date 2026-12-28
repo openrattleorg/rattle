@@ -1,6 +1,6 @@
 # notes
 
-The example app of the stack, with accounts: people sign up and sign in, and each one sees and edits only their own notes, which are still there after a restart. [`ui`](../ui/README.md) renders the page on the server, [`json`](../json/README.md) reads and writes the API, [`http`](../http/README.md) routes, [`server`](../server/README.md) owns the socket, [`db`](../db/README.md) keeps everything in one file, [`auth`](../auth/README.md) hashes the passwords and [`session`](../session/README.md) signs the cookie. Copy it to start your own.
+The example app of the stack, with accounts: people sign up and sign in, and each one sees and edits only their own notes, which are still there after a restart. [`ui`](../ui/README.md) renders the page on the server, [`json`](../json/README.md) reads and writes the API, [`http`](../http/README.md) routes, [`server`](../server/README.md) owns the socket, [`db`](../db/README.md) keeps everything in one file, [`orm`](../orm/README.md) reads and writes it, [`auth`](../auth/README.md) hashes the passwords and [`session`](../session/README.md) signs the cookie. Copy it to start your own.
 
 From the repository root, build and start the app. Use an absolute output
 path because `stack/test.sh` changes into `stack/` before building.
@@ -23,6 +23,8 @@ and named `__Host-sid` with no `NOTES_SECURE`.
 | `NOTES_KEY` | The key that signs the cookie, 32 bytes or more. Without it the program makes a new key at each start, so everyone signs in again after a restart. Keep one key secret, like a password |
 | `NOTES_CLIENT_HEADER` | For an app behind a proxy: the header in which the proxy puts the client's address (for example `X-Real-IP`), used for the limit on sign in attempts. Set it only if the proxy always replaces that header and nobody can reach the app except through it. Never `X-Forwarded-For`. See [Sign in attempts](#sign-in-attempts) |
 | `NOTES_SECURE=1` | Say that a proxy ends TLS in front of the app (not needed with `--tls`): the cookie is then `Secure` and named `__Host-sid` |
+
+Ctrl+C or SIGTERM stops it cleanly: open requests have 8 seconds to finish ([`server`](../server/README.md#sigterm-and-ctrlc)). A second one ends it at once.
 
 Open <http://127.0.0.1:8080/> in a browser, or use these commands in another terminal. `-c` and `-b` keep the cookie in a file:
 
@@ -70,7 +72,7 @@ A form shows a `429` or `503` the way it shows any refusal: the page again with 
 
 ## What is stored
 
-One file, three tables, every value a `?` parameter:
+One file with three tables. [`src/store.rt`](src/store.rt) declares them with [`orm`](../orm/README.md), which writes the SQL and never puts a value in it:
 
 | Table | Holds |
 |---|---|
@@ -87,7 +89,7 @@ The cookie is `sid=VALUE` (`__Host-sid` over TLS), `HttpOnly`, `SameSite=Lax` an
 - **No CSRF token.** `SameSite=Lax` keeps the cookie off a cross-site POST, and a request that changes something is refused when its `Origin` is not its own `Host`. A browser that sends neither is not covered.
 - **No password reset, no email, no change of password or name, no way to delete an account.**
 - **No concurrency beyond one lock.** One request at a time touches the database, and each commit writes the whole file, so it suits an app's own small data (at most `MAX_USERS` accounts and `MAX_NOTES` notes each).
-- **A panic ends the program under Rattle**, and `server` can only answer 500 for it under `rustc`. So nothing in this crate unwraps, indexes or asserts on request data, and two tests read the sources for those words: a scan by line, and [`no-panic`](../no-panic/README.md), which skips comments and strings and finds `unwrap_err`, `debug_assert` and the like. Both are scans, not proofs: overflow, a division by zero and a panic inside a crate that the handlers call are not found.
+- **A panic ends the program**, and `server` cannot answer 500 for it. So nothing in this crate unwraps, indexes or asserts on request data, and two tests read the sources for those words: a scan by line, and [`no-panic`](../no-panic/README.md), which skips comments and strings and finds `unwrap_err`, `debug_assert` and the like. Both are scans, not proofs: overflow, a division by zero and a panic inside a crate that the handlers call are not found.
 
 ## Tests
 
@@ -96,4 +98,4 @@ stack/test.sh notes
 python3 -B stack/controls.py notes
 ```
 
-The tests go through the real routes, `server::handle` and a real database file, and cover each line of the crate doc in `src/lib.rs`: sign up, a taken name, a weak password, a wrong password, sign in and out, a note for each account, another account's note being 404, a forged, other-key, renamed, doubled or expired cookie, a session the database forgot, notes that survive a restart, a request with no session, a request from another site, the caps, the escaping of notes, a database that fails, the limit on attempts for each address (and that a proxy's header is believed only when named), the cap on hashing at once, the delay for a name that keeps its password wrong, and requests made to hit every route with odd bodies and ids. The controls plant one mistake each (a dropped owner check, a cookie without `HttpOnly`, a session that is not ended, a database that forgets at start, and so on).
+The tests go through the real routes, `server::handle` and a real database file, and cover each line of the crate doc in `src/lib.rt`: sign up, a taken name, a weak password, a wrong password, sign in and out, a note for each account, another account's note being 404, a forged, other-key, renamed, doubled or expired cookie, a session the database forgot, notes that survive a restart, a request with no session, a request from another site, the caps, the escaping of notes, a database that fails, the limit on attempts for each address (and that a proxy's header is believed only when named), the cap on hashing at once, the delay for a name that keeps its password wrong, and requests made to hit every route with odd bodies and ids. The controls plant one mistake each (a dropped owner check, a cookie without `HttpOnly`, a session that is not ended, a database that forgets at start, and so on).

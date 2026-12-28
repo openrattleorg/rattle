@@ -4,8 +4,8 @@
 
 Requires an Android SDK with platform android-36, build-tools 36.0.0,
 platform-tools, emulator, cmdline-tools and system image
-system-images;android-36;default;arm64-v8a, plus javac/keytool and rustc with
-the wasm32-unknown-unknown target. Everything built, including the throwaway
+system-images;android-36;default;arm64-v8a, plus javac/keytool and a Rattle
+that builds for the browser. Everything built, including the throwaway
 debug keystore and a private AVD, lives in a temporary directory outside the repo.
 """
 

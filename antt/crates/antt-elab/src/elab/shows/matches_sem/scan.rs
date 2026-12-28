@@ -350,43 +350,7 @@ pub(crate) fn spell_where(
 
 /// Whether an `elim` stands there. Unless it is flat, the clause that holds it is read again (13.11).
 pub(crate) fn holds_an_elim(ast: &Ast, ty: TmRef, clauses: &[Clause]) -> bool {
-    holds(ast, ty, clauses, |t| matches!(t, Tm::Elim { .. }))
-}
-
-/// Whether a term that is `wanted` stands in `t`, itself included. (By a loop: a term is as deep as the text makes it.)
-fn term_holds(ast: &Ast, t: TmRef, wanted: &dyn Fn(&Tm) -> bool) -> bool {
-    let (mut work, mut kids) = (vec![t], Vec::new());
-    while let Some(r) = work.pop() {
-        if wanted(ast.get(r)) {
-            return true;
-        }
-        ast.children(r, &mut kids);
-        work.append(&mut kids);
-    }
-    false
-}
-
-/// Whether a term that is `wanted` stands in the signature `ty`, in the body of one of `clauses`, or anywhere in their `where` blocks.
-/// A `where` item that is neither a function nor an `open` line counts as holding one.
-fn holds(ast: &Ast, ty: TmRef, clauses: &[Clause], wanted: impl Fn(&Tm) -> bool) -> bool {
-    let in_term = |ast: &Ast, t: TmRef| term_holds(ast, t, &wanted);
-    let mut todo = vec![(ast, ty, clauses)];
-    while let Some((ast, ty, clauses)) = todo.pop() {
-        if in_term(ast, ty) || clauses.iter().any(|c| in_term(ast, c.body)) {
-            return true;
-        }
-        for g in clauses.iter().flat_map(|c| &c.where_) {
-            match &g.kind {
-                crate::scope::ScopedKind::Function { ty, clauses, .. } => {
-                    todo.push((&g.ast, *ty, clauses))
-                }
-                // (a name and projections)
-                crate::scope::ScopedKind::Open { .. } => {}
-                _ => return true,
-            }
-        }
-    }
-    false
+    crate::elab::scan::holds(ast, ty, clauses, |t| matches!(t, Tm::Elim { .. }))
 }
 
 /// Every binder token of a pattern, in source order: the order in which the scope checker brings them into scope.

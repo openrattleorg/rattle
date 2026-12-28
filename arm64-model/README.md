@@ -30,9 +30,9 @@ has no dependencies beyond Lean core. Tracking issue:
 - `NOP`, `YIELD` and `DMB ISH`, which change nothing that one thread sees
 - `ADDS`/`SUBS`, immediate and register (LSL only), which set NZCV;
   `CMP` and `CMN` are these with `Rd = 31`
-- `AND`/`ORR`/`EOR`/`ANDS`, shifted register (LSL only); `MOV Xd, Xm`
-  is `ORR Xd, XZR, Xm` and `TST` is `ANDS` with `Rd = 31`; also `ORN`, so
-  `MVN`
+- `AND`/`ORR`/`EOR`/`ANDS` and `BIC`/`ORN`/`EON`/`BICS`, shifted register
+  (LSL only). `MOV Xd, Xm` is `ORR Xd, XZR, Xm`, `MVN Xd, Xm` is
+  `ORN Xd, XZR, Xm` and `TST` is `ANDS` with `Rd = 31`
 - `B.cond` (all sixteen condition codes), `CBZ`/`CBNZ`, `TBZ`/`TBNZ`
 - `AND`/`ORR`/`EOR`/`ANDS`, immediate: any 64-bit bitmask immediate
   (`and x0, x1, #0xff`, `mov x0, #0x5555555555555555`, `tst x1, #0xf0`);
@@ -42,7 +42,7 @@ has no dependencies beyond Lean core. Tracking issue:
   left by 0 to 4 (so `add x0, x1, w2, sxtw #3` and `add sp, sp, x1`)
 
 - In double and single precision: `FADD`, `FSUB`, `FMUL`, `FDIV`, `FMADD`,
-  `FMAX`/`FMIN`, `FMAXNM`/`FMINNM`, `FABS`, `FNEG`, `FSQRT`,
+  `FMSUB`, `FNMADD`, `FMAX`/`FMIN`, `FMAXNM`/`FMINNM`, `FABS`, `FNEG`, `FSQRT`,
   `FRINTN`/`FRINTP`/`FRINTM`/`FRINTZ`/`FRINTA`, `FCMP` of two registers,
   `FCVT` between the two, `FMOV` to and from a general register, and
   `FCVTZS`/`FCVTZU`/`SCVTF`/`UCVTF` with W and X registers
@@ -79,13 +79,12 @@ immediate (so `and sp, x1, #0xfffffffffffffff0`). Everywhere else it is XZR: rea
 yield zero and writes are discarded. An SP that is not 16-byte aligned is
 not checked; hardware faults on a load or store through one.
 
-Out of scope: other 32-bit variants, shifted-register
-forms beyond LSL, the inverted logical forms `BIC`, `EON` and `BICS`,
+Out of scope: other 32-bit variants, shifted-register forms beyond LSL,
 other loads and stores (`LDNP`/`STNP`, sign-extending loads, register
 offsets, pre- and post-index `LDR`/`STR`), exclusive loads and stores and
 `CLREX` (the state has no monitor), other orderings of the atomic forms, the
 rest of the system instructions, floating point in half precision and on
-vectors, `FMSUB`, `FNMADD`, `FCSEL`, `FCMPE` and the other floating-point and
+vectors, `FCSEL`, `FCMPE` and the other floating-point and
 SIMD forms not listed above, and faults, including
 the SP alignment fault and that of an atomic form at an unaligned address.
 
@@ -125,5 +124,10 @@ The cases stay inside the model's scope: no faults, except the one of a branch
 to where nothing is mapped. Plain loads and stores also go to unaligned
 addresses, and the atomic ones only to aligned ones. An instruction that this
 model does not have is not compared.
+
+The same model also runs [32 whole functions](test/hardware/README.md#replay-whole-functions)
+from A64 Crosscheck. A clean `lake build` replays 1,024 calls, including
+conditional branches and 32 nested calls. The `models` workflow runs this
+offline test whenever `arm64-model/` changes.
 
 A comparison with Sail-arm is not done yet. Tracked in #7.

@@ -18,9 +18,10 @@ use cli::header::Kind;
 use limits::CompilationConfig;
 use mir_library::Bodies;
 use pool::Pool;
+use ptx::Target;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: emit_ptx --crate-name NAME --output FILE BODIES...";
+const USAGE: &str = "usage: emit_ptx [--target sm_70|sm_80|sm_90] --crate-name NAME --output FILE BODIES...";
 
 #[unconfined]
 fn main() -> ExitCode {
@@ -34,11 +35,13 @@ fn main() -> ExitCode {
 #[unconfined]
 fn run(words: &[String]) -> Result<(), String> {
     let (mut name, mut output, mut paths) = (None, None, Vec::new());
+    let mut target = Some("sm_70");
     let mut rest = words.iter();
     while let Some(word) = rest.next() {
         match word.as_str() {
             "--crate-name" => name = rest.next(),
             "--output" => output = rest.next(),
+            "--target" => target = rest.next().map(|it| it.as_str()),
             option if option.starts_with("--") => {
                 return Err(format!("error: there is no option `{option}`\n{USAGE}"));
             }
@@ -49,6 +52,13 @@ fn run(words: &[String]) -> Result<(), String> {
         return Err(String::from(USAGE));
     };
     disk::remove_old_output(output)?;
+    let target = match target {
+        Some("sm_70") => Target::Sm70,
+        Some("sm_80") => Target::Sm80,
+        Some("sm_90") => Target::Sm90,
+        Some(other) => return Err(format!("error: unsupported PTX target `{other}`\n{USAGE}")),
+        None => return Err(String::from(USAGE)),
+    };
 
     let limits = CompilationConfig::default();
     let mut crates = Vec::new();
@@ -56,6 +66,6 @@ fn run(words: &[String]) -> Result<(), String> {
         let (_, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
         crates.push(bodies);
     }
-    let text = ptx::compile(name, crates, limits, &Pool::new(1)).map_err(|error| format!("error: {error}"))?;
+    let text = ptx::compile(name, crates, limits, &Pool::new(1), target).map_err(|error| format!("error: {error}"))?;
     disk::write(output, text.as_bytes())
 }

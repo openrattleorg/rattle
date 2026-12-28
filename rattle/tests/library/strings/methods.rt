@@ -1,0 +1,154 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The methods of `str` and `String` that #881 added, each against what Rust's own library prints.
+
+use std::borrow::Cow;
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
+
+#[allow(deprecated)]
+fn renamed() {
+    let text = "  é\tà b \n";
+    println!("{:?} {:?}", text.trim_left(), text.trim_right());
+    println!(
+        "{:?} {:?}",
+        "xxaxbxx".trim_left_matches('x'),
+        "xxaxbxx".trim_right_matches("xx")
+    );
+    println!("{:?}", "abcab".trim_left_matches(|c: char| c != 'c'));
+    let lines: Vec<&str> = "one\r\ntwo\n\nthree".lines_any().collect();
+    println!("{lines:?}");
+    let back: Vec<&str> = "one\ntwo\n".lines_any().rev().collect();
+    println!("{back:?}");
+    let word = "héllo";
+    for (start, end) in [(1, 3), (0, 0), (2, 3), (3, 1), (0, 6)] {
+        println!("{start} {end} {:?}", between(word, start, end));
+    }
+}
+
+/// The checks that make the call safe.
+#[allow(deprecated)]
+fn between(word: &str, start: usize, end: usize) -> Option<&str> {
+    if start <= end && word.is_char_boundary(start) && word.is_char_boundary(end) {
+        Some(unsafe { word.slice_unchecked(start, end) })
+    } else {
+        None
+    }
+}
+
+fn bounds() {
+    let text = "aé漢b";
+    let pairs: [(Bound<usize>, Bound<usize>); 10] = [
+        (Unbounded, Unbounded),
+        (Included(1), Excluded(3)),
+        (Included(1), Included(2)),
+        (Excluded(0), Unbounded),
+        (Excluded(2), Included(5)),
+        (Included(2), Excluded(3)),
+        (Included(4), Excluded(2)),
+        (Unbounded, Included(7)),
+        (Excluded(7), Unbounded),
+        (Excluded(usize::MAX), Unbounded),
+    ];
+    for pair in pairs {
+        println!("{pair:?} {:?}", text.get(pair));
+    }
+    println!(
+        "{:?} {:?}",
+        &text[(Included(3), Unbounded)],
+        &text[(Excluded(0), Included(2))]
+    );
+    let owned = String::from(text);
+    println!("{:?}", &owned[(Unbounded, Excluded(1))]);
+}
+
+fn other_ends() {
+    for text in ["a,b,", "a,b", ",", "", ",,a,,", "é,à,"] {
+        let parts: Vec<&str> = text.rsplit_terminator(',').rev().collect();
+        let mut both = text.rsplit_terminator(',');
+        let (last, first, rest) = (both.next(), both.next_back(), both.collect::<Vec<&str>>());
+        println!("{text:?} {parts:?} {last:?} {first:?} {rest:?}");
+    }
+    let mut found = "xaybzc".rsplit_terminator(|c: char| c.is_ascii_lowercase() && c < 'd');
+    println!(
+        "{:?} {:?} {:?} {:?}",
+        found.next_back(),
+        found.next(),
+        found.next_back(),
+        found.next()
+    );
+}
+
+fn decoding() {
+    let little = [
+        0x34, 0xD8, 0x1E, 0xDD, 0x6d, 0x00, 0x75, 0x00, 0x73, 0x00, 0x69, 0x00, 0x63, 0x00,
+    ];
+    let big: Vec<u8> = little
+        .chunks(2)
+        .flat_map(|pair| [pair[1], pair[0]])
+        .collect();
+    println!(
+        "{:?} {:?}",
+        String::from_utf16le(&little).ok(),
+        String::from_utf16be(&big).ok()
+    );
+    println!(
+        "{:?} {:?}",
+        String::from_utf16le(&little[..3]).ok(),
+        String::from_utf16be(&big[..13]).ok()
+    );
+    println!("{:?}", String::from_utf16le(&[0x00, 0xD8, 0x69, 0x00]).ok());
+    let bad = [
+        0x34, 0xD8, 0x1E, 0xDD, 0x6d, 0x00, 0x1E, 0xDD, 0x69, 0x00, 0x34, 0xD8,
+    ];
+    println!("{:?}", String::from_utf16le_lossy(&bad));
+    println!("{:?}", String::from_utf16le_lossy(&bad[..11]));
+    println!("{:?}", String::from_utf16le_lossy(&bad[..1]));
+    let bad_big: Vec<u8> = bad.chunks(2).flat_map(|pair| [pair[1], pair[0]]).collect();
+    println!("{:?}", String::from_utf16be_lossy(&bad_big));
+    println!("{:?}", String::from_utf16be_lossy(&bad_big[..9]));
+    println!(
+        "{:?} {:?}",
+        String::from_utf16le(&[]).ok(),
+        String::from_utf16be_lossy(&[])
+    );
+}
+
+fn drains() {
+    let mut source = String::from("abcdef");
+    {
+        let mut drain = source.drain(1..5);
+        drain.next();
+        let text: &str = drain.as_ref();
+        let bytes: &[u8] = drain.as_ref();
+        println!("{text:?} {bytes:?}");
+    }
+    println!("{source:?}");
+}
+
+fn boxes() {
+    let parts: Vec<Box<str>> = vec!["ab".into(), "".into(), "é".into()];
+    let mut joined: String = parts.clone().into_iter().collect();
+    println!("{joined:?}");
+    joined.extend(parts.clone());
+    joined.extend(Some(Box::<str>::from("!")));
+    println!("{joined:?}");
+
+    let from_strings: Box<str> = (1..4).map(|it| it.to_string()).collect();
+    let from_cows: Box<str> = [Cow::Borrowed("x"), Cow::Owned(String::from("y"))]
+        .into_iter()
+        .collect();
+    let none: Box<str> = Vec::<String>::new().into_iter().collect();
+    println!("{from_strings:?} {from_cows:?} {none:?} {}", parts.len());
+}
+
+fn main() {
+    renamed();
+    bounds();
+    other_ends();
+    decoding();
+    drains();
+    boxes();
+}

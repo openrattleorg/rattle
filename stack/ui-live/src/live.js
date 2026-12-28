@@ -31,8 +31,16 @@ export function connect(host, url, {retry = 1000} = {}) {
         socket.binaryType = "arraybuffer";
         socket.onopen = () => socket.send(JSON.stringify(session ? {session} : {}));
         socket.onmessage = message => receive(JSON.parse(message.data));
-        socket.onclose = () => {
+        socket.onclose = event => {
             waiting = false;
+            if (event && event.code === 1000 && event.reason === "the session moved") {
+                stopped = true;
+                clearTimeout(timer);
+                timer = null;
+                queue.length = 0;
+                edited = null;
+                for (const type of KINDS) host.removeEventListener(type, handle);
+            }
             if (!stopped) timer = setTimeout(open, retry);
         };
     }
@@ -42,8 +50,9 @@ export function connect(host, url, {retry = 1000} = {}) {
         seq = frame.seq;
         if (frame.tree !== undefined) host.replaceChildren(build(host.ownerDocument, frame.tree, childSpace(host)));
         else for (const change of frame.patches) apply(host, change);
-        // A refused edit can leave the model unchanged with no patches.
-        if (edited && host.contains(edited) && !queue.some(queued => queued.target === edited)) syncField(edited);
+        // A refused edit can leave the model unchanged with no patches, so restore
+        // the field unless a newer input for it is still waiting to be sent.
+        if (edited && host.contains(edited) && !queue.some(queued => queued.type === "input" && queued.target === edited)) syncField(edited);
         edited = null;
         waiting = false;
         next();

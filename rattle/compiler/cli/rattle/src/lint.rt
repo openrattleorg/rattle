@@ -1,7 +1,8 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Warns about what a crate has and never uses, and about its uses of what it calls deprecated.
+//! Warns about what a crate has and never uses, about its uses of what it calls deprecated, and about
+//! code and names that aren't written as they usually are.
 //! It knows no types. A name counts as used wherever else its word is written, except in a comment, so
 //! each warning is meant to be right, and some unused things get none.
 
@@ -10,8 +11,10 @@ mod deprecated;
 mod imports;
 mod levels;
 mod mutable;
+mod names;
 mod page;
 mod results;
+mod style;
 mod tokens;
 
 use base::{ItemId, SourceFile, Span};
@@ -23,13 +26,15 @@ use deprecated::{Deprecated, add_deprecated_uses};
 use imports::add_unused_imports;
 use levels::{Expectation, Level, Lint, level_of};
 use mutable::{add_unused_mut, assigns};
+use names::{add_long_types, add_names, add_variable_names};
 use page::{Entry, Expected, Page, Place, end_of, start_of};
 use pool::Pool;
 use results::add_unused_results;
 use std::collections::HashMap;
 use std::io::Write;
+use style::{Code, add_style};
 use syntax::{
-    AnyNode, Attribute, Form, Function, Ident, Item, ItemKind, List, Parameter, PatternKind,
+    AnyNode, Attribute, Body, Form, Function, Ident, Item, ItemKind, List, Parameter, PatternKind,
     Scratch, TokenKind, Visibility,
 };
 use tokens::{Tokens, bare, is_name, only_reads};
@@ -77,6 +82,11 @@ pub fn run(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
         add_deprecated_uses(page, &items, &deprecated, &mut findings);
         for &entry in &page.items {
             let span = entry.item.span();
+            let tokens = Tokens::within(page.text, start_of(span), end_of(span));
+            add_names(entry, tokens.as_ref(), &mut findings);
+            if let Some(tokens) = &tokens {
+                add_long_types(page, entry, tokens, &mut findings);
+            }
             let ItemKind::Function(function) = entry.item.kind() else {
                 if let ItemKind::Macro { .. }
                 | ItemKind::MacroRules { .. }
@@ -91,13 +101,22 @@ pub fn run(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
                 fulfilled.append(&mut page.expectations_around(span));
                 continue;
             }
-            let bound = bound_by(page, function, &mut scratch, &mut doubts)?;
-            if let Some(tokens) = Tokens::within(page.text, start_of(span), end_of(span)) {
+            let body = read_body(page, function, &mut scratch)?;
+            let (bound, definite) = bound_by(function, body.as_ref(), &mut doubts);
+            add_variable_names(page, &bound, &definite, &items, &mut findings);
+            if let Some(tokens) = &tokens {
                 add_unused_variables(page, entry.item, &bound, &mut findings);
-                add_doubtful_variables(&bound, &tokens, &items, &mut doubts);
-                add_hidden_code(&tokens, &mut doubts);
-                add_unused_mut(page, &tokens, &mut findings, &mut doubts);
-                add_unused_results(entry, &tokens, &items, &mut findings);
+                add_doubtful_variables(&bound, tokens, &items, &mut doubts);
+                add_hidden_code(tokens, &mut doubts);
+                add_unused_mut(page, tokens, &mut findings, &mut doubts);
+                add_unused_results(entry, tokens, &items, &mut findings);
+                if let Some((start, body)) = &body {
+                    let code = Code {
+                        root: body.root(),
+                        start: *start,
+                    };
+                    add_style(page, tokens, code, is_test(entry.item), &mut findings);
+                }
                 for index in 0..tokens.len() {
                     if tokens.is_in_macro(index)
                         && let Some(token) = tokens.get(index)
@@ -271,49 +290,80 @@ fn are_harmless(attributes: List<'_, Attribute<'_>>) -> bool {
 
 #[never_panics]
 fn span_of(start: usize, text: &str) -> Span {
-    Span::new(u32::try_from(start).unwrap_or(u32::MAX), u32::try_from(text.len()).unwrap_or(0))
+    Span::new(
+        u32::try_from(start).unwrap_or(u32::MAX),
+        u32::try_from(text.len()).unwrap_or(0),
+    )
+}
+
+/// The function's body, if it has one, and where it starts.
+#[never_panics]
+fn read_body<'a>(
+    page: &Page<'_>,
+    function: Function<'a>,
+    scratch: &mut Scratch,
+) -> Result<Option<(u32, Body<'a>)>, String> {
+    let Some(text) = function.body() else {
+        return Ok(None);
+    };
+    let start = text.span().start();
+    match syntax::parse_body_text(text, scratch) {
+        Ok(body) => Ok(Some((start, body))),
+        Err((span, _)) => {
+            let module = page.module;
+            let span = Span::new(start.saturating_add(span.start()), span.len());
+            Err(unread(module.path(), module.source(), span))
+        }
+    }
+}
+
+#[never_panics]
+fn is_test(item: Item<'_>) -> bool {
+    let attributes = item.attributes();
+    (0..attributes.len()).any(|at| attributes
+        .get(at)
+        .is_some_and(|it| it.name().as_str() == "test"))
 }
 
 /// Where each name is that it binds: its parameters', and those of each pattern in its body.
+/// The second list holds the parameter bindings whose name is not likely a constant or variant pattern.
 #[never_panics]
 fn bound_by(
-    page: &Page<'_>,
     function: Function<'_>,
-    scratch: &mut Scratch,
+    body: Option<&(u32, Body<'_>)>,
     doubts: &mut Vec<Doubt>,
-) -> Result<Vec<Span>, String> {
-    let Some(text) = function.body() else {
-        return Ok(Vec::new());
-    };
-    let start = text.span().start();
-    let body = match syntax::parse_body_text(text, scratch) {
-        Ok(body) => body,
-        Err((span, _)) => {
-            let module = page.module;
-            return Err(unread(
-                module.path(),
-                module.source(),
-                Span::new(start.saturating_add(span.start()), span.len()),
-            ));
-        }
-    };
-
-    let mut names = Vec::new();
+) -> (Vec<Span>, Vec<Span>) {
     let parameters = function.parameters();
+    let mut names = Vec::new();
+    let mut definite = Vec::new();
     for index in 0..parameters.len() {
-        if let Some(Parameter::Pattern { pattern, .. }) = parameters.get(index) {
+        if let Some(Parameter::Pattern { pattern, ty }) = parameters.get(index) {
             match pattern.kind() {
-                PatternKind::Path(path) => names.extend(path.as_ident().map(|it| it.span())),
-                PatternKind::Binding { name, .. } => names.push(name.span()),
+                PatternKind::Path(path) => {
+                    if let Some(name) = path.as_ident() {
+                        names.push(name.span());
+                        if ty.is_some() {
+                            definite.push(name.span());
+                        }
+                    }
+                }
+                PatternKind::Binding { name, .. } => {
+                    names.push(name.span());
+                    definite.push(name.span());
+                }
                 PatternKind::Wildcard => {}
                 _ => doubts.push((Lint::UnusedVariables, start_of(pattern.span()))),
             }
         }
     }
+    // A declaration without a body still has typed parameters to name, but no uses to check.
+    let Some((start, body)) = body else {
+        return (Vec::new(), definite);
+    };
     for it in bound_in(body.root()) {
         names.push(Span::new(start.saturating_add(it.start()), it.len()));
     }
-    Ok(names)
+    (names, definite)
 }
 
 #[never_panics]
@@ -358,9 +408,12 @@ fn add_doubtful_variables(
             continue;
         }
         let same = |at: &usize| bare(tokens.text(*at)) == name;
-        let bound_here = (0..tokens.len()).filter(|at| same(at) && is_bound(*at)).count();
-        let is_read =
-            (0..tokens.len()).any(|at| same(&at) && !is_bound(at) && may_read(tokens, at));
+        let bound_here = (0..tokens.len())
+            .filter(|at| same(at) && is_bound(*at))
+            .count();
+        let is_read = (0..tokens.len()).any(|at| same(&at)
+            && !is_bound(at)
+            && may_read(tokens, at));
         if (bound_here != 1 || !is_read || !items.named(name).is_empty())
             && let Some(token) = tokens.get(index)
         {

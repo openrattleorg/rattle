@@ -34,7 +34,7 @@ The machine was **shared and busy**: other agents were building and proving at t
 
 ## The programs
 
-Both print one line.
+Both print one line. The Rust half was timed once, on the machine above. Its numbers stay here as a record; this repository no longer holds or builds it.
 
 [`examples/hello-world-timing/rattle/src/main.rt`](../examples/hello-world-timing/rattle/src/main.rt), in the Rust dialect with no contract:
 
@@ -46,7 +46,7 @@ fn main() {
 }
 ```
 
-[`examples/hello-world-timing/rust/src/main.rs`](../examples/hello-world-timing/rust/src/main.rs):
+The Rust program that was timed:
 
 ```rust
 fn main() {
@@ -72,10 +72,6 @@ build/rattle build --unproved --crate-name hello --output /tmp/hello-rattle \
 # Build and prove the program and the libraries under it; the executable is the verdict's.
 bazel --batch build //examples/hello-world-timing/rattle
 bazel-bin/examples/hello-world-timing/rattle/rattle
-
-# Rust.
-rustc --edition 2024 -o /tmp/hello-rust examples/hello-world-timing/rust/src/main.rs
-(cd examples/hello-world-timing/rust && cargo build)
 ```
 
 On this machine Bazel runs only under `flock -o …/bazel.lock bazel --batch …`, and the commands above were run that way. [`measure.sh`](../examples/hello-world-timing/measure.sh) does all of the measuring below, one scenario at a time:
@@ -84,7 +80,7 @@ On this machine Bazel runs only under `flock -o …/bazel.lock bazel --batch …
 examples/hello-world-timing/measure.sh SCENARIO 5   # scenarios are listed in the script
 ```
 
-For each run it records the wall clock, the user and system CPU time and the largest process's memory (all from `getrusage`, in [`run_timed.py`](../examples/hello-world-timing/run_timed.py), because `/usr/bin/time` only shows hundredths of a second), and the peak memory of every process of that run together (the `memory.peak` of a transient `systemd-run --user --scope`). Rust is built with a plain `cc` and GNU ld, without the `sccache` wrapper and the mold linker that this machine's `~/.cargo/config.toml` sets; the script points `CARGO_HOME` at an empty folder.
+For each run it records the wall clock, the user and system CPU time and the largest process's memory (all from `getrusage`, in [`run_timed.py`](../examples/hello-world-timing/run_timed.py), because `/usr/bin/time` only shows hundredths of a second), and the peak memory of every process of that run together (the `memory.peak` of a transient `systemd-run --user --scope`). Rust was built with a plain `cc` and GNU ld, without the `sccache` wrapper and the mold linker that this machine's `~/.cargo/config.toml` sets, and with `CARGO_HOME` at an empty folder.
 
 The raw numbers are in [`results/measurements-1.tsv`](../examples/hello-world-timing/results/measurements-1.tsv) and [`results/measurements-2.tsv`](../examples/hello-world-timing/results/measurements-2.tsv), one line per run: scenario, run, wall s, user s, sys s, largest process KiB, all processes together KiB, load average.
 

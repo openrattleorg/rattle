@@ -1,4 +1,6 @@
 """tools/maintainer/land-pr.sh checks the reviewed commit before it runs anything from the PR."""
+import ast
+import json
 import os
 import re
 import shutil
@@ -6,12 +8,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
-MAINTAINER = Path(__file__).resolve().parents[2] / "tools/maintainer"
+ROOT = Path(__file__).resolve().parents[2]
+MAINTAINER = ROOT / "tools/maintainer"
 LAND = MAINTAINER / "land-pr.sh"
 sys.path.insert(0, str(MAINTAINER))
 import ci_ok  # noqa: E402
+import why_red  # noqa: E402
+from test_tree_checks import with_one_check  # noqa: E402
 
 
 class Order(unittest.TestCase):
@@ -26,7 +32,7 @@ class Order(unittest.TestCase):
 
     def test_generated_conflicts_resolve_themselves(self):
         text = LAND.read_text(encoding="utf-8")
-        block = text[text.index("if ! git merge -q --no-edit origin/main; then"):]
+        block = text[text.index("if ! git -c merge.conflictStyle=merge merge -q --no-edit origin/main; then"):]
         block = block[:block.index("\nfi\n")]
         self.assertNotIn("FORK-CHANGES.md", text)
         self.assertIn("grep -vxF -e FORK-CHANGES.yaml -e MISTAKES.yaml -e REDTEST-CHECKLIST.yaml", block)
@@ -39,6 +45,69 @@ class Order(unittest.TestCase):
         self.assertLess(block.index("def keep_both"), block.index("fork_changes.py --tidy"))
         self.assertLess(block.index("fork_changes.py --tidy"), block.index("git add FORK-CHANGES.yaml"))
 
+    def test_the_site_paths_are_the_same_set_as_the_pages_workflow(self):
+        """Every input pages.yml builds the page from must also make land-pr.sh publish it."""
+        text = LAND.read_text(encoding="utf-8")
+        found = re.search(r"^page_paths='([^']+)'$", text, re.M)
+        self.assertIsNotNone(found, "land-pr.sh has no page_paths pattern")
+        pattern = found.group(1)
+        self.assertIn('git -c core.quotePath=false diff --name-only "$main_before" HEAD | grep -qE "$page_paths"', text)
+        workflow = (ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8")
+        paths = json.loads(re.search(r"^    paths: (\[.*\])$", workflow, re.M).group(1))
+        for glob in paths:
+            with self.subTest(glob=glob):
+                self.assertIsNotNone(re.search(pattern, glob.replace("**", "x/y")), glob)
+        for other in ("README.md", ".github/scripts/other.py", ".github/workflows/check.yml",
+                      "tools/site-stats/other.json", "FUNCTIONALITY-CHECKLIST.yaml.bak", "sitewide/x"):
+            with self.subTest(other=other):
+                self.assertIsNone(re.search(pattern, other), other)
+
+    def test_the_page_builds_imported_scripts_are_listed(self):
+        """Every script the page build imports must be in both path lists."""
+        build = (ROOT / ".github/scripts/build_site.sh").read_text(encoding="utf-8")
+        pending = set(re.findall(r"\.github/scripts/(\w+\.py)", build))
+        required = set()
+        while pending:
+            name = pending.pop()
+            rel = f".github/scripts/{name}"
+            if rel in required:
+                continue
+            required.add(rel)
+            path = ROOT / rel
+            if not path.is_file():
+                continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                mods = []
+                if isinstance(node, ast.Import):
+                    mods = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    mods = [node.module]
+                for mod in mods:
+                    top = mod.split(".")[0]
+                    cand = f"{top}.py"
+                    if (ROOT / ".github/scripts" / cand).is_file():
+                        rel2 = f".github/scripts/{cand}"
+                        if rel2 not in required:
+                            pending.add(cand)
+        self.assertTrue(required, "no page-build scripts found in build_site.sh")
+        text = LAND.read_text(encoding="utf-8")
+        found = re.search(r"^page_paths='([^']+)'$", text, re.M)
+        self.assertIsNotNone(found, "land-pr.sh has no page_paths pattern")
+        pattern = found.group(1)
+        workflow = (ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8")
+        paths = json.loads(re.search(r"^    paths: (\[.*\])$", workflow, re.M).group(1))
+        for rel in sorted(required):
+            with self.subTest(script=rel):
+                self.assertIn(rel, paths, rel)
+                self.assertIsNotNone(re.search(pattern, rel), rel)
+
+    def test_the_page_diff_quotes_non_ascii_paths(self):
+        text = LAND.read_text(encoding="utf-8")
+        self.assertIn("git -c core.quotePath=false diff --name-only", text)
 
 def check(conclusion, status="completed", number=1, app=ci_ok.ACTIONS, name="ci-ok"):
     return {"id": number, "name": name, "status": status, "conclusion": conclusion, "app": {"id": app}}
@@ -84,6 +153,63 @@ class Verdict(unittest.TestCase):
         self.assertEqual(ci_ok.main(["a" * 40, "--wait"], lambda *_: [check("failure")], rerun=again.append), 1)
         self.assertEqual(len(again), 1)
 
+    def test_an_old_red_run_beside_a_green_one_judges_again(self):
+        """GitHub counts the last run of every check suite, so one from before the approval refused the merge (HTTP 405)."""
+        def of(suite, conclusion, number, status="completed"):
+            return {**check(conclusion, status, number, name="trusted-base"), "check_suite": {"id": suite}}
+        ask = ["a" * 40, "--check", "trusted-base", "--rerun", "--wait"]
+        for end, code in (("success", 0), ("failure", 1)):
+            old, cut, green = of(1, "failure", 1), of(2, "cancelled", 2), of(3, "success", 3)
+            answers = [[old, cut, green], [of(1, None, 4, "queued"), cut, green], [of(1, "success", 4), cut, green],
+                       [of(1, "success", 4), of(2, None, 5, "queued"), green], [of(1, "success", 4), of(2, end, 5), green]]
+            again = []
+            got = ci_ok.main(ask, lambda *_: answers.pop(0) if answers else self.fail("it asks for ever"), lambda _: None,
+                             rerun=again.append)
+            self.assertEqual((got, again), (code, [old, cut]), end)
+        again = []
+        self.assertEqual(ci_ok.main(ask[:3] + ask[4:], lambda *_: [old, cut, green], rerun=again.append), 0)
+        self.assertEqual(again, [])  # without --rerun nothing is started
+
+    def test_a_rerun_that_github_refused_is_asked_for_again(self):
+        """The run whose request failed stays red beside the newer one, so it must not count as judged."""
+        def of(suite, conclusion, number):
+            return {**check(conclusion, number=number, name="trusted-base"), "check_suite": {"id": suite}}
+        ask = ["a" * 40, "--check", "trusted-base", "--rerun", "--wait"]
+        old, green, asked = of(1, "failure", 1), of(2, "success", 2), []
+        def once_refused(run):
+            asked.append(run)
+            if len(asked) == 1:
+                raise OSError("HTTP 502")
+        got = ci_ok.main(ask, lambda *_: [of(1, "success", 3), green] if len(asked) > 1 else [old, green],
+                         lambda _: None, rerun=once_refused)
+        self.assertEqual((got, asked), (0, [old, old]))
+        asked.clear()
+        def refused(run):
+            asked.append(run)
+            raise OSError("HTTP 403")
+        self.assertEqual(ci_ok.main(ask, lambda *_: [old, green], lambda _: None, rerun=refused), 1)
+        self.assertEqual(len(asked), ci_ok.REFUSALS)
+
+    def test_a_run_that_never_starts_is_started_again(self):
+        """On 27 Dec 2026 GitHub failed to start a run, and the landing would have waited six hours for its check."""
+        def of(suite, conclusion, number):
+            return {**check(conclusion, number=number, name="trusted-base"), "check_suite": {"id": suite},
+                    "details_url": f"https://github.com/o/r/actions/runs/7{suite}/job/{number}"}
+        old, green = of(1, "failure", 1), of(2, "success", 2)
+        whole, now = [], [0]
+        def answer(*_):
+            return [of(1, "success", 3), green] if whole else [old, green]
+        def pass_time(seconds):
+            now[0] += seconds
+            self.assertLess(now[0], 3600, "it waits for ever")
+        got = ci_ok.main(["a" * 40, "--check", "trusted-base", "--rerun", "--wait"], answer, pass_time, lambda: now[0],
+                         rerun=lambda _: None, rerun_whole=whole.append)
+        self.assertEqual((got, whole), (0, [old]))
+        self.assertGreater(now[0], ci_ok.NO_START)
+        with unittest.mock.patch.object(ci_ok, "gh") as gh:
+            ci_ok.rerun_whole(old)
+        self.assertIn("/actions/runs/71/rerun", gh.call_args[0][2])
+
     def test_an_answer_github_did_not_give_is_no_pass(self):
         def down(*_):
             raise OSError("no network")
@@ -97,9 +223,15 @@ case "$*" in
   *mergeCommit*) git rev-parse origin/main ;;
   *pulls/7/reviews*) echo "[${REVIEWS:-[]}]" ;;
   *issues/7/timeline*) echo '[[]]' ;;
+  *context=owner-approved*) sh -c "${MEANWHILE:-:}" ;;
   *compare/*) echo '[{"total_commits": 0, "commits": []}]' ;;
   *--slurp*pulls/7) echo '[{"user": {"login": "author"}, "base": {"sha": "0"}}]' ;;
   *actions/jobs/*/rerun*) : > "$GH_LOG.again" ;;
+  *actions/runs[?]head_sha*) echo '[{"workflow_runs": '"${RUNS:-[]}"'}]' ;;
+  *actions/runs/5/jobs*) echo '[{"jobs": [{"name": "programs", "status": "completed", "conclusion": "failure", "steps": [1], "html_url": "u"}]}]' ;;
+  *annotations*) echo '[[{"annotation_level": "failure", "message": "Process completed with exit code 1."},
+    {"annotation_level": "failure", "message": "The box is   not ticked."}]]' ;;
+  *--slurp*check-runs*) echo '[{"check_runs": [{"id": 9, "name": "ci-ok", "conclusion": "failure", "app": {"id": 15368}}]}]' ;;
   *check-runs*) sha=${2#*commits/}; sha=${sha%%/*}; name=${2#*check_name=}; name=${name%%&*}
     case "$GREEN" in *"$sha"*|all) end=success ;; *) end=failure ;; esac
     [ "$name" = trusted-base ] && end=${TRUSTED:-success}
@@ -133,8 +265,9 @@ class Landing(unittest.TestCase):
         for name in re.findall(r"\.github/scripts/(\w+\.py)", LAND.read_text()):
             self.put(f".github/scripts/{name}", "")
         self.put("tools/maintainer/land-pr.sh", LAND.read_text())
-        shutil.copy2(MAINTAINER / "ci_ok.py", self.work / "tools/maintainer/ci_ok.py")
-        for name in ("keep_both.py", "review_hold.py"):
+        for name in ("ci_ok.py", "why_red.py"):
+            shutil.copy2(MAINTAINER / name, self.work / "tools/maintainer" / name)
+        for name in ("keep_both.py", "review_hold.py", "red_runs.py"):
             shutil.copy2(MAINTAINER.parents[1] / ".github/scripts" / name, self.work / ".github/scripts" / name)
         self.put("MAINTAINERS", "Core maintainers: @Ann @Bo\n")
         for name in ("FUNCTIONALITY-CHECKLIST.yaml", "REDTEST-CHECKLIST.yaml", "a"):
@@ -184,6 +317,37 @@ class Landing(unittest.TestCase):
         self.assertIn("is not merged", out.stderr)
         self.assertEqual(self.git("branch", "--list", "land-*"), "")
 
+    def test_a_refused_landing_ends_with_the_reason(self):
+        """Approved pull requests waited for a day behind "have not all passed"; only the check's log said why."""
+        out, _ = self.land(green="none")
+        self.assertIn("is not green: ci-ok: The box is not ticked.", out.stderr.splitlines()[-1])
+
+    def test_only_the_newest_run_of_a_check_gives_a_reason(self):
+        runs = [check("failure", number=1), check("success", number=2), check("failure", number=3, name="trusted-base"),
+                check("failure", number=4, name="other", app=1)]
+        notes = {3: [{"annotation_level": "warning", "message": "slow"},
+                     {"annotation_level": "failure", "message": why_red.SAYS_NOTHING + " 1."}]}
+        ask = lambda path: [{"check_runs": runs}] if path.startswith("commits/") else [notes[int(path.split("/")[1])]]
+        self.assertEqual(why_red.line("0" * 40, ask), "trusted-base")
+        notes[3][1]["message"] = "Tick the box."
+        runs.append(check("failure", number=3, name="box"))
+        self.assertEqual(why_red.line("0" * 40, ask), "box, trusted-base: Tick the box.")
+        self.assertEqual(why_red.reason([{"annotation_level": "failure", "message": "x" * 999}]), "x" * 237 + "...")
+
+    def test_a_red_run_of_another_workflow_stops_the_landing(self):
+        """#1652 and #1645 landed while programs and proofs beside ci-ok were red."""
+        out, merges = self.land(green="all", RUNS='[{"id": 5, "event": "pull_request", "path": ".github/workflows/x.yml",'
+                                ' "status": "completed", "conclusion": "failure", "run_started_at": "2026-12-24T08:00:00Z"}]')
+        self.assertEqual((merges, out.returncode), ([], 1), out.stderr)
+        self.assertIn("red: x.yml, programs: u", out.stderr)
+
+    def test_the_other_runs_are_waited_for_before_trusted_base_is_asked(self):
+        self.land(green="all")
+        runs = [n for n, c in enumerate(self.calls) if "actions/runs?head_sha" in c]
+        asked = [n for n, c in enumerate(self.calls) if "check_name=trusted-base" in c]
+        self.assertEqual(len(runs), 1)
+        self.assertLess(runs[0], min(asked))
+
     def both_change(self, path, base, mine, yours):
         """The pull request and main each change path, which the commit before both already has."""
         self.git("switch", "-q", "main")
@@ -215,11 +379,49 @@ class Landing(unittest.TestCase):
         self.assertIn("resolve these by hand", out.stderr)
         self.assertEqual(self.git("ls-remote", "origin", "topic").split()[0], self.reviewed)
 
+    def test_fork_changes_rows_that_both_sides_add_keep_both_with_zdiff3(self):
+        """zdiff3 writes its common section between the sides, which the resolver must not keep."""
+        self.git("config", "merge.conflictStyle", "zdiff3")
+        head = "files:\n"
+        base = '  - {"path": "a", "change": "edited", "why": "base"}\n'
+        mine = '  - {"path": "b", "change": "edited", "why": "mine"}\n'
+        yours = '  - {"path": "c", "change": "edited", "why": "yours"}\n'
+        self.both_change("FORK-CHANGES.yaml", head + base, head + base + mine, head + base + yours)
+        out, merges = self.land(green="all")
+        self.assertEqual((out.returncode, len(merges)), (0, 1), out.stderr)
+        self.git("fetch", "-q", "origin", "topic")
+        got = self.git("show", "FETCH_HEAD:FORK-CHANGES.yaml")
+        self.assertEqual(got, (head + base + mine + yours).rstrip("\n"))
+        for marker in ("<<<<<<<", "|||||||", "=======", ">>>>>>>"):
+            self.assertNotIn(marker, got)
+
     def test_a_green_commit_is_merged_at_that_commit(self):
         out, merges = self.land(green="all")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(len(merges), 1)
         self.assertIn(f"pulls/7/merge -f sha={self.reviewed}", merges[0])
+
+    def test_the_page_is_published_at_once_or_left_to_the_caller(self):
+        """Other landings waited eight minutes while the page asked GitHub about every fork."""
+        self.git("switch", "-q", "topic")
+        self.put("site/index.html", "1\n")
+        self.put("tools/maintainer/deploy-site.sh", '#!/bin/sh\necho "the page goes out"\n')
+        (self.work / "tools/maintainer/deploy-site.sh").chmod(0o755)
+        self.reviewed = self.commit("page")
+        self.git("push", "-q", "origin", "topic")
+        self.git("switch", "-q", "main")
+        first = self.git("rev-parse", "main")
+        merged = "git push -q origin origin/topic:main"  # what GitHub does at the merge
+        later = self.top / "later"
+        out, _ = self.land(green="all", MEANWHILE=merged, LAND_SITE_LATER=str(later))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("the page goes out", out.stdout)
+        self.assertEqual(later.read_text(), "7\n")
+        self.git("reset", "-q", "--hard", first)
+        self.git("push", "-q", "-f", "origin", "main")
+        out, _ = self.land(green="all", MEANWHILE=merged)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("the page goes out", out.stdout)
 
     def test_a_green_reviewed_commit_lands_without_a_new_push(self):
         self.move_main()
@@ -261,6 +463,29 @@ class Landing(unittest.TestCase):
         self.git("switch", "-q", "main")
         out, merges = self.land(green="all", REVIEWS=self.REQUEST)
         self.assertEqual((merges, out.returncode), ([], 1), out.stderr)
+
+    def test_main_that_moved_while_the_checks_ran_is_checked_with_the_pull_request(self):
+        """#1583 and #1608 were green apart; together they made main red (MISTAKES: green-apart-red-together)."""
+        with_one_check(self.work)   # refuses a tree with both b, which the pull request has, and c
+        self.commit("the check")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "topic")
+        self.git("merge", "-q", "main", "-m", "main")
+        self.reviewed = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", "origin", "topic")
+        self.git("switch", "-q", "main")
+        other = self.top / "other"
+        self.git("clone", "-q", "https://github.com/openrattleorg/rattle.git", str(other), cwd=self.top)
+        push = "cd '%s' && git pull -q && echo 1 > %s && git add -A && git commit -qm more && git push -q origin main"
+        # A change to main that goes well with it holds nothing up.
+        out, merges = self.land(green="all", MEANWHILE=push % (other, "d"))
+        self.assertEqual((len(merges), out.returncode), (1, 0), out.stderr)
+        self.log.unlink()
+        out, merges = self.land(green="all", MEANWHILE=push % (other, "c"))
+        self.assertEqual((merges, out.returncode), ([], 1), out.stderr)
+        self.assertIn("FAILED   not both", out.stderr)
+        self.assertIn("main moved", out.stderr)
+        self.assertEqual(self.git("branch", "--list", "land-*"), "")
 
     def test_no_landing_merges_with_administrator_rights(self):
         """22 of 60 merges passed a red or missing ci-ok this way (MISTAKES: admin-merge-skips-every-check)."""

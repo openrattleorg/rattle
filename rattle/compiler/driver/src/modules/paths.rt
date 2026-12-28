@@ -7,7 +7,7 @@ use super::{Child, LoadError, Module, Route};
 use base::ItemId;
 use resolve::{Extension, Unread};
 use std::collections::{HashMap, HashSet};
-use syntax::{ExprKind, Item, ItemKind, Kind, Literal, TokenKind, Walk};
+use syntax::{ExprKind, Item, ItemKind, Kind, TokenKind, Walk};
 
 type Failure = (String, LoadError);
 
@@ -36,7 +36,7 @@ impl Around {
     }
 }
 
-/// Each `mod name;`, whose file is yet to be found. `top` is the folder of the crate's root.
+/// Each `mod name;`, whose file is yet to be found. `top` is what [`top_of`] gives.
 pub(super) fn children_of(
     top: &str,
     parent: &Module,
@@ -59,7 +59,7 @@ pub(super) fn children_of(
         let outer = walk.context();
         let named = match parent.extension() {
             Extension::Rs => named_by(top, outer.start.as_str(), item),
-            Extension::Rt => Ok(None),
+            Extension::Rt | Extension::RtWithConditions => Ok(None),
         };
 
         let id = outer.id.child(name.as_str());
@@ -116,10 +116,14 @@ pub(super) fn children_of(
 }
 
 fn add_asked(top: &str, parent: &Module, outer: &Around, asked: &Asked, children: &mut Vec<Child>) {
-    if parent.extension() == Extension::Rs
+    if parent.extension() != Extension::Rt
         && let Some(all) = asked.get(&outer.id)
     {
         for it in all {
+            // Only a `.rs` file has a `#[path]`.
+            if it.path.is_some() && parent.extension() != Extension::Rs {
+                continue;
+            }
             children.extend(asked_child(top, parent, outer, it));
         }
     }
@@ -148,7 +152,7 @@ fn asked_child(top: &str, parent: &Module, outer: &Around, asked: &Unread) -> Op
 
 /// Adds each `mod name;` in a macro's rules or arguments.
 fn add_uncertain(parent: &Module, outer: &Around, item: Item<'_>, children: &mut Vec<Child>) {
-    if parent.extension() != Extension::Rs
+    if parent.extension() == Extension::Rt
         || !matches!(item.kind(), ItemKind::Macro { .. } | ItemKind::MacroRules { .. })
         || !item.written().as_str().contains("mod")
     {
@@ -189,7 +193,7 @@ fn named_by(top: &str, start: &str, item: Item<'_>) -> Result<Option<(String, St
         }
         if let Some(value) = attribute.value()
             && let ExprKind::Literal(token) = value.kind()
-            && let Ok(Literal::String(written)) = token.value()
+            && let Some(written) = token.string()
             && let Some(path) = plainly_within(top, start, written)
         {
             return Ok(Some((String::from(written), path)));
@@ -206,6 +210,19 @@ fn plainly_within(top: &str, start: &str, written: &str) -> Option<String> {
 
 pub(super) fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or(".", |parts| parts.0)
+}
+
+/// The folder that a crate's files are in: the one of its root, or the wider one that the build gives. That has
+/// to be a start of the root's path, as both are written.
+pub(super) fn top_of<'a>(wider: Option<&'a str>, root: &'a str) -> Option<&'a str> {
+    let inner = folder_of(root);
+    let Some(wider) = wider else {
+        return Some(inner);
+    };
+    let top = wider.strip_suffix("/").unwrap_or(wider);
+    let below = inner.strip_prefix(top)?;
+    let is_inside = below.is_empty() || below.starts_with("/");
+    (is_inside && !below.split('/').any(|part| part == "..")).then_some(top)
 }
 
 /// The path from a folder, with no `.` or `..` after `top`, unless it leaves `top`. So a crate reads only its

@@ -1,0 +1,126 @@
+//! Heat maps: a grid of cells, one for each series and label, shaded by
+//! value. A missing value has no fill, so it is easy to tell apart.
+
+#![dialect(Rust)]
+
+use crate::draw::{el, num, series, words_at};
+use crate::scale::Scale;
+use crate::{Chart, Words};
+use ui::element::{BuildError, Element};
+
+/// The room for row names left of the grid and for column labels below it.
+const LEFT: f64 = 64.0;
+const BELOW: f64 = 28.0;
+/// Room above and to the right.
+const EDGE: f64 = 16.0;
+/// The least room for a column label.
+const LABEL: f64 = 72.0;
+
+/// A coordinate with enough precision for dense grids.
+fn pos(value: f64) -> String {
+    format!("{}", (value * 1_000_000.0).round() / 1_000_000.0 + 0.0)
+}
+
+impl Chart {
+    /// The chart as a heat map: a shaded cell for each pair of a series and a
+    /// label.
+    pub fn heatmap(&self, words: &Words) -> Result<Element, BuildError> {
+        let (width, height) = (f64::from(self.width.max(160)), f64::from(self.height.max(120)));
+        let cols = self.labels.len().max(1);
+        let rows = self.series.len().max(1);
+        let cell_w = (width - LEFT - EDGE) / cols as f64;
+        let cell_h = (height - EDGE - BELOW) / rows as f64;
+        let scale = Scale::of(self.numbers(), false);
+        let shade = |value: f64| 0.1 + 0.9 * scale.share(value).clamp(0.0, 1.0);
+
+        let mut drawing = Vec::new();
+        for (row, data) in self.series.iter().enumerate() {
+            let y = EDGE + row as f64 * cell_h;
+            let mut cells = Vec::new();
+            for (col, value) in data.values.iter().enumerate() {
+                let x = LEFT + col as f64 * cell_w;
+                let (x_s, y_s, w_s, h_s) = (pos(x), pos(y), pos(cell_w), pos(cell_h));
+                let mut attrs = vec![
+                    ("data-part", "cell"),
+                    ("x", x_s.as_str()),
+                    ("y", y_s.as_str()),
+                    ("width", w_s.as_str()),
+                    ("height", h_s.as_str()),
+                    ("stroke", "currentColor"),
+                    ("stroke-opacity", "0.4"),
+                ];
+                let opacity;
+                if let Some(value) = value {
+                    opacity = num(shade(*value));
+                    attrs.push(("fill", "currentColor"));
+                    attrs.push(("fill-opacity", opacity.as_str()));
+                } else {
+                    attrs.push(("fill", "none"));
+                }
+                cells.push(el("rect", &attrs, Vec::new())?);
+            }
+            drawing.push(series(row, cells)?);
+            // Row name.
+            drawing.push(words_at("row", LEFT - 8.0, y + cell_h / 2.0 + 4.0, "end", &data.name)?);
+        }
+        // Column labels, as many as there is room for.
+        let every = (LABEL / cell_w).ceil().max(1.0) as usize;
+        for (col, label) in self.labels.iter().enumerate().step_by(every) {
+            let x = LEFT + (col as f64 + 0.5) * cell_w;
+            drawing.push(words_at("label", x, height - 8.0, "middle", label)?);
+        }
+        if self.numbers().next().is_none() {
+            drawing.push(words_at("missing", (LEFT + width - EDGE) / 2.0, (EDGE + height - BELOW) / 2.0, "middle", words.missing)?);
+        }
+
+        let legend = self.shade_legend(&scale, words)?;
+        self.figure("heatmap", drawing, legend, self.table(words)?)
+    }
+
+    /// A legend showing the shade for each tick of the scale.
+    fn shade_legend(&self, scale: &Scale, words: &Words) -> Result<Vec<Element>, BuildError> {
+        if self.numbers().next().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::new();
+        for tick in scale.ticks() {
+            let opacity = num(0.1 + 0.9 * scale.share(tick).clamp(0.0, 1.0));
+            let swatch = el(
+                "svg",
+                &[("data-part", "swatch"), ("viewBox", "0 0 32 16"), ("width", "32"), ("height", "16")],
+                vec![el(
+                    "rect",
+                    &[
+                        ("width", "32"),
+                        ("height", "16"),
+                        ("fill", "currentColor"),
+                        ("fill-opacity", opacity.as_str()),
+                        ("stroke", "currentColor"),
+                        ("stroke-opacity", "0.2"),
+                    ],
+                    Vec::new(),
+                )?],
+            )?;
+            let row = vec![swatch, Element::text(&(words.number)(tick))];
+            items.push(el("li", &[("data-part", "legend-item")], row)?);
+        }
+        // Missing value.
+        let missing = el(
+            "svg",
+            &[("data-part", "swatch"), ("viewBox", "0 0 32 16"), ("width", "32"), ("height", "16")],
+            vec![el(
+                "rect",
+                &[
+                    ("width", "32"),
+                    ("height", "16"),
+                    ("fill", "none"),
+                    ("stroke", "currentColor"),
+                    ("stroke-opacity", "0.4"),
+                ],
+                Vec::new(),
+            )?],
+        )?;
+        items.push(el("li", &[("data-part", "legend-item")], vec![missing, Element::text(words.missing)])?);
+        Ok(items)
+    }
+}

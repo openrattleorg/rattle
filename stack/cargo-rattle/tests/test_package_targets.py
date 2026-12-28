@@ -220,6 +220,17 @@ class Run(Targets):
         self.assertEqual(self.cargo("run")[0], 0)
 
 
+class TestOutput(unittest.TestCase):
+    def test_chunks_stay_in_read_order_and_only_a_stream_change_can_break_a_line(self):
+        # Pipes can both be ready. Supply their read order rather than timing two writes.
+        chunks = [(True, "error: bad input\n"), (False, "pro"), (False, "gress"), (True, "done")]
+        self.assertEqual(cargo_rattle._test_output(3, chunks), "error: bad input\nprogress\ndone")
+
+    def test_a_split_panic_header_on_stderr_is_not_interrupted_by_stdout(self):
+        chunks = [(True, "panic"), (False, "progress\n"), (True, "ked: boom\n")]
+        self.assertEqual(cargo_rattle._test_output(-5, chunks), "panic\nprogress\nked: boom\n")
+
+
 @unittest.skipUnless(POSIX, "the stand-in writes shell scripts")
 class Test(Targets):
     def test_it_builds_and_runs_the_test_with_no_bazel(self):
@@ -247,6 +258,41 @@ class Test(Targets):
         self.assertIn("exit status: 3", out)
         self.assertIn("what it said", out)
         self.assertIn("test result: FAILED. 1 passed; 1 failed", out)
+
+    def test_a_failure_does_not_join_unterminated_stdout_and_stderr(self):
+        self.scripts(test_api="echo 'error: bad input' >&2; printf progress; exit 3")
+        code, out, _ = self.cargo("test")
+        self.assertEqual(code, 101)
+        lines = out.split("(exit status: 3)\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertCountEqual(lines, ["error: bad input", "progress"])
+        self.assertNotIn("runtime limit", out)
+
+    def test_a_timeout_still_applies_after_the_test_closes_both_streams(self):
+        self.scripts(test_api="exec >/dev/null 2>&1; exec /bin/sleep 10")
+        with mock.patch.object(cargo_rattle, "_TEST_RUN_SECONDS", 2):
+            code, out, _ = self.cargo("test")
+        self.assertEqual(code, 101)
+        self.assertIn("the test ran for more than 2 seconds", out)
+
+    def test_only_a_sigtrap_without_panic_text_gets_the_note(self):
+        write(self.folder / "tests/zeta.rt")
+        trap = "ulimit -c 0; kill -TRAP $$"
+        self.scripts(test_api="printf progress >&2; " + trap,
+                     test_zeta="echo 'panicked: boom' >&2; " + trap)
+        code, out, _ = self.cargo("test")
+        self.assertEqual(code, 101)
+        self.assertIn("(signal: 5, SIGTRAP)\nprogress\nnote: if no panic message is printed above, "
+                      "the program probably ran out of stack or heap", out)
+        self.assertEqual(out.count("runtime limit"), 1)
+        self.assertIn("\nprogress\n", out)
+        self.assertIn("\npanicked: boom\n", out)
+
+    def test_a_sigtrap_does_not_count_panic_words_on_stdout_as_a_panic_message(self):
+        self.scripts(test_api="echo 'panicked: data'; ulimit -c 0; kill -TRAP $$")
+        code, out, _ = self.cargo("test")
+        self.assertEqual(code, 101)
+        self.assertIn("panicked: data\n", out)
+        self.assertIn("note: if no panic message is printed above, the program probably ran out of stack or heap", out)
 
     def test_a_panic_is_named(self):
         self.scripts(test_api="kill -ILL $$")
@@ -282,6 +328,63 @@ class Test(Targets):
         self.assertEqual(code, 1)
         self.assertIn("common/mod.rt:2 has a `#[test]` function", err)
         self.assertEqual(len(self.fake.calls), calls)
+
+    def test_a_test_attribute_is_refused_wherever_it_stands(self):
+        for text, line in (("fn main() {} #[test] fn lost() {}\n", 1),
+                           ("fn main() {}\n#[should_panic] #[test]\nfn lost() {}\n", 2),
+                           ("fn main() {}\n#[\n    test\n]\nfn lost() {}\n", 2),
+                           ("fn main() {}\n/* one */ # /* two */ [test] fn lost() {}\n", 2),
+                           ("fn main() {}\nmod tests { #[ignore] #[test] fn lost() {} }\n", 2),
+                           ("fn main() { let quote = '\"'; }\n#[inline] #[test] fn lost() {}\n", 2),
+                           ("fn main() { let text = r#\"a \" b\"#; } #[test] fn lost() {}\n", 1),
+                           ("\ufefffn main() {} #[test] fn lost() {}\n", 1)):
+            with self.subTest(text):
+                write(self.folder / "tests/api.rt", text)
+                code, out, err = self.cargo("test")
+                self.assertEqual((code, "api.rt:%d has a `#[test]` function" % line in err), (1, True), out + err)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_the_words_in_a_comment_or_a_string_are_no_test_attribute(self):
+        for text in ("// fn a() {} #[test]\nfn main() {}\n", "/* a /* b */\n#[test]\n*/\nfn main() {}\n",
+                     "/// ```\n/// #[test]\n/// ```\nfn main() {}\n",
+                     'fn main() {\n    let a = "\n#[test]\n";\n}\n', 'fn main() {\n    let a = "\\"#[test]";\n}\n',
+                     'fn main() {\n    let a = r##"\n"# #[test]\n"##;\n}\n', 'fn main() { let a = br"#[test]"; }\n',
+                     "fn main() {}\n#[cfg(test)]\nfn test() {}\n", "fn main() { let a = [test]; }\n"):
+            with self.subTest(text):
+                write(self.folder / "tests/api.rt", text)
+                code, out, err = self.cargo("test")
+                self.assertEqual((code, "warning" in err), (0, False), out + err)
+
+    def test_a_test_attribute_is_found_in_every_module_of_the_program(self):
+        write(self.folder / "tests/common/lost.rt", "pub fn a() {} #[test] fn lost() {}\n")
+        write(self.folder / "tests/common/mod.rt", "pub mod lost;\n")
+        for text in ("mod common;\nfn main() {}\n", "#[allow(dead_code)] mod common; fn main() {}\n",
+                     "fn main() {}\n#[cfg(test)]\nmod common;\n", "mod common { pub mod lost; }\nfn main() {}\n",
+                     "\ufeffmod common;\nfn main() {}\n"):
+            with self.subTest(text):
+                write(self.folder / "tests/api.rt", text)
+                code, out, err = self.cargo("test")
+                self.assertEqual((code, "common/lost.rt:1 has a `#[test]` function" in err), (1, True), out + err)
+        write(self.folder / "tests/loop.rt", "pub fn a() {} #[test] fn lost() {}\n")
+        write(self.folder / "tests/api.rt", "mod r#loop;\nfn main() {}\n")
+        code, out, err = self.cargo("test", "--test", "api")
+        self.assertEqual((code, "tests/loop.rt:1 has a `#[test]` function" in err), (1, True), out + err)
+        (self.folder / "tests/loop.rt").unlink()
+        (self.folder / "tests/api.rt").unlink()
+        write(self.folder / "tests/lost.rs", "#[test] fn lost() {}\n")
+        for text, file in (('#[path = "common/lost.rt"]\nmod other;\nfn main() {}\n', "common/lost.rt"),
+                           ("macro_rules! m { () => { mod lost; } }\nm!();\nfn main() {}\n", "tests/lost.rs")):
+            write(self.folder / "tests/api.rs", text)
+            code, out, err = self.cargo("test", "--test", "api")
+            self.assertEqual((code, file + ":1 has a `#[test]` function" in err), (1, True), out + err)
+
+    def test_a_file_that_cannot_be_read_as_rattle_is_named_and_left_to_the_compiler(self):
+        for data, line in ((b"fn main() {}\n/* no end\n", 2), (b"fn main() {}\n}\n", 2), (b"fn main() {} // \xff\n", 1)):
+            with self.subTest(data):
+                (self.folder / "tests/api.rt").write_bytes(data)
+                code, out, err = self.cargo("test")
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("api.rt:%d: a `#[test]` in this file or in its modules may go unnoticed" % line, err)
 
     def test_a_tests_folder_with_a_build_file_is_bazels(self):
         write(self.folder / "tests/BUILD.bazel")

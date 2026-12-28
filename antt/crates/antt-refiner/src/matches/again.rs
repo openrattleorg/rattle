@@ -8,11 +8,14 @@
 use super::clauses::Whose;
 use super::drive::Written as Clause;
 use super::pats::pat_var;
+use super::{K, X};
 use crate::drive::at_a_limit;
 use crate::text::UNFOLD;
 use crate::unify::Compared;
 use crate::wait::{Ends, Late, Mark, On, Role, Site, Speaks, Until};
 use crate::{Cx, El, Goal, Named, Out, Res};
+use antt_matches::state::{Label, Slot};
+use antt_matches::text::PatPlace;
 use antt_tree::finding::{Kind, NotYetSupported, Thing};
 use antt_tree::syntax::{DeclId, DeclKind, Tm as Written, TmId};
 use antt_tree::{Finding, Place};
@@ -28,6 +31,9 @@ const SMALL: u64 = 1 << 14;
 fn a_name(m: &mut Machine, kind: u32, number: u32) -> Tm {
     m.out().mk(Node::Big(&[number, kind, u32::MAX, 0]))
 }
+
+/// Where a variable stands in the patterns of its match, with how many matches there are around that one.
+type InPatterns = (usize, PatPlace<K>);
 
 #[derive(Clone, Copy)]
 enum Text {
@@ -53,6 +59,8 @@ pub struct State {
     pub apart: Set<u32>,
     /// by leaf: the leaf around it; where the body was read, and against what
     read_in: Vec<(u32, Option<(Cx, Goal)>)>,
+    /// by leaf: the levels of its match's variables, each with its place in the patterns
+    stands: Map<u32, Vec<(u32, PatPlace<K>)>>,
     /// what a call, a form or a constant became at a leaf
     became: Map<(u32, TmId), Vec<(Cx, Tm, Val)>>,
     /// the calls in types that were made beside what may differ
@@ -210,8 +218,10 @@ impl El<'_, '_> {
             let lists = all.iter().map(|it| it.0.k.env.list);
             let shared = lists.reduce(|a, b| self.m.common(a, b));
             let shared = shared.map_or(0, |it| self.m.count(it));
+            let mut unnamed = Vec::new();
             let differ = (0..3).all(|how| {
-                let all = Vec::from_iter(all.iter().map(|&it| self.by_names(it, shared, how)));
+                let mut by_names = |&it| self.by_names(it, shared, how, &mut unnamed);
+                let all = Vec::from_iter(all.iter().map(&mut by_names));
                 all.windows(2).any(|it| it[0].is_none() || it[0] != it[1])
             });
             if let (Written::Call(call), true) = (self.tree[e], differ && self.calls_a_tactic(e)) {
@@ -225,8 +235,14 @@ impl El<'_, '_> {
     }
 
     /// The term with a number for each variable that all readings give it: as it stands (0), with the values of `let`s for their names
-    /// (1), or with names for such values (2).
-    fn by_names(&mut self, (cx, tm): (Cx, Tm), shared: u32, how: u8) -> Option<Tm> {
+    /// (1), or with names for such values (2). A variable that the text does not name goes by its place (`unnamed`: those met so far).
+    fn by_names(
+        &mut self,
+        (cx, tm): (Cx, Tm),
+        shared: u32,
+        how: u8,
+        unnamed: &mut Vec<InPatterns>,
+    ) -> Option<Tm> {
         let names = Vec::from_iter(self.names_of(cx).map(|it| (it.0, it.1.entry(self.m.terms))));
         let read = (self.ambient(cx).leaf as usize).checked_sub(1);
         let read = read.and_then(|k| self.matches.again.read_in[k].1);
@@ -246,11 +262,23 @@ impl El<'_, '_> {
             .map(|it| (spine(terms, it.1.tm), it.1.decl));
         let helpers = Vec::from_iter(helpers.filter(|it| terms.def(it.0.0).is_some()));
         let tm = self.with_names_of(tm, &helpers);
-        let put = |m: &mut Machine, l| Some(m.out().var(name(l)?));
         let bare = if how == 0 {
             tm
         } else {
             self.bare_if_small(cx, tm)
+        };
+        let plain = |m: &mut Machine, l| Some(m.out().var(name(l)?));
+        let places = match self.m.moved_off(bare, cx.depth(), &plain) {
+            Some(it) if how < 2 => return Some(it),
+            Some(_) => Vec::new(),
+            None => self.places_of_the_unnamed(cx, unnamed),
+        };
+        let put = |m: &mut Machine, l| match name(l) {
+            Some(x) => Some(m.out().var(x)),
+            None => {
+                let place = places.iter().find(|it| it.0 == l)?.1;
+                Some(a_name(m, 3, place))
+            }
         };
         if how < 2 {
             return self.m.moved_off(bare, cx.depth(), &put);
@@ -274,6 +302,51 @@ impl El<'_, '_> {
             Some(m.shift(x, under))
         });
         self.m.moved_off(named, cx.depth(), &put)
+    }
+
+    /// The variables of the matches around, each with the number in `unnamed` of its place in their patterns.
+    fn places_of_the_unnamed(&self, cx: Cx, unnamed: &mut Vec<InPatterns>) -> Vec<(u32, u32)> {
+        let state = &self.matches.again;
+        let out = |&leaf: &u32| Some(state.read_in[leaf.checked_sub(1)? as usize].0);
+        let leaves = std::iter::successors(Some(self.ambient(cx).leaf), out);
+        let mut leaves = Vec::from_iter(leaves.take_while(|&it| it > 0));
+        leaves.reverse();
+        let mut places = Vec::new();
+        for (around, leaf) in leaves.iter().enumerate() {
+            for (l, place) in state.stands.get(leaf).into_iter().flatten() {
+                let same = |it: &InPatterns| {
+                    it.0 == around && it.1.column == place.column && it.1.path == place.path
+                };
+                let at = unnamed.iter().position(same).unwrap_or_else(|| {
+                    unnamed.push((around, place.clone()));
+                    unnamed.len() - 1
+                });
+                places.push((*l, at as u32));
+            }
+        }
+        places
+    }
+
+    /// Notes where the variables of a match stand in its patterns at this leaf.
+    pub fn note_the_places(&mut self, cx: Cx, label: &Label<K>, level: impl Fn(&Self, X) -> u32) {
+        let mut stands = Vec::new();
+        let columns = label.columns.iter().enumerate();
+        let mut todo = Vec::<(PatPlace<K>, Slot)>::from_iter(
+            columns.map(|(k, &slot)| (PatPlace::column(k), slot)),
+        );
+        while let Some((place, slot)) = todo.pop() {
+            let row = label.row(slot);
+            if let Some(x) = row.own {
+                stands.push((level(self, x), place.clone()));
+            }
+            todo.extend(
+                row.parts
+                    .steps()
+                    .map(|(step, part)| (place.then(step), part)),
+            );
+        }
+        let leaf = self.ambient(cx).leaf;
+        self.matches.again.stands.insert(leaf, stands);
     }
 
     fn bare_if_small(&mut self, cx: Cx, t: Tm) -> Tm {

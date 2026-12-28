@@ -5,6 +5,7 @@
 // README.md, the same numbers as a text table for people to read, and
 // forks.svg and forks-dark.svg, the fork table that rattle's README shows. The
 // GitHub token, if set, comes from GITHUB_TOKEN and is never printed.
+import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { readme } from "./readme.js";
@@ -34,7 +35,10 @@ if (!got.ok) {
 }
 await writeFile(file, JSON.stringify(got.doc, null, 1) + "\n");
 const { numbers } = JSON.parse(await readFile(new URL("../numbers.json", import.meta.url), "utf8"));
-const page = readme(got.doc, numbers);
+// The drawing links to the same table as text. Keep both dated copies
+// during a later sweep, while stats.json still gets the latest counts.
+const keepTable = !got.doc.forks.complete && existsSync(join(dirname(file), "forks.svg"));
+const page = keepTable ? null : readme(got.doc, numbers);
 if (page) await writeFile(join(dirname(file), "README.md"), page);
 for (const [theme, name] of [["light", "forks.svg"], ["dark", "forks-dark.svg"]]) {
   const drawn = table(got.doc, theme);

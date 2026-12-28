@@ -1,11 +1,12 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! What runs before a panic ends the program.
+//! What runs before a panic ends the program, or unwinds.
+
+mod finished;
 
 use core::any::Any;
 use core::marker::Unconditional;
-use core::mem;
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::boxed::Box;
 use crate::fmt::{self, Display, Formatter};
@@ -22,6 +23,7 @@ static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 #[partial]
 #[unconfined]
 pub fn set_hook(hook: Hook) {
+    finished::prepare();
     // The old hook's drop may panic, and so needs the lock.
     let old = HOOK.lock().replace(hook);
     drop(old);
@@ -56,9 +58,7 @@ pub(crate) fn report(
     match hook {
         Some(hook) => {
             hook(&info);
-
-            // A panic runs no destructor.
-            mem::forget(hook);
+            finished::finish(hook);
         }
         None => print(&info),
     }

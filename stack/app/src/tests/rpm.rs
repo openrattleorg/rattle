@@ -182,7 +182,7 @@ fn a_rpm_is_refused_with_the_reason() {
     };
     assert!(fault(|c| c.description = None).starts_with("description: missing"));
     assert!(fault(|c| c.license = None).starts_with("license: missing"));
-    assert!(fault(|c| c.requires = Some("a b".into())).starts_with("requires: "));
+    assert!(fault(|c| c.rpm_requires = Some("a b".into())).starts_with("requires: "));
     let config = package::config(SHOP).unwrap();
     assert!(build(&config, "shop", b"#!/bin/sh", None, &[]).unwrap_err().contains("not a program for Linux"));
     assert!(build(&config, "my shop", &elf(62), None, &[]).unwrap_err().contains("command"));

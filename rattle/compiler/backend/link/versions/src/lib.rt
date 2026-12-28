@@ -10,6 +10,8 @@
 //!
 //! A version leaves out names, so a stale object still links if a `pub use` changed. A specialized object
 //! copies bodies from its dependencies, so those have a version too.
+//!
+//! Each file also says whether its crate was built with `--panic unwind`, since all crates of a program have to agree.
 
 #![targets("x86_64-linux", "x86_64-windows")]
 #![total(derives)]
@@ -32,6 +34,7 @@ type List = IdVec<(), Version>;
 pub struct Versions {
     own: List,
     used: List,
+    unwinds: bool,
 }
 
 #[derive(Drop)]
@@ -44,11 +47,23 @@ pub enum Error {
 }
 
 impl Versions {
+    /// Those of a crate that was built with `--panic abort`.
     pub fn none() -> Self {
+        Versions::with_unwinding(false)
+    }
+
+    /// None yet, of a crate that was built with `--panic unwind` or not.
+    pub fn with_unwinding(unwinds: bool) -> Self {
         Versions {
             own: List::new(),
             used: List::new(),
+            unwinds,
         }
+    }
+
+    /// Whether the crate was built with `--panic unwind`.
+    pub fn unwinds(&self) -> bool {
+        self.unwinds
     }
 
     pub fn add_interface(&mut self, interface: &Interface) {
@@ -83,7 +98,7 @@ impl Versions {
         let mut hasher = start(krate.as_str(), kind);
         hasher.write_u64(encoding::stored_checksum(bodies));
 
-        let mut versions = Versions::none();
+        let mut versions = Versions::with_unwinding(self.unwinds);
         versions.own.push((krate, hasher.finish()));
         versions
     }
@@ -109,20 +124,20 @@ impl Versions {
     }
 
     pub fn copy(&self) -> Self {
-        let mut copy = Versions::none();
+        let mut copy = Versions::with_unwinding(self.unwinds);
         append(&mut copy.own, &self.own);
         append(&mut copy.used, &self.used);
         copy
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        let Versions { own, used } = self;
-        encoding::to_bytes(&(own, used))
+        let Versions { own, used, unwinds } = self;
+        encoding::to_bytes(&((own, used), unwinds))
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (own, used) = encoding::from_bytes::<(List, List)>(bytes).ok()?;
-        Some(Versions { own, used })
+        let ((own, used), unwinds) = encoding::from_bytes::<((List, List), bool)>(bytes).ok()?;
+        Some(Versions { own, used, unwinds })
     }
 
     pub fn krate(&self) -> Name {

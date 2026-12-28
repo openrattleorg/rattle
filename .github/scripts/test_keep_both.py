@@ -87,7 +87,7 @@ class InAMerge(unittest.TestCase):
 
     def test_no_other_file_is_touched(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(keep_both.main(["stack/db/src/lib.rs"]), 2)
+            self.assertEqual(keep_both.main(["stack/db/src/lib.rt"]), 2)
 
 
 if __name__ == "__main__":

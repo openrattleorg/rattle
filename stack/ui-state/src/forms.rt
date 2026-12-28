@@ -1,0 +1,300 @@
+#![dialect(Rust)]
+
+//! Controlled inputs. Each name owns one signal, including a whole radio
+//! group. Editing and validation happen during dispatch, never in the view.
+
+use crate::events::{Control, Event};
+use crate::signals::{Reader, Signal, Signals};
+use std::collections::BTreeMap;
+use ui::element::{BuildError, Element, Node};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Text(String),
+    Checked(bool),
+}
+
+pub type Values = BTreeMap<String, Value>;
+pub type Errors = BTreeMap<String, String>;
+type Choices<'a> = &'a [(&'a str, &'a str)];
+
+/// Initial value, followed by (value, label) pairs for a choice.
+/// For radios, the empty value means no selection and cannot name a choice.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    Text(&'a str),
+    Checkbox(bool),
+    Radio(&'a str, Choices<'a>),
+    Select(&'a str, Choices<'a>),
+    Textarea(&'a str),
+}
+
+impl Input<'_> {
+    fn accepts(self, value: &Value) -> bool {
+        match (self, value) {
+            (Self::Checkbox(_), Value::Checked(_)) => true,
+            (Self::Text(_), Value::Text(s)) => !s.contains(['\r', '\n']),
+            (Self::Textarea(_), Value::Text(s)) => !s.contains('\r'),
+            (Self::Radio(_, options), Value::Text(s)) if s.is_empty() => !options.is_empty(),
+            (Self::Radio(_, options) | Self::Select(_, options), Value::Text(s)) => {
+                options.iter().any(|(v, _)| s == v)
+            }
+            _ => false,
+        }
+    }
+}
+
+struct Field<'a> {
+    name: &'a str,
+    label: &'a str,
+    input: Input<'a>,
+    signal: Signal,
+}
+
+pub struct Form<'a> {
+    id: &'a str,
+    fields: Vec<Field<'a>>,
+    data: Signals<Value>,
+    field_check: fn(&str, &Value) -> Option<String>,
+    form_check: fn(&Values) -> Errors,
+    errors: Errors,
+}
+
+impl<'a> Form<'a> {
+    /// Use a distinct id per form. Return the offending id or field name
+    /// on a duplicate name, ambiguous choice or invalid initial value.
+    pub fn new(
+        id: &'a str,
+        fields: impl IntoIterator<Item = (&'a str, &'a str, Input<'a>)>,
+    ) -> Result<Self, &'a str> {
+        if id.is_empty() || id.contains(':') || id.contains(char::is_whitespace) {
+            return Err(id);
+        }
+        let mut form = Self {
+            id,
+            fields: Vec::new(),
+            data: Signals::new(),
+            field_check: |_, _| None,
+            form_check: |_| Errors::new(),
+            errors: Errors::new(),
+        };
+        for (name, label, input) in fields {
+            let initial = match input {
+                Input::Checkbox(b) => Value::Checked(b),
+                Input::Text(s) | Input::Textarea(s) => Value::Text(s.into()),
+                Input::Radio(s, options) | Input::Select(s, options) => {
+                    for (i, (value, _)) in options.iter().enumerate() {
+                        let empty_radio = value.is_empty() && matches!(input, Input::Radio(..));
+                        if empty_radio || options[..i].iter().any(|(other, _)| value == other) {
+                            return Err(name);
+                        }
+                    }
+                    Value::Text(s.into())
+                }
+            };
+            if name.is_empty() || form.field(name).is_some() || !input.accepts(&initial) {
+                return Err(name);
+            }
+            form.fields.push(Field {
+                name,
+                label,
+                input,
+                signal: form.data.create(initial),
+            });
+        }
+        Ok(form)
+    }
+
+    /// Return cross-field errors by name. An unmatched key is shown on
+    /// the form. A field's own error takes priority at the same name.
+    pub fn validate_with(
+        mut self,
+        field: fn(&str, &Value) -> Option<String>,
+        form: fn(&Values) -> Errors,
+    ) -> Self {
+        self.field_check = field;
+        self.form_check = form;
+        self
+    }
+
+    fn field(&self, name: &str) -> Option<&Field<'a>> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.data.peek(self.field(name)?.signal)
+    }
+
+    pub fn read(&mut self, name: &str, reader: Reader) -> Option<&Value> {
+        let signal = self.field(name)?.signal;
+        self.data.read(signal, reader)
+    }
+
+    pub fn take_woken(&mut self) -> Vec<Reader> {
+        self.data.take_woken()
+    }
+
+    pub fn unsubscribe(&mut self, reader: Reader) {
+        self.data.unsubscribe(reader);
+    }
+
+    fn validate(&mut self) -> Values {
+        let mut values = Values::new();
+        for field in &self.fields {
+            let value = self.data.peek(field.signal).unwrap();
+            values.insert(field.name.to_owned(), value.clone());
+        }
+        self.errors = (self.form_check)(&values);
+        for (name, value) in &values {
+            if let Some(message) = (self.field_check)(name, value) {
+                self.errors.insert(name.clone(), message);
+            }
+        }
+        values
+    }
+
+    /// Reject unknown names, wrong types and values a control cannot show.
+    pub fn set(&mut self, name: &str, value: Value) -> bool {
+        let Some(field) = self.field(name) else {
+            return false;
+        };
+        if !field.input.accepts(&value) {
+            return false;
+        }
+        let signal = field.signal;
+        if self.data.peek(signal) != Some(&value) {
+            self.data.set(signal, value).unwrap();
+            self.validate();
+        }
+        true
+    }
+
+    /// Pass the listener name and event from App::on_event. Only a valid
+    /// submit returns a snapshot. Both valid and invalid submits stay here.
+    pub fn handle(
+        &mut self,
+        listener: &str,
+        event: Event<'_>,
+        control: &mut Control,
+    ) -> Option<Values> {
+        match event {
+            Event::Submit if listener == self.id => {
+                control.prevent_default();
+                let values = self.validate();
+                self.errors.is_empty().then_some(values)
+            }
+            Event::Input { value } => {
+                let name = listener.strip_prefix(self.id)?.strip_prefix(':')?;
+                let edit = match self.field(name)?.input {
+                    Input::Checkbox(_) => Value::Checked(value.parse().ok()?),
+                    _ => Value::Text(value.into()),
+                };
+                self.set(name, edit);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Append the app's submit button or other children to this node.
+    pub fn node(&self) -> Result<Node, BuildError> {
+        let mut form = Node::new("form")?
+            .attr("id", self.id)?
+            .attr("novalidate", "")?
+            .attr("data-on-submit", self.id)?;
+        for (i, field) in self.fields.iter().enumerate() {
+            let value = self.data.peek(field.signal).unwrap();
+            let error = self.errors.get(field.name);
+            // A form id cannot contain a colon, so a generated error id
+            // cannot collide with the id of a second form.
+            let error_id = error.map(|_| format!("{}:error:{i}", self.id));
+            let mut row = field.render(self.id, value, error_id.as_deref())?;
+            if let Some((error_id, message)) = error_id.zip(error) {
+                let note = Node::new("span")?
+                    .attr("role", "alert")?
+                    .attr("id", &error_id)?
+                    .child(Element::text(message))?;
+                row = row.child(Element::node(note))?;
+            }
+            form = form.child(Element::node(row))?;
+        }
+        for (name, message) in &self.errors {
+            if self.field(name).is_none() {
+                let note = Node::new("p")?
+                    .attr("role", "alert")?
+                    .child(Element::text(message))?;
+                form = form.child(Element::node(note))?;
+            }
+        }
+        Ok(form)
+    }
+}
+
+impl Field<'_> {
+    fn render(&self, id: &str, value: &Value, error: Option<&str>) -> Result<Node, BuildError> {
+        let control = |tag| {
+            let mut node = Node::new(tag)?
+                .attr("name", self.name)?
+                .attr("data-ui-field", "")?
+                .attr("data-on-input", &format!("{id}:{}", self.name))?;
+            if let Some(error) = error {
+                node = node
+                    .attr("aria-invalid", "true")?
+                    .attr("aria-describedby", error)?;
+            }
+            Ok::<_, BuildError>(node)
+        };
+        let text = match value {
+            Value::Text(s) => s.as_str(),
+            Value::Checked(_) => "",
+        };
+        let input = match self.input {
+            Input::Text(_) => control("input")?.attr("value", text)?,
+            Input::Textarea(_) => control("textarea")?.child(Element::text(text))?,
+            Input::Checkbox(_) => {
+                let checkbox = control("input")?.attr("type", "checkbox")?;
+                if *value == Value::Checked(true) {
+                    checkbox.attr("checked", "")?
+                } else {
+                    checkbox
+                }
+            }
+            Input::Select(_, options) => {
+                let mut select = control("select")?;
+                for &(key, label) in options {
+                    let mut option = Node::new("option")?.attr("value", key)?;
+                    if text == key {
+                        option = option.attr("selected", "")?;
+                    }
+                    select = select.child(Element::node(option.child(Element::text(label))?))?;
+                }
+                select
+            }
+            Input::Radio(_, options) => {
+                let legend = Node::new("legend")?.child(Element::text(self.label))?;
+                let mut group = Node::new("fieldset")?
+                    .key(self.name)
+                    .child(Element::node(legend))?;
+                for &(key, label) in options {
+                    let mut radio = control("input")?
+                        .attr("type", "radio")?
+                        .attr("value", key)?;
+                    if text == key {
+                        radio = radio.attr("checked", "")?;
+                    }
+                    let label = Node::new("label")?
+                        .child(Element::node(radio))?
+                        .child(Element::text(label))?;
+                    group = group.child(Element::node(label))?;
+                }
+                return Ok(group);
+            }
+        };
+        // Keep the error beside the label. Inside it, the same error
+        // would be both part of the control's name and its description.
+        let label = Node::new("label")?
+            .child(Element::text(self.label))?
+            .child(Element::node(input))?;
+        Node::new("div")?.key(self.name).child(Element::node(label))
+    }
+}

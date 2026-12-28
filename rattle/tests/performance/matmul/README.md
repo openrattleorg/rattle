@@ -11,12 +11,11 @@ for j in 0..n {
 | File | What it is |
 |---|---|
 | `src/main.rt` | The program, in the dialect, built proved at O3 by `BUILD.bazel` |
-| `rustc/main.rs` | The same program for rustc |
 | `c/checked.c` | The checked loop in C: scalar, and two wide versions written by hand that stop where the scalar loop would |
 | `run.sh` | Runs each program a few times at each size, and prints the medians and the checksums |
 | `check.sh`, `expected.txt` | The test: what the program prints at N = 20, times left out |
 
-`matmul checked N` runs the loop above, and `matmul wrapping N` the same with `wrapping_add` and `wrapping_mul`. Both print the same checksum for each `N`, and so do the Rust and C copies. `matmul add N` and `matmul multiply N` change two items so that the checked loop panics at item 13 of a row, with `attempt to add with overflow` or `attempt to multiply with overflow`. `bazel test //tests/performance/matmul:matmul_test` checks those outputs at N = 20, so a change that makes this loop wide has to keep them.
+`matmul checked N` runs the loop above, and `matmul wrapping N` the same with `wrapping_add` and `wrapping_mul`. Both print the same checksum for each `N`, and so does the C copy. `matmul add N` and `matmul multiply N` change two items so that the checked loop panics at item 13 of a row, with `attempt to add with overflow` or `attempt to multiply with overflow`. `bazel test //tests/performance/matmul:matmul_test` checks those outputs at N = 20, so a change that makes this loop wide has to keep them.
 
 ## Running it
 
@@ -24,15 +23,10 @@ From `rattle/`, with the compiler in `build/rattle`:
 
 ```sh
 bazel build //tests/performance/matmul
-(cd tests/performance/matmul/rustc &&
-  rustc --edition 2024 -C opt-level=3 main.rs -o /tmp/rustc-default &&
-  rustc --edition 2024 -C opt-level=3 -C overflow-checks=on main.rs -o /tmp/rustc-checked)
 gcc -O2 -march=x86-64-v3 -fno-tree-vectorize tests/performance/matmul/c/checked.c -o /tmp/c-checked
 tests/performance/matmul/run.sh \
   "rattle checked=bazel-bin/tests/performance/matmul/matmul checked" \
   "rattle wrapping=bazel-bin/tests/performance/matmul/matmul wrapping" \
-  "rustc=/tmp/rustc-default checked" \
-  "rustc overflow-checks=/tmp/rustc-checked checked" \
   "C wide=/tmp/c-checked bounds"
 ```
 

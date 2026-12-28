@@ -1,7 +1,6 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Tests of bench.py and of its workloads, with no Rattle compiler: a script stands for it, and rustc
-builds the workloads that need only `std`, since they are plain Rust. The workflow codegen-bench runs them.
+"""Tests of bench.py and of its workloads, with no Rattle compiler: a script stands for it. The workflow codegen-bench runs them.
 
     python3 -B -m unittest discover -s rattle/tests/codegen_bench
 """
@@ -10,8 +9,6 @@ import contextlib
 import io
 import json
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -139,28 +136,6 @@ class CompareTests(unittest.TestCase):
 
 
 class WorkloadTests(unittest.TestCase):
-    def test_rustc_gives_the_same_checksums(self):
-        rustc = shutil.which("rustc")
-        if rustc is None:
-            if os.environ.get("CI"):
-                self.fail("no rustc, so the checksums are not checked")
-            self.skipTest("no rustc")
-        with tempfile.TemporaryDirectory() as folder:
-            for name, (source, _, _, _, features, uses) in bench.WORKLOADS.items():
-                if uses:
-                    continue
-                with self.subTest(name=name):
-                    program = Path(folder) / (name + ".exe")
-                    command = [rustc, "--edition", "2024", "-O", "-Dwarnings", "--crate-name", name,
-                               "-o", str(program), str(bench.HERE / source)]
-                    for feature in ("small",) if source == "router.rs" else ():
-                        command += ["--check-cfg", 'cfg(feature, values("%s"))' % feature]
-                    for feature in features:
-                        command += ["--cfg", 'feature="%s"' % feature]
-                    done = subprocess.run(command, capture_output=True, text=True)
-                    self.assertEqual(done.returncode, 0, done.stderr)
-                    self.assertGreater(bench.sample(program, name), 0)
-
     def test_the_checksum_of_zlib_is_that_of_its_text(self):
         length, turns = 65536, bench.WORKLOADS["zlib"][1]
         state, text = 1, bytearray()

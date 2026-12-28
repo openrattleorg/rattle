@@ -1051,7 +1051,7 @@ mod X (a : L.O.N) where
   t = Type 0
 data L : Type 0 where
   c : L
-### star-above-a-line ok
+### star-above-a-line no further down
 == A
 from L.O use N, Box
 data U : Type 0 where
@@ -1062,6 +1062,264 @@ mod X where
     open f use *
     g : Id N it it
   from L.O use one as it
+### star-above-a-declaration no further down
+== A
+from L.O use N, Box, one
+it : N
+it = one
+mod X where
+  record Q : Type 0 where
+    f : Box N
+    open f use *
+    g : Id N it one
+  it : N
+  it = one
+### star-above-a-line-that-brings-a-new-name no further down
+== A
+from L.O use N, Box
+mod X where
+  record Q : Type 0 where
+    f : Box N
+    open f use *
+    g : Id N it it
+  from L.O use one as it
+### star-above-a-line-in-the-block-around no further down
+== A
+from L.O use N, Box
+mod X where
+  mod Y where
+    record Q : Type 0 where
+      f : Box N
+      open f use *
+      g : Id N it it
+  from L.O use one as it
+### star-above-a-line-before-a-dot no further down
+== M
+from L.O use N, Box, one
+abbrev pub box : Box N
+box = record { it = one }
+== A
+from L.O use N, Box, one
+mod X where
+  record Two : Type 0 where
+    b : Box N
+  record Q : Type 0 where
+    t : Two
+    open t use *
+    g : Id N b.it one
+  from L.M use box as b
+### star-above-a-line-that-brings-an-operator no `+`
+== M
+from L.O use N
+infixl 6 ◌+◌
+pub ◌+◌ : N → N → N
+a + b = b
+pub record Op : Type 0 where
+  infixl 6 ◌+◌
+  pub ◌+◌ : N → N → N
+== A
+from L.O use N, one
+from L.M use Op
+mod X where
+  record Q : Type 0 where
+    f : Op
+    open f use *
+    g : Id N (one + one) one
+  from L.M use ◌+◌
+### star-above-a-line-under-an-axiom no further down
+== A
+from L.O use N, z, s, one, Box
+abbrev box : N → Box N
+box n = record { it = n }
+it : N
+it = one
+mod X where
+  pub record Q : Type 0 where
+    pub f : Box N
+    open f use *
+    pub h : Path (Box N) f (box z)
+    pub g : Path N it one
+  from L.O use one as it
+axiom q : X.Q
+r : Path N (box z).it one
+r = λ i. hcom 0 1 (X.Q.g q i) [ i = 0 ↦ j. (X.Q.h q j).it | i = 1 ↦ _. one ]
+code : N → Type 0
+code z = N
+code (s n) = ⊥
+boom : ⊥
+unfolding code one
+boom = coe 0 1 (i. code (r i)) z
+### star-above-a-line-for-another-name ok
+== A
+from L.O use N, Box
+mod X where
+  record Q : Type 0 where
+    f : Box N
+    open f use *
+    g : Id N it it
+  from L.O use one as other
+### star-below-a-line ok
+== A
+from L.O use N, Box, s
+mod X where
+  from L.O use one as it
+  record Q : Type 0 where
+    f : Box N
+    open f use *
+    g : Id N it it
+  q : (n : N) → Q
+  q n = record { f = record { it = n } ; g = refl }
+  t : Id N it it
+  t = (q (s it)).g
+### part-that-the-block-declares-below no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+mod X where
+  t : Id N (z ⊢ k ! one) z
+  t = refl
+  ! : N
+  ! = z
+### part-that-the-file-declares-below no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (z ⊢ k ! one) z
+t = refl
+! : N
+! = z
+### part-that-the-file-declares-below-a-block no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+mod X where
+  t : Id N (z ⊢ k ! one) z
+  t = refl
+! : N
+! = z
+### part-that-a-block-around-declares-below no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+mod X where
+  mod Y where
+    t : Id N (z ⊢ k ! one) z
+    t = refl
+  ! : N
+  ! = z
+### part-that-is-a-constructor-below no both a name and a part
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (z ⊢ k ! one) z
+t = refl
+data D : Type 0 where
+  ! : D
+### part-that-a-block-below-keeps-to-itself ok
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (z ⊢ k ! one) z
+t = refl
+mod X where
+  ! : N
+  ! = z
+### operator-in-front-above-the-name-of-a-part ok
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (◌⊢◌!◌ z k one) z
+t = refl
+! : N
+! = z
+### part-above-another-name ok
+== P
+from L.O use N, z
+infixr 4 ◌⊢◌
+abbrev pub ◌⊢◌ : N → N → N
+a ⊢ b = b
+infixr 4 ◌⊢◌!◌
+abbrev pub ◌⊢◌!◌ : N → (N → N → N) → N → N
+a ⊢ f ! c = z
+abbrev pub k : N → N → N
+k x y = y
+== A
+from L.O use N, z, one
+from L.P use k, ◌⊢◌, ◌⊢◌!◌
+t : Id N (z ⊢ k ! one) z
+t = refl
+!! : N
+!! = z
 ### restated-above-a-line-that-waits ok
 == M
 mod M (n : L.O.N) where
@@ -1324,7 +1582,7 @@ data M : Type 0 where
 == B
 pub data T : Type 0 where
   nil one : T
-### part-above-a-name ok
+### part-above-a-name no both a name and a part
 == A
 from L.O use N, z
 record R : Type 0 where

@@ -57,8 +57,12 @@ fn open(mode: Mode) -> Session {
 }
 
 pub(crate) fn build(session: &mut Session, files: &Memory) -> Result<Vec<u8>, String> {
+    build_from(session, files, ROOT)
+}
+
+pub(crate) fn build_from(session: &mut Session, files: &Memory, root: &str) -> Result<Vec<u8>, String> {
     let pool = Pool::new(1);
-    if let Err(error) = session.load(files, ROOT, &pool) {
+    if let Err(error) = session.load(files, root, &pool) {
         return Err(format!("{error:?}"));
     }
     let batches = session
@@ -235,6 +239,38 @@ fn a_renamed_file_is_checked_for_contracts() {
     assert!(editor.compiles());
 
     editor.rename(INNER, "src/inner.rs", text);
+    assert!(!editor.compiles());
+}
+
+#[test]
+fn a_file_asks_for_conditions_and_gives_up_contracts() {
+    let (mut editor, chosen) = (Editor::new(), "#[cfg(windows)] pub fn f() { missing() }");
+    editor.save(ROOT, "mod inner;");
+    editor.save(INNER, chosen);
+    assert!(!editor.compiles());
+
+    editor.save(
+        INNER,
+        &format!("//! Text.\n#![allow(a[1])] #![conditional] {chosen}"),
+    );
+    assert!(editor.compiles());
+
+    // Also a contract that is left out.
+    for text in ["#[total] pub fn f() {}", "#[cfg(windows)] pub fn f() ensures { ⊤ } {}"] {
+        editor.save(INNER, &format!("#![conditional] {text}"));
+        assert!(!editor.compiles());
+    }
+
+    editor.save(INNER, "#![dialect(Rust)] #[total] pub fn f() {}");
+    assert!(editor.compiles());
+
+    // It isn't at the start, or it isn't the file's own.
+    editor.save(INNER, "pub mod a { #![conditional] }");
+    assert!(!editor.compiles());
+
+    // The file below asks for itself.
+    editor.save(INNER, "#![conditional] mod below;");
+    editor.save("src/inner/below.rt", chosen);
     assert!(!editor.compiles());
 }
 

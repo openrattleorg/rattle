@@ -1,6 +1,6 @@
 # ui-pwa
 
-Makes a site an installable app that keeps working offline: a web app manifest and a service worker written from the list of the site's files, and `pwa.js`, which registers the worker and offers each new version. Tracking: [#352](https://github.com/openrattleorg/rattle/issues/352).
+Makes a site an installable app that keeps working offline: a web app manifest and a service worker written from the list of the site's files, and `pwa.js`, which registers the worker and offers each new version. Issue: [#352](https://github.com/openrattleorg/rattle/issues/352).
 
 ```sh
 stack/test.sh ui-pwa                            # builds $STACK_OUT/ui_pwa too
@@ -34,7 +34,7 @@ write(Path::new("site"), &app, "index.html", &["index.html", "app.js", "pwa.js",
 | Answers same-origin `GET`s from its cache first, everything else from the network | Other origins and writes never come from a cache |
 | Gives a navigation it cannot fetch the shell page | A link opened offline still shows the app |
 | Is named by a digest of every file's name and bytes, each with its length | Any change, and only a change, makes a new version |
-| Deletes only older `ui-pwa-` caches when it takes over | The app's own caches are left alone |
+| Deletes only older `ui-pwa2-` caches for its own scope when it takes over | Other apps' caches (including legacy `ui-pwa-` ones) are left alone, and legacy activators cannot delete this worker's cache |
 | Waits until `apply()` is called, then the page reloads once | An update never interrupts what the user is doing |
 
 `write` makes `manifest.webmanifest` itself, so it need not be among the files. If it is, the one that is written counts, not one that lies there already.

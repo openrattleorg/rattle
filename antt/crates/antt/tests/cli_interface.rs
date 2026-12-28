@@ -645,7 +645,14 @@ fn no_interface_is_written_over_a_file_that_antt_did_not_write() {
     let room = Room::new("not-written-by-antt");
     room.library("q", "q", &[], UNIT);
     for (file, other) in [("q.iantt", "q.iantt.record"), ("q.iantt.record", "q.iantt")] {
-        for text in ["mine", r#"{"a": 1}"#] {
+        for text in [
+            "mine",
+            r#"{"a": 1}"#,
+            // (keys of a record, in a file of another tool's)
+            r#"{"root": null, "wrote": false}"#,
+            r#"{"root": "my notes", "wrote": "by hand", "mine": "precious"}"#,
+            r#"{"root": "q", "wrote": "me", "read": "it", "checked": true, "lines": 3}"#,
+        ] {
             room.write(file, text);
             room.is(
                 &["interface", "q", "q.iantt"],
@@ -662,6 +669,9 @@ fn no_interface_is_written_over_a_file_that_antt_did_not_write() {
     }
     room.step("q", "q", &[], UNIT);
     room.step("q", "q", &[], UNIT);
+    // (a record that also names what was read, and a mount)
+    room.step("r", "r", &["q"], UNIT);
+    room.step("r", "r", &["q"], UNIT);
 }
 
 #[test]

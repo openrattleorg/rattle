@@ -1,0 +1,157 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The locals that hold the word's address, and what was last read from it.
+
+use base::ItemId;
+use mir::{AllStatements, BinaryOp, Body, Local, Operand, Rvalue, Statement, Ty, UnaryOp};
+use std::collections::HashMap;
+
+/// For each local that may hold the address, whether it holds nothing else.
+pub(crate) type Pointers = HashMap<u32, bool>;
+
+pub(crate) fn pointers_of(body: Body<'_>, word: ItemId) -> Pointers {
+    let mut found: Pointers = HashMap::new();
+    for statement in AllStatements::new(body.clone()) {
+        if let Statement::Assign(target, Rvalue::ThreadLocalPointer(id)) = &statement
+            && *id == word
+        {
+            found.insert(*target, true);
+        }
+    }
+    if found.is_empty() {
+        return found;
+    }
+
+    // Copies of it, and then whatever else is written to the same locals.
+    'copies: loop {
+        let before = found.len();
+        for statement in AllStatements::new(body.clone()) {
+            if let Statement::Assign(target, rvalue) = &statement
+                && is_copy(rvalue, &found)
+                && !found.contains_key(target)
+            {
+                found.insert(*target, true);
+            }
+        }
+        if found.len() == before {
+            break 'copies;
+        }
+    }
+    for statement in AllStatements::new(body) {
+        let target = match &statement {
+            Statement::Assign(_, Rvalue::ThreadLocalPointer(id)) if *id == word => continue,
+            Statement::Assign(_, rvalue) if is_copy(rvalue, &found) => continue,
+            Statement::Assign(target, _) => *target,
+            Statement::Vector(target, _) => *target,
+            Statement::Bulk(target, _, _) => *target,
+            Statement::Call(target, _, _) => *target,
+            Statement::ReadConstant(target, _, _, _) => *target,
+            Statement::WithStorage(target, _, _) => *target,
+            _ => continue,
+        };
+        if found.contains_key(&target) {
+            found.insert(target, false);
+        }
+    }
+    found
+}
+
+fn is_copy(rvalue: &Rvalue<'_>, found: &Pointers) -> bool {
+    match rvalue {
+        Rvalue::Operand(Operand::Copy(from)) => found.contains_key(from),
+        Rvalue::Cast(_, _, Operand::Copy(from)) => found.contains_key(from),
+        Rvalue::BitCast(_, _, Operand::Copy(from)) => found.contains_key(from),
+        Rvalue::AddressOf(place) => match place.pointer {
+            Operand::Copy(from) => found.contains_key(&from),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// What a local says of the word, as long as nothing has written to either since.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// It is the word.
+    Word,
+    /// It is true if the word is set.
+    IsSet,
+    /// It is true if the word is 0.
+    IsClear,
+}
+
+#[derive(Drop)]
+pub(crate) struct Reads {
+    held: Vec<(Local, Says)>,
+}
+
+impl Reads {
+    pub fn new() -> Self {
+        Reads { held: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.held.clear();
+    }
+
+    pub fn forget(&mut self, target: Local) {
+        self.held.retain(|it: &(Local, Says)| -> bool { it.0 != target });
+    }
+
+    pub fn is_word(&mut self, target: Local) {
+        self.forget(target);
+        self.held.push((target, Says::Word));
+    }
+
+    pub fn is_test(&mut self, target: Local) {
+        self.forget(target);
+        self.held.push((target, Says::IsSet));
+    }
+
+    /// Whether the word is set where this operand is true.
+    pub fn means_set(&self, test: Operand) -> Option<bool> {
+        match self.says(test)? {
+            Says::Word | Says::IsSet => Some(true),
+            Says::IsClear => Some(false),
+        }
+    }
+
+    pub fn assign(&mut self, target: Local, rvalue: &Rvalue<'_>) {
+        let says = match rvalue {
+            Rvalue::Operand(from) => self.says(*from),
+            Rvalue::Unary(UnaryOp::Not, Ty::Bool, from) => flip(self.says(*from)),
+            Rvalue::Binary(BinaryOp::Ne, _, from, Operand::Constant(_, 0)) => self.says(*from),
+            Rvalue::Binary(BinaryOp::Eq, _, from, Operand::Constant(_, 0)) => flip(self.says(*from)),
+            _ => None,
+        };
+        // A comparison of the word gives a test.
+        let says = match (says, rvalue) {
+            (Some(Says::Word), Rvalue::Binary(..)) => Some(Says::IsSet),
+            (says, _) => says,
+        };
+        self.forget(target);
+        if let Some(says) = says {
+            self.held.push((target, says));
+        }
+    }
+
+    fn says(&self, operand: Operand) -> Option<Says> {
+        let Operand::Copy(local) = operand else {
+            return None;
+        };
+        for it in &self.held {
+            if it.0 == local {
+                return Some(it.1);
+            }
+        }
+        None
+    }
+}
+
+fn flip(says: Option<Says>) -> Option<Says> {
+    match says? {
+        Says::Word | Says::IsSet => Some(Says::IsClear),
+        Says::IsClear => Some(Says::IsSet),
+    }
+}

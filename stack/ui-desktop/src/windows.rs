@@ -334,7 +334,11 @@ impl Windows {
 
     /// The answer to one request of the page in `window`.
     pub fn answer(&mut self, window: u64, method: &str, url: &str, body: &[u8]) -> Answer {
-        let call = url.strip_prefix(PAGE).and_then(|path| path.strip_prefix("__app/")).filter(|_| method == "POST");
+        let call = url
+            .strip_prefix(PAGE)
+            .map(|path| path.split(['?', '#']).next().unwrap_or(path))
+            .and_then(|path| path.strip_prefix("__app/"))
+            .filter(|_| method == "POST");
         let Some(open) = self.find(window) else { return Answer::empty(404) };
         match call {
             // The page's answer to `CloseAsked`.

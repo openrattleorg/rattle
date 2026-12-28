@@ -1,0 +1,45 @@
+// Modified by Anthropic, 2026-12-14
+// Moved here from `panicking.rt` by Open Rattle contributors
+
+//! How a panic of the library's own ends the program.
+
+use super::append;
+use crate::intrinsics;
+
+#[system_call = "report"]
+unsafe fn report_bytes(start: *const u8, size: usize) -> isize;
+
+/// What `abort_at` does, for a text that is bytes.
+#[inline(never)]
+pub(super) const fn abort_bytes_at(text: &[u8], location: &[u8]) -> !
+    ensures { ⊥ }
+    panics_only_if { ⊤ }
+{
+    let mut buffer = [0; 1024];
+    let mut end = append(&mut buffer, 0, "panicked".as_bytes());
+    if location.len() == 0 {
+        end = append(&mut buffer, end, ": ".as_bytes());
+    } else {
+        end = append(&mut buffer, end, " at ".as_bytes());
+        end = append(&mut buffer, end, location);
+        end = append(&mut buffer, end, ":\n".as_bytes());
+    }
+    end = append(&mut buffer, end, text);
+    end = append(&mut buffer, end, "\n".as_bytes());
+
+    let whole: &[u8] = &buffer;
+    if 0 < end && end <= whole.len() {
+        report(whole.split_at(end).0);
+    }
+    crate::process::abort()
+}
+
+/// MIR's type checker wants the abort right after the call. Linux checks even an empty buffer's address.
+const fn report(bytes: &[u8]) -> !
+    requires { 0 < length bytes.now }
+    ensures { ⊥ }
+    panics_only_if { ⊤ }
+{
+    unsafe { report_bytes(intrinsics::retype(bytes.start), bytes.len) };
+    intrinsics::abort()
+}

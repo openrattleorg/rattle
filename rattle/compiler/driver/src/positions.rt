@@ -1,30 +1,55 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Where the crate's functions are written, for the line tables of a debug build.
+//! Where the crate's functions are written, and what their types are, for the tables of a debug build.
 //!
 //! Nothing else reads these, and no query computes them, so no proof's input has them.
 
+mod described;
+
+use crate::back::own_mir::OwnMir;
+use crate::results;
 use crate::session::Session;
+use base::ItemId;
+use debug_info::{DebugInfo, Function};
+use described::{Describer, Reached};
+use pool::Pool;
 use resolve::Breaks;
 use syntax::ItemKind;
 
-/// A function's path, the path of its module's file, and the line and the column of its name, which
-/// count from 1.
-#[derive(Clone, Debug, Drop)]
-pub struct Position {
-    pub name: String,
-    pub file: String,
-    pub line: u32,
-    pub column: u32,
-}
-
 impl Session {
-    /// Those of the functions written in the crate's files. A function that nobody wrote has that of
-    /// what it comes from, such as its type for a derived one. One that a macro wrote has none.
-    pub fn function_positions(&self) -> Vec<Position> {
+    /// The functions written in the crate's files. A function that nobody wrote has the place of what it
+    /// comes from, such as its type for a derived one. One that a macro wrote is left out.
+    ///
+    /// The crate's MIR has to be there, since the layouts of the types come from it. If it isn't, the
+    /// functions have no types.
+    pub fn debug_info(&mut self, pool: &Pool) -> DebugInfo {
+        let mut functions = self.written_functions();
+        let Ok(made_up) = results::made_up(self, pool) else {
+            return in_order(functions, Vec::new());
+        };
+
+        let own = OwnMir::new(self, made_up);
+        let mut ids = Vec::new();
+        for it in &functions {
+            ids.push(it.0);
+        }
+        let reached = Reached::of(&own, &mut self.passes.marks.new_tested(self.items()), ids);
+
+        let mut describer = Describer::new(self.items(), &reached);
+        for it in functions.iter_mut() {
+            if let Some(batch) = own.batch_with(it.0)
+                && let Some(header) = batch.header(it.0)
+            {
+                it.1.signature = describer.signature(it.0, &header.get());
+            }
+        }
+        in_order(functions, describer.finish())
+    }
+
+    fn written_functions(&self) -> Vec<(ItemId, Function)> {
         let items = self.passes.scope.definitions.items();
-        let mut positions = Vec::new();
+        let mut functions = Vec::new();
         for module in &self.modules {
             let breaks = Breaks::of(module.source().as_str());
             for member in self.members_in(module.id()) {
@@ -42,16 +67,27 @@ impl Session {
                     _ => member.span.start(),
                 };
                 let (lines, characters) = breaks.before(start as usize);
-                positions.push(Position {
+                let function = Function {
                     name: String::from(item.path().as_str()),
                     file: String::from(module.path()),
                     line: counted(lines),
                     column: counted(characters),
-                });
+                    signature: None,
+                };
+                functions.push((member.id, function));
             }
         }
-        positions
+        functions
     }
+}
+
+fn in_order(functions: Vec<(ItemId, Function)>, types: Vec<debug_info::Type>) -> DebugInfo {
+    let mut info = DebugInfo::new();
+    for it in functions {
+        info.functions.push(it.1);
+    }
+    info.types = types;
+    info
 }
 
 /// From 1.

@@ -347,6 +347,8 @@ function initial_edits_follow_input_rules() {
     const memory = new WebAssembly.Memory({initial: 1});
     const bytes = new Uint8Array(memory.buffer);
     const values = [];
+    let notified = false;
+    root.addEventListener("window-change", () => { notified = true; });
     let length;
     const stop = mount(host, {
         memory,
@@ -360,6 +362,7 @@ function initial_edits_follow_input_rules() {
         },
         ui_stop() {},
     }, {hydrate: editedFields});
+    check(!notified, "no window-change for an adapter without ui_environment");
     check(values.join("|") === "|tea|my draft" && fields[0].value === "my draft", "pending draft");
     check(fields.slice(1).every(field => field.value === ""), "no draft after rebinding");
     stop();
@@ -405,6 +408,18 @@ function controlled_profile(host, wasm) {
     name.value = "作者";
     name.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true}));
     check(submit(form) === "作者 | false | personal | eu | ", "commit final composition");
+    // A CustomEvent named like composition must neither lock syncField nor commit an input.
+    name.dispatchEvent(new CustomEvent("compositionstart", {bubbles: true}));
+    name.value = "spoof";
+    form.querySelector("[type=button]").click();
+    check(name.value === "", "CustomEvent compositionstart did not block syncField");
+    name.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true}));
+    name.value = "spoofed";
+    name.dispatchEvent(new CustomEvent("compositionend", {bubbles: true}));
+    check(submit(form) === "", "CustomEvent compositionend did not dispatch input");
+    form.querySelector("[type=button]").click();
+    check(name.value === "spoofed", "real composition stayed active after CustomEvent compositionend");
+    name.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true}));
     stop();
 
     // Use the same initial Wasm frame as the client view. Hydrate a
@@ -431,10 +446,13 @@ function controlled_profile(host, wasm) {
         region.selectedIndex = region.length - 1;
         notes.value = "Draft";
         check(editedFields(host).length === 5, "one edit per early control");
+        let notesAtChange;
+        page.addEventListener("window-change", () => { notesAtChange = page.elements.notes.defaultValue; });
         stop = mount(host, client, {hydrate, report() {}});
         const kept = change === "same" || change === "moved";
         const expected = ["Early", true, kept ? "team" : "personal", kept ? "us" : "eu",
                           change === "same" ? "Draft" : ""];
+        check(notesAtChange === expected[4], "window-change follows replay of the last field: " + change);
         check(submit(page) === expected.join(" | "), "early edits: " + change);
         stop();
     }
@@ -517,6 +535,54 @@ async function custom_elements_in_and_out(wasm) {
     first.remove();
     await Promise.resolve();
     check(!instances[0].ui_bytes(1) && instances[1].ui_bytes(1), "removing an element stops only its app");
+
+    // Issue #1714: a failed load says ui-error, and a later connect tries again.
+    const flakyAttempts = [];
+    const loadError = new Error("the module did not load");
+    let failNext = true;
+    define("rattle-flaky", async () => {
+        flakyAttempts.push(failNext ? "failed" : "loaded");
+        if (failNext) {
+            failNext = false;
+            throw loadError;
+        }
+        return new WebAssembly.Instance(wasm).exports;
+    });
+    const waitFor = (target, type, message) => new Promise((done, fail) => {
+        const timer = setTimeout(() => {
+            target.removeEventListener(type, listener);
+            fail(new Error(message));
+        }, 1000);
+        function listener(event) {
+            clearTimeout(timer);
+            done(event);
+        }
+        target.addEventListener(type, listener, {once: true});
+    });
+    const flaky = document.createElement("rattle-flaky");
+    const flakyHolder = document.createElement("section");
+    flakyHolder.append(flaky);
+    let flakyErrors = 0, flakyReady = 0, flakyDetail;
+    flaky.addEventListener("ui-error", event => {
+        flakyErrors++;
+        flakyDetail = event.detail;
+    });
+    flaky.addEventListener("ui-ready", () => flakyReady++);
+    const failed = waitFor(flaky, "ui-error", "no ui-error after a failed load");
+    document.body.append(flakyHolder);
+    await failed;
+    check(flakyDetail === loadError &&
+          flakyErrors === 1 && flakyReady === 0 && flakyAttempts.join(",") === "failed" &&
+          !flaky.shadowRoot.firstElementChild,
+          "a failed load says ui-error once and leaves the element empty");
+    flakyHolder.remove();
+    const loaded = waitFor(flaky, "ui-ready", "no ui-ready after a later connect");
+    document.body.append(flakyHolder);
+    await loaded;
+    check(flakyErrors === 1 && flakyReady === 1 && flakyAttempts.join(",") === "failed,loaded" &&
+          flaky.shadowRoot.firstElementChild, "a later connect retries after ui-error");
+    flakyHolder.remove();
+    await Promise.resolve();
     holder.remove();
 }
 
@@ -548,6 +614,33 @@ async function scripts_talk_both_ways(wasm) {
         "a channel's newer snippet keeps it when the older one ends: " + again);
     unmount();
     host.remove();
+}
+
+// A snippet that a newer one replaced on its channel cannot dispatch its
+// late answer as if it belonged to the new one.
+async function a_replaced_snippet_cannot_dispatch(host) {
+    const memory = new WebAssembly.Memory({initial: 1});
+    const bytes = new Uint8Array(memory.buffer);
+    const put = value => new TextEncoder().encodeInto(JSON.stringify(value), bytes).written;
+    const stop = mount(host, {
+        memory,
+        ui_bytes: () => 0,
+        ui_start: () => put(["div", {"data-on-click": "go"}, []]),
+        ui_event: () => put([false, false, [], [], [
+            ["run", "late", "await new Promise(done => setTimeout(done, 10)); channel.send('old'); return 'old';"],
+            ["run", "late", "return 'new';"],
+        ]]),
+        ui_stop() {},
+    });
+    const root = host.firstElementChild;
+    const got = [];
+    root.addEventListener("late", event => got.push(event.detail));
+    root.click();
+    await new Promise(done => setTimeout(done, 30));
+    check(JSON.stringify(got) === JSON.stringify([{result: "new"}]),
+        "only the current snippet answered: " + JSON.stringify(got));
+    stop();
+    host.replaceChildren();
 }
 
 // What a component logs reaches the console once, source and message as
@@ -708,6 +801,46 @@ async function rust_calls_javascript_and_hears_back(wasm) {
     check(log()[6] === "max failed Cannot", "a missing function fails with its reason: " + log());
     unmount();
     host.remove();
+
+    // A tick waiting on its timer is cleared when the app is unmounted.
+    const tickHost = document.createElement("section");
+    document.body.append(tickHost);
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const waiting = new Map();
+    let nextTimer = 1;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+        const id = nextTimer++;
+        const timer = realSetTimeout(() => {
+            waiting.delete(id);
+            fn(...args);
+        }, ms);
+        waiting.set(id, timer);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        const timer = waiting.get(id);
+        if (timer !== undefined) {
+            waiting.delete(id);
+            realClearTimeout(timer);
+        } else {
+            realClearTimeout(id);
+        }
+    };
+    try {
+        const stopTicks = mount(tickHost, new WebAssembly.Instance(wasm).exports);
+        tickHost.querySelector("#tick").click();
+        for (let i = 0; i < 10 && waiting.size === 0; i++) await Promise.resolve();
+        check(waiting.size === 1, "the tick snippet scheduled one timer: " + waiting.size);
+        stopTicks();
+        check(waiting.size === 0, "unmount cleared the waiting tick timer");
+        await new Promise(done => realSetTimeout(done, 30));
+        check(waiting.size === 0, "a timer came back after unmount");
+    } finally {
+        globalThis.setTimeout = realSetTimeout;
+        globalThis.clearTimeout = realClearTimeout;
+        tickHost.remove();
+    }
 }
 
 // Every standard event reaches the app with its typed data: the example
@@ -803,6 +936,56 @@ async function every_standard_event_reaches_the_app(wasm) {
     // A component's own event keeps its detail, whatever its name.
     field.dispatchEvent(new CustomEvent("change", {detail: {a: 1}}));
     check(last() === 'form Custom { name: "change", detail: "{\\"a\\":1}" }', "a custom change is custom: " + last());
+    // The four DELIVERED names stay standard events even for a CustomEvent
+    // (as documented in README.md for web components), while other names like
+    // `change` stay CUSTOM even across realms or with a spoofed toStringTag.
+    const beforeDelivered = log().length;
+    for (const [name, expected] of [
+        ["click", "field Click { x: 0, y: 0 }"],
+        ["input", 'field Input { value: "hé🦊llo" }'],
+        ["submit", "form Submit"],
+        ["keydown", 'field KeyDown { key: "" }'],
+    ]) {
+        const beforeOne = log().length;
+        const target = name === "submit" ? field.form : field;
+        target.dispatchEvent(new CustomEvent(name, {bubbles: true, detail: {spoof: true}}));
+        check(log()[beforeOne] === expected, "CustomEvent " + name + " stayed standard: " + log().slice(beforeOne));
+    }
+    const taggedDelivered = new CustomEvent("click", {bubbles: true, detail: {x: 1}});
+    Object.defineProperty(taggedDelivered, Symbol.toStringTag, {value: "Event"});
+    const beforeTaggedDelivered = log().length;
+    field.dispatchEvent(taggedDelivered);
+    check(log()[beforeTaggedDelivered] === "field Click { x: 0, y: 0 }",
+          "toStringTag-spoofed CustomEvent click stayed standard: " + log().slice(beforeTaggedDelivered));
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    try {
+        const OtherCustom = frame.contentWindow.CustomEvent;
+        const beforeFrameClick = log().length;
+        field.dispatchEvent(new OtherCustom("click", {bubbles: true, detail: {x: 1}}));
+        check(log()[beforeFrameClick] === "field Click { x: 0, y: 0 }",
+              "cross-realm CustomEvent click stayed standard: " + log().slice(beforeFrameClick));
+        const beforeFrameChange = log().length;
+        field.dispatchEvent(new OtherCustom("change", {bubbles: true, detail: {a: 1}}));
+        check(log().length === beforeFrameChange + 2 &&
+              last() === 'form Custom { name: "change", detail: "{\\"a\\":1}" }',
+              "cross-realm CustomEvent change arrived as custom: " + log().slice(beforeFrameChange));
+    } finally {
+        frame.remove();
+    }
+    check(log().length > beforeDelivered, "DELIVERED checks emitted events");
+    // Standard Events keep their kind even when Symbol.toStringTag or prototype is spoofed.
+    const beforeTagged = log().length;
+    const taggedClick = new Event("click", {bubbles: true});
+    Object.defineProperty(taggedClick, Symbol.toStringTag, {value: "CustomEvent"});
+    field.dispatchEvent(taggedClick);
+    check(log().length === beforeTagged + 2 && log()[beforeTagged] === "field Click { x: 0, y: 0 }",
+          "tagged Event click still arrived as standard: " + log().slice(beforeTagged));
+    const beforeProto = log().length;
+    const protoClick = new Event("click", {bubbles: true});
+    Object.setPrototypeOf(protoClick, CustomEvent.prototype);
+    field.dispatchEvent(protoClick);
+    check(log().length === beforeProto + 2 && log()[beforeProto] === "field Click { x: 0, y: 0 }",
+          "re-prototyped Event click still arrived as standard: " + log().slice(beforeProto));
     // The elements inside hear an event that bubbles before the app does.
     let earlier = -1;
     const count = log().length;
@@ -924,6 +1107,130 @@ function the_app_speaks_the_browsers_languages(wasm) {
         delete navigator.languages;
         host.remove();
     }
+}
+
+function the_app_follows_the_window_and_the_users_preferences(host, wasm) {
+    const shown = () => host.textContent;
+    const dark = "(prefers-color-scheme: dark)", calm = "(prefers-reduced-motion: reduce)";
+    const matches = new Map([[dark, true], [calm, true]]);
+    const matchMedia = window.matchMedia;
+    const size = ["innerWidth", "innerHeight"].map(name => [name, Object.getOwnPropertyDescriptor(window, name)]);
+    const setSize = (width, height) => {
+        Object.defineProperty(window, "innerWidth", {value: width, configurable: true});
+        Object.defineProperty(window, "innerHeight", {value: height, configurable: true});
+    };
+    setSize(800, 600);
+    const boxes = new Map();
+    window.matchMedia = query => {
+        const box = new EventTarget();
+        Object.defineProperty(box, "matches", {get: () => matches.get(query) ?? false});
+        boxes.set(query, box);
+        return box;
+    };
+    const change = query => boxes.get(query).dispatchEvent(new Event("change"));
+    const instance = new WebAssembly.Instance(wasm).exports;
+    let reports = 0, changes = 0;
+    const app = {...instance, ui_environment(...values) {
+        reports++;
+        instance.ui_environment(...values);
+    }};
+    host.addEventListener("window-change", () => changes++, true);
+    try {
+        const text = host.querySelector("output").firstChild;
+        check(shown() === "400 by 600, narrow, turned 0, light, moving", "the server layout: " + shown());
+        const detach = mount(host, app, {hydrate, report: (_, why) => { throw new Error(why); }});
+        check(shown() === "800 by 600, wide, turned 1, dark, still", "the hydrated layout: " + shown());
+        check(host.querySelector("output").firstChild === text, "hydration updated the server's text node in place");
+        check(reports === 1 && changes === 1, "one report and one notification on hydration");
+        window.dispatchEvent(new Event("resize"));
+        check(reports === 1 && changes === 1, "no duplicate after hydration");
+        detach();
+
+        matches.set(dark, false);
+        matches.set(calm, false);
+        reports = changes = 0;
+        const stop = mount(host, app);
+        check(shown() === "800 by 600, wide, turned 0, light, moving", "the first frame: " + shown());
+        check(reports === 1 && changes === 0, "a fresh app needs no notification");
+
+        // A resize moves the size, and the query only when it changes.
+        setSize(400, 600);
+        window.dispatchEvent(new Event("resize"));
+        check(shown() === "400 by 600, narrow, turned 1, light, moving", "a resize: " + shown());
+        window.dispatchEvent(new Event("resize"));
+        check(shown() === "400 by 600, narrow, turned 1, light, moving", "the same values again change nothing");
+        check(reports === 2 && changes === 1, "the repeated resize sent neither a report nor an event");
+
+        // A preference change arrives as a change of its media query.
+        matches.set(dark, true);
+        change(dark);
+        check(shown() === "400 by 600, narrow, turned 1, dark, moving", "dark: " + shown());
+        matches.set(calm, true);
+        change(calm);
+        check(shown() === "400 by 600, narrow, turned 1, dark, still", "still: " + shown());
+
+        // Back to wide wakes the query again.
+        setSize(900, 700);
+        window.dispatchEvent(new Event("resize"));
+        check(shown() === "900 by 700, wide, turned 2, dark, still", "wide again: " + shown());
+
+        const beforeStop = reports;
+        stop();
+        check(host.childNodes.length === 0, "a stopped app is gone");
+        setSize(300, 500);
+        window.dispatchEvent(new Event("resize"));
+        check(reports === beforeStop, "a stopped app hears no resize");
+        for (const query of [dark, calm]) {
+            matches.set(query, false);
+            change(query);
+            check(reports === beforeStop, "a stopped app hears no change to " + query);
+        }
+        check(!app.ui_has_environment(), "the stopped instance has no environment");
+    } finally {
+        window.matchMedia = matchMedia;
+        for (const [name, descriptor] of size) {
+            if (descriptor) Object.defineProperty(window, name, descriptor);
+            else delete window[name];
+        }
+        host.remove();
+    }
+}
+
+// The page wakes the app for each tick, and lets it sleep when no timer runs.
+// The stopwatch ticks every 100 ms while its hand is on the page.
+async function timers_tick_and_stop(wasm) {
+    const host = document.createElement("section");
+    document.body.append(host);
+    const wait = ms => new Promise(done => setTimeout(done, ms));
+    const exports = new WebAssembly.Instance(wasm).exports;
+    let calls = 0;
+    const stop = mount(host, {...exports, ui_event: () => (calls++, exports.ui_event())});
+    const ticks = () => Number(host.querySelector("output").textContent);
+    const press = () => host.querySelector("button").click();
+    const face = () => host.querySelector("p").textContent;
+    check(ticks() === 0 && face() === "running", "the first frame");
+    await wait(550);
+    check(ticks() >= 2 && ticks() <= 5, "it ticks by itself: " + ticks());
+
+    press();
+    const [shown, asked] = [ticks(), calls];
+    check(face() === "stopped", "the hand is gone");
+    await wait(450);
+    check(ticks() === shown && calls === asked, "nothing runs and nothing wakes the app: " + (calls - asked));
+
+    // The time without a timer does not count towards the first tick.
+    press();
+    check(face() === "running" && ticks() === shown, "started again");
+    await wait(50);
+    check(ticks() === shown, "no tick is early: " + (ticks() - shown));
+    await wait(400);
+    check(ticks() > shown && ticks() <= shown + 4, "it ticks again: " + (ticks() - shown));
+
+    stop();
+    const last = calls;
+    await wait(250);
+    check(calls === last && host.childNodes.length === 0, "a stopped app is not woken");
+    host.remove();
 }
 
 async function a_waiting_handler_leaves_the_page_live(wasm) {

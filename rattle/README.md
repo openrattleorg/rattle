@@ -2,7 +2,7 @@
 
 *This README is from upstream. "We" in it means the Rattle authors at Anthropic, not Open Rattle.*
 
-This folder contains the Rattle language: its compiler, program logic, standard library and examples. If you are new to Rattle, start with [the guide](docs/GUIDE.md). Building the compiler takes hours (see [Building from source](#building-from-source)).
+This folder contains the Rattle language: its compiler, program logic, standard library and examples. If you are new to Rattle, start with [the guide](docs/GUIDE.md). Building the compiler takes hours (see [Building from source](#building-from-source)). To build and test ordinary Rattle code you don't have to: [`stack/README.md`](../stack/README.md#build-and-test) says how to download the one that CI uses.
 
 ## How it works
 

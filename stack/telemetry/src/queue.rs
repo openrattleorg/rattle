@@ -18,7 +18,7 @@ pub(crate) const BATCH: usize = 512;
 const BATCH_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     lines: VecDeque<String>,
     bytes: usize,
     closing: bool,
@@ -28,11 +28,19 @@ struct State {
 pub(crate) struct Queue {
     state: Mutex<State>,
     changed: Condvar,
+    /// Whether the sender's last look found less than a batch.
+    #[cfg(test)]
+    partial: std::sync::atomic::AtomicBool,
 }
 
 impl Queue {
     pub(crate) fn new() -> Queue {
-        Queue { state: Mutex::new(State::default()), changed: Condvar::new() }
+        Queue {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            #[cfg(test)]
+            partial: Default::default(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -55,7 +63,7 @@ impl Queue {
     }
 
     /// Waits until `ready` or `until`.
-    fn wait(&self, until: Instant, ready: impl Fn(&State) -> bool) -> MutexGuard<'_, State> {
+    pub(crate) fn wait(&self, until: Instant, ready: impl Fn(&State) -> bool) -> MutexGuard<'_, State> {
         let mut state = self.lock();
         while !ready(&state) {
             let left = until.saturating_duration_since(Instant::now());
@@ -69,7 +77,21 @@ impl Queue {
 
     /// Waits for a whole batch, `until` or the end. True at the end.
     pub(crate) fn wait_for_batch(&self, until: Instant) -> bool {
-        self.wait(until, |state| state.closing || state.lines.len() >= BATCH).closing
+        self.wait(until, |state| {
+            let ready = state.closing || state.lines.len() >= BATCH;
+            #[cfg(test)]
+            self.partial.store(!ready, std::sync::atomic::Ordering::SeqCst);
+            ready
+        })
+        .closing
+    }
+
+    /// Whether the sender sleeps until there is a batch. It holds the lock from its look until it sleeps, so who has
+    /// the lock and sees that the look found too little knows that the sender sleeps.
+    #[cfg(test)]
+    pub(crate) fn sleeps_until_a_batch(&self) -> bool {
+        let _state = self.lock();
+        self.partial.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Waits for `time` or the end.

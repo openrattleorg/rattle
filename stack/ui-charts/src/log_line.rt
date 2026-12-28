@@ -1,0 +1,44 @@
+//! Line charts on a logarithmic scale: a mark at each number and a line
+//! between neighbours. A missing value leaves a gap; the line does not guess
+//! across it. Marks land at powers of ten, and between them when the range is
+//! small.
+
+#![dialect(Rust)]
+
+use crate::draw::{line, mark, num, series, Plot, Swatch};
+use crate::scale::Scale;
+use crate::{Chart, Words};
+use ui::element::{BuildError, Element};
+
+impl Chart {
+    /// The chart as lines on a logarithmic scale, one for each series. Zero
+    /// and negative numbers give a clear error.
+    pub fn log_line(&self, words: &Words) -> Result<Element, BuildError> {
+        for value in self.numbers() {
+            if value <= 0.0 {
+                return Err(BuildError::Island(format!(
+                    "logarithmic scale needs positive numbers, got {value}"
+                )));
+            }
+        }
+        let scale = Scale::log(self.numbers()).map_err(BuildError::Island)?;
+        let plot = Plot::new(self, scale);
+        let mut drawing = plot.axis(self, words)?;
+        for (at, data) in self.series.iter().enumerate() {
+            let mut path = String::new();
+            let mut marks = Vec::new();
+            let mut joined = false;
+            for (place, value) in data.values.iter().enumerate() {
+                if let Some(value) = value {
+                    let (x, y) = (plot.x(place), plot.y(*value));
+                    path += &format!("{}{} {}", if joined { "L" } else { "M" }, num(x), num(y));
+                    marks.push(mark(at, x, y)?);
+                }
+                joined = value.is_some();
+            }
+            marks.insert(0, line(&path, at)?);
+            drawing.push(series(at, marks)?);
+        }
+        self.figure("log-line", drawing, self.legend(Swatch::Line)?, self.table(words)?)
+    }
+}

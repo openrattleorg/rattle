@@ -1,0 +1,252 @@
+//! Tool calls: what is sent, what is read whole and in pieces, and what is never taken for a call.
+
+#![dialect(Rust)]
+
+use super::recorded::{STREAM, STREAM_CUT, WHOLE, WHOLE_CUT};
+use crate::tests::{client, events, question, sends, sized, whole};
+use crate::{Answer, Chat, Error, Message, Role, Stop, Tool, ToolCall};
+use json::Value;
+
+fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall { id: id.to_string(), name: name.to_string(), arguments: arguments.to_string() }
+}
+
+/// A whole answer with this `tool_calls`.
+fn answer(calls: &str, stop: &str) -> Result<Answer, Error> {
+    let body = format!(r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":{calls}}},"finish_reason":"{stop}"}}]}}"#);
+    whole(&sized("200 OK", "", &body))
+}
+
+/// A stream of these `tool_calls`, one in each event: the text, the calls and the error that it gives.
+fn stream(deltas: &[&str], stop: &str) -> (String, Vec<ToolCall>, Option<Error>) {
+    let mut sent = vec![r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Let me look."},"finish_reason":null}]}"#.to_string()];
+    sent.extend(deltas.iter().map(|calls| format!(r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":{calls}}},"finish_reason":null}}]}}"#)));
+    sent.push(format!(r#"{{"choices":[{{"index":0,"delta":{{}},"finish_reason":{stop}}}]}}"#));
+    read(&events(&sent.iter().map(String::as_str).collect::<Vec<_>>()))
+}
+
+fn read(script: &str) -> (String, Vec<ToolCall>, Option<Error>) {
+    let mut stream = client(sends(script, usize::MAX).0).stream(&question()).unwrap();
+    let (mut text, mut failed) = (String::new(), None);
+    while let Some(piece) = stream.next() {
+        assert!(stream.calls().is_empty(), "calls before the end");
+        match piece {
+            Ok(piece) => text += &piece,
+            Err(error) => failed = Some(error),
+        }
+    }
+    (text, stream.calls().to_vec(), failed)
+}
+
+const TWO: &str = r#"[{"id":"a1","type":"function","function":{"name":"weather","arguments":"{\"city\": \"Oslo\"}"}},{"id":"b2","type":"function","function":{"name":"time","arguments":"{}"}}]"#;
+
+fn two() -> Vec<ToolCall> {
+    vec![call("a1", "weather", r#"{"city": "Oslo"}"#), call("b2", "time", "{}")]
+}
+
+#[test]
+fn the_calls_of_a_whole_answer_are_read_in_order() {
+    assert_eq!(answer(TWO, "tool_calls"), Ok(Answer { text: String::new(), calls: two(), stop: Stop::Calls, usage: None }));
+    // Some services give another reason, as when the request names the tool to call.
+    assert_eq!(answer(TWO, "stop").map(|answer| (answer.calls, answer.stop)), Ok((two(), Stop::End)));
+    for none in ["null", "[]"] {
+        assert_eq!(answer(none, "stop").map(|answer| answer.calls), Ok(vec![]), "{none}");
+    }
+}
+
+#[test]
+fn a_stream_that_comes_in_one_read_gives_its_text_before_its_calls() {
+    let calls = format!(r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":{TWO}}},"finish_reason":"tool_calls"}}]}}"#);
+    let sent = [r#"{"choices":[{"index":0,"delta":{"content":"Let me "}}]}"#, r#"{"choices":[{"index":0,"delta":{"content":"look."}}]}"#, &calls, "[DONE]"];
+    let body: String = sent.iter().map(|event| format!("data: {event}\n\n")).collect();
+    assert_eq!(read(&sized("200 OK", "Content-Type: text/event-stream\r\n", &body)), ("Let me look.".to_string(), two(), None));
+}
+
+#[test]
+fn the_pieces_of_a_stream_are_put_together_by_their_index() {
+    let mixed = [
+        r#"[{"index":0,"id":"a1","type":"function","function":{"name":"weather","arguments":""}}]"#,
+        r#"[{"index":0,"function":{"arguments":"{\"city\""}}]"#,
+        r#"[{"index":1,"id":"b2","type":"function","function":{"name":"time","arguments":"{"}},{"index":0,"function":{"arguments":": \"Os"}}]"#,
+        r#"[{"index":0,"id":null,"function":{"name":null,"arguments":"lo\"}"}}]"#,
+        r#"[{"index":1,"id":"","function":{"name":"","arguments":""}}]"#,
+        r#"[{"index":1,"id":"b2","function":{"arguments":"}"}}]"#,
+        "null",
+    ];
+    for stop in ["\"tool_calls\"", "\"stop\""] {
+        assert_eq!(stream(&mixed, stop), ("Let me look.".to_string(), two(), None), "{stop}");
+    }
+    // A service that sends each call whole may leave the index out.
+    assert_eq!(stream(&[TWO], "\"tool_calls\""), ("Let me look.".to_string(), two(), None));
+}
+
+#[test]
+fn a_call_that_was_cut_off_is_never_given() {
+    // The arguments had not begun, so what came looks like a call without any.
+    let begun = r#"[{"index":0,"id":"a1","type":"function","function":{"name":"delete_all","arguments":""}}]"#;
+    for stop in ["length", "content_filter", "abort"] {
+        assert_eq!(answer(begun, stop).map(|answer| answer.calls), Ok(vec![]), "{stop}");
+        assert_eq!(stream(&[begun], &format!("\"{stop}\"")), ("Let me look.".to_string(), vec![], None), "{stop}");
+    }
+    assert_eq!(stream(&[begun], "null"), ("Let me look.".to_string(), vec![], Some(Error::Cut)));
+}
+
+#[test]
+fn recorded_calls_are_read_whole_and_streamed() {
+    let answer = whole(WHOLE).unwrap();
+    let want = |id: &str, other: &str| vec![call(id, "weather", r#"{"city": "Oslo"}"#), call(other, "time", "{}")];
+    assert_eq!((answer.text.as_str(), &answer.stop), ("", &Stop::Calls));
+    assert_eq!(answer.calls, want("chatcmpl-tool-9869121e45fa8533", "chatcmpl-tool-b58d8ca653fd052b"));
+    let calls = want("chatcmpl-tool-9f2a19adb6076195", "chatcmpl-tool-98f491dec39035fe");
+    assert_eq!(read(STREAM), (String::new(), calls, None));
+    assert_eq!(read(STREAM_CUT), (String::new(), vec![], None));
+}
+
+/// The question, for an answer of at most so many tokens.
+fn at_most(tokens: u32) -> Chat {
+    Chat { max_tokens: Some(tokens), ..question() }
+}
+
+#[test]
+fn a_call_that_the_service_closed_at_the_token_limit_is_never_given() {
+    // The city is missing, and the answer says neither that nor why: only its 8 tokens tell.
+    let mut newer = question();
+    newer.extra.push(("max_completion_tokens".to_string(), Value::Number(8.0)));
+    for chat in [at_most(8), newer] {
+        let answer = client(sends(WHOLE_CUT, usize::MAX).0).chat(&chat).unwrap();
+        assert_eq!((answer.stop, answer.calls), (Stop::Length, vec![]));
+    }
+    let given = client(sends(WHOLE_CUT, usize::MAX).0).chat(&at_most(9)).unwrap();
+    assert_eq!((given.stop, given.calls.len()), (Stop::Calls, 1));
+
+    // Streamed, the count comes after the reason, when the request asks for it.
+    let used = r#""usage":{"prompt_tokens":331,"completion_tokens":34}"#;
+    for (reason, said) in [("tool_calls", Stop::Calls), ("stop", Stop::End)] {
+        let end = format!(r#"{{"tool_calls":{TWO}}},"finish_reason":"{reason}"}}]"#);
+        let body = sized("200 OK", "", &format!(r#"{{"choices":[{{"index":0,"message":{end},{used}}}"#));
+        let script = events(&[&format!(r#"{{"choices":[{{"index":0,"delta":{end}}}"#), &format!(r#"{{"choices":[],{used}}}"#)]);
+        for (limit, stop, calls) in [(34, Stop::Length, vec![]), (35, said, two())] {
+            let answer = client(sends(&body, usize::MAX).0).chat(&at_most(limit)).unwrap();
+            assert_eq!((&answer.stop, answer.calls.as_slice()), (&stop, calls.as_slice()));
+            let mut stream = client(sends(&script, usize::MAX).0).stream(&at_most(limit)).unwrap();
+            assert!(stream.next().is_none());
+            assert_eq!((stream.stop(), stream.calls()), (Some(&stop), calls.as_slice()));
+        }
+    }
+
+    // What came of the call may lack its name, and text alone needs no such care.
+    let nameless = r#"{"choices":[{"message":{"tool_calls":[{"id":"a1"}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":8}}"#;
+    let text = r#"{"choices":[{"message":{"content":"Yes."},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":8}}"#;
+    let ask = |body: &str, limit| client(sends(&sized("200 OK", "", body), usize::MAX).0).chat(&at_most(limit));
+    assert_eq!(ask(nameless, 8).map(|answer| (answer.stop, answer.calls)), Ok((Stop::Length, vec![])));
+    assert!(matches!(ask(nameless, 9), Err(Error::Malformed(_))));
+    assert_eq!(ask(text, 8).map(|answer| answer.stop), Ok(Stop::End));
+    let filtered = nameless.replace("\"tool_calls\"}", "\"content_filter\"}");
+    assert_eq!(ask(&filtered, 8).map(|answer| (answer.stop, answer.calls)), Ok((Stop::Filter, vec![])));
+}
+
+#[test]
+fn a_call_that_the_service_does_not_say_was_cut_off_has_no_arguments_to_use() {
+    // vLLM 0.27.1 ends a stream with `tool_calls` after any call, also when the model reached its token limit in it.
+    let pieces = [
+        r#"[{"index":0,"id":"a1","type":"function","function":{"name":"delete","arguments":""}}]"#,
+        r#"[{"index":0,"function":{"arguments":"{\"only\": "}}]"#,
+        r#"[{"index":0,"function":{"arguments":"\"old\""}}]"#,
+        r#"[{"index":0,"function":{"arguments":"}"}}]"#,
+    ];
+    for came in 1..=pieces.len() {
+        let (_, calls, failed) = stream(&pieces[..came], "\"tool_calls\"");
+        assert_eq!((calls.len(), failed), (1, None));
+        assert_eq!(calls[0].decode().is_ok(), came == pieces.len(), "{calls:?}");
+    }
+}
+
+#[test]
+fn what_is_not_a_call_is_malformed() {
+    let id = r#""id":"a1""#;
+    let cases = [
+        "5".to_string(),
+        "[5]".to_string(),
+        format!("[{{{id}}}]"),
+        format!(r#"[{{{id},"function":{{"arguments":"{{}}"}}}}]"#),
+        format!(r#"[{{{id},"function":{{"name":"time","arguments":{{}}}}}}]"#),
+        r#"[{"function":{"name":"time","arguments":"{}"}}]"#.to_string(),
+        r#"[{"index":0,"id":"a1","function":{"name":"time"}},{"index":0,"id":"b2","function":{"name":"time"}}]"#.to_string(),
+        r#"[{"index":0,"id":"a1","function":{"name":"time","arguments":"{"}},{"index":0,"id":"b2","function":{"arguments":"}"}}]"#.to_string(),
+        r#"[{"index":0,"id":"a1","function":{"name":"time"}},{"index":0,"function":{"name":"time"}}]"#.to_string(),
+        r#"[{"id":"a1","function":{"name":"time"}},{"id":"a1","function":{"name":"time"}}]"#.to_string(),
+        format!(r#"[{{"index":0.5,{id},"function":{{"name":"time"}}}}]"#),
+        r#"[{"index":9007199254740992,"id":"a1","function":{"name":"time","arguments":"{"}},{"index":9007199254740993,"function":{"arguments":"}"}}]"#.to_string(),
+        format!(r#"[{{"index":-1,{id},"function":{{"name":"time"}}}}]"#),
+        format!(r#"[{{"index":"0",{id},"function":{{"name":"time"}}}}]"#),
+    ];
+    for calls in cases {
+        assert!(matches!(answer(&calls, "tool_calls"), Err(Error::Malformed(_))), "{calls}");
+        let (text, given, failed) = stream(&[&calls], "\"tool_calls\"");
+        assert_eq!((text.as_str(), given), ("Let me look.", vec![]), "{calls}");
+        assert!(matches!(failed, Some(Error::Malformed(_))), "{calls}: {failed:?}");
+    }
+    assert!(matches!(answer("5", "stop"), Err(Error::Malformed(_))));
+    assert!(matches!(stream(&["5"], "\"stop\"").2, Some(Error::Malformed(_))));
+    // It ends for calls, and there are none.
+    assert!(matches!(answer("[]", "tool_calls"), Err(Error::Malformed(_))));
+    assert!(matches!(stream(&[], "\"tool_calls\"").2, Some(Error::Malformed(_))));
+}
+
+#[test]
+fn the_arguments_are_an_object_or_an_error() {
+    let city = call("a1", "weather", r#"{"city": "Oslo"}"#).decode().unwrap();
+    assert_eq!(city.get("city").and_then(Value::as_str), Some("Oslo"));
+    assert!(call("a1", "time", "{}").decode().is_ok());
+    for arguments in ["", "{\"city\": ", "\"Oslo\"", "[]", "null", " ", "{}{}"] {
+        assert!(matches!(call("a1", "weather", arguments).decode(), Err(Error::Malformed(_))), "{arguments:?}");
+    }
+}
+
+fn schema() -> Value {
+    json::decode(r#"{"type":"object","properties":{"city":{"type":"string"}}}"#).unwrap()
+}
+
+#[test]
+fn the_request_has_the_tools_the_calls_and_their_results() {
+    let calls = two();
+    let mut messages = vec![Message::new(Role::User, "How is Oslo?"), Message::with_calls("", &calls[..1]), Message::result(&calls[0], "4 °C")];
+    messages.push(Message::with_calls("And the time.", &calls[1..]));
+    let mut chat = Chat::new("granite", messages);
+    chat.tools.push(Tool::new("weather", "The weather in a city", schema()));
+    let want = concat!(
+        r#"{"model":"granite","messages":[{"role":"user","content":"How is Oslo?"},"#,
+        r#"{"role":"assistant","content":null,"tool_calls":[{"id":"a1","type":"function","function":{"name":"weather","arguments":"{\"city\": \"Oslo\"}"}}]},"#,
+        r#"{"role":"tool","content":"4 °C","tool_call_id":"a1"},"#,
+        r#"{"role":"assistant","content":"And the time.","tool_calls":[{"id":"b2","type":"function","function":{"name":"time","arguments":"{}"}}]}],"stream":false,"#,
+        r#""tools":[{"type":"function","function":{"name":"weather","description":"The weather in a city","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}"#,
+    );
+    assert_eq!(chat.to_json(false).unwrap(), want);
+}
+
+#[test]
+fn a_tool_or_a_message_that_cannot_be_right_is_refused() {
+    let tool = |name: &str, parameters: Value| Tool::new(name, "", parameters);
+    for tools in [vec![tool("", schema())], vec![tool("a", schema()), tool("a", schema())], vec![tool("a", Value::Null)]] {
+        let mut chat = question();
+        chat.tools = tools;
+        assert!(matches!(chat.to_json(false), Err(Error::BadRequest(_))), "{:?}", chat.tools);
+    }
+    let mut asks = Message::new(Role::User, "");
+    asks.calls = two();
+    let mut names_a_call = Message::new(Role::Assistant, "");
+    names_a_call.call_id = Some("a1".to_string());
+    for message in [asks, names_a_call, Message::new(Role::Tool, "4 °C")] {
+        assert!(matches!(Chat::new("granite", vec![message.clone()]).to_json(false), Err(Error::BadRequest(_))), "{message:?}");
+    }
+    let mut chat = question();
+    chat.extra.push(("tools".to_string(), Value::Array(vec![])));
+    assert!(matches!(chat.to_json(false), Err(Error::BadRequest(_))));
+
+    // The tokens of several answers are counted together, so none of them could be held against the limit.
+    for (answers, tools, allowed) in [(1.0, vec![tool("a", schema())], true), (2.0, vec![tool("a", schema())], false), (2.0, vec![], true)] {
+        let mut chat = Chat { tools, ..question() };
+        chat.extra.push(("n".to_string(), Value::Number(answers)));
+        assert_eq!(chat.to_json(false).is_ok(), allowed, "{answers}");
+    }
+}

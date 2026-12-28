@@ -48,7 +48,7 @@ On every module in scope, preserving behavior, interfaces and error meanings:
 - Bound caches, queues, retries and background work.
 - No legacy: code runs the current commit only, with no frozen copies of the project's own history.
 
-Commit simplification apart from moves and behavior changes. Run `cargo fmt`, the focused tests and `cargo clippy -- -D warnings`.
+Commit simplification apart from moves and behavior changes. Run the focused tests and `tools/check.py`; in `antt/` also its `devloop.sh`.
 
 ## 4. Measure before claiming speed
 

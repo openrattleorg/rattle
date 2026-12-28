@@ -366,30 +366,34 @@ impl<'a, 't> Scoper<'a, 't> {
         }));
         let (own, mut u, mut leaf, mut applied) = (u, u, leaf, Vec::new());
         // (the bound ends a circle of lines; a name may be passed twice, as an item's and as a module's)
+        let mut crossed_mount = false;
         for _ in 0..=2 * leaves.len() {
             let first = u.tree.span_tokens().0;
-            let (whole, _, settled) = self.path_from_a_library_on(leaf);
+            let (whole, _, _, a_module, mounted) = self.resolve_leaf_path(leaf);
             if let Some(it) = &u.applied {
                 let Some(levels) = &it.levels else {
                     return Ok(None);
                 };
-                let names = |path: &str| path.split('.').count();
-                let behind = names(&leaf.whole(self.src, self.toks)) - names(self.text(first));
-                let levels = levels.iter().map(|l| self.level_to_pass(l).map(Some));
-                let levels = Passes::new(levels.collect::<SResult<_>>()?);
-                applied.push(Applied {
-                    names: names(&whole).saturating_sub(behind),
-                    levels: it.rest.map_or(levels, |_| Passes::same()),
-                    at: self.span(first),
-                    owed: std::ptr::eq(u, own).into(),
-                });
+                if !crossed_mount {
+                    let names = |path: &str| path.split('.').count();
+                    let behind = names(&leaf.whole(self.src, self.toks)) - names(self.text(first));
+                    let levels = levels.iter().map(|l| self.level_to_pass(l).map(Some));
+                    let levels = Passes::new(levels.collect::<SResult<_>>()?);
+                    applied.push(Applied {
+                        names: names(&whole).saturating_sub(behind),
+                        levels: it.rest.map_or(levels, |_| Passes::same()),
+                        at: self.span(first),
+                        owed: std::ptr::eq(u, own).into(),
+                    });
+                }
             }
             if !self.heads.contains_key(&self.span(leaf.path)) {
                 break;
             }
+            crossed_mount |= mounted;
             // (a module and an item may share the name: the path goes through one of them)
             let brings = |(_, it): &&(_, cst::UseLeaf)| {
-                it.path != leaf.path && it.groups.is_empty() == (settled > 0)
+                it.path != leaf.path && it.groups.is_empty() == a_module
             };
             let named = leaves.get(antt_text::show::first_name(self.text(first)));
             let Some((line, it)) = named.into_iter().flatten().find(brings) else {
@@ -569,14 +573,20 @@ impl<'a, 't> Scoper<'a, 't> {
         if leaves.is_empty() && u.applied.is_some() && !two_dots {
             self.waiting_lines.push((u, (public, unfoldable)));
         }
+        let mut applied_per_leaf = Vec::with_capacity(leaves.len());
+        let mut any_waits = false;
+        for leaf in &leaves {
+            let applied = self.applied_on_the_way(u, leaf)?;
+            any_waits |= applied.is_none();
+            applied_per_leaf.push(applied);
+        }
+        if any_waits {
+            self.waiting_lines.push((u, (public, unfoldable)));
+        }
         // (what this line has been refused for already: a module, and its missing child if that was the cause)
         let mut told_of = Vec::new();
-        for (k, leaf) in leaves.iter().enumerate() {
-            let applied = self.applied_on_the_way(u, leaf)?;
-            let (waits, applied) = (applied.is_none(), applied.unwrap_or_default());
-            if waits && k == 0 {
-                self.waiting_lines.push((u, (public, unfoldable)));
-            }
+        for (k, (leaf, applied)) in leaves.iter().zip(applied_per_leaf).enumerate() {
+            let (waits, applied) = (any_waits, applied.unwrap_or_default());
             let (mut whole, more, settled) = self.path_from_a_library_on(leaf);
             let mounted = self.by_its_mount(leaf);
             let fewer = mounted.as_ref().map_or(0, |(_, names)| names - 1);
@@ -884,10 +894,22 @@ impl<'a, 't> Scoper<'a, 't> {
         &self,
         leaf: &cst::UseLeaf,
     ) -> (String, Option<usize>, usize) {
+        let (whole, more, settled, _, _) = self.resolve_leaf_path(leaf);
+        (whole, more, settled)
+    }
+
+    fn resolve_leaf_path(&self, leaf: &cst::UseLeaf) -> (String, Option<usize>, usize, bool, bool) {
         let written = leaf.whole(self.src, self.toks);
         let Some(nearer) = self.heads.get(&self.span(leaf.path)) else {
             let mounted = self.by_its_mount(leaf);
-            return (mounted.map_or(written, |(whole, _)| whole), None, 0);
+            let is_mounted = mounted.is_some();
+            return (
+                mounted.map_or(written, |(whole, _)| whole),
+                None,
+                0,
+                false,
+                is_mounted,
+            );
         };
         let rest = written.split_once('.').map(|(_, rest)| rest);
         // (an item and a module under one name)
@@ -905,8 +927,14 @@ impl<'a, 't> Scoper<'a, 't> {
             false => whole.rsplit_once('.').map_or("", |(before, _)| before),
         };
         match self.below_a_mount(module) {
-            Some((below, _)) => (format!("{below}{}", &whole[module.len()..]), Some(0), 0),
-            None => (whole, Some(more), settled),
+            Some((below, _)) => (
+                format!("{below}{}", &whole[module.len()..]),
+                Some(0),
+                0,
+                a_module,
+                true,
+            ),
+            None => (whole, Some(more), settled, a_module, false),
         }
     }
 
@@ -1914,7 +1942,7 @@ impl<'a, 't> Scoper<'a, 't> {
             // the same row listed twice (or by two lines) is one, with the marks of both
             let a_type = matches!(kind, ResKind::Sort | ResKind::Record);
             let lines = self.frames.lines_mut(self.lines_of);
-            if a_type && self.toks.in_blocks.get().is_some() {
+            if a_type && (self.toks.in_blocks.get().is_some() || self.lines_of == HEADER) {
                 let from = (Arc::clone(&exports), h.spelling.clone());
                 lines.types.entry(local.clone()).or_default().push(from);
             }
@@ -2030,9 +2058,9 @@ impl<'a, 't> Scoper<'a, 't> {
             );
         };
         let kind = self.globals.get(row.global).kind;
-        let of_head = |s: &Self, r: &Import| matches!(s.globals.get(r.global).kind, GlobalKind::Con { sort } if sort == row.global);
         if kind == GlobalKind::Sort
-            && let Some(own) = (self.asked.named(exports, member).iter()).find(|r| of_head(self, r))
+            && let Some(con) = self.globals.looks().con_of(row.global, member)
+            && let Some(own) = (self.asked.named(exports, member).iter()).find(|r| r.global == con)
         {
             return Ok((*own).clone());
         }

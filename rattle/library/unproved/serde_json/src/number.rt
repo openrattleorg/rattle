@@ -1,0 +1,150 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Numbers: a whole number of 64 bits, or a finite float.
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Positive(u64),
+    /// It is below zero.
+    Negative(i64),
+    Float(f64),
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Number {
+    kind: Kind,
+}
+
+/// No float in it is NaN.
+impl Eq for Number {}
+
+impl Hash for Number {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.kind {
+            Kind::Positive(it) => it.hash(state),
+            Kind::Negative(it) => it.hash(state),
+            // The two zeros are equal.
+            Kind::Float(it) => (if it == 0.0 { 0 } else { it.to_bits() }).hash(state),
+        }
+    }
+}
+
+impl Number {
+    /// None if it is infinite or NaN, which JSON cannot say.
+    pub fn from_f64(it: f64) -> Option<Number> {
+        it.is_finite().then_some(Number { kind: Kind::Float(it) })
+    }
+
+    pub fn is_f64(&self) -> bool {
+        matches!(self.kind, Kind::Float(_))
+    }
+
+    pub fn is_i64(&self) -> bool {
+        self.as_i64().is_some()
+    }
+
+    pub fn is_u64(&self) -> bool {
+        self.as_u64().is_some()
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        Some(match self.kind {
+            Kind::Positive(it) => it as f64,
+            Kind::Negative(it) => it as f64,
+            Kind::Float(it) => it,
+        })
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self.kind {
+            Kind::Positive(it) => i64::try_from(it).ok(),
+            Kind::Negative(it) => Some(it),
+            Kind::Float(_) => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self.kind {
+            Kind::Positive(it) => Some(it),
+            Kind::Negative(_) | Kind::Float(_) => None,
+        }
+    }
+
+    pub fn as_i128(&self) -> Option<i128> {
+        match self.kind {
+            Kind::Positive(it) => Some(i128::from(it)),
+            Kind::Negative(it) => Some(i128::from(it)),
+            Kind::Float(_) => None,
+        }
+    }
+}
+
+macro_rules! from_unsigned {
+    ($($ty:ty)*) => { $(
+        impl From<$ty> for Number {
+            fn from(it: $ty) -> Number {
+                Number { kind: Kind::Positive(it as u64) }
+            }
+        }
+    )* };
+}
+
+macro_rules! from_signed {
+    ($($ty:ty)*) => { $(
+        impl From<$ty> for Number {
+            fn from(it: $ty) -> Number {
+                let it = it as i64;
+                Number { kind: if it < 0 { Kind::Negative(it) } else { Kind::Positive(it as u64) } }
+            }
+        }
+    )* };
+}
+
+from_unsigned!(u8 u16 u32 u64 usize);
+from_signed!(i8 i16 i32 i64 isize);
+
+impl fmt::Display for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            Kind::Positive(it) => write!(f, "{it}"),
+            Kind::Negative(it) => write!(f, "{it}"),
+            Kind::Float(it) => f.write_str(&float_text(it)),
+        }
+    }
+}
+
+impl fmt::Debug for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Number({self})")
+    }
+}
+
+/// The shortest digits that read back as the float. They are written out from 0.00001 to 16 digits before the
+/// point, always with a point; beyond that there is an exponent.
+fn float_text(it: f64) -> String {
+    if it == 0.0 {
+        return if it.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
+    }
+    let text = format!("{:e}", it.abs());
+    let (digits, exponent) = text.split_once('e').expect("a float in this form has an exponent");
+    let digits = digits.replace('.', "");
+    let exponent = exponent.parse::<i32>().expect("an exponent is a number");
+    let (len, point) = (digits.len() as i32, exponent + 1);
+    let sign = if it < 0.0 { "-" } else { "" };
+    if len <= point && point <= 16 {
+        format!("{sign}{digits}{}.0", "0".repeat((point - len) as usize))
+    } else if 0 < point && point <= 16 {
+        let (whole, part) = digits.split_at(point as usize);
+        format!("{sign}{whole}.{part}")
+    } else if -5 < point && point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat(-point as usize))
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        format!("{sign}{first}{point}{rest}e{exponent}")
+    }
+}

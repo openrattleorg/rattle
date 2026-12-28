@@ -114,6 +114,23 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(graph["root"]["dependencies"], [
             {"name": "http", "req": "0.1.0", "found": True, "compatible": True}])
 
+    def test_the_requires_of_an_archive_is_checked_before_it_is_used(self):
+        for requires in ({"asc\tii": "0.2.0"}, {"ascii": "0.2.0\n"}, {"ascii": "0.2"}):
+            with self.subTest(requires=requires):
+                _, digest = write_archive(self.cache, "http", "0.1.0", requires)
+                write_program(self.prog, {"http": entry("0.1.0", digest, "http")})
+                graph = metadata(str(self.prog), "--archives", str(self.cache))
+                self.assertEqual(node(graph, "http")["dependencies"], [])
+                problem, = graph["problems"]
+                self.assertEqual(problem["package"], "http")
+                self.assertTrue(problem["message"].startswith("`requires` asks for "), problem)
+                self.assertTrue(problem["message"].isascii() and problem["message"].isprintable(), problem)
+                write_program(self.prog, {}, requires=requires)
+                code, _, err = run_cargo_rattle("metadata", str(self.prog))
+                self.assertEqual(code, 1)
+                self.assertIn("`requires` of", err)
+                self.assertNotIn("\t", err)
+
     def test_an_archive_with_another_hash_is_not_trusted(self):
         write_archive(self.cache, "http", "0.1.0", {"ascii": "0.2.0"})
         write_program(self.prog, {"http": entry("0.1.0", "00" * 32, "http")})
@@ -185,6 +202,13 @@ class MetadataTests(unittest.TestCase):
         (self.prog / "rattle.toml").write_text('[package]\nname = "app"\nversion = "0.3.0"\n')
         package = metadata(str(self.prog))["root"]["package"]
         self.assertEqual((package["name"], package["version"]), ("app", "0.3.0"))
+
+    def test_a_rattle_toml_that_is_not_valid_toml_is_refused(self):
+        (self.prog / "rattle.toml").write_text("[package\nname = \"app\"\n", encoding="utf-8")
+        code, _, err = run_cargo_rattle("metadata", str(self.prog))
+        self.assertEqual(code, 1)
+        self.assertIn("rattle.toml cannot be read as TOML", err)
+        self.assertNotIn("Traceback", err)
 
     def test_refusals(self):
         for what, setup in (

@@ -1,0 +1,584 @@
+#![dialect(Rust)]
+
+//! Arithmetic mod an odd 256-bit number `m`, in Montgomery form, on four 64-bit
+//! limbs. [`crate::p256`] uses it twice: for the field mod `p` and for the
+//! scalars mod `n`.
+//!
+//! # Why Montgomery form
+//!
+//! The NIST primes have a special shape, and there are well-known reductions
+//! that use it (FIPS 186-5, appendix D has them for `p`). They are fast, but each
+//! one is a different pile of carries and a different bound to prove, and the
+//! scalar field `n` has no such shape at all. Montgomery's method needs only the
+//! modulus and works the same for both. The price is a few percent of speed. The
+//! gain is one routine, [`Modulus::mul`], whose result can be proved equal to
+//! arithmetic mod `m` once, for both, and which reads as one loop. Choosing it
+//! over a plain "multiply, then divide" also means that there is no division
+//! anywhere.
+//!
+//! # The form
+//!
+//! Let `R = 2^256`. A number `x` mod `m` is stored as `x * R mod m`: four `u64`
+//! limbs, least significant first (`h = h0 + h1*2^64 + h2*2^128 + h3*2^192`),
+//! and **always the one value below `m`**, so two equal numbers have equal
+//! limbs. The functions:
+//!
+//! | function | takes | gives |
+//! |---|---|---|
+//! | [`Modulus::add`], [`Modulus::sub`], [`Modulus::neg`] | `a, b < m` | `a + b`, `a - b`, `-a`, below `m` |
+//! | [`Modulus::mul`] | `a < m`, any `b < 2^256` | `a * b / R mod m`, below `m` |
+//! | [`Modulus::to_mont`] | any `x < 2^256` | `x * R mod m` (it is `mul(x, R^2 mod m)`) |
+//! | [`Modulus::from_mont`] | `h < m` | the one `x < m` with `x * R = h` (it is `mul(h, 1)`) |
+//! | [`Modulus::pow`], [`Modulus::inv`] | `a < m`, a public exponent | `a^e`, `a^(m-2)` |
+//! | [`Modulus::reduce_once`] | any `x < 2^256` | `x mod m` |
+//!
+//! Because `mul(xR, yR) = xR * yR / R = xyR`, a product of two stored numbers is
+//! the stored product, and `add` and `sub` need no change: `xR + yR = (x+y)R`.
+//! So every identity of arithmetic mod `m` holds on the stored values, and the
+//! proof that this equals arithmetic mod `m` is that of `mul` alone.
+//!
+//! # Why nothing overflows, and why the result is below `m`
+//!
+//! **Limbs.** The one operation on limbs is `mac(a, b, c, d) = a + b*c + d` for
+//! four numbers below `2^64`. It is at most `(2^64-1) + (2^64-1)^2 + (2^64-1) =
+//! 2^128 - 1`, so it fits a `u128` exactly; the low 64 bits are the new limb and
+//! the high 64 bits (below `2^64`) are the carry into the next limb. The same
+//! holds for `adc` (`a + b + c`, at most `3 * (2^64-1)`) and `sbb`.
+//!
+//! **Value of `mul`.** The loop makes four rounds, one per limb `b_i` of `b`. Let
+//! `t` be the running number in five limbs. In each round:
+//!
+//! 1. `t += a * b_i`;
+//! 2. `q = t0 * n0 mod 2^64`, where `n0 * m0 = -1 mod 2^64`; then
+//! 3. `t += q * m`, which makes `t0 + q*m0 = t0 - t0 = 0 mod 2^64`, so the lowest
+//!    limb is zero; and
+//! 4. `t` is shifted down by one limb (divided by `2^64`, exactly).
+//!
+//! After four rounds `t = a * b / 2^256 mod m` (each round divides by `2^64` and
+//! adds a multiple of `m`). The bound: suppose `t <= 2m - 1` before a round (it
+//! is 0 before the first). Step 1 adds at most `(m-1)(2^64-1)` since `a < m` and
+//! step 3 at most `(2^64-1) m`, so the sum is at most
+//! `(2m-1) + (2^64-1)(2m-1) = (2m-1) 2^64`, and after the division by `2^64`
+//! `t <= 2m - 1` again. So `t < 2m < 2^257` after every round: limb 4 of `t` is 0
+//! or 1. Inside a round, the sum after step 1 is at most `(2m-1) + (m-1)(2^64-1) <
+//! m * 2^64 < 2^320`: five limbs, no carry out of limb 4. The sum after step 3 is
+//! below `2m * 2^64 < 2^321`, so it can carry out of limb 4 by 1; that carry is
+//! limb 5 of the sum, and after the shift down by one limb it is limb 4 of `t`.
+//! The final result is
+//! `t - m` if `t >= m` and `t` if not, so it is below `m`. Whether `t >= m` is
+//! limb 4 being 1 or the subtraction `t - m` not borrowing; it is turned into a
+//! mask and the two values are selected with it, never with an `if`.
+//!
+//! **`add`.** The sum of two numbers below `m` is below `2m < 2^257`: 256 bits
+//! and a carry. The same final step, `sum - m` if `sum >= m`, gives a number
+//! below `m`. **`sub`** is `a - b` mod `2^256` and, if it borrowed (`a < b`),
+//! `+ m` mod `2^256`: the true result is `a - b + m` below `m`, and below
+//! `2^256`, so the wrap-around cancels.
+//!
+//! **`reduce_once`** needs `m > 2^255`: any `x < 2^256 < 2m` is then `x` or
+//! `x - m`. Both `p` and `n` of P-256 are above `2^255`; the constructor checks it.
+//!
+//! # Timing
+//!
+//! No branch and no index depends on a value: every function runs the same
+//! operations in the same order for every input, with masks for the choices.
+//! The exceptions are [`Modulus::pow`], which looks at the bits of its
+//! **exponent**, a constant that is public (`m - 2`), and the constructor, which
+//! only runs on constants. **Nothing checks this by machine**: the compiler may
+//! turn a mask into a branch (it is allowed to), and a 64-bit multiplication
+//! takes the same time for any value on current x86-64 and 64-bit Arm cores
+//! because of the processor, not because of this code. Plain Rust, tested and
+//! not proved.
+
+/// A number below `2^256` in four limbs, least significant first.
+pub(crate) type Limbs = [u64; 4];
+
+/// `a + b + carry` as (low limb, carry out). `carry` is 0 or 1.
+const fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let t = a as u128 + b as u128 + carry as u128;
+    (t as u64, (t >> 64) as u64)
+}
+
+/// `a - b - borrow` as (low limb, borrow out). `borrow` is 0 or 1.
+const fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let t = (a as u128).wrapping_sub(b as u128 + borrow as u128);
+    (t as u64, (t >> 127) as u64)
+}
+
+/// `a + b*c + d` as (low limb, high limb). Never overflows: see the module doc.
+const fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let t = a as u128 + (b as u128) * (c as u128) + d as u128;
+    (t as u64, (t >> 64) as u64)
+}
+
+/// All ones if `bit` is 1, all zeros if it is 0.
+pub(crate) const fn mask(bit: u64) -> u64 {
+    0u64.wrapping_sub(bit)
+}
+
+/// `a` where `mask` is all ones, `b` where it is all zeros, limb by limb.
+pub(crate) const fn select(mask: u64, a: &Limbs, b: &Limbs) -> Limbs {
+    [
+        (a[0] & mask) | (b[0] & !mask),
+        (a[1] & mask) | (b[1] & !mask),
+        (a[2] & mask) | (b[2] & !mask),
+        (a[3] & mask) | (b[3] & !mask),
+    ]
+}
+
+/// `a + b` as (four limbs, carry out).
+const fn add_raw(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+    let (r0, c) = adc(a[0], b[0], 0);
+    let (r1, c) = adc(a[1], b[1], c);
+    let (r2, c) = adc(a[2], b[2], c);
+    let (r3, c) = adc(a[3], b[3], c);
+    ([r0, r1, r2, r3], c)
+}
+
+/// `a - b` as (four limbs, borrow out): the borrow is 1 exactly when `a < b`.
+const fn sub_raw(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+    let (r0, c) = sbb(a[0], b[0], 0);
+    let (r1, c) = sbb(a[1], b[1], c);
+    let (r2, c) = sbb(a[2], b[2], c);
+    let (r3, c) = sbb(a[3], b[3], c);
+    ([r0, r1, r2, r3], c)
+}
+
+/// 1 if `a < b`, else 0, without a branch.
+pub(crate) const fn lt(a: &Limbs, b: &Limbs) -> u64 {
+    sub_raw(a, b).1
+}
+
+/// All ones if `x` is 0, else all zeros.
+pub(crate) const fn zero_mask(x: u64) -> u64 {
+    // `x | -x` has its top bit set exactly when x is not 0.
+    ((x | x.wrapping_neg()) >> 63).wrapping_sub(1)
+}
+
+/// All ones if the number is 0, else all zeros.
+pub(crate) const fn is_zero_mask(a: &Limbs) -> u64 {
+    zero_mask(a[0] | a[1] | a[2] | a[3])
+}
+
+/// The number `x` (below `2m`, as four limbs and a top limb of 0 or 1) minus `m`
+/// if it is at least `m`, else `x`.
+const fn final_subtract(x: &Limbs, top: u64, m: &Limbs) -> Limbs {
+    let (d, borrow) = sub_raw(x, m);
+    // x + top*2^256 >= m  exactly when top is 1 or the subtraction did not borrow.
+    select(mask(top | (borrow ^ 1)), &d, x)
+}
+
+/// The 32 bytes, big-endian, as limbs.
+pub(crate) fn from_be_bytes(b: &[u8; 32]) -> Limbs {
+    let w = |i: usize| u64::from_be_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+    [w(3), w(2), w(1), w(0)]
+}
+
+/// The limbs as 32 bytes, big-endian.
+pub(crate) fn to_be_bytes(a: &Limbs) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[8 * i..8 * i + 8].copy_from_slice(&a[3 - i].to_be_bytes());
+    }
+    out
+}
+
+/// A modulus `m` (odd, above `2^255`) and what Montgomery arithmetic needs of it.
+pub(crate) struct Modulus {
+    /// The modulus itself.
+    pub m: Limbs,
+    /// `-m^-1 mod 2^64`, the number that makes `t0 + q*m0` divisible by `2^64`.
+    n0: u64,
+    /// `R mod m`: the number 1 in Montgomery form.
+    pub one: Limbs,
+    /// `R^2 mod m`: what [`Modulus::to_mont`] multiplies by.
+    r2: Limbs,
+    /// `m - 2`, the exponent of the inverse (Fermat).
+    m_minus_2: Limbs,
+}
+
+impl Modulus {
+    /// Builds the constants from `m` and `n0`, in a `const` context: `R mod m` and
+    /// `R^2 mod m` are made by doubling 1 for 256 and 512 times mod `m`, so no
+    /// constant has to be typed in and checked by hand. `n0` is checked here: it must
+    /// satisfy `m0 * n0 = -1 mod 2^64`. The checks fail the build, not a test.
+    pub(crate) const fn new(m: Limbs, n0: u64) -> Modulus {
+        assert!(m[0] & 1 == 1, "the modulus must be odd");
+        assert!(m[3] >> 63 == 1, "the modulus must be above 2^255");
+        assert!(m[0].wrapping_mul(n0) == u64::MAX, "n0 is not -1/m mod 2^64");
+        let mut x = [1, 0, 0, 0];
+        let mut one = x;
+        let mut i = 0;
+        while i < 512 {
+            // x = 2x mod m
+            let (s, c) = add_raw(&x, &x);
+            x = final_subtract(&s, c, &m);
+            i += 1;
+            if i == 256 {
+                one = x;
+            }
+        }
+        let (m_minus_2, _) = sub_raw(&m, &[2, 0, 0, 0]);
+        Modulus {
+            m,
+            n0,
+            one,
+            r2: x,
+            m_minus_2,
+        }
+    }
+
+    /// `a + b` for `a, b < m`.
+    pub(crate) const fn add(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let (s, c) = add_raw(a, b);
+        final_subtract(&s, c, &self.m)
+    }
+
+    /// `a - b` for `a, b < m`.
+    pub(crate) const fn sub(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let (d, borrow) = sub_raw(a, b);
+        let (e, _) = add_raw(&d, &self.m);
+        select(mask(borrow), &e, &d)
+    }
+
+    /// `-a` for `a < m`: 0 for 0, else `m - a`. (Only the tests need it.)
+    #[cfg(test)]
+    pub(crate) const fn neg(&self, a: &Limbs) -> Limbs {
+        self.sub(&[0; 4], a)
+    }
+
+    /// The Montgomery product `a * b / R mod m`, for `a < m` and any `b < 2^256`.
+    /// The module doc argues every step.
+    pub(crate) const fn mul(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let m = &self.m;
+        let mut t = [0u64; 5];
+        let mut i = 0;
+        while i < 4 {
+            // t += a * b[i]
+            let mut c = 0;
+            let mut j = 0;
+            while j < 4 {
+                let (lo, hi) = mac(t[j], a[j], b[i], c);
+                t[j] = lo;
+                c = hi;
+                j += 1;
+            }
+            // The sum is below `m * 2^64 < 2^320`, so there is no carry out of limb 4.
+            let (lo, _) = adc(t[4], c, 0);
+            t[4] = lo;
+            // t += q * m, with q chosen so that the lowest limb becomes 0; then t /= 2^64.
+            let q = t[0].wrapping_mul(self.n0);
+            let (_, mut c) = mac(t[0], q, m[0], 0);
+            let mut j = 1;
+            while j < 4 {
+                let (lo, hi) = mac(t[j], q, m[j], c);
+                t[j - 1] = lo;
+                c = hi;
+                j += 1;
+            }
+            // Here the sum is below `2m * 2^64 < 2^321`: the carry out of limb 4 can be 1,
+            // and after the shift it is limb 4.
+            let (lo, hi) = adc(t[4], c, 0);
+            t[3] = lo;
+            t[4] = hi;
+            i += 1;
+        }
+        final_subtract(&[t[0], t[1], t[2], t[3]], t[4], m)
+    }
+
+    /// `x * R mod m` for any `x < 2^256`.
+    pub(crate) const fn to_mont(&self, x: &Limbs) -> Limbs {
+        self.mul(x, &self.r2)
+    }
+
+    /// The `x < m` with `x * R = h mod m`, for `h < m`.
+    pub(crate) const fn from_mont(&self, h: &Limbs) -> Limbs {
+        self.mul(h, &[1, 0, 0, 0])
+    }
+
+    /// `a^e` for `a < m` in Montgomery form and an exponent `e` that is **public**:
+    /// it looks at the bits of `e`. The same squarings run for every `a`.
+    pub(crate) fn pow(&self, a: &Limbs, e: &Limbs) -> Limbs {
+        let mut r = self.one;
+        for i in (0..256).rev() {
+            r = self.mul(&r, &r);
+            if (e[i / 64] >> (i % 64)) & 1 == 1 {
+                r = self.mul(&r, a);
+            }
+        }
+        r
+    }
+
+    /// `1/a` as `a^(m-2)` (Fermat; `m` is prime), and 0 for 0.
+    pub(crate) fn inv(&self, a: &Limbs) -> Limbs {
+        self.pow(a, &self.m_minus_2)
+    }
+
+    /// `x mod m` for any `x < 2^256`, by one subtraction (`m > 2^255`).
+    pub(crate) const fn reduce_once(&self, x: &Limbs) -> Limbs {
+        final_subtract(x, 0, &self.m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p256::{FIELD, ORDER};
+    use crate::testbig::*;
+
+    /// A fixed pseudo-random sequence (xorshift64*), so a failure can be repeated.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        /// Limbs that are often 0, all ones, a power of two or next to the modulus's
+        /// limbs: the cases where carries and borrows happen. Any value below 2^256.
+        fn limbs(&mut self, m: &Limbs) -> Limbs {
+            let mut out = [0u64; 4];
+            for (i, limb) in out.iter_mut().enumerate() {
+                *limb = match self.next() % 8 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => 1 << (self.next() % 64),
+                    3 => m[i],
+                    4 => m[i].wrapping_add(self.next() % 3).wrapping_sub(1),
+                    _ => self.next(),
+                };
+            }
+            out
+        }
+        /// The same, below `m`.
+        fn below(&mut self, m: &Limbs) -> Limbs {
+            let mut x = self.limbs(m);
+            // Fold into 0..m by clearing the top limb's high bits first, which keeps
+            // the runs, then one or two subtractions.
+            x[3] &= u64::MAX >> (self.next() % 3);
+            // (compared with big numbers, so that a fault in `lt` cannot loop here)
+            while cmp(&big(&x), &big(m)) != std::cmp::Ordering::Less {
+                x = sub_raw(&x, m).0;
+            }
+            x
+        }
+    }
+
+    fn big(x: &Limbs) -> Big {
+        let mut bytes = [0u8; 32];
+        for (i, limb) in x.iter().enumerate() {
+            bytes[8 * i..8 * i + 8].copy_from_slice(&limb.to_le_bytes());
+        }
+        from_le(&bytes)
+    }
+
+    fn limbs_of(x: &Big) -> Limbs {
+        let mut out = [0u64; 4];
+        for (i, w) in x.iter().enumerate() {
+            out[i / 2] |= u64::from(*w) << (32 * (i % 2));
+        }
+        out
+    }
+
+    /// Both moduli of P-256, with a name for the failure message.
+    fn moduli() -> [(&'static str, &'static Modulus); 2] {
+        [("p", &FIELD), ("n", &ORDER)]
+    }
+
+    /// The values to try for a modulus: edges, and random ones, in pairs.
+    fn pairs(m: &Modulus, count: usize, seed: u64) -> Vec<(Limbs, Limbs)> {
+        let mut rng = Rng(seed);
+        let mm = m.m;
+        let (one, two) = ([1, 0, 0, 0], [2, 0, 0, 0]);
+        let m1 = sub_raw(&mm, &one).0;
+        let m2 = sub_raw(&mm, &two).0;
+        let mut edges = vec![
+            [0; 4],
+            one,
+            two,
+            m1,
+            m2,
+            m.one,
+            [u64::MAX >> 1, 0, 0, 0],
+            [0, 0, 0, 1 << 63],
+        ];
+        // m / 2 and the limbs next to it
+        let half = [
+            (mm[0] >> 1) | (mm[1] << 63),
+            (mm[1] >> 1) | (mm[2] << 63),
+            (mm[2] >> 1) | (mm[3] << 63),
+            mm[3] >> 1,
+        ];
+        edges.extend([half, add_raw(&half, &one).0]);
+        let mut out = Vec::new();
+        for a in &edges {
+            for b in &edges {
+                out.push((*a, *b));
+            }
+        }
+        for _ in 0..count {
+            out.push((rng.below(&mm), rng.below(&mm)));
+        }
+        out
+    }
+
+    fn the_constants_of_both_moduli_are_what_they_say() {
+        for (name, m) in moduli() {
+            let (mb, r) = (big(&m.m), shl(&vec![1], 256));
+            assert_eq!(big(&m.one), rem(&r, &mb), "{name}: R mod m");
+            assert_eq!(big(&m.r2), rem(&mul_big(&r, &r), &mb), "{name}: R^2 mod m");
+            assert_eq!(big(&m.m_minus_2), sub_big(&mb, &vec![2]), "{name}: m - 2");
+            // n0: m0 * n0 = -1 mod 2^64.
+            assert_eq!(m.m[0].wrapping_mul(m.n0).wrapping_add(1), 0, "{name}: n0");
+            assert!(m.m[3] >> 63 == 1 && m.m[0] & 1 == 1, "{name}: odd and above 2^255");
+        }
+    }
+
+    fn add_sub_and_neg_agree_with_big_numbers_on_random_and_edge_limbs() {
+        for (name, m) in moduli() {
+            let mb = big(&m.m);
+            for (n, (a, b)) in pairs(m, 3000, 11).into_iter().enumerate() {
+                let (ba, bb) = (big(&a), big(&b));
+                let sum = m.add(&a, &b);
+                assert!(lt(&sum, &m.m) == 1, "{name} add result not below m, case {n}");
+                assert_eq!(
+                    big(&sum),
+                    rem(&add_big(&ba, &bb), &mb),
+                    "{name} add, case {n}: {a:?} {b:?}"
+                );
+                let difference = m.sub(&a, &b);
+                assert!(lt(&difference, &m.m) == 1, "{name} sub result not below m, case {n}");
+                assert_eq!(
+                    big(&difference),
+                    rem(&sub_big(&add_big(&ba, &mb), &bb), &mb),
+                    "{name} sub, case {n}: {a:?} {b:?}"
+                );
+                let negative = m.neg(&a);
+                assert!(lt(&negative, &m.m) == 1, "{name} neg result not below m, case {n}");
+                let want = if ba.is_empty() { Big::new() } else { sub_big(&mb, &ba) };
+                assert_eq!(big(&negative), want, "{name} neg, case {n}: {a:?}");
+            }
+        }
+    }
+
+    fn the_montgomery_product_and_the_conversions_agree_with_big_numbers() {
+        for (name, m) in moduli() {
+            let mb = big(&m.m);
+            let r_inverse = pow_mod(&rem(&shl(&vec![1], 256), &mb), &sub_big(&mb, &vec![2]), &mb);
+            let mut rng = Rng(77);
+            let mut cases = pairs(m, 4000, 12);
+            // `b` may be any number below 2^256, not only below m.
+            for _ in 0..1000 {
+                cases.push((rng.below(&m.m), rng.limbs(&m.m)));
+            }
+            for (n, (a, b)) in cases.into_iter().enumerate() {
+                let (ba, bb) = (big(&a), big(&b));
+                let product = m.mul(&a, &b);
+                assert!(lt(&product, &m.m) == 1, "{name} mul result not below m, case {n}");
+                let want = mul_mod(&mul_mod(&ba, &bb, &mb), &r_inverse, &mb);
+                assert_eq!(big(&product), want, "{name} mul, case {n}: {a:?} {b:?}");
+                // to_mont takes any x below 2^256 and gives x * R mod m; from_mont undoes it.
+                let x = m.to_mont(&b);
+                assert!(lt(&x, &m.m) == 1, "{name} to_mont result not below m, case {n}");
+                assert_eq!(big(&x), rem(&shl(&bb, 256), &mb), "{name} to_mont, case {n}: {b:?}");
+                assert_eq!(big(&m.from_mont(&x)), rem(&bb, &mb), "{name} from_mont, case {n}");
+                // in Montgomery form, mul is the product of the numbers
+                let (xa, xb) = (m.to_mont(&a), m.to_mont(&b));
+                assert_eq!(
+                    m.from_mont(&m.mul(&xa, &xb)),
+                    limbs_of(&mul_mod(&ba, &bb, &mb)),
+                    "{name} (aR)(bR)/R, case {n}"
+                );
+            }
+            // 1 in Montgomery form.
+            assert_eq!(m.to_mont(&[1, 0, 0, 0]), m.one);
+            assert_eq!(m.from_mont(&m.one), [1, 0, 0, 0]);
+        }
+    }
+
+    fn power_and_inverse_agree_with_big_numbers() {
+        for (name, m) in moduli() {
+            let mb = big(&m.m);
+            let mut rng = Rng(5);
+            let mut values: Vec<Limbs> = vec![[1, 0, 0, 0], [2, 0, 0, 0], sub_raw(&m.m, &[1, 0, 0, 0]).0];
+            for _ in 0..8 {
+                values.push(rng.below(&m.m));
+            }
+            // 0 has no inverse and is mapped to 0.
+            assert_eq!(m.inv(&[0; 4]), [0; 4], "{name}: inverse of 0");
+            for v in values {
+                let a = m.to_mont(&v);
+                let inverse = m.inv(&a);
+                assert!(lt(&inverse, &m.m) == 1);
+                assert_eq!(
+                    big(&m.from_mont(&inverse)),
+                    pow_mod(&rem(&big(&v), &mb), &sub_big(&mb, &vec![2]), &mb),
+                    "{name} inv {v:?}"
+                );
+                assert_eq!(m.mul(&a, &inverse), m.one, "{name}: a * 1/a = 1 for {v:?}");
+                // an exponent that is not m - 2
+                let e = rng.limbs(&m.m);
+                assert_eq!(
+                    big(&m.from_mont(&m.pow(&a, &e))),
+                    pow_mod(&rem(&big(&v), &mb), &big(&e), &mb),
+                    "{name} pow {v:?} {e:?}"
+                );
+            }
+            // The exponent 0 gives 1, in any form.
+            assert_eq!(m.pow(&m.to_mont(&[7, 0, 0, 0]), &[0; 4]), m.one);
+        }
+    }
+
+    fn reduce_once_and_the_byte_conversions() {
+        for (name, m) in moduli() {
+            let mb = big(&m.m);
+            let mut rng = Rng(3);
+            let mut values = vec![
+                [0; 4],
+                m.m,
+                add_raw(&m.m, &[1, 0, 0, 0]).0,
+                sub_raw(&m.m, &[1, 0, 0, 0]).0,
+                [u64::MAX; 4],
+            ];
+            for _ in 0..2000 {
+                values.push(rng.limbs(&m.m));
+            }
+            for x in values {
+                let got = m.reduce_once(&x);
+                assert!(lt(&got, &m.m) == 1, "{name} reduce_once of {x:?} is not below m");
+                assert_eq!(big(&got), rem(&big(&x), &mb), "{name} reduce_once of {x:?}");
+                // bytes round trip, and the order of the bytes
+                let bytes = to_be_bytes(&x);
+                assert_eq!(from_be_bytes(&bytes), x);
+                assert_eq!(
+                    from_le(&{
+                        let mut r = bytes;
+                        r.reverse();
+                        r
+                    }),
+                    big(&x)
+                );
+            }
+        }
+        assert_eq!(select(u64::MAX, &[1; 4], &[2; 4]), [1; 4]);
+        assert_eq!(select(0, &[1; 4], &[2; 4]), [2; 4]);
+        assert_eq!(zero_mask(0), u64::MAX);
+        assert_eq!(zero_mask(1 << 63), 0);
+        assert_eq!(zero_mask(1), 0);
+        assert_eq!(is_zero_mask(&[0, 0, 0, 0]), u64::MAX);
+        assert_eq!(is_zero_mask(&[0, 0, 0, 1 << 63]), 0);
+        assert_eq!(is_zero_mask(&[1, 0, 0, 0]), 0);
+    }
+
+    /// One test for all of it, because a fault in any of these breaks the rest as well
+    /// (the product is used by the power, the conversions by all of them).
+    #[test]
+    fn arithmetic_mod_p_and_mod_n_agrees_with_big_numbers() {
+        the_constants_of_both_moduli_are_what_they_say();
+        add_sub_and_neg_agree_with_big_numbers_on_random_and_edge_limbs();
+        the_montgomery_product_and_the_conversions_agree_with_big_numbers();
+        power_and_inverse_agree_with_big_numbers();
+        reduce_once_and_the_byte_conversions();
+    }
+}

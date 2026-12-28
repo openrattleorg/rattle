@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A program whose functions `lines.sh` looks up in its line table: a free function, a method, a generic
-//! function in a module and `main`.
+//! function in a module and `main`. It also looks up what `describe` and `look` take and give, and those types.
 
 use core::hint::black_box;
 
@@ -15,6 +15,78 @@ impl Counter {
     fn bump(&mut self, by: u64) {
         self.total = self.total.wrapping_add(by);
     }
+}
+
+#[derive(Drop)]
+enum Figure {
+    Dot,
+    Square(u32),
+    Named { side: u64, is_big: bool },
+}
+
+#[derive(Drop)]
+enum Level {
+    Low,
+    High,
+}
+
+#[derive(Drop)]
+#[repr(i8)]
+enum Sign {
+    Minus = -1,
+    Plus = 1,
+}
+
+fn is_plus(sign: Sign) -> bool {
+    matches!(sign, Sign::Plus)
+}
+
+#[derive(Drop)]
+struct Late {
+    count: u32,
+}
+
+/// Its result is hidden, so only `count_of` shows what `Late` looks like.
+fn veiled(late: &Late) -> impl Clone + Drop {
+    late.count
+}
+
+fn count_of(late: &Late) -> u32 {
+    late.count
+}
+
+fn describe(counter: &Counter, figure: Figure, level: Level, pair: (u8, [u16; 3])) -> Option<u64> {
+    let size = match figure {
+        Figure::Dot => 0,
+        Figure::Square(side) => side as u64,
+        Figure::Named { side, is_big } => if is_big { side } else { 1 },
+    };
+    match level {
+        Level::Low => None,
+        Level::High => Some(counter.total.wrapping_add(size).wrapping_add(pair.0 as u64)),
+    }
+}
+
+trait Source {
+    type Item;
+}
+
+struct Steps;
+
+impl Source for Steps {
+    type Item = char;
+}
+
+#[derive(Drop)]
+struct Held<S: Source> {
+    item: S::Item,
+    count: u32,
+}
+
+/// Its types are met only behind pointers: a tuple, and a field whose type an impl gives.
+fn look(pair: &(u32, u8), held: &Held<Steps>) -> u64 {
+    let same = held.item == 'r';
+    if same { (pair.0 as u64).wrapping_add(held.count as u64) } else { pair.1 as u64 }
 }
 
 fn square(x: u64) -> u64 {
@@ -34,9 +106,23 @@ fn main() -> u8 {
         counter.bump(square(i));
         i += 1;
     }
-    if inner::first((counter.total, i)) == 285 {
-        0
-    } else {
-        1
+    if inner::first((counter.total, i)) != 285 {
+        return 1;
+    }
+    if look(black_box(&(3, 1)), black_box(&Held { item: 'r', count: 4 })) != 7 {
+        return 1;
+    }
+    let late = Late { count: 5 };
+    let _veiled = veiled(black_box(&late));
+    if count_of(black_box(&late)) != 5 || is_plus(black_box(Sign::Minus)) || !is_plus(black_box(Sign::Plus)) {
+        return 1;
+    }
+    let dot = describe(&counter, black_box(Figure::Dot), black_box(Level::Low), (1, [2; 3]));
+    let square = describe(&counter, black_box(Figure::Square(4)), black_box(Level::High), (1, [2; 3]));
+    let named = black_box(Figure::Named { side: 9, is_big: true });
+    let named = describe(&counter, named, black_box(Level::High), (1, [2; 3]));
+    match (dot, square, named) {
+        (None, Some(290), Some(295)) => 0,
+        _ => 1,
     }
 }

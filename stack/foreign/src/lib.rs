@@ -22,9 +22,12 @@ pub mod panel;
 pub mod platform;
 #[cfg(target_os = "macos")]
 pub mod webview;
+#[cfg(any(target_os = "macos", windows))]
+mod program;
 #[cfg(windows)]
-#[path = "webview/windows.rs"]
-pub mod webview;
+mod webview2;
+#[cfg(windows)]
+pub use webview2 as webview;
 
 #[cfg(test)]
 mod tests;

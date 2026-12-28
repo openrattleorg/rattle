@@ -69,6 +69,9 @@ class Repo:
         self.write("rattle/examples/hello.rt", "fn main() {}\n")
         self.write("docs/sealed.rs", "#![forbid(unsafe_code)]\npub fn f() {}\n")
         self.write("rattle/examples/run.py", "print(1)\n", mode=0o755)
+        self.write("rattle/examples/head/BUILD.bazel", "rattle_library(\n    name = \"head\",\n    srcs = [\"src/head.rt\"],\n)\n")
+        self.write("rattle/examples/head/open/BUILD.bazel", "rattle_library(name = \"open\", proved = False)\n")
+        self.write("rattle/examples/head/tests/BUILD.bazel", "rattle_binary(name = \"tests\")\n")
         self.write("REDTEST-CHECKLIST.yaml", "rows: []\n")
         self.write(".github/workflows/ci.yml", "name: ci\n")
         git(self.dir, "add", "-A")
@@ -99,7 +102,7 @@ class Repo:
     def ctx(self, **over):
         lower, hosts = G.tree_context("main", cwd=self.dir)
         c = {"policy": POLICY, "owners": G.owner_rules(CODEOWNERS), "tree_lower": lower,
-             "known_hosts": hosts, "switch": "on", "main_red": False}
+             "known_hosts": hosts, "packages": G.proved_packages("main", cwd=self.dir), "switch": "on", "main_red": False}
         c.update(over)
         return c
 
@@ -234,7 +237,8 @@ class Gate(Judging):
                      "antt/crates/.cargo/config.toml", "docs/requirements-dev.txt", "docs/Makefile",
                      "docs/conftest.py", "docs/Containerfile"):
             verdict, reasons = self.judge({name: "x = 1\n"}, checks=LANDED_CHECKS)
-            self.assertEqual((verdict, reasons), ("hold", ["build-file"]), name)
+            dotted = ["path"] if any(part.startswith(".") for part in name.split("/")) else []
+            self.assertEqual((verdict, reasons), ("hold", ["build-file", *dotted]), name)
 
     def test_too_many_files_is_held(self):
         files = self.repo.change({f"docs/f{i}.md": "a\n" for i in range(POLICY["max_files"] + 1)})
@@ -252,8 +256,13 @@ class Gate(Judging):
         self.held("binary", edits={"docs/a.md": "windows\r\nline\r\n"})
 
     def test_each_invisible_class_is_held(self):
-        for ch in ("\u202e", "\u2066", "\u200b", "\u200d", "\ufeff", "\U000e0041", "\ue000", "\x1b"):
+        for ch in ("\u202e", "\u2066", "\u200b", "\u200d", "\ufeff", "\U000e0041", "\ue000", "\x1b",
+                   "\ufe0f", "\ufe00", "\U000e0100", "\U000e01ef", "\u034f", "\u180b"):
             self.held("invisible", edits={"docs/a.md": f"safe{ch}text\n"})
+
+    def test_a_decomposed_accent_is_no_invisible_mark(self):
+        # U+0301 is a combining mark (Mn) like the hidden ones, but it draws: it is the acute accent on e.
+        self.assertEqual(self.judge({"docs/a.md": "cafe\u0301\n"}), ("auto", []))
 
     def test_non_ascii_in_code_is_held(self):
         self.held("non-ascii", edits={"rattle/examples/x.rt": "let \u0430 = 1\n"})
@@ -296,9 +305,16 @@ class Gate(Judging):
                          ("auto", []))
 
     def test_bad_path_names_are_held(self):
-        for name in ("docs/-rf.md", "docs/.gitattributes", "docs/caf\u00e9.md"):
+        for name in ("docs/-rf.md", "docs/.gitattributes", "docs/caf\u00e9.md", "docs/.rc", "docs/.tool.json",
+                     "rattle/examples/.tool/settings.json", "docs/.github/a.yml"):
             verdict, reasons = self.judge({name: "a\n"})
             self.assertEqual((verdict, reasons), ("hold", ["path"]), name)
+
+    def test_a_file_of_instructions_is_held_below_the_root(self):
+        for name in ("docs/CLAUDE.md", "docs/AGENTS.md", "docs/x/agents.md", "rattle/examples/Claude.local.md",
+                     "docs/skills/x/SKILL.md"):
+            self.assertEqual(self.judge({name: "a\n"}), ("hold", ["guidance"]), name)
+        self.assertEqual(self.judge({"docs/claude.txt": "a\n", "docs/about-agents.md": "a\n"}), ("auto", []))
 
     def test_case_clash_is_a_bad_path(self):
         # Checked directly: a case-insensitive test machine cannot hold both names.
@@ -343,8 +359,12 @@ class Gate(Judging):
     def test_a_line_of_rust_that_a_ban_on_unsafe_code_does_not_see_is_held(self):
         for line in ("macro_rules! m { () => { unsafe { f() } } }", "#[unsafe(no_mangle)]", "#[no_mangle]",
                      "// unsafe is fine here", "#![allow(unsafe_code)]", 'include!("notes.md");',
-                     '#[path = "notes.md"] mod notes;'):
+                     '#[path = "notes.md"] mod notes;', '#[path="notes.md"] mod notes;'):
             self.held("unsafe", edits={"docs/x.rs": line + "\n"})
+
+    def test_a_file_of_rattle_is_read_like_one_of_rust(self):
+        self.held("unsafe", edits={"docs/x.rt": "#![dialect(Rust)]\nfn f() { unsafe { g() } }\n"})
+        self.assertEqual(self.judge({"docs/x.rt": "#![dialect(Rust)]\nfn f() { g() }\n"}), ("auto", []))
 
     def test_a_crate_that_no_longer_forbids_unsafe_code_is_held(self):
         self.held("unsafe", edits={"docs/sealed.rs": "pub fn f() {}\n"})
@@ -353,6 +373,10 @@ class Gate(Judging):
     def test_rust_with_no_unsafe_code_is_fine(self):
         self.assertEqual(self.judge({"docs/sealed.rs": "#![forbid(unsafe_code)]\npub fn g() {}\n",
                                      "docs/a.md": "This is unsafe.\n"}), ("auto", []))
+
+    def test_a_comparison_with_a_path_is_no_path_attribute(self):
+        for line in ('assert!(got.path == "/v1/logs");', 'if path== other {}'):
+            self.assertEqual(self.judge({"docs/x.rs": line + "\n"}), ("auto", []))
 
     def test_ci_must_be_finished_and_green(self):
         pending = [dict(GOOD_CHECKS[0], status="in_progress", conclusion=None)] + GOOD_CHECKS[1:]
@@ -439,6 +463,13 @@ class Gate(Judging):
         files = self.repo.change({".github/workflows/ci.yml": "x\n"})
         self.assertEqual(G.ci_reasons(GOOD_PR, files, self.repo.ctx()), {"owned"})
 
+    def test_ci_approval_refused_for_every_owned_path(self):
+        # .github/ is not the only owned path: tools/, the site and root files are too, and a
+        # first-time contributor's CI run must not be approved for them either.
+        for path in ("tools/maintainer/land-pr.sh", "site/index.md", "MAINTAINERS", "GC.yaml", "LICENSE"):
+            files = self.repo.change({path: "x\n"})
+            self.assertEqual(G.ci_reasons(GOOD_PR, files, self.repo.ctx()), {"owned"}, path)
+
     def test_ci_caps(self):
         files = self.repo.change({"rattle/examples/x.rt": "fn main() {}\n"})
         ctx = self.repo.ctx(author_ci_today=POLICY["first_time_ci_per_author_per_day"])
@@ -484,6 +515,20 @@ class Approval(Judging):
     def test_proved_code_waits_for_its_proof_run_whoever_approved(self):
         for path in ("rattle/library/std/src/a.rt", "rattle/compiler/cli/proofs/A.antt"):
             self.assertEqual(self.approved({path: "fn a() {}\n"}), ("hold", ["unproved"]), path)
+
+    def test_a_proved_crate_is_proved_code_wherever_it_lies(self):
+        for path in ("rattle/examples/head/src/head.rt", "rattle/examples/head/specs/Head.antt", "rattle/examples/head/proofs/deep/Head.antt"):
+            self.assertEqual(self.judge({path: "a\n"}), ("hold", ["unproved"]), path)
+        for path in ("rattle/examples/head/src/head.rs", "rattle/examples/head/README.md", "rattle/examples/head/open/src/lib.rt",
+                     "rattle/examples/head/tests/a.rt", "rattle/examples/other/src/lib.rt"):
+            self.assertEqual(self.judge({path: "a\n"}), ("auto", []), path)
+
+    def test_a_build_file_that_cannot_be_read_counts_as_a_proof(self):
+        repo = Repo()
+        self.addCleanup(repo.tmp.cleanup)
+        repo.write("rattle/examples/head/open/BUILD.bazel", "rattle_library(\n")
+        git(repo.dir, "commit", "-qam", "broken")
+        self.assertIs(G.proved_packages("main", cwd=repo.dir)["rattle/examples/head/open"], True)
 
     def review(self, who, state="APPROVED", head="x"):
         return {"user": {"login": who}, "state": state, "commit_id": head}
@@ -557,8 +602,8 @@ class Conflicts(unittest.TestCase):
             G.conflicts("main", "no-such-branch", cwd=self.repo.dir)
 
     def test_a_conflict_in_code_is_the_authors_move(self):
-        text = G.conflict_text(["FORK-CHANGES.yaml", "stack/client/src/lib.rs"])
-        self.assertIn("- `FORK-CHANGES.yaml`\n- `stack/client/src/lib.rs`\n", text)
+        text = G.conflict_text(["FORK-CHANGES.yaml", "stack/client/src/lib.rt"])
+        self.assertIn("- `FORK-CHANGES.yaml`\n- `stack/client/src/lib.rt`\n", text)
         self.assertIn("your move", text)
         self.assertNotIn("don't need to do anything", text)
 
@@ -618,6 +663,14 @@ class Owners(unittest.TestCase):
         for path in (".github/automerge.yaml", ".github/scripts/automerge_gate.py",
                      "tools/maintainer/land-pr.sh", "site/index.html", "CLAUDE.md", "skills/x/SKILL.md"):
             self.assertTrue(G.owned(path, rules), path)
+
+    def test_the_licence_files_never_count_as_ownerless(self):
+        # The gate read "**/LICENSE*" as a file of that very name, so a new licence below stack/ had no owner for it.
+        rules = G.owner_rules((ROOT / ".github/CODEOWNERS").read_text())
+        for path in ("stack/new/LICENSE.md", "docs/LICENCE", "stack/a/UNLICENSE", "stack/a/COPYING.txt", "stack/a/COPYRIGHT",
+                     ".github/ISSUE_TEMPLATE/LICENSE"):
+            self.assertTrue(G.owner_alone(path, rules), path)
+        self.assertFalse(G.owner_alone("stack/a/src/licence.rt", rules))
 
     def test_trusted_base_refuses_an_ownerless_line_after_an_owned_one(self):
         with self.assertRaises(T.BadPattern):

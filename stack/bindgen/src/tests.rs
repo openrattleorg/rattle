@@ -1,12 +1,16 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::PathBuf;
 
 use crate::lex;
 use crate::parse;
-use crate::run::{self, Options};
+use crate::run;
+#[cfg(unix)]
+use crate::run::Options;
 use crate::write::{self, Written};
 
 /// The module for `header`, whose text needs no preprocessor.
@@ -304,61 +308,5 @@ fn a_header_of_includes_alone_asks_for_the_files_that_declare() {
     assert!(run::generate(&options).unwrap().rattle.contains("pub fn inside() -> c_int;"));
     options.allowlist = vec!["other.h".to_string()];
     assert!(run::generate(&options).is_err());
-    fs::remove_dir_all(&folder).unwrap();
-}
-
-/// Builds C's side with the C compiler and a caller of the written module with rustc, and runs them.
-#[cfg(all(unix, panic = "unwind"))]
-#[test]
-fn a_program_calls_c_through_the_written_module() {
-    use std::process::Command;
-    let folder = folder("calls");
-    let written = run::generate(&options(&folder, SAMPLE, &[])).unwrap();
-    fs::write(folder.join("sample.rs"), &written.rattle).unwrap();
-    fs::write(
-        folder.join("sample.c"),
-        "#include \"sample.h\"
-#include <string.h>
-double span(point p, float by) { return p.tag == 'p' ? (p.x + p.y) * by : -1; }
-size_t name_length(const struct shape *of) { return of->kind == 3 && of->extra.d == 2.5 && of->b == -7 && of->corners[1].y == 4 ? strlen(of->name) : 0; }
-int smaller(int a, int b, compare by) { return by ? (by(&a, &b) < 0 ? a : b) : -1; }
-enum order last(void) { return LAST; }
-",
-    )
-    .unwrap();
-    fs::write(
-        folder.join("main.rs"),
-        "mod sample;
-use sample::*;
-use std::ffi::{c_int, c_void};
-extern \"C\" fn by_value(a: *const c_void, b: *const c_void) -> c_int {
-    unsafe { *a.cast::<c_int>() - *b.cast::<c_int>() }
-}
-fn main() {
-    let at = |x, y| point { tag: b'p' as _, x, y };
-    let shape = shape {
-        corners: [at(1.0, 2.0), at(3.0, 4.0)],
-        name: GREETING.as_ptr().cast(),
-        kind: 3,
-        extra: shape__bindgen_ty_1 { bytes: [2.5f64.to_bits()] },
-        __bindgen_anon_1: shape__bindgen_ty_2 { a: 1, b: -7 },
-    };
-    unsafe {
-        assert_eq!(span(at(1.5, 2.0), 2.0), 7.0);
-        assert_eq!(name_length(&shape), 5);
-        assert_eq!(smaller(4, SCALE, Some(by_value)), 4);
-        assert_eq!(smaller(4, SCALE, None), -1);
-        assert_eq!(last(), LAST);
-    }
-}
-",
-    )
-    .unwrap();
-    for (program, words) in [("cc", ["-c", "sample.c", "-o", "sample.o"].as_slice()), ("rustc", ["--edition=2024", "-Clink-arg=sample.o", "main.rs", "-o", "main"].as_slice())] {
-        let done = Command::new(program).args(words).current_dir(&folder).output().unwrap();
-        assert!(done.status.success(), "{program}: {}", String::from_utf8_lossy(&done.stderr));
-    }
-    let done = Command::new(folder.join("main")).output().unwrap();
-    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
     fs::remove_dir_all(&folder).unwrap();
 }

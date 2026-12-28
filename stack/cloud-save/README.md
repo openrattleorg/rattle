@@ -1,6 +1,6 @@
 # cloud-save
 
-Saves that follow a person from one device to the next: a game's progress, an app's settings, a document. Tracking: [#1434](https://github.com/openrattleorg/rattle/issues/1434). It is the shared interface that an app is written against, and the first service behind it: your own server, with the people who sign in there through [`session`](../session/README.md).
+Saves that follow a person from one device to the next: a game's progress, an app's settings, a document. Issue: [#1434](https://github.com/openrattleorg/rattle/issues/1434). It is the shared interface that an app is written against, and the first service behind it: your own server, with the people who sign in there through [`session`](../session/README.md).
 
 On the server:
 

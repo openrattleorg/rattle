@@ -1,5 +1,5 @@
 # The stack's cloud lane (#70): builds the notes example's container on
-# free GitHub-hosted runners, x86-64 and arm64, and runs the smoke test
+# a free GitHub-hosted runner, and runs the smoke test
 # against it. Nothing is pushed to a registry. It also lets OpenTofu read the
 # setup that `deploy` writes for Google Cloud; that asks no cloud either.
 name: stack cloud
@@ -52,6 +52,9 @@ jobs:
     name: setup files are valid
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read   # stack/compiler.sh fetches the Rattle compiler from a run of ours
     env:
       VERSION: 1.13.12
       SHA256: febcebe26ebe2929634b30af516666aa37ca41a96d327c05282180e3f135eaa7
@@ -68,27 +71,27 @@ jobs:
           tar xzf "$f" tofu
           echo "$PWD" >> "$GITHUB_PATH"
       - name: Build the program that writes them, and test it
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: STACK_OUT="$RUNNER_TEMP/out" stack/test.sh deploy
       - name: OpenTofu reads the setup for Google Cloud
         run: stack/deploy/validate.sh "$RUNNER_TEMP/out/deploy"
 
   container:
     needs: ready
-    name: container (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      max-parallel: 2   # .github/ci-budget.yaml matrix_parallel
-      matrix:
-        include:
-          - { name: Linux x86-64, os: ubuntu-latest }
-          - { name: Linux arm64, os: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.os }}
+    name: container
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # stack/compiler.sh fetches the Rattle compiler from a run of ours
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build the image (runs the notes tests inside)
-        run: docker build -f stack/cloud/Containerfile -t notes:ci .
+      - name: Build the image (tests notes first)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: stack/cloud/build.sh notes:ci
       - name: Smoke test the running container
         run: stack/cloud/smoke.sh notes:ci

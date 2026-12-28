@@ -1,0 +1,168 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each placeholder stands for its own value: put the values back, and the request is what it was.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.sql.specs.Request use
+    Condition, Given, Request, both, compare, count, create, delete, either, insert, is_null, map_cells, map_condition,
+    map_option, map_request, negation, number_cells, number_condition, number_filter, number_option, number_request,
+    select, update, value_at, values_cells, values_condition, values_filter, values_option, values_request
+from Rattle.sql.specs.Text use columns_text
+from Rattle.sql.types use Dialect
+from native.List use get_elem?, length, length-append
+from native.Nat use add_assoc
+from std.Bool use Bool, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+at_front : {V : Type 0} (front : List V) (v : V) (back : List V)
+    → get_elem? (front ++ (v ∷ back)) (length front) ≡ some v
+at_front [] v back = refl
+at_front (x ∷ front) v back = at_front front v back
+
+-- `values` are some before, those of the condition, and some after.
+fill_condition : {V : Type 0} (c : Condition V) (values front back : List V)
+    → values ≡ front ++ (values_condition c ++ back)
+    → map_condition (value_at values) (number_condition (length front) c) ≡ map_condition some c
+fill_condition (compare c op v) values front back e =
+    ap (λ x. compare c op x) (rw e (at_front front v back))
+fill_condition (is_null c) values front back e = refl
+fill_condition (negation a) values front back e = ap negation (fill_condition a values front back e)
+fill_condition (both a b) values front back e =
+    let va = values_condition a in
+    let vb = values_condition b in
+    let first = fill_condition a values front (vb ++ back) (e ∙ ap (λ x. front ++ x) (append_assoc va vb back)) in
+    let second = fill_condition b values (front ++ va) back
+        (e ∙ ap (λ x. front ++ x) (append_assoc va vb back) ∙ sym (append_assoc front va (vb ++ back))) in
+    let second' = rw (length-append front va) at second in
+    rw (first, second') refl
+fill_condition (either a b) values front back e =
+    let va = values_condition a in
+    let vb = values_condition b in
+    let first = fill_condition a values front (vb ++ back) (e ∙ ap (λ x. front ++ x) (append_assoc va vb back)) in
+    let second = fill_condition b values (front ++ va) back
+        (e ∙ ap (λ x. front ++ x) (append_assoc va vb back) ∙ sym (append_assoc front va (vb ++ back))) in
+    let second' = rw (length-append front va) at second in
+    rw (first, second') refl
+
+fill_filter : {V : Type 0} (w : Option (Condition V)) (values front back : List V)
+    → values ≡ front ++ (values_filter w ++ back)
+    → map_option (map_condition (value_at values)) (number_filter (length front) w)
+      ≡ map_option (map_condition some) w
+fill_filter none values front back e = refl
+fill_filter (some c) values front back e = ap some (fill_condition c values front back e)
+
+fill_option : {V : Type 0} (o : Option V) (values front back : List V)
+    → values ≡ front ++ (values_option o ++ back)
+    → map_option (value_at values) (number_option (length front) o) ≡ map_option some o
+fill_option none values front back e = refl
+fill_option (some v) values front back e = ap some (rw e (at_front front v back))
+
+fill_cells : {V : Type 0} (cells : List (Given V)) (values front back : List V)
+    → values ≡ front ++ (values_cells cells ++ back)
+    → map_cells (value_at values) (number_cells (length front) cells) ≡ map_cells some cells
+fill_cells [] values front back e = refl
+fill_cells (c ∷ rest) values front back e =
+    let here : value_at values (suc (length front)) ≡ some c.1 =
+        rw e (at_front front c.1 (values_cells rest ++ back)) in
+    let later = fill_cells rest values (front ++ [ c.1 ]) back
+        (e ∙ sym (append_assoc front [ c.1 ] (values_cells rest ++ back))) in
+    let size : length (front ++ [ c.1 ]) ≡ suc (length front) = length-append front [ c.1 ] ∙ omega in
+    let later' = rw size at later in
+    rw (here, later') refl
+
+pub fill_request : {V : Type 0} (r : Request V)
+    → map_request (value_at (values_request r)) (number_request r) ≡ map_request some r
+fill_request (create t fields) = refl
+fill_request (insert t cells) =
+    ap (λ x. insert t x) (fill_cells cells (values_cells cells) [] [] (sym (append-nil _)))
+fill_request (select t cs w o l s) =
+    let vw = values_filter w in
+    let vl = values_option l in
+    let vs = values_option s in
+    let all = vw ++ (vl ++ vs) in
+    let a = fill_filter w all [] (vl ++ vs) refl in
+    let b = fill_option l all vw vs refl in
+    let c = fill_option s all (vw ++ vl) []
+        (sym (append_assoc vw vl vs) ∙ ap (λ x. (vw ++ vl) ++ x) (sym (append-nil vs))) in
+    let c' = rw (length-append vw vl) at c in
+    rw (a, b, c') refl
+fill_request (count t w) =
+    ap (λ x. count t x) (fill_filter w (values_filter w) [] [] (sym (append-nil _)))
+fill_request (update t cells w) =
+    let all = values_cells cells ++ values_filter w in
+    let a = fill_cells cells all [] (values_filter w) refl in
+    let b = fill_filter w all (values_cells cells) [] (ap (λ x. values_cells cells ++ x) (sym (append-nil _))) in
+    rw (a, b) refl
+fill_request (delete t w) =
+    ap (λ x. delete t x) (fill_filter w (values_filter w) [] [] (sym (append-nil _)))
+
+-- ---- There are as many numbers as values
+
+size_condition : {V : Type 0} (n : ℕ) (c : Condition V)
+    → length (values_condition (number_condition n c)) ≡ length (values_condition c)
+size_condition n (compare c op v) = refl
+size_condition n (is_null c) = refl
+size_condition n (negation a) = size_condition n a
+size_condition n (both a b) =
+    let va = values_condition a in
+    let vb = values_condition b in
+    let m = n + length va in
+    length-append (values_condition (number_condition n a)) (values_condition (number_condition m b))
+    ∙ rw (size_condition n a, size_condition m b) (sym (length-append va vb))
+size_condition n (either a b) =
+    let va = values_condition a in
+    let vb = values_condition b in
+    let m = n + length va in
+    length-append (values_condition (number_condition n a)) (values_condition (number_condition m b))
+    ∙ rw (size_condition n a, size_condition m b) (sym (length-append va vb))
+
+size_filter : {V : Type 0} (n : ℕ) (w : Option (Condition V))
+    → length (values_filter (number_filter n w)) ≡ length (values_filter w)
+size_filter n none = refl
+size_filter n (some c) = size_condition n c
+
+size_option : {V : Type 0} (n : ℕ) (o : Option V)
+    → length (values_option (number_option n o)) ≡ length (values_option o)
+size_option n none = refl
+size_option n (some v) = refl
+
+size_cells : {V : Type 0} (n : ℕ) (cells : List (Given V))
+    → length (values_cells (number_cells n cells)) ≡ length (values_cells cells)
+size_cells n [] = refl
+size_cells n (c ∷ rest) = ap suc (size_cells (suc n) rest)
+
+pub size_request : {V : Type 0} (r : Request V)
+    → length (values_request (number_request r)) ≡ length (values_request r)
+size_request (create t fields) = refl
+size_request (insert t cells) = size_cells 0 cells
+size_request (select t cs w o l s) =
+    let vw = values_filter w in
+    let vl = values_option l in
+    let vs = values_option s in
+    let n = length vw in
+    let m = n + length vl in
+    let kw = values_filter (number_filter 0 w) in
+    let kl = values_option (number_option n l) in
+    let ks = values_option (number_option m s) in
+    let left : length (kw ++ (kl ++ ks)) ≡ length kw + (length kl + length ks) =
+        length-append kw (kl ++ ks) ∙ ap (λ x. length kw + x) (length-append kl ks) in
+    let right : length (vw ++ (vl ++ vs)) ≡ length vw + (length vl + length vs) =
+        length-append vw (vl ++ vs) ∙ ap (λ x. length vw + x) (length-append vl vs) in
+    left ∙ rw (size_filter 0 w, size_option n l, size_option m s) (sym right)
+size_request (count t w) = size_filter 0 w
+size_request (update t cells w) =
+    let vc = values_cells cells in
+    let vw = values_filter w in
+    let n = length vc in
+    length-append (values_cells (number_cells 0 cells)) (values_filter (number_filter n w))
+    ∙ rw (size_cells 0 cells, size_filter n w) (sym (length-append vc vw))
+size_request (delete t w) = size_filter 0 w
+
+-- Numbering changes no name.
+pub names_of_numbered : {V : Type 0} (d : Dialect) (comma : Bool) (n : ℕ) (cells : List (Given V))
+    → columns_text d comma (number_cells n cells) ≡ columns_text d comma cells
+names_of_numbered d comma n [] = refl
+names_of_numbered d comma n (c ∷ rest) = rw (names_of_numbered d true (suc n) rest) refl

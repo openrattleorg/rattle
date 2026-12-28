@@ -850,6 +850,8 @@ pub fn uri_to_path(uri: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Ok(h) = u8::from_str_radix(
                 std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"),
                 16,
@@ -885,15 +887,17 @@ pub fn path_to_uri(path: &str) -> String {
     });
     let mut plain = path.to_owned();
     if path.starts_with('/') {
+        // Keep the drive and its root slash out of reach of parent segments.
+        let (root, rest) = path.split_at(if drive { 4 } else { 1 });
         let mut segments = Vec::new();
-        for segment in path.split('/') {
+        for segment in rest.split('/') {
             match segment {
                 "" | "." => {}
                 ".." => _ = segments.pop(),
                 _ => segments.push(segment),
             }
         }
-        plain = format!("/{}", segments.join("/"));
+        plain = format!("{root}{}", segments.join("/"));
     }
     let mut s = String::from("file://");
     for b in plain.bytes() {

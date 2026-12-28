@@ -1,0 +1,56 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The scope of threads that borrow.
+
+use core::marker::{PhantomData, Unconditional};
+use core::sync::atomic::{AtomicU32, Ordering};
+use crate::panic::{catch_unwind, resume_unwind};
+use crate::{intrinsics, thread};
+use super::Scope;
+
+/// What a scope's threads share. They know its address from `running`, so that comes first.
+#[repr(C)]
+pub(super) struct Counts {
+    running: u32,
+
+    /// Whether one panicked and nobody joined it.
+    pub(super) failed: AtomicU32,
+}
+
+/// Calls `work`, and then waits for every thread that was started in its scope, also if `work` panics.
+///
+/// It panics if `work` did, or if a thread did that was not joined.
+#[partial]
+pub fn scope<'env, F, T>(work: F) -> T
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T + Unconditional,
+{
+    let mut counts = Counts { running: 0, failed: AtomicU32::new(0) };
+    let counts = &raw mut counts;
+    let running = counts as *mut u32;
+    let threads = thread::Scope {
+        running,
+        env: PhantomData,
+    };
+
+    // Each is lent for `'scope`, which the wait ends. The borrow checker would make that last until their last use.
+    let scope = Scope::of(unsafe { &*&raw const threads });
+    let lent = unsafe { &*&raw const scope };
+    let result = catch_unwind(move || work(lent));
+
+    unsafe { thread::wait_for_all(running) };
+    intrinsics::forget(scope);
+    intrinsics::forget(threads);
+    match result {
+        Err(payload) => resume_unwind(payload),
+        Ok(value) => {
+            if unsafe { (*counts).failed.load(Ordering::Relaxed) } != 0 {
+                // It may be of a type that can't be dropped.
+                intrinsics::forget(value);
+                crate::panic!("a scoped thread panicked");
+            }
+            value
+        }
+    }
+}

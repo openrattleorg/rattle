@@ -1,0 +1,200 @@
+//! Scatter plots: a point at each pair of numbers. Both axes are number
+//! scales. A missing x or y leaves the point out. Different series differ
+//! by their marks, not only by colour.
+
+#![dialect(Rust)]
+
+use crate::draw::{el, mark, num, series, swatch, words_at, Swatch};
+use crate::scale::Scale;
+use crate::{number, Words, LARGEST, UNSEEN};
+use ui::element::{BuildError, Element};
+
+#[derive(Clone, Debug, PartialEq)]
+struct ScatterSeries {
+    name: String,
+    points: Vec<(Option<f64>, Option<f64>)>,
+}
+
+/// A scatter chart: numeric x and y for each point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scatter {
+    id: String,
+    title: String,
+    x_name: String,
+    y_name: String,
+    series: Vec<ScatterSeries>,
+    width: u32,
+    height: u32,
+}
+
+impl Scatter {
+    /// An empty scatter chart. `id` must be the only one of its name on the page.
+    pub fn new(id: &str, title: &str, x_name: &str, y_name: &str) -> Scatter {
+        Scatter {
+            id: id.to_string(),
+            title: title.to_string(),
+            x_name: x_name.to_string(),
+            y_name: y_name.to_string(),
+            series: Vec::new(),
+            width: 640,
+            height: 360,
+        }
+    }
+
+    /// The chart with another series. A point whose x or y is missing or not finite is missing.
+    pub fn series(mut self, name: &str, points: &[(Option<f64>, Option<f64>)]) -> Scatter {
+        let known = |point: &(Option<f64>, Option<f64>)| {
+            let (x, y) = *point;
+            match (x, y) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() && x.abs() <= LARGEST && y.abs() <= LARGEST => {
+                    (Some(x), Some(y))
+                }
+                _ => (None, None),
+            }
+        };
+        self.series.push(ScatterSeries { name: name.to_string(), points: points.iter().map(known).collect() });
+        self
+    }
+
+    /// The chart with these proportions, 640 by 360 if not said. It scales to the room it gets.
+    pub fn size(mut self, width: u32, height: u32) -> Scatter {
+        (self.width, self.height) = (width.max(16), height.max(8));
+        self
+    }
+
+    fn x_numbers(&self) -> impl Iterator<Item = f64> + '_ {
+        self.series.iter().flat_map(|s| s.points.iter().filter_map(|(x, y)| match (x, y) {
+            (Some(x), Some(_)) => Some(*x),
+            _ => None,
+        }))
+    }
+
+    fn y_numbers(&self) -> impl Iterator<Item = f64> + '_ {
+        self.series.iter().flat_map(|s| s.points.iter().filter_map(|(x, y)| match (x, y) {
+            (Some(_), Some(y)) => Some(*y),
+            _ => None,
+        }))
+    }
+
+    fn has_any(&self) -> bool {
+        self.series.iter().any(|s| s.points.iter().any(|(x, y)| x.is_some() && y.is_some()))
+    }
+
+    /// The chart as points, one mark for each pair.
+    pub fn scatter(&self, words: &Words) -> Result<Element, BuildError> {
+        let (width, height) = (f64::from(self.width.max(160)), f64::from(self.height.max(120)));
+        let left = 64.0;
+        let below = 44.0;
+        let edge = 16.0;
+        let x_scale = Scale::of(self.x_numbers(), false);
+        let y_scale = Scale::of(self.y_numbers(), false);
+        let bottom = height - below;
+        let x_at = |value: f64| left + x_scale.share(value) * (width - left - edge);
+        let y_at = |value: f64| bottom - y_scale.share(value) * (bottom - edge);
+
+        let mut drawing = Vec::new();
+        // horizontal grid / y ticks
+        for tick in y_scale.ticks() {
+            let y = y_at(tick);
+            let path = format!("M{} {}H{}", num(left), num(y), num(width - edge));
+            let (part, faint) = if tick == 0.0 { ("zero", "1") } else { ("grid", "0.2") };
+            let attrs = [("data-part", part), ("d", &path), ("stroke", "currentColor"), ("stroke-opacity", faint)];
+            drawing.push(el("path", &attrs, Vec::new())?);
+            drawing.push(words_at("number", left - 8.0, y + 4.0, "end", &(words.number)(tick))?);
+        }
+        // vertical grid / x ticks
+        for tick in x_scale.ticks() {
+            let x = x_at(tick);
+            let path = format!("M{} {}V{}", num(x), num(edge), num(bottom));
+            let (part, faint) = if tick == 0.0 { ("zero", "1") } else { ("grid", "0.2") };
+            let attrs = [("data-part", part), ("d", &path), ("stroke", "currentColor"), ("stroke-opacity", faint)];
+            drawing.push(el("path", &attrs, Vec::new())?);
+            drawing.push(words_at("label", x, bottom + 16.0, "middle", &(words.number)(tick))?);
+        }
+        drawing.push(words_at("axis", width / 2.0, height - 4.0, "middle", &self.x_name)?);
+        let y_mid = (bottom + edge) / 2.0;
+        let turn = format!("translate(12 {}) rotate(-90)", num(y_mid));
+        drawing.push(el(
+            "text",
+            &[("data-part", "axis"), ("transform", &turn), ("text-anchor", "middle"), ("fill", "currentColor")],
+            vec![Element::text(&self.y_name)],
+        )?);
+        if !self.has_any() {
+            drawing.push(words_at("missing", (left + width - edge) / 2.0, (bottom + edge) / 2.0, "middle", words.missing)?);
+        }
+
+        for (at, data) in self.series.iter().enumerate() {
+            let mut marks = Vec::new();
+            for (x, y) in &data.points {
+                let (Some(x), Some(y)) = (*x, *y) else { continue };
+                marks.push(mark(at, x_at(x), y_at(y))?);
+            }
+            drawing.push(series(at, marks)?);
+        }
+
+        let legend = self.legend()?;
+        let table = self.table(words)?;
+        let view_box = format!("0 0 {} {}", num(width), num(height));
+        let svg = el("svg", &[("data-part", "drawing"), ("viewBox", &view_box), ("aria-hidden", "true")], drawing)?;
+        let title = el("figcaption", &[("data-part", "title")], vec![Element::text(&self.title)])?;
+        let mut parts = vec![title, svg];
+        if !legend.is_empty() {
+            parts.push(el("ul", &[("data-part", "legend"), ("aria-hidden", "true")], legend)?);
+        }
+        parts.push(el("div", &[("data-part", "numbers"), ("style", UNSEEN)], vec![table])?);
+        el("figure", &[("data-part", "root"), ("data-chart", "scatter")], parts)
+    }
+
+    fn legend(&self) -> Result<Vec<Element>, BuildError> {
+        if self.series.len() < 2 {
+            return Ok(Vec::new());
+        }
+        self.series
+            .iter()
+            .enumerate()
+            .map(|(at, s)| {
+                let row = vec![swatch(Swatch::Mark, &self.id, at)?, Element::text(&s.name)];
+                el("li", &[("data-part", "legend-item"), ("data-series", &at.to_string())], row)
+            })
+            .collect()
+    }
+
+    fn table(&self, words: &Words) -> Result<Element, BuildError> {
+        let names = vec![words.label, self.x_name.as_str(), self.y_name.as_str()];
+        let names: Result<Vec<Element>, BuildError> =
+            names.iter().map(|name| el("th", &[("scope", "col")], vec![Element::text(name)])).collect();
+        let head = el("thead", &[], vec![el("tr", &[], names?)?])?;
+        let mut body = Vec::new();
+        for s in &self.series {
+            let mut saw = false;
+            for (x, y) in &s.points {
+                let (Some(x), Some(y)) = (*x, *y) else { continue };
+                saw = true;
+                let row = vec![
+                    el("th", &[("scope", "row")], vec![Element::text(&s.name)])?,
+                    el("td", &[], vec![Element::text(&number(Some(x), words))])?,
+                    el("td", &[], vec![Element::text(&number(Some(y), words))])?,
+                ];
+                body.push(el("tr", &[], row)?);
+            }
+            if !saw {
+                let row = vec![
+                    el("th", &[("scope", "row")], vec![Element::text(&s.name)])?,
+                    el("td", &[], vec![Element::text(words.missing)])?,
+                    el("td", &[], vec![Element::text(words.missing)])?,
+                ];
+                body.push(el("tr", &[], row)?);
+            }
+        }
+        if self.series.is_empty() {
+            let row = vec![
+                el("th", &[("scope", "row")], vec![Element::text(words.missing)])?,
+                el("td", &[], vec![Element::text(words.missing)])?,
+                el("td", &[], vec![Element::text(words.missing)])?,
+            ];
+            body.push(el("tr", &[], row)?);
+        }
+        let caption = el("caption", &[], vec![Element::text(&self.title)])?;
+        el("table", &[], vec![caption, head, el("tbody", &[], body)?])
+    }
+}

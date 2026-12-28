@@ -158,6 +158,8 @@ def decodeFloat (x : Nat) : Option Instr :=
   else if let some make := twoFloats.lookup (x &&& 0xFFBFFC00) then some (make double rd rn)
   else if let some make := conversions.lookup (x &&& 0x7FBFFC00) then some (make wide double rd rn)
   else if x &&& 0xFFA08000 == 0x1F000000 then some (.fmadd double rd rn rm (register x 10))
+  else if x &&& 0xFFA08000 == 0x1F008000 then some (.fmsub double rd rn rm (register x 10))
+  else if x &&& 0xFFA08000 == 0x1F200000 then some (.fnmadd double rd rn rm (register x 10))
   else if x &&& 0xFFA0FC1F == 0x1E202000 then some (.fcmp double rn rm)
   else none
 
@@ -190,9 +192,7 @@ def decodeSystem (x : Nat) : Option Instr :=
   else none
 
 /-- Decode one 32-bit instruction word. `none` means "not in this cut's
-scope": a 32-bit variant, a shifted or extended register form beyond
-LSL, an inverted logical form but ORN, or an encoding this model
-does not cover. -/
+scope", for example a shifted register with a shift other than LSL. -/
 def decode (w : BitVec 32) : Option Instr :=
   let x := w.toNat
   let f := field x
@@ -245,21 +245,22 @@ def decode (w : BitVec 32) : Option Instr :=
         | true, false => .subExt rd rn rm opt amt
         | true, true => .subsExt rd rn rm opt amt)
     | _, _, _, _ => none
-  -- Logical, shifted register: AND/ORR/EOR/ANDS, 64-bit, LSL only and
-  -- N [21] = 0 (N = 1 is BIC/ORN/EON/BICS). opc [30:29] picks the form.
-  else if f 31 31 == 1 && f 28 24 == 0b01010 && f 23 22 == 0 && f 21 21 == 0 then
+  -- Logical, shifted register, 64-bit, LSL only. N [21] inverts the
+  -- shifted operand. opc [30:29] picks the operation.
+  else if f 31 31 == 1 && f 28 24 == 0b01010 && f 23 22 == 0 then
     match mkFin (f 4 0) 32, mkFin (f 9 5) 32, mkFin (f 20 16) 32 with
     | some rd, some rn, some rm =>
       let amt := f 15 10
-      some (match f 30 29 with
-        | 0 => .andReg rd rn rm amt
-        | 1 => .orrReg rd rn rm amt
-        | 2 => .eorReg rd rn rm amt
-        | _ => .andsReg rd rn rm amt)
+      some (match f 21 21 == 1, f 30 29 with
+        | false, 0 => .andReg rd rn rm amt
+        | false, 1 => .orrReg rd rn rm amt
+        | false, 2 => .eorReg rd rn rm amt
+        | false, _ => .andsReg rd rn rm amt
+        | true, 0 => .bicReg rd rn rm amt
+        | true, 1 => .ornReg rd rn rm amt
+        | true, 2 => .eonReg rd rn rm amt
+        | true, _ => .bicsReg rd rn rm amt)
     | _, _, _ => none
-  -- ORN, shifted register, 64-bit, LSL only.
-  else if f 31 21 == 0b10101010001 then
-    some (.ornReg (register x 0) (register x 5) (register x 16) (f 15 10))
   -- Conditional branch: 01010100 in [31:24], o0 [4] = 0.
   else if f 31 24 == 0x54 && f 4 4 == 0 then
     match mkFin (f 3 0) 16 with

@@ -1,0 +1,221 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds names that aren't written as such names usually are, and types that say more than they need to.
+
+use super::Finding;
+use super::crate_items::CrateItems;
+use super::levels::Lint;
+use super::page::{Entry, Page, Place, end_of, start_of};
+use super::tokens::{Tokens, bare};
+use base::Span;
+use syntax::{Ident, Item, ItemKind};
+
+#[never_panics]
+pub fn add_names(
+    entry: Entry<'_>,
+    tokens: Option<&Tokens<'_>>,
+    findings: &mut Vec<Finding>,
+) {
+    let Entry { item, place, .. } = entry;
+    // Something else decides those names: a trait, or the code of another language.
+    if place == Place::Fixed || is_for_others(item, tokens) {
+        return;
+    }
+    match item.kind() {
+        ItemKind::Struct(it) => add_type("type", it.name(), findings),
+        ItemKind::Union(it) => add_type("type", it.name(), findings),
+        ItemKind::Trait(it) => add_type("trait", it.name(), findings),
+        ItemKind::TypeAlias { name, .. } if place == Place::Module => {
+            add_type("type", name, findings);
+        }
+        ItemKind::Enum(it) => {
+            add_type("type", it.name(), findings);
+            let variants = it.variants();
+            for index in 0..variants.len() {
+                if let Some(variant) = variants.get(index) {
+                    add_type("variant", variant.name(), findings);
+                }
+            }
+        }
+        ItemKind::Function(it) if it.abi().is_none() => {
+            add_snake("function", it.name().as_str(), it.name().span(), findings);
+        }
+        ItemKind::Module { name, .. } => {
+            add_snake("module", name.as_str(), name.span(), findings);
+        }
+        ItemKind::Const { name, .. } => add_upper("constant", name, findings),
+        ItemKind::Static { name, .. } => add_upper("static", name, findings),
+        _ => {}
+    }
+}
+
+/// Those of a function's variables. One that an item shares may be that constant in a pattern.
+/// `definite` has the typed parameter bindings, warned about whatever their first character is.
+#[never_panics]
+pub fn add_variable_names(
+    page: &Page<'_>,
+    bound: &[Span],
+    definite: &[Span],
+    items: &CrateItems<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    for &span in bound {
+        add_variable_name(page, span, definite.contains(&span), items, findings);
+    }
+    for &span in definite {
+        if !bound.contains(&span) {
+            add_variable_name(page, span, true, items, findings);
+        }
+    }
+}
+
+#[never_panics]
+fn add_variable_name(
+    page: &Page<'_>,
+    span: Span,
+    definite: bool,
+    items: &CrateItems<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    if let Some(name) = page.text.get(start_of(span)..end_of(span))
+        && (starts_snake(name) || definite)
+        && !items.may_be_item(bare(name))
+        && page.has_at(bare(name), start_of(span))
+    {
+        add_snake("variable", name, span, findings);
+    }
+}
+
+/// A name that starts lower case, ignoring leading underscores, is a binding rather than a constant.
+#[never_panics]
+fn starts_snake(name: &str) -> bool {
+    name.trim_start_matches('_')
+        .starts_with(|it: char| it.is_ascii_lowercase())
+}
+
+/// A `'static` that a constant's or a static's type has anyway, and a result that is `()`.
+#[never_panics]
+pub fn add_long_types(
+    page: &Page<'_>,
+    entry: Entry<'_>,
+    tokens: &Tokens<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let (name, what) = match entry.item.kind() {
+        ItemKind::Const { name, .. } => (name, "constant"),
+        ItemKind::Static { name, .. } => (name, "static"),
+        ItemKind::Function(it) => {
+            if let Some(result) = it.result()
+                && let Some(written) = page
+                    .text
+                    .get(start_of(result.span())..end_of(result.span()))
+                && written == "()"
+            {
+                findings.push(Finding {
+                    lint: Lint::UnusedUnit,
+                    span: result.span(),
+                    message: String::from("a function gives `()` without saying so"),
+                });
+            }
+            return;
+        }
+        _ => return,
+    };
+    let at = tokens.index_from(end_of(name.span()));
+    if entry.place != Place::Module
+        || tokens.text(at) != ":"
+        || tokens.text(at.saturating_add(1)) != "&"
+    {
+        return;
+    }
+    if let Some(lifetime) = tokens.get(at.saturating_add(2))
+        && lifetime.text == "'static"
+    {
+        findings.push(Finding {
+            lint: Lint::RedundantStaticLifetimes,
+            span: super::span_of(lifetime.start, lifetime.text),
+            message: format!("a reference in a {what}'s type is `'static` anyway"),
+        });
+    }
+}
+
+/// An attribute gives it a symbol, or the layout of a C type.
+#[never_panics]
+fn is_for_others(item: Item<'_>, tokens: Option<&Tokens<'_>>) -> bool {
+    let attributes = item.attributes();
+    for index in 0..attributes.len() {
+        let Some(attribute) = attributes.get(index) else {
+            return true;
+        };
+        let Some(tokens) = tokens else {
+            return true;
+        };
+        let name = attribute.name();
+        let at = tokens.index_from(start_of(name.span()));
+        let mut open = at;
+        while open > 0 && tokens.text(open) != "[" {
+            open -= 1;
+        }
+        if tokens.text(open) != "[" {
+            return true;
+        }
+        let Some(opened) = tokens.get(open) else {
+            return true;
+        };
+        let attribute_name = tokens.text(at);
+        for position in at..opened.close {
+            let text = tokens.text(position);
+            if text == "no_mangle"
+                || text == "export_name"
+                || (attribute_name == "repr" && text == "C")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[never_panics]
+fn add_type(what: &str, name: Ident<'_>, findings: &mut Vec<Finding>) {
+    let text = bare(name.as_str()).trim_matches('_');
+    let bytes = text.as_bytes();
+    let is_letter = |at: usize| bytes.get(at).is_some_and(|it| it.is_ascii_alphabetic());
+    let splits = (1..bytes.len()).any(|at| {
+        bytes.get(at) == Some(&b'_')
+            && is_letter(at.saturating_sub(1))
+            && is_letter(at.saturating_add(1))
+    });
+    if splits || bytes.first().is_some_and(|it| it.is_ascii_lowercase()) {
+        findings.push(Finding {
+            lint: Lint::NonCamelCaseTypes,
+            span: name.span(),
+            message: format!("{what} `{text}` should have a name `LikeThis`"),
+        });
+    }
+}
+
+#[never_panics]
+fn add_snake(what: &str, name: &str, span: Span, findings: &mut Vec<Finding>) {
+    let text = bare(name);
+    if text.bytes().any(|it| it.is_ascii_uppercase()) {
+        findings.push(Finding {
+            lint: Lint::NonSnakeCase,
+            span,
+            message: format!("{what} `{text}` should have a name `like_this`"),
+        });
+    }
+}
+
+#[never_panics]
+fn add_upper(what: &str, name: Ident<'_>, findings: &mut Vec<Finding>) {
+    let text = bare(name.as_str());
+    if text.bytes().any(|it| it.is_ascii_lowercase()) {
+        findings.push(Finding {
+            lint: Lint::NonUpperCaseGlobals,
+            span: name.span(),
+            message: format!("{what} `{text}` should have a name `LIKE_THIS`"),
+        });
+    }
+}

@@ -41,19 +41,26 @@ class Graph(unittest.TestCase):
 
 class Scope(unittest.TestCase):
     def test_a_crate_change_reaches_every_crate_built_on_it(self):
-        self.assertEqual(S.scope(["stack/log/src/lib.rs"], GRAPH), {"log", "http", "ws", "server"})
-        self.assertEqual(S.scope(["stack/http/src/lib.rs"], GRAPH), {"http", "ws", "server"})
+        self.assertEqual(S.scope(["stack/log/src/lib.rt"], GRAPH), {"log", "http", "ws", "server"})
+        self.assertEqual(S.scope(["stack/http/src/lib.rt"], GRAPH), {"http", "ws", "server"})
 
     def test_a_leaf_change_stays_in_its_crate(self):
         self.assertEqual(S.scope(["stack/server/src/a.rs", "stack/tls/tests/t.rs"], GRAPH), {"server", "tls"})
+
+    def test_the_try_it_page_runs_its_browser_test_and_no_control(self):
+        files = ["stack/playground/page.js", "stack/playground/examples/hello/src/main.rt"]
+        self.assertEqual(S.plan(files, GRAPH, PER), ([], False, [1]))
+        self.assertEqual(S.browser_plan(files, GRAPH, {"playground/test.py": {"playground"}, "docs/test.py": {"docs"}}),
+                         ["playground/test.py"])
 
     def test_files_outside_stack_reach_nothing(self):
         self.assertEqual(S.scope(["antt/src/lib.rs", "README.md"], GRAPH), set())
 
     def test_shared_files_and_the_runner_run_everything(self):
         for f in ("stack/test.sh", "stack/controls.py", "stack/rattle.sh", "stack/assets/x.css",
-                  ".github/workflows/antt.yml", ".github/scripts/stack_scope.py", ".github/scripts/stack_browser.py"):
-            self.assertIsNone(S.scope(["stack/log/src/lib.rs", f], GRAPH), f)
+                  ".github/workflows/antt.yml", ".github/scripts/stack_scope.py", ".github/scripts/stack_browser.py",
+                  ".github/scripts/rattle_compiler.py", ".github/rattle-compiler.json", "rattle/bazel/harness/plain.rt"):
+            self.assertIsNone(S.scope(["stack/log/src/lib.rt", f], GRAPH), f)
 
     def test_every_real_control_is_in_scope_when_its_planted_file_changes(self):
         # A control may plant its bug in a crate its tests' crate depends on;
@@ -66,15 +73,15 @@ class Scope(unittest.TestCase):
 CONTROLS = '''"""Doc."""
 LIVE = ("a_live_test",)
 CONTROLS = [
-    ("log", "log/src/lib.rs", "a", "b", "t"),
-    ("http", "http/src/lib.rs", "a", "b", LIVE[0]),
+    ("log", "log/src/lib.rt", "a", "b", "t"),
+    ("http", "http/src/lib.rt", "a", "b", LIVE[0]),
 ]
 
 
 def run():
     return 1
 '''
-NEW_ROW = '    ("ws", "ws/src/lib.rs", "a", "b", ("t", "u")),\n]\n'
+NEW_ROW = '    ("ws", "ws/src/lib.rt", "a", "b", ("t", "u")),\n]\n'
 
 
 class SharedFiles(unittest.TestCase):
@@ -86,11 +93,11 @@ class SharedFiles(unittest.TestCase):
     def test_only_the_crates_of_changed_controls_count(self):
         self.assertEqual(self.controls(CONTROLS), set())
         self.assertEqual(self.controls(CONTROLS.replace("\n]\n", "\n" + NEW_ROW)), {"ws"})
-        self.assertEqual(self.controls(CONTROLS.replace('lib.rs", "a", "b", "t"', 'lib.rs", "a", "c", "t"')), {"log"})
+        self.assertEqual(self.controls(CONTROLS.replace('lib.rt", "a", "b", "t"', 'lib.rt", "a", "c", "t"')), {"log"})
         self.assertEqual(self.controls(CONTROLS.replace("CONTROLS = [\n", "CONTROLS = [\n    # A comment.\n")), set())
 
     def test_a_removed_control_counts(self):
-        self.assertEqual(self.controls(CONTROLS.replace('    ("log", "log/src/lib.rs", "a", "b", "t"),\n', "")), {"log"})
+        self.assertEqual(self.controls(CONTROLS.replace('    ("log", "log/src/lib.rt", "a", "b", "t"),\n', "")), {"log"})
 
     def test_a_change_to_the_runner_beside_a_new_control_runs_everything(self):
         for old, new in (("return 1", "return 0"), ('("a_live_test",)', '("b",)'), ("\n\n\ndef", "\nCONTROLS = CONTROLS[:1]\n\n\ndef")):
@@ -129,13 +136,14 @@ class SharedFiles(unittest.TestCase):
         self.assertEqual(S.changed_crates(test_sh, test_sh), set())
 
     def test_no_crate_reads_what_no_control_can_notice(self):
-        self.assertEqual(S.scope(["stack/cargo-rattle/cargo-rattle", "stack/README.md"], GRAPH), set())
+        self.assertEqual(S.scope(["stack/cargo-rattle/cargo-rattle", "stack/db-proofs/BUILD.bazel", "stack/README.md"], GRAPH), set())
         graph = S.crates((ROOT / "stack/test.sh").read_text(encoding="utf-8"))
         self.assertNotIn("cargo-rattle", graph)
+        self.assertNotIn("db-proofs", graph)
         readers = [ROOT / "stack/test.sh"]
         readers += [f for folder in graph for f in (ROOT / "stack" / folder).rglob("*") if f.suffix in (".rs", ".rt")]
         for f in readers:
-            self.assertNotRegex(f.read_text(encoding="utf-8"), r"cargo-rattle/|\.\./\.\./README", str(f))
+            self.assertNotRegex(f.read_text(encoding="utf-8"), r"cargo-rattle/|db-proofs/|\.\./\.\./README", str(f))
 
 
 class Plan(unittest.TestCase):
@@ -166,8 +174,8 @@ class Browser(unittest.TestCase):
         return S.browser_plan(files, GRAPH, self.TESTS, **kw)
 
     def test_a_browser_test_runs_for_its_crate_and_all_that_it_builds_on(self):
-        self.assertEqual(self.picked("stack/docs/src/lib.rs"), ["docs/test.py"])
-        self.assertEqual(self.picked("stack/log/src/lib.rs"), ["ws/test.py", "tls/test_b.py"])
+        self.assertEqual(self.picked("stack/docs/src/lib.rt"), ["docs/test.py"])
+        self.assertEqual(self.picked("stack/log/src/lib.rt"), ["ws/test.py", "tls/test_b.py"])
         self.assertEqual(self.picked("stack/server/src/lib.rs"), ["tls/test_b.py"])
         self.assertEqual(self.picked("antt/src/lib.rs", "stack/README.md"), [])
 
@@ -203,37 +211,62 @@ class Browser(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    def test_main_prints_the_four_outputs(self):
+    def test_main_prints_the_five_outputs(self):
         out = subprocess.run([sys.executable, "-B", str(ROOT / ".github/scripts/stack_scope.py"), "--all"],
                              input="", capture_output=True, text=True, check=True).stdout
         total = len(S.load_controls(ROOT / "stack/controls.py"))
-        tests = S.browser_tests(ROOT / "stack", S.crates((ROOT / "stack/test.sh").read_text(encoding="utf-8")))
-        self.assertEqual(out, f"stack_crates=\nstack_controls=true\nstack_parts={S.parts(total)}\n".replace(" ", "")
-                         + f"stack_browser={' '.join(tests)}\n")
+        self.assertEqual(out, f"stack_crates=\nstack_planted=\nstack_controls=true\nstack_parts={S.parts(total)}\n".replace(" ", "")
+                         + "stack_browser=\n", "a browser test runs, but Rattle has no target for the browser")
+
+    def test_no_browser_test_runs_before_rattle_builds_for_the_browser(self):
+        row = {"name": S.BROWSER, "state": "waiting"}
+        self.assertTrue(S.browser_waits([row, {"name": "linux-x86-64", "state": "required"}]))
+        self.assertTrue(S.browser_waits([]))
+        self.assertFalse(S.browser_waits([dict(row, state="required")]))
 
     def test_a_stack_change_must_build_and_pass_with_rattle_before_it_merges(self):
         text = (ROOT / ".github/workflows/antt.yml").read_text(encoding="utf-8")
         job = text.split("\n  stack-rattle:\n")[1].split("\n  repo:\n")[0]
         self.assertIn("needs.changes.outputs.stack == 'true'", job)
-        self.assertIn('stack/rattle.sh "$RUNNER_TEMP/rattle/package" $CRATES\n', job)
+        self.assertIn("STACK_RATTLE: ${{ runner.temp }}/rattle/package\n", job)
+        self.assertIn("          stack/test.sh $CRATES\n", job)
         self.assertNotIn("continue-on-error", job)
+        # A new compiler, or a new way to fetch it, is tried on the stack by the pull request that brings it.
+        self.assertIn(r"rattle_compiler)\.py$|\.github/rattle-compiler\.json$|rattle/bazel/harness/)')", text)
         self.assertRegex(text.split("\n  ci-ok:\n")[1], r"needs: \[.*\bstack-rattle\b.*\]")
 
     def test_antt_yml_feeds_the_stack_job_from_the_scope(self):
         text = (ROOT / ".github/workflows/antt.yml").read_text(encoding="utf-8")
         job = text[text.index("\n  stack:\n"):text.index("\n  repo:\n")]
         self.assertIn("part: ${{ fromJSON(needs.changes.outputs.stack_parts) }}", job)
-        self.assertRegex(job, r"if: strategy\.job-index == 0\n\s+run: \|\n\s+rustc --version\n\s+stack/test\.sh")
         self.assertIn("if: needs.changes.outputs.stack_controls == 'true'", job)
         self.assertRegex(job, r'controls\.py --shard "[^"]+" \$CRATES')
+        crates = re.findall(r"CRATES: \$\{\{ needs\.changes\.outputs\.(\w+) \}\}", job)
+        self.assertEqual(crates, ["stack_planted", "stack_crates"], "the planted bugs, then every test in scope")
         self.assertRegex(job, r"if: \$\{\{ !cancelled\(\) && strategy\.job-index == 0 && "
                               r"needs\.changes\.outputs\.stack_browser != '' \}\}\n"
                               r"\s+env:\n\s+TESTS: \$\{\{ needs\.changes\.outputs\.stack_browser \}\}\n")
-        self.assertRegex(job, r"rustup target add wasm32-unknown-unknown\n(\s+#.*\n)?\s+python3 -B \.github/scripts/stack_browser\.py \$TESTS")
+        self.assertRegex(job, r"google-chrome --version\n(\s+#.*\n)?\s+python3 -B \.github/scripts/stack_browser\.py \$TESTS")
         changes = text[text.index("\n  changes:\n"):text.index("\n  antt:\n")]
         self.assertIn("stack_browser: ${{ steps.diff.outputs.stack_browser }}", changes)
-        self.assertIn('stack_scope.py --base "$BASE" $all', changes)
         self.assertEqual(len(re.findall(r"stack_scope\.py", changes)), 3, "outputs comment, everything(), the diff")
+
+    def changes_job(self):
+        text = (ROOT / ".github/workflows/antt.yml").read_text(encoding="utf-8")
+        return text, "\n".join(line for line in text[text.index("\n  changes:\n"):text.index("\n  antt:\n")].splitlines()
+                               if not line.lstrip().startswith("#"))
+
+    def test_the_timed_run_is_whole(self):
+        # What the scope step does with the input is run for real in test_ci_queue.py (WhatAPushToMainStarts).
+        text, changes = self.changes_job()
+        timer = (ROOT / ".github/workflows/main-whole.yml").read_text(encoding="utf-8")
+        self.assertRegex(timer, r'(?m)^  schedule:\n    - cron: "\d+ \d+ \* \* \*"$')
+        self.assertRegex(timer, r"(?m)^        run: gh workflow run antt\.yml --ref main -f whole=true$")
+        self.assertRegex(text, r"(?m)^  workflow_dispatch:\n    inputs:\n      whole:\n(        .*\n)*        type: boolean\n        default: false$")
+        self.assertIn("          WHOLE: ${{ inputs.whole }}\n", changes)
+        # No other run started by hand, and no push, waits in its group and takes its place.
+        group = re.search(r"(?m)^  group: antt-\$\{\{ (.+) \}\}$", text)[1]
+        self.assertRegex(group, r"github\.event_name == 'push' && 'main-push' \|\| inputs\.whole && format\('\{0\}-whole', github\.ref\) \|\| github\.ref$")
 
 
 if __name__ == "__main__":

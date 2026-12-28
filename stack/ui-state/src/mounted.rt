@@ -1,0 +1,312 @@
+#![dialect(Rust)]
+
+//! Handles to mounted elements: read an element's size and position,
+//! scroll it and focus it, on any renderer.
+//!
+//! Owns: `ElementRef` (the component's slot for a handle), `Mounted` (the
+//! handle), `Bridge` (the renderer's queue of requests) and the futures
+//! that wait for answers. Never absorbs: layout, scrolling or focus
+//! themselves; only the renderer knows its platform, so every call is a
+//! `Request` it takes from the bridge and answers when it can. A web
+//! renderer answers from the DOM, a native one from its view tree, and a
+//! test from a fake. Tested in `tests/mounted.rt`.
+//!
+//! A handle lives from the renderer's `attach` to its `detach`. After
+//! that, and for requests still queued when it happens, every call
+//! answers `Failure::Unmounted`. A request the renderer drops unanswered
+//! answers `Failure::Dropped`, so no future waits forever.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll, Waker};
+
+/// The renderer's name for one element, unique while it is mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ElementId(pub u64);
+
+/// Where an element sits, in the renderer's units (CSS pixels on the web,
+/// points on native), relative to the viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Where scrolling an element into view puts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    /// The least scrolling that shows it; none when it already shows.
+    Nearest,
+}
+
+/// What a scroll request asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scroll {
+    /// Scroll the element's ancestors until it shows.
+    IntoView(Align),
+    /// Scroll the element's own content to this offset.
+    To { x: f64, y: f64 },
+}
+
+/// One thing a component asked of an element.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op {
+    Rect,
+    Scroll(Scroll),
+    Focus,
+}
+
+/// Why a request got no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The element was removed before the renderer answered.
+    Unmounted,
+    /// The renderer dropped the request, or itself, without answering.
+    Dropped,
+    /// This renderer or element can't do it (focus on a text node).
+    Unsupported,
+    /// The platform refused, with its reason.
+    Host(String),
+}
+
+/// What the renderer answers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    Rect(Rect),
+    Done,
+}
+
+struct Slot {
+    result: Option<Result<Answer, Failure>>,
+    waker: Option<Waker>,
+}
+
+type Reply = Rc<RefCell<Slot>>;
+
+fn settle(reply: &Reply, result: Result<Answer, Failure>) {
+    let mut slot = reply.borrow_mut();
+    if slot.result.is_none() {
+        slot.result = Some(result);
+        if let Some(waker) = slot.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+struct Queued {
+    element: ElementId,
+    op: Op,
+    reply: Reply,
+}
+
+type Queue = RefCell<VecDeque<Queued>>;
+
+/// A request taken from the bridge. Answer it once; dropping it
+/// unanswered fails the caller's future with `Failure::Dropped`.
+pub struct Request {
+    pub element: ElementId,
+    pub op: Op,
+    reply: Reply,
+}
+
+impl Request {
+    /// Gives the caller its answer. An answer of the wrong kind (a rect
+    /// for a focus) reaches the caller as `Failure::Host`.
+    pub fn answer(self, result: Result<Answer, Failure>) {
+        settle(&self.reply, result);
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        settle(&self.reply, Err(Failure::Dropped));
+    }
+}
+
+/// A handle to one mounted element. Clone it freely; it does not keep the
+/// element mounted.
+#[derive(Clone)]
+pub struct Mounted {
+    element: ElementId,
+    alive: Rc<Cell<bool>>,
+    queue: Weak<Queue>,
+}
+
+impl std::fmt::Debug for Mounted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mounted").field("element", &self.element).field("alive", &self.alive.get()).finish()
+    }
+}
+
+impl Mounted {
+    /// The renderer's id for the element.
+    pub fn id(&self) -> ElementId {
+        self.element
+    }
+
+    /// Whether the element is still mounted.
+    pub fn is_mounted(&self) -> bool {
+        self.alive.get() && self.queue.strong_count() > 0
+    }
+
+    fn ask<T>(&self, op: Op) -> Pending<T> {
+        let reply = Rc::new(RefCell::new(Slot { result: None, waker: None }));
+        match self.queue.upgrade() {
+            Some(queue) if self.alive.get() => {
+                queue.borrow_mut().push_back(Queued { element: self.element, op, reply: Rc::clone(&reply) });
+            }
+            Some(_) => settle(&reply, Err(Failure::Unmounted)),
+            None => settle(&reply, Err(Failure::Dropped)),
+        }
+        Pending { reply, kind: PhantomData }
+    }
+
+    /// The element's rectangle.
+    pub fn rect(&self) -> Pending<Rect> {
+        self.ask(Op::Rect)
+    }
+
+    /// Scrolls it into view, or its content to an offset.
+    pub fn scroll(&self, to: Scroll) -> Pending<()> {
+        self.ask(Op::Scroll(to))
+    }
+
+    /// Gives it focus.
+    pub fn focus(&self) -> Pending<()> {
+        self.ask(Op::Focus)
+    }
+}
+
+/// Turns the renderer's answer into what the call promised.
+pub trait FromAnswer: Sized {
+    fn from_answer(answer: Answer) -> Option<Self>;
+}
+
+impl FromAnswer for Rect {
+    fn from_answer(answer: Answer) -> Option<Self> {
+        match answer {
+            Answer::Rect(rect) => Some(rect),
+            Answer::Done => None,
+        }
+    }
+}
+
+impl FromAnswer for () {
+    fn from_answer(answer: Answer) -> Option<Self> {
+        match answer {
+            Answer::Done => Some(()),
+            Answer::Rect(_) => None,
+        }
+    }
+}
+
+/// The future of a `Mounted` call. Ready once the renderer answers.
+pub struct Pending<T> {
+    reply: Reply,
+    kind: PhantomData<T>,
+}
+
+impl<T: FromAnswer> Future for Pending<T> {
+    type Output = Result<T, Failure>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self.reply.borrow_mut();
+        match slot.result.take() {
+            Some(Ok(answer)) => Poll::Ready(T::from_answer(answer).ok_or_else(|| Failure::Host(format!("wrong answer {answer:?}")))),
+            Some(Err(failure)) => Poll::Ready(Err(failure)),
+            None => {
+                slot.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Where a component's handle appears once its element mounts. The
+/// component keeps one per element it needs and gives a clone to the
+/// renderer with the element.
+#[derive(Clone, Default)]
+pub struct ElementRef {
+    slot: Rc<RefCell<Option<Mounted>>>,
+}
+
+impl ElementRef {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The handle while the element is mounted.
+    pub fn get(&self) -> Option<Mounted> {
+        self.slot.borrow().as_ref().filter(|mounted| mounted.is_mounted()).cloned()
+    }
+}
+
+/// The renderer's side: one per window or root.
+#[derive(Default)]
+pub struct Bridge {
+    queue: Rc<Queue>,
+}
+
+impl Bridge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The element is in place: fill the component's ref with a handle.
+    /// A ref attached again moves to the new element.
+    pub fn attach(&self, to: &ElementRef, element: ElementId) -> Mounted {
+        self.detach(to);
+        let mounted = Mounted { element, alive: Rc::new(Cell::new(true)), queue: Rc::downgrade(&self.queue) };
+        *to.slot.borrow_mut() = Some(mounted.clone());
+        mounted
+    }
+
+    /// The element is gone: empty the ref, end its handles, and fail the
+    /// requests for it still queued.
+    pub fn detach(&self, from: &ElementRef) {
+        let Some(mounted) = from.slot.borrow_mut().take() else {
+            return;
+        };
+        mounted.alive.set(false);
+        // A ref can move between rendering roots. Its old handle owns
+        // the queue to detach from, not necessarily this bridge.
+        let Some(queue) = mounted.queue.upgrade() else {
+            return;
+        };
+        let mut queue = queue.borrow_mut();
+        queue.retain(|queued| {
+            let keep = queued.element != mounted.element;
+            if !keep {
+                settle(&queued.reply, Err(Failure::Unmounted));
+            }
+            keep
+        });
+    }
+
+    /// The requests asked since the last call, in order, for the renderer
+    /// to answer.
+    pub fn take(&self) -> Vec<Request> {
+        self.queue
+            .borrow_mut()
+            .drain(..)
+            .map(|queued| Request { element: queued.element, op: queued.op, reply: queued.reply })
+            .collect()
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        for queued in self.queue.borrow_mut().drain(..) {
+            settle(&queued.reply, Err(Failure::Dropped));
+        }
+    }
+}

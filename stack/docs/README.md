@@ -9,8 +9,8 @@ docs stack/http              # writes doc/index.html and one page per module
 docs stack/http site/api     # or to a folder you name
 ```
 
-- It starts at `src/lib.rs` (or `src/main.rs`) and follows each `pub mod
-  NAME;` to `NAME.rs` or `NAME/mod.rs`. A private module gets no page.
+- It starts at `src/lib.rt` (or `src/main.rt`) and follows each `pub mod
+  NAME;` to `NAME.rt`, `NAME.rs` or `NAME/mod.rs`. A private module gets no page.
 - A file's `//!` lines are its module's text. Each public item at the top
   of a file (fn, struct, enum, trait, const, static, type, mod), and each
   `pub fn` of an inherent `impl`, is listed with its `///` lines and its

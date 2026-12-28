@@ -14,13 +14,15 @@ Run: python3 -B stack/app/package.py (macOS). It installs nothing and opens no w
 import json
 from pathlib import Path
 import plistlib
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import zlib
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
+import programs  # noqa: E402
 from test import build  # noqa: E402
 
 PROGRAM = """fn main() {
@@ -54,13 +56,15 @@ def check(app):
 def main():
     if sys.platform != "darwin":
         raise SystemExit("package.py: macOS only")
+    programs.needs("macOS")
     # The disk image is mounted under /private/tmp: macOS refuses a mount point on some other volumes.
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory(dir="/private/tmp") as place:
         work = Path(work).resolve()
         (work / "out").mkdir()
         command = build(work / "out")
         (work / "hello.rs").write_text(PROGRAM)
-        say("rustc", "--edition", "2024", work / "hello.rs", "-o", work / "hello")
+        built = programs.build(work / "built", ["no-panic"], {"hello": work / "hello.rs"}, system="macOS")["hello"]
+        shutil.copy(built, work / "hello")
         (work / "files").mkdir()
         (work / "files/greeting.txt").write_text("hello from the app")
         (work / "icon.png").write_bytes(png(512))

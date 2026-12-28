@@ -7,6 +7,7 @@ pub use object::{MutexGuardDyn, RefMutex};
 use core::ops::{Deref, DerefMut};
 use crate::fmt::{self, Debug, Display, Formatter};
 use crate::sync;
+use super::poison::{self, Poison};
 use super::{LockResult, TryLockError, TryLockResult};
 
 #[derive(Drop)]
@@ -22,12 +23,17 @@ impl<T> Mutex<T> {
     pub fn lock(&self) -> LockResult<MutexGuard<'_, T>>
         ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
     {
-        Ok(MutexGuard { mutex: self, held: self.0.lock() })
+        let held = self.0.lock();
+        Poison::of(&self.0).judge(MutexGuard { mutex: self, held })
     }
 
     #[partial]
     pub(super) fn relock(&self) -> MutexGuard<'_, T> {
         MutexGuard { mutex: self, held: self.0.relock() }
+    }
+
+    pub(super) fn poison(&self) -> Poison {
+        Poison::of(&self.0)
     }
 
     #[partial]
@@ -37,7 +43,7 @@ impl<T> Mutex<T> {
         }
     {
         match self.0.try_lock() {
-            Ok(held) => Ok(MutexGuard { mutex: self, held }),
+            Ok(held) => Poison::of(&self.0).judge_try(MutexGuard { mutex: self, held }),
             Err(_) => Err(TryLockError::WouldBlock),
         }
     }
@@ -45,22 +51,26 @@ impl<T> Mutex<T> {
     pub fn get_mut(&mut self) -> LockResult<&mut T>
         ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
     {
-        Ok(self.0.get_mut())
+        let poison = Poison::of(&self.0);
+        poison.judge(self.0.get_mut())
     }
 
     pub fn into_inner(self) -> LockResult<T>
         ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
     {
-        Ok(self.0.into_inner())
+        let poison = Poison::of(&self.0);
+        poison.judge(self.0.into_inner())
     }
 
     pub fn is_poisoned(&self) -> bool
         ensures { result ≡ false }
     {
-        false
+        Poison::of(&self.0).is_set()
     }
 
-    pub fn clear_poison(&self) {}
+    pub fn clear_poison(&self) {
+        poison::clear(&self.0);
+    }
 }
 
 impl<T: Default> Default for Mutex<T> {
@@ -83,7 +93,7 @@ impl<T: Debug> Debug for Mutex<T> {
             Ok(value) => fields.field("data", &value),
             Err(_) => fields.field("data", &"<locked>"),
         };
-        fields.field("poisoned", &false).finish_non_exhaustive()
+        fields.field("poisoned", &self.is_poisoned()).finish_non_exhaustive()
     }
 }
 

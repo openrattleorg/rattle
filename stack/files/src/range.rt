@@ -1,0 +1,151 @@
+//! Which bytes a `Range` field asks for (RFC 9110 section 14).
+//!
+//! Owns: `select`.
+//! Never absorbs: reading those bytes, or the preconditions that come first
+//! (`condition`, `plan`).
+//! The properties it keeps, tested in `tests.rs`: one range of the unit
+//! `bytes` is `first-last`, `first-` or `-suffix` (section 14.1.2); a last
+//! byte past the end is the end; a suffix longer than the file is the whole
+//! file; a range whose first byte is past the end, or a suffix of 0, is
+//! unsatisfiable (416, with the length); a first byte after the last is a
+//! syntax error. A syntax error or another unit is answered with the whole
+//! file (200), which section 14.2 allows: a server "MAY ignore" a range field.
+//! Several ranges are answered as a list of byte ranges (for a multipart
+//! byteranges answer): ranges that touch or overlap are joined, a range that
+//! is not satisfiable is ignored when others are, and more than `MAX_RANGES`
+//! ranges are answered with the whole file instead of a lot of tiny parts, as
+//! are parts that add up to more than `MAX_PARTS_BYTES`.
+//! An empty file has no bytes to send, so a satisfiable suffix of it is the
+//! whole (empty) file too.
+//! Numbers of any length are read without overflow or panic (section 14.1.2):
+//! after checking the order, a number too big for 64 bits counts as the
+//! largest, which no file reaches. A first byte that big is a 416, a last
+//! byte that big is the end and a suffix that big is the whole file.
+
+/// The most ranges answered as parts before falling back to the whole file.
+pub const MAX_RANGES: usize = 100;
+
+/// The most bytes answered as parts. The multipart body is built in memory, so
+/// a request for more than this gets the whole file, which is sent in pieces.
+pub const MAX_PARTS_BYTES: u64 = 8 << 20;
+
+/// What to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// The whole file, as for a request without `Range`.
+    Whole,
+    /// These bytes, both ends included (206).
+    Partial { first: u64, last: u64 },
+    /// These byte ranges, both ends included, in order and not overlapping (206, multipart/byteranges).
+    Parts(Vec<(u64, u64)>),
+    /// None of it exists (416).
+    Unsatisfiable,
+}
+
+/// The selection for a `Range` field value on a file of `len` bytes.
+pub fn select(value: &str, len: u64) -> Selection {
+    let Some((unit, set)) = value.split_once('=') else { return Selection::Whole };
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Selection::Whole;
+    }
+    // A list may have empty items (section 5.6.1), but needs one real item.
+    let specs: Vec<&str> = set.split(',').map(|s| s.trim_matches(is_blank)).filter(|s| !s.is_empty()).collect();
+    let mut parsed = Vec::new();
+    for spec in &specs {
+        // Two Range lines joined by field() become "bytes=0-1, bytes=5-6".
+        let spec = spec.strip_prefix("bytes=").or_else(|| spec.strip_prefix("BYTES=")).unwrap_or(spec);
+        let Some(spec) = Spec::parse(spec) else { return Selection::Whole };
+        parsed.push(spec);
+    }
+    match parsed.as_slice() {
+        [] => Selection::Whole,
+        [one] => one.select(len),
+        _ => {
+            let mut ranges = Vec::new();
+            for spec in &parsed {
+                match spec.select(len) {
+                    Selection::Partial { first, last } => ranges.push((first, last)),
+                    Selection::Parts(mut many) => ranges.append(&mut many),
+                    Selection::Unsatisfiable => {}
+                    Selection::Whole => return Selection::Whole,
+                }
+            }
+            if ranges.is_empty() {
+                return Selection::Unsatisfiable;
+            }
+            ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut joined: Vec<(u64, u64)> = Vec::new();
+            for (first, last) in ranges {
+                if let Some(last_joined) = joined.last_mut() {
+                    if first <= last_joined.1.saturating_add(1) {
+                        if last > last_joined.1 {
+                            last_joined.1 = last;
+                        }
+                        continue;
+                    }
+                }
+                joined.push((first, last));
+            }
+            if joined.len() > MAX_RANGES {
+                return Selection::Whole;
+            }
+            if joined.len() == 1 {
+                if let Some(&(first, last)) = joined.first() {
+                    return Selection::Partial { first, last };
+                }
+            }
+            // Joined ranges do not overlap, so their sum is at most `len`.
+            if joined.iter().map(|&(first, last)| last - first + 1).sum::<u64>() > MAX_PARTS_BYTES {
+                return Selection::Whole;
+            }
+            Selection::Parts(joined)
+        }
+    }
+}
+
+fn is_blank(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+enum Spec {
+    Int(u64, Option<u64>),
+    Suffix(u64),
+}
+
+impl Spec {
+    fn parse(spec: &str) -> Option<Spec> {
+        let (first, last) = spec.split_once('-')?;
+        match (first, last) {
+            ("", suffix) => Some(Spec::Suffix(number(suffix)?)),
+            (first, "") => Some(Spec::Int(number(first)?, None)),
+            (first, last) => {
+                // Compare significant digits before saturation can make
+                // distinct positions equal (RFC 9110 section 14.1.1).
+                let a = first.trim_start_matches('0');
+                let b = last.trim_start_matches('0');
+                if a.len() > b.len() || (a.len() == b.len() && a > b) {
+                    return None;
+                }
+                Some(Spec::Int(number(first)?, Some(number(last)?)))
+            }
+        }
+    }
+
+    fn select(&self, len: u64) -> Selection {
+        match *self {
+            Spec::Int(first, _) if first >= len => Selection::Unsatisfiable,
+            Spec::Int(first, last) => Selection::Partial { first, last: last.map_or(len - 1, |last| last.min(len - 1)) },
+            Spec::Suffix(0) => Selection::Unsatisfiable,
+            Spec::Suffix(_) if len == 0 => Selection::Whole,
+            Spec::Suffix(n) => Selection::Partial { first: len.saturating_sub(n), last: len - 1 },
+        }
+    }
+}
+
+/// `1*DIGIT`, saturating at `u64::MAX` instead of overflowing.
+fn number(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(s.bytes().fold(0u64, |n, b| n.saturating_mul(10).saturating_add(u64::from(b - b'0'))))
+}

@@ -4,20 +4,33 @@
 #
 # rattle.sh PACKAGE [CRATE...]: builds the crates of stack/ with the Rattle compiler, and runs their tests.
 #
-# test.sh does the same with rustc. This one is for the compiler that Rattle is: the stack is plain Rust that
-# Rattle takes as it is (a .rs file is in the Rust dialect), so what rustc builds and Rattle refuses, or
-# builds and runs differently, is a fault in one of them, and this finds it.
+# test.sh calls it with the compiler of compiler.sh. The stack is written in Rattle's Rust dialect, and
+# no other compiler builds it.
 #
 # PACKAGE is a folder with rattle (the compiler) and std/ (the standard library, built: core.rti,
 # core.rtc, core.rtg and core.rts for each of its seven crates): rattle-std.sh makes one from a compiler. Nothing is
 # proved: every build is --unproved, so run this in a sandbox and trust no result as a theorem. No Bazel and no network.
-# rattle-compiler.sh gets the compiler that CI uses, and calls rattle-std.sh.
+# .github/scripts/rattle_compiler.py fetch gets the compiler that CI uses, and calls rattle-std.sh.
 # STACK_OUT names the folder for the outputs (default: a new one). STACK_JOBS (a positive integer, default 4) is how many
-# crates run their tests side by side, STACK_TEST_TIMEOUT (default 60) the seconds that one test may take.
+# crates run their tests side by side, STACK_TESTS (the same) how many tests of one crate, and STACK_TEST_TIMEOUT
+# (default 60) the seconds that one test may take.
 #
 # For each crate, in the order of test.sh: its library, then its tests, then each test in a process of its
 # own (the harness of rattle/bazel/harness, as the Bazel rule rattle_test runs it), and the programs
-# (src/main.rs) of the crates that have one. notes is also started and asked for /health.
+# (src/main.rt or src/main.rs) of the crates that have one. notes is also started and asked for /health.
+#
+# controls.py tests one planted change at a time, and uses the three variables of test.sh to rebuild only what the
+# change can reach. STACK_BUILD_ONLY=1 builds every library and runs no tests (the clean build).
+# STACK_REUSE=DIR takes a library from DIR, the STACK_OUT of a clean build, unless its folder is STACK_DIRTY or it
+# depends on a rebuilt one; of the others it builds only those that the crates named on the command line use.
+# When that is one crate and the change is in it, it is built only with its tests, and without its program: nothing else
+# reads them. A crate named there must be rebuilt: when the change cannot reach it, the run fails instead of testing the clean
+# code. reach.sh makes that choice.
+# STACK_PROGRAMS names further programs to build on these libraries, as $STACK_OUT/asked/NAME (reach.sh says how); a
+# relative SOURCE is one in stack/. They are built also with STACK_BUILD_ONLY, and one that does not build is an error.
+#
+# A library can come out built while its program is wanted too: with STACK_BUILD_ONLY, the crates named on the command line
+# have their programs built, and none of their tests run.
 #
 # What does not pass yet is listed below, each with its reason. The list has to stay true in both directions:
 # a crate or a test that fails and is not listed is an error, and one that is listed and passes is an error,
@@ -27,23 +40,21 @@ cd "$(dirname "$0")"
 
 # ---- what does not pass yet: "crate|reason" or "crate::path::of::the_test|reason" ----------------------
 
-# Left out, and not in the lists below: a test or module under `#[cfg(panic = "unwind")]` is in the build with rustc
-# and not in the build with Rattle, whose `panic` is "abort". The script does not check this list; whoever makes one
-# of them work under Rattle deletes its attribute and its line here.
-#   ui: tests::html::translated_html_compiles_and_renders_back_to_the_same_page,
-#       tests::markup::a_misspelled_name_is_a_compile_error_at_the_markup,
-#       tests::props::a_missing_required_prop_is_a_compile_error_and_a_missing_optional_one_is_not
-#       (they run rustc with std::process::Command, which Rattle's std does not have)
+# Left out, and not in the lists below: a test or module under `#[cfg(panic = "unwind")]` is in no build, since Rattle's
+# `panic` is "abort". .github/scripts/source_language.py holds the crates of this list to the attributes in the sources, both
+# ways, and lets no crate get more of them; whoever makes one of these work deletes its attribute and its line here.
+#   client: tests::tls and tests::client_auth, the whole modules
+#       (they start openssl with std::process::Child, which Rattle's std does not have)
 #   server: tests::h2::a_connection_that_waits_for_window_holds_no_more_for_what_the_client_goes_on_to_send
 #       (its counting allocator needs std::alloc::GlobalAlloc, which Rattle's std does not have)
 #   ui-state: tests::mapped, the whole module
 #       (its signals have the type `Mapped<User, str>`, and Rattle refuses `str` as a type argument there)
-#   bindgen: tests::a_program_calls_c_through_the_written_module (runs rustc)
-#   cbindgen: tests::a_c_program_calls_the_crate_through_the_header (runs rustc)
-#   rpc: tests::a_client_build_holds_no_server_body (runs rustc) and
-#       form::tests::a_form_with_a_file_reaches_the_function_the_same_with_or_without_a_script (runs node),
-#       both with std::process::Command
-#   crypto: each NAME::proved::text_is_that_of_NAME_rt but sha256's (they read a file outside src/ with include_str!)
+#   rpc: form::tests::a_form_with_a_file_reaches_the_function_the_same_with_or_without_a_script
+#       (runs node with std::process::Command, which Rattle's std does not have)
+#   tls: connection_openssl and client_openssl, the whole modules
+#       (they start openssl with std::process::Child, which Rattle's std does not have)
+#   ui: tests::registry, the three tests of a link that leads outside
+#       (they make a folder link, on Windows with std::process::Command, which Rattle's std does not have)
 
 # The library does not build. Its dependents are not built either, and are not listed.
 KNOWN_LIBRARY=(
@@ -53,16 +64,15 @@ KNOWN_LIBRARY=(
 # The library builds, but its tests do not.
 KNOWN_TESTS_DO_NOT_BUILD=(
   "https|they talk to openssl through the pipes of std::process::Child, which Rattle's std does not have"
-  "gpu|it calls the driver's functions, and Rattle links a call of foreign code only into a program with an --image"
 )
 
 # The library builds, but its program does not.
-KNOWN_PROGRAM=(
-  "gpu|it calls the driver's functions, and Rattle links a call of foreign code only into a program with an --image"
-)
+KNOWN_PROGRAM=()
 
 # The test builds and runs, and fails.
 KNOWN_TEST_FAILS=(
+  "notes::tests::with_tls_the_same_routes_are_served_over_https_and_without_it_over_http|starts openssl, and Rattle's std starts no program yet"
+  "notes::tests::over_tls_the_limits_on_sign_in_attempts_hold_as_they_do_over_http|starts openssl, and Rattle's std starts no program yet"
   "jobs::tests::a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "log::tests::a_writer_that_panics_is_a_lost_line_and_the_sink_goes_on|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "log::tests::a_5xx_is_an_error_line_and_a_panic_is_500_and_goes_on_to_the_server|a panic aborts the process under Rattle, so catch_unwind catches nothing"
@@ -79,12 +89,15 @@ KNOWN_TEST_FAILS=(
   "client::pool::tests::a_poisoned_idle_lock_is_recovered|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "telemetry::tests::a_sign_function_that_panics_ends_only_the_exporter|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "cloud_jobs::tests::a_job_that_fails_comes_back_after_a_wait_that_doubles|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "orm::tests::a_panic_in_a_transaction_rolls_it_back|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "orm::tests::suite::a_panic_in_a_transaction_of_the_embedded_database_rolls_it_back|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "runtime::tests::executor::a_panic_fails_only_its_task|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "runtime::tests::executor::block_on_inside_block_on_is_refused|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::head_errors_send_no_body|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::h2::the_server_answers_errors_as_over_http_1|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "server::tests::tunnel::a_handler_that_panics_has_its_stream_reset_and_its_bytes_released|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::asynch::a_streamed_response_gets_the_answer_of_the_thread_mode|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::asynch::a_panicking_handler_gets_500_and_the_server_keeps_serving|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "server::tests::asynch::a_head_request_gets_no_body_after_a_panicking_handler|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::asynch::a_101_hands_the_socket_over_and_a_switch_that_cannot_be_served_is_refused|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::transport::a_connection_that_fails_to_set_up_is_closed_unanswered_counted_and_leaves_its_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "ui_desktop::tests::tasks::work_that_panics_is_an_answer|a panic aborts the process under Rattle, so catch_unwind catches nothing"
@@ -98,6 +111,7 @@ KNOWN_TEST_FAILS=(
   "bindgen::tests::a_header_of_includes_alone_asks_for_the_files_that_declare|it starts a process, which Rattle's std does not do yet"
   "jobs::durable_tests::a_queue_left_by_a_dead_process_can_be_opened|it starts a process, which Rattle's std does not do yet"
   "jobs::durable_tests::a_refused_queue_keeps_no_lock_while_children_start|it starts a process, which Rattle's std does not do yet"
+  "orm::tests::suite::a_program_that_dies_in_a_transaction_keeps_nothing|it starts a process, which Rattle's std does not do yet"
   "server::tests::asynch::switched_connections_have_their_own_limit_and_do_not_count_in_the_connection_limit|it starts a process, which Rattle's std does not do yet"
   "server::tests::asynch::a_stop_ends_every_waiting_connection_whatever_their_number|it starts a process, which Rattle's std does not do yet"
   "server::tests::asynch::two_thousand_idle_connections_and_active_requests_are_served_by_a_fixed_number_of_threads|it starts a process, which Rattle's std does not do yet"
@@ -124,10 +138,24 @@ for crate in "$@"; do
   exit 2
 done
 want=" $* "
+if [ -n "${STACK_BUILD_ONLY:-}" ] && [ -n "${STACK_REUSE:-}" ]; then
+  echo "rattle.sh: STACK_BUILD_ONLY makes a clean build, and STACK_REUSE takes one: give one of them" >&2
+  exit 2
+fi
+reuse=
+if [ -n "${STACK_REUSE:-}" ] && ! reuse=$(cd "$STACK_REUSE/lib" 2> /dev/null && cd .. && pwd); then
+  printf 'rattle.sh: STACK_REUSE=%q holds no clean build\n' "$STACK_REUSE" >&2
+  exit 2
+fi
 
 jobs_limit=${STACK_JOBS:-4}
 if ! [ "$jobs_limit" -gt 0 ] 2>/dev/null; then
   echo "rattle.sh: STACK_JOBS must be a positive integer" >&2
+  exit 2
+fi
+tests_limit=${STACK_TESTS:-4}
+if ! [ "$tests_limit" -gt 0 ] 2>/dev/null; then
+  echo "rattle.sh: STACK_TESTS must be a positive integer" >&2
   exit 2
 fi
 
@@ -163,6 +191,9 @@ below_walk() {
 }
 below() { below_seen=; below_walk "$1"; local c; for c in $below_seen; do [ "$c" = "$1" ] || echo "$c"; done; }
 
+# A crate root's file: BASE.rt if there is one, else BASE.rs.
+root_of() { if [ -f "$1.rt" ]; then echo "$1.rt"; else echo "$1.rs"; fi; }
+
 # build_crate NAME ROOT WHERE [--tests]: interface, bodies and object of one crate into WHERE
 build_crate() {
   local name=$1 root=$2 where=$3 tests=${4:-} dep
@@ -177,9 +208,10 @@ build_crate() {
   ln -sfn "$name.rto" "$where/$name.rts"
 }
 
-# link_program NAME ROOT DIRECT_DEPENDENCIES TESTS_CRATE_DIR: a program (or harness) crate NAME, linked to every crate below
+# link_program NAME ROOT DIRECT_DEPENDENCIES [TESTS_CRATE_DIR [FOLDER]]: a program (or harness) crate NAME, linked to
+# every crate below, into FOLDER of the outputs (programs, unless it is given)
 link_program() {
-  local name=$1 root=$2 direct=$3 tested=${4:-} dep lib
+  local name=$1 root=$2 direct=$3 tested=${4:-} into=$out/${5:-programs} dep lib
   local common=(--library-crates "$libraries" --crate-name "$name") opts=() exports=() objects=() seen=
   for lib in core alloc std; do opts+=(--interface "$std/$lib.rti" --codegen-interface "$std/$lib.rtc"); done
   for lib in ${libraries//,/ }; do exports+=("$std/$lib.rtg"); objects+=("$std/$lib.rts"); done
@@ -193,19 +225,58 @@ link_program() {
       exports+=("$where/$lib.rtg"); objects+=("$where/$lib.rts")
     done
   done
-  "$rattle" interface "${common[@]}" --output "$out/programs/$name.rti" --codegen-output "$out/programs/$name.rtc" "${opts[@]}" "$root" &&
-  "$rattle" bodies "${common[@]}" --output "$out/programs/$name.rtb" --export-output "$out/programs/$name.rtg" "${opts[@]}" "$root" &&
-  "$rattle" object "${common[@]}" --output "$out/programs/$name.rto" "$out/programs/$name.rtb" "${exports[@]}" &&
-  "$rattle" link --unproved "${common[@]}" --output "$out/programs/$name" "${objects[@]}" "$out/programs/$name.rto"
+  "$rattle" interface "${common[@]}" --output "$into/$name.rti" --codegen-output "$into/$name.rtc" "${opts[@]}" "$root" &&
+  "$rattle" bodies "${common[@]}" --output "$into/$name.rtb" --export-output "$into/$name.rtg" "${opts[@]}" "$root" &&
+  "$rattle" object "${common[@]}" --output "$into/$name.rto" "$into/$name.rtb" "${exports[@]}" || return
+  objects+=("$into/$name.rto")
+  # Programs using gpu need a host image for dlopen, dlsym and indirect driver calls.
+  local image=()
+  if [[ "$seen " == *" gpu "* ]]; then
+    "$rattle" imports "${common[@]}" --output "$into/$name.o" "${objects[@]}" || return
+    "${CC:-cc}" "$into/$name.o" -pthread -ldl -o "$into/$name.image" || return
+    image=(--image "$into/$name.image")
+  fi
+  "$rattle" link --unproved "${common[@]}" "${image[@]}" --output "$into/$name" "${objects[@]}"
 }
 
 first_error() { grep -m1 '^error' "$1" | cut -c1-200; }
-selected() { [ -z "${want// /}" ] || [[ $want == *" $1 "* ]]; }
+# The crates whose tests and programs are asked for: none in a build of the libraries alone.
+selected() { [ -z "${STACK_BUILD_ONLY:-}" ] && { [ -z "${want// /}" ] || [[ $want == *" $1 "* ]]; }; }
+
+# The crates whose programs are built: those, and in a build of the libraries the ones named on the command line.
+with_program() { selected "$1" || { [ -n "${STACK_BUILD_ONLY:-}" ] && [[ $want == *" $1 "* ]]; }; }
 
 # ---- the libraries, in order ------------------------------------------------------------------------------
+source ./reach.sh
+asked_programs rattle.sh
+for i in "${!asked_names[@]}"; do
+  if [ -n "${asked_options[i]}" ]; then
+    printf 'rattle.sh: STACK_PROGRAMS: %s has options (%s), and Rattle takes none for a program yet\n' "${asked_names[i]}" "${asked_options[i]//$'\t'/ }" >&2
+    exit 2
+  fi
+done
+needed=$(needed_crates)
+# take_clean NAME: the library as the clean build left it: what that build said of it, and its files when it was built
+take_clean() {
+  cp "$reuse/log/$1.lib"* "$out/log/" || return
+  [ "$(cat "$out/log/$1.lib")" != ok ] || ln -sf "$reuse/lib/$1".* "$out/lib/"
+}
+# The one crate that is named and holds the change of a run on a clean build: only its tests are asked for.
+only_tests=
+if [ -n "$reuse" ] && [ "$want" = " ${STACK_DIRTY:-} " ] && [ ${#asked_names[@]} -eq 0 ]; then only_tests=$STACK_DIRTY; fi
 echo "== libraries"
 for spec in "${CRATES[@]}"; do
   IFS=: read -r folder name deps <<< "$spec"
+  if ! must_rebuild rattle.sh "$folder" "$name" "$deps"; then
+    if ! take_clean "$name" 2> /dev/null; then
+      printf 'rattle.sh: STACK_REUSE=%q holds no clean build of %s\n' "$STACK_REUSE" "$name" >&2
+      exit 2
+    fi
+    continue
+  fi
+  # With a clean build to take from, the rebuilt libraries that no named crate uses are left out. Without one, every
+  # library is built and judged, whatever is named.
+  if [ -n "$reuse" ] && [ -n "${want// /}" ] && [[ $needed != *" $name "* ]]; then continue; fi
   blocked=
   for dep in ${deps//,/ }; do
     [ "$(cat "$out/log/$dep.lib" 2>/dev/null)" = ok ] || blocked=$dep
@@ -213,7 +284,11 @@ for spec in "${CRATES[@]}"; do
   if [ -n "$blocked" ]; then
     echo "blocked:$blocked" > "$out/log/$name.lib"; echo "  $folder: not built, since $blocked did not build"; continue
   fi
-  if build_crate "$name" "$here/$folder/src/lib.rs" "$out/lib" > "$out/log/$name.lib.log" 2>&1; then
+  # The same folder may hold links to a clean build, from a run with another change: writing through one would
+  # change the clean build.
+  rm -f "$out/lib/$name".rt?
+  if [ "$folder" = "$only_tests" ]; then echo ok > "$out/log/$name.lib"; echo "  $folder: built with its tests"; continue; fi
+  if build_crate "$name" "$(root_of "$here/$folder/src/lib")" "$out/lib" > "$out/log/$name.lib.log" 2>&1; then
     echo ok > "$out/log/$name.lib"; echo "  $folder: ok"
   else
     echo failed > "$out/log/$name.lib"; echo "  $folder: FAILED: $(first_error "$out/log/$name.lib.log")"
@@ -221,15 +296,35 @@ for spec in "${CRATES[@]}"; do
 done
 
 # ---- one crate's tests: build with --tests, list, build the harness, run each test -----------------------
+# run_test NAME ID TEST EXPECTED TEXT: one test, in a process of its own; what came of it goes to its own file
+run_test() {
+  local name=$1 id=$2 test=$3 expected=$4 text=$5 log=$out/log/$1 status=0 reason=
+  # (--foreground: in the process group of this run, so that who stops the run stops the test, and counts its memory)
+  { timeout --foreground "${STACK_TEST_TIMEOUT:-60}" "$out/programs/${name}_tests" "$id" < /dev/null > "$log.$id.out" 2>&1; } 2> /dev/null || status=$?
+  case $status in
+    50) ;;
+    132) reason=panicked ;;
+    133) reason="ran out of room" ;;
+    124) reason="timed out" ;;
+    51) reason="returned an error" ;;
+    *) reason="status $status" ;;
+  esac
+  # #[should_panic]: a panic passes, and with a text, the text has to be in the message (the text is in hexadecimal)
+  if [ "$expected" = panics ]; then
+    if [ $status = 132 ] && grep -qF -- "$(printf "$(sed 's/../\\x&/g' <<< "$text")")" "$log.$id.out"; then reason=; else reason=${reason:-"did not panic"}; fi
+  fi
+  if [ -z "$reason" ]; then echo "ok $test"; else echo "FAILED $test: $reason"; fi > "$log.$id.result"
+}
+
 run_crate() {
-  local folder=$1 name=$2 deps=$3 id test expected text status reason passed=0 failed=0
+  local folder=$1 name=$2 deps=$3 id test expected text
   local log=$out/log/$name
   [ "$(cat "$out/log/$name.lib")" = ok ] || { echo "no library" > "$log.tests"; return; }
-  if ! build_crate "$name" "$here/$folder/src/lib.rs" "$out/tests" --tests > "$log.tests.log" 2>&1; then
+  if ! build_crate "$name" "$(root_of "$here/$folder/src/lib")" "$out/tests" --tests > "$log.tests.log" 2>&1; then
     echo "failed to build" > "$log.tests"; first_error "$log.tests.log" >> "$log.tests"; return
   fi
   local opts=(); mapfile -t opts < <(interfaces "$name" "$out/lib")
-  if ! "$rattle" test-list --library-crates "$libraries" --crate-name "$name" --tests --output "$log.list" "${opts[@]}" "$here/$folder/src/lib.rs" > "$log.list.log" 2>&1; then
+  if ! "$rattle" test-list --library-crates "$libraries" --crate-name "$name" --tests --output "$log.list" "${opts[@]}" "$(root_of "$here/$folder/src/lib")" > "$log.list.log" 2>&1; then
     # A crate whose tests are all for other systems (foreign) has none to run.
     if grep -qxF "error: \`$name\` has no tests" "$log.list.log"; then : > "$log.results"; echo ran > "$log.tests"; return; fi
     echo "failed to list" > "$log.tests"; first_error "$log.list.log" >> "$log.tests"; return
@@ -240,23 +335,15 @@ run_crate() {
   : > "$log.results"
   while read -r id test expected text; do
     if [ "$expected" = ignored ]; then echo "ignored $test" >> "$log.results"; continue; fi
-    status=0
-    { timeout "${STACK_TEST_TIMEOUT:-60}" "$out/programs/${name}_tests" "$id" < /dev/null > "$log.$id.out" 2>&1; } 2> /dev/null || status=$?
-    reason=
-    case $status in
-      50) ;;
-      132) reason=panicked ;;
-      133) reason="ran out of room" ;;
-      124) reason="timed out" ;;
-      51) reason="returned an error" ;;
-      *) reason="status $status" ;;
-    esac
-    # #[should_panic]: a panic passes, and with a text, the text has to be in the message (the text is in hexadecimal)
-    if [ "$expected" = panics ]; then
-      if [ $status = 132 ] && grep -qF -- "$(printf "$(sed 's/../\\x&/g' <<< "$text")")" "$log.$id.out"; then reason=; else reason=${reason:-"did not panic"}; fi
-    fi
-    if [ -z "$reason" ]; then echo "ok $test" >> "$log.results"; else echo "FAILED $test: $reason" >> "$log.results"; fi
+    run_test "$name" "$id" "$test" "$expected" "$text" &
+    # Many tests wait for a clock or a socket, so they run side by side.
+    while [ "$(jobs -rp | wc -l)" -ge "$tests_limit" ]; do wait -n; done
   done < "$log.list"
+  wait
+  # In the order of the list. A test that left no word is one that failed.
+  while read -r id test expected text; do
+    [ "$expected" = ignored ] || cat "$log.$id.result" 2> /dev/null || echo "FAILED $test: no word from it"
+  done < "$log.list" >> "$log.results"
   echo ran > "$log.tests"
 }
 
@@ -274,20 +361,40 @@ wait
 echo "== programs"
 for spec in "${CRATES[@]}"; do
   IFS=: read -r folder name deps <<< "$spec"
-  selected "$folder" || continue
-  [ -f "$folder/src/main.rs" ] || continue
+  with_program "$folder" || continue
+  [ "$folder" != "$only_tests" ] || continue
+  [ -f "$folder/src/main.rs" ] || [ -f "$folder/src/main.rt" ] || continue
   [ "$(cat "$out/log/$name.lib")" = ok ] || continue
   direct="$name ${deps//,/ }"
-  if link_program "${name}_main" "$here/$folder/src/main.rs" "$direct" > "$out/log/$name.main.log" 2>&1; then
+  if link_program "${name}_main" "$(root_of "$here/$folder/src/main")" "$direct" > "$out/log/$name.main.log" 2>&1; then
     echo ok > "$out/log/$name.main"; echo "  $folder: built"
   else
     echo failed > "$out/log/$name.main"; echo "  $folder: FAILED: $(first_error "$out/log/$name.main.log")"
   fi
 done
 
-# notes: start it and ask for /health
+# The programs that STACK_PROGRAMS asks for, each on the named crates, or on every library that was built.
+direct=
+for spec in "${CRATES[@]}"; do
+  IFS=: read -r folder name deps <<< "$spec"
+  if [ -n "${want// /}" ]; then
+    [[ $want == *" $folder "* ]] && direct+=" $name"
+  elif [ "$(cat "$out/log/$name.lib" 2> /dev/null)" = ok ]; then
+    direct+=" $name"
+  fi
+done
+for i in "${!asked_names[@]}"; do
+  name=${asked_names[i]}
+  mkdir -p "$out/asked"
+  if link_program "$name" "${asked_sources[i]}" "$direct" "" asked > "$out/log/$name.asked.log" 2>&1; then
+    echo ok > "$out/log/$name.asked"; echo "  $name: built"
+  else
+    echo failed > "$out/log/$name.asked"; echo "  $name: FAILED: $(first_error "$out/log/$name.asked.log")"
+  fi
+done
 if [ "$(cat "$out/log/notes.main" 2>/dev/null)" = ok ]; then
-  port=$((20000 + RANDOM % 20000))
+  # Below 32768, where the kernel's own choices begin: one that a test's connection just had can't be listened on.
+  port=$((20000 + RANDOM % 12000))
   NOTES_DB="$out/run/notes.db" "$out/programs/notes_main" "127.0.0.1:$port" > "$out/log/notes.run" 2>&1 &
   server=$!
   answer=
@@ -301,7 +408,7 @@ if [ "$(cat "$out/log/notes.main" 2>/dev/null)" = ok ]; then
   done
   kill "$server" 2> /dev/null; wait "$server" 2> /dev/null
   if [[ $answer == "HTTP/1.1 200 OK"* && $answer == *$'\r\n\r\nok' ]]; then echo "  notes: answers GET /health"; echo ok > "$out/log/notes.smoke"
-  else echo "  notes: FAILED to answer GET /health: ${answer:0:80}"; echo failed > "$out/log/notes.smoke"; fi
+  else echo "  notes: FAILED to answer GET /health: ${answer:0:80}"; echo failed > "$out/log/notes.smoke"; tail -n 5 "$out/log/notes.run"; fi
 fi
 
 # ---- the verdict ------------------------------------------------------------------------------------------
@@ -335,7 +442,7 @@ for spec in "${CRATES[@]}"; do
     p=$(grep -c '^ok ' "$out/log/$name.results"); f=$(grep -c '^FAILED ' "$out/log/$name.results"); counts="$p/$f"
     while read -r line; do
       test=${line#FAILED }; test=${test%%: *}
-      listed "$test" "${KNOWN_TEST_FAILS[@]}" > /dev/null || problem "$test fails and is not listed (see $out/log/$name.results)"
+      listed "$test" "${KNOWN_TEST_FAILS[@]}" > /dev/null || problem "$test fails and is not listed: ${line#*: } (see $out/log/$name.results)"
     done < <(grep '^FAILED ' "$out/log/$name.results")
     for entry in "${KNOWN_TEST_FAILS[@]}"; do
       test=${entry%%|*}
@@ -348,13 +455,16 @@ for spec in "${CRATES[@]}"; do
 done
 for spec in "${CRATES[@]}"; do
   IFS=: read -r folder name deps <<< "$spec"
-  selected "$folder" || continue
+  with_program "$folder" || continue
   [ -f "$out/log/$name.main" ] || continue
   if reason=$(listed "$name" "${KNOWN_PROGRAM[@]}"); then
     [ "$(cat "$out/log/$name.main")" = ok ] && problem "$name: its program builds now: delete it from KNOWN_PROGRAM ($reason)"
   else
     [ "$(cat "$out/log/$name.main")" = ok ] || problem "$name: the program does not build"
   fi
+done
+for name in ${asked_names[@]+"${asked_names[@]}"}; do
+  [ "$(cat "$out/log/$name.asked")" = ok ] || problem "$name: the program that STACK_PROGRAMS asks for does not build: $(first_error "$out/log/$name.asked.log")"
 done
 [ -f "$out/log/notes.smoke" ] && [ "$(cat "$out/log/notes.smoke")" != ok ] && problem "notes does not answer GET /health"
 if [ $problems -ne 0 ]; then echo "rattle.sh: $problems problem(s); outputs are in $out"; exit 1; fi

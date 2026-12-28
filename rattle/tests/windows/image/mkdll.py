@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""mkdll.py OUT.dll [--check RUSTC]: makes `image_test.dll` for x86-64 Windows on any system, with the standard library only.
+"""mkdll.py OUT.dll: makes `image_test.dll` for x86-64 Windows on any system, with the standard library only.
 
 The DLL has a `.text` section with the code of CODE below and an `.edata` section with the export directory. Each function is
 exported under its own name, sorted by bytes as the loader needs. One more name is added: `image_forward`, a forwarder to
 `KERNEL32.GetCurrentProcessId`. There is no entry point (a DLL may have none) and no relocations: the code holds no address, and
 the file is linked for a base address of its own (flag `RELOCS_STRIPPED`), so the loader needs none.
 
-CODE is what `rustc -O` makes of `dll/image_test.rs` for an ELF object (the pinned toolchain has no Windows library, and these leaf
-functions need none), written out so that the test needs no compiler. `--check RUSTC` compiles that file and requires the same
-bytes, so that the table and the source cannot drift apart.
+CODE is the machine code of the functions that `dll/image_test.rt` describes, written out so that the test needs no compiler.
 
 The file's name inside the export directory is the file's own name. `mkdll.py --help` prints this text."""
-import os, struct, subprocess, sys, tempfile
+import os, struct, sys
 
 BASE = 0x1_8000_0000
 ALIGN, FILE_ALIGN = 0x1000, 0x200
@@ -36,40 +34,6 @@ CODE = {
     # the caller's place for the result is in rcx; the function returns it in rax: start + 1 (if length > 0) and length - 1 (or 0)
     "image_tail": "4983f8014883daff4531c94983e8014d0f43c84889c84889114c894908c3",
 }
-
-
-def elf_functions(path):
-    """{name: code bytes} of each global function of an ELF64 object, and a check that there are no relocations."""
-    d = open(path, 'rb').read()
-    assert d[:4] == b'\x7fELF' and d[4] == 2 and d[5] == 1, 'not a 64-bit little-endian ELF object'
-    shoff, = struct.unpack_from('<Q', d, 0x28)
-    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x3A)
-    secs = []
-    for i in range(shnum):
-        name, kind, flags, addr, off, size, link, info, align, entsize = struct.unpack_from('<IIQQQQIIQQ', d, shoff + shentsize * i)
-        secs.append(dict(name=name, kind=kind, off=off, size=size, link=link, info=info, entsize=entsize))
-    names = secs[shstrndx]
-
-    def string(table, at):
-        start = table['off'] + at
-        return d[start:d.index(b'\0', start)].decode()
-
-    for s in secs:
-        s['text'] = string(names, s['name'])
-    for s in secs:
-        if s['kind'] in (4, 9):  # SHT_RELA, SHT_REL
-            if s['size'] and secs[s['info']]['text'].startswith('.text'):
-                raise SystemExit(f"{path}: {s['text']} has relocations, so its code is not the same on every system")
-    symtab = next(s for s in secs if s['kind'] == 2)
-    strtab = secs[symtab['link']]
-    found = {}
-    for i in range(symtab['size'] // 24):
-        name, info, other, shndx, value, size = struct.unpack_from('<IBBHQQ', d, symtab['off'] + 24 * i)
-        if info >> 4 == 1 and info & 15 == 2 and shndx and shndx < len(secs):  # GLOBAL FUNC
-            sec = secs[shndx]
-            start = sec['off'] + value
-            found[string(strtab, name)] = d[start:start + size]
-    return found
 
 
 def pe(functions, forwards, dll_name):
@@ -131,19 +95,7 @@ def main():
         print(__doc__); sys.exit(0 if len(sys.argv) >= 2 else 2)
     out = sys.argv[1]
     if len(sys.argv) > 2:
-        if sys.argv[2] != '--check' or len(sys.argv) != 4:
-            raise SystemExit('usage: mkdll.py OUT.dll [--check RUSTC]')
-        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dll', 'image_test.rs')
-        with tempfile.TemporaryDirectory() as tmp:
-            obj = os.path.join(tmp, 'image.o')
-            subprocess.run([sys.argv[3], '--edition=2024', '--crate-type=lib', '--crate-name=image_test', '--emit=obj', '-C', 'opt-level=2',
-                            '-C', 'panic=abort', '-C', 'codegen-units=1', '-C', 'relocation-model=static', '-C', 'debuginfo=0',
-                            '-C', 'force-unwind-tables=no', '-o', obj, source], check=True)
-            made = elf_functions(obj)
-        if {n: b.hex() for n, b in made.items()} != CODE:
-            raise SystemExit('the code of dll/image_test.rs is not the table CODE of mkdll.py: ' + ', '.join(
-                n for n in sorted(set(made) | set(CODE)) if made.get(n, b'').hex() != CODE.get(n)))
-        print('the table CODE is what rustc makes of dll/image_test.rs')
+        raise SystemExit('usage: mkdll.py OUT.dll')
     functions = {name: bytes.fromhex(code) for name, code in CODE.items()}
     open(out, 'wb').write(pe(functions, FORWARDS, os.path.basename(out)))
     print(f"{out}: {len(functions)} functions and {len(FORWARDS)} forwarder")

@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+
+use super::nodes;
+use crate::range_slider::{RangeSlider, Thumb};
+use crate::Key;
+use ui::a11y::Role;
+
+#[test]
+fn each_thumb_moves_by_keys_and_stays_inside_its_limits() {
+    let mut slider = RangeSlider::new(0, 100, 5, 20, 80);
+    assert!(slider.key(Thumb::Low, Key::Right));
+    assert_eq!(slider.low(), 25);
+    assert!(slider.key(Thumb::High, Key::Left));
+    assert_eq!(slider.high(), 75);
+    slider.key(Thumb::Low, Key::PageUp);
+    assert_eq!(slider.low(), 75, "a big step is ten steps");
+    slider.key(Thumb::Low, Key::PageUp);
+    assert_eq!(slider.low(), 75, "the low thumb cannot pass the high thumb");
+    assert!(!slider.key(Thumb::Low, Key::Right), "no change at the other thumb");
+    slider.key(Thumb::High, Key::End);
+    assert_eq!(slider.high(), 100);
+    slider.key(Thumb::Low, Key::Home);
+    assert_eq!(slider.low(), 0);
+    assert!(!slider.key(Thumb::Low, Key::PageDown));
+    assert!(!slider.key(Thumb::High, Key::Char('x')));
+    let mut off = RangeSlider::new(0, 10, 1, 2, 8).disabled(true);
+    assert!(!off.key(Thumb::Low, Key::Right));
+    assert!(!off.key(Thumb::High, Key::Left));
+    assert_eq!((off.low(), off.high()), (2, 8));
+}
+
+#[test]
+fn thumbs_can_meet_but_not_cross() {
+    let mut slider = RangeSlider::new(0, 10, 1, 5, 5);
+    assert_eq!((slider.low(), slider.high()), (5, 5), "meeting is allowed");
+    assert!(!slider.key(Thumb::Low, Key::Right));
+    assert!(!slider.key(Thumb::High, Key::Left));
+    assert_eq!((slider.low(), slider.high()), (5, 5));
+
+    let mut crossing = RangeSlider::new(0, 10, 1, 8, 3);
+    assert!(crossing.low() <= crossing.high(), "crossed values are brought to meet");
+    assert!(!crossing.key(Thumb::Low, Key::Up));
+    assert!(!crossing.key(Thumb::High, Key::Down));
+
+    let mut moved = RangeSlider::new(0, 100, 1, 40, 60);
+    assert_eq!(moved.set_low(90), 60, "setting low past high clamps to high");
+    assert_eq!(moved.set_high(10), 60, "setting high below low clamps to low");
+    assert_eq!((moved.low(), moved.high()), (60, 60));
+}
+
+#[test]
+fn values_snap_to_steps_and_limits_follow_the_other_thumb() {
+    let mut slider = RangeSlider::new(0, 100, 10, 23, 77);
+    assert_eq!((slider.low(), slider.high()), (20, 80), "values snap to the nearest stop");
+    assert_eq!(slider.set_low(74), 70);
+    assert_eq!(slider.set_low(76), 80, "halves round up, but not past the high thumb");
+    assert_eq!(slider.set_high(73), 80);
+    slider.set_high(100);
+    slider.set_low(0);
+    assert_eq!(slider.set_low(101), 100);
+    assert_eq!(slider.set_high(-1), 100);
+
+    let mut ends = RangeSlider::new(10, 25, 4, 10, 25);
+    assert_eq!(ends.set_low(24), 25, "off the grid near the top: the maximum stop");
+    assert_eq!(ends.high(), 25);
+}
+
+#[test]
+fn the_tree_has_two_named_sliders_whose_limits_follow_the_other_thumb() {
+    let slider = RangeSlider::new(0, 100, 1, 20, 80);
+    let view = slider.view("Price", "Minimum price", Some("$20"), "Maximum price", Some("$80")).unwrap();
+    let found = super::with_role(&view, Role::Slider);
+    assert_eq!(found.len(), 2, "one slider per thumb");
+    assert_eq!(found[0].name, "Minimum price");
+    assert_eq!(found[1].name, "Maximum price");
+
+    let read = |node: &ui::a11y::A11yNode, name: &str| {
+        super::attr(&view, &node.path, name)
+    };
+    assert_eq!(read(&found[0], "aria-valuemin").as_deref(), Some("0"));
+    assert_eq!(read(&found[0], "aria-valuemax").as_deref(), Some("80"), "low max follows the high thumb");
+    assert_eq!(read(&found[0], "aria-valuenow").as_deref(), Some("20"));
+    assert_eq!(read(&found[0], "aria-valuetext").as_deref(), Some("$20"));
+    assert_eq!(read(&found[0], "aria-orientation").as_deref(), Some("horizontal"));
+    assert_eq!(read(&found[1], "aria-valuemin").as_deref(), Some("20"), "high min follows the low thumb");
+    assert_eq!(read(&found[1], "aria-valuemax").as_deref(), Some("100"));
+    assert_eq!(read(&found[1], "aria-valuenow").as_deref(), Some("80"));
+    assert_eq!(read(&found[1], "aria-valuetext").as_deref(), Some("$80"));
+
+    let group = nodes(&view).into_iter().find(|n| n.role == Role::Group).expect("group");
+    assert_eq!(group.name, "Price");
+
+    assert_eq!(ui::a11y::focus_order(&view).len(), 2, "each thumb takes Tab");
+    let off = RangeSlider::new(0, 100, 1, 20, 80).disabled(true).view("Price", "Minimum price", None, "Maximum price", None).unwrap();
+    assert!(ui::a11y::focus_order(&off).is_empty(), "disabled, Tab skips both thumbs");
+    let found = super::with_role(&off, Role::Slider);
+    assert_eq!(super::attr(&off, &found[0].path, "aria-disabled").as_deref(), Some("true"));
+    assert_eq!(super::attr(&off, &found[1].path, "aria-disabled").as_deref(), Some("true"));
+    assert_eq!(super::attr(&off, &found[0].path, "aria-valuetext"), None);
+}

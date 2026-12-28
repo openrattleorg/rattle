@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Writes the fixed PNG files of src/png/tests.rs, and the pixels they hold,
+"""Writes the fixed PNG files of src/png/tests.rt, and the pixels they hold,
 into that file between its GENERATED FIXTURES lines.
 
 Each file is written here from samples picked for it, in every colour type,
@@ -12,7 +12,7 @@ samples, and checked against two other decoders before they are written:
 Pillow (for files of at most 8 bits a sample, which it reads exactly) and
 ImageMagick (for all, as 8-bit RGBA). Run it again to make them anew:
 
-    python3 stack/image/png_fixtures.py [path/to/src/png/tests.rs]
+    python3 stack/image/png_fixtures.py [path/to/src/png/tests.rt]
 """
 
 import io
@@ -26,7 +26,7 @@ import zlib
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = os.path.join(HERE, "src", "png", "tests.rs")
+TESTS = os.path.join(HERE, "src", "png", "tests.rt")
 BEGIN = "// BEGIN GENERATED FIXTURES"
 END = "// END GENERATED FIXTURES"
 

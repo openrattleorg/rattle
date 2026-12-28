@@ -1,7 +1,8 @@
-//! UUIDs against the RFC 9562 layout: the canonical text form, the nil
-//! and max UUIDs, version and variant, version 4 and version 7 from
-//! known inputs, malformed text, byte-order comparison, the
-//! monotonicity of `GeneratorV7`, and the random-source error paths.
+//! UUIDs against the RFC 9562 layout: the canonical text form and the
+//! braced and URN forms, the nil and max UUIDs, version and variant,
+//! version 4 and version 7 from known inputs, malformed text, byte-order
+//! comparison, the monotonicity of `GeneratorV7`, and the random-source
+//! error paths.
 
 use crate::{Error, GeneratorV7, Uuid, Variant};
 
@@ -79,6 +80,107 @@ fn malformed_text_is_refused() {
     ] {
         assert_eq!(Uuid::parse(text), None, "{text:?}");
     }
+}
+
+/// `parse_any` reads the canonical form as `parse` does, and also reads the
+/// braced and `urn:uuid:` forms into the same bytes. `parse` stays strict.
+#[test]
+fn parse_any_reads_canonical_braced_and_urn_forms() {
+    let want = Uuid::from_bytes([
+        0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+        0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+    ]);
+    let canonical = "abcdef01-2345-6789-abcd-ef0123456789";
+    let braced = "{abcdef01-2345-6789-abcd-ef0123456789}";
+    let urn = "urn:uuid:abcdef01-2345-6789-abcd-ef0123456789";
+    assert_eq!(Uuid::parse_any(canonical), Some(want));
+    assert_eq!(Uuid::parse_any(braced), Some(want));
+    assert_eq!(Uuid::parse_any(urn), Some(want));
+    assert_eq!(Uuid::parse(braced), None);
+    assert_eq!(Uuid::parse(urn), None);
+}
+
+/// Both wrapped forms read hexadecimal digits in either case, and the URN
+/// scheme and namespace are matched without regard to case.
+#[test]
+fn parse_any_reads_wrapped_forms_in_mixed_case() {
+    let want = Uuid::from_bytes([
+        0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+        0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+    ]);
+    for form in [
+        "{ABCDEF01-2345-6789-ABCD-EF0123456789}",
+        "{AbCdEf01-2345-6789-aBcD-eF0123456789}",
+        "urn:uuid:ABCDEF01-2345-6789-ABCD-EF0123456789",
+        "urn:uuid:AbCdEf01-2345-6789-aBcD-eF0123456789",
+        "URN:UUID:abcdef01-2345-6789-abcd-ef0123456789",
+        "UrN:uUiD:AbCdEf01-2345-6789-aBcD-eF0123456789",
+    ] {
+        assert_eq!(Uuid::parse_any(form), Some(want), "{form}");
+        assert_eq!(Uuid::parse(form), None, "{form}");
+    }
+}
+
+/// A braced form needs exactly one `{` and one `}` around the canonical
+/// text. A missing or extra brace is refused rather than trimmed.
+#[test]
+fn parse_any_refuses_a_missing_or_extra_brace() {
+    for form in [
+        "{abcdef01-2345-6789-abcd-ef0123456789",
+        "abcdef01-2345-6789-abcd-ef0123456789}",
+        "{{abcdef01-2345-6789-abcd-ef0123456789}",
+        "{abcdef01-2345-6789-abcd-ef0123456789}}",
+        "{{abcdef01-2345-6789-abcd-ef0123456789}}",
+        "urn:uuid:{abcdef01-2345-6789-abcd-ef0123456789}",
+        "urn:uuid:{abcdef01-2345-6789-abcd-ef0123456789",
+        "urn:uuid:abcdef01-2345-6789-abcd-ef0123456789}",
+        "{urn:uuid:abcdef01-2345-6789-abcd-ef0123456789}",
+    ] {
+        assert_eq!(Uuid::parse_any(form), None, "{form}");
+    }
+}
+
+/// Other malformed wrapped forms are refused: wrong lengths, missing or
+/// wrong separators, non-hexadecimal digits, whitespace and absent UUIDs.
+#[test]
+fn parse_any_refuses_other_malformed_forms() {
+    for form in [
+        "",
+        "{abcdef01-2345-6789-abcd-ef012345678}",
+        "{abcdef01-2345-6789-abcd-ef0123456789 }",
+        " {abcdef01-2345-6789-abcd-ef0123456789}",
+        "{abcdef01-2345-6789-abcd-ef012345678g}",
+        "{abcdef0102345-6789-abcd-ef0123456789}",
+        "urn:uuid:",
+        "urn:uuid",
+        "urn:uuid:abcdef01-2345-6789-abcd-ef012345678g",
+        "urn:uuid:abcdef01-2345-6789-abcd-ef0123456789\n",
+        " urn:uuid:abcdef01-2345-6789-abcd-ef0123456789",
+        "urn:uuid:abcdef0102345-6789-abcd-ef0123456789",
+        "urn:uuid:abcdef01-2345-6789-abcd-ef01234567890",
+        "urn:uuid:{abcdef01-2345-6789-abcd-ef0123456789}",
+        "xxxxxxxxxabcdef01-2345-6789-abcd-ef0123456789", // wrong URN prefix, right length
+        "Xabcdef01-2345-6789-abcd-ef0123456789}",       // missing opening brace, right length
+        "{abcdef01-2345-6789-abcd-ef0123456789X",       // missing closing brace, right length
+    ] {
+        assert_eq!(Uuid::parse_any(form), None, "{form}");
+    }
+}
+
+/// The braced and URN writers emit lower case around the canonical form,
+/// and `parse_any` reads both back.
+#[test]
+fn braced_and_urn_writers_write_lower_case_and_round_trip() {
+    let uuid = Uuid::from_bytes([
+        0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89,
+        0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89,
+    ]);
+    let braced = uuid.to_braced();
+    let urn = uuid.to_urn();
+    assert_eq!(braced, "{abcdef01-2345-6789-abcd-ef0123456789}");
+    assert_eq!(urn, "urn:uuid:abcdef01-2345-6789-abcd-ef0123456789");
+    assert_eq!(Uuid::parse_any(&braced), Some(uuid));
+    assert_eq!(Uuid::parse_any(&urn), Some(uuid));
 }
 
 /// The version is the high 4 bits of octet 6, the variant the high
@@ -396,6 +498,44 @@ fn the_version_7_vector_of_appendix_a_is_built_from_its_fields() {
     let random = [0x0C, 0xC3, 0x18, 0xC4, 0xDC, 0x0C, 0x0C, 0x07, 0x39, 0x8F];
     let uuid = Uuid::new_v7(0x017F_22E2_79B0, random);
     assert_eq!(uuid.to_string(), "017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+}
+
+/// Version 5 (RFC 9562, appendix A): the SHA-1 name-based UUID for the
+/// DNS namespace and the name "www.example.com".
+#[test]
+fn the_version_5_vector_of_appendix_a() {
+    let uuid = Uuid::new_v5(Uuid::NAMESPACE_DNS, b"www.example.com");
+    assert_eq!(uuid.to_string(), "2ed6657d-e927-568b-95e1-2665a8aea6a2");
+    assert_eq!(uuid.version(), 5);
+    assert_eq!(uuid.variant(), Variant::Rfc9562);
+}
+
+/// The four namespaces of RFC 9562 are the documented constants.
+#[test]
+fn the_rfc_9562_namespaces_are_constants() {
+    assert_eq!(Uuid::NAMESPACE_DNS.to_string(), "6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+    assert_eq!(Uuid::NAMESPACE_URL.to_string(), "6ba7b811-9dad-11d1-80b4-00c04fd430c8");
+    assert_eq!(Uuid::NAMESPACE_OID.to_string(), "6ba7b812-9dad-11d1-80b4-00c04fd430c8");
+    assert_eq!(Uuid::NAMESPACE_X500.to_string(), "6ba7b814-9dad-11d1-80b4-00c04fd430c8");
+}
+
+/// Version 5 is deterministic: the same inputs give the same UUID.
+#[test]
+fn version_5_is_deterministic() {
+    let a = Uuid::new_v5(Uuid::NAMESPACE_DNS, b"www.example.com");
+    let b = Uuid::new_v5(Uuid::NAMESPACE_DNS, b"www.example.com");
+    assert_eq!(a, b);
+    // A different name gives a different UUID.
+    let c = Uuid::new_v5(Uuid::NAMESPACE_DNS, b"www.example.org");
+    assert_ne!(a, c);
+}
+
+/// Version 5 accepts a namespace by reference and a name as text.
+#[test]
+fn version_5_accepts_references_and_strings() {
+    let ns = Uuid::NAMESPACE_DNS;
+    let uuid = Uuid::new_v5(&ns, "www.example.com");
+    assert_eq!(uuid.to_string(), "2ed6657d-e927-568b-95e1-2665a8aea6a2");
 }
 
 /// The generator keeps the low 48 bits of a time, as `new_v7` does: one

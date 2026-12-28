@@ -1,7 +1,9 @@
-# Daily: does an open checklist row, a PLAN.yaml goal or a TODO.yaml chore
-# point at an issue that is closed? A pull request cannot be asked this: an
-# issue is also closed by hand, long after its pull request merged. When
-# something does, one issue says which; it closes itself when nothing does.
+# Daily: do the documents still say what GitHub says? An open checklist row, a
+# goal, a chore or a waiting ruling on an issue that is closed; a sentence that
+# says "not yet" because of one; an entry of RELEASE_NOTES.yaml for a tag that
+# is not there; a chore whose own probe says it is done. A pull request cannot
+# be asked this: an issue is also closed by hand, long after its pull request
+# merged. When something drifted, one issue says what; it closes itself after.
 # It reads main only and runs no code from a pull request.
 name: plan-drift
 
@@ -12,14 +14,37 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: plan-drift
 
 jobs:
-  drift:
+  # The commands of TODO.yaml are text that a maintainer may write: they run in a job that can write nothing, and the
+  # job below takes from it only which of its own items pass.
+  probes:
     if: github.repository == 'openrattleorg/rattle'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      said: ${{ steps.probes.outputs.said }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Run the done_when command of each chore (TODO.yaml)
+        id: probes
+        run: |
+          set -euo pipefail
+          said=$(python3 -B .github/scripts/plan.py --probes)
+          echo "said=$said" >> "$GITHUB_OUTPUT"
+
+  drift:
+    needs: probes
+    if: ${{ !cancelled() && github.repository == 'openrattleorg/rattle' }}
+    permissions:
+      contents: read
+      issues: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -31,30 +56,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PROBED: ${{ needs.probes.outputs.said }}
         run: |
           set -euo pipefail
-          title='The plan points at closed issues'
+          title='Documents that drifted from GitHub'
           gh issue list --state all --limit 5000 --json number,state > "$RUNNER_TEMP/issues.json"
+          gh api --paginate "repos/$GH_REPO/tags?per_page=100" --jq '.[].name' > "$RUNNER_TEMP/tags.txt"
           status=0
-          python3 -B .github/scripts/plan.py --check --issues "$RUNNER_TEMP/issues.json" 2> "$RUNNER_TEMP/drift.txt" || status=$?
+          python3 -B .github/scripts/plan.py --check --probed "$PROBED" --tags "$RUNNER_TEMP/tags.txt" --issues "$RUNNER_TEMP/issues.json" 2> "$RUNNER_TEMP/drift.txt" || status=$?
           open=$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" \
-            --jq ".[] | select(.pull_request | not) | select(.user.login == \"github-actions[bot]\" and .title == \"$title\") | .number" | head -n 1)
+            --jq ".[] | select(.pull_request | not) | select(.user.login == \"github-actions[bot]\" and (.title == \"$title\" or .title == \"The plan points at closed issues\")) | .number" | head -n 1)
           if [ "$status" -ne 0 ]; then
             {
-              echo "An issue was closed, and something still open points at it. For each line: set the checklist row to its true state (with its test), or point it at the open issue that holds the rest of the work."
+              echo "Something in the documents is no longer true. For each line: set the row to its true state (with its test), point it at the open issue that holds the rest of the work, or write the sentence as things are now."
               echo
               echo '```'
               cat "$RUNNER_TEMP/drift.txt"
               echo '```'
               echo
-              echo "Check it yourself: \`gh issue list --state all --limit 5000 --json number,state > issues.json && python3 -B .github/scripts/plan.py --check --issues issues.json\`. This issue closes itself when the check passes."
+              echo "Check it yourself, on a checkout of main: \`gh issue list --state all --limit 5000 --json number,state > issues.json && gh api --paginate 'repos/$GH_REPO/tags?per_page=100' --jq '.[].name' > tags.txt && python3 -B .github/scripts/plan.py --check --probed \"\$(python3 -B .github/scripts/plan.py --probes)\" --tags tags.txt --issues issues.json\`. This issue closes itself when the check passes."
             } > "$RUNNER_TEMP/body.md"
             if [ -z "$open" ]; then
               gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md"
             else
-              gh issue edit "$open" --body-file "$RUNNER_TEMP/body.md"
+              gh issue edit "$open" --title "$title" --body-file "$RUNNER_TEMP/body.md"
             fi
             exit 1
           elif [ -n "$open" ]; then
-            gh issue close "$open" --comment "Nothing open points at a closed issue any more."
+            gh issue close "$open" --comment "The documents say what GitHub says again."
           fi

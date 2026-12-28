@@ -16,7 +16,7 @@ let answer = api.call("DynamoDB_20120810.GetItem", &asked)?;
 
 ## The properties it keeps
 
-Tested in `src/tests.rs`:
+Tested in `src/tests.rt`:
 
 - a key or a session token is never in `Debug` output or in an error. An
   error has the service's word for it (such as `ThrottlingException`), never

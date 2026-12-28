@@ -32,8 +32,10 @@ import sys
 import unicodedata
 from pathlib import Path
 
+import landing_proofs
 import review_hold
 import trusted_base
+from red_runs import ADVISORY, PASSING, had_a_machine
 
 ROOT = Path(__file__).resolve().parents[2]
 OWNER_ALONE = "@" + review_hold.OWNER
@@ -55,12 +57,13 @@ REASONS = {
     "invisible": "it adds invisible or direction-changing characters",
     "non-ascii": "it adds a letter that looks like a Latin one (Cyrillic, Greek, fullwidth) to code",
     "opaque": "it adds a very long line of code or a long encoded blob",
-    "path": "a file name is unusual (non-ASCII, a leading dash, a .git part, or a case clash)",
+    "path": "a file name is unusual (non-ASCII, a leading dash or dot, or a case clash)",
+    "guidance": "it is a file of instructions for agents below the root",
     "link": "it links to a web host the tree does not already link to",
     "list": "it removes or rewrites an entry of a shared list (MISTAKES.yaml, NAMING.yaml), which may be what guards a rule",
     "unproved": "it changes proved Rattle code, and the bot can't see a proof run of this commit: a maintainer lands it after that run",
     "axiom": "it adds an axiom, an unproved escape or a `sorry`",
-    "unsafe": "it adds or removes a line of Rust with `unsafe` in it, a symbol's name, or a file taken in as code",
+    "unsafe": "it adds or removes a line of Rust or Rattle with `unsafe` in it, a symbol's name, or a file taken in as code",
     "ci": "its checks have not all finished and passed yet",
     "untested": "it changes antt code, and ci-ok does not run its tests: the full landing gate must pass first",
     "too-new": "its latest commit is newer than the waiting period",
@@ -69,6 +72,8 @@ REASONS = {
     "unreadable": "the bot could not read the change",
     "moved": "the PR's head moved while the bot was reading it",
     "merged-tree": "merged with today's main it breaks a check of the whole tree, such as a link to a file that has moved",
+    "queue": "its checks failed in the merge queue, on main with this change and the ones ahead of it; "
+             "a new commit is queued again",
 }
 
 # Reasons that clear up on their own: the bot does not comment about them.
@@ -77,17 +82,10 @@ TRANSIENT = {"off", "main-red", "ci", "too-new", "rate", "state", "moved"}
 # What an approval answers: each of these asks a person to look, and one has.
 # The rest are facts that no approval changes, so a reason added above holds
 # everyone until it is listed here on purpose.
-BY_APPROVAL = {"owned", "mode", "build-file", "size", "binary", "opaque", "path", "link", "list", "axiom", "unsafe",
+BY_APPROVAL = {"owned", "mode", "build-file", "size", "binary", "opaque", "path", "guidance", "link", "list", "axiom", "unsafe",
                "identity", "rate"}
 
 REQUIRED_CHECKS = ("ci-ok", "trusted-base")
-PASSING = {"success", "skipped", "neutral"}
-# Checks that report but do not gate, exactly as ci-ok treats them: the
-# Windows lanes are known red until #16, and the landing gate joins ci-ok
-# once it has passed three times in a row (#5). Move a name out of here when
-# it joins ci-ok.
-ADVISORY = {"release build (Windows x86-64)", "release build (Windows arm64)",
-            "devloop --landing (Linux x86-64)"}
 
 BUILD_NAMES = {
     "Cargo.toml", "Cargo.lock", "build.rs", "BUILD", "BUILD.bazel", ".bazelrc", ".bazelversion",
@@ -98,6 +96,8 @@ BUILD_NAMES = {
 BUILD_GLOBS = ("rust-toolchain*", "*.bzl", "MODULE.bazel*", "WORKSPACE*", "REPO.bazel",
                "lakefile.*", "*.mk", "requirements*.txt", "Dockerfile.*", "Containerfile.*")
 BUILD_DIRS = {".cargo"}
+# Files that agents read as instructions, in lower case. The root's have an owner; a person looks at one below it.
+GUIDANCE = {"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md", "skill.md"}
 
 # The bot's own checklist PR.
 RECONCILE_BRANCH = "bot/redtest-checklist"
@@ -116,10 +116,10 @@ OPAQUE = re.compile(r"[A-Za-z0-9+/=_-]{120,}")
 PATH_PART = re.compile(r"[A-Za-z_-]{0,40}\d{0,4}")
 AXIOM = re.compile(r"^\s*(pub\s+)?axiom\b|\"axioms\"|--unproved|\bsorry\b")
 # A crate that forbids unsafe code still takes the unsafe code that a macro of
-# another crate expands to, so a person reads every such line of Rust, also in
+# another crate expands to, so a person reads every such line of Rust and Rattle, also in
 # a comment, and also a removed one (a crate that no longer forbids it). A file
 # taken in by `include!` or `#[path]` is Rust whatever its name says.
-UNSAFE = re.compile(r"\bunsafe(_code)?\b|\b(no_mangle|export_name|link_section)\b|\binclude\s*!|\bpath\s*=")
+UNSAFE = re.compile(r"\bunsafe(_code)?\b|\b(no_mangle|export_name|link_section)\b|\binclude\s*!|\bpath\s*=(?!=)")
 MAX_LINE = 500
 
 
@@ -165,18 +165,10 @@ def owner_rules(text):
 
 
 def _matches(path, pat):
+    """One reading of CODEOWNERS: trusted_base.py's. A form that it refuses never matches, so it never clears an owner."""
     if pat == "*":
         return True
-    if pat.startswith("**/"):
-        part = pat[3:]
-        if part.endswith("/"):
-            return ("/" + path).find("/" + part) >= 0
-        return path == part or path.endswith("/" + part)
-    if pat.endswith("/"):
-        return path.startswith(pat[1:])
-    if pat.startswith("/"):
-        return path == pat[1:]
-    return False  # a form trusted_base.py refuses; never matches, so never clears an owner
+    return any(form.match(pat) for form in trusted_base.FORMS) and trusted_base.trusted(path, [pat])
 
 
 def owners(path, rules):
@@ -259,7 +251,7 @@ def verdict(jobs):
         if j.get("conclusion") in ("failure", "timed_out"):
             return "red"
         if j.get("conclusion") == "cancelled":
-            if j.get("runner_name") or j.get("steps"):
+            if had_a_machine(j):
                 return "red"
             no_machine = True
     # ci-ok failed and no job explains it: red, never a guess of green.
@@ -408,6 +400,27 @@ def tree_context(ref="HEAD", cwd=ROOT):
     return lower, hosts
 
 
+def proved_packages(ref="HEAD", cwd=ROOT):
+    """{the folder of each BUILD.bazel: whether it declares a crate that is proved}.
+
+    A build file that can't be read counts as one that does.
+    """
+    found = {}
+    for path in _git(["ls-tree", "-r", "-z", "--name-only", ref], cwd).decode("utf-8", "surrogateescape").split("\0"):
+        folder, _, name = path.rpartition("/")
+        if name != "BUILD.bazel" or path.startswith(("rattle/compiler/", "rattle/library/")) \
+                or "tests" in folder.split("/"):
+            continue
+        try:
+            rules = landing_proofs.declared(_git(["show", f"{ref}:{path}"], cwd).decode())
+        except (SyntaxError, ValueError):
+            found[folder] = True
+            continue
+        found[folder] = any(rule in landing_proofs.CRATE_RULES and landing_proofs.value(said, "proved") is not False
+                            for rule, said in rules)
+    return found
+
+
 # ---------- the rules ----------
 
 def _lines(data):
@@ -434,9 +447,20 @@ def changed_line_count(f):
     return len(added_lines(f)) + len(removed_lines(f))
 
 
-def _is_proved(path):
-    """Rattle code of the compiler and the library, or a proof about it: `cargo rattle prove` reads it."""
-    return path.startswith(("rattle/compiler/", "rattle/library/")) and path.endswith((".rt", ".antt"))
+def _is_proved(path, packages):
+    """Rattle code that has a proof, or a proof about it. packages: what proved_packages() says of main.
+
+    All of the compiler and the library is, whatever its build files say. Elsewhere the nearest
+    package tells. A crate of tests ships nothing, as in landing_proofs.ships.
+    """
+    if not path.endswith((".rt", ".antt")):
+        return False
+    if path.startswith(("rattle/compiler/", "rattle/library/")):
+        return True
+    folder = path.rpartition("/")[0]
+    while folder and folder not in packages:
+        folder = folder.rpartition("/")[0]
+    return packages.get(folder, False) and "tests" not in path.split("/")
 
 
 def _is_opaque(line):
@@ -462,7 +486,7 @@ def _bad_path(path, tree_lower):
     for part in path.split("/"):
         low = part.lower()
         if part in ("", ".", "..") or part.startswith("-") \
-                or (low.startswith(".git") and low != ".github"):
+                or (low.startswith(".") and path.split("/")[0] != ".github"):
             return True
     other = tree_lower.get(path.lower())
     if other is not None and other != path:
@@ -476,12 +500,17 @@ def _bad_path(path, tree_lower):
     return False
 
 
+# Marks that draw nothing, so they can carry hidden data: the variation selectors (text, emoji, supplement and
+# Mongolian) and the combining grapheme joiner. crate_index._BAD_TEXT refuses the same characters.
+_HIDDEN_MARKS = re.compile("[\u034f\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+
+
 def _invisible(line):
     for c in line:
         if c == "\t":
             continue
         cat = unicodedata.category(c)
-        if cat in ("Cf", "Co", "Cs", "Cc") or c in "\u2028\u2029":
+        if cat in ("Cf", "Co", "Cs", "Cc") or c in "\u2028\u2029" or _HIDDEN_MARKS.match(c):
             return True
     return False
 
@@ -531,6 +560,8 @@ def file_reasons(f, ctx):
         out.add("mode")
     if _is_build_file(path):
         out.add("build-file")
+    if "/" in path and path.rpartition("/")[2].lower() in GUIDANCE:
+        out.add("guidance")
     data = f.get("data")
     f["text"] = None
     if data is not None:
@@ -565,7 +596,7 @@ def file_reasons(f, ctx):
             out.add("axiom")
     if path in SHARED_LISTS and removed_lines(f):
         out.add("list")
-    if path.endswith(".rs") and any(UNSAFE.search(line) for line in added_lines(f) + removed_lines(f)):
+    if path.endswith((".rs", ".rt")) and any(UNSAFE.search(line) for line in added_lines(f) + removed_lines(f)):
         out.add("unsafe")
     return out
 
@@ -701,7 +732,7 @@ def judge(pr, files, checks, ctx):
         reasons.add("size")
     if untested(files, checks):
         reasons.add("untested")
-    if any(_is_proved(f["path"]) for f in files):
+    if any(_is_proved(f["path"], ctx["packages"]) for f in files):
         reasons.add("unproved")
     if not files:
         reasons.add("state")
@@ -731,9 +762,7 @@ def ci_reasons(pr, files, ctx):
         return reasons | {"size"}
     for f in files:
         r = file_reasons(f, ctx)
-        if f["path"].startswith(".github/"):
-            reasons.add("owned")
-        reasons |= r & {"mode", "binary", "invisible", "opaque", "path", "size"}
+        reasons |= r & {"owned", "mode", "binary", "invisible", "opaque", "path", "size"}
     if ctx.get("author_ci_today", 0) >= policy["first_time_ci_per_author_per_day"] \
             or ctx.get("repo_ci_today", 0) >= policy["first_time_ci_per_day"]:
         reasons.add("rate")

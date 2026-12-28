@@ -1,0 +1,125 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXEmitted.EmittedVectorAdd use
+    Config, Launch, Mem, Point, cell, emitted-code, index, run, start
+from PTXModel.Interleaving use Access, Event, NoConflicts
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, Memᴰ, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Launches are one row by construction. These bounds are on the actual x
+-- coordinates, prior to any PTX arithmetic. Schedules may stop at any turn.
+abbrev pub PointIn : Launch → Point → Type 0
+PointIn l q = (q.0 < l.blocks) × (q.1 < l.threads)
+
+abbrev pub InGrid : List Point → Launch → Type 0
+InGrid [] l = Unit
+InGrid (q ∷ rest) l = PointIn l q × InGrid rest l
+
+abbrev pub Aligned : Launch → Type 0
+Aligned l = (l.a % 4 ≡ 0) × (l.b % 4 ≡ 0) × (l.out % 4 ≡ 0)
+
+-- The output is disjoint from both inputs. The inputs may overlap each other.
+abbrev pub Separate : Launch → Type 0
+Separate l =
+    (i j : ℕ) → i < l.n → j < l.n → (cell l.out i ≢ cell l.a j) × (cell l.out i ≢ cell l.b j)
+
+abbrev pub Holds : Launch → (ℕ → Bool) → Type 0
+Holds l valid =
+    (i : ℕ)
+    → i < l.n
+    → (valid (cell l.a i) ≡ true) × (valid (cell l.b i) ≡ true) × (valid (cell l.out i) ≡ true)
+
+abbrev pub NotInOut : Launch → ℕ → Type 0
+NotInOut l x = (i : ℕ) → i < l.n → i < l.blocks * l.threads → x ≢ cell l.out i
+
+abbrev pub AllDone : {F : Type 0} → Launch → Config F → Type 0
+AllDone l c = (q : Point) → PointIn l q → (c.locals (index l q)).halted ≡ true
+
+abbrev pub reads : ℕ → Access
+reads x = record { cell = x; write = false }
+
+abbrev pub writes : ℕ → Access
+writes x = record { cell = x; write = true }
+
+pub data AccessAt (l : Launch) (i : ℕ) : Access → Type 0 where
+  left : i < l.n → AccessAt l i (reads (cell l.a i))
+  right : i < l.n → AccessAt l i (reads (cell l.b i))
+  result : i < l.n → AccessAt l i (writes (cell l.out i))
+
+abbrev pub EventIn : Launch → Event → Type 0
+EventIn l e = (q : Point) × PointIn l q × (index l q ≡ e.thread) × AccessAt l e.thread e.access
+
+-- Events are newest first. A write rules out an earlier write by the same
+-- thread, even to a different address.
+abbrev pub FreshWrite : Event → List Event → Type 0
+FreshWrite e log =
+    e.access.write ≡ true
+    → (prior : Event) → Memᴰ prior log
+    → prior.access.write ≡ true
+    → e.thread ≢ prior.thread
+
+abbrev pub Footprint : Launch → List Event → Type 0
+Footprint l [] = Unit
+Footprint l (e ∷ rest) = EventIn l e × FreshWrite e rest × Footprint l rest
+
+abbrev pub sum : {F : Type 0} → (F → F → F) → Launch → Mem F → ℕ → F
+sum add l m i = add (m (cell l.a i)) (m (cell l.b i))
+
+abbrev pub Completed : {F : Type 0} → (F → F → F) → Launch → Mem F → Config F → Type 0
+Completed add l m final =
+    AllDone l final
+    → (i : ℕ) → i < l.n
+    → i < l.blocks * l.threads
+    → (final.mem (cell l.out i) ≡ sum add l m i)
+      × Memᴰ (record { thread = i; access = writes (cell l.out i) }) final.events
+
+-- The type of emitted-vector-add-every-order. There is no fairness assumption:
+-- memory and event claims hold for every finite prefix, and all launched
+-- in-range indices have a result when each thread has returned.
+abbrev pub EveryOrder : Type 1
+EveryOrder =
+    (F : Type 0) (add : F → F → F) (l : Launch) (m : Mem F) (valid : ℕ → Bool) (order : List Point)
+    → Aligned l
+    → Separate l
+    → Holds l valid
+    → l.blocks * l.threads ≤ 4294967296
+    → InGrid order l
+    → (final : Config F) × (run add emitted-code l valid order (start m) ≡ some final)
+      × NoConflicts final.events
+      × Footprint l final.events
+      × Completed add l m final
+      × ((x : ℕ) → NotInOut l x → final.mem x ≡ m x)
+
+-- With InGrid, each flattened index identifies exactly one grid position.
+abbrev pub turn-credit : Launch → Point → Point → ℕ
+turn-credit l q p = cond (eqb (index l q) (index l p)) 1 0
+
+abbrev pub turn-count : Launch → Point → List Point → ℕ
+turn-count l q [] = 0
+turn-count l q (p ∷ rest) = turn-credit l q p + turn-count l q rest
+
+abbrev pub EnoughTurns : Launch → List Point → Type 0
+EnoughTurns l order = (q : Point) → PointIn l q → 45 ≤ turn-count l q order
+
+abbrev pub EveryOrderFinishes : Type 1
+EveryOrderFinishes =
+    (F : Type 0) (add : F → F → F) (l : Launch) (m : Mem F) (valid : ℕ → Bool) (order : List Point)
+    → Aligned l
+    → Separate l
+    → Holds l valid
+    → l.blocks * l.threads ≤ 4294967296
+    → InGrid order l
+    → EnoughTurns l order
+    → (final : Config F) × (run add emitted-code l valid order (start m) ≡ some final)
+      × AllDone l final
+      × ((i : ℕ)
+          → i < l.n
+          → i < l.blocks * l.threads
+          → (final.mem (cell l.out i) ≡ sum add l m i)
+            × Memᴰ (record { thread = i; access = writes (cell l.out i) }) final.events)

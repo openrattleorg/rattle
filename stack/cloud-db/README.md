@@ -28,7 +28,7 @@ part of the sort keys, the order, the size of a page and where to go on.
 
 ## The properties it keeps
 
-Tested in `src/tests.rs`:
+Tested in `src/tests.rt`:
 
 - a write whose condition does not hold changes nothing and gives
   `Error::Changed`;

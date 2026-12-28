@@ -1,5 +1,5 @@
-# The proofs of stack/crypto (#1214). The `stack library tests` job builds
-# these crates with rustc only, so nothing else checks their proofs: a change
+# The proofs of stack/crypto (#1214). The stack's own tests build
+# these crates unproved, so nothing else checks their proofs: a change
 # to a crate, to its specs or proofs, or to a contract of core or std that
 # they use could break them with no red check. This lane runs `bazel build`
 # on every target of stack/crypto/BUILD.bazel.
@@ -30,6 +30,8 @@ on:
     paths:
       - "stack/crypto/**"
       - "stack/db-proofs/**"
+      - "stack/orm/**"
+      - "stack/playground/**"
       - "rattle/library/core/**"
       - "rattle/library/std/**"
       - ".github/workflows/crypto-proofs.yml"
@@ -109,12 +111,14 @@ jobs:
         run: grep -q avx2 /proc/cpuinfo || { echo "::error::this runner lacks the AVX2 rattle/README.md requires"; exit 1; }
       - uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2 # v3.0.0
       # Before the compiler: once build/rattle is on disk, rattle/** hashes differently.
+      # A run on main saves this cache, right after the proofs of stack/crypto. Other runs only read it.
       - name: Restore the Bazel disk cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: disk
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-disk-cache
-          key: crypto-disk-${{ runner.os }}-${{ hashFiles('rattle/**', 'x86-model/**', 'stack/crypto/**', 'stack/db-proofs/**') }}
-          restore-keys: crypto-disk-${{ runner.os }}-
+          key: crypto-proofs-${{ runner.os }}-${{ hashFiles('rattle/**', 'x86-model/**', 'stack/crypto/**', 'stack/db-proofs/**', 'stack/orm/**', 'stack/playground/examples/**') }}
+          restore-keys: crypto-proofs-${{ runner.os }}-
       - name: Name the compiler's sources
         id: sources
         run: python3 -B .github/scripts/compiler_key.py >> "$GITHUB_OUTPUT"
@@ -176,6 +180,7 @@ jobs:
           echo "$targets"
           echo "targets=$(echo "$targets" | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       - name: Check the proofs
+        id: proofs
         if: steps.compiler_state.outputs.cold != 'true'
         working-directory: stack/crypto
         env:
@@ -200,15 +205,39 @@ jobs:
             exact=$(gh api "repos/$GH_REPO/actions/runs/$run/jobs" --jq '[.jobs[] | select(.conclusion == "success") | .steps[] | select(.name == "The compiler was built from these sources" and .conclusion == "success")] | length')
             if [ "$exact" -gt 0 ]; then
               echo "An earlier compiler refused this commit. Run $run checked the proofs of $HEAD with the compiler built from it." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "covered=$run" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           done
           echo "::error::failed with an earlier compiler. If this commit's own compiler is needed, start bootstrap.yml by hand on the branch, then crypto-proofs.yml, then run this job again"
           exit 1
+      - name: Save the Bazel disk cache, on main only
+        if: github.ref == 'refs/heads/main' && steps.disk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bazel-disk-cache
+          key: ${{ steps.disk.outputs.cache-primary-key }}
+      # Skipped when a run started by hand has checked this commit with its own compiler (the step above):
+      # the cached one refuses these too, and #1577 could never pass (26 Dec 2026).
       - name: Check stack/db-proofs
-        if: steps.compiler_state.outputs.cold != 'true'
+        if: steps.compiler_state.outputs.cold != 'true' && steps.proofs.outputs.covered == ''
         working-directory: stack/db-proofs
         run: |
           bazel test --disk_cache="$RUNNER_TEMP/bazel-disk-cache" \
             --local_resources=memory="HOST_RAM*.5" --jobs=3 //...
           echo "Checked \`stack/db-proofs\` (\`bazel test //...\`)." >> "$GITHUB_STEP_SUMMARY"
+      # The proof of the SQL writer, and then the same with a bug planted in it, which has to fail.
+      - name: Check stack/orm
+        if: steps.compiler_state.outputs.cold != 'true'
+        run: |
+          python3 -B stack/orm/proof_controls.py --disk_cache="$RUNNER_TEMP/bazel-disk-cache" \
+            --local_resources=memory="HOST_RAM*.5" --jobs=3
+          echo "Checked the proof of \`stack/orm\`, and that it refuses planted bugs." >> "$GITHUB_STEP_SUMMARY"
+      # The Try it page shows what was recorded once. This builds, proves and
+      # runs its programs again, and prints the new recording when they differ.
+      - name: Check the recording of the Try it page
+        if: steps.compiler_state.outputs.cold != 'true' && steps.proofs.outputs.covered == ''
+        run: |
+          python3 -B stack/playground/record.py --check -- --disk_cache="$RUNNER_TEMP/bazel-disk-cache" \
+            --local_resources=memory="HOST_RAM*.5" --jobs=3
+          echo "Checked the recording of \`stack/playground\`." >> "$GITHUB_STEP_SUMMARY"

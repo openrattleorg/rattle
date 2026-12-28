@@ -23,7 +23,7 @@ use limits::CompilationConfig;
 use mir::PackedDeclaration;
 use object::{Contents, Declaration, Definition, Object, Symbol, foreign_id};
 use plan::Plan;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// This function's values take more than `MAX_TYPE_BYTES` together, or C can't pass one.
 #[derive(Debug, Drop)]
@@ -97,39 +97,101 @@ pub fn needs_image(objects: &[Object]) -> Option<Name> {
     None
 }
 
+/// Names a foreign function or static that the objects use and that none of them exports, so that only
+/// an image can have it.
+pub fn only_in_image(objects: &[Object]) -> Option<Name> {
+    let all = crossings(objects);
+    let exported = exporters(&all);
+    for crossing in &all {
+        if let Some(name) = imported_name(crossing)
+            && (matches!(crossing.role(), Role::Address)
+                || exported.get(&foreign_id(name.as_str())).is_none())
+        {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
+/// Like [`add`], for a program with no image: each import calls the export of its name, which the
+/// objects have ([`only_in_image`]).
+#[partial]
+pub fn add_joined(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object>, Error> {
+    add_for(objects, limits, Side::Ours)
+}
+
+/// The adapter of each export, by the symbol that an import of its name calls.
+fn exporters(crossings: &[Crossing]) -> HashMap<ItemId, ItemId> {
+    let mut found = HashMap::new();
+    for crossing in crossings {
+        if let (Role::Entry, Some(name)) = (crossing.role(), crossing.symbol()) {
+            found.insert(foreign_id(name.as_str()), adapter_id(crossing));
+        }
+    }
+    found
+}
+
+/// Where the functions are that the imports name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Image,
+    WindowsImage,
+    /// The objects export them.
+    Ours,
+}
+
 /// Adds an object of adapters, and makes each `extern "C" fn` pointer point to code.
 #[partial]
 pub fn add(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object>, Error> {
-    add_for(objects, limits, false)
+    add_for(objects, limits, Side::Image)
 }
 
 /// Like [`add`], for a Windows program: the imports of foreign code (the shims of `extern "Rust"`, and `extern "C"`)
 /// are called in Microsoft's convention, the one that the platform's own C compiler gives `extern "C"`.
 #[partial]
 pub fn add_windows(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object>, Error> {
-    add_for(objects, limits, true)
+    add_for(objects, limits, Side::WindowsImage)
 }
 
 #[partial]
-fn add_for(objects: Vec<Object>, limits: CompilationConfig, windows: bool) -> Result<Vec<Object>, Error> {
+fn add_for(objects: Vec<Object>, limits: CompilationConfig, side: Side) -> Result<Vec<Object>, Error> {
     let mut all = crossings(&objects);
-    if windows {
+    if side == Side::WindowsImage {
         let mut changed = Vec::new();
         for crossing in all {
             changed.push(crossing.in_platform_convention());
         }
         all = changed;
     }
+    // With no image, no foreign code starts a thread.
+    let exported = if side == Side::Ours {
+        let mut kept = Vec::new();
+        for crossing in all {
+            if !matches!(crossing.role(), Role::ThreadEnd) {
+                kept.push(crossing);
+            }
+        }
+        all = kept;
+        Some(exporters(&all))
+    } else {
+        None
+    };
+    let exported = exported.as_ref();
     let items = declared_items(&objects, limits);
     let mut types = Types::new(&items);
 
-    let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
+    let (mut adapters, mut imports) = (Vec::new(), Vec::new());
+    if exported.is_none() {
+        imports.push(enter());
+    }
     for crossing in &all {
-        adapters.push(define(&mut types, crossing)?);
-        if let Some(body) = define_body(&mut types, crossing)? {
+        adapters.push(define_in(&mut types, crossing, exported)?);
+        if let Some(body) = define_body(&mut types, crossing, exported.is_none())? {
             adapters.push(body);
         }
-        if let Some(name) = imported_name(crossing) {
+        if exported.is_none()
+            && let Some(name) = imported_name(crossing)
+        {
             imports.push(match crossing.role() {
                 Role::Address => address_routine(name.as_str()),
                 _ => Declaration::foreign(name.as_str()),
@@ -142,7 +204,7 @@ fn add_for(objects: Vec<Object>, limits: CompilationConfig, windows: bool) -> Re
     for definition in &adapters {
         shared.push(definition.declaration().clone());
     }
-    let mut linked = pointers::redirect(&objects, &all, &shared);
+    let mut linked = pointers::redirect(&objects, &all, exported, &shared);
 
     imports.append(&mut declare_functions(&objects, &all));
     linked.push(Object::new(adapters, imports));
@@ -166,44 +228,67 @@ fn declare_functions(objects: &[Object], crossings: &[Crossing]) -> Vec<Declarat
 
 #[partial]
 pub fn define(types: &mut Types<'_>, crossing: &Crossing) -> Result<Definition, Error> {
-    adapter(types, crossing).ok_or(Error(crossing.name().clone()))
+    define_in(types, crossing, None)
+}
+
+#[partial]
+fn define_in(
+    types: &mut Types<'_>,
+    crossing: &Crossing,
+    exported: Option<&HashMap<ItemId, ItemId>>,
+) -> Result<Definition, Error> {
+    adapter(types, crossing, exported).ok_or(Error(crossing.name().clone()))
+}
+
+/// The function that an import calls: the export of its name if it is ours, or else foreign code's.
+fn callee(crossing: &Crossing, exported: Option<&HashMap<ItemId, ItemId>>) -> Option<ItemId> {
+    let symbol = foreign_id(crossing.symbol()?.as_str());
+    match exported {
+        Some(ours) => ours.get(&symbol).copied(),
+        None => Some(symbol),
+    }
 }
 
 /// The adapter of an `extern "win64"` export keeps what that convention leaves with the caller, and
 /// calls this, which does the rest.
 #[partial]
-pub fn define_body(
+fn define_body(
     types: &mut Types<'_>,
     crossing: &Crossing,
+    enters: bool,
 ) -> Result<Option<Definition>, Error> {
     if !has_body(crossing) {
         return Ok(None);
     }
-    match body(types, crossing) {
+    match body(types, crossing, enters) {
         Some(definition) => Ok(Some(definition)),
         None => Err(Error(crossing.name().clone())),
     }
 }
 
 #[partial]
-fn body(types: &mut Types<'_>, crossing: &Crossing) -> Option<Definition> {
+fn body(types: &mut Types<'_>, crossing: &Crossing, enters: bool) -> Option<Definition> {
     let plan = Plan::new(types, crossing)?;
-    let code = code::entry(&plan, crossing.function())?;
+    let code = code::entry(&plan, crossing.function(), enters)?;
     let name = body_name(crossing);
     Some(Definition::new(Declaration::foreign(name.as_str()), Contents::Code(code)))
 }
 
 #[partial]
-fn adapter(types: &mut Types<'_>, crossing: &Crossing) -> Option<Definition> {
+fn adapter(
+    types: &mut Types<'_>,
+    crossing: &Crossing,
+    exported: Option<&HashMap<ItemId, ItemId>>,
+) -> Option<Definition> {
     let plan = Plan::new(types, crossing)?;
     let code = match crossing.role() {
         Role::Address => code::address(address_routine(crossing.symbol()?.as_str()).symbol()),
         Role::Import | Role::ShimImport => {
-            code::call(&plan, Some(foreign_id(crossing.symbol()?.as_str())))?
+            code::call(&plan, Some(callee(crossing, exported)?))?
         }
         Role::CallOfPointer => code::call(&plan, None)?,
         Role::Entry if has_body(crossing) => code::shim(body_id(crossing))?,
-        Role::Entry | Role::ThreadEnd => code::entry(&plan, crossing.function())?,
+        Role::Entry | Role::ThreadEnd => code::entry(&plan, crossing.function(), exported.is_none())?,
     };
 
     let name = foreign::adapter_name(crossing.name().as_str());

@@ -1,0 +1,163 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a debug build tells a debugger about a program's functions and their types.
+//!
+//! The driver describes the functions of each crate that it compiles, and the linker writes the
+//! descriptions into the executable. Nothing else reads them, and no proof is about them.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+#![total(derives)]
+#![never_panics]
+
+/// The functions of some crates, and the types that they mention.
+#[derive(Drop)]
+pub struct DebugInfo {
+    pub functions: Vec<Function>,
+    /// Each `TypeIndex` is a position in this list.
+    pub types: Vec<Type>,
+}
+
+pub type TypeIndex = u32;
+
+/// Where a function is written, and its types. Its name is its symbol's, without the suffix of a copy
+/// or a thunk. The line and the column are those of its name, and count from 1.
+#[derive(Drop)]
+pub struct Function {
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    /// `None` for a generic function, whose code serves many types.
+    pub signature: Option<Signature>,
+}
+
+#[derive(Drop)]
+pub struct Signature {
+    /// `None` for `()`.
+    pub result: Option<TypeIndex>,
+    pub parameters: Vec<TypeIndex>,
+}
+
+/// A type as source writes it, with the path of each item in full.
+#[derive(Drop)]
+pub struct Type {
+    pub name: String,
+    pub shape: Shape,
+}
+
+#[derive(Drop)]
+pub enum Shape {
+    /// Only its name is known.
+    Opaque,
+    /// A scalar, and its size in bytes.
+    Scalar(Encoding, u64),
+    /// Its pointee, if that is known.
+    Pointer(Option<TypeIndex>),
+    /// Its element and its length.
+    Array(TypeIndex, u64),
+    Struct(Struct),
+    Enum(Enum),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Bool,
+    Char,
+    Signed,
+    Unsigned,
+    Float,
+}
+
+/// Its size, and those of its fields that are known, as they are written.
+#[derive(Drop)]
+pub struct Struct {
+    pub size: u64,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Drop)]
+pub struct Field {
+    pub name: String,
+    pub ty: TypeIndex,
+    pub offset: u64,
+}
+
+/// An enum with no tag has only the variant that its values can be.
+#[derive(Drop)]
+pub struct Enum {
+    pub size: u64,
+    pub tag: Option<Tag>,
+    pub variants: Vec<Variant>,
+}
+
+/// The number that tells an enum's variants apart.
+#[derive(Clone, Copy)]
+pub struct Tag {
+    pub ty: TypeIndex,
+    pub offset: u64,
+}
+
+#[derive(Drop)]
+pub struct Variant {
+    pub name: String,
+    /// What the tag is for this variant. `None` for the one that any other number stands for.
+    pub number: Option<u64>,
+    /// Their offsets count from the start of the enum.
+    pub fields: Vec<Field>,
+}
+
+impl DebugInfo {
+    pub fn new() -> Self {
+        DebugInfo {
+            functions: Vec::new(),
+            types: Vec::new(),
+        }
+    }
+
+    /// Adds those of another crate, whose types get new positions.
+    pub fn append(&mut self, mut other: DebugInfo) {
+        let by = u32::try_from(self.types.len()).unwrap_or(u32::MAX);
+        for function in other.functions.iter_mut() {
+            if let Some(signature) = &mut function.signature {
+                if let Some(result) = &mut signature.result {
+                    move_by(result, by);
+                }
+                for parameter in signature.parameters.iter_mut() {
+                    move_by(parameter, by);
+                }
+            }
+        }
+        for ty in other.types.iter_mut() {
+            move_shape(&mut ty.shape, by);
+        }
+        self.functions.append(&mut other.functions);
+        self.types.append(&mut other.types);
+    }
+}
+
+fn move_shape(shape: &mut Shape, by: u32) {
+    match shape {
+        Shape::Opaque | Shape::Scalar(_, _) | Shape::Pointer(None) => {}
+        Shape::Pointer(Some(ty)) | Shape::Array(ty, _) => move_by(ty, by),
+        Shape::Struct(it) => move_fields(&mut it.fields, by),
+        Shape::Enum(it) => {
+            if let Some(tag) = &mut it.tag {
+                move_by(&mut tag.ty, by);
+            }
+            for variant in it.variants.iter_mut() {
+                move_fields(&mut variant.fields, by);
+            }
+        }
+    }
+}
+
+fn move_fields(fields: &mut Vec<Field>, by: u32) {
+    for field in fields.iter_mut() {
+        move_by(&mut field.ty, by);
+    }
+}
+
+fn move_by(ty: &mut TypeIndex, by: u32) {
+    *ty = ty.saturating_add(by);
+}

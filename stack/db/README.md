@@ -1,6 +1,6 @@
 # db
 
-An embedded SQL database in one file, written in Rattle with no C library. The whole database is held in memory and each commit writes the whole file, so it fits an app's own data, not a data warehouse. One process at a time opens a file. Tracking: [#281](https://github.com/openrattleorg/rattle/issues/281).
+An embedded SQL database in one file, written in Rattle with no C library. The whole database is held in memory and each commit writes the whole file, so it fits an app's own data, not a data warehouse. One process at a time opens a file. Issue: [#281](https://github.com/openrattleorg/rattle/issues/281).
 
 ```rust
 use db::store::Database;
@@ -15,15 +15,17 @@ let found = db.execute("SELECT name FROM item WHERE id = ?", &[Value::Int(1)])?;
 | Part | What it does |
 |---|---|
 | `value` | `Value` (`Null`, `Int(i64)`, `Text`) and the two column types; strict, nothing is converted |
-| `parse` | SQL text to one `Statement`: CREATE TABLE, DROP TABLE, INSERT, SELECT (`[INNER] JOIN ... ON`, table aliases and `t.col`, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET, `count(*)`, `count(expr)` and the aggregates `sum`, `avg`, `min`, `max` in the SELECT list, HAVING and ORDER BY), UPDATE, DELETE, BEGIN, COMMIT, ROLLBACK. Anything else, and anything after the statement, is an error. Depth and size are bounded. `group` and `having` are reserved; the aggregate names are read as functions only when `(` follows |
+| `parse` | Reads one SQL `Statement` from text. It handles CREATE TABLE, DROP TABLE, INSERT, SELECT (joins, table aliases and `t.col`, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET, `count(*)`, `count(expr)` and the aggregates `sum`, `avg`, `min`, `max` in the SELECT list, HAVING and ORDER BY), UPDATE, DELETE, BEGIN, COMMIT, ROLLBACK. Anything else, and anything after the statement, is an error. Depth and size are bounded. `group` and `having` are reserved. The parser reads aggregate names as functions only when `(` follows |
 | `engine` | Runs a statement on the tables in memory, all or nothing. The primary key has an in-memory index: `WHERE key = constant` reads its row directly, while every other filter scans the table. NULL is unknown and aggregates skip it, giving NULL over an empty group; overflow and division by zero are errors |
-| `join` | `[INNER] JOIN ... ON` and qualified names, in SELECT only (`UPDATE` and `DELETE` take plain names). A plain name that two tables have is an error, even when no row is read. `LEFT`, `RIGHT`, `FULL`, `CROSS` and `NATURAL` joins are refused. One equality between two columns of the same type is looked up by value; any other `ON` is checked pair by pair, so for a large key join put the other conditions in `WHERE`, which gives the same rows. A SELECT joins 64 tables at most, into rows of 10,000 columns and 1,000,000 rows, and reads 30,000,000 values at most doing it. `inner`, `join` and `on` are reserved words |
+| `join` | `[INNER] JOIN ... ON`, `LEFT/RIGHT/FULL [OUTER] JOIN ... ON`, `CROSS JOIN` and qualified names, in SELECT only (`UPDATE` and `DELETE` take plain names). A plain name that two tables have is an error, even when no row is read. `NATURAL` joins are refused. A SELECT may have up to 64 JOIN clauses after the first table. Each join can produce up to 1,000,000 rows of at most 10,000 columns. All joins together may read up to 30,000,000 values, including the keys read to build lookup tables. `inner`, `join` and `on` are reserved words |
 | `aggregate` | The aggregates `sum`, `avg`, `min` and `max` over a group's values (added in `i128`, so row order does not matter), `count(*)` over its rows, `count(expr)` over the rows where it is not NULL, and which columns a grouped query may name |
 | `file` | The file's bytes: a header, the tables and an FNV-1a sum. A file cut short, damaged or crafted is refused whole |
 | `store` | `Database`: opens a file, runs statements with `?` parameters (exactly as many as the statement has), commits by writing a new file, flushing it and renaming it over the old one |
 | `db FILE SQL` | A command that runs one statement and prints the rows, split by tabs |
 
-What it keeps, each tested in `src/tests.rs`, `src/aggregate_tests.rs`, `src/analysis_tests.rs`, `src/having_tests.rs`, `src/expr_tests.rs`, `src/review_tests.rs` and `src/stress_tests.rs`:
+The database looks up a single equality between columns of the same type by value. It checks other `ON` conditions pair by pair. For a large inner join you can move extra conditions to `WHERE` to keep the lookup. With a left join that can change the result. For example, `LEFT JOIN sale ON item.id = sale.item_id AND sale.total > 4` keeps items with no sale over 4 and fills the sale columns with NULL. Moving `sale.total > 4` to `WHERE` removes those items.
+
+What it keeps, each tested in `src/tests.rt`, `src/aggregate_tests.rt`, `src/analysis_tests.rt`, `src/having_tests.rt`, `src/expr_tests.rt`, `src/join/tests.rt`, `src/review_tests.rt` and `src/stress_tests.rt`:
 
 - values from the program go in only as `?` parameters and are data however they read;
 - a value that does not fit its column, a NULL in a NOT NULL column and a repeated primary key are refused;

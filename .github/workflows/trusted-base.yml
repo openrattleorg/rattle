@@ -19,12 +19,22 @@
 #
 # A request for changes by someone with a role in MAINTAINERS holds every PR,
 # whatever its paths (review_hold.py), so the job runs again on each review.
+# A change to proved code waits for its proof run (landing_proofs.py), which no
+# check of a pull request starts: run this job again when that run has passed.
+# A red run of another workflow holds it as well, and one that is still going
+# is waited for (red_runs.py): the sweep starts this job again when those have
+# ended (ci_slots.py pump).
+#
 # It has no `if:`: a skipped required check would count as passed. The token
 # of a review on a fork's PR can only read, and reading is all this job does.
 #
 # A PR that a workflow opens with GITHUB_TOKEN (upstream-sync) starts no
 # workflows, so that workflow dispatches this one on the PR's branch with
 # the PR's number.
+#
+# In the merge queue it judges the same pull request once more, by the same
+# rules, right before main moves: an approval taken back or a request for
+# changes made while it waited still stops it.
 name: trusted-base
 
 on:
@@ -32,6 +42,9 @@ on:
     types: [opened, edited, synchronize, reopened]
   pull_request_review:
     types: [submitted, dismissed]
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   workflow_dispatch:
     inputs:
       pr:
@@ -39,12 +52,13 @@ on:
         required: true
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
   statuses: read
 
 concurrency:
-  group: trusted-base-${{ github.event.pull_request.number || inputs.pr }}
+  group: trusted-base-${{ startsWith(github.ref, 'refs/heads/gh-readonly-queue/') && github.ref || github.event.pull_request.number || inputs.pr }}
   cancel-in-progress: true
 
 jobs:
@@ -53,41 +67,77 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Read the PR
-        id: pr
+      - id: pr
+        name: Read the PR
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || inputs.pr }}
           SHA: ${{ github.sha }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # The queue's branch names the pull request: gh-readonly-queue/main/pr-N-BASE.
+          # Its commit must merge the very head that is judged here.
+          case "$REF" in
+            gh-readonly-queue/main/pr-*)
+              PR=${REF#gh-readonly-queue/main/pr-}; PR=${PR%%-*}
+              echo "ahead=$(gh api "repos/$GH_REPO/commits/$SHA" --jq '.parents[0].sha')" >> "$GITHUB_OUTPUT"
+              SHA=$(gh api "repos/$GH_REPO/commits/$SHA" --jq '.parents[1].sha')
+              EVENT=workflow_dispatch; QUEUED=1 ;;
+          esac
           gh api "repos/$GH_REPO/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+          # The label may be put on after the pull request was queued (queue-hold.yml takes it out at once).
+          if [ -n "${QUEUED:-}" ] && jq -e 'any(.labels[]?; .name | ascii_downcase == "hold")' "$RUNNER_TEMP/pr.json" > /dev/null; then
+            echo "::error::PR $PR has the hold label: it does not merge until the label is off and it is queued again"
+            exit 1
+          fi
           # A dispatched run reports its result on the commit it ran for:
           # that must be the PR's head, or the PR would show a stale verdict.
           head=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")
           if [ "$EVENT" = workflow_dispatch ] && [ "$head" != "$SHA" ]; then
-            echo "::error::dispatched on $SHA, but PR $PR's head is $head: dispatch on the PR's branch"
+            echo "::error::this run is for $SHA, but PR $PR's head is $head: run it on the PR's newest commit"
             exit 1
           fi
-          echo "base=$(jq -r .base.sha "$RUNNER_TEMP/pr.json")" >> "$GITHUB_OUTPUT"
+          echo "number=$PR" >> "$GITHUB_OUTPUT"
+          # .base.sha stays where main was at the last push. A proof that ran from a newer main,
+          # and a fix of these scripts, would never count for the PR: read where the branch is now.
+          base=$(gh api "repos/$GH_REPO/git/ref/heads/$(jq -r .base.ref "$RUNNER_TEMP/pr.json")" --jq .object.sha)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.pr.outputs.base }}
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      # A change ahead in the queue may give a path an owner. It merges first, so its lists are
+      # main's when this one merges. Only these two are read from there, as data: the scripts
+      # that judge stay main's own.
+      - id: owners
+        name: In the queue, the owners are those of the change ahead
+        if: steps.pr.outputs.ahead != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AHEAD: ${{ steps.pr.outputs.ahead }}
+        run: |
+          for f in .github/CODEOWNERS MAINTAINERS; do
+            gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/$f?ref=$AHEAD" > "$RUNNER_TEMP/owners"
+            mv "$RUNNER_TEMP/owners" "$f"
+          done
       - name: Fetch the PR's commits as data
         env:
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
-        run: git fetch --quiet --filter=blob:none origin "+refs/pull/$PR/head:refs/pr/head"
+          PR: ${{ steps.pr.outputs.number }}
+          AHEAD: ${{ steps.pr.outputs.ahead }}
+        run: git fetch --quiet --filter=blob:none origin "+refs/pull/$PR/head:refs/pr/head" ${AHEAD:+"$AHEAD"}
       - name: A change to the trusted base says why it is sound
         env:
           BASE: ${{ steps.pr.outputs.base }}
+          AHEAD: ${{ steps.pr.outputs.ahead }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
+          PR: ${{ steps.pr.outputs.number }}
         run: |
           PR_BODY=$(jq -r '.body // ""' "$RUNNER_TEMP/pr.json")
           PR_AUTHOR=$(jq -r '.user.login // ""' "$RUNNER_TEMP/pr.json")
@@ -98,7 +148,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
+          PR: ${{ steps.pr.outputs.number }}
         run: |
           # The base's copy judges the PR; before the gate itself has landed there is none.
           [ -f .github/scripts/pr_box.py ] || { echo "::notice::pr_box.py is not on the base yet"; exit 0; }
@@ -121,3 +171,33 @@ jobs:
           # The base's copy judges the PR; before the gate itself has landed there is none.
           [ -f .github/scripts/no_secrets.py ] || { echo "::notice::no_secrets.py is not on the base yet"; exit 0; }
           python3 -B .github/scripts/no_secrets.py "$BASE" refs/pr/head
+
+  # The merge queue ignores the checks of a run that the bot started and takes a
+  # commit status with the check's name (merge_queue.py). No code of a pull request
+  # runs in this job, which alone may write one.
+  queue-status:
+    name: tell the merge queue
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'gh-readonly-queue/') }}
+    needs: trusted-base
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Post the verdict as a commit status
+        id: verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref_name }}
+          STATE: ${{ needs.trusted-base.result == 'success' && 'success' || 'failure' }}
+        run: |
+          # The queue merges on this status, so the label is asked for once more. One that can't be read counts as a hold.
+          set -o pipefail
+          PR=${REF#gh-readonly-queue/main/pr-}; PR=${PR%%-*}
+          if ! gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e 'all(.labels[]; (.name | ascii_downcase) != "hold")' > /dev/null; then
+            echo "::error::PR $PR has the hold label, or its labels can't be read: it does not merge"
+            STATE=failure
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f context=trusted-base -f state="$STATE" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

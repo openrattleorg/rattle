@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The foreign functions that stand for what only a GPU has: a thread's place, the block's shared memory, its
-//! barrier and atomic operations. A crate declares those that it needs in an `unsafe extern "C"` block, and `emit_ptx`
-//! writes each call as the instruction. A declaration with other types is refused.
+//! barrier, atomic operations and 16-bit floats. A crate declares those that it needs in an
+//! `unsafe extern "C"` block. A declaration with other types is refused.
 
 use crate::kernel::{Value, Writer};
 use crate::registers::Class;
+use crate::Target;
 use mir::{Format, IntTy, Local, Operand};
 
 /// Each takes nothing and gives a `u32`. PTX sets these registers for each thread, and no kernel can write to them.
@@ -33,6 +34,11 @@ pub enum Builtin {
     Register(&'static str),
     /// `rattle_gpu_sync_threads()`.
     SyncThreads,
+    /// A 16-bit float crosses the call as a `u16` holding its bits.
+    Narrow(&'static str),
+    Widen(&'static str),
+    /// Two or three 16-bit operands, with one rounding in their own format.
+    Half { op: &'static str, ty: &'static str },
     /// `rattle_gpu_shared_memory() -> *mut u8`.
     SharedMemory,
     /// `rattle_gpu_atomic_OP_TYPE(to: *mut TYPE, ...) -> TYPE`, which gives what was there before. It takes a value,
@@ -49,6 +55,18 @@ impl Builtin {
         }
         match symbol {
             "rattle_gpu_sync_threads" => Some(Builtin::SyncThreads),
+            "rattle_gpu_f32_to_f16" => Some(Builtin::Narrow("f16")),
+            "rattle_gpu_f16_to_f32" => Some(Builtin::Widen("f16")),
+            "rattle_gpu_f32_to_bf16" => Some(Builtin::Narrow("bf16")),
+            "rattle_gpu_bf16_to_f32" => Some(Builtin::Widen("bf16")),
+            "rattle_gpu_add_f16" => Some(Builtin::Half { op: "add", ty: "f16" }),
+            "rattle_gpu_sub_f16" => Some(Builtin::Half { op: "sub", ty: "f16" }),
+            "rattle_gpu_mul_f16" => Some(Builtin::Half { op: "mul", ty: "f16" }),
+            "rattle_gpu_fma_f16" => Some(Builtin::Half { op: "fma", ty: "f16" }),
+            "rattle_gpu_add_bf16" => Some(Builtin::Half { op: "add", ty: "bf16" }),
+            "rattle_gpu_sub_bf16" => Some(Builtin::Half { op: "sub", ty: "bf16" }),
+            "rattle_gpu_mul_bf16" => Some(Builtin::Half { op: "mul", ty: "bf16" }),
+            "rattle_gpu_fma_bf16" => Some(Builtin::Half { op: "fma", ty: "bf16" }),
             "rattle_gpu_shared_memory" => Some(Builtin::SharedMemory),
             _ => atomic(symbol.strip_prefix("rattle_gpu_atomic_")?),
         }
@@ -102,6 +120,25 @@ fn atomic(name: &str) -> Option<Builtin> {
 }
 
 impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
+    /// Ampere has native BF16 fused multiply-add but no separate add, sub or mul.
+    /// Multiplying by 1 or -1 is exact. Adding -0 preserves the sign of a zero product.
+    fn half_arithmetic(&mut self, op: &str, ty: &str) {
+        let expansion = match (self.module.target, ty, op) {
+            (Target::Sm80, "bf16", "add") => Some(("0x3f80", "%h0, %h2, %h1")),
+            (Target::Sm80, "bf16", "sub") => Some(("0xbf80", "%h1, %h2, %h0")),
+            (Target::Sm80, "bf16", "mul") => Some(("0x8000", "%h0, %h1, %h2")),
+            _ => None,
+        };
+        if let Some((constant, operands)) = expansion {
+            self.instruction(&format!("mov.b16 %h2, {constant}"));
+            self.instruction(&format!("fma.rn.bf16 %h0, {operands}"));
+        } else if op == "fma" {
+            self.instruction(&format!("fma.rn.{ty} %h0, %h0, %h1, %h2"));
+        } else {
+            self.instruction(&format!("{op}.rn.{ty} %h0, %h0, %h1"));
+        }
+    }
+
     /// Writes a call of one.
     pub fn builtin(
         &mut self,
@@ -117,11 +154,44 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         let result = self.register(local)?;
         let given: Vec<Class> = values.iter().map(|value| value.class).collect();
 
+        if let Builtin::Narrow(ty) | Builtin::Widen(ty) | Builtin::Half { ty, .. } = builtin {
+            if ty == "bf16" && matches!(self.module.target, Target::Sm70) {
+                return Err(String::from("BF16 requires sm_80 or newer. Use --target sm_80 for those GPUs."));
+            }
+            self.uses_half = true;
+        }
         match (builtin, result) {
             (Builtin::Register(register), Some((to, Class::Int(IntTy::U32)))) if given.is_empty() => {
                 self.instruction(&format!("mov.u32 {to}, {register}"));
             }
             (Builtin::SyncThreads, None) if given.is_empty() => self.instruction("bar.sync 0"),
+            (Builtin::Narrow(ty), Some((to, Class::Int(IntTy::U16))))
+                if matches!(given.as_slice(), [Class::Float(Format::Binary32)]) =>
+            {
+                self.instruction(&format!("cvt.rn.{ty}.f32 %h0, {}", values[0].text));
+                self.instruction(&format!("cvt.u32.u16 {to}, %h0"));
+            }
+            (Builtin::Widen(ty), Some((to, Class::Float(Format::Binary32))))
+                if matches!(given.as_slice(), [Class::Int(IntTy::U16)]) =>
+            {
+                self.instruction(&format!("cvt.u16.u32 %h0, {}", values[0].text));
+                if ty == "bf16" {
+                    // BF16 is the high half of f32. Preserve even the sign and payload of a NaN.
+                    self.instruction(&format!("mov.b32 {to}, {{0, %h0}}"));
+                } else {
+                    self.instruction(&format!("cvt.f32.f16 {to}, %h0"));
+                }
+            }
+            (Builtin::Half { op, ty }, Some((to, Class::Int(IntTy::U16))))
+                if given.len() == (if op == "fma" { 3 } else { 2 })
+                    && given.iter().all(|it| *it == Class::Int(IntTy::U16)) =>
+            {
+                for (i, value) in values.iter().enumerate() {
+                    self.instruction(&format!("cvt.u16.u32 %h{i}, {}", value.text));
+                }
+                self.half_arithmetic(op, ty);
+                self.instruction(&format!("cvt.u32.u16 {to}, %h0"));
+            }
             (Builtin::SharedMemory, Some((to, Class::Pointer))) if given.is_empty() => {
                 self.module.uses_shared_memory = true;
                 self.instruction(&format!("mov.u64 {to}, {SHARED}"));

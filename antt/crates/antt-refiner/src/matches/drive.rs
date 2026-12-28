@@ -1284,6 +1284,8 @@ impl Judge<'_, '_, '_> {
         }
         cx = self.el.in_a_copy(cx);
         cx = self.el.a_new_leaf(cx);
+        let level = |el: &El, x: X| el.matches.store.binders[x.0 as usize].level;
+        self.el.note_the_places(cx, &leaf.nodes.label, level);
         cx = self.el.beneath_a_form(cx, clause.whose);
         let places = leaf.covers.iter().map(|it| size_of_val(&it.0.path[..]));
         self.el.m.holds_beside(places.sum());

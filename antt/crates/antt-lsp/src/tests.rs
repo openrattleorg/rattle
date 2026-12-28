@@ -397,6 +397,20 @@ fn positions_convert_both_ways_in_utf16_units() {
 }
 
 #[test]
+fn columns_stop_before_the_entire_line_ending() {
+    for n in [0, 1, 1023, 1024, 1025, 2049] {
+        for ending in ["\n", "\r\n"] {
+            let text = format!("{}{ending}𝕀{ending}", "a".repeat(n));
+            let idx = LineIndex::new(&text);
+            assert_eq!(idx.offset(0, n as u32), n);
+            assert_eq!(idx.offset(0, 9999), n);
+            assert_eq!(idx.position(n + ending.len() - 1), (0, n as u32));
+            assert_eq!(idx.offset(1, 9999), n + ending.len() + 4);
+        }
+    }
+}
+
+#[test]
 fn editor_ranges_follow_mixed_line_endings() {
     let (out, clean) = session(&[
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -1924,6 +1938,12 @@ fn what_a_glob_brings_has_a_key_of_its_own() {
 #[test]
 fn uris_and_paths() {
     use crate::server::{path_to_uri, uri_to_path};
+    for escape in ["%+1", "%G0", "%0", "%"] {
+        assert_eq!(
+            uri_to_path(&format!("file:///a{escape}")),
+            format!("/a{escape}")
+        );
+    }
     assert_eq!(uri_to_path("file:///a/b%20c.antt"), "/a/b c.antt");
     // (RFC 8089 §2: the authority may be left out, empty or `localhost`, and all three name the same file)
     assert_eq!(uri_to_path("file:/a/b%20c.antt"), "/a/b c.antt");
@@ -1945,6 +1965,13 @@ fn uris_and_paths() {
 #[test]
 fn a_drive_letter_is_part_of_the_path() {
     use crate::server::{path_to_uri, uri_to_path};
+    for path in ["C:/", "C:/..", "C:/dir/../.."] {
+        assert_eq!(uri_to_path(&path_to_uri(path)), "C:/");
+    }
+    assert_eq!(
+        uri_to_path(&path_to_uri(r"C:\dir/../../file.antt")),
+        "C:/file.antt"
+    );
     assert_eq!(uri_to_path("file:///C:/a/b%20c.antt"), "C:/a/b c.antt");
     assert_eq!(uri_to_path("file:///c%3A/a.antt"), "c:/a.antt");
     assert_eq!(path_to_uri("C:\\a\\b c.antt"), "file:///C%3A/a/b%20c.antt");

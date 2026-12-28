@@ -648,3 +648,213 @@ for text in 'fn main( {}' 'fn main() { let = 1; }'; do
     ! lint broken.rs
     grep -qF "this doesn't parse" printed
 done
+
+# How code is written, in both kinds of file.
+for file in style.rs style.rt; do
+    cat > $file <<'END'
+pub struct Point { pub x: u32, pub y: u32 }
+pub fn early(it: u32) -> u32 {
+    return it;
+    drop(it);
+}
+pub fn turns(all: &[u32]) -> u32 {
+    for &it in all { continue; drop(it) }
+    let mut sum = 0;
+    while (sum < 3) { sum += 1; }
+    if (sum == 4) { sum = 5 }
+    for it in (0u32.max(sum)..9) { sum += it }
+    match (sum) { 3 | _ => {} }
+    let twice = (sum * 2);
+    return (twice);
+}
+pub fn answers(it: u32, mut place: Point) -> bool {
+    place.x = place.x;
+    let x = it;
+    let made = Point { x: x, y: place.y };
+    let same = it - it;
+    let is_big = if made.x > same { true } else { false };
+    if is_big { if made.y > 3 { return false; } }
+    if is_big { drop(made) } else { if it > 4 { drop(made) } }
+    is_big && is_big
+}
+pub fn once(all: &[u32]) -> u32 {
+    for &it in all { drop(it); return 1; }
+    while all.len() > 5 { break; }
+    loop { return 2; }
+}
+pub fn nothing() -> () {}
+pub const NAME: &'static str = "a";
+pub static OTHER: &'static [u32] = &[1];
+pub fn after_item() -> u32 {
+    return 1;
+    fn helper() {}
+    ;
+    drop(1);
+}
+pub fn after_item_only() -> u32 {
+    return 2;
+    fn helper() {}
+    ;
+}
+END
+    finds $file \
+        "$file:4:5 warning: unreachable statement [unreachable_code]" \
+        "$file:7:32 warning: unreachable expression [unreachable_code]" \
+        "$file:9:11 warning: unnecessary parentheses around \`while\` condition [unused_parens]" \
+        "$file:10:8 warning: unnecessary parentheses around \`if\` condition [unused_parens]" \
+        "$file:11:15 warning: unnecessary parentheses around \`for\` iterator expression [unused_parens]" \
+        "$file:12:11 warning: unnecessary parentheses around \`match\` scrutinee expression [unused_parens]" \
+        "$file:12:19 warning: \`_\` matches whatever the other patterns do [clippy::wildcard_in_or_patterns]" \
+        "$file:13:17 warning: unnecessary parentheses around assigned value [unused_parens]" \
+        "$file:14:5 warning: unneeded \`return\` [clippy::needless_return]" \
+        "$file:14:12 warning: unnecessary parentheses around \`return\` value [unused_parens]" \
+        "$file:17:5 warning: this gives a variable or a field its own value [clippy::self_assignment]" \
+        "$file:19:24 warning: the field's name is enough here: \`x\` [clippy::redundant_field_names]" \
+        "$file:20:16 warning: both sides of this operator are the same [clippy::eq_op]" \
+        "$file:21:18 warning: this \`if\` gives its condition's value or the opposite [clippy::needless_bool]" \
+        "$file:22:5 warning: this \`if\` has only another \`if\` in it, and \`&&\` can join them [clippy::collapsible_if]" \
+        "$file:23:35 warning: this \`else { if .. }\` can be written as \`else if ..\` [clippy::collapsible_else_if]" \
+        "$file:24:5 warning: both sides of this operator are the same [clippy::eq_op]" \
+        "$file:27:5 warning: this loop never gets to a second turn [clippy::never_loop]" \
+        "$file:28:5 warning: this loop never gets to a second turn [clippy::never_loop]" \
+        "$file:29:5 warning: this loop never gets to a second turn [clippy::never_loop]" \
+        "$file:31:21 warning: a function gives \`()\` without saying so [clippy::unused_unit]" \
+        "$file:32:18 warning: a reference in a constant's type is \`'static\` anyway [clippy::redundant_static_lifetimes]" \
+        "$file:33:20 warning: a reference in a static's type is \`'static\` anyway [clippy::redundant_static_lifetimes]" \
+        "$file:38:5 warning: unreachable statement [unreachable_code]"
+
+    cat > names$file <<'END'
+pub struct point_a;
+pub enum Kind { first, Second, Third_One }
+pub trait shape {}
+pub type pair = (u32, u32);
+pub fn makeIt(someValue: u32) -> u32 { let otherValue = someValue; otherValue }
+pub const limit: u32 = 1;
+pub static Place: u32 = 2;
+pub mod Inner { }
+pub fn OtherName(SomeValue: u32, _someValue: u32) -> u32 { SomeValue + _someValue }
+pub trait Drawer { fn draw(SomeValue: u32); }
+pub fn localNames() -> u32 { let mut _someValue = 1; _someValue += 1; _someValue }
+END
+    finds names$file \
+        "names$file:1:12 warning: type \`point_a\` should have a name \`LikeThis\` [non_camel_case_types]" \
+        "names$file:2:17 warning: variant \`first\` should have a name \`LikeThis\` [non_camel_case_types]" \
+        "names$file:2:32 warning: variant \`Third_One\` should have a name \`LikeThis\` [non_camel_case_types]" \
+        "names$file:3:11 warning: trait \`shape\` should have a name \`LikeThis\` [non_camel_case_types]" \
+        "names$file:4:10 warning: type \`pair\` should have a name \`LikeThis\` [non_camel_case_types]" \
+        "names$file:5:8 warning: function \`makeIt\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:5:15 warning: variable \`someValue\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:5:44 warning: variable \`otherValue\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:6:11 warning: constant \`limit\` should have a name \`LIKE_THIS\` [non_upper_case_globals]" \
+        "names$file:7:12 warning: static \`Place\` should have a name \`LIKE_THIS\` [non_upper_case_globals]" \
+        "names$file:8:9 warning: module \`Inner\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:9:8 warning: function \`OtherName\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:9:18 warning: variable \`SomeValue\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:9:34 warning: variable \`_someValue\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:10:28 warning: variable \`SomeValue\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:11:8 warning: function \`localNames\` should have a name \`like_this\` [non_snake_case]" \
+        "names$file:11:38 warning: variable \`_someValue\` should have a name \`like_this\` [non_snake_case]"
+
+    # None of these may be warned about.
+    cat > fine$file <<'END'
+pub struct Point { pub x: u32 }
+#[repr(C)]
+pub struct point_c { pub x: u32 }
+pub struct A1_2;
+#[no_mangle]
+pub extern "C" fn exportedName() {}
+extern "C" { fn otherName(); }
+#[allow(non_camel_case_types, non_snake_case)]
+pub mod Quiet { pub struct quiet; pub fn Loud() {} }
+#[allow(nonstandard_style)]
+pub fn Quiet_too() {}
+#[allow(clippy::needless_return, clippy::style)]
+pub fn kept(it: bool) -> bool { return it; }
+#[allow(clippy::all, unused)]
+pub fn all_kept(it: u32) -> u32 { if (it - it == 1) { loop { return 3; } } return 4; drop(it) }
+#[allow(clippy::correctness, clippy::complexity)]
+pub fn some_kept(it: u32) -> bool { if it / it > 0 { true } else { false } }
+#[allow(unused_parens, unreachable_code)]
+pub fn others_kept(it: u32) -> u32 { if (it > 1) { return 1; drop(it) } 2 }
+pub fn items() -> u32 {
+    if later() > 1 { return 1; }
+    return later();
+    fn later() -> u32 { 2 }
+}
+pub fn conditions(it: u32) -> u32 {
+    #[cfg(any())]
+    if it > 1 { return 2; }
+    #[cfg(all())]
+    return it;
+    #[cfg(any())]
+    drop(it);
+}
+pub fn groups(one: u32, two: u32) -> u32 {
+    if (one + two) * 2 > 3 { return (one + 1) * 2; }
+    if (one == two) == (two == 5) { return 0; }
+    while (Point { x: one }).x > 9 {}
+    let long = (one
+        + two);
+    let (first, second) = (one, two);
+    let only = (one,);
+    match (first, second) { (3, _) => long, (_, 4) | (5, _) => only.0, _ => (2) + 1 }
+}
+pub fn asks(it: f64, all: &mut Vec<u32>, i: usize, j: usize) -> bool {
+    all[i] = all[j];
+    let same = next(all) - next(all);
+    let point = Point { x: same };
+    let other = Point { x: point.x };
+    if it != it { return other.x == point.x; }
+    if i > 1 {
+        // This comment has nowhere else to go.
+        if j > 1 { return true; }
+    }
+    if i > 2 { if j > 2 { return true; } else { return false; } }
+    if let Some(1) = all.pop() { if j > 5 { return true; } }
+    if i > 3 { false } else if j > 3 { true } else { false }
+}
+fn next(all: &mut Vec<u32>) -> u32 { all.pop().unwrap_or(0) }
+pub fn loops(all: &[u32]) -> u32 {
+    for &it in all { if it > 3 { return it; } }
+    for &it in all { if it > 3 { continue; } return it; }
+    loop { if all.len() > 3 { break; } }
+    'outer: loop { loop { if all.is_empty() { break 'outer; } } }
+    let unit: fn() = || ();
+    unit();
+    3
+}
+macro_rules! next_turn { () => { continue; } }
+pub fn opaque_loop() {
+    loop {
+        next_turn!();
+        break;
+    }
+}
+pub struct Named;
+pub const LIMIT: u32 = 3;
+pub fn pattern_names(Named: Named, LIMIT: u32) {
+    drop((Named, LIMIT));
+}
+pub fn nested_opaque_loop() {
+    loop {
+        assert!(next_turn!());
+        break;
+    }
+}
+#[repr(/* ] */ C)]
+pub struct ffi_type { pub x: u32 }
+mod values { pub const SOME_VALUE: u32 = 1; }
+use values::SOME_VALUE as someValue;
+pub fn imported_pattern(value: u32) -> u32 {
+    match value { someValue => someValue, _ => 2 }
+}
+pub fn borrows() -> i32 {
+    let cell = std::cell::RefCell::new(1);
+    return *cell.borrow();
+}
+pub fn temporary_bool(cell: &std::cell::RefCell<bool>, other: bool) -> (bool, bool) {
+    (if *cell.borrow() { true } else { false }, other)
+}
+END
+    finds fine$file
+done

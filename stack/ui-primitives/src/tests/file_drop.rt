@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+use super::{attr, nodes, with_role};
+use crate::file_drop::{File, FileDrop};
+use ui::a11y::{focus_order, Role};
+use ui::element::Element;
+
+fn file(name: &str, kind: &str, size: u64) -> File {
+    File::new(name, kind, size)
+}
+
+fn view(drop: &FileDrop) -> Element {
+    drop.view("Documents", "Choose files", "Remove").unwrap()
+}
+
+#[test]
+fn states_move_through_idle_dragged_accepted_and_refused() {
+    let mut drop = FileDrop::new("docs");
+    assert_eq!(attr(&view(&drop), &vec![], "data-state").as_deref(), Some("idle"));
+
+    drop.drag_over();
+    assert!(drop.is_dragged_over());
+    assert_eq!(attr(&view(&drop), &vec![], "data-state").as_deref(), Some("dragged-over"));
+    drop.leave();
+    assert_eq!(attr(&view(&drop), &vec![], "data-state").as_deref(), Some("idle"));
+
+    drop.drag_over();
+    assert!(drop.drop(vec![file("note.txt", "text/plain", 12)]));
+    assert!(drop.is_accepted());
+    assert_eq!(attr(&view(&drop), &vec![], "data-state").as_deref(), Some("accepted"));
+    assert_eq!(drop.message(), "1 file ready.");
+
+    drop.drag_over();
+    drop.cancel();
+    assert_eq!(attr(&view(&drop), &vec![], "data-state").as_deref(), Some("idle"));
+
+    let mut bad = FileDrop::new("docs").kinds(&["image/png"]);
+    assert!(!bad.drop(vec![file("song.mp3", "audio/mpeg", 12)]));
+    assert!(bad.is_refused());
+    assert_eq!(attr(&view(&bad), &vec![], "data-state").as_deref(), Some("refused"));
+    assert_eq!(bad.message(), "song.mp3: this file type is not allowed.");
+}
+
+#[test]
+fn type_count_and_size_limits_are_checked_with_a_clear_message() {
+    let mut drop = FileDrop::new("docs").kinds(&["image/png", ".jpg", "image/*"]).max_count(2).max_size(10);
+
+    assert!(!drop.choose(vec![file("song.mp3", "audio/mpeg", 1)]));
+    assert!(drop.is_refused());
+    assert_eq!(drop.message(), "song.mp3: this file type is not allowed.");
+    assert!(drop.files().is_empty());
+
+    assert!(!drop.choose(vec![file("big.png", "image/png", 11)]));
+    assert_eq!(drop.message(), "big.png: this file is too large.");
+
+    assert!(drop.choose(vec![file("a.png", "image/png", 1)]));
+    assert!(drop.choose(vec![file("b.jpg", "image/jpeg", 2)]));
+    assert_eq!(drop.files().len(), 2);
+    assert!(!drop.choose(vec![file("c.png", "image/png", 1)]));
+    assert_eq!(drop.message(), "At most 2 files can be chosen.");
+    assert_eq!(drop.files().len(), 2, "a refused file is not added");
+
+    let mut one = FileDrop::new("docs").max_count(1);
+    assert!(!one.drop(vec![file("a.txt", "text/plain", 1), file("b.txt", "text/plain", 1)]));
+    assert_eq!(one.message(), "At most 1 file can be chosen.");
+
+    let mut empty = FileDrop::new("docs");
+    assert!(!empty.drop(Vec::new()));
+    assert_eq!(empty.message(), "No file was chosen.");
+}
+
+#[test]
+fn chosen_files_are_a_list_with_a_remove_button_for_each() {
+    let mut drop = FileDrop::new("docs");
+    drop.choose(vec![file("a.txt", "text/plain", 1), file("b.txt", "text/plain", 2)]);
+    assert_eq!(drop.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), vec!["a.txt", "b.txt"]);
+
+    let before = view(&drop);
+    let buttons = with_role(&before, Role::Button);
+    assert_eq!(buttons.iter().map(|button| button.name.as_str()).collect::<Vec<_>>(), vec!["Remove a.txt", "Remove b.txt"]);
+
+    assert!(drop.remove(0));
+    assert_eq!(drop.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), vec!["b.txt"]);
+    assert!(!drop.remove(5));
+    let after = view(&drop);
+    let buttons = with_role(&after, Role::Button);
+    assert_eq!(buttons.iter().map(|button| button.name.as_str()).collect::<Vec<_>>(), vec!["Remove b.txt"]);
+
+    assert!(drop.remove(0));
+    assert!(drop.files().is_empty());
+    assert_eq!(attr(&view(&drop), &vec![], "data-state").as_deref(), Some("idle"));
+}
+
+#[test]
+fn a_real_file_button_is_always_there_and_the_list_is_announced() {
+    let mut drop = FileDrop::new("docs").kinds(&["image/*"]).max_count(2);
+    let idle = view(&drop);
+    // The real file input is always there, named and keyboard-focusable.
+    let input = with_role(&idle, Role::TextBox);
+    assert_eq!(input.len(), 1);
+    assert_eq!(input[0].name, "Choose files");
+    assert_eq!(attr(&idle, &input[0].path, "type").as_deref(), Some("file"));
+    assert_eq!(attr(&idle, &input[0].path, "accept").as_deref(), Some("image/*"));
+    assert_eq!(attr(&idle, &input[0].path, "multiple").as_deref(), Some(""));
+
+    let stops = focus_order(&idle);
+    assert_eq!(stops.len(), 1, "only the file button before any file is chosen");
+    assert_eq!(stops[0], input[0].path);
+
+    // The status message is a live region.
+    let status = with_role(&idle, Role::Status);
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].name, "");
+
+    drop.choose(vec![file("a.png", "image/png", 1), file("b.png", "image/png", 2)]);
+    let chosen = view(&drop);
+    let stops = focus_order(&chosen);
+    let names: Vec<String> = nodes(&chosen).into_iter().filter(|node| stops.contains(&node.path)).map(|node| node.name).collect();
+    assert_eq!(names, vec!["Choose files", "Remove a.png", "Remove b.png"]);
+    let status = with_role(&chosen, Role::Status);
+    assert_eq!(status[0].children.is_empty(), false, "the accepted message is announced");
+    assert_eq!(super::at(&chosen, &status[0].path).children(), [super::text("2 files ready.")]);
+
+    let list = with_role(&chosen, Role::List);
+    assert_eq!(list.len(), 1);
+    let items = with_role(&chosen, Role::ListItem);
+    assert_eq!(items.len(), 2);
+}

@@ -1,0 +1,142 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The command line, and the files.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::{names, write};
+
+/// The largest source file that is read.
+const MAX_FILE: u64 = 8 << 20;
+
+#[derive(Debug, PartialEq)]
+pub struct Options {
+    /// The crate's folder, or its root file.
+    pub place: String,
+    pub output: Option<String>,
+    /// Whether the output is only compared with what would be written.
+    pub verify: bool,
+}
+
+/// The command line after the program's name.
+pub fn arguments(words: &[String]) -> Result<Options, String> {
+    let mut options = Options { place: String::new(), output: None, verify: false };
+    let mut at = 0;
+    while at < words.len() {
+        let word = words[at].as_str();
+        at += 1;
+        match word {
+            "-o" | "--output" => {
+                let Some(value) = words.get(at) else { return Err(format!("{word} needs a file")) };
+                at += 1;
+                options.output = Some(value.clone());
+            }
+            "--verify" => options.verify = true,
+            _ if word.starts_with('-') => return Err(format!("unknown option {word}")),
+            _ if !options.place.is_empty() => return Err("more than one crate".to_string()),
+            _ => options.place = word.to_string(),
+        }
+    }
+    if options.place.is_empty() {
+        return Err("no crate".to_string());
+    }
+    if options.verify && options.output.is_none() {
+        return Err("--verify needs the header, as --output".to_string());
+    }
+    Ok(options)
+}
+
+fn resolve_stepwise(root_dir: &Path, file: &Path) -> Result<Option<PathBuf>, String> {
+    let mut cur = PathBuf::new();
+    for component in file.components() {
+        let is_cur = matches!(component, std::path::Component::CurDir)
+            || matches!(component, std::path::Component::Normal(s) if s == ".");
+        let is_parent = matches!(component, std::path::Component::ParentDir)
+            || matches!(component, std::path::Component::Normal(s) if s == "..");
+        if is_cur {
+            continue;
+        }
+        if is_parent {
+            // Resolve before stepping up so Windows does not collapse missing or symlinked directories lexically.
+            let parent = match fs::canonicalize(&cur) {
+                Ok(parent) => parent,
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(None),
+                Err(error) => return Err(format!("{}: {error}", file.display())),
+            };
+            if !parent.starts_with(root_dir) {
+                return Err(format!("{}: leaves the crate", file.display()));
+            }
+            if !fs::metadata(&parent).map_err(|error| format!("{}: {error}", file.display()))?.is_dir() {
+                return Ok(None);
+            }
+            cur = parent;
+            if !cur.pop() {
+                return Ok(None);
+            }
+        } else {
+            cur.push(component);
+        }
+    }
+    match fs::canonicalize(&cur) {
+        Ok(real) => Ok(Some(real)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => Err(format!("{}: {error}", file.display())),
+    }
+}
+
+fn read_under(root_dir: &Path, file: &Path) -> Result<Option<String>, String> {
+    let Some(real) = resolve_stepwise(root_dir, file)? else { return Ok(None) };
+    if !real.starts_with(root_dir) {
+        return Err(format!("{}: leaves the crate", file.display()));
+    }
+    // Check before opening so a FIFO inside the crate cannot block `open`.
+    if !fs::metadata(&real).map_err(|error| format!("{}: {error}", file.display()))?.is_file() {
+        return Ok(None);
+    }
+    let mut opened = fs::File::open(&real).map_err(|error| format!("{}: {error}", file.display()))?;
+    let meta = opened.metadata().map_err(|error| format!("{}: {error}", file.display()))?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > MAX_FILE {
+        return Err(format!("{}: larger than {MAX_FILE} bytes", file.display()));
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut opened, &mut text).map_err(|error| format!("{}: {error}", file.display()))?;
+    Ok(Some(text))
+}
+
+/// The crate's root file and its name, which is its folder's.
+fn root(place: &Path) -> Result<(PathBuf, String), String> {
+    let full = place.canonicalize().map_err(|error| format!("{}: {error}", place.display()))?;
+    let (file, folder) = if full.is_file() {
+        let source = full.parent().unwrap_or(Path::new("")).to_path_buf();
+        let folder = if source.ends_with("src") { source.parent().map(|folder| folder.to_path_buf()).unwrap_or(source) } else { source };
+        (full, folder)
+    } else {
+        let roots = ["src/lib.rt", "src/lib.rt", "src/main.rt", "src/main.rt"];
+        let file = roots.iter().map(|root| full.join(root)).find(|file| file.is_file());
+        (file.ok_or_else(|| format!("{}: no src/lib.rt or src/lib.rt", place.display()))?, full)
+    };
+    let name = folder.file_name().map(|name| name.to_string_lossy().replace('-', "_")).unwrap_or_default();
+    Ok((file, name))
+}
+
+pub fn generate(place: &Path) -> Result<write::Written, String> {
+    let (file, name) = root(place)?;
+    let raw_dir = file.parent().unwrap_or(Path::new(""));
+    let source_dir = fs::canonicalize(raw_dir).map_err(|error| format!("{}: {error}", raw_dir.display()))?;
+    let written = write::header(&names::read_crate(&file, &|path| read_under(&source_dir, path))?, &name);
+    if written.functions == 0 && written.left_out.is_empty() {
+        return Err(format!("{}: it exports no function, which `#[unsafe(no_mangle)]` on an `extern \"C\" fn` does", place.display()));
+    }
+    Ok(written)
+}
+
+/// Whether `path` already has `header`. Git may have changed the ends of its lines.
+pub fn verify(path: &str, header: &str) -> Result<(), String> {
+    let there = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    if there.replace("\r\n", "\n") == header { Ok(()) } else { Err(format!("{path} isn't what the crate exports now, so write it again")) }
+}

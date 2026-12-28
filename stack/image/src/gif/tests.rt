@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+use super::decode;
+use crate::{Error, Format};
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+fn px(hexes: &str) -> Vec<u8> {
+    hexes.split(',').map(|n| n.trim().parse::<u8>().unwrap()).collect()
+}
+
+#[test]
+fn a_gif_with_a_global_colour_table_reads_its_first_frame() {
+    let file = hex(concat!(
+        "47494638376106000500840000c8f064a0f06478f064c8b464a0b46478b46450f06450b46428f064",
+        "00f06428b46400b464c87864a07864787864507864287864007864c83c64a03c64783c64c80064a0",
+        "0064780064503c64500064283c64003c642800640000640000000000002c00000000060005000008",
+        "24003b70c870c142850d1a30509820210284070e1a3058a0e0400102031220302020008080003b"
+    ));
+    let (format, image) = crate::decode(&file).unwrap();
+    assert_eq!(format, Format::Gif);
+    assert_eq!((image.width(), image.height()), (6, 5));
+    assert_eq!(&image.pixels()[..20], &[0, 0, 100, 255, 40, 0, 100, 255, 80, 0, 100, 255, 120, 0, 100, 255, 160, 0, 100, 255]);
+}
+
+#[test]
+fn an_interlaced_gif_reads_all_pixels() {
+    let file = hex(concat!(
+        "474946383761040004008100000a141e28323c46505a646e782c000000000400040000080f000104",
+        "103060e0000004051e1c1810003b"
+    ));
+    let image = decode(&file).unwrap();
+    assert_eq!((image.width(), image.height()), (4, 4));
+    let expected = px("10,20,30,255,40,50,60,255,70,80,90,255,100,110,120,255,40,50,60,255,70,80,90,255,100,110,120,255,10,20,30,255,70,80,90,255,100,110,120,255,10,20,30,255,40,50,60,255,100,110,120,255,10,20,30,255,40,50,60,255,70,80,90,255");
+    assert_eq!(image.pixels(), &expected[..]);
+}
+
+#[test]
+fn a_transparent_gif_keeps_alpha() {
+    let file = hex(concat!(
+        "47494638396102000200810000ff000000ff000000ff00000021f90401000002002c000000000200",
+        "020000080700010410002020003b"
+    ));
+    let image = decode(&file).unwrap();
+    assert_eq!((image.width(), image.height()), (2, 2));
+    let expected = px("255,0,0,255,0,255,0,255,0,0,255,0,255,0,0,255");
+    assert_eq!(image.pixels(), &expected[..]);
+}
+
+#[test]
+fn a_local_colour_table_and_frame_smaller_than_the_screen_are_read() {
+    // Screen 4x3, blue background, local colour table (red, green), frame 2x1 at (1,1).
+    let file = hex(concat!(
+        "474946383961040003008001000000000000ff2c010001000200010080ff000000ff000202440a00",
+        "3b"
+    ));
+    let image = decode(&file).unwrap();
+    assert_eq!((image.width(), image.height()), (4, 3));
+    let expected = px("0,0,255,255,0,0,255,255,0,0,255,255,0,0,255,255,0,0,255,255,255,0,0,255,0,255,0,255,0,0,255,255,0,0,255,255,0,0,255,255,0,0,255,255,0,0,255,255");
+    assert_eq!(image.pixels(), &expected[..]);
+}
+
+#[test]
+fn a_damaged_gif_is_an_error_and_never_a_panic() {
+    let good = hex(concat!(
+        "47494638376106000500840000c8f064a0f06478f064c8b464a0b46478b46450f06450b46428f064",
+        "00f06428b46400b464c87864a07864787864507864287864007864c83c64a03c64783c64c80064a0",
+        "0064780064503c64500064283c64003c642800640000640000000000002c00000000060005000008",
+        "24003b70c870c142850d1a30509820210284070e1a3058a0e0400102031220302020008080003b"
+    ));
+    for cut in 0..good.len() {
+        let _ = decode(&good[..cut]);
+    }
+    assert!(matches!(decode(&[]), Err(Error::Truncated)));
+}

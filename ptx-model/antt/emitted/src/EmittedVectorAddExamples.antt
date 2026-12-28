@@ -1,0 +1,298 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXEmitted.Emitted use Instr, Thread, initial-thread, word32
+from PTXEmitted.Emitted.Instr use add32, cvtaLocal, ldF32
+from PTXEmitted.EmittedVectorAdd use
+    Config, Launch, Point, cell, emitted-code, environment, run, start, tick
+from PTXEmitted.EmittedVectorAddStatement use
+    Aligned, Holds, InGrid, Separate, reads, turn-count, writes
+from PTXModel.Interleaving use Access, Event, NoConflicts
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use ltb-eq-true_iff
+from native.List use set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.List.Memᴰ use head, tail
+from std.Logic use inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+abbrev rounds : ℕ → List Point → List Point
+rounds zero turn-order = []
+rounds (suc k) turn-order = turn-order ++ rounds k turn-order
+
+abbrev all-valid : ℕ → Bool
+all-valid _ = true
+
+abbrev initial : Config ℕ
+initial = start λ (x : ℕ). x
+
+abbrev example-launch : Launch
+example-launch = record {
+  a = 4;
+  b = 4;
+  out = 18446744073709551612;
+  n = 2;
+  n-fits = (ltb-eq-true_iff 2 4294967296).0 refl;
+  blocks = 2;
+  threads = 2;
+}
+
+aligned-example : Aligned example-launch
+aligned-example = (refl, refl, refl)
+
+valid-example : Holds example-launch all-valid
+valid-example i small = (refl, refl, refl)
+
+fits-example : example-launch.blocks * example-launch.threads ≤ 4294967296
+fits-example = omega
+
+in-range-order : InGrid [ (1, 1), (0, 1), (1, 0), (0, 0) ] example-launch
+in-range-order = ((omega, omega), ((omega, omega), ((omega, omega), ((omega, omega), tt))))
+
+-- Expose the two concrete indices so the checker can compute the addresses.
+below-two : (i : ℕ) → i < 2 → (P : ℕ → Type 0) → P 0 → P 1 → P i
+below-two zero small P p0 p1 = p0
+below-two (suc zero) small P p0 p1 = p1
+below-two (suc (suc j)) small P p0 p1 = absurd omega
+
+abbrev Apart : ℕ → ℕ → Type 0
+Apart i j =
+    (cell example-launch.out i ≢ cell example-launch.a j)
+    × (cell example-launch.out i ≢ cell example-launch.b j)
+
+separate-example : Separate example-launch
+separate-example i j hi hj =
+    below-two i hi (λ (k : ℕ). Apart k j) (below-two j hj (Apart 0) (omega, omega) (omega, omega))
+      (below-two j hj (Apart 1) (omega, omega) (omega, omega))
+
+abbrev output-pair : Option (Config ℕ) → Option (ℕ × ℕ)
+output-pair none = none
+output-pair (some s) = some (s.mem 18446744073709551612, s.mem 0)
+
+wraps-and-completes :
+    output-pair (
+      run ◌+◌ emitted-code example-launch all-valid
+        (rounds 45 [ (1, 1), (0, 1), (1, 0), (0, 0) ])
+        initial)
+    ≡ some (8, 16)
+wraps-and-completes = refl
+
+abbrev two-active : Launch
+two-active = record example-launch { blocks = 1 }
+
+abbrev short-order : List Point
+short-order = rounds 20 [ (0, 1), (0, 0) ] ++ rounds 24 [ (0, 0) ] ++ rounds 25 [ (0, 1) ]
+
+abbrev full-order : List Point
+full-order = short-order ++ [ (0, 0) ]
+
+abbrev halted-flags : List ℕ → Option (Config ℕ) → Option (List Bool)
+halted-flags indices none = none
+halted-flags indices (some s) = some (map (λ i. (s.locals i).halted) indices)
+
+short-counts :
+    (turn-count two-active (0, 0) short-order ≡ 44)
+    × (turn-count two-active (0, 1) short-order ≡ 45)
+short-counts = (refl, refl)
+
+full-counts :
+    (turn-count two-active (0, 0) full-order ≡ 45) × (turn-count two-active (0, 1) full-order ≡ 45)
+full-counts = (refl, refl)
+
+short-does-not-halt :
+    halted-flags [ 0, 1 ] (run ◌+◌ emitted-code two-active all-valid short-order initial)
+    ≡ some [ false, true ]
+short-does-not-halt = refl
+
+full-halts :
+    halted-flags [ 0, 1 ] (run ◌+◌ emitted-code two-active all-valid full-order initial)
+    ≡ some [ true, true ]
+full-halts = refl
+
+past-end-needs-23 :
+    (halted-flags
+        [ 2 ]
+        (run ◌+◌ emitted-code example-launch all-valid (rounds 22 [ (1, 0) ]) initial)
+      ≡ some [ false ])
+    × (halted-flags
+          [ 2 ]
+          (run ◌+◌ emitted-code example-launch all-valid (rounds 23 [ (1, 0) ]) initial)
+        ≡ some [ true ])
+past-end-needs-23 = (refl, refl)
+
+unaligned-refuses :
+    run ◌+◌ emitted-code (record example-launch { a = 5 }) all-valid (rounds 29 [ (0, 0) ]) initial
+    ≡ none
+unaligned-refuses = refl
+
+bad-cell-refuses :
+    run ◌+◌ emitted-code example-launch (λ _. false) (rounds 29 [ (0, 0) ]) initial ≡ none
+bad-cell-refuses = refl
+
+abbrev writes-log : List Event → List (ℕ × ℕ)
+writes-log [] = []
+writes-log (e ∷ rest) =
+    cond e.access.write ((e.thread, e.access.cell) ∷ writes-log rest) (writes-log rest)
+
+abbrev stores : Option (Config ℕ) → List (ℕ × ℕ)
+stores none = []
+stores (some s) = writes-log s.events
+
+alias-changes-result :
+    elim (run ◌+◌ emitted-code
+      (record example-launch { out = 12; a = 8; b = 8 })
+      all-valid
+      (rounds 45 [ (0, 0) ] ++ rounds 45 [ (0, 1) ])
+      initial) [ none ↦ none | some s ↦ some (s.mem 16) ]
+    ≡ some 32
+alias-changes-result = refl
+
+abbrev too-large : Launch
+too-large = record example-launch {
+  n = 1;
+  n-fits = (ltb-eq-true_iff 1 4294967296).0 refl;
+  blocks = 65537;
+  threads = 65536;
+}
+
+wrapped-index-writes-twice :
+    stores (run ◌+◌ emitted-code too-large all-valid (rounds 45 [ (0, 0), (65536, 0) ]) initial)
+    ≡ [ (4294967296, 18446744073709551612), (0, 18446744073709551612) ]
+wrapped-index-writes-twice = refl
+
+-- The product is 2^32 - 1 and the next lane makes the addition wrap.
+abbrev add-wrap : Launch
+add-wrap = record too-large { blocks = 65538; threads = 65535 }
+
+wraps-at-add :
+    stores (run ◌+◌ emitted-code add-wrap all-valid (rounds 45 [ (0, 0), (65537, 1) ]) initial)
+    ≡ [ (4294967296, 18446744073709551612), (0, 18446744073709551612) ]
+wraps-at-add = refl
+
+-- If both y dimensions are 1, the x coordinate pair identifies a lane.
+-- A second y row would give another physical lane the same environment.
+-- Run two independent locals under that same environment through the store.
+abbrev solo : ℕ → ℕ → Option (Thread ℕ × (ℕ → ℕ) × Option Access)
+solo zero row = some (initial-thread 0, λ x. x, none)
+solo (suc k) row = elim (solo k row) [
+  | none ↦ none
+  | some state ↦ tick ◌+◌ emitted-code (environment example-launch (0, 0)) all-valid state.0 state.1
+]
+
+abbrev own-store : ℕ → Option ℕ
+own-store row = elim (solo 44 row) [
+  | none ↦ none
+  | some state ↦ elim state.2 [
+    | none ↦ none
+    | some access ↦ cond access.write (some access.cell) none
+  ]
+]
+
+two-rows-collide :
+    ◌≡◌ {A = Option ℕ × Option ℕ}
+      (own-store 0, own-store 1)
+      (some 18446744073709551612, some 18446744073709551612)
+two-rows-collide = refl
+
+out-of-grid-writes :
+    stores (
+      run ◌+◌ emitted-code
+        (record example-launch { blocks = 1; threads = 1 })
+        all-valid
+        (rounds 45 [ (0, 1) ])
+        initial)
+    ≡ [ (1, 0) ]
+out-of-grid-writes = refl
+
+oversized-length : word32 4294967296 ≡ 0
+oversized-length = refl
+
+unfinished :
+    output-pair (run ◌+◌ emitted-code example-launch all-valid [] initial)
+    ≡ some (18446744073709551612, 0)
+unfinished = refl
+
+append-in-grid : (order after : List Point)
+    → InGrid order example-launch
+    → InGrid after example-launch
+    → InGrid (order ++ after) example-launch
+append-in-grid [] after within remaining = remaining
+append-in-grid (q ∷ order) after within remaining =
+    (within.0, append-in-grid order after within.1 remaining)
+
+rounds-in-grid : (n : ℕ) (order : List Point)
+    → InGrid order example-launch
+    → InGrid (rounds n order) example-launch
+rounds-in-grid zero order within = tt
+rounds-in-grid (suc n) order within =
+    append-in-grid order (rounds n order) within (rounds-in-grid n order within)
+
+abbrev two-writers : List Instr
+two-writers = set emitted-code 19 (add32 5 1 4)
+
+abbrev reads-output : List Instr
+reads-output = set emitted-code 28 (ldF32 0 5)
+
+abbrev write-order : List Point
+write-order = rounds 44 [ (0, 1), (1, 0) ]
+
+abbrev read-order : List Point
+read-order = rounds 44 [ (0, 0), (0, 1) ]
+
+write-order-in-grid : InGrid write-order example-launch
+write-order-in-grid = rounds-in-grid 44 [ (0, 1), (1, 0) ] ((omega, omega), ((omega, omega), tt))
+
+read-order-in-grid : InGrid read-order example-launch
+read-order-in-grid = rounds-in-grid 44 [ (0, 0), (0, 1) ] ((omega, omega), ((omega, omega), tt))
+
+abbrev trace : Option (Config ℕ) → List Event
+trace none = []
+trace (some final) = final.events
+
+abbrev access : ℕ → Access → Event
+access thread action = record { thread = thread; access = action }
+
+abbrev writes-conflict-log : List Event
+writes-conflict-log = [ access 2 (writes 0), access 1 (writes 0), access 2 (reads 8),
+    access 1 (reads 8), access 2 (reads 8), access 1 (reads 8) ]
+
+abbrev reads-conflict-log : List Event
+reads-conflict-log = [ access 1 (writes 0), access 0 (writes 18446744073709551612),
+    access 1 (reads 8), access 0 (reads 4), access 1 (reads 18446744073709551612),
+    access 0 (reads 18446744073709551612) ]
+
+-- This is the same aligned, separate and valid launch as the clean run and
+-- both orders are in its grid. Thus these are counterexamples inside the
+-- hypotheses, rather than proof breakage at a particular rewrite.
+two-writers-trace :
+    trace (run ◌+◌ two-writers example-launch all-valid write-order initial) ≡ writes-conflict-log
+two-writers-trace = refl
+
+two-writers-refutes-no-conflicts :
+    NoConflicts (trace (run ◌+◌ two-writers example-launch all-valid write-order initial)) → ⊥
+two-writers-refutes-no-conflicts claim =
+    subst NoConflicts two-writers-trace claim (access 2 (writes 0)) (access 1 (writes 0))
+      (head refl) (tail (head refl)) omega refl (inr refl)
+
+reads-output-trace :
+    trace (run ◌+◌ reads-output example-launch all-valid read-order initial) ≡ reads-conflict-log
+reads-output-trace = refl
+
+reads-output-refutes-no-conflicts :
+    NoConflicts (trace (run ◌+◌ reads-output example-launch all-valid read-order initial)) → ⊥
+reads-output-refutes-no-conflicts claim =
+    subst NoConflicts reads-output-trace claim (access 1 (reads 18446744073709551612))
+      (access 0 (writes 18446744073709551612)) (tail (tail (tail (tail (head refl)))))
+      (tail (head refl)) omega refl (inr refl)
+
+numeric-local-conversion-refused :
+    tick ◌+◌
+      [ cvtaLocal 0 0 ]
+      (environment example-launch (0, 0))
+      all-valid
+      (initial-thread 0)
+      (λ (x : ℕ). x)
+    ≡ none
+numeric-local-conversion-refused = refl

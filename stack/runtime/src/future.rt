@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+//! Combinators that wait for several futures at once: `join`, `join_all`,
+//! `select` and `select_all`.
+//!
+//! Owns: polling several futures together on this thread, returning all
+//! outputs or the first output, and dropping losing futures. Never absorbs:
+//! spawning tasks or waiting on timers and sockets, which stay in
+//! `executor`, `time` and `reactor`.
+//!
+//! # Cancel safety
+//!
+//! `select` and `select_all` **drop** every future that did not finish
+//! first, right where it waits. Before passing a future to `select`,
+//! `select_all` or `timeout`, check whether dropping it loses work:
+//!
+//! | Operation | Cancel-safe? | When dropped early |
+//! |---|---|---|
+//! | `sleep`, `sleep_until` | Yes | Removes the timer waker; no work is lost. |
+//! | `yield_now` | Yes | Holds only a boolean flag. |
+//! | `JoinHandle` | Yes (with caveat) | The spawned task keeps running; only this handle to its output is dropped. |
+//! | `TcpListener::accept` | Yes | Forgets the reactor wait; a queued connection stays in the OS listen queue. |
+//! | `TcpStream::read` | Yes | Forgets the reactor wait before any bytes are taken from the socket. |
+//! | `TcpStream::write` | Yes | Forgets the reactor wait before any bytes are written to the socket. |
+//! | `TcpStream::read_to_end` | Partial | Keeps bytes already appended to `out`; the stream is not yet at EOF. |
+//! | `TcpStream::read_exact` | No | May have already read part of `buffer` before waiting. |
+//! | `TcpStream::write_all` | No | May have already written part of `bytes` before waiting. |
+//! | `TcpStream::connect` | No | Leaves the helper thread running its blocking connect and discards its result. |
+//! | `timeout` | Only if inner is | Drops both the timer and the inner future. |
+//! | `join`, `join_all` | No | Drops every branch, losing outputs that already finished. |
+//! | `select`, `select_all` | Only if all are | Drops every branch that did not finish first. |
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
+
+/// The output of [`select`]: whichever branch finished first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Either<A, B> {
+    /// The first future finished first.
+    Left(A),
+    /// The second future finished first.
+    Right(B),
+}
+
+/// Waits for both `first` and `second` on this thread and returns both
+/// outputs once both finish. Neither future is polled again after it
+/// returns `Poll::Ready`; both futures are dropped when `join` returns.
+///
+/// Not cancel-safe: dropping `join` drops both futures, including one that
+/// already finished, so its output is lost.
+pub async fn join<A: Future, B: Future>(first: A, second: B) -> (A::Output, B::Output) {
+    let mut first = std::pin::pin!(first);
+    let mut second = std::pin::pin!(second);
+    let mut first_out = None;
+    let mut second_out = None;
+    std::future::poll_fn(move |cx| {
+        if first_out.is_none()
+            && let Poll::Ready(value) = first.as_mut().poll(cx)
+        {
+            first_out = Some(value);
+        }
+        if second_out.is_none()
+            && let Poll::Ready(value) = second.as_mut().poll(cx)
+        {
+            second_out = Some(value);
+        }
+        if first_out.is_some() && second_out.is_some() {
+            Poll::Ready((first_out.take().unwrap(), second_out.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+enum JoinSlot<F: Future> {
+    Pending(Pin<Box<F>>),
+    Done(F::Output),
+    Taken,
+}
+
+/// Waits for every future in `futures` on this thread and returns their
+/// outputs in input order. Each future is dropped as soon as it returns
+/// `Poll::Ready` and is never polled again. An empty iterator returns an
+/// empty `Vec` immediately.
+///
+/// Not cancel-safe: dropping `join_all` drops every remaining future and
+/// loses outputs that already finished.
+pub async fn join_all<I>(futures: I) -> Vec<<I::Item as Future>::Output>
+where
+    I: IntoIterator,
+    I::Item: Future,
+{
+    let mut slots: Vec<JoinSlot<I::Item>> = futures.into_iter().map(|future| JoinSlot::Pending(Box::pin(future))).collect();
+    let mut remaining = slots.len();
+    std::future::poll_fn(move |cx| {
+        for slot in &mut slots {
+            let ready = match slot {
+                JoinSlot::Pending(future) => match future.as_mut().poll(cx) {
+                    Poll::Ready(value) => Some(value),
+                    Poll::Pending => None,
+                },
+                JoinSlot::Done(_) | JoinSlot::Taken => None,
+            };
+            if let Some(value) = ready {
+                *slot = JoinSlot::Done(value);
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            let outputs = slots
+                .iter_mut()
+                .map(|slot| match std::mem::replace(slot, JoinSlot::Taken) {
+                    JoinSlot::Done(value) => value,
+                    _ => unreachable!(),
+                })
+                .collect();
+            Poll::Ready(outputs)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Waits for whichever of `first` or `second` finishes first on this thread
+/// and **drops the losing future** immediately where it waits.
+///
+/// Alternates which branch is polled first after each pending poll so
+/// neither branch starves when both become ready together. Each call begins
+/// with `first`, so in a loop pass the timer or the stop signal as `first`:
+/// a `first` that is always ready means `second` is never polled.
+///
+/// Cancel-safe only if both `first` and `second` are cancel-safe; see the
+/// [module documentation](self#cancel-safety).
+pub async fn select<A: Future, B: Future>(first: A, second: B) -> Either<A::Output, B::Output> {
+    let mut first = std::pin::pin!(first);
+    let mut second = std::pin::pin!(second);
+    let mut first_turn = true;
+    std::future::poll_fn(move |cx| {
+        let outcome = if first_turn {
+            if let Poll::Ready(value) = first.as_mut().poll(cx) {
+                Some(Either::Left(value))
+            } else if let Poll::Ready(value) = second.as_mut().poll(cx) {
+                Some(Either::Right(value))
+            } else {
+                None
+            }
+        } else if let Poll::Ready(value) = second.as_mut().poll(cx) {
+            Some(Either::Right(value))
+        } else if let Poll::Ready(value) = first.as_mut().poll(cx) {
+            Some(Either::Left(value))
+        } else {
+            None
+        };
+        match outcome {
+            Some(value) => Poll::Ready(value),
+            None => {
+                first_turn = !first_turn;
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+/// Waits for the first future in `futures` to finish on this thread,
+/// returns `(output, index)`, and **drops every losing future** immediately
+/// where it waits.
+///
+/// Rotates the starting index after each pending poll so no branch starves
+/// when several become ready together. Each call begins with index `0`, so
+/// in a loop put the timer or the stop signal there.
+///
+/// Panics if `futures` is empty.
+///
+/// Cancel-safe only if every future in `futures` is cancel-safe; see the
+/// [module documentation](self#cancel-safety).
+pub async fn select_all<I>(futures: I) -> (<I::Item as Future>::Output, usize)
+where
+    I: IntoIterator,
+    I::Item: Future,
+{
+    let mut futures: Vec<Pin<Box<I::Item>>> = futures.into_iter().map(Box::pin).collect();
+    assert!(!futures.is_empty(), "runtime: select_all with no futures");
+    let mut start = 0usize;
+    std::future::poll_fn(move |cx| {
+        let len = futures.len();
+        for offset in 0..len {
+            let index = (start + offset) % len;
+            if let Poll::Ready(value) = futures[index].as_mut().poll(cx) {
+                return Poll::Ready((value, index));
+            }
+        }
+        start = (start + 1) % len;
+        Poll::Pending
+    })
+    .await
+}

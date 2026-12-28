@@ -2,7 +2,7 @@
 rem Copyright 2026 Open Rattle contributors
 rem SPDX-License-Identifier: Apache-2.0
 rem cargo-rattle.cmd: runs the Python program beside it from a Command Prompt, as `cargo-rattle new hello`.
-rem (`cargo rattle ...` needs cargo-rattle.exe instead: see windows\launcher.rs.)
+rem (`cargo rattle ...` cannot start it: Cargo finds no .cmd.)
 rem
 rem Python is looked for in `python\` beside this file, then py.exe, then python.exe, in the folders of PATH
 rem only. `where` and a bare name also look in the current folder first, which would let a project that

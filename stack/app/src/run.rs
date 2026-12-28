@@ -52,12 +52,15 @@ pub fn create(parent: &Path, name: &str) -> io::Result<PathBuf> {
 
 /// The router `serve` uses: every request goes to the files of `dir`, and a
 /// path that ends in `/` to that folder's `index.html`. Each page gets
-/// `watch::SCRIPT_TAG`, and `/__app/reload.js` and `/__app/changes` (the
+/// `watch::script_tag`, and `/__app/reload.js` and `/__app/changes` (the
 /// events of `watch`, looked for every `POLL`) make it reload as `dir` changes.
 pub fn router(dir: &Path) -> io::Result<Router<Handler>> {
     let files = Files::new(dir, "")?;
     let root = fs::canonicalize(dir)?;
+    let watched = root.clone();
     let handler = move |call: &Call| {
+        // Before the page is read, so that an edit from here on is a change to it.
+        let mark = watch::mark(&snapshot(&watched));
         let response = match page::with_index(&call.request.path) {
             Some(index) => {
                 let mut request = call.request.clone();
@@ -66,7 +69,7 @@ pub fn router(dir: &Path) -> io::Result<Router<Handler>> {
             }
             None => files.respond(call.request),
         };
-        with_reload(response)
+        with_reload(response, &mark)
     };
     let script = |_: &Call| {
         Response::new(200)
@@ -78,7 +81,10 @@ pub fn router(dir: &Path) -> io::Result<Router<Handler>> {
             })
             .unwrap_or_else(|_| Response::new(500))
     };
-    let changes = move |_: &Call| changes(root.clone(), POLL);
+    let changes = move |call: &Call| {
+        let seen = call.request.query.as_deref().and_then(|query| query.strip_prefix("seen="));
+        changes(root.clone(), POLL, seen)
+    };
     Ok(Router::new()
         .route("GET", "/__app/reload.js", Box::new(script) as Handler)
         .route("GET", "/__app/changes", Box::new(changes) as Handler)
@@ -92,11 +98,14 @@ pub const POLL: Duration = Duration::from_millis(250);
 /// page goes out as it is.
 pub const MAX_PAGE: usize = 4 << 20;
 
-/// A whole HTML page (200) with `watch::SCRIPT_TAG` put in, and with nothing
+/// A whole HTML page (200) with the `watch::script_tag` of `mark` put in, and with nothing
 /// that lets a browser keep it, since it must ask again after each change.
 /// Any other answer is `response` as it was.
-pub fn with_reload(response: Response) -> Response {
-    let html = response.headers().iter().any(|(n, v)| n.eq_ignore_ascii_case("content-type") && v.starts_with("text/html"));
+pub fn with_reload(response: Response, mark: &str) -> Response {
+    let html = response.headers().iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("content-type")
+            && v.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("text/html"))
+    });
     if response.status != 200 || !html || !response.is_streamed() {
         return response;
     }
@@ -117,7 +126,7 @@ pub fn with_reload(response: Response) -> Response {
         Ok(out) => out,
         Err(_) => return Response::new(500),
     };
-    out.body = watch::inject(&text).into_bytes();
+    out.body = watch::inject(&text, mark).into_bytes();
     out
 }
 
@@ -149,15 +158,19 @@ pub fn snapshot(dir: &Path) -> Snapshot {
 
 /// The event stream of `/__app/changes`: a comment at once, then the
 /// events of each change to `dir`, looked for every `poll`, and a comment
-/// every 15 seconds so a closed page ends the stream.
-pub fn changes(dir: PathBuf, poll: Duration) -> Response {
+/// every 15 seconds so a closed page ends the stream. `page` is the
+/// `watch::mark` that the page carries: where the files changed since, it is
+/// told to reload at once.
+pub fn changes(dir: PathBuf, poll: Duration, page: Option<&str>) -> Response {
     let mut seen = snapshot(&dir);
+    let missed = page.is_some_and(|mark| mark != watch::mark(&seen));
     let mut started = false;
     let mut quiet = Duration::ZERO;
     let pieces = std::iter::from_fn(move || {
         if !started {
             started = true;
-            return Some(Ok(b": watching\n\n".to_vec()));
+            let first = if missed { watch::events(&[watch::Change::Reload]) } else { ": watching\n\n".to_string() };
+            return Some(Ok(first.into_bytes()));
         }
         loop {
             std::thread::sleep(poll);
@@ -526,7 +539,6 @@ fn tool(program: &str, args: &[&OsStr]) -> Result<(), String> {
 }
 
 /// Looks for the tools a build needs, on this machine.
-#[cfg(panic = "unwind")]
 pub fn doctor() -> Result<Vec<doctor::Finding>, String> {
     let system = if cfg!(target_os = "macos") {
         doctor::System::Mac
@@ -535,48 +547,30 @@ pub fn doctor() -> Result<Vec<doctor::Finding>, String> {
     } else {
         doctor::System::Other
     };
-    // A folder of its own, also for each of two calls at once: `create_dir` fails if someone else made it first.
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    let scratch = std::env::temp_dir().join(format!("app-doctor-{}-{call}", std::process::id()));
-    fs::create_dir(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
     let chrome = std::env::var("CHROME").ok();
-    let findings = doctor::examine(system, chrome.as_deref(), &mut |ask| start(ask, &scratch));
-    let _ = fs::remove_dir_all(&scratch);
-    Ok(findings)
+    let mut refused = None;
+    let findings = doctor::examine(system, chrome.as_deref(), &mut |ask| {
+        start(ask).unwrap_or_else(|e| {
+            refused = Some(e);
+            doctor::Answer::Absent
+        })
+    });
+    match refused {
+        Some(e) => Err(format!("cannot look for the tools, since this program cannot start another one here: {e}")),
+        None => Ok(findings),
+    }
 }
 
-/// Rattle's standard library, whose panics abort, can't start a program.
-#[cfg(not(panic = "unwind"))]
-pub fn doctor() -> Result<Vec<doctor::Finding>, String> {
-    Err("doctor starts other programs, which an app command built with Rattle can't do yet: build it with rustc".into())
-}
-
-/// Starts one program, and waits for it. What it compiles goes into `scratch`.
-#[cfg(panic = "unwind")]
-fn start(ask: &doctor::Ask, scratch: &Path) -> doctor::Answer {
-    use std::process::{Command, Stdio};
-    let mut command = Command::new(ask.program);
-    command.args(ask.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if !ask.source.is_empty() {
-        command.arg("-o").arg(scratch.join("made"));
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return doctor::Answer::Absent,
-        Err(e) => return doctor::Answer::Failed(e.to_string()),
-    };
-    if let Some(mut input) = child.stdin.take() {
-        // A program that ends without reading its input is judged by how it ends.
-        let _ = input.write_all(ask.source.as_bytes());
-    }
-    match child.wait_with_output() {
+/// Starts one program, and waits for it. An error is a system or a standard library that starts none.
+fn start(ask: &doctor::Ask) -> io::Result<doctor::Answer> {
+    Ok(match std::process::Command::new(ask.program).args(ask.args).output() {
         Ok(done) if done.status.success() => doctor::Answer::Said(String::from_utf8_lossy(&done.stdout).into_owned()),
         Ok(done) => {
             let said = if done.stderr.is_empty() { done.stdout } else { done.stderr };
             doctor::Answer::Failed(String::from_utf8_lossy(&said).into_owned())
         }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => return Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => doctor::Answer::Absent,
         Err(e) => doctor::Answer::Failed(e.to_string()),
-    }
+    })
 }

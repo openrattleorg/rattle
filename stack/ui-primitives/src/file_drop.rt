@@ -1,0 +1,273 @@
+//! A zone where files can be dropped or chosen with a real file button.
+//! The button is always there, so the same choice works by keyboard. The
+//! zone moves through idle, dragged over, accepted and refused; type,
+//! count and size limits are checked and a clear message says what is
+//! wrong. Chosen files stay in a list, each with a remove button.
+
+#![dialect(Rust)]
+
+use crate::part::Part;
+use ui::element::{BuildError, Element};
+
+/// A file offered to the zone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+}
+
+impl File {
+    /// A file with its name, media type and size in bytes.
+    pub fn new(name: &str, kind: &str, size: u64) -> File {
+        File { name: name.to_string(), kind: kind.to_string(), size: size }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Idle,
+    DraggedOver,
+    Accepted,
+    Refused,
+}
+
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            State::Idle => "idle",
+            State::DraggedOver => "dragged-over",
+            State::Accepted => "accepted",
+            State::Refused => "refused",
+        }
+    }
+}
+
+/// A drop zone with a real file button and a list of chosen files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDrop {
+    id: String,
+    kinds: Vec<String>,
+    max_count: usize,
+    max_size: u64,
+    state: State,
+    chosen: Vec<File>,
+    message: String,
+}
+
+impl FileDrop {
+    /// An empty drop zone with no limits.
+    pub fn new(id: &str) -> FileDrop {
+        FileDrop {
+            id: id.to_string(),
+            kinds: Vec::new(),
+            max_count: 0,
+            max_size: 0,
+            state: State::Idle,
+            chosen: Vec::new(),
+            message: String::new(),
+        }
+    }
+
+    /// The allowed file kinds: media types like `image/png`, wildcards
+    /// like `image/*`, or extensions like `.png`. An empty list allows
+    /// every kind.
+    pub fn kinds(mut self, kinds: &[&str]) -> FileDrop {
+        self.kinds = kinds.iter().map(|kind| (*kind).to_string()).collect();
+        self
+    }
+
+    /// The most files the list may hold. Zero means no limit.
+    pub fn max_count(mut self, max: usize) -> FileDrop {
+        self.max_count = max;
+        self
+    }
+
+    /// The largest size for one file, in bytes. Zero means no limit.
+    pub fn max_size(mut self, bytes: u64) -> FileDrop {
+        self.max_size = bytes;
+        self
+    }
+
+    /// The files chosen so far.
+    pub fn files(&self) -> &[File] {
+        &self.chosen
+    }
+
+    /// The current message, empty when there is nothing to report.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn is_dragged_over(&self) -> bool {
+        self.state == State::DraggedOver
+    }
+
+    pub fn is_accepted(&self) -> bool {
+        self.state == State::Accepted
+    }
+
+    pub fn is_refused(&self) -> bool {
+        self.state == State::Refused
+    }
+
+    /// A drag reached the zone.
+    pub fn drag_over(&mut self) {
+        self.state = State::DraggedOver;
+        self.message.clear();
+    }
+
+    /// The drag left the zone.
+    pub fn leave(&mut self) {
+        if self.state == State::DraggedOver {
+            self.state = State::Idle;
+            self.message.clear();
+        }
+    }
+
+    /// The drag was cancelled.
+    pub fn cancel(&mut self) {
+        self.leave();
+    }
+
+    /// Files were dropped on the zone. Returns whether they were accepted.
+    pub fn drop(&mut self, files: Vec<File>) -> bool {
+        self.take(files)
+    }
+
+    /// Files were chosen with the file button. Returns whether they were
+    /// accepted.
+    pub fn choose(&mut self, files: Vec<File>) -> bool {
+        self.take(files)
+    }
+
+    /// Removes the chosen file at `index`. Returns whether one was removed.
+    pub fn remove(&mut self, index: usize) -> bool {
+        if index >= self.chosen.len() {
+            return false;
+        }
+        self.chosen.remove(index);
+        if self.chosen.is_empty() && self.state == State::Accepted {
+            self.state = State::Idle;
+            self.message.clear();
+        }
+        true
+    }
+
+    fn take(&mut self, files: Vec<File>) -> bool {
+        if files.is_empty() {
+            self.state = State::Refused;
+            self.message = "No file was chosen.".to_string();
+            return false;
+        }
+        if self.max_count > 0 && self.chosen.len() + files.len() > self.max_count {
+            self.state = State::Refused;
+            self.message = count_message(self.max_count);
+            return false;
+        }
+        for file in &files {
+            if !self.kind_allowed(file) {
+                self.state = State::Refused;
+                self.message = format!("{}: this file type is not allowed.", file.name);
+                return false;
+            }
+            if self.max_size > 0 && file.size > self.max_size {
+                self.state = State::Refused;
+                self.message = format!("{}: this file is too large.", file.name);
+                return false;
+            }
+        }
+        let count = files.len();
+        self.chosen.extend(files);
+        self.state = State::Accepted;
+        self.message = if count == 1 { "1 file ready.".to_string() } else { format!("{count} files ready.") };
+        true
+    }
+
+    fn kind_allowed(&self, file: &File) -> bool {
+        if self.kinds.is_empty() {
+            return true;
+        }
+        let kind = file.kind.to_ascii_lowercase();
+        let name = file.name.to_ascii_lowercase();
+        self.kinds.iter().any(|allowed| {
+            let allowed = allowed.to_ascii_lowercase();
+            if let Some(prefix) = allowed.strip_suffix("/*") {
+                kind.starts_with(prefix) && kind.as_bytes().get(prefix.len()) == Some(&b'/')
+            } else if allowed.starts_with('.') {
+                name.ends_with(&allowed)
+            } else {
+                kind == allowed
+            }
+        })
+    }
+
+    /// The drop zone named `label`, with a file button named `choose` and
+    /// a remove button named `remove` for each chosen file.
+    pub fn view(&self, label: &str, choose: &str, remove: &str) -> Result<Element, BuildError> {
+        let message_id = format!("{}-message", self.id);
+        let list_id = format!("{}-files", self.id);
+        let accept = self.kinds.join(",");
+        let mut root = Part::new("div", "root")
+            .attr("data-state", self.state.as_str())
+            .child(Part::new("span", "label").text(label).build())
+            .child(
+                Part::new("input", "input")
+                    .attr("type", "file")
+                    .attr("id", &self.id)
+                    .attr("aria-label", choose)
+                    .attr("aria-describedby", &message_id)
+                    .attr_if(!accept.is_empty(), "accept", accept)
+                    .attr_if(self.max_count != 1, "multiple", "")
+                    .build(),
+            )
+            .child(
+                Part::new("div", "zone")
+                    .attr("aria-label", label)
+                    .attr("data-state", self.state.as_str())
+                    .text(label)
+                    .build(),
+            )
+            .child(
+                Part::new("p", "message")
+                    .attr("id", &message_id)
+                    .attr("role", "status")
+                    .attr("aria-live", "polite")
+                    .text(&self.message)
+                    .build(),
+            );
+
+        let items = self.chosen.iter().enumerate().map(|(index, file)| {
+            let item_id = format!("{}-file-{}", self.id, index);
+            Part::new("li", "file")
+                .key(&item_id)
+                .child(Part::new("span", "file-name").text(&file.name).build())
+                .child(
+                    Part::new("button", "remove")
+                        .attr("type", "button")
+                        .attr("aria-label", format!("{remove} {}", file.name))
+                        .attr("aria-controls", &list_id)
+                        .attr("data-index", index.to_string())
+                        .text(remove)
+                        .build(),
+                )
+                .build()
+        });
+        root = root.child(
+            Part::new("ul", "files")
+                .attr("id", &list_id)
+                .attr("aria-label", label)
+                .children(items)
+                .build(),
+        );
+        root.build()
+    }
+}
+
+fn count_message(max: usize) -> String {
+    if max == 1 {
+        "At most 1 file can be chosen.".to_string()
+    } else {
+        format!("At most {max} files can be chosen.")
+    }
+}

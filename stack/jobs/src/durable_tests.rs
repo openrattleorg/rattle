@@ -531,3 +531,226 @@ fn a_long_tail_of_zeros_is_cut_off() {
     std::fs::write(&path, [record, zeros, vec![1]].concat()).unwrap();
     assert!(matches!(Durable::open(&path), Err(Error::Corrupt)));
 }
+
+#[cfg(unix)]
+#[test]
+fn compaction_does_not_follow_a_symlink() {
+    let dir = tempdir("compact-link");
+    let path = dir.join("queue.log");
+    let mut q = Durable::open(&path).unwrap();
+    q.enqueue("a", b"1", 1).unwrap();
+    let other = dir.join("other");
+    std::fs::write(&other, b"precious").unwrap();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".compact");
+    let tmp = PathBuf::from(name);
+    std::os::unix::fs::symlink(&other, &tmp).unwrap();
+    assert!(q.compact().is_err());
+    assert_eq!(std::fs::read(&other).unwrap(), b"precious");
+    // The queue still works, and compacts once the link is gone.
+    q.enqueue("b", b"2", 1).unwrap();
+    std::fs::remove_file(&tmp).unwrap();
+    q.compact().unwrap();
+    drop(q);
+    assert_eq!(Durable::open(&path).unwrap().pending(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_preserves_journal_permissions_and_reuses_leftover_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir("compact-mode");
+    let path = dir.join("queue.log");
+    let mut q = Durable::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    q.enqueue("a", b"secret", 1).unwrap();
+    q.compact().unwrap();
+    let mode = std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // A longer, wider-permission leftover regular `.compact` file is truncated,
+    // restricted back to the journal's mode, and replaced cleanly.
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".compact");
+    let tmp = PathBuf::from(name);
+    std::fs::write(&tmp, vec![b'x'; 4096]).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    q.compact().unwrap();
+    let reused_mode = std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(reused_mode, 0o600);
+    drop(q);
+    assert_eq!(Durable::open(&path).unwrap().pending(), 1);
+    // Fresh-file case with 0700: owner execute bit distinguishes copied mode
+    // from Rust's default 0666 even under a restrictive umask like 077.
+    let exec_path = dir.join("exec.log");
+    let mut eq = Durable::open(&exec_path).unwrap();
+    std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    eq.enqueue("a", b"exec", 1).unwrap();
+    eq.compact().unwrap();
+    let exec_mode = std::fs::symlink_metadata(&exec_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(exec_mode, 0o700);
+    // Symlinked journal: reuse must read the target's mode (0600), not the link's (0777).
+    let target = dir.join("real.log");
+    let link = dir.join("link.log");
+    let tq = Durable::open(&target).unwrap();
+    drop(tq);
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut lq = Durable::open(&link).unwrap();
+    lq.enqueue("a", b"secret", 1).unwrap();
+    let mut link_tmp = link.as_os_str().to_os_string();
+    link_tmp.push(".compact");
+    let link_tmp = PathBuf::from(link_tmp);
+    std::fs::write(&link_tmp, vec![b'x'; 64]).unwrap();
+    std::fs::set_permissions(&link_tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    lq.compact().unwrap();
+    let link_meta = std::fs::symlink_metadata(&link).unwrap();
+    assert!(!link_meta.file_type().is_symlink());
+    assert_eq!(link_meta.permissions().mode() & 0o777, 0o600);
+    // Fresh-file 0660: created without group bits and restored via fchmod so
+    // umask cannot strip group write when groups match (and group bits stay off
+    // if the directory/process group differs).
+    use std::os::unix::fs::MetadataExt;
+    let grp_path = dir.join("grp.log");
+    let mut gq = Durable::open(&grp_path).unwrap();
+    std::fs::set_permissions(&grp_path, std::fs::Permissions::from_mode(0o660)).unwrap();
+    let src_gid = std::fs::symlink_metadata(&grp_path).unwrap().gid();
+    gq.enqueue("a", b"grp", 1).unwrap();
+    gq.compact().unwrap();
+    let grp_meta = std::fs::symlink_metadata(&grp_path).unwrap();
+    let expected = if grp_meta.gid() == src_gid { 0o660 } else { 0o600 };
+    assert_eq!(grp_meta.permissions().mode() & 0o777, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_recovers_read_only_scratch_and_keeps_write_only_working() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir("compact-recover-mode");
+    let path = dir.join("queue.log");
+    let mut q = Durable::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    q.enqueue("a", b"keep", 1).unwrap();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".compact");
+    let tmp = PathBuf::from(name);
+
+    // Read-only leftover (0400) recovers owner-write, replaces journal at 0600.
+    std::fs::write(&tmp, b"stale").unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o400)).unwrap();
+    q.compact().unwrap();
+    assert_eq!(std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(q.pending(), 1);
+
+    // Write-only leftover (0200) stays directly usable without a read-only open.
+    std::fs::write(&tmp, b"writeonly").unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o200)).unwrap();
+    q.compact().unwrap();
+    assert_eq!(std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    drop(q);
+    assert_eq!(Durable::open(&path).unwrap().pending(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_truncates_reused_scratch_file_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir("compact-truncate-reused");
+    let path = dir.join("queue.log");
+    let mut q = Durable::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    q.enqueue("a", b"one", 1).unwrap();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".compact");
+    let tmp = PathBuf::from(name);
+    // Larger leftover bytes would corrupt replay if set_len(0) were skipped.
+    std::fs::write(&tmp, vec![b'z'; 4096]).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    q.compact().unwrap();
+    drop(q);
+    let reopened = Durable::open(&path).unwrap();
+    assert_eq!(reopened.pending(), 1);
+    assert!(std::fs::metadata(&path).unwrap().len() < 4096);
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_refuses_hard_linked_read_only_scratch() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir("compact-hardlink-ro");
+    let path = dir.join("queue.log");
+    let mut q = Durable::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    q.enqueue("a", b"keep", 1).unwrap();
+    let other = dir.join("other.txt");
+    std::fs::write(&other, b"do-not-overwrite").unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o400)).unwrap();
+    // Under root or CAP_DAC_OVERRIDE, 0400 is still writable, bypassing the recovery-only guard.
+    if std::fs::OpenOptions::new().write(true).open(&other).is_ok() {
+        return;
+    }
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".compact");
+    let tmp = PathBuf::from(name);
+    std::fs::hard_link(&other, &tmp).unwrap();
+    assert!(q.compact().is_err());
+    assert_eq!(std::fs::read(&other).unwrap(), b"do-not-overwrite");
+    assert_eq!(std::fs::symlink_metadata(&other).unwrap().permissions().mode() & 0o777, 0o400);
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_allows_mismatched_group_other_bits_matching_journal() {
+    use crate::durable::mismatched_mode_allowed;
+    use std::os::unix::fs::PermissionsExt;
+    // A 0644 journal creates scratch as 0604 when groups differ; retries must accept 0604/0404
+    // while still refusing group bits or extra `other` bits.
+    assert!(mismatched_mode_allowed(0o604, 0o644));
+    assert!(mismatched_mode_allowed(0o404, 0o644));
+    assert!(!mismatched_mode_allowed(0o644, 0o644));
+    assert!(!mismatched_mode_allowed(0o606, 0o644));
+    assert!(!mismatched_mode_allowed(0o604, 0o660));
+    assert!(mismatched_mode_allowed(0o600, 0o660));
+    // Also exercise reusing an empty 0604 leftover for a 0644 journal end-to-end.
+    let dir = tempdir("compact-0644-reuse");
+    let path = dir.join("queue.log");
+    let mut q = Durable::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    q.enqueue("a", b"keep", 1).unwrap();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".compact");
+    let tmp = PathBuf::from(name);
+    std::fs::write(&tmp, b"").unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o604)).unwrap();
+    q.compact().unwrap();
+    assert_eq!(q.pending(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_refuses_recovery_of_broader_read_only_scratch() {
+    use crate::durable::recovery_mode_allowed;
+    use std::os::unix::fs::PermissionsExt;
+    assert!(recovery_mode_allowed(0o400, 0o600));
+    assert!(!recovery_mode_allowed(0o404, 0o600));
+    assert!(!recovery_mode_allowed(0o440, 0o600));
+    assert!(!recovery_mode_allowed(0o404, 0o660));
+    assert!(recovery_mode_allowed(0o404, 0o644));
+    assert!(recovery_mode_allowed(0o440, 0o640));
+    let dir = tempdir("compact-broader-ro");
+    let path = dir.join("queue.log");
+    let mut q = Durable::open(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    q.enqueue("a", b"secret", 1).unwrap();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".compact");
+    let tmp = PathBuf::from(name);
+    std::fs::write(&tmp, b"stale").unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o404)).unwrap();
+    // Skip the permission-dependent chmod assertion under root / CAP_DAC_OVERRIDE.
+    if std::fs::OpenOptions::new().write(true).open(&tmp).is_ok() {
+        return;
+    }
+    assert!(q.compact().is_err());
+    assert_eq!(std::fs::symlink_metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o404);
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"stale");
+}

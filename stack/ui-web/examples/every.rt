@@ -1,0 +1,61 @@
+// Listens for every standard event, on a field and on the form around it
+// (the gestures, which are made of others, are in gestures.rt).
+// Each event is logged in a list with the element that heard it and its
+// typed data; the browser test (stack/ui-web/tests.js) reads that list.
+
+#![dialect(Rust)]
+
+use ui::element::{Element, Node};
+use ui_state::events::data::GestureKind;
+use ui_state::events::{Control, Event, names};
+use ui_state::runtime::{App, Outbox};
+
+struct Every;
+
+fn listening(tag: &str, handler: &str) -> Node {
+    let made = |name: &&str| GestureKind::ALL.iter().any(|kind| kind.name() == *name);
+    names().into_iter().filter(|name| !made(name)).fold(Node::new(tag).unwrap(), |node, name| {
+        node.attr(&format!("data-on-{name}"), handler).unwrap()
+    })
+}
+
+impl App for Every {
+    type State = Vec<String>;
+    type Msg = ();
+
+    fn update(_: &mut Vec<String>, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(log: &mut Vec<String>, name: &str, event: Event<'_>, control: &mut Control, _: &mut Outbox<()>) {
+        log.push(format!("{name} {event:?}"));
+        // The page can see from this that the host is not passive.
+        if matches!(event, Event::Wheel(_)) {
+            control.prevent_default();
+        }
+    }
+
+    fn view(log: &Vec<String>) -> Element {
+        let mut list = Node::new("ol").unwrap();
+        for line in log {
+            list = list.child(Element::node(Node::new("li").unwrap().child(Element::text(line)).unwrap())).unwrap();
+        }
+        let words = Node::new("p").unwrap().child(Element::text("some words")).unwrap();
+        Element::node(
+            listening("form", "form")
+                .child(Element::node(listening("input", "field")))
+                .unwrap()
+                .child(Element::node(words))
+                .unwrap()
+                .child(Element::node(list))
+                .unwrap(),
+        )
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    ui_web::start::<Every>(Vec::new())
+}

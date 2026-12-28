@@ -63,6 +63,7 @@ mod judged;
 pub mod layout;
 mod live_scope;
 pub mod long;
+mod lookup;
 pub mod matter;
 pub mod message;
 pub mod names;

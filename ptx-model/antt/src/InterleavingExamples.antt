@@ -1,0 +1,86 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXModel.Interleaving use Event, Launch, Local, turn-count, vector-run
+unfoldable from PTXModel.Interp use InterpComputes
+unfoldable from PTXModel.Memory use MemoryComputes
+unfoldable from PTXModel.Syntax use SyntaxComputes
+unfoldable from PTXModel.VectorAdd use VectorAddComputes
+from Prim.Native.Nat use suc, zero, ℕ
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev rounds : ℕ → List ℕ → List ℕ
+rounds zero turns = []
+rounds (suc n) turns = turns ++ rounds n turns
+
+abbrev memory-of : Option Launch → Option (List ℕ)
+memory-of run = elim run [ none ↦ none | some s ↦ some s.memory ]
+
+empty : memory-of (vector-run [ 0 ] (rounds 8 [ 0 ]) 0 [ 77 ]) ≡ some [ 77 ]
+unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
+empty = refl
+
+one : memory-of (vector-run [ 0, 1 ] (rounds 11 [ 1, 0 ]) 1 [ 3, 4, 0, 77 ]) ≡ some [ 3, 4, 7, 77 ]
+unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
+one = refl
+
+alternating :
+    memory-of (vector-run [ 0, 1 ] (rounds 11 [ 1, 0 ]) 2 [ 2, 3, 4, 5, 0, 0, 77 ])
+    ≡ some [ 2, 3, 4, 5, 6, 8, 77 ]
+unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
+alternating = refl
+
+abbrev uneven-order : List ℕ
+uneven-order = rounds 6 [ 0 ] ++ rounds 9 [ 1 ] ++ rounds 5 [ 0 ] ++ [ 1, 1 ]
+
+uneven :
+    memory-of (vector-run [ 0, 1 ] uneven-order 2 [ 2, 3, 4, 5, 0, 0, 77 ])
+    ≡ some [ 2, 3, 4, 5, 6, 8, 77 ]
+unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
+uneven = refl
+
+abbrev halted-flags : Option Launch → Option (List Bool)
+halted-flags none = none
+halted-flags (some final) = some (map (λ (t : Local). t.halted) final.locals)
+
+abbrev short-order : List ℕ
+short-order = rounds 6 [ 0 ] ++ rounds 9 [ 1 ] ++ rounds 4 [ 0 ] ++ [ 1, 1 ]
+
+uneven-counts : (turn-count 0 uneven-order ≡ 11) × (turn-count 1 uneven-order ≡ 11)
+uneven-counts = (refl, refl)
+
+short-counts : (turn-count 0 short-order ≡ 10) × (turn-count 1 short-order ≡ 11)
+short-counts = (refl, refl)
+
+uneven-halts :
+    halted-flags (vector-run [ 0, 1 ] uneven-order 2 [ 2, 3, 4, 5, 0, 0, 77 ]) ≡ some [ true, true ]
+unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
+uneven-halts = refl
+
+short-does-not-halt :
+    halted-flags (vector-run [ 0, 1 ] short-order 2 [ 2, 3, 4, 5, 0, 0, 77 ]) ≡ some [ false, true ]
+unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
+short-does-not-halt = refl
+
+past-end-needs-seven :
+    (halted-flags (vector-run [ 1 ] (rounds 6 [ 0 ]) 1 [ 3, 4, 0 ]) ≡ some [ false ])
+    × (halted-flags (vector-run [ 1 ] (rounds 7 [ 0 ]) 1 [ 3, 4, 0 ]) ≡ some [ true ])
+unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
+past-end-needs-seven = (refl, refl)
+
+abbrev writes : List Event → List (ℕ × ℕ)
+writes [] = []
+writes (e ∷ es) = cond e.access.write ((e.thread, e.access.cell) ∷ writes es) (writes es)
+
+-- Two thread positions execute the same kernel index and store to cell two.
+repeated :
+    elim (vector-run [ 0, 0 ] (rounds 11 [ 0, 1 ]) 1 [ 3, 4, 0 ]) [
+      | none ↦ []
+      | some s ↦ writes s.events
+    ]
+    ≡ [ (1, 2), (0, 2) ]
+unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
+repeated = refl

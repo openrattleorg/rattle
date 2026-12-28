@@ -21,8 +21,8 @@ mod layouts;
 mod lifecycle;
 mod gestures;
 mod links;
-// Left out of a build with Rattle, which refuses the type `Mapped<User, str>`: `str` has no size. `panic` is
-// "abort" there, and "unwind" with rustc.
+// Left out of the build: Rattle refuses the type `Mapped<User, str>`, since `str` has no size, and its `panic` is
+// "abort".
 #[cfg(panic = "unwind")]
 mod mapped;
 mod motion;

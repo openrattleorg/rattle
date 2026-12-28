@@ -1,0 +1,275 @@
+#![dialect(Rust)]
+
+//! A plain big-number implementation for the tests of `mont` and `p256`: numbers
+//! are `Vec<u32>` (little-endian words, no zero word at the top), with schoolbook
+//! multiplication and Knuth's algorithm D (TAOCP 4.3.1) for the remainder. It
+//! shares no code and no representation with the limbs of `mont`, and it knows
+//! nothing about the shape of any modulus. Compiled only for tests.
+
+use std::cmp::Ordering;
+
+pub type Big = Vec<u32>;
+
+pub fn trim(mut a: Big) -> Big {
+    while a.last() == Some(&0) {
+        a.pop();
+    }
+    a
+}
+
+pub fn from_le(bytes: &[u8]) -> Big {
+    trim(
+        bytes
+            .chunks(4)
+            .map(|c| {
+                let mut w = [0u8; 4];
+                w[..c.len()].copy_from_slice(c);
+                u32::from_le_bytes(w)
+            })
+            .collect(),
+    )
+}
+
+pub fn from_be(bytes: &[u8]) -> Big {
+    let mut r = bytes.to_vec();
+    r.reverse();
+    from_le(&r)
+}
+
+/// 32 bytes, big-endian. Panics if the number does not fit.
+pub fn to_be32(a: &Big) -> [u8; 32] {
+    assert!(a.len() <= 8, "does not fit 256 bits");
+    let mut out = [0u8; 32];
+    for (i, w) in a.iter().enumerate() {
+        out[28 - 4 * i..32 - 4 * i].copy_from_slice(&w.to_be_bytes());
+    }
+    out
+}
+
+pub fn hex(s: &str) -> Big {
+    from_be(
+        &(0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect::<Vec<u8>>(),
+    )
+}
+
+pub fn cmp(a: &Big, b: &Big) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
+}
+
+pub fn add_big(a: &Big, b: &Big) -> Big {
+    let mut out = Vec::new();
+    let mut carry = 0u64;
+    for i in 0..a.len().max(b.len()) {
+        let t = u64::from(*a.get(i).unwrap_or(&0)) + u64::from(*b.get(i).unwrap_or(&0)) + carry;
+        out.push(t as u32);
+        carry = t >> 32;
+    }
+    out.push(carry as u32);
+    trim(out)
+}
+
+pub fn sub_big(a: &Big, b: &Big) -> Big {
+    assert!(cmp(a, b) != Ordering::Less, "negative result");
+    let mut out = Vec::new();
+    let mut borrow = 0i64;
+    for i in 0..a.len() {
+        let mut t = i64::from(a[i]) - i64::from(*b.get(i).unwrap_or(&0)) - borrow;
+        borrow = i64::from(t < 0);
+        if t < 0 {
+            t += 1 << 32;
+        }
+        out.push(t as u32);
+    }
+    trim(out)
+}
+
+pub fn mul_big(a: &Big, b: &Big) -> Big {
+    let mut out = vec![0u32; a.len() + b.len() + 1];
+    for (i, x) in a.iter().enumerate() {
+        let mut carry = 0u64;
+        for (j, y) in b.iter().enumerate() {
+            let t = u64::from(*x) * u64::from(*y) + u64::from(out[i + j]) + carry;
+            out[i + j] = t as u32;
+            carry = t >> 32;
+        }
+        out[i + b.len()] = carry as u32;
+    }
+    trim(out)
+}
+
+pub fn shl(a: &Big, n: usize) -> Big {
+    let mut out = vec![0u32; n / 32];
+    let b = n % 32;
+    let mut carry = 0u32;
+    for &w in a {
+        out.push(if b == 0 { w } else { (w << b) | carry });
+        carry = if b == 0 { 0 } else { w >> (32 - b) };
+    }
+    out.push(carry);
+    trim(out)
+}
+
+/// The quotient and the remainder of `a / b`, for `b` other than 0.
+pub fn divrem(a: &Big, b: &Big) -> (Big, Big) {
+    assert!(!b.is_empty(), "division by zero");
+    if cmp(a, b) == Ordering::Less {
+        return (Big::new(), a.clone());
+    }
+    if b.len() == 1 {
+        let d = u64::from(b[0]);
+        let mut q = vec![0u32; a.len()];
+        let mut r = 0u64;
+        for i in (0..a.len()).rev() {
+            let cur = (r << 32) | u64::from(a[i]);
+            q[i] = (cur / d) as u32;
+            r = cur % d;
+        }
+        return (trim(q), trim(vec![r as u32]));
+    }
+    // Knuth algorithm D: scale so that the top word of the divisor has its top bit set.
+    let s = b[b.len() - 1].leading_zeros() as usize;
+    let n = b.len();
+    let mut v = shl(b, s);
+    v.resize(n, 0);
+    let mut u = shl(a, s);
+    u.resize(a.len() + 1, 0);
+    let m = a.len() - n;
+    let mut q = vec![0u32; m + 1];
+    let base = 1u64 << 32;
+    for j in (0..=m).rev() {
+        let num = (u64::from(u[j + n]) << 32) | u64::from(u[j + n - 1]);
+        let mut qhat = num / u64::from(v[n - 1]);
+        let mut rhat = num % u64::from(v[n - 1]);
+        while qhat >= base || qhat * u64::from(v[n - 2]) > ((rhat << 32) | u64::from(u[j + n - 2])) {
+            qhat -= 1;
+            rhat += u64::from(v[n - 1]);
+            if rhat >= base {
+                break;
+            }
+        }
+        // u[j..=j+n] -= qhat * v
+        let (mut borrow, mut carry) = (0i64, 0u64);
+        for i in 0..n {
+            let p = qhat * u64::from(v[i]) + carry;
+            carry = p >> 32;
+            let t = i64::from(u[i + j]) - borrow - (p & 0xffff_ffff) as i64;
+            u[i + j] = t as u32;
+            borrow = i64::from(t < 0);
+        }
+        let t = i64::from(u[j + n]) - borrow - carry as i64;
+        u[j + n] = t as u32;
+        if t < 0 {
+            // qhat was one too big: add the divisor back.
+            qhat -= 1;
+            let mut c = 0u64;
+            for i in 0..n {
+                let sum = u64::from(u[i + j]) + u64::from(v[i]) + c;
+                u[i + j] = sum as u32;
+                c = sum >> 32;
+            }
+            u[j + n] = u[j + n].wrapping_add(c as u32);
+        }
+        q[j] = qhat as u32;
+    }
+    // The remainder is u[0..n] shifted back down by s bits.
+    let mut r = Vec::new();
+    for i in 0..n {
+        let hi = if s > 0 && i + 1 < u.len() {
+            u[i + 1] << (32 - s)
+        } else {
+            0
+        };
+        r.push((u[i] >> s) | hi);
+    }
+    (trim(q), trim(r))
+}
+
+pub fn rem(a: &Big, m: &Big) -> Big {
+    divrem(a, m).1
+}
+
+pub fn mul_mod(a: &Big, b: &Big, m: &Big) -> Big {
+    rem(&mul_big(a, b), m)
+}
+
+/// `a^e mod m` by square and multiply over the bits of `e`.
+pub fn pow_mod(a: &Big, e: &Big, m: &Big) -> Big {
+    let mut r = rem(&vec![1u32], m);
+    for i in (0..32 * e.len()).rev() {
+        r = mul_mod(&r, &r, m);
+        if (e[i / 32] >> (i % 32)) & 1 == 1 {
+            r = mul_mod(&r, a, m);
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixed pseudo-random sequence (xorshift64*), so a failure can be repeated.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn big(&mut self, words: usize) -> Big {
+            trim(
+                (0..words)
+                    .map(|_| match self.next() % 4 {
+                        0 => 0,
+                        1 => u32::MAX,
+                        _ => self.next() as u32,
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// The reference of the tests is itself checked: known values, and `q * b + r = a`
+    /// with `r < b` on random numbers of every shape, including the rare case where
+    /// Knuth's `qhat` is one too big and the divisor is added back.
+    #[test]
+    fn the_big_number_reference_is_right() {
+        let p = hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+        let one = vec![1u32];
+        let by_formula = sub_big(
+            &add_big(
+                &add_big(&sub_big(&shl(&one, 256), &shl(&one, 224)), &shl(&one, 192)),
+                &shl(&one, 96),
+            ),
+            &one,
+        );
+        assert_eq!(p, by_formula, "p = 2^256 - 2^224 + 2^192 + 2^96 - 1");
+        // Fermat on a prime: a^(p-1) = 1.
+        assert_eq!(pow_mod(&vec![123456789], &sub_big(&p, &vec![1]), &p), vec![1]);
+        assert_eq!(divrem(&vec![7], &vec![2]), (vec![3], vec![1]));
+        assert_eq!(
+            rem(&shl(&vec![1], 256), &p),
+            hex("00000000fffffffeffffffffffffffffffffffff000000000000000000000001")
+        );
+        let mut rng = Rng(9);
+        for case in 0..4000 {
+            let (la, lb) = (1 + (rng.next() % 16) as usize, 1 + (rng.next() % 9) as usize);
+            let (a, b) = (rng.big(la), rng.big(lb));
+            if b.is_empty() {
+                continue;
+            }
+            let (q, r) = divrem(&a, &b);
+            assert_eq!(cmp(&r, &b), Ordering::Less, "case {case}");
+            assert_eq!(add_big(&mul_big(&q, &b), &r), a, "case {case}: {a:?} / {b:?}");
+        }
+        assert_eq!(to_be32(&hex("0102")), {
+            let mut x = [0u8; 32];
+            x[30] = 1;
+            x[31] = 2;
+            x
+        });
+    }
+}

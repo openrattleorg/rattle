@@ -27,3 +27,4 @@ This compiles a crate, or the top of a program, to an object, for a build with n
 | `worker.rt`, `emitter.rt` | One thread's walk, and the definitions that it makes |
 | `linking.rt`, `declaring.rt`, `shelves.rt` | The object's order, imports and roots |
 | `optimize.rt` | A crate at O3 |
+| `settling.rt` | What the optimizer left of a crate, with fewer tests for a panic that unwinds |

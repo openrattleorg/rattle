@@ -76,6 +76,16 @@ theorem movRegDecodes : decode 0xAA0203E0 = some (.orrReg 0 31 2 0) := by decide
 theorem orrLslAnchor : encode (.orrReg 0 1 2 3) = 0xAA020C20 := by decide -- orr x0, x1, x2, lsl #3
 theorem orrLslDecodes : decode 0xAA020C20 = some (.orrReg 0 1 2 3) := by decide
 
+-- bic x0, x1, x2
+theorem bicRegAnchor : encode (.bicReg 0 1 2 0) = 0x8A220020 := by decide
+theorem bicRegDecodes : decode 0x8A220020 = some (.bicReg 0 1 2 0) := by decide
+-- eon x3, x4, x5, lsl #63
+theorem eonRegAnchor : encode (.eonReg 3 4 5 63) = 0xCA25FC83 := by decide
+theorem eonRegDecodes : decode 0xCA25FC83 = some (.eonReg 3 4 5 63) := by decide
+-- bics x6, x7, x8, lsl #3
+theorem bicsRegAnchor : encode (.bicsReg 6 7 8 3) = 0xEA280CE6 := by decide
+theorem bicsRegDecodes : decode 0xEA280CE6 = some (.bicsReg 6 7 8 3) := by decide
+
 theorem bEqAnchor : encode (.bCond 0 0) = 0x54000000 := by decide -- b.eq .
 theorem bEqDecodes : decode 0x54000000 = some (.bCond 0 0) := by decide
 theorem bNeAnchor : encode (.bCond 1 2) = 0x54000041 := by decide -- b.ne .+8

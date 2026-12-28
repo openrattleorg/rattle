@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the fixed JPEG files of image/src/jpeg/tests.rs, and the pixels
+"""Writes the fixed JPEG files of image/src/jpeg/tests.rt, and the pixels
 Pillow reads from them, into that file between its GENERATED FIXTURES lines.
 
 Each file is written by another encoder: Pillow 13 (libjpeg-turbo), or
@@ -8,7 +8,7 @@ pixels are what Pillow reads, as RGB, turned upright by the EXIF
 orientation as ImageOps.exif_transpose does. Run it again to make them
 anew:
 
-    python3 stack/image/jpeg_fixtures.py [path/to/src/jpeg/tests.rs]
+    python3 stack/image/jpeg_fixtures.py [path/to/src/jpeg/tests.rt]
 """
 
 import io
@@ -21,7 +21,7 @@ import tempfile
 from PIL import Image, ImageDraw, ImageOps
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = os.path.join(HERE, "src", "jpeg", "tests.rs")
+TESTS = os.path.join(HERE, "src", "jpeg", "tests.rt")
 BEGIN = "// BEGIN GENERATED FIXTURES"
 END = "// END GENERATED FIXTURES"
 

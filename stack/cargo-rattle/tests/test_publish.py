@@ -583,6 +583,30 @@ class ArchiveRules(Case):
     def test_two_entries_of_one_name_if_case_is_ignored(self):
         self.check(["parser-0.1.0/a.rt", "parser-0.1.0/A.rt"], "zip-name-duplicate")
 
+    def test_two_folders_of_one_name_if_case_is_ignored(self):
+        self.check(["parser-0.1.0/src/lib.rt", "parser-0.1.0/SRC/more.rt"], "zip-name-duplicate")
+        self.check(["parser-0.1.0/specs/a/x", "parser-0.1.0/specs/a-b/x", "parser-0.1.0/specs/A/y"],
+                   "zip-name-duplicate")
+        status, out, err = self.publish(self.archive(
+            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/src-2/lib.rt", "parser-0.1.0/Src2/lib.rt"]))
+        self.assertEqual(status, 0, out + err)
+
+    def test_a_short_name_of_windows(self):
+        for name in ("LIBRAR~1.RT", "src/library~2.rt", "SRC~1/more.rt"):
+            with self.subTest(name):
+                self.check(["parser-0.1.0/" + name], "zip-name-windows")
+        status, out, err = self.publish(self.archive(
+            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/src/a~b.rt", "parser-0.1.0/src/lib.rt~"]))
+        self.assertEqual(status, 0, out + err)
+
+    def test_a_git_folder(self):
+        for name in (".git/x", "src/.GIT/HEAD", "src/.git"):
+            with self.subTest(name):
+                self.check(["parser-0.1.0/" + name], "zip-name-git")
+        status, out, err = self.publish(self.archive(
+            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/.gitignore", "parser-0.1.0/src/.github"]))
+        self.assertEqual(status, 0, out + err)
+
     def test_a_file_that_is_also_a_folder(self):
         self.check(["parser-0.1.0/a", "parser-0.1.0/a/b"], "zip-name-conflict")
 

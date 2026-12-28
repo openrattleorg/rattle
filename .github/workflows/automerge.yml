@@ -22,7 +22,7 @@ on:
   schedule:
     - cron: "7-59/10 * * * *"
   workflow_run:
-    workflows: [antt, trusted-base]
+    workflows: [antt, trusted-base, queue-hold]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -34,6 +34,30 @@ on:
 permissions: {}
 
 jobs:
+  # Someone put the label `hold` on a pull request (queue-hold.yml).
+  # In a group of its own: it must not wait for a pass of the bot. One run takes out every held one.
+  hold:
+    name: take what is held out of the merge queue
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.name == 'queue-hold' && github.event.workflow_run.display_title == 'label hold'
+    concurrency:
+      group: automerge-hold
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Take them out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AUTOMERGE: ${{ vars.AUTOMERGE }}
+        run: python3 -B .github/scripts/automerge_bot.py hold
   bot:
     name: approve CI, merge, reconcile
     # Only a gate run that passed can make a pull request mergeable. A run

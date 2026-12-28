@@ -89,6 +89,29 @@ theorem andsNegative :
       (fun s => readReg s 0 == 0x8000000000000001 && flagsAre s true false false false) = true :=
   by decide
 
+-- Shifting 3 left by one clears bits 1 and 2 of 15, leaving bits 0 and 3.
+theorem bicShiftsBeforeInverting :
+    check (runN 1 ({ initSt 0 with flags := { n := true, c := true } } |> withReg 1 15
+        |> withReg 2 3 |> withCode 0 (encode (.bicReg 0 1 2 1))))
+      (fun s => readReg s 0 == 9 && flagsAre s true false true false) = true := by decide
+-- Only the top bit survives the shift. Invert, then toggle bit 0.
+theorem eonMaxShift :
+    check (runN 1 ({ initSt 0 with flags := { z := true, v := true } } |> withReg 1 1
+        |> withReg 2 3 |> withCode 0 (encode (.eonReg 0 1 2 63))))
+      (fun s => readReg s 0 == 0x7FFFFFFFFFFFFFFE && flagsAre s false true false true) = true :=
+  by decide
+-- Clearing bit 1 leaves the sign bit and bit 0. C and V are cleared.
+theorem bicsNegative :
+    check (runN 1 ({ initSt 0 with flags := { c := true, v := true } }
+        |> withReg 1 0x8000000000000003 |> withReg 2 1 |> withCode 0 (encode (.bicsReg 0 1 2 1))))
+      (fun s => readReg s 0 == 0x8000000000000001 && flagsAre s true false false false) = true :=
+  by decide
+-- XZR discards the zero result, but the flags still change and SP is untouched.
+theorem bicsZeroToXzr :
+    check (runN 1 ({ initSt 0 with sp := 16, flags := { n := true, c := true, v := true } }
+        |> withReg 1 5 |> withCode 0 (encode (.bicsReg 31 1 1 0))))
+      (fun s => s.sp == 16 && s.pc == 4 && flagsAre s false true false false) = true := by decide
+
 /-! Condition codes: each test against a flag pattern. -/
 
 theorem condEq : condHolds { z := true } 0 = true := by decide

@@ -1,6 +1,6 @@
 # session
 
-Cookies and signed sessions for the Rattle back end. Read a `Cookie` field, write a `Set-Cookie` field, sign a small value so that a browser can carry it, and keep the list of live session ids on the server so a logout can forget a session. The time and the keys are arguments, so the cookie and signing code reads no clock or random source; only `store::create` reads `crypto::random`, for a session id. Tracking: [#277](https://github.com/openrattleorg/rattle/issues/277). It uses [`http`](../http/README.md) for `Request` and `Response`, [`crypto`](../crypto/README.md) for HMAC-SHA-256, the constant-time compare and the random source, and its end-to-end test runs through [`server`](../server/README.md).
+Cookies and signed sessions for the Rattle back end. Read a `Cookie` field, write a `Set-Cookie` field, sign a small value so that a browser can carry it, and keep the list of live session ids on the server so a logout can forget a session. The time and the keys are arguments, so the cookie and signing code reads no clock or random source; only `store::create` reads `crypto::random`, for a session id. Issue: [#277](https://github.com/openrattleorg/rattle/issues/277). It uses [`http`](../http/README.md) for `Request` and `Response`, [`crypto`](../crypto/README.md) for HMAC-SHA-256, the constant-time compare and the random source, and its end-to-end test runs through [`server`](../server/README.md).
 
 | Module | What it does |
 |---|---|

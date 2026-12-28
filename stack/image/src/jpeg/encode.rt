@@ -1,0 +1,398 @@
+//! Writing a JPEG file: baseline, JFIF, 4:2:0 for a colour picture and one
+//! component for a grey one, with Huffman tables made for the picture.
+//!
+//! The blocks are transformed twice: once to count how often each Huffman
+//! symbol comes up, so that the tables can give the frequent ones the
+//! shortest codes (Annex K.2), and once to write them. Doing the arithmetic
+//! twice costs less than keeping every block of a large picture in memory.
+
+use super::meta::ICC_TAG;
+use super::{ZIGZAG, dct};
+use crate::Image;
+
+/// The luminance quantisation table of Annex K.1 (natural order), the one
+/// libjpeg scales by the quality.
+const LUMA: [u16; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51,
+    87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103, 99,
+];
+
+/// The chrominance quantisation table of Annex K.1 (natural order).
+const CHROMA: [u16; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99,
+];
+
+/// The most bytes of ICC profile one APP2 segment holds: the largest
+/// segment, less its length and the 14 bytes that say what it is.
+const ICC_CHUNK: usize = 65_519;
+
+/// The table of Annex K.1 `base` scaled for `quality` (1 to 100) as
+/// libjpeg's `jpeg_quality_scaling` and `jpeg_add_quant_table` do: a
+/// quality `q` under 50 scales by `5000 / q` percent, and from 50 up by
+/// `200 - 2q` percent; each entry becomes `(base × scale + 50) / 100`, kept
+/// within 1 to 255 so that it fits a baseline file. Quality 50 is the table
+/// itself, 100 is all ones.
+fn scaled(base: &[u16; 64], quality: u8) -> [u16; 64] {
+    let q = quality.clamp(1, 100) as u32;
+    let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+    base.map(|b| ((b as u32 * scale + 50) / 100).clamp(1, 255) as u16)
+}
+
+/// The bytes of a baseline JPEG file of `image` at `quality` (1 to 100,
+/// other values taken as the nearest). Alpha is left out, as JPEG has none:
+/// callers should give it opaque pictures. A picture whose pixels are all
+/// grey (red, green and blue equal) is written with one component. The ICC
+/// profile, if any, is written in APP2 segments. `None` for what JPEG
+/// cannot hold: a picture wider or taller than 65535 pixels, or a profile
+/// that needs more than 255 segments (about 16 MB).
+pub(super) fn encode(image: &Image, quality: u8) -> Option<Vec<u8>> {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    if width > 65_535 || height > 65_535 || image.depth() != 8 || image.icc().is_some_and(|icc| icc.len() > 255 * ICC_CHUNK) {
+        return None;
+    }
+    let grey = image.pixels().chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]);
+    let quant = [scaled(&LUMA, quality), scaled(&CHROMA, quality)];
+    let planes = Planes::new(image, grey);
+    let mut counts = [[0u32; 256]; 4];
+    planes.symbols(&quant, |table, symbol, _, _| counts[table][symbol as usize] += 1);
+    let codes: Vec<Code> = counts.iter().map(Code::optimal).collect();
+    let mut bits = BitWriter { out: header(image, grey, &quant, &codes), acc: 0, count: 0 };
+    planes.symbols(&quant, |table, symbol, extra, size| {
+        let (code, len) = codes[table].codes[symbol as usize];
+        bits.put(code as u32, len as u32);
+        bits.put(extra, size);
+    });
+    let mut out = bits.finish();
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    Some(out)
+}
+
+/// One component of the picture to write, padded to whole MCUs by repeating
+/// its last column and row.
+struct Plane {
+    samples: Vec<u8>,
+    width: usize,
+    /// Blocks across and down in each MCU.
+    per: usize,
+    /// Blocks across and down that hold part of the picture. The others in
+    /// an MCU are written as libjpeg writes them: no detail, and the DC of
+    /// the block before, which costs almost nothing.
+    real_across: usize,
+    real_down: usize,
+}
+
+/// The components of the picture to write: Y (or grey), then for colour Cb
+/// and Cr at half size each way.
+struct Planes {
+    planes: Vec<Plane>,
+    mcus_across: usize,
+    mcus_down: usize,
+}
+
+impl Planes {
+    /// The planes of `image`: grey, or YCbCr with the chroma halved.
+    fn new(image: &Image, grey: bool) -> Planes {
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        let mcu = if grey { 8 } else { 16 };
+        let (mcus_across, mcus_down) = (width.div_ceil(mcu), height.div_ceil(mcu));
+        let (pw, ph) = (mcus_across * mcu, mcus_down * mcu);
+        let channels = if grey { 1 } else { 3 };
+        let mut full = vec![vec![0u8; pw * ph]; channels];
+        let pixels = image.pixels();
+        for y in 0..ph {
+            for x in 0..pw {
+                let p = &pixels[(y.min(height - 1) * width + x.min(width - 1)) * 4..][..3];
+                let values = if grey { [p[0], 0, 0] } else { rgb_to_ycc(p[0], p[1], p[2]) };
+                for (plane, value) in full.iter_mut().zip(values) {
+                    plane[y * pw + x] = value;
+                }
+            }
+        }
+        let per = if grey { 1 } else { 2 };
+        let mut full = full.into_iter();
+        let mut planes = Vec::with_capacity(channels);
+        if let Some(samples) = full.next() {
+            let (real_across, real_down) = (width.div_ceil(8), height.div_ceil(8));
+            planes.push(Plane { samples, width: pw, per, real_across, real_down });
+        }
+        for chroma in full {
+            let samples = halve(&chroma, pw, ph, height);
+            planes.push(Plane { samples, width: pw / 2, per: 1, real_across: mcus_across, real_down: mcus_down });
+        }
+        Planes { planes, mcus_across, mcus_down }
+    }
+
+    /// Passes each Huffman symbol of the scan, in order, to `emit`: the
+    /// table (0 and 1 for luma DC and AC, 2 and 3 for chroma), the symbol,
+    /// and the extra bits after it with how many there are.
+    fn symbols(&self, quant: &[[u16; 64]; 2], mut emit: impl FnMut(usize, u8, u32, u32)) {
+        let mut preds = [0i32; 3];
+        for my in 0..self.mcus_down {
+            for mx in 0..self.mcus_across {
+                for (c, plane) in self.planes.iter().enumerate() {
+                    let table = c.min(1);
+                    for by in my * plane.per..(my + 1) * plane.per {
+                        for bx in mx * plane.per..(mx + 1) * plane.per {
+                            let coefs = if bx < plane.real_across && by < plane.real_down {
+                                let at = by * 8 * plane.width + bx * 8;
+                                transform(&plane.samples[at..], plane.width, &quant[table])
+                            } else {
+                                let mut dummy = [0i16; 64];
+                                dummy[0] = preds[c] as i16;
+                                dummy
+                            };
+                            block_symbols(&coefs, &mut preds[c], |t, s, e, n| emit(2 * table + t, s, e, n));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A plane at half its width and height, each sample the average of four,
+/// rounded as libjpeg's `h2v2_downsample` does it (alternately down and up,
+/// so that no direction is favoured). Like libjpeg, it averages only the
+/// rows of the picture (`rows`, the last repeated if odd), and repeats the
+/// last row it made to fill the plane.
+fn halve(plane: &[u8], width: usize, height: usize, rows: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width * height / 4);
+    let made = rows.div_ceil(2);
+    for y in (0..height).step_by(2) {
+        if y / 2 >= made {
+            out.extend_from_within((made - 1) * width / 2..made * width / 2);
+            continue;
+        }
+        let (top, bottom) = (&plane[y * width..][..width], &plane[(y + 1) * width..][..width]);
+        let mut bias = 1;
+        for x in (0..width).step_by(2) {
+            let sum = top[x] as u32 + top[x + 1] as u32 + bottom[x] as u32 + bottom[x + 1] as u32;
+            out.push(((sum + bias) >> 2) as u8);
+            bias ^= 3;
+        }
+    }
+    out
+}
+
+/// One RGB pixel as YCbCr, by the JFIF formulas in libjpeg's fixed point
+/// (`jccolor.c`).
+fn rgb_to_ycc(r: u8, g: u8, b: u8) -> [u8; 3] {
+    const HALF: i32 = 1 << 15;
+    const OFFSET: i32 = 128 << 16;
+    let (r, g, b) = (r as i32, g as i32, b as i32);
+    let y = (19_595 * r + 38_470 * g + 7_471 * b + HALF) >> 16;
+    let cb = (-11_059 * r - 21_709 * g + 32_768 * b + OFFSET + HALF - 1) >> 16;
+    let cr = (32_768 * r - 27_439 * g - 5_329 * b + OFFSET + HALF - 1) >> 16;
+    [y, cb, cr].map(|v| v.clamp(0, 255) as u8)
+}
+
+/// The quantised coefficients of the block at the start of `plane`, in
+/// zigzag order.
+fn transform(plane: &[u8], stride: usize, quant: &[u16; 64]) -> [i16; 64] {
+    let samples: [i32; 64] = std::array::from_fn(|i| plane[(i / 8) * stride + i % 8] as i32 - 128);
+    let natural = dct::forward(&samples, quant);
+    std::array::from_fn(|k| natural[ZIGZAG[k]])
+}
+
+/// The size category of a value, and the bits that write it: the value
+/// itself if positive, else its ones' complement (F.1.2.1).
+fn category(value: i32) -> (u32, u32) {
+    let size = 32 - value.unsigned_abs().leading_zeros();
+    let bits = if value < 0 { (value - 1) as u32 & ((1 << size) - 1) } else { value as u32 };
+    (size, bits)
+}
+
+/// The symbols of one block (F.1.2): its DC difference from `pred`, then
+/// each run of zeros and the coefficient after it, with ZRL for sixteen
+/// zeros and EOB for the zeros at the end. Each goes to `emit` with 0 for
+/// the DC table or 1 for the AC table.
+fn block_symbols(coefs: &[i16; 64], pred: &mut i32, mut emit: impl FnMut(usize, u8, u32, u32)) {
+    let dc = coefs[0] as i32;
+    let (size, bits) = category(dc - *pred);
+    *pred = dc;
+    emit(0, size as u8, bits, size);
+    let mut run = 0;
+    for &coef in &coefs[1..] {
+        if coef == 0 {
+            run += 1;
+            continue;
+        }
+        while run > 15 {
+            emit(1, 0xF0, 0, 0);
+            run -= 16;
+        }
+        let (size, bits) = category(coef as i32);
+        emit(1, (run << 4 | size) as u8, bits, size);
+        run = 0;
+    }
+    if run > 0 {
+        emit(1, 0, 0, 0);
+    }
+}
+
+/// A Huffman table to write: the count of codes of each length 1 to 16 and
+/// the symbols in code order, as DHT holds them, and each symbol's code
+/// and length.
+struct Code {
+    counts: [u8; 16],
+    values: Vec<u8>,
+    codes: [(u16, u8); 256],
+}
+
+impl Code {
+    /// The table that writes symbols counted `freq` times in the fewest
+    /// bits with codes of at most 16 bits and none of all 1 bits, built as
+    /// libjpeg's `jpeg_gen_optimal_table` builds it (Annex K.2).
+    fn optimal(freq: &[u32; 256]) -> Code {
+        // Symbol 256 is a reserved one that takes the all-1 code.
+        let mut freq: Vec<u64> = freq.iter().map(|&f| f as u64).chain([1]).collect();
+        let mut size = [0usize; 257];
+        let mut others = [usize::MAX; 257];
+        // Join the two least frequent trees until one is left; in a tie, the
+        // larger symbol number counts as less frequent.
+        loop {
+            let least =
+                |skip: usize| (0..257).filter(|&i| freq[i] > 0 && i != skip).min_by_key(|&i| (freq[i], 256 - i));
+            let Some(c1) = least(usize::MAX) else { break };
+            let Some(c2) = least(c1) else { break };
+            freq[c1] += freq[c2];
+            freq[c2] = 0;
+            for start in [c1, c2] {
+                let mut c = start;
+                size[c] += 1;
+                while others[c] != usize::MAX {
+                    c = others[c];
+                    size[c] += 1;
+                }
+                if start == c1 {
+                    others[c] = c2;
+                }
+            }
+        }
+        let mut bits = [0usize; 258];
+        for &s in size.iter().filter(|&&s| s > 0) {
+            bits[s] += 1;
+        }
+        // Shorten codes over 16 bits: a pair of the longest moves up one,
+        // and a shorter code splits to make room for them (K.2, Figure K.3).
+        for i in (17..bits.len()).rev() {
+            while bits[i] > 0 {
+                let mut j = i - 2;
+                while bits[j] == 0 {
+                    j -= 1;
+                }
+                bits[i] -= 2;
+                bits[i - 1] += 1;
+                bits[j + 1] += 2;
+                bits[j] -= 1;
+            }
+        }
+        // Give up the reserved code, which is one of the longest.
+        if let Some(longest) = (1..=16).rev().find(|&i| bits[i] > 0) {
+            bits[longest] -= 1;
+        }
+        let mut counts = [0u8; 16];
+        for (count, &b) in counts.iter_mut().zip(&bits[1..=16]) {
+            *count = b as u8;
+        }
+        let mut values = Vec::new();
+        for len in 1..=size.iter().max().copied().unwrap_or(0) {
+            values.extend((0..256).filter(|&s| size[s] == len).map(|s| s as u8));
+        }
+        let mut codes = [(0u16, 0u8); 256];
+        let mut code = 0u16;
+        let mut next = values.iter();
+        for (len, &count) in (1..=16u8).zip(&counts) {
+            for &symbol in next.by_ref().take(count as usize) {
+                codes[symbol as usize] = (code, len);
+                code += 1;
+            }
+            code <<= 1;
+        }
+        Code { counts, values, codes }
+    }
+}
+
+/// Bits written from the top of each byte, with a 0x00 after each 0xFF
+/// byte so that it is not taken for a marker.
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u64,
+    count: u32,
+}
+
+impl BitWriter {
+    /// Writes the low `len` bits of `bits` (at most 16), highest first.
+    fn put(&mut self, bits: u32, len: u32) {
+        self.acc = self.acc << len | bits as u64;
+        self.count += len;
+        while self.count >= 8 {
+            self.count -= 8;
+            let byte = (self.acc >> self.count) as u8;
+            self.out.push(byte);
+            if byte == 0xFF {
+                self.out.push(0);
+            }
+        }
+        self.acc &= (1 << self.count) - 1;
+    }
+
+    /// The bytes, the last one filled with 1 bits.
+    fn finish(mut self) -> Vec<u8> {
+        if self.count > 0 {
+            let pad = 8 - self.count;
+            self.put((1 << pad) - 1, pad);
+        }
+        self.out
+    }
+}
+
+/// Appends a marker segment: the marker, its length and `body`.
+fn segment(out: &mut Vec<u8>, marker: u8, body: &[&[u8]]) {
+    let len: usize = 2 + body.iter().map(|b| b.len()).sum::<usize>();
+    out.extend_from_slice(&[0xFF, marker, (len >> 8) as u8, len as u8]);
+    for part in body {
+        out.extend_from_slice(part);
+    }
+}
+
+/// Everything before the entropy-coded data: SOI, JFIF, the ICC profile,
+/// the quantisation tables, the frame, the Huffman tables and the scan
+/// header.
+fn header(image: &Image, grey: bool, quant: &[[u16; 64]; 2], codes: &[Code]) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8];
+    // JFIF 1.01, no units, a pixel aspect ratio of 1:1, no thumbnail.
+    segment(&mut out, 0xE0, &[b"JFIF\0", &[1, 1, 0, 0, 1, 0, 1, 0, 0]]);
+    if let Some(icc) = image.icc().filter(|icc| !icc.is_empty()) {
+        let count = icc.len().div_ceil(ICC_CHUNK);
+        for (i, chunk) in icc.chunks(ICC_CHUNK).enumerate() {
+            segment(&mut out, 0xE2, &[ICC_TAG, &[i as u8 + 1, count as u8], chunk]);
+        }
+    }
+    let components = if grey { 1 } else { 2 };
+    for (id, table) in quant.iter().take(components).enumerate() {
+        let zigzag: Vec<u8> = ZIGZAG.iter().map(|&at| table[at] as u8).collect();
+        segment(&mut out, 0xDB, &[&[id as u8], &zigzag]);
+    }
+    let (w, h) = (image.width() as u16, image.height() as u16);
+    let size = [8, (h >> 8) as u8, h as u8, (w >> 8) as u8, w as u8];
+    if grey {
+        segment(&mut out, 0xC0, &[&size, &[1, 1, 0x11, 0]]);
+    } else {
+        segment(&mut out, 0xC0, &[&size, &[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]]);
+    }
+    for (i, code) in codes.iter().enumerate().take(2 * components) {
+        // Tables 0 and 2 are DC (class 0), 1 and 3 AC (class 1).
+        let id = ((i % 2) << 4 | i / 2) as u8;
+        segment(&mut out, 0xC4, &[&[id], &code.counts, &code.values]);
+    }
+    if grey {
+        segment(&mut out, 0xDA, &[&[1, 1, 0x00], &[0, 63, 0]]);
+    } else {
+        segment(&mut out, 0xDA, &[&[3, 1, 0x00, 2, 0x11, 3, 0x11], &[0, 63, 0]]);
+    }
+    out
+}

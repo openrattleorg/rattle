@@ -1,0 +1,31 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The number that C calls `errno`, for a crate that stands for the C library.
+//!
+//! A call of `os::linux` gives its error as its answer and notes nothing here, and neither does the rest of `std`.
+//! Nor does a real C library: its number is behind `__errno_location`.
+
+use crate::io::Error;
+
+access::thread_local! {
+    static NOTED: i32 = 0;
+}
+
+/// Keeps the number of an error for `io::Error::last_os_error` on this thread.
+#[partial]
+#[unconfined]
+pub fn note_os_error(code: i32) {
+    NOTED.replace(code);
+}
+
+impl Error {
+    /// The last error that this thread gave `os::linux::error::note_os_error`, or number 0 before the first.
+    #[partial]
+    #[unconfined]
+    pub fn last_os_error() -> Error {
+        let code = NOTED.replace(0);
+        NOTED.replace(code);
+        Error::from_raw_os_error(code)
+    }
+}

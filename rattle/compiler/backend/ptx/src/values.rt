@@ -192,8 +192,12 @@ impl<'a, 'm, 'c> Writer<'a, 'm, 'c> {
         let class = Class::Float(format);
         let ty = class.number_type();
         match op {
-            UnaryOp::Neg => self.instruction(&format!("neg.{ty} {to}, {a}")),
-            UnaryOp::Abs(_) => self.instruction(&format!("abs.{ty} {to}, {a}")),
+            // PTX's neg and abs can replace a NaN. Change just its sign bit, as on the CPU.
+            UnaryOp::Neg | UnaryOp::Abs(_) => {
+                let sign = if class.size() == 8 { 1u64 << 63 } else { 1u64 << 31 };
+                let (op, mask) = if matches!(op, UnaryOp::Neg) { ("xor", sign) } else { ("and", sign - 1) };
+                self.instruction(&format!("{op}.{} {to}, {a}, {mask}U", class.bits_type()));
+            }
             UnaryOp::Sqrt(_) => self.instruction(&format!("sqrt.rn.{ty} {to}, {a}")),
             UnaryOp::IsNan => self.instruction(&format!("setp.nan.{ty} {to}, {a}, {a}")),
             UnaryOp::Canonical => self.without_nan(to, class, a, crate::constant(class, match format {

@@ -140,11 +140,18 @@ def scroll_area(phone):
     page = phone.ask("scrollY")
     check(page > 0, "the page could scroll both ways")
 
-    phone.move(x, y + 60, y - 60, rest=True)
+    # Chrome keeps some of the first move to tell a scroll from a tap.
+    # Pause with the finger down and measure only the second move.
+    phone.touch("touchStart", x, y + 60)
+    phone.touch("touchMove", x, y)
+    halfway = phone.settle(top)
+    check(0 < halfway <= 61, f"the first 60 pixels start the scroll: {halfway}")
+    phone.touch("touchMove", x, y - 60)
+    phone.settle(top)
     phone.touch("touchEnd")
     dragged = phone.settle(top)
-    # A browser takes the first few pixels to tell a scroll from a tap.
-    check(95 <= dragged <= 121, f"it follows the finger: {dragged}")
+    distance = dragged - halfway
+    check(59 <= distance <= 61, f"it follows the finger: {distance} of 60")
 
     phone.move(x, y + 60, y - 60, rest=False)
     phone.touch("touchEnd")
@@ -206,7 +213,7 @@ def pull_to_refresh(phone):
 
 def run(directory):
     wasm = directory / "touch.wasm"
-    build(HERE / "examples/touch.rs", wasm, also=["datetime", "ui-primitives"])
+    build(HERE / "examples/touch.rt", wasm, also=["datetime", "ui-primitives"])
     if str(HERE.parent).encode() in wasm.read_bytes():
         raise SystemExit("touch.wasm includes the local checkout path")
     page = directory / "touch.html"

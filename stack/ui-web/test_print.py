@@ -60,7 +60,7 @@ def check(ok, what):
 
 
 def run(chrome, directory):
-    build(HERE / "examples/print.rs", directory / "print.wasm")
+    build(HERE / "examples/print.rt", directory / "print.wasm")
     wasm = base64.b64encode((directory / "print.wasm").read_bytes()).decode()
     ui_js = (HERE / "src/ui.js").read_text(encoding="utf-8")
     ask = chrome.evaluate

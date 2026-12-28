@@ -111,6 +111,37 @@ fn forms_go_with_an_item_that_is_passed_on() {
 }
 
 #[test]
+fn an_alias_may_stand_for_a_slice() {
+    let words = interface(
+        "words",
+        "pub type Bytes = [u8]; pub type Pairs<A, B = bool> = [(A, B)];",
+        &[core()],
+    );
+    for (written, expected) in [
+        ("&words::Bytes", "RefSlice<'0, Int(U8)>"),
+        ("&words::Pairs<char>", "RefSlice<'0, Tuple<Char, Bool>>"),
+        ("&words::Pairs<char, u8>", "RefSlice<'0, Tuple<Char, Int(U8)>>"),
+        ("&Own<bool>", "RefSlice<'0, Bool>"),
+    ] {
+        let text = format!("type Own<T> = [T]; fn f(x: {written}) {{}}");
+        let shown = type_of_f(&accepted("app", text.as_str(), &[core(), words.clone()]));
+        assert_eq!(shown, format!("fn<Unit, {expected}>"));
+    }
+
+    for text in [
+        "type A = [u8]; fn f(x: A) {}",
+        "type A = [u8]; fn f(x: Box<A>) {}",
+        "type A = [u8]; fn f(x: [A; 2]) {}",
+        "type A = [u8]; type B = A;",
+        "type A<T> = [T]; fn f(x: A<[u8]>) {}",
+        "type A<T> = [T]; fn f(x: &A<[u8]>) {}",
+        "type A = [[u8]];",
+    ] {
+        assert_refused("app", text, &[core()], Error::Unsized);
+    }
+}
+
+#[test]
 fn a_new_form_touches_every_body() {
     let before = accepted("std", "struct A<T>(T); struct B;", &[core()]);
     let after = accepted(

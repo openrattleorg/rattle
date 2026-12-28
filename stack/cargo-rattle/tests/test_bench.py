@@ -16,6 +16,7 @@ Run: python3 -m unittest discover -s tests -v
 import json
 import os
 import random
+import shutil
 import stat
 import sys
 import tempfile
@@ -325,11 +326,13 @@ done
 echo "build $bench" >> "$FAKE_LOG"
 echo "$all" >> "$FAKE_LOG.args"
 if grep -q COMPILE_ERROR "$bench"; then echo "error: the stand-in refuses this"; exit 1; fi
-status=0
-grep -q PANIC "$bench" && status=132
-grep -q FAIL "$bench" && status=1
+end="exit 0"
+grep -q PANIC "$bench" && end="exit 132"
+grep -q FAIL "$bench" && end="exit 1"
+grep -q TRAP "$bench" && end='ulimit -c 0; kill -TRAP $$'
+grep -q TRAP_WITH_TEXT "$bench" && end="echo 'panicked: boom' >&2; $end"
 mkdir -p "$(dirname "$out")"
-printf '#!/bin/sh\\necho "run %s" >> "$FAKE_LOG"\\npwd >> "$FAKE_LOG.cwd"\\necho "chatter on stdout"\\necho "chatter on stderr" >&2\\nsleep 0.005\\nexit %s\\n' "$bench" "$status" > "$out"
+printf '#!/bin/sh\\necho "run %s" >> "$FAKE_LOG"\\npwd >> "$FAKE_LOG.cwd"\\necho "chatter on stdout"\\necho "chatter on stderr" >&2\\nsleep 0.005\\n%s\\n' "$bench" "$end" > "$out"
 chmod +x "$out"
 """
 
@@ -449,6 +452,19 @@ class Running(unittest.TestCase):
         self.assertTrue(any(a.startswith("tiny=%s," % (self.package / "src" / "lib.rt"))
                             for a in args))
 
+    def test_a_cycle_between_crates_is_refused_before_building(self):
+        write(self.package, {
+            "Rattle.json": '{"name": "tiny", "version": "0.1.0", "crates": {"a": {"path": ".", "deps": ["b"]}, "b": {"path": ".", "deps": ["a"]}}}',
+            "src/lib.rt": "pub fn f() {}\n",
+            "benches/fib.rt": "fn main() {}\n"})
+        code, out, err = self.bench("--no-run")
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("the crates need each other in a circle: a -> b -> a", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.calls("build"), [])
+        self.assertFalse((self.package / "target").exists())
+
     def test_no_run_builds_and_never_runs_nor_saves(self):
         self.benches(fib="fn main() {}\n", sort="fn main() {}\n")
         code, out, _ = self.bench("--no-run")
@@ -517,6 +533,105 @@ class Running(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("depends on serde", err)
 
+    def test_invalid_deps_are_refused_before_any_output_or_folder(self):
+        self.benches(fib="fn main() {}\n")
+        for key in ("deps", "test_deps"):
+            for value in ("5", '"std"', '["std", 5]', "null", '{"std": true}'):
+                with self.subTest(key=key, value=value):
+                    manifest = MANIFEST.replace('"deps": ["std"]', '"%s": %s' % (key, value))
+                    write(self.package, {"Rattle.json": manifest})
+                    shutil.rmtree(self.package / "target", ignore_errors=True)
+                    self.log.write_text("")
+                    code, out, err = self.bench("--no-run")
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertIn("`%s` of the crate `tiny`" % key, err)
+                    self.assertIn("has to be a list of crate names", err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(self.calls("build"), [])
+                    self.assertFalse((self.package / "target").exists())
+
+    def test_invalid_crates_container_is_refused_before_any_output_or_folder(self):
+        for label, value in (("null", "null"), ("list", "[]"),
+                             ("text", '"tiny"'), ("number", "5"), ("bool", "true"),
+                             ("empty", "{}")):
+            with self.subTest(container=label):
+                self.benches(fib="fn main() {}\n")
+                text = '{"name": "tiny", "version": "0.1.0", "crates": %s}' % value
+                write(self.package, {"Rattle.json": text})
+                shutil.rmtree(self.package / "target", ignore_errors=True)
+                self.log.write_text("")
+                code, out, err = self.bench("--no-run")
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertIn("`crates` of", err)
+                self.assertIn("has to be an object with at least one crate", err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.calls("build"), [])
+                self.assertFalse((self.package / "target").exists())
+
+    def test_invalid_crate_entries_are_refused_before_any_output_or_folder(self):
+        for label, crates, files, where, detail in (
+                ("number", '{"tiny": 5}', {"src/lib.rt": "pub fn f() {}\n"},
+                 "the crate `tiny` of", "has to be an object, named"),
+                ("null", '{"tiny": null}', {"src/lib.rt": "pub fn f() {}\n"},
+                 "the crate `tiny` of", "has to be an object, named"),
+                ("list", '{"tiny": []}', {"src/lib.rt": "pub fn f() {}\n"},
+                 "the crate `tiny` of", "has to be an object, named"),
+                ("text", '{"tiny": "tiny"}', {"src/lib.rt": "pub fn f() {}\n"},
+                 "the crate `tiny` of", "has to be an object, named"),
+                ("bad name", '{"Bad": {"path": ".", "deps": ["std"]}}',
+                 {"src/lib.rt": "pub fn f() {}\n"},
+                 "the crate `Bad` of", "has to be an object, named"),
+                ("no root", '{"tiny": {"path": ".", "deps": ["std"]}}',
+                 {"src/other.rt": "pub fn f() {}\n"},
+                 "the crate `tiny` of", "has no src/main.rt and no src/lib.rt in"),
+                ("both roots", '{"tiny": {"path": ".", "deps": ["std"]}}',
+                 {"src/lib.rt": "pub fn f() {}\n", "src/main.rt": "fn main() {}\n"},
+                 "the crate `tiny` of", "has both src/main and src/lib")):
+            with self.subTest(entry=label):
+                shutil.rmtree(self.package, ignore_errors=True)
+                write(self.package, {"Rattle.json": '{"name": "tiny", "version": "0.1.0", '
+                                                   '"crates": %s}' % crates,
+                                     "benches/fib.rt": "fn main() {}\n", **files})
+                shutil.rmtree(self.package / "target", ignore_errors=True)
+                self.log.write_text("")
+                code, out, err = self.bench("--no-run")
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertIn(where, err)
+                self.assertIn(detail, err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.calls("build"), [])
+                self.assertFalse((self.package / "target").exists())
+
+    def test_a_malformed_manifest_is_refused_when_no_benchmark_is_selected(self):
+        for label, manifest, files, argv, where, detail in (
+                ("no benches, empty crates",
+                 '{"name": "tiny", "version": "0.1.0", "crates": {}}', {}, (),
+                 "`crates` of", "has to be an object with at least one crate"),
+                ("no benches, non-object crate",
+                 '{"name": "tiny", "version": "0.1.0", "crates": {"tiny": 5}}', {}, (),
+                 "the crate `tiny` of", "has to be an object, named"),
+                ("filter matches nothing, list crates",
+                 '{"name": "tiny", "version": "0.1.0", "crates": []}',
+                 {"src/lib.rt": "pub fn f() {}\n", "benches/fib.rt": "fn main() {}\n"}, ("zzz",),
+                 "`crates` of", "has to be an object with at least one crate"),
+                ("filter matches nothing, empty crate",
+                 '{"name": "tiny", "version": "0.1.0", "crates": {"tiny": {"path": "empty"}}}',
+                 {"benches/fib.rt": "fn main() {}\n"}, ("zzz",),
+                 "the crate `tiny` of", "has no src/main.rt and no src/lib.rt in")):
+            with self.subTest(label=label):
+                shutil.rmtree(self.package, ignore_errors=True)
+                write(self.package, {"Rattle.json": manifest, **files})
+                self.log.write_text("")
+                code, out, err = self.bench("--no-run", *argv)
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertIn(where, err)
+                self.assertIn(detail, err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.calls("build"), [])
+                self.assertFalse((self.package / "target").exists())
+
+
     def test_outside_a_package_it_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp, _cwd(Path(tmp).resolve()):
             code, _, err = run_cargo_rattle("bench")
@@ -541,6 +656,27 @@ class Running(unittest.TestCase):
         self.assertNotIn("time:", out)
         self.assertEqual(len(self.calls("build")), 1)  # b is not even built
         self.assertFalse(self.saved("a").exists())
+
+    def test_only_a_sigtrap_without_panic_text_gets_the_note(self):
+        for body in ("TRAP", "TRAP_WITH_TEXT"):
+            with self.subTest(body=body):
+                self.benches(a=body)
+                code, out, err = self.bench("--sample-size", "10")
+                self.assertEqual(code, 101, err)
+                self.assertIn("(status -5)\n", out)
+                self.assertIn("chatter on stderr", out)
+                if body == "TRAP":
+                    self.assertIn("chatter on stderr\nnote: if no panic message is printed above, "
+                                  "the program probably ran out of stack or heap", out)
+                    self.assertTrue(out.endswith("A call to breakpoint() can also cause SIGTRAP.\n"), out)
+                else:
+                    self.assertIn("panicked: boom", out)
+                    self.assertNotIn("runtime limit", out)
+
+    def test_a_panic_header_before_the_displayed_tail_still_suppresses_the_note(self):
+        tail = "x" * 2000
+        report = cargo_rattle._run_failure("a", -5, "panicked: boom\n" + tail)
+        self.assertEqual(report.split("\n", 1)[1], tail)
 
     def test_a_panic_is_called_a_panic(self):
         self.benches(a="PANIC\n")

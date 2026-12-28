@@ -1,6 +1,6 @@
 # migrate
 
-Schema migrations for the embedded [`db`](../db/README.md) and for [`postgres`](../postgres/README.md): a list of numbered SQL scripts that brings a database up to the newest version, each script once. Std only, plus `crypto` for SHA-256. Tracking: [#281](https://github.com/openrattleorg/rattle/issues/281).
+Schema migrations for the embedded [`db`](../db/README.md) and for [`postgres`](../postgres/README.md): a list of numbered SQL scripts that brings a database up to the newest version, each script once. Std only, plus `crypto` for SHA-256. Issue: [#281](https://github.com/openrattleorg/rattle/issues/281).
 
 ```rust
 use migrate::Migration;
@@ -29,7 +29,7 @@ The same calls take a `postgres::Connection`.
 
 ## What it keeps
 
-Each point has a test in `src/tests.rs`, and the guards have controls in `stack/controls.py`.
+Each point has a test in `src/tests.rt`, and the guards have controls in `stack/controls.py`.
 
 - **The list is checked before anything runs.** Versions must rise strictly (no repeat, no step back), start at 1, and each migration needs a name and at least one statement. A quote or comment that never closes, a `BEGIN` or `COMMIT` and the other cases below are found in every migration of the list first, so a typo in migration 9 stops a run that would have applied 3 to 5.
 - **The table** `schema_migrations` holds `version`, `name`, `checksum` and `applied_at` (seconds since 1970). It is made when it is missing.

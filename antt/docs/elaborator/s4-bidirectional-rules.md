@@ -506,6 +506,7 @@ A plug-in's tactic has `steps` if it lists `tactic::STEPS`, and is then handed t
   A call is made once for each place where its text is read: each branch of a face, each leaf.
   Inside that one call a tactic may go over its goal again; where `simp` begins anew (below), the steps before are given back, so it may take two fifths more than its ceiling, at worst a whole ceiling more.
   In a type, a call gives one term each time it is read, unless each reading went by a closed goal alone ✗ `call-in-a-type-gives-two-terms` (not held yet in a constructor's target and faces, nor of a choice at what is no plain data).
+  A variable that the text does not name is one with another if both stand at one place in the patterns: the match, the column, and each constructor with its field on the way.
   A no may be asked again for advice, and beside a hole with the `let`s that hold it hidden or shown.
   The check of clauses takes the term that was made; one of 128 nodes or more becomes `f.@call-k`, but in a type.
 - R4.13.11 **A call's ceiling**: its work may nest 306,000 computations one inside the other (what a native operation's argument opens counts two thirds; in a call of `grind` or `grind_qf` a comparison inside another counts too), and take 10,000,000 steps unless the tactic always ends (`hlevel`, `assumption`); no `--step-limit` moves that, so it is a refusal (`TacticRefused`).
@@ -693,11 +694,16 @@ It is `e` read with `ḡ` unfolded, and equals `e` only where they unfold (the p
   For that a call counts by its text and its term, computed where others read it or the form is at plain data (else, in a shut body, what it takes is its choice), a `where` function by its text, a name with a twin by what the twin keeps.
   What a call takes of a `let` that its text does not name, the whole or a field, is put in computed, if the form then takes fewer variables (within 2¹⁶ units of work).
 - R4.15.2a **Over a recursive call's result.**
-  Where Δ would take a function being compiled or one of its hypotheses, each recursive call in `M` and `T` that is served (it holds what serves it beside what is written: `matches/` §11.8) and names nothing bound inside them is first put aside: Δ takes a variable `result` at the call's type, which the kernel's rules infer outside the form, and the form hands in the call itself.
+  Where Δ would take a function being compiled or one of its hypotheses, each recursive call in `M` and `T` that is served (it holds what serves it beside what is written: `matches/` §11.8) and names nothing bound inside them is put aside: Δ takes a variable `result` at the call's type, which the kernel's rules infer outside the form, and the form hands in the call itself.
   So the compiled function applies the constant to what serves the call, and the check of the clause meets the call as it is written.
   A `let` of the context whose value names such a function or hypothesis, or such a `let`, is taken as a variable of Δ.
-  The holder, so closed, must be well typed (the text may lean on what a call or such a `let` computes to); then Δ must name no function and no hypothesis.
-  Else, or if a call is applied to a variable bound inside the form, or is not served where the form is lifted (a call whose blank is read by what is forced), ✗ `unfold-in-uses-a-recursive-call`.
+  The holder, so closed, must be well typed (the text may lean on what a call or such a `let` computes to), and Δ must name no function and no hypothesis. If either fails, two more ways are tried, in this order and by the same test:
+  - *The calls as functions.* Calls that one hypothesis serves by the same fields are one variable `result` of Δ, a function of what may differ between them: an argument that the hypothesis is applied to, and each column that it binds again.
+    An argument that stands at two of these places is one variable. What is no such argument must name nothing bound inside `M` and `T`.
+    The form hands in `λ ȳ.` the call at `ȳ`, served outside the form, with no `λ` for the last arguments where the call without them will do; the type is that of the written call, by the kernel's rules, outside the form.
+    Each call in `M` and `T` is then that variable at the call's own arguments, which must give the call back exactly.
+  - *The same, with the `let`s.* A `let` that holds a call, in its type too, is no variable of Δ but is bound again after the functions, its type and value over them.
+  Else, ✗ `unfold-in-uses-a-recursive-call`: so if the argument that gets smaller names a variable bound inside the form (as a part of a tuple may), or fits the call only there, or a call is not served where the form is lifted (its blank is read by what is forced), or stands in the type of a variable around the form.
 - R4.15.3 **When it is lifted**: once `M`, `T` and Δ are closed (in a case of an `elim` outside calls the later cases wait behind it, so they do not decide what it waits for); until then a stand-in holds its place ✗w `unfold-in-mentions-something-open`, after the checks for which it may wait.
   With a hole there nothing is lifted.
 - R4.15.4 A carried boundary `β ↦ b` cannot be compared with a stuck constant, so it is lifted at `T [β ↦ b]`, and the form is its `out`.

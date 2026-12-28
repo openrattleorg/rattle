@@ -6,7 +6,7 @@ use core::time::Duration;
 use crate::fmt::{self, Debug, Formatter};
 use crate::sync::futex;
 use crate::time::Instant;
-use super::{LockResult, MutexGuard};
+use super::{LockResult, MutexGuard, PoisonError};
 
 #[derive(Default, Drop)]
 pub struct Condvar {
@@ -61,7 +61,8 @@ impl Condvar {
         let mutex = MutexGuard::release(guard);
         futex::wait(&self.notices, seen);
         self.leave(round);
-        Ok(mutex.relock())
+        let guard = mutex.relock();
+        mutex.poison().judge(guard)
     }
 
     #[partial]
@@ -91,7 +92,8 @@ impl Condvar {
         let start = Instant::now();
         let has_notice = futex::wait_timeout(&self.notices, seen, timeout);
         let timed_out = !self.leave(round) && (!has_notice || start.elapsed() >= timeout);
-        Ok((mutex.relock(), WaitTimeoutResult(timed_out)))
+        let guard = mutex.relock();
+        mutex.poison().judge((guard, WaitTimeoutResult(timed_out)))
     }
 
     /// Rust's old form of `wait_timeout`. It gives `false` if the time ran out.
@@ -102,11 +104,13 @@ impl Condvar {
         guard: MutexGuard<'a, T>,
         ms: u32,
     ) -> LockResult<(MutexGuard<'a, T>, bool)> {
-        let (guard, result) = match self.wait_timeout(guard, Duration::from_millis(ms as u64)) {
-            Ok(both) => both,
-            Err(error) => error.into_inner(),
-        };
-        Ok((guard, !result.timed_out()))
+        match self.wait_timeout(guard, Duration::from_millis(ms as u64)) {
+            Ok((guard, result)) => Ok((guard, !result.timed_out())),
+            Err(error) => {
+                let (guard, result) = error.into_inner();
+                Err(PoisonError::new((guard, !result.timed_out())))
+            }
+        }
     }
 
     #[partial]

@@ -1,0 +1,217 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The part of the crate `libc` that antt/ uses, for x86-64 Linux, over the kernel and not over a C library.
+//!
+//! The names, types and numbers are those of Linux's manual pages. A call that fails gives -1, or `MAP_FAILED`,
+//! or `SIG_ERR`, and its error is what `std::io::Error::last_os_error` then gives on that thread.
+//! Only a program with no verdict can use this: the logic says nothing of most of these calls.
+
+#![allow(non_camel_case_types)]
+
+use linux_calls as kernel;
+use std::os::linux::error::note_os_error;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+
+pub type off_t = i64;
+pub type pid_t = i32;
+pub type rlim_t = u64;
+pub type sighandler_t = usize;
+pub type size_t = usize;
+pub type ssize_t = isize;
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct rlimit {
+    pub rlim_cur: rlim_t,
+    pub rlim_max: rlim_t,
+}
+
+pub const STDIN_FILENO: c_int = 0;
+pub const STDOUT_FILENO: c_int = 1;
+pub const STDERR_FILENO: c_int = 2;
+
+pub const EPERM: c_int = 1;
+pub const EBADF: c_int = 9;
+pub const ENOMEM: c_int = 12;
+pub const EINVAL: c_int = 22;
+
+pub const PROT_NONE: c_int = 0;
+pub const PROT_READ: c_int = 1;
+pub const PROT_WRITE: c_int = 2;
+
+pub const MAP_PRIVATE: c_int = 0x2;
+pub const MAP_ANON: c_int = 0x20;
+pub const MAP_ANONYMOUS: c_int = MAP_ANON;
+pub const MAP_NORESERVE: c_int = 0x4000;
+pub const MAP_FIXED_NOREPLACE: c_int = 0x100000;
+pub const MAP_FAILED: *mut c_void = core::ptr::without_provenance_mut(usize::MAX);
+
+pub const MADV_DONTNEED: c_int = 4;
+pub const MADV_FREE: c_int = 8;
+pub const MADV_POPULATE_WRITE: c_int = 23;
+
+pub const RLIMIT_DATA: c_uint = 2;
+pub const RLIMIT_AS: c_uint = 9;
+pub const RLIM_INFINITY: rlim_t = u64::MAX;
+
+pub const _SC_PAGESIZE: c_int = 30;
+pub const _SC_PHYS_PAGES: c_int = 85;
+
+pub const SIGABRT: c_int = 6;
+pub const SIG_DFL: sighandler_t = 0;
+pub const SIG_IGN: sighandler_t = 1;
+pub const SIG_ERR: sighandler_t = usize::MAX;
+
+pub const PR_SET_THP_DISABLE: c_int = 41;
+pub const PR_GET_THP_DISABLE: c_int = 42;
+
+/// Every x86-64 has it.
+const PAGE: usize = 4096;
+const TIOCGPGRP: u32 = 0x540f;
+
+const SA_RESTORER: u64 = 0x0400_0000;
+const SA_RESTART: u64 = 0x1000_0000;
+const SA_NODEFER: u64 = 0x4000_0000;
+/// The bytes of a set of signals.
+const SIGNAL_SET: usize = 8;
+
+/// The kernel's answer as C gives it: an error becomes -1, and its number is noted.
+fn answered(answer: isize) -> isize {
+    if answer < 0 && answer >= -4095 {
+        note_os_error(-answer as i32);
+        return -1;
+    }
+    answer
+}
+
+/// A pointer to memory that the kernel gave. The compiler can't see where it comes from, so it may reach any.
+fn pointer(address: usize) -> *mut c_void {
+    core::hint::black_box(core::ptr::without_provenance_mut(address))
+}
+
+pub unsafe fn write(file: c_int, bytes: *const c_void, size: size_t) -> ssize_t {
+    answered(unsafe { kernel::write(file as u32, bytes.cast(), size) })
+}
+
+/// Ends the program, all its threads included, and flushes nothing.
+pub unsafe fn _exit(status: c_int) -> ! {
+    unsafe { kernel::exit_group(status as u8) };
+    std::process::abort()
+}
+
+pub unsafe fn mmap(
+    at: *mut c_void,
+    size: size_t,
+    access: c_int,
+    flags: c_int,
+    file: c_int,
+    offset: off_t,
+) -> *mut c_void {
+    let answer = answered(unsafe {
+        kernel::mmap(at, size, access as u32, flags as u32, file as u32, offset as usize)
+    });
+    pointer(answer as usize)
+}
+
+pub unsafe fn mprotect(at: *mut c_void, size: size_t, access: c_int) -> c_int {
+    answered(unsafe { kernel::mprotect(at, size, access as u32) }) as c_int
+}
+
+pub unsafe fn munmap(at: *mut c_void, size: size_t) -> c_int {
+    answered(unsafe { kernel::munmap(at, size) }) as c_int
+}
+
+pub unsafe fn madvise(at: *mut c_void, size: size_t, advice: c_int) -> c_int {
+    answered(unsafe { kernel::madvise(at, size, advice as u32) }) as c_int
+}
+
+pub unsafe fn getrlimit(resource: c_uint, limit: *mut rlimit) -> c_int {
+    answered(unsafe { kernel::prlimit64(0, resource, 0, limit.cast()) }) as c_int
+}
+
+/// Knows the size of a page and the number of pages of memory. Any other name is `EINVAL`.
+pub unsafe fn sysconf(name: c_int) -> c_long {
+    match name {
+        _SC_PAGESIZE => PAGE as c_long,
+        _SC_PHYS_PAGES => {
+            // `struct sysinfo`: the fifth word is the memory, in units of what the last says.
+            let mut words = [0u64; 14];
+            if answered(unsafe { kernel::sysinfo(words.as_mut_ptr()) }) < 0 {
+                return -1;
+            }
+            let unit = words[13] & 0xffff_ffff;
+            (words[4] * unit / PAGE as u64) as c_long
+        }
+        _ => {
+            note_os_error(EINVAL);
+            -1
+        }
+    }
+}
+
+pub unsafe fn getpid() -> pid_t {
+    unsafe { kernel::getpid() as pid_t }
+}
+
+pub unsafe fn getpgrp() -> pid_t {
+    unsafe { kernel::getpgrp() as pid_t }
+}
+
+pub unsafe fn tcgetpgrp(file: c_int) -> pid_t {
+    let mut group = 0u64;
+    if answered(unsafe { kernel::ioctl_tiocgpgrp(file as u32, TIOCGPGRP, &raw mut group) }) < 0 {
+        return -1;
+    }
+    group as pid_t
+}
+
+pub unsafe fn kill(process: pid_t, signal: c_int) -> c_int {
+    answered(unsafe { kernel::kill(process as u32, signal as u32) }) as c_int
+}
+
+/// Sends the signal to this thread.
+pub unsafe fn raise(signal: c_int) -> c_int {
+    answered(unsafe { kernel::tgkill(kernel::getpid() as u32, kernel::gettid() as u32, signal as u32) }) as c_int
+}
+
+/// The address of a function's code. An `extern "C" fn` points to code only in a program that the system's linker
+/// links. In any other it points to a constant, which has an ordinary pointer to the function, and the word
+/// before what that points to is the address.
+unsafe fn code_of(function: sighandler_t) -> u64 {
+    unsafe { *(*(function as *const *const u64)).sub(1) }
+}
+
+/// The handler that each signal was given last.
+static HANDLERS: [AtomicUsize; 65] = [const { AtomicUsize::new(SIG_DFL) }; 65];
+
+/// What a handler returns to. The way back into the interrupted code takes an instruction that Rattle can't
+/// write, so this ends the program.
+extern "C" fn handler_returned() {
+    std::process::abort()
+}
+
+/// Sets what a signal does. The handler can't return: it has to end the program, or the program is aborted.
+/// The signal isn't blocked while the handler runs, so `raise` takes effect at once there.
+pub unsafe fn signal(signal: c_int, handler: sighandler_t) -> sighandler_t {
+    // SAFETY: `as usize` doesn't take a function pointer yet.
+    let restorer = unsafe { code_of(std::mem::transmute::<extern "C" fn(), sighandler_t>(handler_returned)) };
+    let code = if handler == SIG_DFL || handler == SIG_IGN { handler as u64 } else { unsafe { code_of(handler) } };
+    // The kernel's `struct sigaction`: the handler, the flags, the restorer and the blocked signals.
+    let new = [code, SA_RESTORER | SA_RESTART | SA_NODEFER, restorer, 0];
+    let mut old = [0u64; 4];
+    let answer = unsafe { kernel::rt_sigaction(signal as u32, new.as_ptr(), old.as_mut_ptr(), SIGNAL_SET) };
+    if answered(answer) < 0 {
+        return SIG_ERR;
+    }
+    // The kernel knows only signals from 1 to 64, so there is a place for each.
+    let last = HANDLERS[signal as usize].swap(handler, Ordering::Relaxed);
+    if old[0] <= SIG_IGN as u64 { old[0] as sighandler_t } else { last }
+}
+
+/// Every option takes four numbers here. In C the rest may be left out.
+pub unsafe fn prctl(option: c_int, a: c_ulong, b: c_ulong, c: c_ulong, d: c_ulong) -> c_int {
+    answered(unsafe { kernel::prctl(option as u32, a as usize, b as usize, c as usize, d as usize) }) as c_int
+}

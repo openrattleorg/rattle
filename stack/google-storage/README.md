@@ -1,6 +1,6 @@
 # google-storage
 
-Google Cloud Storage from a server: get, put, head and delete an object over the JSON API, with the token of a service account: the one that the server runs as on Google Cloud, or elsewhere one whose key file it has. Tracking: [#1417](https://github.com/openrattleorg/rattle/issues/1417).
+Google Cloud Storage from a server: get, put, head and delete an object over the JSON API, with the token of a service account: the one that the server runs as on Google Cloud, or elsewhere one whose key file it has. Issue: [#1417](https://github.com/openrattleorg/rattle/issues/1417).
 
 **It has not run against the real service yet**, only against a server in its tests that answers as the service's documentation says.
 

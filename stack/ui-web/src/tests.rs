@@ -210,7 +210,7 @@ impl App for Dial {
         };
         *value = turned as i64;
         if name == "turn" {
-            emit::emit("value-change", Value::Object(vec![("value".into(), Value::Number(turned))])).unwrap();
+            emit::emit("value-change", Value::Object(vec![("value".into(), Value::Number(turned))].into())).unwrap();
             if turned > 5.0 {
                 emit::emit("value-change", Value::Null).unwrap();
             }
@@ -360,6 +360,40 @@ fn the_server_snapshot_is_escaped_and_consumed_once() {
 }
 
 #[test]
+fn an_island_is_the_view_and_the_escaped_snapshot_of_its_app() {
+    let page = ui::markup!(div { island: hydration::island::<Counter>("islands.wasm", "counter", &41) }).unwrap();
+    let html = ui::render::render_to_string(&page);
+    let view = ui::render::render_to_string(&Counter::view(&41));
+    assert_eq!(
+        html,
+        format!(
+            r#"<div data-ui-island="counter" data-ui-src="islands.wasm" data-ui-state="&quot;&lt;41&gt;&quot;">{view}</div>"#
+        )
+    );
+}
+
+/// The table that `test_islands.py` gives to `islands.js`, so that the server
+/// and the browser take the same files.
+#[test]
+fn an_island_takes_the_files_that_the_browser_takes() {
+    let mut seen = [0, 0];
+    let table = include_str!("tests/sources.txt").lines().filter(|line| !line.starts_with('#'));
+    for line in table.chain(["no\t"]) {
+        let (wanted, source) = line.split_once('\t').unwrap();
+        let taken = hydration::island::<Counter>(source, "counter", &1);
+        match wanted {
+            "yes" => assert!(taken.is_ok(), "{source:?}: {taken:?}"),
+            _ => assert!(
+                matches!(&taken, Err(ui::element::BuildError::Island(why)) if why.contains("is no file for an island")),
+                "{source:?}: {taken:?}"
+            ),
+        }
+        seen[usize::from(wanted == "yes")] += 1;
+    }
+    assert!(seen[0] > 10 && seen[1] > 2, "{seen:?}");
+}
+
+#[test]
 fn malformed_snapshots_do_not_start_an_app() {
     for data in [b"{" as &[u8], b"42", b"\"bad\"", &[0xff]] {
         hydration::ui_seed(data.len());
@@ -369,8 +403,12 @@ fn malformed_snapshots_do_not_start_an_app() {
     }
 }
 
+mod environment;
+#[cfg(not(target_arch = "wasm32"))]
+mod clock;
 #[cfg(not(target_arch = "wasm32"))]
 mod frames;
+#[cfg(not(target_arch = "wasm32"))]
 mod geo;
 mod js;
 mod notify;
@@ -379,7 +417,6 @@ mod share;
 mod stream;
 mod typed;
 mod vibrate;
-mod window;
 mod workers;
 
 struct Chatty;
@@ -478,4 +515,72 @@ fn an_app_that_is_set_aside_goes_on_where_it_was() {
     assert!(fill(&click));
     ui_event();
     assert_eq!(contents(), br#"[false,false,[["text",[0],"1"]]]"#);
+}
+
+#[test]
+fn start_and_stop_clear_pending_scripts_and_js_waiters() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
+
+    let mut reply1 = crate::js::call_async("fetch", &[]);
+    let mut reply2 = crate::js::call_async("fetch", &[]);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    script::in_page_event(|| {
+        script::run("ch", "return 1;").unwrap();
+        assert!(Pin::new(&mut reply1).poll(&mut cx).is_pending());
+    });
+    assert_eq!(crate::js::waiting_count(), 1);
+    ui_stop();
+    assert!(script::take().is_empty(), "ui_stop must clear queued scripts");
+    assert_eq!(crate::js::waiting_count(), 0, "ui_stop must clear pending js waiters");
+    drop(reply1);
+
+    script::in_page_event(|| {
+        script::run("ch", "return 2;").unwrap();
+        assert!(Pin::new(&mut reply2).poll(&mut cx).is_pending());
+    });
+    assert_eq!(crate::js::waiting_count(), 1);
+    assert!(start::<Counter>(0) > 0);
+    assert!(script::take().is_empty(), "start must clear queued scripts");
+    assert_eq!(crate::js::waiting_count(), 0, "start must clear pending js waiters");
+    drop(reply2);
+    ui_stop();
+}
+
+#[test]
+fn starting_another_window_preserves_aside_js_waiters() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let mut reply_a = crate::js::call_async("fetch", &[]);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    assert!(start::<Counter>(0) > 0);
+    script::in_page_event(|| {
+        assert!(Pin::new(&mut reply_a).poll(&mut cx).is_pending());
+    });
+    assert_eq!(crate::js::waiting_count(), 1);
+
+    // Put window A aside and start window B (which clears only B's waiters).
+    let window_a = exchange(Aside::default());
+    assert_eq!(crate::js::waiting_count(), 0);
+    assert!(start::<Counter>(1) > 0);
+    assert_eq!(crate::js::waiting_count(), 0);
+
+    // Restore window A: its pending waiter must still be registered and settle cleanly.
+    let window_b = exchange(window_a);
+    assert_eq!(crate::js::waiting_count(), 1);
+    crate::js::settle(0, r#"{"result":42}"#);
+    match Pin::new(&mut reply_a).poll(&mut cx) {
+        Poll::Ready(Ok(val)) => assert_eq!(val.as_f64(), Some(42.0)),
+        other => panic!("expected settled reply for window A, got {other:?}"),
+    }
+    assert_eq!(crate::js::waiting_count(), 0);
+    drop(window_b);
+    ui_stop();
 }

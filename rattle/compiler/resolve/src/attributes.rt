@@ -9,7 +9,7 @@ use crate::error::Outcome;
 use crate::resolver::{declares_form, refuse_form};
 use crate::{Error, Feature, ForeignError};
 use base::Span;
-use syntax::escapes::{Escapes, unescape};
+use syntax::escapes::bytes_of;
 use syntax::{
     Attribute, Clause, Enum, Expr, ExprKind, Fields, Function, GenericKind, Item, ItemKind, List,
     Literal, Path,
@@ -48,7 +48,7 @@ fn check_known(attribute: Attribute<'_>) -> Outcome<()> {
             Ok(())
         }
         "default" | "default_in_dyn" | "derived" | "long_tuples" | "never_zero" => Ok(()),
-        "dialect" => Err((attribute.name().span(), Error::OnlyInModule)),
+        "dialect" | "conditional" => Err((attribute.name().span(), Error::OnlyInModule)),
         "tactic" => Err((attribute.name().span(), Error::TacticAttribute)),
         // Nothing reads `must_use` yet.
         "cold" | "must_use" if attribute.arguments().is_empty() => Ok(()),
@@ -59,6 +59,7 @@ fn check_known(attribute: Attribute<'_>) -> Outcome<()> {
         )),
         "ignore" => check_ignore(attribute),
         "should_panic" => check_should_panic(attribute),
+        "target_feature" => check_target_feature(attribute),
         _ if attribute.changes_contracts() || declares_form(attribute) => Ok(()),
         _ => Err((
             attribute.name().span(),
@@ -146,7 +147,7 @@ pub(crate) fn check_on_item(attribute: Attribute<'_>, kind: Kind, derives: bool)
             kind == Kind::Function
         }
         "non_exhaustive" => kind == Kind::Type,
-        "ignore" | "should_panic" | "test" => kind == Kind::Function,
+        "ignore" | "should_panic" | "target_feature" | "test" => kind == Kind::Function,
         "must_use" => matches!(kind, Kind::Function | Kind::Type | Kind::Trait),
         "default_in_dyn" => kind == Kind::Trait,
         "derived" | "long_tuples" => return check_mark(attribute, kind == Kind::Impl),
@@ -292,10 +293,8 @@ pub(crate) fn linked_library<'s>(attribute: Attribute<'s>) -> Outcome<&'s str> {
 }
 
 pub(crate) fn string_in(value: Expr<'_>) -> Option<&str> {
-    if let ExprKind::Literal(token) = value.kind()
-        && let Ok(Literal::String(text)) = token.value()
-    {
-        return Some(text);
+    if let ExprKind::Literal(token) = value.kind() {
+        return token.string();
     }
     None
 }
@@ -330,6 +329,7 @@ pub(crate) fn paths<'s>(attributes: Attributes<'s>, name: &str) -> Outcome<Vec<P
 /// What the `repr`s say.
 #[derive(Drop)]
 pub(crate) struct Reprs<'s> {
+    /// Without `Rust` if it is the only one, since that is what no `repr` says too.
     pub(crate) words: Vec<Path<'s>>,
     /// The largest `align(..)`, and where it is.
     pub(crate) align: Option<(u32, Span)>,
@@ -370,6 +370,12 @@ pub(crate) fn reprs<'s>(attributes: Attributes<'s>) -> Outcome<Reprs<'s>> {
                 _ => return Err((attribute.name().span(), Error::Unsupported(Feature::Repr))),
             }
         }
+    }
+    if let [only] = words[..]
+        && let Some(name) = only.as_ident()
+        && name.as_str() == "Rust"
+    {
+        words = Vec::new();
     }
     Ok(Reprs {
         words,
@@ -563,7 +569,7 @@ pub(crate) fn has_io_clause(item: Item<'_>) -> bool {
 /// For `#[should_panic]`, `#[should_panic = "text"]` or `#[should_panic(expected = "text")]`.
 fn expected_message(attribute: Attribute<'_>) -> Option<Vec<u8>> {
     let arguments = attribute.arguments();
-    let literal = match (attribute.value(), arguments.len()) {
+    let message = match (attribute.value(), arguments.len()) {
         (None, 0) if !attribute.has_arguments() => return Some(Vec::new()),
         (Some(value), 0) if !attribute.has_arguments() => value,
         (None, 1) => match arguments.get(0)?.kind() {
@@ -576,7 +582,33 @@ fn expected_message(attribute: Attribute<'_>) -> Option<Vec<u8>> {
         },
         _ => return None,
     };
-    unescape(string_in(literal)?.as_bytes(), Escapes::Characters)
+    match message.kind() {
+        ExprKind::Literal(token) if token.string().is_some() => bytes_of(token.value().ok()?),
+        _ => None,
+    }
+}
+
+/// `#[target_feature(enable = "..")]` lets a compiler use more of the CPU's instructions. This one uses none
+/// of them, so the function means the same without it, and any code may call it.
+fn check_target_feature(attribute: Attribute<'_>) -> Outcome<()> {
+    let malformed = (attribute.name().span(), Error::MalformedAttribute);
+    if attribute.value().is_some() || attribute.arguments().is_empty() {
+        return Err(malformed);
+    }
+    for index in 0..attribute.arguments().len() {
+        let ExprKind::Assign {
+            op: None,
+            place,
+            value,
+        } = attribute.arguments().element(index).kind()
+        else {
+            return Err(malformed);
+        };
+        if !is_word(place, "enable") || string_in(value).is_none() {
+            return Err(malformed);
+        }
+    }
+    Ok(())
 }
 
 fn check_should_panic(attribute: Attribute<'_>) -> Outcome<()> {

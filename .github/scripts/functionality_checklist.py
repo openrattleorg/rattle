@@ -41,6 +41,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import subjects
+
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "FUNCTIONALITY-CHECKLIST.yaml"
 FIELDS = {
@@ -140,7 +142,7 @@ def contains_test(path: Path, test_name: object) -> bool:
     if not name:
         return False
     escaped = re.escape(name)
-    if path.suffix == ".rs":
+    if path.suffix == ".rs" or path.suffix == ".rt" and "#[test]" in path.read_text(encoding="utf-8"):
         decoration = (
             r"(?:\s|//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/"
             r"|#\s*\[[^\]]*\])*"
@@ -299,6 +301,7 @@ def main(argv: list[str]) -> int:
         for state, n in totals(rows, meta["allowed_states"]).items():
             print(f"{state}: {n}")
         return 0
+    subjects.some(NAME, "rows", rows)
     found = problems(meta, rows, tracked()) + deleted(rows, args.base)
     for p in found:
         print(f"{NAME}: {p}", file=sys.stderr)

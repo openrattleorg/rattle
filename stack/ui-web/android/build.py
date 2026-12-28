@@ -1,6 +1,6 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Build the Android WebView app with rustc and pinned Android SDK tools."""
+"""Build the Android WebView app with pinned Android SDK tools."""
 
 import argparse
 import importlib.util
@@ -120,7 +120,7 @@ def stage_assets(kind, assets, ui_web_build):
     if kind != "app":
         raise SystemExit(f"unknown app kind: {kind}")
     assets.mkdir(parents=True, exist_ok=True)
-    ui_web_build.build(STACK / "ui-web" / "examples" / "app.rs", assets / "app.wasm")
+    ui_web_build.build(STACK / "ui-web" / "examples" / "app.rt", assets / "app.wasm")
     shutil.copyfile(STACK / "ui-web" / "src" / "ui.js", assets / "ui.js")
     shutil.copyfile(STACK / "ui-state" / "browser" / "history.js", assets / "history.js")
     shutil.copyfile(HERE / "app.html", assets / "index.html")

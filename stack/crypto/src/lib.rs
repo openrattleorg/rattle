@@ -32,8 +32,6 @@ pub mod rsa_sign;
 pub mod p384;
 pub mod ecdh_p256;
 #[cfg(test)]
-mod proved;
-#[cfg(test)]
 mod testbig;
 #[cfg(test)]
 mod rfc8439_vectors;

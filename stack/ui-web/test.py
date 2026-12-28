@@ -63,7 +63,7 @@ def run(directory):
         raise SystemExit(f"counter must stay below {LIMIT} bytes gzipped")
     wasm = base64.b64encode(counter_wasm).decode()
     profile = directory / "profile.wasm"
-    build(HERE / "examples/profile.rs", profile)
+    build(HERE / "examples/profile.rt", profile)
     profile_wasm = profile.read_bytes()
     if os.fsencode(HERE.parent) in profile_wasm:
         raise SystemExit("profile includes the local checkout path")
@@ -83,31 +83,41 @@ def run(directory):
     markup += shop_markup
     shop_wasm = base64.b64encode(shop_wasm).decode()
     dial = directory / "dial.wasm"
-    build(HERE / "examples/dial.rs", dial)
+    build(HERE / "examples/dial.rt", dial)
     dial_wasm = base64.b64encode(dial.read_bytes()).decode()
     scripts = directory / "scripts.wasm"
-    build(HERE / "examples/scripts.rs", scripts)
+    build(HERE / "examples/scripts.rt", scripts)
     scripts_wasm = base64.b64encode(scripts.read_bytes()).decode()
     chatty = directory / "chatty.wasm"
-    build(HERE / "examples/chatty.rs", chatty)
+    build(HERE / "examples/chatty.rt", chatty)
     chatty_wasm = base64.b64encode(chatty.read_bytes()).decode()
     interop = directory / "interop.wasm"
-    build(HERE / "examples/interop.rs", interop)
+    build(HERE / "examples/interop.rt", interop)
     interop_wasm = base64.b64encode(interop.read_bytes()).decode()
     every = directory / "every.wasm"
-    build(HERE / "examples/every.rs", every)
+    build(HERE / "examples/every.rt", every)
     every_wasm = base64.b64encode(every.read_bytes()).decode()
     gestures = directory / "gestures.wasm"
-    build(HERE / "examples/gestures.rs", gestures)
+    build(HERE / "examples/gestures.rt", gestures)
     gestures_wasm = base64.b64encode(gestures.read_bytes()).decode()
     device = directory / "device.wasm"
-    build(HERE / "examples/device.rs", device)
+    build(HERE / "examples/device.rt", device)
     device_wasm = base64.b64encode(device.read_bytes()).decode()
     languages = directory / "languages.wasm"
-    build(HERE / "examples/languages.rs", languages)
+    build(HERE / "examples/languages.rt", languages)
     languages_wasm = base64.b64encode(languages.read_bytes()).decode()
+    panes = HERE / "examples/panes.rs"
+    panes_server = directory / "panes-server"
+    build(panes, panes_server, native=True)
+    markup += subprocess.check_output([panes_server], text=True, encoding="utf-8")
+    panes_client = directory / "panes.wasm"
+    build(panes, panes_client)
+    panes_wasm = base64.b64encode(panes_client.read_bytes()).decode()
+    stopwatch = directory / "stopwatch.wasm"
+    build(HERE / "examples/stopwatch.rt", stopwatch)
+    stopwatch_wasm = base64.b64encode(stopwatch.read_bytes()).decode()
     later = directory / "later.wasm"
-    build(HERE / "examples/later.rs", later)
+    build(HERE / "examples/later.rt", later)
     later_wasm = base64.b64encode(later.read_bytes()).decode()
     # element.js imports ui.js, which the page inlines just above it.
     element = "\n".join(line for line in (HERE / "element.js").read_text(encoding="utf-8").splitlines()
@@ -133,7 +143,7 @@ try {{
     svg_integration_points_and_html_attributes(host);
     rendering_cannot_trigger_another_dispatch(host);
     const client = Uint8Array.from(atob("{snapshot}"), c => c.charCodeAt(0));
-    const [plain, joined, shop] = document.querySelectorAll("[data-ui-state]");
+    const [plain, joined, shop, panesHost] = document.querySelectorAll("[data-ui-state]");
     const wasm = new WebAssembly.Module(client);
     hydrate_and_click(plain, wasm);
     hydrate_joined_text(joined, wasm);
@@ -144,6 +154,7 @@ try {{
     await custom_elements_in_and_out(new WebAssembly.Module(dial));
     const scripts = Uint8Array.from(atob("{scripts_wasm}"), c => c.charCodeAt(0));
     await scripts_talk_both_ways(new WebAssembly.Module(scripts));
+    await a_replaced_snippet_cannot_dispatch(host);
     const chatty = Uint8Array.from(atob("{chatty_wasm}"), c => c.charCodeAt(0));
     logs_reach_the_console(host, new WebAssembly.Module(chatty));
     const interop = Uint8Array.from(atob("{interop_wasm}"), c => c.charCodeAt(0));
@@ -156,6 +167,10 @@ try {{
     await notifications_and_places_reach_the_app(new WebAssembly.Module(device));
     const languages = Uint8Array.from(atob("{languages_wasm}"), c => c.charCodeAt(0));
     the_app_speaks_the_browsers_languages(new WebAssembly.Module(languages));
+    const panes = Uint8Array.from(atob("{panes_wasm}"), c => c.charCodeAt(0));
+    the_app_follows_the_window_and_the_users_preferences(panesHost, new WebAssembly.Module(panes));
+    const stopwatch = Uint8Array.from(atob("{stopwatch_wasm}"), c => c.charCodeAt(0));
+    await timers_tick_and_stop(new WebAssembly.Module(stopwatch));
     const later = Uint8Array.from(atob("{later_wasm}"), c => c.charCodeAt(0));
     await a_waiting_handler_leaves_the_page_live(new WebAssembly.Module(later));
     document.body.textContent = "passed";
@@ -171,7 +186,7 @@ try {{
     dom = result.stdout.decode()
     if result.returncode or "<body>passed</body>" not in dom:
         raise SystemExit(dom[:500] + result.stderr.decode(errors="replace")[-500:])
-    print("counter, forms, patches, SVG, SVG integration points, nested dispatch, hydration, text boundaries, early edits, custom elements, scripts, console logs, JavaScript interop, every standard event, touch gestures, notifications, geolocation, the browser's languages and waiting handlers passed")
+    print("counter, forms, patches, SVG, SVG integration points, nested dispatch, hydration, text boundaries, early edits, custom elements, scripts, replaced snippets, console logs, JavaScript interop, every standard event, touch gestures, notifications, geolocation, the browser's languages, the window's size and preferences, timers and waiting handlers passed")
 
 
 if __name__ == "__main__":

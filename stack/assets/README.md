@@ -1,6 +1,6 @@
 # assets
 
-A site's static files with the hash of their content in their names, so a browser may keep each one for good, and a new build never shows a stale one. Tracking: [#323](https://github.com/openrattleorg/rattle/issues/323). This is its build-time half: the compile-time check that a referenced file exists waits for build scripts ([#232](https://github.com/openrattleorg/rattle/issues/232)), and AVIF comes in a later step.
+A site's static files with the hash of their content in their names, so a browser may keep each one for good, and a new build never shows a stale one. Issue: [#323](https://github.com/openrattleorg/rattle/issues/323). This is its build-time half: the compile-time check that a referenced file exists waits for build scripts ([#232](https://github.com/openrattleorg/rattle/issues/232)), and AVIF comes in a later step.
 
 ```sh
 stack/test.sh assets                        # builds $STACK_OUT/assets too

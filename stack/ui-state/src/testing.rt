@@ -1,0 +1,284 @@
+#![dialect(Rust)]
+
+//! Headless component tests: run an app with no browser, act on what is on
+//! the screen the way a person would, and read the screen back.
+//!
+//! Owns: `Screen` and `Query`. A `Screen` holds the app's `Runtime` and the
+//! tree a renderer would show, built the way a renderer builds it: the
+//! first view, then each event's patches applied to it. Elements are found
+//! by role and name (what a screen reader announces, from `ui::a11y`), by
+//! their text, or by an attribute, and acted on with `click`, `type_into`,
+//! `submit` and `fire`. Never absorbs: a browser, a native window or any
+//! platform call; the end-to-end half of testing drives a real renderer.
+//!
+//! The properties it keeps, tested in `tests/testing.rt`:
+//! - after every action the screen is the app's view of its new state,
+//!   reached by applying the patches, so a test sees what a renderer
+//!   would; patches that do not give the view are an error, never hidden;
+//! - an event reaches the handlers a renderer's would: the target's, then
+//!   its ancestors', until one stops it;
+//! - finding is strict: no match and more than one match are errors that
+//!   say what was looked for, and what is hidden from a screen reader is
+//!   not found by role or text;
+//! - a disabled control takes no click, input or submit, as in a browser.
+
+use crate::events::{Control, Event};
+use crate::runtime::{App, Runaway, Runtime};
+use ui::a11y::{self, A11yNode, Role};
+use ui::diff::{Path, apply};
+use ui::element::{Element, Node};
+use ui::render::render_to_string;
+
+/// What to look for on the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Query<'a> {
+    /// An element with this role whose accessible name is this text.
+    Role(Role, &'a str),
+    /// The innermost visible element whose text, with runs of white space
+    /// made one space and the ends trimmed, is this.
+    Text(&'a str),
+    /// An element with this attribute set to this value.
+    Attr(&'a str, &'a str),
+}
+
+/// An element with this role and accessible name.
+pub fn by_role(role: Role, name: &str) -> Query<'_> {
+    Query::Role(role, name)
+}
+
+/// The innermost visible element whose text is `text`.
+pub fn by_text(text: &str) -> Query<'_> {
+    Query::Text(text)
+}
+
+/// An element whose attribute `name` is `value`, such as a test id.
+pub fn by_attr<'a>(name: &'a str, value: &'a str) -> Query<'a> {
+    Query::Attr(name, value)
+}
+
+/// Why an action or a lookup failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    /// Nothing on the screen matches.
+    NotFound(String),
+    /// More than one element matches, at these paths.
+    Ambiguous(String, Vec<Path>),
+    /// The element is a disabled control.
+    Disabled(String),
+    /// The event's handlers sent messages on forever; the screen is as it was.
+    Runaway,
+    /// The patches did not turn the screen into the app's view: a bug in
+    /// the diff, which a real renderer would show as a wrong page.
+    PatchesDiffer(String),
+}
+
+/// An app running with no renderer.
+pub struct Screen<A: App> {
+    runtime: Runtime<A>,
+    shown: Element,
+}
+
+impl<A: App> Screen<A> {
+    /// Starts the app and shows its first view.
+    pub fn new(state: A::State) -> Screen<A> {
+        let runtime = Runtime::new(state);
+        let shown = runtime.shown().clone();
+        Screen { runtime, shown }
+    }
+
+    pub fn state(&self) -> &A::State {
+        self.runtime.state()
+    }
+
+    /// The tree on the screen.
+    pub fn tree(&self) -> &Element {
+        &self.shown
+    }
+
+    /// The screen as HTML, as server-side rendering writes it.
+    pub fn html(&self) -> String {
+        render_to_string(&self.shown)
+    }
+
+    /// The visible text of the whole screen, runs of white space made one.
+    pub fn text(&self) -> String {
+        visible_text(&self.shown)
+    }
+
+    /// The paths of every element that matches, in document order.
+    pub fn find_all(&self, query: &Query<'_>) -> Vec<Path> {
+        let mut found = Vec::new();
+        match query {
+            Query::Role(role, name) => by_role_in(&a11y::tree(&self.shown), role, name, &mut found),
+            Query::Text(text) => {
+                by_text_in(&self.shown, text, &mut Vec::new(), &mut found);
+            }
+            Query::Attr(attr, value) => by_attr_in(&self.shown, attr, value, &mut Vec::new(), &mut found),
+        }
+        found
+    }
+
+    /// The one element that matches.
+    pub fn find(&self, query: &Query<'_>) -> Result<Path, Error> {
+        let mut found = self.find_all(query);
+        match found.len() {
+            0 => Err(Error::NotFound(format!("{query:?}"))),
+            1 => Ok(found.remove(0)),
+            _ => Err(Error::Ambiguous(format!("{query:?}"), found)),
+        }
+    }
+
+    /// The node the one match names.
+    pub fn node(&self, query: &Query<'_>) -> Result<&Node, Error> {
+        let path = self.find(query)?;
+        match at(&self.shown, &path) {
+            Some(Element::Node(node)) => Ok(node),
+            _ => Err(Error::NotFound(format!("{query:?}"))),
+        }
+    }
+
+    /// The value of attribute `name` on the one match.
+    pub fn attr(&self, query: &Query<'_>, name: &str) -> Result<Option<String>, Error> {
+        let node = self.node(query)?;
+        Ok(node.attrs().iter().find(|(key, _)| key == name).map(|(_, value)| value.clone()))
+    }
+
+    /// Clicks the one match.
+    pub fn click(&mut self, query: &Query<'_>) -> Result<Control, Error> {
+        let path = self.enabled(query)?;
+        self.fire(&path, Event::Click { x: 0, y: 0 })
+    }
+
+    /// Types `value` into the one match: an input event carrying it goes to
+    /// the field's handlers, and the app decides what the field shows, as
+    /// with any field whose value comes from the state.
+    pub fn type_into(&mut self, query: &Query<'_>, value: &str) -> Result<Control, Error> {
+        let path = self.enabled(query)?;
+        self.fire(&path, Event::Input { value })
+    }
+
+    /// Submits the one match, a form.
+    pub fn submit(&mut self, query: &Query<'_>) -> Result<Control, Error> {
+        let path = self.enabled(query)?;
+        self.fire(&path, Event::Submit)
+    }
+
+    /// Delivers `event` at `path`, then updates the screen with the
+    /// patches that come back. The `Control` says whether a handler
+    /// stopped it or cancelled its default action.
+    pub fn fire(&mut self, path: &[usize], event: Event<'_>) -> Result<Control, Error> {
+        let result = self.runtime.event_at(path, event);
+        let patches = result.patches.map_err(|Runaway| Error::Runaway)?;
+        self.show(&patches)?;
+        Ok(result.control)
+    }
+
+    /// Sends `msg` to the app as if a handler had, and updates the screen.
+    pub fn send(&mut self, msg: A::Msg) -> Result<(), Error> {
+        let patches = self.runtime.dispatch(msg).map_err(|Runaway| Error::Runaway)?;
+        self.show(&patches)
+    }
+
+    fn show(&mut self, patches: &[ui::diff::Patch]) -> Result<(), Error> {
+        apply(&mut self.shown, patches).map_err(|bad| Error::PatchesDiffer(format!("no node at {:?}", bad.0)))?;
+        if &self.shown != self.runtime.shown() {
+            return Err(Error::PatchesDiffer(format!("{} patches left the screen unlike the view", patches.len())));
+        }
+        Ok(())
+    }
+
+    fn enabled(&self, query: &Query<'_>) -> Result<Path, Error> {
+        let path = self.find(query)?;
+        if let Some(Element::Node(node)) = at(&self.shown, &path) {
+            if disabled(node) {
+                return Err(Error::Disabled(format!("{query:?}")));
+            }
+        }
+        Ok(path)
+    }
+}
+
+fn has<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+    node.attrs().iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+}
+
+fn hidden(node: &Node) -> bool {
+    has(node, "hidden").is_some() || has(node, "aria-hidden") == Some("true")
+}
+
+fn disabled(node: &Node) -> bool {
+    matches!(node.tag(), "button" | "input" | "select" | "textarea" | "fieldset" | "option" | "optgroup")
+        && has(node, "disabled").is_some()
+}
+
+fn at<'t>(mut tree: &'t Element, path: &[usize]) -> Option<&'t Element> {
+    for &step in path {
+        match tree {
+            Element::Node(node) => tree = node.children().get(step)?,
+            Element::Text(_) => return None,
+        }
+    }
+    Some(tree)
+}
+
+fn by_role_in(node: &A11yNode, role: &Role, name: &str, out: &mut Vec<Path>) {
+    if node.role == *role && node.name == name {
+        out.push(node.path.clone());
+    }
+    for child in &node.children {
+        by_role_in(child, role, name, out);
+    }
+}
+
+/// Whether some node in `element` matched; pushes the innermost matches.
+fn by_text_in(element: &Element, text: &str, path: &mut Path, out: &mut Vec<Path>) -> bool {
+    let Element::Node(node) = element else { return false };
+    if hidden(node) {
+        return false;
+    }
+    let mut inner = false;
+    for (index, child) in node.children().iter().enumerate() {
+        path.push(index);
+        inner |= by_text_in(child, text, path, out);
+        path.pop();
+    }
+    if !inner && visible_text(element) == text {
+        out.push(path.clone());
+        return true;
+    }
+    inner
+}
+
+fn by_attr_in(element: &Element, attr: &str, value: &str, path: &mut Path, out: &mut Vec<Path>) {
+    let Element::Node(node) = element else { return };
+    if has(node, attr) == Some(value) {
+        out.push(path.clone());
+    }
+    for (index, child) in node.children().iter().enumerate() {
+        path.push(index);
+        by_attr_in(child, attr, value, path, out);
+        path.pop();
+    }
+}
+
+fn visible_text(element: &Element) -> String {
+    fn collect(element: &Element, out: &mut String) {
+        match element {
+            Element::Text(text) => {
+                out.push_str(text);
+            }
+            Element::Node(node) if hidden(node) => {}
+            Element::Node(node) => {
+                // A block of its own is a word apart from its neighbours.
+                out.push(' ');
+                for child in node.children() {
+                    collect(child, out);
+                }
+                out.push(' ');
+            }
+        }
+    }
+    let mut out = String::new();
+    collect(element, &mut out);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}

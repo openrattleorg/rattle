@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // test.js PROGRAM: the extension with the real `ui` program, and a stand-in
-// for the editor. stack/ui/src/tests/editor.rs runs it.
+// for the editor. Run it by hand with Node.js: Rattle's std can't start one yet.
 
 "use strict";
 
@@ -103,6 +103,12 @@ async function main() {
   editor = open(`fn a() {\n    ${HTML}\n}\n`, HTML);
   assert.deepEqual(await use("translate", editor), [["warning", 'ui: StrayClose("b")']]);
   assert.equal(editor.document.text, 'fn a() {\n    markup!(ul {\n        li { "one" }\n        li { "two" }\n    })\n}\n');
+
+  // A file with \r\n keeps it when HTML is turned into markup too.
+  editor = open(`fn a() {\r\n    ${HTML}\r\n}\r\n`, HTML);
+  assert.deepEqual(await use("translate", editor), [["warning", 'ui: StrayClose("b")']]);
+  assert.equal(editor.document.text,
+    'fn a() {\r\n    markup!(ul {\r\n        li { "one" }\r\n        li { "two" }\r\n    })\r\n}\r\n');
 
   // Nothing selected: the clipboard.
   clipboard = "<p>hi</p>";

@@ -1,0 +1,103 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXEmitted.Emitted use word32, word64
+from PTXEmitted.EmittedVectorAdd use Launch, Point, aligned, cell, index
+from PTXEmitted.EmittedVectorAddStatement use PointIn
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb-eq-true_iff
+from native.Decide use dec_lt
+from native.Nat use
+    div-add-mod', div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt, mul-le-mul_left, mul-le-mul_right,
+    mul-zero, zero-add, zero-mul
+from std.Bool use true
+from std.Path use ap, ap₂, subst, sym, ◌∙◌, ◌≡◌
+
+pub index-bound : (l : Launch) (q : Point) → PointIn l q → index l q < l.blocks * l.threads
+index-bound l q h = omega (mul-le-mul_right l.threads h.0)
+
+pub index-fits : (l : Launch) (q : Point)
+    → PointIn l q
+    → l.blocks * l.threads ≤ 4294967296
+    → index l q < 4294967296
+index-fits l q h capacity = omega (index-bound l q h)
+
+-- PTX multiplication occurs before the addition and both truncate to 32 bits.
+abbrev pub kernel-index : Launch → Point → ℕ
+kernel-index l q = word32 (word32 (word32 q.0 * word32 l.threads) + word32 q.1)
+
+pub kernel-index-exact : (l : Launch) (q : Point)
+    → PointIn l q
+    → l.blocks * l.threads ≤ 4294967296
+    → kernel-index l q ≡ index l q
+kernel-index-exact l (zero, t) h capacity =
+    let flat : index l (zero, t) ≡ t = ap (λ (x : ℕ). x + t) (zero-mul l.threads) ∙ zero-add t in
+    let t-small : t < 4294967296 =
+      subst (λ (x : ℕ). x < 4294967296) flat (index-fits l (zero, t) h capacity) in
+    let zero-offset : word32 (word32 zero * word32 l.threads) ≡ zero =
+      ap word32 (zero-mul (word32 l.threads)) in
+    let lane-exact : word32 t ≡ t = mod-eq_of_lt t-small in
+    ap word32 (ap₂ ◌+◌ zero-offset lane-exact ∙ zero-add t) ∙ lane-exact ∙ sym flat
+kernel-index-exact l (suc g, t) h capacity =
+    let q : Point = (suc g, t) in
+    let i-small = index-fits l q h capacity in
+    let width-positive : 0 < l.threads = omega in
+    let block-positive : 1 ≤ suc g = omega in
+    let block-le-product : suc g ≤ suc g * l.threads =
+      omega (mul-le-mul_left (suc g) width-positive) in
+    let width-le-product : l.threads ≤ suc g * l.threads =
+      omega (mul-le-mul_right l.threads block-positive) in
+    let g-small : suc g < 4294967296 = omega in
+    let width-small : l.threads < 4294967296 = omega in
+    let t-small : t < 4294967296 = omega in
+    let p-small : suc g * l.threads < 4294967296 = omega in
+    let factors = ap₂ ◌*◌ (mod-eq_of_lt g-small) (mod-eq_of_lt width-small) in
+    let product-exact = ap word32 factors ∙ mod-eq_of_lt p-small in
+    let sum-exact = ap₂ ◌+◌ product-exact (mod-eq_of_lt t-small) in
+    ap word32 sum-exact ∙ mod-eq_of_lt i-small
+
+-- Between two different block numbers the largest possible lane of the lower
+-- block precedes the first lane of the higher block.
+block-order : (width g t g' t' : ℕ) → t < width → g < g' → g * width + t < g' * width + t'
+block-order width g t g' t' ht hg = omega (mul-le-mul_right width hg)
+
+pub point-inj :
+    (l : Launch) (x y : Point) → PointIn l x → PointIn l y → index l x ≡ index l y → x ≡ y
+point-inj l (g, t) (g', t') hx hy equal = elim (dec_lt g g') [
+  | yes smaller ↦ absurd (omega (block-order l.threads g t g' t' hx.1 smaller))
+  | no not-smaller ↦ elim (dec_lt g' g) [
+    | yes larger ↦ absurd (omega (block-order l.threads g' t' g t hy.1 larger))
+    | no not-larger ↦
+        let block-eq : g ≡ g' = omega in
+        let in-block-eq : g' * l.threads + t ≡ g' * l.threads + t' =
+          subst (λ (b : ℕ). b * l.threads + t ≡ g' * l.threads + t') block-eq equal in
+        let lane-eq : t ≡ t' = omega in
+        ap (λ (b : ℕ). (b, t)) block-eq ∙ ap (λ (lane : ℕ). (g', lane)) lane-eq
+  ]
+]
+
+pub index-cover :
+    (l : Launch) (i : ℕ) → i < l.blocks * l.threads → (q : Point) × PointIn l q × (index l q ≡ i)
+index-cover l i hi = elim (dec_lt 0 l.threads) [
+  | yes positive ↦
+      let block = i / l.threads in
+      let lane = i % l.threads in
+      ((block, lane), ((div-lt_iff_lt-mul positive).1 hi, mod-lt i positive),
+        div-add-mod' i l.threads)
+  | no empty ↦
+      let no-threads : l.threads ≡ 0 = omega in
+      let empty-grid = ap (λ (w : ℕ). l.blocks * w) no-threads ∙ mul-zero l.blocks in
+      absurd (omega empty-grid)
+]
+
+pub word32-length : (l : Launch) → word32 l.n ≡ l.n
+word32-length l = mod-eq_of_lt l.n-fits
+
+pub byte-offset : (i : ℕ) → i < 4294967296 → word64 (i * 4) ≡ i * 4
+byte-offset i h = mod-eq_of_lt (omega h)
+
+pub cell-aligned : (base i : ℕ) → base % 4 ≡ 0 → aligned (cell base i) ≡ true
+cell-aligned base i h = (eqb-eq-true_iff _ 0).1 omega
+
+pub cell-inj : (base i j : ℕ) → i < 4294967296 → j < 4294967296 → cell base i ≡ cell base j → i ≡ j
+cell-inj base i j hi hj same = omega

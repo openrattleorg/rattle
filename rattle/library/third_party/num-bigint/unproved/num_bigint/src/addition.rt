@@ -1,0 +1,48 @@
+// Copyright 2013-2014 The Rust Project Developers. Changed by the Open Rattle contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Sums.
+
+use super::BigUint;
+
+/// Adds `b` to `a`, which has at least as many digits, and gives the carry.
+pub(super) fn add_with_carry(a: &mut [u64], b: &[u64]) -> u64 {
+    let mut carry = false;
+    let (low, high) = a.split_at_mut(b.len());
+    for (a, b) in low.iter_mut().zip(b) {
+        (*a, carry) = a.carrying_add(*b, carry);
+    }
+    if carry {
+        for a in high {
+            (*a, carry) = a.overflowing_add(1);
+            if !carry {
+                break;
+            }
+        }
+    }
+    u64::from(carry)
+}
+
+/// Adds `b` to `a`, where the sum fits.
+pub(super) fn add2(a: &mut [u64], b: &[u64]) {
+    let carry = add_with_carry(a, b);
+    debug_assert!(carry == 0);
+}
+
+pub(super) fn add(mut a: BigUint, b: &[u64]) -> BigUint {
+    let len = a.data.len();
+    if len < b.len() {
+        a.data.extend_from_slice(&b[len..]);
+        let carry = add_with_carry(&mut a.data[..len], &b[..len]);
+        let above = add_with_carry(&mut a.data[len..], &[carry]);
+        if above != 0 {
+            a.data.push(above);
+        }
+    } else {
+        let carry = add_with_carry(&mut a.data, b);
+        if carry != 0 {
+            a.data.push(carry);
+        }
+    }
+    a
+}

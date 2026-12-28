@@ -7,23 +7,24 @@ GITHUB_TOKEN in GH_TOKEN. It reads PRs as data (git objects and API JSON) and
 never runs a file from one. The decisions are automerge_gate.py's; this file
 only gathers the inputs and acts on the verdicts.
 
-Usage: automerge_bot.py approve-ci | boxes | merge | reconcile
+Usage: automerge_bot.py approve-ci | boxes | merge | reconcile | hold
 Environment: GH_REPO (owner/name), AUTOMERGE (`on` to act), DRY_RUN (`true`
 to only report), GITHUB_STEP_SUMMARY (optional).
 """
 import datetime as dt
 import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 import automerge_gate as G
+import holds
+import merge_queue
 import pr_box
 import review_hold
+import tree_checks
 import trusted_base
 
 ROOT = G.ROOT
@@ -34,6 +35,8 @@ BOX_RUN_MINUTES = 60  # a run the box stops ends in minutes, unless its last job
 BOX_MARK = "<!-- automerge-box -->"
 BOX_STEP = "Its author ran tools/check.py (the line in the description)"  # its name in every workflow
 MERGED_MARK = "<!-- automerge-merged -->"
+QUEUE_SETTLE = 60  # seconds
+QUEUED_MARK = "<!-- automerge-queued -->"
 CLEARED = "Update: the earlier reasons have cleared. Nothing blocks this PR on the bot's side now."
 CONFLICT_MARK = "<!-- automerge-conflict -->"
 CONFLICT_GONE = "Update: this pull request no longer conflicts with main."
@@ -92,6 +95,7 @@ def base_context():
     owners = G.owner_rules((ROOT / ".github/CODEOWNERS").read_text())
     tree_lower, hosts = G.tree_context("origin/main")
     return {"policy": policy, "owners": owners, "tree_lower": tree_lower, "known_hosts": hosts,
+            "packages": G.proved_packages("origin/main"),
             "switch": os.environ.get("AUTOMERGE", "")}
 
 
@@ -211,7 +215,20 @@ class SearchIncomplete(Exception):
     """GitHub's search timed out and its answer is partial: its counts are not final."""
 
 
-def merges_today():
+def queue_merged(number, bodies):
+    """Whether the queue merged this merged pull request for the bot.
+
+    The bot's note alone doesn't say so: it stays when a person merges the pull request, or a later commit of it, by hand.
+    """
+    notes = [b for b in bodies if b.startswith(QUEUED_MARK)]
+    if not notes:
+        return False
+    pr = gh(f"repos/{REPO}/pulls/{number}")
+    by_bot = (pr.get("merged_by") or {}).get("type") == "Bot"
+    return by_bot and any(merge_queue.tried([b]).get(pr["head"]["sha"]) for b in notes)
+
+
+def merges_today(owed=None):
     """(per-author counts, total) of the bot's merges in the last 24 hours.
 
     One clock reading for the whole search: reading the pages and their
@@ -222,6 +239,9 @@ def merges_today():
     page, where it would be counted twice. The order is fixed too, so only the
     page number changes from one request to the next. The bot's own merges
     later in this run are added to the counts by hand (merge()).
+
+    The merge queue merges after the bot has gone, so what it queued and has not
+    thanked for yet joins the list `owed` (thank()).
     """
     start = now()
     cutoff = since(24, start)
@@ -239,7 +259,12 @@ def merges_today():
         for item in items:
             # Only the bot's own marker counts: anyone can paste the text, and
             # pasted copies would use up the caps and stall the bot.
-            if any(MERGED_MARK in (c.get("body") or "") for c in bot_comments(item["number"])):
+            bodies = [c.get("body") or "" for c in bot_comments(item["number"])]
+            thanked = any(MERGED_MARK in b for b in bodies)
+            by_queue = not thanked and queue_merged(item["number"], bodies)
+            if by_queue and owed is not None:
+                owed.append(item)
+            if by_queue or thanked:
                 total += 1
                 per[item["user"]["id"]] = per.get(item["user"]["id"], 0) + 1
         if len(items) < 100:
@@ -314,8 +339,9 @@ def hold_text(reasons):
                 "check has passed." if set(reasons) <= G.BY_APPROVAL else "")
     return ("Thanks! This PR can't merge automatically yet, for this reason:\n\n"
             + G.explain(reasons)
-            + "\n\nNothing is wrong with sending it. A maintainer will look at it and land it, "
-              "usually within a day, and you keep the credit. You don't need to do anything." + approval)
+            + "\n\nNothing is wrong with sending it. A maintainer will look at it, "
+              "usually within a day, and you keep the credit. You don't need to do anything. If you are a core "
+              "maintainer, you can merge it yourself as soon as `ci-ok` and `trusted-base` are green." + approval)
 
 
 # ---------- approve-ci ----------
@@ -517,38 +543,16 @@ def try_reconcile():
 
 # ---------- merge ----------
 
-# The quick checks of the whole tree. Two changes can each pass alone and break one of these
-# together, such as a new link to a file that main has moved since.
-TREE_CHECKS = (("md_links.py",), ("windows_paths.py",), ("naming.py", "--check"), ("support_matrix.py", "--check"),
-               ("free_ports.py",), ("flaky_tests.py",), ("mistakes.py",))
-
-
 def broken_by_merge(head):
-    """The first tree check that fails on what merging `head` into today's main makes, or None.
+    """Whether merging `head` into today's main breaks a quick check of the whole tree.
 
-    Main's own copies of the checks run, on the merged tree as data: nothing in the pull request runs.
+    Two changes can each pass alone and break one together, such as a new link to a file that main
+    has moved since. Main's own copies of the checks run: nothing in the pull request does.
     """
-    with tempfile.TemporaryDirectory(prefix="merged-tree-") as tmp:
-        index, folder = Path(tmp, "index"), Path(tmp, "tree")
-        env = {**os.environ, "GIT_INDEX_FILE": str(index)}
-        tree = G.merge_result("origin/main", head, ROOT)
-        subprocess.run(["git", "read-tree", tree], cwd=ROOT, env=env, check=True, capture_output=True)
-        subprocess.run(["git", "checkout-index", "--all", f"--prefix={folder}/"], cwd=ROOT, env=env, check=True,
-                       capture_output=True)
-        # The checks list the tracked files, so the folder is a repository with that index.
-        subprocess.run(["git", "init", "--quiet", str(folder)], check=True, capture_output=True)
-        shutil.copy2(index, folder / ".git" / "index")
-        scripts = folder / ".github" / "scripts"
-        shutil.rmtree(scripts, ignore_errors=True)
-        shutil.copytree(ROOT / ".github" / "scripts", scripts, ignore=shutil.ignore_patterns("__pycache__"))
-        clean = {k: v for k, v in os.environ.items() if not k.endswith("TOKEN")}
-        for name, *args in TREE_CHECKS:
-            done = subprocess.run([sys.executable, "-B", str(scripts / name), *args], cwd=folder, env=clean,
-                                  capture_output=True, text=True)
-            if done.returncode != 0:
-                log(f"  merged tree: {name} fails: {(done.stdout + done.stderr).strip()[:500]}")
-                return name
-    return None
+    passed, said = tree_checks.on_merge("origin/main", head, ROOT)
+    if not passed:
+        log(f"  merged tree: {said[-1500:]}")
+    return not passed
 
 
 def dispatch_main_gates(paths):
@@ -562,6 +566,121 @@ def dispatch_main_gates(paths):
         subprocess.run(["gh", "workflow", "run", wf, "--ref", "main"], check=True)
 
 
+def queue_entries():
+    owner, name = REPO.split("/")
+    return merge_queue.entries(gh("graphql", "-f", f"query={merge_queue.ENTRIES}", "-f", f"owner={owner}",
+                                  "-f", f"name={name}"))
+
+
+def start_queued(entries):
+    """Start the gates of what the bot queued: GitHub starts none for GITHUB_TOKEN."""
+    for entry in entries:
+        if not entry["by_bot"] or not entry["sha"]:
+            continue
+        runs = (gh(f"repos/{REPO}/actions/runs?head_sha={entry['sha']}&per_page=100") or {}).get("workflow_runs", [])
+        missing = merge_queue.unstarted(entry, runs)
+        branch = merge_queue.branch_of(entry, gh(
+            f"repos/{REPO}/git/matching-refs/heads/{merge_queue.BRANCH}main/pr-{entry['number']}-")) if missing else None
+        for gate in missing if branch and acting() else []:
+            log(f"queue: #{entry['number']} starts {Path(gate).name} on {entry['sha'][:7]}")
+            more = ["-f", f"pr={entry['number']}"] if gate.endswith("trusted-base.yml") else []
+            done = subprocess.run(["gh", "workflow", "run", Path(gate).name, "--ref", branch, *more],
+                                  capture_output=True, text=True)
+            if done.returncode != 0:  # the queue rebuilt it a moment ago; the next pass starts the new one
+                log(f"queue: #{entry['number']} refused by GitHub: {done.stderr.strip()[:300]}")
+
+
+def enqueue(number, facts, raw):
+    """Put a pull request in main's merge queue. The reason it was not, or None."""
+    bodies = [c.get("body") for c in bot_comments(number)]
+    if merge_queue.tried(bodies).get(facts["head_sha"], 0) >= merge_queue.TRIES:
+        return "queue"
+    done = subprocess.run(["gh", "api", "graphql", "-f", f"query={merge_queue.ENQUEUE}", "-f", f"id={raw['node_id']}",
+                           "-f", f"head={facts['head_sha']}"], capture_output=True, text=True)
+    if done.returncode != 0:
+        log(f"merge: #{number} refused by the queue: {(done.stderr or done.stdout).strip()[:300]}")
+        return "refused"
+    say(number, merge_queue.note(facts["head_sha"], bodies), mark=QUEUED_MARK)
+    return None
+
+
+def thank(number, sha, login):
+    gh(f"repos/{REPO}/issues/{number}/comments", "-X", "POST", "--input", "-", data={
+        "body": f"{MERGED_MARK}\nMerged automatically at {sha[:7]}: every check "
+                "passed and the auto-merge gate found nothing to hold. Thank you, "
+                f"@{login}! The commits are yours, as you wrote them."})
+
+
+def finish(owed):
+    """What follows a merge, for those the queue made since the last run: main's gates, and thanks.
+
+    The thanks come last: they are the mark that nothing is owed any more, so a gate that could not
+    be started is tried again on the next run.
+    """
+    if owed:
+        dispatch_main_gates([f["filename"] for item in owed
+                             for f in gh_pages(f"repos/{REPO}/pulls/{item['number']}/files?per_page=100")])
+    for item in owed:
+        number = item["number"]
+        thank(number, gh(f"repos/{REPO}/pulls/{number}")["head"]["sha"], item["user"]["login"])
+
+
+def on_hold(labels):
+    return any(x["name"].lower() == "hold" for x in labels or [])
+
+
+def held_back(prs, entries):
+    """The entries left once each queued pull request that a person has put `hold` on is out, whoever queued it."""
+    held = {p["number"]: p["node_id"] for p in prs if on_hold(p.get("labels"))}
+    left = []
+    for entry in entries:
+        number = entry["number"]
+        if not (number in held and acting()):
+            left.append(entry)
+            continue
+        try:
+            # Asked again: a person may have taken the label off, and queued it anew, since the list was read.
+            if not on_hold(gh(f"repos/{REPO}/issues/{number}/labels?per_page=100")):
+                left.append(entry)
+                continue
+            gh("graphql", "-f", f"query={merge_queue.DEQUEUE}", "-f", f"id={held[number]}")
+            log(f"queue: #{number} has the hold label: taken out")
+        except subprocess.CalledProcessError as e:  # it merged or left a moment ago, or the next pass tries again
+            log(f"queue: #{number} has the hold label and was not taken out: {(e.stderr or '').strip()[:300]}")
+            left.append(entry)
+    return left
+
+
+def hold():
+    """Right after a label was put on a pull request (queue-hold.yml), rather than on the next pass."""
+    if merge_queue.is_on(gh(f"repos/{REPO}/rules/branches/main")):
+        held_back(open_prs(), queue_entries())
+    return 0
+
+
+def tell_holds():
+    """Ask for the reason of each `hold` label that has none, and tell the owner of one without news (holds.py)."""
+    owner, name = REPO.split("/")
+    after = None
+    while True:
+        more = ["-f", f"after={after}"] if after else []
+        read = gh("graphql", "-f", f"query={holds.QUERY}", "-f", f"owner={owner}", "-f", f"name={name}",
+                  *more)["data"]["repository"]
+        for number in [] if after else holds.left(read["fresh"]["nodes"]):
+            clear(number, holds.MARK, holds.GONE)
+        page = read["held"]
+        for pr in page["nodes"]:
+            holds.in_full(pr, lambda path: gh_pages(f"repos/{REPO}/{path}"))
+            text, before = holds.note(pr, now()), holds.said(pr)
+            if text and text != before:
+                say(pr["number"], text, mark=holds.MARK)
+            elif not text and before not in (None, holds.GONE):
+                clear(pr["number"], holds.MARK, holds.GONE)
+        if not page["pageInfo"]["hasNextPage"]:
+            return
+        after = page["pageInfo"]["endCursor"]
+
+
 def checklist_stale():
     git("fetch", "--quiet", "origin", "main")
     fresh = regenerate()
@@ -573,18 +692,44 @@ def merge():
     ctx = base_context()
     policy = ctx["policy"]
     ctx["main_red"] = main_red()
+    queue = merge_queue.is_on(gh(f"repos/{REPO}/rules/branches/main"))
+    # Read before the day's merges: one that merges in between then counts twice, and never not at all.
+    entries = queue_entries() if queue else []
+    owed = []
     try:
-        per_author, total = merges_today()
+        per_author, total = merges_today(owed)
     except SearchIncomplete as e:
         log(f"merge: holding off this run, no merges: GitHub's search answer is incomplete ({e})")
         return 0
+    prs = open_prs()
+    entries = held_back(prs, entries)
+    try:
+        tell_holds()
+    except (subprocess.CalledProcessError, KeyError, TypeError) as e:  # a note is worth no merge: the next pass tells
+        log(f"holds: not told this time ({e})")
+    start_queued(entries)
+    # Last, since it stops the pass if a gate of main can't be started.
+    if acting():
+        finish(owed)
+    waiting = {e["number"] for e in entries}
+    # What the bot queued merges without asking again, so it is in the day's allowance already.
+    by_bot = {e["number"] for e in entries if e["by_bot"]}
+    total += len(by_bot)
+    whose = {p["number"]: p["user"]["id"] for p in prs if p["number"] in by_bot}
+    for number in by_bot:
+        # One that merged since is no open pull request any more, and still its author's.
+        author = whose.get(number) or gh(f"repos/{REPO}/pulls/{number}")["user"]["id"]
+        per_author[author] = per_author.get(author, 0) + 1
     stale, fresh = checklist_stale()
     ctx["regenerated"] = fresh
     merged = 0
     refused = False
     rows = []
-    for raw in sorted(open_prs(), key=lambda p: p["number"]):
+    for raw in sorted(prs, key=lambda p: p["number"]):
         number = raw["number"]
+        if number in waiting:
+            rows.append((number, "wait", ["in the merge queue"]))
+            continue
         # Checked before anything is read: past the cap the rest wait for the
         # next run without spending the shared GitHub API budget on facts or
         # conflict notes.
@@ -625,6 +770,19 @@ def merge():
         if not acting():
             log(f"merge: #{number} would merge at {facts['head_sha'][:7]}")
             continue
+        if queue:
+            refusal = enqueue(number, facts, raw)
+            if refusal:
+                rows[-1] = (number, "hold", [refusal])
+                if refusal == "queue":
+                    say(number, hold_text([refusal]))
+                continue
+            clear(number)
+            rows[-1] = (number, "queued", [])
+            merged += 1
+            total += 1
+            per_author[facts["author_id"]] = per_author.get(facts["author_id"], 0) + 1
+            continue
         done = subprocess.run(["gh", "pr", "merge", str(number), "--merge",
                                "--match-head-commit", facts["head_sha"]],
                               capture_output=True, text=True)
@@ -637,10 +795,7 @@ def merge():
         total += 1
         per_author[facts["author_id"]] = per_author.get(facts["author_id"], 0) + 1
         if not reconcile_case:
-            gh(f"repos/{REPO}/issues/{number}/comments", "-X", "POST", "--input", "-", data={
-                "body": f"{MERGED_MARK}\nMerged automatically at {facts['head_sha'][:7]}: every check "
-                        "passed and the auto-merge gate found nothing to hold. Thank you, "
-                        f"@{facts['author_login']}! The commits are yours, as you wrote them."})
+            thank(number, facts["head_sha"], facts["author_login"])
         stale, fresh = checklist_stale()
         ctx["regenerated"] = fresh
         if stale:
@@ -651,13 +806,17 @@ def merge():
         log(f"| #{number} | {verdict} | {', '.join(reasons)} |")
     if stale:
         refused = not try_reconcile()
+    if any(verdict == "queued" for _, verdict, _ in rows):
+        # GitHub needs some seconds to build the commit; what is not there by then starts on the next pass.
+        time.sleep(QUEUE_SETTLE)
+        start_queued(queue_entries())
     return 1 if refused else 0
 
 
 if __name__ == "__main__":
     if not REPO:
         sys.exit("GH_REPO is not set")
-    table = {"approve-ci": approve_ci, "boxes": boxes, "merge": merge, "reconcile": reconcile}
+    table = {"approve-ci": approve_ci, "boxes": boxes, "merge": merge, "reconcile": reconcile, "hold": hold}
     if len(sys.argv) != 2 or sys.argv[1] not in table:
         sys.exit(__doc__)
     sys.exit(table[sys.argv[1]]())

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Features of macOS called from a component, in a real app that `app package` made.
 
-1. package examples/native.rs with a reason for the camera and none for the microphone;
+1. package examples/native.rt with a reason for the camera and none for the microphone;
 2. the property list and the signature say so;
 3. in the app, off the screen, a component puts a label on the Dock icon and takes it away, as macOS reads it
    back; the camera is declared and the microphone is not; asking for the microphone does nothing;

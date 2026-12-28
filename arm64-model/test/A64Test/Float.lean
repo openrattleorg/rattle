@@ -23,6 +23,10 @@ def floats : List (BitVec 32 × Instr) := [
   (0x1E637841, .fminnm true 1 2 3), -- fminnm d1, d2, d3
   (0x1F431041, .fmadd true 1 2 3 4), -- fmadd d1, d2, d3, d4
   (0x1F037C41, .fmadd false 1 2 3 31), -- fmadd s1, s2, s3, s31
+  (0x1F439041, .fmsub true 1 2 3 4), -- fmsub d1, d2, d3, d4
+  (0x1F03FC41, .fmsub false 1 2 3 31), -- fmsub s1, s2, s3, s31
+  (0x1F631041, .fnmadd true 1 2 3 4), -- fnmadd d1, d2, d3, d4
+  (0x1F237C41, .fnmadd false 1 2 3 31), -- fnmadd s1, s2, s3, s31
   (0x1E60C041, .fabs true 1 2), -- fabs d1, d2
   (0x1E214041, .fneg false 1 2), -- fneg s1, s2
   (0x1E61C041, .fsqrt true 1 2), -- fsqrt d1, d2
@@ -85,6 +89,19 @@ theorem fsqrtOfMinusZero : v0 (.fsqrt true 0 1) 0x8000000000000000 = some 0x8000
 -- (1 + 2^-23)^2 - (1 + 2^-22) = 2^-46, which a product rounded first would lose.
 theorem fmaddRoundsOnce : v0 (.fmadd false 0 1 2 3) 0x3F800001 0x3F800001 0xBF800002 32 = some 0x28800000 := by
   decide +kernel
+
+-- (1 + 2^-22) - (1 + 2^-23)^2 = -2^-46, which a product rounded first would lose.
+theorem fmsubRoundsOnce : v0 (.fmsub false 0 1 2 3) 0x3F800001 0x3F800001 0x3F800002 32 =
+    some 0xA8800000 := by decide +kernel
+-- With Fa = -(1 + 2^-22), -(Fa + (1 + 2^-23)^2) = -2^-46, lost by a product rounded first.
+theorem fnmaddRoundsOnce : v0 (.fnmadd false 0 1 2 3) 0x3F800001 0x3F800001 0xBF800002 32 =
+    some 0xA8800000 := by decide +kernel
+-- -0 - +0 * +1 = -0.
+theorem fmsubNegativeZero : v0 (.fmsub false 0 1 2 3) 0 0x3F800000 0x80000000 32 =
+    some 0x80000000 := by decide +kernel
+-- -(+0 + +0 * +1) = -0.
+theorem fnmaddNegativeZero : v0 (.fnmadd false 0 1 2 3) 0 0x3F800000 0 32 =
+    some 0x80000000 := by decide +kernel
 
 -- A signaling NaN comes first, and gets quiet; then the first quiet one.
 theorem nanSignalingFirst : v0 (.fadd false 0 1 2) 0x7FC00001 0xFF800002 0 32 = some 0xFFC00002 := by

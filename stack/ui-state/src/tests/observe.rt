@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+use crate::mounted::{ElementId, Rect};
+use crate::observe::{shown, Observers, Size, Visibility};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect { x, y, width, height }
+}
+
+#[test]
+fn resizing_a_container_and_scrolling_an_item_into_view_each_fire_once() {
+    let (container, item) = (ElementId(1), ElementId(2));
+    let observers = Observers::new();
+    let sizes = Rc::new(RefCell::new(Vec::new()));
+    let shows = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&sizes);
+    let _resize = observers.on_resize(container, move |size| log.borrow_mut().push(size));
+    let log = Rc::clone(&shows);
+    let _visible = observers.on_visibility(item, 0.5, move |seen: Visibility| log.borrow_mut().push(seen.visible));
+
+    // First layout: each watch hears where things start.
+    observers.viewport(rect(0.0, 0.0, 800.0, 600.0));
+    observers.layout(container, rect(0.0, 0.0, 800.0, 400.0));
+    observers.layout(item, rect(0.0, 1200.0, 800.0, 100.0));
+    assert_eq!(observers.flush(), 2);
+    assert_eq!(*sizes.borrow(), [Size { width: 800.0, height: 400.0 }]);
+    assert_eq!(*shows.borrow(), [false]);
+
+    // The container grows: one resize, and the pushed-down item stays out
+    // of view.
+    observers.layout(container, rect(0.0, 0.0, 800.0, 520.0));
+    observers.layout(item, rect(0.0, 1320.0, 800.0, 100.0));
+    assert_eq!(observers.flush(), 1);
+    assert_eq!(sizes.borrow()[1..], [Size { width: 800.0, height: 520.0 }]);
+    // Moved, same size, or nothing new: no event.
+    observers.layout(container, rect(0.0, 10.0, 800.0, 520.0));
+    assert_eq!(observers.flush(), 0);
+
+    // Scrolling until a third shows is short of the threshold; past half,
+    // it shows, once, however far the scroll then goes while it stays.
+    observers.viewport(rect(0.0, 753.0, 800.0, 600.0));
+    assert_eq!(observers.flush(), 0);
+    observers.viewport(rect(0.0, 780.0, 800.0, 600.0));
+    assert_eq!(observers.flush(), 1);
+    observers.viewport(rect(0.0, 1000.0, 800.0, 600.0));
+    assert_eq!(observers.flush(), 0);
+    assert_eq!(sizes.borrow().len(), 2);
+    assert_eq!(*shows.borrow(), [false, true]);
+}
+
+#[test]
+fn a_watch_ends_when_dropped_and_restarts_when_its_element_returns() {
+    let item = ElementId(7);
+    let observers = Observers::new();
+    let shows = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&shows);
+    let any = observers.on_visibility(item, 0.0, move |seen| log.borrow_mut().push((seen.visible, seen.ratio)));
+    let resizes = Rc::new(RefCell::new(0));
+    let log = Rc::clone(&resizes);
+    let resize = observers.on_resize(item, move |_| *log.borrow_mut() += 1);
+
+    // No viewport yet: the size is known, visibility is not.
+    observers.layout(item, rect(0.0, 590.0, 100.0, 100.0));
+    assert_eq!(observers.flush(), 1);
+    // Threshold 0: one pixel row showing counts.
+    observers.viewport(rect(0.0, 0.0, 800.0, 591.0));
+    assert_eq!(observers.flush(), 1);
+    assert_eq!(*shows.borrow(), [(true, 0.01)]);
+    // Touching the edge shows nothing.
+    observers.viewport(rect(0.0, 0.0, 800.0, 590.0));
+    assert_eq!(observers.flush(), 1);
+    assert_eq!(shows.borrow()[1], (false, 0.0));
+
+    // Removed and laid out again: both watches hear it afresh.
+    observers.remove(item);
+    assert_eq!(observers.flush(), 0);
+    observers.layout(item, rect(0.0, 590.0, 100.0, 100.0));
+    assert_eq!(observers.flush(), 2);
+    assert_eq!(*resizes.borrow(), 2);
+
+    // Dropped watches hear nothing more.
+    drop(resize);
+    drop(any);
+    observers.layout(item, rect(0.0, 0.0, 300.0, 300.0));
+    assert_eq!(observers.flush(), 0);
+    assert_eq!(*resizes.borrow(), 2);
+    assert_eq!(shows.borrow().len(), 3);
+
+    // The shown share is the overlap over the area, and a zero-size
+    // element shows when its point is inside.
+    let viewport = rect(0.0, 0.0, 100.0, 100.0);
+    assert_eq!(shown(rect(50.0, 50.0, 100.0, 100.0), viewport), 0.25);
+    assert_eq!(shown(rect(-50.0, 0.0, 100.0, 100.0), viewport), 0.5);
+    assert_eq!(shown(rect(10.0, 10.0, 0.0, 0.0), viewport), 1.0);
+    assert_eq!(shown(rect(100.0, 100.0, 0.0, 0.0), viewport), 1.0);
+    assert_eq!(shown(rect(100.0, 100.0, 1.0, 1.0), viewport), 0.0);
+    assert_eq!(shown(rect(110.0, 10.0, 0.0, 0.0), viewport), 0.0);
+}
+
+#[test]
+fn fully_visible_fractional_elements_reach_the_full_threshold() {
+    let observers = Observers::new();
+    let item = ElementId(1);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&seen);
+    let _watch = observers.on_visibility(item, 1.0, move |event| log.borrow_mut().push(event));
+
+    observers.viewport(rect(0.0, 0.0, 200.0, 200.0));
+    observers.layout(item, rect(10.4, 10.4, 1.2, 1.2));
+    assert_eq!(observers.flush(), 1);
+    assert_eq!(*seen.borrow(), [Visibility { visible: true, ratio: 1.0 }]);
+
+    // Moving to a different fully visible fractional rectangle does not
+    // change the visibility state, and its reported share cannot exceed 1.
+    let element = rect(100.1, 100.1, 0.2, 0.2);
+    assert_eq!(shown(element, rect(0.0, 0.0, 200.0, 200.0)), 1.0);
+    observers.layout(item, element);
+    assert_eq!(observers.flush(), 0);
+}
+
+#[test]
+fn a_fractionally_clipped_element_never_reports_full_visibility() {
+    let element = rect(100.1, 100.1, 1.0, 0.001);
+    let viewport = rect(100.10000000000001, 0.0, 200.0, 200.0);
+    assert!(element.x < viewport.x, "the left edge is outside");
+    let share = shown(element, viewport);
+    assert!(share > 0.99 && share < 1.0, "{share}");
+}

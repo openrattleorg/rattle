@@ -1,0 +1,672 @@
+//! A time picker: hour, minute and optional second spin buttons. Up and
+//! Down change a part, Page Up and Page Down by ten, and digits type it.
+//! It can be 12-hour or 24-hour, with the words given by the caller.
+//! The time is kept within the smallest and largest time, and the minutes
+//! move in steps.
+
+#![dialect(Rust)]
+
+use crate::part::Part;
+use crate::Key;
+use ui::element::{BuildError, Element};
+
+/// A time of day, in 24-hour hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Time {
+    /// Hour 0 to 23.
+    pub hour: u8,
+    /// Minute 0 to 59.
+    pub minute: u8,
+    /// Second 0 to 59.
+    pub second: u8,
+}
+
+impl Time {
+    /// A time, with each part kept within its range.
+    pub const fn new(hour: u8, minute: u8, second: u8) -> Time {
+        let hour = if hour > 23 { 23 } else { hour };
+        let minute = if minute > 59 { 59 } else { minute };
+        let second = if second > 59 { 59 } else { second };
+        Time { hour, minute, second }
+    }
+
+    fn total_seconds(self) -> i32 {
+        self.hour as i32 * 3600 + self.minute as i32 * 60 + self.second as i32
+    }
+}
+
+/// Whether the time is shown as 24 hours or as 12 hours with AM/PM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clock {
+    /// 0 to 23.
+    TwentyFour,
+    /// 12, 1 to 11, with AM or PM.
+    Twelve,
+}
+
+/// The names of the parts, in the user's language.
+pub struct Words<'a> {
+    pub hour: &'a str,
+    pub minute: &'a str,
+    pub second: &'a str,
+    /// The morning name in a 12-hour form, such as "AM".
+    pub am: &'a str,
+    /// The afternoon name in a 12-hour form, such as "PM".
+    pub pm: &'a str,
+}
+
+/// A part of the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Segment {
+    Hour,
+    Minute,
+    Second,
+    /// The AM/PM choice, only in a 12-hour form.
+    Meridiem,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meridiem {
+    Am,
+    Pm,
+}
+
+impl Meridiem {
+    fn from_hour(hour: u8) -> Meridiem {
+        if hour < 12 { Meridiem::Am } else { Meridiem::Pm }
+    }
+
+    fn name<'a>(self, words: &Words<'a>) -> &'a str {
+        match self {
+            Meridiem::Am => words.am,
+            Meridiem::Pm => words.pm,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimePicker {
+    id: String,
+    clock: Clock,
+    min: Time,
+    max: Time,
+    minute_step: u8,
+    seconds: bool,
+    hour: String,
+    minute: String,
+    second: String,
+    meridiem: Meridiem,
+    hour_left: bool,
+    minute_left: bool,
+    second_left: bool,
+    disabled: bool,
+}
+
+impl TimePicker {
+    /// A time picker over `min..=max`, stepping minutes by `minute_step`
+    /// (at least 1). A `max` before `min` is taken as `min`. It starts
+    /// empty.
+    pub fn new(id: &str, clock: Clock, min: Time, max: Time, minute_step: u8) -> TimePicker {
+        let min = clamp_time(min);
+        let max = clamp_time(max);
+        let max = if max < min { min } else { max };
+        TimePicker {
+            id: id.to_string(),
+            clock,
+            min,
+            max,
+            minute_step: if minute_step < 1 { 1 } else { minute_step },
+            seconds: false,
+            hour: String::new(),
+            minute: String::new(),
+            second: String::new(),
+            meridiem: Meridiem::Am,
+            hour_left: false,
+            minute_left: false,
+            second_left: false,
+            disabled: false,
+        }
+    }
+
+    /// The same picker, with or without the seconds part.
+    pub fn with_seconds(mut self, seconds: bool) -> TimePicker {
+        self.seconds = seconds;
+        if !seconds {
+            self.second.clear();
+            self.second_left = false;
+        }
+        self
+    }
+
+    /// The same picker, disabled: keys and typing do nothing.
+    pub fn disabled(mut self, disabled: bool) -> TimePicker {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Shows `time`, moved into the limits.
+    pub fn set(&mut self, time: Time) {
+        let time = self.clamp(time);
+        self.apply_time(time);
+        self.hour_left = false;
+        self.minute_left = false;
+        self.second_left = false;
+    }
+
+    /// The time in the picker. `None` while a part is empty, half typed or
+    /// outside the limits.
+    pub fn value(&self) -> Option<Time> {
+        let hour = self.hour_value()?;
+        let minute = self.minute_value()?;
+        let second = if self.seconds { self.second_value()? } else { 0 };
+        let time = Time::new(hour, minute, second);
+        let shown = self.without_seconds(time);
+        let min = self.without_seconds(self.min);
+        let max = self.without_seconds(self.max);
+        if shown.total_seconds() < min.total_seconds() || shown.total_seconds() > max.total_seconds() {
+            return None;
+        }
+        Some(time)
+    }
+
+    /// The text of a part.
+    pub fn text(&self, segment: Segment) -> &str {
+        match segment {
+            Segment::Hour => &self.hour,
+            Segment::Minute => &self.minute,
+            Segment::Second => &self.second,
+            Segment::Meridiem => "",
+        }
+    }
+
+    /// The box for `segment` now holds `text`, kept as it is.
+    pub fn type_text(&mut self, segment: Segment, text: &str) {
+        if self.disabled {
+            return;
+        }
+        match segment {
+            Segment::Hour => {
+                self.hour = text.to_string();
+                self.hour_left = false;
+            }
+            Segment::Minute => {
+                self.minute = text.to_string();
+                self.minute_left = false;
+            }
+            Segment::Second => {
+                if self.seconds {
+                    self.second = text.to_string();
+                    self.second_left = false;
+                }
+            }
+            Segment::Meridiem => {}
+        }
+    }
+
+    /// Focus left a part: its own text is normalised. The overall limits
+    /// are applied only once every part holds a number.
+    pub fn leave(&mut self, segment: Segment) {
+        if self.disabled {
+            return;
+        }
+        match segment {
+            Segment::Hour => {
+                self.hour_left = true;
+                if let Some(hour) = self.parsed_hour() {
+                    // 12-hour: if this hour is out of range in the current
+                    // half of the day but in range in the other half, take
+                    // the other half.
+                    if self.clock == Clock::Twelve {
+                        let minute = self.parsed_minute().unwrap_or(0).min(59);
+                        let second = if self.seconds { self.parsed_second().unwrap_or(0).min(59) } else { 0 };
+                        let base = if hour < 1 { 1 } else if hour > 12 { 12 } else { hour };
+                        let am24 = if base == 12 { 0 } else { base };
+                        let pm24 = am24 + 12;
+                        let am_time = Time::new(am24, minute, second);
+                        let pm_time = Time::new(pm24, minute, second);
+                        let min = self.without_seconds(self.min);
+                        let max = self.without_seconds(self.max);
+                        let am_in = am_time.total_seconds() >= min.total_seconds() && am_time.total_seconds() <= max.total_seconds();
+                        let pm_in = pm_time.total_seconds() >= min.total_seconds() && pm_time.total_seconds() <= max.total_seconds();
+                        if self.meridiem == Meridiem::Am && !am_in && pm_in {
+                            self.meridiem = Meridiem::Pm;
+                        } else if self.meridiem == Meridiem::Pm && !pm_in && am_in {
+                            self.meridiem = Meridiem::Am;
+                        }
+                    }
+                    let hour24 = self.hour_24_from_parsed(hour).min(23);
+                    self.hour = self.hour_text(hour24);
+                    if self.all_valid() {
+                        let time = self.clamp(Time::new(hour24, self.minute_or(0), self.second_or(0)));
+                        self.apply_time(time);
+                    }
+                }
+            }
+            Segment::Minute => {
+                self.minute_left = true;
+                if let Some(minute) = self.parsed_minute() {
+                    let minute = minute.min(59);
+                    self.minute = two(minute);
+                    if self.all_valid() {
+                        let time = self.clamp(Time::new(self.hour_or(0), minute, self.second_or(0)));
+                        self.apply_time(time);
+                    }
+                }
+            }
+            Segment::Second => {
+                self.second_left = true;
+                if self.seconds {
+                    if let Some(second) = self.parsed_second() {
+                        let second = second.min(59);
+                        self.second = two(second);
+                        if self.all_valid() {
+                            let time = self.clamp(Time::new(self.hour_or(0), self.minute_or(0), second));
+                            self.apply_time(time);
+                        }
+                    }
+                }
+            }
+            Segment::Meridiem => {}
+        }
+    }
+
+    fn all_valid(&self) -> bool {
+        self.hour_value().is_some() && self.minute_value().is_some() && (!self.seconds || self.second_value().is_some())
+    }
+
+    /// A part was left holding a text that is no valid number.
+    pub fn is_invalid(&self, segment: Segment) -> bool {
+        match segment {
+            Segment::Hour => self.hour_left && !self.hour.trim().is_empty() && self.hour_value().is_none(),
+            Segment::Minute => self.minute_left && !self.minute.trim().is_empty() && self.minute_value().is_none(),
+            Segment::Second => self.second_left && !self.second.trim().is_empty() && self.second_value().is_none(),
+            Segment::Meridiem => false,
+        }
+    }
+
+    /// A key on a part. Returns whether the picker took it; if not, the key
+    /// edits the text, submits the form or moves focus as in any text box.
+    pub fn key(&mut self, segment: Segment, key: Key) -> bool {
+        if self.disabled {
+            return false;
+        }
+        match segment {
+            Segment::Hour => self.key_hour(key),
+            Segment::Minute => self.key_minute(key),
+            Segment::Second => self.key_second(key),
+            Segment::Meridiem => self.key_meridiem(key),
+        }
+    }
+
+    fn key_hour(&mut self, key: Key) -> bool {
+        let steps = match key {
+            Key::Up => 1,
+            Key::Down => -1,
+            Key::PageUp => 10,
+            Key::PageDown => -10,
+            Key::Enter => { self.leave(Segment::Hour); return false; }
+            _ => return false,
+        };
+        if self.hour.trim().is_empty() {
+            let start = if steps > 0 { self.min } else { self.max };
+            self.apply_time(self.without_seconds(start));
+            return true;
+        }
+        if self.hour_value().is_none() {
+            return true;
+        }
+        if !self.all_valid() {
+            return true;
+        }
+        let now = self.current_time();
+        let mut hour = now.hour as i32 + steps;
+        hour = ((hour % 24) + 24) % 24;
+        let time = self.clamp(Time::new(hour as u8, now.minute, now.second));
+        self.apply_time(time);
+        true
+    }
+
+    fn key_minute(&mut self, key: Key) -> bool {
+        let steps = match key {
+            Key::Up => 1,
+            Key::Down => -1,
+            Key::PageUp => 10,
+            Key::PageDown => -10,
+            Key::Enter => { self.leave(Segment::Minute); return false; }
+            _ => return false,
+        };
+        if self.minute.trim().is_empty() {
+            let start = if steps > 0 { self.min } else { self.max };
+            self.apply_time(self.without_seconds(start));
+            return true;
+        }
+        if self.minute_value().is_none() {
+            return true;
+        }
+        if !self.all_valid() {
+            return true;
+        }
+        let now = self.current_time();
+        let step = self.minute_step as i32;
+        let base = now.minute as i32;
+        let below = base.div_euclid(step);
+        let rem = base.rem_euclid(step);
+        let partial = if steps < 0 && rem != 0 { 1 } else { 0 };
+        let stepped = (below + partial + steps) * step;
+        // carry into hours via total minutes
+        let total = now.hour as i32 * 60 + stepped;
+        let day = 24 * 60;
+        let total = ((total % day) + day) % day;
+        let hour = (total / 60) as u8;
+        let minute = (total % 60) as u8;
+        let time = self.clamp(Time::new(hour, minute, now.second));
+        self.apply_time(time);
+        true
+    }
+
+    fn key_second(&mut self, key: Key) -> bool {
+        if !self.seconds {
+            return false;
+        }
+        let steps = match key {
+            Key::Up => 1,
+            Key::Down => -1,
+            Key::PageUp => 10,
+            Key::PageDown => -10,
+            Key::Enter => { self.leave(Segment::Second); return false; }
+            _ => return false,
+        };
+        if self.second.trim().is_empty() {
+            let start = if steps > 0 { self.min } else { self.max };
+            self.apply_time(start);
+            return true;
+        }
+        if self.second_value().is_none() {
+            return true;
+        }
+        if !self.all_valid() {
+            return true;
+        }
+        let now = self.current_time();
+        let mut second = now.second as i32 + steps;
+        let mut minute = now.minute as i32;
+        let mut hour = now.hour as i32;
+        if second > 59 {
+            second = 0;
+            minute += 1;
+            if minute > 59 { minute = 0; hour = (hour + 1) % 24; }
+        } else if second < 0 {
+            second = 59;
+            minute -= 1;
+            if minute < 0 { minute = 59; hour = (hour + 23) % 24; }
+        }
+        let time = self.clamp(Time::new(hour as u8, minute as u8, second as u8));
+        self.apply_time(time);
+        true
+    }
+
+    fn key_meridiem(&mut self, key: Key) -> bool {
+        if self.clock != Clock::Twelve {
+            return false;
+        }
+        match key {
+            Key::Up | Key::Down => {
+                if self.hour_value().is_none() && !self.hour.trim().is_empty() {
+                    return true;
+                }
+                let base = if self.hour_value().is_some() { self.hour_value().unwrap() } else { self.min.hour };
+                let minute = if self.minute_value().is_some() { self.minute_value().unwrap() } else { self.min.minute };
+                let second = if self.seconds && self.second_value().is_some() { self.second_value().unwrap() } else { self.min.second };
+                let toggled = if base < 12 { base + 12 } else { base - 12 };
+                let time = self.clamp(Time::new(toggled, minute, second));
+                self.apply_time(time);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn current_time(&self) -> Time {
+        Time::new(self.hour_or(0), self.minute_or(0), self.second_or(0))
+    }
+
+    fn hour_text(&self, hour: u8) -> String {
+        match self.clock {
+            Clock::TwentyFour => two(hour),
+            Clock::Twelve => {
+                let h = hour % 12;
+                let h = if h == 0 { 12 } else { h };
+                h.to_string()
+            }
+        }
+    }
+
+    fn hour_value(&self) -> Option<u8> {
+        let raw = self.typed_hour()?;
+        match self.clock {
+            Clock::TwentyFour => Some(raw),
+            Clock::Twelve => {
+                let base = if raw == 12 { 0 } else { raw };
+                Some(match self.meridiem {
+                    Meridiem::Am => base,
+                    Meridiem::Pm => base + 12,
+                })
+            }
+        }
+    }
+
+    fn parsed_hour(&self) -> Option<u8> {
+        parse_u8(self.hour.trim())
+    }
+
+    fn typed_hour(&self) -> Option<u8> {
+        let n = self.parsed_hour()?;
+        match self.clock {
+            Clock::TwentyFour => if n > 23 { None } else { Some(n) },
+            Clock::Twelve => if n < 1 || n > 12 { None } else { Some(n) },
+        }
+    }
+
+    fn parsed_minute(&self) -> Option<u8> {
+        parse_u8(self.minute.trim())
+    }
+
+    fn typed_minute(&self) -> Option<u8> {
+        let n = self.parsed_minute()?;
+        if n > 59 { None } else { Some(n) }
+    }
+
+    fn parsed_second(&self) -> Option<u8> {
+        parse_u8(self.second.trim())
+    }
+
+    fn typed_second(&self) -> Option<u8> {
+        let n = self.parsed_second()?;
+        if n > 59 { None } else { Some(n) }
+    }
+
+    fn minute_value(&self) -> Option<u8> {
+        self.typed_minute()
+    }
+
+    fn second_value(&self) -> Option<u8> {
+        self.typed_second()
+    }
+
+    fn hour_or(&self, fallback: u8) -> u8 {
+        self.hour_value().unwrap_or(fallback)
+    }
+
+    fn minute_or(&self, fallback: u8) -> u8 {
+        self.minute_value().unwrap_or(fallback)
+    }
+
+    fn second_or(&self, fallback: u8) -> u8 {
+        if self.seconds { self.second_value().unwrap_or(fallback) } else { 0 }
+    }
+
+    fn hour_24_from_parsed(&self, hour: u8) -> u8 {
+        match self.clock {
+            Clock::TwentyFour => hour.min(23),
+            Clock::Twelve => {
+                let raw = if hour < 1 { 1 } else if hour > 12 { 12 } else { hour };
+                let base = if raw == 12 { 0 } else { raw };
+                match self.meridiem {
+                    Meridiem::Am => base,
+                    Meridiem::Pm => base + 12,
+                }
+            }
+        }
+    }
+
+    fn clamp(&self, time: Time) -> Time {
+        let t = self.without_seconds(time);
+        let min = self.without_seconds(self.min);
+        let max = self.without_seconds(self.max);
+        let ts = t.total_seconds();
+        let min_s = min.total_seconds();
+        let max_s = max.total_seconds();
+        let clamped = if ts < min_s { min } else if ts > max_s { max } else { t };
+        if self.seconds { clamped } else { Time::new(clamped.hour, clamped.minute, 0) }
+    }
+
+    fn without_seconds(&self, time: Time) -> Time {
+        if self.seconds { time } else { Time::new(time.hour, time.minute, 0) }
+    }
+
+    fn apply_time(&mut self, time: Time) {
+        let time = self.clamp(time);
+        self.meridiem = Meridiem::from_hour(time.hour);
+        self.hour = self.hour_text(time.hour);
+        self.minute = two(time.minute);
+        if self.seconds {
+            self.second = two(time.second);
+        }
+    }
+
+    /// The time picker, named `label`, with one spin button for each part.
+    pub fn view(&self, label: &str, words: &Words<'_>) -> Result<Element, BuildError> {
+        let mut root = Part::new("div", "root")
+            .attr("role", "group")
+            .attr("aria-label", label)
+            .attr("id", &self.id);
+
+        root = root.child(self.segment_view(Segment::Hour, words.hour, words));
+        root = root.child(self.separator(":"));
+        root = root.child(self.segment_view(Segment::Minute, words.minute, words));
+        if self.seconds {
+            root = root.child(self.separator(":"));
+            root = root.child(self.segment_view(Segment::Second, words.second, words));
+        }
+        if self.clock == Clock::Twelve {
+            root = root.child(self.segment_view(Segment::Meridiem, "", words));
+        }
+        root.build()
+    }
+
+    fn separator(&self, text: &str) -> Result<Element, BuildError> {
+        Part::new("span", "separator").attr("aria-hidden", "true").text(text).build()
+    }
+
+    fn segment_view(&self, segment: Segment, name: &str, words: &Words<'_>) -> Result<Element, BuildError> {
+        let id = self.segment_id(segment);
+        let (min, max, now, text, label) = match segment {
+            Segment::Hour => {
+                let (min, max) = match self.clock {
+                    Clock::TwentyFour => (0i64, 23i64),
+                    Clock::Twelve => (1i64, 12i64),
+                };
+                let now = self.typed_hour().map(|n| n as i64);
+                (min, max, now, self.hour.clone(), name.to_string())
+            }
+            Segment::Minute => {
+                let now = self.typed_minute().map(|n| n as i64);
+                (0i64, 59i64, now, self.minute.clone(), name.to_string())
+            }
+            Segment::Second => {
+                let now = self.typed_second().map(|n| n as i64);
+                (0i64, 59i64, now, self.second.clone(), name.to_string())
+            }
+            Segment::Meridiem => {
+                let now = match self.meridiem {
+                    Meridiem::Am => 0i64,
+                    Meridiem::Pm => 1i64,
+                };
+                let text = self.meridiem.name(words).to_string();
+                (0i64, 1i64, Some(now), text, format!("{}/{}", words.am, words.pm))
+            }
+        };
+
+        let value_text = if segment == Segment::Meridiem {
+            Some(self.meridiem.name(words).to_string())
+        } else {
+            None
+        };
+
+        let mut node = Part::new("input", self.part_name(segment))
+            .attr("type", "text")
+            .attr("role", "spinbutton")
+            .attr("id", &id)
+            .attr("aria-label", &label)
+            .attr("autocomplete", "off")
+            .attr("inputmode", "numeric")
+            .attr("aria-valuemin", min.to_string())
+            .attr("aria-valuemax", max.to_string())
+            .attr("value", &text);
+        if let Some(now) = now {
+            node = node.attr("aria-valuenow", now.to_string());
+        }
+        if let Some(vt) = value_text {
+            node = node.attr("aria-valuetext", &vt);
+        }
+        if self.is_invalid(segment) {
+            node = node.attr("aria-invalid", "true");
+        }
+        if self.disabled {
+            node = node.attr("disabled", "");
+        }
+        node.build()
+    }
+
+    fn segment_id(&self, segment: Segment) -> String {
+        let suffix = match segment {
+            Segment::Hour => "hour",
+            Segment::Minute => "minute",
+            Segment::Second => "second",
+            Segment::Meridiem => "meridiem",
+        };
+        format!("{}-{suffix}", self.id)
+    }
+
+    fn part_name(&self, segment: Segment) -> &'static str {
+        match segment {
+            Segment::Hour => "hour",
+            Segment::Minute => "minute",
+            Segment::Second => "second",
+            Segment::Meridiem => "meridiem",
+        }
+    }
+}
+
+fn clamp_time(time: Time) -> Time {
+    Time::new(time.hour, time.minute, time.second)
+}
+
+fn parse_u8(text: &str) -> Option<u8> {
+    if text.is_empty() {
+        return None;
+    }
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u16 = text.parse().ok()?;
+    if n > 255 { None } else { Some(n as u8) }
+}
+
+fn two(value: u8) -> String {
+    if value < 10 {
+        format!("0{value}")
+    } else {
+        value.to_string()
+    }
+}

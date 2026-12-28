@@ -1,10 +1,13 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 use std::{env, fs, io, process};
 
 use json::Value;
@@ -14,6 +17,7 @@ use crate::lexer::{lex, Kind};
 use crate::lookup::{completions, definitions, Found};
 use crate::place::{path_of, uri_of, Lines};
 use crate::report::{problems, Place};
+#[cfg(unix)]
 use crate::shadow::Shadow;
 use crate::source::Source;
 use crate::symbols::{symbols, Symbol};
@@ -101,6 +105,48 @@ fn a_message_is_read_back_and_a_bad_header_is_refused() {
     for bad in ["\r\n", "Content-Length: x\r\n\r\n", "no colon\r\n\r\n", "Content-Length: 5\r\n\r\nabc", &long, &endless] {
         assert!(frame::read(&mut io::Cursor::new(bad.as_bytes())).is_err(), "{bad:.40}");
     }
+    assert_eq!(frame::read(&mut io::Cursor::new(long.as_bytes())).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(frame::read(&mut io::Cursor::new(&b"Content-Length: 5\r\n\r\nabc"[..])).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn a_body_read_retries_after_an_interrupted_read() {
+    struct Interrupting {
+        data: Vec<u8>,
+        pos: usize,
+        interrupted: bool,
+    }
+    impl io::Read for Interrupting {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted && self.pos > 0 && buf.len() > 1 {
+                self.interrupted = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+            }
+            let left = &self.data[self.pos..];
+            let n = left.len().min(buf.len()).min(2);
+            buf[..n].copy_from_slice(&left[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl io::BufRead for Interrupting {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            Ok(&self.data[self.pos..])
+        }
+        fn consume(&mut self, amt: usize) {
+            self.pos += amt;
+        }
+    }
+    let raw = b"Content-Length: 10\r\n\r\n{\"id\":123}".to_vec();
+    let mut input = Interrupting { data: raw, pos: 0, interrupted: false };
+    let body = frame::read(&mut input).unwrap().unwrap();
+    assert!(input.interrupted);
+    assert_eq!(body, br#"{"id":123}"#);
+    assert!(frame::read(&mut input).unwrap().is_none());
+
+    let short = b"Content-Length: 10\r\n\r\n{\"id\":1".to_vec();
+    let mut truncated = Interrupting { data: short, pos: 0, interrupted: false };
+    assert_eq!(frame::read(&mut truncated).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 }
 
 #[test]
@@ -173,6 +219,44 @@ fn a_variable_is_the_closest_one_that_is_live() {
     ] {
         assert_eq!(line_of(text), line, "{text}");
     }
+}
+
+#[test]
+fn a_type_parameter_is_local_to_its_item() {
+    for (text, line) in [
+        ("fn id<T>(x: <|>T) -> T { x }", 1),
+        ("struct Wrap<T> {\nvalue: <|>T }", 1),
+        ("enum Either<L, R> {\nRight(<|>R) }", 1),
+        ("type List<T> = Vec<<|>T>;", 1),
+        ("trait Read<T> {\nfn read(&self) -> <|>T; }", 1),
+        ("impl<T> Wrap<<|>T> {}", 1),
+        ("impl<T> Wrap<T> {\nfn f<U>(&self, x: U) -> &<|>T { &self.value } }", 1),
+        ("impl<T> Wrap<T> {\nfn f<U>(&self, x: U)\nwhere T: Copy, <|>U: Clone {} }", 2),
+        ("impl<T> Wrap<T> {\nfn f<T>(&self) -> <|>T {} }", 2),
+        ("fn f<T: Trait>() {\n<|>T::run(); }", 1),
+        ("fn f<t>() {\nlet t = 0;\n<|>t; }", 2),
+        ("fn f<'a, T: Map<A, B>, const N: usize,\nU: Fn(T) -> T, V>(v: <|>V) {}", 2),
+        ("struct B;\nfn f<T: Map<A, B>>(x: <|>B) {}", 1),
+        ("struct T;\nfn f<T>(x: crate::<|>T) {}", 1),
+        ("struct T;\nfn f<T>() {}\nfn g(x: <|>T) {}", 1),
+        ("struct T;\nfn f<\nT>(x: <|>T) -> T { x }", 3),
+    ] {
+        assert_eq!(line_of(text), line, "{text}");
+    }
+}
+
+#[test]
+fn a_type_parameter_and_a_struct_do_not_share_edits() {
+    let text = "pub struct T;\npub fn id<T>(arg: <|>T) -> T { arg }";
+    let files = [("lib.rt", text)];
+    assert_eq!(used(&files), ["lib.rt:2!", "lib.rt:2", "lib.rt:2"]);
+    assert!(renamed(&files, "Other").is_err());
+    let item = "pub struct <|>T;\npub fn id<T>(arg: T) -> T { arg }";
+    assert_eq!(used(&[("lib.rt", item)]), ["lib.rt:1!"]);
+    // The last T is a value, even though the type parameter is in scope.
+    let value = "pub struct <|>T;\npub fn make<T>() -> crate::T { T }";
+    assert!(renamed(&[("lib.rt", value)], "Other").is_err());
+    assert!(renamed(&[("lib.rt", "fn f<t>(<|>t: t) -> t { t }")], "other").is_err());
 }
 
 #[test]
@@ -422,10 +506,10 @@ fn completion_offers_what_can_be_named_there() {
 
 #[test]
 fn any_text_can_be_read() {
-    let text = include_str!("source.rs");
+    let text = include_str!("source.rt");
     let odd = "fn f( { let x = ; match { => } } impl for { struct A { x: , } enum B { , | |a| } ) ] } let é = 'a mod";
     // Every start of a text, as when it is typed, and every end.
-    for text in [&text[..4000], odd] {
+    for text in [&text[..4000], odd, "impl<T: Map<A, B>> Wrap<T> { fn f<'a, U>(&self, x: U) where T: Copy {} }"] {
         for (at, _) in text.char_indices() {
             for part in [&text[..at], &text[at..]] {
                 let source = crate::source::Source::new(part.to_owned());
@@ -539,12 +623,14 @@ impl Editor {
         self.tell("textDocument/didOpen", path, &format!(r#","text":{text}}}"#));
     }
 
+    #[cfg(unix)]
     fn change(&mut self, path: &str, text: &str) {
         let text = json::encode(&Value::String(text.to_owned()));
         self.tell("textDocument/didChange", path, &format!(r#"}},"contentChanges":[{{"text":"no"}},{{"text":{text}}}]"#));
     }
 
     /// Starts the check that is due.
+    #[cfg(unix)]
     fn start(&mut self) {
         assert_eq!(self.server.tick(self.now), [], "nothing starts before the pause");
         self.now += PAUSE + Duration::from_secs(1);
@@ -552,6 +638,7 @@ impl Editor {
     }
 
     /// What the check that is due led to, as text.
+    #[cfg(unix)]
     fn check(&mut self) -> Vec<String> {
         self.now += PAUSE + Duration::from_secs(1);
         let end = Instant::now() + Duration::from_secs(30);

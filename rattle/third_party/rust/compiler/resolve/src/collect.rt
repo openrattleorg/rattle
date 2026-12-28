@@ -98,6 +98,8 @@ pub(crate) struct Collector<'a, 's> {
     is_tested: bool,
     is_rs: bool,
     is_rs_root: bool,
+    /// Whether the file starts with `#![conditional]`.
+    has_conditions: bool,
     /// The year of the file's.
     pub(crate) edition: u16,
     is_expansion: bool,
@@ -135,17 +137,18 @@ impl<'a, 's> Collector<'a, 's> {
             is_tested: source.is_tested(outer),
             is_rs: source.extension == Extension::Rs,
             is_rs_root: source.extension == Extension::Rs && source.module == outer.names().root(),
+            has_conditions: source.extension == Extension::RtWithConditions && !source.is_expansion,
             // What a macro wrote is of the edition of the file around it.
             edition: if source.is_expansion {
                 outer
                     .settings
                     .conditions_in(outer.names(), module.path.id())
-                    .edition()
+                    .edition
             } else {
                 source
                     .extension
                     .conditions(&outer.settings.configuration)
-                    .edition()
+                    .edition
             },
             is_expansion: source.is_expansion,
             is_windows: outer.is_windows(),
@@ -393,6 +396,14 @@ impl<'a, 's> Collector<'a, 's> {
             ItemKind::Use(import) => return self.collect_import(module.id(), visibility, import),
             ItemKind::InnerAttribute(attribute) if attribute.name().as_str() == "dialect" => {
                 return self.set_dialect(module.id(), attribute);
+            }
+            // The driver has read it already, from the file's text.
+            ItemKind::InnerAttribute(attribute) if attribute.name().as_str() == "conditional" => {
+                return if self.has_conditions && module.id() == self.source {
+                    Ok(())
+                } else {
+                    Err((attribute.name().span(), Error::MisplacedConditional))
+                };
             }
             ItemKind::InnerAttribute(attribute) if attribute.name().as_str() == "macro_use" => {
                 return self.open_macros(module.id(), attribute);

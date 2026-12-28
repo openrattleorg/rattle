@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Server functions for a small shop, shared by the client and the server.
-//! `rpc`'s tests build this file twice: as a client, which must hold none
-//! of the bodies, and with `--cfg rpc_server`, which must hold them all.
 
 pub struct Item {
     pub name: String,

@@ -7,7 +7,7 @@
 //! Owns: `Exporter` and its thread, the queue between it and the app (`queue`), and the JSON of the protocol
 //! (`otlp`). Never absorbs: making a log line (`log`) or a metric (`metrics`); it reads what those crates write.
 //!
-//! The properties it keeps, tested in `tests.rs`: the app never waits for the network, whether the monitoring is
+//! The properties it keeps, tested in `tests.rt`: the app never waits for the network, whether the monitoring is
 //! down, slow or gone; the queue has a limit, and what does not fit or does not arrive is counted by kind in
 //! `telemetry_dropped_total`; the log goes on to where it went before; a try that the service calls a passing problem
 //! is made again a few times, any other is not; what goes out crosses a network only over TLS; a header that

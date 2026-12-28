@@ -19,9 +19,10 @@ use crate::{Definitions, Error, ImplError};
 use base::ItemId;
 use encoding::{DecodeError, DecodeErrorKind, Decoder, Encode, Encoder};
 use std::collections::HashSet;
-use syntax::{Attribute, ExprKind, ItemKind, Path};
+use syntax::{Attribute, ExprKind, ItemKind, Path, Type, TypeKind};
 
-/// What picks a form: the first type argument, or the `&` before a name with no size.
+/// What picks a form: the first type argument, or the `&` before a name with no size. An alias of a slice
+/// has only its element's type, so what marks it is that it is its own form at `Slice`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shape {
     Str,
@@ -176,6 +177,12 @@ impl Forms {
         self.is_origin(id) && self.find(id, Shape::Reference).is_some()
     }
 
+    /// Whether this is an alias of a slice, such as `type Bytes = [u8];`. Its item has the element's type.
+    #[inline]
+    pub(crate) fn is_slice_alias(&self, id: ItemId) -> bool {
+        self.is_origin(id) && self.find(id, Shape::Slice) == Some(id)
+    }
+
     pub(crate) fn find(&self, origin: ItemId, shape: Shape) -> Option<ItemId> {
         for &form in &self.all {
             if form.origin == origin && form.shape == shape {
@@ -278,7 +285,29 @@ fn read_forms_of(definitions: &mut Definitions, entry: &Declared<'_>) -> Outcome
             }
         }
     }
+
+    if let Some(written) = slice_of_alias(entry) {
+        let own = entry.path.id();
+        let mark = Form {
+            origin: own,
+            shape: Shape::Slice,
+            target: own,
+        };
+        if !definitions.forms.add(mark) {
+            return Err((written.span(), Error::Unsized));
+        }
+    }
     Ok(())
+}
+
+/// The `[T]` of `type Name = [T];`.
+fn slice_of_alias<'s>(entry: &Declared<'s>) -> Option<Type<'s>> {
+    match entry.item.kind() {
+        ItemKind::TypeAlias {
+            ty: Some(written), ..
+        } if matches!(written.kind(), TypeKind::Slice(_)) => Some(written),
+        _ => None,
+    }
 }
 
 fn add_written(definitions: &mut Definitions, attribute: Attribute<'_>, form: Form) -> Outcome<()> {
@@ -380,6 +409,9 @@ fn follow(names: &Names, module: ItemId, path: Path<'_>) -> Outcome<Option<Targe
 }
 
 pub(super) fn has_forms(entry: &Declared<'_>) -> bool {
+    if slice_of_alias(entry).is_some() {
+        return true;
+    }
     let attributes = entry.item.attributes();
     for index in 0..attributes.len() {
         if declares_form(attributes.element(index)) {

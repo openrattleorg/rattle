@@ -1,0 +1,236 @@
+//! Tests for the time picker.
+
+#![dialect(Rust)]
+
+use super::{attr, nodes, with_role};
+use crate::time_picker::{Clock, Segment, Time, TimePicker, Words};
+use crate::Key;
+use ui::a11y::{focus_order, Role};
+
+fn words() -> Words<'static> {
+    Words { hour: "Hour", minute: "Minute", second: "Second", am: "AM", pm: "PM" }
+}
+
+fn picker24() -> TimePicker {
+    TimePicker::new("t", Clock::TwentyFour, Time::new(0, 0, 0), Time::new(23, 59, 59), 5)
+}
+
+fn picker12() -> TimePicker {
+    TimePicker::new("t", Clock::Twelve, Time::new(0, 0, 0), Time::new(23, 59, 59), 1)
+}
+
+#[test]
+fn arrows_change_hours_and_minutes_and_digits_type_them() {
+    let mut p = picker24();
+    p.set(Time::new(9, 30, 0));
+    assert!(p.key(Segment::Hour, Key::Up));
+    assert_eq!(p.value(), Some(Time::new(10, 30, 0)));
+    assert!(p.key(Segment::Hour, Key::Down));
+    assert_eq!(p.value(), Some(Time::new(9, 30, 0)));
+
+    // minute step is 5
+    assert!(p.key(Segment::Minute, Key::Up));
+    assert_eq!(p.value(), Some(Time::new(9, 35, 0)));
+    assert!(p.key(Segment::Minute, Key::Down));
+    assert_eq!(p.value(), Some(Time::new(9, 30, 0)));
+
+    // digits type them
+    p.type_text(Segment::Hour, "14");
+    p.leave(Segment::Hour);
+    assert_eq!(p.value(), Some(Time::new(14, 30, 0)));
+    p.type_text(Segment::Minute, "07");
+    p.leave(Segment::Minute);
+    assert_eq!(p.value(), Some(Time::new(14, 7, 0)));
+}
+
+#[test]
+fn optional_seconds_are_a_spin_button() {
+    let mut p = picker24().with_seconds(true);
+    p.set(Time::new(10, 15, 20));
+    assert!(p.key(Segment::Second, Key::Up));
+    assert_eq!(p.value(), Some(Time::new(10, 15, 21)));
+    assert!(p.key(Segment::Second, Key::Down));
+    assert_eq!(p.value(), Some(Time::new(10, 15, 20)));
+    p.type_text(Segment::Second, "45");
+    p.leave(Segment::Second);
+    assert_eq!(p.value(), Some(Time::new(10, 15, 45)));
+
+    // no seconds by default
+    let mut plain = picker24();
+    plain.set(Time::new(10, 15, 0));
+    assert!(!plain.key(Segment::Second, Key::Up));
+}
+
+#[test]
+fn twelve_hour_form_uses_am_pm_words() {
+    let mut p = picker12();
+    p.set(Time::new(0, 5, 0)); // 12:05 AM
+    assert_eq!(p.text(Segment::Hour), "12");
+    assert!(p.key(Segment::Meridiem, Key::Up));
+    assert_eq!(p.value(), Some(Time::new(12, 5, 0))); // 12:05 PM
+    assert!(p.key(Segment::Meridiem, Key::Down));
+    assert_eq!(p.value(), Some(Time::new(0, 5, 0)));
+
+    p.type_text(Segment::Hour, "3");
+    p.leave(Segment::Hour);
+    assert_eq!(p.value(), Some(Time::new(3, 5, 0)));
+    p.key(Segment::Meridiem, Key::Up);
+    assert_eq!(p.value(), Some(Time::new(15, 5, 0)));
+
+    // words given by the caller show in the tree
+    let shown = p.view("Time", &words()).unwrap();
+    let spins = with_role(&shown, Role::SpinButton);
+    let names: Vec<String> = spins.iter().map(|n| n.name.clone()).collect();
+    assert!(names.contains(&"Hour".to_string()));
+    assert!(names.contains(&"Minute".to_string()));
+    assert!(names.contains(&"AM/PM".to_string()));
+    // meridiem valuetext is the caller's word
+    let meridiem = spins.iter().find(|n| n.name == "AM/PM").unwrap();
+    assert_eq!(attr(&shown, &meridiem.path, "aria-valuetext").as_deref(), Some("PM"));
+}
+
+#[test]
+fn smallest_and_largest_time_and_minute_step_are_respected() {
+    let mut p = TimePicker::new(
+        "t",
+        Clock::TwentyFour,
+        Time::new(9, 0, 0),
+        Time::new(17, 30, 0),
+        15,
+    );
+    p.set(Time::new(9, 0, 0));
+    p.key(Segment::Hour, Key::Down);
+    assert_eq!(p.value(), Some(Time::new(9, 0, 0)), "clamped to min");
+    p.set(Time::new(17, 30, 0));
+    p.key(Segment::Minute, Key::Up);
+    assert_eq!(p.value(), Some(Time::new(17, 30, 0)), "clamped to max");
+
+    p.set(Time::new(10, 7, 0));
+    p.key(Segment::Minute, Key::Up);
+    assert_eq!(p.value(), Some(Time::new(10, 15, 0)), "snaps to next step");
+    p.set(Time::new(10, 7, 0));
+    p.key(Segment::Minute, Key::Down);
+    assert_eq!(p.value(), Some(Time::new(10, 0, 0)), "snaps down to step");
+
+    // typed out of range is clamped on leave
+    p.type_text(Segment::Hour, "23");
+    p.leave(Segment::Hour);
+    assert_eq!(p.value(), Some(Time::new(17, 30, 0)));
+}
+
+#[test]
+fn twelve_hour_range_and_min_max_time() {
+    let mut p = TimePicker::new(
+        "t",
+        Clock::Twelve,
+        Time::new(9, 0, 0),
+        Time::new(17, 0, 0),
+        30,
+    );
+    p.set(Time::new(9, 0, 0));
+    // 9 AM in 12-hour form
+    let shown = p.view("Time", &words()).unwrap();
+    let spins = with_role(&shown, Role::SpinButton);
+    let hour = &spins[0];
+    assert_eq!(attr(&shown, &hour.path, "aria-valuemin").as_deref(), Some("1"));
+    assert_eq!(attr(&shown, &hour.path, "aria-valuemax").as_deref(), Some("12"));
+    assert_eq!(attr(&shown, &hour.path, "aria-valuenow").as_deref(), Some("9"));
+
+    // cannot go below min
+    assert!(p.key(Segment::Hour, Key::Down));
+    assert_eq!(p.value(), Some(Time::new(9, 0, 0)));
+    // step minutes by 30
+    assert!(p.key(Segment::Minute, Key::Up));
+    assert_eq!(p.value(), Some(Time::new(9, 30, 0)));
+}
+
+#[test]
+fn invalid_text_is_marked_after_leave() {
+    let mut p = picker24();
+    p.type_text(Segment::Minute, "abc");
+    assert!(!p.is_invalid(Segment::Minute));
+    p.leave(Segment::Minute);
+    assert!(p.is_invalid(Segment::Minute));
+    let shown = p.view("Time", &words()).unwrap();
+    let spins = with_role(&shown, Role::SpinButton);
+    assert_eq!(spins[1].states.invalid, true);
+    // typing fixes it
+    p.type_text(Segment::Minute, "15");
+    assert!(!p.is_invalid(Segment::Minute));
+}
+
+#[test]
+fn twelve_hour_typing_flips_meridiem_when_needed() {
+    // limits 9:00..=17:00, empty picker; typing 2, 30 should become 14:30
+    let mut p = TimePicker::new(
+        "t",
+        Clock::Twelve,
+        Time::new(9, 0, 0),
+        Time::new(17, 0, 0),
+        1,
+    );
+    p.type_text(Segment::Hour, "2");
+    p.leave(Segment::Hour);
+    // 2 AM is out of range but 2 PM is in range, so it flips to PM
+    assert_eq!(p.text(Segment::Hour), "2");
+    p.type_text(Segment::Minute, "30");
+    p.leave(Segment::Minute);
+    assert_eq!(p.value(), Some(Time::new(14, 30, 0)));
+}
+
+#[test]
+fn leave_does_not_fill_in_other_parts() {
+    let mut p = picker24();
+    p.type_text(Segment::Hour, "abc");
+    p.leave(Segment::Hour);
+    assert!(p.is_invalid(Segment::Hour));
+    // leaving the minute must not repair the hour
+    p.type_text(Segment::Minute, "15");
+    p.leave(Segment::Minute);
+    assert!(p.is_invalid(Segment::Hour));
+    assert_eq!(p.text(Segment::Hour), "abc");
+    assert_eq!(p.text(Segment::Minute), "15");
+    assert_eq!(p.value(), None);
+    // arrow keys do not fill in defaults either
+    assert!(p.key(Segment::Minute, Key::Up));
+    assert_eq!(p.text(Segment::Hour), "abc");
+}
+
+#[test]
+fn empty_parts_stay_none() {
+    let mut p = picker24();
+    p.type_text(Segment::Minute, "15");
+    p.leave(Segment::Minute);
+    assert_eq!(p.value(), None);
+    assert_eq!(p.text(Segment::Hour), "");
+}
+
+#[test]
+fn the_tree_exposes_named_spin_buttons() {
+    let mut p = picker24().with_seconds(true);
+    p.set(Time::new(14, 5, 9));
+    let shown = p.view("Departure", &words()).unwrap();
+    let spins = with_role(&shown, Role::SpinButton);
+    assert_eq!(spins.len(), 3);
+    assert_eq!(spins[0].name, "Hour");
+    assert_eq!(spins[1].name, "Minute");
+    assert_eq!(spins[2].name, "Second");
+
+    // 24-hour ranges
+    let hour = &spins[0];
+    assert_eq!(attr(&shown, &hour.path, "aria-valuemin").as_deref(), Some("0"));
+    assert_eq!(attr(&shown, &hour.path, "aria-valuemax").as_deref(), Some("23"));
+    assert_eq!(attr(&shown, &hour.path, "aria-valuenow").as_deref(), Some("14"));
+    let minute = &spins[1];
+    assert_eq!(attr(&shown, &minute.path, "aria-valuemin").as_deref(), Some("0"));
+    assert_eq!(attr(&shown, &minute.path, "aria-valuemax").as_deref(), Some("59"));
+    assert_eq!(attr(&shown, &minute.path, "aria-valuenow").as_deref(), Some("5"));
+
+    // group named by the caller
+    let groups = with_role(&shown, Role::Group);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Departure");
+
+    assert!(!nodes(&shown).is_empty());
+    let _ = focus_order(&shown);
+}

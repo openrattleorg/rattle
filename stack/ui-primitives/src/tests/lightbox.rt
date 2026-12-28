@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+use super::{attr, node, nodes, with_role};
+use crate::lightbox::{Lightbox, Picture, Words};
+use crate::Key;
+use ui::a11y::{focus_order, Role};
+use ui::element::Element;
+
+fn pictures() -> Vec<Picture> {
+    vec![
+        Picture { src: "a.jpg".into(), alt: "Lakes".into(), description: "A lake.".into() },
+        Picture { src: "b.jpg".into(), alt: "Hills".into(), description: "Some hills.".into() },
+        Picture { src: "c.jpg".into(), alt: "Coast".into(), description: "The coast.".into() },
+    ]
+}
+
+fn position(shown: usize, total: usize) -> String {
+    format!("{shown} of {total}")
+}
+
+fn words() -> Words<'static> {
+    Words {
+        kind: "lightbox",
+        previous: "Previous picture",
+        next: "Next picture",
+        close: "Close",
+        position: &position,
+    }
+}
+
+fn gallery() -> Lightbox {
+    Lightbox::new("photos", pictures())
+}
+
+fn page(lightbox: &Lightbox) -> Element {
+    node(
+        "div",
+        &[],
+        vec![
+            node("button", &[("aria-label", "Lakes")], vec![]),
+            node("button", &[("aria-label", "Hills")], vec![]),
+            node("button", &[("aria-label", "Coast")], vec![]),
+            lightbox.view("Photos", words()).unwrap(),
+        ],
+    )
+}
+
+fn openers() -> Vec<Vec<usize>> {
+    vec![vec![0], vec![1], vec![2]]
+}
+
+#[test]
+fn an_open_lightbox_is_a_named_modal_dialog_with_the_picture() {
+    let mut lightbox = gallery();
+    let at = vec![3];
+    lightbox.open(&page(&lightbox), &at, 0, openers());
+    let open = page(&lightbox);
+    let found = with_role(&open, Role::Dialog);
+    assert_eq!(found.len(), 1, "one dialog");
+    assert_eq!(found[0].name, "Photos");
+    assert_eq!(attr(&open, &found[0].path, "aria-modal").as_deref(), Some("true"));
+    assert_eq!(attr(&open, &found[0].path, "data-state").as_deref(), Some("open"));
+
+    let picture = &with_role(&open, Role::Image)[0];
+    assert_eq!(picture.name, "Lakes");
+    assert_eq!(attr(&open, &picture.path, "src").as_deref(), Some("a.jpg"));
+
+    let all = nodes(&open);
+    assert!(all.iter().any(|n| n.name == "A lake."), "description shown");
+    assert!(all.iter().any(|n| n.name == "1 of 3"), "position shown");
+
+    let buttons: Vec<String> = with_role(&open, Role::Button).iter().map(|button| button.name.clone()).collect();
+    assert!(buttons.contains(&"Previous picture".to_string()));
+    assert!(buttons.contains(&"Next picture".to_string()));
+    assert!(buttons.contains(&"Close".to_string()));
+}
+
+#[test]
+fn arrows_and_buttons_go_to_the_next_and_previous_picture() {
+    let mut lightbox = gallery();
+    let at = vec![3];
+    lightbox.open(&page(&lightbox), &at, 0, openers());
+    let open = page(&lightbox);
+
+    assert_eq!(lightbox.key(&open, &at, Some(&vec![3, 0]), Key::Right), None);
+    assert_eq!(lightbox.shown(), 1);
+    let view = page(&lightbox);
+    let all = nodes(&view);
+    assert!(all.iter().any(|n| n.name == "Hills"), "second picture shown");
+    assert!(all.iter().any(|n| n.name == "2 of 3"), "position updated");
+
+    lightbox.previous();
+    assert_eq!(lightbox.shown(), 0);
+    let view = page(&lightbox);
+    let all = nodes(&view);
+    assert!(all.iter().any(|n| n.name == "Lakes"), "first picture shown");
+    assert!(all.iter().any(|n| n.name == "1 of 3"), "position updated");
+
+    lightbox.next();
+    assert_eq!(lightbox.shown(), 1);
+    assert_eq!(lightbox.key(&page(&lightbox), &at, Some(&vec![3, 0]), Key::Left), None);
+    assert_eq!(lightbox.shown(), 0);
+
+    // wraps round
+    lightbox.previous();
+    assert_eq!(lightbox.shown(), 2);
+    let view = page(&lightbox);
+    let all = nodes(&view);
+    assert!(all.iter().any(|n| n.name == "Coast"), "third picture shown");
+    assert!(all.iter().any(|n| n.name == "3 of 3"), "position updated");
+    lightbox.next();
+    assert_eq!(lightbox.shown(), 0);
+}
+
+#[test]
+fn it_says_the_position_when_the_picture_changes() {
+    let mut lightbox = gallery();
+    let at = vec![3];
+    lightbox.open(&page(&lightbox), &at, 1, openers());
+    let open = page(&lightbox);
+    let all = nodes(&open);
+    assert!(all.iter().any(|n| n.name == "2 of 3"), "initial position");
+    lightbox.next();
+    let view = page(&lightbox);
+    let all = nodes(&view);
+    assert!(all.iter().any(|n| n.name == "3 of 3"), "position updated");
+    assert!(all.iter().any(|n| n.name == "Coast"), "third picture shown");
+}
+
+#[test]
+fn focus_is_trapped_inside_and_returned_to_the_small_picture_last_shown() {
+    let mut lightbox = gallery();
+    let at = vec![3];
+    lightbox.open(&page(&lightbox), &at, 0, openers());
+    let open = page(&lightbox);
+    // Opened against the page as rendered open: the first stop inside.
+    let mut fresh = gallery();
+    let first = fresh.open(&open, &at, 0, openers());
+    assert_eq!(first, vec![3, 0], "the previous button");
+
+    let mut focus = first;
+    let mut visited = Vec::new();
+    for _ in 0..4 {
+        focus = fresh.key(&open, &at, Some(&focus), Key::Tab).unwrap();
+        visited.push(focus.clone());
+    }
+    assert_eq!(
+        visited,
+        vec![vec![3, 1], vec![3, 2], vec![3, 0], vec![3, 1]],
+        "Tab goes round inside"
+    );
+    let back = fresh.key(&open, &at, Some(&vec![3, 0]), Key::BackTab).unwrap();
+    assert_eq!(back, vec![3, 2], "Shift+Tab from the first stop goes to the last");
+
+    // Move to the next picture, then close: focus goes back to that picture's thumbnail.
+    fresh.next();
+    assert_eq!(fresh.shown(), 1);
+    let returned = fresh.key(&open, &at, Some(&vec![3, 1]), Key::Escape);
+    assert_eq!(returned, Some(vec![1]), "Escape gives focus back to the small picture last shown");
+    assert!(!fresh.is_open());
+    assert_eq!(fresh.key(&open, &at, Some(&vec![3, 1]), Key::Tab), None, "closed, it traps nothing");
+
+    let closed = page(&fresh);
+    assert!(with_role(&closed, Role::Dialog).is_empty(), "closed, it is out of the tree");
+    let order = focus_order(&closed);
+    assert_eq!(order, vec![vec![0], vec![1], vec![2]], "closed, Tab reaches only the thumbnails");
+}
+
+#[test]
+fn a_lightbox_with_no_pictures_goes_to_the_first_button() {
+    let mut lightbox = Lightbox::new("empty", Vec::new());
+    let view = |lightbox: &Lightbox| node("div", &[], vec![lightbox.view("Photos", words()).unwrap()]);
+    let at = vec![0];
+    // Opened against the page as rendered closed.
+    lightbox.open(&view(&lightbox), &at, 0, Vec::new());
+    // Reopened against the page as rendered open: the first button.
+    let open = view(&lightbox);
+    let mut fresh = Lightbox::new("empty", Vec::new());
+    let first = fresh.open(&open, &at, 0, Vec::new());
+    assert_eq!(first, vec![0, 0], "the previous button");
+    assert_eq!(fresh.key(&open, &at, Some(&first), Key::Tab), Some(vec![0, 1]));
+    assert_eq!(fresh.close(), None);
+}

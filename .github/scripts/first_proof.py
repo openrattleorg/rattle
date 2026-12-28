@@ -12,6 +12,7 @@ time, and a line holding "…" only has to match up to the "…".
 
 Usage: first_proof.py ANTT_BINARY
 """
+import json
 import os
 import re
 import shutil
@@ -81,6 +82,12 @@ def missing(shown, printed):
     return out
 
 
+def mount_library(project, library):
+    config = json.loads(project.read_text(encoding="utf-8"))
+    config["mounts"]["std"] = str(library)
+    project.write_text(json.dumps(config), encoding="utf-8")
+
+
 def problems(antt):
     text = DOC.read_text(encoding="utf-8")
     shown_file = blocks(text, "## 2.")[0]
@@ -93,8 +100,7 @@ def problems(antt):
             work = Path(tmp) / "first-proof"
             shutil.copytree(PROJECT, work)
             # The project mounts ../../lib; point it at the real library.
-            (work / "antt-project.json").write_text(
-                (PROJECT / "antt-project.json").read_text().replace("../../lib", str(ROOT / "antt/lib")))
+            mount_library(work / "antt-project.json", ROOT / "antt/lib")
             if edit:
                 src = (work / LIB).read_text(encoding="utf-8")
                 if src.count(edit[0]) != 1:

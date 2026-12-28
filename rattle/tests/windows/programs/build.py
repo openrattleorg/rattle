@@ -14,7 +14,9 @@ their results are written to OUT/linux.results in run.ps1's format. compare.py t
 so that a difference on Windows is not a mistake of the harness. .github/workflows/rattle-programs.yml does that for every folder that
 has programs. Nothing is proved in either case, and each program is built by the baseline generator alone.
 """
-import argparse, base64, concurrent.futures, json, os, shutil, signal as signals, subprocess, subprocess as sp, sys, tempfile, time
+import argparse, base64, concurrent.futures, hashlib, json, os, shutil, signal as signals, subprocess, subprocess as sp, sys, tempfile, time
+from functools import cache
+from pathlib import Path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--linux", action="store_true")
@@ -77,6 +79,35 @@ def run(words, log):
 
 # Each crate is compiled for the system that it runs on, since `cfg` and a `.windows.rt` file follow the target.
 target = [] if a.linux else ["--target", "x86_64-windows"]
+crate_keys = {}
+
+
+@cache
+def file_hash(path):
+    return hashlib.sha256(Path(path).read_bytes()).digest()
+
+
+def build_key(info, *tools):
+    """Crates are built in dependency order, so each key already covers the crates below it."""
+    digest = hashlib.sha256(json.dumps([target, info]).encode())
+    for tool in tools:
+        digest.update(file_hash(tool))
+    for dep in info["deps"]:
+        digest.update(crate_keys[dep])
+    # As in tests/checks/builder.py, include modules and files read by include_bytes! and include_str!.
+    folder = (Path(rattle) / info["root"]).parent
+    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+        digest.update(str(path.relative_to(folder)).encode() + b"\0" + file_hash(path))
+    return digest.digest()
+
+
+def can_reuse(stamp, key, outputs):
+    if (not os.environ.get("REBUILD") and stamp.exists() and stamp.read_bytes() == key
+            and all(os.path.isfile(path) for path in outputs)):
+        return True
+    # A failed rebuild can leave some of the old outputs in place.
+    stamp.unlink(missing_ok=True)
+    return False
 
 
 def libraries(order):
@@ -101,7 +132,9 @@ def build_program(p):
     log = []
     exe = os.path.join(out, "exe", p["key"] + (".lin" if a.linux else ".exe"))
     os.makedirs(os.path.dirname(exe), exist_ok=True)
-    if os.path.exists(exe) and not os.environ.get("REBUILD"):  # built by an earlier run
+    stamp = Path(exe + ".key")
+    key = build_key(p, compiler) if a.linux else build_key(p, compiler, linker)
+    if can_reuse(stamp, key, [exe]):
         return "built", ""
     below = closure(p["deps"])
     obj = os.path.join(out, "exe", p["key"] + ".object")
@@ -120,6 +153,8 @@ def build_program(p):
                  "--output", exe] + objects
     ok = run(words, log)
     os.remove(obj)
+    if ok:
+        stamp.write_bytes(key)
     return ("built" if ok else "link_failed"), "\n".join(log)
 
 
@@ -207,10 +242,14 @@ def main():
     logs = {}
     for label in needed:
         log = []
-        if not os.path.exists(crate_dir(label) + ".object") or os.environ.get("REBUILD"):
+        stamp = Path(crate_dir(label) + ".key")
+        crate_keys[label] = build_key(crates[label], compiler)
+        outputs = [crate_dir(label) + suffix for suffix in (".interface", ".codegen-interface", ".object")]
+        if not can_reuse(stamp, crate_keys[label], outputs):
             if not build_crate(label, log):
                 print("FAIL crate", label, "\n".join(log)[-2000:], flush=True)
                 sys.exit(1)
+            stamp.write_bytes(crate_keys[label])
             print("built crate", label, flush=True)
     results = {}
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:

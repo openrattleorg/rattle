@@ -22,7 +22,7 @@ A function is `unsafe` unless it is marked `safe`. It takes and returns:
 
 The check of this list is tested, and no spec states it.
 
-A block of `"win64"`, or of `"system"` in a build for Windows, may have one `#[link(name = "kernel32")]`, with `kind = "dylib"` or `"raw-dylib"` or no `kind`, so that a file which `rustc` builds too needs no second version. The compiler checks the name against [the closed list](foreign/src/windows/known_imports.rt), which has the DLL of each function that a program may import: a library or a function that is not there, and a function of another library, are errors. A `link` on any other block is refused too, since our link finds those functions by name in the `--image`, whatever library they came from. So is one that asks for more, like `kind = "static"`.
+A block of `"win64"`, or of `"system"` in a build for Windows, may have one `#[link(name = "kernel32")]`, with `kind = "dylib"` or `"raw-dylib"` or no `kind`, so that a file which `rustc` builds too needs no second version. The compiler checks the name against [the closed list](foreign/src/windows/known_imports.rt), which has the DLL of each function that a program may import: a library or a function that is not there, and a function of another library, are errors. The list says what the program names, not all that it can reach: `GetProcAddress` is in it, and gives the address of any function of a DLL. A `link` on any other block is refused too, since our link finds those functions by name in the `--image`, whatever library they came from. So is one that asks for more, like `kind = "static"`.
 
 Rattle masks a `bool` that comes from foreign code, but not an enum. If the other side leaves stray high bits in one, the import's or callback's result is invalid, and an import's axiom is false. For two values, use a `bool`, or `repr(u32)`, on both sides.
 
@@ -134,6 +134,8 @@ rattle imports --crate-name app --output imports.o OBJECTS..
 cc imports.o helpers.c -o image
 rattle link --unproved --crate-name app --output app --image image OBJECTS..
 ```
+
+If other crates of the program export every function that it imports, it needs no image: leave out `rattle imports` and `--image`, and under Bazel the libraries' names.
 
 The objects may be [specialized or at O3](../../README.md#o3). For Rust, link the image with rustc, from a `#![no_main]` root that has each crate's shims. To strip a program, strip its image, since `strip` breaks the joined file. That file keeps the image's build id, so programs that share an image share an id.
 

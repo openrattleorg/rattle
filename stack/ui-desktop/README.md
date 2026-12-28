@@ -4,8 +4,8 @@ Desktop windows for [`ui-state`](../ui-state/README.md) apps ([#261](https://git
 The app runs in the program itself as native code, with files, threads and sockets at hand, and the system's own web
 view shows it. No browser is bundled, nothing is compiled to WebAssembly and no port is opened.
 
-**macOS, and the first part on Windows.** Windows opens windows, runs their apps and closes them; what it leaves out so
-far is [listed below](#on-windows). On Linux the crate builds and `run` answers `Err(Error::Unsupported)`.
+**macOS, and part of it on Windows.** Windows opens windows, runs their apps, changes the windows and closes them; what
+it leaves out so far is [listed below](#on-windows). On Linux the crate builds and `run` answers `Err(Error::Unsupported)`.
 
 ```rust
 fn main() -> Result<(), ui_desktop::Error> {
@@ -14,23 +14,9 @@ fn main() -> Result<(), ui_desktop::Error> {
 }
 ```
 
-`Counter` is an ordinary app: the one in [examples/counter.rs](examples/counter.rs) would run in a browser through
-[`ui-web`](../ui-web/README.md) with only its `main` changed. To run it:
-
-```sh
-STACK_OUT=/tmp/desktop stack/test.sh ui-desktop
-cd /tmp/desktop && rustc --edition 2024 -L . --extern ui=libui.rlib --extern ui_state=libui_state.rlib \
-  --extern ui_desktop=libui_desktop.rlib PATH/TO/stack/ui-desktop/examples/counter.rs && ./counter
-```
-
-On Windows, in PowerShell:
-
-```powershell
-$env:STACK_OUT = "$env:TEMP\desktop"; powershell -NoProfile -File stack\test.ps1 ui-desktop
-cd $env:TEMP\desktop
-rustc --edition 2024 -L . --extern ui=libui.rlib --extern ui_state=libui_state.rlib `
-  --extern ui_desktop=libui_desktop.rlib PATH\TO\stack\ui-desktop\examples\counter.rs; .\counter
-```
+`Counter` is an ordinary app: the one in [examples/counter.rt](examples/counter.rt) would run in a browser through
+[`ui-web`](../ui-web/README.md) with only its `main` changed. It cannot be run yet: Rattle builds no
+programs for macOS or Windows so far.
 
 | Setting | What |
 |---|---|
@@ -126,7 +112,7 @@ native::ask(Permission::Camera)      // macOS asks the user; look at `access` in
 
 A feature is a `Plugin`: a value with one method, `run`, and the list of permissions it `NEEDS`. `call` runs it
 only when every one is `Allowed`, and otherwise says which is missing and why. An app adds its own the same way;
-[examples/native.rs](examples/native.rs) has one that needs the camera.
+[examples/native.rt](examples/native.rt) has one that needs the camera.
 
 The app says in its `app.json` why it wants a permission, and `app package` puts that into the app
 ([`camera` and `microphone`](../app/README.md#a-macos-app)). Without it, or outside an app, the permission is
@@ -344,13 +330,31 @@ files in `%LOCALAPPDATA%\PROGRAM NAME\WebView2`.
 
 | Not there yet | What happens |
 |---|---|
-| `set_title`, `set_size`, `set_position` and `position`, `set_zoom`, `set_color_scheme`, `set_on_top`, `set_full_screen`, `set_minimized` | Nothing |
 | Menus and the tray icon | Nothing is shown |
 | Shortcuts that work in every program | Refused with `Failed` |
 | `picture`, `Offscreen`, panels for files, permissions | An error or `Unsupported`, as on Linux |
 
-Windows chooses where a window opens; without a title bar that is the top left of the main screen. `alert` shows
-WebView2's own dialog, and a file input is left to WebView2 too (not tried).
+Windows chooses where a window opens; without a title bar that is the top left of the main screen. With `position` it
+moves from there at once, which can be seen. `alert` shows WebView2's own dialog, and a file input is left to WebView2
+too (not tried).
+
+A point is a pixel at a scale of 100%. A size counts with the scale of the screen that the window is on, a place with
+that of the main screen, wherever the window is. A new size or place ends the maximized state. For a window that is
+minimized or fills the screen, it waits until the window is back. But a full screen window with a place on another
+screen goes to that screen at once and fills it.
+
+A window that does not have the keyboard when it fills the screen isn't brought to the front, so the taskbar can cover
+its edge until the user clicks it. The title bar is as dark or light as the system, or as `set_color_scheme` says;
+before Windows 11 it may stay light (not tried). A window that is not `visible` changes too, but WebView2 doesn't tell
+its page, so its app does not hear of a new size or scheme.
+
+With some AMD drivers the pointer stands still while a window fills the screen, though it works: seen on a Radeon RX
+7800 XT, and other WebView2 and Chromium apps have it too. Starting the program with
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-direct-composition` avoids it.
+
+A program that ends before its first page is there takes up to half a second longer, with its windows gone: WebView2
+starts a process asleep and wakes it from this program. On a very slow computer that can be too short, and the process
+stays, asleep, until the user logs out.
 
 A `child` window stays in front of the one that opens it and closes with it, but does not move with it. WebView2 says
 that the user asked for a page, not that it was by a click on a link: for a few seconds after a click or a key, a script
@@ -365,35 +369,38 @@ is done: it can't yet report how far it is, and it can't be stopped.
 
 ## Tests
 
+The scripts for macOS and Windows wait until Rattle builds programs for those systems.
+
 ```sh
 stack/test.sh ui-desktop
 stack/controls.py ui-desktop    # and foreign
 python3 -B stack/ui-desktop/test.py          # macOS
 python3 -B stack/ui-desktop/native.py        # macOS
-python -B stack/ui-desktop/click.py          # Windows; takes the mouse for a second
+python -B stack/ui-desktop/click.py          # Windows; shows windows and takes the mouse for a second
 ```
 
 The first tests every answer to the window without one, on any system. `click.py` opens a real window on Windows with
-[examples/click.rs](examples/click.rs), clicks its button twice with the mouse and closes it by its X. Before that the
+[examples/click.rt](examples/click.rt), clicks its button twice with the mouse and closes it by its X. Before that the
 page tries to leave for another site, which must not get a request, and a message from the app must not pass for a click
-of the user. `test.py` opens real windows on macOS, off the screen.
+of the user. `test.py` opens real windows on macOS, off the screen. In both,
 [examples/window.rs](examples/window.rs) resizes its own and turns it from light to dark or back, and the test checks
-what the app heard. Then comes one (`--show` puts it on the screen) with [examples/check.rs](examples/check.rs), where a script in the page clicks, types and submits,
+what the app heard. [examples/ticks.rt](examples/ticks.rt) has a timer that ticks by itself, stops with its component
+and starts again. Then comes one (`--show` puts it on the screen) with [examples/check.rt](examples/check.rt), where a script in the page clicks, types and submits,
 runs a script of the app, loads assets, chooses items of the menu bar and of the tray icon's menu, registers, presses
 and gives back a shortcut, asks for one that another program holds, opens a second window that is resized, moved, zoomed and refuses to close once, puts itself in a frame, tries to leave for another
 site, goes to another page and back, and then has the app quit. Then it runs
-[examples/dialog.rs](examples/dialog.rs) twice: a stand-in for the user chooses two files and cancels a save, and real
+[examples/dialog.rt](examples/dialog.rt) twice: a stand-in for the user chooses two files and cancels a save, and real
 panels are made, unseen, and cancelled by the program, also in a second window that closes with its panel. A program
 can't press a panel's Open button, so an answer with a file from a real panel is not tested. Then it takes pictures with
-[examples/picture.rs](examples/picture.rs), one of them larger than most screens, and reads the files back with Python's
-zlib and with macOS's own image reader. Then [examples/offscreen.rs](examples/offscreen.rs) is a host program: it draws
+[examples/picture.rt](examples/picture.rt), one of them larger than most screens, and reads the files back with Python's
+zlib and with macOS's own image reader. Then [examples/offscreen.rt](examples/offscreen.rt) is a host program: it draws
 an app into its own memory, moves over a button, clicks it, types in a field and reads the pixels. After that it builds
 [examples/server.rs](examples/server.rs) as a server and as an app, on this Mac and over plain `http://`: the server
 holds its first answer back until the page has called three more times, and then come an answer, the function's own error,
 a server that is not there, work that panics and a task that was dropped. CI does not run `test.py` yet; the unit tests
 of `task`, which it does run, stand in for the page but not for the wake-up of the main thread.
 
-`native.py` packages [examples/native.rs](examples/native.rs) with `app package` and runs it off the screen: a component
+`native.py` packages [examples/native.rt](examples/native.rt) with `app package` and runs it off the screen: a component
 puts a label on the Dock icon and takes it away, and the camera is declared where the microphone is not. It never asks
 for the camera, which would put a question on the screen, so the question itself and the answers `Allowed` and
 `Refused` are not tested on a real Mac.

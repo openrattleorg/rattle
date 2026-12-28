@@ -1,0 +1,107 @@
+// Modified by Anthropic, 2026-12-14
+// Moved here from `panicking.rt` by Open Rattle contributors
+
+//! How a panic of the library's own unwinds.
+
+use super::{LocationText, append};
+use crate::intrinsics;
+use crate::sync::atomic::AtomicUsize;
+use crate::unwinding;
+
+#[system_call = "report"]
+unsafe fn report_bytes(start: *const u8, size: usize) -> isize;
+
+/// Takes the text and the location, each as its start and its length. It runs the hook, and starts to unwind.
+pub type Handler = unsafe fn(*const u8, usize, *const u8, usize);
+
+/// It is 0 until `std` needs a panic's payload.
+static HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// `std` calls this before anything can catch a panic, always with the same function.
+pub fn set_handler(handler: Handler) {
+    unsafe { intrinsics::store(&raw const HANDLER as *mut usize, intrinsics::retype(handler)) }
+}
+
+impl LocationText {
+    /// It leaves out what doesn't fit.
+    pub fn copied(text: &[u8]) -> LocationText {
+        let mut bytes = [0; 277];
+        let len = append(&mut bytes, 0, text);
+        LocationText { bytes, len }
+    }
+}
+
+/// What `abort_at` does, for a text that is bytes. It returns, and so does each of its callers. A constant that gets
+/// here has no value, as without unwinding.
+#[inline(never)]
+pub(super) const fn abort_bytes_at(text: &[u8], location: &[u8]) -> ! {
+    unwind(text, location)
+}
+
+fn unwind(text: &[u8], location: &[u8]) -> ! {
+    let handler = unsafe { intrinsics::load(&raw const HANDLER as *const usize) };
+    if handler != 0 {
+        unsafe {
+            let handler: Handler = intrinsics::retype(handler);
+            handler(
+                intrinsics::retype(text.start),
+                text.len,
+                intrinsics::retype(location.start),
+                location.len,
+            );
+        }
+    }
+    report(text, location);
+    // Nothing reads this payload, since nothing can catch the panic.
+    unwinding::begin(1 as *mut u8);
+    loop {}
+}
+
+/// Ends the program with a message, and unwinds nothing.
+pub(crate) fn end_program(text: &str) -> ! {
+    report(text.as_bytes(), &[]);
+    crate::process::abort()
+}
+
+/// Does so for a panic in a destructor. The name of its type is in words, from the lowest byte up, and ends at a zero.
+pub(crate) fn end_destructor(name: [u64; 4]) -> ! {
+    let mut buffer = [0; 128];
+    let start = "panic in a function that cannot unwind: the destructor of ";
+    let mut end = append(&mut buffer, 0, start.as_bytes());
+    let mut index = 0;
+    while index < 32 {
+        let byte = (name[index / 8] >> (index % 8 * 8)) as u8;
+        if byte == 0 {
+            break;
+        }
+        end = append(&mut buffer, end, &[byte]);
+        index += 1;
+    }
+
+    let whole: &[u8] = &buffer;
+    if index == 0 || end > whole.len() {
+        end_program("panic in a function that cannot unwind")
+    }
+    report(whole.split_at(end).0, &[]);
+    crate::process::abort()
+}
+
+fn report(text: &[u8], location: &[u8]) {
+    let mut buffer = [0; 1024];
+    let mut end = append(&mut buffer, 0, "panicked".as_bytes());
+    if location.len() == 0 {
+        end = append(&mut buffer, end, ": ".as_bytes());
+    } else {
+        end = append(&mut buffer, end, " at ".as_bytes());
+        end = append(&mut buffer, end, location);
+        end = append(&mut buffer, end, ":\n".as_bytes());
+    }
+    end = append(&mut buffer, end, text);
+    end = append(&mut buffer, end, "\n".as_bytes());
+
+    let whole: &[u8] = &buffer;
+    if 0 < end && end <= whole.len() {
+        let shown = whole.split_at(end).0;
+        unsafe { report_bytes(intrinsics::retype(shown.start), shown.len) };
+    }
+}

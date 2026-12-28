@@ -3,8 +3,9 @@
 One Android `Activity` showing an ordinary [`ui-web`](../README.md) app in the
 system `WebView`. The default app is a routed ordinary Rattle UI app that shows
 the counter on `/` together with routes to `/post/42` and `/tags/rust`. The
-[`counter`](../examples/counter.rs) example is also packaged unchanged for the
-acceptance test, built to Wasm with `rustc` just like the browser tests.
+[`counter`](../examples/counter.rt) example is also packaged unchanged for the
+acceptance test, built to Wasm just like the browser tests. Rattle does not build for the
+browser yet, so both wait.
 
 ## What it does
 
@@ -24,8 +25,8 @@ acceptance test, built to Wasm with `rustc` just like the browser tests.
 
 ## Build
 
-Requirements: a JDK with `javac`/`keytool`, `rustc` with the
-`wasm32-unknown-unknown` target, and Android SDK platform `android-36` with
+Requirements: a JDK with `javac`/`keytool`, a Rattle that builds for the
+browser, and Android SDK platform `android-36` with
 build-tools `36.0.0`. No Gradle, AndroidX, Cargo or network download is used.
 
 ```sh

@@ -5,7 +5,7 @@ random bytes from the operating system and constant-time compare for Rattle.
 
 ## Read this first
 
-This is plain Rust, **tested**, and only nine of its parts are **proved**: SHA-256, SHA-384, SHA-512, then
+This is plain Rattle code in the Rust dialect, **tested**, and only nine of its parts are **proved**: SHA-256, SHA-384, SHA-512, then
 HMAC-SHA-256 on top of SHA-256, HKDF-SHA-256 and PBKDF2-HMAC-SHA-256 on top of that HMAC, the ChaCha20 cipher, Poly1305, and the
 ChaCha20-Poly1305 AEAD with the constant-time compare that join the last two (see [SHA-256 is proved](#sha-256-is-proved),
 [SHA-512 and SHA-384 are proved](#sha-512-and-sha-384-are-proved), [HMAC-SHA-256 is proved](#hmac-sha-256-is-proved),
@@ -49,9 +49,10 @@ FIPS 180-4 (#1037, point 2). Three things hold the proof:
   5.2.1, the starting value of 5.3.3 and the computation of 6.2.2. NIST's three examples for SHA-256
   (`abc`, the 56-byte message of two blocks, and the empty message) are computed from it and must give
   the published digests, or the specification does not check.
-- `src/sha256.rt`: the SHA-256 of `src/sha2.rs`, with contracts, in Rattle's Rust dialect. rustc cannot
-  read contracts, so `src/sha2.rs` has the same text without them between its marks `BEGIN src/sha256.rt`
-  and `END src/sha256.rt`, and its test `sha2::proved::text_is_that_of_sha256_rt` fails if the two differ
+- `src/sha256.rt`: the SHA-256 of `src/sha2.rt`, with contracts, in Rattle's Rust dialect. The stack is
+  built unproved, so `src/sha2.rt` has the same text without them between its marks `BEGIN src/sha256.rt`
+  and `END src/sha256.rt`, and
+  .github/scripts/proved_text.py fails if the two differ
   by anything but the contracts. Change both together.
 - `proofs/`: the proofs of the contracts.
 
@@ -82,9 +83,8 @@ What the proof does not say:
   nothing panics (an index, the `+=` on the length) is not proved. A panic stops the program; it never
   gives a wrong digest.
 - **Nothing about time.** Constant time is out of scope (#1037).
-- **The compilers are trusted.** Rattle proves the text of `src/sha256.rt`; the code that runs is
-  `src/sha2.rs`, built by rustc, and the test above only says the two texts are the same. That this text
-  means the same thing to rustc and to Rattle is assumed, and neither compiler is verified.
+- **The compiler is trusted.** Rattle proves the text of `src/sha256.rt`; the code that runs is
+  `src/sha2.rt`, built with `--unproved`, and the check above only says the two texts are the same.
 - **`Clone`** has no contract.
 - **The rest is not proved** by this proof. SHA-384, SHA-512, HMAC-SHA-256, HKDF-SHA-256, PBKDF2-HMAC-SHA-256,
   ChaCha20, Poly1305 and the AEAD have proofs of their own below; SHA-1 and every other module are not proved.
@@ -102,9 +102,9 @@ its own, `sha512/`, since a package's `specs/` and `proofs/` belong to its one c
   `specs/Lib.antt`, which FIPS defines the same way for both word sizes. NIST's three examples for each
   (`abc`, the 112-byte message of two blocks, and the empty message) are computed from it and must give the
   published digests, or the specification does not check.
-- `sha512/src/sha512.rt`: the SHA-512 and SHA-384 of `src/sha2.rs`, with contracts. `src/sha2.rs` has the
+- `sha512/src/sha512.rt`: the SHA-512 and SHA-384 of `src/sha2.rt`, with contracts. `src/sha2.rt` has the
   same text without them between its marks `BEGIN sha512/src/sha512.rt` and `END sha512/src/sha512.rt`, and
-  its test `sha2::proved::text_is_that_of_sha512_rt` fails if the two differ by anything but the contracts.
+  .github/scripts/proved_text.py fails if the two differ by anything but the contracts.
   Change both together.
 - `sha512/proofs/`: the proofs of the contracts.
 
@@ -141,8 +141,8 @@ What the proof does not say, as for SHA-256:
   program; it never gives a wrong digest. The length is a `u128`, so only a message of 2^125 bytes or more
   would make the `* 8` overflow.
 - **Nothing about time.** Constant time is out of scope (#1037).
-- **The compilers are trusted.** Rattle proves the text of `sha512/src/sha512.rt`; the code that runs is
-  `src/sha2.rs`, built by rustc, and the test above only says the two texts are the same.
+- **The compiler is trusted.** Rattle proves the text of `sha512/src/sha512.rt`; the code that runs is
+  `src/sha2.rt`, built with `--unproved`, and the check above only says the two texts are the same.
 - **`Clone`** has no contract.
 - **The rest is not proved**, but for HMAC-SHA-256, HKDF-SHA-256, PBKDF2-HMAC-SHA-256, ChaCha20, Poly1305 and the AEAD
   (below): HMAC-SHA-384, HMAC-SHA-512, SHA-1 and every other module.
@@ -159,10 +159,10 @@ RFC 2104 with SHA-256 (#1037, point 2), on top of the proved SHA-256 above. It i
   test cases 1 to 7 of RFC 4231, section 4, are computed from it and must give the published tags, or the
   specification does not check. Cases 6 and 7 have a key longer than a block; case 5 is checked on the
   first 128 bits, the only ones the RFC gives.
-- `hmac/src/hmac.rt`: the HMAC-SHA-256 of `src/hmac.rs`, with contracts. It calls `sha256` and `Sha256`
-  of the `sha256` crate and uses only what their contracts say. `src/hmac.rs` has the same text without
-  the contracts between its marks `BEGIN hmac/src/hmac.rt` and `END hmac/src/hmac.rt`, and its test
-  `hmac::proved::text_is_that_of_hmac_rt` fails if the two differ by anything but the contracts and the
+- `hmac/src/hmac.rt`: the HMAC-SHA-256 of `src/hmac.rt`, with contracts. It calls `sha256` and `Sha256`
+  of the `sha256` crate and uses only what their contracts say. `src/hmac.rt` has the same text without
+  the contracts between its marks `BEGIN hmac/src/hmac.rt` and `END hmac/src/hmac.rt`, and
+  .github/scripts/proved_text.py fails if the two differ by anything but the contracts and the
   `use` lines. Change both together.
 - `hmac/proofs/`: the proofs of the contracts.
 
@@ -208,11 +208,11 @@ above. It is a crate of its own, `hkdf/`, which depends on the `hmac` crate:
   values of the key schedule of RFC 8448, section 3 (the early secret, the `derived` secret, and the
   server's handshake key and IV), are computed from it and must give the published bytes, or the
   specification does not check.
-- `hkdf/src/hkdf.rt`: the HKDF of `src/hkdf.rs` (its constants, `Error`, `extract`, `expand`, the private
+- `hkdf/src/hkdf.rt`: the HKDF of `src/hkdf.rt` (its constants, `Error`, `extract`, `expand`, the private
   `hkdf_label` and `expand_label`), with contracts. It calls `hmac_sha256` and `HmacSha256` of the `hmac`
-  crate and uses only what their contracts say. `src/hkdf.rs` has the same text without the contracts
-  between its marks `BEGIN hkdf/src/hkdf.rt` and `END hkdf/src/hkdf.rt`, and its test
-  `hkdf::proved::text_is_that_of_hkdf_rt` fails if the two differ by anything but the contracts and the
+  crate and uses only what their contracts say. `src/hkdf.rt` has the same text without the contracts
+  between its marks `BEGIN hkdf/src/hkdf.rt` and `END hkdf/src/hkdf.rt`, and
+  .github/scripts/proved_text.py fails if the two differ by anything but the contracts and the
   header. Change both together.
 - `hkdf/proofs/`: the proofs of the contracts.
 
@@ -257,10 +257,11 @@ depends on the `hmac` crate:
   blocks), is computed from it and must give the published bytes, or the specification does not check;
   so must two keys with c = 2 and c = 3, which check the xor of several U. Those two come from Python's
   `hashlib.pbkdf2_hmac`, not from an RFC.
-- `pbkdf2/src/pbkdf2.rt`: `Error` and `pbkdf2_sha256` of `src/pbkdf2.rs`, with contracts. It calls
-  `HmacSha256` of the `hmac` crate and uses only what its contracts say. `src/pbkdf2.rs` has the same text
+- `pbkdf2/src/pbkdf2.rt`: `Error` and `pbkdf2_sha256` of `src/pbkdf2.rt`, with contracts. It calls
+  `HmacSha256` of the `hmac` crate and uses only what its contracts say. `src/pbkdf2.rt` has the same text
   without the contracts between its marks `BEGIN pbkdf2/src/pbkdf2.rt` and `END pbkdf2/src/pbkdf2.rt`,
-  and its test `pbkdf2::proved::text_is_that_of_pbkdf2_rt` fails if the two differ by anything but the
+  and
+  .github/scripts/proved_text.py fails if the two differ by anything but the
   contracts and the header. Change both together.
 - `pbkdf2/proofs/`: the proofs of the contracts.
 
@@ -302,11 +303,11 @@ point 3). It is a crate of its own, `chacha20/`, with no other dependency than `
   2.4.1). The test vectors 2.1.1, 2.2.1, 2.3.2 and 2.4.2 and those of appendix A.1 (1 and 2) and A.2 (1
   and 2) are computed from it and must give the published words and bytes, or the specification does not
   check; all eight take a few seconds together.
-- `chacha20/src/chacha20.rt`: the ChaCha20 of `src/chacha20.rs` (its constants, `CounterOverflow`,
-  `quarter_round`, `twenty_rounds`, `word`, `block`, `fits` and `apply`), with contracts. `src/chacha20.rs`
+- `chacha20/src/chacha20.rt`: the ChaCha20 of `src/chacha20.rt` (its constants, `CounterOverflow`,
+  `quarter_round`, `twenty_rounds`, `word`, `block`, `fits` and `apply`), with contracts. `src/chacha20.rt`
   has the same text without the contracts between its marks `BEGIN chacha20/src/chacha20.rt` and
-  `END chacha20/src/chacha20.rt`, and its test `chacha20::proved::text_is_that_of_chacha20_rt` fails if the
-  two differ by anything but the contracts and the header. Change both together.
+  `END chacha20/src/chacha20.rt`, and
+  .github/scripts/proved_text.py fails if the two differ by anything but the contracts and the header. Change both together.
 - `chacha20/proofs/`: the proofs of the contracts.
 
 | Function | What Rattle proves |
@@ -332,8 +333,8 @@ time, and trusts both compilers):
   follows its last value. The contract of `apply` states the code's rule: the last block, number
   `u32::MAX`, may be used, and data that would need one more is refused before a byte changes.
 - **`CounterOverflow`'s `Display` and `Error`** are after the END mark: tested, not proved.
-- **Poly1305 and the AEAD** are not part of this proof. Poly1305 (`src/poly1305.rs`) has its own, below, and so
-  has the AEAD construction (`src/aead.rs`), [after it](#chacha20-poly1305-is-proved).
+- **Poly1305 and the AEAD** are not part of this proof. Poly1305 (`src/poly1305.rt`) has its own, below, and so
+  has the AEAD construction (`src/aead.rt`), [after it](#chacha20-poly1305-is-proved).
 - **The key is not wiped**, nor the state or the key stream.
 
 ## Poly1305 is proved
@@ -351,10 +352,10 @@ its own, `poly1305/`, which uses only Rattle's `std`:
   vectors of appendix A.3 (#5 to #11 are the edge cases of the final reduction and of the addition of s) are
   computed from it and must give the published tags, or the specification does not check; all twelve take
   well under a second.
-- `poly1305/src/poly1305.rt`: the code of `src/poly1305.rs` (its constants, `limbs`, `mul`, `carry`, `freeze`,
-  `Poly1305` and `mac`), with contracts. `src/poly1305.rs` has the same text without the contracts between
-  its marks `BEGIN poly1305/src/poly1305.rt` and `END poly1305/src/poly1305.rt`, and its test
-  `poly1305::proved::text_is_that_of_poly1305_rt` fails if the two differ by anything but the contracts and
+- `poly1305/src/poly1305.rt`: the code of `src/poly1305.rt` (its constants, `limbs`, `mul`, `carry`, `freeze`,
+  `Poly1305` and `mac`), with contracts. `src/poly1305.rt` has the same text without the contracts between
+  its marks `BEGIN poly1305/src/poly1305.rt` and `END poly1305/src/poly1305.rt`, and
+  .github/scripts/proved_text.py fails if the two differ by anything but the contracts and
   the header. Change both together.
 - `poly1305/proofs/`: the proofs of the contracts.
 
@@ -388,8 +389,7 @@ time, and trusts both compilers):
 - **No overflow is proved away.** The code is in Rust's dialect, where an arithmetic overflow stops the
   program, so each contract says what holds if the function returns, and none needs the bounds on the limbs.
   That those bounds keep every sum and product below 2^64, so that nothing stops, is argued in the module doc
-  and tested, not proved. In a build with overflow checks, as the tests are, a stop never gives a wrong tag; a
-  plain `rustc -O` build has no such checks and would wrap.
+  and tested, not proved. A stop never gives a wrong tag.
 - **Only Poly1305.** ChaCha20 is not part of this proof (it has its own, above), and the AEAD construction of
   section 2.8 has [its own](#chacha20-poly1305-is-proved). `pad_to_block` is proved to add `pad16`; that the AEAD
   calls it where 2.8 says is the proof of the AEAD.
@@ -408,10 +408,11 @@ It is a crate of its own, `aead/`, with two modules, `ct` and `aead`. It uses th
   and the two lengths as 8 bytes each, little-endian; a sealed message is the ciphertext and then that tag.
   The example of section 2.8.2 is computed from it and must give the published ciphertext and tag, or the
   specification does not check.
-- `aead/src/ct.rt` and `aead/src/aead.rt`: the code of `src/ct.rs` and `src/aead.rs`, with contracts. Each `.rs`
-  file has the same text without the contracts between its marks `BEGIN aead/src/NAME.rt` and
-  `END aead/src/NAME.rt`, and its test `proved::text_is_that_of_NAME_rt` fails if the two differ by anything but
-  the contracts and the header. `src/proved.rs` holds what the two tests share. Change both together.
+- `aead/src/ct.rt` and `aead/src/aead.rt`: the code of `src/ct.rt` and `src/aead.rt`, with contracts. Each file
+  of `src/` has the same text without the contracts between its marks `BEGIN aead/src/NAME.rt` and
+  `END aead/src/NAME.rt`, and
+  .github/scripts/proved_text.py fails if the two differ by anything but
+  the contracts and the header. Change both together.
 - `aead/proofs/`: the proofs of the contracts. The ChaCha20 and Poly1305 inside need none here: each call is
   answered by the contract that `//chacha20` or `//poly1305` proves.
 
@@ -437,7 +438,7 @@ What the proof does not say, beyond what the SHA-256, ChaCha20 and Poly1305 proo
 - **That nothing panics.** Each contract holds if the function returns.
 - **Constant time.** `ct::eq` is proved to be equality, not to take the same time on every input. A tag is
   compared with it, and nothing checks by machine that its running time is the same for every tag.
-- **The nonce rule.** A nonce must not repeat under one key; the proof cannot say so, and the doc of `aead.rs`
+- **The nonce rule.** A nonce must not repeat under one key; the proof cannot say so, and the doc of `aead.rt`
   does.
 - **The keys are not wiped**, nor the one-time key.
 - **Block counter 0 is the key's.** `seal` starts the data at block 1, as 2.8 says, and the limit of 2^38 − 64
@@ -560,7 +561,7 @@ that the code is not constant time and must not hold a secret. `p256` is the mod
 ## ChaCha20-Poly1305 (RFC 8439)
 
 Step 3 of [the HTTPS plan](../../rfcs/0398-https.md): the cipher that TLS 1.3
-will use first. Plain Rust, `std` only, no `unsafe`. The ChaCha20 and Poly1305 parts are
+will use first. Plain Rattle code, `std` only, no `unsafe`. The ChaCha20 and Poly1305 parts are
 proved (see [ChaCha20 is proved](#chacha20-is-proved) and [Poly1305 is proved](#poly1305-is-proved)),
 and so are the AEAD construction that joins them (section 2.8) and the constant-time compare
 ([ChaCha20-Poly1305 is proved](#chacha20-poly1305-is-proved)).
@@ -609,22 +610,19 @@ Another implementation, on request (not part of the normal run). With the
 the construction of RFC 8439 section 2.8, so the result does not come from this
 crate. What was run for this change: 3000 valid cases (0 to 16 KiB, additional
 data of 0 to 100 bytes) and 750 copies with one flipped bit; all agree. The
-vectors in `src/rfc8439_vectors.rs` were compared with the text of RFC 8439,
+vectors in `src/rfc8439_vectors.rt` were compared with the text of RFC 8439,
 field by field, and run through OpenSSL the same way.
 Wycheproof's `chacha20_poly1305_test.json` was not run.
 
 ### Speed
 
-`seal_in_place` of a 16 KiB record, built with `rustc -O`, on one core of an
-AMD EPYC 9B45: about 630 MiB/s, 25 microseconds a record. ChaCha20 alone about
-800 MiB/s and Poly1305 alone about 2250 MiB/s. It is plain scalar code, no
-SIMD; that is enough for now and can be improved later.
+Not measured yet with Rattle's own compiler. It is plain scalar code, no SIMD;
+that is enough for now and can be improved later.
 
 ## AES-GCM (SP 800-38D)
 
 `Aes128Gcm` and `Aes256Gcm` are the ciphers of `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`
-(RFC 9846 appendix B.4). Plain Rust, `std` only, no `unsafe`, no `core::arch`, no assembly: the same
-code builds with rustc and with the Rattle compiler. The API has the shape of `aead` (`seal`, `open`
+(RFC 9846 appendix B.4). Plain Rattle code, `std` only, no `unsafe`, no `core::arch`, no assembly. The API has the shape of `aead` (`seal`, `open`
 and the `_in_place` variants, the same `Error`), except that the key is expanded once, in `new`. Only
 the 12-byte nonce and the 16-byte tag exist: other sizes are a source of mistakes and TLS needs
 neither. AES-192 is not offered.
@@ -678,15 +676,14 @@ key sizes) and 150 copies with one flipped bit; all agree.
 
 ### Speed
 
-`seal_in_place` of a 16 KiB record, built with `rustc -O` (opt-level 3), on one core of an AMD EPYC
-9B45: AES-128-GCM about 63 MiB/s, AES-256-GCM about 48 MiB/s, and ChaCha20-Poly1305 about 641 MiB/s in
-the same run. That is a tenth: the S-box is the plain definition, not a minimal circuit, and
-there is no SIMD. A shorter S-box circuit is the first thing to try when this is too slow.
+Not measured yet with Rattle's own compiler. Expect it to be many times slower than ChaCha20-Poly1305: the
+S-box is the plain definition, not a minimal circuit, and there is no SIMD. A shorter S-box circuit is the
+first thing to try when this is too slow.
 
 ## X25519 (RFC 7748)
 
 Step 4 of [the HTTPS plan](../../rfcs/0398-https.md): the key exchange that TLS
-1.3 will use. Plain Rust, `std` only, no `unsafe`. Tested and not proved, and no
+1.3 will use. Plain Rattle code, `std` only, no `unsafe`. Tested and not proved, and no
 outside review. Each side makes a fresh secret of 32 random bytes (the caller
 supplies them; the plan's `random` module is step 2), sends `public_key(secret)`,
 and gets the same 32 bytes from `shared_secret` with the other's public key.
@@ -747,8 +744,7 @@ Wycheproof gives them.
 
 ### Speed
 
-One `shared_secret`, built with `rustc -O`, on one core of an AMD EPYC 9B45: about
-36 microseconds (27,500 a second). Plain scalar code with a general multiply for
+Not measured yet with Rattle's own compiler. Plain scalar code with a general multiply for
 squaring; it can be made faster later and a TLS handshake needs two.
 
 ## ECDSA on P-256 (FIPS 186-5, RFC 6979)
@@ -756,7 +752,7 @@ squaring; it can be made faster later and a TLS handshake needs two.
 Step 5 of [the HTTPS plan](../../rfcs/0398-https.md): the signature of the
 `CertificateVerify` message of a TLS 1.3 server (`ecdsa_secp256r1_sha256`, RFC 9846
 section 4.2.3), and a verifier for what comes later (client certificates, an HTTPS
-client). Plain Rust, `std` only, no `unsafe`. **Tested and not proved**, no outside
+client). Plain Rattle code, `std` only, no `unsafe`. **Tested and not proved**, no outside
 review, constant time **by construction and not checked by machine**.
 
 - **Interface.** `SigningKey::from_bytes(&[u8; 32])` refuses 0 and every value from
@@ -872,13 +868,7 @@ with the verifier.
 
 ### Speed
 
-One `sign` (a 130-byte message, SHA-256 and the nonce included) built with `rustc -O -C codegen-units=1`, on one
-core of an AMD EPYC 9B45 on a machine that was busy (load average about 138 on 64 cores, so these are upper
-bounds): about 145 microseconds (7 000 a second); `public_key` (one multiplication by `G`) about 130; `verify`
-(two multiplications and an inversion mod `n`) about 280 (3 500 a second); reading a key and a DER signature
-about a quarter of a microsecond. An earlier run on a quieter machine gave 110 microseconds for `sign`. With
-the default of 16 codegen units one build of the crate was 30 percent slower (about 190 microseconds): how the
-functions fall into units changes what is inlined. About 5 300 Montgomery products make one signature (64
+Not measured yet with Rattle's own compiler. About 5 300 Montgomery products make one signature (64
 windows with 4 doublings and an addition each, the table of 15 points, and two inversions of 256 squarings).
 OpenSSL does it several times faster with a comb on a precomputed table and special-form reductions; a TLS
 server signs once per handshake, so this is enough for now and can be improved later (a fixed-base table for
@@ -886,7 +876,7 @@ server signs once per handshake, so this is enough for now and can be improved l
 
 ## ECDH on P-256 (SP 800-56A, RFC 9846)
 
-The `secp256r1` key exchange of TLS 1.3, next to X25519. Plain Rust, `std` only, no `unsafe`. Tested and not proved,
+The `secp256r1` key exchange of TLS 1.3, next to X25519. Plain Rattle code, `std` only, no `unsafe`. Tested and not proved,
 and no outside review. A side makes `SecretKey::generate()` (32 bytes from `random`, kept if they are in `1..n`),
 sends `public_key()` (the 65 bytes `04 || x || y` of a key share) and gets 32 bytes from `shared_secret(peer)`: the
 x-coordinate of `d * Q`, leading zeros kept.
@@ -899,7 +889,7 @@ x-coordinate of `d * Q`, leading zeros kept.
   stricter than the primitive: a point with x = 0 is a legal result of ECDH, and Wycheproof's `valid` case 3 has it
   (`EdgeCaseSharedSecret`); the test expects the refusal for it.
 - **Arithmetic.** The field is the Montgomery arithmetic of `mont` and the points are those of `p256`, with the
-  complete formulas of Renes, Costello and Batina (no exceptional case, so nothing to branch on). I read `mont.rs`
+  complete formulas of Renes, Costello and Batina (no exceptional case, so nothing to branch on). I read `mont.rt`
   and the point code for what a secret could change: every `mont` function runs the same operations for every value
   (masks and selects, a branch only on the public exponent of `pow` and in the constructor), and the point formulas are
   one fixed list of field operations. So the field code is reused as it is. The loop that multiplies by the secret is
@@ -918,7 +908,7 @@ x-coordinate of `d * Q`, leading zeros kept.
 with the secret of the file, 1 `valid` whose secret is all zero and is refused, 26 `invalid` and 1 `acceptable`, a
 compressed point, refused), the 25 P-256 vectors of NIST's CAVP ECC CDH primitive test (our key has the public key
 `QIUT`, and the secret with `QCAVS` is `ZIUT`), and 50 pairs of keys that OpenSSL made. Each vector file carries its
-source, commit or hash and license in its header (`src/ecdh_p256_vectors.rs`). Not run: the other 610 cases of
+source, commit or hash and license in its header (`src/ecdh_p256_vectors.rt`). Not run: the other 610 cases of
 `ecdh_secp256r1_test.json`, which test an ASN.1 reader that this module does not have (public keys in an X.509
 `SubjectPublicKeyInfo`, curves given as parameters, bad lengths); 346 of them have a point and a key that the other file
 has. Other tests: the public key against the ECDSA code's for the keys 1, 2, 255, `n - 1`, 2^255 and random ones; both
@@ -945,7 +935,7 @@ ChaCha20 and Poly1305, which are proved (see above).
 ## Random bytes
 
 Step 2 of [the HTTPS plan](../../rfcs/0398-https.md) (issue 242): `random::fill(&mut buf)` fills the buffer from
-the operating system or returns an `Error`. `random::array::<N>()` is the same for a new array. Plain Rust, `std`
+the operating system or returns an `Error`. `random::array::<N>()` is the same for a new array. Plain Rattle code, `std`
 only, no `unsafe`, and no dependency but [`foreign`](../foreign/README.md) (a crate of this stack, used on Windows). The module doc has the reasoning; in short:
 
 - **Source.** On every Unix (Linux and macOS) the character device `/dev/urandom`, opened and closed in each call
@@ -972,7 +962,7 @@ a lie and the end of the file, and the device code with `/dev/zero` (a device th
 (ends at once), a regular file, a directory and a missing path. Against the real device it checks 13 sizes from 0
 to 70,000 bytes (every 4 KiB must hold a nonzero byte), two fills that differ, and one fill of 33 MiB, which takes
 at least two reads of the kernel, with about half of the bits set. That last check finds a broken source (zeros, a
-pattern), nothing finer. The same real-source test runs on Windows (`stack\test.ps1 crypto foreign`). The Windows
+pattern), nothing finer. On Windows the same test waits for a Rattle that builds for it. The Windows
 rule (one call, none for an empty buffer, zeros after a no) is tested on every system with a stand-in for the call, and
 the test of the case without a source only runs where there is none (neither Unix nor Windows).
 

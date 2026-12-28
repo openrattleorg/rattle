@@ -1,0 +1,136 @@
+// Copyright 2013-2014 The Rust Project Developers. Changed by the Open Rattle contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Quotients and remainders.
+
+use std::cmp::Ordering;
+
+use super::addition::add_with_carry;
+use super::{BigUint, cmp_slice};
+
+/// The largest half digit.
+pub(super) const HALF: u64 = 0xffff_ffff;
+
+/// Divides `high * 2 ^ 64 + low`, where the quotient fits.
+fn div_wide(high: u64, low: u64, divisor: u64) -> (u64, u64) {
+    debug_assert!(high < divisor);
+    let all = wide(high, low);
+    let divisor = u128::from(divisor);
+    ((all / divisor) as u64, (all % divisor) as u64)
+}
+
+fn wide(high: u64, low: u64) -> u128 {
+    u128::from(high) << 64 | u128::from(low)
+}
+
+/// The same, for a divisor that is a half digit, without a wide division.
+fn div_half(rem: u64, digit: u64, divisor: u64) -> (u64, u64) {
+    debug_assert!(rem < divisor && divisor <= HALF);
+    let above = rem << 32 | digit >> 32;
+    let below = (above % divisor) << 32 | digit & HALF;
+    ((above / divisor) << 32 | below / divisor, below % divisor)
+}
+
+pub(super) fn div_rem_digit(mut a: BigUint, b: u64) -> (BigUint, u64) {
+    if b == 0 {
+        panic!("attempt to divide by zero")
+    }
+    let mut rem = 0;
+    for digit in a.data.iter_mut().rev() {
+        let (quotient, rest) = if b <= HALF { div_half(rem, *digit, b) } else { div_wide(rem, *digit, b) };
+        *digit = quotient;
+        rem = rest;
+    }
+    (a.normalized(), rem)
+}
+
+/// Takes `b * c` from `a`, which has as many digits as `b`, and gives what is to be borrowed.
+fn sub_mul_digit_same_len(a: &mut [u64], b: &[u64], c: u64) -> u64 {
+    debug_assert!(a.len() == b.len());
+    // The carry is between -MAX and 0, so `offset_carry` is the carry and MAX.
+    let mut offset_carry = u64::MAX;
+    for (x, y) in a.iter_mut().zip(b) {
+        // This can't overflow, nor be less than zero.
+        let sum = wide(u64::MAX, *x) - u128::from(u64::MAX) + u128::from(offset_carry) - u128::from(*y) * u128::from(c);
+        offset_carry = (sum >> 64) as u64;
+        *x = sum as u64;
+    }
+    u64::MAX - offset_carry
+}
+
+pub(super) fn div_rem(a: BigUint, b: &[u64]) -> (BigUint, BigUint) {
+    if b.is_empty() {
+        panic!("attempt to divide by zero")
+    }
+    if b.len() == 1 {
+        let (quotient, rem) = div_rem_digit(a, b[0]);
+        return (quotient, BigUint::from(rem));
+    }
+    if cmp_slice(&a.data, b) == Ordering::Less {
+        return (BigUint::ZERO, a);
+    }
+
+    // Knuth, TAOCP vol 2 section 4.3.1, algorithm D: the highest bit of the divisor has to be set.
+    let shift = b[b.len() - 1].leading_zeros();
+    if shift == 0 {
+        div_rem_core(a, b)
+    } else {
+        let divisor = BigUint { data: b.to_vec() } << shift;
+        let (quotient, rem) = div_rem_core(a << shift, &divisor.data);
+        (quotient, rem >> shift)
+    }
+}
+
+fn div_rem_core(mut a: BigUint, b: &[u64]) -> (BigUint, BigUint) {
+    debug_assert!(a.data.len() >= b.len() && b.len() > 1);
+    // `a0` is the digit above those of `a`.
+    let mut a0 = 0;
+    // The two highest digits of the divisor.
+    let b0 = b[b.len() - 1];
+    let b1 = b[b.len() - 2];
+
+    let len = a.data.len() - b.len() + 1;
+    let mut quotient = vec![0; len];
+    for at in (0..len).rev() {
+        let a1 = a.data[a.data.len() - 1];
+        let a2 = a.data[a.data.len() - 2];
+
+        // The first guess comes from the two highest digits, and is never too small.
+        let (mut guess, mut rem) = if a0 < b0 {
+            let (guess, rem) = div_wide(a0, a1, b0);
+            (guess, u128::from(rem))
+        } else {
+            debug_assert!(a0 == b0);
+            // It wouldn't fit in a digit.
+            (u64::MAX, u128::from(a0) + u128::from(a1))
+        };
+        // The third digit makes it at most one too large.
+        while rem <= u128::from(u64::MAX) && wide(rem as u64, a2) < u128::from(guess) * u128::from(b1) {
+            guess -= 1;
+            rem += u128::from(b0);
+        }
+
+        let mut borrow = sub_mul_digit_same_len(&mut a.data[at..], b, guess);
+        if borrow > a0 {
+            // It was one too large, so one divisor goes back.
+            guess -= 1;
+            borrow -= add_with_carry(&mut a.data[at..], b);
+        }
+        debug_assert!(borrow == a0);
+
+        quotient[at] = guess;
+        // The highest digit is now zero.
+        a0 = a.data[a.data.len() - 1];
+        a.data.truncate(a.data.len() - 1);
+    }
+    a.data.push(a0);
+    (super::from_digits(quotient), a.normalized())
+}
+
+pub(super) fn div(a: BigUint, b: &[u64]) -> BigUint {
+    div_rem(a, b).0
+}
+
+pub(super) fn rem(a: BigUint, b: &[u64]) -> BigUint {
+    div_rem(a, b).1
+}

@@ -550,6 +550,7 @@ fn picture_file(width: u32, height: u32, format: Format) -> Vec<u8> {
     match format {
         Format::Png => image::png::encode(&picture),
         Format::Jpeg => image::jpeg::encode(&picture, 90).unwrap(),
+        Format::Gif => unreachable!(),
     }
 }
 

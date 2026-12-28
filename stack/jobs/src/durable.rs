@@ -327,8 +327,8 @@ impl Durable {
             return Err(broken_error());
         }
         let tmp = with_suffix(&self.path, ".compact");
-        {
-            let mut out = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        let mut out = open_compact(&tmp, &self.file)?;
+        let write_res = (|| -> std::io::Result<()> {
             for entry in &self.entries {
                 if entry.state == State::Done {
                     continue;
@@ -339,13 +339,56 @@ impl Durable {
                 }
             }
             out.write_all(&record(&mark_body(4, self.next_id)))?;
-            out.sync_all()?;
+            out.sync_all()
+        })();
+        if let Err(e) = write_res {
+            // Keep `tmp` in place rather than unlinking it after acquisition so
+            // a concurrent queue never loses it, but truncate it to 0 bytes so a
+            // failed compaction (e.g. disk full) frees its space immediately.
+            let _ = out.set_len(0);
+            drop(out);
+            return Err(Error::Io(e));
         }
+        #[cfg(unix)]
+        let reopened = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let mut opt = OpenOptions::new();
+            opt.append(true).custom_flags(no_follow_flag());
+            let reopened = match opt.open(&tmp) {
+                Ok(file) => file,
+                Err(e) => {
+                    let _ = out.set_len(0);
+                    drop(out);
+                    return Err(Error::Io(e));
+                }
+            };
+            let same = match (out.metadata(), reopened.metadata()) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            };
+            if !same {
+                let _ = out.set_len(0);
+                drop(out);
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "compact path changed before rename",
+                )));
+            }
+            reopened
+        };
+        drop(out);
         std::fs::rename(&tmp, &self.path)?;
         if let Err(e) = sync_directory(&self.path) {
             self.broken = true;
             return Err(Error::Io(e));
         }
+        #[cfg(unix)]
+        {
+            self.file = reopened;
+            self.entries.retain(|e| e.state != State::Done);
+            Ok(())
+        }
+        #[cfg(not(unix))]
         match OpenOptions::new().append(true).open(&self.path) {
             Ok(file) => {
                 self.file = file;
@@ -398,6 +441,187 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+#[cfg(unix)]
+fn no_follow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))
+    ))]
+    {
+        0x20000
+    }
+}
+
+/// Opens `path` for writing a compacted journal without following symlinks
+/// and without removing any pre-existing file. On Unix, a newly created or
+/// reused file inherits the exact permission bits of the open journal `source`
+/// (via `fstat` and `fchmod`, never a symlink's mode) so compaction never
+/// widens access or loses bits to `umask`. Group bits are only applied when
+/// the target file's group matches the journal's group; mismatched fresh files
+/// omit group bits, and mismatched reused files are accepted only when they
+/// carry no group bits and no other bits beyond the journal's own other bits
+/// so a queue can retry its own retained scratch file (including for a `0644`
+/// journal whose scratch was created as `0604`) without risking exposure or
+/// truncating an unrelated file before refusing it.
+/// If opening a leftover file for write fails with `PermissionDenied` on Unix
+/// (e.g. mode `0400`), a no-follow read-only handle verifies it is a safe
+/// single-link regular file (`nlink() == 1`) with no group or `other` bits
+/// beyond the journal's own mode, adds owner-write (`0o200`) only,
+/// and reopens with matching `(dev, ino)` before truncating.
+///
+/// Limitation: on Unix filesystems with POSIX access ACLs, group mode bits
+/// reflect the ACL mask rather than the owning group's grant; pure `std`
+/// metadata cannot inspect extended ACL entries, so callers relying on POSIX
+/// ACLs should keep the queue directory restricted to authorized principals.
+/// Returns whether a read-only leftover with `existing_mode` grants no group
+/// or `other` bits beyond the journal's `source_mode`, so adding owner-write
+/// for recovery cannot expose new payloads through an already-open descriptor.
+#[cfg(unix)]
+pub(crate) fn recovery_mode_allowed(existing_mode: u32, source_mode: u32) -> bool {
+    (existing_mode & 0o077 & !source_mode) == 0
+}
+
+/// Returns whether a reused scratch file with `existing_mode` is safe when its
+/// group differs from the journal's group: no group bits may be set, and no
+/// `other` bits beyond those already on the journal (`source_mode`).
+#[cfg(unix)]
+pub(crate) fn mismatched_mode_allowed(existing_mode: u32, source_mode: u32) -> bool {
+    (existing_mode & 0o077 & !(source_mode & 0o007)) == 0
+}
+
+fn open_compact(path: &Path, source: &File) -> std::io::Result<File> {
+    let mut create = OpenOptions::new();
+    create.write(true).create_new(true);
+    #[cfg(unix)]
+    let (source_mode, source_gid) = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        create.custom_flags(no_follow_flag());
+        let meta = source.metadata()?;
+        let mode = meta.permissions().mode() & 0o777;
+        // Start without group bits until the created file's group is verified
+        // against the journal's group, then apply the exact mode via fchmod.
+        create.mode(mode & !0o070);
+        (mode, meta.gid())
+    };
+    #[cfg(not(unix))]
+    let _ = source;
+    let (file, reused) = match create.open(path) {
+        Ok(file) => (file, false),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path)?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "compact path is not a regular file",
+                ));
+            }
+            let mut reuse = OpenOptions::new();
+            // Do not pass truncate(true) here so a refused leftover is left intact.
+            reuse.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                reuse.custom_flags(no_follow_flag());
+            }
+            match reuse.open(path) {
+                Ok(file) => (file, true),
+                #[cfg(unix)]
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                    let mut ro_opt = OpenOptions::new();
+                    ro_opt.read(true).custom_flags(no_follow_flag());
+                    let ro = ro_opt.open(path)?;
+                    let ro_meta = ro.metadata()?;
+                    if !ro_meta.file_type().is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "compact path is not a regular file",
+                        ));
+                    }
+                    if ro_meta.nlink() > 1 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "compact file has multiple hard links",
+                        ));
+                    }
+                    let existing_mode = ro_meta.permissions().mode() & 0o777;
+                    if !recovery_mode_allowed(existing_mode, source_mode) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "compact file grants access beyond journal",
+                        ));
+                    }
+                    if source_mode & 0o070 != 0 && ro_meta.gid() != source_gid && !mismatched_mode_allowed(existing_mode, source_mode) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "compact file group does not match journal",
+                        ));
+                    }
+                    let (ro_dev, ro_ino) = (ro_meta.dev(), ro_meta.ino());
+                    ro.set_permissions(std::fs::Permissions::from_mode(existing_mode | 0o200))?;
+                    let reopened = reuse.open(path)?;
+                    let new_meta = reopened.metadata()?;
+                    if new_meta.dev() != ro_dev || new_meta.ino() != ro_ino {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "compact path changed during recovery",
+                        ));
+                    }
+                    drop(ro);
+                    (reopened, true)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let file_meta = file.metadata()?;
+        let existing_mode = file_meta.permissions().mode() & 0o777;
+        let mut mode = source_mode;
+        if source_mode & 0o070 != 0 && file_meta.gid() != source_gid {
+            if reused && !mismatched_mode_allowed(existing_mode, source_mode) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "compact file group does not match journal",
+                ));
+            }
+            mode &= !0o070;
+        }
+        // Clear any leftover bytes while the file still has its restricted mode,
+        // before widening permissions via fchmod.
+        if reused {
+            file.set_len(0)?;
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    if reused {
+        file.set_len(0)?;
+    }
+    Ok(file)
 }
 
 /// Makes the creation or renaming of `path` durable. Only Unix can open a

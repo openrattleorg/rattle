@@ -3,7 +3,9 @@
 
 use crate::fixture::{accepted, core, core_listing, listing, resolve};
 use limits::Limit;
-use resolve::{BuildTarget, Error, ForeignError, ImplError, Interface};
+use resolve::{
+    BuildTarget, Error, Expectation, ForeignError, ImplError, Interface, test_expectation,
+};
 
 fn assert_refused(text: &str, expected: Error) {
     let (_definitions, errors) = resolve("app", text, &[core()]);
@@ -137,6 +139,12 @@ fn a_variant_is_as_visible_as_its_enum() {
         "mod m { enum E { A } pub use self::E::*; } use m::A;",
         Error::Private,
     );
+}
+
+#[test]
+fn a_repr_is_not_both_rusts_and_cs() {
+    assert_refused("#[repr(Rust, C)] struct S;", Error::Unsupported(resolve::Feature::Repr));
+    assert_refused("#[repr(u8, Rust)] enum E { A }", Error::Unsupported(resolve::Feature::Repr));
 }
 
 #[test]
@@ -391,6 +399,108 @@ fn cyclic_constants_through_types() {
 }
 
 #[test]
+fn features_of_the_cpu_change_nothing() {
+    for text in [
+        "#[target_feature(enable = \"sha,sse2\")] fn f() {} fn g() { f() }",
+        "#[target_feature(enable = \"sha\", enable = r\"sse2\")] unsafe fn f() {}",
+        "struct S; impl S { #[target_feature(enable = \"avx2\")] fn f(&self) {} }",
+    ] {
+        assert_accepted(text);
+    }
+    for text in [
+        "#[target_feature] fn f() {}",
+        "#[target_feature()] fn f() {}",
+        "#[target_feature = \"sha\"] fn f() {}",
+        "#[target_feature(\"sha\")] fn f() {}",
+        "#[target_feature(enable)] fn f() {}",
+        "#[target_feature(enable = 1)] fn f() {}",
+        "#[target_feature(disable = \"sha\")] fn f() {}",
+        "#[target_feature(enable = \"sha\", junk)] fn f() {}",
+    ] {
+        assert_refused(text, Error::MalformedAttribute);
+    }
+    assert_refused("#[target_feature(enable = \"sha\")] struct S;", Error::MisplacedAttribute);
+}
+
+#[test]
+fn raw_strings_in_attributes_and_abis() {
+    for text in [
+        "unsafe extern \"C\" { #[link_name = r\"C\"] fn puts(p: *const u8) -> i32; }",
+        "unsafe extern r\"C\" { fn abs(x: i32) -> i32; }",
+        "unsafe extern r\"Rattle\" { fn linked(); }",
+        "extern r\"C\" fn callback() {}",
+        "#[test] #[should_panic = r\"boom\"] fn t() {}",
+        "#[test] #[should_panic(expected = r\"boom\")] fn t() {}",
+        "#[rust_path = r\"a\"] extern r\"Rust\" { #[rust_name = r\"other\"] fn f(); }",
+        "#[unsafe(export_name = r\"exported\")] extern r\"C\" fn exported() {}",
+        "#![edition = r\"2026\"] #![targets(r\"x86_64-linux\")]",
+    ] {
+        assert_accepted(text);
+    }
+    accepted(
+        "core",
+        "#[lang = r\"prelude\"] pub mod prelude {}",
+        &[],
+    );
+    accepted(
+        "std",
+        "#[intrinsic = r\"abort\"] fn f() -> !;",
+        &[core()],
+    );
+    accepted(
+        "core",
+        "#[lang = r\"prelude\"] pub mod prelude {} #[system_call = r\"report\"] unsafe fn f(text: *const u8, size: usize) -> isize;",
+        &[],
+    );
+}
+
+#[test]
+fn raw_strings_still_check_their_text() {
+    assert_refused(
+        "unsafe extern \"C\" { #[link_name = r\"two words\"] fn spaced(); }",
+        Error::MalformedAttribute,
+    );
+    assert_refused(
+        "#[rust_path = r\"a::<u8>\"] extern r\"Rust\" {}",
+        Error::MalformedAttribute,
+    );
+    assert_refused(
+        "extern r\"sysv64\" {}",
+        Error::Unsupported(resolve::Feature::Abi),
+    );
+    assert_refused(
+        "extern r\"Rattle\" {}",
+        Error::Foreign(resolve::ForeignError::SafeExtern),
+    );
+    assert_refused(
+        "extern r\"sysv64\" fn other() {}",
+        Error::Unsupported(resolve::Feature::FunctionAbi),
+    );
+    assert_refused("#![edition = r\"2016\"]", Error::UnknownEdition);
+    assert_refused("#![targets(r\"wasm64\")]", Error::UnknownTarget);
+}
+
+#[test]
+fn raw_should_panic_keeps_backslashes() {
+    let file = crate::fixture::parsed("#[test] #[should_panic = r\"a\\nb\"] fn t() {}");
+    let item = file.file().items().element(0);
+    match test_expectation(item) {
+        Ok(Some(Expectation::Panics(bytes))) => {
+            assert_eq!(bytes, vec![b'a', b'\\', b'n', b'b']);
+        }
+        _ => panic!("a raw message is not unescaped"),
+    }
+    let file = crate::fixture::parsed("#[test] #[should_panic = \"a\\nb\"] fn t() {}");
+    let item = file.file().items().element(0);
+    match test_expectation(item) {
+        Ok(Some(Expectation::Panics(bytes))) => {
+            assert_eq!(bytes, vec![b'a', b'\n', b'b']);
+        }
+        _ => panic!("an ordinary message is unescaped"),
+    }
+}
+
+#[test]
 fn repeated_members() {
     assert_refused(
         "struct S; impl S { fn m(&self) {} } impl S { fn m(self) {} }",
@@ -536,6 +646,17 @@ fn intrinsics() {
     let text = "#[intrinsic = \"abort\"] fn f() -> !;";
     assert_refused(text, Error::OnlyInLibrary);
     accepted("std", text, &[core()]);
+}
+
+#[test]
+fn system_calls_have_a_crate_of_their_own() {
+    let text = "#[system_call = \"mmap\"] unsafe fn f(size: usize) -> isize;";
+    assert_refused(text, Error::OnlyInLibrary);
+    accepted("linux_calls", text, &[core()]);
+
+    // It has no other right of the library.
+    let (_definitions, errors) = resolve("linux_calls", "#[default_in_dyn] trait Shape {}", &[core()]);
+    assert_eq!(errors.first().map(|it| it.error), Some(Error::OnlyInLibrary));
 }
 
 #[test]

@@ -5,6 +5,8 @@ module
 public import PTXModel.Grid
 public import PTXModel.RaceCheck
 public import PTXModel.Barrier
+import PTXModel.EmittedLaunch
+import PTXModel.EmittedLaunchTests
 
 public section
 
@@ -70,10 +72,45 @@ private def escapeJsonString (s : String) : String :=
     | '\\' => acc ++ "\\\\"
     | '\n' => acc ++ "\\n"
     | '\r' => acc ++ "\\r"
-    | _ => acc.push c) ""
+    | _ => if c.toNat < 32 then acc ++ "\\u" ++ ((toHex8 (UInt32.ofNat c.toNat)).drop 4).toString
+           else acc.push c) ""
 
 private def jsonError (msg : String) : String :=
   "{\"ok\":false,\"error\":\"" ++ escapeJsonString msg ++ "\"}"
+
+private def parseEmittedArg (s : String) : Option EmittedLaunch.Argument :=
+  match s.splitOn ":" with
+  | ["u64", raw] => do
+    let n ← raw.toNat?
+    if n < 2^64 then some (.u64 (BitVec.ofNat 64 n)) else none
+  | ["u32", raw] => do
+    let n ← parseUInt32Dec raw
+    some (.u32 (BitVec.ofNat 32 n.toNat))
+  | ["f32", raw] => (parseUInt32Hex raw).map (fun bits => .f32 (Float32.ofBits bits))
+  | _ => none
+
+private def parseEmittedBuffer (s : String) : Option EmittedLaunch.Buffer := do
+  let [base, values] := s.splitOn ":" | none
+  return { base := ← base.toNat?, cells := (← parseFloat32Csv values).toArray }
+
+private def runEmittedArgs (args : List String) : IO (Except String String) := do
+  let file :: entry :: grid :: block :: budget :: params :: buffers := args
+    | return .error "expected --emitted FILE ENTRY BLOCKS THREADS STEPS ARGS [BASE:HEX_CSV ...]"
+  let (some blocks, some threads) := (grid.toNat?, block.toNat?) | return .error "bad launch size"
+  let some steps := budget.toNat? | return .error "invalid step budget"
+  let some params := (if params == "-" then [] else params.splitOn ",").mapM parseEmittedArg
+    | return .error "wrong parameters: expected u64:DEC, u32:DEC or f32:HEX arguments"
+  let some buffers := buffers.mapM parseEmittedBuffer
+    | return .error "invalid mapped buffer: expected BASE:HEX_CSV"
+  try
+    let source ← IO.FS.readFile file
+    let cfg : EmittedLaunch.Config := { blocks, threads, steps, args := params.toArray, buffers := buffers.toArray }
+    return do
+      let result ← EmittedLaunch.run source entry cfg
+      let out := String.intercalate "," (result.buffers.toList.map (fun b => formatJsonOut b.toList))
+      pure s!"\{\"ok\":true,\"verdict\":\"this launch of this kernel showed no race in the model\",\"events\":{result.trace.size},\"buffers\":[{out}]}"
+  catch e =>
+    return .error s!"could not read PTX: {e}"
 
 private def perThreadFuel : Nat := 32
 private def ctaPhaseFuel : Nat := 64
@@ -194,11 +231,12 @@ private def runSelfTest : IO UInt32 := do
   let okMixAtom := match runCtaPhased mixedAtomicConflictCode 2 [0.0] [] [0] ctaPhaseFuel ctaMaxPhases with
     | .ok res => !checkPhaseRaceFree res.trace
     | .error _ => false
-  if ok5 && ok0 && okRnd && okRace && okHex && okReduce && okDiv && okMismatch && okCtaRace && okAtom && okMixAtom then
+  let okEmitted ← EmittedLaunch.cliTest
+  if ok5 && ok0 && okRnd && okRace && okHex && okReduce && okDiv && okMismatch && okCtaRace && okAtom && okMixAtom && okEmitted then
     IO.println "{\"ok\":true,\"self_test\":\"passed\"}"
     pure 0
   else
-    IO.eprintln s!"self-test failed: ok5={ok5} ok0={ok0} okRnd={okRnd} okRace={okRace} okHex={okHex} okReduce={okReduce} okDiv={okDiv} okMismatch={okMismatch} okCtaRace={okCtaRace} okAtom={okAtom} okMixAtom={okMixAtom}"
+    IO.eprintln s!"self-test failed: ok5={ok5} ok0={ok0} okRnd={okRnd} okRace={okRace} okHex={okHex} okReduce={okReduce} okDiv={okDiv} okMismatch={okMismatch} okCtaRace={okCtaRace} okAtom={okAtom} okMixAtom={okMixAtom} okEmitted={okEmitted}"
     pure 1
 
 private partial def runStdinLoop (stdin : IO.FS.Stream) (hadError : Bool) : IO UInt32 := do
@@ -222,6 +260,14 @@ private partial def runStdinLoop (stdin : IO.FS.Stream) (hadError : Bool) : IO U
 public def main (args : List String) : IO UInt32 := do
   match args with
   | ["--self-test"] => runSelfTest
+  | "--emitted" :: rest =>
+    match ← runEmittedArgs rest with
+    | .ok out =>
+      IO.println out
+      pure 0
+    | .error msg =>
+      IO.println (jsonError msg)
+      pure 1
   | "--reduce" :: rest =>
     match runReduceArgs rest with
     | .ok out =>

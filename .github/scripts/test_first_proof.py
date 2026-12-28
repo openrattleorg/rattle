@@ -1,10 +1,23 @@
 """Tests for first_proof.py's matching; the antt runs themselves are in antt.yml and macos-build.yml."""
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import first_proof as F
 
 
 class Matching(unittest.TestCase):
+    def test_windows_mount_is_valid_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "antt-project.json"
+            project.write_bytes((F.PROJECT / project.name).read_bytes())
+            path = r"C:\Users\dev\my project\antt\lib"
+            F.mount_library(project, path)
+            config = json.loads(project.read_text(encoding="utf-8"))
+            self.assertEqual(config["mounts"]["std"], path)
+            self.assertEqual(config["name"], "first")
+
     def test_timing_matches_any_time(self):
         self.assertEqual(F.missing(["x: done in 0.02 s"], "x: done in 13.5 s\n"), [])
 

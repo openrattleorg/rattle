@@ -1,0 +1,35 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program with no foreign code. Each function that it imports is one that another of its crates exports.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Big { pub words: [u64; 5], pub last: f64 }
+
+// It uses nothing of the crate by its path, and the link needs it all the same.
+use exporting as _;
+
+unsafe extern "C" {
+    fn my_shim_add(a: *mut i32, b: i32) -> *mut i32;
+    safe fn many(a: u64, b: f64, c: u8, big: Big, d: u64, e: u64, f: u64, g: u64, h: i16, i: f32) -> Big;
+    safe fn twice(f: extern "C" fn(i32) -> i32, x: i32) -> i32;
+    safe fn text(all: &[u8], count: &mut usize);
+}
+
+extern "C" fn plus_three(x: i32) -> i32 { x + 3 }
+
+fn main() {
+    let sum = unsafe { Box::from_raw(my_shim_add(Box::into_raw(Box::new(40)), 2)) };
+    println!("{}", *sum);
+    let big = many(1, 0.5, 255, Big { words: [1, 2, 3, 4, 5], last: 0.25 }, 10, 20, 30, 40, -7, 1.5);
+    println!("{:?} {}", big.words, big.last);
+    println!("{}", twice(plus_three, 10));
+    let again: extern "C" fn(extern "C" fn(i32) -> i32, i32) -> i32 = twice;
+    println!("{}", again(plus_three, 20));
+    let mut count = 0;
+    text("hello from the other crate".as_bytes(), &mut count);
+    println!("{count}");
+    let other = std::thread::spawn(|| twice(plus_three, 1)).join();
+    println!("{other}");
+}

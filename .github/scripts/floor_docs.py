@@ -4,7 +4,9 @@ SECURITY.yaml, PRIVACY.yaml, ARCHITECTURE.yaml, CICD.yaml, LINT-RULES.yaml
 and OPERATIONS.yaml each hold `enforcement:` (rule key -> refs) and `body:`
 (rule key -> the rule in words). A rule with no ref, a ref with no rule, or a
 ref that does not resolve (same forms as MISTAKES.yaml: test:PATH::NAME,
-gate:PATH, lint:PATH, workflow:PATH::STEP, RT-/OPT- id) fails. So do UPSTREAM.yaml,
+gate:PATH, lint:PATH, workflow:PATH::STEP, RT-/OPT- id) fails. So does a rule
+whose only refs are workflow steps that need a secret: GitHub skips such a step,
+and shows it green, where the secret is not set. So do UPSTREAM.yaml,
 OWNERSHIP.yaml and UI-DESIGN.yaml. Each document in REQUIRED must exist and
 name itself in a `document:` line, none in RETIRED may come back,
 DEVELOPMENT-CHECKS.yaml must list every check script in .github/scripts, and
@@ -18,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mistakes import resolve  # noqa: E402
+from mistakes import resolve, unquote  # noqa: E402
 
 DOCS = ("SECURITY.yaml", "PRIVACY.yaml", "ARCHITECTURE.yaml", "CICD.yaml", "LINT-RULES.yaml", "OPERATIONS.yaml",
         "UPSTREAM.yaml", "OWNERSHIP.yaml", "UI-DESIGN.yaml")
@@ -31,7 +33,7 @@ REQUIRED = ("FOLDER", "ARCHITECTURE", "README", "DOCUMENTATION", "TODO", "AUDIT"
             "PROVIDER-SETUP", "DECISIONS", "PERFORMANCE", "REDTEST-RESUME")
 
 # Documents that are gone, and the one that holds their subject now.
-RETIRED = {"AUDIT-LOCK": "AUDIT"}
+RETIRED = {"AUDIT-LOCK": "AUDIT", "MYTHOS-QUESTIONS": "HIGHER-MODEL-OPINION"}
 
 
 def listed_scripts(text):
@@ -103,6 +105,37 @@ def parse(text):
     return enforcement, body
 
 
+SECRET = r"secrets(?:\.|\[['\"])(?!GITHUB_TOKEN\b)"
+
+
+def env_names(text, indent):
+    """The names that the env block at this indent sets, each with whether its value is a secret."""
+    pad = " " * indent
+    block = re.search(rf"(?m)^{pad}env:[ ]*(?:#.*)?\n((?:{pad}  .*\n|[ ]*\n)+)", text + "\n")
+    names = re.findall(rf"(?m)^{pad}  ['\"]?([\w-]+)['\"]?:(.*)$", block[1]) if block else []
+    return {name: bool(re.search(SECRET, value)) for name, value in names}
+
+
+def needs_a_secret(ref, root):
+    """Whether a ref is a workflow step that uses a secret, itself or through its job's or workflow's env."""
+    path, _, name = ref.removeprefix("workflow:").partition("::")
+    if not ref.startswith("workflow:") or not name or not (root / path).is_file():
+        return False
+    top, *jobs = re.split(r"(?m)^jobs:\n", (root / path).read_text(encoding="utf-8"), maxsplit=1)
+    for job in re.split(r"(?m)^(?=  [\w-]+:)", "".join(jobs)):
+        head, *steps = re.split(r"(?m)^(?=      - )", job)
+        given = env_names(top, 0) | env_names(head, 4)  # the job's value wins, whichever of them is a secret
+        for step in steps:
+            named = re.search(r"(?m)^(?:      - |        )name: (.+)$", step)
+            if not named or unquote(named[1].strip()) != name:
+                continue
+            # Only the step's own env sets a name anew: a key under `with` is an input of the action.
+            now = given | env_names(step.replace("      - ", "        ", 1), 8)
+            if re.search(SECRET, step) or any(hidden and re.search(rf"\b{re.escape(n)}\b", step) for n, hidden in now.items()):
+                return True
+    return False
+
+
 def check(root, required=REQUIRED):
     problems = []
     for name in required:
@@ -132,6 +165,8 @@ def check(root, required=REQUIRED):
                 p = resolve(r, root)
                 if p:
                     problems.append(f"{name}: {k}: {p}")
+            if refs and all(needs_a_secret(r, root) for r in refs):
+                problems.append(f"{name}: {k}: its only check is a workflow step that needs a secret, and is skipped without it")
     return problems
 
 

@@ -422,9 +422,9 @@ const SOURCE_STAMP: &str = env!("ANTT_SOURCE_STAMP");
 const SOURCE_STAMP: &str = antt_source_stamp::SOURCE_STAMP;
 
 /// The crates whose sources [`SOURCE_STAMP`] covers.
-#[cfg(all(test, not(bazel_build)))]
+#[cfg(all(test, not(bazel_build), any(target_os = "linux", target_os = "macos")))]
 const SOURCE_STAMP_CRATES: &str = env!("ANTT_SOURCE_STAMP_CRATES");
-#[cfg(all(test, bazel_build))]
+#[cfg(all(test, bazel_build, any(target_os = "linux", target_os = "macos")))]
 const SOURCE_STAMP_CRATES: &str = antt_source_stamp::SOURCE_STAMP_CRATES;
 
 /// Which build this process is, for the cache, and why it could not be told if it could not: a
@@ -4624,9 +4624,17 @@ fn derived_answers(g: &Globals, sd: &crate::elab::derived::SortDerived) -> Resul
             }
         }
     }
+    // (no sort of a signature with an index has the two `by_fields`)
+    let indexed = decl.sorts.iter().any(|it| it.nindices > 0);
     match (sd.is_set, sd.no_confusion) {
+        _ if indexed && (sd.is_set.is_some() || sd.discrete.is_some()) => {
+            return Err(format!(
+                "`set_by_fields` or `discrete_by_fields` is given for `{sort}`, whose signature has an index"
+            ));
+        }
         (Some(d), Some(_)) => named(d, "set_by_fields".to_string())?,
         (None, None) => {}
+        (None, Some(_)) if indexed => {}
         _ => {
             return Err(format!(
                 "of `{sort}`, `set_by_fields` and `NoConfusion` are not both given"

@@ -1235,7 +1235,7 @@ pub enum Head {
     /// `Y.NoConfusion`, `Y.no_confusion`, `Y.diag`, `Y.ap_c`, `Y.tail_c_d`, `Y.Below`, `Y.below`,
     /// `Y.rec_below`, `Y.set_by_fields`, `Y.discrete_by_fields` — a definition the elaborator derives
     /// for data sort `Y` (spec §6.7, Appendix B): resolved by the sort; whether it exists for
-    /// that sort (not for an indexed family or a HIT) is for elaboration to say
+    /// that sort (none for a HIT, no `by_fields` for an indexed family) is for elaboration to say
     Derived(Box<DerivedFor>),
     /// TRANSIENT, mixfix resolution only: the `k`-th name an `open` of this file brought in, met
     /// as an operator. The scope checker rewrites it into [`Head::ProjOf`] before the sequence is

@@ -56,7 +56,7 @@ def check(ok, what):
 
 
 def run(chrome, directory):
-    build(HERE / "examples/motion.rs", directory / "motion.wasm")
+    build(HERE / "examples/motion.rt", directory / "motion.wasm")
     wasm = base64.b64encode((directory / "motion.wasm").read_bytes()).decode()
     ui_js = (HERE / "src/ui.js").read_text(encoding="utf-8")
 

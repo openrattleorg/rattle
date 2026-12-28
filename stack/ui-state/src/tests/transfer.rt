@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+use crate::events::data::{Drag, DragKind, Modifiers};
+use crate::events::{Control, Event};
+use crate::files::{read_all, MemoryFiles};
+use crate::runtime::{App, Outbox, Runtime};
+use crate::transfer::{source, target, Effect, Transfer};
+use ui::element::{Element, Node};
+
+fn el(tag: &str, attrs: &[(&str, &str)], children: Vec<Element>) -> Element {
+    let mut node = Node::new(tag).unwrap();
+    for (name, value) in attrs {
+        node = node.attr(name, value).unwrap();
+    }
+    Element::node(node.with_children(children).unwrap())
+}
+
+/// A drop zone that reads every file dropped on it. The renderer's files
+/// are in the state, as a renderer would hand them over.
+struct Uploads;
+
+struct Shelf {
+    source: MemoryFiles,
+    read: Vec<(String, Vec<u8>)>,
+}
+
+impl App for Uploads {
+    type State = Shelf;
+    type Msg = ();
+
+    fn view(shelf: &Shelf) -> Element {
+        let names = shelf.read.iter().map(|(name, _)| el("li", &[], vec![Element::text(name)])).collect();
+        el(
+            "div",
+            &[("data-drop-accept", "files"), ("data-on-drop", "dropped")],
+            vec![el("p", &[], vec![Element::text("Drop files here")]), el("ul", &[], names)],
+        )
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+
+    fn update(_: &mut Shelf, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(shelf: &mut Shelf, name: &str, event: Event<'_>, control: &mut Control, _: &mut Outbox<()>) {
+        if let (Event::Drag(DragKind::Drop, drag), "dropped") = (event, name) {
+            control.prevent_default();
+            for file in drag.transfer.files() {
+                let bytes = read_all(&mut shelf.source, file, 1 << 20).unwrap();
+                shelf.read.push((file.name.clone(), bytes));
+            }
+        }
+    }
+}
+
+#[test]
+fn two_dropped_files_are_read_by_name_and_bytes() {
+    let mut files = MemoryFiles::new();
+    let notes = files.add("notes.txt", "text/plain", b"buy milk\n");
+    let logo = files.add("logo.png", "image/png", &[0x89, b'P', b'N', b'G', 0, 255]);
+    let mut app = Runtime::<Uploads>::new(Shelf { source: files, read: Vec::new() });
+    let transfer = Transfer::new().file(notes).file(logo);
+    // Dropped on the paragraph inside the zone: the zone takes it.
+    let over = target(app.shown(), &[0], &transfer);
+    assert_eq!(over, Some((vec![], Effect::Copy)));
+    let drag = Drag { x: 4.0, y: 4.0, transfer: &transfer, modifiers: Modifiers::default() };
+    let result = app.event_at(&[0], Event::Drag(DragKind::Drop, drag));
+    assert!(result.control.default_prevented(), "the zone took the drop");
+    assert!(result.patches.unwrap().len() > 0, "the list shows what was read");
+    let read = &app.state().read;
+    assert_eq!(
+        read,
+        &vec![("notes.txt".to_string(), b"buy milk\n".to_vec()), ("logo.png".to_string(), vec![0x89, b'P', b'N', b'G', 0, 255])]
+    );
+}
+
+#[test]
+fn a_drag_source_offers_its_attributes_as_data() {
+    let tree = el(
+        "ul",
+        &[],
+        vec![el(
+            "li",
+            &[("draggable", "true"), ("data-drag-text", "Milk"), ("data-drag-card", "42"), ("data-drag-effect", "move")],
+            vec![el("span", &[], vec![Element::text("Milk")])],
+        )],
+    );
+    let (at, transfer) = source(&tree, &[0, 0]).expect("the span is inside a draggable item");
+    assert_eq!(at, vec![0]);
+    assert_eq!(transfer.types(), ["text/plain", "application/x-rattle-card"]);
+    assert_eq!(transfer.get("TEXT/PLAIN"), Some("Milk"));
+    assert_eq!(transfer.get("application/x-rattle-card"), Some("42"));
+    assert_eq!(transfer.allowed(), [Effect::Move]);
+    let again = Transfer::new().with("text/plain", "Bread").with("Text/Plain", "Milk");
+    assert_eq!((again.types(), again.get("text/plain")), (vec!["text/plain"], Some("Milk")), "a kind given twice keeps the last");
+    assert_eq!(source(&tree, &[]), None, "the list is not draggable");
+    assert_eq!(source(&tree, &[0, 0, 0]), None, "a path ending on text is no element");
+    assert_eq!(source(&tree, &[3]), None, "a path off the tree");
+}
+
+#[test]
+fn the_nearest_zone_that_takes_the_drag_and_allows_its_effect_wins() {
+    let tree = el(
+        "div",
+        &[("data-drop-accept", "text/*")],
+        vec![
+            el("div", &[("data-drop-accept", ".png, image/jpeg"), ("data-drop-effect", "move")], vec![el("p", &[], vec![])]),
+            el("div", &[("data-drop-accept", "application/json"), ("data-drop-effect", "teleport")], vec![]),
+        ],
+    );
+    let mut files = MemoryFiles::new();
+    let png = Transfer::new().file(files.add("a.PNG", "", b"x"));
+    assert_eq!(target(&tree, &[0, 0], &png), Some((vec![0], Effect::Move)), "by extension, case ignored");
+    let jpeg = Transfer::new().file(files.add("b", "image/jpeg", b"x"));
+    assert_eq!(target(&tree, &[0, 0], &jpeg), Some((vec![0], Effect::Move)), "by media type");
+    let text = Transfer::new().with("text/html", "<b>x</b>");
+    assert_eq!(target(&tree, &[0, 0], &text), Some((vec![], Effect::Copy)), "the inner zone passes it outward");
+    assert_eq!(target(&tree, &[0], &png.clone().allow(&[Effect::Copy])), None, "move not allowed, and the outer zone takes text only");
+    let json = Transfer::new().with("application/json", "{}");
+    assert_eq!(target(&tree, &[1], &json), None, "an unknown effect takes nothing");
+    let pdf = Transfer::new().file(files.add("c.pdf", "application/pdf", b"x"));
+    assert_eq!(target(&tree, &[0, 0], &pdf), None);
+    assert_eq!(target(&tree, &[0, 0], &Transfer::new()), None, "an empty drag");
+    let files_only = el("div", &[("data-drop-accept", "files")], vec![]);
+    assert_eq!(target(&files_only, &[], &text), None, "a files zone takes no text");
+    assert_eq!(target(&files_only, &[], &pdf), Some((vec![], Effect::Copy)));
+}

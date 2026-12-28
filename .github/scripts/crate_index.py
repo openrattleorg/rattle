@@ -201,6 +201,8 @@ _WINDOWS_FILE_DEVICES = _WINDOWS_DEVICES | frozenset(["conin$", "conout$"])
 # Characters that Windows has no file name with (the backslash and the controls are refused before), and the names of files
 # that `crates.bzl` refuses (`_BUILD_FILES`, in lowercase).
 _WINDOWS_CHARACTERS = re.compile(r'[<>:"|?*]')
+# LIBRAR~1.RT: the form of the second, short name that a Windows disk gives a file with a longer name.
+_WINDOWS_SHORT = re.compile(r"~[0-9]")
 _BAZEL_FILES = frozenset(["build", "build.bazel", "module.bazel", "repo.bazel", "workspace", "workspace.bazel"])
 
 
@@ -1147,10 +1149,12 @@ ARCHIVE_CODES = {
     "zip-name-absolute": ("V5", "refuse", "an entry name that starts with a slash"),
     "zip-name-dots": ("V5", "refuse", "an entry name with a part that is empty, `.`, `..`, or ends in a dot or a space"),
     "zip-name-prefix": ("V5", "refuse", "an entry name that does not start with NAME-VERS/"),
-    "zip-name-windows": ("V5", "refuse", "an entry name that Windows cannot have: a device name (CON, NUL, COM1), one of < > : \" | ? *, or a part that starts with a space"),
+    "zip-name-windows": ("V5", "refuse", "an entry name that Windows cannot have or reads as another: a device name (CON, NUL, COM1), one of "
+                         "< > : \" | ? *, a part that starts with a space, or a short name (LIBRAR~1.RT)"),
+    "zip-name-git": ("V5", "refuse", "an entry named .git, or in a folder of that name"),
     "zip-name-bazel": ("V5", "refuse", "an entry named like a file for Bazel: BUILD, BUILD.bazel, MODULE.bazel, REPO.bazel, WORKSPACE, WORKSPACE.bazel or *.bzl"),
     "zip-name-depth": ("V5", "refuse", "an entry more than 16 folders below NAME-VERS/"),
-    "zip-name-duplicate": ("V5", "refuse", "two entries with one name, also after case folding"),
+    "zip-name-duplicate": ("V5", "refuse", "two entries, or two folders, with one name, also after case folding"),
     "zip-name-conflict": ("V5", "refuse", "an entry that is a file and also a folder of another entry"),
     "zip-symlink": ("V5", "refuse", "an entry that is a symbolic link"),
     "zip-special": ("V5", "refuse", "an entry that is not a plain file or a folder, or whose name and mode disagree"),
@@ -1298,6 +1302,12 @@ def _name_parts(entry, prefix):
             raise _no("zip-name-form", "%s has a part of %d bytes, and a part has at most %d" % (entry.where(), len(part), MOST_PART_BYTES))
         if _WINDOWS_CHARACTERS.search(part) or part[0] == " " or part.split(".")[0].rstrip(" ").lower() in _WINDOWS_FILE_DEVICES:
             raise _no("zip-name-windows", "%s has the part %s, which Windows cannot have in a name" % (entry.where(), q(part)))
+        if _WINDOWS_SHORT.search(part):
+            raise _no("zip-name-windows", "%s has the part %s, which Windows may take for the short name of another file" % (
+                entry.where(), q(part)))
+        if part.lower() == ".git":
+            raise _no("zip-name-git", "%s has the part %s, and git reads the folder that holds one as a repository" % (
+                entry.where(), q(part)))
         if part.lower() in _BAZEL_FILES or part.lower().endswith(".bzl"):
             raise _no("zip-name-bazel", "%s has the part %s, a name that Bazel reads as a build file" % (entry.where(), q(part)))
     if len(parts) - 1 - (0 if entry.is_dir else 1) > MOST_FOLDERS_DEEP:
@@ -1371,6 +1381,16 @@ def _names(entries):
         below = bisect.bisect_left(keys, key + "/")
         if below < len(keys) and keys[below].startswith(key + "/"):
             raise _no("zip-name-conflict", "%s is a file, and also the folder of %s" % (entry.where(), seen[keys[below]].where()))
+    # Two folders of one name, if case is ignored: `src/lib.rt` beside `SRC/more.rt`. Entries that share a folder are
+    # neighbors when sorted by their folded parts, so neighbors are enough, and no string is made for a prefix.
+    ordered = sorted(seen.values(), key=lambda entry: [part.casefold() for part in entry.parts])
+    for one, two in zip(ordered, ordered[1:]):
+        for a, b in zip(one.parts, two.parts):
+            if a.casefold() != b.casefold():
+                break
+            if a != b:
+                raise _no("zip-name-duplicate", "%s is in the folder %s and %s is in %s, which are one folder if case is ignored" % (
+                    one.where(), q(a), two.where(), q(b)))
 
 
 def _local(data, entries, directory):
@@ -1539,7 +1559,8 @@ _GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
 _REDIRECTS = (301, 302, 303, 307, 308)
 _TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 _STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([0-9]{3})(?: [\x20-\x7e]*)?")
-_HEADER_LINE = re.compile(rb"(" + _TOKEN + rb"):[ \t]*([\x20-\x7e\t]*?)[ \t]*")
+# The spaces around a value are taken off after the match, so the pattern reads a line in one pass.
+_HEADER_LINE = re.compile(rb"(" + _TOKEN + rb"):([\x20-\x7e\t]*)")
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 _QUERY = re.compile(r"(?:[A-Za-z0-9._~&=+-]|%[0-9A-Fa-f]{2})*")  # of a redirect only; a url of the index has none
 
@@ -1733,7 +1754,7 @@ class Download:
             header = _HEADER_LINE.fullmatch(line)
             if not header:
                 raise _no("dl-response", "a header line of the answer is not `name: value`")
-            headers.setdefault(header.group(1).lower().decode("ascii"), []).append(header.group(2).decode("ascii"))
+            headers.setdefault(header.group(1).lower().decode("ascii"), []).append(header.group(2).strip(b" \t").decode("ascii"))
         return int(found.group(1)), headers
 
     def _location(self, host, headers):

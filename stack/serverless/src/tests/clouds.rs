@@ -124,18 +124,23 @@ fn azure_app(calls: Arc<AtomicUsize>) -> Router<Handler> {
             let tags: Vec<&str> = call.request.headers.iter().filter(|(name, _)| name == "X-Tag").map(|(_, value)| value.as_str()).collect();
             Response::text(201, &tags.join("+")).header("Vary", "a").unwrap().header("Vary", "b").unwrap().header("Set-Cookie", "a=1").unwrap()
         }))
-        .route("POST", "/QueueFunction", handler(|call| {
-            let mut response = Response::new(200).header("Content-Type", "application/json").unwrap();
-            response.body = [b"{\"ReturnValue\":", call.body, b"}"].concat();
-            response
-        }))
+}
+
+/// The handler of a queue's trigger, which counts how often it ran.
+fn azure_calls(ran: Arc<AtomicUsize>) -> Router<Handler> {
+    Router::new().route("POST", "/QueueFunction", handler(move |call| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        let mut response = Response::new(200).header("Content-Type", "application/json").unwrap();
+        response.body = [b"{\"ReturnValue\":", call.body, b"}"].concat();
+        response
+    }))
 }
 
 #[test]
 fn azure_sends_each_call_as_json_and_a_bad_event_does_not_end_the_loop() {
     let calls = Arc::new(AtomicUsize::new(0));
     let router = azure_app(calls.clone());
-    let mut host = TcpStream::connect(on_a_port(move |listener| azure::serve(listener, router))).unwrap();
+    let mut host = TcpStream::connect(on_a_port(move |listener| azure::serve(listener, router, azure_calls(Arc::default())))).unwrap();
     let mut call = |request: &str| {
         let (status, headers, body) = exchange(&mut host, request);
         assert_eq!((status, headers), (200, vec![("Content-Type".to_owned(), "application/json".to_owned())]), "{body}");
@@ -178,6 +183,24 @@ fn azure_sends_each_call_as_json_and_a_bad_event_does_not_end_the_loop() {
 }
 
 #[test]
+fn azure_keeps_the_clients_requests_and_the_hosts_calls_in_two_routers() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (router, calls) = (app(Arc::default()), azure_calls(ran.clone()));
+    let mut host = TcpStream::connect(on_a_port(move |listener| azure::serve(listener, router, calls))).unwrap();
+    let queue = r#"{"Data":{"job":"x"},"Metadata":{"DequeueCount":1}}"#;
+    for url in ["https://fn.example/QueueFunction", "/QueueFunction?x=1"] {
+        let (status, _, said) = exchange(&mut host, &trigger("POST", url, "", "\"x\""));
+        let output = field(field(&json::decode(&said).unwrap(), "Outputs"), "res").clone();
+        assert_eq!((status, field(&output, "statusCode")), (200, &Value::Number(404.0)), "{url}");
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    let call = |path: &str| post(path, "Content-Type: application/json\r\n", queue);
+    assert_eq!(exchange(&mut host, &call("/QueueFunction")).0, 200);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_eq!(exchange(&mut host, &call("/echo")).0, 404);
+}
+
+#[test]
 fn a_port_is_read_from_its_variable() {
     assert_eq!(crate::port("SERVERLESS_TEST_NO_SUCH_PORT").unwrap(), None);
     // `PATH` is set everywhere, and is no port.
@@ -204,14 +227,16 @@ mod oracle {
         let path = folder.join("listen.sock");
         let calls = Arc::new(AtomicUsize::new(0));
         let router = app(calls.clone())
+            // A page of the app that has the path of a direct call.
+            .route("POST", "/call", handler(|_| Response::text(200, "a page")))
             .route("GET", "/who", handler(|call| {
                 let fields: Vec<String> = call.request.headers.iter().map(|(name, value)| format!("{name}={value}")).collect();
                 Response::text(200, &fields.join("|"))
-            }))
-            .route("POST", "/call", handler(|call| Response::text(200, &format!("direct {}", call.body.len()))));
+            }));
+        let direct = Router::new().route("POST", "/call", handler(|call| Response::text(200, &format!("direct {}", call.body.len()))));
         let function = {
             let path = path.clone();
-            thread::spawn(move || oracle::serve(&path, router, Some(2)))
+            thread::spawn(move || oracle::serve(&path, router, direct, Some(2)))
         };
         while !path.exists() {
             thread::yield_now();
@@ -251,7 +276,8 @@ mod oracle {
         // The contract's example gives the method another name.
         let example = post("/call", "Fn-Intent: httprequest\r\nFn-Http-Request-Method: POST\r\nFn-Http-Request-Url: /echo\r\n", "four");
         assert_eq!(exchange(&mut agent, &example).2, "four");
-        // A direct call is the app's own.
+        // The gateway's requests go to the app's pages, and a direct call to its own router.
+        assert_eq!(exchange(&mut agent, &gateway("POST", "/call", "", "12345")).2, "a page");
         assert_eq!(exchange(&mut agent, &post("/call", "Fn-Call-Id: 01ABD\r\n", "12345")).2, "direct 5");
         assert_eq!(exchange(&mut agent, &post("/other", "", "")).0, 404);
         drop((silent, agent));

@@ -8,7 +8,10 @@ use crate::programs::{
 };
 use crate::reader::{load_alignment, number, range, section, section_header, section_name, string};
 use base::{ItemId, Name};
-use link::elf::lines::{Position, with_lines};
+use debug_info::{
+    DebugInfo, Encoding, Enum, Field, Function, Shape, Signature, Struct, Tag, Type, Variant,
+};
+use link::elf::lines::with_lines;
 use object::{Contents, Data, Declaration, Definition, Object, Rope, Run, Symbol};
 
 const BUILD_ID: usize = 1;
@@ -173,13 +176,109 @@ fn the_sections_are_as_listed() {
 }
 
 fn with_line_tables(file: &[u8]) -> Option<Vec<u8>> {
-    let positions = vec![Position {
-        name: String::from("function"),
-        file: String::from("src/main.rt"),
-        line: 3,
-        column: 4,
-    }];
-    Some(with_lines(Rope::from_vec(file.to_vec()), &positions, "/work")?.to_vec())
+    let info = DebugInfo {
+        functions: vec![Function {
+            name: String::from("function"),
+            file: String::from("src/main.rt"),
+            line: 3,
+            column: 4,
+            signature: Some(Signature {
+                result: Some(0),
+                parameters: vec![3],
+            }),
+        }],
+        types: types(),
+    };
+    Some(with_lines(Rope::from_vec(file.to_vec()), &info, "/work")?.to_vec())
+}
+
+fn field(name: &str, ty: u32, offset: u64) -> Field {
+    Field {
+        name: String::from(name),
+        ty,
+        offset,
+    }
+}
+
+/// A number, one that nothing mentions, an enum of the number and a pointer to it, and a pointer to a
+/// struct that points to itself. The struct also has an enum with a negative number.
+fn types() -> Vec<Type> {
+    let named = |name: &str, shape: Shape| Type {
+        name: String::from(name),
+        shape,
+    };
+    vec![
+        named("u32", Shape::Scalar(Encoding::Unsigned, 4)),
+        named("unused::Type", Shape::Opaque),
+        named(
+            "std::option::Option<u32>",
+            Shape::Enum(Enum {
+                size: 8,
+                tag: Some(Tag { ty: 0, offset: 0 }),
+                variants: vec![
+                    Variant {
+                        name: String::from("Absent"),
+                        number: Some(0),
+                        fields: Vec::new(),
+                    },
+                    Variant {
+                        name: String::from("Present"),
+                        number: Some(1),
+                        fields: vec![field("__0", 0, 4)],
+                    },
+                ],
+            }),
+        ),
+        named("&app::Node", Shape::Pointer(Some(4))),
+        named(
+            "app::Node",
+            Shape::Struct(Struct {
+                size: 24,
+                fields: vec![field("next", 3, 0), field("value", 2, 8), field("sign", 6, 16)],
+            }),
+        ),
+        named("i16", Shape::Scalar(Encoding::Signed, 2)),
+        named(
+            "app::Sign",
+            Shape::Enum(Enum {
+                size: 2,
+                tag: Some(Tag { ty: 5, offset: 0 }),
+                variants: vec![numbered("Least", 0x8000), numbered("Minus", 0xffff), numbered("Plus", 64)],
+            }),
+        ),
+    ]
+}
+
+fn numbered(name: &str, number: u64) -> Variant {
+    Variant {
+        name: String::from(name),
+        number: Some(number),
+        fields: Vec::new(),
+    }
+}
+
+fn has(section: &[u8], part: &[u8]) -> bool {
+    (0..section.len()).any(|at| section.get(at..at + part.len()) == Some(part))
+}
+
+/// Each type that the function leads to is there once, in the namespaces of its path.
+#[test]
+fn a_debug_build_describes_types() {
+    let with = with_line_tables(&executable("constant", 7)).expect("the linker wrote the file");
+    let entries = section(&with, 17);
+    assert_eq!(number(&entries, 0, 4) + 4, entries.len());
+
+    // A namespace, and a struct of 24 bytes with a field.
+    assert!(has(&entries, b"\x02app\0\x0cNode\0\x18\x0dnext\0"));
+    // The namespaces of another path follow the end of that one's.
+    assert!(has(&entries, b"\x02std\0\x02option\0\x0cOption<u32>\0\x08"));
+    // The variant 1 has a field of the number's type, 4 bytes in.
+    assert!(has(&entries, b"\x0cPresent\0\x08\x0d__0\0"));
+    assert!(has(&entries, b"\x14\x01\x0dPresent\0"));
+    assert!(has(&entries, b"\x06u32\0\x07\x04"));
+    // -32768, -1 and 64, as signed numbers.
+    assert!(has(&entries, b"\x15Least\0\x80\x80\x7e\x15Minus\0\x7f\x15Plus\0\xc0\x00\0"));
+    assert!(!has(&entries, b"unused"));
 }
 
 /// Everything before the header table stays, the first page and every segment included.

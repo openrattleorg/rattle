@@ -39,7 +39,12 @@ fn term_holds(ast: &Ast, t: TmRef, wanted: &dyn Fn(&Tm) -> bool) -> bool {
 
 /// Whether a term that is `wanted` stands in the signature `ty`, in the body of one of `clauses`, or anywhere in their `where` blocks.
 /// A `where` item that is neither a function nor an `open` line counts as holding one.
-fn holds(ast: &Ast, ty: TmRef, clauses: &[Clause], wanted: impl Fn(&Tm) -> bool) -> bool {
+pub(super) fn holds(
+    ast: &Ast,
+    ty: TmRef,
+    clauses: &[Clause],
+    wanted: impl Fn(&Tm) -> bool,
+) -> bool {
     let in_term = |ast: &Ast, t: TmRef| term_holds(ast, t, &wanted);
     let mut todo = vec![(ast, ty, clauses)];
     while let Some((ast, ty, clauses)) = todo.pop() {
@@ -64,16 +69,17 @@ fn holds(ast: &Ast, ty: TmRef, clauses: &[Clause], wanted: impl Fn(&Tm) -> bool)
 mod depth {
     use super::*;
 
+    use crate::elab::shows::matches_sem::scan::holds_an_elim;
     use crate::scope::ClauseLhs;
     use crate::span::Span;
     use crate::tests::clauses_depth::{DEEP, on_a_small_stack};
 
     const AT: Span = Span { start: 0, end: 0 };
 
-    /// A hole is looked for through `where` blocks nested in one another, on a stack that does not
+    /// Holes and eliminators are looked for through nested `where` blocks, on a stack that does not
     /// grow with their number.
     #[test]
-    fn a_hole_is_sought_in_deep_where_blocks_on_a_small_stack() {
+    fn holes_and_eliminators_are_sought_in_deep_where_blocks_on_a_small_stack() {
         fn nested(innermost: Tm) -> Vec<Clause> {
             let clause = |where_| Clause {
                 span: AT,
@@ -110,7 +116,18 @@ mod depth {
                 name: None,
                 contents: None,
             });
-            assert!(holds_a_hole(&ast, ty, &nested(hole.clone())));
+            let clauses = nested(hole);
+            assert!(holds_a_hole(&ast, ty, &clauses));
+            assert!(!holds_an_elim(&ast, ty, &clauses));
+
+            let clauses = nested(Tm::Elim {
+                scrut: None,
+                motives: Vec::new(),
+                cases: Vec::new(),
+            });
+            assert!(holds_an_elim(&ast, ty, &clauses));
+            assert!(!holds_a_hole(&ast, ty, &clauses));
+
             assert!(!holds_a_hole(&ast, ty, &nested(Tm::I)));
             let own_name = Tm::Head(Head::Sibling(crate::token::TokIx(0)));
             assert!(!holds_a_hole(&ast, ty, &nested(own_name)));

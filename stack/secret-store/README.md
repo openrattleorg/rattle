@@ -1,6 +1,6 @@
 # secret-store
 
-Reads a secret from a cloud's secret store, by name and version: AWS Secrets Manager, Google Cloud Secret Manager, Azure Key Vault and the vaults of Oracle Cloud. Tracking: [#1425](https://github.com/openrattleorg/rattle/issues/1425).
+Reads a secret from a cloud's secret store, by name and version: AWS Secrets Manager, Google Cloud Secret Manager, Azure Key Vault and the vaults of Oracle Cloud. Issue: [#1425](https://github.com/openrattleorg/rattle/issues/1425).
 
 ```rust
 use secret_store::{aws::{Config, Store}, Version};

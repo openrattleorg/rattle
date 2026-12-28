@@ -1,0 +1,531 @@
+#![dialect(Rust)]
+
+//! AES-128-GCM and AES-256-GCM (NIST SP 800-38D): encrypt and authenticate in one step, with a 12-byte
+//! nonce and a 16-byte tag. They are `AEAD_AES_128_GCM` and `AEAD_AES_256_GCM` of RFC 5116, and the
+//! ciphers of `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384` (RFC 9846 appendix B.4).
+//!
+//! The shape is the one of [`crate::aead`] (ChaCha20-Poly1305): [`Aes128Gcm::seal`] turns a message into
+//! `ciphertext || tag`, [`Aes128Gcm::open`] checks the tag first and only then decrypts, and the
+//! `_in_place` variants work inside one `Vec<u8>`. The errors are those of `aead`. The difference is that
+//! the key is expanded once, in `new`, and the value is kept: TLS has one for each direction.
+//!
+//! * **Counter mode.** The first counter block is `J0 = nonce || 00000001` (section 7.1, for a 96-bit
+//!   nonce). The data is encrypted with the blocks `nonce || 2`, `nonce || 3`, and so on, the last 4
+//!   bytes a big-endian counter that `inc32` (section 6.2) would wrap at 2^32. The length limit below
+//!   keeps it from ever getting there. The tag is GHASH over the additional data and the ciphertext,
+//!   each padded with zeros to 16 bytes, then the two lengths in bits, XORed with the encryption of `J0`.
+//! * **The nonce** must be different for every message under one key. A repeat lets an attacker forge
+//!   messages and recover the hash key. This code cannot check it. TLS 1.3 builds the nonce from a
+//!   record counter (RFC 9846 section 5.3).
+//! * **Lengths.** A message is at most 2^36 - 32 bytes (`MAX_PLAINTEXT`), so that its counter blocks
+//!   stay below 2^32; the additional data is below 2^61 bytes (2^64 bits, section 5.2.1.1). More is
+//!   [`Error::TooLong`], and nothing is changed. Only the 12-byte nonce and the 16-byte tag exist here:
+//!   other sizes are a source of mistakes and TLS needs neither.
+//! * **A forged or damaged message** is [`Error::Forged`]. The tag is compared with [`crate::ct::eq`],
+//!   so the time does not say how many bytes were right. After any error, the buffer of `open_in_place`
+//!   holds what it held before.
+//! * **Timing.** The cipher ([`crate::aes`]) and the hash ([`crate::ghash`]) have no table and no branch
+//!   that depends on a key, a message or a tag: constant-time by construction, not measured. Nothing
+//!   checks it on the compiled code. The keys are not wiped from memory. No outside review yet.
+
+use crate::aes::Aes;
+use crate::ct;
+use crate::ghash::GHash;
+
+pub use crate::aead::Error;
+
+/// Bytes in the nonce.
+pub const NONCE_LEN: usize = 12;
+/// Bytes in the tag that `seal` appends.
+pub const TAG_LEN: usize = 16;
+/// The longest message in bytes: 2^36 - 32 (SP 800-38D section 5.2.1.1).
+pub const MAX_PLAINTEXT: u64 = (1 << 36) - 32;
+/// The longest additional data in bytes: below 2^64 bits.
+pub const MAX_AAD: u64 = (1 << 61) - 1;
+
+/// The cipher key and `H`, the encryption of the zero block.
+#[derive(Clone)]
+struct Gcm {
+    aes: Aes,
+    h: [u8; 16],
+}
+
+impl Gcm {
+    fn new(aes: Aes) -> Gcm {
+        let h = aes.encrypt_block(&[0u8; 16]);
+        Gcm { aes, h }
+    }
+
+    fn check_lengths(aad: &[u8], text: u64) -> Result<(), Error> {
+        if text > MAX_PLAINTEXT || aad.len() as u64 > MAX_AAD {
+            return Err(Error::TooLong);
+        }
+        Ok(())
+    }
+
+    /// XORs the keystream `E(nonce || 2), E(nonce || 3), ...` into `data`, 4 blocks at a time.
+    fn apply_keystream(&self, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
+        let mut counter = 2u32;
+        for chunk in data.chunks_mut(64) {
+            let mut blocks = [0u8; 64];
+            for slot in 0..4 {
+                let block = &mut blocks[16 * slot..16 * slot + 16];
+                block[..NONCE_LEN].copy_from_slice(nonce);
+                block[NONCE_LEN..].copy_from_slice(&counter.to_be_bytes());
+                counter = counter.wrapping_add(1);
+            }
+            let stream = self.aes.encrypt_blocks(&blocks);
+            for (d, s) in chunk.iter_mut().zip(stream.iter()) {
+                *d ^= s;
+            }
+        }
+    }
+
+    /// The tag over the additional data and the ciphertext (section 7.1).
+    fn tag(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {
+        let mut hash = GHash::new(&self.h);
+        hash.update_padded(aad);
+        hash.update_padded(ciphertext);
+        let mut tag = hash.finish(aad.len() as u64, ciphertext.len() as u64);
+        let mut j0 = [0u8; 16];
+        j0[..NONCE_LEN].copy_from_slice(nonce);
+        j0[15] = 1;
+        let mask = self.aes.encrypt_block(&j0);
+        for (t, m) in tag.iter_mut().zip(mask.iter()) {
+            *t ^= m;
+        }
+        tag
+    }
+
+    fn seal_in_place(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], buf: &mut Vec<u8>) -> Result<(), Error> {
+        Gcm::check_lengths(aad, buf.len() as u64)?;
+        self.apply_keystream(nonce, buf);
+        let t = self.tag(nonce, aad, buf);
+        buf.extend_from_slice(&t);
+        Ok(())
+    }
+
+    fn open_in_place(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], buf: &mut Vec<u8>) -> Result<(), Error> {
+        let Some(text_len) = buf.len().checked_sub(TAG_LEN) else {
+            return Err(Error::TooShort);
+        };
+        Gcm::check_lengths(aad, text_len as u64)?;
+        let (ciphertext, given) = buf.split_at(text_len);
+        let expected = self.tag(nonce, aad, ciphertext);
+        if !ct::eq(&expected, given) {
+            return Err(Error::Forged);
+        }
+        buf.truncate(text_len);
+        self.apply_keystream(nonce, buf);
+        Ok(())
+    }
+}
+
+macro_rules! gcm_type {
+    ($(#[$doc:meta])* $name:ident, $key_len:expr, $new:ident) => {
+        $(#[$doc])*
+        #[derive(Clone)]
+        pub struct $name {
+            gcm: Gcm,
+        }
+
+        impl $name {
+            /// Bytes in the key.
+            pub const KEY_LEN: usize = $key_len;
+
+            /// Expands the key and derives the hash key.
+            pub fn new(key: &[u8; $key_len]) -> $name {
+                $name { gcm: Gcm::new(Aes::$new(key)) }
+            }
+
+            /// Encrypts the message in `buf` and appends the tag: `buf` becomes `ciphertext || tag`,
+            /// 16 bytes longer. On an error `buf` is not changed.
+            pub fn seal_in_place(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], buf: &mut Vec<u8>) -> Result<(), Error> {
+                self.gcm.seal_in_place(nonce, aad, buf)
+            }
+
+            /// Encrypts `plaintext` and returns `ciphertext || tag`.
+            pub fn seal(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+                let mut buf = Vec::with_capacity(plaintext.len() + TAG_LEN);
+                buf.extend_from_slice(plaintext);
+                self.seal_in_place(nonce, aad, &mut buf)?;
+                Ok(buf)
+            }
+
+            /// Checks the tag of the `ciphertext || tag` in `buf`; only if it is right, decrypts,
+            /// removes the tag and leaves the plaintext in `buf`. On any error `buf` is exactly as it
+            /// was: the ciphertext is never decrypted.
+            pub fn open_in_place(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], buf: &mut Vec<u8>) -> Result<(), Error> {
+                self.gcm.open_in_place(nonce, aad, buf)
+            }
+
+            /// Checks the tag of `sealed` (`ciphertext || tag`) and returns the plaintext.
+            pub fn open(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+                let mut buf = sealed.to_vec();
+                self.open_in_place(nonce, aad, &mut buf)?;
+                Ok(buf)
+            }
+        }
+    };
+}
+
+gcm_type!(
+    /// AES-128-GCM: a 16-byte key (`TLS_AES_128_GCM_SHA256`).
+    Aes128Gcm,
+    16,
+    new_128
+);
+gcm_type!(
+    /// AES-256-GCM: a 32-byte key (`TLS_AES_256_GCM_SHA384`).
+    Aes256Gcm,
+    32,
+    new_256
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        s.chunks(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect()
+    }
+
+    /// Either size, as the test needs it.
+    enum Any {
+        K128(Aes128Gcm),
+        K256(Aes256Gcm),
+    }
+
+    impl Any {
+        fn new(key: &[u8]) -> Any {
+            match key.len() {
+                16 => Any::K128(Aes128Gcm::new(key.try_into().unwrap())),
+                32 => Any::K256(Aes256Gcm::new(key.try_into().unwrap())),
+                n => panic!("a key of {n} bytes"),
+            }
+        }
+
+        fn seal(&self, nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, Error> {
+            match self {
+                Any::K128(k) => k.seal(nonce, aad, plain),
+                Any::K256(k) => k.seal(nonce, aad, plain),
+            }
+        }
+
+        fn open(&self, nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+            match self {
+                Any::K128(k) => k.open(nonce, aad, sealed),
+                Any::K256(k) => k.open(nonce, aad, sealed),
+            }
+        }
+
+        fn open_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut Vec<u8>) -> Result<(), Error> {
+            match self {
+                Any::K128(k) => k.open_in_place(nonce, aad, buf),
+                Any::K256(k) => k.open_in_place(nonce, aad, buf),
+            }
+        }
+
+        fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut Vec<u8>) -> Result<(), Error> {
+            match self {
+                Any::K128(k) => k.seal_in_place(nonce, aad, buf),
+                Any::K256(k) => k.seal_in_place(nonce, aad, buf),
+            }
+        }
+    }
+
+    fn nonce(v: &[u8]) -> [u8; 12] {
+        v.try_into().unwrap()
+    }
+
+    fn bytes(seed: u64, n: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// The test cases of "The Galois/Counter Mode of Operation" (McGrew and Viega), which SP 800-38D
+    /// takes over: 1 to 4 for AES-128 and 13 to 16 for AES-256 (the cases with a 12-byte IV; 5 and 6
+    /// and 17 to 18 have other IV sizes). Each is (key, iv, aad, plaintext, ciphertext, tag).
+    const SPEC_CASES: [[&str; 6]; 8] = [
+        ["00000000000000000000000000000000", "000000000000000000000000", "", "", "", "58e2fccefa7e3061367f1d57a4e7455a"],
+        [
+            "00000000000000000000000000000000",
+            "000000000000000000000000",
+            "",
+            "00000000000000000000000000000000",
+            "0388dace60b6a392f328c2b971b2fe78",
+            "ab6e47d42cec13bdf53a67b21257bddf",
+        ],
+        [
+            "feffe9928665731c6d6a8f9467308308",
+            "cafebabefacedbaddecaf888",
+            "",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+             1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
+             21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985",
+            "4d5c2af327cd64a62cf35abd2ba6fab4",
+        ],
+        [
+            "feffe9928665731c6d6a8f9467308308",
+            "cafebabefacedbaddecaf888",
+            "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+             1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
+             21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+            "5bc94fbc3221a5db94fae95ae7121a47",
+        ],
+        [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "000000000000000000000000",
+            "",
+            "",
+            "",
+            "530f8afbc74536b9a963b4f1c4cb738b",
+        ],
+        [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "000000000000000000000000",
+            "",
+            "00000000000000000000000000000000",
+            "cea7403d4d606b6e074ec5d3baf39d18",
+            "d0d1c8a799996bf0265b98b5d48ab919",
+        ],
+        [
+            "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+            "cafebabefacedbaddecaf888",
+            "",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+             1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
+             8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad",
+            "b094dac5d93471bdec1a502270e3cc6c",
+        ],
+        [
+            "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+            "cafebabefacedbaddecaf888",
+            "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+             1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
+             8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+            "76fc6ece0f4e1768cddf8853bb2d551b",
+        ],
+    ];
+
+    #[test]
+    fn the_gcm_spec_test_cases_for_aes_128_and_aes_256() {
+        for (i, c) in SPEC_CASES.iter().enumerate() {
+            let (key, iv, aad, plain) = (unhex(c[0]), nonce(&unhex(c[1])), unhex(c[2]), unhex(c[3]));
+            let mut sealed = unhex(c[4]);
+            sealed.extend_from_slice(&unhex(c[5]));
+            let k = Any::new(&key);
+            assert_eq!(k.seal(&iv, &aad, &plain).unwrap(), sealed, "seal case {i}");
+            assert_eq!(k.open(&iv, &aad, &sealed).unwrap(), plain, "open case {i}");
+        }
+    }
+
+    /// Wycheproof's `aes_gcm_test.json`, the cases with a 12-byte IV: see `wycheproof_aes_gcm.txt`.
+    #[test]
+    fn wycheproof_aes_gcm_valid_cases_are_accepted_and_invalid_ones_refused() {
+        let (mut valid, mut invalid) = ([0u32; 2], [0u32; 2]);
+        for line in include_str!("wycheproof_aes_gcm.txt").lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let f: Vec<&str> = line.split(' ').collect();
+            assert_eq!(f.len(), 8, "{line}");
+            let (id, key, iv, aad, msg, ct, tag, result) = (f[0], unhex(f[1]), nonce(&unhex(f[2])), unhex(f[3]), unhex(f[4]), unhex(f[5]), unhex(f[6]), f[7]);
+            let k = Any::new(&key);
+            let slot = (key.len() == 32) as usize;
+            let mut sealed = ct.clone();
+            sealed.extend_from_slice(&tag);
+            match result {
+                "valid" => {
+                    assert_eq!(k.seal(&iv, &aad, &msg).unwrap(), sealed, "seal tc {id}");
+                    assert_eq!(k.open(&iv, &aad, &sealed).unwrap(), msg, "open tc {id}");
+                    valid[slot] += 1;
+                }
+                "invalid" => {
+                    let mut buf = sealed.clone();
+                    assert_eq!(k.open_in_place(&iv, &aad, &mut buf), Err(Error::Forged), "tc {id} accepted");
+                    assert_eq!(buf, sealed, "tc {id}: the buffer changed");
+                    invalid[slot] += 1;
+                }
+                other => panic!("tc {id}: result {other}"),
+            }
+        }
+        // The counts in the header of the file: nothing was lost on the way.
+        assert_eq!((valid, invalid), ([40, 39], [27, 27]));
+    }
+
+    /// Messages of every length from 0 to 300, with additional data of every length 0 to 40: sealed,
+    /// opened again, in place and not.
+    #[test]
+    fn every_length_up_to_300_is_sealed_and_opened_again() {
+        for key_len in [16usize, 32] {
+            let k = Any::new(&bytes(1, key_len));
+            for len in 0..=300usize {
+                let iv = nonce(&bytes(len as u64, 12));
+                let aad = bytes(len as u64 + 7, len % 41);
+                let plain = bytes(len as u64 + 1000, len);
+                let sealed = k.seal(&iv, &aad, &plain).unwrap();
+                assert_eq!(sealed.len(), len + TAG_LEN);
+                assert_eq!(k.open(&iv, &aad, &sealed).unwrap(), plain, "len {len}");
+                let mut buf = plain.clone();
+                k.seal_in_place(&iv, &aad, &mut buf).unwrap();
+                assert_eq!(buf, sealed);
+                k.open_in_place(&iv, &aad, &mut buf).unwrap();
+                assert_eq!(buf, plain);
+            }
+        }
+    }
+
+    /// The counter, past the first byte and the first 16 bits: 70,000 bytes (4375 blocks) against
+    /// counter mode written out with `u32` arithmetic and one block at a time, and a tag from GHASH
+    /// written out the plain way. The vectors above are too short to carry out of the counter's last byte.
+    #[test]
+    fn the_counter_goes_on_past_255_blocks_and_every_block_gets_its_own() {
+        let key = bytes(40, 16);
+        let k = Any::new(&key);
+        let iv = nonce(&bytes(41, 12));
+        let plain = bytes(42, 70_000);
+        let sealed = k.seal(&iv, b"", &plain).unwrap();
+        let aes = Aes::new_128(key.as_slice().try_into().unwrap());
+        for (i, chunk) in plain.chunks(16).enumerate() {
+            let mut block = [0u8; 16];
+            block[..12].copy_from_slice(&iv);
+            block[12..].copy_from_slice(&(i as u32 + 2).to_be_bytes());
+            let stream = aes.encrypt_block(&block);
+            for (j, p) in chunk.iter().enumerate() {
+                assert_eq!(sealed[16 * i + j], p ^ stream[j], "block {i} byte {j}");
+            }
+        }
+        assert_eq!(k.open(&iv, b"", &sealed).unwrap(), plain);
+    }
+
+    #[test]
+    fn every_single_flipped_bit_of_the_tag_ciphertext_additional_data_nonce_and_key_is_refused() {
+        for key_len in [16usize, 32] {
+            let key = bytes(60, key_len);
+            let k = Any::new(&key);
+            let iv = nonce(&bytes(61, 12));
+            let aad = bytes(62, 21);
+            let plain = bytes(63, 50);
+            let sealed = k.seal(&iv, &aad, &plain).unwrap();
+            for bit in 0..sealed.len() * 8 {
+                let mut bad = sealed.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                let mut buf = bad.clone();
+                assert_eq!(k.open_in_place(&iv, &aad, &mut buf), Err(Error::Forged), "sealed bit {bit}");
+                assert_eq!(buf, bad, "the buffer changed on an error");
+            }
+            for bit in 0..aad.len() * 8 {
+                let mut bad = aad.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                assert_eq!(k.open(&iv, &bad, &sealed), Err(Error::Forged), "aad bit {bit}");
+            }
+            for bit in 0..96 {
+                let mut bad = iv;
+                bad[bit / 8] ^= 1 << (bit % 8);
+                assert_eq!(k.open(&bad, &aad, &sealed), Err(Error::Forged), "nonce bit {bit}");
+            }
+            for bit in 0..key_len * 8 {
+                let mut bad = key.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                assert_eq!(Any::new(&bad).open(&iv, &aad, &sealed), Err(Error::Forged), "key bit {bit}");
+            }
+        }
+    }
+
+    /// Only the whole tag is a tag: a tag cut short, with its bytes zeroed, or with the right first 15
+    /// bytes and a wrong last one, is refused, and a message shorter than a tag is `TooShort`.
+    #[test]
+    fn the_whole_tag_is_compared_and_a_short_message_is_too_short() {
+        let k = Any::new(&bytes(70, 16));
+        let iv = nonce(&bytes(71, 12));
+        let sealed = k.seal(&iv, b"head", b"a message").unwrap();
+        for last in 0..16 {
+            let mut bad = sealed.clone();
+            let n = bad.len();
+            bad[n - 1 - last] ^= 0x80;
+            assert_eq!(k.open(&iv, b"head", &bad), Err(Error::Forged), "tag byte {last} from the end");
+        }
+        let mut zeroed = sealed.clone();
+        let n = zeroed.len();
+        zeroed[n - 8..].fill(0);
+        assert_eq!(k.open(&iv, b"head", &zeroed), Err(Error::Forged));
+        for len in 0..TAG_LEN {
+            assert_eq!(k.open(&iv, b"", &sealed[..len]), Err(Error::TooShort), "{len} bytes");
+        }
+        assert_eq!(k.open(&iv, b"head", &sealed[..TAG_LEN - 1]), Err(Error::TooShort));
+        // Exactly a tag: an empty message, and the right tag for it.
+        let empty = k.seal(&iv, b"", b"").unwrap();
+        assert_eq!(empty.len(), TAG_LEN);
+        assert_eq!(k.open(&iv, b"", &empty).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn the_length_limits_are_the_standards() {
+        assert_eq!(MAX_PLAINTEXT, 68_719_476_704);
+        assert_eq!(MAX_PLAINTEXT / 16, (1 << 32) - 2);
+        assert_eq!(Gcm::check_lengths(b"", MAX_PLAINTEXT), Ok(()));
+        assert_eq!(Gcm::check_lengths(b"", MAX_PLAINTEXT + 1), Err(Error::TooLong));
+        // Counter blocks 2 to 2^32 - 1 are the data blocks; the last one just fits.
+        assert_eq!(2 + MAX_PLAINTEXT / 16 - 1, (1 << 32) - 1);
+    }
+
+    #[test]
+    fn two_keys_and_two_nonces_give_different_output() {
+        let iv = nonce(&bytes(80, 12));
+        let a = Any::new(&bytes(81, 16)).seal(&iv, b"", b"same message").unwrap();
+        let b = Any::new(&bytes(82, 16)).seal(&iv, b"", b"same message").unwrap();
+        assert_ne!(a, b);
+        let k = Any::new(&bytes(81, 16));
+        assert_ne!(a, k.seal(&nonce(&bytes(83, 12)), b"", b"same message").unwrap());
+        // AES-128 and AES-256 with the same first 16 key bytes are not the same cipher.
+        let mut long = bytes(81, 16);
+        long.extend_from_slice(&bytes(84, 16));
+        assert_ne!(a, Any::new(&long).seal(&iv, b"", b"same message").unwrap());
+    }
+
+    /// Cases made by another implementation. Needs a file of lines
+    /// `key nonce aad message sealed valid|invalid` in hex, `-` for nothing, named by
+    /// `RATTLE_GCM_CASES`: see `stack/crypto/outside.py gcm`. Run with `--ignored`.
+    #[test]
+    #[ignore = "needs RATTLE_GCM_CASES, see outside.py"]
+    fn cases_from_another_implementation() {
+        let path = std::env::var("RATTLE_GCM_CASES").expect("RATTLE_GCM_CASES is not set");
+        let text = std::fs::read_to_string(path).unwrap();
+        let hex = |s: &str| if s == "-" { Vec::new() } else { unhex(s) };
+        let (mut valid, mut invalid) = (0, 0);
+        for (n, line) in text.lines().enumerate() {
+            let f: Vec<&str> = line.split(' ').collect();
+            assert_eq!(f.len(), 6, "line {}", n + 1);
+            let (k, iv) = (Any::new(&unhex(f[0])), nonce(&unhex(f[1])));
+            let (aad, msg, sealed) = (hex(f[2]), hex(f[3]), hex(f[4]));
+            match f[5] {
+                "valid" => {
+                    assert_eq!(k.seal(&iv, &aad, &msg).unwrap(), sealed, "line {}", n + 1);
+                    assert_eq!(k.open(&iv, &aad, &sealed).unwrap(), msg, "line {}", n + 1);
+                    valid += 1;
+                }
+                "invalid" => {
+                    assert!(k.open(&iv, &aad, &sealed).is_err(), "line {}", n + 1);
+                    invalid += 1;
+                }
+                other => panic!("line {}: {other}", n + 1),
+            }
+        }
+        println!("outside cases: {valid} valid, {invalid} invalid");
+    }
+}

@@ -1,8 +1,12 @@
 # Checks the proofs of named crates at a named commit, on GitHub's free runners:
 # before a change to a proved crate lands, somebody has to have seen its proofs
-# pass at exactly that commit, and one Mac did all of that. By hand only:
+# pass at exactly that commit, and one Mac did all of that. By hand, or at night
+# for what is due on main (prove-main.yml):
 #
 #   gh workflow run prove-crates.yml -f commit=FULL_ID -f crates="compiler/cli compiler/cli/rattle, compiler/typeck"
+#
+# For a landing, start it on main (--ref main), whatever branch the commit is on: the
+# landing counts only a run whose workflow and scripts are main's (landing_proofs.py).
 #
 # A crate is named by its folder in rattle/. A comma starts another machine; the
 # crates of one machine are proved one after another and share what they have in
@@ -11,11 +15,11 @@
 # start this when that run has passed.
 #
 # The last job lists every crate that was asked for as passed, failed or NOT RUN,
-# with the commit, and is red unless all passed. It proves the crate itself, given
-# the contracts of the crates below it, whose own proofs it doesn't check.
+# with the commit, and is red unless all passed. It proves a library itself, given
+# the contracts of the crates below it, whose own proofs it doesn't check. The proof
+# of a program is its verdict, which needs the theorems of all the crates below it.
 #
-# compiler-proofs.yml (#1103) is for all of the compiler's proofs, by a label and at
-# night. This one is for the few that one change touches.
+# compiler-proofs.yml (#1103) is for all of the compiler's proofs by a label.
 name: prove-crates
 run-name: prove ${{ inputs.crates }} at ${{ inputs.commit }}
 
@@ -28,6 +32,14 @@ on:
         required: true
       crates:
         description: "Folders in rattle/, such as compiler/cli. A comma starts another machine"
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+      crates:
         type: string
         required: true
 
@@ -95,8 +107,19 @@ jobs:
           persist-credentials: false
       - name: The compiler needs a CPU with AVX2, as rattle/README.md says
         run: grep -q avx2 /proc/cpuinfo || { echo "::error::this runner lacks the AVX2 rattle/README.md requires"; exit 1; }
+      # compiler/cli/verified filled the disk and lost the runner (25 Dec 2026): remove what no proof needs, and keep
+      # Bazel's outputs on the second disk when the runner has a roomier one there.
       - name: Room on the disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift /usr/local/share/powershell /usr/lib/jvm /usr/local/share/chromium /usr/local/lib/node_modules /opt/az
+          sudo docker image prune --all --force > /dev/null || true
+          free() { df --output=avail "$1" 2> /dev/null | tail -1; }
+          if [ -d /mnt ] && [ "$(free /mnt)" -gt "$(free /)" ]; then
+            sudo mkdir -p /mnt/bazel && sudo chown "$USER" /mnt/bazel
+            echo "startup --output_user_root=/mnt/bazel" >> "$HOME/.bazelrc"
+          fi
+          df -h / /mnt || df -h /
       - uses: bazelbuild/setup-bazelisk@b39c379c82683a5f25d34f0d062761f62693e0b2 # v3.0.0
       - name: Restore Bazel's disk cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

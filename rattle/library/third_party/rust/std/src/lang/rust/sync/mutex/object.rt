@@ -6,6 +6,7 @@ use core::object::tail::{FromSizedCell, LendCell, RefTail, Tail};
 use core::object::{DynDrop, FromSized, MutDyn, RefDyn, Table};
 use core::ops::{DerefUnsized, DerefUnsizedMut};
 use crate::fmt::{self, Debug, Display, DynDebug, DynDisplay, Formatter};
+use crate::lang::rust::sync::poison::{self, Poison};
 use crate::lang::rust::sync::{LockResult, TryLockError, TryLockResult};
 use crate::object::cells::{show_guards, show_pointers};
 use crate::sync;
@@ -74,7 +75,8 @@ impl<'a, D> RefMutex<'a, D> {
     pub fn lock(self) -> LockResult<MutexGuardDyn<'a, D>>
         ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
     {
-        Ok(MutexGuardDyn(self.0.lock()))
+        let held = self.0.lock();
+        Poison::of(self.0).judge(MutexGuardDyn(held))
     }
 
     pub fn try_lock(self) -> TryLockResult<MutexGuardDyn<'a, D>>
@@ -83,7 +85,7 @@ impl<'a, D> RefMutex<'a, D> {
         }
     {
         match self.0.try_lock() {
-            Ok(held) => Ok(MutexGuardDyn(held)),
+            Ok(held) => Poison::of(self.0).judge_try(MutexGuardDyn(held)),
             Err(_) => Err(TryLockError::WouldBlock),
         }
     }
@@ -91,10 +93,12 @@ impl<'a, D> RefMutex<'a, D> {
     pub fn is_poisoned(self) -> bool
         ensures { result ≡ false }
     {
-        false
+        Poison::of(self.0).is_set()
     }
 
-    pub fn clear_poison(self) {}
+    pub fn clear_poison(self) {
+        poison::clear(self.0);
+    }
 }
 
 // ---- The guard
@@ -135,7 +139,7 @@ impl<D: DynDebug> Debug for RefMutex<'_, D> {
             Ok(value) => fields.field("data", &value),
             Err(_) => fields.field("data", &"<locked>"),
         };
-        fields.field("poisoned", &false).finish_non_exhaustive()
+        fields.field("poisoned", &self.is_poisoned()).finish_non_exhaustive()
     }
 }
 

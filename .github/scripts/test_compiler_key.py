@@ -35,6 +35,7 @@ class Key(unittest.TestCase):
             first = after("rattle/compiler/cli/src/main.rt", "1")
             self.assertRegex(first, r"^compiler-Linux-[0-9a-f]{64}$")
             for page in ("rattle/README.md", "rattle/compiler/README.md", "rattle/docs/a.txt", "rattle/tests/a/src/main.rt",
+                         "rattle/library/unproved/a/src/lib.rt", "rattle/library/third_party/num-bigint/src/a.rt",
                          "stack/a/src/lib.rs", "README.md"):
                 self.assertEqual(after(page, "2"), first, page)
             keys = {first}
@@ -116,6 +117,17 @@ class Workflows(unittest.TestCase):
                                        r"(own/)?\.github/scripts/compiler_key\.py( \.)? >> \"\$GITHUB_OUTPUT\"\n", path.name)
         self.assertLessEqual({"bootstrap.yml", "crypto-proofs.yml", "last-compiler.yml", "rattle-programs.yml"}, set(users))
 
+    def test_the_cache_of_the_proofs_is_saved_on_main_right_after_them(self):
+        text = (WORKFLOWS / "crypto-proofs.yml").read_text()
+        steps = [it for it in re.split(r"(?m)^      (?=- |# )", text) if it.startswith("- ")]
+        disk = [it for it in steps if "uses: actions/cache" in it and "bazel-disk-cache" in it]
+        self.assertEqual([re.search(r"uses: (\S+)@", it)[1] for it in disk], ["actions/cache/restore", "actions/cache/save"])
+        self.assertIn("\n        if: github.ref == 'refs/heads/main' && ", disk[1])
+        at = {name: next(i for i, it in enumerate(steps) if it.startswith(f"- name: {name}\n"))
+              for name in ("Check the proofs", "Check stack/db-proofs", "Check the recording of the Try it page")}
+        self.assertEqual(steps.index(disk[1]), at["Check the proofs"] + 1)
+        self.assertEqual(min(at.values()), at["Check the proofs"])
+
     def test_main_keeps_its_own_compiler_and_no_trial(self):
         """A compiler of a commit that is not on main, under main's name, would be taken for main's."""
         names = {path.name: found[1] for path in WORKFLOWS.glob("*.yml")
@@ -128,8 +140,14 @@ class Workflows(unittest.TestCase):
         """An older compiler made the job red for programs that need a newer one, whatever the change was."""
         text = (WORKFLOWS / "rattle-programs.yml").read_text()
         self.assertNotIn("restore-keys", text)
-        self.assertIn("    needs: [ready, compiler]\n    if: needs.compiler.outputs.found == 'true'\n", text)
+        for job in ("programs", "crates"):
+            self.assertIn(f"\n  {job}:\n    needs: [ready, compiler]\n    if: needs.compiler.outputs.found == 'true'\n", text)
+        self.assertEqual(text.count("      - *compiler\n"), 1)
         self.assertIn("      key: ${{ steps.sources.outputs.key }}\n", text)
+        # These steps can run after another test fails, but only if the compiler was restored.
+        for name in ("Build the changed parts of a crate", "Run the WebAssembly cases", "Test cargo rattle with this compiler"):
+            self.assertIn(f"- name: {name}\n"
+                          "        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}\n", text)
         step = text[text.index("- name: Name the compiler that is missing\n"):]
         script = re.search(r"        run: \|\n((?:          .*\n)+)", step)[1]
         for event, code, word in (("pull_request", 0, "notice"), ("workflow_dispatch", 1, "error"), ("schedule", 1, "error")):

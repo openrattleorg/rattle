@@ -4,7 +4,8 @@
 //! Finding a crate's files. The module `a::b` is in `a/b.rt`, `a/b.rs` or `a/b/mod.rs`, beside the root,
 //! unless a `#[path]` says otherwise.
 //!
-//! For Windows, a file `a/b.windows.rt` stands in for `a/b.rt`, if it is there. See [`file_for`].
+//! For Windows, a file `a/b.windows.rt` stands in for `a/b.rt`, if it is there, and for WebAssembly a file
+//! `a/b.wasm.rt`. For a program that may survive a panic, a file `a/b.unwind.rt` does. See [`file_for`].
 //!
 //! The files are read before any macro runs. So a `mod name;` in a macro's text is *uncertain*, as is all
 //! below it. Its file is read if it can be, and counts only if an expansion declares it. Where a macro
@@ -17,14 +18,14 @@ mod included;
 mod paths;
 pub(crate) mod rs_files;
 
-use crate::Session;
 use crate::error::Error;
+use crate::{Platform, Session};
 pub use again::Change;
 use base::{ItemId, SourceFile, Span};
 use expansion::{Conditions, Configuration, ErasedFile};
 use files::Files;
 pub(crate) use paths::Asked;
-use paths::{Declared, children_of};
+use paths::{Declared, children_of, folder_of, top_of};
 use pool::Pool;
 use resolve::{Extension, Surroundings};
 use std::collections::{HashMap, HashSet};
@@ -70,6 +71,8 @@ struct Contents {
     file: Arc<ParsedFile>,
     /// The text as it was read, if the file's may differ.
     original: Option<Arc<SourceFile>>,
+    /// Whether a byte order mark came before that text.
+    has_mark: bool,
     extension: Extension,
     is_left_out: bool,
     errors: Arc<Errors>,
@@ -99,11 +102,22 @@ impl Module {
         files
     }
 
+    /// It lacks the file's byte order mark, so it isn't what a checksum of the file is about.
     pub fn text_as_read(&self) -> &str {
         match &self.contents.original {
             Some(original) => original.as_str(),
             None => self.source().as_str(),
         }
+    }
+
+    /// All that the file had, with its byte order mark.
+    pub fn bytes_as_read(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if self.contents.has_mark {
+            bytes.extend_from_slice(&BYTE_ORDER_MARK);
+        }
+        bytes.extend_from_slice(self.text_as_read().as_bytes());
+        bytes
     }
 
     /// The other names that a submodule's file could have. A load fails if one is taken.
@@ -171,7 +185,7 @@ impl Module {
 impl Contents {
     fn parse(source: SourceFile, extension: Extension, configuration: &Configuration) -> Self {
         if extension == Extension::Rs
-            && let Some(code) = rs_files::without_preamble(source.as_str())
+            && let Some(code) = rs_files::without_shebang(source.as_str())
         {
             let mut contents = Contents::parse_code(code, extension, configuration);
             contents.original = Some(Arc::new(source));
@@ -183,8 +197,21 @@ impl Contents {
     fn parse_code(source: SourceFile, extension: Extension, configuration: &Configuration) -> Self {
         let tokens = match extension {
             Extension::Rs => expansion::rs_tokens(source.as_str()),
-            Extension::Rt => None,
+            Extension::Rt | Extension::RtWithConditions => None,
         };
+        if extension == Extension::RtWithConditions {
+            let errors = rs_files::contracts_beside_conditions(&source);
+            if !errors.is_empty() {
+                return Contents {
+                    file: Arc::new(syntax::parse_source(source)),
+                    original: None,
+                    has_mark: false,
+                    extension,
+                    is_left_out: false,
+                    errors: Arc::new(errors),
+                };
+            }
+        }
         let input = match &tokens {
             Some(it) => it.input(),
             None => Input::source(source.as_str()),
@@ -214,23 +241,28 @@ impl Contents {
         if errors.is_empty() && extension == Extension::Rs {
             errors = rs_files::errors_in(&file);
         }
+        if errors.is_empty() && extension == Extension::RtWithConditions {
+            errors = rs_files::errors_beside_conditions(&file);
+        }
         if errors.is_empty() {
             errors = syntax_errors(&file);
         }
         Contents {
             file: Arc::new(file),
             original,
+            has_mark: false,
             extension,
             is_left_out,
             errors: Arc::new(errors),
         }
     }
 
-    fn is_from(&self, source: &SourceFile) -> bool {
-        match &self.original {
-            Some(original) => original.as_str() == source.as_str(),
-            None => self.file.source().as_str() == source.as_str(),
-        }
+    fn is_from(&self, source: &SourceFile, has_mark: bool) -> bool {
+        let text = match &self.original {
+            Some(original) => original.as_str(),
+            None => self.file.source().as_str(),
+        };
+        self.has_mark == has_mark && text == source.as_str()
     }
 }
 
@@ -273,9 +305,11 @@ fn erasing_errors(found: &[(Span, expansion::Error)]) -> Errors {
 }
 
 impl Place {
-    fn extension(&self) -> Extension {
+    fn extension(&self, text: &str) -> Extension {
         if self.route != Route::ByName || self.path.as_str().ends_with(".rs") {
             Extension::Rs
+        } else if rs_files::asks_for_conditions(text) {
+            Extension::RtWithConditions
         } else {
             Extension::Rt
         }
@@ -307,9 +341,11 @@ pub enum LoadError {
     RepeatedId,
     /// Its module has a `.rs` file too.
     TwoFiles,
-    /// It has a `#[path]` that isn't a plain string, or that leaves the folder of the crate's root.
+    /// It has a `#[path]` that isn't a plain string, or that leaves the folder of the crate's files.
     PathOutside,
-    /// It is a `.rt` file, and a `#[path]` leads to it.
+    /// It is the crate's root, and isn't in the folder that the build gives for the crate's files.
+    RootOutside,
+    /// It is a `.rt` file, and a `#[path]` leads to it, or a macro does and it has no `#![conditional]`.
     PathToContracts,
     /// It is the file of a module inside its own.
     CyclicPath,
@@ -332,6 +368,11 @@ impl Session {
         self.configuration.has_lossy_casts = are_on;
     }
 
+    /// And here. It is whether a panic unwinds, so that `cfg(panic = "unwind")` holds.
+    pub fn set_unwinding(&mut self, unwinds: bool) {
+        self.configuration.unwinds = unwinds;
+    }
+
     /// And here.
     pub fn set_edition(&mut self, year: Option<u16>) {
         if let Some(year) = year {
@@ -344,10 +385,15 @@ impl Session {
         self.configuration.variables = variables;
     }
 
-    /// Makes the crate one for Windows, so that `cfg(windows)` holds in its `.rs` files, and [`file_for`] prefers
-    /// a `.windows.rt` file. Call this before the first [`Self::load`].
-    pub fn set_windows(&mut self, is_windows: bool) {
-        self.configuration.is_windows = is_windows;
+    /// And here. A `#[path]`, an `include_str!` and an `include_bytes!` can then lead to any file in this
+    /// folder, which has the root's in it. Without it, they stay in the root's.
+    pub fn set_source_folder(&mut self, folder: Option<String>) {
+        self.source_folder = folder;
+    }
+
+    /// `cfg` then holds in `.rs` files as it does for this platform, and [`file_for`] prefers its files. Call this before the first [`Self::load`].
+    pub fn set_platform(&mut self, platform: Platform) {
+        self.configuration.platform = platform;
     }
 
     /// Reads the root and every file that it leads to. An error comes with its file's path, and leaves
@@ -360,18 +406,18 @@ impl Session {
     ) -> Result<(), (String, LoadError)>
         requires never_panics { (call : _) (it : _) (path : _) → F-Files.read-allows call it path panic → ⊥ }
     {
-        let folder = root.rsplit_once('/').map_or(".", |(folder, _)| folder);
+        let top = top_of(self.source_folder.as_deref(), root)
+            .ok_or((String::from(root), LoadError::RootOutside))?;
         let mut next = vec![Place {
             id: ItemId::root(self.name.as_str()),
             path: String::from(root),
-            folder: String::from(folder),
+            folder: String::from(folder_of(root)),
             route: Route::ByName,
             named: None,
             is_asked: false,
             is_certain: true,
         }];
         let (old, configuration) = (contents_by_id(&self.modules), self.configuration.clone());
-        let is_windows = configuration.is_windows;
         let (mut loaded, mut edited, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
         let (mut declared, mut wanted, asked) = (Declared::new(), 1usize, &self.asked_modules);
 
@@ -389,7 +435,7 @@ impl Session {
             for outcome in pool.map(&next, |place| {
                 excused(
                     place.is_certain,
-                    read(files, folder, place, &configuration, &old),
+                    read(files, top, place, &configuration, &old),
                 )
             }) {
                 let Some((module, is_new)) = outcome? else {
@@ -403,7 +449,7 @@ impl Session {
 
             let mut children = Vec::new();
             for found in pool.map(&level, |parent| {
-                let all = children_of(folder, parent, asked)?;
+                let all = children_of(top, parent, asked)?;
                 Ok(declared.without_cycles(parent, all))
             }) {
                 children.append(&mut found?);
@@ -414,7 +460,7 @@ impl Session {
             next.clear();
             for child in pool.map(
                 &children,
-                |child| excused(child.is_certain, locate(files, child, is_windows)),
+                |child| excused(child.is_certain, locate(files, child, &configuration)),
             ) {
                 next.extend(child?);
             }
@@ -442,11 +488,17 @@ impl Session {
     }
 
     /// For an edit that adds, removes or leaves out no module's file. After any other, load the crate again.
+    /// The source has no byte order mark: one at its start is an error.
     pub fn set_source(&mut self, module: ItemId, source: SourceFile) {
         let configuration = self.configuration.clone();
         for it in &mut self.modules {
             if it.id() == module {
-                it.contents = Contents::parse(source, it.extension(), &configuration);
+                let mut extension = it.place.extension(source.as_str());
+                // As [`read`] has it, a module that a macro leads to never has contracts.
+                if !it.is_certain() && extension == Extension::Rt {
+                    extension = Extension::RtWithConditions;
+                }
+                it.contents = Contents::parse(source, extension, &configuration);
                 break;
             }
         }
@@ -502,14 +554,13 @@ fn excused<T>(
 fn locate<F: Files>(
     files: &F,
     child: &Child,
-    is_windows: bool,
+    configuration: &Configuration,
 ) -> Result<Place, (String, LoadError)> {
     let path = match &child.file {
         Some(path) => path.clone(),
-        None => file_for(files, child.folder.as_str(), is_windows)?,
+        None => file_for(files, child.folder.as_str(), configuration)?,
     };
-    // A macro could lose a module's contracts, just as it could those in its arguments.
-    if (child.route != Route::ByName || !child.is_certain) && path.as_str().ends_with(".rt") {
+    if child.route != Route::ByName && path.as_str().ends_with(".rt") {
         return Err((path, LoadError::PathToContracts));
     }
     Ok(Place {
@@ -544,29 +595,38 @@ fn file_in<F: Files>(files: &F, folder: &str) -> Result<String, (String, LoadErr
     }
 }
 
-/// The file of a submodule. For Windows it is `NAME.windows.rt` if that is there, in place of `NAME.rt`, and
-/// otherwise [`file_in`]'s. Nothing else changes: the submodules of either file are in the folder `NAME/`, and a
-/// `NAME.rs` or `NAME/mod.rs` beside `NAME.windows.rt` is a second file, as it is beside `NAME.rt`. A `#[path]`
-/// and the crate's root file never come here. No module's `.rt` file can be spelled like a `.windows.rt` one:
-/// a module's name is an identifier, which has no `.`.
+/// The file of a submodule. It is the platform's twin, such as `NAME.windows.rt`, if that is there, in place of
+/// `NAME.rt`, and otherwise [`file_in`]'s. Where a panic unwinds, `NAME.unwind.rt` is a twin too, and a module
+/// that has both twins has two files. Nothing else changes: the submodules of either file are in the folder
+/// `NAME/`, and a `NAME.rs` or `NAME/mod.rs` beside the twin is a second file, as it is beside `NAME.rt`. A
+/// `#[path]` and the crate's root file never come here. No module's `.rt` file can be spelled like a twin: a
+/// module's name is an identifier, which has no `.`.
 fn file_for<F: Files>(
     files: &F,
     folder: &str,
-    is_windows: bool,
+    configuration: &Configuration,
 ) -> Result<String, (String, LoadError)> {
-    let chosen = file_in(files, folder)?;
-    if !is_windows {
-        return Ok(chosen);
-    }
-    let twin = format!("{folder}.windows.rt");
-    if !exists(files, &twin)? {
-        return Ok(chosen);
-    }
-    if chosen == names_in(folder).0 {
-        Ok(twin)
+    let plain = names_in(folder).0;
+    let mut chosen = file_in(files, folder)?;
+    let unwinding = if configuration.unwinds {
+        Some("unwind")
     } else {
-        Err((twin, LoadError::TwoFiles))
+        None
+    };
+    for suffix in [configuration.platform.twin_suffix(), unwinding] {
+        let Some(suffix) = suffix else {
+            continue;
+        };
+        let twin = format!("{folder}.{suffix}.rt");
+        if !exists(files, &twin)? {
+            continue;
+        }
+        if chosen != plain {
+            return Err((twin, LoadError::TwoFiles));
+        }
+        chosen = twin;
     }
+    Ok(chosen)
 }
 
 fn exists<F: Files>(files: &F, path: &str) -> Result<bool, (String, LoadError)> {
@@ -593,15 +653,26 @@ fn read<F: Files>(
     configuration: &Configuration,
     old: &HashMap<ItemId, Contents>,
 ) -> Result<(Module, bool), (String, LoadError)> {
-    let source = match read_source(files, place.path.as_str()) {
-        Ok(source) => source,
+    let (source, has_mark) = match read_source(files, place.path.as_str()) {
+        Ok(it) => it,
         Err(error) => return Err((place.path.clone(), error)),
     };
     let surroundings = included::surroundings(files, top, place.path.as_str(), source.as_str());
-    let extension = place.extension();
+    let extension = place.extension(source.as_str());
+    // A macro could lose a module's contracts, just as it could those in its arguments. A file with
+    // `#![conditional]` has none.
+    if !place.is_certain && extension == Extension::Rt {
+        return Err((place.path.clone(), LoadError::PathToContracts));
+    }
     let (contents, is_new) = match old.get(&place.id) {
-        Some(old) if old.extension == extension && old.is_from(&source) => (old.clone(), false),
-        _ => (Contents::parse(source, extension, configuration), true),
+        Some(old) if old.extension == extension && old.is_from(&source, has_mark) => {
+            (old.clone(), false)
+        }
+        _ => {
+            let mut contents = Contents::parse(source, extension, configuration);
+            contents.has_mark = has_mark;
+            (contents, true)
+        }
     };
     Ok((
         Module {
@@ -616,21 +687,18 @@ fn read<F: Files>(
 /// U+FEFF in UTF-8. An editor such as Notepad writes it first in a file to say that the file is UTF-8.
 const BYTE_ORDER_MARK: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
+/// A module's source, and whether a byte order mark came before it.
+///
 /// As rustc does, and as the Rust Reference says (input format, "Byte order mark removal"): a file's first
 /// character, if it is U+FEFF, is no part of the source. The source then starts after it, so the lines, the
 /// columns and the spans that every step reads are those of the same text with no mark. Only the first character:
 /// a U+FEFF anywhere else is a character that no token starts with, as it is in rustc.
-fn without_byte_order_mark(bytes: Vec<u8>) -> Vec<u8> {
-    if let Some(rest) = bytes.strip_prefix(&BYTE_ORDER_MARK) {
-        return rest.to_vec();
-    }
-    bytes
-}
-
-/// A module's source.
-fn read_source<F: Files>(files: &F, path: &str) -> Result<SourceFile, LoadError> {
+fn read_source<F: Files>(files: &F, path: &str) -> Result<(SourceFile, bool), LoadError> {
     let bytes = files.read(path).map_err(LoadError::Io)?;
-    decoded(without_byte_order_mark(bytes))
+    if let Some(rest) = bytes.strip_prefix(&BYTE_ORDER_MARK) {
+        return Ok((decoded(rest.to_vec())?, true));
+    }
+    Ok((decoded(bytes)?, false))
 }
 
 /// A file just as it is, for `include_str!`, which keeps a mark in rustc too.

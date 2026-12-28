@@ -1,0 +1,192 @@
+//! A field for tags: a text box that turns typed text into removable
+//! tags. Enter or a comma adds a tag; empty and repeated ones are refused
+//! with a message. Backspace in an empty box goes to the last tag first,
+//! and only a second press removes it. Each remove button names its tag,
+//! and adding or removing is announced.
+
+#![dialect(Rust)]
+
+use crate::part::Part;
+use crate::{Key, Reply, Target};
+use ui::element::{BuildError, Element};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagsInput {
+    id: String,
+    tags: Vec<String>,
+    text: String,
+    /// The tag the next backspace will remove, or none.
+    active: Option<usize>,
+    message: String,
+}
+
+impl TagsInput {
+    /// An empty field with no tags.
+    pub fn new(id: &str) -> TagsInput {
+        TagsInput {
+            id: id.to_string(),
+            tags: Vec::new(),
+            text: String::new(),
+            active: None,
+            message: String::new(),
+        }
+    }
+
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The message shown in the live region.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The box now holds `text`. Typing leaves the active tag alone no
+    /// longer.
+    pub fn type_text(&mut self, text: &str) {
+        self.text = text.to_string();
+        self.active = None;
+        self.message.clear();
+    }
+
+    /// Focus left the whole field: clears the tag selected by Backspace,
+    /// so the next Backspace starts from the last tag again.
+    pub fn leave(&mut self) {
+        self.active = None;
+    }
+
+    /// Adds the current text as a tag. Empty and repeated tags are refused
+    /// with a message.
+    pub fn add(&mut self) -> Reply {
+        let tag = self.text.trim().to_string();
+        if tag.is_empty() {
+            self.message = "A tag is needed.".to_string();
+            self.active = None;
+            return Reply::focus(Target::Trigger);
+        }
+        if self.tags.iter().any(|have| have == &tag) {
+            self.message = format!("{tag} has already been added.");
+            self.active = None;
+            return Reply::focus(Target::Trigger);
+        }
+        self.message = format!("Added {tag}.");
+        self.tags.push(tag);
+        self.text.clear();
+        self.active = None;
+        Reply::focus(Target::Trigger)
+    }
+
+    /// Removes the tag at `at`. A missing tag does nothing.
+    pub fn remove(&mut self, at: usize) -> Reply {
+        if at >= self.tags.len() {
+            return Reply::default();
+        }
+        let tag = self.tags.remove(at);
+        self.active = None;
+        self.message = format!("Removed {tag}.");
+        Reply::focus(Target::Trigger)
+    }
+
+    /// Backspace in an empty box: goes to the last tag first, and only a
+    /// second press removes it. With text, the text box handles backspace.
+    pub fn backspace(&mut self) -> Reply {
+        if !self.text.is_empty() {
+            return Reply::default();
+        }
+        match self.active {
+            Some(at) if at < self.tags.len() => self.remove(at),
+            Some(_) => {
+                self.active = None;
+                Reply::focus(Target::Trigger)
+            }
+            None => {
+                if self.tags.is_empty() {
+                    return Reply::default();
+                }
+                let last = self.tags.len() - 1;
+                let tag = self.tags[last].clone();
+                self.active = Some(last);
+                self.message = format!("Selected {tag}.");
+                Reply::focus(Target::Item(last))
+            }
+        }
+    }
+
+    /// A key on the box. Enter or a comma adds a tag. Backspace on an
+    /// empty box selects then removes the last tag. Other keys are left to
+    /// the text box or to focus movement.
+    pub fn key(&mut self, key: Key) -> Reply {
+        match key {
+            Key::Enter | Key::Char(',') => self.add(),
+            Key::Backspace => self.backspace(),
+            Key::Escape => {
+                if self.active.is_some() {
+                    self.active = None;
+                    self.message.clear();
+                    return Reply::focus(Target::Trigger);
+                }
+                Reply::default()
+            }
+            Key::Tab | Key::BackTab => {
+                self.active = None;
+                Reply::default()
+            }
+            _ => Reply::default(),
+        }
+    }
+
+    /// The field named `label`, its tags, the text box and a status
+    /// message. `remove` names each remove button for its tag.
+    pub fn view(&self, label: &str, placeholder: &str, remove: &dyn Fn(&str) -> String) -> Result<Element, BuildError> {
+        let list_id = format!("{}-tags", self.id);
+        let tags = self.tags.iter().enumerate().map(|(at, tag)| {
+            let active = self.active == Some(at);
+            let remove_name = remove(tag);
+            Part::new("li", "tag")
+                .key(&format!("tag-{at}-{tag}"))
+                .attr("id", format!("{}-tag-{at}", self.id))
+                .attr("tabindex", "-1")
+                .attr_if(active, "data-state", "active")
+                .child(Part::new("span", "text").text(tag).build())
+                .child(
+                    Part::new("button", "remove")
+                        .attr("type", "button")
+                        .attr("aria-label", &remove_name)
+                        .attr("aria-controls", &list_id)
+                        .text("×")
+                        .build(),
+                )
+                .build()
+        });
+        Part::new("div", "root")
+            .child(Part::new("label", "label").attr("for", &self.id).text(label).build())
+            .child(
+                Part::new("ul", "tags")
+                    .attr("role", "list")
+                    .attr("id", &list_id)
+                    .attr("aria-label", label)
+                    .children(tags)
+                    .build(),
+            )
+            .child(
+                Part::new("input", "input")
+                    .attr("type", "text")
+                    .attr("id", &self.id)
+                    .attr("value", &self.text)
+                    .attr("placeholder", placeholder)
+                    .attr("autocomplete", "off")
+                    .build(),
+            )
+            .child(
+                Part::new("div", "status")
+                    .attr("role", "status")
+                    .text(&self.message)
+                    .build(),
+            )
+            .build()
+    }
+}

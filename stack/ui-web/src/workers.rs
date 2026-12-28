@@ -9,7 +9,7 @@
 //! the function sees its input and nothing else: no signal, no DOM and no
 //! `thread_local` or `static` that the page has set.
 //!
-//! The property it keeps, tested in `tests/workers.rs`: a detail reads as an
+//! The property it keeps, tested in `tests/workers.rt`: a detail reads as an
 //! outcome only if it is one that a worker sends.
 
 use crate::js::Answer;

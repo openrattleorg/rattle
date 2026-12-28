@@ -590,9 +590,17 @@ class TestCommand(Case):
         super().setUp()
         (self.ws / "MODULE.bazel").write_text('module(name = "demo")\n')
         self.root(["apps/*", "libs/core"])
-        self.write("apps/a", {"name": "alpha", "version": "1.0.0", "crates": {}})
+        self.write("apps/a", {"name": "alpha", "version": "1.0.0",
+                              "crates": {"alpha": {"path": ".", "deps": ["std"]}}})
+        lib = self.ws / "apps" / "a" / "src" / "lib.rt"
+        lib.parent.mkdir(parents=True)
+        lib.write_text("pub fn f() {}\n", encoding="utf-8")
         self.write("apps/b", {"packages": {}})
-        self.write("libs/core", {"name": "core", "version": "0.1.0", "crates": {}})
+        self.write("libs/core", {"name": "core", "version": "0.1.0",
+                                 "crates": {"core": {"path": ".", "deps": ["std"]}}})
+        core = self.ws / "libs" / "core" / "src" / "lib.rt"
+        core.parent.mkdir(parents=True)
+        core.write_text("pub fn g() {}\n", encoding="utf-8")
         self._run_bazel = cargo_rattle.run_bazel
         self.addCleanup(setattr, cargo_rattle, "run_bazel", self._run_bazel)
         self.fake = FakeBazel(self.dir, listed=self.TARGETS, logs={

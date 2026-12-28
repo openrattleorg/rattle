@@ -1,0 +1,81 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXReduction.Model use Cells, Move, Phase, State, run, run-phase, turn
+from PTXReduction.Statement use Ready, count-turns
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use length, length-eq-zero_iff
+from native.Nat use sub-add-eq, sub-eq-zero_of_le, sub-zero
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev remaining : {F : Type 0} → ℕ → State F → ℕ
+remaining lane state = length (state.locals lane).todo
+
+abbrev credit : ℕ → ℕ → ℕ
+credit picked lane = cond (eqb picked lane) 1 0
+
+count-step : (picked lane : ℕ) (rest : List ℕ)
+    → count-turns lane (picked ∷ rest) ≡ credit picked lane + count-turns lane rest
+count-step picked lane rest =
+    let count = count-turns lane rest in
+    elim (eqb picked lane) as (λ bit. cond bit (suc count) count ≡ cond bit 1 0 + count) [
+      | true ↦ omega
+      | false ↦ omega
+    ]
+
+mod _ {F : Type 0} (add : F → F → F) (input initial : Cells F) where
+  selected : (lane : ℕ) (state : State F) (todo : List Move)
+      → (state.locals lane).todo ≡ todo
+      → remaining lane (turn add input initial lane state) ≡ length todo - 1
+  selected lane state [] chosen = rw (chosen, chosen) refl
+  selected lane state (move ∷ rest) chosen = rw (chosen, (eqb-eq-true_iff lane lane).1 refl) omega
+
+  unselected : (picked lane : ℕ) (state : State F) (todo : List Move)
+      → (state.locals picked).todo ≡ todo
+      → lane ≢ picked
+      → remaining lane (turn add input initial picked state) ≡ remaining lane state
+  unselected picked lane state [] chosen away = rw chosen refl
+  unselected picked lane state (move ∷ rest) chosen away =
+      rw (chosen, (eqb-eq-false_iff lane picked).1 away) refl
+
+  turn-debit : (picked lane : ℕ) (state : State F)
+      → remaining lane (turn add input initial picked state)
+        ≡ remaining lane state - credit picked lane
+  turn-debit picked lane state = elim (ℕ_discrete picked lane) [
+    | yes same ↦
+        subst
+          (λ p.
+            remaining lane (turn add input initial p state) ≡ remaining lane state - credit p lane)
+          (sym same)
+          (rw ((eqb-eq-true_iff lane lane).1 refl)
+            (selected lane state (state.locals lane).todo refl))
+    | no different ↦
+        unselected picked lane state (state.locals picked).todo refl
+          (λ equal. different (sym equal))
+        ∙ sym (sub-zero (remaining lane state))
+        ∙ sym (
+            ap (λ n. remaining lane state - n)
+              (rw ((eqb-eq-false_iff picked lane).1 different) refl))
+  ]
+
+  pub run-debit : (order : List ℕ) (lane : ℕ) (state : State F)
+      → remaining lane (run add input initial order state)
+        ≡ remaining lane state - count-turns lane order
+  run-debit [] lane state = sym (sub-zero (remaining lane state))
+  run-debit (picked ∷ rest) lane state =
+      run-debit rest lane (turn add input initial picked state)
+      ∙ ap (λ n. n - count-turns lane rest) (turn-debit picked lane state)
+      ∙ sym (sub-add-eq (remaining lane state) (credit picked lane) (count-turns lane rest))
+      ∙ sym (ap (λ n. remaining lane state - n) (count-step picked lane rest))
+
+  pub phase-arrived : (lanes : ℕ) (phase : Phase) (order : List ℕ)
+      → Ready lanes phase order
+      → (lane : ℕ) → lane < lanes
+      → ((run-phase add input initial phase order).locals lane).todo ≡ []
+  phase-arrived lanes phase order ready lane inside =
+      (length-eq-zero_iff _).0 (run-debit order lane _ ∙ sub-eq-zero_of_le (ready.1 lane inside))

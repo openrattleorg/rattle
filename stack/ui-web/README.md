@@ -1,14 +1,14 @@
 # ui-web
 
 The browser renderer from [RFC 0058](../../rfcs/0058-front-end.md).
-The [counter](examples/counter.rs) is an ordinary [ui-state app](../ui-state/README.md).
-The same Rust code that builds the native tests runs in the browser through
-rustc's `wasm32-unknown-unknown` target. Rattle's own verified Wasm target
-is separate work.
+The [counter](examples/counter.rt) is an ordinary [ui-state app](../ui-state/README.md).
+The same code that builds the native tests is meant for the browser. Rattle does not build the
+stack for the browser yet ([#779](https://github.com/openrattleorg/rattle/issues/779)), so `build.py`
+says so and stops, and the browser tests wait.
 
 ## Run the counter
 
-With Python 3, rustc and its `wasm32-unknown-unknown` standard library installed,
+Once Rattle builds for the browser, with Python 3:
 build into an empty directory and serve that directory on loopback.
 
 ```sh
@@ -44,6 +44,8 @@ An unchanged signal can refuse an edit even when there are no patches.
 The host reconciles the live field with its rendered default, skips
 matching values to keep the caret, and lets the IME finish composing
 before replacing a draft. Ordinary inputs keep their existing behavior.
+The code field of [`ui-primitives`](../ui-primitives/README.md) carries the
+mark too, since it refuses characters.
 
 ## Where the work happens
 
@@ -59,7 +61,7 @@ before replacing a draft. Ordinary inputs keep their existing behavior.
   the value or key as UTF-8. Submit adds nothing. Kind 4 is a
   [custom event](#custom-elements-and-web-components). From 5 (`TYPED`) on,
   the kind is 5 plus the event's place in `names()`, and its
-  [data](src/typed.rs) follows: a count of numbers and one of texts, the
+  [data](src/typed.rt) follows: a count of numbers and one of texts, the
   numbers as f64, then each text after its length. Kind 65,536 (`CONTACT`)
   is one finger going down, moving or lifting, with its time. The host sends
   it from the first touch on an element with a gesture listener to the last
@@ -68,7 +70,8 @@ before replacing a draft. Ordinary inputs keep their existing behavior.
   element that hears `swipe` or `pinch` the style `touch-action: none` (or
   `pan-y` to keep scrolling), or the browser takes the touch for a scroll or
   a zoom and no gesture comes. A tap is still followed by the browser's
-  `click`. `Runtime::event_at`
+  `click`. Kind 131,072 (`TICK`), with no path and no data, runs the app's
+  [timers](../ui-state/README.md#timers) that are due. `Runtime::event_at`
   bubbles the event through the tree. The host honors stop and
   prevent-default flags before applying the returned patches. Input
   from a custom element during a patch could target the wrong row.
@@ -78,6 +81,10 @@ before replacing a draft. Ordinary inputs keep their existing behavior.
   next Wasm call. The host writes the event there and `ui_event()` returns
   the length of the JSON response. A malformed event gives a zero length.
   A runaway dispatch gives a null patch list. Both errors unmount the app.
+- The host calls `ui_clock(performance.now())` before `ui_start()` and each
+  `ui_event()`. When a timer is running, the sixth item of the response is the
+  number of milliseconds until the next one is due, and the host sends a tick
+  then. After the last timer is gone it is null once, and the host sleeps.
 - Each patch starts with an operation and a path of child indices, counting
   text nodes. Moves reuse the existing DOM node. Attribute changes remove
   stale attributes and write only changed values. On an input, an explicit
@@ -97,10 +104,12 @@ stack/test.sh ui-web
 python3 -B stack/controls.py ui-web
 python3 -B stack/ui-web/test.py
 python3 -B stack/ui-web/test_lazy.py
+python3 -B stack/ui-web/test_islands.py
 python3 -B stack/ui-web/test_work.py
 python3 -B stack/ui-web/test_motion.py
 python3 -B stack/ui-web/test_print.py
 python3 -B stack/ui-web/test_theme.py
+python3 -B stack/ui-web/test_rich_text.py
 ```
 
 The [native tests](src/tests.rs) check both frame shapes, dispatch and teardown.
@@ -114,7 +123,7 @@ in an SVG `title` or `desc` is HTML, and `xml:lang` on an HTML node is a
 plain name, as the parser has them.
 The size check requires the sum of the separately gzipped HTML, JS and Wasm
 files of the counter to stay below 50,000 bytes. An app that sends out no
-value of its own (`emit`, `script::post`) carries no floating-point formatting. The dial runs as `<rattle-dial>` from plain HTML: an attribute and an `<x-dial>` event reach it, its `value-change` leaves it, a move keeps it and a removal stops it. [The scripts example](examples/scripts.rs) gets a snippet's value, three messages, a reply and a thrown error back. [The interop example](examples/interop.rs) fetches a `data:` URL, hears a page timer call back three times, and calls `Math.max`. [The every example](examples/every.rs) listens for all 83 standard events on a field and its form, and prints each with its data. [The gestures example](examples/gestures.rs) is touched by one finger, two and a pen, all sent by the test's own script. [The later example](examples/later.rs) counts clicks while its handler awaits a promise and a fetch, shows a rejection, and a second app hears nothing of the first one's late answer. No server or package install is needed for
+value of its own (`emit`, `script::post`) carries no floating-point formatting. The dial runs as `<rattle-dial>` from plain HTML: an attribute and an `<x-dial>` event reach it, its `value-change` leaves it, a move keeps it and a removal stops it. [The scripts example](examples/scripts.rt) gets a snippet's value, three messages, a reply and a thrown error back. [The interop example](examples/interop.rt) fetches a `data:` URL, hears a page timer call back three times, and calls `Math.max`. [The every example](examples/every.rt) listens for all 83 standard events on a field and its form, and prints each with its data. [The gestures example](examples/gestures.rt) is touched by one finger, two and a pen, all sent by the test's own script. [The later example](examples/later.rt) counts clicks while its handler awaits a promise and a fetch, shows a rejection, and a second app hears nothing of the first one's late answer. [The stopwatch example](examples/stopwatch.rt) ticks by itself, and once it is stopped nothing wakes the app. No server or package install is needed for
 the test.
 
 ## Custom elements and web components
@@ -133,7 +142,7 @@ A handler sends events out with `ui_web::emit::emit(name, detail)`. They
 leave after the event's patches, to `mount`'s `emit(name, detail)` option.
 
 [`element.js`](element.js) exports an app as a custom element that plain
-HTML can use. [The dial](examples/dial.rs) is one:
+HTML can use. [The dial](examples/dial.rt) is one:
 
 ```js
 import {define} from "./element.js";
@@ -150,8 +159,60 @@ define("rattle-dial", () => new WebAssembly.Instance(module).exports, {attribute
 |---|---|
 | Runs its own Wasm instance in an open shadow root | The page's styles and other apps cannot reach inside by accident |
 | Sends an observed attribute as `ui-attribute` to the app's root element, detail `{name, value}` | The app decides what an attribute means; `value` is `null` once removed |
+| Dispatches `ui-error` with the thrown error in `detail` when loading fails, and tries again on a later connect | A page waiting for `ui-ready` hears why the app stayed empty |
 | Dispatches each emitted event from itself, bubbling and composed | A page or another app listens as it would to any element |
 | Keeps its app when moved, stops it when removed | A move is a disconnect and a connect in one task |
+
+## Edit rich text
+
+Serve [`rich-text.js`](rich-text.js) beside `ui.js` on pages with the
+editor. [The example](examples/rich_text.rs) connects two documents to
+[a page with editing buttons](examples/rich_text.html).
+
+- Give each model an empty `<rattle-rich-text>` with its own `id`,
+  `aria-label`, and `data-on-rich-text` handler. Keep the slot childless in
+  every app view. The module manages its editable children in the light DOM.
+  The slot forwards key, pointer, mouse and focus events to the app. App
+  handlers can cancel a forwarded event to prevent its edit or shortcut.
+  Set `white-space: pre-wrap` on the editable child to display typed spaces.
+- Pass the handler's JSON string to `ui_primitives::rich_text::browser::receive`.
+  Emit its block delta as `rich-text-patch` with the slot id, directed
+  selection and undo availability. Wire `mount`'s `emit` callback to
+  `richTextOutput(root, name, detail)`, then call `startRichText(root)`
+  after mounting or hydrating. An edit within one block sends that block.
+- Use `editor.command(action, argument)` from a toolbar. It supports
+  `bold`, `italic`, `undo`, `redo`, `kind` (with `p`, `h1`–`h6`,
+  `ul` or `ol`), and `link` (a checked address, or empty to remove).
+  The slot sends `rich-text-state` with `undo` and `redo` availability.
+- In server HTML, keep the empty slot for hydration and render any read-only
+  fallback after it. A rule such as `rattle-rich-text:not(:empty) + .fallback`
+  can hide that fallback once the editor starts. For an app in an open shadow root, start the editors
+  in that root after `ui-ready` and route the emitted patches back to it.
+  Selection inside that root uses the browser's composed ranges.
+
+The editor supports typing, native caret motion and selection, Enter and
+Shift+Enter, deletion, copy, cut, and model undo and redo. It accepts a
+native correction when it can read it as a plain replacement of one text
+node. The browser sends HTML up to 4 MiB together with the plain text when
+pasting or dropping text. Rust reads the HTML into blocks and marks, using
+plain text when the HTML has no supported blocks. An explicit empty paragraph
+or list item counts as a block. The browser sends just the plain text when
+the HTML is missing or too large. Dragging text within the editor stays disabled.
+
+Dead keys and input methods use the browser's native composition UI.
+The model tracks the draft and commits it as one undo step after the
+composition ends. Cancelling restores the previous selection and text.
+Editing commands and clipboard insertion wait for the composition to
+settle.
+An edit made directly by the app ends an active draft and keeps the text
+composed so far.
+Before the first preview, an app edit can change or move the block that the
+composition is in. When that happens, the editor drops the composition text
+and requests a fresh paint at the end of composition. Edits to other blocks
+leave it alone, also when they add blocks below it. If an edit adds a block
+equal to that one beside it, the text goes into the first of the two.
+Composition testing used Chrome through DevTools, with Firefox, Safari and
+physical Android still unverified.
 
 ## The user's languages
 
@@ -166,17 +227,17 @@ messages.choose_locale(languages().iter().map(String::as_str));
 
 When the user changes the list while the app runs, its root element gets a
 `languagechange` event: listen with `data-on-languagechange` and choose again.
-[The languages example](examples/languages.rs) does both. A page that starts
+[The languages example](examples/languages.rt) does both. A page that starts
 from server HTML should keep the locale the server chose, in its snapshot,
 so that both render the same text. The list is empty outside a browser.
 
 ## Follow the window's size, dark mode and less motion
 
 `ui_web::environment()` gives the window's size in CSS pixels, its color
-scheme and whether the user asked for less motion, and `ui_web::report`
-passes them to a `ui_state::window::Window`
-([`ui-state`](../ui-state/README.md)), which wakes only the readers of what
-changed:
+scheme and whether the user asked for less motion, as
+`ui_desktop::environment()` does for a native window. `ui_web::report` passes
+them to a `ui_state::window::Window` ([`ui-state`](../ui-state/README.md)),
+which wakes only the readers of what changed:
 
 ```rust
 fn first() -> State {
@@ -191,15 +252,29 @@ fn first() -> State {
 "changed" => ui_web::report(&mut state.window),
 ```
 
-The host hands the size, color scheme and motion preference over before
-`ui_start` or `ui_hydrate`, so the first frame already follows them. When the
-window resizes or either media query changes while the app runs, its root
-element gets a `window-change` event: listen with `data-on-window-change`,
-report again and read again each query whose reader woke. A woken reader is
-not subscribed until it reads again. `environment()` is `None` outside a
-browser and on a page that sent nothing valid. [The theme example](examples/theme.rs)
-follows all three. `test_theme.py` checks in Chrome or Chromium that dark and
-light, less motion and resizing change the app and its styles while it runs.
+The host hands the three over together before `ui_start` or `ui_hydrate`, so
+the first frame already follows them, and again when one of them changes. Then
+the root element gets a `window-change` event: listen with
+`data-on-window-change`, report again and read again each query whose reader
+woke. A woken reader is not subscribed until it reads again. A query sees the
+new size and the new preferences at once, never one with the old value of the
+other. [The theme example](examples/theme.rt) follows all three, and
+`test_theme.py` changes them in Chrome or Chromium while it runs.
+
+For [server HTML](#start-from-server-html), restore the server's layout first:
+the server cannot know the window. After `mount` has added its listeners and
+replayed early edits, it sends one `window-change`, and the app reports the
+browser's values. [The panes example](examples/panes.rs) corrects its layout
+in place this way, without waiting for a resize.
+
+Ship `ui.js` and the Wasm app from the same build. The host now calls
+`ui_environment` instead of `ui_window`. If a browser loads one file from
+each version, the app gets no window updates and can keep the server's
+layout even after a resize. Give both files versioned URLs and switch
+them together when deploying or rolling back.
+
+`environment()` is `None` outside a browser, and `report` then changes
+nothing.
 
 ## Run JavaScript and talk to it
 
@@ -222,7 +297,7 @@ Posts wait until the snippet sets `onmessage`, as with a message port. A new
 run on a channel takes it over, so later posts reach only the new snippet.
 `channel.signal`, an `AbortSignal`, then aborts for the old one, as it does
 when the app stops: a snippet that holds on to something lets go of it there.
-[The scripts example](examples/scripts.rs) returns `6 * 7`, and counts to
+[The scripts example](examples/scripts.rt) returns `6 * 7`, and counts to
 three, replies, then returns the reply.
 
 A channel is named as an emitted event is, and cannot be `click`, `input`,
@@ -260,12 +335,12 @@ stays live during the wait. The call is made when the future is first polled.
 `ui.js` returns its answer under the call's own number in an event frame of
 kind 255, and the futures it woke go on in that dispatch. An answer whose
 future is gone, or whose app has stopped, is dropped.
-[The later example](examples/later.rs) awaits a promise of the page and then
+[The later example](examples/later.rt) awaits a promise of the page and then
 a fetch while its counter keeps counting.
 
 ## Notifications and location
 
-[`notify`](src/notify.rs) and [`geo`](src/geo.rs) use the same channels.
+[`notify`](src/notify.rt) and [`geo`](src/geo.rt) use the same channels.
 Listen with `data-on-<channel>` and read each detail with the module's own
 `Update::read(detail)`:
 
@@ -281,7 +356,7 @@ Listen with `data-on-<channel>` and read each detail with the module's own
 Browsers ask the person during a click or a key press, and only on HTTPS or
 loopback pages. A watch ends with its app; a notification stays. Chrome on
 Android shows notifications only through a service worker, which this does not
-have, so `show` answers `Failed` there. [The device example](examples/device.rs)
+have, so `show` answers `Failed` there. [The device example](examples/device.rt)
 has a button for each call. `test.py` runs it against stand-ins for the two
 browser objects.
 
@@ -299,7 +374,7 @@ How the paper looks stays with your `@media print` styles. A frame that
 scrolls inside the part is not opened. Text that stands directly in an
 element around the part leaves an empty line. A page in a sandboxed frame
 without `allow-modals` cannot print, and gets no answer.
-[The print example](examples/print.rs) does both. `test_print.py` checks the
+[The print example](examples/print.rt) does both. `test_print.py` checks the
 sheets that Chrome or Chromium makes.
 
 ## Share and vibrate
@@ -322,7 +397,7 @@ job. Files cannot be shared yet.
 touched the page) or `Unsupported`. A computer with no motor may well say
 `Accepted`, so never tell something by vibration alone.
 `vibrate::stop("shaken")` ends a pattern.
-[The share example](examples/share.rs) does both; `test_share.py` tries each
+[The share example](examples/share.rt) does both; `test_share.py` tries each
 answer in Chrome or Chromium.
 
 ## Heavy work in a browser worker
@@ -357,7 +432,7 @@ instance of its own with its own memory: it sees no signal, no DOM and no
 `cancel` ends the work at any point. New work on the same channel, or the end of the
 app, ends it without an answer. Each start makes a worker and an instance, which takes
 some milliseconds, so keep short work on the page. A Content Security
-Policy needs `worker-src blob:`. [The heavy example](examples/heavy.rs) runs the
+Policy needs `worker-src blob:`. [The heavy example](examples/heavy.rt) runs the
 same function both ways. `test_work.py` checks in Chrome or Chromium that the page
 draws a frame at least every 50 ms during two seconds of work.
 
@@ -380,7 +455,7 @@ Each frame also says whether the person asks for less motion
 (`prefers-reduced-motion`), and then the motion ends at once, also in the
 middle of its way. Each frame runs the handler and draws the view again, so
 a change that needs no code, such as a fade on hover, is better a CSS
-transition. [The motion example](examples/motion.rs) moves a box by a spring
+transition. [The motion example](examples/motion.rt) moves a box by a spring
 and shakes it by keyframes. `test_motion.py` checks in Chrome or Chromium
 what is drawn in each frame.
 
@@ -392,7 +467,7 @@ every platform. After the first render and after each event, `ui.js` reads
 what was logged and calls `console.debug`, `info`, `warn` or `error`
 with the source and message as `%s` arguments, so no logged text is read
 as a console format. To send the records elsewhere, pass `mount` a `log`
-option, `log(level, source, message)`. `examples/chatty.rs` logs on every
+option, `log(level, source, message)`. `examples/chatty.rt` logs on every
 click, and `test.py` checks that each record reaches the console once.
 
 ## Load parts of an app on first use
@@ -418,8 +493,8 @@ mount(document.querySelector("main"), shell.instance.exports);
 | Takes only a relative path ending in `.wasm`, no `..` | A chunk comes from the app's own site |
 
 It is an `element.js` element: `ui-ready` fires once the part shows, and its
-events leave it as any app's do. In [the shell](examples/shell.rs) the
-settings route is [its own app](examples/settings.rs);
+events leave it as any app's do. In [the shell](examples/shell.rt) the
+settings route is [its own app](examples/settings.rt);
 `test_lazy.py` serves both over HTTP and checks in Chrome that the shell
 holds none of the settings code, that the chunk is not fetched before the
 route shows, and that it is fetched once across two visits.
@@ -463,7 +538,7 @@ earlier handler.
 If one handler suggests a default for a later field, a pending edit in that
 field takes priority. If a patch changes a pending field's identity or
 input handler, the host discards the old edit before rebinding the node.
-The host sends no synthetic DOM events. Passwords and other input types are excluded.
+The host sends no synthetic DOM input events. Passwords and other input types are excluded.
 
 An element with a different id is replaced. The same goes
 for a field whose name, form owner attribute or input type changed. This
@@ -488,9 +563,96 @@ What only the server may have, such as the rule behind a price, goes into
 the test checks that its Wasm stays the same, byte for byte, when that rule
 changes.
 
+## Islands: a static page with a few live parts
+
+A page that hydrates as one app sends the code that draws all of it, even if
+one button is live. With islands the page is plain HTML, and only the parts
+you mark have code. Mark one on any tag with `island:`:
+
+```rust
+use ui_web::hydration::{self, island};
+
+fn likes(first: &Likes) -> Result<Vec<Element>, BuildError> {
+    let button = markup!(div { class: "likes", island: island::<Counter>("islands.wasm", "counter", first) })?;
+    Ok(vec![head::module("/page.js"), button])
+}
+```
+
+`Counter` implements `App` and [`Hydrate`](src/hydration.rs), as in the section
+above, and the same rules hold for its state: save only what the visitor may
+see, and check it in `restore`. The Wasm program exports one function for each
+island, named `island_` and the island's name:
+
+```rust
+#[unsafe(no_mangle)]
+pub extern "C" fn island_counter() -> usize {
+    hydration::resume::<Counter>()
+}
+```
+
+The page can be in the same source. No export calls the functions that draw
+it, so the linker leaves them out. `/page.js` is yours and starts the islands.
+Serve [`islands.js`](islands.js), `hydrate.js`, `ui.js` and `islands.wasm` in one
+folder:
+
+```js
+import {islands} from "./islands.js";
+islands();
+```
+
+`head::module` puts the script in the document's head once, and only on a page
+that draws the island. A page without one loads no script and no Wasm.
+
+| Islands | Why |
+|---|---|
+| All islands of a page come in one Wasm file by default | Nearly all of a small file is the runtime, so a second file costs that again |
+| A second file is a second program, named in `island(...)` and in `islands(document, {files: ["islands.wasm", "chart.wasm"]})` | For a heavy island that few pages have |
+| Each runs in its own instance | Two of one kind share the download and no state |
+| What one emits leaves its tag as a DOM event | The page can pass it to another; there are no shared signals |
+| One inside another is refused | Put them side by side, or make the inner one an ordinary part of the outer one's view |
+| One that cannot start keeps the server's HTML | `onError(name, error, host)`, an option of `islands`, hears why, by default the console; the others go on |
+| Only the files that `islands` was given are loaded, by default `islands.wasm`, each a relative path that ends in `.wasm`, with no `..`; only an `island_` function is called | The page's HTML can't bring in other code |
+
+A file that answers with a redirect is not loaded, since it would come from an
+address that the page's script did not name: the island keeps the server's HTML
+and `onError` hears it.
+
+If a page shows HTML that other people wrote, take the `data-ui-` attributes out
+of it, as well as its scripts. Otherwise it can hold an island of yours with a
+state of theirs. `restore` has to refuse what the island must not show, such as
+a link that is no `https:` address.
+
+The server looks for an inner island in the view that it draws. If a view adds
+one only later, after a click, that part shows without code. A
+`data-on-click` outside every island does nothing, since no code hears it. A
+click before the island has started is lost; text typed early is kept, as in
+the section above.
+
+**When islands are worth it.** On a small page they hardly change the
+download. For [the sample page](examples/islands.rs), ten short static sections
+and one counter, as measured in 2026 with the compiler used before Rattle:
+
+| Wasm | Bytes | Gzipped |
+|---|---|---|
+| The whole page as one app | 152,757 | 70,597 |
+| Only the island | 139,544 | 66,500 |
+
+That is 6% less to download. With ten plainer sections it was 3% (60,207 bytes
+to 58,347, gzipped). The rest is the runtime, which every island needs. Islands
+pay when the static part has a lot of code, such as a long article with charts, a
+large catalog or a text formatter, and that code would otherwise be sent. They
+also spare the browser the work of drawing the static part a second time to
+compare it. If most of a page is live, or its parts share state, hydrate it as
+one app.
+
+`test_islands.py` compares the two builds, looks for each section's function by
+name, and runs the page in Chrome: a state with a hostile label, damaged states,
+missing code, an island inside another. It then plants faults in `islands.js` and
+requires that the tests catch each one.
+
 ## Stream independent regions
 
-The [native page builder](src/stream.rs) produces pieces for
+The [native page builder](src/stream.rt) produces pieces for
 `http::response::Response::streaming(200, page.render(shell, idle))`.
 Set `Content-Type` to `text/html; charset=utf-8`. The stack server flushes
 each piece. Disable buffering in any proxy between it and the browser.

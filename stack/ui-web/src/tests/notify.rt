@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+
+use crate::notify::{Notification, Permission, Update, show_snippet};
+use json::Value;
+
+#[test]
+fn no_text_in_a_notification_can_add_code() {
+    let hostile = "\"); alert(1); (\"\n</script>\u{2028}`${x}`\\";
+    let snippet = show_snippet(&Notification { title: hostile, body: Some(hostile), tag: Some(hostile), icon: Some(hostile) });
+    let line = snippet.lines().find_map(|l| l.strip_prefix("const shown = new kind(")).unwrap().strip_suffix(");").unwrap();
+    // The arguments are two JSON values, which read back as the same text.
+    let Ok(Value::Array(args)) = json::decode(&format!("[{line}]")) else { panic!("{line}") };
+    let text = Value::String(hostile.into());
+    assert_eq!(args[0], text);
+    for name in ["body", "tag", "icon"] {
+        assert_eq!(args[1].get(name), Some(&text), "{name}");
+    }
+}
+
+#[test]
+fn only_what_was_given_is_sent() {
+    let snippet = show_snippet(&Notification { title: "Saved", tag: Some("save"), ..Notification::default() });
+    assert!(snippet.contains(r#"new kind("Saved", {"tag":"save"});"#), "{snippet}");
+}
+
+#[test]
+fn each_answer_reads_as_one_update() {
+    for (detail, update) in [
+        (r#"{"message":"shown"}"#, Update::Shown),
+        (r#"{"message":"clicked"}"#, Update::Clicked),
+        (r#"{"result":"closed"}"#, Update::Closed),
+        (r#"{"result":"granted"}"#, Update::Permission(Permission::Granted)),
+        (r#"{"result":"denied"}"#, Update::Permission(Permission::Denied)),
+        (r#"{"result":"default"}"#, Update::Permission(Permission::NotAsked)),
+        (r#"{"result":"unsupported"}"#, Update::Permission(Permission::Unsupported)),
+        (r#"{"error":"why"}"#, Update::Failed("why".into())),
+    ] {
+        assert_eq!(Update::read(detail), Some(update), "{detail}");
+    }
+    for other in ["", r#"{"message":"closed"}"#, r#"{"result":"shown"}"#, r#"{"result":null}"#, r#"{"message":1}"#] {
+        assert_eq!(Update::read(other), None, "{other:?}");
+    }
+}

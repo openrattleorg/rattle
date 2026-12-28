@@ -33,7 +33,7 @@ exporter.shutdown(Duration::from_secs(5));
 
 ## The properties it keeps
 
-Tested in `src/tests.rs`:
+Tested in `src/tests.rt`:
 
 - **The app never waits for the network.** A line goes into a queue, and one
   thread sends. If the service hangs, writing thousands of lines is as fast as

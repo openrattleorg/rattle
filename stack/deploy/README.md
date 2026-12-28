@@ -1,6 +1,6 @@
 # deploy
 
-Deploy files for common container hosts, written from one description of the app: Fly.io's `fly.toml`, a Cloud Run service, an Amazon ECS template, an Oracle Cloud container instance and a Kubernetes Deployment with its Service. It also writes a whole setup on Google Cloud, with a database and a bucket. Pair it with the image from [`cloud`](../cloud/README.md). Tracking: [#286](https://github.com/openrattleorg/rattle/issues/286).
+Deploy files for common container hosts, written from one description of the app: Fly.io's `fly.toml`, a Cloud Run service, an Amazon ECS template, an Oracle Cloud container instance and a Kubernetes Deployment with its Service. It also writes a whole setup on Google Cloud, with a database and a bucket. Pair it with the image from [`cloud`](../cloud/README.md). Issue: [#286](https://github.com/openrattleorg/rattle/issues/286).
 
 ```sh
 stack/test.sh deploy                       # builds $STACK_OUT/deploy too

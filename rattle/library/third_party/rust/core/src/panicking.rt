@@ -2,10 +2,9 @@
 
 //! How the library panics.
 
-use crate::intrinsics;
+pub mod ending;
 
-#[system_call = "report"]
-unsafe fn report_bytes(start: *const u8, size: usize) -> isize;
+use ending::abort_bytes_at;
 
 /// Where a call is. A function with `#[track_caller]` gets one as a last parameter that nobody writes,
 /// and passes it on to any other that it calls. It is public since each caller's code makes one.
@@ -106,31 +105,6 @@ pub const fn abort_bounds(before: &str, first: usize, between: &str, second: usi
     abort_bytes_at(shown, aborting_caller().text().as_bytes())
 }
 
-/// What `abort_at` does, for a text that is bytes.
-#[inline(never)]
-const fn abort_bytes_at(text: &[u8], location: &[u8]) -> !
-    ensures { ⊥ }
-    panics_only_if { ⊤ }
-{
-    let mut buffer = [0; 1024];
-    let mut end = append(&mut buffer, 0, "panicked".as_bytes());
-    if location.len() == 0 {
-        end = append(&mut buffer, end, ": ".as_bytes());
-    } else {
-        end = append(&mut buffer, end, " at ".as_bytes());
-        end = append(&mut buffer, end, location);
-        end = append(&mut buffer, end, ":\n".as_bytes());
-    }
-    end = append(&mut buffer, end, text);
-    end = append(&mut buffer, end, "\n".as_bytes());
-
-    let whole: &[u8] = &buffer;
-    if 0 < end && end <= whole.len() {
-        report(whole.split_at(end).0);
-    }
-    crate::process::abort()
-}
-
 /// What a checked operator calls when it fails. A number costs each caller less than a text.
 #[lang = "failed_operator"]
 #[inline(never)]
@@ -213,14 +187,4 @@ const fn append(buffer: &mut [u8], mut end: usize, bytes: &[u8]) -> usize {
         end += 1;
     }
     end
-}
-
-/// MIR's type checker wants the abort right after the call. Linux checks even an empty buffer's address.
-const fn report(bytes: &[u8]) -> !
-    requires { 0 < length bytes.now }
-    ensures { ⊥ }
-    panics_only_if { ⊤ }
-{
-    unsafe { report_bytes(intrinsics::retype(bytes.start), bytes.len) };
-    intrinsics::abort()
 }

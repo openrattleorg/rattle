@@ -1,9 +1,9 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Open a real window with examples/check.rs on macOS, off the screen, and let its page check itself. Then ask
-for files with examples/dialog.rs: a stand-in for the user answers and cancels, and real panels are made, never seen,
-and cancelled. Then take pictures with examples/picture.rs and read them with Python's zlib and macOS's own image
-reader. Then let the host program examples/offscreen.rs draw an app into its own memory, and click and type in it.
+"""Open a real window with examples/check.rt on macOS, off the screen, and let its page check itself. Then ask
+for files with examples/dialog.rt: a stand-in for the user answers and cancels, and real panels are made, never seen,
+and cancelled. Then take pictures with examples/picture.rt and read them with Python's zlib and macOS's own image
+reader. Then let the host program examples/offscreen.rt draw an app into its own memory, and click and type in it.
 Last, run examples/server.rs as a server and as an app that calls it.
 
     python3 -B stack/ui-desktop/test.py          # nothing appears
@@ -12,6 +12,7 @@ Last, run examples/server.rs as a server and as an app that calls it.
 
 from pathlib import Path
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -20,6 +21,8 @@ import threading
 import zlib
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import programs  # noqa: E402
 
 # (folder, crate name), each built on the ones before it.
 CRATES = [("foreign", "foreign"), ("ui", "ui"), ("ui-state", "ui_state"), ("json", "json"), ("ui-web", "ui_web"),
@@ -31,22 +34,14 @@ SERVER_CRATES = [("no-panic", "no_panic"), ("http", "http"), ("http2", "http2"),
 
 
 def build(directory):
-    flags = ["rustc", "--edition=2024", "-Dwarnings", "-L", str(directory)]
-
-    def crates(them):
-        for folder, name in them:
-            target = directory / f"lib{name}.rlib"
-            subprocess.run([*flags, "--crate-type=rlib", "--crate-name", name, HERE.parent / folder / "src/lib.rs",
-                            "-o", target], check=True)
-            flags.extend(["--extern", f"{name}={target}"])
-
-    crates(CRATES)
-    for example in ("counter", "check", "native", "dialog", "picture", "offscreen", "window"):
-        subprocess.run([*flags, HERE / f"examples/{example}.rs", "-o", directory / example], check=True)
-    crates(SERVER_CRATES)
+    crates = [folder for folder, _ in CRATES]
+    examples = ("counter", "check", "native", "dialog", "picture", "offscreen", "window", "ticks")
+    built = programs.build(directory / "built", crates, {name: HERE / f"examples/{name}.rt" for name in examples}, system="macOS")
     source = HERE / "examples/server.rs"
-    subprocess.run([*flags, source, "-o", directory / "shop"], check=True)
-    subprocess.run([*flags, "--cfg", "rpc_server", source, "-o", directory / "shop-server"], check=True)
+    built |= programs.build(directory / "server", [*crates, *(folder for folder, _ in SERVER_CRATES)],
+                            {"shop": source, "shop_server": (source, "--cfg", "rpc_server")}, system="macOS")
+    for name, program in built.items():
+        shutil.copy(program, directory / name.replace("_", "-"))
     return directory
 
 
@@ -56,12 +51,20 @@ def window(directory, home):
     lines = [line.rsplit(", ", 2) for line in done.stdout.splitlines()]
     sizes = ["640 by 480, wide, turned 0", "560 by 400, wide, turned 0", "320 by 400, narrow, turned 1",
              "320 by 400, narrow, turned 1"]
-    # This Mac says whether it starts dark and whether motion is reduced. The last line has the other scheme.
+    # This computer says whether it starts dark and whether motion is reduced. The last line has the other scheme.
     schemes, motions = [line[1] for line in lines], {line[2] for line in lines}
     if (done.returncode or [line[0] for line in lines] != sizes or len(set(schemes[:3])) != 1
             or set(schemes) != {"dark", "light"} or len(motions) != 1):
         raise SystemExit(f"window: exit {done.returncode}\n{done.stdout}{done.stderr}")
     print("desktop window: its size and dark or light reach the app")
+
+
+def timers(directory, home):
+    """The app's timers run by themselves, stop with their component and start again."""
+    done = subprocess.run([directory / "ticks"], capture_output=True, text=True, timeout=60, env=home)
+    if done.returncode or done.stdout != "passed\n":
+        raise SystemExit(f"timers: exit {done.returncode}\n{done.stdout}{done.stderr}")
+    print("desktop timers: they tick, stop and start again")
 
 
 def dialogs(work, home):
@@ -201,6 +204,7 @@ def main():
                     late.cancel()
                     other.kill()
             window(directory, home)
+            timers(directory, home)
             dialogs(Path(work), home)
             pictures(Path(work), home)
             offscreen(Path(work), home)

@@ -4,40 +4,40 @@ Signals and the app runtime for the Rattle UI library: the `ui-state` layer of [
 
 | File | Owns |
 |---|---|
-| [`src/action.rs`](src/action.rs) | `Action` starts tasks on demand and signals pending, success or failure |
-| [`src/forms.rs`](src/forms.rs) | Named controls backed by signals, field and form validation, and submit snapshots |
-| [`src/context.rs`](src/context.rs) | `Context` shares values with descendants by type, and root values with the whole app |
+| [`src/action.rt`](src/action.rt) | `Action` starts tasks on demand and signals pending, success or failure |
+| [`src/forms.rt`](src/forms.rt) | Named controls backed by signals, field and form validation, and submit snapshots |
+| [`src/context.rt`](src/context.rt) | `Context` shares values with descendants by type, and root values with the whole app |
 | [`src/props.rs`](src/props.rs) | `Prop` (a plain prop hooks can follow), `Callback` (one identity across renders) and `Pure` (a child that reruns only when its props change) |
-| [`src/mounted.rs`](src/mounted.rs) | `ElementRef` and `Mounted` (read an element's rectangle, scroll it, focus it) and `Bridge` (the renderer answers those requests) |
-| [`src/observe.rs`](src/observe.rs) | `Observers`: resize and visibility events on elements, from the renderer's layout reports, with no polling |
-| [`src/window.rs`](src/window.rs) | `Window`: the window's size and media query signals, from the renderer's reports, with no platform call |
-| [`src/coroutine.rs`](src/coroutine.rs) | `Coroutine` (a task that lives as long as its component), `Handle` (sends it messages) and `Writer` (its signal writes, applied between renders) |
-| [`src/globals.rs`](src/globals.rs) | `Global` signals and memos declared once at module level; `Globals` is each app's own copy |
-| [`src/i18n.rs`](src/i18n.rs) | `Translations`: a message catalog with a locale signal and low-level subscriptions |
+| [`src/mounted.rt`](src/mounted.rt) | `ElementRef` and `Mounted` (read an element's rectangle, scroll it, focus it) and `Bridge` (the renderer answers those requests) |
+| [`src/observe.rt`](src/observe.rt) | `Observers`: resize and visibility events on elements, from the renderer's layout reports, with no polling |
+| [`src/window.rt`](src/window.rt) | `Window`: the window's size and media query signals, from the renderer's reports, with no platform call |
+| [`src/coroutine.rt`](src/coroutine.rt) | `Coroutine` (a task that lives as long as its component), `Handle` (sends it messages) and `Writer` (its signal writes, applied between renders) |
+| [`src/globals.rt`](src/globals.rt) | `Global` signals and memos declared once at module level; `Globals` is each app's own copy |
+| [`src/i18n.rt`](src/i18n.rt) | `Translations`: a message catalog with a locale signal and low-level subscriptions |
 | `src/components.rs` | `Tree` and `Scope`: plain-function components with typed props and children as a prop; each instance keeps its state by key or place and reruns only when its props, its state or a signal it read changed |
 | `src/signals.rs` | `Signals<T>`: values that remember who read them, so a write wakes only those readers |
 | [`src/reactive.rs`](src/reactive.rs) | `Reactive<T>` tracks memo and effect inputs, settles derived values and runs effects after a view update |
-| [`src/suspense.rs`](src/suspense.rs) | Show a placeholder while a region waits for its resources, and run a component's hook once every boundary above it has resolved |
-| [`src/resource.rs`](src/resource.rs) | `Resource` tracks inputs and polls the current async load |
-| [`src/query.rs`](src/query.rs) | `Queries`: one shared copy of what the server answered, by key, with `invalidate` and changes shown before the server agrees |
-| [`src/boundary.rs`](src/boundary.rs) | `Boundary<E>` keeps one subtree or its render failure until retry |
-| [`src/keyed.rs`](src/keyed.rs) | `Keyed<S>` keeps each row's state across changes to list order |
-| [`src/lifecycle.rs`](src/lifecycle.rs) | `Lifecycle` runs mount, ready and destroy hooks for a component tree |
-| [`src/events.rs`](src/events.rs), [`src/events/data.rs`](src/events/data.rs) | Every standard event with typed data, listener lookup, cancellation, and `unsupported` for what a renderer can't deliver |
-| [`src/shortcuts.rs`](src/shortcuts.rs) | `Shortcut` and `ShortcutRegistry`: register key/modifier combinations, report conflicts with the registered priority, simulate triggers and unregister, with no OS API |
-| [`src/router.rs`](src/router.rs) | Typed routes, links, redirects and in-memory history |
-| [`src/links.rs`](src/links.rs) | Links that navigate inside the app, and the clicks left to the browser |
-| [`src/layouts.rs`](src/layouts.rs) | Nested layouts with an outlet for the page, kept mounted between pages that share them |
-| `src/files.rs` | `FileInfo` for a dropped or picked file, `FileSource` to read it in chunks that must add up to the size announced, `read_all`/`read_text` with a limit, `accepts` for `accept` lists, and `MemoryFiles` for tests |
-| `src/transfer.rs` | `Transfer`: the data and files a drag carries and the effects it allows; `source` finds the `draggable` element and its `data-drag-*` data, `target` the nearest `data-drop-accept` zone that takes it |
-| [`src/devtools.rs`](src/devtools.rs) | `log` with sinks for a terminal, a phone's system log and tests; the dev overlay for build errors; the inspector of components (`Tree::outline`) and signals (`Signals::census`) |
-| [`src/testing.rs`](src/testing.rs) | `Screen`: run an app headless, find elements by role and name, text or attribute, click, type and submit, and read the screen back |
-| `src/runtime.rs` | `App` and `Runtime`: messages in, patches out, in the Elm style the RFC prefers for proofs |
-| [`src/sorted.rs`](src/sorted.rs) | `read_sorted_by_key` and `peek_sorted_by_key` sort references to list items |
-| [`src/selector.rs`](src/selector.rs) | `Selector<K>` wakes readers of the previous and newly selected keys |
-| [`src/mapped.rs`](src/mapped.rs) | `Mapped<T, U>` borrows a field or another part of a signal for read-only access |
-| `src/render_writes.rs` | The debug-build warning for a signal written while a component renders |
-| [`src/timers.rs`](src/timers.rs) | `Timers` and the `Scope::interval` and `Scope::timeout` hooks cancel timers on unmount |
+| [`src/suspense.rt`](src/suspense.rt) | Show a placeholder while a region waits for its resources, and run a component's hook once every boundary above it has resolved |
+| [`src/resource.rt`](src/resource.rt) | `Resource` tracks inputs and polls the current async load |
+| [`src/query.rt`](src/query.rt) | `Queries`: one shared copy of what the server answered, by key, with `invalidate` and changes shown before the server agrees |
+| [`src/boundary.rt`](src/boundary.rt) | `Boundary<E>` keeps one subtree or its render failure until retry |
+| [`src/keyed.rt`](src/keyed.rt) | `Keyed<S>` keeps each row's state across changes to list order |
+| [`src/lifecycle.rt`](src/lifecycle.rt) | `Lifecycle` runs mount, ready and destroy hooks for a component tree |
+| [`src/events.rt`](src/events.rt), [`src/events/data.rt`](src/events/data.rt) | Every standard event with typed data, listener lookup, cancellation, and `unsupported` for what a renderer can't deliver |
+| [`src/shortcuts.rt`](src/shortcuts.rt) | `Shortcut` and `ShortcutRegistry`: register key/modifier combinations, report conflicts with the registered priority, simulate triggers and unregister, with no OS API |
+| [`src/router.rt`](src/router.rt) | Typed routes, links, redirects and in-memory history |
+| [`src/links.rt`](src/links.rt) | Links that navigate inside the app, and the clicks left to the browser |
+| [`src/layouts.rt`](src/layouts.rt) | Nested layouts with an outlet for the page, kept mounted between pages that share them |
+| `src/files.rt` | `FileInfo` for a dropped or picked file, `FileSource` to read it in chunks that must add up to the size announced, `read_all`/`read_text` with a limit, `accepts` for `accept` lists, and `MemoryFiles` for tests |
+| `src/transfer.rt` | `Transfer`: the data and files a drag carries and the effects it allows; `source` finds the `draggable` element and its `data-drag-*` data, `target` the nearest `data-drop-accept` zone that takes it |
+| [`src/devtools.rt`](src/devtools.rt) | `log` with sinks for a terminal, a phone's system log and tests; the dev overlay for build errors; the inspector of components (`Tree::outline`) and signals (`Signals::census`) |
+| [`src/testing.rt`](src/testing.rt) | `Screen`: run an app headless, find elements by role and name, text or attribute, click, type and submit, and read the screen back |
+| `src/runtime.rt` | `App` and `Runtime`: messages in, patches out, in the Elm style the RFC prefers for proofs |
+| [`src/sorted.rt`](src/sorted.rt) | `read_sorted_by_key` and `peek_sorted_by_key` sort references to list items |
+| [`src/selector.rt`](src/selector.rt) | `Selector<K>` wakes readers of the previous and newly selected keys |
+| [`src/mapped.rt`](src/mapped.rt) | `Mapped<T, U>` borrows a field or another part of a signal for read-only access |
+| `src/render_writes.rt` | The debug-build warning for a signal written while a component renders |
+| [`src/timers.rt`](src/timers.rt) | `Timers` and the `Scope::interval` and `Scope::timeout` hooks cancel timers on unmount |
 | `src/tests.rs` and [`src/tests/`](src/tests/) | The properties below |
 
 ## What it keeps
@@ -240,7 +240,7 @@ to cancel the native action. The renderer must honor both flags on
 
 `data-on-tap`, `data-on-doubletap`, `data-on-longpress`, `data-on-swipe` and
 `data-on-pinch` hear what a finger or a pen does. A mouse makes none of them:
-it has `click`, `dblclick` and the wheel. [`gestures`](src/gestures.rs) tells
+it has `click`, `dblclick` and the wheel. [`gestures`](src/gestures.rt) tells
 them apart in Rust, the same for every renderer:
 
 | Gesture | What it takes |
@@ -296,7 +296,7 @@ does not change its behavior.
 
 ## Controlled forms
 
-Keep a [`Form`](src/forms.rs) in app state. Give each form a distinct id
+Keep a [`Form`](src/forms.rt) in app state. Give each form a distinct id
 without spaces or colons. Each control has a name, label and initial value.
 A radio group shares one name and one signal. Selects and radios take
 (value, label) pairs. An empty radio value means no selection, so radio
@@ -328,7 +328,7 @@ assert!(control.default_prevented());
 In `App::view`, append a submit button to `form.node()?`. In
 `App::on_event`, pass the listener name, event and control to `handle`.
 It prevents navigation for this form and returns a snapshot only on
-a valid submit. The [profile example](../ui-web/examples/profile.rs)
+a valid submit. The [profile example](../ui-web/examples/profile.rt)
 uses all five controls and checks a rule across two fields.
 
 `validate_with` is optional. The first function checks each field. The
@@ -406,7 +406,7 @@ In `App::update`, call `refresh` when the subtree's inputs change. A failed
 child waits for `retry`, so ordinary updates to siblings never retry it. The
 fallback can return a button with `data-on-click="retry"` and the app can
 handle the event by calling `retry` with the latest inputs. The
-[page test](src/tests/boundary.rs) applies the resulting patches.
+[page test](src/tests/boundary.rt) applies the resulting patches.
 Boundaries handle explicit render errors. Panics still propagate.
 
 ## Memos and effects
@@ -566,7 +566,7 @@ types such as `struct Count(Signal)` and `struct Limit(Signal)`.
 
 ## Translations
 
-Keep `Translations` in app state. It combines [`ui::i18n::Catalog`](../ui/src/i18n.rs)
+Keep `Translations` in app state. It combines [`ui::i18n::Catalog`](../ui/src/i18n.rt)
 with a locale signal. The pure catalog and the low-level signal API are separate
 concerns:
 
@@ -892,7 +892,7 @@ components get a destroy call.
 
 ## Typed routes
 
-Implement `Route` on a page enum. In the [example](src/tests/router/pages.rs),
+Implement `Route` on a page enum. In the [example](src/tests/router/pages.rt),
 `["blog", id]` parses the second segment as a `u32` for `Page::Post`.
 `Location::parse` accepts rooted paths. Routes ignore the query and fragment
 unless they implement `with_params`. Unknown paths go to `Route::not_found`.
@@ -902,7 +902,7 @@ to 599, and `error_view` to draw its own error page. `Location::page` gives
 the status and the page: 200, 404 for the not-found page, or the error's
 status. [`ui-server`](../ui-server/README.md) answers requests with it.
 
-Place `pages.rs` beside this example:
+Place `pages.rt` beside this example:
 
 ```rust
 use std::num::NonZeroU32;
@@ -1018,7 +1018,7 @@ not-found view. Keep API and static asset requests separate. Relative
 script and Wasm URLs depend on the page path or the document's `<base>`.
 
 The [browser test](browser/test.html) feeds those paths to
-the [WebAssembly example](browser/example.rs). Run it with Chrome or
+the [WebAssembly example](browser/example.rt). Run it with Chrome or
 Chromium (set `CHROME` to the executable if needed) and the
 `wasm32-unknown-unknown` Rust target:
 
@@ -1208,9 +1208,18 @@ for the source, even if several memos update. Builds without
 
 ## Timers
 
-Keep one `Timers` per app. The renderer passes elapsed time from a monotonic
-clock to `advance` between renders. Use `next_deadline` to decide when to
-wake up. A late interval ticks once and keeps its original schedule.
+Keep one `Timers` per app, in its state, and return it from `App::timers`. A
+web page (`ui-web`) and a macOS window (`ui-desktop`) then run the timers and
+draw the app again after each tick. Without `App::timers` no timer runs.
+[The stopwatch](../ui-web/examples/stopwatch.rt) is a whole app. `ui-live`,
+`ui-server` and `ui-terminal` don't run timers yet.
+
+A late interval ticks once and keeps its original schedule. Browsers slow the
+timers of a page that is out of sight, so don't measure time by counting ticks.
+
+A renderer calls `Runtime::set_now` before each event, `Runtime::tick` when a
+timer is due, and `Runtime::wait` after both to learn when that is. Outside an
+app, `Timers::advance` and `next_deadline` do the same:
 
 ```rust
 use std::cell::Cell;
@@ -1298,7 +1307,7 @@ fn adding_an_item_shows_it() {
 }
 ```
 
-The whole app is in `src/tests/testing.rs`. `fire` sends any typed event
+The whole app is in `src/tests/testing.rt`. `fire` sends any typed event
 to a path, and `send` a message, for what a person can't do by hand.
 
 ## Run the tests

@@ -33,7 +33,7 @@ sources | grep -v '\.conda$' | while read -r hash name url; do
   [ "files:$files" = "$hash  -" ] || { echo "$file has the wrong files" >&2; exit 1; }
 done
 
-ln -s "$PWD"/sources/{bun/package/bin/bun,lean/*/bin/{lake,lean},rustc/*/rustc/bin/rustc} tools/bin
+ln -s "$PWD"/sources/{bun/package/bin/bun,lean/*/bin/{lake,lean}} tools/bin
 # Clang takes GCC's headers and libraries, not the machine's.
 echo --sysroot="$PWD/tools/x86_64-conda-linux-gnu/sysroot" --gcc-install-dir=$(echo "$PWD"/tools/lib/gcc/*/*) \
   -fuse-ld=lld -Qunused-arguments > tools/bin/clang.cfg

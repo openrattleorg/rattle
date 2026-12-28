@@ -3,6 +3,8 @@
 
 //! The line that a terminal shows while antt checks.
 
+#![cfg(unix)] // Both tests use a pseudo-terminal.
+
 mod common;
 
 use std::process::Command;

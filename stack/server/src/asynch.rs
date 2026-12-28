@@ -22,8 +22,8 @@
 //! request's handler to finish needs more workers than it has waiting.
 
 use crate::{
-    closing, ends_at_close, parse_more, pull, refusal, sweep, Call, Conn, Drain, DrainPlace, End, Handle, Handler, Patience, Plain,
-    Server, Shared, CONTINUE, DRAIN_TIME, MAX_BODY, MAX_DRAIN, MAX_REQUESTS, MAX_UPGRADED, TIMEOUT,
+    closing, ends_at_close, final_answer, parse_more, pull, refusal, sweep, Call, Conn, Drain, DrainPlace, End, Handle, Handler, Patience, Plain,
+    Sent, Server, Shared, CONTINUE, DRAIN_TIME, MAX_BODY, MAX_DRAIN, MAX_REQUESTS, MAX_UPGRADED, TIMEOUT, WRITE_SLICE,
 };
 use http::chunked::{self, Decoder};
 use http::request::{Framing, Parsed};
@@ -287,15 +287,38 @@ enum Stop {
 }
 
 /// `fut`'s output, unless the connection is cut, `until` passes, or (when `stopping` is given) the server is
-/// stopping, first.
+/// stopping, first. The absolute deadline is checked before `fut` is polled, as `before_read` and `put` of `lib.rs`
+/// check what is left before each read or write: an operation that starts before its deadline may finish and keeps
+/// its result and side effects. A completed operation is never reclassified as a timeout. The wake-up timer is
+/// polled, and so registered with the runtime, only when the operation returns `Pending`. Callers that do long work
+/// in pieces check the same absolute deadline before each piece (`put` does).
 async fn guarded<T>(gate: &Gate, stopping: Option<&AtomicBool>, until: Option<Instant>, fut: impl Future<Output = T>) -> Result<T, Stop> {
-    let mut fut = std::pin::pin!(fut);
     let mut timer = until.map(runtime::sleep_until);
+    guarded_with(gate, stopping, until, &mut timer, Instant::now, fut).await
+}
+
+/// `guarded` with its absolute deadline, timer future and clock separate (`None`: no deadline); tests pass a timer
+/// and clock they control. The deadline is checked before polling `fut`; the timer is polled only once `fut` is
+/// `Pending`, reusing its runtime key when the same timer is passed again (as `Io::put` does across slices).
+async fn guarded_with<T, TMR: Future<Output = ()> + Unpin, C: FnMut() -> Instant>(
+    gate: &Gate,
+    stopping: Option<&AtomicBool>,
+    until: Option<Instant>,
+    timer: &mut Option<TMR>,
+    mut now: C,
+    fut: impl Future<Output = T>,
+) -> Result<T, Stop> {
+    let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(move |cx| {
         // The waker first, then the flags: a cut that comes in between has set its flag before it wakes.
         gate.register(cx.waker());
         if gate.is_cut() {
             return Poll::Ready(Err(Stop::Cut));
+        }
+        // The absolute deadline first: an operation whose deadline passed before it is polled must not start.
+        // Checking the instant does not poll the timer, so an immediately ready operation never registers a wake-up.
+        if until.is_some_and(|at| now() >= at) {
+            return Poll::Ready(Err(Stop::Timeout));
         }
         if let Poll::Ready(output) = fut.as_mut().poll(cx) {
             return Poll::Ready(Ok(output));
@@ -303,7 +326,8 @@ async fn guarded<T>(gate: &Gate, stopping: Option<&AtomicBool>, until: Option<In
         if stopping.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             return Poll::Ready(Err(Stop::Stopping));
         }
-        if let Some(timer) = &mut timer {
+        // Only a pending operation needs the deadline wake-up: register the timer now, not before the poll above.
+        if let Some(timer) = timer.as_mut() {
             if std::pin::Pin::new(timer).poll(cx).is_ready() {
                 return Poll::Ready(Err(Stop::Timeout));
             }
@@ -611,14 +635,28 @@ impl Io {
         guarded(&self.gate, None, None, blocking(&self.ctx.workers, job)).await.map_err(|_| ErrorKind::ConnectionAborted.into())
     }
 
-    /// Writes all of `bytes` within the timeout of now, as `put` of `lib.rs` does.
-    async fn put(&self, bytes: &[u8]) -> io::Result<()> {
+    /// Writes all of `bytes` within the timeout of now, in slices, as `put` of `lib.rs` does: the same absolute
+    /// deadline is checked before each slice, so a client that reads too slowly is cut between slices and a last
+    /// slice that completed keeps its success.
+    async fn put(&self, mut bytes: &[u8]) -> io::Result<()> {
         let until = Instant::now().checked_add(self.ctx.config.timeout);
-        match guarded(&self.gate, None, until, self.stream.write_all(bytes)).await {
-            Ok(written) => written,
-            Err(Stop::Timeout) => Err(ErrorKind::TimedOut.into()),
-            Err(_) => Err(ErrorKind::ConnectionAborted.into()),
+        // One timer for the whole put: each slice uses the same absolute deadline, and a pending slice reuses
+        // the runtime timer key instead of leaving a heap entry per slice.
+        let mut timer = until.map(runtime::sleep_until);
+        while !bytes.is_empty() {
+            let slice = &bytes[..bytes.len().min(WRITE_SLICE)];
+            let written = match guarded_with(&self.gate, None, until, &mut timer, Instant::now, self.stream.write(slice)).await {
+                Ok(Ok(written)) => written,
+                Ok(Err(error)) => return Err(error),
+                Err(Stop::Timeout) => return Err(ErrorKind::TimedOut.into()),
+                Err(_) => return Err(ErrorKind::ConnectionAborted.into()),
+            };
+            if written == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[written..];
         }
+        Ok(())
     }
 }
 
@@ -628,7 +666,8 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, gate: Arc<Gate>, peer: Opt
     match run(&io, &mut booking).await {
         Ok(End::Switch(response, early)) => hand_over(io, booking, response, early, &live.0),
         // (It keeps its place meanwhile: the booking is dropped at the end.)
-        Ok(End::Answered) => {
+        // (A plain socket has one way to end, so a cut answer ends like a whole one.)
+        Ok(End::Answered | End::Cut) => {
             // (A stop wakes this task, so it need not look every tick.)
             let limits = Drain { tick: DRAIN_TIME, ..Drain::new(DRAIN_TIME, MAX_DRAIN) };
             drain(&io.stream, &io.gate, &io.ctx.shared.stopping, limits).await;
@@ -685,7 +724,8 @@ fn switch_thread(ctx: &Ctx, job: impl FnOnce() + Send + 'static) -> io::Result<(
 async fn run(io: &Io, booking: &mut Booking) -> io::Result<End<Response>> {
     let mut buffer = Vec::new();
     for served in 1..=MAX_REQUESTS {
-        let Some(answer) = answer(io, &mut buffer).await? else { return Ok(End::Quiet) };
+        let Some(mut answer) = answer(io, &mut buffer).await? else { return Ok(End::Quiet) };
+        answer.response = final_answer(answer.response);
         let keep = answer.keep && served < MAX_REQUESTS && !io.ctx.shared.stopping();
         let keep = keep && !ends_at_close(&answer.response, answer.head);
         if answer.response.is_switching() {
@@ -694,15 +734,18 @@ async fn run(io: &Io, booking: &mut Booking) -> io::Result<End<Response>> {
                 _ if !reserve(&io.ctx.shared, booking) => Response::text(503, "too many switched connections"),
                 _ => return Ok(End::Switch(answer.response, buffer)),
             };
-            io.put(&closing(refusal).to_bytes()).await?;
+            // A refused switch still answers a `HEAD` with no body.
+            let refusal = closing(refusal);
+            io.put(&if answer.head { refusal.to_head_bytes() } else { refusal.to_bytes() }).await?;
             return Ok(End::Answered);
         }
         let response = if keep { answer.response } else { closing(answer.response) };
         if response.is_streamed() {
-            if !send_streamed(io, &response, answer.head).await? || !keep {
-                return Ok(End::Answered);
+            match send_streamed(io, &response, answer.head).await? {
+                Sent::Whole if keep => continue,
+                Sent::Whole | Sent::Refused => return Ok(End::Answered),
+                Sent::Cut => return Ok(End::Cut),
             }
-            continue;
         }
         io.put(&if answer.head { response.to_head_bytes() } else { response.to_bytes() }).await?;
         if !keep {
@@ -772,6 +815,10 @@ async fn answer(io: &Io, buffer: &mut Vec<u8>) -> io::Result<Option<Answer>> {
     let keep = framing == Framing::Length(0) && !request.wants_close();
     let head = request.method == "HEAD";
     let answer = |response| Ok(Some(Answer { response, head, keep }));
+    // Past the parsing, an error still answers a `HEAD` with no body; the connection closes, since the body
+    // was not read in full or the handler panicked. `end` above is only for errors before the method could be
+    // read.
+    let failed = |response| Ok(Some(Answer { response, head, keep: false }));
     if length > MAX_BODY {
         return Ok(Some(Answer { response: Response::text(413, "body too large"), head, keep: false }));
     }
@@ -791,7 +838,7 @@ async fn answer(io: &Io, buffer: &mut Vec<u8>) -> io::Result<Option<Answer>> {
     let body = if framing == Framing::Chunked {
         match read_chunked(io, buffer, &mut chunk, deadline).await? {
             Ok(body) => body,
-            Err(response) => return end(response),
+            Err(response) => return failed(response),
         }
     } else {
         let mut body = std::mem::take(buffer);
@@ -800,7 +847,7 @@ async fn answer(io: &Io, buffer: &mut Vec<u8>) -> io::Result<Option<Answer>> {
             let want = (length - body.len()).min(chunk.len());
             let n = io.read(&mut chunk[..want], deadline).await?;
             if n == 0 {
-                return end(Response::text(400, "the body ended early"));
+                return failed(Response::text(400, "the body ended early"));
             }
             body.extend_from_slice(&chunk[..n]);
         }
@@ -823,7 +870,7 @@ async fn answer(io: &Io, buffer: &mut Vec<u8>) -> io::Result<Option<Answer>> {
             let response = if version == (1, 0) { response.until_close() } else { response };
             Ok(Some(Answer { response, head, keep: !wants_close }))
         }
-        None => end(Response::text(500, "internal server error")),
+        None => failed(Response::text(500, "internal server error")),
     }
 }
 
@@ -854,17 +901,17 @@ async fn next_piece(io: &Io, response: &Response) -> io::Result<Option<io::Resul
     Ok(io.worker(move || pull(&ours)).await?.unwrap_or_else(|| Some(Err(io::Error::other("a piece panicked")))))
 }
 
-/// Writes a streamed response: `send_streamed` of `lib.rs`. False when it was cut short or refused.
-async fn send_streamed(io: &Io, response: &Response, head: bool) -> io::Result<bool> {
+/// Writes a streamed response: `send_streamed` of `lib.rs`.
+async fn send_streamed(io: &Io, response: &Response, head: bool) -> io::Result<Sent> {
     let has_body = !head && response.has_body();
     let mut next = if has_body { Some(next_piece(io, response).await?) } else { None };
     if let Some(Some(Err(_))) = next {
         io.put(&closing(Response::text(500, "internal server error")).to_bytes()).await?;
-        return Ok(false);
+        return Ok(Sent::Refused);
     }
     io.put(&response.to_head_bytes()).await?;
     if !has_body {
-        return Ok(true);
+        return Ok(Sent::Whole);
     }
     let promised = response.promised_length();
     let mut sent: u64 = 0;
@@ -877,7 +924,7 @@ async fn send_streamed(io: &Io, response: &Response, head: bool) -> io::Result<b
             Some(Ok(piece)) => {
                 sent += piece.len() as u64;
                 if promised.is_some_and(|promised| sent > promised) {
-                    return Ok(false);
+                    return Ok(Sent::Cut);
                 }
                 let bytes = if response.is_chunked() { http::response::chunk(&piece) } else { piece };
                 if !bytes.is_empty() {
@@ -886,14 +933,175 @@ async fn send_streamed(io: &Io, response: &Response, head: bool) -> io::Result<b
             }
             None => {
                 if promised.is_some_and(|promised| sent < promised) {
-                    return Ok(false);
+                    return Ok(Sent::Cut);
                 }
                 if response.is_chunked() {
                     io.put(LAST_CHUNK).await?;
                 }
-                return Ok(true);
+                return Ok(Sent::Whole);
             }
-            Some(Err(_)) => return Ok(false),
+            Some(Err(_)) => return Ok(Sent::Cut),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_expired_deadline_cuts_before_the_operation_is_polled() {
+    let gate = Gate::new();
+    let ran = Rc::new(Cell::new(false));
+    let marker = Rc::clone(&ran);
+    let until = Instant::now() + Duration::from_millis(20);
+    let outcome = runtime::block_on(guarded(&gate, None, Some(until), async move {
+        runtime::sleep_until(until).await;
+        marker.set(true);
+        7
+    }));
+    assert_eq!(outcome, Err(Stop::Timeout));
+    assert!(!ran.get(), "the operation ran after its deadline");
+}
+
+#[cfg(test)]
+#[test]
+fn an_immediately_ready_operation_is_not_polled_after_its_deadline() {
+    let gate = Gate::new();
+    let ran = Rc::new(Cell::new(false));
+    let marker = Rc::clone(&ran);
+    let until = Instant::now();
+    std::thread::sleep(Duration::from_millis(20));
+    let outcome = runtime::block_on(guarded(&gate, None, Some(until), async move {
+        marker.set(true);
+        7
+    }));
+    assert_eq!(outcome, Err(Stop::Timeout));
+    assert!(!ran.get(), "an immediate operation ran after its deadline");
+}
+
+#[cfg(test)]
+struct CountedTimer {
+    polls: Rc<Cell<usize>>,
+    ready: Rc<Cell<bool>>,
+}
+
+#[cfg(test)]
+impl Future for CountedTimer {
+    type Output = ();
+    fn poll(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<()> {
+        self.polls.set(self.polls.get() + 1);
+        if self.ready.get() { Poll::Ready(()) } else { Poll::Pending }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_operation_started_before_the_deadline_keeps_its_result() {
+    let gate = Gate::new();
+    let start = Instant::now();
+    let until = start + Duration::from_secs(30);
+    let clock = Rc::new(Cell::new(start));
+    let guard_clock = Rc::clone(&clock);
+    let operation_clock = Rc::clone(&clock);
+    let ran = Rc::new(Cell::new(false));
+    let operation_ran = Rc::clone(&ran);
+    let polls = Rc::new(Cell::new(0));
+    let timer = CountedTimer { polls: Rc::clone(&polls), ready: Rc::new(Cell::new(false)) };
+    let mut timer = Some(timer);
+    // The clock is controlled, not timed: the operation starts before the deadline, moves the clock past it
+    // inside its poll, and returns 7. Its result and side effect must be kept, not reclassified as a timeout by a
+    // post-completion deadline check.
+    let outcome = runtime::block_on(guarded_with(
+        &gate,
+        None,
+        Some(until),
+        &mut timer,
+        move || guard_clock.get(),
+        async move {
+            operation_ran.set(true);
+            operation_clock.set(until + Duration::from_secs(1));
+            7
+        },
+    ));
+    assert_eq!(outcome, Ok(7));
+    assert!(ran.get(), "the operation did not run");
+    assert_eq!(clock.get(), until + Duration::from_secs(1), "the operation did not cross the deadline");
+    assert_eq!(polls.get(), 0, "a completed operation polled its timer");
+}
+
+#[cfg(test)]
+#[test]
+fn an_immediately_ready_operation_does_not_poll_its_timer() {
+    let gate = Gate::new();
+    let polls = Rc::new(Cell::new(0));
+    let ready = Rc::new(Cell::new(false));
+    let timer = CountedTimer { polls: Rc::clone(&polls), ready };
+    let mut timer = Some(timer);
+    let until = Instant::now() + Duration::from_secs(60);
+    let outcome = runtime::block_on(guarded_with(&gate, None, Some(until), &mut timer, Instant::now, async { 7 }));
+    assert_eq!(outcome, Ok(7));
+    assert_eq!(polls.get(), 0, "an immediately ready operation registered its timer");
+}
+
+#[cfg(test)]
+#[test]
+fn a_pending_operation_registers_its_timer_and_wakes_for_the_deadline() {
+    let gate = Gate::new();
+    let polls = Rc::new(Cell::new(0));
+    let ready = Rc::new(Cell::new(false));
+    let timer = CountedTimer { polls: Rc::clone(&polls), ready: Rc::clone(&ready) };
+    let mut timer = Some(timer);
+    let mut fut = std::pin::pin!(guarded_with(&gate, None, None, &mut timer, Instant::now, std::future::pending::<()>()));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(polls.get(), 1, "a pending operation did not register its timer");
+    ready.set(true);
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(Stop::Timeout)));
+    assert_eq!(polls.get(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_ends_a_pending_operation_without_registering_its_timer() {
+    let gate = Gate::new();
+    gate.cut();
+    let polls = Rc::new(Cell::new(0));
+    let ready = Rc::new(Cell::new(false));
+    let timer = CountedTimer { polls: Rc::clone(&polls), ready };
+    let mut timer = Some(timer);
+    let outcome = runtime::block_on(guarded_with(&gate, None, None, &mut timer, Instant::now, std::future::pending::<()>()));
+    assert_eq!(outcome, Err(Stop::Cut));
+    assert_eq!(polls.get(), 0, "a cut operation registered its timer");
+}
+
+#[cfg(test)]
+#[test]
+fn a_stopping_operation_ends_without_registering_its_timer() {
+    let gate = Gate::new();
+    let stopping = AtomicBool::new(true);
+    let polls = Rc::new(Cell::new(0));
+    let ready = Rc::new(Cell::new(false));
+    let timer = CountedTimer { polls: Rc::clone(&polls), ready };
+    let mut timer = Some(timer);
+    let outcome = runtime::block_on(guarded_with(&gate, Some(&stopping), None, &mut timer, Instant::now, std::future::pending::<()>()));
+    assert_eq!(outcome, Err(Stop::Stopping));
+    assert_eq!(polls.get(), 0, "a stopping operation registered its timer");
+}
+
+#[cfg(test)]
+#[test]
+fn one_wake_up_timer_is_reused_across_pending_parts() {
+    runtime::block_on(async {
+        let gate = Gate::new();
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut timer = Some(until).map(runtime::sleep_until);
+        for part in 0..3 {
+            let outcome = guarded_with(&gate, None, Some(until), &mut timer, Instant::now, async move {
+                runtime::yield_now().await;
+                part
+            }).await;
+            assert_eq!(outcome, Ok(part));
+            assert_eq!(runtime::time::pending(), 1, "a pending part did not keep one timer");
+        }
+        drop(timer);
+        assert_eq!(runtime::time::pending(), 0, "the timer outlived the put");
+    });
 }

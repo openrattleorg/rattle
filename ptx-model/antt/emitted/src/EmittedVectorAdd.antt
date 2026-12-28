@@ -1,0 +1,131 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXEmitted.Emitted use Env, Instr, Thread, action, initial-thread, set, word64
+from PTXEmitted.Emitted.Act use load, next, store
+from PTXEmitted.Emitted.Instr use
+    add32, add64, add64Imm, addF32, braUnless, cvtU64U32, cvtaLocal, ld64, ldF32, ldParam32,
+    ldParam64, movSpecial, movValues, mulLo32, mulLo64Imm, ret, setpLt32, st64, stF32
+from PTXEmitted.Emitted.Special use ctaid, ntid, tid
+from PTXModel.Interleaving use Access, Event, log-access
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- BEGIN EMITTED CODE
+abbrev pub emitted-code : List Instr
+emitted-code = [ ldParam64 0 0, movValues 1, cvtaLocal 1 1, st64 1 0, ldParam64 2 1, movValues 3,
+    cvtaLocal 3 3, add64Imm 4 3 8, st64 4 2, ldParam64 5 2, movValues 6, cvtaLocal 6 6,
+    add64Imm 7 6 16, st64 7 5, ldParam32 0 3, movSpecial 1 ctaid, movSpecial 2 ntid, mulLo32 3 1 2,
+    movSpecial 4 tid, add32 5 3 4, setpLt32 0 5 0, braUnless 0 44, cvtU64U32 8 5, movValues 10,
+    cvtaLocal 10 10, ld64 9 10, mulLo64Imm 11 8 4, add64 12 9 11, ldF32 0 12, movValues 14,
+    cvtaLocal 14 14, add64Imm 15 14 8, ld64 13 15, mulLo64Imm 16 8 4, add64 17 13 16, ldF32 1 17,
+    addF32 2 0 1, movValues 19, cvtaLocal 19 19, add64Imm 20 19 16, ld64 18 20, mulLo64Imm 21 8 4,
+    add64 22 18 21, stF32 22 2, ret ]
+
+-- END EMITTED CODE
+
+abbrev pub values-bytes : ℕ
+values-bytes = 24
+
+-- Global memory consists of 4-byte cells, keyed by byte address. Turn checks
+-- require alignment, so two accesses either share all four bytes or none.
+abbrev pub Mem : Type 0 → Type 0
+Mem F = ℕ → F
+
+-- A one-row launch (all y and z dimensions equal 1). The input bases
+-- are read as u64 parameters. The length fits its u32 slot.
+pub record Launch : Type 0 where
+  pub a : ℕ
+  pub b : ℕ
+  pub out : ℕ
+  pub n : ℕ
+  pub n-fits : n < 4294967296
+  pub blocks : ℕ
+  pub threads : ℕ
+
+-- The scheduler uses the actual thread identity, without the PTX wrap.
+abbrev pub Point : Type 0
+Point = ℕ × ℕ
+
+abbrev pub index : Launch → Point → ℕ
+index l q = q.0 * l.threads + q.1
+
+abbrev pub cell : ℕ → ℕ → ℕ
+cell base i = word64 (word64 base + i * 4)
+
+abbrev pub environment : Launch → Point → Env
+environment l q = record {
+  param64 = λ k. cond (eqb k 0) l.a (cond (eqb k 1) l.b l.out);
+  param32 = λ _. l.n;
+  block-x = q.0;
+  width-x = l.threads;
+  thread-x = q.1;
+}
+
+pub record Config (F : Type 0) : Type 0 where
+  pub locals : ℕ → Thread F
+  pub mem : Mem F
+  pub events : List Event
+
+abbrev pub start : {F : Type 0} → Mem F → Config F
+start m = record { locals = λ _. initial-thread (m 0); mem = m; events = [] }
+
+abbrev pub aligned : ℕ → Bool
+aligned addr = eqb (addr % 4) 0
+
+abbrev pub accessible : (ℕ → Bool) → ℕ → Bool
+accessible valid addr = cond (valid addr) (aligned addr) false
+
+abbrev pub tick : {F : Type 0}
+    → (F → F → F)
+    → List Instr
+    → Env
+    → (ℕ → Bool)
+    → Thread F
+    → Mem F
+    → Option (Thread F × Mem F × Option Access)
+tick add code env valid t m =
+    cond t.halted (some (t, m, none)) (elim (action add code values-bytes env t) [
+      | some (next s) ↦ some (s, m, none)
+      | some (load x k) ↦
+          cond (accessible valid x) (some (k (m x), m, some (record { cell = x; write = false })))
+            none
+      | some (store x v s) ↦
+          cond (accessible valid x) (some (s, set m x v, some (record { cell = x; write = true })))
+            none
+      | none ↦ none
+    ])
+
+abbrev pub turn : {F : Type 0}
+    → (F → F → F)
+    → List Instr
+    → Launch
+    → (ℕ → Bool)
+    → Point
+    → Config F
+    → Option (Config F)
+turn add code l valid q s =
+    let i = index l q in
+    elim (tick add code (environment l q) valid (s.locals i) s.mem) [
+      | none ↦ none
+      | some r ↦
+          some
+            (record { locals = set s.locals i r.0; mem = r.1; events = log-access i r.2 s.events })
+    ]
+
+abbrev pub run : {F : Type 0}
+    → (F → F → F)
+    → List Instr
+    → Launch
+    → (ℕ → Bool)
+    → List Point
+    → Config F
+    → Option (Config F)
+run add code l valid [] s = some s
+run add code l valid (q ∷ rest) s = elim (turn add code l valid q s) [
+  | none ↦ none
+  | some updated ↦ run add code l valid rest updated
+]

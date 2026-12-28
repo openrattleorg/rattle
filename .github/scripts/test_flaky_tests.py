@@ -1,5 +1,11 @@
 """flaky_tests.py refuses tight clocks and folders shared by the tests of one process."""
+import contextlib
+import io
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import flaky_tests
 
@@ -35,6 +41,16 @@ class SharedFolders(unittest.TestCase):
     @unittest.skipUnless((flaky_tests.ROOT / ".git").exists(), "ci_controls.py runs a copy that git does not know")
     def test_the_tree_has_none(self):
         self.assertEqual(flaky_tests.main([]), 0)
+
+    def test_a_new_file_ends_in_rt_and_is_read_too(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "stack/a/src").mkdir(parents=True)
+            (Path(folder) / "stack/a/src/tests.rt").write_text('assert!(start.elapsed() < Duration::from_secs(1));\n')
+            for command in (["init", "-q"], ["add", "."]):
+                subprocess.run(["git", *command], cwd=folder, check=True)
+            with mock.patch.object(flaky_tests, "ROOT", Path(folder)), contextlib.redirect_stdout(io.StringIO()) as shown:
+                self.assertEqual(flaky_tests.main([]), 1)
+        self.assertIn("tests.rt:1:", shown.getvalue())
 
 
 if __name__ == "__main__":

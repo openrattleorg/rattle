@@ -42,4 +42,4 @@ To store one for a machine, run `bench.py` with `--save` while nothing else runs
 
 ## Add a workload
 
-Write a program that calls `timed::run`, and add it to `WORKLOADS` in `bench.py`. Its checksum has to depend on all of its work. `test_bench.py` builds the `.rs` workloads with `rustc` and checks their checksums, so take the number from there and not from the compiler under test.
+Write a program that calls `timed::run`, and add it to `WORKLOADS` in `bench.py`. Its checksum has to depend on all of its work. Compute it another way too where you can, as `test_bench.py` does for `zlib`, and not only with the compiler under test.

@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+//! `toml`: a TOML 1.0 reader for configuration files, pure with no I/O.
+//!
+//! Owns: `parse` (the reader in `reader.rt`), the validation of date-time
+//! text (`datetime.rt`) and the typed getters by dotted path. Never
+//! absorbs: writing TOML.
+//!
+//! Like `json`, these files are Rattle's Rust dialect, so Rattle
+//! builds them; contracts come when a file is renamed to `.rt`.
+//!
+//! The properties it keeps, tested in `tests.rt`: `parse` reads tables,
+//! arrays of tables, inline tables, arrays, all four string forms,
+//! integers in the four bases with underscores, floats with `inf` and
+//! `nan`, booleans and date-times kept as their text after validation; it
+//! refuses with a 1-based line and column everything TOML 1.0 forbids —
+//! above all a key or table defined twice, extending an inline table or a
+//! static array, and a bad escape; an input beyond `MAX_SIZE` bytes or
+//! `MAX_DEPTH` levels of nesting is refused instead of overflowing the
+//! stack, and no input makes it panic.
+
+mod datetime;
+mod reader;
+
+#[cfg(test)]
+mod tests;
+
+/// The largest input `parse` reads, in bytes.
+pub const MAX_SIZE: usize = 1 << 20;
+
+/// The deepest nesting `parse` reads: of arrays and inline tables inside a
+/// value, and of table path segments from the root.
+pub const MAX_DEPTH: usize = 128;
+
+/// Why the text is not TOML, and where: a 1-based line and column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub line: usize,
+    pub column: usize,
+    pub why: &'static str,
+}
+
+/// A TOML value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    String(String),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    /// An offset or local date-time, kept as its text after validation.
+    Datetime(String),
+    Array(Vec<Value>),
+    /// Keys in the order they were written; no key twice.
+    Table(Vec<(String, Value)>),
+}
+
+impl Value {
+    /// The value under `key`, if this is a table that has it.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Table(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_integer(&self) -> Option<i64> {
+        match self {
+            Value::Integer(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Value::Float(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Boolean(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_datetime(&self) -> Option<&str> {
+        match self {
+            Value::Datetime(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_table(&self) -> Option<&[(String, Value)]> {
+        match self {
+            Value::Table(entries) => Some(entries),
+            _ => None,
+        }
+    }
+}
+
+/// A parsed document: the root table of a TOML file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Document {
+    entries: Vec<(String, Value)>,
+}
+
+impl Document {
+    pub(crate) fn new(entries: Vec<(String, Value)>) -> Document {
+        Document { entries }
+    }
+
+    /// The entries of the root table, in the order they were written.
+    pub fn entries(&self) -> &[(String, Value)] {
+        &self.entries
+    }
+
+    /// The value at a dotted path such as `server.port`, if every step is
+    /// a table that has the next segment. A key that contains a dot cannot
+    /// be named this way; use `Value::get` on its table instead.
+    pub fn get(&self, path: &str) -> Option<&Value> {
+        let mut entries: &[(String, Value)] = &self.entries;
+        let mut segments = path.split('.').peekable();
+        while let Some(segment) = segments.next() {
+            let (_, value) = entries.iter().find(|(k, _)| k == segment)?;
+            if segments.peek().is_none() {
+                return Some(value);
+            }
+            match value {
+                Value::Table(inner) => entries = inner.as_slice(),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The string at `path`, if it is one.
+    pub fn get_str(&self, path: &str) -> Option<&str> {
+        self.get(path)?.as_str()
+    }
+
+    /// The integer at `path`, if it is one.
+    pub fn get_integer(&self, path: &str) -> Option<i64> {
+        self.get(path)?.as_integer()
+    }
+
+    /// The float at `path`, if it is one.
+    pub fn get_float(&self, path: &str) -> Option<f64> {
+        self.get(path)?.as_float()
+    }
+
+    /// The boolean at `path`, if it is one.
+    pub fn get_bool(&self, path: &str) -> Option<bool> {
+        self.get(path)?.as_bool()
+    }
+
+    /// The date-time text at `path`, if it is one.
+    pub fn get_datetime(&self, path: &str) -> Option<&str> {
+        self.get(path)?.as_datetime()
+    }
+}
+
+/// Read `text` as a TOML 1.0 document, refusing with a 1-based line and
+/// column everything the specification forbids.
+pub fn parse(text: &str) -> Result<Document, Refused> {
+    reader::read(text)
+}

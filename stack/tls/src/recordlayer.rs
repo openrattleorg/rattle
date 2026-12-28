@@ -4,7 +4,7 @@
 //! [`RecordLayer`] sits between the transport and the handshake. It finds records in the bytes that [`push`]
 //! takes, decides **what each record is before anything is opened**, opens the protected ones, joins handshake
 //! fragments into whole messages and hands out [`Event`]s. On the way out it cuts messages and data into records
-//! and protects them. It holds the rules of RFC 9846 section 5 that `record.rs` cannot hold, because they need
+//! and protects them. It holds the rules of RFC 9846 section 5 that `record.rt` cannot hold, because they need
 //! the state of the connection:
 //!
 //! * **Sorting by outer type before `open`.** A failed [`Opener::open`](crate::record::Opener::open) ends that

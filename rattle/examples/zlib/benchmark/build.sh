@@ -6,7 +6,7 @@
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 rm -rf build
-mkdir -p build/crates
+mkdir build
 
 # lean-zip is first built as it ships, by Lake with Lean's own C compiler.
 cp -r "$here/drivers/lean-zip" build
@@ -57,50 +57,14 @@ all() {
   library zlib-ng zlib zlib-ng -DZLIB_COMPAT=ON -DBUILD_TESTING=OFF
 }
 
-# crate NAME EDITION TYPE FILE [OPTION]..
-crate() {
-  local name=$1 edition=$2 type=$3 file=$4
-  shift 4
-  rustc --crate-name $name --edition $edition --crate-type $type $file $crate_flags "$@" \
-    --sysroot sources/rust-std/*/rust-std-*/ --cap-lints allow -L build/crates --out-dir build/crates
-}
-
-features() { printf -- '--cfg=feature="%s" ' "$@"; }
-
-# crates PROFILE [LINKED].. builds zlib-rs and miniz_oxide
-crates() {
-  crate_flags="-Copt-level=3 -Ctarget-cpu=native -Ccodegen-units=1 -Cpanic=abort $1"
-  crate_flags+=" -Cllvm-args=-enable-dfa-jump-thread"
-  shift
-  export CARGO_PKG_VERSION=0.6.8 CARGO_PKG_VERSION_MAJOR=0
-  crate zlib_rs 2021 rlib sources/zlib-rs/*/src/lib.rs \
-    $(features std rust-allocator __internal-api avx512 vpclmulqdq)
-  crate libz_rs_sys 2021 staticlib sources/libz-rs-sys/*/src/lib.rs -Clto --extern zlib_rs \
-    $(features std rust-allocator export-symbols)
-  crate simd_adler32 2018 rlib sources/simd-adler32/*/src/lib.rs $(features std)
-  crate miniz_oxide 2021 rlib sources/miniz_oxide/*/src/lib.rs --extern simd_adler32 \
-    $(features with-alloc simd simd-adler32)
-  crate miniz_driver 2021 staticlib "$here/drivers/miniz_oxide.rs" -Clto \
-    --extern miniz_oxide=build/crates/libminiz_oxide.rlib
-
-  link="gcc -O3 -march=native -Wl,-z,now $here/drivers/main.c"
-  $link -I build/zlib-gcc -I sources/zlib/* "$here/drivers/zlib.c" build/crates/liblibz_rs_sys.a \
-    "$@" -ldl -pthread -o programs/zlib-rs
-  $link build/crates/libminiz_driver.a "$@" -ldl -pthread -o programs/miniz_oxide
-}
-
 # The profiles are of this benchmark, run on parts of Silesia.
 all gcc -fprofile-generate
 all clang -mllvm -vp-counters-per-site=16 -fprofile-generate
-crates -Cprofile-generate=$PWD/build/crates/profile \
-  -u__llvm_profile_runtime $(find sources/rust-std -name 'libprofiler*.rlib')
 
 CORPUS=training FILES= REPEATS=1 "$here/measure.js"
 
 for profile in build/*-clang/profile; do
   llvm-profdata merge --output $profile/default.profdata $profile/*.profraw
 done
-$(find sources/llvm-tools -name llvm-profdata) merge --output build/crates/merged build/crates/profile
 all gcc -fprofile-partial-training -fprofile-use
 all clang -fprofile-use
-crates -Cprofile-use=$PWD/build/crates/merged

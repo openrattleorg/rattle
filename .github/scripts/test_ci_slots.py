@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -21,6 +22,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import automerge_gate as G  # noqa: E402
 import ci_slots as S  # noqa: E402
+import tree_checks  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WF = ROOT / ".github" / "workflows"
@@ -119,7 +121,7 @@ class AdmitStep(Quiet):
     def full(self, path, *a, **k):
         if "/jobs" in path:
             return {"jobs": [{"name": "stack", "status": "in_progress", "labels": ["ubuntu-latest"]}]}
-        return {"workflow_runs": [run(n, "bob") for n in range(1, 1 + LIMITS["pr_runs"])]}
+        return {"workflow_runs": [run(n, "bob") for n in range(-100, -100 + LIMITS["pr_runs"])]}
 
     def test_a_full_line_fails_the_step(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -213,6 +215,56 @@ class Pump(unittest.TestCase):
             self.assertFalse(S.box_open("o/r", 7))
         with mock.patch.object(pr_box, "read", mock.Mock(side_effect=ValueError)), mock.patch.object(S, "log"):
             self.assertFalse(S.box_open("o/r", 7))
+
+    def test_box_open_checks_policy_at_the_runs_frozen_base(self):
+        import base64
+        import pr_box
+        from unittest import mock
+        said = {"body": pr_box.receipt("0123456789ab") + "\n- [x] No LLM was used.",
+                "created_at": "2026-12-24T00:00:00Z", "user": {"type": "User", "login": "newbie"},
+                "commits": ["0123456789ab" + "c" * 28], "files": ["stack/controls.py"], "started_by": []}
+        old_text = "Core maintainers: @alice\n"
+        new_text = "Core maintainers: @alice @newbie\n"
+        protected_owners = "*\n/stack/controls.py @noler-projects @openrattleorg/core-maintainers\n"
+        open_owners = "*\n"
+
+        def b64(text):
+            return {"content": base64.b64encode(text.encode()).decode()}
+
+        def make_api(expected_ref, sha, maintainers, codeowners):
+            def fake_api(path, check=True):
+                if f"commits?sha={expected_ref}&" in path:
+                    return [{"sha": sha}]
+                if f"contents/MAINTAINERS?ref={sha}" in path:
+                    return b64(maintainers)
+                if f"contents/.github/CODEOWNERS?ref={sha}" in path:
+                    return b64(codeowners)
+                return None
+            return fake_api
+
+        orig_maintainers = pr_box.trusted_base.core_maintainers
+
+        def fake_maintainers(text=None):
+            return {"alice", "newbie"} if text is None else orig_maintainers(text)
+
+        with mock.patch.object(pr_box, "read", lambda repo, number: said), \
+                mock.patch.object(pr_box.trusted_base, "core_maintainers", side_effect=fake_maintainers), \
+                mock.patch.object(S, "log"):
+            old_api = make_api("release", "oldbase", old_text, protected_owners)
+            # Base branch policy protects stack/controls.py and does not list @newbie yet: do not loop.
+            self.assertFalse(S.box_open("o/r", 7, since="2026-12-27T13:17:09Z", api=old_api, base_ref="release"))
+            # Coherent historical policy: if stack/controls.py was unprotected at that base, allow rerun.
+            unprotected_api = make_api("release", "oldbase", old_text, open_owners)
+            self.assertTrue(S.box_open("o/r", 7, since="2026-12-27T13:17:09Z", api=unprotected_api, base_ref="release"))
+            # Once someone who was already in the frozen base approves or comments /ci, allow rerun.
+            said_approved = dict(said, started_by=["alice"])
+            with mock.patch.object(pr_box, "read", lambda repo, number: said_approved):
+                self.assertTrue(S.box_open("o/r", 7, since="2026-12-27T13:17:09Z", api=old_api, base_ref="release"))
+            # If the API cannot read the historical policy snapshot, fall back without blocking normal runs.
+            self.assertTrue(S.box_open("o/r", 7, since="2026-12-27T13:17:09Z", api=lambda *a, **k: None))
+            # If the frozen base already listed @newbie, allow rerun.
+            new_api = make_api("main", "newbase", new_text, protected_owners)
+            self.assertTrue(S.box_open("o/r", 7, since="2026-12-27T14:00:00Z", api=new_api))
 
     def test_the_waiting_runs_are_the_newest_at_each_open_head(self):
         runs = [done(1, "failure", sha="a"), done(2, "cancelled", sha="b"), done(3, "success", sha="c"),
@@ -357,6 +409,76 @@ class Pump(unittest.TestCase):
         # GitHub may answer 201 for it and start nothing, so it would stay first in line for ever.
         self.assertEqual(self.started(conflicting=[1]), [2, 3])
 
+    def test_a_landing_run_below_the_first_page_still_starts(self):
+        # Every antt push leaves a skipped landing run, so an older pull request's
+        # newest one falls below the first page; its gate must still be found.
+        head, started = "a", []
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                started.append(int(path.split("/")[-2]))
+                return {}
+            if "/pulls/" in path:
+                return {"mergeable": True}
+            if "/pulls?" in path:
+                return [pr(1, head)]
+            if "/jobs?" in path:
+                return {"jobs": []}
+            if S.TESTS in path and "branch=main" not in path:
+                return {"workflow_runs": [done(5, "success", sha=head)] if path.endswith("&page=1") else []}
+            if S.LANE in path:
+                page = int(path.rsplit("page=", 1)[1])
+                return {"workflow_runs": ([done(100 + n, "skipped", sha=f"x{n}") for n in range(100)] if page == 1
+                                          else [done(11, "skipped", sha=head)] if page == 2 else [])}
+            return {}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertEqual(started, [11])
+
+    def again(self, said, now, ended=30, file="rattle-programs.yml", **more):
+        """Whether the pump starts trusted-base again: it said `said` 60 minutes ago, and red_runs.py says `now`."""
+        def at(minutes):
+            return (NOW - dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gate = dict(done(1, said, sha="a"), run_started_at=at(60), **more)
+        other = dict(done(2, "success", sha="a"), path=f".github/workflows/{file}", updated_at=at(ended))
+        return bool(S.ask_again([pr(1, "a")], [gate], [other], lambda sha: now, L))
+
+    def test_trusted_base_is_asked_again_when_the_other_runs_have_ended(self):
+        self.assertTrue(self.again("failure", 0))
+        self.assertTrue(self.again("success", 1))
+        # Its answer still stands, another run is still going, or GitHub gave no answer.
+        for said, now in (("failure", 1), ("success", 0), ("failure", 3), ("success", 3), ("failure", 2)):
+            self.assertFalse(self.again(said, now), (said, now))
+        # Nothing ended since it asked, or only a run whose own check the merge waits for.
+        self.assertFalse(self.again("failure", 0, ended=90))
+        self.assertFalse(self.again("failure", 0, file="antt.yml"))
+        # Not without end.
+        self.assertFalse(self.again("failure", 0, run_attempt=L["max_waits"]))
+
+    def test_one_pass_of_the_pump_starts_trusted_base_again(self):
+        gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")
+        other = dict(done(2, "success", sha="a"), path=".github/workflows/x86-run.yml", updated_at="2026-12-20T01:00:00Z",
+                     event="pull_request")
+        asked = []
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                asked.append(path)
+                return {}
+            if "/pulls?" in path:
+                return [pr(1, "a")]
+            if "/pulls/" in path:
+                return {"mergeable": True}
+            if "trusted-base.yml" in path:
+                return {"workflow_runs": [gate] if path.endswith("&page=1") else []}
+            return {"workflow_runs": [other] if "runs?event=pull_request" in path and path.endswith("&page=1")
+                    or "head_sha=a&" in path else []}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertEqual(asked, ["repos/o/r/actions/runs/1/rerun"])
+
     def lanes(self, prs, tests, long_runs, tests_wait=False):
         return [c["pr"] for c in S.lanes(prs, tests, long_runs, tests_wait, L)]
 
@@ -468,8 +590,8 @@ class Broken(unittest.TestCase):
     """A workflow that fails every time it runs is said aloud, once a day."""
 
     @staticmethod
-    def run_of(path, event, conclusion):
-        return {"path": f".github/workflows/{path}", "event": event, "conclusion": conclusion}
+    def run_of(path, event, conclusion, branch="main"):
+        return {"path": f".github/workflows/{path}", "event": event, "conclusion": conclusion, "head_branch": branch}
 
     def test_a_workflow_that_failed_every_time_is_named(self):
         r = self.run_of
@@ -481,6 +603,14 @@ class Broken(unittest.TestCase):
         self.assertEqual(S.broken(runs, L), [(".github/workflows/welcome.yml", "issues", 3)])
         self.assertIn("`.github/workflows/welcome.yml` on `issues`: 3 failed runs", S.broken_text(S.broken(runs, L)))
         self.assertIsNone(S.broken_text([]))
+
+    def test_a_trial_on_a_branch_says_nothing_about_the_workflow(self):
+        r = self.run_of
+        trial = [r("windows.yml", event, "failure", "windows-trial") for event in ("push", "workflow_dispatch")] * 4
+        self.assertEqual(S.broken(trial, L), [])
+        # Nor does a trial that passed excuse main.
+        runs = trial + [r("windows.yml", "push", "failure")] * 3 + [r("windows.yml", "push", "success", "windows-trial")]
+        self.assertEqual(S.broken(runs, L), [(".github/workflows/windows.yml", "push", 3)])
 
     def test_the_report_opens_and_closes_the_issue(self):
         calls = []
@@ -503,6 +633,8 @@ class Broken(unittest.TestCase):
         self.assertEqual(len(made), 1)
         self.assertIn("welcome.yml", " ".join(made[0]))
         self.assertNotIn("sweep.yml", " ".join(made[0]))
+        asked = [p for p, _ in calls if "status=failure" in p or "status=success" in p]
+        self.assertTrue(asked and all("&branch=main&" in p for p in asked), asked)
         calls.clear()
         self.passed = [self.run_of("welcome.yml", "issues", "success")]
         S.report("o/r", False, NOW, api)
@@ -629,7 +761,7 @@ class Budget(unittest.TestCase):
         self.assertLess(LIMITS["author_runs"], LIMITS["pr_runs"])
         with tempfile.TemporaryDirectory() as tmp:
             budget = Path(tmp) / "ci-budget.yaml"
-            budget.write_text(S.BUDGET.read_text().replace(f"pr_runs: {LIMITS['pr_runs']}\n", "pr_runs: 9\n"))
+            budget.write_text(S.BUDGET.read_text().replace(f"pr_runs: {LIMITS['pr_runs']}\n", "pr_runs: 30\n"))
             self.assertTrue(any("more than slots" in p for p in S.check(WF, budget)))
 
     def test_a_workflow_that_is_not_in_the_budget_is_refused(self):
@@ -738,7 +870,7 @@ class Wiring(unittest.TestCase):
         self.assertIn("changes", S.job_needs(ci_ok))
         self.assertIn("        shell: python\n", ci_ok)
         self.assertIn("RESULTS: ${{ toJSON(needs.*.result) }}", ci_ok)
-        script = compile(textwrap.dedent(ci_ok.split("        run: |\n", 1)[1]), "ci-ok", "exec")
+        script = compile(textwrap.dedent(ci_ok.rsplit("        run: |\n", 1)[1]), "ci-ok", "exec")
         cases = (
             ('["success", "success", "success", "success"]', True),
             ('["success", "skipped", "skipped", "success"]', True),
@@ -783,7 +915,7 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("pull_request", S.events(text))
 
     def test_the_repo_checks_run_the_budget_check(self):
-        self.assertIn("python3 -B .github/scripts/ci_slots.py check\n", self.job("antt.yml", "repo"))
+        self.assertIn(tree_checks.script("ci_slots.py", "check"), [c.cmd for c in tree_checks.CHECKS])
 
     def test_only_the_budget_says_how_many_runners_there_are(self):
         # Four files still said 20 after GitHub raised the limit to 40: a number
@@ -807,6 +939,28 @@ class Wiring(unittest.TestCase):
         bot = self.job("automerge.yml", "bot")
         self.assertIn("    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'\n", bot)
         self.assertIn("    concurrency:\n      group: automerge\n      cancel-in-progress: false\n", bot)
+
+
+class TheSlotStepRunsFromItsOwnFiles(unittest.TestCase):
+    def test_the_admit_step_fetches_every_file_it_imports(self):
+        files = re.search(r"for f in (scripts/ci_slots\.py [^;]*); do", (WF / "antt.yml").read_text(encoding="utf-8")).group(1).split()
+        with tempfile.TemporaryDirectory() as tmp:
+            for f in files:
+                (Path(tmp) / f).parent.mkdir(exist_ok=True)
+                (Path(tmp) / f).write_bytes((ROOT / ".github" / f).read_bytes())
+            done = subprocess.run([sys.executable, "-E", "-B", "-c", "import ci_slots"], cwd=Path(tmp) / "scripts",
+                                  capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+class TheLineTurns(unittest.TestCase):
+    def test_a_run_behind_a_dozen_failed_ones_is_read_within_two_sweeps(self):
+        cands = [{"run": {"id": i, "conclusion": "failure"}, "who": f"u{i}", "core": False, "since": f"{i:02}"}
+                 for i in range(13)]
+        started = []
+        for sweep in range(2):
+            line = S.turned(cands, NOW + dt.timedelta(minutes=10 * sweep), 12)
+            started += S.fair(line, [], set(), L, lambda run: run["id"] == 12, 12)
+        self.assertEqual([c["run"]["id"] for c in started][:1], [12])
 
 
 if __name__ == "__main__":

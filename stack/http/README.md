@@ -1,6 +1,6 @@
 # http
 
-HTTP/1.1 for the Rattle back end, with no I/O: read a request head from bytes, write a response to bytes, and route a method and path to a handler. The [`server`](../server/README.md) crate owns the socket and calls this one. Tracking: [#69](https://github.com/openrattleorg/rattle/issues/69).
+HTTP/1.1 for the Rattle back end, with no I/O: read a request head from bytes, write a response to bytes, and route a method and path to a handler. The [`server`](../server/README.md) crate owns the socket and calls this one. Issue: [#69](https://github.com/openrattleorg/rattle/issues/69).
 
 | Module | What it does |
 |---|---|
@@ -49,7 +49,7 @@ assert_eq!(best, Some("text/html"));
 
 Limits: a head up to 16 KiB and 100 headers. A chunked body: size lines up to 1 KiB each, and 16 KiB in all beyond 16 bytes a chunk and two for each byte of data; trailers up to 8 KiB and 32 fields. A `Content-Length` beside `Transfer-Encoding`, `Transfer-Encoding` in HTTP/1.0, `chunked` twice or not last, and two different `Content-Length`s are refused (400); another coding is refused (501), so a proxy in front of us can never disagree with us about where a body ends.
 
-The request head is read by [`src/head.rt`](src/head.rt), a Rattle crate that Bazel proves against the grammar of a request in [`rattle/examples/http`](../../rattle/examples/http/README.md). `parse` calls it, and rustc builds [`src/read_head.rs`](src/read_head.rs), the same text without its contracts (the test `read_head::proved::text_is_that_of_head_rt` fails if the two differ by anything but the contracts, so change both together). The theorem is `read`'s contract: when `read(text, limit)` returns `Some(r)`, the grammar's `request` reads `text` as the head that `r` stands for (`head_of`: method, target, version, and each field's name and trimmed value) and leaves `drop r.used text`. So the parser takes nothing the grammar refuses, and what it takes the grammar reads the one way (`one_request` in the grammar's `Requests.antt`). It may refuse more: it reads only HTTP/1.0 and 1.1, wants a target that starts with `/`, and stops at `limit` fields. To prove it:
+The request head is read by [`src/head.rt`](src/head.rt), a Rattle crate that Bazel proves against the grammar of a request in [`rattle/examples/http`](../../rattle/examples/http/README.md). `parse` calls it, and the server ships [`src/read_head.rt`](src/read_head.rt), the same text without its contracts (`.github/scripts/proved_text.py` fails if the two differ by anything but the contracts, so change both together). The theorem is `read`'s contract: when `read(text, limit)` returns `Some(r)`, the grammar's `request` reads `text` as the head that `r` stands for (`head_of`: method, target, version, and each field's name and trimmed value) and leaves `drop r.used text`. So the parser takes nothing the grammar refuses, and what it takes the grammar reads the one way (`one_request` in the grammar's `Requests.antt`). It may refuse more: it reads only HTTP/1.0 and 1.1, wants a target that starts with `/`, and stops at `limit` fields. To prove it:
 
 ```sh
 cd stack/http && bazel build //:head

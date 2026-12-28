@@ -11,7 +11,7 @@ from test import browser
 
 
 def run(directory):
-    app = HERE / "tests/stream.rs"
+    app = HERE / "tests/stream.rt"
     binary = directory / "server"
     wasm = directory / "counter.wasm"
     build(app, binary, native=True, server=True)

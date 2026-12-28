@@ -1,0 +1,242 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The list, its checks and `apply`. Pure apart from the backend it is
+//! given and the clock that `apply` reads.
+
+use std::fmt;
+
+use crate::split;
+
+/// The table of applied migrations.
+pub const TABLE: &str = "schema_migrations";
+
+/// One migration. `sql` is usually `include_str!` of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Migration {
+    /// Above 0, up to `i64::MAX`, and strictly above the one before it in the list.
+    pub version: u64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// A row of the table of applied migrations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    pub version: u64,
+    pub name: String,
+    pub checksum: String,
+    /// Seconds since 1970-01-01 UTC.
+    pub applied_at: i64,
+}
+
+/// What `status` found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// The newest applied version, `None` for a database with none.
+    pub current: Option<u64>,
+    /// The migrations `apply` would run, in order.
+    pub pending: Vec<Migration>,
+}
+
+/// What can go wrong. Each one that is about a migration names its version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The list is wrong at this version (nothing was run).
+    List { version: u64, why: &'static str },
+    /// The SQL of this migration cannot be run as a migration (nothing was run).
+    Sql { version: u64, message: String },
+    /// This version ran, and its SQL has been edited since.
+    Changed { version: u64 },
+    /// The database has this version, and the list does not.
+    Unknown { version: u64 },
+    /// The list has this version, it never ran, and a newer one did.
+    Missing { version: u64 },
+    /// This migration failed; it and its record were rolled back.
+    Failed { version: u64, message: String },
+    /// The bookkeeping failed, outside any one migration.
+    Backend(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::List { version, why } => write!(f, "migration {version} {why}"),
+            Error::Sql { version, message } => write!(f, "migration {version}: {message}"),
+            Error::Changed { version } => write!(f, "migration {version} was changed after it ran"),
+            Error::Unknown { version } => write!(f, "the database has migration {version}, which this program does not know"),
+            Error::Missing { version } => write!(f, "migration {version} never ran, but a newer one did"),
+            Error::Failed { version, message } => write!(f, "migration {version} failed: {message}"),
+            Error::Backend(message) => write!(f, "migration bookkeeping failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What a database must do for migrations. `db::store::Database` and
+/// `postgres::Connection` have it (see `backend.rt`).
+pub trait Backend {
+    /// Starts a transaction. A backend that other processes can reach takes
+    /// a lock here that lasts until `commit` or `rollback`.
+    fn begin(&mut self) -> Result<(), String>;
+    fn commit(&mut self) -> Result<(), String>;
+    fn rollback(&mut self) -> Result<(), String>;
+    /// Makes the table `TABLE` if it is not there.
+    fn create_table(&mut self) -> Result<(), String>;
+    /// The rows of the table, or none when it does not exist yet.
+    fn applied(&mut self) -> Result<Vec<Applied>, String>;
+    fn record(&mut self, applied: &Applied) -> Result<(), String>;
+    /// Runs one statement.
+    fn run(&mut self, statement: &str) -> Result<(), String>;
+}
+
+/// SHA-256 of `sql` in lower-case hex, with `\r\n` read as `\n`.
+pub fn checksum(sql: &str) -> String {
+    let unix = sql.replace("\r\n", "\n");
+    let mut hex = String::with_capacity(64);
+    for byte in crypto::sha256(unix.as_bytes()) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Checks the list alone: the order, the names and the SQL of every migration.
+fn check_list(list: &[Migration]) -> Result<(), Error> {
+    let mut before = 0_u64;
+    for m in list {
+        let list_error = |why| Error::List { version: m.version, why };
+        if m.version > i64::MAX as u64 {
+            return Err(list_error("has a version above i64::MAX"));
+        }
+        if m.version <= before {
+            return Err(list_error("is not above the one before it"));
+        }
+        if m.name.is_empty() {
+            return Err(list_error("has no name"));
+        }
+        before = m.version;
+        let parts = split::statements(m.sql).map_err(|message| Error::Sql { version: m.version, message })?;
+        if parts.is_empty() {
+            return Err(Error::Sql { version: m.version, message: "has no statement".into() });
+        }
+        for part in &parts {
+            let first = part.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            const CONTROL: [&str; 6] = ["begin", "commit", "rollback", "end", "start", "abort"];
+            if CONTROL.iter().any(|word| first.eq_ignore_ascii_case(word)) {
+                return Err(Error::Sql {
+                    version: m.version,
+                    message: "starts or ends a transaction, and a migration runs in one of its own".into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks what ran against the list and returns the migrations still to run.
+fn pending(list: &[Migration], applied: &mut [Applied]) -> Result<(Option<u64>, Vec<Migration>), Error> {
+    applied.sort_by_key(|a| a.version);
+    for a in applied.iter() {
+        let Some(m) = list.iter().find(|m| m.version == a.version) else {
+            return Err(Error::Unknown { version: a.version });
+        };
+        if a.checksum != checksum(m.sql) {
+            return Err(Error::Changed { version: a.version });
+        }
+    }
+    let current = applied.last().map(|a| a.version);
+    let mut todo = Vec::new();
+    for m in list {
+        if applied.iter().any(|a| a.version == m.version) {
+            continue;
+        }
+        if current.is_some_and(|newest| m.version < newest) {
+            return Err(Error::Missing { version: m.version });
+        }
+        todo.push(*m);
+    }
+    Ok((current, todo))
+}
+
+fn backend_error(message: String) -> Error {
+    Error::Backend(message)
+}
+
+fn load<B: Backend>(b: &mut B, list: &[Migration]) -> Result<(Option<u64>, Vec<Migration>), Error> {
+    let mut applied = b.applied().map_err(backend_error)?;
+    pending(list, &mut applied)
+}
+
+/// What has run and what is left, without writing anything. It says what
+/// `apply` would refuse.
+pub fn status<B: Backend>(b: &mut B, list: &[Migration]) -> Result<Status, Error> {
+    check_list(list)?;
+    let (current, pending) = load(b, list)?;
+    Ok(Status { current, pending })
+}
+
+/// Brings the database up to the newest version of `list` and returns the
+/// versions it applied now, in order. The time of each record is the system
+/// clock's.
+pub fn apply<B: Backend>(b: &mut B, list: &[Migration]) -> Result<Vec<u64>, Error> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    apply_at(b, list, now)
+}
+
+/// `apply` with the time to record, in seconds since 1970.
+pub fn apply_at<B: Backend>(b: &mut B, list: &[Migration], now: i64) -> Result<Vec<u64>, Error> {
+    check_list(list)?;
+    in_transaction(b, |b| b.create_table().map_err(backend_error), |_, message| Error::Backend(message))?;
+    let mut done = Vec::new();
+    let commit_failed = |version: &Option<u64>, message| match version {
+        Some(version) => Error::Failed { version: *version, message },
+        None => Error::Backend(message),
+    };
+    while let Some(version) = in_transaction(b, |b| next(b, list, now), commit_failed)? {
+        done.push(version);
+    }
+    Ok(done)
+}
+
+/// Runs `body` between `begin` and `commit`; on an error, rolls back and
+/// returns that error. `commit_failed` says what a failed commit means.
+fn in_transaction<B: Backend, T>(
+    b: &mut B,
+    body: impl FnOnce(&mut B) -> Result<T, Error>,
+    commit_failed: impl FnOnce(&T, String) -> Error,
+) -> Result<T, Error> {
+    if let Err(e) = b.begin() {
+        let _ = b.rollback();
+        return Err(Error::Backend(e));
+    }
+    match body(b) {
+        Ok(value) => match b.commit() {
+            Ok(()) => Ok(value),
+            Err(e) => {
+                let _ = b.rollback();
+                Err(commit_failed(&value, e))
+            }
+        },
+        Err(e) => {
+            let _ = b.rollback();
+            Err(e)
+        }
+    }
+}
+
+/// Inside a transaction: runs the first migration that has not run, and
+/// records it. `None` when none is left.
+fn next<B: Backend>(b: &mut B, list: &[Migration], now: i64) -> Result<Option<u64>, Error> {
+    let (_, todo) = load(b, list)?;
+    let Some(m) = todo.first() else { return Ok(None) };
+    let failed = |message: String| Error::Failed { version: m.version, message };
+    for statement in split::statements(m.sql).map_err(|message| Error::Sql { version: m.version, message })? {
+        b.run(&statement).map_err(failed)?;
+    }
+    let record = Applied { version: m.version, name: m.name.to_string(), checksum: checksum(m.sql), applied_at: now };
+    b.record(&record).map_err(failed)?;
+    Ok(Some(m.version))
+}

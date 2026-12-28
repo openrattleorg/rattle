@@ -1,0 +1,1110 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A statement, as plain data, to the text of its SQL and the values that go beside it. A value never enters the text.
+//! `proofs/` shows that the grammar of `specs/Grammar.antt` reads the text as the statement that was given.
+
+/// What a column holds.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    Bool,
+    Int,
+    Text,
+}
+
+/// A value of a row, or one to compare with.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    /// A NULL in a column that holds this: some databases ask for the type of every value.
+    Null(Type),
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+/// How a column is compared with a value.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A condition on a row.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Filter {
+    Compare(&'static str, Op, Value),
+    IsNull(&'static str),
+    Not(Box<Filter>),
+    And(Box<Filter>, Box<Filter>),
+    Or(Box<Filter>, Box<Filter>),
+}
+
+/// A column to sort by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Order {
+    pub column: &'static str,
+    pub descending: bool,
+}
+
+/// A column, and the value it gets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub column: &'static str,
+    pub value: Value,
+}
+
+/// A column of a new table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: &'static str,
+    pub ty: Type,
+    /// The primary key. It is never NULL.
+    pub key: bool,
+    pub nullable: bool,
+}
+
+/// One statement on one table.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    CreateTable { table: &'static str, columns: Vec<Column> },
+    Insert { table: &'static str, cells: Vec<Cell> },
+    Select {
+        table: &'static str,
+        columns: Vec<&'static str>,
+        filter: Option<Filter>,
+        order: Vec<Order>,
+        limit: Option<Value>,
+        offset: Option<Value>,
+    },
+    Count { table: &'static str, filter: Option<Filter> },
+    Update { table: &'static str, cells: Vec<Cell>, filter: Option<Filter> },
+    Delete { table: &'static str, filter: Option<Filter> },
+}
+
+/// How a name stands in the SQL of a database.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Names {
+    /// As it is. Only for a database that keeps no word for itself beyond those that `is_name` refuses: it would read
+    /// a column named like one of its own words as something else.
+    Plain,
+    /// `"name"`, as in standard SQL.
+    Quotes,
+    /// `` `name` ``, as in MySQL and GoogleSQL.
+    Backticks,
+}
+
+/// How the place of a value stands in the SQL of a database.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Places {
+    /// `?` for each, in the order of the values.
+    Question,
+    /// `$1`, `$2` and so on.
+    Dollar,
+    /// `:1`, `:2` and so on.
+    Colon,
+    /// `@p1`, `@p2` and so on: parameters with a name, `p` and the number of the value.
+    At,
+}
+
+/// What differs between databases in the SQL that `write` gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dialect {
+    pub names: Names,
+    pub places: Places,
+    /// The database sorts NULL last, so it is told to sort it first.
+    pub orders_nulls: bool,
+    /// The database refuses an `UPDATE` or a `DELETE` of a whole table that has no `WHERE`, so it gets `WHERE TRUE`.
+    pub needs_where: bool,
+    /// The database's own name for the type of a `Type::Bool`, such as `BOOLEAN` or `NUMBER(1)`: `is_type`
+    /// says what can stand here. A database without one keeps 0 and 1 in its `INTEGER`.
+    pub bool_type: &'static str,
+    /// The same for a `Type::Int`, which has 64 bits.
+    pub int_type: &'static str,
+    /// The same for a `Type::Text`.
+    pub text_type: &'static str,
+}
+
+/// The text of a statement, and its values: the first is for the first placeholder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sql<'a> {
+    pub text: String,
+    pub values: Vec<&'a Value>,
+}
+
+/// How deep the conditions of a filter may nest.
+pub const MOST_LEVELS: usize = 30;
+
+/// The words that no table and no column can have as a name, since SQL keeps them for itself.
+pub const RESERVED: [&str; 36] = [
+    "and", "as", "asc", "begin", "by", "commit", "create", "delete", "desc", "drop", "exists", "from", "group",
+    "having", "if", "inner", "insert", "into", "is", "join", "key", "limit", "not", "null", "offset", "on",
+    "or", "order", "primary", "rollback", "select", "set", "table", "update", "values", "where",
+];
+
+// ---- Which statements can be asked
+
+#[never_panics]
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same_text a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `name` is a word that SQL keeps for itself.
+#[never_panics]
+fn is_reserved(name: &str) -> bool
+    ensures { result ≡ specs.is_one_of specs.reserved name.now }
+{
+    for word in RESERVED.iter() {
+        if same(word.as_bytes(), name.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `word` is one that a statement of `write` has, and so is read as that and not as a type.
+#[never_panics]
+fn is_keyword(word: &[u8]) -> bool
+    ensures { result ≡ specs.is_one_of specs.keyword_texts word.now }
+{
+    let words = [
+        "AND", "ASC", "BY", "COUNT", "DELETE", "DESC", "FIRST", "FROM", "INSERT", "INTO", "IS", "LAST", "LIMIT",
+        "NOT", "NULL", "NULLS", "OFFSET", "OR", "ORDER", "SELECT", "SET", "UPDATE", "VALUES", "WHERE", "CREATE",
+        "EXISTS", "IF", "KEY", "PRIMARY", "TABLE", "TRUE",
+    ];
+    for keyword in words.iter() {
+        if same(keyword.as_bytes(), word) {
+            return true;
+        }
+    }
+    false
+}
+
+#[never_panics]
+fn is_capital(b: u8) -> bool
+    ensures { result ≡ specs.is_upper b }
+{
+    (b >= b'A') & (b <= b'Z')
+}
+
+#[never_panics]
+fn in_word(b: u8) -> bool
+    ensures { result ≡ specs.in_word_byte b }
+{
+    is_capital(b) | ((b >= b'0') & (b <= b'9'))
+}
+
+/// What follows the `(` of a type's size, such as `255)`.
+#[never_panics]
+fn is_size(text: &[u8]) -> bool
+    ensures { result ≡ specs.is_size text.now }
+{
+    let Some((b, later)) = text.split_first() else { return false };
+    if later.is_empty() { *b == b')' } else { in_word(*b) && is_size(later) }
+}
+
+/// What follows the first letter of a type: more of its name, and then a size or nothing.
+#[never_panics]
+fn ends_type(text: &[u8]) -> bool
+    ensures { result ≡ specs.ends_type text.now }
+{
+    let Some((b, later)) = text.split_first() else { return true };
+    if in_word(*b) { ends_type(later) } else { *b == b'(' && is_size(later) }
+}
+
+/// How many bytes of a type are before its size.
+#[never_panics]
+fn name_of_type(text: &[u8]) -> usize
+    ensures bound { result ≤ length text.now }
+    ensures name { take result text.now ≡ specs.type_name text.now }
+{
+    let Some((b, later)) = text.split_first() else { return 0 };
+    if *b == b'(' { 0 } else { 1 + name_of_type(later) }
+}
+
+/// Whether `text` can be the name of a type in `Dialect`: capitals and digits, not first a digit, and no word that a
+/// statement has. A size may follow in brackets, as in `STRING(MAX)`.
+#[never_panics]
+pub fn is_type(text: &str) -> bool
+    ensures { result ≡ specs.is_type text.now }
+{
+    let bytes = text.as_bytes();
+    let Some((b, later)) = bytes.split_first() else { return false };
+    is_capital(*b) && ends_type(later) && !is_keyword(&bytes[..name_of_type(bytes)])
+}
+
+#[never_panics]
+fn starts_name(b: u8) -> bool
+    ensures { result ≡ specs.starts_name b }
+{
+    ((b >= b'a') & (b <= b'z')) | (b == b'_')
+}
+
+#[never_panics]
+fn in_name(b: u8) -> bool
+    ensures { result ≡ specs.in_name_byte b }
+{
+    starts_name(b) | ((b >= b'0') & (b <= b'9'))
+}
+
+#[never_panics]
+fn is_plain(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_plain name.now }
+{
+    if name.is_empty() || !starts_name(name[0]) {
+        return false;
+    }
+    for b in name {
+        if !in_name(*b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `name` can name a table or a column: small letters, digits and `_`, not first a digit, at most 63 bytes,
+/// and no word of SQL.
+#[never_panics]
+pub fn is_name(name: &str) -> bool
+    ensures { result ≡ specs.is_name name.now }
+{
+    is_plain(name.as_bytes()) && name.len() <= 63 && !is_reserved(name)
+}
+
+#[never_panics]
+fn are_names(columns: &[&'static str]) -> bool
+    ensures { result ≡ specs.all_names (specs.names_of columns.now) }
+{
+    for column in columns {
+        if !is_name(column) {
+            return false;
+        }
+    }
+    true
+}
+
+#[never_panics]
+fn sql_type(dialect: Dialect, ty: Type) -> &'static str
+    ensures { result.now ≡ specs.sql_type dialect ty }
+{
+    match ty {
+        Type::Bool => dialect.bool_type,
+        Type::Int => dialect.int_type,
+        Type::Text => dialect.text_type,
+    }
+}
+
+#[never_panics]
+fn are_columns(dialect: Dialect, columns: &[Column]) -> bool
+    ensures { result ≡ specs.all_fields (specs.fields_of dialect columns.now) }
+{
+    for column in columns {
+        if !is_name(column.name) || !is_type(sql_type(dialect, column.ty)) {
+            return false;
+        }
+    }
+    true
+}
+
+#[never_panics]
+fn are_cells(cells: &[Cell]) -> bool
+    ensures { result ≡ specs.all_given (specs.cells_of cells.now) }
+{
+    for cell in cells {
+        if !is_name(cell.column) {
+            return false;
+        }
+    }
+    true
+}
+
+#[never_panics]
+fn has_column(cells: &[Cell], column: &str) -> bool
+    ensures { result ≡ specs.is_given column.now (specs.cells_of cells.now) }
+{
+    for cell in cells {
+        if same(cell.column.as_bytes(), column.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether no column gets two values: a database refuses that, or keeps one of them.
+#[never_panics]
+fn are_different(cells: &[Cell]) -> bool
+    ensures { result ≡ specs.all_different (specs.cells_of cells.now) }
+{
+    let mut rest = cells;
+    while let Some((cell, later)) = rest.split_first() {
+        if has_column(later, cell.column) {
+            return false;
+        }
+        rest = later;
+    }
+    true
+}
+
+#[never_panics]
+fn are_orders(order: &[Order]) -> bool
+    ensures { result ≡ specs.all_order (specs.order_of order.now) }
+{
+    for item in order {
+        if !is_name(item.column) {
+            return false;
+        }
+    }
+    true
+}
+
+#[never_panics]
+fn fits(filter: &Filter, levels: usize) -> bool
+    ensures { result ≡ specs.fits levels (specs.condition_of filter.now) }
+{
+    if levels == 0 {
+        return false;
+    }
+    match filter {
+        Filter::Compare(column, _, _) => is_name(column),
+        Filter::IsNull(column) => is_name(column),
+        Filter::Not(a) => fits(a, levels - 1),
+        Filter::And(a, b) => fits(a, levels - 1) && fits(b, levels - 1),
+        Filter::Or(a, b) => fits(a, levels - 1) && fits(b, levels - 1),
+    }
+}
+
+#[never_panics]
+fn filter_fits(filter: &Option<Filter>) -> bool
+    ensures { result ≡ specs.fits_filter (specs.filter_of filter.now) }
+{
+    match filter {
+        None => true,
+        Some(filter) => fits(filter, MOST_LEVELS),
+    }
+}
+
+/// An `OFFSET` stands only after a `LIMIT`: some databases know no other.
+#[never_panics]
+fn is_window(limit: &Option<Value>, offset: &Option<Value>) -> bool
+    ensures { result ≡ specs.is_window limit.now offset.now }
+{
+    match (limit, offset) {
+        (None, Some(_)) => false,
+        _ => true,
+    }
+}
+
+/// Whether `write` can write this statement: its names are names, it has a column and gives none two values, its filter
+/// is not too deep, an offset comes with a limit, and the dialect has a type for each column of a new table.
+#[never_panics]
+pub fn can_ask(dialect: Dialect, statement: &Statement) -> bool
+    ensures { result ≡ specs.can_ask (specs.request_of dialect statement.now) }
+{
+    match statement {
+        Statement::CreateTable { table, columns } => {
+            is_name(table) && !columns.is_empty() && are_columns(dialect, columns)
+        }
+        Statement::Insert { table, cells } => {
+            is_name(table) && !cells.is_empty() && are_cells(cells) && are_different(cells)
+        }
+        Statement::Select { table, columns, filter, order, limit, offset } => {
+            is_name(table)
+                && !columns.is_empty()
+                && are_names(columns)
+                && filter_fits(filter)
+                && are_orders(order)
+                && is_window(limit, offset)
+        }
+        Statement::Count { table, filter } => is_name(table) && filter_fits(filter),
+        Statement::Update { table, cells, filter } => {
+            is_name(table) && !cells.is_empty() && are_cells(cells) && are_different(cells) && filter_fits(filter)
+        }
+        Statement::Delete { table, filter } => is_name(table) && filter_fits(filter),
+    }
+}
+
+// ---- The parts of the text
+
+#[never_panics]
+fn name(dialect: Dialect, name: &str, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.name_text dialect name.now }
+{
+    match dialect.names {
+        Names::Plain => out.push_str(name),
+        Names::Quotes => {
+            out.push_str("\"");
+            out.push_str(name);
+            out.push_str("\"");
+        }
+        Names::Backticks => {
+            out.push_str("`");
+            out.push_str(name);
+            out.push_str("`");
+        }
+    }
+}
+
+/// The place of a value: the one with this number, counted from 1.
+#[never_panics]
+fn mark(dialect: Dialect, number: usize, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.mark_text dialect number }
+{
+    match dialect.places {
+        Places::Question => {
+            out.push_str("?");
+            return;
+        }
+        Places::Dollar => out.push_str("$"),
+        Places::Colon => out.push_str(":"),
+        Places::At => out.push_str("@p"),
+    }
+    out.push_str(&number.to_string());
+}
+
+#[never_panics]
+fn comparison(op: Op, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.op_text op }
+{
+    match op {
+        Op::Eq => out.push_str(" = "),
+        Op::Ne => out.push_str(" <> "),
+        Op::Lt => out.push_str(" < "),
+        Op::Le => out.push_str(" <= "),
+        Op::Gt => out.push_str(" > "),
+        Op::Ge => out.push_str(" >= "),
+    }
+}
+
+/// Keeps `value` for later, and writes its place.
+#[never_panics]
+fn value<'a>(dialect: Dialect, value: &'a Value, out: &mut String, values: &mut Vec<&'a Value>)
+    ensures text { out.new ≡ out.old ++ specs.mark_text dialect (length values.old + 1) }
+    ensures kept { specs.unref values.new ≡ specs.unref values.old ++ [ value.now ] }
+    ensures count { length values.new ≡ length values.old + 1 }
+{
+    values.push(value);
+    mark(dialect, values.len(), out);
+}
+
+#[never_panics]
+fn condition<'a>(dialect: Dialect, filter: &'a Filter, out: &mut String, values: &mut Vec<&'a Value>)
+    ensures text { out.new ≡ out.old ++ specs.condition_text dialect (specs.number_condition (length values.old) (specs.condition_of filter.now)) }
+    ensures kept { specs.unref values.new ≡ specs.unref values.old ++ specs.values_condition (specs.condition_of filter.now) }
+    ensures count { length values.new ≡ length values.old + length (specs.values_condition (specs.condition_of filter.now)) }
+{
+    match filter {
+        Filter::Compare(column, op, compared) => {
+            name(dialect, column, out);
+            comparison(*op, out);
+            value(dialect, compared, out, values);
+        }
+        Filter::IsNull(column) => {
+            name(dialect, column, out);
+            out.push_str(" IS NULL");
+        }
+        Filter::Not(a) => {
+            out.push_str("(NOT ");
+            condition(dialect, a, out, values);
+            out.push_str(")");
+        }
+        Filter::And(a, b) => {
+            out.push_str("(");
+            condition(dialect, a, out, values);
+            out.push_str(" AND ");
+            condition(dialect, b, out, values);
+            out.push_str(")");
+        }
+        Filter::Or(a, b) => {
+            out.push_str("(");
+            condition(dialect, a, out, values);
+            out.push_str(" OR ");
+            condition(dialect, b, out, values);
+            out.push_str(")");
+        }
+    }
+}
+
+#[never_panics]
+fn where_filter<'a>(dialect: Dialect, filter: &'a Option<Filter>, out: &mut String, values: &mut Vec<&'a Value>)
+    ensures text { out.new ≡ out.old ++ specs.filter_text dialect (specs.number_filter (length values.old) (specs.filter_of filter.now)) }
+    ensures kept { specs.unref values.new ≡ specs.unref values.old ++ specs.values_filter (specs.filter_of filter.now) }
+    ensures count { length values.new ≡ length values.old + length (specs.values_filter (specs.filter_of filter.now)) }
+{
+    if let Some(filter) = filter {
+        out.push_str(" WHERE ");
+        condition(dialect, filter, out, values);
+    }
+}
+
+/// The rows that an `UPDATE` or a `DELETE` is about.
+#[never_panics]
+fn where_changed<'a>(dialect: Dialect, filter: &'a Option<Filter>, out: &mut String, values: &mut Vec<&'a Value>)
+    ensures text { out.new ≡ out.old ++ specs.changed_text dialect (specs.number_filter (length values.old) (specs.filter_of filter.now)) }
+    ensures kept { specs.unref values.new ≡ specs.unref values.old ++ specs.values_filter (specs.filter_of filter.now) }
+    ensures count { length values.new ≡ length values.old + length (specs.values_filter (specs.filter_of filter.now)) }
+{
+    if filter.is_none() && dialect.needs_where {
+        out.push_str(" WHERE TRUE");
+    } else {
+        where_filter(dialect, filter, out, values);
+    }
+}
+
+/// `, `, unless nothing comes before.
+#[never_panics]
+fn separate(comma: bool, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.comma_text comma }
+{
+    if comma {
+        out.push_str(", ");
+    }
+}
+
+#[never_panics]
+fn names(dialect: Dialect, columns: &[&'static str], out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.names_text dialect false (specs.names_of columns.now) }
+{
+    let mut comma = false;
+    for column in columns {
+        separate(comma, out);
+        name(dialect, column, out);
+        comma = true;
+    }
+}
+
+#[never_panics]
+fn cell_names(dialect: Dialect, cells: &[Cell], out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.columns_text dialect false (specs.cells_of cells.now) }
+{
+    let mut comma = false;
+    for cell in cells {
+        separate(comma, out);
+        name(dialect, cell.column, out);
+        comma = true;
+    }
+}
+
+#[never_panics]
+fn cell_values<'a>(dialect: Dialect, cells: &'a [Cell], out: &mut String, values: &mut Vec<&'a Value>)
+    ensures text { out.new ≡ out.old ++ specs.marks_text dialect false (specs.number_cells (length values.old) (specs.cells_of cells.now)) }
+    ensures kept { specs.unref values.new ≡ specs.unref values.old ++ specs.values_cells (specs.cells_of cells.now) }
+    ensures count { length values.new ≡ length values.old + length (specs.values_cells (specs.cells_of cells.now)) }
+{
+    let mut comma = false;
+    for cell in cells {
+        separate(comma, out);
+        value(dialect, &cell.value, out, values);
+        comma = true;
+    }
+}
+
+#[never_panics]
+fn changes<'a>(dialect: Dialect, cells: &'a [Cell], out: &mut String, values: &mut Vec<&'a Value>)
+    ensures text { out.new ≡ out.old ++ specs.changes_text dialect false (specs.number_cells (length values.old) (specs.cells_of cells.now)) }
+    ensures kept { specs.unref values.new ≡ specs.unref values.old ++ specs.values_cells (specs.cells_of cells.now) }
+    ensures count { length values.new ≡ length values.old + length (specs.values_cells (specs.cells_of cells.now)) }
+{
+    let mut comma = false;
+    for cell in cells {
+        separate(comma, out);
+        name(dialect, cell.column, out);
+        out.push_str(" = ");
+        value(dialect, &cell.value, out, values);
+        comma = true;
+    }
+}
+
+#[never_panics]
+fn direction(dialect: Dialect, descending: bool, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.direction_text dialect descending }
+{
+    if descending {
+        out.push_str(" DESC");
+        if dialect.orders_nulls {
+            out.push_str(" NULLS LAST");
+        }
+    } else {
+        out.push_str(" ASC");
+        if dialect.orders_nulls {
+            out.push_str(" NULLS FIRST");
+        }
+    }
+}
+
+#[never_panics]
+fn order_by(dialect: Dialect, order: &[Order], out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.order_text dialect false (specs.order_of order.now) }
+{
+    let mut comma = false;
+    for item in order {
+        if comma {
+            out.push_str(", ");
+        } else {
+            out.push_str(" ORDER BY ");
+        }
+        name(dialect, item.column, out);
+        direction(dialect, item.descending, out);
+        comma = true;
+    }
+}
+
+/// `word` and the place of a value, if there is one.
+#[never_panics]
+fn optional<'a>(dialect: Dialect, word: &str, given: &'a Option<Value>, out: &mut String, values: &mut Vec<&'a Value>)
+    ensures text { out.new ≡ out.old ++ specs.option_text dialect word.now (specs.number_option (length values.old) given.now) }
+    ensures kept { specs.unref values.new ≡ specs.unref values.old ++ specs.values_option given.now }
+    ensures count { length values.new ≡ length values.old + length (specs.values_option given.now) }
+{
+    if let Some(given) = given {
+        out.push_str(word);
+        value(dialect, given, out, values);
+    }
+}
+
+#[never_panics]
+fn rule(key: bool, nullable: bool, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.rule_text (specs.rule_of key nullable) }
+{
+    if key {
+        out.push_str(" PRIMARY KEY");
+    } else if !nullable {
+        out.push_str(" NOT NULL");
+    }
+}
+
+#[never_panics]
+fn columns_of_table(dialect: Dialect, columns: &[Column], out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.fields_text dialect false (specs.fields_of dialect columns.now) }
+{
+    let mut comma = false;
+    for column in columns {
+        separate(comma, out);
+        name(dialect, column.name, out);
+        out.push_str(" ");
+        out.push_str(sql_type(dialect, column.ty));
+        rule(column.key, column.nullable, out);
+        comma = true;
+    }
+}
+
+// ---- Each kind of statement, into a text and values that are empty
+
+#[never_panics]
+fn create_table(dialect: Dialect, table: &str, columns: &[Column], out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.create_text dialect table.now (specs.fields_of dialect columns.now) }
+{
+    out.push_str("CREATE TABLE IF NOT EXISTS ");
+    name(dialect, table, out);
+    out.push_str(" (");
+    columns_of_table(dialect, columns, out);
+    out.push_str(")");
+}
+
+#[never_panics]
+fn insert<'a>(dialect: Dialect, table: &str, cells: &'a [Cell], out: &mut String, values: &mut Vec<&'a Value>)
+    requires { values.old ≡ [] }
+    ensures text { out.new ≡ out.old ++ specs.request_text dialect (specs.number_request (specs.insert_of table.now cells.now)) }
+    ensures kept { specs.unref values.new ≡ specs.values_request (specs.insert_of table.now cells.now) }
+{
+    out.push_str("INSERT INTO ");
+    name(dialect, table, out);
+    out.push_str(" (");
+    cell_names(dialect, cells, out);
+    out.push_str(") VALUES (");
+    cell_values(dialect, cells, out, values);
+    out.push_str(")");
+}
+
+/// The part of a SELECT before its LIMIT.
+#[never_panics]
+fn select_rows<'a>(dialect: Dialect, table: &str, columns: &[&'static str], filter: &'a Option<Filter>, order: &[Order], out: &mut String, values: &mut Vec<&'a Value>)
+    requires { values.old ≡ [] }
+    ensures text { out.new ≡ out.old ++ specs.rows_text dialect table.now (specs.names_of columns.now) (specs.number_filter 0 (specs.filter_of filter.now)) (specs.order_of order.now) }
+    ensures kept { specs.unref values.new ≡ specs.values_filter (specs.filter_of filter.now) }
+    ensures count { length values.new ≡ length (specs.values_filter (specs.filter_of filter.now)) }
+{
+    out.push_str("SELECT ");
+    names(dialect, columns, out);
+    out.push_str(" FROM ");
+    name(dialect, table, out);
+    where_filter(dialect, filter, out, values);
+    order_by(dialect, order, out);
+}
+
+#[never_panics]
+fn count<'a>(dialect: Dialect, table: &str, filter: &'a Option<Filter>, out: &mut String, values: &mut Vec<&'a Value>)
+    requires { values.old ≡ [] }
+    ensures text { out.new ≡ out.old ++ specs.request_text dialect (specs.number_request (specs.count_of table.now filter.now)) }
+    ensures kept { specs.unref values.new ≡ specs.values_request (specs.count_of table.now filter.now) }
+{
+    out.push_str("SELECT COUNT(*) FROM ");
+    name(dialect, table, out);
+    where_filter(dialect, filter, out, values);
+}
+
+#[never_panics]
+fn update<'a>(dialect: Dialect, table: &str, cells: &'a [Cell], filter: &'a Option<Filter>, out: &mut String, values: &mut Vec<&'a Value>)
+    requires { values.old ≡ [] }
+    ensures text { out.new ≡ out.old ++ specs.request_text dialect (specs.number_request (specs.update_of table.now cells.now filter.now)) }
+    ensures kept { specs.unref values.new ≡ specs.values_request (specs.update_of table.now cells.now filter.now) }
+{
+    out.push_str("UPDATE ");
+    name(dialect, table, out);
+    out.push_str(" SET ");
+    changes(dialect, cells, out, values);
+    where_changed(dialect, filter, out, values);
+}
+
+#[never_panics]
+fn delete<'a>(dialect: Dialect, table: &str, filter: &'a Option<Filter>, out: &mut String, values: &mut Vec<&'a Value>)
+    requires { values.old ≡ [] }
+    ensures text { out.new ≡ out.old ++ specs.request_text dialect (specs.number_request (specs.delete_of table.now filter.now)) }
+    ensures kept { specs.unref values.new ≡ specs.values_request (specs.delete_of table.now filter.now) }
+{
+    out.push_str("DELETE FROM ");
+    name(dialect, table, out);
+    where_changed(dialect, filter, out, values);
+}
+
+#[never_panics]
+fn request<'a>(dialect: Dialect, statement: &'a Statement, out: &mut String, values: &mut Vec<&'a Value>)
+    requires { values.old ≡ [] }
+    ensures text { out.new ≡ out.old ++ specs.request_text dialect (specs.number_request (specs.request_of dialect statement.now)) }
+    ensures kept { specs.unref values.new ≡ specs.values_request (specs.request_of dialect statement.now) }
+{
+    match statement {
+        Statement::CreateTable { table, columns } => create_table(dialect, table, columns, out),
+        Statement::Insert { table, cells } => insert(dialect, table, cells, out, values),
+        Statement::Select { table, columns, filter, order, limit, offset } => {
+            select_rows(dialect, table, columns, filter, order, out, values);
+            optional(dialect, " LIMIT ", limit, out, values);
+            optional(dialect, " OFFSET ", offset, out, values);
+        }
+        Statement::Count { table, filter } => count(dialect, table, filter, out, values),
+        Statement::Update { table, cells, filter } => update(dialect, table, cells, filter, out, values),
+        Statement::Delete { table, filter } => delete(dialect, table, filter, out, values),
+    }
+}
+
+/// The SQL of `statement`, or `None` for one that `can_ask` refuses.
+#[never_panics]
+pub fn write<'a>(dialect: Dialect, statement: &'a Statement) -> Option<Sql<'a>>
+    ensures asks { (sql : _) → result ≡ Some sql → specs.Asks dialect sql.text (specs.unref sql.values) (specs.request_of dialect statement.now) }
+    ensures none { result ≡ None ↔ specs.can_ask (specs.request_of dialect statement.now) ≡ false }
+{
+    if !can_ask(dialect, statement) {
+        return None;
+    }
+    let mut text = String::new();
+    let mut values = Vec::new();
+    request(dialect, statement, &mut text, &mut values);
+    Some(Sql { text, values })
+}
+
+// ---- Rows: a tuple of fields to its values, and back
+
+/// A type of values that are never NULL.
+pub trait Scalar: Sized {
+    ghost shown: { Self → types.Value };
+    ghost kind: { types.«Type» };
+    ghost fits: { (x : Self) → specs.holds kind false (shown x) ≡ true };
+
+    /// What a column of these holds.
+    fn ty() -> Type
+        ensures { result ≡ kind };
+
+    fn to_value(&self) -> Value
+        ensures { result ≡ shown self.now };
+
+    /// `None` for a value of another type.
+    fn from_value(value: &Value) -> Option<Self>
+        ensures { (x : Self) → result ≡ Some x ↔ value.now ≡ shown x };
+}
+
+impl Scalar for bool {
+    ghost shown = { λ x. types.Value.Bool x };
+    ghost kind = { types.«Type».Bool };
+    ghost fits = { λ _. refl };
+
+    #[never_panics]
+    fn ty() -> Type {
+        Type::Bool
+    }
+
+    #[never_panics]
+    fn to_value(&self) -> Value {
+        Value::Bool(*self)
+    }
+
+    #[never_panics]
+    fn from_value(value: &Value) -> Option<bool> {
+        match value {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+impl Scalar for i64 {
+    ghost shown = { λ x. types.Value.Int x };
+    ghost kind = { types.«Type».Int };
+    ghost fits = { λ _. refl };
+
+    #[never_panics]
+    fn ty() -> Type {
+        Type::Int
+    }
+
+    #[never_panics]
+    fn to_value(&self) -> Value {
+        Value::Int(*self)
+    }
+
+    #[never_panics]
+    fn from_value(value: &Value) -> Option<i64> {
+        match value {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+impl Scalar for String {
+    ghost shown = { λ x. types.Value.Text x };
+    ghost kind = { types.«Type».Text };
+    ghost fits = { λ _. refl };
+
+    #[never_panics]
+    fn ty() -> Type {
+        Type::Text
+    }
+
+    #[never_panics]
+    fn to_value(&self) -> Value {
+        Value::Text(self.clone())
+    }
+
+    #[never_panics]
+    fn from_value(value: &Value) -> Option<String> {
+        match value {
+            Value::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+}
+
+#[never_panics]
+fn same_type(a: Type, b: Type) -> bool
+    ensures { result ≡ specs.same_kind a b }
+{
+    match (a, b) {
+        (Type::Bool, Type::Bool) => true,
+        (Type::Int, Type::Int) => true,
+        (Type::Text, Type::Text) => true,
+        _ => false,
+    }
+}
+
+/// The type of a struct's field: a scalar, or an `Option` of one, whose `None` is NULL.
+pub trait Field: Sized {
+    ghost written: { Self → types.Value };
+    ghost holding: { types.«Type» };
+    ghost may_be_null: { Bool };
+    ghost fits: { (x : Self) → specs.holds holding may_be_null (written x) ≡ true };
+
+    fn column_type() -> Type
+        ensures { result ≡ holding };
+
+    fn nullable() -> bool
+        ensures { result ≡ may_be_null };
+
+    fn write(&self) -> Value
+        ensures { result ≡ written self.now };
+
+    /// `None` for a value that such a column does not hold.
+    fn read(value: &Value) -> Option<Self>
+        ensures { (x : Self) → result ≡ Some x ↔ value.now ≡ written x };
+}
+
+impl Field for bool {
+    ghost written = { λ x. types.Value.Bool x };
+    ghost holding = { types.«Type».Bool };
+    ghost may_be_null = { false };
+    ghost fits = { λ _. refl };
+
+    #[never_panics]
+    fn column_type() -> Type {
+        <bool as Scalar>::ty()
+    }
+
+    #[never_panics]
+    fn nullable() -> bool {
+        false
+    }
+
+    #[never_panics]
+    fn write(&self) -> Value {
+        self.to_value()
+    }
+
+    #[never_panics]
+    fn read(value: &Value) -> Option<bool> {
+        <bool as Scalar>::from_value(value)
+    }
+}
+
+impl Field for i64 {
+    ghost written = { λ x. types.Value.Int x };
+    ghost holding = { types.«Type».Int };
+    ghost may_be_null = { false };
+    ghost fits = { λ _. refl };
+
+    #[never_panics]
+    fn column_type() -> Type {
+        <i64 as Scalar>::ty()
+    }
+
+    #[never_panics]
+    fn nullable() -> bool {
+        false
+    }
+
+    #[never_panics]
+    fn write(&self) -> Value {
+        self.to_value()
+    }
+
+    #[never_panics]
+    fn read(value: &Value) -> Option<i64> {
+        <i64 as Scalar>::from_value(value)
+    }
+}
+
+impl Field for String {
+    ghost written = { λ x. types.Value.Text x };
+    ghost holding = { types.«Type».Text };
+    ghost may_be_null = { false };
+    ghost fits = { λ _. refl };
+
+    #[never_panics]
+    fn column_type() -> Type {
+        <String as Scalar>::ty()
+    }
+
+    #[never_panics]
+    fn nullable() -> bool {
+        false
+    }
+
+    #[never_panics]
+    fn write(&self) -> Value {
+        self.to_value()
+    }
+
+    #[never_panics]
+    fn read(value: &Value) -> Option<String> {
+        <String as Scalar>::from_value(value)
+    }
+}
+
+impl<T: Scalar> Field for Option<T> {
+    ghost written = { λ x. elim x [ None ↦ types.Value.Null T-Scalar.kind | Some y ↦ T-Scalar.shown y ] };
+    ghost holding = { T-Scalar.kind };
+    ghost may_be_null = { true };
+    ghost fits = { λ x. specs.fits_option T-Scalar.kind T-Scalar.shown T-Scalar.fits x };
+
+    fn column_type() -> Type {
+        T::ty()
+    }
+
+    #[never_panics]
+    fn nullable() -> bool {
+        true
+    }
+
+    fn write(&self) -> Value {
+        match self {
+            None => Value::Null(T::ty()),
+            Some(inner) => inner.to_value(),
+        }
+    }
+
+    fn read(value: &Value) -> Option<Option<T>> {
+        if let Value::Null(ty) = value {
+            return if same_type(*ty, T::ty()) { Some(None) } else { None };
+        }
+        match T::from_value(value) {
+            Some(inner) => Some(Some(inner)),
+            None => None,
+        }
+    }
+}
+
+/// The fields of a row, as pairs in pairs: `(a, (b, (c, ())))`.
+pub trait Fields: Sized {
+    ghost listed: { Self → List types.Value };
+
+    /// Adds the values of the fields to `out`.
+    fn put(&self, out: &mut Vec<Value>)
+        ensures { out.new ≡ out.old ++ listed self.now };
+
+    /// The fields from the values that start at `at`, which is at most the number of values. `None` if there are more or
+    /// fewer values than fields, or one does not fit.
+    fn take(values: &[Value], at: usize) -> Option<Self>
+        requires { at ≤ length values.now }
+        ensures { (x : Self) → result ≡ Some x ↔ drop at values.now ≡ listed x };
+}
+
+impl Fields for () {
+    ghost listed = { λ _. [] };
+
+    #[never_panics]
+    fn put(&self, _out: &mut Vec<Value>) {}
+
+    #[never_panics]
+    fn take(values: &[Value], at: usize) -> Option<()> {
+        if at == values.len() { Some(()) } else { None }
+    }
+}
+
+impl<A: Field, B: Fields> Fields for (A, B) {
+    ghost listed = { λ x. A-Field.written x.0 ∷ B-Fields.listed x.1 };
+
+    fn put(&self, out: &mut Vec<Value>) {
+        out.push(self.0.write());
+        self.1.put(out);
+    }
+
+    fn take(values: &[Value], at: usize) -> Option<(A, B)> {
+        if at == values.len() {
+            return None;
+        }
+        let Some(first) = A::read(&values[at]) else { return None };
+        let Some(rest) = B::take(values, at + 1) else { return None };
+        Some((first, rest))
+    }
+}

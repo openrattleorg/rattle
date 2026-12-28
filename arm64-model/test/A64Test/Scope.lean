@@ -14,7 +14,10 @@ open A64
 theorem add32IsNone : decode 0x11000420 = none := by decide -- add w0, w1, #1
 theorem adds32IsNone : decode 0x31000420 = none := by decide -- adds w0, w1, #1
 theorem andLsrIsNone : decode 0x8A420C20 = none := by decide -- and x0, x1, x2, lsr #3
-theorem bicIsNone : decode 0x8A220020 = none := by decide -- bic x0, x1, x2
+theorem bic32IsNone : decode 0x0A220020 = none := by decide -- bic w0, w1, w2
+theorem bicLsrIsNone : decode 0x8A620C20 = none := by decide -- bic x0, x1, x2, lsr #3
+theorem eonAsrIsNone : decode 0xCAA21020 = none := by decide -- eon x0, x1, x2, asr #4
+theorem bicsRorIsNone : decode 0xEAE21420 = none := by decide -- bics x0, x1, x2, ror #5
 theorem subsAsrIsNone : decode 0xEB820420 = none := by decide -- subs x0, x1, x2, asr #1
 theorem cbz32IsNone : decode 0x34000000 = none := by decide -- cbz w0, .
 theorem lsrShiftIsNone : decode 0x8B420C20 = none := by decide -- add x0, x1, x2, lsr #3
@@ -34,8 +37,7 @@ theorem csnegIsNone : decode 0xDA820420 = none := by decide -- csneg x0, x1, x2,
 theorem svcIsNone : decode 0xD4000001 = none := by decide -- svc #0
 theorem faddHalfIsNone : decode 0x1EE32841 = none := by decide -- fadd h1, h2, h3
 theorem faddLanesIsNone : decode 0x4E63D441 = none := by decide -- fadd v1.2d, v2.2d, v3.2d
-theorem fnmaddIsNone : decode 0x1F631041 = none := by decide -- fnmadd d1, d2, d3, d4
-theorem fmsubIsNone : decode 0x1F439041 = none := by decide -- fmsub d1, d2, d3, d4
+theorem fnmsubIsNone : decode 0x1F639041 = none := by decide -- fnmsub d1, d2, d3, d4
 theorem fcselIsNone : decode 0x1E630C41 = none := by decide -- fcsel d1, d2, d3, eq
 theorem fcmpeIsNone : decode 0x1E622030 = none := by decide -- fcmpe d1, d2
 theorem fcmpZeroIsNone : decode 0x1E602028 = none := by decide -- fcmp d1, #0.0

@@ -46,7 +46,7 @@ def check(ok, what):
 
 
 def run(chrome, directory):
-    build(HERE / "examples/theme.rs", directory / "theme.wasm")
+    build(HERE / "examples/theme.rt", directory / "theme.wasm")
     wasm = base64.b64encode((directory / "theme.wasm").read_bytes()).decode()
     ui_js = (HERE / "src/ui.js").read_text(encoding="utf-8")
     ask = chrome.evaluate

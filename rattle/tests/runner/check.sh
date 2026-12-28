@@ -53,7 +53,7 @@ run_tests headers "$here/headers/src/lib.rt"
 if run_tests endings "$here/endings/src/main.rt"; then exit 1; fi
 diff "$here/endings/report.txt" endings.txt
 
-if run_tests expectations "$here/expectations/src/lib.rs" 2> expectations.stderr; then exit 1; fi
+if run_tests expectations "$here/expectations/src/lib.rt" 2> expectations.stderr; then exit 1; fi
 diff "$here/expectations/report.txt" expectations.txt
 sed -n "s|^\(thread '[^']*' \)\{0,1\}panicked at .*/src/||p" expectations.stderr | diff "$here/expectations/locations.txt" -
 

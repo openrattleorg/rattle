@@ -461,7 +461,9 @@ impl<'a> Scope<'a> {
         let (item, shape) = self.in_form(written, segment)?;
         let owner = match item.kind() {
             ItemKind::Type(_) => Owner::Type(item),
-            ItemKind::Alias(ty) if is_dyn(item, *ty) => {
+            ItemKind::Alias(ty)
+                if is_dyn(item, *ty) || self.definitions.forms.is_slice_alias(item.id()) =>
+            {
                 return Err((segment.name().span(), Error::Unsized));
             }
             ItemKind::Alias(ty) => {
@@ -476,14 +478,15 @@ impl<'a> Scope<'a> {
         self.start_arguments(types, owner, segment, omitted, None, shape)
     }
 
-    /// No value has this type. It is a `dyn` by an alias's name, or it tells a form what holds one.
+    /// No value has this type. It is a `dyn` by an alias's name, or it tells a form what holds one. For an
+    /// alias of a slice, this gives the element.
     pub(super) fn start_tailed(&mut self, types: &mut Inference, written: Type<'a>) -> Next<'a>
         requires { IsReady self.old types.old }
         ensures keeps { Continues self.old self.new types.old types.new }
         ensures next { IsNext (items_of self.old) types.new.table result }
     {
         let span = written.span();
-        if let Some((alias, ty, segment)) = self.dyn_alias(written) {
+        if let Some((alias, ty, segment)) = self.unsized_alias(written) {
             self.note_stand_ins_of(alias);
             let owner = Owner::Alias(alias, ty);
             return self.start_arguments(types, owner, segment, Omitted::Defaults, None, None);

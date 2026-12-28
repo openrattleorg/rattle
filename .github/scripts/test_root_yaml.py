@@ -66,8 +66,45 @@ class Root(unittest.TestCase):
         self.assertEqual(self.found({"TODO.yaml": TODO + "- id: one\n  task: The third\n"}), ["TODO.yaml: the id one is twice in items"])
 
     def test_an_id_used_twice_deep_in_a_document_is_refused(self):
-        deep = "schema: x\ndocument: OPTIMIZE\nrulings:\n- id: a\n  findings:\n  - id: f\n  - id: f\n- id: b\n  findings:\n  - id: f\n"
-        self.assertEqual(self.found({"OPTIMIZE.yaml": deep}), ["OPTIMIZE.yaml: the id f is twice in rulings[a].findings"])
+        deep = "schema: x\ndocument: LEDGER\nrulings:\n- id: a\n  findings:\n  - id: f\n  - id: f\n- id: b\n  findings:\n  - id: f\n"
+        self.assertEqual(self.found({"LEDGER.yaml": deep}), ["LEDGER.yaml: the id f is twice in rulings[a].findings"])
+
+    def ruling(self, fields, extra=("src/a.rs",)):
+        text = f"schema: optimize\ndocument: OPTIMIZE\nrulings:\n- id: one\n  findings:\n  - id: OPT-1\n    {fields}\n"
+        return self.found({"OPTIMIZE.yaml": text}, extra)
+
+    def test_a_ruling_that_waits_names_its_issue(self):
+        self.assertEqual(self.ruling("status: pending-implementation"),
+                         ["OPTIMIZE.yaml: OPT-1: waits for its change and names no issue: (a number)"])
+        self.assertEqual(self.ruling("status: pending-implementation\n    issue: 7"), [])
+        self.assertEqual(len(self.ruling("status: pending-implementation\n    issue: 0")), 1)
+
+    def test_an_implemented_ruling_with_an_empty_list_of_checks_is_refused(self):
+        self.assertEqual(len(self.ruling("status: implemented\n    enforced_by: []")), 1)
+
+    def test_an_implemented_ruling_names_a_check_that_exists(self):
+        found = self.ruling("status: implemented\n    enforced_by: [gate:AUDIT.yaml, gate:gone.py]")
+        self.assertEqual(found, ["OPTIMIZE.yaml: OPT-1: gate:gone.py: no such file"])
+        self.assertEqual(self.ruling("status: implemented\n    enforced_by: gate:AUDIT.yaml"), [])
+        # The id of another ruling checks nothing, and one that is not there would pass as well.
+        self.assertIn("RT-GONE-1: no check", str(self.ruling("status: implemented\n    enforced_by: RT-GONE-1")))
+
+    def test_a_ruling_with_an_unknown_status_is_refused(self):
+        self.assertEqual(len(self.ruling("status: soon")), 1)
+
+    def test_an_opinion_out_of_order_or_without_a_date_is_refused(self):
+        def opinions(*ids):
+            rows = "".join(f"- id: {i}\n" for i in ids)
+            return self.found({"HIGHER-MODEL-OPINION.yaml": f"schema: o\ndocument: HIGHER-MODEL-OPINION\nentries:\n{rows}"})
+        self.assertEqual(opinions("2026-12-22-a", "2026-12-22-b", "2026-12-23-c"), [])
+        self.assertEqual(opinions("2026-12-23-a", "2026-12-22-b"),
+                         ["HIGHER-MODEL-OPINION.yaml: 2026-12-22-b comes after an entry of 2026-12-23: entries are appended"])
+        self.assertEqual(len(opinions("look-around")), 1)
+
+    def test_a_report_that_is_not_there_is_refused(self):
+        fields = "status: kept\n    summary: see reviews/a.md"
+        self.assertEqual(self.ruling(fields), ["OPTIMIZE.yaml: names reviews/a.md, which is not in the repository"])
+        self.assertNotIn("reviews/a.md, which", str(self.ruling(fields, ("src/a.rs", "reviews/a.md"))))
 
     def test_a_folder_in_no_lane_is_refused(self):
         self.assertEqual(self.found({}, ["src/a.rs", "tools/b.py"]), ["AUDIT.yaml: the folder tools is in no lane"])
@@ -124,6 +161,23 @@ class Reader(unittest.TestCase):
 
     def test_brackets_inside_quotes_or_within_each_other_are_read(self):
         self.assertEqual(self.load("a: [b, {c: '}'}, [']']]\n"), {"a": ["b", {"c": "}"}, ["]"]]})
+
+
+class Verdict(unittest.TestCase):
+    def ended(self, found):
+        import contextlib, io
+        from unittest import mock
+        listed = mock.Mock(stdout=b"TODO.yaml\0")  # the tracked files, as git lists them
+        with mock.patch.object(R, "problems", lambda root, paths: (found, 3)), mock.patch.object(R.subprocess, "run", return_value=listed), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            return R.main(), said.getvalue()
+
+    def test_a_problem_fails_the_check_and_is_said_as_an_error(self):
+        self.assertEqual(self.ended(["TODO.yaml: it"]), (1, "::error::TODO.yaml: it\n"))
+
+    def test_no_problem_passes_and_says_how_many_documents_were_read(self):
+        code, said = self.ended([])
+        self.assertEqual((code, said.startswith("root-yaml: 3 documents")), (0, True))
 
 
 if __name__ == "__main__":

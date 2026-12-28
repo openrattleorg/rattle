@@ -1,6 +1,6 @@
 # serverless
 
-Runs a stack app as a serverless function: on AWS Lambda, and on Google Cloud, Azure and Oracle Cloud ([below](#the-other-clouds)). On AWS it answers behind a Lambda function URL or an API Gateway HTTP API. You keep the `Router<Handler>` you pass to `server::serve` and hand it to `serverless::run`, which serves it at the runtime API that Lambda names in `AWS_LAMBDA_RUNTIME_API`. Tracking: [#287](https://github.com/openrattleorg/rattle/issues/287), [#1421](https://github.com/openrattleorg/rattle/issues/1421).
+Runs a stack app as a serverless function: on AWS Lambda, and on Google Cloud, Azure and Oracle Cloud ([below](#the-other-clouds)). On AWS it answers behind a Lambda function URL or an API Gateway HTTP API. You keep the `Router<Handler>` you pass to `server::serve` and hand it to `serverless::run`, which serves it at the runtime API that Lambda names in `AWS_LAMBDA_RUNTIME_API`. Issue: [#287](https://github.com/openrattleorg/rattle/issues/287), [#1421](https://github.com/openrattleorg/rattle/issues/1421).
 
 ```rust
 fn main() {
@@ -33,8 +33,8 @@ The router stays the same; only the loop differs. Each cloud has a module whose 
 | Cloud | Call | What the platform sends |
 |---|---|---|
 | Google Cloud (Cloud Run) | `google::run(router)` | The client's own request, or a CloudEvent, to the port in `PORT` |
-| Azure Functions (custom handler) | `azure::run(router)` | A POST with the request as JSON, to the port in `FUNCTIONS_CUSTOMHANDLER_PORT` |
-| Oracle Cloud Functions | `oracle::run(router)` | `POST /call` on the Unix socket in `FN_LISTENER`, the request in its headers |
+| Azure Functions (custom handler) | `azure::run(router)`, with other triggers `azure::run_with_calls(router, calls)` | A POST with the request as JSON, to the port in `FUNCTIONS_CUSTOMHANDLER_PORT` |
+| Oracle Cloud Functions | `oracle::run(router)`, with direct calls `oracle::run_with_calls(router, calls)` | `POST /call` on the Unix socket in `FN_LISTENER`, the request in its headers |
 
 On each, a method, URL or header that could end its line is refused before the app, a bad event gets a 400, and the next one is served. The loops are tested against stand-ins that send what each platform's public documentation describes. **None of them has run on the real service yet.**
 
@@ -78,11 +78,20 @@ The Functions host starts the program. `host.json` names it, and an empty route 
 
 In this form both bodies are JSON text. An answer that is not text, or that sets several cookies, does not fit: the client gets a 500 and the function's log says why. For those, set `enableForwardingHttpRequest` under `customHandler` and call `azure::run_forwarded(router)`; the host then sends the client's own request.
 
-A call of another trigger (a queue, a timer) reaches the router as the host sends it, `POST /FunctionName` with `Data` and `Metadata` in a JSON body, and the app answers it with `Outputs`, `Logs` and `ReturnValue`.
+A call of another trigger (a queue, a timer) comes as `POST /FunctionName` with `Data` and `Metadata` in a JSON body, and the app answers it with `Outputs`, `Logs` and `ReturnValue`. Give those handlers a router of their own:
+
+```rust
+let calls = Router::new().route("POST", "/QueueFunction", on_queue);
+serverless::azure::run_with_calls(router, calls)
+```
+
+The clients' requests go to `router` and the host's own calls to `calls`. `run(router)` answers a call of another trigger with 404.
+
+With `run_forwarded` the host sends both kinds to the one router. If the app has other triggers, keep the clients' paths and the functions' names apart: leave `routePrefix` at its default (`api`), or give the HTTP trigger a route such as `app/{*path}`.
 
 ### Oracle Cloud
 
-The function is a container whose entry point is the program. Behind an API gateway the router sees the client's request. A direct call, with no gateway, reaches it as `POST /call`. `Fn-Call-Id` and `Fn-Deadline` come from the platform; a client's header of such a name is dropped.
+The function is a container whose entry point is the program. Behind an API gateway `router` sees the client's request. A direct call, with no gateway, goes to `calls` as `POST /call`; `run(router)` answers it with 404. `Fn-Call-Id` and `Fn-Deadline` come from the platform; a client's header of such a name is dropped.
 
 ## Lambda@Edge
 

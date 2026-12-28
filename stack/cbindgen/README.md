@@ -43,9 +43,9 @@ It reads the source and runs no compiler, so there are things that it can't see:
 - Contracts. A `requires` isn't written in the header, and C can't be held to it.
 
 That `&[T]` is two words is Rattle's rule
-([Calling C and Rust](../../rattle/compiler/backend/abi/ffi/README.md)). rustc
+([Calling C and Rust](../../rattle/compiler/backend/abi/ffi/README.md)). Rust
 makes no such promise.
 
-Build and test: `stack/test.sh cbindgen`. One test builds a crate with rustc and
-calls it from a C program through the header, so it needs a C compiler. Negative
+Build and test: `stack/test.sh cbindgen`. No test calls a crate from a
+C program through its header yet: a test under Rattle cannot start a compiler. Negative
 controls: `stack/controls.py cbindgen`.

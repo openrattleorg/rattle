@@ -41,7 +41,7 @@ def maintained(text):
     """Read unique F: paths and their section's M: handles."""
     entries = {}
     seen = set()
-    for block in re.split(r"\n[ \t]*\n", text):
+    for block in re.split(r"\r?\n[ \t]*\r?\n", text):
         paths, handles = [], []
         in_fields = False
         for line in block.splitlines():
@@ -124,7 +124,7 @@ def main(argv=None):
         print(f"codeowners: {error}", file=sys.stderr)
         return 1
     if not args.check:
-        sys.stdout.write(generated)
+        sys.stdout.buffer.write(generated.encode("utf-8"))
     elif original != generated:
         sys.stderr.writelines(difflib.unified_diff(
             original.splitlines(keepends=True), generated.splitlines(keepends=True),

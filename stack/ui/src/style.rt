@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+//! Styles: class lists, inline `style` values and scoped style sheets.
+//! See issue #254.
+//!
+//! Owns: `classes`, `inline`, `scope` and `Sheet`, which build the text of
+//! a `class` or `style` attribute and a component's own `<style>` entry.
+//! Never absorbs: rendering (`render.rt`), the head (`head.rt`) or any
+//! platform call. A value computed from a signal is just a new attribute
+//! value, so the diff changes that one attribute and nothing else.
+//!
+//! The properties it keeps, tested in `tests/style.rt`: a class list keeps
+//! each true name once, in order; no value can end its declaration or
+//! rule, or close the `<style>` it sits in; a scoped rule only reaches
+//! inside an element that carries its scope; a sheet attached by many
+//! instances is written into the head once.
+
+use crate::element::{is_name, Element};
+use crate::head;
+
+/// Why a style can't be built. Each names the text it refused.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StyleError {
+    /// A class name that is empty or holds white space, which would make
+    /// it two names or none.
+    BadClass(String),
+    /// A property that is not a name or a `--custom` property.
+    BadProperty(String),
+    /// A value or selector holding a character, or an unclosed string,
+    /// bracket or a comment, that could end the declaration, the rule or
+    /// the `<style>` element.
+    BadValue(String),
+    /// A scope that is not a name.
+    BadScope(String),
+}
+
+/// The attribute that marks an element as the root of a scope.
+pub const SCOPE_ATTR: &str = "data-scope";
+
+/// A `class` value from `(name, on)` pairs: the names that are on, in the
+/// order given, each once.
+pub fn classes(list: &[(&str, bool)]) -> Result<String, StyleError> {
+    let mut kept: Vec<&str> = Vec::new();
+    for &(name, on) in list {
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(StyleError::BadClass(name.to_string()));
+        }
+        if on && !kept.contains(&name) {
+            kept.push(name);
+        }
+    }
+    Ok(kept.join(" "))
+}
+
+fn is_property(name: &str) -> bool {
+    match name.strip_prefix("--") {
+        Some(custom) => !custom.is_empty() && custom.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        None => is_name(name),
+    }
+}
+
+/// Text that could end a declaration, a rule or the style element: a
+/// character that ends one (`;`, a brace, `<`, a backslash or a control
+/// character), or a construct that the CSS tokenizer carries on past the
+/// end of the text, over the `;` or `}` written after it (CSS Syntax
+/// Level 3): an unclosed string, an unclosed `(` or `[`,
+/// whose block runs to its own closer, or a comment, which also hides
+/// what it holds, `&` included. An unquoted `url(` ends at its first `)`
+/// whatever it holds, so a quote or `(` in one is refused: `url(a'b)c')`
+/// has a string open at its end. A closer that does not close the
+/// innermost open block is only a token, as it is to the tokenizer.
+fn breaks_out(text: &str) -> bool {
+    if text.chars().any(|c| matches!(c, ';' | '{' | '}' | '<' | '\\') || c.is_control()) {
+        return true;
+    }
+    let mut open = Vec::new();
+    // How many blocks are open inside the unquoted `url(`, itself included.
+    let mut url = None;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' | '\'' | '(' if url.is_some() => return true,
+            '"' | '\'' => {
+                if !chars.by_ref().any(|(_, d)| d == c) {
+                    return true;
+                }
+            }
+            '/' if text[at + 1..].starts_with('*') => return true,
+            '(' => {
+                open.push(')');
+                let named_url = at >= 3 && text.as_bytes()[at - 3..at].eq_ignore_ascii_case(b"url");
+                if named_url && !text[at + 1..].trim_start_matches(' ').starts_with(['"', '\'']) {
+                    url = Some(open.len());
+                }
+            }
+            '[' => open.push(']'),
+            ')' | ']' if open.last() == Some(&c) => {
+                if url == Some(open.len()) {
+                    url = None;
+                }
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
+}
+
+/// The selectors of a selector list: split at the commas outside any
+/// `(` or `[`, so that `:is(a, b)` stays one selector. `selectors` has
+/// passed `breaks_out`, so it holds no string and no comment.
+fn selector_list(selectors: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut open = Vec::new();
+    let mut start = 0;
+    for (at, c) in selectors.char_indices() {
+        match c {
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            ')' | ']' if open.last() == Some(&c) => {
+                open.pop();
+            }
+            ',' if open.is_empty() => {
+                parts.push(&selectors[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&selectors[start..]);
+    parts
+}
+
+pub(crate) fn declarations(list: &[(&str, &str)]) -> Result<String, StyleError> {
+    let mut out = String::new();
+    for &(property, value) in list {
+        if !is_property(property) {
+            return Err(StyleError::BadProperty(property.to_string()));
+        }
+        if value.trim().is_empty() || breaks_out(value) {
+            return Err(StyleError::BadValue(value.to_string()));
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(property);
+        out.push_str(": ");
+        out.push_str(value.trim());
+        out.push(';');
+    }
+    Ok(out)
+}
+
+/// A `style` value from `(property, value)` pairs, such as
+/// `[("color", "red"), ("width", "40px")]`. A pair with an empty value is
+/// refused rather than dropped, so a missing computed value is seen.
+pub fn inline(list: &[(&str, &str)]) -> Result<String, StyleError> {
+    declarations(list)
+}
+
+/// The attribute that makes an element the root of `scope`:
+/// `node.attr(SCOPE_ATTR, &scope("card")?)`.
+pub fn scope(name: &str) -> Result<String, StyleError> {
+    if is_name(name) { Ok(name.to_string()) } else { Err(StyleError::BadScope(name.to_string())) }
+}
+
+/// A style sheet of rules scoped to one component. Each selector reaches
+/// only inside an element carrying `data-scope="NAME"`; `&` stands for
+/// that element itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sheet {
+    scope: String,
+    css: String,
+}
+
+impl Sheet {
+    pub fn new(scope_name: &str) -> Result<Sheet, StyleError> {
+        Ok(Sheet { scope: scope(scope_name)?, css: String::new() })
+    }
+
+    /// Adds a rule. A selector list (`a, b`) is scoped part by part; a
+    /// comma inside parentheses, as in `:is(a, b)`, does not split it.
+    pub fn rule(mut self, selectors: &str, list: &[(&str, &str)]) -> Result<Sheet, StyleError> {
+        let root = format!("[{SCOPE_ATTR}=\"{}\"]", self.scope);
+        if breaks_out(selectors) || selectors.contains(['"', '\'']) {
+            return Err(StyleError::BadValue(selectors.to_string()));
+        }
+        let mut scoped = Vec::new();
+        for part in selector_list(selectors) {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err(StyleError::BadValue(selectors.to_string()));
+            }
+            scoped.push(if part.contains('&') { part.replace('&', &root) } else { format!("{root} {part}") });
+        }
+        let body = declarations(list)?;
+        if !self.css.is_empty() {
+            self.css.push(' ');
+        }
+        self.css.push_str(&scoped.join(", "));
+        self.css.push_str(" { ");
+        self.css.push_str(&body);
+        self.css.push_str(" }");
+        Ok(self)
+    }
+
+    /// The CSS text.
+    pub fn css(&self) -> &str {
+        &self.css
+    }
+
+    /// The head entry to place where the component draws. Equal sheets
+    /// from many instances are written into the head once.
+    pub fn attach(&self) -> Element {
+        head::style(&self.css)
+    }
+}

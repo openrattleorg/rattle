@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+//! Renderer-independent events. A renderer supplies the target's path in
+//! the tree it has applied, and honors the control flags on the native event.
+//!
+//! Every standard event has a variant with typed data (`data`). An element
+//! listens with `data-on-<name>`, such as `data-on-pointerdown`. A
+//! renderer names the events it delivers, and `unsupported` lists the rest,
+//! so an app can tell what a platform cannot send.
+
+pub mod data;
+
+use crate::runtime::Runaway;
+use data::*;
+use ui::diff::Patch;
+use ui::element::Element;
+
+/// Text and lists belong to the renderer for the duration of the dispatch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event<'a> {
+    Click { x: i32, y: i32 },
+    Input { value: &'a str },
+    Submit,
+    /// The short form of a key press; `Key` has the full data.
+    KeyDown { key: &'a str },
+    Pointer(PointerKind, Pointer),
+    Mouse(MouseKind, Mouse),
+    Touch(TouchKind, Touch<'a>),
+    Wheel(Wheel),
+    Key(KeyKind, Key<'a>),
+    Focus(FocusKind),
+    Clipboard(ClipboardKind, Clipboard<'a>),
+    Drag(DragKind, Drag<'a>),
+    Media(MediaKind, Media),
+    Animation(AnimationKind, Animation<'a>),
+    Transition(TransitionKind, Transition<'a>),
+    Scroll(ScrollKind, ScrollPosition),
+    Selection(SelectionKind, Selection<'a>),
+    Form(FormKind, Form<'a>),
+    /// What fingers did, as told by `gestures`; no native event has it.
+    Gesture(GestureKind, Gesture),
+    /// Any other event a listener names, such as a custom element's own
+    /// `data-on-color-change`. `detail` is the event's detail as JSON
+    /// (`null` when it has none), for the handler to decode.
+    Custom { name: &'a str, detail: &'a str },
+}
+
+/// Every event name, each once, in a fixed order.
+pub fn names() -> Vec<&'static str> {
+    let mut all = vec!["click", "input", "submit"];
+    all.extend(PointerKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(MouseKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(TouchKind::ALL.iter().map(|kind| kind.name()));
+    all.push("wheel");
+    all.extend(KeyKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(FocusKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(ClipboardKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(DragKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(MediaKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(AnimationKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(TransitionKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(ScrollKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(SelectionKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(FormKind::ALL.iter().map(|kind| kind.name()));
+    all.extend(GestureKind::ALL.iter().map(|kind| kind.name()));
+    all
+}
+
+/// The events a renderer that delivers `supported` cannot send, in
+/// `names()` order. A renderer publishes this so apps can plan for it.
+pub fn unsupported(supported: &[&str]) -> Vec<&'static str> {
+    names().into_iter().filter(|name| !supported.contains(name)).collect()
+}
+
+impl<'a> Event<'a> {
+    /// The event's name: `data-on-<name>` listens for it.
+    pub fn name(&self) -> &'a str {
+        match self {
+            Self::Click { .. } => "click",
+            Self::Input { .. } => "input",
+            Self::Submit => "submit",
+            Self::KeyDown { .. } => "keydown",
+            Self::Pointer(kind, _) => kind.name(),
+            Self::Mouse(kind, _) => kind.name(),
+            Self::Touch(kind, _) => kind.name(),
+            Self::Wheel(_) => "wheel",
+            Self::Key(kind, _) => kind.name(),
+            Self::Focus(kind) => kind.name(),
+            Self::Clipboard(kind, _) => kind.name(),
+            Self::Drag(kind, _) => kind.name(),
+            Self::Media(kind, _) => kind.name(),
+            Self::Animation(kind, _) => kind.name(),
+            Self::Transition(kind, _) => kind.name(),
+            Self::Scroll(kind, _) => kind.name(),
+            Self::Selection(kind, _) => kind.name(),
+            Self::Form(kind, _) => kind.name(),
+            Self::Gesture(kind, _) => kind.name(),
+            Self::Custom { name, .. } => name,
+        }
+    }
+
+    /// Whether the ancestors of the target hear the event too, as in a web
+    /// page. The others run only the target's own handler.
+    pub fn bubbles(&self) -> bool {
+        !matches!(
+            self,
+            Self::Pointer(PointerKind::Enter | PointerKind::Leave, _)
+                | Self::Mouse(MouseKind::Enter | MouseKind::Leave, _)
+                | Self::Focus(FocusKind::Focus | FocusKind::Blur)
+                | Self::Media(..)
+                | Self::Scroll(..)
+                | Self::Form(FormKind::Invalid, _)
+        )
+    }
+
+    /// Find the whole route before invoking a handler. A missing child or
+    /// text target must not accidentally trigger an ancestor.
+    pub(super) fn handlers<'t>(self, mut tree: &'t Element, path: &[usize]) -> Vec<&'t str> {
+        let attribute = format!("data-on-{}", self.name());
+        let mut names = Vec::new();
+        let mut steps = path.iter();
+        while let Element::Node(node) = tree {
+            let hears = steps.as_slice().is_empty() || self.bubbles();
+            if let Some((_, name)) = node.attrs().iter().find(|(key, _)| *key == attribute && hears) {
+                names.push(name.as_str());
+            }
+            let Some(&index) = steps.next() else {
+                return names;
+            };
+            let Some(child) = node.children().get(index) else {
+                break;
+            };
+            tree = child;
+        }
+        Vec::new()
+    }
+}
+
+/// Shared by the handlers for one event. Cancelling the default action
+/// still lets ancestors run. Stopping propagation leaves the default alone.
+#[derive(Default, Debug)]
+pub struct Control {
+    stopped: bool,
+    prevented: bool,
+}
+
+impl Control {
+    pub fn stop_propagation(&mut self) {
+        self.stopped = true;
+    }
+
+    pub fn prevent_default(&mut self) {
+        self.prevented = true;
+    }
+
+    pub fn propagation_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub fn default_prevented(&self) -> bool {
+        self.prevented
+    }
+}
+
+/// The renderer can honor cancellation even if a chain of messages ran away.
+#[must_use]
+pub struct EventResult {
+    pub control: Control,
+    pub patches: Result<Vec<Patch>, Runaway>,
+}

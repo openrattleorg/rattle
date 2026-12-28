@@ -16,6 +16,8 @@ import re
 import sys
 from pathlib import Path
 
+import subjects
+
 ROOT = Path(__file__).resolve().parents[2]
 TOP_KEY = re.compile(r"([A-Za-z0-9_-]+):")
 JOB = re.compile(r"  ([A-Za-z0-9_-]+):\s*(?:#.*)?")
@@ -151,15 +153,20 @@ def check(root):
         out += judges_problems(name, text)
         if not any((g := GATE.search(s)) and g.group(1) == SCAN for s in steps(text)):
             out.append(f"{name}: no step runs {SCAN}; every pull request is scanned for keys here")
-    for path in sorted((root / ".github" / "workflows").glob("*.y*ml")):
+    for path in workflows(root):
         out += problems(path.name, path.read_text())
     return out
+
+
+def workflows(root):
+    return sorted((root / ".github" / "workflows").glob("*.y*ml"))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="exit 1 on any problem")
     ap.parse_args()
+    subjects.some("workflow limits", "workflows (.github/workflows/*.yml)", workflows(ROOT))
     out = check(ROOT)
     for line in out:
         print(line, file=sys.stderr)

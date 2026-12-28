@@ -139,6 +139,18 @@ class GitTests(unittest.TestCase):
                 err = self.refused("requires")
                 self.assertNotIn("Traceback", err)
 
+    def test_a_requires_names_packages_and_versions_of_three_numbers(self):
+        self.tiny()
+        manifest = json.loads((self.repo / "Rattle.json").read_text())
+        for requires in ({"ht\ttp": "0.1.0"}, {"h\u00e9": "0.1.0"}, {"http": "0.1.0\n"}, {"http\n": "0.1.0"},
+                         {"": "0.1.0"}, {"http": "0.1"}, {"Http": "0.1.0"}, {"json": "0.1.0", "http": "0.1.0\t"}):
+            with self.subTest(requires=requires):
+                manifest["requires"] = requires
+                (self.repo / "Rattle.json").write_text(json.dumps(manifest) + "\n")
+                self.commit()
+                err = self.refused("`requires`")
+                self.assertTrue(err.isascii() and err.rstrip("\n").replace("\n", "").isprintable(), repr(err))
+
     def test_a_requires_of_version_texts_is_named_in_the_note(self):
         self.tiny()
         manifest = json.loads((self.repo / "Rattle.json").read_text())

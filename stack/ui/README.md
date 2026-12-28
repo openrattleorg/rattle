@@ -4,24 +4,25 @@ The core of a UI library for Rattle, of our own design. The design is [RFC 0058]
 
 | File | Owns |
 |---|---|
-| `src/element.rs` | The element tree: text and nodes, keys, and name checks |
-| `src/registry.rs` | `ui component-registry`: list the `<name>.rs` files of a local registry and install one into a project without overwriting it |
-| `src/render.rs` | Server-side rendering to HTML, with escaping |
-| `src/diff.rs` | `diff` and `apply`: the patches that turn one tree into another |
-| `src/svg.rs` | SVG: namespaces, SVG's camelCase names, `xlink:href` and the other prefixed names |
-| `src/markup.rs` | `markup!`: write a tree like HTML, with names checked by the compiler |
-| `src/html.rs` | HTML to `markup!` source, flagging what the markup cannot carry |
-| `src/i18n.rs` | Pure translation catalogs: locale selection, fallback, message-key fallback and value interpolation |
-| `src/i18n/plural.rs` | Plural forms: which of a language's forms goes with a number, and the message for it |
-| `src/i18n/choose.rs` | The catalog's locale for a user's list of languages |
-| `src/i18n/direction.rs` | `TextDirection`: whether a locale is written from left to right or from right to left |
-| `src/format.rs` | Formatter: lays out every `markup!` in a Rust file, leaving what it cannot read as written |
-| `src/lint.rs` | Hook rules and server-only references: reports unsafe hook calls and calls to server-marked functions from unmarked callers |
+| `src/element.rt` | The element tree: text and nodes, keys, and name checks |
+| `src/registry.rt` | `ui component-registry`: list the `<name>.rt` files of a local registry and install one into a project without overwriting it |
+| `src/render.rt` | Server-side rendering to HTML, with escaping |
+| `src/diff.rt` | `diff` and `apply`: the patches that turn one tree into another |
+| `src/svg.rt` | SVG: namespaces, SVG's camelCase names, `xlink:href` and the other prefixed names |
+| `src/markup.rt` | `markup!`: write a tree like HTML, with names checked by the compiler |
+| `src/island.rt` | `Island`: a part of a static page that runs in the browser, for `island:` in `markup!` |
+| `src/html.rt` | HTML to `markup!` source, flagging what the markup cannot carry |
+| `src/i18n.rt` | Pure translation catalogs: locale selection, fallback, message-key fallback and value interpolation |
+| `src/i18n/plural.rt` | Plural forms: which of a language's forms goes with a number, and the message for it |
+| `src/i18n/choose.rt` | The catalog's locale for a user's list of languages |
+| `src/i18n/direction.rt` | `TextDirection`: whether a locale is written from left to right or from right to left |
+| `src/format.rt` | Formatter: lays out every `markup!` in a Rust file, leaving what it cannot read as written |
+| `src/lint.rt` | Hook rules and server-only references: reports unsafe hook calls and calls to server-marked functions from unmarked callers |
 | `src/server_only.rs` | `server_only!` and `on_server!`: code that only the server build has |
-| `src/main.rs` | The `ui` command: HTML to `markup!` (default), `ui fmt` (format a Rust file) and `ui lint FILE...` (hook and server-only rules) |
+| `src/main.rt` | The `ui` command: HTML to `markup!` (default), `ui fmt` (format a Rust file) and `ui lint FILE...` (hook and server-only rules) |
 | `editor/` | Editor extension: `ui fmt` and HTML to `markup!` as commands |
-| `src/a11y.rs` | Accessible output: the accessibility tree (roles, names, states), keyboard focus order and a check for unnamed controls |
-| `src/tests.rs` | The properties below, checked on thousands of generated trees |
+| `src/a11y.rt` | Accessible output: the accessibility tree (roles, names, states), keyboard focus order and a check for unnamed controls |
+| `src/tests.rt` | The properties below, checked on thousands of generated trees |
 
 ## What it keeps
 
@@ -41,6 +42,10 @@ The core of a UI library for Rattle, of our own design. The design is [RFC 0058]
 | `markup!` builds the same tree as the builder calls, with `if`, `for`, `match`, keys and escaped text | `markup::the_macro_builds_the_same_tree_as_the_builder_calls` |
 | A misspelled tag or attribute, or a value of the wrong type, is a compile error at the markup | `markup::a_misspelled_name_is_a_compile_error_at_the_markup` |
 | Errors inside nested markup come back like those of a tree built by hand | `markup::errors_in_the_markup_come_back_like_hand_built_ones` |
+| An island is its view in a tag with its name, file and state, and the state cannot leave its attribute | `island::an_island_is_its_view_in_a_tag_that_names_its_code_and_state`, `island::a_state_cannot_leave_its_attribute` |
+| An island inside another, a tag with other children and a name that cannot end a function's name are refused | `island::an_island_inside_another_is_refused_with_what_to_do_instead`, `island::an_islands_tag_holds_nothing_else`, `island::an_islands_name_is_the_end_of_a_functions_name` |
+| A name that no function of the island's file has is refused in the browser | `only_a_function_named_for_an_island_is_called` in [`stack/ui-web/tests/islands.js`](../ui-web/tests/islands.js) |
+| A page loads the islands' script once, and only if it has one | `island::a_page_loads_the_script_once_and_only_with_an_island` |
 | Translated HTML compiles and renders back to the same page | `html::translated_html_compiles_and_renders_back_to_the_same_page` |
 | A catalog selects exact, language and fallback-locale messages | `i18n::catalog_selects_exact_language_and_fallback_locales` |
 | Locale names normalize and a missing message can fall back to its key | `i18n::catalog_normalizes_locale_names_and_replaces_messages` |
@@ -64,7 +69,7 @@ The core of a UI library for Rattle, of our own design. The design is [RFC 0058]
 | A client build holds no code, name or string that is marked as the server's, and gets `None` for its value | `server_only::a_client_build_holds_no_marked_code`, `server_only::shared_code_gets_the_value_on_the_server_and_none_on_a_client` |
 | A server-only report has the rule and a fix | `lint::a_report_has_one_editor_line_per_finding` |
 
-These are tests today, not proofs. The files are in Rattle's Rust dialect (`.rs`), so the same source builds with Rattle and with rustc. Each property becomes a contract when its file is renamed to `.rt`, which needs a built Rattle compiler.
+These are tests today, not proofs. The files are in Rattle's Rust dialect, and Rattle builds them. Each property can become a contract in the same file.
 
 ## Building a list
 
@@ -244,6 +249,9 @@ let list = markup!(ul { class: "todo",
   with rustc's "a constant with a similar name exists" suggestion. A value
   that is not an attribute value or a child fails there too.
 - Text is escaped when rendered, as all text is: no value becomes markup.
+- `island: ...` makes the tag an island, the one part of a static page that
+  has code in the browser. See
+  [Islands](../ui-web/README.md#islands-a-static-page-with-a-few-live-parts).
 
 ### From HTML
 
@@ -252,7 +260,7 @@ design can be pasted in. The `ui` command does the same from standard input:
 
 ```sh
 stack/test.sh ui            # builds $STACK_OUT/ui too
-$STACK_OUT/ui < page.html > page.rs
+$STACK_OUT/ui < page.html > page.rt
 ```
 
 Tags, attributes, text and nesting are kept exactly; indentation (text that
@@ -269,7 +277,7 @@ tags and text outside any element are reported.
 way, so markup reads alike whoever wrote it:
 
 ```sh
-$STACK_OUT/ui fmt < page.rs > page.formatted.rs
+$STACK_OUT/ui fmt < page.rt > page.formatted.rt
 ```
 
 Attributes stay on the tag's line while it fits in `format::WIDTH` (100)
@@ -294,8 +302,8 @@ another's state. `ui lint` reports each call that cannot promise that:
 | `hook-after-early-return` | after a `return` taken inside a condition or loop of the same function |
 
 ```sh
-$STACK_OUT/ui lint src/*.rs     # exit 1 when anything is reported
-src/page.rs:5:13: warning[hook-after-early-return]: `use_count` is called after an early return, so renders that return skip it; fix: call `use_count` before the return on line 3
+$STACK_OUT/ui lint src/*.rt     # exit 1 when anything is reported
+src/page.rt:5:13: warning[hook-after-early-return]: `use_count` is called after an early return, so renders that return skip it; fix: call `use_count` before the return on line 3
 ```
 
 Each line is `path:line:column:`, the form editors and terminals link to, so
@@ -499,7 +507,7 @@ arrow keys and pointers.
 
 ## Local component registry
 
-`ui component-registry` reads a local directory containing one `<name>.rs`
+`ui component-registry` reads a local directory containing one `<name>.rt`
 file per ready-made component. It never uses a network. List the components,
 then install one into a project:
 
@@ -508,7 +516,7 @@ $STACK_OUT/ui component-registry list REGISTRY
 $STACK_OUT/ui component-registry add REGISTRY card PROJECT
 ```
 
-The second command writes `PROJECT/components/card.rs` and prints that path.
+The second command writes `PROJECT/components/card.rt` and prints that path.
 It refuses an invalid name, a missing component and an existing destination,
 so local work is not overwritten. The fixture in
 `src/tests/fixtures/registry/` is a small ready-made card used by the tests:
@@ -554,5 +562,5 @@ stack/test.sh ui
 
 Signals and the app runtime are in [`ui-state`](../ui-state/README.md).
 [`ui-web`](../ui-web/README.md) applies the runtime's patches to the browser
-DOM using rustc's Wasm target. Rattle's own Wasm backend is tracked in
+DOM once Rattle builds for the browser, which is tracked in
 [#20](https://github.com/openrattleorg/rattle/issues/20).
