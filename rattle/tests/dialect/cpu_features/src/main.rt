@@ -1,0 +1,98 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `std::arch`: no optional feature is reported, and the vector functions compute what x86-64's do.
+
+#![dialect(Rust)]
+
+use std::arch::is_x86_feature_detected as has;
+use std::arch::x86_64::*;
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn vector(words: [u32; 4]) -> __m128i {
+    let [w0, w1, w2, w3] = words.map(|it| it.cast_signed());
+    _mm_set_epi32(w3, w2, w1, w0)
+}
+
+fn words(vector: __m128i) -> [u32; 4] {
+    [
+        _mm_extract_epi32(vector, 0),
+        _mm_extract_epi32(vector, 1),
+        _mm_extract_epi32(vector, 2),
+        _mm_extract_epi32(vector, 3),
+    ]
+    .map(|it| it.cast_unsigned())
+}
+
+/// SHA-256 of a message that fits in one block, by the vector functions.
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+fn digest(message: &[u8]) -> [u32; 8] {
+    let mut block = [0u8; 64];
+    block[..message.len()].copy_from_slice(message);
+    block[message.len()] = 0x80;
+    block[56..].copy_from_slice(&(message.len() as u64 * 8).to_be_bytes());
+
+    let reverse = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+    let mut schedule = Vec::new();
+    for bytes in block.chunks(16) {
+        let half = |at: usize| i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        schedule.push(_mm_shuffle_epi8(_mm_set_epi64x(half(8), half(0)), reverse));
+    }
+    for at in 4..16 {
+        let sum = _mm_add_epi32(
+            _mm_sha256msg1_epu32(schedule[at - 4], schedule[at - 3]),
+            _mm_alignr_epi8(schedule[at - 1], schedule[at - 2], 4),
+        );
+        schedule.push(_mm_sha256msg2_epu32(sum, schedule[at - 1]));
+    }
+
+    let abef = vector([0x9b05688c, 0x510e527f, 0xbb67ae85, 0x6a09e667]);
+    let cdgh = vector([0x5be0cd19, 0x1f83d9ab, 0xa54ff53a, 0x3c6ef372]);
+    let (mut now, mut before) = (abef, cdgh);
+    for at in 0..16 {
+        let constants = vector(K[4 * at..4 * at + 4].try_into().unwrap());
+        let sums = _mm_add_epi32(schedule[at], constants);
+        before = _mm_sha256rnds2_epu32(before, now, sums);
+        now = _mm_sha256rnds2_epu32(now, before, _mm_shuffle_epi32(sums, 0b00_00_11_10));
+    }
+    let [f, e, b, a] = words(_mm_add_epi32(now, abef));
+    let [h, g, d, c] = words(_mm_add_epi32(before, cdgh));
+    [a, b, c, d, e, f, g, h]
+}
+
+fn main() {
+    assert!(!has!("sha") && !has!("sse2",) && !std::is_x86_feature_detected!("avx512f"));
+
+    let ahead = 7u64;
+    // SAFETY: a hint, which reads nothing.
+    unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(&ahead).cast()) };
+
+    let (low, high) = (vector([0, 1, 2, 3]), vector([4, 5, 6, 7]));
+    assert_eq!(words(_mm_shuffle_epi32(high, 0b01_10_00_11)), [7, 4, 6, 5]);
+    assert_eq!(words(_mm_alignr_epi8(high, low, 0)), [0, 1, 2, 3]);
+    assert_eq!(words(_mm_alignr_epi8(high, low, 8)), [2, 3, 4, 5]);
+    assert_eq!(words(_mm_alignr_epi8(high, low, 16)), [4, 5, 6, 7]);
+    assert_eq!(words(_mm_alignr_epi8(high, low, 28)), [7, 0, 0, 0]);
+    assert_eq!(words(_mm_alignr_epi8(high, low, 32)), [0; 4]);
+    // The highest bit of a control byte gives a zero.
+    let controls = vector([0x8000_0004, 0x0f0f_0f0f, 0x8080_8080, 0x1413_1211]);
+    let bytes = vector([0x0302_0100, 0x0706_0504, 0x0b0a_0908, 0x0f0e_0d0c]);
+    assert_eq!(words(_mm_shuffle_epi8(bytes, controls)), [0x0000_0004, 0x0f0f_0f0f, 0, 0x0403_0201]);
+
+    for message in ["", "abc"] {
+        for word in digest(message.as_bytes()) {
+            print!("{word:08x}");
+        }
+        println!();
+    }
+}

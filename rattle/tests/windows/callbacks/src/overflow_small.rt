@@ -1,0 +1,33 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Deep recursion in a function that Windows called, on a thread whose stack was asked for at 1 MiB (committed at once; the
+// rest of the thread's 8 MiB is only reserved): Rattle's own check against the limit that `_enter` took from the thread's stack ends the program with 0x80000003 (the `int3` of the overflow
+// path), not with an access violation (0xC0000005) and not with the stack overflow of Windows (0xC00000FD).
+unsafe extern "win64" {
+    fn CreateThread(
+        attributes: *mut u8,
+        stack_size: usize,
+        start: extern "win64" fn(*mut u8) -> u32,
+        parameter: *mut u8,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> usize;
+    fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
+}
+
+fn deep(n: u64) -> u64 {
+    if n == 0 { 0 } else { deep(n - 1) + std::hint::black_box(1) }
+}
+
+extern "win64" fn worker(_argument: *mut u8) -> u32 {
+    println!("depth {}", deep(std::hint::black_box(2_000)));
+    println!("depth {}", deep(std::hint::black_box(1_000_000_000)));
+    0
+}
+
+fn main() {
+    let handle = unsafe { CreateThread(core::ptr::null_mut(), 1 << 20, worker, core::ptr::null_mut(), 0, core::ptr::null_mut()) };
+    unsafe { WaitForSingleObject(handle, 0xFFFF_FFFF) };
+    println!("not reached");
+}

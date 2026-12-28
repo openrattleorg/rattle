@@ -1,0 +1,308 @@
+--- signal.rt
++++ signal.windows.rt
+@@ -1,21 +1,58 @@
+ // Copyright 2026 Anthropic PBC
++// Modified by the Open Rattle contributors, 2026.
+ // SPDX-License-Identifier: Apache-2.0
+
+-//! Receiving signals. No handler runs: a signal stays pending until the program reads it.
+-//!
+-//! A program subscribes before it starts any thread, since each thread has to block the signals and a new one
+-//! copies its parent. Until then a signal has its usual effect, and most kill the process. So it may in a
+-//! process that has foreign threads, which this library can't see.
+-
+-use core::marker::Model;
+-use core::mem::ManuallyDrop;
++//! Receiving signals, on Windows (the twin of `signal.rt`, chosen for the Windows target). A program reads a signal when
++//! it is ready, and no code of the program runs when it comes.
++//!
++//! Windows has no signals. What it has is console control events, which `SetConsoleCtrlHandler` delivers to a function
++//! of the program on a thread that Windows makes (a callback: `compiler/backend/windows/src/enter.rs` readies such
++//! a thread). Three of the seven signals have such an event:
++//!
++//! | Signal | Event | When it comes |
++//! |---|---|---|
++//! | `Interrupt` | `CTRL_C_EVENT` (0) | Ctrl+C in the console |
++//! | `Quit` | `CTRL_BREAK_EVENT` (1) | Ctrl+Break, or `GenerateConsoleCtrlEvent(1, ..)` |
++//! | `Hangup` | `CTRL_CLOSE_EVENT` (2) | the console window is closed |
++//!
++//! `new` refuses the others with `ErrorKind::Unsupported`. `User1`, `User2` and `WindowChange` have no event at all.
++//! `Terminate` could be `CTRL_LOGOFF_EVENT` and `CTRL_SHUTDOWN_EVENT`, but Microsoft's page says that only services get
++//! them (an interactive program is gone by then), and nothing here can send either one to try it. A program that asks
++//! for a signal that never comes would wait for ever, so `Terminate` is refused too.
++//!
++//! How it works. One handler is added the first time `new` subscribes to anything, and it stays. When an event comes,
++//! the handler answers `TRUE` (dealt with, so the next handler, which ends the process, does not run) only for an
++//! event that some `Signals` asked for. It sets the event's bit in `PENDING`, adds one to `ARRIVALS` and wakes the
++//! waiters. The handler allocates nothing. `wait` takes the lowest pending bit of its own set, or sleeps on `ARRIVALS` until
++//! the count is not the one it saw before it looked (so an arrival between the look and the sleep is not lost).
++//! A second event of one kind that comes while the first is pending is merged into it, as on Linux.
++//!
++//! `CTRL_CLOSE_EVENT` is special: Windows ends the process as soon as its handler returns, and in any case after about
++//! five seconds. The handler of a subscribed close event therefore does not return: it wakes the waiters and sleeps, so
++//! that the program has the time to notice it, clean up and exit by itself. A program that subscribed to `Hangup` and
++//! does not exit has its process ended by Windows.
++//!
++//! What differs from `signal.rt`:
++//!
++//! - A subscription is process wide and may be made at any time, also after a thread has started: a handler has no
++//!   per-thread mask to copy. `thread::has_spawned` is not asked.
++//! - Nothing is blocked. An event that no `Signals` has asked for has its usual effect, even after the last `Signals` is
++//!   dropped: the subscription stays for good, as on Linux, where the signals stay blocked.
++//! - Two `Signals` that ask for the same event share it: one `wait` takes it, as two descriptors of one process can on
++//!   Linux.
++//! - There is no descriptor, so `Signals` is neither `AsFd` nor `AsRawFd`. `Signal::number` and `from_number` give
++//!   Linux's numbers still, so that a program may print them and compare them as it does there.
++//! - The clauses about the log of system calls are gone: this is no call of Linux, and nothing proves anything for
++//!   Windows. The clauses of `number` and `from_number` hold as they are.
++
++use core::sync::atomic::{AtomicU32, Ordering};
+ use crate::fmt::Debug;
+ use crate::io::{self, Error, ErrorKind, message};
+-use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+-use crate::os::linux;
+-use crate::thread;
+-
+-const SIG_BLOCK: u32 = 0;
+-const NEW_DESCRIPTOR: u32 = 0xffff_ffff;
+-const SFD_CLOEXEC: u32 = 0x8_0000;
++use crate::os::windows::error::errno_of;
++use crate::os::windows::kernel32::{GetLastError, SetConsoleCtrlHandler};
++use crate::sync::futex;
++
++const CTRL_C_EVENT: u32 = 0;
++const CTRL_BREAK_EVENT: u32 = 1;
++const CTRL_CLOSE_EVENT: u32 = 2;
+
+@@ -71,12 +108,7 @@
+
+-/// A subscription to some signals. Its descriptor is ready to read while one of them is pending.
+-/// One that is sent to a single thread can be read only there, and an epoll that threads share may miss it.
+-///
+-/// A contract sees the descriptor's number. A function with clauses about IO has to close it, or keep it in a
+-/// `ManuallyDrop`.
+-pub struct Signals(OwnedFd);
+-
+-impl Model for Signals {
+-    ghost Value = { ℕ };
+-    ghost Signals = { λ file. file.descriptor };
++/// A subscription to some signals. Of the three that Windows can give, see the table above.
++#[derive(Drop)]
++pub struct Signals {
++    /// The events that this subscription takes, one bit for each control type (bit `n` is event `n`).
++    events: u32,
+ }
+@@ -84,6 +116,6 @@
+ impl Signals {
+-    /// The signals stay blocked for good, even after the result is dropped. One that was ignored, as under
+-    /// `nohup`, now arrives too.
++    /// The events stay subscribed for good, even after the result is dropped.
+     ///
+-    /// It fails once the program has tried to start a thread.
++    /// It fails with `ErrorKind::Unsupported` for a signal that has no console event (see the table), and with Windows'
++    /// error if the handler cannot be added.
+     #[partial]
+@@ -91,20 +123,26 @@
+     #[unconfined]
+-    pub fn new(signals: &[Signal]) -> io::Result<Signals>
+-        always io { specs.io.Own (specs.signals.IsSubscribing signals.now io.old) io.log }
+-        ensures io { specs.signals.Subscribes signals.now io.old io.new result }
+-    {
+-        if thread::has_spawned() {
+-            return Err(Error::with_message(message!(Unsupported, "a thread was started before subscribing")));
+-        }
+-
+-        let set = set_of(signals);
+-        let descriptor = io::described(io::decode(linux::signalfd4(NEW_DESCRIPTOR, &set, 8, SFD_CLOEXEC)))? as u32;
+-        if let Err(error) = io::described(io::decode(linux::rt_sigprocmask_block(SIG_BLOCK, &set, 0, 8))) {
+-            unsafe { linux::close(descriptor) };
+-            return Err(error);
+-        }
+-        Ok(Signals(OwnedFd { descriptor }))
+-    }
+-
+-    /// Waits for one of the signals, and takes it. One that is sent again while it is pending may come only once.
++    pub fn new(signals: &[Signal]) -> io::Result<Signals> {
++        let mut events: u32 = 0;
++        for signal in signals {
++            match event_of(*signal) {
++                Some(event) => events |= 1 << event,
++                None => {
++                    return Err(match *signal {
++                        Signal::Terminate => Error::with_message(message!(
++                            Unsupported,
++                            "Windows sends a console program no terminate event, only services get one at logoff and shutdown"
++                        )),
++                        _ => Error::with_message(message!(Unsupported, "Windows has no console event for this signal")),
++                    });
++                }
++            }
++        }
++        if events != 0 {
++            install()?;
++            WANTED.fetch_or(events, Ordering::SeqCst);
++        }
++        Ok(Signals { events })
++    }
++
++    /// Waits for one of the signals, and takes it. One that comes again while it is pending may come only once.
+     #[partial]
+@@ -112,13 +150,19 @@
+     #[unconfined]
+-    pub fn wait(&self) -> io::Result<Signal>
+-        always io { specs.io.Own (specs.signals.IsWaiting self.now io.old) io.log }
+-        ensures io { (it : specs.signals.IsWaiting self.now io.old io.new) × specs.signals.Gives it.last.call result }
+-    {
+-        // A `signalfd_siginfo`, which starts with the number.
+-        let mut details: [u8; 128] = [0; 128];
++    pub fn wait(&self) -> io::Result<Signal> {
+         loop {
+-            match io::read(self.0.descriptor, &mut details) {
+-                Ok(0) => return Err(Error::from(ErrorKind::InvalidData)),
+-                Ok(_) => return Signal::from_number(details[0] as u32).ok_or(Error::from(ErrorKind::InvalidData)),
+-                Err(errno) => Error::from_errno(errno).unless_interrupted()?,
++            // Looked at before the pending set: a handler that runs after this load changes `ARRIVALS`, so the sleep below
++            // does not start.
++            let seen = ARRIVALS.load(Ordering::SeqCst);
++            let mine = PENDING.load(Ordering::SeqCst) & self.events;
++            if mine != 0 {
++                let mut event = 0;
++                while mine & (1 << event) == 0 {
++                    event += 1;
++                }
++                // Another `Signals` of the same event may take it first: then look again.
++                if PENDING.fetch_and(!(1 << event), Ordering::SeqCst) & (1 << event) != 0 {
++                    return signal_of(event).ok_or(Error::from(ErrorKind::InvalidData));
++                }
++            } else {
++                futex::wait(&ARRIVALS, seen);
+             }
+@@ -127,3 +171,3 @@
+
+-    /// Unlike a drop, this reports a failure. The descriptor is closed either way.
++    /// Unlike a drop, this reports a failure, and there is none to report here: it answers 0.
+     #[partial]
+@@ -131,43 +175,82 @@
+     #[unconfined]
+-    pub fn close(self) -> io::Result<usize>
+-        always io { specs.io.Own (specs.linux.Appends (specs.signals.closing self) io.old) io.log }
+-        ensures io { specs.signals.Answers (specs.signals.closing self) io.old io.new result }
+-    {
+-        let kept = ManuallyDrop::new(self);
+-        io::described(io::decode(unsafe { linux::close(kept.0.descriptor) }))
+-    }
+-}
+-
+-impl Drop for Signals {
+-    #[partial]
+-    #[never_panics]
+-    #[unconfined]
+-    fn drop(&mut self);
+-}
+-
+-impl AsFd for Signals {
+-    fn as_fd(&self) -> BorrowedFd<'_> {
+-        self.0.as_fd()
+-    }
+-}
+-
+-impl AsRawFd for Signals {
+-    fn as_raw_fd(&self) -> RawFd {
+-        self.0.as_raw_fd()
+-    }
+-}
+-
+-/// Linux's form of a set, in which signal `n` is bit `n - 1`.
++    pub fn close(self) -> io::Result<usize> {
++        Ok(0)
++    }
++}
++
++/// The events that some `Signals` asked for.
++static WANTED: AtomicU32 = AtomicU32::new(0);
++/// The events that came and that nobody has taken.
++static PENDING: AtomicU32 = AtomicU32::new(0);
++/// How many events have come. A waiter sleeps while this is the number that it saw.
++static ARRIVALS: AtomicU32 = AtomicU32::new(0);
++/// A word that nothing changes or wakes: the handler of a close event sleeps on it.
++static NEVER: AtomicU32 = AtomicU32::new(0);
++
++const NOT_YET: u32 = 0;
++const ADDING: u32 = 1;
++const ADDED: u32 = 2;
++/// Whether the handler is in Windows' list: `NOT_YET`, `ADDING` (one thread is making the call) or `ADDED`.
++static HANDLER: AtomicU32 = AtomicU32::new(NOT_YET);
++
++fn event_of(signal: Signal) -> Option<u32> {
++    match signal {
++        Signal::Interrupt => Some(CTRL_C_EVENT),
++        Signal::Quit => Some(CTRL_BREAK_EVENT),
++        Signal::Hangup => Some(CTRL_CLOSE_EVENT),
++        _ => None,
++    }
++}
++
++fn signal_of(event: u32) -> Option<Signal> {
++    match event {
++        CTRL_C_EVENT => Some(Signal::Interrupt),
++        CTRL_BREAK_EVENT => Some(Signal::Quit),
++        CTRL_CLOSE_EVENT => Some(Signal::Hangup),
++        _ => None,
++    }
++}
++
++/// Windows calls this on a thread that it makes, with the control type. Only the first `if` and the stores run for an
++/// event that nobody asked for. No allocation, no lock.
++extern "win64" fn on_event(event: u32) -> i32 {
++    if event >= 32 || WANTED.load(Ordering::SeqCst) & (1 << event) == 0 {
++        return 0;
++    }
++    PENDING.fetch_or(1 << event, Ordering::SeqCst);
++    ARRIVALS.fetch_add(1, Ordering::SeqCst);
++    futex::wake_all(&ARRIVALS);
++    if event == CTRL_CLOSE_EVENT {
++        // Windows ends the process when this returns. Give the program the five seconds that it has.
++        loop {
++            futex::wait(&NEVER, 0);
++        }
++    }
++    1
++}
++
++/// Adds the handler, once. A thread that finds it being added sleeps until the other is done. A failure is not kept: the
++/// next `new` tries again.
+ #[partial]
+-#[never_panics]
+-fn set_of(signals: &[Signal]) -> [u8; 8]
+-    ensures value { result ≡ specs.signals.as_bytes (specs.signals.bits signals.now) }
+-    ensures allowed { specs.linux.may_start "rt_sigprocmask_block" [ result ] ≡ true }
+-{
+-    let mut set: u32 = 0;
+-    for signal in signals {
+-        set |= 1 << (signal.number() - 1);
+-    }
+-    [(set % 256) as u8, (set / 0x100 % 256) as u8, (set / 0x1_0000 % 256) as u8, (set / 0x100_0000) as u8, 0, 0, 0, 0]
+-}
+-
++#[unconfined]
++fn install() -> io::Result<()> {
++    loop {
++        match HANDLER.compare_exchange(NOT_YET, ADDING, Ordering::SeqCst, Ordering::SeqCst) {
++            Ok(_) => {
++                let handler: extern "win64" fn(u32) -> i32 = on_event;
++                if unsafe { SetConsoleCtrlHandler(handler, 1) } == 0 {
++                    let errno = errno_of(GetLastError());
++                    HANDLER.store(NOT_YET, Ordering::SeqCst);
++                    futex::wake_all(&HANDLER);
++                    return Err(Error::from_raw_os_error(errno as i32));
++                }
++                HANDLER.store(ADDED, Ordering::SeqCst);
++                futex::wake_all(&HANDLER);
++                return Ok(());
++            }
++            Err(ADDED) => return Ok(()),
++            Err(found) => futex::wait(&HANDLER, found),
++        }
++    }
++}
++

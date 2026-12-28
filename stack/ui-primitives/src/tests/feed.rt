@@ -1,0 +1,301 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{at, attr, node, text, with_role};
+use crate::feed::{Feed, Focus, Post, Reply, State, Words};
+use crate::Key;
+use ui::a11y::{focus_order, Role};
+use ui::element::Element;
+
+const WORDS: Words<'static> = Words {
+    label: "Nouvelles",
+    loading: "Chargement",
+    failed: "Échec du chargement",
+    ended: "Fin des nouvelles",
+    empty: "Aucune nouvelle",
+    retry: "Réessayer",
+};
+
+fn view(feed: &Feed) -> Element {
+    feed.view(&WORDS, |post: usize| {
+        let label = ["Marché", "École", "Parc", "Stade"][post % 4];
+        let body = if post == 0 {
+            node("div", &[], vec![
+                node("a", &[("href", "/more")], vec![text("Lire")]),
+                node("button", &[], vec![text("Partager")]),
+            ])
+        } else {
+            text("Article")
+        };
+        Post { label, body }
+    }).unwrap()
+}
+
+fn role(name: &str) -> Role {
+    Role::Other(name.to_string())
+}
+
+fn status(view: &Element, message: &str) {
+    let statuses = with_role(view, Role::Status);
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].path, [1], "the live region is outside the feed");
+    assert_eq!(at(view, &statuses[0].path).children(), [text(message)]);
+}
+
+#[test]
+fn the_named_feed_groups_articles_and_keeps_their_controls_in_tab_order() {
+    let mut feed = Feed::new(4);
+    let first = view(&feed);
+    let regions = with_role(&first, role("feed"));
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].name, WORDS.label);
+    assert_eq!(regions[0].children.len(), 4);
+    let articles = with_role(&first, role("article"));
+    assert_eq!(articles.iter().map(|post| post.name.as_str()).collect::<Vec<&str>>(),
+        ["Marché", "École", "Parc", "Stade"]);
+    assert!(articles.iter().enumerate().all(|(index, article)| {
+        article.path == [0, index] && at(&first, &article.path).tag() == "article"
+    }));
+    let link = with_role(&first, Role::Link)[0].clone();
+    let button = with_role(&first, Role::Button)[0].clone();
+    assert_eq!((link.name.as_str(), button.name.as_str()), ("Lire", "Partager"));
+    assert_eq!(focus_order(&first), [vec![0, 0], link.path.clone(), button.path.clone()]);
+    assert!(!feed.focus_post(1));
+    assert_eq!(focus_order(&view(&feed)), [link.path, button.path, vec![0, 1]]);
+}
+
+#[test]
+fn appending_keeps_keys_and_positions_and_end_supplies_the_total() {
+    let mut feed = Feed::new(2);
+    let before = view(&feed);
+    assert!(feed.loading());
+    assert!(feed.added(2));
+    let more = view(&feed);
+    feed.ended();
+    let end = view(&feed);
+    for at_post in 0..4 {
+        let path = vec![0, at_post];
+        let key = at_post.to_string();
+        let position = (at_post + 1).to_string();
+        if at_post < 2 {
+            assert_eq!(at(&before, &path).key_of(), Some(key.as_str()));
+        }
+        assert_eq!(at(&more, &path).key_of(), Some(key.as_str()));
+        assert_eq!(at(&end, &path).key_of(), Some(key.as_str()));
+        assert_eq!(attr(&end, &path, "aria-posinset").as_deref(), Some(position.as_str()));
+        assert_eq!(attr(&more, &path, "aria-setsize").as_deref(), Some("-1"));
+        assert_eq!(attr(&end, &path, "aria-setsize").as_deref(), Some("4"));
+    }
+    status(&end, WORDS.ended);
+}
+
+#[test]
+fn paging_uses_the_reported_article_and_stops_at_both_ends() {
+    let mut feed = Feed::new(8);
+    assert_eq!(feed.key(Some(2), Key::PageDown, false).focus, Some(Focus::Post(3)));
+    assert_eq!(feed.key(Some(2), Key::PageUp, false).focus, Some(Focus::Post(1)));
+    assert_eq!(feed.focused(), Some(1));
+    assert_eq!(feed.key(Some(0), Key::PageUp, false), Reply { handled: true, ..Reply::default() });
+    feed.ended();
+    assert_eq!(feed.key(Some(7), Key::PageDown, false), Reply { handled: true, ..Reply::default() });
+    assert_eq!(feed.focused(), Some(7));
+}
+
+#[test]
+fn last_page_down_requests_once_and_appending_leaves_focus_there() {
+    let mut feed = Feed::new(5);
+    assert_eq!(feed.key(Some(4), Key::PageDown, false), Reply { handled: true, focus: None, request_more: true });
+    assert_eq!(feed.key(Some(4), Key::PageDown, false), Reply { handled: true, ..Reply::default() });
+    assert_eq!(feed.focused(), Some(4));
+    assert!(feed.added(3));
+    assert_eq!(feed.focused(), Some(4));
+    assert_eq!(focus_order(&view(&feed)).last(), Some(&vec![0, 4]));
+    assert_eq!(feed.key(Some(4), Key::PageDown, false), Reply { handled: true, focus: Some(Focus::Post(5)), request_more: false });
+}
+
+#[test]
+fn near_visible_or_focused_posts_start_only_one_load() {
+    let mut feed = Feed::new(5);
+    assert!(!feed.visible_through(None));
+    assert!(!feed.visible_through(Some(2)));
+    assert!(!feed.focus_post(2));
+    assert!(feed.visible_through(Some(3)));
+    assert_eq!(feed.focused(), Some(2));
+    assert!(!feed.focus_post(4));
+    assert!(!feed.visible_through(Some(4)));
+    assert!(!feed.loading());
+    assert!(feed.added(2));
+    assert!(feed.focus_post(5));
+    assert!(!feed.visible_through(Some(6)));
+}
+
+#[test]
+fn busy_and_status_follow_the_load_and_retry_uses_the_last_article() {
+    let mut feed = Feed::new(5);
+    let idle = view(&feed);
+    status(&idle, "");
+    assert_eq!(attr(&idle, &vec![0], "aria-busy"), None);
+    assert!(feed.loading());
+    let waiting = view(&feed);
+    status(&waiting, WORDS.loading);
+    assert_eq!(attr(&waiting, &vec![0], "aria-busy").as_deref(), Some("true"));
+    assert!(with_role(&waiting, Role::Button).iter().all(|button| button.name != WORDS.retry));
+    feed.failed();
+    let failed = view(&feed);
+    status(&failed, WORDS.failed);
+    assert_eq!(attr(&failed, &vec![0], "aria-busy"), None);
+    let buttons = with_role(&failed, Role::Button);
+    assert_eq!((buttons[1].name.as_str(), buttons[1].path.as_slice()), (WORDS.retry, &[2][..]));
+    assert_eq!(focus_order(&failed).last(), Some(&buttons[1].path));
+    assert!(!feed.loading());
+    assert!(!feed.visible_through(Some(4)));
+    assert!(!feed.focus_post(3));
+    assert!(!feed.key(Some(4), Key::PageDown, false).request_more);
+    assert!(!feed.focus_post(1));
+    assert_eq!(feed.retry(), Reply { handled: false, focus: Some(Focus::Post(4)), request_more: true });
+    assert_eq!(feed.retry(), Reply::default());
+    let loading = view(&feed);
+    status(&loading, WORDS.loading);
+    assert_eq!(focus_order(&loading).last(), Some(&vec![0, 4]));
+    assert_eq!(with_role(&loading, Role::Button).len(), 1);
+}
+
+#[test]
+fn an_empty_feed_can_retry_and_announces_its_end() {
+    let mut feed = Feed::new(0);
+    assert!(feed.visible_through(None));
+    feed.failed();
+    assert_eq!(focus_order(&view(&feed)), [vec![2]]);
+    assert_eq!(feed.retry().focus, Some(Focus::Feed));
+    assert_eq!(attr(&view(&feed), &vec![0], "tabindex").as_deref(), Some("-1"));
+    assert_eq!(feed.focused(), None);
+    feed.ended();
+    let ended = view(&feed);
+    status(&ended, WORDS.empty);
+    assert!(focus_order(&ended).is_empty());
+    assert!(with_role(&ended, role("article")).is_empty());
+    assert!(!feed.visible_through(None));
+    assert!(!feed.key(None, Key::PageDown, false).request_more);
+    assert_eq!(feed.retry(), Reply::default());
+}
+
+#[test]
+fn control_keys_leave_the_feed_and_other_keys_keep_the_native_action() {
+    let mut feed = Feed::new(4);
+    assert_eq!(feed.key(Some(1), Key::Home, true), Reply { handled: true, focus: Some(Focus::Before), request_more: false });
+    assert_eq!(feed.key(Some(1), Key::End, true), Reply { handled: true, focus: Some(Focus::After), request_more: false });
+    assert_eq!(feed.focused(), Some(0));
+    for (key, control) in [
+        (Key::Up, false), (Key::Down, false), (Key::Tab, false), (Key::End, false),
+        (Key::Home, false), (Key::Enter, false), (Key::PageDown, true),
+    ] {
+        assert_eq!(feed.key(Some(1), key, control), Reply::default());
+    }
+    assert_eq!(feed.key(Some(4), Key::PageDown, false), Reply::default());
+    assert_eq!(feed.key(None, Key::Home, true).focus, Some(Focus::Before));
+}
+
+#[test]
+fn late_results_and_unrepresentable_counts_are_refused() {
+    let mut feed = Feed::new(4);
+    assert!(!feed.added(1));
+    feed.failed();
+    assert_eq!(feed.state(), State::More);
+    feed.ended();
+    assert!(!feed.added(1));
+    feed.failed();
+    assert_eq!(feed.state(), State::Ended);
+    assert!(!feed.loading());
+
+    let mut feed = Feed::new(usize::MAX);
+    assert!(feed.loading());
+    assert!(!feed.added(1));
+    assert_eq!(feed.len(), usize::MAX);
+    assert_eq!(feed.state(), State::Loading);
+}
+
+#[test]
+fn a_batch_without_new_posts_keeps_the_request_reserved() {
+    let mut feed = Feed::new(4);
+    assert!(feed.focus_post(3));
+    assert!(!feed.added(0));
+    assert_eq!(feed.state(), State::Loading);
+    assert_eq!(feed.len(), 4);
+    assert_eq!(feed.focused(), Some(3));
+    assert!(!feed.visible_through(Some(3)));
+    assert!(feed.added(1));
+    assert_eq!(feed.len(), 5);
+    assert_eq!(feed.state(), State::More);
+}
+
+#[test]
+fn empty_paging_loads_and_can_enter_the_first_post_when_it_arrives() {
+    let mut feed = Feed::new(0);
+    assert!(!feed.key(None, Key::PageUp, false).request_more);
+    assert!(feed.key(None, Key::PageDown, false).request_more);
+    assert!(feed.added(3));
+    assert_eq!(feed.key(None, Key::PageDown, false).focus, Some(Focus::Post(0)));
+}
+
+#[test]
+fn random_events_keep_one_request_and_one_article_stop() {
+    let mut seed = 1749u64;
+    for initial in 0..8 {
+        let mut feed = Feed::new(initial);
+        let mut pending = false;
+        for turn in 0..120 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let at = ((seed >> 32) as usize) % (feed.len() + 1);
+            let was_focused = feed.focused();
+            let request = match (seed >> 48) % 10 {
+                0 => feed.visible_through((at < feed.len()).then_some(at)),
+                1 => feed.focus_post(at),
+                2 => feed.key(Some(at), Key::PageDown, false).request_more,
+                3 => feed.key(Some(at), Key::PageUp, false).request_more,
+                4 => feed.retry().request_more,
+                5 => {
+                    let count = turn % 3;
+                    let settled = pending && count != 0;
+                    assert_eq!(feed.added(count), settled);
+                    pending = pending && !settled;
+                    if was_focused.is_some() {
+                        assert_eq!(feed.focused(), was_focused);
+                    }
+                    false
+                }
+                6 => {
+                    feed.failed();
+                    pending = false;
+                    false
+                }
+                7 => feed.loading(),
+                8 if turn > 100 => {
+                    feed.ended();
+                    pending = false;
+                    false
+                }
+                _ => feed.key(Some(at), Key::Down, false).request_more,
+            };
+            if request {
+                assert!(!pending, "another request at turn {turn}");
+                pending = true;
+            }
+            assert_eq!(feed.state() == State::Loading, pending);
+            let view = view(&feed);
+            let articles = with_role(&view, role("article"));
+            assert_eq!(articles.len(), feed.len());
+            let stops = focus_order(&view);
+            let article_stops: Vec<&Vec<usize>> = stops.iter().filter(|path| path.len() == 2 && path[0] == 0).collect();
+            assert_eq!(article_stops.len(), usize::from(!feed.is_empty()));
+            let expected_size = if feed.state() == State::Ended { feed.len().to_string() } else { "-1".to_string() };
+            for (index, article) in articles.iter().enumerate() {
+                assert_eq!(stops.contains(&article.path), feed.focused() == Some(index));
+                assert_eq!(attr(&view, &article.path, "aria-posinset"), Some((index + 1).to_string()));
+                assert_eq!(attr(&view, &article.path, "aria-setsize"), Some(expected_size.clone()));
+            }
+            assert_eq!(attr(&view, &vec![0], "aria-busy").as_deref(), pending.then_some("true"));
+        }
+    }
+}

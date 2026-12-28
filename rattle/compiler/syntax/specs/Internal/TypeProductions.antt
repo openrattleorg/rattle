@@ -10,8 +10,8 @@ from Rattle.syntax.specs.Internal.Steps use
     nested, node, nothing, optional, optional_token, repeat, skip, skip_byte, token, until, ◌>>◌,
     ◌⇒◌, ◌∣◌
 from Rattle.syntax.specs.Internal.Tests use
-    at_angle_end, at_block, at_bound, at_input_name, at_literal, at_name, at_path, at_pin,
-    at_plain_path, at_turbofish, at_type_arguments
+    at_angle_end, at_block, at_bound, at_bound_without_plus, at_input_name, at_literal, at_name,
+    at_path, at_pin, at_plain_path, at_plus_bound, at_turbofish, at_type_arguments
 from Rattle.syntax.specs.Lookahead use at, at_byte, at_list_end, holds, non, second_is, ◌and◌, ◌or◌
 from Rattle.syntax.specs.TheConstants use operator-ASSIGNMENT as ASSIGNMENT
 from Rattle.syntax.types use
@@ -88,11 +88,23 @@ bound =
     ∣ after OpenParen (trait_bound >> expect CloseParen)
     ∣ trait_bound
 
+-- After the last bound: a `+` with no bound after it, or nothing. A bound with no `+` before it is
+-- a mistake, unless it is a clause.
 unfoldable pub plus : Rule
-plus = after Plus nothing ∣ at_bound ⇒ fail ∣ nothing
+plus = after Plus nothing ∣ at_bound_without_plus ⇒ fail ∣ nothing
+
+-- The bounds after the first, each after a `+`.
+abbrev pub further_bounds_up_to : (limit : ℕ) → Rule
+further_bounds_up_to limit = repeat limit (non at_plus_bound) (skip >> bound)
+
+abbrev pub further_bounds : Rule
+further_bounds = further_bounds_up_to MAX_FILE_BYTES
+
+abbrev pub more_bounds_up_to : (limit : ℕ) → Rule
+more_bounds_up_to limit = further_bounds_up_to limit >> plus
 
 abbrev pub bounds_up_to : (limit : ℕ) → Rule
-bounds_up_to limit = repeat limit (non at_bound) (bound >> plus)
+bounds_up_to limit = at_bound ⇒ bound >> more_bounds_up_to limit ∣ nothing
 
 abbrev pub bounds : Rule
 bounds = bounds_up_to MAX_FILE_BYTES
@@ -161,7 +173,7 @@ unfoldable pub access : Rule
 access = at_pin ⇒ keep >> (after Const absent ∣ optional_token Mut) ∣ absent >> optional_token Mut
 
 unfoldable pub borrow_access : Rule
-borrow_access = at_pin and non (second_is Const) and non (second_is Mut) ⇒ fail ∣ access
+borrow_access = at_pin and (second_is Const or second_is Mut) ⇒ access ∣ absent >> optional_token Mut
 
 unfoldable pub reference_type : Rule
 reference_type =

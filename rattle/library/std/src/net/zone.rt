@@ -1,0 +1,39 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! An address in text that may have a zone: a link-local IPv6 address names its interface after a `%`, as in
+//! `fe80::1%eth0` (RFC 4007, section 11). The zone is an interface's name, which `names` looks up, or its index.
+
+mod names;
+
+use crate::net::{Ipv6Addr, SocketAddr, SocketAddrV6, parse};
+
+/// An address with no zone has scope 0. It is `None` if the text is no address, or if no interface has the name.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub(super) fn address(text: &str, port: u16) -> Option<SocketAddr> {
+    match split(text) {
+        Some((ip, zone)) => Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, index(zone)?))),
+        None => Some(SocketAddr::new(parse::ip(text)?, port)),
+    }
+}
+
+/// The address and its zone, if it has one.
+#[partial]
+#[never_panics]
+pub(super) fn split(text: &str) -> Option<(Ipv6Addr, &str)> {
+    let (address, zone) = text.split_once('%')?;
+    Some((parse::ipv6(address)?, zone))
+}
+
+/// A name comes first, since an interface may be called `2`.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn index(zone: &str) -> Option<u32> {
+    if let Some(index) = names::index_of(zone) {
+        return Some(index);
+    }
+    if zone.as_bytes().iter().all(|byte| byte.is_ascii_digit()) { zone.parse::<u32>().ok() } else { None }
+}

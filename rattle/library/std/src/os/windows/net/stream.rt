@@ -11,9 +11,9 @@
 //! file).
 
 use crate::os::windows::consts::{
-    SO_RCVTIMEO, SO_SNDTIMEO, SO_TYPE, SOCK_STREAM, SOL_SOCKET, WSAEMSGSIZE, WSAESHUTDOWN, WSAETIMEDOUT,
+    SO_RCVTIMEO, SO_SNDTIMEO, SO_TYPE, SOCK_STREAM, SOL_SOCKET, WSAEMSGSIZE, WSAENOTCONN, WSAESHUTDOWN, WSAETIMEDOUT,
 };
-use crate::os::windows::error::EFAULT;
+use crate::os::windows::error::{EDESTADDRREQ, EFAULT};
 use crate::os::windows::ws2_32 as sys;
 use crate::os::windows::ws2_32::WSAGetLastError;
 
@@ -33,7 +33,9 @@ pub(super) fn is_stream(socket: usize) -> bool {
 }
 
 /// `send` or `sendto` (with an address): the bytes taken, or minus an errno. A zero length is sent as it is: Winsock
-/// answers 0 for a stream, and for a datagram socket it sends an empty datagram.
+/// answers 0 for a stream, and for a datagram socket it sends an empty datagram. A `send` on a datagram socket that has
+/// no peer is `WSAENOTCONN` for Winsock and `EDESTADDRREQ` ("Destination address required") for Linux, which the
+/// callers of `std::net::UdpSocket::send` see; a stream that is not connected keeps `ENOTCONN`.
 #[partial]
 #[unconfined]
 unsafe fn send_bytes(socket: usize, bytes: *const u8, size: usize, flags: i32, to: *const u8, to_length: i32) -> isize {
@@ -50,6 +52,9 @@ unsafe fn send_bytes(socket: usize, bytes: *const u8, size: usize, flags: i32, t
     // connection).
     if WSAGetLastError() == WSAETIMEDOUT {
         return timed_out(socket, SO_SNDTIMEO);
+    }
+    if to.is_null() && WSAGetLastError() == WSAENOTCONN && !is_stream(socket) {
+        return -(EDESTADDRREQ as isize);
     }
     fail()
 }

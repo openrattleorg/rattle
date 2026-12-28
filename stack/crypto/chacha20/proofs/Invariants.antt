@@ -1,0 +1,59 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.chacha20.crate.given use apply-given, block-given, twenty_rounds-given
+from Rattle.chacha20.specs use add_words, encrypt_blocks, rounds, serialize, state, xor
+from RattleIntegers.Integer use pos, ℤ
+from native.List use drop, get_or, length, replicate, take
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+-- After n double rounds, the counter is n and the state is that of 2.3.1 after n runs of inner_block.
+abbrev pub twenty_rounds {𝓁} : twenty_rounds-given {𝓁, _}
+twenty_rounds = record {
+  loop-s = λ now. (n : ℕ) × (now.for-counter ≡ pos n) × (now.s.old ≡ rounds now.args.s.old n);
+}
+
+abbrev pub block {𝓁} : block-given {𝓁, _}
+block = record {
+  -- The words of the state of 2.3 so far: the constants and the first i words of the key.
+  loop-i = λ now.
+      (j : ℕ) → j < 4 + now.i
+      → get_or now.start j 0 ≡ get_or (state now.args.key.now now.args.counter now.args.nonce.now) j 0;
+  -- Then the counter and the first i words of the nonce.
+  loop-i-2 = λ now.
+      (j : ℕ) → j < 13 + now.i
+      → get_or now.start j 0 ≡ get_or (state now.args.key.now now.args.counter now.args.nonce.now) j 0;
+  -- The bytes of the first i words of the state after the rounds plus the state before them.
+  loop-i-3 = λ now.
+      now.out ≡ serialize (take now.i (add_words now.s now.start)) ++ replicate (64 - 4 * now.i) 0;
+}
+
+abbrev pub apply {𝓁} : apply-given {𝓁, _}
+apply = record {
+  -- After c blocks: the rest of `data` is what follows the first c blocks, and the slice lent to the chunks ends as
+  -- the first c blocks of chacha20_encrypt, then what the rest ends as.
+  loop-i = λ now.
+      let c = now.i-iterator.count in
+      let R = now.i-iterator.source.rest in
+      let D = now.args.data.old in
+      (now.i-iterator.source.size ≡ 64)
+      × (length R.old ≡ length D - 64 * c)
+      × (64 * c < length D + 64)
+      × (R.old ≡ drop (64 * c) D)
+      × (now.i-iterator-initial.source.rest.new
+        ≡ encrypt_blocks now.args.key.now now.args.counter now.args.nonce.now D c ++ R.new);
+  -- The bytes of the chunk so far, xored with those of the key stream.
+  loop-byte = λ now.
+      let it = now.byte-iterator in
+      let start = now.byte-iterator-initial in
+      (done_c : List ℕ) × (done_k : List ℕ)
+      × (start.left.rest.old ≡ done_c ++ it.left.rest.old)
+      × (start.right ≡ done_k ++ it.right)
+      × (length done_c ≡ length done_k)
+      × (start.left.rest.new ≡ xor done_c done_k ++ it.left.rest.new);
+}

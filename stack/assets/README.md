@@ -1,12 +1,14 @@
 # assets
 
-A site's static files with the hash of their content in their names, so a browser may keep each one for good, and a new build never shows a stale one. Tracking: [#323](https://github.com/openrattleorg/rattle/issues/323). This is its build-time half: the compile-time check that a referenced file exists waits for build scripts ([#232](https://github.com/openrattleorg/rattle/issues/232)), minifying JavaScript and images come in later steps.
+A site's static files with the hash of their content in their names, so a browser may keep each one for good, and a new build never shows a stale one. Issue: [#323](https://github.com/openrattleorg/rattle/issues/323). This is its build-time half: the compile-time check that a referenced file exists waits for build scripts ([#232](https://github.com/openrattleorg/rattle/issues/232)), and AVIF comes in a later step.
 
 ```sh
 stack/test.sh assets                        # builds $STACK_OUT/assets too
 $STACK_OUT/assets public site/assets        # public/css/app.css -> site/assets/css/app.3f2a9c1e5b7d0a42.css
-$STACK_OUT/assets --minify-css public site/assets   # the same, with each style sheet minified
+$STACK_OUT/assets --minify-css --minify-js public site/assets   # the same, with sheets and scripts minified
+$STACK_OUT/assets --image-widths 480,960,1920 public site/assets   # each PNG and JPEG at those widths too
 $STACK_OUT/assets --import-map /assets site/assets/assets.json
+$STACK_OUT/assets --srcset /assets img/photo.jpg site/assets/assets.json
 ```
 
 Serve the folder, which never changes under a name, and link to the hashed names from the pages:
@@ -54,6 +56,46 @@ A sheet with a string cut by a newline or a broken `url(` is left as it is: its 
 
 `test.py` checks the promise in Chrome: a sheet of awkward cases and the site's own `site/style.css` (8802 to 6954 bytes) read into the same rules, compared by `cssText`, minified or not.
 
+## Minifying scripts
+
+With `--minify-js` (`Options { minify_js: true }`, which `app bundle` uses too), each `.js`, `.mjs` and `.cjs` file is minified before it is hashed. `js::minify` reads it into the tokens of ECMA-262 section 12 and writes the same tokens back:
+
+| Taken out | Kept |
+|---|---|
+| Comments | `/*! ... */`, which by custom holds a license, and a `#!` line |
+| Whitespace that keeps no two tokens apart | A space between two words, or where the tokens would run together (`a+ +b`, `1 .toString()`, `a/ /re/`) |
+| A line end where no semicolon could be inserted: after `{ ; , ( [` or before `} ) ] ; ,` | Every other line end, so automatic semicolon insertion reads the script as before (`return` then a line end returns nothing) |
+
+Whether a `/` divides or starts a regular expression is read from the token before it: a value before it divides, an operator or `return`, `typeof` and the like start one, and the `)` of `if (...)`, `while`, `for` and `with` starts one. Where that does not settle it, the script is **left as it is**: a `/` after `}`, `++`, `--` or a word that is a keyword only in some places (`of`, `yield`, `await`, `let`, ...). So is a script with an HTML-like comment (`<!--`, `-->`), brackets that do not match, or a string, template, comment or regular expression that never ends. And the output is read again: if it does not give the same tokens, the script is left as it is too.
+
+Names are not shortened and nothing is rewritten: that needs scopes, and is a job for a later step.
+
+`test.py` checks the promise with acorn, the parser inside Node: every script of this repository (27) and a script of awkward cases minify to the same syntax trees, and the awkward one prints the same when it runs. The site's modules run minified in Chrome. Once, by hand, the 1,075 scripts that ship with Node's global packages (npm, TypeScript, Prettier, ESLint and others, 6.0 MB) gave the same syntax trees too, at 3.7 MB, and none was left as it was for want of certainty.
+
+## Pictures at several widths
+
+With `--image-widths 480,960,1920` (`Options { image_widths: vec![480, 960, 1920], .. }`), each PNG and JPEG is also written at every one of those widths that is less than its own, by [`image`](../image/README.md), and each copy is hashed like any file. A 1200 pixel `img/photo.jpg` gives `img/photo.480w.jpg` and `img/photo.960w.jpg`; the name at its own width, `img/photo.1200w.jpg`, names the picture itself in the manifest, so nothing is written twice. `manifest.srcset("/assets", "img/photo.jpg")` (or `assets --srcset`) lists them all, smallest first, for an `<img>`:
+
+```rust
+let img = format!(
+    r#"<img src="{}" srcset="{}" sizes="(min-width: 60em) 50vw, 100vw" alt="...">"#,
+    manifest.url("/assets", "img/photo.jpg").unwrap(),
+    manifest.srcset("/assets", "img/photo.jpg").unwrap(),
+);
+```
+
+| What it does | Why |
+|---|---|
+| Makes a picture smaller in linear light, with colour weighted by alpha | A smaller copy looks like the original: averaging the sRGB numbers darkens fine detail, and a transparent pixel's colour would show at the edges |
+| Keeps a picture's format: a PNG copy is a PNG, a JPEG copy a JPEG at `--jpeg-quality` (82 unless given) | The copy shows where the original did. AVIF and WebP come later |
+| Keeps the ICC profile, and turns a JPEG upright by its EXIF orientation | A Display P3 photo stays P3, and a photo taken on its side is shown upright, as browsers show the original |
+| Never makes a picture larger, and leaves the original as it is | The original is the largest width, byte for byte |
+| Leaves as it is a picture it cannot read as a browser does: an animated PNG, a PNG with a gamma or primaries other than sRGB's and no `sRGB` or `iCCP` chunk, a CMYK or arithmetic-coded JPEG, a file whose content is not what its name says | A copy would look different, or lose frames: such a picture gets no copies and no `srcset` |
+
+A sheet may name a copy, `url(img/photo.480w.jpg)`, and it is rewritten like any reference.
+
+`test.py` builds a photo and a PNG with alpha from this repository at 160, 320 and 640 pixels: an `<img>` with their `srcset` and `sizes="320px"` makes Chrome pick and load the 320 pixel copy (18 KB of the 506 KB photo), which looks like Chrome's own smaller drawing of the original.
+
 ## What is refused
 
 Nothing is written when any of these holds:
@@ -62,17 +104,19 @@ Nothing is written when any of these holds:
 - Sheets that name each other in a circle, a sheet that names itself included (`Circle`): no order of hashing exists.
 - A name that needs escaping in a URL (`BadPath`: anything but letters, digits and `-._~`), and a folder reached through a link (`LinkedFolder`), which could lead in a circle.
 - An output folder that is the source folder, or inside it, or holds it (`Overlap`).
+- With `image_widths`, a PNG or JPEG that is damaged (`Image`), and a file whose name a copy would take (`Clash`: `photo.480w.jpg` beside `photo.jpg` when 480 is asked for).
 
 Names that start with a dot, and everything below them, are left out: `.git` and `.env` are not assets.
 
 ## Not here yet
 
-Minifying JavaScript, resizing images and AVIF, and the compile-time check. Workers (`new Worker("./w.js")`) and `fetch` do not go through an import map: give them `manifest.url(...)`.
+Shortening names in scripts, AVIF and WebP copies, and the compile-time check. Workers (`new Worker("./w.js")`) and `fetch` do not go through an import map: give them `manifest.url(...)`.
 
 ## Run the tests
 
 ```sh
-stack/test.sh assets files app
-python3 stack/assets/test.py     # loads a built site in headless Chrome, and compares minified sheets there
-stack/controls.py assets files app
+stack/test.sh image assets files app
+python3 stack/assets/test.py     # loads a built site in headless Chrome, compares minified sheets there and minified scripts with Node, picks a picture from its srcset
+python3 -B stack/image/test.py   # reads random PNGs and JPEGs as Pillow and ImageMagick do
+stack/controls.py compress image assets files app
 ```

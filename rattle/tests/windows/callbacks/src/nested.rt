@@ -1,0 +1,89 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Windows calls back on the thread that is inside a Windows function (`EnumSystemLocalesEx`), which is a second entry on
+// a thread that is ready already: on the main thread, and on a thread of the runtime (`std::thread::spawn`). The callback
+// sees the thread locals of the code that called Windows, and a second level (a callback that calls the same function
+// again) sees them too. The callback uses the heap. Its arguments arrive as Windows gave them: the locale's name (a pointer;
+// the first one is the empty name of the invariant locale), and the value that the caller passed.
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+
+unsafe extern "win64" {
+    fn EnumSystemLocalesEx(
+        procedure: extern "win64" fn(*mut u16, u32, isize) -> i32,
+        flags: u32,
+        parameter: isize,
+        reserved: *mut u8,
+    ) -> i32;
+}
+
+#[thread_local]
+static LOCAL: AtomicU32;
+
+static DEPTH: AtomicU32 = AtomicU32::new(0);
+static DEEPEST: AtomicU32 = AtomicU32::new(0);
+static BAD: AtomicU32 = AtomicU32::new(0);
+
+/// The second level: it adds 100, and stops the enumeration after its first locale.
+extern "win64" fn inner(name: *mut u16, flags: u32, parameter: isize) -> i32 {
+    let depth = DEPTH.fetch_add(1, Ordering::SeqCst) + 1;
+    DEEPEST.fetch_max(depth, Ordering::SeqCst);
+    if name as usize == 0 {
+        BAD.fetch_add(1, Ordering::SeqCst);
+    }
+    // The second argument is the kind of locale, which Windows chooses; it is only read.
+    if flags == 0xFFFF_FFFF || parameter != 4242 {
+        BAD.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe { LOCAL.fetch_add(100, Ordering::SeqCst) };
+    DEPTH.fetch_sub(1, Ordering::SeqCst);
+    0
+}
+
+/// The first level: three locales, each of which starts the second level once, and the heap is used.
+extern "win64" fn outer(name: *mut u16, flags: u32, parameter: isize) -> i32 {
+    let depth = DEPTH.fetch_add(1, Ordering::SeqCst) + 1;
+    DEEPEST.fetch_max(depth, Ordering::SeqCst);
+    if name as usize == 0 {
+        BAD.fetch_add(1, Ordering::SeqCst);
+    }
+    // The second argument is the kind of locale, which Windows chooses; it is only read.
+    if flags == 0xFFFF_FFFF || parameter != 4242 {
+        BAD.fetch_add(1, Ordering::SeqCst);
+    }
+    let before = unsafe { LOCAL.fetch_add(1, Ordering::SeqCst) };
+    let mut words = Vec::new();
+    for i in 0..50u32 {
+        words.push(i + before);
+    }
+    unsafe { EnumSystemLocalesEx(inner, 1, parameter, core::ptr::null_mut()) };
+    let seen = unsafe { LOCAL.load(Ordering::SeqCst) };
+    if seen != before + 101 || words.len() != 50 {
+        BAD.fetch_add(1, Ordering::SeqCst);
+    }
+    DEPTH.fetch_sub(1, Ordering::SeqCst);
+    if before / 101 >= 2 { 0 } else { 1 }
+}
+
+/// 3 calls of `outer` add 3, and each starts `inner`, which adds 100: 303 in all.
+fn run() -> u32 {
+    let done = unsafe { EnumSystemLocalesEx(outer, 1, 4242, core::ptr::null_mut()) };
+    if done == 0 {
+        return 1_000_000;
+    }
+    unsafe { LOCAL.load(Ordering::SeqCst) }
+}
+
+fn main() -> u8 {
+    let first = run();
+    let second = thread::spawn(|| run()).join();
+    println!(
+        "main {} thread {} deepest {} bad {}",
+        first,
+        second,
+        DEEPEST.load(Ordering::SeqCst),
+        BAD.load(Ordering::SeqCst)
+    );
+    0
+}

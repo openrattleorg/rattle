@@ -8,6 +8,8 @@
 use core::simd::prelude::{SimdPartialEq, u8x16, u8x32};
 use core::slice::chunk_at_mut;
 
+ghost { from native.List use get_or };
+
 #[inline(always)]
 pub fn load16(s: &[u8], at: usize) -> u16
     requires { at + 2 ≤ length s.now }
@@ -89,6 +91,7 @@ pub fn equal_bytes(a: u64, b: u64) -> usize
     requires { a ≢ b }
     ensures few { result < 8 }
     ensures equal { take result (specs.little_endian 8 a) ≡ take result (specs.little_endian 8 b) }
+    ensures next { result < 8 → get_or (specs.little_endian 8 a) result 0 ≢ get_or (specs.little_endian 8 b) result 0 }
 {
     ((a ^ b).trailing_zeros() / 8) as usize
 }
@@ -100,6 +103,7 @@ pub fn match8(s: &[u8], a: usize, b: usize) -> usize
     requires b { b + 8 ≤ length s.now }
     ensures few { result ≤ 8 }
     ensures equal { take result (drop a s.now) ≡ take result (drop b s.now) }
+    ensures next { result < 8 → get_or (drop a s.now) result 0 ≢ get_or (drop b s.now) result 0 }
 {
     ((load64(s, a) ^ load64(s, b)).trailing_zeros() / 8) as usize
 }
@@ -111,6 +115,7 @@ pub fn match16(s: &[u8], a: usize, b: usize) -> usize
     requires b { b + 16 ≤ length s.now }
     ensures few { result ≤ 16 }
     ensures equal { take result (drop a s.now) ≡ take result (drop b s.now) }
+    ensures next { result < 16 → get_or (drop a s.now) result 0 ≢ get_or (drop b s.now) result 0 }
 {
     let (first, second) = (match8(s, a, b), match8(s.split_at(8).1, a, b));
     first + (second & 0usize.wrapping_sub(first / 8))
@@ -123,6 +128,7 @@ pub fn match32(s: &[u8], a: usize, b: usize) -> usize
     requires b { b + 32 ≤ length s.now }
     ensures few { result ≤ 32 }
     ensures equal { take result (drop a s.now) ≡ take result (drop b s.now) }
+    ensures next { result < 32 → get_or (drop a s.now) result 0 ≢ get_or (drop b s.now) result 0 }
 {
     let (a, b) = (
         s.split_at(a).1.split_at(32).0,
@@ -142,6 +148,7 @@ pub fn match_about(s: &[u8], a: usize, b: usize, most: usize) -> usize
     requires b { b + most + 32 ≤ length s.now }
     ensures few { result ≤ most + 32 }
     ensures equal { take result (drop a s.now) ≡ take result (drop b s.now) }
+    ensures exact { result < most → get_or (drop a s.now) result 0 ≢ get_or (drop b s.now) result 0 }
 {
     let mut len = 0;
     'vectors: loop {
@@ -162,6 +169,7 @@ pub fn extend_match(s: &[u8], a: usize, b: usize, mut len: usize, most: usize) -
     requires equal { take len (drop a s.now) ≡ take len (drop b s.now) }
     ensures within { len ≤ result × result ≤ most }
     ensures equal { take result (drop a s.now) ≡ take result (drop b s.now) }
+    ensures next { result < most → get_or (drop a s.now) result 0 ≢ get_or (drop b s.now) result 0 }
 {
     let (a, b) = (s.split_at(a).1, s.split_at(b).1);
     'words: while most - len >= 8 {

@@ -1,0 +1,142 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic of five limbs of 26 bits modulo p = 2^130 - 5, for `mul`, `carry` and `freeze`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and
+from Rattle.poly1305.crate.invariants.Limbs use carry_out, pass
+from Rattle.poly1305.specs use Carried, P, Reduced, value
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length, set
+from native.Nat use add-mul-mod_self_left
+from Rattle.poly1305.crate.proofs.Lists use five
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An element that indexing gave.
+pub item : (l : List ℕ) (n x : ℕ) → n < length l → get_elem? l n ≡ some x → get_or l n 0 ≡ x
+item l n x inside is = some-injective (get_or l n 0) x (sym (get_elem?-eq-get_or l 0 inside) ∙ is)
+
+-- The product of two numbers in limbs: each limb of the product is a sum of five products of limbs, and those
+-- that pass 2^130 come back times 5, since 2^130 = 5 (mod p). The difference is a multiple of p.
+mul-splits : (a0 a1 a2 a3 a4 r0 r1 r2 r3 r4 : ℕ) →
+  (a0 + a1 * 2 ^ 26 + a2 * 2 ^ 52 + a3 * 2 ^ 78 + a4 * 2 ^ 104) * (r0 + r1 * 2 ^ 26 + r2 * 2 ^ 52 + r3 * 2 ^ 78 + r4 * 2 ^ 104)
+  ≡ ((a0 * r0 + a1 * (5 * r4) + a2 * (5 * r3) + a3 * (5 * r2) + a4 * (5 * r1))
+    + (a0 * r1 + a1 * r0 + a2 * (5 * r4) + a3 * (5 * r3) + a4 * (5 * r2)) * 2 ^ 26
+    + (a0 * r2 + a1 * r1 + a2 * r0 + a3 * (5 * r4) + a4 * (5 * r3)) * 2 ^ 52
+    + (a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * (5 * r4)) * 2 ^ 78
+    + (a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0) * 2 ^ 104)
+    + P * (a1 * r4 + a2 * r3 + a3 * r2 + a4 * r1
+        + (a2 * r4 + a3 * r3 + a4 * r2) * 2 ^ 26 + (a3 * r4 + a4 * r3) * 2 ^ 52 + a4 * r4 * 2 ^ 78)
+mul-splits a0 a1 a2 a3 a4 r0 r1 r2 r3 r4 = grind
+
+-- `mul`'s result, from the limbs of its arguments.
+pub mul-is : (A R : List ℕ) (a0 a1 a2 a3 a4 r0 r1 r2 r3 r4 : ℕ)
+    → get_or A 0 0 ≡ a0 → get_or A 1 0 ≡ a1 → get_or A 2 0 ≡ a2 → get_or A 3 0 ≡ a3 → get_or A 4 0 ≡ a4
+    → get_or R 0 0 ≡ r0 → get_or R 1 0 ≡ r1 → get_or R 2 0 ≡ r2 → get_or R 3 0 ≡ r3 → get_or R 4 0 ≡ r4
+    → value [ a0 * r0 + a1 * (5 * r4) + a2 * (5 * r3) + a3 * (5 * r2) + a4 * (5 * r1),
+        a0 * r1 + a1 * r0 + a2 * (5 * r4) + a3 * (5 * r3) + a4 * (5 * r2),
+        a0 * r2 + a1 * r1 + a2 * r0 + a3 * (5 * r4) + a4 * (5 * r3),
+        a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * (5 * r4),
+        a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0 ] % P
+      ≡ value A * value R % P
+mul-is A R a0 a1 a2 a3 a4 r0 r1 r2 r3 r4 ea0 ea1 ea2 ea3 ea4 er0 er1 er2 er3 er4 =
+    let x = a0 * r0 + a1 * (5 * r4) + a2 * (5 * r3) + a3 * (5 * r2) + a4 * (5 * r1)
+      + (a0 * r1 + a1 * r0 + a2 * (5 * r4) + a3 * (5 * r3) + a4 * (5 * r2)) * 2 ^ 26
+      + (a0 * r2 + a1 * r1 + a2 * r0 + a3 * (5 * r4) + a4 * (5 * r3)) * 2 ^ 52
+      + (a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * (5 * r4)) * 2 ^ 78
+      + (a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0) * 2 ^ 104 in
+    let q = a1 * r4 + a2 * r3 + a3 * r2 + a4 * r1
+        + (a2 * r4 + a3 * r3 + a4 * r2) * 2 ^ 26 + (a3 * r4 + a4 * r3) * 2 ^ 52 + a4 * r4 * 2 ^ 78 in
+    let a = a0 + a1 * 2 ^ 26 + a2 * 2 ^ 52 + a3 * 2 ^ 78 + a4 * 2 ^ 104 in
+    let r = r0 + r1 * 2 ^ 26 + r2 * 2 ^ 52 + r3 * 2 ^ 78 + r4 * 2 ^ 104 in
+    let vA : value A ≡ a = rw (ea0, ea1, ea2, ea3, ea4) refl in
+    let vR : value R ≡ r = rw (er0, er1, er2, er3, er4) refl in
+    sym (add-mul-mod_self_left x P q)
+    ∙ ap (◌% P) (sym (mul-splits a0 a1 a2 a3 a4 r0 r1 r2 r3 r4))
+    ∙ ap (λ v. v * r % P) (sym vA)
+    ∙ ap (λ v. value A * v % P) (sym vR)
+
+-- `carry`, once its loop has made the pass over the limbs o0 to o4 and left the carry c out of the last: c times 5
+-- goes into limb 0, and limb 0's own carry into limb 1.
+pub carry-is : (o0 o1 o2 o3 o4 c eh eh2 eh3 : ℕ) (N : List ℕ)
+    → c < 2 ^ 38
+    → c ≡ carry_out 0 [ o0, o1, o2, o3, o4 ]
+    → get_elem? (pass 0 [ o0, o1, o2, o3, o4 ]) 0 ≡ some eh
+    → get_elem? (set (pass 0 [ o0, o1, o2, o3, o4 ]) 0 (eh + 5 * c)) 0 ≡ some eh2
+    → get_elem? (set (set (pass 0 [ o0, o1, o2, o3, o4 ]) 0 (eh + 5 * c)) 0 (bit_and eh2 67108863)) 1 ≡ some eh3
+    → N ≡ set (set (set (pass 0 [ o0, o1, o2, o3, o4 ]) 0 (eh + 5 * c)) 0 (bit_and eh2 67108863)) 1 (eh3 + eh2 / 2 ^ 26)
+    → (value N % P ≡ value [ o0, o1, o2, o3, o4 ] % P)
+      × Carried N
+      × (Carried [ o0, o1, o2, o3, o4 ] → Reduced N)
+carry-is o0 o1 o2 o3 o4 c eh eh2 eh3 N small out g0 g1 g2 written =
+    let c0 = (o0 + 0) / 2 ^ 26 in
+    let v1 = o1 + c0 in
+    let c1 = v1 / 2 ^ 26 in
+    let v2 = o2 + c1 in
+    let c2 = v2 / 2 ^ 26 in
+    let v3 = o3 + c2 in
+    let c3 = v3 / 2 ^ 26 in
+    let v4 = o4 + c3 in
+    let e0 : eh ≡ (o0 + 0) % 2 ^ 26 = some-injective _ _ (sym g0) in
+    let e1 : eh2 ≡ eh + 5 * c = some-injective _ _ (sym g1) in
+    let e2 : eh3 ≡ v1 % 2 ^ 26 = some-injective _ _ (sym g2) in
+    let cis : c ≡ v4 / 2 ^ 26 = out in
+    let n0 : get_or N 0 0 ≡ eh2 % 2 ^ 26 = ap (λ l. get_or l 0 0) written ∙ bit_and-two-pow-sub-one 26 eh2 in
+    let n1 : get_or N 1 0 ≡ eh3 + eh2 / 2 ^ 26 = ap (λ l. get_or l 1 0) written in
+    let n2 : get_or N 2 0 ≡ v2 % 2 ^ 26 = ap (λ l. get_or l 2 0) written in
+    let n3 : get_or N 3 0 ≡ v3 % 2 ^ 26 = ap (λ l. get_or l 3 0) written in
+    let n4 : get_or N 4 0 ≡ v4 % 2 ^ 26 = ap (λ l. get_or l 4 0) written in
+    let whole : value N + P * c ≡ value [ o0, o1, o2, o3, o4 ] = omega (e0, e1, e2, cis, n0, n1, n2, n3, n4) in
+    (sym (add-mul-mod_self_left (value N) P c) ∙ ap (◌% P) whole,
+      (omega (n0), omega (n1, e0, e1, e2, cis, small), omega n2, omega n3, omega n4),
+      λ low. (omega (n0), omega (n1, e0, e1, e2, cis, low.0, low.1, low.2, low.3, low.4), omega n2, omega n3, omega n4))
+
+-- One more limb at the end of a pass of carries.
+pub pass-snoc : (c : ℕ) (xs : List ℕ) (x : ℕ) → pass c (xs ++ [ x ]) ≡ pass c xs ++ [ (x + carry_out c xs) % 2 ^ 26 ]
+pass-snoc c [] x = refl
+pass-snoc c (y ∷ ys) x = ap (λ l. (y + c) % 2 ^ 26 ∷ l) (pass-snoc ((y + c) / 2 ^ 26) ys x)
+
+pub carry_out-snoc : (c : ℕ) (xs : List ℕ) (x : ℕ) → carry_out c (xs ++ [ x ]) ≡ (x + carry_out c xs) / 2 ^ 26
+carry_out-snoc c [] x = refl
+carry_out-snoc c (y ∷ ys) x = carry_out-snoc ((y + c) / 2 ^ 26) ys x
+
+-- `freeze`'s g = h + 5, for limbs below 2^26: the carry out of it is 0 or 1, it is h + 5 less that carry times
+-- 2^130, and its limbs are below 2^26.
+pub freeze-carry : (h : List ℕ)
+    → length h ≡ 5
+    → Reduced h
+    → (carry_out 5 h ≤ 1) × (value (pass 5 h) + carry_out 5 h * 2 ^ 130 ≡ value h + 5) × Reduced (pass 5 h)
+freeze-carry h len low =
+    let x0 = get_or h 0 0 in
+    let x1 = get_or h 1 0 in
+    let x2 = get_or h 2 0 in
+    let x3 = get_or h 3 0 in
+    let x4 = get_or h 4 0 in
+    let at : (carry_out 5 [ x0, x1, x2, x3, x4 ] ≤ 1)
+        × (value (pass 5 [ x0, x1, x2, x3, x4 ]) + carry_out 5 [ x0, x1, x2, x3, x4 ] * 2 ^ 130
+          ≡ value [ x0, x1, x2, x3, x4 ] + 5)
+        × Reduced (pass 5 [ x0, x1, x2, x3, x4 ]) =
+      (omega (low.0, low.1, low.2, low.3, low.4), omega (low.0, low.1, low.2, low.3, low.4),
+        (omega, omega, omega, omega, omega)) in
+    subst (λ l. (carry_out 5 l ≤ 1) × (value (pass 5 l) + carry_out 5 l * 2 ^ 130 ≡ value l + 5) × Reduced (pass 5 l))
+      (sym (five h len)) at
+
+-- Limb 4 set to v, as `block` does to add the bit above the block.
+pub value-set4 : (l : List ℕ) (v : ℕ) → length l ≡ 5 → value (set l 4 v) + get_or l 4 0 * 2 ^ 104 ≡ value l + v * 2 ^ 104
+value-set4 l v len =
+    let x0 = get_or l 0 0 in
+    let x1 = get_or l 1 0 in
+    let x2 = get_or l 2 0 in
+    let x3 = get_or l 3 0 in
+    let x4 = get_or l 4 0 in
+    let at : value (set [ x0, x1, x2, x3, x4 ] 4 v) + x4 * 2 ^ 104 ≡ value [ x0, x1, x2, x3, x4 ] + v * 2 ^ 104 = omega in
+    subst (λ k. value (set k 4 v) + x4 * 2 ^ 104 ≡ value k + v * 2 ^ 104) (sym (five l len)) at
+
+-- The value of five limbs, each the sum of two others'.
+pub value-sum : (W A H : List ℕ)
+    → ((j : ℕ) → j < 5 → get_or W j 0 ≡ get_or A j 0 + get_or H j 0)
+    → value W ≡ value A + value H
+value-sum W A H each = omega (each 0 (omega), each 1 (omega), each 2 (omega), each 3 (omega), each 4 (omega))

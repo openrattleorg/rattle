@@ -41,13 +41,13 @@ AnTT, the proof checker, builds and runs on Apple silicon Macs. The full Rattle 
 
 AnTT keeps a cache of what it has checked, keyed by which build of `antt` wrote it. On macOS it tells builds apart by the UUID that Apple's linker writes into the executable (`LC_UUID`), read from the running image, so a second `antt check lib` loads every module from the cache. `antt report lib` shows the build as `src-<hash>.bid-<uuid>`, and the UUID matches `dwarfdump --uuid target/release/antt`. A binary linked with `-no_uuid` has none, and then runs without the cache; verdicts are the same either way. [macos-build-id.md](macos-build-id.md) argues why this key is sound.
 
-## What does not run on a Mac
+## The full gate
 
-The full gate, `./devloop.sh --landing`, needs Linux: it uses bash 4 features and GNU `sed`, and macOS ships bash 3.2. CI runs it on every pull request, so on a Mac run `cargo test` for the crates you changed and let CI run the rest. A few tests open `/dev/full`, which macOS lacks, and `tools/sketch-sweep/sweep.py --cases` needs `ulimit -v`; both fail on a Mac for that reason alone.
+The full gate, `./devloop.sh --landing`, also runs on a Mac. It needs bash 4 or newer, since macOS ships bash 3.2, and Python 3.13. It takes long, and CI runs it on every pull request, so you can also run `cargo test` for the crates you changed and let CI run the rest. The tests that need `/dev/full`, `ulimit -v` or signal 40 are left out on macOS, which lacks them.
 
 ## Linux on a Mac
 
-For the full gate or the Rattle compiler, run Linux in a VM. With [Colima](https://github.com/abiosoft/colima), one ARM VM with Rosetta runs both ARM64 and x86-64 Linux containers:
+For the Rattle compiler, or for the full gate as CI runs it, run Linux in a VM. With [Colima](https://github.com/abiosoft/colima), one ARM VM with Rosetta runs both ARM64 and x86-64 Linux containers:
 
 ```sh
 colima start rattle-linux --arch aarch64 --vm-type vz --vz-rosetta \

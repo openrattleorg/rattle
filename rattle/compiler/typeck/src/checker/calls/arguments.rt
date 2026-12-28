@@ -86,6 +86,8 @@ impl<'src> Checker<'src> {
         if signature.len() < first {
             return self.reject_call(site, Error::Internal);
         }
+        let variadic = self.variadic_signature(callee, signature, first, site.argument_count());
+        let signature = variadic.as_slice();
         let count = signature.len() - first;
         if site.argument_count() != count {
             return self.reject_call(
@@ -121,6 +123,33 @@ impl<'src> Checker<'src> {
             }
             _ => self.next_argument(site, begun),
         }
+    }
+
+    /// The parameters of a call. A variadic import's arguments past its own have types that are still to
+    /// be found. The elaborator then makes the import that the call needs, and checks that C can take them.
+    fn variadic_signature(
+        &mut self,
+        callee: Callee,
+        signature: &[Ty],
+        first: usize,
+        found: usize,
+    ) -> SmallVec<Ty>
+        requires { HasCallee self.old.cx callee × HasTys self.old.cx signature.now }
+        ensures {
+            Grows self.old.cx self.new.cx × HasTys self.new.cx result
+            × (length signature.now ≤ length result)
+        }
+    {
+        let mut all = SmallVec::from_slice(signature);
+        if let Callee::Item(id, _) = callee
+            && self.cx.signature(id).1.is_variadic()
+        {
+            for _ in signature.len()..first.saturating_add(found) {
+                let extra = self.fresh();
+                all.push(extra);
+            }
+        }
+        all
     }
 
     /// A `pin` parameter takes its argument where it lies.

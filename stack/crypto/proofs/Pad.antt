@@ -1,0 +1,53 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `pad`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Pad {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.sha256.crate.needs {𝓁} as needs
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from native.List use length, length-append, replicate, replicate-append-replicate
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ where
+  unfolding replicate
+
+  -- The vector starts as the message and the byte 0x80, with no zero yet.
+  pub pad-loop-out-init : needs.pad-loop-out-init-goal
+  pad-loop-out-init known =
+      let msg = known.args.msg.now in
+      let copy : known.to_vec-out.result ≡ msg = equal_clones _ _ known.to_vec-out.ensures.value in
+      let out : known.borrow-push.new ≡ msg ++ [ 128 ] = known.push.ensures.value ∙ ap (◌++ [ 128 ]) copy in
+      let len : length known.borrow-push.new ≡ length msg + 1 = ap length out ∙ length-append msg [ 128 ] in
+      let none : length known.borrow-push.new - length msg - 1 ≡ 0 = omega (len) in
+      (omega (len), rw none (out ∙ sym (append-nil _)), λ j below. absurd (omega (none, below)))
+
+  -- One more zero, since the length was not yet the one that ends the padding.
+  pub pad-loop-out-preserved : needs.pad-loop-out-preserved-goal
+  pad-loop-out-preserved known =
+      let msg = known.args.msg.now in
+      let old = known.loop-out.out in
+      let inv = known.loop-out.invariant in
+      let k = length old - length msg - 1 in
+      let new : known.borrow-push-2.new ≡ old ++ [ 0 ] = known.push-2.ensures.value in
+      let len : length known.borrow-push-2.new ≡ length old + 1 = ap length new ∙ length-append old [ 0 ] in
+      let more : length known.borrow-push-2.new - length msg - 1 ≡ k + 1 = omega (len, inv.0) in
+      let hit : length old ≡ length msg + 1 + k = omega (inv.0) in
+      (omega (len, inv.0),
+        rw more
+          (new ∙ ap (◌++ [ 0 ]) inv.1 ∙ append_assoc (msg ++ [ 128 ]) (replicate k 0) [ 0 ]
+            ∙ ap ((msg ++ [ 128 ]) ++◌) (replicate-append-replicate k 1 0)),
+        λ j below. elim (same_or_not j k) [
+          | inl here ↦ λ hits.
+              known.loop-out-test.is
+                (ap (λ n. n % known.args.block_len)
+                  (known.len.ensures.value ∙ hit ∙ ap (λ x. length msg + 1 + x) (sym here))
+                  ∙ hits)
+          | inr other ↦ inv.2 j (omega (more, below, other))
+        ])

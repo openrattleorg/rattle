@@ -10,6 +10,7 @@ ghost {
     where_comma
 };
 ghost { from Rattle.syntax.specs.Internal.State use Begins, Parses, passes };
+ghost { from Rattle.syntax.specs.Lookahead use at_ellipsis };
 ghost { from Rattle.syntax.specs.Internal.Tasks use rank };
 ghost {
   from Rattle.syntax.specs.Internal.Tests use
@@ -225,6 +226,13 @@ fn parameter(parser: &mut Parser<'_>)
     ensures { Parses parameter parser.old parser.new }
 {
     let start = parser.mark();
+    if at_ellipsis(parser) {
+        // The `..` stands for the parameter, and the `.` after it is read and left out.
+        parser.keep();
+        parser.skip();
+        parser.absent();
+        return parser.close(start, Form::Parameter);
+    }
     if !parser.eat(And) {
         return parser.run(Task::PlainParameter);
     }
@@ -239,6 +247,15 @@ fn parameter(parser: &mut Parser<'_>)
     borrow_access(parser);
     parser.token(SelfValue);
     parser.close(start, Form::Receiver);
+}
+
+/// `...`, as a variadic import ends its parameters. It is read as `..` and then `.`, which must touch.
+fn at_ellipsis(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_ellipsis parser.now }
+{
+    parser.at(DotDot)
+        && parser.second_is(Dot)
+        && crate::scan::byte_at(parser.tokens.front(), 2) == b'.'
 }
 
 fn at_receiver(parser: &Parser<'_>) -> bool

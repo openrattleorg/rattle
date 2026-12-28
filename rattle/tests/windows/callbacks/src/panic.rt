@@ -1,0 +1,27 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A panic in a function that Windows called, on a thread that Windows made: the process ends with the exception of the
+// panic's `ud2` (0xC000001D), as it does for a thread of the runtime, and the main thread's wait never ends.
+unsafe extern "win64" {
+    fn CreateThread(
+        attributes: *mut u8,
+        stack_size: usize,
+        start: extern "win64" fn(*mut u8) -> u32,
+        parameter: *mut u8,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> usize;
+    fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
+}
+
+extern "win64" fn worker(argument: *mut u8) -> u32 {
+    panic!("boom {}", argument as usize);
+}
+
+fn main() {
+    println!("before");
+    let handle = unsafe { CreateThread(core::ptr::null_mut(), 0, worker, 42 as *mut u8, 0, core::ptr::null_mut()) };
+    unsafe { WaitForSingleObject(handle, 0xFFFF_FFFF) };
+    println!("not reached");
+}

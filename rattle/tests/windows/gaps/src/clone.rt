@@ -1,0 +1,55 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// `File::try_clone`, as Rust's documentation has it: the copy is the same open file, so the two share the position, the
+// access and the lock, and one outlives the other. Rust on Windows is `DuplicateHandle`, and this is it too.
+#![dialect(Rust)]
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+fn main() -> io::Result<()> {
+    env::set_current_dir(env::args().nth(1).unwrap())?;
+
+    // Writes through both go one after the other, since the position is shared; the second goes on after the first is gone.
+    let mut first = File::create("shared.txt")?;
+    let mut second = first.try_clone()?;
+    first.write_all(b"one ")?;
+    second.write_all(b"two ")?;
+    first.write_all(b"three")?;
+    drop(first);
+    second.write_all(b" four")?;
+    drop(second);
+    println!("{}", String::from_utf8(fs::read("shared.txt")?).unwrap());
+
+    // A seek of one is a seek of the other.
+    let mut reader = File::open("shared.txt")?;
+    let mut other = reader.try_clone()?;
+    reader.seek(SeekFrom::Start(4))?;
+    let mut three = [0u8; 3];
+    other.read_exact(&mut three)?;
+    println!("{} {} {}", std::str::from_utf8(&three).unwrap(), reader.stream_position()?, other.stream_position()?);
+
+    // The access is the same: the copy of a handle that was opened to read cannot write.
+    let mut copy = reader.try_clone()?;
+    println!("{}", copy.write_all(b"x").is_err());
+    println!("{}", copy.metadata()?.len());
+
+    // A copy of a copy, and many of them: each is a handle, and all are closed.
+    let mut many = Vec::new();
+    for _ in 0..100 {
+        many.push(reader.try_clone()?);
+    }
+    println!("{}", many.len());
+    drop(many);
+
+    // The data goes to the disk through either one.
+    let mut writer = std::fs::OpenOptions::new().read(true).write(true).open("shared.txt")?;
+    let mut twin = writer.try_clone()?;
+    writer.seek(SeekFrom::End(0))?;
+    twin.write_all(b"!")?;
+    twin.sync_all()?;
+    println!("{}", fs::metadata("shared.txt")?.len());
+    Ok(())
+}

@@ -1,0 +1,311 @@
+#![dialect(Rust)]
+
+//! A tree with columns. Tab enters on a row. The arrows move among visible
+//! rows or among cells, and Enter or Space chooses the row. Row numbers are
+//! zero-based in preorder, including rows inside closed ones.
+
+use crate::part::{bool_text, open_text, Part};
+use crate::roving::{step, typeahead, Orientation};
+use crate::Key;
+use ui::a11y::explicitly_editable;
+use ui::diff::{apply, Patch, Path};
+use ui::element::{BuildError, Element, Node};
+
+/// A row's name for typeahead and speech, its cells in column order, and
+/// its children. The first cell displays the row's name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub name: String,
+    pub cells: Vec<Element>,
+    pub inside: Vec<Row>,
+}
+
+impl Row {
+    pub fn new(name: &str, cells: Vec<Element>, inside: Vec<Row>) -> Row {
+        Row { name: name.to_string(), cells, inside }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    NoColumns,
+    CellCount { row: usize, expected: usize, actual: usize },
+    CellContent { row: usize, column: usize },
+}
+
+/// The row or cell to focus. Columns are zero-based in reading order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Row(usize),
+    Cell { row: usize, column: usize },
+}
+
+impl Focus {
+    fn row(self) -> usize {
+        match self {
+            Focus::Row(row) | Focus::Cell { row, .. } => row,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub focus: Option<Focus>,
+    pub chose: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    name: String,
+    cells: Vec<Element>,
+    parent: Option<usize>,
+    level: usize,
+    pos: usize,
+    size: usize,
+    has_children: bool,
+    open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeGrid {
+    columns: Vec<String>,
+    items: Vec<Item>,
+    focus: Option<Focus>,
+    chosen: Option<usize>,
+}
+
+impl TreeGrid {
+    /// All rows start closed. Even rows inside closed ones must have one
+    /// cell per column. An empty grid may also have no columns.
+    pub fn new(columns: &[&str], rows: Vec<Row>) -> Result<TreeGrid, Error> {
+        if columns.is_empty() && !rows.is_empty() {
+            return Err(Error::NoColumns);
+        }
+        let mut items = Vec::new();
+        let mut pending = Vec::new();
+        Self::queue(&mut pending, rows, None, 1);
+        while let Some((mut row, parent, level, pos, size)) = pending.pop() {
+            let at = items.len();
+            if row.cells.len() != columns.len() {
+                return Err(Error::CellCount { row: at, expected: columns.len(), actual: row.cells.len() });
+            }
+            for (column, cell) in row.cells.iter_mut().enumerate() {
+                let mut patches = Vec::new();
+                if !remove_tab_stops(cell, &mut Vec::new(), &mut patches) {
+                    return Err(Error::CellContent { row: at, column });
+                }
+                apply(cell, &patches).map_err(|_| Error::CellContent { row: at, column })?;
+            }
+            let has_children = !row.inside.is_empty();
+            Self::queue(&mut pending, row.inside, Some(at), level + 1);
+            items.push(Item { name: row.name, cells: row.cells, parent, level, pos, size, has_children, open: false });
+        }
+        let focus = (!items.is_empty()).then_some(Focus::Row(0));
+        Ok(TreeGrid { columns: columns.iter().map(|name: &&str| name.to_string()).collect(), items, focus, chosen: None })
+    }
+
+    fn queue(pending: &mut Vec<(Row, Option<usize>, usize, usize, usize)>, rows: Vec<Row>, parent: Option<usize>, level: usize) {
+        let size = rows.len();
+        for (position, row) in rows.into_iter().enumerate().rev() {
+            pending.push((row, parent, level, position + 1, size));
+        }
+    }
+
+    pub fn focused(&self) -> Option<Focus> {
+        self.focus
+    }
+
+    pub fn chosen(&self) -> Option<usize> {
+        self.chosen
+    }
+
+    pub fn is_open(&self, row: usize) -> bool {
+        self.items.get(row).is_some_and(|item| item.open)
+    }
+
+    pub fn visible(&self) -> Vec<usize> {
+        let mut shows = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            shows.push(item.parent.is_none_or(|parent| self.items[parent].open && shows[parent]));
+        }
+        (0..shows.len()).filter(|&row| shows[row]).collect()
+    }
+
+    /// Lets a native Tab leave. Call this once focus has gone outside the
+    /// whole grid, so the next Tab into it lands on a row again.
+    pub fn leave(&mut self) {
+        self.focus = self.focus.map(|focus: Focus| Focus::Row(focus.row()));
+    }
+
+    /// Opens or closes a visible parent. Closing restores row focus when
+    /// focus was in one of its cells or anywhere among its descendants.
+    pub fn toggle(&mut self, row: usize) -> Reply {
+        if self.items.get(row).is_none_or(|item| !item.has_children) || !self.visible().contains(&row) {
+            return Reply::default();
+        }
+        self.items[row].open = !self.items[row].open;
+        if !self.items[row].open
+            && let Some(focus) = self.focus
+            && (matches!(focus, Focus::Cell { row: at, .. } if at == row) || !self.visible().contains(&focus.row()))
+        {
+            return self.go(Focus::Row(row));
+        }
+        Reply::default()
+    }
+
+    /// A click chooses its row and sets the focus to the clicked row or
+    /// cell. Invalid and hidden targets are ignored.
+    pub fn click(&mut self, focus: Focus) -> Reply {
+        let row = focus.row();
+        if matches!(focus, Focus::Cell { column, .. } if column >= self.columns.len()) || !self.visible().contains(&row) {
+            return Reply::default();
+        }
+        self.chosen = Some(row);
+        Reply { chose: Some(row), ..self.go(focus) }
+    }
+
+    fn go(&mut self, focus: Focus) -> Reply {
+        self.focus = Some(focus);
+        Reply { focus: Some(focus), chose: None }
+    }
+
+    /// Pass directional keys through `Key::in_direction` for a right-to-left
+    /// renderer. On a managed row or cell, cancel native arrow, Home,
+    /// End, Enter and Space actions before dispatch. Dispatch typeahead
+    /// letters on rows. Render after dispatch even when the reply is empty.
+    /// Tab and Shift+Tab keep their native action.
+    pub fn key(&mut self, key: Key) -> Reply {
+        let Some(focus) = self.focus else { return Reply::default() };
+        let row = focus.row();
+        let item = &self.items[row];
+        match (focus, key) {
+            (_, Key::Enter | Key::Space) => self.click(focus),
+            (Focus::Row(_), Key::Right) if item.has_children && !item.open => self.toggle(row),
+            (Focus::Row(_), Key::Right) => self.go(Focus::Cell { row, column: 0 }),
+            (Focus::Row(_), Key::Left) if item.open => self.toggle(row),
+            (Focus::Row(_), Key::Left) => item.parent.map_or(Reply::default(), |parent| self.go(Focus::Row(parent))),
+            (Focus::Cell { column: 0, .. }, Key::Left) => self.go(Focus::Row(row)),
+            (Focus::Cell { column, .. }, Key::Left) => self.go(Focus::Cell { row, column: column - 1 }),
+            (Focus::Cell { column, .. }, Key::Right) if column + 1 < self.columns.len() => {
+                self.go(Focus::Cell { row, column: column + 1 })
+            }
+            (Focus::Cell { .. }, Key::Home) => self.go(Focus::Cell { row, column: 0 }),
+            (Focus::Cell { .. }, Key::End) => self.go(Focus::Cell { row, column: self.columns.len() - 1 }),
+            (_, Key::Up | Key::Down) | (Focus::Row(_), Key::Home | Key::End | Key::Char(_)) => self.move_row(focus, key),
+            _ => Reply::default(),
+        }
+    }
+
+    fn move_row(&mut self, focus: Focus, key: Key) -> Reply {
+        let visible = self.visible();
+        let disabled = vec![false; visible.len()];
+        let Some(at) = visible.iter().position(|&row| row == focus.row()) else { return Reply::default() };
+        let to = if let Key::Char(c) = key {
+            let names: Vec<&str> = visible.iter().map(|&row| self.items[row].name.as_str()).collect();
+            typeahead(&names, &disabled, at, c)
+        } else {
+            step(&disabled, at, key, Orientation::Vertical, false)
+        };
+        to.map_or(Reply::default(), |to| {
+            let row = visible[to];
+            self.go(match focus {
+                Focus::Row(_) => Focus::Row(row),
+                Focus::Cell { column, .. } => Focus::Cell { row, column },
+            })
+        })
+    }
+
+    pub fn view(&self, label: &str) -> Result<Element, BuildError> {
+        let header = Part::new("tr", "header")
+            .attr("role", "row")
+            .attr("aria-rowindex", "1")
+            .children(self.columns.iter().map(|name: &String| {
+                Part::new("th", "column")
+                    .attr("role", "columnheader")
+                    .attr("scope", "col")
+                    .text(name)
+                    .build()
+            }));
+        let mut table = Part::new("table", "tree-grid")
+            .attr("role", "treegrid")
+            .attr("aria-label", label)
+            .attr("aria-rowcount", (self.items.len() + usize::from(!self.columns.is_empty())).to_string())
+            .attr_if(self.focus.is_none(), "tabindex", "0");
+        if !self.columns.is_empty() {
+            table = table.child(Part::new("thead", "head").child(header.build()).build());
+        }
+        let rows = self.visible().into_iter().map(|row| self.view_row(row)).collect::<Result<Vec<Element>, BuildError>>()?;
+        let body = Node::new("tbody")?.attr("data-part", "body")?.with_children(rows)?;
+        table.child(Ok(Element::node(body))).build()
+    }
+
+    fn view_row(&self, row: usize) -> Result<Element, BuildError> {
+        let item = &self.items[row];
+        let number = row.to_string();
+        Part::new("tr", "row")
+            .key(&number)
+            .attr("role", "row")
+            .attr("data-row", &number)
+            .attr("aria-label", &item.name)
+            .attr("aria-rowindex", (row + 2).to_string())
+            .attr("aria-level", item.level.to_string())
+            .attr("aria-posinset", item.pos.to_string())
+            .attr("aria-setsize", item.size.to_string())
+            .attr("aria-selected", bool_text(self.chosen == Some(row)))
+            .attr_if(item.has_children, "aria-expanded", bool_text(item.open))
+            .attr_if(item.has_children, "data-state", open_text(item.open))
+            .attr("tabindex", tab_index(self.focus == Some(Focus::Row(row))))
+            .children(item.cells.iter().enumerate().map(|(column, content): (usize, &Element)| {
+                let cell = if column == 0 {
+                    Part::new("th", "cell").attr("role", "rowheader").attr("scope", "row").attr("aria-label", &item.name)
+                } else {
+                    Part::new("td", "cell").attr("role", "gridcell")
+                };
+                cell.attr("data-column", column.to_string())
+                    .attr("tabindex", tab_index(self.focus == Some(Focus::Cell { row, column })))
+                    .child(Ok(content.clone()))
+                    .build()
+            }))
+            .build()
+    }
+}
+
+fn tab_index(focused: bool) -> &'static str {
+    if focused { "0" } else { "-1" }
+}
+
+// Cells represent one keyboard stop even if the supplied content includes
+// native controls or an explicit tabindex. Keep their markup and pointer
+// behavior. The renderer moves focus only to the cell wrapper.
+fn remove_tab_stops(element: &Element, path: &mut Path, patches: &mut Vec<Patch>) -> bool {
+    let Element::Node(node) = element else { return true };
+    if node.tag() == "details" && !node.children().iter().any(|child: &Element| {
+        matches!(child, Element::Node(node) if node.tag() == "summary")
+    }) {
+        return false;
+    }
+    let has = |name: &str| node.attrs().iter().any(|(key, _)| key == name);
+    let native = match node.tag() {
+        "a" | "area" => has("href") || has("xlink:href"),
+        "audio" | "video" => has("controls"),
+        "button" | "input" | "select" | "textarea" | "summary" | "iframe" | "embed" | "object" => true,
+        _ => false,
+    };
+    if native || has("tabindex") || explicitly_editable(node) {
+        let mut attrs = node.attrs().to_vec();
+        if let Some((_, value)) = attrs.iter_mut().find(|(key, _)| key == "tabindex") {
+            *value = "-1".to_string();
+        } else {
+            attrs.push(("tabindex".to_string(), "-1".to_string()));
+        }
+        patches.push(Patch::SetAttrs { path: path.clone(), attrs });
+    }
+    for (position, child) in node.children().iter().enumerate() {
+        path.push(position);
+        if !remove_tab_stops(child, path, patches) {
+            return false;
+        }
+        path.pop();
+    }
+    true
+}

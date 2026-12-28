@@ -1,0 +1,55 @@
+--- fs/control.rt
++++ fs/control.windows.rt
+@@ -1,4 +1,10 @@
+ // Modified by Anthropic, 2026-12-14
++// Modified by the Open Rattle contributors, 2026.
+
+ //! A file's methods that keep no claim, so only unconfined code can call them. `Logged` has some that do.
++//!
++//! This is the twin of `control.rt` for `--target x86_64-windows`. The one change: `copy` asks `CopyFileExW` (through
++//! `os::windows::files::copy_file`), where the Linux file opens both files and has the kernel copy between them
++//! (`copy_in_kernel`, which Windows would answer `ENOSYS`, and a loop of reads and writes would follow, which
++//! copies neither the attributes nor the times).
+
+@@ -7,4 +13,4 @@
+ use crate::fs::status::STATUS_BYTES;
+-use crate::fs::system::to_unit;
+-use crate::fs::{AsPath, File, Metadata, OpenOptions, Permissions};
++use crate::fs::system::{to_string, to_unit};
++use crate::fs::{AsPath, File, Metadata, OpenOptions, Permissions, metadata};
+ use crate::io::{self, Error, ErrorKind, message};
+@@ -113,3 +119,6 @@
+
+-/// Copies the contents and the permissions, and returns how many bytes there were.
++/// Copies the file with `CopyFileExW`, as Rust's standard library does on Windows (`os::windows::files::copying`), and
++/// returns how many bytes there were. The data, the attributes, the times and the alternate data streams are copied, and
++/// the target is replaced. A name that is not there is `NotFound`, a directory as the source is `PermissionDenied`, and
++/// the same file as source and target is `ResourceBusy` and changes nothing.
+ #[partial]
+@@ -118,19 +127,9 @@
+ pub fn copy<P: AsPath + Drop, Q: AsPath + Drop>(from: P, to: Q) -> io::Result<u64> {
+-    let mut source = File::open(from.as_ref())?;
+-    let status = source.status()?;
+-    if !status.is_file() {
+-        let message = message!(InvalidInput, "the source path is neither a regular file nor a symlink to a regular file");
+-        return Err(Error::with_message(message));
+-    }
+-
+-    let permissions = status.permissions();
+-    let mode = permissions.mode();
+-    let mut target = OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(to.as_ref())?;
+-    if target.status()?.is_file() {
+-        target.set_permissions(permissions)?;
+-    }
+-    match copy_in_kernel(source.descriptor(), target.descriptor())? {
+-        0 => io::copy(&mut source, &mut target),
+-        count => Ok(count),
+-    }
++    let source = to_string(from)?;
++    let target = to_string(to.as_ref())?;
++    let answer = unsafe {
++        crate::os::windows::files::copy_file(source.as_ptr(), source.len(), target.as_ptr(), target.len())
++    };
++    to_unit(answer)?;
++    Ok(metadata(to.as_ref())?.len())
+ }

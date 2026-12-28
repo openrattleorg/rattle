@@ -26,6 +26,7 @@ use cli::arguments::Arguments;
 use cli::exports::Export;
 use cli::{disk, messages, steps, stored};
 use crates::Crate;
+use debug_info::DebugInfo;
 use jobs::Compiled;
 use limits::CRATES_PER_OPENING_THREAD;
 use link_versions::Versions;
@@ -76,14 +77,19 @@ fn build_listed<'a>(
     started: &'a Started,
     most_threads: usize,
 ) -> Result<(), String> {
-    let schedule = Schedule::new(arguments.limits, arguments.effort(), arguments.level());
+    let schedule = Schedule::new(
+        arguments.limits,
+        arguments.effort(),
+        arguments.level(),
+        arguments.has_debug_info,
+    );
     let mut build = Build::new();
     if pool.threads() == 1 {
         build.add_in_turn(schedule, listed, pool)?;
     } else {
         build.add_at_once(schedule, listed, pool, started, most_threads)?;
     }
-    steps::check_versions(&build.versions)?;
+    steps::check_versions(&build.versions, arguments.unwinds)?;
 
     match config::of(arguments).generator() {
         Generator::Baseline => link(arguments, joined(&build.own), build, pool)?,
@@ -95,10 +101,15 @@ fn build_listed<'a>(
             // This compiles the built crates too, so the size of the source doesn't tell its work.
             pool.grow(most_threads, started);
             pool.set_brief(false);
-            whole::write_executable(arguments, &build.bodies, pool)?;
+            // A build that unwinds has no proof to keep, and only the objects' optimizer leaves out its needless tests.
+            if arguments.platform.is_windows() || arguments.unwinds {
+                link_optimized(arguments, listed, build, pool)?;
+            } else {
+                whole::write_executable(arguments, &build.bodies, &build.debug_info, pool)?;
+            }
         }
     }
-    note_unproved()
+    note_unproved(arguments)
 }
 
 /// The sources share their copies.
@@ -112,7 +123,9 @@ fn specialize(
 ) -> Result<Object, String> {
     let (name, limits) = (arguments.crate_name, arguments.limits);
     let (own, below) = build.shelve_and_read(pool)?;
-    let (imported, afterward) = (stored::imported_items(&build.objects), Afterward::Exits);
+    let mut imported = stored::imported_items(&build.objects);
+    imported.extend(stored::crossing_items(&build.bodies));
+    let afterward = Afterward::Exits;
     match objects::compile_shelved(name, imported, own, &below, policy, limits, afterward, pool) {
         Ok(compiled) => bodies::noted(compiled, arguments.wants_notes()),
         Err(error) => Err(format!("error: {}", messages::build_error(&error, "main"))),
@@ -135,11 +148,34 @@ fn link(
 
     let mut objects = std::mem::replace(&mut build.objects, Vec::new());
     objects.push(stored::Input::Loaded(own));
+    let debug_info = std::mem::replace(&mut build.debug_info, DebugInfo::new());
 
     parallel::leave(pool, std::mem::replace(&mut build.bodies, Vec::new()));
     parallel::leave(pool, std::mem::replace(&mut build.exports, Vec::new()));
     parallel::leave(pool, vec![build]);
-    steps::link_inputs(arguments, objects, pool)
+    steps::link_inputs(arguments, objects, &debug_info, pool)
+}
+
+/// Compiles every crate at O3 and links the objects. Only that link can write a Windows program.
+#[never_panics]
+#[unconfined]
+fn link_optimized(
+    arguments: &Arguments<'_>,
+    listed: &[Crate<'_>],
+    mut build: Build,
+    pool: &Pool,
+) -> Result<(), String> {
+    let mut names = Vec::new();
+    for it in listed {
+        names.push(it.name);
+    }
+    let bodies = std::mem::replace(&mut build.bodies, Vec::new());
+    let objects = bodies::optimized(arguments, names, bodies, pool)?;
+    let mut inputs = Vec::new();
+    for object in objects {
+        inputs.push(stored::Input::Loaded(object));
+    }
+    steps::link_inputs(arguments, inputs, &build.debug_info, pool)
 }
 
 #[never_panics]
@@ -164,7 +200,10 @@ fn joined(objects: &[Object]) -> Object {
 
 #[never_panics]
 #[unconfined]
-fn note_unproved() -> Result<(), String> {
+fn note_unproved(arguments: &Arguments<'_>) -> Result<(), String> {
+    if arguments.platform.is_windows() {
+        return disk::note("this build checks no proof, and nothing models Windows, so nothing about this program is proved");
+    }
     disk::note("this build checks no proof, so no theorem covers it")
 }
 
@@ -181,6 +220,8 @@ struct Build {
     wanted: Vec<Vec<ItemId>>,
     /// In a dev build, what the built crates export.
     exports: Vec<Export>,
+    /// With `-g`, what debuggers are told of the sources' functions.
+    debug_info: DebugInfo,
 }
 
 /// What two threads make at once.
@@ -222,6 +263,7 @@ impl Build {
             bodies: Vec::new(),
             wanted: Vec::new(),
             exports: Vec::new(),
+            debug_info: DebugInfo::new(),
         }
     }
 
@@ -279,10 +321,14 @@ impl Build {
     #[never_panics]
     fn keep(&mut self, compiled: Compiled) {
         match compiled {
-            Compiled::Code(object) => self.own.push(object),
-            Compiled::ToOptimize(bodies, wanted) => {
+            Compiled::Code(object, debug_info) => {
+                self.own.push(object);
+                self.debug_info.append(debug_info);
+            }
+            Compiled::ToOptimize(bodies, wanted, debug_info) => {
                 self.bodies.push(bodies);
                 self.wanted.push(wanted);
+                self.debug_info.append(debug_info);
             }
             Compiled::Built(versions, object, export) => {
                 self.versions.push(versions);

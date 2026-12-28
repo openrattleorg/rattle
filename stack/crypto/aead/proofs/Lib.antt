@@ -1,0 +1,169 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The answers to the goals of src/ct.rt and src/aead.rt. The facts on lists are in Lists.antt, the padding and the
+-- string that Poly1305 reads in Pad.antt, and the loop of `ct::eq` in Ct.antt. ChaCha20 and Poly1305 are not
+-- proved here: their contracts, which //chacha20 and //poly1305 prove, are what `known` holds about each call.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Lists
+pub mod Pad
+pub mod Ct
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.aead.crate.needs use ct-eq-loop-i-preserved-goal, ct-eq-returns-clause-different-goal, aead-poly1305_key-loop-i-preserved-goal, aead-poly1305_key-returns-goal, aead-tag-returns-goal, aead-seal_in_place-returns-clause-sealed-goal, aead-seal-returns-clause-sealed-goal, aead-open-returns-clause-forged-goal, aead-open-returns-clause-opened-goal
+from Rattle.aead.crate.proofs.Ct use Alike, ext_alike, step
+from Rattle.aead.crate.proofs.Lists use ext_item, item_some, item_take, set_next
+from Rattle.aead.crate.proofs.Pad use finish_shape
+from Rattle.aead.specs use item, crypt, is_ok, mac, mac_data, otk, payload, sealed
+from Rattle.chacha20.specs use block
+from Rattle.poly1305.specs use pad16
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends, equal_clones
+from Rattle.core.specs.Numbers.Bits use little_endian
+from RattleGenerated.Prelude use [], false, true, ◌%◌, ◌++◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≡◌, ◌≢◌, ◌<◌, ◌^◌, ◌≤◌, ◌≥◌, List, ℕ, drop, length, take
+from native.List use length-set, length-take_of_le
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+pub ct-eq-loop-i-preserved {𝓁} : ct-eq-loop-i-preserved-goal {𝓁}
+ct-eq-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let small : known.len-3.result < 2 ^ 64 = rw (← known.wide_words.address_space) known.len-3.range in
+    let wrap : (known.loop-i.i + 1) % 2 ^ 64 ≡ known.loop-i.i + 1 =
+        omega only (small, known.loop-i-test.is) in
+    ( inv.0, inv.1, inv.2,
+      rw (known.diff.is, known.wide_words.address_space, wrap) (step known.args.a.now known.args.b.now known.loop-i.i known.loop-i.diff
+         known.element-a.value known.element-b.value known.element-a.is known.element-b.is inv.3) )
+
+pub ct-eq-returns-clause-different {𝓁} : ct-eq-returns-clause-different-goal {𝓁}
+ct-eq-returns-clause-different known = λ z.
+    let inv = known.loop-i.invariant in
+    let fin : known.loop-i.i ≡ known.len-3.result = omega (known.loop-i.is-between, known.loop-i-test.is) in
+    let zero : known.loop-i.diff ≡ 0 = grind only z in
+    ext_alike known.args.a.now known.args.b.now inv.2
+      (rw (← known.len-3.ensures.value, ← fin) (inv.3.0 zero))
+
+pub aead-poly1305_key-loop-i-preserved {𝓁} : aead-poly1305_key-loop-i-preserved-goal {𝓁}
+aead-poly1305_key-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let blk = known.block-block.result in
+    let lt : i < 32 = known.loop-i-test.is in
+    let wrap : (i + 1) % 2 ^ 64 ≡ i + 1 = omega only lt in
+    rw (known.wide_words.address_space, wrap)
+      ( length-set known.loop-i.one_time i known.element-block.value ∙ inv.0,
+        set_next known.loop-i.one_time blk i known.element-block.value (omega only (inv.0, lt))
+          (sym (item_some blk i known.element-block.value known.element-block.is)) inv.1 )
+
+pub aead-poly1305_key-returns {𝓁} : aead-poly1305_key-returns-goal {𝓁}
+unfolding otk
+aead-poly1305_key-returns known =
+    let inv = known.loop-i.invariant in
+    let blk = known.block-block.result in
+    let sp : blk ≡ block known.args.key.now 0 known.args.nonce.now = known.block-block.ensures.value in
+    let bl : length (block known.args.key.now 0 known.args.nonce.now) ≡ 64 =
+        subst (λ x. length x ≡ 64) sp known.block-block.range-length in
+    let fin : known.loop-i.i ≡ 32 = omega only (known.loop-i.is-between, known.loop-i-test.is) in
+    let tl : length (take 32 (block known.args.key.now 0 known.args.nonce.now)) ≡ 32 =
+        length-take_of_le 32 (block known.args.key.now 0 known.args.nonce.now) (omega only bl) in
+    ext_item known.loop-i.one_time (take 32 (block known.args.key.now 0 known.args.nonce.now))
+      (omega only (inv.0, tl))
+      (λ j hj. inv.1 j (omega only (hj, fin, inv.0)) ∙ ap (λ x. item x j) sp
+               ∙ sym (item_take 32 j (block known.args.key.now 0 known.args.nonce.now) (omega only (hj, inv.0))))
+
+-- The tag: the pieces that `Poly1305` is given, one after the other, are the string of 2.8.
+pub aead-tag-returns {𝓁} : aead-tag-returns-goal {𝓁}
+unfolding mac mac_data otk
+aead-tag-returns known =
+    let aad = known.args.aad.now in
+    let ct = known.args.ciphertext.now in
+    let K = known.poly1305_key.result in
+    let h0 = known.new-mac.ensures.value in
+    let h1 = known.update.ensures.value K [] h0 in
+    let h2 = known.pad_to_block.ensures.value K aad h1 in
+    let h3 = known.update-2.ensures.value K (aad ++ pad16 aad) h2 in
+    let h4 = known.pad_to_block-2.ensures.value K ((aad ++ pad16 aad) ++ ct) h3 in
+    let h5 = known.update-3.ensures.value K (((aad ++ pad16 aad) ++ ct) ++ pad16 ((aad ++ pad16 aad) ++ ct)) h4 in
+    let h6 = known.update-4.ensures.value K ((((aad ++ pad16 aad) ++ ct) ++ pad16 ((aad ++ pad16 aad) ++ ct)) ++ known.to_le_bytes-aad_len.result) h5 in
+    let fin = known.finish.ensures.value K (((((aad ++ pad16 aad) ++ ct) ++ pad16 ((aad ++ pad16 aad) ++ ct)) ++ known.to_le_bytes-aad_len.result) ++ known.to_le_bytes-text_len.result) h6 in
+    finish_shape aad ct known.to_le_bytes-aad_len.result known.to_le_bytes-text_len.result
+      (little_endian 8 (length aad)) (little_endian 8 (length ct)) K (otk known.args.key.now known.args.nonce.now)
+      known.finish.result
+      (known.to_le_bytes-aad_len.ensures.value ∙ ap (little_endian 8) known.len.ensures.value)
+      (known.to_le_bytes-text_len.ensures.value ∙ ap (little_endian 8) known.len-2.ensures.value)
+      known.poly1305_key.ensures.value fin
+
+pub aead-seal_in_place-returns-clause-sealed {𝓁} : aead-seal_in_place-returns-clause-sealed-goal {𝓁}
+unfolding sealed crypt
+aead-seal_in_place-returns-clause-sealed known =
+    λ small.
+    let old = known.args.buf.old in
+    let c = known.borrow.new in
+    let before : known.as_mut_slice.result.old ≡ old = known.as_mut_slice.ensures.before in
+    let lb : length known.as_mut_slice.result.old ≡ length old = ap (λ x. length x) before in
+    let ap1 = known.apply.ensures.ok (omega only (small, lb)) in
+    let cipher : c ≡ crypt known.args.key.now known.args.nonce.now old =
+        ap1.1 ∙ ap (crypt known.args.key.now known.args.nonce.now) before in
+    let after : known.borrow-as_mut_slice.new ≡ c = known.as_mut_slice.ensures.after ∙ known.end-value in
+    let tg : known.tag-t.result ≡ mac known.args.key.now known.args.nonce.now known.args.aad.now c =
+        known.tag-t.ensures.value ∙ ap (mac known.args.key.now known.args.nonce.now known.args.aad.now) (known.as_slice.ensures.value ∙ after) in
+    ( refl,
+      equal_appends known.extend_from_slice.ensures.value
+        ∙ ap (λ x. x ++ known.tag-t.result) after
+        ∙ ap (λ t. c ++ t) tg
+        ∙ ap (λ x. x ++ mac known.args.key.now known.args.nonce.now known.args.aad.now x) cipher )
+
+pub aead-seal-returns-clause-sealed {𝓁} : aead-seal-returns-clause-sealed-goal {𝓁}
+unfolding sealed payload is_ok
+aead-seal-returns-clause-sealed known =
+    λ small.
+    let pt = known.args.plaintext.now in
+    let b1 : known.borrow-extend_from_slice.new ≡ pt =
+        equal_appends known.extend_from_slice.ensures.value ∙ ap (λ x. x ++ pt) known.with_capacity-buf.ensures.value in
+    let sl = known.seal_in_place.ensures.sealed (omega only (small, ap (λ x. length x) b1)) in
+    elim known.match-seal_in_place.branch [
+      | inl way ↦
+          rw way.value-is
+            ( refl, sl.1 ∙ ap (λ x. sealed known.args.key.now known.args.nonce.now known.args.aad.now x) b1 )
+      | inr way ↦
+          let bad : false ≡ true = subst (λ x. is_ok x ≡ true) way.in-Err.is sl.0 in
+          absurd (cc bad)
+    ]
+
+pub aead-open-returns-clause-forged {𝓁} : aead-open-returns-clause-forged-goal {𝓁}
+unfolding is_ok
+aead-open-returns-clause-forged known =
+    λ big small differ.
+    let sl = known.args.sealed.now in
+    let b0 : known.to_vec-buf.result ≡ sl = equal_clones sl known.to_vec-buf.result known.to_vec-buf.ensures.value in
+    let r = known.open_in_place.ensures.forged
+        (subst (λ x. 16 ≤ length x) (sym b0) big)
+        (subst (λ x. length x - 16 ≤ 274877906880) (sym b0) small)
+        (subst (λ x. mac known.args.key.now known.args.nonce.now known.args.aad.now (take (length x - 16) x) ≢ drop (length x - 16) x) (sym b0) differ) in
+    elim known.match-open_in_place.branch [
+      | inl way ↦ absurd (cc (subst (λ x. is_ok x ≡ false) way.in-Ok.is r.0))
+      | inr way ↦ rw way.value-is refl
+    ]
+
+pub aead-open-returns-clause-opened {𝓁} : aead-open-returns-clause-opened-goal {𝓁}
+unfolding is_ok payload
+aead-open-returns-clause-opened known =
+    λ big small same.
+    let sl = known.args.sealed.now in
+    let b0 : known.to_vec-buf.result ≡ sl = equal_clones sl known.to_vec-buf.result known.to_vec-buf.ensures.value in
+    let r = known.open_in_place.ensures.opened
+        (subst (λ x. 16 ≤ length x) (sym b0) big)
+        (subst (λ x. length x - 16 ≤ 274877906880) (sym b0) small)
+        (subst (λ x. mac known.args.key.now known.args.nonce.now known.args.aad.now (take (length x - 16) x) ≡ drop (length x - 16) x) (sym b0) same) in
+    elim known.match-open_in_place.branch [
+      | inl way ↦
+          rw way.value-is
+            ( refl, r.1 ∙ ap (λ x. crypt known.args.key.now known.args.nonce.now (take (length x - 16) x)) b0 )
+      | inr way ↦
+          let bad : false ≡ true = subst (λ x. is_ok x ≡ true) way.in-Err.is r.0 in
+          absurd (cc bad)
+    ]

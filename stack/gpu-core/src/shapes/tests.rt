@@ -1,0 +1,246 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::*;
+
+#[derive(Clone, Copy)]
+struct ConvCase {
+    input: [usize; 4],
+    filter: [usize; 4],
+    pad: [usize; 2],
+    stride: [usize; 2],
+    dilation: [usize; 2],
+}
+
+impl ConvCase {
+    fn checked(&self) -> Result<Conv2dShape, ShapeError> {
+        Conv2dShape::new(self.input, self.filter, self.pad, self.stride, self.dilation)
+    }
+}
+
+const POINTWISE: ConvCase = ConvCase {
+    input: [1, 1, 1, 1], filter: [1, 1, 1, 1], pad: [0, 0], stride: [1, 1], dilation: [1, 1],
+};
+
+// Enumerate only origins where the last filter tap fits. This does not use the checked output shape.
+fn starts(input: usize, filter: usize, pad: usize, stride: usize, dilation: usize) -> Vec<usize> {
+    let end = input + pad + pad;
+    (0..end).step_by(stride).take_while(|&start: &usize| start + (filter - 1) * dilation < end).collect()
+}
+
+fn convolve(case: ConvCase, input: &[f32], filter: &[f32]) -> ([usize; 2], Vec<f64>) {
+    let [n, channels, h, w] = case.input;
+    let [filters, _, r, s] = case.filter;
+    let [ph, pw] = case.pad;
+    let [dy, dx] = case.dilation;
+    let ys = starts(h, r, ph, case.stride[0], dy);
+    let xs = starts(w, s, pw, case.stride[1], dx);
+    let mut output = Vec::new();
+    for batch in 0..n {
+        for k in 0..filters {
+            for &y in &ys {
+                for &x in &xs {
+                    let mut sum = 0.0;
+                    for c in 0..channels {
+                        for fy in 0..r {
+                            for fx in 0..s {
+                                let iy = y + dy * fy;
+                                let ix = x + dx * fx;
+                                if iy >= ph && iy - ph < h && ix >= pw && ix - pw < w {
+                                    let image = ((batch * channels + c) * h + iy - ph) * w + ix - pw;
+                                    let weight = ((k * channels + c) * r + fy) * s + fx;
+                                    sum += f64::from(input[image]) * f64::from(filter[weight]);
+                                }
+                            }
+                        }
+                    }
+                    output.push(sum);
+                }
+            }
+        }
+    }
+    ([ys.len(), xs.len()], output)
+}
+
+#[test]
+fn convolution_sizes_match_the_reference_for_1497_and_edge_cases() {
+    let cases = [
+        (ConvCase { input: [1, 1, 8, 8], filter: [2, 1, 3, 3], pad: [1, 1], ..POINTWISE }, [8, 8]),
+        (ConvCase { input: [1, 3, 9, 7], filter: [4, 3, 2, 5], pad: [1, 2], ..POINTWISE }, [10, 7]),
+        (ConvCase { input: [2, 2, 11, 13], filter: [3, 2, 3, 3], pad: [1, 1], stride: [2, 2], ..POINTWISE }, [6, 7]),
+        (ConvCase { input: [1, 2, 10, 12], filter: [3, 2, 3, 3], pad: [1, 2], dilation: [2, 2], ..POINTWISE }, [8, 12]),
+        (ConvCase { input: [1, 1, 7, 8], filter: [2, 1, 2, 3], pad: [0, 1], stride: [3, 2], dilation: [1, 2] }, [2, 3]),
+        (ConvCase { input: [2, 3, 2, 3], filter: [4, 3, 1, 1], ..POINTWISE }, [2, 3]),
+    ];
+    for (case, spatial) in cases {
+        let shape = case.checked().unwrap();
+        let image_size: usize = case.input.iter().product();
+        let filter_size: usize = case.filter.iter().product();
+        let image: Vec<f32> = (0..image_size).map(|i: usize| (i % 11) as f32 - 5.0).collect();
+        let weights: Vec<f32> = (0..filter_size).map(|i: usize| (i % 7) as f32 - 2.0).collect();
+        let (measured, output) = convolve(case, &image, &weights);
+        assert_eq!(measured, spatial);
+        assert_eq!(shape.output().dimensions(), [case.input[0], case.filter[0], spatial[0], spatial[1]]);
+        assert_eq!(shape.output().elements(), output.len());
+        assert_eq!(shape.padding(), case.pad);
+        assert_eq!(shape.stride(), case.stride);
+        assert_eq!(shape.dilation(), case.dilation);
+        assert_eq!(shape.input().view(&image).unwrap().bytes(), image_size * 4);
+        assert_eq!(shape.filter().view(&weights).unwrap().bytes(), filter_size * 4);
+        assert_eq!(shape.output().view(&output).unwrap().bytes(), output.len() * 8);
+    }
+}
+
+#[test]
+fn cross_correlation_uses_filter_order_and_zero_padding() {
+    let case = ConvCase { input: [1, 1, 1, 3], filter: [1, 1, 1, 2], pad: [0, 1], ..POINTWISE };
+    let (spatial, output) = convolve(case, &[1.0, 2.0, 4.0], &[3.0, 10.0]);
+    assert_eq!(spatial, [1, 4]);
+    assert_eq!(output, [10.0, 23.0, 46.0, 12.0]);
+    assert_eq!(case.checked().unwrap().output().elements(), output.len());
+
+    let case = ConvCase { input: [2, 2, 1, 2], filter: [2, 2, 1, 1], ..POINTWISE };
+    let (spatial, output) = convolve(case, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[2.0, 3.0, -1.0, 4.0]);
+    assert_eq!(spatial, [1, 2]);
+    assert_eq!(output, [11.0, 16.0, 11.0, 14.0, 31.0, 36.0, 23.0, 26.0]);
+    assert_eq!(case.checked().unwrap().output().elements(), output.len());
+}
+
+#[test]
+fn dimensions_and_spatial_parameters_fit_the_descriptor() {
+    let limit = i32::MAX as usize;
+    let beyond = limit + 1;
+    for (value, zero) in [(0, true), (beyond, false)] {
+        let bad = |field: &'static str| if zero {
+            ShapeError::Zero { field }
+        } else {
+            ShapeError::OutOfRange { field, value }
+        };
+        for (at, &field) in ["n", "c", "h", "w"].iter().enumerate() {
+            let mut case = POINTWISE;
+            case.input[at] = value;
+            assert_eq!(case.checked(), Err(bad(field)));
+        }
+        for (at, &field) in ["k", "filter_c", "r", "s"].iter().enumerate() {
+            let mut case = POINTWISE;
+            case.filter[at] = value;
+            assert_eq!(case.checked(), Err(bad(field)));
+        }
+        for (axis, &field) in ["stride_h", "stride_w"].iter().enumerate() {
+            let mut case = POINTWISE;
+            case.stride[axis] = value;
+            assert_eq!(case.checked(), Err(bad(field)));
+        }
+        for (axis, &field) in ["dilation_h", "dilation_w"].iter().enumerate() {
+            let mut case = POINTWISE;
+            case.dilation[axis] = value;
+            assert_eq!(case.checked(), Err(bad(field)));
+        }
+        assert_eq!(GemmShape::new(value, 1, 1), Err(bad("m")));
+        assert_eq!(GemmShape::new(1, value, 1), Err(bad("n")));
+        assert_eq!(GemmShape::new(1, 1, value), Err(bad("k")));
+    }
+    for (axis, &field) in ["pad_h", "pad_w"].iter().enumerate() {
+        let mut case = POINTWISE;
+        case.pad[axis] = beyond;
+        assert_eq!(case.checked(), Err(ShapeError::OutOfRange { field, value: beyond }));
+    }
+    let at_limit = ConvCase { pad: [limit, 0], stride: [limit, limit], dilation: [1, limit], ..POINTWISE };
+    if usize::BITS > 32 {
+        assert_eq!(at_limit.checked().unwrap().output().dimensions(), [1, 1, 3, 1]);
+        assert_eq!(GemmShape::new(1, 1, limit).unwrap().a().leading_dimension(), limit);
+    }
+}
+
+#[test]
+fn convolution_refuses_mismatched_channels_and_invalid_extents() {
+    let different = ConvCase { filter: [1, 2, 1, 1], ..POINTWISE };
+    assert_eq!(different.checked(), Err(ShapeError::WrongLength { field: "filter channels", value: 2, expected: 1 }));
+    let larger = ConvCase { input: [1, 1, 1, 4], filter: [1, 1, 1, 3], dilation: [1, 2], ..POINTWISE };
+    assert_eq!(larger.checked(), Err(ShapeError::FilterTooLarge { axis: "output width", effective: 5, padded: 4 }));
+    let exact = ConvCase { input: [1, 1, 1, 5], ..larger };
+    assert_eq!(exact.checked().unwrap().output().dimensions(), [1, 1, 1, 1]);
+    let too_wide = ConvCase { pad: [0, i32::MAX as usize / 2 + 1], ..POINTWISE };
+    assert_eq!(too_wide.checked(), Err(ShapeError::OutOfRange { field: "output width", value: i32::MAX as usize + 2 }));
+}
+
+#[test]
+fn contiguous_strides_and_storage_sizes_are_checked() {
+    let limit = i32::MAX as usize;
+    let at_limit = ConvCase { input: [1, 1, limit, 1], stride: [limit, 1], ..POINTWISE };
+    if usize::BITS > 32 {
+        assert_eq!(at_limit.checked().unwrap().input().strides(), [limit, limit, 1, 1]);
+        // All four dimensions fit an int, but a derived batch stride does not.
+        let off = ConvCase { input: [1, 1, limit, 2], ..at_limit };
+        assert_eq!(off.checked(), Err(ShapeError::OutOfRange { field: "input", value: 2 * limit }));
+        let bytes = ConvCase { input: [3, 1, limit, limit], stride: [limit, limit], ..POINTWISE };
+        assert_eq!(bytes.checked(), Err(ShapeError::Overflow { field: "input", left: 3 * limit * limit, right: 4 }));
+        let elements = ConvCase { input: [5, 1, limit, limit], ..bytes };
+        assert_eq!(elements.checked(), Err(ShapeError::Overflow { field: "input", left: 5, right: limit * limit }));
+        let huge = GemmShape::new(limit, limit, 1).unwrap();
+        assert_eq!(huge.c().byte_len::<f32>(), Ok(limit * limit * 4));
+        assert_eq!(huge.c().byte_len::<f64>(), Err(ShapeError::Overflow { field: "C", left: limit * limit, right: 8 }));
+    }
+}
+
+#[test]
+fn checked_arithmetic_reports_the_operands() {
+    let max = usize::MAX;
+    assert_eq!(add("extent", max, 1), Err(ShapeError::Overflow { field: "extent", left: max, right: 1 }));
+    assert_eq!(product("elements", max, 2), Err(ShapeError::Overflow { field: "elements", left: max, right: 2 }));
+    let rows = max / 16 + 1;
+    assert_eq!(RowMajor::new::<[u32; 4]>("matrix", rows, 1),
+               Err(ShapeError::Overflow { field: "matrix", left: rows, right: 16 }));
+}
+
+fn nchw(view: &View<'_, f32, Tensor4<Nchw>>) -> [usize; 4] { view.layout().strides() }
+fn kcrs(view: &View<'_, f32, Tensor4<Kcrs>>) -> [usize; 4] { view.layout().strides() }
+
+#[test]
+fn typed_views_require_the_exact_number_of_elements() {
+    let shape = Conv2dShape::new([1, 2, 3, 4], [3, 2, 2, 2], [0, 0], [1, 1], [1, 1]).unwrap();
+    let data = [1.0f32; 24];
+    let input = shape.input().view(&data).unwrap();
+    assert_eq!(nchw(&input), [24, 12, 4, 1]);
+    assert_eq!(input.data(), &data);
+    assert_eq!(kcrs(&shape.filter().view(&data).unwrap()), [8, 4, 2, 1]);
+    assert_eq!(nchw(&shape.output().view(&data[..18]).unwrap()), [18, 6, 3, 1]);
+    assert_eq!(shape.input().view(&data[..23]).unwrap_err(), ShapeError::WrongLength { field: "input", value: 23, expected: 24 });
+    assert_eq!(shape.output().view(&data[..19]).unwrap_err(), ShapeError::WrongLength { field: "output", value: 19, expected: 18 });
+    assert_eq!(shape.filter().view(&[(); 24]).unwrap_err(), ShapeError::Zero { field: "element size" });
+}
+
+fn matmul(left: &[f32], right: &[f32], m: usize, n: usize, k: usize) -> Vec<f64> {
+    let mut output = Vec::new();
+    for row in left.chunks_exact(k).take(m) {
+        for column in 0..n {
+            let mut sum = 0.0;
+            for (&a, b) in row.iter().zip(right.iter().skip(column).step_by(n)) {
+                sum += f64::from(a) * f64::from(*b);
+            }
+            output.push(sum);
+        }
+    }
+    output
+}
+
+#[test]
+fn gemm_views_match_a_rectangular_product_and_a_single_cell() {
+    let shape = GemmShape::new(2, 4, 3).unwrap();
+    assert_eq!(shape.a().dimensions(), [2, 3]);
+    assert_eq!(shape.b().dimensions(), [3, 4]);
+    assert_eq!(shape.c().dimensions(), [2, 4]);
+    assert_eq!([shape.a().leading_dimension(), shape.b().leading_dimension(), shape.c().leading_dimension()], [3, 4, 4]);
+    assert_eq!(shape.a().byte_len::<u16>(), Ok(12));
+    assert_eq!(shape.b().byte_len::<u16>(), Ok(24));
+    assert_eq!(shape.c().byte_len::<f32>(), Ok(32));
+    let a = shape.a().view(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    let b = shape.b().view(&[1.0f32, 0.0, -1.0, 2.0, 2.0, 5.0, 0.0, 2.0, 3.0, 1.0, 2.0, 1.0]).unwrap();
+    let output = matmul(a.data(), b.data(), 2, 4, 3);
+    assert_eq!(output, [14.0, 13.0, 5.0, 9.0, 32.0, 31.0, 8.0, 24.0]);
+    assert_eq!(shape.c().view(&output).unwrap().bytes(), 64);
+    assert_eq!(shape.c().view(&output[..7]).unwrap_err(), ShapeError::WrongLength { field: "C", value: 7, expected: 8 });
+    assert_eq!(GemmShape::new(1, 1, 1).unwrap().c().view(&matmul(&[3.0], &[-2.0], 1, 1, 1)).unwrap().data(), &[-6.0]);
+}

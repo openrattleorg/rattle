@@ -1,0 +1,290 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Facts on the bytes, the blocks and the accumulator of RFC 8439's Poly1305 in specs/, which the answers of
+-- `Poly1305`'s methods use. The facts on the buffer follow those of sha512/proofs/Message.antt.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.poly1305.specs use Holds, P, accumulate, block, key_r, le_bytes, le_bytes_to_num, pad16, value
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use cond
+from native.List use
+    drop, drop-append, drop-append_of_le, drop-take, drop_of_length-le, length, length-append, length-take_of_le,
+    replicate, set, take, take-append_of_le, take-take, take_left, take_of_length-le
+from native.Nat use add-mul-mod_self_left
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `u128::from_le_bytes` reads bytes as le_bytes_to_num does (2.5.1).
+pub of_little_endian-is : (l : List ℕ) → of_little_endian l ≡ le_bytes_to_num l
+of_little_endian-is [] = refl
+of_little_endian-is (b ∷ l) = ap (λ v. b + 256 * v) (of_little_endian-is l)
+
+-- `u128::to_le_bytes` writes a number's low bytes as le_bytes does (2.5.1, num_to_16_le_bytes).
+pub little_endian-is : (count n : ℕ) → little_endian count n ≡ le_bytes count n
+little_endian-is zero n = refl
+little_endian-is (suc count) n = ap (λ l. n % 256 ∷ l) (little_endian-is count (n / 256))
+
+-- ---- Bytes as a number
+
+-- The bytes after B count 256^(length B) times more.
+pub le-append : (B C : List ℕ) → le_bytes_to_num (B ++ C) ≡ le_bytes_to_num B + 256 ^ length B * le_bytes_to_num C
+le-append [] C = omega
+le-append (b ∷ B) C =
+    let x = le_bytes_to_num B in
+    let y = le_bytes_to_num C in
+    let n = 256 ^ length B in
+    let up : 256 ^ suc (length B) ≡ 256 * n = grind in
+    let poly : b + 256 * (x + n * y) ≡ b + 256 * x + 256 * n * y = grind in
+    ap (λ v. b + 256 * v) (le-append B C) ∙ poly ∙ ap (λ k. b + 256 * x + k * y) (sym up)
+
+-- Zero bytes add nothing.
+le-replicate : (k : ℕ) → le_bytes_to_num (replicate k 0) ≡ 0
+unfolding replicate
+le-replicate zero = refl
+le-replicate (suc k) = omega (le-replicate k)
+
+-- Zero bytes at the end add nothing.
+pub le-zeros : (B : List ℕ) (k : ℕ) → le_bytes_to_num (B ++ replicate k 0) ≡ le_bytes_to_num B
+le-zeros B k =
+    le-append B (replicate k 0) ∙ ap (λ v. le_bytes_to_num B + 256 ^ length B * v) (le-replicate k) ∙ omega
+
+-- A whole block with the byte 1 after it (2.5.1): its 2^128 is the code's 2^24 above limb 4, at 2^104.
+pub le-full : (B : List ℕ) → length B ≡ 16 → le_bytes_to_num (B ++ [ 1 ]) ≡ le_bytes_to_num B + 16777216 * 2 ^ 104
+le-full B len = le-append B [ 1 ] ∙ rw len (omega)
+
+-- ---- The accumulator
+
+-- One more step of 2.5.1 from an accumulator h that is only equal to the RFC's modulo p: `a += n` then
+-- `a = (r * a) % p` give the same.
+pub mod-step : (h x r : ℕ) → (h + x) * r % P ≡ r * (h % P + x) % P
+mod-step h x r =
+    let u = h % P in
+    let q = h / P in
+    let split : h ≡ u + P * q = omega in
+    let poly : (u q : ℕ) → (u + P * q + x) * r ≡ r * (u + x) + P * (q * r) = λ u q. grind in
+    ap (λ v. (v + x) * r % P) split
+    ∙ ap (◌% P) (poly u q)
+    ∙ add-mul-mod_self_left (r * (u + x)) P (q * r)
+
+-- The block `block` takes, as a step of the accumulator.
+pub acc-step : (R a : ℕ) (M : List ℕ) (i : ℕ) (h r B : List ℕ)
+    → value h % P ≡ accumulate R a M i
+    → value r ≡ R
+    → B ≡ block M i
+    → length B ≡ 16
+    → (value h + le_bytes_to_num B + 16777216 * 2 ^ 104) * value r % P ≡ accumulate R a M (suc i)
+acc-step R a M i h r B acc vr is len =
+    let one : value h + le_bytes_to_num B + 16777216 * 2 ^ 104 ≡ value h + le_bytes_to_num (B ++ [ 1 ]) =
+        omega (le-full B len) in
+    ap (λ v. v * value r % P) one
+    ∙ mod-step (value h) (le_bytes_to_num (B ++ [ 1 ])) (value r)
+    ∙ ap (λ v. v * (value h % P + le_bytes_to_num (B ++ [ 1 ])) % P) vr
+    ∙ ap (λ v. R * (v + le_bytes_to_num (B ++ [ 1 ])) % P) acc
+    ∙ ap (λ b. R * (accumulate R a M i + le_bytes_to_num (b ++ [ 1 ])) % P) is
+
+-- 2.5.1: the accumulator after one more block, which starts d bytes in.
+pub acc-next : (R a : ℕ) (M : List ℕ) (d e : ℕ)
+    → d % 16 ≡ 0
+    → e ≡ d + 16
+    → accumulate R a M (suc (d / 16)) ≡ accumulate R a M (e / 16)
+acc-next R a M d e whole more =
+    let up : e / 16 ≡ suc (d / 16) = omega (whole, more) in
+    sym (ap (accumulate R a M) up)
+
+-- The first n blocks of a message are those of any message that starts with the same 16n bytes.
+pub acc-prefix : (R a : ℕ) (M X : List ℕ) (n : ℕ) → 16 * n ≤ length M → accumulate R a (M ++ X) n ≡ accumulate R a M n
+acc-prefix R a M X zero le = refl
+acc-prefix R a M X (suc n) le =
+    let rest : 16 ≤ length (drop (16 * n) M) = rw (native.List.length-drop (16 * n) M) (omega le) in
+    let same : take 16 (drop (16 * n) (M ++ X)) ≡ take 16 (drop (16 * n) M) =
+      ap (take 16) (drop-append_of_le (16 * n) M X (omega le))
+      ∙ take-append_of_le 16 (drop (16 * n) M) X rest in
+    ap (λ v. R * (v + le_bytes_to_num (take 16 (drop (16 * n) (M ++ X)) ++ [ 1 ])) % P) (acc-prefix R a M X n (omega le))
+    ∙ ap (λ b. R * (accumulate R a M n + le_bytes_to_num (b ++ [ 1 ])) % P) same
+
+-- After whole blocks A, the accumulator goes on from that of A.
+pub acc-shift : (R a : ℕ) (A X : List ℕ) (k n : ℕ)
+    → length A ≡ 16 * k
+    → accumulate R a (A ++ X) (k + n) ≡ accumulate R (accumulate R a A k) X n
+acc-shift R a A X k zero len =
+    let none : k + 0 ≡ k = omega in
+    ap (accumulate R a (A ++ X)) none ∙ acc-prefix R a A X k (omega len)
+acc-shift R a A X k (suc n) len =
+    let up : k + suc n ≡ suc (k + n) = omega in
+    let past : 16 * (k + n) - length A ≡ 16 * n = omega len in
+    let at : drop (16 * (k + n)) (A ++ X) ≡ drop (16 * n) X =
+      drop-append (16 * (k + n)) A X
+      ∙ rw (drop_of_length-le A {i = 16 * (k + n)} (omega len), past) refl in
+    ap (accumulate R a (A ++ X)) up
+    ∙ ap (λ v. R * (v + le_bytes_to_num (take 16 (drop (16 * (k + n)) (A ++ X)) ++ [ 1 ])) % P)
+        (acc-shift R a A X k n len)
+    ∙ ap (λ d. R * (accumulate R (accumulate R a A k) X n + le_bytes_to_num (take 16 d ++ [ 1 ])) % P) at
+
+-- ---- The buffer of `Poly1305`
+
+-- The bytes T written at u of a buffer B: its first u + length T bytes are B's first u, then T.
+pub write-in : (B T : List ℕ) (u : ℕ)
+    → u + length T ≤ length B
+    → take (u + length T) ((take u (take (u + length T) B) ++ T) ++ drop (u + length T) B) ≡ take u B ++ T
+write-in B T u fits =
+    let small : min u (u + length T) ≡ u = omega in
+    let front : take u (take (u + length T) B) ≡ take u B =
+      take-take u (u + length T) B ∙ ap (λ k. take k B) small in
+    let lenX : length (take u B ++ T) ≡ u + length T =
+      length-append (take u B) T ∙ ap (◌+ length T) (length-take_of_le u B (omega fits)) in
+    ap (λ x. take (u + length T) ((x ++ T) ++ drop (u + length T) B)) front
+    ∙ ap (λ k. take k ((take u B ++ T) ++ drop (u + length T) B)) (sym lenX)
+    ∙ take_left (take u B ++ T) (drop (u + length T) B)
+
+-- A block of the whole blocks at the front of a list is a block of the list.
+pub block-of-front :
+    (D : List ℕ) (d E : ℕ) → d + 16 ≤ E → take 16 (drop d (take E D)) ≡ take 16 (drop d D)
+block-of-front D d E room =
+    let fewer : min 16 (E - d) ≡ 16 = omega room in
+    ap (take 16) (drop-take d E D)
+    ∙ take-take 16 (E - d) (drop d D)
+    ∙ ap (λ k. take k (drop d D)) fewer
+
+-- A piece that leaves the block unfinished: the accumulator stays, and the piece joins the buffer.
+pub update-keeps : (key m D r h B0 B1 : List ℕ) (s u0 : ℕ)
+    → Holds key r s h B0 u0 m
+    → length B0 ≡ 16
+    → u0 + length D < 16
+    → B1 ≡ (take u0 (take (u0 + length D) B0) ++ D) ++ drop (u0 + length D) B0
+    → Holds key r s h B1 (u0 + length D) (m ++ D)
+update-keeps key m D r h B0 B1 s u0 holds lenB small written =
+    let q = length m / 16 in
+    let fits : 16 * q ≤ length m = omega in
+    let same : length (m ++ D) / 16 ≡ q = omega (length-append m D, holds.3, small) in
+    (holds.0,
+      holds.1,
+      holds.2 ∙ sym (acc-prefix (key_r key) 0 m D q fits) ∙ ap (accumulate (key_r key) 0 (m ++ D)) (sym same),
+      omega (holds.3, length-append m D, small),
+      ap (take (u0 + length D)) written
+        ∙ write-in B0 D u0 (omega (lenB, small))
+        ∙ ap (◌++ D) holds.4
+        ∙ sym (drop-append_of_le (16 * q) m D fits)
+        ∙ ap (λ k. drop (16 * k) (m ++ D)) (sym same))
+
+-- A piece that finishes the block in the buffer: the buffer is then the next block, after an accumulator that is
+-- still the RFC's.
+pub update-fills : (key m D r h B0 B1 : List ℕ) (s u0 t : ℕ)
+    → Holds key r s h B0 u0 m
+    → length B0 ≡ 16
+    → length B1 ≡ 16
+    → u0 + t ≡ 16
+    → t ≤ length D
+    → B1 ≡ (take u0 (take (u0 + t) B0) ++ take t D) ++ drop (u0 + t) B0
+    → (B1 ≡ block (m ++ take t D) (length m / 16))
+      × (value h % P ≡ accumulate (key_r key) 0 (m ++ take t D) (length m / 16))
+update-fills key m D r h B0 B1 s u0 t holds lenB0 lenB1 full enough written =
+    let q = length m / 16 in
+    let T = take t D in
+    let lenT : length T ≡ t = length-take_of_le t D enough in
+    let fits : 16 * q ≤ length m = omega in
+    let written' : B1 ≡ (take u0 (take (u0 + length T) B0) ++ T) ++ drop (u0 + length T) B0 =
+      written ∙ ap (λ k. (take u0 (take (u0 + k) B0) ++ T) ++ drop (u0 + k) B0) (sym lenT) in
+    let short : length B1 ≤ u0 + length T = omega (lenB1, lenT, full) in
+    let whole : B1 ≡ take u0 B0 ++ T =
+      sym (take_of_length-le B1 {i = u0 + length T} short)
+      ∙ ap (take (u0 + length T)) written'
+      ∙ write-in B0 T u0 (omega (lenB0, lenT, full)) in
+    let blk : take 16 (drop (16 * q) (m ++ T)) ≡ B1 =
+      ap (take 16) (drop-append_of_le (16 * q) m T fits ∙ ap (◌++ T) (sym holds.4))
+      ∙ take_of_length-le (take u0 B0 ++ T) {i = 16}
+          (omega (length-append (take u0 B0) T, length-take_of_le u0 B0 (omega (holds.3, lenB0)), lenT, full))
+      ∙ sym whole in
+    (sym blk, holds.2 ∙ sym (acc-prefix (key_r key) 0 m T q fits))
+
+-- After whole blocks A, whose accumulator is a0, the rest D1 of the message: the whole blocks of D1 and the
+-- bytes after them are those of the message.
+pub update-ends : (R a0 : ℕ) (m D A D1 : List ℕ) (a : ℕ)
+    → m ++ D ≡ A ++ D1
+    → length A ≡ 16 * a
+    → a0 ≡ accumulate R 0 A a
+    → (accumulate R a0 D1 ((length D1 - length D1 % 16) / 16) ≡ accumulate R 0 (m ++ D) (length (m ++ D) / 16))
+      × (drop (length D1 - length D1 % 16) D1 ≡ drop (16 * (length (m ++ D) / 16)) (m ++ D))
+update-ends R a0 m D A D1 a whole lenA start =
+    let E = length D1 - length D1 % 16 in
+    let n = 16 * (length (m ++ D) / 16) in
+    let total : length (m ++ D) ≡ 16 * a + length D1 =
+      ap length whole ∙ length-append A D1 ∙ ap (◌+ length D1) lenA in
+    let count : length (m ++ D) / 16 ≡ a + E / 16 = omega total in
+    let skip : n - length A ≡ E = omega (total, lenA) in
+    let acc : accumulate R 0 (m ++ D) (length (m ++ D) / 16) ≡ accumulate R a0 D1 (E / 16) =
+      ap (accumulate R 0 (m ++ D)) count
+      ∙ ap (λ M. accumulate R 0 M (a + E / 16)) whole
+      ∙ acc-shift R 0 A D1 a (E / 16) lenA
+      ∙ ap (λ x. accumulate R x D1 (E / 16)) (sym start) in
+    let kept : drop n (m ++ D) ≡ drop E D1 =
+      ap (drop n) whole
+      ∙ drop-append n A D1
+      ∙ rw (drop_of_length-le A {i = n} (omega (total, lenA)), skip) refl in
+    (sym acc, sym kept)
+
+-- ---- `Poly1305::pad_to_block`
+
+-- 2.8, pad16: zeros up to the next multiple of 16 bytes...
+pub pad16-short : (x : List ℕ) → 0 < length x % 16 → pad16 x ≡ replicate (16 - length x % 16) 0
+pad16-short x some =
+    ap (λ b. cond b [] (replicate (16 - length x % 16) 0))
+      ((eqb-eq-false_iff (length x % 16) 0).1 (λ e. absurd (omega (e, some))))
+
+-- ... and none at a multiple of 16.
+pub pad16-none : (x : List ℕ) → length x % 16 ≡ 0 → pad16 x ≡ []
+pad16-none x none =
+    ap (λ b. cond b [] (replicate (16 - length x % 16) 0)) ((eqb-eq-true_iff (length x % 16) 0).1 none)
+
+-- ---- `Poly1305::finish`
+
+-- The low bytes of a number do not see what is above them.
+pub le_bytes-add : (c n k : ℕ) → le_bytes c (n + 256 ^ c * k) ≡ le_bytes c n
+le_bytes-add zero n k = refl
+le_bytes-add (suc c) n k =
+    let N = 256 ^ c in
+    let big : n + 256 ^ suc c * k ≡ n + 256 * (N * k) = grind in
+    let low : (n + 256 * (N * k)) % 256 ≡ n % 256 = omega in
+    let high : (n + 256 * (N * k)) / 256 ≡ n / 256 + N * k = omega in
+    ap (le_bytes (suc c)) big
+    ∙ ap (λ v. v ∷ le_bytes c ((n + 256 * (N * k)) / 256)) low
+    ∙ ap (λ v. n % 256 ∷ le_bytes c v) high
+    ∙ ap (λ l. n % 256 ∷ l) (le_bytes-add c (n / 256) k)
+
+-- A byte y written over the one after T.
+set-after : (T Z : List ℕ) (x y : ℕ) → set (T ++ (x ∷ Z)) (length T) y ≡ T ++ (y ∷ Z)
+set-after [] Z x y = refl
+set-after (t ∷ T) Z x y = ap (λ l. t ∷ l) (set-after T Z x y)
+
+-- The last, short block of `finish`: the bytes T of the buffer, then zeros with the byte 1 written over the first.
+-- As a number it is T with the byte 1 after it (2.5: "the block is ... padded with a 1 byte").
+pub last-block : (T : List ℕ) (u : ℕ)
+    → length T ≡ u
+    → u < 16
+    → le_bytes_to_num (set (T ++ replicate (16 - u) 0) u 1) ≡ le_bytes_to_num (T ++ [ 1 ])
+unfolding replicate
+last-block T u len lt =
+    let rep : 16 - u ≡ suc (15 - u) = omega lt in
+    let Z = replicate (15 - u) 0 in
+    let zero-first : T ++ replicate (16 - u) 0 ≡ T ++ (0 ∷ Z) = ap (λ k. T ++ replicate k 0) rep in
+    ap (λ l. le_bytes_to_num (set l u 1)) zero-first
+    ∙ ap (λ k. le_bytes_to_num (set (T ++ (0 ∷ Z)) k 1)) (sym len)
+    ∙ ap le_bytes_to_num (set-after T Z 0 1)
+    ∙ ap le_bytes_to_num (sym (append_assoc T [ 1 ] Z))
+    ∙ le-zeros (T ++ [ 1 ]) (15 - u)
+
+-- The last, short block T as a step of the accumulator: the byte 1 after it, and nothing above the block.
+pub acc-last : (R a : ℕ) (M : List ℕ) (i : ℕ) (h r B T : List ℕ)
+    → value h % P ≡ accumulate R a M i
+    → value r ≡ R
+    → T ≡ block M i
+    → le_bytes_to_num B ≡ le_bytes_to_num (T ++ [ 1 ])
+    → (value h + le_bytes_to_num B + 0 * 2 ^ 104) * value r % P ≡ accumulate R a M (suc i)
+acc-last R a M i h r B T acc vr is le =
+    let one : value h + le_bytes_to_num B + 0 * 2 ^ 104 ≡ value h + le_bytes_to_num (T ++ [ 1 ]) = omega (le) in
+    ap (λ v. v * value r % P) one
+    ∙ mod-step (value h) (le_bytes_to_num (T ++ [ 1 ])) (value r)
+    ∙ ap (λ v. v * (value h % P + le_bytes_to_num (T ++ [ 1 ])) % P) vr
+    ∙ ap (λ v. R * (v + le_bytes_to_num (T ++ [ 1 ])) % P) acc
+    ∙ ap (λ b. R * (accumulate R a M i + le_bytes_to_num (b ++ [ 1 ])) % P) is

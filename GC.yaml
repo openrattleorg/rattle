@@ -1,0 +1,81 @@
+# What the collector removes from GitHub Actions on its own, so no one clears
+# the run queue by hand (owner, 22 Dec 2026). All pull requests and main share
+# the free runners (.github/ci-budget.yaml says how many); a run nobody waits for still stands in the queue ahead of
+# every pull request's checks.
+#
+# One collector reads this file: .github/scripts/ci_queue.py sweep. Each rule
+# below names the test that proves it (test_ci_queue.GcYaml fails a rule with no test, a
+# limit the collector does not read, or a collector rule this file lacks).
+schema: gc-v1
+document: GC
+purpose: "What the collector removes from GitHub Actions on its own, so no one clears the run queue by hand."
+enforced_by: "root_yaml.py (shape); test_ci_queue.GcYaml (each rule has a test, each limit is read, each removed kind has a rule)"
+row_shapes:
+  rules: [id, removes, action, test]
+  schedulers: [id, where, runs]
+collector: .github/scripts/ci_queue.py sweep
+# The sweep job waits in the queue it sweeps, so desktops run the same
+# collector too. A sweep is idempotent: any number of them at once is fine.
+schedulers:
+  - id: actions
+    where: .github/workflows/ci-sweep.yml
+    runs: every ten minutes and when a pull request closes
+  - id: maintainer-desktops
+    where: tools/gc/gc.py install, on any core maintainer's macOS, Linux or Windows desktop
+    runs: every five minutes, with a fine-grained token limited to this repository's Actions (never the gh login); fork contributors cannot cancel runs and need nothing
+limits:
+  # GITHUB_TOKEN has 1000 API calls an hour for the whole repository, and the
+  # merge bot spends from the same budget.
+  max_cancels: 100
+  max_job_reads: 30
+  max_cache_deletes: 20
+  settle_seconds: 20
+  # A pull request opened or pushed a moment ago may not be listed yet.
+  pull_grace_minutes: 10
+  # upstream-sync starts the gate on its branch just before it opens the PR.
+  branch_grace_minutes: 30
+  # A default-setup scan run older than this is one GitHub never queued: it
+  # cannot be cancelled, holds no runner, and is passed over.
+  ghost_after_hours: 24
+  # A run queued this long with no job at all is one GitHub lost; the sweep
+  # reads the jobs of only the oldest few such runs and fails when one has none.
+  orphan_after_minutes: 60
+  max_orphan_reads: 5
+rules:
+  - id: closed-pr-runs
+    removes: runs of a pull request that is closed
+    action: cancel, then force-cancel if it still waits
+    test: test_a_closed_pull_requests_runs_are_cancelled
+  - id: stale-head-runs
+    removes: runs whose commit is no longer the head of an open pull request, past pull_grace_minutes
+    action: cancel, then force-cancel if it still waits
+    test: test_a_commit_no_pull_request_has_waits_out_the_grace_period
+  - id: main-superseded
+    removes: a run on main that has not started while a newer run of the same workflow waits
+    action: cancel
+    test: test_on_main_an_older_run_that_has_not_started_is_cancelled
+  - id: orphan-branch-runs
+    removes: runs on a branch of this repository with no open pull request, past branch_grace_minutes; of the dispatched ones only the gates antt.yml and trusted-base.yml
+    action: cancel
+    test: test_a_branch_without_an_open_pull_request_runs_nothing
+  - id: dropped-queue-runs
+    removes: runs on a branch of the merge queue (gh-readonly-queue/) whose commit is no longer in it; the queue builds a new one when a change ahead leaves
+    action: cancel, then force-cancel if it still waits
+    test: test_a_run_for_a_commit_the_merge_queue_dropped_is_cancelled
+  - id: code-scanning-default-runs
+    removes: runs of GitHub's code scanning default setup (event dynamic, path dynamic/github-code-scanning), which is off; code scanning is codeql.yml
+    action: force-cancel at once (a plain cancel does nothing to them); one older than ghost_after_hours GitHub never queued, answers 409 and is passed over
+    test: test_default_setup_code_scanning_runs_are_force_cancelled
+  - id: closed-pr-caches
+    removes: Actions caches of a pull request that is no longer open (ref refs/pull/N/merge), which push main's caches out of the 10 GB
+    action: delete
+    test: test_caches_of_closed_pull_requests_are_deleted
+never:
+  - a run of an open pull request's head commit
+  - a run on main that has started (the merge bot needs finished runs of main)
+  - the newest run of each workflow on main, and a dispatched run on main
+  - scheduled runs, runs started by another run, and runs for issues and comments
+  - any other dispatched run, such as check-branch.yml or bootstrap.yml on a branch without a pull request; whoever started it waits for it
+  - a run for a commit that is in the merge queue, or any run of the queue when GitHub does not say what is in it
+  - the sweep's own run
+  - a cache of main or of an open pull request

@@ -1,6 +1,7 @@
 # The stack's cloud lane (#70): builds the notes example's container on
-# free GitHub-hosted runners, x86-64 and arm64, and runs the smoke test
-# against it. Nothing is pushed to a registry.
+# a free GitHub-hosted runner, and runs the smoke test
+# against it. Nothing is pushed to a registry. It also lets OpenTofu read the
+# setup that `deploy` writes for Google Cloud; that asks no cloud either.
 name: stack cloud
 
 on:
@@ -19,21 +20,78 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Nothing starts for a pull request nobody ran the checks on (pr_box.py).
+  ready:
+    name: the author ran the checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: The base's copy of the box check, never the pull request's own
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Its author ran tools/check.py (the line in the description)
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          [ -f base/.github/scripts/pr_box.py ] || { echo "::notice::pr_box.py is not on the base yet"; exit 0; }
+          python3 -B base/.github/scripts/pr_box.py "$PR"
+
+  setup:
+    needs: ready
+    name: setup files are valid
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read   # stack/compiler.sh fetches the Rattle compiler from a run of ours
+    env:
+      VERSION: 1.13.12
+      SHA256: febcebe26ebe2929634b30af516666aa37ca41a96d327c05282180e3f135eaa7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get OpenTofu
+        run: |
+          f="tofu_${VERSION}_linux_amd64.tar.gz"
+          mkdir "$RUNNER_TEMP/tofu" && cd "$RUNNER_TEMP/tofu"
+          curl -fsSLO "https://github.com/opentofu/opentofu/releases/download/v${VERSION}/$f"
+          echo "$SHA256  $f" | sha256sum -c -
+          tar xzf "$f" tofu
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Build the program that writes them, and test it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: STACK_OUT="$RUNNER_TEMP/out" stack/test.sh deploy
+      - name: OpenTofu reads the setup for Google Cloud
+        run: stack/deploy/validate.sh "$RUNNER_TEMP/out/deploy"
+
   container:
-    name: container (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Linux x86-64, os: ubuntu-latest }
-          - { name: Linux arm64, os: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.os }}
+    needs: ready
+    name: container
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read   # stack/compiler.sh fetches the Rattle compiler from a run of ours
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build the image (runs the notes tests inside)
-        run: docker build -f stack/cloud/Containerfile -t notes:ci .
+      - name: Build the image (tests notes first)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: stack/cloud/build.sh notes:ci
       - name: Smoke test the running container
         run: stack/cloud/smoke.sh notes:ci

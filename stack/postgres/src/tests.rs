@@ -6,18 +6,38 @@
 //! (`stack/controls.py`) fails exactly one test.
 
 use crate::base64;
+use crate::binding::ChannelBinding;
 use crate::error::{Error, ServerError};
 use crate::exchange::{Exchange, Limits, Outcome};
 use crate::frontend;
 use crate::login::{Login, Step};
 use crate::message::{decode_body, Backend, Column, Decoder, TxStatus};
 use crate::scram::{pbkdf2_sha256, Scram, MECHANISM};
-use crate::{resolve, Config, Connection, Options};
+use crate::reuse::{self, Next, PoolOptions, Why};
+use crate::{resolve, Config, Connection, Options, Pool, PoolError};
 use crypto::{ct, hmac_sha256, sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// How long a server that holds a caller up does so at most, and the most that a caller with a deadline of half a
+/// second or less may take. A busy machine can stall any thread for hundreds of milliseconds, so the bound is
+/// many times the deadline and far below the hold.
+const HOLD: Duration = Duration::from_secs(10);
+const WELL_UNDER: Duration = Duration::from_secs(5);
+
+/// A port where nobody answers, whatever else runs: no socket ever has port 0. Any other port can get an owner. The
+/// port of a dropped listener goes to the next test that binds, and on Linux the local port of an open connection
+/// can be picked once more for a connection to that very port, which then connects to itself.
+const CLOSED_PORT: u16 = 0;
+
+#[test]
+fn nobody_answers_at_the_closed_port() {
+    assert!(TcpStream::connect(("127.0.0.1", CLOSED_PORT)).is_err());
+}
 
 // ---- helpers for bytes ----
 
@@ -145,7 +165,7 @@ const RFC_CLIENT_FINAL: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxF
 const RFC_SERVER_FINAL: &str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
 
 fn rfc_client() -> (Scram, String) {
-    Scram::start("user", RFC_NONCE)
+    Scram::start("user", RFC_NONCE, ChannelBinding::NoTls)
 }
 
 #[test]
@@ -159,8 +179,38 @@ fn scram_gives_the_messages_of_rfc_7677() {
 
 #[test]
 fn scram_escapes_the_user_name_and_postgres_sends_none() {
-    assert_eq!(Scram::start("a=b,c", "N").1, "n,,n=a=3Db=2Cc,r=N");
-    assert_eq!(Scram::start("", "N").1, "n,,n=,r=N");
+    assert_eq!(Scram::start("a=b,c", "N", ChannelBinding::NoTls).1, "n,,n=a=3Db=2Cc,r=N");
+    assert_eq!(Scram::start("", "N", ChannelBinding::NoTls).1, "n,,n=,r=N");
+}
+
+#[test]
+fn what_the_client_says_about_channel_binding_is_sent_twice_and_is_under_the_proof() {
+    // The exchange of RFC 7677 with another gs2 header, computed with Python's `hashlib` and `hmac` (the same
+    // script gives the RFC's own messages for `n,,`). The hash is SHA-256 of `a certificate`.
+    let nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+    let cases = [
+        (
+            ChannelBinding::NotOffered,
+            "y,,",
+            "eSws",
+            "FoqiHTtQEDE8lz1CdaEe3tK4mS+iMDTl77SPyDS53DY=",
+            "dI4KpiQJwBr1+V+K6U1dA6l6I4I9DUNXWND4pcpRU3U=",
+        ),
+        (
+            ChannelBinding::ServerEndPoint(sha256(b"a certificate").to_vec()),
+            "p=tls-server-end-point,,",
+            "cD10bHMtc2VydmVyLWVuZC1wb2ludCwsgazXYhQPppKhQoItL75NxvVLyqUB9oqzflru0Lr+TZk=",
+            "PENeW0ZRP0k2JAhJJzTQl6wCR49nsIUYgRfs2eOh/Rg=",
+            "jajuR8gMfQCRyUaioUEgzSfToF94H11QVgmHwaAozaI=",
+        ),
+    ];
+    for (binding, header, input, proof, signature) in cases {
+        let (scram, first) = Scram::start("user", RFC_NONCE, binding);
+        assert_eq!(first, format!("{header}n=user,r={RFC_NONCE}"));
+        let (awaiting, last) = scram.respond(RFC_SERVER_FIRST, b"pencil", 4096).unwrap();
+        assert_eq!(last, format!("c={input},r={nonce},p={proof}"));
+        awaiting.verify(&format!("v={signature}")).unwrap();
+    }
 }
 
 #[test]
@@ -302,9 +352,9 @@ fn each_message_is_decoded_to_what_the_docs_say() {
         (frame(b'I', &[]), Backend::EmptyQuery),
         (frame(b's', &[]), Backend::PortalSuspended),
         (frame(b'v', &[0, 3, 0, 0, 0, 0, 0, 0]), Backend::NegotiateProtocolVersion),
-        (frame(b'G', &[0, 0, 1, 0, 0]), Backend::Copy),
-        (frame(b'H', &[0, 0, 1, 0, 0]), Backend::Copy),
-        (frame(b'W', &[0, 0, 1, 0, 0]), Backend::Copy),
+        (frame(b'G', &[0, 0, 1, 0, 0]), Backend::CopyIn(vec![0, 0, 1, 0, 0])),
+        (frame(b'H', &[0, 0, 1, 0, 0]), Backend::CopyOut(vec![0, 0, 1, 0, 0])),
+        (frame(b'W', &[0, 0, 1, 0, 0]), Backend::CopyBoth(vec![0, 0, 1, 0, 0])),
     ];
     let mut all = Vec::new();
     for (bytes, expected) in &cases {
@@ -325,6 +375,22 @@ fn each_message_is_decoded_to_what_the_docs_say() {
         }
         assert_eq!(got, expected, "in pieces of {step}");
         assert!(!decoder.has_pending());
+    }
+}
+
+#[test]
+fn a_backend_key_is_exactly_two_int32s() {
+    // Int32 pid || Int32 secret: an eight-byte body, and nothing else.
+    let mut body = 4242i32.to_be_bytes().to_vec();
+    body.extend_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(decode_body(b'K', &body), Ok(Backend::BackendKeyData { pid: 4242, key: vec![1, 2, 3, 4] }));
+    // A ninth byte trails the key and is refused.
+    let mut trailing = body.clone();
+    trailing.push(5);
+    assert!(matches!(decode_body(b'K', &trailing), Err(Error::Protocol(_))));
+    // A body shorter than eight bytes: no pid, or a key of zero to three bytes.
+    for n in 0..8 {
+        assert!(matches!(decode_body(b'K', &body[..n]), Err(Error::Protocol(_))), "{n} bytes");
     }
 }
 
@@ -522,6 +588,7 @@ fn the_other_messages_are_the_ones_in_the_docs() {
     let len = (initial.len() - 1) as i32;
     initial[1..5].copy_from_slice(&len.to_be_bytes());
     assert_eq!(frontend::sasl_initial("SCRAM-SHA-256", b"n,,xx").unwrap(), initial);
+    assert!(matches!(frontend::sasl_initial("SCRAM\0SHA", b"n,,xx"), Err(Error::BadRequest(_))));
     assert_eq!(frontend::sasl_response(b"abc").unwrap(), [b'p', 0, 0, 0, 7, b'a', b'b', b'c']);
     let many = vec![None; frontend::MAX_PARAMS + 1];
     assert!(matches!(frontend::query("SELECT 1", &many), Err(Error::BadRequest(_))));
@@ -718,7 +785,7 @@ fn an_answer_out_of_order_is_a_protocol_error() {
         assert!(matches!(result, Err(Error::Protocol(_))), "{messages:?} gave {result:?}");
     }
     let mut e = Exchange::new(limits());
-    assert!(matches!(e.on_message(Backend::Copy), Err(Error::Unsupported(_))));
+    assert!(matches!(e.on_message(Backend::CopyIn(vec![])), Err(Error::Unsupported(_))));
 }
 
 #[test]
@@ -827,11 +894,34 @@ fn the_password_stays_out_of_debug() {
     assert!(!shown.contains("hunter2") && shown.contains("\"u\""), "{shown}");
 }
 
+mod secure;
+
 // ---- the fake server ----
 
 /// The server side of one connection, run by a script on its own thread.
 struct Peer {
-    stream: TcpStream,
+    stream: Box<dyn Channel>,
+}
+
+/// What the script needs of the server's end: bytes both ways and a read timeout. A plain socket is one; so is a
+/// TLS connection (`tests/tls.rs`).
+trait Channel: Read + Write + Send {
+    fn set_timeout(&mut self, timeout: Duration);
+    fn nodelay(&mut self);
+    /// Cuts the connection at once, as a server that vanishes does.
+    fn cut(&mut self);
+}
+
+impl Channel for TcpStream {
+    fn set_timeout(&mut self, timeout: Duration) {
+        self.set_read_timeout(Some(timeout)).unwrap();
+    }
+    fn nodelay(&mut self) {
+        self.set_nodelay(true).unwrap();
+    }
+    fn cut(&mut self) {
+        TcpStream::shutdown(self, std::net::Shutdown::Both).unwrap();
+    }
 }
 
 impl Peer {
@@ -860,7 +950,7 @@ impl Peer {
 
     /// Whether the client closed the connection without sending more.
     fn closed(&mut self) -> bool {
-        self.stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        self.stream.set_timeout(Duration::from_secs(5));
         let mut one = [0u8; 1];
         matches!(self.stream.read(&mut one), Ok(0) | Err(_))
     }
@@ -926,17 +1016,28 @@ impl Peer {
         self.send(&out);
     }
 
-    /// The server half of SCRAM-SHA-256 for `password`; false if the proof was wrong.
+    /// The server half of SCRAM-SHA-256 for `password`, with no TLS; false if the proof was wrong.
     fn scram(&mut self, password: &str, forge_signature: bool) -> bool {
+        self.scram_with(MECHANISM, "n,,", &[], password, forge_signature)
+    }
+
+    /// An error that ends the sign-in, as PostgreSQL sends it.
+    fn refuse(&mut self, code: &str, message: &str) {
+        self.send(&frame(b'E', &error_body(&[(b'S', "FATAL"), (b'V', "FATAL"), (b'C', code), (b'M', message)])));
+    }
+
+    /// The server half of SCRAM for `password`: the client has to pick `mechanism` and send `header`. False if
+    /// what it bound the proof to is not `end_point`, or if the proof was wrong.
+    fn scram_with(&mut self, mechanism: &str, header: &str, end_point: &[u8], password: &str, forge_signature: bool) -> bool {
         let (ty, body) = self.msg();
         assert_eq!(ty, b'p');
         let name_end = body.iter().position(|&b| b == 0).unwrap();
-        assert_eq!(&body[..name_end], MECHANISM.as_bytes());
+        assert_eq!(&body[..name_end], mechanism.as_bytes());
         let len = i32::from_be_bytes([body[name_end + 1], body[name_end + 2], body[name_end + 3], body[name_end + 4]]) as usize;
         let first = String::from_utf8(body[name_end + 5..].to_vec()).unwrap();
         assert_eq!(len, first.len());
         let client_nonce = base64::encode(&[7u8; 18]);
-        assert_eq!(first, format!("n,,n=,r={client_nonce}"));
+        assert_eq!(first, format!("{header}n=,r={client_nonce}"));
         let salt = b"0123456789abcdef";
         let server_first = format!("r={client_nonce}SERVERnonce,s={},i=4096", base64::encode(salt));
         self.send(&auth(11, server_first.as_bytes()));
@@ -944,7 +1045,11 @@ impl Peer {
         assert_eq!(ty, b'p');
         let last = String::from_utf8(last).unwrap();
         let (without_proof, proof) = last.split_once(",p=").unwrap();
-        assert_eq!(without_proof, format!("c=biws,r={client_nonce}SERVERnonce"));
+        let input = base64::encode(&[header.as_bytes(), end_point].concat());
+        if without_proof != format!("c={input},r={client_nonce}SERVERnonce") {
+            self.refuse("28000", "SCRAM channel binding check failed");
+            return false;
+        }
         let salted = pbkdf2_sha256(password.as_bytes(), salt, 4096);
         let stored = sha256(&hmac_sha256(&salted, b"Client Key"));
         let auth_message = format!("n=,r={client_nonce},{server_first},{without_proof}");
@@ -954,8 +1059,7 @@ impl Peer {
             *k ^= s;
         }
         if !ct::eq(&sha256(&key), &stored) {
-            let fields = error_body(&[(b'S', "FATAL"), (b'V', "FATAL"), (b'C', "28P01"), (b'M', "password authentication failed for user \"alice\"")]);
-            self.send(&frame(b'E', &fields));
+            self.refuse("28P01", "password authentication failed for user \"alice\"");
             return false;
         }
         let mut server_signature = hmac_sha256(&hmac_sha256(&salted, b"Server Key"), auth_message.as_bytes());
@@ -980,7 +1084,19 @@ impl Fake {
         let thread = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            script(&mut Peer { stream });
+            script(&mut Peer { stream: Box::new(stream) });
+        });
+        Fake { port, thread }
+    }
+
+    /// The script gets the socket as it is, to speak `SSLRequest` and TLS itself.
+    fn raw(script: impl FnOnce(TcpStream) + Send + 'static) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            script(stream);
         });
         Fake { port, thread }
     }
@@ -1136,14 +1252,15 @@ fn a_server_that_goes_quiet_ends_in_a_timeout_and_the_connection_is_unusable() {
     let fake = Fake::start(|p| {
         p.trust_login();
         p.query();
-        std::thread::sleep(Duration::from_millis(1500));
+        assert!(p.closed(), "quiet until the client has gone");
     });
     let mut conn = Connection::connect(&fake.config(), &Options { timeout: Duration::from_millis(300), ..options() }).unwrap();
     let start = Instant::now();
     assert_eq!(conn.query("SELECT pg_sleep(100)", &[]), Err(Error::Timeout));
-    assert!(start.elapsed() < Duration::from_millis(1400), "{:?}", start.elapsed());
+    assert!(start.elapsed() < WELL_UNDER, "{:?}", start.elapsed());
     assert!(!conn.is_usable());
     assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Unusable));
+    drop(conn);
     fake.finish();
 }
 
@@ -1152,7 +1269,8 @@ fn a_server_that_trickles_bytes_cannot_hold_the_caller_past_the_deadline() {
     let fake = Fake::start(|p| {
         p.trust_login();
         p.query();
-        for _ in 0..40 {
+        // 10 s of it, unless the client goes.
+        for _ in 0..200 {
             if p.stream.write_all(&[b'1']).is_err() {
                 break;
             }
@@ -1162,7 +1280,7 @@ fn a_server_that_trickles_bytes_cannot_hold_the_caller_past_the_deadline() {
     let mut conn = Connection::connect(&fake.config(), &Options { timeout: Duration::from_millis(400), ..options() }).unwrap();
     let start = Instant::now();
     assert!(conn.query("SELECT 1", &[]).is_err());
-    assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+    assert!(start.elapsed() < WELL_UNDER, "{:?}", start.elapsed());
     drop(conn);
     fake.finish();
 }
@@ -1170,7 +1288,7 @@ fn a_server_that_trickles_bytes_cannot_hold_the_caller_past_the_deadline() {
 #[test]
 fn a_server_that_reads_slowly_cannot_hold_a_write_past_the_deadline() {
     // A parameter far bigger than the socket buffers, and a server that
-    // takes 64 KiB every 5 ms and gives up after 3 s. Each `write` call
+    // takes 64 KiB every 10 ms and gives up after 6 s, before it has all. Each `write` call
     // makes some progress, so a timeout that is set once, before the
     // loop in `write_all`, never fires: the caller would wait for the
     // server to give up, and then see a broken connection, not a timeout.
@@ -1181,8 +1299,8 @@ fn a_server_that_reads_slowly_cannot_hold_a_write_past_the_deadline() {
         p.trust_login();
         let start = Instant::now();
         let mut buf = vec![0u8; 64 * 1024];
-        while start.elapsed() < Duration::from_secs(3) {
-            std::thread::sleep(Duration::from_millis(5));
+        while start.elapsed() < Duration::from_secs(6) {
+            std::thread::sleep(Duration::from_millis(10));
             if p.stream.read(&mut buf).unwrap_or(0) == 0 {
                 break;
             }
@@ -1193,7 +1311,7 @@ fn a_server_that_reads_slowly_cannot_hold_a_write_past_the_deadline() {
     let start = Instant::now();
     let result = conn.query("SELECT length($1::text)", &[&big]);
     assert_eq!(result, Err(Error::Timeout));
-    assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+    assert!(start.elapsed() < WELL_UNDER, "{:?}", start.elapsed());
     assert!(!conn.is_usable());
     drop(conn);
     fake.finish();
@@ -1204,16 +1322,15 @@ fn connecting_has_a_deadline_too() {
     // Accepts and says nothing.
     let fake = Fake::start(|p| {
         p.startup();
-        std::thread::sleep(Duration::from_millis(1200));
+        assert!(p.closed(), "quiet until the client has gone");
     });
     let start = Instant::now();
     let result = Connection::connect(&fake.config(), &Options { connect_timeout: Duration::from_millis(300), ..options() });
     assert!(matches!(result, Err(Error::Timeout)), "{:?}", result.err());
-    assert!(start.elapsed() < Duration::from_millis(1100));
+    assert!(start.elapsed() < WELL_UNDER, "{:?}", start.elapsed());
     fake.finish();
     // Nothing listens: refused, which is not a timeout.
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    assert!(matches!(Connection::connect(&Config::new("127.0.0.1", port, "u"), &options()), Err(Error::Connect(_))));
+    assert!(matches!(Connection::connect(&Config::new("127.0.0.1", CLOSED_PORT, "u"), &options()), Err(Error::Connect(_))));
 }
 
 #[test]
@@ -1285,7 +1402,7 @@ fn the_answer_is_the_same_when_it_arrives_a_byte_at_a_time() {
         }
         out.extend(frame(b'C', &cstr("SELECT 20")));
         out.extend(ready(b'I'));
-        p.stream.set_nodelay(true).unwrap();
+        p.stream.nodelay();
         for b in out {
             p.send(&[b]);
         }
@@ -1394,14 +1511,16 @@ fn a_session_is_ended_with_terminate_when_it_is_closed_or_dropped() {
 
 #[test]
 fn looking_up_a_host_has_the_connect_deadline_too() {
-    // A lookup that takes 1.5 s, against a deadline in 200 ms.
+    // A lookup that ends only after the caller, against a deadline in 200 ms.
+    let (gave_up, wait) = std::sync::mpsc::channel::<()>();
     let start = Instant::now();
-    let slow = resolve(start + Duration::from_millis(200), || {
-        std::thread::sleep(Duration::from_millis(1500));
+    let slow = resolve(start + Duration::from_millis(200), move || {
+        let _ = wait.recv_timeout(HOLD);
         Ok(Vec::new())
     });
     assert_eq!(slow, Err(Error::Timeout));
-    assert!(start.elapsed() < Duration::from_millis(1000), "{:?}", start.elapsed());
+    assert!(start.elapsed() < WELL_UNDER, "{:?}", start.elapsed());
+    drop(gave_up);
     // A quick one is found, and its failure is told as a failure to connect.
     let address: std::net::SocketAddr = "127.0.0.1:5432".parse().unwrap();
     assert_eq!(resolve(Instant::now() + Duration::from_secs(30), move || Ok(vec![address])), Ok(vec![address]));
@@ -1409,7 +1528,7 @@ fn looking_up_a_host_has_the_connect_deadline_too() {
     assert_eq!(refused, Err(Error::Connect(std::io::ErrorKind::NotFound)));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn the_default_nonce_comes_from_the_system_and_is_fresh() {
     let (mut a, mut b) = ([0u8; 24], [0u8; 24]);
@@ -1419,7 +1538,7 @@ fn the_default_nonce_comes_from_the_system_and_is_fresh() {
     assert_ne!(a, b, "two nonces were equal (chance 2^-192)");
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn without_a_system_source_the_default_nonce_fails_with_a_clear_error() {
     let mut buf = [0xAAu8; 24];
@@ -1427,3 +1546,627 @@ fn without_a_system_source_the_default_nonce_fails_with_a_clear_error() {
     assert!(error.to_string().contains("no source of random bytes"), "{error}");
     assert_eq!(buf, [0u8; 24], "the buffer of a failed fill is zero");
 }
+
+// ---- the pool: its decisions on their own ----
+
+fn pool_options() -> PoolOptions {
+    PoolOptions { max_size: 4, checkout_timeout: Duration::from_secs(5), max_lifetime: Some(Duration::from_secs(100)), max_idle_age: Some(Duration::from_secs(10)) }
+}
+
+#[test]
+fn next_step_follows_the_counts_and_opens_only_while_there_is_room() {
+    assert_eq!(reuse::next_step(true, 3, 3, 4), Next::Closed, "a closed pool refuses, idle connections or not");
+    assert_eq!(reuse::next_step(false, 1, 4, 4), Next::Reuse, "an idle connection is taken before a new one is opened");
+    assert_eq!(reuse::next_step(false, 0, 3, 4), Next::Create, "one place is left");
+    assert_eq!(reuse::next_step(false, 0, 4, 4), Next::Wait, "no place is left");
+    assert_eq!(reuse::next_step(false, 0, 0, 1), Next::Create);
+    assert_eq!(reuse::next_step(false, 0, 1, 1), Next::Wait);
+}
+
+#[test]
+fn on_return_never_keeps_an_unusable_or_busy_connection() {
+    let (o, t0) = (pool_options(), Instant::now());
+    let now = t0 + Duration::from_secs(1);
+    assert_eq!(reuse::on_return(&o, false, true, TxStatus::Idle, t0, now), None);
+    assert_eq!(reuse::on_return(&o, false, false, TxStatus::Idle, t0, now), Some(Why::Unusable));
+    assert_eq!(reuse::on_return(&o, false, true, TxStatus::InTransaction, t0, now), Some(Why::InTransaction));
+    assert_eq!(reuse::on_return(&o, false, true, TxStatus::Failed, t0, now), Some(Why::InTransaction));
+    assert_eq!(reuse::on_return(&o, true, true, TxStatus::Idle, t0, now), Some(Why::PoolClosed));
+    assert_eq!(reuse::on_return(&o, false, false, TxStatus::Failed, t0, now), Some(Why::Unusable), "the first reason is the one given");
+}
+
+#[test]
+fn on_return_closes_a_connection_at_its_lifetime() {
+    let (o, t0) = (pool_options(), Instant::now());
+    let at = |s: u64, ms: u64| t0 + Duration::from_secs(s) + Duration::from_millis(ms);
+    assert_eq!(reuse::on_return(&o, false, true, TxStatus::Idle, t0, at(99, 999)), None);
+    assert_eq!(reuse::on_return(&o, false, true, TxStatus::Idle, t0, at(100, 0)), Some(Why::TooOld), "exactly max_lifetime is too old");
+    assert_eq!(reuse::on_return(&o, false, true, TxStatus::Idle, t0, at(5000, 0)), Some(Why::TooOld));
+    let none = PoolOptions { max_lifetime: None, ..o };
+    assert_eq!(reuse::on_return(&none, false, true, TxStatus::Idle, t0, at(5000, 0)), None, "None is no limit");
+    // A clock that goes back (it cannot with `Instant`, but a caller's `now` may be older) is not an age.
+    assert_eq!(reuse::on_return(&o, false, true, TxStatus::Idle, at(50, 0), t0), None);
+}
+
+#[test]
+fn on_idle_closes_by_age_and_by_idle_time_at_the_limit() {
+    let (o, t0) = (pool_options(), Instant::now());
+    let at = |s: u64, ms: u64| t0 + Duration::from_secs(s) + Duration::from_millis(ms);
+    assert_eq!(reuse::on_idle(&o, t0, at(5, 0), at(14, 999)), None);
+    assert_eq!(reuse::on_idle(&o, t0, at(5, 0), at(15, 0)), Some(Why::TooLongIdle), "exactly max_idle_age is too long");
+    assert_eq!(reuse::on_idle(&o, t0, at(99, 0), at(100, 0)), Some(Why::TooOld), "old, though only just idle");
+    assert_eq!(reuse::on_idle(&o, t0, at(99, 0), at(99, 999)), None);
+    let none = PoolOptions { max_idle_age: None, max_lifetime: None, ..o };
+    assert_eq!(reuse::on_idle(&none, t0, t0, at(100_000, 0)), None);
+}
+
+#[test]
+fn pool_options_that_cannot_work_are_refused() {
+    let ok = pool_options();
+    assert!(ok.check().is_ok());
+    assert!(PoolOptions::default().check().is_ok());
+    let bad = [
+        PoolOptions { max_size: 0, ..ok },
+        PoolOptions { checkout_timeout: Duration::ZERO, ..ok },
+        PoolOptions { checkout_timeout: Duration::MAX, ..ok },
+        PoolOptions { max_lifetime: Some(Duration::ZERO), ..ok },
+        PoolOptions { max_idle_age: Some(Duration::ZERO), ..ok },
+    ];
+    for b in bad {
+        assert!(matches!(b.check(), Err(Error::BadRequest(_))), "{b:?}");
+        assert!(matches!(Pool::new(&Config::new("127.0.0.1", 1, "u"), &options(), &b), Err(Error::BadRequest(_))));
+    }
+    assert!(PoolOptions { max_size: 1, ..ok }.check().is_ok());
+}
+
+// ---- the pool against a fake server that takes many connections ----
+
+impl Peer {
+    /// The next message, or `None` when the client has closed the connection.
+    fn try_msg(&mut self) -> Option<(u8, Vec<u8>)> {
+        let mut head = [0u8; 5];
+        self.stream.read_exact(&mut head).ok()?;
+        let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0; len - 4];
+        self.stream.read_exact(&mut body).ok()?;
+        Some((head[0], body))
+    }
+
+    /// Answers statements until `Terminate` (true) or until the client goes (false).
+    /// `BEGIN` leaves the session in a transaction, `BAD` fails it, `COMMIT` and `ROLLBACK` end it.
+    fn serve(&mut self) -> bool {
+        let mut status = b'I';
+        loop {
+            let Some((ty, body)) = self.try_msg() else { return false };
+            match ty {
+                b'X' => return true,
+                b'P' => {
+                    for _ in 0..4 {
+                        self.msg();
+                    }
+                    let end = body[1..].iter().position(|&b| b == 0).unwrap() + 1;
+                    match &body[1..end] {
+                        b"BAD" => {
+                            status = b'E';
+                            self.fail("42601", "syntax error", status);
+                        }
+                        b"SELECT pg_catalog.pg_listening_channels()" => {
+                            self.answer(&[("pg_listening_channels", 25)], &[], "SELECT 0", status);
+                        }
+                        sql => {
+                            status = match sql {
+                                b"BEGIN" => b'T',
+                                b"COMMIT" | b"ROLLBACK" => b'I',
+                                _ => status,
+                            };
+                            self.answer(&[("n", 23)], &[vec![Some(&b"1"[..])]], "SELECT 1", status);
+                        }
+                    }
+                }
+                other => panic!("the client sent {other}"),
+            }
+        }
+    }
+}
+
+/// A server that runs `script(n, peer)` for its n-th connection (from 0), each on a thread of its own.
+/// The script does the sign-in itself (`trust_login`).
+struct Many {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    /// How many sessions the client ended with `Terminate`, as counted by `serve_and_count`.
+    ended: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Vec<JoinHandle<()>>>,
+}
+
+impl Many {
+    fn start(ended: &Arc<AtomicUsize>, script: impl Fn(usize, &mut Peer) + Send + Sync + 'static) -> Many {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let script = Arc::new(script);
+        let (a, s) = (accepted.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut scripts = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().unwrap();
+                if s.load(Ordering::SeqCst) {
+                    return scripts;
+                }
+                let n = a.fetch_add(1, Ordering::SeqCst);
+                let script = script.clone();
+                scripts.push(std::thread::spawn(move || {
+                    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    script(n, &mut Peer { stream: Box::new(stream) });
+                }));
+            }
+        });
+        Many { port, accepted, ended: ended.clone(), stop, thread }
+    }
+
+    /// Every connection signs in and is served until it ends; `ended` counts the sessions closed with `Terminate`.
+    fn serving() -> Many {
+        let ended = Arc::new(AtomicUsize::new(0));
+        let count = ended.clone();
+        Many::start(&ended, move |_, p| {
+            p.trust_login();
+            if p.serve() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    }
+
+    fn config(&self) -> Config {
+        Config::new("127.0.0.1", self.port, "alice").password("pencil").database("shop")
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `n` sessions were ended with `Terminate`.
+    fn wait_ended(&self, n: usize) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.ended.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < until, "the server saw {} Terminate, wanted {n}", self.ended.load(Ordering::SeqCst));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for the scripts, so that their assertions count. Close every pool first.
+    fn finish(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        for script in self.thread.join().unwrap() {
+            script.join().expect("the script of the fake server failed");
+        }
+    }
+}
+
+fn pool_of(many: &Many, max_size: usize) -> Pool {
+    Pool::new(&many.config(), &options(), &PoolOptions { max_size, checkout_timeout: Duration::from_secs(5), max_lifetime: None, max_idle_age: None }).unwrap()
+}
+
+fn one_row(db: &mut Connection) {
+    let rows = db.query("SELECT 1", &[]).unwrap();
+    assert_eq!(rows.get(0).unwrap().get_i32(0).unwrap(), Some(1));
+}
+
+#[test]
+fn a_returned_connection_is_used_again_with_one_sign_in() {
+    let many = Many::serving();
+    let pool = pool_of(&many, 4);
+    assert_eq!(pool.stats().open, 0, "a new pool opens nothing");
+    for _ in 0..3 {
+        let mut db = pool.get().unwrap();
+        one_row(&mut db);
+    }
+    assert_eq!(many.accepted(), 1, "one connection, one sign-in");
+    let stats = pool.stats();
+    assert_eq!((stats.open, stats.idle, stats.max_size, stats.closed), (1, 1, 4, false));
+    // Two at once need two.
+    let (mut a, mut b) = (pool.get().unwrap(), pool.get().unwrap());
+    one_row(&mut a);
+    one_row(&mut b);
+    assert_eq!((many.accepted(), pool.stats().open, pool.stats().idle), (2, 2, 0));
+    drop((a, b));
+    assert_eq!(pool.stats().idle, 2);
+    pool.close();
+    many.wait_ended(2);
+    many.finish();
+}
+
+#[test]
+fn get_waits_at_most_the_checkout_timeout_and_says_so() {
+    let many = Many::serving();
+    let pool = Pool::new(&many.config(), &options(), &PoolOptions { max_size: 1, checkout_timeout: Duration::from_millis(250), ..pool_options() }).unwrap();
+    let held = pool.get().unwrap();
+    let start = Instant::now();
+    let error = pool.get().unwrap_err();
+    let took = start.elapsed();
+    match &error {
+        PoolError::Timeout { waited, max_size } => {
+            assert_eq!(*max_size, 1);
+            assert!(*waited >= Duration::from_millis(200), "waited {waited:?}");
+        }
+        other => panic!("wanted a timeout, got {other:?}"),
+    }
+    assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(3), "took {took:?}");
+    let text = error.to_string();
+    assert!(text.contains("all 1 are in use") && text.contains("max_size"), "{text}");
+    assert_eq!((pool.stats().open, many.accepted()), (1, 1), "a timeout opens nothing");
+    drop(held);
+    one_row(&mut pool.get().unwrap());
+    assert_eq!(many.accepted(), 1);
+    pool.close();
+    many.finish();
+}
+
+#[test]
+fn a_waiting_get_is_woken_when_a_connection_comes_back() {
+    let many = Many::serving();
+    let pool = pool_of(&many, 1);
+    let held = pool.get().unwrap();
+    let giver = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+    });
+    let start = Instant::now();
+    let mut db = pool.get().expect("the connection came back in time");
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(100) && took < Duration::from_secs(3), "took {took:?}");
+    one_row(&mut db);
+    giver.join().unwrap();
+    drop(db);
+    assert_eq!(many.accepted(), 1);
+    pool.close();
+    many.finish();
+}
+
+#[test]
+fn many_threads_share_a_small_pool_and_never_exceed_it() {
+    let many = Many::serving();
+    let pool = pool_of(&many, 3);
+    let in_use = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (pool, in_use, most) = (pool.clone(), in_use.clone(), most.clone());
+            std::thread::spawn(move || {
+                for _ in 0..15 {
+                    let mut db = pool.get().unwrap();
+                    let now = in_use.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    one_row(&mut db);
+                    std::thread::sleep(Duration::from_millis(1));
+                    in_use.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert!(most.load(Ordering::SeqCst) <= 3, "{} in use at once", most.load(Ordering::SeqCst));
+    assert!(many.accepted() <= 3, "{} sessions were opened", many.accepted());
+    let stats = pool.stats();
+    assert_eq!((stats.open, stats.idle), (many.accepted(), many.accepted()), "everything is back");
+    pool.close();
+    many.wait_ended(many.accepted());
+    many.finish();
+}
+
+/// The first connection runs `first` after its first statement has arrived; every later one is served.
+fn a_session_that_failed_is_replaced(first: fn(&mut Peer), timeout: Duration) {
+    let ended = Arc::new(AtomicUsize::new(0));
+    let count = ended.clone();
+    let many = Many::start(&ended, move |n, p| {
+        p.trust_login();
+        if n == 0 {
+            p.query();
+            first(p);
+        } else if p.serve() {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let pool = Pool::new(&many.config(), &Options { timeout, ..options() }, &PoolOptions { max_size: 1, ..pool_options() }).unwrap();
+    let mut db = pool.get().unwrap();
+    let error = db.query("SELECT 1", &[]).unwrap_err();
+    assert!(!error.leaves_connection_usable(), "{error:?}");
+    assert!(!db.is_usable());
+    drop(db);
+    assert_eq!((pool.stats().open, pool.stats().idle), (0, 0), "the failed connection was not kept");
+    let mut db = pool.get().unwrap();
+    one_row(&mut db);
+    assert_eq!(many.accepted(), 2, "the next caller got a new session");
+    drop(db);
+    pool.close();
+    many.wait_ended(1);
+    many.finish();
+}
+
+#[test]
+fn a_connection_that_failed_is_closed_and_never_handed_out_again() {
+    // A server that vanishes in the middle of an answer, one that goes quiet (a timeout), one that sends a fatal error, and one that sends rubbish.
+    a_session_that_failed_is_replaced(|p| p.stream.cut(), Duration::from_secs(5));
+    a_session_that_failed_is_replaced(|p| assert!(p.closed()), Duration::from_millis(300));
+    a_session_that_failed_is_replaced(|p| p.send(&frame(b'E', &error_body(&[(b'S', "FATAL"), (b'V', "FATAL"), (b'C', "57P01"), (b'M', "terminating connection")]))), Duration::from_secs(5));
+    a_session_that_failed_is_replaced(|p| p.send(&frame(b'?', b"junk")), Duration::from_secs(5));
+}
+
+#[test]
+fn a_connection_returned_inside_a_transaction_is_closed_not_reused() {
+    let many = Many::serving();
+    let pool = pool_of(&many, 1);
+    let mut db = pool.get().unwrap();
+    db.execute("BEGIN", &[]).unwrap();
+    assert_eq!(db.tx_status(), TxStatus::InTransaction);
+    drop(db);
+    assert_eq!((pool.stats().open, pool.stats().idle), (0, 0), "not kept");
+    many.wait_ended(1);
+    let mut db = pool.get().unwrap();
+    assert_eq!(db.tx_status(), TxStatus::Idle, "a new session, outside any transaction");
+    assert_eq!(many.accepted(), 2);
+    // A failed transaction as well.
+    assert!(db.query("BAD", &[]).is_err());
+    assert_eq!(db.tx_status(), TxStatus::Failed);
+    drop(db);
+    assert_eq!(pool.stats().open, 0);
+    many.wait_ended(2);
+    // One that is committed is kept.
+    let mut db = pool.get().unwrap();
+    db.execute("BEGIN", &[]).unwrap();
+    db.execute("COMMIT", &[]).unwrap();
+    drop(db);
+    assert_eq!((pool.stats().open, pool.stats().idle, many.accepted()), (1, 1, 3));
+    pool.close();
+    many.finish();
+}
+
+#[test]
+fn an_idle_connection_that_is_too_old_is_closed_and_replaced() {
+    let many = Many::serving();
+    let idle = PoolOptions { max_size: 2, max_lifetime: None, max_idle_age: Some(Duration::from_millis(500)), ..pool_options() };
+    let pool = Pool::new(&many.config(), &options(), &idle).unwrap();
+    one_row(&mut pool.get().unwrap());
+    one_row(&mut pool.get().unwrap());
+    assert_eq!(many.accepted(), 1, "inside the idle limit it is reused");
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(pool.stats().idle, 1, "nothing is closed before the next get: there is no thread");
+    one_row(&mut pool.get().unwrap());
+    assert_eq!(many.accepted(), 2, "the old one was not used");
+    many.wait_ended(1);
+    assert_eq!((pool.stats().open, pool.stats().idle), (1, 1));
+    pool.close();
+    many.wait_ended(2);
+    many.finish();
+}
+
+#[test]
+fn a_connection_past_its_lifetime_is_closed_when_it_is_returned() {
+    let many = Many::serving();
+    let life = PoolOptions { max_size: 1, max_lifetime: Some(Duration::from_millis(150)), max_idle_age: None, ..pool_options() };
+    let pool = Pool::new(&many.config(), &options(), &life).unwrap();
+    let mut db = pool.get().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    one_row(&mut db);
+    drop(db);
+    assert_eq!((pool.stats().open, pool.stats().idle), (0, 0));
+    many.wait_ended(1);
+    one_row(&mut pool.get().unwrap());
+    assert_eq!(many.accepted(), 2);
+    pool.close();
+    many.finish();
+}
+
+#[test]
+fn an_idle_connection_past_its_lifetime_is_closed_and_replaced() {
+    let many = Many::serving();
+    let life = PoolOptions { max_size: 2, max_lifetime: Some(Duration::from_secs(1)), max_idle_age: None, ..pool_options() };
+    let pool = Pool::new(&many.config(), &options(), &life).unwrap();
+    let first = pool.get().unwrap(); // opened at 0 ms
+    std::thread::sleep(Duration::from_millis(800));
+    let second = pool.get().unwrap(); // opened at 800 ms
+    drop(second);
+    drop(first); // the older one is returned last, so it is the next to be handed out
+    assert_eq!((pool.stats().idle, many.accepted()), (2, 2));
+    std::thread::sleep(Duration::from_millis(400)); // 1,200 ms: the first is past its lifetime, the second is 400 ms old
+    let mut db = pool.get().unwrap(); // held, so that returning it cannot hide a reuse of the old one
+    one_row(&mut db);
+    many.wait_ended(1);
+    assert_eq!((pool.stats().open, pool.stats().idle, many.accepted()), (1, 0, 2), "the old one was closed, the young one used");
+    drop(db);
+    pool.close();
+    many.wait_ended(2);
+    many.finish();
+}
+
+#[test]
+fn get_as_a_whole_stays_inside_the_checkout_timeout_even_when_sign_in_hangs() {
+    let ended = Arc::new(AtomicUsize::new(0));
+    let many = Many::start(&ended, |_, p| {
+        p.startup(); // and then says nothing
+        assert!(p.closed());
+    });
+    let slow = Options { connect_timeout: HOLD, ..options() };
+    let pool = Pool::new(&many.config(), &slow, &PoolOptions { max_size: 1, checkout_timeout: Duration::from_millis(300), ..pool_options() }).unwrap();
+    let start = Instant::now();
+    let error = pool.get().unwrap_err();
+    assert!(start.elapsed() < WELL_UNDER, "took {:?}", start.elapsed());
+    assert_eq!(error, PoolError::Connect(Error::Timeout));
+    assert_eq!(pool.stats().open, 0);
+    pool.close();
+    many.finish();
+}
+
+#[test]
+fn a_failed_sign_in_gives_the_place_back() {
+    let ended = Arc::new(AtomicUsize::new(0));
+    let count = ended.clone();
+    let many = Many::start(&ended, move |n, p| {
+        if n == 0 {
+            p.startup();
+            p.send(&frame(b'E', &error_body(&[(b'S', "FATAL"), (b'V', "FATAL"), (b'C', "28P01"), (b'M', "password authentication failed")])));
+        } else {
+            p.trust_login();
+            if p.serve() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let pool = pool_of(&many, 1);
+    match pool.get().unwrap_err() {
+        PoolError::Connect(Error::Server(e)) => assert_eq!(e.sqlstate, "28P01"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(pool.stats().open, 0, "the place is free again");
+    one_row(&mut pool.get().unwrap()); // would wait for the whole timeout if the place were lost
+    // A server that is not there: each failure gives its place back, so none waits.
+    let refused = Pool::new(&Config::new("127.0.0.1", CLOSED_PORT, "alice"), &options(), &PoolOptions { max_size: 1, ..pool_options() }).unwrap();
+    for _ in 0..3 {
+        let start = Instant::now();
+        assert!(matches!(refused.get(), Err(PoolError::Connect(Error::Connect(_)))));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(refused.stats().open, 0);
+    }
+    pool.close();
+    many.wait_ended(1);
+    many.finish();
+}
+
+#[test]
+fn close_ends_idle_sessions_refuses_get_and_closes_what_comes_back() {
+    let many = Many::serving();
+    let pool = pool_of(&many, 2);
+    let (mut a, b) = (pool.get().unwrap(), pool.get().unwrap());
+    one_row(&mut a);
+    drop(b);
+    assert_eq!((pool.stats().open, pool.stats().idle), (2, 1));
+    pool.close();
+    many.wait_ended(1);
+    let stats = pool.stats();
+    assert_eq!((stats.open, stats.idle, stats.closed), (1, 0, true), "the one in use is still counted");
+    assert_eq!(pool.get().unwrap_err(), PoolError::Closed);
+    assert_eq!(pool.get().unwrap_err().to_string(), "the pool is closed");
+    one_row(&mut a); // the one in use still works
+    drop(a);
+    assert_eq!(pool.stats().open, 0, "closed when returned");
+    many.wait_ended(2);
+    pool.close(); // again: nothing happens
+    many.finish();
+}
+
+#[test]
+fn close_wakes_a_get_that_is_waiting() {
+    let many = Many::serving();
+    let pool = pool_of(&many, 1);
+    let held = pool.get().unwrap();
+    let waiter = {
+        let pool = pool.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            (pool.get().err(), start.elapsed())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    pool.close();
+    let (error, took) = waiter.join().unwrap();
+    assert_eq!(error, Some(PoolError::Closed));
+    assert!(took < Duration::from_secs(3), "the waiter was left to time out ({took:?})");
+    drop(held);
+    many.wait_ended(1);
+    many.finish();
+}
+
+// ---- the pool against a real PostgreSQL (run by hand: see the README) ----
+
+fn real_config() -> Config {
+    let host = std::env::var("PGHOST").expect("PGHOST names the server");
+    let port = std::env::var("PGPORT").unwrap_or("5432".into()).parse().unwrap();
+    Config::new(&host, port, "alice").password("pencil").database("shop")
+}
+
+fn real_pid(db: &mut Connection) -> i64 {
+    db.query("SELECT pg_backend_pid()", &[]).unwrap().get(0).unwrap().get_i64(0).unwrap().unwrap()
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL server: PGHOST, PGPORT; run with --ignored"]
+fn a_pool_against_a_real_server_shares_few_sessions_and_drops_bad_ones() {
+    let opts = Options::default();
+    let pool = Pool::new(&real_config(), &opts, &PoolOptions { max_size: 4, checkout_timeout: Duration::from_secs(30), ..PoolOptions::default() }).unwrap();
+    // Many threads, few sessions.
+    let pids = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let threads: Vec<_> = (0..16)
+        .map(|_| {
+            let (pool, pids) = (pool.clone(), pids.clone());
+            std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let mut db = pool.get().unwrap();
+                    let pid = real_pid(&mut db);
+                    pids.lock().unwrap().insert(pid);
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let seen = pids.lock().unwrap().len();
+    assert!((1..=4).contains(&seen), "{seen} server sessions for 400 calls");
+    // A session the server ends is dropped by the pool, and the pool goes on.
+    let solo = Pool::new(&real_config(), &opts, &PoolOptions { max_size: 1, ..PoolOptions::default() }).unwrap();
+    let killer = Pool::new(&real_config(), &opts, &PoolOptions { max_size: 1, ..PoolOptions::default() }).unwrap();
+    let mut db = solo.get().unwrap();
+    let victim = real_pid(&mut db);
+    killer.get().unwrap().query("SELECT pg_terminate_backend($1::int)", &[&(victim as i32)]).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(db.query("SELECT 1", &[]).is_err());
+    drop(db);
+    assert_eq!(solo.stats().open, 0);
+    let mut db = solo.get().unwrap();
+    assert_ne!(real_pid(&mut db), victim);
+    // A connection returned inside a transaction does not carry it to the next caller.
+    db.execute("BEGIN", &[]).unwrap();
+    db.execute("CREATE TEMP TABLE pool_probe (x int)", &[]).unwrap();
+    drop(db);
+    let mut db = solo.get().unwrap();
+    assert_eq!(db.tx_status(), TxStatus::Idle);
+    let found = db.query("SELECT to_regclass('pg_temp.pool_probe')::text", &[]).unwrap();
+    assert_eq!(found.get(0).unwrap().get_text(0).unwrap(), None, "the table of the dropped transaction is gone");
+    drop(db);
+    // What the pool saves.
+    let n = 40;
+    let start = Instant::now();
+    for _ in 0..n {
+        one_real(&mut pool.get().unwrap());
+    }
+    let pooled = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..n {
+        one_real(&mut Connection::connect(&real_config(), &opts).unwrap());
+    }
+    let fresh = start.elapsed();
+    println!("{n} calls: pooled {pooled:?}, a new session each {fresh:?}");
+    assert!(pooled * 2 < fresh, "pooled {pooled:?}, fresh {fresh:?}");
+    pool.close();
+    solo.close();
+    killer.close();
+}
+
+fn one_real(db: &mut Connection) {
+    assert_eq!(db.query("SELECT 1", &[]).unwrap().get(0).unwrap().get_i32(0).unwrap(), Some(1));
+}
+
+// ---- COPY: the tests live beside the fake server they use ----
+
+mod copy_tests;
+
+// ---- statements kept between calls: beside the fake server too ----
+
+mod kept;
+
+// ---- cancelling a statement at its deadline: a server that takes a second connection ----
+
+mod cancel;

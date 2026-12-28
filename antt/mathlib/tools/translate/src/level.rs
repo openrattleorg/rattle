@@ -300,6 +300,17 @@ fn item_zeros(cx: &mut Cx, c: Name, p: Mask) -> (Mask, bool) {
     };
     *table.write().unwrap().entry((c, p)).or_insert(r)
 }
+/// The items that together serve c at all levels, but for the generic one.
+pub fn copies(c: Name) -> Vec<ItemId> {
+    let s = sort_params(c);
+    if s.count_ones() > 10 { eprintln!("{} has more than 10 parameters that may be the level of Prop, too many to take each choice of them", show(c)); std::process::exit(2) }
+    let (mut cx, mut p, mut r) = (Cx::default(), s, vec![]);
+    while p != 0 { r.push(item(c, item_zeros(&mut cx, c, p).0)); p = (p - 1) & s }
+    r.sort_unstable();
+    r.dedup();
+    r.retain(|&i| i != c);
+    r
+}
 /// Whether the item of c with the zeros q serves a use with the zeros p.
 fn serves(cx: &mut Cx, c: Name, q: Mask, p: Mask) -> Serves {
     if q == p { return Serves::Yes }

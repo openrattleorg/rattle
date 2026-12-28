@@ -203,7 +203,7 @@ fn open_block(tr: &mut Tr, t: Name, ls: Ls, ps: &[E], base: u32) -> Block {
 fn item_at(tr: &mut Tr, c: Name, ls: Ls) -> ItemId { level::resolve(&mut tr.cx, c, ls).item }
 fn new_var(tr: &mut Tr, hint: &str) -> (V, A) { let v = tr.l.o.new_var(hint, 0); (v, tr.l.o.var(v)) }
 fn slot(item: ItemId, name: String, kind: &'static str, binders: Vec<Binder>, result: A, body: Body) -> Slot {
-    Slot { name, lean: show(level::item_const(item).0).into(), kind, levels: level::level_params(item), binders, result, body, abbrev: false, unfolding: vec![], mutual: 0 }
+    Slot { name, lean: level::show_item(item), kind, levels: level::level_params(item), binders, result, body, abbrev: false, unfolding: vec![], mutual: 0 }
 }
 fn pis(tr: &mut Tr, xs: &[E], mut r: A) -> A {
     for &x in xs.iter().rev() { let (t, v) = (tr.local_ty(x, false), tr.v(x, false)); r = tr.l.o.mk(AN::Pi(v, t, r)) }

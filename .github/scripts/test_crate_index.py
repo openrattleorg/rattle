@@ -864,6 +864,12 @@ def zip_cases():
         # Names.
         ("duplicate-name", "zip-name-duplicate", lambda: zip_bytes(base([entry(PREFIX + "/src/lib.rt", b"other")]))),
         ("duplicate-after-case-folding", "zip-name-duplicate", lambda: zip_bytes(base([entry(PREFIX + "/SRC/LIB.rt", b"other")]))),
+        ("two-folders-of-one-name-after-case-folding", "zip-name-duplicate", lambda: zip_bytes(base([entry(PREFIX + "/SRC/more.rt", b"other")]))),
+        ("two-folders-of-one-name-deeper", "zip-name-duplicate",
+         lambda: zip_bytes(base([entry(PREFIX + "/specs/a/x", b"x"), entry(PREFIX + "/specs/a-b/x", b"x"), entry(PREFIX + "/specs/A/y", b"x")]))),
+        ("a-folder-entry-in-another-case-than-its-files", "zip-name-duplicate",
+         lambda: zip_bytes(base([entry(PREFIX + "/Specs/", b"", attr=FOLDER), entry(PREFIX + "/specs/x", b"x")]))),
+        ("the-top-folder-in-two-cases", "zip-name-prefix", lambda: zip_bytes(base([entry(PREFIX.upper() + "/more.rt", b"x")]))),
         ("a-folder-and-a-file-of-one-name", "zip-name-duplicate",
          lambda: zip_bytes(base([entry(PREFIX + "/src/", b"", attr=0o040755 << 16 | 0x10, method=0), entry(PREFIX + "/SRC", b"x")]))),
         ("a-file-that-is-a-folder-too", "zip-name-conflict", lambda: zip_bytes(base([entry(PREFIX + "/src/lib.rt/deep", b"x")]))),
@@ -917,6 +923,12 @@ def zip_cases():
         ("a-pipe-in-a-name", "zip-name-windows", lambda: zip_bytes(base([entry(PREFIX + "/a|b", b"x")]))),
         ("an-angle-bracket-in-a-name", "zip-name-windows", lambda: zip_bytes(base([entry(PREFIX + "/a<b", b"x")]))),
         ("a-space-at-the-start-of-a-part", "zip-name-windows", lambda: zip_bytes(base([entry(PREFIX + "/ a", b"x")]))),
+        ("a-short-name-of-windows", "zip-name-windows", lambda: zip_bytes(base([entry(PREFIX + "/LIBRAR~1.RT", b"x")]))),
+        ("the-short-name-of-a-source", "zip-name-windows", lambda: zip_bytes(base([entry(PREFIX + "/src/library~2.rt", b"x")]))),
+        ("the-short-name-of-a-folder", "zip-name-windows", lambda: zip_bytes(base([entry(PREFIX + "/SRC~1/more.rt", b"x")]))),
+        ("a-git-folder", "zip-name-git", lambda: zip_bytes(base([entry(PREFIX + "/.git/x", b"x")]))),
+        ("a-git-folder-in-other-case-below-a-folder", "zip-name-git", lambda: zip_bytes(base([entry(PREFIX + "/src/.GIT/HEAD", b"x")]))),
+        ("a-git-file", "zip-name-git", lambda: zip_bytes(base([entry(PREFIX + "/src/.git", b"x")]))),
         ("a-build-file", "zip-name-bazel", lambda: zip_bytes(base([entry(PREFIX + "/BUILD", b"x")]))),
         ("a-build-bazel-file", "zip-name-bazel", lambda: zip_bytes(base([entry(PREFIX + "/src/build.bazel", b"x")]))),
         ("a-build-bazel-file-in-other-case", "zip-name-bazel", lambda: zip_bytes(base([entry(PREFIX + "/Build.Bazel", b"x")]))),
@@ -1140,7 +1152,9 @@ class Archive(unittest.TestCase):
                      PREFIX + "/src/console.rt", PREFIX + "/src/connect", PREFIX + "/src/null.rt", PREFIX + "/src/com10.rt",
                      PREFIX + "/src/auxiliary.rt", PREFIX + "/src/build.rs", PREFIX + "/src/BUILDING.md", PREFIX + "/src/rebuild.rt",
                      PREFIX + "/src/workspace_test.rt", PREFIX + "/src/bzl", PREFIX + "/src/a.bzl.rt", PREFIX + "/src/a b.rt",
-                     PREFIX + "/src/a'b", PREFIX + "/src/a(1).rt", PREFIX + "/src/lib+x.rt", PREFIX + "/src/.hidden"):
+                     PREFIX + "/src/a'b", PREFIX + "/src/a(1).rt", PREFIX + "/src/lib+x.rt", PREFIX + "/src/.hidden",
+                     PREFIX + "/.gitignore", PREFIX + "/src/.github", PREFIX + "/src/git", PREFIX + "/src/a~b.rt", PREFIX + "/src/lib.rt~",
+                     PREFIX + "/src-2/lib.rt", PREFIX + "/Src2/lib.rt"):
             with self.subTest(name=name):
                 data = zip_bytes(base([entry(name, attr=FOLDER) if name.endswith("/") else entry(name)]))
                 self.assertGreaterEqual(check(data).entries, 3)
@@ -1510,6 +1524,7 @@ NET_CASES = [
     ("a-status-line-of-http-2", "dl-response", {A_ZIP: b"HTTP/2 200\r\n\r\n"}, GOOD_URL, None),
     ("a-header-line-without-a-colon", "dl-response", {A_ZIP: b"HTTP/1.1 200 OK\r\nbad header\r\n\r\n"}, GOOD_URL, None),
     ("a-folded-header", "dl-response", {A_ZIP: b"HTTP/1.1 200 OK\r\nX-A: a\r\n b\r\n\r\n"}, GOOD_URL, None),
+    ("a-long-header-line-that-is-not-ascii", "dl-response", {A_ZIP: b"HTTP/1.1 200 OK\r\nX-A:" + b" " * 6000 + b"\x80\r\n\r\n"}, GOOD_URL, None),
     ("a-header-that-never-ends", "dl-response", {A_ZIP: [b"HTTP/1.1 200 OK\r\n"] + [b"X-A: " + b"a" * 1000 + b"\r\n"] * 40}, GOOD_URL, None),
     ("the-answer-ends-in-the-header", "dl-response", {A_ZIP: b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"}, GOOD_URL, None),
     ("a-content-encoding", "dl-response", {A_ZIP: http(200, b"abc", ["Content-Encoding: gzip"])}, GOOD_URL, None),
@@ -1728,6 +1743,12 @@ class Network(unittest.TestCase):
         net, _ = refused_download(self, {A_ZIP: [head] + [lambda: b"x"] * 10000}, "dl-timeout", tick=1.0, seconds=30)
         self.assertLessEqual(net.served, len(head) + 30)
         self.assertGreaterEqual(net.clock.now - 1000.0, 30)
+
+    def test_spaces_and_tabs_around_the_value_of_a_header_are_not_part_of_it(self):
+        net = FakeNet({A_ZIP: b"HTTP/1.1 200 OK\r\nContent-Length: \t 3 \t\r\nX-Empty:\r\nX-Blank:   \r\n\r\nabc"})
+        self.assertEqual(net.downloader().fetch(GOOD_URL), b"abc")
+        net = FakeNet({A_ZIP: b"HTTP/1.1 302 Found\r\nLocation:   /h1 \t\r\nContent-Length: 0\r\n\r\n", (GOOD_HOST, "/h1"): http(200, b"moved")})
+        self.assertEqual(net.downloader().fetch(GOOD_URL), b"moved")
 
     def test_a_read_that_ends_after_the_limit_is_too_late_even_if_nothing_more_is_needed(self):
         refused_download(self, {A_ZIP: http(200, b"complete in one piece")}, "dl-timeout", tick=100.0, seconds=60)

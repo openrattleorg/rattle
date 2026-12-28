@@ -31,6 +31,7 @@ use crate::place::{Origin, Place, Step, Use};
 use crate::walk::places::need_for;
 use crate::walk::task::Task;
 use crate::walk::tasks::{Tasks, then};
+use crate::walk::unwinding::Exit;
 use crate::walk::{Delivery, Need, Open, Walk, unnamed};
 use base::checked::to_u32;
 use base::{SmallVec, Span};
@@ -71,6 +72,11 @@ impl<'a> Walk<'a> {
         if is_async {
             self.cx.has_all(span, &[LangItem::Poll, LangItem::Overlap]);
         }
+        self.prepare_unwinding(
+            span,
+            self.tree.ty(function.body()),
+            self.exit_of_function(),
+        );
         let scope = self.open.draft.innermost_scope();
 
         let (mut parameters, is_drop) = (SmallVec::new(), self.cx.is_drop_method());
@@ -361,6 +367,7 @@ impl<'a> Walk<'a> {
         requires todo { IsSettled self.old todo.old }
         ensures { Settles self.old self.new todo.new }
     {
+        self.prepare_unwinding(span, self.tree.ty(closure.body()), Exit::Return);
         let scope = self.open.draft.innermost_scope();
         self.release_later(scope, receiver);
 
@@ -508,6 +515,7 @@ impl<'a> Walk<'a> {
             &self.open.draft,
             closure.is_move(),
             is_made,
+            self.tree.settings().whole_captures,
         );
         let need = if self.open.lends { Need::Move } else { found };
         self.check_lending(closure.maker(), &captures);

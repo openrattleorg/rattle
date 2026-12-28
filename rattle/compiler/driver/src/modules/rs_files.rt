@@ -1,21 +1,18 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! What a `.rs` file may not have: a contract, ghost code or a dialect.
+//! What a `.rs` file may not have: a contract, ghost code or a dialect. A `.rt` file that starts with
+//! `#![conditional]` may have neither of the first two.
 
 use crate::error::Error;
 use crate::modules::findings::{Finding, Findings, shifted};
 use base::{SourceFile, Span};
 use syntax::{BodyText, File, InnerItem, ItemKind, ParsedFile, Scratch, Walk};
 
-/// What follows its byte order mark and its `#!` line, if it has either. Each line keeps its number.
-pub(crate) fn without_preamble(text: &str) -> Option<SourceFile> {
-    let unmarked = text.strip_prefix("\u{feff}").unwrap_or(text);
-    let code = after_shebang(unmarked).unwrap_or(unmarked);
-    if code.len() == text.len() {
-        return None;
-    }
-    SourceFile::new(String::from(code)).ok()
+/// What follows its `#!` line, if it has one. Each line keeps its number. The text has lost its byte order mark
+/// already, and a second one is an error.
+pub(crate) fn without_shebang(text: &str) -> Option<SourceFile> {
+    SourceFile::new(String::from(after_shebang(text)?)).ok()
 }
 
 fn after_shebang(text: &str) -> Option<&str> {
@@ -60,6 +57,73 @@ pub(crate) fn errors_in(file: &ParsedFile) -> Vec<(Span, Error)> {
         find_attributes(text, &mut errors);
     }
     errors
+}
+
+/// Whether a `.rt` file asks for all conditions, in one of the `#![..]` that it starts with. This reads the text,
+/// since what the conditions leave out is gone before the file is parsed.
+pub(crate) fn asks_for_conditions(text: &str) -> bool {
+    let mut position = 0;
+    while position < text.len() {
+        let Some(name) = after_words(text, position, &["#", "!", "["]) else {
+            return false;
+        };
+        if after_words(text, name, &["conditional", "]"]).is_some() {
+            return true;
+        }
+        position = after_bracket(text, name);
+    }
+    false
+}
+
+/// Where these tokens end, if they are what follows.
+fn after_words(text: &str, mut position: usize, words: &[&str]) -> Option<usize> {
+    for word in words {
+        let (start, spelling) = spelling_after(text, position);
+        if spelling != *word {
+            return None;
+        }
+        position = start.saturating_add(spelling.len());
+    }
+    Some(position)
+}
+
+/// Where the `]` ends that closes a bracket. The position is inside it.
+fn after_bracket(text: &str, mut position: usize) -> usize {
+    let mut depth: usize = 1;
+    while position < text.len() && depth > 0 {
+        let (start, spelling) = spelling_after(text, position);
+        position = start.saturating_add(spelling.len().max(1));
+        match spelling {
+            "[" => depth = depth.saturating_add(1),
+            "]" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    position
+}
+
+/// The contracts of a `.rt` file with conditions, also those that one leaves out.
+pub(crate) fn contracts_beside_conditions(source: &SourceFile) -> Vec<(Span, Error)> {
+    of_conditions(contracts_in(&syntax::parse_borrowed(source)).0, false)
+}
+
+/// Like `errors_in`, for a `.rt` file with conditions.
+pub(crate) fn errors_beside_conditions(file: &ParsedFile) -> Vec<(Span, Error)> {
+    of_conditions(errors_in(file), true)
+}
+
+fn of_conditions(errors: Vec<(Span, Error)>, keeps_others: bool) -> Vec<(Span, Error)> {
+    let mut kept = Vec::new();
+    for (span, error) in errors {
+        match error {
+            Error::ContractInRsFile => kept.push((span, Error::ContractBesideConditions)),
+            // It picks its own dialect.
+            Error::DialectInRsFile => {}
+            _ if keeps_others => kept.push((span, error)),
+            _ => {}
+        }
+    }
+    kept
 }
 
 /// It also says whether all of the file parses.

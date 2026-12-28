@@ -1,0 +1,77 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// `extern "system"` imports, exports and pointers, where it is C's convention (Linux). `system.c` is plain C.
+// `tests/windows` has the same on Windows, where it is Microsoft's.
+
+type Three = extern "system" fn(u64, u64, u64) -> u64;
+type Mixed = extern "system" fn(f64, u32, f64, u8, u64, u64, u64) -> f64;
+
+unsafe extern "system" {
+    safe fn sys_add3(a: u64, b: u64, c: u64) -> u64;
+    safe fn sys_many(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64;
+    safe fn sys_scale(x: f64, n: u32) -> f64;
+    safe fn sys_call(f: Three, x: u64) -> u64;
+    safe fn sys_call_mixed(f: Mixed) -> f64;
+    safe fn sys_call_export() -> u64;
+    safe fn sys_call_export_mixed() -> f64;
+    safe fn sys_get_three() -> Three;
+}
+
+// What C calls back.
+#[unsafe(no_mangle)]
+pub extern "system" fn r_system_three(a: u64, b: u64, c: u64) -> u64 {
+    a + 10 * b + 100 * c
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn r_system_mixed(a: f64, b: u32, c: f64, d: u8, e: u64, f: u64, g: u64) -> f64 {
+    a + 10.0 * b as f64 + 100.0 * c + 1000.0 * d as f64 + 10000.0 * e as f64 + 100000.0 * f as f64
+        + 1000000.0 * g as f64
+}
+
+// A function of the program, which `sys_call` calls through a pointer.
+extern "system" fn local_three(a: u64, b: u64, c: u64) -> u64 {
+    a * 100 + b * 10 + c
+}
+
+// `"C"` and `"system"` are one type here.
+extern "C" fn c_three(a: u64, b: u64, c: u64) -> u64 {
+    a + b * 2 + c * 3
+}
+
+fn check(what: &str, got: u64, want: u64, failures: &mut u32) {
+    if got != want {
+        println!("{}: got {} want {}", what, got, want);
+        *failures += 1;
+    }
+}
+
+fn check_f(what: &str, got: f64, want: f64, failures: &mut u32) {
+    if got != want {
+        println!("{}: got {} want {}", what, got, want);
+        *failures += 1;
+    }
+}
+
+fn main() -> u8 {
+    let mut failures = 0;
+    let f = &mut failures;
+    check("add3", sys_add3(1, 2, 3), 321, f);
+    check("many", sys_many(1, 2, 3, 4, 5, 6, 7), 7654321, f);
+    check_f("scale", sys_scale(1.5, 4), 6.0, f);
+    check("call local", sys_call(local_three, 1), 123, f);
+    check("call export", sys_call_export(), 321, f);
+    check_f("call export mixed", sys_call_export_mixed(), 7654371.5, f);
+    check_f("call mixed", sys_call_mixed(r_system_mixed), 7654371.5, f);
+
+    // `extern "system" fn` is `extern "C" fn` on this target, and a pointer goes either way with no cast.
+    let as_c: extern "C" fn(u64, u64, u64) -> u64 = local_three;
+    check("system as C", as_c(1, 2, 3), 123, f);
+    let as_system: Three = c_three;
+    check("C as system", as_system(1, 2, 3), 14, f);
+    check("C's pointer", sys_get_three()(1, 2, 3), 1203, f);
+    check("by C", sys_call(as_system, 1), 1 + 2 * 2 + 3 * 3, f);
+
+    if failures == 0 { 0 } else { 1 }
+}

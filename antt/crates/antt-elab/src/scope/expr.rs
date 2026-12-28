@@ -1175,7 +1175,7 @@ impl<'a, 't> Scoper<'a, 't> {
                     self.tactic_call(tactic, self.text(*t), span, (before, start), rest)?
                 }
                 Named::Part => SeqItem::Part {
-                    text: self.text(*t).to_string(),
+                    text: self.dotted(*t).to_string(),
                     span,
                 },
             },

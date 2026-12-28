@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+//! The system's own panels for choosing files on macOS, over a window of `webview`.
+//!
+//! `show` returns at once and the panel comes up after the request being answered, because AppKit runs the event
+//! loop while a panel slides in, and the page may ask for something then. One panel at a time, whichever window asks. What the paths
+//! are for belongs to the caller (`ui_desktop::dialog`).
+
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_int, c_ulong, c_void};
+use std::ptr::{null_mut, without_provenance_mut};
+
+use crate::platform::pooled;
+use crate::webview::{
+    Id, Sel, _dispatch_main_q, class, dispatch_async_f, sel, send, send_bool, send_for_int, send_id, send_int, shown,
+    string, text,
+};
+
+/// What the panel looks like and what can be chosen in it.
+pub struct Panel<'a> {
+    pub kind: Kind<'a>,
+    /// A line at the top of the panel; none if empty.
+    pub message: &'a str,
+    /// File name extensions without their dot, none of them empty; every file if there are none.
+    pub extensions: &'a [String],
+}
+
+pub enum Kind<'a> {
+    /// Files that are there, or folders instead.
+    Open { folders: bool, many: bool },
+    /// A place for a file, with this name to begin with.
+    Save { name: &'a str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotShown {
+    /// `webview` has no such window open on this thread.
+    NoWindow,
+    /// The user has not answered the panel before it.
+    AlreadyOpen,
+}
+
+/// Gets the paths that the user chose, none if they cancelled.
+pub type Answer = Box<dyn FnOnce(Vec<String>)>;
+
+struct Open {
+    number: usize,
+    window: u64,
+    /// Held with a count of its own.
+    panel: Id,
+    save: bool,
+    answer: Answer,
+}
+
+thread_local! {
+    static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
+    static NUMBER: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The block that a panel calls with its answer, by the published block ABI. AppKit copies `size` bytes of it, so
+/// `number` goes with the copy; there is nothing in it to retain.
+#[repr(C)]
+struct Block {
+    class: *const c_void,
+    flags: c_int,
+    reserved: c_int,
+    invoke: unsafe extern "C" fn(*const Block, isize),
+    about: &'static About,
+    number: usize,
+}
+
+#[repr(C)]
+struct About {
+    reserved: c_ulong,
+    size: c_ulong,
+}
+static ABOUT: About = About { reserved: 0, size: size_of::<Block>() as c_ulong };
+
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn send_block(to: Id, sel: Sel, block: *const Block) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_id_block(to: Id, sel: Sel, a: Id, block: *const Block) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_f64(to: Id, sel: Sel, a: f64) -> Id;
+    static _NSConcreteStackBlock: c_void;
+}
+
+/// Shows a panel over `window`, and calls `answer` once when the user is done with it. Over a window that is not visible, where
+/// nobody could answer, the panel is transparent and cancelled at once. `answer` is dropped without a call if
+/// `dismiss` comes first, or that window closes.
+pub fn show(window: u64, panel: &Panel<'_>, answer: Answer) -> Result<(), NotShown> {
+    if shown(window).is_none() {
+        return Err(NotShown::NoWindow);
+    }
+    if OPEN.with_borrow(Option::is_some) {
+        return Err(NotShown::AlreadyOpen);
+    }
+    let save = matches!(panel.kind, Kind::Save { .. });
+    // SAFETY: there is a window, so this is the main thread and AppKit is loaded. Each message has the argument
+    // types of its documented method, and the panel copies the strings.
+    let made = pooled(|| unsafe {
+        let made = match panel.kind {
+            Kind::Open { folders, many } => {
+                let made = send(class(c"NSOpenPanel"), sel(c"openPanel"));
+                send_bool(made, sel(c"setCanChooseFiles:"), !folders);
+                send_bool(made, sel(c"setCanChooseDirectories:"), folders);
+                send_bool(made, sel(c"setAllowsMultipleSelection:"), many);
+                made
+            }
+            Kind::Save { name } => {
+                let made = send(class(c"NSSavePanel"), sel(c"savePanel"));
+                send_id(made, sel(c"setNameFieldStringValue:"), string(name));
+                made
+            }
+        };
+        send_id(made, sel(c"setMessage:"), string(panel.message));
+        if !panel.extensions.is_empty() {
+            let list = send(class(c"NSMutableArray"), sel(c"array"));
+            for extension in panel.extensions {
+                send_id(list, sel(c"addObject:"), string(extension));
+            }
+            send_id(made, sel(c"setAllowedFileTypes:"), list);
+        }
+        send(made, sel(c"retain"))
+    });
+    let number = NUMBER.get() + 1;
+    NUMBER.set(number);
+    OPEN.set(Some(Open { number, window, panel: made, save, answer }));
+    // SAFETY: the main queue runs `begin` on this thread, from the event loop. The number is not used as a pointer.
+    unsafe { dispatch_async_f(&raw const _dispatch_main_q, without_provenance_mut(number), begin) };
+    Ok(())
+}
+
+/// Brings up the panel with this number, unless it was dismissed before.
+unsafe extern "C" fn begin(number: *mut c_void) {
+    let number = number.addr();
+    let asked = OPEN.with_borrow(|open| open.as_ref().filter(|open| open.number == number).map(|open| (open.panel, open.window)));
+    let Some((panel, window)) = asked else { return };
+    let Some((window, visible)) = shown(window) else { return };
+    let block = Block {
+        class: &raw const _NSConcreteStackBlock,
+        flags: 0,
+        reserved: 0,
+        invoke: answered,
+        about: &ABOUT,
+        number,
+    };
+    // SAFETY: the panel is held by `OPEN`, and once more here because `answered` lets go of it. The window is open.
+    // Both methods copy the block before they return. A sheet would put its window on the screen, so a window that
+    // is not visible gets a panel of its own.
+    pooled(|| unsafe {
+        send(send(panel, sel(c"retain")), sel(c"autorelease"));
+        if visible {
+            send_id_block(panel, sel(c"beginSheetModalForWindow:completionHandler:"), window, &block);
+        } else {
+            send_f64(panel, sel(c"setAlphaValue:"), 0.0);
+            send_block(panel, sel(c"beginWithCompletionHandler:"), &block);
+            send_id(panel, sel(c"cancel:"), null_mut());
+        }
+    });
+}
+
+/// The user is done with the panel.
+unsafe extern "C" fn answered(block: *const Block, response: isize) {
+    const CHOSEN: isize = 1;
+    // SAFETY: AppKit passes its copy of the block that `begin` made.
+    let number = unsafe { (*block).number };
+    let Some(open) = OPEN.with_borrow_mut(|open| open.take_if(|open| open.number == number)) else { return };
+    // SAFETY: `open.panel` is live, and stays so for AppKit until the pool around this call is popped. `URLs` is an
+    // array of `NSURL`, and only an open panel has it; `URL` is one or null.
+    let paths = pooled(|| unsafe {
+        let path = |url| text(send(url, sel(c"path")));
+        match response {
+            CHOSEN if open.save => vec![path(send(open.panel, sel(c"URL")))],
+            CHOSEN => {
+                let urls = send(open.panel, sel(c"URLs"));
+                let count = send_for_int(urls, sel(c"count"));
+                (0..count).map(|at| path(send_int(urls, sel(c"objectAtIndex:"), at))).collect()
+            }
+            _ => Vec::new(),
+        }
+    });
+    unsafe { send(open.panel, sel(c"autorelease")) };
+    (open.answer)(paths);
+}
+
+/// Drops the `answer` of the panel that `window` has open, and closes it after the request being answered, for the
+/// reason that `show` waits. Does nothing when it has none.
+pub fn dismiss(window: u64) {
+    if let Some(open) = take(window) {
+        // SAFETY: the main queue runs `close` once on this thread, which made the panel, with the count `OPEN` had.
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, open.panel, close) };
+    }
+}
+
+fn take(window: u64) -> Option<Open> {
+    OPEN.with_borrow_mut(|open| open.take_if(|open| open.window == window))
+}
+
+/// `dismiss` for a window that is about to close.
+pub(crate) fn dismiss_now(window: u64) {
+    if let Some(open) = take(window) {
+        // SAFETY: as in `dismiss`.
+        unsafe { close(open.panel) };
+    }
+}
+
+/// Closes a panel that `OPEN` no longer has, so `answered` does nothing, and gives back its count.
+unsafe extern "C" fn close(panel: Id) {
+    // SAFETY: by the two callers above, on the main thread.
+    pooled(|| unsafe {
+        send_id(panel, sel(c"cancel:"), null_mut());
+        send(panel, sel(c"autorelease"));
+    });
+}

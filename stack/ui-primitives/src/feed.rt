@@ -1,0 +1,218 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A feed of articles that grows at the end. The app supplies the posts,
+//! loads more when asked, and moves focus in the rendered view.
+
+use crate::part::Part;
+use crate::Key;
+use ui::element::{BuildError, Element, Node};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    More,
+    Loading,
+    Failed,
+    Ended,
+}
+
+/// The feed's name, live status messages and retry button label.
+pub struct Words<'a> {
+    pub label: &'a str,
+    pub loading: &'a str,
+    pub failed: &'a str,
+    pub ended: &'a str,
+    pub empty: &'a str,
+    pub retry: &'a str,
+}
+
+/// An article's accessible name and body. Its zero-based index is its
+/// stable key. Keep earlier posts at the same index as new posts arrive.
+pub struct Post<'a> {
+    pub label: &'a str,
+    pub body: Element,
+}
+
+/// Where the app should move focus after rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Post(usize),
+    Feed,
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    /// Cancel the native key action.
+    pub handled: bool,
+    pub focus: Option<Focus>,
+    /// Start one load. The state is already Loading.
+    pub request_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Feed {
+    loaded: usize,
+    focused: usize,
+    state: State,
+}
+
+impl Feed {
+    /// Start with this many posts and an unknown total.
+    pub fn new(loaded: usize) -> Feed {
+        Feed { loaded, focused: 0, state: State::More }
+    }
+
+    pub fn len(&self) -> usize {
+        self.loaded
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.loaded == 0
+    }
+
+    /// The post that takes Tab, which need not be where DOM focus is now.
+    pub fn focused(&self) -> Option<usize> {
+        (!self.is_empty()).then_some(self.focused)
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Start a load on the app's initiative, such as on opening the page.
+    /// True permits the app to start one load. A failed load needs retry.
+    pub fn loading(&mut self) -> bool {
+        if self.state != State::More {
+            return false;
+        }
+        self.state = State::Loading;
+        true
+    }
+
+    /// A load delivered this many new posts at the end. If accepted, the
+    /// app appends their content before rendering. An empty batch keeps the
+    /// load pending. Use ended when the total is known, or failed on failure.
+    /// An unsolicited result or an unrepresentable count is refused.
+    pub fn added(&mut self, count: usize) -> bool {
+        if self.state != State::Loading || count == 0 {
+            return false;
+        }
+        let Some(loaded) = self.loaded.checked_add(count) else { return false };
+        self.loaded = loaded;
+        self.state = State::More;
+        true
+    }
+
+    pub fn failed(&mut self) {
+        if self.state == State::Loading {
+            self.state = State::Failed;
+        }
+    }
+
+    pub fn ended(&mut self) {
+        self.state = State::Ended;
+    }
+
+    fn near_end(&mut self, post: usize) -> bool {
+        self.loaded - post <= 2 && self.loading()
+    }
+
+    /// The last visible post. Pass None when no post is visible. An empty
+    /// feed can ask for its first page this way.
+    pub fn visible_through(&mut self, last: Option<usize>) -> bool {
+        match last {
+            Some(post) if post < self.loaded => self.near_end(post),
+            None if self.is_empty() => self.loading(),
+            _ => false,
+        }
+    }
+
+    /// Focus entered the post or one of its descendants. The post becomes
+    /// the Tab stop. True asks the app to start one load.
+    pub fn focus_post(&mut self, post: usize) -> bool {
+        if post >= self.loaded {
+            return false;
+        }
+        self.focused = post;
+        self.near_end(post)
+    }
+
+    /// Pass the post containing the event, or None for the feed itself.
+    /// Pass unmodified keys and Control+Home/End. Other modifier chords or
+    /// events handled by a nested control stay with the renderer.
+    pub fn key(&mut self, from: Option<usize>, key: Key, control: bool) -> Reply {
+        if from.is_some_and(|post: usize| post >= self.loaded) {
+            return Reply::default();
+        }
+        let last = self.loaded.saturating_sub(1);
+        let to = match (key, control) {
+            (Key::Home, true) => return Reply { handled: true, focus: Some(Focus::Before), request_more: false },
+            (Key::End, true) => return Reply { handled: true, focus: Some(Focus::After), request_more: false },
+            (Key::PageDown, false) if !self.is_empty() => Some(from.map_or(0, |post: usize| (post + 1).min(last))),
+            (Key::PageUp, false) => from.map(|post: usize| post.saturating_sub(1)),
+            (Key::PageDown, false) => None,
+            _ => return Reply::default(),
+        };
+        let request_more = match to {
+            Some(post) => self.focus_post(post),
+            None => key == Key::PageDown && self.is_empty() && self.loading(),
+        };
+        let focus = to.filter(|&post| Some(post) != from).map(Focus::Post);
+        Reply { handled: true, focus, request_more }
+    }
+
+    /// The retry button was activated. Move focus as the button disappears,
+    /// then start the new load.
+    pub fn retry(&mut self) -> Reply {
+        if self.state != State::Failed {
+            return Reply::default();
+        }
+        self.state = State::Loading;
+        self.focused = self.loaded.saturating_sub(1);
+        let focus = self.focused().map_or(Focus::Feed, Focus::Post);
+        Reply { handled: false, focus: Some(focus), request_more: true }
+    }
+
+    /// Render each loaded post with its app-supplied name and body.
+    pub fn view<'a>(&self, words: &Words, post: impl Fn(usize) -> Post<'a>) -> Result<Element, BuildError> {
+        let size = if self.state == State::Ended { self.loaded.to_string() } else { "-1".to_string() };
+        let posts = (0..self.loaded).map(|at: usize| {
+            let content = post(at);
+            Part::new("article", "post")
+                .key(&at.to_string())
+                .attr("role", "article")
+                .attr("aria-label", content.label)
+                .attr("data-post", at.to_string())
+                .attr("aria-posinset", (at + 1).to_string())
+                .attr("aria-setsize", &size)
+                .attr("tabindex", if at == self.focused { "0" } else { "-1" })
+                .child(Ok(content.body))
+                .build()
+        }).collect::<Result<Vec<Element>, BuildError>>()?;
+        let feed = Node::new("div")?
+            .attr("data-part", "feed")?
+            .attr("role", "feed")?
+            .attr("aria-label", words.label)?
+            .attr("tabindex", "-1")?;
+        let feed = if self.state == State::Loading { feed.attr("aria-busy", "true")? } else { feed };
+        let feed = Element::node(feed.with_children(posts)?);
+        let status = match self.state {
+            State::More => "",
+            State::Loading => words.loading,
+            State::Failed => words.failed,
+            State::Ended if self.is_empty() => words.empty,
+            State::Ended => words.ended,
+        };
+        let root = Part::new("div", "root").child(Ok(feed))
+            .child(Part::new("div", "status").attr("role", "status").text(status).build());
+        if self.state == State::Failed {
+            root.child(Part::new("button", "retry").attr("type", "button").text(words.retry).build()).build()
+        } else {
+            root.build()
+        }
+    }
+}

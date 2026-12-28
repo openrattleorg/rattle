@@ -170,6 +170,11 @@ unsafe def main (a : List String) : IO Unit := do
   for d in data, i in [0:data.size] do
     for c in d.constants do cs := cs.insertIfNew c.name (c, i)
   IO.println s!"{mods.size} modules, {cs.size} constants"
+  -- dump.c writes `optParam a b` and its kin as `a`, so a project may not mean anything else by these names.
+  for (n, k) in [(``outParam, 0), (``semiOutParam, 0), (``optParam, 1), (``autoParam, 1)] do
+    if let some (c, _) := cs[n]? then
+      let first := match c.value?, k with | some (.lam _ _ (.bvar 0) _), 0 | some (.lam _ _ (.lam _ _ (.bvar 1) _) _), 1 => true | _, _ => false
+      unless first do throw <| IO.userError s!"{n} isn't Lean's"
   dOpen out (.const ``PUnit [1]) (.const ``PUnit.unit [1])
   for n in always do discard <| dNeed n
   let mut roots := opt "-r"

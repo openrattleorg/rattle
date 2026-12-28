@@ -5,20 +5,22 @@
 //!
 //! A thread and its handle share the result, and whichever ends last drops it.
 
-use core::convert::Infallible;
+mod outcome;
+mod scoping;
+
+use outcome::{Owner, Packet};
+pub use outcome::Result;
+pub use scoping::scope;
 use core::marker::{PhantomData, Unconditional};
 use crate::fmt::{self, Debug, Formatter};
 use crate::string::String;
-use crate::sync::{Arc, Mutex};
+use crate::sync::Arc;
 use crate::thread::Ending;
-use crate::{intrinsics, io, thread};
+use crate::{io, thread};
 
 pub use crate::thread::*;
 
 const LEAST_STACK_BYTES: usize = 65536;
-
-/// It is always `Ok`, since a panic aborts.
-pub type Result<T> = core::result::Result<T, Infallible>;
 
 #[partial]
 pub fn spawn<F, T>(work: F) -> JoinHandle<T>
@@ -26,22 +28,22 @@ where
     F: FnOnce() -> T + Unconditional + Send + 'static,
     T: Send + Drop + 'static,
 {
-    let (shared, copy) = Shared::pair(None);
+    let (shared, copy) = Shared::pair(None, Owner::none());
     JoinHandle { shared, ending: Ending::of(thread::spawn(move || copy.run(work))) }
 }
 
 #[derive(Drop)]
 struct Shared<T> {
     thread: Thread,
-    result: Arc<Mutex<Option<T>>>,
+    result: Arc<Packet<T>>,
 }
 
 impl<T: Drop> Shared<T> {
     /// The handle's copy, and the thread's.
-    fn pair(name: Option<String>) -> (Shared<T>, Shared<T>) {
+    fn pair(name: Option<String>, owner: Owner) -> (Shared<T>, Shared<T>) {
         // A parent is numbered before its child.
         thread::current();
-        let (thread, result) = (Thread::new(name), Arc::new(Mutex::new(None)));
+        let (thread, result) = (Thread::new(name), Arc::new(Packet::new(owner)));
         (Shared { thread: thread.clone(), result: result.clone() }, Shared { thread, result })
     }
 
@@ -50,7 +52,7 @@ impl<T: Drop> Shared<T> {
     fn run<F: FnOnce() -> T + Unconditional>(self, work: F) {
         let Shared { thread, result } = self;
         thread.enter();
-        result.exchange(Some(work()));
+        result.fill(work);
     }
 }
 
@@ -73,7 +75,7 @@ impl<T: Drop> JoinHandle<T> {
     #[partial]
     pub fn join(mut self) -> Result<T> {
         self.ending.wait();
-        Ok(self.shared.result.exchange(None).unwrap())
+        self.shared.result.take()
     }
 }
 
@@ -119,7 +121,7 @@ impl Builder {
         F: FnOnce() -> T + Unconditional + Send + Drop + 'static,
         T: Send + Drop + 'static,
     {
-        let (shared, copy) = Shared::pair(self.name);
+        let (shared, copy) = Shared::pair(self.name, Owner::none());
         let options = thread::Builder::new().stack_size(self.stack_size);
         let started = options.spawn(move || copy.run(work))?;
         Ok(JoinHandle { shared, ending: Ending::of(started) })
@@ -135,36 +137,13 @@ impl Builder {
         F: FnOnce() -> T + Unconditional + Send + Drop + 'scope,
         T: Send + Drop + 'scope,
     {
-        let (shared, copy) = Shared::pair(self.name);
+        let (shared, copy) = Shared::pair(self.name, Owner::of(scope.threads));
         let ending = scope.threads.try_spawn_to_end(self.stack_size, move || copy.run(work))?;
         Ok(ScopedJoinHandle { handle: JoinHandle { shared, ending }, scope: PhantomData })
     }
 }
 
 // ---- Threads that borrow
-
-/// Calls `work`, and then waits for every thread that was started in its scope.
-#[partial]
-pub fn scope<'env, F, T>(work: F) -> T
-where
-    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T + Unconditional,
-{
-    let mut count: u32 = 0;
-    let running = &raw mut count;
-    let threads = thread::Scope {
-        running,
-        env: PhantomData,
-    };
-
-    // Each is lent for `'scope`, which the wait ends. The borrow checker would make that last until their last use.
-    let scope = Scope::of(unsafe { &*&raw const threads });
-    let result = work(unsafe { &*&raw const scope });
-
-    unsafe { thread::wait_for_all(running) };
-    intrinsics::forget(scope);
-    intrinsics::forget(threads);
-    result
-}
 
 /// Its threads may borrow for `'scope`, as they may the scope itself. `'env` outlives that, and stands for it outside.
 #[derive(Drop)]
@@ -184,7 +163,7 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         F: FnOnce() -> T + Unconditional + Send + 'scope,
         T: Send + Drop + 'scope,
     {
-        let (shared, copy) = Shared::pair(None);
+        let (shared, copy) = Shared::pair(None, Owner::of(self.threads));
         let ending = self.threads.spawn_to_end(move || copy.run(work));
         ScopedJoinHandle { handle: JoinHandle { shared, ending }, scope: PhantomData }
     }

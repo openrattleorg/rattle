@@ -133,6 +133,30 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// The same for an alias of a `dyn` or of a slice. A slice's alias has its element's type.
+    pub(crate) fn unsized_alias(
+        &mut self,
+        written: Type<'a>,
+    ) -> Option<(&'a Item, Ty, Segment<'a>)>
+        ensures keeps { Stays self.old self.new }
+        ensures has {
+            IfSome result λ it.
+              IsOneOf (items_of self.old) it.0.now × (it.0.now.kind ≡ ItemKind.Alias it.1)
+        }
+    {
+        let TypeKind::Path(path) = written.kind() else {
+            return None;
+        };
+        let id = self.item_named(path)?;
+        let item = self.item(id).ok()?;
+        let is_slice = self.definitions().forms.is_slice_alias(id);
+        match item.kind() {
+            ItemKind::Alias(ty) if is_slice || is_dyn(item, *ty) =>
+                Some((item, *ty, last_segment(path))),
+            _ => None,
+        }
+    }
+
     pub(crate) fn tailed(&mut self, written: Type<'a>) -> Option<Tailed<'a>>
         ensures { Stays self.old self.new }
     {

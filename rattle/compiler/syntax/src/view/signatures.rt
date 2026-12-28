@@ -9,7 +9,7 @@ ghost { from Rattle.syntax.specs.Internal.Tree use Role, Shape };
 use crate::form::Form;
 use crate::view::expressions::Expr;
 use crate::view::items::Attribute;
-use crate::view::patterns::Pattern;
+use crate::view::patterns::{Pattern, PatternKind};
 use crate::view::types::{Access, Bound, GenericArgument, Type};
 use crate::view::{HasRole, Ident, List, Subtree, Term, View};
 
@@ -146,6 +146,8 @@ pub enum Parameter<'a> {
         access: Access,
         name: Ident<'a>,
     },
+    /// `...`, which ends the parameters of a variadic import. A later pass checks where it may stand.
+    Variadic,
 }
 
 impl HasRole for Parameter<'_> {
@@ -166,10 +168,18 @@ impl<'a> View<'a> for Parameter<'a> {
                 access: Access::at(node, 1),
                 name: node.get(3),
             },
-            _ => Parameter::Pattern {
-                pattern: node.get(0),
-                ty: node.get(1),
-            },
+            _ => {
+                let pattern: Pattern<'a> = node.get(0);
+                let ty: Option<Type<'a>> = node.get(1);
+                // `..` is a pattern, and `...` has one more byte, which the parser left out.
+                if ty.is_none()
+                    && matches!(pattern.kind(), PatternKind::Rest)
+                    && node.span().len() == 3
+                {
+                    return Parameter::Variadic;
+                }
+                Parameter::Pattern { pattern, ty }
+            }
         }
     }
 }

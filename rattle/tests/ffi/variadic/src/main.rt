@@ -1,0 +1,145 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls C functions that take `...`: libc's `printf` and `snprintf`, and some that read their arguments back.
+//! It exits with the number of the checks that failed.
+
+use std::ffi::{c_char, c_int, c_long, c_uint, c_void};
+
+unsafe extern "C" {
+    fn printf(format: *const c_char, ...) -> c_int;
+    fn snprintf(buffer: *mut c_char, size: usize, format: *const c_char, ...) -> c_int;
+    fn fflush(stream: *mut c_void) -> c_int;
+
+    fn sum_doubles(count: c_int, ...) -> f64;
+    fn sum_longs(count: c_int, ...) -> i64;
+    fn sum_kinds(kinds: *const c_char, ...) -> f64;
+    fn just_the_first(first: c_int, ...) -> c_int;
+}
+
+fn text(bytes: &'static [u8]) -> *const c_char {
+    bytes.as_ptr() as *const c_char
+}
+
+fn check_text(name: &str, buffer: &[u8; 128], wanted: &str, failures: &mut u32) {
+    let mut length = 0;
+    while length < 128 && buffer[length] != 0 {
+        length += 1;
+    }
+    if &buffer[..length] != wanted.as_bytes() {
+        println!("Rattle: {}: found {} bytes that differ from {}", name, length, wanted);
+        *failures += 1;
+    }
+}
+
+fn check_int(name: &str, found: i64, wanted: i64, failures: &mut u32) {
+    if found != wanted {
+        println!("Rattle: {}: found {}, wanted {}", name, found, wanted);
+        *failures += 1;
+    }
+}
+
+fn check_float(name: &str, found: f64, wanted: f64, failures: &mut u32) {
+    if found != wanted {
+        println!("Rattle: {}: found {}, wanted {}", name, found, wanted);
+        *failures += 1;
+    }
+}
+
+fn main() -> u8 {
+    let mut failures = 0;
+    let f = &mut failures;
+    let mut buffer = [0u8; 128];
+    let at = buffer.as_mut_ptr() as *mut c_char;
+
+    unsafe {
+        // libc's own `printf`, whose line the test's expected output holds.
+        let written = printf(
+            text(b"int %d, string %s, double %.2f, char %c, long %ld, pointer %s, hex %x\n\0"),
+            42 as c_int,
+            text(b"text\0"),
+            2.5,
+            120 as c_int,
+            -9_000_000_000 as c_long,
+            text(b"same\0"),
+            255 as c_uint,
+        );
+        check_int("printf's count", written as i64, 81, f);
+        fflush(std::ptr::null_mut());
+
+        // Each of C's argument classes, alone and mixed.
+        let n = snprintf(at, 128, text(b"[%5d|%-4u|%08.3f]\0"), -7 as c_int, 9 as c_uint, 3.14159);
+        check_int("snprintf's count", n as i64, 21, f);
+        check_text("snprintf", &buffer, "[   -7|9   |0003.142]", f);
+
+        let n = snprintf(at, 128, text(b"%s=%d\0"), text(b"seven\0"), 7 as c_int);
+        check_int("snprintf string", n as i64, 7, f);
+        check_text("snprintf string text", &buffer, "seven=7", f);
+
+        // Nothing but the fixed parameters.
+        let n = snprintf(at, 128, text(b"plain\0"));
+        check_int("snprintf plain", n as i64, 5, f);
+        check_text("snprintf plain text", &buffer, "plain", f);
+
+        // More than six integers, so that some go on the stack.
+        let n = snprintf(
+            at,
+            128,
+            text(b"%d %d %d %d %d %d %d %d %d %d\0"),
+            1 as c_int, 2 as c_int, 3 as c_int, 4 as c_int, 5 as c_int,
+            6 as c_int, 7 as c_int, 8 as c_int, 9 as c_int, 10 as c_int,
+        );
+        check_int("snprintf ten ints", n as i64, 20, f);
+        check_text("snprintf ten ints text", &buffer, "1 2 3 4 5 6 7 8 9 10", f);
+
+        check_int("just_the_first", just_the_first(41) as i64, 42, f);
+
+        // The count of float registers in `al` is a bound, so 0, 1, 8 and more than 8 doubles all work.
+        check_float("sum_doubles 0", sum_doubles(0), 0.0, f);
+        check_float("sum_doubles 1", sum_doubles(1, 1.5), 1.5, f);
+        check_float("sum_doubles 3", sum_doubles(3, 1.0, 2.0, 3.0), 1.0 + 4.0 + 9.0, f);
+        check_float(
+            "sum_doubles 8",
+            sum_doubles(8, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0),
+            1.0 + 4.0 + 9.0 + 16.0 + 25.0 + 36.0 + 49.0 + 64.0,
+            f,
+        );
+        check_float(
+            "sum_doubles 10",
+            sum_doubles(10, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0),
+            1.0 + 4.0 + 9.0 + 16.0 + 25.0 + 36.0 + 49.0 + 64.0 + 81.0 + 100.0,
+            f,
+        );
+
+        check_int("sum_longs 2", sum_longs(2, 5i64, -6i64), 5 - 12, f);
+        check_int(
+            "sum_longs 9",
+            sum_longs(9, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64),
+            1 + 4 + 9 + 16 + 25 + 36 + 49 + 64 + 81,
+            f,
+        );
+
+        // An integer literal is a `c_int` and a float literal a `c_double`, as in Rust.
+        check_float("sum_kinds literals", sum_kinds(text(b"id\0"), 3, 0.5), 3.0 + 1.0, f);
+
+        let (x, y) = (10.0f64, 20.0f64);
+        check_float(
+            "sum_kinds mixed",
+            sum_kinds(
+                text(b"iludpdilp\0"),
+                -1 as c_int,
+                2i64,
+                3 as c_uint,
+                4.0f64,
+                &x as *const f64,
+                6.0f64,
+                7 as c_int,
+                8 as c_long,
+                &y as *const f64,
+            ),
+            -1.0 + 4.0 + 9.0 + 16.0 + 50.0 + 36.0 + 49.0 + 64.0 + 180.0,
+            f,
+        );
+    }
+    if failures == 0 { 0 } else { 1 }
+}

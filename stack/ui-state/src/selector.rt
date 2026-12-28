@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+
+//! Selectors: subscribe to "is the selected value equal to this key", so a
+//! new selection wakes the readers of two keys and not the whole list.
+//! Issue #893.
+//!
+//! Owns: `Selector<K>`, the selected value and who watches which key. Never
+//! absorbs: rendering; the woken readers are handed out by `take_woken`, as
+//! `Signals` does.
+//!
+//! The properties it keeps, tested in `tests/selector.rt`: a change wakes the
+//! readers of the old key, then those of the new one, each in the order they
+//! first read it, each once, and no one else; selecting the same value again
+//! wakes no one; and neither a change nor `unsubscribe` scans the other keys.
+
+use crate::signals::Reader;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One selected value, and the readers that compare a key with it.
+///
+/// Where nothing may be selected, use an `Option` as the key:
+/// `Selector::new(None::<u32>)`.
+pub struct Selector<K> {
+    selected: K,
+    readers: BTreeMap<K, Vec<Reader>>,
+    /// The same subscriptions by reader, so that one reader can leave
+    /// without a search through every key.
+    keys: BTreeMap<Reader, BTreeSet<K>>,
+    woken: Vec<Reader>,
+    /// The readers in `woken`, to add each only once.
+    queued: BTreeSet<Reader>,
+}
+
+impl<K: Clone + Ord> Selector<K> {
+    /// A selector with `selected` as its first value.
+    pub fn new(selected: K) -> Self {
+        Selector {
+            selected,
+            readers: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            woken: Vec::new(),
+            queued: BTreeSet::new(),
+        }
+    }
+
+    /// The selected value, without subscribing.
+    pub fn peek(&self) -> &K {
+        &self.selected
+    }
+
+    /// Whether `key` is selected, and `reader` is woken when that changes.
+    ///
+    /// A reader may watch several keys. One that moves to another key, as
+    /// when a row's props change, calls [`unsubscribe`](Self::unsubscribe)
+    /// before it reads, or it is still woken for the old key too.
+    pub fn read(&mut self, key: &K, reader: Reader) -> bool {
+        let keys = self.keys.entry(reader).or_default();
+        if !keys.contains(key) {
+            keys.insert(key.clone());
+            self.readers.entry(key.clone()).or_default().push(reader);
+        }
+        self.selected == *key
+    }
+
+    /// Selects `value`. If it differs from the last one, wakes the readers of
+    /// both. As with a signal, a woken reader reads again to stay subscribed.
+    pub fn set(&mut self, value: K) {
+        if self.selected == value {
+            return;
+        }
+        let old = std::mem::replace(&mut self.selected, value);
+        for key in [&old, &self.selected] {
+            for reader in self.readers.remove(key).unwrap_or_default() {
+                if let Some(keys) = self.keys.get_mut(&reader) {
+                    keys.remove(key);
+                    if keys.is_empty() {
+                        self.keys.remove(&reader);
+                    }
+                }
+                if self.queued.insert(reader) {
+                    self.woken.push(reader);
+                }
+            }
+        }
+    }
+
+    /// Forgets every subscription of `reader`, as when a component goes away.
+    pub fn unsubscribe(&mut self, reader: Reader) {
+        for key in self.keys.remove(&reader).unwrap_or_default() {
+            if let Some(readers) = self.readers.get_mut(&key) {
+                readers.retain(|&r| r != reader);
+                if readers.is_empty() {
+                    self.readers.remove(&key);
+                }
+            }
+        }
+        if self.queued.remove(&reader) {
+            self.woken.retain(|&r| r != reader);
+        }
+    }
+
+    /// The readers woken since the last call, each once, in the order they
+    /// were first woken.
+    pub fn take_woken(&mut self) -> Vec<Reader> {
+        self.queued.clear();
+        std::mem::take(&mut self.woken)
+    }
+}

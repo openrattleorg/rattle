@@ -44,16 +44,24 @@ The model is known to miss some rare executions, and our theorems say nothing ab
 
 Each foreign function's contract becomes an axiom, and one false axiom voids every guarantee, including memory safety. Verifying a program prints these axioms and writes them to `NAME.verdict.axioms`, which is where to look after an up-to-date rebuild. You should read them carefully since [a clause can assume more than it appears to](THREAT_MODEL_DETAILS.md#with-foreign-code). These programs are only verified down to MIR, so we also trust the backend's handling of them, the linker, libc and everything else in the executable.
 
+## With GPU kernels
+
+The guarantees don't reach a GPU. The program that writes PTX, `emit_ptx`, has no theorem, and its output is not MIR, which proofs are about. A program that launches a kernel trusts it, NVIDIA's compiler (`ptxas` or the driver's), the driver, the firmware and the GPU. It reaches them through foreign code, whose contracts are axioms (above). Even a proved kernel is proved for one thread that runs alone, so nothing is known of threads that use the same memory.
+
 ## With axioms in proofs
 
 A crate can opt into axioms such as excluded middle and choice, and verifying a program prints all of them. We expect AnTT to be consistent with those two, but this has not been proven. Our logic, standard library and compiler don't opt into any.
+
+## As a WebAssembly module
+
+No theorem covers a module, even if its program is verified for Linux. We trust [the backend that writes it](../compiler/backend/README.md#webassembly) and the browser that runs it. The module says so itself, in its section `rattle`. Its memory is as safe as a program's that's built without proofs.
 
 ## Known holes
 
 - **Stale AnTT caches**: AnTT has accepted false statements because of stale files, for example when an allowed axiom changed and files checked before that were still in use. Its soundness record says which of these faults are still open. After changing or moving anything in a library, delete any old file and all checked files, including each step's `.cache` folder, and rebuild every step. We have used an earlier fault of this kind to verify a false contract by running the prover's steps by hand. The ways that we found are now refused or show up in the printed axioms, but there may be others, and we know of none under Bazel.
 - **Custom axioms in AnTT**: If AnTT infers part of one of your own axioms or the definitions beneath it, such as with a tactic, an instance, an implicit argument or an `unfold`, the axiom's meaning can depend on how its libraries are built and ordered, and its printed type may not show this. We have used a contrived axiom like this to verify a false contract, including under Bazel. Write those parts out explicitly, and list your libraries in the same order everywhere.
 - **Editing during a build**: If you save a file while it is being verified, the result may describe its earlier text. Delete the build's outputs and caches, and then build again.
-- **Misleading contracts**: A contract can say less than it appears to, without any warning. For example, `Some LIMIT` in a pattern binds a new variable and matches any `Some`. See [the known cases](THREAT_MODEL_DETAILS.md#contracts-that-mislead).
+- **Misleading contracts**: A contract can say less than it appears to, without any warning. For example, `Some N` in a pattern binds a new variable and matches any `Some`. See [the known cases](THREAT_MODEL_DETAILS.md#contracts-that-mislead).
 - **Unlinked libraries**: A library may have unproved modules, and some checks only run on a whole program, so a library that builds can still have a false contract. Only rely on its contracts from a verified program.
 
 The details list [several smaller holes](THREAT_MODEL_DETAILS.md#known-holes). [AnTT's overview](../../antt/docs/overview.md) covers the known holes in the proof checker.

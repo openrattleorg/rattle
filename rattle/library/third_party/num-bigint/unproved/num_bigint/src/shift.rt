@@ -1,0 +1,103 @@
+// Copyright 2013-2014 The Rust Project Developers. Changed by the Open Rattle contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Shifts.
+
+use std::ops::{Shl, ShlAssign, Shr, ShrAssign};
+
+use super::{BigUint, from_digits};
+
+fn shift_left(digits: &[u64], by: u128) -> BigUint {
+    if digits.is_empty() {
+        return BigUint::ZERO;
+    }
+    let whole = usize::try_from(by >> 6).expect("capacity overflow");
+    let bits = (by & 63) as u32;
+    let mut data = Vec::with_capacity(whole.saturating_add(digits.len() + 1));
+    data.resize(whole, 0);
+    if bits == 0 {
+        data.extend_from_slice(digits);
+    } else {
+        let mut carry = 0;
+        for digit in digits {
+            data.push(*digit << bits | carry);
+            carry = *digit >> (64 - bits);
+        }
+        if carry != 0 {
+            data.push(carry);
+        }
+    }
+    BigUint { data }
+}
+
+fn shift_right(digits: &[u64], by: u128) -> BigUint {
+    let whole = usize::try_from(by >> 6).unwrap_or(usize::MAX);
+    if whole >= digits.len() {
+        return BigUint::ZERO;
+    }
+    let bits = (by & 63) as u32;
+    let mut data = digits[whole..].to_vec();
+    if bits != 0 {
+        let mut borrow = 0;
+        for digit in data.iter_mut().rev() {
+            let next = *digit << (64 - bits);
+            *digit = *digit >> bits | borrow;
+            borrow = next;
+        }
+    }
+    from_digits(data)
+}
+
+macro_rules! shifts {
+    ($($T:ty)*) => {$(
+        impl Shl<$T> for &BigUint {
+            type Output = BigUint;
+            fn shl(self, by: $T) -> BigUint {
+                #[allow(unused_comparisons)]
+                if by < 0 {
+                    panic!("attempt to shift left with negative");
+                }
+                shift_left(&self.data, by as u128)
+            }
+        }
+
+        impl Shl<$T> for BigUint {
+            type Output = BigUint;
+            fn shl(self, by: $T) -> BigUint {
+                &self << by
+            }
+        }
+
+        impl ShlAssign<$T> for BigUint {
+            fn shl_assign(&mut self, by: $T) {
+                *self = &*self << by;
+            }
+        }
+
+        impl Shr<$T> for &BigUint {
+            type Output = BigUint;
+            fn shr(self, by: $T) -> BigUint {
+                #[allow(unused_comparisons)]
+                if by < 0 {
+                    panic!("attempt to shift right with negative");
+                }
+                shift_right(&self.data, by as u128)
+            }
+        }
+
+        impl Shr<$T> for BigUint {
+            type Output = BigUint;
+            fn shr(self, by: $T) -> BigUint {
+                &self >> by
+            }
+        }
+
+        impl ShrAssign<$T> for BigUint {
+            fn shr_assign(&mut self, by: $T) {
+                *self = &*self >> by;
+            }
+        }
+    )*};
+}
+
+shifts! { u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize }

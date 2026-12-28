@@ -27,7 +27,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Nothing starts for a pull request nobody ran the checks on (pr_box.py).
+  ready:
+    name: the author ran the checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: The base's copy of the box check, never the pull request's own
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Its author ran tools/check.py (the line in the description)
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          [ -f base/.github/scripts/pr_box.py ] || { echo "::notice::pr_box.py is not on the base yet"; exit 0; }
+          python3 -B base/.github/scripts/pr_box.py "$PR"
+
   host-tests:
+    needs: ready
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -44,7 +72,7 @@ jobs:
           grep -q 'control: no reset' /tmp/control.c
           cc -std=gnu11 -I"$PWD/tests" -o /tmp/control /tmp/control.c timers.c
           if out=$(/tmp/control); then echo "control passed, so the test cannot see the bug"; exit 1; fi
-          echo "$out" | grep -q "FAIL: the parent's withdrawal reached the child"
+          echo "$out" | grep "FAIL: the parent's withdrawal reached the child" > /dev/null
       - name: Concurrent confine noted[] and persona stress test under TSan
         working-directory: x86-model/x86-run
         run: |

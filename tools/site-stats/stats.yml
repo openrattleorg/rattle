@@ -1,19 +1,31 @@
 # The live numbers on openrattle.org. This file is the workflow of the
-# public repo openrattleorg/stats (.github/workflows/stats.yml there): every
-# five minutes it runs tools/site-stats from this repo's main branch and
-# commits stats.json to openrattleorg/stats when it changed. The page reads
-# https://raw.githubusercontent.com/openrattleorg/stats/main/stats.json.
+# public repo openrattleorg/stats (.github/workflows/stats.yml there): about
+# every six minutes it runs tools/site-stats from this repo's main branch and
+# commits stats.json, README.md, the drawn fork table (forks.svg and
+# forks-dark.svg, shown in rattle's README) and the support tables (tables/,
+# shown in rattle's README and on the page) there when they changed.
+# The page reads
+# https://raw.githubusercontent.com/openrattleorg/stats/main/stats.json and
+# README.md there is the same numbers as a text table, which rattle's README
+# links to instead of typing a count.
+# It keeps its own time, because GitHub starts a timed workflow hours late:
+# each run waits five minutes (the wait timer of the environment
+# every-five-minutes, which holds no runner), does the job, and starts the
+# next run. The schedule below only starts the chain again if it ever broke.
+# One run goes at a time and one waits, so there is never a second chain.
+# To stop it, disable the workflow.
 # The data lives in its own repo so its commits never reach a clone of
 # rattle. No secret: GitHub's own token reads public data and pushes here.
 name: stats
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write # commit what the job makes
+  actions: write # start the next run
 
 concurrency:
   group: stats
@@ -21,6 +33,7 @@ concurrency:
 jobs:
   stats:
     if: github.repository == 'openrattleorg/stats'
+    environment: every-five-minutes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -32,17 +45,16 @@ jobs:
           repository: openrattleorg/rattle
           path: code
           persist-credentials: false
-          sparse-checkout: tools/site-stats
-      - name: Ask GitHub
+          sparse-checkout: |
+            tools/site-stats
+            .github/scripts
+            site
+      - name: Ask GitHub and commit what changed
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node code/tools/site-stats/src/main.mjs data/stats.json
-      - name: Commit stats.json if it changed
-        working-directory: data
-        run: |
-          git add stats.json 2>/dev/null || exit 0
-          git diff --cached --quiet && exit 0
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -q -m "stats: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          git push -q
+        run: code/tools/site-stats/publish.sh data
+      - name: Start the next run, whether or not this one worked
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run stats.yml -R openrattleorg/stats

@@ -1,0 +1,58 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `twenty_rounds`: each pass of its loop is one inner_block of 2.3.1, and it makes ten.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Rounds {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.chacha20.crate.needs {𝓁} as needs
+from Rattle.chacha20.specs use QUARTERROUND, inner_block, rounds
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌, ◌<ℤ◌
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use i32
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The loop's counter, an i32, steps from n to n + 1 below 10.
+counter-next : (n : ℕ) → n < 10 → wrap i32 (pos n +ℤ pos 1) ≡ pos (suc n)
+counter-next zero _ = refl
+counter-next (suc zero) _ = refl
+counter-next (suc (suc zero)) _ = refl
+counter-next (suc (suc (suc zero))) _ = refl
+counter-next (suc (suc (suc (suc zero)))) _ = refl
+counter-next (suc (suc (suc (suc (suc zero))))) _ = refl
+counter-next (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+counter-next (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+counter-next (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = refl
+counter-next (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = refl
+counter-next (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc n)))))))))) lt = absurd (omega only lt)
+
+-- One pass: the eight quarter rounds of 2.3.1, a column round then a diagonal round.
+pub twenty_rounds-loop-s-preserved : needs.twenty_rounds-loop-s-preserved-goal
+twenty_rounds-loop-s-preserved known =
+    let inv = known.loop-s.invariant in
+    let n = inv.0 in
+    let below : n < 10 = omega ((rw inv.1 at known.loop-s-test.is).by_parts) in
+    let chain : known.borrow-quarter_round-8.new ≡ inner_block known.loop-s.s =
+      known.quarter_round-8.ensures.value
+      ∙ ap (λ x. QUARTERROUND x 3 4 9 14) (known.quarter_round-7.ensures.value
+      ∙ ap (λ x. QUARTERROUND x 2 7 8 13) (known.quarter_round-6.ensures.value
+      ∙ ap (λ x. QUARTERROUND x 1 6 11 12) (known.quarter_round-5.ensures.value
+      ∙ ap (λ x. QUARTERROUND x 0 5 10 15) (known.quarter_round-4.ensures.value
+      ∙ ap (λ x. QUARTERROUND x 3 7 11 15) (known.quarter_round-3.ensures.value
+      ∙ ap (λ x. QUARTERROUND x 2 6 10 14) (known.quarter_round-2.ensures.value
+      ∙ ap (λ x. QUARTERROUND x 1 5 9 13) known.quarter_round.ensures.value)))))) in
+    (suc n, ap (λ c. wrap i32 (c +ℤ pos 1)) inv.1 ∙ counter-next n below, chain ∙ ap inner_block inv.2)
+
+-- The loop ends after ten passes.
+pub twenty_rounds-returns : needs.twenty_rounds-returns-goal
+twenty_rounds-returns known =
+    let inv = known.loop-s.invariant in
+    let n = inv.0 in
+    let at-least : 10 ≤ n = omega ((rw inv.1 at known.loop-s-test.is).by_parts) in
+    let positive : pos 0 <ℤ pos n = record { by_parts = omega } in
+    let at-most : n ≤ 10 = omega (((rw inv.1 at known.loop-s.is-between.1) positive).by_parts) in
+    let ten : n ≡ 10 = omega in
+    known.end-s ∙ inv.2 ∙ ap (rounds known.args.s.old) ten

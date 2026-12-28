@@ -27,7 +27,7 @@ constants() {
   local name value
   echo 'from Prim.Native.Nat use ℕ'
   for name in "${@:3}"; do
-    value=$(sed -En "s/u32::MAX/(1 << 32) - 1/; s/^pub.* const $name: \w+ = ([0-9<* ()-]+);$/\1/p" "$1" | grep .)
+    value=$(sed -En "s/u32::MAX/(1 << 32) - 1/; s/^pub.* const $name: [a-z0-9]+ = ([0-9<* ()-]+);$/\1/p" "$1" | grep .)
     printf '\nabbrev pub %s : ℕ\n%s = %d\n' "$2$name" "$2$name" $((value))
   done
 }
@@ -40,7 +40,7 @@ types() {
     { sub(/^pub(\(crate\))? /, "") }
     /^(enum|struct) / && $2 ~ names {
       name = prefix $2
-      print "\npub", $1 == "enum" ? "data" : "record", name, ": Type 0 where"
+      print "\npub", ($1 == "enum" ? "data" : "record"), name, ": Type 0 where"
       next
     }
     !name || /^ *(\/\/|#|$)/ { next }

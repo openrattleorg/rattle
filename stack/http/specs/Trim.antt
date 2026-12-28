@@ -1,0 +1,78 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The blanks at the two ends of a field value, as numbers: `trimmed` of `Reading` and the loops that find them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, take_next
+from Rattle.head.specs.Grammar use is_blank
+from Rattle.head.specs.Reading use left, trimmed
+from Rattle.head.specs.Scan use count, count_end, count_next, left_drop
+from native.List use
+    drop, drop-nil, get_elem?, length, length-reverse, take, take-append_of_le, take-length, take-nil
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, reverse-append, reverse-cons, reverse-reverse, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What is left of a list after the end is cut off is its reverse, cut at the other end.
+pub reverse_drop : (k : ℕ) (r : List ℕ) → reverse (drop k r) ≡ take (length r - k) (reverse r)
+unfolding reverse
+reverse_drop k [] = rw (drop-nil k, take-nil (0 - k)) refl
+reverse_drop zero (x ∷ xs) =
+    let same : length (x ∷ xs) - 0 ≡ length (reverse (x ∷ xs)) = rw (length-reverse (x ∷ xs)) omega in
+    rw same (sym (take-length (reverse (x ∷ xs))))
+reverse_drop (suc k) (x ∷ xs) =
+    let small : length xs - k ≤ length (reverse xs) = rw (length-reverse xs) omega in
+    let same : length (x ∷ xs) - suc k ≡ length xs - k = omega in
+    rw (same, reverse-cons x xs)
+      (reverse_drop k xs ∙ sym (take-append_of_le (length xs - k) (reverse xs) [ x ] small))
+
+-- The loop that looks for the blanks at the end, one byte after the other: `end` is on its way from the end of the text
+-- to the start of the blanks.
+abbrev pub Backed : (p : ℕ → Bool) (text : List ℕ) (end : ℕ) → Type 0
+Backed p text end =
+    (end ≤ length text) × (length text - end + count p (reverse (take end text)) ≡ count p (reverse text))
+
+pub backed_init : (p : ℕ → Bool) (text : List ℕ) → Backed p text (length text)
+backed_init p text = (omega, rw (take-length text) omega)
+
+pub backed_step : (p : ℕ → Bool) (text : List ℕ) (end x : ℕ)
+    → Backed p text end → 0 < end → get_elem? text (end - 1) ≡ some x → p x ≡ true
+    → Backed p text (end - 1)
+backed_step p text end x here more found is_p =
+    let sum : end - 1 + 1 ≡ end = omega in
+    let cut : take end text ≡ take (end - 1) text ++ [ x ] =
+        subst (λ n. take n text ≡ take (end - 1) text ++ [ x ]) sum (take_next text (end - 1) found) in
+    let flipped : reverse (take end text) ≡ x ∷ reverse (take (end - 1) text) =
+        ap reverse cut ∙ reverse-append (take (end - 1) text) [ x ] in
+    let c : count p (reverse (take end text)) ≡ suc (count p (reverse (take (end - 1) text))) =
+        rw is_p at (ap (count p) flipped) in
+    (omega only (here.0, more), omega only (here.0, here.1, c, more))
+
+pub backed_zero : (p : ℕ → Bool) (text : List ℕ) → Backed p text 0 → length text ≡ count p (reverse text)
+backed_zero p text here = omega only here.1
+
+pub backed_stop : (p : ℕ → Bool) (text : List ℕ) (end x : ℕ)
+    → Backed p text end → 0 < end → get_elem? text (end - 1) ≡ some x → p x ≡ false
+    → length text - end ≡ count p (reverse text)
+backed_stop p text end x here more found not_p =
+    let sum : end - 1 + 1 ≡ end = omega in
+    let cut : take end text ≡ take (end - 1) text ++ [ x ] =
+        subst (λ n. take n text ≡ take (end - 1) text ++ [ x ]) sum (take_next text (end - 1) found) in
+    let flipped : reverse (take end text) ≡ x ∷ reverse (take (end - 1) text) =
+        ap reverse cut ∙ reverse-append (take (end - 1) text) [ x ] in
+    let c : count p (reverse (take end text)) ≡ 0 = rw not_p at (ap (count p) flipped) in
+    omega only (here.1, c)
+
+-- The blanks at the end of a text are cut off by the number that `Backed` finds.
+trimmed_end : (text : List ℕ) → reverse (left is_blank (reverse text)) ≡ take (length text - count is_blank (reverse text)) text
+trimmed_end text =
+    let flipped = reverse_drop (count is_blank (reverse text)) (reverse text) in
+    rw (left_drop is_blank (reverse text)) (rw (length-reverse text, reverse-reverse text) at flipped)
+
+-- What `trimmed` leaves of a text: it starts after the blanks at its start, and ends before those at its end.
+pub trimmed_is : (text : List ℕ)
+    → trimmed text ≡ take (length (drop (count is_blank text) text) - count is_blank (reverse (drop (count is_blank text) text)))
+        (drop (count is_blank text) text)
+unfolding trimmed
+trimmed_is text = rw (left_drop is_blank text) (trimmed_end (drop (count is_blank text) text))

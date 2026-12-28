@@ -4,7 +4,8 @@
 
 use core::mem::MaybeUninit;
 use crate::alloc::{allocate_one, allocate_zeroed};
-use crate::boxed::Box;
+use crate::boxed::{Box, BoxSlice};
+use crate::vec::Vec;
 
 impl<T> Box<T> {
     pub fn new_uninit() -> Box<MaybeUninit<T>> {
@@ -13,6 +14,67 @@ impl<T> Box<T> {
 
     pub fn new_zeroed() -> Box<MaybeUninit<T>> {
         unsafe { Box::from_raw(allocate_zeroed::<MaybeUninit<T>>(1).as_ptr()) }
+    }
+}
+
+impl<T> BoxSlice<T> {
+    pub fn new_uninit_slice(len: usize) -> BoxSlice<MaybeUninit<T>> {
+        let mut rooms = Vec::<MaybeUninit<T>>::with_capacity(len);
+        unsafe { rooms.set_len(len) };
+        rooms.into_boxed_slice()
+    }
+
+    pub fn new_zeroed_slice(len: usize) -> BoxSlice<MaybeUninit<T>> {
+        let rooms: Vec<MaybeUninit<T>> = unsafe { Vec::from_parts(allocate_zeroed(len), len, len) };
+        rooms.into_boxed_slice()
+    }
+}
+
+impl<T: Drop, const N: usize> TryFrom<Vec<T>> for Box<[T; N]> {
+    type Error = Vec<T>;
+
+    /// The elements stay in their block, unless it is larger than they need.
+    fn try_from(elements: Vec<T>) -> Result<Box<[T; N]>, Vec<T>> {
+        if elements.len() != N {
+            return Err(elements);
+        }
+        Ok(as_array(elements.into_boxed_slice()))
+    }
+}
+
+impl<T: Drop, const N: usize> TryFrom<BoxSlice<T>> for Box<[T; N]> {
+    type Error = BoxSlice<T>;
+
+    fn try_from(elements: BoxSlice<T>) -> Result<Box<[T; N]>, BoxSlice<T>> {
+        if elements.len() != N {
+            return Err(elements);
+        }
+        Ok(as_array(elements))
+    }
+}
+
+/// It has to have `N` elements. Its block is then the size of the array.
+fn as_array<T, const N: usize>(elements: BoxSlice<T>) -> Box<[T; N]> {
+    let (buffer, _, _) = elements.into_vec().into_raw_parts();
+    unsafe { Box::from_raw(buffer as *mut [T; N]) }
+}
+
+impl<T: Drop> Box<T> {
+    /// Rust has this for a box of a slice, which is a `BoxSlice` here.
+    #[partial]
+    pub fn from_iter<I>(items: I) -> BoxSlice<T>
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        items.into_iter().collect()
+    }
+}
+
+impl<T> BoxSlice<MaybeUninit<T>> {
+    pub unsafe fn assume_init(self) -> BoxSlice<T> {
+        let (buffer, len, capacity) = self.into_vec().into_raw_parts();
+        unsafe { Vec::from_raw_parts(buffer as *mut T, len, capacity) }.into_boxed_slice()
     }
 }
 

@@ -1,0 +1,62 @@
+# AnTT's full landing gate (devloop --landing): over an hour on a free runner,
+# and advisory (#5), so it has its own workflow. Inside antt.yml it kept
+# main's one run, and with it the bot's verdict on main, open for hours after
+# ci-ok had answered, and it ran on every push of every pull request
+# (MISTAKES.yaml long-job-holds-ci-slots). The check keeps its name:
+# automerge_gate.py LANDING merges antt code only after it passed.
+#
+# On a pull request a push only records a skipped run, on no machine. The
+# pump (.github/scripts/ci_slots.py pump, run by ci-sweep.yml) starts that run
+# again once the pull request's tests passed, one long job at a time while
+# tests wait (.github/ci-budget.yaml). A run started again by GITHUB_TOKEN
+# has github-actions[bot] as its triggering actor, which is what the job's
+# `if` reads; a person who has write access can start it the same way by hand.
+name: landing
+
+on:
+  push:
+    branches: [main]
+    paths: ["antt/**", ".github/workflows/landing.yml"]
+  pull_request:
+    paths: ["antt/**", ".github/workflows/landing.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A pull request keeps only its newest run. Main runs one at a time and the
+# newest push waits, as in antt.yml, in a group of its own.
+concurrency:
+  group: landing-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  landing:
+    name: devloop --landing (Linux x86-64)
+    if: github.event_name != 'pull_request' || github.triggering_actor == 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    defaults:
+      run:
+        working-directory: antt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The gate checks its table of invisible characters against Python's
+      # Unicode data, which must be 15.1.0: CPython 3.13 has it, the runner's
+      # own 3.14 has 16.0.0 (antt/tools/invisible-characters/README.md).
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # devloop builds in DEVLOOP_TARGET_DIR, not in antt/target
+          workspaces: antt -> target/devloop/target
+      - name: Gate
+        env:
+          FMT_CHECK: "1"
+          DEVLOOP_TARGET_DIR: target/devloop
+          # One lane at a time: all at once peaked at 38 GB; the runner has 16.
+          DEVLOOP_SERIAL: "1"
+        run: ./devloop.sh --landing

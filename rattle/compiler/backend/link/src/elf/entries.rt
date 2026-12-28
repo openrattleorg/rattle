@@ -1,0 +1,539 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The entries of `.debug_info`: one compile unit, with the functions that the executable has and the
+//! types that they mention.
+//!
+//! An item is inside namespaces that spell its path. An enum with fields is a struct whose fields depend
+//! on its tag, as DWARF has it, and each variant's fields are in a struct of their own.
+
+use super::lines::{Found, Header, file_number, put_signed, put_string, put_unsigned};
+use super::format::{put_u16s, put_u32s, put_u64s};
+use debug_info::{DebugInfo, Encoding, Enum, Field, Shape, Type, TypeIndex};
+
+/// `DW_LANG_Rust`, since Rattle is written like Rust.
+const LANGUAGE: u16 = 0x1c;
+
+const PRODUCER: &str = "rattle";
+
+const DW_UT_COMPILE: u8 = 1;
+
+/// The compile unit: its producer, language, name, directory, range of addresses and line table.
+const UNIT: u8 = 1;
+
+/// Its name.
+const NAMESPACE: u8 = 2;
+
+/// Its name, file, line, column, address and size.
+const FUNCTION: u8 = 3;
+
+/// The same, and its result.
+const FUNCTION_WITH_RESULT: u8 = 4;
+
+/// Its type.
+const PARAMETER: u8 = 5;
+
+/// Its name, encoding and size.
+const SCALAR: u8 = 6;
+
+/// Its name.
+const POINTER: u8 = 7;
+
+/// Its name and its pointee.
+const POINTER_TO: u8 = 8;
+
+/// Its element.
+const ARRAY: u8 = 9;
+
+/// An array's.
+const LENGTH: u8 = 10;
+
+/// A struct that is only declared: its name.
+const OPAQUE: u8 = 11;
+
+/// Its name and size.
+const STRUCT: u8 = 12;
+
+/// Its name, type and offset.
+const MEMBER: u8 = 13;
+
+/// An enum without fields: its name, its tag's type and its size.
+const ENUMERATION: u8 = 14;
+
+/// Its name and number.
+const ENUMERATOR: u8 = 15;
+
+/// The variants of an enum without a tag.
+const VARIANTS: u8 = 16;
+
+/// Those of one with a tag, which is the next entry.
+const VARIANTS_BY_TAG: u8 = 17;
+
+/// Its type and offset.
+const TAG: u8 = 18;
+
+/// One that has no number.
+const VARIANT: u8 = 19;
+
+/// Its number.
+const NUMBERED_VARIANT: u8 = 20;
+
+/// Its name and number, in an enum whose tag is signed.
+const SIGNED_ENUMERATOR: u8 = 21;
+
+/// Each kind of entry: its number, its tag, whether it has children, and its attributes with their
+/// forms. Then the end of the table.
+pub const ABBREVIATIONS: [u8; 206] = [
+    // UNIT
+    1, 0x11, 1, 0x25, 8, 0x13, 5, 3, 8, 0x1b, 8, 0x11, 1, 0x12, 7, 0x10, 0x17, 0, 0,
+    // NAMESPACE
+    2, 0x39, 1, 3, 8, 0, 0,
+    // FUNCTION
+    3, 0x2e, 1, 3, 8, 0x3a, 15, 0x3b, 15, 0x39, 15, 0x11, 1, 0x12, 7, 0, 0,
+    // FUNCTION_WITH_RESULT
+    4, 0x2e, 1, 3, 8, 0x3a, 15, 0x3b, 15, 0x39, 15, 0x11, 1, 0x12, 7, 0x49, 0x13, 0, 0,
+    // PARAMETER
+    5, 5, 0, 0x49, 0x13, 0, 0,
+    // SCALAR
+    6, 0x24, 0, 3, 8, 0x3e, 11, 11, 15, 0, 0,
+    // POINTER
+    7, 15, 0, 3, 8, 0, 0,
+    // POINTER_TO
+    8, 15, 0, 3, 8, 0x49, 0x13, 0, 0,
+    // ARRAY
+    9, 1, 1, 0x49, 0x13, 0, 0,
+    // LENGTH
+    10, 0x21, 0, 0x37, 15, 0, 0,
+    // OPAQUE
+    11, 0x13, 0, 3, 8, 0x3c, 0x19, 0, 0,
+    // STRUCT
+    12, 0x13, 1, 3, 8, 11, 15, 0, 0,
+    // MEMBER
+    13, 13, 0, 3, 8, 0x49, 0x13, 0x38, 15, 0, 0,
+    // ENUMERATION
+    14, 4, 1, 3, 8, 0x49, 0x13, 11, 15, 0x6d, 0x19, 0, 0,
+    // ENUMERATOR
+    15, 0x28, 0, 3, 8, 0x1c, 15, 0, 0,
+    // VARIANTS
+    0x10, 0x33, 1, 0, 0,
+    // VARIANTS_BY_TAG
+    0x11, 0x33, 1, 0x15, 0x13, 0, 0,
+    // TAG
+    0x12, 13, 0, 0x49, 0x13, 0x38, 15, 0x34, 0x19, 0, 0,
+    // VARIANT
+    0x13, 0x19, 1, 0, 0,
+    // NUMBERED_VARIANT
+    0x14, 0x19, 1, 0x16, 15, 0, 0,
+    // SIGNED_ENUMERATOR
+    0x15, 0x28, 0, 3, 8, 0x1c, 13, 0, 0,
+    0,
+];
+
+/// A function or a type, by the path that it is in.
+type Placed<'a> = (&'a str, usize, Entry);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Entry {
+    /// By its place among those that were found.
+    Function(usize),
+    Type(usize),
+}
+
+/// `.debug_info`, unless it takes 4 GiB or more.
+pub fn debug_entries(
+    found: &[Found],
+    info: &DebugInfo,
+    files: &[&str],
+    directory: &str,
+    text: Header,
+) -> Option<Vec<u8>> {
+    let mut entries = Entries {
+        info,
+        out: Vec::new(),
+        places: vec![0; info.types.len()],
+        references: Vec::new(),
+    };
+    entries.put_unit(files, directory, text);
+
+    let mut open: Vec<&str> = Vec::new();
+    for (path, _, entry) in all_placed(found, info) {
+        entries.enter(&mut open, path);
+        match entry {
+            Entry::Function(index) => entries.put_function(found.get(index)?, files)?,
+            Entry::Type(index) => entries.put_type(index)?,
+        }
+    }
+    entries.enter(&mut open, "");
+    entries.out.push(0);
+    entries.finish()
+}
+
+/// All that get an entry, with those of a path together.
+fn all_placed<'a>(found: &[Found], info: &'a DebugInfo) -> Vec<Placed<'a>> {
+    let mut placed = Vec::new();
+    for index in 0..found.len() {
+        if let Some(it) = found.get(index)
+            && let Some(function) = info.functions.get(it.2)
+        {
+            placed.push((split(&function.name).0, placed.len(), Entry::Function(index)));
+        }
+    }
+    for index in types_of(found, info) {
+        if let Some(ty) = info.types.get(index) {
+            placed.push((split(&ty.name).0, placed.len(), Entry::Type(index)));
+        }
+    }
+    placed.sort_unstable();
+    placed
+}
+
+/// The types that these functions lead to, each once.
+fn types_of(found: &[Found], info: &DebugInfo) -> Vec<usize> {
+    let mut reached = Reached {
+        is_in: vec![false; info.types.len()],
+        types: Vec::new(),
+    };
+    for it in found {
+        if let Some(function) = info.functions.get(it.2)
+            && let Some(signature) = &function.signature
+        {
+            if let Some(result) = signature.result {
+                reached.add(result);
+            }
+            for parameter in &signature.parameters {
+                reached.add(*parameter);
+            }
+        }
+    }
+    // No type is added twice, so this many steps reach the end.
+    for at in 0..info.types.len() {
+        let Some(index) = reached.types.get(at) else {
+            break;
+        };
+        if let Some(ty) = info.types.get(*index) {
+            reached.add_parts(&ty.shape);
+        }
+    }
+    reached.types
+}
+
+struct Reached {
+    is_in: Vec<bool>,
+    types: Vec<usize>,
+}
+
+impl Reached {
+    fn add(&mut self, ty: TypeIndex) {
+        let index = ty as usize;
+        if let Some(is_in) = self.is_in.get_mut(index)
+            && !*is_in
+        {
+            *is_in = true;
+            self.types.push(index);
+        }
+    }
+
+    fn add_parts(&mut self, shape: &Shape) {
+        match shape {
+            Shape::Opaque | Shape::Scalar(_, _) | Shape::Pointer(None) => {}
+            Shape::Pointer(Some(ty)) | Shape::Array(ty, _) => self.add(*ty),
+            Shape::Struct(it) => self.add_fields(&it.fields),
+            Shape::Enum(it) => {
+                if let Some(tag) = &it.tag {
+                    self.add(tag.ty);
+                }
+                for variant in &it.variants {
+                    self.add_fields(&variant.fields);
+                }
+            }
+        }
+    }
+
+    fn add_fields(&mut self, fields: &[Field]) {
+        for field in fields {
+            self.add(field.ty);
+        }
+    }
+}
+
+/// An item's path and its name. The arguments of a generic one are part of its name. A type that isn't
+/// an item, such as a reference, has no path.
+fn split(name: &str) -> (&str, &str) {
+    let (mut depth, mut before, mut end) = (0usize, 0u8, None);
+    for (at, byte) in name.as_bytes().iter().enumerate() {
+        match *byte {
+            b'<' | b'(' | b'[' if at == 0 => return ("", name),
+            b'&' | b'*' | b' ' if depth == 0 => return ("", name),
+            b'<' | b'(' | b'[' => depth = depth.saturating_add(1),
+            b'>' if before == b'-' => {}
+            b'>' | b')' | b']' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 && before == b':' => end = Some(at),
+            _ => {}
+        }
+        before = *byte;
+    }
+    if let Some(end) = end
+        && let Some(path) = name.get(..end.saturating_sub(1))
+        && let Some(own) = name.get(end.saturating_add(1)..)
+    {
+        return (path, own);
+    }
+    ("", name)
+}
+
+#[derive(Drop)]
+struct Entries<'a> {
+    info: &'a DebugInfo,
+    /// The section after its first field, which is its length.
+    out: Vec<u8>,
+    /// Where each type's entry is, or 0 for one that has none.
+    places: Vec<u32>,
+    /// Where a type's place is to be filled in.
+    references: Vec<(usize, TypeIndex)>,
+}
+
+impl<'a> Entries<'a> {
+    /// Where the next byte goes, from the start of the section.
+    fn here(&self) -> Option<u32> {
+        u32::try_from(self.out.len()).ok()?.checked_add(4)
+    }
+
+    fn put_unit(&mut self, files: &[&str], directory: &str, text: Header) {
+        put_u16s(&mut self.out, &[5]);
+        self.out.extend_from_slice(&[DW_UT_COMPILE, 8, 0, 0, 0, 0, UNIT]);
+        put_string(&mut self.out, PRODUCER);
+        put_u16s(&mut self.out, &[LANGUAGE]);
+        // The unit's own file has the first function.
+        put_string(&mut self.out, files.first().copied().unwrap_or(""));
+        put_string(&mut self.out, directory);
+        put_u64s(&mut self.out, &[text.address, text.size as u64]);
+        put_u32s(&mut self.out, &[0]);
+    }
+
+    /// Ends the namespaces that `path` isn't in, and starts those that it adds.
+    fn enter(&mut self, open: &mut Vec<&'a str>, path: &'a str) {
+        let mut parts = Vec::new();
+        if !path.is_empty() {
+            for part in path.split("::") {
+                parts.push(part);
+            }
+        }
+        let mut shared = 0usize;
+        for (old, new) in open.iter().zip(&parts) {
+            if old != new {
+                break;
+            }
+            shared = shared.saturating_add(1);
+        }
+        for _ in shared..open.len() {
+            open.pop();
+            self.out.push(0);
+        }
+        for part in parts.into_iter().skip(shared) {
+            self.out.push(NAMESPACE);
+            put_string(&mut self.out, part);
+            open.push(part);
+        }
+    }
+
+    fn put_reference(&mut self, ty: TypeIndex) {
+        self.references.push((self.out.len(), ty));
+        put_u32s(&mut self.out, &[0]);
+    }
+
+    fn put_function(&mut self, found: &Found, files: &[&str]) -> Option<()> {
+        let info = self.info;
+        let function = info.functions.get(found.2)?;
+        let result = match &function.signature {
+            Some(signature) => signature.result,
+            None => None,
+        };
+        self.out.push(if result.is_some() { FUNCTION_WITH_RESULT } else { FUNCTION });
+        put_string(&mut self.out, split(&function.name).1);
+        put_unsigned(&mut self.out, file_number(files, &function.file));
+        put_unsigned(&mut self.out, u64::from(function.line));
+        put_unsigned(&mut self.out, u64::from(function.column));
+        put_u64s(&mut self.out, &[found.0, found.1]);
+        if let Some(result) = result {
+            self.put_reference(result);
+        }
+        if let Some(signature) = &function.signature {
+            for parameter in &signature.parameters {
+                self.out.push(PARAMETER);
+                self.put_reference(*parameter);
+            }
+        }
+        self.out.push(0);
+        Some(())
+    }
+
+    fn put_type(&mut self, index: usize) -> Option<()> {
+        *self.places.get_mut(index)? = self.here()?;
+        let info = self.info;
+        let ty: &Type = info.types.get(index)?;
+        let name = split(&ty.name).1;
+        match &ty.shape {
+            Shape::Opaque => {
+                self.out.push(OPAQUE);
+                put_string(&mut self.out, name);
+            }
+            Shape::Scalar(encoding, size) => {
+                self.out.push(SCALAR);
+                put_string(&mut self.out, name);
+                self.out.push(number_of(*encoding));
+                put_unsigned(&mut self.out, *size);
+            }
+            Shape::Pointer(None) => {
+                self.out.push(POINTER);
+                put_string(&mut self.out, name);
+            }
+            Shape::Pointer(Some(pointee)) => {
+                self.out.push(POINTER_TO);
+                put_string(&mut self.out, name);
+                self.put_reference(*pointee);
+            }
+            Shape::Array(element, length) => {
+                self.out.push(ARRAY);
+                self.put_reference(*element);
+                self.out.push(LENGTH);
+                put_unsigned(&mut self.out, *length);
+                self.out.push(0);
+            }
+            Shape::Struct(it) => self.put_struct(name, it.size, &it.fields),
+            Shape::Enum(it) => self.put_enum(name, it)?,
+        }
+        Some(())
+    }
+
+    fn put_struct(&mut self, name: &str, size: u64, fields: &[Field]) {
+        self.out.push(STRUCT);
+        put_string(&mut self.out, name);
+        put_unsigned(&mut self.out, size);
+        for field in fields {
+            self.out.push(MEMBER);
+            put_string(&mut self.out, &field.name);
+            self.put_reference(field.ty);
+            put_unsigned(&mut self.out, field.offset);
+        }
+        self.out.push(0);
+    }
+
+    fn put_enum(&mut self, name: &str, it: &Enum) -> Option<()> {
+        if let Some(tag) = &it.tag
+            && let Some(numbers) = plain_numbers(it)
+        {
+            self.out.push(ENUMERATION);
+            put_string(&mut self.out, name);
+            self.put_reference(tag.ty);
+            put_unsigned(&mut self.out, it.size);
+            let signed_size = match self.info.types.get(tag.ty as usize) {
+                Some(Type { shape: Shape::Scalar(Encoding::Signed, size), .. }) => Some(*size),
+                _ => None,
+            };
+            for (variant, number) in it.variants.iter().zip(numbers) {
+                self.out.push(if signed_size.is_some() { SIGNED_ENUMERATOR } else { ENUMERATOR });
+                put_string(&mut self.out, &variant.name);
+                match signed_size {
+                    Some(size) => put_signed(&mut self.out, extended(number, size)),
+                    None => put_unsigned(&mut self.out, number),
+                }
+            }
+            self.out.push(0);
+            return Some(());
+        }
+
+        self.out.push(STRUCT);
+        put_string(&mut self.out, name);
+        put_unsigned(&mut self.out, it.size);
+        let mut structs = Vec::new();
+        for variant in &it.variants {
+            structs.push(self.here()?);
+            self.put_struct(&variant.name, it.size, &variant.fields);
+        }
+        match &it.tag {
+            Some(tag) => {
+                self.out.push(VARIANTS_BY_TAG);
+                let tag_at = self.here()?.checked_add(4)?;
+                put_u32s(&mut self.out, &[tag_at]);
+                self.out.push(TAG);
+                self.put_reference(tag.ty);
+                put_unsigned(&mut self.out, tag.offset);
+            }
+            None => self.out.push(VARIANTS),
+        }
+        for (variant, struct_at) in it.variants.iter().zip(structs) {
+            match variant.number {
+                Some(number) => {
+                    self.out.push(NUMBERED_VARIANT);
+                    put_unsigned(&mut self.out, number);
+                }
+                None => self.out.push(VARIANT),
+            }
+            self.out.push(MEMBER);
+            put_string(&mut self.out, &variant.name);
+            put_u32s(&mut self.out, &[struct_at]);
+            self.out.extend_from_slice(&[0, 0]);
+        }
+        self.out.extend_from_slice(&[0, 0]);
+        Some(())
+    }
+
+    /// Fills in the places of the types, and puts the length first.
+    fn finish(self) -> Option<Vec<u8>> {
+        let Entries {
+            mut out,
+            places,
+            references,
+            ..
+        } = self;
+        for (at, ty) in references {
+            let place = *places.get(ty as usize)?;
+            if place == 0 {
+                return None;
+            }
+            let mut rest = place;
+            for byte in out.get_mut(at..at.checked_add(4)?)?.iter_mut() {
+                *byte = (rest % 256) as u8;
+                rest /= 256;
+            }
+        }
+        let mut section = Vec::new();
+        put_u32s(&mut section, &[u32::try_from(out.len()).ok()?]);
+        section.append(&mut out);
+        Some(section)
+    }
+}
+
+/// The variants' numbers, if the enum is only its tag.
+fn plain_numbers(it: &Enum) -> Option<Vec<u64>> {
+    let mut numbers = Vec::new();
+    for variant in &it.variants {
+        if !variant.fields.is_empty() {
+            return None;
+        }
+        numbers.push(variant.number?);
+    }
+    Some(numbers)
+}
+
+/// A signed number of this many bytes, with its sign in all the bits above it.
+fn extended(number: u64, size: u64) -> u64 {
+    let sign: u64 = match size {
+        1 => 0x80,
+        2 => 0x8000,
+        4 => 0x8000_0000,
+        _ => return number,
+    };
+    if number & sign == 0 { number } else { number | !(sign.wrapping_sub(1)) }
+}
+
+/// As `DW_AT_encoding` has it.
+fn number_of(encoding: Encoding) -> u8 {
+    match encoding {
+        Encoding::Bool => 0x02,
+        Encoding::Float => 0x04,
+        Encoding::Signed => 0x05,
+        Encoding::Unsigned => 0x07,
+        Encoding::Char => 0x10,
+    }
+}

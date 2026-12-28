@@ -41,7 +41,7 @@ def maintained(text):
     """Read unique F: paths and their section's M: handles."""
     entries = {}
     seen = set()
-    for block in re.split(r"\n[ \t]*\n", text):
+    for block in re.split(r"\r?\n[ \t]*\r?\n", text):
         paths, handles = [], []
         in_fields = False
         for line in block.splitlines():
@@ -76,7 +76,7 @@ def render(human_text, enforced_text):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        path, *handles = stripped.split()
+        path, *handles = stripped.split("#", 1)[0].split()
         path = selector(path)
         if path in rules:
             raise ValueError(f"duplicate CODEOWNERS selector: {path}")
@@ -104,8 +104,10 @@ def render(human_text, enforced_text):
             continue
         body = lines[index].rstrip("\r\n")
         ending = lines[index][len(body):]
+        body, hash_, comment = body.partition("#")
+        comment = hash_ + comment
         prefix, _, suffix = OWNER_COLUMNS.fullmatch(body).groups()
-        lines[index] = prefix + " ".join(desired) + suffix + ending
+        lines[index] = prefix + " ".join(desired) + suffix + comment + ending
     return "".join(lines)
 
 
@@ -122,7 +124,7 @@ def main(argv=None):
         print(f"codeowners: {error}", file=sys.stderr)
         return 1
     if not args.check:
-        sys.stdout.write(generated)
+        sys.stdout.buffer.write(generated.encode("utf-8"))
     elif original != generated:
         sys.stderr.writelines(difflib.unified_diff(
             original.splitlines(keepends=True), generated.splitlines(keepends=True),

@@ -1,0 +1,104 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `finish256`, `sha256` and `Sha256::finish`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Hash {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.sha256.crate.needs {𝓁} as needs
+from Rattle.sha256.crate.proofs.Compress {𝓁} use next
+from Rattle.sha256.crate.proofs.Fips use read
+from Rattle.sha256.crate.proofs.Message use bytes-is, finish-is, hash-next, pad-is, pad_with-length, write-word
+from Rattle.sha256.specs use H0, bytes, compress, digest, hash_blocks, pad_with
+from native.List use drop, drop-drop, get_or, length, length-drop, replicate, take, take_of_length-le
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Each block of 64 bytes of the padded message goes through the compression function, in turn.
+pub finish256-loop-block-preserved : needs.finish256-loop-block-preserved-goal
+finish256-loop-block-preserved known =
+    let msg = known.args.rest.now in
+    let P = known.pad-padded.result in
+    let old = known.loop-block.block-iterator in
+    let new = known.borrow-next.new in
+    let inv = known.loop-block.invariant in
+    let gave = known.pad-padded.ensures.value in
+    let padded : P ≡ pad_with msg known.args.bitlen = pad-is msg P known.args.bitlen gave.0 gave.1 gave.2 in
+    let whole : length P % 64 ≡ 0 = rw padded (pad_with-length msg known.args.bitlen) in
+    let step = rw known.in-Some.is at known.next.ensures.value.lower in
+    let d = length P - length old.rest in
+    let cut : new.rest ≡ drop 64 old.rest = step.2.0 ∙ ap (λ s. drop s old.rest) inv.0 in
+    let enough : 64 ≤ length old.rest = omega (whole, inv.1, inv.3, step.0) in
+    let shorter : length new.rest ≡ length old.rest - 64 = ap length cut ∙ length-drop 64 old.rest in
+    let further : length P - length new.rest ≡ d + 64 = omega (shorter, enough, inv.1) in
+    let block : known.in-Some.field-0.now ≡ take 64 (drop d P) =
+        step.1 ∙ ap (λ s. take s old.rest) inv.0 ∙ ap (take 64) inv.2 in
+    (step.2.1 ∙ inv.0,
+      omega (shorter, inv.1),
+      cut ∙ ap (drop 64) inv.2 ∙ drop-drop 64 d P ∙ ap (λ k. drop k P) (sym further),
+      omega (further, inv.3),
+      known.compress256.ensures.value
+      ∙ ap (λ h. compress h known.in-Some.field-0.now) inv.4
+      ∙ ap (compress (hash_blocks known.args.h P (d / 64))) block
+      ∙ hash-next known.args.h P d (length P - length new.rest) inv.3 further)
+
+-- The bytes of word i of the hash value go to bytes 4i to 4i + 3 of the digest.
+pub finish256-loop-i-preserved : needs.finish256-loop-i-preserved-goal
+finish256-loop-i-preserved known =
+    let h = known.loop-block.h in
+    let i = known.loop-i.i in
+    let lt : i < 8 = known.loop-i-test.is in
+    let len = known.ranges-loop-block.h-length in
+    let value : known.element-h.value ≡ get_or h i 0 =
+        sym (read h i _ (omega (len, lt)) known.element-h.is) in
+    let word : known.checked_subslice.result.new ≡ bytes (get_or h i 0) =
+        known.copy_from_slice.ensures.value ∙ known.to_be_bytes.ensures.value
+        ∙ bytes-is known.element-h.value ∙ ap bytes value in
+    rw (next known.target i known.wide_words.address_space (omega (lt)))
+      (write-word h known.loop-i.out known.borrow-checked_subslice.new _ i len lt known.loop-i.invariant word
+        known.checked_subslice.ensures.picks.1)
+
+mod _ where
+  unfolding replicate
+
+  -- After the last block, the digest is the hash value's words, each written as 4 bytes.
+  pub finish256-returns : needs.finish256-returns-goal
+  finish256-returns known =
+      let msg = known.args.rest.now in
+      let P = known.pad-padded.result in
+      let h = known.loop-block.h in
+      let inv = known.loop-block.invariant in
+      let gave = known.pad-padded.ensures.value in
+      let padded : P ≡ pad_with msg known.args.bitlen = pad-is msg P known.args.bitlen gave.0 gave.1 gave.2 in
+      let ended = rw known.in-None.is at known.next.ensures.value.lower in
+      let all : length P - length known.loop-block.block-iterator.rest ≡ length P = omega (ended.0) in
+      let hashed : h ≡ hash_blocks known.args.h P (length P / 64) = inv.4 ∙ ap (λ k. hash_blocks known.args.h P (k / 64)) all in
+      let at-end : known.loop-i.i ≡ 8 = omega (known.loop-i-test.is, known.loop-i.is-between) in
+      known.loop-i.invariant
+      ∙ ap (λ k. digest (take k h) ++ replicate (32 - 4 * k) 0) at-end
+      ∙ append-nil (digest (take 8 h))
+      ∙ ap digest (take_of_length-le h {i = 8} (omega (known.ranges-loop-block.h-length)))
+      ∙ ap digest hashed
+      ∙ ap (λ p. digest (hash_blocks known.args.h p (length p / 64))) padded
+
+-- SHA-256 is the end of the hash with the first hash value, H(0), and the whole message.
+pub sha256-returns : needs.sha256-returns-goal
+sha256-returns known =
+    let msg = known.args.msg.now in
+    let bits : known.mul.result ≡ 8 * length msg = omega (known.mul.ensures.value, known.len.ensures.value) in
+    known.finish256.ensures.value
+    ∙ ap (λ l. digest (hash_blocks H0 (pad_with msg l) (length (pad_with msg l) / 64))) bits
+
+-- A `Sha256` that holds m ends with SHA-256 of m.
+pub impl-Sha256-finish-returns : needs.impl-Sha256-finish-returns-goal
+impl-Sha256-finish-returns known m holds =
+    let S = known.args.self.state in
+    let B = known.args.self.buf in
+    let rest : known.deref.result.now ≡ B = known.deref.ensures.value in
+    let bits : known.mul.result ≡ known.args.self.len * 8 = omega (known.mul.ensures.value) in
+    known.finish256.ensures.value
+    ∙ ap (λ x. digest (hash_blocks S (pad_with x known.mul.result) (length (pad_with x known.mul.result) / 64))) rest
+    ∙ ap (λ l. digest (hash_blocks S (pad_with B l) (length (pad_with B l) / 64))) bits
+    ∙ finish-is m S B known.args.self.len holds

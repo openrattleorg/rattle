@@ -1,0 +1,243 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `head` reads just the heads that the grammar allows, and no text has two.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.head.specs.Grammar use
+    AreFieldLines, Field, Head, IsFieldLine, IsHead, IsToken, IsVersion, colon, cr, crlf, is_tchar,
+    is_vchar, joined, lf, space
+from Rattle.head.specs.Lines use field_line_complete, field_line_sound
+from Rattle.head.specs.Reading use after, and_then, field_line, field_lines, head, unless_empty, version
+from Rattle.head.specs.Runs use
+    after_complete, after_sound, and_then_some, digit_complete, digit_sound, run_complete, run_sound
+from native.Bool use eqb
+from native.List use length, lengths
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- the version
+
+pub version_sound : (text : List ℕ) (major minor : ℕ) (rest : List ℕ)
+    → version text ≡ some ((major, minor), rest)
+    → (front : List ℕ) × (text ≡ front ++ rest) × IsVersion front major minor
+unfolding version
+version_sound text major minor rest is =
+    let a = and_then_some _ _ _ is in
+    let b = and_then_some _ _ _ a.2 in
+    let c = and_then_some _ _ _ b.2 in
+    let d = and_then_some _ _ _ c.2 in
+    let first = digit_sound a.0 b.0.0 b.0.1 b.1 in
+    let second = digit_sound c.0 d.0.0 d.0.1 d.1 in
+    let same_major : b.0.0 ≡ major = cc only d.2 in
+    let same_minor : d.0.0 ≡ minor = cc only d.2 in
+    let same_rest : d.0.1 ≡ rest = cc only d.2 in
+    ([ 72, 84, 84, 80, 47, 48 + major, 46, 48 + minor ],
+      cc only (after_sound [ 72, 84, 84, 80, 47 ] text a.0 a.1, first.0,
+        after_sound [ 46 ] b.0.1 c.0 c.1, second.0, same_major, same_minor, same_rest),
+      (refl, rw same_major at first.1, rw same_minor at second.1))
+
+pub version_complete : (front : List ℕ) (major minor : ℕ) (rest : List ℕ)
+    → IsVersion front major minor
+    → version (front ++ rest) ≡ some ((major, minor), rest)
+unfolding version and_then
+version_complete front major minor rest is =
+    rw (is.0, after_complete [ 72, 84, 84, 80, 47 ] ((48 + major) ∷ (46 ∷ ((48 + minor) ∷ rest))),
+        digit_complete major (46 ∷ ((48 + minor) ∷ rest)) is.1,
+        after_complete [ 46 ] ((48 + minor) ∷ rest), digit_complete minor rest is.2)
+      refl
+
+-- ---- the field lines
+
+no_token_starts_a_line_end :
+    (name later : List ℕ) → IsToken name → after crlf (name ++ later) ≡ none
+unfolding after is_tchar
+no_token_starts_a_line_end [] later is = absurd (is.0 refl)
+no_token_starts_a_line_end (x ∷ name) later is = go (eqb cr x) refl
+  where
+    go : (b : Bool) → eqb cr x ≡ b → cond (eqb cr x) (after [ lf ] (name ++ later)) none ≡ none
+    go false e = rw e refl
+    go true e = absurd (grind only (e, is.1.0))
+
+no_empty_line : (line : List ℕ) (field : Field) (more : List ℕ)
+    → IsFieldLine line field
+    → after crlf (line ++ more) ≡ none
+no_empty_line line field more is =
+    rw (is.2, append_assoc)
+      (no_token_starts_a_line_end field.name (joined [ [ colon ], is.0, field.value, is.1 ] ++ more)
+        is.3)
+
+-- What `field_lines` says of a text, for at most so many lines.
+abbrev ReadsLines : (most : ℕ) → Type 0
+ReadsLines most =
+    (text : List ℕ) (fields : List Field) (rest : List ℕ)
+    → field_lines most text ≡ some (fields, rest)
+    → (front : List ℕ) × (text ≡ joined [ front, crlf, rest ]) × AreFieldLines front fields
+
+empty_line : (text found : List ℕ) (fields : List Field) (rest : List ℕ)
+    → after crlf text ≡ some found
+    → ◌≡◌ {A = Option (List Field × List ℕ)} (some ([], found)) (some (fields, rest))
+    → (front : List ℕ) × (text ≡ joined [ front, crlf, rest ]) × AreFieldLines front fields
+empty_line text found [] rest e is = ([], cc only (after_sound crlf text found e, is), refl)
+empty_line text found (field ∷ fields) rest e is = absurd (cc only is)
+
+one_more_line : (most : ℕ) (text : List ℕ) (fields : List Field) (rest : List ℕ)
+    → ReadsLines most
+    → and_then {B = List Field × List ℕ}
+        (field_line text)
+        (λ first. and_then (field_lines most first.1) λ later. some (first.0 ∷ later.0, later.1))
+      ≡ some (fields, rest)
+    → (front : List ℕ) × (text ≡ joined [ front, crlf, rest ]) × AreFieldLines front fields
+one_more_line most text [] rest reads is =
+    let a = and_then_some _ _ _ is in let b = and_then_some _ _ _ a.2 in absurd (cc only b.2)
+one_more_line most text (field ∷ fields) rest reads is =
+    let a = and_then_some _ _ _ is in
+    let b = and_then_some _ _ _ a.2 in
+    let same_field : a.0.0 ≡ field = cc only b.2 in
+    let same_fields : b.0.0 ≡ fields = cc only b.2 in
+    let same_rest : b.0.1 ≡ rest = cc only b.2 in
+    let line = field_line_sound text a.0.0 a.0.1 a.1 in
+    let later = reads a.0.1 b.0.0 b.0.1 b.1 in
+    let whole : text ≡ joined [ joined [ line.0, crlf, later.0 ], crlf, rest ] =
+      rw append_assoc (cc only (line.1, later.1, same_rest)) in
+    (joined [ line.0, crlf, later.0 ], whole, (line.0, later.0, refl, rw same_field at line.2,
+      rw same_fields at later.2))
+
+pub field_lines_sound : (most : ℕ) → ReadsLines most
+unfolding field_lines unless_empty
+field_lines_sound zero text fields rest is = go (after crlf text) refl is
+  where
+    go : (ends : Option (List ℕ))
+        → after crlf text ≡ ends
+        → unless_empty ends none ≡ some (fields, rest)
+        → (front : List ℕ) × (text ≡ joined [ front, crlf, rest ]) × AreFieldLines front fields
+    go (some found) e is = empty_line text found fields rest e is
+    go none e is = absurd (cc only is)
+field_lines_sound (suc most) text fields rest is =
+    go (one_more_line most text fields rest (field_lines_sound most)) (after crlf text) refl is
+  where
+    Read : Type 0
+    Read = (front : List ℕ) × (text ≡ joined [ front, crlf, rest ]) × AreFieldLines front fields
+
+    go : {others : Option (List Field × List ℕ)}
+        → (others ≡ some (fields, rest) → Read)
+        → (ends : Option (List ℕ)) → after crlf text ≡ ends
+        → unless_empty ends others ≡ some (fields, rest)
+        → Read
+    go more (some found) e is = empty_line text found fields rest e is
+    go more none e is = more is
+
+count_fields : (front : List ℕ) (fields : List Field)
+    → AreFieldLines front fields
+    → length fields ≤ length front
+count_fields front [] is = omega
+count_fields front (field ∷ fields) is = rw is.2 (omega (count_fields is.1 fields is.4, lengths))
+
+pub field_lines_complete : (most : ℕ) (front : List ℕ) (fields : List Field) (rest : List ℕ)
+    → AreFieldLines front fields
+    → length fields ≤ most
+    → field_lines most (joined [ front, crlf, rest ]) ≡ some (fields, rest)
+unfolding field_lines unless_empty and_then
+field_lines_complete zero front [] rest is enough = rw (is, after_complete crlf rest) refl
+field_lines_complete (suc most) front [] rest is enough = rw (is, after_complete crlf rest) refl
+field_lines_complete zero front (field ∷ fields) rest is enough = absurd omega
+field_lines_complete (suc most) front (field ∷ fields) rest is enough =
+    rw (is.2, append_assoc)
+      (rw (no_empty_line is.0 field (crlf ++ (is.1 ++ (crlf ++ rest))) is.3,
+          field_line_complete is.0 field (is.1 ++ (crlf ++ rest)) is.3,
+          field_lines_complete most is.1 fields rest is.4 omega)
+        refl)
+
+-- ---- the head
+
+space_ends_a_token : is_tchar space ≡ false
+unfolding is_tchar
+space_ends_a_token = refl
+
+in_order : (method target number fields rest : List ℕ)
+    → joined [ joined [ method, [ space ], target, [ space ], number ], crlf, fields, crlf ] ++ rest
+      ≡ method ++ (space ∷ (target ++ (space ∷ (number ++ (crlf ++ (fields ++ (crlf ++ rest)))))))
+in_order method target number fields rest = simp append_assoc
+
+pub head_sound : (text : List ℕ) (found : Head) (rest : List ℕ)
+    → head text ≡ some (found, rest)
+    → (front : List ℕ) × (text ≡ front ++ rest) × IsHead front found
+unfolding head
+head_sound text found rest is =
+    let a = and_then_some _ _ _ is in
+    let b = and_then_some _ _ _ a.2 in
+    let c = and_then_some _ _ _ b.2 in
+    let d = and_then_some _ _ _ c.2 in
+    let e = and_then_some _ _ _ d.2 in
+    let f = and_then_some _ _ _ e.2 in
+    let g = and_then_some _ _ _ f.2 in
+    let method = run_sound is_tchar text a.0.0 a.0.1 a.1 in
+    let target = run_sound is_vchar b.0 c.0.0 c.0.1 c.1 in
+    let number = version_sound d.0 e.0.0.0 e.0.0.1 e.0.1 e.1 in
+    let fields = field_lines_sound (length f.0) f.0 g.0.0 g.0.1 g.1 in
+    let same : record {
+      method = a.0.0;
+      target = c.0.0;
+      major = e.0.0.0;
+      minor = e.0.0.1;
+      fields = g.0.0;
+    }
+        ≡ found =
+      cc only g.2 in
+    let same_rest : g.0.1 ≡ rest = cc only g.2 in
+    let line = joined [ a.0.0, [ space ], c.0.0, [ space ], number.0 ] in
+    let after_version : e.0.1 ≡ crlf ++ (fields.0 ++ (crlf ++ rest)) =
+      cc only (after_sound crlf e.0.1 f.0 f.1, fields.1, same_rest) in
+    let after_target : c.0.1 ≡ space ∷ (number.0 ++ (crlf ++ (fields.0 ++ (crlf ++ rest)))) =
+      cc only (after_sound [ space ] c.0.1 d.0 d.1, number.1, after_version) in
+    let after_method : a.0.1 ≡ space
+          ∷ (c.0.0 ++ (space ∷ (number.0 ++ (crlf ++ (fields.0 ++ (crlf ++ rest)))))) =
+      cc only (after_sound [ space ] a.0.1 b.0 b.1, target.0, after_target) in
+    let whole : text ≡ joined [ line, crlf, fields.0, crlf ] ++ rest =
+      cc only (method.0, after_method, in_order a.0.0 c.0.0 number.0 fields.0 rest) in
+    rw (sym same) (joined [ line, crlf, fields.0, crlf ], whole, (line, fields.0, refl,
+      (number.0, refl, (method.1, method.2), (target.1, target.2), number.2), fields.2))
+
+pub head_complete : (front : List ℕ) (found : Head) (rest : List ℕ)
+    → IsHead front found
+    → head (front ++ rest) ≡ some (found, rest)
+unfolding head and_then
+head_complete front found rest is =
+    let line = is.3 in
+    let after_version = is.1 ++ (crlf ++ rest) in
+    let after_target = line.0 ++ (crlf ++ after_version) in
+    let after_method = found.target ++ (space ∷ after_target) in
+    let text_is : front ++ rest ≡ found.method ++ (space ∷ after_method) =
+      rw (is.2, line.1) (in_order found.method found.target line.0 is.1 rest) in
+    let enough : length found.fields ≤ length after_version =
+      omega (count_fields is.1 found.fields is.4, lengths) in
+    rw (text_is,
+        run_complete is_tchar found.method (space ∷ after_method) line.2.0 line.2.1
+          space_ends_a_token,
+        after_complete [ space ] after_method,
+        run_complete is_vchar found.target (space ∷ after_target) line.3.0 line.3.1 refl,
+        after_complete [ space ] after_target,
+        version_complete line.0 found.major found.minor (crlf ++ after_version) line.4,
+        after_complete crlf after_version,
+        field_lines_complete (length after_version) is.1 found.fields rest is.4 enough)
+      refl
+
+-- The function and the grammar say the same of each text.
+pub head_reads : (text : List ℕ) (found : Head) (rest : List ℕ)
+    → head text ≡ some (found, rest)
+      ↔ ((front : List ℕ) × (text ≡ front ++ rest) × IsHead front found)
+head_reads text found rest =
+    (head_sound text found rest, λ it. rw it.1 (head_complete it.0 found rest it.2))
+
+-- However a text goes on, there is one way at most to read a head at its start. So two servers that keep to the
+-- grammar agree on where the head ends, and on what it says.
+pub one_head : (text : List ℕ) (first second : Head) (first_rest second_rest : List ℕ)
+    → (front : List ℕ) × (text ≡ front ++ first_rest) × IsHead front first
+    → (front : List ℕ) × (text ≡ front ++ second_rest) × IsHead front second
+    → (first ≡ second) × (first_rest ≡ second_rest)
+one_head text first second first_rest second_rest a b =
+    let one : some (first, first_rest) ≡ some (second, second_rest) =
+      sym ((head_reads text first first_rest).1 a) ∙ (head_reads text second second_rest).1 b in
+    (cc only one, cc only one)

@@ -1,0 +1,37 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `HmacSha256::update` and `HmacSha256::finish`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Tag {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+use Rattle.hmac.crate.needs {𝓁} as needs
+from Rattle.hmac.specs use Holds, K0, ipad, opad, xor_pad
+from Rattle.sha256.specs use Holds as Sha256Holds, sha256
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The inner hash reads the data after what it has read, and the outer pad stays.
+pub impl-HmacSha256-update-returns : needs.impl-HmacSha256-update-returns-goal
+impl-HmacSha256-update-returns known key m holds =
+    let D = known.args.data.now in
+    let I = xor_pad ipad (K0 key) in
+    let S = known.borrow-update.new in
+    let read = known.update.ensures.value (I ++ m) holds.0 in
+    subst (λ s. Holds s.inner.state s.inner.buf s.inner.len s.outer_pad key (m ++ D)) (sym known.end-self)
+      (subst (λ x. Sha256Holds S.state S.buf S.len x) (append_assoc I m D) read, holds.1)
+
+-- Steps 6 to 9 of FIPS 198-1: the inner hash ends, and the outer hash reads K0 ⊕ opad and then it.
+pub impl-HmacSha256-finish-returns : needs.impl-HmacSha256-finish-returns-goal
+impl-HmacSha256-finish-returns known key m holds =
+    let self = known.args.self in
+    let inner = known.finish-inner_hash.result in
+    let inner-is : inner ≡ sha256 (xor_pad ipad (K0 key) ++ m) =
+      known.finish-inner_hash.ensures.value (xor_pad ipad (K0 key) ++ m) holds.0 in
+    let padded = known.update.ensures.value [] known.new-outer.ensures.value in
+    let both = known.update-2.ensures.value self.outer_pad padded in
+    known.finish.ensures.value (self.outer_pad ++ inner) both
+    ∙ ap (λ p. sha256 (p ++ inner)) holds.1
+    ∙ ap (λ h. sha256 (xor_pad opad (K0 key) ++ h)) inner-is

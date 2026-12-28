@@ -1,0 +1,108 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Registers, values and instructions of the small PTX subset.
+-- AnTT abstraction of ptx-model/PTXModel/Syntax.lean.
+-- Float is represented as a natural number (the integer value);
+-- `fadd` rounds to binary32 precision (24-bit mantissa).
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- Round an integer to the nearest binary32-representable value (ties to even).
+-- For n < 2^24 the value is exact; above, the gap is 2^(floor(log2 n) - 23).
+pub fround : ℕ → ℕ
+fround n =
+    let e = log2 n in
+    cond (leb n (2 ^ 24)) n
+      let gap = 2 ^ (e - 23) in
+        let q = n / gap in
+        let r = n % gap in
+        let half = gap / 2 in
+        cond (ltb r half) (q * gap)
+          (cond (ltb half r) ((q + 1) * gap) (cond (eqb (q % 2) zero) (q * gap) ((q + 1) * gap)))
+
+-- binary32 addition of two integer-valued floats.
+pub fadd : ℕ → ℕ → ℕ
+fadd a b = fround (a + b)
+
+-- Registers used by the small vector-add kernel.
+pub data Reg : Type 0 where
+  aPtr : Reg
+  bPtr : Reg
+  outPtr : Reg
+  index : Reg
+  count : Reg
+  offset : Reg
+  aAddr : Reg
+  bAddr : Reg
+  outAddr : Reg
+  aValue : Reg
+  bValue : Reg
+  sum : Reg
+  p : Reg
+
+-- Numeric code for a register, for equality testing.
+regCode : Reg → ℕ
+regCode aPtr = zero
+regCode bPtr = suc zero
+regCode outPtr = suc (suc zero)
+regCode index = suc (suc (suc zero))
+regCode count = suc (suc (suc (suc zero)))
+regCode offset = suc (suc (suc (suc (suc zero))))
+regCode aAddr = suc (suc (suc (suc (suc (suc zero)))))
+regCode bAddr = suc (suc (suc (suc (suc (suc (suc zero))))))
+regCode outAddr = suc (suc (suc (suc (suc (suc (suc (suc zero)))))))
+regCode aValue = suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))
+regCode bValue = suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))
+regCode sum = suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))
+regCode p = suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))
+
+regEq : Reg → Reg → Bool
+regEq r s = eqb (regCode r) (regCode s)
+
+-- Values stored in the minimal register file.
+-- f32 values are represented as ℕ (integer value), rounded by fadd.
+pub data Value : Type 0 where
+  u32 : ℕ → Value
+  f32 : ℕ → Value
+  boolean : Bool → Value
+
+-- An association list keeps the register file small and executable.
+abbrev pub Regs : Type 0
+Regs = List (Reg × Value)
+
+pub getReg : Regs → Reg → Value
+getReg [] r = u32 zero
+getReg ((r', v) ∷ rest) r = cond (regEq r r') v (getReg rest r)
+
+pub setReg : Reg → Value → Regs → Regs
+setReg r v [] = [ (r, v) ]
+setReg r v ((r', old) ∷ rest) = cond (regEq r r') ((r, v) ∷ rest) ((r', old) ∷ setReg r v rest)
+
+pub getU32 : Regs → Reg → Option ℕ
+getU32 regs r = elim (getReg regs r) [ u32 n ↦ some n | f32 x ↦ none | boolean b ↦ none ]
+
+pub getF32 : Regs → Reg → Option ℕ
+getF32 regs r = elim (getReg regs r) [ u32 n ↦ none | f32 x ↦ some x | boolean b ↦ none ]
+
+pub getBool : Regs → Reg → Option Bool
+getBool regs r = elim (getReg regs r) [ u32 n ↦ none | f32 x ↦ none | boolean b ↦ some b ]
+
+-- Instructions in the deliberately small PTX subset.
+pub data Instr : Type 0 where
+  ldGlobalF32 : Reg → Reg → Instr
+  stGlobalF32 : Reg → Reg → Instr
+  addF32 : Reg → Reg → Reg → Instr
+  addU32 : Reg → Reg → Reg → Instr
+  mulU32Imm : Reg → Reg → ℕ → Instr
+  setpGeU32 : Reg → Reg → Reg → Instr
+  braIf : Reg → ℕ → Instr
+  ret : Instr
+
+-- The computational definitions exposed for checked examples.
+pub unfolding SyntaxComputes =
+    (fround, fadd, regCode, regEq, getReg, setReg, getU32, getF32, getBool)

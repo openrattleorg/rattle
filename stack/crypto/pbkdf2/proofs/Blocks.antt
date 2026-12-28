@@ -1,0 +1,153 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of the loop over the chunks of `out`, one block T_i each, and what it leaves there.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Blocks {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.pbkdf2.crate.needs {𝓁} as needs
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Traits.Clone use all_equal, same
+from Rattle.hmac.specs use Holds, hmac
+from Rattle.pbkdf2.specs use F, INT, U, blocks, xors
+from native.List use
+    drop, length, length-append, length-drop, length-eq-zero_iff, length-take_of_le, take, take-append,
+    take_of_length-le
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `to_be_bytes` of a u32 is INT of RFC 8018: four octets, the most significant first.
+pub big_endian-is-INT : (n : ℕ) → big_endian 4 n ≡ INT n
+big_endian-is-INT n =
+    let e : n / 1 ≡ n = omega in
+    ap (λ x. [ n / 16777216 % 256, n / 65536 % 256, n / 256 % 256, x % 256 ]) e
+
+-- The bytes that a chunk gets: the first k bytes of a block of 32, where k is what is left of `out`, and the
+-- chunk is the first 32 bytes of that, or all of it if fewer.
+chunk-gets : (rest p : List ℕ) (k : ℕ)
+    → length p ≡ 32
+    → length rest ≡ k
+    → take (length (take 32 rest)) p ≡ take k p
+chunk-gets rest p k len-p len-rest =
+    let cases : (32 ≤ length rest) ⊎ (length rest < 32) = omega in
+    elim cases [
+      | inl long ↦
+          let whole : length (take 32 rest) ≡ 32 = length-take_of_le 32 rest long in
+          ap (λ n. take n p) whole
+          ∙ take_of_length-le p {i = 32} (omega (len-p))
+          ∙ sym (take_of_length-le p {i = k} (omega (len-p, len-rest, long)))
+      | inr short ↦
+          ap (λ n. take n p) (ap length (take_of_length-le rest {i = 32} (omega short)) ∙ len-rest)
+    ]
+
+-- One more block: U_1 from the salt and INT(i), the iterations, and the first bytes of T_i written to the next
+-- chunk.
+pub pbkdf2_sha256-loop-index-preserved : needs.pbkdf2_sha256-loop-index-preserved-goal
+pbkdf2_sha256-loop-index-preserved known =
+    let step = rw known.in-Some.is at known.next.ensures.value in
+    let before = known.loop-index.index-iterator in
+    let after = known.borrow-next.new in
+    let chunk = known.in-Some.field-0.1 in
+    let inv = known.loop-index.invariant in
+    let c = before.count in
+    let L = length known.args.out.old in
+    let P = known.args.password.now in
+    let S = known.args.salt.now in
+    let iterations = known.args.iterations in
+    let R = before.source.rest in
+    let R' = after.source.rest in
+    let lent = step.0.lower in
+    let halves = lent.1 in
+    let size-is : before.source.size ≡ 32 = inv.0 in
+    let left : 32 * c < L = omega (lent.0, inv.1) in
+    let count-is : after.count ≡ c + 1 =
+      elim step.2 [
+        | inl sum ↦ sum
+        | inr big ↦
+            absurd (omega (big, known.target-width, known.wide_words.address_space, left, known.ranges.out-length))
+      ] in
+    let next-is : after.count ≡ suc c = count-is ∙ omega in
+    let R'-old : length R'.old ≡ length R.old - before.source.size = ap length halves.1 ∙ length-drop _ _ in
+    rw next-is
+      (lent.2.0 ∙ size-is,
+        omega (R'-old, size-is, inv.1, count-is),
+        omega (left, count-is),
+        λ fits.
+          let was = inv.3 fits in
+          -- U_1 = PRF(P, S || INT(c + 1)).
+          let block-is : known.block.result ≡ c + 1 = known.block.is ∙ omega (step.1, left, fits) in
+          let same-mac : known.clone-mac.result ≡ known.new-keyed.result =
+            known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+          let holds0 = subst (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer_pad P []) (sym same-mac)
+            known.new-keyed.ensures.value in
+          let holds1 = known.update.ensures.value P [] holds0 in
+          let holds2 = known.update-2.ensures.value P _ holds1 in
+          let int-is : known.to_be_bytes.result ≡ INT (c + 1) =
+            known.to_be_bytes.ensures.value ∙ big_endian-is-INT _ ∙ ap INT block-is in
+          let first : known.finish-u.result ≡ U P S (c + 1) 1 =
+            known.finish-u.ensures.value P _ holds2 ∙ ap (λ x. hmac P (S ++ x)) int-is in
+          -- The iterations end at c: T_{c+1} = U_1 xor ... xor U_c.
+          let rounds = known.loop-keyed.invariant.1 (c + 1) first refl in
+          let j = known.loop-keyed.for-counter in
+          let between = known.loop-keyed.is-between in
+          let cases : (j ≡ 1) ⊎ (1 < j) = omega (between.0) in
+          let all-rounds : j ≡ iterations =
+            elim cases [
+              | inl one ↦ omega (one, known.loop-keyed-test.is, known.if-iterations-eq0.is)
+              | inr more ↦ omega (between.1 more, known.loop-keyed-test.is)
+            ] in
+          let p = known.loop-keyed.t in
+          let one-more : c + 1 ≡ suc c = omega in
+          let p-is : p ≡ F P S iterations (suc c) =
+            rounds.1 ∙ ap (xors P S (c + 1)) all-rounds ∙ ap (λ i. xors P S i iterations) one-more in
+          let p-length : length p ≡ 32 = known.ranges-loop-keyed.t-length in
+          let F-length : length (F P S iterations (suc c)) ≡ 32 = ap length (sym p-is) ∙ p-length in
+          let blocks-c : length (blocks P S iterations c) ≡ 32 * c = was.0 in
+          let k-is : length R.old ≡ L - length (blocks P S iterations c) = inv.1 ∙ ap (λ n. L - n) (sym blocks-c) in
+          let chunk-new : chunk.new ≡ take (L - length (blocks P S iterations c)) p =
+            known.end-chunk
+            ∙ known.copy_from_slice.ensures.value
+            ∙ known.checked_subslice.ensures.picks
+            ∙ ap (λ n. take n p) (known.len.ensures.value ∙ ap length (halves.0 ∙ ap (λ n. take n R.old) size-is))
+            ∙ chunk-gets R.old p (L - length (blocks P S iterations c)) p-length k-is in
+          let blocks-short : length (blocks P S iterations c) ≤ L = omega (blocks-c, left) in
+          (length-append (blocks P S iterations c) (F P S iterations (suc c)) ∙ omega (blocks-c, F-length),
+            was.1
+            ∙ ap (λ x. x ++ R.new) (take_of_length-le (blocks P S iterations c) {i = L} blocks-short)
+            ∙ ap (λ x. blocks P S iterations c ++ x) (halves.2 ∙ ap (λ x. x ++ R'.new) chunk-new)
+            ∙ sym (append_assoc (blocks P S iterations c) (take (L - length (blocks P S iterations c)) p) R'.new)
+            ∙ ap (λ x. (x ++ take (L - length (blocks P S iterations c)) p) ++ R'.new)
+                (sym (take_of_length-le (blocks P S iterations c) {i = L} blocks-short))
+            ∙ ap (λ x. x ++ R'.new) (sym (take-append L (blocks P S iterations c) p))
+            ∙ ap (λ x. take L (blocks P S iterations c ++ x) ++ R'.new) p-is))
+
+-- No chunk is left: the count of blocks is l = CEIL(dkLen / 32), and the slice lent to the chunks ends as the
+-- first dkLen bytes of T_1 || ... || T_l, which `out` gets back.
+pub pbkdf2_sha256-returns-clause-dk : needs.pbkdf2_sha256-returns-clause-dk-goal
+pbkdf2_sha256-returns-clause-dk known _ _ fits =
+    let step = rw known.in-None-next.is at known.next.ensures.value in
+    let ended = step.0.lower in
+    let before = known.loop-index.index-iterator in
+    let inv = known.loop-index.invariant in
+    let was = inv.3 fits in
+    let c = before.count in
+    let L = length known.args.out.old in
+    let P = known.args.password.now in
+    let S = known.args.salt.now in
+    let iterations = known.args.iterations in
+    let R = before.source.rest in
+    let lends = known.chunks_mut.ensures.value in
+    let empty : R.old ≡ [] = (length-eq-zero_iff R.old).0 ended.0 in
+    let all : c ≡ (L + 32 - 1) / 32 = omega (inv.1, inv.2, ended.0) in
+    let start : known.enumerate.result.source.rest.new ≡ known.borrow-chunks_mut.new =
+      ap (λ e. e.source.rest.new) known.enumerate.ensures.value ∙ ap (λ r. r.new) lends.1 in
+    (refl,
+      known.end-out
+      ∙ sym start
+      ∙ was.1
+      ∙ ap (λ x. take L (blocks P S iterations c) ++ x) (ended.1 ∙ empty)
+      ∙ append-nil _
+      ∙ ap (λ n. take L (blocks P S iterations n)) all)

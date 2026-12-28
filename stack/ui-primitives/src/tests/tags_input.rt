@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+
+use super::{attr, nodes, with_role};
+use crate::tags_input::TagsInput;
+use crate::{Key, Reply, Target};
+use ui::a11y::{focus_order, Role};
+
+fn remove(tag: &str) -> String {
+    format!("Remove {tag}")
+}
+
+fn view(field: &TagsInput) -> ui::element::Element {
+    field.view("Labels", "Add a label", &remove).unwrap()
+}
+
+#[test]
+fn enter_or_a_comma_adds_a_tag_and_refuses_empty_or_repeated_ones() {
+    let mut field = TagsInput::new("labels");
+    field.type_text("rust");
+    assert_eq!(field.key(Key::Enter), Reply::focus(Target::Trigger));
+    assert_eq!(field.tags(), ["rust"]);
+    assert_eq!(field.text(), "", "added text is cleared");
+
+    field.type_text("ui");
+    assert_eq!(field.key(Key::Char(',')), Reply::focus(Target::Trigger));
+    assert_eq!(field.tags(), ["rust", "ui"]);
+
+    field.type_text("   ");
+    assert_eq!(field.key(Key::Enter), Reply::focus(Target::Trigger));
+    assert_eq!(field.tags(), ["rust", "ui"], "empty is refused");
+    assert!(!field.message().is_empty(), "empty is refused with a message");
+
+    field.type_text("rust");
+    let before = field.tags().to_vec();
+    assert_eq!(field.key(Key::Char(',')), Reply::focus(Target::Trigger));
+    assert_eq!(field.tags(), before.as_slice(), "a repeated tag is refused");
+    assert!(!field.message().is_empty(), "repeated is refused with a message");
+}
+
+#[test]
+fn backspace_in_an_empty_box_selects_the_last_tag_then_removes_it() {
+    let mut field = TagsInput::new("labels");
+    assert_eq!(field.key(Key::Backspace), Reply::default(), "nothing to remove");
+
+    field.type_text("one");
+    field.key(Key::Enter);
+    field.type_text("two");
+    field.key(Key::Enter);
+    assert_eq!(field.tags(), ["one", "two"]);
+    assert!(field.text().is_empty());
+
+    assert_eq!(field.backspace(), Reply::focus(Target::Item(1)), "first press goes to the last tag");
+    assert_eq!(field.tags(), ["one", "two"], "first press does not remove it");
+    let shown = view(&field);
+    let tags = with_role(&shown, Role::ListItem);
+    // The tag focus moves to must be focusable.
+    assert_eq!(attr(&shown, &tags[1].path, "tabindex").as_deref(), Some("-1"));
+
+    field.type_text("x");
+    assert_eq!(field.backspace(), Reply::default(), "typing clears the active tag and backspace edits text");
+    field.type_text("");
+    // after typing cleared active, backspace selects last again
+    assert_eq!(field.backspace(), Reply::focus(Target::Item(1)));
+
+    assert_eq!(field.backspace(), Reply::focus(Target::Trigger), "second press removes it");
+    assert_eq!(field.tags(), ["one"], "only the last tag was removed");
+    assert!(!field.message().is_empty(), "removing is announced");
+}
+
+#[test]
+fn leaving_clears_the_tag_selected_by_backspace() {
+    let mut field = TagsInput::new("labels");
+    field.type_text("one");
+    field.key(Key::Enter);
+    field.type_text("two");
+    field.key(Key::Enter);
+    assert_eq!(field.backspace(), Reply::focus(Target::Item(1)));
+    field.leave();
+    // After leaving, the next Backspace selects the last tag again.
+    assert_eq!(field.backspace(), Reply::focus(Target::Item(1)));
+}
+
+#[test]
+fn each_remove_button_names_its_tag_and_changes_are_announced() {
+    let mut field = TagsInput::new("labels");
+    field.type_text("Berlin");
+    field.key(Key::Enter);
+    let shown = view(&field);
+    let status = with_role(&shown, Role::Status);
+    assert_eq!(status.len(), 1);
+    assert!(status[0].name.contains("Berlin") || nodes(&shown).iter().any(|n| n.path.starts_with(&status[0].path) && n.name.contains("Added")), "adding is announced");
+
+    let buttons = with_role(&shown, Role::Button);
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0].name, "Remove Berlin", "remove button names its tag");
+
+    field.type_text("Lisbon");
+    field.key(Key::Char(','));
+    let shown = view(&field);
+    let buttons = with_role(&shown, Role::Button);
+    let names: Vec<_> = buttons.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Remove Berlin", "Remove Lisbon"]);
+
+    assert_eq!(field.remove(0), Reply::focus(Target::Trigger));
+    let shown = view(&field);
+    let status = with_role(&shown, Role::Status);
+    let status_text: String = nodes(&shown)
+        .iter()
+        .filter(|n| n.path.starts_with(&status[0].path))
+        .map(|n| n.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(status_text.contains("Removed") && status_text.contains("Berlin"), "removing is announced: {status_text}");
+
+    let buttons = with_role(&shown, Role::Button);
+    let names: Vec<_> = buttons.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Remove Lisbon"]);
+
+    // the field is named and keyboard-focusable
+    let inputs = with_role(&shown, Role::TextBox);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].name, "Labels");
+    assert_eq!(focus_order(&shown).len(), 2, "input and one remove button are Tab stops");
+}

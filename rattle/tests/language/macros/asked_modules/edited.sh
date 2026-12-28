@@ -24,18 +24,21 @@ proving_step() {
 }
 
 echo '#[lang = "prelude"] pub mod prelude {} mod top; fn main() -> u8 { top::get() }' > "$work/app.rt"
-echo 'macro_rules! declare { ($name:ident $($rest:item)*) => { mod $name; $($rest)* }; }
-declare!(named #[path = "there.rs"] mod moved;);
-pub fn get() -> u8 { named::pass(moved::SEVEN) }' > "$work/top.rs"
-echo 'pub fn pass(value: u8) -> u8 { value }' > "$work/top/named.rs"
-echo 'pub const SEVEN: u8 = 7;' > "$work/there.rs"
+echo '#![conditional]
+macro_rules! declare { ($name:ident $($rest:item)*) => { mod $name; $($rest)* }; }
+declare!(named mod there;);
+pub fn get() -> u8 { named::pass(there::SEVEN) }' > "$work/top.rt"
+echo '#![conditional]
+pub fn pass(value: u8) -> u8 { value }' > "$work/top/named.rt"
+echo '#![conditional]
+pub const SEVEN: u8 = 7;' > "$work/top/there.rt"
 
 step logic "${logic[@]}"
 proving_step contracts "$work/app.rt"
 proving_step theorem "$work/app.rt" --contracts "$work/app.contracts"
 proving_step verdict --fuel 0 --no-fallback "$work/app.theorem"
 
-for file in top/named.rs there.rs; do
+for file in top/named.rt top/there.rt; do
   cp "$work/$file" "$work/kept"
   echo '// edited' >> "$work/$file"
   if proving_step verdict --fuel 0 --no-fallback "$work/app.theorem" 2> "$work/errors" ||

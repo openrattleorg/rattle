@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rich text</title>
+<style>
+    body { font: 1rem system-ui; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
+    nav { display: flex; gap: .35rem; flex-wrap: wrap; }
+    rattle-rich-text { display: block; margin-block: 1rem; }
+    rattle-rich-text > div { min-height: 3rem; max-height: 20rem; overflow: auto; border: 1px solid; padding: 0 1rem;
+        white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>Rich text</h1>
+<nav aria-label="Editing commands">
+    <button id="bold">Bold</button>
+    <button id="italic">Italic</button>
+    <button id="kind">Heading</button>
+    <button id="list">Numbered list</button>
+    <button id="paragraph">Paragraph</button>
+    <button id="link">Set link</button>
+    <button id="unlink">Remove link</button>
+    <button id="undo" disabled>Undo</button>
+    <button id="redo" disabled>Redo</button>
+    <button id="unmount">Close editors</button>
+</nav>
+<main><p>First document <strong>bold</strong>😀<br>tail</p><p lang="he" dir="rtl">שלום</p><p>Other editor</p></main>
+<script type="module">
+    import {mount} from "./ui.js";
+    import {richTextOutput, startRichText} from "./rich-text.js";
+
+    const root = document.querySelector("main");
+    const {instance} = await WebAssembly.instantiateStreaming(fetch("./rich_text.wasm"));
+    const get = id => document.getElementById(id);
+    const available = new WeakMap();
+    const stop = mount(root, instance.exports, {emit(name, detail) {
+        richTextOutput(root, name, detail);
+        root.dispatchEvent(new CustomEvent(name === "rich-text-patch" ? "editor-patch" : name,
+            {bubbles: true, detail}));
+    }});
+    let editor = get("first");
+    function show() {
+        const state = available.get(editor);
+        for (const action of ["undo", "redo"]) get(action).disabled = !state?.[action];
+    }
+    root.addEventListener("focusin", event => {
+        editor = event.target.closest("rattle-rich-text") ?? editor;
+        show();
+    });
+    root.addEventListener("rich-text-state", event => {
+        available.set(event.target, event.detail);
+        if (event.target === editor) show();
+    }, true);
+    for (const [id, action, argument] of [
+        ["undo", "undo"], ["redo", "redo"], ["bold", "bold"], ["italic", "italic"],
+        ["kind", "kind", "h2"], ["list", "kind", "ol"], ["paragraph", "kind", "p"],
+        ["unlink", "link"],
+    ]) get(id).onclick = () => editor?.command(action, argument);
+    get("link").onclick = () => {
+        const address = prompt("Link address");
+        if (address) editor?.command("link", address);
+    };
+    get("unmount").onclick = () => { stop(); editor = null; show(); };
+    startRichText(root);
+</script>
+</html>

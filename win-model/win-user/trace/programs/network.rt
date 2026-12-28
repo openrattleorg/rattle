@@ -1,0 +1,76 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! TCP and UDP on the loopback address.
+
+#![dialect(Rust)]
+
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::thread;
+use std::time::Duration;
+
+fn tcp() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let client = thread::spawn(move || -> io::Result<usize> {
+        let mut stream = TcpStream::connect(address)?;
+        stream.set_nodelay(true)?;
+        stream.write_all(b"hello")?;
+        stream.shutdown(Shutdown::Write)?;
+        let mut text = Vec::new();
+        stream.read_to_end(&mut text)?;
+        Ok(text.len())
+    });
+    let (mut stream, from) = listener.accept()?;
+    println!("{} {}", from.ip(), stream.peer_addr()? == from);
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    println!("{:?}", stream.read_timeout()?);
+    let mut text = [0; 64];
+    let mut length = 0;
+    loop {
+        let count = stream.read(&mut text[length..])?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    stream.write_all(&text[..length])?;
+    stream.write_all(&text[..length])?;
+    drop(stream);
+    println!("{length} {}", client.join().expect("join")?);
+
+    listener.set_nonblocking(true)?;
+    println!("{}", listener.accept().is_err());
+    drop(listener);
+    println!("{}", TcpStream::connect(address).is_err());
+    Ok(())
+}
+
+fn udp() -> io::Result<()> {
+    let one = UdpSocket::bind("127.0.0.1:0")?;
+    let two = UdpSocket::bind("127.0.0.1:0")?;
+    one.send_to(b"datagram", two.local_addr()?)?;
+    let mut text = [0; 32];
+    let (length, from) = two.recv_from(&mut text)?;
+    println!("{length} {}", from == one.local_addr()?);
+    two.connect(from)?;
+    two.send(b"back")?;
+    println!("{}", one.recv(&mut text)?);
+    two.set_read_timeout(Some(Duration::from_millis(20)))?;
+    println!("{}", two.recv(&mut text).is_err());
+    Ok(())
+}
+
+/// A name that needs no server.
+fn name() -> io::Result<()> {
+    println!("{}", ("localhost", 80).to_socket_addrs()?.all(|address| address.ip().is_loopback()));
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = tcp().and_then(|()| udp()).and_then(|()| name()) {
+        println!("network: {error}");
+        std::process::exit(1);
+    }
+}

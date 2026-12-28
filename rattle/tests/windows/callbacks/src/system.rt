@@ -1,0 +1,64 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Windows calls `extern "system"` functions of the program, which for Windows are `extern "win64"` ones: a thread's start
+// routine (`CreateThread`) and the callback of `EnumSystemLocalesEx`, on a thread that Windows made and on the main one.
+// The functions and pointers are written `"system"` only, and `_enter` is what enters them. Compiled with
+// `--target x86_64-windows`, which `"system"` depends on.
+use std::sync::atomic::{AtomicU32, Ordering};
+
+unsafe extern "system" {
+    fn CreateThread(
+        attributes: *mut u8,
+        stack_size: usize,
+        start: extern "system" fn(*mut u8) -> u32,
+        parameter: *mut u8,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> usize;
+    fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
+    fn GetExitCodeThread(handle: usize, exit_code: *mut u32) -> i32;
+    fn CloseHandle(handle: usize) -> i32;
+    fn EnumSystemLocalesEx(
+        procedure: extern "system" fn(*mut u16, u32, isize) -> i32,
+        flags: u32,
+        parameter: isize,
+        reserved: *mut u8,
+    ) -> i32;
+}
+
+static VISITS: AtomicU32 = AtomicU32::new(0);
+
+/// It adds the parameter, which Windows passes through, and stops the enumeration after the first locale.
+extern "system" fn visit(_name: *mut u16, _flags: u32, parameter: isize) -> i32 {
+    VISITS.fetch_add(parameter as u32, Ordering::SeqCst);
+    0
+}
+
+extern "system" fn worker(argument: *mut u8) -> u32 {
+    let number = argument as usize as u32;
+    unsafe { EnumSystemLocalesEx(visit, 1, 10, core::ptr::null_mut()) };
+    number + 100
+}
+
+fn main() -> u8 {
+    // The start routine's type is the one of `extern "win64"` as well.
+    let routine: extern "win64" fn(*mut u8) -> u32 = worker;
+    let mut right = 0u32;
+    for number in 0..8usize {
+        let mut code = 0u32;
+        unsafe {
+            let handle = CreateThread(core::ptr::null_mut(), 0, worker, number as *mut u8, 0, core::ptr::null_mut());
+            WaitForSingleObject(handle, 0xFFFF_FFFF);
+            GetExitCodeThread(handle, &mut code);
+            CloseHandle(handle);
+        }
+        if code == number as u32 + 100 {
+            right += 1;
+        }
+    }
+    unsafe { EnumSystemLocalesEx(visit, 1, 1, core::ptr::null_mut()) };
+    let through = routine(3 as *mut u8);
+    println!("threads right {} visits {} through the pointer {}", right, VISITS.load(Ordering::SeqCst), through);
+    0
+}

@@ -1,0 +1,26 @@
+//! Constant-time compare. The one function a crypto library gets wrong
+//! most often: `a[i] == b[i]` over a secret is a timing leak, because the
+//! first differing byte ends the loop early.
+
+#![dialect(Rust)]
+
+/// Constant-time equality. Returns true iff `a` and `b` are equal, without
+/// branching on the contents of either.
+///
+/// The accumulator is a `u8` that ORs the per-byte difference; a single
+/// differing byte makes it non-zero, and the final comparison is against
+/// zero — one branch, on data the attacker does not control.
+pub fn eq(a: &[u8], b: &[u8]) -> bool
+    ensures same { a.now ≡ b.now → result ≡ true }
+    ensures different { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        // Length is public (it is not the secret), so early-exit here is fine.
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}

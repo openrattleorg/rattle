@@ -1,0 +1,123 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes JSON, on one line or on many.
+
+use crate::{Error, Map, Number, Result, Serialize, Value};
+use std::fmt::Write;
+
+pub(crate) fn text(value: &Value, on_many_lines: bool) -> String {
+    let mut out = String::new();
+    write_value(&mut out, value, on_many_lines.then_some(0));
+    out
+}
+
+/// `depth` is None on one line.
+fn write_value(out: &mut String, value: &Value, depth: Option<usize>) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(it) => out.push_str(if *it { "true" } else { "false" }),
+        Value::Number(it) => write_number(out, it),
+        Value::String(it) => write_string(out, it),
+        Value::Array(it) => write_array(out, it, depth),
+        Value::Object(it) => write_object(out, it, depth),
+    }
+}
+
+fn write_number(out: &mut String, it: &Number) {
+    write!(out, "{it}").expect("a string takes all text");
+}
+
+fn write_array(out: &mut String, all: &[Value], depth: Option<usize>) {
+    out.push('[');
+    let inside = depth.map(|it| it + 1);
+    for (at, it) in all.iter().enumerate() {
+        if at != 0 {
+            out.push(',');
+        }
+        start_line(out, inside);
+        write_value(out, it, inside);
+    }
+    if !all.is_empty() {
+        start_line(out, depth);
+    }
+    out.push(']');
+}
+
+fn write_object(out: &mut String, all: &Map<String, Value>, depth: Option<usize>) {
+    out.push('{');
+    let inside = depth.map(|it| it + 1);
+    for (at, (key, it)) in all.iter().enumerate() {
+        if at != 0 {
+            out.push(',');
+        }
+        start_line(out, inside);
+        write_string(out, key);
+        out.push_str(if depth.is_some() { ": " } else { ":" });
+        write_value(out, it, inside);
+    }
+    if !all.is_empty() {
+        start_line(out, depth);
+    }
+    out.push('}');
+}
+
+fn start_line(out: &mut String, depth: Option<usize>) {
+    if let Some(depth) = depth {
+        out.push('\n');
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+    }
+}
+
+fn write_string(out: &mut String, it: &str) {
+    out.push('"');
+    let mut plain = 0;
+    for (at, &byte) in it.as_bytes().iter().enumerate() {
+        let escape = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0..=0x1f => "",
+            _ => continue,
+        };
+        out.push_str(&it[plain..at]);
+        if escape.is_empty() {
+            write!(out, "\\u{byte:04x}").expect("a string takes all text");
+        } else {
+            out.push_str(escape);
+        }
+        plain = at + 1;
+    }
+    out.push_str(&it[plain..]);
+    out.push('"');
+}
+
+pub fn to_string<T: Serialize>(it: T) -> Result<String> {
+    Ok(it.with_json(|value| text(value, false)))
+}
+
+pub fn to_string_pretty<T: Serialize>(it: T) -> Result<String> {
+    Ok(it.with_json(|value| text(value, true)))
+}
+
+pub fn to_vec<T: Serialize>(it: T) -> Result<Vec<u8>> {
+    Ok(to_string(it)?.into_bytes())
+}
+
+pub fn to_vec_pretty<T: Serialize>(it: T) -> Result<Vec<u8>> {
+    Ok(to_string_pretty(it)?.into_bytes())
+}
+
+pub fn to_writer<W: std::io::Write, T: Serialize>(mut out: W, it: T) -> Result<()> {
+    out.write_all(to_string(it)?.as_bytes()).map_err(Error::io)
+}
+
+pub fn to_writer_pretty<W: std::io::Write, T: Serialize>(mut out: W, it: T) -> Result<()> {
+    out.write_all(to_string_pretty(it)?.as_bytes()).map_err(Error::io)
+}

@@ -395,32 +395,117 @@ fn a_form_that_unfolds_nothing_new_is_read_twice_like_any_text() {
     assert_eq!(refused(&c), []);
 }
 
-/// A recursive call inside the form is refused, as in a `where` function, outright or through a `let`; its result can be handed in.
+/// A form is lifted over the result of a recursive call inside it, outright or through a `let`: its constant takes the result as an
+/// argument, and the clause hands in the call. The kernel checks what comes of it.
 #[test]
-fn a_recursive_call_inside_the_form_is_refused() {
+fn a_form_is_lifted_over_a_recursive_calls_result() {
+    let c = run(
+        "r : ℕ → ℕ\nr zero = zero\nr (suc n) = unfold ◌+◌ in (zero + r n)\n\nl : ℕ → ℕ\nl zero = zero\nl (suc n) = let x : ℕ = l n in unfold ◌+◌ in (zero + x)\n\nt : ℕ → ℕ\nt zero = zero\nt (suc zero) = zero\nt (suc (suc n)) = unfold ◌+◌ in (t n + t (suc n))\n\nabbrev ap : {A B : Type 0} (f : A → B) {a b : A} → a ≡ b → f a ≡ f b\nap f p = λ i. f (p i)\n\nu : (n : ℕ) → n + zero ≡ n\nu zero = unfold ◌+◌ in refl\nu (suc n) = unfold ◌+◌ in ap suc (u n)\n",
+    );
+    assert_eq!(refused(&c), []);
+    // (a sealed constant, which takes the call's result alone: `zero + r n` names no other variable once the call is put aside)
+    let (g, ts) = (&c.globals, c.globals.terms());
+    let chi = (g.lookup(&super::own("r.@unfold-1"))).expect("the form's constant");
+    let sealed = g.def(chi).expect("admitted");
+    assert_eq!(sealed.body, DefBody::Sealed);
+    let Tm::SubTy(ty, _, _) = ts.get(sealed.ty) else {
+        panic!("no face")
+    };
+    let Tm::Pi(_, _, rest) = ts.get(ty) else {
+        panic!("no argument")
+    };
+    assert!(!matches!(ts.get(rest), Tm::Pi(..)), "one argument");
+}
+
+/// A form is lifted over a recursive call that names a variable bound inside it, and one whose text leans on what a `let` that holds a
+/// call stands for. The constant takes the call as a function, before the `let`, and computes where what it names unfolds.
+#[test]
+fn a_form_is_lifted_over_a_recursive_call_as_a_function() {
+    for text in [
+        "r : ℕ → ℕ → ℕ\nr zero = λ m. m\nr (suc n) = unfold ◌+◌ in λ m. zero + r n m\n\nr-is : (n m : ℕ) → r (suc n) m ≡ r n m\nunfolding r ◌+◌\nr-is n m = refl\n",
+        "r : (n : ℕ) → n + zero ≡ n\nr zero = unfold ◌+◌ in refl\nr (suc n) = unfold ◌+◌ in λ i. suc (r n i)\n\nr-is : (n : ℕ) (i : 𝕀) → unfold ◌+◌ in (r (suc n) i ≡ suc (r n i))\nunfolding r ◌+◌\nr-is n i = refl\n",
+        "r : (n m : ℕ) → D m → ℕ\nr zero m d = m\nr (suc n) m d = unfold ◌+◌ in r n (zero + m) d\n",
+        "r : ℕ → ℕ\nr zero = zero\nr (suc n) = let x : ℕ = r n in unfold ◌+◌ in (let e : x ≡ r n = refl in x)\n\nr-is : (n : ℕ) → r (suc n) ≡ r n\nunfolding r ◌+◌\nr-is n = refl\n",
+    ] {
+        let c = run(text);
+        assert_eq!(refused(&c), [], "{text}");
+        let constant = |k: u32| c.globals.lookup(&super::own(&format!("r.@unfold-{k}")));
+        let last = (1..=2).rev().find_map(constant).expect("a constant");
+        let sealed = c.globals.def(last).expect("admitted");
+        assert_eq!(sealed.body, DefBody::Sealed, "{text}");
+    }
+}
+
+/// A form is refused if the argument that gets smaller fits a recursive call only there or names a variable bound there, if the type
+/// of a variable around it names the call, and if a blank of the call is read by what is forced; the call's result can be handed in.
+#[test]
+fn a_recursive_call_inside_the_form_is_refused_where_it_cannot_be_handed_in() {
     let words = "this `unfold … in` uses the result of a recursive call";
     only(
-        "r : ℕ → ℕ\nr zero = zero\nr (suc n) = unfold ◌+◌ in (zero + r n)\n",
+        "data V : ℕ → Type 0 where\n  nil : V zero\n  cons : (n : ℕ) → V n → V (suc n)\n\nr : (n : ℕ) → V n → ℕ\nr zero nil = zero\nr (suc n) (cons _ v) = unfold ◌+◌ in r (zero + n) v\n",
         "r",
         words,
     );
     only(
-        "r : ℕ → ℕ\nr zero = zero\nr (suc n) = let x : ℕ = r n in unfold ◌+◌ in (zero + x)\n",
+        "r : ℕ → ℕ\nr zero = zero\nr (suc n) = let g : D (r n) → ℕ = λ d. unfold ◌+◌ in (let e : D (zero + r n) = d in zero) in g (mk (r n))\n",
         "r",
         words,
     );
-    // (the call's blank is read by what is forced)
+    // (the variable stands in one tuple with the argument that gets smaller)
     only(
-        "data Le : ℕ → Type 0 where\n  z : Le zero\n  s : {n : ℕ} → Le n → Le (suc n)\n\nr : {n : ℕ} → Le n\nr {n = zero} = z\nr {n = suc n} = unfold ◌+◌ in s r\n",
+        "record P : Type 0 where\n  l : ℕ\n  m : ℕ\n\ng : (ℕ → ℕ) → ℕ\ng h = h zero\n\nr : P → ℕ\nr (record { l = zero; m = m }) = m\nr (record { l = suc n; m = m }) = unfold ◌+◌ in g (λ j. zero + r (record { l = n; m = j }))\n",
         "r",
         words,
     );
+    // (the call's blank is read by what is forced; written, it is no obstacle)
+    let le = "data Le : ℕ → Type 0 where\n  z : Le zero\n  s : {n : ℕ} → Le n → Le (suc n)\n\nr : {n : ℕ} → Le n\nr {n = zero} = z\n";
+    assert_eq!(
+        refused(&run(&format!(
+            "{le}r {{n = suc n}} = unfold ◌+◌ in s (r {{n = n}})\n"
+        ))),
+        []
+    );
+    only(
+        &format!("{le}r {{n = suc n}} = unfold ◌+◌ in s r\n"),
+        "r",
+        words,
+    );
+    // (ill typed, it is refused as ever)
+    let c = run(
+        "r : (n : ℕ) → n + zero ≡ n\nr zero = unfold ◌+◌ in refl\nr (suc n) = unfold ◌+◌ in r n\n",
+    );
+    let [(name, _)] = &refused(&c)[..] else {
+        panic!("{:?}", refused(&c))
+    };
+    assert_eq!(name, "r");
+    let r = c.decls.iter().find(|d| d.name == "r").expect("reported");
+    assert_eq!(r.errors[0].kind.name(), "TypeMismatch", "{:?}", r.errors);
     assert_eq!(
         refused(&run(
             "r : ℕ → ℕ\nr zero = zero\nr (suc n) = h (r n)\n  where\n    h : ℕ → ℕ\n    h x = unfold ◌+◌ in (zero + x)\n"
         )),
         []
     );
+}
+
+/// A hole in a `let` that the form does not name is a goal, whatever the form leans on.
+#[test]
+fn a_hole_in_a_let_beside_a_form_that_leans_on_a_recursive_call_is_a_goal() {
+    for lets in [
+        "let x : ℕ = ? in let y : ℕ = r n in",
+        "let y : ℕ = r n in let x : ℕ = r n + ? in",
+    ] {
+        let c = run(&format!(
+            "r : ℕ → ℕ\nr zero = zero\nr (suc n) = {lets} unfold ◌+◌ in (let e : y ≡ zero + r n = refl in y)\n"
+        ));
+        let r = c.decls.iter().find(|d| d.name == "r").expect("reported");
+        assert_eq!(
+            (r.status, r.goals.len(), r.errors.len()),
+            (Status::HasHoles, 1, 0),
+            "{lets}: {:?}",
+            r.errors
+        );
+    }
 }
 
 /// A hole in a form in such a clause is a goal at the leaf.

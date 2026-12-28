@@ -105,6 +105,9 @@ pub(crate) fn link_calling(
         config,
         reserve,
     ));
+    if let Some(more) = runtime::unproved_calls(&calls) {
+        objects.push(more);
+    }
 
     let linked = link::link(&objects, pool);
     let mut batches = Vec::new();
@@ -150,6 +153,29 @@ pub(crate) fn link_with_libc(
         Some(main) => hosted::runtime(&standalone, main, reserve as i32),
         None => hosted::library_runtime(&standalone, config, reserve as i32),
     };
+    objects.append(&mut runtime);
+
+    let linked = link::link(&objects, pool);
+    std::mem::forget(objects);
+    linked.map_err(|error| BuildError::Link(error))
+}
+
+/// Links the code of an archive, whose stubs are in `objects` too. The room for its tables lies outside.
+#[never_panics]
+pub fn link_archive(
+    mut objects: Vec<Object>,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    foreign_stack: u64,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    let fills = hosted_fills(objects.as_slice(), false)?;
+    let reserve = hosted_reserve(foreign_stack)?;
+    let (entry, calls) = (hosted::entry(), Calls::all());
+    let no_room = config.with_table_space(0);
+    let standalone =
+        unproved_runtime(entry, Starter::Libc, &calls, &fills, limits, no_room, reserve);
+    let mut runtime = hosted::archive_runtime(&standalone, config, reserve as i32);
     objects.append(&mut runtime);
 
     let linked = link::link(&objects, pool);

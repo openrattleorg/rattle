@@ -1,0 +1,143 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goal of `quarter_round`: its eight steps, done in place on the state, are QUARTERROUND of 2.2.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Quarter {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.chacha20.crate.needs {𝓁} as needs
+from Rattle.chacha20.crate.proofs.Facts use got
+from Rattle.chacha20.specs use QUARTERROUND, ROTL, quarter_round, ◌⊞◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from native.Bits use bit_and-eq-zero, bit_or-eq-add, bit_xor-lt-two-pow
+from native.List use elements, ext_get_or, get_elem?, get_or, length, lengths, set
+from native.Nat use mod-eq_of_lt
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A rotation as core states `rotate_left` is 2.1's <<<, given what `omega` shows for each n.
+rotl-by : (n x : ℕ)
+    → 0 < n
+    → n < 32
+    → x * 2 ^ n % 2 ^ 32 % 2 ^ n ≡ 0
+    → x / 2 ^ (32 - n) < 2 ^ n
+    → (x * 2 ^ n + x / 2 ^ (32 - n)) % 2 ^ 32 ≡ x * 2 ^ n % 2 ^ 32 + x / 2 ^ (32 - n)
+    → rotate_left 32 x n ≡ ROTL n x
+rotl-by n x positive small low high wrap =
+    let m1 : n % 32 ≡ n = mod-eq_of_lt small in
+    let m2 : (32 - n) % 32 ≡ 32 - n = mod-eq_of_lt omega in
+    let m3 : 32 - (32 - n) ≡ n = omega in
+    let apart : bit_and (x * 2 ^ n % 2 ^ 32) (x / 2 ^ (32 - n)) ≡ 0 = bit_and-eq-zero n _ _ low high in
+    rw (m1, m2, m3) (wrap ∙ sym (bit_or-eq-add _ _ apart))
+
+-- The four rotations of the quarter round.
+pub rotl-16 : (x : ℕ) → x < 2 ^ 32 → rotate_left 32 x 16 ≡ ROTL 16 x
+rotl-16 x lt = rotl-by 16 x omega omega omega omega omega
+
+pub rotl-12 : (x : ℕ) → x < 2 ^ 32 → rotate_left 32 x 12 ≡ ROTL 12 x
+rotl-12 x lt = rotl-by 12 x omega omega omega omega omega
+
+pub rotl-8 : (x : ℕ) → x < 2 ^ 32 → rotate_left 32 x 8 ≡ ROTL 8 x
+rotl-8 x lt = rotl-by 8 x omega omega omega omega omega
+
+pub rotl-7 : (x : ℕ) → x < 2 ^ 32 → rotate_left 32 x 7 ≡ ROTL 7 x
+rotl-7 x lt = rotl-by 7 x omega omega omega omega omega
+
+-- Eight writes at four different places leave the last value written at each.
+pub sets-merge : (s : List ℕ) (a b c d A1 D1 C1 B1 A2 D2 C2 B2 : ℕ)
+    → a ≢ b → a ≢ c → a ≢ d → b ≢ c → b ≢ d → c ≢ d
+    → set (set (set (set (set (set (set (set s a A1) d D1) c C1) b B1) a A2) d D2) c C2) b B2
+      ≡ set (set (set (set s a A2) b B2) c C2) d D2
+sets-merge s a b c d A1 D1 C1 B1 A2 D2 C2 B2 ab ac ad bc bd cd =
+    ext_get_or 0 _ _ (grind lengths) λ j _. grind (elements, lengths)
+
+-- 2.1, the steps one at a time: the words that the code writes, given what each one is computed from.
+pub qr-steps : (s : List ℕ) (a b c d A1 D1 C1 B1 A2 D2 C2 B2 : ℕ)
+    → a ≢ b → a ≢ c → a ≢ d → b ≢ c → b ≢ d → c ≢ d
+    → A1 ≡ get_or s a 0 ⊞ get_or s b 0
+    → D1 ≡ ROTL 16 (bit_xor (get_or s d 0) A1)
+    → C1 ≡ get_or s c 0 ⊞ D1
+    → B1 ≡ ROTL 12 (bit_xor (get_or s b 0) C1)
+    → A2 ≡ A1 ⊞ B1
+    → D2 ≡ ROTL 8 (bit_xor D1 A2)
+    → C2 ≡ C1 ⊞ D2
+    → B2 ≡ ROTL 7 (bit_xor B1 C2)
+    → set (set (set (set (set (set (set (set s a A1) d D1) c C1) b B1) a A2) d D2) c C2) b B2
+      ≡ QUARTERROUND s a b c d
+qr-steps s a b c d A1 D1 C1 B1 A2 D2 C2 B2 ab ac ad bc bd cd e1 e2 e3 e4 e5 e6 e7 e8 =
+    sets-merge s a b c d A1 D1 C1 B1 A2 D2 C2 B2 ab ac ad bc bd cd
+    ∙ rw (e8, e7, e6, e5, e4, e3, e2, e1) refl
+
+-- A rotation of the exclusive or of two words that were read, named by what they are.
+rot-eq : (n r x y x' y' : ℕ) → r ≡ ROTL n (bit_xor x y) → x' ≡ x → y' ≡ y → r ≡ ROTL n (bit_xor x' y')
+rot-eq n r x y x' y' e ex ey = rw (ex, ey) e
+
+pub quarter_round-returns : needs.quarter_round-returns-goal
+quarter_round-returns known =
+    let s = known.args.s.old in
+    let a = known.args.a in
+    let b = known.args.b in
+    let c = known.args.c in
+    let d = known.args.d in
+    let ab : a ≢ b = known.requires.0 in
+    let ac : a ≢ c = known.requires.1 in
+    let ad : a ≢ d = known.requires.2 in
+    let bc : b ≢ c = known.requires.3 in
+    let bd : b ≢ d = known.requires.4 in
+    let cd : c ≢ d = known.requires.5 in
+    let len : length s ≡ 16 = known.ranges.s-length in
+    let ia : a < 16 = known.check_bound.ensures.value in
+    let ib : b < 16 = known.check_bound-2.ensures.value in
+    let id : d < 16 = known.check_bound-4.ensures.value in
+    let ic : c < 16 = known.check_bound-7.ensures.value in
+    let A1 = known.wrapping_add-s.result in
+    let D1 = known.rotate_left-s.result in
+    let C1 = known.wrapping_add-s-2.result in
+    let B1 = known.rotate_left-s-2.result in
+    let A2 = known.wrapping_add-s-3.result in
+    let D2 = known.rotate_left-s-3.result in
+    let C2 = known.wrapping_add-s-4.result in
+    let B2 = known.rotate_left-s-4.result in
+    let S1 : List ℕ = set s a A1 in
+    let S2 : List ℕ = set S1 d D1 in
+    let S3 : List ℕ = set S2 c C1 in
+    let S4 : List ℕ = set S3 b B1 in
+    let S5 : List ℕ = set S4 a A2 in
+    let S6 : List ℕ = set S5 d D2 in
+    let S7 : List ℕ = set S6 c C2 in
+    let r1 : get_or s a 0 ≡ known.element-s.value = got s a known.element-s.value known.element-s.is in
+    let r2 : get_or s b 0 ≡ known.element-s-2.value = got s b known.element-s-2.value known.element-s-2.is in
+    let r3 : get_or s d 0 ≡ known.element-s-3.value = grind (elements, lengths, got S1 d known.element-s-3.value known.element-s-3.is) in
+    let r4 : A1 ≡ known.element-s-4.value = grind (elements, lengths, got S1 a known.element-s-4.value known.element-s-4.is) in
+    let r5 : get_or s c 0 ≡ known.element-s-5.value = grind (elements, lengths, got S2 c known.element-s-5.value known.element-s-5.is) in
+    let r6 : D1 ≡ known.element-s-6.value = grind (elements, lengths, got S2 d known.element-s-6.value known.element-s-6.is) in
+    let r7 : get_or s b 0 ≡ known.element-s-7.value = grind (elements, lengths, got S3 b known.element-s-7.value known.element-s-7.is) in
+    let r8 : C1 ≡ known.element-s-8.value = grind (elements, lengths, got S3 c known.element-s-8.value known.element-s-8.is) in
+    let r9 : A1 ≡ known.element-s-9.value = grind (elements, lengths, got S4 a known.element-s-9.value known.element-s-9.is) in
+    let r10 : B1 ≡ known.element-s-10.value = grind (elements, lengths, got S4 b known.element-s-10.value known.element-s-10.is) in
+    let r11 : D1 ≡ known.element-s-11.value = grind (elements, lengths, got S5 d known.element-s-11.value known.element-s-11.is) in
+    let r12 : A2 ≡ known.element-s-12.value = grind (elements, lengths, got S5 a known.element-s-12.value known.element-s-12.is) in
+    let r13 : C1 ≡ known.element-s-13.value = grind (elements, lengths, got S6 c known.element-s-13.value known.element-s-13.is) in
+    let r14 : D2 ≡ known.element-s-14.value = grind (elements, lengths, got S6 d known.element-s-14.value known.element-s-14.is) in
+    let r15 : B1 ≡ known.element-s-15.value = grind (elements, lengths, got S7 b known.element-s-15.value known.element-s-15.is) in
+    let r16 : C2 ≡ known.element-s-16.value = grind (elements, lengths, got S7 c known.element-s-16.value known.element-s-16.is) in
+    let e1 : A1 ≡ get_or s a 0 ⊞ get_or s b 0 = omega (known.wrapping_add-s.ensures.value, r1, r2) in
+    let e2 = rot-eq 16 D1 _ _ (get_or s d 0) A1
+      (known.rotate_left-s.ensures.value
+        ∙ rotl-16 _ (bit_xor-lt-two-pow 32 _ _ known.ranges-s-3.value known.ranges-s-4.value)) r3 r4 in
+    let e3 : C1 ≡ get_or s c 0 ⊞ D1 = omega (known.wrapping_add-s-2.ensures.value, r5, r6) in
+    let e4 = rot-eq 12 B1 _ _ (get_or s b 0) C1
+      (known.rotate_left-s-2.ensures.value
+        ∙ rotl-12 _ (bit_xor-lt-two-pow 32 _ _ known.ranges-s-7.value known.ranges-s-8.value)) r7 r8 in
+    let e5 : A2 ≡ A1 ⊞ B1 = omega (known.wrapping_add-s-3.ensures.value, r9, r10) in
+    let e6 = rot-eq 8 D2 _ _ D1 A2
+      (known.rotate_left-s-3.ensures.value
+        ∙ rotl-8 _ (bit_xor-lt-two-pow 32 _ _ known.ranges-s-11.value known.ranges-s-12.value)) r11 r12 in
+    let e7 : C2 ≡ C1 ⊞ D2 = omega (known.wrapping_add-s-4.ensures.value, r13, r14) in
+    let e8 = rot-eq 7 B2 _ _ B1 C2
+      (known.rotate_left-s-4.ensures.value
+        ∙ rotl-7 _ (bit_xor-lt-two-pow 32 _ _ known.ranges-s-15.value known.ranges-s-16.value)) r15 r16 in
+    known.end-s ∙ qr-steps s a b c d _ _ _ _ _ _ _ _ ab ac ad bc bd cd e1 e2 e3 e4 e5 e6 e7 e8

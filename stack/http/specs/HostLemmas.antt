@@ -1,0 +1,72 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the parts of the Host rule of `Host` need from the numbers that the code of `src/` finds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.head.specs.Grammar use colon, is_digit
+from Rattle.head.specs.Host use
+    all_digits, host_allowed, host_values, is_address_byte, is_host_name, is_host_value, is_literal, is_name_byte, is_port_part
+from Rattle.head.specs.Reading use after, left, taken
+from Rattle.head.specs.Runs use after_sound
+from Rattle.head.specs.Scan use count, left_drop, taken_take
+from native.List use drop, get_elem?, length, take
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A text of digits alone.
+pub all_digits_of_count : (text : List ℕ) → count is_digit text ≡ length text → all_digits text ≡ true
+unfolding all_digits
+all_digits_of_count [] e = refl
+all_digits_of_count (x ∷ xs) e = go (is_digit x) refl e (all_digits_of_count xs)
+  where
+    go : (b : Bool) → is_digit x ≡ b → cond b (suc (count is_digit xs)) 0 ≡ suc (length xs)
+        → (count is_digit xs ≡ length xs → all_digits xs ≡ true) → b && all_digits xs ≡ true
+    go true is e ih = ih (omega only e)
+    go false is e ih = absurd (omega only e)
+
+-- No port, or a colon and digits.
+pub port_empty : (text : List ℕ) → text ≡ [] → is_port_part text ≡ true
+unfolding is_port_part
+port_empty text e = rw e refl
+
+pub port_digits : (text rest : List ℕ) → after [ 58 ] text ≡ some rest → count is_digit rest ≡ length rest
+    → is_port_part text ≡ true
+unfolding is_port_part
+port_digits text rest e digits =
+    rw (after_sound [ 58 ] text rest e, all_digits_of_count rest digits) refl
+
+-- The four bytes of a name.
+pub take_four : (T : List ℕ) (s a b c d : ℕ)
+    → get_elem? T s ≡ some a → get_elem? T (s + 1) ≡ some b → get_elem? T (s + 1 + 1) ≡ some c
+    → get_elem? T (s + 1 + 1 + 1) ≡ some d
+    → take 4 (drop s T) ≡ a ∷ b ∷ c ∷ d ∷ []
+take_four T s a b c d ga gb gc gd =
+    rw (drop_next T s ga, drop_next T (s + 1) gb, drop_next T (s + 1 + 1) gc, drop_next T (s + 1 + 1 + 1) gd) refl
+
+-- An IP-literal: a run of address bytes, `]`, and a port.
+pub literal_of : (xs R : List ℕ) (c : ℕ) → c ≡ count is_address_byte xs → 0 < c → after [ 93 ] (drop c xs) ≡ some R
+    → is_port_part R ≡ true → is_literal xs ≡ true
+unfolding is_literal
+literal_of xs R zero e pos aft port = absurd (omega only pos)
+literal_of [] R (suc c) e pos aft port = absurd (omega only e)
+literal_of (x ∷ xs) R (suc c) e pos aft port =
+    rw (taken_take is_address_byte (x ∷ xs), left_drop is_address_byte (x ∷ xs), sym e, after_sound [ 93 ] (drop c xs) R aft) port
+
+-- A value that does not start with a bracket: a name, and perhaps a port.
+pub value_plain : (x : ℕ) (xs : List ℕ) → ¬ (x ≡ 91)
+    → is_port_part (drop (count is_name_byte (x ∷ xs)) (x ∷ xs)) ≡ true → is_host_value (x ∷ xs) ≡ true
+unfolding is_host_value
+value_plain x xs ne p = go (eqb x 91) refl
+  where
+    go : (b : Bool) → eqb x 91 ≡ b → cond b (is_literal xs) (is_port_part (left is_name_byte (x ∷ xs))) ≡ true
+    go true e = absurd (ne (grind only (e)))
+    go false e = rw (left_drop is_name_byte (x ∷ xs)) p
+
+-- A value that starts with a bracket.
+pub value_literal : (xs : List ℕ) → is_literal xs ≡ true → is_host_value (91 ∷ xs) ≡ true
+unfolding is_host_value
+value_literal xs lit = lit

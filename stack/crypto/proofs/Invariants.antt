@@ -1,0 +1,60 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.sha256.crate.given use compress256-given, finish256-given, impl-Sha256-update-given, pad-given
+from Rattle.sha256.specs use after_rounds, digest, hash_blocks, schedule
+from native.List use drop, get_elem?, get_or, length, replicate, take
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub compress256 {𝓁} : compress256-given {𝓁, _}
+compress256 = record {
+  loop-i = λ now.
+      (j : ℕ) → j < now.i → get_elem? now.w j ≡ some (get_or (schedule now.block.now) j 0);
+  loop-i-2 = λ now.
+      (j : ℕ) → j < now.i → get_elem? now.w j ≡ some (get_or (schedule now.block.now) j 0);
+  loop-i-3 = λ now.
+      [ now.a, now.b, now.c, now.d, now.e, now.f, now.g, now.hh ] ≡ after_rounds (schedule now.block.now) now.h.old now.i;
+}
+
+-- The zeros so far, none of which ended the padding.
+abbrev pub pad {𝓁} : pad-given {𝓁, _}
+pad = record {
+  loop-out = λ now.
+      (length now.msg.now + 1 ≤ length now.out)
+      × (now.out ≡ now.msg.now ++ [ 128 ] ++ replicate (length now.out - length now.msg.now - 1) 0)
+      × ((j : ℕ) → j < length now.out - length now.msg.now - 1
+          → ¬ ((length now.msg.now + 1 + j) % now.block_len ≡ now.block_len - now.len_bytes));
+}
+
+-- The blocks done are those before what is left, and `h` is the hash value after them.
+abbrev pub finish256 {𝓁} : finish256-given {𝓁, _}
+finish256 = record {
+  loop-block = λ now.
+      (now.block-iterator.size ≡ 64)
+      × (length now.block-iterator.rest ≤ length now.padded)
+      × (now.block-iterator.rest ≡ drop (length now.padded - length now.block-iterator.rest) now.padded)
+      × ((length now.padded - length now.block-iterator.rest) % 64 ≡ 0)
+      × (now.h ≡ hash_blocks now.args.h now.padded ((length now.padded - length now.block-iterator.rest) / 64));
+  loop-i = λ now. now.out ≡ digest (take now.i now.h) ++ replicate (32 - 4 * now.i) 0;
+}
+
+-- The whole blocks of the data after the first block, those done before what is left, and the hash value after them.
+abbrev pub impl-Sha256-update {𝓁} : impl-Sha256-update-given {𝓁, _}
+impl-Sha256-update = record {
+  loop-block = λ now.
+      let input = now.data.now in
+      let end = length input - length input % 64 in
+      let rest = now.block-iterator.chunks.rest in
+      (now.block-iterator.chunks.size ≡ 64)
+      × (length rest % 64 ≡ 0)
+      × (length rest ≤ end)
+      × (rest ≡ drop (end - length rest) (take end input))
+      × ((end - length rest) % 64 ≡ 0)
+      × (now.self.old.state ≡ hash_blocks now.self-initial.old.state input ((end - length rest) / 64));
+}

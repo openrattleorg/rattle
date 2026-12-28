@@ -4,17 +4,25 @@ The core of a UI library for Rattle, of our own design. The design is [RFC 0058]
 
 | File | Owns |
 |---|---|
-| `src/element.rs` | The element tree: text and nodes, keys, and name checks |
-| `src/render.rs` | Server-side rendering to HTML, with escaping |
-| `src/diff.rs` | `diff` and `apply`: the patches that turn one tree into another |
-| `src/svg.rs` | SVG: namespaces, SVG's camelCase names, `xlink:href` and the other prefixed names |
-| `src/markup.rs` | `markup!`: write a tree like HTML, with names checked by the compiler |
-| `src/html.rs` | HTML to `markup!` source, flagging what the markup cannot carry |
-| `src/format.rs` | Formatter: lays out every `markup!` in a Rust file, leaving what it cannot read as written |
-| `src/lint.rs` | Hook rules: reports `use_*` calls inside conditions, loops and closures, or after an early return |
-| `src/main.rs` | The `ui` command: HTML to `markup!` (default), `ui fmt` (format a Rust file) and `ui lint FILE...` (hook rules) |
-| `src/a11y.rs` | Accessible output: the accessibility tree (roles, names, states), keyboard focus order and a check for unnamed controls |
-| `src/tests.rs` | The properties below, checked on thousands of generated trees |
+| `src/element.rt` | The element tree: text and nodes, keys, and name checks |
+| `src/registry.rt` | `ui component-registry`: list the `<name>.rt` files of a local registry and install one into a project without overwriting it |
+| `src/render.rt` | Server-side rendering to HTML, with escaping |
+| `src/diff.rt` | `diff` and `apply`: the patches that turn one tree into another |
+| `src/svg.rt` | SVG: namespaces, SVG's camelCase names, `xlink:href` and the other prefixed names |
+| `src/markup.rt` | `markup!`: write a tree like HTML, with names checked by the compiler |
+| `src/island.rt` | `Island`: a part of a static page that runs in the browser, for `island:` in `markup!` |
+| `src/html.rt` | HTML to `markup!` source, flagging what the markup cannot carry |
+| `src/i18n.rt` | Pure translation catalogs: locale selection, fallback, message-key fallback and value interpolation |
+| `src/i18n/plural.rt` | Plural forms: which of a language's forms goes with a number, and the message for it |
+| `src/i18n/choose.rt` | The catalog's locale for a user's list of languages |
+| `src/i18n/direction.rt` | `TextDirection`: whether a locale is written from left to right or from right to left |
+| `src/format.rt` | Formatter: lays out every `markup!` in a Rust file, leaving what it cannot read as written |
+| `src/lint.rt` | Hook rules and server-only references: reports unsafe hook calls and calls to server-marked functions from unmarked callers |
+| `src/server_only.rs` | `server_only!` and `on_server!`: code that only the server build has |
+| `src/main.rt` | The `ui` command: HTML to `markup!` (default), `ui fmt` (format a Rust file) and `ui lint FILE...` (hook and server-only rules) |
+| `editor/` | Editor extension: `ui fmt` and HTML to `markup!` as commands |
+| `src/a11y.rt` | Accessible output: the accessibility tree (roles, names, states), keyboard focus order and a check for unnamed controls |
+| `src/tests.rt` | The properties below, checked on thousands of generated trees |
 
 ## What it keeps
 
@@ -34,17 +42,34 @@ The core of a UI library for Rattle, of our own design. The design is [RFC 0058]
 | `markup!` builds the same tree as the builder calls, with `if`, `for`, `match`, keys and escaped text | `markup::the_macro_builds_the_same_tree_as_the_builder_calls` |
 | A misspelled tag or attribute, or a value of the wrong type, is a compile error at the markup | `markup::a_misspelled_name_is_a_compile_error_at_the_markup` |
 | Errors inside nested markup come back like those of a tree built by hand | `markup::errors_in_the_markup_come_back_like_hand_built_ones` |
+| An island is its view in a tag with its name, file and state, and the state cannot leave its attribute | `island::an_island_is_its_view_in_a_tag_that_names_its_code_and_state`, `island::a_state_cannot_leave_its_attribute` |
+| An island inside another, a tag with other children and a name that cannot end a function's name are refused | `island::an_island_inside_another_is_refused_with_what_to_do_instead`, `island::an_islands_tag_holds_nothing_else`, `island::an_islands_name_is_the_end_of_a_functions_name` |
+| A name that no function of the island's file has is refused in the browser | `only_a_function_named_for_an_island_is_called` in [`stack/ui-web/tests/islands.js`](../ui-web/tests/islands.js) |
+| A page loads the islands' script once, and only if it has one | `island::a_page_loads_the_script_once_and_only_with_an_island` |
 | Translated HTML compiles and renders back to the same page | `html::translated_html_compiles_and_renders_back_to_the_same_page` |
+| A catalog selects exact, language and fallback-locale messages | `i18n::catalog_selects_exact_language_and_fallback_locales` |
+| Locale names normalize and a missing message can fall back to its key | `i18n::catalog_normalizes_locale_names_and_replaces_messages` |
+| Placeholders fill in one pass, reorder per locale, keep unknown names and unescape `{{` / `}}` | `i18n::word_order_per_locale`, `i18n::unknown_placeholders_stay`, `i18n::values_are_not_rescanned`, `i18n::braces_escape` |
+| Every language's plural forms agree with another implementation of CLDR's rules, for whole and decimal numbers | `plural::every_language_agrees_with_the_reference_on_every_number` |
+| A count's message has the form of its language, or else that language's `other`, before the fallback locale is asked | `plural::a_catalog_finds_the_form_that_the_language_uses` |
+| A plural form has its placeholders filled, with the number as given or as the values show it | `plural::a_plural_form_has_its_placeholders_filled` |
+| A user gets the first of their languages that the catalog has | `plural::a_user_gets_the_first_of_their_languages_that_the_catalog_has` |
+| A locale's direction comes from its script, or else its language, and never from its settings | `direction::a_locale_runs_by_its_script_and_else_by_its_language`, `direction::settings_in_a_locale_are_no_script` |
 | Unknown tags, bad or repeated attributes, unknown entities, stray and unclosed tags are flagged; the rest is kept | `html::unsupported_parts_are_flagged_and_the_rest_is_kept` |
 | A messy file formats to the frozen expected layout | `format::golden_files_format_to_their_expected_layout` |
+| The editor extension formats and translates with the real `ui` program, and leaves a file alone that changed meanwhile | `editor::the_extension_formats_and_translates_with_the_real_program` |
 | Formatting every example twice changes nothing more and keeps every token | `format::formatting_every_example_twice_changes_nothing_and_keeps_its_tokens` |
 | Markup the formatter cannot read is left byte for byte as written | `format::markup_it_cannot_read_is_left_as_written` |
 | Comments, strings and names beyond ASCII are read whole | `format::text_beyond_ascii_is_read_whole_in_comments_strings_and_names` |
 | Each hook rule reports its example at the call, `markup!`'s `if` and `for` included | `lint::each_rule_reports_its_example_at_the_call` |
 | Hooks at the top of a function, nested functions, operators and look-alike names are not reported | `lint::clean_code_is_not_reported` |
 | A report has one `path:line:column:` line per finding, with its fix | `lint::a_report_has_one_editor_line_per_finding` |
+| Server-only calls from an unmarked caller are reported; local shadows, qualified paths and server callers stay clean | `lint::server_only_calls_are_reported_at_the_call`, `lint::server_only_clean_code_is_not_reported` |
+| Turbofish, const expressions, simple associated items and expression-start parenthesized calls are handled; complex headers and argument positions stay silent | `lint::server_only_parser_regressions_are_reported`, `lint::server_only_parser_regressions_are_clean` |
+| A client build holds no code, name or string that is marked as the server's, and gets `None` for its value | `server_only::a_client_build_holds_no_marked_code`, `server_only::shared_code_gets_the_value_on_the_server_and_none_on_a_client` |
+| A server-only report has the rule and a fix | `lint::a_report_has_one_editor_line_per_finding` |
 
-These are tests today, not proofs. The files are in Rattle's Rust dialect (`.rs`), so the same source builds with Rattle and with rustc. Each property becomes a contract when its file is renamed to `.rt`, which needs a built Rattle compiler.
+These are tests today, not proofs. The files are in Rattle's Rust dialect, and Rattle builds them. Each property can become a contract in the same file.
 
 ## Building a list
 
@@ -123,7 +148,7 @@ let sheet = style::Sheet::new("card")?.rule("& > p, a:hover", &[("color", "red")
 Node::new("div")?.attr(style::SCOPE_ATTR, "card")?.child(sheet.attach())?
 ```
 
-A class value computed from a signal is just a new attribute, so the diff changes that one attribute. A sheet's rules only reach inside elements carrying `data-scope="card"` (`&` is that element), and every instance attaches the same head entry, written once. Values and selectors that could end a declaration, a rule or the `<style>` element are refused; style text is written raw only when it holds no `<`.
+A class value computed from a signal is just a new attribute, so the diff changes that one attribute. A sheet's rules only reach inside elements carrying `data-scope="card"` (`&` is that element), and every instance attaches the same head entry, written once. Values and selectors that could end a declaration, a rule or the `<style>` element are refused, as are ones that would run past their own end (an open string, an open bracket, a comment); style text is written raw only when it holds no `<`.
 
 ### Fonts and favicon
 
@@ -224,6 +249,9 @@ let list = markup!(ul { class: "todo",
   with rustc's "a constant with a similar name exists" suggestion. A value
   that is not an attribute value or a child fails there too.
 - Text is escaped when rendered, as all text is: no value becomes markup.
+- `island: ...` makes the tag an island, the one part of a static page that
+  has code in the browser. See
+  [Islands](../ui-web/README.md#islands-a-static-page-with-a-few-live-parts).
 
 ### From HTML
 
@@ -232,7 +260,7 @@ design can be pasted in. The `ui` command does the same from standard input:
 
 ```sh
 stack/test.sh ui            # builds $STACK_OUT/ui too
-$STACK_OUT/ui < page.html > page.rs
+$STACK_OUT/ui < page.html > page.rt
 ```
 
 Tags, attributes, text and nesting are kept exactly; indentation (text that
@@ -249,7 +277,7 @@ tags and text outside any element are reported.
 way, so markup reads alike whoever wrote it:
 
 ```sh
-$STACK_OUT/ui fmt < page.rs > page.formatted.rs
+$STACK_OUT/ui fmt < page.rt > page.formatted.rt
 ```
 
 Attributes stay on the tag's line while it fits in `format::WIDTH` (100)
@@ -274,8 +302,8 @@ another's state. `ui lint` reports each call that cannot promise that:
 | `hook-after-early-return` | after a `return` taken inside a condition or loop of the same function |
 
 ```sh
-$STACK_OUT/ui lint src/*.rs     # exit 1 when anything is reported
-src/page.rs:5:13: warning[hook-after-early-return]: `use_count` is called after an early return, so renders that return skip it; fix: call `use_count` before the return on line 3
+$STACK_OUT/ui lint src/*.rt     # exit 1 when anything is reported
+src/page.rt:5:13: warning[hook-after-early-return]: `use_count` is called after an early return, so renders that return skip it; fix: call `use_count` before the return on line 3
 ```
 
 Each line is `path:line:column:`, the form editors and terminals link to, so
@@ -283,6 +311,219 @@ the same command works as an editor's or CI's problem matcher. Without files
 it reads standard input. A hook is known by its name, so run it on UI code:
 elsewhere `use_` may mean something else. A nested `fn` starts over, so a
 component defined inside a loop is checked on its own.
+
+### Code that only the server has
+
+An app that renders on the server is compiled twice from one source. Mark what
+the client must not hold, such as a query, a price rule or a key:
+
+```rust
+ui::server_only! {
+    use std::fs;
+
+    fn prices() -> String {
+        fs::read_to_string("/srv/prices.txt").unwrap_or_default()
+    }
+}
+
+fn first() -> State {
+    State { prices: ui::on_server!(prices()) } // Option<String>: None on a client
+}
+```
+
+Build the server program with `--cfg rpc_server`, the switch that
+[`rpc`](../rpc/README.md)'s server functions use too. Every other build is a
+client, and the compiler never sees the marked code there, so no name, string
+or constant of it can be in the program. A forgotten switch leaves the
+server without its code, and never gives it to a client. A client that calls a
+marked function outside `on_server!` does not compile.
+
+The switch is not the target. A desktop app is no Wasm but a client, and a
+server can be a Wasm module; `#[cfg(not(target_arch = "wasm32"))]` would put
+the code in the desktop app. What the page shows is no secret: only the code
+stays on the server, not the values that it gives to the page. For data after
+the first page, call a server function.
+
+[`server_only.rs`](../ui-web/examples/server_only.rs) is a whole app with a
+price that only the server can work out.
+
+### Server-only references
+
+The additional `server-only-code` rule recognizes a function marked with the
+same non-wasm server cfg used by the web renderer:
+
+```rust
+#[cfg(not(target_arch = "wasm32"))]
+fn load() -> String {
+    std::fs::read_to_string("secret.txt").unwrap()
+}
+
+fn view() {
+    let text = load(); // warning[server-only-code]
+}
+```
+
+The finding is at the call, not at the function definition. Mark the caller
+with the same cfg or move the call into a server-only function. A nested
+function inherits the cfg of the body containing it, so a server-only body can
+contain nested server helpers without warnings.
+
+This is deliberately a small, name-based source check. It recognizes the exact
+function attribute above, not `server_only!`, whose functions a client build
+refuses by itself, and not every `cfg` form or a module-level marker. Only
+unqualified calls are resolved, using lexical free/local function items: a local
+`fn load()` shadows an outer server `load`. Where one block has two functions of
+the called name, as when `cfg` picks one for the server and one for `wasm32`, the
+call is reported only if both are server functions. Turbofish calls such as
+`load::<fn() -> bool>()` and the simple parenthesized form `(load)()` are
+recognized only at the start of an expression; a function item without a
+following call is not reported. `ignore(load)()` and other unresolved
+parenthesized forms are ignored. Functions directly inside a simple `impl` or
+`trait` do not mask a free function for a bare call, but blocks with complex
+headers (generics, `fn()`, `for`, etc.) are ignored entirely. Qualified paths
+such as `server::load()` and method calls are ignored rather than guessed.
+Nested parentheses are not resolved. Brace-delimited const expressions are
+skipped while finding function bodies. Imports, variables, macros, types, and
+other complex module/impl scopes are not fully resolved, so another binding can
+still make an unqualified call approximate; this is not a complete Rust parser. As with the renderer,
+`not(wasm32)` does not prove that every non-wasm target is a server. The rule
+does not strip code from a client build; the marker remains the build-time
+mechanism.
+
+### In an editor
+
+[`editor/`](editor/extension.js) is an extension for editors that run
+`vscode` extensions. It adds two commands, each a run of the `ui` program:
+
+| Command | What it does |
+|---|---|
+| Rattle UI: Format markup | `ui fmt` on the open file; replaces only what differs |
+| Rattle UI: Turn HTML into markup | Translates the selected HTML in its place, or the HTML on the clipboard when nothing is selected |
+
+What the program could not carry over is shown as a warning. Unsaved text is
+read as it is on the screen, and nothing is changed if you type while the
+program runs.
+
+Build the program with `STACK_OUT=/tmp/ui stack/test.sh ui`, install the
+`stack/ui/editor` folder with the editor's command "Developer: Install
+Extension from Location...", and set `rattle-ui.program` in your user settings
+to `/tmp/ui/ui` (or put the program in `PATH`). A folder's own settings can't
+name the program, so opening a folder never picks one to run.
+
+## Translations
+
+`i18n::Catalog` stores messages by locale and key. Lookup tries the requested
+locale, its language, the catalog's fallback locale, then that locale's
+language. Locale names are ASCII case-insensitive and `-` and `_` are
+equivalent; message keys are case-sensitive. `normalize_locale` exposes the
+same normalization for state helpers.
+
+```rust
+use ui::i18n::Catalog;
+
+let messages = Catalog::new("en")
+    .with("en", "title", "Welcome")
+    .with("en", "save", "Save")
+    .with("en", "greet", "Hello, {name}")
+    .with("fr", "title", "Bienvenue");
+
+assert_eq!(messages.translate("fr-CA", "title"), Some("Bienvenue"));
+assert_eq!(messages.translate("fr", "save"), Some("Save"));
+assert_eq!(messages.text("de", "missing"), "missing");
+assert_eq!(messages.format("en", "greet", &[("name", "Ada")]), "Hello, Ada");
+```
+
+`translate` returns `None` when no locale in the chain has the key, while
+`text` returns the key itself as a last resort. An empty translated message is
+kept, not treated as missing. `format` looks up the message as `text` does and
+fills `{name}` placeholders in a single pass: unmatched placeholders stay as
+written, inserted values are not scanned again, and `{{` / `}}` write literal
+`{` and `}`. `Catalog` is pure: it does not
+subscribe to signals or rerender components. The low-level `Translations`
+signal API and the untested `Scope::reader` → `take_woken` → `Tree::wake`
+integration are described in [ui-state's Translations section](../ui-state/README.md#translations).
+
+### Plural forms and the user's languages
+
+Give each form of a counted message its own key, ending in the form's name:
+`zero`, `one`, `two`, `few`, `many` or `other`. A language needs only the
+forms it uses, and `other` stands in for one that is missing.
+
+```rust
+use ui::i18n::Catalog;
+
+let messages = Catalog::new("en")
+    .with("en", "files.one", "file")
+    .with("en", "files.other", "files")
+    .with("pl", "files.one", "plik")
+    .with("pl", "files.few", "pliki")
+    .with("pl", "files.many", "plików");
+
+assert_eq!(messages.plural("en", "files", 1), Some("file"));
+assert_eq!(messages.plural("pl", "files", 22), Some("pliki"));
+assert_eq!(messages.choose(["de", "pl-PL", "en"]), "pl");
+```
+
+`plural` gives the message as it is written. `format_plural` also fills its
+placeholders, as `format` does. `{number}` is the number as given; to show it
+another way, pass a `number` with the values:
+
+```rust
+let messages = Catalog::new("en")
+    .with("en", "files.one", "{name} has {number} file")
+    .with("en", "files.other", "{name} has {number} files");
+
+let ada = ("name", "Ada");
+assert_eq!(messages.format_plural("en", "files", 1, &[ada]), "Ada has 1 file");
+let shown = [ada, ("number", "1,234")];
+assert_eq!(messages.format_plural("en", "files", 1234, &shown), "Ada has 1,234 files");
+```
+
+A number is read as it is written, so pass `"1.0"` as text if that is what
+the page shows. The forms are for counts, not for "1st, 2nd". `choose` takes
+the user's languages with the best first, as a browser's
+`navigator.languages` has them. In a browser,
+[`ui_web::languages()`](../ui-web/README.md#the-users-languages) gives that list.
+
+### Right to left
+
+`TextDirection::of` says which way a locale is written, for the `dir`
+attribute of the page or of a part in another language:
+
+```rust
+use ui::i18n::TextDirection;
+
+assert_eq!(TextDirection::of("ar-EG").as_str(), "rtl");
+assert_eq!(TextDirection::of("ur-Latn").as_str(), "ltr");
+```
+
+With `dir` set, the browser puts lines, rows and columns the other way round.
+In the stylesheet, name sides by the text and not by the screen:
+`margin-inline-start`, `inset-inline-end`, `text-align: start`. A language
+that is written in several scripts, such as Punjabi, needs the script in its
+locale (`pa-Arab`) unless it is the usual one.
+[ui-primitives](../ui-primitives/README.md#right-to-left) shows what to do with
+arrow keys and pointers.
+
+## Local component registry
+
+`ui component-registry` reads a local directory containing one `<name>.rt`
+file per ready-made component. It never uses a network. List the components,
+then install one into a project:
+
+```sh
+$STACK_OUT/ui component-registry list REGISTRY
+$STACK_OUT/ui component-registry add REGISTRY card PROJECT
+```
+
+The second command writes `PROJECT/components/card.rt` and prints that path.
+It refuses an invalid name, a missing component and an existing destination,
+so local work is not overwritten. The fixture in
+`src/tests/fixtures/registry/` is a small ready-made card used by the tests:
+
+```sh
+$STACK_OUT/ui component-registry list stack/ui/src/tests/fixtures/registry
+```
 
 ## Props
 
@@ -321,5 +562,5 @@ stack/test.sh ui
 
 Signals and the app runtime are in [`ui-state`](../ui-state/README.md).
 [`ui-web`](../ui-web/README.md) applies the runtime's patches to the browser
-DOM using rustc's Wasm target. Rattle's own Wasm backend is tracked in
+DOM once Rattle builds for the browser, which is tracked in
 [#20](https://github.com/openrattleorg/rattle/issues/20).

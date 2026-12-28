@@ -10,11 +10,14 @@ use crate::stored::{self, Input};
 use crate::{disk, messages, render, windows_link};
 use base::{ItemId, Name};
 use codegen::{BuildError, Unit};
+use debug_info::DebugInfo;
 use driver::{Diagnostic, Loaded, Session, Tests};
 use encoding::Encode;
 use engine::Mode;
 use files::Disk;
-use hosted::{Boundary, Image};
+use hosted::{Archive, Boundary, Image};
+use link::Rope;
+use link::elf::lines;
 use link_versions::Versions;
 use mir_library::{Foreign, Layouts};
 use object::Object;
@@ -42,7 +45,7 @@ pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 
     // The process is about to exit, so freeing this would only waste time.
     std::mem::forget(session);
-    disk::write_interface(arguments.output, &interface, file)
+    disk::write_interface(arguments.output, &interface, file, arguments.unwinds)
 }
 
 #[unconfined]
@@ -68,7 +71,7 @@ fn write_layouts(
     let outcome = both_interfaces(session, pool);
     check_layouts(arguments, session)?;
     let (interface, layouts) = outcome?;
-    let mut versions = Versions::none();
+    let mut versions = Versions::with_unwinding(arguments.unwinds);
     add_layouts(&mut versions, &interface, &layouts);
     let checksum = match written {
         Some(file) => encoding::stored_checksum(file),
@@ -190,43 +193,84 @@ pub fn imports(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 #[unconfined]
 pub fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     let (versions, inputs) = open_objects(arguments, pool)?;
-    check_versions(&versions)?;
-    link_inputs(arguments, inputs, pool)
+    check_versions(&versions, arguments.unwinds)?;
+    link_inputs(arguments, inputs, &DebugInfo::new(), pool)
 }
 
-pub fn check_versions(objects: &[Versions]) -> Result<(), String> {
+/// Fails unless the objects fit together, and all were built with this step's `--panic`.
+pub fn check_versions(objects: &[Versions], unwinds: bool) -> Result<(), String> {
+    for object in objects {
+        if object.unwinds() != unwinds {
+            let name = format!("`{}`", object.krate().as_str());
+            return Err(format!("error: {}", messages::other_panic(&name, unwinds)));
+        }
+    }
     link_versions::check(objects).map_err(
         |error| format!("error: {}", messages::version_error(&error)),
     )
 }
 
-/// Loads only the code that stays, unless the program has an image.
+/// Loads only the code that stays, unless the program has an image. With `-g`, the functions that
+/// `debug_info` describes get tables for debuggers.
 #[unconfined]
 pub fn link_inputs(
     arguments: &Arguments<'_>,
     inputs: Vec<Input>,
+    debug_info: &DebugInfo,
     pool: &Pool,
 ) -> Result<(), String> {
-    if arguments.is_windows {
+    if arguments.platform.is_windows() {
         return windows_link::link(arguments, inputs, pool);
     }
     if let Some(path) = arguments.image {
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
     }
-    check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
-
+    let crossings = stored::load_crossings(&inputs, pool)?;
     let main = ItemId::root(arguments.crate_name).child("main");
-    let needed = stored::load_reached(&inputs, main, pool)?;
-    parallel::leave(pool, inputs);
+    let needed = if adapters::needs_image(&crossings).is_none() {
+        let reached = stored::load_reached(&inputs, main, pool)?;
+        parallel::leave(pool, inputs);
+        reached
+    } else if let Some(name) = adapters::only_in_image(&crossings) {
+        return Err(format!("error: {}", messages::needs_image(name.as_str())));
+    } else {
+        // It checks that no name is exported twice.
+        boundary_of(arguments, &crossings)?;
+        let objects = adapters::add_joined(stored::load_whole(inputs, pool)?, arguments.limits)
+            .map_err(|error| format!("error: {}", messages::adapter_error(&error)))?;
+        pruned(objects, vec![main], pool)
+    };
 
     let (limits, config) = (arguments.limits, arguments.runtime());
     let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
         |error| link_error(arguments, &error),
     )?;
+    let program = with_debug_info(arguments, program, debug_info)?;
 
     let outcome = disk::write_executable(arguments.output, &program);
     parallel::leave(pool, program.into_runs());
     outcome
+}
+
+/// With `-g`, the file gets tables for the functions that `debug_info` describes, whose files' relative
+/// paths start at the working directory. No segment loads them, so the bytes that are loaded stay the same.
+#[unconfined]
+pub fn with_debug_info(
+    arguments: &Arguments<'_>,
+    program: Rope,
+    debug_info: &DebugInfo,
+) -> Result<Rope, String> {
+    if !arguments.has_debug_info {
+        return Ok(program);
+    }
+    let directory = match std::env::current_dir() {
+        Ok(path) => String::from(path.as_path().to_str().unwrap_or("")),
+        Err(_) => String::new(),
+    };
+    match lines::with_lines(program, debug_info, &directory) {
+        Some(program) => Ok(program),
+        None => Err(format!("error: can't add debug information to {}", arguments.output)),
+    }
 }
 
 pub fn check_needs_no_image(objects: &[Object]) -> Result<(), String> {
@@ -274,6 +318,28 @@ fn link_hosted(
         .join(program)
         .map_err(|error| image_error(path, &error))?;
     disk::write_executable(arguments.output, &executable)
+}
+
+#[unconfined]
+pub fn archive(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let (versions, objects) = read_objects(arguments, pool)?;
+    check_versions(&versions, arguments.unwinds)?;
+    let boundary = boundary_of(arguments, &objects)?;
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    let failed = |error: hosted::Error| image_error(arguments.output, &error);
+
+    let room = runtime::table_bytes(config.table_space());
+    let mut archive = Archive::new(&boundary, room).map_err(failed)?;
+    let objects = adapters::add(objects, limits).map_err(
+        |error| format!("error: {}", messages::adapter_error(&error)),
+    )?;
+    let mut needed = pruned(objects, boundary.roots(), pool);
+    let stubs = archive.stubs(&boundary, &needed).map_err(failed)?;
+    needed.push(stubs);
+
+    let program = codegen::link_archive(needed, limits, config, arguments.foreign_stack, pool)
+        .map_err(|error| link_error(arguments, &error))?;
+    disk::write(arguments.output, &archive.finish(&program).map_err(failed)?)
 }
 
 fn boundary_of(arguments: &Arguments<'_>, objects: &[Object]) -> Result<Boundary, String> {
@@ -352,7 +418,7 @@ pub fn open_objects(
 pub fn link_error(arguments: &Arguments<'_>, error: &BuildError) -> String {
     let main = format!("{}::main", arguments.crate_name);
     match error {
-        BuildError::Link(error) if arguments.is_windows => {
+        BuildError::Link(error) if arguments.platform.is_windows() => {
             format!("error: {}", messages::windows_link_error(error, &main))
         }
         BuildError::Link(error) => format!("error: {}", messages::link_error(error, &main)),
@@ -421,7 +487,10 @@ fn load(
         return Err(String::from("error: expected one source file"));
     };
 
-    let (mut used, mut sums) = (Versions::none(), Vec::new());
+    let (mut used, mut sums) = (
+        Versions::with_unwinding(arguments.unwinds),
+        Vec::new(),
+    );
     let interfaces = read_interfaces(arguments, decoding, &mut used, &mut sums, pool)?;
     let layouts = read_codegen_interfaces(arguments, decoding, &mut used, &mut sums)?;
     let loaded = match decoding {
@@ -449,9 +518,11 @@ fn load(
     session.set_features(arguments.features_of(arguments.crate_name));
     session.set_debug_assertions(arguments.has_debug_assertions(arguments.crate_name));
     session.set_lossy_casts(arguments.has_lossy_casts(arguments.crate_name));
+    session.set_unwinding(arguments.unwinds);
     session.set_edition(arguments.edition_of(arguments.crate_name));
     session.set_variables(arguments.variables_of(arguments.crate_name));
-    session.set_windows(arguments.is_windows);
+    session.set_source_folder(arguments.source_folder_of(arguments.crate_name));
+    session.set_platform(arguments.platform);
     session.set_may_be_library(has_name(&arguments.library_crates, arguments.crate_name));
     let mut outcome = session.load(&Disk, root, pool);
     if outcome.is_ok() {
@@ -475,6 +546,7 @@ fn read_interfaces(
     let outcomes = pool.map(&arguments.interfaces, |path| read_interface(path, decoding));
     for (outcome, path) in outcomes.into_iter().zip(&arguments.interfaces) {
         let (versions, interface, sum) = outcome?;
+        disk::check_unwinding(path, &versions, arguments.unwinds)?;
         used.add_dependency(&versions);
         sums.extend(sum);
         interfaces.push(match decoding {
@@ -522,6 +594,7 @@ fn read_codegen_interfaces(
         let file = disk::read(path)?;
         sums.extend(sum_if_asked(path, &file, Kind::CodegenInterface, decoding)?);
         let (versions, layouts) = layouts_in(path, file, decoding)?;
+        disk::check_unwinding(path, &versions, arguments.unwinds)?;
         used.add_dependency(&versions);
         interfaces.push(layouts);
     }

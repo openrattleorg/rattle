@@ -1,0 +1,160 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+// HKDF with HMAC-SHA-256 of hkdf.rt, with the contracts that Rattle proves: `bazel build //:hkdf`
+// in stack/crypto checks them against specs/Lib.antt here, which is RFC 5869 over the HMAC
+// that the crate `hmac` (hmac/src/hmac.rt) is proved to compute. Below this header, the file
+// is the text that hkdf.rt has between its marks `BEGIN hkdf/src/hkdf.rt` and
+// `END hkdf/src/hkdf.rt`, once the clauses are taken out; .github/scripts/proved_text.py checks that. Change both together.
+
+ghost { from std.List use [], ◌++◌ };
+// `hkdf_label` has an argument named `length`, so its clauses call the length of a list this.
+ghost { from native.List use length as length_of };
+
+use hmac::{HmacSha256, TAG_LEN};
+
+/// The length of the hash, and so of `extract`'s output and of a block of `expand`.
+pub const HASH_LEN: usize = TAG_LEN;
+
+/// The most bytes `expand` can make: 255 blocks (RFC 5869, section 2.3).
+pub const MAX_OUTPUT: usize = 255 * HASH_LEN;
+
+/// The longest label of `expand_label`, without the six bytes `tls13 `.
+pub const MAX_LABEL: usize = 255 - LABEL_PREFIX.len();
+
+/// The longest context of `expand_label`.
+pub const MAX_CONTEXT: usize = 255;
+
+const LABEL_PREFIX: &[u8] = b"tls13 ";
+
+/// Why HKDF refused to make anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// More than `MAX_OUTPUT` bytes were asked for.
+    OutputTooLong,
+    /// The key is shorter than `HASH_LEN` bytes.
+    KeyTooShort,
+    /// The label is empty or longer than `MAX_LABEL`.
+    LabelLength,
+    /// The context is longer than `MAX_CONTEXT`.
+    ContextTooLong,
+}
+
+/// HKDF-Extract (RFC 5869, section 2.2): `HMAC(salt, ikm)`.
+///
+/// An empty `salt` is the same as 32 zero bytes, because HMAC pads a short key
+/// with zeros.
+pub fn extract(salt: &[u8], ikm: &[u8]) -> [u8; HASH_LEN]
+    ensures { result ≡ specs.extract salt.now ikm.now }
+{
+    let mut mac = HmacSha256::new(salt);
+    mac.update(ikm);
+    mac.finish()
+}
+
+/// HKDF-Expand (RFC 5869, section 2.3): fills `out` from `prk` and `info`.
+///
+/// `out` may be empty. `Err` leaves `out` as it was.
+pub fn expand(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), Error>
+    ensures short_key { length prk.now < 32 → (result ≡ Err types.KeyTooShort) × (out.new ≡ out.old) }
+    ensures too_long {
+        32 ≤ length prk.now → 8160 < length out.old → (result ≡ Err types.OutputTooLong) × (out.new ≡ out.old)
+    }
+    ensures okm {
+        32 ≤ length prk.now → length out.old ≤ 8160
+        → (result ≡ Ok tt) × (out.new ≡ specs.expand prk.now info.now (length out.old))
+    }
+{
+    if prk.len() < HASH_LEN {
+        return Err(Error::KeyTooShort);
+    }
+    if out.len() > MAX_OUTPUT {
+        return Err(Error::OutputTooLong);
+    }
+    // The key schedule of the HMAC is made once and copied for each block.
+    let base = HmacSha256::new(prk);
+    let mut previous = [0u8; HASH_LEN];
+    let mut previous_len = 0;
+    for (i, chunk) in out.chunks_mut(HASH_LEN).enumerate() {
+        let mut mac = base.clone();
+        mac.update(&previous[..previous_len]);
+        mac.update(info);
+        // At most 255 blocks (checked above), so the counter fits in a byte.
+        mac.update(&[(i + 1) as u8]);
+        previous = mac.finish();
+        previous_len = HASH_LEN;
+        chunk.copy_from_slice(&previous[..chunk.len()]);
+    }
+    Ok(())
+}
+
+/// The `HkdfLabel` structure of RFC 9846, section 7.1.
+fn hkdf_label(label: &[u8], context: &[u8], length: usize) -> Result<Vec<u8>, Error>
+    ensures label { (length_of label.now ≡ 0) ⊎ (249 < length_of label.now) → result ≡ Err types.LabelLength }
+    ensures context {
+        0 < length_of label.now → length_of label.now ≤ 249 → 255 < length_of context.now
+        → result ≡ Err types.ContextTooLong
+    }
+    ensures too_long {
+        0 < length_of label.now → length_of label.now ≤ 249 → length_of context.now ≤ 255 → 8160 < length
+        → result ≡ Err types.OutputTooLong
+    }
+    ensures info {
+        0 < length_of label.now → length_of label.now ≤ 249 → length_of context.now ≤ 255 → length ≤ 8160
+        → result ≡ Ok (specs.HkdfLabel label.now context.now length)
+    }
+{
+    if label.is_empty() || label.len() > MAX_LABEL {
+        return Err(Error::LabelLength);
+    }
+    if context.len() > MAX_CONTEXT {
+        return Err(Error::ContextTooLong);
+    }
+    if length > MAX_OUTPUT {
+        return Err(Error::OutputTooLong);
+    }
+    let mut info = Vec::with_capacity(2 + 1 + LABEL_PREFIX.len() + label.len() + 1 + context.len());
+    info.extend_from_slice(&(length as u16).to_be_bytes());
+    info.push((LABEL_PREFIX.len() + label.len()) as u8);
+    info.extend_from_slice(LABEL_PREFIX);
+    info.extend_from_slice(label);
+    info.push(context.len() as u8);
+    info.extend_from_slice(context);
+    Ok(info)
+}
+
+/// HKDF-Expand-Label of TLS 1.3 (RFC 9846, section 7.1): fills `out` from
+/// `secret`, `label` (without the `tls13 ` prefix, 1 to 249 bytes) and
+/// `context` (0 to 255 bytes, in TLS a transcript hash or empty).
+///
+/// The checks run in this order, and the first that fails gives the error:
+/// the label (`LabelLength`), the context (`ContextTooLong`), the length of
+/// `out` (`OutputTooLong`), and last the key (`KeyTooShort`).
+///
+/// `Derive-Secret(Secret, Label, Messages)` of the RFC is this function with
+/// the transcript hash of `Messages` as `context` and a 32-byte `out`.
+pub fn expand_label(secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error>
+    ensures label {
+        (length label.now ≡ 0) ⊎ (249 < length label.now) → (result ≡ Err types.LabelLength) × (out.new ≡ out.old)
+    }
+    ensures context {
+        0 < length label.now → length label.now ≤ 249 → 255 < length context.now
+        → (result ≡ Err types.ContextTooLong) × (out.new ≡ out.old)
+    }
+    ensures too_long {
+        0 < length label.now → length label.now ≤ 249 → length context.now ≤ 255 → 8160 < length out.old
+        → (result ≡ Err types.OutputTooLong) × (out.new ≡ out.old)
+    }
+    ensures short_key {
+        0 < length label.now → length label.now ≤ 249 → length context.now ≤ 255 → length out.old ≤ 8160
+        → length secret.now < 32 → (result ≡ Err types.KeyTooShort) × (out.new ≡ out.old)
+    }
+    ensures okm {
+        0 < length label.now → length label.now ≤ 249 → length context.now ≤ 255 → length out.old ≤ 8160
+        → 32 ≤ length secret.now
+        → (result ≡ Ok tt) × (out.new ≡ specs.expand_label secret.now label.now context.now (length out.old))
+    }
+{
+    let info = hkdf_label(label, context, out.len())?;
+    expand(secret, &info, out)
+}

@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+
+//! Frames of the kind `CONTACT`: one change of one finger.
+//!
+//! Owns: reading them into `ui_state::gestures::Contact`. Never absorbs:
+//! telling the gestures, which is `ui_state::gestures`, or following the
+//! fingers and the time, which is `ui.js`.
+
+use ui_state::gestures::{Contact, Phase};
+
+/// The path of the element touched and the contact, or `None` for a frame
+/// of another kind or a malformed one.
+pub(crate) fn read(mut input: &[u8]) -> Option<(Vec<usize>, Contact)> {
+    if crate::word(&mut input)? != crate::CONTACT {
+        return None;
+    }
+    let path = crate::steps(&mut input)?;
+    // Six numbers and no texts.
+    if (crate::word(&mut input)?, crate::word(&mut input)?) != (6, 0) || input.len() != 48 {
+        return None;
+    }
+    let mut numbers = input.as_chunks::<8>().0.iter().map(|bytes| f64::from_le_bytes(*bytes));
+    let mut next = || numbers.next();
+    let phase = match next()? as u8 {
+        0 => Phase::Down,
+        1 => Phase::Move,
+        2 => Phase::Up,
+        3 => Phase::Cancel,
+        _ => Phase::Wake,
+    };
+    let (id, target) = (next()? as i32, next()? as u32);
+    Some((path, Contact { phase, id, target, x: next()?, y: next()?, at: next()? }))
+}

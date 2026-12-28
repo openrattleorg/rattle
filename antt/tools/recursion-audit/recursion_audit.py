@@ -119,7 +119,8 @@ def plain_args(n, level):
 
 def demangled(symbols):
     # ('-i': without it binutils prints each crate's disambiguator, as in 'antt_elab[846817f741e279d3]::')
-    for tool in (["rustfilt"], ["llvm-cxxfilt"], ["c++filt", "-i"]):
+    # (macOS's c++filt, which is LLVM's, doesn't print it and refuses '-i')
+    for tool in (["rustfilt"], ["llvm-cxxfilt"], ["c++filt", "-i"], ["c++filt"]):
         try:
             out = subprocess.run(
                 tool,

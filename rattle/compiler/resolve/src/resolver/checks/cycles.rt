@@ -6,10 +6,25 @@
 use crate::{BodyScope, Definitions, Value};
 use base::{ItemId, SmallVec};
 use std::collections::HashMap;
-use syntax::{Block, Expr, ExprKind, List, Path, StatementKind};
+use syntax::{
+    Block, Bound, Expr, ExprKind, GenericArgument, List, Path, SegmentArguments, StatementKind,
+    Type, TypeKind,
+};
 use types::Owner;
 use types::proved::Inference;
 use walk::Preorder;
+
+/// A part of a constant's value that may name a constant.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Expr(Expr<'a>),
+    /// A path that is a value, or a generic argument that may be a constant, as in `S::<N>`.
+    Path(Path<'a>),
+    /// A type, which names no constant itself, though its arguments and array lengths may.
+    Type(Type<'a>),
+    /// A trait's path, which likewise names no constant, though its arguments may.
+    Trait(Path<'a>),
+}
 
 /// The constants that a constant's value names, outside its closures.
 pub(crate) fn named_constants<'a>(
@@ -17,11 +32,29 @@ pub(crate) fn named_constants<'a>(
     id: ItemId,
     value: Expr<'a>,
 ) -> Vec<ItemId> {
-    let (mut walk, mut found) = (Preorder::new(value), Vec::new());
-    while let Some(expr) = walk.next() {
-        match expr.kind() {
-            ExprKind::Path(path) => found.extend(constant_at(definitions, id, path)),
-            _ => walk.enter(inside(expr).as_slice()),
+    let (mut walk, mut found) = (Preorder::new(Part::Expr(value)), Vec::new());
+    while let Some(part) = walk.next() {
+        match part {
+            Part::Expr(expr) => match expr.kind() {
+                ExprKind::Path(path) => walk.push(Part::Path(path)),
+                _ => walk.enter(inside(expr).as_slice()),
+            },
+            Part::Path(path) => {
+                found.extend(constant_at(definitions, id, path));
+                let mut children = SmallVec::new();
+                push_path(path, &mut children);
+                walk.enter(children.as_slice());
+            }
+            Part::Type(ty) => {
+                let mut children = SmallVec::new();
+                push_type(ty, &mut children);
+                walk.enter(children.as_slice());
+            }
+            Part::Trait(path) => {
+                let mut children = SmallVec::new();
+                push_path(path, &mut children);
+                walk.enter(children.as_slice());
+            }
         }
     }
     found
@@ -83,40 +116,67 @@ fn constant_at<'a>(definitions: &'a Definitions, id: ItemId, path: Path<'a>) -> 
     }
 }
 
-/// The expressions directly inside one, in order, less those of closures and items.
-type Inner<'a> = SmallVec<Expr<'a>>;
+/// The parts directly inside an expression, in order, less those of closures and items.
+type Inner<'a> = SmallVec<Part<'a>>;
 
 fn inside<'a>(expr: Expr<'a>) -> Inner<'a> {
     let mut inner = SmallVec::new();
     match expr.kind() {
-        ExprKind::Deref(operand) => inner.push(operand),
-        ExprKind::Unary { operand, .. } => inner.push(operand),
-        ExprKind::Cast { operand, .. } => inner.push(operand),
-        ExprKind::Field { operand, .. } => inner.push(operand),
-        ExprKind::Borrow { place, .. } => inner.push(place),
-        ExprKind::Repeat { value, .. } => inner.push(value),
-        ExprKind::Let { value, .. } => inner.push(value),
-        ExprKind::Assign { value, .. } => inner.push(value),
-        ExprKind::Break { value, .. } => push_optional(value, &mut inner),
+        ExprKind::Deref(operand) | ExprKind::Try(operand) | ExprKind::Await(operand) => {
+            inner.push(Part::Expr(operand));
+        }
+        ExprKind::Unary { operand, .. } => inner.push(Part::Expr(operand)),
+        ExprKind::Cast { operand, ty } => {
+            inner.push(Part::Expr(operand));
+            inner.push(Part::Type(ty));
+        }
+        ExprKind::Field { operand, .. } => inner.push(Part::Expr(operand)),
+        ExprKind::Borrow { place, .. } | ExprKind::RawBorrow { place, .. } => {
+            inner.push(Part::Expr(place));
+        }
+        ExprKind::Repeat { value, count } => {
+            inner.extend_from_slice(&[Part::Expr(value), Part::Expr(count)]);
+        }
+        ExprKind::Let { value, .. } => inner.push(Part::Expr(value)),
+        ExprKind::Assign { place, value, .. } => {
+            inner.extend_from_slice(&[Part::Expr(place), Part::Expr(value)]);
+        }
+        ExprKind::Break { value, .. } | ExprKind::Return(value) => {
+            push_optional(value, &mut inner);
+        }
 
-        ExprKind::Binary { left, right, .. } => inner.extend_from_slice(&[left, right]),
-        ExprKind::Index { operand, index } => inner.extend_from_slice(&[operand, index]),
+        ExprKind::Binary { left, right, .. } => {
+            inner.extend_from_slice(&[Part::Expr(left), Part::Expr(right)]);
+        }
+        ExprKind::Index { operand, index } => {
+            inner.extend_from_slice(&[Part::Expr(operand), Part::Expr(index)]);
+        }
+        ExprKind::Range { start, end, .. } => {
+            push_optional(start, &mut inner);
+            push_optional(end, &mut inner);
+        }
 
         ExprKind::Tuple(fields) => push_all(fields, &mut inner),
         ExprKind::Array(elements) => push_all(elements, &mut inner),
-        ExprKind::Call { arguments, .. } => push_all(arguments, &mut inner),
-        ExprKind::MethodCall {
-            receiver,
-            arguments,
-            ..
-        } => {
-            inner.push(receiver);
+        ExprKind::Call { callee, arguments } => {
+            inner.push(Part::Expr(callee));
             push_all(arguments, &mut inner);
         }
-        ExprKind::Struct { fields, .. } => {
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            arguments,
+        } => {
+            inner.push(Part::Expr(receiver));
+            push_all(arguments, &mut inner);
+            push_segment_arguments(method.arguments(), &mut inner);
+        }
+        ExprKind::Struct { path, fields, base } => {
+            push_path(path, &mut inner);
             for index in 0..fields.len() {
-                inner.push(fields.element(index).value());
+                inner.push(Part::Expr(fields.element(index).value()));
             }
+            push_optional(base, &mut inner);
         }
         _ => push_inside_control(expr, &mut inner),
     }
@@ -127,13 +187,23 @@ fn push_inside_control<'a>(expr: Expr<'a>, inner: &mut Inner<'a>) {
     match expr.kind() {
         ExprKind::Block { block, .. } => push_block(block, inner),
         ExprKind::Unsafe(block) | ExprKind::Const(block) => push_block(block, inner),
+        ExprKind::DoFinally { body, cleanup } => {
+            push_block(body, inner);
+            push_block(cleanup, inner);
+        }
         ExprKind::Loop { body, .. } => push_block(body, inner),
         ExprKind::While {
             condition,
             body,
             ..
         } => {
-            inner.push(condition);
+            inner.push(Part::Expr(condition));
+            push_block(body, inner);
+        }
+        ExprKind::For {
+            iterator, body, ..
+        } => {
+            inner.push(Part::Expr(iterator));
             push_block(body, inner);
         }
         ExprKind::If {
@@ -141,15 +211,15 @@ fn push_inside_control<'a>(expr: Expr<'a>, inner: &mut Inner<'a>) {
             body,
             otherwise,
         } => {
-            inner.push(condition);
+            inner.push(Part::Expr(condition));
             push_block(body, inner);
             push_optional(otherwise, inner);
         }
         ExprKind::Match { scrutinee, arms } => {
-            inner.push(scrutinee);
+            inner.push(Part::Expr(scrutinee));
             for index in 0..arms.len() {
                 push_optional(arms.element(index).guard(), inner);
-                inner.push(arms.element(index).body());
+                inner.push(Part::Expr(arms.element(index).body()));
             }
         }
         _ => {}
@@ -165,21 +235,142 @@ fn push_block<'a>(block: Block<'a>, inner: &mut Inner<'a>) {
     let statements = block.statements();
     for index in 0..statements.len() {
         match statements.element(index).kind() {
-            StatementKind::Let { value, .. } => push_optional(value, inner),
+            StatementKind::Let {
+                ty,
+                value,
+                otherwise,
+                ..
+            } => {
+                push_optional_type(ty, inner);
+                push_optional(value, inner);
+                if let Some(diverging) = otherwise {
+                    push_block(diverging, inner);
+                }
+            }
             StatementKind::Item(_) => {}
-            StatementKind::Expr { value, .. } => inner.push(value),
+            StatementKind::Expr { value, .. } => inner.push(Part::Expr(value)),
         }
     }
 }
 
 fn push_all<'a>(exprs: List<'a, Expr<'a>>, inner: &mut Inner<'a>) {
     for index in 0..exprs.len() {
-        inner.push(exprs.element(index));
+        inner.push(Part::Expr(exprs.element(index)));
     }
 }
 
 fn push_optional<'a>(expr: Option<Expr<'a>>, inner: &mut Inner<'a>) {
     if let Some(present) = expr {
-        inner.push(present);
+        inner.push(Part::Expr(present));
+    }
+}
+
+fn push_optional_type<'a>(ty: Option<Type<'a>>, inner: &mut Inner<'a>) {
+    if let Some(present) = ty {
+        inner.push(Part::Type(present));
+    }
+}
+
+/// What a path's own qualifier and generic arguments name. The path itself is the caller's to test.
+fn push_path<'a>(path: Path<'a>, inner: &mut Inner<'a>) {
+    if let Some(qualifier) = path.qualifier() {
+        inner.push(Part::Type(qualifier.ty()));
+        if let Some(as_trait) = qualifier.as_trait() {
+            inner.push(Part::Trait(as_trait));
+        }
+    }
+
+    let segments = path.segments();
+    for index in 0..segments.len() {
+        push_segment_arguments(segments.element(index).arguments(), inner);
+    }
+}
+
+fn push_segment_arguments<'a>(arguments: SegmentArguments<'a>, inner: &mut Inner<'a>) {
+    match arguments {
+        SegmentArguments::None => {}
+        SegmentArguments::Angle(written) => push_arguments(written, inner),
+        SegmentArguments::Fn { inputs, output } => {
+            push_types(inputs, inner);
+            push_optional_type(output, inner);
+        }
+        SegmentArguments::LevelFn {
+            levels,
+            inputs,
+            output,
+        } => {
+            push_arguments(levels, inner);
+            push_types(inputs, inner);
+            push_optional_type(output, inner);
+        }
+    }
+}
+
+fn push_arguments<'a>(arguments: List<'a, GenericArgument<'a>>, inner: &mut Inner<'a>) {
+    for index in 0..arguments.len() {
+        push_argument(arguments.element(index), inner);
+    }
+}
+
+/// A lone path may be a constant, as in `S::<N>`, so it is tested as one.
+fn push_argument<'a>(argument: GenericArgument<'a>, inner: &mut Inner<'a>) {
+    match argument {
+        GenericArgument::Type(ty) => match ty.kind() {
+            TypeKind::Path(path) => inner.push(Part::Path(path)),
+            _ => inner.push(Part::Type(ty)),
+        },
+        GenericArgument::Literal(expr) | GenericArgument::Const(expr) => {
+            inner.push(Part::Expr(expr));
+        }
+        GenericArgument::AssociatedType { ty, .. } => inner.push(Part::Type(ty)),
+        GenericArgument::GenericAssociatedType { left, ty } => {
+            inner.push(Part::Type(left));
+            inner.push(Part::Type(ty));
+        }
+        GenericArgument::AssociatedBound { left, bounds } => {
+            inner.push(Part::Type(left));
+            push_bounds(bounds, inner);
+        }
+        GenericArgument::Lifetime(_) => {}
+    }
+}
+
+fn push_type<'a>(ty: Type<'a>, inner: &mut Inner<'a>) {
+    match ty.kind() {
+        TypeKind::Path(path) => push_path(path, inner),
+        TypeKind::Reference { target, .. }
+        | TypeKind::Pointer { target, .. }
+        | TypeKind::Slice(target) => inner.push(Part::Type(target)),
+        TypeKind::Array { element, length } => {
+            inner.push(Part::Type(element));
+            push_argument(length, inner);
+        }
+        TypeKind::Tuple(parts) => push_types(parts, inner),
+        TypeKind::Fn {
+            levels,
+            inputs,
+            output,
+            ..
+        } => {
+            push_arguments(levels, inner);
+            push_types(inputs, inner);
+            push_optional_type(output, inner);
+        }
+        TypeKind::Dyn(bounds) | TypeKind::Impl(bounds) => push_bounds(bounds, inner),
+        TypeKind::Macro { .. } | TypeKind::Never | TypeKind::Inferred => {}
+    }
+}
+
+fn push_types<'a>(types: List<'a, Type<'a>>, inner: &mut Inner<'a>) {
+    for index in 0..types.len() {
+        inner.push(Part::Type(types.element(index)));
+    }
+}
+
+fn push_bounds<'a>(bounds: List<'a, Bound<'a>>, inner: &mut Inner<'a>) {
+    for index in 0..bounds.len() {
+        if let Bound::Trait { path, .. } = bounds.element(index) {
+            inner.push(Part::Trait(path));
+        }
     }
 }

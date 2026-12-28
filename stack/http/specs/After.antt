@@ -1,0 +1,96 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `after` does at a position: the bytes that the code of `src/` tests one at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next
+from Rattle.head.specs.Grammar use crlf, is_digit
+from Rattle.head.specs.Reading use after, and_then, digit, version
+from Rattle.head.specs.Runs use after_complete, after_sound
+from native.Bool use eqb
+from native.List use drop, drop_of_length-le, get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The byte there is the one: it is read, and the rest is what follows it.
+pub after_here : (text : List ℕ) (i x : ℕ) → get_elem? text i ≡ some x → after [ x ] (drop i text) ≡ some (drop (i + 1) text)
+unfolding after
+after_here text i x found = rw (drop_next text i found) (after_complete [ x ] (drop (i + 1) text))
+
+-- There is no byte there.
+pub after_past : (text : List ℕ) (i w : ℕ) → length text ≤ i → after [ w ] (drop i text) ≡ none
+unfolding after
+after_past text i w past = rw (drop_of_length-le text past) refl
+
+-- The byte there is another.
+pub after_other : (text : List ℕ) (i x w : ℕ) → get_elem? text i ≡ some x → x ≢ w → after [ w ] (drop i text) ≡ none
+unfolding after
+after_other text i x w found other = rw (drop_next text i found) grind
+
+-- One after the other.
+pub after_then : (first second text middle rest : List ℕ)
+    → after first text ≡ some middle → after second middle ≡ some rest → after (first ++ second) text ≡ some rest
+after_then first second text middle rest one two =
+    let a = after_sound first text middle one in
+    let b = after_sound second middle rest two in
+    let c : text ≡ (first ++ second) ++ rest = a ∙ ap (λ m. first ++ m) b ∙ sym (append_assoc first second rest) in
+    rw c (after_complete (first ++ second) rest)
+
+-- The same start of both: it is read, and what is left is read as before.
+pub after_shift : (start rest text : List ℕ) → after (start ++ rest) (start ++ text) ≡ after rest text
+unfolding after
+after_shift [] rest text = refl
+after_shift (x ∷ start) rest text = grind (after_shift start rest text)
+
+-- The first part is not there.
+pub after_first_none : (first second text : List ℕ) → after first text ≡ none → after (first ++ second) text ≡ none
+unfolding after
+after_first_none [] second text is = absurd (cc only is)
+after_first_none (x ∷ first) second [] is = refl
+after_first_none (x ∷ first) second (y ∷ text) is = go (eqb x y) refl is (after_first_none first second text)
+  where
+    go : (b : Bool) → eqb x y ≡ b → cond b (after first text) none ≡ none
+        → (after first text ≡ none → after (first ++ second) text ≡ none)
+        → cond b (after (first ++ second) text) none ≡ none
+    go true e is later = later is
+    go false e is later = refl
+
+-- The first part is there, and the second is not.
+pub after_second_none : (first second text middle : List ℕ)
+    → after first text ≡ some middle → after second middle ≡ none → after (first ++ second) text ≡ none
+after_second_none first second text middle one two =
+    let a = after_sound first text middle one in
+    rw a (after_shift first second middle ∙ two)
+
+-- One after the other, with the second read where the first left off.
+pub after_chain : (first second text : List ℕ) (i j k m : ℕ)
+    → after first (drop i text) ≡ some (drop j text)
+    → after second (drop k text) ≡ some (drop m text)
+    → j ≡ k
+    → after (first ++ second) (drop i text) ≡ some (drop m text)
+after_chain first second text i j k m one two same =
+    after_then first second (drop i text) (drop j text) (drop m text) one (rw same two)
+
+-- What `version` reads, one part at a time.
+pub version_reads : (text : List ℕ) (i p q r s t u m major minor : ℕ)
+    → after [ 72, 84, 84, 80, 47 ] (drop i text) ≡ some (drop p text)
+    → digit (drop q text) ≡ some (major, drop r text)
+    → after [ 46 ] (drop s text) ≡ some (drop t text)
+    → digit (drop u text) ≡ some (minor, drop m text)
+    → p ≡ q → r ≡ s → t ≡ u
+    → version (drop i text) ≡ some ((major, minor), drop m text)
+unfolding version and_then
+version_reads text i p q r s t u m major minor e1 e2 e3 e4 pq rs tu =
+    let e2' = rw (sym pq) at e2 in
+    let e3' = rw (sym rs) at e3 in
+    let e4' = rw (sym tu) at e4 in
+    rw (e1, e2', e3', e4') refl
+
+-- A digit there.
+pub digit_here : (text : List ℕ) (i x : ℕ) → get_elem? text i ≡ some x → is_digit x ≡ true
+    → digit (drop i text) ≡ some (x - 48, drop (i + 1) text)
+unfolding digit
+digit_here text i x found is = rw (drop_next text i found) (rw is refl)

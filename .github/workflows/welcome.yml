@@ -5,6 +5,8 @@
 # be greeted on an event: `pull_request` gets a read-only token there, and
 # GitHub blocks `pull_request_target` on public repositories by default.
 # So a scheduled job looks at open PRs instead, reading only their metadata.
+# The same scheduled job is the alarm for the page's live numbers: it opens
+# an issue when stats.json has stopped being written (see its last step).
 name: welcome
 
 on:
@@ -18,8 +20,10 @@ permissions:
   issues: write
   pull-requests: write
 
+# One line per issue: with one line for all issues, a second new issue
+# cancelled the greeting that was still waiting for the first.
 concurrency:
-  group: welcome-${{ github.event_name }}
+  group: welcome-${{ github.event_name }}-${{ github.event.issue.number }}
 
 jobs:
   issue:
@@ -27,12 +31,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/first-interaction@1c4688942c71f71d4f5502a26ea67c331730fa4d # v3.1.0
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          issue_message: |
-            Thanks for opening your first issue in Open Rattle, and welcome! A maintainer will reply soon.
-            If you'd like to fix it yourself, [CONTRIBUTING.yaml](https://github.com/openrattleorg/rattle/blob/main/CONTRIBUTING.yaml) explains how, and [good first issues](https://github.com/openrattleorg/rattle/labels/good%20first%20issue) are a fine place to start.
+      # A first issue is one whose author has opened no other issue here.
+      # The search can lag behind a new issue, so none found is a first too.
+      - name: Greet a first issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+          KIND: ${{ github.event.issue.user.type }}
+        run: |
+          set -euo pipefail
+          if [ "$KIND" != "User" ]; then exit 0; fi
+          count=$(gh api -X GET search/issues -f q="repo:$GH_REPO is:issue author:$AUTHOR" --jq .total_count)
+          if [ "$count" -gt 1 ]; then exit 0; fi
+          gh issue comment "$ISSUE" --body "Thanks for opening your first issue in Open Rattle, and welcome! A maintainer will reply soon.
+          If you'd like to fix it yourself, [CONTRIBUTING.yaml](https://github.com/openrattleorg/rattle/blob/main/CONTRIBUTING.yaml) explains how, and [good first issues](https://github.com/openrattleorg/rattle/labels/good%20first%20issue) are a fine place to start."
 
   pull-request:
     if: github.event_name != 'issues'
@@ -49,10 +63,45 @@ jobs:
           body="$mark
           Thanks for your first pull request to Open Rattle, and welcome! Our merge bot approves your first CI run within about ten minutes.
           If your change touches only open paths (docs, crates, tests, examples, stack/) and CI passes, the bot merges it on its own; otherwise a maintainer lands it, with you credited as the author.
-          Please check that the PR template is filled in, including the note on whether an AI agent helped. That's welcome here; we just ask you to say so. See [CONTRIBUTING.yaml](https://github.com/openrattleorg/rattle/blob/main/CONTRIBUTING.yaml)."
+          CI starts only when the description has the line that \`python3 tools/check.py\` prints, so run that first if you have not. Please check that the rest of the PR template is filled in too, including the note on whether an AI agent helped. That's welcome here; we just ask you to say so. See [CONTRIBUTING.yaml](https://github.com/openrattleorg/rattle/blob/main/CONTRIBUTING.yaml)."
           gh api "repos/$GH_REPO/pulls?state=open&per_page=100" \
             --jq '.[] | select(.author_association == "FIRST_TIME_CONTRIBUTOR" or .author_association == "FIRST_TIMER") | .number' |
           while read -r pr; do
-            if gh pr view "$pr" --json comments --jq '.comments[].body' | grep -qF "$mark"; then continue; fi
+            if gh pr view "$pr" --json comments --jq '.comments[].body' | grep -F "$mark" > /dev/null; then continue; fi
             gh pr comment "$pr" --body "$body"
           done
+      # The alarm for the page's live numbers. tools/site-stats writes
+      # stats.json in openrattleorg/stats about every six minutes.
+      # When the file has not been written for 12 hours the job has stopped,
+      # and an issue says so here; it is closed again when the file is new.
+      # A file that cannot be fetched right now proves nothing: no issue.
+      - name: Say so when the page's live numbers have stopped updating
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STALE_HOURS: "12"
+        run: |
+          set -euo pipefail
+          title='The live numbers on openrattle.org have stopped updating'
+          url=https://raw.githubusercontent.com/openrattleorg/stats/main/stats.json
+          code=$(curl -sS -o stats.json -w '%{http_code}' --max-time 30 "$url") || exit 0
+          case "$code" in
+            200) written=$(jq -r 'if (.updated | type) == "string" then .updated else "" end' stats.json 2>/dev/null || true)
+                 then=$(date -u -d "$written" +%s 2>/dev/null || echo 0)
+                 hours=$(( ($(date -u +%s) - then) / 3600 )) ;;
+            404) written="never (the file is missing)"; hours=$STALE_HOURS ;;
+            *) exit 0 ;;
+          esac
+          open=$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" \
+            --jq ".[] | select(.pull_request | not) | select(.user.login == \"github-actions[bot]\" and .title == \"$title\") | .number" | head -n 1)
+          if [ "$hours" -ge "$STALE_HOURS" ]; then
+            if [ -z "$open" ]; then
+              gh issue create --title "$title" --body "\`stats.json\` in [openrattleorg/stats](https://github.com/openrattleorg/stats/commits/main) was last written: ${written:-at no readable date}. It should be written about every six minutes.
+          Until it is, the page keeps its stars, commits ahead and merged pull requests current by reading them itself, but the contributor count and the fork table stay as they were.
+          What to check: the [stats workflow's runs](https://github.com/openrattleorg/stats/actions), and start one by hand (Run workflow) if none is waiting: each run starts the next. [tools/site-stats/README.md](https://github.com/openrattleorg/rattle/blob/main/tools/site-stats/README.md) explains it.
+          This issue closes itself when the file is written again."
+            fi
+          elif [ -n "$open" ]; then
+            gh issue close "$open" --comment "\`stats.json\` is being written again (last: $written)."
+          fi

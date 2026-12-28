@@ -1,0 +1,244 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Dense host shapes for a single-group convolution and a matrix product.
+
+use std::marker::PhantomData;
+use std::mem::size_of;
+
+#[cfg(test)]
+mod tests;
+
+const DESCRIPTOR_MAX: usize = i32::MAX as usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeError {
+    Zero { field: &'static str },
+    OutOfRange { field: &'static str, value: usize },
+    Overflow { field: &'static str, left: usize, right: usize },
+    FilterTooLarge { axis: &'static str, effective: usize, padded: usize },
+    WrongLength { field: &'static str, value: usize, expected: usize },
+}
+
+impl std::fmt::Display for ShapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Zero { field } => write!(f, "{field} is 0"),
+            Self::OutOfRange { field, value } => write!(f, "{field} = {value} does not fit a signed 32-bit descriptor"),
+            Self::Overflow { field, left, right } => write!(f, "{field} overflows with operands {left} and {right}"),
+            Self::FilterTooLarge { axis, effective, padded } => {
+                write!(f, "{axis} effective filter {effective} exceeds padded input {padded}")
+            }
+            Self::WrongLength { field, value, expected } => write!(f, "{field} length {value}, expected {expected}"),
+        }
+    }
+}
+
+impl std::error::Error for ShapeError {}
+
+fn descriptor(field: &'static str, value: usize) -> Result<(), ShapeError> {
+    if value > DESCRIPTOR_MAX {
+        return Err(ShapeError::OutOfRange { field, value });
+    }
+    Ok(())
+}
+
+fn dimensions(fields: &[(&'static str, usize)]) -> Result<(), ShapeError> {
+    for &(field, value) in fields {
+        if value == 0 {
+            return Err(ShapeError::Zero { field });
+        }
+        descriptor(field, value)?;
+    }
+    Ok(())
+}
+
+fn product(field: &'static str, left: usize, right: usize) -> Result<usize, ShapeError> {
+    left.checked_mul(right).ok_or(ShapeError::Overflow { field, left, right })
+}
+
+fn add(field: &'static str, left: usize, right: usize) -> Result<usize, ShapeError> {
+    left.checked_add(right).ok_or(ShapeError::Overflow { field, left, right })
+}
+
+fn exact_length(field: &'static str, value: usize, expected: usize) -> Result<(), ShapeError> {
+    if value != expected {
+        return Err(ShapeError::WrongLength { field, value, expected });
+    }
+    Ok(())
+}
+
+fn bytes<T>(field: &'static str, elements: usize) -> Result<usize, ShapeError> {
+    let width = size_of::<T>();
+    if width == 0 {
+        return Err(ShapeError::Zero { field: "element size" });
+    }
+    product(field, elements, width)
+}
+
+/// An exact-length host view with the element type and checked layout.
+#[derive(Debug)]
+pub struct View<'a, T, L> {
+    data: &'a [T],
+    layout: L,
+    bytes: usize,
+}
+
+impl<'a, T, L> View<'a, T, L> {
+    fn new(data: &'a [T], layout: L, field: &'static str, elements: usize) -> Result<Self, ShapeError> {
+        exact_length(field, data.len(), elements)?;
+        Ok(Self { data, layout, bytes: bytes::<T>(field, elements)? })
+    }
+
+    pub fn data(&self) -> &'a [T] { self.data }
+    pub fn layout(&self) -> &L { &self.layout }
+    pub fn bytes(&self) -> usize { self.bytes }
+}
+
+/// Tensor axes, from slowest to fastest, are batch, channel, height, width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nchw;
+
+/// Filter axes are output channel, input channel, height, width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kcrs;
+
+/// The four dimensions and element strides of a contiguous tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tensor4<L> {
+    field: &'static str,
+    dims: [usize; 4],
+    strides: [usize; 4],
+    elements: usize,
+    layout: PhantomData<L>,
+}
+
+impl<L: Copy> Tensor4<L> {
+    fn new(field: &'static str, dims: [usize; 4]) -> Result<Self, ShapeError> {
+        let [outer, channels, height, width] = dims;
+        let plane = product(field, height, width)?;
+        let volume = product(field, channels, plane)?;
+        let elements = product(field, outer, volume)?;
+        bytes::<f32>(field, elements)?;
+        descriptor(field, volume)?;
+        // Every inner stride is at most volume because the dimensions are positive.
+        Ok(Self { field, dims, strides: [volume, plane, width, 1], elements, layout: PhantomData })
+    }
+
+    pub fn dimensions(&self) -> [usize; 4] { self.dims }
+    pub fn strides(&self) -> [usize; 4] { self.strides }
+    pub fn elements(&self) -> usize { self.elements }
+    pub fn byte_len<T>(&self) -> Result<usize, ShapeError> { bytes::<T>(self.field, self.elements) }
+
+    pub fn view<'a, T>(&self, data: &'a [T]) -> Result<View<'a, T, Self>, ShapeError> {
+        View::new(data, *self, self.field, self.elements)
+    }
+}
+
+/// One convolution with symmetric padding on each axis, and one group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv2dShape {
+    input: Tensor4<Nchw>,
+    filter: Tensor4<Kcrs>,
+    output: Tensor4<Nchw>,
+    padding: [usize; 2],
+    stride: [usize; 2],
+    dilation: [usize; 2],
+}
+
+fn output_length(axis: &'static str, input: usize, filter: usize, pad: usize, stride: usize, dilation: usize)
+    -> Result<usize, ShapeError>
+{
+    let padded = add(axis, input, product(axis, pad, 2)?)?;
+    let effective = add(axis, 1, product(axis, dilation, filter - 1)?)?;
+    let span = padded.checked_sub(effective).ok_or(ShapeError::FilterTooLarge { axis, effective, padded })?;
+    let output = add(axis, 1, span / stride)?;
+    descriptor(axis, output)?;
+    Ok(output)
+}
+
+impl Conv2dShape {
+    /// Dimensions are NCHW and KCRS. Padding, stride and dilation are height then width.
+    pub fn new(input: [usize; 4], filter: [usize; 4], padding: [usize; 2], stride: [usize; 2], dilation: [usize; 2])
+        -> Result<Self, ShapeError>
+    {
+        let [n, c, h, w] = input;
+        let [k, filter_c, r, s] = filter;
+        let [pad_h, pad_w] = padding;
+        let [stride_h, stride_w] = stride;
+        let [dilation_h, dilation_w] = dilation;
+        dimensions(&[
+            ("n", n), ("c", c), ("h", h), ("w", w), ("k", k), ("filter_c", filter_c), ("r", r), ("s", s),
+            ("stride_h", stride_h), ("stride_w", stride_w), ("dilation_h", dilation_h), ("dilation_w", dilation_w),
+        ])?;
+        exact_length("filter channels", filter_c, c)?;
+        descriptor("pad_h", pad_h)?;
+        descriptor("pad_w", pad_w)?;
+        let height = output_length("output height", h, r, pad_h, stride_h, dilation_h)?;
+        let width = output_length("output width", w, s, pad_w, stride_w, dilation_w)?;
+        Ok(Self {
+            input: Tensor4::new("input", input)?,
+            filter: Tensor4::new("filter", filter)?,
+            output: Tensor4::new("output", [n, k, height, width])?,
+            padding, stride, dilation,
+        })
+    }
+
+    pub fn input(&self) -> &Tensor4<Nchw> { &self.input }
+    pub fn filter(&self) -> &Tensor4<Kcrs> { &self.filter }
+    pub fn output(&self) -> &Tensor4<Nchw> { &self.output }
+    pub fn padding(&self) -> [usize; 2] { self.padding }
+    pub fn stride(&self) -> [usize; 2] { self.stride }
+    pub fn dilation(&self) -> [usize; 2] { self.dilation }
+}
+
+/// A packed row-major matrix. Its leading dimension counts elements in a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowMajor {
+    field: &'static str,
+    dims: [usize; 2],
+    elements: usize,
+}
+
+impl RowMajor {
+    fn new<T>(field: &'static str, rows: usize, columns: usize) -> Result<Self, ShapeError> {
+        let elements = product(field, rows, columns)?;
+        bytes::<T>(field, elements)?;
+        Ok(Self { field, dims: [rows, columns], elements })
+    }
+
+    pub fn dimensions(&self) -> [usize; 2] { self.dims }
+    pub fn leading_dimension(&self) -> usize { self.dims[1] }
+    pub fn elements(&self) -> usize { self.elements }
+    pub fn byte_len<T>(&self) -> Result<usize, ShapeError> { bytes::<T>(self.field, self.elements) }
+
+    pub fn view<'a, T>(&self, data: &'a [T]) -> Result<View<'a, T, Self>, ShapeError> {
+        View::new(data, *self, self.field, self.elements)
+    }
+}
+
+/// A product of an m-by-k matrix and a k-by-n matrix, producing m-by-n.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemmShape {
+    a: RowMajor,
+    b: RowMajor,
+    c: RowMajor,
+}
+
+impl GemmShape {
+    /// Checks the FP16 input and FP32 output byte counts for the intended operation.
+    pub fn new(m: usize, n: usize, k: usize) -> Result<Self, ShapeError> {
+        dimensions(&[("m", m), ("n", n), ("k", k)])?;
+        Ok(Self {
+            a: RowMajor::new::<u16>("A", m, k)?,
+            b: RowMajor::new::<u16>("B", k, n)?,
+            c: RowMajor::new::<f32>("C", m, n)?,
+        })
+    }
+
+    pub fn a(&self) -> &RowMajor { &self.a }
+    pub fn b(&self) -> &RowMajor { &self.b }
+    pub fn c(&self) -> &RowMajor { &self.c }
+}

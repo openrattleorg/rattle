@@ -110,7 +110,7 @@ fn the_version_is_one_line_and_the_help_has_an_address() {
 #[test]
 fn a_command_has_a_help_of_its_own() {
     for cmd in [
-        "check", "print", "nf", "type", "fmt", "lsp", "info", "tokens", "report",
+        "check", "print", "nf", "type", "fmt", "lsp", "info", "tokens", "report", "init",
     ] {
         let asked: [&[&str]; 7] = [
             &[cmd, "--help"],
@@ -280,7 +280,7 @@ fn a_word_that_is_no_command_is_named() {
             err.lines().collect::<Vec<_>>(),
             [
                 &*format!("antt: `{}` is not a command", args[0]),
-                "usage: antt COMMAND …, with COMMAND one of check, print, nf, type, fmt, lsp, info, tokens, report, interface (`antt help` has every command and flag)"
+                "usage: antt COMMAND …, with COMMAND one of check, print, nf, type, fmt, lsp, info, tokens, report, interface, init (`antt help` has every command and flag)"
             ],
             "{args:?}"
         );

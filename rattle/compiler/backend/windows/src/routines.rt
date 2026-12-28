@@ -55,6 +55,12 @@
 //! The table space is in the image, as for the first thread. A spawned thread's thread locals are in a block that
 //! the parent maps with the thread's two arguments. The new thread frees the block when it ends. It never frees
 //! anything else of its own, since Windows owns its stack.
+//!
+//! A program that gives Windows a function of its own to call (an `extern "win64"` function whose pointer it makes) also has
+//! `_enter` (`enter.rt`), and then each thread that the runtime makes has a record of its thread locals in a slot of
+//! `TlsAlloc`, so that a call back on that thread, from inside a function of Windows, finds them. The first thread's record
+//! is a word on its stack, and a spawned thread's is the first word of its block, which held the entry until the thread
+//! has read it. A program with no such function has none of this: its runtime is as it was, and imports 13 functions.
 
 use runtime::{Calls, Fills, RuntimeConfig, at, breakpoint, inputs, routine, settings, table_bytes, ud2};
 use runtime::{fill_in_pointers, find_thread_pointer, load_locals_size, load_stack_size, record_settings};
@@ -65,6 +71,7 @@ use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
 use assembler::Source::{Imm, Mem, Reg};
 use assembler::{Assembler, Condition, Width};
 use base::ItemId;
+use crate::enter::{self, Callbacks};
 use object::{Code, Declaration, Marker, Object, Runtime, Symbol};
 
 /// The DLL of most imports, and the functions of it that the runtime calls, in the order of their slots.
@@ -113,8 +120,8 @@ const KERNEL_FIRST: usize = SYNCH_FUNCTIONS + 1;
 const TERMINATE_PROCESS: usize = KERNEL_FIRST;
 const GET_STD_HANDLE: usize = KERNEL_FIRST + 1;
 const WRITE_FILE: usize = KERNEL_FIRST + 2;
-const VIRTUAL_ALLOC: usize = KERNEL_FIRST + 3;
-const VIRTUAL_FREE: usize = KERNEL_FIRST + 4;
+pub(crate) const VIRTUAL_ALLOC: usize = KERNEL_FIRST + 3;
+pub(crate) const VIRTUAL_FREE: usize = KERNEL_FIRST + 4;
 const SET_ERROR_MODE: usize = KERNEL_FIRST + 5;
 const CREATE_THREAD: usize = KERNEL_FIRST + 6;
 const CLOSE_HANDLE: usize = KERNEL_FIRST + 7;
@@ -136,14 +143,14 @@ pub const MAX_RESERVE: u32 = 1 << 30;
 
 /// How much stack to leave below each stack's limit for Windows' own functions, besides what Rattle's runtime
 /// keeps. A call of `WriteFile` or `ExitProcess` runs on the same stack as the program.
-const HEADROOM_BYTES: i32 = 64 * 1024;
+pub(crate) const HEADROOM_BYTES: i32 = 64 * 1024;
 
 /// The stack's size, which the executable's header asks for (`pe::mapped::STACK_RESERVE_BYTES`).
 const STACK_BYTES: i32 = 8 * 1024 * 1024;
 
-const MEM_COMMIT_AND_RESERVE: i32 = 0x3000;
-const MEM_RELEASE: i32 = 0x8000;
-const PAGE_READ_WRITE: i32 = 4;
+pub(crate) const MEM_COMMIT_AND_RESERVE: i32 = 0x3000;
+pub(crate) const MEM_RELEASE: i32 = 0x8000;
+pub(crate) const PAGE_READ_WRITE: i32 = 4;
 const MIN_STACK_BYTES: i32 = 256 * 1024;
 const CURRENT_PROCESS: i32 = -1;
 const EINVAL: i32 = 22;
@@ -168,17 +175,18 @@ pub fn object(
     fills: &Fills,
     defaults: RuntimeConfig,
     reserve: u32,
+    callbacks: Option<&Callbacks>,
 ) -> Object {
     let tables = table_bytes(defaults.table_space());
     // `reserve` is at most `MAX_RESERVE` (`link_windows` refuses a larger one), so it fits an `i32`, and so does its
     // sum with `HEADROOM_BYTES`.
     let reserve_bytes = reserve.min(MAX_RESERVE) as i32;
     let mut definitions = vec![
-        routine(Runtime::Start, "_start", start(main.symbol(), tables, reserve_bytes, fills)),
+        routine(Runtime::Start, "_start", start(main.symbol(), tables, reserve_bytes, fills, callbacks)),
         routine(Runtime::Overflow, "_overflow", breakpoint()),
         routine(Runtime::MapPages, "_map_pages", map()),
         routine(Runtime::UnmapPages, "_unmap_pages", unmap()),
-        routine(Runtime::Spawn, "_spawn", spawn(reserve_bytes)),
+        routine(Runtime::Spawn, "_spawn", spawn(reserve_bytes, callbacks)),
         routine(Runtime::Wait, "_wait", wait()),
         routine(Runtime::Wake, "_wake", wake()),
         routine(Runtime::Panic, "_panic", ud2()),
@@ -199,6 +207,13 @@ pub fn object(
         definitions.push(routine(symbol, "_report", write(Some(STD_ERROR_HANDLE))));
     }
     let mut imports = vec![main];
+    if let Some(callbacks) = callbacks {
+        // `_enter`, which the adapters of the program's callbacks call, and the word that holds the thread-local slot.
+        definitions.extend(enter::definitions(callbacks, reserve_bytes));
+        if let Some(destroy) = &callbacks.destroy_locals {
+            imports.push(destroy.clone());
+        }
+    }
     imports.extend(fills.imports.clone());
     Object::new(definitions, imports)
 }
@@ -210,19 +225,20 @@ const FRAME_BYTES: i32 = 40;
 /// Where `thread_start` keeps `xmm6` to `xmm15`: above the 32 bytes of shadow space.
 const VECTORS: i32 = 32;
 
-fn call_import(asm: &mut Assembler, index: usize) {
+pub(crate) fn call_import(asm: &mut Assembler, index: usize) {
     asm.refer(LoadAddress(Rax), table_symbol());
-    // `index` is one of the 14 slots above (at most 13), so `8 * index` is at most 104 and fits an `i32`.
+    // `index` is one of the runtime's slots above (at most 13), or a slot that `imports::plan` gave to a function of the program
+    // (at most `imports::MAX_SLOT`, which `link_imports` checks), so `8 * index` is at most 32,768 and fits an `i32`.
     asm.emit(Mov(Rax, Mem(at(Rax, 8 * index as i32))));
     asm.emit(CallIndirect(Rax));
 }
 
 /// `mov rax, gs:[0x10]`: the lowest address of the committed stack, which is `NT_TIB.StackLimit`.
-fn load_stack_limit(asm: &mut Assembler) {
+pub(crate) fn load_stack_limit(asm: &mut Assembler) {
     asm.append(&Code::new(vec![0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00], Vec::new()));
 }
 
-fn start(main: Symbol, tables: u64, reserve: i32, fills: &Fills) -> Code {
+fn start(main: Symbol, tables: u64, reserve: i32, fills: &Fills, callbacks: Option<&Callbacks>) -> Code {
     let mut asm = Assembler::new();
     asm.emit(Alu(And, Rsp, Imm(-16)));
     asm.emit(Mov(R12, Imm(STACK_BYTES)));
@@ -235,6 +251,9 @@ fn start(main: Symbol, tables: u64, reserve: i32, fills: &Fills) -> Code {
     asm.emit(Mov(Rbp, Imm(0)));
     asm.emit(Mov(R14, Imm(0)));
     fills.make_tables(&mut asm);
+    if let Some(callbacks) = callbacks {
+        enter::start(&mut asm, callbacks);
+    }
 
     asm.emit(Alu(Sub, Rsp, Imm(32)));
     asm.emit(Mov(Rcx, Imm(ERROR_MODE)));
@@ -343,7 +362,7 @@ fn vector_registers(asm: &mut Assembler, save: bool) {
 ///
 /// win32/api/processthreadsapi/nf-processthreadsapi-createthread. It does not retry on `ERROR_ACCESS_DENIED`, as Go
 /// does (its `os_windows.go`): the answer is false.
-fn spawn(reserve: i32) -> Code {
+fn spawn(reserve: i32, callbacks: Option<&Callbacks>) -> Code {
     let mut asm = Assembler::new();
     let shim = asm.new_label();
     let to_shim = shim.label();
@@ -410,7 +429,7 @@ fn spawn(reserve: i32) -> Code {
     asm.emit(Ret);
 
     asm.bind(shim);
-    thread_start(&mut asm, reserve);
+    thread_start(&mut asm, reserve, callbacks);
     asm.finish_short()
 }
 
@@ -429,7 +448,7 @@ fn spawn(reserve: i32) -> Code {
 /// not above `r15`, the stack is too small for any work, and the program stops as for an overflow. The entry is
 /// called with the argument in `rdi` and the descriptor in `r10`, as on Linux, and when it returns the block is
 /// released (`r14` is not used after that) and the thread returns 0, which makes Windows end it.
-fn thread_start(asm: &mut Assembler, reserve: i32) {
+fn thread_start(asm: &mut Assembler, reserve: i32, callbacks: Option<&Callbacks>) {
     // 32 bytes of shadow space (and the arguments of calls), the ten vector registers at `VECTORS` (32), and the
     // eight others at 192. 264 is 8 more than a multiple of 16, so `rsp` is aligned at each call (the routine is
     // entered 8 off).
@@ -452,11 +471,19 @@ fn thread_start(asm: &mut Assembler, reserve: i32) {
     asm.emit(Lea(Rsi, at(Rbx, 16)));
     find_thread_pointer(asm);
 
-    asm.emit(Mov(Rdi, Mem(at(Rbx, 8))));
-    asm.emit(Mov(R10, Mem(at(Rbx, 0))));
+    if let Some(callbacks) = callbacks {
+        // The block's first word becomes the thread's record, for a callback that Windows makes on this thread.
+        enter::record_thread(asm, callbacks);
+    } else {
+        asm.emit(Mov(Rdi, Mem(at(Rbx, 8))));
+        asm.emit(Mov(R10, Mem(at(Rbx, 0))));
+    }
     asm.emit(Mov(Rax, Mem(at(R10, -8))));
     asm.emit(CallIndirect(Rax));
 
+    if let Some(callbacks) = callbacks {
+        enter::forget_thread(asm, callbacks);
+    }
     asm.emit(Mov(Rcx, Reg(Rbx)));
     asm.emit(Mov(Rdx, Imm(0)));
     asm.emit(Mov(R8, Imm(MEM_RELEASE)));

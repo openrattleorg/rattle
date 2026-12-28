@@ -1,0 +1,97 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of the loop over the iterations of one block: U_j and U_1 xor ... xor U_j.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Rounds {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.pbkdf2.crate.needs {𝓁} as needs
+from Rattle.core.specs.Traits.Clone use all_equal, same
+from Rattle.hmac.specs use Holds, hmac
+from Rattle.pbkdf2.specs use U, xor, xors
+from native.List use length, length-append, length-eq-zero_iff
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- U_{j+1} = PRF(P, U_j), for j ≥ 1.
+pub U-next : (P S : List ℕ) (i j : ℕ) → 1 ≤ j → U P S i (j + 1) ≡ hmac P (U P S i j)
+U-next P S i zero small = absurd (omega small)
+U-next P S i (suc j) _ = let e : suc j + 1 ≡ suc (suc j) = omega in ap (U P S i) e
+
+-- U_1 xor ... xor U_{j+1} = (U_1 xor ... xor U_j) xor U_{j+1}, for j ≥ 1.
+pub xors-next : (P S : List ℕ) (i j : ℕ) → 1 ≤ j → xors P S i (j + 1) ≡ xor (xors P S i j) (U P S i (j + 1))
+xors-next P S i zero small = absurd (omega small)
+xors-next P S i (suc j) _ =
+    let e : suc j + 1 ≡ suc (suc j) = omega in
+    ap (xors P S i) e ∙ ap (λ n. xor (xors P S i (suc j)) (U P S i n)) (sym e)
+
+-- One more iteration: U_{j+1} from U_j, and its bytes xored into T.
+pub pbkdf2_sha256-loop-keyed-preserved : needs.pbkdf2_sha256-loop-keyed-preserved-goal
+pbkdf2_sha256-loop-keyed-preserved known =
+    let P = known.args.password.now in
+    let S = known.args.salt.now in
+    let j = known.loop-keyed.for-counter in
+    let t = known.loop-keyed.t in
+    let u = known.finish-u-2.result in
+    let inv = known.loop-keyed.invariant in
+    let inner = known.loop-t.invariant in
+    let start = known.zip.result in
+    let it = known.loop-t.t-iterator in
+    let step = rw known.in-None.is at known.next-2.ensures.value in
+    let lends = known.iter_mut.ensures.value in
+    let left-is : start.left ≡ known.iter_mut.result = known.zip.ensures.left in
+    let start-old : start.left.rest.old ≡ t = ap (λ l. l.rest.old) left-is ∙ ap (λ r. r.old) lends.0 in
+    let start-new : start.left.rest.new ≡ known.borrow-iter_mut.new =
+      ap (λ l. l.rest.new) left-is ∙ ap (λ r. r.new) lends.0 in
+    let start-right : start.right ≡ u = known.zip.ensures.right ∙ known.iter.ensures.value in
+    let t-len : length t ≡ 32 = known.ranges-loop-keyed.t-length in
+    let u-len : length u ≡ 32 = known.finish-u-2.range-length in
+    let len-t : length t ≡ length inner.0 + length it.left.rest.old =
+      ap length (sym start-old ∙ inner.2) ∙ length-append inner.0 it.left.rest.old in
+    let len-u : length u ≡ length inner.1 + length it.right =
+      ap length (sym start-right ∙ inner.3) ∙ length-append inner.1 it.right in
+    -- The loop ended with all of t and all of u read: they have one length.
+    let ends : (it.left.rest.old ≡ []) × (it.left.rest.new ≡ []) × (it.right ≡ []) =
+      elim step [
+        | inl ended ↦
+            let read = ended.0.lower in
+            let no-old : it.left.rest.old ≡ [] = read.0.0 in
+            let short : length it.right ≡ 0 =
+              omega (len-t, len-u, inner.4, t-len, u-len, ap length no-old) in
+            (no-old, read.1.0, (length-eq-zero_iff it.right).0 short)
+        | inr ended ↦
+            let more = ended.1.lower in
+            let no-u : it.right ≡ [] = ended.2.lower.0 in
+            absurd (omega (len-t, len-u, inner.4, t-len, u-len, ap length no-u, ap length more.0))
+      ] in
+    let done_t : inner.0 ≡ t = sym (append-nil _) ∙ ap (λ l. inner.0 ++ l) (sym ends.0) ∙ sym inner.2 ∙ start-old in
+    let done_u : inner.1 ≡ u = sym (append-nil _) ∙ ap (λ l. inner.1 ++ l) (sym ends.2) ∙ sym inner.3 ∙ start-right in
+    let t-new : known.borrow-iter_mut.new ≡ xor t u =
+      sym start-new
+      ∙ inner.5
+      ∙ ap (λ l. xor inner.0 inner.1 ++ l) ends.1
+      ∙ append-nil _
+      ∙ ap (λ l. xor l inner.1) done_t
+      ∙ ap (λ l. xor t l) done_u in
+    -- The MAC that each iteration copies holds the key and the empty message.
+    let same-mac : known.clone-mac-2.result ≡ known.new-keyed.result =
+      known.clone-mac-2.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer_pad P []) (sym same-mac)
+      known.new-keyed.ensures.value in
+    let holds1 = known.update-3.ensures.value P [] holds0 in
+    let u-is : u ≡ hmac P known.loop-keyed.u = known.finish-u-2.ensures.value P _ holds1 in
+    let one : 1 ≤ j = inv.0 in
+    let wrap : (j + 1) % 4294967296 ≡ j + 1 = omega (known.loop-keyed-test.is, known.ranges.iterations) in
+    rw wrap
+      (omega one,
+        λ i first _.
+          let was = inv.1 i first refl in
+          let u-next : u ≡ U P S i (j + 1) = u-is ∙ ap (hmac P) was.0 ∙ sym (U-next P S i j one) in
+          (u-next,
+            t-new
+            ∙ ap (λ l. xor l u) was.1
+            ∙ ap (λ l. xor (xors P S i j) l) u-next
+            ∙ sym (xors-next P S i j one)))

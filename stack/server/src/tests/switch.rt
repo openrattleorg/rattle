@@ -1,0 +1,211 @@
+#![dialect(Rust)]
+
+//! A `101` with a takeover: the socket is handed over, with the bytes read
+//! past the request, and only when it can be.
+
+use super::{exchange, start, status, heavy};
+use crate::{Call, Handler, Server, MAX_UPGRADED};
+use http::response::Response;
+use http::router::Router;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::channel;
+use std::sync::Mutex;
+use std::time::Duration;
+
+const LONG: Duration = Duration::from_secs(30);
+
+/// A route at `GET /up` that switches to a protocol that echoes each byte
+/// it reads, upper-cased, until the peer closes; `GET /boom` switches and
+/// panics.
+fn router() -> Router<Handler> {
+    let up = |_: &Call| {
+        Response::new(101).header("Upgrade", "upper").unwrap().switching(|mut socket, early| {
+            let _ = socket.write_all(&early.to_ascii_uppercase());
+            let mut byte = [0u8; 1];
+            while let Ok(1) = socket.read(&mut byte) {
+                if socket.write_all(&byte.to_ascii_uppercase()).is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    let boom = |_: &Call| Response::new(101).switching(|_, _| panic!("takeover bug"));
+    Router::new()
+        .route("GET", "/up", Box::new(up) as Handler)
+        .route("GET", "/boom", Box::new(boom) as Handler)
+        .route("GET", "/hi", Box::new(|_: &Call| Response::text(200, "hi")) as Handler)
+}
+
+fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8];
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+fn connect(address: std::net::SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(LONG)).unwrap();
+    stream
+}
+
+#[test]
+fn a_101_hands_the_socket_over_with_the_bytes_read_past_the_request() {
+    let address = start(router());
+    let mut stream = connect(address);
+    // The request and the first bytes of the new protocol in one write.
+    stream.write_all(b"GET /up HTTP/1.1\r\nHost: h\r\n\r\nearly ").unwrap();
+    let head = read_head(&mut stream);
+    assert_eq!(head, "HTTP/1.1 101 \r\nUpgrade: upper\r\n\r\n");
+    let mut early = [0u8; 6];
+    stream.read_exact(&mut early).unwrap();
+    assert_eq!(&early, b"EARLY ");
+    stream.write_all(b"later").unwrap();
+    let mut later = [0u8; 5];
+    stream.read_exact(&mut later).unwrap();
+    assert_eq!(&later, b"LATER");
+    // A takeover that panics ends its own connection; the server serves on.
+    let mut boom = connect(address);
+    boom.write_all(b"GET /boom HTTP/1.1\r\nHost: h\r\n\r\n").unwrap();
+    assert!(read_head(&mut boom).starts_with("HTTP/1.1 101 "));
+    assert_eq!(boom.read(&mut [0u8; 1]).unwrap_or(0), 0, "closed after the panic");
+    let mut next = connect(address);
+    next.write_all(b"GET /hi HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    next.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+}
+
+#[test]
+fn a_switch_that_cannot_be_served_is_refused_and_writes_no_101() {
+    // `handle` serves any stream, not a socket it could hand over.
+    let out = exchange(&router(), b"GET /up HTTP/1.1\r\nHost: h\r\n\r\n");
+    assert_eq!(status(&out), "501", "{out}");
+    assert!(out.contains("Connection: close"), "{out}");
+    // Over a socket: a request that asks to close, or a HEAD, is not switched.
+    let address = start(router());
+    for request in [&b"GET /up HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"[..], b"HEAD /up HTTP/1.1\r\nHost: h\r\n\r\n"] {
+        let mut stream = connect(address);
+        stream.write_all(request).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    }
+    // A takeover on a status other than 101 is dropped: a plain answer.
+    assert!(!Response::new(200).switching(|_, _| {}).is_switching());
+    // Clones share one takeover, and it is taken once.
+    let switching = Response::new(101).switching(|_, _| {});
+    let clone = switching.clone();
+    assert!(switching.take_over().is_some());
+    assert!(clone.take_over().is_none());
+}
+
+/// A refused switch still answers a `HEAD` with no body: the 501 of
+/// `handle`, which cannot hand a stream over, and the 503 of a socket that
+/// cannot switch right now both send the head only.
+#[test]
+fn a_refused_switch_to_head_writes_no_body() {
+    let out = exchange(&router(), b"HEAD /up HTTP/1.1\r\nHost: h\r\n\r\n");
+    assert_eq!(status(&out), "501", "{out}");
+    assert!(out.ends_with("\r\n\r\n"), "a HEAD refusal sends no body: {out}");
+    assert!(out.contains("Connection: close\r\n"), "{out}");
+    let address = start(router());
+    let mut stream = connect(address);
+    stream.write_all(b"HEAD /up HTTP/1.1\r\nHost: h\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    assert!(answer.ends_with("\r\n\r\n"), "a HEAD refusal sends no body: {answer}");
+    assert!(answer.contains("Connection: close\r\n"), "{answer}");
+}
+
+#[test]
+fn a_stop_cuts_a_switched_connection_at_its_deadline() {
+    let (began, waiting) = channel();
+    let began = Mutex::new(began);
+    let router = Router::new().route(
+        "GET",
+        "/wait",
+        Box::new(move |_: &Call| {
+            let began = began.lock().unwrap().clone();
+            Response::new(101).switching(move |mut socket, _| {
+                began.send(()).unwrap();
+                // Waits for a byte that never comes, until the stop cuts it.
+                let _ = socket.read(&mut [0u8; 1]);
+            })
+        }) as Handler,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = Server::new(listener).unwrap();
+    let stopper = server.stopper();
+    let served = std::thread::spawn(move || server.serve(router));
+    let mut stream = connect(address);
+    stream.write_all(b"GET /wait HTTP/1.1\r\nHost: h\r\n\r\n").unwrap();
+    assert!(read_head(&mut stream).starts_with("HTTP/1.1 101 "));
+    waiting.recv_timeout(LONG).unwrap();
+    assert!(stopper.stop(Duration::from_millis(200)).woken);
+    served.join().unwrap().unwrap();
+    // Cut, not left to wait for its byte: the client sees the end at once.
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let end = stream.read(&mut [0u8; 1]);
+    assert!(matches!(&end, Ok(0)) || end.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset), "{end:?}");
+}
+
+#[test]
+fn switched_connections_have_a_limit_of_their_own_and_leave_the_room_for_requests() {
+    let _turn = heavy();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = Server::new(listener).unwrap();
+    let shared = std::sync::Arc::clone(&server.shared);
+    let router = router();
+    std::thread::spawn(move || server.serve(router));
+    let switch = |address| {
+        let mut stream = connect(address);
+        stream.write_all(b"GET /up HTTP/1.1\r\nHost: h\r\n\r\n").unwrap();
+        let mut head = [0u8; 12];
+        stream.read_exact(&mut head).ok();
+        (stream, String::from_utf8_lossy(&head).into_owned())
+    };
+    let mut held = Vec::new();
+    for n in 0..MAX_UPGRADED {
+        let (stream, head) = switch(address);
+        assert!(head.starts_with("HTTP/1.1 101"), "{n}: {head}");
+        held.push(stream);
+    }
+    // They are not counted as open requests: a plain one is answered.
+    let mut plain = connect(address);
+    plain.write_all(b"GET /hi HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = String::new();
+    let _ = plain.read_to_string(&mut out);
+    assert_eq!(status(&out), "200", "{out}");
+    // One more switch is refused, and no 101 is written.
+    let (mut extra, head) = switch(address);
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    let mut rest = String::new();
+    let _ = extra.read_to_string(&mut rest);
+    assert!(!rest.contains("101"), "{rest}");
+    // A switched connection that ends gives its place back. The server is asked, not waited for with a clock: its
+    // count of open connections and of switched ones drop together, under one lock, when a connection's thread
+    // ends, so once the open one is gone the place is back or it never will be. (A wait that ran out of time would
+    // hold the 800 or so descriptors of this test for seconds, and the tests that run beside it would fail for
+    // lack of them instead of this one alone.)
+    drop(held.pop());
+    let mut state = shared.state();
+    let until = std::time::Instant::now() + LONG;
+    while state.open >= MAX_UPGRADED {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        assert!(!left.is_zero(), "the connection did not end: {} open", state.open);
+        state = shared.changed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+    }
+    assert_eq!(state.switched, MAX_UPGRADED - 1, "the place was not given back");
+    drop(state);
+    let (stream, head) = switch(address);
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    held.push(stream);
+}

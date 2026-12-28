@@ -3,6 +3,7 @@
 
 //! Prices a function, for O3's inlining.
 
+use super::unwinding::{Seen, Watch};
 use crate::walk::holds_bodies;
 use mir::{BinaryOp, Body, BodyList, Intrinsic, Operand, Rvalue, Statement, Ty};
 
@@ -34,6 +35,8 @@ pub struct Arms {
     /// How many arms with keys come after it.
     keyed: usize,
     is_first: bool,
+    /// The arm at hand is taken only if a panic unwinds.
+    is_unwinding: bool,
 }
 
 /// Adds up about how many instructions a body takes. It is shown the statements in written order.
@@ -45,6 +48,9 @@ pub struct Cost {
     jumped: u32,
     has_jumps: bool,
     arms: Arms,
+    watch: Watch,
+    /// Whether the last statement tests that a panic unwinds.
+    tests_unwinding: bool,
 }
 
 impl Cost {
@@ -57,12 +63,20 @@ impl Cost {
             before: 0,
             keyed: 0,
             is_first: false,
+            is_unwinding: false,
         },
+        watch: Watch::NOTHING,
+        tests_unwinding: false,
     };
 
     #[inline]
     pub fn add(&mut self, statement: &Statement<'_>) {
-        self.total = self.total.saturating_add(own_cost(statement));
+        let seen = self.watch.see(statement);
+        self.tests_unwinding = seen == Seen::Test;
+        // The test's own price covers what it reads.
+        if seen != Seen::Step {
+            self.total = self.total.saturating_add(own_cost(statement));
+        }
         self.has_stopped = is_stop(statement);
         if self.has_stopped && self.has_jumps {
             let since = self.total.saturating_sub(self.jumped);
@@ -77,6 +91,7 @@ impl Cost {
         match statement {
             Statement::Cond(..) => {
                 self.open_branch(1);
+                self.arms.is_unwinding = self.tests_unwinding;
                 self.jumped = 0;
                 (Part::Arm, Part::AfterBranch(outer))
             }
@@ -97,6 +112,7 @@ impl Cost {
             Part::Arm if self.arms.is_first => self.arms.is_first = false,
             Part::Arm => {
                 self.arms.before = self.with_arm();
+                self.arms.is_unwinding = false;
                 self.open_arm();
             }
             Part::AfterTarget => (self.has_stopped, self.jumped) = (false, self.total),
@@ -113,6 +129,7 @@ impl Cost {
             before: self.total,
             keyed,
             is_first: true,
+            is_unwinding: false,
         };
         self.open_arm();
     }
@@ -131,6 +148,7 @@ impl Cost {
             self.jumped
         };
         let own = early.saturating_add(self.total.saturating_sub(self.jumped));
+        let own = if self.arms.is_unwinding { aborting(own) } else { own };
         self.arms.before.saturating_add(own)
     }
 }

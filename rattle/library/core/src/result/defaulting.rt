@@ -1,0 +1,27 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `map_or_default`: `map_or` with the default of the result's type.
+
+use crate::mem;
+
+impl<T, E: Drop> Result<T, E> {
+    #[inline]
+    pub fn map_or_default<U: Default, F: FnOnce(T) -> U + Drop>(self, f: F) -> U
+        requires { (value : T) (_ : self ≡ Ok value) → F-FnOnce.pre f value }
+        ensures {
+            elim self [
+                | Ok value ↦ F-FnOnce.post f value result
+                | Err error ↦ U-Default.is_default result × E-Drop.dropped error × F-Drop.dropped f
+            ]
+        }
+    {
+        match self {
+            Ok(value) => f(value),
+            Err(_error) => {
+                mem::drop(f);
+                U::default()
+            }
+        }
+    }
+}

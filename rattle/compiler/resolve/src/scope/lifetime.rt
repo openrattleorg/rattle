@@ -12,7 +12,7 @@ use super::bound::OpenBound;
 use super::written::{Frame, Next, Task, call, done};
 use crate::Error;
 use crate::error::{Outcome, at};
-use crate::headers::function_abi;
+use crate::headers::{Convention, function_abi};
 use crate::scope::Scope;
 use crate::terms::{add_bound_lifetimes, add_needed_lifetimes, function_type};
 use base::{SmallVec, Span, checked};
@@ -97,9 +97,9 @@ pub(crate) enum ArrowOf<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct FnModifiers {
     is_unsafe: bool,
-    /// Where `"C"` or `"win64"` is written.
+    /// Where `"C"`, `"system"` or `"win64"` is written.
     abi: Option<Span>,
-    is_win64: bool,
+    written: Convention,
     level: Option<Level>,
 }
 
@@ -109,15 +109,15 @@ impl FnModifiers {
         written: Option<LiteralToken<'_>>,
         level: Option<Level>,
     ) -> Outcome<Self> {
-        let (mut abi, mut is_win64) = (None, false);
+        let (mut abi, mut convention) = (None, Convention::C);
         if let Some(token) = written {
-            is_win64 = function_abi(token)?;
+            convention = function_abi(token)?;
             abi = Some(token.span());
         }
         Ok(FnModifiers {
             is_unsafe,
             abi,
-            is_win64,
+            written: convention,
             level,
         })
     }
@@ -387,7 +387,7 @@ impl<'a> Scope<'a> {
                 FnModifiers {
                     is_unsafe,
                     abi,
-                    is_win64,
+                    written,
                     level,
                 },
             ) => {
@@ -395,7 +395,10 @@ impl<'a> Scope<'a> {
                 let head = Head::Function { binds, is_unsafe };
                 let function = function_type(types, output, inputs, head, level);
                 match abi {
-                    Some(span) => done(self.extern_pointer(types, span, function, is_win64)?),
+                    Some(span) => {
+                        let is_win64 = written.is_win64(self.definitions().is_windows());
+                        done(self.extern_pointer(types, span, function, is_win64)?)
+                    }
                     None => done(types.pointer_to(function)),
                 }
             }

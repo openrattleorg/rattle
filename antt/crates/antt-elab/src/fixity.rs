@@ -33,6 +33,8 @@ use std::rc::Rc;
 mod found;
 use found::{FResult, FollowsATerm};
 
+pub(crate) mod barred;
+
 // ------------------------------------------------------------------------- the operator table
 
 /// The operators usable where a sequence stands, as the resolver queries them: by name part
@@ -59,6 +61,19 @@ pub trait Operators {
     fn with_part(&self, part: &str) -> Vec<OpId>;
     /// From now on the answers are for a place beneath `depth` locals: the body of a Σ binder sees the operators that it binds. Gives the depth until now.
     fn answer_beneath(&self, depth: u32) -> u32;
+    /// Whether `op` is barred here: it stands in the table, and cannot be used.
+    fn barred(&self, _op: OpId) -> bool {
+        false
+    }
+    /// Every fixity that `op` may have. They are several only where it is barred and is offered with more than one: then no one of them is its own, and [`Self::fixity`] gives none.
+    fn fixities(&self, op: OpId) -> Vec<Fixity> {
+        self.fixity(op).into_iter().collect()
+    }
+    /// Whether `op`, new notation, is declared for the place where `barred` is hidden, so a use
+    /// of `op` written in its parts pays what that hiding would otherwise refuse.
+    fn pays(&self, _op: OpId, _barred: OpId) -> bool {
+        false
+    }
 }
 
 /// What an operator denotes where it is used.
@@ -207,6 +222,8 @@ pub struct FixityError {
     pub span: Span,
     pub message: crate::message::Message,
     pub kind: ScopeErrorKind,
+    /// The barred operator whose reading refused the sequence, when it is that refusal.
+    pub barred: Option<OpId>,
 }
 
 impl From<FixityError> for crate::scope::ScopeError {
@@ -244,6 +261,21 @@ pub struct Resolved {
 /// with no fixity, is refused with a note of kind `NotChecked`, whatever error the read ended in
 /// ([`Declarable::RefusedOpen`]; and see [`Declarable::OpenNotTold`]).
 pub fn resolve<O: Operators>(
+    ast: &mut Ast,
+    ops: &O,
+    items: Vec<SeqItem>,
+    seq_span: Span,
+    stack: StackBudget,
+) -> Result<Resolved, FixityError> {
+    if barred::stand_among(ops, &items) {
+        barred::resolve(ast, ops, items, seq_span, stack)
+    } else {
+        resolve_over_all(ast, ops, items, seq_span, stack)
+    }
+}
+
+/// [`resolve`] where every operator that `ops` offers can be used.
+fn resolve_over_all<O: Operators>(
     ast: &mut Ast,
     ops: &O,
     items: Vec<SeqItem>,

@@ -1,0 +1,59 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Contracts, the smallest piece: what the compiler hands AnTT for the clause `ensures { (result ≥ a) × (result ≥ b) }`
+-- of `max2` is what a reader of the clause expects, and a dropped clause is told apart from it.
+--
+-- `Clause` is a tiny clause language (comparison of two names, and a pair), `meaning` says what a clause states of
+-- `a`, `b` and `result`. `max2_clause` is the reading of the text, written here by hand: that a program reads the
+-- text into a `Clause` is the next slice, and until then the text-to-clause step stays trusted.
+from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ◌≤◌
+from std.Path use refl, ◌≡◌
+
+-- `RattleGenerated.Prelude.◌≥◌`, the compiler's `≥`, which is defined as below (logic/generated/src/Prelude.antt).
+infix 50 ◌≥◌
+abbrev pub ◌≥◌ : ℕ → ℕ → Type 0
+x ≥ y = y ≤ x
+
+pub data Name : Type 0 where
+  a : Name
+  b : Name
+  result : Name
+
+pub data Clause : Type 0 where
+  at_least : Name → Name → Clause
+  both : Clause → Clause → Clause
+  nothing : Clause
+
+abbrev pub value : ℕ → ℕ → ℕ → Name → ℕ
+value x y r a = x
+value x y r b = y
+value x y r result = r
+
+abbrev pub meaning : Clause → ℕ → ℕ → ℕ → Type 0
+meaning (at_least left right) x y r = value x y r left ≥ value x y r right
+meaning (both left right) x y r = meaning left x y r × meaning right x y r
+meaning nothing x y r = Unit {0}
+
+-- `ensures { (result ≥ a) × (result ≥ b) }`
+abbrev pub max2_clause : Clause
+max2_clause = both (at_least result a) (at_least result b)
+
+-- The compiler's `Rattle-t1-contracts.max2-ensures-as-written`, as `antt print` shows it (data/t1.kernel.txt, line 3;
+-- compared by reading, not by a script, because the compiler's term uses its own `≥` and extra ghost arguments):
+--   λ these-ghosts this-call a b result. Sg (result ≥ a) (result ≥ b)
+abbrev pub compiler_ensures : ℕ → ℕ → ℕ → Type 0
+compiler_ensures x y r = (r ≥ x) × (r ≥ y)
+
+-- The reading and the compiler's term are the same statement, definitionally.
+pub same_statement : (x y r : ℕ) → meaning max2_clause x y r ≡ compiler_ensures x y r
+same_statement x y r = refl
+
+-- Control: a reading that drops the second part states less. It does not imply the compiler's statement: at
+-- x = 0, y = 1, result = 0 it holds and the compiler's statement does not.
+abbrev pub dropped_clause : Clause
+dropped_clause = both (at_least result a) nothing
+
+pub dropped_refused : ((x y r : ℕ) → meaning dropped_clause x y r → compiler_ensures x y r) → ⊥
+dropped_refused h = grind (h 0 1 0 (omega , tt))

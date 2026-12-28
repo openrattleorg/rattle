@@ -1,0 +1,80 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `field_line` of `Reading` reads from a text, as the positions that the code of `src/` finds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.head.specs.Grammar use Field, colon, crlf, is_field_byte, is_tchar
+from Rattle.head.specs.Reading use and_then, after, field_line, left, run, taken, trimmed
+from Rattle.head.specs.Scan use count, left_drop, run_some, taken_take
+from native.List use drop, drop-drop, drop-take, length, take, take-take
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from Prim.Native.Nat use min
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The field whose name is the first `name_end` bytes of the text, and whose value is from `value_start` to `value_end`.
+abbrev pub field_in : (text : List ℕ) (name_end value_start value_end : ℕ) → Field
+field_in text name_end value_start value_end =
+    record { name = take name_end text; value = take (value_end - value_start) (drop value_start text) }
+
+-- A part of a part of a text.
+pub part_of_part : (text : List ℕ) (from start width length : ℕ) → width ≤ length - start
+    → take width (drop start (take length (drop from text))) ≡ take width (drop (from + start) text)
+part_of_part text from start width length small =
+    let least : min width (length - start) ≡ width = omega only small in
+    rw (drop-take start length (drop from text), drop-drop start from text)
+      (take-take width (length - start) (drop (from + start) text) ∙ ap (λ x. take x (drop (from + start) text)) least)
+
+-- The value is cut out of the text in one piece.
+pub value_part : (T : List ℕ) (from start width end : ℕ) → width ≤ end - (from + start)
+    → take width (drop start (drop from (take end T))) ≡ take width (drop (from + start) T)
+value_part T from start width end small =
+    rw (drop-drop start from (take end T), drop-take (from + start) end T)
+      (take-take width (end - (from + start)) (drop (from + start) T)
+        ∙ ap (λ x. take x (drop (from + start) T)) (omega only small))
+
+-- A field line from the numbers that the code finds: the name ends at `ne`, the value is `a..b` of what lies between
+-- the colon and `end`.
+pub field_line_reads : (T : List ℕ) (at ne end a b : ℕ)
+    → at < ne → ne ≡ at + count is_tchar (drop at T)
+    → after [ 58 ] (drop ne T) ≡ some (drop (ne + 1) T)
+    → end ≡ ne + 1 + count is_field_byte (drop (ne + 1) T)
+    → after crlf (drop end T) ≡ some (drop (end + 2) T)
+    → trimmed (drop (ne + 1) (take end T)) ≡ take (b - a) (drop a (drop (ne + 1) (take end T)))
+    → a ≤ b → b ≤ end - (ne + 1)
+    → field_line (drop at T)
+        ≡ some (record { name = take (ne - at) (drop at T); value = take (b - a) (drop (ne + 1 + a) T) }, drop (end + 2) T)
+unfolding field_line and_then
+field_line_reads T at ne end a b above named colon_is end_is crlf_is trim_is order small =
+    let c : count is_tchar (drop at T) ≡ ne - at = omega only named in
+    let more : 0 < count is_tchar (drop at T) = omega only (above, named) in
+    let rest : drop (count is_tchar (drop at T)) (drop at T) ≡ drop ne T =
+        drop-drop (count is_tchar (drop at T)) at T ∙ ap (λ n. drop n T) (omega only named) in
+    let cnt = count is_field_byte (drop (ne + 1) T) in
+    let e_left : left is_field_byte (drop (ne + 1) T) ≡ drop end T =
+        left_drop is_field_byte (drop (ne + 1) T) ∙ drop-drop cnt (ne + 1) T ∙ ap (λ n. drop n T) (omega only end_is) in
+    let e_taken : taken is_field_byte (drop (ne + 1) T) ≡ drop (ne + 1) (take end T) =
+        taken_take is_field_byte (drop (ne + 1) T)
+          ∙ ap (λ n. take n (drop (ne + 1) T)) (omega only end_is)
+          ∙ sym (drop-take (ne + 1) end T) in
+    let value : take (b - a) (drop a (drop (ne + 1) (take end T))) ≡ take (b - a) (drop (ne + 1 + a) T) =
+        value_part T (ne + 1) a (b - a) end (omega only small) in
+    rw (run_some is_tchar (drop at T) more, rest, colon_is, e_left, crlf_is, e_taken, trim_is, value, c) refl
+
+-- The field of a line that starts at `at`: its name ends at `name_end`, its value is `value_start..value_end`.
+abbrev pub field_of : (T : List ℕ) (at name_end value_start value_end : ℕ) → Field
+field_of T at name_end value_start value_end =
+    record { name = take (name_end - at) (drop at T); value = take (value_end - value_start) (drop value_start T) }
+
+pub field_line_of : (T : List ℕ) (at ne end a b vs ve : ℕ)
+    → at < ne → ne ≡ at + count is_tchar (drop at T)
+    → after [ 58 ] (drop ne T) ≡ some (drop (ne + 1) T)
+    → end ≡ ne + 1 + count is_field_byte (drop (ne + 1) T)
+    → after crlf (drop end T) ≡ some (drop (end + 2) T)
+    → trimmed (drop (ne + 1) (take end T)) ≡ take (b - a) (drop a (drop (ne + 1) (take end T)))
+    → a ≤ b → b ≤ end - (ne + 1)
+    → vs ≡ ne + 1 + a → ve ≡ ne + 1 + b
+    → field_line (drop at T) ≡ some (field_of T at ne vs ve, drop (end + 2) T)
+field_line_of T at ne end a b vs ve above named colon_is end_is crlf_is trim_is order small hv hw =
+    let w : ve - vs ≡ b - a = omega only (hv, hw, order) in
+    rw (w, hv) (field_line_reads T at ne end a b above named colon_is end_is crlf_is trim_is order small)

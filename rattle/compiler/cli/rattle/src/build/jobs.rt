@@ -9,6 +9,7 @@ use base::ItemId;
 use cli::arguments::Level;
 use cli::exports::Export;
 use cli::{messages, render, stored};
+use debug_info::DebugInfo;
 use driver::{Diagnostic, Loaded, Scratches, Session};
 use engine::Mode;
 use files::Disk;
@@ -123,9 +124,11 @@ pub fn new_session(
     session.set_debug_assertions(listed.has_debug_assertions);
     // A build proves nothing, so no proof says that the number of an `as` fits: it keeps the low bits, as in Rust.
     session.set_lossy_casts(true);
+    session.set_unwinding(listed.unwinds);
     session.set_edition(listed.edition);
     session.set_variables(listed.variables.clone());
-    session.set_windows(listed.is_windows);
+    session.set_source_folder(listed.source_folder.clone());
+    session.set_platform(listed.platform);
     session
 }
 
@@ -233,6 +236,7 @@ pub fn export(session: &mut Session, pool: &Pool) -> Result<Interfaces, String> 
 pub struct Finish<'a> {
     pub input: Input<'a>,
     pub level: Level,
+    pub has_debug_info: bool,
 }
 
 #[derive(Drop)]
@@ -248,9 +252,10 @@ pub type Finished = (usize, Result<Compiled, String>);
 
 #[derive(Drop)]
 pub enum Compiled {
-    Code(Object),
-    /// With the ids that it has or names.
-    ToOptimize(Bodies, Vec<ItemId>),
+    /// With what `-g` tells debuggers.
+    Code(Object, DebugInfo),
+    /// With the ids that it has or names, and what `-g` tells debuggers.
+    ToOptimize(Bodies, Vec<ItemId>, DebugInfo),
     /// Read from files. In a dev build, it has what the crate exports.
     Built(Versions, stored::Input, Option<Export>),
     /// Read from a file, for O3 to compile again.
@@ -261,7 +266,11 @@ impl Finish<'_> {
     #[never_panics]
     #[unconfined]
     pub fn run(self, pool: &Pool) -> Finished {
-        let Finish { input, level } = self;
+        let Finish {
+            input,
+            level,
+            has_debug_info,
+        } = self;
         let mut parsed = match input {
             Input::Source(parsed) => parsed,
             Input::Built(position, stem, limits, wanted) => {
@@ -276,7 +285,15 @@ impl Finish<'_> {
         } else {
             pool
         };
-        (position, compile(&mut parsed.session, level, pool))
+        // The link then takes objects, which the build makes from whole bodies.
+        let links_objects = match level {
+            Level::O3 => parsed.listed.platform.is_windows() || parsed.listed.unwinds,
+            _ => parsed.listed.platform.is_windows(),
+        };
+        (
+            position,
+            compile(&mut parsed.session, level, links_objects, has_debug_info, pool),
+        )
     }
 }
 
@@ -325,14 +342,37 @@ fn read_code(
 }
 
 #[never_panics]
-fn compile(session: &mut Session, level: Level, pool: &Pool) -> Result<Compiled, String> {
+fn compile(
+    session: &mut Session,
+    level: Level,
+    links_objects: bool,
+    has_debug_info: bool,
+    pool: &Pool,
+) -> Result<Compiled, String> {
     if let Level::Baseline = level {
         let outcome = session.object(pool);
-        return Ok(Compiled::Code(worded(session, outcome)?));
+        let object = worded(session, outcome)?;
+        return Ok(Compiled::Code(object, described(session, has_debug_info, pool)));
+    }
+    if links_objects {
+        // O3 compiles each crate by itself there, so the bodies need the roots that its dependents use.
+        let outcome = session.bodies(pool);
+        let bodies = worded(session, outcome)?;
+        let wanted = mir_library::wanted_by(&bodies);
+        return Ok(Compiled::ToOptimize(bodies, wanted, described(session, has_debug_info, pool)));
     }
     let outcome = session.bodies_in_program(pool);
     let (bodies, wanted) = worded(session, outcome)?;
-    Ok(Compiled::ToOptimize(bodies, wanted))
+    Ok(Compiled::ToOptimize(bodies, wanted, described(session, has_debug_info, pool)))
+}
+
+#[never_panics]
+fn described(session: &mut Session, has_debug_info: bool, pool: &Pool) -> DebugInfo {
+    if has_debug_info {
+        session.debug_info(pool)
+    } else {
+        DebugInfo::new()
+    }
 }
 
 #[never_panics]

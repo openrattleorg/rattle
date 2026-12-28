@@ -1,0 +1,57 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program asks about itself: its arguments, its environment, its folders, the time and its input.
+
+#![dialect(Rust)]
+
+use std::collections::HashMap;
+use std::env;
+use std::io::{self, Read, Write};
+use std::thread;
+use std::time::{Instant, SystemTime};
+
+fn run() -> io::Result<()> {
+    let start = Instant::now();
+    println!("{}", env::args().count());
+    println!("{}", env::vars().count() > 0);
+    println!("{} {}", env::var("SystemRoot").is_ok(), env::var("NO_SUCH_VARIABLE").is_err());
+    println!("{}", env::current_exe()?.is_absolute());
+    let here = env::current_dir()?;
+    env::set_current_dir(env::temp_dir())?;
+    env::set_current_dir(&here)?;
+    println!("{}", env::current_dir()? == here);
+    println!("{}", std::process::id() != 0);
+    println!("{}", thread::available_parallelism()?.get() > 0);
+    println!("{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).is_ok());
+
+    let mut map = HashMap::new();
+    for i in 0..100 {
+        map.insert(i, i * i);
+    }
+    println!("{}", map.values().sum::<i32>());
+
+    let (mut reader, mut writer) = io::pipe()?;
+    let mut other = writer.try_clone()?;
+    writer.write_all(b"through ")?;
+    other.write_all(b"a pipe")?;
+    drop(writer);
+    drop(other);
+    let mut text = String::new();
+    reader.read_to_string(&mut text)?;
+    println!("{text}");
+
+    let mut line = String::new();
+    println!("{}", io::stdin().read_line(&mut line)?);
+    eprintln!("to the error stream");
+    println!("{}", start.elapsed().as_secs() < 60);
+    io::stdout().flush()
+}
+
+fn main() {
+    if let Err(error) = run() {
+        println!("process: {error}");
+        std::process::exit(1);
+    }
+    std::process::exit(3);
+}

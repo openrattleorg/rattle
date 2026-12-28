@@ -1,0 +1,146 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The head of an HTTP/1.1 request, as RFC 9112 and RFC 9110 write it. Texts are lists of bytes.
+--
+-- Where RFC 9112 lets a recipient be lenient, this is strict: one space between the parts of the request line, CRLF at
+-- the end of each line, and no line folding.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- ---- bytes
+
+abbrev pub cr : ℕ
+cr = 13
+
+abbrev pub lf : ℕ
+lf = 10
+
+abbrev pub space : ℕ
+space = 32
+
+abbrev pub colon : ℕ
+colon = 58
+
+abbrev pub crlf : List ℕ
+crlf = [ cr, lf ]
+
+abbrev pub is_between : (low high byte : ℕ) → Bool
+is_between low high byte = leb low byte && leb byte high
+
+-- RFC 5234, appendix B.1: DIGIT, ALPHA and VCHAR
+abbrev pub is_digit : (byte : ℕ) → Bool
+is_digit byte = is_between 48 57 byte
+
+abbrev pub is_alpha : (byte : ℕ) → Bool
+is_alpha byte = is_between 65 90 byte || is_between 97 122 byte
+
+abbrev pub is_vchar : (byte : ℕ) → Bool
+is_vchar byte = is_between 0x21 0x7e byte
+
+abbrev pub is_one_of : (bytes : List ℕ) (byte : ℕ) → Bool
+is_one_of [] byte = false
+is_one_of (x ∷ xs) byte = eqb byte x || is_one_of xs byte
+
+-- RFC 9110, section 5.6.2: ! # $ % & ' * + - . ^ _ ` | ~, digits and letters
+unfoldable pub is_tchar : (byte : ℕ) → Bool
+is_tchar byte =
+    is_digit byte
+    || is_alpha byte
+    || is_one_of [ 33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126 ] byte
+
+-- RFC 9110, section 5.6.3: SP and HTAB, of which OWS consists
+unfoldable pub is_blank : (byte : ℕ) → Bool
+is_blank byte = eqb byte 32 || eqb byte 9
+
+-- RFC 9110, section 5.5: field-vchar = VCHAR / obs-text
+unfoldable pub is_field_vchar : (byte : ℕ) → Bool
+is_field_vchar byte = is_vchar byte || is_between 0x80 0xff byte
+
+-- what may stand between two of them
+unfoldable pub is_field_byte : (byte : ℕ) → Bool
+is_field_byte byte = is_field_vchar byte || is_blank byte
+
+-- ---- texts
+
+-- One after the other, as a rule of ABNF lists its parts.
+abbrev pub joined : (parts : List (List ℕ)) → List ℕ
+joined [] = []
+joined [ part ] = part
+joined (part ∷ next ∷ later) = part ++ joined (next ∷ later)
+
+abbrev pub All : (p : ℕ → Bool) (text : List ℕ) → Type 0
+All p [] = Unit
+All p (x ∷ xs) = p x ≡ true × All p xs
+
+-- The text does not start with a byte of p. It may be empty.
+abbrev pub Stops : (p : ℕ → Bool) (text : List ℕ) → Type 0
+Stops p [] = Unit
+Stops p (x ∷ _) = p x ≡ false
+
+-- RFC 9110, section 5.6.2
+abbrev pub IsToken : (text : List ℕ) → Type 0
+IsToken text = text ≢ [] × All is_tchar text
+
+-- RFC 9110, section 5.5: a field-value neither starts nor ends with a blank, and may be empty. `Values` proves that this
+-- is what the rules of that section come to.
+abbrev pub IsFieldValue : (text : List ℕ) → Type 0
+IsFieldValue text = All is_field_byte text × Stops is_blank text × Stops is_blank (reverse text)
+
+-- ---- the head
+
+pub record Field : Type 0 where
+  pub name : List ℕ
+  pub value : List ℕ
+
+pub record Head : Type 0 where
+  pub method : List ℕ
+  pub target : List ℕ
+  pub major : ℕ
+  pub minor : ℕ
+  pub fields : List Field
+
+-- RFC 9112, section 5: field-line = field-name ":" OWS field-value OWS
+abbrev pub IsFieldLine : (line : List ℕ) (field : Field) → Type 0
+IsFieldLine line field =
+    (before after : List ℕ) × (line ≡ joined [ field.name, [ colon ], before, field.value, after ])
+    × IsToken field.name
+    × IsFieldValue field.value
+    × All is_blank before
+    × All is_blank after
+
+-- RFC 9112, section 2.1: *( field-line CRLF )
+abbrev pub AreFieldLines : (text : List ℕ) (fields : List Field) → Type 0
+AreFieldLines text [] = text ≡ []
+AreFieldLines text (field ∷ later) =
+    (line rest : List ℕ) × (text ≡ joined [ line, crlf, rest ])
+    × IsFieldLine line field
+    × AreFieldLines rest later
+
+-- RFC 9112, section 2.3: HTTP-version = %s"HTTP" "/" DIGIT "." DIGIT
+abbrev pub IsVersion : (text : List ℕ) (major minor : ℕ) → Type 0
+IsVersion text major minor =
+    (text ≡ [ 72, 84, 84, 80, 47, 48 + major, 46, 48 + minor ]) × major < 10 × minor < 10
+
+-- RFC 9112, section 3.2. The four forms of a target are not told apart here: it is any run of visible characters.
+abbrev pub IsTarget : (text : List ℕ) → Type 0
+IsTarget text = text ≢ [] × All is_vchar text
+
+-- RFC 9112, section 3: request-line = method SP request-target SP HTTP-version
+abbrev pub IsRequestLine : (line : List ℕ) (head : Head) → Type 0
+IsRequestLine line head =
+    (version : List ℕ) × (line ≡ joined [ head.method, [ space ], head.target, [ space ], version ])
+    × IsToken head.method
+    × IsTarget head.target
+    × IsVersion version head.major head.minor
+
+-- RFC 9112, section 2.1: request-line CRLF *( field-line CRLF ) CRLF
+abbrev pub IsHead : (text : List ℕ) (head : Head) → Type 0
+IsHead text head =
+    (line fields : List ℕ) × (text ≡ joined [ line, crlf, fields, crlf ])
+    × IsRequestLine line head
+    × AreFieldLines fields head.fields

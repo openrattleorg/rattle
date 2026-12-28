@@ -1,20 +1,24 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ThisTarget, usize_bits
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 pub mod Words
-from Prim.Native.Nat use ◌/◌, ◌≤◌
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 use Rattle.bytes.crate.needs {𝓁} as needs
 from Rattle.bytes.crate.proofs.Words use
-    copied, equal_lanes, equal_low_bytes, halves, longer_match, one_byte, two_matches
+    byte_at, byte_diff, byte_nonzero, byte_xor, copied, equal_lanes, equal_low_bytes,
+    get_or_drop_add, halves, lane_diff, load_byte, longer_match, one_byte, take_byte, two_matches
 from Rattle.format.specs.Bytes use little_endian
-from Rattle.lemmas.specs.Base use and_mask, take-take
-from native.Bits use bit_and-zero, bit_xor-eq-zero_iff
-from native.List use drop-drop, length, take, take-add
-from std.List use append_assoc
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from Rattle.lemmas.specs.Base use
+    and_mask, bit_and, div-lt_iff_lt-mul, get_or, get_or-drop, inl, inr, mod-eq_of_lt, pow_pos,
+    read_at, take-take, ◌≢◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero, bit_xor-eq-zero_iff
+from native.List use drop, drop-drop, length, take, take-add
+from native.Nat use div-eq_of_lt, pos_of_ne-zero, suc-ne-zero
+from std.List use List, append_assoc
+from std.Path use ap, ap₂, sym, ◌∙◌, ◌≡◌
 
 pub load16-returns : needs.load16-returns-goal
 load16-returns known =
@@ -118,3 +122,197 @@ extend_match-tail-preserved known =
       ∙ one_byte known.split_at-2.result.1.now len _ known.element-b.is known.ranges-b.value in
     (omega, omega,
       rw known.len.is (longer_match _ 1 1 _ _ omega known.tail.invariant.2 (ap (take 1) same)))
+
+pub equal_bytes-returns-clause-next : needs.equal_bytes-returns-clause-next-goal
+equal_bytes-returns-clause-next known =
+    λ h.
+      let positive : 0 < bit_xor known.args.a known.args.b =
+        pos_of_ne-zero (λ nzero.
+          known.requires ((bit_xor-eq-zero_iff known.args.a known.args.b).0 nzero)) in
+      let below = known.trailing_zeros.ensures.value.below_one positive in
+      byte_diff 8 known.args.a known.args.b known.trailing_zeros.result below.0
+        known.trailing_zeros.ensures.value.zeros below.1
+
+pub match8-returns-clause-next : needs.match8-returns-clause-next-goal
+match8-returns-clause-next known =
+    λ h.
+      let zeros = known.trailing_zeros.result in
+      let few : zeros < 64 =
+        (div-lt_iff_lt-mul {k = 8} {x = zeros} {y = 8} omega).0 h in
+      let positive : 0 < bit_xor known.load64.result known.load64-2.result =
+        pos_of_ne-zero (λ nzero.
+          omega (known.trailing_zeros.ensures.value.of_zero nzero, few)) in
+      let below = known.trailing_zeros.ensures.value.below_one positive in
+      let different =
+        byte_diff 8 known.load64.result known.load64-2.result zeros few
+          known.trailing_zeros.ensures.value.zeros below.1 in
+      λ same.
+        different
+          (sym (load_byte (drop known.args.a known.args.s.now) (zeros / 8) 8
+                  known.load64.result known.load64.ensures.value h)
+           ∙ same
+           ∙ load_byte (drop known.args.b known.args.s.now) (zeros / 8) 8
+               known.load64-2.result known.load64-2.ensures.value h)
+
+pub match16-returns-clause-next : needs.match16-returns-clause-next-goal
+match16-returns-clause-next known =
+    λ h.
+      let first = known.match8.result in
+      let second = known.match8-2.result in
+      let wrap = known.wrapping_sub.result in
+      let cases : (first < 8) ⊎ (8 ≤ first) = omega in
+      elim cases [
+        | inl lt ↦
+          let half : first / 8 ≡ 0 = div-eq_of_lt lt in
+          let wrap0 : wrap ≡ 0 =
+            known.wrapping_sub.ensures.exact (omega half) ∙ omega in
+          let zero : bit_and second wrap ≡ 0 =
+            ap (bit_and second) wrap0 ∙ bit_and-zero second in
+          let res : first + bit_and second wrap ≡ first = omega zero in
+          λ same. known.match8.ensures.next lt (rw res at same)
+        | inr ge ↦
+          let first_eq : first ≡ 8 = omega (ge, known.match8.ensures.few) in
+          let half : first / 8 ≡ 1 = ap (λ (x : ℕ). x / 8) first_eq in
+          let value' : wrap ≡ (0 + 2 ^ usize_bits - 1) % 2 ^ usize_bits =
+            rw half at known.wrapping_sub.ensures.value in
+          let wrap_eq : wrap ≡ 2 ^ usize_bits - 1 =
+            value' ∙ mod-eq_of_lt (omega (pow_pos usize_bits)) ∙ omega in
+          let second_small : second < 2 ^ usize_bits =
+            rw known.target-width at known.match8-2.range in
+          let bit_second : bit_and second wrap ≡ second =
+            ap (bit_and second) wrap_eq
+            ∙ bit_and-two-pow-sub-one usize_bits second
+            ∙ mod-eq_of_lt second_small in
+          let res : first + bit_and second wrap ≡ 8 + second =
+            omega (first_eq, bit_second) in
+          let second_lt : second < 8 = omega (h, res) in
+          let shift_a : get_or (drop known.args.a known.args.s.now) (8 + second) 0
+              ≡ get_or (drop known.args.a known.split_at.result.1.now) second 0 =
+            sym (get_or-drop 8 (drop known.args.a known.args.s.now) second 0)
+            ∙ ap (λ (l : List ℕ). get_or l second 0)
+                (drop-drop 8 known.args.a known.args.s.now
+                 ∙ ap (λ (k : ℕ). drop k known.args.s.now) omega
+                 ∙ sym (drop-drop known.args.a 8 known.args.s.now)
+                 ∙ sym (ap (λ (l : List ℕ). drop known.args.a l)
+                     known.split_at.ensures.rest)) in
+          let shift_b : get_or (drop known.args.b known.args.s.now) (8 + second) 0
+              ≡ get_or (drop known.args.b known.split_at.result.1.now) second 0 =
+            sym (get_or-drop 8 (drop known.args.b known.args.s.now) second 0)
+            ∙ ap (λ (l : List ℕ). get_or l second 0)
+                (drop-drop 8 known.args.b known.args.s.now
+                 ∙ ap (λ (k : ℕ). drop k known.args.s.now) omega
+                 ∙ sym (drop-drop known.args.b 8 known.args.s.now)
+                 ∙ sym (ap (λ (l : List ℕ). drop known.args.b l)
+                     known.split_at.ensures.rest)) in
+          λ same.
+            known.match8-2.ensures.next second_lt
+              (sym shift_a ∙ rw res at same ∙ shift_b)
+      ]
+
+pub match32-returns-clause-next : needs.match32-returns-clause-next-goal
+match32-returns-clause-next known =
+    λ h.
+      let zeros = known.trailing_zeros.result in
+      let slice_a : known.from_slice.result
+          ≡ take 32 (drop known.args.a known.args.s.now) =
+        known.from_slice.ensures.value
+        ∙ ap (take 32) known.split_at-2.ensures.front
+        ∙ take-take 32 32 known.split_at.result.1.now omega
+        ∙ ap (take 32) known.split_at.ensures.rest in
+      let slice_b : known.from_slice-2.result
+          ≡ take 32 (drop known.args.b known.args.s.now) =
+        known.from_slice-2.ensures.value
+        ∙ ap (take 32) known.split_at-4.ensures.front
+        ∙ take-take 32 32 known.split_at-3.result.1.now omega
+        ∙ ap (take 32) known.split_at-3.ensures.rest in
+      let positive : 0 < known.to_bitmask.result + 1 = omega in
+      let low0 : (known.to_bitmask.result + 1) % 2 ^ zeros ≡ 0 =
+        known.trailing_zeros.ensures.value.zeros in
+      let bit0 : (known.to_bitmask.result + 1) / 2 ^ zeros % 2 ≡ 1 =
+        (known.trailing_zeros.ensures.value.below_one positive).1 in
+      let low =
+        rw (known.to_bitmask.ensures.bits, known.simd_eq.ensures.value) at low0 in
+      let bit =
+        rw (known.to_bitmask.ensures.bits, known.simd_eq.ensures.value) at bit0 in
+      let inside_a : zeros < length known.from_slice.result =
+        omega (known.from_slice.range-length, h) in
+      let inside_b : zeros < length known.from_slice-2.result =
+        omega (known.from_slice-2.range-length, h) in
+      let different =
+        lane_diff zeros known.from_slice.result known.from_slice-2.result inside_a inside_b
+          low bit in
+      let byte_a : get_or (drop known.args.a known.args.s.now) zeros 0
+          ≡ get_or known.from_slice.result zeros 0 =
+        take_byte (drop known.args.a known.args.s.now) 32 zeros known.from_slice.result
+          slice_a h in
+      let byte_b : get_or (drop known.args.b known.args.s.now) zeros 0
+          ≡ get_or known.from_slice-2.result zeros 0 =
+        take_byte (drop known.args.b known.args.s.now) 32 zeros known.from_slice-2.result
+          slice_b h in
+      λ same. different (sym byte_a ∙ same ∙ byte_b)
+
+pub match_about-returns-then-more-lt32-clause-exact :
+    needs.match_about-returns-then-more-lt32-clause-exact-goal
+match_about-returns-then-more-lt32-clause-exact known =
+    λ h.
+      elim known.after-if-len-most-2.branch [
+        | inl way ↦ absurd (omega (h, way.if-len-most.is))
+        | inr way ↦
+          λ same.
+            let more = known.match32-more.result in
+            let old = known.vectors.len in
+            let ea : get_or (drop known.args.a known.args.s.now) (old + more) 0
+                ≡ get_or (drop (known.args.a + old) known.args.s.now) more 0 =
+              sym (get_or_drop_add known.args.s.now known.args.a old more) in
+            let eb : get_or (drop known.args.b known.args.s.now) (old + more) 0
+                ≡ get_or (drop (known.args.b + old) known.args.s.now) more 0 =
+              sym (get_or_drop_add known.args.s.now known.args.b old more) in
+            known.match32-more.ensures.next way.if-more-lt32.is
+              (sym ea ∙ rw known.len.is at same ∙ eb)
+      ]
+
+pub extend_match-returns-then-x-y-clause-next :
+    needs.extend_match-returns-then-x-y-clause-next-goal
+extend_match-returns-then-x-y-clause-next known =
+    λ h.
+      let more = known.equal_bytes.result in
+      let few : more < 8 = known.equal_bytes.ensures.few in
+      let different : get_or (little_endian 8 known.load64.result) more 0
+          ≢ get_or (little_endian 8 known.load64-2.result) more 0 =
+        known.equal_bytes.ensures.next few in
+      let byte_a : get_or (drop known.args.a known.args.s.now) (known.words.len + more) 0
+          ≡ get_or (little_endian 8 known.load64.result) more 0 =
+        sym (get_or-drop known.words.len (drop known.args.a known.args.s.now) more 0)
+        ∙ sym (ap (λ (l : List ℕ). get_or (drop known.words.len l) more 0)
+            known.split_at.ensures.rest)
+        ∙ load_byte (drop known.words.len known.split_at.result.1.now) more 8
+            known.load64.result known.load64.ensures.value few in
+      let byte_b : get_or (drop known.args.b known.args.s.now) (known.words.len + more) 0
+          ≡ get_or (little_endian 8 known.load64-2.result) more 0 =
+        sym (get_or-drop known.words.len (drop known.args.b known.args.s.now) more 0)
+        ∙ sym (ap (λ (l : List ℕ). get_or (drop known.words.len l) more 0)
+            known.split_at-2.ensures.rest)
+        ∙ load_byte (drop known.words.len known.split_at-2.result.1.now) more 8
+            known.load64-2.result known.load64-2.ensures.value few in
+      λ same. different (sym byte_a ∙ same ∙ byte_b)
+
+pub extend_match-returns-clause-next : needs.extend_match-returns-clause-next-goal
+extend_match-returns-clause-next known =
+    λ h.
+      elim known.not-then-len-most.branch [
+        | inl way ↦ absurd (omega (h, way.if-len-most.is))
+        | inr way ↦
+          λ same.
+            let a_at = read_at known.split_at.result.1.now known.tail.len
+                way.element-a.value 0 way.element-a.is in
+            let b_at = read_at known.split_at-2.result.1.now known.tail.len
+                way.element-b.value 0 way.element-b.is in
+            way.if-a-b.is
+              (sym a_at.1
+               ∙ ap (λ (l : List ℕ). get_or l known.tail.len 0)
+                   known.split_at.ensures.rest
+               ∙ same
+               ∙ sym (ap (λ (l : List ℕ). get_or l known.tail.len 0)
+                   known.split_at-2.ensures.rest)
+               ∙ b_at.1)
+      ]

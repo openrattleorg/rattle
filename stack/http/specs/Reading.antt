@@ -1,0 +1,89 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function that reads the head of a request from the start of a text.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.head.specs.Grammar use
+    Field, Head, colon, crlf, is_blank, is_digit, is_field_byte, is_field_vchar, is_tchar, is_vchar,
+    space
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond
+from std.List use List, [], reverse, ◌∷◌
+from std.Option use Option, none, some
+
+-- The longest start of the text with bytes of p alone, and what follows it.
+unfoldable pub taken : (p : ℕ → Bool) (text : List ℕ) → List ℕ
+taken p [] = []
+taken p (x ∷ xs) = cond (p x) (x ∷ taken p xs) []
+
+unfoldable pub left : (p : ℕ → Bool) (text : List ℕ) → List ℕ
+left p [] = []
+left p (x ∷ xs) = cond (p x) (left p xs) (x ∷ xs)
+
+unfoldable pub trimmed : (text : List ℕ) → List ℕ
+trimmed text = reverse (left is_blank (reverse (left is_blank text)))
+
+-- Each reader gives what it read and the text after it, or `none`.
+abbrev pub Reader : Type 0 → Type 0
+Reader A = List ℕ → Option (A × List ℕ)
+
+unfoldable pub and_then : {A B : Type 0} → Option A → (A → Option B) → Option B
+and_then none next = none
+and_then (some x) next = next x
+
+unfoldable pub after : (start text : List ℕ) → Option (List ℕ)
+after [] text = some text
+after (x ∷ xs) [] = none
+after (x ∷ xs) (y ∷ ys) = cond (eqb x y) (after xs ys) none
+
+-- one byte of p or more, as many as there are
+unfoldable pub run : (p : ℕ → Bool) → Reader (List ℕ)
+run p text = elim (taken p text) [ [] ↦ none | x ∷ xs ↦ some (x ∷ xs, left p text) ]
+
+unfoldable pub digit : Reader ℕ
+digit [] = none
+digit (x ∷ xs) = cond (is_digit x) (some (x - 48, xs)) none
+
+unfoldable pub version : Reader (ℕ × ℕ)
+version text = and_then (after [ 72, 84, 84, 80, 47 ] text) λ major.
+    and_then (digit major)
+      λ a. and_then (after [ 46 ] a.1) λ minor. and_then (digit minor) λ b. some ((a.0, b.0), b.1)
+
+unfoldable pub field_line : Reader Field
+field_line text = and_then (run is_tchar text) λ name. and_then (after [ colon ] name.1) λ line.
+    and_then (after crlf (left is_field_byte line))
+      λ rest. some (record { name = name.0; value = trimmed (taken is_field_byte line) }, rest)
+
+-- no fields, if the line is empty, and otherwise what the other reader gives
+unfoldable pub unless_empty :
+    Option (List ℕ) → Option (List Field × List ℕ) → Option (List Field × List ℕ)
+unless_empty (some rest) fields = some ([], rest)
+unless_empty none fields = fields
+
+-- The field lines and the empty line after them, if there are at most so many.
+unfoldable pub field_lines : (most : ℕ) → Reader (List Field)
+field_lines zero text = unless_empty (after crlf text) none
+field_lines (suc most) text = unless_empty (after crlf text) (
+    and_then (field_line text)
+      λ first. and_then (field_lines most first.1) λ later. some (first.0 ∷ later.0, later.1))
+
+-- A field line has at least one byte, so there are no more of them than bytes.
+unfoldable pub head : Reader Head
+head text = and_then (run is_tchar text) λ method. and_then (after [ space ] method.1) λ a.
+    and_then (run is_vchar a) λ target. and_then (after [ space ] target.1) λ b.
+      and_then (version b) λ v. and_then (after crlf v.1) λ c.
+        and_then (field_lines (length c) c) λ fields.
+          some
+            (record {
+              method = method.0;
+              target = target.0;
+              major = v.0.0;
+              minor = v.0.1;
+              fields = fields.0;
+            },
+              fields.1)
+
+-- For a text that is written out, `head` computes under this list.
+pub unfolding computes = (head, field_lines, field_line, unless_empty, version, digit, run, after,
+    and_then, trimmed, taken, left, is_tchar, is_field_byte, is_field_vchar, is_blank)

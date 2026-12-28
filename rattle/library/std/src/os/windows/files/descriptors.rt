@@ -12,7 +12,7 @@ use crate::os::windows::handle::descriptor_of;
 use crate::os::windows::kernel32::{CloseHandle, CreatePipe, DuplicateHandle, GetCurrentProcess, GetLastError};
 use crate::os::windows::types::{Handle, SecurityAttributes};
 
-use super::query::handle_unless_socket;
+use super::query::handle_for;
 use super::status::put;
 
 const O_NONBLOCK: u32 = 0o4000;
@@ -31,17 +31,15 @@ fn too_big(handle: Handle) -> bool {
 /// `fcntl(file, F_DUPFD_CLOEXEC, minimum)`: a second descriptor for the same open file (`DuplicateHandle`, the same
 /// access). It shares the file pointer and the locks, as `dup` does, and it is not inheritable. The new number is
 /// whatever Windows gives: `minimum` is not honored (`std` passes 3, and handles start at 4). A descriptor of 0 to 2
-/// can be copied (the standard handle). A socket is `EOPNOTSUPP`: it must not be copied this way (see below).
+/// can be copied (the standard handle). Sockets go through Winsock instead of `DuplicateHandle`.
 #[partial]
 #[unconfined]
 pub unsafe fn fcntl_dupfd_cloexec(file: u32, command: u32, minimum: u32) -> isize {
     let _ = (command, minimum);
-    // A socket is not copied by `DuplicateHandle` (the page: "No error is returned, but the duplicate handle may not be
-    // recognized by Winsock at the target process ... To duplicate a socket handle, use the WSADuplicateSocket
-    // function").
-    // That function is not among the ones that a program may import yet, so a socket answers `EOPNOTSUPP` until the
-    // step of its own that adds `WSADuplicateSocketW` (`std`'s `try_clone` of a socket reaches this call).
-    let handle = match handle_unless_socket(file, EOPNOTSUPP) {
+    if crate::os::windows::net::is_socket(file) {
+        return unsafe { crate::os::windows::net::duplicate_socket(file) };
+    }
+    let handle = match handle_for(file) {
         Ok(handle) => handle,
         Err(errno) => return -(errno as isize),
     };

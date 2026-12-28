@@ -179,7 +179,12 @@ fn a_walk_handed_more_depth_than_there_is_stack_does_not_overflow_it() {
 /// A goal that holds a long numeral is told, as not shown, on a stack that has no room for a frame at each of its links.
 #[test]
 fn a_goal_with_a_long_numeral_is_read_in_a_loop() {
-    const ROOM: usize = 192 << 20;
+    // (Three walks still go one frame down for each link while the goal is worded: `Machine::as_computed`
+    // (`antt-values/src/read.rs`), `Writer::new_term` (`antt-values/src/write.rs`) and, deepest,
+    // `termmap::map_nodes_remembering` (`antt-elab/src/elab/termmap.rs`). On Linux 128 MiB is too little for 300,000
+    // links and 192 MiB is enough. On Windows (MSVC) the frames are bigger and 192 MiB is not enough: the run then
+    // ends at the stack limit and the goal is shown as "…". So the room doubles there.)
+    const ROOM: usize = if cfg!(windows) { 384 << 20 } else { 192 << 20 };
     super::clauses_depth::on_a_stack_of(ROOM, || {
         let limits = antt_terms::store::Limits::on(StackBudget::at_thread_entry(ROOM));
         let text = format!("{DATA}c : P (suc 300000)\nc = ?\n");

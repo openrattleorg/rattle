@@ -24,11 +24,25 @@ PAIRS = {
     "strings": ("env/strings.rt", "env/strings.windows.rt"),
     "lookup": ("net/lookup.rt", "net/lookup.windows.rt"),
     "settings": ("net/dns/settings.rt", "net/dns/settings.windows.rt"),
+    "signal": ("signal.rt", "signal.windows.rt"),
+    "control": ("fs/control.rt", "fs/control.windows.rt"),
 }
 
 # What the interfaces of a pair may differ in: (pair, a line of the original, its line in the twin, the reason).
 # An empty twin line means the line is gone. Lines that are only comments are not part of an interface.
 INTERFACE_DIFFERENCES = {
+    "control": [
+        ("use crate::fs::{AsPath, File, Metadata, OpenOptions, Permissions};",
+         "use crate::fs::{AsPath, File, Metadata, OpenOptions, Permissions, metadata};", "copy asks the size of the target"),
+        ("use crate::fs::system::to_unit;", "use crate::fs::system::{to_string, to_unit};", "copy makes the paths that Windows takes"),
+    ],
+    "signal": [
+        ('use core::marker::Model;\nuse core::mem::ManuallyDrop;\nuse crate::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};\nuse crate::os::linux;\nuse crate::thread;\nconst SIG_BLOCK: u32 = 0;\nconst NEW_DESCRIPTOR: u32 = 0xffff_ffff;\nconst SFD_CLOEXEC: u32 = 0x8_0000;', '', 'the signalfd, the signal mask and the check for a started thread are gone'),
+        ('', 'use core::sync::atomic::{AtomicU32, Ordering};\nuse crate::os::windows::error::errno_of;\nuse crate::os::windows::kernel32::{GetLastError, SetConsoleCtrlHandler};\nuse crate::sync::futex;\nconst CTRL_C_EVENT: u32 = 0;\nconst CTRL_BREAK_EVENT: u32 = 1;\nconst CTRL_CLOSE_EVENT: u32 = 2;\nstatic WANTED: AtomicU32 = AtomicU32::new(0);\nstatic PENDING: AtomicU32 = AtomicU32::new(0);\nstatic ARRIVALS: AtomicU32 = AtomicU32::new(0);\nstatic NEVER: AtomicU32 = AtomicU32::new(0);\nconst NOT_YET: u32 = 0;\nconst ADDING: u32 = 1;\nconst ADDED: u32 = 2;\nstatic HANDLER: AtomicU32 = AtomicU32::new(NOT_YET);\nfn event_of(signal: Signal) -> Option<u32>\nfn signal_of(event: u32) -> Option<Signal>\nextern "win64" fn on_event(event: u32) -> i32\n#[unconfined]\nfn install() -> io::Result<()>', 'the console handler, its state and the helpers that read it are new'),
+        ("pub struct Signals(OwnedFd);\nimpl Model for Signals {\n    ghost Value = { ℕ };\n    ghost Signals = { λ file. file.descriptor };\nimpl Drop for Signals {\n    #[partial]\n    #[never_panics]\n    #[unconfined]\n    fn drop(&mut self);\n}\nimpl AsFd for Signals {\n    fn as_fd(&self) -> BorrowedFd<'_>\n}\nimpl AsRawFd for Signals {\n    fn as_raw_fd(&self) -> RawFd\n}", '#[derive(Drop)]\npub struct Signals {\n    events: u32,', 'a subscription is a set of events, not a descriptor, so there is no `Model`, `Drop` body, `AsFd` or `AsRawFd`'),
+        ('        always io { specs.io.Own (specs.signals.IsSubscribing signals.now io.old) io.log }\n        ensures io { specs.signals.Subscribes signals.now io.old io.new result }\n    {\n        always io { specs.io.Own (specs.signals.IsWaiting self.now io.old) io.log }\n        ensures io { (it : specs.signals.IsWaiting self.now io.old io.new) × specs.signals.Gives it.last.call result }\n    {\n        always io { specs.io.Own (specs.linux.Appends (specs.signals.closing self) io.old) io.log }\n        ensures io { specs.signals.Answers (specs.signals.closing self) io.old io.new result }\n    {', '', 'the clauses about the log of Linux system calls do not hold for Windows'),
+        ('#[never_panics]\nfn set_of(signals: &[Signal]) -> [u8; 8]\n    ensures value { result ≡ specs.signals.as_bytes (specs.signals.bits signals.now) }\n    ensures allowed { specs.linux.may_start "rt_sigprocmask_block" [ result ] ≡ true }\n{', '', '`set_of` makes the signal mask of Linux and is gone'),
+    ],
     "env": [
         ("    pub const FAMILY: &str = \"unix\";", "    pub const FAMILY: &str = \"windows\";", "the constants of the target"),
         ("    pub const OS: &str = \"linux\";", "    pub const OS: &str = \"windows\";", "the constants of the target"),
@@ -37,6 +51,7 @@ INTERFACE_DIFFERENCES = {
         ("    pub const DLL_SUFFIX: &str = \".so\";", "    pub const DLL_SUFFIX: &str = \".dll\";", "the constants of the target"),
         ("    pub const EXE_EXTENSION: &str = \"\";", "    pub const EXE_EXTENSION: &str = \"exe\";", "the constants of the target"),
         ("    pub const EXE_SUFFIX: &str = \"\";", "    pub const EXE_SUFFIX: &str = \".exe\";", "the constants of the target"),
+        ("const NAMES_HAVE_SIGNS: bool = true;", "const NAMES_HAVE_SIGNS: bool = false;", "a name ends at the first `=` after its first byte"),
         ("", "use crate::os::windows::env::{environment, inputs};", "the twin reads `inputs::ensure` and compares names"),
         ("fn after_name(mut name: &[u8], mut entry: &'static [u8]) -> Option<&'static [u8]>", "fn after_name(name: &[u8], entry: &'static [u8]) -> Option<&'static [u8]>", "private; the twin does not walk `name` and `entry` away"),
     ],
@@ -44,19 +59,11 @@ INTERFACE_DIFFERENCES = {
         ("", "use crate::os::windows::net::{names, resolve};", "the hosts file's place, and which names are `localhost`"),
     ],
     "settings": [
-        ("use crate::fs;", "", "of_system no longer reads /etc/resolv.conf, and an interface is not named by a file"),
+        ("use crate::fs;", "", "of_system no longer reads /etc/resolv.conf"),
         ("use crate::io::{self, ErrorKind};", "use crate::io;", "ErrorKind was for the missing resolv.conf"),
-        ("use crate::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, parse};",
-         "use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, parse};", "of_system makes an IPv6 server"),
         ("", "use crate::os::windows::net::resolve;", "of_system asks Windows for the servers"),
-        ("use crate::string::String;", "", "index_of_name built a path"),
-        ("#[partial]", "", "index_of_name is gone with /sys/class/net"),
-        ("#[never_panics]", "", "index_of_name is gone with /sys/class/net"),
-        ("#[unconfined]", "", "index_of_name is gone with /sys/class/net"),
-        ("fn index_of_name(name: &str) -> Option<u32>", "", "there is no /sys/class/net on Windows"),
     ],
     "strings": [
-        ("", "use crate::vec::Vec;", "temp_dir builds a buffer"),
         ("", "use crate::os::windows::env::buffers::next_size;", "temp_dir's buffer grows by `next_size`, which ends"),
         ("", "use crate::os::windows::kernel32::GetTempPathW;", "temp_dir calls GetTempPathW"),
         ("", "use crate::os::windows::wide::from_wide_lossy;", "temp_dir turns UTF-16 into UTF-8"),
@@ -70,7 +77,7 @@ INTERFACE_DIFFERENCES = {
          "    ghost SplitPaths = { λ rest owes. specs.env.bytes_of (Some rest) };", "the model of the private fields"),
     ],
 }
-KEYWORD = re.compile(r"^\s*(pub\s+)?(const\s+)?(unsafe\s+)?fn\b")
+KEYWORD = re.compile(r"^\s*(pub\s+)?(const\s+)?(unsafe\s+)?(extern\s+\"[^\"]*\"\s+)?fn\b")
 
 
 def read(path):
@@ -90,6 +97,9 @@ def interface(text):
             while True:
                 out.append(lines[i])
                 if lines[i].count("{") > lines[i].count("}"):
+                    break
+                if lines[i].rstrip().endswith(";"):
+                    # A function without a body (`fn drop(&mut self);`): its header ends here.
                     break
                 i += 1
             if lines[i].strip() != "{":

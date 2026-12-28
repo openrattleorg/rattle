@@ -1,0 +1,397 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Small runs, and what the model says of each. Each rule has a run that it allows and one that it
+-- stops.
+from Prim.Native.Nat use ℕ, ◌*◌
+from WinUser.Api use Api
+from WinUser.Bytes use
+    Entry, areBytes, at, erase, find, getOr, has, holds, isEmpty, isEnvironment, isSome, isText,
+    larger, mapSome, number, ones32, ones64, roundUp, sameBool, sameList, textLength, within
+from WinUser.Check use
+    accepts, allSockets, argNumber, argPointed, behindFits, countOf, countedEntry, extentBytes,
+    fillFits, filled, fitsNeed, handleFits, infoBytes, isBad, isCode, isFixed, isIo, isNoHandle,
+    lacksHandle, numberOf, outputFits, outputsFit, outputsNamed, paramFits, paramsFit, pointedOf,
+    polledFits, reading, replyFits
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Reply
+from WinUser.State use
+    addHandle, addRegion, apart, apartFromAll, dropClosing, dropFreeing, dropThread, findClosing,
+    findOpen, findThread, handlesIn, inUse, inWinsock, initial, isClose, isClosing, isFreeing,
+    isHandle, isOpen, isRegion, isSocket, isStandard, isUsable, isWinsock, isWinsockCall, newThread,
+    noSockets, regionOf, setFlags, setThread, socketsIn, startClosing, startFreeing, usedBy, uses
+from WinUser.Step use
+    Event, Impossible, Outcome, Undefined, addFact, agrees, allows, andThen, beginBy, beginFrom,
+    beginIn, checked, endClose, enterCall, failureEffect, finishAs, finishCall, finishOf,
+    firstNumber, giveCopy, giveFact, giveFactAs, giveHandle, givePipe, giveRegion, giveStandard,
+    giveStandardAs, giveThread, inheritsOf, isStandardHandle, leaveAs, leaveCall, makesThread,
+    mayEndWith, needsNoStartup, newHandle, onBegin, onFinish, onLeave, onStart, returned, run,
+    startCall, startClose, startEffect, startFlags, startFree, step, successEffect, tellFlags,
+    undoClose, winsockReady, withHandles, withRegions, written
+from native.List use replicate
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- An outcome without its state.
+data Verdict : Type 0 where
+  allowed : Verdict
+  undefined : Undefined → Verdict
+  impossible : Impossible → Verdict
+
+abbrev verdict : Outcome → Verdict
+verdict (Outcome.next _) = Verdict.allowed
+verdict (Outcome.undefined why) = Verdict.undefined why
+verdict (Outcome.impossible why) = Verdict.impossible why
+
+abbrev join : List (List Event) → List Event
+join [] = []
+join (l ∷ rest) = l ++ join rest
+
+abbrev go : List (List Event) → Outcome
+go l = run initial (join l)
+
+abbrev verdicts : List (List (List Event)) → List Verdict
+verdicts [] = []
+verdicts (l ∷ rest) = verdict (go l) ∷ verdicts rest
+
+abbrev a : ℕ → Arg
+a x = Arg.num x
+
+-- `C` as a UTF-16 text.
+abbrev path : Arg
+path = Arg.bytes [ 67, 0, 0, 0 ]
+
+-- The byte `x`, then zeros, as 8 or 4 bytes.
+abbrev quad : ℕ → List ℕ
+quad x = [ x, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev dword : ℕ → List ℕ
+dword x = [ x, 0, 0, 0 ]
+
+abbrev put : ℕ → List ℕ → Entry (List ℕ)
+put i b = record { key = i; value = b }
+
+abbrev gives : ℕ → List (Entry (List ℕ)) → Reply
+gives r l = record { result = r; outputs = l; behind = [] }
+
+-- A call of the first thread, and its return.
+abbrev call : Api → List Arg → Reply → List Event
+call api args reply = [ Event.start 0 api args, Event.finish 0 reply ]
+
+unfolding model = (isSome, getOr, mapSome, isEmpty, holds, sameBool, sameList, erase, larger,
+    number, areBytes, textLength, isText, isEnvironment, within, at, find, has, roundUp, numberOf,
+    pointedOf, argNumber, argPointed, extentBytes, isFixed, accepts, isIo, isNoHandle, fitsNeed,
+    handleFits, lacksHandle, allSockets, paramFits, paramsFit, countOf, reading, isBad, isCode,
+    infoBytes, fillFits, countedEntry, polledFits, filled, outputFits, outputsFit, outputsNamed,
+    behindFits, replyFits, row, newThread, initial, isSocket, isStandard, isWinsock, isHandle,
+    isUsable, isClosing, findOpen, isOpen, addHandle, startClosing, dropClosing, findClosing,
+    setFlags, noSockets, apart, apartFromAll, isRegion, addRegion, regionOf, startFreeing,
+    dropFreeing, isFreeing, findThread, setThread, dropThread, socketsIn, handlesIn, isClose, uses,
+    usedBy, inUse, isWinsockCall, inWinsock, andThen, firstNumber, isStandardHandle, startClose,
+    startFree, startFlags, startEffect, needsNoStartup, winsockReady, enterCall, startCall, onStart,
+    inheritsOf, newHandle, withHandles, giveHandle, written, checked, addFact, giveFactAs, giveFact,
+    giveStandardAs, giveStandard, allows, agrees, giveCopy, endClose, undoClose, tellFlags,
+    withRegions, giveRegion, givePipe, successEffect, failureEffect, leaveCall, returned,
+    giveThread, finishAs, finishCall, finishOf, onFinish, makesThread, beginFrom, beginIn, beginBy,
+    onBegin, leaveAs, onLeave, step, run, mayEndWith, replicate)
+
+abbrev openFile : (handle : ℕ) → List Event
+openFile handle =
+    call Api.CreateFileW [ path, a 0x80000000, a 7, Arg.null, a 3, a 0, a 0 ] (gives handle [])
+
+abbrev close : (handle : ℕ) → List Event
+close handle = call Api.CloseHandle [ a handle ] (gives 1 [])
+
+handles :
+    verdicts [
+      [ openFile 8, close 8 ],
+      [ openFile 8, openFile 12, close 8, openFile 8 ],
+      -- A number that is in use is not given again, and a handle is a multiple of 4.
+      [ openFile 8, openFile 8 ],
+      [ openFile 9 ],
+      -- A closed handle is not to be used, nor one that Windows never gave.
+      [ openFile 8, close 8, close 8 ],
+      [ close 8 ],
+      -- A failure (all ones) opens nothing.
+      [ openFile ones64, close ones64 ],
+      -- `CloseHandle` is not for sockets, and `closesocket` is for them alone.
+      [ openFile 8,
+          call Api.WSAStartup [ a 0x202, Arg.room 408 ] (gives 0 [ put 1 (replicate 408 0) ]),
+          call Api.closesocket [ a 8 ] (gives 0 []) ],
+    ]
+    ≡ [ allowed, allowed, impossible Impossible.notNew, impossible Impossible.notNew,
+        undefined Undefined.arguments, undefined Undefined.arguments, undefined Undefined.arguments,
+        undefined Undefined.arguments ]
+unfolding model
+handles = refl
+
+-- The first thread starts another, which has the number 1.
+abbrev twoThreads : List Event
+twoThreads = [ Event.start 0 Api.CreateThread [ Arg.null, a 262144, a 4096, a 0, a 0, Arg.null ],
+    Event.begin 1 (some 0), Event.finish 0 (gives 16 []) ]
+
+threads :
+    verdicts [
+      [ twoThreads ],
+      -- It may also start only once the call has returned.
+      [ call Api.CreateThread [ Arg.null, a 262144, a 4096, a 0, a 0, Arg.null ] (gives 16 []),
+          [ Event.begin 1 none ] ],
+      -- But not twice, nor if the call then fails.
+      [ twoThreads, [ Event.begin 2 none ] ],
+      [
+        [ Event.start 0 Api.CreateThread [ Arg.null, a 0, a 4096, a 0, a 0, Arg.null ],
+            Event.begin 1 (some 0), Event.finish 0 (gives 0 []) ],
+      ],
+      -- While one thread closes 8, Windows may give 8 to the other before the close returns.
+      [ openFile 8, twoThreads, [ Event.start 0 Api.CloseHandle [ a 8 ],
+            Event.start 1 Api.CreateFileW [ path, a 0, a 7, Arg.null, a 3, a 0, a 0 ],
+            Event.finish 1 (gives 8 []), Event.finish 0 (gives 1 []) ],
+          call Api.FlushFileBuffers [ a 8 ] (gives 0 []) ],
+      -- The other thread may close its new 8 before the first close returns.
+      [ openFile 8, twoThreads, [ Event.start 0 Api.CloseHandle [ a 8 ],
+          Event.start 1 Api.CreateFileW [ path, a 0, a 7, Arg.null, a 3, a 0, a 0 ],
+          Event.finish 1 (gives 8 []), Event.start 1 Api.CloseHandle [ a 8 ],
+          Event.finish 0 (gives 1 []), Event.finish 1 (gives 1 []) ] ],
+      -- But not the 8 that is closing already.
+      [ openFile 8, twoThreads, [ Event.start 0 Api.CloseHandle [ a 8 ],
+          Event.start 1 Api.CloseHandle [ a 8 ] ] ],
+      -- Closing a handle under a call of another thread is not covered.
+      [ openFile 8, twoThreads, [ Event.start 1 Api.FlushFileBuffers [ a 8 ],
+          Event.start 0 Api.CloseHandle [ a 8 ] ] ],
+      -- A thread is in one call at a time.
+      [ [ Event.start 0 Api.Sleep [ a 1 ], Event.start 0 Api.Sleep [ a 1 ] ] ],
+    ]
+    ≡ [ allowed, allowed, impossible Impossible.thread, impossible Impossible.outcome, allowed,
+        allowed, undefined Undefined.arguments, undefined Undefined.handleInUse,
+        undefined Undefined.thread ]
+unfolding model
+threads = refl
+
+abbrev readFile : (asked : ℕ) (reply : Reply) → List Event
+readFile asked reply = call Api.ReadFile [ a 8, Arg.room 4, a asked, Arg.room 4, Arg.null ] reply
+
+buffers :
+    verdicts [
+      [ openFile 8, readFile 4 (gives 1 [ put 1 [ 1, 2 ], put 3 [ 2, 0, 0, 0 ] ]) ],
+      -- The room is as large as the count says.
+      [ openFile 8, readFile 5 (gives 0 []) ],
+      -- Windows says that it read 3 bytes and wrote 2, read more than asked, or wrote past the end.
+      [ openFile 8, readFile 4 (gives 1 [ put 1 [ 1, 2 ], put 3 [ 3, 0, 0, 0 ] ]) ],
+      [ openFile 8, readFile 4 (gives 1 [ put 1 [ 1, 2, 3, 4 ], put 3 [ 5, 0, 0, 0 ] ]) ],
+      [ openFile 8, readFile 4 (gives 0 [ put 1 [ 1, 2, 3, 4, 5 ] ]) ],
+      -- It writes nothing for a parameter that is no buffer.
+      [ openFile 8, readFile 4 (gives 0 [ put 0 [ 1 ] ]) ],
+      -- A file can't be opened for calls that go on after they return.
+      [ call Api.CreateFileW [ path, a 0, a 7, Arg.null, a 3, a 0x40000000, a 0 ] (gives 0 []) ],
+      -- Without a handle the call fails.
+      [ call Api.GetFileType [ a 0 ] (gives 0 []) ],
+      [ call Api.GetFileType [ a 0 ] (gives 1 []) ],
+    ]
+    ≡ [ allowed, undefined Undefined.arguments, impossible Impossible.outputs,
+        impossible Impossible.outputs, impossible Impossible.outputs, impossible Impossible.outputs,
+        undefined Undefined.arguments, allowed, impossible Impossible.outcome ]
+unfolding model
+buffers = refl
+
+abbrev alloc : (size base : ℕ) → List Event
+alloc size base = call Api.VirtualAlloc [ Arg.null, a size, a 0x3000, a 4 ] (gives base [])
+
+abbrev free : (base result : ℕ) → List Event
+free base result = call Api.VirtualFree [ a base, a 0, a 0x8000 ] (gives result [])
+
+memory :
+    verdicts [
+      [ alloc 1 0x10000, alloc 0x10000 0x20000, free 0x10000 1, alloc 1 0x10000 ],
+      -- A mapping has whole pages, begins at a multiple of 64 KiB, and overlaps no other.
+      [ alloc 0x10001 0x10000, alloc 1 0x20000 ],
+      [ alloc 1 0x11000 ],
+      -- Freeing the middle of a mapping has to fail, and freeing what is no mapping is not covered.
+      [ alloc 0x2000 0x10000, free 0x11000 0 ],
+      [ alloc 0x2000 0x10000, free 0x11000 1 ],
+      [ free 0x10000 1 ],
+      [ alloc 1 0x10000, free 0x10000 1, free 0x10000 1 ],
+    ]
+    ≡ [ allowed, impossible Impossible.notNew, impossible Impossible.notNew, allowed,
+        impossible Impossible.outcome, undefined Undefined.notOwned, undefined Undefined.notOwned ]
+unfolding model
+memory = refl
+
+abbrev lastError : (code : ℕ) → List Event
+lastError code = call Api.GetLastError [] (gives code [])
+
+errors :
+    verdicts [
+      [ openFile ones64, lastError 2, lastError 2 ],
+      [ openFile ones64, lastError 0 ],
+      [ openFile ones64, lastError 2, lastError 3 ],
+      [ call Api.SetLastError [ a 7 ] (gives 0 []), lastError 7 ],
+      [ call Api.SetLastError [ a 7 ] (gives 0 []), lastError 8 ],
+      -- It is of the thread.
+      [ twoThreads, openFile ones64, [ Event.start 1 Api.GetLastError [],
+          Event.finish 1 (gives 0 []) ] ],
+    ]
+    ≡ [ allowed, impossible Impossible.changed, impossible Impossible.changed, allowed,
+        impossible Impossible.changed, allowed ]
+unfolding model
+errors = refl
+
+abbrev clock : (count : ℕ) → List Event
+clock count = call Api.QueryPerformanceCounter [ Arg.room 8 ] (gives 1 [ put 0 (quad count) ])
+
+answers :
+    verdicts [
+      [ call Api.GetCurrentProcessId [] (gives 40 []),
+          call Api.GetCurrentProcessId [] (gives 44 []) ],
+      [ call Api.GetStdHandle [ a 0xFFFFFFF5 ] (gives 84 []),
+          call Api.GetConsoleMode [ a 84, Arg.room 4 ] (gives 0 []),
+          call Api.GetStdHandle [ a 0xFFFFFFF5 ] (gives 84 []) ],
+      -- After a standard handle is closed, the same number from `GetStdHandle` gives no right to use it.
+      [ call Api.GetStdHandle [ a 0xFFFFFFF5 ] (gives 84 []), close 84,
+          call Api.GetStdHandle [ a 0xFFFFFFF4 ] (gives 84 []),
+          call Api.GetFileType [ a 84 ] (gives 0 []) ],
+      [ clock 10, clock 10, clock 9, clock 30 ],
+      [ clock 10, clock 8 ],
+    ]
+    ≡ [ impossible Impossible.changed, allowed, undefined Undefined.arguments, allowed,
+        impossible Impossible.changed ]
+unfolding model
+answers = refl
+
+abbrev pipe : List Event
+pipe =
+    call Api.CreatePipe [ Arg.room 8, Arg.room 8, Arg.null, a 0 ]
+      (gives 1 [ put 0 (quad 20), put 1 (quad 24) ])
+
+abbrev flags : (handle value : ℕ) → List Event
+flags handle value =
+    call Api.GetHandleInformation [ a handle, Arg.room 4 ] (gives 1 [ put 1 (dword value) ])
+
+flagsAndPipes :
+    verdicts [
+      [ pipe, flags 20 0, call Api.SetHandleInformation [ a 20, a 1, a 1 ] (gives 1 []), flags 20 1,
+          flags 24 0, close 20, close 24 ],
+      [ pipe, flags 20 1 ],
+      [ call Api.CreatePipe
+            [ Arg.room 8, Arg.room 8, Arg.null, a 0 ]
+            (gives 1 [ put 0 (quad 20), put 1 (quad 20) ]) ],
+      -- A handle whose close failed is not to be used again: the model does not say what became of it.
+      [ pipe, call Api.SetHandleInformation [ a 20, a 2, a 2 ] (gives 1 []),
+          call Api.CloseHandle [ a 20 ] (gives 0 []), flags 20 2 ],
+      [ pipe,
+          call Api.DuplicateHandle
+            [ a ones64, a 20, a ones64, Arg.room 8, a 0, a 0, a 2 ]
+            (gives 1 [ put 3 (quad 28) ]),
+          close 20, close 28 ],
+      -- An answer that may be older than another thread's change is no contradiction.
+      [ pipe, twoThreads, [ Event.start 1 Api.GetHandleInformation [ a 20, Arg.room 4 ],
+            Event.start 0 Api.SetHandleInformation [ a 20, a 1, a 1 ], Event.finish 0 (gives 1 []),
+            Event.finish 1 (gives 1 [ put 1 [ 0, 0, 0, 0 ] ]) ],
+          flags 20 1 ],
+    ]
+    ≡ [ allowed, impossible Impossible.changed, impossible Impossible.notNew,
+        undefined Undefined.arguments, allowed, allowed ]
+unfolding model
+flagsAndPipes = refl
+
+abbrev folder : (room : ℕ) (reply : Reply) → List Event
+folder room reply = call Api.GetCurrentDirectoryW [ a room, Arg.room (2 * room) ] reply
+
+abbrev environment : (pointer : ℕ) → List Event
+environment pointer =
+    call Api.GetEnvironmentStringsW []
+      (record { result = pointer; outputs = []; behind = [ 65, 0, 0, 0, 66, 0, 0, 0, 0, 0 ] })
+
+abbrev giveBack : (pointer : ℕ) → List Event
+giveBack pointer = call Api.FreeEnvironmentStringsW [ a pointer ] (gives 1 [])
+
+texts :
+    verdicts [
+      [ folder 4 (gives 1 [ put 1 [ 67, 0, 0, 0 ] ]) ],
+      -- The room was too small: 9 units are needed.
+      [ folder 4 (gives 9 []) ],
+      [ folder 4 (gives 2 [ put 1 [ 67, 0, 0, 0 ] ]) ],
+      [ environment 4096, giveBack 4096, environment 4096 ],
+      [ environment 4096, environment 4096 ],
+      [ environment 4096, giveBack 4096, giveBack 4096 ],
+    ]
+    ≡ [ allowed, allowed, impossible Impossible.outputs, allowed, impossible Impossible.notNew,
+        undefined Undefined.notOwned ]
+unfolding model
+texts = refl
+
+abbrev startup : List Event
+startup = call Api.WSAStartup [ a 0x202, Arg.room 408 ] (gives 0 [ put 1 (replicate 408 0) ])
+
+abbrev cleanup : List Event
+cleanup = call Api.WSACleanup [] (gives 0 [])
+
+abbrev socket : (s : ℕ) → List Event
+socket s = call Api.WSASocketW [ a 2, a 1, a 6, Arg.null, a 0, a 0x81 ] (gives s [])
+
+abbrev closeSocket : (s result : ℕ) → List Event
+closeSocket s result = call Api.closesocket [ a s ] (gives result [])
+
+-- An entry of `WSAPoll`.
+abbrev entry : (s events revents : ℕ) → List ℕ
+entry s events revents = quad s ++ [ events, 1, revents, 0, 0, 0, 0, 0 ]
+
+abbrev poll : (after : List ℕ) (result : ℕ) → List Event
+poll after result =
+    call Api.WSAPoll [ Arg.cell (entry 200 0 0), a 1, a 0 ] (gives result [ put 0 after ])
+
+sockets :
+    verdicts [
+      [ startup, socket 200, closeSocket 200 0, cleanup ],
+      [ socket 200 ],
+      [ startup, socket 200, cleanup ],
+      [ startup, startup, socket 200, cleanup, closeSocket 200 0, cleanup ],
+      -- A close that would block leaves the socket open.
+      [ startup, socket 200, closeSocket 200 ones32, closeSocket 200 0 ],
+      [ startup, socket 200, poll (entry 200 0 2) 1 ],
+      [ startup, socket 200, poll (entry 200 0 0) 0 ],
+      [ startup, socket 200, poll (entry 200 0 0) 1 ],
+      [ startup, socket 200, poll (entry 204 0 2) 1 ],
+      [ startup, poll (entry 200 0 0) 0 ],
+      -- An entry to skip is marked and not counted.
+      [ startup,
+          call Api.WSAPoll
+            [ Arg.cell (replicate 8 255 ++ replicate 8 0), a 1, a 0 ]
+            (gives 0 [ put 0 (replicate 8 255 ++ [ 0, 0, 4, 0, 0, 0, 0, 0 ]) ]) ],
+    ]
+    ≡ [ allowed, undefined Undefined.winsock, undefined Undefined.winsock, allowed, allowed,
+        allowed, allowed, impossible Impossible.outputs, impossible Impossible.outputs,
+        undefined Undefined.arguments, allowed ]
+unfolding model
+sockets = refl
+
+abbrev timer : List Event
+timer = call Api.CreateWaitableTimerExW [ Arg.null, Arg.null, a 2, a 0x1F0003 ] (gives 32 [])
+
+abbrev wait : (milliseconds result : ℕ) → List Event
+wait milliseconds result = call Api.WaitForSingleObject [ a 32, a milliseconds ] (gives result [])
+
+waits :
+    verdicts [
+      [ timer, wait 5 258, wait ones32 0 ],
+      [ timer, wait ones32 258 ],
+      [ openFile 32, wait 5 0 ],
+      -- The call that ends the process does not return, and its code is what the process may end with.
+      [ call Api.TerminateProcess [ a ones64, a 3 ] (gives 1 []) ],
+    ]
+    ≡ [ allowed, impossible Impossible.result, undefined Undefined.arguments,
+        impossible Impossible.result ]
+unfolding model
+waits = refl
+
+-- The call that ends the process does not return, and its code is what the process may end with.
+endsWith : Outcome → ℕ → Bool
+endsWith (Outcome.next s) code = mayEndWith s code
+endsWith _ _ = false
+
+ending :
+    (endsWith (go [ [ Event.start 0 Api.TerminateProcess [ a ones64, a 3 ] ] ]) 3 ≡ true)
+    × (endsWith (go [ [ Event.start 0 Api.TerminateProcess [ a ones64, a 3 ] ] ]) 0 ≡ false)
+unfolding endsWith model
+ending = (refl, refl)

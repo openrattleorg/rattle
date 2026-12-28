@@ -1,0 +1,49 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A finite global memory of f32 cells (represented as ℕ).
+-- AnTT abstraction of ptx-model/PTXModel/Memory.lean.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- A finite global memory of f32 cells (integer values).
+abbrev pub Memory : Type 0
+Memory = List ℕ
+
+-- Load one cell, returning none for an invalid index.
+pub loadCell : ℕ → Memory → Option ℕ
+loadCell zero (x ∷ _) = some x
+loadCell (suc n) (_ ∷ rest) = loadCell n rest
+loadCell _ [] = none
+
+-- Store one cell without growing the memory.
+pub storeCell : ℕ → ℕ → Memory → Option Memory
+storeCell zero value (_ ∷ rest) = some (value ∷ rest)
+storeCell zero _ [] = none
+storeCell (suc n) value (x ∷ rest) = elim (storeCell n value rest) [
+  | none ↦ none
+  | some tail ↦ some (x ∷ tail)
+]
+storeCell _ _ [] = none
+
+-- Convert an aligned byte address to a cell index.
+pub byteIndex : ℕ → Option ℕ
+byteIndex address = cond (eqb (address % 4) zero) (some (address / 4)) none
+
+-- `ld.global.f32`: aligned global load.
+pub loadF32 : Memory → ℕ → Option ℕ
+loadF32 mem address = elim (byteIndex address) [ none ↦ none | some index ↦ loadCell index mem ]
+
+-- `st.global.f32`: aligned global store, with bounds checking.
+pub storeF32 : Memory → ℕ → ℕ → Option Memory
+storeF32 mem address value = elim (byteIndex address) [
+  | none ↦ none
+  | some index ↦ storeCell index value mem
+]
+
+-- The computational definitions exposed for checked examples.
+pub unfolding MemoryComputes = (loadCell, storeCell, byteIndex, loadF32, storeF32)

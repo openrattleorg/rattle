@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Congruences of constructors, their helpers, and no confusion.
+//! An element of an indexed sort stands with its indices, as one tuple: an equation at one index says too little of the fields without K.
 
 use super::text::*;
 use super::{Gen, Of};
@@ -185,7 +186,7 @@ impl Gen<'_, '_, '_> {
         (self.field_tele(c, &xs), self.sides_at(c, &xs))
     }
 
-    /// The goal `Id Y lhs (c t̄)` from the equations at j and after it.
+    /// The goal `Id Y lhs (c t̄)`, Y being the sort's `whole`, from the equations at j and after it.
     fn congruence(&mut self, it: &Sides, j: usize, goal: &[E; 2], tails: &[(u32, u32)]) -> E {
         if j == it.s.len() {
             return self.refl();
@@ -198,7 +199,7 @@ impl Gen<'_, '_, '_> {
         (moving.t[j], moving.e[j]) = (var(b), var(p));
         let from = if depended_on { j + 1 } else { it.s.len() };
         let (fields, equations) = self.generalized(&mut moving, from, tails);
-        let there = self.con(it.c, std::mem::take(&mut moving.t));
+        let there = self.whole_con(it.c, std::mem::take(&mut moving.t));
         drop(moving);
         let mut done = it.clone();
         (done.t[j], done.e[j]) = (it.s[j].clone(), self.refl());
@@ -270,9 +271,12 @@ impl Gen<'_, '_, '_> {
             self.v("Y"),
             self.v("lhs"),
             self.data.universe,
-            self.sort(s, &[]),
+            self.whole(s),
         );
-        let (left, right) = (self.con(c, it.s.to_vec()), self.con(c, it.t.clone()));
+        let (left, right) = (
+            self.whole_con(c, it.s.to_vec()),
+            self.whole_con(c, it.t.clone()),
+        );
         let shared = [
             (y, self.universe(universe), whole.clone()),
             (lhs, var(y), left.clone()),
@@ -296,7 +300,7 @@ impl Gen<'_, '_, '_> {
             [] => Tele::new(),
             [c] => {
                 let (mut tele, it) = self.sides(c);
-                let at = self.con(c, it.s.to_vec());
+                let at = self.whole_con(c, it.s.to_vec());
                 tele.push((
                     self.v("e"),
                     self.id(self.data.universe, y.clone(), var(s), at),
@@ -352,22 +356,26 @@ impl Gen<'_, '_, '_> {
             self.data.universe,
         );
         cons.iter().try_for_each(|&c| self.ap(s, c, found))?;
-        let (y, top, high) = (
-            self.sort(s, &[]),
-            self.universe(self.top),
-            self.succ(self.top),
-        );
+        let (y, top, high) = (self.whole(s), self.universe(self.top), self.succ(self.top));
         let [r, a, b, e, w, ways, inner, outer] =
             ["R", "s", "t", "e", "w", "x", "x", "x"].map(|x| self.v(x));
         let between = self.id(universe, y.clone(), var(a), var(b));
-        let rest = pis(&[(e, between.clone())], top.clone());
-        let by_way = self.elim_alone(s, high, lams(&[b], rest.clone()), |g, c| {
+        let from = |g: &mut Self, a: E| {
+            let between = g.id(universe, y.clone(), a, var(b));
+            pis(&[(b, y.clone()), (e, between)], top.clone())
+        };
+        let rest = |g: &mut Self, b: E| {
+            let between = g.id(universe, y.clone(), var(a), b);
+            pis(&[(e, between)], top.clone())
+        };
+        let by_way = self.elim_whole((s, b), high, rest, |g, c| {
             let ((all, xs, _), e) = (g.method(c, "_"), g.v("e"));
             let leaf = vars(&[&xs[..], &[e]].concat());
             lams(&all, lams(&[e], g.follow(&cons, c, var(w), leaf, r)))
         });
-        let from_both = pis(&[(b, y.clone())], rest);
-        let by_case = self.elim_alone(s, high, lams(&[a], from_both.clone()), |g, c| {
+        let by_way = self.on_whole(s, by_way);
+        let from_both = from(self, var(a));
+        let by_case = self.elim_whole((s, a), high, from, |g, c| {
             let ((all, xs, _), [t, e, e2]) = (g.method(c, "_"), ["t", "e", "e"].map(|x| g.v(x)));
             let mut it = g.sides_at(c, &xs);
             let tails = found
@@ -376,7 +384,7 @@ impl Gen<'_, '_, '_> {
                 .find(|it| it.0 == c as u32)
                 .map_or(&[][..], |it| &it.1);
             let (fields, mut given) = g.generalized(&mut it, 0, tails);
-            let (left, right) = (g.con(c, it.s.to_vec()), g.con(c, it.t.clone()));
+            let (left, right) = (g.whole_con(c, it.s.to_vec()), g.whole_con(c, it.t.clone()));
             let ap = found
                 .ap
                 .iter()
@@ -393,6 +401,7 @@ impl Gen<'_, '_, '_> {
                 lams(&[t, e], app(&var(inner), [left, way, var(t), var(e)])),
             )
         });
+        let by_case = self.on_whole(s, by_case);
         let shared = [
             (
                 ways,
@@ -416,8 +425,9 @@ impl Gen<'_, '_, '_> {
         let (mut tele, ty) = (vec![(r, top)], pis(&[(a, y.clone())], from_both));
         let statement = self.put(&format!("{name}.NoConfusion"), true, &tele, ty, body)?;
         let (at, refl) = (app(&self.derived(statement, true), [var(r)]), self.refl());
-        let on_the_diagonal = app(&at, [var(a), var(a), refl.clone()]);
-        let cases = self.elim_alone(s, self.top, lams(&[a], on_the_diagonal.clone()), |g, c| {
+        let on_the_diagonal = |a: E| app(&at, [a.clone(), a, refl.clone()]);
+        let motive = |_: &mut Self, a| on_the_diagonal(a);
+        let cases = self.elim_whole((s, a), self.top, motive, |g, c| {
             let ((all, xs, _), k) = (g.method(c, "_"), g.v("k"));
             lams(
                 &all,
@@ -429,8 +439,8 @@ impl Gen<'_, '_, '_> {
             &format!("{name}.diag"),
             true,
             &tele,
-            on_the_diagonal,
-            app(&cases, [var(a)]),
+            on_the_diagonal(var(a)),
+            self.at_whole(s, &cases, var(a)),
         )?;
         let (goal, start) = (
             app(&at, vars(&[a, b, e])),

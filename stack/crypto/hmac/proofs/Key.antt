@@ -1,0 +1,118 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `HmacSha256::new`: the key made 64 bytes long (K0), and K0 ⊕ ipad and K0 ⊕ opad.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Key {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.hmac.crate.needs {𝓁} as needs
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.hmac.specs use K0, xor_pad
+from Rattle.sha256.specs use Holds as Sha256Holds, sha256
+from RattleLanguage.Target use Target, address_space
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    drop, drop-replicate, ext_get_or, get_elem?, get_elem?-eq-get_or, get_or, get_or-map_of_lt, get_or-set-ne,
+    get_or-set_same, length, length-map, replicate, set
+from native.Nat use mod-eq_of_lt
+from native.Numerals use add-one
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The next index of a loop that stays below 64, on a target of 64 bits.
+next : (t : Target) (i : ℕ) → address_space t ≡ 2 ^ 64 → i < 64 → (i + 1) % address_space t ≡ suc i
+next t i wide small = rw wide (mod-eq_of_lt omega ∙ add-one i)
+
+-- A byte that the code read is the one `get_or` names.
+read : (l : List ℕ) (i v : ℕ) → i < length l → get_elem? l i ≡ some v → get_or l i 0 ≡ v
+read l i v inside is = some-injective _ _ (sym (get_elem?-eq-get_or l 0 inside) ∙ is)
+
+-- Byte i of K0 ⊕ pad, written after the bytes before it.
+pad-step : (P k : List ℕ) (i x pad n : ℕ)
+    → length P ≡ 64
+    → length k ≡ 64
+    → i < 64
+    → n ≡ suc i
+    → get_elem? k i ≡ some x
+    → ((j : ℕ) → j < i → get_or P j 0 ≡ bit_xor (get_or k j 0) pad)
+    → (j : ℕ) → j < n → get_or (set P i (bit_xor x pad)) j 0 ≡ bit_xor (get_or k j 0) pad
+pad-step P k i x pad n lenP lenk small step at before j below =
+    let x-is : get_or k i 0 ≡ x = read k i x (omega (lenk, small)) at in
+    elim (same_or_not j i) [
+      | inl here ↦
+          rw here (get_or-set_same P i (bit_xor x pad) 0 (omega (lenP, small)) ∙ ap (λ y. bit_xor y pad) (sym x-is))
+      | inr other ↦
+          get_or-set-ne P i j (bit_xor x pad) 0 (λ e. other (sym e)) ∙ before j (omega (step, below, other))
+    ]
+
+-- Once all 64 bytes are written, the list is K0 ⊕ pad.
+pad-all : (P k : List ℕ) (pad : ℕ)
+    → length P ≡ 64
+    → length k ≡ 64
+    → ((j : ℕ) → j < 64 → get_or P j 0 ≡ bit_xor (get_or k j 0) pad)
+    → P ≡ xor_pad pad k
+pad-all P k pad lenP lenk each =
+    ext_get_or 0 P (xor_pad pad k) (lenP ∙ sym lenk ∙ sym (length-map k (λ b. bit_xor b pad)))
+      (λ j below.
+        each j (omega (lenP, below))
+        ∙ sym (get_or-map_of_lt k 0 0 j (λ b. bit_xor b pad) (omega (lenP, lenk, below))))
+
+-- One more byte of K0 ⊕ ipad and of K0 ⊕ opad.
+pub impl-HmacSha256-new-loop-i-preserved : needs.impl-HmacSha256-new-loop-i-preserved-goal
+impl-HmacSha256-new-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let small : i < 64 = known.loop-i-test.is in
+    let step = next known.target i known.wide_words.address_space small in
+    let k = known.if-len-gt64.k in
+    let lenk = known.ranges-if-len-gt64.k-length in
+    let x = known.element-k.value in
+    (pad-step known.loop-i.ipad k i x 0x36 _ known.ranges-loop-i.ipad-length lenk small step known.element-k.is
+        known.loop-i.invariant.0,
+      pad-step known.loop-i.outer_pad k i x 0x5c _ known.ranges-loop-i.outer_pad-length lenk small step
+        known.element-k.is known.loop-i.invariant.1)
+
+-- The key made 64 bytes long, K0 ⊕ ipad read by the inner hash, and K0 ⊕ opad kept.
+pub impl-HmacSha256-new-returns : needs.impl-HmacSha256-new-returns-goal
+impl-HmacSha256-new-returns known =
+    let key = known.args.key.now in
+    let k = known.if-len-gt64.k in
+    let lenk : length k ≡ 64 = known.ranges-if-len-gt64.k-length in
+    let at-end : known.loop-i.i ≡ 64 = omega (known.loop-i-test.is, known.loop-i.is-between) in
+    let pick = λ (b : Bool). cond b (sha256 key ++ replicate 32 0) (key ++ replicate (64 - length key) 0) in
+    -- Steps 1 to 3 of FIPS 198-1: a longer key is hashed and followed by zeros, a shorter one by zeros.
+    let k-is : k ≡ K0 key = elim known.if-len-gt64.branch [
+      | inl way ↦
+          let longer : ltb 64 (length key) ≡ true =
+            (ltb-eq-true_iff 64 (length key)).1 (omega (way.if-len-gt64.is, known.len.ensures.value)) in
+          way.k-is ∙ way.checked_subslice.ensures.picks.1
+          ∙ ap (λ h. h ++ drop 32 (replicate 64 0)) (way.copy_from_slice.ensures.value ∙ way.sha256-h.ensures.value)
+          ∙ ap (λ z. sha256 key ++ z) (drop-replicate 32 64 0)
+          ∙ sym (ap pick longer)
+      | inr way ↦
+          let len-is : way.len-else-len-gt64.result ≡ length key = way.len-else-len-gt64.ensures.value in
+          let shorter : ltb 64 (length key) ≡ false =
+            (ltb-eq-false_iff 64 (length key)).1 (omega (way.if-len-gt64.is, known.len.ensures.value)) in
+          way.k-is ∙ way.checked_subslice-else-len-gt64.ensures.picks.1
+          ∙ ap (λ h. h ++ drop way.len-else-len-gt64.result (replicate 64 0))
+              way.copy_from_slice-else-len-gt64.ensures.value
+          ∙ ap (λ n. key ++ drop n (replicate 64 0)) len-is
+          ∙ ap (λ z. key ++ z) (drop-replicate (length key) 64 0)
+          ∙ sym (ap pick shorter)
+    ] in
+    let ipad-is : known.loop-i.ipad ≡ xor_pad 0x36 (K0 key) =
+      pad-all known.loop-i.ipad k 0x36 known.ranges-loop-i.ipad-length lenk
+        (λ j below. known.loop-i.invariant.0 j (omega (below, at-end)))
+      ∙ ap (xor_pad 0x36) k-is in
+    let opad-is : known.loop-i.outer_pad ≡ xor_pad 0x5c (K0 key) =
+      pad-all known.loop-i.outer_pad k 0x5c known.ranges-loop-i.outer_pad-length lenk
+        (λ j below. known.loop-i.invariant.1 j (omega (below, at-end)))
+      ∙ ap (xor_pad 0x5c) k-is in
+    let S = known.borrow-update.new in
+    (subst (λ P. Sha256Holds S.state S.buf S.len P) (ipad-is ∙ sym (append-nil _))
+        (known.update.ensures.value [] known.new-inner.ensures.value),
+      opad-is)

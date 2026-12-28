@@ -3,7 +3,9 @@
 
 use crate::fixture::{accepted, core, core_listing, listing, resolve};
 use limits::Limit;
-use resolve::{BuildTarget, Error, ImplError, Interface};
+use resolve::{
+    BuildTarget, Error, Expectation, ForeignError, ImplError, Interface, test_expectation,
+};
 
 fn assert_refused(text: &str, expected: Error) {
     let (_definitions, errors) = resolve("app", text, &[core()]);
@@ -140,6 +142,12 @@ fn a_variant_is_as_visible_as_its_enum() {
 }
 
 #[test]
+fn a_repr_is_not_both_rusts_and_cs() {
+    assert_refused("#[repr(Rust, C)] struct S;", Error::Unsupported(resolve::Feature::Repr));
+    assert_refused("#[repr(u8, Rust)] enum E { A }", Error::Unsupported(resolve::Feature::Repr));
+}
+
+#[test]
 fn a_list_attribute_takes_no_value() {
     assert_refused("#[repr = \"C\"] struct S;", Error::MalformedAttribute);
     assert_refused("#[derive = \"Clone\"] struct S;", Error::MalformedAttribute);
@@ -270,6 +278,228 @@ fn cyclic_constants() {
     assert_accepted("const A: u8 = B + B; const B: u8 = C; const C: u8 = 1;");
 }
 
+/// Each text in `cyclic` has a constant `A` that names itself in one position, as Rust does when it reports
+/// a cycle. Each `B` in `acyclic` is a constant that doesn't name `A`, so the same position is no cycle.
+/// This reports every text that goes wrong, not only the first.
+fn assert_cyclic_and_not(cyclic: &[&str], acyclic: &[&str]) {
+    let mut wrong = Vec::new();
+    for text in cyclic {
+        let (_definitions, errors) = resolve("app", text, &[core()]);
+        if errors.first().map(|it| it.error) != Some(Error::CyclicConstant) {
+            wrong.push(format!("not refused: {text}"));
+        }
+    }
+    for text in acyclic {
+        if !resolve("app", text, &[core()]).1.is_empty() {
+            wrong.push(format!("refused: {text}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn cyclic_constants_through_control_flow() {
+    assert_cyclic_and_not(
+        &[
+            "const A: u8 = { return A; };",
+            "const A: u8 = { let _ = A..1u8; 1 };",
+            "const A: u8 = { let _ = 1u8..=A; 1 };",
+            "const A: u8 = { let _ = A?; 1 };",
+            "const A: u8 = { let _ = A.await; 1 };",
+            "const A: u8 = do { A } finally { };",
+            "const A: u8 = do { 1 } finally { A; };",
+            "const A: u8 = { for _ in A..1u8 { } 1 };",
+            "const A: u8 = { for _ in 0..1u8 { A; } 1 };",
+        ],
+        &[
+            "const B: u8 = 1; const A: u8 = { return B; };",
+            "const B: u8 = 1; const A: u8 = { let _ = B..1u8; let _ = 1u8..=B; 1 };",
+            "const B: u8 = 1; const A: u8 = { let _ = B?; let _ = B.await; 1 };",
+            "const B: u8 = 1; const A: u8 = do { B } finally { B; };",
+            "const B: u8 = 1; const A: u8 = { for _ in B..2u8 { B; } 1 };",
+        ],
+    );
+}
+
+#[test]
+fn cyclic_constants_through_places_and_calls() {
+    assert_cyclic_and_not(
+        &[
+            "const A: u8 = { let _ = &raw const A; 1 };",
+            "const A: u8 = { let _ = &raw mut A; 1 };",
+            "const A: u8 = { let _ = [0u8; A as usize]; 1 };",
+            "const A: u8 = { let mut x = [0u8; 1]; x[A as usize] = 1; x[0] };",
+            "const B: u8 = A; const A: u8 = { let mut x = [0u8; 1]; x[B as usize] = 1; x[0] };",
+            "struct S { x: u8 } const A: S = S { x: 1, ..A };",
+            "const A: fn() -> u8 = A();",
+        ],
+        &[
+            "const B: u8 = 1; const A: u8 = { let _ = &raw const B; 1 };",
+            "const B: u8 = 1; const A: u8 = { let _ = [0u8; B as usize]; 1 };",
+            "const B: u8 = 1; const A: u8 = { let mut x = [0u8; 1]; x[B as usize] = 1; x[0] };",
+            "struct S { x: u8 } const B: S = S { x: 1 }; const A: S = S { x: 1, ..B };",
+            "fn one() -> u8 { 1 } const B: fn() -> u8 = one; const A: u8 = B();",
+        ],
+    );
+}
+
+#[test]
+fn cyclic_constants_through_generic_arguments() {
+    assert_cyclic_and_not(
+        &[
+            "fn f<const N: usize>() -> u8 { 0 } const A: u8 = f::<{A}>();",
+            "fn f<const N: usize>() -> u8 { 0 } const A: usize = f::<A>() as usize;",
+            "struct S<const N: usize>(u8); const A: u8 = S::<A>(0).0;",
+            "struct S<const N: usize> { x: u8 } const A: u8 = S::<{A}> { x: 1 }.x;",
+            "struct S; impl S { fn m<const N: usize>(&self) -> u8 { 0 } } const A: u8 = S.m::<{A}>();",
+            "struct S<const N: usize>(u8); const A: u8 = { let _: S<A> = S(0); 1 };",
+        ],
+        &[
+            "fn f<const N: usize>() -> u8 { 0 } const B: usize = 1; const A: u8 = f::<{B}>();",
+            "fn f<const N: usize>() -> u8 { 0 } const B: usize = 1; const A: u8 = f::<B>();",
+            "struct S<const N: usize>(u8); const B: usize = 1; const A: u8 = S::<B>(0).0;",
+            "struct S<const N: usize> { x: u8 } const B: usize = 1; const A: u8 = S::<B> { x: 1 }.x;",
+            "struct S; impl S { fn m<const N: usize>(&self) -> u8 { 0 } } const B: usize = 1; const A: u8 = S.m::<B>();",
+        ],
+    );
+}
+
+#[test]
+fn cyclic_constants_through_types() {
+    assert_cyclic_and_not(
+        &[
+            "const A: usize = { let _: [u8; A] = [0; 1]; 1 };",
+            "const A: usize = { let _: (u8, &[u8; A]) = (0, &[0; 1]); 1 };",
+            "const A: usize = { let Some(_): Option<[u8; A]> = None else { return 0 }; 1 };",
+            "const A: usize = { let Some(_) = None::<u8> else { return A }; 1 };",
+            "const A: usize = { let _ = 0usize as *const [u8; A]; 1 };",
+            "const A: usize = { let _: &[[u8; A]]; 1 };",
+            "const A: usize = { let _: fn([u8; A]) -> u8; 1 };",
+            "const A: usize = { let _: fn() -> [u8; A]; 1 };",
+            "trait T<const N: usize> {} const A: usize = { let _: &dyn T<A>; 1 };",
+            "trait T<const N: usize> { const K: u8; } const A: usize = { let _ = <[u8; A] as T<1>>::K; 1 };",
+            "trait T<const N: usize> { const K: u8; } const A: usize = { let _ = <u8 as T<A>>::K; 1 };",
+            "trait T { type O; } const A: usize = { let _: &dyn T<O = [u8; A]>; 1 };",
+            "const A: usize = { let _: &dyn FnOnce([u8; A]); 1 };",
+            "const A: usize = { let _: &dyn FnOnce() -> [u8; A]; 1 };",
+        ],
+        &[
+            "const B: usize = 1; const A: usize = { let _: [u8; B] = [0; 1]; 1 };",
+            "const B: usize = 1; const A: usize = { let _: (u8, &[u8; B]) = (0, &[0; 1]); 1 };",
+            "const B: usize = 1; const A: usize = { let Some(_) = None::<u8> else { return B }; 1 };",
+            "const B: usize = 1; const A: usize = { let _ = 0usize as *const [u8; B]; 1 };",
+            "const B: usize = 1; const A: usize = { let _: &[[u8; B]]; 1 };",
+            "const B: usize = 1; const A: usize = { let _: fn([u8; B]) -> [u8; B]; 1 };",
+            "trait T<const N: usize> {} const B: usize = 1; const A: usize = { let _: &dyn T<B>; 1 };",
+            "trait T<const N: usize> { const K: u8; } const B: usize = 1; const A: usize = { let _ = <[u8; B] as T<B>>::K; 1 };",
+            "trait T { type O; } const B: usize = 1; const A: usize = { let _: &dyn T<O = [u8; B]>; 1 };",
+            "const B: usize = 1; const A: usize = { let _: &dyn FnOnce([u8; B]) -> [u8; B]; 1 };",
+        ],
+    );
+}
+
+#[test]
+fn features_of_the_cpu_change_nothing() {
+    for text in [
+        "#[target_feature(enable = \"sha,sse2\")] fn f() {} fn g() { f() }",
+        "#[target_feature(enable = \"sha\", enable = r\"sse2\")] unsafe fn f() {}",
+        "struct S; impl S { #[target_feature(enable = \"avx2\")] fn f(&self) {} }",
+    ] {
+        assert_accepted(text);
+    }
+    for text in [
+        "#[target_feature] fn f() {}",
+        "#[target_feature()] fn f() {}",
+        "#[target_feature = \"sha\"] fn f() {}",
+        "#[target_feature(\"sha\")] fn f() {}",
+        "#[target_feature(enable)] fn f() {}",
+        "#[target_feature(enable = 1)] fn f() {}",
+        "#[target_feature(disable = \"sha\")] fn f() {}",
+        "#[target_feature(enable = \"sha\", junk)] fn f() {}",
+    ] {
+        assert_refused(text, Error::MalformedAttribute);
+    }
+    assert_refused("#[target_feature(enable = \"sha\")] struct S;", Error::MisplacedAttribute);
+}
+
+#[test]
+fn raw_strings_in_attributes_and_abis() {
+    for text in [
+        "unsafe extern \"C\" { #[link_name = r\"C\"] fn puts(p: *const u8) -> i32; }",
+        "unsafe extern r\"C\" { fn abs(x: i32) -> i32; }",
+        "unsafe extern r\"Rattle\" { fn linked(); }",
+        "extern r\"C\" fn callback() {}",
+        "#[test] #[should_panic = r\"boom\"] fn t() {}",
+        "#[test] #[should_panic(expected = r\"boom\")] fn t() {}",
+        "#[rust_path = r\"a\"] extern r\"Rust\" { #[rust_name = r\"other\"] fn f(); }",
+        "#[unsafe(export_name = r\"exported\")] extern r\"C\" fn exported() {}",
+        "#![edition = r\"2026\"] #![targets(r\"x86_64-linux\")]",
+    ] {
+        assert_accepted(text);
+    }
+    accepted(
+        "core",
+        "#[lang = r\"prelude\"] pub mod prelude {}",
+        &[],
+    );
+    accepted(
+        "std",
+        "#[intrinsic = r\"abort\"] fn f() -> !;",
+        &[core()],
+    );
+    accepted(
+        "core",
+        "#[lang = r\"prelude\"] pub mod prelude {} #[system_call = r\"report\"] unsafe fn f(text: *const u8, size: usize) -> isize;",
+        &[],
+    );
+}
+
+#[test]
+fn raw_strings_still_check_their_text() {
+    assert_refused(
+        "unsafe extern \"C\" { #[link_name = r\"two words\"] fn spaced(); }",
+        Error::MalformedAttribute,
+    );
+    assert_refused(
+        "#[rust_path = r\"a::<u8>\"] extern r\"Rust\" {}",
+        Error::MalformedAttribute,
+    );
+    assert_refused(
+        "extern r\"sysv64\" {}",
+        Error::Unsupported(resolve::Feature::Abi),
+    );
+    assert_refused(
+        "extern r\"Rattle\" {}",
+        Error::Foreign(resolve::ForeignError::SafeExtern),
+    );
+    assert_refused(
+        "extern r\"sysv64\" fn other() {}",
+        Error::Unsupported(resolve::Feature::FunctionAbi),
+    );
+    assert_refused("#![edition = r\"2016\"]", Error::UnknownEdition);
+    assert_refused("#![targets(r\"wasm64\")]", Error::UnknownTarget);
+}
+
+#[test]
+fn raw_should_panic_keeps_backslashes() {
+    let file = crate::fixture::parsed("#[test] #[should_panic = r\"a\\nb\"] fn t() {}");
+    let item = file.file().items().element(0);
+    match test_expectation(item) {
+        Ok(Some(Expectation::Panics(bytes))) => {
+            assert_eq!(bytes, vec![b'a', b'\\', b'n', b'b']);
+        }
+        _ => panic!("a raw message is not unescaped"),
+    }
+    let file = crate::fixture::parsed("#[test] #[should_panic = \"a\\nb\"] fn t() {}");
+    let item = file.file().items().element(0);
+    match test_expectation(item) {
+        Ok(Some(Expectation::Panics(bytes))) => {
+            assert_eq!(bytes, vec![b'a', b'\n', b'b']);
+        }
+        _ => panic!("an ordinary message is unescaped"),
+    }
+}
+
 #[test]
 fn repeated_members() {
     assert_refused(
@@ -300,6 +530,7 @@ fn attributes() {
     assert_refused("fn f<#[cfg(test)] T>() {}", Error::UnknownAttribute);
     assert_refused("struct S(#[inline] u8);", Error::MisplacedAttribute);
     assert_refused("#[derive(Clone)] fn f() {}", Error::MisplacedAttribute);
+    assert_refused("#[link(name = \"a\")] fn f() {}", Error::MisplacedAttribute);
     assert_refused("#[total] const A: u8 = 1;", Error::MisplacedAttribute);
     assert_refused("#[never_panics] use core::mem;", Error::MisplacedAttribute);
     assert_refused("#[never_panics] struct S;", Error::MisplacedAttribute);
@@ -308,6 +539,60 @@ fn attributes() {
     assert_refused("#[inline(always::junk)] fn f() {}", Error::MalformedAttribute);
     assert_refused("#[inline(always, never)] fn f() {}", Error::MalformedAttribute);
     assert_refused("#[inline(always)] #[inline(never)] fn f() {}", Error::RepeatedAttribute);
+    assert_refused("#[ignore = 123] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[ignore = true] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[ignore(foo)] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[ignore(\"reason\")] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[ignore()] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[should_panic()] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[should_panic(foo)] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[should_panic(\"text\")] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[should_panic = 1] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[should_panic(expected = 1)] fn f() {}", Error::MalformedAttribute);
+    assert_refused(
+        "#[should_panic(expected = \"x\", expected = \"y\")] fn f() {}",
+        Error::MalformedAttribute,
+    );
+    assert_refused(
+        "#[test] #[should_panic()] fn f() {}",
+        Error::MalformedAttribute,
+    );
+    assert_refused("#[test] #[ignore()] fn f() {}", Error::MalformedAttribute);
+    assert!(resolve("app", "#[ignore] fn f() {}", &[core()]).1.is_empty());
+    assert!(
+        resolve("app", "#[ignore = \"reason\"] fn f() {}", &[core()])
+            .1
+            .is_empty()
+    );
+    assert!(resolve("app", "#[should_panic] fn f() {}", &[core()]).1.is_empty());
+    assert!(
+        resolve("app", "#[should_panic = \"text\"] fn f() {}", &[core()])
+            .1
+            .is_empty()
+    );
+    assert!(
+        resolve(
+            "app",
+            "#[should_panic(expected = \"text\")] fn f() {}",
+            &[core()],
+        )
+        .1
+        .is_empty()
+    );
+    assert!(
+        resolve("app", "#[test] #[ignore = \"reason\"] fn f() {}", &[core()])
+            .1
+            .is_empty()
+    );
+    assert!(
+        resolve(
+            "app",
+            "#[test] #[should_panic(expected = \"text\")] fn f() {}",
+            &[core()],
+        )
+        .1
+        .is_empty()
+    );
     assert_refused("#[total] mod m {}", Error::MisplacedAttribute);
     assert_refused("#![unconfined]", Error::MisplacedAttribute);
     assert_refused("struct S; impl S { #![total] }", Error::MisplacedItem);
@@ -364,6 +649,17 @@ fn intrinsics() {
 }
 
 #[test]
+fn system_calls_have_a_crate_of_their_own() {
+    let text = "#[system_call = \"mmap\"] unsafe fn f(size: usize) -> isize;";
+    assert_refused(text, Error::OnlyInLibrary);
+    accepted("linux_calls", text, &[core()]);
+
+    // It has no other right of the library.
+    let (_definitions, errors) = resolve("linux_calls", "#[default_in_dyn] trait Shape {}", &[core()]);
+    assert_eq!(errors.first().map(|it| it.error), Some(Error::OnlyInLibrary));
+}
+
+#[test]
 fn only_core_reports() {
     let text = "#[system_call = \"report\"] unsafe fn f(text: *const u8, size: usize) -> isize;";
     assert_refused(text, Error::OnlyInCore);
@@ -397,6 +693,43 @@ fn editions_and_targets() {
 
 fn names_of(targets: &[BuildTarget]) -> Vec<&'static str> {
     targets.iter().map(|it| it.name()).collect()
+}
+
+#[test]
+fn a_linked_library_has_each_function_of_its_block() {
+    let block = |link: &str, abi: &str, function: &str| {
+        format!("#[link({link})] unsafe extern \"{abi}\" {{ {function} }}")
+    };
+    let (kernel, close) = ("name = \"kernel32\"", "fn CloseHandle(handle: usize) -> i32;");
+    let raw = "name = \"kernel32\", kind = \"raw-dylib\"";
+    let renamed = "#[link_name = \"CloseHandle\"] fn close(handle: usize) -> i32;";
+    for (link, function) in [(kernel, close), (raw, close), (kernel, renamed), (kernel, "")] {
+        assert_accepted(&block(link, "win64", function));
+    }
+
+    let in_kernel = Error::Foreign(ForeignError::OtherLibrary("kernel32.dll"));
+    assert_refused(&block("name = \"ws2_32\"", "win64", close), in_kernel);
+    for library in ["user32", "kernel32.dll", "Kernel32", ""] {
+        assert_refused(
+            &block(&format!("name = \"{library}\""), "win64", ""),
+            Error::Foreign(ForeignError::UnknownLibrary),
+        );
+    }
+    let own_name = "#[link_name = \"NotInTheList\"] fn CloseHandle();";
+    for function in ["fn NotInTheList();", own_name] {
+        assert_refused(
+            &block(kernel, "win64", function),
+            Error::Foreign(ForeignError::UnlistedImport),
+        );
+    }
+    // These tests build for Linux, where `"system"` is C's convention.
+    for abi in ["C", "system"] {
+        assert_refused(&block(kernel, abi, ""), Error::Foreign(ForeignError::LibraryOfImage));
+    }
+    assert_refused(
+        &block("name = \"kernel32\", kind = \"static\"", "win64", ""),
+        Error::Unsupported(resolve::Feature::Link),
+    );
 }
 
 #[test]

@@ -35,7 +35,7 @@ Where RFC 9112 leaves a recipient a choice, the grammar takes the strict side:
 
 ## The parser
 
-The web stack's parser, [`stack/http`](../../../stack/http/README.md), is plain Rust. [`Cases.antt`](grammar/src/Cases.antt) proves what `request` does with each request head in [`stack/http/src/heads.txt`](../../../stack/http/src/heads.txt), and the tests of that crate hold the parser to the same list: it may refuse more than the grammar, never less.
+The web stack's parser, [`stack/http`](../../../stack/http/README.md), reads a head with [`src/head.rt`](../../../stack/http/src/head.rt), a Rattle crate whose contract says that when it returns a head, `request` reads the same head and leaves the same rest. It copies the grammar files that its proofs use (`stack/http/specs.py` keeps the copies equal to [`grammar/src`](grammar/src)). It may refuse more than the grammar, never less. [`Cases.antt`](grammar/src/Cases.antt) still proves what `request` does with each request head in [`stack/http/src/heads.txt`](../../../stack/http/src/heads.txt), and the tests of that crate hold the parser to the same list.
 
 ## What isn't covered
 

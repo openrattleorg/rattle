@@ -18,3 +18,5 @@ trap 'rm -rf "$build"' EXIT
 "${WRANGLER:-wrangler}" pages deploy "$build/site" --project-name=openrattle \
   --branch=main --commit-hash="$rev" \
   --commit-message="$(git log -1 --format=%s "$rev")"
+# Bing, and the AI answers built on it (ChatGPT search, Copilot), learn of the change at once.
+python3 -B .github/scripts/indexnow.py "$build/site"

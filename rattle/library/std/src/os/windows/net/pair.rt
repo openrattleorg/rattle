@@ -1,0 +1,251 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `socketpair`: two connected `AF_UNIX` stream sockets (`UnixStream::pair`). Windows has no such call, so the pair is
+//! made the way a program would: a listening `AF_UNIX` socket bound to a new name in the temporary folder
+//! (`GetTempPathW`), a client that connects to it, the accepted socket, and then the listener is closed and its name
+//! removed (`unlinkat`), so that no file stays behind. Winsock's `AF_UNIX` has stream sockets only (`socket(2)` page of
+//! the `AF_UNIX` blog post of Microsoft, "Windows/WSL interop with AF_UNIX"), so a datagram pair is `EOPNOTSUPP`, as is
+//! any other family, and a protocol other than 0 is `EPROTONOSUPPORT`.
+//!
+//! What a program sees that is not what Linux gives: the two sockets are connected through a name for a moment, so the
+//! temporary folder must be writable (else the error is that of `bind`) and its path must be ASCII and fit in
+//! `sun_path` (108 bytes: `ENAMETOOLONG` if it does not; a path with other characters is `EOPNOTSUPP`). The accepted end
+//! keeps the listener's name as its own (`local_addr` is that name, which is gone from the disk; Linux's is unnamed), and
+//! the connecting end's peer is that name. The connecting end has no name (`sockets.rt`, `unix_length`). A write to an end
+//! whose peer is closed is `Ok` the first time and `ECONNRESET` after that, where Linux says `EPIPE` at once (Winsock's
+//! behavior, as for a TCP connection).
+
+use crate::os::windows::consts::{
+    AF_UNIX, HANDLE_FLAG_INHERIT, INVALID_SOCKET, SOCK_STREAM, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+    WSAEADDRINUSE,
+};
+use crate::os::windows::dirs::unlinkat;
+use crate::os::windows::error::{EFAULT, ENAMETOOLONG, EOPNOTSUPP, EPROTONOSUPPORT};
+use crate::os::windows::kernel32::{GetCurrentProcessId, GetTempPathW, QueryPerformanceCounter, SetHandleInformation};
+use crate::os::windows::paths::AT_FDCWD;
+use crate::os::windows::ws2_32 as sys;
+use crate::os::windows::ws2_32::WSAGetLastError;
+
+use super::descriptor::descriptor_of;
+use super::pure::{LINUX_AF_UNIX, split_type};
+use super::sockets::{close_socket, done, fail, set_nonblocking};
+use super::start::start;
+
+/// `sockaddr_un`: the family (2 bytes) and `sun_path` (108).
+const ADDRESS_SIZE: usize = 110;
+const PATH_ROOM: usize = 107;
+/// How many names are tried when one is in use (a name has the process and the time in it, so one is enough in practice).
+const TRIES: u32 = 8;
+
+/// Writes `value` as lower-case hexadecimal digits after `at` in `path`, and gives the new end.
+#[partial]
+#[unconfined]
+fn hexadecimal(path: &mut [u8; ADDRESS_SIZE], mut at: usize, value: u64) -> usize {
+    let mut digits = [0u8; 16];
+    let mut count = 0;
+    let mut rest = value;
+    loop {
+        let digit = (rest & 15) as u8;
+        digits[count] = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+        count += 1;
+        rest >>= 4;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        path[at] = digits[count];
+        at += 1;
+    }
+    at
+}
+
+/// Fills `address` with the family and a new name in the temporary folder: `TEMP\rattle-pair-PID-TICKS-TRY.sock`.
+/// Gives the length of the name, without its zero.
+#[partial]
+#[unconfined]
+fn new_name(address: &mut [u8; ADDRESS_SIZE], attempt: u32) -> Result<usize, isize> {
+    let mut wide = [0u16; 261];
+    let length = unsafe { GetTempPathW(261, wide.as_mut_ptr()) } as usize;
+    if length == 0 || length > 260 {
+        return Err(-(EOPNOTSUPP as isize));
+    }
+    let mut at = 2;
+    let mut index = 0;
+    while index < length {
+        if wide[index] > 127 {
+            return Err(-(EOPNOTSUPP as isize));
+        }
+        if at >= ADDRESS_SIZE - 40 {
+            return Err(-(ENAMETOOLONG as isize));
+        }
+        address[at] = wide[index] as u8;
+        at += 1;
+        index += 1;
+    }
+    let stem = b"rattle-pair-";
+    let mut copied = 0;
+    while copied < stem.len() {
+        address[at] = stem[copied];
+        at += 1;
+        copied += 1;
+    }
+    let mut ticks: i64 = 0;
+    unsafe { QueryPerformanceCounter(&mut ticks as *mut i64) };
+    at = hexadecimal(address, at, GetCurrentProcessId() as u64);
+    address[at] = b'-';
+    at = hexadecimal(address, at + 1, ticks as u64);
+    address[at] = b'-';
+    at = hexadecimal(address, at + 1, attempt as u64);
+    let tail = b".sock";
+    let mut written = 0;
+    while written < tail.len() {
+        address[at + written] = tail[written];
+        written += 1;
+    }
+    at += tail.len();
+    if at - 2 > PATH_ROOM {
+        return Err(-(ENAMETOOLONG as isize));
+    }
+    address[0] = AF_UNIX as u8;
+    address[1] = 0;
+    Ok(at - 2)
+}
+
+/// Removes the name that `new_name` wrote (a path of `length` bytes from index 2, and its zero).
+#[partial]
+#[unconfined]
+fn remove_name(address: &[u8; ADDRESS_SIZE], length: usize) {
+    unsafe { unlinkat(AT_FDCWD, address.as_ptr().add(2), 0, length + 1) };
+}
+
+/// A new `AF_UNIX` stream socket, not inheritable when `close_on_exec`.
+#[partial]
+#[unconfined]
+fn new_socket(close_on_exec: bool) -> Result<usize, isize> {
+    let flags = WSA_FLAG_OVERLAPPED | if close_on_exec { WSA_FLAG_NO_HANDLE_INHERIT } else { 0 };
+    let made = unsafe { sys::WSASocketW(AF_UNIX, SOCK_STREAM, 0, 0 as *mut u8, 0, flags) };
+    if made == INVALID_SOCKET { Err(fail()) } else { Ok(made) }
+}
+
+/// `socketpair(domain, type, protocol, both)`: `both` is 8 bytes, the two descriptors as little-endian `u32`. Only
+/// `AF_UNIX` and `SOCK_STREAM` (with `SOCK_NONBLOCK` and `SOCK_CLOEXEC`) are made.
+#[partial]
+#[unconfined]
+pub unsafe fn socketpair(number_1: u32, number_2: u32, number_3: u32, buffer_4: *mut u8) -> isize {
+    if buffer_4.is_null() {
+        return -(EFAULT as isize);
+    }
+    let (kind, nonblocking, close_on_exec) = match split_type(number_2) {
+        Ok(found) => found,
+        Err(errno) => return -(errno as isize),
+    };
+    if number_1 != LINUX_AF_UNIX as u32 || kind != SOCK_STREAM {
+        return -(EOPNOTSUPP as isize);
+    }
+    if number_3 != 0 {
+        return -(EPROTONOSUPPORT as isize);
+    }
+    if let Err(errno) = start() {
+        return -(errno as isize);
+    }
+    let listener = match new_socket(close_on_exec) {
+        Ok(socket) => socket,
+        Err(answer) => return answer,
+    };
+    let mut address = [0u8; ADDRESS_SIZE];
+    let mut length = 0;
+    let mut attempt = 0;
+    loop {
+        length = match new_name(&mut address, attempt) {
+            Ok(length) => length,
+            Err(answer) => {
+                unsafe { sys::closesocket(listener) };
+                return answer;
+            }
+        };
+        if unsafe { sys::bind(listener, address.as_ptr(), (length + 3) as i32) } == 0 {
+            break;
+        }
+        attempt += 1;
+        if WSAGetLastError() != WSAEADDRINUSE || attempt >= TRIES {
+            let answer = fail();
+            unsafe { sys::closesocket(listener) };
+            return answer;
+        }
+    }
+    let both = connect_and_accept(listener, &address, length, close_on_exec, nonblocking);
+    unsafe { sys::closesocket(listener) };
+    remove_name(&address, length);
+    let (client, server) = match both {
+        Ok(pair) => pair,
+        Err(answer) => return answer,
+    };
+    let first = match descriptor_of(client) {
+        Some(descriptor) => descriptor,
+        None => {
+            unsafe { sys::closesocket(client) };
+            unsafe { sys::closesocket(server) };
+            return -(crate::os::windows::error::EMFILE as isize);
+        }
+    };
+    let second = match descriptor_of(server) {
+        Some(descriptor) => descriptor,
+        None => {
+            unsafe { close_socket(first) };
+            unsafe { sys::closesocket(server) };
+            return -(crate::os::windows::error::EMFILE as isize);
+        }
+    };
+    let bytes = [first.to_le_bytes(), second.to_le_bytes()];
+    let mut at = 0;
+    while at < 8 {
+        unsafe { *buffer_4.add(at) = bytes[at / 4][at % 4] };
+        at += 1;
+    }
+    0
+}
+
+/// The listener is bound to `address` (a name of `length` bytes): a client connects, the listener accepts it. The two
+/// sockets are in the mode and the inheritance that the flags ask for. Both are closed on a failure.
+#[partial]
+#[unconfined]
+fn connect_and_accept(
+    listener: usize,
+    address: &[u8; ADDRESS_SIZE],
+    length: usize,
+    close_on_exec: bool,
+    nonblocking: bool,
+) -> Result<(usize, usize), isize> {
+    if done(unsafe { sys::listen(listener, 1) }) < 0 {
+        return Err(fail());
+    }
+    let client = new_socket(close_on_exec)?;
+    if unsafe { sys::connect(client, address.as_ptr(), (length + 3) as i32) } != 0 {
+        let answer = fail();
+        unsafe { sys::closesocket(client) };
+        return Err(answer);
+    }
+    let server = unsafe { sys::accept(listener, 0 as *mut u8, 0 as *mut i32) };
+    if server == INVALID_SOCKET {
+        let answer = fail();
+        unsafe { sys::closesocket(client) };
+        return Err(answer);
+    }
+    // `accept` gives a socket that is blocking and as inheritable as the system makes it (`sockets.rs`, `accept4`).
+    let mut answer = set_nonblocking(server, nonblocking);
+    if answer >= 0 && nonblocking {
+        answer = set_nonblocking(client, true);
+    }
+    if answer >= 0 && close_on_exec && unsafe { SetHandleInformation(server, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        answer = -(crate::os::windows::error::EINVAL as isize);
+    }
+    if answer < 0 {
+        unsafe { sys::closesocket(client) };
+        unsafe { sys::closesocket(server) };
+        return Err(answer);
+    }
+    Ok((client, server))
+}

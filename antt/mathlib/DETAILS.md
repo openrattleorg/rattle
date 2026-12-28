@@ -72,6 +72,7 @@ The five translated theorems, and what the `mathlib` target keeps, are stated ov
 
 - `Prop` is a type of two truth values, and a Lean type is an AnTT type with a code that makes it a set.
 - The base stands for the constants in `tools/translate/base/NAMES.tsv`: logic, `Quot`, `Nat`, `Int`, `Bool`, `Prod`, the notation classes and some 80 short lemmas. `Nat.div`, `Nat.modCore` and `Quot.rec` compute by other rules than Lean's bodies; Lean's equations for the first two are proved. `Nat.add` and its kin have Lean's clauses.
+- A theorem over `Sort u` is checked for u = 0 only if something uses it at `Prop`, or if it is asked for by name: then each choice of its levels that may be zero is a declaration of its own, such as `claim@u`.
 - The dump reads `Lean.Syntax` as `PUnit`, and the tactic block of a default argument as its one element, in statements too.
 - Statements and bodies are Lean's up to conversion: instances, coercions and abbreviations get one spelling, but for a theorem whose two sides would fall together. Some 30 of Mathlib's 268,000 theorems still read `t ≡ t`, and so do some 360 auxiliary lemmas. Binders may be renamed or made explicit, unused codes are dropped, and closed terms that repeat get names (`closed-…`).
 - Nearly all definitions and theorems unfold everywhere; the theorems that are asked for by name don't. A proof that Lean took out of a definition stands in place if it has one use, so the counts are below Lean's.

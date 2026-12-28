@@ -1,0 +1,155 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Functions with the names and the results of x86-64's vector instructions, in portable code.
+//!
+//! They let a program that has a path for such instructions be built. They are slower than the instructions,
+//! so [`is_x86_feature_detected`](super::is_x86_feature_detected) says that there are none. An `imm8` is an
+//! ordinary argument here, so `::<IMM8>` is refused, except by [`_mm_prefetch`]. Only the
+//! functions that somebody needed are here.
+
+#![dialect(Rust)]
+
+/// The hint that asks for every level of the cache.
+pub const _MM_HINT_T0: usize = 3;
+
+/// A hint that `p` is read soon. It does nothing here, which a hint may.
+///
+/// Rust's `STRATEGY` is an `i32`. The reference, which reads this library first, has no const parameter but `usize`.
+/// A call with one of the names above is written as in Rust.
+///
+/// # Safety
+///
+/// None is needed: nothing is read. It is unsafe as Rust's is.
+pub unsafe fn _mm_prefetch<const STRATEGY: usize>(_p: *const i8) {}
+
+/// 128 bits: two, four or sixteen integers. The first of them is in the lowest bits.
+#[derive(Clone, Copy)]
+pub struct __m128i(u128);
+
+fn of_lanes(third: u32, second: u32, first: u32, zeroth: u32) -> __m128i {
+    __m128i(
+        (third as u128).wrapping_shl(96)
+            | (second as u128).wrapping_shl(64)
+            | (first as u128).wrapping_shl(32)
+            | (zeroth as u128),
+    )
+}
+
+/// The lane that the two lowest bits of `index` name.
+fn lane(vector: __m128i, index: i32) -> u32 {
+    match index & 3 {
+        0 => vector.0 as u32,
+        1 => vector.0.wrapping_shr(32) as u32,
+        2 => vector.0.wrapping_shr(64) as u32,
+        _ => vector.0.wrapping_shr(96) as u32,
+    }
+}
+
+pub fn _mm_set_epi32(e3: i32, e2: i32, e1: i32, e0: i32) -> __m128i {
+    of_lanes(e3.cast_unsigned(), e2.cast_unsigned(), e1.cast_unsigned(), e0.cast_unsigned())
+}
+
+pub fn _mm_set_epi64x(e1: i64, e0: i64) -> __m128i {
+    __m128i((e1.cast_unsigned() as u128).wrapping_shl(64) | (e0.cast_unsigned() as u128))
+}
+
+pub fn _mm_extract_epi32(a: __m128i, imm8: i32) -> i32 {
+    lane(a, imm8).cast_signed()
+}
+
+pub fn _mm_add_epi32(a: __m128i, b: __m128i) -> __m128i {
+    of_lanes(
+        lane(a, 3).wrapping_add(lane(b, 3)),
+        lane(a, 2).wrapping_add(lane(b, 2)),
+        lane(a, 1).wrapping_add(lane(b, 1)),
+        lane(a, 0).wrapping_add(lane(b, 0)),
+    )
+}
+
+/// Each two bits of `imm8` choose a lane of `a`, the lowest two for the lowest lane.
+pub fn _mm_shuffle_epi32(a: __m128i, imm8: i32) -> __m128i {
+    of_lanes(
+        lane(a, imm8.wrapping_shr(6)),
+        lane(a, imm8.wrapping_shr(4)),
+        lane(a, imm8.wrapping_shr(2)),
+        lane(a, imm8),
+    )
+}
+
+/// Each byte of `b` chooses a byte of `a` by its four lowest bits, or zero if its highest bit is set.
+pub fn _mm_shuffle_epi8(a: __m128i, b: __m128i) -> __m128i {
+    let mut chosen = 0;
+    for index in 0..16u32 {
+        let place = index.wrapping_mul(8);
+        let control = b.0.wrapping_shr(place) as u32;
+        if control & 0x80 == 0 {
+            let byte = a.0.wrapping_shr((control & 15).wrapping_mul(8)) & 0xff;
+            chosen |= byte.wrapping_shl(place);
+        }
+    }
+    __m128i(chosen)
+}
+
+/// The 16 bytes that start at byte `imm8` of `b` followed by `a`. After those come zeros.
+pub fn _mm_alignr_epi8(a: __m128i, b: __m128i, imm8: i32) -> __m128i {
+    let bits = (imm8.cast_unsigned() & 0xff).wrapping_mul(8);
+    let low = b.0.checked_shr(bits).unwrap_or(0);
+    let high = if bits <= 128 {
+        a.0.checked_shl(128u32.wrapping_sub(bits)).unwrap_or(0)
+    } else {
+        a.0.checked_shr(bits.wrapping_sub(128)).unwrap_or(0)
+    };
+    __m128i(low | high)
+}
+
+/// FIPS 180-4's σ0.
+fn small_sigma_0(x: u32) -> u32 {
+    x.rotate_right(7) ^ x.rotate_right(18) ^ x.wrapping_shr(3)
+}
+
+/// FIPS 180-4's σ1.
+fn small_sigma_1(x: u32) -> u32 {
+    x.rotate_right(17) ^ x.rotate_right(19) ^ x.wrapping_shr(10)
+}
+
+/// The first half of SHA-256's next four words: σ0 of each word's successor, added to the word.
+pub fn _mm_sha256msg1_epu32(a: __m128i, b: __m128i) -> __m128i {
+    of_lanes(
+        lane(a, 3).wrapping_add(small_sigma_0(lane(b, 0))),
+        lane(a, 2).wrapping_add(small_sigma_0(lane(a, 3))),
+        lane(a, 1).wrapping_add(small_sigma_0(lane(a, 2))),
+        lane(a, 0).wrapping_add(small_sigma_0(lane(a, 1))),
+    )
+}
+
+/// The second half: σ1 of the word two before, which for the upper two is one of these four.
+pub fn _mm_sha256msg2_epu32(a: __m128i, b: __m128i) -> __m128i {
+    let zeroth = lane(a, 0).wrapping_add(small_sigma_1(lane(b, 2)));
+    let first = lane(a, 1).wrapping_add(small_sigma_1(lane(b, 3)));
+    let second = lane(a, 2).wrapping_add(small_sigma_1(zeroth));
+    let third = lane(a, 3).wrapping_add(small_sigma_1(first));
+    of_lanes(third, second, first, zeroth)
+}
+
+/// Two rounds of SHA-256. From the highest lane, `a` is the state's (c, d, g, h) and `b` its (a, b, e, f),
+/// and so is the result, two rounds later. The two lowest lanes of `k` are the rounds' words, each with its
+/// constant added.
+pub fn _mm_sha256rnds2_epu32(a: __m128i, b: __m128i, k: __m128i) -> __m128i {
+    let (c, d, g, h) = (lane(a, 3), lane(a, 2), lane(a, 1), lane(a, 0));
+    let (a, b, e, f) = (lane(b, 3), lane(b, 2), lane(b, 1), lane(b, 0));
+    let (next_a, next_e) = round([a, b, c, d], [e, f, g, h], lane(k, 0));
+    let (last_a, last_e) = round([next_a, a, b, c], [next_e, e, f, g], lane(k, 1));
+    of_lanes(last_a, next_a, last_e, next_e)
+}
+
+/// The next a and e, from FIPS 180-4's a to d and e to h.
+fn round(upper: [u32; 4], lower: [u32; 4], word: u32) -> (u32, u32) {
+    let ([a, b, c, d], [e, f, g, h]) = (upper, lower);
+    let large_sigma_1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let choice = (e & f) ^ (!e & g);
+    let first = h.wrapping_add(large_sigma_1).wrapping_add(choice).wrapping_add(word);
+    let large_sigma_0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let majority = (a & b) ^ (a & c) ^ (b & c);
+    (first.wrapping_add(large_sigma_0).wrapping_add(majority), d.wrapping_add(first))
+}

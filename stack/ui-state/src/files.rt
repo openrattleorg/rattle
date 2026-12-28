@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+
+//! Files a user dropped or picked: what is known about each, and reading
+//! their bytes in chunks so a large file never has to sit in memory whole.
+//!
+//! Owns: `FileInfo`, the `FileSource` a renderer implements to hand over
+//! bytes, reading through it (`chunks`, `read_all`, `read_text`), the
+//! in-memory source `MemoryFiles`, and the `accept` filter of file inputs
+//! and drop zones. Never absorbs: any platform call; a renderer reads its
+//! native files behind `FileSource`. A read never trusts the source: the
+//! bytes must come to exactly the size it announced.
+
+/// A file the renderer holds. `id` is the renderer's handle for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    pub id: u64,
+    pub name: String,
+    /// In bytes, as announced when the file was dropped or picked.
+    pub size: u64,
+    /// The media type, such as "image/png"; "" when the platform gave none.
+    pub mime: String,
+    /// Last modified, in milliseconds since the Unix epoch, if known.
+    pub modified_ms: Option<i64>,
+}
+
+impl FileInfo {
+    /// The extension after the last dot of the name, if any ("tar.gz" gives "gz").
+    pub fn extension(&self) -> Option<&str> {
+        let (stem, extension) = self.name.rsplit_once('.')?;
+        (!stem.is_empty() && !extension.is_empty()).then_some(extension)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileError {
+    /// The file is no longer there (removed, or access withdrawn).
+    Gone,
+    /// The platform could not read it.
+    Unreadable(String),
+    /// Bigger than the caller allows; nothing was read.
+    TooLarge { size: u64, limit: u64 },
+    /// The bytes did not come to the size announced: it changed on disk,
+    /// or the source misbehaved.
+    Changed { expected: u64, read: u64 },
+    /// Not UTF-8; `at` is where the first bad byte is.
+    NotText { at: u64 },
+}
+
+/// Where a file's bytes come from: the renderer's side.
+pub trait FileSource {
+    /// Reads bytes of `file` from `offset` into `buf`. Returns how many
+    /// were read; 0 means the end of the file.
+    fn read_at(&mut self, file: &FileInfo, offset: u64, buf: &mut [u8]) -> Result<usize, FileError>;
+}
+
+/// The bytes of `file` in chunks of at most `chunk` bytes (at least 1).
+/// The last item is an error if the bytes do not come to `file.size`;
+/// after an error, the chunks end.
+pub fn chunks<'s, S: FileSource>(source: &'s mut S, file: &FileInfo, chunk: usize) -> Chunks<'s, S> {
+    Chunks { source, file: file.clone(), chunk: chunk.max(1), offset: 0, done: false }
+}
+
+pub struct Chunks<'s, S: FileSource> {
+    source: &'s mut S,
+    file: FileInfo,
+    chunk: usize,
+    offset: u64,
+    done: bool,
+}
+
+impl<S: FileSource> Chunks<'_, S> {
+    fn fail(&mut self, error: FileError) -> Option<Result<Vec<u8>, FileError>> {
+        self.done = true;
+        Some(Err(error))
+    }
+}
+
+impl<S: FileSource> Iterator for Chunks<'_, S> {
+    type Item = Result<Vec<u8>, FileError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let left = self.file.size - self.offset;
+        if left == 0 {
+            // A file that goes on past its size changed under us.
+            self.done = true;
+            let mut probe = [0u8; 1];
+            return match self.source.read_at(&self.file, self.offset, &mut probe) {
+                Ok(0) => None,
+                Ok(_) => self.fail(FileError::Changed { expected: self.file.size, read: self.offset + 1 }),
+                Err(error) => self.fail(error),
+            };
+        }
+        let want = usize::try_from(left).map_or(self.chunk, |left| left.min(self.chunk));
+        let mut buf = vec![0u8; want];
+        match self.source.read_at(&self.file, self.offset, &mut buf) {
+            Ok(0) => self.fail(FileError::Changed { expected: self.file.size, read: self.offset }),
+            Ok(read) if read > want => {
+                self.fail(FileError::Unreadable(format!("the source gave {read} bytes for {want} asked")))
+            }
+            Ok(read) => {
+                buf.truncate(read);
+                self.offset += read as u64;
+                Some(Ok(buf))
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+}
+
+/// The chunk size `read_all` uses.
+pub const CHUNK: usize = 64 * 1024;
+
+/// All the bytes of `file`, refused before any read when its size is over `limit`.
+pub fn read_all<S: FileSource>(source: &mut S, file: &FileInfo, limit: u64) -> Result<Vec<u8>, FileError> {
+    if file.size > limit {
+        return Err(FileError::TooLarge { size: file.size, limit });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(file.size).unwrap_or(0));
+    for chunk in chunks(source, file, CHUNK) {
+        bytes.extend(chunk?);
+    }
+    Ok(bytes)
+}
+
+/// `file` as UTF-8 text, under the same `limit`.
+pub fn read_text<S: FileSource>(source: &mut S, file: &FileInfo, limit: u64) -> Result<String, FileError> {
+    String::from_utf8(read_all(source, file, limit)?)
+        .map_err(|error| FileError::NotText { at: error.utf8_error().valid_up_to() as u64 })
+}
+
+/// Files kept in memory: for tests, for server rendering, and for a
+/// renderer that already has the bytes.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryFiles {
+    files: Vec<(FileInfo, Vec<u8>)>,
+    next: u64,
+}
+
+impl MemoryFiles {
+    pub fn new() -> MemoryFiles {
+        MemoryFiles::default()
+    }
+
+    /// Keeps `bytes` as a file named `name`. Returns what a handler sees of it.
+    pub fn add(&mut self, name: &str, mime: &str, bytes: &[u8]) -> FileInfo {
+        let info =
+            FileInfo { id: self.next, name: name.to_string(), size: bytes.len() as u64, mime: mime.to_string(), modified_ms: None };
+        self.next += 1;
+        self.files.push((info.clone(), bytes.to_vec()));
+        info
+    }
+
+    /// Forgets file `id`; reading it after is `Gone`.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.files.len();
+        self.files.retain(|(info, _)| info.id != id);
+        self.files.len() != before
+    }
+}
+
+impl FileSource for MemoryFiles {
+    fn read_at(&mut self, file: &FileInfo, offset: u64, buf: &mut [u8]) -> Result<usize, FileError> {
+        let (_, bytes) = self.files.iter().find(|(info, _)| info.id == file.id).ok_or(FileError::Gone)?;
+        let start = usize::try_from(offset).map_or(bytes.len(), |offset| offset.min(bytes.len()));
+        let read = (bytes.len() - start).min(buf.len());
+        buf[..read].copy_from_slice(&bytes[start..start + read]);
+        Ok(read)
+    }
+}
+
+/// Whether `file` passes an `accept` list as a file input writes it:
+/// comma-separated extensions (".png"), media types ("image/png") and
+/// families ("image/*"), case ignored. An empty list takes every file.
+pub fn accepts(accept: &str, file: &FileInfo) -> bool {
+    let tokens: Vec<String> =
+        accept.split(',').map(|token| token.trim().to_ascii_lowercase()).filter(|token| !token.is_empty()).collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let mime = file.mime.to_ascii_lowercase();
+    let extension = file.extension().map(str::to_ascii_lowercase);
+    tokens.iter().any(|token| match token.strip_prefix('.') {
+        Some(wanted) => extension.as_deref() == Some(wanted),
+        None => match token.strip_suffix("/*") {
+            Some(family) => mime.split_once('/').is_some_and(|(kind, _)| kind == family),
+            None => !mime.is_empty() && *token == mime,
+        },
+    })
+}
+
+/// The files of `files` that pass `accept`, in order.
+pub fn filter(accept: &str, files: &[FileInfo]) -> Vec<FileInfo> {
+    files.iter().filter(|file| accepts(accept, file)).cloned().collect()
+}

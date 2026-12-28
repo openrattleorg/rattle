@@ -1,0 +1,76 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Text on the heap, collected into a `String` or collected from items as a `String` would be.
+
+use super::String;
+use crate::borrow::CowStr;
+use crate::boxed::BoxStr;
+
+impl Extend<BoxStr> for String {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ item };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = BoxStr> + Drop,
+        I::IntoIter: Drop,
+    {
+        for item in items {
+            self.push_str(item.as_ref());
+        }
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut String, item: BoxStr) {
+        collection.push_str(item.as_ref());
+    }
+}
+
+impl FromIterator<BoxStr> for String {
+    ghost start_gives = { λ it. it ≡ Some [] };
+    ghost collect_one_gives = { λ before item. specs.str.Appends before item };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> String
+    where
+        I: IntoIterator<Item = BoxStr> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = String::new();
+        collected.extend(items);
+        collected
+    }
+
+    #[inline]
+    fn start_collecting() -> Option<String> {
+        Some(String::new())
+    }
+
+    #[inline]
+    fn collect_one(collected: &mut String, item: BoxStr, _more: usize) -> bool {
+        collected.push_str(item.as_ref());
+        true
+    }
+}
+
+/// Rust also collects a `Box<str>` from `char`s, `&char`s, `&str`s and `Box<str>`s. Those impls would have to be in
+/// `alloc`, the crate of `BoxStr`, which has no `String` to collect into.
+macro_rules! collected_from {
+    ($($Item:ty),*) => {$(
+        impl<'a> FromIterator<$Item> for BoxStr {
+            #[partial]
+            fn from_iter<I>(items: I) -> BoxStr
+            where
+                I: IntoIterator<Item = $Item> + Drop,
+                I::IntoIter: Drop,
+            {
+                String::from_iter(items).into_boxed_str()
+            }
+        }
+    )*};
+}
+
+collected_from!(String, CowStr<'a>);

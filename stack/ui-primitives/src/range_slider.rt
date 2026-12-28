@@ -1,0 +1,133 @@
+//! A range slider: two values between a minimum and a maximum, each moved
+//! in steps. The thumbs can meet but not cross, and each one's limits
+//! follow the other. Right and Up add a step, Left and Down take one
+//! away, Page Up and Page Down move a big step, and Home and End jump to
+//! the ends.
+
+#![dialect(Rust)]
+
+use crate::part::Part;
+use crate::slider::{moved, snap};
+use crate::Key;
+use ui::element::{BuildError, Element};
+
+/// Which thumb of a [`RangeSlider`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thumb {
+    /// The lower value.
+    Low,
+    /// The higher value.
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeSlider {
+    min: i64,
+    max: i64,
+    step: i64,
+    low: i64,
+    high: i64,
+    disabled: bool,
+}
+
+impl RangeSlider {
+    /// A range slider over `min..=max` moving by `step` (at least 1), with
+    /// Page Up and Page Down moving ten steps. `low` and `high` are
+    /// snapped into the range; the low thumb cannot pass the high one. A
+    /// `max` below `min` is taken as `min`.
+    pub fn new(min: i64, max: i64, step: i64, low: i64, high: i64) -> RangeSlider {
+        let step = step.max(1);
+        let max = max.max(min);
+        let high = snap(min, max, step, high);
+        let low = snap(min, high, step, low);
+        RangeSlider { min, max, step, low, high, disabled: false }
+    }
+
+    /// The same slider, disabled: keys do nothing.
+    pub fn disabled(mut self, disabled: bool) -> RangeSlider {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn low(&self) -> i64 {
+        self.low
+    }
+
+    pub fn high(&self) -> i64 {
+        self.high
+    }
+
+    /// Sets the low thumb, clamped to the minimum and the high thumb and
+    /// snapped to the nearest stop. Returns the value kept.
+    pub fn set_low(&mut self, value: i64) -> i64 {
+        self.low = snap(self.min, self.high, self.step, value);
+        self.low
+    }
+
+    /// Sets the high thumb, clamped to the low thumb and the maximum and
+    /// snapped to the nearest stop. Returns the value kept.
+    pub fn set_high(&mut self, value: i64) -> i64 {
+        self.high = snap(self.low, self.max, self.step, value);
+        self.high
+    }
+
+    /// A key on one thumb. Returns whether that thumb's value changed.
+    pub fn key(&mut self, thumb: Thumb, key: Key) -> bool {
+        if self.disabled {
+            return false;
+        }
+        let (min, max, value) = match thumb {
+            Thumb::Low => (self.min, self.high, self.low),
+            Thumb::High => (self.low, self.max, self.high),
+        };
+        let Some(to) = moved(min, max, self.step, value, key) else {
+            return false;
+        };
+        let changed = to != value;
+        match thumb {
+            Thumb::Low => self.low = to,
+            Thumb::High => self.high = to,
+        }
+        changed
+    }
+
+    /// The range slider, named `label`, with one labelled slider thumb
+    /// for each end. `low_text` and `high_text`, when given, are what a
+    /// screen reader says for the values ("$20", "$80").
+    pub fn view(
+        &self,
+        label: &str,
+        low_label: &str,
+        low_text: Option<&str>,
+        high_label: &str,
+        high_text: Option<&str>,
+    ) -> Result<Element, BuildError> {
+        Part::new("div", "range-slider")
+            .attr("role", "group")
+            .attr("aria-label", label)
+            .child(self.thumb(low_label, low_text, self.min, self.high, self.low))
+            .child(self.thumb(high_label, high_text, self.low, self.max, self.high))
+            .build()
+    }
+
+    fn thumb(
+        &self,
+        label: &str,
+        value_text: Option<&str>,
+        min: i64,
+        max: i64,
+        value: i64,
+    ) -> Result<Element, BuildError> {
+        Part::new("div", "slider")
+            .attr("role", "slider")
+            .attr("tabindex", if self.disabled { "-1" } else { "0" })
+            .attr("aria-label", label)
+            .attr("aria-valuemin", min.to_string())
+            .attr("aria-valuemax", max.to_string())
+            .attr("aria-valuenow", value.to_string())
+            .attr("aria-orientation", "horizontal")
+            .attr_if(value_text.is_some(), "aria-valuetext", value_text.unwrap_or(""))
+            .attr_if(self.disabled, "aria-disabled", "true")
+            .build()
+    }
+}

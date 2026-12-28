@@ -361,8 +361,8 @@ impl Emitter {
             self.builder.flag(flagged);
         }
         for &place in SmallVec::from_slice(&self.plan.must_move).as_slice() {
-            // A variable in unreachable code is never declared.
-            if self.is_declared(place) {
+            // A variable in unreachable code is never declared. And a panic may lose what can't be dropped.
+            if !cx.unwinds && self.is_declared(place) {
                 let linear = self.place(cx, place);
                 self.builder.require_move(linear);
             }
@@ -422,7 +422,8 @@ impl Emitter {
                 self.assign_location(cx, site, place)
             }
             Op::Call(place, callee, values) => {
-                let (target, operands) = self.call(cx, callee, values);
+                let output = self.draft.places().ty(place);
+                let (target, operands) = self.call(cx, callee, values, output);
                 let destination = self.destination(cx, place);
                 self.builder
                     .push(site, Statement::Call(destination, target, operands));

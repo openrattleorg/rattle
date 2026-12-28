@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! The request loop and the open-document store.
 
@@ -49,6 +50,7 @@ pub struct Server<'f> {
     front_ends: &'f [&'f dyn FrontEnd],
     docs: HashMap<String, Document>,
     initialized: bool,
+    plain_hover: bool,
     shutdown: bool,
     /// When the files the open documents' analyses read were last checked for changes on disk.
     looked: Option<std::time::Instant>,
@@ -152,6 +154,7 @@ impl<'f> Server<'f> {
             front_ends,
             docs: HashMap::new(),
             initialized: false,
+            plain_hover: false,
             shutdown: false,
             looked: None,
             look_every: std::time::Duration::from_secs(1),
@@ -204,6 +207,18 @@ impl<'f> Server<'f> {
             )),
             "initialize" => {
                 self.initialized = true;
+                // The client lists formats in order of preference. Keep Markdown as the default.
+                let formats = &params["capabilities"]["textDocument"]["hover"]["contentFormat"];
+                self.plain_hover = formats
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|format| match format.as_str()? {
+                        "plaintext" => Some(true),
+                        "markdown" => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
                 Ok(self.capabilities())
             }
             "shutdown" => {
@@ -223,8 +238,8 @@ impl<'f> Server<'f> {
     }
 
     fn notification(&mut self, method: &str, params: Value) -> Vec<Value> {
-        // the protocol: notifications before `initialize` are dropped
-        if !self.initialized {
+        // Ignore notifications outside the session. The run loop handles `exit` separately.
+        if !self.initialized || self.shutdown {
             return Vec::new();
         }
         match method {
@@ -519,6 +534,11 @@ impl<'f> Server<'f> {
     }
 
     fn hover(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let (kind, open, close) = if self.plain_hover {
+            ("plaintext", "", "")
+        } else {
+            ("markdown", "```antt\n", "\n```")
+        };
         let Some((doc, analysis, offset)) = self.doc_at(params)? else {
             return Ok(Value::Null);
         };
@@ -527,18 +547,18 @@ impl<'f> Server<'f> {
         };
         let idx = &doc.index;
         let (declared, instantiated) = h.shown();
-        let mut md = format!("```antt\n{declared}\n```");
+        let mut value = format!("{open}{declared}{close}");
         if let Some(inst) = &instantiated {
-            md += &format!("\n\nat this use:\n```antt\n{inst}\n```");
+            value += &format!("\n\nat this use:\n{open}{inst}{close}");
         }
         if let Some(cx) = &h.context {
-            md += &format!("\n\ncontext:\n```antt\n{cx}\n```");
+            value += &format!("\n\ncontext:\n{open}{cx}{close}");
         }
         if let Some(doc) = &h.doc {
-            md += &format!("\n\n{doc}");
+            value += &format!("\n\n{doc}");
         }
         Ok(json!({
-            "contents": {"kind": "markdown", "value": md},
+            "contents": {"kind": kind, "value": value},
             "range": idx.range_json(h.span.start as usize, h.span.end as usize),
         }))
     }
@@ -830,6 +850,8 @@ pub fn uri_to_path(uri: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Ok(h) = u8::from_str_radix(
                 std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"),
                 16,
@@ -865,15 +887,17 @@ pub fn path_to_uri(path: &str) -> String {
     });
     let mut plain = path.to_owned();
     if path.starts_with('/') {
+        // Keep the drive and its root slash out of reach of parent segments.
+        let (root, rest) = path.split_at(if drive { 4 } else { 1 });
         let mut segments = Vec::new();
-        for segment in path.split('/') {
+        for segment in rest.split('/') {
             match segment {
                 "" | "." => {}
                 ".." => _ = segments.pop(),
                 _ => segments.push(segment),
             }
         }
-        plain = format!("/{}", segments.join("/"));
+        plain = format!("{root}{}", segments.join("/"));
     }
     let mut s = String::from("file://");
     for b in plain.bytes() {

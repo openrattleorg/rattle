@@ -12,6 +12,7 @@ ghost { from Rattle.types.specs.Ranges use HasBoth };
 ghost { from Rattle.types.specs.Table use Has };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
 
 use super::witness::fixed_parts;
 use crate::scope::bound::sharing::are_identical;
@@ -54,6 +55,7 @@ impl Scope<'_> {
             head.with_self(true),
             arguments.as_slice(),
         ));
+        let bound = self.with_witnesses_in_scope(types, bound)?;
 
         let facts = self.facts_about(types, &[Fact::new(bound, hidden)], hidden)?;
         let is_alone = self.inherits_open_type(types, facts.as_slice())?;
@@ -74,6 +76,34 @@ impl Scope<'_> {
             )?;
         }
         Ok(())
+    }
+
+    /// A method of `trait Map<K: Kind>` can name `K::Key`. A call through `dyn Map<K>` has to find the
+    /// `Key` that is in scope there, so the `dyn` fixes the witness of `K: Kind` as any other bound does.
+    /// One that depends on the hidden type stays open.
+    fn with_witnesses_in_scope(
+        &self,
+        types: &mut Inference,
+        bound: TraitBound,
+    ) -> Result<TraitBound, Error>
+        requires ready { IsReady self.now types.old }
+        requires bound { IsBound (items_of self.now) types.old.table bound }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (IsBound (items_of self.now) types.new.table) }
+    {
+        let shared = match self.share_witnesses(types, bound) {
+            Err(Error::Unavailable) => return Err(Error::Unavailable),
+            Err(_) => return Ok(bound),
+            Ok(shared) => shared,
+        };
+        types.find_plain(shared.ty);
+        let children = types.children(shared.ty);
+        for index in 1..children.len() {
+            if mentions_hidden(types, children[index]) {
+                return Ok(bound);
+            }
+        }
+        Ok(shared)
     }
 
     fn is_send_or_sync(&self, trait_id: ItemId) -> bool {

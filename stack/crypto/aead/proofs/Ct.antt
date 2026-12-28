@@ -1,0 +1,36 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, bit_or, bit_xor, refl, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
+from native.List use get_elem?, length
+from Rattle.aead.specs use item
+from Rattle.aead.crate.proofs.Lists use ext_item
+from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ap, sym, ◌∙◌
+-- the imports above
+
+-- All items of `a` below `n` are those of `b`.
+abbrev pub Alike : List ℕ → List ℕ → ℕ → Type 0
+Alike a b n = (k : ℕ) → k < n → get_elem? a k ≡ get_elem? b k
+
+-- One more byte: the OR of the differences is zero exactly while all bytes so far were equal.
+pub step : (a b : List ℕ) (i d ea eb : ℕ) → get_elem? a i ≡ Some ea → get_elem? b i ≡ Some eb
+    → ((d ≡ 0) ↔ Alike a b i) → (bit_or d (bit_xor ea eb) ≡ 0) ↔ Alike a b (i + 1)
+unfolding Alike
+step a b i d ea eb ha hb inv =
+    ( λ z k hk.
+        let both = (bit_or-eq-zero_iff d (bit_xor ea eb)).0 z in
+        let same : ea ≡ eb = (bit_xor-eq-zero_iff ea eb).0 both.1 in
+        let old = inv.0 both.0 in
+        let cases : (k < i) ⊎ (k ≡ i) = omega in
+        elim cases [
+          | inl lt ↦ old k lt
+          | inr eq ↦ rw eq (ha ∙ ap Some same ∙ sym hb)
+        ],
+      λ all.
+        (bit_or-eq-zero_iff d (bit_xor ea eb)).1
+          ( inv.1 (λ k hk. all k (omega only hk)),
+            (bit_xor-eq-zero_iff ea eb).1 (let e : get_elem? a i ≡ get_elem? b i = all i omega in grind only (ha, hb, e)) ) )
+
+pub ext_alike : (a b : List ℕ) → length a ≡ length b → Alike a b (length a) → a ≡ b
+unfolding Alike item
+ext_alike a b hl h = ext_item a b hl (λ j hj. rw (h j hj) refl)

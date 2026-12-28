@@ -1,0 +1,133 @@
+//! A sheet: a modal panel that slides in from an edge of the screen. It
+//! uses the same dialog pattern as [`dialog`](crate::dialog): while open,
+//! Tab and Shift+Tab stay inside it, Escape closes it, and closing gives
+//! focus back to what opened it. A click outside closes it.
+//!
+//! The edge is a setting. The panel can be dragged closed, and there is
+//! always a button that does the same. With reduced motion requested, the
+//! view marks itself so styles do not animate it.
+
+#![dialect(Rust)]
+
+use crate::dialog::Dialog;
+use crate::part::{bool_text, open_text, Part};
+use crate::Key;
+use ui::diff::Path;
+use ui::element::{BuildError, Element};
+
+/// The edge the sheet slides in from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl Edge {
+    fn name(self) -> &'static str {
+        match self {
+            Edge::Top => "top",
+            Edge::Right => "right",
+            Edge::Bottom => "bottom",
+            Edge::Left => "left",
+        }
+    }
+}
+
+/// How far a drag must go, in pixels, before the sheet closes.
+const DRAG_THRESHOLD: u32 = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sheet {
+    id: String,
+    dialog: Dialog,
+    edge: Edge,
+    reduced_motion: bool,
+}
+
+impl Sheet {
+    /// A closed sheet on `edge`. `id` names its parts (`ID-title`,
+    /// `ID-close`).
+    pub fn new(id: &str, edge: Edge) -> Sheet {
+        Sheet { id: id.to_string(), dialog: Dialog::new(id), edge, reduced_motion: false }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.dialog.is_open()
+    }
+
+    pub fn edge(&self) -> Edge {
+        self.edge
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    /// The user asked the system for less motion.
+    pub fn less_motion(&mut self) {
+        self.reduced_motion = true;
+    }
+
+    /// Opens the sheet, remembering `opener` for when it closes. Returns
+    /// where focus goes: the first stop inside the sheet at `at` in `page`
+    /// (the page as rendered open), or the sheet itself.
+    pub fn open(&mut self, page: &Element, at: &Path, opener: Path) -> Path {
+        self.dialog.open(page, at, opener)
+    }
+
+    /// Closes the sheet. Returns the opener, where focus goes back.
+    pub fn close(&mut self) -> Option<Path> {
+        self.dialog.close()
+    }
+
+    /// A click landed outside the sheet. Closes it and returns the opener.
+    pub fn click_outside(&mut self) -> Option<Path> {
+        self.dialog.close()
+    }
+
+    /// Dragged `distance` pixels toward the closing edge. Closes the sheet
+    /// and returns the opener when the drag goes far enough.
+    pub fn drag(&mut self, distance: u32) -> Option<Path> {
+        if distance >= DRAG_THRESHOLD {
+            self.dialog.close()
+        } else {
+            None
+        }
+    }
+
+    /// A key pressed while focus is at `focus`. Returns where focus goes:
+    /// Tab and Shift+Tab move among the stops inside the sheet and wrap
+    /// there, and Escape closes it and returns to the opener.
+    pub fn key(&mut self, page: &Element, at: &Path, focus: Option<&Path>, key: Key) -> Option<Path> {
+        self.dialog.key(page, at, focus, key)
+    }
+
+    /// The sheet around `body`, named by `title`. It always includes a close
+    /// button. Closed, it is `hidden`, so nothing in it is announced or
+    /// reached by Tab.
+    pub fn view(&self, title: &str, body: Vec<Element>) -> Result<Element, BuildError> {
+        Part::new("div", "sheet")
+            .attr("role", "dialog")
+            .attr("aria-modal", "true")
+            .attr("aria-labelledby", format!("{}-title", self.id))
+            .attr("id", &self.id)
+            .attr("tabindex", "-1")
+            .attr("data-state", open_text(self.is_open()))
+            .attr("data-edge", self.edge.name())
+            .attr("data-reduced-motion", bool_text(self.reduced_motion))
+            .attr_if(!self.is_open(), "hidden", "")
+            .child(Part::new("h2", "title").attr("id", format!("{}-title", self.id)).text(title).build())
+            .child(
+                Part::new("button", "close")
+                    .attr("type", "button")
+                    .attr("id", format!("{}-close", self.id))
+                    .attr("aria-label", "Close")
+                    .text("Close")
+                    .build(),
+            )
+            .children(body.into_iter().map(Ok))
+            .build()
+    }
+}

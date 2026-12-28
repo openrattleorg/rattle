@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+//! Drag and drop: what a drag carries, which element offers it, and which
+//! drop zone takes it.
+//!
+//! Owns: `Transfer` (the data and files of one drag), `Effect`, and the
+//! two lookups a renderer makes in the shown tree: `source` when a drag
+//! starts, and `target` while it moves, to know whether to allow a drop
+//! there and with what effect. Never absorbs: the platform's drag events
+//! (each renderer's), or reading file bytes (`files`).
+//!
+//! Markup: a drag source is an element with `draggable="true"`; it offers
+//! each `data-drag-<kind>` attribute as data, where `text`, `uri`, `html`
+//! and `json` stand for "text/plain", "text/uri-list", "text/html" and
+//! "application/json", and any other kind for "application/x-rattle-<kind>".
+//! `data-drag-effect` lists what it allows ("copy move link", the default
+//! being all three). A drop zone has `data-drop-accept`, a list of media
+//! types ("text/plain"), families ("text/*"), file extensions (".png") or
+//! "files" for any file, and may name its effect with `data-drop-effect`
+//! (default "copy"). A zone that does not take the drag lets the zone
+//! around it try.
+
+use crate::files::{accepts, FileInfo};
+use ui::diff::Path;
+use ui::element::{Element, Node};
+
+/// What a drop does with the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Copy,
+    Move,
+    Link,
+}
+
+impl Effect {
+    pub const ALL: [Effect; 3] = [Effect::Copy, Effect::Move, Effect::Link];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Effect::Copy => "copy",
+            Effect::Move => "move",
+            Effect::Link => "link",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Effect> {
+        Effect::ALL.into_iter().find(|effect| effect.name().eq_ignore_ascii_case(name.trim()))
+    }
+}
+
+/// The data and files of one drag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    items: Vec<(String, String)>,
+    files: Vec<FileInfo>,
+    allowed: Vec<Effect>,
+}
+
+impl Default for Transfer {
+    fn default() -> Transfer {
+        Transfer { items: Vec::new(), files: Vec::new(), allowed: Effect::ALL.to_vec() }
+    }
+}
+
+impl Transfer {
+    pub fn new() -> Transfer {
+        Transfer::default()
+    }
+
+    /// Adds `data` as `kind` (case ignored), replacing data of that kind.
+    pub fn with(mut self, kind: &str, data: &str) -> Transfer {
+        let kind = kind.trim().to_ascii_lowercase();
+        self.items.retain(|(existing, _)| *existing != kind);
+        self.items.push((kind, data.to_string()));
+        self
+    }
+
+    /// Adds a file, as when files are dragged in from outside.
+    pub fn file(mut self, file: FileInfo) -> Transfer {
+        self.files.push(file);
+        self
+    }
+
+    /// Limits the effects a drop may have.
+    pub fn allow(mut self, effects: &[Effect]) -> Transfer {
+        self.allowed = effects.to_vec();
+        self
+    }
+
+    /// The data of `kind`, case ignored.
+    pub fn get(&self, kind: &str) -> Option<&str> {
+        let kind = kind.trim().to_ascii_lowercase();
+        self.items.iter().find(|(existing, _)| *existing == kind).map(|(_, data)| data.as_str())
+    }
+
+    /// The kinds of data carried, in the order added.
+    pub fn types(&self) -> Vec<&str> {
+        self.items.iter().map(|(kind, _)| kind.as_str()).collect()
+    }
+
+    pub fn files(&self) -> &[FileInfo] {
+        &self.files
+    }
+
+    pub fn allowed(&self) -> &[Effect] {
+        &self.allowed
+    }
+
+    /// Whether one token of a `data-drop-accept` list takes this drag.
+    fn taken_by(&self, token: &str) -> bool {
+        let token = token.to_ascii_lowercase();
+        if token == "files" {
+            return !self.files.is_empty();
+        }
+        if token.starts_with('.') || token.contains('/') {
+            if self.files.iter().any(|file| accepts(&token, file)) {
+                return true;
+            }
+        }
+        match token.strip_suffix("/*") {
+            Some(family) => self.items.iter().any(|(kind, _)| kind.split_once('/').is_some_and(|(k, _)| k == family)),
+            None => self.items.iter().any(|(kind, _)| *kind == token),
+        }
+    }
+}
+
+fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+    node.attrs().iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+}
+
+/// The nodes from the root to `path`, each with its path; `None` if the
+/// path leaves the tree or ends on text.
+fn route<'a>(tree: &'a Element, path: &[usize]) -> Option<Vec<(Path, &'a Node)>> {
+    let mut nodes = Vec::new();
+    let mut here = tree;
+    for depth in 0..=path.len() {
+        let Element::Node(node) = here else {
+            return None;
+        };
+        nodes.push((path[..depth].to_vec(), node));
+        if let Some(&step) = path.get(depth) {
+            here = node.children().get(step)?;
+        }
+    }
+    Some(nodes)
+}
+
+fn media_type(kind: &str) -> String {
+    match kind {
+        "text" => "text/plain".to_string(),
+        "uri" => "text/uri-list".to_string(),
+        "html" => "text/html".to_string(),
+        "json" => "application/json".to_string(),
+        other => format!("application/x-rattle-{other}"),
+    }
+}
+
+/// What a drag started at `path` carries: the data of the nearest
+/// draggable element at or above it, and that element's path. `None`
+/// when nothing there is draggable.
+pub fn source(tree: &Element, path: &[usize]) -> Option<(Path, Transfer)> {
+    let (at, node) = route(tree, path)?.into_iter().rev().find(|(_, node)| attr(node, "draggable") == Some("true"))?;
+    let mut transfer = Transfer::new();
+    for (name, value) in node.attrs() {
+        match name.strip_prefix("data-drag-") {
+            Some("effect") => {
+                transfer = transfer.allow(&value.split_whitespace().filter_map(Effect::parse).collect::<Vec<_>>())
+            }
+            Some(kind) if !kind.is_empty() => transfer = transfer.with(&media_type(kind), value),
+            _ => {}
+        }
+    }
+    Some((at, transfer))
+}
+
+/// The drop zone a drag over `path` lands in: the nearest one at or above
+/// it whose `data-drop-accept` takes `transfer` and whose effect the drag
+/// allows, with that effect. `None` means no drop here.
+pub fn target(tree: &Element, path: &[usize], transfer: &Transfer) -> Option<(Path, Effect)> {
+    route(tree, path)?.into_iter().rev().find_map(|(at, node)| {
+        let accept = attr(node, "data-drop-accept")?;
+        let effect = match attr(node, "data-drop-effect") {
+            Some(name) => Effect::parse(name)?,
+            None => Effect::Copy,
+        };
+        let taken = accept.split([',', ' ']).filter(|token| !token.is_empty()).any(|token| transfer.taken_by(token));
+        (taken && transfer.allowed().contains(&effect)).then_some((at, effect))
+    })
+}

@@ -1,0 +1,597 @@
+//! Structured Field Values for HTTP (RFC 9651): Items, Lists and
+//! Dictionaries, parsed and serialized as pure functions of text.
+//!
+//! Owns: the value types, `parse_item`, `parse_list`, `parse_dictionary`,
+//! the `serialize_*` function of each and the limits.
+//! Never absorbs: finding a field in a message (`request`) or joining its
+//! lines. A field sent on several lines is given here joined with `, `.
+//!
+//! The properties it keeps, tested in `sfv_tests.rt`: parsing follows the
+//! algorithms of section 4.2 and refuses what they refuse; serializing
+//! follows section 4.1 and refuses a value the syntax cannot hold, so it
+//! never writes a line break into a field; what was parsed serializes and
+//! parses back equal.
+
+/// The longest field value read. A Byte Sequence of 16384 octets, which
+/// section 3.3.5 asks a parser to take, needs about 22 KiB.
+pub const MAX_INPUT: usize = 64 * 1024;
+/// The most members of a List, a Dictionary or an Inner List.
+pub const MAX_MEMBERS: usize = 1024;
+/// The most parameters of one Item or Inner List.
+pub const MAX_PARAMETERS: usize = 256;
+/// The largest Integer, 15 digits (section 3.3.1).
+const MAX_INTEGER: i64 = 999_999_999_999_999;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The text is not what section 4.2 accepts.
+    Malformed,
+    /// Past `MAX_INPUT`, `MAX_MEMBERS` or `MAX_PARAMETERS`.
+    TooLarge,
+    /// A value that section 4.1 cannot write.
+    Unwritable,
+}
+
+/// A Decimal: up to 12 integer digits and 3 fractional ones, kept exact as a
+/// count of thousandths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Decimal(i64);
+
+impl Decimal {
+    /// `thousandths / 1000`, unless it has more than 12 integer digits.
+    pub fn from_thousandths(thousandths: i64) -> Option<Decimal> {
+        (-MAX_INTEGER..=MAX_INTEGER).contains(&thousandths).then_some(Decimal(thousandths))
+    }
+
+    pub fn thousandths(self) -> i64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BareItem {
+    Integer(i64),
+    Decimal(Decimal),
+    /// Visible ASCII and spaces.
+    String(String),
+    Token(String),
+    Bytes(Vec<u8>),
+    Boolean(bool),
+    /// Seconds since the Unix epoch, written `@1659578233`.
+    Date(i64),
+    /// Any text, written `%"..."` with the bytes outside ASCII escaped.
+    DisplayString(String),
+}
+
+/// Parameters in the order their keys first appeared; a repeated key keeps
+/// its place and takes the last value.
+pub type Parameters = Vec<(String, BareItem)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub value: BareItem,
+    pub parameters: Parameters,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InnerList {
+    pub items: Vec<Item>,
+    pub parameters: Parameters,
+}
+
+/// A member of a List or a value of a Dictionary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Member {
+    Item(Item),
+    InnerList(InnerList),
+}
+
+/// Ordered like `Parameters`, with the same rule for a repeated key.
+pub type Dictionary = Vec<(String, Member)>;
+
+/// The value of `key` in `Parameters` or a `Dictionary`.
+pub fn get<'a, V>(entries: &'a [(String, V)], key: &str) -> Option<&'a V> {
+    entries.iter().find(|(name, _)| name == key).map(|(_, value)| value)
+}
+
+fn set<V>(entries: &mut Vec<(String, V)>, key: String, value: V) {
+    match entries.iter_mut().find(|(name, _)| *name == key) {
+        Some(entry) => entry.1 = value,
+        None => entries.push((key, value)),
+    }
+}
+
+/// Reads a field value that holds one Item.
+pub fn parse_item(input: &str) -> Result<Item, Error> {
+    let mut parser = Parser::start(input)?;
+    let item = parser.item()?;
+    parser.end()?;
+    Ok(item)
+}
+
+/// Reads a field value that holds a List. An empty value is an empty List.
+pub fn parse_list(input: &str) -> Result<Vec<Member>, Error> {
+    let mut parser = Parser::start(input)?;
+    let mut list = Vec::new();
+    let mut more = parser.peek().is_some();
+    while more {
+        if list.len() == MAX_MEMBERS {
+            return Err(Error::TooLarge);
+        }
+        list.push(parser.member()?);
+        more = parser.separator()?;
+    }
+    parser.end()?;
+    Ok(list)
+}
+
+/// Reads a field value that holds a Dictionary. An empty value is an empty
+/// Dictionary.
+pub fn parse_dictionary(input: &str) -> Result<Dictionary, Error> {
+    let mut parser = Parser::start(input)?;
+    let mut dictionary = Dictionary::new();
+    let mut more = parser.peek().is_some();
+    while more {
+        let key = parser.key()?;
+        let member = if parser.eat(b'=') {
+            parser.member()?
+        } else {
+            Member::Item(Item { value: BareItem::Boolean(true), parameters: parser.parameters()? })
+        };
+        set(&mut dictionary, key, member);
+        if dictionary.len() > MAX_MEMBERS {
+            return Err(Error::TooLarge);
+        }
+        more = parser.separator()?;
+    }
+    parser.end()?;
+    Ok(dictionary)
+}
+
+fn is_key_start(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte == b'*'
+}
+
+fn is_key_byte(byte: u8) -> bool {
+    is_key_start(byte) || byte.is_ascii_digit() || b"_-.".contains(&byte)
+}
+
+fn is_token_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'*'
+}
+
+/// RFC 9110 `tchar`, plus `:` and `/`.
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~:/".contains(&byte)
+}
+
+struct Parser<'a> {
+    input: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn start(input: &'a str) -> Result<Parser<'a>, Error> {
+        if input.len() > MAX_INPUT {
+            return Err(Error::TooLarge);
+        }
+        if !input.is_ascii() {
+            return Err(Error::Malformed);
+        }
+        let mut parser = Parser { input: input.as_bytes(), at: 0 };
+        parser.spaces();
+        Ok(parser)
+    }
+
+    /// Only spaces may follow the value.
+    fn end(&mut self) -> Result<(), Error> {
+        self.spaces();
+        match self.peek() {
+            None => Ok(()),
+            Some(_) => Err(Error::Malformed),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Result<u8, Error> {
+        let byte = self.peek().ok_or(Error::Malformed)?;
+        self.at += 1;
+        Ok(byte)
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        let found = self.peek() == Some(byte);
+        if found {
+            self.at += 1;
+        }
+        found
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), Error> {
+        if self.eat(byte) { Ok(()) } else { Err(Error::Malformed) }
+    }
+
+    /// Skips the bytes that `keep` takes and gives them back.
+    fn take(&mut self, keep: fn(u8) -> bool) -> &'a [u8] {
+        let from = self.at;
+        while self.peek().is_some_and(keep) {
+            self.at += 1;
+        }
+        let input: &'a [u8] = self.input;
+        &input[from..self.at]
+    }
+
+    fn spaces(&mut self) {
+        self.take(|byte| byte == b' ');
+    }
+
+    /// The end of a member: `false` at the end of the value, `true` after a
+    /// comma that another member follows.
+    fn separator(&mut self) -> Result<bool, Error> {
+        self.take(|byte| byte == b' ' || byte == b'\t');
+        if self.peek().is_none() {
+            return Ok(false);
+        }
+        self.expect(b',')?;
+        self.take(|byte| byte == b' ' || byte == b'\t');
+        match self.peek() {
+            Some(_) => Ok(true),
+            None => Err(Error::Malformed),
+        }
+    }
+
+    fn member(&mut self) -> Result<Member, Error> {
+        if self.peek() == Some(b'(') {
+            Ok(Member::InnerList(self.inner_list()?))
+        } else {
+            Ok(Member::Item(self.item()?))
+        }
+    }
+
+    fn inner_list(&mut self) -> Result<InnerList, Error> {
+        self.expect(b'(')?;
+        let mut items = Vec::new();
+        loop {
+            self.spaces();
+            if self.eat(b')') {
+                return Ok(InnerList { items, parameters: self.parameters()? });
+            }
+            if items.len() == MAX_MEMBERS {
+                return Err(Error::TooLarge);
+            }
+            items.push(self.item()?);
+            if !matches!(self.peek(), Some(b' ' | b')')) {
+                return Err(Error::Malformed);
+            }
+        }
+    }
+
+    fn item(&mut self) -> Result<Item, Error> {
+        let value = self.bare_item()?;
+        let parameters = self.parameters()?;
+        Ok(Item { value, parameters })
+    }
+
+    fn parameters(&mut self) -> Result<Parameters, Error> {
+        let mut parameters = Parameters::new();
+        while self.eat(b';') {
+            self.spaces();
+            let key = self.key()?;
+            let value = if self.eat(b'=') { self.bare_item()? } else { BareItem::Boolean(true) };
+            set(&mut parameters, key, value);
+            if parameters.len() > MAX_PARAMETERS {
+                return Err(Error::TooLarge);
+            }
+        }
+        Ok(parameters)
+    }
+
+    fn key(&mut self) -> Result<String, Error> {
+        if !self.peek().is_some_and(is_key_start) {
+            return Err(Error::Malformed);
+        }
+        Ok(ascii(self.take(is_key_byte)))
+    }
+
+    fn bare_item(&mut self) -> Result<BareItem, Error> {
+        match self.peek().ok_or(Error::Malformed)? {
+            b'-' | b'0'..=b'9' => self.number(),
+            b'"' => self.string(),
+            b':' => self.bytes(),
+            b'?' => self.boolean(),
+            b'@' => self.date(),
+            b'%' => self.display_string(),
+            byte if is_token_start(byte) => Ok(BareItem::Token(ascii(self.take(is_token_byte)))),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    /// An Integer of at most 15 digits, or a Decimal of at most 12 integer
+    /// and 3 fractional digits.
+    fn number(&mut self) -> Result<BareItem, Error> {
+        let sign = if self.eat(b'-') { -1 } else { 1 };
+        let whole = self.take(|byte| byte.is_ascii_digit());
+        if whole.is_empty() || whole.len() > 15 {
+            return Err(Error::Malformed);
+        }
+        if !self.eat(b'.') {
+            return Ok(BareItem::Integer(sign * number_of(whole)));
+        }
+        let fraction = self.take(|byte| byte.is_ascii_digit());
+        if whole.len() > 12 || fraction.is_empty() || fraction.len() > 3 {
+            return Err(Error::Malformed);
+        }
+        let scale = 10i64.pow(3 - fraction.len() as u32);
+        Ok(BareItem::Decimal(Decimal(sign * (number_of(whole) * 1000 + number_of(fraction) * scale))))
+    }
+
+    fn string(&mut self) -> Result<BareItem, Error> {
+        self.expect(b'"')?;
+        let mut text = String::new();
+        loop {
+            match self.next()? {
+                b'"' => return Ok(BareItem::String(text)),
+                b'\\' => match self.next()? {
+                    byte @ (b'"' | b'\\') => text.push(byte as char),
+                    _ => return Err(Error::Malformed),
+                },
+                byte @ 0x20..=0x7e => text.push(byte as char),
+                _ => return Err(Error::Malformed),
+            }
+        }
+    }
+
+    fn bytes(&mut self) -> Result<BareItem, Error> {
+        self.expect(b':')?;
+        let text = self.take(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte));
+        self.expect(b':')?;
+        decode_base64(text).map(BareItem::Bytes).ok_or(Error::Malformed)
+    }
+
+    fn boolean(&mut self) -> Result<BareItem, Error> {
+        self.expect(b'?')?;
+        match self.next()? {
+            b'1' => Ok(BareItem::Boolean(true)),
+            b'0' => Ok(BareItem::Boolean(false)),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    fn date(&mut self) -> Result<BareItem, Error> {
+        self.expect(b'@')?;
+        match self.number()? {
+            BareItem::Integer(seconds) => Ok(BareItem::Date(seconds)),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    fn display_string(&mut self) -> Result<BareItem, Error> {
+        self.expect(b'%')?;
+        self.expect(b'"')?;
+        let mut bytes = Vec::new();
+        loop {
+            match self.next()? {
+                b'"' => return String::from_utf8(bytes).map(BareItem::DisplayString).map_err(|_| Error::Malformed),
+                // Two lower-case hex digits.
+                b'%' => {
+                    let high = hex_digit(self.next()?)?;
+                    let low = hex_digit(self.next()?)?;
+                    bytes.push(high << 4 | low);
+                }
+                byte @ 0x20..=0x7e => bytes.push(byte),
+                _ => return Err(Error::Malformed),
+            }
+        }
+    }
+}
+
+/// For bytes the parser has already checked to be ASCII.
+fn ascii(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| byte as char).collect()
+}
+
+/// The value of at most 15 digits, which fits in an `i64`.
+fn number_of(digits: &[u8]) -> i64 {
+    digits.iter().fold(0, |value, &digit| value * 10 + i64::from(digit - b'0'))
+}
+
+fn hex_digit(byte: u8) -> Result<u8, Error> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(Error::Malformed),
+    }
+}
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Base64 (RFC 4648 section 4). Missing padding is accepted, as section
+/// 4.2.7 asks.
+fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+    let padding = text.iter().rev().take_while(|&&byte| byte == b'=').count();
+    let data = &text[..text.len() - padding];
+    if padding > 2 || (padding > 0 && text.len() % 4 != 0) || data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len() / 4 * 3 + 2);
+    let (mut buffer, mut bits) = (0u32, 0);
+    for &byte in data {
+        let value = ALPHABET.iter().position(|&a| a == byte)?;
+        buffer = (buffer << 6 | value as u32) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn encode_base64(data: &[u8], out: &mut String) {
+    for chunk in data.chunks(3) {
+        let mut group = [0u8; 4];
+        group[1..1 + chunk.len()].copy_from_slice(chunk);
+        let group = u32::from_be_bytes(group);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(group >> (18 - 6 * i) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+}
+
+/// Writes an Item as a field value.
+pub fn serialize_item(item: &Item) -> Result<String, Error> {
+    let mut out = String::new();
+    write_item(item, &mut out)?;
+    Ok(out)
+}
+
+/// Writes a List as a field value. An empty List gives the empty string, and
+/// its field is then left out of the message (section 4.1).
+pub fn serialize_list(list: &[Member]) -> Result<String, Error> {
+    let mut out = String::new();
+    for (i, member) in list.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_member(member, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Writes a Dictionary as a field value. An empty one gives the empty string,
+/// as for a List.
+pub fn serialize_dictionary(dictionary: &[(String, Member)]) -> Result<String, Error> {
+    let mut out = String::new();
+    for (i, (key, member)) in dictionary.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_key(key, &mut out)?;
+        match member {
+            // A true value is written as the key and its parameters.
+            Member::Item(Item { value: BareItem::Boolean(true), parameters }) => write_parameters(parameters, &mut out)?,
+            _ => {
+                out.push('=');
+                write_member(member, &mut out)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn write_member(member: &Member, out: &mut String) -> Result<(), Error> {
+    match member {
+        Member::Item(item) => write_item(item, out),
+        Member::InnerList(list) => {
+            out.push('(');
+            for (i, item) in list.items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_item(item, out)?;
+            }
+            out.push(')');
+            write_parameters(&list.parameters, out)
+        }
+    }
+}
+
+fn write_item(item: &Item, out: &mut String) -> Result<(), Error> {
+    write_bare_item(&item.value, out)?;
+    write_parameters(&item.parameters, out)
+}
+
+fn write_parameters(parameters: &[(String, BareItem)], out: &mut String) -> Result<(), Error> {
+    for (key, value) in parameters {
+        out.push(';');
+        write_key(key, out)?;
+        if *value != BareItem::Boolean(true) {
+            out.push('=');
+            write_bare_item(value, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_key(key: &str, out: &mut String) -> Result<(), Error> {
+    if !key.bytes().next().is_some_and(is_key_start) || !key.bytes().all(is_key_byte) {
+        return Err(Error::Unwritable);
+    }
+    out.push_str(key);
+    Ok(())
+}
+
+fn write_integer(value: i64, out: &mut String) -> Result<(), Error> {
+    if !(-MAX_INTEGER..=MAX_INTEGER).contains(&value) {
+        return Err(Error::Unwritable);
+    }
+    out.push_str(&value.to_string());
+    Ok(())
+}
+
+fn write_bare_item(value: &BareItem, out: &mut String) -> Result<(), Error> {
+    match value {
+        BareItem::Integer(value) => write_integer(*value, out)?,
+        BareItem::Decimal(Decimal(thousandths)) => {
+            if *thousandths < 0 {
+                out.push('-');
+            }
+            let magnitude = thousandths.unsigned_abs();
+            let fraction = format!("{:03}", magnitude % 1000);
+            // At least one fractional digit: `4.0`, not `4`.
+            let fraction = match fraction.trim_end_matches('0') {
+                "" => "0",
+                digits => digits,
+            };
+            out.push_str(&format!("{}.{fraction}", magnitude / 1000));
+        }
+        BareItem::String(text) => {
+            if !text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+                return Err(Error::Unwritable);
+            }
+            out.push('"');
+            for c in text.chars() {
+                if c == '"' || c == '\\' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        }
+        BareItem::Token(token) => {
+            if !token.bytes().next().is_some_and(is_token_start) || !token.bytes().all(is_token_byte) {
+                return Err(Error::Unwritable);
+            }
+            out.push_str(token);
+        }
+        BareItem::Bytes(bytes) => {
+            out.push(':');
+            encode_base64(bytes, out);
+            out.push(':');
+        }
+        BareItem::Boolean(value) => out.push_str(if *value { "?1" } else { "?0" }),
+        BareItem::Date(seconds) => {
+            out.push('@');
+            write_integer(*seconds, out)?;
+        }
+        BareItem::DisplayString(text) => {
+            out.push_str("%\"");
+            for byte in text.bytes() {
+                if byte == b'%' || byte == b'"' || !(0x20..=0x7e).contains(&byte) {
+                    out.push_str(&format!("%{byte:02x}"));
+                } else {
+                    out.push(byte as char);
+                }
+            }
+            out.push('"');
+        }
+    }
+    Ok(())
+}

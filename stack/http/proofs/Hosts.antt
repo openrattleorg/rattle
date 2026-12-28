@@ -1,0 +1,73 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Hosts ⦃this_target : ThisTarget⦄ where
+
+from Rattle.head.crate.needs use
+    is_host_value-returns-goal, is_host_value-returns-then-is_empty-goal, is_host_value-returns-then-value-eq91-goal,
+    is_host_value-is_port_part-2-requires-goal, is_port_part-returns-goal, is_port_part-returns-then-at-len-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.head.specs.HostLemmas use literal_of, port_digits, port_empty, value_literal, value_plain
+from Rattle.head.specs.Scan use count, count_le_length
+from Rattle.head.specs.Host use is_address_byte, is_name_byte
+from Rattle.head.specs.Host use is_host_value as hvalue, is_port_part as hport
+from native.List use drop, drop-drop, drop_of_length-le, length, length-drop, length-eq-zero_iff
+from Rattle.head.specs.After use after_here
+from Rattle.head.specs.Reading use after
+from std.Path use ap, subst, sym, ◌∙◌
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Option use none, some
+-- the imports above
+
+pub is_port_part-returns-then-at-len {𝓁} : is_port_part-returns-then-at-len-goal {𝓁}
+is_port_part-returns-then-at-len known r =
+    port_empty _ (drop_of_length-le known.args.value.now (omega only (known.if-at-len.is, known.len.ensures.value)))
+
+pub is_port_part-returns {𝓁} : is_port_part-returns-goal {𝓁}
+is_port_part-returns known r =
+    let V = known.args.value.now in
+    let at = known.args.at in
+    let after = rw known.if-not-byte_at.is at known.byte_at.ensures.value in
+    let same : known.digits_end.result ≡ known.len-2.result = grind only (r) in
+    port_digits (drop at V) (drop (at + 1) V) after
+      (omega only (same, known.digits_end.ensures.value, known.len-2.ensures.value, length-drop (at + 1) V))
+
+pub is_host_value-returns-then-is_empty {𝓁} : is_host_value-returns-then-is_empty-goal {𝓁}
+unfolding hvalue
+is_host_value-returns-then-is_empty known r =
+    let empty : length known.args.value.now ≡ 0 = grind only (known.is_empty.ensures.value, known.if-is_empty.is) in
+    rw ((length-eq-zero_iff known.args.value.now).0 empty) refl
+
+pub is_host_value-returns-then-value-eq91 {𝓁} : is_host_value-returns-then-value-eq91-goal {𝓁}
+is_host_value-returns-then-value-eq91 known r =
+    let V = known.args.value.now in
+    let end = known.address_end-end.result in
+    elim known.after-if-end-gt1.branch [
+    | inl way ↦
+        let vform : V ≡ 91 ∷ drop 1 V =
+            rw known.if-value-eq91.is at (drop_next V 0 known.element-value.is) in
+        let c : end - 1 ≡ count is_address_byte (drop 1 V) = omega only known.address_end-end.ensures.value in
+        let sum : 1 + (end - 1) ≡ end = omega only way.if-end-gt1.is in
+        let aft : after [ 93 ] (drop (end - 1) (drop 1 V)) ≡ some (drop (end + 1) V) =
+            rw (drop-drop (end - 1) 1 V, sum) (rw way.if-byte_at.is at way.byte_at.ensures.value) in
+        let lit = literal_of (drop 1 V) (drop (end + 1) V) (end - 1) c (omega only way.if-end-gt1.is) aft
+            (way.is_port_part.ensures.value way.if-is_port_part.is) in
+        subst (λ L. hvalue L ≡ true) (sym vform) (value_literal (drop 1 V) lit)
+    | inr way ↦ absurd (grind only (r, way.value-is))
+    ]
+
+pub is_host_value-is_port_part-2-requires {𝓁} : is_host_value-is_port_part-2-requires-goal {𝓁}
+is_host_value-is_port_part-2-requires known =
+    omega only (count_le_length is_name_byte known.args.value.now, known.name_end.ensures.value)
+
+pub is_host_value-returns {𝓁} : is_host_value-returns-goal {𝓁}
+is_host_value-returns known r =
+    let V = known.args.value.now in
+    let cnt : known.name_end.result ≡ count is_name_byte V = omega only known.name_end.ensures.value in
+    let nonempty : 0 < length V = grind only (known.is_empty.ensures.value, known.if-is_empty.is) in
+    let vform : V ≡ known.element-value.value ∷ drop 1 V = drop_next V 0 known.element-value.is in
+    let p0 = rw cnt at (known.is_port_part-2.ensures.value r) in
+    subst (λ L. hvalue L ≡ true) (sym vform)
+      (value_plain known.element-value.value (drop 1 V) known.if-value-eq91.is (rw vform at p0))

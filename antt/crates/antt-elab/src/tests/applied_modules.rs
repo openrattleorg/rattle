@@ -1945,3 +1945,43 @@ fn a_goal_is_not_shown_behind_a_name_that_a_block_has_given_to_another_module() 
     let shown = &goal.expect("a goal").glued;
     assert!(!shown.contains("Q.count"), "{shown}");
 }
+
+fn check_ruleset_line_after_block(argument: &str, closed: bool) {
+    let source = format!(
+        "from lib.Base use ℕ\nfrom lib.Mon use Mon, nat\nmod _ (M : Mon ℕ) where\n  from lib.Props {argument} use ε-left\n  ruleset selected = ε-left\n  keep : ℕ\n  keep = M.e\n"
+    );
+    let checked = run(&source);
+    assert!(checked.stopped.is_none(), "{:?}", checked.stopped);
+    assert!(checked.decls.iter().all(|d| d.status == Status::Admitted));
+    let (_, set) = checked
+        .table
+        .rows()
+        .find(|(_, g)| g.name == "selected")
+        .expect("ruleset");
+    let entry = set.set.first().expect("member");
+    let recorder = crate::incr::Recorder::default();
+    let seen = crate::elab::seen::Seen::new(&checked.table, &checked.globals, &recorder);
+    let here = crate::elab::ModulePrefix::default();
+    let member = seen.row(entry.member);
+    assert!(entry.passes.gives_terms());
+    let kept = seen.line_after_block(&entry.passes, &here);
+    assert_eq!(kept.is_empty(), !closed);
+    assert_eq!(seen.terms_given(&member, &kept).is_some(), closed);
+    let given = crate::elab::termmap::outside_a_task(antt_terms::StackBudget::UNLIMITED, |steps| {
+        seen.passed(steps, (&member, &kept), (&here, &Default::default(), 0))
+    })
+    .expect("within budget")
+    .expect("admitted line");
+    assert_eq!(given.is_some_and(|(_, args)| !args.is_empty()), closed);
+}
+
+#[test]
+fn a_closed_ruleset_line_still_gives_its_arguments_after_a_parameterized_block() {
+    check_ruleset_line_after_block("nat", true);
+}
+
+#[test]
+fn a_mixed_ruleset_line_gives_neither_the_closed_type_nor_the_local_mon_argument() {
+    // Props takes the closed type ℕ and the local value M.
+    check_ruleset_line_after_block("M", false);
+}

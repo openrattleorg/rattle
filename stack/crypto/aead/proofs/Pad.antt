@@ -1,0 +1,70 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌≡◌, length
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use length-append, length-replicate, replicate
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.poly1305.specs use pad16, poly1305_mac
+from std.Bool use cond
+from std.List use append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ◌∙◌
+-- the imports above
+
+-- RFC 8439, section 2.8: what Poly1305 reads is `aad`, its padding, the ciphertext, its padding and the two lengths.
+-- These facts say that the pieces that `tag` feeds to `Poly1305` in turn make that one string.
+
+-- Zeros are added only up to a multiple of 16 ...
+pub pad16-short : (x : List ℕ) → 0 < length x % 16 → pad16 x ≡ replicate (16 - length x % 16) 0
+pad16-short x some =
+    ap (λ b. cond b [] (replicate (16 - length x % 16) 0))
+      ((eqb-eq-false_iff (length x % 16) 0).1 (λ e. absurd (omega (e, some))))
+
+-- ... and none at a multiple of 16.
+pub pad16-none : (x : List ℕ) → length x % 16 ≡ 0 → pad16 x ≡ []
+pad16-none x none =
+    ap (λ b. cond b [] (replicate (16 - length x % 16) 0)) ((eqb-eq-true_iff (length x % 16) 0).1 none)
+
+-- `x` and its padding make a multiple of 16 bytes.
+pub pad_aligns : (x : List ℕ) → length (x ++ pad16 x) % 16 ≡ 0
+pad_aligns x =
+    let la : length (x ++ pad16 x) ≡ length x + length (pad16 x) = length-append x (pad16 x) in
+    let cases : (length x % 16 ≡ 0) ⊎ (0 < length x % 16) = omega in
+    elim cases [
+      | inl none ↦ omega only (la, ap (λ y. length y) (pad16-none x none), none)
+      | inr some ↦
+          let lp : length (pad16 x) ≡ 16 - length x % 16 =
+              ap (λ y. length y) (pad16-short x some) ∙ length-replicate (16 - length x % 16) 0 in
+          omega only (la, lp, some)
+    ]
+
+-- The padding depends only on the length modulo 16.
+pub pad16_of : (x y : List ℕ) → length x % 16 ≡ length y % 16 → pad16 x ≡ pad16 y
+unfolding pad16
+pad16_of x y h = ap (λ n. cond (eqb n 0) [] (replicate (16 - n) 0)) h
+
+-- After a multiple of 16 bytes, the padding is that of what follows.
+pub pad_after : (a b : List ℕ) → length a % 16 ≡ 0 → pad16 (a ++ b) ≡ pad16 b
+pad_after a b h = pad16_of (a ++ b) b (omega only (length-append a b, h))
+
+-- `new`, `update aad`, `pad_to_block`, `update ciphertext`, `pad_to_block`, `update l1`, `update l2` read this string.
+pub assemble : (aad ct l1 l2 : List ℕ)
+    → (((((aad ++ pad16 aad) ++ ct) ++ pad16 ((aad ++ pad16 aad) ++ ct)) ++ l1) ++ l2)
+      ≡ aad ++ (pad16 aad ++ (ct ++ (pad16 ct ++ (l1 ++ l2))))
+assemble aad ct l1 l2 =
+    let A = aad ++ pad16 aad in
+    let s : pad16 (A ++ ct) ≡ pad16 ct = pad_after A ct (pad_aligns aad) in
+    ap (λ p. (((A ++ ct) ++ p) ++ l1) ++ l2) s
+    ∙ append_assoc ((A ++ ct) ++ pad16 ct) l1 l2
+    ∙ append_assoc (A ++ ct) (pad16 ct) (l1 ++ l2)
+    ∙ append_assoc A ct (pad16 ct ++ (l1 ++ l2))
+    ∙ append_assoc aad (pad16 aad) (ct ++ (pad16 ct ++ (l1 ++ l2)))
+
+-- The tag that `finish` gives is that of the data of 2.8, with the key and the lengths as the spec writes them.
+pub finish_shape : (aad ct l1 l2 a8 c8 K O r : List ℕ) → l1 ≡ a8 → l2 ≡ c8 → K ≡ O
+    → r ≡ poly1305_mac ((((((aad ++ pad16 aad) ++ ct) ++ pad16 ((aad ++ pad16 aad) ++ ct)) ++ l1) ++ l2)) K
+    → r ≡ poly1305_mac (aad ++ (pad16 aad ++ (ct ++ (pad16 ct ++ (a8 ++ c8))))) O
+finish_shape aad ct l1 l2 a8 c8 K O r e1 e2 e3 h =
+    h ∙ ap (λ m. poly1305_mac m K) (assemble aad ct l1 l2)
+      ∙ ap (λ x. poly1305_mac (aad ++ (pad16 aad ++ (ct ++ (pad16 ct ++ (x ++ l2))))) K) e1
+      ∙ ap (λ x. poly1305_mac (aad ++ (pad16 aad ++ (ct ++ (pad16 ct ++ (a8 ++ x))))) K) e2
+      ∙ ap (λ k. poly1305_mac (aad ++ (pad16 aad ++ (ct ++ (pad16 ct ++ (a8 ++ c8))))) k) e3

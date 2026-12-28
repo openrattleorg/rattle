@@ -28,6 +28,8 @@ pub struct Schedule<'a> {
     effort: EffortConfig,
     scratches: Scratches,
     level: Level,
+    /// Whether each crate that is compiled from source gives its functions' positions, for `-g`.
+    has_debug_info: bool,
     /// How many the pool has or is about to have, and the most that it may.
     threads: usize,
     most_threads: usize,
@@ -103,12 +105,18 @@ pub enum Done<'a> {
 
 impl<'a> Schedule<'a> {
     #[never_panics]
-    pub fn new(limits: CompilationConfig, effort: EffortConfig, level: Level) -> Self {
+    pub fn new(
+        limits: CompilationConfig,
+        effort: EffortConfig,
+        level: Level,
+        has_debug_info: bool,
+    ) -> Self {
         Schedule {
             limits,
             effort,
             scratches: Scratches::new(),
             level,
+            has_debug_info,
             threads: 1,
             most_threads: 1,
             started: None,
@@ -250,11 +258,15 @@ impl<'a> Schedule<'a> {
     /// The largest goes first, so that the threads end at about the same time.
     #[never_panics]
     fn add_finish(&mut self, input: Input<'a>, size: usize, position: usize) {
-        let level = self.level;
+        let (level, has_debug_info) = (self.level, self.has_debug_info);
         add_step(
             &mut self.ready,
             (FINISHING, usize::MAX - size, position),
-            Step::Finish(Finish { input, level }),
+            Step::Finish(Finish {
+                input,
+                level,
+                has_debug_info,
+            }),
         );
     }
 

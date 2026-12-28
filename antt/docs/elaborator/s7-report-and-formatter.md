@@ -82,6 +82,7 @@ A task that this limit refused, or that caught its refusal and ended, says the l
 A task that another limit refused says nothing.
 So where some tasks of a declaration ended and another limit refused one, the reading is the most among those that ended, and the refused one may have taken more.
 A reading is `null` where no task of that kind says what it took: none ran, or another limit refused each.
+Neither kernel counts toil yet. If a kernel task returns an answer other than a limit, `steps.toil.kernel` shows `0` in place of a count, not a measured zero.
 As with `memory`, the checks of generated definitions are not included, and a declaration that is reused from the cache tells the recording run's readings, beside this run's limit.
 
 `steps.spent` says what the elaboration's evaluation did most: at most five rows in each table, the largest first.
@@ -563,7 +564,7 @@ The rules (argument positions counted past the level arguments; `crates/antt-ela
 | `Prim.tr A a P b refl x …` | `x …` |
 | `Prim.J A a P d b refl …` | `d …` |
 | `Prim.J' A b P d a refl …` | `d …` |
-| `Y.no_confusion ps R (c ā) t refl k …` (`c` written, or a variable the context defines as `c ā`) | `k refl … refl …` — one `refl` per field of `c`, and one more |
+| `Y.no_confusion ps R (c ā) t refl k …` (`c` written, or a variable the context defines as `c ā`; not where Y has an index, since a tuple stands there) | `k refl … refl …` — one `refl` per field of `c`, and one more |
 | `Y.ap_c ps s̄ t̄ refl … refl …` (every equation `refl`; the bare `Y.ap_c` of a parameterless type's fieldless constructor is `refl` itself) | `refl …` |
 | `(λ x. b) a …` | `b[a/x] …` |
 | `(λ𝕀 i. b) j …`, `(⟨i⟩ b) @ j` — `j` a dimension VARIABLE, never `0`/`1`, so no cofibration in `b` is decided | `b[j/i] …` |

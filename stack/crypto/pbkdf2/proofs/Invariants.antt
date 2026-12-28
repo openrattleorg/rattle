@@ -1,0 +1,48 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.pbkdf2.crate.given use pbkdf2_sha256-given
+from Rattle.pbkdf2.specs use U, blocks, xor, xors
+from native.List use length, take
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub pbkdf2_sha256 {𝓁} : pbkdf2_sha256-given {𝓁, _}
+pbkdf2_sha256 = record {
+  -- After c blocks: the rest of `out` is what the first c blocks did not fill, and the slice lent to the chunks
+  -- ends as the first bytes of T_1 || ... || T_c, then what the rest ends as. The blocks are numbered right only
+  -- while there are fewer than 2^32, so that part is said of an `out` of at most (2^32 - 1) * 32 bytes.
+  loop-index = λ now.
+      let c = now.index-iterator.count in
+      let R = now.index-iterator.source.rest in
+      let L = length now.args.out.old in
+      let P = now.args.password.now in
+      let S = now.args.salt.now in
+      (now.index-iterator.source.size ≡ 32)
+      × (length R.old ≡ L - 32 * c)
+      × (32 * c < L + 32)
+      × (L ≤ (2 ^ 32 - 1) * 32
+        → (length (blocks P S now.args.iterations c) ≡ 32 * c)
+          × (now.index-iterator-initial.source.rest.new ≡ take L (blocks P S now.args.iterations c) ++ R.new));
+  -- After U_j: u is U_j and t is U_1 xor ... xor U_j, for the block i whose U_1 the loop started from.
+  loop-keyed = λ now.
+      (1 ≤ now.for-counter)
+      × ((i : ℕ)
+        → now.u-initial ≡ U now.args.password.now now.args.salt.now i 1
+        → now.t-initial ≡ now.u-initial
+        → (now.u ≡ U now.args.password.now now.args.salt.now i now.for-counter)
+          × (now.t ≡ xors now.args.password.now now.args.salt.now i now.for-counter));
+  -- The bytes of t so far, xored with those of u.
+  loop-t = λ now.
+      let it = now.t-iterator in
+      let start = now.t-iterator-initial in
+      (done_t : List ℕ) × (done_u : List ℕ)
+      × (start.left.rest.old ≡ done_t ++ it.left.rest.old)
+      × (start.right ≡ done_u ++ it.right)
+      × (length done_t ≡ length done_u)
+      × (start.left.rest.new ≡ xor done_t done_u ++ it.left.rest.new);
+}

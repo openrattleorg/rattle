@@ -78,6 +78,17 @@ class Policy(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 C.render(changed, ENFORCED)
 
+    def test_cli_preserves_crlf_bytes(self):
+        with tempfile.TemporaryDirectory() as work:
+            human = Path(work) / "MAINTAINERS"
+            enforced = Path(work) / "CODEOWNERS"
+            human.write_bytes(HUMAN.replace("\n", "\r\n").encode())
+            expected = ENFORCED.replace("\n", "\r\n").encode()
+            enforced.write_bytes(expected.replace(b"@bob", b"@eve"))
+            args = [sys.executable, "-B", C.__file__, "--maintainers", str(human),
+                    "--codeowners", str(enforced)]
+            self.assertEqual(subprocess.check_output(args), expected)
+
     def test_cli_detects_drift_then_accepts_generated_owners(self):
         with tempfile.TemporaryDirectory() as work:
             human = Path(work) / "MAINTAINERS"

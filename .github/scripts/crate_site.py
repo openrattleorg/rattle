@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Build the static package website (crates.openrattle.org) from an index folder (rfcs/0000-package-index.md, section 4 and step 8).
+"""Build the static package website (crates.openrattle.org) from an index folder (rfcs/0554-package-index.md, section 4 and step 8).
 
   crate_site.py INDEX OUT [--packages DIR] [--index-at DIR] [--site-url URL] [--add-by-name]
 
@@ -28,6 +28,7 @@ holds (a package costs two files):
                                 top of the site, which is where the index repository has them
   search.json                   name, description, latest version and yanked or not, of each package, for other tools
   search.js, style.css, logo.svg
+  fonts.css, fonts/             the faces and their files, the main page's own (site/fonts), with their licences
   _headers                      Cloudflare Pages' response headers: the policy below with `frame-ancestors`, and more
   .nojekyll                     an empty file: GitHub Pages then copies every file as it is and runs no Jekyll
 
@@ -82,7 +83,7 @@ import crate_index as bi
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, "crate_site")
-ASSET_FILES = ("search.js", "logo.svg")  # copied as they are
+ASSET_FILES = ("search.js", "logo.svg", "fonts.css")  # copied as they are
 
 # GitHub Pages (https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits): "Published
 # GitHub Pages sites may be no larger than 1 GB." The page names no limit on the number of files.
@@ -101,19 +102,23 @@ MOST_NAMES = 10  # names of one fact that are in sight; the others are behind a 
 
 SITE_URL = "https://crates.openrattle.org/"  # where the site is; --site-url says another (a path works too)
 INDEX_AT = "index"  # the folder of the site that holds the index files (the RFC's); --index-at says another
-RFC_URL = "https://github.com/openrattleorg/rattle/blob/main/rfcs/0000-package-index.md"
+RFC_URL = "https://github.com/openrattleorg/rattle/blob/main/rfcs/0554-package-index.md"
 MAIN_URL = "https://openrattle.org/"
 INDEX_REPO_URL = "https://github.com/openrattleorg/crates-index"  # true wherever the site is hosted
 CARGO_RATTLE_URL = "https://github.com/openrattleorg/rattle/tree/main/stack/cargo-rattle"
+PUBLISH_URL = "https://github.com/openrattleorg/rattle/blob/main/stack/cargo-rattle/GUIDE.md#publish-a-package"
 # What the page says of a version that has `requires`. rattle/bazel/crates.bzl line 53 is `_LATER = ["requires"]` ("The
 # RFC has this, and no code reads it yet"), and `_check_keys` (lines 66 and 67) refuses a manifest that has a key of
 # it: "has `requires`, which cargo rattle does not support yet". When that changes, change this sentence.
 REQUIRES_NOTE = "This version depends on other packages. Rattle's Bazel rules cannot build such a package yet."
 REL = "noopener noreferrer nofollow"
-FONTS = ("https://fonts.googleapis.com/css2?family=Fira+Mono:wght@400;500&amp;"
-         "family=Fira+Sans:ital,wght@0,400;0,500;0,700;1,400&amp;display=swap")
+# The main page's own font files, each with its licence, copied into the site: no page asks another host for one.
+FONTS_FROM = os.path.join(HERE, "..", "..", "site", "fonts")
+FONT_FILES = ("fira-mono.woff2", "fira-sans-400.woff2", "fira-sans-400-italic.woff2", "fira-sans-500.woff2",
+              "fira-sans-700.woff2", "OFL-firamono.txt", "OFL-firasans.txt")
 # A page of the site, or a file that it holds at the top. An index folder of this name would be written over it.
-_TOP_NAMES = ("p", "index.html", "404.html", "search.json", "search.js", "style.css", "logo.svg", ".nojekyll")
+_TOP_NAMES = ("p", "index.html", "404.html", "search.json", "search.js", "style.css", "fonts.css", "fonts", "logo.svg",
+              ".nojekyll")
 # A command is written with an address only if every character of it is the same plain text to sh, cmd.exe and
 # PowerShell. The index validator lets much more through, and the visitor pastes what the Copy button gives them.
 # Left in the path: letters, digits and `. - _ ~ / : + @`. Why each is safe: `~` is expanded by sh only at the start of
@@ -535,11 +540,11 @@ TAGS = {"latest": '<span class="tag">Latest</span>', "yanked": '<span class="tag
 
 def csp(scripts, styles):
     """The page's policy, for a `<meta http-equiv>` element: the same sources as the main page's, less `frame-ancestors`,
-    which a meta element cannot carry. The one outside host is Google Fonts, which the main page loads too. The one form
-    is the search, which opens the home page."""
+    which a meta element cannot carry. No outside host: the fonts are files of the site. The one form is the search, which
+    opens the home page."""
     return "; ".join([
-        "default-src 'self'", "script-src " + " ".join(scripts), "style-src " + " ".join(styles) + " https://fonts.googleapis.com",
-        "font-src https://fonts.gstatic.com", "img-src 'self'", "connect-src 'self'", "base-uri 'none'", "form-action 'self'",
+        "default-src 'self'", "script-src " + " ".join(scripts), "style-src " + " ".join(styles),
+        "font-src 'self'", "img-src 'self'", "connect-src 'self'", "base-uri 'none'", "form-action 'self'",
         "object-src 'none'"])
 
 
@@ -549,10 +554,11 @@ def sha256_source(text):
 
 def _page(title, description, body, *, policy, root, home, inline_css=None, script=None):
     """A whole page. `root` is the address of the site's top as this page writes it (`""` or `"../../"`), `home` the
-    address of the home page. A page with `inline_css` is the 404 page: no relative address, so no logo and no search,
-    and one inline script."""
+    address of the home page. A page with `inline_css` is the 404 page: no relative address, so no logo, no search
+    and no font file (it has the visitor's own sans face), and one inline script."""
     standalone = inline_css is not None
     stylesheet = "<style>%s</style>" % inline_css if standalone else '<link rel="stylesheet" href="%sstyle.css">' % root
+    faces = "" if standalone else '<link rel="stylesheet" href="%sfonts.css">\n' % root
     icon = "" if standalone else '<link rel="icon" type="image/svg+xml" href="%slogo.svg">\n' % root
     logo = "" if standalone else '<img src="%slogo.svg" alt="" width="32" height="32">' % root
     search = "" if standalone else """
@@ -572,10 +578,7 @@ def _page(title, description, body, *, policy, root, home, inline_css=None, scri
 <title>{title}</title>
 <meta name="description" content="{description}">
 <meta name="theme-color" content="#ffffff">
-{icon}<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="{fonts}">
-{stylesheet}
+{icon}{faces}{stylesheet}
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -601,7 +604,7 @@ def _page(title, description, body, *, policy, root, home, inline_css=None, scri
 {tail}
 </body>
 </html>
-""".format(policy=E(policy), title=E(title), description=E(description), icon=icon, fonts=FONTS, stylesheet=stylesheet,
+""".format(policy=E(policy), title=E(title), description=E(description), icon=icon, faces=faces, stylesheet=stylesheet,
            home=E(home), data_home=data_home, logo=logo, search=search, guide=CARGO_RATTLE_URL, rfc=RFC_URL, rel=REL, main=MAIN_URL,
            body=body, index_repo=INDEX_REPO_URL, tail=tail)
 
@@ -659,8 +662,9 @@ def home_page(packages, decl):
     body = """<div class="lead">
   <h1>Rattle packages</h1>
   <p class="muted num" id="status" role="status">%s</p>
+  <p>Anyone can add a package: <a href="%s" rel="%s">how to publish one</a>.</p>
 </div>
-%s""" % (count, listing)
+%s""" % (count, PUBLISH_URL, REL, listing)
     return shell("Rattle crates", "The packages of Open Rattle, a language whose compiler checks proofs.", body, "")
 
 
@@ -1003,6 +1007,9 @@ def write_site(tree, packages, out, packages_dir=None, log=None, detail="", opti
     for asset in ASSET_FILES:
         with open(os.path.join(ASSETS, asset), "rb") as file:
             writer.write(asset, file.read())
+    for font in FONT_FILES:
+        with open(os.path.join(FONTS_FROM, font), "rb") as file:
+            writer.write("fonts/" + font, file.read())
     writer.write(_NOJEKYLL, b"")
     writer.write(_HEADERS, headers_file(opt, css))
     for path in sorted(tree.files):

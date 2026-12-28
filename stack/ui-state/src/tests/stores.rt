@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+use super::Rng;
+use crate::stores::{Error, Path, Store, Tree};
+
+fn leaf(v: i64) -> Tree<i64> {
+    Tree::Leaf(v)
+}
+
+fn todo(title: i64, done: i64) -> Tree<i64> {
+    Tree::Fields(vec![("title".into(), leaf(title)), ("done".into(), leaf(done))])
+}
+
+/// A store `{ count, todos: [a, b] }` and its root.
+fn app() -> (Store<i64>, Path) {
+    let tree = Tree::Fields(vec![
+        ("count".into(), leaf(0)),
+        ("todos".into(), Tree::List(vec![("a".into(), todo(1, 0)), ("b".into(), todo(2, 0))])),
+    ]);
+    Store::new(tree).unwrap()
+}
+
+#[test]
+fn a_write_to_one_field_wakes_only_its_readers() {
+    let (mut store, root) = app();
+    let count = store.field(root, "count").unwrap();
+    let todos = store.field(root, "todos").unwrap();
+    let a = store.item(todos, "a").unwrap();
+    let b = store.item(todos, "b").unwrap();
+    let a_done = store.field(a, "done").unwrap();
+    let a_title = store.field(a, "title").unwrap();
+    let b_done = store.field(b, "done").unwrap();
+
+    store.get(count, 1).unwrap();
+    store.items(todos, 2).unwrap();
+    store.get(a_title, 3).unwrap();
+    store.get(a_done, 4).unwrap();
+    store.get(b_done, 5).unwrap();
+
+    store.set(a_done, 1).unwrap();
+    assert_eq!(store.take_woken(), vec![4]);
+    assert_eq!(store.peek(a_done), Some(&1));
+    assert_eq!(store.peek(b_done), Some(&0));
+
+    store.update(count, |n| n + 5).unwrap();
+    assert_eq!(store.take_woken(), vec![1]);
+
+    // A woken reader reads again to stay subscribed, as with `Signals`.
+    store.set(a_done, 0).unwrap();
+    assert_eq!(store.take_woken(), Vec::<usize>::new());
+}
+
+#[test]
+fn list_changes_wake_the_order_readers_and_items_keep_their_state() {
+    let (mut store, root) = app();
+    let todos = store.field(root, "todos").unwrap();
+    let a = store.item(todos, "a").unwrap();
+    let a_title = store.field(a, "title").unwrap();
+    store.items(todos, 1).unwrap();
+    store.get(a_title, 2).unwrap();
+
+    let c = store.push(todos, "c", todo(3, 0)).unwrap();
+    assert_eq!(store.take_woken(), vec![1]);
+    let order = store.items(todos, 1).unwrap();
+    assert_eq!(order.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert_eq!(order[2].1, c);
+
+    store.move_to(todos, "a", 2).unwrap();
+    assert_eq!(store.take_woken(), vec![1]);
+    let order = store.items(todos, 1).unwrap();
+    assert_eq!(order.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["b", "c", "a"]);
+    // The moved item is the same node: same handle, same value, same readers.
+    assert_eq!(order[2].1, a);
+    assert_eq!(store.peek(a_title), Some(&1));
+    store.set(a_title, 10).unwrap();
+    assert_eq!(store.take_woken(), vec![2]);
+
+    assert_eq!(store.remove(todos, "b").unwrap(), todo(2, 0));
+    assert_eq!(store.take_woken(), vec![1]);
+    let snapshot = store.snapshot(todos).unwrap();
+    assert_eq!(snapshot, Tree::List(vec![("c".into(), todo(3, 0)), ("a".into(), todo(10, 0))]));
+}
+
+#[test]
+fn a_removed_item_never_comes_back_through_an_old_handle() {
+    let (mut store, root) = app();
+    let todos = store.field(root, "todos").unwrap();
+    let a = store.item(todos, "a").unwrap();
+    let a_done = store.field(a, "done").unwrap();
+    store.get(a_done, 7).unwrap();
+
+    store.remove(todos, "a").unwrap();
+    assert_eq!(store.take_woken(), Vec::<usize>::new());
+    let again = store.push(todos, "a", todo(9, 9)).unwrap();
+    assert_ne!(again, a);
+
+    assert_eq!(store.peek(a_done), None);
+    assert_eq!(store.get(a_done, 7), None);
+    assert_eq!(store.field(a, "done"), None);
+    assert_eq!(store.set(a_done, 1), Err(Error::Dropped(a_done)));
+    assert_eq!(store.remove(a, "x"), Err(Error::Dropped(a)));
+    // The old reader is not subscribed to the new item.
+    let new_done = store.field(again, "done").unwrap();
+    store.set(new_done, 0).unwrap();
+    assert_eq!(store.take_woken(), Vec::<usize>::new());
+    assert_eq!(store.peek(new_done), Some(&0));
+}
+
+#[test]
+fn a_store_refuses_duplicate_keys_wrong_nodes_and_bad_positions_and_changes_nothing() {
+    let twice = Tree::List(vec![("k".into(), leaf(1)), ("k".into(), leaf(2))]);
+    assert_eq!(Store::new(twice.clone()).err(), Some(Error::DuplicateKey("k".into())));
+
+    let (mut store, root) = app();
+    let todos = store.field(root, "todos").unwrap();
+    let count = store.field(root, "count").unwrap();
+    store.items(todos, 1).unwrap();
+    let before = store.snapshot(root).unwrap();
+
+    assert_eq!(store.push(todos, "a", todo(0, 0)), Err(Error::DuplicateKey("a".into())));
+    let nested = Tree::Fields(vec![("inner".into(), twice)]);
+    assert_eq!(store.push(todos, "n", nested), Err(Error::DuplicateKey("k".into())));
+    assert_eq!(store.push(count, "x", leaf(0)), Err(Error::NotAList(count)));
+    assert_eq!(store.set(todos, 1), Err(Error::NotALeaf(todos)));
+    assert_eq!(store.move_to(todos, "a", 2), Err(Error::OutOfRange(2)));
+    assert_eq!(store.move_to(todos, "z", 0), Err(Error::NoKey("z".into())));
+    assert_eq!(store.remove(todos, "z"), Err(Error::NoKey("z".into())));
+    assert_eq!(store.get(todos, 3), None);
+    assert_eq!(store.items(count, 3), None);
+
+    assert_eq!(store.snapshot(root).unwrap(), before);
+    assert_eq!(store.take_woken(), Vec::<usize>::new());
+}
+
+/// The model: rows by id in list order, each `[title, done]`.
+#[test]
+fn a_store_wakes_like_a_plain_model_over_generated_runs() {
+    const ORDER: usize = 0;
+    // The reader of field `f` of row `id`.
+    fn reader(id: usize, f: usize) -> usize {
+        1 + id * 2 + f
+    }
+    for seed in 1..300u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let (mut store, list) = Store::new(Tree::List(Vec::new())).unwrap();
+        let mut rows: Vec<(usize, [i64; 2])> = Vec::new();
+        let mut handles: Vec<Option<[Path; 2]>> = Vec::new();
+        for step in 0..60 {
+            // Everyone reads, so every write has someone to wake.
+            store.items(list, ORDER).unwrap();
+            for &(id, _) in &rows {
+                let [title, done] = handles[id].unwrap();
+                store.get(title, reader(id, 0)).unwrap();
+                store.get(done, reader(id, 1)).unwrap();
+            }
+            let expected = match rng.below(5) {
+                0 | 1 if !rows.is_empty() => {
+                    let at = rng.below(rows.len() as u64) as usize;
+                    let f = rng.below(2) as usize;
+                    let (id, ref mut values) = rows[at];
+                    values[f] = step;
+                    store.set(handles[id].unwrap()[f], step).unwrap();
+                    vec![reader(id, f)]
+                }
+                2 if !rows.is_empty() => {
+                    let at = rng.below(rows.len() as u64) as usize;
+                    let (id, values) = rows.remove(at);
+                    let gone = store.remove(list, &id.to_string()).unwrap();
+                    assert_eq!(gone, todo(values[0], values[1]), "seed {seed}");
+                    for h in handles[id].take().unwrap() {
+                        assert_eq!(store.peek(h), None, "seed {seed}");
+                    }
+                    vec![ORDER]
+                }
+                3 if rows.len() > 1 => {
+                    let from = rng.below(rows.len() as u64) as usize;
+                    let to = rng.below(rows.len() as u64) as usize;
+                    let row = rows.remove(from);
+                    rows.insert(to, row);
+                    store.move_to(list, &row.0.to_string(), to).unwrap();
+                    vec![ORDER]
+                }
+                _ => {
+                    let id = handles.len();
+                    let item = store.push(list, &id.to_string(), todo(step, 0)).unwrap();
+                    let title = store.field(item, "title").unwrap();
+                    let done = store.field(item, "done").unwrap();
+                    handles.push(Some([title, done]));
+                    rows.push((id, [step, 0]));
+                    vec![ORDER]
+                }
+            };
+            assert_eq!(store.take_woken(), expected, "seed {seed} step {step}");
+            let want = rows.iter().map(|&(id, [t, d])| (id.to_string(), todo(t, d))).collect();
+            assert_eq!(store.snapshot(list), Some(Tree::List(want)), "seed {seed} step {step}");
+        }
+    }
+}

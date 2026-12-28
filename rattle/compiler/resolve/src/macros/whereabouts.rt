@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! What `line!`, `column!`, `file!`, `module_path!` and `include_str!` need to know.
+//! What `line!`, `column!`, `file!`, `module_path!`, `include_str!` and `include_bytes!` need to know.
 
 use super::{Expansion, Found};
 use crate::Definitions;
@@ -18,6 +18,10 @@ pub struct Surroundings {
     pub included: Vec<(String, String)>,
     /// Where they were read from.
     pub included_paths: Vec<String>,
+    /// The same for `include_bytes!`: each one's path as it is written, and its bytes.
+    pub included_bytes: Vec<(String, Vec<u8>)>,
+    /// Where those were read from.
+    pub included_bytes_paths: Vec<String>,
 }
 
 /// The sources and the expansions, by id. Each source comes with its breaks.
@@ -136,6 +140,7 @@ pub struct Whereabouts<'a> {
     /// These three are of the source that has the item, or led to it.
     path: &'a str,
     included: &'a [(String, String)],
+    included_bytes: &'a [(String, Vec<u8>)],
     breaks: &'a Breaks,
     /// The expansion that has the item, if any, and then each that led to that.
     expansions: Vec<&'a Expansion>,
@@ -154,6 +159,7 @@ impl<'a> Whereabouts<'a> {
         Whereabouts {
             path,
             included: &[],
+            included_bytes: &[],
             breaks,
             expansions,
             start,
@@ -175,6 +181,7 @@ impl<'a> Whereabouts<'a> {
         Some(Whereabouts {
             path: surroundings.path.as_str(),
             included: surroundings.included.as_slice(),
+            included_bytes: surroundings.included_bytes.as_slice(),
             breaks,
             expansions,
             start,
@@ -186,6 +193,7 @@ impl<'a> Whereabouts<'a> {
             Question::Line(call) => Ok(self.line_and_column(*call).0.to_string()),
             Question::Column(call) => Ok(self.line_and_column(*call).1.to_string()),
             Question::Text(path) => self.text(path.as_str()).ok_or(Error::NotIncluded),
+            Question::Bytes(path) => self.bytes(path.as_str()).ok_or(Error::NotIncluded),
             _ => Ok(String::from(self.path)),
         }
     }
@@ -207,6 +215,30 @@ impl<'a> Whereabouts<'a> {
         }
         None
     }
+
+    /// The file's bytes, written as a byte string literal.
+    fn bytes(&self, path: &str) -> Option<String> {
+        for (written, bytes) in self.included_bytes {
+            if written.as_str() == path {
+                return Some(byte_string(bytes));
+            }
+        }
+        None
+    }
+}
+
+/// `b"..."`, with each byte that isn't plain printable ASCII escaped as `\xNN`.
+fn byte_string(bytes: &[u8]) -> String {
+    let mut out = String::from("b\"");
+    for &byte in bytes {
+        if matches!(byte, b' '..=b'~') && byte != b'"' && byte != b'\\' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub(super) fn has_line(definitions: &Definitions, found: &[Found]) -> bool {

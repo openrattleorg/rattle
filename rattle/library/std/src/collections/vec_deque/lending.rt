@@ -1,0 +1,52 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The methods that add an element and lend it back, and the one that keeps the last elements.
+
+use super::{VecDeque, at_mut};
+
+impl<T> VecDeque<T> {
+    pub fn push_front_mut(&mut self, value: T) -> &mut T
+        ensures value { result.old ≡ value }
+        ensures writes_back { self.new ≡ result.new ∷ self.old }
+    {
+        self.push_front(value);
+        at_mut(self, 0)
+    }
+
+    pub fn push_back_mut(&mut self, value: T) -> &mut T
+        ensures value { result.old ≡ value }
+        ensures writes_back { self.new ≡ self.old ++ [ result.new ] }
+    {
+        self.push_back(value);
+        let last = self.len() - 1;
+        at_mut(self, last)
+    }
+
+    pub fn insert_mut(&mut self, index: usize, value: T) -> &mut T
+        ensures value { result.old ≡ value }
+        ensures writes_back { self.new ≡ take index self.old ++ result.new ∷ drop index self.old }
+        panics_only_if { length self.old < index }
+    {
+        if index > self.len() {
+            core::panicking::abort("index out of bounds");
+        }
+        self.insert(index, value);
+        at_mut(self, index)
+    }
+}
+
+impl<T: Drop> VecDeque<T> {
+    /// Drops the elements at the front, so that the last `len` are left. This is `truncate` from the other end. It
+    /// turns the queue first, which moves the shorter side, so that `truncate` drops the front.
+    pub fn retain_back(&mut self, len: usize)
+        ensures { self.new ≡ drop (length self.old - len) self.old }
+    {
+        let count = self.len();
+        if len >= count {
+            return;
+        }
+        self.rotate_left(count - len);
+        self.truncate(len);
+    }
+}

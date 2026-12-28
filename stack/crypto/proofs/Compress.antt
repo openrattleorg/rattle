@@ -1,0 +1,165 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `compress256`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Compress {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.sha256.crate.contracts {𝓁} use K256-value
+use Rattle.sha256.crate.needs {𝓁} as needs
+from Rattle.sha256.crate.proofs.Fips use
+    Ch-is, add-back, eight, read, round-is, schedule-large, schedule-word, Σ0-is, Σ1-is, σ0-is, σ1-is
+from Rattle.sha256.specs use Ch, K, Maj, add_each, after_rounds, round, schedule, Σ0, Σ1, σ0, σ1, ◌⊞◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, same_or_not
+from RattleLanguage.Target use Target, address_space
+from native.List use get_elem?, get_or, length, set
+from native.Nat use mod-eq_of_lt
+from native.Numerals use add-one
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The next index of a loop that stays below 64, on a target of 64 bits.
+pub next : (t : Target) (i : ℕ) → address_space t ≡ 2 ^ 64 → i < 64 → (i + 1) % address_space t ≡ suc i
+next t i wide small = rw wide (mod-eq_of_lt omega ∙ add-one i)
+
+-- Writing word i of the schedule into `w` keeps every word before it, and adds that one.
+extend : (w : List ℕ) (i v n : ℕ) (f : ℕ → ℕ)
+    → i < length w
+    → n ≡ suc i
+    → ((j : ℕ) → j < i → get_elem? w j ≡ some (f j))
+    → v ≡ f i
+    → (j : ℕ) → j < n → get_elem? (set w i v) j ≡ some (f j)
+extend w i v n f inside step before value j below =
+    elim (same_or_not j i) [
+      | inl here ↦ rw (here, value) (at_set_same w i (f i) inside)
+      | inr other ↦ at_set_other w i j v other ∙ before j (omega (step, other))
+    ]
+
+-- The constant K256 of the code is K of 4.2.2.
+K-is : K256-value ≡ K
+K-is = refl
+
+-- Words 0 to 15 of the schedule: M_t, read big-endian from the block.
+pub compress256-loop-i-preserved : needs.compress256-loop-i-preserved-goal
+compress256-loop-i-preserved known =
+    let b = known.args.block.now in
+    let i = known.loop-i.i in
+    let lt : i < 16 = known.loop-i-test.is in
+    let x = read b (4 * i) _ known.check_bound.ensures.value known.element-block.is in
+    let y = read b (4 * i + 1) _ known.check_bound-2.ensures.value known.element-block-2.is in
+    let z = read b (4 * i + 2) _ known.check_bound-3.ensures.value known.element-block-3.is in
+    let w = read b (4 * i + 3) _ known.check_bound-4.ensures.value known.element-block-4.is in
+    extend known.loop-i.w i known.from_be_bytes-w.result _ (λ j. get_or (schedule b) j 0)
+      (omega (known.ranges-loop-i.w-length, lt))
+      (next known.target i known.wide_words.address_space omega)
+      known.loop-i.invariant
+      (known.from_be_bytes-w.ensures.value.0 ∙ schedule-word b i _ _ _ _ lt x y z w)
+
+-- Words 16 to 63: σ1(W_{t-2}) + W_{t-7} + σ0(W_{t-15}) + W_{t-16}.
+pub compress256-loop-i-2-preserved : needs.compress256-loop-i-2-preserved-goal
+compress256-loop-i-2-preserved known =
+    let b = known.args.block.now in
+    let S : ℕ → ℕ = λ j. get_or (schedule b) j 0 in
+    let i = known.loop-i-2.i in
+    let low : 16 ≤ i = known.loop-i-2.is-between.0 in
+    let high : i < 64 = known.loop-i-2-test.is in
+    let at : (k v : ℕ) → k < i → get_elem? known.loop-i-2.w k ≡ some v → v ≡ S k =
+        λ k v below is. some-injective _ _ (sym is ∙ known.loop-i-2.invariant k below) in
+    let x15 = at (i - 15) known.element-w.value omega known.element-w.is in
+    let x2 = at (i - 2) known.element-w-2.value omega known.element-w-2.is in
+    let x16 = at (i - 16) known.element-w-3.value omega known.element-w-3.is in
+    let x7 = at (i - 7) known.element-w-4.value omega known.element-w-4.is in
+    let s0 : known.s0.result ≡ σ0 (S (i - 15)) =
+        known.s0.is
+        ∙ rw (known.rotate_right.ensures.value, known.rotate_right-2.ensures.value)
+            (σ0-is known.element-w.value known.ranges-w.value)
+        ∙ ap σ0 x15 in
+    let s1 : known.s1.result ≡ σ1 (S (i - 2)) =
+        known.s1.is
+        ∙ rw (known.rotate_right-3.ensures.value, known.rotate_right-4.ensures.value)
+            (σ1-is known.element-w-2.value known.ranges-w-2.value)
+        ∙ ap σ1 x2 in
+    extend known.loop-i-2.w i known.wrapping_add-w.result _ S
+      (omega (known.ranges-loop-i-2.w-length, high))
+      (next known.target i known.wide_words.address_space high)
+      known.loop-i-2.invariant
+      (omega (
+        known.wrapping_add.ensures.value, known.wrapping_add-2.ensures.value,
+        known.wrapping_add-w.ensures.value, s0, s1, x16, x7, schedule-large b i low high))
+
+-- Rounds 0 to 63, 6.2.2 step 3.
+pub compress256-loop-i-3-preserved : needs.compress256-loop-i-3-preserved-goal
+compress256-loop-i-3-preserved known =
+    let S = schedule known.args.block.now in
+    let i = known.loop-i-3.i in
+    let high : i < 64 = known.loop-i-3-test.is in
+    let a = known.loop-i-3.a in
+    let b = known.loop-i-3.b in
+    let c = known.loop-i-3.c in
+    let e = known.loop-i-3.e in
+    let f = known.loop-i-3.f in
+    let g = known.loop-i-3.g in
+    let length-K : length K ≡ 64 = refl in
+    let Kt : known.element-value.value ≡ get_or K i 0 =
+        sym (read K i _ (omega (length-K, high)) known.element-value.is) in
+    let Wt : known.element-w.value ≡ get_or S i 0 =
+        some-injective _ _
+          (sym known.element-w.is ∙ known.loop-i-2.invariant i (omega (known.loop-i-2-test.is, high))) in
+    let s1 : known.s1.result ≡ Σ1 e =
+        known.s1.is
+        ∙ rw (known.rotate_right-5.ensures.value, known.rotate_right-6.ensures.value,
+            known.rotate_right-7.ensures.value) (Σ1-is e known.ranges-loop-i-3.e) in
+    let ch : known.ch.result ≡ Ch e f g = known.ch.is ∙ Ch-is e f g known.ranges-loop-i-3.e in
+    let s0 : known.s0.result ≡ Σ0 a =
+        known.s0.is
+        ∙ rw (known.rotate_right-8.ensures.value, known.rotate_right-9.ensures.value,
+            known.rotate_right-10.ensures.value) (Σ0-is a known.ranges-loop-i-3.a) in
+    let maj : known.maj.result ≡ Maj a b c = known.maj.is in
+    let t1 : known.wrapping_add-t1.result ≡ known.loop-i-3.hh ⊞ Σ1 e ⊞ Ch e f g ⊞ get_or K i 0 ⊞ get_or S i 0 =
+        omega (known.wrapping_add-3.ensures.value, known.wrapping_add-4.ensures.value,
+          known.wrapping_add-5.ensures.value, known.wrapping_add-t1.ensures.value, s1, ch, Kt, Wt) in
+    let t2 : known.wrapping_add-t2.result ≡ Σ0 a ⊞ Maj a b c =
+        omega (known.wrapping_add-t2.ensures.value, s0, maj) in
+    let new-a : known.wrapping_add-a.result ≡ known.wrapping_add-t1.result ⊞ known.wrapping_add-t2.result =
+        omega (known.wrapping_add-a.ensures.value) in
+    let new-e : known.wrapping_add-e.result ≡ known.loop-i-3.d ⊞ known.wrapping_add-t1.result =
+        omega (known.wrapping_add-e.ensures.value) in
+    rw (next known.target i known.wide_words.address_space high, new-a, new-e)
+      (round-is _ _ a b c known.loop-i-3.d e f g known.loop-i-3.hh _ _ t1 t2
+        ∙ ap (round (get_or K i 0) (get_or S i 0)) known.loop-i-3.invariant)
+
+-- 6.2.2, step 4: H_j is the j-th working variable plus H_j before the block.
+pub compress256-returns : needs.compress256-returns-goal
+compress256-returns known =
+    let H = known.args.h.old in
+    let S = schedule known.args.block.now in
+    let len = known.ranges.h-length in
+    let L = eight H len in
+    let at-end : known.loop-i-3.i ≡ 64 = omega (known.loop-i-3-test.is, known.loop-i-3.is-between) in
+    let rounds : after_rounds S H 64
+        ≡ [ known.loop-i-3.a, known.loop-i-3.b, known.loop-i-3.c, known.loop-i-3.d,
+            known.loop-i-3.e, known.loop-i-3.f, known.loop-i-3.g, known.loop-i-3.hh ] =
+        ap (after_rounds S H) (sym at-end) ∙ sym known.loop-i-3.invariant in
+    let v0 : known.element-h.value ≡ get_or H 0 0 = sym (read H 0 _ (omega (len)) known.element-h.is) in
+    let v1 : known.element-h-9.value ≡ get_or H 1 0 = sym (some-injective _ _ (rw L at known.element-h-9.is)) in
+    let v2 : known.element-h-10.value ≡ get_or H 2 0 = sym (some-injective _ _ (rw L at known.element-h-10.is)) in
+    let v3 : known.element-h-11.value ≡ get_or H 3 0 = sym (some-injective _ _ (rw L at known.element-h-11.is)) in
+    let v4 : known.element-h-12.value ≡ get_or H 4 0 = sym (some-injective _ _ (rw L at known.element-h-12.is)) in
+    let v5 : known.element-h-13.value ≡ get_or H 5 0 = sym (some-injective _ _ (rw L at known.element-h-13.is)) in
+    let v6 : known.element-h-14.value ≡ get_or H 6 0 = sym (some-injective _ _ (rw L at known.element-h-14.is)) in
+    let v7 : known.element-h-15.value ≡ get_or H 7 0 = sym (some-injective _ _ (rw L at known.element-h-15.is)) in
+    known.end-h
+    ∙ add-back H _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ len
+        (omega (known.wrapping_add-h.ensures.value, v0))
+        (omega (known.wrapping_add-h-2.ensures.value, v1))
+        (omega (known.wrapping_add-h-3.ensures.value, v2))
+        (omega (known.wrapping_add-h-4.ensures.value, v3))
+        (omega (known.wrapping_add-h-5.ensures.value, v4))
+        (omega (known.wrapping_add-h-6.ensures.value, v5))
+        (omega (known.wrapping_add-h-7.ensures.value, v6))
+        (omega (known.wrapping_add-h-8.ensures.value, v7))
+    ∙ ap (λ x. add_each x H) (sym rounds)

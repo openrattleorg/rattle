@@ -1,0 +1,260 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `_enter` for Windows: what readies a thread for Rattle code when Windows calls a function of the program. No theorem
+//! covers this module.
+//!
+//! The program gives Windows an `extern "win64"` function (a thread's start routine, a console handler, the callback of
+//! `EnumSystemLocalesEx`). The pointer is that of the function's adapter (`adapters`), which keeps what Microsoft's
+//! convention leaves with the caller (`rdi`, `rsi`, `xmm6` to `xmm15`), moves the arguments to where Rattle's code wants
+//! them and calls `_enter`. This `_enter` is the Windows twin of the hosted one (`backend/abi/ffi/hosted/src/enter.rt`).
+//! The caller may be a thread that Windows made, or one that the runtime made and that is inside a Windows function
+//! (`EnumSystemLocalesEx` calls back on the same thread). It does these things:
+//!
+//! - It keeps what Microsoft's convention leaves with the caller and the adapter does not: `rbx`, `rbp` and `r12` to
+//!   `r15` (x64-calling-convention: "RBX, RBP, RDI, RSI, RSP, R12, R13, R14, R15, and XMM6-XMM15 are nonvolatile").
+//!   It saves them in a frame and puts them back.
+//! - It finds the thread's *record* with `TlsGetValue`: one word, the thread's `r14` (the distance from a thread local's
+//!   symbol to this thread's copy). The first thread, and each thread that the runtime made (`_spawn`), has one from the
+//!   start (`record_thread`, `routines::thread_start`), so a call back on such a thread, or a second call back on any
+//!   thread (Windows called us, we called Windows, and Windows calls us again), sees the same thread locals as the
+//!   code that is already on the stack. The record is the only thing that tells the two cases apart, because `r14` is a
+//!   register that Windows is free to use in between.
+//! - A thread with no record is one that Windows made. It gets a block of zeros from `VirtualAlloc` for its thread
+//!   locals (as `_spawn` makes one for a thread of the runtime), `r14` is made from it (`find_thread_pointer`), and the
+//!   block's address is the thread's record. The block lives for this one call: when the outermost call back returns,
+//!   `destroy_all` runs the destructors of the thread locals (the heap's per-thread state is one), the record is
+//!   cleared and the block is released. A thread that Windows made has no end that the runtime hears of (the hosted
+//!   runtime has a pthread key whose destructor is called at the thread's end; Windows would take a fiber-local slot
+//!   with a callback, which is a second path into Rattle code at the thread's end, and not needed here). So the thread
+//!   locals of such a thread do not outlive a call back: the next call back on it starts from zeros.
+//! - It sets `r15`, the limit that Rattle's code compares `rsp` with, from the thread's own stack limit that Windows keeps
+//!   (`NT_TIB.StackLimit`, `gs:[0x10]`, the lowest committed page), plus the reserve and `HEADROOM_BYTES`, exactly as
+//!   `_start` and the thread routine of `_spawn` do. It never borrows another stack, as the hosted one does: a stack
+//!   that Windows made is known, and Windows itself looks at this field. If `rsp` is not above `r15`, there is no room for
+//!   any work and the program stops as for an overflow. A thread that Windows made with less committed stack than
+//!   `reserve + HEADROOM_BYTES` plus what the callback needs overflows at once: the program never touches a page that
+//!   Windows has not committed. (`CreateThread` with the default size gets all of the executable's stack commit: the
+//!   same 8 MiB, committed except for the last pages, as the first thread.)
+//! - It sets `rbp` to 0, which ends a backtrace at the call back, as for a thread of the runtime.
+//!
+//! The adapter has put the registers that it saved above `rsp`, below the return address of its call (it moved `rsp` first,
+//! because Windows may overwrite what lies below `rsp`, and the red zone of System V does not exist). The hosted `_enter`
+//! also skips 128 bytes (`RED_ZONE_BYTES`) for adapters of C's convention that keep their saved arguments below `rsp`; a
+//! Windows program has none of those (`imports::entries` refuses them), but the skip is kept so that `r10` is computed as
+//! the hosted one computes it, and the same adapter code works with both.
+//!
+//! A panic in the callback is the panic of any thread: the message is printed and the thread executes `ud2`
+//! (`Runtime::Panic`). The process ends with the exception that Windows raises for it, as for a thread of the runtime.
+//! If a function of Windows that calls back catches exceptions, as some do around window procedures, it can go on; the
+//! runtime does not guard against that.
+
+use crate::routines::{
+    HEADROOM_BYTES, MEM_COMMIT_AND_RESERVE, MEM_RELEASE, PAGE_READ_WRITE, VIRTUAL_ALLOC, VIRTUAL_FREE, call_import,
+    load_stack_limit,
+};
+use adapters::RED_ZONE_BYTES;
+use assembler::AluOp::{Add, Cmp, Sub};
+use assembler::Instruction::{Alu, CallIndirect, FromXmm, Lea, Mov, MovAbs, Ret, Store, ToXmm, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Precision, Register, Width, Xmm};
+use base::Name;
+use object::{Code, Contents, Declaration, Definition, Marker, Runtime, Symbol, foreign_id};
+use runtime::{at, find_thread_pointer, load_locals_size};
+
+/// What the runtime needs in order to have an `_enter`: the table slots of three functions of Windows, and the function
+/// that runs the destructors of a thread's locals.
+#[derive(Drop)]
+pub struct Callbacks {
+    /// The slots of `TlsAlloc`, `TlsGetValue` and `TlsSetValue` in the import address table.
+    pub tls_alloc: usize,
+    pub tls_get: usize,
+    pub tls_set: usize,
+    /// `std`'s `destroy_all`, if the program has it (a program that uses `std` has it).
+    pub destroy_locals: Option<Declaration>,
+}
+
+/// The functions of Windows that the runtime calls only when the program has callbacks. They are in the closed list.
+pub const TLS_FUNCTIONS: [&str; 3] = ["TlsAlloc", "TlsGetValue", "TlsSetValue"];
+
+/// The slot that `TlsAlloc` gave.
+fn index() -> Declaration {
+    let symbol = Symbol::Static(foreign_id("main").child("tls_index"));
+    Declaration::new(symbol, Name::new("_tls_index"), Vec::new())
+}
+
+/// The definitions of a program that has callbacks: the word that holds the slot's number, and `_enter`.
+pub fn definitions(callbacks: &Callbacks, reserve: i32) -> Vec<Definition> {
+    vec![
+        Definition::new(index(), Contents::Zeroed(8, 8)),
+        Definition::new(adapters::enter(), Contents::Code(enter(callbacks, reserve))),
+    ]
+}
+
+/// `to` gets the slot's number.
+fn load_index(asm: &mut Assembler, to: Register) {
+    asm.refer(LoadAddress(to), index().symbol());
+    asm.emit(Mov(to, Mem(at(to, 0))));
+}
+
+/// `TlsSetValue(index, value)`, with the value in `value` (not `rcx`). The caller owns 32 bytes of shadow space at `rsp`.
+fn set_value(asm: &mut Assembler, callbacks: &Callbacks, value: Register) {
+    asm.emit(Mov(Rdx, Reg(value)));
+    load_index(asm, Rcx);
+    call_import(asm, callbacks.tls_set);
+}
+
+/// For `_start`: allocates the slot and gives the first thread its record, which is a word on its stack that holds its
+/// `r14`, 0 (the first thread uses the executable's own copy of the thread locals). `rsp` is a multiple of 16, and stays one;
+/// the 48 bytes that this takes stay taken for as long as the process runs.
+pub fn start(asm: &mut Assembler, callbacks: &Callbacks) {
+    asm.emit(Alu(Sub, Rsp, Imm(48)));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 32), Rax));
+    call_import(asm, callbacks.tls_alloc);
+    // TLS_OUT_OF_INDEXES is 0xFFFFFFFF, and the answer is a DWORD.
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(MovAbs(Rcx, 0xFFFF_FFFF));
+    asm.emit(Alu(Cmp, Rax, Reg(Rcx)));
+    asm.refer(JumpIf(Condition::Equal), Symbol::Runtime(Runtime::Overflow));
+    asm.refer(LoadAddress(Rcx), index().symbol());
+    asm.emit(Store(Width::Bits64, at(Rcx, 0), Rax));
+    asm.emit(Lea(Rax, at(Rsp, 32)));
+    set_value(asm, callbacks, Rax);
+}
+
+/// For a thread of the runtime (`routines::thread_start`): its block is at `rbx`, its `r14` is made, and the block's first
+/// word, which held the entry and is in `rsi` by now, is its record. This leaves the entry in `r10` and the argument in
+/// `rdi`. `rsp` is a multiple of 16 with 32 bytes of shadow space.
+pub fn record_thread(asm: &mut Assembler, callbacks: &Callbacks) {
+    asm.emit(Mov(Rdi, Mem(at(Rbx, 8))));
+    asm.emit(Mov(Rsi, Mem(at(Rbx, 0))));
+    asm.emit(Store(Width::Bits64, at(Rbx, 0), R14));
+    set_value(asm, callbacks, Rbx);
+    asm.emit(Mov(R10, Reg(Rsi)));
+}
+
+/// For a thread of the runtime, as it ends (`routines::thread_start`): its record points into the block that is about to be
+/// released, so it is cleared. The block is at `rbx`, which this keeps. `rsp` is a multiple of 16 with 32 bytes of shadow space.
+pub fn forget_thread(asm: &mut Assembler, callbacks: &Callbacks) {
+    asm.emit(Mov(Rax, Imm(0)));
+    set_value(asm, callbacks, Rax);
+}
+
+// Where the frame holds what. `_enter` is entered with `rsp` a multiple of 16 (an adapter calls it after its own frame,
+// which is one), and `RED_ZONE_BYTES` and `FRAME_BYTES` are multiples of 16, so each call of Windows is aligned. The first
+// 32 bytes are the shadow space that each call of Windows owns.
+
+/// What `r11` held: the code to call.
+const FRAME_CALLEE: i32 = 32;
+/// `rbx`, `rbp`, `r12` to `r15`.
+const FRAME_SAVED: i32 = 40;
+/// The block that this call made, or 0.
+const FRAME_BLOCK: i32 = 88;
+/// The callee's answer: `rax`, `rdx`, `xmm0`, `xmm1`.
+const FRAME_ANSWER: i32 = 96;
+const FRAME_BYTES: i32 = 144;
+
+fn enter(callbacks: &Callbacks, reserve: i32) -> Code {
+    let kept = [Rbx, Rbp, R12, R13, R14, R15];
+    let mut asm = Assembler::new();
+    let known = asm.new_label();
+    let to_known = known.label();
+    let ready = asm.new_label();
+    let to_ready = ready.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(RED_ZONE_BYTES)));
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Store(Width::Bits64, at(Rsp, FRAME_CALLEE), R11));
+    for (index, register) in kept.iter().enumerate() {
+        asm.emit(Store(Width::Bits64, at(Rsp, FRAME_SAVED + 8 * index as i32), *register));
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Store(Width::Bits64, at(Rsp, FRAME_BLOCK), Rax));
+
+    // A thread that has a record keeps its thread locals.
+    load_index(&mut asm, Rcx);
+    call_import(&mut asm, callbacks.tls_get);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_known);
+
+    // A thread that Windows made. Its block: 16 bytes (as for `_spawn`, the first word is the record), the thread
+    // locals, and what rounding the copy up to its alignment can need.
+    load_locals_size(&mut asm);
+    asm.refer(LoadAddress(Rax), Symbol::Marker(Marker::LocalsAlign));
+    asm.refer(LoadAddress(Rdx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rax, Reg(Rdx)));
+    asm.emit(Lea(Rdx, at(Rcx, 16)));
+    asm.emit(Alu(Add, Rdx, Reg(Rax)));
+    asm.emit(Mov(Rcx, Imm(0)));
+    asm.emit(Mov(R8, Imm(MEM_COMMIT_AND_RESERVE)));
+    asm.emit(Mov(R9, Imm(PAGE_READ_WRITE)));
+    call_import(&mut asm, VIRTUAL_ALLOC);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.refer(JumpIf(Condition::Equal), Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Store(Width::Bits64, at(Rsp, FRAME_BLOCK), Rax));
+    asm.emit(Mov(Rbx, Reg(Rax)));
+    asm.emit(Lea(Rsi, at(Rbx, 16)));
+    find_thread_pointer(&mut asm);
+    asm.emit(Store(Width::Bits64, at(Rbx, 0), R14));
+    set_value(&mut asm, callbacks, Rbx);
+    asm.jump(Jump, to_ready);
+
+    asm.bind(known);
+    asm.emit(Mov(R14, Mem(at(Rax, 0))));
+    asm.bind(ready);
+
+    load_stack_limit(&mut asm);
+    asm.emit(Lea(R15, at(Rax, reserve + HEADROOM_BYTES)));
+    asm.emit(Alu(Cmp, Rsp, Reg(R15)));
+    asm.refer(JumpIf(Condition::BelowOrEqual), Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Mov(Rbp, Imm(0)));
+
+    // The code is called as the hosted `_enter` calls it: `r10` at the stack arguments of its caller, above the return
+    // address of this routine.
+    asm.emit(Mov(R10, Reg(Rsp)));
+    asm.emit(Alu(Add, R10, Imm(FRAME_BYTES + RED_ZONE_BYTES + 8)));
+    asm.emit(Mov(R11, Mem(at(Rsp, FRAME_CALLEE))));
+    asm.emit(CallIndirect(R11));
+
+    // The outermost call back ends the thread's locals. The answer waits in the frame meanwhile.
+    asm.emit(Mov(Rcx, Mem(at(Rsp, FRAME_BLOCK))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Store(Width::Bits64, at(Rsp, FRAME_ANSWER), Rax));
+    asm.emit(Store(Width::Bits64, at(Rsp, FRAME_ANSWER + 8), Rdx));
+    asm.emit(FromXmm(Precision::Double, R10, Xmm::Xmm0));
+    asm.emit(Store(Width::Bits64, at(Rsp, FRAME_ANSWER + 16), R10));
+    asm.emit(FromXmm(Precision::Double, R10, Xmm::Xmm1));
+    asm.emit(Store(Width::Bits64, at(Rsp, FRAME_ANSWER + 24), R10));
+
+    if let Some(destroy) = &callbacks.destroy_locals {
+        asm.refer(Call, destroy.symbol());
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    set_value(&mut asm, callbacks, Rax);
+    asm.emit(Mov(Rcx, Mem(at(Rsp, FRAME_BLOCK))));
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.emit(Mov(R8, Imm(MEM_RELEASE)));
+    call_import(&mut asm, VIRTUAL_FREE);
+
+    asm.emit(Mov(Rax, Mem(at(Rsp, FRAME_ANSWER))));
+    asm.emit(Mov(Rdx, Mem(at(Rsp, FRAME_ANSWER + 8))));
+    asm.emit(Mov(R10, Mem(at(Rsp, FRAME_ANSWER + 16))));
+    asm.emit(ToXmm(Xmm::Xmm0, R10));
+    asm.emit(Mov(R10, Mem(at(Rsp, FRAME_ANSWER + 24))));
+    asm.emit(ToXmm(Xmm::Xmm1, R10));
+
+    asm.bind(done);
+    for (index, register) in kept.iter().enumerate() {
+        asm.emit(Mov(*register, Mem(at(Rsp, FRAME_SAVED + 8 * index as i32))));
+    }
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Alu(Add, Rsp, Imm(RED_ZONE_BYTES)));
+    asm.emit(Ret);
+    asm.finish_short()
+}

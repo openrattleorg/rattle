@@ -274,12 +274,13 @@ impl Analysis for StubAnalysis {
             let (span, site) = (Span::new(0, w.len()), self.definition(offset).remove(0));
             declared_names.insert(0, antt_ide::NameInText { span, site });
         }
+        let details = w == "detail";
         Some(Hover {
             span,
             declared: format!("{w} : Word"),
-            instantiated: None,
-            context: None,
-            doc: None,
+            instantiated: details.then(|| "A → B".into()),
+            context: details.then(|| "x : A\ny : B".into()),
+            doc: details.then(|| "A short note.".into()),
             declared_names,
             instantiated_names: Vec::new(),
             // (a word of the stub's that begins with `long` counts as cut, by the bound that its next letter names)
@@ -353,6 +354,35 @@ fn framing_round_trips_and_skips_other_headers() {
 }
 
 #[test]
+fn framing_rejects_an_overlong_header_line_and_a_duplicate_content_length() {
+    // A header line far past the 8 KiB bound is an error, not an allocation: before this
+    // bound, such a line was read whole before `Content-Length` was ever checked.
+    let long = format!("X-Pad: {}\r\n\r\n", "a".repeat(9000));
+    assert!(read_message(&mut long.as_bytes()).is_err());
+    // The same with no newline at all (the input ends inside the line).
+    let unterminated = "a".repeat(9000);
+    assert!(read_message(&mut unterminated.as_bytes()).is_err());
+    // A line exactly at the bound (8192 bytes including the CRLF) is still accepted.
+    let at_limit = format!(
+        "X-Pad: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "a".repeat(8192 - "X-Pad: ".len() - 2)
+    );
+    assert_eq!(
+        read_message(&mut at_limit.as_bytes()).unwrap(),
+        Some(b"{}".to_vec())
+    );
+    // One byte past it is not.
+    let past_limit = format!(
+        "X-Pad: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "a".repeat(8193 - "X-Pad: ".len() - 2)
+    );
+    assert!(read_message(&mut past_limit.as_bytes()).is_err());
+    // Two Content-Length headers, even agreeing ones, leave the body length ambiguous.
+    assert!(read_message(&mut &b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"[..]).is_err());
+    assert!(read_message(&mut &b"Content-Length: 2\r\ncontent-length: 99\r\n\r\n{}"[..]).is_err());
+}
+
+#[test]
 fn positions_convert_both_ways_in_utf16_units() {
     let text = "ab\nλ x. 𝕀y\n";
     let idx = LineIndex::new(text);
@@ -367,21 +397,64 @@ fn positions_convert_both_ways_in_utf16_units() {
 }
 
 #[test]
+fn columns_stop_before_the_entire_line_ending() {
+    for n in [0, 1, 1023, 1024, 1025, 2049] {
+        for ending in ["\n", "\r\n"] {
+            let text = format!("{}{ending}𝕀{ending}", "a".repeat(n));
+            let idx = LineIndex::new(&text);
+            assert_eq!(idx.offset(0, n as u32), n);
+            assert_eq!(idx.offset(0, 9999), n);
+            assert_eq!(idx.position(n + ending.len() - 1), (0, n as u32));
+            assert_eq!(idx.offset(1, 9999), n + ending.len() + 4);
+        }
+    }
+}
+
+#[test]
+fn editor_ranges_follow_mixed_line_endings() {
+    let (out, clean) = session(&[
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": URI, "languageId": "antt", "version": 1, "text": "def\r\nλ\rbad use\n"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {
+            "textDocument": {"uri": URI}, "position": {"line": 2, "character": 4}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+        json!({"jsonrpc": "2.0", "method": "exit"}),
+    ]);
+    assert!(clean);
+    let published = out
+        .iter()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics")
+        .expect("didOpen publishes");
+    assert_eq!(
+        published["params"]["diagnostics"][0]["range"],
+        json!({"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 3}})
+    );
+    let answer = out.iter().find(|m| m["id"] == 2).unwrap();
+    assert_eq!(
+        answer["result"][0]["range"],
+        json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}})
+    );
+}
+
+#[test]
 fn long_lines_match_a_utf16_walk_in_both_directions() {
     let long = "λ𝕀x".repeat(600);
     let text = format!("{long}\r\n\nshort\n{long}𝕀");
     let idx = LineIndex::new(&text);
     let (mut line, mut col) = (0, 0);
     for (at, c) in text.char_indices() {
+        let within_crlf = c == '\n' && text.as_bytes()[..at].ends_with(b"\r");
         for byte in at..at + c.len_utf8() {
-            assert_eq!(idx.position(byte), (line, col));
+            assert_eq!(idx.position(byte), (line, col - u32::from(within_crlf)));
         }
-        assert_eq!(idx.offset(line, col), at);
+        let line_end = at - usize::from(within_crlf);
+        assert_eq!(idx.offset(line, col), line_end);
         if c.len_utf16() == 2 {
             assert_eq!(idx.offset(line, col + 1), at + c.len_utf8());
         }
         if c == '\n' {
-            assert_eq!(idx.offset(line, u32::MAX), at);
+            assert_eq!(idx.offset(line, u32::MAX), line_end);
             line += 1;
             col = 0;
         } else {
@@ -704,6 +777,35 @@ fn importing_session(
 fn hover_request() -> Value {
     json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
         "params": {"textDocument": {"uri": URI}, "position": {"line": 0, "character": 1}}})
+}
+
+#[test]
+fn hover_uses_the_first_format_the_client_and_server_share() {
+    let plain = json!({"kind": "plaintext",
+        "value": "detail : Word\n\nat this use:\nA → B\n\ncontext:\nx : A\ny : B\n\nA short note."});
+    let md = json!({"kind": "markdown", "value": concat!(
+        "```antt\ndetail : Word\n```\n\nat this use:\n```antt\nA → B\n```",
+        "\n\ncontext:\n```antt\nx : A\ny : B\n```\n\nA short note."
+    )});
+    for (hover, expected) in [
+        (json!({"contentFormat": ["plaintext"]}), &plain),
+        (json!({"contentFormat": ["plaintext", "markdown"]}), &plain),
+        (json!({"contentFormat": ["markdown", "plaintext"]}), &md),
+        (json!({"contentFormat": ["other", "plaintext"]}), &plain),
+        (json!({"contentFormat": ["other"]}), &md),
+        (json!({"contentFormat": []}), &md),
+        (json!({}), &md),
+    ] {
+        let (out, _) = session(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "capabilities": {"textDocument": {"hover": hover}}}}),
+            json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": URI, "languageId": "antt", "version": 1, "text": "detail"}}}),
+            hover_request(),
+        ]);
+        let reply = out.iter().find(|m| m["id"] == 2).expect("a hover response");
+        assert_eq!(&reply["result"]["contents"], expected, "{hover}");
+    }
 }
 
 #[test]
@@ -1182,6 +1284,57 @@ fn a_place_far_from_the_edit_is_analyzed_when_it_is_asked_about() {
 }
 
 #[test]
+fn a_position_past_a_crlf_lines_end_clamps_before_the_break() {
+    struct EndOfFirstLine;
+    struct AtTheEnd;
+    impl FrontEnd for EndOfFirstLine {
+        fn name(&self) -> &str {
+            "line-end"
+        }
+        fn handles(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn analyze(&self, _: &str, _: &str) -> Box<dyn Analysis> {
+            Box::new(AtTheEnd)
+        }
+    }
+    impl Analysis for AtTheEnd {
+        fn diagnostics(&self) -> Vec<Diagnostic> {
+            Vec::new()
+        }
+        fn tokens(&self) -> Vec<Token> {
+            Vec::new()
+        }
+        fn definition(&self, at: u32) -> Vec<DefSite> {
+            // "ab" is 0..2 and its CRLF starts at 2
+            (at == 2)
+                .then(|| DefSite::ThisFile(Span::new(0, 2)))
+                .into_iter()
+                .collect()
+        }
+        fn hover(&self, _: u32) -> Option<Hover> {
+            None
+        }
+    }
+    let input = frame(&[
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": URI, "languageId": "antt", "version": 1, "text": "ab\r\ncd"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
+               "params": {"textDocument": {"uri": URI}, "position": {"line": 0, "character": 99}}}),
+        json!({"jsonrpc": "2.0", "method": "exit"}),
+    ]);
+    let mut output = Vec::new();
+    run(&mut input.as_slice(), &mut output, &[&EndOfFirstLine]).unwrap();
+    let out = unframe(&output);
+    let answer = out.iter().find(|m| m["id"] == 2).unwrap();
+    assert!(
+        answer["result"].is_array(),
+        "a column past a CRLF line's end is the end: {answer}"
+    );
+}
+
+#[test]
 fn lifecycle_after_shutdown_and_crlf_lines() {
     let (out, clean) = session(&[
         // dropped: a notification before initialize
@@ -1190,12 +1343,15 @@ fn lifecycle_after_shutdown_and_crlf_lines() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}),
         json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+        // A late notification must not restart analysis or publish diagnostics.
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": URI, "languageId": "antt", "version": 1, "text": "bad"}}}),
         json!({"jsonrpc": "2.0", "id": "four", "method": "textDocument/hover",
                "params": {"textDocument": {"uri": URI}, "position": {"line": 0, "character": 0}}}),
         json!({"jsonrpc": "2.0", "method": "exit"}),
     ]);
     assert!(clean);
-    assert_eq!(out.len(), 4, "the early didOpen published nothing: {out:?}");
+    assert_eq!(out.len(), 4, "unexpected diagnostics: {out:?}");
     assert!(out[0]["result"]["capabilities"].is_object());
     assert_eq!(out[1]["error"]["code"], -32600, "second initialize");
     assert_eq!(out[2]["result"], Value::Null);
@@ -1782,6 +1938,12 @@ fn what_a_glob_brings_has_a_key_of_its_own() {
 #[test]
 fn uris_and_paths() {
     use crate::server::{path_to_uri, uri_to_path};
+    for escape in ["%+1", "%G0", "%0", "%"] {
+        assert_eq!(
+            uri_to_path(&format!("file:///a{escape}")),
+            format!("/a{escape}")
+        );
+    }
     assert_eq!(uri_to_path("file:///a/b%20c.antt"), "/a/b c.antt");
     // (RFC 8089 §2: the authority may be left out, empty or `localhost`, and all three name the same file)
     assert_eq!(uri_to_path("file:/a/b%20c.antt"), "/a/b c.antt");
@@ -1803,6 +1965,13 @@ fn uris_and_paths() {
 #[test]
 fn a_drive_letter_is_part_of_the_path() {
     use crate::server::{path_to_uri, uri_to_path};
+    for path in ["C:/", "C:/..", "C:/dir/../.."] {
+        assert_eq!(uri_to_path(&path_to_uri(path)), "C:/");
+    }
+    assert_eq!(
+        uri_to_path(&path_to_uri(r"C:\dir/../../file.antt")),
+        "C:/file.antt"
+    );
     assert_eq!(uri_to_path("file:///C:/a/b%20c.antt"), "C:/a/b c.antt");
     assert_eq!(uri_to_path("file:///c%3A/a.antt"), "c:/a.antt");
     assert_eq!(path_to_uri("C:\\a\\b c.antt"), "file:///C%3A/a/b%20c.antt");

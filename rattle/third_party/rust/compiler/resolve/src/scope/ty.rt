@@ -134,7 +134,8 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// What an alias stands for, which may be a `dyn`. That is `'static` unless it says otherwise.
+    /// What an alias stands for, which may be a `dyn`. That is `'static` unless it says otherwise. For a
+    /// slice this is the element, and `Forms::is_slice_alias` tells the two apart.
     pub(crate) fn aliased(&mut self, types: &mut Inference, written: Type<'a>) -> Outcome<Ty>
         requires { IsReady self.old types.old }
         ensures keeps { Continues self.old self.new types.old types.new }
@@ -145,6 +146,9 @@ impl<'a> Scope<'a> {
         }
         if self.dyn_alias(written).is_some() {
             return self.resolve(types, Task::Tailed(written));
+        }
+        if let TypeKind::Slice(element) = written.kind() {
+            return self.declared_type(types, element);
         }
         self.declared_type(types, written)
     }
@@ -487,11 +491,16 @@ impl<'a> Scope<'a> {
                         Task::Dyn(bounds, self.owned_dyn_lifetime()),
                         Frame::Unsized(reference),
                     ),
-                    None if self.dyn_alias(target).is_some() => {
+                    None if self.unsized_alias(target).is_some() => {
+                        let referent = if self.dyn_alias(target).is_some() {
+                            Referent::Dyn
+                        } else {
+                            Referent::Slice
+                        };
                         let reference = Unsized {
                             lifetime,
                             access,
-                            referent: Referent::Dyn,
+                            referent,
                             target: target.span(),
                         };
                         call(Task::Tailed(target), Frame::Unsized(reference))

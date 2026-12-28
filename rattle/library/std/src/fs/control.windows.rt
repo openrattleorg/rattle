@@ -1,0 +1,203 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by the Open Rattle contributors, 2026.
+
+//! A file's methods that keep no claim, so only unconfined code can call them. `Logged` has some that do.
+//!
+//! This is the twin of `control.rt` for `--target x86_64-windows`. The one change: `copy` asks `CopyFileExW` (through
+//! `os::windows::files::copy_file`), where the Linux file opens both files and has the kernel copy between them
+//! (`copy_in_kernel`, which Windows would answer `ENOSYS`, and a loop of reads and writes would follow, which
+//! copies neither the attributes nor the times).
+
+use crate::error;
+use crate::fmt::{self, Debug, Display, Formatter};
+use crate::fs::status::STATUS_BYTES;
+use crate::fs::system::{to_string, to_unit};
+use crate::fs::{AsPath, File, Metadata, OpenOptions, Permissions, metadata};
+use crate::io::{self, Error, ErrorKind, message};
+use crate::os::fd::checked;
+use crate::os::linux;
+use crate::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+const LOCK_SH: u32 = 1;
+const LOCK_EX: u32 = 2;
+const LOCK_NB: u32 = 4;
+const LOCK_UN: u32 = 8;
+
+const NOT_PERMITTED: i32 = 1;
+const CROSSES_DEVICES: i32 = 18;
+const INVALID: i32 = 22;
+const NOT_IMPLEMENTED: i32 = 38;
+const NOT_SUPPORTED: i32 = 95;
+
+/// The most that one call is asked to copy.
+const STEP_BYTES: usize = 1 << 30;
+
+impl File {
+    /// Cuts the file, or extends it with zeros. Its position stays where it is.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn set_len(&self, size: u64) -> io::Result<()> {
+        to_unit(linux::ftruncate(self.descriptor(), to_offset(size)?))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn set_permissions(&self, permissions: Permissions) -> io::Result<()> {
+        to_unit(linux::fchmod(self.descriptor(), permissions.mode()))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn sync_all(&self) -> io::Result<()> {
+        to_unit(linux::fsync(self.descriptor()))
+    }
+
+    /// Like `sync_all`, less the metadata that reading doesn't need.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn sync_data(&self) -> io::Result<()> {
+        to_unit(linux::fdatasync(self.descriptor()))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn status(&self) -> io::Result<Metadata> {
+        let mut status = [0; STATUS_BYTES];
+        to_unit(linux::fstat(self.descriptor(), &mut status))?;
+        Ok(Metadata::of(&status))
+    }
+
+    // ---- A lock keeps out only others who lock, and ends when the file closes.
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn lock(&self) -> io::Result<()> {
+        to_unit(linux::flock(self.descriptor(), LOCK_EX))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn lock_shared(&self) -> io::Result<()> {
+        to_unit(linux::flock(self.descriptor(), LOCK_SH))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn try_lock(&self) -> Result<(), TryLockError> {
+        to_attempt(linux::flock(self.descriptor(), LOCK_EX + LOCK_NB))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
+        to_attempt(linux::flock(self.descriptor(), LOCK_SH + LOCK_NB))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn unlock(&self) -> io::Result<()> {
+        to_unit(linux::flock(self.descriptor(), LOCK_UN))
+    }
+}
+
+pub(super) fn to_offset(offset: u64) -> io::Result<usize> {
+    match usize::try_from(offset) {
+        Ok(word) => Ok(word),
+        Err(_) => Err(Error::from(ErrorKind::InvalidInput)),
+    }
+}
+
+/// Copies the file with `CopyFileExW`, as Rust's standard library does on Windows (`os::windows::files::copying`), and
+/// returns how many bytes there were. The data, the attributes, the times and the alternate data streams are copied, and
+/// the target is replaced. A name that is not there is `NotFound`, a directory as the source is `PermissionDenied`, and
+/// the same file as source and target is `ResourceBusy` and changes nothing.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn copy<P: AsPath + Drop, Q: AsPath + Drop>(from: P, to: Q) -> io::Result<u64> {
+    let source = to_string(from)?;
+    let target = to_string(to.as_ref())?;
+    let answer = unsafe {
+        crate::os::windows::files::copy_file(source.as_ptr(), source.len(), target.as_ptr(), target.len())
+    };
+    to_unit(answer)?;
+    Ok(metadata(to.as_ref())?.len())
+}
+
+/// Has the kernel copy up to the end of `source`, with no buffer here. It returns 0, and has changed nothing, if the
+/// kernel can't copy between these files, or takes a file that is made as it is read for an empty one.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn copy_in_kernel(source: u32, target: u32) -> io::Result<u64> {
+    let mut total: u64 = 0;
+    loop {
+        match checked(linux::copy_file_range(source, None, target, None, STEP_BYTES, 0)) {
+            Ok(0) => return Ok(total),
+            Ok(count) => total = total.saturating_add(count as u64),
+            Err(error) if total == 0 && is_refusal(&error) => return Ok(0),
+            Err(error) => error.unless_interrupted()?,
+        }
+    }
+}
+
+/// The kernel, a sandbox or a file system doesn't offer the call for these files.
+fn is_refusal(error: &Error) -> bool {
+    matches!(error.raw_os_error(), Some(NOT_PERMITTED | CROSSES_DEVICES | INVALID | NOT_IMPLEMENTED | NOT_SUPPORTED))
+}
+
+#[derive(Drop)]
+pub enum TryLockError {
+    Error(Error),
+    WouldBlock,
+}
+
+fn to_attempt(answer: isize) -> Result<(), TryLockError> {
+    match to_unit(answer) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Err(TryLockError::WouldBlock),
+        Err(error) => Err(TryLockError::Error(error)),
+    }
+}
+
+impl From<TryLockError> for Error {
+    fn from(failure: TryLockError) -> Error {
+        match failure {
+            TryLockError::Error(error) => error,
+            TryLockError::WouldBlock => Error::from(ErrorKind::WouldBlock),
+        }
+    }
+}
+
+impl Debug for TryLockError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            TryLockError::Error(error) => Debug::fmt(error, f),
+            TryLockError::WouldBlock => Debug::fmt(&"WouldBlock", f),
+        }
+    }
+}
+
+impl Display for TryLockError {
+    ghost shows = { λ _. Some specs.fmt.message };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.pad_message(match self {
+            TryLockError::Error(_) => "lock acquisition failed due to I/O error",
+            TryLockError::WouldBlock => "lock acquisition failed because the operation would block",
+        })
+    }
+}
+
+impl error::Error for TryLockError {}

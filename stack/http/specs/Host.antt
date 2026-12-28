@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The Host field of a request, as RFC 9112 section 3.2 and RFC 9110 section 7.2 have it: an HTTP/1.1 request has
+-- exactly one, and any request has at most one, with a value that is a host and perhaps a port. RFC 3986 section 3.2.2
+-- gives the rules of that value, and this keeps to the part of them that every real host name fits.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.head.specs.Grammar use Field, Head, colon, is_alpha, is_between, is_digit, is_one_of
+from Rattle.head.specs.Reading use left, taken
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- ---- the value
+
+-- reg-name, without sub-delims and without pct-encoded: letters, digits and - . _ ~ (RFC 3986 section 2.3). Every DNS
+-- name and every IPv4 address is one. What is left out (@ , ; = % \ and the like) is what host confusion attacks use.
+unfoldable pub is_name_byte : (byte : ℕ) → Bool
+is_name_byte byte = is_digit byte || is_alpha byte || is_one_of [ 45, 46, 95, 126 ] byte
+
+-- Inside the brackets of an IP-literal: hex digits, ":" and "." (RFC 3986 section 3.2.2, IPv6address). Only the bytes
+-- are checked, not how they are grouped; IPvFuture is not read.
+unfoldable pub is_address_byte : (byte : ℕ) → Bool
+is_address_byte byte =
+    is_digit byte || is_between 65 70 byte || is_between 97 102 byte || eqb byte colon || eqb byte 46
+
+-- port = *DIGIT
+unfoldable pub all_digits : (text : List ℕ) → Bool
+all_digits [] = true
+all_digits (x ∷ xs) = is_digit x && all_digits xs
+
+-- [ ":" port ]
+unfoldable pub is_port_part : (text : List ℕ) → Bool
+is_port_part [] = true
+is_port_part (x ∷ xs) = eqb x colon && all_digits xs
+
+-- what follows the "[" of an IP-literal: one byte or more of an address, then "]", then perhaps a port
+unfoldable pub is_literal : (text : List ℕ) → Bool
+is_literal text = elim (taken is_address_byte text) [
+  | [] ↦ false
+  | y ∷ ys ↦ elim (left is_address_byte text) [ [] ↦ false | x ∷ xs ↦ eqb x 93 && is_port_part xs ]
+]
+
+-- Host = uri-host [ ":" port ]. It may be empty (RFC 9112 section 3.2: a request to a target with no authority).
+unfoldable pub is_host_value : (text : List ℕ) → Bool
+is_host_value [] = true
+is_host_value (x ∷ xs) =
+    cond (eqb x 91) (is_literal xs) (is_port_part (left is_name_byte (x ∷ xs)))
+
+-- ---- the field
+
+-- Field names are not case sensitive (RFC 9110 section 5.1).
+unfoldable pub lower : (byte : ℕ) → ℕ
+lower byte = cond (is_between 65 90 byte) (byte + 32) byte
+
+unfoldable pub is_host_name : (name : List ℕ) → Bool
+is_host_name [] = false
+is_host_name (a ∷ []) = false
+is_host_name (a ∷ b ∷ []) = false
+is_host_name (a ∷ b ∷ c ∷ []) = false
+is_host_name (a ∷ b ∷ c ∷ d ∷ []) =
+    eqb (lower a) 104 && eqb (lower b) 111 && eqb (lower c) 115 && eqb (lower d) 116
+is_host_name (a ∷ b ∷ c ∷ d ∷ e ∷ more) = false
+
+-- the values of the Host fields, in order
+unfoldable pub host_values : (fields : List Field) → List (List ℕ)
+host_values [] = []
+host_values (field ∷ later) =
+    cond (is_host_name field.name) (field.value ∷ host_values later) (host_values later)
+
+-- None is fine for HTTP/1.0 and the like, one is fine if its value is, and two or more are never fine.
+unfoldable pub host_allowed : (major minor : ℕ) (values : List (List ℕ)) → Bool
+host_allowed major minor [] = cond (eqb major 1 && eqb minor 1) false true
+host_allowed major minor (value ∷ []) = is_host_value value
+host_allowed major minor (value ∷ other ∷ more) = false
+
+-- RFC 9112, section 3.2: what a server must refuse with 400, as a rule that a head has to keep
+unfoldable pub host_rule : (head : Head) → Bool
+host_rule head = host_allowed head.major head.minor (host_values head.fields)

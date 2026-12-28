@@ -1,0 +1,66 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXReduction.Model use Access, Cells, RoundOrders, run-phase, run-rounds, visible, width
+from PTXReduction.Model.Phase use combine, initialize
+from PTXReduction.Model.RoundOrders use done, more
+from PTXReduction.Statement use ReductionTheorem, RoundsReady, TracesSafe, tree
+from PTXReduction.Trace use prefix-race-free
+from PTXReduction.Values use combined, initialized, published
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap₂, ◌∙◌, ◌≡◌
+
+width-positive : (depth : ℕ) → zero < width depth
+width-positive zero = omega
+width-positive (suc depth) = omega (width-positive depth)
+
+traces-append : (left right : List (List Access))
+    → TracesSafe left
+    → TracesSafe right
+    → TracesSafe (left ++ right)
+traces-append [] right safe-left safe-right = safe-right
+traces-append (log ∷ rest) right safe-left safe-right =
+    (safe-left.0, traces-append rest right safe-left.1 safe-right)
+
+mod _ {F : Type 0} (add : F → F → F) (input : Cells F) (lanes : ℕ) where
+  -- The live prefix agrees with the corresponding level of the ordered tree.
+  rounds-value : (depth : ℕ) (orders : RoundOrders depth)
+      → width depth ≤ lanes
+      → RoundsReady lanes depth orders
+      → (initial expected : Cells F) → ((i : ℕ) → i < width depth → initial i ≡ expected i)
+      → (run-rounds add input depth orders initial).0 zero ≡ tree add depth expected
+  rounds-value zero done covered ready initial expected agrees = agrees zero omega
+  rounds-value (suc depth) (more order rest) covered ready initial expected agrees =
+      let stride = width depth in
+      let phase = run-phase add input initial (combine stride) order in
+      rounds-value depth rest (omega covered) ready.1 (visible initial phase)
+        (λ i. add (expected i) (expected (i + stride)))
+        λ i before.
+          combined add input initial lanes stride order (omega covered) ready.0 i before
+          ∙ ap₂ add (agrees i (omega before)) (agrees (i + stride) (omega before))
+
+  rounds-safe : (depth : ℕ) (orders : RoundOrders depth)
+      → RoundsReady lanes depth orders
+      → (initial : Cells F) → TracesSafe (run-rounds add input depth orders initial).1
+  rounds-safe zero done ready initial = tt
+  rounds-safe (suc depth) (more order rest) ready initial =
+      let stride = width depth in
+      let phase = run-phase add input initial (combine stride) order in
+      ((prefix-race-free F add input initial lanes order ready.0.0).2 stride,
+        rounds-safe depth rest ready.1 (visible initial phase))
+
+pub every-barrier-order : ReductionTheorem
+every-barrier-order F add input initial old depth orders size ready =
+    let lanes = width depth in
+    let copy = run-phase add input initial initialize orders.init in
+    let shared = visible initial copy in
+    let rounds = run-rounds add input depth orders.rounds shared in
+    let correct =
+      rounds-value add input lanes depth orders.rounds omega ready.1 shared input
+        (initialized add input initial lanes orders.init ready.0) in
+    let during = rounds-safe add input lanes depth orders.rounds ready.1 shared in
+    let start-safe = (prefix-race-free F add input initial lanes orders.init ready.0.0).0 in
+    let end-safe = (prefix-race-free F add input rounds.0 lanes orders.last ready.2.0).1 in
+    (published add input rounds.0 lanes orders.last old (width-positive depth) ready.2 ∙ correct,
+      (start-safe, traces-append rounds.1 _ during (end-safe, tt)))

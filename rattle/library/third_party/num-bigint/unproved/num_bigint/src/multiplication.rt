@@ -1,0 +1,121 @@
+// Copyright 2013-2014 The Rust Project Developers. Changed by the Open Rattle contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Products.
+
+use std::cmp::Ordering;
+
+use super::addition::{add_with_carry, add2};
+use super::subtraction::sub2;
+use super::{BigUint, cmp_slice, from_digits, trimmed};
+
+/// Adds `b * c` to `acc`.
+fn mac_digit(acc: &mut [u64], b: &[u64], c: u64) {
+    if c == 0 {
+        return;
+    }
+    let mut carry = 0;
+    let (low, high) = acc.split_at_mut(b.len());
+    for (a, b) in low.iter_mut().zip(b) {
+        let sum = u128::from(*a) + u128::from(*b) * u128::from(c) + u128::from(carry);
+        *a = sum as u64;
+        carry = (sum >> 64) as u64;
+    }
+    let over = if carry == 0 { 0 } else { add_with_carry(high, &[carry]) };
+    assert!(over == 0, "carry overflow during multiplication!");
+}
+
+/// How many zeros the digits start with.
+fn leading(digits: &[u64]) -> usize {
+    let mut zeros = 0;
+    while zeros < digits.len() && digits[zeros] == 0 {
+        zeros += 1;
+    }
+    zeros
+}
+
+/// Adds `b * c` to `acc`, which has room for the sum.
+fn mac3(acc: &mut [u64], b: &[u64], c: &[u64]) {
+    let (b_zeros, c_zeros) = (leading(b), leading(c));
+    let (b, c) = (&b[b_zeros..], &c[c_zeros..]);
+    if b.is_empty() || c.is_empty() {
+        return;
+    }
+    let acc = &mut acc[b_zeros + c_zeros..];
+    let (x, y) = if b.len() < c.len() { (b, c) } else { (c, b) };
+
+    if x.len() <= 32 {
+        // Long multiplication.
+        for (at, digit) in x.iter().enumerate() {
+            mac_digit(&mut acc[at..], y, *digit);
+        }
+    } else if x.len() * 2 <= y.len() {
+        // x * y = x * low + x * high * base ^ half
+        let half = y.len() / 2;
+        let (low, high) = y.split_at(half);
+        mac3(acc, x, low);
+        mac3(&mut acc[half..], x, high);
+    } else {
+        // Karatsuba multiplication: with x = x0 + x1 * B and y = y0 + y1 * B,
+        // x * y = x0 * y0 + (x0 * y0 + x1 * y1 - (x1 - x0) * (y1 - y0)) * B + x1 * y1 * B ^ 2
+        let half = x.len() / 2;
+        let (x0, x1) = x.split_at(half);
+        let (y0, y1) = y.split_at(half);
+
+        let high = mul3(x1, y1);
+        add2(&mut acc[half..], &high.data);
+        add2(&mut acc[half * 2..], &high.data);
+        let low = mul3(x0, y0);
+        add2(acc, &low.data);
+        add2(&mut acc[half..], &low.data);
+
+        let (x_order, x_gap) = gap(x1, x0);
+        let (y_order, y_gap) = gap(y1, y0);
+        if x_order == y_order {
+            sub2(&mut acc[half..], &mul3(&x_gap.data, &y_gap.data).data);
+        } else {
+            mac3(&mut acc[half..], &x_gap.data, &y_gap.data);
+        }
+    }
+}
+
+fn mul3(x: &[u64], y: &[u64]) -> BigUint {
+    let mut all = vec![0; x.len() + y.len() + 1];
+    mac3(&mut all, x, y);
+    from_digits(all)
+}
+
+/// How `a` compares with `b`, and how far apart they are.
+fn gap(a: &[u64], b: &[u64]) -> (Ordering, BigUint) {
+    let (a, b) = (trimmed(a), trimmed(b));
+    let order = cmp_slice(a, b);
+    let (more, less) = if order == Ordering::Less { (b, a) } else { (a, b) };
+    let mut all = more.to_vec();
+    sub2(&mut all, less);
+    (order, from_digits(all))
+}
+
+fn scalar_mul(mut a: BigUint, b: u64) -> BigUint {
+    let mut carry = 0;
+    for a in a.data.iter_mut() {
+        let product = u128::from(*a) * u128::from(b) + u128::from(carry);
+        *a = product as u64;
+        carry = (product >> 64) as u64;
+    }
+    if carry != 0 {
+        a.data.push(carry);
+    }
+    a
+}
+
+pub(super) fn mul(a: BigUint, b: &[u64]) -> BigUint {
+    if a.data.is_empty() || b.is_empty() {
+        BigUint::ZERO
+    } else if b.len() == 1 {
+        scalar_mul(a, b[0])
+    } else if a.data.len() == 1 {
+        scalar_mul(BigUint { data: b.to_vec() }, a.data[0])
+    } else {
+        mul3(&a.data, b)
+    }
+}

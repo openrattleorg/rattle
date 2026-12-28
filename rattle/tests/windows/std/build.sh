@@ -25,6 +25,8 @@ while IFS=' ' read -r key root table; do
     "$linker" link --unproved --target x86_64-windows "${extra[@]}" --library-crates $libs --crate-name app --output "$out/exe/$key.exe" "$out/exe/$key.object" "$lib"/*.object; then
     echo "OK   $key"
   else
+    # run.ps1 runs every .exe it finds, including one left by a previous build.
+    rm -f -- "$out/exe/$key.exe"
     echo "FAIL $key"; failed=1
   fi
   rm -f "$out/exe/$key.object"

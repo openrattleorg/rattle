@@ -1,0 +1,42 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `copy_file`: what `std::fs::copy` asks of Windows. It has no Linux call of its own: the twin of `fs/control.rt`
+//! (`control.windows.rt`) calls it where Linux's `copy` opens both files and has the kernel copy.
+//!
+//! It is `CopyFileExW` (win32/api/winbase/nf-winbase-copyfileexw) with flags 0, which is what Rust's standard library does
+//! on Windows (`library/std/src/sys/fs/windows.rs`, `pub fn copy`, in the repository rust-lang/rust, which calls
+//! `CopyFileExW(from, to, callback, &mut size, null, 0)`). So the result is Windows' own, and the same as Rust's:
+//!
+//! - The data, the file's attributes (read-only included), its times and its alternate data streams are copied. The
+//!   target is replaced if it exists (a read-only target is `ERROR_ACCESS_DENIED`, `EACCES`, `PermissionDenied`).
+//! - A symbolic link at `from` is followed; a directory at `from` is `ERROR_ACCESS_DENIED` (`EACCES`).
+//! - A name that is not there is `ENOENT`, and the same file twice is `ERROR_SHARING_VIOLATION` (`EBUSY`) with nothing
+//!   changed. The Linux code of `copy` would have cut the file when it opened it for writing.
+//!
+//! Rust gives the callback a pointer to its `size` and sets it to the bytes of stream 1 (the file's own data) that the call
+//! has copied. This part does not give a callback (that would put `TlsAlloc` and two more functions into the import table
+//! of every program that copies, `compiler/backend/windows/src/enter.rt`); the twin asks the target's size instead.
+
+use crate::os::windows::error::errno_of;
+use crate::os::windows::kernel32::{CopyFileExW, GetLastError};
+use crate::os::windows::paths::{c_string, resolve};
+
+/// `copy_file(from, from_size, to, to_size)`: 0, or minus an errno. Each path is `size` bytes that end with their zero.
+#[partial]
+#[unconfined]
+pub unsafe fn copy_file(from: *const u8, from_size: usize, to: *const u8, to_size: usize) -> isize {
+    let source = match resolve(None, unsafe { c_string(from, from_size) }) {
+        Ok(target) => target,
+        Err(errno) => return -(errno as isize),
+    };
+    let target = match resolve(None, unsafe { c_string(to, to_size) }) {
+        Ok(target) => target,
+        Err(errno) => return -(errno as isize),
+    };
+    let done = unsafe { CopyFileExW(source.name.as_ptr(), target.name.as_ptr(), 0, 0 as *mut u8, 0 as *mut i32, 0) };
+    if done == 0 {
+        return -(errno_of(unsafe { GetLastError() }) as isize);
+    }
+    0
+}

@@ -1,0 +1,349 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the text that is written to the tokens that the grammar reads in it
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use is_numeral
+from Rattle.core.specs.Numbers.Decimal use AreDigits, of_natural, value_after
+from Rattle.sql.specs.Grammar use
+    Fixed, opening, closing, comma, star, AND, ASC, BY, COUNT, DELETE, DESC, FIRST, FROM, INSERT, INTO, IS, CREATE, EXISTS, IF, KEY, PRIMARY, TABLE, TRUE,
+    LAST, LIMIT, NOT, NULL, NULLS, OFFSET, OR, ORDER, SELECT, SET, UPDATE, VALUES, WHERE, Token, fixed, word, name,
+    mark, comparison, State, between, in_word, in_size, in_name, in_quotes, after_quotes, after_at, before_number, in_number,
+    after_less, after_greater, Next, more, done, over, wrong, Asks, Reader, Tokens, and_then, begin, begin_name, begin_place, code, counts_places, go_on,
+    emit, word_token, ended, find, finish, follow, keywords, listed, next, optional, paired, read, read_change,
+    read_condition, read_create, read_field, read_rule, read_type, read_changed, read_count, read_delete, read_filter, read_needed, read_insert, read_list, read_mark, read_name,
+    read_order, read_ordering, read_request, read_second, read_select, read_test, read_update, same, skip,
+    skip_equals, skip_nulls, starts, tokens
+from Rattle.sql.specs.Request use
+    Condition, Field, Request, Rule, compare, create, key_rule, not_null_rule, no_rule, is_null, negation, both, either, insert, select, count, update, delete,
+    Given, Ordering, all_bytes, all_different, in_word_byte, ends_type, is_given, is_one_of, is_size, is_type, keyword_texts, type_name, all_given, all_names, all_order, can_ask, fits, fits_filter, in_name_byte,
+    is_between, is_digit, is_name, is_plain, is_some_of, is_upper, map_cells, map_condition, map_option,
+    map_request, most_levels, number_cells, number_condition, number_filter, number_option, number_request,
+    reserved, same_text, starts_name, unref, unref_append, value_at, values_cells, values_condition,
+    values_filter, values_option, values_request
+from Rattle.sql.specs.Text use
+    changed_text, create_text, fields_text, rule_text, type_text, changes_text, columns_text, comma_text, condition_text, direction_text, filter_text, mark_text,
+    marks_text, name_text, names_text, place_text, written_name, op_text, option_text, order_text, request_text, rows_text
+from Rattle.sql.types use Dialect, Names, Op, Places
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from native.List use length, length-append
+from native.Nat use add_assoc
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- What may follow a name or a number
+
+abbrev pub ends : List ℕ → Bool
+ends [] = true
+ends (b ∷ _) = eqb b 32 || (eqb b 41 || eqb b 44)
+
+-- What is being read when a name was written, and nothing yet after it
+abbrev pub named : Names → List ℕ → State
+named Names.Plain c = in_name c
+named Names.Quotes c = after_quotes 34 c
+named Names.Backticks c = after_quotes 96 c
+
+split_or : (a b : Bool) {A : Type 0} → (a ≡ true → A) → (b ≡ true → A) → (a || b) ≡ true → A
+split_or true b f g h = f refl
+split_or false b f g h = g h
+
+pub both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true true b h = (refl, h)
+both_true false b h = absurd (cc only h)
+
+is_byte : (b k : ℕ) → eqb b k ≡ true → b ≡ k
+is_byte b k = (eqb-eq-true_iff b k).0
+
+pub one_of_ends : (b : ℕ) (P : ℕ → Type 0) → P 32 → P 41 → P 44 → (eqb b 32 || (eqb b 41 || eqb b 44)) ≡ true → P b
+one_of_ends b P space bracket sep h =
+    split_or (eqb b 32) (eqb b 41 || eqb b 44) (λ e. subst P (sym (is_byte b 32 e)) space)
+      (split_or (eqb b 41) (eqb b 44) (λ e. subst P (sym (is_byte b 41 e)) bracket)
+        (λ e. subst P (sym (is_byte b 44 e)) sep)) h
+
+settle_each : (d : Dialect) (q : Names) (c : List ℕ) (n : ℕ) (rest : List ℕ)
+    → (tokens d (named q c) n [] ≡ emit (name c) (tokens d between n []))
+    × (tokens d (named q c) n (32 ∷ rest) ≡ emit (name c) (tokens d between n (32 ∷ rest)))
+    × (tokens d (named q c) n (41 ∷ rest) ≡ emit (name c) (tokens d between n (41 ∷ rest)))
+    × (tokens d (named q c) n (44 ∷ rest) ≡ emit (name c) (tokens d between n (44 ∷ rest)))
+unfolding tokens
+settle_each d Names.Plain c n rest = (refl, refl, refl, refl)
+settle_each d Names.Quotes c n rest = (refl, refl, refl, refl)
+settle_each d Names.Backticks c n rest = (refl, refl, refl, refl)
+
+settle_name : (d : Dialect) (q : Names) (c : List ℕ) (n : ℕ) (rest : List ℕ) → ends rest ≡ true
+    → tokens d (named q c) n rest ≡ emit (name c) (tokens d between n rest)
+settle_name d q c n [] h = (settle_each d q c n []).0
+settle_name d q c n (b ∷ rest) h =
+    let all = settle_each d q c n rest in
+    split_or (eqb b 32) (eqb b 41 || eqb b 44) (λ e. rw (is_byte b 32 e) all.1)
+      (split_or (eqb b 41) (eqb b 44) (λ e. rw (is_byte b 41 e) all.2) (λ e. rw (is_byte b 44 e) all.3)) h
+
+settle_number : (d : Dialect) (k n : ℕ) (rest : List ℕ) → ends rest ≡ true
+    → tokens d (in_number k) n rest ≡ emit (mark k) (tokens d between n rest)
+unfolding tokens
+settle_number d k n [] h = refl
+settle_number d k n (b ∷ rest) h =
+    split_or (eqb b 32) (eqb b 41 || eqb b 44) (λ e. rw (is_byte b 32 e) refl)
+      (split_or (eqb b 41) (eqb b 44) (λ e. rw (is_byte b 41 e) refl) (λ e. rw (is_byte b 44 e) refl)) h
+
+-- ---- Names
+
+scan_name : (d : Dialect) (c p : List ℕ) (n : ℕ) (rest : List ℕ) → all_bytes in_name_byte c ≡ true
+    → tokens d (in_name p) n (c ++ rest) ≡ tokens d (in_name (p ++ c)) n rest
+unfolding tokens
+scan_name d [] p n rest h = rw (append-nil p) refl
+scan_name d (b ∷ c) p n rest h =
+    let here = both_true (in_name_byte b) (all_bytes in_name_byte c) h in
+    rw here.0 (scan_name d c (p ++ [ b ]) n rest here.1 ∙ ap (λ x. tokens d (in_name x) n rest) (append_assoc p [ b ] c))
+
+scan_quotes : (d : Dialect) (q : ℕ) (c p : List ℕ) (n : ℕ) (rest : List ℕ) → all_bytes in_name_byte c ≡ true
+    → tokens d (in_quotes q p) n (c ++ rest) ≡ tokens d (in_quotes q (p ++ c)) n rest
+unfolding tokens
+scan_quotes d q [] p n rest h = rw (append-nil p) refl
+scan_quotes d q (b ∷ c) p n rest h =
+    let here = both_true (in_name_byte b) (all_bytes in_name_byte c) h in
+    rw here.0 (scan_quotes d q c (p ++ [ b ]) n rest here.1 ∙ ap (λ x. tokens d (in_quotes q x) n rest) (append_assoc p [ b ] c))
+
+-- A name begins with none of the other bytes that begin something.
+apart : (b k : ℕ) → starts_name b ≡ true → k < 95 → eqb b k ≡ false
+apart b k h small = grind
+
+no_capital : (b : ℕ) → starts_name b ≡ true → is_upper b ≡ false
+no_capital b h = grind
+
+no_place : (p : Places) (b : ℕ) → starts_name b ≡ true → begin_place p b ≡ none
+no_place Places.Question b h = refl
+no_place Places.Dollar b h = rw (apart b 36 h omega) refl
+no_place Places.Colon b h = rw (apart b 58 h omega) refl
+no_place Places.At b h = rw (apart b 64 h omega) refl
+
+begin_plain : (d : Dialect) (b n : ℕ) (rest : List ℕ) → d.names ≡ Names.Plain → starts_name b ≡ true
+    → tokens d between n (b ∷ rest) ≡ tokens d (in_name [ b ]) n rest
+unfolding tokens
+begin_plain d b n rest is h =
+    rw (apart b 32 h omega, apart b 40 h omega, apart b 41 h omega, apart b 42 h omega, apart b 44 h omega,
+        apart b 61 h omega, apart b 60 h omega, apart b 62 h omega, no_capital b h, apart b 63 h omega,
+        no_place d.places b h, is, h)
+      refl
+
+no_quote : (p : Places) → (begin_place p 34 ≡ none) × (begin_place p 96 ≡ none)
+no_quote Places.Question = (refl, refl)
+no_quote Places.Dollar = (refl, refl)
+no_quote Places.Colon = (refl, refl)
+no_quote Places.At = (refl, refl)
+
+begin_quotes : (d : Dialect) (n : ℕ) (rest : List ℕ) → d.names ≡ Names.Quotes
+    → tokens d between n (34 ∷ rest) ≡ tokens d (in_quotes 34 []) n rest
+unfolding tokens
+begin_quotes d n rest is = rw ((no_quote d.places).0, is) refl
+
+begin_backticks : (d : Dialect) (n : ℕ) (rest : List ℕ) → d.names ≡ Names.Backticks
+    → tokens d between n (96 ∷ rest) ≡ tokens d (in_quotes 96 []) n rest
+unfolding tokens
+begin_backticks d n rest is = rw ((no_quote d.places).1, is) refl
+
+end_quotes : (d : Dialect) (c : List ℕ) (n : ℕ) (rest : List ℕ)
+    → (tokens d (in_quotes 34 c) n (34 ∷ rest) ≡ tokens d (after_quotes 34 c) n rest)
+    × (tokens d (in_quotes 96 c) n (96 ∷ rest) ≡ tokens d (after_quotes 96 c) n rest)
+unfolding tokens
+end_quotes d c n rest = (refl, refl)
+
+scan_text : (d : Dialect) (q : Names) (c : List ℕ) (n : ℕ) (rest : List ℕ) → d.names ≡ q → is_plain c ≡ true
+    → tokens d between n (written_name q c ++ rest) ≡ tokens d (named q c) n rest
+scan_text d q [] n rest is h = absurd (cc only h)
+scan_text d Names.Plain (b ∷ c) n rest is h =
+    let both = both_true (starts_name b) (all_bytes in_name_byte (b ∷ c)) h in
+    let later = both_true (in_name_byte b) (all_bytes in_name_byte c) both.1 in
+    begin_plain d b n (c ++ rest) is both.0 ∙ scan_name d c [ b ] n rest later.1
+scan_text d Names.Quotes (b ∷ c) n rest is h =
+    let all = (both_true (starts_name b) (all_bytes in_name_byte (b ∷ c)) h).1 in
+    begin_quotes d n _ is ∙ ap (tokens d (in_quotes 34 []) n) (append_assoc (b ∷ c) (bytes "\"") rest)
+    ∙ scan_quotes d 34 (b ∷ c) [] n (34 ∷ rest) all ∙ (end_quotes d (b ∷ c) n rest).0
+scan_text d Names.Backticks (b ∷ c) n rest is h =
+    let all = (both_true (starts_name b) (all_bytes in_name_byte (b ∷ c)) h).1 in
+    begin_backticks d n _ is ∙ ap (tokens d (in_quotes 96 []) n) (append_assoc (b ∷ c) (bytes "`") rest)
+    ∙ scan_quotes d 96 (b ∷ c) [] n (96 ∷ rest) all ∙ (end_quotes d (b ∷ c) n rest).1
+
+pub text_of_name : (d : Dialect) (c : List ℕ) (n : ℕ) (rest : List ℕ) → is_plain c ≡ true → ends rest ≡ true
+    → tokens d between n (name_text d c ++ rest) ≡ emit (name c) (tokens d between n rest)
+text_of_name d c n rest h e = scan_text d d.names c n rest refl h ∙ settle_name d d.names c n rest e
+
+-- ---- The names of types
+
+capital_apart : (b k : ℕ) → is_upper b ≡ true → k < 65 → eqb b k ≡ false
+capital_apart b k h small = grind
+
+begin_word : (d : Dialect) (b n : ℕ) (rest : List ℕ) → is_upper b ≡ true
+    → tokens d between n (32 ∷ b ∷ rest) ≡ tokens d (in_word [ b ]) n rest
+unfolding tokens
+begin_word d b n rest h =
+    rw (capital_apart b 32 h omega, capital_apart b 40 h omega, capital_apart b 41 h omega, capital_apart b 42 h omega,
+        capital_apart b 44 h omega, capital_apart b 61 h omega, capital_apart b 60 h omega, capital_apart b 62 h omega, h)
+      refl
+
+settle_word : (d : Dialect) (w : List ℕ) (n : ℕ) (rest : List ℕ) → find keywords w ≡ none → ends rest ≡ true
+    → tokens d (in_word w) n rest ≡ emit (word w) (tokens d between n rest)
+unfolding tokens
+settle_word d w n [] free h = rw free refl
+settle_word d w n (b ∷ rest) free h =
+    split_or (eqb b 32) (eqb b 41 || eqb b 44) (λ e. rw (is_byte b 32 e, free) refl)
+      (split_or (eqb b 41) (eqb b 44) (λ e. rw (is_byte b 41 e, free) refl) (λ e. rw (is_byte b 44 e, free) refl)) h
+
+word_goes_on : (d : Dialect) (p : List ℕ) (b n : ℕ) (rest : List ℕ) → in_word_byte b ≡ true
+    → tokens d (in_word p) n (b ∷ rest) ≡ tokens d (in_word (p ++ [ b ])) n rest
+unfolding tokens
+word_goes_on d p b n rest h = rw h refl
+
+size_begins : (d : Dialect) (p : List ℕ) (n : ℕ) (rest : List ℕ) → find keywords p ≡ none
+    → tokens d (in_word p) n (40 ∷ rest) ≡ tokens d (in_size (p ++ [ 40 ])) n rest
+unfolding tokens
+size_begins d p n rest free = rw free refl
+
+scan_size : (d : Dialect) (c p : List ℕ) (n : ℕ) (rest : List ℕ) → is_size c ≡ true
+    → tokens d (in_size p) n (c ++ rest) ≡ emit (word (p ++ c)) (tokens d between n rest)
+unfolding tokens
+scan_size d [] p n rest h = absurd (cc only h)
+scan_size d (b ∷ []) p n rest h = rw (is_byte b 41 h) refl
+scan_size d (b ∷ (c ∷ cs)) p n rest h =
+    let here = both_true (in_word_byte b) (is_size (c ∷ cs)) h in
+    rw here.0 (scan_size d (c ∷ cs) (p ++ [ b ]) n rest here.1
+      ∙ ap (λ x. emit (word x) (tokens d between n rest)) (append_assoc p [ b ] (c ∷ cs)))
+
+no_bracket : (b : ℕ) → in_word_byte b ≡ true → eqb b 40 ≡ false
+no_bracket b h = grind
+
+-- What `scan_type` says of a type of which `p` is read already
+abbrev Types : Dialect → (c p : List ℕ) (n : ℕ) (rest : List ℕ) → Type 0
+Types d c p n rest =
+    ends_type c ≡ true → find keywords (p ++ type_name c) ≡ none
+    → tokens d (in_word p) n (c ++ rest) ≡ emit (word (p ++ c)) (tokens d between n rest)
+
+type_step : (d : Dialect) (b : ℕ) (c p : List ℕ) (n : ℕ) (rest : List ℕ) (q : Bool) → in_word_byte b ≡ q
+    → Types d c (p ++ [ b ]) n rest → Types d (b ∷ c) p n rest
+type_step d b c p n rest true is later h free =
+    let ends_c : ends_type c ≡ true = sym (ap (λ q. cond q (ends_type c) (eqb b 40 && is_size c)) is) ∙ h in
+    let name_c : p ++ type_name (b ∷ c) ≡ (p ++ [ b ]) ++ type_name c =
+        ap (λ q. p ++ cond q [] (b ∷ type_name c)) (no_bracket b is) ∙ sym (append_assoc p [ b ] (type_name c)) in
+    word_goes_on d p b n (c ++ rest) is ∙ later ends_c (ap (find keywords) (sym name_c) ∙ free)
+    ∙ ap (λ x. emit (word x) (tokens d between n rest)) (append_assoc p [ b ] c)
+type_step d b c p n rest false is later h free =
+    let sized = both_true (eqb b 40) (is_size c) (sym (ap (λ q. cond q (ends_type c) (eqb b 40 && is_size c)) is) ∙ h) in
+    let name_p : p ++ type_name (b ∷ c) ≡ p = ap (λ q. p ++ cond q [] (b ∷ type_name c)) sized.0 ∙ append-nil p in
+    ap (λ x. tokens d (in_word p) n (x ∷ (c ++ rest))) (is_byte b 40 sized.0)
+    ∙ size_begins d p n (c ++ rest) (ap (find keywords) (sym name_p) ∙ free)
+    ∙ ap (λ x. tokens d (in_size (p ++ [ x ])) n (c ++ rest)) (sym (is_byte b 40 sized.0))
+    ∙ scan_size d c (p ++ [ b ]) n rest sized.1
+    ∙ ap (λ x. emit (word x) (tokens d between n rest)) (append_assoc p [ b ] c)
+
+scan_type : (d : Dialect) (c p : List ℕ) (n : ℕ) (rest : List ℕ) → ends rest ≡ true → Types d c p n rest
+scan_type d [] p n rest e = λ h free.
+    let whole = append-nil p in
+    settle_word d p n rest (ap (find keywords) (sym whole) ∙ free) e
+    ∙ ap (λ x. emit (word x) (tokens d between n rest)) (sym whole)
+scan_type d (b ∷ c) p n rest e = type_step d b c p n rest (in_word_byte b) refl (scan_type d c (p ++ [ b ]) n rest e)
+
+abbrev texts_of : List (List ℕ × Fixed) → List (List ℕ)
+texts_of [] = []
+texts_of (k ∷ rest) = k.0 ∷ texts_of rest
+
+no_or : (a b : Bool) → not (a || b) ≡ true → (a ≡ false) × (b ≡ false)
+no_or true b h = absurd (cc only h)
+no_or false true h = absurd (cc only h)
+no_or false false h = (refl, refl)
+
+not_found : (ks : List (List ℕ × Fixed)) (w : List ℕ) → not (is_one_of (texts_of ks) w) ≡ true → find ks w ≡ none
+not_found [] w h = refl
+not_found (k ∷ rest) w h =
+    let parts = no_or (same_text k.0 w) (is_one_of (texts_of rest) w) h in
+    rw parts.0 (not_found rest w (rw parts.1 refl))
+
+no_keyword : (w : List ℕ) → not (is_one_of keyword_texts w) ≡ true → find keywords w ≡ none
+no_keyword w h = not_found keywords w h
+
+pub text_of_type : (d : Dialect) (w : List ℕ) (n : ℕ) (rest : List ℕ) → is_type w ≡ true → ends rest ≡ true
+    → tokens d between n (type_text w ++ rest) ≡ emit (word w) (tokens d between n rest)
+text_of_type d [] n rest h e = absurd (cc only h)
+text_of_type d (b ∷ c) n rest h e =
+    let first = both_true (is_upper b) _ h in
+    let after = both_true (ends_type c) _ first.1 in
+    let apart_b : eqb b 40 ≡ false = capital_apart b 40 first.0 omega in
+    let name_is : type_name (b ∷ c) ≡ b ∷ type_name c = ap (λ q. cond q [] (b ∷ type_name c)) apart_b in
+    begin_word d b n (c ++ rest) first.0
+    ∙ scan_type d c [ b ] n rest e after.0 (ap (find keywords) (sym name_is) ∙ no_keyword (type_name (b ∷ c)) after.1)
+
+-- ---- Placeholders
+
+digit_here : (b : ℕ) → (48 ≤ b) × (b ≤ 57) → is_digit b ≡ true
+digit_here b h = grind
+
+scan_number : (d : Dialect) (ds : List ℕ) (k n : ℕ) (rest : List ℕ) → AreDigits ds
+    → tokens d (in_number k) n (ds ++ rest) ≡ tokens d (in_number (value_after k ds)) n rest
+unfolding tokens
+scan_number d [] k n rest h = refl
+scan_number d (b ∷ ds) k n rest h =
+    rw (digit_here b h.0) (scan_number d ds (k * 10 + (b - 48)) n rest h.1)
+
+first_digit : (d : Dialect) (b n : ℕ) (rest : List ℕ) → is_digit b ≡ true
+    → tokens d before_number n (b ∷ rest) ≡ tokens d (in_number (b - 48)) n rest
+unfolding tokens
+first_digit d b n rest h = rw h refl
+
+-- The number itself, whatever is before it
+after_mark : (d : Dialect) (ds : List ℕ) (k n : ℕ) (rest : List ℕ)
+    → ds ≢ [] → AreDigits ds → value_after 0 ds ≡ k → ends rest ≡ true
+    → tokens d before_number n (ds ++ rest) ≡ emit (mark k) (tokens d between n rest)
+after_mark d [] k n rest some_digit h v e = absurd (some_digit refl)
+after_mark d (b ∷ ds) k n rest some_digit h v e =
+    let same_value : value_after (b - 48) ds ≡ k = ap (λ x. value_after x ds) (sym omega) ∙ v in
+    first_digit d b n (ds ++ rest) (digit_here b h.0) ∙ scan_number d ds (b - 48) n rest h.1
+    ∙ ap (λ x. tokens d (in_number x) n rest) same_value ∙ settle_number d k n rest e
+
+begin_mark : (d : Dialect) (n : ℕ) (rest : List ℕ)
+    → (d.places ≡ Places.Question → tokens d between n (63 ∷ rest) ≡ emit (mark (suc n)) (tokens d between (suc n) rest))
+    × (d.places ≡ Places.Dollar → tokens d between n (36 ∷ rest) ≡ tokens d before_number (suc n) rest)
+    × (d.places ≡ Places.Colon → tokens d between n (58 ∷ rest) ≡ tokens d before_number (suc n) rest)
+    × (d.places ≡ Places.At → tokens d between n (64 ∷ 112 ∷ rest) ≡ tokens d before_number (suc n) rest)
+unfolding tokens
+begin_mark d n rest = (λ is. rw is refl, λ is. rw is refl, λ is. rw is refl, λ is. rw is refl)
+
+mark_by : (d : Dialect) (p : Places) (n : ℕ) (rest : List ℕ) → d.places ≡ p → ends rest ≡ true
+    → tokens d between n (place_text p (suc n) ++ rest) ≡ emit (mark (suc n)) (tokens d between (suc n) rest)
+mark_by d Places.Question n rest is e = (begin_mark d n rest).0 is
+mark_by d Places.Dollar n rest is e =
+    let it = is_numeral (suc n) in
+    (begin_mark d n _).1 is ∙ after_mark d (of_natural (suc n)) (suc n) (suc n) rest it.0 it.1 it.2 e
+mark_by d Places.Colon n rest is e =
+    let it = is_numeral (suc n) in
+    (begin_mark d n _).2 is ∙ after_mark d (of_natural (suc n)) (suc n) (suc n) rest it.0 it.1 it.2 e
+mark_by d Places.At n rest is e =
+    let it = is_numeral (suc n) in
+    (begin_mark d n _).3 is ∙ after_mark d (of_natural (suc n)) (suc n) (suc n) rest it.0 it.1 it.2 e
+
+pub text_of_mark : (d : Dialect) (n : ℕ) (rest : List ℕ) → ends rest ≡ true
+    → tokens d between n (mark_text d (suc n) ++ rest) ≡ emit (mark (suc n)) (tokens d between (suc n) rest)
+text_of_mark d n rest e = mark_by d d.places n rest refl e
+
+-- ---- Signs and words
+
+pub text_of_op : (d : Dialect) (op : Op) (n : ℕ) (rest : List ℕ)
+    → tokens d between n (op_text op ++ rest) ≡ emit (comparison op) (tokens d between n rest)
+unfolding tokens
+text_of_op d Op.Eq n rest = refl
+text_of_op d Op.Ne n rest = refl
+text_of_op d Op.Lt n rest = refl
+text_of_op d Op.Le n rest = refl
+text_of_op d Op.Gt n rest = refl
+text_of_op d Op.Ge n rest = refl
+
+pub op_ends : (op : Op) (rest : List ℕ) → ends (op_text op ++ rest) ≡ true
+op_ends Op.Eq rest = refl
+op_ends Op.Ne rest = refl
+op_ends Op.Lt rest = refl
+op_ends Op.Le rest = refl
+op_ends Op.Gt rest = refl
+op_ends Op.Ge rest = refl

@@ -32,8 +32,8 @@ pub struct Late {
     /// how many have been looked through for constructors of numbers, characters and texts, and those of these that equal no literal yet
     sorted: usize,
     to_fold: Vec<(Id, ConId, Extension)>,
-    /// pairs that were compared, and λs with the arguments at which they were called
-    compared: Set<[Id; 2]>,
+    /// pairs that were compared, with the steps that their look was given, and λs with the arguments at which they were called
+    compared: Map<[Id; 2], u64>,
     called: Set<[Id; 2]>,
     /// the terms and unions that there were when the calls of λs last came to nothing
     in_vain: Option<(usize, u32)>,
@@ -48,11 +48,13 @@ impl Cc<'_, '_, '_> {
         seen
     }
 
-    /// Joins the two if they convert within these steps. Each pair is asked once.
+    /// Joins the two if they convert within these steps. A pair is asked again only with more steps than before.
     fn joins_if_they_convert(&mut self, [a, b]: [Id; 2], steps: u64) -> bool {
-        if self.s.classes.same(a, b) || !self.s.late.compared.insert([a, b]) {
+        let asked = self.s.late.compared.get(&[a, b]).copied();
+        if self.s.classes.same(a, b) || asked.is_some_and(|it| it >= steps) {
             return false;
         }
+        self.s.late.compared.insert([a, b], steps);
         let one = self.convert([a, b], steps);
         if one {
             self.computes(a, b);

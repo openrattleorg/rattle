@@ -1,0 +1,52 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The handler of `std::signal` answers `TRUE` only for an event that some `Signals` asked for. Windows calls the handlers from the
+// last one added to the first, and goes on to the next while one answers `FALSE`. This program adds `probe` first, so that it
+// is called after the handler of `std`, and then subscribes to `Interrupt` only. Ctrl+Break is sent: `std`'s handler must
+// answer `FALSE`, so that `probe` runs (and answers `TRUE`, which keeps Windows from ending the process). If `std` answered
+// `TRUE` for an event nobody asked for, `probe` would never run. Exit code 0 is a pass.
+use std::signal::{Signal, Signals};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
+
+unsafe extern "win64" {
+    fn SetConsoleCtrlHandler(handler: extern "win64" fn(u32) -> i32, add: i32) -> i32;
+    fn GenerateConsoleCtrlEvent(control: u32, process_group: u32) -> i32;
+}
+
+/// The control type that `probe` saw, plus one.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+
+extern "win64" fn probe(control: u32) -> i32 {
+    SEEN.store(control + 1, Ordering::SeqCst);
+    1
+}
+
+fn main() -> u8 {
+    if unsafe { SetConsoleCtrlHandler(probe, 1) } == 0 {
+        return 10;
+    }
+    let signals = match Signals::new(&[Signal::Interrupt]) {
+        Ok(signals) => signals,
+        Err(_) => return 11,
+    };
+    if unsafe { GenerateConsoleCtrlEvent(1, 0) } == 0 {
+        return 12;
+    }
+    for _ in 0..100 {
+        if SEEN.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // `probe` saw Ctrl+Break (1), and `signals` has nothing pending.
+    if SEEN.load(Ordering::SeqCst) != 2 {
+        return 13;
+    }
+    match signals.close() {
+        Ok(_) => 0,
+        Err(_) => 14,
+    }
+}

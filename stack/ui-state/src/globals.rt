@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+
+//! Signals and memos declared once, at module level, and used from any
+//! component without context or props. Issue #307.
+//!
+//! Owns: the declaration of a global (`Global`) and each app's own copy
+//! of every global it uses (`Globals`). Never absorbs: tracking reads and
+//! settling memos (`reactive`), or how an app reaches its `Globals`.
+//!
+//! A `Global` is only a recipe: a function that makes its first value, or
+//! one that makes a memo from other globals. It holds no state, so one
+//! declaration serves every app. Each app instance, and each request a
+//! server renders, owns a `Globals`; the first use of a global in it makes
+//! that app's copy, and later uses get the same signal. A write in one app
+//! never shows in another.
+//!
+//! Declare a global as a `static`, never a `const`: a global is known by
+//! its address, and each use of a `const` may be a new one.
+//!
+//! ```ignore
+//! static COUNT: Global<i64> = Global::signal(|| 0);
+//! static DOUBLE: Global<i64> = Global::memo(|app| {
+//!     let count = app.signal(&COUNT)?;
+//!     Ok(app.reactive().memo(move |cx| cx.read(count).copied().unwrap_or(0) * 2))
+//! });
+//! ```
+
+use crate::reactive::{Error, Reactive};
+use crate::signals::Signal;
+use std::collections::BTreeMap;
+
+/// How a global makes its copy in an app.
+enum Make<T: 'static> {
+    Value(fn() -> T),
+    Derived(fn(&mut Globals<T>) -> Result<Signal, Cycle>),
+}
+
+/// A signal or memo declared once, for every app.
+pub struct Global<T: 'static> {
+    make: Make<T>,
+}
+
+impl<T> Global<T> {
+    /// A signal whose first value in each app is `first()`.
+    pub const fn signal(first: fn() -> T) -> Self {
+        Global { make: Make::Value(first) }
+    }
+
+    /// A memo, made in each app from that app's own copies of the globals
+    /// it reads: `make` gets them with `Globals::signal` and returns the
+    /// memo `Reactive::memo` made.
+    pub const fn memo(make: fn(&mut Globals<T>) -> Result<Signal, Cycle>) -> Self {
+        Global { make: Make::Derived(make) }
+    }
+
+    fn key(&'static self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+}
+
+/// A memo whose making needs itself: it can never be made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cycle;
+
+/// One app's copies of the globals it has used, in its own graph.
+pub struct Globals<T: 'static> {
+    graph: Reactive<T>,
+    made: BTreeMap<usize, Signal>,
+    making: Vec<usize>,
+}
+
+impl<T: PartialEq> Default for Globals<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: PartialEq> Globals<T> {
+    pub fn new() -> Self {
+        Globals { graph: Reactive::new(), made: BTreeMap::new(), making: Vec::new() }
+    }
+
+    /// This app's signal for `global`, made on its first use here.
+    pub fn signal(&mut self, global: &'static Global<T>) -> Result<Signal, Cycle> {
+        let key = global.key();
+        if let Some(&signal) = self.made.get(&key) {
+            return Ok(signal);
+        }
+        let signal = match global.make {
+            Make::Value(first) => self.graph.signal(first()),
+            Make::Derived(make) => {
+                if self.making.contains(&key) {
+                    return Err(Cycle);
+                }
+                self.making.push(key);
+                let made = make(self);
+                self.making.pop();
+                made?
+            }
+        };
+        self.made.insert(key, signal);
+        Ok(signal)
+    }
+
+    /// The value of `global` in this app.
+    pub fn get(&mut self, global: &'static Global<T>) -> Result<&T, Cycle> {
+        let signal = self.signal(global)?;
+        Ok(self.graph.peek(signal).expect("a global's signal lives as long as its app"))
+    }
+
+    /// Write `global` in this app, settling the memos that read it. A memo
+    /// is read only: writing one is `Error::ReadOnly`.
+    pub fn set(&mut self, global: &'static Global<T>, value: T) -> Result<(), Error> {
+        let signal = self.signal(global).map_err(|Cycle| Error::Cycle)?;
+        self.graph.set(signal, value)
+    }
+
+    /// This app's graph: for memos and effects over its globals, and for
+    /// the renderer's `after_apply`.
+    pub fn reactive(&mut self) -> &mut Reactive<T> {
+        &mut self.graph
+    }
+}

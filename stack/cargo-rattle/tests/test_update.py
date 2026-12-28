@@ -499,7 +499,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_a_folder_with_no_rattle_json_is_refused(self):
         _, err = self.run_update(code=1)
-        self.assertIn("--manifest-path has to be a Rattle.json that exists", err)
+        self.assertIn("there is no Rattle.json in this folder", err)
 
     # --- the index
 

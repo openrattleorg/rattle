@@ -1,0 +1,185 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sequentially consistent turns. An instruction is indivisible and all threads
+-- see each write immediately. A schedule names positions in the launch's
+-- thread list. A turn of a halted thread leaves the launch unchanged.
+-- Relating conflict-free traces to PTX's weaker ordering needs a separate proof.
+
+from PTXModel.Interp use State, instructionAt, step
+from PTXModel.Memory use Memory, byteIndex
+from PTXModel.Syntax use Instr, Reg, Regs, getU32
+from PTXModel.Syntax.Instr use ldGlobalF32, stGlobalF32
+from PTXModel.VectorAdd use initialRegs, runVectorAdd, vectorAddCode
+from PTXModel.VectorAddProof use Covers, FitsAddresses, vector-memory, vector-result
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, Memᴰ, [], map, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Local : Type 0 where
+  pub regs : Regs
+  pub pc : ℕ
+  pub halted : Bool
+
+pub record Access : Type 0 where
+  pub cell : ℕ
+  pub write : Bool
+
+pub record Event : Type 0 where
+  pub thread : ℕ
+  pub access : Access
+
+pub record Launch : Type 0 where
+  pub locals : List Local
+  pub memory : Memory
+  pub events : List Event
+
+abbrev pub with-memory : Local → Memory → State
+with-memory t m = record { regs = t.regs; pc = t.pc; halted = t.halted; mem = m }
+
+abbrev pub local-state : State → Local
+local-state s = record { regs = s.regs; pc = s.pc; halted = s.halted }
+
+abbrev pub initial-local : ℕ → ℕ → Local
+initial-local n i = record { regs = initialRegs n i; pc = 0; halted = false }
+
+abbrev pub start : ℕ → List ℕ → Memory → Launch
+start n ids mem = record { locals = map (initial-local n) ids; memory = mem; events = [] }
+
+abbrev addressed : Local → Reg → Bool → Option Access
+addressed t r write = elim (getU32 t.regs r) [
+  | none ↦ none
+  | some address ↦ elim (byteIndex address) [
+    | none ↦ none
+    | some cell ↦ some (record { cell = cell; write = write })
+  ]
+]
+
+abbrev access-at : List Instr → Local → Option Access
+access-at code t = elim (instructionAt t.pc code) [
+  | some (ldGlobalF32 _ r) ↦ addressed t r false
+  | some (stGlobalF32 r _) ↦ addressed t r true
+  | _ ↦ none
+]
+
+-- Only a successful step contributes an access. The address comes from the
+-- instruction and its input registers, in the same cells as the interpreter.
+abbrev pub tick : List Instr → Local → Memory → Option (Local × Memory × Option Access)
+tick code t m = cond t.halted (some (t, m, none)) (elim (step code (with-memory t m)) [
+  | none ↦ none
+  | some s ↦ some (local-state s, s.mem, access-at code t)
+])
+
+abbrev pub turn :
+    List Instr → ℕ → List Local → Memory → Option (List Local × Memory × Option Access)
+turn code j [] m = none
+turn code zero (t ∷ ts) m = elim (tick code t m) [
+  | none ↦ none
+  | some r ↦ some (r.0 ∷ ts, r.1, r.2)
+]
+turn code (suc j) (t ∷ ts) m = elim (turn code j ts m) [
+  | none ↦ none
+  | some r ↦ some (t ∷ r.0, r.1, r.2)
+]
+
+abbrev pub log-access : ℕ → Option Access → List Event → List Event
+log-access j none events = events
+log-access j (some a) events = (record { thread = j; access = a }) ∷ events
+
+-- The most recent access is first. No result means a turn failed.
+abbrev pub run-schedule : List Instr → List ℕ → Launch → Option Launch
+run-schedule code [] s = some s
+run-schedule code (j ∷ js) s = elim (turn code j s.locals s.memory) [
+  | none ↦ none
+  | some r ↦
+      run-schedule code js
+        (record { locals = r.0; memory = r.1; events = log-access j r.2 s.events })
+]
+
+abbrev pub vector-run : (ids schedule : List ℕ) (n : ℕ) → Memory → Option Launch
+vector-run ids schedule n m = run-schedule vectorAddCode schedule (start n ids m)
+
+abbrev pub ValidSchedule : List ℕ → ℕ → Type 0
+ValidSchedule [] count = Unit
+ValidSchedule (j ∷ js) count = (j < count) × ValidSchedule js count
+
+abbrev pub AllHalted : List Local → Type 0
+AllHalted [] = Unit
+AllHalted (t ∷ ts) = (t.halted ≡ true) × AllHalted ts
+
+abbrev pub turn-credit : ℕ → ℕ → ℕ
+turn-credit zero zero = 1
+turn-credit zero (suc _) = 0
+turn-credit (suc _) zero = 0
+turn-credit (suc i) (suc j) = turn-credit i j
+
+abbrev pub turn-count : ℕ → List ℕ → ℕ
+turn-count i [] = 0
+turn-count i (j ∷ rest) = turn-credit i j + turn-count i rest
+
+-- Positions refer to the thread list, including threads past the array end.
+abbrev pub EnoughTurns : List ℕ → ℕ → Type 0
+EnoughTurns schedule count = (i : ℕ) → i < count → 11 ≤ turn-count i schedule
+
+abbrev pub EveryScheduleFinishes : Type 0
+EveryScheduleFinishes =
+    (a b out pad ids schedule : List ℕ)
+    → length b ≡ length a
+    → length out ≡ length a
+    → ValidSchedule schedule (length ids)
+    → EnoughTurns schedule (length ids)
+    → (final : Launch) × (vector-run ids schedule (length a) (vector-memory a b out pad)
+        ≡ some final)
+      × AllHalted final.locals
+
+-- Distinct thread positions must have distinct kernel indices.
+abbrev pub UniqueIndices : List ℕ → Type 0
+UniqueIndices ids = (p q i : ℕ) → get_elem? ids p ≡ some i → get_elem? ids q ≡ some i → p ≡ q
+
+abbrev pub NoConflicts : List Event → Type 0
+NoConflicts events =
+    (x y : Event)
+    → Memᴰ x events
+    → Memᴰ y events
+    → x.thread ≢ y.thread
+    → x.access.cell ≡ y.access.cell
+    → ((x.access.write ≡ true) ⊎ (y.access.write ≡ true))
+    → ⊥
+
+abbrev pub EveryScheduleCorrect : Type 0
+EveryScheduleCorrect =
+    (a b out pad ids schedule : List ℕ)
+    → length b ≡ length a
+    → length out ≡ length a
+    → FitsAddresses (length a)
+    → Covers ids (length a)
+    → ValidSchedule schedule (length ids)
+    → (final : Launch) × (vector-run ids schedule (length a) (vector-memory a b out pad)
+        ≡ some final)
+      × (AllHalted final.locals → final.memory ≡ vector-result a b pad)
+
+abbrev pub EveryScheduleRaceFree : Type 0
+EveryScheduleRaceFree =
+    (a b out pad ids schedule : List ℕ)
+    → length b ≡ length a
+    → length out ≡ length a
+    → UniqueIndices ids
+    → ValidSchedule schedule (length ids)
+    → (final : Launch) → vector-run ids schedule (length a) (vector-memory a b out pad) ≡ some final
+    → NoConflicts final.events
+
+abbrev pub SequentialFinishes : Type 0
+SequentialFinishes =
+    (a b out pad ids : List ℕ)
+    → length b ≡ length a
+    → length out ≡ length a
+    → FitsAddresses (length a)
+    → Covers ids (length a)
+    → (schedule : List ℕ) × (final : Launch) × ValidSchedule schedule (length ids)
+      × (vector-run ids schedule (length a) (vector-memory a b out pad) ≡ some final)
+      × AllHalted final.locals
+      × (runVectorAdd ids (length a) (vector-memory a b out pad) 12 ≡ some final.memory)

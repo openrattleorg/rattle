@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the Open Rattle contributors, 2026.
 
 """Checks that a build of antt still admits a deep nest of recursive calls: a floor under how deep a text may nest.
 
@@ -43,6 +44,7 @@ WHO RUNS IT.
 
 import os
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -165,6 +167,29 @@ def cases():
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
         return path
 
+    def die_without_core(sig):
+        # On Linux, a piped kernel.core_pattern (such as Apport) still runs when RLIMIT_CORE is 0 and can hold
+        # a core-dumping signal past the 1-second test timeout; clearing PR_SET_DUMPABLE in the dying stand-in skips it.
+        code = (
+            "import ctypes, os, resource, signal, sys\n"
+            "try:\n"
+            "    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+            "except (OSError, ValueError):\n"
+            "    pass\n"
+            "if sys.platform == 'linux':\n"
+            "    try:\n"
+            "        PR_SET_DUMPABLE = 4\n"
+            "        prctl = ctypes.CDLL(None).prctl\n"
+            "        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]\n"
+            "        prctl.restype = ctypes.c_int\n"
+            "        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)\n"
+            "    except (AttributeError, OSError):\n"
+            "        pass\n"
+            f"signal.signal(signal.{sig}, signal.SIG_DFL)\n"
+            f"os.kill(os.getpid(), signal.{sig})\n"
+        )
+        return f"exec {shlex.quote(sys.executable)} -B -c {shlex.quote(code)}"
+
     # (as antt does, each refuses the clause of the wrong type; "deep": more than the 100 calls of the controls)
     refuses = 'if grep -q "^f zero = zero$" Lib.antt; then exit 1; fi'
     deep = 'test "$(wc -c < Lib.antt)" -gt 5000'
@@ -188,7 +213,7 @@ def cases():
             ),
             (
                 "overflows",
-                f'{refuses}; if {deep}; then echo "thread main {OVERFLOWED}" >&2; kill -ABRT $$; fi; exit 0',
+                f'{refuses}; if {deep}; then echo "thread main {OVERFLOWED}" >&2; {die_without_core("SIGABRT")}; fi; exit 0',
                 1,
                 [
                     "killed by signal 6 (SIGABRT)",
@@ -212,7 +237,7 @@ def cases():
             ),
             (
                 "killed",
-                f"{refuses}; if {deep}; then kill -SEGV $$; fi; exit 0",
+                f'{refuses}; if {deep}; then {die_without_core("SIGSEGV")}; fi; exit 0',
                 1,
                 ["killed by signal 11 (SIGSEGV)", shallow_is_fine, "antt does not say"],
                 "It ran out",
@@ -283,8 +308,16 @@ def cases():
                 "not",
             ),
         ]:
+            if name == "killed-namelessly" and 40 not in signal.valid_signals():
+                print(
+                    f"{HERE}: the case {name} is left out: this system has no signal 40"
+                )
+                continue
             made[name] = stand_in(d, name, body)
-            got, said = verdict(made[name], 2_000, seconds=1)
+            # (only never-ends tests the time limit; a stand-in that a signal kills may wait for a core dump handler)
+            got, said = verdict(
+                made[name], 2_000, seconds=1 if name == "never-ends" else SECONDS
+            )
             if (
                 got != want
                 or any(w not in said for w in words)

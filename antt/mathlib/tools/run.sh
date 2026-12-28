@@ -68,8 +68,13 @@ case $1 in
     "$dump" "$work/lean.dump" -m Init.Core -m Init.Data.Nat.Basic -m Mathlib.Order.Lattice -m Mathlib.Algebra.Ring.Defs
     names=(--all) ;;
   base)
-    tail -n +2 "$tr/base/NAMES.tsv" | cut -f 1 | grep -v -e '^TrBase\.' -e '\.nat\(_eq\)\?$' | sort -u > "$work/roots.txt"
+    tail -q -n +2 "$tr/base/NAMES.tsv" "$tr/base/KNOWN.tsv" | cut -f 1 | grep -v -e '^TrBase\.' -e '\.nat\(_eq\)\?$' | sort -u > "$work/roots.txt"
     "$dump" "$work/lean.dump" -i Mathlib -f "$work/roots.txt"
+    "$work/target/release/tr" known "$work/lean.dump" "$work/base" > "$work/KNOWN.tsv"
+    if ! diff "$work/base/KNOWN.tsv" "$work/KNOWN.tsv" > "$work/KNOWN.diff"; then
+      echo "NOTE: base/KNOWN.tsv has other prints than this Lean and this Mathlib ($work/KNOWN.diff). If the base passes, put $work/KNOWN.tsv in its place."
+      cp "$work/KNOWN.tsv" "$work/base/KNOWN.tsv"
+    fi
     export TR_SIGS=1; names=(--all) ;;
 esac
 

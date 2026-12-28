@@ -276,16 +276,20 @@ impl Emitter {
         self.builder.callee(body::Callee::Function(id, arguments))
     }
 
+    /// `output` is the type of what the call gives.
     pub(crate) fn call(
         &mut self,
         cx: &mut Context<'_>,
         callee: Callee,
         values: List,
+        output: Ty,
     ) -> (CalleeId, Operands)
         requires callee { HasCallee self.old.draft callee }
         requires values { HasOperands self.old.draft values }
         requires known {
-            CanEmit self.old cx.old.types × (callee_terms callee ≤ cx.old.types.terms)
+            CanEmit self.old cx.old.types
+            × (callee_terms callee ≤ cx.old.types.terms)
+            × HasTy cx.old.types output
         }
         ensures continues { Continues self.old self.new }
         ensures typed { Extends cx.old.types cx.new.types }
@@ -303,9 +307,48 @@ impl Emitter {
                 return (target, self.operands(cx, Some(pointer), values, None));
             }
         }
+        if let Callee::Item(id, _) = callee
+            && is_variadic(cx, id)
+        {
+            let target = self.variadic_callee(cx, id, values, output);
+            return (target, self.operands(cx, None, values, None));
+        }
         let target = self.callee(cx, callee);
         let location = self.location_for(cx, callee, self.draft.values(values).len());
         (target, self.operands(cx, None, values, location))
+    }
+
+    /// A call of a variadic import is a call of an import for these arguments.
+    fn variadic_callee(
+        &mut self,
+        cx: &mut Context<'_>,
+        import: ItemId,
+        values: List,
+        output: Ty,
+    ) -> CalleeId
+        requires values { HasOperands self.old.draft values }
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types output }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteCalleeId self.new.builder result }
+    {
+        let mut types = vec![output];
+        let mut index = 0;
+        while let Some(&value) = self.draft.values(values).get(index) {
+            types.push(match value {
+                Value::Copy(place) | Value::Move(place) => self.draft.places().ty(place),
+                Value::Constant(ty, _) => ty,
+            });
+            index += 1;
+        }
+        let (id, lifetime_count) = pointed::declare_variadic(
+            cx,
+            self.span,
+            import,
+            types.as_slice(),
+            &mut self.pointed_calls,
+        );
+        self.local_callee(cx, id, lifetime_count)
     }
 
     fn pointed_callee(&mut self, cx: &mut Context<'_>, pointer: Ty) -> CalleeId
@@ -762,4 +805,12 @@ fn declaring_trait<'a>(cx: &Context<'a>, item: &Item) -> Option<(ItemId, u32, &'
         return Some((trait_id, index, cx.types.item(trait_id).generics()));
     }
     None
+}
+
+/// Whether the function is an import that ends its parameters with `...`.
+fn is_variadic(cx: &Context<'_>, id: ItemId) -> bool {
+    matches!(
+        cx.types.find(id).map(|it| it.kind()),
+        Some(ItemKind::Function(it)) if it.is_variadic()
+    )
 }

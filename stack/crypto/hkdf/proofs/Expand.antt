@@ -1,0 +1,145 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `expand`: the loop over the chunks of `out`, and what it leaves there.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Expand {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.hkdf.crate.needs {𝓁} as needs
+from Rattle.hkdf.specs use N, T, blocks, expand
+from Rattle.hmac.specs use Holds, hmac
+from native.List use
+    drop, length, length-append, length-drop, length-eq-zero_iff, length-take, length-take_of_le, take, take-append,
+    take-nil,
+    take_of_length-le
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.core.specs.Traits.Clone use all_equal, same
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Before the first block: nothing is written, and T(0) is empty.
+pub expand-loop-i-init : needs.expand-loop-i-init-goal
+expand-loop-i-init known =
+    let lends = known.chunks_mut.ensures.value in
+    let L = length known.args.out.old in
+    let R = known.chunks_mut.result.rest in
+    let R-old : R.old ≡ known.args.out.old = ap (λ r. r.old) lends.1 in
+    rw known.enumerate.ensures.value
+      (lends.2, rw R-old omega, omega, inl (refl, refl), refl, refl,
+        sym (ap (λ x. x ++ R.new) (take-nil L)))
+
+-- The bytes that a chunk gets: the first k bytes of a block of 32, where k is what is left of `out`, and the
+-- chunk is the first 32 bytes of that, or all of it if fewer.
+chunk-gets : (rest p : List ℕ) (k : ℕ)
+    → length p ≡ 32
+    → length rest ≡ k
+    → take (length (take 32 rest)) p ≡ take k p
+chunk-gets rest p k len-p len-rest =
+    let cases : (32 ≤ length rest) ⊎ (length rest < 32) = omega in
+    elim cases [
+      | inl long ↦
+          let whole : length (take 32 rest) ≡ 32 = length-take_of_le 32 rest long in
+          ap (λ n. take n p) whole
+          ∙ take_of_length-le p {i = 32} (omega (len-p))
+          ∙ sym (take_of_length-le p {i = k} (omega (len-p, len-rest, long)))
+      | inr short ↦
+          ap (λ n. take n p) (ap length (take_of_length-le rest {i = 32} (omega short)) ∙ len-rest)
+    ]
+
+-- One more block: T(c + 1) from T(c), and its first bytes written to the next chunk.
+pub expand-loop-i-preserved : needs.expand-loop-i-preserved-goal
+expand-loop-i-preserved known =
+    let step = rw known.in-Some.is at known.next.ensures.value in
+    let before = known.loop-i.i-iterator in
+    let after = known.borrow-next.new in
+    let chunk = known.in-Some.field-0.1 in
+    let inv = known.loop-i.invariant in
+    let c = before.count in
+    let L = length known.args.out.old in
+    let prk = known.args.prk.now in
+    let info = known.args.info.now in
+    let R = before.source.rest in
+    let R' = after.source.rest in
+    let p = known.finish-previous.result in
+    let lent = step.0.lower in
+    let halves = lent.1 in
+    let size-is : before.source.size ≡ 32 = inv.0 in
+    let short : L ≤ 8160 = omega (known.if-len-gt8160.is, known.len-2.ensures.value) in
+    let left : 32 * c < L = omega (lent.0, inv.1) in
+    let count-is : after.count ≡ c + 1 =
+      elim step.2 [
+        | inl sum ↦ sum
+        | inr big ↦ absurd (omega (big, known.target-width, known.wide_words.address_space, left, short))
+      ] in
+    let next-is : after.count ≡ suc c = count-is ∙ omega in
+    -- The MAC that each block copies holds the key and the empty message.
+    let same : known.clone-mac.result ≡ known.new-base.result =
+      known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer_pad prk []) (sym same)
+      known.new-base.ensures.value in
+    let holds1 = known.update.ensures.value prk [] holds0 in
+    let holds2 = known.update-2.ensures.value prk _ holds1 in
+    let holds3 = known.update-3.ensures.value prk _ holds2 in
+    let tag = known.finish-previous.ensures.value prk _ holds3 in
+    let read : known.checked_subslice.result.now ≡ T prk info c = known.checked_subslice.ensures.picks ∙ inv.4 in
+    let counter : (known.in-Some.field-0.0 + 1) % (2 ^ 8) ≡ suc c = omega (step.1, left, short) in
+    let p-is : p ≡ T prk info (suc c) =
+      tag
+      ∙ ap (λ x. hmac prk ((x ++ info) ++ [ (known.in-Some.field-0.0 + 1) % (2 ^ 8) ])) read
+      ∙ ap (λ b. hmac prk ((T prk info c ++ info) ++ [ b ])) counter in
+    let p-length : length p ≡ 32 = known.finish-previous.range-length in
+    let T-length : length (T prk info (suc c)) ≡ 32 = ap length (sym p-is) ∙ p-length in
+    let blocks-c : length (blocks prk info c) ≡ 32 * c = inv.5 in
+    let k-is : length R.old ≡ L - length (blocks prk info c) = inv.1 ∙ ap (λ n. L - n) (sym blocks-c) in
+    let chunk-new : chunk.new ≡ take (L - length (blocks prk info c)) p =
+      known.end-chunk
+      ∙ known.copy_from_slice.ensures.value
+      ∙ known.checked_subslice-2.ensures.picks
+      ∙ ap (λ n. take n p) (known.len-3.ensures.value ∙ ap length (halves.0 ∙ ap (λ n. take n R.old) size-is))
+      ∙ chunk-gets R.old p (L - length (blocks prk info c)) p-length k-is in
+    let written : known.enumerate.result.source.rest.new ≡ take L (blocks prk info (suc c)) ++ R'.new =
+      inv.6
+      ∙ ap (λ x. x ++ R.new) (take_of_length-le (blocks prk info c) {i = L} (omega (blocks-c, left)))
+      ∙ ap (λ x. blocks prk info c ++ x) (halves.2 ∙ ap (λ x. x ++ R'.new) chunk-new)
+      ∙ sym (append_assoc (blocks prk info c) (take (L - length (blocks prk info c)) p) R'.new)
+      ∙ ap (λ x. (x ++ take (L - length (blocks prk info c)) p) ++ R'.new)
+          (sym (take_of_length-le (blocks prk info c) {i = L} (omega (blocks-c, left))))
+      ∙ ap (λ x. x ++ R'.new) (sym (take-append L (blocks prk info c) p))
+      ∙ ap (λ x. take L (blocks prk info c ++ x) ++ R'.new) p-is in
+    let R'-old : length R'.old ≡ length R.old - before.source.size = ap length halves.1 ∙ length-drop _ _ in
+    rw next-is
+      (lent.2.0 ∙ size-is,
+        omega (R'-old, size-is, inv.1, count-is),
+        omega (left, count-is),
+        inr refl,
+        take_of_length-le p {i = 32} (omega p-length) ∙ p-is,
+        length-append (blocks prk info c) (T prk info (suc c)) ∙ omega (blocks-c, T-length),
+        written)
+
+-- No chunk is left: the count of blocks is N = ceil(L/32), and the slice lent to the chunks ends as the first L
+-- bytes of T(1) | ... | T(N), which `out` gets back.
+pub expand-returns-clause-okm : needs.expand-returns-clause-okm-goal
+expand-returns-clause-okm known _ _ =
+    let step = rw known.in-None.is at known.next.ensures.value in
+    let ended = step.0.lower in
+    let before = known.loop-i.i-iterator in
+    let inv = known.loop-i.invariant in
+    let c = before.count in
+    let L = length known.args.out.old in
+    let prk = known.args.prk.now in
+    let info = known.args.info.now in
+    let R = before.source.rest in
+    let lends = known.chunks_mut.ensures.value in
+    let empty : R.old ≡ [] = (length-eq-zero_iff R.old).0 ended.0 in
+    let all : c ≡ N L = omega (inv.1, inv.2, ended.0) in
+    let start : known.enumerate.result.source.rest.new ≡ known.borrow-chunks_mut.new =
+      ap (λ e. e.source.rest.new) known.enumerate.ensures.value ∙ ap (λ r. r.new) lends.1 in
+    (refl,
+      known.end-out
+      ∙ sym start
+      ∙ inv.6
+      ∙ ap (λ x. take L (blocks prk info c) ++ x) (ended.1 ∙ empty)
+      ∙ append-nil _
+      ∙ ap (λ n. take L (blocks prk info n)) all)

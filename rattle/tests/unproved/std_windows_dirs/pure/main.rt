@@ -18,7 +18,7 @@ mod vec {
 
 use os::windows::dirs::pure::{
     AT_REMOVEDIR, DT_DIR, DT_LNK, DT_REG, RENAME_NOREPLACE, SMALLEST_REQUEST, convert_records,
-    is_inside, is_link_tag, kind_of, put_text,
+    directory_part, is_inside, is_link_tag, kind_of, link_target, link_units, put_text,
     removal_refusal, rename_errno, rename_flags_refused, tag_of, window_for,
 };
 use os::windows::paths::pure::strip_verbatim;
@@ -47,6 +47,53 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn show(units: &[u16]) -> Vec<u8> { from_wide_lossy(units) }
+
+fn put16(out: &mut Vec<u8>, value: u16) {
+    out.push((value & 0xFF) as u8);
+    out.push((value >> 8) as u8);
+}
+
+fn put32(out: &mut Vec<u8>, value: u32) {
+    put16(out, (value & 0xFFFF) as u16);
+    put16(out, (value >> 16) as u16);
+}
+
+/// A reparse buffer as `FSCTL_GET_REPARSE_POINT` fills it, from the layout of `REPARSE_DATA_BUFFER` (the fixture `LINK` is
+/// one that Windows gave, and has the same bytes for the same text; a junction is the same without the flags): a symbolic link has the flags, a junction has none.
+fn reparse(tag: u32, junction: bool, flags: u32, substitute: &str, print: &str) -> Vec<u8> {
+    let (s, p) = (wide(substitute), wide(print));
+    // Windows puts the print name first, and the substitute name after it.
+    let mut data = Vec::new();
+    put16(&mut data, (p.len() * 2) as u16);
+    put16(&mut data, (s.len() * 2) as u16);
+    put16(&mut data, 0);
+    put16(&mut data, (p.len() * 2) as u16);
+    if !junction {
+        put32(&mut data, flags);
+    }
+    for unit in p {
+        put16(&mut data, unit);
+    }
+    for unit in s {
+        put16(&mut data, unit);
+    }
+    let mut out = Vec::new();
+    put32(&mut out, tag);
+    put16(&mut out, data.len() as u16);
+    put16(&mut out, 0);
+    out.extend_from_slice(&data);
+    out
+}
+
+fn target_of_buffer(buffer: &[u8]) -> Option<Vec<u16>> {
+    link_target(buffer, buffer.len()).ok()
+}
+
+fn zero_ended(text: &str) -> Vec<u16> {
+    let mut units = wide(text);
+    units.push(0);
+    units
+}
 
 #[derive(Drop)]
 struct Checks { failed: u32 }
@@ -182,6 +229,22 @@ fn main() -> u8 {
     c.is(!rename_flags_refused(0) && !rename_flags_refused(1) && rename_flags_refused(2) && rename_flags_refused(4) && rename_flags_refused(3) && rename_flags_refused(0x100), "renameat2: only RENAME_NOREPLACE is accepted");
     let tag_buffer = unhex(LINK);
     c.is(tag_of(&tag_buffer, tag_buffer.len()) == Some(0xA000000C) && tag_of(&tag_buffer, 3).is_none(), "the tag is the first four bytes");
+
+    // ---- the text of a link
+    let real = unhex(LINK);
+    c.is(target_of_buffer(&real) == Some(wide("C:\\rattle\\windirs\\cap\\a.txt")), "an absolute link, as Windows gave it: C:\\... without the NT prefix");
+    c.is(reparse(0xA000000C, false, 0, "\\??\\C:\\rattle\\windirs\\cap\\a.txt", "C:\\rattle\\windirs\\cap\\a.txt") == real, "the made buffer is the buffer that Windows gave");
+    c.is(target_of_buffer(&reparse(0xA000000C, false, 1, "dir\\file", "dir\\file")) == Some(wide("dir\\file")), "a relative link is its text as it is");
+    c.is(target_of_buffer(&reparse(0xA000000C, false, 1, "\\??\\x", "x")) == Some(wide("\\??\\x")), "a relative link is never cut, even if it looks like an NT name");
+    c.is(target_of_buffer(&reparse(0xA000000C, false, 0, "\\??\\UNC\\srv\\share\\x", "\\\\srv\\share\\x")) == Some(wide("\\\\srv\\share\\x")), "a network name is \\\\server\\share");
+    c.is(target_of_buffer(&reparse(0xA000000C, false, 0, "\\??\\Volume{1234}\\x", "")) == Some(wide("\\\\?\\Volume{1234}\\x")), "a volume with no letter keeps the verbatim prefix");
+    c.is(target_of_buffer(&reparse(0xA0000003, true, 0, "\\??\\C:\\target", "C:\\target")) == Some(wide("C:\\target")), "a junction gives its target");
+    c.is(link_target(&reparse(0x80000009, false, 0, "a", "a"), 100).err() == Some(22), "another kind of reparse point is EINVAL");
+    c.is(link_target(&real, 3).err() == Some(22), "less than a tag is EINVAL");
+    c.is(link_target(&real, 12).err() == Some(5) && link_target(&real, real.len() - 2).err() == Some(5), "a buffer shorter than its offsets say is EIO");
+    c.is(link_units(b"a/b/c").ok() == Some(zero_ended("a\\b\\c")) && link_units(b"C:/x").ok() == Some(zero_ended("C:\\x")), "a target is stored with backslashes, and a zero");
+    c.is(link_units(b"").err() == Some(2) && link_units(b"a\0b").err() == Some(22) && link_units(&[0xFF]).err() == Some(22), "an empty target is ENOENT, a zero or bad UTF-8 is EINVAL");
+    c.is(directory_part(&zero_ended("dir\\link")) == 4 && directory_part(&zero_ended("a/b\\c")) == 4 && directory_part(&zero_ended("link")) == 0 && directory_part(&zero_ended("\\\\?\\C:\\d\\l")) == 9, "the folder part of a name ends at its last separator");
 
     if c.failed == 0 {
         println!("dirs ok");

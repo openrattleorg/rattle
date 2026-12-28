@@ -1,0 +1,171 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `apply`: the loop over the chunks of `data`, one block of 2.4.1 each, and the loop that xors a chunk
+-- with its block of key stream, one byte at a time, through `chunk.iter_mut().zip(stream.iter())`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Apply {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.chacha20.crate.needs {𝓁} as needs
+from Rattle.chacha20.specs use block, encrypt_blocks, xor
+from native.List use
+    drop, drop-drop, length, length-append, length-drop, length-eq-zero_iff, lengths, take
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Two more bytes at the end of two strings of one length: their xor is at the end of the xor.
+pub xor-snoc : (a b : List ℕ) (x y : ℕ)
+    → length a ≡ length b
+    → xor (a ++ [ x ]) (b ++ [ y ]) ≡ xor a b ++ [ bit_xor x y ]
+xor-snoc [] [] x y _ = refl
+xor-snoc (p ∷ a) (q ∷ b) x y same = ap (λ l. bit_xor p q ∷ l) (xor-snoc a b x y (omega same))
+xor-snoc [] (q ∷ b) x y same = absurd (omega same)
+xor-snoc (p ∷ a) [] x y same = absurd (omega same)
+
+-- The bytes of key stream past the end of the data are not used.
+pub xor-append : (a b c : List ℕ) → length a ≡ length b → xor a (b ++ c) ≡ xor a b
+xor-append [] [] c _ = refl
+xor-append [] (q ∷ b) c same = absurd (omega same)
+xor-append (p ∷ a) [] c same = absurd (omega same)
+xor-append (p ∷ a) (q ∷ b) c same = ap (λ l. bit_xor p q ∷ l) (xor-append a b c (omega same))
+
+-- One more byte of the chunk, xored with the byte of key stream beside it.
+pub apply-loop-byte-preserved : needs.apply-loop-byte-preserved-goal
+apply-loop-byte-preserved known =
+    let step = rw known.in-Some-next.is at known.next-2.ensures.value in
+    let inv = known.loop-byte.invariant in
+    let x = known.in-Some-next.field-0 in
+    let after = known.borrow-next-2.new in
+    let left = step.0.lower in
+    let right = step.1.lower in
+    let done_c = inv.0 in
+    let done_k = inv.1 in
+    let a = x.0.old in
+    let b = x.1.now in
+    let longer_c = length-append done_c [ a ] in
+    let longer_k = length-append done_k [ b ] in
+    (done_c ++ [ a ], done_k ++ [ b ],
+      inv.2 ∙ ap (λ l. done_c ++ l) left.0 ∙ sym (append_assoc done_c [ a ] after.left.rest.old),
+      inv.3 ∙ ap (λ l. done_k ++ l) right ∙ sym (append_assoc done_k [ b ] after.right),
+      omega (longer_c, longer_k, inv.4),
+      inv.5
+      ∙ ap (λ l. xor done_c done_k ++ l) (left.1 ∙ ap (λ v. v ∷ after.left.rest.new) known.end-byte)
+      ∙ sym (append_assoc (xor done_c done_k) [ bit_xor a b ] after.left.rest.new)
+      ∙ ap (λ l. l ++ after.left.rest.new) (sym (xor-snoc done_c done_k a b inv.4)))
+
+-- One more chunk: block c of the data, xored with the key stream of block counter + c.
+pub apply-loop-i-preserved : needs.apply-loop-i-preserved-goal
+apply-loop-i-preserved known =
+    let step = rw known.in-Some.is at known.next.ensures.value in
+    let before = known.loop-i.i-iterator in
+    let after = known.borrow-next.new in
+    let chunk = known.in-Some.field-0.1 in
+    let inv = known.loop-i.invariant in
+    let c = before.count in
+    let D = known.args.data.old in
+    let L = length D in
+    let key = known.args.key.now in
+    let nonce = known.args.nonce.now in
+    let counter = known.args.counter in
+    let R = before.source.rest in
+    let R' = after.source.rest in
+    let lent = step.0.lower in
+    let halves = lent.1 in
+    let size-is : before.source.size ≡ 64 = inv.0 in
+    let left : 64 * c < L = omega (lent.0, inv.1) in
+    let count-is : after.count ≡ c + 1 =
+      elim step.2 [
+        | inl sum ↦ sum
+        | inr big ↦
+            absurd (omega (big, known.target-width, known.wide_words.address_space, left, known.ranges.data-length))
+      ] in
+    let next-is : after.count ≡ suc c = count-is ∙ omega in
+    let R'-old : length R'.old ≡ length R.old - before.source.size = ap length halves.1 ∙ length-drop _ _ in
+    -- The block number is counter + c, below 2^32 by the check before the loop.
+    let cap : counter + (L + 63) / 64 ≤ 2 ^ 32 =
+      grind (known.fits.ensures.value, known.if-not-fits.is, known.len.ensures.value) in
+    let index : known.in-Some.field-0.0 ≡ c = step.1 in
+    let number : known.wrapping_add.result ≡ counter + c =
+      omega (known.wrapping_add.ensures.value, index, cap, left, known.ranges.counter) in
+    let stream = known.block-stream.result in
+    let stream-is : stream ≡ block key (counter + c) nonce =
+      known.block-stream.ensures.value ∙ ap (λ n. block key n nonce) number in
+    let chunk-old : chunk.old ≡ take 64 (drop (64 * c) D) =
+      halves.0 ∙ ap (λ n. take n R.old) size-is ∙ ap (take 64) inv.3 in
+    -- The loop over the bytes ended with all of the chunk read, and as many bytes of the key stream.
+    let inner = known.loop-byte.invariant in
+    let start = known.zip.result in
+    let it = known.loop-byte.byte-iterator in
+    let ended = rw known.in-None.is at known.next-2.ensures.value in
+    let lends = known.iter_mut.ensures.value in
+    let left-is : start.left ≡ known.iter_mut.result = known.zip.ensures.left in
+    let start-old : start.left.rest.old ≡ chunk.old = ap (λ l. l.rest.old) left-is ∙ ap (λ r. r.old) lends.0 in
+    let start-new : start.left.rest.new ≡ known.borrow-iter_mut.new =
+      ap (λ l. l.rest.new) left-is ∙ ap (λ r. r.new) lends.0 in
+    let start-right : start.right ≡ stream = known.zip.ensures.right ∙ known.iter.ensures.value in
+    let k-len : length stream ≡ 64 = known.block-stream.range-length in
+    let c-len : length chunk.old ≤ 64 = grind (lengths, chunk-old) in
+    let len-c : length chunk.old ≡ length inner.0 + length it.left.rest.old =
+      ap length (sym start-old ∙ inner.2) ∙ length-append inner.0 it.left.rest.old in
+    let len-k : length stream ≡ length inner.1 + length it.right =
+      ap length (sym start-right ∙ inner.3) ∙ length-append inner.1 it.right in
+    let ends : (it.left.rest.old ≡ []) × (it.left.rest.new ≡ []) =
+      elim ended [
+        | inl e ↦ let read = e.0.lower in (read.0.0, read.1.0)
+        | inr e ↦
+            let more = e.1.lower in
+            let no-k : it.right ≡ [] = e.2.lower.0 in
+            absurd (omega (len-c, len-k, inner.4, k-len, c-len, ap length no-k, ap length more.0))
+      ] in
+    let done_c : inner.0 ≡ chunk.old =
+      sym (append-nil _) ∙ ap (λ l. inner.0 ++ l) (sym ends.0) ∙ sym inner.2 ∙ start-old in
+    let X = xor (take 64 (drop (64 * c) D)) (block key (counter + c) nonce) in
+    let chunk-new : chunk.new ≡ X =
+      known.end-chunk
+      ∙ sym start-new
+      ∙ inner.5
+      ∙ ap (λ l. xor inner.0 inner.1 ++ l) ends.1
+      ∙ append-nil _
+      ∙ sym (xor-append inner.0 inner.1 it.right inner.4)
+      ∙ ap (λ l. xor inner.0 l) (sym inner.3 ∙ start-right ∙ stream-is)
+      ∙ ap (λ l. xor l (block key (counter + c) nonce)) (done_c ∙ chunk-old) in
+    let E = encrypt_blocks key counter nonce D c in
+    let further : 64 * c + 64 ≡ 64 * suc c = omega in
+    rw next-is
+      (lent.2.0 ∙ size-is,
+        omega (R'-old, size-is, inv.1),
+        omega left,
+        halves.1 ∙ ap (drop before.source.size) inv.3 ∙ ap (λ n. drop n (drop (64 * c) D)) size-is
+          ∙ drop-drop 64 (64 * c) D ∙ ap (λ n. drop n D) further,
+        inv.4
+        ∙ ap (λ l. E ++ l) (halves.2 ∙ ap (λ l. l ++ R'.new) chunk-new)
+        ∙ sym (append_assoc E X R'.new))
+
+-- No chunk is left: the count of blocks is ceil(len / 64), and the slice lent to the chunks ends as
+-- chacha20_encrypt of the data, which `data` gets back.
+pub apply-returns-clause-ok : needs.apply-returns-clause-ok-goal
+apply-returns-clause-ok known _ =
+    let step = rw known.in-None-next.is at known.next.ensures.value in
+    let ended = step.0.lower in
+    let before = known.loop-i.i-iterator in
+    let inv = known.loop-i.invariant in
+    let c = before.count in
+    let D = known.args.data.old in
+    let L = length D in
+    let R = before.source.rest in
+    let lends = known.chunks_mut.ensures.value in
+    let empty : R.old ≡ [] = (length-eq-zero_iff R.old).0 ended.0 in
+    let all : c ≡ (L + 63) / 64 = omega (inv.1, inv.2, ended.0) in
+    let start : known.enumerate.result.source.rest.new ≡ known.borrow-chunks_mut.new =
+      ap (λ e. e.source.rest.new) known.enumerate.ensures.value ∙ ap (λ r. r.new) lends.1 in
+    let E = encrypt_blocks known.args.key.now known.args.counter known.args.nonce.now D in
+    (refl,
+      known.end-data
+      ∙ sym start
+      ∙ inv.4
+      ∙ ap (λ x. E c ++ x) (ended.1 ∙ empty)
+      ∙ append-nil _
+      ∙ ap E all)

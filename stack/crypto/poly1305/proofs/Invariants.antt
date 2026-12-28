@@ -1,0 +1,94 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+pub mod Limbs
+
+from native.Bool use eqb
+from std.Bool use cond
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.poly1305.crate.given use carry-given, freeze-given, impl-Poly1305-block-given, impl-Poly1305-finish-given,
+    impl-Poly1305-update-given
+from Rattle.poly1305.crate.invariants.Limbs use carry_out, pass
+from Rattle.poly1305.specs use P, accumulate, value
+from native.List use drop, get_or, length, take
+from std.List use ◌++◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The limbs lent so far end as the first limbs of the pass, and the carry is the one into the next limb.
+abbrev pub carry {𝓁} : carry-given {𝓁, _}
+carry = record {
+  loop-limb = λ now.
+      let R = now.limb-iterator.rest in
+      let I = now.limb-iterator-initial.rest in
+      let k = length I.old - length R.old in
+      (R.old ≡ drop k I.old)
+      × (R.new ≡ drop k I.new)
+      × (take k I.new ++ pass now.c R.old ≡ pass 0 I.old)
+      × (carry_out now.c R.old ≡ carry_out 0 I.old)
+      × (now.c < 2 ^ 38);
+}
+
+-- The first loop of `freeze` makes the pass of carries over h from the carry 5, that is g = h + 5; the second picks
+-- g or h by the mask.
+abbrev pub freeze {𝓁} : freeze-given {𝓁, _}
+freeze = record {
+  loop-i = λ now.
+      (length now.g ≡ 5)
+      × (take now.i now.g ≡ pass 5 (take now.i now.h))
+      × (now.c ≡ carry_out 5 (take now.i now.h));
+  loop-i-2 = λ now.
+      (length now.out ≡ 5)
+      × (take now.i now.out ≡ take now.i (cond (eqb now.mask 0) now.h now.g))
+      × ((now.mask ≡ 0) ⊎ (now.mask ≡ 2 ^ 64 - 1));
+}
+
+-- The limbs of a lent so far end as the sums of theirs and h's, and both lists have as many left.
+abbrev pub impl-Poly1305-block {𝓁} : impl-Poly1305-block-given {𝓁, _}
+impl-Poly1305-block = record {
+  loop-x = λ now.
+      let L = now.x-iterator.left.rest in
+      let L0 = now.x-iterator-initial.left.rest in
+      let H = now.x-iterator.right in
+      let H0 = now.x-iterator-initial.right in
+      let k = length L0.old - length L.old in
+      (L.old ≡ drop k L0.old)
+      × (L.new ≡ drop k L0.new)
+      × (H ≡ drop k H0)
+      × (length L.old ≡ length H)
+      × ((j : ℕ) → j < k → get_or L0.new j 0 ≡ get_or L0.old j 0 + get_or H0 j 0);
+}
+
+-- The whole blocks of the data after the first block, those done before what is left, and the accumulator after
+-- them, from the one before the loop. The remainder and the end of the lending of the chunks stay.
+abbrev pub impl-Poly1305-update {𝓁} : impl-Poly1305-update-given {𝓁, _}
+impl-Poly1305-update = record {
+  loop-chunk = λ now.
+      let input = now.data.now in
+      let end = length input - length input % 16 in
+      let it = now.chunk-iterator.old in
+      let rest = it.chunks.rest in
+      (it.chunks.size ≡ 16)
+      × (length rest % 16 ≡ 0)
+      × (length rest ≤ end)
+      × (rest ≡ drop (end - length rest) (take end input))
+      × ((end - length rest) % 16 ≡ 0)
+      × (it.remainder ≡ drop end input)
+      × (now.chunk-iterator.new ≡ now.chunk-iterator-initial.new)
+      × (now.self.old.r ≡ now.self-initial.old.r)
+      × (now.self.old.s ≡ now.self-initial.old.s)
+      × (value now.self.old.h % P
+          ≡ accumulate (value now.self-initial.old.r) (value now.self-initial.old.h % P) input ((end - length rest) / 16));
+}
+
+-- The limbs added so far, each at its place, modulo 2^128.
+abbrev pub impl-Poly1305-finish {𝓁} : impl-Poly1305-finish-given {𝓁, _}
+impl-Poly1305-finish = record {
+  loop-i = λ now.
+      let H = now.i-iterator-initial.source in
+      let i = now.i-iterator.count in
+      (now.i-iterator.source ≡ drop i H) × (i ≤ length H) × (now.t ≡ value (take i H) % 2 ^ 128);
+}

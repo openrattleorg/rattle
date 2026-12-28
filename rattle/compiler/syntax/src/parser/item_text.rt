@@ -8,7 +8,7 @@ ghost { from Rattle.syntax.specs.Internal.State use Parses, passes };
 ghost { from Rattle.syntax.specs.Internal.Steps use item_text };
 ghost {
   from Rattle.syntax.specs.ItemText use
-    after_tree, at_last_tree, ends_in_semicolon, item_len, next_part, precedes_type
+    after_tree, at_last_tree, ends_in_semicolon, item_len, next_part, precedes_bound, precedes_type
 };
 ghost { from RattleLemmas.Options use IfSome };
 
@@ -28,6 +28,8 @@ pub(crate) enum Part {
     Signature,
     /// A word here names a type, even if it could start a clause elsewhere.
     BeforeType,
+    /// A word here names a bound, even if it could start a clause elsewhere.
+    BeforeBound,
     Clause,
     /// The rest of an item that no braces can end.
     ToSemicolon,
@@ -102,7 +104,10 @@ fn next_part(parser: &Parser<'_>, part: Part) -> Part
             Part::Header,
         Part::Signature if at_clause(parser) => Part::Clause,
         Part::Signature if precedes_type(parser) => Part::BeforeType,
+        Part::Signature if precedes_bound(parser) => Part::BeforeBound,
+        Part::BeforeType if precedes_bound(parser) => Part::BeforeBound,
         Part::BeforeType if !precedes_type(parser) && !parser.at(Lifetime) => Part::Signature,
+        Part::BeforeBound if !precedes_bound(parser) => Part::Signature,
         Part::Clause if parser.at(OpenBrace) => Part::Signature,
         _ => part,
     }
@@ -119,11 +124,22 @@ fn precedes_type(parser: &Parser<'_>) -> bool
         || parser.at(Const)
 }
 
+fn precedes_bound(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes precedes_bound parser.now }
+{
+    parser.at(Impl)
+        || parser.at(Dyn)
+        || parser.at(Colon)
+        || parser.at(Plus)
+        || parser.at(Question)
+}
+
 fn ends_in_semicolon(parser: &Parser<'_>) -> bool
     ensures { result ≡ passes ends_in_semicolon parser.now }
 {
     parser.at(Use)
         || parser.at(TypeKeyword)
         || parser.at(Static)
+        || parser.at(Ghost)
         || (parser.at(Const) && (parser.second_is(Identifier) || parser.second_is(Underscore)))
 }

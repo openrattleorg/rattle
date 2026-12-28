@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+use crate::links::{in_app, link, Click};
+use crate::router::{BadLink, History, Location, Route, MAX_REDIRECTS};
+use ui::element::{Element, Node};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Page {
+    Home,
+    Post(u32),
+    /// An old path that moved to the first post.
+    Old,
+    /// Each redirects to the next, so the chain never ends.
+    Spin(u32),
+    /// A chain of `n` redirects down to `Home`.
+    Chain(u32),
+}
+
+impl Route for Page {
+    fn from_segments(segments: &[&str]) -> Option<Self> {
+        match segments {
+            [] => Some(Page::Home),
+            ["post", id] => id.parse().ok().map(Page::Post),
+            ["old"] => Some(Page::Old),
+            ["spin", n] => n.parse().ok().map(Page::Spin),
+            ["chain", n] => n.parse().ok().map(Page::Chain),
+            _ => None,
+        }
+    }
+    fn segments(&self) -> Vec<String> {
+        match self {
+            Page::Home => vec![],
+            Page::Post(id) => vec!["post".into(), id.to_string()],
+            Page::Old => vec!["old".into()],
+            Page::Spin(n) => vec!["spin".into(), n.to_string()],
+            Page::Chain(n) => vec!["chain".into(), n.to_string()],
+        }
+    }
+    fn view(&self) -> Element {
+        Element::text(&format!("{self:?}"))
+    }
+    fn not_found(path: &str) -> Element {
+        Element::text(&format!("Missing {path}"))
+    }
+    fn redirect(&self) -> Option<Self> {
+        match self {
+            Page::Old => Some(Page::Post(1)),
+            Page::Spin(n) => Some(Page::Spin(n + 1)),
+            Page::Chain(0) => Some(Page::Home),
+            Page::Chain(n) => Some(Page::Chain(n - 1)),
+            _ => None,
+        }
+    }
+}
+
+fn anchor(href: &str, attrs: &[(&str, &str)]) -> Node {
+    attrs.iter().fold(Node::new("a").unwrap().attr("href", href).unwrap(), |node, (n, v)| node.attr(n, v).unwrap())
+}
+
+fn urls(history: &History<Page>) -> (Vec<&'static str>, usize) {
+    let (urls, index) = history.urls();
+    (urls.into_iter().map(|url| &*url.leak()).collect(), index)
+}
+
+#[test]
+fn a_click_back_and_a_redirect_each_leave_the_history_a_browser_would() {
+    let mut history = History::<Page>::new("/");
+    let Element::Node(to_post) = link(&Page::Post(7), "Post 7").unwrap() else { panic!() };
+    assert!(history.follow(&to_post, Click::plain()).unwrap());
+    assert_eq!(urls(&history), (vec!["/", "/post/7"], 1));
+    assert!(history.back());
+    assert_eq!(urls(&history), (vec!["/", "/post/7"], 0));
+    assert!(history.forward());
+    assert_eq!(urls(&history), (vec!["/", "/post/7"], 1));
+    // A link to the old path lands on its new home, and only that is kept:
+    // going back skips the old path.
+    assert!(history.follow(&anchor("/old", &[]), Click::plain()).unwrap());
+    assert_eq!(urls(&history), (vec!["/", "/post/7", "/post/1"], 2));
+    assert_eq!(history.current(), &Location::Page(Page::Post(1)));
+    assert!(history.back());
+    assert_eq!(history.current(), &Location::Page(Page::Post(7)));
+    assert!(history.forward() && !history.forward());
+    // Code navigates too, and can replace the current entry.
+    history.navigate("/no/such?x=1").unwrap();
+    history.replace(Page::Old).unwrap();
+    assert_eq!(urls(&history), (vec!["/", "/post/7", "/post/1", "/post/1"], 3));
+    assert_eq!(history.replace(Page::Spin(0)), Err(BadLink));
+    assert_eq!(urls(&history).0.len(), 4);
+}
+
+#[test]
+fn the_browser_keeps_other_sites_new_tabs_and_downloads() {
+    let mut history = History::<Page>::new("/");
+    let ctrl = Click { ctrl: true, ..Click::plain() };
+    let meta = Click { meta: true, ..Click::plain() };
+    let shift = Click { shift: true, ..Click::plain() };
+    let alt = Click { alt: true, ..Click::plain() };
+    let middle = Click { button: 1, ..Click::plain() };
+    for click in [ctrl, meta, shift, alt, middle] {
+        assert!(!history.follow(&anchor("/post/2", &[]), click).unwrap(), "{click:?}");
+    }
+    for (href, attrs) in [
+        ("https://example.org/", &[][..]),
+        ("//example.org/post/2", &[]),
+        ("/\\example.org", &[]),
+        ("mailto:a@example.org", &[]),
+        ("#top", &[]),
+        ("post/2", &[]),
+        ("/post/2", &[("target", "_blank")]),
+        ("/post/2", &[("download", "")]),
+        ("/post/2", &[("rel", "noopener External")]),
+    ] {
+        assert!(!history.follow(&anchor(href, attrs), Click::plain()).unwrap(), "{href} {attrs:?}");
+    }
+    assert_eq!(urls(&history), (vec!["/"], 0));
+    // What stays the app's: a plain click, `target="_self"`, any other rel.
+    assert_eq!(in_app(&anchor("/post/2", &[("target", "_self"), ("rel", "next")]), Click::plain()).as_deref(), Some("/post/2"));
+    let button = Node::new("button").unwrap().attr("href", "/post/2").unwrap();
+    assert_eq!(in_app(&button, Click::plain()), None);
+}
+
+#[test]
+fn a_link_is_read_as_the_browser_reads_it() {
+    // The URL parser removes every tab, line feed and CR, and trims C0
+    // controls and spaces at the ends, before it reads the link (WHATWG
+    // URL, basic URL parser), so these name another site.
+    for href in ["/\t/example.org/", "/\n/example.org/", "/\r/example.org/", "\t//example.org/", " //example.org/"] {
+        assert_eq!(in_app(&anchor(href, &[]), Click::plain()), None, "{href:?}");
+    }
+    // And these are this site's paths, as the browser would load them.
+    for (href, path) in [("/po\tst/2", "/post/2"), (" /post/2\n", "/post/2"), ("\u{1}/post/2 ", "/post/2")] {
+        assert_eq!(in_app(&anchor(href, &[]), Click::plain()).as_deref(), Some(path), "{href:?}");
+    }
+    // A control left inside the path is the browser's to escape.
+    assert_eq!(in_app(&anchor("/post/\u{1}2", &[]), Click::plain()), None);
+    let mut history = History::<Page>::new("/");
+    assert!(history.follow(&anchor("/po\tst/2", &[]), Click::plain()).unwrap());
+    assert!(!history.follow(&anchor("/\t/example.org/", &[]), Click::plain()).unwrap());
+    assert_eq!(urls(&history), (vec!["/", "/post/2"], 1));
+}
+
+#[test]
+fn a_redirect_loop_goes_nowhere_but_a_long_chain_arrives() {
+    let mut history = History::<Page>::new("/post/3");
+    assert_eq!(history.navigate("/spin/0"), Err(BadLink));
+    assert_eq!(history.push(Page::Spin(0)), Err(BadLink));
+    assert_eq!(urls(&history), (vec!["/post/3"], 0));
+    // A chain of exactly the most redirects arrives.
+    history.navigate(&format!("/chain/{}", MAX_REDIRECTS - 1)).unwrap();
+    assert_eq!(urls(&history), (vec!["/post/3", "/"], 1));
+    assert_eq!(history.navigate(&format!("/chain/{MAX_REDIRECTS}")), Err(BadLink));
+    // Starting on a loop shows the not-found page of the path asked for.
+    assert_eq!(urls(&History::<Page>::new("/spin/0?a=b")), (vec!["/spin/0"], 0));
+    assert_eq!(History::<Page>::new("/old").current(), &Location::Page(Page::Post(1)));
+}

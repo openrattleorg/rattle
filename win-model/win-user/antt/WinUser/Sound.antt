@@ -1,0 +1,61 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What stays true of a process at every step. `Proofs` shows it.
+from Prim.Native.Nat use ℕ
+from WinUser.Bytes use has, isSome
+from WinUser.Check use isNoHandle
+from WinUser.Rows use row
+from WinUser.State use
+    Handle, Pending, Region, State, Thread, apartFromAll, findThread, handlesIn, isClose, isHandle,
+    isOpen, isRegion
+from std.Bool use Bool, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Each open handle has a number that Windows gives, and no two have the same.
+unfoldable pub soundHandles : List Handle → Bool
+soundHandles [] = true
+soundHandles (h ∷ rest) =
+    (h.closing || (isHandle h.value && not (isOpen h.value rest))) && soundHandles rest
+
+-- Each mapping is one that Windows gives, and no two that are in use overlap.
+unfoldable pub soundRegions : List Region → Bool
+soundRegions [] = true
+soundRegions (r ∷ rest) = (r.freeing || (isRegion r && apartFromAll r rest)) && soundRegions rest
+
+unfoldable pub soundLoans : List ℕ → Bool
+soundLoans [] = true
+soundLoans (x ∷ rest) = not (has x rest) && soundLoans rest
+
+-- No two threads have the same number.
+unfoldable pub soundThreads : List Thread → Bool
+soundThreads [] = true
+soundThreads (t ∷ rest) = not (isSome (findThread t.id rest)) && soundThreads rest
+
+-- Each handle in the list is open, or stands for no handle.
+unfoldable pub allOpen : List Handle → List ℕ → Bool
+allOpen _ [] = true
+allOpen handles (v ∷ rest) = (isNoHandle v || isOpen v handles) && allOpen handles rest
+
+-- What the call uses is open, unless it is the one that closes it.
+unfoldable pub served : List Handle → Pending → Bool
+served handles p =
+    isClose (row p.api).effect || allOpen handles (handlesIn (row p.api).params p.args)
+
+unfoldable pub servedIn : List Handle → Option Pending → Bool
+servedIn _ none = true
+servedIn handles (some p) = served handles p
+
+unfoldable pub allServed : List Handle → List Thread → Bool
+allServed _ [] = true
+allServed handles (t ∷ rest) = servedIn handles t.pending && allServed handles rest
+
+pub record Sound (s : State) : Type 0 where
+  pub handles : soundHandles s.handles ≡ true
+  pub regions : soundRegions s.regions ≡ true
+  pub loans : soundLoans s.loans ≡ true
+  pub threads : soundThreads s.threads ≡ true
+  -- No handle is closed while a call uses it.
+  pub served : allServed s.handles s.threads ≡ true

@@ -1,0 +1,91 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+// HMAC-SHA-256 of hmac.rt, with the contracts that Rattle proves: `bazel build //:hmac`
+// in stack/crypto checks them against specs/Lib.antt here, which is FIPS 198-1 over the
+// SHA-256 that the crate `sha256` (src/sha256.rt) is proved to compute. Below this header,
+// the file is the text that hmac.rt has between its marks `BEGIN hmac/src/hmac.rt` and
+// `END hmac/src/hmac.rt`, once the clauses are taken out; .github/scripts/proved_text.py checks that. Change both together.
+
+ghost { from std.List use [], ◌++◌ };
+
+use sha256::{sha256, Sha256};
+
+const BLOCK: usize = 64;
+
+/// The length of an HMAC-SHA-256 tag in bytes.
+pub const TAG_LEN: usize = 32;
+
+/// HMAC-SHA-256 that takes the message in pieces: `new(key)`, `update` any
+/// number of times, then `finish` or `verify`.
+///
+/// It holds the hasher after the inner pad and the outer pad block, so it holds
+/// secret material. It has no `Debug`, so that a log line cannot print it.
+#[derive(Clone)]
+pub struct HmacSha256 {
+    /// `H` after it has read `K xor ipad`.
+    inner: Sha256,
+    /// `K xor opad`, read by the outer hash in `finish`.
+    outer_pad: [u8; BLOCK],
+}
+
+impl HmacSha256 {
+    /// Starts an HMAC under `key`, which may have any length (RFC 2104, section 2).
+    pub fn new(key: &[u8]) -> Self
+        ensures {
+            specs.Holds result.inner.state result.inner.buf result.inner.len result.outer_pad key.now []
+        }
+    {
+        let mut k = [0u8; BLOCK];
+        if key.len() > BLOCK {
+            let h = sha256(key);
+            k[..32].copy_from_slice(&h);
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0u8; BLOCK];
+        let mut outer_pad = [0u8; BLOCK];
+        for i in 0..BLOCK {
+            ipad[i] = k[i] ^ 0x36;
+            outer_pad[i] = k[i] ^ 0x5c;
+        }
+        let mut inner = Sha256::new();
+        inner.update(&ipad);
+        HmacSha256 { inner, outer_pad }
+    }
+
+    /// Adds `data` to the message.
+    pub fn update(&mut self, data: &[u8])
+        ensures {
+            (key m : List ℕ)
+            → specs.Holds self.old.inner.state self.old.inner.buf self.old.inner.len self.old.outer_pad key m
+            → specs.Holds self.new.inner.state self.new.inner.buf self.new.inner.len self.new.outer_pad key
+                (m ++ data.now)
+        }
+    {
+        self.inner.update(data);
+    }
+
+    /// The tag of everything given to `update`.
+    pub fn finish(self) -> [u8; TAG_LEN]
+        ensures {
+            (key m : List ℕ) → specs.Holds self.inner.state self.inner.buf self.inner.len self.outer_pad key m
+            → result ≡ specs.hmac key m
+        }
+    {
+        let inner_hash = self.inner.finish();
+        let mut outer = Sha256::new();
+        outer.update(&self.outer_pad);
+        outer.update(&inner_hash);
+        outer.finish()
+    }
+}
+
+/// HMAC-SHA-256 of `msg` under `key` (RFC 2104).
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; TAG_LEN]
+    ensures { result ≡ specs.hmac key.now msg.now }
+{
+    let mut mac = HmacSha256::new(key);
+    mac.update(msg);
+    mac.finish()
+}

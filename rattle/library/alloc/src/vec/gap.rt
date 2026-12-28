@@ -10,7 +10,6 @@ use core::mem::{self, size_of};
 use core::ops::{DerefSlice, DerefSliceMut};
 use core::slot::{self, Slot};
 use crate::alloc::Global;
-use crate::intrinsics;
 
 /// In bytes.
 const SMALL: usize = 16;
@@ -337,29 +336,4 @@ fn move_down<T, A: Allocator>(slots: &mut Vec<Slot<T>, A>, kept: usize, start: u
     }
     slot::move_within(slots.deref_mut(), start, kept, end - start);
     kept + (end - start)
-}
-
-/// Nothing can see that the place is empty meanwhile, since a panic aborts.
-#[inline]
-pub(super) fn replace_with<T, F: FnOnce(T) -> T>(place: &mut T, work: F)
-    requires { F-FnOnce.pre work place.old }
-    ensures { F-FnOnce.post work place.old place.new }
-    total_if { F-FnOnce.call_once-total_if this-call work place.old }
-    panics_only_if { F-FnOnce.call_once-allows this-call work place.old panic }
-    spec defaults { record { ends = λ bounds. (bounds.0).0 _ _; panics = λ cause. inl (inl (_, (_, cause))) } }
-{
-    let place: *mut T = place;
-    let value = apply(work, unsafe { intrinsics::load(place) });
-    unsafe { intrinsics::store(place, value) };
-}
-
-/// This keeps the call of a closure out of the proof by hand.
-#[inline]
-fn apply<T, F: FnOnce(T) -> T>(work: F, value: T) -> T
-    requires { F-FnOnce.pre work value }
-    ensures { F-FnOnce.post work value result }
-    total_if { F-FnOnce.call_once-total_if this-call work value }
-    panics_only_if { F-FnOnce.call_once-allows this-call work value panic }
-{
-    work(value)
 }

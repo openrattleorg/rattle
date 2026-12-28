@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::show::{Parts, show, text_at};
-use syntax::{Error, Feature, File, Function, Item, ItemKind, List, TokenKind, TypeKind};
+use syntax::{
+    Error, Feature, File, Function, Item, ItemKind, List, Parameter, TokenKind, TypeKind,
+};
 
 fn function_parts(function: Function<'_>) -> Parts {
     let clause = if function.clauses().is_empty() {
@@ -28,6 +30,7 @@ fn parts(item: Item<'_>) -> Parts {
     match item.kind() {
         ItemKind::Function(function) => function_parts(function),
         ItemKind::Struct(it) => ("Struct", [Some(it.name().span()), None, None]),
+        ItemKind::Union(it) => ("Union", [Some(it.name().span()), None, None]),
         ItemKind::Enum(it) => (
             "Enum",
             [
@@ -78,7 +81,7 @@ fn parts(item: Item<'_>) -> Parts {
     }
 }
 
-fn check(text: &str, expected: &str) {
+fn shown_of(text: &str) -> String {
     let file = syntax::parse_file(text);
     let mut shown = String::new();
     for index in 0..file.items().len() {
@@ -89,7 +92,11 @@ fn check(text: &str, expected: &str) {
     for (span, error) in file.errors() {
         shown.push_str(&format!(" {error:?} at {}", text_at(text, *span)));
     }
-    assert_eq!(shown, expected);
+    shown
+}
+
+fn check(text: &str, expected: &str) {
+    assert_eq!(shown_of(text), expected);
 }
 
 #[test]
@@ -127,6 +134,16 @@ fn items() {
         "const A: u8 = 1; static mut B: u8 = 2; mod c;",
         "Const [A] [u8];Static [B] [u8];Module [c];",
     );
+}
+
+#[test]
+fn unions() {
+    check(
+        "union A { a: u8, pub b: [u8; 2] } union B<T> where T: C { a: T }",
+        "Union [A];Union [B];",
+    );
+    check("fn union() { union(); union U { a: u8 } union::<U>; }", "Function [union] [{ union(); union U { a: u8 } union::<U>; }];");
+    check("union! { a }", "Macro [union];");
 }
 
 #[test]
@@ -249,11 +266,35 @@ fn an_attribute_may_be_named_unsafe() {
     }
 }
 
+/// The parameters of the function at this index.
+fn parameters_at<'a>(items: List<'a, Item<'a>>, index: usize) -> List<'a, Parameter<'a>> {
+    match item_at(items, index).kind() {
+        ItemKind::Function(function) => function.parameters(),
+        _ => panic!("it is a function"),
+    }
+}
+
+#[test]
+fn reads_the_ellipsis_that_ends_a_variadic_import() {
+    let file = syntax::parse_file("extern \"C\" { fn f(a: u8, ...); fn g(..); fn h(...,); }");
+    assert!(file.errors().is_empty());
+
+    let ItemKind::Extern { items, .. } = item_at(file.items(), 0).kind() else {
+        panic!("it is an extern block");
+    };
+    assert!(matches!(parameters_at(items, 0).get(0), Some(Parameter::Pattern { .. })));
+    assert!(matches!(parameters_at(items, 0).get(1), Some(Parameter::Variadic)));
+    assert_eq!(parameters_at(items, 0).len(), 2);
+    // `..` alone is the pattern that it was.
+    assert!(matches!(parameters_at(items, 1).get(0), Some(Parameter::Pattern { .. })));
+    assert!(matches!(parameters_at(items, 2).get(0), Some(Parameter::Variadic)));
+}
+
 #[test]
 fn names_the_foreign_forms_that_it_lacks() {
     let ellipsis = Error::Unsupported(Feature::Ellipsis);
-    check_error("extern \"C\" { fn f(a: u8, ...); }", ellipsis);
     check_error("extern \"C\" { fn f(a: u8, rest: ...); }", ellipsis);
+    check_error("extern \"C\" { fn f(a: u8, .. .); }", Error::Expected(TokenKind::CloseParen));
 
     check_error("impl A fn f() {}", Error::Expected(TokenKind::OpenBrace));
 }
@@ -332,12 +373,33 @@ fn check_in_body(item: &str) {
 #[test]
 fn an_item_in_a_body_ends_where_it_would_in_a_file() {
     check_in_body("use a::{b, c};");
+    check_in_body("ghost x: { ℕ } = { 1 };");
+    check_in_body("ghost x: { ℕ };");
+    check_in_body("ghost x = { 1 };");
+    check_in_body("ghost { from a use b };");
     check_in_body("const A: S = if b { S { c } } else { d };");
     check_in_body("#[derive(Clone)] pub(crate) struct S([u8; 2]);");
     check_in_body("struct spec {}");
     check_in_body("const fn f<const N: usize>() -> A<{ N }, { 1 }> where T: B, {}");
     check_in_body("unsafe fn f() requires { a } total_if { b } ensures c { d } {}");
     check_in_body("impl<const N: usize> A for *const B {}");
+    check_in_body("ghost x: { N } = { 1 };");
+    check_in_body("ghost x: { N };");
+    check_in_body("ghost x = { 1 };");
+    check_in_body("ghost { from a use b };");
+}
+
+#[test]
+fn a_statement_sees_every_item_start() {
+    for item in [
+        "safe fn g() {}",
+        "safe static S: u8 = 0;",
+        "async extern \"C\" fn h() {}",
+        "pub safe fn g() {}",
+        "pub safe static S: u8 = 0;",
+    ] {
+        check_in_body(item);
+    }
 }
 
 #[test]
@@ -371,6 +433,178 @@ fn a_name_in_an_item_in_a_body_starts_no_clause() {
     check_in_body("extern \"C\" fn f() -> ! where T: 'a spec { a } {}");
 }
 
+/// Each of these starts a clause where one can follow a bound, and is a name everywhere else.
+const CLAUSE_WORDS: [&str; 5] = ["always", "canceled", "panics_only_if", "spec", "total_if"];
+
+/// The text is one item and has no error. A problem is recorded, so that one run shows all of them.
+fn accept(problems: &mut Vec<String>, text: &str) {
+    let file = syntax::parse_file(text);
+    if !file.errors().is_empty() || file.items().len() != 1 {
+        problems.push(format!("{text}: {:?}", file.errors()));
+    }
+}
+
+fn refuse(problems: &mut Vec<String>, text: &str) {
+    if syntax::parse_file(text).errors().is_empty() {
+        problems.push(format!("{text}: accepted"));
+    }
+}
+
+fn expect(problems: &mut Vec<String>, text: &str, expected: &str) {
+    let shown = shown_of(text);
+    if shown != expected {
+        problems.push(format!("{text}: {shown}"));
+    }
+}
+
+fn in_body(problems: &mut Vec<String>, item: &str) {
+    let text = format!("{{ {item}{{}} }}");
+    match syntax::parse_body(&text) {
+        Ok(body) => {
+            let items = body.items();
+            if items.len() != 1 || items[0].written().as_str() != item {
+                problems.push(format!("{item}: {} items", items.len()));
+            }
+        }
+        Err(_) => problems.push(format!("{item}: no body")),
+    }
+}
+
+/// A bound must start after `:`, `impl`, `dyn` and `+`, as rustc reads it. No clause can start
+/// there.
+#[test]
+fn a_clause_word_is_a_trait_name_where_a_bound_must_start() {
+    let mut problems = Vec::new();
+    for word in CLAUSE_WORDS {
+        for form in [
+            "trait Shown: WORD {}",
+            "trait Shown: WORD + Sized {}",
+            "trait A: Sized + WORD {}",
+            "trait A: Sized + WORD + Sized {}",
+            "trait A: Sized + WORD + {}",
+            "trait A: 'a + WORD {}",
+            "trait A<T: WORD> {}",
+            "trait A where Self: WORD {}",
+            "fn f<T>() where T: WORD {}",
+            "fn f<T>() where T: Sized + WORD {}",
+            "fn f<T>() where T: WORD, U: WORD {}",
+            "fn f<T: WORD>() {}",
+            "fn f<T: Sized + WORD>() {}",
+            "fn f(x: impl WORD) {}",
+            "fn f() -> impl WORD {}",
+            "fn f() -> impl Sized + WORD {}",
+            "fn f() -> impl 'a + WORD {}",
+            "fn f() -> &dyn WORD {}",
+            "fn f() -> &'a mut dyn WORD + Sized {}",
+            "fn f() -> Box<dyn WORD> {}",
+            "fn f() -> impl Iterator<Item: WORD> {}",
+            "struct S<T> where T: WORD {}",
+            "impl<T: WORD> S<T> {}",
+            "impl<T> S<T> where T: WORD {}",
+            "enum E<T: WORD> { A }",
+            "type A<T: WORD> = T;",
+        ] {
+            accept(&mut problems, &form.replace("WORD", word));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The same forms inside a body, where the item is cut out before it is parsed.
+#[test]
+fn a_clause_word_is_a_trait_name_in_an_item_in_a_body() {
+    let mut problems = Vec::new();
+    for word in CLAUSE_WORDS {
+        for item in [
+            "trait Shown: WORD {}",
+            "fn f<T>() where T: WORD {}",
+            "fn f<T>() where T: Sized + WORD {}",
+            "fn f<T: WORD>() {}",
+            "fn f() -> impl WORD {}",
+            "fn f() -> impl Sized + WORD {}",
+            "fn f() -> &dyn WORD {}",
+            "fn f() -> Box<dyn WORD> {}",
+            "impl<T: WORD> S<T> {}",
+        ] {
+            in_body(&mut problems, &item.replace("WORD", word));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// After a whole bound, a clause word starts a clause, as it did.
+#[test]
+fn a_clause_word_after_a_bound_still_starts_a_clause() {
+    let mut problems = Vec::new();
+    for word in CLAUSE_WORDS {
+        for (form, expected) in [
+            ("fn f() -> impl Tr WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl Tr + Sized WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl 'a WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl Tr + WORD WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl WORD WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl WORD + WORD WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> &dyn Tr WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> &dyn Tr + Sized WORD y { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f<T>() where T: Tr WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f<T>() where T: Tr + Sized WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f<T>() where T: WORD WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f<T>() where T: Tr, WORD { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f<T>() where T: Tr + {}", "Function [f] [{}];"),
+            ("fn f() -> impl Tr + WORD ensures { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl WORD ensures { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl Tr ensures { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl Tr requires { x } {}", "Function [f] [ x ] [{}];"),
+            ("fn f() -> impl Copy ensures { x } {}", "Function [f] [ x ] [{}];"),
+            (
+                "fn f() -> impl Copy for \"x86-64-v3\" { x } {}",
+                "Function [f] [ x ] [{}];",
+            ),
+            (
+                "fn f() -> impl Copy + WORD for \"x86-64-v3\" { x } {}",
+                "Function [f] [ x ] [{}];",
+            ),
+        ] {
+            expect(&mut problems, &form.replace("WORD", word), expected);
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Where no clause can follow, a clause word after a bound is a missing `+`, as in rustc.
+#[test]
+fn a_clause_word_after_a_bound_is_refused_where_no_clause_can_follow() {
+    let mut problems = Vec::new();
+    for word in CLAUSE_WORDS {
+        for form in [
+            "trait A: Sized WORD {}",
+            "trait A: Sized + Sized WORD {}",
+            "struct S<T> where T: Sized WORD {}",
+            "impl<T> S<T> where T: Sized WORD {}",
+            "fn f<T: Sized WORD>() {}",
+            "fn f(x: impl Sized WORD) {}",
+        ] {
+            refuse(&mut problems, &form.replace("WORD", word));
+        }
+    }
+    refuse(&mut problems, "trait A: Sized Sized {}");
+    refuse(&mut problems, "trait A: Sized + + Sized {}");
+    refuse(&mut problems, "fn f() -> impl Sized + + Sized {}");
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn a_reference_to_a_type_named_pin_may_come_before_a_word_clause() {
+    for text in [
+        "struct pin; fn f(x: &pin) -> &pin total_if { true } { x }",
+        "struct pin; fn f(x: &pin) -> &pin always { true } { x }",
+        "struct pin; fn f(x: &pin) -> &pin requires { true } { x }",
+        "fn f(x: &pin mut A, y: &pin const B) {}",
+    ] {
+        assert_eq!(syntax::parse_file(text).errors().len(), 0, "{text}");
+    }
+}
+
 #[test]
 fn a_hint_is_left_out_and_no_other_attribute_is() {
     let hinted =
@@ -393,6 +627,49 @@ fn a_hint_is_left_out_and_no_other_attribute_is() {
         "{ S { #[clippy::prelude::v1::test] y } }",
     ] {
         assert!(syntax::parse_body(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn a_hinted_macro_item_may_start_with_any_path_start() {
+    // `path false` reads each of these, and so does rustc: `crate::`, `self::`, `super::`, `Self::`
+    // and a leading `::` all start a macro's path, hinted or not.
+    for path in [
+        "m",
+        "a::m",
+        "crate::m",
+        "self::m",
+        "super::m",
+        "Self::m",
+        "::m",
+        "::a::m",
+        "crate::a::m",
+    ] {
+        for hints in ["", "#[allow(unused)] ", "#[doc = \"a\"] #[warn(b)] "] {
+            let text = format!("{hints}{path}! {{}}");
+            check(&text, &format!("Macro [{path}];"));
+        }
+    }
+    // The same for a macro with parentheses, which needs a `;`.
+    check("#[allow(unused)] crate::m!(a);", "Macro [crate::m];");
+    check("#[allow(unused)] ::m![a];", "Macro [::m];");
+}
+
+#[test]
+fn a_hinted_item_that_is_no_macro_keeps_its_attributes() {
+    // A name that starts no macro path ends the hints' reach: the attributes stay real attributes.
+    for text in [
+        "#[allow(unused)] fn f() {}",
+        "#[allow(unused)] pub struct S;",
+        "#[allow(unused)] macro_rules! m {}",
+        "#[allow(unused)] safe fn f();",
+    ] {
+        let file = syntax::parse_file(text);
+        assert!(file.errors().is_empty(), "{text}");
+        assert_eq!(file.items().len(), 1, "{text}");
+        let item = file.find_item(file.items().get(0).expect("it is there").handle());
+        let item = item.expect("it is there");
+        assert!(!matches!(item.kind(), ItemKind::Macro { .. }), "{text}");
     }
 }
 

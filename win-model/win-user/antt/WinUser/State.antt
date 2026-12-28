@@ -1,0 +1,258 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What the model keeps of a process, and the rules for a handle or a mapping that Windows gives.
+-- What files, sockets and the console hold is not kept: a reply may have any bytes that fit its row.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
+from WinUser.Api use Api, Dll
+from WinUser.Bytes use Entry, has, isSome, number, ones64, top64
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Effect, Kind, Param
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub record Handle : Type 0 where
+  pub value : ℕ
+  pub kind : Kind
+  -- Whether a child inherits it, if that is known.
+  pub inherits : Option Bool
+  -- `HANDLE_FLAG_PROTECT_FROM_CLOSE`, if that is known.
+  pub keeps : Option Bool
+  -- A call that closes it has started. The program may not use it any more, and Windows may give its
+  -- number to another thread before that call returns.
+  pub closing : Bool
+
+-- A mapping of `VirtualAlloc`, in whole pages.
+pub record Region : Type 0 where
+  pub base : ℕ
+  pub size : ℕ
+  -- As `Handle.closing`.
+  pub freeing : Bool
+
+-- What is known of the number that `GetLastError` would give.
+pub data Known : Type 0 where
+  unknown : Known
+  -- Some code of a failure.
+  failure : Known
+  exactly : (code : ℕ) → Known
+
+pub record Pending : Type 0 where
+  pub api : Api
+  pub args : List Arg
+  -- The highest count of the clock that had been seen when the call started.
+  pub ticks : ℕ
+  -- The thread that this `CreateThread` makes has started.
+  pub begun : Bool
+
+pub record Thread : Type 0 where
+  pub id : ℕ
+  pub error : Known
+  pub socketError : Known
+  pub pending : Option Pending
+
+pub record State : Type 0 where
+  pub handles : List Handle
+  pub regions : List Region
+  pub threads : List Thread
+  -- Threads whose `CreateThread` has returned and that have not started.
+  pub unborn : ℕ
+  -- Calls of `WSAStartup` that no `WSACleanup` has undone.
+  pub winsock : ℕ
+  -- Blocks to give back with `FreeEnvironmentStringsW`.
+  pub loans : List ℕ
+  -- Answers that stay the same, by `Effect.constant` or, for a standard stream, by its number.
+  pub facts : List (Entry ℕ)
+  -- The program has closed a standard handle, so what `GetStdHandle` first gives from now on may be
+  -- the number of a closed one, and gives no right to use it.
+  pub standardClosed : Bool
+  pub ticks : ℕ
+  -- The codes of the calls that end the process.
+  pub ending : List ℕ
+
+unfoldable pub newThread : ℕ → Thread
+newThread i = record { id = i; error = Known.unknown; socketError = Known.unknown; pending = none }
+
+-- The first thread, before its first instruction.
+unfoldable pub initial : State
+initial = record {
+  handles = [];
+  regions = [];
+  threads = [ newThread 0 ];
+  unborn = 0;
+  winsock = 0;
+  loans = [];
+  facts = [];
+  standardClosed = false;
+  ticks = 0;
+  ending = [];
+}
+
+unfoldable pub isSocket : Kind → Bool
+isSocket Kind.socket = true
+isSocket _ = false
+
+unfoldable pub isStandard : Kind → Bool
+isStandard Kind.standard = true
+isStandard _ = false
+
+unfoldable pub isWinsock : Dll → Bool
+isWinsock Dll.ws2_32 = true
+isWinsock _ = false
+
+-- A multiple of 4 that is a sign-extended 32-bit number, and neither null nor all ones.
+unfoldable pub isHandle : ℕ → Bool
+isHandle v =
+    eqb (v % 4) 0
+    && (not (eqb v 0) && (ltb v top64 && (ltb v 0x80000000 || leb 0xFFFFFFFF80000000 v)))
+
+-- The handle has this number, and is open or, for `isClosing`, being closed.
+unfoldable pub isUsable : ℕ → Handle → Bool
+isUsable v h = eqb h.value v && not h.closing
+
+unfoldable pub isClosing : ℕ → Handle → Bool
+isClosing v h = eqb h.value v && h.closing
+
+-- The handle that the program may use under this number.
+unfoldable pub findOpen : ℕ → List Handle → Option Handle
+findOpen _ [] = none
+findOpen v (h ∷ rest) = cond (isUsable v h) (some h) (findOpen v rest)
+
+unfoldable pub isOpen : ℕ → List Handle → Bool
+isOpen v handles = isSome (findOpen v handles)
+
+-- Adds a handle, if Windows may give this number now.
+unfoldable pub addHandle : Handle → List Handle → Option (List Handle)
+addHandle h handles =
+    cond (isHandle h.value && not (isOpen h.value handles)) (some (h ∷ handles)) none
+
+-- Marks the open handle with this number as closing.
+unfoldable pub startClosing : ℕ → List Handle → List Handle
+startClosing _ [] = []
+startClosing v (h ∷ rest) =
+    cond (isUsable v h) (record h { closing = true } ∷ rest) (h ∷ startClosing v rest)
+
+-- Forgets one closing handle with this number.
+unfoldable pub dropClosing : ℕ → List Handle → List Handle
+dropClosing _ [] = []
+dropClosing v (h ∷ rest) = cond (isClosing v h) rest (h ∷ dropClosing v rest)
+
+-- One closing handle with this number.
+unfoldable pub findClosing : ℕ → List Handle → Option Handle
+findClosing _ [] = none
+findClosing v (h ∷ rest) = cond (isClosing v h) (some h) (findClosing v rest)
+
+-- Changes the two flags of the open handle with this number.
+unfoldable pub setFlags : ℕ → (i k : Option Bool) → List Handle → List Handle
+setFlags _ _ _ [] = []
+setFlags v i k (h ∷ rest) =
+    cond (isUsable v h) (record h { inherits = i; keeps = k } ∷ rest) (h ∷ setFlags v i k rest)
+
+unfoldable pub noSockets : List Handle → Bool
+noSockets [] = true
+noSockets (h ∷ rest) = not (isSocket h.kind) && noSockets rest
+
+abbrev pub pageBytes : ℕ
+pageBytes = 4096
+
+-- `dwAllocationGranularity`.
+abbrev pub granularity : ℕ
+granularity = 65536
+
+-- The end of the addresses that a program can have.
+abbrev pub topAddress : ℕ
+topAddress = 0x7FFFFFFF0000
+
+unfoldable pub apart : Region → Region → Bool
+apart a b = leb (a.base + a.size) b.base || leb (b.base + b.size) a.base
+
+-- Apart from each mapping that is not being freed.
+unfoldable pub apartFromAll : Region → List Region → Bool
+apartFromAll _ [] = true
+apartFromAll r (other ∷ rest) = (other.freeing || apart r other) && apartFromAll r rest
+
+unfoldable pub isRegion : Region → Bool
+isRegion r =
+    eqb (r.base % granularity) 0
+    && (leb granularity r.base && (ltb 0 r.size && leb (r.base + r.size) topAddress))
+
+unfoldable pub addRegion : Region → List Region → Option (List Region)
+addRegion r regions = cond (isRegion r && apartFromAll r regions) (some (r ∷ regions)) none
+
+-- The mapping, not being freed, that has this address.
+unfoldable pub regionOf : ℕ → List Region → Option Region
+regionOf _ [] = none
+regionOf a (r ∷ rest) =
+    cond (not r.freeing && (leb r.base a && ltb a (r.base + r.size))) (some r) (regionOf a rest)
+
+unfoldable pub startFreeing : ℕ → List Region → List Region
+startFreeing _ [] = []
+startFreeing b (r ∷ rest) =
+    cond (eqb r.base b && not r.freeing) (record r { freeing = true } ∷ rest)
+      (r ∷ startFreeing b rest)
+
+unfoldable pub dropFreeing : ℕ → List Region → List Region
+dropFreeing _ [] = []
+dropFreeing b (r ∷ rest) = cond (eqb r.base b && r.freeing) rest (r ∷ dropFreeing b rest)
+
+unfoldable pub isFreeing : ℕ → List Region → Bool
+isFreeing _ [] = false
+isFreeing b (r ∷ rest) = (eqb r.base b && r.freeing) || isFreeing b rest
+
+unfoldable pub findThread : ℕ → List Thread → Option Thread
+findThread _ [] = none
+findThread i (t ∷ rest) = cond (eqb t.id i) (some t) (findThread i rest)
+
+-- Puts `new` in the place of the thread with its number.
+unfoldable pub setThread : (new : Thread) → List Thread → List Thread
+setThread _ [] = []
+setThread new (t ∷ rest) = cond (eqb t.id new.id) (new ∷ rest) (t ∷ setThread new rest)
+
+unfoldable pub dropThread : ℕ → List Thread → List Thread
+dropThread _ [] = []
+dropThread i (t ∷ rest) = cond (eqb t.id i) rest (t ∷ dropThread i rest)
+
+-- The sockets of the entries of `WSAPoll`, but not the numbers that it skips (as `int`, negative).
+unfoldable pub socketsIn : (fuel : ℕ) → List ℕ → List ℕ
+socketsIn zero _ = []
+socketsIn (suc fuel) b = cond (ltb (length b) 16) [] (
+    cond (eqb (number (take 8 b)) ones64) (socketsIn fuel (drop 16 b))
+      (number (take 8 b) ∷ socketsIn fuel (drop 16 b)))
+
+-- The handles that a call names as parameters, those in the list of `WSAPoll` included.
+unfoldable pub handlesIn : List Param → List Arg → List ℕ
+handlesIn (Param.handle _ ∷ params) (Arg.num v ∷ args) = v ∷ handlesIn params args
+handlesIn (Param.polled _ ∷ params) (Arg.cell b ∷ args) =
+    socketsIn (length b) b ++ handlesIn params args
+handlesIn (_ ∷ params) (_ ∷ args) = handlesIn params args
+handlesIn _ _ = []
+
+unfoldable pub isClose : Effect → Bool
+isClose Effect.closes = true
+isClose Effect.closesSocket = true
+isClose _ = false
+
+-- A call that closes a handle does not use its number any more: Windows may have given the
+-- number to another thread, which may close it in turn before the first close returns.
+unfoldable pub uses : Pending → ℕ → Bool
+uses p v = not (isClose (row p.api).effect) && has v (handlesIn (row p.api).params p.args)
+
+unfoldable pub usedBy : ℕ → Option Pending → Bool
+usedBy _ none = false
+usedBy v (some p) = uses p v
+
+-- A call that has not returned uses this handle.
+unfoldable pub inUse : ℕ → List Thread → Bool
+inUse _ [] = false
+inUse v (t ∷ rest) = usedBy v t.pending || inUse v rest
+
+unfoldable pub isWinsockCall : Option Pending → Bool
+isWinsockCall none = false
+isWinsockCall (some p) = isWinsock (row p.api).dll
+
+-- A call of Winsock has not returned.
+unfoldable pub inWinsock : List Thread → Bool
+inWinsock [] = false
+inWinsock (t ∷ rest) = isWinsockCall t.pending || inWinsock rest

@@ -1,4 +1,6 @@
 """Tests for fork_changes.py, on a throwaway Git repository."""
+import contextlib
+import io
 import subprocess
 import tempfile
 import unittest
@@ -49,6 +51,71 @@ class OnARepo(unittest.TestCase):
         (self.dir / "added.txt").write_text("x\n")
         self.assertEqual(self.commit(), {})
 
+    def test_a_clean_merge_is_compared_and_a_conflict_is_refused(self):
+        # Upstream edits a.txt while the fork deletes it: a delete/modify conflict.
+        git(self.dir, "checkout", "-q", "-b", "up")
+        (self.dir / "a.txt").write_text("upstream changed\n")
+        git(self.dir, "commit", "-qam", "upstream edits a.txt")
+        git(self.dir, "checkout", "-q", "main")
+        (self.dir / "a.txt").unlink()
+        git(self.dir, "add", "-A")
+        git(self.dir, "commit", "-qm", "fork deletes a.txt")
+        # A clean merge still gives the diff.
+        self.assertEqual(F.changed_files("upstream", cwd=self.dir), {"a.txt": "D"})
+        # The conflicted tree keeps upstream's a.txt, so a diff against it would
+        # hide the deletion: changed_files refuses it.
+        self.assertIsNone(F.changed_files("up", cwd=self.dir))
+        (self.dir / "FORK-CHANGES.yaml").write_text("files:\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(F.run("up", self.dir), 1)
+        printed = out.getvalue()
+        self.assertIn("::error file=FORK-CHANGES.yaml::", printed)
+        self.assertIn("conflicts", printed)
+        self.assertNotIn("differs from upstream", printed)
+
+    def test_a_leftover_conflict_marker_is_refused_by_file_and_line(self):
+        (self.dir / "FORK-CHANGES.yaml").write_text("files:\n<<<<<<< HEAD\n")
+        (self.dir / F.PARTS).mkdir()
+        (self.dir / F.PARTS / "part.yaml").write_text("files:\n  - one\n>>>>>>> origin/main\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(F.run("upstream", self.dir), 1)
+        printed = out.getvalue()
+        self.assertIn("::error file=FORK-CHANGES.yaml::FORK-CHANGES.yaml line 2 has a conflict marker '<<<<<<<'", printed)
+        self.assertIn("::error file=fork-changes/part.yaml::fork-changes/part.yaml line 3 has a conflict marker '>>>>>>>'",
+                      printed)
+
+    def test_tidy_refuses_a_leftover_conflict_marker_and_leaves_the_file_alone(self):
+        text = "files:\n<<<<<<< HEAD\n"
+        (self.dir / "FORK-CHANGES.yaml").write_text(text)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(F.run("--tidy", self.dir), 1)
+        self.assertIn("::error file=FORK-CHANGES.yaml::FORK-CHANGES.yaml line 2 has a conflict marker", out.getvalue())
+        self.assertEqual((self.dir / "FORK-CHANGES.yaml").read_text(), text)
+
+
+class CrissCross(unittest.TestCase):
+    """Two merge bases: a three-dot diff reads one of them and can hide a fork change."""
+
+    def test_a_change_hidden_by_two_merge_bases_is_seen(self):
+        from test_automerge_gate import criss_cross, git as git_env
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            git_env(d, "init", "-q", "-b", "main")
+            core = "antt/crates/antt-core/src/lib.rs"
+            (d / core).parent.mkdir(parents=True)
+            (d / core).write_text("pub fn core() {}\n")
+            (d / "docs").mkdir()
+            git_env(d, "add", "-A")
+            git_env(d, "commit", "-qm", "upstream")
+            self.assertEqual(criss_cross(d), core)
+            git_env(d, "checkout", "-q", "evil")
+            # The merge base a three-dot diff picks does not show it; the merge does.
+            self.assertNotIn(core, git_env(d, "diff", "--name-only", "main...HEAD").decode().split())
+            self.assertEqual(F.changed_files("main", cwd=d), {core: "M"})
+
 
 class Problems(unittest.TestCase):
     changed = {"a": "M", "gone": "D", "moved": "D"}
@@ -74,6 +141,48 @@ class Problems(unittest.TestCase):
     def test_change_cell_must_match_the_diff(self):
         self.assertEqual(len(F.problems(self.changed, dict(self.good, gone=("edited", "w")))), 1)
         self.assertEqual(len(F.problems(self.changed, dict(self.good, a=("deleted", "w")))), 1)
+
+    HEAD = "files:\n"
+
+    @staticmethod
+    def row(path, why, change="edited"):
+        import json
+        return "  - " + json.dumps({"path": path, "change": change, "why": why}) + "\n"
+
+    def test_a_file_may_have_several_rows_and_every_reason_counts(self):
+        text = self.HEAD + self.row("a.rs", "first") + self.row("b.rs", "other") + self.row("a.rs", "second")
+        self.assertEqual(F.row_problems(text), [])
+        self.assertEqual(F.rows(text)["a.rs"], ("edited", "first; second"))
+
+    def test_a_reason_said_twice_for_one_file_is_refused(self):
+        # What a merge leaves when two pull requests each rewrote the same row.
+        text = self.HEAD + self.row("a.rs", "first") + self.row("a.rs", "first; mine") + self.row("a.rs", "first; yours")
+        found = F.row_problems(text)
+        self.assertEqual(len(found), 2, found)
+        self.assertIn("repeats a reason", found[0])
+        self.assertEqual(F.row_problems(self.HEAD + self.row("a.rs", "first") + self.row("b.rs", "first")), [])
+
+    def test_conflict_markers_are_found_at_the_start_of_a_line(self):
+        text = "files:\n<<<<<<< HEAD\n  - ours\n||||||| base\n=======\n>>>>>>> main\n"
+        self.assertEqual(F.conflict_markers(text),
+                         [(2, "<<<<<<<"), (4, "|||||||"), (5, "======="), (6, ">>>>>>>")])
+        self.assertEqual(F.conflict_markers(self.row("a.rs", "mentions <<<<<<< inside a row")), [])
+        self.assertEqual(F.conflict_markers(" <<<<<<< indented\n"), [])
+
+    def test_tidy_says_each_reason_once_and_loses_none(self):
+        text = (self.HEAD + self.row("a.rs", "first") + self.row("a.rs", "first; mine")
+                + self.row("a.rs", "first") + self.row("a.rs", "first; yours"))
+        after = F.tidy(text)
+        self.assertEqual(after, self.HEAD + self.row("a.rs", "first") + self.row("a.rs", "mine") + self.row("a.rs", "yours"))
+        self.assertEqual(F.row_problems(after), [])
+        self.assertEqual(F.tidy(after), after)
+
+    def test_rows_of_one_file_must_agree_on_the_change(self):
+        text = self.HEAD + self.row("a.rs", "first") + self.row("a.rs", "second", change="deleted")
+        self.assertIn("a.rs has rows that disagree on its change: 'edited' and 'deleted'", F.row_problems(text))
+
+    def test_the_real_table_says_each_reason_once(self):
+        self.assertEqual(F.row_problems((F.ROOT / F.LIST).read_text(encoding="utf-8")), [])
 
     def test_rows_reads_the_real_table(self):
         listed = F.rows((F.ROOT / F.LIST).read_text())

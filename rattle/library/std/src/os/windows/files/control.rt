@@ -1,7 +1,8 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The control calls on a descriptor: `fsync`, `fdatasync`, `ftruncate`, `flock`, `fchmod`, `chmod` and `utimensat`.
+//! The control calls on a descriptor: `fsync`, `fdatasync`, `ftruncate`, `flock`, `fchmod`, `chmod` and `utimensat`, and
+//! `truncate`, which is `ftruncate` of a file that it opens by name.
 //!
 //! None of these needs anything but the handle (`ReOpenFile` of it makes a second handle when the descriptor's own
 //! lacks the access that the call needs, so the second handle is the same file whatever has happened to its name; a
@@ -13,6 +14,7 @@
 //! |---|---|---|
 //! | `fsync`, `fdatasync` | `FlushFileBuffers` (one kind of flush for both) | `fileapi/nf-fileapi-flushfilebuffers`: "The file handle must have the GENERIC_WRITE access right." |
 //! | `ftruncate` | `SetFileInformationByHandle`, `FileEndOfFileInfo` | `fileapi/nf-fileapi-setendoffile`: "If the file is extended, the contents of the file between the old end of the file and the new end of the file are not defined." |
+//! | `truncate` | `openat` for writing, `ftruncate`, `close` (a link is followed, a directory is `EISDIR`) | as `ftruncate` |
 //! | `flock` | `LockFileEx` and `UnlockFileEx` over the whole file | `fileapi/nf-fileapi-lockfileex` |
 //! | `fchmod`, `chmod` | the read-only attribute, `SetFileInformationByHandle`, `FileBasicInfo` | `fileapi/nf-fileapi-setfileinformationbyhandle` |
 //! | `utimensat` | `SetFileTime` | `fileapi/nf-fileapi-setfiletime`: "The handle must have been created using the CreateFile function with the FILE_WRITE_ATTRIBUTES access right." |
@@ -40,6 +42,8 @@ use crate::os::windows::kernel32::{
 use crate::os::windows::types::{FileBasicInfo, FileTime, Handle, Overlapped};
 
 use crate::os::windows::paths::{AT_FDCWD, c_string, confirm, resolve};
+use super::io::close;
+use super::open::openat;
 use super::query::{base_of, handle_unless_socket, reopen, require_disk};
 use super::status::{attributes_for_mode, halves_of, ticks_of_unix};
 
@@ -159,6 +163,25 @@ pub unsafe fn ftruncate(file: u32, size: usize) -> isize {
         return -(errno_of(code) as isize);
     }
     0
+}
+
+/// `O_WRONLY` of Linux.
+const O_WRONLY: u32 = 1;
+
+/// `truncate(path, size, path_size)`: cuts the file that `path` names (a link is followed), or extends it, as
+/// `ftruncate`. It is `openat` for writing, `ftruncate` and `close`, so that its refusals are theirs: a file that cannot
+/// be written is `EACCES`, a directory `EISDIR`, a name that is not there `ENOENT`. The file is closed whatever
+/// `ftruncate` says.
+#[partial]
+#[unconfined]
+pub unsafe fn truncate(path: *const u8, size: usize, path_size: usize) -> isize {
+    let file = unsafe { openat(AT_FDCWD, path, O_WRONLY, 0, path_size) };
+    if file < 0 {
+        return file;
+    }
+    let answer = unsafe { ftruncate(file as u32, size) };
+    unsafe { close(file as u32) };
+    answer
 }
 
 // ---- Locks

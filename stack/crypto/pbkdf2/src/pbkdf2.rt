@@ -1,0 +1,56 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+// PBKDF2 with HMAC-SHA-256 of pbkdf2.rt, with the contract that Rattle proves:
+// `bazel build //:pbkdf2` in stack/crypto checks it against specs/Lib.antt here, which is
+// RFC 8018 over the HMAC that the crate `hmac` (hmac/src/hmac.rt) is proved to compute.
+// Below this header, the file is the text that pbkdf2.rt has between its marks
+// `BEGIN pbkdf2/src/pbkdf2.rt` and `END pbkdf2/src/pbkdf2.rt`, once the clauses are taken
+// out; .github/scripts/proved_text.py checks that. Change both together.
+
+use hmac::{HmacSha256, TAG_LEN};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// `iterations` was 0.
+    NoIterations,
+    /// `out` was empty.
+    NoOutput,
+}
+
+/// Fills `out` with PBKDF2-HMAC-SHA-256 of `password` and `salt`.
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) -> Result<(), Error>
+    ensures no_iterations { iterations ≡ 0 → (result ≡ Err types.NoIterations) × (out.new ≡ out.old) }
+    ensures no_output { 0 < iterations → length out.old ≡ 0 → (result ≡ Err types.NoOutput) × (out.new ≡ out.old) }
+    ensures dk {
+        0 < iterations → 0 < length out.old → length out.old ≤ (2 ^ 32 - 1) * 32
+        → (result ≡ Ok tt) × (out.new ≡ specs.pbkdf2 password.now salt.now iterations (length out.old))
+    }
+{
+    if iterations == 0 {
+        return Err(Error::NoIterations);
+    }
+    if out.is_empty() {
+        return Err(Error::NoOutput);
+    }
+    let keyed = HmacSha256::new(password);
+    for (index, chunk) in out.chunks_mut(TAG_LEN).enumerate() {
+        // At most (2^32 - 1) blocks: a slice of more than 2^37 bytes does not exist here.
+        let block = (index as u32) + 1;
+        let mut mac = keyed.clone();
+        mac.update(salt);
+        mac.update(&block.to_be_bytes());
+        let mut u = mac.finish();
+        let mut t = u;
+        for _ in 1..iterations {
+            let mut mac = keyed.clone();
+            mac.update(&u);
+            u = mac.finish();
+            for (t, u) in t.iter_mut().zip(u.iter()) {
+                *t ^= u;
+            }
+        }
+        chunk.copy_from_slice(&t[..chunk.len()]);
+    }
+    Ok(())
+}

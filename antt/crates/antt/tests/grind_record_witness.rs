@@ -164,3 +164,27 @@ fn unsatisfiable_record_goals_stay_refused() {
         "g : (s : Span) × (s.lo ≡ 5 × s.hi ≡ 2)\ng = grind\n",
     );
 }
+
+#[test]
+fn nested_record_fields() {
+    admits(
+        "nested-simple",
+        "record Outer : Type 0 where\n  inner : R1\n  tag : Bool\n\ng : (o : Outer) × (o.inner.flag ≡ true × o.tag ≡ true)\ng = grind\n",
+    );
+    admits(
+        "nested-three-levels",
+        "record Outer : Type 0 where\n  inner : R1\n  tag : Bool\n\nrecord Wrap : Type 0 where\n  outer : Outer\n\ng : (w : Wrap) × (w.outer.inner.flag ≡ true)\ng = grind\n",
+    );
+    admits(
+        "nested-dependent-span",
+        "record Holder : Type 0 where\n  span : Span\n  ok : Bool\n\ng : (h : Holder) × (h.span.lo ≡ 2 × h.span.hi ≡ 5 × h.ok ≡ true)\ng = grind\n",
+    );
+    refuses(
+        "nested-unsat-span",
+        "record Holder : Type 0 where\n  span : Span\n\ng : (h : Holder) × (h.span.lo ≡ 5 × h.span.hi ≡ 2)\ng = grind\n",
+    );
+    refuses(
+        "nested-unsat-bool",
+        "record Outer : Type 0 where\n  inner : R1\n\ng : (o : Outer) × (o.inner.flag ≡ true × o.inner.flag ≡ false)\ng = grind\n",
+    );
+}

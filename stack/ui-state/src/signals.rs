@@ -2,7 +2,7 @@
 //! those readers.
 //!
 //! Owns: `Signals<T>`, the `Signal` handle, subscriptions and the woken list.
-//! Never absorbs: rendering or message scheduling, which are `runtime.rs`.
+//! Never absorbs: rendering or message scheduling, which are `runtime.rt`.
 //! The properties it keeps, tested in `tests.rs` and to become contracts:
 //! a write wakes every reader of that signal once, in the order they first
 //! read it, and no one else; a handle to a dropped signal reads nothing,
@@ -37,6 +37,10 @@ struct Slot<T> {
 }
 
 /// Every signal of one value type, with their readers.
+///
+/// This is `Send` when `T: Send` and `Sync` when `T: Sync`. Share a store
+/// between threads with `Arc<Mutex<Signals<T>>>`: the mutex provides the
+/// exclusive access required by writes while preserving borrowed reads.
 pub struct Signals<T> {
     store: u64,
     slots: Vec<Slot<T>>,
@@ -136,6 +140,8 @@ impl<T> Signals<T> {
 
     /// Replaces the value and wakes its readers. A woken reader reads again
     /// to stay subscribed, so what it depends on can change from run to run.
+    /// In a debug build, a write while a component renders also logs a
+    /// warning to the `devtools` sinks, naming the component.
     pub fn set(&mut self, signal: Signal, value: T) -> Result<(), Dropped> {
         let it = self.live_mut(signal)?;
         it.value = Some(value);
@@ -145,6 +151,8 @@ impl<T> Signals<T> {
                 self.woken.push(reader);
             }
         }
+        #[cfg(debug_assertions)]
+        crate::render_writes::warn(signal);
         Ok(())
     }
 

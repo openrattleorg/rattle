@@ -104,6 +104,9 @@ impl Expander {
         let (answer, mut out) = (scope.answer(&question)?, TokenBuf::new());
         if matches!(&question, Question::Line(_) | Question::Column(_)) {
             push_one(&format!("{answer}u32"), Origin::Source, &mut out)?;
+        } else if matches!(&question, Question::Bytes(_)) {
+            // It is already written as a byte string.
+            push_one(&answer, Origin::Source, &mut out)?;
         } else {
             push_string(&answer, &mut out)?;
         }
@@ -212,7 +215,7 @@ impl Joining {
 fn is_question(built_in: &str) -> bool {
     matches!(
         built_in,
-        "column" | "file" | "include_str" | "line" | "module_path"
+        "column" | "file" | "include_bytes" | "include_str" | "line" | "module_path"
     )
 }
 
@@ -230,6 +233,10 @@ fn question_of(built_in: &str, arguments: Input<'_>, cause: Span) -> Result<Ques
             Error::NotIncluded,
         )?),
         ("include_str", _) => return Err(Error::NotIncluded),
+        ("include_bytes", 1) => Question::Bytes(text_of(tokens.spelling(0), false).ok_or(
+            Error::NotIncluded,
+        )?),
+        ("include_bytes", _) => return Err(Error::NotIncluded),
         _ => return Err(Error::NoRuleMatches),
     })
 }
@@ -243,17 +250,21 @@ pub(crate) fn text_of(spelling: &str, is_in_concat: bool) -> Option<String> {
     let ExprKind::Literal(token) = value.kind() else {
         return None;
     };
-    shown(token.value().ok()?, is_in_concat)
+    shown(token.value().ok()?, spelling, is_in_concat)
 }
 
-fn shown(literal: Literal<'_>, is_in_concat: bool) -> Option<String> {
+fn shown(literal: Literal<'_>, spelling: &str, is_in_concat: bool) -> Option<String> {
     match literal {
         Literal::String(escaped) => unescaped(escaped),
         Literal::RawString(text) => unescaped(&text.replace("\\", "\\\\")),
         _ if !is_in_concat => None,
-        Literal::Char(escaped) => unescaped(escaped).filter(|it| it.chars().count() == 1),
+        Literal::Char(escaped) => escapes::character(escaped.as_bytes()).map(|it| it.to_string()),
         Literal::Bool(value) => Some(format!("{value}")),
-        Literal::Integer { value, suffix } if is_suffix(suffix) => Some(format!("{value}")),
+        Literal::Integer { value, suffix } if is_integer_suffix(suffix) => Some(format!("{value}")),
+        // Syntax reads `007f32` as an integer. Like other floats it keeps its leading zeros.
+        Literal::Integer { suffix, .. } if matches!(suffix, "f32" | "f64") => Some(
+            spelling.strip_suffix(suffix)?.replace("_", ""),
+        ),
         Literal::Float { digits, suffix } if matches!(suffix, "" | "f32" | "f64") => Some(
             digits.replace("_", ""),
         ),
@@ -261,8 +272,7 @@ fn shown(literal: Literal<'_>, is_in_concat: bool) -> Option<String> {
     }
 }
 
-/// An integer with a float's suffix would keep its leading zeros.
-fn is_suffix(suffix: &str) -> bool {
+fn is_integer_suffix(suffix: &str) -> bool {
     match suffix.strip_prefix("i").or(suffix.strip_prefix("u")) {
         Some(width) => matches!(width, "8" | "16" | "32" | "64" | "128" | "size"),
         None => suffix.is_empty(),

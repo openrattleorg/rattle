@@ -1,0 +1,52 @@
+# Code scanning for the languages this repository is written in. This
+# file replaces GitHub's CodeQL default setup, which scanned eight
+# languages on every pull request ref, queued runs that no API could
+# cancel, and starved the free runners (MISTAKES: codeql-in-the-repo).
+# Rust, Python, the workflows and the site's scripts are scanned. C,
+# C++, Java and Kotlin appear only as test fixtures and benchmark
+# drivers, so they are not scanned. Pull requests are not scanned here:
+# each one is scanned once it lands on main. One scan runs at a time;
+# a push made meanwhile waits, and a newer push replaces a waiting one.
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "**/*.antt"
+      - "**/*.stderr"
+      - "**/*.stdout"
+  schedule:
+    - cron: "41 3 * * 0"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    name: analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}

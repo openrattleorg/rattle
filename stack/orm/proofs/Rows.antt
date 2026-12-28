@@ -1,0 +1,39 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A pair of fields reads back from the values that it was written as, and from no others.
+
+from Rattle.sql.types use Value
+from std.List use List, ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ {ℓ κ} {A : Type ℓ} {B : Type κ} (write : A → Value) (list : B → List Value) (here : Value) (later values : List Value)
+    (values_are : values ≡ here ∷ later) where
+
+  pub no_first : (first : Option A) → first ≡ none → ((x : A) → (first ≡ some x) ↔ (here ≡ write x))
+      → (p : A × B) → (◌≡◌ {A = Option (A × B)} none (some p)) ↔ (values ≡ write p.0 ∷ list p.1)
+  no_first first is reads p =
+      ((λ e. absurd (cc only e)),
+        λ e. let found = (reads p.0).1 (cc only (sym values_are ∙ e)) in absurd (cc only (found, is)))
+
+  pub no_later : (second : Option B) → second ≡ none → ((y : B) → (second ≡ some y) ↔ (later ≡ list y))
+      → (p : A × B) → (◌≡◌ {A = Option (A × B)} none (some p)) ↔ (values ≡ write p.0 ∷ list p.1)
+  no_later second is reads p =
+      ((λ e. absurd (cc only e)),
+        λ e. let found = (reads p.1).1 (cc only (sym values_are ∙ e)) in absurd (cc only (found, is)))
+
+  pub both_found : (first : Option A) (a : A) → first ≡ some a → ((x : A) → (first ≡ some x) ↔ (here ≡ write x))
+      → (second : Option B) (b : B) → second ≡ some b → ((y : B) → (second ≡ some y) ↔ (later ≡ list y))
+      → (p : A × B) → (some (a, b) ≡ some p) ↔ (values ≡ write p.0 ∷ list p.1)
+  both_found first a first_is reads_a second b second_is reads_b p =
+      ((λ e.
+          let same : (a, b) ≡ p = cc only e in
+          values_are ∙ ap (λ x. x ∷ later) ((reads_a a).0 first_is ∙ ap (λ q. write q.0) same)
+          ∙ ap (λ x. write p.0 ∷ x) ((reads_b b).0 second_is ∙ ap (λ q. list q.1) same)),
+        λ e.
+          let e' = sym values_are ∙ e in
+          let one : a ≡ p.0 = cc only (first_is, (reads_a p.0).1 (cc only e')) in
+          let two : b ≡ p.1 = cc only (second_is, (reads_b p.1).1 (cc only e')) in
+          λ i. some (one i, two i))

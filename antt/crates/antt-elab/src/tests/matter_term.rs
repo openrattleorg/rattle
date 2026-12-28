@@ -583,7 +583,7 @@ const ROWS: &[(&str, &str, &str)] = &[
         r#"{"code":"names-no-implicit-of-the-signature","here":["A","B"],"written":"C"}"#,
     ),
     (
-        "data Vec (A : Type 0) : ℕ → Type 0 where\n  nil : Vec A zero\n  cons : (n : ℕ) → A → Vec A n → Vec A (suc n)\n\nt : Type 1\nt = let p = Vec.NoConfusion in Type 0\n",
+        "data Vec (A : Type 0) : ℕ → Type 0 where\n  nil : Vec A zero\n  cons : (n : ℕ) → A → Vec A n → Vec A (suc n)\n\nt : Type 1\nt = let p = Vec.set_by_fields in Type 0\n",
         "t",
         r#"{"code":"no-confusion-not-derived-for-an-indexed-family","sort":"Vec"}"#,
     ),

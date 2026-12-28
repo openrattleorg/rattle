@@ -6,6 +6,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import tempfile
@@ -51,15 +52,16 @@ try {
     // A fresh instance: the state starts over, but nothing is fetched again.
     if (lazy.shadowRoot.querySelector("button").textContent !== "Light") throw new Error("chunk kept old state");
     if (await requests() !== 1) throw new Error("settings.wasm fetched " + await requests() + " times");
-    document.body.textContent = "passed";
+    await fetch("result", {method: "POST", body: "passed"});
 } catch (error) {
-    document.body.textContent = error.stack;
+    await fetch("result", {method: "POST", body: error.stack});
 }
 </script>"""
 
 
 class Counting(SimpleHTTPRequestHandler):
     chunks = 0
+    results = queue.Queue()
 
     def do_GET(self):
         if self.path.startswith("/count?"):
@@ -74,6 +76,11 @@ class Counting(SimpleHTTPRequestHandler):
             Counting.chunks += 1
         super().do_GET()
 
+    def do_POST(self):
+        Counting.results.put(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        self.send_response(204)
+        self.end_headers()
+
     def log_message(self, *_):
         pass
 
@@ -81,8 +88,8 @@ class Counting(SimpleHTTPRequestHandler):
 def run(directory):
     site = directory / "site"
     site.mkdir()
-    build(HERE / "examples/shell.rs", site / "shell.wasm")
-    build(HERE / "examples/settings.rs", site / "settings.wasm")
+    build(HERE / "examples/shell.rt", site / "shell.wasm")
+    build(HERE / "examples/settings.rt", site / "settings.wasm")
     shell, settings = (site / "shell.wasm").read_bytes(), (site / "settings.wasm").read_bytes()
     if MARKER in shell or MARKER not in settings:
         raise SystemExit("the settings code must be in settings.wasm and not in shell.wasm")
@@ -99,19 +106,26 @@ def run(directory):
     Counting.extensions_map = handler.extensions_map
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/index.html"
+        # The page posts its result: --dump-dom with a budget of virtual time
+        # now and then printed the page before its fetches were done.
+        chrome = subprocess.Popen([browser(), "--headless", "--no-first-run", "--disable-background-networking",
+                                   f"--user-data-dir={directory / 'profile'}", url],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            url = f"http://127.0.0.1:{server.server_address[1]}/index.html"
-            result = subprocess.run([browser(), "--headless", "--dump-dom", "--no-first-run",
-                                     "--disable-background-networking", "--virtual-time-budget=10000",
-                                     f"--user-data-dir={directory / 'profile'}", url],
-                                    capture_output=True, timeout=60)
+            result = Counting.results.get(timeout=60)
+        except queue.Empty:
+            result = "no result within 60 seconds"
         finally:
+            chrome.kill()
+            chrome.wait()
             server.shutdown()
-    if result.returncode or b"<body>passed</body>" not in result.stdout:
-        raise SystemExit(result.stdout[:800] + result.stderr[-500:])
+    if result != "passed":
+        raise SystemExit(result)
     print(f"lazy chunk: shell {len(shell)} bytes, settings {len(settings)} bytes, fetched once, on first use")
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as work:
+    # Chrome's children may still write to its profile for a moment after it was killed.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
         run(Path(work))

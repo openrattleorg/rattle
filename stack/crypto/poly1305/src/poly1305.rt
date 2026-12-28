@@ -1,0 +1,236 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+// Poly1305 of poly1305.rt, with the contracts that Rattle proves: `bazel build //:poly1305` in
+// stack/crypto checks them against poly1305/specs/Lib.antt, which is RFC 8439, section 2.5.
+// Below this header, the file is the text that poly1305.rt has between its marks
+// `BEGIN poly1305/src/poly1305.rt` and `END poly1305/src/poly1305.rt`, once the clauses are taken
+// out; .github/scripts/proved_text.py checks that. Change both together.
+//
+// The code is in Rust's dialect, where an arithmetic overflow stops the program. So each contract
+// says what holds if the function returns, and none needs the bounds on the limbs that the module
+// doc of poly1305.rt gives: those bounds are why the code never stops, which is not proved here.
+
+ghost { from std.List use [], ◌++◌ };
+
+/// Bytes in a one-time key: `r` (16) then `s` (16).
+pub const KEY_LEN: usize = 32;
+/// Bytes in a tag.
+pub const TAG_LEN: usize = 16;
+/// Bytes in a block of the message.
+const BLOCK: usize = 16;
+
+const M: u64 = (1 << 26) - 1;
+/// The 1 bit above a full 16-byte block, which is bit 128 = bit 24 of limb 4.
+const BLOCK_BIT: u64 = 1 << 24;
+/// The bits of `r` that RFC 8439 section 2.5 keeps (a clamp): the top four bits
+/// of bytes 3, 7, 11 and 15 and the bottom two bits of bytes 4, 8 and 12 are 0.
+const CLAMP: u128 = 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
+
+type Limbs = [u64; 5];
+
+/// Splits a number below 2^130 into limbs of 26 bits.
+fn limbs(t: u128) -> Limbs
+    ensures { specs.value result ≡ t }
+    ensures bounds { specs.Reduced result }
+{
+    [
+        (t as u64) & M,
+        ((t >> 26) as u64) & M,
+        ((t >> 52) as u64) & M,
+        ((t >> 78) as u64) & M,
+        (t >> 104) as u64,
+    ]
+}
+
+/// `a * r mod p`, not yet carried. `r` limbs must be below 2^26.
+fn mul(a: &Limbs, r: &Limbs) -> Limbs
+    ensures { specs.value result % specs.P ≡ specs.value a.now * specs.value r.now % specs.P }
+{
+    // 5 * r_j, for the terms that pass 2^130.
+    let s = [0, 5 * r[1], 5 * r[2], 5 * r[3], 5 * r[4]];
+    [
+        a[0] * r[0] + a[1] * s[4] + a[2] * s[3] + a[3] * s[2] + a[4] * s[1],
+        a[0] * r[1] + a[1] * r[0] + a[2] * s[4] + a[3] * s[3] + a[4] * s[2],
+        a[0] * r[2] + a[1] * r[1] + a[2] * r[0] + a[3] * s[4] + a[4] * s[3],
+        a[0] * r[3] + a[1] * r[2] + a[2] * r[1] + a[3] * r[0] + a[4] * s[4],
+        a[0] * r[4] + a[1] * r[3] + a[2] * r[2] + a[3] * r[1] + a[4] * r[0],
+    ]
+}
+
+/// Moves the bits above 26 of each limb to the next one, and the bits above 2^130
+/// (times 5, since `2^130 = 5 mod p`) to limb 0. The value mod `p` is unchanged.
+fn carry(h: &mut Limbs)
+    ensures { specs.value h.new % specs.P ≡ specs.value h.old % specs.P }
+    ensures bounds { specs.Carried h.new }
+    ensures again { specs.Carried h.old → specs.Reduced h.new }
+{
+    let mut c = 0;
+    for limb in h.iter_mut() {
+        *limb += c;
+        c = *limb >> 26;
+        *limb &= M;
+    }
+    h[0] += 5 * c;
+    c = h[0] >> 26;
+    h[0] &= M;
+    h[1] += c;
+}
+
+/// The one number in `0..p` that is equal to `h` mod `p`, as limbs below 2^26,
+/// without a branch on `h`. The input limbs must be below `2^26 + 2^11`.
+fn freeze(mut h: Limbs) -> Limbs
+    ensures { specs.value result ≡ specs.value h % specs.P }
+    ensures bounds { specs.Reduced result }
+{
+    // The first pass leaves all limbs at most M, except limb 1 which may be one
+    // more. The second ends all limbs at most M: a wrap past 2^130 can only
+    // happen if limbs 1 to 4 were all M, and then they are 0 after it.
+    carry(&mut h);
+    carry(&mut h);
+    // g = h + 5. If h >= p = 2^130 - 5, then g >= 2^130 and its limb 4 reaches
+    // bit 26: that bit is `ge`. Then h - p is g without that bit. Otherwise h
+    // stays. `ge` is 0 or 1 and is turned into a mask, never into a branch.
+    let mut g = [0u64; 5];
+    let mut c = 5;
+    for i in 0..5 {
+        g[i] = h[i] + c;
+        c = g[i] >> 26;
+        g[i] &= M;
+    }
+    let mask = 0u64.wrapping_sub(c);
+    let mut out = [0u64; 5];
+    for i in 0..5 {
+        out[i] = (h[i] & !mask) | (g[i] & mask);
+    }
+    out
+}
+
+/// An unfinished Poly1305 computation. Feed it the message with [`update`] in
+/// any pieces, then call [`finish`].
+///
+/// [`update`]: Poly1305::update
+/// [`finish`]: Poly1305::finish
+pub struct Poly1305 {
+    r: Limbs,
+    s: u128,
+    h: Limbs,
+    buf: [u8; BLOCK],
+    used: usize,
+}
+
+impl Poly1305 {
+    /// Starts a computation with a one-time key (`r` then `s`). `r` is clamped here.
+    pub fn new(key: &[u8; KEY_LEN]) -> Poly1305
+        ensures { specs.Holds key.now result.r result.s result.h result.buf result.used [] }
+    {
+        let mut r = [0u8; 16];
+        let mut s = [0u8; 16];
+        r.copy_from_slice(&key[..16]);
+        s.copy_from_slice(&key[16..]);
+        Poly1305 {
+            r: limbs(u128::from_le_bytes(r) & CLAMP),
+            s: u128::from_le_bytes(s),
+            h: [0; 5],
+            buf: [0; BLOCK],
+            used: 0,
+        }
+    }
+
+    /// `h = (h + m) * r` for one block `m`, where `top` is the bit above the block.
+    fn block(&mut self, m: &[u8; BLOCK], top: u64)
+        ensures {
+            (self.new.r ≡ self.old.r) × (self.new.s ≡ self.old.s) × (self.new.buf ≡ self.old.buf)
+            × (self.new.used ≡ self.old.used)
+            × (specs.value self.new.h % specs.P
+                ≡ (specs.value self.old.h + specs.le_bytes_to_num m.now + top * 2 ^ 104) * specs.value self.old.r % specs.P)
+        }
+    {
+        let mut a = limbs(u128::from_le_bytes(*m));
+        a[4] += top;
+        for (x, y) in a.iter_mut().zip(self.h) {
+            *x += y;
+        }
+        self.h = mul(&a, &self.r);
+        carry(&mut self.h);
+    }
+
+    /// Adds `data` to the message.
+    pub fn update(&mut self, mut data: &[u8])
+        ensures {
+            (key m : List ℕ) → specs.Holds key self.old.r self.old.s self.old.h self.old.buf self.old.used m
+            → specs.Holds key self.new.r self.new.s self.new.h self.new.buf self.new.used (m ++ data.now)
+        }
+    {
+        if self.used > 0 {
+            let take = (BLOCK - self.used).min(data.len());
+            self.buf[self.used..self.used + take].copy_from_slice(&data[..take]);
+            self.used += take;
+            data = &data[take..];
+            if self.used < BLOCK {
+                return;
+            }
+            let full = self.buf;
+            self.block(&full, BLOCK_BIT);
+            self.used = 0;
+        }
+        let mut blocks = data.chunks_exact(BLOCK);
+        for chunk in blocks.by_ref() {
+            let mut m = [0u8; BLOCK];
+            m.copy_from_slice(chunk);
+            self.block(&m, BLOCK_BIT);
+        }
+        let rest = blocks.remainder();
+        self.buf[..rest.len()].copy_from_slice(rest);
+        self.used = rest.len();
+    }
+
+    /// Ends the message with zeros up to the next multiple of 16 bytes, as the
+    /// AEAD construction does (RFC 8439 section 2.8). The zeros are part of the
+    /// message here: they make a full block. Does nothing at a block boundary.
+    pub fn pad_to_block(&mut self)
+        ensures {
+            (key m : List ℕ) → specs.Holds key self.old.r self.old.s self.old.h self.old.buf self.old.used m
+            → specs.Holds key self.new.r self.new.s self.new.h self.new.buf self.new.used (m ++ specs.pad16 m)
+        }
+    {
+        if self.used > 0 {
+            let zeros = [0u8; BLOCK];
+            self.update(&zeros[..BLOCK - self.used]);
+        }
+    }
+
+    /// The tag of everything given to [`update`](Poly1305::update).
+    pub fn finish(mut self) -> [u8; TAG_LEN]
+        ensures {
+            (key m : List ℕ) → specs.Holds key self.r self.s self.h self.buf self.used m
+            → result ≡ specs.poly1305_mac m key
+        }
+    {
+        if self.used > 0 {
+            // The last, short block: a 1 byte after the data, zeros after that,
+            // and no bit above the block.
+            let mut m = [0u8; BLOCK];
+            m[..self.used].copy_from_slice(&self.buf[..self.used]);
+            m[self.used] = 1;
+            self.block(&m, 0);
+        }
+        let h = freeze(self.h);
+        // h < 2^130; only its low 128 bits are added to s, modulo 2^128. Bits
+        // above 127 fall off the left of the u128 shifts.
+        let mut t = 0u128;
+        for (i, limb) in h.iter().enumerate() {
+            t = t.wrapping_add(u128::from(*limb) << (26 * i));
+        }
+        t.wrapping_add(self.s).to_le_bytes()
+    }
+}
+
+/// The tag of `msg` under a one-time `key`.
+pub fn mac(key: &[u8; KEY_LEN], msg: &[u8]) -> [u8; TAG_LEN]
+    ensures { result ≡ specs.poly1305_mac msg.now key.now }
+{
+    let mut p = Poly1305::new(key);
+    p.update(msg);
+    p.finish()
+}

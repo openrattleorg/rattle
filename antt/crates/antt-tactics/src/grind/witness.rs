@@ -32,6 +32,34 @@ const DEEP: u32 = 8;
 /// The least share for values in the try of a premise, so that the shares of records inside records do not dwindle.
 const LEAST: u64 = 8_000;
 
+/// Where a constructed record value is delivered once all of its fields are filled.
+enum RecordInto<'a> {
+    Outer {
+        it: St,
+        done: &'a Filled,
+    },
+    Parent {
+        parent: &'a RecordInto<'a>,
+        field: St,
+        holes: &'a [Val],
+        done: &'a Filled,
+        head: Val,
+        labels: antt_values::Labels,
+    },
+}
+
+impl RecordInto<'_> {
+    fn outer_st(&self) -> St {
+        let mut into: &RecordInto<'_> = self;
+        loop {
+            match into {
+                RecordInto::Outer { it, .. } => return *it,
+                RecordInto::Parent { parent, .. } => into = parent,
+            }
+        }
+    }
+}
+
 undone! {
     pub struct Witnesses {
         /// for each record that is a goal, the first fields, which need no guess
@@ -712,9 +740,55 @@ impl Search<'_, '_, '_> {
         all
     }
 
+    fn later_for_into(&mut self, into: &RecordInto<'_>, rec_val: Val) -> Vec<Later> {
+        // a loop, since records can lie in records as deep as the text says
+        let (mut into, mut rec_val, mut found) = (into, rec_val, Vec::new());
+        while let RecordInto::Parent {
+            parent,
+            holes,
+            done,
+            head,
+            labels,
+            ..
+        } = into
+        {
+            let j = done.values.len();
+            let vals: Vec<Val> = (0..holes.len())
+                .map(|i| {
+                    if i < j {
+                        done.values[i]
+                    } else if i == j {
+                        rec_val
+                    } else {
+                        holes[i]
+                    }
+                })
+                .collect();
+            let parent_val = self.tc.m.record_value(*labels, &vals);
+            let mut todo = Vec::new();
+            let tele = self.tc.m.tele(*head, FIELDS);
+            for m in (j + 1..tele.len()).rev() {
+                self.toil(1);
+                let x = (m - 1 - j) as u32;
+                if self.tc.m.terms.mentions(tele[m], x, x + 1) {
+                    let earlier = |_: &mut _, i| vals[i];
+                    let ty = self.tc.m.entry_type(*head, FIELDS, m, earlier);
+                    todo.push((self.stated(ty), true, 0));
+                }
+            }
+            found.extend(self.expand_later(todo));
+            into = parent;
+            rec_val = parent_val;
+        }
+        if let RecordInto::Outer { it, done } = into {
+            found.extend(self.later(*it, &done.values, rec_val));
+        }
+        found
+    }
+
     fn later_in_record(
         &mut self,
-        (it, done): (St, &Filled),
+        into: &RecordInto<'_>,
         r_head: Val,
         r_holes: &[Val],
         r_labels: antt_values::Labels,
@@ -737,8 +811,40 @@ impl Search<'_, '_, '_> {
             }
         }
         let mut found = self.expand_later(todo);
-        found.extend(self.later(it, &done.values, rec_val));
+        found.extend(self.later_for_into(into, rec_val));
         found
+    }
+
+    fn finish_record(
+        &mut self,
+        into: &RecordInto<'_>,
+        rec_val: Val,
+        rec_pf: P,
+        at: Moment,
+    ) -> Try<P> {
+        match into {
+            RecordInto::Outer { it, done } => {
+                let mut next = (*done).clone();
+                next.values.push(rec_val);
+                next.proofs.push(rec_pf);
+                match self.fill(*it, next, Some(at))? {
+                    Ok(p) => Ok(p),
+                    Err(_) => Err(Stop::Outside(Outside::ValueToBeFound)),
+                }
+            }
+            RecordInto::Parent {
+                parent,
+                field,
+                holes,
+                done,
+                ..
+            } => {
+                let mut next = (*done).clone();
+                next.values.push(rec_val);
+                next.proofs.push(rec_pf);
+                self.fill_record_into(parent, *field, holes, next, at)
+            }
+        }
     }
 
     /// Builds a value of a record type field by field, substituting the partial record into the outer goal's later fields.
@@ -747,11 +853,25 @@ impl Search<'_, '_, '_> {
         outer: (St, &Filled),
         field: St,
         r_holes: &[Val],
+        r_done: Filled,
+        at: Moment,
+    ) -> Try<P> {
+        let into = RecordInto::Outer {
+            it: outer.0,
+            done: outer.1,
+        };
+        self.fill_record_into(&into, field, r_holes, r_done, at)
+    }
+
+    fn fill_record_into(
+        &mut self,
+        into: &RecordInto<'_>,
+        field: St,
+        r_holes: &[Val],
         mut r_done: Filled,
         at: Moment,
     ) -> Try<P> {
         self.descend();
-        let (it, done) = outer;
         let (r_head, r_ty) = (self.former(field), self.ty(field));
         let (r_tele, r_labels) = (self.tc.m.tele(r_head, FIELDS), self.tc.m.labels(r_head));
         let n = r_tele.len();
@@ -764,7 +884,7 @@ impl Search<'_, '_, '_> {
                 .entry_type(r_head, FIELDS, j, |_, i| r_done.values[i]);
             let f_field = self.stated(f_ty);
             let f_hole = r_holes[j].some().map(|x| self.read(x, Val::NONE));
-            let f_later = self.later_in_record(outer, r_head, r_holes, r_labels, &r_done);
+            let f_later = self.later_in_record(into, r_head, r_holes, r_labels, &r_done);
             let kind = self.kind_of_field(f_field, f_hole, &f_later)?;
             let told = match kind {
                 Field::Proved => f_hole.and_then(|_| self.carried_by_a_pair(f_field)),
@@ -772,17 +892,53 @@ impl Search<'_, '_, '_> {
             };
             let value = match (kind, told) {
                 (Field::Proved, None) => {
-                    let p = self.prove_unless_it_failed(f_field)?;
-                    r_done.proofs.push(p);
-                    r_done
-                        .values
-                        .push(f_hole.map_or(Val::STAR, |_| self.as_value(p, f_ty)));
-                    continue;
+                    let try_rec =
+                        !self.witnesses.brief.0 && f_hole.is_some() && self.is_open_record(f_field);
+                    if !try_rec {
+                        let p = self.prove_unless_it_failed(f_field)?;
+                        r_done.proofs.push(p);
+                        r_done
+                            .values
+                            .push(f_hole.map_or(Val::STAR, |_| self.as_value(p, f_ty)));
+                        continue;
+                    }
+                    let proved = self.a_try(u64::MAX, |s| {
+                        let p = s.prove_unless_it_failed(f_field)?;
+                        let mut next = r_done.clone();
+                        next.proofs.push(p);
+                        next.values.push(s.as_value(p, f_ty));
+                        s.fill_record_into(into, field, r_holes, next, at)
+                    });
+                    match proved {
+                        Ok(p) => return Ok(p),
+                        Err(Stop::Count(count)) if count != Count::Instances => {
+                            return Err(Stop::Count(count));
+                        }
+                        Err(_) => {
+                            let sub_head = self.former(f_field);
+                            let sub_holes = self.record_holes(sub_head);
+                            let parent = RecordInto::Parent {
+                                parent: into,
+                                field,
+                                holes: r_holes,
+                                done: &r_done,
+                                head: r_head,
+                                labels: r_labels,
+                            };
+                            return self.fill_record_into(
+                                &parent,
+                                f_field,
+                                &sub_holes,
+                                Filled::default(),
+                                at,
+                            );
+                        }
+                    }
                 }
                 (_, Some(t)) if self.is_of_type(t, f_ty) => self.shown(t),
                 _ => {
                     return self.guess_record_field(
-                        outer,
+                        into,
                         field,
                         r_holes,
                         r_done,
@@ -797,19 +953,13 @@ impl Search<'_, '_, '_> {
         }
         let rec_val = self.tc.m.record_value(r_labels, &r_done.values);
         let rec_pf = self.pf(Pf::Rec(r_labels, r_done.proofs.into()), Of::Type(r_ty));
-        let mut next = done.clone();
-        next.values.push(rec_val);
-        next.proofs.push(rec_pf);
-        match self.fill(it, next, Some(at))? {
-            Ok(p) => Ok(p),
-            Err(_) => Err(Stop::Outside(Outside::ValueToBeFound)),
-        }
+        self.finish_record(into, rec_val, rec_pf, at)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn guess_record_field(
         &mut self,
-        outer: (St, &Filled),
+        into: &RecordInto<'_>,
         field: St,
         r_holes: &[Val],
         r_done: Filled,
@@ -817,8 +967,9 @@ impl Search<'_, '_, '_> {
         f_later: &[Later],
         at: Moment,
     ) -> Try<P> {
+        let outer_st = into.outer_st();
         let f_ty = self.ty(f_field);
-        let all = self.candidates((outer.0, f_field), f_hole, f_later, at)?;
+        let all = self.candidates((outer_st, f_field), f_hole, f_later, at)?;
         for (n, brief) in all {
             let value = self.shown(n);
             let mut more = r_done.clone();
@@ -828,13 +979,34 @@ impl Search<'_, '_, '_> {
             let rest = |s: &mut Self| {
                 s.witnesses.brief.0 |= brief;
                 if brief {
-                    s.witnesses.after_a_constant.insert(outer.0);
+                    s.witnesses.after_a_constant.insert(outer_st);
                 }
-                s.fill_record(outer, field, r_holes, more, at)
+                s.fill_record_into(into, field, r_holes, more, at)
             };
             match self.a_try(share, rest) {
                 Ok(p) => return Ok(p),
                 Err(Stop::Count(count)) if !brief && count != Count::Instances => {
+                    return Err(Stop::Count(count));
+                }
+                _ => {}
+            }
+        }
+        if !self.witnesses.brief.0 && f_hole.is_some() && self.is_open_record(f_field) {
+            let r_head = self.former(field);
+            let r_labels = self.tc.m.labels(r_head);
+            let sub_head = self.former(f_field);
+            let sub_holes = self.record_holes(sub_head);
+            let parent = RecordInto::Parent {
+                parent: into,
+                field,
+                holes: r_holes,
+                done: &r_done,
+                head: r_head,
+                labels: r_labels,
+            };
+            match self.fill_record_into(&parent, f_field, &sub_holes, Filled::default(), at) {
+                Ok(p) => return Ok(p),
+                Err(Stop::Count(count)) if count != Count::Instances => {
                     return Err(Stop::Count(count));
                 }
                 _ => {}

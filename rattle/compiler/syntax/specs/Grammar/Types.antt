@@ -9,8 +9,8 @@ from Rattle.syntax.specs.Ast use Ast, Sort
 from Rattle.syntax.specs.Grammar.Words use
     abi, at_literal, at_name, at_path, at_plain_path, borrow_access, const_or_mut, lifetime, name
 from Rattle.syntax.specs.Lookahead use
-    Test, at, at_block, at_byte, at_clause, at_word, holds, next, non, second, second_is, ◌and◌,
-    ◌or◌
+    Test, after_token, at, at_block, at_byte, at_clause, at_word, holds, next, non, second,
+    second_is, ◌and◌, ◌or◌
 from Rattle.syntax.specs.Notation use
     Rule, any_token, bytes, each_after, fail, flag, fragment, group, is, its_kind, just, list,
     optional, repeat, separator, token, until, when, while, ◌<·◌, ◌>>=◌, ◌~◌, ◌·◌, ◌⇒◌, ◌⇛◌, ◌∣◌
@@ -59,6 +59,9 @@ binder =
 abbrev pub at_logic : Test
 at_logic = at_word (codes "logic") and second_is Identifier
 
+-- Where a bound may start: after the `:` of a list, after `impl` or `dyn`, and after a `+`. Only a
+-- bound can stand there, so `spec`, `always` and the other words that start a clause in a signature
+-- are names, as in Rust.
 abbrev pub at_bound : Test
 at_bound =
     at Lifetime
@@ -66,7 +69,17 @@ at_bound =
     or next "?"
     or next "for" and non (second_is Quoted)
     or next "use" and second "<"
-    or at_plain_path and non at_clause and non at_logic
+    or at_plain_path and non at_logic
+
+-- Where a bound would start, if a `+` had stood before it. After a whole bound, a clause starts
+-- here instead, as in `fn f() -> impl Tr always { .. } { .. }`: a clause can follow a bound, and a
+-- bound cannot follow a bound. So the word ends the list only here, and only if a clause can start.
+abbrev pub at_bound_without_plus : Test
+at_bound_without_plus = at_bound and non at_clause
+
+-- A `+` and a bound after it.
+abbrev pub at_plus_bound : Test
+at_plus_bound = next "+" and λ input. at_bound (after_token input)
 
 abbrev pub captures : Rule (List Text)
 captures =
@@ -85,8 +98,15 @@ bound =
     ∣ "(" ⇒ trait_bound ~ ")"
     ∣ trait_bound
 
+-- The first bound, and the others, each after a `+`. A `+` with no bound after it ends the list.
 unfoldable pub bounds : Rule (Ast (Sort.many Sort.bound))
-bounds = while at_bound (bound <· separator "+" (non at_bound))
+bounds =
+    when at_bound (
+      is Ast.cons
+      · bound
+      · while at_plus_bound (just <· any_token · bound)
+      <· separator "+" (non at_bound_without_plus))
+    ∣ is Ast.nil
 
 unfoldable pub argument : Rule (Ast Sort.argument)
 argument =

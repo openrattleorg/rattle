@@ -1,0 +1,61 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `wrong CASE` calls Windows in a way that the model does not cover, so that `win-trace` has to stop at the call.
+
+#![dialect(Rust)]
+
+use std::env;
+use std::os::windows::kernel32::{CloseHandle, CreateFileW, FlushFileBuffers, SetFilePointerEx, WaitForSingleObject};
+use std::os::windows::kernel32::CreateWaitableTimerExW;
+use std::ptr::null_mut;
+use std::thread;
+use std::time::Duration;
+
+const READ_AND_WRITE: u32 = 0xC000_0000;
+const ALWAYS: u32 = 4;
+const OVERLAPPED: u32 = 0x4000_0000;
+
+/// A file with the name `w` in the folder that the program runs in.
+fn open(flags: u32) -> usize {
+    let name = [b'w' as u16, 0];
+    unsafe { CreateFileW(name.as_ptr(), READ_AND_WRITE, 7, null_mut(), ALWAYS, flags, 0) }
+}
+
+fn main() {
+    let case = env::args().nth(1).unwrap_or_default();
+    match case.as_str() {
+        "none" => {
+            let file = open(0);
+            unsafe { CloseHandle(file) };
+        }
+        "closed-twice" => {
+            let file = open(0);
+            unsafe { CloseHandle(file) };
+            unsafe { CloseHandle(file) };
+        }
+        "used-after-close" => {
+            let file = open(0);
+            unsafe { CloseHandle(file) };
+            unsafe { FlushFileBuffers(file) };
+        }
+        "bad-method" => {
+            let file = open(0);
+            unsafe { SetFilePointerEx(file, 0, null_mut(), 9) };
+        }
+        "overlapped" => {
+            open(OVERLAPPED);
+        }
+        // The main thread closes a timer that another thread still waits for.
+        "closed-under-a-wait" => {
+            let timer = unsafe { CreateWaitableTimerExW(null_mut(), null_mut(), 0, 0x1F_0003) };
+            let waiting = thread::spawn(move || {
+                unsafe { WaitForSingleObject(timer, 300) };
+            });
+            thread::sleep(Duration::from_millis(100));
+            unsafe { CloseHandle(timer) };
+            waiting.join().expect("join");
+        }
+        _ => println!("usage: wrong none | closed-twice | used-after-close | bad-method | overlapped | closed-under-a-wait"),
+    }
+}

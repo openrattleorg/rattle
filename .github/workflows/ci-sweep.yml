@@ -1,14 +1,23 @@
-# Cancels the workflow runs nobody waits for, so the queue for the 20 free
-# runners cannot grow without end (#793). .github/scripts/ci_queue.py says
-# which: runs of a closed pull request or of a commit that is no longer a
+# Cancels the workflow runs nobody waits for, so the queue for the free
+# runners cannot grow without end (#793). GC.yaml is the policy and
+# .github/scripts/ci_queue.py the collector; it cancels runs of a closed pull request or of a commit that is no longer a
 # pull request's head, runs on main that have not started while a newer one
-# waits, and runs on a branch with no open pull request. It also reaches the
-# runs that no file here controls (code scanning starts one per pull request
-# and one per push to main).
+# waits, and gates of a branch with no open pull request. It also reaches the
+# runs that no file here controls (code scanning's default setup), and it
+# deletes the caches of pull requests no longer open. The owner's Mac runs the
+# same collector every five minutes, so the queue is swept even when this job
+# itself waits for a runner.
 #
-# It runs when a pull request closes (pr-closed.yml starts it) and every ten
-# minutes. One sweep runs and at most one waits, so the sweep itself never
-# fills the queue.
+# It runs when a pull request closes (pr-closed.yml starts it), when a test
+# run ends, and every ten minutes. One sweep runs and at most one waits, so
+# the sweep itself never fills the queue.
+#
+# The same job then shares the machines out (.github/ci-budget.yaml,
+# .github/scripts/ci_slots.py pump): it starts the test runs that wait for a
+# slot, in a fair order, and the landing gate of pull requests whose tests
+# passed, and it cancels a pusher's runs beyond their share. So it also runs
+# when a test run ends and a slot comes free. Last it keeps the issue
+# "Merging has stalled" (ci_slots.py watch).
 #
 # It has no pull_request trigger and checks out main only: a pull request is
 # read as API data, never as files.
@@ -17,9 +26,11 @@ name: ci-sweep
 on:
   schedule:
     - cron: "3-59/10 * * * *"
+  # pr-closed when it starts, antt when it ends. One `workflow_run` holds
+  # both lists, so the job's `if` drops the two other pairs on no machine.
   workflow_run:
-    workflows: [pr-closed]
-    types: [requested]
+    workflows: [pr-closed, antt]
+    types: [requested, completed]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -29,19 +40,24 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ci-sweep
-  cancel-in-progress: false
-
 jobs:
   sweep:
     name: cancel the runs nobody waits for
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.name == 'pr-closed') == (github.event.action == 'requested')
+    # On the job, not the workflow: a run the `if` drops must not take the
+    # waiting place of one that would have swept.
+    concurrency:
+      group: ci-sweep
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       actions: write
       pull-requests: read
+      issues: write   # the one issue "Merging has stalled"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,3 +69,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python3 -B .github/scripts/ci_queue.py sweep
+      - name: Start the runs that wait for a slot, in a fair order
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python3 -B .github/scripts/ci_slots.py pump
+      - name: Open an issue when green pull requests wait and nothing merges
+        if: ${{ !cancelled() && github.event_name != 'workflow_run' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python3 -B .github/scripts/ci_slots.py watch

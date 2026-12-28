@@ -171,6 +171,9 @@ build_low "${low/'{ 2 }'/'{ 12 }'}"
 rebuild 16
 build_low "${low/'{ 3 }'/'{ 23 }'}"
 rebuild 26
+# Only the generic body changes this time.
+build_low "$low"
+rebuild 6
 wider=${low/'pub it: u8'/'pub first: u64, pub it: u8'}
 build_low "${wider/'it: 1'/'first: 0, it: 31'}"
 rebuild 36
@@ -230,6 +233,14 @@ sleep 5
 rebuild 52
 printf 6 > digit
 rebuild 54
+
+# include_bytes! takes bytes that are no text, and changes with its file too.
+printf '\377\000\042' > raw
+program 'fn main() -> u8 { let it = include_bytes!("raw"); it[0] - it[2] - it.len() as u8 + it[1] }' 218
+sleep 5
+rebuild 218
+printf '\376\000\042' > raw
+rebuild 217
 
 # The executable is running, or has become a link to a file, which stays as it was.
 echo '#![dialect(Rust)] use core::hint::black_box; fn main() -> u8 { while black_box(true) {} 60 }' > app.rt

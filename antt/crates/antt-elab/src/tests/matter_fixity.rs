@@ -130,6 +130,11 @@ const ROWS: &[(&str, &str)] = &[
         "infix 3 √◌\n√◌ : ℕ → ℕ\n√◌ a = a\n\ninfix 4 √◌∶◌\n√◌∶◌ : ℕ → ℕ → ℕ\n√◌∶◌ a b = a\n\nt : ℕ\nt = √ zero\n",
         r#"{"code":"first-name-part-shared-but-not-a-level","first":"√◌","first_level":3,"other":"√◌∶◌","other_level":4}"#,
     ),
+    // (the block of `◌!◌` hides it, and `◌!` begins alike)
+    (
+        "infixr 4 ◌!◌\n◌!◌ : ℕ → ℕ → ℕ\n◌!◌ a b = b\n  where\n  k : ℕ\n  k = zero !\n",
+        r#"{"code":"first-name-part-shared-with-a-hidden-operator","hidden":{"fixity":{"assoc":{"form":"right"},"level":4},"operator":"◌!◌"},"used":{"fixity":{"assoc":{"form":"left"},"level":9},"operator":"◌!"}}"#,
+    ),
     (
         "t : ℕ\nt = zero ∘ zero\n",
         r#"{"code":"operator-with-no-fixity-in-scope","could_be_declared":{"form":"where-it-is-declared"},"operator":"◌∘◌"}"#,
@@ -234,6 +239,7 @@ const SAYS: &[&str] = &[
     "`◌⊢◌` and `◌⊢◌∶◌` share their first name part but not a fixity; give them the same fixity, or apply one of them prefix (`◌⊢◌∶◌ x y z`)",
     "`◌⊢◌` and `◌⊢◌∶◌` share their first name part but not a fixity; give them the same fixity, or apply one of them prefix (`◌⊢◌∶◌ x y z`)",
     "`√◌` and `√◌∶◌` share their first name part but not a level; give them one, or apply one prefix",
+    "`◌!` and `◌!◌` share their first name part but not a fixity, and `◌!◌` is hidden here; give them the same fixity, or apply `◌!` prefix (`◌! x`)",
     "`◌∘◌` is used as an operator but no fixity for it is in scope; declare one where it is declared (`infixl 20 ◌∘◌`, say) or apply it prefix (`◌∘◌ x y`)",
     "`◌‼` is used as an operator but no fixity for it is in scope; declare one where it is declared (`infixl 20 ◌‼`, say) or apply it prefix (`◌‼ x`)",
     "`◌⟨◌⟩◌` is used as an operator but no fixity for it is in scope; declare one where it is declared (`infixl 20 ◌⟨◌⟩◌`, say) or apply it prefix (`◌⟨◌⟩◌ x y z`)",

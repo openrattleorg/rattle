@@ -9,7 +9,7 @@ setlocal enabledelayedexpansion
 echo == exports
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0exports.ps1" "%~1\imports.txt"
 echo exit=!errorlevel!
-for %%p in (each_dll args std_use unused pointer table declared_unknown) do (
+for %%p in (each_dll args std_use unused pointer table declared_unknown system) do (
   echo == %%p
   "%~1\%%p.exe" 2>&1
   echo exit=!errorlevel!

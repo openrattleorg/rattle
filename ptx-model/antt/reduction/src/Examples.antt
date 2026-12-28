@@ -1,0 +1,119 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXReduction.Model use
+    Access, Cells, Orders, Space, State, output, run-phase, run-reduction, run-rounds, visible
+from PTXReduction.Model.Phase use combine, missing-initial-barrier, publish
+from PTXReduction.Model.RoundOrders use done, more
+from PTXReduction.Model.Space use input-space, output-space, shared-space
+from PTXReduction.Statement use Ready
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev same-space : Space → Space → Bool
+same-space input-space input-space = true
+same-space shared-space shared-space = true
+same-space output-space output-space = true
+same-space _ _ = false
+
+abbrev conflict : Access → Access → Bool
+conflict a b = cond (eqb a.lane b.lane) false (
+    cond (same-space a.space b.space) (cond (eqb a.word b.word) (cond a.write true b.write) false)
+      false)
+
+abbrev find-with : Access → List Access → Option Access
+find-with a [] = none
+find-with a (b ∷ rest) = cond (conflict a b) (some b) (find-with a rest)
+
+abbrev find-conflict : List Access → Option (Access × Access)
+find-conflict [] = none
+find-conflict (a ∷ rest) = elim (find-with a rest) [
+  | none ↦ find-conflict rest
+  | some b ↦ some (a, b)
+]
+
+abbrev race-verdict : ℕ → List (List Access) → Option ℕ
+race-verdict result [] = some result
+race-verdict result (events ∷ rest) = elim (find-conflict events) [
+  | none ↦ race-verdict result rest
+  | some _ ↦ none
+]
+
+abbrev numbers : Cells ℕ
+numbers i = i + 1
+
+abbrev zeroes : Cells ℕ
+zeroes _ = zero
+
+abbrev serial : ℕ → ℕ → List ℕ
+serial lane zero = []
+serial lane (suc rest) = lane ∷ serial lane rest
+
+abbrev waves : ℕ → List ℕ
+waves zero = []
+waves (suc rest) = 3 ∷ 1 ∷ 0 ∷ 2 ∷ waves rest
+
+abbrev orders-four : Orders 2
+orders-four = record {
+  init = waves 3;
+  rounds = more (waves 5) (more (waves 5) done);
+  last = waves 3;
+}
+
+pub four-lanes : (run-reduction (λ x y. x + y) numbers zeroes 0 2 orders-four).0 ≡ 10
+four-lanes = refl
+
+pub four-lanes-accepted :
+    let result = run-reduction (λ x y. x + y) numbers zeroes 0 2 orders-four in
+    race-verdict result.0 result.1 ≡ some 10
+four-lanes-accepted = refl
+
+abbrev uneven : List ℕ
+uneven = serial 1 5 ++ serial 0 2 ++ (2 ∷ 3 ∷ serial 0 3)
+
+pub tree-keeps-operand-order :
+    (run-reduction
+      (λ x y. 10 * x + y)
+      numbers zeroes 0 2
+      (record { init = waves 3; rounds = more uneven (more (waves 5) done); last = waves 3 })).0
+    ≡ 154
+tree-keeps-operand-order = refl
+
+pub an-idle-lane-must-arrive : Ready 4 (combine 2) (serial 0 5 ++ serial 1 5 ++ [ 2 ]) → ⊥
+an-idle-lane-must-arrive ready = omega (ready.1 3 omega)
+
+pub one-lane :
+    (run-reduction
+      (λ x y. x + y)
+      (λ _. 42)
+      zeroes 0 0
+      (record { init = serial 0 3; rounds = done; last = serial 0 3 })).0
+    ≡ 42
+one-lane = refl
+
+abbrev missing : State ℕ
+missing =
+    run-phase (λ x y. x + y) numbers zeroes (missing-initial-barrier 2)
+      (serial 1 7 ++ serial 3 3 ++ serial 0 7 ++ serial 2 3)
+
+abbrev bad-output : ℕ
+bad-output =
+    let rounds =
+      run-rounds (λ x y. x + y) numbers 1 (more (waves 5) done) (visible zeroes missing) in
+    output 0 (run-phase (λ x y. x + y) numbers rounds.0 publish (waves 3))
+
+pub missing-barrier-reads-stale : bad-output ≡ 3
+missing-barrier-reads-stale = refl
+
+pub missing-barrier-conflict :
+    find-conflict missing.trace
+    ≡ some (record { lane = 2; space = shared-space; word = 2; write = true },
+        record { lane = 0; space = shared-space; word = 2; write = false })
+missing-barrier-conflict = refl
+
+pub missing-barrier-refused : race-verdict bad-output [ missing.trace ] ≡ none
+missing-barrier-refused = refl

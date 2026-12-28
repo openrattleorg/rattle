@@ -242,6 +242,41 @@ fn no_axiom_hides_behind_its_name() {
 }
 
 #[test]
+fn a_gnu_index_can_precede_the_name_table_or_the_files() {
+    let dir = Scratch::new("index");
+    let good = forged("M", TRUE, "");
+    let long = b"long-module-name.oantt/\nrests/a-long-name.oantt/\n";
+    for (name, index) in [("/", &[0; 4][..]), ("/SYM64/", &[0; 8][..])] {
+        let plain = archive(&[(name, index), ("M.oantt/", &good)]);
+        ends(&[&dir.put("plain.a", plain)], 0, &["1 module checked"]);
+        // Only a reader that resolves the second long name can pass over it.
+        let named = archive(&[(name, index), ("//", long), ("/0", &good), ("/24", b"x")]);
+        ends(
+            &[&dir.put("named.a", named)],
+            0,
+            &["1 module checked", "not read: 1 other member"],
+        );
+    }
+}
+
+#[test]
+fn a_gnu_index_cannot_hide_a_checked_file_or_follow_another_member() {
+    let dir = Scratch::new("misplaced-index");
+    let good = forged("M", TRUE, "");
+    for name in ["/", "/SYM64/"] {
+        for members in [
+            vec![(name, &good[..]), ("M.oantt/", &good)],
+            vec![("M.oantt/", &good), (name, &[0; 8])],
+            vec![("/", &[0; 4]), (name, &[0; 8]), ("M.oantt/", &good)],
+            vec![("//", b"M.oantt/\n"), (name, &[0; 8]), ("/0", &good)],
+        ] {
+            let file = dir.put("misplaced.a", archive(&members));
+            ends(&[&file], 1, &["is not a GNU archive"]);
+        }
+    }
+}
+
+#[test]
 fn what_lies_beside_whole_files_is_counted_and_passed_over() {
     let dir = Scratch::new("beside");
     let twice = "--@ limits a\n--@ limits b\n--@ written a\n--@ written b\n--@ passes a\n--@ passes b\n--@ stands a\n--@ stands b\n";

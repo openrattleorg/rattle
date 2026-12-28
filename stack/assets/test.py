@@ -12,7 +12,17 @@ Drives Chrome over --remote-debugging-pipe with the standard library alone:
    request under /assets was a hashed name and was answered 200;
 4. build a folder of awkward sheets and the site's own style.css with
    --minify-css: Chrome reads each minified sheet into the same rules, as
-   cssText, as the sheet it came from.
+   cssText, as the sheet it came from;
+5. build every script of the repository and a script of awkward cases with
+   --minify-js: the parser that ships with Node (acorn, behind
+   --expose-internals) reads each minified one into the same syntax tree,
+   and the awkward script prints the same when it runs. The modules of
+   step 1 were minified too, and ran in Chrome;
+6. build two pictures of the repository (a progressive JPEG photo and a PNG
+   with alpha) with --image-widths: a page whose <img> has the `srcset` of
+   the manifest and `sizes="320px"` makes Chrome pick and load the 320
+   pixel copy, which Chrome decodes at that size and which looks like
+   Chrome's own smaller drawing of the original.
 """
 
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -20,105 +30,18 @@ import functools
 import json
 import os
 from pathlib import Path
-import select
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import zlib
 
 HERE = Path(__file__).resolve().parent
 STACK = HERE.parent
-
-
-def browser():
-    if os.environ.get("CHROME"):
-        return os.environ["CHROME"]
-    mac = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    if os.path.exists(mac):
-        return mac
-    for name in ["google-chrome", "chromium", "chromium-browser", "chrome"]:
-        if path := shutil.which(name):
-            return path
-    raise SystemExit("Set CHROME to a Chrome or Chromium executable.")
-
-
-class Chrome:
-    """One headless Chrome, one page, spoken to over the debugging pipe."""
-
-    def __init__(self, profile):
-        to_chrome_r, self.to_chrome = os.pipe()
-        self.from_chrome, from_chrome_w = os.pipe()
-
-        def fds():
-            os.dup2(to_chrome_r, 3)
-            os.dup2(from_chrome_w, 4)
-
-        self.process = subprocess.Popen(
-            [browser(), "--headless=new", "--remote-debugging-pipe", "--no-first-run",
-             "--no-default-browser-check", f"--user-data-dir={profile}", "about:blank"],
-            preexec_fn=fds, pass_fds=(3, 4), stdout=subprocess.DEVNULL,
-            stderr=None if os.environ.get("ASSETS_DEBUG") else subprocess.DEVNULL)
-        os.close(to_chrome_r)
-        os.close(from_chrome_w)
-        self.buffer = b""
-        self.next_id = 0
-        target = self.send("Target.createTarget", {"url": "about:blank"})["targetId"]
-        self.session = self.send("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
-
-    def send(self, method, params=None, session=None, timeout=30):
-        self.next_id += 1
-        message = {"id": self.next_id, "method": method, "params": params or {}}
-        if session:
-            message["sessionId"] = session
-        os.write(self.to_chrome, json.dumps(message).encode() + b"\0")
-        deadline = time.monotonic() + timeout
-        while True:
-            while b"\0" in self.buffer:
-                raw, self.buffer = self.buffer.split(b"\0", 1)
-                reply = json.loads(raw)
-                if reply.get("id") == self.next_id:
-                    if "error" in reply:
-                        raise RuntimeError(f"{method}: {reply['error']}")
-                    return reply["result"]
-            left = deadline - time.monotonic()
-            if left <= 0 or not select.select([self.from_chrome], [], [], left)[0]:
-                raise TimeoutError(method)
-            chunk = os.read(self.from_chrome, 1 << 16)
-            if not chunk:
-                raise RuntimeError("Chrome closed the pipe")
-            self.buffer += chunk
-
-    def page(self, method, params=None):
-        return self.send(method, params, self.session)
-
-    def evaluate(self, expression):
-        """The value of expression in the page, awaited; None on an exception."""
-        try:
-            result = self.page("Runtime.evaluate", {
-                "expression": expression, "awaitPromise": True, "returnByValue": True})
-        except RuntimeError:
-            return None
-        if "exceptionDetails" in result:
-            return None
-        return result["result"].get("value")
-
-    def wait(self, expression, want, what, timeout=30):
-        deadline = time.monotonic() + timeout
-        got = None
-        while time.monotonic() < deadline:
-            got = self.evaluate(expression)
-            if got == want:
-                return
-            time.sleep(0.1)
-        raise SystemExit(f"FAIL {what}: {expression} gave {got!r}, wanted {want!r}")
-
-    def close(self):
-        self.process.kill()
-        self.process.wait()
+sys.path.insert(0, str(STACK))
+from chrome import Chrome  # noqa: E402
 
 
 class Logged(SimpleHTTPRequestHandler):
@@ -175,6 +98,53 @@ a { --x :  a   b  ; --y : { c : d } ; color : var( --x , red ) }
 :root { \2d\2d mode : left   right }
 """
 
+SCRIPT = r"""#!/usr/bin/env node
+/*! license kept */
+"use strict"
+const out = []
+// Line ends that end statements, and ones that do not.
+function f() {
+  return
+  1
+}
+out.push(f())
+let a = 1
+let b = 2
+a
+++b
+out.push(a, b)
+const g = (x) =>
+  x * 2
+out.push(g(3))
+// Slashes: division and regular expressions.
+const n = 10, m = 2, k = 5
+out.push(n / m / k, (n) / m, [n][0] / m, `${n}` / m)
+out.push(/ a b /g.source, [/x/, / y/][1].source, "a/b".split(/\//).length)
+if (n) / z /.test("z") && out.push("tested")
+out.push(typeof n / 2, n + +m, n - -m, n + ++a, n ** -1)
+out.push(1 .toString(), .5e-3, 0x1F + 1_000n.toString().length, m ? .5 : 1)
+out.push(`a  ${ n + `b ${ m }` }  c`, 'it\'s  "q"', "line\
+continued")
+class A { #x = 1; static s = 2; get x() { return this.#x } }
+out.push(new A().x, A.s, null ?? "d", ({ a: 1 })?.a)
+label: for (const i of [1, 2]) { if (i) continue label }
+// After extends, and on the line after debugger, break or continue, a slash
+// starts a regular expression whose spaces count.
+class R extends / a +b /.constructor {}
+out.push(new R(" a  b ").source, " a  b ".replace(new R(" a +b "), "-"))
+debugger
+/ a +b /.test(" a  b ") && out.push("debugger")
+for (const i of [1]) { if (i) break
+/ x /.test(" x ") }
+for (const i of [1]) { if (i) continue
+/ y /.test(" y ") }
+async function* gen() { yield 1; yield* [2] }
+const seen = []
+for await (const v of gen()) seen.push(v)
+out.push(seen)
+console.log(JSON.stringify(out))
+"""
+
 PAGE = """<!doctype html>
 <script type="importmap">{import_map}</script>
 <link rel="stylesheet" href="{sheet}">
@@ -184,8 +154,141 @@ PAGE = """<!doctype html>
 """
 
 
+def node():
+    if os.environ.get("NODE"):
+        return os.environ["NODE"]
+    if path := shutil.which("node"):
+        return path
+    raise SystemExit("Set NODE to a Node.js executable (22 or later).")
+
+
+# Reads each pair of scripts with acorn, the parser inside Node, and compares
+# their syntax trees without positions. acorn is internal to Node, so this
+# needs --expose-internals; it is only a test.
+SAME_TREE = r"""
+const acorn = require("internal/deps/acorn/acorn/dist/acorn");
+const fs = require("fs");
+function parse(text) {
+  let error;
+  for (const sourceType of ["module", "script"]) {
+    try {
+      return acorn.parse(text, { ecmaVersion: "latest", sourceType, allowHashBang: true,
+        allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true });
+    } catch (e) { error = e; }
+  }
+  throw error;
+}
+const positions = (key, value) =>
+  ["start", "end", "loc", "range"].includes(key) ? undefined : typeof value === "bigint" ? `${value}n` : value;
+let bad = 0, same = 0, before = 0, after = 0;
+for (const [original, minified] of JSON.parse(fs.readFileSync(0, "utf8"))) {
+  const a = fs.readFileSync(original, "utf8"), b = fs.readFileSync(minified, "utf8");
+  before += a.length; after += b.length;
+  let x, y;
+  try { x = JSON.stringify(parse(a), positions); } catch (e) { console.log(`FAIL ${original} itself: ${e.message}`); bad++; continue; }
+  try { y = JSON.stringify(parse(b), positions); } catch (e) { console.log(`FAIL ${original}: ${e.message}`); bad++; continue; }
+  if (x !== y) { console.log(`FAIL ${original}: another syntax tree`); bad++; } else same++;
+}
+console.log(JSON.stringify({ same, bad, before, after }));
+process.exit(bad ? 1 : 0);
+"""
+
+
+def check_scripts(tmp, out):
+    """Every script of the repository, and SCRIPT, minified: the same syntax
+    trees, and SCRIPT prints the same."""
+    scripts = tmp / "scripts"
+    scripts.mkdir()
+    listed = subprocess.run(["git", "ls-files", "*.js", "*.mjs", "*.cjs"], cwd=STACK.parent, check=True,
+                            capture_output=True, text=True).stdout.split()
+    names = {}
+    for path in listed:
+        if path.startswith("third_party/") or "/third_party/" in path:
+            continue
+        name = path.replace("/", "_").lstrip("._")
+        shutil.copy(STACK.parent / path, scripts / name)
+        names[name] = path
+    (scripts / "awkward.js").write_text(SCRIPT)
+    small = tmp / "small-scripts"
+    subprocess.run([str(out / "assets"), "--minify-js", str(scripts), str(small)], check=True, stdout=subprocess.DEVNULL)
+    hashed = json.loads((small / "assets.json").read_text())
+    unchanged = [name for name in hashed if (scripts / name).read_bytes() == (small / hashed[name]).read_bytes()]
+    if unchanged:
+        raise SystemExit(f"FAIL left as they were: {unchanged}")
+    pairs = [[str(scripts / name), str(small / hashed[name])] for name in sorted(hashed)]
+    result = subprocess.run([node(), "--expose-internals", "-e", SAME_TREE], input=json.dumps(pairs),
+                            capture_output=True, text=True)
+    print(result.stdout.strip().replace("\n", "\n  "))
+    if result.returncode != 0:
+        raise SystemExit("FAIL a minified script reads differently")
+    print(f"ok {len(pairs)} scripts ({len(pairs) - 1} of the repository) minified to the same syntax trees")
+    runs = [subprocess.run([node(), path], capture_output=True, text=True, check=True).stdout
+            for path in (scripts / "awkward.js", small / hashed["awkward.js"])]
+    if runs[0] != runs[1] or len(runs[0]) < 50:
+        raise SystemExit(f"FAIL the awkward script printed {runs[1]!r}, not {runs[0]!r}")
+    print("ok the awkward script prints the same minified")
+
+
+PICTURES = ["rattle/examples/ray_tracer/room.jpg", "rattle/examples/ray_tracer/embree.png"]
+
+# How far, on average over all channels of all pixels, a smaller copy may be
+# from Chrome's own smaller drawing of the original. They are not meant to
+# be equal: Chrome draws in sRGB numbers, the copy is made in linear light.
+LIKENESS = 6
+
+
+def check_pictures(tmp, out, chrome, origin, site):
+    source = tmp / "pictures"
+    source.mkdir()
+    for path in PICTURES:
+        shutil.copy(STACK.parent / path, source / Path(path).name)
+    subprocess.run([str(out / "assets"), "--image-widths", "160,320,640", str(source), str(site / "pics")],
+                   check=True, stdout=subprocess.DEVNULL)
+    names = json.loads((site / "pics" / "assets.json").read_text())
+    for path in PICTURES:
+        name = Path(path).name
+        stem, ext = name.rsplit(".", 1)
+        srcset = subprocess.run([str(out / "assets"), "--srcset", "/pics", name, str(site / "pics" / "assets.json")],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        want = f"/pics/{names[f'{stem}.320w.{ext}']}"
+        sizes = {w: (site / "pics" / names[f"{stem}.{w}w.{ext}"]).stat().st_size for w in (160, 320, 640)}
+        check = f"""new Promise((done) => {{
+            const img = document.createElement("img");
+            img.sizes = "320px";
+            img.srcset = {json.dumps(srcset)};
+            img.src = "/pics/{names[name]}";
+            document.body.append(img);
+            img.decode().then(() => {{
+                const original = new Image();
+                original.src = img.src;
+                return original.decode().then(() => {{
+                    const w = img.naturalWidth, h = img.naturalHeight;
+                    const pixels = (source) => {{
+                        const c = document.createElement("canvas");
+                        c.width = w; c.height = h;
+                        const g = c.getContext("2d");
+                        g.imageSmoothingQuality = "high";
+                        g.drawImage(source, 0, 0, w, h);
+                        return g.getImageData(0, 0, w, h).data;
+                    }};
+                    const a = pixels(img), b = pixels(original);
+                    let sum = 0;
+                    for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+                    done([new URL(img.currentSrc).pathname, w, h, sum / a.length]);
+                }});
+            }}, () => done(null));
+        }})"""
+        got = chrome.evaluate(check)
+        if not got or got[0] != want or got[1] != 320 or got[3] > LIKENESS:
+            raise SystemExit(f"FAIL {name}: Chrome showed {got}, wanted {want} at 320 pixels, near the original")
+        print(f"ok {name}: Chrome picked the 320 pixel copy from its srcset ({got[1]} x {got[2]}, mean difference "
+              f"{got[3]:.2f} from its own drawing); copies of {sizes[160]}, {sizes[320]} and {sizes[640]} bytes "
+              f"from {(source / name).stat().st_size}")
+
+
 def main():
-    with tempfile.TemporaryDirectory() as tmp:
+    # Chrome's children may still write to its profile for a moment after it was killed.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp = Path(tmp)
         out = tmp / "out"
         subprocess.run([str(STACK / "test.sh"), "assets"], check=True, stdout=subprocess.DEVNULL,
@@ -197,10 +300,12 @@ def main():
         (source / "img").mkdir()
         (source / "img" / "dot.png").write_bytes(png())
         site = tmp / "site"
-        subprocess.run([str(out / "assets"), str(source), str(site / "assets")], check=True,
+        subprocess.run([str(out / "assets"), "--minify-js", str(source), str(site / "assets")], check=True,
                        stdout=subprocess.DEVNULL)
         manifest = json.loads((site / "assets" / "assets.json").read_text())
         assert sorted(manifest) == sorted([*SOURCE, "img/dot.png"]), manifest
+        for name in ["js/app.js", "js/util.js", "lib/more.mjs"]:
+            assert len((site / "assets" / manifest[name]).read_text()) < len(SOURCE[name]), f"{name} is not minified"
         import_map = subprocess.run([str(out / "assets"), "--import-map", "/assets", str(site / "assets" / "assets.json")],
                                     check=True, capture_output=True, text=True).stdout.strip()
         (site / "index.html").write_text(PAGE.format(
@@ -253,6 +358,9 @@ def main():
                             print(f"  before: {one}\n  after:  {two}")
                     raise SystemExit(f"FAIL {name}: Chrome reads the minified sheet differently")
                 print(f"ok {name}: {len(before)} -> {len(after)} bytes, the same {len(read[0])} rules in Chrome")
+
+            check_scripts(tmp, out)
+            check_pictures(tmp, out, chrome, origin, site)
         finally:
             chrome.close()
             server.shutdown()

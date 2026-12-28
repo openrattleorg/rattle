@@ -23,7 +23,7 @@ AnTT parses the text as it is written, and each `$name` in it is a variable that
 
 | Argument | Value |
 |---|---|
-| `255`, `0xff` | That `ℕ`. It can't have a sign or a suffix. |
+| `255`, `0xff`, `0b11111111`, `0o377` | That `ℕ`, in binary, octal, decimal or hexadecimal. It can't have a sign or a suffix. |
 | `true`, `false` | That `Bool` |
 | `specs::Order::Less` | That public item of the crate's `specs/`, by its modules' own names |
 
@@ -51,4 +51,4 @@ An item with implicit arguments, or a constructor that shares its name, needs a 
 
 ## Modules with files
 
-A macro may write a `mod name;`, if the call is in a `.rs` file. So is that module, and all below it. Its name and its `#[path]` have to come from the call's arguments, as the crate's own text has them, and the path stays in the folder of the crate's root. A macro's rules can have only a plain `mod name;`, for a call in the module whose file has those rules. It can't be inside a function, or a module that the macro writes. If a `mod $name;`, or one with a `#[path]`, brings a macro that hides another, a call beside it has to suit both.
+A macro may write a `mod name;`, if the call is in a `.rs` file or in a file with `#![conditional]`. Its name, and in a `.rs` file its `#[path]`, have to come from the call's arguments, as the crate's own text has them, and the path stays in the folder of the crate's root. A macro's rules can have only a plain `mod name;`, for a call in the module whose file has those rules. The file it leads to is a `.rs` file or begins with `#![conditional]` too, as do the files of the modules in it: neither has contracts that a macro could lose. It can't be inside a function, or a module that the macro writes. If a `mod $name;`, or one with a `#[path]`, brings a macro that hides another, a call beside it has to suit both.

@@ -183,6 +183,24 @@ fn a_file_changed_a_moment_ago_has_a_weak_etag_and_a_settled_one_a_strong_one() 
 }
 
 #[test]
+fn a_date_is_a_strong_validator_only_when_the_file_has_no_nanosecond_part() {
+    // Two versions, the same length and second, different nanoseconds: `Last-Modified` is the
+    // same for both, so it cannot say which one a client holds.
+    let (secs, now) = (1000, 1003);
+    let first = Validators::new(5, secs, 100_000_000, now);
+    let second = Validators::new(5, secs, 900_000_000, now);
+    assert_eq!(first.last_modified, second.last_modified);
+    assert_ne!(first.etag(), second.etag());
+    // The ETag is strong, and the date is not, although the file has settled.
+    assert!(!first.etag().starts_with("W/"));
+    assert!(!if_range_holds(&when(secs), &second, now));
+    // The ETag is still a strong If-Range validator.
+    assert!(if_range_holds(&second.etag(), &second, now));
+    // A whole second is a strong date once the file has settled.
+    assert!(if_range_holds(&when(secs), &Validators::new(5, secs, 0, now), now));
+}
+
+#[test]
 fn last_modified_is_never_later_than_now_or_before_the_epoch() {
     assert_eq!(Validators::new(1, 5000, 0, 1000).last_modified, 1000);
     assert_eq!(Validators::new(1, -5, 0, 1000).last_modified, 0);
@@ -288,6 +306,10 @@ fn part(first: u64, last: u64) -> Selection {
     Selection::Partial { first, last }
 }
 
+fn parts(ranges: &[(u64, u64)]) -> Selection {
+    Selection::Parts(ranges.to_vec())
+}
+
 #[test]
 fn ranges_pick_the_bytes_the_standard_says() {
     let at = |value: &str| select(value, 10_000);
@@ -324,9 +346,9 @@ fn ranges_pick_the_bytes_the_standard_says() {
 }
 
 #[test]
-fn several_ranges_bad_ranges_and_other_units_get_the_whole_file() {
+fn bad_ranges_and_other_units_get_the_whole_file() {
     for value in [
-        "bytes=0-1,5-6", "bytes=0-0,-1", "bytes=0-999, 4500-5499, -1000", "bytes=9-3", "bytes=", "bytes=,", "bytes=-", "bytes=a-b", "bytes=1",
+        "bytes=9-3", "bytes=", "bytes=,", "bytes=-", "bytes=a-b", "bytes=1",
         "bytes=1-2-3", "bytes=0 -5", "bytes=+1-2", "bytes=-5-", "bytes=1-2,x", "items=0-1", "0-1", "", "bytes", "bytes =0-1", "bytes=0x1-2",
         "bytes=\u{663}-5", "bytes=0-1;2-3",
     ] {
@@ -335,8 +357,37 @@ fn several_ranges_bad_ranges_and_other_units_get_the_whole_file() {
 }
 
 #[test]
+fn several_ranges_are_selected_joined_and_limited() {
+    // Two ranges.
+    assert_eq!(select("bytes=0-1,5-6", 10_000), parts(&[(0, 1), (5, 6)]));
+    // Overlapping and touching ranges are joined.
+    assert_eq!(select("bytes=0-5,4-8", 10_000), part(0, 8));
+    assert_eq!(select("bytes=0-5,6-8", 10_000), part(0, 8));
+    assert_eq!(select("bytes=8-9,0-1,1-3", 10_000), parts(&[(0, 3), (8, 9)]));
+    // One out of range is ignored when others are satisfiable.
+    assert_eq!(select("bytes=10000-,0-1,5-6", 10_000), parts(&[(0, 1), (5, 6)]));
+    assert_eq!(select("bytes=0-0,-1", 10_000), parts(&[(0, 0), (9999, 9999)]));
+    // All out of range is unsatisfiable.
+    assert_eq!(select("bytes=10000-,20000-30000", 10_000), Selection::Unsatisfiable);
+    // Too many ranges fall back to the whole file.
+    let many = (0..(crate::range::MAX_RANGES + 1)).map(|i| format!("{}-{}", i * 2, i * 2)).collect::<Vec<_>>().join(",");
+    assert_eq!(select(&format!("bytes={many}"), 100_000), Selection::Whole);
+    // Parts are built in memory, so too many bytes fall back to the whole file.
+    let most = crate::range::MAX_PARTS_BYTES;
+    let fits = format!("bytes=0-{},{}-{}", most - 2, most, most);
+    assert_eq!(select(&fits, 1 << 40), parts(&[(0, most - 2), (most, most)]));
+    let over = format!("bytes=0-{},{}-{}", most - 1, most + 1, most + 1);
+    assert_eq!(select(&over, 1 << 40), Selection::Whole);
+}
+
+#[test]
 fn numbers_that_overflow_do_not_wrap_or_panic() {
     let at = |value: &str| select(value, 10_000);
+    // Reversed ranges are invalid even when both positions saturate.
+    assert_eq!(at("bytes=18446744073709551616-18446744073709551615"), Selection::Whole);
+    assert_eq!(at("bytes=100000000000000000000-099999999999999999999"), Selection::Whole);
+    assert_eq!(at("bytes=018446744073709551616-18446744073709551616"), Selection::Unsatisfiable);
+    assert_eq!(at("bytes=99999999999999999999-100000000000000000000"), Selection::Unsatisfiable);
     for value in ["bytes=18446744073709551616-", "bytes=18446744073709551615-", "bytes=99999999999999999999999999-"] {
         assert_eq!(at(value), Selection::Unsatisfiable, "{value}");
     }
@@ -361,6 +412,7 @@ fn content_types_come_from_the_last_extension_with_an_honest_default() {
         ("a.b.css", "text/css; charset=utf-8"),
         ("app.js", "text/javascript; charset=utf-8"),
         ("data.json", "application/json"),
+        ("manifest.webmanifest", "application/manifest+json"),
         ("logo.svg", "image/svg+xml"),
         ("photo.JPG", "image/jpeg"),
         ("font.woff2", "font/woff2"),
@@ -386,7 +438,7 @@ fn request(method: &str, path: &str, headers: &[(&str, &str)]) -> Request {
     }
 }
 
-const META: Meta = Meta { name: "page.html", len: 10_000, secs: NOV94, nanos: 0 };
+const META: Meta = Meta { name: "page.html", len: 10_000, secs: NOV94, nanos: 0, coding: None, varies: false, may_have_forms: false };
 
 fn planned(method: &str, headers: &[(&str, &str)]) -> Plan {
     plan(&request(method, "/page.html", headers), &META, NOW)
@@ -442,14 +494,40 @@ fn one_range_is_206_with_content_range_and_an_unsatisfiable_one_416() {
 }
 
 #[test]
-fn several_ranges_are_answered_with_the_whole_file() {
-    for value in ["bytes=0-1,5-6", "bytes=9-3", "items=0-1"] {
+fn several_ranges_are_answered_as_multipart_and_bad_ones_as_whole_file() {
+    let many = planned("GET", &[("Range", "bytes=0-1,5-6")]);
+    assert_eq!(many.status, 206);
+    assert_eq!(many.body, None);
+    assert_eq!(many.parts, vec![(0, 1), (5, 6)]);
+    assert_eq!(field(&many, "Content-Range"), None);
+    let content_type = field(&many, "Content-Type").unwrap();
+    assert!(content_type.starts_with("multipart/byteranges; boundary="), "{content_type}");
+
+    // Overlapping ranges are joined.
+    let joined = planned("GET", &[("Range", "bytes=0-5,4-8")]);
+    assert_eq!((joined.status, joined.body), (206, Some((0, 9))));
+    assert_eq!(joined.parts, Vec::<(u64, u64)>::new());
+    assert_eq!(field(&joined, "Content-Range"), Some("bytes 0-8/10000"));
+
+    // One out of range is ignored when others are satisfiable.
+    let one_bad = planned("GET", &[("Range", "bytes=10000-,0-1,5-6")]);
+    assert_eq!(one_bad.status, 206);
+    assert_eq!(one_bad.parts, vec![(0, 1), (5, 6)]);
+
+    // Too many ranges fall back to the whole file.
+    let too_many = (0..(crate::range::MAX_RANGES + 1)).map(|i| format!("{}-{}", i * 2, i * 2)).collect::<Vec<_>>().join(",");
+    let whole = planned("GET", &[("Range", &format!("bytes={too_many}"))]);
+    assert_eq!((whole.status, whole.body, field(&whole, "Content-Range")), (200, Some((0, 10_000)), None));
+
+    // Bad/malformed multi-range syntax still falls back to whole file.
+    for value in ["bytes=9-3,0-1", "items=0-1,2-3"] {
         let whole = planned("GET", &[("Range", value)]);
         assert_eq!((whole.status, whole.body, field(&whole, "Content-Range")), (200, Some((0, 10_000)), None), "{value}");
     }
     // Two lines of the field are two ranges as well.
     let two = planned("GET", &[("Range", "bytes=0-1"), ("Range", "bytes=5-6")]);
-    assert_eq!((two.status, two.body), (200, Some((0, 10_000))));
+    assert_eq!(two.status, 206);
+    assert_eq!(two.parts, vec![(0, 1), (5, 6)]);
 }
 
 #[test]
@@ -633,8 +711,8 @@ fn symlink(target: &str, link: &std::path::Path) -> bool {
         let made = if is_dir { std::os::windows::fs::symlink_dir(&target, link) } else { std::os::windows::fs::symlink_file(&target, link) };
         match made {
             Ok(()) => true,
-            // ERROR_PRIVILEGE_NOT_HELD
-            Err(e) if e.raw_os_error() == Some(1314) => false,
+            // ERROR_PRIVILEGE_NOT_HELD, whose number Rattle's `std` turns into Linux's `EPERM`.
+            Err(e) if e.raw_os_error() == Some(1314) || e.kind() == std::io::ErrorKind::PermissionDenied => false,
             Err(e) => panic!("cannot make a link: {e}"),
         }
     }
@@ -644,7 +722,9 @@ fn symlink(target: &str, link: &std::path::Path) -> bool {
 fn a_link_that_leads_out_of_the_folder_is_not_followed_and_one_that_stays_in_is() {
     let dir = Dir::new();
     dir.write("outside/secret.txt", b"secret");
+    dir.write("outside/index.html", b"<p>outside</p>");
     dir.write("site/inside/real.txt", b"real");
+    dir.write("site/inside/index.html", b"<p>inside</p>");
     let links = [
         (dir.0.join("outside").to_str().unwrap().to_string(), "site/out"),
         ("../outside/secret.txt".to_string(), "site/relative.txt"),
@@ -663,12 +743,23 @@ fn a_link_that_leads_out_of_the_folder_is_not_followed_and_one_that_stays_in_is(
     }
     assert_eq!(body(&get(&files, "/in.txt")), b"real");
     assert_eq!(body(&get(&files, "/folder/real.txt")), b"real");
+    // The redirect from /folder to /folder/ obeys the same rule: a link that
+    // leads out is 404 even when the folder outside holds an `index.html`, and
+    // a link that stays inside redirects like any folder with an index.
+    let redirected = dir.site().redirect(true);
+    for path in ["/out", "/out/"] {
+        let response = get(&redirected, path);
+        assert_eq!((response.status, field_of(&response, "Location")), (404, None), "{path}");
+    }
+    let response = get(&redirected, "/folder");
+    assert_eq!((response.status, field_of(&response, "Location")), (301, Some("/folder/")));
 }
 
 #[test]
 fn a_link_inside_the_folder_cannot_reach_a_hidden_file() {
     let dir = Dir::new();
     dir.write("site/.git/config", b"token");
+    dir.write("site/.git/index.html", b"<p>hidden index</p>");
     dir.write("site/.well-known/ok.txt", b"ok");
     if !symlink(".git/config", &dir.0.join("site/config.txt")) || !symlink(".git", &dir.0.join("site/repo")) {
         return; // Windows without the privilege to make links
@@ -679,6 +770,17 @@ fn a_link_inside_the_folder_cannot_reach_a_hidden_file() {
     // Where dotfiles are served, they are served through links too.
     assert_eq!(body(&dir.site().serve_dotfiles(true).respond(&request("GET", "/config.txt", &[]))), b"token");
     assert_eq!(body(&get(&files, "/.well-known/ok.txt")), b"ok");
+    // The redirect from /folder to /folder/ obeys the same rule: with dotfiles
+    // off, a link to a hidden folder that holds an `index.html` is 404, never
+    // a 301 to it; with dotfiles served, the redirect fires like for any folder.
+    let redirected = dir.site().redirect(true);
+    for path in ["/repo", "/repo/"] {
+        let response = get(&redirected, path);
+        assert_eq!((response.status, field_of(&response, "Location")), (404, None), "{path}");
+    }
+    let served = dir.site().serve_dotfiles(true).redirect(true);
+    let response = get(&served, "/repo");
+    assert_eq!((response.status, field_of(&response, "Location")), (301, Some("/repo/")));
 }
 
 /// A junction is the Windows link that needs no privilege (`mklink /J`, a folder only), so this one
@@ -855,7 +957,139 @@ fn an_immutable_folder_says_so_on_each_answer_with_the_file_and_only_there() {
     assert_eq!((failed.status, field_of(&failed, "Cache-Control")), (412, None));
 }
 
+// ---- the redirect from /folder to /folder/ ---------------------------
+
+#[test]
+fn a_folder_with_an_index_redirects_to_its_slash_form_when_redirect_is_on() {
+    let dir = Dir::new();
+    dir.write("site/d/index.html", b"<p>d</p>");
+    dir.write("site/index.html", b"<p>root</p>");
+    let plain = dir.site();
+    // Without the option, the slash-less form is 404, as before.
+    assert_eq!(get(&plain, "/d").status, 404);
+    let files = dir.site().redirect(true);
+    // The folder with an index redirects.
+    let response = get(&files, "/d");
+    assert_eq!(response.status, 301);
+    assert_eq!(field_of(&response, "Location"), Some("/d/"));
+    // The slash form still serves the index.
+    assert_eq!(body(&get(&files, "/d/")), b"<p>d</p>");
+    // The root folder: `/` already ends in a slash, so no redirect.
+    assert_eq!(body(&get(&files, "/")), b"<p>root</p>");
+    // A folder without an index is still 404.
+    fs::create_dir_all(dir.0.join("site/empty")).unwrap();
+    assert_eq!(get(&files, "/empty").status, 404);
+    // A file is not a folder: no redirect.
+    dir.write("site/a.txt", b"a");
+    assert_eq!(get(&files, "/a.txt").status, 200);
+    // HEAD redirects too.
+    let head = files.respond(&request("HEAD", "/d", &[]));
+    assert_eq!((head.status, field_of(&head, "Location")), (301, Some("/d/")));
+}
+
+#[test]
+fn the_redirect_keeps_the_query_and_never_points_outside_the_site() {
+    let dir = Dir::new();
+    dir.write("site/d/index.html", b"<p>d</p>");
+    let files = dir.site().redirect(true);
+    // A query is kept.
+    let request = Request {
+        method: "GET".to_string(),
+        path: "/d".to_string(),
+        query: Some("a=1&b=2".to_string()),
+        version: (1, 1),
+        headers: Vec::new(),
+    };
+    let response = files.respond(&request);
+    assert_eq!(response.status, 301);
+    assert_eq!(field_of(&response, "Location"), Some("/d/?a=1&b=2"));
+    // The location is the same path with a slash added: it always starts
+    // with a single slash, never `//host`.
+    assert!(field_of(&response, "Location").unwrap().starts_with('/'));
+    assert!(!field_of(&response, "Location").unwrap().starts_with("//"));
+}
+
+#[test]
+fn the_redirect_works_under_a_prefix() {
+    let dir = Dir::new();
+    dir.write("site/sub/index.html", b"<p>sub</p>");
+    let files = Files::new(dir.0.join("site"), "/static").unwrap().redirect(true);
+    let response = get(&files, "/static/sub");
+    assert_eq!(response.status, 301);
+    assert_eq!(field_of(&response, "Location"), Some("/static/sub/"));
+    // A path outside the prefix is not routed here.
+    assert_eq!(get(&files, "/sub").status, 404);
+}
+
+#[test]
+fn redirect_does_not_reveal_a_hidden_folder() {
+    let dir = Dir::new();
+    dir.write("site/.hidden/index.html", b"<p>secret</p>");
+    let files = dir.site().redirect(true);
+    // A hidden folder is 404, not a redirect: the answer must not say whether
+    // it exists, and with `redirect(true)` it must not redirect to it either.
+    // `path::resolve` refuses a hidden first name before the redirect branch is
+    // reached, so this test covers that refusal; the branch's own rule for a
+    // hidden folder reached through a link is covered by
+    // `a_link_inside_the_folder_cannot_reach_a_hidden_file`.
+    let response = get(&files, "/.hidden");
+    assert_eq!(response.status, 404);
+    assert_eq!(field_of(&response, "Location"), None);
+    // The slash form is 404 too.
+    assert_eq!(get(&files, "/.hidden/").status, 404);
+}
+
+// Unix only: a symbolic link needs no privilege there, and the rule is the
+// same on every system, so the Unix run covers it.
+#[test]
+#[cfg(unix)]
+fn redirect_does_not_follow_a_link_that_leads_out() {
+    let dir = Dir::new();
+    // `site/` must exist before the link is made. The folder outside holds no
+    // `index.html`: a build that followed links out of the folder would still
+    // answer 404 for both forms (no index to redirect to, none to serve), so
+    // this test passes there too. The branch's own rule — a link out is 404
+    // even when the folder outside holds an `index.html` — is covered by
+    // `a_link_that_leads_out_of_the_folder_is_not_followed_and_one_that_stays_in_is`.
+    fs::create_dir_all(dir.0.join("site")).unwrap();
+    fs::create_dir_all(dir.0.join("outside")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("outside"), dir.0.join("site/out")).unwrap();
+    let files = dir.site().redirect(true);
+    // A link that leads out of the served folder is 404, not a redirect: the
+    // redirect must not point at a folder outside the site.
+    let response = get(&files, "/out");
+    assert_eq!(response.status, 404);
+    assert_eq!(field_of(&response, "Location"), None);
+    // The slash form is 404 too.
+    assert_eq!(get(&files, "/out/").status, 404);
+}
+
 /// The value of the field `name` of `response`.
 fn field_of<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
     response.headers().iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+mod listing;
+mod location;
+mod precompressed;
+mod redirect;
+
+#[test]
+fn no_part_of_the_file_server_can_panic_by_construction() {
+    // A program built with Rattle aborts on a panic, so a path or a conditional field that a client sent must not have a way to one.
+    for (file, source) in [
+        ("condition.rt", include_str!("condition.rt")),
+        ("date.rt", include_str!("date.rt")),
+        ("lib.rt", include_str!("lib.rt")),
+        ("listing.rt", include_str!("listing.rt")),
+        ("location.rt", include_str!("location.rt")),
+        ("mime.rt", include_str!("mime.rt")),
+        ("path.rt", include_str!("path.rt")),
+        ("plan.rt", include_str!("plan.rt")),
+        ("range.rt", include_str!("range.rt")),
+        ("serve.rt", include_str!("serve.rt")),
+    ] {
+        let found = no_panic::sites(source);
+        assert!(found.is_empty(), "{file} can panic here: {found:?}");
+    }
 }

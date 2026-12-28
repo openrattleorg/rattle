@@ -5,9 +5,6 @@
 mod action;
 mod after_suspense;
 mod boundary;
-// Left out of a build with Rattle: these tests pass function items to `Scope::child` and `Tree::render`, and a function
-// item is not `Any` there. `panic` is "abort" under Rattle and "unwind" under rustc (stack/rattle.sh).
-#[cfg(panic = "unwind")]
 mod components;
 mod context;
 mod coroutine;
@@ -18,23 +15,36 @@ mod events;
 mod files;
 mod forms;
 mod globals;
+mod i18n;
 mod keyed;
 mod layouts;
 mod lifecycle;
+mod gestures;
 mod links;
+// Left out of the build: Rattle refuses the type `Mapped<User, str>`, since `str` has no size, and its `panic` is
+// "abort".
+#[cfg(panic = "unwind")]
+mod mapped;
+mod motion;
 mod mounted;
 mod observe;
 mod memos;
 mod props;
+mod query;
+mod render_writes;
 mod resource;
 mod root_context;
 mod router;
+mod shortcuts;
 mod sorted;
+mod selector;
 mod stores;
 mod styling;
 mod suspense;
 mod testing;
+mod timers;
 mod transfer;
+mod window;
 
 use crate::runtime::{App, Outbox, Runaway, Runtime, MAX_MESSAGES};
 use crate::signals::{Dropped, Reader, Signal, Signals};
@@ -151,6 +161,40 @@ fn update_applies_a_pure_function_and_unsubscribe_forgets_a_reader() {
     assert_eq!(signals.peek(s), Some(&42));
     assert_eq!(signals.take_woken(), vec![8]);
     assert_eq!(signals.take_woken(), Vec::<Reader>::new());
+}
+
+#[test]
+fn signals_can_be_shared_between_threads() {
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Signals<u32>>();
+
+    let mut signals = Signals::new();
+    let first = signals.create(0u32);
+    let second = signals.create(10u32);
+    let signals = Arc::new(Mutex::new(signals));
+    let cases = [(first, 0u32, 1u32, 7usize), (second, 10u32, 20u32, 8usize)];
+    let mut threads = Vec::new();
+    for (signal, initial, value, reader) in cases {
+        let signals = Arc::clone(&signals);
+        threads.push(thread::spawn(move || {
+            let mut signals = signals.lock().unwrap();
+            assert_eq!(signals.read(signal, reader).copied(), Some(initial));
+            signals.set(signal, value).unwrap();
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+
+    let mut signals = signals.lock().unwrap();
+    assert_eq!(signals.peek(first).copied(), Some(1));
+    assert_eq!(signals.peek(second).copied(), Some(20));
+    let mut woken = signals.take_woken();
+    woken.sort_unstable();
+    assert_eq!(woken, vec![7, 8]);
 }
 
 /// A counter whose `add` also logs, through a follow-up message.

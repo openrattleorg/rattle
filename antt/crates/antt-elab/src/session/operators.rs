@@ -554,10 +554,17 @@ impl<'r, 'm> Reader<'r, 'm> {
         });
         let read = |t: TokIx| {
             let names = toks.text(src, t);
-            let behind = names.strip_prefix("package.");
+            let first = crate::token::segments(src, toks.span(t)).next();
+            let rooted = first
+                .as_ref()
+                .is_some_and(|s| s.kind == TokKind::Rw(Rw::Package));
+            let names = match first.filter(|_| rooted) {
+                Some(first) => &names[first.text.len() + 1..],
+                None => names,
+            };
             crate::scope::PathRead {
-                names: behind.unwrap_or(names).to_string(),
-                rooted: behind.is_some(),
+                names: names.to_string(),
+                rooted,
                 at: toks.span(t),
                 after_a_refusal: false,
             }
@@ -596,8 +603,10 @@ impl<'r, 'm> Reader<'r, 'm> {
                     || nearer.is_some_and(|it| it.covers_a_library))
         };
         for (path, found) in with.header.paths.iter().zip(&with.found).skip(lines) {
-            let rooted = if path.rooted { "package." } else { "" };
-            let written = format!("{rooted}{}", path.whole);
+            let written = match path.rooted {
+                true => crate::names::written_behind_package(&path.whole),
+                false => crate::names::shown(&path.whole).into_owned(),
+            };
             let first = antt_text::show::first_name(&path.whole);
             // (what leads to no module is a value's field, if the text can have bound the value)
             let a_value = !path.rooted && !named.contains(first) && names.contains(first);

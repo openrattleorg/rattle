@@ -1,0 +1,74 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A console handler: `SetConsoleCtrlHandler` is given a function of the program, and Windows calls it on a thread that it
+// makes when Ctrl+Break comes (`GenerateConsoleCtrlEvent` sends it to this process's console), with the control type as its
+// argument. This is how `std::signal` is to be written on Windows. The handler reads its argument, uses the heap and
+// a thread local, which starts at zero though the main thread's has a value, and the result reaches the main thread.
+// Exit code 0 is a pass. Ctrl+Break is used, not Ctrl+C: a process whose parent ignores Ctrl+C (the one that runs the tests
+// may) ignores it too, and Ctrl+Break cannot be ignored that way.
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
+
+unsafe extern "win64" {
+    fn SetConsoleCtrlHandler(handler: extern "win64" fn(u32) -> i32, add: i32) -> i32;
+    fn GenerateConsoleCtrlEvent(control: u32, process_group: u32) -> i32;
+}
+
+#[thread_local]
+static SEEN: AtomicU32;
+
+const NOTHING: u32 = 0xFFFF;
+static EVENT: AtomicU32 = AtomicU32::new(NOTHING);
+static FRESH: AtomicU32 = AtomicU32::new(0);
+static TOTAL: AtomicU32 = AtomicU32::new(0);
+
+extern "win64" fn handler(control: u32) -> i32 {
+    FRESH.store((unsafe { SEEN.fetch_add(1, Ordering::SeqCst) } == 0) as u32, Ordering::SeqCst);
+    let mut numbers = Vec::new();
+    for i in 0..1000u32 {
+        numbers.push(i);
+    }
+    let mut total = 0u32;
+    for number in &numbers {
+        total += *number;
+    }
+    TOTAL.store(total, Ordering::SeqCst);
+    EVENT.store(control, Ordering::SeqCst);
+    1
+}
+
+/// The exit code says what went wrong: 0 for nothing. The program runs in a console of its own (`run.cmd` starts it with
+/// `start /wait`), so that the event reaches no other program, and prints nothing.
+fn main() -> u8 {
+    unsafe { SEEN.store(7, Ordering::SeqCst) };
+    if unsafe { SetConsoleCtrlHandler(handler, 1) } == 0 {
+        return 10;
+    }
+    if unsafe { GenerateConsoleCtrlEvent(1, 0) } == 0 {
+        return 11;
+    }
+    for _ in 0..200 {
+        if EVENT.load(Ordering::SeqCst) != NOTHING {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if EVENT.load(Ordering::SeqCst) == NOTHING {
+        return 12;
+    }
+    if EVENT.load(Ordering::SeqCst) != 1 {
+        return 13;
+    }
+    if FRESH.load(Ordering::SeqCst) != 1 {
+        return 14;
+    }
+    if TOTAL.load(Ordering::SeqCst) != 499_500 {
+        return 15;
+    }
+    if unsafe { SEEN.load(Ordering::SeqCst) } != 7 {
+        return 16;
+    }
+    0
+}

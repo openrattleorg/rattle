@@ -1,0 +1,56 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Checked examples for the AnTT abstraction of the PTX model.
+-- AnTT abstraction of ptx-model/PTXModel/Tests.lean.
+-- The public unfolding bundles make the closed computations available to `refl`.
+
+unfoldable from PTXModel.Interp use InterpComputes
+from PTXModel.Memory use Memory, loadF32, storeF32
+unfoldable from PTXModel.Memory use MemoryComputes
+from PTXModel.Syntax use fadd
+unfoldable from PTXModel.Syntax use SyntaxComputes
+from PTXModel.VectorAdd use runVectorAdd
+unfoldable from PTXModel.VectorAdd use VectorAddComputes
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- a = [1,2,3], b = [4,5,6], out = [0,0,0], in one global allocation.
+initialMemory : Memory
+initialMemory = [ 1, 2, 3, 4, 5, 6, 0, 0, 0 ]
+
+-- The expected result after threads 0, 1 and 2; thread 3 is out of bounds.
+expectedMemory : Memory
+expectedMemory = [ 1, 2, 3, 4, 5, 6, 5, 7, 9 ]
+
+-- The interpreter adds both vectors and leaves the out-of-bounds thread untouched.
+-- All four threads run with fuel 32; the bundles make the closed run computable.
+test-vector-add : runVectorAdd [ 0, 1, 2, 3 ] 3 initialMemory 32 ≡ some expectedMemory
+unfolding SyntaxComputes MemoryComputes InterpComputes VectorAddComputes initialMemory
+    expectedMemory
+test-vector-add = refl
+
+-- An out-of-bounds thread takes the branch and does not write.
+test-out-of-bounds : runVectorAdd [ 3 ] 3 initialMemory 32 ≡ some initialMemory
+unfolding SyntaxComputes MemoryComputes InterpComputes VectorAddComputes initialMemory
+    expectedMemory
+test-out-of-bounds = refl
+
+-- Global loads and stores reject unaligned and out-of-bounds addresses.
+-- These reduce by `refl`: byteIndex 1 is none (1 % 4 ≠ 0).
+test-load-unaligned : loadF32 [ 0 ] 1 ≡ none
+unfolding MemoryComputes
+test-load-unaligned = refl
+
+-- storeF32 at address 4 in a one-cell memory is out of bounds: byteIndex 4 = some 1,
+-- but storeCell 1 value [x] is none (index 1 past the end).
+test-store-oob : storeF32 [ 0 ] 4 2 ≡ none
+unfolding MemoryComputes
+test-store-oob = refl
+
+-- The arithmetic is binary32, not binary64: 2^24 + 1 rounds back to 2^24.
+-- fadd implements binary32 rounding for integer values.
+test-binary32-rounding : fadd 16777216 1 ≡ 16777216
+unfolding SyntaxComputes
+test-binary32-rounding = refl

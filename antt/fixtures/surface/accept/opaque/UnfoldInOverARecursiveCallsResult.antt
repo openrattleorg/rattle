@@ -1,0 +1,42 @@
+-- expect: accept
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- docs/elaborator/s4 §4.15: a form that uses the result of a recursive call is lifted over it. Its constant takes the
+-- call's result as an argument, and the clause hands in the call as it is served, so the compiled function applies the
+-- constant to the induction hypothesis. So it is through a `let` whose value is the call.
+data ℕ : Type 0 where
+  zero : ℕ
+  suc : ℕ → ℕ
+
+infix 4 ◌≡◌
+abbrev ◌≡◌ {ℓ} : {A : Type ℓ} → A → A → Type ℓ
+◌≡◌ {A = A} a b = (i : 𝕀) → A [ i = 0 ↦ a | i = 1 ↦ b ]
+
+abbrev refl {ℓ} : {A : Type ℓ} {a : A} → a ≡ a
+refl {a = a} = λ _. a
+
+abbrev ap : {A B : Type 0} (f : A → B) {a b : A} → a ≡ b → f a ≡ f b
+ap f p = λ i. f (p i)
+
+infixl 6 ◌+◌
+◌+◌ : ℕ → ℕ → ℕ
+zero + n = n
+suc m + n = suc (m + n)
+
+r : ℕ → ℕ
+r zero = zero
+r (suc n) = unfold ◌+◌ in (zero + r n)
+
+by_a_let : ℕ → ℕ
+by_a_let zero = zero
+by_a_let (suc n) = let x : ℕ = by_a_let n in unfold ◌+◌ in (zero + x)
+
+-- An induction whose step is read with `◌+◌` unfolded.
+add_zero : (n : ℕ) → n + zero ≡ n
+add_zero zero = unfold ◌+◌ in refl
+add_zero (suc n) = unfold ◌+◌ in ap suc (add_zero n)
+
+-- Where `◌+◌` unfolds, the constant computes.
+r_two : r (suc (suc zero)) ≡ zero
+unfolding r ◌+◌
+r_two = refl

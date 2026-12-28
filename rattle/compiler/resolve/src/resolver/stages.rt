@@ -71,7 +71,22 @@ impl<'s> Resolver<'s> {
     }
 
     /// Also says whether any of them assumed a marker.
+    ///
+    /// A union takes the size of its largest field, whose own fields this has to find first.
     pub(super) fn resolve_fields(&mut self, pool: &Pool, types: &[&Declared<'s>]) -> bool
+        requires located { IsLocated self.old }
+        requires types { HaveItems self.old.definitions.items types.now }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        let has_assumed = self.resolve_fields_once(pool, types);
+        if has_union(types) && self.errors.is_empty() {
+            return self.resolve_fields_once(pool, types) || has_assumed;
+        }
+        has_assumed
+    }
+
+    fn resolve_fields_once(&mut self, pool: &Pool, types: &[&Declared<'s>]) -> bool
         requires located { IsLocated self.old }
         requires types { HaveItems self.old.definitions.items types.now }
         requires traits { HasTraits self.old.definitions.items }
@@ -223,6 +238,12 @@ impl<'s> Resolver<'s> {
     }
 }
 
+fn has_union(types: &[&Declared<'_>]) -> bool {
+    types
+        .iter()
+        .any(|it| matches!(it.item.kind(), syntax::ItemKind::Union(_)))
+}
+
 pub(super) fn own_type_and_trait(
     definitions: &Definitions,
     item: &Item,
@@ -239,6 +260,15 @@ pub(super) fn own_type_and_trait(
         )),
         _ => None,
     }
+}
+
+/// The lang item of the trait that an impl is of, whatever type it is for, as `&dyn A` is.
+pub(super) fn implements_lang(definitions: &Definitions, item: &Item) -> Option<LangItem> {
+    let types::ItemKind::Impl(header) = item.kind() else {
+        return None;
+    };
+    let trait_id = trait_of(item.own_table().head_at(header.implements()?))?;
+    definitions.items().find(trait_id)?.lang()
 }
 
 /// The impls that a type's definition records.

@@ -1,0 +1,79 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `&text[(start, end)]` and `text.get((start, end))`, with a `Bound` at each end.
+
+use crate::ops::Bound;
+use crate::slice::SliceIndex;
+use crate::slice::index::after;
+
+impl<'a> SliceIndex<&'a str> for (Bound<usize>, Bound<usize>) {
+    type Output = &'a str;
+
+    ghost fits = {
+        λ range text.
+            specs.str.IsRange text.now (specs.bound.first_index range.0) (specs.bound.end_index (length text.now) range.1)
+    };
+    ghost picks = {
+        λ range text part.
+            part.now
+              ≡ specs.str.between text.now (specs.bound.first_index range.0) (specs.bound.end_index (length text.now) range.1)
+    };
+
+    #[inline]
+    fn get(self, text: &'a str) -> Option<&'a str> {
+        let (start, end) = ends_within(self, text.len())?;
+        text.get(start..end)
+    }
+
+    #[inline]
+    fn index(self, text: &'a str) -> &'a str {
+        let len = text.len();
+        let start = match self.0 {
+            Bound::Included(start) => start,
+            Bound::Excluded(before) => after(before, len),
+            Bound::Unbounded => 0,
+        };
+        let end = match self.1 {
+            Bound::Included(last) => after(last, len),
+            Bound::Excluded(end) => end,
+            Bound::Unbounded => len,
+        };
+        SliceIndex::index(start..end, text)
+    }
+}
+
+/// The indices that two bounds pick among `len`, unless one of them is past `len`.
+#[inline]
+fn ends_within(range: (Bound<usize>, Bound<usize>), len: usize) -> Option<(usize, usize)>
+    ensures {
+        let start = specs.bound.first_index range.0 in
+        let end = specs.bound.end_index len range.1 in
+        elim result [
+          | Some ends ↦ (ends.0 ≡ start) × (ends.1 ≡ end)
+          | None ↦ (len < start) ⊎ (len < end)
+        ]
+    }
+{
+    let start = match range.0 {
+        Bound::Included(start) => start,
+        Bound::Excluded(before) => {
+            if before >= len {
+                return None;
+            }
+            before + 1
+        }
+        Bound::Unbounded => 0,
+    };
+    let end = match range.1 {
+        Bound::Included(last) => {
+            if last >= len {
+                return None;
+            }
+            last + 1
+        }
+        Bound::Excluded(end) => end,
+        Bound::Unbounded => len,
+    };
+    Some((start, end))
+}

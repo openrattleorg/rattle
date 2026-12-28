@@ -1,0 +1,122 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread has private registers and program counter, plus shared global memory.
+-- AnTT abstraction of ptx-model/PTXModel/Interp.lean.
+
+from PTXModel.Memory use Memory, loadF32, storeF32
+from PTXModel.Syntax use Instr, Reg, Regs, fadd, getBool, getF32, getU32, setReg
+from PTXModel.Syntax.Instr use
+    addF32, addU32, braIf, ldGlobalF32, mulU32Imm, ret, setpGeU32, stGlobalF32
+from PTXModel.Syntax.Value use boolean, f32, u32
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- A thread's state: private registers, shared memory, program counter, halted flag.
+pub record State : Type 0 where
+  pub regs : Regs
+  pub mem : Memory
+  pub pc : ℕ
+  pub halted : Bool
+
+-- Look up an instruction without relying on a partial list operation.
+pub instructionAt : ℕ → List Instr → Option Instr
+instructionAt zero (instr ∷ _) = some instr
+instructionAt (suc n) (_ ∷ rest) = instructionAt n rest
+instructionAt _ [] = none
+
+-- Execute one instruction. Missing registers read as u32 0; wrong-typed register
+-- accesses and invalid addresses or program counters fail with none.
+stepLd : State → Reg → Reg → Option State
+stepLd s dst addr = elim (getU32 s.regs addr) [
+  | none ↦ none
+  | some address ↦ elim (loadF32 s.mem address) [
+    | none ↦ none
+    | some value ↦ some (record s { regs = setReg dst (f32 value) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepSt : State → Reg → Reg → Option State
+stepSt s addr src = elim (getU32 s.regs addr) [
+  | none ↦ none
+  | some address ↦ elim (getF32 s.regs src) [
+    | none ↦ none
+    | some value ↦ elim (storeF32 s.mem address value) [
+      | none ↦ none
+      | some mem ↦ some (record s { mem = mem; pc = s.pc + 1 })
+    ]
+  ]
+]
+
+stepAddF : State → Reg → Reg → Reg → Option State
+stepAddF s dst lhs rhs = elim (getF32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getF32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦
+        some (record s { regs = setReg dst (f32 (fadd left right)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepAddU : State → Reg → Reg → Reg → Option State
+stepAddU s dst lhs rhs = elim (getU32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getU32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦ some (record s { regs = setReg dst (u32 (left + right)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepMul : State → Reg → Reg → ℕ → Option State
+stepMul s dst src imm = elim (getU32 s.regs src) [
+  | none ↦ none
+  | some value ↦ some (record s { regs = setReg dst (u32 (value * imm)) s.regs; pc = s.pc + 1 })
+]
+
+stepSetp : State → Reg → Reg → Reg → Option State
+stepSetp s dst lhs rhs = elim (getU32 s.regs lhs) [
+  | none ↦ none
+  | some left ↦ elim (getU32 s.regs rhs) [
+    | none ↦ none
+    | some right ↦
+        some (record s { regs = setReg dst (boolean (leb right left)) s.regs; pc = s.pc + 1 })
+  ]
+]
+
+stepBra : State → Reg → ℕ → Option State
+stepBra s condition target = elim (getBool s.regs condition) [
+  | none ↦ none
+  | some take ↦ cond take (some (record s { pc = target })) (some (record s { pc = s.pc + 1 }))
+]
+
+stepInstr : State → Instr → Option State
+stepInstr s instr = elim instr [
+  | ret ↦ some (record s { halted = true })
+  | ldGlobalF32 dst addr ↦ stepLd s dst addr
+  | stGlobalF32 addr src ↦ stepSt s addr src
+  | addF32 dst lhs rhs ↦ stepAddF s dst lhs rhs
+  | addU32 dst lhs rhs ↦ stepAddU s dst lhs rhs
+  | mulU32Imm dst src imm ↦ stepMul s dst src imm
+  | setpGeU32 dst lhs rhs ↦ stepSetp s dst lhs rhs
+  | braIf cond target ↦ stepBra s cond target
+]
+
+pub step : List Instr → State → Option State
+step code s = elim (instructionAt s.pc code) [ none ↦ none | some instr ↦ stepInstr s instr ]
+
+-- Run with a fuel bound. None means a fault or exhaustion; some means a normal `ret`.
+run : List Instr → State → ℕ → Option State
+run code s zero = none
+run code s (suc fuel) =
+    cond s.halted (some s) (elim (step code s) [ none ↦ none | some next ↦ run code next fuel ])
+
+-- The observable result of a run is its global memory.
+pub runMemory : List Instr → State → ℕ → Option Memory
+runMemory code s fuel = elim (run code s fuel) [ none ↦ none | some state ↦ some state.mem ]
+
+-- The computational definitions exposed for checked examples.
+pub unfolding InterpComputes = (instructionAt, stepLd, stepSt, stepAddF, stepAddU, stepMul,
+    stepSetp, stepBra, stepInstr, step, run, runMemory)

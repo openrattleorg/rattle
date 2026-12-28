@@ -1,24 +1,36 @@
 schema: todo
 document: TODO
+row_shapes:
+  items: [id, task, done_when, refs]
 rule: Each row is open work with one done_when probe and live refs.
 items:
 - id: linux-ci-green
-  task: Get the Linux devloop --landing job green three runs in a row on a free runner, then add landing to ci-ok's needs (#5). Under Rosetta in the VM 282 of 287 test programs pass; the 5 address-space tests need native x86-64
+  task: Get the Linux devloop --landing job green three runs in a row on a free runner, then add landing to ci-ok's needs (#1194). Under Rosetta in the VM 282 of 287 test programs pass; the 5 address-space tests need native x86-64
   done_when:
     command: grep -Eq 'needs:\s*\[[^]]*landing' .github/workflows/antt.yml
   refs: [.github/workflows/antt.yml, antt/devloop.sh]
-- id: ci-ok-required
-  task: Once ci-ok is on main, require it through a ruleset with no bypass, drop the old per-job contexts, and say so in CONTRIBUTING.yaml
-  done_when:
-    command: gh api repos/openrattleorg/rattle/rulesets --jq '[.[] | select(.enforcement == "active")] | length' | grep -qv '^0$'
-  refs: [.github/workflows/antt.yml, CONTRIBUTING.yaml]
 - id: arm64-s0-probe
   task: ARM64 plan (openrattleorg/rattle#1) stage S0 - Rosetta probe in the Colima VM (AVX2/LZCNT/PDEP/FMA correctness, big PROT_NONE reservations, x86 musl AnTT check lib), then one x86 bootstrap with hashes recorded in a public doc
   done_when:
     command: test -f rattle/docs/rosetta-probe.md
   refs: [rattle/README.md, x86-model]
 - id: arm64-s2-model
-  task: ARM64 plan stage S2 - A64 integer user-mode model in Lean with AnTT twin, co-simulated on this Mac's native ARM64 and against Sail-arm (read its BSD-3-Clause-Clear license first)
+  task: ARM64 plan stage S2 (#7) - A64 integer user-mode model in Lean with AnTT twin, co-simulated on this Mac's native ARM64 and against Sail-arm (read its BSD-3-Clause-Clear license first)
   done_when:
-    command: test -d arm-model
-  refs: [x86-model/x86/lean]
+    command: "grep -A3 'id: proofs-arm64-model$' FUNCTIONALITY-CHECKLIST.yaml | grep -q 'openrattle: \"Yes\"'"
+  refs: [arm64-model, x86-model/x86/lean]
+- id: merge-queue-live
+  task: The merge queue's code is on main (#2042). Left - switch the queue on in the rules of main while main is green, and try it with one pull request
+  done_when:
+    command: gh api repos/openrattleorg/rattle/rulesets/30051623 -q '.rules[].type' | grep -qx merge_queue
+  refs: ['#2042']
+- id: antt-built-with-rattle
+  task: Build the proof checker (antt/) with Rattle, so that rustc is used nowhere (#2077 lists what is missing). tools/antt-rattle/probe.py tries every crate with the pinned compiler, and known.txt there says where each one stops
+  done_when:
+    command: "! grep -q '^EXEMPT' .github/scripts/rustc_uses.py"
+  refs: [.github/scripts/rustc_uses.py, antt/README.md]
+- id: whole-program-build-once
+  task: '#2043: keep results across the two optimiser runs of a whole-program build, so that the fully optimised proof checker builds in minutes and not in 50. Today the optimiser runs twice over the whole program (25 and 10 minutes on 6 threads) and then compiles 170,575 changed functions (14 minutes) of which about 87,000 are in the output. Two smaller changes were measured and lost, a first run that only makes copies (out of memory at 14 GB) and half the inlining budget (no gain). The change touches proved code, so its loop invariants go into proofs/Invariants. It is done when rattle/tests/unproved/whole_program_once.sh shows that no function is optimised or compiled twice in one build.'
+  done_when:
+    command: "test -s rattle/tests/unproved/whole_program_once.sh"
+  refs: [rattle/compiler/backend/build/objects/src/optimize.rt, rattle/compiler/backend/passes/optimize/src/heuristics/budget.rt]

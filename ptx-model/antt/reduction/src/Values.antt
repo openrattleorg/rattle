@@ -1,0 +1,281 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXReduction.Model use
+    Cells, Local, Move, Phase, State, next-local, output, run, run-phase, start, turn, value-or,
+    visible
+from PTXReduction.Model.Move use
+    add-values, arrive, read-input, read-own, read-partner, write-own, write-result
+from PTXReduction.Model.Phase use combine, initialize, missing-initial-barrier, publish
+from PTXReduction.Progress use phase-arrived
+from PTXReduction.Statement use Ready
+from PTXReduction.Trace use replace-keeps
+from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], cons≢nil, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev end-path : List Move
+end-path = [ arrive ]
+
+abbrev put-path : List Move
+put-path = write-own ∷ end-path
+
+abbrev add-path : List Move
+add-path = add-values ∷ put-path
+
+abbrev partner-path : ℕ → List Move
+partner-path stride = read-partner stride ∷ add-path
+
+abbrev result-path : List Move
+result-path = write-result ∷ end-path
+
+mod _ {F : Type 0} (add : F → F → F) (input initial : Cells F) where
+  abbrev cell-state : List Move → F → F → Option F → Option F → Local F
+  cell-state moves left right own result = record {
+    todo = moves;
+    left = left;
+    right = right;
+    own = own;
+    result = result;
+  }
+
+  abbrev begin-state : List Move → Local F
+  begin-state moves = cell-state moves (initial zero) (initial zero) none none
+
+  abbrev copy-state : ℕ → List Move → Option F → Local F
+  copy-state lane moves own = cell-state moves (input lane) (initial zero) own none
+
+  abbrev round-value : ℕ → ℕ → F
+  round-value stride lane = add (initial lane) (initial (lane + stride))
+
+  abbrev round-state : ℕ → ℕ → List Move → F → Option F → Local F
+  round-state stride lane moves left own = cell-state moves left (initial (lane + stride)) own none
+
+  abbrev out-state : ℕ → List Move → Option F → Local F
+  out-state lane moves result = cell-state moves (initial lane) (initial zero) none result
+
+  data Stage (lane : ℕ) : Phase → Local F → Type 0 where
+    copy-start : Stage lane initialize (begin-state (read-input ∷ put-path))
+    copy-read : Stage lane initialize (copy-state lane put-path none)
+    copy-stored : Stage lane initialize (copy-state lane end-path (some (input lane)))
+    copy-done : Stage lane initialize (copy-state lane [] (some (input lane)))
+    round-start : (stride : ℕ)
+        → lane < stride
+        → Stage lane (combine stride) (begin-state (read-own ∷ partner-path stride))
+    round-left : (stride : ℕ)
+        → lane < stride
+        → Stage lane
+            (combine stride)
+            (cell-state (partner-path stride) (initial lane) (initial zero) none none)
+    round-right : (stride : ℕ)
+        → lane < stride
+        → Stage lane (combine stride) (round-state stride lane add-path (initial lane) none)
+    round-added : (stride : ℕ)
+        → lane < stride
+        → Stage lane
+            (combine stride)
+            (round-state stride lane put-path (round-value stride lane) none)
+    round-stored : (stride : ℕ)
+        → lane < stride
+        → Stage lane (combine stride) (
+            round-state stride lane end-path
+              (round-value stride lane)
+              (some (round-value stride lane)))
+    round-done : (stride : ℕ)
+        → lane < stride
+        → Stage lane
+            (combine stride)
+            (round-state stride lane [] (round-value stride lane) (some (round-value stride lane)))
+    round-idle : (stride : ℕ) → stride ≤ lane → Stage lane (combine stride) (begin-state end-path)
+    round-idle-done : (stride : ℕ) → stride ≤ lane → Stage lane (combine stride) (begin-state [])
+    out-start : lane ≡ zero → Stage lane publish (begin-state (read-own ∷ result-path))
+    out-read : lane ≡ zero → Stage lane publish (out-state lane result-path none)
+    out-stored : lane ≡ zero → Stage lane publish (out-state lane end-path (some (initial lane)))
+    out-done : lane ≡ zero → Stage lane publish (out-state lane [] (some (initial lane)))
+    out-idle : lane ≢ zero → Stage lane publish (begin-state end-path)
+    out-idle-done : lane ≢ zero → Stage lane publish (begin-state [])
+
+  initial-round : (stride lane : ℕ) (live : Bool)
+      → ltb lane stride ≡ live
+      → Stage lane
+          (combine stride)
+          (begin-state (cond live (read-own ∷ partner-path stride) end-path))
+  initial-round stride lane true test = round-start stride ((ltb-eq-true_iff lane stride).0 test)
+  initial-round stride lane false test = round-idle stride ((ltb-eq-false_iff lane stride).0 test)
+
+  initial-output : (lane : ℕ) (live : Bool)
+      → eqb lane zero ≡ live
+      → Stage lane publish (begin-state (cond live (read-own ∷ result-path) end-path))
+  initial-output lane true test = out-start ((eqb-eq-true_iff lane zero).0 test)
+  initial-output lane false test = out-idle ((eqb-eq-false_iff lane zero).0 test)
+
+  inactive-word : (stride lane : ℕ)
+      → stride ≤ lane
+      → (l : Local F) → Stage lane (combine stride) l
+      → l.own ≡ none
+  inactive-word stride lane above _ (round-start _ _) = refl
+  inactive-word stride lane above _ (round-left _ _) = refl
+  inactive-word stride lane above _ (round-right _ _) = refl
+  inactive-word stride lane above _ (round-added _ _) = refl
+  inactive-word stride lane above _ (round-stored _ small) = absurd (omega (above, small))
+  inactive-word stride lane above _ (round-done _ small) = absurd (omega (above, small))
+  inactive-word stride lane above _ (round-idle _ _) = refl
+  inactive-word stride lane above _ (round-idle-done _ _) = refl
+
+  abbrev Locals : Phase → State F → Type 0
+  Locals phase state = (lane : ℕ) → Stage lane phase (state.locals lane)
+
+  advance :
+      (phase : Phase) (state : State F) (all : Locals phase state) (lane : ℕ) (move : Move)
+      (rest : List Move) (local : Local F)
+      → state.locals lane ≡ local
+      → local.todo ≡ move ∷ rest
+      → Stage lane phase (next-local add input (visible initial state) lane local move rest)
+      → Locals phase (turn add input initial lane state)
+  advance phase state all lane move rest local same ready next =
+      let selected = ap (λ l. l.todo) same ∙ ready in
+      rw selected (
+        replace-keeps (λ i l. Stage i phase l) state.locals lane _ all
+          (subst
+            (λ l. Stage lane phase (next-local add input (visible initial state) lane l move rest))
+            (sym same) next))
+
+  update : (phase : Phase) (state : State F) (lane : ℕ)
+      → Locals phase state
+      → Locals phase (turn add input initial lane state)
+  update phase state lane all = next phase (state.locals lane) (all lane) refl all
+    where
+      idle : (p : Phase) (local : Local F)
+          → state.locals lane ≡ local
+          → local.todo ≡ []
+          → Locals p state
+          → Locals p (turn add input initial lane state)
+      idle p local same empty before = rw (ap (λ l. l.todo) same ∙ empty) before
+
+      next : (p : Phase) (local : Local F)
+          → Stage lane p local
+          → state.locals lane ≡ local
+          → Locals p state
+          → Locals p (turn add input initial lane state)
+      next initialize _ copy-start same before =
+          advance initialize state before lane read-input put-path _ same refl copy-read
+      next initialize _ copy-read same before =
+          advance initialize state before lane write-own end-path _ same refl copy-stored
+      next initialize _ copy-stored same before =
+          advance initialize state before lane arrive [] _ same refl copy-done
+      next initialize _ copy-done same before = idle initialize _ same refl before
+      next (combine stride) _ (round-start _ small) same before =
+          advance (combine stride) state before lane read-own (partner-path stride) _ same refl
+            (rw same (round-left stride small))
+      next (combine stride) _ (round-left _ small) same before =
+          let partner = lane + stride in
+          let unchanged =
+            inactive-word stride partner omega (state.locals partner) (before partner) in
+          advance (combine stride) state before lane (read-partner stride) add-path _ same refl
+            (rw unchanged (round-right stride small))
+      next (combine stride) _ (round-right _ small) same before =
+          advance (combine stride) state before lane add-values put-path _ same refl
+            (round-added stride small)
+      next (combine stride) _ (round-added _ small) same before =
+          advance (combine stride) state before lane write-own end-path _ same refl
+            (round-stored stride small)
+      next (combine stride) _ (round-stored _ small) same before =
+          advance (combine stride) state before lane arrive [] _ same refl (round-done stride small)
+      next (combine stride) _ (round-done _ _) same before =
+          idle (combine stride) _ same refl before
+      next (combine stride) _ (round-idle _ above) same before =
+          advance (combine stride) state before lane arrive [] _ same refl
+            (round-idle-done stride above)
+      next (combine stride) _ (round-idle-done _ _) same before =
+          idle (combine stride) _ same refl before
+      next publish _ (out-start first) same before =
+          advance publish state before lane read-own result-path _ same refl
+            (rw same (out-read first))
+      next publish _ (out-read first) same before =
+          advance publish state before lane write-result end-path _ same refl (out-stored first)
+      next publish _ (out-stored first) same before =
+          advance publish state before lane arrive [] _ same refl (out-done first)
+      next publish _ (out-done _) same before = idle publish _ same refl before
+      next publish _ (out-idle other) same before =
+          advance publish state before lane arrive [] _ same refl (out-idle-done other)
+      next publish _ (out-idle-done _) same before = idle publish _ same refl before
+      next (missing-initial-barrier _) _ impossible same before = elim impossible [ ]
+
+  preserve : (phase : Phase) (order : List ℕ) (state : State F)
+      → Locals phase state
+      → Locals phase (run add input initial order state)
+  preserve phase [] state before = before
+  preserve phase (lane ∷ rest) state before =
+      preserve phase rest (turn add input initial lane state) (update phase state lane before)
+
+  copy-value : (lane : ℕ) (local : Local F)
+      → Stage lane initialize local
+      → local.todo ≡ []
+      → value-or local.own (initial lane) ≡ input lane
+  copy-value lane _ copy-start empty = absurd (cons≢nil empty)
+  copy-value lane _ copy-read empty = absurd (cons≢nil empty)
+  copy-value lane _ copy-stored empty = absurd (cons≢nil empty)
+  copy-value lane _ copy-done empty = refl
+
+  low-value : (stride lane : ℕ)
+      → lane < stride
+      → (local : Local F) → Stage lane (combine stride) local
+      → local.todo ≡ []
+      → value-or local.own (initial lane) ≡ round-value stride lane
+  low-value stride lane small _ (round-start _ _) empty = absurd (cons≢nil empty)
+  low-value stride lane small _ (round-left _ _) empty = absurd (cons≢nil empty)
+  low-value stride lane small _ (round-right _ _) empty = absurd (cons≢nil empty)
+  low-value stride lane small _ (round-added _ _) empty = absurd (cons≢nil empty)
+  low-value stride lane small _ (round-stored _ _) empty = absurd (cons≢nil empty)
+  low-value stride lane small _ (round-done _ _) empty = refl
+  low-value stride lane small _ (round-idle _ _) empty = absurd (cons≢nil empty)
+  low-value stride lane small _ (round-idle-done _ above) empty = absurd (omega (small, above))
+
+  published-value : (old : F) (local : Local F)
+      → Stage zero publish local
+      → local.todo ≡ []
+      → value-or local.result old ≡ initial zero
+  published-value old _ (out-start _) empty = absurd (cons≢nil empty)
+  published-value old _ (out-read _) empty = absurd (cons≢nil empty)
+  published-value old _ (out-stored _) empty = absurd (cons≢nil empty)
+  published-value old _ (out-done _) empty = refl
+  published-value old _ (out-idle _) empty = absurd (cons≢nil empty)
+  published-value old _ (out-idle-done other) empty = absurd (other refl)
+
+  pub initialized : (lanes : ℕ) (order : List ℕ)
+      → Ready lanes initialize order
+      → (lane : ℕ) → lane < lanes
+      → visible initial (run-phase add input initial initialize order) lane ≡ input lane
+  initialized lanes order ready lane inside =
+      let checked = preserve initialize order (start (initial zero) initialize) λ _. copy-start in
+      copy-value lane _ (checked lane)
+        (phase-arrived add input initial lanes initialize order ready lane inside)
+
+  pub combined : (lanes stride : ℕ) (order : List ℕ)
+      → stride ≤ lanes
+      → Ready lanes (combine stride) order
+      → (lane : ℕ) → lane < stride
+      → visible initial (run-phase add input initial (combine stride) order) lane
+        ≡ add (initial lane) (initial (lane + stride))
+  combined lanes stride order within ready lane small =
+      let checked =
+        preserve (combine stride) order (start (initial zero) (combine stride))
+          λ i. initial-round stride i (ltb i stride) refl in
+      low-value stride lane small _ (checked lane) (
+        phase-arrived add input initial lanes (combine stride) order ready lane
+          (omega (small, within)))
+
+  pub published : (lanes : ℕ) (order : List ℕ) (old : F)
+      → zero < lanes
+      → Ready lanes publish order
+      → output old (run-phase add input initial publish order) ≡ initial zero
+  published lanes order old inside ready =
+      let checked =
+        preserve publish order (start (initial zero) publish)
+          λ i. initial-output i (eqb i zero) refl in
+      published-value old _ (checked zero)
+        (phase-arrived add input initial lanes publish order ready zero inside)

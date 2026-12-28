@@ -1,0 +1,644 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the text of a whole request to its tokens
+
+from Rattle.sql.crate.proofs.Lexing use both_true, ends, one_of_ends, op_ends, text_of_mark, text_of_name, text_of_op, text_of_type
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use is_numeral
+from Rattle.core.specs.Numbers.Decimal use AreDigits, of_natural, value_after
+from Rattle.sql.specs.Grammar use
+    Fixed, opening, closing, comma, star, AND, ASC, BY, COUNT, DELETE, DESC, FIRST, FROM, INSERT, INTO, IS, CREATE, EXISTS, IF, KEY, PRIMARY, TABLE, TRUE,
+    LAST, LIMIT, NOT, NULL, NULLS, OFFSET, OR, ORDER, SELECT, SET, UPDATE, VALUES, WHERE, Token, fixed, word, name,
+    mark, comparison, State, between, in_word, in_name, in_quotes, after_quotes, after_at, before_number, in_number,
+    after_less, after_greater, Next, more, done, over, wrong, Asks, Reader, Tokens, and_then, begin, code,
+    emit, word_token, ended, find, finish, follow, keywords, listed, next, optional, paired, read, read_change,
+    read_condition, read_create, read_field, read_rule, read_type, read_changed, read_count, read_delete, read_filter, read_needed, read_insert, read_list, read_offset, read_mark, read_name,
+    read_order, read_ordering, read_request, read_second, read_select, read_test, read_update, same, skip,
+    skip_equals, skip_nulls, starts, tokens
+from Rattle.sql.specs.Request use
+    Condition, Field, Request, Rule, compare, create, key_rule, not_null_rule, no_rule, is_null, negation, both, either, insert, select, count, update, delete,
+    Given, Ordering, all_bytes, all_different, in_word_byte, is_given, is_one_of, is_type, keyword_texts, all_fields, all_given, all_names, all_order, can_ask, fits, fits_filter, in_name_byte,
+    is_between, is_digit, is_name, is_plain, is_some_of, is_window, is_upper, map_cells, map_condition, map_option,
+    map_request, most_levels, number_cells, number_condition, number_filter, number_option, number_request,
+    reserved, same_text, starts_name, unref, unref_append, value_at, values_cells, values_condition,
+    values_filter, values_option, values_request
+from Rattle.sql.specs.Text use
+    changed_text, create_text, fields_text, rule_text, type_text, changes_text, columns_text, comma_text, condition_text, direction_text, filter_text, mark_text,
+    marks_text, name_text, names_text, op_text, option_text, order_text, request_text, rows_text
+from Rattle.sql.types use Dialect, Names, Op, Places
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from native.List use length, length-append
+from native.Nat use add_assoc
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+abbrev pub emits : List Token → Tokens → Tokens
+emits [] later = later
+emits (t ∷ ts) later = emit t (emits ts later)
+
+emits_append : (a b : List Token) (later : Tokens) → emits (a ++ b) later ≡ emits a (emits b later)
+emits_append [] b later = refl
+emits_append (t ∷ a) b later = ap (emit t) (emits_append a b later)
+
+pub emits_all : (a : List Token) → emits a (some []) ≡ some a
+emits_all [] = refl
+emits_all (t ∷ a) = ap (emit t) (emits_all a)
+
+-- ---- The tokens of each part
+
+abbrev pub condition_tokens : Condition ℕ → List Token
+condition_tokens (compare c op k) = [ name c, comparison op, mark k ]
+condition_tokens (is_null c) = [ name c, fixed IS, fixed NULL ]
+condition_tokens (negation a) = [ fixed opening, fixed NOT ] ++ (condition_tokens a ++ [ fixed closing ])
+condition_tokens (both a b) =
+    [ fixed opening ] ++ (condition_tokens a ++ ([ fixed AND ] ++ (condition_tokens b ++ [ fixed closing ])))
+condition_tokens (either a b) =
+    [ fixed opening ] ++ (condition_tokens a ++ ([ fixed OR ] ++ (condition_tokens b ++ [ fixed closing ])))
+
+abbrev pub filter_tokens : Option (Condition ℕ) → List Token
+filter_tokens none = []
+filter_tokens (some c) = [ fixed WHERE ] ++ condition_tokens c
+
+abbrev pub changed_tokens : Dialect → Option (Condition ℕ) → List Token
+changed_tokens d none = cond d.needs_where [ fixed WHERE, fixed TRUE ] []
+changed_tokens d (some c) = filter_tokens (some c)
+
+abbrev pub comma_tokens : Bool → List Token
+comma_tokens q = cond q [ fixed comma ] []
+
+abbrev pub items : {A : Type 0} → (A → List Token) → (sep : Bool) → List A → List Token
+items one q [] = []
+items one q (x ∷ xs) = comma_tokens q ++ (one x ++ items one true xs)
+
+abbrev pub one_name : List ℕ → List Token
+one_name n = [ name n ]
+
+abbrev pub one_mark : ℕ → List Token
+one_mark k = [ mark k ]
+
+abbrev pub one_change : Given ℕ → List Token
+one_change c = [ name c.0, comparison Op.Eq, mark c.1 ]
+
+abbrev pub direction_tokens : Dialect → Bool → List Token
+direction_tokens d descending =
+    cond descending ([ fixed DESC ] ++ cond d.orders_nulls [ fixed NULLS, fixed LAST ] [])
+      ([ fixed ASC ] ++ cond d.orders_nulls [ fixed NULLS, fixed FIRST ] [])
+
+abbrev pub one_order : Dialect → Ordering → List Token
+one_order d o = [ name o.0 ] ++ direction_tokens d o.1
+
+abbrev pub order_tokens : Dialect → List Ordering → List Token
+order_tokens d [] = []
+order_tokens d (o ∷ rest) = [ fixed ORDER, fixed BY ] ++ (one_order d o ++ items (one_order d) true rest)
+
+abbrev pub option_tokens : Fixed → Option ℕ → List Token
+option_tokens w none = []
+option_tokens w (some k) = [ fixed w, mark k ]
+
+abbrev pub firsts : {V : Type 0} → List (Given V) → List (List ℕ)
+firsts [] = []
+firsts (c ∷ rest) = c.0 ∷ firsts rest
+
+abbrev pub rule_tokens : Rule → List Token
+rule_tokens key_rule = [ fixed PRIMARY, fixed KEY ]
+rule_tokens not_null_rule = [ fixed NOT, fixed NULL ]
+rule_tokens no_rule = []
+
+abbrev pub one_field : Field → List Token
+one_field f = [ name f.column ] ++ ([ word f.sql_type ] ++ rule_tokens f.rule)
+
+abbrev pub request_tokens : Dialect → Request ℕ → List Token
+request_tokens d (create t fields) =
+    [ fixed CREATE, fixed TABLE, fixed IF, fixed NOT, fixed EXISTS ] ++ ([ name t ] ++ ([ fixed opening ]
+      ++ (items one_field false fields ++ [ fixed closing ])))
+request_tokens d (insert t cells) =
+    [ fixed INSERT, fixed INTO ] ++ ([ name t ] ++ ([ fixed opening ] ++ (items one_name false (firsts cells)
+      ++ ([ fixed closing, fixed VALUES, fixed opening ] ++ (items one_mark false (values_cells cells) ++ [ fixed closing ])))))
+request_tokens d (select t cs w o l s) =
+    ([ fixed SELECT ] ++ (items one_name false cs ++ ([ fixed FROM ] ++ ([ name t ] ++ (filter_tokens w
+      ++ order_tokens d o)))))
+    ++ (option_tokens LIMIT l ++ option_tokens OFFSET s)
+request_tokens d (count t w) =
+    [ fixed SELECT, fixed COUNT, fixed opening, fixed star, fixed closing, fixed FROM ] ++ ([ name t ] ++ filter_tokens w)
+request_tokens d (update t cells w) =
+    [ fixed UPDATE ] ++ ([ name t ] ++ ([ fixed SET ] ++ (items one_change false cells ++ changed_tokens d w)))
+request_tokens d (delete t w) = [ fixed DELETE, fixed FROM ] ++ ([ name t ] ++ changed_tokens d w)
+
+-- ---- Texts, one after the other
+
+-- After `n` placeholders, the text is read as these tokens, and `m` have been read then. What follows has to end a name.
+unfoldable Written : Dialect → (n : ℕ) (text : List ℕ) (ts : List Token) (m : ℕ) → Type 0
+Written d n text ts m =
+    (rest : List ℕ) → ends rest ≡ true → tokens d between n (text ++ rest) ≡ emits ts (tokens d between m rest)
+
+-- Such a text can come after a name.
+abbrev Starts : List ℕ → Type 0
+Starts text = (rest : List ℕ) → ends rest ≡ true → ends (text ++ rest) ≡ true
+
+-- Words with a space or a bracket at the end, so that anything may follow
+unfoldable Leads : Dialect → (text : List ℕ) (ts : List Token) → Type 0
+Leads d text ts =
+    (n : ℕ) (rest : List ℕ) → tokens d between n (text ++ rest) ≡ emits ts (tokens d between n rest)
+
+nothing : (d : Dialect) (n : ℕ) → Written d n [] [] n
+unfolding Written
+nothing d n rest e = refl
+
+join : (d : Dialect) (n m k : ℕ) (a b : List ℕ) (ta tb : List Token)
+    → Written d n a ta m → Starts b → Written d m b tb k → Written d n (a ++ b) (ta ++ tb) k
+unfolding Written
+join d n m k a b ta tb first starts second rest e =
+    ap (tokens d between n) (append_assoc a b rest) ∙ first (b ++ rest) (starts rest e) ∙ ap (emits ta) (second rest e)
+    ∙ sym (emits_append ta tb _)
+
+lead : (d : Dialect) (n k : ℕ) (a b : List ℕ) (ta tb : List Token)
+    → Leads d a ta → Written d n b tb k → Written d n (a ++ b) (ta ++ tb) k
+unfolding Written Leads
+lead d n k a b ta tb first second rest e =
+    ap (tokens d between n) (append_assoc a b rest) ∙ first n (b ++ rest) ∙ ap (emits ta) (second rest e)
+    ∙ sym (emits_append ta tb _)
+
+alone : (d : Dialect) (n : ℕ) (a : List ℕ) (ta : List Token) → Leads d a ta → Written d n a ta n
+unfolding Written Leads
+alone d n a ta leads rest e = leads n rest
+
+-- ---- Each part
+
+a_name : (d : Dialect) (n : ℕ) (c : List ℕ) → is_name c ≡ true → Written d n (name_text d c) [ name c ] n
+unfolding Written
+a_name d n c h rest e = text_of_name d c n rest (both_true (is_plain c) _ h).0 e
+
+a_mark : (d : Dialect) (n : ℕ) → Written d n (mark_text d (suc n)) [ mark (suc n) ] (suc n)
+unfolding Written
+a_mark d n rest e = text_of_mark d n rest e
+
+an_op : (d : Dialect) (op : Op) → Leads d (op_text op) [ comparison op ]
+unfolding Leads
+an_op d op n rest = text_of_op d op n rest
+
+open_not : (d : Dialect) → Leads d (bytes "(NOT ") [ fixed opening, fixed NOT ]
+unfolding tokens Leads
+open_not d n rest = refl
+
+open_one : (d : Dialect) → Leads d (bytes "(") [ fixed opening ]
+unfolding tokens Leads
+open_one d n rest = refl
+
+close_one : (d : Dialect) → Leads d (bytes ")") [ fixed closing ]
+unfolding tokens Leads
+close_one d n rest = refl
+
+and_word : (d : Dialect) → Leads d (bytes " AND ") [ fixed AND ]
+unfolding tokens Leads
+and_word d n rest = refl
+
+or_word : (d : Dialect) → Leads d (bytes " OR ") [ fixed OR ]
+unfolding tokens Leads
+or_word d n rest = refl
+
+where_word : (d : Dialect) → Leads d (bytes " WHERE ") [ fixed WHERE ]
+unfolding tokens Leads
+where_word d n rest = refl
+
+-- The last word may touch what follows, so that has to end it.
+null_words : (d : Dialect) (n : ℕ) → Written d n (bytes " IS NULL") [ fixed IS, fixed NULL ] n
+unfolding tokens Written
+null_words d n [] e = refl
+null_words d n (b ∷ rest) e = one_of_ends b
+    (λ x. tokens d between n (bytes " IS NULL" ++ (x ∷ rest)) ≡ emits [ fixed IS, fixed NULL ] (tokens d between n (x ∷ rest)))
+    refl refl refl e
+
+-- ---- A condition
+
+condition : {V : Type 0} (d : Dialect) (levels n : ℕ) (c : Condition V) → fits levels c ≡ true
+    → Written d n (condition_text d (number_condition n c)) (condition_tokens (number_condition n c))
+        (n + length (values_condition c))
+condition d zero n c h = absurd (cc only h)
+condition d (suc m) n (compare c op v) h =
+    let one : suc n ≡ n + 1 = omega in
+    join d n n (n + 1) _ _ [ name c ] _ (a_name d n c h) (λ rest e. ap ends (append_assoc (op_text op) _ rest) ∙ op_ends op _)
+      (lead d n (n + 1) _ _ [ comparison op ] _ (an_op d op)
+        (subst (Written d n (mark_text d (suc n)) [ mark (suc n) ]) one (a_mark d n)))
+condition d (suc m) n (is_null c) h =
+    let none_more : n ≡ n + 0 = omega in
+    join d n n (n + 0) _ _ [ name c ] _ (a_name d n c h) (λ _ _. refl) (subst (Written d n (bytes " IS NULL") [ fixed IS, fixed NULL ]) none_more (null_words d n))
+condition d (suc m) n (negation a) h =
+    let k = n + length (values_condition a) in
+    lead d n k _ _ [ fixed opening, fixed NOT ] _ (open_not d)
+      (join d n k k _ _ _ [ fixed closing ] (condition d m n a h) (λ _ _. refl) (alone d k _ _ (close_one d)))
+condition d (suc m) n (both a b) h =
+    let hs = both_true (fits m a) (fits m b) h in
+    let va = values_condition a in
+    let vb = values_condition b in
+    let k = n + length va in
+    let l = n + length (va ++ vb) in
+    let total : k + length vb ≡ l = omega only (length-append va vb) in
+    let second : Written d k (condition_text d (number_condition k b)) (condition_tokens (number_condition k b)) l =
+        subst (Written d k (condition_text d (number_condition k b)) (condition_tokens (number_condition k b))) total (condition d m k b hs.1) in
+    lead d n l _ _ [ fixed opening ] _ (open_one d)
+      (join d n k l _ _ _ _ (condition d m n a hs.0) (λ _ _. refl)
+        (lead d k l _ _ [ fixed AND ] _ (and_word d)
+          (join d k l l _ _ _ [ fixed closing ] second (λ _ _. refl) (alone d l _ _ (close_one d)))))
+condition d (suc m) n (either a b) h =
+    let hs = both_true (fits m a) (fits m b) h in
+    let va = values_condition a in
+    let vb = values_condition b in
+    let k = n + length va in
+    let l = n + length (va ++ vb) in
+    let total : k + length vb ≡ l = omega only (length-append va vb) in
+    let second : Written d k (condition_text d (number_condition k b)) (condition_tokens (number_condition k b)) l =
+        subst (Written d k (condition_text d (number_condition k b)) (condition_tokens (number_condition k b))) total (condition d m k b hs.1) in
+    lead d n l _ _ [ fixed opening ] _ (open_one d)
+      (join d n k l _ _ _ _ (condition d m n a hs.0) (λ _ _. refl)
+        (lead d k l _ _ [ fixed OR ] _ (or_word d)
+          (join d k l l _ _ _ [ fixed closing ] second (λ _ _. refl) (alone d l _ _ (close_one d)))))
+
+-- ---- Lists
+
+comma_leads : (d : Dialect) (q : Bool) → Leads d (comma_text q) (comma_tokens q)
+unfolding tokens Leads
+comma_leads d true n rest = refl
+comma_leads d false n rest = refl
+
+names_start : (d : Dialect) (cs : List (List ℕ)) → Starts (names_text d true cs)
+names_start d [] rest e = e
+names_start d (c ∷ cs) rest e = refl
+
+names_list : (d : Dialect) (q : Bool) (n : ℕ) (cs : List (List ℕ)) → all_names cs ≡ true
+    → Written d n (names_text d q cs) (items one_name q cs) n
+names_list d q n [] h = nothing d n
+names_list d q n (c ∷ cs) h =
+    let hs = both_true (is_name c) (all_names cs) h in
+    lead d n n _ _ (comma_tokens q) _ (comma_leads d q)
+      (join d n n n _ _ [ name c ] _ (a_name d n c hs.0) (names_start d cs) (names_list d true n cs hs.1))
+
+pub columns_are_names : {V : Type 0} (d : Dialect) (q : Bool) (cells : List (Given V))
+    → columns_text d q cells ≡ names_text d q (firsts cells)
+columns_are_names d q [] = refl
+columns_are_names d q (c ∷ rest) = rw (columns_are_names d true rest) refl
+
+pub given_are_names : {V : Type 0} (cells : List (Given V)) → all_given cells ≡ all_names (firsts cells)
+given_are_names [] = refl
+given_are_names (c ∷ rest) = rw (given_are_names rest) refl
+
+pub firsts_of_numbered : {V : Type 0} (n : ℕ) (cells : List (Given V)) → firsts (number_cells n cells) ≡ firsts cells
+firsts_of_numbered n [] = refl
+firsts_of_numbered n (c ∷ rest) = ap (λ r. c.0 ∷ r) (firsts_of_numbered (suc n) rest)
+
+marks_start : (d : Dialect) (cells : List (Given ℕ)) → Starts (marks_text d true cells)
+marks_start d [] rest e = e
+marks_start d (c ∷ cells) rest e = refl
+
+marks_list : {V : Type 0} (d : Dialect) (q : Bool) (n : ℕ) (cells : List (Given V))
+    → Written d n (marks_text d q (number_cells n cells)) (items one_mark q (values_cells (number_cells n cells)))
+        (n + length (values_cells cells))
+marks_list d q n [] = subst (Written d n [] []) {y = n + 0} omega (nothing d n)
+marks_list d q n (c ∷ cells) =
+    let k = n + length (values_cells (c ∷ cells)) in
+    let total : suc n + length (values_cells cells) ≡ k = omega in
+    lead d n k _ _ (comma_tokens q) _ (comma_leads d q)
+      (join d n (suc n) k _ _ [ mark (suc n) ] _ (a_mark d n) (marks_start d (number_cells (suc n) cells))
+        (subst (Written d (suc n) (marks_text d true (number_cells (suc n) cells))
+            (items one_mark true (values_cells (number_cells (suc n) cells)))) total (marks_list d true (suc n) cells)))
+
+changes_start : (d : Dialect) (cells : List (Given ℕ)) → Starts (changes_text d true cells)
+changes_start d [] rest e = e
+changes_start d (c ∷ cells) rest e = refl
+
+changes_list : {V : Type 0} (d : Dialect) (q : Bool) (n : ℕ) (cells : List (Given V)) → all_given cells ≡ true
+    → Written d n (changes_text d q (number_cells n cells)) (items one_change q (number_cells n cells))
+        (n + length (values_cells cells))
+changes_list d q n [] h = subst (Written d n [] []) {y = n + 0} omega (nothing d n)
+changes_list d q n (c ∷ cells) h =
+    let hs = both_true (is_name c.0) (all_given cells) h in
+    let k = n + length (values_cells (c ∷ cells)) in
+    let total : suc n + length (values_cells cells) ≡ k = omega in
+    let later = subst (Written d (suc n) (changes_text d true (number_cells (suc n) cells))
+          (items one_change true (number_cells (suc n) cells))) total (changes_list d true (suc n) cells hs.1) in
+    lead d n k _ _ (comma_tokens q) _ (comma_leads d q)
+      (join d n n k _ _ [ name c.0 ] _ (a_name d n c.0 hs.0) (λ _ _. refl)
+        (lead d n k _ _ [ comparison Op.Eq ] _ (an_op d Op.Eq)
+          (join d n (suc n) k _ _ [ mark (suc n) ] _ (a_mark d n) (changes_start d (number_cells (suc n) cells)) later)))
+
+-- ---- The columns of a new table
+
+type_words : (d : Dialect) (n : ℕ) (t : List ℕ) → is_type t ≡ true → Written d n (type_text t) [ word t ] n
+unfolding Written
+type_words d n t h rest e = text_of_type d t n rest h e
+
+type_starts : (t : List ℕ) → Starts (type_text t)
+type_starts t rest e = refl
+
+rule_words : (d : Dialect) (n : ℕ) (r : Rule) → Written d n (rule_text r) (rule_tokens r) n
+unfolding tokens Written
+rule_words d n no_rule rest e = refl
+rule_words d n key_rule [] e = refl
+rule_words d n not_null_rule [] e = refl
+rule_words d n key_rule (b ∷ rest) e = one_of_ends b
+    (λ x. tokens d between n (bytes " PRIMARY KEY" ++ (x ∷ rest)) ≡ emits [ fixed PRIMARY, fixed KEY ] (tokens d between n (x ∷ rest)))
+    refl refl refl e
+rule_words d n not_null_rule (b ∷ rest) e = one_of_ends b
+    (λ x. tokens d between n (bytes " NOT NULL" ++ (x ∷ rest)) ≡ emits [ fixed NOT, fixed NULL ] (tokens d between n (x ∷ rest)))
+    refl refl refl e
+
+rule_starts : (r : Rule) → Starts (rule_text r)
+rule_starts key_rule rest e = refl
+rule_starts not_null_rule rest e = refl
+rule_starts no_rule rest e = e
+
+fields_start : (d : Dialect) (fs : List Field) → Starts (fields_text d true fs)
+fields_start d [] rest e = e
+fields_start d (f ∷ fs) rest e = refl
+
+fields_list : (d : Dialect) (q : Bool) (n : ℕ) (fs : List Field) → all_fields fs ≡ true
+    → Written d n (fields_text d q fs) (items one_field q fs) n
+fields_list d q n [] h = nothing d n
+fields_list d q n (f ∷ fs) h =
+    let hs = both_true (is_name f.column && is_type f.sql_type) (all_fields fs) h in
+    let known = both_true (is_name f.column) (is_type f.sql_type) hs.0 in
+    let N = name_text d f.column in
+    let T = type_text f.sql_type in
+    let R = rule_text f.rule in
+    let F = fields_text d true fs in
+    let typed : Written d n (T ++ R) ([ word f.sql_type ] ++ rule_tokens f.rule) n =
+        join d n n n T R [ word f.sql_type ] (rule_tokens f.rule) (type_words d n f.sql_type known.1)
+          (rule_starts f.rule) (rule_words d n f.rule) in
+    let typed_starts : Starts (T ++ R) =
+        λ rest e. ap ends (append_assoc T R rest) ∙ type_starts f.sql_type (R ++ rest) (rule_starts f.rule rest e) in
+    let item : Written d n (N ++ (T ++ R)) (one_field f) n =
+        join d n n n N (T ++ R) [ name f.column ] _ (a_name d n f.column known.0) typed_starts typed in
+    let shape : (N ++ (T ++ R)) ++ F ≡ N ++ (T ++ (R ++ F)) =
+        append_assoc N (T ++ R) F ∙ ap (λ x. N ++ x) (append_assoc T R F) in
+    lead d n n _ _ (comma_tokens q) _ (comma_leads d q)
+      (subst (λ x. Written d n x (one_field f ++ items one_field true fs) n) shape
+        (join d n n n _ _ (one_field f) _ item (fields_start d fs) (fields_list d true n fs hs.1)))
+
+create_words : (d : Dialect)
+    → Leads d (bytes "CREATE TABLE IF NOT EXISTS ") [ fixed CREATE, fixed TABLE, fixed IF, fixed NOT, fixed EXISTS ]
+unfolding tokens Leads
+create_words d n rest = refl
+
+-- ---- The clauses after the table
+
+where_starts : (d : Dialect) (w : Option (Condition ℕ)) → Starts (filter_text d w)
+where_starts d none rest e = e
+where_starts d (some c) rest e = refl
+
+where_clause : {V : Type 0} (d : Dialect) (n : ℕ) (w : Option (Condition V)) → fits_filter w ≡ true
+    → Written d n (filter_text d (number_filter n w)) (filter_tokens (number_filter n w))
+        (n + length (values_filter w))
+where_clause d n none h = subst (Written d n [] []) {y = n + 0} omega (nothing d n)
+where_clause d n (some c) h =
+    lead d n _ _ _ [ fixed WHERE ] _ (where_word d) (condition d most_levels n c h)
+
+abbrev direction_by : (nulls descending : Bool) → List ℕ
+direction_by nulls descending =
+    cond descending (bytes " DESC" ++ cond nulls (bytes " NULLS LAST") [])
+      (bytes " ASC" ++ cond nulls (bytes " NULLS FIRST") [])
+
+abbrev direction_tokens_by : (nulls descending : Bool) → List Token
+direction_tokens_by nulls descending =
+    cond descending ([ fixed DESC ] ++ cond nulls [ fixed NULLS, fixed LAST ] [])
+      ([ fixed ASC ] ++ cond nulls [ fixed NULLS, fixed FIRST ] [])
+
+all_rows : (d : Dialect) (n : ℕ) (q : Bool)
+    → Written d n (cond q (bytes " WHERE TRUE") []) (cond q [ fixed WHERE, fixed TRUE ] []) n
+unfolding tokens Written
+all_rows d n false rest e = refl
+all_rows d n true [] e = refl
+all_rows d n true (b ∷ rest) e = one_of_ends b
+    (λ x. tokens d between n (bytes " WHERE TRUE" ++ (x ∷ rest)) ≡ emits [ fixed WHERE, fixed TRUE ] (tokens d between n (x ∷ rest)))
+    refl refl refl e
+
+all_start : (q : Bool) → Starts (cond q (bytes " WHERE TRUE") [])
+all_start false rest e = e
+all_start true rest e = refl
+
+changed_starts : (d : Dialect) (w : Option (Condition ℕ)) → Starts (changed_text d w)
+changed_starts d none = all_start d.needs_where
+changed_starts d (some c) = where_starts d (some c)
+
+changed_clause : {V : Type 0} (d : Dialect) (n : ℕ) (w : Option (Condition V)) → fits_filter w ≡ true
+    → Written d n (changed_text d (number_filter n w)) (changed_tokens d (number_filter n w)) (n + length (values_filter w))
+changed_clause d n none h =
+    subst (Written d n (changed_text d none) (changed_tokens d none)) {x = n} {y = n + 0} omega (all_rows d n d.needs_where)
+changed_clause d n (some c) h = where_clause d n (some c) h
+
+direction_words : (d : Dialect) (n : ℕ) (nulls descending : Bool)
+    → Written d n (direction_by nulls descending) (direction_tokens_by nulls descending) n
+unfolding tokens Written
+direction_words d n true true [] e = refl
+direction_words d n true false [] e = refl
+direction_words d n false true [] e = refl
+direction_words d n false false [] e = refl
+direction_words d n true true (b ∷ rest) e = one_of_ends b
+    (λ x. tokens d between n (direction_by true true ++ (x ∷ rest)) ≡ emits (direction_tokens_by true true) (tokens d between n (x ∷ rest)))
+    refl refl refl e
+direction_words d n true false (b ∷ rest) e = one_of_ends b
+    (λ x. tokens d between n (direction_by true false ++ (x ∷ rest)) ≡ emits (direction_tokens_by true false) (tokens d between n (x ∷ rest)))
+    refl refl refl e
+direction_words d n false true (b ∷ rest) e = one_of_ends b
+    (λ x. tokens d between n (direction_by false true ++ (x ∷ rest)) ≡ emits (direction_tokens_by false true) (tokens d between n (x ∷ rest)))
+    refl refl refl e
+direction_words d n false false (b ∷ rest) e = one_of_ends b
+    (λ x. tokens d between n (direction_by false false ++ (x ∷ rest)) ≡ emits (direction_tokens_by false false) (tokens d between n (x ∷ rest)))
+    refl refl refl e
+
+direction_starts : (nulls descending : Bool) → Starts (direction_by nulls descending)
+direction_starts nulls true rest e = refl
+direction_starts nulls false rest e = refl
+
+order_words : (d : Dialect) → Leads d (bytes " ORDER BY ") [ fixed ORDER, fixed BY ]
+unfolding tokens Leads
+order_words d n rest = refl
+
+order_starts : (d : Dialect) (q : Bool) (os : List Ordering) → Starts (order_text d q os)
+order_starts d q [] rest e = e
+order_starts d true (o ∷ os) rest e = refl
+order_starts d false (o ∷ os) rest e = refl
+
+later_orders : (d : Dialect) (n : ℕ) (os : List Ordering) → all_order os ≡ true
+    → Written d n (order_text d true os) (items (one_order d) true os) n
+later_orders d n [] h = nothing d n
+later_orders d n (o ∷ os) h =
+    let hs = both_true (is_name o.0) (all_order os) h in
+    let item : Written d n (name_text d o.0 ++ direction_text d o.1) (one_order d o) n =
+        join d n n n _ _ [ name o.0 ] _ (a_name d n o.0 hs.0) (direction_starts d.orders_nulls o.1)
+          (direction_words d n d.orders_nulls o.1) in
+    lead d n n _ _ [ fixed comma ] _ (comma_leads d true)
+      (subst (λ x. Written d n x (one_order d o ++ items (one_order d) true os) n)
+          (append_assoc (name_text d o.0) (direction_text d o.1) (order_text d true os))
+        (join d n n n _ _ (one_order d o) _ item (order_starts d true os) (later_orders d n os hs.1)))
+
+order_clause : (d : Dialect) (n : ℕ) (os : List Ordering) → all_order os ≡ true
+    → Written d n (order_text d false os) (order_tokens d os) n
+order_clause d n [] h = nothing d n
+order_clause d n (o ∷ os) h =
+    let hs = both_true (is_name o.0) (all_order os) h in
+    let item : Written d n (name_text d o.0 ++ direction_text d o.1) (one_order d o) n =
+        join d n n n _ _ [ name o.0 ] _ (a_name d n o.0 hs.0) (direction_starts d.orders_nulls o.1)
+          (direction_words d n d.orders_nulls o.1) in
+    lead d n n _ _ [ fixed ORDER, fixed BY ] _ (order_words d)
+      (subst (λ x. Written d n x (one_order d o ++ items (one_order d) true os) n)
+          (append_assoc (name_text d o.0) (direction_text d o.1) (order_text d true os))
+        (join d n n n _ _ (one_order d o) _ item (order_starts d true os) (later_orders d n os hs.1)))
+
+option_clause : {V : Type 0} (d : Dialect) (n : ℕ) (text : List ℕ) (w : Fixed) (o : Option V)
+    → Leads d text [ fixed w ]
+    → Written d n (option_text d text (number_option n o)) (option_tokens w (number_option n o)) (n + length (values_option o))
+option_clause d n text w none leads = subst (Written d n [] []) {y = n + 0} omega (nothing d n)
+option_clause d n text w (some v) leads =
+    lead d n _ _ _ [ fixed w ] _ leads
+      (let one : suc n ≡ n + 1 = omega in subst (Written d n (mark_text d (suc n)) [ mark (suc n) ]) one (a_mark d n))
+
+limit_word : (d : Dialect) → Leads d (bytes " LIMIT ") [ fixed LIMIT ]
+unfolding tokens Leads
+limit_word d n rest = refl
+
+offset_word : (d : Dialect) → Leads d (bytes " OFFSET ") [ fixed OFFSET ]
+unfolding tokens Leads
+offset_word d n rest = refl
+
+limit_starts : (d : Dialect) (l s : Option ℕ) → Starts (option_text d (bytes " LIMIT ") l ++ option_text d (bytes " OFFSET ") s)
+limit_starts d none none rest e = e
+limit_starts d none (some k) rest e = refl
+limit_starts d (some k) s rest e = refl
+
+offset_starts : (d : Dialect) (s : Option ℕ) → Starts (option_text d (bytes " OFFSET ") s)
+offset_starts d none rest e = e
+offset_starts d (some k) rest e = refl
+
+-- ---- Whole requests
+
+insert_words : (d : Dialect) → Leads d (bytes "INSERT INTO ") [ fixed INSERT, fixed INTO ]
+unfolding tokens Leads
+insert_words d n rest = refl
+
+bracket : (d : Dialect) → Leads d (bytes " (") [ fixed opening ]
+unfolding tokens Leads
+bracket d n rest = refl
+
+values_words : (d : Dialect) → Leads d (bytes ") VALUES (") [ fixed closing, fixed VALUES, fixed opening ]
+unfolding tokens Leads
+values_words d n rest = refl
+
+select_word : (d : Dialect) → Leads d (bytes "SELECT ") [ fixed SELECT ]
+unfolding tokens Leads
+select_word d n rest = refl
+
+from_word : (d : Dialect) → Leads d (bytes " FROM ") [ fixed FROM ]
+unfolding tokens Leads
+from_word d n rest = refl
+
+count_words : (d : Dialect)
+    → Leads d (bytes "SELECT COUNT(*) FROM ") [ fixed SELECT, fixed COUNT, fixed opening, fixed star, fixed closing, fixed FROM ]
+unfolding tokens Leads
+count_words d n rest = refl
+
+update_word : (d : Dialect) → Leads d (bytes "UPDATE ") [ fixed UPDATE ]
+unfolding tokens Leads
+update_word d n rest = refl
+
+set_word : (d : Dialect) → Leads d (bytes " SET ") [ fixed SET ]
+unfolding tokens Leads
+set_word d n rest = refl
+
+delete_words : (d : Dialect) → Leads d (bytes "DELETE FROM ") [ fixed DELETE, fixed FROM ]
+unfolding tokens Leads
+delete_words d n rest = refl
+
+names_of_given : {V : Type 0} (d : Dialect) (n : ℕ) (cells : List (Given V)) → all_given cells ≡ true
+    → Written d 0 (columns_text d false (number_cells n cells)) (items one_name false (firsts (number_cells n cells))) 0
+names_of_given d n cells h =
+    subst (λ x. Written d 0 x (items one_name false (firsts (number_cells n cells))) 0)
+        (sym (columns_are_names d false (number_cells n cells)))
+      (names_list d false 0 (firsts (number_cells n cells))
+        (ap all_names (firsts_of_numbered n cells) ∙ sym (given_are_names cells) ∙ h))
+
+whole : {V : Type 0} (d : Dialect) (r : Request V) → can_ask r ≡ true
+    → (m : ℕ) × Written d 0 (request_text d (number_request r)) (request_tokens d (number_request r)) m
+whole d (create t fields) h =
+    let h0 = both_true (is_name t) _ h in
+    let h1 = both_true (is_some_of fields) (all_fields fields) h0.1 in
+    (0, lead d 0 0 _ _ [ fixed CREATE, fixed TABLE, fixed IF, fixed NOT, fixed EXISTS ] _ (create_words d)
+        (join d 0 0 0 _ _ [ name t ] _ (a_name d 0 t h0.0) (λ _ _. refl)
+          (lead d 0 0 _ _ [ fixed opening ] _ (bracket d)
+            (join d 0 0 0 _ _ _ [ fixed closing ] (fields_list d false 0 fields h1.1) (λ _ _. refl)
+              (alone d 0 _ _ (close_one d))))))
+whole d (insert t cells) h =
+    let h0 = both_true (is_name t) _ h in
+    let h1 = both_true (is_some_of cells) (all_given cells) (both_true (is_some_of cells && all_given cells) _ h0.1).0 in
+    let m = length (values_cells cells) in
+    let marks = subst (Written d 0 (marks_text d false (number_cells 0 cells))
+          (items one_mark false (values_cells (number_cells 0 cells)))) {x = 0 + m} {y = m} omega (marks_list d false 0 cells) in
+    (m, lead d 0 m _ _ [ fixed INSERT, fixed INTO ] _ (insert_words d)
+        (join d 0 0 m _ _ [ name t ] _ (a_name d 0 t h0.0) (λ _ _. refl)
+          (lead d 0 m _ _ [ fixed opening ] _ (bracket d)
+            (join d 0 0 m _ _ _ _ (names_of_given d 0 cells h1.1) (λ _ _. refl)
+              (lead d 0 m _ _ [ fixed closing, fixed VALUES, fixed opening ] _ (values_words d)
+                (join d 0 m m _ _ _ [ fixed closing ] marks (λ _ _. refl) (alone d m _ _ (close_one d))))))))
+whole d (select t cs w o l s) h =
+    let h0 = both_true (is_name t) _ h in
+    let h1 = both_true (is_some_of cs && all_names cs) _ h0.1 in
+    let h2 = both_true (is_some_of cs) (all_names cs) h1.0 in
+    let h3 = both_true (fits_filter w) _ h1.1 in
+    let h4 = both_true (all_order o) (is_window l s) h3.1 in
+    let a = length (values_filter w) in
+    let b = a + length (values_option l) in
+    let m = b + length (values_option s) in
+    let filtered = subst (Written d 0 (filter_text d (number_filter 0 w)) (filter_tokens (number_filter 0 w)))
+          {x = 0 + a} {y = a} omega (where_clause d 0 w h3.0) in
+    let rows : Written d 0 (rows_text d t cs (number_filter 0 w) o)
+          ([ fixed SELECT ] ++ (items one_name false cs ++ ([ fixed FROM ] ++ ([ name t ] ++ (filter_tokens (number_filter 0 w)
+            ++ order_tokens d o))))) a =
+        lead d 0 a _ _ [ fixed SELECT ] _ (select_word d)
+          (join d 0 0 a _ _ _ _ (names_list d false 0 cs h2.1) (λ _ _. refl)
+            (lead d 0 a _ _ [ fixed FROM ] _ (from_word d)
+              (join d 0 0 a _ _ [ name t ] _ (a_name d 0 t h0.0)
+                  (λ rest e. ap ends (append_assoc (filter_text d (number_filter 0 w)) _ rest)
+                    ∙ where_starts d (number_filter 0 w) _ (order_starts d false o rest e))
+                (join d 0 a a _ _ _ _ filtered (order_starts d false o) (order_clause d a o h4.0))))) in
+    (m, join d 0 a m _ _ _ _ rows (limit_starts d (number_option a l) (number_option b s))
+        (join d a b m _ _ _ _ (option_clause d a (bytes " LIMIT ") LIMIT l (limit_word d)) (offset_starts d (number_option b s))
+          (option_clause d b (bytes " OFFSET ") OFFSET s (offset_word d))))
+whole d (count t w) h =
+    let h0 = both_true (is_name t) (fits_filter w) h in
+    let m = 0 + length (values_filter w) in
+    (m, lead d 0 m _ _ [ fixed SELECT, fixed COUNT, fixed opening, fixed star, fixed closing, fixed FROM ] _ (count_words d)
+        (join d 0 0 m _ _ [ name t ] _ (a_name d 0 t h0.0) (where_starts d (number_filter 0 w)) (where_clause d 0 w h0.1)))
+whole d (update t cells w) h =
+    let h0 = both_true (is_name t) _ h in
+    let h1 = both_true (is_some_of cells && all_given cells) _ h0.1 in
+    let h2 = both_true (is_some_of cells) (all_given cells) h1.0 in
+    let h3 = both_true (all_different cells) (fits_filter w) h1.1 in
+    let a = length (values_cells cells) in
+    let m = a + length (values_filter w) in
+    let changed = subst (Written d 0 (changes_text d false (number_cells 0 cells)) (items one_change false (number_cells 0 cells)))
+          {x = 0 + a} {y = a} omega (changes_list d false 0 cells h2.1) in
+    (m, lead d 0 m _ _ [ fixed UPDATE ] _ (update_word d)
+        (join d 0 0 m _ _ [ name t ] _ (a_name d 0 t h0.0) (λ _ _. refl)
+          (lead d 0 m _ _ [ fixed SET ] _ (set_word d)
+            (join d 0 a m _ _ _ _ changed (changed_starts d (number_filter a w)) (changed_clause d a w h3.1)))))
+whole d (delete t w) h =
+    let h0 = both_true (is_name t) (fits_filter w) h in
+    let m = 0 + length (values_filter w) in
+    (m, lead d 0 m _ _ [ fixed DELETE, fixed FROM ] _ (delete_words d)
+        (join d 0 0 m _ _ [ name t ] _ (a_name d 0 t h0.0) (changed_starts d (number_filter 0 w)) (changed_clause d 0 w h0.1)))
+
+end_of_text : (d : Dialect) (m : ℕ) → tokens d between m [] ≡ some []
+unfolding tokens
+end_of_text d m = refl
+
+pub request_reads : {V : Type 0} (d : Dialect) (r : Request V) → can_ask r ≡ true
+    → tokens d between 0 (request_text d (number_request r)) ≡ some (request_tokens d (number_request r))
+unfolding Written
+request_reads d r h =
+    let it = whole d r h in
+    let ts = request_tokens d (number_request r) in
+    ap (tokens d between 0) (sym (append-nil (request_text d (number_request r)))) ∙ it.1 [] refl
+    ∙ ap (emits ts) (end_of_text d it.0) ∙ emits_all ts

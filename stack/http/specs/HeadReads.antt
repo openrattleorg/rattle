@@ -1,0 +1,60 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `head` and `request` read, from the numbers that the code of `src/` finds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.head.specs.FieldLines use prepend
+from Rattle.head.specs.Grammar use Field, Head, crlf, is_tchar, is_vchar
+from Rattle.head.specs.Host use host_rule
+from Rattle.head.specs.Reading use
+    after, and_then, field_lines, head, left, run, taken, version
+from Rattle.head.specs.Requests use request
+from Rattle.head.specs.Scan use count, run_some
+from native.List use drop, drop-drop, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The head that the numbers stand for.
+abbrev pub head_of : (T : List ℕ) (method_end target_start target_end major minor : ℕ) (fields : List Field) → Head
+head_of T method_end target_start target_end major minor fields =
+    record {
+      method = take method_end T;
+      target = take (target_end - target_start) (drop target_start T);
+      major = major;
+      minor = minor;
+      fields = fields;
+    }
+
+pub prepend_nil : (o : Option (List Field × List ℕ)) (fields : List Field) (rest : List ℕ)
+    → and_then o (prepend []) ≡ some (fields, rest) → o ≡ some (fields, rest)
+unfolding and_then prepend
+prepend_nil none fields rest e = absurd (cc only e)
+prepend_nil (some r) fields rest e = cc only e
+
+pub head_of_numbers : (T : List ℕ) (me ts te major minor used : ℕ) (fields : List Field)
+    → me ≡ count is_tchar T → 0 < me
+    → after [ 32 ] (drop me T) ≡ some (drop ts T) → ts ≡ me + 1
+    → te ≡ ts + count is_vchar (drop ts T) → ts < te
+    → after [ 32 ] (drop te T) ≡ some (drop (te + 1) T)
+    → version (drop (te + 1) T) ≡ some ((major, minor), drop (te + 9) T)
+    → after crlf (drop (te + 9) T) ≡ some (drop (te + 11) T)
+    → field_lines (length (drop (te + 11) T)) (drop (te + 11) T) ≡ some (fields, drop used T)
+    → head T ≡ some (head_of T me ts te major minor fields, drop used T)
+unfolding head and_then
+head_of_numbers T me ts te major minor used fields e1 p1 a1 s1 e3 p3 a3 v h6 hf =
+    let c1 : count is_tchar T ≡ me = sym e1 in
+    let r1 = run_some is_tchar T (omega only (p1, e1)) in
+    let d1 : drop (count is_tchar T) T ≡ drop me T = ap (λ n. drop n T) c1 in
+    let c3 : count is_vchar (drop ts T) ≡ te - ts = omega only (e3, p3) in
+    let r3 = run_some is_vchar (drop ts T) (omega only (e3, p3)) in
+    let d3 : drop (count is_vchar (drop ts T)) (drop ts T) ≡ drop te T =
+        drop-drop (count is_vchar (drop ts T)) ts T ∙ ap (λ n. drop n T) (omega only e3) in
+    rw (r1, d1, c1, a1, r3, d3, c3, a3, v, h6, hf) refl
+
+-- The head, and a Host that is as it should be, make the request.
+pub request_of : (T : List ℕ) (found : Head) (rest : List ℕ)
+    → head T ≡ some (found, rest) → host_rule found ≡ true → request T ≡ some (found, rest)
+unfolding request and_then
+request_of T found rest is ok = rw (is, ok) refl

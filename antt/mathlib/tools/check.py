@@ -530,8 +530,13 @@ def main(args):
         run.load([] if ALONE else sorted((work / "out/draft").glob("*.jsonl")))
         if not (run.name or ALONE):
             fail(3, f"there are no drafts in {work}/out/draft")
-        roots = [i for i, n in enumerate(run.lean) if n in names]
-        if sorted(run.lean[i] for i in roots) != sorted(names):
+        # A copy at Prop of what was asked for has the levels that are zero behind an @.
+        roots = [
+            i
+            for i, n in enumerate(run.lean)
+            if n in names or n.rpartition("@")[0] in names
+        ]
+        if sorted(run.lean[i] for i in roots if run.lean[i] in names) != sorted(names):
             fail(3, "the drafts don't have each name once: " + ", ".join(names))
         run.narrow(roots or range(len(run.name)))
         run.lay()

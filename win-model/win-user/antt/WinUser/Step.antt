@@ -1,0 +1,392 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The steps of a process, one event at a time. A call is two events, its start and its return, and
+-- events of other threads may come between them.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from WinUser.Api use Api
+from WinUser.Bytes use at, erase, find, getOr, has, holds, isSome, larger, number, roundUp, sameBool
+from WinUser.Check use
+    argNumber, isBad, isCode, isNoHandle, lacksHandle, paramsFit, reading, replyFits
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Effect, Kind, Reply, Row
+from WinUser.State use
+    Handle, Known, Pending, Region, State, Thread, addHandle, addRegion, dropClosing, dropFreeing,
+    dropThread, findClosing, findOpen, findThread, inUse, inWinsock, isFreeing, isOpen, isStandard,
+    isWinsock, newThread, noSockets, pageBytes, regionOf, setFlags, setThread, startClosing,
+    startFreeing
+from native.Bool use eqb, leb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub data Event : Type 0 where
+  -- The thread calls a function.
+  start : (thread : ℕ) (api : Api) (args : List Arg) → Event
+  -- Its call returns.
+  finish : (thread : ℕ) (reply : Reply) → Event
+  -- A thread starts to run. It is that of a `CreateThread` which has returned or, with `parent`,
+  -- which that thread is still in.
+  begin : (thread : ℕ) (parent : Option ℕ) → Event
+  -- The start function of a thread returns.
+  leave : (thread : ℕ) → Event
+
+-- What a program did that the model does not cover. Nothing is claimed from here on.
+pub data Undefined : Type 0 where
+  -- No such thread, or it is still in a call.
+  thread : Undefined
+  -- The arguments do not fit the row.
+  arguments : Undefined
+  -- Closing what another thread's call still uses.
+  handleInUse : Undefined
+  -- Freeing what is not a mapping, or a block that was not lent.
+  notOwned : Undefined
+  -- A call of Winsock before `WSAStartup`, or the last `WSACleanup` too early.
+  winsock : Undefined
+
+-- What Windows did that the model does not allow.
+pub data Impossible : Type 0 where
+  thread : Impossible
+  -- The function does not return, or not this.
+  result : Impossible
+  -- It wrote outside a buffer, or not what a success promises.
+  outputs : Impossible
+  -- A handle, socket or mapping that is not new, or is not of a form that Windows gives.
+  notNew : Impossible
+  -- The call had to fail and did not, or the reverse.
+  outcome : Impossible
+  -- An answer that disagrees with an earlier one.
+  changed : Impossible
+
+pub data Outcome : Type 0 where
+  next : (s : State) → Outcome
+  undefined : (why : Undefined) → Outcome
+  impossible : (why : Impossible) → Outcome
+
+-- Goes on with the next state, if there is one.
+unfoldable pub andThen : Outcome → (State → Outcome) → Outcome
+andThen (Outcome.next s) f = f s
+andThen (Outcome.undefined why) _ = Outcome.undefined why
+andThen (Outcome.impossible why) _ = Outcome.impossible why
+
+-- The first parameter, which is a handle or an address.
+unfoldable pub firstNumber : List Arg → ℕ
+firstNumber args = getOr 0 (argNumber args 0)
+
+unfoldable pub isStandardHandle : Option Handle → Bool
+isStandardHandle none = false
+isStandardHandle (some h) = isStandard h.kind
+
+unfoldable pub startClose : State → ℕ → Outcome
+startClose s v = cond (inUse v s.threads) (Outcome.undefined Undefined.handleInUse) (
+    Outcome.next (record s {
+      handles = startClosing v s.handles;
+      standardClosed = s.standardClosed || isStandardHandle (findOpen v s.handles);
+    }))
+
+unfoldable pub startFree : State → ℕ → Option Region → Outcome
+startFree _ _ none = Outcome.undefined Undefined.notOwned
+startFree s a (some r) =
+    cond (eqb r.base a) (Outcome.next (record s { regions = startFreeing r.base s.regions }))
+      (Outcome.next s)
+
+unfoldable pub startFlags : State → (mask : ℕ) → Option Handle → Outcome
+startFlags s _ none = Outcome.next s
+startFlags s mask (some h) = Outcome.next (record s {
+  handles =
+      setFlags h.value (cond (eqb (mask % 2) 1) none h.inherits)
+        (cond (eqb (mask / 2) 1) none h.keeps) s.handles;
+})
+
+-- The change to the process at the start of the call, or what is wrong. Another thread may find the
+-- old flags of a handle or the new ones, and calls may overlap in any order, so the model forgets the
+-- flags that a program sets.
+unfoldable pub startEffect : State → List Arg → Effect → Outcome
+startEffect s args Effect.closes = startClose s (firstNumber args)
+startEffect s args Effect.closesSocket = startClose s (firstNumber args)
+startEffect s args Effect.frees =
+    startFree s (firstNumber args) (regionOf (firstNumber args) s.regions)
+startEffect s args Effect.takesBack =
+    cond (has (firstNumber args) s.loans)
+      (Outcome.next (record s { loans = erase (firstNumber args) s.loans }))
+      (Outcome.undefined Undefined.notOwned)
+startEffect s _ Effect.stopsWinsock = cond (eqb s.winsock 0) (Outcome.undefined Undefined.winsock) (
+    cond (eqb s.winsock 1 && not (noSockets s.handles && not (inWinsock s.threads)))
+      (Outcome.undefined Undefined.winsock) (Outcome.next (record s { winsock = s.winsock - 1 })))
+startEffect s args Effect.setsFlags =
+    startFlags s (getOr 0 (argNumber args 1)) (findOpen (firstNumber args) s.handles)
+startEffect s args (Effect.ends i) =
+    Outcome.next (record s { ending = getOr 0 (argNumber args i) ∷ s.ending })
+startEffect s _ _ = Outcome.next s
+
+unfoldable pub needsNoStartup : Effect → Bool
+needsNoStartup Effect.startsWinsock = true
+needsNoStartup Effect.tellsSocketError = true
+needsNoStartup _ = false
+
+-- Winsock is ready, or the function does not need it.
+unfoldable pub winsockReady : State → Row → Bool
+winsockReady s r = not (isWinsock r.dll) || (ltb 0 s.winsock || needsNoStartup r.effect)
+
+unfoldable pub enterCall : State → Thread → Pending → Outcome
+enterCall s t p =
+    Outcome.next (record s { threads = setThread (record t { pending = some p }) s.threads })
+
+unfoldable pub startCall : State → Api → List Arg → Option Thread → Outcome
+startCall _ _ _ none = Outcome.undefined Undefined.thread
+startCall s api args (some t) = cond (isSome t.pending) (Outcome.undefined Undefined.thread) (
+    cond (not (paramsFit s.handles args (row api).params args))
+      (Outcome.undefined Undefined.arguments)
+      (cond (not (winsockReady s (row api))) (Outcome.undefined Undefined.winsock) (
+        andThen (startEffect s args (row api).effect)
+          λ x. enterCall x t (record { api = api; args = args; ticks = s.ticks; begun = false }))))
+
+unfoldable pub onStart : State → ℕ → Api → List Arg → Outcome
+onStart s i api args = startCall s api args (findThread i s.threads)
+
+-- What a `security` parameter says of a new handle. A row without one says nothing.
+unfoldable pub inheritsOf : Option Arg → Option Bool
+inheritsOf (some Arg.null) = some false
+inheritsOf (some (Arg.bytes b)) = some (not (eqb (number (take 4 (drop 16 b))) 0))
+inheritsOf _ = none
+
+unfoldable pub newHandle : ℕ → Kind → Option Bool → Handle
+newHandle v k i = record { value = v; kind = k; inherits = i; keeps = some false; closing = false }
+
+unfoldable pub withHandles : State → Impossible → Option (List Handle) → Outcome
+withHandles _ why none = Outcome.impossible why
+withHandles s _ (some l) = Outcome.next (record s { handles = l })
+
+-- The process with one more handle, or `notNew`.
+unfoldable pub giveHandle : State → Handle → Outcome
+giveHandle s h = withHandles s Impossible.notNew (addHandle h s.handles)
+
+unfoldable pub written : Reply → ℕ → ℕ
+written reply i = number (getOr [] (find i reply.outputs))
+
+unfoldable pub checked : State → Impossible → Bool → Outcome
+checked s why b = cond b (Outcome.next s) (Outcome.impossible why)
+
+unfoldable pub addFact : State → (key value : ℕ) → State
+addFact s k v = record s { facts = record { key = k; value = v } ∷ s.facts }
+
+unfoldable pub giveFactAs : State → (key value : ℕ) (known : Option ℕ) → Outcome
+giveFactAs s k v none = Outcome.next (addFact s k v)
+giveFactAs s _ v (some known) = checked s Impossible.changed (eqb known v)
+
+-- The first answer under a key is kept, and later ones have to be the same.
+unfoldable pub giveFact : State → (key value : ℕ) → Outcome
+giveFact s k v = giveFactAs s k v (find k s.facts)
+
+unfoldable pub giveStandardAs : State → (key value : ℕ) (known : Option ℕ) → Outcome
+giveStandardAs s _ v (some known) = checked s Impossible.changed (eqb known v)
+giveStandardAs s k v none =
+    cond (isNoHandle v || (s.standardClosed || isOpen v s.handles)) (Outcome.next (addFact s k v))
+      (giveHandle (addFact s k v) (record (newHandle v Kind.standard none) { keeps = none }))
+
+-- What `GetStdHandle` gave. The first time, it is a handle that the program may use, unless it is
+-- none, or may be the number of one that the program has closed.
+unfoldable pub giveStandard : State → (key value : ℕ) → Outcome
+giveStandard s k v = giveStandardAs s k v (find k s.facts)
+
+unfoldable pub allows : (code : ℕ) → Known → Bool
+allows _ Known.unknown = true
+allows code Known.failure = not (eqb code 0)
+allows code (Known.exactly c) = eqb c code
+
+-- What was known is not contradicted.
+unfoldable pub agrees : (known : Option Bool) (now : Bool) → Bool
+agrees none _ = true
+agrees (some b) now = sameBool b now
+
+unfoldable pub giveCopy : State → Pending → Reply → Option Handle → Outcome
+giveCopy _ _ _ none = Outcome.impossible Impossible.outcome
+giveCopy s p reply (some source) =
+    giveHandle s
+      (newHandle (written reply 3) source.kind (some (not (holds (argNumber p.args 5) 0))))
+
+unfoldable pub endClose : State → ℕ → Option Handle → Outcome
+endClose _ _ none = Outcome.impossible Impossible.outcome
+endClose s v (some _) = Outcome.next (record s { handles = dropClosing v s.handles })
+
+-- The close failed, so the handle is open again.
+unfoldable pub undoClose : State → ℕ → Option Handle → Outcome
+undoClose _ _ none = Outcome.impossible Impossible.outcome
+undoClose s v (some h) =
+    withHandles s Impossible.outcome
+      (addHandle (record h { closing = false }) (dropClosing v s.handles))
+
+unfoldable pub tellFlags : State → (flags : ℕ) → Option Handle → Outcome
+tellFlags _ _ none = Outcome.impossible Impossible.outcome
+tellFlags s flags (some h) =
+    checked s Impossible.changed
+      (ltb flags 4 && (agrees h.inherits (eqb (flags % 2) 1) && agrees h.keeps (eqb (flags / 2) 1)))
+
+unfoldable pub withRegions : State → Option (List Region) → Outcome
+withRegions _ none = Outcome.impossible Impossible.notNew
+withRegions s (some l) = Outcome.next (record s { regions = l })
+
+unfoldable pub giveRegion : State → Region → Outcome
+giveRegion s r = withRegions s (addRegion r s.regions)
+
+unfoldable pub givePipe : State → (inherits : Option Bool) (one two : ℕ) → Outcome
+givePipe s i one two =
+    andThen (giveHandle s (newHandle one Kind.pipe i)) λ x. giveHandle x (newHandle two Kind.pipe i)
+
+-- The change to the process at the return of a call that succeeded.
+unfoldable pub successEffect : State → Thread → Pending → Reply → Effect → Outcome
+successEffect s _ _ _ Effect.none = Outcome.next s
+successEffect s _ _ _ Effect.stopsWinsock = Outcome.next s
+successEffect s _ _ _ Effect.takesBack = Outcome.next s
+successEffect s _ _ _ Effect.setsError = Outcome.next s
+successEffect s _ _ _ Effect.setsFlags = Outcome.next s
+successEffect s _ _ _ Effect.polls = Outcome.next s
+successEffect s _ _ _ Effect.startsWinsock = Outcome.next (record s { winsock = s.winsock + 1 })
+successEffect s _ p reply (Effect.opens k i) =
+    giveHandle s (newHandle reply.result k (inheritsOf (at p.args i)))
+successEffect s _ p reply Effect.startsThread =
+    giveHandle (record s { unborn = s.unborn + cond p.begun 0 1 })
+      (newHandle reply.result Kind.thread (some false))
+successEffect s _ p reply Effect.opensPipe =
+    givePipe s (inheritsOf (at p.args 2)) (written reply 0) (written reply 1)
+successEffect s _ p reply Effect.copies =
+    giveCopy s p reply (findOpen (getOr 0 (argNumber p.args 1)) s.handles)
+successEffect s _ p _ Effect.closes =
+    endClose s (firstNumber p.args) (findClosing (firstNumber p.args) s.handles)
+successEffect s _ p _ Effect.closesSocket =
+    endClose s (firstNumber p.args) (findClosing (firstNumber p.args) s.handles)
+successEffect s _ p reply Effect.tellsFlags =
+    tellFlags s (written reply 1) (findOpen (firstNumber p.args) s.handles)
+successEffect s _ p reply Effect.opensSocket = giveHandle s (
+    newHandle reply.result Kind.socket
+      (cond (eqb (getOr 0 (argNumber p.args 5) / 128) 1) (some false) none))
+successEffect s _ _ reply Effect.accepts = giveHandle s (newHandle reply.result Kind.socket none)
+successEffect s _ p reply Effect.allocates = giveRegion s (record {
+  base = reply.result;
+  size = roundUp pageBytes (getOr 0 (argNumber p.args 1));
+  freeing = false;
+})
+successEffect s _ p _ Effect.frees =
+    cond (isFreeing (firstNumber p.args) s.regions)
+      (Outcome.next (record s { regions = dropFreeing (firstNumber p.args) s.regions }))
+      (Outcome.impossible Impossible.outcome)
+successEffect s _ _ reply Effect.lends =
+    cond (has reply.result s.loans) (Outcome.impossible Impossible.notNew)
+      (Outcome.next (record s { loans = reply.result ∷ s.loans }))
+successEffect s _ p reply Effect.standard = giveStandard s (firstNumber p.args) reply.result
+successEffect s _ _ reply (Effect.constant k) = giveFact s k reply.result
+successEffect s _ _ reply (Effect.constantOut k) =
+    cond (eqb (written reply 0) 0) (Outcome.impossible Impossible.outputs)
+      (giveFact s k (written reply 0))
+-- The clocks of two processors may differ by one tick.
+successEffect s _ p reply Effect.ticks =
+    cond (leb p.ticks (written reply 0 + 1))
+      (Outcome.next (record s { ticks = larger s.ticks (written reply 0) }))
+      (Outcome.impossible Impossible.changed)
+successEffect s t _ reply Effect.tellsError =
+    checked s Impossible.changed (allows reply.result t.error)
+successEffect s t _ reply Effect.tellsSocketError =
+    checked s Impossible.changed (allows reply.result t.socketError)
+successEffect _ _ _ _ (Effect.ends _) = Outcome.impossible Impossible.result
+
+-- The change to the process at the return of a call that failed. After `CreateThread`, the thread may
+-- not have run. After `closesocket`, the socket stays open, as with `WSAEWOULDBLOCK`.
+unfoldable pub failureEffect : State → Pending → Effect → Outcome
+failureEffect s p Effect.startsThread = checked s Impossible.outcome (not p.begun)
+failureEffect s p Effect.closesSocket =
+    undoClose s (firstNumber p.args) (findClosing (firstNumber p.args) s.handles)
+failureEffect s _ _ = Outcome.next s
+
+unfoldable pub leaveCall : Thread → (error socketError : Known) → Thread
+leaveCall t e f = record t { error = e; socketError = f; pending = none }
+
+-- The thread after its call: what is known of the last error, and no call.
+unfoldable pub returned : Row → List Arg → Reply → (success : Bool) → Thread → Effect → Thread
+returned _ _ reply _ t Effect.tellsError = leaveCall t (Known.exactly reply.result) Known.unknown
+returned _ _ reply _ t Effect.tellsSocketError =
+    leaveCall t Known.unknown (Known.exactly reply.result)
+returned _ args _ _ t Effect.setsError =
+    leaveCall t (Known.exactly (firstNumber args)) Known.unknown
+returned r _ _ success t _ =
+    cond (success || isCode r.returns) (leaveCall t Known.unknown Known.unknown) (
+      cond (isWinsock r.dll) (leaveCall t Known.unknown Known.failure)
+        (leaveCall t Known.failure Known.unknown))
+
+unfoldable pub giveThread : State → Thread → Outcome
+giveThread s t = Outcome.next (record s { threads = setThread t s.threads })
+
+unfoldable pub finishAs : State → Thread → Pending → Reply → Row → (success : Option Bool) → Outcome
+finishAs _ _ _ _ _ none = Outcome.impossible Impossible.result
+finishAs s t p reply r (some success) =
+    cond (lacksHandle r.params p.args && not (isBad reply.result r.returns))
+      (Outcome.impossible Impossible.outcome)
+      (cond (not (replyFits r p.args reply success)) (Outcome.impossible Impossible.outputs) (
+        andThen (cond success (successEffect s t p reply r.effect) (failureEffect s p r.effect))
+          λ x. giveThread x (returned r p.args reply success t r.effect)))
+
+unfoldable pub finishCall : State → Thread → Reply → Option Pending → Outcome
+finishCall _ _ _ none = Outcome.impossible Impossible.thread
+finishCall s t reply (some p) =
+    finishAs s t p reply (row p.api) (reading p.args reply.result (row p.api).returns)
+
+unfoldable pub finishOf : State → Reply → Option Thread → Outcome
+finishOf _ _ none = Outcome.impossible Impossible.thread
+finishOf s reply (some t) = finishCall s t reply t.pending
+
+unfoldable pub onFinish : State → ℕ → Reply → Outcome
+onFinish s i reply = finishOf s reply (findThread i s.threads)
+
+unfoldable pub makesThread : Effect → Bool
+makesThread Effect.startsThread = true
+makesThread _ = false
+
+unfoldable pub beginFrom : State → ℕ → Thread → Option Pending → Outcome
+beginFrom _ _ _ none = Outcome.impossible Impossible.thread
+beginFrom s i t (some p) =
+    cond (makesThread (row p.api).effect && not p.begun)
+      (Outcome.next (record s {
+        threads =
+            newThread i
+            ∷ setThread (record t { pending = some (record p { begun = true }) }) s.threads;
+      }))
+      (Outcome.impossible Impossible.thread)
+
+unfoldable pub beginIn : State → ℕ → Option Thread → Outcome
+beginIn _ _ none = Outcome.impossible Impossible.thread
+beginIn s i (some t) = beginFrom s i t t.pending
+
+unfoldable pub beginBy : State → ℕ → (parent : Option ℕ) → Outcome
+beginBy s i none =
+    cond (eqb s.unborn 0) (Outcome.impossible Impossible.thread)
+      (Outcome.next (record s { unborn = s.unborn - 1; threads = newThread i ∷ s.threads }))
+beginBy s i (some parent) = beginIn s i (findThread parent s.threads)
+
+unfoldable pub onBegin : State → ℕ → (parent : Option ℕ) → Outcome
+onBegin s i parent =
+    cond (isSome (findThread i s.threads)) (Outcome.impossible Impossible.thread)
+      (beginBy s i parent)
+
+unfoldable pub leaveAs : State → ℕ → Option Thread → Outcome
+leaveAs _ _ none = Outcome.impossible Impossible.thread
+leaveAs s i (some t) =
+    cond (isSome t.pending) (Outcome.impossible Impossible.thread)
+      (Outcome.next (record s { threads = dropThread i s.threads }))
+
+unfoldable pub onLeave : State → ℕ → Outcome
+onLeave s i = leaveAs s i (findThread i s.threads)
+
+unfoldable pub step : State → Event → Outcome
+step s (Event.start i api args) = onStart s i api args
+step s (Event.finish i reply) = onFinish s i reply
+step s (Event.begin i parent) = onBegin s i parent
+step s (Event.leave i) = onLeave s i
+
+-- Follows the events of a run until one that the model does not cover or does not allow.
+unfoldable pub run : State → List Event → Outcome
+run s [] = Outcome.next s
+run s (e ∷ rest) = andThen (step s e) λ x. run x rest
+
+-- The process may have ended with this code.
+unfoldable pub mayEndWith : State → ℕ → Bool
+mayEndWith s code = has code s.ending

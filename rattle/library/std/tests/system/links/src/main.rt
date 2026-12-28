@@ -1,0 +1,164 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Hard links, symbolic links, reading a link, and cutting a file, in a folder of the program's own. The same program runs
+//! on Linux (`program_test`) and on Windows (`tests/windows/std`), and prints the same lines.
+
+#![dialect(Rust)]
+
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::fs::{MetadataExt, symlink};
+
+/// The raw error number of a failed call, or `None` for one that worked.
+fn code<T>(result: io::Result<T>) -> Option<i32> {
+    result.err().and_then(|error| error.raw_os_error())
+}
+
+/// Where a link points, with `/` for Windows' `\`: a relative target is stored with the separator of the system.
+fn points_to(name: &str) -> String {
+    match fs::read_link(name) {
+        Ok(target) => target.to_string_lossy().replace('\\', "/"),
+        Err(error) => format!("error {:?}", error.raw_os_error()),
+    }
+}
+
+fn text(name: &str) -> String {
+    fs::read_to_string(name).unwrap_or_else(|error| format!("error {:?}", error.raw_os_error()))
+}
+
+/// A hard link is a second name for one file.
+fn hard_links() -> io::Result<()> {
+    fs::write("a", "one")?;
+    fs::hard_link("a", "b")?;
+    OpenOptions::new().append(true).open("b")?.write_all(b"+two")?;
+    println!("hard: {} {} {} {}", text("a"), text("b"), fs::metadata("a")?.nlink(), fs::metadata("b")?.len());
+    fs::remove_file("a")?;
+    println!("hard: after removing a: {} {}", text("b"), fs::metadata("b")?.nlink());
+    println!("hard: errors {:?} {:?} {:?}", code(fs::hard_link("none", "c")), code(fs::hard_link("b", "b")), code(fs::hard_link("b", "no/dir/c")));
+    fs::create_dir("folder")?;
+    println!("hard: a folder {:?}", code(fs::hard_link("folder", "folder2")));
+    Ok(())
+}
+
+/// A symbolic link to a file, to a folder, and to nothing.
+fn symbolic_links() -> io::Result<()> {
+    symlink("b", "file_link")?;
+    println!("file link: {} {}", text("file_link"), points_to("file_link"));
+    let link = fs::symlink_metadata("file_link")?;
+    let target = fs::metadata("file_link")?;
+    println!("file link: link {} {} target {} {} {}", link.is_symlink(), link.is_file(), target.is_symlink(), target.is_file(), target.len());
+
+    fs::write("folder/inner", "inside")?;
+    symlink("folder", "folder_link")?;
+    println!("folder link: {} {}", text("folder_link/inner"), points_to("folder_link"));
+    let link = fs::symlink_metadata("folder_link")?;
+    let target = fs::metadata("folder_link")?;
+    println!("folder link: link {} {} target {} {}", link.is_symlink(), link.is_dir(), target.is_symlink(), target.is_dir());
+    let mut names = Vec::new();
+    for entry in fs::read_dir("folder_link")? {
+        names.push(entry?.file_name());
+    }
+    println!("folder link: lists {names:?}");
+
+    symlink("nothing", "dangling")?;
+    println!("dangling: {} {:?} {}", points_to("dangling"), code(fs::metadata("dangling")), fs::symlink_metadata("dangling")?.is_symlink());
+
+    // A link to a link.
+    symlink("file_link", "twice")?;
+    println!("twice: {} {}", text("twice"), points_to("twice"));
+
+    // A target in another folder, with `..`, as a relative target is read from the link's own folder.
+    symlink("../b", "folder/up")?;
+    println!("up: {} {}", text("folder/up"), points_to("folder/up"));
+
+    println!("symlink errors: {:?} {:?} {:?}", code(symlink("b", "file_link")), code(symlink("b", "folder")), code(symlink("b", "no/dir/x")));
+    println!("read_link errors: {:?} {:?} {:?}", code(fs::read_link("b")), code(fs::read_link("folder")), code(fs::read_link("missing")));
+    Ok(())
+}
+
+/// A target that is an absolute path, and one that is longer than `read_link`'s first buffer.
+fn other_targets() -> io::Result<()> {
+    let absolute = env::current_dir()?.join("b").to_string_lossy().replace('\\', "/");
+    symlink(&absolute, "absolute_link")?;
+    println!("absolute: {} {}", text("absolute_link"), points_to("absolute_link") == absolute);
+
+    let long = "x".repeat(300);
+    symlink(&long, "long_link")?;
+    println!("long: {} {}", points_to("long_link").len(), points_to("long_link") == long);
+    Ok(())
+}
+
+/// The calls that take a folder (`std` itself uses the ones of the working folder), given a descriptor of `folder`.
+fn from_a_folder() -> io::Result<()> {
+    let folder = File::open("folder")?;
+    let at = folder.as_raw_fd() as u32;
+    println!("at: symlink {} link {}", linux::symlinkat(b"inner\0", at, b"rel_link\0"), linux::linkat(at, b"inner\0", at, b"inner2\0", 0));
+    println!("at: {} {}", text("folder/rel_link"), text("folder/inner2"));
+    let mut buffer = [0u8; 16];
+    let count = linux::readlinkat(at, b"rel_link\0", &mut buffer, 16);
+    println!("at: readlink {count} {:?}", &buffer[..count as usize]);
+    let mut short = [0u8; 3];
+    let count = linux::readlinkat(at, b"rel_link\0", &mut short, 3);
+    println!("at: cut {count} {:?}", &short[..count as usize]);
+    println!("at: errors {} {} {}", linux::readlinkat(at, b"inner\0", &mut buffer, 16), linux::readlinkat(at, b"none\0", &mut buffer, 16), linux::linkat(at, b"none\0", at, b"x\0", 0));
+    Ok(())
+}
+
+/// A link goes without what it points to.
+fn removing() -> io::Result<()> {
+    fs::remove_file("folder_link")?;
+    fs::remove_file("file_link")?;
+    println!("removed: {} {} {:?}", text("folder/inner"), text("b"), code(fs::symlink_metadata("folder_link")));
+    Ok(())
+}
+
+fn bytes(name: &str) -> io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    File::open(name)?.read_to_end(&mut all)?;
+    Ok(all)
+}
+
+/// Cutting a file by its descriptor (`File::set_len`) and by its name (`os::linux::truncate`).
+fn cutting() -> io::Result<()> {
+    fs::write("cut", "0123456789")?;
+    let file = OpenOptions::new().read(true).write(true).open("cut")?;
+    file.set_len(4)?;
+    println!("set_len: shorter {:?} {}", bytes("cut")?, fs::metadata("cut")?.len());
+    file.set_len(8)?;
+    println!("set_len: longer {:?}", bytes("cut")?);
+    drop(file);
+
+    println!("truncate: shorter {} {:?}", linux::truncate(b"cut\0", 2), bytes("cut")?);
+    println!("truncate: longer {} {:?}", linux::truncate(b"cut\0", 5), bytes("cut")?);
+    println!("truncate: empty {} {:?}", linux::truncate(b"cut\0", 0), bytes("cut")?);
+    // A link is followed: it is the file that is cut.
+    fs::write("cut", "abcdef")?;
+    symlink("cut", "cut_link")?;
+    println!("truncate: through a link {} {:?}", linux::truncate(b"cut_link\0", 3), bytes("cut")?);
+    println!("truncate: errors {} {} {}", linux::truncate(b"missing\0", 0), linux::truncate(b"folder\0", 0), linux::truncate(b"no/dir/x\0", 0));
+    Ok(())
+}
+
+fn run() -> io::Result<()> {
+    env::set_current_dir(env::args().nth(1).unwrap())?;
+    hard_links()?;
+    symbolic_links()?;
+    other_targets()?;
+    from_a_folder()?;
+    removing()?;
+    cutting()
+}
+
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            println!("failed: {error}");
+            1
+        }
+    }
+}

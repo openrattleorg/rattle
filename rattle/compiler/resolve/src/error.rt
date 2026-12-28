@@ -95,6 +95,9 @@ pub enum Error {
     PanicWithResult,
     NotTransparent,
     BadAlignment,
+    PackedEnum,
+    PackedAndAligned,
+    PackedTwice,
     NotDerivable,
     DefaultVariant,
     UnknownLangItem,
@@ -111,6 +114,8 @@ pub enum Error {
 
     OnlyOnCrate,
     OnlyInModule,
+    /// A `#![conditional]` that isn't at the start of a `.rt` file.
+    MisplacedConditional,
     TacticAttribute,
     RepeatedAttribute,
     UnknownEdition,
@@ -181,11 +186,19 @@ pub enum ForeignError {
     UnknownProcessor,
     MisplacedExtern,
     ExportWithoutExtern,
+    MisplacedKernel,
     ImportWithBody,
+    ImportWithValue,
     PatternInImport,
     AssumedOutsideUnsafe,
     InvalidMarker,
     CannotCross,
+    Variadic,
+    LibraryOfImage,
+    UnknownLibrary,
+    /// It has the name of the one that has the function.
+    OtherLibrary(&'static str),
+    UnlistedImport,
 }
 
 /// In an impl's header or name.
@@ -225,6 +238,8 @@ pub enum Feature {
     DynAtTwoLifetimes,
     RequiredResult,
     ForeignStatic,
+    Link,
+    UnionField,
     FunctionAbi,
     ImplImportInBody,
     ItemInConstant,
@@ -325,7 +340,7 @@ impl Error {
             Error::MissingType => "this needs a type",
             Error::DropByValue => "`drop` takes `&mut self`",
             Error::MissingBody => "this needs a body or a value",
-            Error::MissingRepr => "an enum with fields and written discriminants needs a `repr`",
+            Error::MissingRepr => "an enum with fields and written discriminants needs an integer `repr`",
             Error::MisplacedFinal => "only a trait's method can be `final`",
             Error::MisplacedBound => "a bound can't go here",
             Error::MissingBound => "this type needs a bound after its `:`",
@@ -357,6 +372,9 @@ impl Error {
             Error::NotTransparent =>
                 "`transparent` has to be the only `repr`, and all fields but one have to be `()` or `PhantomData`",
             Error::BadAlignment => "an alignment is a power of two, up to 4096",
+            Error::PackedEnum => "only a struct can be `packed`",
+            Error::PackedAndAligned => "a struct can't be both `packed` and `align`ed",
+            Error::PackedTwice => "this struct is already `packed` to another alignment",
             Error::NotDerivable => "this trait can't be derived",
             Error::DefaultVariant =>
                 "`derive(Default)` on an enum goes with `#[default]` on one unit variant",
@@ -380,6 +398,8 @@ impl Error {
             Error::SealedTrait =>
                 "this trait has a private supertrait, so only its own crate can give it a named impl",
             Error::OnlyInModule => "this attribute goes inside a module, as `#![..]`",
+            Error::MisplacedConditional =>
+                "`#![conditional]` goes only at the start of a `.rt` file, among its first attributes",
             Error::TacticAttribute => "ask for a tactic in proofs/, by exporting `default_tactic`",
             Error::RepeatedAttribute => "this attribute is given twice",
             Error::UnknownEdition => "unknown edition",
@@ -408,7 +428,7 @@ impl Error {
             Error::Unavailable | Error::Awaits(_) =>
                 "this depends on itself, or on an item that has an error",
             Error::Level(error) => error.message(),
-            Error::Foreign(error) => error.message(),
+            Error::Foreign(error) => return error.message(),
             Error::Impl(error) => error.message(),
             Error::Macro(error) => error.message(),
             Error::Reached(limit) => limit.message(),
@@ -483,10 +503,10 @@ impl LevelError {
 }
 
 impl ForeignError {
-    fn message(self) -> &'static str {
-        match self {
+    fn message(self) -> String {
+        String::from(match self {
             ForeignError::SafeExtern =>
-                "what an `extern \"C\"`, `extern \"win64\"` or `extern \"Rattle\"` block declares is assumed, so it must be `unsafe`",
+                "what an `extern \"C\"`, `extern \"system\"`, `extern \"win64\"` or `extern \"Rattle\"` block declares is assumed, so it must be `unsafe`",
             ForeignError::MissingRustPath =>
                 "this block needs a `#[rust_path = \"..\"]` that names a crate or a module",
             ForeignError::GenericImport =>
@@ -511,14 +531,30 @@ impl ForeignError {
                 "`main`, an `async fn` and a trait's method can't be `extern \"C\"`",
             ForeignError::ExportWithoutExtern =>
                 "an export is written `#[unsafe(no_mangle)] extern \"C\" fn`",
+            ForeignError::MisplacedKernel =>
+                "a `#[kernel]` function has a body, and can't be `main`, `async` or a trait's method",
             ForeignError::ImportWithBody => "a function of an `extern` block can't have a body",
+            ForeignError::ImportWithValue => "a static of an `extern` block can't have a value",
             ForeignError::PatternInImport => "a foreign function's parameter must be a name or `_`",
             ForeignError::AssumedOutsideUnsafe =>
                 "a foreign function's contract is assumed, so its block must be `unsafe`",
             ForeignError::InvalidMarker =>
                 "a foreign type can only be declared `Drop`, `Send` and `Sync`, once each",
             ForeignError::CannotCross => "foreign code can't take or return this type",
-        }
+            ForeignError::Variadic =>
+                "`...` can end only the parameters of an import in an `unsafe extern \"C\"` or `\"win64\"` block, after another parameter, and the import can't be `safe`",
+            ForeignError::LibraryOfImage =>
+                "a `link` names a library of Windows, so it goes on a block of `extern \"win64\"`, or of `\"system\"` for Windows; any other import is found in the `--image`",
+            ForeignError::UnknownLibrary =>
+                "a program can't import from this library of Windows; a `link` names one as `name = \"kernel32\"`, and a block for the DLL of `--image` has no `link`",
+            ForeignError::OtherLibrary(library) => {
+                return format!(
+                    "this function is in `{library}`, not in the library that its block's `link` names"
+                );
+            }
+            ForeignError::UnlistedImport =>
+                "this isn't in the list of Windows functions that a program may import; a block for the DLL of `--image` has no `link`",
+        })
     }
 }
 
@@ -555,11 +591,12 @@ impl ImplError {
 impl Feature {
     fn name(self) -> &'static str {
         match self {
-            Feature::Abi => "ABIs other than \"C\", \"win64\", \"Rattle\" and \"Rust\"",
+            Feature::Abi =>
+                "ABIs other than \"C\", \"system\", \"win64\", \"Rattle\" and \"Rust\"",
             Feature::ConstParameterType =>
                 "const parameters other than `bool`, `char` and integers of up to 64 bits",
             Feature::Repr =>
-                "a `repr` other than a struct's `C`, `transparent` or `align`, or an enum's integer type of up to 64 bits",
+                "a `repr` other than a struct's `C`, `transparent`, `packed` or `align`, or an enum's `C` or integer type of up to 64 bits",
             Feature::BindingWithTypes => "`Trait<Of<u8> = ..>`, except in a `dyn`",
             Feature::BindingWithWitnesses =>
                 "`Of<T> = ..`, if `Of` bounds its `T` by a trait that has associated types",
@@ -578,9 +615,13 @@ impl Feature {
             Feature::ImplImportInBody => "importing a named impl inside a function",
             Feature::RequiredResult =>
                 "a required method that is `async` or returns `impl Trait`, with a const parameter or a bound that mentions its trait's parameters",
-            Feature::FunctionAbi => "an `extern fn` whose ABI isn't \"C\" or \"win64\"",
-            Feature::ForeignStatic => "statics in `extern` blocks",
-            Feature::MutableStatic => "`static mut`",
+            Feature::FunctionAbi => "an `extern fn` whose ABI isn't \"C\", \"system\" or \"win64\"",
+            Feature::ForeignStatic => "statics in `extern` blocks other than `extern \"C\"`",
+            Feature::Link =>
+                "a `link` that says more than a library's `name` and the `kind` \"dylib\" or \"raw-dylib\"",
+            Feature::UnionField =>
+                "a union with no fields, a ghost or pinned field, or fields of different types whose sizes aren't all known here",
+            Feature::MutableStatic => "a `#[thread_local]` `static mut`",
             Feature::ItemInConstant => "an item in a constant expression",
             Feature::AssociatedBound => "a bound on an associated type here",
             Feature::DefaultOfLaterBound =>

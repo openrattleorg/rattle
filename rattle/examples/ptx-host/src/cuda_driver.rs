@@ -25,10 +25,12 @@ use std::mem::{align_of, size_of};
 use std::ptr;
 use std::rc::Rc;
 
+use crate::cudnn::Conv2dError;
 use crate::launch::{
-    checked_byte_len, validate_launch, validate_launch_vec4, validate_matmul, validate_reduce_256,
-    validate_vec4_alignment, DeviceSliceSpec, LaunchConfig, LaunchError, MatmulDims,
-    MATMUL_TILE_SIZE, MAX_THREADS_PER_BLOCK,
+    checked_byte_len, validate_launch, validate_launch_vec4, validate_launch_vec4_grid_stride,
+    validate_matmul, validate_reduce_256, validate_reduce_v4_256, validate_vec4_alignment,
+    DeviceSliceSpec, LaunchConfig, LaunchError, MatmulDims, MATMUL_TILE_SIZE,
+    MAX_THREADS_PER_BLOCK,
 };
 use crate::ptx;
 
@@ -62,6 +64,7 @@ mod private {
     impl Sealed for f64 {}
     impl Sealed for i32 {}
     impl Sealed for u32 {}
+    impl Sealed for u16 {}
 }
 
 /// Plain-old-data scalar types with no uninitialized padding bytes.
@@ -73,6 +76,7 @@ impl DeviceElement for f32 {}
 impl DeviceElement for f64 {}
 impl DeviceElement for i32 {}
 impl DeviceElement for u32 {}
+impl DeviceElement for u16 {}
 
 /// Error returned by dynamic loading, launch validation, or CUDA driver calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +85,8 @@ pub enum CudaError {
     DriverUnavailable(String),
     /// A required symbol was missing from the loaded CUDA driver library.
     MissingSymbol(&'static str),
+    /// A successful driver call returned a null handle or descriptor.
+    NullHandle(&'static str),
     /// A CUDA Driver API call returned a non-zero `CUresult`.
     DriverCall {
         op: &'static str,
@@ -89,6 +95,8 @@ pub enum CudaError {
     },
     /// Launch geometry or device buffer bounds failed validation.
     Launch(LaunchError),
+    /// A 2-D convolution shape or its device buffers failed validation.
+    Conv2d(Conv2dError),
     /// A caller-supplied slice length did not match the target device buffer.
     LengthMismatch { expected: usize, actual: usize },
     /// A device buffer did not belong to the same CUDA context as the kernel module.
@@ -102,11 +110,13 @@ impl fmt::Display for CudaError {
         match self {
             Self::DriverUnavailable(reason) => write!(f, "CUDA driver unavailable: {reason}"),
             Self::MissingSymbol(sym) => write!(f, "CUDA driver missing symbol `{sym}`"),
+            Self::NullHandle(op) => write!(f, "`{0}` returned a null handle", op),
             Self::DriverCall { op, code, name } => match name {
                 Some(name) => write!(f, "{op} failed with CUDA error {name} ({code})"),
                 None => write!(f, "{op} failed with CUDA error code {code}"),
             },
             Self::Launch(err) => write!(f, "launch validation failed: {err}"),
+            Self::Conv2d(err) => write!(f, "2-D convolution validation failed: {err}"),
             Self::LengthMismatch { expected, actual } => {
                 write!(
                     f,
@@ -125,6 +135,7 @@ impl Error for CudaError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Launch(err) => Some(err),
+            Self::Conv2d(err) => Some(err),
             _ => None,
         }
     }
@@ -147,10 +158,11 @@ impl From<NulError> for CudaError {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-mod platform {
+pub(crate) mod platform {
     use super::*;
 
     pub const DRIVER_LIB: &[u8] = b"nvcuda.dll\0";
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -163,23 +175,51 @@ mod platform {
 
         /// # Soundness
         ///
+        /// A1 platform axiom: `lp_lib_file_name` must point to a valid
+        /// NUL-terminated ASCII/ANSI module path, `h_file` must be `NULL`, and
+        /// `dw_flags` must be valid Win32 loader flags. Returns `NULL` on
+        /// failure, or a module handle that must be released with `FreeLibrary`.
+        fn LoadLibraryExA(
+            lp_lib_file_name: *const c_char,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+
+        /// # Soundness
+        ///
         /// A1 platform axiom: `h_module` must be a live handle returned by
-        /// `LoadLibraryA`, and `lp_proc_name` must be a valid NUL-terminated
-        /// exported symbol name. Returns `NULL` if the symbol is absent.
+        /// `LoadLibraryA` / `LoadLibraryExA`, and `lp_proc_name` must be a
+        /// valid NUL-terminated exported symbol name. Returns `NULL` if absent.
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
 
         /// # Soundness
         ///
         /// A1 platform axiom: `h_module` must be a live handle returned by
-        /// `LoadLibraryA` and must not be used after `FreeLibrary` returns.
+        /// `LoadLibraryA` / `LoadLibraryExA` and must not be used after
+        /// `FreeLibrary` returns.
         fn FreeLibrary(h_module: *mut c_void) -> c_int;
+    }
+
+    pub(crate) fn open_library(name: &CStr, altered_search_path: bool) -> *mut c_void {
+        if altered_search_path {
+            // SAFETY: `name` is NUL-terminated, `h_file` is NULL, flag is valid.
+            unsafe {
+                LoadLibraryExA(
+                    name.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_WITH_ALTERED_SEARCH_PATH,
+                )
+            }
+        } else {
+            // SAFETY: `name` is NUL-terminated.
+            unsafe { LoadLibraryA(name.as_ptr()) }
+        }
     }
 
     pub fn open_driver() -> Result<*mut c_void, CudaError> {
         let name = CStr::from_bytes_with_nul(DRIVER_LIB)
             .map_err(|_| CudaError::DriverUnavailable("invalid library name".to_owned()))?;
-        // SAFETY: `name` is a static, NUL-terminated library name.
-        let handle = unsafe { LoadLibraryA(name.as_ptr()) };
+        let handle = open_library(name, false);
         if handle.is_null() {
             return Err(CudaError::DriverUnavailable(
                 "could not load nvcuda.dll".to_owned(),
@@ -188,19 +228,24 @@ mod platform {
         Ok(handle)
     }
 
-    pub unsafe fn load_sym(handle: *mut c_void, symbol: &'static [u8]) -> *mut c_void {
+    pub(crate) unsafe fn load_sym(handle: *mut c_void, symbol: &'static [u8]) -> *mut c_void {
         // SAFETY: Caller guarantees `handle` is live and `symbol` is NUL-terminated.
         unsafe { GetProcAddress(handle, symbol.as_ptr().cast()) }
     }
 
-    pub unsafe fn close_driver(handle: *mut c_void) {
+    pub(crate) unsafe fn close_library(handle: *mut c_void) {
         // SAFETY: Caller guarantees `handle` is live and not used afterward.
         let _ = unsafe { FreeLibrary(handle) };
+    }
+
+    pub unsafe fn close_driver(handle: *mut c_void) {
+        // SAFETY: Delegated to `close_library` under identical preconditions.
+        unsafe { close_library(handle) };
     }
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
+pub(crate) mod platform {
     use super::*;
 
     pub const DRIVER_LIB: &[u8] = b"libcuda.so.1\0";
@@ -228,11 +273,15 @@ mod platform {
         fn dlclose(handle: *mut c_void) -> c_int;
     }
 
+    pub(crate) fn open_library(name: &CStr, _altered_search_path: bool) -> *mut c_void {
+        // SAFETY: `name` is NUL-terminated.
+        unsafe { dlopen(name.as_ptr(), RTLD_LAZY) }
+    }
+
     pub fn open_driver() -> Result<*mut c_void, CudaError> {
         let name = CStr::from_bytes_with_nul(DRIVER_LIB)
             .map_err(|_| CudaError::DriverUnavailable("invalid library name".to_owned()))?;
-        // SAFETY: `name` is a static, NUL-terminated shared object name.
-        let handle = unsafe { dlopen(name.as_ptr(), RTLD_LAZY) };
+        let handle = open_library(name, false);
         if handle.is_null() {
             return Err(CudaError::DriverUnavailable(
                 "could not load libcuda.so.1".to_owned(),
@@ -241,20 +290,29 @@ mod platform {
         Ok(handle)
     }
 
-    pub unsafe fn load_sym(handle: *mut c_void, symbol: &'static [u8]) -> *mut c_void {
+    pub(crate) unsafe fn load_sym(handle: *mut c_void, symbol: &'static [u8]) -> *mut c_void {
         // SAFETY: Caller guarantees `handle` is live and `symbol` is NUL-terminated.
         unsafe { dlsym(handle, symbol.as_ptr().cast()) }
     }
 
-    pub unsafe fn close_driver(handle: *mut c_void) {
+    pub(crate) unsafe fn close_library(handle: *mut c_void) {
         // SAFETY: Caller guarantees `handle` is live and not used afterward.
         let _ = unsafe { dlclose(handle) };
+    }
+
+    pub unsafe fn close_driver(handle: *mut c_void) {
+        // SAFETY: Delegated to `close_library` under identical preconditions.
+        unsafe { close_library(handle) };
     }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-mod platform {
+pub(crate) mod platform {
     use super::*;
+
+    pub(crate) fn open_library(_name: &CStr, _altered_search_path: bool) -> *mut c_void {
+        ptr::null_mut()
+    }
 
     pub fn open_driver() -> Result<*mut c_void, CudaError> {
         Err(CudaError::DriverUnavailable(
@@ -262,9 +320,11 @@ mod platform {
         ))
     }
 
-    pub unsafe fn load_sym(_handle: *mut c_void, _symbol: &'static [u8]) -> *mut c_void {
+    pub(crate) unsafe fn load_sym(_handle: *mut c_void, _symbol: &'static [u8]) -> *mut c_void {
         ptr::null_mut()
     }
+
+    pub(crate) unsafe fn close_library(_handle: *mut c_void) {}
 
     pub unsafe fn close_driver(_handle: *mut c_void) {}
 }
@@ -512,14 +572,14 @@ impl Drop for CudaApi {
 // Safe RAII wrappers (single-threaded via `Rc` to match CUDA context affinity)
 // ---------------------------------------------------------------------------
 
-struct CudaContextInner {
+pub(crate) struct CudaContextInner {
     api: Rc<CudaApi>,
     device: CUdevice,
     context: CUcontext,
 }
 
 impl CudaContextInner {
-    fn make_current(&self) -> Result<(), CudaError> {
+    pub(crate) fn make_current(&self) -> Result<(), CudaError> {
         // SAFETY: `self.context` is retained for the lifetime of `self`.
         let rc = unsafe { (self.api.cu_ctx_set_current)(self.context) };
         self.api.check("cuCtxSetCurrent", rc)
@@ -629,6 +689,10 @@ impl CudaContext {
     /// Returns the device compute capability as `(major, minor)`.
     pub fn compute_capability(&self) -> (i32, i32) {
         (self.compute_major, self.compute_minor)
+    }
+
+    pub(crate) fn inner_rc(&self) -> Rc<CudaContextInner> {
+        Rc::clone(&self.inner)
     }
 
     /// Waits for all queued work on this CUDA context to complete.
@@ -786,6 +850,10 @@ impl<T: DeviceElement> DeviceBuffer<T> {
     pub const fn as_raw(&self) -> CUdeviceptr {
         self.ptr
     }
+
+    pub(crate) fn matches_ctx(&self, ctx: &Rc<CudaContextInner>) -> bool {
+        Rc::ptr_eq(&self.ctx, ctx)
+    }
 }
 
 impl<T: DeviceElement> Drop for DeviceBuffer<T> {
@@ -837,6 +905,10 @@ impl CudaStream {
     /// Returns the raw `CUstream` handle owned by this stream.
     pub const fn as_raw(&self) -> CUstream {
         self.stream
+    }
+
+    pub(crate) fn matches_ctx(&self, ctx: &Rc<CudaContextInner>) -> bool {
+        Rc::ptr_eq(&self.ctx, ctx)
     }
 }
 
@@ -971,7 +1043,7 @@ impl<T: DeviceElement> PinnedBuffer<T> {
         }
 
         // SAFETY: `raw` owns `byte_len` writable bytes; all-zero bytes are valid
-        // for every sealed `DeviceElement` (`f32`, `f64`, `i32`, `u32`).
+        // for every sealed `DeviceElement` (`f32`, `f64`, `i32`, `u32`, `u16`).
         unsafe { ptr::write_bytes(raw.cast::<u8>(), 0, byte_len) };
 
         Ok(Self {
@@ -1492,6 +1564,41 @@ impl CudaFunction {
         self.launch_raw_on_stream(cfg, &mut params, stream.as_raw(), false)
     }
 
+    /// Enqueues capped grid-stride `vector_add_v4(a, b, out, cfg.count)` on `stream`.
+    ///
+    /// Accepts any valid non-zero 1D grid (such as [`LaunchConfig::for_elementwise_vec4_grid_stride`])
+    /// while enforcing 16-byte alignment, context ownership, and buffer bounds.
+    pub fn launch_vector_add_v4_grid_stride_on_stream(
+        &self,
+        a: &DeviceBuffer<f32>,
+        b: &DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        cfg: LaunchConfig,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        self.check_stream_ctx(stream)?;
+        self.check_buffer_ctx(a)?;
+        self.check_buffer_ctx(b)?;
+        self.check_buffer_ctx(out)?;
+        validate_vec4_alignment(a.as_raw(), b.as_raw(), out.as_raw())?;
+        validate_launch_vec4_grid_stride(cfg, a.len(), b.len(), out.len())?;
+        if cfg.is_noop() {
+            return Ok(());
+        }
+
+        let mut a_ptr = a.as_raw();
+        let mut b_ptr = b.as_raw();
+        let mut out_ptr = out.as_raw();
+        let mut count_arg = cfg.count;
+        let mut params: [*mut c_void; 4] = [
+            ptr::addr_of_mut!(a_ptr).cast(),
+            ptr::addr_of_mut!(b_ptr).cast(),
+            ptr::addr_of_mut!(out_ptr).cast(),
+            ptr::addr_of_mut!(count_arg).cast(),
+        ];
+        self.launch_raw_on_stream(cfg, &mut params, stream.as_raw(), false)
+    }
+
     /// Enqueues `reduce_sum_f32(input, partial_out, cfg.count)` on `stream`.
     ///
     /// Requires `cfg.block == Dim3::linear(256)` and `partial_out.len() >= cfg.grid.x`.
@@ -1533,12 +1640,87 @@ impl CudaFunction {
         dims: MatmulDims,
         stream: &CudaStream,
     ) -> Result<(), CudaError> {
+        let cfg = LaunchConfig::for_matmul_2d(dims.m, dims.n, MATMUL_TILE_SIZE)?;
+        self.launch_matmul_common(a, b, c, dims, cfg, stream)
+    }
+
+    /// Enqueues vectorized 128-bit `reduce_sum_v4_f32(input, partial_out, cfg.count)` on `stream`.
+    ///
+    /// Requires 16-byte alignment on `input`, `cfg.block == Dim3::linear(256)`,
+    /// and `partial_out.len() >= cfg.grid.x`.
+    pub fn launch_reduce_sum_v4_f32_on_stream(
+        &self,
+        input: &DeviceBuffer<f32>,
+        partial_out: &mut DeviceBuffer<f32>,
+        cfg: LaunchConfig,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        self.check_stream_ctx(stream)?;
+        self.check_buffer_ctx(input)?;
+        self.check_buffer_ctx(partial_out)?;
+        validate_reduce_v4_256(cfg, input.len(), partial_out.len(), input.as_raw())?;
+        if cfg.is_noop() {
+            return Ok(());
+        }
+
+        let mut in_ptr = input.as_raw();
+        let mut out_ptr = partial_out.as_raw();
+        let mut count_arg = cfg.count;
+        let mut params: [*mut c_void; 3] = [
+            ptr::addr_of_mut!(in_ptr).cast(),
+            ptr::addr_of_mut!(out_ptr).cast(),
+            ptr::addr_of_mut!(count_arg).cast(),
+        ];
+        self.launch_raw_on_stream(cfg, &mut params, stream.as_raw(), false)
+    }
+
+    /// Enqueues register-tiled `matmul_regtiled_f32(a, b, c, m, n, k)` on `stream`.
+    ///
+    /// Computes `C (m x n) = A (m x k) * B (k x n)`. When `m == 0 || n == 0`,
+    /// validates context ownership and buffer sizes and returns `Ok(())`.
+    pub fn launch_matmul_regtiled_f32_on_stream(
+        &self,
+        a: &DeviceBuffer<f32>,
+        b: &DeviceBuffer<f32>,
+        c: &mut DeviceBuffer<f32>,
+        dims: MatmulDims,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let cfg = LaunchConfig::for_matmul_regtiled(dims.m, dims.n)?;
+        self.launch_matmul_common(a, b, c, dims, cfg, stream)
+    }
+
+    /// Enqueues Tensor Core `matmul_tf32_tc(a, b, c, m, n, k)` on `stream`.
+    ///
+    /// Computes `C (m x n) = A (m x k) * B (k x n)` using `mma.sync.aligned.m16n8k8`
+    /// with TF32 inputs and FP32 accumulation (requires `sm_80`+). When
+    /// `m == 0 || n == 0`, validates context ownership and buffer sizes and returns `Ok(())`.
+    pub fn launch_matmul_tf32_tc_on_stream(
+        &self,
+        a: &DeviceBuffer<f32>,
+        b: &DeviceBuffer<f32>,
+        c: &mut DeviceBuffer<f32>,
+        dims: MatmulDims,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let cfg = LaunchConfig::for_matmul_tf32_tc(dims.m, dims.n)?;
+        self.launch_matmul_common(a, b, c, dims, cfg, stream)
+    }
+
+    fn launch_matmul_common(
+        &self,
+        a: &DeviceBuffer<f32>,
+        b: &DeviceBuffer<f32>,
+        c: &mut DeviceBuffer<f32>,
+        dims: MatmulDims,
+        cfg: LaunchConfig,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
         self.check_stream_ctx(stream)?;
         self.check_buffer_ctx(a)?;
         self.check_buffer_ctx(b)?;
         self.check_buffer_ctx(c)?;
         validate_matmul(dims.m, dims.n, dims.k, a.len(), b.len(), c.len())?;
-        let cfg = LaunchConfig::for_matmul_2d(dims.m, dims.n, MATMUL_TILE_SIZE)?;
         if cfg.is_noop() {
             return Ok(());
         }

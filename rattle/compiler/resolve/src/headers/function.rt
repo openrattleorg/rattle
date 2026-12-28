@@ -88,6 +88,7 @@ fn function_with<'a>(
     let owner = owner_of(definitions.items(), entry);
     let is_in_table = check_modifiers(definitions, entry, written, owner)?;
 
+    check_variadic(entry, written)?;
     let (implementation, is_unsafe) = match entry.foreign() {
         Some(
             Foreign::Function {
@@ -105,7 +106,7 @@ fn function_with<'a>(
                 entry,
                 written,
                 owner,
-                definitions.is_library(),
+                definitions.may_declare_calls(),
                 definitions.krate() == "core",
                 is_in_drop(definitions.items(), entry.home.owner),
             )?,
@@ -224,6 +225,25 @@ fn check_modifiers<'a>(
     Ok(is_in_table)
 }
 
+/// Only an import has `...`, which `Foreign` has checked.
+fn check_variadic(entry: &Declared<'_>, written: Function<'_>) -> Outcome<()> {
+    let is_variadic = matches!(
+        entry.foreign(),
+        Some(Foreign::Function {
+            is_variadic: true,
+            ..
+        })
+    );
+    for index in 0..written.parameters().len() {
+        if let syntax::Parameter::Variadic = written.parameters().element(index)
+            && !is_variadic
+        {
+            return Err((written.name().span(), Error::Foreign(ForeignError::Variadic)));
+        }
+    }
+    Ok(())
+}
+
 fn check_foreign(items: &Items, item: &Item, written: Function<'_>) -> Outcome<()> {
     let span = written.name().span();
     match foreign::check(items, item) {
@@ -269,7 +289,7 @@ fn finish_function<'a>(
     let marked = signature
         .with_test_result(is_test_with_result(entry, written))
         .with_asm(entry.item.is_asm());
-    let whole = with_abi(marked, entry, written, is_plain)?;
+    let whole = with_abi(marked, entry, written, is_plain, definitions.is_windows())?;
     finish(
         definitions.items(),
         entry,
@@ -375,6 +395,9 @@ pub(super) fn parameters<'a>(
 {
     let (mut inputs, mut receiver, mut borrow) = (Arguments::new(), None, None);
     for index in 0..written.parameters().len() {
+        if let syntax::Parameter::Variadic = written.parameters().element(index) {
+            continue;
+        }
         let self_of = if index == 0 { entry.home.owner } else { None };
         let (ty, taken, lifetime) = parameter(
             scope,

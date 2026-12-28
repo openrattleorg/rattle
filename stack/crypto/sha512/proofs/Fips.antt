@@ -1,0 +1,188 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Facts about the definitions of FIPS 180-4 in specs/, which the answers use.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian, rotate_right
+from Rattle.sha256.specs use Maj
+from Rattle.sha512.specs use
+    Ch, M, W_next, W_upto, add_each, round, schedule, Σ0, Σ1, σ0, σ1, ◌⊞◌
+from native.Bits use bit_and-eq-zero, bit_or-eq-add, bit_or_comm
+from native.List use
+    drop, elements, get_elem?, get_elem?-eq-get_or, get_or, length, length-drop, lengths, set, take
+from native.Nat use mod-eq_of_lt
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub W_upto-length : (b : List ℕ) (n : ℕ) → length (W_upto b n) ≡ n
+W_upto-length b zero = refl
+W_upto-length b (suc n) = grind (lengths, W_upto-length b n)
+
+-- Word t of the schedule is the one computed from the t words before it.
+pub W_upto-at : (b : List ℕ) (n t : ℕ) → t < n → get_or (W_upto b n) t 0 ≡ W_next b (W_upto b t) t
+W_upto-at b zero t lt = absurd (omega only lt)
+W_upto-at b (suc n) t lt =
+    let cases : (t < n) ⊎ (t ≡ n) = omega in
+    elim cases [
+      | inl before ↦ grind (elements, W_upto-length b n, W_upto-at b n t before)
+      | inr here ↦ grind (elements, W_upto-length b n)
+    ]
+
+-- Two prefixes of the schedule agree where both are defined.
+pub W_upto-same :
+    (b : List ℕ) (n m j : ℕ) → j < n → j < m → get_or (W_upto b n) j 0 ≡ get_or (W_upto b m) j 0
+W_upto-same b n m j in_n in_m = W_upto-at b n j in_n ∙ sym (W_upto-at b m j in_m)
+
+pub schedule-length : (b : List ℕ) → length (schedule b) ≡ 80
+schedule-length b = W_upto-length b 80
+
+-- 6.4.2, step 1, for t < 16.
+pub schedule-small : (b : List ℕ) (t : ℕ) → t < 16 → get_or (schedule b) t 0 ≡ M b t
+schedule-small b t lt = grind (W_upto-at b 80 t (omega only lt))
+
+-- 6.4.2, step 1, for 16 ≤ t < 80.
+pub schedule-large : (b : List ℕ) (t : ℕ)
+    → 16 ≤ t
+    → t < 80
+    → get_or (schedule b) t 0
+      ≡ σ1 (get_or (schedule b) (t - 2) 0)
+        ⊞ get_or (schedule b) (t - 7) 0
+        ⊞ σ0 (get_or (schedule b) (t - 15) 0)
+        ⊞ get_or (schedule b) (t - 16) 0
+schedule-large b t low high = grind (W_upto-at b 80 t (omega only high),
+    W_upto-same b t 80 (t - 2) (omega only low) omega,
+    W_upto-same b t 80 (t - 7) (omega only low) omega,
+    W_upto-same b t 80 (t - 15) (omega only low) omega,
+    W_upto-same b t 80 (t - 16) (omega only low) omega)
+
+-- A rotation as core states `rotate_right` is FIPS's ROTR, given what `omega` shows for each n.
+rotr-by : (n x : ℕ)
+    → n < 64
+    → x * 2 ^ (64 - n) % 2 ^ 64 % 2 ^ (64 - n) ≡ 0
+    → x / 2 ^ n < 2 ^ (64 - n)
+    → (x * 2 ^ (64 - n) + x / 2 ^ n) % 2 ^ 64 ≡ x * 2 ^ (64 - n) % 2 ^ 64 + x / 2 ^ n
+    → rotate_right 64 x n ≡ bit_or (x / 2 ^ n) (x * 2 ^ (64 - n) % 2 ^ 64)
+rotr-by n x small low high wrap =
+    let same : n % 64 ≡ n = mod-eq_of_lt small in
+    let apart : bit_and (x * 2 ^ (64 - n) % 2 ^ 64) (x / 2 ^ n) ≡ 0 =
+      bit_and-eq-zero (64 - n) _ _ low high in
+    rw same (wrap ∙ sym (bit_or_comm _ _ ∙ bit_or-eq-add _ _ apart))
+
+-- 4.1.3: the four functions of a word, as the code computes them with `rotate_right` and `>>`.
+pub Σ0-is : (x : ℕ)
+    → x < 2 ^ 64
+    → bit_xor (bit_xor (rotate_right 64 x 28) (rotate_right 64 x 34)) (rotate_right 64 x 39) ≡ Σ0 x
+Σ0-is x lt = rw (rotr-by 28 x omega omega omega omega, rotr-by 34 x omega omega omega omega,
+    rotr-by 39 x omega omega omega omega)
+
+pub Σ1-is : (x : ℕ)
+    → x < 2 ^ 64
+    → bit_xor (bit_xor (rotate_right 64 x 14) (rotate_right 64 x 18)) (rotate_right 64 x 41) ≡ Σ1 x
+Σ1-is x lt = rw (rotr-by 14 x omega omega omega omega, rotr-by 18 x omega omega omega omega,
+    rotr-by 41 x omega omega omega omega)
+
+pub σ0-is : (x : ℕ)
+    → x < 2 ^ 64
+    → bit_xor (bit_xor (rotate_right 64 x 1) (rotate_right 64 x 8)) (x / 2 ^ 7) ≡ σ0 x
+σ0-is x lt = rw (rotr-by 1 x omega omega omega omega, rotr-by 8 x omega omega omega omega)
+
+pub σ1-is : (x : ℕ)
+    → x < 2 ^ 64
+    → bit_xor (bit_xor (rotate_right 64 x 19) (rotate_right 64 x 61)) (x / 2 ^ 6) ≡ σ1 x
+σ1-is x lt = rw (rotr-by 19 x omega omega omega omega, rotr-by 61 x omega omega omega omega)
+
+-- 4.1.3, (4.8), as the code computes Ch with `!`.
+pub Ch-is : (e f g : ℕ) → e < 2 ^ 64 → bit_xor (bit_and e f) (bit_and (2 ^ 64 - 1 - e) g) ≡ Ch e f g
+Ch-is e f g lt = rw (mod-eq_of_lt lt) refl
+
+-- A list of eight words, written out.
+pub eight : (l : List ℕ)
+    → length l ≡ 8
+    → l ≡ [ get_or l 0 0, get_or l 1 0, get_or l 2 0, get_or l 3 0, get_or l 4 0, get_or l 5 0,
+        get_or l 6 0, get_or l 7 0 ]
+eight [] e = absurd (omega only e)
+eight [ _ ] e = absurd (omega only e)
+eight [ _, _ ] e = absurd (omega only e)
+eight [ _, _, _ ] e = absurd (omega only e)
+eight [ _, _, _, _ ] e = absurd (omega only e)
+eight [ _, _, _, _, _ ] e = absurd (omega only e)
+eight [ _, _, _, _, _, _ ] e = absurd (omega only e)
+eight [ _, _, _, _, _, _, _ ] e = absurd (omega only e)
+eight [ _, _, _, _, _, _, _, _ ] _ = refl
+eight (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) e = absurd (omega only e)
+
+-- An element that the code read is the one `get_or` names.
+pub read : (l : List ℕ) (k v : ℕ) → k < length l → get_elem? l k ≡ some v → get_or l k 0 ≡ v
+read l k v inside is = some-injective _ _ (sym (get_elem?-eq-get_or l 0 inside) ∙ is)
+
+-- 3.1, item 2: a word of eight bytes, the first the most significant, as `u64::from_be_bytes` reads it.
+word : (x0 x1 x2 x3 x4 x5 x6 x7 : ℕ)
+    → of_big_endian [ x0, x1, x2, x3, x4, x5, x6, x7 ]
+      ≡ x0 * 2 ^ 56 + x1 * 2 ^ 48 + x2 * 2 ^ 40 + x3 * 2 ^ 32 + x4 * 2 ^ 24 + x5 * 2 ^ 16 + x6 * 2 ^ 8 + x7
+word x0 x1 x2 x3 x4 x5 x6 x7 = omega
+
+-- Two lists of eight that agree at each place.
+pub eight-same : (a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 : ℕ)
+    → a0 ≡ b0
+    → a1 ≡ b1
+    → a2 ≡ b2
+    → a3 ≡ b3
+    → a4 ≡ b4
+    → a5 ≡ b5
+    → a6 ≡ b6
+    → a7 ≡ b7
+    → [ a0, a1, a2, a3, a4, a5, a6, a7 ] ≡ [ b0, b1, b2, b3, b4, b5, b6, b7 ]
+eight-same a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 e7 =
+    rw (e0, e1, e2, e3, e4, e5, e6, e7) refl
+
+-- 6.4.2, step 1, for t < 16: the word that the code makes of the eight bytes 8t to 8t + 7 of the block.
+pub schedule-word : (b : List ℕ) (t : ℕ)
+    → t < 16
+    → 8 * t + 8 ≤ length b
+    → of_big_endian (drop (8 * t) (take (8 * t + 8) b)) ≡ get_or (schedule b) t 0
+schedule-word b t lt fits =
+    let part = drop (8 * t) (take (8 * t + 8) b) in
+    let len : length part ≡ 8 = grind (lengths) in
+    let at : (j : ℕ) → j < 8 → get_or part j 0 ≡ get_or b (8 * t + j) 0 = λ j below. grind (elements) in
+    let at0 : get_or part 0 0 ≡ get_or b (8 * t) 0 = grind (elements) in
+    let listed : part ≡ [ get_or b (8 * t) 0, get_or b (8 * t + 1) 0, get_or b (8 * t + 2) 0, get_or b (8 * t + 3) 0,
+        get_or b (8 * t + 4) 0, get_or b (8 * t + 5) 0, get_or b (8 * t + 6) 0, get_or b (8 * t + 7) 0 ] =
+      eight part len
+      ∙ eight-same _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ at0 (at 1 omega) (at 2 omega) (at 3 omega) (at 4 omega)
+          (at 5 omega) (at 6 omega) (at 7 omega) in
+    ap of_big_endian listed ∙ word _ _ _ _ _ _ _ _ ∙ sym (schedule-small b t lt)
+
+-- 6.4.2, step 3: one round, given T1 and T2 as the code computes them.
+pub round-is : (Kt Wt a b c d e f g h t1 t2 : ℕ)
+    → t1 ≡ h ⊞ Σ1 e ⊞ Ch e f g ⊞ Kt ⊞ Wt
+    → t2 ≡ Σ0 a ⊞ Maj a b c
+    → [ t1 ⊞ t2, a, b, c, d ⊞ t1, e, f, g ] ≡ round Kt Wt [ a, b, c, d, e, f, g, h ]
+round-is Kt Wt a b c d e f g h t1 t2 e1 e2 = rw (e1, e2) refl
+
+-- 6.4.2, step 4: adding the eight working variables to the hash value, one word at a time as the code does.
+pub add-back : (H : List ℕ) (r0 r1 r2 r3 r4 r5 r6 r7 x0 x1 x2 x3 x4 x5 x6 x7 : ℕ)
+    → length H ≡ 8
+    → r0 ≡ x0 ⊞ get_or H 0 0
+    → r1 ≡ x1 ⊞ get_or H 1 0
+    → r2 ≡ x2 ⊞ get_or H 2 0
+    → r3 ≡ x3 ⊞ get_or H 3 0
+    → r4 ≡ x4 ⊞ get_or H 4 0
+    → r5 ≡ x5 ⊞ get_or H 5 0
+    → r6 ≡ x6 ⊞ get_or H 6 0
+    → r7 ≡ x7 ⊞ get_or H 7 0
+    → set (set (set (set (set (set (set (set H 0 r0) 1 r1) 2 r2) 3 r3) 4 r4) 5 r5) 6 r6) 7 r7
+      ≡ add_each [ x0, x1, x2, x3, x4, x5, x6, x7 ] H
+add-back H r0 r1 r2 r3 r4 r5 r6 r7 x0 x1 x2 x3 x4 x5 x6 x7 len e0 e1 e2 e3 e4 e5 e6 e7 =
+    let written : [ r0, r1, r2, r3, r4, r5, r6, r7 ] ≡ [ x0 ⊞ get_or H 0 0, x1 ⊞ get_or H 1 0,
+        x2 ⊞ get_or H 2 0, x3 ⊞ get_or H 3 0, x4 ⊞ get_or H 4 0, x5 ⊞ get_or H 5 0,
+        x6 ⊞ get_or H 6 0, x7 ⊞ get_or H 7 0 ] =
+      rw (e0, e1, e2, e3, e4, e5, e6, e7) refl in
+    subst
+      (λ l.
+        set (set (set (set (set (set (set (set l 0 r0) 1 r1) 2 r2) 3 r3) 4 r4) 5 r5) 6 r6) 7 r7
+        ≡ add_each [ x0, x1, x2, x3, x4, x5, x6, x7 ] l)
+      (sym (eight H len)) written

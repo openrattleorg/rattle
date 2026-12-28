@@ -4,17 +4,20 @@
 //! The routines in which a hosted program differs from a standalone one.
 //!
 //! Foreign code runs on its caller's stack and doesn't check the limit. So each spawned thread's
-//! region is mapped with a guard below it, like the gap that Linux keeps below `main`'s stack.
+//! region is mapped with a guard below it, like the gap that Linux keeps below `main`'s stack. A thread
+//! that ends leaves both for the next spawn, if one of the runtime's slots is empty.
 
 ghost { from Rattle.assembler.specs.Labels use IsMade, SettlesWithin };
 
 use crate::boundary::LIBC;
-use crate::enter;
+use crate::{enter, table};
 use assembler::AluOp::{Add, Cmp, Sub};
 use assembler::Instruction::{
-    Alu, CallIndirect, Cmov, JumpIndirect, Lea, Mov, MovAbs, Ret, Store, ZeroExtend,
+    Alu, CallIndirect, Cmov, JumpIndirect, Lea, Load, Mov, MovAbs, Ret, SignExtend, Store, ZeroExtend,
 };
-use assembler::Register::{R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::Register::{
+    R8, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
+};
 use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
 use assembler::Source::{Imm, Mem, Reg};
 use assembler::{Address, Assembler, Condition, Label, Register, Width};
@@ -23,7 +26,7 @@ use limits::STACK_GUARD_BYTES;
 use object::{
     Code, Contents, Declaration, Definition, Marker, Object, Runtime, Symbol, foreign_id,
 };
-use runtime::RuntimeConfig;
+use runtime::{RuntimeConfig, slots};
 
 pub const GUARD: i32 = STACK_GUARD_BYTES as i32;
 
@@ -65,6 +68,11 @@ pub fn runtime(standalone: &[Object], main: Declaration, reserve: i32) -> Vec<Ob
 /// The same for a library. Its `_start` is a C function, which sets it up and returns.
 pub fn library_runtime(standalone: &[Object], config: RuntimeConfig, reserve: i32) -> Vec<Object> {
     convert(standalone, start_library(config), None, reserve)
+}
+
+/// The same for an archive, whose `_start` also takes the address of the room for its tables.
+pub fn archive_runtime(standalone: &[Object], config: RuntimeConfig, reserve: i32) -> Vec<Object> {
+    convert(standalone, start_archive(config), None, reserve)
 }
 
 fn convert(
@@ -124,6 +132,26 @@ pub fn stub(name: &str, distance: u64) -> Definition {
     define(Declaration::foreign(name), asm.finish_short())
 }
 
+/// Defines the routine that gives a foreign static's address. Its entry in the image's table is this far below the
+/// load address, as [`stub`] has it, and is a jump through the word that the system's loader puts the address in.
+/// This reads that word. The jump's distance to it counts from the jump's end.
+///
+/// An export's entry is a jump into the program, which is what foreign code knows by the name. So its address is that.
+pub fn address(name: &str, distance: u64, is_export: bool) -> Definition {
+    let mut asm = Assembler::new();
+    asm.refer(LoadAddress(Rax), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(MovAbs(Rcx, distance));
+    asm.emit(Alu(Sub, Rax, Reg(Rcx)));
+    if !is_export {
+        asm.emit(Load(Rcx, Width::Bits32, at(Rax, table::JUMP_DISTANCE_AT)));
+        asm.emit(SignExtend(Rcx, Width::Bits32));
+        asm.emit(Alu(Add, Rax, Reg(Rcx)));
+        asm.emit(Mov(Rax, Mem(at(Rax, table::JUMP_BYTES))));
+    }
+    asm.emit(Ret);
+    define(adapters::address_routine(name), asm.finish_short())
+}
+
 fn replacement(symbol: Symbol, is_library: bool, reserve: i32) -> Option<Code> {
     if symbol == Symbol::Runtime(Runtime::Spawn) {
         Some(spawn(reserve))
@@ -151,6 +179,18 @@ fn start_library(config: RuntimeConfig) -> Code {
     let mut asm = Assembler::new();
     open_frame(&mut asm);
     runtime::set_up_library(&mut asm, config);
+    enter::create_key(&mut asm);
+    return_from_frame(&mut asm, 0);
+    asm.finish_short()
+}
+
+fn start_archive(config: RuntimeConfig) -> Code {
+    let mut asm = Assembler::new();
+    open_frame(&mut asm);
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rdi));
+    runtime::set_up_library(&mut asm, config);
+    asm.emit(Mov(Rdi, Mem(at(Rsp, 0))));
+    runtime::place_tables(&mut asm);
     enter::create_key(&mut asm);
     return_from_frame(&mut asm, 0);
     asm.finish_short()
@@ -185,7 +225,7 @@ fn spawn(reserve: i32) -> Code {
     asm.emit(Cmov(Condition::NotEqual, Rsi, Rdx));
     runtime::find_region_size(&mut asm, reserve);
     asm.emit(Mov(R13, Reg(Rsi)));
-    map_region(&mut asm, to_failed);
+    find_region(&mut asm, reserve, to_failed);
 
     // The child finds its entry, its argument and the size at the start of its region.
     asm.emit(Store(Width::Bits64, at(Rbx, 0), R12));
@@ -201,6 +241,7 @@ fn spawn(reserve: i32) -> Code {
     return_from_frame(&mut asm, 1);
 
     asm.bind(failed);
+    empty_slots(&mut asm, reserve);
     return_from_frame(&mut asm, 0);
 
     asm.bind(child);
@@ -208,7 +249,7 @@ fn spawn(reserve: i32) -> Code {
     asm.finish_short()
 }
 
-/// libc calls this with the region. It goes back to libc's own stack to free that, unless an open
+/// libc calls this with the region. It goes back to libc's own stack to give that up, unless an open
 /// call still needs it.
 fn run_child(asm: &mut Assembler, reserve: i32)
     ensures settles { SettlesWithin asm.old asm.new 16384 }
@@ -243,7 +284,7 @@ fn run_child(asm: &mut Assembler, reserve: i32)
     asm.emit(Mov(Rsp, Mem(at(Rsp, 0))));
     asm.emit(Alu(Cmp, R12, Imm(0)));
     asm.jump(JumpIf(Condition::NotEqual), kept.label());
-    unmap_region(asm);
+    leave_region(asm, reserve);
 
     asm.bind(kept);
     return_from_frame(asm, 0);
@@ -257,6 +298,77 @@ fn enter_region(asm: &mut Assembler, reserve: i32)
     asm.emit(Mov(Rsi, Reg(R13)));
     runtime::find_stack_end(asm, Rbx);
     runtime::enter_region(asm, reserve);
+}
+
+/// Leaves a region in `rbx`. One of the default size may come from a slot, with its guard.
+fn find_region(asm: &mut Assembler, reserve: i32, failed: Label)
+    requires { IsMade asm.old failed }
+    ensures settles { SettlesWithin asm.old asm.new 6144 }
+{
+    let fresh = asm.new_label();
+    let to_fresh = fresh.label();
+    let taken = asm.new_label();
+    let to_taken = taken.label();
+    let found = asm.new_label();
+    let to_found = found.label();
+
+    slots::find_size(asm, reserve);
+    asm.emit(Alu(Cmp, Rsi, Reg(R13)));
+    asm.jump(JumpIf(Condition::NotEqual), to_fresh);
+    slots::take(asm, slots::FIRST, R8);
+    asm.jump(JumpIf(Condition::NotEqual), to_taken);
+    slots::take(asm, slots::SECOND, R8);
+    asm.jump(JumpIf(Condition::Equal), to_fresh);
+
+    asm.bind(taken);
+    slots::clear_locals(asm);
+    asm.emit(Mov(Rbx, Reg(R8)));
+    asm.jump(Jump, to_found);
+
+    asm.bind(fresh);
+    map_region(asm, failed);
+    asm.bind(found);
+}
+
+/// Leaves the region in `rbx` in a slot, or else frees it. No thread may still be on it.
+fn leave_region(asm: &mut Assembler, reserve: i32)
+    ensures settles { SettlesWithin asm.old asm.new 3136 }
+{
+    let not_left = asm.new_label();
+    let to_not_left = not_left.label();
+    let gone = asm.new_label();
+    let to_gone = gone.label();
+
+    slots::find_size(asm, reserve);
+    asm.emit(Alu(Cmp, Rsi, Reg(R13)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_left);
+    slots::offer(asm, slots::FIRST, to_gone);
+    slots::offer(asm, slots::SECOND, to_gone);
+
+    asm.bind(not_left);
+    unmap_region(asm);
+    asm.bind(gone);
+}
+
+/// Frees what the slots hold. After a refusal, that may leave room to ask again.
+fn empty_slots(asm: &mut Assembler, reserve: i32)
+    ensures settles { SettlesWithin asm.old asm.new 4096 }
+{
+    slots::find_size(asm, reserve);
+    asm.emit(Mov(R13, Reg(Rsi)));
+    empty_slot(asm, slots::FIRST);
+    empty_slot(asm, slots::SECOND);
+}
+
+fn empty_slot(asm: &mut Assembler, slot: i32)
+    ensures settles { SettlesWithin asm.old asm.new 640 }
+{
+    let done = asm.new_label();
+
+    slots::take(asm, slot, Rbx);
+    asm.jump(JumpIf(Condition::Equal), done.label());
+    unmap_region(asm);
+    asm.bind(done);
 }
 
 /// Maps a region and its guard, and leaves the region in `rbx`.

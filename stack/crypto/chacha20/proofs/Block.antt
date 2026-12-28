@@ -1,0 +1,122 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `word` and `block`: the state of 2.3, the rounds, and the serialized sum.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Block {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.chacha20.crate.needs {𝓁} as needs
+from Rattle.chacha20.crate.proofs.Facts use
+    add_words-at, add_words-length, counter-word, extend, got, key-word, le_bytes-is, le_word-drop, next,
+    nonce-word, state-length, write-word
+from Rattle.chacha20.specs use add_words, le_bytes, le_word, rounds, serialize, state
+from RattleLanguage.Target use address_space
+from native.List use ext_get_or, get_or, length, replicate, take, take_of_length-le
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- 2.3: a little-endian word of four bytes, as `u32::from_le_bytes` reads it.
+pub word-returns : needs.word-returns-goal
+word-returns known =
+    let b = known.args.bytes.now in
+    let r0 : get_or b 0 0 ≡ known.element-bytes.value = got b 0 known.element-bytes.value known.element-bytes.is in
+    let r1 : get_or b 1 0 ≡ known.element-bytes-2.value = got b 1 known.element-bytes-2.value known.element-bytes-2.is in
+    let r2 : get_or b 2 0 ≡ known.element-bytes-3.value = got b 2 known.element-bytes-3.value known.element-bytes-3.is in
+    let r3 : get_or b 3 0 ≡ known.element-bytes-4.value = got b 3 known.element-bytes-4.value known.element-bytes-4.is in
+    omega (known.from_le_bytes.ensures.value.0, r0, r1, r2, r3)
+
+-- Words 4 to 11 of the state: the key, word i from its bytes 4i on.
+pub block-loop-i-preserved : needs.block-loop-i-preserved-goal
+block-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let key = known.args.key.now in
+    let S = state key known.args.counter known.args.nonce.now in
+    let lt : i < 8 = known.loop-i-test.is in
+    let w-is : known.word-start.result ≡ get_or S (4 + i) 0 =
+      known.word-start.ensures.value
+      ∙ ap (λ b. le_word b 0) known.checked_subslice-2.ensures.picks
+      ∙ le_word-drop key i
+      ∙ sym (key-word key known.args.counter known.args.nonce.now i lt) in
+    let step : 4 + (i + 1) % address_space known.target ≡ suc (4 + i) =
+      rw (next known.target i known.wide_words.address_space (omega lt)) omega in
+    extend known.loop-i.start S (4 + i) known.word-start.result _
+      (omega (known.ranges-loop-i.start-length, lt)) known.loop-i.invariant w-is step
+
+-- Word 12: the block counter.
+pub block-loop-i-2-init : needs.block-loop-i-2-init-goal
+block-loop-i-2-init known =
+    let key = known.args.key.now in
+    let S = state key known.args.counter known.args.nonce.now in
+    let eight : known.loop-i.i ≡ 8 = omega (known.loop-i-test.is, known.loop-i.is-between) in
+    extend known.loop-i.start S 12 known.args.counter _
+      (omega (known.ranges-loop-i.start-length))
+      (λ j lt. known.loop-i.invariant j (omega (lt, eight)))
+      (sym (counter-word key known.args.counter known.args.nonce.now))
+      omega
+
+-- Words 13 to 15: the nonce.
+pub block-loop-i-2-preserved : needs.block-loop-i-2-preserved-goal
+block-loop-i-2-preserved known =
+    let i = known.loop-i-2.i in
+    let nonce = known.args.nonce.now in
+    let S = state known.args.key.now known.args.counter nonce in
+    let lt : i < 3 = known.loop-i-2-test.is in
+    let w-is : known.word-start-2.result ≡ get_or S (13 + i) 0 =
+      known.word-start-2.ensures.value
+      ∙ ap (λ b. le_word b 0) known.checked_subslice-3.ensures.picks
+      ∙ le_word-drop nonce i
+      ∙ sym (nonce-word known.args.key.now known.args.counter nonce i lt) in
+    let step : 13 + (i + 1) % address_space known.target ≡ suc (13 + i) =
+      rw (next known.target i known.wide_words.address_space (omega lt)) omega in
+    extend known.loop-i-2.start S (13 + i) known.word-start-2.result _
+      (omega (known.ranges-loop-i-2.start-length, lt)) known.loop-i-2.invariant w-is step
+
+-- The bytes of word i of the sum, little-endian.
+pub block-loop-i-3-preserved : needs.block-loop-i-3-preserved-goal
+block-loop-i-3-preserved known =
+    let i = known.loop-i-3.i in
+    let s = known.borrow-twenty_rounds.new in
+    let start = known.loop-i-2.start in
+    let W = add_words s start in
+    let lt : i < 16 = known.loop-i-3-test.is in
+    let ls : length s ≡ 16 = known.ranges-returned-s.s-length in
+    let lstart : length start ≡ 16 = known.ranges-loop-i-2.start-length in
+    let x : get_or s i 0 ≡ known.element-s.value = got s i known.element-s.value known.element-s.is in
+    let y : get_or start i 0 ≡ known.element-start-2.value =
+      got start i known.element-start-2.value known.element-start-2.is in
+    let sum : known.wrapping_add.result ≡ get_or W i 0 =
+      omega (known.wrapping_add.ensures.value, x, y,
+        add_words-at s start i (omega (ls, lt)) (omega (lstart, lt))) in
+    let word : known.checked_subslice-4.result.new ≡ le_bytes (get_or W i 0) =
+      known.copy_from_slice-2.ensures.value ∙ known.to_le_bytes.ensures.value
+      ∙ le_bytes-is known.wrapping_add.result ∙ ap le_bytes sum in
+    rw (next known.target i known.wide_words.address_space (omega lt))
+      (write-word W known.loop-i-3.out known.borrow-checked_subslice-2.new _ i
+        (add_words-length s start (ls ∙ sym lstart) ∙ ls) lt known.loop-i-3.invariant word
+        known.checked_subslice-4.ensures.picks.1)
+
+-- 2.3.1: the serialized sum of the state after ten double rounds and the state before them.
+pub block-returns : needs.block-returns-goal
+unfolding replicate
+block-returns known =
+    let key = known.args.key.now in
+    let nonce = known.args.nonce.now in
+    let S = state key known.args.counter nonce in
+    let s = known.borrow-twenty_rounds.new in
+    let start = known.loop-i-2.start in
+    let three : known.loop-i-2.i ≡ 3 = omega (known.loop-i-2-test.is, known.loop-i-2.is-between) in
+    let sixteen : known.loop-i-3.i ≡ 16 = omega (known.loop-i-3-test.is, known.loop-i-3.is-between) in
+    let lstart : length start ≡ 16 = known.ranges-loop-i-2.start-length in
+    let ls : length s ≡ 16 = known.ranges-returned-s.s-length in
+    let start-is : start ≡ S =
+      ext_get_or 0 start S (lstart ∙ sym (state-length key known.args.counter nonce))
+        (λ j lt. known.loop-i-2.invariant j (omega (lt, three, lstart))) in
+    let W-length : length (add_words s start) ≡ 16 = add_words-length s start (ls ∙ sym lstart) ∙ ls in
+    known.loop-i-3.invariant
+    ∙ ap (λ k. serialize (take k (add_words s start)) ++ replicate (64 - 4 * k) 0) sixteen
+    ∙ append-nil _
+    ∙ ap serialize (take_of_length-le (add_words s start) {i = 16} (omega W-length))
+    ∙ ap (λ x. serialize (add_words x start)) known.twenty_rounds.ensures.value
+    ∙ ap (λ x. serialize (add_words (rounds x 10) x)) start-is

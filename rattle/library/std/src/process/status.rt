@@ -1,0 +1,153 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! How a child ended, as Linux's `wait` reports it. A Windows twin, `status.windows.rt`, would hold a plain exit code.
+
+use crate::fmt::{self, Debug, Display, Formatter};
+
+/// The word that `wait4` writes: for a child that exited, its code is in bits 8 to 15 and bits 0 to 6 are zero. For
+/// one that a signal ended, the signal is in bits 0 to 6 and bit 7 says that it dumped core. A stopped child has
+/// 0x7f there and the signal in bits 8 to 15, and 0xffff is a child that continued.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExitStatus(i32);
+
+impl ExitStatus {
+    /// Only the low 16 bits of `raw` mean anything to Linux, but all of it is kept, as Rust's `from_raw` does.
+    pub(crate) fn from_wait(raw: i32) -> ExitStatus {
+        ExitStatus(raw)
+    }
+
+    pub(crate) fn wait_word(self) -> i32 {
+        self.0
+    }
+
+    fn exited(self) -> bool {
+        self.0 & 0x7f == 0
+    }
+
+    fn signaled(self) -> bool {
+        let low = self.0 & 0x7f;
+        low != 0 && low != 0x7f
+    }
+
+    /// True only for the word 0, as in Rust. A word that sets bits above the 16 that Linux uses isn't success, though
+    /// its `code` is 0.
+    pub fn success(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// The code that the child passed to `exit`, if it exited. A child that a signal ended has none.
+    pub fn code(&self) -> Option<i32> {
+        if self.exited() {
+            Some((self.0 >> 8) & 0xff)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn terminating_signal(self) -> Option<i32> {
+        if self.signaled() {
+            Some(self.0 & 0x7f)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn dumped_core(self) -> bool {
+        self.signaled() && self.0 & 0x80 != 0
+    }
+
+    pub(crate) fn stopping_signal(self) -> Option<i32> {
+        if self.0 & 0xff == 0x7f {
+            Some((self.0 >> 8) & 0xff)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn did_continue(self) -> bool {
+        self.0 == 0xffff
+    }
+}
+
+impl Default for ExitStatus {
+    /// A child that exited with 0.
+    fn default() -> ExitStatus {
+        ExitStatus(0)
+    }
+}
+
+impl Debug for ExitStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ExitStatus").field(&Raw(self.0)).finish()
+    }
+}
+
+#[derive(Drop)]
+struct Raw(i32);
+
+impl Debug for Raw {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("unix_wait_status").field(&self.0).finish()
+    }
+}
+
+/// The name of one of Linux's signals on x86-64, with a space before it, or nothing for a number that has none.
+fn signal_name(signal: i32) -> &'static str {
+    match signal {
+        1 => " (SIGHUP)",
+        2 => " (SIGINT)",
+        3 => " (SIGQUIT)",
+        4 => " (SIGILL)",
+        5 => " (SIGTRAP)",
+        6 => " (SIGABRT)",
+        7 => " (SIGBUS)",
+        8 => " (SIGFPE)",
+        9 => " (SIGKILL)",
+        10 => " (SIGUSR1)",
+        11 => " (SIGSEGV)",
+        12 => " (SIGUSR2)",
+        13 => " (SIGPIPE)",
+        14 => " (SIGALRM)",
+        15 => " (SIGTERM)",
+        16 => " (SIGSTKFLT)",
+        17 => " (SIGCHLD)",
+        18 => " (SIGCONT)",
+        19 => " (SIGSTOP)",
+        20 => " (SIGTSTP)",
+        21 => " (SIGTTIN)",
+        22 => " (SIGTTOU)",
+        23 => " (SIGURG)",
+        24 => " (SIGXCPU)",
+        25 => " (SIGXFSZ)",
+        26 => " (SIGVTALRM)",
+        27 => " (SIGPROF)",
+        28 => " (SIGWINCH)",
+        29 => " (SIGIO)",
+        30 => " (SIGPWR)",
+        31 => " (SIGSYS)",
+        _ => "",
+    }
+}
+
+impl Display for ExitStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if let Some(code) = self.code() {
+            crate::write!(f, "exit status: {code}")
+        } else if let Some(signal) = self.terminating_signal() {
+            let name = signal_name(signal);
+            if self.dumped_core() {
+                crate::write!(f, "signal: {signal}{name} (core dumped)")
+            } else {
+                crate::write!(f, "signal: {signal}{name}")
+            }
+        } else if let Some(signal) = self.stopping_signal() {
+            let name = signal_name(signal);
+            crate::write!(f, "stopped (not terminated) by signal: {signal}{name}")
+        } else if self.did_continue() {
+            f.write_str("continued (WIFCONTINUED)")
+        } else {
+            crate::write!(f, "unrecognised wait status: {} {:#x}", self.0, self.0)
+        }
+    }
+}

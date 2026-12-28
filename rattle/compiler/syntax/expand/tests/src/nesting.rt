@@ -11,6 +11,7 @@ use syntax::{Input, Origin};
 struct Only<'m> {
     rules: &'m Macro,
     configuration: &'m Configuration,
+    is_rs: bool,
 }
 
 impl<'m> Scope<'m> for Only<'m> {
@@ -31,14 +32,20 @@ impl<'m> Scope<'m> for Only<'m> {
     fn conditions(&self) -> Conditions<'m> {
         Conditions {
             configuration: self.configuration,
-            allows_any: true,
+            allows_any: self.is_rs,
+            edition: Configuration::NEWEST_EDITION,
         }
     }
 }
 
-/// The tokens that `m!` writes as items, with one space between them. A fragment's bracket is a `|`.
-fn expand(rules: &str, arguments: &str) -> Result<String, Error> {
-    let rules = Macro::new(ItemId::root("test"), Input::source(rules), false)?;
+/// The tokens that `m!` writes as items in a `.rs` file, with one space between them. A fragment's
+/// bracket is a `|`.
+pub(crate) fn expand(rules: &str, arguments: &str) -> Result<String, Error> {
+    expand_in(true, rules, arguments)
+}
+
+fn expand_in(is_rs: bool, rules: &str, arguments: &str) -> Result<String, Error> {
+    let rules = Macro::new(ItemId::root("test"), Input::source(rules), false, 2024)?;
     let configuration = Configuration::without_features(Tests::Erased);
     let text = format!("m! {{ {arguments} }}");
     let file = syntax::parse_file(&text);
@@ -47,6 +54,7 @@ fn expand(rules: &str, arguments: &str) -> Result<String, Error> {
         &mut Only {
             rules: &rules,
             configuration: &configuration,
+            is_rs,
         },
         file.input(),
         syntax::TokenBuf::new(),
@@ -137,11 +145,12 @@ fn nothing_runs_on_after_a_statement() {
     for arguments in ["let a = b, (c)", "b, (c)"] {
         assert_eq!(expand(rules, arguments), Err(Error::UnsupportedInput));
     }
-    for arguments in [";, a", "union U { a: u8 }, a", "m! {} + 1, a"] {
+    for arguments in [";, a", "m! {} + 1, a"] {
         assert!(expand(rules, arguments).is_err());
     }
     assert!(expand(rules, "let a = b, ;").is_ok());
     assert!(expand(rules, "struct A {}, (c)").is_ok());
+    assert!(expand(rules, "union U { a: u8 }, (c)").is_ok());
 }
 
 #[test]
@@ -185,4 +194,52 @@ fn a_variable_named_prove_starts_no_claim() {
 fn a_macro_takes_no_inner_mark() {
     let rules = "{ ($($any:tt)*) => {} }";
     assert_eq!(expand(rules, "#![total]"), Err(Error::TakesContract));
+}
+
+#[test]
+fn a_rs_file_passes_a_clause_word_as_a_name() {
+    let ignores = "{ ($($any:tt)*) => { struct S; } }";
+    for arguments in [
+        "total_if",
+        "panics_only_if",
+        "prove!()",
+        "prove! { 1 }",
+        "if total_if { 1 }",
+        "panics_only_if x",
+    ] {
+        assert_eq!(expand(ignores, arguments), Ok("struct S ;".to_string()));
+    }
+
+    // Passing one on doesn't let a macro write a contract.
+    for (rules, arguments) in [
+        ("{ ($($any:tt)*) => { fn f() $($any)* {} } }", "total_if { 1 }"),
+        ("{ ($($any:tt)*) => { fn f() $($any)* {} } }", "panics_only_if { 1 }"),
+        ("{ ($word:ident) => { fn f() $word { 1 } {} } }", "total_if"),
+        ("{ ($($any:tt)*) => { fn f() { $($any)* } } }", "prove! { 1 }"),
+        ("{ ($word:ident) => { fn f() { $word! { 1 } } } }", "prove"),
+    ] {
+        assert_eq!(expand(rules, arguments), Err(Error::WritesContract));
+    }
+}
+
+#[test]
+fn a_rt_file_passes_a_clause_word_that_starts_no_clause() {
+    let rules = "{ ($($any:tt)*) => { struct S; } }";
+    for arguments in ["total_if", "panics_only_if: bool", "(total_if) {}", "f(total_if, 1)"] {
+        assert_eq!(expand_in(false, rules, arguments), Ok("struct S ;".to_string()));
+    }
+    for arguments in [
+        "fn f() total_if { 1 } {}",
+        "fn f() panics_only_if named { 1 } {}",
+        "fn f() total_if /** A doc. */ { 1 } {}",
+        "impl A for B total_if { 1 } {}",
+        "panics_only_if { 1 }",
+        "prove! { 1 }",
+    ] {
+        assert_eq!(expand_in(false, rules, arguments), Err(Error::TakesContract));
+    }
+    assert_eq!(
+        expand_in(false, "{ ($word:ident) => { fn f() $word { 1 } {} } }", "total_if"),
+        Err(Error::WritesContract)
+    );
 }

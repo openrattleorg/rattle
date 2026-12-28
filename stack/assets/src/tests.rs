@@ -386,17 +386,22 @@ fn a_comment_before_charset_keeps_it_from_being_a_charset_rule() {
 #[test]
 fn many_byte_order_marks_and_many_var_rules_are_read_in_one_pass() {
     assert_eq!(minified("\u{feff}\u{feff} a { }"), "\u{feff}\u{feff}a{}");
-    let sheet = "a { b : var( --x ) }\n".repeat(20_000);
-    let start = std::time::Instant::now();
-    assert_eq!(minified(&sheet), "a{b : var( --x )}".repeat(20_000));
-    assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    // One pass takes a fraction of a second; a pass for each rule takes minutes. The bound lies far from both, so a
+    // busy machine does not fail it. The work is done on a thread of its own, which nobody waits for past the bound:
+    // code that is too slow fails here at once, not after its minutes.
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(minified(&"a { b : var( --x ) }\n".repeat(100_000)));
+    });
+    let read = result.recv_timeout(std::time::Duration::from_secs(10)).expect("read in one pass, within 10 seconds");
+    assert!(read == "a{b : var( --x )}".repeat(100_000), "the rules are not as written");
 }
 
 #[test]
 fn a_minified_sheet_is_hashed_as_written_and_names_the_hashed_files() {
     let files = [("a.css", "@import \"b.css\";\n/* note */\nbody {\n  background: url(bg.png);\n}\n"), ("b.css", "p { color: red; }\n"), ("bg.png", "x")];
     let (source, output) = site("minify", &files);
-    let manifest = build_with(&source, &output, Options { minify_css: true }).unwrap();
+    let manifest = build_with(&source, &output, Options { minify_css: true, ..Options::default() }).unwrap();
     let (b, bg) = (manifest.get("b.css").unwrap(), manifest.get("bg.png").unwrap());
     assert_eq!(written(&output, &manifest, "b.css"), "p{color:red}");
     let a = written(&output, &manifest, "a.css");
@@ -407,4 +412,304 @@ fn a_minified_sheet_is_hashed_as_written_and_names_the_hashed_files() {
     let plain = build(&source, &output).unwrap();
     assert_eq!(written(&output, &plain, "b.css"), "p { color: red; }\n");
     assert_ne!(plain.get("b.css"), manifest.get("b.css"));
+}
+
+/// `script` minified, as text.
+fn js_minified(script: &str) -> String {
+    String::from_utf8(js::minify(script.as_bytes()).expect("minified")).unwrap()
+}
+
+#[test]
+fn a_script_loses_comments_and_the_whitespace_between_its_tokens() {
+    assert_eq!(
+        js_minified("// note\nimport { a } from \"./a.js\";\n/* block */\nexport function f ( x , y ) {\n    return x + y ;\n}\n"),
+        "import{a}from\"./a.js\";export function f(x,y){return x+y;}"
+    );
+    assert_eq!(js_minified("const s = `a  ${ b + 1 }  c`;"), "const s=`a  ${b+1}  c`;");
+    assert_eq!(js_minified("x = 'it\\'s  here' ;"), "x='it\\'s  here';");
+    assert_eq!(js_minified("  \n// only a comment\n"), "");
+}
+
+#[test]
+fn a_space_that_keeps_tokens_apart_stays() {
+    for (script, want) in [
+        ("a + +b", "a+ +b"),
+        ("a - -b", "a- -b"),
+        ("a + ++b", "a+ ++b"),
+        ("1 .toString()", "1 .toString()"),
+        ("x = a / /re/.source", "x=a/ /re/.source"),
+        ("typeof x === 'y'", "typeof x==='y'"),
+        ("a = b ? .5 : 1", "a=b? .5:1"),
+        ("let x = y in z", "let x=y in z"),
+        ("a < !b", "a< !b"),
+        ("a-- > b", "a-- >b"),
+        ("x = a ** -b", "x=a**-b"),
+    ] {
+        assert_eq!(js_minified(script), want, "{script}");
+    }
+}
+
+#[test]
+fn a_line_end_stays_where_a_semicolon_could_be_inserted() {
+    // `return` ends at the line end: the value is not returned.
+    assert_eq!(js_minified("function f() {\n  return\n  1\n}"), "function f(){return\n1}");
+    // Each line is a statement of its own.
+    assert_eq!(js_minified("let a = 1\nlet b = 2\na\n++b\n"), "let a=1\nlet b=2\na\n++b");
+    // A block comment with a line end in it counts as one.
+    assert_eq!(js_minified("a /*\n*/ b"), "a\nb");
+    // Where none could be, it goes.
+    assert_eq!(js_minified("f(\n  a,\n  b\n)\n{\n  x\n}\n"), "f(a,b)\n{x}");
+}
+
+#[test]
+fn a_slash_is_read_as_the_grammar_reads_it() {
+    // Division after a value, a regular expression where an expression starts.
+    assert_eq!(js_minified("x = a / b / c"), "x=a/b/c");
+    assert_eq!(js_minified("x = ( a ) / 2"), "x=(a)/2");
+    assert_eq!(js_minified("x = y[ 0 ] / 2"), "x=y[0]/2");
+    assert_eq!(js_minified("x = [ /a b/g , / c/ ]"), "x=[/a b/g,/ c/]");
+    assert_eq!(js_minified("if ( a ) / b /.test( c )"), "if(a)/ b /.test(c)");
+    assert_eq!(js_minified("return / [/] x /"), "return/ [/] x /");
+    assert_eq!(js_minified("x = `${ a }` / 2"), "x=`${a}`/2");
+    assert_eq!(js_minified("x = a.if ( b ) / 2"), "x=a.if(b)/2");
+    assert_eq!(js_minified("x = a.return / 2 / b.of / 3"), "x=a.return/2/b.of/3");
+    assert_eq!(js_minified("for await ( const x of y ) / z /.exec( x )"), "for await(const x of y)/ z /.exec(x)");
+    // Keywords an expression follows, whose spaces in a regular expression
+    // would otherwise be taken for spaces between tokens.
+    assert_eq!(js_minified("export default / a b /.source"), "export default/ a b /.source");
+    assert_eq!(js_minified("class A extends / a b /.constructor {}"), "class A extends/ a b /.constructor{}");
+    for word in ["debugger", "break", "continue"] {
+        let script = format!("for (;;) {{ {word}\n/a +b/.test( x ) }}");
+        assert_eq!(js_minified(&script), format!("for(;;){{{word}\n/a +b/.test(x)}}"), "{word}");
+    }
+    // As property names they are values, and a slash after them divides.
+    assert_eq!(js_minified("x = a.default / 2 / b.extends / 3"), "x=a.default/2/b.extends/3");
+}
+
+#[test]
+fn a_script_that_cannot_be_read_with_certainty_is_left_as_it_is() {
+    for script in [
+        // A slash after `}`, after `++` or after a word that is a keyword only
+        // in some places could start either.
+        "function f() {}\n/ x /.test(y)",
+        "a++ / 2",
+        "of / 2",
+        "yield / x /",
+        // HTML-like comments, in scripts.
+        "x = 1 <!-- y\n",
+        "\n--> comment\n",
+        // Strings, templates, comments and regular expressions that never end.
+        "x = 'open",
+        "x = `open ${ y }",
+        "x = 1 /* open",
+        "x = / open",
+        // Brackets that do not match.
+        "f(a]",
+        "}",
+    ] {
+        assert_eq!(js::minify(script.as_bytes()), None, "{script:?}");
+    }
+}
+
+#[test]
+fn a_license_comment_and_a_hashbang_are_kept() {
+    assert_eq!(js_minified("#!/usr/bin/env node\n/*! MIT */\n// gone\nrun ( )\n"), "#!/usr/bin/env node\n/*! MIT */run()");
+    assert_eq!(js_minified("a\n/*! keep */\nb"), "a\n/*! keep */b");
+    // The hashbang line ends, whatever follows it.
+    assert_eq!(js_minified("#!/usr/bin/env node\n;run()"), "#!/usr/bin/env node\n;run()");
+}
+
+#[test]
+fn private_names_escapes_and_numbers_are_whole_tokens() {
+    assert_eq!(js_minified("class A { #x = 1 ; m ( ) { return this . #x } }"), "class A{#x=1;m(){return this.#x}}");
+    assert_eq!(js_minified("var \\u0061b = 1_000n + 0x1F + .5e-3"), "var \\u0061b=1_000n+0x1F+.5e-3");
+    assert_eq!(js_minified("a ?. b ?? c"), "a?.b??c");
+}
+
+#[test]
+fn a_minified_script_is_hashed_as_written() {
+    let files = [("app.js", "import { x } from './util.js' ;\nconsole.log( x )\n"), ("util.js", "export const x = 1 ;\n"), ("data.json", "{ \"a\" : 1 }")];
+    let (source, output) = site("minify-js", &files);
+    let manifest = build_with(&source, &output, Options { minify_js: true, ..Options::default() }).unwrap();
+    let app = written(&output, &manifest, "app.js");
+    assert_eq!(app, "import{x}from'./util.js';console.log(x)");
+    assert_eq!(manifest.get("app.js").unwrap(), hashed_name("app.js", &digest(app.as_bytes())));
+    assert_eq!(written(&output, &manifest, "data.json"), "{ \"a\" : 1 }", "only scripts");
+    let (source, output) = site("no-minify-js", &files);
+    let plain = build(&source, &output).unwrap();
+    assert_eq!(written(&output, &plain, "util.js"), "export const x = 1 ;\n");
+}
+
+/// A picture of gradients, `width` × `height`, as a PNG or JPEG file.
+fn picture_file(width: u32, height: u32, format: Format) -> Vec<u8> {
+    let pixels = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .flat_map(|(x, y)| [(x * 255 / width) as u8, (y * 255 / height) as u8, 128, 255])
+        .collect();
+    let picture = image::Image::new(width, height, pixels).unwrap();
+    match format {
+        Format::Png => image::png::encode(&picture),
+        Format::Jpeg => image::jpeg::encode(&picture, 90).unwrap(),
+        Format::Gif => unreachable!(),
+    }
+}
+
+/// A source folder with these files in it, and an empty output folder.
+fn site_of_bytes(name: &str, files: &[(&str, Vec<u8>)]) -> (PathBuf, PathBuf) {
+    let (source, output) = site(name, &[]);
+    for (path, bytes) in files {
+        let path = source.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    (source, output)
+}
+
+fn widths(list: &[u32]) -> Options {
+    Options { image_widths: list.to_vec(), ..Options::default() }
+}
+
+/// The size of the picture `build` wrote for `name`.
+fn size_written(output: &Path, manifest: &Manifest, name: &str) -> (u32, u32) {
+    let (_, picture) = image::decode(&fs::read(output.join(manifest.get(name).unwrap())).unwrap()).unwrap();
+    (picture.width(), picture.height())
+}
+
+#[test]
+fn a_picture_is_written_at_each_width_below_its_own_and_srcset_lists_them_all() {
+    let (source, output) = site_of_bytes(
+        "widths",
+        &[("img/photo.jpg", picture_file(40, 30, Format::Jpeg)), ("icon.png", picture_file(20, 20, Format::Png))],
+    );
+    let manifest = build_with(&source, &output, widths(&[30, 10, 20, 100, 20])).unwrap();
+    let names: Vec<&str> = manifest.iter().map(|(name, _)| name).collect();
+    assert_eq!(
+        names,
+        [
+            "icon.10w.png",
+            "icon.20w.png",
+            "icon.png",
+            "img/photo.10w.jpg",
+            "img/photo.20w.jpg",
+            "img/photo.30w.jpg",
+            "img/photo.40w.jpg",
+            "img/photo.jpg"
+        ]
+    );
+    assert_eq!(size_written(&output, &manifest, "img/photo.10w.jpg"), (10, 8));
+    assert_eq!(size_written(&output, &manifest, "img/photo.30w.jpg"), (30, 23));
+    assert_eq!(size_written(&output, &manifest, "icon.10w.png"), (10, 10));
+    // A picture at its own width is the picture itself: no copy.
+    assert_eq!(manifest.get("img/photo.40w.jpg"), manifest.get("img/photo.jpg"));
+    assert_eq!(fs::read(output.join(manifest.get("img/photo.jpg").unwrap())).unwrap(), picture_file(40, 30, Format::Jpeg));
+    let hashed = |name: &str| manifest.get(name).unwrap().to_owned();
+    assert_eq!(
+        manifest.srcset("/assets", "img/photo.jpg").unwrap(),
+        format!(
+            "/assets/{} 10w, /assets/{} 20w, /assets/{} 30w, /assets/{} 40w",
+            hashed("img/photo.10w.jpg"),
+            hashed("img/photo.20w.jpg"),
+            hashed("img/photo.30w.jpg"),
+            hashed("img/photo.jpg")
+        )
+    );
+    assert_eq!(manifest.srcset("", "icon.png").unwrap(), format!("/{} 10w, /{} 20w", hashed("icon.10w.png"), hashed("icon.png")));
+    assert_eq!(manifest.srcset("/assets", "missing.png"), None);
+    // Read back from its JSON, the manifest gives the same srcset.
+    let read = Manifest::from_json(&manifest.to_json()).unwrap();
+    assert_eq!(read.srcset("/a", "img/photo.jpg"), manifest.srcset("/a", "img/photo.jpg"));
+}
+
+#[test]
+fn smaller_copies_are_named_by_their_content_and_the_same_site_gives_the_same_names() {
+    let files = [("a.jpg", picture_file(64, 48, Format::Jpeg)), ("b.png", picture_file(33, 17, Format::Png))];
+    let (source, output) = site_of_bytes("same", &files);
+    let first = build_with(&source, &output, widths(&[16, 32])).unwrap();
+    let second = build_with(&source, &output, widths(&[16, 32])).unwrap();
+    assert_eq!(first, second);
+    let copy = first.get("a.16w.jpg").unwrap();
+    let bytes = fs::read(output.join(copy)).unwrap();
+    assert_eq!(copy, hashed_name("a.16w.jpg", &digest(&bytes)));
+    // A lower quality gives smaller JPEG copies, and the same PNG copies.
+    let (source, low_out) = site_of_bytes("low", &files);
+    let low = build_with(&source, &low_out, Options { jpeg_quality: 20, ..widths(&[16, 32]) }).unwrap();
+    let size = |out: &Path, m: &Manifest, name: &str| fs::read(out.join(m.get(name).unwrap())).unwrap().len();
+    assert!(size(&low_out, &low, "a.32w.jpg") < size(&output, &first, "a.32w.jpg"));
+    assert_eq!(low.get("b.16w.png"), first.get("b.16w.png"));
+}
+
+#[test]
+fn a_sheet_may_name_a_smaller_copy() {
+    let (source, output) = site_of_bytes(
+        "sheet",
+        &[("img/bg.png", picture_file(50, 10, Format::Png)), ("app.css", b"a{background:url(img/bg.25w.png)}".to_vec())],
+    );
+    let manifest = build_with(&source, &output, widths(&[25])).unwrap();
+    assert_eq!(written(&output, &manifest, "app.css"), format!("a{{background:url(\"{}\")}}", manifest.get("img/bg.25w.png").unwrap()));
+}
+
+#[test]
+fn a_picture_that_cannot_be_read_as_a_browser_reads_it_is_left_as_it_is() {
+    // An animated PNG: its chunk acTL makes it unsupported.
+    let mut animated = picture_file(30, 30, Format::Png);
+    let actl = [0, 0, 0, 8, b'a', b'c', b'T', b'L', 0, 0, 0, 1, 0, 0, 0, 0];
+    let mut chunk = actl.to_vec();
+    chunk.extend_from_slice(&compress_crc(&actl[4..]).to_be_bytes());
+    animated.splice(33..33, chunk);
+    // A PNG named .jpg.
+    let misnamed = picture_file(30, 30, Format::Png);
+    let (source, output) = site_of_bytes("left", &[("anim.png", animated.clone()), ("real.jpg", misnamed)]);
+    let manifest = build_with(&source, &output, widths(&[10])).unwrap();
+    let names: Vec<&str> = manifest.iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["anim.png", "real.jpg"]);
+    assert_eq!(fs::read(output.join(manifest.get("anim.png").unwrap())).unwrap(), animated);
+    assert_eq!(manifest.srcset("", "anim.png"), None);
+}
+
+/// The CRC-32 of a PNG chunk's type and data.
+fn compress_crc(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+#[test]
+fn a_damaged_picture_or_a_copy_whose_name_is_taken_is_an_error_and_nothing_is_written() {
+    let mut damaged = picture_file(30, 30, Format::Jpeg);
+    damaged.truncate(damaged.len() - 40);
+    let (source, output) = site_of_bytes("damaged", &[("broken.jpg", damaged.clone())]);
+    assert!(matches!(build_with(&source, &output, widths(&[10])), Err(AssetError::Image { path, .. }) if path == "broken.jpg"));
+    // With no widths, pictures are not read, and the file is copied as it is.
+    assert!(build_with(&source, &output, Options::default()).is_ok());
+    let (source, output) = site_of_bytes(
+        "clash",
+        &[("p.png", picture_file(40, 10, Format::Png)), ("p.20w.png", picture_file(20, 5, Format::Png))],
+    );
+    assert_eq!(build_with(&source, &output, widths(&[20])), Err(AssetError::Clash { path: "p.20w.png".to_owned() }));
+    assert!(!output.join(MANIFEST).exists());
+    // The name of a picture at its own width is taken too.
+    let (source, output) = site_of_bytes(
+        "own",
+        &[("p.png", picture_file(40, 10, Format::Png)), ("p.40w.png", picture_file(20, 5, Format::Png))],
+    );
+    assert_eq!(build_with(&source, &output, widths(&[20])), Err(AssetError::Clash { path: "p.40w.png".to_owned() }));
+}
+
+#[test]
+fn srcset_takes_only_names_with_a_plain_width() {
+    let manifest = Manifest::from_json(
+        r#"{"a.jpg":"a.1.jpg","a.10w.jpg":"a.10w.2.jpg","a.010w.jpg":"x.jpg","a.w.jpg":"y.jpg","a.10x.jpg":"z.jpg",
+            "a.b.10w.jpg":"q.jpg","a.10w.png":"r.png","ab.10w.jpg":"s.jpg","LICENSE":"LICENSE.1",
+            "a.9w.jpg":"a.9w.3.jpg","a.100w.jpg":"a.100w.4.jpg"}"#,
+    )
+    .unwrap();
+    // Smallest first by number, not by name: 9, 10, 100.
+    assert_eq!(manifest.srcset("", "a.jpg").unwrap(), "/a.9w.3.jpg 9w, /a.10w.2.jpg 10w, /a.100w.4.jpg 100w");
+    assert_eq!(manifest.srcset("", "LICENSE"), None);
+    assert_eq!(width_name("img/a.b.jpg", 5), "img/a.b.5w.jpg");
 }

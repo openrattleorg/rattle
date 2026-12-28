@@ -141,6 +141,7 @@ fn each_file(
         let mut archive = std::io::BufReader::new(read(at)?);
         let bad = || (1, format!("{at:?} is not a GNU archive, or is cut short"));
         let (mut header, mut place, mut names) = ([0; 60], 8, Vec::new());
+        let mut names_at = 8;
         let mut others = 0;
         archive.read_exact(&mut header[..8]).map_err(|_| bad())?;
         (header[..8] == *b"!<arch>\n")
@@ -154,7 +155,7 @@ fn each_file(
             let got = ((&mut archive).take(size.next_multiple_of(2))).read_to_end(&mut bytes);
             got.map_err(|e| unread(at, e))?;
             let member = bytes.get(..size as usize).ok_or_else(bad)?;
-            // (a first member `//` holds long names, and `/N` is the name at its byte N)
+            // (an optional symbol index, then an optional `//` of long names; `/N` is the name at its byte N)
             let short = header[..16].trim_ascii_end();
             // (under the BSD name `#1/N`, or another end of the header, ar reads other bytes as the file)
             let gnu = !short.starts_with(b"#1/") && header.ends_with(b"`\n");
@@ -167,12 +168,17 @@ fn each_file(
             let beside = ["rests/", "sum/all.oantt/", "/passes.oantt/"];
             let is_beside = beside.iter().any(|it| name.starts_with(it.as_bytes()));
             let name = format!("{at:?}, the member {:?}", String::from_utf8_lossy(&name));
-            match member.starts_with(b"--@ ") {
-                false if place == 8 && short == b"//" => names = member.to_vec(),
-                false if is_beside => others += 1,
+            let next = place + 60 + bytes.len();
+            let marked = member.starts_with(b"--@ ");
+            match short {
+                // Never use index offsets to find files, or let an index name hide a checked file.
+                b"/" | b"/SYM64/" if place == 8 && !marked => names_at = next,
+                b"/" | b"/SYM64/" => return Err(bad()),
+                b"//" if place == names_at && !marked => names = member.to_vec(),
+                _ if is_beside && !marked => others += 1,
                 _ => take(Found::of(member), name)?,
             }
-            place += 60 + bytes.len();
+            place = next;
         }
         return Ok(counted(others, "other member"));
     }

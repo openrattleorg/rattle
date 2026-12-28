@@ -1,0 +1,341 @@
+//! A broadcast hub with named rooms, for many WebSocket connections.
+//!
+//! Owns: `Hub`, `Subscriber`, `Limits` and `Error`.
+//! Never absorbs: the socket (the caller takes messages from a `Subscriber`
+//! and writes them to its socket, as `blocking::Socket` does for one
+//! connection), a clock, or what a message means.
+//! The properties it keeps, tested in `tests.rt`: publishing to a room
+//! never blocks and never waits for a slow subscriber — a subscriber whose
+//! queue is full is dropped from that room and told so (`is_dropped`), and
+//! keeps the messages already queued; a subscriber has one queue for every
+//! room it joins, leaves all of its rooms at once with the queue kept, and
+//! can be removed from all of them by the hub, which also drops the queue;
+//! the hub refuses more rooms, more subscribers in a room, a longer queue
+//! or a bigger message than its `Limits`; a room whose last subscriber
+//! leaves or is dropped is freed; a subscriber whose last handle is
+//! dropped (the value itself, not the queue-full drop above) leaves its
+//! rooms at once, so a connection that goes away without `leave` does not
+//! keep a place; and all of it is thread-safe with `std` only, so many
+//! threads can publish and take at once.
+//!
+//! The lock order is the hub's lock first and a queue's lock inside it,
+//! never the other way. Dropping a handle takes only the hub's lock, and
+//! takes no queue lock, so a drop on any thread waits for a publish that is
+//! running and cannot deadlock it. A drop on a thread that holds the hub's
+//! lock would deadlock; no code of this module drops a handle with it held,
+//! and the lock is never held across a call that a caller supplies.
+//!
+//! No I/O: the caller takes messages from a subscriber and writes them to
+//! its socket.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use crate::decode::Message;
+
+/// Limits on the hub. See the module doc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The most rooms the hub holds at once.
+    pub max_rooms: usize,
+    /// The most subscribers in one room.
+    pub max_subscribers: usize,
+    /// The most messages waiting in one subscriber's queue.
+    pub max_queue: usize,
+    /// The most bytes in one message.
+    pub max_message_bytes: usize,
+}
+
+impl Limits {
+    pub fn new(
+        max_rooms: usize,
+        max_subscribers: usize,
+        max_queue: usize,
+        max_message_bytes: usize,
+    ) -> Limits {
+        Limits { max_rooms, max_subscribers, max_queue, max_message_bytes }
+    }
+}
+
+/// What joining or publishing can refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Joining would open a room beyond `max_rooms`.
+    TooManyRooms,
+    /// Joining a room that already holds `max_subscribers`.
+    TooManySubscribers,
+    /// Publishing a message over `max_message_bytes`.
+    MessageTooBig,
+    /// Publishing to a room that no subscriber is in.
+    NoSuchRoom,
+}
+
+/// A broadcast hub with named rooms. Clone it to share it between threads.
+#[derive(Clone, Debug)]
+pub struct Hub {
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    limits: Limits,
+    /// Room name to the queues of its subscribers, in join order. A
+    /// subscriber in several rooms appears in each of them with the same
+    /// queue: one queue serves every room the subscriber is in.
+    rooms: HashMap<String, Vec<Arc<Mutex<Queue>>>>,
+}
+
+#[derive(Debug)]
+struct Queue {
+    messages: VecDeque<Message>,
+    /// The subscriber was dropped from a room because this queue was full.
+    /// The flag stays set until it joins a room again, and the messages
+    /// already queued are kept.
+    dropped: bool,
+    /// Woken when a message arrives or the subscriber is dropped.
+    changed: Arc<Condvar>,
+}
+
+/// One subscriber's handle: take messages from its queue, join or leave
+/// rooms. Clone it to share it between threads. The queue belongs to the
+/// handle, so the messages already queued are still taken after `leave`.
+///
+/// When the last clone of a handle is dropped, the subscriber leaves every
+/// room it is in, as if `leave` had been called, and an emptied room is
+/// freed.
+#[derive(Clone, Debug)]
+pub struct Subscriber {
+    inner: Arc<Mutex<Inner>>,
+    queue: Arc<Mutex<Queue>>,
+    /// Shared by every clone of the handle: its `Drop` runs once, when the
+    /// last clone goes.
+    _leaves: Arc<LeavesOnDrop>,
+}
+
+/// Takes a subscriber out of its rooms when the last clone of its handle is
+/// dropped. The rooms hold the queue, not the handle, so the hub alone
+/// cannot tell that the handle is gone.
+#[derive(Debug)]
+struct LeavesOnDrop {
+    inner: Arc<Mutex<Inner>>,
+    queue: Arc<Mutex<Queue>>,
+}
+
+impl Drop for LeavesOnDrop {
+    fn drop(&mut self) {
+        // Only the hub's lock, and no queue lock: `publish` holds the hub's
+        // lock and then takes queue locks, so this order cannot meet it from
+        // the other side. A poisoned lock is still freed from.
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        remove_from_all_rooms(&mut inner, &self.queue);
+    }
+}
+
+impl Hub {
+    pub fn new(limits: Limits) -> Hub {
+        Hub {
+            inner: Arc::new(Mutex::new(Inner { limits, rooms: HashMap::new() })),
+        }
+    }
+
+    /// Joins `room`, creating it if it does not exist yet, with a new
+    /// subscriber, and returns its handle. A room that is full, or a new
+    /// room beyond `max_rooms`, is refused.
+    pub fn join(&self, room: &str) -> Result<Subscriber, Error> {
+        let mut inner = self.lock();
+        check_join(&inner, room)?;
+        let queue = Arc::new(Mutex::new(Queue { messages: VecDeque::new(), dropped: false, changed: Arc::default() }));
+        inner.rooms.entry(room.to_string()).or_default().push(Arc::clone(&queue));
+        let leaves = Arc::new(LeavesOnDrop { inner: Arc::clone(&self.inner), queue: Arc::clone(&queue) });
+        Ok(Subscriber { inner: Arc::clone(&self.inner), queue, _leaves: leaves })
+    }
+
+    /// Publishes `message` to every subscriber of `room`. It never blocks
+    /// and never waits: a subscriber whose queue is full is dropped from
+    /// the room and told so (`Subscriber::is_dropped`), and keeps the
+    /// messages already queued. A room whose last subscriber is dropped is
+    /// freed.
+    pub fn publish(&self, room: &str, message: Message) -> Result<(), Error> {
+        let mut inner = self.lock();
+        if message_bytes(&message) > inner.limits.max_message_bytes {
+            return Err(Error::MessageTooBig);
+        }
+        // Take the room's subscribers out, so their queues can be locked.
+        let Some(subscribers) = inner.rooms.remove(room) else {
+            return Err(Error::NoSuchRoom);
+        };
+        let max_queue = inner.limits.max_queue;
+        let mut kept = Vec::with_capacity(subscribers.len());
+        for queue in subscribers {
+            let full = {
+                let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.changed.notify_all();
+                if guard.messages.len() >= max_queue {
+                    // The queue is full: drop the subscriber from this room
+                    // and tell it so. The messages already queued are kept.
+                    guard.dropped = true;
+                    true
+                } else {
+                    guard.messages.push_back(message.clone());
+                    false
+                }
+            };
+            if !full {
+                kept.push(queue);
+            }
+        }
+        if !kept.is_empty() {
+            inner.rooms.insert(room.to_string(), kept);
+        }
+        // If every subscriber was dropped, the room stays removed: it is freed.
+        Ok(())
+    }
+
+    /// Removes `subscriber` from all rooms and drops its queue: after this
+    /// the subscriber is inert (`take` gives `None`, `is_dropped` is
+    /// `false`). Does nothing when `subscriber` belongs to another hub.
+    pub fn remove(&self, subscriber: &Subscriber) {
+        if !Arc::ptr_eq(&self.inner, &subscriber.inner) {
+            return;
+        }
+        let mut inner = self.lock();
+        remove_from_all_rooms(&mut inner, &subscriber.queue);
+        let mut queue = subscriber.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.messages.clear();
+        queue.dropped = false;
+    }
+
+    /// The names of the rooms that have subscribers, in sorted order, for
+    /// inspection.
+    pub fn rooms(&self) -> Vec<String> {
+        let inner = self.lock();
+        let mut rooms: Vec<String> = inner.rooms.keys().cloned().collect();
+        rooms.sort();
+        rooms
+    }
+
+    /// How many subscribers `room` has.
+    pub fn subscribers_in(&self, room: &str) -> usize {
+        let inner = self.lock();
+        inner.rooms.get(room).map_or(0, Vec::len)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Subscriber {
+    /// Adds this subscriber to `room` as well: the same queue serves every
+    /// room the subscriber is in, so a message published to any of them
+    /// lands in that queue. Joining a room the subscriber is already in
+    /// changes nothing. A join that adds it to a room clears `is_dropped`,
+    /// so a dropped subscriber can rejoin.
+    pub fn join(&self, room: &str) -> Result<(), Error> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(subscribers) = inner.rooms.get(room) {
+            if subscribers.iter().any(|sub| Arc::ptr_eq(sub, &self.queue)) {
+                return Ok(());
+            }
+        }
+        check_join(&inner, room)?;
+        inner.rooms.entry(room.to_string()).or_default().push(Arc::clone(&self.queue));
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner).dropped = false;
+        Ok(())
+    }
+
+    /// The next message queued for this subscriber, or `None` when its queue
+    /// is empty. Messages kept when the subscriber was dropped from a room,
+    /// or left one, are still taken.
+    pub fn take(&self) -> Option<Message> {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.messages.pop_front()
+    }
+
+    /// The next message, waiting at most `timeout` for one to arrive. `None`
+    /// when the time is up, or at once when the queue is empty and the
+    /// subscriber was dropped for being too slow.
+    pub fn wait(&self, timeout: Duration) -> Option<Message> {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = Arc::clone(&queue.changed);
+        let (mut queue, _) = changed
+            .wait_timeout_while(queue, timeout, |q| q.messages.is_empty() && !q.dropped)
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.messages.pop_front()
+    }
+
+    /// How many messages are waiting in this subscriber's queue.
+    pub fn queued(&self) -> usize {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.messages.len()
+    }
+
+    /// Whether this subscriber was dropped from a room because its queue was
+    /// full, and has not joined one since. The messages already queued are
+    /// still taken.
+    pub fn is_dropped(&self) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.dropped
+    }
+
+    /// Leaves every room. The messages already queued are still taken; no
+    /// new ones arrive.
+    pub fn leave(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        remove_from_all_rooms(&mut inner, &self.queue);
+    }
+
+    /// The names of the rooms this subscriber is in, in sorted order, for
+    /// inspection.
+    pub fn rooms(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rooms: Vec<String> = inner
+            .rooms
+            .iter()
+            .filter(|(_, subscribers)| subscribers.iter().any(|sub| Arc::ptr_eq(sub, &self.queue)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        rooms.sort();
+        rooms
+    }
+}
+
+/// The limits a join must respect: `max_subscribers` in the room, and
+/// `max_rooms` for a room that does not exist yet.
+fn check_join(inner: &Inner, room: &str) -> Result<(), Error> {
+    let current = inner.rooms.get(room).map_or(0, Vec::len);
+    if current >= inner.limits.max_subscribers {
+        return Err(Error::TooManySubscribers);
+    }
+    if !inner.rooms.contains_key(room) && inner.rooms.len() >= inner.limits.max_rooms {
+        return Err(Error::TooManyRooms);
+    }
+    Ok(())
+}
+
+/// Removes the subscriber's queue from every room and frees the rooms that
+/// become empty. The queue itself belongs to the subscriber's handle:
+/// leaving keeps it.
+fn remove_from_all_rooms(inner: &mut Inner, queue: &Arc<Mutex<Queue>>) {
+    let empty: Vec<String> = inner
+        .rooms
+        .iter_mut()
+        .filter_map(|(name, subscribers)| {
+            subscribers.retain(|sub| !Arc::ptr_eq(sub, queue));
+            if subscribers.is_empty() { Some(name.clone()) } else { None }
+        })
+        .collect();
+    for name in empty {
+        inner.rooms.remove(&name);
+    }
+}
+
+/// The bytes a message holds: the UTF-8 bytes of a text, the bytes of a
+/// binary.
+fn message_bytes(message: &Message) -> usize {
+    match message {
+        Message::Text(text) => text.len(),
+        Message::Binary(bytes) => bytes.len(),
+    }
+}

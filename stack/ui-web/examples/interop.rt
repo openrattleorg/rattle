@@ -1,0 +1,78 @@
+// Calls the page's JavaScript through ui_web::js. "Load" fetches a data:
+// URL and shows its status and body. "Tick" starts a page timer that calls
+// back three times. "Max" calls Math.max with JSON arguments; "Missing"
+// calls a function the page does not have. Every answer is logged in a
+// list; the browser test (stack/ui-web/tests.js) reads that list.
+
+#![dialect(Rust)]
+
+use json::Value;
+use ui::element::{Element, Node};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+use ui_web::js::{self, Answer, Response};
+
+struct Interop;
+
+fn button(label: &str, handler: &str) -> Element {
+    let node = Node::new("button").unwrap().attr("data-on-click", handler).unwrap();
+    Element::node(node.attr("id", handler).unwrap().child(Element::text(label)).unwrap())
+}
+
+impl App for Interop {
+    type State = Vec<String>;
+    type Msg = ();
+
+    fn update(_: &mut Vec<String>, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(log: &mut Vec<String>, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let failed = match (name, event) {
+            ("load", _) => js::fetch("load", "data:text/plain,hello%20there", "GET", None).err(),
+            ("tick", _) => js::ticks("tick", 10, 3).err(),
+            ("max", _) => js::call("max", "Math.max", &[Value::Number(1.0), Value::Number(5.0), Value::Number(3.0)]).err(),
+            ("missing", _) => js::call("max", "rattleMissing.go", &[]).err(),
+            (_, Event::Custom { name: channel, detail }) => {
+                let line = match Answer::read(detail) {
+                    Some(Answer::Done(value)) if channel == "load" => match Response::read(&value) {
+                        Some(Response { status, body }) => format!("load {status} {body}"),
+                        None => format!("load unreadable {}", json::encode(&value)),
+                    },
+                    Some(Answer::Message(value)) => format!("{channel} message {}", json::encode(&value)),
+                    Some(Answer::Done(value)) => format!("{channel} done {}", json::encode(&value)),
+                    Some(Answer::Failed(why)) => format!("{channel} failed {}", why.split(' ').next().unwrap_or("")),
+                    None => format!("{channel} unreadable"),
+                };
+                log.push(line);
+                None
+            }
+            _ => None,
+        };
+        if let Some(error) = failed {
+            log.push(format!("{error:?}"));
+        }
+    }
+
+    fn view(log: &Vec<String>) -> Element {
+        let mut list = Node::new("ol").unwrap();
+        for line in log {
+            list = list.child(Element::node(Node::new("li").unwrap().child(Element::text(line)).unwrap())).unwrap();
+        }
+        let mut root = Node::new("div").unwrap();
+        for channel in ["load", "tick", "max"] {
+            root = root.attr(&format!("data-on-{channel}"), "answer").unwrap();
+        }
+        for (label, handler) in [("Load", "load"), ("Tick", "tick"), ("Max", "max"), ("Missing", "missing")] {
+            root = root.child(button(label, handler)).unwrap();
+        }
+        Element::node(root.child(Element::node(list)).unwrap())
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    ui_web::start::<Interop>(Vec::new())
+}

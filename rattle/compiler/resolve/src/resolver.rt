@@ -54,7 +54,7 @@ pub use loaded::Loaded;
 use loaded::{first_definitions, shard_count, written_count};
 use parallel::Cut;
 use pool::Pool;
-use stages::own_type_and_trait;
+use stages::implements_lang;
 use std::collections::{HashMap, HashSet};
 use traits::Impls;
 use types::{FullName, Head, Item, Items, LangItem};
@@ -168,6 +168,7 @@ pub fn resolve_round<'s>(
         Setup {
             loaded: None,
             asked: &KeyFilter::none(),
+            is_windows: false,
         },
         pool,
         krate,
@@ -185,6 +186,9 @@ pub struct Setup<'a> {
     pub loaded: Option<&'a Loaded>,
     /// If the definitions will be updated, it takes each key that is asked of an index of impls.
     pub asked: &'a KeyFilter,
+    /// Whether the crate is built for `x86_64-windows`. Then `extern "system"` is `extern "win64"`, and else
+    /// `extern "C"`.
+    pub is_windows: bool,
 }
 
 /// The same. It is quicker if the dependencies start with those that are loaded. If the result's
@@ -209,11 +213,13 @@ pub fn resolve_from<'s>(
         definitions.header_reads = KeyFilter::for_items(written_count(sources));
         definitions.index.record_in(start.asked);
     }
+    definitions.is_windows = start.is_windows;
     let unloaded = definitions.load(dependencies, others);
     definitions.bounded = bounded;
     let mut resolver = Resolver::new(definitions, Some(rounds));
     resolver.definitions.set_computed(computed);
     resolver.read_options(sources, dependencies);
+    resolver.definitions.read_configuration(sources);
     for error in unloaded {
         resolver.report_at(None, error);
     }
@@ -582,10 +588,7 @@ fn check_allowed(definitions: &Definitions, item: &Item, written: syntax::Item<'
         || crate::attributes::find(written.attributes(), "default_in_dyn").is_some()
         || crate::attributes::find(written.attributes(), "never_zero").is_some()
         // The compiler may leave out calls of such a type's `deref` and `deref_mut`.
-        || matches!(
-            own_type_and_trait(definitions, item),
-            Some((_, _, Some(LangItem::DerefMove)))
-        );
+        || implements_lang(definitions, item) == Some(LangItem::DerefMove);
     if is_special && !definitions.is_library() {
         return Err((written.span(), Error::OnlyInLibrary));
     }

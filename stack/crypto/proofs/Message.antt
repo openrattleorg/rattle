@@ -1,0 +1,286 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Facts about the padding and the digest of FIPS 180-4 in specs/, which the answers of `sha256` use.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.sha256.specs use
+    H0, Holds, bytes, compress, digest, hash_blocks, pad, pad_with, sha256, zero_bytes
+from native.List use
+    drop, drop-append, drop-append_of_le, drop-replicate, drop-take, drop_of_length-le, get_or,
+    length, length-append, length-drop, length-replicate, length-take_of_le, lengths, replicate,
+    take, take-append, take-append-drop, take-append_of_le, take-take, take_left, take_of_length-le
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Two lists of eight that agree at each place.
+eight-same : (a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 : ℕ)
+    → a0 ≡ b0
+    → a1 ≡ b1
+    → a2 ≡ b2
+    → a3 ≡ b3
+    → a4 ≡ b4
+    → a5 ≡ b5
+    → a6 ≡ b6
+    → a7 ≡ b7
+    → [ a0, a1, a2, a3, a4, a5, a6, a7 ] ≡ [ b0, b1, b2, b3, b4, b5, b6, b7 ]
+eight-same a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 e7 =
+    rw (e0, e1, e2, e3, e4, e5, e6, e7) refl
+
+-- 3.1, item 2: the four bytes of a word, as `u32::to_be_bytes` gives them.
+pub bytes-is : (x : ℕ) → big_endian 4 x ≡ bytes x
+bytes-is x =
+    let one : x / 2 ^ 0 ≡ x = omega in
+    ap (λ y. [ x / 2 ^ 24 % 256, x / 2 ^ 16 % 256, x / 2 ^ 8 % 256, y % 256 ]) one
+
+-- 5.1.1: the length in bits as two words, as the code takes the last 8 bytes of a `u128`.
+pub length-is :
+    (n : ℕ) → drop 8 (big_endian 16 n) ≡ bytes (n / 2 ^ 32 % 2 ^ 32) ++ bytes (n % 2 ^ 32)
+length-is n =
+    eight-same _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ omega omega omega omega omega omega omega omega
+
+pub length-digest : (l : List ℕ) → length (digest l) ≡ 4 * length l
+length-digest [] = refl
+length-digest (x ∷ l) =
+    let whole : length (bytes x ++ digest l) ≡ 4 + length (digest l) =
+      length-append (bytes x) (digest l) in
+    omega (whole, length-digest l)
+
+-- The digest of the first i + 1 words is that of the first i, and the bytes of word i.
+pub digest-take-next : (H : List ℕ) (i : ℕ)
+    → i < length H
+    → digest (take (suc i) H) ≡ digest (take i H) ++ bytes (get_or H i 0)
+digest-take-next [] i lt = absurd (omega only lt)
+digest-take-next (x ∷ H) zero lt = refl
+digest-take-next (x ∷ H) (suc i) lt =
+    ap (bytes x ++◌) (digest-take-next H i (omega only lt))
+    ∙ sym (append_assoc (bytes x) (digest (take i H)) (bytes (get_or H i 0)))
+
+-- Four bytes written after the first n of a list that ends in m + 4 zeros.
+put4 : (D be : List ℕ) (n m : ℕ)
+    → length D ≡ n
+    → (take n (take (n + 4) (D ++ replicate (m + 4) 0)) ++ be)
+        ++ drop (n + 4) (D ++ replicate (m + 4) 0)
+      ≡ (D ++ be) ++ replicate m 0
+put4 D be n m len =
+    let R = replicate (m + 4) 0 in
+    let four : n + 4 - length D ≡ 4 = omega len in
+    let front : take (n + 4) (D ++ R) ≡ D ++ take 4 R =
+      take-append (n + 4) D R ∙ rw (take_of_length-le D {i = n + 4} (omega len), four) refl in
+    let left : take n (D ++ take 4 R) ≡ D = rw (← len) (take_left D (take 4 R)) in
+    let gone : m + 4 - 4 ≡ m = omega in
+    let back : drop (n + 4) (D ++ R) ≡ replicate m 0 =
+      drop-append (n + 4) D R
+      ∙ rw (drop_of_length-le D {i = n + 4} (omega len), four, drop-replicate {A = ℕ} 4 (m + 4) 0)
+          (ap (λ k. replicate k 0) gone) in
+    rw (front, left, back) refl
+
+-- The output loop of `sha256`: the bytes of word i go after those of the words before it.
+pub write-word : (h out out' be : List ℕ) (i : ℕ)
+    → length h ≡ 8
+    → i < 8
+    → out ≡ digest (take i h) ++ replicate (32 - 4 * i) 0
+    → be ≡ bytes (get_or h i 0)
+    → out' ≡ (take (4 * i) (take (4 * i + 4) out) ++ be) ++ drop (4 * i + 4) out
+    → out' ≡ digest (take (suc i) h) ++ replicate (32 - 4 * suc i) 0
+write-word h out out' be i len lt inv word step =
+    let D = digest (take i h) in
+    let m = 28 - 4 * i in
+    let lenD : length D ≡ 4 * i =
+      length-digest (take i h) ∙ ap (4 *◌) (length-take_of_le i h (omega (len, lt))) in
+    let rest : 32 - 4 * i ≡ m + 4 = omega lt in
+    let ends : m ≡ 32 - 4 * suc i = omega in
+    step
+    ∙ ap (λ o. (take (4 * i) (take (4 * i + 4) o) ++ be) ++ drop (4 * i + 4) o)
+        (inv ∙ ap (λ k. D ++ replicate k 0) rest)
+    ∙ put4 D be (4 * i) m lenD
+    ∙ ap (λ w. (D ++ w) ++ replicate m 0) word
+    ∙ ap (◌++ replicate m 0) (sym (digest-take-next h i (omega (len, lt))))
+    ∙ ap (λ k. digest (take (suc i) h) ++ replicate k 0) ends
+
+-- 5.1.1: what `pad` returns, given 64 and 8 as `finish256` gives them, is the message padded for l = bitlen.
+pub pad-is : (msg P : List ℕ) (bitlen : ℕ)
+    → P ≡ msg
+        ++ [ 128 ]
+        ++ replicate (length P - length msg - 1 - 8) 0
+        ++ drop (16 - 8) (big_endian 16 bitlen)
+    → (length msg + 1 + (length P - length msg - 1 - 8)) % 64 ≡ 64 - 8
+    → ((j : ℕ) → j < length P - length msg - 1 - 8 → ¬ ((length msg + 1 + j) % 64 ≡ 64 - 8))
+    → P ≡ pad_with msg bitlen
+pad-is msg P bitlen is ends fewest =
+    let z = length P - length msg - 1 - 8 in
+    let Z = zero_bytes (length msg) in
+    let start = (msg ++ [ 128 ]) ++ replicate z 0 in
+    let split : P ≡ start ++ (bytes (bitlen / 2 ^ 32 % 2 ^ 32) ++ bytes (bitlen % 2 ^ 32)) =
+      is ∙ ap (start ++◌) (length-is bitlen) in
+    let lenP : length P ≡ length msg + 1 + z + 8 = grind (lengths, split) in
+    let cases : (Z < z) ⊎ (z ≤ Z) = omega in
+    let same : z ≡ Z = elim cases [
+      | inl more ↦ absurd (fewest Z more omega)
+      | inr fewer ↦ omega (fewer, ends, lenP)
+    ] in
+    split
+    ∙ sym (append_assoc start (bytes (bitlen / 2 ^ 32 % 2 ^ 32)) (bytes (bitlen % 2 ^ 32)))
+    ∙ rw same refl
+
+-- The padded message is whole blocks of 64 bytes.
+pub pad_with-length : (msg : List ℕ) (l : ℕ) → length (pad_with msg l) % 64 ≡ 0
+pad_with-length msg l =
+    let whole : length (pad_with msg l) ≡ length msg + 1 + zero_bytes (length msg) + 8 =
+      grind lengths in
+    omega whole
+
+-- Padding after whole blocks A is padding what follows them.
+pub pad_with-after :
+    (A B : List ℕ) (a l : ℕ) → length A ≡ 64 * a → pad_with (A ++ B) l ≡ A ++ pad_with B l
+pad_with-after A B a l len =
+    let R = replicate (zero_bytes (length B)) 0 in
+    let b1 = bytes (l / 2 ^ 32 % 2 ^ 32) in
+    let b2 = bytes (l % 2 ^ 32) in
+    let zeros : zero_bytes (length (A ++ B)) ≡ zero_bytes (length B) =
+      omega (len, length-append A B) in
+    ap (λ k. (A ++ B) ++ [ 128 ] ++ replicate k 0 ++ b1 ++ b2) zeros
+    ∙ rw (append_assoc A B [ 128 ], append_assoc A (B ++ [ 128 ]) R,
+          append_assoc A ((B ++ [ 128 ]) ++ R) b1, append_assoc A (((B ++ [ 128 ]) ++ R) ++ b1) b2)
+        refl
+
+-- 6.2.2: the hash value after one more block, which starts d bytes in.
+pub hash-next : (H P : List ℕ) (d e : ℕ)
+    → d % 64 ≡ 0
+    → e ≡ d + 64
+    → compress (hash_blocks H P (d / 64)) (take 64 (drop d P)) ≡ hash_blocks H P (e / 64)
+hash-next H P d e whole more =
+    let up : e / 64 ≡ suc (d / 64) = omega (whole, more) in
+    let start : 64 * (d / 64) ≡ d = omega whole in
+    sym (
+      ap (hash_blocks H P) up
+      ∙ ap (λ k. compress (hash_blocks H P (d / 64)) (take 64 (drop k P))) start)
+
+-- The first n blocks of a message are those of any message that starts with the same 64n bytes.
+pub hash_blocks-prefix :
+    (H P X : List ℕ) (n : ℕ) → 64 * n ≤ length P → hash_blocks H (P ++ X) n ≡ hash_blocks H P n
+hash_blocks-prefix H P X zero le = refl
+hash_blocks-prefix H P X (suc n) le =
+    let rest : 64 ≤ length (drop (64 * n) P) = rw (length-drop (64 * n) P) (omega le) in
+    let same : take 64 (drop (64 * n) (P ++ X)) ≡ take 64 (drop (64 * n) P) =
+      ap (take 64) (drop-append_of_le (64 * n) P X (omega le))
+      ∙ take-append_of_le 64 (drop (64 * n) P) X rest in
+    ap (λ x. compress x (take 64 (drop (64 * n) (P ++ X)))) (hash_blocks-prefix H P X n (omega le))
+    ∙ ap (compress (hash_blocks H P n)) same
+
+-- After whole blocks A, the hash value goes on from that of A.
+pub hash_blocks-shift : (H A X : List ℕ) (a n : ℕ)
+    → length A ≡ 64 * a
+    → hash_blocks H (A ++ X) (a + n) ≡ hash_blocks (hash_blocks H A a) X n
+hash_blocks-shift H A X a zero len =
+    let none : a + 0 ≡ a = omega in
+    ap (hash_blocks H (A ++ X)) none ∙ hash_blocks-prefix H A X a (omega len)
+hash_blocks-shift H A X a (suc n) len =
+    let up : a + suc n ≡ suc (a + n) = omega in
+    let past : 64 * (a + n) - length A ≡ 64 * n = omega len in
+    let at : drop (64 * (a + n)) (A ++ X) ≡ drop (64 * n) X =
+      drop-append (64 * (a + n)) A X
+      ∙ rw (drop_of_length-le A {i = 64 * (a + n)} (omega len), past) refl in
+    ap (hash_blocks H (A ++ X)) up
+    ∙ ap (λ x. compress x (take 64 (drop (64 * (a + n)) (A ++ X))))
+        (hash_blocks-shift H A X a n len)
+    ∙ ap (λ d. compress (hash_blocks (hash_blocks H A a) X n) (take 64 d)) at
+
+-- What `finish` computes from a `Sha256` that holds m is SHA-256 of m.
+pub finish-is : (m S B : List ℕ) (len : ℕ)
+    → Holds S B len m
+    → digest (hash_blocks S (pad_with B (len * 8)) (length (pad_with B (len * 8)) / 64)) ≡ sha256 m
+finish-is m S B len holds =
+    let q = length m / 64 in
+    let A = take (64 * q) m in
+    let lenA : length A ≡ 64 * q = length-take_of_le (64 * q) m omega in
+    let split : A ++ B ≡ m = rw holds.1 (take-append-drop (64 * q) m) in
+    let bits : len * 8 ≡ 8 * length m = omega holds.2 in
+    let T = pad_with B (8 * length m) in
+    let padded : pad m ≡ A ++ T =
+      ap (λ x. pad_with x (8 * length m)) (sym split) ∙ pad_with-after A B q (8 * length m) lenA in
+    let count : length (A ++ T) / 64 ≡ q + length T / 64 =
+      omega (length-append A T, lenA, pad_with-length B (8 * length m)) in
+    let start : hash_blocks H0 A q ≡ S =
+      sym (hash_blocks-prefix H0 A B q (omega lenA))
+      ∙ ap (λ x. hash_blocks H0 x q) split
+      ∙ sym holds.0 in
+    sym (
+      ap (λ P. digest (hash_blocks H0 P (length P / 64))) padded
+      ∙ ap (λ k. digest (hash_blocks H0 (A ++ T) k)) count
+      ∙ ap digest (hash_blocks-shift H0 A T q (length T / 64) lenA)
+      ∙ ap (λ x. digest (hash_blocks x T (length T / 64))) start
+      ∙ ap (λ l. digest (hash_blocks S (pad_with B l) (length (pad_with B l) / 64))) (sym bits))
+
+-- ---- `Sha256::update`
+
+-- A block of the whole blocks at the front of a list is a block of the list.
+pub block-of-front :
+    (D : List ℕ) (d E : ℕ) → d + 64 ≤ E → take 64 (drop d (take E D)) ≡ take 64 (drop d D)
+block-of-front D d E room =
+    let fewer : min 64 (E - d) ≡ 64 = omega room in
+    ap (take 64) (drop-take d E D)
+    ∙ take-take 64 (E - d) (drop d D)
+    ∙ ap (λ k. take k (drop d D)) fewer
+
+-- A piece that leaves the block unfinished: the hash value stays, and the piece joins the buffer.
+pub update-keeps : (m D S0 B0 : List ℕ) (L0 : ℕ)
+    → Holds S0 B0 L0 m
+    → length B0 + length D < 64
+    → Holds S0 (B0 ++ D) (L0 + length D) (m ++ D)
+update-keeps m D S0 B0 L0 holds small =
+    let q = length m / 64 in
+    let lenB : length B0 ≡ length m - 64 * q = ap length holds.1 ∙ length-drop (64 * q) m in
+    let fits : 64 * q ≤ length m = omega in
+    let same : length (m ++ D) / 64 ≡ q = omega (length-append m D, lenB, small, fits) in
+    (holds.0 ∙ sym (hash_blocks-prefix H0 m D q fits) ∙ ap (hash_blocks H0 (m ++ D)) (sym same),
+      ap (◌++ D) holds.1
+        ∙ sym (drop-append_of_le (64 * q) m D fits)
+        ∙ ap (λ k. drop (64 * k) (m ++ D)) (sym same),
+      omega (holds.2, length-append m D))
+
+-- A piece that finishes the block in the buffer: the hash value of one more block.
+pub update-fills : (m D S0 B0 : List ℕ) (L0 t : ℕ)
+    → Holds S0 B0 L0 m
+    → length B0 + t ≡ 64
+    → t ≤ length D
+    → compress S0 (B0 ++ take t D) ≡ hash_blocks H0 (m ++ take t D) (suc (length m / 64))
+update-fills m D S0 B0 L0 t holds full enough =
+    let q = length m / 64 in
+    let T = take t D in
+    let lenT : length T ≡ t = length-take_of_le t D enough in
+    let fits : 64 * q ≤ length m = omega in
+    let block : take 64 (drop (64 * q) (m ++ T)) ≡ B0 ++ T =
+      ap (take 64) (drop-append_of_le (64 * q) m T fits ∙ ap (◌++ T) (sym holds.1))
+      ∙ take_of_length-le (B0 ++ T) {i = 64} (omega (length-append B0 T, lenT, full)) in
+    let before : hash_blocks H0 (m ++ T) q ≡ S0 = hash_blocks-prefix H0 m T q fits ∙ sym holds.0 in
+    sym (ap (λ x. compress x (take 64 (drop (64 * q) (m ++ T)))) before ∙ ap (compress S0) block)
+
+-- After whole blocks A, whose hash value is S1, the rest D1 of the message: the whole blocks of D1 and the
+-- bytes after them are those of the message.
+pub update-ends : (m D A D1 S1 : List ℕ) (a : ℕ)
+    → m ++ D ≡ A ++ D1
+    → length A ≡ 64 * a
+    → S1 ≡ hash_blocks H0 A a
+    → (hash_blocks S1 D1 ((length D1 - length D1 % 64) / 64)
+        ≡ hash_blocks H0 (m ++ D) (length (m ++ D) / 64))
+      × (drop (length D1 - length D1 % 64) D1 ≡ drop (64 * (length (m ++ D) / 64)) (m ++ D))
+update-ends m D A D1 S1 a whole lenA start =
+    let E = length D1 - length D1 % 64 in
+    let n = 64 * (length (m ++ D) / 64) in
+    let total : length (m ++ D) ≡ 64 * a + length D1 =
+      ap length whole ∙ length-append A D1 ∙ ap (◌+ length D1) lenA in
+    let count : length (m ++ D) / 64 ≡ a + E / 64 = omega total in
+    let skip : n - length A ≡ E = omega (total, lenA) in
+    let hashed : hash_blocks H0 (m ++ D) (length (m ++ D) / 64) ≡ hash_blocks S1 D1 (E / 64) =
+      ap (hash_blocks H0 (m ++ D)) count
+      ∙ ap (λ P. hash_blocks H0 P (a + E / 64)) whole
+      ∙ hash_blocks-shift H0 A D1 a (E / 64) lenA
+      ∙ ap (λ x. hash_blocks x D1 (E / 64)) (sym start) in
+    let kept : drop n (m ++ D) ≡ drop E D1 =
+      ap (drop n) whole
+      ∙ drop-append n A D1
+      ∙ rw (drop_of_length-le A {i = n} (omega (total, lenA)), skip) refl in
+    (sym hashed, sym kept)

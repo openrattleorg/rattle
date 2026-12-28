@@ -7,8 +7,9 @@ use crate::token::Tokens;
 use crate::{Error, Macro, docs};
 use syntax::{Input, Nonterminal, Piece, TokenBuf, TokenKind};
 
-/// A macro could lose or move a contract in its arguments. Those needn't parse. In a `.rs` file a
-/// function's header has no clauses, so a word such as `spec` is only a name.
+/// A macro could lose or move a contract in its arguments. Those needn't parse. A `.rs` file has no
+/// contracts, so there a word such as `spec` or `prove` is only a name. A macro can't write one with it
+/// either, since `checked_calls` refuses that.
 pub(super) fn has_contract(arguments: &Tokens, is_rs: bool) -> bool {
     let mut is_in_header = false;
 
@@ -22,7 +23,12 @@ pub(super) fn has_contract(arguments: &Tokens, is_rs: bool) -> bool {
 
         match arguments.spelling(index) {
             "ensures" | "ghost" | "requires" if arguments.is(index, TokenKind::Identifier) => {}
-            "ensures" | "ghost" | "panics_only_if" | "requires" | "total_if" => return true,
+            "ensures" | "ghost" | "requires" => return true,
+            // An impl's header has these too.
+            "panics_only_if" | "total_if"
+                if !is_rs && starts_clause(arguments, docs::next_token(arguments, index)) => {
+                return true;
+            }
             "always" | "canceled" | "spec"
                 if is_in_header
                     && !takes_name(arguments.spelling(index.saturating_sub(1)))
@@ -30,7 +36,7 @@ pub(super) fn has_contract(arguments: &Tokens, is_rs: bool) -> bool {
                 return true;
             }
             "for" if is_in_header && next_word(arguments, index).starts_with("\"") => return true,
-            "prove" if next_word(arguments, index) == "!" => return true,
+            "prove" if !is_rs && next_word(arguments, index) == "!" => return true,
             "#" if starts_mark(arguments, docs::next_token(arguments, index)) => return true,
             "fn" => is_in_header = !is_rs,
             "{" if is_in_header => {

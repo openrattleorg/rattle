@@ -847,7 +847,7 @@ fn quote(s: &str, o: &mut String) {
 /// The slot's line of JSON. module_of gives the module of a global. Those of Prim need no import, so they are left out.
 pub fn json(e: &Emitted, module_of: &dyn Fn(&str) -> String) -> String {
     let mut o = String::with_capacity(e.sig.len() + e.body.len() + e.term.len() + 300);
-    for (k, v) in [("{\"name\":", &*e.name), (",\"lean\":", &e.lean), (",\"kind\":", e.kind), (",\"sig\":", &e.sig), (",\"body\":", &e.body)] { o.push_str(k); quote(v, &mut o) }
+    for (k, v) in [("{\"name\":", &*e.name), (",\"lean\":", &e.lean.replace(crate::own::MARK, "")), (",\"kind\":", e.kind), (",\"sig\":", &e.sig), (",\"body\":", &e.body)] { o.push_str(k); quote(v, &mut o) }
     if !e.term.is_empty() { o.push_str(",\"term\":"); quote(&e.term, &mut o) }
     for (k, us) in [(",\"uses\":[", &e.uses), (",\"term_uses\":[", &e.term_uses)] {
         o.push_str(k);

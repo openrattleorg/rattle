@@ -1,0 +1,65 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a thread leaves for whoever joins it.
+
+use core::any::Any;
+use core::marker::Unconditional;
+use core::sync::atomic::{AtomicU32, Ordering};
+use crate::boxed::Box;
+use crate::panic::catch_unwind;
+use crate::sync::Mutex;
+use super::scoping::Counts;
+
+/// It is `Err` with the panic's payload if the thread panicked.
+pub type Result<T> = core::result::Result<T, Box<dyn Any + Drop + Send>>;
+
+/// Who hears of a panic that is not joined: a scope, through its flag, or none.
+pub(super) struct Owner(Option<&'static AtomicU32>);
+
+impl Drop for Owner {
+    fn drop(&mut self);
+}
+
+impl Owner {
+    pub(super) fn none() -> Owner {
+        Owner(None)
+    }
+
+    /// The scope with this count. It waits for its threads, so its flag outlasts their packets.
+    pub(super) fn of(threads: &crate::thread::Scope<'_>) -> Owner {
+        Owner(Some(unsafe { &(*(threads.running as *const Counts)).failed }))
+    }
+}
+
+pub(super) struct Packet<T> {
+    result: Mutex<Option<Result<T>>>,
+    owner: Owner,
+}
+
+impl<T: Drop> Packet<T> {
+    pub(super) fn new(owner: Owner) -> Packet<T> {
+        Packet { result: Mutex::new(None), owner }
+    }
+
+    /// Calls the thread's closure and keeps what it returns, or the panic.
+    #[partial]
+    pub(super) fn fill<F: FnOnce() -> T + Unconditional>(&self, work: F) {
+        self.result.exchange(Some(catch_unwind(work)));
+    }
+
+    /// For the only one who joins, once the thread has ended.
+    #[partial]
+    pub(super) fn take(&self) -> Result<T> {
+        self.result.exchange(None).unwrap()
+    }
+}
+
+/// A panic that is still here was not joined.
+impl<T: Drop> Drop for Packet<T> {
+    fn drop(&mut self) {
+        if let (Some(Err(_)), Some(failed)) = (&*self.result.get_mut(), self.owner.0) {
+            failed.store(1, Ordering::Relaxed);
+        }
+    }
+}

@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+use crate::coroutine::{Coroutine, Handle, Writer};
+use crate::reactive::Reactive;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
+
+enum Message {
+    Tick,
+    Reset,
+}
+
+/// A ticking component: its task counts ticks into a signal.
+struct Ticker {
+    count: crate::signals::Signal,
+    task: Coroutine<Message, i64>,
+}
+
+fn ticker(graph: &mut Reactive<i64>, leaked: Rc<RefCell<Option<Writer<i64>>>>) -> Ticker {
+    let count = graph.signal(0);
+    let task = Coroutine::start(move |mut inbox, writer: Writer<i64>| async move {
+        *leaked.borrow_mut() = Some(writer.clone());
+        let mut ticks = 0;
+        loop {
+            match inbox.next().await {
+                Message::Tick => ticks += 1,
+                Message::Reset => ticks = 0,
+            }
+            writer.set(count, ticks);
+        }
+    });
+    Ticker { count, task }
+}
+
+/// One render: run the component's task until it waits, then apply its
+/// writes. A removed component does nothing.
+fn frame(component: &mut Option<Ticker>, graph: &mut Reactive<i64>, cx: &mut Context<'_>) {
+    if let Some(ticker) = component {
+        assert!(!ticker.task.poll(cx));
+        ticker.task.apply(graph).unwrap();
+    }
+}
+
+#[test]
+fn removing_a_component_cancels_its_task_and_the_tick_count_stops() {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut graph = Reactive::<i64>::new();
+    let leaked = Rc::new(RefCell::new(None));
+    let mut component = Some(ticker(&mut graph, Rc::clone(&leaked)));
+    let count = component.as_ref().unwrap().count;
+    // The clock, and another component that can reset it, hold handles.
+    let clock: Handle<Message> = component.as_ref().unwrap().task.handle();
+    let other = clock.clone();
+
+    frame(&mut component, &mut graph, &mut cx);
+    for _ in 0..3 {
+        assert!(clock.send(Message::Tick).is_ok());
+        frame(&mut component, &mut graph, &mut cx);
+    }
+    assert_eq!(graph.peek(count), Some(&3));
+    // Messages from two senders, in the order sent, between two frames.
+    other.send(Message::Reset).map_err(|_| ()).unwrap();
+    clock.send(Message::Tick).map_err(|_| ()).unwrap();
+    frame(&mut component, &mut graph, &mut cx);
+    assert_eq!(graph.peek(count), Some(&1));
+
+    // A tick handled but not yet applied when the component goes.
+    clock.send(Message::Tick).map_err(|_| ()).unwrap();
+    assert!(!component.as_mut().unwrap().task.poll(&mut cx));
+    assert!(clock.is_open());
+    component = None;
+    // The count stops: ticks are refused, the pending write is gone, and a
+    // writer the task gave away writes nothing.
+    for _ in 0..3 {
+        assert!(clock.send(Message::Tick).is_err());
+        frame(&mut component, &mut graph, &mut cx);
+    }
+    assert!(!clock.is_open() && !other.is_open());
+    let writer = leaked.borrow_mut().take().unwrap();
+    assert!(!writer.set(count, 99));
+    assert_eq!(graph.peek(count), Some(&1));
+}
+
+/// Counts how often the task asked to be polled again.
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_message_wakes_the_task_and_its_writes_wait_for_apply() {
+    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut graph = Reactive::<i64>::new();
+    let (a, b) = (graph.signal(0), graph.signal(0));
+    let mut task: Coroutine<(), i64> = Coroutine::start(move |mut inbox, writer| async move {
+        writer.set(a, 1);
+        writer.set(b, 2);
+        writer.set(a, 3);
+        inbox.next().await;
+    });
+    assert!(task.is_running());
+    assert!(!task.poll(&mut cx));
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    assert_eq!(graph.peek(a), Some(&0));
+    assert_eq!(task.apply(&mut graph), Ok(3));
+    assert_eq!((graph.peek(a), graph.peek(b)), (Some(&3), Some(&2)));
+    assert_eq!(task.apply(&mut graph), Ok(0));
+    // The message wakes the waiting task, which then finishes.
+    let handle = task.handle();
+    assert!(handle.send(()).is_ok());
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert!(task.poll(&mut cx));
+    assert!(!task.is_running() && task.poll(&mut cx));
+    // A handle to a finished task still takes messages until the
+    // component goes.
+    assert!(handle.send(()).is_ok());
+    // A waker may send in its turn: the channel is free by then, and the
+    // messages keep their order.
+    std::thread_local! {
+        static REENTRANT: RefCell<Option<Handle<Message>>> = RefCell::new(None);
+    }
+    struct Reentrant;
+    impl Wake for Reentrant {
+        fn wake(self: Arc<Self>) {
+            let handle = REENTRANT.with(|slot| slot.borrow_mut().take().unwrap());
+            handle.send(Message::Reset).map_err(|_| ()).unwrap();
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let task_seen = Rc::clone(&seen);
+    let mut task: Coroutine<Message, ()> = Coroutine::start(move |mut inbox, _writer| async move {
+        let first = inbox.next().await;
+        task_seen.borrow_mut().push(match first {
+            Message::Tick => 1,
+            Message::Reset => 2,
+        });
+        let second = inbox.next().await;
+        task_seen.borrow_mut().push(match second {
+            Message::Tick => 1,
+            Message::Reset => 2,
+        });
+    });
+    let handle = task.handle();
+    REENTRANT.with(|slot| *slot.borrow_mut() = Some(handle.clone()));
+    let waker = Waker::from(Arc::new(Reentrant));
+    let mut cx = Context::from_waker(&waker);
+    assert!(!task.poll(&mut cx));
+
+    assert!(handle.send(Message::Tick).is_ok());
+    assert!(task.poll(&mut cx));
+    assert_eq!(*seen.borrow(), [1, 2]);
+}

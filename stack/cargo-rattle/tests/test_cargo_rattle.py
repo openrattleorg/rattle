@@ -30,6 +30,8 @@ SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 assert SPEC is not None and SPEC.loader is not None
 cargo_rattle = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(cargo_rattle)
+# No test may see the toolchains of whoever runs it (test_toolchain.py sets a folder of its own).
+cargo_rattle._toolchains_home = lambda: SCRIPT.parent / "no-such-home" / ".rattle"
 
 
 def run_cargo_rattle(*argv, by_cargo=True):
@@ -58,6 +60,16 @@ def run_cargo_rattle(*argv, by_cargo=True):
         cargo_rattle.sys.argv = old_argv
         os.chdir(old_cwd)
     return code, out.getvalue(), err.getvalue()
+
+
+@contextlib.contextmanager
+def no_compiler_around():
+    """No variable, folder of PATH or folder of a downloaded package supplies a compiler here, whoever runs this."""
+    with tempfile.TemporaryDirectory() as home, unittest.mock.patch.object(Path, "home", return_value=Path(home)), \
+            unittest.mock.patch.dict(os.environ, {"PATH": ""}):
+        for name in ("RATTLE_COMPILER", "RATTLE_STD"):
+            os.environ.pop(name, None)
+        yield
 
 
 def _cwd(folder: Path):
@@ -199,6 +211,26 @@ class PackTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("a package can have 3000", err)
 
+    def test_pack_refuses_a_manifest_that_is_not_valid_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = make_package(Path(directory) / "pkg")
+            (folder / "Rattle.json").write_text("{", encoding="utf-8")
+            with _cwd(folder):
+                code, out, err = run_cargo_rattle("pack")
+            self.assertEqual(code, 1)
+            self.assertIn("is not valid JSON", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_pack_refuses_a_manifest_that_is_not_a_json_object(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = make_package(Path(directory) / "pkg")
+            (folder / "Rattle.json").write_text("[]", encoding="utf-8")
+            with _cwd(folder):
+                code, out, err = run_cargo_rattle("pack")
+            self.assertEqual(code, 1)
+            self.assertIn("is not a JSON object", err)
+            self.assertNotIn("Traceback", err)
+
     def test_pack_stores_the_files_so_that_no_zlib_reaches_the_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = make_package(Path(directory) / "pkg")
@@ -223,6 +255,55 @@ class PackTests(unittest.TestCase):
                 manifest = json.loads(z.read("demo-0.2.0/Rattle.json"))
             self.assertEqual(manifest["version"], "0.2.0")
             self.assertEqual(list(manifest["crates"]), ["demo"])
+
+    def test_pack_refuses_a_rattle_toml_that_is_not_valid_toml(self):
+        for text in ("[package\nname = \"demo\"\n", b"[package]\nname = \"\xff\"\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                folder = make_package(Path(directory) / "pkg", with_manifest=False)
+                if isinstance(text, bytes):
+                    (folder / "rattle.toml").write_bytes(text)
+                else:
+                    (folder / "rattle.toml").write_text(text, encoding="utf-8")
+                with _cwd(folder):
+                    code, out, err = run_cargo_rattle("pack")
+                self.assertEqual(code, 1)
+                self.assertIn("rattle.toml cannot be read as TOML", err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(list(folder.glob("*.zip")), [])
+
+    def test_pack_refuses_a_rattle_toml_whose_package_is_not_a_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = make_package(Path(directory) / "pkg", with_manifest=False)
+            (folder / "rattle.toml").write_text("package = 5\n", encoding="utf-8")
+            with _cwd(folder):
+                code, out, err = run_cargo_rattle("pack")
+            self.assertEqual(code, 1)
+            self.assertIn("`package` of", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_pack_refuses_a_package_name_that_is_not_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = make_package(Path(directory) / "pkg", with_manifest=False)
+            (folder / "rattle.toml").write_text("[package]\nname = 5\n", encoding="utf-8")
+            with _cwd(folder):
+                code, out, err = run_cargo_rattle("pack")
+            self.assertEqual(code, 1)
+            self.assertIn("`package.name` of", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_pack_refuses_a_falsy_name_or_version_that_is_not_text(self):
+        for key, value, before in (("name", "0", ""), ("name", "false", ""),
+                                   ("version", "0", 'name = "demo"\n'),
+                                   ("version", "false", 'name = "demo"\n')):
+            with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as directory:
+                folder = make_package(Path(directory) / "pkg", with_manifest=False)
+                (folder / "rattle.toml").write_text(
+                    "[package]\n%s%s = %s\n" % (before, key, value), encoding="utf-8")
+                with _cwd(folder):
+                    code, out, err = run_cargo_rattle("pack")
+                self.assertEqual(code, 1)
+                self.assertIn("`package.%s` of" % key, err)
+                self.assertNotIn("Traceback", err)
 
     def test_pack_refuses_a_non_package_name(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -289,7 +370,7 @@ class AddTests(unittest.TestCase):
             with _cwd(root):
                 code, out, err = run_cargo_rattle("add", bare.as_uri())
             self.assertEqual(code, 1)
-            self.assertIn("no Rattle.json inside", err)
+            self.assertIn("refused (manifest-missing)", err)
 
     def test_add_takes_a_file_url_with_escapes(self):
         # as_uri() writes a space as %20; the old code opened the escaped name.
@@ -311,6 +392,27 @@ class AddTests(unittest.TestCase):
                 cargo_rattle.file_url_path("file:///C:/Users/a%20b/p.zip"),
                 "C:\\Users\\a b\\p.zip")
 
+    def test_file_url_path_refuses_encoded_unc_paths(self):
+        with unittest.mock.patch.object(cargo_rattle.os, "name", "nt"), \
+             unittest.mock.patch.object(
+                 cargo_rattle.urllib.request, "url2pathname", nturl2path.url2pathname):
+            for url in (
+                "file:///%5Cserver/share/p.zip",
+                "file:///%5C%5Cserver/share/p.zip",
+                "file:///%2F%2Fserver/share/p.zip",
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    cargo_rattle.file_url_path(url)
+                self.assertIn("UNC", str(caught.exception))
+
+    def test_file_url_path_preserves_backslash_on_posix(self):
+        with unittest.mock.patch.object(cargo_rattle.os, "name", "posix"), \
+             unittest.mock.patch.object(
+                 cargo_rattle.urllib.request, "url2pathname", cargo_rattle.urllib.parse.unquote):
+            self.assertEqual(
+                cargo_rattle.file_url_path("file:///%5Cexample/pkg.zip"),
+                "/\\example/pkg.zip")
+
     def test_add_writes_the_program_manifest_with_unix_line_ends(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -323,7 +425,192 @@ class AddTests(unittest.TestCase):
             self.assertNotIn(b"\r", (program / "Rattle.json").read_bytes())
 
 
+class AddPathTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.program = self.root / "program"
+        self.program.mkdir()
+        self.package("tiny", "0.1.1")
+
+    def package(self, called, version, **change):
+        folder = self.root / called
+        folder.mkdir(exist_ok=True)
+        manifest = {"name": called, "version": version, "crates": {called: {"path": "."}}}
+        manifest.update(change)
+        (folder / "Rattle.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def add(self, *argv, code=0):
+        with _cwd(self.program):
+            got, out, err = run_cargo_rattle("add", *argv)
+        self.assertEqual(got, code, out + err)
+        return out + err
+
+    def written(self):
+        return json.loads((self.program / "Rattle.json").read_text(encoding="utf-8"))
+
+    def test_the_entry_is_the_path_from_the_program(self):
+        self.assertIn("added tiny 0.1.1 (../tiny)", self.add("--path", str(self.root / "tiny")))
+        self.assertEqual(self.written(),
+                         {"packages": {"tiny": {"version": "0.1.1", "path": "../tiny"}}})
+        self.assertNotIn(b"\r", (self.program / "Rattle.json").read_bytes())
+        self.assertIn("already", self.add("--path", "../tiny"))
+
+    def test_it_replaces_the_archive_for_the_whole_graph_and_keeps_the_rest(self):
+        url = "https://example.com/tiny-0.1.0.zip"
+        self.package("user", "0.2.0", requires={"tiny": "0.1.0"})
+        before = {"requires": {"user": "0.2.0"}, "packages": {
+            "tiny": {"version": "0.1.0", "url": url, "sha256": "0" * 64},
+            "user": {"version": "0.2.0", "path": "../user"}}}
+        (self.program / "Rattle.json").write_text(json.dumps(before), encoding="utf-8")
+        out = self.add("--path", "../tiny")
+        self.assertIn("it replaces tiny 0.1.0 (%s)" % url, out)
+        self.assertIn("to go back: cargo rattle add %s" % url, out)
+        before["packages"]["tiny"] = {"version": "0.1.1", "path": "../tiny"}
+        self.assertEqual(self.written(), before)
+        with _cwd(self.program):
+            code, tree, err = run_cargo_rattle("tree")
+        self.assertEqual(code, 0, err)
+        self.assertIn("tiny v0.1.1", tree)
+        self.assertNotIn("0.1.0", tree)
+
+    def test_a_folder_that_a_build_could_not_use_is_refused_and_nothing_is_written(self):
+        self.package("nameless", "0.1.0", name=None)
+        self.package("numbered", 1)
+        self.package("dashed", "0.1.0", name="a-b")
+        self.package("empty", "0.1.0", crates={})
+        (self.root / "bare").mkdir()
+        self.package("broken", "0.1.0")
+        (self.root / "broken" / "Rattle.json").write_text("{", encoding="utf-8")
+        for name, words in (("nameless", "`name`"), ("numbered", "`version`"),
+                            ("dashed", "lowercase"), ("empty", "`crates`"),
+                            ("bare", "no Rattle.json"), ("broken", "not valid JSON"),
+                            ("absent", "no Rattle.json"), ("program", "the program itself")):
+            with self.subTest(name=name):
+                self.assertIn(words, self.add("--path", "../" + name, code=1))
+        self.assertFalse((self.program / "Rattle.json").exists())
+
+    def test_a_program_manifest_of_a_wrong_form_is_left_alone(self):
+        for text in ("[]", '{"packages": []}', "{"):
+            with self.subTest(text=text):
+                (self.program / "Rattle.json").write_text(text, encoding="utf-8")
+                self.add("--path", "../tiny", code=1)
+                self.assertEqual((self.program / "Rattle.json").read_text(encoding="utf-8"), text)
+
+    def members(self, **packages):
+        """A workspace in which `program` is a member beside these: {name: its `packages`}."""
+        for name, listed in dict(packages, program={}).items():
+            (self.root / name).mkdir(exist_ok=True)
+            (self.root / name / "Rattle.json").write_text(json.dumps({"packages": listed}), encoding="utf-8")
+        (self.root / "Rattle.json").write_text(json.dumps(
+            {"workspace": {"members": ["program", *packages]}}), encoding="utf-8")
+
+    def locked(self):
+        with _cwd(self.root):
+            return run_cargo_rattle("lock", "--offline")
+
+    def test_a_second_version_in_a_workspace_is_refused_and_names_the_member(self):
+        self.package("newer", "0.2.0", name="tiny")
+        url = "https://example.com/tiny-0.1.0.zip"
+        for listed, words in (({"version": "0.1.1", "path": "../tiny"}, 'the member "one" has tiny 0.1.1 from tiny'),
+                              ({"version": "0.2.0", "url": url, "sha256": "0" * 64},
+                               'the member "one" has tiny 0.2.0 from ' + url)):
+            with self.subTest(listed=listed):
+                self.members(one={"tiny": listed})
+                before = (self.program / "Rattle.json").read_bytes()
+                out = self.add("--path", "../newer", code=1)
+                self.assertIn(words, out)
+                self.assertEqual((self.program / "Rattle.json").read_bytes(), before)
+
+    def test_a_second_member_may_use_the_same_folder(self):
+        self.members(one={"tiny": {"version": "0.1.1", "path": "../program/../tiny"}}, two={})
+        out = self.add("--path", "../tiny")
+        self.assertIn("added tiny 0.1.1 (../tiny)", out)
+        self.assertNotIn("one", out)
+        code, _, err = self.locked()
+        self.assertEqual(code, 0, err)
+
+    def test_a_new_version_of_a_shared_folder_goes_into_one_member_after_the_other(self):
+        self.members(one={"tiny": {"version": "0.1.0", "path": "../tiny"}})
+        out = self.add("--path", "../tiny")
+        self.assertIn('the member "one" still has tiny 0.1.0 from tiny: add this folder there too', out)
+        self.follows("one", "../tiny")
+
+    def follows(self, member, folder):
+        """The last member that has another entry takes the folder too, and the workspace locks."""
+        self.assertEqual(self.locked()[0], 1)
+        with _cwd(self.root / member):
+            code, out, err = run_cargo_rattle("add", "--path", folder)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("still has", out)
+        code, _, err = self.locked()
+        self.assertEqual(code, 0, err)
+
+    def test_a_package_that_two_members_share_is_replaced_in_one_after_the_other(self):
+        self.package("fork", "0.1.2", name="tiny")
+        shared = {"tiny": {"version": "0.1.1", "path": "../tiny"}}
+        self.members(one=shared)
+        (self.program / "Rattle.json").write_text(json.dumps({"packages": shared}), encoding="utf-8")
+        self.assertEqual(self.locked()[0], 0)
+        out = self.add("--path", "../fork")
+        self.assertIn('the member "one" still has tiny 0.1.1 from tiny: add this folder there too', out)
+        self.follows("one", "../fork")
+
+    def test_one_of_url_and_path(self):
+        self.assertIn("one of the two", self.add(code=1))
+        self.assertIn("one of the two", self.add("file:///x.zip", "--path", "../tiny", code=1))
+
+
 class ProofStatusTests(unittest.TestCase):
+    def test_proof_status_requires_boolean(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for value in ('"false"', '"true"', '1', '0', '[]', '{}'):
+                for args in ((), ("--json",)):
+                    with self.subTest(value=value, args=args), _cwd(root):
+                        (root / "rattle.toml").write_text(
+                            f"[package]\nproved = {value}\n", encoding="utf-8")
+                        code, out, err = run_cargo_rattle("proof-status", *args)
+                        self.assertEqual(code, 1)
+                        self.assertEqual(out, "")
+                        self.assertIn("package.proved", err)
+
+    def test_proof_status_refuses_a_rattle_toml_that_is_not_valid_toml(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "rattle.toml").write_text("[package\nname = \"demo\"\n", encoding="utf-8")
+            with _cwd(root):
+                code, out, err = run_cargo_rattle("proof-status")
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertIn("rattle.toml cannot be read as TOML", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_proof_status_refuses_a_package_or_proof_that_is_not_a_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for text, word in (("package = 5\n", "`package` of"),
+                               ("[package]\nname = 5\n", "`package.name` of"),
+                               ("proof = 5\n[package]\nproved = true\n", "`proof` of")):
+                with self.subTest(text=text), _cwd(root):
+                    (root / "rattle.toml").write_text(text, encoding="utf-8")
+                    code, out, err = run_cargo_rattle("proof-status")
+                    self.assertEqual(code, 1)
+                    self.assertIn(word, err)
+                    self.assertNotIn("Traceback", err)
+
+    def test_proof_status_absent_or_false(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for setting in ("", "proved = false"):
+                with self.subTest(setting=setting), _cwd(root):
+                    (root / "rattle.toml").write_text(
+                        f"[package]\n{setting}\n", encoding="utf-8")
+                    code, out, err = run_cargo_rattle("proof-status", "--json")
+                    self.assertEqual(code, 0, err)
+                    self.assertIs(json.loads(out)[0]["proved"], False)
+
     def test_proof_status_json_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -336,6 +623,21 @@ class ProofStatusTests(unittest.TestCase):
             rows = json.loads(out)
             self.assertEqual(rows[0]["package"], "demo")
             self.assertTrue(rows[0]["proved"])
+
+    def test_proof_status_json_output_takes_a_toml_date(self):
+        # TOML has dates and times, and a receipt may hold them, even in a list:
+        # `checked = 2026-12-19`. The table prints them; JSON has to show them too.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "rattle.toml").write_text(
+                '[package]\nname = "demo"\nproved = true\n'
+                '\n[proof]\nchecked = 2026-12-19\ntimes = [10:30:00]\n', encoding="utf-8")
+            with _cwd(root):
+                code, out, err = run_cargo_rattle("proof-status", "--json")
+            self.assertEqual(code, 0, err)
+            proof = json.loads(out)[0]["proof"]
+            self.assertEqual(proof["checked"], "2026-12-19")
+            self.assertEqual(proof["times"], ["10:30:00"])
 
     def test_proof_status_prints_on_a_cp1252_pipe(self):
         # A Windows pipe encodes in cp1252, which has no check mark: the table
@@ -355,6 +657,85 @@ class ProofStatusTests(unittest.TestCase):
                 cargo_rattle.sys.argv = old_argv
             self.assertEqual(raw.getvalue().decode("cp1252").split(), ["demo", "proved"])
 
+
+class AdvisoryTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.prog = self.dir / "prog"
+        self.prog.mkdir()
+        self.advisories = self.dir / "advisories.json"
+
+    def write_lock(self, *packages):
+        """A lock file of (name, version) pairs, as `lock` would write it."""
+        lock = {"format_version": 1, "requires": {},
+                "packages": [{"name": name, "version": version,
+                              "source": {"kind": "url",
+                                         "url": "https://example.org/%s-%s.zip"
+                                                % (name, version),
+                                         "sha256": "0" * 64},
+                              "requires": {}}
+                             for name, version in packages]}
+        (self.prog / "Rattle.lock.json").write_text(
+            json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+
+    def write_advisories(self, *entries):
+        self.advisories.write_text(
+            json.dumps({"format_version": 1, "advisories": list(entries)}, indent=2)
+            + "\n", encoding="utf-8")
+
+    def run_advisories(self):
+        with unittest.mock.patch.object(cargo_rattle, "_advisories_path",
+                               return_value=self.advisories), _cwd(self.prog):
+            return run_cargo_rattle("advisories")
+
+    def test_a_known_vulnerability_in_the_lock_exits_nonzero(self):
+        self.write_lock(("core", "1.2.0"), ("http", "0.9.0"))
+        self.write_advisories({"package": "core", "affected": ["1.0.0", "1.2.0"],
+                               "fixed": "1.2.3",
+                               "description": "the parser overflows on long input"})
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 1, err)
+        self.assertIn("core 1.2.0: the parser overflows on long input "
+                      "(fixed in 1.2.3)", out)
+        self.assertIn("1 of 2 package(s) in Rattle.lock.json has a known "
+                      "vulnerability", out)
+        self.assertNotIn("http 0.9.0", out)
+
+    def test_a_version_the_advisory_does_not_name_is_not_a_match(self):
+        self.write_lock(("core", "1.2.3"))
+        self.write_advisories({"package": "core", "affected": ["1.2.0"],
+                               "fixed": "1.2.3",
+                               "description": "the parser overflows on long input"})
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 0, err)
+        self.assertIn("no known vulnerabilities", out)
+
+    def test_no_match_says_so_and_exits_zero(self):
+        self.write_lock(("http", "0.9.0"))
+        self.write_advisories({"package": "core", "affected": ["1.2.0"],
+                               "fixed": "1.2.3",
+                               "description": "the parser overflows on long input"})
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 0, err)
+        self.assertIn("no known vulnerabilities in the 1 package(s) of "
+                      "Rattle.lock.json", out)
+
+    def test_no_lock_file_is_a_refusal_naming_the_command_to_run(self):
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 1)
+        self.assertIn("cargo rattle lock", err)
+
+    def test_a_malformed_advisory_entry_is_a_refusal(self):
+        self.write_lock(("core", "1.2.0"))
+        self.write_advisories({"package": "core", "affected": ["1.2"],
+                               "fixed": "1.2.3",
+                               "description": "the parser overflows on long input"})
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 1)
+        self.assertIn("core", err)
+        self.assertIn("affected", err)
 
 if __name__ == "__main__":
     unittest.main()

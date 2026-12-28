@@ -1,0 +1,40 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A listener that is not accepting still takes in 300 connections, if the system allows that many. With a queue of 128 (the
+//! kernel holds 129) it drops the SYN of the 130th client, and its connect waits for a retry a second later.
+
+#![dialect(Rust)]
+
+use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+/// The system's limit on a listener's queue, or a modern default where it cannot be read.
+fn limit() -> usize {
+    match std::fs::read_to_string("/proc/sys/net/core/somaxconn") {
+        Ok(text) => text.trim().parse().unwrap_or(4096),
+        Err(_) => 4096,
+    }
+}
+
+fn main() -> io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    let mut waiting = Vec::new();
+    // The kernel completes the handshake of a client while the queue has room, with no accept on this side.
+    while waiting.len() < 400 {
+        match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+            Ok(stream) => waiting.push(stream),
+            Err(_) => break,
+        }
+    }
+    println!("300 wait: {}", waiting.len() >= 300 || limit() < 300);
+    // They are real connections: the first one is accepted, and carries a byte.
+    let (mut accepted, _) = listener.accept()?;
+    std::io::Write::write_all(&mut waiting[0], b"x")?;
+    let mut byte = [0u8; 1];
+    std::io::Read::read_exact(&mut accepted, &mut byte)?;
+    println!("accepted: {}", byte[0] == b'x');
+    Ok(())
+}

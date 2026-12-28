@@ -77,6 +77,16 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
         "steps_bound_time_surface_guard.rs",
         "its texts are made for a step limit of their own",
     ),
+    (
+        "bench/proofs/exercises/",
+        "proof_bench.rs, each_exercise_has_one_hole_that_its_solution_fills",
+        "each exercise's body is the hole `?answer` on purpose; filled with its solution from answers.json, it is held to be admitted in full",
+    ),
+    (
+        "bench/proofs/fixtures/projects/",
+        "proof_bench.rs, the_reader_s_projects_have_the_holes_of_their_reports",
+        "their saved reports, which reader.py's tests read, show holes on purpose; each is held to those holes and to nothing else",
+    ),
 ];
 
 /// The projects that are checked here under a step limit other than the default: the project's folder, the limit, and why.

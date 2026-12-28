@@ -4,32 +4,40 @@ Signals and the app runtime for the Rattle UI library: the `ui-state` layer of [
 
 | File | Owns |
 |---|---|
-| [`src/action.rs`](src/action.rs) | `Action` starts tasks on demand and signals pending, success or failure |
-| [`src/forms.rs`](src/forms.rs) | Named controls backed by signals, field and form validation, and submit snapshots |
-| [`src/context.rs`](src/context.rs) | `Context` shares values with descendants by type, and root values with the whole app |
+| [`src/action.rt`](src/action.rt) | `Action` starts tasks on demand and signals pending, success or failure |
+| [`src/forms.rt`](src/forms.rt) | Named controls backed by signals, field and form validation, and submit snapshots |
+| [`src/context.rt`](src/context.rt) | `Context` shares values with descendants by type, and root values with the whole app |
 | [`src/props.rs`](src/props.rs) | `Prop` (a plain prop hooks can follow), `Callback` (one identity across renders) and `Pure` (a child that reruns only when its props change) |
-| [`src/mounted.rs`](src/mounted.rs) | `ElementRef` and `Mounted` (read an element's rectangle, scroll it, focus it) and `Bridge` (the renderer answers those requests) |
-| [`src/observe.rs`](src/observe.rs) | `Observers`: resize and visibility events on elements, from the renderer's layout reports, with no polling |
-| [`src/coroutine.rs`](src/coroutine.rs) | `Coroutine` (a task that lives as long as its component), `Handle` (sends it messages) and `Writer` (its signal writes, applied between renders) |
-| [`src/globals.rs`](src/globals.rs) | `Global` signals and memos declared once at module level; `Globals` is each app's own copy |
+| [`src/mounted.rt`](src/mounted.rt) | `ElementRef` and `Mounted` (read an element's rectangle, scroll it, focus it) and `Bridge` (the renderer answers those requests) |
+| [`src/observe.rt`](src/observe.rt) | `Observers`: resize and visibility events on elements, from the renderer's layout reports, with no polling |
+| [`src/window.rt`](src/window.rt) | `Window`: the window's size and media query signals, from the renderer's reports, with no platform call |
+| [`src/coroutine.rt`](src/coroutine.rt) | `Coroutine` (a task that lives as long as its component), `Handle` (sends it messages) and `Writer` (its signal writes, applied between renders) |
+| [`src/globals.rt`](src/globals.rt) | `Global` signals and memos declared once at module level; `Globals` is each app's own copy |
+| [`src/i18n.rt`](src/i18n.rt) | `Translations`: a message catalog with a locale signal and low-level subscriptions |
 | `src/components.rs` | `Tree` and `Scope`: plain-function components with typed props and children as a prop; each instance keeps its state by key or place and reruns only when its props, its state or a signal it read changed |
 | `src/signals.rs` | `Signals<T>`: values that remember who read them, so a write wakes only those readers |
 | [`src/reactive.rs`](src/reactive.rs) | `Reactive<T>` tracks memo and effect inputs, settles derived values and runs effects after a view update |
-| [`src/suspense.rs`](src/suspense.rs) | Show a placeholder while a region waits for its resources, and run a component's hook once every boundary above it has resolved |
-| [`src/resource.rs`](src/resource.rs) | `Resource` tracks inputs and polls the current async load |
-| [`src/boundary.rs`](src/boundary.rs) | `Boundary<E>` keeps one subtree or its render failure until retry |
-| [`src/keyed.rs`](src/keyed.rs) | `Keyed<S>` keeps each row's state across changes to list order |
-| [`src/lifecycle.rs`](src/lifecycle.rs) | `Lifecycle` runs mount, ready and destroy hooks for a component tree |
-| [`src/events.rs`](src/events.rs), [`src/events/data.rs`](src/events/data.rs) | Every standard event with typed data, listener lookup, cancellation, and `unsupported` for what a renderer can't deliver |
-| [`src/router.rs`](src/router.rs) | Typed routes, links, redirects and in-memory history |
-| [`src/links.rs`](src/links.rs) | Links that navigate inside the app, and the clicks left to the browser |
-| [`src/layouts.rs`](src/layouts.rs) | Nested layouts with an outlet for the page, kept mounted between pages that share them |
-| `src/files.rs` | `FileInfo` for a dropped or picked file, `FileSource` to read it in chunks that must add up to the size announced, `read_all`/`read_text` with a limit, `accepts` for `accept` lists, and `MemoryFiles` for tests |
-| `src/transfer.rs` | `Transfer`: the data and files a drag carries and the effects it allows; `source` finds the `draggable` element and its `data-drag-*` data, `target` the nearest `data-drop-accept` zone that takes it |
-| [`src/devtools.rs`](src/devtools.rs) | `log` with sinks for a terminal, a phone's system log and tests; the dev overlay for build errors; the inspector of components (`Tree::outline`) and signals (`Signals::census`) |
-| [`src/testing.rs`](src/testing.rs) | `Screen`: run an app headless, find elements by role and name, text or attribute, click, type and submit, and read the screen back |
-| `src/runtime.rs` | `App` and `Runtime`: messages in, patches out, in the Elm style the RFC prefers for proofs |
-| [`src/sorted.rs`](src/sorted.rs) | `read_sorted_by_key` and `peek_sorted_by_key` sort references to list items |
+| [`src/suspense.rt`](src/suspense.rt) | Show a placeholder while a region waits for its resources, and run a component's hook once every boundary above it has resolved |
+| [`src/resource.rt`](src/resource.rt) | `Resource` tracks inputs and polls the current async load |
+| [`src/query.rt`](src/query.rt) | `Queries`: one shared copy of what the server answered, by key, with `invalidate` and changes shown before the server agrees |
+| [`src/boundary.rt`](src/boundary.rt) | `Boundary<E>` keeps one subtree or its render failure until retry |
+| [`src/keyed.rt`](src/keyed.rt) | `Keyed<S>` keeps each row's state across changes to list order |
+| [`src/lifecycle.rt`](src/lifecycle.rt) | `Lifecycle` runs mount, ready and destroy hooks for a component tree |
+| [`src/events.rt`](src/events.rt), [`src/events/data.rt`](src/events/data.rt) | Every standard event with typed data, listener lookup, cancellation, and `unsupported` for what a renderer can't deliver |
+| [`src/shortcuts.rt`](src/shortcuts.rt) | `Shortcut` and `ShortcutRegistry`: register key/modifier combinations, report conflicts with the registered priority, simulate triggers and unregister, with no OS API |
+| [`src/router.rt`](src/router.rt) | Typed routes, links, redirects and in-memory history |
+| [`src/links.rt`](src/links.rt) | Links that navigate inside the app, and the clicks left to the browser |
+| [`src/layouts.rt`](src/layouts.rt) | Nested layouts with an outlet for the page, kept mounted between pages that share them |
+| `src/files.rt` | `FileInfo` for a dropped or picked file, `FileSource` to read it in chunks that must add up to the size announced, `read_all`/`read_text` with a limit, `accepts` for `accept` lists, and `MemoryFiles` for tests |
+| `src/transfer.rt` | `Transfer`: the data and files a drag carries and the effects it allows; `source` finds the `draggable` element and its `data-drag-*` data, `target` the nearest `data-drop-accept` zone that takes it |
+| [`src/devtools.rt`](src/devtools.rt) | `log` with sinks for a terminal, a phone's system log and tests; the dev overlay for build errors; the inspector of components (`Tree::outline`) and signals (`Signals::census`) |
+| [`src/testing.rt`](src/testing.rt) | `Screen`: run an app headless, find elements by role and name, text or attribute, click, type and submit, and read the screen back |
+| `src/runtime.rt` | `App` and `Runtime`: messages in, patches out, in the Elm style the RFC prefers for proofs |
+| [`src/sorted.rt`](src/sorted.rt) | `read_sorted_by_key` and `peek_sorted_by_key` sort references to list items |
+| [`src/selector.rt`](src/selector.rt) | `Selector<K>` wakes readers of the previous and newly selected keys |
+| [`src/mapped.rt`](src/mapped.rt) | `Mapped<T, U>` borrows a field or another part of a signal for read-only access |
+| `src/render_writes.rt` | The debug-build warning for a signal written while a component renders |
+| [`src/timers.rt`](src/timers.rt) | `Timers` and the `Scope::interval` and `Scope::timeout` hooks cancel timers on unmount |
 | `src/tests.rs` and [`src/tests/`](src/tests/) | The properties below |
 
 ## What it keeps
@@ -46,6 +54,9 @@ Signals and the app runtime for the Rattle UI library: the `ui-state` layer of [
 | A store write wakes only that leaf's readers; adding, removing or moving an item wakes only the list's order readers, and an item keeps its handles when it moves | `stores::a_store_wakes_like_a_plain_model_over_generated_runs`, `stores::a_write_to_one_field_wakes_only_its_readers` |
 | A removed item's handles read nothing, even after a new item takes its key | `stores::a_removed_item_never_comes_back_through_an_old_handle` |
 | A child reads its nearest provider, and switching scopes moves the signal subscription | `descendants_read_the_nearest_provider_of_each_type`, `changing_context_moves_the_effect_subscription` |
+| A locale change wakes only the signal readers that subscribed; numeric-reader wake/reread is tested | `i18n::locale_reads_subscribe_and_wake_only_their_readers`, `i18n::locale_is_normalized_at_entry` |
+| A message with values, counted or not, follows the locale and wakes only the readers that subscribed | `i18n::filled_messages_follow_the_locale_and_wake_their_readers` |
+| An app runtime renders translated text after locale messages using untracked reads, not component subscriptions | `i18n::an_app_renders_translations_and_fallbacks_when_locale_changes` |
 | A write wakes every reader of that signal once, in the order they first read it, and no one else | `signals_wake_exactly_their_readers_in_order`, against a plain model over 400 generated runs |
 | A handle to a dropped signal never reads the value that took its slot | `a_dropped_handle_never_reads_the_value_that_reused_its_slot` |
 | Handles from another component cannot overwrite signals or remove effects | `a_foreign_handle_cannot_mutate_or_drop_the_same_slot`, `handles_from_another_component_cannot_alias_local_slots` |
@@ -57,12 +68,17 @@ Signals and the app runtime for the Rattle UI library: the `ui-state` layer of [
 | A suspended server region emits its HTML once | `suspended_regions_stream_independently_and_only_once` |
 | A new request replaces the old one and unmount cancels a pending load | `only_the_latest_load_is_displayed_and_unmount_cancels_it` |
 | A changed input hides a ready value or an error before a replacement runs | `a_changed_input_hides_the_result_before_and_after_the_flush` |
+| Two readers of one key make one request, and `invalidate` makes one more for both | `query::two_readers_of_one_key_make_one_request`, `query::invalidate_loads_once_for_both_readers_and_keeps_the_old_value_on_screen` |
+| A change is on screen at once, and a refused one brings the old value back | `query::a_refused_action_brings_the_old_value_back`, `query::a_refused_change_leaves_the_others_and_a_newer_answer` |
+| An accepted change stays on screen until an answer that knows about it arrives | `query::an_accepted_change_stays_until_the_next_answer` |
 | A failed child shows a fallback while its sibling keeps updating | `failing_child_leaves_its_sibling_live` |
 | A reorder keeps each row's state and duplicate keys leave the old list intact | `reordering_preserves_every_row_and_its_state`, `duplicate_keys_do_not_partly_update_a_list` |
 | Hooks run once per component, children before parents | `nested_hooks_run_once_children_first` |
 | Submitting a valid form collects five control types by name | `editing_then_submitting_collects_all_five_controls_by_name` |
 | Field and cross-field errors prevent submission | `invalid_submit_shows_field_and_cross_field_errors_without_sending` |
 | A click bubbles from the button until stopped, with one view update for all signal writes | `a_click_bubbles_from_the_button_unless_stopped` |
+| An async handler finishes before its follow-ups and patches | `an_async_handler_finishes_before_the_result_is_returned` |
+| Async dispatch keeps the synchronous handler and bubbling behavior | `async_dispatch_preserves_synchronous_handlers_and_bubbling` |
 | An invalid target cannot trigger ancestor handlers | `invalid_targets_never_trigger_ancestor_handlers` |
 | Routes round-trip through links and back/forward visits three pages | `routes_round_trip_and_history_visits_three_pages` |
 | Query and fragment fields round-trip, and a bad page number identifies the field | `typed_query_and_fragment_round_trip_special_characters`, `bad_query_values_report_the_field` |
@@ -83,8 +99,50 @@ Signals and the app runtime for the Rattle UI library: the `ui-state` layer of [
 | A sorted view keeps the list's order for equal keys and changes neither the list nor its items | `sorted::a_sorted_view_is_stable_and_leaves_the_list_in_its_own_order` |
 | A hook waits for every pending boundary above it, and for no other | `after_suspense::a_hook_waits_for_every_pending_boundary_above_it`, `after_suspense::a_pending_boundary_holds_back_only_its_own_subtree` |
 | A value a nested component provides at the root reaches the root, siblings and components already live | `root_context::a_nested_component_provides_for_the_root_its_siblings_and_live_components` |
+| Selecting among 10,000 rows reruns the two that change and scans no other key | `selector::selecting_among_ten_thousand_rows_rerenders_only_the_two_that_change`, `selector::a_selection_among_ten_thousand_keys_does_not_scan_them` |
+| A mapped signal borrows its part of the parent's latest value, and a write to the parent wakes its readers once | `mapped::a_mapped_signal_borrows_the_field_from_the_parents_latest_value`, `mapped::a_write_to_the_parent_wakes_each_mapped_reader_once` |
+| Each signal write in a render warns once in debug builds, even when it changes memos | `render_writes::a_set_or_an_update_during_render_warns_and_names_the_component`, `render_writes::a_write_warns_for_the_source_but_not_its_memos` |
+| A query matches when every one of its conditions holds, each threshold included on its own side; an empty query matches whatever the environment | `window::a_query_matches_at_the_boundaries_and_only_when_every_condition_holds` |
+| A resize wakes only the readers of the size signal, each once, in the order they first read it | `window::a_resize_wakes_only_the_readers_of_the_size_signal_in_order` |
+| Reporting the same value again wakes no one | `window::reporting_the_same_values_again_wakes_no_one` |
+| A query's readers are woken only when that query starts or stops matching | `window::a_query_wakes_its_readers_only_when_it_starts_or_stops_matching` |
+| A reader of several signals is woken once, size readers first | `window::a_reader_of_several_signals_is_woken_once_size_readers_first` |
+| Unsubscribe forgets a reader in both the size and the query signals, and a signal of another window reads nothing | `window::unsubscribe_forgets_a_reader_in_both_the_size_and_the_query_signals`, `window::a_query_signal_from_another_window_reads_nothing` |
+| Removing a component, or any above it, cancels its timers and releases their callbacks | `timers::removing_a_parent_cancels_its_descendants_timers_and_releases_their_bodies` |
 
 These are tests today, not proofs, as in `ui`.
+
+## Signals across threads
+
+`Signals<T>` is `Send` when `T: Send` and `Sync` when `T: Sync`. Share a
+store between threads with `Arc<Mutex<Signals<T>>>` when `T: Send + Sync`;
+the mutex provides exclusive access for writes while preserving the
+existing borrowed API.
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+use ui_state::signals::Signals;
+
+let mut signals = Signals::new();
+let count = signals.create(0u32);
+let signals = Arc::new(Mutex::new(signals));
+
+let worker = {
+    let signals = Arc::clone(&signals);
+    thread::spawn(move || {
+        let mut signals = signals.lock().unwrap();
+        signals.set(count, 1).unwrap();
+    })
+};
+worker.join().unwrap();
+
+let signals = signals.lock().unwrap();
+assert_eq!(signals.peek(count), Some(&1));
+```
+
+The mutex serializes access to the signal store. It does not make other UI
+state or a renderer thread-safe; those have their own APIs and tests.
 
 ## An app
 
@@ -157,12 +215,20 @@ Every standard event has a variant with typed data
 | `Scroll(ScrollKind, ScrollPosition)` | `scroll`, `scrollend` | top, left |
 | `Selection(SelectionKind, Selection)` | `selectstart`, `select`, `selectionchange` | start, end, text |
 | `Form(FormKind, Form)` | `change`, `beforeinput`, `invalid`, `reset` | value, and the files a file input picked |
+| `Gesture(GestureKind, Gesture)` | `tap`, `doubletap`, `longpress`, `swipe`, `pinch` | position, distance moved, scale, whether it has ended |
 
 `KeyDown { key }` is the short form of `Key(KeyKind::Down, ..)`; both reach
-`data-on-keydown`. `events::names()` lists all 83 names. A renderer
+`data-on-keydown`. `events::names()` lists all 88 names. A renderer
 publishes the names it delivers, and `events::unsupported(delivered)`
-lists the rest, so an app can tell what a platform can't send: the web
-renderer's are `ui_web::DELIVERED` and `ui_web::unsupported()`.
+lists the rest, so an app can tell what a platform can't send. The web
+renderer sends them all (`ui_web::unsupported()` is empty), with three
+limits: it sends `keydown` in its short form, a drag names its files only
+when they are dropped, and a handler can't yet set what a drag carries.
+
+An event runs the target's handler, then its ancestors'. As in a web page,
+`pointerenter`, `pointerleave`, `mouseenter`, `mouseleave`, `focus`, `blur`,
+`invalid` and the media and scroll events run the target's alone
+(`Event::bubbles`).
 
 Handlers can write signals and send follow-ups. Follow-ups run after
 bubbling, before the single call to `view`. A handler can call
@@ -170,9 +236,67 @@ bubbling, before the single call to `view`. A handler can call
 to cancel the native action. The renderer must honor both flags on
 `result.control` even if `result.patches` reports `Runaway`.
 
+### Touch gestures
+
+`data-on-tap`, `data-on-doubletap`, `data-on-longpress`, `data-on-swipe` and
+`data-on-pinch` hear what a finger or a pen does. A mouse makes none of them:
+it has `click`, `dblclick` and the wheel. [`gestures`](src/gestures.rt) tells
+them apart in Rust, the same for every renderer:
+
+| Gesture | What it takes |
+|---|---|
+| tap | up within 0.5 s, less than 10 pixels from where it went down |
+| double tap | a second tap on the same element, down within 0.3 s and 40 pixels of the first; it comes after that second tap's own `tap` |
+| long press | held for 0.5 s without straying 10 pixels; heard while the finger is still down, and no tap follows |
+| swipe | 30 pixels or more, up within 0.5 s; `gesture.direction()` is the way it went |
+| pinch | two fingers; one event per move with `scale` against 1 at the start, and a last one with `ended` |
+
+The element the first finger went down on hears the gesture, wherever the
+finger lifts, and then its ancestors do. There is no rotation yet, and no
+swipe that is reported while the finger still moves (`pointermove` has that).
+
+A renderer feeds `Gestures` each `Contact` with its time, and a `Phase::Wake`
+after it and again at `next_deadline()`, then dispatches what comes back. The
+browser host does this for any app that listens for a gesture.
+
+### Async event handlers
+
+A handler or an `update` that has to wait spawns a future, which ends in a
+message:
+
+```rust
+Msg::Load => {
+    state.status = "loading".to_owned();
+    send.spawn(async { Msg::Loaded(load().await) });
+}
+```
+
+The change to the state is drawn at once, and other events run during the
+wait. The future owns what it needs (it is `Send + 'static`) and never
+borrows the state. The dispatch that spawns it polls it once; later, the
+renderer calls `Runtime::resume` when something may have woken it, and any
+other dispatch goes on with it too. One that only wakes itself counts
+towards the dispatch budget and ends as `Runaway`. That drops every future
+of the app, since it is not known which one it was, and the app goes on with
+its next message. Dropping the runtime drops its futures too.
+
+`ui-web` resumes them when the page answers an awaited call
+([`js::call_async`, `js::fetch_async`](../ui-web/README.md#call-javascript-with-typed-answers)).
+`ui-live` does not push a frame when one completes: its message waits for
+the next event of that session that a listener handles.
+
+`App::on_event_async` with `Runtime::event_at_async` is the other form, for
+a caller that polls the dispatch itself. Its handler borrows the state, so
+nothing can be drawn or handled until it completes, and no renderer uses it.
+
+When driven by a caller, bubbling, cancellation, follow-up messages, the
+`MAX_MESSAGES` budget and the single final diff are the same as for
+`event_at`. `event_at` remains the synchronous entry point; async dispatch
+does not change its behavior.
+
 ## Controlled forms
 
-Keep a [`Form`](src/forms.rs) in app state. Give each form a distinct id
+Keep a [`Form`](src/forms.rt) in app state. Give each form a distinct id
 without spaces or colons. Each control has a name, label and initial value.
 A radio group shares one name and one signal. Selects and radios take
 (value, label) pairs. An empty radio value means no selection, so radio
@@ -204,7 +328,7 @@ assert!(control.default_prevented());
 In `App::view`, append a submit button to `form.node()?`. In
 `App::on_event`, pass the listener name, event and control to `handle`.
 It prevents navigation for this form and returns a snapshot only on
-a valid submit. The [profile example](../ui-web/examples/profile.rs)
+a valid submit. The [profile example](../ui-web/examples/profile.rt)
 uses all five controls and checks a rule across two fields.
 
 `validate_with` is optional. The first function checks each field. The
@@ -282,7 +406,7 @@ In `App::update`, call `refresh` when the subtree's inputs change. A failed
 child waits for `retry`, so ordinary updates to siblings never retry it. The
 fallback can return a button with `data-on-click="retry"` and the app can
 handle the event by calling `retry` with the latest inputs. The
-[page test](src/tests/boundary.rs) applies the resulting patches.
+[page test](src/tests/boundary.rt) applies the resulting patches.
 Boundaries handle explicit render errors. Panics still propagate.
 
 ## Memos and effects
@@ -371,6 +495,50 @@ Dropping the resource cancels its future and the next flush detaches
 its effect. Dropping the graph cancels outstanding loads too. Cancellation
 drops the future, so the I/O adapter must release its operation on drop.
 
+## Shared answers
+
+A `Resource` belongs to one component. When several components show the same
+data, keep one `Queries` in the app's state: they share one request and one
+answer by key.
+
+```rust
+use std::task::{Context, Waker};
+use ui_state::action::{Action, Policy};
+use ui_state::query::Queries;
+
+let mut names = Queries::new(|id: &u32| {
+    let id = *id;
+    async move { Ok::<_, &str>(format!("User {id}")) }
+});
+let mut task = Context::from_waker(Waker::noop());
+assert!(names.read(&7, 1).loading);
+names.read(&7, 2); // the same key: no second request
+assert!(names.poll(&mut task));
+assert_eq!(names.take_woken(), [1, 2]);
+
+let mut rename = Action::new(Policy::Queue, |_name: String| async { Err::<(), _>("not allowed") });
+let change = names.change(&7, |_| "Ann".to_owned());
+rename.start("Ann".to_owned());
+assert_eq!(*names.read(&7, 1).value.unwrap(), "Ann");
+let result = rename.poll(&mut task).unwrap();
+assert!(names.settle(change, &result).is_none());
+assert_eq!(*names.read(&7, 1).value.unwrap(), "User 7");
+```
+
+After a write that another key depends on, call `invalidate(&key)` or
+`invalidate_where`. A key on screen is loaded again at once, with the old value
+shown and `loading` set. Any other key is loaded when somebody reads it.
+A failed load keeps the old value beside the error, and is not tried again
+until `invalidate`.
+
+A change stays on screen until it is settled, so settle each one, and call
+`refuse` for an action you cancelled. With `Policy::Queue` the results come in
+the order of the starts, so keep the open changes in a queue. A change is applied
+again to each new answer, which may contain it already: set a value, do not add
+to one. Call `unsubscribe` for a component that leaves, and `forget_unused`
+now and then in an app with many keys. Answers do not grow old by themselves
+and are not kept across a page load.
+
 ## Shared context
 
 Keep a `Context` alongside the component tree. Children inherit the current
@@ -395,6 +563,54 @@ assert_eq!(ui.peek(doubled), Some(&6));
 Looking up a signal gives its handle. Read it through `cx.read` in the same
 graph to subscribe. To provide two signals in one scope, give them distinct
 types such as `struct Count(Signal)` and `struct Limit(Signal)`.
+
+## Translations
+
+Keep `Translations` in app state. It combines [`ui::i18n::Catalog`](../ui/src/i18n.rt)
+with a locale signal. The pure catalog and the low-level signal API are separate
+concerns:
+
+```rust
+use ui::i18n::Catalog;
+use ui_state::i18n::Translations;
+use ui_state::signals::Reader;
+
+let catalog = Catalog::new("en")
+    .with("en", "title", "Welcome")
+    .with("fr", "title", "Bienvenue");
+let mut messages = Translations::new(catalog, "en");
+let reader: Reader = 1; // a low-level test id, not a Scope::reader
+assert_eq!(messages.read_text("title", reader), "Welcome");
+messages.set_locale("fr");
+assert_eq!(messages.take_woken(), [reader]);
+assert_eq!(messages.read_text("title", reader), "Bienvenue");
+```
+
+`get` and `read` return `Option<&str>` when a message is missing;
+`text` and `read_text` use the key itself as the last resort. `get` and `text`
+do not subscribe. The example uses a numeric `Reader` to test only the signal
+API. `Scope::reader()` returns a `Reader`, but `Scope::get` returns `&T`,
+while `read` and `read_text` require `&mut self`. The translation tests do
+not exercise the complete `Scope::reader` → `take_woken` → `Tree::wake`
+path or prove a component rerender.
+
+`set_locale` normalizes the locale before comparing and storing it, so
+equivalent spellings do not wake readers, and `unsubscribe` forgets a reader
+that leaves. `App::view` has the same `&State` constraint; with a plain
+`Translations` state, use `get` or `text` for untracked reads. The test `an_app_renders_translations_and_fallbacks_when_locale_changes`
+covers only that Runtime/HTML path. The tests
+`locale_reads_subscribe_and_wake_only_their_readers` and
+`locale_is_normalized_at_entry` cover numeric-reader wake/reread at signal
+level, not component integration.
+
+`plural` and `read_plural` give the form of a counted message that the current
+locale uses. `format` and `format_plural` also fill the message's
+placeholders, and `read_format` and `read_format_plural` subscribe as well.
+`choose_locale` changes to the first of the user's languages
+that the catalog has, and `direction` says which way it is written, for the
+page's `dir`; [ui's README](../ui/README.md#plural-forms-and-the-users-languages)
+has the rules. In a browser, [`ui_web::languages()`](../ui-web/README.md#the-users-languages)
+gives that list.
 
 ## Props, callbacks and pure children
 
@@ -676,7 +892,7 @@ components get a destroy call.
 
 ## Typed routes
 
-Implement `Route` on a page enum. In the [example](src/tests/router/pages.rs),
+Implement `Route` on a page enum. In the [example](src/tests/router/pages.rt),
 `["blog", id]` parses the second segment as a `u32` for `Page::Post`.
 `Location::parse` accepts rooted paths. Routes ignore the query and fragment
 unless they implement `with_params`. Unknown paths go to `Route::not_found`.
@@ -686,7 +902,7 @@ to 599, and `error_view` to draw its own error page. `Location::page` gives
 the status and the page: 200, 404 for the not-found page, or the error's
 status. [`ui-server`](../ui-server/README.md) answers requests with it.
 
-Place `pages.rs` beside this example:
+Place `pages.rt` beside this example:
 
 ```rust
 use std::num::NonZeroU32;
@@ -802,7 +1018,7 @@ not-found view. Keep API and static asset requests separate. Relative
 script and Wasm URLs depend on the page path or the document's `<base>`.
 
 The [browser test](browser/test.html) feeds those paths to
-the [WebAssembly example](browser/example.rs). Run it with Chrome or
+the [WebAssembly example](browser/example.rt). Run it with Chrome or
 Chromium (set `CHROME` to the executable if needed) and the
 `wasm32-unknown-unknown` Rust target:
 
@@ -902,6 +1118,170 @@ assert!(Tree::new().context().find::<Notice>().is_err()); // another app
 - A root value that holds a `Context` of its own app keeps the app's values
   alive until it is replaced.
 
+## Selectors
+
+If every row of a list reads a "selected id" signal, each new selection
+reruns every row. With a `Selector`, a row asks only about its own key.
+
+```rust
+use ui_state::selector::Selector;
+
+let mut selected = Selector::new(1);
+for id in 0..10_000 {
+    selected.read(&id, id); // in a row: selected.read(&props.id, cx.reader())
+}
+selected.set(9_000);
+assert_eq!(selected.take_woken(), [1, 9_000]);
+assert!(selected.read(&9_000, 9_000)); // read again to stay subscribed
+```
+
+Between renders, pass the woken readers on with
+`tree.wake(selected.take_woken())`. After each render, call `unsubscribe`
+for every reader in `Rendered::dropped`. A row that stays but gets another
+key calls `unsubscribe(cx.reader())` before it reads, or it is still woken
+for the old key too. Where nothing may be selected, use an `Option` key such as
+`Selector::new(None::<u32>)`.
+
+## Mapped signals
+
+Give a component one field of a signal, without the rest and without the
+means to write it.
+
+```rust
+use ui_state::mapped::Mapped;
+use ui_state::signals::Signals;
+
+struct User { name: String, visits: u32 }
+
+let mut signals = Signals::new();
+let user = signals.create(User { name: "Ada".into(), visits: 1 });
+let name = Mapped::new(user, |user: &User| user.name.as_str());
+
+assert_eq!(name.read(&mut signals, 7), Some("Ada")); // borrowed, not cloned
+signals.update(user, |old| User { name: "Grace".into(), visits: old.visits }).unwrap();
+assert_eq!(signals.take_woken(), [7]);
+assert_eq!(name.peek(&signals), Some("Grace"));
+```
+
+A `Mapped<User, str>` is `Copy` and compares equal to its copies, so it
+works as a prop. The function that picks the part captures nothing. A view
+tracks the whole parent. A write that leaves the field equal still wakes its
+readers. To be woken by one field alone, use a memo or a `Store`. Once the
+parent is dropped, or in another `Signals`, a view reads `None`.
+
+## Writes during a render
+
+A component that writes a signal while it renders can wake itself, or leave
+a component that already rendered with an old value. In a debug build each
+such write logs a warning to the attached `devtools` sinks. The write still
+happens.
+
+```rust
+use std::cell::RefCell;
+use ui::element::Element;
+use ui_state::components::{Scope, Tree};
+use ui_state::devtools::{self, Memory};
+use ui_state::signals::{Signal, Signals};
+
+thread_local! {
+    static STORE: RefCell<Signals<u32>> = RefCell::new(Signals::new());
+}
+
+fn counter(count: &Signal, _: &mut Scope) -> Element {
+    STORE.with_borrow_mut(|store| store.set(*count, 1)).unwrap(); // the mistake
+    Element::text("counter")
+}
+
+let warnings = Memory::new(); // or Terminal(std::io::stderr())
+devtools::attach(warnings.clone());
+let count = STORE.with_borrow_mut(|store| store.create(0));
+Tree::new().render(counter, count);
+if cfg!(debug_assertions) {
+    assert_eq!(warnings.records()[0].source, "/counter");
+}
+```
+
+Write the signal in an event handler or an effect instead. `Prop::receive`
+belongs in a render and does not warn. A write through `Reactive` warns once
+for the source, even if several memos update. Builds without
+`debug_assertions` omit the warning.
+
+## Timers
+
+Keep one `Timers` per app, in its state, and return it from `App::timers`. A
+web page (`ui-web`) and a macOS window (`ui-desktop`) then run the timers and
+draw the app again after each tick. Without `App::timers` no timer runs.
+[The stopwatch](../ui-web/examples/stopwatch.rt) is a whole app. `ui-live`,
+`ui-server` and `ui-terminal` don't run timers yet.
+
+A late interval ticks once and keeps its original schedule. Browsers slow the
+timers of a page that is out of sight, so don't measure time by counting ticks.
+
+A renderer calls `Runtime::set_now` before each event, `Runtime::tick` when a
+timer is due, and `Runtime::wait` after both to learn when that is. Outside an
+app, `Timers::advance` and `next_deadline` do the same:
+
+```rust
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+use ui::element::Element;
+use ui_state::components::{Scope, Tree};
+use ui_state::timers::Timers;
+
+let timers = Timers::new();
+let ticks = Rc::new(Cell::new(0));
+let count = ticks.clone();
+let mut tree = Tree::new();
+tree.render(move |clock: &Timers, cx: &mut Scope| {
+    let count = count.clone();
+    cx.interval(clock, Duration::from_secs(1), move || count.set(count.get() + 1));
+    Element::text("running")
+}, timers.clone());
+
+assert_eq!(timers.advance(Duration::from_secs(1)), 1);
+assert_eq!(ticks.get(), 1);
+drop(tree);
+assert!(timers.next_deadline().is_none());
+```
+
+Use `cx.timeout` for a single call. Call the hooks in the same order on
+each render. A new clock or delay restarts a timer. Otherwise the callback
+sees the latest props and a completed timeout stays finished. Removing the
+component cancels its timers. A zero wait is due on the next `advance`.
+
+## Springs and keyframes
+
+A `Motion` is one number that moves: a place, a size, an opacity. The view
+reads `value()` as it reads any other state. Hand each frame of the screen
+to `advance`, which says whether another one is needed.
+
+```rust
+use ui_state::motion::{Ease, Frame, Keyframes, Motion, Spring};
+
+let mut left = Motion::new(0.0);
+left.spring_to(300.0, Spring::new(120.0, 9.0).unwrap());
+left.advance(Frame { ms: 16.0, reduced: false });
+assert!(left.value() > 0.0 && left.is_moving());
+
+// It goes on from where it is, at the speed it has.
+left.spring_to(0.0, Spring::new(120.0, 22.0).unwrap());
+while left.advance(Frame { ms: 16.0, reduced: false }) {}
+assert_eq!(left.value(), 0.0);
+
+let shake = Keyframes::new().to(20.0, 80, Ease::Out).to(-20.0, 160, Ease::InOut).to(0.0, 80, Ease::In);
+left.play(shake);
+
+// For a person who asks for less motion it is at the end at once.
+assert!(!left.advance(Frame { ms: 0.0, reduced: true }));
+```
+
+The first number of a `Spring` is its pull and the second its brake. With a
+brake under twice the square root of the pull it swings past the target.
+The place depends on the time alone, so a slow screen or a page that was
+hidden ends in the same place. On a page the frames come from
+[`ui_web::frames`](../ui-web/README.md#move-things-from-code).
+
 ## Headless tests
 
 `testing::Screen` runs an app with no browser. It finds what a person
@@ -927,7 +1307,7 @@ fn adding_an_item_shows_it() {
 }
 ```
 
-The whole app is in `src/tests/testing.rs`. `fire` sends any typed event
+The whole app is in `src/tests/testing.rt`. `fire` sends any typed event
 to a path, and `send` a message, for what a person can't do by hand.
 
 ## Run the tests

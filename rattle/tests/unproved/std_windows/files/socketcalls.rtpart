@@ -8,7 +8,7 @@
 //! and exits with the number of the first check that failed.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 
 const S_IFSOCK: u32 = 0o140000;
@@ -23,6 +23,7 @@ fn main() -> u8 {
     connected(r);
     listening(r);
     not_open(r);
+    without_a_peer(r);
     finish(r, "socketcalls ok", "socketcalls.txt")
 }
 
@@ -108,4 +109,14 @@ fn not_open(r: &mut Report) {
     r.check(5, "ftruncate of it is EBADF", linux::ftruncate(never as u32, 0) == -EBADF);
     r.check(5, "fchmod of it is EBADF", linux::fchmod(never as u32, 0o644) == -EBADF);
     r.check(5, "newfstatat from it is EBADF", stat_at(never as u32, "x", 0).result == -EBADF);
+}
+
+fn without_a_peer(r: &mut Report) {
+    // `send` on a datagram socket that was not connected: Linux says `EDESTADDRREQ`, Winsock `WSAENOTCONN`. A stream that
+    // was not connected keeps `ENOTCONN`.
+    let datagram = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    r.check(6, "send on an unconnected datagram socket is EDESTADDRREQ", datagram.send(b"x").err().and_then(|e| e.raw_os_error()) == Some(89));
+    let target = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    r.check(6, "send_to still works", datagram.send_to(b"y", target.local_addr().unwrap()).ok() == Some(1));
+    r.check(6, "and so does a connected send", datagram.connect(target.local_addr().unwrap()).is_ok() && datagram.send(b"z").ok() == Some(1));
 }

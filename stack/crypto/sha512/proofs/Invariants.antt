@@ -1,0 +1,44 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.sha512.crate.given use compress512-given, impl-State512-finish-given, impl-State512-update-given
+from Rattle.sha512.specs use after_rounds, digest, hash_blocks, schedule
+from native.List use drop, get_elem?, get_or, length, replicate, take
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub compress512 {𝓁} : compress512-given {𝓁, _}
+compress512 = record {
+  loop-i = λ now.
+      (j : ℕ) → j < now.i → get_elem? now.w j ≡ some (get_or (schedule now.block.now) j 0);
+  loop-i-2 = λ now.
+      (j : ℕ) → j < now.i → get_elem? now.w j ≡ some (get_or (schedule now.block.now) j 0);
+  loop-i-3 = λ now.
+      [ now.a, now.b, now.c, now.d, now.e, now.f, now.g, now.hh ] ≡ after_rounds (schedule now.block.now) now.h.old now.i;
+}
+
+-- The whole blocks of the data after the first block, those done before what is left, and the hash value after them.
+abbrev pub impl-State512-update {𝓁} : impl-State512-update-given {𝓁, _}
+impl-State512-update = record {
+  loop-block = λ now.
+      let input = now.data.now in
+      let end = length input - length input % 128 in
+      let rest = now.block-iterator.chunks.rest in
+      (now.block-iterator.chunks.size ≡ 128)
+      × (length rest % 128 ≡ 0)
+      × (length rest ≤ end)
+      × (rest ≡ drop (end - length rest) (take end input))
+      × ((end - length rest) % 128 ≡ 0)
+      × (now.self.old.state ≡ hash_blocks now.self-initial.old.state input ((end - length rest) / 128));
+}
+
+-- The words of the hash value written so far, each as 8 bytes.
+abbrev pub impl-State512-finish {𝓁} : impl-State512-finish-given {𝓁, _}
+impl-State512-finish = record {
+  loop-i = λ now. now.out ≡ digest (take now.i now.self.state) ++ replicate (64 - 8 * now.i) 0;
+}

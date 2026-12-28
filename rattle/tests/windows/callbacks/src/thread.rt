@@ -1,0 +1,138 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Windows calls a function of the program on a thread that Windows made: `CreateThread` is given the Rattle function
+// itself. The function reads its argument, uses the heap and a thread local, and calls Windows again, which calls back
+// on the same thread (a second entry): the thread local is the same one. A thread that Windows made starts with zeros
+// for its thread locals, not with the main thread's values, and the destructor of a `thread_local!` runs when the call back
+// ends (`_enter` calls `destroy_all`; Windows tells the runtime of no other end of the thread). Eight threads at once, then
+// four hundred one after another.
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+unsafe extern "win64" {
+    fn CreateThread(
+        attributes: *mut u8,
+        stack_size: usize,
+        start: extern "win64" fn(*mut u8) -> u32,
+        parameter: *mut u8,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> usize;
+    fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
+    fn GetExitCodeThread(handle: usize, exit_code: *mut u32) -> i32;
+    fn CloseHandle(handle: usize) -> i32;
+    fn EnumSystemLocalesEx(
+        procedure: extern "win64" fn(*mut u16, u32, isize) -> i32,
+        flags: u32,
+        parameter: isize,
+        reserved: *mut u8,
+    ) -> i32;
+}
+
+#[thread_local]
+static VISITS: AtomicU32;
+
+/// How many values of `GUARD` have been dropped.
+static DROPPED: AtomicU32 = AtomicU32::new(0);
+
+struct Guard;
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        DROPPED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+std::thread_local! {
+    static GUARD: Guard = Guard;
+}
+
+/// The calls that finished without a wrong answer, and what they added up.
+static DONE: AtomicU32 = AtomicU32::new(0);
+static WRONG: AtomicU32 = AtomicU32::new(0);
+static SUM: AtomicU64 = AtomicU64::new(0);
+
+/// Windows calls this on the same thread, from inside `EnumSystemLocalesEx`: the thread local is the caller's.
+extern "win64" fn inner(_name: *mut u16, _flags: u32, _parameter: isize) -> i32 {
+    unsafe { VISITS.fetch_add(10, Ordering::SeqCst) };
+    0
+}
+
+extern "win64" fn worker(argument: *mut u8) -> u32 {
+    let number = argument as usize as u32;
+    if unsafe { VISITS.fetch_add(1, Ordering::SeqCst) } != 0 {
+        WRONG.fetch_add(1, Ordering::SeqCst);
+        return 1;
+    }
+    GUARD.with(|_| ());
+    let mut values = Vec::new();
+    for i in 0..100 * (number + 1) {
+        values.push(i);
+    }
+    let mut sum = 0u64;
+    for value in &values {
+        sum += *value as u64;
+    }
+    SUM.fetch_add(sum, Ordering::SeqCst);
+    unsafe { EnumSystemLocalesEx(inner, 1, 0, core::ptr::null_mut()) };
+    if unsafe { VISITS.load(Ordering::SeqCst) } != 11 {
+        WRONG.fetch_add(1, Ordering::SeqCst);
+        return 2;
+    }
+    DONE.fetch_add(1, Ordering::SeqCst);
+    number + 100
+}
+
+fn start(number: usize) -> usize {
+    let handle = unsafe { CreateThread(core::ptr::null_mut(), 0, worker, number as *mut u8, 0, core::ptr::null_mut()) };
+    if handle == 0 {
+        println!("CreateThread failed");
+        std::process::exit(1);
+    }
+    handle
+}
+
+/// Waits for the thread and checks the value that the function returned, which `_enter` has to keep through its cleanup.
+fn finish(handle: usize, number: usize) {
+    let mut code = 0u32;
+    unsafe {
+        WaitForSingleObject(handle, 0xFFFF_FFFF);
+        GetExitCodeThread(handle, &mut code);
+        CloseHandle(handle);
+    }
+    if code != number as u32 + 100 {
+        WRONG.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn main() -> u8 {
+    // Values of the main thread's own, which no thread of Windows may see.
+    unsafe { VISITS.store(100, Ordering::SeqCst) };
+    let mut handles = Vec::new();
+    for number in 0..8usize {
+        handles.push(start(number));
+    }
+    let mut number = 0usize;
+    for handle in handles {
+        finish(handle, number);
+        number += 1;
+    }
+    for number in 0..400usize {
+        finish(start(number % 8), number % 8);
+    }
+    // The first eight, and then each number 50 times.
+    let mut expected = 0u64;
+    for number in 0..8u64 {
+        let count = 100 * (number + 1);
+        expected += 51 * (count * (count - 1) / 2);
+    }
+    println!(
+        "calls {} wrong {} dropped {} sum ok {} main thread local {}",
+        DONE.load(Ordering::SeqCst),
+        WRONG.load(Ordering::SeqCst),
+        DROPPED.load(Ordering::SeqCst),
+        SUM.load(Ordering::SeqCst) == expected,
+        unsafe { VISITS.load(Ordering::SeqCst) }
+    );
+    0
+}

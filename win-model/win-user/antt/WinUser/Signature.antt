@@ -1,0 +1,154 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- How a row of `Rows` describes one function: what the program must pass, what Windows may read and
+-- write, what it may answer, and what the call does to the process. Parameters count from 0.
+from Prim.Native.Nat use ℕ
+from WinUser.Api use Dll
+from WinUser.Bytes use Entry
+from std.Bool use Bool
+from std.List use List
+
+-- What the program passes for one parameter. It owns the bytes of a buffer for the whole call.
+pub data Arg : Type 0 where
+  num : (value : ℕ) → Arg
+  null : Arg
+  -- Bytes to read.
+  bytes : (contents : List ℕ) → Arg
+  -- Room to write, with nothing in it that Windows reads.
+  room : (size : ℕ) → Arg
+  -- Bytes to read and write.
+  cell : (contents : List ℕ) → Arg
+
+-- The length of a buffer in bytes.
+pub data Extent : Type 0 where
+  fixed : (bytes : ℕ) → Extent
+  -- As many items as a number says.
+  items : (param itemBytes : ℕ) → Extent
+  -- As many bytes as the 32-bit number that a parameter points to.
+  pointed : (param : ℕ) → Extent
+
+-- What a call that succeeds has written, from the start of the buffer. It may have written more, up
+-- to the end. A call that fails may have written anything there.
+pub data Fill : Type 0 where
+  whole : Fill
+  -- These bytes at least.
+  first : (bytes : ℕ) → Fill
+  -- As many items as the 32-bit number that it wrote for a parameter.
+  counted : (param itemBytes : ℕ) → Fill
+  -- As many bytes as the result.
+  result : Fill
+  -- If the result is less than this parameter, that many UTF-16 units, none zero, and a zero.
+  text : (param : ℕ) → Fill
+  -- A 32-bit number, at most this parameter.
+  atMost : (param : ℕ) → Fill
+  -- What a class of `GetFileInformationByHandleEx`, which this parameter names, always has.
+  info : (param : ℕ) → Fill
+  -- Nothing is promised.
+  perhaps : Fill
+
+-- What the table of handles must say of one that is passed.
+pub data Need : Type 0 where
+  -- A call of these on no handle (0 or all ones) is covered too: it fails.
+  io : Need
+  -- Anything but a socket.
+  kernel : Need
+  timer : Need
+  -- A timer or a thread.
+  waitable : Need
+  socket : Need
+  any : Need
+
+pub data Param : Type 0 where
+  below : (limit : ℕ) → Param
+  oneOf : (values : List ℕ) → Param
+  -- No bits but these.
+  flags : (mask : ℕ) → Param
+  -- Only a null pointer is covered.
+  null : Param
+  -- An address that Windows compares, reads or gives back, and not null.
+  address : Param
+  handle : (need : Need) → Param
+  -- Null, or `SECURITY_ATTRIBUTES` with no descriptor: it says whether a child inherits.
+  security : Param
+  -- UTF-16 with its zero.
+  text : Param
+  reads : (size : Extent) (optional : Bool) → Param
+  writes : (size : Extent) (fill : Fill) (optional : Bool) → Param
+  updates : (size : Extent) (fill : Fill) (optional : Bool) → Param
+  -- The entries of `WSAPoll`: as many as a parameter says. Windows writes only `revents`.
+  polled : (param : ℕ) → Param
+
+-- The answer, a number at its own width: the rest of `rax` means nothing.
+pub data Returns : Type 0 where
+  nothing : Returns
+  never : Returns
+  -- Any number below this. The call does not fail.
+  any : (limit : ℕ) → Returns
+  -- Not zero. The call does not fail.
+  nonzero : (limit : ℕ) → Returns
+  -- `bad` for a failure, else any other number below `limit`.
+  unless : (limit bad : ℕ) → Returns
+  -- `bad` for a failure, else one of these.
+  among : (values : List ℕ) (bad : ℕ) → Returns
+  -- `bad` for a failure, else a count that is at most this parameter.
+  count : (param bad : ℕ) → Returns
+  -- Zero, or else an error code, which `GetLastError` need not know.
+  code : Returns
+  -- `WAIT_OBJECT_0`, `WAIT_TIMEOUT` if this parameter is not `INFINITE`, or `WAIT_FAILED`.
+  wait : (param : ℕ) → Returns
+
+pub data Kind : Type 0 where
+  file pipe timer thread : Kind
+  -- What `GetStdHandle` gave.
+  standard : Kind
+  socket : Kind
+
+-- What the call does to the process. `State` says what is kept of it, and `Step` how.
+pub data Effect : Type 0 where
+  none : Effect
+  -- The result is a new handle. A child inherits it as the `security` parameter says.
+  opens : (kind : Kind) (security : ℕ) → Effect
+  -- As `opens` for a thread, which also starts one.
+  startsThread : Effect
+  -- Parameters 0 and 1 get new handles.
+  opensPipe : Effect
+  -- Parameter 3 gets a new handle for what parameter 1 names.
+  copies : Effect
+  closes closesSocket : Effect
+  -- `GetHandleInformation` and `SetHandleInformation`.
+  tellsFlags setsFlags : Effect
+  opensSocket accepts : Effect
+  startsWinsock stopsWinsock : Effect
+  allocates frees : Effect
+  -- The result is a block that the program gives back once.
+  lends takesBack : Effect
+  standard : Effect
+  -- The result is the same at every call.
+  constant : (key : ℕ) → Effect
+  -- What is written for parameter 0 is the same at every call.
+  constantOut : (key : ℕ) → Effect
+  ticks : Effect
+  tellsError setsError tellsSocketError : Effect
+  -- The process ends with this parameter.
+  ends : (param : ℕ) → Effect
+  polls : Effect
+
+-- What the program may read through a pointer that is the result.
+pub data Behind : Type 0 where
+  nothing text environment : Behind
+
+pub record Row : Type 0 where
+  pub dll : Dll
+  pub params : List Param
+  pub returns : Returns
+  pub effect : Effect
+  pub behind : Behind
+
+-- What Windows gives back.
+pub record Reply : Type 0 where
+  pub result : ℕ
+  -- For each parameter that was written, by its number, the bytes from the start of the buffer.
+  pub outputs : List (Entry (List ℕ))
+  -- What is behind a pointer that is the result (`Row.behind`).
+  pub behind : List ℕ

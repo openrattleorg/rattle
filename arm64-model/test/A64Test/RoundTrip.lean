@@ -36,6 +36,11 @@ theorem movkRoundTrip : decode (encode (.movK 31 43981 2)) = some (.movK 31 4398
 theorem ldrRoundTrip : decode (encode (.ldr 30 31 511)) = some (.ldr 30 31 511) := by decide
 theorem ldrRoundTrip0 : decode (encode (.ldr 0 1 0)) = some (.ldr 0 1 0) := by decide
 
+theorem ldrsbXRoundTrip : decode (encode (.ldrsb true 30 31 4095)) = some (.ldrsb true 30 31 4095) := by decide
+theorem ldrsbWRoundTrip : decode (encode (.ldrsb false 0 1 0)) = some (.ldrsb false 0 1 0) := by decide
+theorem ldrshXRoundTrip : decode (encode (.ldrsh true 30 31 4095)) = some (.ldrsh true 30 31 4095) := by decide
+theorem ldrshWRoundTrip : decode (encode (.ldrsh false 0 1 0)) = some (.ldrsh false 0 1 0) := by decide
+theorem ldrswRoundTrip : decode (encode (.ldrsw 30 31 4095)) = some (.ldrsw 30 31 4095) := by decide
 theorem strRoundTrip : decode (encode (.str 29 28 4095)) = some (.str 29 28 4095) :=
   by decide
 
@@ -59,9 +64,27 @@ theorem orrRegRoundTrip : decode (encode (.orrReg 0 31 0 0)) = some (.orrReg 0 3
 theorem eorRegRoundTrip : decode (encode (.eorReg 7 8 9 1)) = some (.eorReg 7 8 9 1) := by decide
 theorem andsRegRoundTrip : decode (encode (.andsReg 31 0 31 32)) = some (.andsReg 31 0 31 32) :=
   by decide
+theorem bicRegRoundTrip : decode (encode (.bicReg 30 31 0 63)) = some (.bicReg 30 31 0 63) :=
+  by decide
+theorem eonRegRoundTrip : decode (encode (.eonReg 0 30 31 0)) = some (.eonReg 0 30 31 0) :=
+  by decide
+theorem bicsRegRoundTrip : decode (encode (.bicsReg 31 0 30 63)) = some (.bicsReg 31 0 30 63) :=
+  by decide
 theorem bCondRoundTrip : decode (encode (.bCond 13 0x7FFFF)) = some (.bCond 13 0x7FFFF) := by decide
 theorem bCondRoundTrip0 : decode (encode (.bCond 0 0)) = some (.bCond 0 0) := by decide
 theorem cbzRoundTrip : decode (encode (.cbz 31 0x40000)) = some (.cbz 31 0x40000) := by decide
 theorem cbnzRoundTrip : decode (encode (.cbnz 30 0x3FFFF)) = some (.cbnz 30 0x3FFFF) := by decide
+
+theorem fmsubDoubleRoundTrip : decode (encode (.fmsub true 1 2 3 31)) =
+    some (.fmsub true 1 2 3 31) := by decide
+theorem fmsubSingleRoundTrip : decode (encode (.fmsub false 31 30 29 4)) =
+    some (.fmsub false 31 30 29 4) := by decide
+theorem fnmaddDoubleRoundTrip : decode (encode (.fnmadd true 1 2 3 31)) =
+    some (.fnmadd true 1 2 3 31) := by decide
+theorem fnmaddSingleRoundTrip : decode (encode (.fnmadd false 31 30 29 4)) =
+    some (.fnmadd false 31 30 29 4) := by decide
+
+theorem fcmpeRoundTrip : decode (encode (.fcmpe true 1 2)) = some (.fcmpe true 1 2) := by decide
+theorem fcselRoundTrip : decode (encode (.fcsel true 1 2 3 0)) = some (.fcsel true 1 2 3 0) := by decide
 
 end A64Test

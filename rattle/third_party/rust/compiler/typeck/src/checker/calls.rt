@@ -147,7 +147,14 @@ impl<'src> Checker<'src> {
             _ if let Some(ty) = item.constant_ty() => {
                 (ExprKind::Const(id, self.cx.add_types(arguments)), ty)
             }
+            ItemKind::Function(it) if it.is_address() => {
+                return self.foreign_static(span, item, it, arguments);
+            }
             ItemKind::Function(it) => return self.function_pointer(span, item, it, arguments),
+            // `static mut` is not allowed in a constant, as in Rust.
+            ItemKind::Static(_) if self.is_constant && self.is_mutable_static(item) => {
+                return self.reject(span, Error::MutableStaticInConstant);
+            }
             ItemKind::Static(ty) => (ExprKind::Static(id), *ty),
             // Safe code could use the constant, and keep it beyond the thread.
             ItemKind::ThreadLocal(_) if self.is_constant => {
@@ -171,7 +178,81 @@ impl<'src> Checker<'src> {
         if matches!(kind, ExprKind::Const(..)) {
             self.cx.keep_constant(expr);
         }
+        if matches!(kind, ExprKind::Static(_)) && self.is_mutable_static(item) {
+            return self.mutable_static(span, expr);
+        }
         expr
+    }
+
+    /// A `static mut X: T` is a static of type `UnsafeCell<T>`. No other static has that type,
+    /// since a static's type has to be `Sync`.
+    pub(super) fn is_mutable_static(&self, item: &Item) -> bool {
+        let &ItemKind::Static(ty) = item.kind() else {
+            return false;
+        };
+        match self.cx.lang(LangItem::UnsafeCell) {
+            Some(cell) => item.own_table().head_at(ty) == Head::Named(cell),
+            None => false,
+        }
+    }
+
+    /// `X` for a `static mut`: `*UnsafeCell::raw_get(&raw const X)`. The cell's field is private to
+    /// `core`, so this calls it. Naming it needs `unsafe`, unless it is all that `&raw const` or
+    /// `&raw mut` borrows, as in Rust.
+    fn mutable_static(&mut self, span: Span, cell: Expr) -> Expr
+        requires { HasExpr self.old.cx cell }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if self.raw_path.take() != Some(span) {
+            self.require_unsafe(span);
+        }
+        let Some(raw_get) = self.cx.lang(LangItem::UnsafeCellRawGet) else {
+            return self.reject(span, Error::MissingLangItem);
+        };
+        let (cell_ty, inner) = (self.cx.ty(cell), self.cx.child(self.cx.ty(cell), 0));
+        let shared = self.cx.make(Head::Pointer { is_mutable: false }, &[], &[cell_ty]);
+        let address = self.cx.add(ExprKind::Address(cell), shared, span);
+        let unique = self.cx.make(Head::Pointer { is_mutable: true }, &[], &[inner]);
+        let callee = Callee::Item(raw_get, self.cx.add_types(&[inner]));
+        let operands = self.cx.add_exprs(&[address]);
+        let pointer = self.cx.add(ExprKind::Call(callee, operands), unique, span);
+        self.cx.add(ExprKind::Deref(pointer), inner, span)
+    }
+
+    /// `X` for a static of an `extern "C"` block, whose item is a function that gives its address. It needs
+    /// `unsafe` as a `static mut` does, unless it is declared `safe`.
+    fn foreign_static(
+        &mut self,
+        span: Span,
+        item: &Item,
+        getter: &Signature,
+        arguments: &[Ty],
+    ) -> Expr
+        requires {
+            HasItem self.old.cx item.now
+            × Has item.now.table getter.now.ty
+            × HasTys self.old.cx arguments.now
+            × HasFunction self.old.cx item.now.path.id
+            × AreEnough item.now arguments.now
+        }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if self.is_constant {
+            return self.reject(span, Error::MutableStaticInConstant);
+        }
+        let table = item.own_table();
+        if self.raw_path.take() != Some(span) && is_unsafe(table.head_at(getter.ty())) {
+            self.require_unsafe(span);
+        }
+        let Some(&declared) = table.children_at(getter.ty()).first() else {
+            return self.reject(span, Error::Internal);
+        };
+        let pointer_ty = self.instantiate(span, item, declared, arguments);
+        let inner = self.cx.child(pointer_ty, 0);
+        let callee = Callee::Item(item.id(), self.add_instance(item, arguments));
+        let operands = self.cx.add_exprs(&[]);
+        let pointer = self.cx.add(ExprKind::Call(callee, operands), pointer_ty, span);
+        self.cx.add(ExprKind::Deref(pointer), inner, span)
     }
 
     fn inherited_lifetimes(&self, owner: types::Owner) -> u32 {
@@ -365,6 +446,10 @@ impl<'src> Checker<'src> {
         let (ItemKind::Function(declared), None) = (function.kind(), function.constant()) else {
             return None;
         };
+        // A call of a foreign static calls the pointer that it holds.
+        if declared.is_address() {
+            return None;
+        }
         self.refuse_naming(site.span, function);
         let written = self.cx.instance_as_written(id, types);
         self.follow_sole_bound(function, types);

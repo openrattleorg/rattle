@@ -1,0 +1,176 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `Sha256::update`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Update {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.sha256.crate.needs {𝓁} as needs
+from Rattle.sha256.crate.proofs.Message use
+    block-of-front, hash-next, update-ends, update-fills, update-keeps
+from Rattle.sha256.specs use H0, Holds, compress, hash_blocks
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Traits.Cmp use by_tests, is_lt, least, nat_cmp
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    drop, drop-drop, length, length-append, length-drop, length-eq-zero_iff, length-take_of_le, take,
+    take-append-drop, take-length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `usize::min`, as core states it: the smaller of the two.
+least-by : (x y : ℕ) (b c : Bool) → ltb y x ≡ b → ltb x y ≡ c
+    → ((y < x) × (least nat_cmp x y ≡ y)) ⊎ ((x ≤ y) × (least nat_cmp x y ≡ x))
+least-by x y true c below _ =
+    inl ((ltb-eq-true_iff y x).0 below, ap (λ v. cond (is_lt (some (by_tests v (ltb x y)))) y x) below)
+least-by x y false true above other =
+    inr ((ltb-eq-false_iff y x).0 above,
+      ap (λ v. cond (is_lt (some (by_tests v (ltb x y)))) y x) above
+      ∙ ap (λ v. cond (is_lt (some (by_tests false v))) y x) other)
+least-by x y false false above other =
+    inr ((ltb-eq-false_iff y x).0 above,
+      ap (λ v. cond (is_lt (some (by_tests v (ltb x y)))) y x) above
+      ∙ ap (λ v. cond (is_lt (some (by_tests false v))) y x) other)
+
+least-is : (x y : ℕ) → (least nat_cmp x y ≤ x) × (least nat_cmp x y ≤ y) × ((least nat_cmp x y ≡ x) ⊎ (least nat_cmp x y ≡ y))
+least-is x y = elim (least-by x y (ltb y x) (ltb x y) refl refl) [
+  | inl less ↦ (omega (less.0, less.1), omega (less.1), inr less.1)
+  | inr more ↦ (omega (more.1), omega (more.0, more.1), inl more.1)
+]
+
+-- The first whole block of the data after the buffer's bytes is next.
+pub impl-Sha256-update-loop-block-init : needs.impl-Sha256-update-loop-block-init-goal
+impl-Sha256-update-loop-block-init known =
+    let D1 = known.if-not-is_empty.data.now in
+    let E = length D1 - length D1 % 64 in
+    let cut = known.chunks_exact-blocks.ensures.value in
+    let rest = known.chunks_exact-blocks.result.chunks.rest in
+    let lenR : length rest ≡ E = ap length cut.1 ∙ length-take_of_le E D1 omega in
+    let none : E - length rest ≡ 0 = omega (lenR) in
+    (cut.2, omega (lenR), omega (lenR), rw none cut.1, omega (lenR), rw none refl)
+
+-- One more whole block of the data.
+pub impl-Sha256-update-loop-block-preserved : needs.impl-Sha256-update-loop-block-preserved-goal
+impl-Sha256-update-loop-block-preserved known =
+    let D1 = known.if-not-is_empty.data.now in
+    let S1 = known.if-not-is_empty.self-state in
+    let E = length D1 - length D1 % 64 in
+    let old = known.loop-block.block-iterator.chunks in
+    let new = known.borrow-next.new.chunks in
+    let inv = known.loop-block.invariant in
+    let step = (rw known.in-Some.is at known.next.ensures.value.lower).0 in
+    let d = E - length old.rest in
+    let cut : new.rest ≡ drop 64 old.rest = step.2.0 ∙ ap (λ s. drop s old.rest) inv.0 in
+    let enough : 64 ≤ length old.rest = omega (inv.1, step.0) in
+    let shorter : length new.rest ≡ length old.rest - 64 = ap length cut ∙ length-drop 64 old.rest in
+    let further : E - length new.rest ≡ d + 64 = omega (shorter, enough, inv.2) in
+    let block : known.in-Some.field-0.now ≡ take 64 (drop d D1) =
+        step.1 ∙ ap (λ s. take s old.rest) inv.0 ∙ ap (take 64) inv.3 ∙ block-of-front D1 d E (omega (enough, inv.2)) in
+    (step.2.1 ∙ inv.0,
+      omega (shorter, inv.1, enough),
+      omega (shorter, inv.2),
+      cut ∙ ap (drop 64) inv.3 ∙ drop-drop 64 d (take E D1) ∙ ap (λ k. drop k (take E D1)) (sym further),
+      omega (further, inv.4),
+      known.compress256-2.ensures.value
+      ∙ ap (λ h. compress h known.in-Some.field-0.now) inv.5
+      ∙ ap (compress (hash_blocks S1 D1 (d / 64))) block
+      ∙ hash-next S1 D1 d (E - length new.rest) inv.4 further)
+
+-- A piece that leaves the block in the buffer unfinished.
+pub impl-Sha256-update-returns-then-len-lt64 : needs.impl-Sha256-update-returns-then-len-lt64-goal
+impl-Sha256-update-returns-then-len-lt64 known m holds =
+    let D = known.args.data.now in
+    let S0 = known.args.self.old.state in
+    let B0 = known.args.self.old.buf in
+    let L0 = known.args.self.old.len in
+    let t = known.min-take.result in
+    let r : known.len-then-not-is_empty-2.result ≡ length B0 = known.len-then-not-is_empty-2.ensures.value in
+    let dl : known.len-then-not-is_empty.result ≡ length D = known.len-then-not-is_empty.ensures.value in
+    let pick = least-is known.len-then-not-is_empty.result (64 - known.len-then-not-is_empty-2.result) in
+    let tl = known.min-take.ensures.value in
+    let taken : known.checked_subslice.result.now ≡ take t D = known.checked_subslice.ensures.picks in
+    let buf1 : known.borrow-extend_from_slice.new ≡ B0 ++ take t D =
+        equal_appends known.extend_from_slice.ensures.value ∙ ap (B0 ++◌) taken in
+    let tD : t ≤ length D = omega (tl, pick.0, dl) in
+    let len1 : known.len-then-not-is_empty-3.result ≡ length B0 + t =
+        known.len-then-not-is_empty-3.ensures.value ∙ ap length buf1 ∙ length-append B0 (take t D)
+        ∙ ap (length B0 +◌) (length-take_of_le t D tD) in
+    let small : length B0 + t < 64 = omega (len1, known.if-len-lt64.is) in
+    let all : t ≡ length D = elim pick.2 [
+      | inl e ↦ tl ∙ e ∙ dl
+      | inr e ↦ absurd (omega (tl, e, small, r))
+    ] in
+    let buf-is : known.borrow-extend_from_slice.new ≡ B0 ++ D =
+        buf1 ∙ ap (λ k. B0 ++ take k D) all ∙ ap (B0 ++◌) (take-length D) in
+    let len-is : known.add-len.result ≡ L0 + length D = omega (known.add-len.ensures.value, known.len.ensures.value) in
+    subst (λ s. Holds s.state s.buf s.len (m ++ D)) (sym known.end-self)
+      (rw (buf-is, len-is) (update-keeps m D S0 B0 L0 holds (omega (small, all))))
+
+-- Any other piece.
+pub impl-Sha256-update-returns : needs.impl-Sha256-update-returns-goal
+impl-Sha256-update-returns known m holds =
+    let D = known.args.data.now in
+    let S0 = known.args.self.old.state in
+    let B0 = known.args.self.old.buf in
+    let L0 = known.args.self.old.len in
+    let D1 = known.if-not-is_empty.data.now in
+    let S1 = known.if-not-is_empty.self-state in
+    let B1 = known.if-not-is_empty.self-buf in
+    let E = length D1 - length D1 % 64 in
+    let q = length m / 64 in
+    let lenB : length B0 ≡ length m - 64 * q = ap length holds.1 ∙ length-drop (64 * q) m in
+    let ended = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    let inv = known.loop-block.invariant in
+    let all : E - length known.loop-block.block-iterator.chunks.rest ≡ E = omega (ended.0) in
+    let state2 : known.loop-block.self-state ≡ hash_blocks S1 D1 (E / 64) =
+        inv.5 ∙ ap (λ k. hash_blocks S1 D1 (k / 64)) all in
+    let rem : known.remainder.result.now ≡ drop E D1 =
+        known.remainder.ensures.value ∙ known.chunks_exact-blocks.ensures.value.3 in
+    let buf2 : known.borrow-extend_from_slice-2.new ≡ B1 ++ drop E D1 =
+        equal_appends known.extend_from_slice-2.ensures.value ∙ ap (B1 ++◌) rem in
+    let after : (A : List ℕ) × (a : ℕ) × (m ++ D ≡ A ++ D1) × (length A ≡ 64 * a) × (S1 ≡ hash_blocks H0 A a)
+        × (B1 ≡ []) =
+      elim known.if-not-is_empty.branch [
+        | inl way ↦
+            let t = way.min-take.result in
+            let r : way.len-then-not-is_empty-2.result ≡ length B0 = way.len-then-not-is_empty-2.ensures.value in
+            let dl : way.len-then-not-is_empty.result ≡ length D = way.len-then-not-is_empty.ensures.value in
+            let pick = least-is way.len-then-not-is_empty.result (64 - way.len-then-not-is_empty-2.result) in
+            let tl = way.min-take.ensures.value in
+            let taken : way.checked_subslice.result.now ≡ take t D = way.checked_subslice.ensures.picks in
+            let buf1 : way.borrow-extend_from_slice.new ≡ B0 ++ take t D =
+                equal_appends way.extend_from_slice.ensures.value ∙ ap (B0 ++◌) taken in
+            let tD : t ≤ length D = omega (tl, pick.0, dl) in
+            let len1 : way.len-then-not-is_empty-3.result ≡ length B0 + t =
+                way.len-then-not-is_empty-3.ensures.value ∙ ap length buf1 ∙ length-append B0 (take t D)
+                ∙ ap (length B0 +◌) (length-take_of_le t D tD) in
+            let full : length B0 + t ≡ 64 = omega (len1, way.if-len-lt64.is, tl, pick.1, r) in
+            let block : way.deref.result.now ≡ B0 ++ take t D = way.deref.ensures.value ∙ buf1 in
+            let S1-is : S1 ≡ hash_blocks H0 (m ++ take t D) (suc q) =
+                way.self-state-is ∙ way.compress256.ensures.value ∙ ap (compress S0) block
+                ∙ update-fills m D S0 B0 L0 t holds full tD in
+            let D1-is : D1 ≡ drop t D = ap (λ s. s.now) way.data-is ∙ way.checked_subslice-data.ensures.picks in
+            let joined : m ++ D ≡ (m ++ take t D) ++ D1 =
+                ap (m ++◌) (sym (take-append-drop t D)) ∙ sym (append_assoc m (take t D) (drop t D))
+                ∙ ap ((m ++ take t D) ++◌) (sym D1-is) in
+            let lenA : length (m ++ take t D) ≡ 64 * suc q =
+                omega (length-append m (take t D), length-take_of_le t D tD, lenB, full) in
+            (m ++ take t D, suc q, joined, lenA, S1-is, way.self-buf-is ∙ way.clear.ensures.empties)
+        | inr way ↦
+            let empty : length B0 ≡ 0 =
+                (eqb-eq-true_iff (length B0) 0).0 (sym known.is_empty.ensures.value ∙ way.if-not-is_empty.is) in
+            let whole-blocks : length m ≡ 64 * q = omega (empty, lenB) in
+            let D1-is : D1 ≡ D = ap (λ s. s.now) way.data-is in
+            (m, q, ap (m ++◌) (sym D1-is), whole-blocks, way.self-state-is ∙ holds.0,
+              way.self-buf-is ∙ (length-eq-zero_iff B0).0 empty)
+      ] in
+    let ends = update-ends m D after.0 D1 S1 after.1 after.2 after.3 after.4 in
+    let len-is : known.add-len.result ≡ length (m ++ D) =
+        omega (known.add-len.ensures.value, known.len.ensures.value, holds.2, length-append m D) in
+    subst (λ s. Holds s.state s.buf s.len (m ++ D)) (sym known.end-self)
+      (state2 ∙ ends.0, buf2 ∙ ap (◌++ drop E D1) after.5 ∙ ends.1, len-is)

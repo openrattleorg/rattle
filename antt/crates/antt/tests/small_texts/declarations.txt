@@ -565,12 +565,10 @@ in_branches i j = s (unfold two in two)
 abbrev support : (i j : 𝕀) → [ i = 0 ∨ j = 1 ] → N
 support i j = [ i = 0 ↦ unfold two in two | j = 1 ↦ unfold two in two ]
 
--- rejected NotYetSupported unfold-in-uses-a-recursive-call
 call_by_let : N → N
 call_by_let z = z
 call_by_let (s n) = let r = call_by_let n in unfold two in r
 
--- rejected NotYetSupported unfold-in-uses-a-recursive-call
 call_inside : N → N
 call_inside z = z
 call_inside (s n) = unfold two in call_inside n
@@ -1157,3 +1155,114 @@ by_simp x y z e t = simp e at (left _ _ t)
 -- rejected RewriteUndetermined rw-what-it-rewrites-is-not-determined
 wrong : (x y z : B) → Path B y z → Tag (and x y) → Tag z
 wrong x y z e t = rw e at (left _ _ t)
+=== 26/antt-project.json
+{"name": "x", "src": "."}
+=== 26/Lib.antt
+data N : Type 0 where
+  z : N
+  s : N → N
+
+data Eq (A : Type 0) (x : A) : A → Type 0 where
+  rfl : Eq A x x
+
+two : N
+two = s (s z)
+
+plus : N → N → N
+plus z m = m
+plus (s n) m = s (plus n m)
+
+abbrev cong_s : (a b : N) → Eq N a b → Eq N (s a) (s b)
+cong_s a b e = elim e as (λ c _. Eq N (s a) (s c)) [ rfl ↦ rfl ]
+
+plus_z : (n : N) → Eq N (plus n z) n
+plus_z z = unfold plus in rfl
+plus_z (s n) = unfold plus in cong_s (plus n z) n (plus_z n)
+
+twice : N → N
+twice z = z
+twice (s n) = unfold plus in plus (twice n) (twice n)
+
+deep : N → N
+deep z = z
+deep (s z) = z
+deep (s (s n)) = unfold two in plus (deep n) (deep (s n))
+
+nested : N → N
+nested z = z
+nested (s n) = unfold two in plus (unfold plus in plus z (nested n)) (nested n)
+
+mutual
+  even : N → N
+  even z = s z
+  even (s n) = unfold two in odd n
+
+  odd : N → N
+  odd z = z
+  odd (s n) = unfold plus in plus z (even n)
+
+opened : N → N
+opened z = z
+opened (s n) = unfold plus in plus (s z) (opened n)
+
+opened_two : Eq N (opened two) two
+unfolding opened plus two
+opened_two = rfl
+
+-- rejected TypeMismatch
+opened_shut : Eq N (opened two) two
+unfolding opened two
+opened_shut = rfl
+
+-- rejected TypeMismatch
+wrong : (n : N) → Eq N (plus n z) n
+wrong z = unfold plus in rfl
+wrong (s n) = unfold plus in wrong n
+
+-- rejected TypeMismatch
+wrong_type : (n : N) → Eq N (plus n z) n
+wrong_type z = unfold plus in rfl
+wrong_type (s n) = unfold plus in cong_s n n (wrong_type n)
+
+leans : N → N
+leans z = z
+leans (s n) = let r = leans n in unfold two in let e : Eq N r (leans n) = rfl in r
+
+under_a_binder : N → N → N
+under_a_binder z = λ m. m
+under_a_binder (s n) = unfold two in λ m. under_a_binder n m
+
+in_a_case : N → N → N
+in_a_case z = λ m. m
+in_a_case (s n) = unfold plus in λ m. elim m [ z ↦ z | s k ↦ plus z (in_a_case n k) ]
+
+through_its_type : N → N
+through_its_type z = z
+through_its_type (s n) = let e : Eq N (through_its_type n) (through_its_type n) = rfl in unfold plus in let d : Eq N (through_its_type n) (plus z (through_its_type n)) = e in z
+
+under_a_binder_two : (m : N) → Eq N (under_a_binder two m) m
+unfolding under_a_binder two
+under_a_binder_two m = rfl
+
+-- rejected NotYetSupported unfold-in-uses-a-recursive-call
+in_the_type_of_a_variable : N → N
+in_the_type_of_a_variable z = z
+in_the_type_of_a_variable (s n) = let g : Eq N (in_the_type_of_a_variable n) z → N = λ e. unfold plus in (let d : Eq N (in_the_type_of_a_variable n) (plus z z) = e in z) in z
+
+-- rejected TypeMismatch
+leans_too_far : N → N
+leans_too_far z = z
+leans_too_far (s n) = let r = leans_too_far n in unfold plus in let e : Eq N r (s (leans_too_far n)) = rfl in r
+
+-- rejected NotStructural
+not_smaller : N → N → N
+not_smaller z = λ m. m
+not_smaller (s n) = unfold plus in λ m. not_smaller m n
+
+-- rejected Scope
+in_a_where_function : N → N
+in_a_where_function z = z
+in_a_where_function (s n) = g z
+  where
+    g : N → N
+    g x = unfold plus in plus x (in_a_where_function n)

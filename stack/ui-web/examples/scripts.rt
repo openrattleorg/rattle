@@ -1,0 +1,89 @@
+// Runs JavaScript from Rust and talks to it (ui_web::script). "Ask" runs a
+// snippet that returns 6 * 7. "Count" runs one that sends 1, 2 and 3, then
+// waits for the app's reply to 3 and returns it. "Fail" throws. "Again" runs two
+// snippets on one channel in one event. Every answer is logged in
+// a list; the browser test (stack/ui-web/tests.js) reads that list.
+
+#![dialect(Rust)]
+
+use json::Value;
+use ui::element::{Element, Node};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+use ui_web::script::{post, run};
+
+struct Scripts;
+
+// The app answers 3 while the snippet still waits: the reply is held
+// until the snippet sets onmessage.
+// It yields first, so an earlier snippet on the channel can end meanwhile.
+const COUNT: &str = "for (let i = 0; i < 5; i++) await null;
+channel.send(1); channel.send(2); channel.send(3);
+await null;
+return await new Promise(done => { channel.onmessage = done; });";
+
+fn button(label: &str, handler: &str) -> Element {
+    let node = Node::new("button").unwrap().attr("data-on-click", handler).unwrap();
+    Element::node(node.attr("id", handler).unwrap().child(Element::text(label)).unwrap())
+}
+
+impl App for Scripts {
+    type State = Vec<String>;
+    type Msg = ();
+
+    fn update(_: &mut Vec<String>, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(log: &mut Vec<String>, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let failed = match (name, event) {
+            ("ask", _) => run("sum", "return 6 * 7;").err(),
+            ("count", _) => run("count", COUNT).err(),
+            ("fail", _) => run("sum", "throw new Error('nope');").err(),
+            // The first snippet ends after the second took the channel:
+            // the reply to 3 must still reach the second.
+            ("again", _) => run("count", "return 'early';").and_then(|()| run("count", COUNT)).err(),
+            (_, Event::Custom { name: channel, detail }) => {
+                log.push(format!("{channel} {detail}"));
+                let three = json::decode(detail).ok().and_then(|d| d.get("message").and_then(Value::as_f64)) == Some(3.0);
+                if channel == "count" && three { post("count", Value::String("thanks".into())).err() } else { None }
+            }
+            _ => None,
+        };
+        if let Some(error) = failed {
+            log.push(format!("{error:?}"));
+        }
+    }
+
+    fn view(log: &Vec<String>) -> Element {
+        let mut list = Node::new("ol").unwrap();
+        for line in log {
+            list = list.child(Element::node(Node::new("li").unwrap().child(Element::text(line)).unwrap())).unwrap();
+        }
+        let root = Node::new("div")
+            .unwrap()
+            .attr("data-on-sum", "answer")
+            .unwrap()
+            .attr("data-on-count", "answer")
+            .unwrap();
+        Element::node(
+            root.child(button("Ask", "ask"))
+                .unwrap()
+                .child(button("Count", "count"))
+                .unwrap()
+                .child(button("Fail", "fail"))
+                .unwrap()
+                .child(button("Again", "again"))
+                .unwrap()
+                .child(Element::node(list))
+                .unwrap(),
+        )
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    ui_web::start::<Scripts>(Vec::new())
+}

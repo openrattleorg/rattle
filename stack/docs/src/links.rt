@@ -1,0 +1,275 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where a path in a doc comment leads. Pure: the modules of the crate in,
+//! addresses of its own pages out.
+//!
+//! A path is read from the module that the comment is in, as rustdoc reads
+//! it: `crate`, `self`, `super` and `Self` work, and `f()` or `fn@f` names the
+//! function where another item has the same name. A path that names nothing,
+//! or two things, gives no address, and the page shows the text as written.
+//!
+//! A `pub use` is resolved to where it is written: its target is followed
+//! through more re-exports until a definition is found, and a circle gives
+//! no address.
+
+use std::collections::BTreeMap;
+
+use crate::page;
+use crate::source::{Item, Module};
+
+#[derive(Debug, Default, Clone)]
+struct CrateLinks {
+    targets: BTreeMap<String, Vec<(String, String)>>,
+    uses: BTreeMap<String, String>,
+}
+
+/// Every module and item of one or more crates by its path inside the
+/// crate, each with its kind and address, and every re-export by the path
+/// it names.
+#[derive(Debug, Default)]
+pub struct Links {
+    crates: BTreeMap<String, CrateLinks>,
+}
+
+/// Where a doc comment is: the crate, the module, and the type that `Self`
+/// names.
+pub struct Place<'a> {
+    pub links: &'a Links,
+    pub krate: &'a str,
+    pub module: &'a [String],
+    pub owner: Option<&'a str>,
+}
+
+impl Links {
+    /// One crate.
+    pub fn new(krate: &str, modules: &[(Vec<String>, Module)]) -> Links {
+        Self::from_crates(&[(krate, modules)])
+    }
+
+    /// One or more crates.
+    pub fn from_crates(crates: &[(&str, &[(Vec<String>, Module)])]) -> Links {
+        let mut links = Links::default();
+        for (krate, modules) in crates {
+            let entry = links.crates.entry((*krate).to_string()).or_default();
+            for (path, module) in *modules {
+                let file = page::file_name(krate, path);
+                entry.add(path.join("::"), "mod", file.clone());
+                for item in page::items(module) {
+                    let mut full = path.clone();
+                    full.push(item.name.clone());
+                    let key = full.join("::");
+                    if item.kind == "use" {
+                        entry.uses.insert(key.clone(), item.target.clone());
+                    }
+                    entry.add(key, &item.kind, format!("{file}#{}", page::anchor(item)));
+                }
+            }
+        }
+        links
+    }
+}
+
+impl CrateLinks {
+    fn add(&mut self, path: String, kind: &str, href: String) {
+        let at = self.targets.entry(path).or_default();
+        // One item written twice, for two targets, is one place on the page.
+        if !at.iter().any(|(_, old)| *old == href) {
+            at.push((kind.to_string(), href));
+        }
+    }
+}
+
+fn pick<'a>(found: &'a [(String, String)], kinds: &[&str]) -> Option<&'a (String, String)> {
+    let mut fitting = found.iter().filter(|(kind, _)| kinds.is_empty() || kinds.contains(&kind.as_str()));
+    match (fitting.next(), fitting.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    }
+}
+
+/// The kinds that `WORD@` before a path allows, or `None` if it is no such word.
+fn kinds_of(word: &str) -> Option<&'static [&'static str]> {
+    Some(match word {
+        "fn" | "function" | "method" => &["fn"],
+        "struct" => &["struct"],
+        "enum" => &["enum"],
+        "trait" => &["trait"],
+        "const" | "constant" => &["const"],
+        "static" => &["static"],
+        "mod" | "module" => &["mod"],
+        "type" => &["struct", "enum", "trait", "type", "mod"],
+        "value" => &["fn", "const", "static"],
+        _ => return None,
+    })
+}
+
+fn is_name(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_alphabetic() || c == '_') && word.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Resolves a path from within a module. Returns (crate_name_to_use, key_inside_crate)
+/// when the path points at a known crate, or (current_crate, key) for a local path.
+/// `crate_name` is only returned for an explicit `crate_name::...` external reference.
+fn resolve_in(krate: &str, module: &[&str], known: &BTreeMap<String, CrateLinks>, text: &str) -> Option<(String, String)> {
+    let mut words: Vec<&str> = text.split("::").collect();
+    if words.is_empty() || !words.iter().all(|w| is_name(w) || *w == "*" ) {
+        return None;
+    }
+    if words.iter().enumerate().any(|(i, w)| *w == "*" && i + 1 != words.len()) {
+        return None;
+    }
+    let mut base: Vec<String> = module.iter().map(|s| s.to_string()).collect();
+    let mut target_crate = krate.to_string();
+    match words.first().copied() {
+        Some("crate") => {
+            base.clear();
+            words.remove(0);
+        }
+        Some("self") => {
+            words.remove(0);
+        }
+        Some("super") => {
+            while words.first() == Some(&"super") {
+                base.pop()?;
+                words.remove(0);
+            }
+        }
+        Some(first) if known.contains_key(first) && first != krate => {
+            target_crate = first.to_string();
+            base.clear();
+            words.remove(0);
+        }
+        _ => {}
+    }
+    // After crate/self/super, another leading super may remain.
+    while words.first() == Some(&"super") {
+        base.pop()?;
+        words.remove(0);
+    }
+    let mut full = base;
+    for w in &words {
+        if *w == "super" || *w == "self" || *w == "crate" {
+            return None;
+        }
+        full.push((*w).to_string());
+    }
+    if full.is_empty() && target_crate == krate {
+        // points to crate root
+        return Some((target_crate, String::new()));
+    }
+    Some((target_crate, full.join("::")))
+}
+
+impl Place<'_> {
+    /// The address of what `text` names from here.
+    pub fn href(&self, text: &str) -> Option<String> {
+        let (mut kinds, mut path): (&[&str], &str) = match text.split_once('@') {
+            Some((word, path)) => (kinds_of(word)?, path),
+            None => (&[], text),
+        };
+        if let Some(function) = path.strip_suffix("()") {
+            path = function;
+            if kinds.is_empty() {
+                kinds = &["fn"];
+            }
+        }
+        let mut words: Vec<&str> = path.split("::").collect();
+        if words.is_empty() || !words.iter().all(|w| is_name(w)) {
+            return None;
+        }
+        let mut base: Vec<&str> = self.module.iter().map(|m| m.as_str()).collect();
+        let mut krate = self.krate.to_string();
+        match words[0] {
+            "crate" => {
+                base.clear();
+                words.remove(0);
+            }
+            "self" => {
+                words.remove(0);
+            }
+            "Self" => words[0] = self.owner?,
+            "super" => {
+                while words.first() == Some(&"super") {
+                    base.pop()?;
+                    words.remove(0);
+                }
+            }
+            first if self.links.crates.contains_key(first) && first != self.krate => {
+                krate = first.to_string();
+                base.clear();
+                words.remove(0);
+            }
+            _ => {}
+        }
+        while words.first() == Some(&"super") {
+            base.pop()?;
+            words.remove(0);
+        }
+        base.extend(words);
+        let key = base.join("::");
+        let data = self.links.crates.get(&krate)?;
+        let found = data.targets.get(&key)?;
+        let mut fitting = found.iter().filter(|(kind, _)| kinds.is_empty() || kinds.contains(&kind.as_str()));
+        match (fitting.next(), fitting.next()) {
+            (Some((_, href)), None) => Some(href.clone()),
+            _ => None,
+        }
+    }
+
+    /// The address of the definition a `pub use` target points to, if it can
+    /// be resolved within the known crates.
+    pub fn use_href(&self, target: &str) -> Option<String> {
+        let module: Vec<&str> = self.module.iter().map(|s| s.as_str()).collect();
+        self.links.resolve_use(self.krate, &module, target)
+    }
+}
+
+impl Links {
+    /// Resolves a `pub use` target to the definition it was written as.
+    pub fn resolve_use(&self, krate: &str, module: &[&str], target: &str) -> Option<String> {
+        let mut krate = krate.to_string();
+        let mut base: Vec<String> = module.iter().map(|s| s.to_string()).collect();
+        let mut path = target.to_string();
+        for _ in 0..64 {
+            let (next_krate, key) = resolve_in(&krate, &base.iter().map(|s| s.as_str()).collect::<Vec<_>>(), &self.crates, &path)?;
+            // A glob names the module itself.
+            if key == "*" || key.ends_with("::*") {
+                let module_key = if key == "*" { String::new() } else { key.trim_end_matches("::*").to_string() };
+                let data = self.crates.get(&next_krate)?;
+                let found = data.targets.get(&module_key)?;
+                return pick(found, &[]).map(|(_, h)| h.clone());
+            }
+            let data = self.crates.get(&next_krate)?;
+            // Prefer a real definition over a re-export.
+            if let Some(found) = data.targets.get(&key) {
+                let defs: Vec<_> = found.iter().filter(|(k, _)| k != "use").cloned().collect();
+                if let Some((_, href)) = pick(&defs, &[]) {
+                    return Some(href.clone());
+                }
+            }
+            // Follow a re-export chain.
+            let next = data.uses.get(&key)?.clone();
+            krate = next_krate;
+            // Resolve the next target relative to the module that declared this re-export.
+            let declaring_module = match key.rfind("::") {
+                Some(pos) => key[..pos].split("::").map(|s| s.to_string()).collect(),
+                None => Vec::new(),
+            };
+            let abs = next == "crate" || next.starts_with("crate::")
+                || self.crates.keys().any(|c| next == c.as_str() || next.starts_with(&format!("{c}::")));
+            base = if abs { Vec::new() } else { declaring_module };
+            path = next;
+        }
+        None
+    }
+}
+
+/// The type that `Self` names in the doc of `item`.
+pub fn owner(item: &Item) -> Option<&str> {
+    match item.name.split_once("::") {
+        Some((ty, _)) => Some(ty),
+        None if matches!(item.kind.as_str(), "struct" | "enum" | "trait" | "type") => Some(&item.name),
+        None => None,
+    }
+}

@@ -1,0 +1,49 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of the loop that xors U_j into T, one byte at a time, through `t.iter_mut().zip(u.iter())`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Xor {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.pbkdf2.crate.needs {𝓁} as needs
+from Rattle.pbkdf2.specs use xor
+from native.List use length, length-append
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Two more bytes at the end of two strings of one length: their xor is at the end of the xor.
+pub xor-snoc : (a b : List ℕ) (x y : ℕ)
+    → length a ≡ length b
+    → xor (a ++ [ x ]) (b ++ [ y ]) ≡ xor a b ++ [ bit_xor x y ]
+unfolding xor
+xor-snoc [] [] x y _ = refl
+xor-snoc (p ∷ a) (q ∷ b) x y same = ap (λ l. bit_xor p q ∷ l) (xor-snoc a b x y (omega same))
+xor-snoc [] (q ∷ b) x y same = absurd (omega same)
+xor-snoc (p ∷ a) [] x y same = absurd (omega same)
+
+-- One more byte of t, xored with the byte of u beside it.
+pub pbkdf2_sha256-loop-t-preserved : needs.pbkdf2_sha256-loop-t-preserved-goal
+pbkdf2_sha256-loop-t-preserved known =
+    let step = rw known.in-Some-next.is at known.next-2.ensures.value in
+    let inv = known.loop-t.invariant in
+    let x = known.in-Some-next.field-0 in
+    let before = known.loop-t.t-iterator in
+    let after = known.borrow-next-2.new in
+    let left = step.0.lower in
+    let right = step.1.lower in
+    let done_t = inv.0 in
+    let done_u = inv.1 in
+    let a = x.0.old in
+    let b = x.1.now in
+    let longer_t = length-append done_t [ a ] in
+    let longer_u = length-append done_u [ b ] in
+    (done_t ++ [ a ], done_u ++ [ b ],
+      inv.2 ∙ ap (λ l. done_t ++ l) left.0 ∙ sym (append_assoc done_t [ a ] after.left.rest.old),
+      inv.3 ∙ ap (λ l. done_u ++ l) right ∙ sym (append_assoc done_u [ b ] after.right),
+      omega (longer_t, longer_u, inv.4),
+      inv.5
+      ∙ ap (λ l. xor done_t done_u ++ l) (left.1 ∙ ap (λ v. v ∷ after.left.rest.new) known.end-t)
+      ∙ sym (append_assoc (xor done_t done_u) [ bit_xor a b ] after.left.rest.new)
+      ∙ ap (λ l. l ++ after.left.rest.new) (sym (xor-snoc done_t done_u a b inv.4)))

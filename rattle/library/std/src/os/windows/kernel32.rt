@@ -10,7 +10,8 @@
 //! `u8`; a `HANDLE` is a `Handle` (`usize`); a pointer to a wide string is `*const u16` (zero-ended UTF-16);
 //! `LPVOID` is `*mut u8`; an optional pointer is passed as null (`core::ptr::null_mut()`). A function that cannot
 //! fail and touches no memory is `safe`. A callback that may be null (a timer's or a copy's completion routine) is a
-//! `usize`: pass 0. `std` never starts a thread or maps pages itself: the runtime does.
+//! `usize`: pass 0 (or the address of an `extern "win64"` function of the program, as `CreateThread` takes). `std` never
+//! starts a thread or maps pages itself: the runtime does; the thread functions at the end are for a program's own callbacks.
 
 use crate::os::windows::types::{Bool, ByHandleFileInformation, FileTime, Handle, Overlapped};
 
@@ -300,4 +301,85 @@ unsafe extern "win64" {
         inherit: Bool,
         options: u32,
     ) -> Bool;
+
+    // ---- Threads, thread slots and callbacks. The runtime makes `std`'s threads; these are for a program that gives
+    // Windows a function of its own to call (an `extern "win64"` function), and for the runtime when it has one.
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-createthread. `start` is the address of an `extern "win64"`
+    /// function `fn(*mut u8) -> u32` of the program, which Windows calls on the new thread (a callback, see the compiler's
+    /// `backend/windows/src/enter.rt`), with `parameter`. `stack_size` 0 is the program's default. Writes the thread's id
+    /// to `thread_id` unless null. A handle, or 0 on failure; close it.
+    pub fn CreateThread(
+        attributes: *mut u8,
+        stack_size: usize,
+        start: usize,
+        parameter: *mut u8,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> Handle;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-getexitcodethread. The value that the thread's start routine
+    /// returned, or 259 (`STILL_ACTIVE`) while it runs. 0 on failure.
+    pub fn GetExitCodeThread(thread: Handle, exit_code: *mut u32) -> Bool;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-tlsalloc. A slot of the process that each thread has its own
+    /// value in, which starts as 0. `TLS_OUT_OF_INDEXES` (0xFFFFFFFF) on failure. The runtime keeps a thread's record in
+    /// one when the program has callbacks.
+    pub safe fn TlsAlloc() -> u32;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-tlsgetvalue. This thread's value of the slot, 0 if it has none.
+    pub safe fn TlsGetValue(index: u32) -> *mut u8;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-tlssetvalue. This thread's value of the slot. 0 on failure.
+    pub fn TlsSetValue(index: u32, value: *mut u8) -> Bool;
+
+    /// win32/api/winnls/nf-winnls-enumsystemlocalesex. Calls `procedure`, an `extern "win64"` function
+    /// `fn(*mut u16, u32, isize) -> i32` of the program, on this thread for each locale, with the locale's name, `flags`
+    /// and `parameter`, until it answers 0. `LOCALE_WINDOWS` (1) is the locales that Windows has. 0 on failure.
+    pub fn EnumSystemLocalesEx(procedure: usize, flags: u32, parameter: isize, reserved: *mut u8) -> Bool;
+
+    /// win32/api/consoleapi/nf-consoleapi-setconsolectrlhandler. `handler` is the address of an `extern "win64"` function
+    /// `fn(u32) -> i32` of the program, which Windows calls on a thread that it makes, with the control type
+    /// (`CTRL_C_EVENT` 0, `CTRL_BREAK_EVENT` 1, ...); it answers 1 if it dealt with the event. `add` 1 adds it, 0 removes it.
+    pub fn SetConsoleCtrlHandler(handler: extern "win64" fn(u32) -> i32, add: Bool) -> Bool;
+
+    /// win32/api/wincon/nf-wincon-generateconsolectrlevent. `CTRL_C_EVENT` (0) or `CTRL_BREAK_EVENT` (1) to the processes
+    /// of the group, which share this one's console. 0 on failure (no console, for one).
+    pub fn GenerateConsoleCtrlEvent(control: u32, process_group: u32) -> Bool;
+}
+
+// ---- Copying a file and the standard handles (a block of its own, for `std::fs::copy` and `dup2` of 0 to 2)
+
+unsafe extern "win64" {
+    /// win32/api/winbase/nf-winbase-copyfileexw. Copies the file (data, attributes, times, alternate data streams) and
+    /// follows a symbolic link at `existing`. `progress` and `data` are the routine that is told how it goes (0 and null:
+    /// none, and `std` takes no routine, so a program that copies needs no callback), `cancel` a flag that stops the copy
+    /// (null), `flags` 0 as Rust's `std::fs::copy` passes it. Fails with `ERROR_SHARING_VIOLATION` when both names are
+    /// the same file, and with `ERROR_ACCESS_DENIED` when `existing` is a directory. 0 on failure.
+    pub fn CopyFileExW(
+        existing: *const u16,
+        new_name: *const u16,
+        progress: usize,
+        data: *mut u8,
+        cancel: *mut i32,
+        flags: u32,
+    ) -> Bool;
+
+    /// win32/console/setstdhandle. `which` is `STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE` or `STD_ERROR_HANDLE`. It changes
+    /// what `GetStdHandle` answers from then on, for this process only, and closes nothing. 0 on failure.
+    pub fn SetStdHandle(which: u32, handle: Handle) -> Bool;
+}
+
+// ---- Loading a library while the program runs. `std` loads none: these are for a program that uses one which may not
+// be there (a driver, the web view), so that it still starts without it
+
+unsafe extern "win64" {
+    /// win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw. `file` is 0. With `flags` 0 it looks in the program's folder
+    /// and the current one too, where someone else may have put a library of this name: pass `LOAD_LIBRARY_SEARCH_SYSTEM32`
+    /// (0x800) for one of the system's. 0 on failure.
+    pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+
+    /// win32/api/libloaderapi/nf-libloaderapi-getprocaddress. The address of a function of the library, and 0 if it has
+    /// none of this name (zero-ended, not UTF-16). Nothing says what the function takes: the caller has to know.
+    pub fn GetProcAddress(library: Handle, name: *const u8) -> usize;
 }

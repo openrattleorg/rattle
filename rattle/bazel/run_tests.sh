@@ -25,11 +25,13 @@ reason_for() {
 hexadecimal() { od -An -v -tx1 | tr -d '\n'; }
 
 # Whether the panic's message has this hexadecimal text. It follows the last "panicked: " or
-# "panicked at LOCATION:" that starts a line, or else the first one.
+# "panicked at LOCATION:" that starts a line, or else the first one. A line may begin with
+# "thread 'NAME' " first, as the default panic hook's does.
 has_message() {
-  local all start message
+  local all thread start message
   all=" 0a$(hexadecimal < "$errors")"
-  start="$(printf panicked | hexadecimal)( 3a 20|$(printf ' at ' | hexadecimal)( 0[^a]| [^0].)* 3a 0a)"
+  thread="$(printf "thread '" | hexadecimal)( 0[^a]| [^0].)*$(printf "' " | hexadecimal)"
+  start="($thread)?$(printf panicked | hexadecimal)( 3a 20|$(printf ' at ' | hexadecimal)( 0[^a]| [^0].)* 3a 0a)"
   message=$(sed -nE "s/.* 0a$start//p; t; s/$start/:/; s/.*://p" <<< "${all% 0a}")
   [[ $message == *"$(sed 's/../ &/g' <<< "$1")"* ]]
 }
@@ -38,7 +40,8 @@ errors=$(mktemp)
 trap 'rm "$errors"' EXIT
 
 passed=0 failed=0
-while read -r id name expected text; do
+# read fails on a last line with no newline, though it fills the names: that test still runs.
+while read -r id name expected text || [ -n "$id" ]; do
   if [ "$expected" = ignored ]; then
     echo "ignored $name"
     continue

@@ -908,7 +908,7 @@ A definition's clauses are shut to everything, the rest of its own file too.
   Its signature is not, ever.
   One line serves several declarations if it stands first in a `mod _ where` block around them.
 - `unfold f g in e` opens them for the one expression `e`, in a signature too.
-  Not in a section's parameters, nor round the result of a recursive call (`NotYetSupported`).
+  Not in a section's parameters, nor round a recursive call that names a variable bound inside it (`NotYetSupported`).
   A body that must see into an `unfold f g in e` of its own signature needs `unfolding f g` as well.
 - `abbrev f : A` is the exception: such an `f` unfolds everywhere.
   Mark what a signature has to compute with, like a type-valued function (for a class's relation see §4.3), and little else.

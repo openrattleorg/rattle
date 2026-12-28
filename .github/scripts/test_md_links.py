@@ -1,5 +1,8 @@
 """Tests for md_links.py."""
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import md_links as M
 
@@ -10,7 +13,34 @@ def bad(text, rel="ROADMAP.yaml"):
 
 class Links(unittest.TestCase):
     def test_existing_files_and_anchors_pass(self):
-        self.assertEqual(bad("[a](CONTRIBUTING.yaml) [b](rattle/docs/THREAT_MODEL.md#scope) [c](/README.md)"), [])
+        self.assertEqual(bad("[a](CONTRIBUTING.yaml) [b](rattle/docs/THREAT_MODEL.md#the-machine) [c](/README.md)"), [])
+
+    def test_an_anchor_that_is_no_heading_is_broken(self):
+        self.assertEqual(bad("[a](rattle/docs/THREAT_MODEL.md#no-such-heading) [b](README.md#open-questions)"),
+                         ["rattle/docs/THREAT_MODEL.md#no-such-heading"])
+
+    def test_anchors_are_named_as_github_names_them(self):
+        text = "# One, two: `three`\n## [Linked](x.md) title\n## Twice\n## Twice\n```\n# not a heading\n```\n<a id=\"by-hand\"></a>\n"
+        self.assertEqual(M.anchors(text), {"one-two-three", "linked-title", "twice", "twice-1", "by-hand"})
+
+    def test_the_root_yaml_documents_are_checked(self):
+        files = M.tracked_markdown()
+        self.assertIn("CONTRIBUTING.yaml", files)
+        self.assertIn("ROADMAP.yaml", files)
+        self.assertNotIn(".github/automerge.yaml", files)
+
+    def test_decode_local_paths_once_after_removing_query_and_fragment(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(M, "ROOT", Path(tmp)):
+            for name in ["part_1.md", "a b+#.md", "%20.md"]:
+                (M.ROOT / name).write_text("# top\n", encoding="utf-8")
+            self.assertEqual(bad("[a](part%5F1.md) [b](a%20b+%23.md?q=1#top) [c](%2520.md)"), [])
+            self.assertEqual(bad("[d](missing%20file.md)"), ["missing%20file.md"])
+
+    def test_an_address_of_a_file_of_ours_names_one_that_is_there(self):
+        ours = "https://github.com/openrattleorg/" + "rattle/blob/main/"
+        self.assertEqual(list(M.gone(f'<a href="{ours}README.md#top">a</a> [b]({ours}rattle/docs/GUIDE.md). {ours}$FILE')), [])
+        self.assertEqual(list(M.gone(f"x\n[b]({ours}THREAT_MODEL.md)")), [(2, f"{ours}THREAT_MODEL.md")])
+        self.assertIn("site/index.html", M.tracked_pages())
 
     def test_relative_to_the_file(self):
         self.assertEqual(bad("[t](THREAT_MODEL.md)", "rattle/docs/x.md"), [])

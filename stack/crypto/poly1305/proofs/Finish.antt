@@ -1,0 +1,73 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goal of `Poly1305::finish`: the last, short block, then the tag (RFC 8439, 2.5.1: a += s and
+-- num_to_16_le_bytes(a)).
+
+from RattleGenerated.Prelude use ThisTarget
+mod Finish {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.poly1305.crate.needs {𝓁} as needs
+from Rattle.poly1305.crate.proofs.Message use acc-last, last-block, le_bytes-add, little_endian-is
+from Rattle.poly1305.specs use P, accumulate, block, key_r, key_s, le_bytes, le_bytes_to_num, value
+from native.List use
+    drop, drop-replicate, length, length-drop, length-take_of_le, replicate, set, take, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The last block, if the buffer holds bytes, then the low 128 bits of the accumulator, reduced, plus s.
+pub impl-Poly1305-finish-returns : needs.impl-Poly1305-finish-returns-goal
+impl-Poly1305-finish-returns known key m holds =
+    let S0 = known.args.self in
+    let S1 = known.if-used-gt0.self in
+    let H = known.freeze-h.result in
+    let R = key_r key in
+    let q = length m / 16 in
+    let n = (length m + 15) / 16 in
+    let acc : (value S1.h % P ≡ accumulate R 0 m n) × (S1.s ≡ S0.s) = elim known.if-used-gt0.branch [
+      | inl way ↦
+          let u = S0.used in
+          let T = take u S0.buf in
+          let lt : u < 16 = way.check_bound.ensures.value in
+          let lenT : length T ≡ u = length-take_of_le u S0.buf (omega (lt, known.ranges.self-buf-length)) in
+          let B1 = way.borrow-checked_subslice.new in
+          let B1-is : B1 ≡ T ++ replicate (16 - u) 0 =
+              way.checked_subslice.ensures.picks.1
+              ∙ ap (◌++ drop u (replicate 16 0))
+                  (way.copy_from_slice.ensures.value ∙ way.checked_subslice-then-used-gt0.ensures.picks)
+              ∙ ap (T ++◌) (drop-replicate u 16 0) in
+          let short : length (drop (16 * q) m) ≤ 16 = omega (length-drop (16 * q) m) in
+          let T-is : T ≡ block m q = holds.4 ∙ sym (take_of_length-le (drop (16 * q) m) {i = 16} short) in
+          let blk = way.block.ensures.value in
+          let more : suc q ≡ n = omega (way.if-used-gt0.is, holds.3) in
+          (ap (λ s. value s.h % P) way.self-is ∙ blk.4
+            ∙ acc-last R 0 m q S0.h S0.r (set B1 u 1) T holds.2 holds.0 T-is
+                (ap (λ l. le_bytes_to_num (set l u 1)) B1-is ∙ last-block T u lenT lt)
+            ∙ ap (accumulate R 0 m) more,
+           ap (λ s. s.s) way.self-is ∙ blk.1)
+      | inr way ↦
+          let same : q ≡ n = omega (way.if-used-gt0.is, holds.3) in
+          (ap (λ s. value s.h % P) way.self-is ∙ holds.2 ∙ ap (accumulate R 0 m) same, ap (λ s. s.s) way.self-is)
+    ] in
+    let inv = known.loop-i.invariant in
+    let ended = rw known.in-None.is at known.next.ensures.value in
+    let i = known.loop-i.i-iterator.count in
+    let H0 = known.enumerate.result.source in
+    let src : H0 ≡ H = ap (λ e. e.source) known.enumerate.ensures.value ∙ known.iter.ensures.value in
+    let gone : length (drop i H0) ≡ 0 = ap length (sym inv.0 ∙ ended.0.lower.0) in
+    let past : length H0 ≤ i = omega (gone, length-drop i H0) in
+    let t-is : known.loop-i.t ≡ value H % 2 ^ 128 =
+        inv.2 ∙ ap (λ l. value l % 2 ^ 128) (take_of_length-le H0 {i = i} past ∙ src) in
+    let a = accumulate R 0 m n in
+    let s = key_s key in
+    let H-is : value H ≡ a = known.freeze-h.ensures.value ∙ acc.0 in
+    let s-is : S1.s ≡ s = acc.1 ∙ holds.1 in
+    let sum : known.wrapping_add.result ≡ (a + s) % 2 ^ 128 =
+        omega (known.wrapping_add.ensures.low_bits, known.wrapping_add.range, t-is, H-is, s-is) in
+    let split : a + s ≡ (a + s) % 2 ^ 128 + 256 ^ 16 * ((a + s) / 2 ^ 128) = omega in
+    known.to_le_bytes.ensures.value
+    ∙ little_endian-is 16 known.wrapping_add.result
+    ∙ ap (le_bytes 16) sum
+    ∙ sym (ap (le_bytes 16) split ∙ le_bytes-add 16 ((a + s) % 2 ^ 128) ((a + s) / 2 ^ 128))

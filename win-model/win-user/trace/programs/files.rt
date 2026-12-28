@@ -1,0 +1,79 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Files, folders and links, in the folder that it runs in, which should be empty.
+
+#![dialect(Rust)]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::time::{Duration, SystemTime};
+
+fn run() -> io::Result<()> {
+    fs::create_dir("d")?;
+    fs::create_dir_all("d/e/f")?;
+    fs::write("d/a.txt", "first line\nsecond line\n")?;
+    println!("{}", fs::read_to_string("d/a.txt")?.lines().count());
+
+    let mut file = OpenOptions::new().read(true).write(true).create(true).open("d/b.bin")?;
+    file.write_all(&[7; 3000])?;
+    file.seek(SeekFrom::Start(100))?;
+    let mut some = [0; 16];
+    file.read_exact(&mut some)?;
+    file.seek(SeekFrom::End(-1))?;
+    file.seek(SeekFrom::Current(-1))?;
+    file.set_len(50)?;
+    file.sync_all()?;
+    println!("{} {}", some[15], file.metadata()?.len());
+    file.set_modified(SystemTime::now() - Duration::from_secs(3600))?;
+    file.lock()?;
+    file.unlock()?;
+    drop(file);
+
+    let mut more = OpenOptions::new().append(true).open("d/b.bin")?;
+    more.write_all(b"end")?;
+    drop(more);
+    println!("{}", fs::metadata("d/b.bin")?.len());
+
+    println!("{}", File::open("d/none").is_err());
+    println!("{}", OpenOptions::new().write(true).create_new(true).open("d/a.txt").is_err());
+    println!("{}", fs::create_dir("d").is_err());
+    println!("{}", fs::remove_dir("d").is_err());
+
+    fs::hard_link("d/a.txt", "d/h.txt")?;
+    fs::rename("d/h.txt", "d/r.txt")?;
+    fs::rename("d/r.txt", "d/b.bin")?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir("d")? {
+        let entry = entry?;
+        names.push((entry.file_name().into_string().unwrap_or_default(), entry.file_type()?.is_dir()));
+    }
+    names.sort();
+    for (name, folder) in &names {
+        println!("{name} {folder}");
+    }
+    fs::rename("d/e", "d/g")?;
+    println!("{} {}", fs::metadata("d/e").is_err(), fs::metadata("d/g/f")?.is_dir());
+    println!("{}", fs::canonicalize("d/g")?.ends_with("g"));
+    println!("{}", fs::symlink_metadata("d/g")?.is_dir());
+
+    let mut permissions = fs::metadata("d/a.txt")?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions("d/a.txt", permissions)?;
+    println!("{}", fs::metadata("d/a.txt")?.permissions().readonly());
+    let mut permissions = fs::metadata("d/a.txt")?.permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions("d/a.txt", permissions)?;
+
+    fs::remove_file("d/a.txt")?;
+    fs::remove_dir_all("d")?;
+    println!("{}", fs::metadata("d").is_err());
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        println!("files: {error}");
+        std::process::exit(1);
+    }
+}

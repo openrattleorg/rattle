@@ -1,0 +1,76 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a proof can learn from `map_or_default` of `Option` and of `Result`, and from `trim_prefix` and `trim_suffix` of
+//! slices.
+
+#![total]
+
+use core::marker::Unconditional;
+
+fn option(item: Option<u8>) -> u8
+    ensures { result ≡ elim item [ Some n ↦ n / 2 | None ↦ 0 ] }
+{
+    item.map_or_default(
+        |n: u8| -> u8
+            ensures { result ≡ n / 2 }
+        { n / 2 },
+    )
+}
+
+fn result(item: Result<u8, u8>) -> u8
+    ensures { result ≡ elim item [ Ok n ↦ n / 2 | Err _ ↦ 0 ] }
+{
+    item.map_or_default(
+        |n: u8| -> u8
+            ensures { result ≡ n / 2 }
+        { n / 2 },
+    )
+}
+
+// ---- A `&mut` that a method drops ends as it is
+
+fn option_drops<F: FnMut(u8) -> u8 + Unconditional>(f: &mut F)
+    ensures { f.new ≡ f.old }
+{
+    None.map_or_default(f);
+}
+
+fn result_drops(n: &mut u8)
+    ensures { n.new ≡ n.old }
+{
+    Err::<u8, &mut u8>(n).map_or_default(
+        |m: u8| -> u8
+            ensures { result ≡ m }
+        { m },
+    );
+}
+
+// ---- Slices
+
+fn without_start<'a>(items: &'a [u8], prefix: &[u8]) -> &'a [u8]
+    ensures { length result.now ≤ length items.now }
+{
+    items.trim_prefix(prefix)
+}
+
+fn without_end<'a>(items: &'a [u8], suffix: &[u8]) -> &'a [u8]
+    ensures { length result.now ≤ length items.now }
+{
+    items.trim_suffix(suffix)
+}
+
+fn trimmed() -> u8
+    ensures { result ≡ 3 }
+{
+    let items = [1u8, 2, 3, 4];
+    let middle = items.as_slice().trim_prefix(&[1, 2]).trim_suffix(&[4]);
+    middle[0]
+}
+
+fn kept() -> usize
+    ensures { result ≡ 4 }
+{
+    let items = [1u8, 2, 3, 4];
+    items.as_slice().trim_prefix(&[2]).trim_suffix(&[3]).len()
+}

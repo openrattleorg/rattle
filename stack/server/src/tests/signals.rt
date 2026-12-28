@@ -1,0 +1,81 @@
+//! A stop that a signal starts (`signals.rt`). No program of ours can send a signal yet, so a channel stands in for
+//! the arrivals here; `stack/cloud/smoke.sh` sends the real SIGTERM, to the notes example in its container.
+
+#![dialect(Rust)]
+
+use super::shutdown::{begun, connect, slow_router, start_on, LONG};
+use super::{own_listener, status};
+use crate::signals::{watch, StopSignals};
+use crate::Stopper;
+use std::io::{ErrorKind, Read, Write};
+use std::signal::Signal;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// A server that signals stop as `StopSignals::on_first` does: how to send one, and what it would have ended the program with.
+fn watched(stopper: &Stopper) -> (Sender<Signal>, Receiver<i32>) {
+    let (send, arrivals) = channel();
+    let (ended, status) = channel();
+    let wait = move || arrivals.recv().map_err(|_| ErrorKind::BrokenPipe.into());
+    let stopper = stopper.clone();
+    let stop = move || {
+        stopper.stop(LONG);
+    };
+    watch(wait, stop, move |status| ended.send(status).unwrap()).unwrap();
+    (send, status)
+}
+
+#[test]
+fn a_signal_finishes_the_request_in_flight_and_then_serve_returns() {
+    let (router, began, release) = slow_router();
+    let (address, stopper, served) = start_on(own_listener(), router);
+    let (send, ended) = watched(&stopper);
+    let mut client = connect(address);
+    client.write_all(b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    began.recv().unwrap();
+    assert!(!stopper.is_stopping());
+    send.send(Signal::Terminate).unwrap();
+    begun(&stopper);
+    release.send(()).unwrap();
+    let mut out = String::new();
+    client.read_to_string(&mut out).unwrap();
+    assert_eq!(status(&out), "200", "{out}");
+    assert!(out.ends_with("\r\n\r\nslow"), "{out}");
+    served.join().unwrap().unwrap();
+    assert!(ended.try_recv().is_err(), "one signal must not end the program");
+}
+
+#[test]
+fn a_second_signal_ends_the_program_while_a_request_is_still_open() {
+    let (router, began, release) = slow_router();
+    let (address, stopper, served) = start_on(own_listener(), router);
+    let (send, ended) = watched(&stopper);
+    let mut stuck = connect(address);
+    stuck.write_all(b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    began.recv().unwrap();
+    send.send(Signal::Terminate).unwrap();
+    begun(&stopper);
+    send.send(Signal::Interrupt).unwrap();
+    assert_eq!(ended.recv_timeout(LONG / 2).unwrap(), 130);
+    release.send(()).unwrap();
+    served.join().unwrap().unwrap();
+}
+
+#[test]
+fn signals_that_can_not_be_read_stop_the_server() {
+    let (router, _began, _release) = slow_router();
+    let (_, stopper, served) = start_on(own_listener(), router);
+    let (send, ended) = watched(&stopper);
+    drop(send);
+    served.join().unwrap().unwrap();
+    assert!(ended.recv().is_err(), "nothing ends the program");
+}
+
+/// Each test runs in a process of its own, so the threads of the others do not count.
+#[test]
+fn the_signals_are_taken_only_before_the_first_thread() {
+    // (Windows has no SIGTERM to take.)
+    let expected = if std::env::consts::OS == "windows" { Err(ErrorKind::Unsupported) } else { Ok(()) };
+    assert_eq!(StopSignals::new().map(drop).map_err(|e| e.kind()), expected);
+    std::thread::spawn(|| {}).join().unwrap();
+    assert_eq!(StopSignals::new().err().unwrap().kind(), ErrorKind::Unsupported);
+}

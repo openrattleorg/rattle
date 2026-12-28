@@ -5,8 +5,11 @@
 //! pointer first. So it is checked and lowered as an import is.
 //!
 //! An upcast becomes a call of a function of its own too. Lowering writes that from its signature.
+//!
+//! So does a call of a variadic import, which becomes a call of an import of its own with the same symbol. It
+//! takes the types of this call's arguments, and so has its own adapter, as C's calling convention needs.
 
-ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, HasTy };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, HasTy, HasTys };
 
 use crate::Error;
 use crate::closures::shapes::{numbered, unbound};
@@ -15,8 +18,8 @@ use crate::writer::Writer;
 use base::checked::to_u32;
 use base::{ItemId, Span};
 use types::{
-    FullName, Head, Implementation, Inline, Item, ItemKind, LangItem, Owner, Signature, Ty,
-    Visibility,
+    FloatTy, FullName, Head, Implementation, Inline, IntTy, Item, ItemKind, LangItem, Owner, Scalar,
+    Signature, Ty, Visibility,
 };
 use walk::Preorder;
 
@@ -29,6 +32,8 @@ pub(crate) struct PointedCall {
     is_upcast: bool,
     /// Whether the call follows Microsoft's x64 convention.
     is_win64: bool,
+    /// The variadic import that it calls, which gives its symbol.
+    variadic: Option<ItemId>,
 }
 
 /// Gives the function and its number of lifetimes. It has its caller's generics, and then a lifetime
@@ -45,7 +50,70 @@ pub(crate) fn declare(
     let (pointer, mut end) = shape_of(cx, span, ty);
     let shape = function_shape(cx, pointer, &mut end);
     let is_win64 = cx.lang_of(ty) == Some(LangItem::Win64Fn);
-    add_call(cx, span, shape, end, false, is_win64, calls)
+    add_call(cx, span, shape, end, false, is_win64, None, calls)
+}
+
+/// The function for a call of a variadic import. `types` start with the call's result, and go on with the
+/// types of its arguments.
+pub(crate) fn declare_variadic(
+    cx: &mut Context<'_>,
+    span: Span,
+    import: ItemId,
+    types: &[Ty],
+    calls: &mut Vec<PointedCall>,
+) -> (ItemId, usize)
+    requires known { HasTys cx.old.types types.now }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    // The result and the parameters that the import declares are not its variadic part.
+    let (declared, is_win64) = match cx.types.find(import) {
+        Some(item) => match item.kind() {
+            ItemKind::Function(it) => (item.table().children_at(it.ty()).len(), it.is_win64()),
+            _ => (types.len(), false),
+        },
+        None => (types.len(), false),
+    };
+
+    cx.memory.writer.need_shapes();
+    let inherited = cx.header().generics().lifetime_count();
+    let interrupted = cx.memory.writer.number_from(inherited);
+    let mut parts = Vec::new();
+    for index in 0..types.len() {
+        let ty = types[index];
+        if index >= declared && !is_promoted(cx, ty) {
+            cx.report(span, Error::NotPromoted);
+        }
+        parts.push(cx.ask(numbered(span, ty)).written());
+    }
+    let end = cx.memory.writer.number_from(interrupted);
+
+    let head = Head::Function {
+        binds: 0,
+        is_unsafe: false,
+    };
+    let shape = cx.memory.writer.make_shape(head, &[], &parts);
+    add_call(cx, span, shape, end, false, is_win64, Some(import), calls)
+}
+
+/// Whether C promotions leave an argument of this type as it is, so that a variadic function can read it as passed. It
+/// refuses what they change or what has no C type: `f32`, `bool`, `char`, integers narrower than `int`, `i128`,
+/// `u128` and the unit type.
+pub(crate) fn is_promoted(cx: &Context<'_>, ty: Ty) -> bool
+    requires { HasTy cx.now.types ty }
+{
+    !matches!(
+        cx.types.head(ty),
+        Head::Scalar(
+            Scalar::Unit
+                | Scalar::Bool
+                | Scalar::Char
+                | Scalar::Float(FloatTy::Binary32)
+                | Scalar::MaybeNan(FloatTy::Binary32)
+                | Scalar::Int(
+                    IntTy::U8 | IntTy::U16 | IntTy::I8 | IntTy::I16 | IntTy::U128 | IntTy::I128,
+                ),
+        )
+    )
 }
 
 /// The same for an upcast between two pointers. It has a lifetime for each one in the first.
@@ -63,9 +131,9 @@ pub(crate) fn declare_upcast(
     let wanted = shape_of(cx, span, to).0;
     let Some(shape) = upcast_shape(&mut cx.memory.writer, pointer, wanted) else {
         cx.wrong_shape();
-        return add_call(cx, span, pointer, end, true, false, calls);
+        return add_call(cx, span, pointer, end, true, false, None, calls);
     };
-    add_call(cx, span, shape, end, true, false, calls)
+    add_call(cx, span, shape, end, true, false, None, calls)
 }
 
 /// With the number of lifetimes, which includes the caller's.
@@ -87,6 +155,7 @@ fn add_call(
     end: u32,
     is_upcast: bool,
     is_win64: bool,
+    variadic: Option<ItemId>,
     calls: &mut Vec<PointedCall>,
 ) -> (ItemId, usize) {
     let (id, lifetime_count) = (path(cx, calls.len()).id(), end as usize);
@@ -96,6 +165,7 @@ fn add_call(
         lifetime_count,
         is_upcast,
         is_win64,
+        variadic,
     });
     (id, lifetime_count)
 }
@@ -200,11 +270,24 @@ fn item_of(cx: &mut Context<'_>, index: usize, call: PointedCall) -> Option<Item
     ensures typed { Extends cx.old.types cx.new.types }
 {
     let (parent, own_path) = (cx.header(), path(cx, index));
+    let mut imported = None;
+    if let Some(import) = call.variadic {
+        let Some(item) = cx.types.find(import) else {
+            return None;
+        };
+        let ItemKind::Function(it) = item.kind() else {
+            return None;
+        };
+        imported = Some(it.implementation().clone());
+    }
     let writer = &mut cx.memory.writer;
     writer.start(parent.generics().parameters().len());
     let (generics, implementation) = if call.is_upcast {
         let generics = writer.generics_of_upcast(parent, call.lifetime_count);
         (generics, Implementation::Upcast)
+    } else if let Some(implementation) = imported {
+        let generics = writer.generics(parent, call.lifetime_count, Vec::new());
+        (generics, implementation)
     } else {
         let generics = writer.generics(parent, call.lifetime_count, Vec::new());
         (generics, Implementation::Pointed)
@@ -217,6 +300,9 @@ fn item_of(cx: &mut Context<'_>, index: usize, call: PointedCall) -> Option<Item
         false,
         Inline::Unmarked,
     );
+    if call.variadic.is_some() {
+        signature.make_extern_c(None);
+    }
     if call.is_win64 {
         signature.make_win64();
     }

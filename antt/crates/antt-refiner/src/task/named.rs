@@ -123,7 +123,13 @@ impl El<'_, '_> {
     }
 
     /// The term under one more variable for each of `calls`, which stands where that call stood.
-    fn over_calls(&mut self, calls: &[Tm], t: Tm, under: u32, done: &mut Map<(Tm, u32), Tm>) -> Tm {
+    pub(crate) fn over_calls(
+        &mut self,
+        calls: &[Tm],
+        t: Tm,
+        under: u32,
+        done: &mut Map<(Tm, u32), Tm>,
+    ) -> Tm {
         if self.m.terms.loose(t) <= under {
             return t;
         }

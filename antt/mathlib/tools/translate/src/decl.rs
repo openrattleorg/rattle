@@ -252,7 +252,7 @@ impl Tr {
         let (proof, levels) = (matches!(sig.res, Res::Proof(_)), level::level_params(item));
         let part = if sig.res == Res::Pred { "code" } else { "main" };
         let abbrev = !proof && self.open.is_some_and(|o| o.contains(&item));
-        let slot = |name: String, kind, binders, result, body, abbrev, unfolding| Slot { name, lean: show(c).into(), kind, levels: levels.clone(), binders, result, body, abbrev, unfolding, mutual: 0 };
+        let slot = |name: String, kind, binders, result, body, abbrev, unfolding| Slot { name, lean: level::show_item(item), kind, levels: levels.clone(), binders, result, body, abbrev, unfolding, mutual: 0 };
         let name = self.name(item, part);
         done.slots.push(slot(name.clone(), if proof { "thm" } else { "def" }, binders.clone(), result, Body::Hole, false, vec![]));
         if sig.res == Res::Pred && sig.form {

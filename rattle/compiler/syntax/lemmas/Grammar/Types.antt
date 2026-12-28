@@ -11,8 +11,9 @@ use Rattle.syntax.specs.Internal.Productions as M
 from Rattle.syntax.specs.Internal.Roles use is_present, is_type, part_fits
 use Rattle.syntax.specs.Internal.Steps as S
 from Rattle.syntax.specs.Internal.Tests use
-    at_angle_end, at_binding, at_block, at_bound, at_constant, at_input_name, at_literal, at_name,
-    at_path, at_pin, at_plain_path, at_range, at_rest, at_turbofish, at_type_arguments
+    at_angle_end, at_binding, at_block, at_bound, at_bound_without_plus, at_constant, at_input_name,
+    at_literal, at_name, at_path, at_pin, at_plain_path, at_plus_bound, at_range, at_rest,
+    at_turbofish, at_type_arguments
 from Rattle.syntax.specs.Internal.Tree use Role, Shape, list_in, text_in
 from Rattle.syntax.specs.Lemmas.Grammar.Building use
     Makes, end_is_no_other, name_is_no_other, one, one_list, one_of, promise_of, sign_is_no_other
@@ -187,20 +188,24 @@ abbrev pub bound : Rule
 bound = called M.bound (as_a Sort.bound) G.bound bound_agrees (one_of Sort.bound) bound_makes
 
 abbrev pub plus : Rule
-plus = after Plus nothing ∣ at_bound ⇒ fail ∣ nothing
+plus = after Plus nothing ∣ at_bound_without_plus ⇒ fail ∣ nothing
 
-pub bounds_step :
-    Gives (bound >> plus) (as_a Sort.bound) (G.bound <· N.separator "+" (non G.at_bound))
-bounds_step cx text = grind_qf
+pub further_bounds_step :
+    Gives (skip >> bound) (as_a Sort.bound) (N.just <· N.any_token · G.bound)
+further_bounds_step cx text = grind_qf
 
-pub bounds_fitting : Fitting (bound >> plus) (element_of (non at_bound) (Shape.syntax Sort.bound))
+pub further_bounds_fitting :
+    Fitting (skip >> bound) (element_of (non at_plus_bound) (Shape.syntax Sort.bound))
 unfolding part_fits
-bounds_fitting text before = grind_qf
+further_bounds_fitting text before = grind_qf
+
+abbrev pub further_bounds : Rule
+further_bounds =
+    each (non at_plus_bound) (skip >> bound) (Shape.syntax Sort.bound)
+      (N.just <· N.any_token · G.bound) further_bounds_step further_bounds_fitting
 
 abbrev pub bounds : Rule
-bounds =
-    each (non at_bound) (bound >> plus) (Shape.syntax Sort.bound)
-      (G.bound <· N.separator "+" (non G.at_bound)) bounds_step bounds_fitting
+bounds = at_bound ⇒ bound >> further_bounds >> plus ∣ nothing
 
 abbrev bound_list_steps : Rule
 bound_list_steps = node Form.List bounds
@@ -382,7 +387,7 @@ abbrev pub access : Rule
 access = at_pin ⇒ keep >> (after Const absent ∣ optional_token Mut) ∣ absent >> optional_token Mut
 
 abbrev pub borrow_access : Rule
-borrow_access = at_pin and non (second_is Const) and non (second_is Mut) ⇒ fail ∣ access
+borrow_access = at_pin and (second_is Const or second_is Mut) ⇒ access ∣ absent >> optional_token Mut
 
 abbrev pub reference_type : Rule
 reference_type =

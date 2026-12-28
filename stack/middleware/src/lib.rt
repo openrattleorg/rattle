@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+
+//! `middleware`: layers around handlers. See issue #276.
+//!
+//! Owns: `Layer`, `Stack` (an ordered list of layers), the CORS layer, the
+//! gzip layer (`compress`), the rate limit (`limit`) and protection against
+//! cross-site request forgery (`csrf`).
+//! Never absorbs: the router or the socket, which stay in `http` and `server`.
+//! Logging is not here: it is one more `Layer` (a closure from handler to
+//! handler), written by `stack/log` or by hand. Nor is a time limit for a
+//! handler; the README says why.
+//!
+//! A middleware is a function from handler to handler. `server::Handler` is
+//! a boxed `Fn(&Call) -> Response`, so a layer takes the handler it wraps and
+//! returns a new one; any `Fn(Handler) -> Handler` is a `Layer`. The metrics
+//! crate's `Instrument::wrap(pattern, handler)` fits as
+//! `|h| instrument.wrap("/users/:id", h)`.
+//!
+//! The properties it keeps, tested in `tests.rt`:
+//! - the layers of a `Stack` run in the order they were added: the first is
+//!   the outermost, so it sees the request first and the response last;
+//! - `Stack::router` wraps a whole router, so a 404 and a 405 pass through
+//!   the layers too, and the answers are those of the bare router, byte for
+//!   byte (a request with a body that no route takes has its body read before
+//!   the 404, since the handler must be called to run the layers);
+//! - a handler that panics skips the rest of the layers: the server answers
+//!   500 and closes the connection, as without them;
+//! - CORS (`cors`) allows nothing until it is listed, and see that module;
+//! - gzip (`compress`) changes only bodies the client accepts gzip for, and
+//!   see that module;
+//! - the rate limit (`limit`) refuses a client that is over its rate with 429
+//!   and `Retry-After`, and see that module;
+//! - protection against cross-site request forgery (`csrf`) refuses a request
+//!   that a browser says came from another site, with 403, and needs no
+//!   secret, and see that module.
+//!
+//! One change in `http` was needed: `Router::fallback`, because a route
+//! pattern cannot match every method and path, and without it a request that
+//! no route takes would never reach a layer.
+
+pub mod compress;
+pub mod cors;
+pub mod csrf;
+mod headers;
+pub mod limit;
+
+use http::response::Response;
+use http::router::{Found, Router};
+use server::{Call, Handler};
+use std::sync::Arc;
+
+/// Something that wraps a handler in another.
+pub trait Layer: Send + Sync {
+    fn wrap(&self, inner: Handler) -> Handler;
+}
+
+impl<F: Fn(Handler) -> Handler + Send + Sync> Layer for F {
+    fn wrap(&self, inner: Handler) -> Handler {
+        self(inner)
+    }
+}
+
+/// Layers in the order a request meets them.
+#[derive(Default)]
+pub struct Stack {
+    layers: Vec<Box<dyn Layer>>,
+}
+
+impl Stack {
+    pub fn new() -> Stack {
+        Stack::default()
+    }
+
+    /// Adds `layer` inside the ones added so far. `new().layer(a).layer(b)`
+    /// runs `a`, then `b`, then the handler, then the rest of `b`, then the
+    /// rest of `a`.
+    pub fn layer(mut self, layer: impl Layer + 'static) -> Stack {
+        self.layers.push(Box::new(layer));
+        self
+    }
+
+    /// `handler` inside every layer: for one route.
+    pub fn wrap(&self, handler: Handler) -> Handler {
+        self.layers.iter().rev().fold(handler, |inner, layer| layer.wrap(inner))
+    }
+
+    /// `router` inside every layer, as one router: the layers see every
+    /// request, also those that no route takes (404, 405) and CORS preflights.
+    pub fn router(&self, router: Router<Handler>) -> Router<Handler> {
+        let router = Arc::new(router);
+        let core: Handler = Box::new(move |call: &Call| dispatch(&router, call));
+        Router::new().fallback(self.wrap(core))
+    }
+}
+
+/// What the server does with a request: find its route, or answer 404 or 405
+/// (these two answers must stay the same as `server`'s).
+fn dispatch(router: &Router<Handler>, call: &Call) -> Response {
+    // `HEAD` is routed as `GET`, as the server does.
+    let request = call.request;
+    let method = if request.method == "HEAD" { "GET" } else { request.method.as_str() };
+    match router.find(method, &request.path) {
+        Found::Route(handler, params) => handler(&Call { request, params, body: call.body, peer: call.peer }),
+        Found::NotFound => Response::text(404, "not found"),
+        Found::NotAllowed(methods) => {
+            headers::with_field(Response::text(405, "method not allowed"), "Allow", &methods.join(", "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

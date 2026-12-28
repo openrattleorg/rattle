@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check FUNCTIONALITY-CHECKLIST.yaml, so it stays honest.
 
-  --check        fail on any bad row, a wrong total, or a row deleted since BASE
-  --fix          rewrite meta.row_count and the state counts from the rows
+  --check        fail on any bad row, a stored total, or a row deleted since BASE
+  --fix          remove totals stored in meta (the file holds none)
+  --count        print the totals, counted from the rows
   --base REF     the git commit to compare with for deleted rows
                  (default: origin/main when it exists)
 
@@ -17,9 +18,15 @@ What it refuses:
   - an evidence path or test_file that git does not track, or a test_file
     that does not contain test_name
   - an owner state without owner_decision, or "Others" without a reason
-  - totals that differ from the rows, and an id that BASE had and HEAD lacks
-    (the file is append-only; a row that names the old id in renamed_from
-    keeps it)
+  - done_steps without open_steps or the other way round, an empty or repeated
+    step, or steps on a row that is not "No"
+  - a web_test or macos_test (path::name) that is not there, or on an open row
+  - totals stored in the file (meta.row_count, meta.openrattle_state_counts).
+    Every pull request that added a row or changed a state rewrote the same
+    few lines, so any two of them conflicted there; --count prints the totals
+    from the rows instead, and nothing has to be kept equal
+  - an id that BASE had and HEAD lacks (the file is append-only; a row that
+    names the old id in renamed_from keeps it)
 
 The file is read with a small parser for the one shape it uses (block rows of
 `key: value`, flow lists of paths), so it needs nothing outside Python.
@@ -31,15 +38,21 @@ import argparse
 import re
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
+
+import subjects
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "FUNCTIONALITY-CHECKLIST.yaml"
 FIELDS = {
     "id", "area", "feature", "rust", "openrattle", "origin", "evidence",
     "test_file", "test_name", "issue", "reason", "owner_decision", "achieved_at", "renamed_from",
+    "done_steps", "open_steps", "web_test", "macos_test",
 }
+STEPS = ("done_steps", "open_steps")
 OWNER_STATES = {"Owner don't need it", "Owner added function", "Owner override"}
+TOTALS = ("row_count", "openrattle_state_counts")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -59,8 +72,9 @@ def scalar(text: str):
 
 
 def parse(text: str) -> tuple[dict, list[dict]]:
-    """Return (meta, rows). meta holds allowed_states, areas, row_count and counts."""
-    meta: dict = {"allowed_states": [], "areas": [], "counts": {}}
+    """Return (meta, rows). meta holds allowed_states, areas and stored_totals
+    (the names of total fields found in the file, which should hold none)."""
+    meta: dict = {"allowed_states": [], "areas": [], "stored_totals": []}
     rows: list[dict] = []
     section = None
     sub = None
@@ -76,15 +90,12 @@ def parse(text: str) -> tuple[dict, list[dict]]:
                 if line.startswith("  ") and not line.startswith("   "):
                     key, _, value = line.strip().partition(":")
                     sub = key
-                    if key == "row_count":
-                        meta["row_count"] = int(value)
+                    if key in TOTALS:
+                        meta["stored_totals"].append(key)
                     elif key == "areas":
                         meta["areas"] = scalar(value)
                 elif sub == "allowed_states":
                     meta["allowed_states"].append(scalar(line.strip()[2:]))
-                elif sub == "openrattle_state_counts":
-                    key, _, value = line.strip().rpartition(":")
-                    meta["counts"][scalar(key)] = int(value)
             elif section == "rows":
                 stripped = line.rstrip()
                 if stripped.startswith("  - "):
@@ -113,6 +124,38 @@ def tracked() -> set[str]:
 def is_tracked(path: str, files: set[str]) -> bool:
     path = path.rstrip("/")
     return path in files or any(f.startswith(path + "/") for f in files)
+
+
+def is_calendar_date(value: object) -> bool:
+    if not isinstance(value, str) or not DATE.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def contains_test(path: Path, test_name: object) -> bool:
+    # Source files can name a function. Other evidence uses a bounded text marker.
+    name = str(test_name) if test_name is not None else ""
+    if not name:
+        return False
+    escaped = re.escape(name)
+    if path.suffix == ".rs" or path.suffix == ".rt" and "#[test]" in path.read_text(encoding="utf-8"):
+        decoration = (
+            r"(?:\s|//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/"
+            r"|#\s*\[[^\]]*\])*"
+        )
+        pattern = rf"^[ \t]*#\s*\[\s*test\s*\]{decoration}fn\s+{escaped}\s*\("
+    elif path.suffix in (".js", ".mjs", ".cjs"):
+        pattern = rf"^[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+{escaped}\s*\("
+    elif path.suffix == ".py" and name.isidentifier():
+        pattern = rf"^[ \t]*(?:async\s+)?def\s+{escaped}\s*\("
+    else:
+        boundary = r"\w.-" if path.suffix in (".yml", ".yaml") else r"\w"
+        pattern = rf"(?<![{boundary}]){escaped}(?![{boundary}])"
+    return re.search(pattern, path.read_text(encoding="utf-8"), re.MULTILINE) is not None
 
 
 def problems(meta: dict, rows: list[dict], files: set[str]) -> list[str]:
@@ -154,8 +197,8 @@ def problems(meta: dict, rows: list[dict], files: set[str]) -> list[str]:
                 for key in ("test_file", "test_name", "achieved_at"):
                     if not row.get(key):
                         out.append(f"{where} a fork row needs {key}")
-        if row.get("achieved_at") and not DATE.match(str(row["achieved_at"])):
-            out.append(f"{where} achieved_at must be YYYY-MM-DD")
+        if "achieved_at" in row and not is_calendar_date(row["achieved_at"]):
+            out.append(f"{where} achieved_at must be a valid YYYY-MM-DD date")
         for path in row.get("evidence") or []:
             if not is_tracked(path, files):
                 out.append(f"{where} evidence {path} is not a tracked file or folder")
@@ -163,17 +206,37 @@ def problems(meta: dict, rows: list[dict], files: set[str]) -> list[str]:
         if test_file:
             if test_file not in files:
                 out.append(f"{where} test_file {test_file} is not tracked")
-            elif str(row.get("test_name", "")) not in (ROOT / test_file).read_text():
+            elif not contains_test(ROOT / test_file, row.get("test_name")):
                 out.append(f"{where} {test_file} does not contain {row.get('test_name')!r}")
+        if any(key in row for key in STEPS):
+            steps = [row.get(key) for key in STEPS]
+            if state != "No":
+                out.append(f"{where} only a No row has steps left; remove done_steps and open_steps")
+            elif not all(isinstance(s, list) and s for s in steps):
+                out.append(f"{where} a part-done row needs both done_steps and open_steps, each with a step")
+            elif len(set(steps[0] + steps[1])) != len(steps[0] + steps[1]):
+                out.append(f"{where} a step is listed twice")
+        for key in ("web_test", "macos_test"):
+            if key in row:
+                path, _, name = str(row[key]).partition("::")
+                if not done:
+                    out.append(f"{where} {key} belongs on a finished row")
+                elif path not in files or not contains_test(ROOT / path, name):
+                    out.append(f"{where} {key} {row[key]} names no test that is there")
+    for key in meta.get("stored_totals", []):
+        out.append(
+            f"meta.{key} stores a total: two pull requests that each change a row then conflict on it; "
+            "remove it (run --fix), --count prints the totals"
+        )
+    return out
+
+
+def totals(rows: list[dict], allowed: list[str]) -> dict:
     counts = {s: 0 for s in allowed}
     for row in rows:
         if row.get("openrattle") in counts:
             counts[row["openrattle"]] += 1
-    if meta.get("row_count") != len(rows):
-        out.append(f"meta.row_count is {meta.get('row_count')}, the rows number {len(rows)} (run --fix)")
-    if meta["counts"] != counts:
-        out.append(f"meta.openrattle_state_counts differ from the rows: {counts} (run --fix)")
-    return out
+    return counts
 
 
 def deleted(rows: list[dict], base: str | None) -> list[str]:
@@ -199,18 +262,19 @@ def missing(old_rows: list[dict], rows: list[dict], base: str) -> list[str]:
     return [f"{r.get('id')}: deleted since {base}; rows are append-only" for r in old_rows if r.get("id") not in now]
 
 
-def fix(text: str, rows: list[dict], allowed: list[str]) -> str:
-    counts = {s: 0 for s in allowed}
-    for row in rows:
-        if row.get("openrattle") in counts:
-            counts[row["openrattle"]] += 1
-    text = re.sub(r"(?m)^  row_count: \d+$", f"  row_count: {len(rows)}", text)
-    # only the state counts are `    "State": N` lines at four spaces
-    for state, n in counts.items():
-        text = re.sub(
-            rf'(?m)^    "{re.escape(state)}": \d+$', f'    "{state}": {n}', text, count=1
-        )
-    return text
+def fix(text: str) -> str:
+    """The text without the totals an older version of this file stored in meta."""
+    out, skipping = [], False
+    for line in text.splitlines(keepends=True):
+        if skipping and line.startswith("    "):
+            continue
+        skipping = False
+        key = line.strip().partition(":")[0]
+        if line.startswith("  ") and not line.startswith("   ") and key in TOTALS:
+            skipping = True
+            continue
+        out.append(line)
+    return "".join(out)
 
 
 def main(argv: list[str]) -> int:
@@ -218,6 +282,7 @@ def main(argv: list[str]) -> int:
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--fix", action="store_true")
+    mode.add_argument("--count", action="store_true")
     ap.add_argument("--base")
     args = ap.parse_args(argv)
     path = ROOT / NAME
@@ -228,9 +293,15 @@ def main(argv: list[str]) -> int:
         print(e, file=sys.stderr)
         return 1
     if args.fix:
-        path.write_text(fix(text, rows, meta["allowed_states"]))
+        path.write_text(fix(text))
         text = path.read_text()
         meta, rows = parse(text)
+    if args.count:
+        print(f"rows: {len(rows)}")
+        for state, n in totals(rows, meta["allowed_states"]).items():
+            print(f"{state}: {n}")
+        return 0
+    subjects.some(NAME, "rows", rows)
     found = problems(meta, rows, tracked()) + deleted(rows, args.base)
     for p in found:
         print(f"{NAME}: {p}", file=sys.stderr)

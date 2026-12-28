@@ -1,0 +1,197 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- SHA-256 as FIPS 180-4 (August 2015) defines it, for a message of whole bytes. Section numbers are FIPS 180-4's.
+--
+-- A message is a list of bytes, each below 256, and its length l in bits is 8 times their number. A word is a
+-- number below 2^32 (w = 32, section 2.1). Nothing here is code: the contracts in src/sha256.rt say that the code
+-- computes these functions, and the tests at the end evaluate them on NIST's examples.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bits use bit_not
+from native.Bool use ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- 2.2.2 and 3.2: + is addition modulo 2^32.
+infixl 65 ◌⊞◌
+abbrev pub ◌⊞◌ : ℕ → ℕ → ℕ
+x ⊞ y = (x + y) % 2 ^ 32
+
+-- 2.2.2 and 3.2: ROTR^n(x) = (x >> n) ∨ (x << w - n), and SHR^n(x) = x >> n, for 0 ≤ n < 32. The shift to the
+-- left keeps the low 32 bits.
+abbrev pub ROTR : ℕ → ℕ → ℕ
+ROTR n x = bit_or (x / 2 ^ n) (x * 2 ^ (32 - n) % 2 ^ 32)
+
+abbrev pub SHR : ℕ → ℕ → ℕ
+SHR n x = x / 2 ^ n
+
+-- 4.1.2, (4.2): Ch(x, y, z) = (x ∧ y) ⊕ (¬x ∧ z), where ¬ is the complement of the 32 bits of a word (2.2.2).
+abbrev pub Ch : ℕ → ℕ → ℕ → ℕ
+Ch x y z = bit_xor (bit_and x y) (bit_and (bit_not 32 x) z)
+
+-- 4.1.2, (4.3): Maj(x, y, z) = (x ∧ y) ⊕ (x ∧ z) ⊕ (y ∧ z).
+abbrev pub Maj : ℕ → ℕ → ℕ → ℕ
+Maj x y z = bit_xor (bit_xor (bit_and x y) (bit_and x z)) (bit_and y z)
+
+-- 4.1.2, (4.4): Σ0(x) = ROTR^2(x) ⊕ ROTR^13(x) ⊕ ROTR^22(x).
+abbrev pub Σ0 : ℕ → ℕ
+Σ0 x = bit_xor (bit_xor (ROTR 2 x) (ROTR 13 x)) (ROTR 22 x)
+
+-- 4.1.2, (4.5): Σ1(x) = ROTR^6(x) ⊕ ROTR^11(x) ⊕ ROTR^25(x).
+abbrev pub Σ1 : ℕ → ℕ
+Σ1 x = bit_xor (bit_xor (ROTR 6 x) (ROTR 11 x)) (ROTR 25 x)
+
+-- 4.1.2, (4.6): σ0(x) = ROTR^7(x) ⊕ ROTR^18(x) ⊕ SHR^3(x).
+abbrev pub σ0 : ℕ → ℕ
+σ0 x = bit_xor (bit_xor (ROTR 7 x) (ROTR 18 x)) (SHR 3 x)
+
+-- 4.1.2, (4.7): σ1(x) = ROTR^17(x) ⊕ ROTR^19(x) ⊕ SHR^10(x).
+abbrev pub σ1 : ℕ → ℕ
+σ1 x = bit_xor (bit_xor (ROTR 17 x) (ROTR 19 x)) (SHR 10 x)
+
+-- 4.2.2: the constants K_0 to K_63.
+abbrev pub K : List ℕ
+K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+-- 5.3.3: the initial hash value H^(0).
+abbrev pub H0 : List ℕ
+H0 = [ 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 ]
+
+-- 5.1.1: the number of zero bytes after the byte 0x80. FIPS appends the bit 1 and k zero bits, with k the least
+-- such that l + 1 + k ≡ 448 (mod 512). For l = 8 × length, the bit 1 and the first seven zero bits are the byte
+-- 0x80, and the other k - 7 zero bits are this many bytes.
+abbrev pub zero_bytes : ℕ → ℕ
+zero_bytes length = (119 - length % 64) % 64
+
+-- 3.1, 2: a word as four bytes, the most significant first ("big-endian").
+abbrev pub bytes : ℕ → List ℕ
+bytes x = [ x / 2 ^ 24 % 256, x / 2 ^ 16 % 256, x / 2 ^ 8 % 256, x % 256 ]
+
+-- 5.1.1: a message padded as for a length of l bits: the message, 0x80, the zero bytes, and l as a 64-bit number,
+-- big-endian. The zero bytes depend only on the length modulo 64, so this also pads the bytes after any whole
+-- blocks, given the length of the whole message.
+abbrev pub pad_with : List ℕ → ℕ → List ℕ
+pad_with msg l =
+    msg
+    ++ [ 0x80 ]
+    ++ replicate (zero_bytes (length msg)) 0
+    ++ bytes (l / 2 ^ 32 % 2 ^ 32)
+    ++ bytes (l % 2 ^ 32)
+
+-- 5.1.1: the padded message, for l = 8 × its length. FIPS defines SHA-256 for l < 2^64; for a longer message this
+-- writes l mod 2^64.
+abbrev pub pad : List ℕ → List ℕ
+pad msg = pad_with msg (8 * length msg)
+
+-- 3.1, 2 and 5.2.1: M_t, word t of a block of 64 bytes, from its bytes 4t to 4t + 3, the first the most
+-- significant.
+abbrev pub M : List ℕ → ℕ → ℕ
+M block t =
+    get_or block (4 * t) 0 * 2 ^ 24
+    + get_or block (4 * t + 1) 0 * 2 ^ 16
+    + get_or block (4 * t + 2) 0 * 2 ^ 8
+    + get_or block (4 * t + 3) 0
+
+-- 6.2.2, step 1: W_t = M_t for t < 16, and σ1(W_{t-2}) + W_{t-7} + σ0(W_{t-15}) + W_{t-16} for 16 ≤ t ≤ 63,
+-- where W is W_0 to W_{t-1}.
+abbrev pub W_next : List ℕ → List ℕ → ℕ → ℕ
+W_next block W t =
+    cond (ltb t 16) (M block t) (
+      σ1 (get_or W (t - 2) 0) ⊞ get_or W (t - 7) 0 ⊞ σ0 (get_or W (t - 15) 0) ⊞ get_or W (t - 16) 0)
+
+-- 6.2.2, step 1: W_0 to W_{t-1}.
+abbrev pub W_upto : List ℕ → ℕ → List ℕ
+W_upto block zero = []
+W_upto block (suc t) = let W : List ℕ = W_upto block t in W ++ [ W_next block W t ]
+
+-- 6.2.2, step 1: the message schedule W_0 to W_63 of a block.
+abbrev pub schedule : List ℕ → List ℕ
+schedule block = W_upto block 64
+
+-- 6.2.2, step 3: round t, which turns the working variables a, b, c, d, e, f, g, h into the next ones, given K_t
+-- and W_t. A list of any other length is never given.
+abbrev pub round : (Kt Wt : ℕ) → List ℕ → List ℕ
+round Kt Wt (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) =
+    let T1 : ℕ = h ⊞ Σ1 e ⊞ Ch e f g ⊞ Kt ⊞ Wt in
+    let T2 : ℕ = Σ0 a ⊞ Maj a b c in
+    [ T1 ⊞ T2, a, b, c, d ⊞ T1, e, f, g ]
+round _ _ other = other
+
+-- 6.2.2, step 3: the working variables after rounds 0 to t - 1, from those that step 2 set.
+abbrev pub after_rounds : List ℕ → List ℕ → ℕ → List ℕ
+after_rounds W vars zero = vars
+after_rounds W vars (suc t) = round (get_or K t 0) (get_or W t 0) (after_rounds W vars t)
+
+-- 6.2.2, step 4: H_j^(i) = (the j-th working variable) + H_j^(i-1).
+abbrev pub add_each : List ℕ → List ℕ → List ℕ
+add_each (x ∷ xs) (y ∷ ys) = (x ⊞ y) ∷ add_each xs ys
+add_each _ _ = []
+
+-- 6.2.2, steps 1 to 4: H^(i), from H^(i-1) and the block M^(i) of 64 bytes. Step 2 sets a to h to H^(i-1).
+abbrev pub compress : List ℕ → List ℕ → List ℕ
+compress H block = add_each (after_rounds (schedule block) H 64) H
+
+-- 5.2.1 and 6.2.2: the hash value after the first i blocks of 64 bytes of P, from the hash value H.
+abbrev pub hash_blocks : List ℕ → List ℕ → ℕ → List ℕ
+hash_blocks H P zero = H
+hash_blocks H P (suc i) = compress (hash_blocks H P i) (take 64 (drop (64 * i) P))
+
+-- 6.2.2: the digest H_0^(N) || H_1^(N) || ... || H_7^(N), each word as four bytes (3.1).
+abbrev pub digest : List ℕ → List ℕ
+digest [] = []
+digest (x ∷ H) = bytes x ++ digest H
+
+-- 6.2: SHA-256 of a message of whole bytes. The padded message has N = length / 64 blocks.
+abbrev pub sha256 : List ℕ → List ℕ
+sha256 msg = digest (hash_blocks H0 (pad msg) (length (pad msg) / 64))
+
+-- ---- The hasher that takes the message in pieces, `Sha256` in src/sha256.rt. FIPS 180-4 has no such thing.
+
+-- After a message m, a `Sha256` holds the hash value of m's whole blocks (6.2.2), the bytes after them, and m's
+-- length.
+abbrev pub Holds : (state buf : List ℕ) (len : ℕ) (m : List ℕ) → Type 0
+Holds state buf len m =
+    (state ≡ hash_blocks H0 m (length m / 64))
+    × (buf ≡ drop (64 * (length m / 64)) m)
+    × (len ≡ length m)
+
+-- These evaluate the definitions above on NIST's examples for SHA-256 (csrc.nist.gov, "Examples with
+-- Intermediate Values"), and AnTT checks each by computing both sides. "abc", one block:
+pub abc : sha256 [ 97, 98, 99 ] ≡ [
+  0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+  0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+]
+unfolding replicate
+abc = refl
+
+-- "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56 bytes, which pad to two blocks:
+pub two_blocks : sha256 [
+  97, 98, 99, 100, 98, 99, 100, 101, 99, 100, 101, 102, 100, 101, 102, 103, 101, 102, 103, 104, 102, 103, 104, 105,
+  103, 104, 105, 106, 104, 105, 106, 107, 105, 106, 107, 108, 106, 107, 108, 109, 107, 108, 109, 110, 108, 109, 110, 111,
+  109, 110, 111, 112, 110, 111, 112, 113
+] ≡ [
+  0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
+  0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1
+]
+unfolding replicate
+two_blocks = refl
+
+-- The empty message, whose one block is all padding:
+pub empty : sha256 [] ≡ [
+  0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+  0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+]
+unfolding replicate
+empty = refl

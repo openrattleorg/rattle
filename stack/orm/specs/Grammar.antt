@@ -1,0 +1,394 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a text of SQL is read. This is what "the text says" means, so it is written to be compared with a database's own
+-- rules, and stricter than they are: keywords are in capitals and names in small letters, each `AND`, `OR` and `NOT` has
+-- its brackets, and there is no comment, no literal and no second statement, since no rule reads one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.sql.specs.Request use
+    Condition, Field, Given, Ordering, Request, Rule, both, compare, count, create, delete, either, in_name_byte, insert, is_digit, is_name, in_word_byte,
+    is_null, is_upper, key_rule, map_request, most_levels, negation, no_rule, not_null_rule, same_text, select, starts_name, update, value_at, values_request
+from Rattle.sql.types use Dialect, Names, Op, Places
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Words and signs
+
+pub data Fixed : Type 0 where
+  opening closing comma star : Fixed
+  AND ASC BY COUNT DELETE DESC FIRST FROM INSERT INTO IS LAST LIMIT : Fixed
+  CREATE EXISTS IF KEY PRIMARY TABLE TRUE : Fixed
+  NOT NULL NULLS OFFSET OR ORDER SELECT SET UPDATE VALUES WHERE : Fixed
+
+abbrev pub code : Fixed → ℕ
+code opening = 0
+code closing = 1
+code comma = 2
+code star = 3
+code AND = 4
+code ASC = 5
+code BY = 6
+code COUNT = 7
+code DELETE = 8
+code DESC = 9
+code FIRST = 10
+code FROM = 11
+code INSERT = 12
+code INTO = 13
+code IS = 14
+code LAST = 15
+code LIMIT = 16
+code NOT = 17
+code NULL = 18
+code NULLS = 19
+code OFFSET = 20
+code OR = 21
+code ORDER = 22
+code SELECT = 23
+code SET = 24
+code UPDATE = 25
+code VALUES = 26
+code WHERE = 27
+code CREATE = 28
+code EXISTS = 29
+code IF = 30
+code KEY = 31
+code PRIMARY = 32
+code TABLE = 33
+code TRUE = 34
+
+abbrev pub same : Fixed → Fixed → Bool
+same a b = eqb (code a) (code b)
+
+abbrev pub keywords : List (List ℕ × Fixed)
+keywords = [
+  (bytes "AND", AND), (bytes "ASC", ASC), (bytes "BY", BY), (bytes "COUNT", COUNT), (bytes "DELETE", DELETE),
+  (bytes "DESC", DESC), (bytes "FIRST", FIRST), (bytes "FROM", FROM), (bytes "INSERT", INSERT), (bytes "INTO", INTO),
+  (bytes "IS", IS), (bytes "LAST", LAST), (bytes "LIMIT", LIMIT), (bytes "NOT", NOT), (bytes "NULL", NULL),
+  (bytes "NULLS", NULLS), (bytes "OFFSET", OFFSET), (bytes "OR", OR), (bytes "ORDER", ORDER),
+  (bytes "SELECT", SELECT), (bytes "SET", SET), (bytes "UPDATE", UPDATE), (bytes "VALUES", VALUES),
+  (bytes "WHERE", WHERE), (bytes "CREATE", CREATE), (bytes "EXISTS", EXISTS), (bytes "IF", IF), (bytes "KEY", KEY),
+  (bytes "PRIMARY", PRIMARY), (bytes "TABLE", TABLE),
+  (bytes "TRUE", TRUE),
+]
+
+abbrev pub find : List (List ℕ × Fixed) → List ℕ → Option Fixed
+find [] w = none
+find (k ∷ rest) w = cond (same_text k.0 w) (some k.1) (find rest w)
+
+pub data Token : Type 0 where
+  fixed : Fixed → Token
+  word : List ℕ → Token
+  name : List ℕ → Token
+  mark : ℕ → Token
+  comparison : Op → Token
+
+-- ---- From bytes to tokens, one byte at a time
+
+pub data State : Type 0 where
+  between : State
+  in_word : List ℕ → State
+  in_size : List ℕ → State
+  in_name : List ℕ → State
+  in_quotes : (closing : ℕ) → List ℕ → State
+  after_quotes : (closing : ℕ) → List ℕ → State
+  after_at : State
+  before_number : State
+  in_number : ℕ → State
+  after_less : State
+  after_greater : State
+
+abbrev pub Tokens : Type 0
+Tokens = Option (List Token)
+
+abbrev pub emit : Token → Tokens → Tokens
+emit t none = none
+emit t (some later) = some (t ∷ later)
+
+-- A word in capitals is one of a statement, or else a type: only `read_type` takes such a one.
+abbrev pub word_token : Option Fixed → List ℕ → Token
+word_token none w = word w
+word_token (some k) w = fixed k
+
+-- What is read when the text ends here, or something new begins.
+abbrev pub finish : State → Tokens → Tokens
+finish between later = later
+finish (in_word w) later = emit (word_token (find keywords w) w) later
+finish (in_size w) later = none
+finish (in_name n) later = emit (name n) later
+finish (in_quotes q n) later = none
+finish (after_quotes q n) later = emit (name n) later
+finish after_at later = none
+finish before_number later = none
+finish (in_number n) later = emit (mark n) later
+finish after_less later = emit (comparison Op.Lt) later
+finish after_greater later = emit (comparison Op.Gt) later
+
+-- What a byte does to what is being read: it goes on, it ends it and belongs to it, it begins something new, or it can't
+-- stand there.
+pub data Next : Type 0 where
+  more : State → Next
+  done : Token → Next
+  over : Next
+  wrong : Next
+
+-- `COUNT(` is a word and a bracket. The bracket that touches a type begins its size.
+abbrev pub is_no_keyword : Option Fixed → Bool
+is_no_keyword none = true
+is_no_keyword (some _) = false
+
+abbrev pub next : State → (byte : ℕ) → Next
+next between b = over
+next (in_word w) b =
+    cond (in_word_byte b) (more (in_word (w ++ [ b ])))
+      (cond (in_name_byte b) wrong (cond (eqb b 40 && is_no_keyword (find keywords w)) (more (in_size (w ++ [ b ]))) over))
+next (in_size w) b = cond (in_word_byte b) (more (in_size (w ++ [ b ]))) (cond (eqb b 41) (done (word (w ++ [ b ]))) wrong)
+next (in_name n) b = cond (in_name_byte b) (more (in_name (n ++ [ b ]))) (cond (is_upper b) wrong over)
+next (in_quotes q n) b =
+    cond (in_name_byte b) (more (in_quotes q (n ++ [ b ]))) (cond (eqb b q) (more (after_quotes q n)) wrong)
+next (after_quotes q n) b = cond (eqb b q) wrong over
+next after_at b = cond (eqb b 112) (more before_number) wrong
+next before_number b = cond (is_digit b) (more (in_number (b - 48))) wrong
+next (in_number n) b =
+    cond (is_digit b) (more (in_number (n * 10 + (b - 48)))) (cond (in_name_byte b || is_upper b) wrong over)
+next after_less b = cond (eqb b 61) (done (comparison Op.Le)) (cond (eqb b 62) (done (comparison Op.Ne)) over)
+next after_greater b = cond (eqb b 61) (done (comparison Op.Ge)) over
+
+-- What `?`, `$`, `:`, `@`, `"`, a backtick and a small letter begin is the database's choice.
+abbrev pub begin_place : Places → (byte : ℕ) → Option State
+begin_place Places.Question b = none
+begin_place Places.Dollar b = cond (eqb b 36) (some before_number) none
+begin_place Places.Colon b = cond (eqb b 58) (some before_number) none
+begin_place Places.At b = cond (eqb b 64) (some after_at) none
+
+abbrev pub counts_places : Places → Bool
+counts_places Places.Question = true
+counts_places _ = false
+
+abbrev pub begin_name : Names → (byte : ℕ) → Option State
+begin_name Names.Plain b = cond (starts_name b) (some (in_name [ b ])) none
+begin_name Names.Quotes b = cond (eqb b 34) (some (in_quotes 34 [])) none
+begin_name Names.Backticks b = cond (eqb b 96) (some (in_quotes 96 [])) none
+
+abbrev pub go_on : Option State → (State → Tokens) → Tokens → Tokens
+go_on none go other = other
+go_on (some s) go other = go s
+
+-- What a byte begins. `before` is how many placeholders came before it: a `?` has no number, so it gets the next one.
+abbrev pub begin : Dialect → (before byte : ℕ) → (State → ℕ → Tokens) → Tokens
+begin d n b go =
+    cond (eqb b 32) (go between n)
+      (cond (eqb b 40) (emit (fixed opening) (go between n))
+        (cond (eqb b 41) (emit (fixed closing) (go between n))
+          (cond (eqb b 42) (emit (fixed star) (go between n))
+            (cond (eqb b 44) (emit (fixed comma) (go between n))
+              (cond (eqb b 61) (emit (comparison Op.Eq) (go between n))
+                (cond (eqb b 60) (go after_less n)
+                  (cond (eqb b 62) (go after_greater n)
+                    (cond (is_upper b) (go (in_word [ b ]) n)
+                      (cond (eqb b 63) (cond (counts_places d.places) (emit (mark (suc n)) (go between (suc n))) none)
+                        (go_on (begin_place d.places b) (λ s. go s (suc n))
+                          (go_on (begin_name d.names b) (λ s. go s n) none)))))))))))
+
+abbrev pub follow : Next → (more : State → Tokens) (done : Token → Tokens) (over : Tokens) → Tokens
+follow (more s) m f o = m s
+follow (done t) m f o = f t
+follow over m f o = o
+follow wrong m f o = none
+
+unfoldable pub tokens : Dialect → State → (before : ℕ) → (text : List ℕ) → Tokens
+tokens d s n [] = finish s (some [])
+tokens d s n (b ∷ rest) =
+    follow (next s b) (λ s'. tokens d s' n rest) (λ t. emit t (tokens d between n rest))
+      (finish s (begin d n b (λ s' m. tokens d s' m rest)))
+
+-- ---- From tokens to a request
+
+abbrev pub Reader : Type 0 → Type 0
+Reader A = List Token → Option (A × List Token)
+
+unfoldable pub and_then : {A B : Type 0} → Option A → (A → Option B) → Option B
+and_then none f = none
+and_then (some x) f = f x
+
+unfoldable pub starts : Fixed → List Token → Bool
+starts w (fixed v ∷ rest) = same w v
+starts w _ = false
+
+unfoldable pub skip : Fixed → List Token → Option (List Token)
+skip w (fixed v ∷ rest) = cond (same w v) (some rest) none
+skip w _ = none
+
+unfoldable pub skip_equals : List Token → Option (List Token)
+skip_equals (comparison Op.Eq ∷ rest) = some rest
+skip_equals _ = none
+
+unfoldable pub read_name : Reader (List ℕ)
+read_name (name n ∷ rest) = cond (is_name n) (some (n, rest)) none
+read_name _ = none
+
+unfoldable pub read_mark : Reader ℕ
+read_mark (mark k ∷ rest) = some (k, rest)
+read_mark _ = none
+
+-- One or more, with commas between them.
+unfoldable pub listed : {A : Type 0} → (most : ℕ) → Reader A → Reader (List A)
+listed zero item text = none
+listed (suc most) item text = and_then (item text) λ first.
+    cond (starts comma first.1)
+      (and_then (skip comma first.1)
+        λ rest. and_then (listed most item rest) λ later. some (first.0 ∷ later.0, later.1))
+      (some ([ first.0 ], first.1))
+
+unfoldable pub read_list : {A : Type 0} → Reader A → Reader (List A)
+read_list item text = listed (length text) item text
+
+unfoldable pub read_test : (column : List ℕ) → Reader (Condition ℕ)
+read_test c (comparison op ∷ mark k ∷ rest) = some (compare c op k, rest)
+read_test c (fixed IS ∷ fixed NULL ∷ rest) = some (is_null c, rest)
+read_test c _ = none
+
+-- What is after `(` and one condition
+unfoldable pub read_second : (first : Condition ℕ) → Reader (Condition ℕ) → Reader (Condition ℕ)
+read_second a condition text =
+    cond (starts AND text)
+      (and_then (skip AND text) λ rest. and_then (condition rest) λ b. and_then (skip closing b.1) λ end. some (both a b.0, end))
+      (and_then (skip OR text) λ rest. and_then (condition rest) λ b. and_then (skip closing b.1) λ end. some (either a b.0, end))
+
+unfoldable pub read_condition : (levels : ℕ) → Reader (Condition ℕ)
+read_condition zero text = none
+read_condition (suc n) text =
+    cond (starts opening text)
+      (and_then (skip opening text) λ inner.
+        cond (starts NOT inner)
+          (and_then (skip NOT inner) λ rest. and_then (read_condition n rest)
+            λ a. and_then (skip closing a.1) λ end. some (negation a.0, end))
+          (and_then (read_condition n inner) λ a. read_second a.0 (read_condition n) a.1))
+      (and_then (read_name text) λ c. read_test c.0 c.1)
+
+unfoldable pub optional : {A : Type 0} → Fixed → Reader A → Reader (Option A)
+optional w item text =
+    cond (starts w text) (and_then (skip w text) λ rest. and_then (item rest) λ a. some (some a.0, a.1))
+      (some (none, text))
+
+unfoldable pub read_filter : Reader (Option (Condition ℕ))
+read_filter = optional WHERE (read_condition most_levels)
+
+-- The rows that an `UPDATE` or a `DELETE` is about. Where a database needs a `WHERE`, that of a whole table is `WHERE TRUE`.
+unfoldable pub read_needed : Reader (Option (Condition ℕ))
+read_needed text = and_then (skip WHERE text) λ rest.
+    cond (starts TRUE rest) (and_then (skip TRUE rest) λ end. some (none, end))
+      (and_then (read_condition most_levels rest) λ c. some (some c.0, c.1))
+
+unfoldable pub read_changed : Dialect → Reader (Option (Condition ℕ))
+read_changed d text = cond d.needs_where (read_needed text) (read_filter text)
+
+-- A database that sorts NULL last by itself is told to sort it first, as the smallest value.
+unfoldable pub skip_nulls : Dialect → Fixed → List Token → Option (List Token)
+skip_nulls d side text = cond d.orders_nulls (and_then (skip NULLS text) λ rest. skip side rest) (some text)
+
+unfoldable pub read_ordering : Dialect → Reader Ordering
+read_ordering d text = and_then (read_name text) λ c.
+    cond (starts ASC c.1)
+      (and_then (skip ASC c.1) λ rest. and_then (skip_nulls d FIRST rest) λ end. some ((c.0, false), end))
+      (and_then (skip DESC c.1) λ rest. and_then (skip_nulls d LAST rest) λ end. some ((c.0, true), end))
+
+-- `ORDER BY` and one or more, or nothing
+unfoldable pub read_order : Dialect → Reader (List Ordering)
+read_order d text =
+    cond (starts ORDER text)
+      (and_then (skip ORDER text) λ rest. and_then (skip BY rest) λ items. read_list (read_ordering d) items)
+      (some ([], text))
+
+unfoldable pub read_change : Reader (Given ℕ)
+read_change text = and_then (read_name text) λ c. and_then (skip_equals c.1) λ rest. and_then (read_mark rest)
+      λ k. some ((c.0, k.0), k.1)
+
+-- The columns of an INSERT with its placeholders: as many of one as of the other.
+unfoldable pub paired : List (List ℕ) → List ℕ → Option (List (Given ℕ))
+paired [] [] = some []
+paired (c ∷ cs) (k ∷ ks) = and_then (paired cs ks) λ later. some ((c, k) ∷ later)
+paired _ _ = none
+
+-- The end of the text
+unfoldable pub ended : {A : Type 0} → A → List Token → Option A
+ended a [] = some a
+ended a _ = none
+
+unfoldable pub read_type : Reader (List ℕ)
+read_type (word w ∷ rest) = some (w, rest)
+read_type _ = none
+
+unfoldable pub read_rule : Reader Rule
+read_rule text =
+    cond (starts PRIMARY text) (and_then (skip PRIMARY text) λ rest. and_then (skip KEY rest) λ end. some (key_rule, end))
+      (cond (starts NOT text) (and_then (skip NOT text) λ rest. and_then (skip NULL rest) λ end. some (not_null_rule, end))
+        (some (no_rule, text)))
+
+unfoldable pub read_field : Reader Field
+read_field text = and_then (read_name text) λ c. and_then (read_type c.1) λ t. and_then (read_rule t.1)
+      λ r. some (record { column = c.0; sql_type = t.0; rule = r.0 }, r.1)
+
+unfoldable pub read_create : List Token → Option (Request ℕ)
+read_create text = and_then (skip TABLE text) λ t0. and_then (skip IF t0) λ t1. and_then (skip NOT t1)
+      λ t2. and_then (skip EXISTS t2) λ t3. and_then (read_name t3) λ t. and_then (skip opening t.1)
+          λ t4. and_then (read_list read_field t4) λ fs. and_then (skip closing fs.1) λ end. ended (create t.0 fs.0) end
+
+unfoldable pub read_insert : List Token → Option (Request ℕ)
+read_insert text = and_then (skip INTO text) λ t0. and_then (read_name t0) λ t. and_then (skip opening t.1)
+      λ t1. and_then (read_list read_name t1) λ cs. and_then (skip closing cs.1) λ t2. and_then (skip VALUES t2)
+          λ t3. and_then (skip opening t3) λ t4. and_then (read_list read_mark t4) λ ks. and_then (skip closing ks.1)
+              λ end. and_then (paired cs.0 ks.0) λ cells. ended (insert t.0 cells) end
+
+unfoldable pub read_count : List Token → Option (Request ℕ)
+read_count text = and_then (skip opening text) λ t0. and_then (skip star t0) λ t1. and_then (skip closing t1)
+      λ t2. and_then (skip FROM t2) λ t3. and_then (read_name t3) λ t. and_then (read_filter t.1)
+          λ w. ended (count t.0 w.0) w.1
+
+-- OFFSET is read only after a LIMIT.
+unfoldable pub read_offset : (limit : Option ℕ) → Reader (Option ℕ)
+read_offset none text = some (none, text)
+read_offset (some _) text = optional OFFSET read_mark text
+
+unfoldable pub read_select : Dialect → List Token → Option (Request ℕ)
+read_select d text = and_then (read_list read_name text) λ cs. and_then (skip FROM cs.1)
+      λ t0. and_then (read_name t0) λ t. and_then (read_filter t.1) λ w. and_then (read_order d w.1)
+          λ o. and_then (optional LIMIT read_mark o.1) λ l. and_then (read_offset l.0 l.1)
+              λ s. ended (select t.0 cs.0 w.0 o.0 l.0 s.0) s.1
+
+unfoldable pub read_update : Dialect → List Token → Option (Request ℕ)
+read_update d text = and_then (read_name text) λ t. and_then (skip SET t.1) λ t0. and_then (read_list read_change t0)
+      λ cells. and_then (read_changed d cells.1) λ w. ended (update t.0 cells.0 w.0) w.1
+
+unfoldable pub read_delete : Dialect → List Token → Option (Request ℕ)
+read_delete d text = and_then (skip FROM text) λ t0. and_then (read_name t0) λ t. and_then (read_changed d t.1)
+      λ w. ended (delete t.0 w.0) w.1
+
+unfoldable pub read_request : Dialect → List Token → Option (Request ℕ)
+read_request d (fixed CREATE ∷ rest) = read_create rest
+read_request d (fixed INSERT ∷ rest) = read_insert rest
+read_request d (fixed UPDATE ∷ rest) = read_update d rest
+read_request d (fixed DELETE ∷ rest) = read_delete d rest
+read_request d (fixed SELECT ∷ rest) =
+    cond (starts COUNT rest) (and_then (skip COUNT rest) λ text. read_count text) (read_select d rest)
+read_request d _ = none
+
+-- The request that a text asks, with the number of a placeholder for each value. `none` if it asks nothing.
+unfoldable pub read : Dialect → (text : List ℕ) → Option (Request ℕ)
+read d text = and_then (tokens d between 0 text) λ ts. read_request d ts
+
+-- ---- What a text and its values ask
+
+-- The grammar reads the text as a request with numbers in place of values. Put back the value that each number stands for,
+-- and it is the request given. No value is left over.
+abbrev pub Asks : {V : Type 0} → Dialect → (text : List ℕ) (values : List V) → Request V → Type 0
+Asks d text values request =
+    (asked : Request ℕ) × (read d text ≡ some asked)
+    × (map_request (value_at values) asked ≡ map_request some request)
+    × (length (values_request asked) ≡ length values)

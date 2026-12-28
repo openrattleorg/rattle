@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+use crate::globals::{Cycle, Global, Globals};
+use crate::reactive::Error;
+use std::cell::Cell;
+use ui::element::{Element, Node};
+use ui::render::render_to_string;
+
+static COUNT: Global<i64> = Global::signal(|| 1);
+static DOUBLE: Global<i64> = Global::memo(|app| {
+    let count = app.signal(&COUNT)?;
+    Ok(app.reactive().memo(move |cx| cx.read(count).copied().unwrap_or(0) * 2))
+});
+static UNUSED: Global<i64> = Global::signal(|| 7);
+static LOOP: Global<i64> = Global::memo(|app| app.signal(&LOOP));
+
+thread_local! {
+    static MADE: Cell<u32> = const { Cell::new(0) };
+}
+static COUNTED: Global<i64> = Global::signal(|| {
+    MADE.with(|made| made.set(made.get() + 1));
+    5
+});
+
+/// A component deep in the page: it reads the globals with no props.
+fn badge(app: &mut Globals<i64>) -> Element {
+    let count = *app.get(&COUNT).unwrap();
+    let text = format!("{count} / {}", app.get(&DOUBLE).unwrap());
+    Element::node(Node::new("span").unwrap().child(Element::text(&text)).unwrap())
+}
+
+fn page(app: &mut Globals<i64>) -> String {
+    let badge = badge(app);
+    render_to_string(&Element::node(Node::new("main").unwrap().child(badge).unwrap()))
+}
+
+#[test]
+fn two_app_instances_each_get_their_own_copy_of_a_global() {
+    let mut first = Globals::new();
+    let mut second = Globals::new();
+    assert_eq!(page(&mut first), "<main><span>1 / 2</span></main>");
+    assert_eq!(page(&mut second), "<main><span>1 / 2</span></main>");
+
+    // A write in one app shows in its memo and its page, never the other's.
+    first.set(&COUNT, 4).unwrap();
+    assert_eq!(page(&mut first), "<main><span>4 / 8</span></main>");
+    assert_eq!(page(&mut second), "<main><span>1 / 2</span></main>");
+    second.set(&COUNT, 10).unwrap();
+    assert_eq!((first.get(&DOUBLE), second.get(&DOUBLE)), (Ok(&8), Ok(&20)));
+
+    // A use is the same signal each time; distinct globals are distinct.
+    assert_eq!(first.signal(&COUNT), first.signal(&COUNT));
+    assert_ne!(first.signal(&COUNT), first.signal(&UNUSED));
+    assert_eq!(first.get(&UNUSED), Ok(&7));
+
+    // A global is made once per app, on first use, from its declaration.
+    let made = || MADE.with(Cell::get);
+    let mut third = Globals::new();
+    assert_eq!(made(), 0);
+    assert_eq!(third.get(&COUNTED), Ok(&5));
+    third.set(&COUNTED, 6).unwrap();
+    assert_eq!((third.get(&COUNTED), made()), (Ok(&6), 1));
+    assert_eq!((Globals::new().get(&COUNTED), made()), (Ok(&5), 2));
+
+    // A memo is read only, and one that needs itself is refused.
+    assert_eq!(first.set(&DOUBLE, 3), Err(Error::ReadOnly(first.signal(&DOUBLE).unwrap())));
+    assert_eq!(first.signal(&LOOP), Err(Cycle));
+    assert_eq!(first.set(&LOOP, 1), Err(Error::Cycle));
+    assert_eq!(first.get(&COUNT), Ok(&4));
+}

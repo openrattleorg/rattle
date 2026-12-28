@@ -1,0 +1,68 @@
+//! The markup formatter: golden files, idempotence over every file that
+//! uses `markup!`, and markup it cannot read left alone.
+
+use crate::format::{Kind, format, tokenize};
+
+/// Every token but separating commas: what the macro sees.
+fn tokens(source: &str) -> Vec<&str> {
+    tokenize(source).into_iter().map(|t| t.text(source)).filter(|t| *t != ",").collect()
+}
+
+#[test]
+fn golden_files_format_to_their_expected_layout() {
+    let input = include_str!("golden/page.in.rt");
+    let wanted = include_str!("golden/page.out.rt");
+    let formatted = format(input);
+    assert_eq!(formatted.skipped, Vec::<usize>::new());
+    assert_eq!(formatted.text, wanted, "\n{}", formatted.text);
+    assert_eq!(tokens(input), tokens(wanted));
+    assert_eq!(format(wanted).text, wanted);
+}
+
+/// Every `.rt` and `.rs` file under `dir` that calls `markup!`.
+fn examples(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            examples(&path, found);
+        } else if path.extension().is_some_and(|e| e == "rt" || e == "rs")
+            && std::fs::read_to_string(&path).unwrap().contains("markup!(")
+        {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn formatting_every_example_twice_changes_nothing_and_keeps_its_tokens() {
+    // test.sh runs the tests from stack/, the folder of every crate.
+    let mut found = Vec::new();
+    examples(std::path::Path::new("."), &mut found);
+    assert!(found.len() >= 4, "only {found:?}");
+    for path in found {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let once = format(&source);
+        assert_eq!(once.skipped, Vec::<usize>::new(), "{}", path.display());
+        assert_eq!(tokens(&source), tokens(&once.text), "{}", path.display());
+        assert_eq!(format(&once.text).text, once.text, "{} is not stable", path.display());
+    }
+}
+
+#[test]
+fn markup_it_cannot_read_is_left_as_written() {
+    let source = "fn f() {\n    let a = markup!(div { else });\n    let b = \"markup!(p{  })\";\n    let c = r#\"markup!(p{\"x\"})\"#;\n    let d = '{';\n    let e = markup!(p{ \"x\" });\n}\n";
+    let formatted = format(source);
+    assert_eq!(formatted.skipped, [2]);
+    assert_eq!(formatted.text, source.replace("markup!(p{ \"x\" })", "markup!(p { \"x\" })"));
+    let kinds: Vec<Kind> = tokenize("'a 'b' b'c' r#type // x\n/* y /* z */ */ 1.5e-3").into_iter().map(|t| t.kind).collect();
+    assert_eq!(kinds, [Kind::Ident, Kind::Literal, Kind::Literal, Kind::Ident, Kind::Comment, Kind::Comment, Kind::Literal]);
+}
+
+#[test]
+fn text_beyond_ascii_is_read_whole_in_comments_strings_and_names() {
+    let source = "/* λ → ✓ */ fn é() { markup!(p{ \"día ✓\" }) } // ü\n";
+    let texts: Vec<&str> = tokenize(source).iter().map(|t| t.text(source)).collect();
+    assert_eq!(texts[..3], ["/* λ → ✓ */", "fn", "é"]);
+    assert_eq!(texts.last(), Some(&"// ü"));
+    assert_eq!(format(source).text, source.replace("p{ \"día ✓\" }", "p { \"día ✓\" }"));
+}

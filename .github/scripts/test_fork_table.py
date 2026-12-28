@@ -13,34 +13,6 @@ class ForkTable(unittest.TestCase):
         rows = ft.rank([row("a/x", 3), row("b/x", 9), row("c/x", 3, 2), row("d/x", 3, 2, 5)])
         self.assertEqual([r["name"] for r in rows], ["b/x", "d/x", "c/x", "a/x"])
 
-    def test_readme_copy_is_markdown_with_ours_first_and_bold(self):
-        from datetime import datetime, timezone
-        rows = ft.rank([row(ft.OURS, 70, 5, 9), row("o/x", 23)])
-        md = ft.render_md(rows, rows[0], 41, datetime(2026, 12, 21, tzinfo=timezone.utc))
-        self.assertTrue(md.startswith(ft.START) and md.endswith(ft.END))
-        self.assertIn(f"| <sub>1. **[{ft.OURS.split('/')[0]}](https://github.com/{ft.OURS})**</sub> "
-                      "| <sub>70</sub> | <sub>5</sub> | <sub>9</sub> |", md)
-        self.assertIn("| <sub>2. [o/x](https://github.com/o/x)</sub> | <sub>23</sub> | <sub>1</sub> | <sub>0</sub> |", md)
-        self.assertIn("| Pull requests merged | 41 |", md)
-        self.assertIn("as of 21 December 2026", md)
-
-    def test_readme_ranked_table_stays_narrow_enough_for_a_phone(self):
-        # GitHub gives a README no style sheet: a wide table scrolls sideways on a phone.
-        from datetime import datetime, timezone
-        rows = ft.rank([row(ft.OURS, 1436, 27, 40), row("orbitalronin94/rattle", 24)])
-        md = ft.render_md(rows, rows[0], 609, datetime(2026, 12, 21, tzinfo=timezone.utc))
-        ranked = [l for l in md.splitlines() if l.startswith("| <sub>")]
-        self.assertTrue(ranked)
-        for line in ranked:
-            cells = [c.strip() for c in line.strip("|").split("|")]
-            self.assertTrue(all(c.startswith("<sub>") and c.endswith("</sub>") for c in cells), line)
-            shown = re.sub(r"<[^>]+>|\*\*|\]\([^)]*\)|\[", "", "".join(cells))
-            self.assertLessEqual(len(shown), 40, line)
-
-    def test_a_fork_that_kept_the_name_is_shown_by_its_owner(self):
-        self.assertEqual(ft.short("wcygan/rattle"), "wcygan")
-        self.assertEqual(ft.short("BppAur/rattle-macosx"), "BppAur/rattle-macosx")
-
     def test_claim_holds_only_when_we_lead(self):
         self.assertEqual(ft.problems([row(ft.OURS, 70), row("o/x", 23)]), [])
         self.assertTrue(ft.problems(ft.rank([row(ft.OURS, 20), row("o/x", 23)])))
@@ -80,6 +52,31 @@ class ForkTable(unittest.TestCase):
         self.assertEqual((got["ahead"], got["contributors"]), (1, 1))
         self.assertIsNone(none)
         self.assertTrue(all(p.startswith(f"repos/{ft.UPSTREAM}/compare/main...") for p in asked), asked)
+
+    def test_a_failed_compare_is_not_read_as_a_fork_with_nothing_new(self):
+        # A rate limit or a 5xx must stop the build: dropping the fork would let a false ranking publish.
+        fork = {"pushed_at": "2", "owner": {"login": "o"}, "name": "r", "default_branch": "main",
+                "full_name": "o/r", "stargazers_count": 1}
+
+        def failing(err):
+            def gh_pages(path):
+                raise ft.subprocess.CalledProcessError(1, ["gh", "api", path], "", err)
+            return gh_pages
+
+        real = ft.gh_pages
+        try:
+            for err in ("gh: Not Found (HTTP 404)", "HTTP 404: Not Found"):
+                with self.subTest(err=err):
+                    ft.gh_pages = failing(err)
+                    self.assertIsNone(ft.measure(fork, "1", set()))
+            for err in ("gh: API rate limit exceeded (HTTP 403)", "gh: Server Error (HTTP 502)",
+                        "gh: Service Unavailable (HTTP 503)"):
+                with self.subTest(err=err):
+                    ft.gh_pages = failing(err)
+                    with self.assertRaises(ft.subprocess.CalledProcessError):
+                        ft.measure(fork, "1", set())
+        finally:
+            ft.gh_pages = real
 
     def test_ours_are_our_commits_less_upstreams_with_no_compare_across_networks(self):
         # Works the same once our repository is no longer a fork: no compare between the two is asked.
@@ -152,16 +149,72 @@ class ForkTable(unittest.TestCase):
         self.assertIn('<tr class="ours"><td>1</td>', out)
         self.assertEqual(out.count(ft.START), 1)
 
+    VALUES = {"ahead": 1028, "contributors": 22, "merged_prs": 433, "stars": 24, "forks": 17}
+
     def test_stats_block_holds_our_numbers_and_the_build_time(self):
         from datetime import datetime, timezone
         now = datetime(2026, 12, 5, 7, 8, 9, tzinfo=timezone.utc)
-        block = ft.render_stats(row(ft.OURS, 1028, 22, 24), 433, now)
+        block = ft.render_stats(self.VALUES, now)
         for key, n in (("ahead", 1028), ("contributors", 22), ("merged_prs", 433), ("stars", 24)):
             self.assertIn(f'<dd data-stat="{key}">{n}</dd>', block)
+        self.assertNotIn('data-stat="forks"', block)  # numbers.json does not show it on the page
         self.assertIn('data-built="2026-12-05T07:08:09Z">as of 5 December 2026</span>', block)
         page = f"a {ft.START}t{ft.END} b {ft.STATS_START}old{ft.STATS_END} c"
         out = ft.splice(page, block, ft.STATS_START, ft.STATS_END)
         self.assertEqual(out, f"a {ft.START}t{ft.END} b {block} c")
+
+    def test_the_stats_block_is_one_cell_for_each_number_the_list_shows_on_the_page(self):
+        from datetime import datetime, timezone
+        real = ft.NUMBERS
+        try:
+            ft.NUMBERS = real + [{"key": "downloads", "label": "Downloads & installs", "short": "Downloads", "format": "grouped",
+                                  "live": None, "shown": ["page"]}]
+            block = ft.render_stats({**self.VALUES, "downloads": 1234567}, datetime(2026, 12, 5, tzinfo=timezone.utc))
+            self.assertIn('<div><dt>Downloads &amp; installs</dt><dd data-stat="downloads" data-format="grouped">1,234,567</dd></div>', block)
+            self.assertEqual(block.count("<dd "), 5)
+        finally:
+            ft.NUMBERS = real
+
+    def test_a_number_is_filled_in_wherever_the_page_shows_it(self):
+        page = ('<p>Join <strong data-stat="stars">0</strong> others. <span class="n" data-stat="forks" id="f">?</span> forks, '
+                '<b data-stat="ahead" data-format="grouped">1</b> commits.</p>')
+        out = ft.fill(page, self.VALUES)
+        self.assertEqual(out, '<p>Join <strong data-stat="stars">24</strong> others. <span class="n" data-stat="forks" id="f">17</span> forks, '
+                              '<b data-stat="ahead">1028</b> commits.</p>')
+        self.assertEqual(ft.fill(out, self.VALUES), out)
+        real = ft.NUMBERS
+        try:
+            ft.NUMBERS = [{**n, "format": "grouped"} if n["key"] == "ahead" else n for n in real]
+            self.assertIn('<b data-stat="ahead" data-format="grouped">1,028</b>', ft.fill(page, self.VALUES))
+        finally:
+            ft.NUMBERS = real
+
+    def test_a_place_for_a_number_nobody_defined_stops_the_build(self):
+        for page in ('<b data-stat="downloads">7</b>', '<b data-stat="stars"><i>7</i></b>', '<img data-stat="stars">'):
+            with self.subTest(page=page), self.assertRaises(ValueError):
+                ft.fill(page, self.VALUES)
+
+    def test_the_list_of_numbers_is_whole_and_the_readme_types_no_count(self):
+        keys = [n["key"] for n in ft.NUMBERS]
+        self.assertEqual(len(keys), len(set(keys)))
+        for n in ft.NUMBERS:
+            self.assertEqual(set(n), {"key", "label", "short", "format", "live", "shown"}, n)
+            self.assertRegex(n["key"], r"^[a-z][a-z_]{0,30}$")
+            self.assertIn(n["format"], ft.FORMATS)
+            self.assertIn(n["live"], ("repo", "compare", "search", None))
+            self.assertLessEqual(set(n["shown"]), {"page", "readme"})
+            self.assertTrue(n["label"] and n["short"] and len(n["short"]) <= 16)
+        readme = (ft.ROOT / "README.md").read_text(encoding="utf-8")
+        block = readme[readme.index(ft.START):readme.index(ft.END)]
+        self.assertIn('href="https://github.com/openrattleorg/stats#readme"', block)  # the text table the stats job writes
+        self.assertIn("](https://openrattle.org/#forks)", block)
+        self.assertNotRegex(re.sub(r"\(https?://[^)]*\)", "", block), r"\d")  # no count, no date: the live table carries both
+        # The table itself stands on the front page, drawn again by the stats job; links alone are not a table.
+        for name in ("forks.svg", "forks-dark.svg"):
+            self.assertIn(f'="https://raw.githubusercontent.com/openrattleorg/stats/main/{name}"', block)
+        self.assertRegex(block, r'<img alt="[^"]{40,}" src=')
+        self.assertNotIn("card.svg", readme)
+        self.assertNotIn("render_md", (ft.ROOT / ".github/scripts/fork_table.py").read_text(encoding="utf-8"))
 
     def test_the_committed_page_has_both_blocks_and_they_agree(self):
         import re
@@ -170,7 +223,8 @@ class ForkTable(unittest.TestCase):
             self.assertEqual(page.count(mark), 1, mark)
         ours = re.search(r'<tr class="ours"><td>1</td><td>.*?</td><td>(\d+)</td><td>(\d+)</td><td>(\d+)</td></tr>', page)
         self.assertTrue(ours, "our row is first in the committed table")
-        stat = dict(re.findall(r'<dd data-stat="(\w+)">(\d+)</dd>', page))
+        stat = dict(re.findall(r'<dd data-stat="(\w+)"[^>]*>([\d,]+)</dd>', page))
+        self.assertEqual(ft.fill(page, {k: int(v.replace(",", "")) for k, v in stat.items()}), page)  # every place on the page is one fill() knows
         self.assertEqual((stat["ahead"], stat["contributors"], stat["stars"]), ours.groups())
         self.assertRegex(page, r'data-built="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"')
 

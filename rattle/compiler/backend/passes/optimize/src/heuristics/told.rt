@@ -4,6 +4,7 @@
 //! Prices what is left of a function once some of its arguments are known.
 
 use super::cost::{TEST, aborting, is_stop, own_cost};
+use super::unwinding::{Seen, Watch};
 use crate::passes::fold::Integer;
 use mir::{
     Arm, BinaryOp, Body, IntTy, List, Local, Operand, Place, Preorder, Rvalue, Statement, Ty, Walk,
@@ -226,6 +227,7 @@ pub fn cost_given(
         runs_often,
         is_cheaper: false,
         has_written: false,
+        watch: Watch::NOTHING,
     };
     let mut parameter = 0u32;
     for argument in arguments {
@@ -264,6 +266,8 @@ struct OpenArm<'b> {
     /// The arms after it.
     keyed: List<'b, Arm<'b>>,
     last: Option<Body<'b>>,
+    /// It is taken only if a panic unwinds.
+    is_unwinding: bool,
 }
 
 #[derive(Drop)]
@@ -290,6 +294,7 @@ struct Run {
     is_cheaper: bool,
     /// What a pointer was said to hold may have changed.
     has_written: bool,
+    watch: Watch,
 }
 
 /// A test that each turn made.
@@ -329,10 +334,11 @@ impl Run {
     fn statement<'b>(&mut self, statement: &Statement<'b>, walk: &mut Walk<'b, Open<'b>>) {
         self.has_stopped = is_stop(statement);
         self.has_written |= may_write(statement);
+        let seen = self.watch.see(statement);
         match statement {
             Statement::Assign(target, rvalue) => {
                 let told = self.result_of(rvalue);
-                if !matches!(told, Some(Told::Bits(..))) {
+                if seen != Seen::Step && !matches!(told, Some(Told::Bits(..))) {
                     self.add(own_cost(statement));
                     if !self.is_cheaper && self.loops > 0 && self.gets_cheaper(rvalue) {
                         self.is_cheaper = true;
@@ -352,7 +358,8 @@ impl Run {
                 walk.enter(inner.clone(), Open::Loop);
             }
             Statement::Cond(test, on_true, on_false) => {
-                self.cond(*test, on_true.clone(), on_false.clone(), walk)
+                let arms = (on_true.clone(), on_false.clone());
+                self.cond(*test, arms, seen == Seen::Test, walk)
             }
             Statement::Switch(test, arms, last) => {
                 self.switch(*test, arms.clone(), last.clone(), walk)
@@ -362,7 +369,9 @@ impl Run {
             _ if self.has_stopped => self.leaving = Some(OUT),
             _ => {}
         }
-        self.add(own_cost(statement));
+        if seen != Seen::Step {
+            self.add(own_cost(statement));
+        }
     }
 
     fn add(&mut self, cost: u32) {
@@ -380,8 +389,8 @@ impl Run {
     fn cond<'b>(
         &mut self,
         test: Operand,
-        on_true: Body<'b>,
-        on_false: Body<'b>,
+        (on_true, on_false): (Body<'b>, Body<'b>),
+        is_unwinding: bool,
         walk: &mut Walk<'b, Open<'b>>,
     ) {
         if let Some(Told::Bits(_, bits)) = self.value(test) {
@@ -394,6 +403,7 @@ impl Run {
             test: 0,
             keyed: List::empty(),
             last: Some(on_false),
+            is_unwinding,
         };
         walk.enter(on_true, Open::Arm(arm));
         self.total = 0;
@@ -434,6 +444,7 @@ impl Run {
             test,
             keyed,
             last,
+            is_unwinding: false,
         };
         walk.enter(body, Open::Arm(arm));
         self.total = 0;
@@ -443,7 +454,7 @@ impl Run {
     fn close_arm<'b>(&mut self, arm: OpenArm<'b>, walk: &mut Walk<'b, Open<'b>>) {
         let cost = if self.total == 0 {
             arm.test
-        } else if self.has_stopped {
+        } else if self.has_stopped || arm.is_unwinding {
             aborting(self.total.saturating_add(TEST))
         } else {
             self.total.saturating_add(TEST)

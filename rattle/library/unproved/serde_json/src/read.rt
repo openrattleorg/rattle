@@ -1,0 +1,361 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads JSON text.
+
+use crate::{Deserialize, Error, Map, Number, Result, Value};
+use std::io::Read;
+use std::marker::PhantomData;
+
+/// An array or an object in this many others is refused, so no text can use up the stack.
+const DEEPEST: usize = 127;
+
+pub fn from_str<T: Deserialize>(text: &str) -> Result<T> {
+    from_slice(text.as_bytes())
+}
+
+pub fn from_slice<T: Deserialize>(text: &[u8]) -> Result<T> {
+    let mut reader = Deserializer::from_slice(text);
+    let it = reader.value()?;
+    reader.end()?;
+    T::from_json(it)
+}
+
+pub fn from_reader<R: Read, T: Deserialize>(mut from: R) -> Result<T> {
+    let mut text = Vec::new();
+    from.read_to_end(&mut text).map_err(Error::io)?;
+    from_slice(&text)
+}
+
+pub struct Deserializer<'a> {
+    text: &'a [u8],
+    at: usize,
+    depth: usize,
+}
+
+impl<'a> Deserializer<'a> {
+    pub fn from_str(text: &'a str) -> Self {
+        Deserializer::from_slice(text.as_bytes())
+    }
+
+    pub fn from_slice(text: &'a [u8]) -> Self {
+        Deserializer { text, at: 0, depth: 0 }
+    }
+
+    /// The values of a text that has one after another.
+    pub fn into_iter<T: Deserialize>(self) -> StreamDeserializer<'a, T> {
+        StreamDeserializer { reader: self, offset: 0, failed: false, values: PhantomData }
+    }
+
+    /// Refuses a text that goes on after its value.
+    pub fn end(&mut self) -> Result<()> {
+        self.skip_space();
+        if self.peek().is_some() { Err(self.wrong("trailing characters")) } else { Ok(()) }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.at).copied()
+    }
+
+    /// The next byte is what is wrong, or that there is none.
+    fn wrong(&self, message: &str) -> Error {
+        Error::syntax(message, self.text, self.at + 1)
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(b' ' | b'\n' | b'\t' | b'\r') = self.peek() {
+            self.at += 1;
+        }
+    }
+
+    fn value(&mut self) -> Result<Value> {
+        self.skip_space();
+        match self.peek() {
+            None => Err(self.wrong("EOF while parsing a value")),
+            Some(b'n') => self.word("null", Value::Null),
+            Some(b't') => self.word("true", Value::Bool(true)),
+            Some(b'f') => self.word("false", Value::Bool(false)),
+            Some(b'"') => Ok(Value::String(self.string()?)),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b'[') => {
+                self.enter()?;
+                let all = self.array()?;
+                self.depth -= 1;
+                Ok(Value::Array(all))
+            }
+            Some(b'{') => {
+                self.enter()?;
+                let all = self.object()?;
+                self.depth -= 1;
+                Ok(Value::Object(all))
+            }
+            Some(_) => Err(self.wrong("expected value")),
+        }
+    }
+
+    fn enter(&mut self) -> Result<()> {
+        if self.depth == DEEPEST {
+            return Err(self.wrong("recursion limit exceeded"));
+        }
+        self.depth += 1;
+        self.at += 1;
+        Ok(())
+    }
+
+    fn word(&mut self, word: &str, it: Value) -> Result<Value> {
+        for expected in word.bytes() {
+            match self.peek() {
+                Some(byte) if byte == expected => self.at += 1,
+                Some(_) => return Err(self.wrong("expected ident")),
+                None => return Err(self.wrong("EOF while parsing a value")),
+            }
+        }
+        Ok(it)
+    }
+
+    fn array(&mut self) -> Result<Vec<Value>> {
+        let mut all = Vec::new();
+        loop {
+            self.skip_space();
+            match self.peek() {
+                None if all.is_empty() => return Err(self.wrong("EOF while parsing a list")),
+                None => return Err(self.wrong("EOF while parsing a value")),
+                Some(b']') if all.is_empty() => {
+                    self.at += 1;
+                    return Ok(all);
+                }
+                Some(b']') => return Err(self.wrong("trailing comma")),
+                Some(_) => all.push(self.value()?),
+            }
+            self.skip_space();
+            match self.peek() {
+                None => return Err(self.wrong("EOF while parsing a list")),
+                Some(b',') => self.at += 1,
+                Some(b']') => {
+                    self.at += 1;
+                    return Ok(all);
+                }
+                Some(_) => return Err(self.wrong("expected `,` or `]`")),
+            }
+        }
+    }
+
+    /// The last of two members with one key is kept.
+    fn object(&mut self) -> Result<Map<String, Value>> {
+        let mut all = Map::new();
+        loop {
+            self.skip_space();
+            let key = match self.peek() {
+                None if all.is_empty() => return Err(self.wrong("EOF while parsing an object")),
+                None => return Err(self.wrong("EOF while parsing a value")),
+                Some(b'"') => self.string()?,
+                Some(b'}') if all.is_empty() => {
+                    self.at += 1;
+                    return Ok(all);
+                }
+                Some(b'}') => return Err(self.wrong("trailing comma")),
+                Some(_) => return Err(self.wrong("key must be a string")),
+            };
+            self.skip_space();
+            match self.peek() {
+                None => return Err(self.wrong("EOF while parsing an object")),
+                Some(b':') => self.at += 1,
+                Some(_) => return Err(self.wrong("expected `:`")),
+            }
+            let it = self.value()?;
+            all.insert(key, it);
+            self.skip_space();
+            match self.peek() {
+                None => return Err(self.wrong("EOF while parsing an object")),
+                Some(b',') => self.at += 1,
+                Some(b'}') => {
+                    self.at += 1;
+                    return Ok(all);
+                }
+                Some(_) => return Err(self.wrong("expected `,` or `}`")),
+            }
+        }
+    }
+
+    /// It starts at the quote.
+    fn string(&mut self) -> Result<String> {
+        self.at += 1;
+        let mut all: Vec<u8> = Vec::new();
+        loop {
+            let start = self.at;
+            while self.peek().is_some_and(|it| it >= b' ' && it != b'"' && it != b'\\') {
+                self.at += 1;
+            }
+            all.extend_from_slice(&self.text[start..self.at]);
+            match self.peek() {
+                None => return Err(self.wrong("EOF while parsing a string")),
+                Some(b'"') => {
+                    self.at += 1;
+                    let not_utf8 = |_| Error::syntax("invalid unicode code point", self.text, self.at);
+                    return String::from_utf8(all).map_err(not_utf8);
+                }
+                Some(b'\\') => {
+                    self.at += 1;
+                    let it = self.escaped()?;
+                    all.extend_from_slice(it.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                Some(_) => {
+                    return Err(self.wrong("control character (\\u0000-\\u001F) found while parsing a string"));
+                }
+            }
+        }
+    }
+
+    /// What follows a backslash.
+    fn escaped(&mut self) -> Result<char> {
+        let it = match self.peek() {
+            None => return Err(self.wrong("EOF while parsing a string")),
+            Some(it @ (b'"' | b'\\' | b'/')) => it as char,
+            Some(b'b') => '\u{8}',
+            Some(b'f') => '\u{c}',
+            Some(b'n') => '\n',
+            Some(b'r') => '\r',
+            Some(b't') => '\t',
+            Some(b'u') => {
+                self.at += 1;
+                return self.code_point();
+            }
+            Some(_) => return Err(self.wrong("invalid escape")),
+        };
+        self.at += 1;
+        Ok(it)
+    }
+
+    /// A character above 0xffff is written as two halves, each with an escape of its own.
+    fn code_point(&mut self) -> Result<char> {
+        let first = self.four_digits()?;
+        if !(0xd800..0xdc00).contains(&first) {
+            return char::from_u32(first).ok_or_else(|| self.lone_half());
+        }
+        for expected in [b'\\', b'u'] {
+            match self.peek() {
+                None => return Err(self.wrong("EOF while parsing a string")),
+                Some(it) if it == expected => self.at += 1,
+                Some(_) => return Err(self.wrong("unexpected end of hex escape")),
+            }
+        }
+        let second = self.four_digits()?;
+        if !(0xdc00..0xe000).contains(&second) {
+            return Err(self.lone_half());
+        }
+        char::from_u32(0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)).ok_or_else(|| self.lone_half())
+    }
+
+    fn lone_half(&self) -> Error {
+        Error::syntax("lone leading surrogate in hex escape", self.text, self.at)
+    }
+
+    fn four_digits(&mut self) -> Result<u32> {
+        let rest = &self.text[self.at..];
+        if rest.len() < 4 {
+            return Err(Error::syntax("EOF while parsing a string", self.text, self.text.len()));
+        }
+        self.at += 4;
+        let add = |all, byte: &u8| Some(all * 16 + (*byte as char).to_digit(16)?);
+        let invalid = || Error::syntax("invalid escape", self.text, self.at);
+        rest[..4].iter().try_fold(0, add).ok_or_else(invalid)
+    }
+
+    fn digits(&mut self) -> Result<()> {
+        match self.peek() {
+            None => return Err(self.wrong("EOF while parsing a value")),
+            Some(b'0'..=b'9') => {}
+            Some(_) => return Err(self.wrong("invalid number")),
+        }
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.at += 1;
+        }
+        Ok(())
+    }
+
+    /// A whole number that 64 bits can't hold is read as a float, and so is -0.
+    fn number(&mut self) -> Result<Value> {
+        let start = self.at;
+        let negative = self.peek() == Some(b'-');
+        if negative {
+            self.at += 1;
+        }
+        if self.peek() == Some(b'0') {
+            self.at += 1;
+            if let Some(b'0'..=b'9') = self.peek() {
+                return Err(self.wrong("invalid number"));
+            }
+        } else {
+            self.digits()?;
+        }
+        let mut whole = true;
+        if self.peek() == Some(b'.') {
+            whole = false;
+            self.at += 1;
+            self.digits()?;
+        }
+        if let Some(b'e' | b'E') = self.peek() {
+            whole = false;
+            self.at += 1;
+            if let Some(b'+' | b'-') = self.peek() {
+                self.at += 1;
+            }
+            self.digits()?;
+        }
+        let text = std::str::from_utf8(&self.text[start..self.at]).expect("a number is ASCII");
+        if whole && negative {
+            if let Ok(it @ ..0) = text.parse::<i64>() {
+                return Ok(Value::from(it));
+            }
+        } else if whole {
+            if let Ok(it) = text.parse::<u64>() {
+                return Ok(Value::from(it));
+            }
+        }
+        match text.parse::<f64>().ok().and_then(Number::from_f64) {
+            Some(it) => Ok(Value::Number(it)),
+            None => Err(Error::syntax("number out of range", self.text, self.at)),
+        }
+    }
+}
+
+/// Reads one value after another. The first error is the last item.
+pub struct StreamDeserializer<'a, T> {
+    reader: Deserializer<'a>,
+    offset: usize,
+    failed: bool,
+    values: PhantomData<T>,
+}
+
+impl<T> StreamDeserializer<'_, T> {
+    /// How much of the text is read: after a value, its end.
+    pub fn byte_offset(&self) -> usize {
+        self.offset
+    }
+}
+
+impl<T: Deserialize> Iterator for StreamDeserializer<'_, T> {
+    type Item = Result<T>;
+
+    fn next(&mut self) -> Option<Result<T>> {
+        if self.failed {
+            return None;
+        }
+        self.reader.skip_space();
+        self.offset = self.reader.at;
+        // Only after these is it clear where the value ends.
+        let closed = matches!(self.reader.peek()?, b'[' | b'{' | b'"');
+        let it = self.reader.value().and_then(T::from_json);
+        self.failed = it.is_err();
+        if it.is_ok() {
+            self.offset = self.reader.at;
+            let next = self.reader.peek();
+            let ends = next.is_none_or(|it| b" \n\t\r\"[]{},:".contains(&it));
+            if !closed && !ends {
+                self.failed = true;
+                return Some(Err(self.reader.wrong("trailing characters")));
+            }
+        }
+        Some(it)
+    }
+}

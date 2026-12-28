@@ -695,7 +695,7 @@ Two globs that bring two different things under one name are refused, unless bot
 A thing that is itself named `*` is written `from M use «*»`.
 In the header a `use` path cannot begin with a name that only a glob brings.
 A glob's name that is spelled like a library which another `use` line begins with is refused: write that line behind `package.`.
-For a line below the header it is not refused, and the glob's name wins.
+For a line below the header, that line is refused instead.
 To bring in one more name, add a line `from M use name` below the others; there is no need to read a list and merge it in.
 A `use` line's path begins with `package`, or with one of four things, and the first of them that has the name wins.
 A `mod` child or a named block of the module that you write in; a name that another `use` line brings (`use c.M as Q`, then `from Q use x`);
@@ -782,7 +782,7 @@ So whoever uses such a lemma names `plus` on its own line, or hands the lemma on
 A `pub` lemma of this kind needs `plus` to be `unfoldable pub`.
 As a term it needs a type to be checked against (a typed `let` gives one); as a type, what follows `in` must be in some `Type ℓ`.
 A blank in that type is for the text around it to decide, later text too: `(unfold plus in refl) ∙ p` is fine. What follows `in` decides none, but for a level.
-It cannot use the result of a recursive call: hand that to a `where` function that holds the form.
+It can use the result of a recursive call, which it then takes as an argument, but not a call that names a variable bound inside it: hand that result to a `where` function that holds the form.
 It cannot stand in the parameters of a `mod _` block.
 What else is refused for now: `docs/elaborator/s4-bidirectional-rules.md` §4.15, "Not yet".
 `abbrev f : A` is the exception: such an `f` unfolds everywhere, so on a line its name is idle (a note says that it can go).

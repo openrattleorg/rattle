@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for `cargo rattle publish`, `yank` and `unyank`: the author's side of the
-package index (rfcs/0000-package-index.md).
+package index (rfcs/0554-package-index.md).
 
 Each rule of the index that the entry could break has a test that a package which
 breaks it is refused with its code and words, and a good package gives the exact
@@ -345,6 +345,24 @@ class PublishRefuses(Case):
         self.assertEqual(status, 1)
         self.assertIn("needs a license", err)
 
+    def test_a_package_table_that_is_not_a_table_is_refused(self):
+        folder = self.package()
+        (folder / "rattle.toml").write_text("package = 5\n", encoding="utf-8")
+        status, out, err = self.publish(folder, license=None, url=None)
+        self.assertEqual(status, 1)
+        self.assertIn("`package` of", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_setting_that_is_not_text_is_refused(self):
+        for key in ("license", "description", "repository"):
+            with self.subTest(key=key):
+                folder = self.package(name="parser" + key)
+                (folder / "rattle.toml").write_text("[package]\n%s = 5\n" % key, encoding="utf-8")
+                status, out, err = self.publish(folder, license=None, url=None)
+                self.assertEqual(status, 1)
+                self.assertIn("`package.%s` of" % key, err)
+                self.assertNotIn("Traceback", err)
+
     def test_a_license_that_is_not_an_spdx_expression(self):
         self.refused(self.publish(self.package(), license="Apache 2.0"), "license-form")
         self.refused(self.publish(self.package(), license="MIT OR"), "license-form")
@@ -564,6 +582,30 @@ class ArchiveRules(Case):
 
     def test_two_entries_of_one_name_if_case_is_ignored(self):
         self.check(["parser-0.1.0/a.rt", "parser-0.1.0/A.rt"], "zip-name-duplicate")
+
+    def test_two_folders_of_one_name_if_case_is_ignored(self):
+        self.check(["parser-0.1.0/src/lib.rt", "parser-0.1.0/SRC/more.rt"], "zip-name-duplicate")
+        self.check(["parser-0.1.0/specs/a/x", "parser-0.1.0/specs/a-b/x", "parser-0.1.0/specs/A/y"],
+                   "zip-name-duplicate")
+        status, out, err = self.publish(self.archive(
+            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/src-2/lib.rt", "parser-0.1.0/Src2/lib.rt"]))
+        self.assertEqual(status, 0, out + err)
+
+    def test_a_short_name_of_windows(self):
+        for name in ("LIBRAR~1.RT", "src/library~2.rt", "SRC~1/more.rt"):
+            with self.subTest(name):
+                self.check(["parser-0.1.0/" + name], "zip-name-windows")
+        status, out, err = self.publish(self.archive(
+            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/src/a~b.rt", "parser-0.1.0/src/lib.rt~"]))
+        self.assertEqual(status, 0, out + err)
+
+    def test_a_git_folder(self):
+        for name in (".git/x", "src/.GIT/HEAD", "src/.git"):
+            with self.subTest(name):
+                self.check(["parser-0.1.0/" + name], "zip-name-git")
+        status, out, err = self.publish(self.archive(
+            ["parser-0.1.0/src/lib.rt", "parser-0.1.0/.gitignore", "parser-0.1.0/src/.github"]))
+        self.assertEqual(status, 0, out + err)
 
     def test_a_file_that_is_also_a_folder(self):
         self.check(["parser-0.1.0/a", "parser-0.1.0/a/b"], "zip-name-conflict")

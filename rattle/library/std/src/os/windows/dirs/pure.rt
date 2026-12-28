@@ -17,7 +17,7 @@ use crate::os::windows::consts::{
     IO_REPARSE_TAG_SYMLINK,
 };
 use crate::os::windows::error::{EINVAL, EIO, EISDIR, ENOTDIR, errno_of};
-use crate::os::windows::paths::pure::strip_verbatim;
+use crate::os::windows::paths::pure::{strip_verbatim, units_from};
 use crate::os::windows::wide::from_wide_lossy;
 
 // ---- Listing a directory
@@ -170,6 +170,127 @@ pub fn tag_of(buffer: &[u8], filled: usize) -> Option<u32> {
     } else {
         Some(le32(buffer, 0))
     }
+}
+
+// ---- Links
+
+/// `SYMLINK_FLAG_RELATIVE` of `REPARSE_DATA_BUFFER.SymbolicLinkReparseBuffer.Flags` (`ntifs.h`, the driver kit: the SDK's
+/// headers do not have it, so `check.py` cannot compare it): the target is relative to the link's directory.
+const SYMLINK_FLAG_RELATIVE: u32 = 1;
+
+/// Where the path text starts in a symbolic link's reparse buffer: the 8-byte header (tag, data length, reserved), four
+/// `u16` (substitute name offset and length, print name offset and length) and the 4-byte flags. A junction has no
+/// flags, so its text starts at 16.
+const SYMLINK_TEXT_AT: usize = 20;
+const MOUNT_POINT_TEXT_AT: usize = 16;
+
+/// `\??\`, `UNC\` and `\\?\` as units.
+const NT_PREFIX: [u16; 4] = [0x5C, 0x3F, 0x3F, 0x5C];
+const UNC_WORD: [u16; 4] = [0x55, 0x4E, 0x43, 0x5C];
+const VERBATIM_PREFIX: [u16; 4] = [0x5C, 0x5C, 0x3F, 0x5C];
+
+/// Whether `units` begins with `prefix`.
+fn begins_with(units: &[u16], prefix: &[u16; 4]) -> bool {
+    units.len() >= 4 && units[0] == prefix[0] && units[1] == prefix[1] && units[2] == prefix[2] && units[3] == prefix[3]
+}
+
+/// The target of a symbolic link or a junction, as the units of the text that a user would write, from the reparse
+/// buffer that `FSCTL_GET_REPARSE_POINT` filled (`filled` bytes of `buffer`; page
+/// `win32/devio/fsctl-get-reparse-point` and `ntifs.h`'s `REPARSE_DATA_BUFFER`). It is the substitute name, as Rust's
+/// `read_link` takes it:
+///
+/// - A relative link gives its text as it is (`dir\file`). Windows keeps the separators that the creator wrote, and
+///   `symlink` writes backslashes.
+/// - An absolute one is stored in the form of the NT namespace, `\??\C:\x`, and the first four units are taken off:
+///   `C:\x`. `\??\UNC\server\share\x` is `\\server\share\x`, and a volume with no drive letter
+///   (`\??\Volume{guid}\x`) is `\\?\Volume{guid}\x`, the verbatim form, which Windows' functions take.
+///
+/// Another tag (a cloud file, deduplication) is not a link: `EINVAL`, as Linux says for `readlink` of a file that is none.
+/// A buffer that is shorter than its own offsets say is `EIO`.
+#[partial]
+#[unconfined]
+pub fn link_target(buffer: &[u8], filled: usize) -> Result<Vec<u16>, u16> {
+    let tag = match tag_of(buffer, filled) {
+        Some(tag) => tag,
+        None => return Err(EINVAL),
+    };
+    let (text_at, relative) = if tag == IO_REPARSE_TAG_SYMLINK {
+        if filled < SYMLINK_TEXT_AT {
+            return Err(EIO);
+        }
+        (SYMLINK_TEXT_AT, le32(buffer, 16) & SYMLINK_FLAG_RELATIVE != 0)
+    } else if tag == IO_REPARSE_TAG_MOUNT_POINT {
+        if filled < MOUNT_POINT_TEXT_AT {
+            return Err(EIO);
+        }
+        (MOUNT_POINT_TEXT_AT, false)
+    } else {
+        return Err(EINVAL);
+    };
+    let start = text_at + (le16(buffer, 8) as usize);
+    let bytes = le16(buffer, 10) as usize;
+    if bytes % 2 != 0 || start + bytes > filled {
+        return Err(EIO);
+    }
+    let mut all: Vec<u16> = Vec::with_capacity(bytes / 2);
+    let mut index = 0;
+    while index < bytes / 2 {
+        all.push(le16(buffer, start + index * 2));
+        index += 1;
+    }
+    if relative || !begins_with(all.as_slice(), &NT_PREFIX) {
+        return Ok(all);
+    }
+    let rest = all.as_slice().split_at(4).1;
+    let mut out: Vec<u16> = Vec::with_capacity(rest.len() + 4);
+    let mut from = 0;
+    if begins_with(rest, &UNC_WORD) {
+        out.push(0x5C);
+        out.push(0x5C);
+        from = 4;
+    } else if !(rest.len() >= 2 && rest[1] == 0x3A) {
+        let mut place = 0;
+        while place < 4 {
+            out.push(VERBATIM_PREFIX[place]);
+            place += 1;
+        }
+    }
+    while from < rest.len() {
+        out.push(rest[from]);
+        from += 1;
+    }
+    Ok(out)
+}
+
+/// The text of a symbolic link as the units that Windows stores, with the zero at the end that Windows' calls need
+/// (`link_target` gives them back without it). Linux's `/` is Windows' `\`: a relative target that kept its `/` would not
+/// be found. An empty text is `ENOENT`, as on Linux; one that is not UTF-8 or has a zero in it is `EINVAL`, and one that
+/// is too long `ENAMETOOLONG`.
+#[partial]
+#[unconfined]
+pub fn link_units(text: &[u8]) -> Result<Vec<u16>, u16> {
+    let mut units = units_from(text)?;
+    let mut index = 0;
+    while index < units.len() {
+        if units[index] == ALTERNATE {
+            units[index] = SEPARATOR;
+        }
+        index += 1;
+    }
+    Ok(units)
+}
+
+/// How many units of `name` are its directory: up to and with the last separator, or 0 for a name with none (a
+/// relative target is read from there). `name` is the link's own name, with its zero at the end.
+pub fn directory_part(name: &[u16]) -> usize {
+    let mut at = name.len();
+    while at > 0 {
+        if is_separator(name[at - 1]) {
+            return at;
+        }
+        at -= 1;
+    }
+    0
 }
 
 /// Copies as much of `text` as `buffer` holds and says how many bytes that is: what `readlink` does with a target

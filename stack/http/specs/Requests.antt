@@ -1,0 +1,77 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A head that a server may serve: `head` and the rule for the Host field.
+
+from Prim.Native.Nat use ℕ
+from Rattle.head.specs.Grammar use Head, IsHead
+from Rattle.head.specs.Heads use head_reads
+from Rattle.head.specs.Host use host_rule
+from Rattle.head.specs.Grammar use is_blank, is_field_byte, is_field_vchar, is_tchar
+from Rattle.head.specs.Host use
+    all_digits, host_allowed, host_values, is_address_byte, is_host_name, is_host_value, is_literal,
+    is_name_byte, is_port_part, lower
+from Rattle.head.specs.Reading use
+    Reader, after, and_then, digit, field_line, field_lines, head, left, run, taken, trimmed,
+    unless_empty, version
+from Rattle.head.specs.Runs use and_then_some
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌++◌
+from std.Logic use ◌↔◌
+from std.Option use none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+unfoldable pub request : Reader Head
+request text = and_then (head text) λ found. cond (host_rule found.0) (some found) none
+
+-- The head of a request that is not to be answered with 400 for want of a Host, or for two, or for a value that is none.
+abbrev pub IsRequest : (text : List ℕ) (found : Head) → Type 0
+IsRequest text found = IsHead text found × host_rule found ≡ true
+
+pub request_sound : (text : List ℕ) (found : Head) (rest : List ℕ)
+    → request text ≡ some (found, rest)
+    → (front : List ℕ) × (text ≡ front ++ rest) × IsRequest front found
+unfolding request
+request_sound text found rest is =
+    let a = and_then_some _ _ _ is in
+    let it = (head_reads text a.0.0 a.0.1).0 a.1 in
+    go a.0 (host_rule a.0.0) refl a.2 it
+  where
+    go : (read : Head × List ℕ) (b : Bool) → host_rule read.0 ≡ b
+        → cond b (some read) none ≡ some (found, rest)
+        → ((front : List ℕ) × (text ≡ front ++ read.1) × IsHead front read.0)
+        → (front : List ℕ) × (text ≡ front ++ rest) × IsRequest front found
+    go read false e is it = absurd (cc only is)
+    go read true e is it =
+        let same_found : read.0 ≡ found = cc only is in
+        let same_rest : read.1 ≡ rest = cc only is in
+        (it.0, rw same_rest at it.1, (rw same_found at it.2, rw same_found at e))
+
+pub request_complete : (front : List ℕ) (found : Head) (rest : List ℕ)
+    → IsRequest front found
+    → request (front ++ rest) ≡ some (found, rest)
+unfolding request and_then
+request_complete front found rest is =
+    rw ((head_reads (front ++ rest) found rest).1 (front, refl, is.0), is.1) refl
+
+-- The function and the grammar say the same of each text.
+pub request_reads : (text : List ℕ) (found : Head) (rest : List ℕ)
+    → request text ≡ some (found, rest)
+      ↔ ((front : List ℕ) × (text ≡ front ++ rest) × IsRequest front found)
+request_reads text found rest =
+    (request_sound text found rest, λ it. rw it.1 (request_complete it.0 found rest it.2))
+
+-- However a text goes on, there is one way at most to read a request at its start.
+pub one_request : (text : List ℕ) (first second : Head) (first_rest second_rest : List ℕ)
+    → (front : List ℕ) × (text ≡ front ++ first_rest) × IsRequest front first
+    → (front : List ℕ) × (text ≡ front ++ second_rest) × IsRequest front second
+    → (first ≡ second) × (first_rest ≡ second_rest)
+one_request text first second first_rest second_rest a b =
+    let one : some (first, first_rest) ≡ some (second, second_rest) =
+      sym ((request_reads text first first_rest).1 a) ∙ (request_reads text second second_rest).1 b in
+    (cc only one, cc only one)
+
+-- For a text that is written out, `request` computes under this list.
+pub unfolding computes = (request, host_rule, host_allowed, host_values, is_host_name, lower,
+    is_host_value, is_literal, is_port_part, all_digits, is_address_byte, is_name_byte, head,
+    field_lines, field_line, unless_empty, version, digit, run, after, and_then, trimmed, taken, left,
+    is_tchar, is_field_byte, is_field_vchar, is_blank)

@@ -1,11 +1,13 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! What runs before a panic ends the program.
+//! What runs before a panic ends the program, or unwinds.
+
+mod finished;
 
 use core::any::Any;
 use core::marker::Unconditional;
-use core::mem;
+use core::sync::atomic::{AtomicU32, Ordering};
 use crate::boxed::Box;
 use crate::fmt::{self, Display, Formatter};
 use crate::io::STANDARD_ERROR;
@@ -21,6 +23,7 @@ static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 #[partial]
 #[unconfined]
 pub fn set_hook(hook: Hook) {
+    finished::prepare();
     // The old hook's drop may panic, and so needs the lock.
     let old = HOOK.lock().replace(hook);
     drop(old);
@@ -55,18 +58,35 @@ pub(crate) fn report(
     match hook {
         Some(hook) => {
             hook(&info);
-
-            // A panic runs no destructor.
-            mem::forget(hook);
+            finished::finish(hook);
         }
         None => print(&info),
     }
 }
 
+/// It is 1 while a panic's message is being made. A panic in that time, on this thread or another, doesn't ask
+/// for a thread's name again, since asking could panic and then print forever.
+static NAMING: AtomicU32 = AtomicU32::new(0);
+
+/// The default hook's line is `thread 'NAME' panicked at FILE:LINE:COL:`, as rustc's is. The name is the one
+/// that the thread was given, `main` for the thread that has the first `ThreadId`, which is the main thread
+/// unless another one asked for its handle first, and `<unnamed>` for any other.
 #[partial]
 #[unconfined]
 fn print(info: &PanicHookInfo<'_>) {
-    let text = crate::format!("{info}\n");
+    let text = if NAMING.swap(1, Ordering::AcqRel) == 0 {
+        let thread = crate::thread::current();
+        let label = match thread.name() {
+            Some(name) => name,
+            None if crate::format!("{:?}", thread.id()).as_str() == "ThreadId(1)" => "main",
+            None => "<unnamed>",
+        };
+        let text = crate::format!("thread '{label}' {info}\n");
+        NAMING.store(0, Ordering::Release);
+        text
+    } else {
+        crate::format!("thread '<unnamed>' {info}\n")
+    };
     let mut bytes = text.as_bytes();
     write_directly(STANDARD_ERROR, &mut bytes);
 }
@@ -80,7 +100,7 @@ pub struct PanicHookInfo<'a> {
 }
 
 impl<'a> PanicHookInfo<'a> {
-    /// It is a `String` for each macro that panics.
+    /// It is a `String` for each macro that panics, unless an older edition's was given just one value.
     pub fn payload(&self) -> &'a (dyn Any + Drop + Send) {
         self.payload
     }

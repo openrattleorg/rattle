@@ -1,0 +1,56 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `field_lines` of `Reading` reads, from the fields that the code of `src/` collects one after the other.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.head.specs.Grammar use Field, crlf
+from Rattle.head.specs.Reading use after, and_then, field_line, field_lines, unless_empty
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The fields that the lines of a list stand for.
+unfoldable pub fields_of : {L : Type 0} (ls : List L) (f : L → Field) → List Field
+fields_of [] f = []
+fields_of (l ∷ ls) f = f l ∷ fields_of ls f
+
+pub fields_of_append : {L : Type 0} (xs ys : List L) (f : L → Field)
+    → fields_of (xs ++ ys) f ≡ fields_of xs f ++ fields_of ys f
+unfolding fields_of
+fields_of_append [] ys f = refl
+fields_of_append (x ∷ xs) ys f = ap (λ rest. f x ∷ rest) (fields_of_append xs ys f)
+
+pub append_nil : (xs : List Field) → xs ++ [] ≡ xs
+append_nil [] = refl
+append_nil (x ∷ xs) = ap (λ rest. x ∷ rest) (append_nil xs)
+
+pub append_assoc_one : (xs : List Field) (x : Field) (ys : List Field) → (xs ++ [ x ]) ++ ys ≡ xs ++ x ∷ ys
+append_assoc_one [] x ys = refl
+append_assoc_one (z ∷ zs) x ys = ap (λ rest. z ∷ rest) (append_assoc_one zs x ys)
+
+-- What the fields so far and a reading of the later ones make.
+abbrev pub prepend : (before : List Field) (r : List Field × List ℕ) → Option (List Field × List ℕ)
+prepend before r = some (before ++ r.0, r.1)
+
+-- The empty line ends the fields: nothing is added.
+pub lines_done : (most : ℕ) (text rest : List ℕ) (before now : List Field)
+    → after crlf text ≡ some rest → now ≡ before
+    → and_then (field_lines most text) (prepend before) ≡ some (now, rest)
+unfolding field_lines unless_empty and_then
+lines_done zero text rest before now empty same = rw (empty, same, append_nil before) refl
+lines_done (suc most) text rest before now empty same = rw (empty, same, append_nil before) refl
+
+-- A field line, and the fields that come after it.
+pub lines_more : (most : ℕ) (text next rest : List ℕ) (fld : Field) (before now : List Field)
+    → after crlf text ≡ none → field_line text ≡ some (fld, next)
+    → and_then (field_lines most next) (prepend (before ++ [ fld ])) ≡ some (now, rest)
+    → and_then (field_lines (suc most) text) (prepend before) ≡ some (now, rest)
+unfolding field_lines unless_empty and_then
+lines_more most text next rest fld before now empty line later =
+    rw (empty, line) (go (field_lines most next) later)
+  where
+    go : (o : Option (List Field × List ℕ))
+        → and_then o (prepend (before ++ [ fld ])) ≡ some (now, rest)
+        → and_then (and_then o (λ later. some (fld ∷ later.0, later.1))) (prepend before) ≡ some (now, rest)
+    go none e = e
+    go (some r) e = rw (sym (append_assoc_one before fld r.0)) e

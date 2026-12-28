@@ -1,0 +1,296 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What the changes to the lists of `State` keep.
+from Prim.Native.Nat use ℕ
+from WinUser.Bytes use erase, has, isSome
+from WinUser.Check use allSockets, fitsNeed, handleFits, isNoHandle, paramFits, paramsFit
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Need, Param
+from WinUser.Sound use
+    allOpen, allServed, served, servedIn, soundHandles, soundLoans, soundRegions, soundThreads
+from WinUser.State use
+    Handle, Pending, Region, Thread, addHandle, addRegion, apartFromAll, dropClosing, dropFreeing,
+    dropThread, findOpen, findThread, handlesIn, inUse, isClosing, isOpen, isUsable, setFlags,
+    setThread, socketsIn, startClosing, startFreeing, usedBy, uses
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- Handles.
+
+isOpen-startClosing_ne :
+    (v w : ℕ) (l : List Handle) → eqb v w ≡ false → isOpen v (startClosing w l) ≡ isOpen v l
+unfolding isOpen findOpen isSome isUsable startClosing
+isOpen-startClosing_ne v w [] ne = refl
+isOpen-startClosing_ne v w (h ∷ l) ne = grind_qf (isOpen-startClosing_ne v w l ne)
+
+isOpen-startClosing_le :
+    (v w : ℕ) (l : List Handle) → isOpen v (startClosing w l) ≡ true → isOpen v l ≡ true
+unfolding isOpen findOpen isSome isUsable startClosing
+isOpen-startClosing_le v w [] o = o
+isOpen-startClosing_le v w (h ∷ l) o = grind_qf (isOpen-startClosing_le v w l)
+
+-- After a close starts, no handle is open under its number.
+pub isOpen-startClosing_self :
+    (v : ℕ) (l : List Handle) → soundHandles l ≡ true → isOpen v (startClosing v l) ≡ false
+unfolding isOpen findOpen isSome isUsable startClosing soundHandles
+isOpen-startClosing_self v [] s = refl
+isOpen-startClosing_self v (h ∷ l) s = grind_qf (isOpen-startClosing_self v l)
+
+isOpen-dropClosing : (v w : ℕ) (l : List Handle) → isOpen v (dropClosing w l) ≡ isOpen v l
+unfolding isOpen findOpen isSome isUsable isClosing dropClosing
+isOpen-dropClosing v w [] = refl
+isOpen-dropClosing v w (h ∷ l) = grind_qf (isOpen-dropClosing v w l)
+
+isOpen-setFlags :
+    (v w : ℕ) (i k : Option Bool) (l : List Handle) → isOpen v (setFlags w i k l) ≡ isOpen v l
+unfolding isOpen findOpen isSome isUsable setFlags
+isOpen-setFlags v w i k [] = refl
+isOpen-setFlags v w i k (h ∷ l) = grind_qf (isOpen-setFlags v w i k l)
+
+pub sound-startClosing :
+    (w : ℕ) (l : List Handle) → soundHandles l ≡ true → soundHandles (startClosing w l) ≡ true
+unfolding soundHandles startClosing
+sound-startClosing w [] s = refl
+sound-startClosing w (h ∷ l) s =
+    grind_qf (sound-startClosing w l, isOpen-startClosing_le h.value w l)
+
+pub sound-dropClosing :
+    (w : ℕ) (l : List Handle) → soundHandles l ≡ true → soundHandles (dropClosing w l) ≡ true
+unfolding soundHandles dropClosing
+sound-dropClosing w [] s = refl
+sound-dropClosing w (h ∷ l) s = grind_qf (sound-dropClosing w l, isOpen-dropClosing h.value w l)
+
+pub sound-setFlags : (w : ℕ) (i k : Option Bool) (l : List Handle)
+    → soundHandles l ≡ true
+    → soundHandles (setFlags w i k l) ≡ true
+unfolding soundHandles setFlags
+sound-setFlags w i k [] s = refl
+sound-setFlags w i k (h ∷ l) s = grind_qf (sound-setFlags w i k l, isOpen-setFlags h.value w i k l)
+
+pub sound-addHandle : (h : Handle) (l m : List Handle)
+    → soundHandles l ≡ true
+    → addHandle h l ≡ some m
+    → soundHandles m ≡ true
+unfolding soundHandles addHandle
+sound-addHandle h l m s e = grind_qf
+
+pub isOpen-addHandle : (v : ℕ) (h : Handle) (l m : List Handle)
+    → addHandle h l ≡ some m
+    → isOpen v l ≡ true
+    → isOpen v m ≡ true
+unfolding addHandle isOpen findOpen isSome
+isOpen-addHandle v h l m e o = grind_qf
+
+-- Mappings.
+
+apartFromAll-startFreeing : (b : ℕ) (r : Region) (l : List Region)
+    → apartFromAll r l ≡ true
+    → apartFromAll r (startFreeing b l) ≡ true
+unfolding apartFromAll startFreeing
+apartFromAll-startFreeing b r [] a = refl
+apartFromAll-startFreeing b r (x ∷ l) a = grind_qf (apartFromAll-startFreeing b r l)
+
+apartFromAll-dropFreeing : (b : ℕ) (r : Region) (l : List Region)
+    → apartFromAll r l ≡ true
+    → apartFromAll r (dropFreeing b l) ≡ true
+unfolding apartFromAll dropFreeing
+apartFromAll-dropFreeing b r [] a = refl
+apartFromAll-dropFreeing b r (x ∷ l) a = grind_qf (apartFromAll-dropFreeing b r l)
+
+pub sound-startFreeing :
+    (b : ℕ) (l : List Region) → soundRegions l ≡ true → soundRegions (startFreeing b l) ≡ true
+unfolding soundRegions startFreeing
+sound-startFreeing b [] s = refl
+sound-startFreeing b (x ∷ l) s = grind_qf (sound-startFreeing b l, apartFromAll-startFreeing b x l)
+
+pub sound-dropFreeing :
+    (b : ℕ) (l : List Region) → soundRegions l ≡ true → soundRegions (dropFreeing b l) ≡ true
+unfolding soundRegions dropFreeing
+sound-dropFreeing b [] s = refl
+sound-dropFreeing b (x ∷ l) s = grind_qf (sound-dropFreeing b l, apartFromAll-dropFreeing b x l)
+
+pub sound-addRegion : (r : Region) (l m : List Region)
+    → soundRegions l ≡ true
+    → addRegion r l ≡ some m
+    → soundRegions m ≡ true
+unfolding soundRegions addRegion
+sound-addRegion r l m s e = grind_qf
+
+-- Blocks that were lent.
+
+has-erase_le : (x y : ℕ) (l : List ℕ) → has x (erase y l) ≡ true → has x l ≡ true
+unfolding has erase
+has-erase_le x y [] o = o
+has-erase_le x y (z ∷ l) o = grind_qf (has-erase_le x y l)
+
+pub sound-erase : (y : ℕ) (l : List ℕ) → soundLoans l ≡ true → soundLoans (erase y l) ≡ true
+unfolding soundLoans erase
+sound-erase y [] s = refl
+sound-erase y (z ∷ l) s = grind_qf (sound-erase y l, has-erase_le z y l)
+
+-- Threads.
+
+pub isSome-findThread-setThread : (i : ℕ) (t : Thread) (l : List Thread)
+    → isSome (findThread i (setThread t l)) ≡ isSome (findThread i l)
+unfolding isSome findThread setThread
+isSome-findThread-setThread i t [] = refl
+isSome-findThread-setThread i t (x ∷ l) = grind_qf (isSome-findThread-setThread i t l)
+
+pub sound-setThread :
+    (t : Thread) (l : List Thread) → soundThreads l ≡ true → soundThreads (setThread t l) ≡ true
+unfolding soundThreads setThread
+sound-setThread t [] s = refl
+sound-setThread t (x ∷ l) s = grind_qf (sound-setThread t l, isSome-findThread-setThread x.id t l)
+
+isSome-findThread-dropThread : (i j : ℕ) (l : List Thread)
+    → isSome (findThread i l) ≡ false
+    → isSome (findThread i (dropThread j l)) ≡ false
+unfolding isSome findThread dropThread
+isSome-findThread-dropThread i j [] n = refl
+isSome-findThread-dropThread i j (x ∷ l) n = grind_qf (isSome-findThread-dropThread i j l)
+
+pub sound-dropThread :
+    (j : ℕ) (l : List Thread) → soundThreads l ≡ true → soundThreads (dropThread j l) ≡ true
+unfolding soundThreads dropThread
+sound-dropThread j [] s = refl
+sound-dropThread j (x ∷ l) s =
+    grind_qf (sound-dropThread j l, isSome-findThread-dropThread x.id j l)
+
+-- What calls use.
+
+-- Each handle that is open in one list is open in the other.
+abbrev pub Keeps : List Handle → List Handle → Type 0
+Keeps l m = (v : ℕ) → isOpen v l ≡ true → isOpen v m ≡ true
+
+pub setFlags-keeps : (w : ℕ) (i k : Option Bool) (l : List Handle) → Keeps l (setFlags w i k l)
+setFlags-keeps w i k l v o = grind_qf (isOpen-setFlags v w i k l)
+
+pub dropClosing-keeps : (w : ℕ) (l : List Handle) → Keeps l (dropClosing w l)
+dropClosing-keeps w l v o = grind_qf (isOpen-dropClosing v w l)
+
+pub allOpen-mono :
+    (l m : List Handle) → Keeps l m → (vs : List ℕ) → allOpen l vs ≡ true → allOpen m vs ≡ true
+unfolding allOpen
+allOpen-mono l m k [] a = refl
+allOpen-mono l m k (v ∷ vs) a = grind_qf (k v, allOpen-mono l m k vs)
+
+pub served-mono :
+    (l m : List Handle) → Keeps l m → (p : Pending) → served l p ≡ true → served m p ≡ true
+unfolding served
+served-mono l m k p a = grind_qf (allOpen-mono l m k (handlesIn (row p.api).params p.args))
+
+servedIn-mono : (l m : List Handle)
+    → Keeps l m
+    → (p : Option Pending) → servedIn l p ≡ true
+    → servedIn m p ≡ true
+unfolding servedIn
+servedIn-mono l m k none a = refl
+servedIn-mono l m k (some p) a = served-mono l m k p a
+
+pub allServed-mono : (l m : List Handle)
+    → Keeps l m
+    → (ts : List Thread) → allServed l ts ≡ true
+    → allServed m ts ≡ true
+unfolding allServed
+allServed-mono l m k [] a = refl
+allServed-mono l m k (t ∷ ts) a = grind_qf (servedIn-mono l m k t.pending, allServed-mono l m k ts)
+
+pub allServed-setThread : (l : List Handle) (t : Thread) (ts : List Thread)
+    → allServed l ts ≡ true
+    → servedIn l t.pending ≡ true
+    → allServed l (setThread t ts) ≡ true
+unfolding allServed setThread
+allServed-setThread l t [] a new = refl
+allServed-setThread l t (x ∷ ts) a new = grind_qf (allServed-setThread l t ts)
+
+pub allServed-dropThread : (l : List Handle) (i : ℕ) (ts : List Thread)
+    → allServed l ts ≡ true
+    → allServed l (dropThread i ts) ≡ true
+unfolding allServed dropThread
+allServed-dropThread l i [] a = refl
+allServed-dropThread l i (x ∷ ts) a = grind_qf (allServed-dropThread l i ts)
+
+pub served-findThread : (l : List Handle) (i : ℕ) (ts : List Thread) (t : Thread)
+    → allServed l ts ≡ true
+    → findThread i ts ≡ some t
+    → servedIn l t.pending ≡ true
+unfolding allServed findThread
+served-findThread l i [] t a e = grind_qf
+served-findThread l i (x ∷ ts) t a e = grind_qf (served-findThread l i ts t)
+
+allOpen-startClosing : (w : ℕ) (l : List Handle) (vs : List ℕ)
+    → has w vs ≡ false
+    → allOpen l vs ≡ true
+    → allOpen (startClosing w l) vs ≡ true
+unfolding allOpen has
+allOpen-startClosing w l [] free a = refl
+allOpen-startClosing w l (v ∷ vs) free a =
+    grind_qf (isOpen-startClosing_ne v w l, allOpen-startClosing w l vs)
+
+servedIn-startClosing : (w : ℕ) (l : List Handle) (p : Option Pending)
+    → usedBy w p ≡ false
+    → servedIn l p ≡ true
+    → servedIn (startClosing w l) p ≡ true
+unfolding servedIn usedBy uses served
+servedIn-startClosing w l none free a = refl
+servedIn-startClosing w l (some p) free a =
+    grind_qf (allOpen-startClosing w l (handlesIn (row p.api).params p.args))
+
+-- A close that may start leaves open what the calls of the other threads use.
+pub allServed-startClosing : (w : ℕ) (l : List Handle) (ts : List Thread)
+    → inUse w ts ≡ false
+    → allServed l ts ≡ true
+    → allServed (startClosing w l) ts ≡ true
+unfolding allServed inUse
+allServed-startClosing w l [] free a = refl
+allServed-startClosing w l (t ∷ ts) free a =
+    grind_qf (servedIn-startClosing w l t.pending, allServed-startClosing w l ts)
+
+-- The handles that fit a row are open.
+
+open-fits : (l : List Handle) (n : Need) (v : ℕ)
+    → handleFits l n v ≡ true
+    → (isNoHandle v || isOpen v l) ≡ true
+unfolding handleFits fitsNeed isOpen isSome
+open-fits l n v f = grind_qf
+
+allOpen-sockets : (l : List Handle) (vs : List ℕ) → allSockets l vs ≡ true → allOpen l vs ≡ true
+unfolding allSockets allOpen
+allOpen-sockets l [] f = refl
+allOpen-sockets l (v ∷ vs) f = grind_qf (open-fits l Need.socket v, allOpen-sockets l vs)
+
+allOpen-append : (l : List Handle) (a b : List ℕ)
+    → allOpen l a ≡ true
+    → allOpen l b ≡ true
+    → allOpen l (a ++ b) ≡ true
+unfolding allOpen
+allOpen-append l [] b f g = g
+allOpen-append l (v ∷ a) b f g = grind_qf (allOpen-append l a b)
+
+-- What one parameter gives to `handlesIn`.
+allOpen-param :
+    (l : List Handle) (all : List Arg) (p : Param) (a : Arg) (ps : List Param) (xs : List Arg)
+    → paramFits l all p a ≡ true
+    → allOpen l (handlesIn ps xs) ≡ true
+    → allOpen l (handlesIn (p ∷ ps) (a ∷ xs)) ≡ true
+unfolding handlesIn paramFits allOpen
+allOpen-param l all (Param.handle n) (Arg.num v) ps xs f g = grind_qf (open-fits l n v)
+allOpen-param l all (Param.polled i) (Arg.cell b) ps xs f g =
+    allOpen-append l (socketsIn (length b) b) (handlesIn ps xs)
+      (allOpen-sockets l (socketsIn (length b) b) grind_qf) g
+allOpen-param l all p a ps xs f g = g
+
+pub allOpen-fits : (l : List Handle) (all : List Arg) (ps : List Param) (xs : List Arg)
+    → paramsFit l all ps xs ≡ true
+    → allOpen l (handlesIn ps xs) ≡ true
+unfolding paramsFit
+allOpen-fits l all [] [] f = unfold allOpen handlesIn in refl
+allOpen-fits l all [] (a ∷ xs) f = grind_qf
+allOpen-fits l all (p ∷ ps) [] f = grind_qf
+allOpen-fits l all (p ∷ ps) (a ∷ xs) f =
+    allOpen-param l all p a ps xs grind_qf (allOpen-fits l all ps xs grind_qf)

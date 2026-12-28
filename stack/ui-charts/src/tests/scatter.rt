@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+
+use super::{attrs, parts, table::rows, texts, words};
+use crate::Scatter;
+
+#[test]
+fn points_are_drawn_at_their_numbers_and_a_missing_value_leaves_a_gap() {
+    let chart = Scatter::new("s", "Height and weight", "Height", "Weight")
+        .series("A", &[(Some(1.0), Some(2.0)), (None, Some(3.0)), (Some(4.0), Some(5.0))])
+        .scatter(&words())
+        .unwrap();
+    let marks = attrs(&chart, "mark", "transform");
+    assert_eq!(marks.len(), 2, "the missing point has no mark");
+    assert_eq!(marks[0], "translate(64 316)");
+    assert_eq!(marks[1], "translate(624 16)");
+    assert_eq!(texts(&chart, "number"), ["2", "3", "4", "5"], "y axis");
+    assert_eq!(texts(&chart, "label"), ["1", "2", "3", "4"], "x axis");
+    assert_eq!(texts(&chart, "axis"), ["Height", "Weight"]);
+    assert_eq!(texts(&chart, "missing"), Vec::<String>::new());
+}
+
+#[test]
+fn an_empty_chart_says_so() {
+    let empty = Scatter::new("none", "None", "X", "Y").scatter(&words()).unwrap();
+    assert_eq!(texts(&empty, "missing"), ["No data"]);
+    assert_eq!(parts(&empty, "mark").len(), 0);
+}
+
+#[test]
+fn one_point_is_drawn() {
+    let chart = Scatter::new("one", "One", "X", "Y")
+        .series("A", &[(Some(50.0), Some(50.0))])
+        .scatter(&words())
+        .unwrap();
+    assert_eq!(attrs(&chart, "mark", "transform"), ["translate(344 166)"]);
+    assert_eq!(texts(&chart, "missing"), Vec::<String>::new());
+}
+
+#[test]
+fn negative_numbers_are_on_the_scale() {
+    let chart = Scatter::new("neg", "Neg", "X", "Y")
+        .series("A", &[(Some(-2.0), Some(-3.0)), (Some(4.0), Some(1.0))])
+        .scatter(&words())
+        .unwrap();
+    let marks = attrs(&chart, "mark", "transform");
+    assert_eq!(marks, ["translate(64 316)", "translate(624 16)"]);
+    // y axis goes below zero
+    let numbers = texts(&chart, "number");
+    assert!(numbers.iter().any(|n| n.starts_with('-')), "negative y ticks: {numbers:?}");
+    let labels = texts(&chart, "label");
+    assert!(labels.iter().any(|n| n.starts_with('-')), "negative x ticks: {labels:?}");
+}
+
+#[test]
+fn series_differ_by_shape_and_have_a_legend_and_a_table() {
+    let chart = Scatter::new("shapes", "Shapes", "X", "Y")
+        .series("Tea", &[(Some(1.0), Some(1.0)), (Some(2.0), Some(2.0))])
+        .series("Milk", &[(Some(1.0), Some(2.0)), (None, Some(0.0))])
+        .scatter(&words())
+        .unwrap();
+    let marks = attrs(&chart, "mark", "d");
+    // 3 drawn marks + 2 legend marks
+    assert_eq!(marks.len(), 5);
+    assert_eq!(marks[0], marks[1], "same series same shape");
+    assert_ne!(marks[0], marks[2], "different series different shape");
+    assert_eq!(marks[3], marks[0]);
+    assert_eq!(marks[4], marks[2]);
+    assert_eq!(texts(&chart, "legend"), ["TeaMilk"]);
+    assert_eq!(
+        rows(&chart),
+        [
+            ["Month", "X", "Y"],
+            ["Tea", "1", "1"],
+            ["Tea", "2", "2"],
+            ["Milk", "1", "2"],
+        ]
+    );
+}

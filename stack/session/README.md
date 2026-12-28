@@ -1,12 +1,13 @@
 # session
 
-Cookies and signed sessions for the Rattle back end, with no I/O: read a `Cookie` field, write a `Set-Cookie` field, and sign a small value so that a browser can carry it. The time and the keys are arguments, so nothing here reads a clock or a random source. Tracking: [#277](https://github.com/openrattleorg/rattle/issues/277). It uses [`http`](../http/README.md) for `Request` and `Response`, [`crypto`](../crypto/README.md) for HMAC-SHA-256 and the constant-time compare, and its end-to-end test runs through [`server`](../server/README.md).
+Cookies and signed sessions for the Rattle back end. Read a `Cookie` field, write a `Set-Cookie` field, sign a small value so that a browser can carry it, and keep the list of live session ids on the server so a logout can forget a session. The time and the keys are arguments, so the cookie and signing code reads no clock or random source; only `store::create` reads `crypto::random`, for a session id. Issue: [#277](https://github.com/openrattleorg/rattle/issues/277). It uses [`http`](../http/README.md) for `Request` and `Response`, [`crypto`](../crypto/README.md) for HMAC-SHA-256, the constant-time compare and the random source, and its end-to-end test runs through [`server`](../server/README.md).
 
 | Module | What it does |
 |---|---|
 | `cookie` | `Cookies::from_request(&request)` reads every `Cookie` field. `SetCookie::new(name, value).max_age(3600).build()` writes a `Set-Cookie` value, `.add_to(response)` puts it on a response, and `SetCookie::delete(name)` removes a cookie |
 | `signed` | `Keys::new(&[new, old])`, then `issue(&keys, "__Host-sid", payload, now, &Policy::new(3600))` makes the cookie and `read(&keys, "__Host-sid", &cookies, now, &policy)` checks it. `sign` and `verify` are the same on a bare value |
 | `base64url` | `encode` and `decode`: RFC 4648 section 5 with no padding, and a reader that takes exactly what `encode` writes |
+| `store` | The list of live session ids on the server, so a logout can forget a session. The `Store` trait (`create`, `create_with`, `get`, `renew`, `delete`, `delete_all`) and `Memory`, an in-memory store that is thread-safe, bounded and expiring, with the clock passed in |
 
 ```rust
 let keys = Keys::new(&[&key_from_the_os])?;            // 32 bytes or more
@@ -69,11 +70,44 @@ The value is `base64url(issued || payload) "." base64url(mac)`. `issued` is 8 by
 **A signed cookie can be played back until it expires.** The value is a bearer token: if it is copied (from a stolen device, a log, an extension), the copy works as long as `max_age` allows, and signing it again changes nothing for the copy. So:
 
 - Keep `max_age` short, and send a fresh cookie when `stale_key` says so, or when a value is half its age.
-- For a real logout, signing is not enough: the server has to forget the session. Put a random session id in the payload and keep a list of live ids on the server (a table, a cache). Logout deletes the id and sends `SetCookie::delete`, and `read` is followed by a lookup of the id. Without that list, `SetCookie::delete` only asks the browser to drop its copy.
-- To end every session at once (a leaked key, a password change for all), remove the key from `Keys`.
+- For a real logout, signing is not enough: the server has to forget the session. `store` keeps that list: put a random session id in the payload (`store::create` or `store::create_with` makes one), keep the id in the store, and on logout delete the id and send `SetCookie::delete`. `read` is followed by a lookup of the id in the store. Without the lookup, `SetCookie::delete` only asks the browser to drop its copy.
+- To end every session at once (a leaked key, a password change for all), remove the key from `Keys`, or call `store::delete_all` for each user.
 - Keep the cookie `Secure` and `HttpOnly` (the defaults), so a script and a plain-HTTP link cannot read it.
 
 The signature stops forgery and change, not theft. A form that changes state still needs a defence against cross-site requests (`SameSite=Lax` is one layer, not all of them).
+
+## Live sessions
+
+`store` keeps the list of live session ids on the server, so that a logout can forget a session. The flow:
+
+1. **Log in.** `store::create(user, now, ttl)` (or `store::create_with(user, random, now, ttl)` with bytes the caller passes) makes a session id: `ID_BYTES` (16) random bytes, base64url encoded. Put the id in the signed cookie's payload (`signed::issue`), and the store remembers `user` and `expires = now + ttl`.
+2. **Each request.** `signed::read` checks the cookie, then look the id up: `store::get(id, now)` returns the `Session` if the id is live (`now <= expires`), `None` otherwise. `store::renew(id, now, ttl)` extends the expiry (a sliding session) and never shortens a live one: the expiry becomes the later of its current value and `now + ttl`.
+3. **Log out.** `store::delete(id)` forgets the id, and `SetCookie::delete(name)` asks the browser to drop its copy. A replayed cookie now finds no id in the store.
+
+The `Store` trait is implemented by `Memory`: a `Mutex` around a `HashMap`, thread-safe, holding at most `max` live sessions (`DEFAULT_MAX` is 10,000). Expired sessions are dropped when they are looked at and when a new one is created, so they never block a new login. The calls that need the time take `now` (seconds since 1970) as an argument: `create`, `create_with`, `get` and `renew` take it; `delete` and `delete_all` only forget. The store reads no clock. `create` reads `crypto::random`; `create_with` takes the bytes from the caller, for tests and for a caller with its own source.
+
+```rust
+use session::store::{Memory, Store};
+
+let store = Memory::new(10_000);
+// log in:
+let id = store.create("user=42", now, 3600)?;
+let cookie = signed::issue(&keys, "__Host-sid", id.as_bytes(), now, &policy)?;
+// later requests:
+match signed::read(&keys, "__Host-sid", &cookies, now, &policy) {
+    Ok(session) => {
+        let sid = String::from_utf8(session.payload)?;
+        match store.get(&sid, now) {
+            Some(live) => { /* live.user */ }
+            None => { /* log in again */ }
+        }
+    }
+    Err(_) => { /* not logged in */ }
+}
+// log out, with the `sid` read as above:
+store.delete(&sid);
+SetCookie::delete("__Host-sid").add_to(response)?;
+```
 
 ## Tests and controls
 
@@ -82,6 +116,8 @@ stack/test.sh session
 python3 -B stack/controls.py session
 ```
 
-Tests cover each rule above, including every single flipped bit of a signed value, and send a session through `server`. Each of 12 controls plants one bug (a lax base64 reader, a dropped check on the name, the leeway, the expiry edge, the rotation, the key length, the compare cut short, the duplicate name, a `;` in a path, the `__Host-` rules, the size edge and the field name) and names the one test that must fail.
+Tests cover each rule above, including every single flipped bit of a signed value, and send a session through `server`. The `store` tests cover create, look up, renew, delete one, delete all of one user, the bound, the expiry edge, malformed input and the logout flow through a signed cookie. Each of 12 controls plants one bug (a lax base64 reader, a dropped check on the name, the leeway, the expiry edge, the rotation, the key length, the compare cut short, the duplicate name, a `;` in a path, the `__Host-` rules, the size edge and the field name) and names the one test that must fail.
 
 Completes the row `server-cookies-sessions` of `FUNCTIONALITY-CHECKLIST.yaml`.
+
+Reading a cookie that a client sent never panics: a program built with Rattle aborts on a panic, so one bad cookie would end the whole server. `no_part_of_the_session_code_can_panic_by_construction` scans `src/` with [`no-panic`](../no-panic/README.md); the two places that index on purpose carry their reason.

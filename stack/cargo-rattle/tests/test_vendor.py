@@ -8,19 +8,21 @@ replaced function that serves a local file and fails on any other address.
 Run: python3 -m unittest discover -s tests -v
 """
 
+import email.message
 import hashlib
+import io
 import json
-import shutil
 import socket
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
+import urllib.response
 import zipfile
 from pathlib import Path
 from unittest import mock
 
-from test_cargo_rattle import _cwd, run_cargo_rattle
+from test_cargo_rattle import _cwd, cargo_rattle, run_cargo_rattle
 from test_metadata import no_network, write_program
 
 
@@ -41,6 +43,19 @@ def make_archive(folder, name, version, files=None, requires=None, manifest_name
         for raw in extra_names:
             z.writestr(raw, "x")
     return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def served(answer):
+    """Every download gets what `answer(url)` gives: bytes, or an exception it raises. No
+    connection is opened."""
+    class Reply(io.BytesIO):
+        def info(self):
+            return {}
+
+    def open_(_self, request, *_args, **_kwargs):
+        return Reply(answer(getattr(request, "full_url", request)))
+
+    return mock.patch.object(urllib.request.OpenerDirector, "open", open_)
 
 
 class VendorTests(unittest.TestCase):
@@ -119,11 +134,11 @@ class VendorTests(unittest.TestCase):
         write_program(self.prog, {"http": entry})
         asked = []
 
-        def serve(url, filename):
+        def serve(url):
             asked.append(url)
-            shutil.copyfile(self.cache / "http-0.1.0.zip", filename)
+            return (self.cache / "http-0.1.0.zip").read_bytes()
 
-        with mock.patch.object(urllib.request, "urlretrieve", serve), _cwd(self.prog):
+        with served(serve), _cwd(self.prog):
             code, out, err = run_cargo_rattle("vendor")
         self.assertEqual(code, 0, err)
         self.assertEqual(asked, [entry["url"]])
@@ -132,15 +147,83 @@ class VendorTests(unittest.TestCase):
     def test_a_failed_download_is_named_and_writes_nothing(self):
         write_program(self.prog, {"http": self.https_entry("http")})
 
-        def fail(url, filename):
+        def fail(url):
             raise urllib.error.URLError("no route")
 
-        with mock.patch.object(urllib.request, "urlretrieve", fail), _cwd(self.prog):
+        with served(fail), _cwd(self.prog):
             code, out, err = run_cargo_rattle("vendor")
         self.assertEqual(code, 1)
         self.assertIn("http: could not download https://example.org/http-0.1.0.zip", err)
         self.assertFalse((self.prog / "vendor").exists())
         self.assertEqual(out, "")
+
+    def test_a_download_stops_at_the_size_limit(self):
+        write_program(self.prog, {"http": self.https_entry("http")})
+        replies = []
+
+        class Endless(io.RawIOBase):
+            """An answer with no end that counts what is read of it."""
+            given = 0
+
+            def info(self):
+                return {}
+
+            def read(self, size=-1):
+                if self.given > 1 << 20:
+                    raise OSError("read on past the limit")
+                size = 1 << 21 if size < 0 else size
+                self.given += size
+                return b"x" * size
+
+        def open_(_self, _request, *_args, **_kwargs):
+            replies.append(Endless())
+            return replies[-1]
+
+        with mock.patch.object(cargo_rattle, "MOST_BYTES", 1000), \
+                mock.patch.object(urllib.request.OpenerDirector, "open", open_), \
+                _cwd(self.prog):
+            code, _, err = run_cargo_rattle("vendor")
+        self.assertEqual(code, 1)
+        self.assertEqual([r.given for r in replies], [1001], err)
+        self.assertIn("more than 1000 bytes", err)
+
+    def test_a_redirect_that_leaves_https_is_not_followed(self):
+        write_program(self.prog, {"http": self.https_entry("http")})
+        plain = []
+
+        def reply(request, code, body, **headers):
+            message = email.message.Message()
+            for key, value in headers.items():
+                message[key] = value
+            got = urllib.response.addinfourl(io.BytesIO(body), message, request.full_url, code)
+            got.msg = "text"
+            return got
+
+        def https_open(_self, request):
+            return reply(request, 302, b"", Location="http://example.org/http-0.1.0.zip")
+
+        def http_open(_self, request):
+            plain.append(request.full_url)
+            return reply(request, 200, (self.cache / "http-0.1.0.zip").read_bytes())
+
+        with mock.patch.object(urllib.request.HTTPSHandler, "https_open", https_open), \
+                mock.patch.object(urllib.request.HTTPHandler, "http_open", http_open), \
+                _cwd(self.prog):
+            code, _, err = run_cargo_rattle("vendor")
+        self.assertEqual((code, plain), (1, []), err)
+        self.assertIn("leaves https", err)
+
+    def test_a_name_or_a_version_that_is_not_one_is_refused_before_a_download(self):
+        entry = self.https_entry("http")
+        for name, version in (("http\n", "0.1.0"), ("http", "../0.1.0"), ("http", "0.1.0\n"),
+                              ("http", "/../../0.1.0"), ("http", "0.1")):
+            with self.subTest(name=name, version=version):
+                write_program(self.prog, {name: dict(entry, version=version)})
+                asked = []
+                with served(lambda url: asked.append(url) or b""), _cwd(self.prog):
+                    code, _, _ = run_cargo_rattle("vendor")
+                self.assertEqual((code, asked), (1, []))
+                self.assertFalse((self.prog / "vendor").exists())
 
     def test_offline_without_the_archive_is_refused_and_writes_nothing(self):
         write_program(self.prog, {"http": self.https_entry("http"),
@@ -342,7 +425,7 @@ class VendorTests(unittest.TestCase):
 
     def test_a_missing_manifest_is_refused(self):
         _, err = self.vendor(code=1)
-        self.assertIn("--manifest-path has to be a Rattle.json that exists", err)
+        self.assertIn("there is no Rattle.json in this folder", err)
 
     def test_metadata_reads_the_vendored_packages_from_their_folders(self):
         write_program(self.prog, {"http": self.file_entry("http", requires={"core": "0.1.0"}),

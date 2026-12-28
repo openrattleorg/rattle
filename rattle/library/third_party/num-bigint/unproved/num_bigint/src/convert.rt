@@ -1,0 +1,284 @@
+// Copyright 2013-2014 The Rust Project Developers. Changed by the Open Rattle contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! From and to bytes, machine numbers and text.
+
+use std::fmt;
+use std::str::FromStr;
+
+use super::addition::add2;
+use super::division::{HALF, div_rem, div_rem_digit};
+use super::{BigUint, from_digits};
+
+impl BigUint {
+    pub fn from_bytes_le(bytes: &[u8]) -> BigUint {
+        let mut data = Vec::with_capacity(bytes.len() / 8 + 1);
+        for chunk in bytes.chunks(8) {
+            let mut digit = 0;
+            for byte in chunk.iter().rev() {
+                digit = digit << 8 | u64::from(*byte);
+            }
+            data.push(digit);
+        }
+        from_digits(data)
+    }
+
+    /// Its bytes, the lowest first, without zeros at the top. Zero is one zero.
+    pub fn to_bytes_le(&self) -> Vec<u8> {
+        if self.data.is_empty() {
+            return vec![0];
+        }
+        let mut bytes = Vec::with_capacity(self.data.len() * 8);
+        for digit in self.data.iter() {
+            bytes.extend_from_slice(&digit.to_le_bytes());
+        }
+        bytes.truncate(((self.bits() + 7) / 8) as usize);
+        bytes
+    }
+
+    /// Its digits of 32 bits, the lowest first, without zeros at the top. Zero has none.
+    pub fn to_u32_digits(&self) -> Vec<u32> {
+        let mut digits = Vec::with_capacity(self.data.len() * 2);
+        for digit in self.data.iter() {
+            digits.push(*digit as u32);
+            digits.push((*digit >> 32) as u32);
+        }
+        if digits.last() == Some(&0) {
+            digits.pop();
+        }
+        digits
+    }
+
+    /// The number that the text is in this base, which is at most 36. Underscores between digits are skipped.
+    pub fn parse_bytes(text: &[u8], radix: u32) -> Option<BigUint> {
+        from_text(text, radix).ok()
+    }
+
+    pub fn to_str_radix(&self, radix: u32) -> String {
+        assert!(2 <= radix && radix <= 36, "The radix must be within 2...36");
+        let mut text = self.to_radix_digits_le(u64::from(radix));
+        text.reverse();
+        for digit in text.iter_mut() {
+            *digit += if *digit < 10 { b'0' } else { b'a' - 10 };
+        }
+        String::from_utf8(text).expect("digits are ASCII")
+    }
+
+    fn to_radix_digits_le(&self, radix: u64) -> Vec<u8> {
+        if self.data.is_empty() {
+            return vec![0];
+        }
+        let mut all = Vec::with_capacity((self.bits() / u64::from(radix.ilog2())) as usize + 1);
+        let (base, power) = radix_base(radix, HALF);
+        let mut digits = self.clone();
+
+        // A long number is first divided by a power of the base with about the root of its digits, as each division by a
+        // single digit goes over all of them.
+        if digits.data.len() >= 64 {
+            let mut big_base = BigUint::from(base);
+            let mut big_power = 1;
+            while big_base.data.len() * big_base.data.len() < digits.data.len() {
+                big_base = &big_base * &big_base;
+                big_power *= 2;
+            }
+            while digits > big_base {
+                let (quotient, mut big_rem) = div_rem(digits, &big_base.data);
+                digits = quotient;
+                for _ in 0..big_power {
+                    let (quotient, rem) = div_rem_digit(big_rem, base);
+                    big_rem = quotient;
+                    push_digits(&mut all, rem, radix, power);
+                }
+            }
+        }
+
+        while digits.data.len() > 1 {
+            let (quotient, rem) = div_rem_digit(digits, base);
+            digits = quotient;
+            push_digits(&mut all, rem, radix, power);
+        }
+        let mut rest = if digits.data.is_empty() { 0 } else { digits.data[0] };
+        while rest != 0 {
+            all.push((rest % radix) as u8);
+            rest /= radix;
+        }
+        while all.len() > 1 && all[all.len() - 1] == 0 {
+            all.truncate(all.len() - 1);
+        }
+        all
+    }
+}
+
+fn push_digits(all: &mut Vec<u8>, rem: u64, radix: u64, power: usize) {
+    let mut rem = rem;
+    for _ in 0..power {
+        all.push((rem % radix) as u8);
+        rem /= radix;
+    }
+}
+
+/// The largest power of the radix that is at most `max`, and its exponent.
+fn radix_base(radix: u64, max: u64) -> (u64, usize) {
+    let (mut base, mut power) = (radix, 1);
+    while base <= max / radix {
+        base *= radix;
+        power += 1;
+    }
+    (base, power)
+}
+
+fn from_text(text: &[u8], radix: u32) -> Result<BigUint, ParseBigIntError> {
+    assert!(2 <= radix && radix <= 36, "The radix must be within 2...36");
+    let text = match text {
+        [b'+', rest @ ..] if rest.first() != Some(&b'+') => rest,
+        _ => text,
+    };
+    if text.is_empty() {
+        return Err(ParseBigIntError { empty: true });
+    }
+    // An underscore can't be the first one.
+    if text[0] == b'_' {
+        return Err(ParseBigIntError { empty: false });
+    }
+    let mut digits = Vec::with_capacity(text.len());
+    for byte in text {
+        let digit = match *byte {
+            b'0'..=b'9' => *byte - b'0',
+            b'a'..=b'z' => *byte - b'a' + 10,
+            b'A'..=b'Z' => *byte - b'A' + 10,
+            b'_' => continue,
+            _ => u8::MAX,
+        };
+        if u32::from(digit) >= radix {
+            return Err(ParseBigIntError { empty: false });
+        }
+        digits.push(digit);
+    }
+    Ok(from_radix_digits_be(&digits, u64::from(radix)))
+}
+
+fn from_radix_digits_be(digits: &[u8], radix: u64) -> BigUint {
+    let (base, power) = radix_base(radix, u64::MAX);
+    let mut data = Vec::with_capacity(digits.len() / power + 1);
+    // The first group has the digits that are left over.
+    let (head, tail) = digits.split_at(digits.len() % power);
+    data.push(group(head, radix));
+    for chunk in tail.chunks(power) {
+        if data[data.len() - 1] != 0 {
+            data.push(0);
+        }
+        let mut carry = 0;
+        for digit in data.iter_mut() {
+            let product = u128::from(*digit) * u128::from(base) + u128::from(carry);
+            *digit = product as u64;
+            carry = (product >> 64) as u64;
+        }
+        debug_assert!(carry == 0);
+        add2(&mut data, &[group(chunk, radix)]);
+    }
+    from_digits(data)
+}
+
+fn group(digits: &[u8], radix: u64) -> u64 {
+    let mut all = 0;
+    for digit in digits {
+        all = all * radix + u64::from(*digit);
+    }
+    all
+}
+
+impl FromStr for BigUint {
+    type Err = ParseBigIntError;
+    fn from_str(text: &str) -> Result<BigUint, ParseBigIntError> {
+        from_text(text.as_bytes(), 10)
+    }
+}
+
+impl fmt::Display for BigUint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad_integral(true, "", &self.to_str_radix(10))
+    }
+}
+
+impl fmt::Debug for BigUint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::LowerHex for BigUint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad_integral(true, "0x", &self.to_str_radix(16))
+    }
+}
+
+/// The text isn't a number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseBigIntError {
+    empty: bool,
+}
+
+impl fmt::Display for ParseBigIntError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.empty { "cannot parse integer from empty string" } else { "invalid digit found in string" })
+    }
+}
+
+impl std::error::Error for ParseBigIntError {}
+
+/// The number doesn't fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryFromBigIntError<T> {
+    original: T,
+}
+
+impl<T> TryFromBigIntError<T> {
+    pub fn into_original(self) -> T {
+        self.original
+    }
+}
+
+impl<T> fmt::Display for TryFromBigIntError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("out of range conversion regarding big integer attempted")
+    }
+}
+
+impl<T: fmt::Debug> std::error::Error for TryFromBigIntError<T> {}
+
+macro_rules! machine_numbers {
+    ($($T:ident)*) => {$(
+        impl From<$T> for BigUint {
+            fn from(number: $T) -> BigUint {
+                let number = number as u128;
+                from_digits(vec![number as u64, (number >> 64) as u64])
+            }
+        }
+
+        impl TryFrom<&BigUint> for $T {
+            type Error = TryFromBigIntError<()>;
+            fn try_from(number: &BigUint) -> Result<$T, TryFromBigIntError<()>> {
+                if number.bits() > u64::from($T::BITS) {
+                    return Err(TryFromBigIntError { original: () });
+                }
+                let mut all = 0u128;
+                for digit in number.data.iter().rev() {
+                    all = all << 64 | u128::from(*digit);
+                }
+                Ok(all as $T)
+            }
+        }
+
+        impl TryFrom<BigUint> for $T {
+            type Error = TryFromBigIntError<BigUint>;
+            fn try_from(number: BigUint) -> Result<$T, TryFromBigIntError<BigUint>> {
+                match <$T>::try_from(&number) {
+                    Ok(small) => Ok(small),
+                    Err(_) => Err(TryFromBigIntError { original: number }),
+                }
+            }
+        }
+    )*};
+}
+
+machine_numbers! { u8 u16 u32 u64 u128 usize }

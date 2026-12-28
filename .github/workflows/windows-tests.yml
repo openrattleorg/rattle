@@ -1,0 +1,110 @@
+# AnTT's tests on Windows x86-64 (#16), on a free GitHub-hosted runner.
+# The lanes in platforms.yml build antt there and check the standard library.
+# This runs the test programs: every crate of the workspace but antt-elab, whose
+# library tests need more memory than a runner has, and antt's own programs but
+# two tests: incremental_oracle, which takes half an hour on 16 cores, and
+# ten_million_deep_conversion_..., which commits 15.7 GiB by itself (measured on
+# a Windows machine with a job object that counts commit), more than a runner of
+# 16 GB can be counted on to give. walks_oracle stays in: with the process pinned
+# to 4 CPUs it takes 12 minutes. It is not a required check: a red run is a
+# to-do for the Windows port, not a broken main.
+# Once a day and by hand, since a run takes hours and keeps nothing in the cache.
+name: windows-tests
+
+on:
+  schedule:
+    - cron: "43 2 * * *"
+  pull_request:
+    paths: [".github/workflows/windows-tests.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tests-${{ github.ref }}
+  # a daily run finishes; a pull request keeps only its newest
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Nothing starts for a pull request nobody ran the checks on (pr_box.py).
+  ready:
+    name: the author ran the checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read   # the last scheduled run that passed
+      contents: read
+      pull-requests: read
+    outputs:
+      go: ${{ steps.new.outputs.go }}
+    steps:
+      - name: The base's copy of the box check, never the pull request's own
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Its author ran tools/check.py (the line in the description)
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          [ -f base/.github/scripts/pr_box.py ] || { echo "::notice::pr_box.py is not on the base yet"; exit 0; }
+          python3 -B base/.github/scripts/pr_box.py "$PR"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'schedule'
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: The commit is not the one the last scheduled run passed on
+        id: new
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash   # with pipefail, so a crash of the question is red
+        run: python3 -B .github/scripts/nightly.py needed windows-tests.yml | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    needs: ready
+    name: cargo test (Windows x86-64)
+    # the schedule runs in this repository only, not in every fork
+    if: github.event_name != 'schedule' || (github.repository == 'openrattleorg/rattle' && needs.ready.outputs.go != 'false')
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+        working-directory: antt
+    env:
+      # A runner has 4 CPUs and 16 GB. Windows charges memory when it is committed, not
+      # when it is touched, so a test process of antt commits far more than it uses.
+      # Two test threads: printed_types_read_back peaks at 3.7 GiB of commit with two
+      # (2.3 with one); the programs that passed in the first trial run kept to that.
+      RUST_TEST_THREADS: "2"
+      # No build is kept for a next run, and the folder is smaller without.
+      CARGO_INCREMENTAL: "0"
+    steps:
+      # third_party/ files are symlinked into place; Windows needs this to
+      # check them out as links rather than as text files.
+      - name: Keep symlinks
+        working-directory: .
+        run: git config --global core.symlinks true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      # No rust-cache: the test programs are some 18 GB, more than the 10 GB
+      # that all caches of the repository share.
+      - name: Test every crate but antt and antt-elab
+        run: cargo test --locked --no-fail-fast --workspace --exclude antt --exclude antt-elab
+      - name: Test antt, without incremental_oracle
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --locked --no-fail-fast -p antt --
+          --skip incremental_oracle
+          --skip ten_million_deep_conversion_and_read_back_are_answered_not_aborted

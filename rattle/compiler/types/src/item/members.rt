@@ -247,6 +247,7 @@ impl Signature {
             inline,
             is_extern_c: false,
             is_win64: false,
+            is_variadic: false,
             export: None,
             is_asm: false,
             is_cold: false,
@@ -320,6 +321,12 @@ impl Signature {
         self.is_win64
     }
 
+    /// Whether an import ends its parameters with `...`. A call passes any number of arguments after the
+    /// others, and the link makes a function of its own for each list of types.
+    pub fn is_variadic(&self) -> bool {
+        self.is_variadic
+    }
+
     /// The symbol that foreign code calls it by.
     pub fn export(&self) -> Option<&Name> {
         self.export.as_ref()
@@ -337,6 +344,13 @@ impl Signature {
         ensures { (self.new.owner ≡ self.old.owner) × (self.new.ty ≡ self.old.ty) }
     {
         self.is_win64 = true;
+    }
+
+    /// Makes it a variadic import: `extern "C" { fn printf(format: *const u8, ...); }`.
+    pub fn make_variadic(&mut self)
+        ensures { (self.new.owner ≡ self.old.owner) × (self.new.ty ≡ self.old.ty) }
+    {
+        self.is_variadic = true;
     }
 
     /// If so, its body is the reference for some machine code.
@@ -359,8 +373,16 @@ impl Signature {
     {
         matches!(
             &self.implementation,
-            Implementation::C(_) | Implementation::Rust(_) | Implementation::Pointed
+            Implementation::C(_)
+                | Implementation::Rust(_)
+                | Implementation::Pointed
+                | Implementation::Address(_)
         )
+    }
+
+    /// Whether it stands for a static in an `extern "C"` block, and gives the static's address.
+    pub fn is_address(&self) -> bool {
+        matches!(&self.implementation, Implementation::Address(_))
     }
 
     pub fn set_implementation(&mut self, implementation: Implementation)

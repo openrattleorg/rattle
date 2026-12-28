@@ -4,7 +4,9 @@
 #      workflow and passes the cheap static checks;
 #   2. merges each PR that .github/scripts/automerge_gate.py passes: every
 #      path ownerless in .github/CODEOWNERS, every check on the head green,
-#      nothing opaque, hidden, binary or build-related added;
+#      nothing opaque, hidden, binary or build-related added. Where only a
+#      person's look is missing, a core maintainer's approval of the exact
+#      head is that look (the owner's paths need the owner's as well);
 #   3. after a merge, regenerates REDTEST-CHECKLIST.yaml in a one-file bot PR
 #      and merges that too, then starts main's gates.
 # Everything else waits for a maintainer (tools/maintainer/land-pr.sh).
@@ -20,7 +22,7 @@ on:
   schedule:
     - cron: "7-59/10 * * * *"
   workflow_run:
-    workflows: [antt, trusted-base]
+    workflows: [antt, trusted-base, queue-hold]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -31,13 +33,43 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: automerge
-  cancel-in-progress: false
-
 jobs:
+  # Someone put the label `hold` on a pull request (queue-hold.yml).
+  # In a group of its own: it must not wait for a pass of the bot. One run takes out every held one.
+  hold:
+    name: take what is held out of the merge queue
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.name == 'queue-hold' && github.event.workflow_run.display_title == 'label hold'
+    concurrency:
+      group: automerge-hold
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Take them out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AUTOMERGE: ${{ vars.AUTOMERGE }}
+        run: python3 -B .github/scripts/automerge_bot.py hold
   bot:
     name: approve CI, merge, reconcile
+    # Only a gate run that passed can make a pull request mergeable. A run
+    # that failed, was cancelled, or was sent back to wait for a CI slot
+    # starts no bot: 355 of the 361 bot runs a gate run started on 21 Dec
+    # 2026 were cancelled while they waited, each one first pushing the bot's
+    # real run out of its waiting place.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # On the job, not the workflow: a run the `if` drops never joins the group.
+    concurrency:
+      group: automerge
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -60,6 +92,15 @@ jobs:
           AUTOMERGE: ${{ vars.AUTOMERGE }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python3 -B .github/scripts/automerge_bot.py approve-ci
+      - name: Send back a PR nobody ran the checks on, and start the runs of one that now has
+        # On the clock only: a pass reads the failed runs, and a gate run finishes every minute.
+        if: ${{ !cancelled() && github.event_name != 'workflow_run' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AUTOMERGE: ${{ vars.AUTOMERGE }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python3 -B .github/scripts/automerge_bot.py boxes
       - name: Merge what the gate passes
         env:
           GH_TOKEN: ${{ github.token }}

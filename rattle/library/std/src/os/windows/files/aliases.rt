@@ -1,0 +1,170 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Linux calls that are a call this part has already, with another way to name the file or the number: `open`,
+//! `stat`, `unlink`, `rename`, `renameat`, `dup`, `dup2`, `dup3`, `access`, `faccessat` and `faccessat2`. No public function
+//! of `std` calls them (`std::fs` uses `openat` and `newfstatat`); they are the raw calls of `std::os::linux` that a
+//! program may make itself.
+//!
+//! | Call | Is |
+//! |---|---|
+//! | `open`, `stat`, `unlink`, `rename`, `renameat` | `openat`, `newfstatat`, `unlinkat` and `renameat2` from the working directory (and flags 0) |
+//! | `dup` | `fcntl_dupfd_cloexec`: `DuplicateHandle`. The copy is not inheritable, which it would be on Linux, but `std` starts no process |
+//! | `dup2`, `dup3` | see `dup2` |
+//! | `access`, `faccessat`, `faccessat2` | `newfstatat`, and a look at the owner's permission bits that it made up (`status.rs`) |
+
+use crate::os::windows::dirs::{renameat2, unlinkat};
+use crate::os::windows::consts::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use crate::os::windows::error::{EACCES, EBADF, EINVAL, EOPNOTSUPP, errno_of};
+use crate::os::windows::kernel32::{GetLastError, SetStdHandle};
+use crate::os::windows::paths::AT_FDCWD;
+
+use super::descriptors::fcntl_dupfd_cloexec;
+use super::open::openat;
+use super::query::handle_unless_socket;
+use super::stat::newfstatat;
+
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_EACCESS: u32 = 0x200;
+const AT_EMPTY_PATH: u32 = 0x1000;
+const O_CLOEXEC: u32 = 0o2000000;
+const X_OK: u32 = 1;
+const W_OK: u32 = 2;
+const R_OK: u32 = 4;
+/// The offset of `st_mode` in `struct stat`, and its size (`status.rs`).
+const MODE_AT: usize = 24;
+const STATUS_BYTES: usize = 144;
+
+/// `open(path, flags, mode, path_size)`.
+#[partial]
+#[unconfined]
+pub unsafe fn open(path: *const u8, flags: u32, mode: u32, path_size: usize) -> isize {
+    unsafe { openat(AT_FDCWD, path, flags, mode, path_size) }
+}
+
+/// `stat(path, out, path_size)`: `newfstatat` from the working directory that follows a link at the end.
+#[partial]
+#[unconfined]
+pub unsafe fn stat(path: *const u8, buffer: *mut u8, path_size: usize) -> isize {
+    unsafe { newfstatat(AT_FDCWD, path, buffer, 0, path_size) }
+}
+
+/// `unlink(path, path_size)`: `unlinkat` with flags 0, which removes a file or a link and not a directory.
+#[partial]
+#[unconfined]
+pub unsafe fn unlink(path: *const u8, path_size: usize) -> isize {
+    unsafe { unlinkat(AT_FDCWD, path, 0, path_size) }
+}
+
+/// `rename(from, to, from_size, to_size)`.
+#[partial]
+#[unconfined]
+pub unsafe fn rename(from: *const u8, to: *const u8, from_size: usize, to_size: usize) -> isize {
+    unsafe { renameat2(AT_FDCWD, from, AT_FDCWD, to, 0, from_size, to_size) }
+}
+
+/// `renameat(old_directory, from, new_directory, to, from_size, to_size)`.
+#[partial]
+#[unconfined]
+pub unsafe fn renameat(old_directory: u32, from: *const u8, new_directory: u32, to: *const u8, from_size: usize, to_size: usize) -> isize {
+    unsafe { renameat2(old_directory, from, new_directory, to, 0, from_size, to_size) }
+}
+
+/// `dup(file)`: a second descriptor for the same open file, which shares its position (`DuplicateHandle`). The number is
+/// whatever Windows gives, not the lowest free one.
+#[partial]
+#[unconfined]
+pub unsafe fn dup(file: u32) -> isize {
+    unsafe { fcntl_dupfd_cloexec(file, 0, 0) }
+}
+
+/// `dup2(file, wanted)`. A descriptor here is a handle, and Windows chooses a handle's number, so a copy cannot be given a
+/// number. The two numbers that can be given are the standard streams: `wanted` 0, 1 or 2 makes the copy what
+/// `GetStdHandle` answers from then on (`SetStdHandle`), so that what `std` writes to descriptor 1 goes to the file, as it
+/// does on Linux. The handle that was there is not closed (the output and the error are often one handle). `wanted` equal
+/// to `file` does nothing but look that the descriptor is open. Any other `wanted` is `EOPNOTSUPP`.
+#[partial]
+#[unconfined]
+pub unsafe fn dup2(file: u32, wanted: u32) -> isize {
+    if let Err(errno) = handle_unless_socket(file, EOPNOTSUPP) {
+        return -(errno as isize);
+    }
+    if file == wanted {
+        return wanted as isize;
+    }
+    let which = match wanted {
+        0 => STD_INPUT_HANDLE,
+        1 => STD_OUTPUT_HANDLE,
+        2 => STD_ERROR_HANDLE,
+        _ => return -(EOPNOTSUPP as isize),
+    };
+    let copy = unsafe { dup(file) };
+    if copy < 0 {
+        return copy;
+    }
+    let handle = match handle_unless_socket(copy as u32, EBADF) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    if unsafe { SetStdHandle(which, handle) } == 0 {
+        return -(errno_of(unsafe { GetLastError() }) as isize);
+    }
+    wanted as isize
+}
+
+/// `dup3(file, wanted, flags)`: `dup2` that refuses the same number (`EINVAL`) and takes `O_CLOEXEC` only.
+#[partial]
+#[unconfined]
+pub unsafe fn dup3(file: u32, wanted: u32, flags: u32) -> isize {
+    if file == wanted || flags & !O_CLOEXEC != 0 {
+        return -(EINVAL as isize);
+    }
+    unsafe { dup2(file, wanted) }
+}
+
+/// What `faccessat2` does. The file's status is asked as `fstatat` does (a link is followed unless `AT_SYMLINK_NOFOLLOW`),
+/// and `mode` (`F_OK` 0, `X_OK` 1, `W_OK` 2, `R_OK` 4) is held against the owner's permission bits of the answer. So a
+/// read-only file refuses `W_OK`, and a file refuses `X_OK` because Windows has no execute bit on a file. No access
+/// control list is looked at.
+#[partial]
+#[unconfined]
+unsafe fn access_in(directory: u32, path: *const u8, mode: u32, flags: u32, path_size: usize) -> isize {
+    if mode & !(R_OK | W_OK | X_OK) != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
+        return -(EINVAL as isize);
+    }
+    let mut status = [0u8; STATUS_BYTES];
+    let answer = unsafe {
+        newfstatat(directory, path, status.as_mut_ptr(), flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH), path_size)
+    };
+    if answer < 0 {
+        return answer;
+    }
+    let found = u32::from_le_bytes([status[MODE_AT], status[MODE_AT + 1], status[MODE_AT + 2], status[MODE_AT + 3]]);
+    let owner = (found >> 6) & 7;
+    if mode & !owner != 0 {
+        return -(EACCES as isize);
+    }
+    0
+}
+
+/// `access(path, mode, path_size)`.
+#[partial]
+#[unconfined]
+pub unsafe fn access(path: *const u8, mode: u32, path_size: usize) -> isize {
+    unsafe { access_in(AT_FDCWD, path, mode, 0, path_size) }
+}
+
+/// `faccessat(directory, path, mode, path_size)`.
+#[partial]
+#[unconfined]
+pub unsafe fn faccessat(directory: u32, path: *const u8, mode: u32, path_size: usize) -> isize {
+    unsafe { access_in(directory, path, mode, 0, path_size) }
+}
+
+/// `faccessat2(directory, path, mode, flags, path_size)`. `AT_EACCESS` is accepted and means nothing here (there is one
+/// user).
+#[partial]
+#[unconfined]
+pub unsafe fn faccessat2(directory: u32, path: *const u8, mode: u32, flags: u32, path_size: usize) -> isize {
+    unsafe { access_in(directory, path, mode, flags, path_size) }
+}

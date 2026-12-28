@@ -48,20 +48,19 @@ impl Span {
         self.end <= self.start
     }
     /// The range `start..end` of `text` made visible: clamped into the text, at least one
-    /// character wide, starts and ends on character boundaries — and when `start` is in the trailing
-    /// whitespace at the end of the text (an error "at end of file"), the last non-blank character
-    /// instead of a range the editor could not show. For diagnostics, whose spans may be empty or
-    /// sit on a virtual token.
+    /// character wide, starts and ends on character boundaries. Show an end-of-file diagnostic
+    /// on the last non-blank character, but keep a range pointing at forbidden whitespace.
     pub fn visible(text: &str, start: usize, end: usize) -> Span {
         let mut s = start.min(text.len());
         while s > 0 && !text.is_char_boundary(s) {
             s -= 1;
         }
         let mut e = end;
-        // at or past the last non-blank character (an error "at end of file", typically on the
-        // final line break): show it on that character rather than on whitespace
+        // A nonempty range on a tab or Unicode whitespace can name the offending character
+        // itself. Only spaces and line endings should stand in for EOF in that case.
         let content = text.trim_end().len();
-        if s >= content && content > 0 {
+        let blank = matches!(text.as_bytes().get(s), None | Some(b' ' | b'\r' | b'\n'));
+        if s >= content && content > 0 && (start >= end || blank) {
             s = content - 1;
             while !text.is_char_boundary(s) {
                 s -= 1;

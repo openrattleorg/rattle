@@ -11,6 +11,8 @@ KNOWN is empty: #33 renamed the last bad paths. The check fails on any new
 bad path. Never add a path to KNOWN to make a PR pass: rename the new file
 instead (agda2antt escapes such characters in override file names).
 """
+from __future__ import annotations
+
 import re
 import subprocess
 import sys

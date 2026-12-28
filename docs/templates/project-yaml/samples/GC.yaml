@@ -1,0 +1,31 @@
+# Sample GC.yaml for a project whose CI runs on GitHub Actions.
+schema: gc-v1
+document: GC
+purpose: "What CI leftovers the collector removes on its own, and the test that proves each rule."
+enforced_by: "check_project_yaml.py (shape); the collector's tests fail a rule with no test or a limit it does not read"
+row_shapes:
+  rules: [id, removes, action, test]
+  schedulers: [id, where, runs]
+collector: python3 .github/scripts/ci_queue.py sweep
+schedulers:
+  - id: actions
+    where: .github/workflows/ci-sweep.yml
+    runs: every ten minutes, with GITHUB_TOKEN
+  - id: maintainer-desktops
+    where: tools/gc/gc.py install
+    runs: every five minutes, with a fine-grained token limited to this repository's Actions
+limits:
+  max_cancels: 100
+  pull_grace_minutes: 10
+rules:
+  - id: closed-pr-runs
+    removes: runs of a pull request that is closed
+    action: cancel
+    test: test_a_closed_pull_requests_runs_are_cancelled
+  - id: closed-pr-caches
+    removes: caches of a pull request that is closed
+    action: delete
+    test: test_caches_of_closed_pull_requests_are_deleted
+never:
+  - a run of an open pull request's head commit
+  - a cache of main

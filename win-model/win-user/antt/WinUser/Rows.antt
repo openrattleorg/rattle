@@ -1,0 +1,716 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The table: what each function takes, writes and answers. The Lean file says where each row comes
+-- from, and `docs/check_lists.py` compares the two.
+from Prim.Native.Nat use ℕ
+from WinUser.Api use Api, Dll
+from WinUser.Bytes use ones32, ones64, top32, top64
+from WinUser.Signature use Behind, Effect, Extent, Fill, Kind, Need, Param, Returns, Row
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+
+-- A `BOOL` or a count, where zero is a failure.
+abbrev pub truth : Returns
+truth = Returns.unless top32 0
+
+-- `HANDLE`, where null is a failure.
+abbrev pub orNull : Returns
+orNull = Returns.unless top64 0
+
+-- `HANDLE` or `SOCKET`, where all ones is a failure.
+abbrev pub orOnes : Returns
+orOnes = Returns.unless top64 ones64
+
+-- Winsock's zero or `SOCKET_ERROR`.
+abbrev pub orSocketError : Returns
+orSocketError = Returns.among [ 0 ] ones32
+
+abbrev pub dword : Param
+dword = Param.below top32
+
+abbrev pub quad : Param
+quad = Param.below top64
+
+-- The flags of a new file, but not `FILE_FLAG_OVERLAPPED`: Windows could then still use a buffer after
+-- the call that got it has returned.
+abbrev pub fileFlags : Param
+fileFlags = Param.flags 0xBFFFFFFF
+
+-- An `int` that is a length or a count, so not negative.
+abbrev pub size31 : Param
+size31 = Param.below 0x80000000
+
+abbrev pub handle : Param
+handle = Param.handle Need.io
+
+abbrev pub sock : Param
+sock = Param.handle Need.socket
+
+-- The pseudo handle of the process.
+abbrev pub self : Param
+self = Param.oneOf [ ones64 ]
+
+abbrev pub noHandle : Param
+noHandle = Param.oneOf [ 0 ]
+
+-- A struct or number that a success fills.
+abbrev pub out : (bytes : ℕ) → Param
+out bytes = Param.writes (Extent.fixed bytes) Fill.whole false
+
+abbrev pub outCount : (limit : ℕ) → Param
+outCount limit = Param.writes (Extent.fixed 4) (Fill.atMost limit) false
+
+-- `OVERLAPPED`, which holds an offset. Windows writes its status there.
+abbrev pub overlapped : (optional : Bool) → Param
+overlapped optional = Param.updates (Extent.fixed 32) Fill.perhaps optional
+
+-- The room for an address, which is the number behind the next parameter, and gets its size.
+abbrev pub nameSize : Param
+nameSize = Param.updates (Extent.fixed 4) Fill.whole false
+
+unfoldable pub row : Api → Row
+-- What the runtime calls.
+row Api.TerminateProcess = record {
+  dll = Dll.kernel32;
+  params = [ self, dword ];
+  returns = Returns.never;
+  effect = Effect.ends 1;
+  behind = Behind.nothing;
+}
+row Api.GetStdHandle = record {
+  dll = Dll.kernel32;
+  params = [ Param.oneOf [ 0xFFFFFFF6, 0xFFFFFFF5, 0xFFFFFFF4 ] ];
+  returns = Returns.any top64;
+  effect = Effect.standard;
+  behind = Behind.nothing;
+}
+row Api.WriteFile = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.reads (Extent.items 2 1) false, dword, outCount 2, overlapped true ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.VirtualAlloc = record {
+  dll = Dll.kernel32;
+  params = [ Param.null, quad, Param.oneOf [ 0x3000 ], Param.oneOf [ 4 ] ];
+  returns = orNull;
+  effect = Effect.allocates;
+  behind = Behind.nothing;
+}
+row Api.VirtualFree = record {
+  dll = Dll.kernel32;
+  params = [ Param.address, Param.oneOf [ 0 ], Param.oneOf [ 0x8000 ] ];
+  returns = truth;
+  effect = Effect.frees;
+  behind = Behind.nothing;
+}
+row Api.SetErrorMode = record {
+  dll = Dll.kernel32;
+  params = [ dword ];
+  returns = Returns.any top32;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.CreateThread = record {
+  dll = Dll.kernel32;
+  params = [ Param.null, quad, Param.address, quad, Param.oneOf [ 0 ], Param.null ];
+  returns = orNull;
+  effect = Effect.startsThread;
+  behind = Behind.nothing;
+}
+row Api.CloseHandle = record {
+  dll = Dll.kernel32;
+  params = [ Param.handle Need.kernel ];
+  returns = truth;
+  effect = Effect.closes;
+  behind = Behind.nothing;
+}
+row Api.SwitchToThread = record {
+  dll = Dll.kernel32;
+  params = [];
+  returns = Returns.any top32;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetLastError = record {
+  dll = Dll.kernel32;
+  params = [];
+  returns = Returns.any top32;
+  effect = Effect.tellsError;
+  behind = Behind.nothing;
+}
+row Api.WaitOnAddress = record {
+  dll = Dll.synch;
+  params =
+      [ Param.address, Param.reads (Extent.items 2 1) false, Param.oneOf [ 1, 2, 4, 8 ], dword ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.WakeByAddressSingle = record {
+  dll = Dll.synch;
+  params = [ Param.address ];
+  returns = Returns.nothing;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.WakeByAddressAll = record {
+  dll = Dll.synch;
+  params = [ Param.address ];
+  returns = Returns.nothing;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+-- The process, its arguments and its environment.
+row Api.ExitProcess = record {
+  dll = Dll.kernel32;
+  params = [ dword ];
+  returns = Returns.never;
+  effect = Effect.ends 0;
+  behind = Behind.nothing;
+}
+row Api.GetCurrentProcess = record {
+  dll = Dll.kernel32;
+  params = [];
+  returns = Returns.among [ ones64 ] ones64;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetCurrentProcessId = record {
+  dll = Dll.kernel32;
+  params = [];
+  returns = Returns.nonzero top32;
+  effect = Effect.constant 0;
+  behind = Behind.nothing;
+}
+row Api.SetLastError = record {
+  dll = Dll.kernel32;
+  params = [ dword ];
+  returns = Returns.nothing;
+  effect = Effect.setsError;
+  behind = Behind.nothing;
+}
+row Api.GetModuleFileNameW = record {
+  dll = Dll.kernel32;
+  params = [ noHandle, Param.writes (Extent.items 2 2) (Fill.text 2) false, dword ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetCommandLineW = record {
+  dll = Dll.kernel32;
+  params = [];
+  returns = Returns.nonzero top64;
+  effect = Effect.constant 1;
+  behind = Behind.text;
+}
+row Api.GetEnvironmentStringsW = record {
+  dll = Dll.kernel32;
+  params = [];
+  returns = orNull;
+  effect = Effect.lends;
+  behind = Behind.environment;
+}
+row Api.FreeEnvironmentStringsW = record {
+  dll = Dll.kernel32;
+  params = [ Param.address ];
+  returns = truth;
+  effect = Effect.takesBack;
+  behind = Behind.nothing;
+}
+-- Waiting, handles, processors, time.
+row Api.Sleep = record {
+  dll = Dll.kernel32;
+  params = [ dword ];
+  returns = Returns.nothing;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.WaitForSingleObject = record {
+  dll = Dll.kernel32;
+  params = [ Param.handle Need.waitable, dword ];
+  returns = Returns.wait 1;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetHandleInformation = record {
+  dll = Dll.kernel32;
+  params = [ Param.handle Need.any, out 4 ];
+  returns = truth;
+  effect = Effect.tellsFlags;
+  behind = Behind.nothing;
+}
+row Api.SetHandleInformation = record {
+  dll = Dll.kernel32;
+  params = [ Param.handle Need.any, Param.flags 3, Param.flags 3 ];
+  returns = truth;
+  effect = Effect.setsFlags;
+  behind = Behind.nothing;
+}
+row Api.GetActiveProcessorCount = record {
+  dll = Dll.kernel32;
+  params = [ Param.below 0x10000 ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetProcessAffinityMask = record {
+  dll = Dll.kernel32;
+  params = [ self, out 8, out 8 ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.CompareStringOrdinal = record {
+  dll = Dll.kernel32;
+  params = [ Param.reads (Extent.items 1 2) false, size31, Param.reads (Extent.items 3 2) false,
+      size31, Param.oneOf [ 0, 1 ] ];
+  returns = Returns.among [ 1, 2, 3 ] 0;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.QueryPerformanceCounter = record {
+  dll = Dll.kernel32;
+  params = [ out 8 ];
+  returns = Returns.nonzero top32;
+  effect = Effect.ticks;
+  behind = Behind.nothing;
+}
+row Api.QueryPerformanceFrequency = record {
+  dll = Dll.kernel32;
+  params = [ out 8 ];
+  returns = Returns.nonzero top32;
+  effect = Effect.constantOut 2;
+  behind = Behind.nothing;
+}
+row Api.GetSystemTimePreciseAsFileTime = record {
+  dll = Dll.kernel32;
+  params = [ out 8 ];
+  returns = Returns.nothing;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.CreateWaitableTimerExW = record {
+  dll = Dll.kernel32;
+  params = [ Param.null, Param.null, Param.oneOf [ 0, 2 ], dword ];
+  returns = orNull;
+  effect = Effect.opens Kind.timer 0;
+  behind = Behind.nothing;
+}
+row Api.SetWaitableTimerEx = record {
+  dll = Dll.kernel32;
+  params = [ Param.handle Need.timer, Param.reads (Extent.fixed 8) false, size31, noHandle,
+      Param.null, Param.null, dword ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+-- The console and files.
+row Api.GetConsoleMode = record {
+  dll = Dll.kernel32;
+  params = [ handle, out 4 ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.WriteConsoleW = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.reads (Extent.items 2 2) false, dword, outCount 2, Param.null ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.ReadConsoleW = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.writes (Extent.items 2 2) (Fill.counted 3 2) false, dword, outCount 2,
+      Param.updates (Extent.fixed 16) Fill.perhaps true ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetFileType = record {
+  dll = Dll.kernel32;
+  params = [ handle ];
+  returns = Returns.among [ 0, 1, 2, 3, 0x8000 ] 0;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.CreateFileW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text, dword, Param.flags 7, Param.security, Param.oneOf [ 1, 2, 3, 4, 5 ],
+      fileFlags, noHandle ];
+  returns = orOnes;
+  effect = Effect.opens Kind.file 3;
+  behind = Behind.nothing;
+}
+row Api.ReOpenFile = record {
+  dll = Dll.kernel32;
+  params = [ handle, dword, Param.flags 7, fileFlags ];
+  returns = orOnes;
+  effect = Effect.opens Kind.file 4;
+  behind = Behind.nothing;
+}
+row Api.ReadFile = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.writes (Extent.items 2 1) (Fill.counted 3 1) false, dword, outCount 2,
+      overlapped true ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.FlushFileBuffers = record {
+  dll = Dll.kernel32;
+  params = [ handle ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.SetFilePointerEx = record {
+  dll = Dll.kernel32;
+  params = [ handle, quad, Param.writes (Extent.fixed 8) Fill.whole true, Param.oneOf [ 0, 1, 2 ] ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetFileSizeEx = record {
+  dll = Dll.kernel32;
+  params = [ handle, out 8 ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetFileInformationByHandle = record {
+  dll = Dll.kernel32;
+  params = [ handle, out 52 ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetFileInformationByHandleEx = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.oneOf [ 0, 1, 9, 10 ],
+      Param.writes (Extent.items 3 1) (Fill.info 1) false, dword ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.SetFileInformationByHandle = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.oneOf [ 0, 4, 6, 21, 22 ], Param.reads (Extent.items 3 1) false, dword ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetFileAttributesW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text ];
+  returns = Returns.unless top32 ones32;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.SetFileAttributesW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text, dword ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.SetFileTime = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.reads (Extent.fixed 8) true, Param.reads (Extent.fixed 8) true,
+      Param.reads (Extent.fixed 8) true ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.LockFileEx = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.flags 3, Param.oneOf [ 0 ], dword, dword, overlapped false ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.UnlockFileEx = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.oneOf [ 0 ], dword, dword, overlapped false ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+-- Names and folders.
+row Api.CreateDirectoryW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text, Param.null ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.MoveFileExW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text, Param.text, Param.oneOf [ 0, 1 ] ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.CreateHardLinkW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text, Param.text, Param.null ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.CreateSymbolicLinkW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text, Param.text, Param.flags 3 ];
+  returns = Returns.unless 256 0;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.DeviceIoControl = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.oneOf [ 0x900A8 ], Param.null, Param.oneOf [ 0 ],
+      Param.writes (Extent.items 5 1) (Fill.counted 6 1) false, dword, outCount 5, Param.null ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetCurrentDirectoryW = record {
+  dll = Dll.kernel32;
+  params = [ dword, Param.writes (Extent.items 0 2) (Fill.text 0) true ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.SetCurrentDirectoryW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetFullPathNameW = record {
+  dll = Dll.kernel32;
+  params = [ Param.text, dword, Param.writes (Extent.items 1 2) (Fill.text 1) true,
+      Param.writes (Extent.fixed 8) Fill.perhaps true ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetFinalPathNameByHandleW = record {
+  dll = Dll.kernel32;
+  params = [ handle, Param.writes (Extent.items 2 2) (Fill.text 2) true, dword, Param.flags 15 ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetTempPathW = record {
+  dll = Dll.kernel32;
+  params = [ dword, Param.writes (Extent.items 0 2) (Fill.text 0) true ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetSystemDirectoryW = record {
+  dll = Dll.kernel32;
+  params = [ Param.writes (Extent.items 1 2) (Fill.text 1) true, dword ];
+  returns = truth;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.CreatePipe = record {
+  dll = Dll.kernel32;
+  params = [ out 8, out 8, Param.security, dword ];
+  returns = truth;
+  effect = Effect.opensPipe;
+  behind = Behind.nothing;
+}
+row Api.DuplicateHandle = record {
+  dll = Dll.kernel32;
+  params = [ self, Param.handle Need.kernel, self, out 8, dword, Param.oneOf [ 0, 1 ],
+      Param.oneOf [ 0, 2 ] ];
+  returns = truth;
+  effect = Effect.copies;
+  behind = Behind.nothing;
+}
+-- Sockets.
+-- The two versions. Windows 11 leaves the rest of `WSADATA` partly as it was.
+row Api.WSAStartup = record {
+  dll = Dll.ws2_32;
+  params = [ Param.oneOf [ 0x202 ], Param.writes (Extent.fixed 408) (Fill.first 4) false ];
+  returns = Returns.code;
+  effect = Effect.startsWinsock;
+  behind = Behind.nothing;
+}
+row Api.WSACleanup = record {
+  dll = Dll.ws2_32;
+  params = [];
+  returns = orSocketError;
+  effect = Effect.stopsWinsock;
+  behind = Behind.nothing;
+}
+row Api.WSAGetLastError = record {
+  dll = Dll.ws2_32;
+  params = [];
+  returns = Returns.any top32;
+  effect = Effect.tellsSocketError;
+  behind = Behind.nothing;
+}
+row Api.WSASocketW = record {
+  dll = Dll.ws2_32;
+  params = [ dword, dword, dword, Param.null, Param.oneOf [ 0 ], Param.flags 0x81 ];
+  returns = orOnes;
+  effect = Effect.opensSocket;
+  behind = Behind.nothing;
+}
+row Api.closesocket = record {
+  dll = Dll.ws2_32;
+  params = [ sock ];
+  returns = orSocketError;
+  effect = Effect.closesSocket;
+  behind = Behind.nothing;
+}
+row Api.bind = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.reads (Extent.items 2 1) false, size31 ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.listen = record {
+  dll = Dll.ws2_32;
+  params = [ sock, dword ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.accept = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.writes (Extent.pointed 2) (Fill.counted 2 1) true,
+      Param.updates (Extent.fixed 4) Fill.whole true ];
+  returns = orOnes;
+  effect = Effect.accepts;
+  behind = Behind.nothing;
+}
+row Api.connect = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.reads (Extent.items 2 1) false, size31 ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.shutdown = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.oneOf [ 0, 1, 2 ] ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.send = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.reads (Extent.items 2 1) false, size31, dword ];
+  returns = Returns.count 2 ones32;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.recv = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.writes (Extent.items 2 1) Fill.result false, size31, dword ];
+  returns = Returns.count 2 ones32;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.sendto = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.reads (Extent.items 2 1) false, size31, dword,
+      Param.reads (Extent.items 5 1) true, size31 ];
+  returns = Returns.count 2 ones32;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.recvfrom = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.writes (Extent.items 2 1) Fill.result false, size31, dword,
+      Param.writes (Extent.pointed 5) Fill.perhaps true,
+      Param.updates (Extent.fixed 4) Fill.perhaps true ];
+  returns = Returns.count 2 ones32;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.getsockname = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.writes (Extent.pointed 2) (Fill.counted 2 1) false, nameSize ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.getpeername = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.writes (Extent.pointed 2) (Fill.counted 2 1) false, nameSize ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.setsockopt = record {
+  dll = Dll.ws2_32;
+  params = [ sock, dword, dword, Param.reads (Extent.items 4 1) false, size31 ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.getsockopt = record {
+  dll = Dll.ws2_32;
+  params =
+      [ sock, dword, dword, Param.writes (Extent.pointed 4) (Fill.counted 4 1) false, nameSize ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.ioctlsocket = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.oneOf [ 0x8004667E ], Param.updates (Extent.fixed 4) Fill.perhaps false ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.WSAIoctl = record {
+  dll = Dll.ws2_32;
+  params = [ sock, Param.oneOf [ 0x9800000C ], Param.reads (Extent.items 3 1) false, dword,
+      Param.null, Param.oneOf [ 0 ], Param.writes (Extent.fixed 4) Fill.perhaps false, Param.null,
+      noHandle ];
+  returns = orSocketError;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.WSAPoll = record {
+  dll = Dll.ws2_32;
+  params = [ Param.polled 1, dword, dword ];
+  returns = Returns.count 1 ones32;
+  effect = Effect.polls;
+  behind = Behind.nothing;
+}
+-- Network settings and random bytes.
+row Api.GetNetworkParams = record {
+  dll = Dll.iphlpapi;
+  params = [ Param.writes (Extent.pointed 1) Fill.perhaps true,
+      Param.updates (Extent.fixed 4) Fill.perhaps false ];
+  returns = Returns.code;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.GetAdaptersAddresses = record {
+  dll = Dll.iphlpapi;
+  params = [ dword, dword, Param.null, Param.writes (Extent.pointed 4) Fill.perhaps true,
+      Param.updates (Extent.fixed 4) Fill.perhaps false ];
+  returns = Returns.code;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}
+row Api.ProcessPrng = record {
+  dll = Dll.bcryptprimitives;
+  params = [ Param.writes (Extent.items 1 1) Fill.whole false, quad ];
+  returns = Returns.nonzero top32;
+  effect = Effect.none;
+  behind = Behind.nothing;
+}

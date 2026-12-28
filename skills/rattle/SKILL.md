@@ -217,7 +217,7 @@ A library function's contract is in its source, as in `grep -Rn -A6 'fn swap' ra
 - Raw pointers need a proof by hand, which is much more work. Where you can choose, use indices, `split_at_mut`, `Simd`, `std::slot` (`Slot`, and `Slots` on the heap) or the library's collections. Where you can't, label one block and give `f-LABEL` in `Invariants.antt`, since a label alone does nothing.
 - An impl can't add clauses. Put them on the trait, over a `ghost` member.
 - `println!` needs `#[unconfined]`, and then `main` can promise nothing. Put the contract on a function that it calls, or copy `cat` below.
-- A name in a clause's pattern binds a variable, so `Some LIMIT ↦ ..` matches anything. Write `result ≡ Some types.LIMIT`.
+- A name in a clause's pattern binds a variable, so `Some limit ↦ ..` matches anything. `Some LIMIT ↦ ..` and `Some u8::MAX ↦ ..` are refused. Write `result ≡ Some types.LIMIT`.
 
 A contract can be too weak and still prove. Cover each case of the result and the new state, then break the body on purpose and check that the build refuses it.
 

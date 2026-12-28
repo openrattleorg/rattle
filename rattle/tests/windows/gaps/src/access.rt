@@ -1,0 +1,76 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The calls `open`, `stat`, `unlink`, `rename`, `renameat`, `access`, `faccessat` and `faccessat2` of `std::os::linux`, which
+// are the calls that `std` has already (`openat`, `newfstatat`, `unlinkat`, `renameat2`) from the working directory. The
+// answers are Linux's: a count, or minus an errno. Windows has no execute bit on a file, and a read-only file is the one
+// that refuses writing.
+#![dialect(Rust)]
+
+use std::env;
+use std::fs;
+use std::io;
+use std::os::linux;
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const READ_WRITE: u32 = 2;
+const CREATE: u32 = 0o100;
+const EXCLUSIVE: u32 = 0o200;
+const F_OK: u32 = 0;
+const X_OK: u32 = 1;
+const W_OK: u32 = 2;
+const R_OK: u32 = 4;
+const NO_FOLLOW: u32 = 0x100;
+
+fn main() -> io::Result<()> {
+    env::set_current_dir(env::args().nth(1).unwrap())?;
+
+    // `open` makes the file, and with `O_EXCL` refuses to make it twice (-17 is `EEXIST`). `stat` gives its size (`st_size`
+    // is at 48) and its mode (`st_mode` is at 24), and `-2` is `ENOENT`.
+    let file = linux::open(b"a.txt\0", READ_WRITE | CREATE | EXCLUSIVE, 0o644);
+    println!("open {} {}", file > 2, linux::open(b"a.txt\0", READ_WRITE | CREATE | EXCLUSIVE, 0o644));
+    println!("write {}", linux::write(file as u32, b"12345"));
+    println!("close {}", unsafe { linux::close(file as u32) });
+    let mut status = [0u8; 144];
+    println!("stat {}", linux::stat(b"a.txt\0", &mut status));
+    let size = u64::from_le_bytes(status[48..56].try_into().unwrap());
+    let mode = u32::from_le_bytes(status[24..28].try_into().unwrap());
+    println!("size {} regular {}", size, mode & 0o170000 == 0o100000);
+    println!("missing {}", linux::stat(b"nothing\0", &mut status));
+
+    // `access`: whether the file is there, and the owner's three bits. A file has no execute bit on Windows, and a folder has.
+    fs::create_dir("folder")?;
+    for (name, text) in [(&b"a.txt\0"[..], "file"), (&b"folder\0"[..], "folder")] {
+        println!("{} {} {} {} {}", text, linux::access(name, F_OK), linux::access(name, R_OK), linux::access(name, W_OK), linux::access(name, X_OK));
+    }
+    println!("missing {} bad mode {}", linux::access(b"nothing\0", F_OK), linux::access(b"a.txt\0", 8));
+
+    // A read-only file refuses writing and not reading.
+    let mut permissions = fs::metadata("a.txt")?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions("a.txt", permissions)?;
+    println!("read-only {} {} {}", linux::access(b"a.txt\0", R_OK), linux::access(b"a.txt\0", W_OK), linux::access(b"a.txt\0", R_OK | W_OK));
+
+    // The `at` forms, from the working directory and from a directory that is open.
+    println!("faccessat {} {}", linux::faccessat(AT_FDCWD, b"a.txt\0", R_OK), linux::faccessat(AT_FDCWD, b"a.txt\0", W_OK));
+    println!("faccessat2 {} {} {}", linux::faccessat2(AT_FDCWD, b"a.txt\0", R_OK, NO_FOLLOW), linux::faccessat2(AT_FDCWD, b"a.txt\0", R_OK, 0x7), linux::faccessat2(AT_FDCWD, b"folder\0", X_OK, 0));
+    let inside = linux::open(b"folder/b.txt\0", READ_WRITE | CREATE, 0o644);
+    unsafe { linux::close(inside as u32) };
+    let folder = linux::open(b"folder\0", 0o200000, 0);
+    println!("directory {} {}", folder > 2, linux::faccessat(folder as u32, b"b.txt\0", R_OK));
+    println!("below {}", linux::faccessat(folder as u32, b"nothing\0", F_OK));
+
+    // `rename` and `renameat`, and `unlink` of what is not there. A read-only file is removed, as on Linux, where that is the
+    // folder's say; -21 is `EISDIR`: `unlink` does not remove a folder.
+    println!("rename {}", linux::rename(b"folder/b.txt\0", b"folder/c.txt\0"));
+    println!("renameat {}", linux::renameat(folder as u32, b"c.txt\0", AT_FDCWD, b"d.txt\0"));
+    println!("moved {} {}", fs::metadata("d.txt").is_ok(), fs::metadata("folder/c.txt").is_err());
+    fs::write("e.txt", b"e")?;
+    fs::write("f.txt", b"f")?;
+    println!("replace {} {}", linux::rename(b"e.txt\0", b"f.txt\0"), String::from_utf8(fs::read("f.txt")?).unwrap());
+    println!("rename missing {}", linux::rename(b"nothing\0", b"other\0"));
+    println!("unlink {} {}", linux::unlink(b"d.txt\0"), linux::unlink(b"d.txt\0"));
+    println!("unlink folder {}", linux::unlink(b"folder\0"));
+    println!("unlink read-only {}", linux::unlink(b"a.txt\0"));
+    Ok(())
+}

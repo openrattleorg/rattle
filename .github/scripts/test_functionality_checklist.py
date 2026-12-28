@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Each kind of dishonest row must be refused by functionality_checklist.py."""
 
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import functionality_checklist as fc  # noqa: E402
@@ -20,14 +22,6 @@ meta:
     - "Owner added function"
     - "Owner override"
     - "Others"
-  row_count: {n}
-  openrattle_state_counts:
-    "Yes": {yes}
-    "No": {no}
-    "Owner don't need it": 0
-    "Owner added function": 0
-    "Owner override": 0
-    "Others": {others}
 rows:
 """
 
@@ -52,10 +46,19 @@ GOOD_NO = """  - id: server-tls
 """
 
 
-def run(rows: str, yes=1, no=1, others=0, n=None):
-    if n is None:
-        n = rows.count("  - id:")
-    text = HEAD.format(n=n, yes=yes, no=no, others=others) + rows
+OLD_TOTALS = """  row_count: 2
+  openrattle_state_counts:
+    "Yes": 1
+    "No": 1
+    "Owner don't need it": 0
+    "Owner added function": 0
+    "Owner override": 0
+    "Others": 0
+"""
+
+
+def run(rows: str, head: str = HEAD):
+    text = head + rows
     meta, parsed = fc.parse(text)
     return fc.problems(meta, parsed, fc.tracked())
 
@@ -63,6 +66,19 @@ def run(rows: str, yes=1, no=1, others=0, n=None):
 class Checklist(unittest.TestCase):
     def test_good_rows_pass(self):
         self.assertEqual(run(GOOD_YES + GOOD_NO), [])
+
+    def test_the_steps_of_a_part_done_row_come_in_two_lists(self):
+        done, left = "    done_steps: [made, macOS - run]\n", "    open_steps: [proved]\n"
+        self.assertEqual(run(GOOD_NO + done + left), [])
+        for bad in (GOOD_NO + done, GOOD_NO + left, GOOD_NO + done + "    open_steps: []\n",
+                    GOOD_NO + done + "    open_steps: [made]\n", GOOD_YES + done + left):
+            self.assertEqual(len(run(bad)), 1, bad)
+
+    def test_a_platforms_test_is_there_and_on_a_finished_row(self):
+        there = "    web_test: stack/ui-web/tests.js::every_standard_event_reaches_the_app\n"
+        self.assertEqual(run(GOOD_YES + there), [])
+        for bad in (GOOD_NO + there, GOOD_YES + there.replace("every_", "no_"), GOOD_YES + "    macos_test: gone.py::x\n"):
+            self.assertEqual(len(run(bad)), 1, bad)
 
     def test_the_real_file_passes(self):
         meta, rows = fc.parse((fc.ROOT / fc.NAME).read_text())
@@ -76,6 +92,28 @@ class Checklist(unittest.TestCase):
         found = run(GOOD_YES.replace("a_panicking_handler_gets_500", "no_such_test") + GOOD_NO)
         self.assertTrue(any("does not contain" in p for p in found), found)
 
+    def test_yes_whose_test_name_is_only_a_substring_or_helper(self):
+        for name in ("panicking", "exchange_in_steps"):
+            with self.subTest(name=name):
+                found = run(GOOD_YES.replace("a_panicking_handler_gets_500", name) + GOOD_NO)
+                self.assertTrue(any("does not contain" in p for p in found), found)
+
+    def test_evidence_matches_declarations_and_complete_markers(self):
+        cases = (
+            ("test.js", "async function test_result() {}", "test_result", "result"),
+            ("test.py", "def test_result(): pass", "test_result", "result"),
+            ("test.yml", "    runner: ubuntu-24.04-arm", "ubuntu-24.04-arm", "24.04"),
+            ("test.sh", "test $(id -u) -eq 65534", "65534", "5534"),
+            ("test.rs", "#[test]\n// comment\n#[ignore]\nfn test_result() {}", "test_result", "result"),
+        )
+        with TemporaryDirectory() as directory:
+            for filename, source, full, partial in cases:
+                with self.subTest(filename=filename):
+                    path = Path(directory) / filename
+                    path.write_text(source, encoding="utf-8")
+                    self.assertTrue(fc.contains_test(path, full))
+                    self.assertFalse(fc.contains_test(path, partial))
+
     def test_yes_with_missing_evidence(self):
         found = run(GOOD_YES.replace("stack/server/src/lib.rs", "stack/server/src/gone.rs") + GOOD_NO)
         self.assertTrue(any("not a tracked" in p for p in found), found)
@@ -84,50 +122,94 @@ class Checklist(unittest.TestCase):
         found = run(GOOD_YES.replace("    achieved_at: 2026-12-20\n", "") + GOOD_NO)
         self.assertTrue(any("needs achieved_at" in p for p in found), found)
 
+    def test_fork_yes_with_invalid_date(self):
+        for date in ("2026-02-31", "2026-02-29", "20261220"):
+            with self.subTest(date=date):
+                found = run(GOOD_YES.replace("2026-12-20", date) + GOOD_NO)
+                self.assertTrue(any("achieved_at must" in p for p in found), found)
+
+    def test_fork_yes_with_valid_leap_day(self):
+        self.assertEqual(run(GOOD_YES.replace("2026-12-20", "2024-02-29") + GOOD_NO), [])
+
     def test_invented_state(self):
-        found = run(GOOD_YES + GOOD_NO.replace('"No"', '"Partly"'), no=0)
+        found = run(GOOD_YES + GOOD_NO.replace('"No"', '"Partly"'))
         self.assertTrue(any("not an allowed state" in p for p in found), found)
 
     def test_others_without_reason(self):
-        found = run(GOOD_YES + GOOD_NO.replace('"No"', '"Others"'), no=0, others=1)
+        found = run(GOOD_YES + GOOD_NO.replace('"No"', '"Others"'))
         self.assertTrue(any("Others needs a reason" in p for p in found), found)
 
     def test_owner_state_without_ruling(self):
         row = GOOD_NO.replace('"No"', '"Owner don\'t need it"')
-        found = run(GOOD_YES + row, no=0)
+        found = run(GOOD_YES + row)
         self.assertTrue(any("owner's ruling" in p for p in found), found)
 
     def test_repeated_id(self):
-        found = run(GOOD_YES + GOOD_YES, yes=2, no=0)
+        found = run(GOOD_YES + GOOD_YES)
         self.assertTrue(any("repeated id" in p for p in found), found)
 
-    def test_wrong_totals(self):
-        found = run(GOOD_YES + GOOD_NO, yes=2, no=0)
-        self.assertTrue(any("state_counts differ" in p for p in found), found)
+    def test_stored_totals_are_refused(self):
+        found = run(GOOD_YES + GOOD_NO, head=HEAD.replace("rows:\n", OLD_TOTALS + "rows:\n"))
+        self.assertEqual(len([p for p in found if "stores a total" in p]), 2, found)
+
+    def test_the_real_file_stores_no_totals(self):
+        meta, _ = fc.parse((fc.ROOT / fc.NAME).read_text())
+        self.assertEqual(meta["stored_totals"], [])
 
     def test_unknown_area(self):
         found = run(GOOD_YES + GOOD_NO.replace("area: backend", "area: kitchen"))
         self.assertTrue(any("not in meta.areas" in p for p in found), found)
 
     def test_a_renamed_row_keeps_its_old_id(self):
-        _, old = fc.parse(HEAD.format(n=2, yes=1, no=1, others=0) + GOOD_YES + GOOD_NO)
+        _, old = fc.parse(HEAD + GOOD_YES + GOOD_NO)
         renamed = GOOD_NO.replace("id: server-tls", "id: server-https\n    renamed_from: server-tls")
-        _, now = fc.parse(HEAD.format(n=2, yes=1, no=1, others=0) + GOOD_YES + renamed)
+        _, now = fc.parse(HEAD + GOOD_YES + renamed)
         self.assertEqual(fc.missing(old, now, "main"), [])
         self.assertEqual(run(GOOD_YES + renamed), [])
 
     def test_a_row_renamed_without_its_old_id_is_deleted(self):
-        _, old = fc.parse(HEAD.format(n=2, yes=1, no=1, others=0) + GOOD_YES + GOOD_NO)
-        _, now = fc.parse(HEAD.format(n=2, yes=1, no=1, others=0) + GOOD_YES
+        _, old = fc.parse(HEAD + GOOD_YES + GOOD_NO)
+        _, now = fc.parse(HEAD + GOOD_YES
                           + GOOD_NO.replace("id: server-tls", "id: server-https"))
         self.assertEqual(fc.missing(old, now, "main"), ["server-tls: deleted since main; rows are append-only"])
 
-    def test_fix_recounts(self):
-        text = HEAD.format(n=9, yes=9, no=9, others=9) + GOOD_YES + GOOD_NO
-        meta, rows = fc.parse(text)
-        fixed = fc.fix(text, rows, meta["allowed_states"])
-        meta, rows = fc.parse(fixed)
-        self.assertEqual(fc.problems(meta, rows, fc.tracked()), [])
+    def test_fix_removes_stored_totals_and_nothing_else(self):
+        old = HEAD.replace("rows:\n", OLD_TOTALS + "rows:\n") + GOOD_YES + GOOD_NO
+        self.assertEqual(fc.fix(old), HEAD + GOOD_YES + GOOD_NO)
+        self.assertEqual(fc.fix(HEAD + GOOD_YES), HEAD + GOOD_YES)
+
+    def test_totals_are_counted_from_the_rows(self):
+        meta, rows = fc.parse(HEAD + GOOD_YES + GOOD_NO)
+        counts = fc.totals(rows, meta["allowed_states"])
+        self.assertEqual((counts["Yes"], counts["No"], counts["Others"]), (1, 1, 0))
+
+    def test_two_pull_requests_that_each_finish_a_row_merge_without_a_conflict(self):
+        """The mistake itself: with totals in the file, both sides rewrote the
+        `"Yes": N` and `"No": N` lines, and git could not merge them."""
+        def git(*args, cwd):
+            return subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                cwd=cwd, capture_output=True, text=True)
+        filler = "".join(
+            GOOD_NO.replace("server-tls", f"filler-{i}") for i in range(8))
+        first = GOOD_NO.replace("server-tls", "first-feature")
+        last = GOOD_NO.replace("server-tls", "last-feature")
+        base = HEAD + first + filler + last
+        with TemporaryDirectory() as d:
+            f = Path(d) / fc.NAME
+            git("init", "-q", "-b", "main", cwd=d)
+            f.write_text(base)
+            git("add", "-A", cwd=d), git("commit", "-qm", "base", cwd=d)
+            git("checkout", "-qb", "one", cwd=d)
+            f.write_text(base.replace(first, first.replace('"No"', '"Others"')))
+            git("commit", "-qam", "one", cwd=d)
+            git("checkout", "-q", "main", cwd=d)
+            f.write_text(base.replace(last, last.replace('"No"', '"Others"')))
+            git("commit", "-qam", "two", cwd=d)
+            merged = git("merge", "-q", "--no-edit", "one", cwd=d)
+            self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+            meta, rows = fc.parse(f.read_text())
+            self.assertEqual(fc.totals(rows, meta["allowed_states"])["Others"], 2)
 
 
 if __name__ == "__main__":

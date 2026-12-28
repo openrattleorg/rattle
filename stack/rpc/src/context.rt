@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! What a server function may read of its request and set on its answer.
+//! See issue #339.
+//!
+//! Owns: `Context`, given to a body that asks for it as its first argument
+//! (`cx: &mut Context`): the request's headers, query, cookies and client
+//! address on the way in; a status, headers and cookies on the way out.
+//! Never absorbs: the envelope and the content type, which `Route` writes
+//! and a body cannot change, so the client can always read the answer.
+
+use http::request::Request;
+use http::response::{BadHeader, Response};
+use http::router::percent_decode;
+use server::Call;
+use session::cookie::{Cookies, Invalid, SetCookie};
+use std::any::Any;
+use crate::state::State;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+/// Fields a body may not set: `Route` writes the first three, and a cookie
+/// goes through `set_cookie`, which checks it.
+const RESERVED: [&str; 5] = ["content-type", "content-length", "transfer-encoding", "connection", "set-cookie"];
+
+/// A status `set_status` refused: one outside 200..=599, or one that may
+/// carry no body (204, 205, 304), since the answer always has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadStatus(pub u16);
+
+pub struct Context<'a> {
+    call: &'a Call<'a>,
+    cookies: Cookies,
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    user: Option<Box<dyn Any + Send>>,
+    state: Arc<State>,
+}
+
+impl<'a> Context<'a> {
+    pub(crate) fn new(call: &'a Call<'a>, state: Arc<State>) -> Context<'a> {
+        Context { call, cookies: Cookies::from_request(call.request), status: 200, headers: Vec::new(), user: None, state }
+    }
+
+    /// The whole request, as `server` parsed it.
+    pub fn request(&self) -> &Request {
+        self.call.request
+    }
+
+    /// The first field called `name`, in any case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.call.request.header(name)
+    }
+
+    /// The id of the last event a reconnecting subscription saw
+    /// (`Last-Event-ID`): a stream function goes on after it.
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.header("last-event-id")
+    }
+
+    /// The client's address, when the call came over a socket.
+    pub fn peer(&self) -> Option<SocketAddr> {
+        self.call.peer
+    }
+
+    /// The query as sent, without the `?`.
+    pub fn query(&self) -> Option<&str> {
+        self.call.request.query.as_deref()
+    }
+
+    /// The first query parameter called `name`, decoded (`+` is a space).
+    /// None when it is missing or does not decode.
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        let decode = |s: &str| percent_decode(&s.replace('+', " "));
+        self.query()?.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (decode(key)? == name).then(|| decode(value)).flatten()
+        })
+    }
+
+    /// The user a `Route::require` check gave, as the type it gave. None
+    /// for a function with no check, or when asked as another type.
+    pub fn user<U: Any>(&self) -> Option<&U> {
+        self.user.as_ref()?.downcast_ref()
+    }
+
+    /// The shared value of type `T` that `mount_with` was given, or None
+    /// when it was given none of that type (or the function was mounted
+    /// with `mount`).
+    pub fn state<T: Any>(&self) -> Option<&T> {
+        self.state.get()
+    }
+
+    pub(crate) fn set_user<U: Send + Any>(&mut self, user: U) {
+        self.user = Some(Box::new(user));
+    }
+
+    /// The first cookie called `name` that the request sent.
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.cookies.get(name)
+    }
+
+    /// Every cookie the request sent.
+    pub fn cookies(&self) -> &Cookies {
+        &self.cookies
+    }
+
+    /// The answer's status, 200 unless set. The answer still carries the
+    /// function's `ok` or `err`, so a client reads it at any status.
+    pub fn set_status(&mut self, status: u16) -> Result<(), BadStatus> {
+        if !(200..=599).contains(&status) || matches!(status, 204 | 205 | 304) {
+            return Err(BadStatus(status));
+        }
+        self.status = status;
+        Ok(())
+    }
+
+    /// Adds a field to the answer. The fields `Route` writes itself and
+    /// `Set-Cookie` are refused, as is a name or value `http` refuses.
+    pub fn set_header(&mut self, name: &str, value: &str) -> Result<(), BadHeader> {
+        if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+            return Err(BadHeader(name.to_string()));
+        }
+        Response::new(200).header(name, value)?;
+        self.headers.push((name.to_string(), value.to_string()));
+        Ok(())
+    }
+
+    /// Sets a cookie on the answer. A second cookie of the same name
+    /// replaces the first, since a response must not send a name twice.
+    pub fn set_cookie(&mut self, cookie: &SetCookie) -> Result<(), Invalid> {
+        let field = cookie.build()?;
+        let name = field.split('=').next().unwrap_or("").to_string();
+        self.headers.retain(|(n, v)| !(n == "Set-Cookie" && v.split('=').next() == Some(name.as_str())));
+        self.headers.push(("Set-Cookie".to_string(), field));
+        Ok(())
+    }
+
+    /// Writes the status and fields onto `response`.
+    pub(crate) fn apply(self, mut response: Response) -> Response {
+        response.status = self.status;
+        for (name, value) in self.headers {
+            response = response.header(&name, &value).expect("checked when it was set");
+        }
+        response
+    }
+}

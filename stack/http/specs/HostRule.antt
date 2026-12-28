@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lines that the code of `src/` collects have positions in the text; the Host rule reads the fields that they stand for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.head.specs.FieldLine use field_of
+from Rattle.head.specs.FieldLines use fields_of
+from Rattle.head.specs.Grammar use Field
+from Rattle.head.specs.Host use host_allowed, host_values, is_host_name, is_host_value, lower
+from native.Bool use eqb, leb
+from native.List use drop, drop-take, get_elem?, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A line that lies inside the text.
+abbrev pub line_ok : (T : List ℕ) (start name_end value_start value_end : ℕ) → Bool
+line_ok T start name_end value_start value_end =
+    leb start name_end && leb name_end (length T) && leb value_start value_end && leb value_end (length T)
+
+unfoldable pub all_ok : {L : Type 0} (ls : List L) (ok : L → Bool) → Bool
+all_ok [] ok = true
+all_ok (l ∷ ls) ok = ok l && all_ok ls ok
+
+pub all_ok_snoc : {L : Type 0} (ls : List L) (l : L) (ok : L → Bool)
+    → all_ok ls ok ≡ true → ok l ≡ true → all_ok (ls ++ [ l ]) ok ≡ true
+unfolding all_ok
+all_ok_snoc [] l ok all one = rw one refl
+all_ok_snoc (x ∷ xs) l ok all one =
+    let both : ok x ≡ true × all_ok xs ok ≡ true = (grind only (all), grind only (all)) in
+    rw both.0 (all_ok_snoc xs l ok both.1 one)
+
+pub all_ok_cons : {L : Type 0} (l : L) (ls : List L) (ok : L → Bool)
+    → all_ok (l ∷ ls) ok ≡ true → ok l ≡ true × all_ok ls ok ≡ true
+unfolding all_ok
+all_ok_cons l ls ok all = (grind only (all), grind only (all))
+
+-- A name that is not four bytes long is no `Host`.
+pub name_not_four : (name : List ℕ) → ¬ (length name ≡ 4) → is_host_name name ≡ false
+unfolding is_host_name
+name_not_four [] off = refl
+name_not_four (a ∷ []) off = refl
+name_not_four (a ∷ b ∷ []) off = refl
+name_not_four (a ∷ b ∷ c ∷ []) off = refl
+name_not_four (a ∷ b ∷ c ∷ d ∷ []) off = absurd (off refl)
+name_not_four (a ∷ b ∷ c ∷ d ∷ e ∷ more) off = refl
+
+-- What a line that lies inside the text says.
+pub line_ok_facts : (T : List ℕ) (start name_end value_start value_end : ℕ)
+    → line_ok T start name_end value_start value_end ≡ true
+    → (start ≤ name_end) × (name_end ≤ length T) × (value_start ≤ value_end) × (value_end ≤ length T)
+line_ok_facts T start name_end value_start value_end ok =
+    (grind only (ok), grind only (ok), grind only (ok), grind only (ok))
+
+-- A list that starts with an element.
+pub head_tail : {L : Type 0} (list : List L) (x : L) (ok : L → Bool)
+    → get_elem? list 0 ≡ some x → all_ok list ok ≡ true
+    → (list ≡ x ∷ drop 1 list) × (ok x ≡ true) × (all_ok (drop 1 list) ok ≡ true)
+head_tail list x ok found all =
+    let form : list ≡ x ∷ drop 1 list = drop_next list 0 found in
+    let parts = all_ok_cons x (drop 1 list) ok (rw form at all) in
+    (form, parts.0, parts.1)
+
+-- The values of the Host fields that a field adds.
+pub hv_skip : (fld : Field) (later : List Field) → is_host_name fld.name ≡ false
+    → host_values (fld ∷ later) ≡ host_values later
+unfolding host_values
+hv_skip fld later e = rw e refl
+
+pub hv_take : (fld : Field) (later : List Field) → is_host_name fld.name ≡ true
+    → host_values (fld ∷ later) ≡ fld.value ∷ host_values later
+unfolding host_values
+hv_take fld later e = rw e refl
+
+pub allowed_one : (major minor : ℕ) (value : List ℕ) → host_allowed major minor (value ∷ []) ≡ is_host_value value
+unfolding host_allowed
+allowed_one major minor value = refl
+
+pub allowed_none : (major minor : ℕ) → eqb major 1 && eqb minor 1 ≡ false → host_allowed major minor [] ≡ true
+unfolding host_allowed
+allowed_none major minor e = rw e refl
+
+-- The text between two positions.
+pub between_take : (T : List ℕ) (a b : ℕ) → drop a (take b T) ≡ take (b - a) (drop a T)
+between_take T a b = drop-take a b T

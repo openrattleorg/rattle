@@ -1,0 +1,88 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function of MIR means, for the part of MIR that the core lowers to: locals, constants, binary
+-- operators, `cond` and `return`. The operators are MIR's own (`RattleLanguage.Operators`), so an
+-- overflow is a fault here as it is there. Any other statement is `unsupported`.
+--
+-- This is a small evaluator beside the machine in `logic/semantics/denotation`, not a proof about
+-- that. `Meaning` in the README says what the two have to share.
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Operators use binary_value, constant_value
+from RattleLanguage.Syntax use
+    Body, Function, Local, Operand, Rvalue, Statement, assign, binary, cond as cond_statement, constant,
+    copy, operand, return, seq, skip
+from RattleLanguage.Value use Value, bool
+from RattleValidate.Result use Result, bind, faulted, from_option, ok, unsupported
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+
+abbrev pub Locals : Type 0
+Locals = Local → Option Value
+
+abbrev pub update : Locals → Local → Value → Locals
+update locals target value local = cond (eqb local target) (some value) (locals local)
+
+-- The parameters come first.
+abbrev pub start : List Value → Locals
+start args local = get_elem? args local
+
+-- A run reaches the end of its body, returns, or is stopped.
+pub data Flow : Type 0 where
+  proceed : Locals → Flow
+  returned : Value → Flow
+  crashed : Flow
+  outside : Flow
+
+abbrev pub read : Locals → Operand → Result Value
+read locals (copy local) = elim (locals local) [ some value ↦ ok value | none ↦ faulted ]
+read locals (constant ty bits) = elim (constant_value ty bits) [ some value ↦ ok value | none ↦ faulted ]
+
+abbrev pub evaluate : Locals → Rvalue → Result Value
+evaluate locals (operand o) = read locals o
+evaluate locals (binary op _ left right) =
+    bind (read locals left) λ a. bind (read locals right) λ b.
+      elim (binary_value op a b) [ some value ↦ ok value | none ↦ faulted ]
+evaluate _ _ = unsupported
+
+abbrev mutual
+  pub exec_body : Locals → Body → Flow
+  exec_body locals skip = proceed locals
+  exec_body locals (seq statement rest) =
+      elim (exec_statement locals statement) [
+        | proceed next ↦ exec_body next rest
+        | returned value ↦ returned value
+        | crashed ↦ crashed
+        | outside ↦ outside ]
+
+  pub exec_statement : Locals → Statement → Flow
+  exec_statement locals (assign destination rvalue) =
+      elim (evaluate locals rvalue) [
+        | ok value ↦ proceed (update locals destination value)
+        | faulted ↦ crashed
+        | unsupported ↦ outside ]
+  exec_statement locals (cond_statement test on_true on_false) =
+      elim (read locals test) [
+        | ok (bool true) ↦ exec_body locals on_true
+        | ok (bool false) ↦ exec_body locals on_false
+        | ok _ ↦ outside
+        | faulted ↦ crashed
+        | unsupported ↦ outside ]
+  exec_statement locals (return o) =
+      elim (read locals o) [
+        | ok value ↦ returned value
+        | faulted ↦ crashed
+        | unsupported ↦ outside ]
+  exec_statement _ _ = outside
+
+-- A function and its arguments. A body that ends without returning is outside the core.
+abbrev pub run : Function → List Value → Result Value
+run function args =
+    elim (exec_body (start args) function.body) [
+      | returned value ↦ ok value
+      | crashed ↦ faulted
+      | proceed _ ↦ unsupported
+      | outside ↦ unsupported ]

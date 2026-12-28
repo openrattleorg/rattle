@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+//! Scanning keys and working with hashes, lists and sets.
+
+use crate::{Connection, Error, Value};
+
+/// The keys of a database, one page at a time. Redis may return a key
+/// more than once. An error is yielded once and ends the scan.
+pub struct Scan<'a> {
+    conn: &'a mut Connection,
+    cursor: Option<u64>,
+    keys: std::vec::IntoIter<Vec<u8>>,
+}
+
+impl Iterator for Scan<'_> {
+    type Item = Result<Vec<u8>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(key) = self.keys.next() {
+            return Some(Ok(key));
+        }
+        // Only a successful page with a nonzero cursor can start another request.
+        let cursor = self.cursor.take()?;
+        self.fetch(cursor).transpose()
+    }
+}
+
+impl Scan<'_> {
+    fn fetch(&mut self, mut cursor: u64) -> Result<Option<Vec<u8>>, Error> {
+        // Empty pages are legal. Give all the requests for one key a single
+        // deadline so a server sending only empty pages cannot hold next().
+        let deadline = self.conn.command_deadline()?;
+        loop {
+            let reply = self.conn.command_until(&[b"SCAN", cursor.to_string().as_bytes()], deadline)?;
+            let Some((next, keys)) = scan_page(reply) else {
+                return Err(self.conn.protocol_error("SCAN replied with an invalid page"));
+            };
+            if next == 0 || !keys.is_empty() {
+                self.cursor = (next != 0).then_some(next);
+                self.keys = keys.into_iter();
+                return Ok(self.keys.next());
+            }
+            cursor = next;
+        }
+    }
+}
+
+// Check the whole page before handing out its first key. The cursor is an
+// unsigned 64-bit decimal bulk string, not a signed RESP integer.
+fn scan_page(reply: Value) -> Option<(u64, Vec<Vec<u8>>)> {
+    let Value::Array(Some(parts)) = reply else { return None };
+    if parts.len() != 2 {
+        return None;
+    }
+    let mut parts = parts.into_iter();
+    let Value::BulkString(Some(bytes)) = parts.next()? else { return None };
+    let Value::Array(Some(keys)) = parts.next()? else { return None };
+    if !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cursor = std::str::from_utf8(&bytes).ok()?.parse::<u64>().ok()?;
+    Some((cursor, bulk_strings(keys)?))
+}
+
+fn bulk_strings(values: Vec<Value>) -> Option<Vec<Vec<u8>>> {
+    values.into_iter().map(|value| match value {
+        Value::BulkString(bytes) => bytes,
+        _ => None,
+    }).collect()
+}
+
+impl Connection {
+    /// Iterates over the keys as bytes. Sends nothing until the first
+    /// `next()`. Keys may repeat, and dropping the iterator stops the scan.
+    pub fn scan(&mut self) -> Scan<'_> {
+        Scan { conn: self, cursor: Some(0), keys: Vec::new().into_iter() }
+    }
+
+    /// `HSET key field value`: true if the field was new.
+    pub fn hset(&mut self, key: &str, field: &str, value: &[u8]) -> Result<bool, Error> {
+        self.added(&[b"HSET", key.as_bytes(), field.as_bytes(), value], "HSET expected 0 or 1")
+    }
+
+    /// `HGET key field`: the value, or `None` for a missing key or field.
+    pub fn hget(&mut self, key: &str, field: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.optional_bulk(&[b"HGET", key.as_bytes(), field.as_bytes()], "HGET expected a bulk string or null")
+    }
+
+    /// `RPUSH key value`: appends one item and returns the new list length.
+    pub fn rpush(&mut self, key: &str, value: &[u8]) -> Result<i64, Error> {
+        match self.command(&[b"RPUSH", key.as_bytes(), value])? {
+            Value::Integer(n) if n > 0 => Ok(n),
+            _ => Err(self.protocol_error("RPUSH expected a positive length")),
+        }
+    }
+
+    /// `LPOP key`: removes and returns the first item, or `None` if absent.
+    pub fn lpop(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.optional_bulk(&[b"LPOP", key.as_bytes()], "LPOP expected a bulk string or null")
+    }
+
+    /// `SADD key member`: true if the member was new.
+    pub fn sadd(&mut self, key: &str, member: &[u8]) -> Result<bool, Error> {
+        self.added(&[b"SADD", key.as_bytes(), member], "SADD expected 0 or 1")
+    }
+
+    /// `SMEMBERS key`: all members, in no particular order.
+    pub fn smembers(&mut self, key: &str) -> Result<Vec<Vec<u8>>, Error> {
+        let members = match self.command(&[b"SMEMBERS", key.as_bytes()])? {
+            Value::Array(Some(values)) | Value::Set(values) => bulk_strings(values),
+            _ => None,
+        };
+        members.ok_or_else(|| self.protocol_error("SMEMBERS expected a collection of bulk strings"))
+    }
+
+    fn added(&mut self, args: &[&[u8]], what: &'static str) -> Result<bool, Error> {
+        match self.command(args)? {
+            Value::Integer(0) => Ok(false),
+            Value::Integer(1) => Ok(true),
+            _ => Err(self.protocol_error(what)),
+        }
+    }
+
+    fn optional_bulk(&mut self, args: &[&[u8]], what: &'static str) -> Result<Option<Vec<u8>>, Error> {
+        match self.command(args)? {
+            Value::BulkString(bytes) => Ok(bytes),
+            Value::Null => Ok(None),
+            _ => Err(self.protocol_error(what)),
+        }
+    }
+}

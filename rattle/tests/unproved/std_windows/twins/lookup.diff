@@ -1,33 +1,30 @@
 --- net/lookup.rt
 +++ net/lookup.windows.rt
-@@ -1,4 +1,9 @@
- // Modified by Anthropic, 2026-12-14
--
+@@ -3,3 +3,7 @@
+
 -//! What can be passed as an address. A host's name is looked up in `/etc/hosts`, and then by DNS.
-+// Modified by the Open Rattle contributors, 2026.
-+
 +//! What can be passed as an address, on Windows (the twin of `lookup.rt`). A host's name is looked up in the hosts file
 +//! (`drivers\etc\hosts` of the system directory, with the byte-order mark of a UTF-8 file skipped), and then by DNS.
 +//! `localhost` and every name under it (`a.localhost`, `localhost.`) never go to DNS (RFC 6761 section 6.3): if the
 +//! hosts file lists none, they are 127.0.0.1 and then ::1, whereas Linux's `localhost` is 127.0.0.1 alone and
 +//! `a.localhost` is asked of DNS. An address that the hosts file lists comes first, in the file's order, as on Linux.
 
-@@ -9,2 +14,3 @@
- use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, parse};
+@@ -10,2 +14,3 @@
+ use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, parse, zone};
 +use crate::os::windows::net::{names, resolve};
  use crate::slice::ToVec;
-@@ -168,2 +174,3 @@
+@@ -172,2 +177,3 @@
              found.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
 +            found.push(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port));
          } else {
-@@ -175,3 +182,5 @@
+@@ -179,3 +185,5 @@
 
 -/// The file is in no particular encoding, and a missing one lists no name. `localhost` needs no right to read it.
 +/// The file is in no particular encoding but for a UTF-8 signature at its start, which is skipped, and a missing one
 +/// lists no name. `localhost` needs no right to read it. If Windows does not say where the system directory is, no
 +/// name is listed.
  #[partial]
-@@ -180,6 +189,8 @@
+@@ -184,6 +192,8 @@
  fn read_hosts(host: &str) -> io::Result<Vec<u8>> {
 -    match fs::read("/etc/hosts") {
 +    let Some(path) = resolve::hosts_path() else { return Ok(Vec::new()) };
@@ -38,7 +35,7 @@
 +        Ok(text) => Ok(names::without_bom(text.as_slice()).to_vec()),
 +        Err(error) => Err(error),
      }
-@@ -190,3 +201,3 @@
+@@ -194,3 +204,3 @@
  fn is_localhost(host: &str) -> bool {
 -    host.eq_ignore_ascii_case("localhost")
 +    names::is_local_name(host.as_bytes())

@@ -1,0 +1,153 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Facts about lists, and about the definitions of RFC 8439 in specs/, which the answers use.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20.specs use add_words, le_bytes, le_word, serialize, state, ◌⊞◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.core.specs.Numbers.Bits use little_endian
+from RattleLanguage.Target use Target, address_space
+from native.List use
+    drop, drop-append, drop-replicate, drop_of_length-le, elements, get_elem?, get_or, get_or-set-ne,
+    get_or-set_same, length, length-append, length-take_of_le, lengths, replicate, set, take, take-append,
+    take_left, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from native.Numerals use add-one
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- An element that the code read is the one `get_or` names.
+pub got : (l : List ℕ) (k v : ℕ) → get_elem? l k ≡ some v → get_or l k 0 ≡ v
+got [] k v e = absurd (none-ne-some v e)
+got (x ∷ l) zero v e = some-injective _ _ e
+got (x ∷ l) (suc k) v e = got l k v e
+
+-- The next index of a loop that stays below 2^64 - 1, on a target of 64 bits.
+pub next : (t : Target) (i : ℕ) → address_space t ≡ 2 ^ 64 → i < 64 → (i + 1) % address_space t ≡ suc i
+next t i wide small = rw wide (mod-eq_of_lt omega ∙ add-one i)
+
+-- Writing word k of S into a list that agrees with S below k makes it agree below k + 1.
+pub extend : (l S : List ℕ) (k w n : ℕ)
+    → k < length l
+    → ((j : ℕ) → j < k → get_or l j 0 ≡ get_or S j 0)
+    → w ≡ get_or S k 0
+    → n ≡ suc k
+    → (j : ℕ) → j < n → get_or (set l k w) j 0 ≡ get_or S j 0
+extend l S k w n inside before value step j below =
+    elim (same_or_not j k) [
+      | inl here ↦ rw here (get_or-set_same l k w 0 inside ∙ value)
+      | inr other ↦ get_or-set-ne l k j w 0 (λ e. other (sym e)) ∙ before j (omega (step, other))
+    ]
+
+-- 2.3: words 4 to 11 of the state are the key's, word 12 the counter, and words 13 to 15 the nonce's.
+pub key-word : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) (i : ℕ)
+    → i < 8 → get_or (state key counter nonce) (4 + i) 0 ≡ le_word key i
+key-word key counter nonce zero _ = refl
+key-word key counter nonce (suc zero) _ = refl
+key-word key counter nonce (suc (suc zero)) _ = refl
+key-word key counter nonce (suc (suc (suc zero))) _ = refl
+key-word key counter nonce (suc (suc (suc (suc zero)))) _ = refl
+key-word key counter nonce (suc (suc (suc (suc (suc zero))))) _ = refl
+key-word key counter nonce (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+key-word key counter nonce (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+key-word key counter nonce (suc (suc (suc (suc (suc (suc (suc (suc i)))))))) lt = absurd (omega only lt)
+
+pub counter-word : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) → get_or (state key counter nonce) 12 0 ≡ counter
+counter-word key counter nonce = refl
+
+pub nonce-word : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) (i : ℕ)
+    → i < 3 → get_or (state key counter nonce) (13 + i) 0 ≡ le_word nonce i
+nonce-word key counter nonce zero _ = refl
+nonce-word key counter nonce (suc zero) _ = refl
+nonce-word key counter nonce (suc (suc zero)) _ = refl
+nonce-word key counter nonce (suc (suc (suc i))) lt = absurd (omega only lt)
+
+pub state-length : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) → length (state key counter nonce) ≡ 16
+state-length key counter nonce = refl
+
+-- Word i of a key or a nonce is the first word of its bytes from 4i on, as the code reads it.
+pub le_word-drop : (b : List ℕ) (i : ℕ) → le_word (drop (4 * i) b) 0 ≡ le_word b i
+le_word-drop b i = grind (elements)
+
+-- 2.3: word i of the sum of two states.
+pub add_words-at : (x y : List ℕ) (i : ℕ)
+    → i < length x → i < length y → get_or (add_words x y) i 0 ≡ get_or x i 0 ⊞ get_or y i 0
+add_words-at [] y i lx ly = absurd (omega only lx)
+add_words-at (a ∷ x) [] i lx ly = absurd (omega only ly)
+add_words-at (a ∷ x) (b ∷ y) zero _ _ = refl
+add_words-at (a ∷ x) (b ∷ y) (suc i) lx ly = add_words-at x y i (omega only lx) (omega only ly)
+
+pub add_words-length : (x y : List ℕ) → length x ≡ length y → length (add_words x y) ≡ length x
+add_words-length [] [] _ = refl
+add_words-length [] (b ∷ y) e = absurd (omega only e)
+add_words-length (a ∷ x) [] e = absurd (omega only e)
+add_words-length (a ∷ x) (b ∷ y) e = omega (add_words-length x y (omega only e))
+
+-- 2.3: a word as `u32::to_le_bytes` gives it.
+pub le_bytes-is : (x : ℕ) → little_endian 4 x ≡ le_bytes x
+le_bytes-is x =
+    let b1 : x / 256 % 256 ≡ x / 2 ^ 8 % 256 = omega in
+    let b2 : x / 256 / 256 % 256 ≡ x / 2 ^ 16 % 256 = omega in
+    let b3 : x / 256 / 256 / 256 % 256 ≡ x / 2 ^ 24 % 256 = omega in
+    rw (b1, b2, b3) refl
+
+pub serialize-length : (l : List ℕ) → length (serialize l) ≡ 4 * length l
+serialize-length [] = refl
+serialize-length (x ∷ l) =
+    let whole : length (le_bytes x ++ serialize l) ≡ 4 + length (serialize l) = length-append (le_bytes x) (serialize l) in
+    omega (whole, serialize-length l)
+
+-- The bytes of the first i + 1 words are those of the first i, and the bytes of word i.
+pub serialize-take-next : (W : List ℕ) (i : ℕ)
+    → i < length W
+    → serialize (take (suc i) W) ≡ serialize (take i W) ++ le_bytes (get_or W i 0)
+serialize-take-next [] i lt = absurd (omega only lt)
+serialize-take-next (x ∷ W) zero lt = refl
+serialize-take-next (x ∷ W) (suc i) lt =
+    ap (le_bytes x ++◌) (serialize-take-next W i (omega only lt))
+    ∙ sym (append_assoc (le_bytes x) (serialize (take i W)) (le_bytes (get_or W i 0)))
+
+-- Four bytes written after the first n of a list that ends in m + 4 zeros.
+put4 : (D bs : List ℕ) (n m : ℕ)
+    → length D ≡ n
+    → (take n (take (n + 4) (D ++ replicate (m + 4) 0)) ++ bs)
+        ++ drop (n + 4) (D ++ replicate (m + 4) 0)
+      ≡ (D ++ bs) ++ replicate m 0
+put4 D bs n m len =
+    let R = replicate (m + 4) 0 in
+    let four : n + 4 - length D ≡ 4 = omega len in
+    let front : take (n + 4) (D ++ R) ≡ D ++ take 4 R =
+      take-append (n + 4) D R ∙ rw (take_of_length-le D {i = n + 4} (omega len), four) refl in
+    let left : take n (D ++ take 4 R) ≡ D = rw (← len) (take_left D (take 4 R)) in
+    let gone : m + 4 - 4 ≡ m = omega in
+    let back : drop (n + 4) (D ++ R) ≡ replicate m 0 =
+      drop-append (n + 4) D R
+      ∙ rw (drop_of_length-le D {i = n + 4} (omega len), four, drop-replicate {A = ℕ} 4 (m + 4) 0)
+          (ap (λ k. replicate k 0) gone) in
+    rw (front, left, back) refl
+
+-- The output loop of `block`: the bytes of word i go after those of the words before it.
+pub write-word : (W out out' bs : List ℕ) (i : ℕ)
+    → length W ≡ 16
+    → i < 16
+    → out ≡ serialize (take i W) ++ replicate (64 - 4 * i) 0
+    → bs ≡ le_bytes (get_or W i 0)
+    → out' ≡ (take (4 * i) (take (4 * i + 4) out) ++ bs) ++ drop (4 * i + 4) out
+    → out' ≡ serialize (take (suc i) W) ++ replicate (64 - 4 * suc i) 0
+write-word W out out' bs i len lt inv word step =
+    let D = serialize (take i W) in
+    let m = 60 - 4 * i in
+    let lenD : length D ≡ 4 * i =
+      serialize-length (take i W) ∙ ap (4 *◌) (length-take_of_le i W (omega (len, lt))) in
+    let rest : 64 - 4 * i ≡ m + 4 = omega lt in
+    let ends : m ≡ 64 - 4 * suc i = omega in
+    step
+    ∙ ap (λ o. (take (4 * i) (take (4 * i + 4) o) ++ bs) ++ drop (4 * i + 4) o)
+        (inv ∙ ap (λ k. D ++ replicate k 0) rest)
+    ∙ put4 D bs (4 * i) m lenD
+    ∙ ap (λ w. (D ++ w) ++ replicate m 0) word
+    ∙ ap (◌++ replicate m 0) (sym (serialize-take-next W i (omega (len, lt))))
+    ∙ ap (λ k. serialize (take (suc i) W) ++ replicate k 0) ends

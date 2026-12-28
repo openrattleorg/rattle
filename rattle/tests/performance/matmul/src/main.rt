@@ -1,0 +1,109 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Times the i-k-j matrix product of issue #108, with checked and with wrapping arithmetic.
+//!
+//! `matmul [checked|wrapping] [N] [REPEATS]` fills two N×N matrices with numbers below 1,000, so
+//! nothing overflows, multiplies them once to warm up and then REPEATS more times, and prints the
+//! checksum of the product and the best time in microseconds. Both variants print the same
+//! checksum. `matmul add N` and `matmul multiply N`, for an N above 13, change two items so that
+//! the checked loop panics in the middle of the first row of `c`: a sum overflows at row 1 of `b`,
+//! item 13, or a product at row 0, item 13.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+
+fn next_value(seed: &mut u64) -> i32 {
+    *seed = (*seed * 1103515245 + 12345) % 2147483648;
+    ((*seed >> 16) % 1000) as i32
+}
+
+/// The loop of the issue: every `+=` and `*` checks for overflow, and every index for its bounds.
+fn checked(a: &Vec<i32>, b: &Vec<i32>, c: &mut Vec<i32>, n: usize) {
+    for i in 0..n * n {
+        c[i] = 0;
+    }
+    for i in 0..n {
+        for k in 0..n {
+            let x = a[i * n + k];
+            for j in 0..n {
+                c[i * n + j] += x * b[k * n + j];
+            }
+        }
+    }
+}
+
+/// The same with arithmetic that wraps. The indices are still checked.
+fn wrapping(a: &Vec<i32>, b: &Vec<i32>, c: &mut Vec<i32>, n: usize) {
+    for i in 0..n * n {
+        c[i] = 0;
+    }
+    for i in 0..n {
+        for k in 0..n {
+            let x = a[i.wrapping_mul(n).wrapping_add(k)];
+            for j in 0..n {
+                let at = i.wrapping_mul(n).wrapping_add(j);
+                c[at] = c[at].wrapping_add(x.wrapping_mul(b[k.wrapping_mul(n).wrapping_add(j)]));
+            }
+        }
+    }
+}
+
+fn checksum(c: &Vec<i32>) -> u64 {
+    let mut sum = 0u64;
+    for (at, &value) in c.iter().enumerate() {
+        sum = sum
+            .wrapping_mul(31)
+            .wrapping_add(value as u64)
+            .wrapping_add(at as u64);
+    }
+    sum
+}
+
+fn main() {
+    let variant = std::env::args().nth(1).unwrap_or(String::from("checked"));
+    let n: usize = match std::env::args().nth(2) {
+        Some(text) => text.parse().unwrap(),
+        None => 256,
+    };
+    let repeats: usize = match std::env::args().nth(3) {
+        Some(text) => text.parse().unwrap(),
+        None => 5,
+    };
+    let mut seed = 42u64;
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for _ in 0..n * n {
+        a.push(next_value(&mut seed));
+    }
+    for _ in 0..n * n {
+        b.push(next_value(&mut seed));
+    }
+    if variant == "add" {
+        // Each product at item 13 is 46,340², just below 2³¹, and their sum overflows.
+        a[0] = 46340;
+        a[1] = 46340;
+        b[13] = 46340;
+        b[n + 13] = 46340;
+    } else if variant == "multiply" {
+        // 46,341² is above 2³¹.
+        a[0] = 46341;
+        b[13] = 46341;
+    }
+    let mut c = vec![0i32; n * n];
+    let mut best = u128::MAX;
+    for round in 0..repeats + 1 {
+        let start = Instant::now();
+        if variant == "wrapping" {
+            wrapping(&a, &b, &mut c, n);
+        } else {
+            checked(&a, &b, &mut c, n);
+        }
+        let took = start.elapsed().as_nanos();
+        if round > 0 && took < best {
+            best = took;
+        }
+    }
+    println!("{} n={} checksum={} best_us={}", variant, n, checksum(&c), best / 1000);
+}

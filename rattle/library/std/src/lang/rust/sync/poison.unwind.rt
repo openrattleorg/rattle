@@ -1,0 +1,34 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whether a thread panicked while it held a lock.
+
+use crate::sync::raw::{HasLock, lock};
+use super::{LockResult, PoisonError, TryLockError, TryLockResult};
+
+/// What the lock said when it was asked.
+#[derive(Clone, Copy)]
+pub(super) struct Poison(bool);
+
+impl Poison {
+    pub(super) fn of<L: HasLock>(lock: L) -> Poison {
+        Poison(unsafe { lock::is_poisoned(lock.raw_lock()) })
+    }
+
+    pub(super) fn is_set(self) -> bool {
+        self.0
+    }
+
+    /// What a lock gives to a thread that has waited for it.
+    pub(super) fn judge<G>(self, guard: G) -> LockResult<G> {
+        if self.0 { Err(PoisonError::new(guard)) } else { Ok(guard) }
+    }
+
+    pub(super) fn judge_try<G>(self, guard: G) -> TryLockResult<G> {
+        if self.0 { Err(TryLockError::Poisoned(PoisonError::new(guard))) } else { Ok(guard) }
+    }
+}
+
+pub(super) fn clear<L: HasLock>(lock: L) {
+    unsafe { lock::clear_poison(lock.raw_lock()) }
+}

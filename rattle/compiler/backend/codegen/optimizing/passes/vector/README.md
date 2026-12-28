@@ -23,6 +23,8 @@ Three kinds of loop get no lanes. One that only counts is skipped (`wide/skip`),
 
 Calls, branches that aren't flattened first, prefetches, a division by a register or by 0 or -1, more than 8 reductions or 12 ranges, strides over 1,024 bytes, a value in lanes that later code reads and no turn hands on, a plain fill, which `expand` takes, and a loop that `wide/gain` expects no gain from.
 
+It also leaves a loop that may leave early on a test of what it loaded, such as the overflow checks of the Rust dialect (#108). No proof could make that wide, because the result would be wrong, not just unproved. A wide turn loads all its lanes before it knows whether the first one leaves. The old loop would leave there, through the call that panics, without reading the other lanes. In Mid's memory each byte has its own permission (`../../run/specs/Run.antt`), so those bytes may be unmapped. ⊑ never lets the target get stuck where the source makes a call. Every wide loop here relies on the source reaching each access that it makes, which a count that is known first guarantees. The RFC on readable bytes (#1114) proposes facts, given by MIR, that some bytes are readable, which would allow it.
+
 ## Words
 
 | Here | Usually |

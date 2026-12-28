@@ -1,0 +1,307 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The answers to the goals of src/poly1305.rt. The arithmetic of the limbs is in Limbs.antt, the facts on bytes,
+-- blocks and the accumulator in Message.antt, and the goals of `update` and `finish` in Update.antt and
+-- Finish.antt; the other goals are answered here.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Lists
+pub mod Limbs
+pub mod Message
+pub mod Update
+pub mod Finish
+
+from Prim.Native.Nat use bit_and, bit_or, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.poly1305.crate.needs as needs
+from Rattle.poly1305.crate.invariants.Limbs use carry_out, pass
+from Rattle.poly1305.crate.proofs.Limbs use
+    carry-is, carry_out-snoc, freeze-carry, item, mul-is, pass-snoc, value-set4, value-sum
+from Rattle.poly1305.crate.proofs.Message use of_little_endian-is, pad16-none, pad16-short
+from native.Bits use bit_and-zero, bit_or-zero, zero-bit_and, zero-bit_or
+from native.Nat use mod-eq_of_lt
+from native.Bool use eqb
+from std.Bool use cond
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, take_next, written_next
+from RattleLanguage.Target use address_space
+from Rattle.poly1305.crate.proofs.Lists use five, lend-next
+from Rattle.poly1305.specs use Carried, Holds, P, Reduced, key_r, key_s, le_bytes_to_num, pad16, value
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use
+    drop, get_elem?, get_or, length, length-drop, length-replicate, length-set, replicate, set, take,
+    take-append-drop, take-replicate, take-set_of_le, take_of_length-le
+from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+-- The four shifts and masks cut t into limbs of 26 bits.
+pub limbs-returns {𝓁} : needs.limbs-returns-goal {𝓁}
+limbs-returns known =
+    let t = known.args.t in
+    let s1 : known.shr.result ≡ t / 2 ^ 26 = known.shr.ensures.value.1 in
+    let s2 : known.shr-2.result ≡ t / 2 ^ 52 = known.shr-2.ensures.value.1 in
+    let s3 : known.shr-3.result ≡ t / 2 ^ 78 = known.shr-3.ensures.value.1 in
+    let s4 : known.shr-4.result ≡ t / 2 ^ 104 = known.shr-4.ensures.value.1 in
+    let m0 = bit_and-two-pow-sub-one 26 (t % 2 ^ 64) in
+    let m1 = bit_and-two-pow-sub-one 26 (known.shr.result % 2 ^ 64) in
+    let m2 = bit_and-two-pow-sub-one 26 (known.shr-2.result % 2 ^ 64) in
+    let m3 = bit_and-two-pow-sub-one 26 (known.shr-3.result % 2 ^ 64) in
+    rw (m0, m1, m2, m3) (omega (s1, s2, s3, s4, known.ranges.t))
+
+-- The 25 products, with 5 · r_j where a product passes 2^130.
+pub mul-returns {𝓁} : needs.mul-returns-goal {𝓁}
+mul-returns known =
+    let A = known.args.a.now in
+    let R = known.args.r.now in
+    let la = known.ranges.a-length in
+    let lr = known.ranges.r-length in
+    let s4 : known.element-s.value ≡ 5 * known.element-r-4.value = some-injective _ _ (sym known.element-s.is) in
+    let s3 : known.element-s-2.value ≡ 5 * known.element-r-3.value = some-injective _ _ (sym known.element-s-2.is) in
+    let s2 : known.element-s-3.value ≡ 5 * known.element-r-2.value = some-injective _ _ (sym known.element-s-3.is) in
+    let s1 : known.element-s-4.value ≡ 5 * known.element-r.value = some-injective _ _ (sym known.element-s-4.is) in
+    rw (s1, s2, s3, s4)
+      (mul-is A R known.element-a.value known.element-a-2.value known.element-a-3.value known.element-a-4.value
+        known.element-a-5.value known.element-r-5.value known.element-r.value known.element-r-2.value
+        known.element-r-3.value known.element-r-4.value
+        (item A 0 _ (omega la) known.element-a.is) (item A 1 _ (omega la) known.element-a-2.is)
+        (item A 2 _ (omega la) known.element-a-3.is) (item A 3 _ (omega la) known.element-a-4.is)
+        (item A 4 _ (omega la) known.element-a-5.is) (item R 0 _ (omega lr) known.element-r-5.is)
+        (item R 1 _ (omega lr) known.element-r.is) (item R 2 _ (omega lr) known.element-r-2.is)
+        (item R 3 _ (omega lr) known.element-r-3.is) (item R 4 _ (omega lr) known.element-r-4.is))
+
+-- One more limb of the pass: its low 26 bits stay, and the rest goes on as the carry.
+pub carry-loop-limb-preserved {𝓁} : needs.carry-loop-limb-preserved-goal {𝓁}
+carry-loop-limb-preserved known =
+    let R = known.loop-limb.limb-iterator.rest in
+    let R' = known.borrow-next.new.rest in
+    let I = known.iter_mut.result.rest in
+    let x = known.in-Some.field-0 in
+    let c = known.loop-limb.c in
+    let inv = known.loop-limb.invariant in
+    let k = length I.old - length R.old in
+    let step = (rw known.in-Some.is at known.next.ensures.value.lower) in
+    let lo = lend-next I.old R'.old k x.old (sym inv.0 ∙ step.0) in
+    let ln = lend-next I.new R'.new k x.new (sym inv.1 ∙ step.1) in
+    let lenR : length R.old ≡ length I.old - k = ap length inv.0 ∙ length-drop k I.old in
+    let lenR' : length R.old ≡ suc (length R'.old) = ap length step.0 in
+    let more : length I.old - length R'.old ≡ suc k = omega (lenR, lenR') in
+    let low : x.new ≡ (x.old + c) % 2 ^ 26 = known.end-limb ∙ bit_and-two-pow-sub-one 26 (x.old + c) in
+    (rw more (sym lo.0),
+      rw more (sym ln.0),
+      rw more (ap (◌++ pass ((x.old + c) / 2 ^ 26) R'.old) ln.1
+        ∙ append_assoc (take k I.new) [ x.new ] (pass ((x.old + c) / 2 ^ 26) R'.old)
+        ∙ ap (λ v. take k I.new ++ (v ∷ pass ((x.old + c) / 2 ^ 26) R'.old)) low
+        ∙ ap (λ l. take k I.new ++ pass c l) (sym step.0)
+        ∙ inv.2),
+      ap (carry_out c) (sym step.0) ∙ inv.3,
+      omega (known.add-limb.passed))
+
+-- After the loop of `carry`: the limbs lent are the pass over the old ones, and the carry is the one out of it.
+carry-ends {𝓁} : (known : needs.carry-known-10 {𝓁})
+    → (known.borrow-iter_mut.new ≡ pass 0 known.args.h.old) × (known.loop-limb.c ≡ carry_out 0 known.args.h.old)
+carry-ends known =
+    let I = known.iter_mut.result.rest in
+    let R = known.loop-limb.limb-iterator.rest in
+    let O = known.args.h.old in
+    let W = known.borrow-iter_mut.new in
+    let lends = known.iter_mut.ensures.value in
+    let inv = known.loop-limb.invariant in
+    let ended = (rw known.in-None.is at known.next.ensures.value.lower) in
+    let Iold : I.old ≡ O = ap (λ m. m.old) lends.0 in
+    let Inew : I.new ≡ W = ap (λ m. m.new) lends.0 in
+    let k = length I.old - length R.old in
+    let rest : drop k I.new ≡ [] = sym inv.1 ∙ ended.1.0 in
+    let front : take k I.new ≡ pass 0 I.old =
+        sym (append-nil (take k I.new)) ∙ ap (λ l. take k I.new ++ pass known.loop-limb.c l) (sym ended.0.0) ∙ inv.2 in
+    (sym Inew ∙ sym (take-append-drop k I.new) ∙ ap (◌++ drop k I.new) front ∙ ap (pass 0 I.old ++◌) rest
+      ∙ append-nil (pass 0 I.old) ∙ ap (pass 0) Iold,
+      ap (carry_out known.loop-limb.c) (sym ended.0.0) ∙ inv.3 ∙ ap (carry_out 0) Iold)
+
+-- What `carry` ends with, from its old limbs.
+carry-does {𝓁} : (known : needs.carry-known-10 {𝓁})
+    → let O = known.args.h.old in
+      let N = known.args.h.new in
+      (value N % P ≡ value O % P) × Carried N × (Carried O → Reduced N)
+carry-does known =
+    let ends = carry-ends known in
+    let O = known.args.h.old in
+    let list = five O known.ranges.h-length in
+    let W-is = ends.0 ∙ ap (pass 0) list in
+    carry-is (get_or O 0 0) (get_or O 1 0) (get_or O 2 0) (get_or O 3 0) (get_or O 4 0) known.loop-limb.c
+      known.element-h.value known.element-h-2.value known.element-h-3.value known.args.h.new
+      known.loop-limb.invariant.4
+      (ends.1 ∙ ap (carry_out 0) list)
+      (rw W-is at known.element-h.is)
+      (rw W-is at known.element-h-2.is)
+      (rw W-is at known.element-h-3.is)
+      (rw W-is at known.end-h)
+
+-- The three clauses of `carry`.
+pub carry-returns {𝓁} : needs.carry-returns-goal {𝓁}
+carry-returns known = (carry-does known).0
+
+pub carry-returns-clause-bounds {𝓁} : needs.carry-returns-clause-bounds-goal {𝓁}
+carry-returns-clause-bounds known = (carry-does known).1
+
+pub carry-returns-clause-again {𝓁} : needs.carry-returns-clause-again-goal {𝓁}
+carry-returns-clause-again known = (carry-does known).2
+
+-- `freeze`, the pass that computes h + 5: one more limb.
+pub freeze-loop-i-preserved {𝓁} : needs.freeze-loop-i-preserved-goal {𝓁}
+freeze-loop-i-preserved known =
+    let H = known.borrow-carry-2.new in
+    let g = known.loop-i.g in
+    let i = known.loop-i.i in
+    let c = known.loop-i.c in
+    let x = known.element-h.value in
+    let y = known.element-g-2.value in
+    let inv = known.loop-i.invariant in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+        rw known.wide_words.address_space (omega known.loop-i-test.is) in
+    let lenG1 : length (set g i (x + c)) ≡ 5 = length-set g i (x + c) ∙ inv.0 in
+    let ye : y ≡ x + c =
+        some-injective _ _ (sym known.element-g-2.is ∙ at_set_same g i (x + c) (omega (inv.0, known.loop-i-test.is))) in
+    let gtake : take (i + 1) (set (set g i (x + c)) i (bit_and y 67108863)) ≡ take i g ++ [ y % 2 ^ 26 ] =
+        written_next (set g i (x + c)) i (bit_and y 67108863) (omega (lenG1, known.loop-i-test.is))
+        ∙ ap (◌++ [ bit_and y 67108863 ]) (take-set_of_le i g i (x + c) (omega))
+        ∙ ap (λ v. take i g ++ [ v ]) (bit_and-two-pow-sub-one 26 y) in
+    let htake : take (i + 1) H ≡ take i H ++ [ x ] = take_next H i known.element-h.is in
+    let sum : y ≡ x + carry_out 5 (take i H) = ye ∙ ap (x +◌) inv.2 in
+    rw next (length-set _ i _ ∙ lenG1,
+      gtake ∙ ap (◌++ [ y % 2 ^ 26 ]) inv.1 ∙ ap (λ v. pass 5 (take i H) ++ [ v % 2 ^ 26 ]) sum
+        ∙ sym (pass-snoc 5 (take i H) x) ∙ ap (pass 5) (sym htake),
+      ap (◌/ 2 ^ 26) sum ∙ sym (carry_out-snoc 5 (take i H) x) ∙ ap (carry_out 5) (sym htake))
+
+-- After that pass, its carry out of 2^130 is 0 or 1, and the mask all zeros or all ones.
+pub freeze-loop-i-2-init {𝓁} : needs.freeze-loop-i-2-init-goal {𝓁}
+freeze-loop-i-2-init known =
+    let H = known.borrow-carry-2.new in
+    let lenH : length H ≡ 5 = known.ranges-returned-h-2.h-length in
+    let five-i : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+    let fc = freeze-carry H lenH (known.carry-2.ensures.again known.carry.ensures.bounds) in
+    let cis : known.loop-i.c ≡ carry_out 5 H =
+        known.loop-i.invariant.2 ∙ ap (λ k. carry_out 5 (take k H)) five-i
+        ∙ ap (carry_out 5) (take_of_length-le H {i = 5} (omega lenH)) in
+    let w = known.wrapping_sub-mask.ensures in
+    let cases : (known.loop-i.c ≡ 0) ⊎ (known.loop-i.c ≡ 1) = omega (cis, fc.0) in
+    (length-replicate 5 0, refl,
+      elim cases [
+        | inl z ↦ inl (omega (w.exact (omega z), z))
+        | inr o ↦ inr (omega (w.low_bits, o, known.wrapping_sub-mask.range))
+      ])
+
+-- The selection: one more limb, of h with a mask of zeros and of h + 5 - 2^130 with a mask of ones.
+pub freeze-loop-i-2-preserved {𝓁} : needs.freeze-loop-i-2-preserved-goal {𝓁}
+freeze-loop-i-2-preserved known =
+    let H = known.borrow-carry-2.new in
+    let g = known.loop-i.g in
+    let i = known.loop-i-2.i in
+    let out = known.loop-i-2.out in
+    let mask = known.wrapping_sub-mask.result in
+    let hx = known.element-h.value in
+    let gx = known.element-g.value in
+    let inv = known.loop-i-2.invariant in
+    let lt = known.loop-i-2-test.is in
+    let next : (i + 1) % address_space known.target ≡ i + 1 = rw known.wide_words.address_space (omega lt) in
+    let v = bit_or (bit_and hx (2 ^ 64 - 1 - mask)) (bit_and gx mask) in
+    let sel = cond (eqb mask 0) H g in
+    let picks : get_elem? sel i ≡ some v =
+      elim inv.2 [
+        | inl z ↦
+            let kept : bit_or (bit_and hx (2 ^ 64 - 1 - 0)) (bit_and gx 0) ≡ hx =
+                ap (λ a. bit_or a (bit_and gx 0)) (bit_and-two-pow-sub-one 64 hx ∙ mod-eq_of_lt known.ranges-h.value)
+                ∙ ap (bit_or hx) (bit_and-zero gx) ∙ bit_or-zero hx in
+            subst (λ m. get_elem? (cond (eqb m 0) H g) i ≡ some (bit_or (bit_and hx (2 ^ 64 - 1 - m)) (bit_and gx m)))
+              (sym z) (known.element-h.is ∙ ap some (sym kept))
+        | inr f ↦
+            let taken : bit_or (bit_and hx (2 ^ 64 - 1 - (2 ^ 64 - 1))) (bit_and gx (2 ^ 64 - 1)) ≡ gx =
+                ap (λ a. bit_or a (bit_and gx (2 ^ 64 - 1))) (bit_and-zero hx)
+                ∙ zero-bit_or (bit_and gx (2 ^ 64 - 1))
+                ∙ bit_and-two-pow-sub-one 64 gx ∙ mod-eq_of_lt known.ranges-g.value in
+            subst (λ m. get_elem? (cond (eqb m 0) H g) i ≡ some (bit_or (bit_and hx (2 ^ 64 - 1 - m)) (bit_and gx m)))
+              (sym f) (known.element-g.is ∙ ap some (sym taken))
+      ] in
+    rw next (length-set out i v ∙ inv.0,
+      written_next out i v (omega (inv.0, lt)) ∙ ap (◌++ [ v ]) inv.1 ∙ sym (take_next sel i picks),
+      inv.2)
+
+-- A block: its limbs, plus `top` above limb 4, added to h, then times r and carried.
+pub impl-Poly1305-block-returns {𝓁} : needs.impl-Poly1305-block-returns-goal {𝓁}
+impl-Poly1305-block-returns known =
+    let S = known.args.self.old in
+    let M = known.args.m.now in
+    let top = known.args.top in
+    let T = known.limbs-a.result in
+    let A = set T 4 (known.element-a.value + top) in
+    let W = known.borrow-iter_mut.new in
+    let inv = known.loop-x.invariant in
+    let L = known.loop-x.x-iterator.left.rest in
+    let L0 = known.zip.result.left.rest in
+    let lends : L0 ≡ record { old = A; new = W } =
+        ap (λ it. it.rest) known.zip.ensures.left ∙ known.iter_mut.ensures.value.0 in
+    let right : known.zip.result.right ≡ S.h = known.zip.ensures.right in
+    let lenA : length A ≡ 5 = length-set T 4 _ ∙ known.limbs-a.range-length in
+    let ended = (rw known.in-None.is at known.next.ensures.value) in
+    let empty : L.old ≡ [] =
+      elim ended [
+        | inl none ↦ none.0.lower.0.0
+        | inr one ↦ absurd (omega (ap length one.1.lower.0, ap length one.2.lower.0, inv.3))
+      ] in
+    let all : length L0.old - length L.old ≡ 5 = omega (ap length empty, ap (λ l. length l.old) lends, lenA) in
+    let each : (j : ℕ) → j < 5 → get_or W j 0 ≡ get_or A j 0 + get_or S.h j 0 =
+      λ j lt. let e = inv.4 j (omega (all, lt)) in (rw (lends, right) at e) in
+    let four : get_or T 4 0 ≡ known.element-a.value = item T 4 _ (omega known.limbs-a.range-length) known.element-a.is in
+    let vA : value A ≡ le_bytes_to_num M + top * 2 ^ 104 =
+      omega (value-set4 T (known.element-a.value + top) known.limbs-a.range-length, four,
+        known.limbs-a.ensures.value ∙ known.from_le_bytes.ensures.value.0 ∙ of_little_endian-is M) in
+    let vW : value W ≡ value S.h + le_bytes_to_num M + top * 2 ^ 104 = omega (value-sum W A S.h each, vA) in
+    let new = known.end-self in
+    (ap (λ s. s.r) new, ap (λ s. s.s) new, ap (λ s. s.buf) new, ap (λ s. s.used) new,
+      ap (λ s. value s.h % P) new ∙ known.carry.ensures.value ∙ known.mul-h.ensures.value
+        ∙ ap (λ v. v * value S.r % P) vW)
+
+-- A new state holds the key and the empty message: r is the first 16 bytes, clamped, and s the last 16 (2.5.1).
+pub impl-Poly1305-new-returns {𝓁} : needs.impl-Poly1305-new-returns-goal {𝓁}
+unfolding native.List.replicate
+impl-Poly1305-new-returns known =
+    let K = known.args.key.now in
+    let rb : known.borrow-copy_from_slice.new ≡ take 16 K =
+        known.copy_from_slice.ensures.value ∙ known.checked_subslice.ensures.picks in
+    let sb : known.borrow-copy_from_slice-2.new ≡ take 16 (drop 16 K) =
+        known.copy_from_slice-2.ensures.value ∙ known.checked_subslice-2.ensures.picks
+        ∙ sym (take_of_length-le (drop 16 K) {i = 16} (omega (length-drop 16 K, known.ranges.key-length))) in
+    let r : value known.limbs.result ≡ key_r K =
+        known.limbs.ensures.value
+        ∙ ap (λ v. bit_and v 0x0ffffffc0ffffffc0ffffffc0fffffff)
+            (known.from_le_bytes.ensures.value.0 ∙ of_little_endian-is _ ∙ ap le_bytes_to_num rb) in
+    let s : known.from_le_bytes-2.result ≡ key_s K =
+        known.from_le_bytes-2.ensures.value.0 ∙ of_little_endian-is _ ∙ ap le_bytes_to_num sb in
+    (r, s, refl, refl, refl)
+
+-- The zeros up to the next block are pad16 of the message (RFC 8439, 2.8), and none at a block boundary.
+pub impl-Poly1305-pad_to_block-returns {𝓁} : needs.impl-Poly1305-pad_to_block-returns-goal {𝓁}
+impl-Poly1305-pad_to_block-returns known key m holds =
+    let u0 = known.args.self.old.used in
+    elim known.if-used-gt0.branch [
+      | inl way ↦
+          let fewer : min (16 - u0) 16 ≡ 16 - length m % 16 = omega (holds.3) in
+          let zeros : way.checked_subslice.result.now ≡ pad16 m =
+              way.checked_subslice.ensures.picks ∙ take-replicate (16 - u0) 16 0 ∙ ap (λ k. replicate k 0) fewer
+              ∙ sym (pad16-short m (omega (way.if-used-gt0.is, holds.3))) in
+          let S = known.args.self in
+          subst (λ l. Holds key S.new.r S.new.s S.new.h S.new.buf S.new.used (m ++ l)) zeros
+            (way.update.ensures.value key m holds)
+      | inr way ↦
+          let S = known.args.self.old in
+          let none : m ≡ m ++ pad16 m =
+              sym (ap (m ++◌) (pad16-none m (omega (way.if-used-gt0.is, holds.3))) ∙ append-nil m) in
+          subst (λ s. Holds key s.r s.s s.h s.buf s.used (m ++ pad16 m)) (sym way.end-self)
+            (subst (Holds key S.r S.s S.h S.buf u0) none holds)
+    ]

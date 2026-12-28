@@ -1,0 +1,164 @@
+// Modified by Open Rattle contributors, 2026-12-27
+
+//! `once.rt` for a build that unwinds: a closure that panics leaves its `Once` poisoned.
+
+use core::marker::Unconditional;
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
+use crate::fmt::{self, Debug, Formatter};
+use super::futex;
+
+const NEW: u32 = 0;
+const RUNNING: u32 = 1;
+const COMPLETED: u32 = 2;
+
+/// The last closure that ran here panicked.
+const POISONED: u32 = 3;
+
+/// It is added to one of the others. A thread may be asleep until the state changes.
+const AWAITED: u32 = 4;
+
+/// Runs one closure, however many threads ask. It has no level, so only partial code can wait for it.
+#[derive(Drop)]
+pub struct Once {
+    state: AtomicU32,
+}
+
+impl Once {
+    #[inline]
+    pub const fn new() -> Once {
+        Once { state: futex::zero() }
+    }
+
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        self.state.load(Acquire) == COMPLETED
+    }
+
+    /// The first call runs `work`, and any other waits for that one to end. It panics if `work` did.
+    #[partial]
+    #[inline]
+    pub fn call_once<F: FnOnce() + Unconditional + Drop>(&self, work: F) {
+        if !self.is_completed() {
+            self.run(false, |_| work());
+        }
+    }
+
+    /// Like `call_once`, but after a closure that panicked it runs `work`.
+    #[partial]
+    pub fn call_once_force<F: FnOnce(&OnceState) + Unconditional + Drop>(&self, work: F) {
+        if !self.is_completed() {
+            self.run(true, work);
+        }
+    }
+
+    #[partial]
+    fn run<F: FnOnce(&OnceState) + Unconditional + Drop>(&self, force: bool, work: F) {
+        if let Some(state) = self.begin(force) {
+            let mut turn = Turn { once: self, end: POISONED };
+            work(&state);
+            turn.end = COMPLETED;
+        }
+    }
+
+    /// Who is to run its closure gets the state. Any other gets `None`, once some closure has run to its end.
+    #[partial]
+    fn begin(&self, force: bool) -> Option<OnceState> {
+        loop {
+            let seen = self.state.load(Acquire);
+            let awaited = seen & AWAITED;
+            let state = seen - awaited;
+            if state == COMPLETED {
+                return None;
+            }
+            if state == POISONED && !force {
+                refuse();
+            }
+
+            if state == RUNNING {
+                self.sleep(seen);
+            } else if self.state.compare_exchange(seen, RUNNING + awaited, AcqRel, Acquire).is_ok() {
+                return Some(OnceState(state == POISONED));
+            }
+        }
+    }
+
+    /// Waits until a call has run its closure to the end. It starts none itself, and panics if one has panicked.
+    #[partial]
+    pub fn wait(&self) {
+        self.wait_for_end(false);
+    }
+
+    /// Like `wait`, but after a closure that panicked it waits for the next one.
+    #[partial]
+    pub fn wait_force(&self) {
+        self.wait_for_end(true);
+    }
+
+    #[partial]
+    fn wait_for_end(&self, force: bool) {
+        loop {
+            let seen = self.state.load(Acquire);
+            let state = seen & (AWAITED - 1);
+            if state == COMPLETED {
+                return;
+            }
+            if state == POISONED && !force {
+                refuse();
+            }
+            self.sleep(seen);
+        }
+    }
+
+    /// Until the state is no longer what was `seen`. It may also return too early.
+    #[partial]
+    fn sleep(&self, seen: u32) {
+        let awaited = seen | AWAITED;
+        if seen == awaited || self.state.compare_exchange(seen, awaited, AcqRel, Acquire).is_ok() {
+            futex::wait(&self.state, awaited);
+        }
+    }
+}
+
+#[partial]
+fn refuse() -> ! {
+    crate::panic!("Once instance has previously been poisoned")
+}
+
+/// The call that runs its closure. When it is dropped, by a panic or not, the others hear how it ended.
+struct Turn<'a> {
+    once: &'a Once,
+    end: u32,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if self.once.state.swap(self.end, AcqRel) & AWAITED != 0 {
+            futex::wake_all(&self.once.state);
+        }
+    }
+}
+
+/// What `call_once_force` shows its closure.
+pub struct OnceState(bool);
+
+impl OnceState {
+    /// Whether the last closure panicked.
+    pub fn is_poisoned(&self) -> bool {
+        self.0
+    }
+}
+
+impl Debug for OnceState {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OnceState").field("poisoned", &self.is_poisoned()).finish()
+    }
+}
+
+impl Debug for Once {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("Once { .. }")
+    }
+}

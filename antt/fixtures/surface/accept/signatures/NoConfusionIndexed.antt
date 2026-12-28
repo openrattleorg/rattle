@@ -1,0 +1,96 @@
+-- expect: accept
+-- nf: moved
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by the Open Rattle contributors, 2026.
+-- No confusion at an indexed family (spec s6 §6.7). Two values may stand at different indices, so
+-- its equations are between whole pairs of index and value. Nothing is asked of the index type:
+-- it need not be a set.
+data ℕ : Type 0 where
+  zero : ℕ
+  suc : ℕ → ℕ
+
+data Vec (A : Type 0) : ℕ → Type 0 where
+  nil : Vec A zero
+  cons : {n : ℕ} → A → Vec A n → Vec A (suc n)
+
+abbrev AnyVec : Type 0
+AnyVec = (n : ℕ) × Vec ℕ n
+
+abbrev nil-not-cons : (n x : ℕ) (v : Vec ℕ n) → Id AnyVec (zero , nil) (suc n , cons x v) → (R : Type 0) → R
+nil-not-cons n x v e R = Vec.no_confusion {0} ℕ R (zero , nil) (suc n , cons x v) e
+
+abbrev lengths : (n x : ℕ) (v : Vec ℕ n) (m y : ℕ) (w : Vec ℕ m) → Id AnyVec (suc n , cons x v) (suc m , cons y w) → Id ℕ n m
+lengths n x v m y w e = Vec.no_confusion {0} ℕ (Id ℕ n m) (suc n , cons x v) (suc m , cons y w) e (λ e₁ e₂ e₃ α. e₁)
+
+-- the later fields are moved along the equation of the length
+abbrev heads : (n x : ℕ) (v : Vec ℕ n) (m y : ℕ) (w : Vec ℕ m) (e₁ : Id ℕ n m) → Id ℕ x (Vec.tail_cons_0 ℕ n m y w e₁).0 → Id (Vec ℕ n) v (Vec.tail_cons_0 ℕ n m y w e₁).1 → Id AnyVec (suc n , cons x v) (suc m , cons y w)
+heads = Vec.ap_cons ℕ
+
+-- it computes: at `refl` the continuation is given `refl`s
+abbrev computes : (n x : ℕ) (v : Vec ℕ n) → Id (Id ℕ n n) (lengths n x v n x v refl) refl
+computes n x v = refl
+
+abbrev diagonal : (v : AnyVec) → Vec.NoConfusion {0} ℕ ℕ v v refl
+diagonal = Vec.diag {0} ℕ ℕ
+
+abbrev moved : ℕ
+moved = tr {0, 0} ℕ (suc zero) (λ _. ℕ) (suc zero) (lengths (suc zero) zero (cons zero nil) (suc zero) zero (cons zero nil) refl) (suc (suc zero))
+
+-- a constructor whose index can't be read back: a match can't take the equation apart
+abbrev add : ℕ → ℕ → ℕ
+add zero m = m
+add (suc n) m = suc (add n m)
+
+data Sum : ℕ → Type 0 where
+  at : (n m : ℕ) → Sum (add n m)
+
+abbrev summands : (n m k l : ℕ) → Id ((i : ℕ) × Sum i) (add n m , at n m) (add k l , at k l) → Id ℕ m l
+summands n m k l e = Sum.no_confusion {0} (Id ℕ m l) (add n m , at n m) (add k l , at k l) e (λ e₁ e₂ α. e₂)
+
+-- the index is of any type
+data Eq {ℓ} (A : Type ℓ) (a : A) : A → Type ℓ where
+  rfl : Eq A a a
+
+abbrev alone {ℓ} : (A : Type ℓ) (a : A) (e : Id {ℓ} ((b : A) × Eq {ℓ} A a b) (a , rfl) (a , rfl)) → Id {ℓ} (Id {ℓ} ((b : A) × Eq {ℓ} A a b) (a , rfl) (a , rfl)) e refl
+alone A a e = Eq.no_confusion {ℓ, ℓ} A a (Id {ℓ} (Id {ℓ} ((b : A) × Eq {ℓ} A a b) (a , rfl) (a , rfl)) e refl) (a , rfl) (a , rfl) e (λ α. α)
+
+data S¹ : Type 0 where
+  base : S¹
+  loop : (i : 𝕀) → S¹ [ i = 0 ↦ base | i = 1 ↦ base ]
+
+data Over : S¹ → Type 0 where
+  pt : Over base
+  mk : (x : S¹) → Over x → Over x
+
+abbrev pt-not-mk : (p : Over base) → Id ((x : S¹) × Over x) (base , pt) (base , mk base p) → (R : Type 0) → R
+pt-not-mk p e R = Over.no_confusion {0} R (base , pt) (base , mk base p) e
+
+-- two indices, the second over the first
+data Last : (n : ℕ) → Vec ℕ n → Type 0 where
+  one : (x : ℕ) → Last (suc zero) (cons x nil)
+  more : (n : ℕ) (v : Vec ℕ n) (x : ℕ) → Last n v → Last (suc n) (cons x v)
+
+abbrev ones : (x y : ℕ) → Id ((n : ℕ) × (v : Vec ℕ n) × Last n v) (suc zero , cons x nil , one x) (suc zero , cons y nil , one y) → Id ℕ x y
+ones x y e = Last.no_confusion {0} (Id ℕ x y) (suc zero , cons x nil , one x) (suc zero , cons y nil , one y) e (λ e₁ α. e₁)
+
+-- a recursive field that is a function
+data Acc (A : Type 0) (R : A → A → Type 0) : A → Type 0 where
+  acc : (x : A) → ((y : A) → R y x → Acc A R y) → Acc A R x
+
+abbrev points : (A : Type 0) (R : A → A → Type 0) (x : A) (f : (y : A) → R y x → Acc A R y) (y : A) (g : (z : A) → R z y → Acc A R z) → Id ((x : A) × Acc A R x) (x , acc x f) (y , acc y g) → Id A x y
+points A R x f y g e = Acc.no_confusion {0} A R (Id A x y) (x , acc x f) (y , acc y g) e (λ e₁ e₂ α. e₁)
+
+-- a sort with no index in one block with a sort that has one: its equations are between its elements
+mutual
+  data Tree : Type 0 where
+    node : (n : ℕ) → Forest n → Tree
+  data Forest : ℕ → Type 0 where
+    none : Forest zero
+    more-trees : (n : ℕ) → Tree → Forest n → Forest (suc n)
+
+abbrev widths : (n : ℕ) (f : Forest n) (m : ℕ) (g : Forest m) → Id Tree (node n f) (node m g) → Id ℕ n m
+widths n f m g e = Tree.no_confusion {0} (Id ℕ n m) (node n f) (node m g) e (λ e₁ e₂ α. e₁)
+
+abbrev none-not-more : (n : ℕ) (t : Tree) (f : Forest n) → Id ((n : ℕ) × Forest n) (zero , none) (suc n , more-trees n t f) → (R : Type 0) → R
+none-not-more n t f e R = Forest.no_confusion {0} R (zero , none) (suc n , more-trees n t f) e

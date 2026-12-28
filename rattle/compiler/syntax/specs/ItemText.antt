@@ -23,6 +23,7 @@ ends_in_semicolon =
     next "use"
     or next "type"
     or next "static"
+    or next "ghost"
     or next "const" and (second_is Identifier or second "_")
 
 abbrev pub at_function : Test
@@ -30,6 +31,10 @@ at_function = next "fn" and second_is Identifier
 
 abbrev pub precedes_type : Test
 precedes_type = next "->" or next "::" or next "&" or next "&&" or next "mut" or next "const"
+
+-- A bound must start after these. No clause can, so a name there is a bound, even `spec`.
+abbrev pub precedes_bound : Test
+precedes_bound = next "impl" or next "dyn" or next ":" or next "+" or next "?"
 
 -- The part of the item that follows the next tree.
 abbrev pub next_part : Part → Input → Part
@@ -42,9 +47,13 @@ next_part Part.Header input = if at_function input then Part.Signature else Part
 next_part Part.Signature input =
     if at_clause input then Part.Clause
     else if precedes_type input then Part.BeforeType
+    else if precedes_bound input then Part.BeforeBound
     else Part.Signature
 next_part Part.BeforeType input =
-    if (precedes_type or at Lifetime) input then Part.BeforeType else Part.Signature
+    if precedes_bound input then Part.BeforeBound
+    else if (precedes_type or at Lifetime) input then Part.BeforeType
+    else Part.Signature
+next_part Part.BeforeBound input = if precedes_bound input then Part.BeforeBound else Part.Signature
 next_part Part.Clause input = if next "{" input then Part.Signature else Part.Clause
 next_part Part.ToSemicolon input = Part.ToSemicolon
 

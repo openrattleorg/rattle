@@ -24,6 +24,7 @@ use crate::ast::*;
 use crate::build::{self as b, Bind, Blank, LamBind, LetBind, Node, NodeSort, TuplePattern, Var};
 use crate::cst::{self, Cst, DeclId, ExprId, Item};
 use crate::fixity::{self, OpId, OpInfo, SeqItem};
+use crate::lookup::Lookup;
 use crate::message::{OwnScope, WhyNot};
 use crate::session::entry::{BoundBy, LeafForm, Lent, PatternVariable};
 use crate::session::tree::Link;
@@ -288,7 +289,7 @@ mod optable;
 mod shown;
 pub(crate) mod term_names;
 mod unbound;
-use layers::{Came, Clash, FILE, Frames, HEADER, Hiddens, Lines, Meant, Pendings};
+use layers::{Came, Clash, FILE, Frames, HEADER, HiddenAt, Hiddens, Lines, Meant, Pendings};
 use means::{Begins, ByTheTree, Dotted};
 use optable::OpIndex;
 
@@ -307,6 +308,7 @@ struct OpsHere<'s, 't> {
     locals: &'s Locals<'t>,
     pending: &'s Pendings,
     frames: &'s Frames<'s>,
+    hidden: &'s Hiddens,
     opened: &'s [Opened],
     /// the operators that this sequence has written behind a module
     qualified: &'s [ops::Qualified],
@@ -315,7 +317,7 @@ struct OpsHere<'s, 't> {
     toks: &'s Tokens,
     file: FileId,
     /// the operator last asked for, with its binding: the scope cannot change while this view borrows it
-    last: std::cell::RefCell<Option<(OpId, Winner<'s, 't>)>>,
+    last: std::cell::RefCell<Option<(OpId, Lookup<Winner<'s, 't>>)>>,
 }
 
 /// The binding an operator name resolves to at a point.
@@ -328,35 +330,76 @@ enum Winner<'s, 't> {
 
 impl<'s, 't> OpsHere<'s, 't> {
     /// What the operator denotes here ([`OpsHere::look_up`], kept for the next call that asks the same).
-    fn winner(&self, op: OpId) -> Winner<'s, 't> {
+    fn found(&self, op: OpId) -> Lookup<Winner<'s, 't>> {
         let last = self.last.take().filter(|(asked, _)| *asked == op);
         let found = last.map_or_else(|| self.look_up(op), |it| it.1);
         *self.last.borrow_mut() = Some((op, found.clone()));
         found
     }
 
+    /// [`Self::found`], of an operator that can be used here.
+    fn winner(&self, op: OpId) -> Winner<'s, 't> {
+        match self.found(op) {
+            Lookup::One(it) => it,
+            Lookup::Barred => panic!(
+                "antt reads `{}` here as an operator that can be used, and it is barred",
+                self.index.name(op)
+            ),
+            Lookup::Nothing | Lookup::Several => panic!(
+                "antt's list of operators in scope offered `{}` here, but no local, declaration or import binds it, or its imports are ambiguous",
+                self.index.name(op)
+            ),
+        }
+    }
+
     /// Found layer by layer, in the order in which a name of that spelling is looked up: the locals
     /// (only those below the watermark), then the pending members, then the frames, nearest first. It is
     /// not taken on the index's word: the index says which spellings are operators here, never what
-    /// one of them denotes.
-    fn look_up(&self, op: OpId) -> Winner<'s, 't> {
+    /// one of them denotes. What no binder has taken is barred where its name would be refused ([`Scoper::refuse_hidden`]), or where a nearer module has the name.
+    fn look_up(&self, op: OpId) -> Lookup<Winner<'s, 't>> {
         let name = self.index.name(op);
         if let Some((slot, l)) = self
             .locals
             .lookup_among(name, self.watermark.get() as usize)
         {
-            Winner::Local(slot, l)
+            Lookup::One(Winner::Local(slot, l))
+        } else if self.hidden.hides(name, self.frames) {
+            Lookup::Barred
         } else if let Some(p) = self.pending.named(name).next_back() {
-            Winner::Pending(p)
+            Lookup::One(Winner::Pending(p))
+        } else if self.frames.below(name).is_some() {
+            Lookup::Barred
         } else {
-            // (a nearer module may have the name: then the use is refused)
-            let v = (self.frames.means(name))
-                .or_else(|| self.frames.means_past(name, true))
-                .filter(|v| !matches!(*v.it, Visible::Ambiguous(_)));
-            Winner::Block(v.unwrap_or_else(|| {
-                panic!("antt's list of operators in scope offered `{name}` here, but no local, declaration or import binds it, or its imports are ambiguous")
-            }))
+            let usable = |v: &Meant<'_>| !matches!(*v.it, Visible::Ambiguous(_));
+            match self.frames.means(name).filter(usable) {
+                Some(it) => Lookup::One(Winner::Block(it)),
+                None if (self.frames.means_past(name, true)).is_some_and(|v| usable(&v)) => {
+                    Lookup::Barred
+                }
+                // (it is the file's, and is named further down)
+                None if self.hidden.offered(name).is_some() => Lookup::Barred,
+                None => Lookup::Nothing,
+            }
         }
+    }
+
+    /// The fixities of an operator that is barred: the one that its declaration has, or else that of what it would mean here. Several only where globs offer it with several.
+    fn barred_fixities(&self, name: &str) -> Vec<Fixity> {
+        let its_own = if let Some((_, at)) = self.hidden.blocks(name)
+            && let Some(declared) = at.declared
+        {
+            self.frames.fixity(declared, name)
+        } else if let Some(it) =
+            (self.frames.means(name)).or_else(|| self.frames.means_past(name, true))
+        {
+            self.frames.fixity_of(&it, name)
+        } else {
+            match (self.frames.fixity(FILE, name), self.hidden.offered(name)) {
+                (None, Some(offered)) => return offered.fixities.clone(),
+                (its_own, _) => its_own,
+            }
+        };
+        its_own.into_iter().collect()
     }
 
     /// Where the operator was declared, for the resolution table: one site, or one per
@@ -505,7 +548,43 @@ impl fixity::Operators for OpsHere<'_, '_> {
     fn fixity(&self, op: OpId) -> Option<Fixity> {
         match self.qualified(op) {
             Some(it) => it.info.fixity,
-            None => self.fixity_of(op, &self.winner(op)),
+            None => match self.found(op) {
+                Lookup::Barred => match self.barred_fixities(self.index.name(op))[..] {
+                    [fixity] => Some(fixity),
+                    _ => None,
+                },
+                _ => self.fixity_of(op, &self.winner(op)),
+            },
+        }
+    }
+
+    fn barred(&self, op: OpId) -> bool {
+        self.qualified(op).is_none() && matches!(self.found(op), Lookup::Barred)
+    }
+
+    fn fixities(&self, op: OpId) -> Vec<Fixity> {
+        match self.barred(op) {
+            true => self.barred_fixities(self.index.name(op)),
+            false => self.fixity(op).into_iter().collect(),
+        }
+    }
+
+    /// The block that hides `barred` is a `where` block, and `op` is declared in it, or in one within: the text that hides the one says what is read in its place.
+    fn pays(&self, op: OpId, barred: OpId) -> bool {
+        let Some((Hidden::OwnWhere | Hidden::SiblingsWhere, at)) =
+            self.hidden.blocks(self.index.name(barred))
+        else {
+            return false;
+        };
+        if self.qualified(op).is_some() {
+            return false;
+        }
+        match self.found(op) {
+            Lookup::One(Winner::Pending(p)) => p.frame >= at.hidden,
+            Lookup::One(Winner::Block(it)) => {
+                matches!(*it.it, Visible::Where(_)) && it.at >= at.hidden
+            }
+            _ => false,
         }
     }
 
@@ -966,6 +1045,10 @@ pub struct Scoper<'a, 't> {
     heads: Arc<crate::session::tree::Heads>,
     /// the first names of the header's `use` paths that were read among the libraries and are not written behind `package.` ([`Self::check_fresh`])
     read_as_libraries: Vec<Unmarked<'static>>,
+    /// modules brought into the header by a glob alone: unmarked spelling -> glob's shown path
+    glob_modules: TextMap<String, String>,
+    /// items brought into the header by a glob alone: unmarked spelling -> glob's shown path
+    glob_items: TextMap<String, String>,
     /// the first names of those that are written behind `package.`
     behind_package: Vec<Unmarked<'static>>,
     /// the budget of the thread this scoper runs on ([`Scoper::new`]). Every cycle of
@@ -1446,6 +1529,8 @@ impl<'a, 't> Scoper<'a, 't> {
             libraries: None,
             heads: Default::default(),
             read_as_libraries: Vec::new(),
+            glob_modules: TextMap::default(),
+            glob_items: TextMap::default(),
             behind_package: Vec::new(),
             stack,
             in_private: false,

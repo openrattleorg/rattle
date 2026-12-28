@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+//! A long-running task that belongs to one component: a timer, a socket
+//! listener, a sync loop. It lives exactly as long as the component keeps
+//! its `Coroutine`, takes messages from anyone holding a `Handle`, and
+//! writes signals only through the component.
+//!
+//! Owns: the task's future, its inbox and its queue of writes. Never
+//! absorbs: an executor or a clock; the renderer polls with its own task
+//! context, as for a resource, and a timer is a message sent by whatever
+//! keeps time. Tested in `tests/coroutine.rt`.
+//!
+//! Cancelling is dropping: the future is dropped, a `Handle` then refuses
+//! messages, a `Writer` (even one the task gave away) refuses writes, and
+//! writes queued but not yet applied are thrown away. No write from a
+//! cancelled task reaches the view.
+
+use crate::reactive::{Error, Reactive};
+use crate::signals::Signal;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll, Waker};
+
+struct Channel<M> {
+    queue: VecDeque<M>,
+    waker: Option<Waker>,
+}
+
+type Writes<T> = RefCell<Vec<(Signal, T)>>;
+
+/// The task's side of its messages.
+pub struct Inbox<M> {
+    channel: Rc<RefCell<Channel<M>>>,
+}
+
+impl<M> Inbox<M> {
+    /// The next message, in the order they were sent. Waits while there
+    /// is none.
+    pub fn next(&mut self) -> Next<'_, M> {
+        Next { inbox: self }
+    }
+
+    /// The next message if one is waiting.
+    pub fn try_next(&mut self) -> Option<M> {
+        self.channel.borrow_mut().queue.pop_front()
+    }
+}
+
+/// The future of `Inbox::next`.
+pub struct Next<'a, M> {
+    inbox: &'a mut Inbox<M>,
+}
+
+impl<M> Future for Next<'_, M> {
+    type Output = M;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<M> {
+        let mut channel = self.inbox.channel.borrow_mut();
+        match channel.queue.pop_front() {
+            Some(message) => Poll::Ready(message),
+            None => {
+                channel.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Sends messages to a coroutine. Clone it and give it to other
+/// components; it does not keep the coroutine alive.
+pub struct Handle<M> {
+    channel: Weak<RefCell<Channel<M>>>,
+}
+
+impl<M> Clone for Handle<M> {
+    fn clone(&self) -> Self {
+        Handle { channel: Weak::clone(&self.channel) }
+    }
+}
+
+impl<M> Handle<M> {
+    /// Queues the message and wakes the task. Once the coroutine is gone
+    /// the message is given back.
+    pub fn send(&self, message: M) -> Result<(), M> {
+        let Some(channel) = self.channel.upgrade() else {
+            return Err(message);
+        };
+        let waker = {
+            let mut channel = channel.borrow_mut();
+            channel.queue.push_back(message);
+            channel.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+
+    /// Whether the coroutine still exists.
+    pub fn is_open(&self) -> bool {
+        self.channel.strong_count() > 0
+    }
+}
+
+/// Writes signals from the task. A write is queued until the component
+/// calls `Coroutine::apply`, so it lands between renders, never inside
+/// one.
+pub struct Writer<T> {
+    writes: Weak<Writes<T>>,
+}
+
+impl<T> Clone for Writer<T> {
+    fn clone(&self) -> Self {
+        Writer { writes: Weak::clone(&self.writes) }
+    }
+}
+
+impl<T> Writer<T> {
+    /// Queues a write. Returns false, and drops the value, once the
+    /// coroutine is gone.
+    pub fn set(&self, signal: Signal, value: T) -> bool {
+        let Some(writes) = self.writes.upgrade() else {
+            return false;
+        };
+        writes.borrow_mut().push((signal, value));
+        true
+    }
+}
+
+type Task = Pin<Box<dyn Future<Output = ()>>>;
+
+/// Keep with the component. Dropping it cancels the task.
+pub struct Coroutine<M, T> {
+    // Dropped first: the task may hold the inbox and writers.
+    task: Option<Task>,
+    channel: Rc<RefCell<Channel<M>>>,
+    writes: Rc<Writes<T>>,
+}
+
+impl<M: 'static, T: 'static> Coroutine<M, T> {
+    /// Builds the task from its inbox and a writer. It first runs at the
+    /// first `poll`.
+    pub fn start<F: Future<Output = ()> + 'static>(body: impl FnOnce(Inbox<M>, Writer<T>) -> F) -> Self {
+        let channel = Rc::new(RefCell::new(Channel { queue: VecDeque::new(), waker: None }));
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let inbox = Inbox { channel: Rc::clone(&channel) };
+        let writer = Writer { writes: Rc::downgrade(&writes) };
+        Coroutine { task: Some(Box::pin(body(inbox, writer))), channel, writes }
+    }
+}
+
+impl<M, T> Coroutine<M, T> {
+    /// A handle for sending messages.
+    pub fn handle(&self) -> Handle<M> {
+        Handle { channel: Rc::downgrade(&self.channel) }
+    }
+
+    /// Runs the task until it waits. Returns true once it has finished.
+    /// The renderer calls it when the waker it passed is woken.
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(task) = &mut self.task else {
+            return true;
+        };
+        if task.as_mut().poll(cx).is_pending() {
+            return false;
+        }
+        self.task = None;
+        true
+    }
+
+    /// Whether the task has not finished.
+    pub fn is_running(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// Applies the queued writes in order and returns how many there
+    /// were. On an error the writes after the failing one stay queued.
+    pub fn apply(&mut self, graph: &mut Reactive<T>) -> Result<usize, Error>
+    where
+        T: PartialEq,
+    {
+        let mut applied = 0;
+        loop {
+            let next = {
+                let mut writes = self.writes.borrow_mut();
+                if writes.is_empty() {
+                    return Ok(applied);
+                }
+                writes.remove(0)
+            };
+            graph.set(next.0, next.1)?;
+            applied += 1;
+        }
+    }
+}
+
+impl<M, T> Drop for Coroutine<M, T> {
+    fn drop(&mut self) {
+        self.task = None;
+        self.writes.borrow_mut().clear();
+        self.channel.borrow_mut().queue.clear();
+    }
+}

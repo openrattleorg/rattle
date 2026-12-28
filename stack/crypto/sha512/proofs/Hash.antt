@@ -1,0 +1,135 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `State512::finish`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Hash {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.sha512.crate.needs {𝓁} as needs
+from Rattle.sha512.crate.proofs.Compress {𝓁} use next
+from Rattle.sha512.crate.proofs.Fips use read
+from Rattle.sha512.crate.proofs.Message use
+    bytes-is, finish-is, length-is, mark, no-zeros, one-block, pad-one, pad-two, two-blocks, write-in, write-word
+from Rattle.sha512.specs use bytes, compress, digest, hash_blocks, pad_with
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_copies
+from Rattle.core.specs.Numbers.Bits use big_endian
+from native.List use
+    drop, get_or, length, length-append, length-drop, length-replicate, length-set, length-take_of_le, lengths,
+    replicate, set, take, take_of_length-le
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The bytes of word i of the hash value go to bytes 8i to 8i + 7 of the digest.
+pub impl-State512-finish-loop-i-preserved : needs.impl-State512-finish-loop-i-preserved-goal
+impl-State512-finish-loop-i-preserved known =
+    let h = known.borrow-compress512-2.new in
+    let i = known.loop-i.i in
+    let lt : i < 8 = known.loop-i-test.is in
+    let len : length h ≡ 8 = known.ranges-returned-self-state.self-state-length in
+    let value : known.element-self-state.value ≡ get_or h i 0 =
+        sym (read h i _ (omega (len, lt)) known.element-self-state.is) in
+    let word : known.checked_subslice-4.result.new ≡ bytes (get_or h i 0) =
+        known.copy_from_slice-2.ensures.value ∙ known.to_be_bytes-2.ensures.value
+        ∙ bytes-is known.element-self-state.value ∙ ap bytes value in
+    rw (next known.target i known.wide_words.address_space (omega (lt)))
+      (write-word h known.loop-i.out known.borrow-checked_subslice-4.new _ i len lt known.loop-i.invariant word
+        known.checked_subslice-4.ensures.picks.1)
+
+-- The last one or two blocks are the bytes in the buffer padded for the length of the message (5.1.2), and the
+-- digest is the hash value after them.
+pub impl-State512-finish-returns : needs.impl-State512-finish-returns-goal
+impl-State512-finish-returns known H m holds =
+    let S0 = known.args.self.state in
+    let B0 = known.args.self.buf in
+    let u = known.args.self.used in
+    let R = take u B0 in
+    let l = 8 * known.args.self.len in
+    let BE = bytes (l / 2 ^ 64 % 2 ^ 64) ++ bytes (l % 2 ^ 64) in
+    let T = pad_with R l in
+    let lenB0 : length B0 ≡ 128 = known.ranges.self-buf-length in
+    let small : u < 128 = omega (holds.1) in
+    let lenR : length R ≡ u = length-take_of_le u B0 (omega (lenB0, small)) in
+    let bits : known.mul-bitlen.result ≡ l = omega (known.mul-bitlen.ensures.value) in
+    let lenBE : length BE ≡ 16 = grind (lengths) in
+    -- The buffer after its zeros, and after the length.
+    let state2 = known.if-used-gt112.self-state in
+    let buf2 = known.if-used-gt112.self-buf in
+    let used2 = known.if-used-gt112.self-used in
+    let lenbuf2 : length buf2 ≡ 128 = known.ranges-if-used-gt112.self-buf-length in
+    let up : used2 ≤ 112 = known.checked_subslice-2.ensures.fits.0 in
+    let part2 : length (drop used2 (take 112 buf2)) ≡ 112 - used2 =
+        length-drop used2 (take 112 buf2) ∙ ap (◌- used2) (length-take_of_le 112 buf2 (omega lenbuf2)) in
+    let zeros2 : known.checked_subslice-2.result.new ≡ replicate (112 - used2) 0 =
+        equal_copies _ _ known.fill-2.ensures.value
+        ∙ ap (λ p. replicate (length p) 0) known.checked_subslice-2.ensures.picks.0
+        ∙ ap (λ k. replicate k 0) part2 in
+    let Z2 : List ℕ = replicate (112 - used2) 0 in
+    let zlen : length Z2 ≡ 112 - used2 = length-replicate (112 - used2) 0 in
+    let to112 : used2 + length Z2 ≡ 112 = omega (zlen, up) in
+    let B3 = known.borrow-checked_subslice-2.new in
+    let front3 : take 112 B3 ≡ take used2 buf2 ++ replicate (112 - used2) 0 =
+        ap (take 112) (known.checked_subslice-2.ensures.picks.1
+          ∙ ap (λ p. (take used2 (take 112 buf2) ++ p) ++ drop 112 buf2) zeros2)
+        ∙ ap (λ k. take k ((take used2 (take k buf2) ++ Z2) ++ drop k buf2)) (sym to112)
+        ∙ write-in buf2 Z2 used2 (omega (to112, lenbuf2)) in
+    let B4 = known.borrow-checked_subslice-3.new in
+    let block4 : B4 ≡ (take used2 buf2 ++ replicate (112 - used2) 0) ++ BE =
+        known.checked_subslice-3.ensures.picks.1
+        ∙ ap (λ p. take 112 B3 ++ p)
+            (known.copy_from_slice.ensures.value ∙ known.to_be_bytes.ensures.value ∙ ap (big_endian 16) bits
+              ∙ length-is l)
+        ∙ ap (◌++ BE) front3 in
+    let last : compress state2 B4 ≡ hash_blocks S0 T (length T / 128) =
+      elim known.if-used-gt112.branch [
+        | inl way ↦
+            let B1 = set B0 u 128 in
+            let B2 = way.borrow-checked_subslice.new in
+            let lenB1 : length B1 ≡ 128 = length-set B0 u 128 ∙ lenB0 in
+            let part1 : length (drop (u + 1) B1) ≡ 127 - u = length-drop (u + 1) B1 ∙ omega (lenB1) in
+            let zeros1 : way.checked_subslice.result.new ≡ replicate (127 - u) 0 =
+                equal_copies _ _ way.fill.ensures.value
+                ∙ ap (λ p. replicate (length p) 0) way.checked_subslice.ensures.picks.0
+                ∙ ap (λ k. replicate k 0) part1 in
+            let B2-is : B2 ≡ (R ++ [ 128 ]) ++ replicate (127 - u) 0 =
+                way.checked_subslice.ensures.picks.1
+                ∙ ap (λ p. take (u + 1) B1 ++ p) zeros1
+                ∙ ap (◌++ replicate (127 - u) 0) (mark B0 u (omega (lenB0, small))) in
+            let lenB2 : length ((R ++ [ 128 ]) ++ replicate (127 - u) 0) ≡ 128 =
+                grind (lengths, lenR, small, way.if-used-gt112.is) in
+            let B4-is : B4 ≡ replicate 112 0 ++ BE =
+                block4 ∙ ap (λ k. (take k buf2 ++ replicate (112 - k) 0) ++ BE) way.self-used-is in
+            let padded : T ≡ ((R ++ [ 128 ]) ++ replicate (127 - u) 0) ++ (replicate 112 0 ++ BE) =
+                pad-two R l (omega (lenR, way.if-used-gt112.is)) (omega (lenR, small))
+                ∙ ap (λ k. ((R ++ [ 128 ]) ++ replicate (127 - k) 0) ++ (replicate 112 0 ++ BE)) lenR in
+            ap (λ s. compress s B4) (way.self-state-is ∙ way.compress512.ensures.value ∙ ap (compress S0) B2-is)
+            ∙ ap (compress (compress S0 ((R ++ [ 128 ]) ++ replicate (127 - u) 0))) B4-is
+            ∙ sym (two-blocks S0 ((R ++ [ 128 ]) ++ replicate (127 - u) 0) (replicate 112 0 ++ BE) lenB2
+                (grind (lengths, lenBE)))
+            ∙ ap (λ P. hash_blocks S0 P (length P / 128)) (sym padded)
+        | inr way ↦
+            let fewer : 112 - (u + 1) ≡ 111 - u = omega in
+            let B4-is : B4 ≡ ((R ++ [ 128 ]) ++ replicate (111 - u) 0) ++ BE =
+                block4
+                ∙ ap (λ b. (take used2 b ++ replicate (112 - used2) 0) ++ BE) way.self-buf-is
+                ∙ ap (λ k. (take k (set B0 u 128) ++ replicate (112 - k) 0) ++ BE) way.self-used-is
+                ∙ ap (λ x. (x ++ replicate (112 - (u + 1)) 0) ++ BE) (mark B0 u (omega (lenB0, small)))
+                ∙ ap (λ k. ((R ++ [ 128 ]) ++ replicate k 0) ++ BE) fewer in
+            let padded : T ≡ ((R ++ [ 128 ]) ++ replicate (111 - u) 0) ++ BE =
+                pad-one R l (omega (lenR, way.if-used-gt112.is))
+                ∙ ap (λ k. ((R ++ [ 128 ]) ++ replicate (111 - k) 0) ++ BE) lenR in
+            let lenT : length T ≡ 128 = ap length padded ∙ grind (lengths, lenR, lenBE, small, way.if-used-gt112.is) in
+            ap (λ s. compress s B4) way.self-state-is
+            ∙ ap (compress S0) (B4-is ∙ sym padded)
+            ∙ sym (one-block S0 T lenT)
+      ] in
+    let S3 = known.borrow-compress512-2.new in
+    let at-end : known.loop-i.i ≡ 8 = omega (known.loop-i-test.is, known.loop-i.is-between) in
+    known.loop-i.invariant
+    ∙ ap (λ k. digest (take k S3) ++ replicate (64 - 8 * k) 0) at-end
+    ∙ no-zeros (digest (take 8 S3))
+    ∙ ap digest (take_of_length-le S3 {i = 8} (omega (known.ranges-returned-self-state.self-state-length)))
+    ∙ ap digest (known.compress512-2.ensures.value ∙ last)
+    ∙ sym (finish-is H m S0 B0 u known.args.self.len holds)

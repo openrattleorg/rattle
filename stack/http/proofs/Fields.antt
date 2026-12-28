@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Fields ⦃this_target : ThisTarget⦄ where
+
+from Rattle.head.crate.needs use field_line-returns-goal, field_lines-returns-goal, field_lines-returns-then-crlf_at-goal
+from Rattle.head.specs.FieldLines use fields_of, fields_of_append, lines_done, lines_more, prepend
+from Rattle.head.specs.FieldLine use field_line_of, field_of
+from Rattle.head.specs.Grammar use Field
+from Rattle.head.specs.Grammar use crlf, is_field_byte, is_tchar
+from Rattle.head.specs.Reading use field_line as read_field_line, trimmed
+from Rattle.head.specs.Scan use count
+from native.List use drop, length, length-drop, length-take, take
+from Rattle.head.types use Line
+from std.Path use ap, subst, sym, ◌∙◌
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Option use none, some
+-- the imports above
+
+-- the field that a line stands for
+abbrev decode : (T : List ℕ) (l : Line) → Field
+decode T l = field_of T l.start l.name_end l.value_start l.value_end
+
+pub field_line-returns {𝓁} : field_line-returns-goal {𝓁}
+field_line-returns known p is =
+    let T = known.args.text.now in
+    let at = known.args.at in
+    let ne = known.tchar_end-name_end.result in
+    let body = known.body.result in
+    let end = known.field_end-end.result in
+    let r = known.trim-first.result in
+    let c : ne ≡ at + count is_tchar (drop at T) = known.tchar_end-name_end.ensures.value in
+    let above : at < ne = omega only (c, known.if-name_end-at.is) in
+    let colon = rw known.if-not-byte_at.is at known.byte_at.ensures.value in
+    let end_is : end ≡ ne + 1 + count is_field_byte (drop (ne + 1) T) =
+        rw (known.body.is) at known.field_end-end.ensures.value in
+    let crlf = rw known.if-not-crlf_at.is at known.crlf_at.ensures.value in
+    let picked : known.checked_subslice.result.now ≡ drop (ne + 1) (take end T) =
+        rw known.body.is at known.checked_subslice.ensures.picks in
+    let trim = rw picked at known.trim-first.ensures.value in
+    let low : r.0 ≤ r.1 = known.trim-first.ensures.unnamed-2 in
+    let high : r.1 ≤ length (drop (ne + 1) (take end T)) = rw picked at known.trim-first.ensures.unnamed-3 in
+    let len_end : end + 2 ≤ length T = known.crlf_at.ensures.unnamed-2 known.if-not-crlf_at.is in
+    let small : r.1 ≤ end - (ne + 1) =
+        omega only (high, length-drop (ne + 1) (take end T), length-take end T, len_end) in
+    let name_end_eq : p.0.name_end ≡ ne = cc only is in
+    let vs_eq : p.0.value_start ≡ body + r.0 = cc only is in
+    let ve_eq : p.0.value_end ≡ body + r.1 = cc only is in
+    let next_eq : p.1 ≡ end + 2 = cc only is in
+    rw (name_end_eq, vs_eq, ve_eq, next_eq)
+      (field_line_of T at ne end r.0 r.1 (body + r.0) (body + r.1) above c colon end_is crlf trim low small
+        (omega only known.body.is) (omega only known.body.is))
+
+pub field_lines-returns-then-crlf_at {𝓁} : field_lines-returns-then-crlf_at-goal {𝓁}
+field_lines-returns-then-crlf_at known used is =
+    let T = known.args.text.now in
+    let at = known.args.at in
+    let empty = rw known.if-crlf_at.is at known.crlf_at.ensures.value in
+    let same : used ≡ at + 2 = cc only is in
+    rw same (lines_done known.args.most (drop at T) (drop (at + 2) T) _ _ empty (ap (λ v. fields_of v (decode T)) known.end-fields))
+
+pub field_lines-returns {𝓁} : field_lines-returns-goal {𝓁}
+unfolding fields_of
+field_lines-returns known used is =
+    let T = known.args.text.now in
+    let at = known.args.at in
+    let none = rw known.if-crlf_at.is at known.crlf_at.ensures.value in
+    let q = known.in-Some.field-0 in
+    let line = known.field_line-line.ensures.value q known.in-Some.is in
+    let later = known.field_lines.ensures.value used is in
+    let pushed : fields_of known.borrow-push.new (decode T) ≡ fields_of known.args.fields.old (decode T) ++ [ field_of T q.0.start q.0.name_end q.0.value_start q.0.value_end ] =
+        ap (λ v. fields_of v (decode T)) known.push.ensures.value ∙ fields_of_append known.args.fields.old [ q.0 ] (decode T) in
+    let st : q.0.start ≡ at = known.field_line-line.ensures.unnamed-2 q known.in-Some.is in
+    let more : known.args.most ≡ suc (known.args.most - 1) = omega only known.if-most-eq0.is in
+    rw more (lines_more (known.args.most - 1) (drop at T) (drop q.1 T) (drop used T) _ _ _ none line (rw (rw st at pushed) at later))

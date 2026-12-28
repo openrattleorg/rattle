@@ -20,19 +20,29 @@ const DYNSYM_INDEX: u16 = 2;
 
 const DYNSTR_INDEX: u16 = 5;
 
-const STRTAB_INDEX: u16 = 14;
+pub const SYMTAB_INDEX: u16 = 13;
+
+pub const STRTAB_INDEX: u16 = 14;
 
 pub const SHSTRTAB_INDEX: u16 = 15;
 
-pub const SECTION_COUNT: u16 = 16;
+/// The sections that every executable has.
+const NAMED_COUNT: u16 = 16;
+
+/// Headers left empty, `SHT_NULL`, for the three sections of a debug build's line tables, which
+/// `lines.rt` fills in. So the header table has one size and one place whether or not the build has
+/// line tables, and the first page, which a segment loads, is the same.
+pub const DEBUG_COUNT: u16 = 3;
+
+pub const SECTION_COUNT: u16 = NAMED_COUNT + DEBUG_COUNT;
 
 /// Our own sections follow `.dynstr`, in order.
 pub fn index_of(section: Section) -> u16 {
     DYNSTR_INDEX + 1 + section as u8 as u16
 }
 
-/// Every section. The last one holds their names, and starts out empty.
-fn sections(sizes: &Sizes, symbols: &SymbolTable) -> [Header; SECTION_COUNT as usize] {
+/// Every section that has a header of its own. The last one holds their names, and starts out empty.
+fn sections(sizes: &Sizes, symbols: &SymbolTable) -> [Header; NAMED_COUNT as usize] {
     let page = PAGE_BYTES;
     let writable = SHF_ALLOC | SHF_WRITE;
     let executable = SHF_ALLOC | SHF_EXECINSTR;
@@ -143,7 +153,7 @@ impl Header {
     }
 }
 
-/// The end of the file: the sections' names, and then their headers.
+/// The end of the file: the sections' names, and then their headers, the empty ones last.
 #[derive(Drop)]
 pub struct SectionTable {
     names: Vec<u8>,
@@ -169,6 +179,7 @@ impl SectionTable {
             }
             section.write(name_offset, &mut headers);
         }
+        headers.extend_from_slice(&[0; DEBUG_COUNT as usize * SECTION_BYTES as usize]);
 
         // The headers are aligned to 8 bytes.
         let padding = names_end.wrapping_neg() % 8;

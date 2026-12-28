@@ -1,0 +1,55 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Taking off one prefix or suffix, or both, when the text has it. `strip_prefix` and `strip_suffix` say whether it
+//! had.
+
+use super::RefStr;
+use super::pattern::Pattern;
+
+impl<'a> RefStr<'a> {
+    /// The text after the prefix, or all of it if it doesn't start with one.
+    pub fn trim_prefix<P: Pattern>(self, pattern: P) -> &'a str
+        ensures {
+            ((len : ℕ) × P-Pattern.prefix_gives pattern self.now (Some len) × (result.now ≡ drop len self.now))
+            ⊎ (P-Pattern.prefix_gives pattern self.now None × (result.now ≡ self.now))
+        }
+    {
+        match self.strip_prefix(pattern) {
+            Some(rest) => rest,
+            None => self,
+        }
+    }
+
+    /// The text before the suffix, or all of it if it doesn't end with one.
+    pub fn trim_suffix<P: Pattern>(self, pattern: P) -> &'a str
+        ensures {
+            ((len : ℕ) × P-Pattern.suffix_gives pattern self.now (Some len)
+                × (result.now ≡ specs.pattern.drop_last len self.now))
+            ⊎ (P-Pattern.suffix_gives pattern self.now None × (result.now ≡ self.now))
+        }
+    {
+        match self.strip_suffix(pattern) {
+            Some(rest) => rest,
+            None => self,
+        }
+    }
+
+    /// The text between a prefix and a suffix. The suffix is looked for after the prefix, so they can't overlap.
+    pub fn strip_circumfix<P: Pattern, S: Pattern>(self, prefix: P, suffix: S) -> Option<&'a str>
+        ensures {
+            elim result [
+              | Some middle ↦
+                  (start : ℕ) × (end : ℕ) × P-Pattern.prefix_gives prefix self.now (Some start)
+                  × S-Pattern.suffix_gives suffix (drop start self.now) (Some end)
+                  × (middle.now ≡ specs.pattern.drop_last end (drop start self.now))
+              | None ↦
+                  P-Pattern.prefix_gives prefix self.now None
+                  ⊎ ((start : ℕ) × P-Pattern.prefix_gives prefix self.now (Some start)
+                      × S-Pattern.suffix_gives suffix (drop start self.now) None)
+            ]
+        }
+    {
+        self.strip_prefix(prefix)?.strip_suffix(suffix)
+    }
+}

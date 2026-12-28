@@ -1,0 +1,446 @@
+#![dialect(Rust)]
+
+//! The reader of a request head: where its parts are, or `None`. It keeps to the grammar of
+//! `rattle/examples/http` and refuses more than the grammar does, and `proofs/` shows it.
+
+ghost { from native.List use drop, take };
+ghost { from std.List use reverse };
+ghost { from Rattle.head.specs.Scan use count };
+ghost { from Rattle.head.specs.Reading use after, digit as read_digit, version };
+ghost { from Rattle.head.specs.Grammar use crlf };
+ghost { from std.Bool use cond };
+ghost { from Rattle.head.specs.Reading use field_line as read_field_line, trimmed };
+ghost { from Rattle.head.specs.FieldLine use field_of };
+ghost { from Rattle.head.specs.Host use is_host_value as hvalue };
+ghost { from Rattle.head.specs.HostRule use all_ok, line_ok };
+ghost { from Rattle.head.specs.HeadReads use head_of };
+ghost { from Rattle.head.specs.Requests use request };
+ghost { from Rattle.head.specs.Host use host_allowed, host_values, is_host_name as hname, lower };
+ghost { from Rattle.head.specs.Host use is_port_part as hport };
+ghost { from Rattle.head.specs.FieldLines use fields_of, prepend };
+ghost { from Rattle.head.specs.Reading use and_then, field_lines as read_field_lines };
+ghost { from std.Option use some, none };
+ghost { from Rattle.head.specs.Grammar use is_blank as blank, is_digit as digit, is_field_byte as fbyte, is_tchar as tchar, is_vchar as vchar };
+ghost { from Rattle.head.specs.Host use is_address_byte as abyte, is_name_byte as nbyte };
+
+/// A field line: its name is `start..name_end`, its value (without the blanks around it) `value_start..value_end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub start: usize,
+    pub name_end: usize,
+    pub value_start: usize,
+    pub value_end: usize,
+}
+
+/// What `read` finds: the method is `0..method_end`, the target `target_start..target_end`, then the version and the
+/// field lines. `used` is the length of the head, its blank line included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Read {
+    pub method_end: usize,
+    pub target_start: usize,
+    pub target_end: usize,
+    pub major: u8,
+    pub minor: u8,
+    pub fields: Vec<Line>,
+    pub used: usize,
+}
+
+const CR: u8 = b'\r';
+const LF: u8 = b'\n';
+const SPACE: u8 = b' ';
+const COLON: u8 = b':';
+
+/// RFC 5234 `DIGIT`.
+#[never_panics]
+fn is_digit(b: u8) -> bool
+    ensures { result ≡ digit b }
+{
+    (b >= b'0') & (b <= b'9')
+}
+
+/// RFC 5234 `VCHAR`.
+#[never_panics]
+fn is_vchar(b: u8) -> bool
+    ensures { result ≡ vchar b }
+{
+    (b >= 0x21) & (b <= 0x7e)
+}
+
+/// SP and HTAB (RFC 9110 section 5.6.3).
+#[never_panics]
+fn is_blank(b: u8) -> bool
+    ensures { result ≡ blank b }
+{
+    (b == b' ') | (b == b'\t')
+}
+
+/// RFC 9110 section 5.5: `field-vchar`, or a blank.
+#[never_panics]
+fn is_field_byte(b: u8) -> bool
+    ensures { result ≡ fbyte b }
+{
+    is_vchar(b) | (b >= 0x80) | is_blank(b)
+}
+
+/// RFC 9110 section 5.6.2, a `tchar`.
+#[never_panics]
+fn is_tchar(b: u8) -> bool
+    ensures { result ≡ tchar b }
+{
+    let alpha = ((b >= b'A') & (b <= b'Z')) | ((b >= b'a') & (b <= b'z'));
+    let mark = (b == b'!') | (b == b'#') | (b == b'$') | (b == b'%') | (b == b'&') | (b == b'\'') | (b == b'*')
+        | (b == b'+') | (b == b'-') | (b == b'.') | (b == b'^') | (b == b'_') | (b == b'`') | (b == b'|')
+        | (b == b'~');
+    is_digit(b) | alpha | mark
+}
+
+/// A byte of a host name: letters, digits and `- . _ ~`.
+#[never_panics]
+fn is_name_byte(b: u8) -> bool
+    ensures { result ≡ nbyte b }
+{
+    let alpha = ((b >= b'A') & (b <= b'Z')) | ((b >= b'a') & (b <= b'z'));
+    is_digit(b) | alpha | (b == b'-') | (b == b'.') | (b == b'_') | (b == b'~')
+}
+
+/// A byte inside the brackets of an IP-literal: hex digits, `:` and `.`.
+#[never_panics]
+fn is_address_byte(b: u8) -> bool
+    ensures { result ≡ abyte b }
+{
+    is_digit(b) | ((b >= b'A') & (b <= b'F')) | ((b >= b'a') & (b <= b'f')) | (b == COLON) | (b == b'.')
+}
+
+/// Where the run of `tchar`s that starts at `start` ends.
+#[never_panics]
+fn tchar_end(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures { result ≡ start + count tchar (drop start text.now) }
+{
+    let mut i = start;
+    while i < text.len() && is_tchar(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Where the run of visible characters that starts at `start` ends.
+#[never_panics]
+fn vchar_end(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures { result ≡ start + count vchar (drop start text.now) }
+{
+    let mut i = start;
+    while i < text.len() && is_vchar(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Where the run of bytes of a field value (or blanks) that starts at `start` ends.
+#[never_panics]
+fn field_end(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures { result ≡ start + count fbyte (drop start text.now) }
+{
+    let mut i = start;
+    while i < text.len() && is_field_byte(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Where the run of blanks that starts at `start` ends.
+#[never_panics]
+fn blank_end(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures { result ≡ start + count blank (drop start text.now) }
+{
+    let mut i = start;
+    while i < text.len() && is_blank(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Where the run of bytes of a host name that starts at `start` ends.
+#[never_panics]
+fn name_end(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures { result ≡ start + count nbyte (drop start text.now) }
+{
+    let mut i = start;
+    while i < text.len() && is_name_byte(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Where the run of bytes of an address that starts at `start` ends.
+#[never_panics]
+fn address_end(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures { result ≡ start + count abyte (drop start text.now) }
+{
+    let mut i = start;
+    while i < text.len() && is_address_byte(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Where the run of digits that starts at `start` ends.
+#[never_panics]
+fn digits_end(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures { result ≡ start + count digit (drop start text.now) }
+{
+    let mut i = start;
+    while i < text.len() && is_digit(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Whether the byte at `at` is `want`.
+#[never_panics]
+fn byte_at(text: &[u8], at: usize, want: u8) -> bool
+    ensures { after [ want ] (drop at text.now) ≡ cond result (some (drop (at + 1) text.now)) none }
+    ensures { result ≡ true → at < length text.now }
+{
+    at < text.len() && text[at] == want
+}
+
+/// Whether CR LF is at `at`.
+#[never_panics]
+fn crlf_at(text: &[u8], at: usize) -> bool
+    ensures { after crlf (drop at text.now) ≡ cond result (some (drop (at + 2) text.now)) none }
+    ensures { result ≡ true → at + 2 ≤ length text.now }
+{
+    byte_at(text, at, CR) && byte_at(text, at + 1, LF)
+}
+
+/// Whether `HTTP/` is at `at`.
+#[never_panics]
+fn http_at(text: &[u8], at: usize) -> bool
+    ensures { result ≡ true → after [ 72, 84, 84, 80, 47 ] (drop at text.now) ≡ some (drop (at + 5) text.now) }
+    ensures { result ≡ true → at + 5 ≤ length text.now }
+{
+    if !byte_at(text, at, b'H') {
+        return false;
+    }
+    if !byte_at(text, at + 1, b'T') {
+        return false;
+    }
+    if !byte_at(text, at + 2, b'T') {
+        return false;
+    }
+    if !byte_at(text, at + 3, b'P') {
+        return false;
+    }
+    byte_at(text, at + 4, b'/')
+}
+
+/// A digit at `at`, as its number.
+#[never_panics]
+fn digit_at(text: &[u8], at: usize) -> Option<u8>
+    ensures { (d : _) → result ≡ Some d → read_digit (drop at text.now) ≡ some (d, drop (at + 1) text.now) }
+    ensures { (d : _) → result ≡ Some d → at < length text.now }
+{
+    if at < text.len() && is_digit(text[at]) { Some(text[at] - b'0') } else { None }
+}
+
+/// `HTTP/` and two digits with a dot between them, at `at`.
+#[never_panics]
+fn version_at(text: &[u8], at: usize) -> Option<(u8, u8)>
+    ensures { (v : _) → result ≡ Some v → version (drop at text.now) ≡ some ((v.0, v.1), drop (at + 8) text.now) }
+{
+    if !http_at(text, at) {
+        return None;
+    }
+    let Some(major) = digit_at(text, at + 5) else { return None };
+    if !byte_at(text, at + 6, b'.') {
+        return None;
+    }
+    let Some(minor) = digit_at(text, at + 7) else { return None };
+    Some((major, minor))
+}
+
+/// Where the blanks at the end of `text` begin.
+#[never_panics]
+fn blank_start(text: &[u8]) -> usize
+    ensures { result ≡ length text.now - count blank (reverse text.now) }
+{
+    let mut end = text.len();
+    while end > 0 && is_blank(text[end - 1]) {
+        end -= 1;
+    }
+    end
+}
+
+/// Where a field value, with no blanks around it, is in `line`.
+#[never_panics]
+fn trim(line: &[u8]) -> (usize, usize)
+    ensures { trimmed line.now ≡ take (result.1 - result.0) (drop result.0 line.now) }
+    ensures { result.0 ≤ result.1 }
+    ensures { result.1 ≤ length line.now }
+{
+    let start = blank_end(line, 0);
+    let end = start + blank_start(&line[start..]);
+    (start, end)
+}
+
+/// A field line at `at`, and where the next begins.
+#[never_panics]
+fn field_line(text: &[u8], at: usize) -> Option<(Line, usize)>
+    requires { at ≤ length text.now }
+    ensures { (p : _) → result ≡ Some p → read_field_line (drop at text.now) ≡ some (field_of text.now at p.0.name_end p.0.value_start p.0.value_end, drop p.1 text.now) }
+    ensures { (p : _) → result ≡ Some p → p.0.start ≡ at }
+    ensures { (p : _) → result ≡ Some p → p.1 ≤ length text.now }
+    ensures { (p : _) → result ≡ Some p → line_ok text.now p.0.start p.0.name_end p.0.value_start p.0.value_end ≡ true }
+{
+    let name_end = tchar_end(text, at);
+    if name_end == at || !byte_at(text, name_end, COLON) {
+        return None;
+    }
+    let body = name_end + 1;
+    let end = field_end(text, body);
+    if !crlf_at(text, end) {
+        return None;
+    }
+    let (first, last) = trim(&text[body..end]);
+    Some((Line { start: at, name_end, value_start: body + first, value_end: body + last }, end + 2))
+}
+
+/// The field lines from `at`, and the blank line after them, if there are at most `most` of them and `limit` in all.
+/// It pushes each to `fields` and gives the position after the blank line.
+#[never_panics]
+fn field_lines(text: &[u8], at: usize, most: usize, limit: usize, fields: &mut Vec<Line>) -> Option<usize>
+    requires { at ≤ length text.now }
+    ensures { (used : _) → result ≡ Some used → and_then (read_field_lines most (drop at text.now)) (prepend (fields_of fields.old (λ l. field_of text.now l.start l.name_end l.value_start l.value_end))) ≡ some (fields_of fields.new (λ l. field_of text.now l.start l.name_end l.value_start l.value_end), drop used text.now) }
+    ensures { (used : _) → result ≡ Some used → all_ok fields.old (λ l. line_ok text.now l.start l.name_end l.value_start l.value_end) ≡ true → all_ok fields.new (λ l. line_ok text.now l.start l.name_end l.value_start l.value_end) ≡ true }
+{
+    if crlf_at(text, at) {
+        return Some(at + 2);
+    }
+    if most == 0 || fields.len() >= limit {
+        return None;
+    }
+    let Some((line, next)) = field_line(text, at) else { return None };
+    fields.push(line);
+    field_lines(text, next, most - 1, limit, fields)
+}
+
+/// `[ ":" port ]` at `at`: whether what follows is nothing, or a colon and digits alone.
+#[never_panics]
+fn is_port_part(value: &[u8], at: usize) -> bool
+    requires { at ≤ length value.now }
+    ensures { result ≡ true → hport (drop at value.now) ≡ true }
+{
+    if at == value.len() {
+        return true;
+    }
+    if !byte_at(value, at, COLON) {
+        return false;
+    }
+    digits_end(value, at + 1) == value.len()
+}
+
+/// `Host = uri-host [ ":" port ]` (RFC 9110 section 7.2), with the host as `Host.antt` has it.
+#[never_panics]
+fn is_host_value(value: &[u8]) -> bool
+    ensures { result ≡ true → hvalue value.now ≡ true }
+{
+    if value.is_empty() {
+        return true;
+    }
+    if value[0] == b'[' {
+        let end = address_end(value, 1);
+        return end > 1 && byte_at(value, end, b']') && is_port_part(value, end + 1);
+    }
+    is_port_part(value, name_end(value, 0))
+}
+
+/// A byte, in lower case if it is a letter of ASCII.
+#[never_panics]
+fn lower_byte(b: u8) -> u8
+    ensures { result ≡ lower b }
+{
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+/// Whether a field is named `Host`, in any case.
+#[never_panics]
+fn is_host_name(text: &[u8], line: &Line) -> bool
+    requires { line.now.start ≤ line.now.name_end }
+    requires { line.now.name_end ≤ length text.now }
+    ensures { result ≡ hname (take (line.now.name_end - line.now.start) (drop line.now.start text.now)) }
+{
+    if line.name_end - line.start != 4 {
+        return false;
+    }
+    (lower_byte(text[line.start]) == b'h')
+        & (lower_byte(text[line.start + 1]) == b'o')
+        & (lower_byte(text[line.start + 2]) == b's')
+        & (lower_byte(text[line.start + 3]) == b't')
+}
+
+/// Whether none of `fields` is named `Host`.
+#[never_panics]
+fn no_host(text: &[u8], fields: &[Line]) -> bool
+    requires { all_ok fields.now (λ l. line_ok text.now l.start l.name_end l.value_start l.value_end) ≡ true }
+    ensures { result ≡ true → host_values (fields_of fields.now (λ l. field_of text.now l.start l.name_end l.value_start l.value_end)) ≡ [] }
+{
+    if fields.is_empty() {
+        return true;
+    }
+    if is_host_name(text, &fields[0]) {
+        return false;
+    }
+    no_host(text, &fields[1..])
+}
+
+/// The rule for `Host` of RFC 9112 section 3.2: an HTTP/1.1 request has one, any request has at most one, and its value is
+/// a host and perhaps a port.
+#[never_panics]
+fn host_rule(text: &[u8], major: u8, minor: u8, fields: &[Line]) -> bool
+    requires { all_ok fields.now (λ l. line_ok text.now l.start l.name_end l.value_start l.value_end) ≡ true }
+    ensures { result ≡ true → host_allowed major minor (host_values (fields_of fields.now (λ l. field_of text.now l.start l.name_end l.value_start l.value_end))) ≡ true }
+{
+    if fields.is_empty() {
+        return !((major == 1) & (minor == 1));
+    }
+    let line = fields[0];
+    if is_host_name(text, &line) {
+        return is_host_value(&text[line.value_start..line.value_end]) && no_host(text, &fields[1..]);
+    }
+    host_rule(text, major, minor, &fields[1..])
+}
+
+/// Reads the request head at the start of `text`: it is the grammar's `request`, and stricter (HTTP/1.0 and 1.1 only, a
+/// target that starts with `/`, at most `limit` field lines).
+#[never_panics]
+pub fn read(text: &[u8], limit: usize) -> Option<Read>
+    ensures { (r : _) → result ≡ Some r → request text.now ≡ some (head_of text.now r.method_end r.target_start r.target_end r.major r.minor (fields_of r.fields (λ l. field_of text.now l.start l.name_end l.value_start l.value_end)), drop r.used text.now) }
+{
+    let method_end = tchar_end(text, 0);
+    if method_end == 0 || !byte_at(text, method_end, SPACE) {
+        return None;
+    }
+    let target_start = method_end + 1;
+    let target_end = vchar_end(text, target_start);
+    if target_end == target_start || !byte_at(text, target_end, SPACE) {
+        return None;
+    }
+    let Some((major, minor)) = version_at(text, target_end + 1) else { return None };
+    if !crlf_at(text, target_end + 9) {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let start = target_end + 11;
+    let Some(used) = field_lines(text, start, text.len() - start, limit, &mut fields) else { return None };
+    if text[target_start] != b'/' || major != 1 || minor > 1 || !host_rule(text, major, minor, &fields) {
+        return None;
+    }
+    Some(Read { method_end, target_start, target_end, major, minor, fields, used })
+}

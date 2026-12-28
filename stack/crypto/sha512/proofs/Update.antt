@@ -1,0 +1,185 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `State512::update`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Update {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.sha512.crate.needs {𝓁} as needs
+from Rattle.sha512.crate.proofs.Message use
+    block-of-front, hash-next, update-ends, update-fills, update-keeps
+from Rattle.sha512.specs use Holds, compress, hash_blocks
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Traits.Cmp use by_tests, is_lt, least, nat_cmp
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    drop, drop-drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop,
+    take-length, take_left
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `usize::min`, as core states it: the smaller of the two.
+least-by : (x y : ℕ) (b c : Bool) → ltb y x ≡ b → ltb x y ≡ c
+    → ((y < x) × (least nat_cmp x y ≡ y)) ⊎ ((x ≤ y) × (least nat_cmp x y ≡ x))
+least-by x y true c below _ =
+    inl ((ltb-eq-true_iff y x).0 below, ap (λ v. cond (is_lt (some (by_tests v (ltb x y)))) y x) below)
+least-by x y false true above other =
+    inr ((ltb-eq-false_iff y x).0 above,
+      ap (λ v. cond (is_lt (some (by_tests v (ltb x y)))) y x) above
+      ∙ ap (λ v. cond (is_lt (some (by_tests false v))) y x) other)
+least-by x y false false above other =
+    inr ((ltb-eq-false_iff y x).0 above,
+      ap (λ v. cond (is_lt (some (by_tests v (ltb x y)))) y x) above
+      ∙ ap (λ v. cond (is_lt (some (by_tests false v))) y x) other)
+
+least-is : (x y : ℕ) → (least nat_cmp x y ≤ x) × (least nat_cmp x y ≤ y) × ((least nat_cmp x y ≡ x) ⊎ (least nat_cmp x y ≡ y))
+least-is x y = elim (least-by x y (ltb y x) (ltb x y) refl refl) [
+  | inl less ↦ (omega (less.0, less.1), omega (less.1), inr less.1)
+  | inr more ↦ (omega (more.1), omega (more.0, more.1), inl more.1)
+]
+
+-- The first whole block of the data after the buffer's bytes is next.
+pub impl-State512-update-loop-block-init : needs.impl-State512-update-loop-block-init-goal
+impl-State512-update-loop-block-init known =
+    let D1 = known.if-used-gt0.data.now in
+    let E = length D1 - length D1 % 128 in
+    let cut = known.chunks_exact-blocks.ensures.value in
+    let rest = known.chunks_exact-blocks.result.chunks.rest in
+    let lenR : length rest ≡ E = ap length cut.1 ∙ length-take_of_le E D1 omega in
+    let none : E - length rest ≡ 0 = omega (lenR) in
+    (cut.2, omega (lenR), omega (lenR), rw none cut.1, omega (lenR), rw none refl)
+
+-- One more whole block of the data.
+pub impl-State512-update-loop-block-preserved : needs.impl-State512-update-loop-block-preserved-goal
+impl-State512-update-loop-block-preserved known =
+    let D1 = known.if-used-gt0.data.now in
+    let S1 = known.if-used-gt0.self-state in
+    let E = length D1 - length D1 % 128 in
+    let old = known.loop-block.block-iterator.chunks in
+    let new = known.borrow-next.new.chunks in
+    let inv = known.loop-block.invariant in
+    let step = (rw known.in-Some.is at known.next.ensures.value.lower).0 in
+    let d = E - length old.rest in
+    let cut : new.rest ≡ drop 128 old.rest = step.2.0 ∙ ap (λ s. drop s old.rest) inv.0 in
+    let enough : 128 ≤ length old.rest = omega (inv.1, step.0) in
+    let shorter : length new.rest ≡ length old.rest - 128 = ap length cut ∙ length-drop 128 old.rest in
+    let further : E - length new.rest ≡ d + 128 = omega (shorter, enough, inv.2) in
+    let block : known.in-Some.field-0.now ≡ take 128 (drop d D1) =
+        step.1 ∙ ap (λ s. take s old.rest) inv.0 ∙ ap (take 128) inv.3 ∙ block-of-front D1 d E (omega (enough, inv.2)) in
+    (step.2.1 ∙ inv.0,
+      omega (shorter, inv.1, enough),
+      omega (shorter, inv.2),
+      cut ∙ ap (drop 128) inv.3 ∙ drop-drop 128 d (take E D1) ∙ ap (λ k. drop k (take E D1)) (sym further),
+      omega (further, inv.4),
+      known.compress512-2.ensures.value
+      ∙ ap (λ h. compress h known.in-Some.field-0.now) inv.5
+      ∙ ap (compress (hash_blocks S1 D1 (d / 128))) block
+      ∙ hash-next S1 D1 d (E - length new.rest) inv.4 further)
+
+
+-- A piece that leaves the block in the buffer unfinished.
+pub impl-State512-update-returns-then-used-lt128 : needs.impl-State512-update-returns-then-used-lt128-goal
+impl-State512-update-returns-then-used-lt128 known H m holds =
+    let D = known.args.data.now in
+    let S0 = known.args.self.old.state in
+    let B0 = known.args.self.old.buf in
+    let u0 = known.args.self.old.used in
+    let L0 = known.args.self.old.len in
+    let t = known.min-take.result in
+    let B1 = known.borrow-checked_subslice.new in
+    let dl : known.len-then-used-gt0.result ≡ length D = known.len-then-used-gt0.ensures.value in
+    let pick = least-is known.len-then-used-gt0.result (128 - u0) in
+    let tl = known.min-take.ensures.value in
+    let small : u0 + t < 128 = known.if-used-lt128.is in
+    let all : t ≡ length D = elim pick.2 [
+      | inl e ↦ tl ∙ e ∙ dl
+      | inr e ↦ absurd (omega (tl, e, small, known.sub.passed))
+    ] in
+    let taken : known.checked_subslice-then-used-gt0.result.now ≡ take t D =
+        known.checked_subslice-then-used-gt0.ensures.picks in
+    let part : known.checked_subslice.result.new ≡ D =
+        known.copy_from_slice.ensures.value ∙ taken ∙ ap (λ k. take k D) all ∙ take-length D in
+    let written : B1 ≡ (take u0 (take (u0 + length D) B0) ++ D) ++ drop (u0 + length D) B0 =
+        known.checked_subslice.ensures.picks.1
+        ∙ ap (λ p. (take u0 (take (u0 + t) B0) ++ p) ++ drop (u0 + t) B0) part
+        ∙ ap (λ k. (take u0 (take (u0 + k) B0) ++ D) ++ drop (u0 + k) B0) all in
+    let len-is : known.add-len.result ≡ L0 + length D =
+        omega (known.add-len.ensures.value, known.len.ensures.value) in
+    subst (λ s. Holds H s.state s.buf s.used s.len (m ++ D)) (sym known.end-self)
+      (rw (all, len-is)
+        (update-keeps H m D S0 B0 B1 u0 L0 holds known.ranges.self-buf-length (omega (small, all)) written))
+
+-- Any other piece.
+pub impl-State512-update-returns : needs.impl-State512-update-returns-goal
+impl-State512-update-returns known H m holds =
+    let D = known.args.data.now in
+    let S0 = known.args.self.old.state in
+    let B0 = known.args.self.old.buf in
+    let u0 = known.args.self.old.used in
+    let L0 = known.args.self.old.len in
+    let D1 = known.if-used-gt0.data.now in
+    let S1 = known.if-used-gt0.self-state in
+    let B1 = known.if-used-gt0.self-buf in
+    let B2 = known.borrow-checked_subslice-2.new in
+    let E = length D1 - length D1 % 128 in
+    let q = length m / 128 in
+    let ended = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    let inv = known.loop-block.invariant in
+    let all : E - length known.loop-block.block-iterator.chunks.rest ≡ E = omega (ended.0) in
+    let state2 : known.loop-block.self-state ≡ hash_blocks S1 D1 (E / 128) =
+        inv.5 ∙ ap (λ k. hash_blocks S1 D1 (k / 128)) all in
+    let rem : known.remainder-rest.result.now ≡ drop E D1 =
+        known.remainder-rest.ensures.value ∙ known.chunks_exact-blocks.ensures.value.3 in
+    let buf2 : B2 ≡ drop E D1 ++ drop known.len-2.result B1 =
+        known.checked_subslice-2.ensures.picks.1
+        ∙ ap (◌++ drop known.len-2.result B1) (known.copy_from_slice-2.ensures.value ∙ rem) in
+    let used2 : known.len-used.result ≡ length (drop E D1) = known.len-used.ensures.value ∙ ap length rem in
+    let after : (A : List ℕ) × (a : ℕ) × (m ++ D ≡ A ++ D1) × (length A ≡ 128 * a) × (S1 ≡ hash_blocks H A a) =
+      elim known.if-used-gt0.branch [
+        | inl way ↦
+            let t = way.min-take.result in
+            let dl : way.len-then-used-gt0.result ≡ length D = way.len-then-used-gt0.ensures.value in
+            let pick = least-is way.len-then-used-gt0.result (128 - u0) in
+            let tl = way.min-take.ensures.value in
+            let tD : t ≤ length D = omega (tl, pick.0, dl) in
+            let full : u0 + t ≡ 128 = omega (way.if-used-lt128.is, tl, pick.1, way.sub.passed) in
+            let taken : way.checked_subslice-then-used-gt0.result.now ≡ take t D =
+                way.checked_subslice-then-used-gt0.ensures.picks in
+            let written : way.borrow-checked_subslice.new
+                ≡ (take u0 (take (u0 + t) B0) ++ take t D) ++ drop (u0 + t) B0 =
+                way.checked_subslice.ensures.picks.1
+                ∙ ap (λ p. (take u0 (take (u0 + t) B0) ++ p) ++ drop (u0 + t) B0)
+                    (way.copy_from_slice.ensures.value ∙ taken) in
+            let S1-is : S1 ≡ hash_blocks H (m ++ take t D) (suc q) =
+                way.self-state-is ∙ way.compress512.ensures.value
+                ∙ update-fills H m D S0 B0 way.borrow-checked_subslice.new u0 L0 t holds
+                    known.ranges.self-buf-length way.ranges-returned-self-buf.self-buf-length full tD written in
+            let D1-is : D1 ≡ drop t D = ap (λ s. s.now) way.data-is ∙ way.checked_subslice-data.ensures.picks in
+            let joined : m ++ D ≡ (m ++ take t D) ++ D1 =
+                ap (m ++◌) (sym (take-append-drop t D)) ∙ sym (append_assoc m (take t D) (drop t D))
+                ∙ ap ((m ++ take t D) ++◌) (sym D1-is) in
+            let lenA : length (m ++ take t D) ≡ 128 * suc q =
+                omega (length-append m (take t D), length-take_of_le t D tD, holds.1, full) in
+            (m ++ take t D, suc q, joined, lenA, S1-is)
+        | inr way ↦
+            let empty : u0 ≡ 0 = omega (way.if-used-gt0.is) in
+            let whole-blocks : length m ≡ 128 * q = omega (empty, holds.1) in
+            let D1-is : D1 ≡ D = ap (λ s. s.now) way.data-is in
+            (m, q, ap (m ++◌) (sym D1-is), whole-blocks, way.self-state-is ∙ holds.0)
+      ] in
+    let ends = update-ends H m D after.0 D1 S1 after.1 after.2 after.3 after.4 in
+    let total : length (m ++ D) ≡ 128 * after.1 + length D1 =
+        ap length after.2 ∙ length-append after.0 D1 ∙ ap (◌+ length D1) after.3 in
+    let len-is : known.add-len.result ≡ length (m ++ D) =
+        omega (known.add-len.ensures.value, known.len.ensures.value, holds.3, length-append m D) in
+    subst (λ s. Holds H s.state s.buf s.used s.len (m ++ D)) (sym known.end-self)
+      (state2 ∙ ends.0,
+        omega (used2, length-drop E D1, total),
+        ap (λ k. take k B2) used2 ∙ ap (take (length (drop E D1))) buf2
+          ∙ take_left (drop E D1) (drop known.len-2.result B1) ∙ ends.1,
+        len-is)

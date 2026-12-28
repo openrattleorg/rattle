@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `field_line` reads just the lines that the grammar allows.
+
+from Prim.Native.Nat use ℕ
+from Rattle.head.specs.Grammar use
+    All, Field, IsFieldLine, Stops, colon, cr, crlf, is_blank, is_field_byte, is_field_vchar,
+    is_tchar, joined
+from Rattle.head.specs.Reading use after, and_then, field_line, left, run, taken, trimmed
+from Rattle.head.specs.Runs use
+    after_complete, after_sound, all_append, all_of_append, all_reverse, all_taken, and_then_some,
+    left_all, left_stops, run_complete, run_sound, stops_at_front, taken_all, taken_left
+from std.Bool use false
+from std.List use
+    List, [], append-nil, append_assoc, reverse, reverse-append, reverse-reverse, ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- ---- a value without the blanks around it
+
+blanks_are_field_bytes : (xs : List ℕ) → All is_blank xs → All is_field_byte xs
+unfolding is_field_byte
+blanks_are_field_bytes [] all = tt
+blanks_are_field_bytes (x ∷ xs) all = (grind only all.0, blanks_are_field_bytes xs all.1)
+
+trimmed_sound : (line : List ℕ)
+    → (before behind : List ℕ) × (line ≡ before ++ (trimmed line ++ behind))
+      × All is_blank before
+      × All is_blank behind
+      × Stops is_blank (trimmed line)
+      × Stops is_blank (reverse (trimmed line))
+unfolding trimmed
+trimmed_sound line =
+    let rest = left is_blank line in
+    let back = reverse rest in
+    let behind = reverse (taken is_blank back) in
+    let value = reverse (left is_blank back) in
+    let joined : rest ≡ value ++ behind = sym (
+      rw (sym (reverse-append (taken is_blank back) (left is_blank back)), taken_left is_blank back)
+        (reverse-reverse rest)) in
+    let split : line ≡ taken is_blank line ++ (value ++ behind) =
+      rw joined at (sym (taken_left is_blank line)) in
+    let starts : Stops is_blank (value ++ behind) = rw joined at (left_stops is_blank line) in
+    (taken is_blank line, behind, split, all_taken is_blank line,
+      all_reverse is_blank (taken is_blank back) (all_taken is_blank back),
+      stops_at_front is_blank value behind starts,
+      rw (reverse-reverse (left is_blank back)) (left_stops is_blank back))
+
+trimmed_complete : (before value behind : List ℕ)
+    → All is_blank before
+    → All is_blank behind
+    → Stops is_blank value
+    → Stops is_blank (reverse value)
+    → trimmed (before ++ (value ++ behind)) ≡ value
+unfolding trimmed left
+trimmed_complete before [] behind first last starts ends =
+    let none_left : left is_blank (before ++ behind) ≡ [] =
+      rw append-nil at (
+        left_all is_blank (before ++ behind) [] (all_append is_blank before behind first last)
+          tt) in
+    ap (λ it. reverse (left is_blank (reverse it))) none_left
+trimmed_complete before (x ∷ xs) behind first last starts ends =
+    rw (left_all is_blank before ((x ∷ xs) ++ behind) first starts, reverse-append (x ∷ xs) behind,
+        left_all is_blank (reverse behind) (reverse (x ∷ xs)) (all_reverse is_blank behind last)
+          ends)
+      (reverse-reverse (x ∷ xs))
+
+-- ---- a field line
+
+pub field_line_sound : (text : List ℕ) (field : Field) (rest : List ℕ)
+    → field_line text ≡ some (field, rest)
+    → (line : List ℕ) × (text ≡ joined [ line, crlf, rest ]) × IsFieldLine line field
+unfolding field_line
+field_line_sound text field rest is =
+    let a = and_then_some _ _ _ is in
+    let b = and_then_some _ _ _ a.2 in
+    let c = and_then_some _ _ _ b.2 in
+    from_parts text field rest a.0.0 a.0.1 b.0 c.0 a.1 b.1 c.1 c.2
+  where
+    from_parts : (text : List ℕ) (field : Field) (rest name after_name line after_line : List ℕ)
+        → run is_tchar text ≡ some (name, after_name)
+        → after [ colon ] after_name ≡ some line
+        → after crlf (left is_field_byte line) ≡ some after_line
+        → ◌≡◌ {A = Option (Field × List ℕ)}
+            (some (record { name = name; value = trimmed (taken is_field_byte line) }, after_line))
+            (some (field, rest))
+        → (line : List ℕ) × (text ≡ joined [ line, crlf, rest ]) × IsFieldLine line field
+    from_parts text field rest name after_name line after_line first second third fourth =
+        let token = run_sound is_tchar text name after_name first in
+        let raw = taken is_field_byte line in
+        let value = trimmed_sound raw in
+        let bytes =
+          all_of_append is_field_byte value.0 (trimmed raw ++ value.1)
+            (rw value.2 at (all_taken is_field_byte line)) in
+        let same : record { name = name; value = trimmed raw } ≡ field = cc only fourth in
+        let line_is : line ≡ raw ++ (crlf ++ rest) = cc only (taken_left is_field_byte line,
+          after_sound crlf (left is_field_byte line) after_line third, fourth) in
+        let text_is : text ≡ name ++ (colon ∷ (raw ++ (crlf ++ rest))) =
+          cc only (token.0, after_sound [ colon ] after_name line second, line_is) in
+        let whole : text ≡ joined [ name ++ (colon ∷ raw), crlf, rest ] = rw append_assoc text_is in
+        rw (sym same) (name ++ (colon ∷ raw), whole, (value.0, value.1,
+          ap (λ it. name ++ (colon ∷ it)) value.2, (token.1, token.2),
+          ((all_of_append is_field_byte (trimmed raw) value.1 bytes.1).0, value.5, value.6),
+          value.3, value.4))
+
+colon_ends_a_name : is_tchar colon ≡ false
+unfolding is_tchar
+colon_ends_a_name = refl
+
+cr_ends_a_value : is_field_byte cr ≡ false
+unfolding is_field_byte is_field_vchar is_blank
+cr_ends_a_value = refl
+
+pub field_line_complete : (line : List ℕ) (field : Field) (rest : List ℕ)
+    → IsFieldLine line field
+    → field_line (joined [ line, crlf, rest ]) ≡ some (field, rest)
+unfolding field_line and_then
+field_line_complete line field rest is =
+    let body = is.0 ++ (field.value ++ is.1) in
+    let bytes : All is_field_byte body =
+      all_append is_field_byte is.0 (field.value ++ is.1) (blanks_are_field_bytes is.0 is.5)
+        (all_append is_field_byte field.value is.1 is.4.0 (blanks_are_field_bytes is.1 is.6)) in
+    let text_is : joined [ line, crlf, rest ] ≡ field.name ++ (colon ∷ (body ++ (crlf ++ rest))) =
+      rw (is.2, append_assoc) refl in
+    rw (text_is,
+        run_complete is_tchar field.name (colon ∷ (body ++ (crlf ++ rest))) is.3.0 is.3.1
+          colon_ends_a_name,
+        after_complete [ colon ] (body ++ (crlf ++ rest)),
+        left_all is_field_byte body (crlf ++ rest) bytes cr_ends_a_value, after_complete crlf rest,
+        taken_all is_field_byte body (crlf ++ rest) bytes cr_ends_a_value,
+        trimmed_complete is.0 field.value is.1 is.5 is.6 is.4.1 is.4.2)
+      refl

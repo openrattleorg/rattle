@@ -13,7 +13,7 @@ mod order;
 
 ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, items_of };
 ghost {
-  from Rattle.resolve.specs.Terms use AreFacts, HasFact, HasSubject, HasTrait, IsBound, IsFact
+  from Rattle.resolve.specs.Terms use Adds, AreFacts, HasFact, HasSubject, HasTrait, IsBound, IsFact
 };
 ghost { from Rattle.types.specs.Ranges use Grows, HasAll, HasBoth };
 ghost { from Rattle.types.specs.Table use Has, HasAny };
@@ -150,7 +150,7 @@ impl<'a> Scope<'a> {
     ) -> Result<TraitBound, Error>
         requires ready { IsReady self.now types.old }
         requires bound { IsBound (items_of self.now) types.old.table bound }
-        ensures keeps { Grows types.old.table types.new.table }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
         ensures has { IfOk result (IsBound (items_of self.now) types.new.table) }
     {
         // Waiting for a trait could close a cycle, so this does only if it may have something to share.
@@ -241,7 +241,7 @@ impl<'a> Scope<'a> {
     fn witness_bindings(&self, types: &mut Inference, fact: Fact) -> Result<Vec<Ty>, Error>
         requires ready { IsReady self.now types.old }
         requires fact { IsFact (items_of self.now) types.old.table fact }
-        ensures keeps { Grows types.old.table types.new.table }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
         ensures has { IfOk result (λ it. HasAll types.new.table it) }
     {
         let (mut bindings, mut repeats) = (Vec::new(), Repeats::new());
@@ -276,7 +276,7 @@ impl<'a> Scope<'a> {
     ) -> Option<(Fact, u32)>
         requires bindings { HasAll types.old.table bindings.old }
         requires walk { All (λ it. IsFact (items_of self.now) types.old.table it.0) walk.old }
-        ensures keeps { Grows types.old.table types.new.table }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
         ensures bindings { HasAll types.new.table bindings.new }
         ensures walk { All (λ it. IsFact (items_of self.now) types.new.table it.0) walk.new }
         ensures has { IfSome result (λ it. IsFact (items_of self.now) types.new.table it.0) }
@@ -293,7 +293,7 @@ impl<'a> Scope<'a> {
     fn own_part(&self, types: &mut Inference, fact: Fact, index: u32) -> Option<Fact>
         requires ready { IsReady self.now types.old }
         requires fact { IsFact (items_of self.now) types.old.table fact }
-        ensures keeps { Grows types.old.table types.new.table }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
         ensures has { IfSome result (IsFact (items_of self.now) types.new.table) }
     {
         match fixed_witness(types, fact.bound, index) {
@@ -311,7 +311,7 @@ impl<'a> Scope<'a> {
     ) -> Result<Option<Ty>, Error>
         requires ready { IsReady self.now types.old }
         requires bound { IsBound (items_of self.now) types.old.table bound }
-        ensures keeps { Grows types.old.table types.new.table }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
         ensures has { IfOk result (HasAny types.new.table) }
     {
         let has_bindings = trait_arguments(types, bound.ty).len() < types.children(bound.ty).len();
@@ -352,7 +352,7 @@ impl<'a> Scope<'a> {
     ) -> Option<Ty>
         requires ready { IsReady self.now types.old }
         requires bound { IsBound (items_of self.now) types.old.table bound }
-        ensures keeps { Grows types.old.table types.new.table }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
         ensures has { HasAny types.new.table result }
     {
         if !is_supertrait
@@ -536,7 +536,7 @@ impl<'a> Scope<'a> {
 /// Puts the bindings from `first` on under this part.
 fn nest(types: &mut Inference, bindings: &mut [Ty], first: usize, index: u32)
     requires { HasAll types.old.table bindings.old }
-    ensures keeps { Grows types.old.table types.new.table }
+    ensures keeps { (items : _) → Adds items types.old types.new }
     ensures has { HasAll types.new.table bindings.new }
 {
     for position in first..bindings.len() {

@@ -1,0 +1,95 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// `std::signal` on Windows. The program subscribes to `Interrupt` and `Quit` and sends itself Ctrl+Break
+// (`GenerateConsoleCtrlEvent`), which Windows delivers to the handler on a thread that it makes. `wait` gives `Quit`, also
+// when a thread was already asleep in it and when the event came before `wait` was called. The signals that have no console
+// event are refused with `ErrorKind::Unsupported`. Exit code 0 is a pass, and another says which check failed. The program
+// runs in a console of its own (`run.cmd` starts it with `start /wait`) and prints nothing. Ctrl+Break is used, not Ctrl+C: a
+// process whose parent ignores Ctrl+C ignores it too.
+use std::io::ErrorKind;
+use std::signal::{Signal, Signals};
+use std::thread;
+use std::time::Duration;
+
+unsafe extern "win64" {
+    fn GenerateConsoleCtrlEvent(control: u32, process_group: u32) -> i32;
+}
+
+fn refused(signals: &[Signal]) -> bool {
+    match Signals::new(signals) {
+        Ok(_) => false,
+        Err(error) => error.kind() == ErrorKind::Unsupported,
+    }
+}
+
+fn send_break() -> bool {
+    unsafe { GenerateConsoleCtrlEvent(1, 0) != 0 }
+}
+
+fn main() -> u8 {
+    // A hang (a handler that never wakes the waiter) ends the program with 99 after 20 seconds, not the suite.
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(20_000));
+        std::process::exit(99);
+    });
+    if Signal::Quit.number() != 3 || Signal::from_number(15) != Some(Signal::Terminate) {
+        return 1;
+    }
+    // No console event: refused, alone or among others.
+    if !refused(&[Signal::User1]) {
+        return 2;
+    }
+    if !refused(&[Signal::User2]) {
+        return 3;
+    }
+    if !refused(&[Signal::WindowChange]) {
+        return 4;
+    }
+    if !refused(&[Signal::Terminate]) {
+        return 5;
+    }
+    if !refused(&[Signal::Interrupt, Signal::User1]) {
+        return 6;
+    }
+
+    let signals = match Signals::new(&[Signal::Interrupt, Signal::Quit]) {
+        Ok(signals) => signals,
+        Err(_) => return 10,
+    };
+    // An event that arrives while nobody waits stays pending.
+    if !send_break() {
+        return 11;
+    }
+    thread::sleep(Duration::from_millis(300));
+    match signals.wait() {
+        Ok(Signal::Quit) => {}
+        Ok(_) => return 12,
+        Err(_) => return 13,
+    }
+
+    // A thread that is asleep in `wait` is woken. A second subscription to the same event is allowed.
+    let other = match Signals::new(&[Signal::Quit]) {
+        Ok(signals) => signals,
+        Err(_) => return 20,
+    };
+    let waiter = thread::spawn(move || match other.wait() {
+        Ok(Signal::Quit) => 0u32,
+        Ok(_) => 1,
+        Err(_) => 2,
+    });
+    thread::sleep(Duration::from_millis(300));
+    if !send_break() {
+        return 21;
+    }
+    let code = waiter.join();
+    if code != 0 {
+        return 30 + code as u8;
+    }
+
+    // `close` reports nothing wrong.
+    match signals.close() {
+        Ok(0) => 0,
+        _ => 40,
+    }
+}

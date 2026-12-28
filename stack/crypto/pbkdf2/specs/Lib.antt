@@ -1,0 +1,87 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- PBKDF2 with HMAC-SHA-256 as RFC 8018 (January 2017) defines it, section 5.2, with HMAC-SHA-256 as the PRF.
+-- Names are the RFC's.
+--
+-- A password, a salt and a derived key are lists of bytes, each below 256. PRF is HMAC with SHA-256 as the crate
+-- `hmac` defines it from FIPS 198-1 (`hmac` of `Rattle.hmac.specs`), so hLen is 32. Nothing here is code: the
+-- contract in src/pbkdf2.rt says that the code computes `pbkdf2`, and the tests at the end evaluate it on the
+-- PBKDF2-HMAC-SHA-256 vector of RFC 7914, section 11, with one iteration, and on two with more iterations.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.hmac.specs use hmac
+from native.List use replicate, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- 5.2: hLen, the length of the PRF's output in octets.
+abbrev pub hLen : ℕ
+hLen = 32
+
+-- 5.2, step 3: INT(i), the four-octet encoding of the integer i, most significant octet first. Only 1 ≤ i < 2^32
+-- is ever asked for.
+abbrev pub INT : ℕ → List ℕ
+INT i = [ i / 16777216 % 256, i / 65536 % 256, i / 256 % 256, i % 256 ]
+
+-- 5.2, step 3: the exclusive-or of two octet strings of one length, octet by octet.
+abbrev pub xor : List ℕ → List ℕ → List ℕ
+xor (a ∷ rest_a) (b ∷ rest_b) = bit_xor a b ∷ xor rest_a rest_b
+xor _ _ = []
+
+-- 5.2, step 3: U_1 = PRF(P, S || INT(i)), and U_j = PRF(P, U_{j-1}) for j ≥ 2. `U P S i j` is U_j; there is no U_0.
+abbrev pub U : (P S : List ℕ) (i j : ℕ) → List ℕ
+U P S i zero = []
+U P S i (suc zero) = hmac P (S ++ INT i)
+U P S i (suc (suc j)) = hmac P (U P S i (suc j))
+
+-- 5.2, step 3: U_1 \xor U_2 \xor ... \xor U_c, for c ≥ 1.
+abbrev pub xors : (P S : List ℕ) (i c : ℕ) → List ℕ
+xors P S i zero = []
+xors P S i (suc zero) = U P S i 1
+xors P S i (suc (suc c)) = xor (xors P S i (suc c)) (U P S i (suc (suc c)))
+
+-- 5.2, step 3: F(P, S, c, i) = U_1 \xor U_2 \xor ... \xor U_c.
+abbrev pub F : (P S : List ℕ) (c i : ℕ) → List ℕ
+F P S c i = xors P S i c
+
+-- 5.2, steps 3 and 4: T_1 || T_2 || ... || T_n, where T_i = F(P, S, c, i).
+abbrev pub blocks : (P S : List ℕ) (c n : ℕ) → List ℕ
+blocks P S c zero = []
+blocks P S c (suc n) = blocks P S c n ++ F P S c (suc n)
+
+-- 5.2, steps 2 to 4: l = CEIL(dkLen / hLen) blocks, and DK = T_1 || T_2 || ... || T_l<0..r-1>, with
+-- r = dkLen - (l - 1) * hLen: the first dkLen octets of T_1 || ... || T_l. Step 1 asks for dkLen ≤ (2^32 - 1) * hLen,
+-- and c is a positive integer.
+abbrev pub pbkdf2 : (P S : List ℕ) (c dkLen : ℕ) → List ℕ
+pbkdf2 P S c dkLen = take dkLen (blocks P S c ((dkLen + hLen - 1) / hLen))
+
+-- These evaluate `pbkdf2`, and AnTT checks each by computing both sides. RFC 7914 (scrypt), section 11:
+-- PBKDF2-HMAC-SHA256 (P="passwd", S="salt", c=1, dkLen=64), two blocks.
+pub rfc7914-c1 : pbkdf2 [ 0x70, 0x61, 0x73, 0x73, 0x77, 0x64 ] [ 0x73, 0x61, 0x6c, 0x74 ] 1 64 ≡ [
+  0x55, 0xac, 0x04, 0x6e, 0x56, 0xe3, 0x08, 0x9f, 0xec, 0x16, 0x91, 0xc2, 0x25, 0x44, 0xb6, 0x05,
+  0xf9, 0x41, 0x85, 0x21, 0x6d, 0xde, 0x04, 0x65, 0xe6, 0x8b, 0x9d, 0x57, 0xc2, 0x0d, 0xac, 0xbc,
+  0x49, 0xca, 0x9c, 0xcc, 0xf1, 0x79, 0xb6, 0x45, 0x99, 0x16, 0x64, 0xb3, 0x9d, 0x77, 0xef, 0x31,
+  0x7c, 0x71, 0xb8, 0x45, 0xb1, 0xe3, 0x0b, 0xd5, 0x09, 0x11, 0x20, 0x41, 0xd3, 0xa1, 0x97, 0x83
+]
+unfolding replicate
+rfc7914-c1 = refl
+
+-- With c = 1, F is U_1 alone, so RFC 7914's first vector does not reach U_2 or the xor. These two do, and were
+-- computed by Python's `hashlib.pbkdf2_hmac`, an implementation apart from this one: P="password", S="salt",
+-- c=2, dkLen=32 (one block),
+pub hashlib-c2 : pbkdf2 [ 0x70, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72, 0x64 ] [ 0x73, 0x61, 0x6c, 0x74 ] 2 32 ≡ [
+  0xae, 0x4d, 0x0c, 0x95, 0xaf, 0x6b, 0x46, 0xd3, 0x2d, 0x0a, 0xdf, 0xf9, 0x28, 0xf0, 0x6d, 0xd0,
+  0x2a, 0x30, 0x3f, 0x8e, 0xf3, 0xc2, 0x51, 0xdf, 0xd6, 0xe2, 0xd8, 0x5a, 0x95, 0x47, 0x4c, 0x43
+]
+unfolding replicate
+hashlib-c2 = refl
+
+-- and P="password", S="salt", c=3, dkLen=40 (two blocks, the second cut to 8 octets).
+pub hashlib-c3 : pbkdf2 [ 0x70, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72, 0x64 ] [ 0x73, 0x61, 0x6c, 0x74 ] 3 40 ≡ [
+  0xad, 0x35, 0x24, 0x0a, 0xc6, 0x83, 0xfe, 0xbf, 0xaf, 0x3c, 0xd4, 0x9d, 0x84, 0x54, 0x73, 0xfb,
+  0xbb, 0xaa, 0x24, 0x37, 0xf5, 0xf8, 0x2d, 0x5a, 0x41, 0x5a, 0xe0, 0x0a, 0xc7, 0x6c, 0x6b, 0xfc,
+  0xcf, 0x9a, 0x9b, 0x8d, 0x6d, 0x2f, 0xe4, 0xa1
+]
+unfolding replicate
+hashlib-c3 = refl

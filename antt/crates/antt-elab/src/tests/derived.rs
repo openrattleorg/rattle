@@ -19,6 +19,18 @@ fn check_within(src: &str, steps: Option<u64>) -> Checked {
     crate::session::check_file_with(src, opts)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test looks for the rows by their names"
+)]
+fn derived_row<'c>(c: &'c Checked, sort: &str) -> &'c crate::elab::derived::SortDerived {
+    let row = (c.table.rows()).find(|(_, row)| row.name == sort);
+    let Some(KernelRef::Sort(SortRef { data, sort })) = row.map(|(_, row)| row.kernel) else {
+        panic!("no data type `{sort}`");
+    };
+    c.table.derived_for_sort((data.0, sort)).expect("its row")
+}
+
 fn with_checked(src: &str, f: impl FnOnce(Checked) + Send + 'static) {
     let src = src.to_string();
     antt_terms::with_large_stack(move |_| {
@@ -310,12 +322,7 @@ data S¹ : Type 0 where
     );
     with_checked(&src, |c| {
         assert!(c.ty("ℕ.no_confusion").is_some());
-        for n in [
-            "Vec.NoConfusion",
-            "S¹.NoConfusion",
-            "Vec.ap_nil",
-            "S¹.Below",
-        ] {
+        for n in ["S¹.NoConfusion", "S¹.Below", "Vec.set_by_fields"] {
             assert!(c.ty(n).is_none(), "{n} was derived");
         }
         // (an indexed family gets the course-of-values equipment, its motive over the indices)
@@ -324,17 +331,32 @@ data S¹ : Type 0 where
             Some("(A : Type 0) → ((x : ℕ) → Vec A x → Type κ) → (x : ℕ) → Vec A x → Type κ")
         );
         assert!(c.ty("Vec.below").is_some() && c.ty("Vec.rec_below").is_some());
-        // (nor tail helpers: `cons`'s `n` is a dependent position with two fields after it)
-        assert!(c.ty("Vec.tail_cons_0").is_none());
+        // and no confusion between whole pairs of index and value, with the helpers: `cons`'s `n` is a dependent position with two
+        // fields after it
+        assert_eq!(
+            c.ty("Vec.NoConfusion").as_deref(),
+            Some(
+                "(A : Type 0) → Type κ → (s : (x : ℕ) × Vec A x) → (t : (x : ℕ) × Vec A x) → Id ((x : ℕ) × Vec A x) s t → Type κ"
+            )
+        );
+        assert_eq!(
+            c.ty("Vec.ap_nil").as_deref(),
+            Some("(A : Type 0) → Id ((x : ℕ) × Vec A x) (zero, nil) (zero, nil)")
+        );
+        assert_eq!(
+            c.ty("Vec.tail_cons_0").as_deref(),
+            Some("(A : Type 0) → (n : ℕ) → (n' : ℕ) → A → Vec A n' → Id ℕ n n' → A × Vec A n")
+        );
+        assert!(c.ty("Vec.diag").is_some() && c.ty("Vec.no_confusion").is_some());
     });
-    // naming an indexed family's helper says why there is none
+    // naming the two that ask for more of the index type says why there is none
     let src = format!(
         "{NAT}
 data Vec (A : Type 0) : ℕ → Type 0 where
   nil  : Vec A zero
   cons : {{n : ℕ}} → A → Vec A n → Vec A (suc n)
 abbrev z : Type 1
-z = Vec.tail_cons_0
+z = Vec.set_by_fields
 "
     );
     antt_terms::with_large_stack(move |_| {
@@ -343,7 +365,10 @@ z = Vec.tail_cons_0
         assert_eq!(z.errors[0].kind.name(), "NotYetSupported", "{:?}", z.errors);
         assert!(
             z.errors[0].message.finding().contains("indexed family")
-                && z.errors[0].message.finding().contains("tail_c_d"),
+                && z.errors[0]
+                    .message
+                    .finding()
+                    .contains("premise on the index types"),
             "{:?}",
             z.errors
         );
@@ -730,6 +755,82 @@ fn a_derived_definition_too_large_for_the_arena_is_its_declarations_refusal() {
         let x = c.decls.iter().find(|d| d.name == "x").expect("x");
         assert_eq!(x.status, crate::session::Status::Admitted, "{x:?}");
         assert_eq!(c.verdict(), crate::session::Verdict::OutOfMemory);
+    });
+}
+
+/// An indexed family is not refused for the size of its no confusion: where that meets a limit, the family stands with the
+/// course-of-values equipment, and naming what is missing says so. The constructor is that of the test above, and `Below` fits.
+#[test]
+fn no_confusion_too_large_for_the_arena_leaves_an_indexed_family_as_it_was() {
+    let src = format!(
+        "{NAT}data D : ℕ → Type 0 where\n  c : {}D zero\n\nabbrev x : D zero → D zero\nx y = y\n\nabbrev z : Type 1\nz = D.no_confusion\n",
+        "ℕ → ".repeat(300)
+    );
+    antt_terms::with_large_stack(move |_| {
+        let c = crate::session::check_file_with(
+            &src,
+            crate::session::CheckOptions::under(
+                antt_terms::store::Limits::on(antt_terms::StackBudget::UNLIMITED)
+                    .with_arena(antt_terms::syntax::ArenaCapacity::with_nodes(1 << 16)),
+            ),
+        );
+        for name in ["D", "x"] {
+            let d = c.decls.iter().find(|d| d.name == name).expect(name);
+            assert_eq!(d.status, crate::session::Status::Admitted, "{d:?}");
+        }
+        let derived = |n: &str| c.ty(n).is_some();
+        assert!(derived("D.Below") && derived("D.rec_below"));
+        for n in ["D.ap_c", "D.NoConfusion", "D.diag", "D.no_confusion"] {
+            assert!(!derived(n), "{n}");
+        }
+        let z = c.decls.iter().find(|d| d.name == "z").expect("z");
+        assert_eq!(z.errors[0].kind.name(), "NotYetSupported", "{:?}", z.errors);
+    });
+}
+
+/// In a `mutual` block it is there for every sort or for none: what was made for the first sort goes again when the second one's
+/// meets the limit, of steps here. With more room there is all of it.
+#[test]
+fn no_confusion_of_a_block_with_an_index_is_made_whole_or_not_at_all() {
+    let src = format!(
+        "{NAT}mutual\n  data Few : ℕ → Type 0 where\n    few : (n : ℕ) → Few n\n  data Many : ℕ → Type 0 where\n    many : {}Many zero\n\nabbrev x : Few zero → Few zero\nx y = y\n",
+        "ℕ → ".repeat(60)
+    );
+    antt_terms::with_large_stack(move |_| {
+        // (each name, and whether the definition is there)
+        let there = |steps: Option<u64>| {
+            let c = check_within(&src, steps);
+            c.accepted().then(|| {
+                // (a row names no definition that was withdrawn)
+                for name in ["Few", "Many"] {
+                    let there = c.ty(&format!("{name}.no_confusion")).is_some();
+                    let row = derived_row(&c, name);
+                    let named = [row.no_confusion, row.diag, row.no_confusion_fn];
+                    assert_eq!(named.map(|it| it.is_some()), [there; 3], "{name}: {row:?}");
+                    assert_eq!(row.ap.len(), usize::from(there), "{name}: {row:?}");
+                    assert_eq!(row.tails.len(), row.ap.len(), "{name}: {row:?}");
+                }
+                [
+                    "Few.ap_few",
+                    "Few.no_confusion",
+                    "Many.ap_many",
+                    "Many.NoConfusion",
+                    "Many.no_confusion",
+                ]
+                .map(|n| c.ty(n).is_some())
+            })
+        };
+        assert_eq!(there(None), Some([true; 5]));
+        let ladder = (0..14).map(|k| there(Some(1_000 << k)));
+        let accepted: Vec<_> = ladder.skip_while(|it| it.is_none()).collect();
+        for it in &accepted {
+            assert!(
+                [[false; 5], [true; 5]].map(Some).contains(it),
+                "{accepted:?}"
+            );
+        }
+        assert_eq!(accepted.first(), Some(&Some([false; 5])), "{accepted:?}");
+        assert_eq!(accepted.last(), Some(&Some([true; 5])), "{accepted:?}");
     });
 }
 
@@ -1165,7 +1266,7 @@ data Vec (A : Type 0) : ℕ → Type 0 where
   nil  : Vec A zero
   cons : {{n : ℕ}} → A → Vec A n → Vec A (suc n)
 abbrev x : Type 1
-x = Vec.NoConfusion {{0}}
+x = Vec.set_by_fields
 "
     );
     antt_terms::with_large_stack(move |_| {

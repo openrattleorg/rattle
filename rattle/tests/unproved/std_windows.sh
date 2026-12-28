@@ -199,8 +199,8 @@ for call in read write; do
         { echo "the call $call is not bound to files::$call"; exit 1; }
 done
 # The part `net` is bound too.
-for call in socket bind listen accept4 connect shutdown getsockname getpeername sendto recvfrom recvfrom_no_address \
-    ioctl_fionbio poll; do
+for call in socket bind listen accept accept4 accept4_no_address connect shutdown getsockname getpeername sendto recvfrom \
+    recvfrom_no_address ioctl_fionbio poll; do
     grep -q "crate::os::windows::net::$call(" "$twin" ||
         { echo "the call $call is not bound to net::$call"; exit 1; }
 done
@@ -368,7 +368,7 @@ status=0
 
 # The programs that run on a Windows machine (`std_windows/windows/`) compile for Windows.
 for program in args/argprint env/environment env/exitcode env/paths net/calls net/inherit net/join net/names net/options net/tcp \
-    streams/stdin; do
+    streams/stdin os_names; do
     rm -rf program
     mkdir -p program
     cp "$here/std_windows/windows/$program.rt" program/app.rt

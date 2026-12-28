@@ -1,0 +1,96 @@
+// Copyright 2013-2014 The Rust Project Developers. Changed by the Open Rattle contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The operators, for each way to borrow the numbers, and for small numbers on the right.
+
+use std::ops::{Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign};
+use std::ops::{Div, DivAssign, Mul, MulAssign, Rem, RemAssign, Sub, SubAssign};
+
+use super::{BigUint, addition, bits, division, multiplication, subtraction, trimmed};
+
+macro_rules! numbers {
+    ($($Op:ident $op:ident $OpAssign:ident $op_assign:ident $work:path;)*) => {$(
+        impl $Op<&BigUint> for BigUint {
+            type Output = BigUint;
+            fn $op(self, other: &BigUint) -> BigUint {
+                $work(self, &other.data)
+            }
+        }
+
+        impl $Op<BigUint> for BigUint {
+            type Output = BigUint;
+            fn $op(self, other: BigUint) -> BigUint {
+                $work(self, &other.data)
+            }
+        }
+
+        impl $Op<&BigUint> for &BigUint {
+            type Output = BigUint;
+            fn $op(self, other: &BigUint) -> BigUint {
+                $work(self.clone(), &other.data)
+            }
+        }
+
+        impl $Op<BigUint> for &BigUint {
+            type Output = BigUint;
+            fn $op(self, other: BigUint) -> BigUint {
+                $work(self.clone(), &other.data)
+            }
+        }
+
+        impl $OpAssign<&BigUint> for BigUint {
+            fn $op_assign(&mut self, other: &BigUint) {
+                *self = $work(std::mem::take(self), &other.data);
+            }
+        }
+
+        impl $OpAssign<BigUint> for BigUint {
+            fn $op_assign(&mut self, other: BigUint) {
+                *self = $work(std::mem::take(self), &other.data);
+            }
+        }
+    )*};
+}
+
+numbers! {
+    Add add AddAssign add_assign addition::add;
+    Sub sub SubAssign sub_assign subtraction::sub;
+    Mul mul MulAssign mul_assign multiplication::mul;
+    Div div DivAssign div_assign division::div;
+    Rem rem RemAssign rem_assign division::rem;
+    BitAnd bitand BitAndAssign bitand_assign bits::and;
+    BitOr bitor BitOrAssign bitor_assign bits::or;
+    BitXor bitxor BitXorAssign bitxor_assign bits::xor;
+}
+
+macro_rules! small_numbers {
+    ($($Op:ident $op:ident $OpAssign:ident $op_assign:ident $work:path: $($T:ty)*;)*) => {$($(
+        impl $Op<$T> for BigUint {
+            type Output = BigUint;
+            fn $op(self, other: $T) -> BigUint {
+                $work(self, trimmed(&[other as u64]))
+            }
+        }
+
+        impl $Op<$T> for &BigUint {
+            type Output = BigUint;
+            fn $op(self, other: $T) -> BigUint {
+                $work(self.clone(), trimmed(&[other as u64]))
+            }
+        }
+
+        impl $OpAssign<$T> for BigUint {
+            fn $op_assign(&mut self, other: $T) {
+                *self = $work(std::mem::take(self), trimmed(&[other as u64]));
+            }
+        }
+    )*)*};
+}
+
+small_numbers! {
+    Add add AddAssign add_assign addition::add: u8 u16 u32 u64 usize;
+    Sub sub SubAssign sub_assign subtraction::sub: u8 u16 u32 u64 usize;
+    Mul mul MulAssign mul_assign multiplication::mul: u8 u16 u32 u64 usize;
+    Div div DivAssign div_assign division::div: u8 u16 u32 u64 usize;
+    Rem rem RemAssign rem_assign division::rem: u8 u16 u32 u64 usize;
+}

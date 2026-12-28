@@ -18,6 +18,8 @@ struct Operator {
     name: String,
     head: Head,
     fixity: Option<Fixity>,
+    barred: bool,
+    pays: Vec<u32>,
 }
 
 /// The table given extensionally: operator `OpId(i)` is `ops[i]`, and candidates come in list
@@ -25,18 +27,35 @@ struct Operator {
 struct Table {
     ops: Vec<Operator>,
     patterns: Vec<Vec<PatElem>>,
+    /// the operators that are offered with several fixities (their own is then none), and these
+    offered: Vec<(OpId, Vec<Fixity>)>,
+    /// the operator whose name a Σ binder takes: beneath it, a local with no fixity
+    taken: Option<OpId>,
+    depth: std::cell::Cell<u32>,
 }
 
 impl Table {
     fn new(ops: Vec<Operator>) -> Table {
         let patterns = ops.iter().map(|o| pattern(&o.name)).collect();
-        Table { ops, patterns }
+        Table {
+            ops,
+            patterns,
+            offered: Vec::new(),
+            taken: None,
+            depth: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl Table {
+    fn is_local(&self, op: OpId) -> bool {
+        self.depth.get() > 0 && self.taken == Some(op)
     }
 }
 
 impl Operators for Table {
     fn answer_beneath(&self, depth: u32) -> u32 {
-        depth
+        self.depth.replace(depth)
     }
 
     fn name(&self, op: OpId) -> &str {
@@ -51,7 +70,7 @@ impl Operators for Table {
         let o = &self.ops[op.0 as usize];
         OpInfo {
             head: o.head.clone(),
-            fixity: o.fixity,
+            fixity: o.fixity.filter(|_| !self.is_local(op)),
             declarable: Declarable::Declaration,
         }
     }
@@ -79,6 +98,21 @@ impl Operators for Table {
             .filter(|&id| self.pattern(id).contains(&PatElem::Part(part.to_string())))
             .collect()
     }
+
+    fn barred(&self, op: OpId) -> bool {
+        self.ops[op.0 as usize].barred && !self.is_local(op)
+    }
+
+    fn fixities(&self, op: OpId) -> Vec<Fixity> {
+        match self.offered.iter().find(|(it, _)| *it == op) {
+            Some((_, all)) if !self.is_local(op) => all.clone(),
+            _ => self.fixity(op).into_iter().collect(),
+        }
+    }
+
+    fn pays(&self, op: OpId, barred: OpId) -> bool {
+        self.ops[op.0 as usize].pays.contains(&barred.0)
+    }
 }
 
 fn ops() -> Vec<Operator> {
@@ -86,6 +120,8 @@ fn ops() -> Vec<Operator> {
         name: name.into(),
         head: Head::global(GlobalId(k)),
         fixity: fx.map(|(assoc, level)| Fixity { assoc, level }),
+        barred: false,
+        pays: Vec::new(),
     };
     vec![
         mk("◌+◌", Some((Assoc::Left, 6)), 0),
@@ -104,7 +140,7 @@ fn ops() -> Vec<Operator> {
 }
 
 /// Words: lowercase identifiers are operands; `×`; `{x=e}` a named
-/// argument; `[r]` a restriction; anything else must be a part or a section of an operator.
+/// argument; `[r]` a restriction; `Σ` a binder, whose body is beneath it; anything else must be a part or a section of an operator.
 fn items(ast: &mut Ast, ops: &[Operator], src: &str) -> Vec<SeqItem> {
     let all_parts: Vec<String> = ops
         .iter()
@@ -131,6 +167,8 @@ fn items(ast: &mut Ast, ops: &[Operator], src: &str) -> Vec<SeqItem> {
             ));
         } else if w == "[r]" {
             out.push(SeqItem::Restrict(Vec::new(), span));
+        } else if w == "Σ" {
+            out.push(SeqItem::SigmaBinder(Vec::new(), 1, span, span));
         } else if let Some((i, kept)) = ops
             .iter()
             .enumerate()
@@ -476,6 +514,8 @@ fn mk(name: &str, fx: Option<(Assoc, u32)>, k: u32) -> Operator {
         name: name.into(),
         head: Head::global(GlobalId(k)),
         fixity: fx.map(|(assoc, level)| Fixity { assoc, level }),
+        barred: false,
+        pays: Vec::new(),
     }
 }
 
@@ -1068,6 +1108,460 @@ fn one_shape_of_long_chain() {
             "\nresolved {shape}: {small:?} at {n}, {large:?} at {large_n}; the peak grew by {grew}"
         );
     }
+}
+
+/// A small seeded generator (xorshift), for the drawn tables and texts below.
+struct Seeded(u32);
+
+impl Seeded {
+    fn draw(&mut self, below: usize) -> usize {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x as usize % below
+    }
+}
+
+const DRAWN_SHAPES: [&str; 12] = [
+    "◌⊢◌",
+    "◌∶◌",
+    "◌⊢◌∶◌",
+    "◌⇒◌",
+    "◌!",
+    "◌!◌",
+    "⟨◌⟩",
+    "◌⟨◌⟩",
+    "⟨◌∣◌⟩",
+    "-◌",
+    "◌-◌",
+    "¬◌",
+];
+
+/// A drawn table of 1 to 4 of the shapes, levels 4 to 8, any associativity; `None` where
+/// candidates of one first part and role clash (another fixity for led ones, another level for
+/// two prefix ones).
+fn drawn_table(rng: &mut Seeded) -> Option<Vec<Operator>> {
+    let mut picked: Vec<usize> = Vec::new();
+    while picked.len() < 1 + rng.draw(4) {
+        let shape = rng.draw(DRAWN_SHAPES.len());
+        if !picked.contains(&shape) {
+            picked.push(shape);
+        }
+    }
+    let mut out = Vec::new();
+    for (k, &shape) in picked.iter().enumerate() {
+        let assoc = [Assoc::Left, Assoc::Right, Assoc::Non][rng.draw(3)];
+        out.push(mk(
+            DRAWN_SHAPES[shape],
+            Some((assoc, 4 + rng.draw(5) as u32)),
+            k as u32,
+        ));
+    }
+    let first_and_role = |op: &Operator| {
+        let pat = pattern(&op.name);
+        let led = matches!(pat.first(), Some(PatElem::Hole));
+        let first = match if led { pat.get(1) } else { pat.first() } {
+            Some(PatElem::Part(part)) => part.clone(),
+            _ => String::new(),
+        };
+        (led, first)
+    };
+    for (i, op) in out.iter().enumerate() {
+        let (led, first) = first_and_role(op);
+        let pat = pattern(&op.name);
+        let prefix = !led && matches!(pat.last(), Some(PatElem::Hole));
+        for other in out.iter().skip(i + 1) {
+            let (other_led, other_first) = first_and_role(other);
+            if first != other_first || led != other_led {
+                continue;
+            }
+            let other_pat = pattern(&other.name);
+            let other_prefix = !other_led && matches!(other_pat.last(), Some(PatElem::Hole));
+            let clash = (led && op.fixity != other.fixity)
+                || (prefix
+                    && other_prefix
+                    && op.fixity.map(|f| f.level) != other.fixity.map(|f| f.level));
+            if clash {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A drawn text of 1 to 8 items: operands, and the table's parts.
+fn drawn_text(rng: &mut Seeded, ops: &[Operator]) -> String {
+    let mut pool: Vec<String> = vec!["a".into(), "b".into()];
+    for op in ops {
+        for elem in pattern(&op.name) {
+            if let PatElem::Part(part) = elem
+                && !pool.contains(&part)
+            {
+                pool.push(part);
+            }
+        }
+    }
+    (0..1 + rng.draw(8))
+        .map(|_| pool[rng.draw(pool.len())].clone())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shown_table(ops: &[Operator]) -> String {
+    ops.iter()
+        .map(|op| match op.fixity {
+            Some(f) => format!(
+                "{}:{}{}",
+                op.name,
+                match f.assoc {
+                    Assoc::Left => "l",
+                    Assoc::Right => "r",
+                    Assoc::Non => "n",
+                },
+                f.level
+            ),
+            None => op.name.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Resolve `src` over `ops`: whether it read, whether it was refused as ambiguous, and the
+/// operators it used.
+fn read_once(ops: &[Operator], src: &str) -> (bool, bool, Vec<OpId>) {
+    let mut ast = Ast::default();
+    let its = items(&mut ast, ops, src);
+    let whole = Span::new(0, src.split_whitespace().count() * 10);
+    match resolve(
+        &mut ast,
+        &Table::new(ops.to_vec()),
+        its,
+        whole,
+        antt_terms::StackBudget::UNLIMITED,
+    ) {
+        Ok(r) => (true, false, r.uses.into_iter().map(|(op, _)| op).collect()),
+        Err(e) => {
+            let ambiguous = matches!(e.message.matter(), Some(crate::matter::Matter::Scope(found)) if matches!(&**found, crate::matter::scope::Finding::AmbiguousOperator { .. }));
+            (false, ambiguous, Vec::new())
+        }
+    }
+}
+
+/// The second reader over `src`: whether it reads to the end, and the barred operator a
+/// reading uses, if any does.
+fn second_reads(ops: &[Operator], src: &str) -> Option<Option<OpId>> {
+    second_reads_over(&Table::new(ops.to_vec()), src)
+}
+
+fn second_reads_over(table: &Table, src: &str) -> Option<Option<OpId>> {
+    let mut ast = Ast::default();
+    let its = items(&mut ast, &table.ops, src);
+    barred::reads(
+        &ast,
+        table,
+        &its,
+        Span::new(0, src.split_whitespace().count() * 10),
+        antt_terms::StackBudget::UNLIMITED,
+    )
+    .expect("an unlimited budget does not give out")
+    .map(|barred| barred.map(|it| it.op))
+}
+
+#[test]
+fn without_a_clash_both_readers_agree() {
+    let mut rng = Seeded(0x5eed_0001);
+    let (mut read, mut refused, mut skipped) = (0, 0, 0);
+    for _ in 0..20_000 {
+        let Some(ops) = drawn_table(&mut rng) else {
+            skipped += 1;
+            continue;
+        };
+        let src = drawn_text(&mut rng, &ops);
+        let (is_ok, ambiguous, _) = read_once(&ops, &src);
+        if ambiguous {
+            skipped += 1;
+            continue;
+        }
+        let can_read = second_reads(&ops, &src).is_some();
+        assert_eq!(can_read, is_ok, "{}: {src}", shown_table(&ops));
+        if is_ok {
+            read += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    assert!(
+        read > 0 && refused > 0,
+        "{read} read, {refused} refused, {skipped} skipped"
+    );
+}
+
+#[test]
+fn a_barred_operator_reads_what_it_read_before() {
+    let mut rng = Seeded(0x5eed_0002);
+    let (mut used, mut not_used, mut skipped) = (0, 0, 0);
+    for _ in 0..20_000 {
+        let Some(ops) = drawn_table(&mut rng) else {
+            skipped += 1;
+            continue;
+        };
+        let src = drawn_text(&mut rng, &ops);
+        let g = rng.draw(ops.len());
+        let (is_ok, ambiguous, uses) = read_once(&ops, &src);
+        if ambiguous {
+            skipped += 1;
+            continue;
+        }
+        let mut barred_ops = ops.clone();
+        barred_ops[g].barred = true;
+        let reports = second_reads(&barred_ops, &src) == Some(Some(OpId(g as u32)));
+        let live_uses = is_ok && uses.contains(&OpId(g as u32));
+        assert_eq!(
+            reports,
+            live_uses,
+            "{} with index {g} barred: {src}",
+            shown_table(&ops)
+        );
+        if live_uses {
+            used += 1;
+        } else {
+            not_used += 1;
+        }
+    }
+    assert!(
+        used > 0 && not_used > 0,
+        "{used} used, {not_used} not used, {skipped} skipped"
+    );
+}
+
+/// A barred operator that is offered with two fixities is found where it is found with one of them, and only there.
+#[test]
+fn a_barred_operator_with_two_fixities_reads_what_it_reads_with_either() {
+    let mut rng = Seeded(0x5eed_0003);
+    let (mut by_one_alone, mut by_neither) = (0, 0);
+    for _ in 0..20_000 {
+        let Some(mut ops) = drawn_table(&mut rng) else {
+            continue;
+        };
+        let src = drawn_text(&mut rng, &ops);
+        let g = rng.draw(ops.len());
+        let Some(one) = ops[g].fixity else { continue };
+        let other = Fixity {
+            assoc: [Assoc::Left, Assoc::Right, Assoc::Non][rng.draw(3)],
+            level: rng.draw(10) as u32,
+        };
+        ops[g].barred = true;
+        let it = OpId(g as u32);
+        let mut found_with = |fixity| {
+            ops[g].fixity = Some(fixity);
+            second_reads(&ops, &src) == Some(Some(it))
+        };
+        let (with_one, with_other) = (found_with(one), found_with(other));
+        let said = format!("{} at {one:?} and {other:?}: {src}", ops[g].name);
+        let table = offered_with(ops, g, &[one, other]);
+        let with_both = second_reads_over(&table, &src) == Some(Some(it));
+        assert_eq!(with_both, with_one || with_other, "{said}");
+        by_one_alone += usize::from(with_one != with_other);
+        by_neither += usize::from(!with_both);
+    }
+    assert!(
+        by_one_alone > 0 && by_neither > 0,
+        "{by_one_alone} by one alone, {by_neither} by neither"
+    );
+}
+
+/// The table of `ops`, of which the one at `barred` is barred and offered with each of `all`.
+fn offered_with(mut ops: Vec<Operator>, barred: usize, all: &[Fixity]) -> Table {
+    ops[barred].barred = true;
+    ops[barred].fixity = match all {
+        [its_own] => Some(*its_own),
+        _ => None,
+    };
+    let mut table = Table::new(ops);
+    table.offered.push((OpId(barred as u32), all.to_vec()));
+    table
+}
+
+fn accepts(table: &Table, src: &str) -> bool {
+    let mut ast = Ast::default();
+    let its = items(&mut ast, &table.ops, src);
+    let whole = Span::new(0, src.split_whitespace().count() * 10);
+    let stack = antt_terms::StackBudget::UNLIMITED;
+    resolve(&mut ast, table, its, whole, stack).is_ok()
+}
+
+/// What another fixity makes possible at a place must not hide what the first one reads there.
+#[test]
+fn another_fixity_hides_no_reading_of_a_barred_operator() {
+    use Assoc::{Left, Non, Right};
+    let at = |assoc, level| Fixity { assoc, level };
+    // `(a !) - (- (b ∶ c))` with `-◌` at 4: at 7 it could be the operand of `◌!◌`
+    let minus = vec![
+        mk("-◌", None, 0),
+        mk("◌-◌", Some((Right, 3)), 1),
+        mk("◌!", Some((Left, 6)), 2),
+        mk("◌!◌", Some((Left, 6)), 3),
+        mk("◌∶◌", Some((Non, 6)), 4),
+    ];
+    // the operators that are not barred read this one whole
+    let closed = vec![
+        mk("-◌;◌", None, 0),
+        mk("-◌;", Some((Non, 3)), 1),
+        mk("◌-", Some((Left, 3)), 2),
+        mk("-◌", Some((Non, 3)), 3),
+        mk("◌;", Some((Right, 7)), 4),
+    ];
+    for (ops, src, [one, other]) in [
+        (minus, "a ! - - b ∶ c", [at(Right, 4), at(Right, 7)]),
+        (closed, "- - a ; - ; a ; ;", [at(Left, 6), at(Right, 3)]),
+    ] {
+        let found = |all: &[Fixity]| {
+            let table = offered_with(ops.clone(), 0, all);
+            assert!(!accepts(&table, src), "{all:?}: {src}");
+            second_reads_over(&table, src) == Some(Some(OpId(0)))
+        };
+        assert!(found(&[one]) || found(&[other]), "{src}");
+        assert!(found(&[one, other]) && found(&[other, one]), "{src}");
+    }
+}
+
+/// Beneath a binder that takes its name, a barred operator is a local: it has none of the fixities that the barred one is offered with.
+#[test]
+fn a_local_has_no_fixity_of_the_barred_operator_that_it_covers() {
+    let its = |level| Fixity {
+        assoc: Assoc::Right,
+        level,
+    };
+    for all in [&[its(0)][..], &[its(0), its(1)], &[its(1), its(0)]] {
+        let mut table = offered_with(vec![mk("-◌", None, 0)], 0, all);
+        table.taken = Some(OpId(0));
+        let found = second_reads_over(&table, "- Σ - a");
+        assert_eq!(found, Some(Some(OpId(0))), "{all:?}");
+    }
+}
+
+/// Seven barred operators with two fixities each have 128 ways to be read: too many to try, so the text is refused for the first of them.
+#[test]
+fn too_many_ways_to_read_barred_operators_are_a_refusal() {
+    let words = ["+", "*", "∷", "≡", "∘", "⋆", "∙"];
+    for many in [6, 7] {
+        let names = words[..many].iter().map(|word| format!("◌{word}◌"));
+        let mut ops = Vec::from_iter(names.zip(0..).map(|(name, k)| mk(&name, None, k)));
+        ops.iter_mut().for_each(|op| op.barred = true);
+        let mut table = Table::new(ops);
+        for k in 0..many as u32 {
+            let all = [4, 5].map(|level| Fixity {
+                assoc: Assoc::Left,
+                level,
+            });
+            table.offered.push((OpId(k), all.to_vec()));
+        }
+        // (an operator at the end has no operand after it, so there is no reading of any kind)
+        let src = format!("a {} a {}", words[..many].join(" a "), words[0]);
+        let expected = (many == 7).then_some(Some(OpId(0)));
+        assert_eq!(second_reads_over(&table, &src), expected, "{src}");
+    }
+}
+
+/// Resolve `src` over `ops`, showing the reading or giving the refusal.
+fn outcome(ops: Vec<Operator>, src: &str) -> Result<String, FixityError> {
+    let mut ast = Ast::default();
+    let its = items(&mut ast, &ops, src);
+    let words: Vec<&str> = src.split_whitespace().collect();
+    let whole = Span::new(0, words.len() * 10);
+    match resolve(
+        &mut ast,
+        &Table::new(ops.clone()),
+        its,
+        whole,
+        antt_terms::StackBudget::UNLIMITED,
+    ) {
+        Ok(r) => Ok(show(&ast, &words, &ops, r.tm)),
+        Err(e) => Err(e),
+    }
+}
+
+#[test]
+fn a_barred_operator_and_the_debts_of_its_neighbors() {
+    // ⋆ infixr 6, hidden ◌⊢◌∶◌ infixr 5, live ◌⊢◌ infixr 7 that pays, live ◌∶◌ infixr 4
+    let led = |pays: bool| {
+        let mut ops = vec![
+            mk("◌⋆◌", Some((Assoc::Right, 6)), 0),
+            mk("◌⊢◌∶◌", Some((Assoc::Right, 5)), 1),
+            mk("◌⊢◌", Some((Assoc::Right, 7)), 2),
+            mk("◌∶◌", Some((Assoc::Right, 4)), 3),
+        ];
+        ops[1].barred = true;
+        if pays {
+            ops[2].pays.push(1);
+        }
+        ops
+    };
+    let e = outcome(led(true), "a ⋆ b ⊢ c ∶ d").expect_err("the barred operator reads it whole");
+    assert_eq!(e.barred, Some(OpId(1)));
+    assert!(
+        e.message.finding().contains("cannot stand here"),
+        "{}",
+        e.message.finding()
+    );
+    assert_eq!(outcome(led(true), "a ⊢ b").expect("paid"), "[◌⊢◌ a b]");
+    let e = outcome(led(false), "a ⊢ b").expect_err("an unpaid debt");
+    assert_eq!(e.barred, None);
+    assert!(
+        e.message
+            .finding()
+            .contains("share their first name part but not a fixity"),
+        "{}",
+        e.message.finding()
+    );
+    // the same three for prefixes: hidden ⊢◌∶◌ infixr 5, live ⊢◌ infixr 7
+    let prefix = |pays: bool| {
+        let mut ops = vec![
+            mk("◌⋆◌", Some((Assoc::Right, 6)), 0),
+            mk("⊢◌∶◌", Some((Assoc::Right, 5)), 1),
+            mk("⊢◌", Some((Assoc::Right, 7)), 2),
+        ];
+        ops[1].barred = true;
+        if pays {
+            ops[2].pays.push(1);
+        }
+        ops
+    };
+    let e = outcome(prefix(true), "⊢ a ⋆ b ∶ c").expect_err("the barred operator reads it whole");
+    assert_eq!(e.barred, Some(OpId(1)));
+    assert!(
+        e.message.finding().contains("cannot stand here"),
+        "{}",
+        e.message.finding()
+    );
+    assert_eq!(outcome(prefix(true), "⊢ a").expect("paid"), "[⊢◌ a]");
+    let e = outcome(prefix(false), "⊢ a").expect_err("an unpaid debt");
+    assert_eq!(e.barred, None);
+    assert!(
+        e.message
+            .finding()
+            .contains("share their first name part but not a fixity"),
+        "{}",
+        e.message.finding()
+    );
+}
+
+#[test]
+fn a_barred_postfix_beside_a_closed_operator() {
+    // hidden postfix ◌⟨◌⟩ beside a live closed ⟨◌⟩
+    let mut ops = vec![mk("◌⟨◌⟩", Some((Assoc::Left, 6)), 0), mk("⟨◌⟩", None, 1)];
+    ops[0].barred = true;
+    let e = outcome(ops.clone(), "f ⟨ x ⟩").expect_err("the barred postfix reads it whole");
+    assert_eq!(e.barred, Some(OpId(0)));
+    assert_eq!(outcome(ops, "⟨ x ⟩").expect("read"), "[⟨◌⟩ x]");
+    // hidden closed ⟨◌⟩ beside a live ◌⟨◌⟩
+    let mut ops = vec![mk("⟨◌⟩", None, 0), mk("◌⟨◌⟩", Some((Assoc::Left, 6)), 1)];
+    ops[0].barred = true;
+    assert_eq!(outcome(ops.clone(), "f ⟨ x ⟩").expect("read"), "[◌⟨◌⟩ f x]");
+    let e = outcome(ops, "⟨ x ⟩").expect_err("the barred closed operator reads it whole");
+    assert_eq!(e.barred, Some(OpId(0)));
 }
 
 /// The process's high-water resident set size (`VmHWM`), where `/proc` reports it.

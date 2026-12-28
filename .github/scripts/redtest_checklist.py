@@ -3,6 +3,12 @@
 
     python3 -B .github/scripts/redtest_checklist.py           # rewrite it
     python3 -B .github/scripts/redtest_checklist.py --check   # exit 1 if it is out of date
+    python3 -B .github/scripts/redtest_checklist.py --inventory   # print the file census
+
+The committed file holds only what changes when a module or a check changes:
+which modules exist and which checks cover them. It holds no file count,
+because a count changes with every added file, and then every two open pull
+requests conflict in this one file. The counts are printed by --inventory.
 
 The checklist is generated from the tracked files and from CHECKS below, so it
 never drifts from the tree: every tracked file lands in exactly one class, every
@@ -40,6 +46,9 @@ MODULES = {
     "rattle-antt": "rattle/antt/",
     "build-manifests": "",  # Cargo.toml and Bazel files outside a module
     "x86-model": "x86-model/",
+    "arm64-model": "arm64-model/",
+    "ptx-model": "ptx-model/",
+    "win-model": "win-model/",
     "stack": "stack/",
 }
 
@@ -52,6 +61,7 @@ CI_AUTOMATION = {
     ".github/scripts/automerge_bot.py",
     ".github/workflows/antt.yml",
     ".github/workflows/pr-closed.yml",
+    ".github/workflows/queue-hold.yml",
     ".github/workflows/ci-sweep.yml",
     ".github/workflows/automerge.yml",
 }
@@ -61,16 +71,16 @@ CHECKS = [
     {
         "id": "antt-landing-gate",
         "label": "devloop --landing builds antt and runs every crate's tests and the fixture suites",
-        "owners": ["antt-crate-*", "antt-kernels", "antt-lib", "antt-mathlib", "antt-port", "patched-vendored"],
+        "owners": ["antt-crate-*", "antt-kernels", "antt-lib", "antt-mathlib", "antt-port", "patched-vendored", "build-manifests"],
         "entry": "antt/devloop.sh --landing (CI job: devloop --landing (Linux x86-64))",
         "environment": "linux_host",
         "control": "not yet: no mutation has been run against the landing gate",
     },
     {
         "id": "antt-release-macos",
-        "label": "release build on macOS arm64 checks the standard library, twice (cold and cached)",
+        "label": "release build on Linux x86-64 and macOS arm64 checks the standard library, twice (cold and cached)",
         "owners": ["antt-crate-antt", "antt-crate-antt-cli", "rattle-library"],
-        "entry": "CI job: release build (macOS arm64)",
+        "entry": "python3 .github/scripts/antt_std_check.py (CI jobs: release build (Linux x86-64), release build (macOS arm64))",
         "environment": "host",
         "control": "not yet: no mutation has been run against the std check",
     },
@@ -78,7 +88,7 @@ CHECKS = [
         "id": "first-proof-tutorial",
         "label": "the first-proof tutorial shows what antt really prints",
         "owners": ["antt-crate-antt-cli"],
-        "entry": "python3 .github/scripts/first_proof.py (CI job: release build (macOS arm64))",
+        "entry": "python3 .github/scripts/first_proof.py (CI jobs: release build (Linux x86-64), release build (macOS arm64))",
         "environment": "host",
         "control": "not yet",
     },
@@ -114,10 +124,67 @@ CHECKS = [
         "environment": "linux_host",
         "control": "not yet",
     },
+    {
+        "id": "rattle-names",
+        "label": "every link, mounted folder, Bazel label and module that Rattle's build files name is in the tree; it compiles and proves nothing",
+        "owners": ["rattle-compiler", "rattle-library", "rattle-logic", "rattle-bootstrap", "rattle-reference", "rattle-examples",
+                   "rattle-antt", "x86-model", "build-manifests"],
+        "entry": "python3 -B .github/scripts/rattle_refs.py (CI job: repo checks)",
+        "environment": "host",
+        "control": "automatic: test_rattle_refs.py plants a wrong name in a small tree for each module and requires it to be named; .github/scripts/ci_controls.py plants bugs in the check itself (CI job: repo checks)",
+    },
+    {
+        "id": "rattle-bootstrap-weekly",
+        "label": "the compiler builds itself from source, once a week and never on a pull request",
+        "owners": ["rattle-compiler", "rattle-bootstrap", "rattle-logic"],
+        "entry": ".github/workflows/bootstrap.yml (CI workflow: weekly, Linux x86-64)",
+        "environment": "linux_host",
+        "control": "not yet: no mutation has been run against the weekly build",
+    },
+    {
+        "id": "reference-types-copy",
+        "label": "the reference semantics' copy of the compiler's types is up to date; its rules are not run",
+        "owners": ["rattle-reference"],
+        "entry": "rattle/reference/mounts/generate.sh --check (CI job: repo checks)",
+        "environment": "host",
+        "control": "automatic: test_reference_mounts.py adds a parser case without its copy and requires --check to refuse it (CI job: repo checks)",
+    },
+    {
+        "id": "x86-run-host-tests",
+        "label": "x86-run's C code: timers after a fork, races in confine, the timers table, socket addresses; not the Lean or AnTT model",
+        "owners": ["x86-model"],
+        "entry": ".github/workflows/x86-run.yml (CI workflow: x86-run, when those files change)",
+        "environment": "linux_host",
+        "control": "automatic for the fork test alone: the same test without the reset must fail (CI workflow: x86-run)",
+    },
+    {
+        "id": "lean-models",
+        "label": "the Lean models of ARM64, PTX and Windows build with their proofs and tests; not their AnTT copies",
+        "owners": ["arm64-model", "ptx-model", "win-model"],
+        "entry": "python3 -B .github/scripts/model_checks.py (CI workflow: models, when a model changes)",
+        "environment": "linux_host",
+        "control": "automatic: model_checks.py plants one wrong rule in each model and requires its build to fail in another file; win-model's plant.py changes recorded traces in 15 ways",
+    },
+    {
+        "id": "processor-models-on-hardware",
+        "label": "the Lean models of x86-64 and ARM64 allow what a real processor does, for the instructions and states that the comparison runs; not their AnTT copies",
+        "owners": ["arm64-model", "x86-model"],
+        "entry": "python3 -B .github/scripts/model_hardware.py x86, and arm64 (CI workflow: model-hardware, when a model or the comparison changes)",
+        "environment": "linux_host",
+        "control": "automatic: model_hardware.py plants one wrong rule in each model and requires the comparison to find it",
+    },
+    {
+        "id": "windows-model-functions",
+        "label": "the Windows model has every function that the compiler lets a program call, or says why not, and its Lean and AnTT tables agree",
+        "owners": ["win-model"],
+        "entry": "python3 -B win-model/win-user/docs/check_lists.py (CI job: repo checks)",
+        "environment": "host",
+        "control": "not yet",
+    },
 ]
 
 TEST_PART = re.compile(r"(^|/)(tests?|fixtures|testdata|test-data)(/|$)")
-TEST_NAME = re.compile(r"(^|/)(test_[^/]*\.py|[^/]*_test\.(py|rs|go)|[^/]*\.test\.[jt]s|tests\.rs)$")
+TEST_NAME = re.compile(r"(^|/)(test_[^/]*\.py|[^/]*_test\.(py|rs|rt|go)|[^/]*\.test\.[jt]s|tests\.r[st])$")
 DOC_NAME = re.compile(r"(\.md|\.txt|\.rst|\.adoc|(^|/)(LICENSE|NOTICE|MAINTAINERS)[^/]*)$")
 TOOLING = re.compile(
     r"^(\.github/|skills/|site/|rfcs/|\.gitignore$|[A-Z-]+\.yaml$)"
@@ -135,9 +202,9 @@ def tracked():
 
 
 def patched():
-    """Paths FORK-CHANGES.yaml says we edit; a patched vendored file is ours."""
-    text = (ROOT / "FORK-CHANGES.yaml").read_text()
-    return re.findall(r'^  - \{"path": "([^"]+)"', text, re.M)
+    """Paths FORK-CHANGES.yaml and the files of fork-changes/ say we edit; a patched vendored file is ours."""
+    lists = [ROOT / "FORK-CHANGES.yaml", *sorted((ROOT / "fork-changes").glob("*.yaml"))]
+    return [path for one in lists for path in re.findall(r'^  - \{"path": "([^"]+)"', one.read_text(), re.M)]
 
 
 PATCHED = patched()
@@ -180,8 +247,8 @@ def module_of(path):
 
 
 def harness_of(path):
-    if path.endswith(".rs"):
-        return "rust (cargo test / rustc --test)"
+    if path.endswith(".rs") or path.startswith("stack/") and path.endswith(".rt"):
+        return "rattle (rattle --test; antt/ by its devloop.sh until it is built with Rattle)"
     if path.endswith(".py"):
         return "python (unittest and self-tests)"
     if path.endswith((".ts", ".js", ".mjs")):
@@ -199,7 +266,7 @@ RUST_TEST = re.compile(rb"#\[(?:test|tokio::test)\]")
 def rust_test_count(paths):
     n = 0
     for p in paths:
-        if p.endswith(".rs"):
+        if p.endswith((".rs", ".rt")):
             try:
                 n += len(RUST_TEST.findall((ROOT / p).read_bytes()))
             except OSError:
@@ -215,8 +282,9 @@ def owners_match(pattern, module):
     return module == pattern or (pattern.endswith("*") and module.startswith(pattern[:-1]))
 
 
-def render():
-    files = tracked()
+def census(files=None):
+    """(class counts, production files by module, test files by harness)."""
+    files = tracked() if files is None else files
     classes = collections.Counter()
     prod = collections.defaultdict(list)
     tests = collections.defaultdict(list)
@@ -227,6 +295,35 @@ def render():
             prod[module_of(p)].append(p)
         elif c == "test":
             tests[harness_of(p)].append(p)
+    return files, classes, prod, tests
+
+
+def inventory():
+    """The census, counted now from the tree; never committed (see the module text)."""
+    files, classes, prod, tests = census()
+    rust_prod = [p for ps in prod.values() for p in ps if p.endswith((".rs", ".rt"))]
+    lines = ["inventory:", "  discovery: git ls-files", "  tracked_files: %d" % len(files), "  classes:"]
+    for c in ("production", "test", "vendored", "tooling", "docs"):
+        lines.append("    %s: %d" % (c, classes[c]))
+    lines += ["test_inventory:", "  harnesses:"]
+    for h in sorted(tests):
+        lines.append("    - harness: " + q(h))
+        lines.append("      files: %d" % len(tests[h]))
+    lines.append("  rust_test_functions_in_production_files: %d" % rust_test_count(rust_prod))
+    lines.append("modules:")
+    for m in sorted(prod):
+        lines.append("  - id: " + m)
+        lines.append("    production_files: %d" % len(prod[m]))
+    return "\n".join(lines) + "\n"
+
+
+def uncovered(modules):
+    """The modules that no check names."""
+    return sorted(m for m in modules if not any(owners_match(o, m) for c in CHECKS for o in c["owners"]))
+
+
+def render(files=None):
+    _, _, prod, tests = census(files)
 
     covered = collections.defaultdict(list)
     for check in CHECKS:
@@ -235,10 +332,10 @@ def render():
                 if owners_match(pattern, m):
                     covered[m].append(check["id"])
 
-    rust_prod = [p for ps in prod.values() for p in ps if p.endswith(".rs")]
     lines = [
         "# Generated by " + COMMAND + "; do not edit by hand.",
-        "# Regenerate after adding, moving or deleting files, or after changing CHECKS in the generator.",
+        "# Regenerate after adding or removing a module or a test harness, or after changing CHECKS in the generator.",
+        "# Adding a file to a module that exists changes nothing here: the counts are not committed.",
         "schema: redtest-checklist-v1",
         "project:",
         "  name: openrattleorg/rattle",
@@ -249,32 +346,25 @@ def render():
         "  check: " + q(COMMAND + " --check"),
         "inventory:",
         "  discovery: git ls-files",
-        "  tracked_files: %d" % len(files),
-        "  classes:",
-    ]
-    for c in ("production", "test", "vendored", "tooling", "docs"):
-        lines.append("    %s: %d" % (c, classes[c]))
-    lines += [
+        "  census: " + q(COMMAND + " --inventory"),
+        "  classes: [production, test, vendored, tooling, docs]",
         "  exclusions:",
         "    vendored:",
         "      reason: third_party/ trees are upstream copies; each records its producer in its own README or NOTICE",
         "      review_trigger: a FORK-CHANGES.yaml entry names a third_party path; that file is then production (module patched-vendored)",
         "test_inventory:",
-        "  note: Counts are files per harness, discovered from paths; test identities are listed by each runner, not here.",
+        "  note: Harnesses are discovered from paths; files per harness are printed by --inventory; test identities are listed by each runner, not here.",
         "  harnesses:",
     ]
     for h in sorted(tests):
         lines.append("    - harness: " + q(h))
-        lines.append("      files: %d" % len(tests[h]))
     lines += [
-        "  rust_test_functions_in_production_files: %d" % rust_test_count(rust_prod),
         "  gaps:",
-        "    - Test identities are not enumerated per runner yet (cargo test -- --list, bun test, rattle system tests).",
+        "    - Test identities are not enumerated per runner yet (rattle --test, bun test, rattle system tests).",
         "modules:",
     ]
     for m in sorted(prod):
         lines.append("  - id: " + m)
-        lines.append("    production_files: %d" % len(prod[m]))
         if covered[m]:
             lines.append("    check_ids: [" + ", ".join(sorted(set(covered[m]))) + "]")
         else:
@@ -295,20 +385,24 @@ def render():
             "    freshness: {state: missing}",
             "    status: Not tested",
         ]
-    unmapped = sorted(m for m in prod if not covered[m])
+    unmapped = uncovered(prod)
     lines += [
         "summary:",
         "  checks: %d" % len(CHECKS),
         "  status: {pass: 0, fail: 0, not_coded: 0, not_tested: %d, needs_device: 0}" % len(CHECKS),
         "  modules: %d" % len(prod),
         "  modules_without_a_check: %d" % len(unmapped),
-        "  unmapped: [" + ", ".join(unmapped) + "]",
+        "  unmapped:" if unmapped else "  unmapped: []",
+    ] + ["    - " + m for m in unmapped] + [
         "  limits: Mapped is not tested; a module with a check but no current receipt is untested.",
     ]
     return "\n".join(lines) + "\n"
 
 
 def main(argv):
+    if argv[1:] == ["--inventory"]:
+        sys.stdout.write(inventory())
+        return 0
     text = render()
     if argv[1:] == ["--check"]:
         if not OUT.exists() or OUT.read_text() != text:

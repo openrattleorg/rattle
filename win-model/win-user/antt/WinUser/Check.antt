@@ -1,0 +1,229 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Whether the arguments of a call and the reply to it fit the row.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from WinUser.Bytes use
+    Entry, areBytes, at, find, getOr, has, holds, isEmpty, isEnvironment, isSome, isText, mapSome,
+    number, ones32, ones64, sameList, textLength, top32, top64, within
+from WinUser.Signature use Arg, Behind, Extent, Fill, Kind, Need, Param, Reply, Returns, Row
+from WinUser.State use Handle, findOpen, isSocket, socketsIn
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub numberOf : Option Arg → Option ℕ
+numberOf (some (Arg.num v)) = some v
+numberOf _ = none
+
+unfoldable pub pointedOf : Option Arg → Option ℕ
+pointedOf (some (Arg.cell b)) = cond (eqb (length b) 4) (some (number b)) none
+pointedOf _ = none
+
+unfoldable pub argNumber : List Arg → ℕ → Option ℕ
+argNumber args i = numberOf (at args i)
+
+-- The 32-bit number that is in memory for a parameter before the call.
+unfoldable pub argPointed : List Arg → ℕ → Option ℕ
+argPointed args i = pointedOf (at args i)
+
+unfoldable pub extentBytes : List Arg → Extent → Option ℕ
+extentBytes _ (Extent.fixed n) = some n
+extentBytes args (Extent.items i itemBytes) = mapSome (λ n. n * itemBytes) (argNumber args i)
+extentBytes args (Extent.pointed i) = argPointed args i
+
+unfoldable pub isFixed : Extent → Bool
+isFixed (Extent.fixed _) = true
+isFixed _ = false
+
+unfoldable pub accepts : Need → Kind → Bool
+accepts Need.io Kind.file = true
+accepts Need.io Kind.pipe = true
+accepts Need.io Kind.standard = true
+accepts Need.kernel k = not (isSocket k)
+accepts Need.timer Kind.timer = true
+accepts Need.waitable Kind.timer = true
+accepts Need.waitable Kind.thread = true
+accepts Need.socket Kind.socket = true
+accepts Need.any _ = true
+accepts _ _ = false
+
+unfoldable pub isIo : Need → Bool
+isIo Need.io = true
+isIo _ = false
+
+-- No handle: what `std` passes for a standard stream that the process does not have.
+unfoldable pub isNoHandle : ℕ → Bool
+isNoHandle v = eqb v 0 || eqb v ones64
+
+unfoldable pub fitsNeed : Need → ℕ → Option Handle → Bool
+fitsNeed need v none = isIo need && isNoHandle v
+fitsNeed need _ (some h) = accepts need h.kind
+
+unfoldable pub handleFits : List Handle → Need → ℕ → Bool
+handleFits handles need v = fitsNeed need v (findOpen v handles)
+
+-- A parameter that must be a file has no handle, so the call has to fail.
+unfoldable pub lacksHandle : List Param → List Arg → Bool
+lacksHandle (Param.handle Need.io ∷ params) (Arg.num v ∷ args) =
+    isNoHandle v || lacksHandle params args
+lacksHandle (_ ∷ params) (_ ∷ args) = lacksHandle params args
+lacksHandle _ _ = false
+
+-- Each entry of `WSAPoll` names an open socket or is to be skipped.
+unfoldable pub allSockets : List Handle → List ℕ → Bool
+allSockets _ [] = true
+allSockets handles (v ∷ rest) = handleFits handles Need.socket v && allSockets handles rest
+
+unfoldable pub paramFits : List Handle → List Arg → Param → Arg → Bool
+paramFits _ _ (Param.below limit) (Arg.num v) = ltb v limit
+paramFits _ _ (Param.oneOf values) (Arg.num v) = has v values
+paramFits _ _ (Param.flags mask) (Arg.num v) = within 32 v mask
+paramFits _ _ Param.null Arg.null = true
+paramFits _ _ Param.address (Arg.num v) = ltb 0 v && ltb v top64
+paramFits handles _ (Param.handle need) (Arg.num v) = handleFits handles need v
+paramFits _ _ Param.security Arg.null = true
+-- Its length, then no descriptor, then a `BOOL`.
+paramFits _ _ Param.security (Arg.bytes b) =
+    eqb (length b) 24
+    && (areBytes b && (eqb (number (take 4 b)) 24 && eqb (number (take 8 (drop 8 b))) 0))
+paramFits _ _ Param.text (Arg.bytes b) = areBytes b && isText b
+paramFits _ args (Param.reads size _) (Arg.bytes b) =
+    holds (extentBytes args size) (length b) && areBytes b
+paramFits _ args (Param.reads size optional) Arg.null =
+    optional && (isFixed size || holds (extentBytes args size) 0)
+paramFits _ args (Param.writes size _ _) (Arg.room n) = holds (extentBytes args size) n
+paramFits _ _ (Param.writes _ _ optional) Arg.null = optional
+paramFits _ args (Param.updates size _ _) (Arg.cell b) =
+    holds (extentBytes args size) (length b) && areBytes b
+paramFits _ _ (Param.updates _ _ optional) Arg.null = optional
+paramFits handles args (Param.polled i) (Arg.cell b) =
+    (holds (mapSome (λ n. n * 16) (argNumber args i)) (length b) && areBytes b)
+    && allSockets handles (socketsIn (length b) b)
+paramFits _ _ _ _ = false
+
+unfoldable pub paramsFit : List Handle → (all : List Arg) → List Param → List Arg → Bool
+paramsFit _ _ [] [] = true
+paramsFit handles all (p ∷ params) (a ∷ args) =
+    paramFits handles all p a && paramsFit handles all params args
+paramsFit _ _ _ _ = false
+
+unfoldable pub countOf : (result : ℕ) → Option ℕ → Option Bool
+countOf _ none = none
+countOf result (some n) = cond (leb result n) (some true) none
+
+-- Whether the call succeeded, or none if the function cannot answer this.
+unfoldable pub reading : List Arg → (result : ℕ) → Returns → Option Bool
+reading _ _ Returns.nothing = some true
+reading _ _ Returns.never = none
+reading _ x (Returns.any limit) = cond (ltb x limit) (some true) none
+reading _ x (Returns.nonzero limit) = cond (ltb 0 x && ltb x limit) (some true) none
+reading _ x (Returns.unless limit bad) =
+    cond (eqb x bad) (some false) (cond (ltb x limit) (some true) none)
+reading _ x (Returns.among values bad) =
+    cond (has x values) (some true) (cond (eqb x bad) (some false) none)
+reading args x (Returns.count i bad) = cond (eqb x bad) (some false) (countOf x (argNumber args i))
+reading _ x Returns.code = cond (eqb x 0) (some true) (cond (ltb x top32) (some false) none)
+reading args x (Returns.wait i) = cond (eqb x 0) (some true) (
+    cond (eqb x 258) (cond (holds (argNumber args i) ones32) none (some true))
+      (cond (eqb x ones32) (some false) none))
+
+-- The answer that means a failure, or that nothing is known (`FILE_TYPE_UNKNOWN`).
+unfoldable pub isBad : (result : ℕ) → Returns → Bool
+isBad x (Returns.unless _ bad) = eqb x bad
+isBad x (Returns.among _ bad) = eqb x bad
+isBad x (Returns.count _ bad) = eqb x bad
+isBad _ _ = false
+
+unfoldable pub isCode : Returns → Bool
+isCode Returns.code = true
+isCode _ = false
+
+-- The size of a class of `GetFileInformationByHandleEx`: `FILE_BASIC_INFO`, `FILE_STANDARD_INFO`,
+-- the attributes and tag, or, for a listing of a folder, the fixed part of its first entry.
+unfoldable pub infoBytes : ℕ → ℕ
+infoBytes c = cond (eqb c 0) 40 (cond (eqb c 1) 24 (cond (eqb c 9) 8 (cond (eqb c 10) 104 0)))
+
+-- What a success wrote for a parameter fits this. `size` is that of the buffer.
+unfoldable pub fillFits : List Arg → Reply → (size : ℕ) (written : List ℕ) → Fill → Bool
+fillFits _ _ size w Fill.whole = eqb (length w) size
+fillFits _ _ _ w (Fill.first n) = leb n (length w)
+fillFits _ reply _ w (Fill.counted i itemBytes) = elim (find i reply.outputs) [
+  | none ↦ false
+  | some count ↦ leb (number count * itemBytes) (length w)
+]
+fillFits _ reply _ w Fill.result = leb reply.result (length w)
+fillFits args reply _ w (Fill.text i) = elim (argNumber args i) [
+  | none ↦ false
+  | some room ↦ leb room reply.result || holds (textLength w) reply.result
+]
+fillFits args _ size w (Fill.atMost i) = elim (argNumber args i) [
+  | none ↦ false
+  | some limit ↦ eqb (length w) size && leb (number w) limit
+]
+fillFits args _ _ w (Fill.info i) = elim (argNumber args i) [
+  | none ↦ false
+  | some c ↦ leb (infoBytes c) (length w)
+]
+fillFits _ _ _ _ Fill.perhaps = true
+
+-- Whether an entry of `WSAPoll` counts, once the call has returned.
+unfoldable pub countedEntry : (before after : List ℕ) → ℕ
+countedEntry before after =
+    cond (eqb (number (take 2 (drop 10 after))) 0 || eqb (number (take 8 before)) ones64) 0 1
+
+-- `WSAPoll` left the socket and `events` of each entry, and counted those with a `revents`. It marks
+-- an entry to skip as `POLLNVAL` and does not count it.
+unfoldable pub polledFits : (fuel : ℕ) (before after : List ℕ) → Option ℕ
+polledFits zero _ _ = none
+polledFits (suc fuel) before after = cond (isEmpty before) (cond (isEmpty after) (some 0) none) (
+    cond (sameList (take 10 before) (take 10 after) && leb 16 (length after))
+      (mapSome (λ n. n + countedEntry before after)
+        (polledFits fuel (drop 16 before) (drop 16 after)))
+      none)
+
+unfoldable pub filled :
+    List Arg → Reply → (success : Bool) (written : List ℕ) → Fill → (size : ℕ) → Bool
+filled args reply success w fill size =
+    (leb (length w) size && areBytes w) && (not success || fillFits args reply size w fill)
+
+-- The bytes that a call may write for a parameter are in the buffer and, after a success, as the row
+-- says.
+unfoldable pub outputFits :
+    List Arg → Reply → (success : Bool) → Param → Arg → (written : Option (List ℕ)) → Bool
+outputFits args reply success (Param.writes _ fill _) (Arg.room size) w =
+    filled args reply success (getOr [] w) fill size
+outputFits args reply success (Param.updates _ fill _) (Arg.cell b) w =
+    filled args reply success (getOr [] w) fill (length b)
+outputFits _ reply success (Param.polled _) (Arg.cell b) w = elim w [
+  | none ↦ not success
+  | some x ↦
+      (leb (length x) (length b) && areBytes x)
+      && (not success || holds (polledFits (suc (length b)) b x) reply.result)
+]
+outputFits _ _ _ _ _ w = not (isSome w)
+
+unfoldable pub outputsFit :
+    (all : List Arg) → Reply → (success : Bool) (index : ℕ) → List Param → List Arg → Bool
+outputsFit all reply success i (p ∷ params) (a ∷ args) =
+    outputFits all reply success p a (find i reply.outputs)
+    && outputsFit all reply success (suc i) params args
+outputsFit _ _ _ _ _ _ = true
+
+-- No output is for a parameter that the call does not have.
+unfoldable pub outputsNamed : (count : ℕ) → List (Entry (List ℕ)) → Bool
+outputsNamed _ [] = true
+outputsNamed count (e ∷ rest) = ltb e.key count && outputsNamed count rest
+
+unfoldable pub behindFits : (success : Bool) → List ℕ → Behind → Bool
+behindFits _ b Behind.nothing = isEmpty b
+behindFits _ b Behind.text = areBytes b && isText b
+behindFits success b Behind.environment =
+    cond success (areBytes b && isEnvironment (suc (length b)) b) (isEmpty b)
+
+unfoldable pub replyFits : Row → List Arg → Reply → (success : Bool) → Bool
+replyFits r args reply success =
+    (outputsFit args reply success 0 r.params args && outputsNamed (length r.params) reply.outputs)
+    && behindFits success reply.behind r.behind

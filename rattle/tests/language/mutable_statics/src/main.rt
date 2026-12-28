@@ -1,0 +1,75 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `static mut`: reads, writes, compound assignment, fields, elements and raw borrows.
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+static mut COUNT: u32 = 0;
+static mut TABLE: [u8; 4] = [1, 2, 3, 4];
+static mut ORIGIN: Point = Point { x: 1, y: 2 };
+// A raw pointer isn't `Sync`, which a `static mut` needn't be.
+static mut LAST: *const u8 = 0 as *const u8;
+
+fn bump() -> u32 {
+    unsafe {
+        COUNT += 1;
+        COUNT
+    }
+}
+
+fn counts() -> bool {
+    bump();
+    bump();
+    let third = bump();
+    let read = unsafe { COUNT };
+    third == 3 && read == 3
+}
+
+fn elements() -> bool {
+    unsafe {
+        TABLE[2] = 9;
+        TABLE[0] += TABLE[3];
+    }
+    let copy = unsafe { TABLE };
+    copy[0] == 5 && copy[1] == 2 && copy[2] == 9 && copy[3] == 4
+}
+
+fn fields() -> bool {
+    unsafe {
+        ORIGIN.x += 5;
+        ORIGIN.y = -ORIGIN.y;
+    }
+    unsafe { ORIGIN.x == 6 && ORIGIN.y == -2 }
+}
+
+fn raw_borrows() -> bool {
+    let count = &raw mut COUNT;
+    unsafe {
+        *count = 40;
+        *count += 2;
+    }
+    let table = &raw const TABLE;
+    let byte = unsafe { &raw const TABLE[1] };
+    unsafe {
+        LAST = byte as *const u8;
+        COUNT == 42 && (*table)[1] == 2 && *LAST == 2
+    }
+}
+
+fn main() -> u8 {
+    if !counts() {
+        1
+    } else if !elements() {
+        2
+    } else if !fields() {
+        3
+    } else if !raw_borrows() {
+        4
+    } else {
+        0
+    }
+}

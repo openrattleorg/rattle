@@ -3,8 +3,11 @@
 set -uo pipefail
 top=$(git rev-parse --show-toplevel) || exit 1
 [ -f "$top/.github/scripts/fork_changes.py" ] || exit 0
-git -C "$top" fetch -q https://github.com/anthropics/rattle.git main:refs/upstream/main 2>/dev/null || { echo "pre-push: could not fetch upstream; fork-changes check NOT RUN" >&2; exit 0; }
-python3 -B "$top/.github/scripts/fork_changes.py" refs/upstream/main || { echo "pre-push: add the missing entries to FORK-CHANGES.yaml" >&2; exit 1; }
+if git -C "$top" fetch -q https://github.com/anthropics/rattle.git main:refs/upstream/main 2>/dev/null; then
+  python3 -B "$top/.github/scripts/fork_changes.py" refs/upstream/main || { echo "pre-push: add the missing entries to FORK-CHANGES.yaml" >&2; exit 1; }
+else
+  echo "pre-push: could not fetch upstream; fork-changes check NOT RUN" >&2
+fi
 # Every MISTAKES.yaml lesson keeps a guard that exists; a Mistake: KEY trailer
 # with no lesson gets a TODO stub written for you to fill in before pushing.
 if [ -f "$top/.github/scripts/mistakes.py" ]; then
@@ -19,14 +22,6 @@ changed=$(git -C "$top" diff --name-only ${base:-HEAD~1} HEAD)
 if grep -q '^antt/.*\.rs$' <<< "$changed"; then
   (cd "$top/antt" && cargo fmt --all --check > /dev/null) || { echo "pre-push: run (cd antt && cargo fmt --all)" >&2; exit 1; }
 fi
-# ci-queue negative controls: a planted bug in the CI automation must still
-# fail its named tests, or those tests stopped guarding it.
-if grep -qE '^\.github/(workflows/(antt|pr-closed|ci-sweep)\.yml|scripts/(ci_queue|automerge_gate|automerge_bot|ci_controls|test_ci_queue|test_pr_closed|test_automerge_gate)\.py)$' <<< "$changed"; then
-  python3 -B "$top/.github/scripts/ci_controls.py" > /dev/null 2>&1 || { echo "pre-push: a CI-automation negative control was not caught; run python3 -B .github/scripts/ci_controls.py" >&2; exit 1; }
-fi
-# workflow-group-not-stopped, ci-queue-grew-unbounded: each workflow keeps the
-# concurrency group and triggers that keep the queue of runs short, and a
-# closed pull request's runs are stopped.
-if grep -qE '^\.github/(workflows/|scripts/(ci_queue|test_ci_queue|test_pr_closed)\.py$)' <<< "$changed"; then
-  (cd "$top/.github/scripts" && python3 -B -m unittest test_pr_closed test_ci_queue > /dev/null 2>&1) || { echo "pre-push: a workflow lost a group or trigger that keeps the run queue short; run python3 -B -m unittest discover -s .github/scripts -p 'test_*queue*.py' and -p 'test_pr_closed.py'" >&2; exit 1; }
-fi
+# The unit tests of the scripts and their planted bugs do not run here: tools/check.py runs them once,
+# no pull request starts its CI without that, and the repo checks job runs them again
+# (MISTAKES: main-proved-again-what-a-pull-request-had-proved).

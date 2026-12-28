@@ -6,7 +6,7 @@ use core::time::Duration;
 use crate::fmt::{self, Debug, Formatter};
 use crate::sync::futex;
 use crate::time::Instant;
-use super::{LockResult, MutexGuard};
+use super::{LockResult, MutexGuard, PoisonError};
 
 #[derive(Default, Drop)]
 pub struct Condvar {
@@ -53,19 +53,23 @@ impl Condvar {
 
     /// Unlocks the mutex until the next notice. It may return sooner, so call it in a loop.
     #[partial]
-    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
+    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>>
+        ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
+    {
         let seen = self.notices.load(Ordering::Acquire);
         let round = self.enter();
         let mutex = MutexGuard::release(guard);
         futex::wait(&self.notices, seen);
         self.leave(round);
-        Ok(mutex.relock())
+        let guard = mutex.relock();
+        mutex.poison().judge(guard)
     }
 
     #[partial]
     pub fn wait_while<'a, T, F>(&self, mut guard: MutexGuard<'a, T>, mut condition: F) -> LockResult<MutexGuard<'a, T>>
     where
         F: FnMut(&mut T) -> bool + Unconditional + Drop,
+        ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
     {
         while condition(&mut *guard) {
             guard = self.wait(guard)?;
@@ -79,14 +83,34 @@ impl Condvar {
         &self,
         guard: MutexGuard<'a, T>,
         timeout: Duration,
-    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
+    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)>
+        ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
+    {
         let seen = self.notices.load(Ordering::Acquire);
         let round = self.enter();
         let mutex = MutexGuard::release(guard);
         let start = Instant::now();
         let has_notice = futex::wait_timeout(&self.notices, seen, timeout);
         let timed_out = !self.leave(round) && (!has_notice || start.elapsed() >= timeout);
-        Ok((mutex.relock(), WaitTimeoutResult(timed_out)))
+        let guard = mutex.relock();
+        mutex.poison().judge((guard, WaitTimeoutResult(timed_out)))
+    }
+
+    /// Rust's old form of `wait_timeout`. It gives `false` if the time ran out.
+    #[partial]
+    #[unconfined]
+    pub fn wait_timeout_ms<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        ms: u32,
+    ) -> LockResult<(MutexGuard<'a, T>, bool)> {
+        match self.wait_timeout(guard, Duration::from_millis(ms as u64)) {
+            Ok((guard, result)) => Ok((guard, !result.timed_out())),
+            Err(error) => {
+                let (guard, result) = error.into_inner();
+                Err(PoisonError::new((guard, !result.timed_out())))
+            }
+        }
     }
 
     #[partial]
@@ -99,6 +123,7 @@ impl Condvar {
     ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)>
     where
         F: FnMut(&mut T) -> bool + Unconditional + Drop,
+        ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
     {
         let start = Instant::now();
         while condition(&mut *guard) {
@@ -135,7 +160,9 @@ pub struct WaitTimeoutResult(bool);
 
 impl WaitTimeoutResult {
     /// Where waits and notices overlap it errs toward `false`, even after the whole time.
-    pub fn timed_out(&self) -> bool {
+    pub fn timed_out(&self) -> bool
+        ensures { result ≡ self.now.field-0 }
+    {
         self.0
     }
 }

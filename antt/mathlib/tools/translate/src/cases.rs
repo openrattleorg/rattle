@@ -102,7 +102,7 @@ impl Tr {
     /// If c is casesOn, recOn or rec of a structure: the structure, the places of the major premise and the branch, and the number of fields.
     fn record_cases(&self, c: Name) -> Option<(Name, usize, usize, usize)> {
         let (t, k) = show(c).rsplit_once('.')?;
-        if !matches!(k, "casesOn" | "recOn" | "rec") { return None }
+        if !matches!(k, "casesOn" | "recOn" | "rec") || !decl(c).aux_rec && !matches!(decl(c).kind, Kind::Rec(_)) { return None }
         let t = find(t)?;
         let Kind::Ind(d) = &env().decls[t as usize].as_ref()?.kind else { return None };
         if !d.structure_like() || matches!(&decl(c).kind, Kind::Rec(r) if r.motives > 1) { return None }

@@ -1,0 +1,742 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Every step keeps `Sound`, and a reply writes only where the program lets it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from WinUser.Api use Api
+from WinUser.Bytes use areBytes, at, find, getOr, has, isSome
+from WinUser.Check use
+    argNumber, filled, isBad, isNoHandle, lacksHandle, numberOf, outputFits, outputsFit, paramsFit,
+    reading, replyFits
+from WinUser.Lists use
+    Keeps, allOpen-fits, allOpen-mono, allServed-dropThread, allServed-mono, allServed-setThread,
+    allServed-startClosing, dropClosing-keeps, isOpen-addHandle, isOpen-startClosing_self,
+    isSome-findThread-setThread, served-findThread, setFlags-keeps, sound-addHandle,
+    sound-addRegion, sound-dropClosing, sound-dropFreeing, sound-dropThread, sound-erase,
+    sound-setFlags, sound-setThread, sound-startClosing, sound-startFreeing
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Effect, Kind, Param, Reply, Row
+from WinUser.Sound use
+    Sound, allOpen, allServed, served, servedIn, soundHandles, soundLoans, soundRegions,
+    soundThreads
+from WinUser.State use
+    Handle, Pending, Region, State, Thread, addHandle, addRegion, dropClosing, findOpen, findThread,
+    handlesIn, inUse, inWinsock, initial, isClose, isFreeing, isOpen, newThread, noSockets,
+    regionOf, setThread, startClosing
+from WinUser.Step use
+    Event, Impossible, Outcome, Undefined, addFact, andThen, beginBy, beginFrom, beginIn, checked,
+    endClose, enterCall, failureEffect, finishAs, finishCall, finishOf, firstNumber, giveCopy,
+    giveFact, giveFactAs, giveHandle, givePipe, giveRegion, giveStandard, giveStandardAs,
+    giveThread, isStandardHandle, leaveAs, leaveCall, makesThread, newHandle, onBegin, onFinish,
+    onLeave, onStart, returned, run, startCall, startClose, startEffect, startFlags, startFree,
+    step, successEffect, tellFlags, undoClose, winsockReady, withHandles, withRegions, written
+from native.Bool use eqb, leb
+from native.List use length
+from native.Nat use zero-add
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What an effect may change, seen from `Sound`: the threads stay, and the rest is sound.
+record Fine (s x : State) : Type 0 where
+  threads : x.threads ≡ s.threads
+  handles : soundHandles x.handles ≡ true
+  regions : soundRegions x.regions ≡ true
+  loans : soundLoans x.loans ≡ true
+  served : allServed x.handles s.threads ≡ true
+
+-- An outcome that has no next state keeps everything.
+abbrev FineNext : State → Outcome → Type 0
+FineNext s (Outcome.next x) = Fine s x
+FineNext _ _ = Unit {0}
+
+abbrev SoundNext : Outcome → Type 0
+SoundNext (Outcome.next x) = Sound x
+SoundNext _ = Unit {0}
+
+-- The handles stay open, and the mappings and blocks are the same.
+keep : (s x : State)
+    → Sound s
+    → x.threads ≡ s.threads
+    → soundHandles x.handles ≡ true
+    → Keeps s.handles x.handles
+    → x.regions ≡ s.regions
+    → x.loans ≡ s.loans
+    → Fine s x
+keep s x S t h k r l = record {
+  threads = t;
+  handles = h;
+  regions = rw r S.regions;
+  loans = rw l S.loans;
+  served = allServed-mono s.handles x.handles k s.threads S.served;
+}
+
+same : (s x : State)
+    → Sound s
+    → x.threads ≡ s.threads
+    → x.handles ≡ s.handles
+    → x.regions ≡ s.regions
+    → x.loans ≡ s.loans
+    → Fine s x
+same s x S t h r l = record {
+  threads = t;
+  handles = rw h S.handles;
+  regions = rw r S.regions;
+  loans = rw l S.loans;
+  served = rw h S.served;
+}
+
+still : (s : State) → Sound s → Fine s s
+still s S = same s s S refl refl refl refl
+
+fine-sound : (s x : State) → Sound s → Fine s x → Sound x
+fine-sound s x S f = record {
+  handles = f.handles;
+  regions = f.regions;
+  loans = f.loans;
+  threads = rw f.threads S.threads;
+  served = rw f.threads f.served;
+}
+
+fine-trans : (s x y : State) → Fine s x → Fine x y → Fine s y
+fine-trans s x y f g = record {
+  threads = g.threads ∙ f.threads;
+  handles = g.handles;
+  regions = g.regions;
+  loans = g.loans;
+  served = rw⁻¹ f.threads g.served;
+}
+
+fineNext-trans : (s x : State) (o : Outcome) → Fine s x → FineNext x o → FineNext s o
+fineNext-trans s x (Outcome.next y) f g = fine-trans s x y f g
+fineNext-trans s x (Outcome.undefined _) f g = tt
+fineNext-trans s x (Outcome.impossible _) f g = tt
+
+-- To show something of a `cond`, show it on both sides, with the test as a fact.
+split : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A)
+    → (b ≡ true → P x)
+    → (b ≡ false → P y)
+    → P (cond b x y)
+split P true x y f g = f refl
+split P false x y f g = g refl
+
+-- The start of a call.
+
+-- Besides `Fine`, the handles stay open unless the call closes one.
+record Starts (s : State) (e : Effect) (x : State) : Type 0 where
+  fine : Fine s x
+  keeps : isClose e ≡ false → Keeps s.handles x.handles
+
+abbrev StartsNext : State → Effect → Outcome → Type 0
+StartsNext s e (Outcome.next x) = Starts s e x
+StartsNext _ _ _ = Unit {0}
+
+starts-same : (s x : State) (e : Effect)
+    → Sound s
+    → x.threads ≡ s.threads
+    → x.handles ≡ s.handles
+    → x.regions ≡ s.regions
+    → x.loans ≡ s.loans
+    → Starts s e x
+starts-same s x e S t h r l = record { fine = same s x S t h r l; keeps = λ _ v o. rw h o }
+
+startClose-starts :
+    (s : State) (v : ℕ) (e : Effect) → Sound s → isClose e ≡ true → StartsNext s e (startClose s v)
+unfolding startClose
+startClose-starts s v e S c =
+    split (StartsNext s e) (inUse v s.threads) _ _ (λ _. tt)
+      λ free. record {
+        fine = record {
+          threads = refl;
+          handles = sound-startClosing v s.handles S.handles;
+          regions = S.regions;
+          loans = S.loans;
+          served = allServed-startClosing v s.handles s.threads free S.served;
+        };
+        keeps = λ n. grind_qf;
+      }
+
+startFree-starts :
+    (s : State) (a : ℕ) (r : Option Region) → Sound s → StartsNext s Effect.frees (startFree s a r)
+unfolding startFree
+startFree-starts s a none S = tt
+startFree-starts s a (some r) S =
+    split (StartsNext s Effect.frees) (eqb r.base a) _ _
+      (λ _. record {
+        fine = record {
+          threads = refl;
+          handles = S.handles;
+          regions = sound-startFreeing r.base s.regions S.regions;
+          loans = S.loans;
+          served = S.served;
+        };
+        keeps = λ _ v o. o;
+      })
+      λ _. starts-same s s Effect.frees S refl refl refl refl
+
+startFlags-starts : (s : State) (mask : ℕ) (h : Option Handle)
+    → Sound s
+    → StartsNext s Effect.setsFlags (startFlags s mask h)
+unfolding startFlags
+startFlags-starts s mask none S = starts-same s s Effect.setsFlags S refl refl refl refl
+startFlags-starts s mask (some h) S = record {
+  fine =
+      keep s _ S refl (sound-setFlags h.value _ _ s.handles S.handles)
+        (setFlags-keeps h.value _ _ s.handles) refl refl;
+  keeps = λ _. setFlags-keeps h.value _ _ s.handles;
+}
+
+startEffect-starts :
+    (s : State) (args : List Arg) (e : Effect) → Sound s → StartsNext s e (startEffect s args e)
+unfolding startEffect
+startEffect-starts s args Effect.closes S =
+    startClose-starts s (firstNumber args) Effect.closes S unfold isClose in refl
+startEffect-starts s args Effect.closesSocket S =
+    startClose-starts s (firstNumber args) Effect.closesSocket S unfold isClose in refl
+startEffect-starts s args Effect.frees S =
+    startFree-starts s (firstNumber args) (regionOf (firstNumber args) s.regions) S
+startEffect-starts s args Effect.takesBack S =
+    split (StartsNext s Effect.takesBack) (has (firstNumber args) s.loans) _ _
+      (λ _. record {
+        fine = record {
+          threads = refl;
+          handles = S.handles;
+          regions = S.regions;
+          loans = sound-erase (firstNumber args) s.loans S.loans;
+          served = S.served;
+        };
+        keeps = λ _ v o. o;
+      })
+      λ _. tt
+startEffect-starts s args Effect.stopsWinsock S =
+    split (StartsNext s Effect.stopsWinsock) (eqb s.winsock 0) _ _ (λ _. tt)
+      λ _.
+        split (StartsNext s Effect.stopsWinsock)
+          (eqb s.winsock 1 && not (noSockets s.handles && not (inWinsock s.threads))) _ _ (λ _. tt)
+          λ _. starts-same s _ Effect.stopsWinsock S refl refl refl refl
+startEffect-starts s args Effect.setsFlags S =
+    startFlags-starts s (getOr 0 (argNumber args 1)) (findOpen (firstNumber args) s.handles) S
+startEffect-starts s args e S = starts-same s _ e S refl refl refl refl
+
+-- The handles of a call that starts are open once it has started, unless it closes them.
+started-served : (s x : State) (p : Pending)
+    → Starts s (row p.api).effect x
+    → paramsFit s.handles p.args (row p.api).params p.args ≡ true
+    → served x.handles p ≡ true
+unfolding served
+started-served s x p f fits = go (isClose (row p.api).effect) refl
+  where
+    go : (b : Bool)
+        → isClose (row p.api).effect ≡ b
+        → (isClose (row p.api).effect || allOpen x.handles (handlesIn (row p.api).params p.args))
+          ≡ true
+    go true c = rw c refl
+    go false c = rw c (
+        allOpen-mono s.handles x.handles (f.keeps c) (handlesIn (row p.api).params p.args)
+          (allOpen-fits s.handles p.args (row p.api).params p.args fits))
+
+-- A sound process, where one thread now has another call or none.
+sound-changed : (s : State) (t : Thread)
+    → Sound s
+    → servedIn s.handles t.pending ≡ true
+    → Sound (record s { threads = setThread t s.threads })
+sound-changed s t S new = record {
+  handles = S.handles;
+  regions = S.regions;
+  loans = S.loans;
+  threads = sound-setThread t s.threads S.threads;
+  served = allServed-setThread s.handles t s.threads S.served new;
+}
+
+enter-sound : (s : State) (t : Thread) (p : Pending) (o : Outcome)
+    → Sound s
+    → paramsFit s.handles p.args (row p.api).params p.args ≡ true
+    → StartsNext s (row p.api).effect o
+    → SoundNext (andThen o λ x. enterCall x t p)
+unfolding andThen enterCall
+enter-sound s t p (Outcome.next x) S fits f =
+    sound-changed x (record t { pending = some p }) (fine-sound s x S f.fine)
+      unfold servedIn in started-served s x p f fits
+enter-sound s t p (Outcome.undefined _) S fits f = tt
+enter-sound s t p (Outcome.impossible _) S fits f = tt
+
+startCall-sound : (s : State) (api : Api) (args : List Arg) (t : Option Thread)
+    → Sound s
+    → SoundNext (startCall s api args t)
+unfolding startCall
+startCall-sound s api args none S = tt
+startCall-sound s api args (some t) S =
+    split SoundNext (isSome t.pending) _ _ (λ _. tt)
+      λ _.
+        split SoundNext (not (paramsFit s.handles args (row api).params args)) _ _ (λ _. tt)
+          λ fits.
+            split SoundNext (not (winsockReady s (row api))) _ _ (λ _. tt)
+              λ _.
+                enter-sound s t (record { api = api; args = args; ticks = s.ticks; begun = false })
+                  (startEffect s args (row api).effect) S grind_qf
+                  (startEffect-starts s args (row api).effect S)
+
+-- The return of a call.
+
+withHandles-fine :
+    (s : State) (why : Impossible) (h : Handle) (l : List Handle) (o : Option (List Handle))
+    → Sound s
+    → soundHandles l ≡ true
+    → Keeps s.handles l
+    → addHandle h l ≡ o
+    → FineNext s (withHandles s why o)
+unfolding withHandles
+withHandles-fine s why h l none S sl k e = tt
+withHandles-fine s why h l (some m) S sl k e =
+    keep s _ S refl (sound-addHandle h l m sl e) (λ v o. isOpen-addHandle v h l m e (k v o)) refl
+      refl
+
+giveHandle-fine : (s : State) (h : Handle) → Sound s → FineNext s (giveHandle s h)
+unfolding giveHandle
+giveHandle-fine s h S =
+    withHandles-fine s Impossible.notNew h s.handles (addHandle h s.handles) S S.handles (λ v o. o)
+      refl
+
+-- The same after a change that `Sound` does not see.
+giveHandle-after : (s x : State) (h : Handle) → Sound s → Fine s x → FineNext s (giveHandle x h)
+giveHandle-after s x h S f =
+    fineNext-trans s x (giveHandle x h) f (giveHandle-fine x h (fine-sound s x S f))
+
+checked-fine : (s : State) (why : Impossible) (b : Bool) → Sound s → FineNext s (checked s why b)
+unfolding checked
+checked-fine s why true S = still s S
+checked-fine s why false S = tt
+
+addFact-fine : (s : State) (k v : ℕ) → Sound s → Fine s (addFact s k v)
+unfolding addFact
+addFact-fine s k v S = same s _ S refl refl refl refl
+
+giveFactAs-fine :
+    (s : State) (k v : ℕ) (known : Option ℕ) → Sound s → FineNext s (giveFactAs s k v known)
+unfolding giveFactAs
+giveFactAs-fine s k v none S = addFact-fine s k v S
+giveFactAs-fine s k v (some x) S = checked-fine s Impossible.changed (eqb x v) S
+
+giveFact-fine : (s : State) (k v : ℕ) → Sound s → FineNext s (giveFact s k v)
+unfolding giveFact
+giveFact-fine s k v S = giveFactAs-fine s k v (find k s.facts) S
+
+giveStandardAs-fine :
+    (s : State) (k v : ℕ) (known : Option ℕ) → Sound s → FineNext s (giveStandardAs s k v known)
+unfolding giveStandardAs
+giveStandardAs-fine s k v (some x) S = checked-fine s Impossible.changed (eqb x v) S
+giveStandardAs-fine s k v none S =
+    split (FineNext s) (isNoHandle v || (s.standardClosed || isOpen v s.handles)) _ _
+      (λ _. addFact-fine s k v S) λ _. giveHandle-after s (addFact s k v) _ S (addFact-fine s k v S)
+
+givePipe-fine :
+    (s : State) (i : Option Bool) (one two : ℕ) → Sound s → FineNext s (givePipe s i one two)
+unfolding givePipe
+givePipe-fine s i one two S =
+    go (giveHandle s (newHandle one Kind.pipe i)) (giveHandle-fine s (newHandle one Kind.pipe i) S)
+  where
+    go : (o : Outcome)
+        → FineNext s o
+        → FineNext s (andThen o λ x. giveHandle x (newHandle two Kind.pipe i))
+    go (Outcome.next x) f = unfold andThen in giveHandle-after s x (newHandle two Kind.pipe i) S f
+    go (Outcome.undefined _) f = unfold andThen in tt
+    go (Outcome.impossible _) f = unfold andThen in tt
+
+giveCopy-fine : (s : State) (p : Pending) (reply : Reply) (h : Option Handle)
+    → Sound s
+    → FineNext s (giveCopy s p reply h)
+unfolding giveCopy
+giveCopy-fine s p reply none S = tt
+giveCopy-fine s p reply (some h) S = giveHandle-fine s _ S
+
+endClose-fine : (s : State) (v : ℕ) (h : Option Handle) → Sound s → FineNext s (endClose s v h)
+unfolding endClose
+endClose-fine s v none S = tt
+endClose-fine s v (some h) S =
+    keep s _ S refl (sound-dropClosing v s.handles S.handles) (dropClosing-keeps v s.handles) refl
+      refl
+
+undoClose-fine : (s : State) (v : ℕ) (h : Option Handle) → Sound s → FineNext s (undoClose s v h)
+unfolding undoClose
+undoClose-fine s v none S = tt
+undoClose-fine s v (some h) S =
+    withHandles-fine s Impossible.outcome (record h { closing = false }) (dropClosing v s.handles) _
+      S (sound-dropClosing v s.handles S.handles) (dropClosing-keeps v s.handles) refl
+
+tellFlags-fine :
+    (s : State) (flags : ℕ) (h : Option Handle) → Sound s → FineNext s (tellFlags s flags h)
+unfolding tellFlags
+tellFlags-fine s flags none S = tt
+tellFlags-fine s flags (some h) S = checked-fine s Impossible.changed _ S
+
+withRegions-fine : (s : State) (r : Region) (o : Option (List Region))
+    → Sound s
+    → addRegion r s.regions ≡ o
+    → FineNext s (withRegions s o)
+unfolding withRegions
+withRegions-fine s r none S e = tt
+withRegions-fine s r (some l) S e = record {
+  threads = refl;
+  handles = S.handles;
+  regions = sound-addRegion r s.regions l S.regions e;
+  loans = S.loans;
+  served = S.served;
+}
+
+successEffect-fine : (s : State) (t : Thread) (p : Pending) (reply : Reply) (e : Effect)
+    → Sound s
+    → FineNext s (successEffect s t p reply e)
+unfolding successEffect
+successEffect-fine s t p reply Effect.startsWinsock S = same s _ S refl refl refl refl
+successEffect-fine s t p reply (Effect.opens k i) S = giveHandle-fine s _ S
+successEffect-fine s t p reply Effect.startsThread S =
+    giveHandle-after s (record s { unborn = s.unborn + cond p.begun 0 1 }) _ S
+      (same s _ S refl refl refl refl)
+successEffect-fine s t p reply Effect.opensPipe S = givePipe-fine s _ _ _ S
+successEffect-fine s t p reply Effect.copies S = giveCopy-fine s p reply _ S
+successEffect-fine s t p reply Effect.closes S = endClose-fine s _ _ S
+successEffect-fine s t p reply Effect.closesSocket S = endClose-fine s _ _ S
+successEffect-fine s t p reply Effect.tellsFlags S = tellFlags-fine s _ _ S
+successEffect-fine s t p reply Effect.opensSocket S = giveHandle-fine s _ S
+successEffect-fine s t p reply Effect.accepts S = giveHandle-fine s _ S
+successEffect-fine s t p reply Effect.allocates S =
+    unfold giveRegion in withRegions-fine s _ _ S refl
+successEffect-fine s t p reply Effect.frees S =
+    split (FineNext s) (isFreeing (firstNumber p.args) s.regions) _ _
+      (λ _. record {
+        threads = refl;
+        handles = S.handles;
+        regions = sound-dropFreeing (firstNumber p.args) s.regions S.regions;
+        loans = S.loans;
+        served = S.served;
+      })
+      λ _. tt
+successEffect-fine s t p reply Effect.lends S =
+    split (FineNext s) (has reply.result s.loans) _ _ (λ _. tt)
+      λ new. record {
+        threads = refl;
+        handles = S.handles;
+        regions = S.regions;
+        loans = unfold soundLoans in rw new S.loans;
+        served = S.served;
+      }
+successEffect-fine s t p reply Effect.standard S =
+    unfold giveStandard in giveStandardAs-fine s _ _ _ S
+successEffect-fine s t p reply (Effect.constant k) S = giveFact-fine s k _ S
+successEffect-fine s t p reply (Effect.constantOut k) S =
+    split (FineNext s) (eqb (written reply 0) 0) _ _ (λ _. tt) λ _. giveFact-fine s k _ S
+successEffect-fine s t p reply Effect.ticks S =
+    split (FineNext s) (leb p.ticks (written reply 0 + 1)) _ _ (λ _. same s _ S refl refl refl refl)
+      λ _. tt
+successEffect-fine s t p reply Effect.tellsError S = checked-fine s Impossible.changed _ S
+successEffect-fine s t p reply Effect.tellsSocketError S = checked-fine s Impossible.changed _ S
+successEffect-fine s t p reply (Effect.ends i) S = tt
+successEffect-fine s t p reply e S = still s S
+
+failureEffect-fine :
+    (s : State) (p : Pending) (e : Effect) → Sound s → FineNext s (failureEffect s p e)
+unfolding failureEffect
+failureEffect-fine s p Effect.startsThread S = checked-fine s Impossible.outcome _ S
+failureEffect-fine s p Effect.closesSocket S = undoClose-fine s _ _ S
+failureEffect-fine s p e S = still s S
+
+returned-pending : (r : Row) (args : List Arg) (reply : Reply) (b : Bool) (t : Thread) (e : Effect)
+    → (returned r args reply b t e).pending ≡ none
+unfolding returned leaveCall
+returned-pending r args reply b t e = grind_qf
+
+give-sound : (s : State) (o : Outcome) (t : Thread)
+    → Sound s
+    → t.pending ≡ none
+    → FineNext s o
+    → SoundNext (andThen o λ x. giveThread x t)
+unfolding andThen giveThread
+give-sound s (Outcome.next x) t S e f =
+    sound-changed x t (fine-sound s x S f) (rw e unfold servedIn in refl)
+give-sound s (Outcome.undefined _) t S e f = tt
+give-sound s (Outcome.impossible _) t S e f = tt
+
+finishAs-sound : (s : State) (t : Thread) (p : Pending) (reply : Reply) (r : Row) (b : Option Bool)
+    → Sound s
+    → SoundNext (finishAs s t p reply r b)
+unfolding finishAs
+finishAs-sound s t p reply r none S = tt
+finishAs-sound s t p reply r (some b) S =
+    split SoundNext (lacksHandle r.params p.args && not (isBad reply.result r.returns)) _ _
+      (λ _. tt)
+      λ _.
+        split SoundNext (not (replyFits r p.args reply b)) _ _ (λ _. tt)
+          λ _.
+            give-sound s _ (returned r p.args reply b t r.effect) S
+              (returned-pending r p.args reply b t r.effect)
+              (split (FineNext s) b (successEffect s t p reply r.effect)
+                (failureEffect s p r.effect) (λ _. successEffect-fine s t p reply r.effect S)
+                λ _. failureEffect-fine s p r.effect S)
+
+finishCall-sound : (s : State) (t : Thread) (reply : Reply) (p : Option Pending)
+    → Sound s
+    → SoundNext (finishCall s t reply p)
+unfolding finishCall
+finishCall-sound s t reply none S = tt
+finishCall-sound s t reply (some p) S = finishAs-sound s t p reply (row p.api) _ S
+
+finishOf-sound :
+    (s : State) (reply : Reply) (t : Option Thread) → Sound s → SoundNext (finishOf s reply t)
+unfolding finishOf
+finishOf-sound s reply none S = tt
+finishOf-sound s reply (some t) S = finishCall-sound s t reply t.pending S
+
+-- Threads and runs.
+
+beginFrom-sound : (s : State) (i : ℕ) (t : Thread) (p : Option Pending)
+    → Sound s
+    → isSome (findThread i s.threads) ≡ false
+    → servedIn s.handles p ≡ true
+    → SoundNext (beginFrom s i t p)
+unfolding beginFrom
+beginFrom-sound s i t none S new f = tt
+beginFrom-sound s i t (some p) S new f =
+    split SoundNext (makesThread (row p.api).effect && not p.begun) _ _
+      (λ _.
+        let u : Thread = record t { pending = some (record p { begun = true }) } in
+        record {
+          handles = S.handles;
+          regions = S.regions;
+          loans = S.loans;
+          threads =
+              unfold soundThreads newThread in
+              rw (isSome-findThread-setThread i u s.threads, new)
+                (sound-setThread u s.threads S.threads);
+          served =
+              unfold allServed newThread servedIn in
+              allServed-setThread s.handles u s.threads S.served unfold servedIn served in f;
+        })
+      λ _. tt
+
+beginIn-sound : (s : State) (i parent : ℕ) (t : Option Thread)
+    → Sound s
+    → isSome (findThread i s.threads) ≡ false
+    → findThread parent s.threads ≡ t
+    → SoundNext (beginIn s i t)
+unfolding beginIn
+beginIn-sound s i parent none S new e = tt
+beginIn-sound s i parent (some t) S new e =
+    beginFrom-sound s i t t.pending S new
+      (served-findThread s.handles parent s.threads t S.served e)
+
+beginBy-sound : (s : State) (i : ℕ) (parent : Option ℕ)
+    → Sound s
+    → isSome (findThread i s.threads) ≡ false
+    → SoundNext (beginBy s i parent)
+unfolding beginBy
+beginBy-sound s i none S new =
+    split SoundNext (eqb s.unborn 0) _ _ (λ _. tt)
+      λ _. record {
+        handles = S.handles;
+        regions = S.regions;
+        loans = S.loans;
+        threads = unfold soundThreads newThread in rw new S.threads;
+        served = unfold allServed newThread servedIn in S.served;
+      }
+beginBy-sound s i (some parent) S new = beginIn-sound s i parent _ S new refl
+
+leaveAs-sound : (s : State) (i : ℕ) (t : Option Thread) → Sound s → SoundNext (leaveAs s i t)
+unfolding leaveAs
+leaveAs-sound s i none S = tt
+leaveAs-sound s i (some t) S =
+    split SoundNext (isSome t.pending) _ _ (λ _. tt)
+      λ _. record {
+        handles = S.handles;
+        regions = S.regions;
+        loans = S.loans;
+        threads = sound-dropThread i s.threads S.threads;
+        served = allServed-dropThread s.handles i s.threads S.served;
+      }
+
+step-soundNext : (s : State) (e : Event) → Sound s → SoundNext (step s e)
+unfolding step onStart onFinish onBegin onLeave
+step-soundNext s (Event.start i api args) S = startCall-sound s api args _ S
+step-soundNext s (Event.finish i reply) S = finishOf-sound s reply _ S
+step-soundNext s (Event.begin i parent) S =
+    split SoundNext (isSome (findThread i s.threads)) _ _ (λ _. tt)
+      λ new. beginBy-sound s i parent S new
+step-soundNext s (Event.leave i) S = leaveAs-sound s i _ S
+
+-- Every step that the model allows keeps the process sound.
+pub step-sound : (s x : State) (e : Event) → Sound s → step s e ≡ Outcome.next x → Sound x
+step-sound s x e S h = subst SoundNext h (step-soundNext s e S)
+
+pub initial-sound : Sound initial
+unfolding initial newThread soundHandles soundRegions soundLoans soundThreads findThread isSome
+    allServed servedIn
+initial-sound = record {
+  handles = refl;
+  regions = refl;
+  loans = refl;
+  threads = refl;
+  served = refl;
+}
+
+run-soundNext : (s : State) (l : List Event) → Sound s → SoundNext (run s l)
+unfolding run
+run-soundNext s [] S = S
+run-soundNext s (e ∷ l) S = go (step s e) (step-soundNext s e S) λ x X. run-soundNext x l X
+  where
+    go : (o : Outcome)
+        → SoundNext o
+        → ((x : State) → Sound x → SoundNext (run x l))
+        → SoundNext (andThen o λ x. run x l)
+    go (Outcome.next x) f more = unfold andThen in more x f
+    go (Outcome.undefined _) f more = unfold andThen in tt
+    go (Outcome.impossible _) f more = unfold andThen in tt
+
+-- So is every process that a run reaches.
+pub reached-sound : (x : State) (l : List Event) → run initial l ≡ Outcome.next x → Sound x
+reached-sound x l h = subst SoundNext h (run-soundNext initial l initial-sound)
+
+-- Where a reply writes.
+
+-- How many bytes Windows may write for a parameter: none, unless the program gave a buffer to write
+-- to.
+unfoldable pub roomOf : Param → Arg → ℕ
+roomOf (Param.writes _ _ _) (Arg.room n) = n
+roomOf (Param.updates _ _ _) (Arg.cell b) = length b
+roomOf (Param.polled _) (Arg.cell b) = length b
+roomOf _ _ = 0
+
+outputFits-room : (args : List Arg) (reply : Reply) (b : Bool) (p : Param) (a : Arg) (w : List ℕ)
+    → outputFits args reply b p a (some w) ≡ true
+    → (leb (length w) (roomOf p a) && areBytes w) ≡ true
+unfolding outputFits filled roomOf getOr isSome
+outputFits-room args reply b (Param.writes _ _ _) (Arg.room n) w f = grind_qf
+outputFits-room args reply b (Param.updates _ _ _) (Arg.cell c) w f = grind_qf
+outputFits-room args reply b (Param.polled _) (Arg.cell c) w f = grind_qf
+outputFits-room args reply b p a w f = grind_qf
+
+at-zero : (k : ℕ) → k + 0 ≡ k
+at-zero k = omega
+
+at-suc : (k i : ℕ) → k + suc i ≡ suc k + i
+at-suc k i = omega
+
+outputsFit-room :
+    (all : List Arg) (reply : Reply) (b : Bool) (ps : List Param) (args : List Arg) (k i : ℕ)
+    (p : Param) (a : Arg) (w : List ℕ)
+    → outputsFit all reply b k ps args ≡ true
+    → at ps i ≡ some p
+    → at args i ≡ some a
+    → find (k + i) reply.outputs ≡ some w
+    → (leb (length w) (roomOf p a) && areBytes w) ≡ true
+unfolding outputsFit at
+outputsFit-room all reply b [] args k i p a w f hp ha hw = grind_qf
+outputsFit-room all reply b (q ∷ ps) [] k i p a w f hp ha hw = grind_qf
+outputsFit-room all reply b (q ∷ ps) (c ∷ args) k zero p a w f hp ha hw =
+    let e = subst (λ n. find n reply.outputs ≡ some w) (at-zero k) hw in
+    grind_qf (outputFits-room all reply b q c w, e)
+outputsFit-room all reply b (q ∷ ps) (c ∷ args) k (suc i) p a w f hp ha hw =
+    outputsFit-room all reply b ps args (suc k) i p a w grind_qf hp ha
+      (subst (λ n. find n reply.outputs ≡ some w) (at-suc k i) hw)
+
+-- A return that the model allows had a reply that fits its row.
+finishAs-fits : (s x : State) (t : Thread) (p : Pending) (reply : Reply) (r : Row) (b : Bool)
+    → finishAs s t p reply r (some b) ≡ Outcome.next x
+    → replyFits r p.args reply b ≡ true
+unfolding finishAs
+finishAs-fits s x t p reply r b h = grind_qf
+
+finishAs-answers : (s x : State) (t : Thread) (p : Pending) (reply : Reply) (r : Row)
+    → finishAs s t p reply r none ≡ Outcome.next x
+    → ⊥
+unfolding finishAs
+finishAs-answers s x t p reply r h = cc
+
+replyFits-outputs : (r : Row) (args : List Arg) (reply : Reply) (b : Bool)
+    → replyFits r args reply b ≡ true
+    → outputsFit args reply b 0 r.params args ≡ true
+unfolding replyFits
+replyFits-outputs r args reply b f = grind_qf
+
+-- In every return that the model allows, what Windows wrote for a parameter lies in the buffer that
+-- the program gave for it, whether the call succeeded or not.
+pub finish-writes :
+    (s x : State) (i : ℕ) (reply : Reply) (t : Thread) (c : Pending) (k : ℕ) (p : Param) (a : Arg)
+    (w : List ℕ)
+    → step s (Event.finish i reply) ≡ Outcome.next x
+    → findThread i s.threads ≡ some t
+    → t.pending ≡ some c
+    → at (row c.api).params k ≡ some p
+    → at c.args k ≡ some a
+    → find k reply.outputs ≡ some w
+    → (leb (length w) (roomOf p a) && areBytes w) ≡ true
+unfolding step onFinish finishOf finishCall
+finish-writes s x i reply t c k p a w h ht hc hp ha hw =
+    go (reading c.args reply.result (row c.api).returns) (
+      subst (λ o. finishCall s t reply o ≡ Outcome.next x) hc
+        (subst (λ o. finishOf s reply o ≡ Outcome.next x) ht h))
+  where
+    go : (b : Option Bool)
+        → finishAs s t c reply (row c.api) b ≡ Outcome.next x
+        → (leb (length w) (roomOf p a) && areBytes w) ≡ true
+    go none e = absurd (finishAs-answers s x t c reply (row c.api) e)
+    go (some b) e =
+        outputsFit-room c.args reply b (row c.api).params c.args 0 k p a w
+          (replyFits-outputs (row c.api) c.args reply b
+            (finishAs-fits s x t c reply (row c.api) b e))
+          hp ha (subst (λ n. find n reply.outputs ≡ some w) (sym (zero-add k)) hw)
+
+abbrev ClosedNext : ℕ → Outcome → Type 0
+ClosedNext v (Outcome.next x) = isOpen v x.handles ≡ false
+ClosedNext _ _ = Unit {0}
+
+enter-closed : (s : State) (v : ℕ) (t : Thread) (p : Pending)
+    → Sound s
+    → ClosedNext v (andThen (startClose s v) λ x. enterCall x t p)
+unfolding startClose
+enter-closed s v t p S = go (inUse v s.threads)
+  where
+    go : (b : Bool)
+        → ClosedNext v (
+            andThen
+              (cond b (Outcome.undefined Undefined.handleInUse) (
+                Outcome.next (record s {
+                  handles = startClosing v s.handles;
+                  standardClosed = s.standardClosed || isStandardHandle (findOpen v s.handles);
+                })))
+              λ x. enterCall x t p)
+    go true = unfold andThen in tt
+    go false = unfold andThen enterCall in isOpen-startClosing_self v s.handles S.handles
+
+startCall-closed : (s : State) (v : ℕ) (t : Option Thread)
+    → Sound s
+    → ClosedNext v (startCall s Api.CloseHandle [ Arg.num v ] t)
+unfolding startCall row startEffect firstNumber argNumber numberOf at getOr
+startCall-closed s v none S = tt
+startCall-closed s v (some t) S =
+    let p : Pending = record {
+      api = Api.CloseHandle;
+      args = [ Arg.num v ];
+      ticks = s.ticks;
+      begun = false;
+    } in
+    let done : Outcome = andThen (startClose s v) λ x. enterCall x t p in
+    let ready : Outcome =
+      cond (not (winsockReady s (row Api.CloseHandle))) (Outcome.undefined Undefined.winsock)
+        done in
+    split (ClosedNext v) (isSome t.pending) _ _ (λ _. tt)
+      λ _.
+        split (ClosedNext v) (not (paramsFit s.handles p.args (row Api.CloseHandle).params p.args))
+          (Outcome.undefined Undefined.arguments) ready (λ _. tt)
+          λ _.
+            split (ClosedNext v) (not (winsockReady s (row Api.CloseHandle)))
+              (Outcome.undefined Undefined.winsock) done (λ _. tt) λ _. enter-closed s v t p S
+
+-- Once a close has started, no call may start with that handle, until Windows gives its number
+-- again.
+pub closed-is-not-open : (s x : State) (i v : ℕ)
+    → Sound s
+    → step s (Event.start i Api.CloseHandle [ Arg.num v ]) ≡ Outcome.next x
+    → isOpen v x.handles ≡ false
+unfolding step onStart
+closed-is-not-open s x i v S h =
+    subst (ClosedNext v) h (startCall-closed s v (findThread i s.threads) S)

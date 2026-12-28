@@ -88,9 +88,13 @@ check_assuming() {
     edit $source 'x % 256 * 256' '«x» % 256 * 256'
     fails assuming 'an escaped name in an axiom' 'an escaped name'
 
+    edit $source 'fn main' 'const K: u16 = 1; fn main'
+    edit $source 'ensures { result ≡ x % 256' 'requires { elim (Some x) [ Some K ↦ ⊤ | None ↦ ⊥ ] } ensures { result ≡ x % 256'
+    fails assuming "a pattern that binds a constant's name" "isn't the constant"
+
     edit $source 'fn main' 'const ONE: u16 = 1; fn main'
     edit $source 'ensures { result ≡ x % 256' 'requires { elim (Some x) [ Some ONE ↦ ⊤ | None ↦ ⊥ ] } ensures { result ≡ x % 256'
-    fails assuming "a pattern that binds a constant's name" "isn't the constant"
+    fails assuming 'a pattern that binds a name in capitals' 'would match anything in a pattern'
 
     printf 'mod specs (Holds : Type 0) where\nabbrev pub It : Type 0\nIt = Holds\n' > "$here/assuming/specs/Lib.antt"
     edit $source 'fn main' 'ghost { from Rattle.assuming.specs ⊥ use It }; fn main'

@@ -1,0 +1,151 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Laws of All and Stops, and what the small readers read.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.head.specs.Grammar use All, Stops
+from Rattle.head.specs.Reading use after, and_then, digit, left, run, taken
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, reverse-cons, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ---- All and Stops
+
+pub all_append : (p : ℕ → Bool) (xs ys : List ℕ) → All p xs → All p ys → All p (xs ++ ys)
+all_append p [] ys first second = second
+all_append p (x ∷ xs) ys first second = (first.0, all_append p xs ys first.1 second)
+
+pub all_of_append : (p : ℕ → Bool) (xs ys : List ℕ) → All p (xs ++ ys) → All p xs × All p ys
+all_of_append p [] ys all = (tt, all)
+all_of_append p (x ∷ xs) ys all =
+    let later = all_of_append p xs ys all.1 in ((all.0, later.0), later.1)
+
+pub all_reverse : (p : ℕ → Bool) (xs : List ℕ) → All p xs → All p (reverse xs)
+all_reverse p [] all = tt
+all_reverse p (x ∷ xs) all =
+    rw (reverse-cons x xs) (all_append p (reverse xs) [ x ] (all_reverse p xs all.1) (all.0, tt))
+
+pub stops_at_front : (p : ℕ → Bool) (xs ys : List ℕ) → Stops p (xs ++ ys) → Stops p xs
+stops_at_front p [] ys stops = tt
+stops_at_front p (x ∷ xs) ys stops = stops
+
+pub stops_append : (p : ℕ → Bool) (xs ys : List ℕ) → Stops p xs → Stops p ys → Stops p (xs ++ ys)
+stops_append p [] ys first second = second
+stops_append p (x ∷ xs) ys first second = first
+
+-- ---- readers
+
+-- What a chain of readers read, one link at a time.
+pub and_then_some : {A B : Type 0} (found : Option A) (next : A → Option B) (y : B)
+    → and_then found next ≡ some y
+    → (x : A) × (found ≡ some x) × (next x ≡ some y)
+unfolding and_then
+and_then_some none next y is = absurd (cc only is)
+and_then_some (some x) next y is = (x, refl, is)
+
+-- ---- as many as there are
+
+pub taken_left : (p : ℕ → Bool) (text : List ℕ) → taken p text ++ left p text ≡ text
+unfolding taken left
+taken_left p [] = refl
+taken_left p (x ∷ xs) = grind (taken_left p xs)
+
+pub all_taken : (p : ℕ → Bool) (text : List ℕ) → All p (taken p text)
+unfolding taken
+all_taken p [] = tt
+all_taken p (x ∷ xs) = go (all_taken p xs) (p x) refl
+  where
+    go : All p (taken p xs) → (b : Bool) → p x ≡ b → All p (cond b (x ∷ taken p xs) [])
+    go later true is = (is, later)
+    go later false is = tt
+
+pub left_stops : (p : ℕ → Bool) (text : List ℕ) → Stops p (left p text)
+unfolding left
+left_stops p [] = tt
+left_stops p (x ∷ xs) = go (left_stops p xs) (p x) refl
+  where
+    go : Stops p (left p xs) → (b : Bool) → p x ≡ b → Stops p (cond b (left p xs) (x ∷ xs))
+    go later true is = later
+    go later false is = is
+
+pub taken_all : (p : ℕ → Bool) (front rest : List ℕ)
+    → All p front
+    → Stops p rest
+    → taken p (front ++ rest) ≡ front
+unfolding taken
+taken_all p [] [] all stops = refl
+taken_all p [] (x ∷ rest) all stops = rw stops refl
+taken_all p (x ∷ front) rest all stops = rw (all.0, taken_all p front rest all.1 stops) refl
+
+pub left_all : (p : ℕ → Bool) (front rest : List ℕ)
+    → All p front
+    → Stops p rest
+    → left p (front ++ rest) ≡ rest
+unfolding left
+left_all p [] [] all stops = refl
+left_all p [] (x ∷ rest) all stops = rw stops refl
+left_all p (x ∷ front) rest all stops = rw (all.0, left_all p front rest all.1 stops) refl
+
+-- ---- a fixed start
+
+pub after_sound : (start text rest : List ℕ) → after start text ≡ some rest → text ≡ start ++ rest
+unfolding after
+after_sound [] text rest is = grind only is
+after_sound (x ∷ start) [] rest is = absurd (cc only is)
+after_sound (x ∷ start) (y ∷ text) rest is = grind (after_sound start text rest)
+
+pub after_complete : (start rest : List ℕ) → after start (start ++ rest) ≡ some rest
+unfolding after
+after_complete [] rest = refl
+after_complete (x ∷ start) rest = grind (after_complete start rest)
+
+-- ---- a run
+
+pub run_sound : (p : ℕ → Bool) (text found rest : List ℕ)
+    → run p text ≡ some (found, rest)
+    → (text ≡ found ++ rest) × found ≢ [] × All p found × Stops p rest
+unfolding run
+run_sound p text found rest is =
+    let it = go (taken p text) refl is in
+    (cc only (taken_left p text, it.0, it.1), it.2, rw it.0 at (all_taken p text),
+      rw it.1 at (left_stops p text))
+  where
+    Taken : List ℕ → Type 0
+    Taken front =
+        elim front as (λ _. Option (List ℕ × List ℕ)) [
+          | [] ↦ none
+          | x ∷ xs ↦ some (x ∷ xs, left p text)
+        ]
+        ≡ some (found, rest)
+
+    go : (front : List ℕ)
+        → taken p text ≡ front
+        → Taken front
+        → (taken p text ≡ found) × (left p text ≡ rest) × found ≢ []
+    go [] e is = absurd (cc only is)
+    go (x ∷ xs) e is = (cc only (e, is), cc only is, λ empty. cc only (is, empty))
+
+pub run_complete : (p : ℕ → Bool) (found rest : List ℕ)
+    → found ≢ []
+    → All p found
+    → Stops p rest
+    → run p (found ++ rest) ≡ some (found, rest)
+unfolding run
+run_complete p [] rest some_ all stops = absurd (some_ refl)
+run_complete p (x ∷ found) rest some_ all stops =
+    rw (taken_all p (x ∷ found) rest all stops, left_all p (x ∷ found) rest all stops) refl
+
+-- ---- a digit
+
+pub digit_sound : (text : List ℕ) (n : ℕ) (rest : List ℕ)
+    → digit text ≡ some (n, rest)
+    → (text ≡ (48 + n) ∷ rest) × n < 10
+unfolding digit
+digit_sound [] n rest is = absurd (cc only is)
+digit_sound (x ∷ xs) n rest is = grind
+
+pub digit_complete : (n : ℕ) (rest : List ℕ) → n < 10 → digit ((48 + n) ∷ rest) ≡ some (n, rest)
+unfolding digit
+digit_complete n rest small = grind

@@ -12,7 +12,14 @@ use http::router::Router;
 use server::{serve, Call, Handler};
 use std::io::{Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
+
+/// How long a peer that holds a caller up does so when nobody tells it to stop, and the most that a caller with
+/// a deadline of half a second or less may take. A busy machine can stall any thread for hundreds of
+/// milliseconds, so the bound is many times the deadline and far below the hold.
+const HOLD: Duration = Duration::from_secs(10);
+const WELL_UNDER: Duration = Duration::from_secs(5);
 
 fn url(text: &str) -> Url {
     Url::parse(text).unwrap_or_else(|e| panic!("{text:?} gave {e:?}"))
@@ -33,19 +40,42 @@ fn urls_split_into_host_port_and_target() {
         ("http://h#only-a-fragment", "h", 80, "/", "h"),
         ("http://[::1]:9/p", "::1", 9, "/p", "[::1]:9"),
         ("http://[2001:db8::1]", "2001:db8::1", 80, "/", "[2001:db8::1]"),
+        ("https://example.com", "example.com", 443, "/", "example.com"),
+        ("HTTPS://Example.com:8443/a?x=1#f", "Example.com", 8443, "/a?x=1", "Example.com:8443"),
+        ("https://example.com:80/", "example.com", 80, "/", "example.com:80"),
+        ("http://example.com:443/", "example.com", 443, "/", "example.com:443"),
+        ("https://[::1]/p", "::1", 443, "/p", "[::1]"),
+        ("https://h:/", "h", 443, "/", "h"),
     ];
     for (text, host, port, target, authority) in cases {
         let parsed = url(text);
         assert_eq!((parsed.host.as_str(), parsed.port, parsed.target.as_str()), (host, port, target), "{text}");
         assert_eq!(parsed.authority(), authority, "{text}");
+        assert_eq!(parsed.secure, text.to_ascii_lowercase().starts_with("https:"), "{text}");
     }
 }
 
 #[test]
-fn urls_that_are_not_plain_http_are_refused() {
+fn only_tls_and_this_machine_are_private() {
+    for private in ["https://example.org/", "https://192.0.2.1/", "http://localhost/", "http://LocalHost:81/", "http://127.0.0.1/", "http://127.8.8.8/", "http://[::1]:81/"] {
+        assert!(url(private).is_private(), "{private}");
+    }
+    for open in ["http://example.org/", "http://localhost.example.org/", "http://127.0.0.1.example.org/", "http://notlocalhost/", "http://192.168.0.1/", "http://0.0.0.0/", "http://[::]/", "http://[::ffff:192.0.2.1]/"] {
+        assert!(!url(open).is_private(), "{open}");
+    }
+}
+
+#[test]
+fn urls_that_are_not_http_or_https_are_refused() {
     let bad = [
-        "https://example.com/",
         "ftp://example.com/",
+        "wss://example.com/",
+        "https:/example.com",
+        "https://",
+        "https://user@example.com/",
+        "https://h:0/",
+        "https://h/a b",
+        "httpss://example.com/",
         "example.com/",
         "http:/example.com",
         "http://",
@@ -83,6 +113,43 @@ fn urls_that_are_not_plain_http_are_refused() {
     }
     for text in bad {
         assert!(refused(text), "{text:?} gave {:?}", Url::parse(text));
+    }
+}
+
+#[test]
+fn a_host_that_ends_in_a_number_is_a_dotted_ipv4_address_or_refused() {
+    // The system resolver (inet_aton) reads the first five as 127.0.0.1, so
+    // Url::host would not say what is dialled. Every one ends in a number
+    // (WHATWG URL Standard) and is not a dotted-decimal IPv4 address.
+    for text in [
+        "http://0x7f.1/",
+        "http://0x7f000001/",
+        "http://0x7f.0.0.1/",
+        "http://0X7F.0.0.1/",
+        "http://0X7F000001/",
+        "http://0x7f.1./",
+        "http://0x/",
+        "http://127.0.0.0x1/",
+        "http://example.0x10/",
+        "http://a.1/",
+        "http://1.2.3./",
+        "http://127.0.0.1./",
+        "http://2130706433/",
+        "http://0177.0.0.1/",
+    ] {
+        assert!(refused(text), "{text:?} gave {:?}", Url::parse(text));
+    }
+    // A name whose last label is not a number is still a name.
+    for (text, host) in [
+        ("http://0xdeadbeef.example/", "0xdeadbeef.example"),
+        ("http://0x7f.1.example:8080/", "0x7f.1.example"),
+        ("http://1.example/", "1.example"),
+        ("http://example.0xg/", "example.0xg"),
+        ("http://example.com./", "example.com."),
+        ("http://a0x1/", "a0x1"),
+        ("http://127.0.0.1/", "127.0.0.1"),
+    ] {
+        assert_eq!(url(text).host, host, "{text}");
     }
 }
 
@@ -202,11 +269,11 @@ fn heads_over_the_limits_are_too_large() {
     assert_eq!(fits.len(), 31);
     assert!(matches!(parse_head(fits.as_bytes(), &small), Ok(Parsed::Done(..))));
     let many = "HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
-    assert!(matches!(parse_head(many.as_bytes(), &Options { max_head: 100, ..small }), Err(Error::TooLarge(_))));
+    assert!(matches!(parse_head(many.as_bytes(), &Options { max_head: 100, ..small.clone() }), Err(Error::TooLarge(_))));
     // Exactly max_head is accepted, one more is refused, with or without the blank line.
-    let exact = Options { max_head: fits.len(), ..small };
+    let exact = Options { max_head: fits.len(), ..small.clone() };
     assert!(matches!(parse_head(fits.as_bytes(), &exact), Ok(Parsed::Done(..))));
-    assert!(matches!(parse_head(fits.as_bytes(), &Options { max_head: fits.len() - 1, ..small }), Err(Error::TooLarge(_))));
+    assert!(matches!(parse_head(fits.as_bytes(), &Options { max_head: fits.len() - 1, ..small.clone() }), Err(Error::TooLarge(_))));
     let long = format!("HTTP/1.1 200 OK\r\nX: {}", "y".repeat(100));
     assert!(matches!(parse_head(long.as_bytes(), &small), Err(Error::TooLarge(_))));
     assert_eq!(parse_head(&long.as_bytes()[..30], &small), Ok(Parsed::Incomplete));
@@ -215,6 +282,15 @@ fn heads_over_the_limits_are_too_large() {
 fn framed(method: &str, status: u16, fields: &[(&str, &str)]) -> Result<Framing, Error> {
     let headers = fields.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
     framing(method, &Head { status, headers }, &Options { max_body: 1000, ..options() })
+}
+
+#[test]
+fn a_head_is_built_from_its_status_and_fields() {
+    // `Head` keeps the shape it had before the pool: a downstream literal
+    // with exactly these fields still compiles.
+    let head = Head { status: 200, headers: vec![] };
+    assert_eq!(head.status, 200);
+    assert!(head.headers.is_empty());
 }
 
 #[test]
@@ -230,6 +306,9 @@ fn the_body_ends_where_the_status_method_and_fields_say() {
     // No body, whatever the fields say.
     assert_eq!(framed("HEAD", 200, &length), Ok(Framing::None));
     assert_eq!(framed("HEAD", 200, &chunked), Ok(Framing::None));
+    assert_eq!(framed("GET", 100, &length), Ok(Framing::None));
+    assert_eq!(framed("GET", 103, &chunked), Ok(Framing::None));
+    assert_eq!(framed("GET", 199, &[]), Ok(Framing::None));
     assert_eq!(framed("GET", 204, &length), Ok(Framing::None));
     assert_eq!(framed("GET", 304, &chunked), Ok(Framing::None));
     assert_eq!(framed("GET", 304, &[("Content-Length", "x"), ("Transfer-Encoding", "gzip")]), Ok(Framing::None));
@@ -335,7 +414,7 @@ fn bad_chunked_bodies_are_refused() {
         }
     }
     // A size too big for a number, with nothing else to stop it.
-    let big = Options { max_body: usize::MAX, ..small };
+    let big = Options { max_body: usize::MAX, ..small.clone() };
     for wire in [&b"10000000000000000\r\n"[..], b"FFFFFFFFFFFFFFFFF\r\n"] {
         assert!(matches!(decode(wire, &big, 1), Err(Error::TooLarge(_))), "{:?}", String::from_utf8_lossy(wire));
     }
@@ -435,8 +514,12 @@ fn a_body_that_ends_early_is_an_error_never_a_short_answer() {
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nT: 1\r\n",
     ];
     for wire in cuts {
-        assert!(matches!(body_of("GET", wire), Err(Error::Malformed(_))), "{wire:?}");
+        let error = body_of("GET", wire).unwrap_err();
+        assert!(matches!(error, Error::Malformed(_)), "{wire:?}");
+        // A cut in the head leaves no answer; one in the body can be told.
+        assert_eq!(error.is_cut_off(), wire.contains("\r\n\r\n"), "{wire:?}");
     }
+    assert!(!body_of("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nx").unwrap_err().is_cut_off());
 }
 
 #[test]
@@ -579,16 +662,77 @@ fn an_opened_answer_gives_its_head_and_then_its_body_as_it_comes() {
         // A close before the length is an error, never a short body.
         let short = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc";
         assert_eq!(opened_body(short, step), Err(std::io::ErrorKind::UnexpectedEof), "by {step}");
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9;e=1\r\ndata: 1\n\n\r\n9\r\ndata: 2\n\n\r\n0\r\nT: 1\r\n\r\nEXTRA";
+        assert_eq!(opened_body(chunked, step), Ok("data: 1\n\ndata: 2\n\n".to_string()), "by {step}");
+        // So is a close before the last chunk.
+        let cut = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n";
+        assert_eq!(opened_body(cut, step), Err(std::io::ErrorKind::UnexpectedEof), "by {step}");
         let interim = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
         assert_eq!(opened_body(interim, step), Ok(String::new()), "by {step}");
     }
     let (address, _thread) = peer(b"HTTP/1.1 200 OK\r\nX-A: b\r\n\r\n".to_vec(), 1);
     let opened = open(&get(&format!("http://{address}/s")), &options()).unwrap();
     assert_eq!((opened.head.status, opened.head.header("x-a")), (200, Some("b")));
-    let (address, _thread) = peer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n".to_vec(), 1);
-    assert!(matches!(open(&get(&format!("http://{address}/s")), &options()), Err(Error::Malformed(_))));
     let (address, _thread) = peer(b"HTTP/1.1 200 OK\r\nX-A".to_vec(), 1);
     assert!(matches!(open(&get(&format!("http://{address}/s")), &options()), Err(Error::Malformed(_))));
+}
+
+/// The body of a chunked answer read whole after its head came, so that the
+/// chunks are read by `Body` and not by `open`.
+fn late_chunks(chunks: &'static [u8], options: &Options) -> Result<Vec<u8>, std::io::ErrorKind> {
+    let (listener, address) = bind();
+    let (go, wait) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        wait.recv().unwrap();
+        // (the client may have hung up at the first broken byte)
+        let _ = stream.write_all(chunks);
+    });
+    let mut opened = open(&get(&format!("http://{address}/s")), options).unwrap();
+    go.send(()).unwrap();
+    let mut body = Vec::new();
+    let read = opened.body.read_to_end(&mut body);
+    thread.join().unwrap();
+    read.map(|_| body).map_err(|e| e.kind())
+}
+
+#[test]
+fn an_opened_chunked_body_may_be_longer_than_a_body_that_is_held_and_a_broken_one_is_refused() {
+    let small = Options { max_body: 4, ..options() };
+    assert_eq!(late_chunks(b"4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n", &small), Ok(b"abcdefgh".to_vec()));
+    assert_eq!(late_chunks(b"5\r\nabcde\r\n0\r\n\r\n", &small), Ok(b"abcde".to_vec()));
+    assert_eq!(late_chunks(b"x\r\n", &small), Err(std::io::ErrorKind::InvalidData));
+}
+
+#[test]
+fn a_peer_that_trickles_a_size_line_cannot_hold_a_read_of_an_opened_body() {
+    let (listener, address) = bind();
+    let thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;").unwrap();
+        // An extension that goes on, each byte well within the timeout.
+        let start = Instant::now();
+        while start.elapsed() < HOLD {
+            if stream.write_all(b"x").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    // A timeout past a cold start on a busy machine, and still shorter than HOLD: a read that resets its deadline
+    // on every piece of the size line waits for the server to stop at HOLD, and fails on the kind below.
+    let mut opened = open(&get(&format!("http://{address}/s")), &Options { timeout: Duration::from_secs(3), ..options() }).unwrap();
+    let start = Instant::now();
+    let kind = opened.body.read(&mut [0u8; 8]).unwrap_err().kind();
+    assert!(matches!(kind, std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock), "{kind:?}");
+    assert!(start.elapsed() < WELL_UNDER, "{:?}", start.elapsed());
+    drop(opened);
+    thread.join().unwrap();
 }
 
 #[test]
@@ -625,37 +769,57 @@ fn an_answer_sent_before_the_body_was_read_still_counts() {
 }
 
 #[test]
-fn refusals_timeouts_and_a_trickling_peer_are_told_apart() {
-    // Nothing listens: bind, note the port, close.
+// On macOS and Windows the reset that the close sends drops the answer the client had not read yet.
+#[cfg_attr(target_os = "macos", ignore = "macOS drops unread data when the peer resets")]
+#[cfg_attr(windows, ignore = "Windows drops unread data when the peer resets")]
+fn an_opened_answer_is_read_when_the_write_fails() {
     let (listener, address) = bind();
-    drop(listener);
-    assert!(matches!(send(&get(&format!("http://{address}/")), &options()), Err(Error::Connect(_))));
-    assert!(matches!(Request::new("GET", "https://h/"), Err(Error::BadUrl(_))));
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.read_exact(&mut [0u8; 1]).unwrap();
+        stream.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n").unwrap();
+        // Closes here, with most of the request unread: more than any socket buffers.
+    });
+    let request = Request::new("POST", &format!("http://{address}/")).unwrap().body(&vec![b'x'; 64 << 20]);
+    let opened = open(&request, &options()).unwrap();
+    assert_eq!(opened.head.status, 413);
+    peer.join().unwrap();
+}
+
+#[test]
+fn refusals_timeouts_and_a_trickling_peer_are_told_apart() {
+    // Nobody listens at port 1, and the system hands it to no other test. (A URL cannot have port 0.)
+    let nobody = "http://127.0.0.1:1/";
+    assert!(matches!(send(&get(nobody), &options()), Err(Error::Connect(_))));
+    // An https URL is read; whether it may be used depends on `Options.tls` (see `tests/tls.rs`).
+    assert!(Request::new("GET", "https://h/").is_ok());
     assert!(matches!(Request::new("GET", "http://u@h/"), Err(Error::BadUrl(_))));
     assert!(matches!(get("http://h/").header("Host", "x"), Err(Error::BadRequest(_))));
 
     let endless = Options { timeout: Duration::MAX, ..options() };
-    assert!(matches!(send(&get(&format!("http://{address}/")), &endless), Err(Error::BadRequest(_))));
+    assert!(matches!(send(&get(nobody), &endless), Err(Error::BadRequest(_))));
 
     let quick = Options { timeout: Duration::from_millis(300), ..options() };
-    // Accepts and says nothing.
+    // Accepts and says nothing until the caller has given up.
     let (listener, address) = bind();
+    let (gave_up, wait) = channel::<()>();
     let silent = std::thread::spawn(move || {
         let held = listener.accept().unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
+        let _ = wait.recv_timeout(HOLD);
         drop(held);
     });
     let started = Instant::now();
     assert_eq!(send(&get(&format!("http://{address}/")), &quick), Err(Error::Timeout));
-    assert!(started.elapsed() < Duration::from_millis(1200), "{:?}", started.elapsed());
+    assert!(started.elapsed() < WELL_UNDER, "{:?}", started.elapsed());
+    drop(gave_up);
     silent.join().unwrap();
 
-    // Sends a byte every 40 ms, a head that never ends (for 4 s): the one
+    // Sends a byte every 40 ms, a head that never ends (for 10 s): the one
     // deadline still stops the caller.
     let (listener, address) = bind();
     let trickle = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        for byte in b"HTTP/1.1 200 OK\r\nX: ".iter().chain(&[b'a'; 100]) {
+        for byte in b"HTTP/1.1 200 OK\r\nX: ".iter().chain(&[b'a'; 250]) {
             if stream.write_all(&[*byte]).is_err() {
                 break;
             }
@@ -664,7 +828,7 @@ fn refusals_timeouts_and_a_trickling_peer_are_told_apart() {
     });
     let started = Instant::now();
     assert_eq!(send(&get(&format!("http://{address}/")), &quick), Err(Error::Timeout));
-    assert!(started.elapsed() < Duration::from_millis(1200), "{:?}", started.elapsed());
+    assert!(started.elapsed() < WELL_UNDER, "{:?}", started.elapsed());
     trickle.join().unwrap();
 
     // The same with a body that trickles in after a good head.
@@ -705,15 +869,15 @@ fn a_write_is_given_at_most_a_slice_so_the_deadline_is_checked_between_slices() 
 #[test]
 fn a_peer_that_reads_slowly_cannot_hold_a_request_past_the_deadline() {
     // A body far bigger than the socket buffers, and a peer that takes
-    // 64 KiB every 50 ms and gives up after 3 s. Each `write` makes some
-    // progress, so a timeout that is set once never fires.
+    // 64 KiB every 50 ms until the caller has given up. Each `write` makes
+    // some progress, so a timeout that is set once never fires.
     let (listener, address) = bind();
+    let (gave_up, wait) = channel::<()>();
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let started = Instant::now();
         let mut buf = vec![0u8; 64 * 1024];
-        while started.elapsed() < Duration::from_secs(3) {
-            std::thread::sleep(Duration::from_millis(50));
+        while started.elapsed() < HOLD && wait.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
             if stream.read(&mut buf).unwrap_or(0) == 0 {
                 break;
             }
@@ -723,24 +887,39 @@ fn a_peer_that_reads_slowly_cannot_hold_a_request_past_the_deadline() {
     let quick = Options { timeout: Duration::from_millis(500), ..options() };
     let started = Instant::now();
     assert_eq!(send(&request, &quick), Err(Error::Timeout));
-    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+    assert!(started.elapsed() < WELL_UNDER, "{:?}", started.elapsed());
+    drop(gave_up);
     peer.join().unwrap();
 }
 
 #[test]
 fn looking_up_a_host_has_the_deadline_too() {
-    // A lookup that takes 1.5 s, against a deadline in 200 ms.
+    // A lookup that ends only after the caller, against a deadline in 200 ms.
+    let (gave_up, wait) = channel::<()>();
     let started = Instant::now();
-    let slow = resolve(started + Duration::from_millis(200), || {
-        std::thread::sleep(Duration::from_millis(1500));
+    let slow = resolve(started + Duration::from_millis(200), move || {
+        let _ = wait.recv_timeout(HOLD);
         Ok(Vec::new())
     });
     assert_eq!(slow, Err(Error::Timeout));
-    assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+    assert!(started.elapsed() < WELL_UNDER, "{:?}", started.elapsed());
+    drop(gave_up);
     // A quick one is found, and its failure is told as a failure to connect.
     let address: SocketAddr = "127.0.0.1:80".parse().unwrap();
     assert_eq!(resolve(Instant::now() + Duration::from_secs(30), move || Ok(vec![address])), Ok(vec![address]));
     let refused = resolve(Instant::now() + Duration::from_secs(30), || Err(std::io::ErrorKind::NotFound.into()));
     assert_eq!(refused, Err(Error::Connect(std::io::ErrorKind::NotFound)));
 }
+mod secure;
+// The live tests start `openssl`, and Rattle's std has no `process::Child`: they are built where a panic unwinds.
+// Their server listens on a Unix socket.
+#[cfg(all(unix, panic = "unwind"))]
+mod tls;
+#[cfg(all(unix, panic = "unwind"))]
+mod client_auth;
+mod expect100;
+mod cookie;
+mod public_suffix;
 mod websocket;
+mod pool;
+mod pooled_tls;

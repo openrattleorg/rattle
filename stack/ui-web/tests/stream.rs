@@ -1,5 +1,5 @@
 // Compile the same counter for the server and for each browser region.
-include!("../examples/counter.rs");
+include!("../examples/counter.rt");
 
 impl ui_web::hydration::Hydrate for Counter {
     fn save(value: &u32) -> json::Value {

@@ -1,0 +1,71 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// `fs::copy`, which is `CopyFileExW` as in Rust's `sys/fs/windows.rs`: the count, what happens to the target, and the errors
+// that Rust's documentation names (a missing source, a directory as source, the same file twice).
+#![dialect(Rust)]
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Write};
+
+fn pattern(length: usize) -> Vec<u8> {
+    (0..length).map(|index| (index * 31 % 251) as u8).collect()
+}
+
+fn kind(result: io::Result<u64>) -> String {
+    match result {
+        Ok(count) => format!("copied {count}"),
+        Err(error) => format!("{:?}", error.kind()),
+    }
+}
+
+fn main() -> io::Result<()> {
+    env::set_current_dir(env::args().nth(1).unwrap())?;
+
+    // The count, and the bytes, for lengths around the edges.
+    for length in [0, 1, 4095, 4096, 8193, 3 << 20] {
+        let bytes = pattern(length);
+        fs::write("source", &bytes)?;
+        fs::write("target", pattern(10000))?;
+        println!("{} {}", fs::copy("source", "target")?, fs::read("target")? == bytes);
+    }
+
+    // A new name, and a name in a folder that is not there.
+    println!("{}", kind(fs::copy("source", "fresh")));
+    println!("{}", kind(fs::copy("source", "nowhere/fresh")));
+
+    // A missing source; a directory as the source or as the target.
+    println!("{}", kind(fs::copy("missing", "other")));
+    println!("{}", fs::metadata("other").is_err());
+    fs::create_dir("folder")?;
+    println!("{}", kind(fs::copy("folder", "other")));
+    println!("{}", kind(fs::copy("source", "folder")));
+
+    // The same file twice: an error, and the file is not cut (the Linux code would have cut it when it opened it to write).
+    fs::write("same", b"kept")?;
+    println!("{}", fs::copy("same", "same").is_err());
+    println!("{}", fs::copy("same", "./same").is_err());
+    println!("{}", String::from_utf8(fs::read("same")?).unwrap());
+
+    // The attributes are copied: the target of a read-only file is read-only, and then it cannot be copied over.
+    fs::write("locked", b"locked")?;
+    let mut permissions = fs::metadata("locked")?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions("locked", permissions)?;
+    println!("{}", kind(fs::copy("locked", "locked_copy")));
+    println!("{}", fs::metadata("locked_copy")?.permissions().readonly());
+    println!("{}", kind(fs::copy("source", "locked_copy")));
+    println!("{}", fs::metadata("locked_copy")?.len());
+
+    // The time of the last write is copied too.
+    println!("{}", fs::metadata("locked")?.modified()? == fs::metadata("locked_copy")?.modified()?);
+
+    // A source that is open for writing is copied (the files are opened with all three sharing modes), and what was
+    // written and flushed is in the copy.
+    let mut open = File::create("open")?;
+    open.write_all(b"flushed")?;
+    open.flush()?;
+    println!("{}", kind(fs::copy("open", "open_copy")));
+    Ok(())
+}

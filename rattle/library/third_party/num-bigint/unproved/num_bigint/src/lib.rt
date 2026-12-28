@@ -1,0 +1,150 @@
+// Copyright 2013-2014 The Rust Project Developers. Changed by the Open Rattle contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The part of the crate `num-bigint` that antt/ uses: natural numbers of any size.
+//!
+//! This is num-bigint 0.4.6, cut down to `BigUint` and to the ways that don't need the processor's own
+//! instructions. It has no generic number traits, no roots and no modular powers. Products of numbers of more than 256
+//! digits are split in two and not in three.
+
+#![dialect(Rust)]
+
+use std::cmp::Ordering;
+
+mod addition;
+mod bits;
+mod convert;
+mod division;
+mod multiplication;
+mod operators;
+mod shift;
+mod subtraction;
+
+pub use convert::{ParseBigIntError, TryFromBigIntError};
+
+/// A natural number.
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
+pub struct BigUint {
+    /// Its digits in base 2 ^ 64, the lowest first. The last one isn't zero.
+    data: Vec<u64>,
+}
+
+impl BigUint {
+    pub const ZERO: BigUint = BigUint { data: Vec::new() };
+
+    /// The number with these digits in base 2 ^ 32, the lowest first.
+    pub fn new(digits: Vec<u32>) -> BigUint {
+        BigUint::from_slice(&digits)
+    }
+
+    pub fn from_slice(digits: &[u32]) -> BigUint {
+        let mut data = Vec::with_capacity(digits.len() / 2 + 1);
+        for pair in digits.chunks(2) {
+            let high = if pair.len() == 2 { u64::from(pair[1]) << 32 } else { 0 };
+            data.push(high | u64::from(pair[0]));
+        }
+        from_digits(data)
+    }
+
+    pub fn to_u64_digits(&self) -> Vec<u64> {
+        self.data.clone()
+    }
+
+    pub fn iter_u64_digits(&self) -> std::iter::Copied<std::slice::Iter<'_, u64>> {
+        self.data.iter().copied()
+    }
+
+    /// How many bits it has, without leading zeros.
+    pub fn bits(&self) -> u64 {
+        match self.data.last() {
+            None => 0,
+            Some(last) => self.data.len() as u64 * 64 - u64::from(last.leading_zeros()),
+        }
+    }
+
+    pub fn count_ones(&self) -> u64 {
+        let mut all = 0;
+        for digit in self.data.iter() {
+            all += u64::from(digit.count_ones());
+        }
+        all
+    }
+
+    /// How many zeros its bits end with, or `None` for zero.
+    pub fn trailing_zeros(&self) -> Option<u64> {
+        let mut below = 0;
+        for digit in self.data.iter() {
+            if *digit != 0 {
+                return Some(below + u64::from(digit.trailing_zeros()));
+            }
+            below += 64;
+        }
+        None
+    }
+
+    pub fn pow(&self, exponent: u32) -> BigUint {
+        if exponent == 0 {
+            return BigUint::from(1u64);
+        }
+        let mut exponent = exponent;
+        let mut base = self.clone();
+        while exponent & 1 == 0 {
+            base = &base * &base;
+            exponent >>= 1;
+        }
+        let mut all = base.clone();
+        while exponent > 1 {
+            exponent >>= 1;
+            base = &base * &base;
+            if exponent & 1 == 1 {
+                all *= &base;
+            }
+        }
+        all
+    }
+
+    fn normalized(mut self) -> BigUint {
+        self.data.truncate(trimmed(&self.data).len());
+        self
+    }
+}
+
+impl PartialOrd for BigUint {
+    fn partial_cmp(&self, other: &BigUint) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BigUint {
+    fn cmp(&self, other: &BigUint) -> Ordering {
+        cmp_slice(&self.data, &other.data)
+    }
+}
+
+fn from_digits(data: Vec<u64>) -> BigUint {
+    BigUint { data }.normalized()
+}
+
+/// The digits without the zeros at the top.
+fn trimmed(digits: &[u64]) -> &[u64] {
+    let mut len = digits.len();
+    while len > 0 && digits[len - 1] == 0 {
+        len -= 1;
+    }
+    &digits[..len]
+}
+
+/// Compares numbers whose last digits aren't zero.
+fn cmp_slice(a: &[u64], b: &[u64]) -> Ordering {
+    if a.len() != b.len() {
+        return a.len().cmp(&b.len());
+    }
+    let mut at = a.len();
+    while at > 0 {
+        at -= 1;
+        if a[at] != b[at] {
+            return a[at].cmp(&b[at]);
+        }
+    }
+    Ordering::Equal
+}

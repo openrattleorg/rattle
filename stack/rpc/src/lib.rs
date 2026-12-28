@@ -19,14 +19,14 @@
 //! sign-in check before the body: the check's refusal is the answer, and
 //! the body never runs; its user reaches the body as `cx.user::<U>()`.
 //! A function declared with [`stream_fn!`] answers with a stream of
-//! events instead (`stream.rs`), read on the client as a `Subscription`
+//! events instead (`stream.rt`), read on the client as a `Subscription`
 //! that reconnects where it left off. One declared with [`form_fn!`]
-//! takes a posted form, with files (`form.rs`), from a page with or
+//! takes a posted form, with files (`form.rt`), from a page with or
 //! without a script. One declared with [`socket_fn!`] is a WebSocket
-//! (`socket.rs`) that both sides send typed messages over. One declared
+//! (`socket.rt`) that both sides send typed messages over. One declared
 //! with [`upload_fn!`] reads a body of any size as it arrives, a part at
 //! a time (`upload.rs`); one declared with [`download_fn!`] answers with
-//! bytes of any size, sent as they are made (`download.rs`).
+//! bytes of any size, sent as they are made (`download.rt`).
 //! Anything else (an unknown name, arguments of the wrong shape, a
 //! panic, a dead connection) is a transport problem, never one of the
 //! function's errors.
@@ -243,7 +243,7 @@ impl Route {
     }
 
     /// A form function: `run` gets the fields and files of a form posted
-    /// as URL-encoded or multipart data (see `form.rs` for its answers).
+    /// as URL-encoded or multipart data (see `form.rt` for its answers).
     pub fn form(name: &'static str, run: impl Fn(&mut Context<'_>, Form) -> Outcome + Send + Sync + 'static) -> Route {
         Route { name, format: Format::Json, kind: Kind::Form(Box::new(run)), checks: Vec::new(), layers: Vec::new(), state: Default::default() }
     }
@@ -251,7 +251,7 @@ impl Route {
     /// A socket function: `run` gets the WebSocket once the handshake is
     /// done, on the connection's thread, and the connection ends when it
     /// returns. It is mounted at `GET /rpc/NAME`.
-    pub fn socket(name: &'static str, run: impl Fn(ws::blocking::Socket<std::net::TcpStream>) + Send + Sync + 'static) -> Route {
+    pub fn socket(name: &'static str, run: impl Fn(ws::blocking::Socket<Box<dyn http::response::Wire>>) + Send + Sync + 'static) -> Route {
         Route { name, format: Format::Json, kind: Kind::Socket(std::sync::Arc::new(run)), checks: Vec::new(), layers: Vec::new(), state: Default::default() }
     }
 
@@ -323,7 +323,7 @@ impl Route {
         let mut response = Response::new(200)
             .header("content-type", self.format.content_type())
             .expect("a format's content type is a valid field");
-        response.body = self.format.encode(&Value::Object(vec![(key.to_string(), value)]));
+        response.body = self.format.encode(&Value::Object(vec![(key.to_string(), value)].into()));
         cx.apply(response)
     }
 

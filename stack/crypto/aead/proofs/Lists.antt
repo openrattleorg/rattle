@@ -1,0 +1,47 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, None, Option, Some, [], ℕ, ◌<◌, ◌+◌, ◌≡◌, ◌∷◌, length, take, drop
+from native.List use ext_get_or, get_elem?, get_elem?-eq-get_or, get_or, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.aead.specs use item
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌, sym
+-- the imports above
+
+-- Facts about the places of a list that the proofs of the one-time key and of the constant-time compare use.
+
+pub item_some : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → item l i ≡ v
+unfolding item
+item_some l i v h = rw h refl
+
+pub item_set_same : (l : List ℕ) (i v : ℕ) → i < length l → item (set l i v) i ≡ v
+unfolding item
+item_set_same l i v h = rw (at_set_same l i v h) refl
+
+pub item_set_other : (l : List ℕ) (i k v : ℕ) → k ≢ i → item (set l i v) k ≡ item l k
+unfolding item
+item_set_other l i k v h = rw (at_set_other l i k v h) refl
+
+pub item_eq_get_or : (l : List ℕ) (j : ℕ) → j < length l → item l j ≡ get_or l j 0
+unfolding item
+item_eq_get_or l j h = rw (get_elem?-eq-get_or l 0 h) refl
+
+pub ext_item : (a b : List ℕ) → length a ≡ length b → ((j : ℕ) → j < length a → item a j ≡ item b j) → a ≡ b
+ext_item a b hl h =
+    ext_get_or 0 a b hl (λ j hj. sym (item_eq_get_or a j hj) ∙ h j hj ∙ item_eq_get_or b j (omega only (hl, hj)))
+
+-- Writing one more correct byte keeps `out` right as far as it goes.
+pub set_next : (out target : List ℕ) (k v : ℕ) → k < length out → v ≡ item target k
+    → ((j : ℕ) → j < k → item out j ≡ item target j) → (j : ℕ) → j < k + 1 → item (set out k v) j ≡ item target j
+set_next out target k v hk hv h j hj =
+    let cases : (j < k) ⊎ (j ≡ k) = omega in
+    elim cases [
+      | inl lt ↦ item_set_other out k j v (λ e. omega only (e, lt)) ∙ h j lt
+      | inr same ↦ rw same (item_set_same out k v hk ∙ hv)
+    ]
+
+pub item_take : (n k : ℕ) (l : List ℕ) → k < n → item (take n l) k ≡ item l k
+unfolding item
+item_take zero k l h = absurd (omega only h)
+item_take (suc n) k [] h = refl
+item_take (suc n) zero (x ∷ xs) h = refl
+item_take (suc n) (suc k) (x ∷ xs) h = item_take n k xs (omega only h)

@@ -47,7 +47,11 @@ class Groups(unittest.TestCase):
         sweep = texts["ci-sweep.yml"]
         on = triggers(sweep)
         name = re.search(r"^name: (.+)$", texts["pr-closed.yml"], re.M)[1]
-        self.assertIn(f"workflows: [{name}]", on["workflow_run"])
+        self.assertRegex(on["workflow_run"], rf"workflows: \[{name}[,\]]")
+        self.assertIn("types: [requested, completed]", on["workflow_run"])
+        # Of the four pairs only two sweep: pr-closed starting, a test run ending.
+        self.assertIn("(github.event.workflow_run.name == 'pr-closed') == (github.event.action == 'requested')",
+                      jobs(sweep)["sweep"])
         self.assertIn("schedule", on)
         # It can cancel, it reads main's files only, and a pull request cannot start it with its own files.
         self.assertFalse({"pull_request", "pull_request_target"} & set(on))

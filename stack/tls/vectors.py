@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cuts the handshake and record bytes out of the text of RFC 8448 (the TLS 1.3
 traces) and the CertificateVerify example out of RFC 9846, and writes or checks
-`src/rfc8448.rs`, the file that the tests read them from.
+`src/rfc8448.rt`, the file that the tests read them from.
 
-    vectors.py RFC8448.txt RFC9846.txt            # check: src/rfc8448.rs is what the texts give
-    vectors.py RFC8448.txt RFC9846.txt --write    # write src/rfc8448.rs
+    vectors.py RFC8448.txt RFC9846.txt            # check: src/rfc8448.rt is what the texts give
+    vectors.py RFC8448.txt RFC9846.txt --write    # write src/rfc8448.rt
 
 The texts are read from files that you downloaded (https://www.rfc-editor.org/rfc/rfc8448.txt
 and rfc9846.txt); nothing is fetched. For each "send ... record" of the traces it takes the
@@ -18,7 +18,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "src", "rfc8448.rs")
+OUT = os.path.join(HERE, "src", "rfc8448.rt")
 
 
 def clean(text):
@@ -161,9 +161,9 @@ def main():
     with open(OUT, newline="") as f:
         have = f.read()
     if have != text:
-        print("src/rfc8448.rs is not what the RFC texts give; run with --write")
+        print("src/rfc8448.rt is not what the RFC texts give; run with --write")
         return 1
-    print("src/rfc8448.rs matches the RFC texts: %d records" % len(items))
+    print("src/rfc8448.rt matches the RFC texts: %d records" % len(items))
     return 0
 
 

@@ -1,0 +1,113 @@
+# Times the code that the Rattle compiler makes for a few small programs
+# (rattle/tests/codegen_bench). It is never a required check.
+#
+# On a pull request that touches the benchmark, only `harness` runs: the tests of
+# the script and of the workloads, which need no Rattle compiler.
+#
+# `measure` is started by hand, since a free runner cannot build the compiler
+# (issue #1056). It takes the address and the sha256 of a compiler package: a
+# .tar.gz with `rattle` and `std/`. With a second package, the `base`, both are
+# timed on the same runner, base first, and the job fails if a workload is slower.
+# The two results are the artifact. To make one the stored baseline of a machine,
+# see "The baseline" in rattle/tests/codegen_bench/README.md.
+name: codegen-bench
+
+on:
+  pull_request:
+    paths:
+      - "rattle/tests/codegen_bench/**"
+      - "rattle/examples/zlib/**"
+      - ".github/workflows/codegen-bench.yml"
+  workflow_dispatch:
+    inputs:
+      compiler:
+        description: "https address of the compiler package (.tar.gz)"
+        required: true
+      sha256:
+        description: "sha256 of that package"
+        required: true
+      base:
+        description: "https address of the package to compare with (optional)"
+        required: false
+      base_sha256:
+        description: "sha256 of the package to compare with"
+        required: false
+      threshold:
+        description: "percentage that a median may move"
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codegen-bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  harness:
+    if: github.event_name == 'pull_request'
+    name: benchmark harness (no compiler)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the script and the checksums of the workloads
+        run: python3 -B -m unittest discover -s rattle/tests/codegen_bench -v
+
+  measure:
+    if: github.event_name == 'workflow_dispatch'
+    name: time the workloads
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the compiler packages and check their sha256
+        env:
+          COMPILER: ${{ inputs.compiler }}
+          SHA256: ${{ inputs.sha256 }}
+          BASE: ${{ inputs.base }}
+          BASE_SHA256: ${{ inputs.base_sha256 }}
+        run: |
+          set -euo pipefail
+          fetch() {  # NAME ADDRESS SHA256: unpacks the package into $RUNNER_TEMP/NAME
+            [[ "$2" == https://* ]] || { echo "::error::$1 needs an https address"; exit 1; }
+            [[ "$3" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::$1 needs a sha256"; exit 1; }
+            curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 2000000000 \
+              -o "$RUNNER_TEMP/$1.tar.gz" -- "$2"
+            echo "$3  $RUNNER_TEMP/$1.tar.gz" | sha256sum --check --strict
+            mkdir "$RUNNER_TEMP/$1"
+            tar -xzf "$RUNNER_TEMP/$1.tar.gz" -C "$RUNNER_TEMP/$1"
+            local found
+            found=$(find "$RUNNER_TEMP/$1" -maxdepth 2 -type f -name rattle)
+            [[ -n "$found" && "$found" != *$'\n'* ]] || { echo "::error::$1 has no single rattle"; exit 1; }
+            mv "$(dirname "$found")" "$RUNNER_TEMP/$1.package"
+          }
+          fetch new "$COMPILER" "$SHA256"
+          if [ -n "$BASE" ]; then fetch base "$BASE" "$BASE_SHA256"; fi
+      - name: Time them
+        env:
+          SHA256: ${{ inputs.sha256 }}
+          BASE: ${{ inputs.base }}
+          BASE_SHA256: ${{ inputs.base_sha256 }}
+          THRESHOLD: ${{ inputs.threshold }}
+        run: |
+          set -euo pipefail
+          mkdir results
+          bench() { python3 -B rattle/tests/codegen_bench/bench.py --threshold "$THRESHOLD" "$@"; }
+          against=()
+          if [ -n "$BASE" ]; then
+            bench "$RUNNER_TEMP/base.package" --compiler "sha256 $BASE_SHA256" --save results/base.json
+            against=(--baseline results/base.json)
+          fi
+          bench "$RUNNER_TEMP/new.package" --compiler "sha256 $SHA256" --save results/new.json \
+            "${against[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codegen-bench
+          path: results

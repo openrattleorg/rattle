@@ -1,0 +1,255 @@
+//! Time line charts: a mark at each number, placed by its time. A missing
+//! value leaves a gap. The X axis shows round minutes, hours, days, months
+//! or years.
+
+#![dialect(Rust)]
+
+use crate::draw::{el, line, mark, num, series, words_at, Plot, Swatch};
+use crate::scale::Scale;
+use crate::{Chart, Words};
+use datetime::calendar::{days_in_month, Date};
+use datetime::zone::Offset;
+use datetime::DateTime;
+use ui::element::{BuildError, Element};
+
+/// The room a time label needs, so that they do not run into each other.
+const TIME_LABEL: f64 = 84.0;
+
+impl Chart {
+    /// The chart as lines, with points placed by their time in `times` (seconds
+    /// since the epoch, one for each label). Marks on the X axis fall on round
+    /// minutes, hours, days, months or years.
+    pub fn time_line(&self, times: &[i64], words: &Words) -> Result<Element, BuildError> {
+        let pairs: Vec<(i64, usize)> = times
+            .iter()
+            .copied()
+            .take(self.labels.len())
+            .enumerate()
+            .map(|(at, time)| (time, at))
+            .collect();
+        let y = Scale::of(self.numbers(), false);
+        let plot = Plot::new(self, y);
+        let range = time_range(&pairs);
+        let step = range.map(|(first, last)| pick_step((last - first).max(1))).unwrap_or(Step::Seconds(86_400));
+        let ticks = range.map(|(first, last)| time_ticks(first, last, step)).unwrap_or_default();
+        let mut drawing = axis(&plot, self, words, &ticks, range, step)?;
+        for (at, data) in self.series.iter().enumerate() {
+            let mut path = String::new();
+            let mut marks = Vec::new();
+            let mut joined = false;
+            for (place, value) in data.values.iter().enumerate() {
+                let time = times.get(place).copied();
+                if let (Some(value), Some(time), Some((first, last))) = (value, time, range) {
+                    let (x, y) = (time_x(&plot, time, first, last), plot.y(*value));
+                    path += &format!("{}{} {}", if joined { "L" } else { "M" }, num(x), num(y));
+                    marks.push(mark(at, x, y)?);
+                    joined = true;
+                } else {
+                    joined = false;
+                }
+            }
+            marks.insert(0, line(&path, at)?);
+            drawing.push(series(at, marks)?);
+        }
+        self.figure("time", drawing, self.legend(Swatch::Line)?, self.table(words)?)
+    }
+}
+
+fn time_range(pairs: &[(i64, usize)]) -> Option<(i64, i64)> {
+    let mut it = pairs.iter().map(|(time, _)| *time);
+    let first = it.next()?;
+    let (mut low, mut high) = (first, first);
+    for time in it {
+        if time < low {
+            low = time;
+        }
+        if time > high {
+            high = time;
+        }
+    }
+    if low == high {
+        // Give a single point some room: one hour around it.
+        low -= 1800;
+        high += 1800;
+    }
+    Some((low, high))
+}
+
+fn time_x(plot: &Plot, time: i64, first: i64, last: i64) -> f64 {
+    let span = (last - first) as f64;
+    let share = if span == 0.0 { 0.5 } else { (time - first) as f64 / span };
+    plot.left + share * (plot.width - plot.left - plot.edge)
+}
+
+fn axis(
+    plot: &Plot,
+    chart: &Chart,
+    words: &Words,
+    ticks: &[i64],
+    range: Option<(i64, i64)>,
+    step: Step,
+) -> Result<Vec<Element>, BuildError> {
+    let mut parts = Vec::new();
+    for tick in plot.scale.ticks() {
+        let path = format!("M{} {}H{}", num(plot.left), num(plot.y(tick)), num(plot.width - plot.edge));
+        let part = if tick == 0.0 { "zero" } else { "grid" };
+        let faint = if tick == 0.0 { "1" } else { "0.2" };
+        let attrs = [("data-part", part), ("d", &path), ("stroke", "currentColor"), ("stroke-opacity", faint)];
+        parts.push(el("path", &attrs, Vec::new())?);
+        parts.push(words_at("number", plot.left - 8.0, plot.y(tick) + 4.0, "end", &(words.number)(tick))?);
+    }
+    if let Some((first, last)) = range {
+        let room = (plot.width - plot.left - plot.edge).max(1.0);
+        let every = (TIME_LABEL * ticks.len() as f64 / room).ceil().max(1.0) as usize;
+        for tick in ticks.iter().copied().step_by(every) {
+            let x = time_x(plot, tick, first, last);
+            if x < plot.left - 1.0 || x > plot.width - plot.edge + 1.0 {
+                continue;
+            }
+            parts.push(words_at("label", x, plot.height - 8.0, "middle", &time_label(tick, step))?);
+        }
+    }
+    if chart.numbers().next().is_none() {
+        parts.push(words_at("missing", plot.width / 2.0, plot.height / 2.0, "middle", words.missing)?);
+    }
+    Ok(parts)
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Seconds(i64),
+    Months(i32),
+    Years(i32),
+}
+
+fn time_ticks(first: i64, last: i64, step: Step) -> Vec<i64> {
+    let span = (last - first).max(1);
+    let start = floor_step(first, step);
+    let mut out = Vec::new();
+    let mut current = start;
+    // Limit to avoid runaway loops.
+    for _ in 0..200 {
+        if current > last + span / 10 {
+            break;
+        }
+        if current >= first - span / 10 {
+            out.push(current);
+        }
+        let next = add_step(current, step);
+        if next <= current {
+            break;
+        }
+        current = next;
+        if out.len() > 20 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push(first);
+        if last != first {
+            out.push(last);
+        }
+    }
+    out
+}
+
+fn pick_step(span: i64) -> Step {
+    let target = (span as f64 / 5.0).max(1.0);
+    let sec_steps: &[i64] = &[
+        60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800, 1209600,
+    ];
+    for &step in sec_steps {
+        if (step as f64) >= target {
+            return Step::Seconds(step);
+        }
+    }
+    let month_steps: &[i32] = &[1, 2, 3, 6];
+    for &m in month_steps {
+        let approx = (m as f64) * 30.44 * 86_400.0;
+        if approx >= target {
+            return Step::Months(m);
+        }
+    }
+    let year_steps: &[i32] = &[1, 2, 5, 10, 20, 50, 100];
+    for &y in year_steps {
+        let approx = (y as f64) * 365.25 * 86_400.0;
+        if approx >= target {
+            return Step::Years(y);
+        }
+    }
+    Step::Years(100)
+}
+
+fn floor_step(time: i64, step: Step) -> i64 {
+    match step {
+        Step::Seconds(s) => time.div_euclid(s) * s,
+        Step::Months(m) => {
+            let (year, month, _) = date_parts(time);
+            let total = year * 12 + (month as i64 - 1);
+            let floored = total.div_euclid(m as i64) * (m as i64);
+            let y = floored.div_euclid(12);
+            let mo = floored.rem_euclid(12) as u32 + 1;
+            date_unix(y, mo, 1)
+        }
+        Step::Years(y_step) => {
+            let (year, _, _) = date_parts(time);
+            let y = year.div_euclid(y_step as i64) * (y_step as i64);
+            date_unix(y, 1, 1)
+        }
+    }
+}
+
+fn add_step(time: i64, step: Step) -> i64 {
+    match step {
+        Step::Seconds(s) => time + s,
+        Step::Months(m) => {
+            let (year, month, day) = date_parts(time);
+            let total = year * 12 + (month as i64 - 1) + m as i64;
+            let y = total.div_euclid(12);
+            let mo = total.rem_euclid(12) as u32 + 1;
+            let d = day.min(days_in_month(y, mo));
+            date_unix(y, mo, d)
+        }
+        Step::Years(y_step) => {
+            let (year, month, day) = date_parts(time);
+            let y = year + y_step as i64;
+            let d = day.min(days_in_month(y, month));
+            date_unix(y, month, d)
+        }
+    }
+}
+
+fn date_parts(time: i64) -> (i64, u32, u32) {
+    let days = time.div_euclid(86_400);
+    let date = Date::from_days(days);
+    (date.year(), date.month(), date.day())
+}
+
+fn date_unix(year: i64, month: u32, day: u32) -> i64 {
+    if let Some(date) = Date::new(year, month, day) {
+        date.days() * 86_400
+    } else {
+        0
+    }
+}
+
+fn time_label(time: i64, step: Step) -> String {
+    let dt = DateTime::from_unix(time, 0, Offset::UTC);
+    let Some(dt) = dt else {
+        return format!("{time}");
+    };
+    let (year, month, day) = (dt.date().year(), dt.date().month(), dt.date().day());
+    let (hour, minute, second) = dt.time();
+    match step {
+        Step::Seconds(s) if s < 86_400 => {
+            if hour == 0 && minute == 0 && second == 0 {
+                format!("{year:04}-{month:02}-{day:02}")
+            } else {
+                format!("{hour:02}:{minute:02}")
+            }
+        }
+        Step::Seconds(_) => format!("{year:04}-{month:02}-{day:02}"),
+        Step::Months(_) => format!("{year:04}-{month:02}"),
+        Step::Years(_) => format!("{year:04}"),
+    }
+}

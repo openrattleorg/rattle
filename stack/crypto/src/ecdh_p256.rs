@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(failing.err(), Some(Error::Random(random::Error::EndOfFile)));
         assert!(Error::BrokenRandom.to_string().contains("64"));
         assert!(Error::Random(random::Error::EndOfFile).to_string().contains("random"));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let (a, b) = (SecretKey::generate().unwrap(), SecretKey::generate().unwrap());
             assert_ne!(a.public_key().to_vec(), b.public_key().to_vec());

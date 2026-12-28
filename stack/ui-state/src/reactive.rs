@@ -302,6 +302,9 @@ impl<T: PartialEq> Reactive<T> {
             let new_reads = cx.reads;
             subscribe(&mut self.values, id, &mut memo.reads, new_reads);
             if self.values.peek(memo.output) != Some(&next) {
+                // Updating a memo is bookkeeping for the original write.
+                #[cfg(debug_assertions)]
+                let _paused = crate::render_writes::pause();
                 self.values.set(memo.output, next)?;
             }
         }

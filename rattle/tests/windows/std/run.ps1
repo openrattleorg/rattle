@@ -6,6 +6,8 @@
 # MILLISECONDS STDOUT STDERR`, with the two outputs in base64; EXIT is TIMEOUT for a program that was stopped. The process starts
 # suspended and joins a job object before it runs, so that the `ulimit -v` of a program_test (the address space, in KiB) is a limit on
 # committed memory. Windows has no `ulimit -s` or `-n` to set: see compare.py for what that means for the programs that have one.
+# A manifest line may also have `arguments` (a list, instead of the scratch folder), `variables` (environment variables to set) and
+# `input_file` (a path, relative to FOLDER, that is the input): the programs of ../programs have them.
 param([string]$Folder, [string[]]$Only)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -34,7 +36,7 @@ public static class Runner {
   public static long Run(string exe, string arg, string cwd, string outp, string errp, string inp, ulong limit, uint timeoutMs, out bool timedOut) {
     timedOut = false; IntPtr hin = Open(inp, false), hout = Open(outp, true), herr = Open(errp, true);
     SI si = new SI(); si.cb = Marshal.SizeOf(si); si.flags = 0x100; si.hin = hin; si.hout = hout; si.herr = herr;
-    PI pi; StringBuilder cmd = new StringBuilder("\"" + exe + "\" \"" + arg + "\"");
+    PI pi; StringBuilder cmd = new StringBuilder("\"" + exe + "\" " + arg);
     if (!CreateProcessW(exe, cmd, IntPtr.Zero, IntPtr.Zero, true, 4u, IntPtr.Zero, cwd, ref si, out pi)) throw new Exception("CreateProcess " + Marshal.GetLastWin32Error());
     IntPtr job = CreateJobObject(IntPtr.Zero, null); EXT e = new EXT(); e.Basic.LimitFlags = 0x2000; // kill on close
     if (limit > 0) { e.Basic.LimitFlags |= 0x100; e.ProcessMemoryLimit = new UIntPtr(limit); }
@@ -49,25 +51,39 @@ public static class Runner {
 '@
 $exes = Get-ChildItem "$Folder\exe\*.exe" | Sort-Object Name
 if ($Only) { $Only = $Only -split ","; $exes = $exes | Where-Object { $Only -contains $_.BaseName } }
-$root = Join-Path $env:TEMP 'winstdtests-run'
 # `ulimit -v` in KiB, from the BUILD.bazel files (build.sh wrote them to manifest.json).
-$limited = @{}
+$limited = @{}; $extras = @{}
 foreach ($p in (Get-Content "$Folder\manifest.json" -Raw | ConvertFrom-Json)) {
   foreach ($u in $p.ulimits) { if ($u -match '^-v (\d+)$') { $limited[$p.key] = [uint64]$Matches[1] } }
+  $extras[$p.key] = $p
 }
-foreach ($e in $exes) {
-  $name = $e.BaseName
-  $scratch = Join-Path $root $name
-  if (Test-Path $scratch) { Remove-Item -Recurse -Force $scratch }
-  New-Item -ItemType Directory -Path $scratch | Out-Null
-  $out = "$scratch.out"; $err = "$scratch.err"; $in = "$scratch.in"
-  Set-Content -Path $in -Value '' -NoNewline
-  $limit = [uint64]0; if ($limited.ContainsKey($name)) { $limit = $limited[$name] * 1024 }
-  $timedOut = $false
-  $sw = [Diagnostics.Stopwatch]::StartNew()
-  $code = [Runner]::Run($e.FullName, $scratch, "$Folder\cwd", $out, $err, $in, $limit, 60000, [ref]$timedOut)
-  $sw.Stop()
-  if ($timedOut) { $code = "TIMEOUT"; Start-Sleep -Seconds 3 }
-  $o = [Convert]::ToBase64String([IO.File]::ReadAllBytes($out)); $r = [Convert]::ToBase64String([IO.File]::ReadAllBytes($err))
-  Write-Output "RESULT $name $code $($sw.ElapsedMilliseconds) $o $r"
+# One argument as CommandLineToArgvW reads it back: quoted, with `"` and the `\` before it escaped.
+function Quote([string]$a) { '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
+# Two runs may be testing the same program at once. Each owns its directory and streams.
+$root = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName())
+New-Item -ItemType Directory -Path $root | Out-Null
+try {
+  foreach ($e in $exes) {
+    $name = $e.BaseName
+    $scratch = Join-Path $root $name
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+    $out = "$scratch.out"; $err = "$scratch.err"; $in = "$scratch.in"
+    $x = $extras[$name]
+    if ($x -and $x.input_file) { Copy-Item "$Folder\$($x.input_file)" $in } else { Set-Content -LiteralPath $in -Value '' -NoNewline }
+    $args_ = Quote $scratch
+    if ($x -and $null -ne $x.arguments) { $args_ = ($x.arguments | ForEach-Object { Quote $_ }) -join ' ' }
+    $set = @{}; if ($x -and $x.variables) { foreach ($v in $x.variables.PSObject.Properties) { $set[$v.Name] = $v.Value } }
+    foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
+    $limit = [uint64]0; if ($limited.ContainsKey($name)) { $limit = $limited[$name] * 1024 }
+    $timedOut = $false
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $code = [Runner]::Run($e.FullName, $args_, "$Folder\cwd", $out, $err, $in, $limit, 60000, [ref]$timedOut)
+    $sw.Stop()
+    foreach ($k in $set.Keys) { Remove-Item -Path "Env:$k" }
+    if ($timedOut) { $code = "TIMEOUT"; Start-Sleep -Seconds 3 }
+    $o = [Convert]::ToBase64String([IO.File]::ReadAllBytes($out)); $r = [Convert]::ToBase64String([IO.File]::ReadAllBytes($err))
+    Write-Output "RESULT $name $code $($sw.ElapsedMilliseconds) $o $r"
+  }
+} finally {
+  Remove-Item -LiteralPath $root -Recurse -Force
 }

@@ -6,14 +6,15 @@ from Prim.Native.Nat use ℕ
 from Rattle.syntax.specs.Hints use at_hinted_call
 from Rattle.syntax.specs.Input use size
 from Rattle.syntax.specs.Lookahead use
-    Test, at, at_byte, at_list_end, at_word, non, second_is, third_is, ◌and◌, ◌or◌
+    Test, after_token, at, at_byte, at_list_end, at_word, non, second_is, third_is, ◌and◌, ◌or◌
 from Rattle.syntax.types use
     And, AndAnd, As, Async, Bang, CloseBrace, CloseBracket, CloseFragment, CloseParen, Colon,
     ColonColon, Comma, Const, Crate, Do, Dot, DotDot, DotDotEq, End, Ensures, Enum, Eq, Extern,
     False, FatArrow, Final, Fn, For, Ge, Ghost, Gt, Identifier, If, Impl, In, Lifetime, Loop, Lt,
     Match, Minus, Mod, Mut, Number, OpenBlock, OpenBlockLike, OpenBrace, OpenBracket, OpenParen,
-    OpenPath, OpenType, Pound, Pub, Question, Quoted, Ref, Requires, SelfType, SelfValue, Semicolon,
-    Shl, Shr, Star, Static, Struct, Super, Trait, True, TypeKeyword, Underscore, Unsafe, Use, While
+    OpenPath, OpenType, Plus, Pound, Pub, Question, Quoted, Ref, Requires, SelfType, SelfValue,
+    Semicolon, Shl, Shr, Star, Static, Struct, Super, Trait, True, TypeKeyword, Underscore, Unsafe,
+    Use, While
 from RattleLemmas.Text use codes
 from native.Bool use leb
 
@@ -70,6 +71,8 @@ at_clause =
 abbrev pub at_logic : Test
 at_logic = at_word (codes "logic") and second_is Identifier
 
+-- Where a bound may start. Only a bound can stand after a `:`, `impl`, `dyn` or `+`, so a word that
+-- starts a clause in a signature is a name there.
 abbrev pub at_bound : Test
 at_bound =
     at Lifetime
@@ -77,7 +80,15 @@ at_bound =
     or at Question
     or at For and non (second_is Quoted)
     or at Use and second_is Lt
-    or at_plain_path and non at_clause and non at_logic
+    or at_plain_path and non at_logic
+
+-- Where a bound would start if a `+` had stood before it. After a whole bound, a clause starts here
+-- instead.
+abbrev pub at_bound_without_plus : Test
+at_bound_without_plus = at_bound and non at_clause
+
+abbrev pub at_plus_bound : Test
+at_plus_bound = at Plus and λ input. at_bound (after_token input)
 
 abbrev pub at_binding : Test
 at_binding = at Ref or at Mut or at_pin
@@ -143,11 +154,18 @@ at_macro_rules = at_word (codes "macro_rules") and second_is Bang
 abbrev pub at_asm : Test
 at_asm = at_word (codes "asm") and second_is Fn
 
+abbrev pub at_modifier_word : Test
+at_modifier_word = at_word (codes "safe") and (second_is Fn or second_is Static) or at_asm
+
+-- `union` is a name everywhere else.
+abbrev pub at_union : Test
+at_union = at_word (codes "union") and second_is Identifier
+
 abbrev pub at_item : Test
 at_item =
     at Pound
     or at Pub
-    or at Async and (second_is Fn or second_is Unsafe)
+    or at Async and (second_is Fn or second_is Unsafe or second_is Extern)
     or at Const and non at_const_block
     or at Final
     or at Unsafe and non (second_is OpenBrace) and non (second_is OpenBlock)
@@ -163,14 +181,12 @@ at_item =
     or at Use
     or at Extern
     or at_macro_rules
-    or at_asm
+    or at_modifier_word
+    or at_union
 
 -- Where a list goes on after an item that failed with this much text left.
 abbrev pub at_restart : (unread : ℕ) → Test
 at_restart unread = (λ input. leb (size input) unread) and (at_list_end CloseBrace or at_item)
-
-abbrev pub at_modifier_word : Test
-at_modifier_word = at_word (codes "safe") and (second_is Fn or second_is Static) or at_asm
 
 abbrev pub at_where_end : Test
 at_where_end = at_list_end OpenBrace or at OpenBlock or at Semicolon or at Eq or at_clause
@@ -199,7 +215,8 @@ at_receiver = at Lifetime or at_pin or at SelfValue or at Mut and second_is Self
 
 abbrev pub at_macro_item : Test
 at_macro_item =
-    at_plain_path and non at_modifier_word and non at_macro_rules or at Pound and at_hinted_call
+    at_plain_path and non at_modifier_word and non at_macro_rules and non at_union
+    or at Pound and at_hinted_call
 
 abbrev pub at_ghost_use : Test
 at_ghost_use = at Ghost and second_is OpenBrace

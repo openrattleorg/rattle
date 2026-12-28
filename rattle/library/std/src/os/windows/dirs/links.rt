@@ -1,0 +1,256 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Hard links, symbolic links and reading a link: `link`, `linkat`, `symlink`, `symlinkat`, `readlink` and `readlinkat`
+//! of Linux. `std::fs::hard_link` is `linkat`, `std::os::unix::fs::symlink` is `symlink` and `std::fs::read_link` is
+//! `readlink`.
+//!
+//! | Call | Windows | Page of Microsoft's documentation |
+//! |---|---|---|
+//! | `link`, `linkat` | `CreateHardLinkW` | `winbase/nf-winbase-createhardlinkw`: the NEW name comes first |
+//! | `symlink`, `symlinkat` | `CreateSymbolicLinkW` | `winbase/nf-winbase-createsymboliclinkw`: the LINK comes first |
+//! | `readlink`, `readlinkat` | `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`, `DeviceIoControl(FSCTL_GET_REPARSE_POINT)` | `winioctl/ni-winioctl-fsctl_get_reparse_point` |
+//!
+//! What Windows has other than Linux, and what the calls choose:
+//!
+//! - A symbolic link on Windows is a link to a file or to a directory, and a directory link needs
+//!   `SYMBOLIC_LINK_FLAG_DIRECTORY`. Linux has one kind. `symlink` looks at what the target is now (a relative target is
+//!   read from the link's directory, as the link will read it) and sets the flag if it is a directory. A target that does
+//!   not exist yet, or becomes a directory later, makes a file link, which Windows will not follow as a directory. Rust's
+//!   `std` leaves this to its caller (`symlink_file`, `symlink_dir`); Git for Windows and MSYS look at the target too.
+//! - `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` is always given, so that a link can be made with Developer Mode on
+//!   (Windows 10 1703 and later) and without the privilege `SeCreateSymbolicLinkPrivilege`; Windows before that has no
+//!   such flag and answers `ERROR_INVALID_PARAMETER`, and the call is then tried again without it, as Rust does. With
+//!   neither Developer Mode nor the privilege the answer is `ERROR_PRIVILEGE_NOT_HELD`, `EPERM`. A name that exists as a
+//!   directory is `ERROR_ACCESS_DENIED` for it, which the call turns into `EEXIST`, as Linux says.
+//! - The text of the target is stored with `\` for `/` (a relative target with `/` is not found by Windows), and
+//!   `readlink` gives it back as stored. So `symlink("a/b", ..)` is read as `a\b`. An absolute target comes back as
+//!   `C:\x` (`link_target` in `pure.rt`), never as `\??\C:\x`.
+//! - `readlink` of a junction gives its target too (as Rust's `read_link` does), and of a file or directory that is no
+//!   link `EINVAL` (`ERROR_NOT_A_REPARSE_POINT`), as on Linux. A reparse point of another kind (cloud files and so on) is
+//!   `EINVAL` as well.
+//! - `linkat` has no flag of Windows' to follow a link or to link a descriptor: `AT_SYMLINK_FOLLOW` and `AT_EMPTY_PATH`
+//!   are `EOPNOTSUPP`, and any other flag `EINVAL`. `std` uses none.
+//! - A hard link to a directory is `EPERM` as on Linux (Windows says `ERROR_ACCESS_DENIED`). A link on a file system that
+//!   has no hard links (FAT) is `ERROR_INVALID_FUNCTION`, `EINVAL`, where Linux says `EPERM`. A link over another volume
+//!   is `EXDEV`, as on Linux.
+//!
+//! A name that is relative to a descriptor is joined to the descriptor's own name (`pathconv::target_of`) and given to
+//! Windows as a name, which is not checked after the act: neither call has a handle of the new name to ask (`mkdirat` is the
+//! same). `readlinkat` acts on a handle that `confirm` has checked.
+
+use crate::os::windows::consts::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
+};
+use crate::os::windows::dirs::pathconv::{SHARE_ALL, reparse_data, target_of};
+use crate::os::windows::dirs::pure::{directory_part, link_target, link_units, put_text};
+use crate::os::windows::error::{EEXIST, EINVAL, EOPNOTSUPP, EPERM, errno_of, fail};
+use crate::os::windows::handle::is_invalid;
+use crate::os::windows::kernel32::{CloseHandle, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, GetFileAttributesW, GetLastError};
+use crate::os::windows::paths::{AT_FDCWD, c_string, confirm, pure::{is_anchored, strip_verbatim}, resolve};
+use crate::os::windows::wide::from_wide_lossy;
+use crate::vec::Vec;
+
+/// `linkat`'s flags (`linux/fcntl.h`): follow a link that is the old name, and use the descriptor itself as the old name.
+const AT_SYMLINK_FOLLOW: u32 = 0x400;
+const AT_EMPTY_PATH: u32 = 0x1000;
+
+/// `link(old, new, old_size, new_size)`: `linkat` of two names from the working directory.
+#[partial]
+#[unconfined]
+pub unsafe fn link(old: *const u8, new: *const u8, old_size: usize, new_size: usize) -> isize {
+    unsafe { linkat(AT_FDCWD, old, AT_FDCWD, new, 0, old_size, new_size) }
+}
+
+/// `linkat(old_directory, old, new_directory, new, flags, old_size, new_size)`: a second name `new` for the file that
+/// `old` names. The two names stay equal for ever: a write through one is seen through the other, and the file goes with
+/// its last name.
+#[partial]
+#[unconfined]
+pub unsafe fn linkat(
+    old_directory: u32,
+    old: *const u8,
+    new_directory: u32,
+    new: *const u8,
+    flags: u32,
+    old_size: usize,
+    new_size: usize,
+) -> isize {
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return -(EINVAL as isize);
+    }
+    if flags != 0 {
+        return -(EOPNOTSUPP as isize);
+    }
+    let source = match unsafe { target_of(old_directory, old, old_size) } {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let made = match unsafe { target_of(new_directory, new, new_size) } {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let none: *mut u8 = 0 as *mut u8;
+    if unsafe { CreateHardLinkW(made.name.as_slice().as_ptr(), source.name.as_slice().as_ptr(), none) } != 0 {
+        return 0;
+    }
+    let code = GetLastError();
+    // Linux does not link a directory: `EPERM`. Windows says "access denied", which for a file would be `EACCES`.
+    if code == ERROR_ACCESS_DENIED && is_directory(source.name.as_slice()) {
+        return -(EPERM as isize);
+    }
+    -(errno_of(code) as isize)
+}
+
+/// `symlink(text, path, text_size, size)`: `symlinkat` with the working directory.
+#[partial]
+#[unconfined]
+pub unsafe fn symlink(text: *const u8, path: *const u8, text_size: usize, size: usize) -> isize {
+    unsafe { symlinkat(text, AT_FDCWD, path, text_size, size) }
+}
+
+/// `symlinkat(text, directory, path, text_size, size)`: makes `path` (relative to `directory`) a link that holds `text`.
+/// The text is not looked at, apart from deciding if it names a directory (see the top of the file).
+#[partial]
+#[unconfined]
+pub unsafe fn symlinkat(text: *const u8, directory: u32, path: *const u8, text_size: usize, size: usize) -> isize {
+    unsafe { make_link(c_string(text, text_size), directory, path, size, None) }
+}
+
+/// A link `path` that holds `text`, of the kind that the caller says (`std::os::windows::fs`). `EINVAL` for a zero in
+/// either name.
+#[partial]
+#[unconfined]
+pub fn symlink_of_kind(text: &[u8], path: &[u8], is_directory: bool) -> isize {
+    if text.contains(&0) || path.contains(&0) {
+        return -(EINVAL as isize);
+    }
+    unsafe { make_link(text, AT_FDCWD, path.as_ptr(), path.len(), Some(is_directory)) }
+}
+
+/// Makes `path` (relative to `directory`) a link that holds `text`: a link to a directory or to a file, as
+/// `is_directory` says, and with `None` as the target is now.
+#[partial]
+#[unconfined]
+unsafe fn make_link(text: &[u8], directory: u32, path: *const u8, size: usize, is_directory: Option<bool>) -> isize {
+    let units = match link_units(text) {
+        Ok(units) => units,
+        Err(errno) => return -(errno as isize),
+    };
+    let link = match unsafe { target_of(directory, path, size) } {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let is_directory = match is_directory {
+        Some(is_directory) => is_directory,
+        None => names_directory(units.as_slice(), link.name.as_slice()),
+    };
+    let mut flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if is_directory {
+        flags += SYMBOLIC_LINK_FLAG_DIRECTORY;
+    }
+    let mut made = unsafe { CreateSymbolicLinkW(link.name.as_slice().as_ptr(), units.as_slice().as_ptr(), flags) };
+    let mut code = GetLastError();
+    if made == 0 && code == ERROR_INVALID_PARAMETER {
+        // Windows before 10 1703 does not know the flag for an unprivileged link.
+        made = unsafe {
+            CreateSymbolicLinkW(
+                link.name.as_slice().as_ptr(),
+                units.as_slice().as_ptr(),
+                flags - SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+            )
+        };
+        code = GetLastError();
+    }
+    if made == 0 {
+        // A name that is a directory is "access denied" to `CreateSymbolicLinkW`, where Linux says it exists.
+        if code == ERROR_ACCESS_DENIED && unsafe { GetFileAttributesW(link.name.as_slice().as_ptr()) } != INVALID_FILE_ATTRIBUTES {
+            return -(EEXIST as isize);
+        }
+        return -(errno_of(code) as isize);
+    }
+    0
+}
+
+/// Whether the target `units` (zero-ended, with `\`) of a link that is to be made at `name` (zero-ended, as `target_of`
+/// gives it) is a directory now. A relative target is read from the link's own directory. A link to a directory
+/// (a link, or a junction) is one too: Windows gives both the directory attribute.
+#[partial]
+#[unconfined]
+fn names_directory(units: &[u16], name: &[u16]) -> bool {
+    let mut full: Vec<u16> = Vec::new();
+    if !is_anchored(units) {
+        let parent = strip_verbatim(name.split_at(directory_part(name)).0);
+        full.extend_from_slice(parent.as_slice());
+    }
+    full.extend_from_slice(units.split_at(units.len() - 1).0);
+    let text = from_wide_lossy(full.as_slice());
+    // The same spelling that every other call uses (a long name gets the prefix).
+    let found = match resolve(None, text.as_slice()) {
+        Ok(found) => found,
+        Err(_) => return false,
+    };
+    let attributes = unsafe { GetFileAttributesW(found.name.as_slice().as_ptr()) };
+    attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+/// Whether the name is a directory that is not a link (what `link` refuses).
+#[partial]
+#[unconfined]
+fn is_directory(name: &[u16]) -> bool {
+    let attributes = unsafe { GetFileAttributesW(name.as_ptr()) };
+    attributes != INVALID_FILE_ATTRIBUTES
+        && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+/// `readlink(path, buffer, size, path_size)`: `readlinkat` with the working directory.
+#[partial]
+#[unconfined]
+pub unsafe fn readlink(path: *const u8, buffer: *mut u8, size: u32, path_size: usize) -> isize {
+    unsafe { readlinkat(AT_FDCWD, path, buffer, size, path_size) }
+}
+
+/// `readlinkat(directory, path, buffer, size, path_size)`: the text of the link in the first `size` bytes of `buffer`
+/// (no zero), and how many bytes that is. A target that is longer is cut, as Linux does, and not said.
+#[partial]
+#[unconfined]
+pub unsafe fn readlinkat(directory: u32, path: *const u8, buffer: *mut u8, size: u32, path_size: usize) -> isize {
+    if size == 0 {
+        return -(EINVAL as isize);
+    }
+    let target = match unsafe { target_of(directory, path, path_size) } {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    // The name itself, not what it points to; a directory needs backup semantics. Reading the attributes is all the
+    // access that `FSCTL_GET_REPARSE_POINT` needs.
+    let flags = FILE_FLAG_BACKUP_SEMANTICS + FILE_FLAG_OPEN_REPARSE_POINT;
+    let none: *mut u8 = 0 as *mut u8;
+    let opened =
+        unsafe { CreateFileW(target.name.as_slice().as_ptr(), FILE_READ_ATTRIBUTES, SHARE_ALL, none, OPEN_EXISTING, flags, 0) };
+    if opened == 0 || is_invalid(opened) {
+        return fail();
+    }
+    // `confirm` closes the handle and answers `ENOENT` when the file that was opened is not where the descriptor puts it.
+    let handle = match confirm(&target, opened) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
+    let data = reparse_data(handle);
+    unsafe { CloseHandle(handle) };
+    let (words, filled) = match data {
+        Ok(found) => found,
+        Err(error) => return error,
+    };
+    let bytes = unsafe { core::slice::from_raw_parts(words.as_slice().as_ptr() as *const u8, filled) };
+    let units = match link_target(bytes, filled) {
+        Ok(units) => units,
+        Err(errno) => return -(errno as isize),
+    };
+    let text = from_wide_lossy(units.as_slice());
+    let into = unsafe { core::slice::from_raw_parts_mut(buffer, size as usize) };
+    put_text(text.as_slice(), into) as isize
+}

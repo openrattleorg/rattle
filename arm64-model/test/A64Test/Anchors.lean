@@ -29,6 +29,16 @@ theorem movkDecodes : decode 0xF2A00020 = some (.movK 0 1 1) := by decide
 theorem ldrAnchor : encode (.ldr 0 1 0) = 0xF9400020 := by decide
 theorem ldrDecodes : decode 0xF9400020 = some (.ldr 0 1 0) := by decide
 
+theorem ldrsbXAnchor : encode (.ldrsb true 0 1 0) = 0x39800020 := by decide
+theorem ldrsbXDecodes : decode 0x39800020 = some (.ldrsb true 0 1 0) := by decide
+theorem ldrsbWAnchor : encode (.ldrsb false 0 1 0) = 0x39C00020 := by decide
+theorem ldrsbWDecodes : decode 0x39C00020 = some (.ldrsb false 0 1 0) := by decide
+theorem ldrshXAnchor : encode (.ldrsh true 0 1 0) = 0x79800020 := by decide
+theorem ldrshXDecodes : decode 0x79800020 = some (.ldrsh true 0 1 0) := by decide
+theorem ldrshWAnchor : encode (.ldrsh false 0 1 0) = 0x79C00020 := by decide
+theorem ldrshWDecodes : decode 0x79C00020 = some (.ldrsh false 0 1 0) := by decide
+theorem ldrswAnchor : encode (.ldrsw 0 1 0) = 0xB9800020 := by decide
+theorem ldrswDecodes : decode 0xB9800020 = some (.ldrsw 0 1 0) := by decide
 theorem strAnchor : encode (.str 0 1 0) = 0xF9000020 := by decide
 theorem strDecodes : decode 0xF9000020 = some (.str 0 1 0) := by decide
 
@@ -76,6 +86,16 @@ theorem movRegDecodes : decode 0xAA0203E0 = some (.orrReg 0 31 2 0) := by decide
 theorem orrLslAnchor : encode (.orrReg 0 1 2 3) = 0xAA020C20 := by decide -- orr x0, x1, x2, lsl #3
 theorem orrLslDecodes : decode 0xAA020C20 = some (.orrReg 0 1 2 3) := by decide
 
+-- bic x0, x1, x2
+theorem bicRegAnchor : encode (.bicReg 0 1 2 0) = 0x8A220020 := by decide
+theorem bicRegDecodes : decode 0x8A220020 = some (.bicReg 0 1 2 0) := by decide
+-- eon x3, x4, x5, lsl #63
+theorem eonRegAnchor : encode (.eonReg 3 4 5 63) = 0xCA25FC83 := by decide
+theorem eonRegDecodes : decode 0xCA25FC83 = some (.eonReg 3 4 5 63) := by decide
+-- bics x6, x7, x8, lsl #3
+theorem bicsRegAnchor : encode (.bicsReg 6 7 8 3) = 0xEA280CE6 := by decide
+theorem bicsRegDecodes : decode 0xEA280CE6 = some (.bicsReg 6 7 8 3) := by decide
+
 theorem bEqAnchor : encode (.bCond 0 0) = 0x54000000 := by decide -- b.eq .
 theorem bEqDecodes : decode 0x54000000 = some (.bCond 0 0) := by decide
 theorem bNeAnchor : encode (.bCond 1 2) = 0x54000041 := by decide -- b.ne .+8
@@ -90,5 +110,12 @@ theorem cbnzAnchor : encode (.cbnz 0 0) = 0xB5000000 := by decide -- cbnz x0, .
 theorem cbnzDecodes : decode 0xB5000000 = some (.cbnz 0 0) := by decide
 theorem cbzBackAnchor : encode (.cbz 5 0x7FFFF) = 0xB4FFFFE5 := by decide -- cbz x5, .-4
 theorem cbzBackDecodes : decode 0xB4FFFFE5 = some (.cbz 5 0x7FFFF) := by decide
+
+-- fcmpe d1, d2
+theorem fcmpeAnchor : encode (.fcmpe true 1 2) = 0x1E622030 := by decide
+theorem fcmpeDecodes : decode 0x1E622030 = some (.fcmpe true 1 2) := by decide
+-- fcsel d1, d2, d3, eq
+theorem fcselAnchor : encode (.fcsel true 1 2 3 0) = 0x1E630C41 := by decide
+theorem fcselDecodes : decode 0x1E630C41 = some (.fcsel true 1 2 3 0) := by decide
 
 end A64Test

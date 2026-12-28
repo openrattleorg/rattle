@@ -1,0 +1,124 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Generic code calls methods of a `dyn` whose types are associated types of its arguments.
+
+#![dialect(Rust)]
+
+trait Types {
+    type V: Copy;
+}
+
+struct A;
+struct B;
+
+impl Types for A {
+    type V = u32;
+}
+
+impl Types for B {
+    type V = u64;
+}
+
+trait Base {
+    fn base(&self) -> u32;
+}
+
+trait Map<T: Types, U: Types>: Base {
+    fn map(&mut self, it: &T::V) -> U::V;
+
+    fn twice(&mut self, it: &T::V) -> (U::V, U::V) {
+        (self.map(it), self.map(it))
+    }
+}
+
+struct Add(u32);
+
+impl Base for Add {
+    fn base(&self) -> u32 {
+        self.0
+    }
+}
+
+impl Map<A, B> for Add {
+    fn map(&mut self, it: &u32) -> u64 {
+        self.0 += 1;
+        (*it + self.0) as u64
+    }
+}
+
+struct Same;
+
+impl Base for Same {
+    fn base(&self) -> u32 {
+        9
+    }
+}
+
+impl<T: Types> Map<T, T> for Same {
+    fn map(&mut self, it: &T::V) -> T::V {
+        *it
+    }
+}
+
+struct Term<T: Types> {
+    value: T::V,
+}
+
+/// Its own parameters are a trait's, as in a derived fold.
+trait MapWith<T: Types, U: Types> {
+    type To;
+
+    fn map_with(&self, map: &mut dyn Map<T, U>) -> Self::To;
+}
+
+impl<T: Types, U: Types> MapWith<T, U> for Term<T> {
+    type To = Term<U>;
+
+    fn map_with(&self, map: &mut dyn Map<T, U>) -> Term<U> {
+        Term { value: map.map(&self.value) }
+    }
+}
+
+struct Held<'a, T: Types, U: Types> {
+    map: Box<dyn Map<T, U> + 'a>,
+    last: Option<U::V>,
+}
+
+impl<'a, T: Types, U: Types> Held<'a, T, U> {
+    fn step(&mut self, it: &T::V) -> U::V {
+        let to = self.map.map(it);
+        self.last = Some(to);
+        to
+    }
+}
+
+fn from_sized<T: Types, U: Types, M: Map<T, U>>(term: &Term<T>, map: &mut M) -> Term<U> {
+    term.map_with(map)
+}
+
+fn concrete(term: &Term<A>, map: &mut dyn Map<A, B>) -> u64 {
+    let to: Term<B> = term.map_with(map);
+    to.value
+}
+
+fn to_itself<T: Types>(term: &Term<T>, map: &mut dyn Map<T, T>) -> T::V {
+    let (first, _) = map.twice(&term.value);
+    first
+}
+
+fn upcast<T: Types, U: Types>(map: &dyn Map<T, U>) -> &dyn Base {
+    map
+}
+
+fn main() {
+    let term = Term::<A> { value: 10 };
+    let mut add = Add(0);
+    assert_eq!(from_sized(&term, &mut add).value, 11u64);
+    assert_eq!(concrete(&term, &mut add), 12);
+    assert_eq!(to_itself(&term, &mut Same), 10);
+    assert_eq!(upcast::<A, B>(&add).base(), 2);
+    let mut held: Held<A, B> = Held { map: Box::new(add), last: None };
+    assert_eq!(held.step(&1), 4);
+    assert_eq!(held.last, Some(4));
+}

@@ -1,0 +1,99 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where the crate's functions are written, and what their types are, for the tables of a debug build.
+//!
+//! Nothing else reads these, and no query computes them, so no proof's input has them.
+
+mod described;
+
+use crate::back::own_mir::OwnMir;
+use crate::results;
+use crate::session::Session;
+use base::ItemId;
+use debug_info::{DebugInfo, Function};
+use described::{Describer, Reached};
+use pool::Pool;
+use resolve::Breaks;
+use syntax::ItemKind;
+
+impl Session {
+    /// The functions written in the crate's files. A function that nobody wrote has the place of what it
+    /// comes from, such as its type for a derived one. One that a macro wrote is left out.
+    ///
+    /// The crate's MIR has to be there, since the layouts of the types come from it. If it isn't, the
+    /// functions have no types.
+    pub fn debug_info(&mut self, pool: &Pool) -> DebugInfo {
+        let mut functions = self.written_functions();
+        let Ok(made_up) = results::made_up(self, pool) else {
+            return in_order(functions, Vec::new());
+        };
+
+        let own = OwnMir::new(self, made_up);
+        let mut ids = Vec::new();
+        for it in &functions {
+            ids.push(it.0);
+        }
+        let reached = Reached::of(&own, &mut self.passes.marks.new_tested(self.items()), ids);
+
+        let mut describer = Describer::new(self.items(), &reached);
+        for it in functions.iter_mut() {
+            if let Some(batch) = own.batch_with(it.0)
+                && let Some(header) = batch.header(it.0)
+            {
+                it.1.signature = describer.signature(it.0, &header.get());
+            }
+        }
+        in_order(functions, describer.finish())
+    }
+
+    fn written_functions(&self) -> Vec<(ItemId, Function)> {
+        let items = self.passes.scope.definitions.items();
+        let mut functions = Vec::new();
+        for module in &self.modules {
+            let breaks = Breaks::of(module.source().as_str());
+            for member in self.members_in(module.id()) {
+                if member.source != module.id() {
+                    continue;
+                }
+                let Some(item) = items.find(member.id) else {
+                    continue;
+                };
+                let types::ItemKind::Function(_) = item.kind() else {
+                    continue;
+                };
+                let start = match member.written.item().kind() {
+                    ItemKind::Function(function) => function.name().span().start(),
+                    _ => member.span.start(),
+                };
+                let (lines, characters) = breaks.before(start as usize);
+                let function = Function {
+                    name: String::from(item.path().as_str()),
+                    file: String::from(module.path()),
+                    line: counted(lines),
+                    column: counted(characters),
+                    signature: None,
+                };
+                functions.push((member.id, function));
+            }
+        }
+        functions
+    }
+}
+
+fn in_order(functions: Vec<(ItemId, Function)>, types: Vec<debug_info::Type>) -> DebugInfo {
+    let mut info = DebugInfo::new();
+    for it in functions {
+        info.functions.push(it.1);
+    }
+    info.types = types;
+    info
+}
+
+/// From 1.
+fn counted(before: usize) -> u32 {
+    match u32::try_from(before) {
+        Ok(count) => count.saturating_add(1),
+        Err(_) => u32::MAX,
+    }
+}

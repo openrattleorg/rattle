@@ -34,8 +34,9 @@ impl<'a> LineIndex<'a> {
 
     fn build(text: Cow<'a, str>) -> Self {
         let mut starts = vec![0];
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
+        let bytes = text.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
                 starts.push(i + 1);
             }
         }
@@ -83,7 +84,8 @@ impl<'a> LineIndex<'a> {
             offset -= 1;
         }
         let line = self.line_of(offset);
-        let start = self.starts[line];
+        let (start, end) = self.line_span(line);
+        let offset = offset.min(end);
         let (mut from, mut col) = (start, 0);
         if offset - start > STEP {
             let marks = self.marks();
@@ -116,8 +118,7 @@ impl<'a> LineIndex<'a> {
         if line >= self.starts.len() {
             return self.text.len();
         }
-        let start = self.starts[line];
-        let end = self.starts.get(line + 1).map_or(self.text.len(), |&e| e);
+        let (start, end) = self.line_span(line);
         let (mut from, mut units) = (start, 0);
         if end - start > STEP {
             let marks = self.marks();
@@ -131,7 +132,7 @@ impl<'a> LineIndex<'a> {
             }
         }
         for (i, c) in self.text[from..end].char_indices() {
-            if units >= character as usize || c == '\n' {
+            if units >= character as usize {
                 return from + i;
             }
             units += c.len_utf16();

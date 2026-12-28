@@ -1,0 +1,436 @@
+//! GIF (CompuServe Graphics Interchange Format): reading the first frame of
+//! a GIF87a or GIF89a file as 8-bit RGBA.
+//!
+//! Reading handles a global or a local colour table, LZW compression (with
+//! clear and end codes, and the growing code size), interlacing (the four
+//! passes), and transparency (the graphic control extension's transparent
+//! colour index). Only the first image is read; later images and extensions
+//! that do not change the first frame are skipped.
+//!
+//! A damaged file is an error, never a panic: a truncated file, a bad size,
+//! a frame outside the logical screen, or more pixels than `MAX_PIXELS` are
+//! all refused before memory is taken for them.
+
+#![dialect(Rust)]
+
+use crate::{Error, Image, MAX_PIXELS, check_size};
+
+/// The six bytes of a GIF signature.
+const SIGNATURE_87: &[u8] = b"GIF87a";
+const SIGNATURE_89: &[u8] = b"GIF89a";
+
+/// The largest LZW code: 12 bits.
+const MAX_CODE: usize = 1 << 12;
+
+/// The picture in `bytes`, a GIF file, as 8-bit RGBA.
+pub fn decode(bytes: &[u8]) -> Result<Image, Error> {
+    if bytes.len() < 13 {
+        return Err(Error::Truncated);
+    }
+    if !bytes.starts_with(SIGNATURE_87) && !bytes.starts_with(SIGNATURE_89) {
+        return Err(Error::Invalid("no GIF signature"));
+    }
+    // Logical screen descriptor.
+    let screen_w = u16_at(bytes, 6) as u32;
+    let screen_h = u16_at(bytes, 8) as u32;
+    check_size(screen_w, screen_h)?;
+    let packed = bytes[10];
+    let global_flag = packed & 0x80 != 0;
+    let global_size_code = packed & 0x07;
+    let bg_index = bytes[11] as usize;
+    let mut pos = 13usize;
+    // Global colour table.
+    let mut global_table: Vec<[u8; 3]> = Vec::new();
+    if global_flag {
+        let count = 1usize << (global_size_code + 1);
+        let need = count * 3;
+        if pos + need > bytes.len() {
+            return Err(Error::Truncated);
+        }
+        for i in 0..count {
+            global_table.push([bytes[pos + i * 3], bytes[pos + i * 3 + 1], bytes[pos + i * 3 + 2]]);
+        }
+        pos += need;
+    }
+
+    // Parse blocks until the first image descriptor or the trailer.
+    let mut transparent: Option<u8> = None;
+    let mut transparent_flag = false;
+    // We look for the first image descriptor.
+    loop {
+        if pos >= bytes.len() {
+            return Err(Error::Truncated);
+        }
+        let block = bytes[pos];
+        match block {
+            0x3B => return Err(Error::Invalid("no image in the file")), // trailer
+            0x21 => {
+                // Extension.
+                if pos + 2 > bytes.len() {
+                    return Err(Error::Truncated);
+                }
+                let label = bytes[pos + 1];
+                pos += 2;
+                // Read sub-blocks.
+                if label == 0xF9 {
+                    // Graphic control extension: 4 bytes + terminator.
+                    if pos + 1 > bytes.len() {
+                        return Err(Error::Truncated);
+                    }
+                    let size = bytes[pos];
+                    if size != 4 {
+                        // Skip as a generic extension.
+                        pos = skip_sub_blocks(bytes, pos)?;
+                        continue;
+                    }
+                    if pos + 1 + 4 + 1 > bytes.len() {
+                        return Err(Error::Truncated);
+                    }
+                    let gcpacked = bytes[pos + 1];
+                    // bytes[pos+2..pos+4] delay
+                    let tci = bytes[pos + 4];
+                    transparent_flag = gcpacked & 0x01 != 0;
+                    if transparent_flag {
+                        transparent = Some(tci);
+                    }
+                    pos += 1 + 4;
+                    // terminator
+                    if pos >= bytes.len() || bytes[pos] != 0 {
+                        return Err(Error::Invalid("bad graphic control extension"));
+                    }
+                    pos += 1;
+                } else {
+                    pos = skip_sub_blocks(bytes, pos)?;
+                }
+            }
+            0x2C => {
+                pos += 1;
+                // Image descriptor.
+                if pos + 9 > bytes.len() {
+                    return Err(Error::Truncated);
+                }
+                let left = u16_at(bytes, pos) as u32;
+                let top = u16_at(bytes, pos + 2) as u32;
+                let frame_w = u16_at(bytes, pos + 4) as u32;
+                let frame_h = u16_at(bytes, pos + 6) as u32;
+                let ipacked = bytes[pos + 8];
+                pos += 9;
+                check_size(frame_w, frame_h)?;
+                // Frame must fit in the screen.
+                if left as u64 + frame_w as u64 > screen_w as u64
+                    || top as u64 + frame_h as u64 > screen_h as u64
+                {
+                    return Err(Error::Invalid("a frame outside the logical screen"));
+                }
+                let local_flag = ipacked & 0x80 != 0;
+                let interlace = ipacked & 0x40 != 0;
+                let local_size_code = ipacked & 0x07;
+                // Local colour table.
+                let mut color_table: Vec<[u8; 3]> = Vec::new();
+                if local_flag {
+                    let count = 1usize << (local_size_code + 1);
+                    let need = count * 3;
+                    if pos + need > bytes.len() {
+                        return Err(Error::Truncated);
+                    }
+                    for i in 0..count {
+                        color_table.push([bytes[pos + i * 3], bytes[pos + i * 3 + 1], bytes[pos + i * 3 + 2]]);
+                    }
+                    pos += need;
+                } else {
+                    color_table = global_table.clone();
+                }
+                if color_table.is_empty() {
+                    return Err(Error::Invalid("no colour table"));
+                }
+
+                // LZW minimum code size.
+                if pos >= bytes.len() {
+                    return Err(Error::Truncated);
+                }
+                let min_code_size = bytes[pos] as usize;
+                pos += 1;
+                if !(2..=8).contains(&min_code_size) {
+                    // Some encoders use 1..=8; allow 1 too.
+                    if min_code_size < 1 || min_code_size > 8 {
+                        return Err(Error::Invalid("bad LZW minimum code size"));
+                    }
+                }
+                // Read sub-blocks into one buffer.
+                let (compressed, _new_pos) = read_sub_blocks(bytes, pos)?;
+
+                let pixel_count = (frame_w as usize) * (frame_h as usize);
+                let indices = lzw_decode(&compressed, min_code_size, pixel_count)?;
+                if indices.len() != pixel_count {
+                    return Err(Error::Invalid("wrong number of pixels"));
+                }
+                // Deinterlace.
+                let mut frame_indices = indices;
+                if interlace {
+                    deinterlace(&mut frame_indices, frame_w as usize, frame_h as usize);
+                }
+
+                // Build frame RGBA.
+                let mut frame_pixels = vec![0u8; pixel_count * 4];
+                for i in 0..pixel_count {
+                    let idx = frame_indices[i] as usize;
+                    if idx >= color_table.len() {
+                        return Err(Error::Invalid("colour index past the end of the colour table"));
+                    }
+                    let c = color_table[idx];
+                    frame_pixels[i * 4] = c[0];
+                    frame_pixels[i * 4 + 1] = c[1];
+                    frame_pixels[i * 4 + 2] = c[2];
+                    if transparent_flag && Some(idx as u8) == transparent {
+                        frame_pixels[i * 4 + 3] = 0;
+                    } else {
+                        frame_pixels[i * 4 + 3] = 255;
+                    }
+                }
+
+                // Render onto the logical screen (canvas).
+                let mut canvas = vec![0u8; (screen_w as usize) * (screen_h as usize) * 4];
+                // Background colour.
+                let bg = if bg_index < global_table.len() {
+                    global_table[bg_index]
+                } else {
+                    [0, 0, 0]
+                };
+                for p in canvas.chunks_exact_mut(4) {
+                    p[0] = bg[0];
+                    p[1] = bg[1];
+                    p[2] = bg[2];
+                    p[3] = 255;
+                }
+                for y in 0..frame_h as usize {
+                    for x in 0..frame_w as usize {
+                        let src = (y * frame_w as usize + x) * 4;
+                        let dst = ((top as usize + y) * screen_w as usize + (left as usize + x)) * 4;
+                        canvas[dst..dst + 4].copy_from_slice(&frame_pixels[src..src + 4]);
+                    }
+                }
+
+                let image = Image::new(screen_w, screen_h, canvas).ok_or(Error::TooLarge)?;
+                return Ok(image);
+            }
+            _ => {
+                return Err(Error::Invalid("unexpected block"));
+            }
+        }
+    }
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn skip_sub_blocks(bytes: &[u8], mut pos: usize) -> Result<usize, Error> {
+    loop {
+        if pos >= bytes.len() {
+            return Err(Error::Truncated);
+        }
+        let size = bytes[pos] as usize;
+        pos += 1;
+        if size == 0 {
+            return Ok(pos);
+        }
+        if pos + size > bytes.len() {
+            return Err(Error::Truncated);
+        }
+        pos += size;
+    }
+}
+
+fn read_sub_blocks(bytes: &[u8], mut pos: usize) -> Result<(Vec<u8>, usize), Error> {
+    let mut out = Vec::new();
+    loop {
+        if pos >= bytes.len() {
+            return Err(Error::Truncated);
+        }
+        let size = bytes[pos] as usize;
+        pos += 1;
+        if size == 0 {
+            return Ok((out, pos));
+        }
+        if pos + size > bytes.len() {
+            return Err(Error::Truncated);
+        }
+        // Guard against huge compressed data.
+        if out.len() + size > (MAX_PIXELS as usize) + 1024 {
+            return Err(Error::TooLarge);
+        }
+        out.extend_from_slice(&bytes[pos..pos + size]);
+        pos += size;
+    }
+}
+
+fn deinterlace(indices: &mut [u8], width: usize, height: usize) {
+    // GIF interlace: 4 passes.
+    let mut out = vec![0u8; indices.len()];
+    let pass_defs: [(usize, usize); 4] = [(0, 8), (4, 8), (2, 4), (1, 2)];
+    let mut src = 0usize;
+    for &(start, step) in &pass_defs {
+        let mut y = start;
+        while y < height {
+            let row_start = y * width;
+            if src + width > indices.len() || row_start + width > out.len() {
+                return;
+            }
+            out[row_start..row_start + width].copy_from_slice(&indices[src..src + width]);
+            src += width;
+            y += step;
+        }
+    }
+    // If src didn't consume all (should), copy remainder.
+    if src < indices.len() {
+        // leave as is
+    }
+    indices.copy_from_slice(&out);
+}
+
+fn lzw_decode(data: &[u8], min_code_size: usize, pixel_count: usize) -> Result<Vec<u8>, Error> {
+    if data.is_empty() {
+        // Possibly empty image? If pixel_count==0 handled by check_size (no 0). Require data.
+        // Allow empty only if pixel_count==0 (not possible).
+    }
+    let clear_code = 1usize << min_code_size;
+    let end_code = clear_code + 1;
+    // table: Vec<Option<Vec<u8>>>? Use Vec<Vec<u8>> with empty for reserved.
+    let mut table: Vec<Vec<u8>> = Vec::with_capacity(MAX_CODE);
+    for i in 0..clear_code {
+        table.push(vec![i as u8]);
+    }
+    table.push(Vec::new()); // clear
+    table.push(Vec::new()); // end
+    // fill up to? We'll push on demand.
+
+    let mut code_size = min_code_size + 1;
+    let mut next_code = end_code + 1;
+    let mut max_code = 1usize << code_size;
+
+    let mut bit_pos: usize = 0;
+    // We'll implement bit reader returning Option<u16>.
+    let mut output: Vec<u8> = Vec::with_capacity(pixel_count.min(1024));
+    let mut old_code: Option<usize> = None;
+
+    // Helper closure to read code.
+    // We'll loop.
+    loop {
+        if output.len() > pixel_count {
+            return Err(Error::Invalid("too many pixels"));
+        }
+        // read next code
+        let code = match read_code(data, &mut bit_pos, code_size) {
+            Some(c) => c as usize,
+            None => {
+                // No more codes: if we already have enough pixels, stop; else truncated.
+                if output.len() == pixel_count {
+                    break;
+                }
+                return Err(Error::Truncated);
+            }
+        };
+        if code == clear_code {
+            // reset
+            table.truncate(end_code + 1);
+            // reinit first clear_code entries
+            // table currently has clear_code+2 entries? truncate to end_code+1 means includes clear code? 
+            // We want initial: 0..clear_code, clear, end. That's clear_code+2 entries. So truncate to clear_code+2? Let's fix.
+            // Actually end_code = clear_code+1, so end_code+1 = clear_code+2. Good.
+            // Rebuild the table from scratch.
+            table.clear();
+            for i in 0..clear_code {
+                table.push(vec![i as u8]);
+            }
+            table.push(Vec::new());
+            table.push(Vec::new());
+            code_size = min_code_size + 1;
+            next_code = end_code + 1;
+            max_code = 1usize << code_size;
+            old_code = None;
+            continue;
+        }
+        if code == end_code {
+            break;
+        }
+        if code > MAX_CODE {
+            return Err(Error::Invalid("bad LZW code"));
+        }
+        // Determine string for code.
+        let mut bytes_to_output: Vec<u8>;
+        if code < table.len() && !table[code].is_empty() {
+            bytes_to_output = table[code].clone();
+        } else if code == next_code {
+            // special
+            if let Some(old) = old_code {
+                bytes_to_output = table[old].clone();
+                if !bytes_to_output.is_empty() {
+                    bytes_to_output.push(bytes_to_output[0]);
+                } else {
+                    return Err(Error::Invalid("bad LZW code"));
+                }
+            } else {
+                return Err(Error::Invalid("bad LZW code"));
+            }
+        } else {
+            return Err(Error::Invalid("bad LZW code"));
+        }
+
+        // Output.
+        if output.len() + bytes_to_output.len() > pixel_count {
+            // Allow? reject if exceeds.
+            return Err(Error::Invalid("too many pixels"));
+        }
+        output.extend_from_slice(&bytes_to_output);
+
+        if let Some(old) = old_code {
+            if next_code < MAX_CODE {
+                let mut entry = table[old].clone();
+                if !bytes_to_output.is_empty() {
+                    entry.push(bytes_to_output[0]);
+                }
+                // ensure table size
+                while table.len() <= next_code {
+                    table.push(Vec::new());
+                }
+                table[next_code] = entry;
+                next_code += 1;
+                if next_code >= max_code && code_size < 12 {
+                    code_size += 1;
+                    max_code = 1usize << code_size;
+                }
+            }
+        }
+        old_code = Some(code);
+    }
+
+    if output.len() != pixel_count {
+        // Could be okay if end code came early? GIF should have exact.
+        if output.len() < pixel_count {
+            return Err(Error::Invalid("too few pixels"));
+        }
+    }
+    Ok(output)
+}
+
+fn read_code(data: &[u8], bit_pos: &mut usize, code_size: usize) -> Option<u16> {
+    // Read code_size bits LSB-first from data, starting at bit_pos.
+    if code_size == 0 || code_size > 12 {
+        return None;
+    }
+    let mut code: u32 = 0;
+    for i in 0..code_size {
+        let byte_index = (*bit_pos + i) / 8;
+        let bit_index = (*bit_pos + i) % 8;
+        if byte_index >= data.len() {
+            return None;
+        }
+        if data[byte_index] & (1 << bit_index) != 0 {
+            code |= 1 << i;
+        }
+    }
+    *bit_pos += code_size;
+    Some(code as u16)
+}
+#[cfg(test)]
+mod tests;

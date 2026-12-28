@@ -1,0 +1,118 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Numbers, bytes and lists. A byte is a number below 256.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub top32 : ℕ
+top32 = 0x100000000
+
+abbrev pub top64 : ℕ
+top64 = 0x10000000000000000
+
+-- `INVALID_HANDLE_VALUE`, `INVALID_SOCKET` and the pseudo handle of the process.
+abbrev pub ones64 : ℕ
+ones64 = 0xFFFFFFFFFFFFFFFF
+
+-- `SOCKET_ERROR`, `INVALID_FILE_ATTRIBUTES`, `WAIT_FAILED` and `INFINITE`.
+abbrev pub ones32 : ℕ
+ones32 = 0xFFFFFFFF
+
+-- What Lean's library has for `Option`, `List` and `==`.
+unfoldable pub isSome : {A : Type 0} → Option A → Bool
+isSome none = false
+isSome (some _) = true
+
+unfoldable pub getOr : {A : Type 0} → A → Option A → A
+getOr d none = d
+getOr _ (some x) = x
+
+unfoldable pub mapSome : {A B : Type 0} → (A → B) → Option A → Option B
+mapSome _ none = none
+mapSome f (some x) = some (f x)
+
+unfoldable pub isEmpty : {A : Type 0} → List A → Bool
+isEmpty [] = true
+isEmpty (_ ∷ _) = false
+
+-- The number is there, and it is this one.
+unfoldable pub holds : Option ℕ → ℕ → Bool
+holds none _ = false
+holds (some x) y = eqb x y
+
+unfoldable pub sameBool : Bool → Bool → Bool
+sameBool true b = b
+sameBool false true = false
+sameBool false false = true
+
+unfoldable pub sameList : List ℕ → List ℕ → Bool
+sameList [] [] = true
+sameList (x ∷ xs) (y ∷ ys) = eqb x y && sameList xs ys
+sameList _ _ = false
+
+-- Without the first `x`.
+unfoldable pub erase : ℕ → List ℕ → List ℕ
+erase _ [] = []
+erase x (y ∷ rest) = cond (eqb y x) rest (y ∷ erase x rest)
+
+unfoldable pub larger : ℕ → ℕ → ℕ
+larger a b = cond (leb a b) b a
+
+-- The number that bytes hold, least first.
+unfoldable pub number : List ℕ → ℕ
+number [] = 0
+number (b ∷ rest) = b + 256 * number rest
+
+unfoldable pub areBytes : List ℕ → Bool
+areBytes [] = true
+areBytes (b ∷ rest) = ltb b 256 && areBytes rest
+
+-- How many UTF-16 units come before the first zero one.
+unfoldable pub textLength : List ℕ → Option ℕ
+textLength (low ∷ high ∷ rest) =
+    cond (eqb (low + 256 * high) 0) (some 0) (mapSome (λ n. suc n) (textLength rest))
+textLength _ = none
+
+-- A UTF-16 text with its zero, and no more.
+unfoldable pub isText : List ℕ → Bool
+isText bytes = holds (mapSome (λ n. 2 * n + 2) (textLength bytes)) (length bytes)
+
+-- `A=1`, `B=2` and so on, each with its zero, then one more zero.
+unfoldable pub isEnvironment : (fuel : ℕ) → List ℕ → Bool
+isEnvironment zero _ = false
+isEnvironment (suc fuel) bytes = elim (textLength bytes) [
+  | none ↦ false
+  | some zero ↦ eqb (length bytes) 2 || eqb (length bytes) 4
+  | some (suc n) ↦ isEnvironment fuel (drop (2 * n + 4) bytes)
+]
+
+-- No bits of `value` but those of `mask`, looking at `fuel` bits.
+unfoldable pub within : (fuel value mask : ℕ) → Bool
+within zero value _ = eqb value 0
+within (suc fuel) value mask = leb (value % 2) (mask % 2) && within fuel (value / 2) (mask / 2)
+
+unfoldable pub at : {A : Type 0} → List A → ℕ → Option A
+at [] _ = none
+at (x ∷ _) zero = some x
+at (_ ∷ rest) (suc n) = at rest n
+
+-- A value under a number, where Lean has a pair.
+pub record Entry (A : Type 0) : Type 0 where
+  pub key : ℕ
+  pub value : A
+
+unfoldable pub find : {A : Type 0} → ℕ → List (Entry A) → Option A
+find _ [] = none
+find k (e ∷ rest) = cond (eqb e.key k) (some e.value) (find k rest)
+
+unfoldable pub has : ℕ → List ℕ → Bool
+has _ [] = false
+has x (y ∷ rest) = eqb y x || has x rest
+
+unfoldable pub roundUp : (unit n : ℕ) → ℕ
+roundUp unit n = (n + (unit - 1)) / unit * unit

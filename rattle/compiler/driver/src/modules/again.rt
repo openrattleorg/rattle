@@ -3,7 +3,7 @@
 
 //! Reading one module again, for a caller that knows which files may have changed.
 
-use super::paths::children_of;
+use super::paths::{children_of, top_of};
 use super::{Child, Module, Route, file_for, read};
 use crate::Session;
 use files::Files;
@@ -29,7 +29,7 @@ impl Module {
             Some(original) => original.as_str(),
             None => self.source().as_str(),
         };
-        source.contains("include_str")
+        source.contains("include_str") || source.contains("include_bytes")
     }
 }
 
@@ -42,7 +42,7 @@ impl Session {
 
         position == 0
             || module.place.route == Route::ByPath
-            || file_for(files, module.folder(), self.is_windows)
+            || file_for(files, module.folder(), &self.configuration)
                 .is_ok_and(|path| path == module.place.path)
     }
 
@@ -66,7 +66,7 @@ impl Session {
         );
         known.insert(old.id(), old.contents.clone());
 
-        let top = root.rsplit_once('/').map_or(".", |(folder, _)| folder);
+        let top = top_of(self.source_folder.as_deref(), root).ok_or(Change::Structure)?;
         let Ok((module, is_new)) = read(files, top, &old.place, &self.configuration, &known) else {
             return Err(Change::Structure);
         };

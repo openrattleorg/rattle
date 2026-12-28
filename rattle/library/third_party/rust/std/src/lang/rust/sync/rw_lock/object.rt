@@ -6,6 +6,7 @@ use core::object::tail::{FromSizedCell, LendCell, RefTail, Tail};
 use core::object::{DynDrop, FromSized, Table};
 use core::ops::DerefUnsized;
 use crate::fmt::{self, Absent, Debug, DynDebug, Formatter};
+use crate::lang::rust::sync::poison::{self, Poison};
 use crate::lang::rust::sync::{LockResult, TryLockError, TryLockResult};
 use crate::object::cells::show_pointers;
 use crate::sync::{self, RwLockReadGuardDyn, RwLockWriteGuardDyn};
@@ -71,31 +72,55 @@ impl<'a, T, D: DynDrop> FromSized<&'a RwLock<T>> for RefRwLock<'a, D> {
 impl<'a, D> RefRwLock<'a, D> {
     #[partial]
     #[inline]
-    pub fn read(self) -> LockResult<RwLockReadGuardDyn<'a, D>> {
-        Ok(self.0.read())
+    pub fn read(self) -> LockResult<RwLockReadGuardDyn<'a, D>>
+        ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
+    {
+        let guard = self.0.read();
+        Poison::of(self.0).judge(guard)
     }
 
     #[partial]
-    pub fn try_read(self) -> TryLockResult<RwLockReadGuardDyn<'a, D>> {
-        self.0.try_read().map_err(|_| TryLockError::WouldBlock)
+    pub fn try_read(self) -> TryLockResult<RwLockReadGuardDyn<'a, D>>
+        ensures only_busy {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ error ≡ types.lang-rust-sync-errors-TryLockError.WouldBlock ]
+        }
+    {
+        match self.0.try_read() {
+            Ok(guard) => Poison::of(self.0).judge_try(guard),
+            Err(_) => Err(TryLockError::WouldBlock),
+        }
     }
 
     #[partial]
     #[inline]
-    pub fn write(self) -> LockResult<RwLockWriteGuardDyn<'a, D>> {
-        Ok(self.0.write())
+    pub fn write(self) -> LockResult<RwLockWriteGuardDyn<'a, D>>
+        ensures never_fails { elim result [ Ok _ ↦ ⊤ | Err _ ↦ ⊥ ] }
+    {
+        let guard = self.0.write();
+        Poison::of(self.0).judge(guard)
     }
 
     #[partial]
-    pub fn try_write(self) -> TryLockResult<RwLockWriteGuardDyn<'a, D>> {
-        self.0.try_write().map_err(|_| TryLockError::WouldBlock)
+    pub fn try_write(self) -> TryLockResult<RwLockWriteGuardDyn<'a, D>>
+        ensures only_busy {
+            elim result [ Ok _ ↦ ⊤ | Err error ↦ error ≡ types.lang-rust-sync-errors-TryLockError.WouldBlock ]
+        }
+    {
+        match self.0.try_write() {
+            Ok(guard) => Poison::of(self.0).judge_try(guard),
+            Err(_) => Err(TryLockError::WouldBlock),
+        }
     }
 
-    pub fn is_poisoned(self) -> bool {
-        false
+    pub fn is_poisoned(self) -> bool
+        ensures { result ≡ false }
+    {
+        Poison::of(self.0).is_set()
     }
 
-    pub fn clear_poison(self) {}
+    pub fn clear_poison(self) {
+        poison::clear(self.0);
+    }
 }
 
 // ---- Formatting
@@ -108,7 +133,7 @@ impl<D: DynDebug> Debug for RefRwLock<'_, D> {
             Ok(value) => fields.field("data", &value),
             Err(_) => fields.field("data", &Absent("<locked>")),
         };
-        fields.field("poisoned", &false).finish_non_exhaustive()
+        fields.field("poisoned", &self.is_poisoned()).finish_non_exhaustive()
     }
 }
 

@@ -618,3 +618,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests_unix {
+    // These tests run only on Unix. On Windows, `pid_alive` uses a different implementation
+    // (`OpenProcess` / `GetExitCodeProcess`) and is not covered by these Unix tests.
+
+    /// The current process exists.
+    #[test]
+    fn the_current_process_is_alive() {
+        assert!(super::pid_alive(std::process::id()));
+    }
+
+    /// PID 0 is not a process: it is refused.
+    #[test]
+    fn pid_zero_is_not_alive() {
+        assert!(!super::pid_alive(0));
+    }
+
+    /// A pid that does not fit in `pid_t` is refused.
+    #[test]
+    fn a_pid_too_large_is_refused() {
+        assert!(!super::pid_alive(u32::MAX));
+    }
+}

@@ -10,9 +10,9 @@ ghost {
     array_type_rest, as_trait, binder, borrow_access, bound, bound_list, bounds_up_to, capture,
     captures, closing_angle, const_or_mut, dyn_type, fn_input, fn_type, further_segments_up_to,
     generic_argument, generic_argument_list, generic_arguments_up_to, impl_type, input_list,
-    inputs_up_to, lifetimes, name, path, path_rest, plus, pointer_type, qualifier, reference_type,
-    result_type, segment, segment_arguments, trait_path, tuple_type, tuple_type_rest, ty, type_list,
-    types_up_to, use_bound
+    inputs_up_to, lifetimes, more_bounds_up_to, name, path, path_rest, plus, pointer_type,
+    qualifier, reference_type, result_type, segment, segment_arguments, trait_path, tuple_type,
+    tuple_type_rest, ty, type_list, types_up_to, use_bound
 };
 ghost {
   from Rattle.syntax.specs.Internal.State use
@@ -21,19 +21,22 @@ ghost {
 ghost { from Rattle.syntax.specs.Internal.Tasks use rank };
 ghost {
   from Rattle.syntax.specs.Internal.Tests use
-    at_angle_end, at_bound, at_clause, at_clause_word, at_input_name, at_name, at_path, at_pin,
-    at_plain_path, at_turbofish, at_type_arguments
+    at_angle_end, at_bound, at_bound_without_plus, at_clause, at_clause_word, at_input_name,
+    at_name, at_path, at_pin, at_plain_path, at_plus_bound, at_turbofish, at_type_arguments
 };
+ghost { from Rattle.syntax.specs.Lookahead use at_word, second_is };
 ghost { from Rattle.syntax.specs.Internal.TypeProductions use after_type_arguments };
 
 use crate::error::Error;
 use crate::form::Form;
+use crate::lexer::Lexer;
 use crate::parser::blocks::at_block;
+use crate::parser::macros::is_at;
 use crate::parser::primaries::at_literal;
 use crate::parser::signatures::at_logic;
 use crate::parser::tasks::Task;
 use crate::parser::{Mark, Parser};
-use crate::token::TokenKind::*;
+use crate::token::TokenKind::{self, *};
 use limits::MAX_FILE_BYTES;
 
 /// Where a path stands.
@@ -588,11 +591,24 @@ pub(super) fn bound_list(parser: &mut Parser<'_>)
 }
 
 pub(super) fn bounds(parser: &mut Parser<'_>, limit: u32)
-    ensures { Begins (bounds_up_to limit) (rounds limit 5 parser.old) parser.old parser.new }
+    ensures { Begins (bounds_up_to limit) (rank 5) parser.old parser.new }
 {
-    if parser.allows(limit) && at_bound(parser) {
+    if at_bound(parser) {
+        parser.later(&[Task::MoreBounds(limit)]);
+        bound(parser);
+    }
+}
+
+/// The bounds after the first, each after a `+`, and then what ends the list.
+pub(super) fn more_bounds(parser: &mut Parser<'_>, limit: u32)
+    ensures { Begins (more_bounds_up_to limit) (rank 0) parser.old parser.new }
+{
+    if parser.allows(limit) && at_plus_bound(parser) {
+        parser.skip();
         parser.later(&[Task::MoreBounds(limit - 1)]);
         bound(parser);
+    } else {
+        plus(parser);
     }
 }
 
@@ -688,7 +704,65 @@ fn at_bound(parser: &Parser<'_>) -> bool
         || parser.at(Question)
         || (parser.at(For) && !parser.second_is(Quoted))
         || (parser.at(Use) && parser.second_is(Lt))
-        || (at_plain_path(parser) && !at_clause(parser) && !at_logic(parser))
+        || (at_plain_path(parser) && !at_logic(parser))
+}
+
+/// Where a bound would start if a `+` had stood before it. After a whole bound, a clause starts
+/// here instead.
+fn at_bound_without_plus(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_bound_without_plus parser.now }
+{
+    at_bound(parser) && !at_clause(parser)
+}
+
+/// A `+`, and a bound after it.
+fn at_plus_bound(parser: &Parser<'_>) -> bool
+    ensures passes { result ≡ passes at_plus_bound parser.now }
+    ensures text { result ≡ true → 0 < size parser.now.tokens.rest }
+{
+    if !parser.at(Plus) {
+        return false;
+    }
+    let mut ahead = parser.tokens.checkpoint();
+    ahead.advance(ahead.token_len());
+    at_bound_ahead(&ahead)
+}
+
+/// `at_bound`, for the token after the next.
+fn at_bound_ahead(tokens: &Lexer<'_>) -> bool
+    ensures { result ≡ at_bound tokens.now.rest }
+{
+    is_at(tokens, Lifetime)
+        || is_at(tokens, OpenParen)
+        || is_at(tokens, Question)
+        || (is_at(tokens, For) && !is_second(tokens, Quoted))
+        || (is_at(tokens, Use) && is_second(tokens, Lt))
+        || (at_plain_path_ahead(tokens)
+            && !(is_word(tokens, "logic") && is_second(tokens, Identifier)))
+}
+
+fn at_plain_path_ahead(tokens: &Lexer<'_>) -> bool
+    ensures { result ≡ at_plain_path tokens.now.rest }
+{
+    is_at(tokens, Identifier)
+        || is_at(tokens, SelfValue)
+        || is_at(tokens, SelfType)
+        || is_at(tokens, Crate)
+        || is_at(tokens, Super)
+        || is_at(tokens, ColonColon)
+        || is_at(tokens, OpenPath)
+}
+
+fn is_word(tokens: &Lexer<'_>, word: &str) -> bool
+    ensures { result ≡ at_word word.now tokens.now.rest }
+{
+    tokens.token_text() == word.as_bytes()
+}
+
+fn is_second(tokens: &Lexer<'_>, kind: TokenKind) -> bool
+    ensures { result ≡ second_is kind tokens.now.rest }
+{
+    tokens.second() == kind
 }
 
 pub(super) fn plus(parser: &mut Parser<'_>)
@@ -697,7 +771,7 @@ pub(super) fn plus(parser: &mut Parser<'_>)
     if parser.eat(Plus) {
         return;
     }
-    if at_bound(parser) {
+    if at_bound_without_plus(parser) {
         parser.fail(Error::Expected(Plus));
     }
 }
@@ -709,12 +783,15 @@ fn array_length(parser: &mut Parser<'_>)
     parser.later(&[Task::Expression, Task::Close(start, Form::ConstArgument)]);
 }
 
-/// After a `&`, `pin` needs `const` or `mut`.
+/// After a `&`, `pin` is pinned only before `const` or `mut`, so `&pin total_if` is a
+/// reference to a type named `pin`.
 pub(super) fn borrow_access(parser: &mut Parser<'_>)
     ensures { Parses borrow_access parser.old parser.new }
 {
-    if at_pin(parser) && !parser.second_is(Const) && !parser.second_is(Mut) {
-        return parser.fail(Error::Expected(Const));
+    if at_pin(parser) && (parser.second_is(Const) || parser.second_is(Mut)) {
+        access(parser);
+    } else {
+        parser.absent();
+        parser.optional_token(Mut);
     }
-    access(parser);
 }

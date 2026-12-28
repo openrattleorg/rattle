@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+//! Resize and visibility observers on mounted elements.
+//!
+//! Owns: `Observers` (the renderer's record of each watched element's
+//! last size and visibility) and `Subscription` (a component's watch,
+//! ended by dropping it). Never absorbs: layout or scrolling; the renderer
+//! reports each element's rectangle and the viewport after it lays out,
+//! from its own resize and intersection sources, and `flush` turns the
+//! changes into events. Nothing polls. Tested in `tests/observe.rt`.
+//!
+//! Each watch first hears the element's state at its first report (its
+//! size, whether it shows), then once per change: a move that keeps the
+//! size is no resize, and a scroll that keeps an element on the same side
+//! of its threshold is no visibility event.
+
+use crate::mounted::{ElementId, Rect};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::{Rc, Weak};
+
+/// An element's size, in the renderer's units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Whether an element shows in the viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Visibility {
+    /// At or past the watch's threshold.
+    pub visible: bool,
+    /// How much of the element's area shows, 0 to 1.
+    pub ratio: f64,
+}
+
+/// The share of `element` inside `viewport`. An empty element shows when
+/// its point lies inside.
+pub fn shown(element: Rect, viewport: Rect) -> f64 {
+    let right = element.x + element.width;
+    let bottom = element.y + element.height;
+    let viewport_right = viewport.x + viewport.width;
+    let viewport_bottom = viewport.y + viewport.height;
+    let width = right.min(viewport_right) - element.x.max(viewport.x);
+    let height = bottom.min(viewport_bottom) - element.y.max(viewport.y);
+    let area = element.width * element.height;
+    if area <= 0.0 {
+        return if width >= 0.0 && height >= 0.0 { 1.0 } else { 0.0 };
+    }
+    if element.x >= viewport.x && element.y >= viewport.y
+        && right <= viewport_right && bottom <= viewport_bottom
+    {
+        return 1.0;
+    }
+    // A clipped rectangle cannot meet a 100% threshold, even if rounding
+    // put its measured overlap at or above the element's area.
+    let share = width.max(0.0) * height.max(0.0) / area;
+    if share >= 1.0 { 1.0 - f64::EPSILON / 2.0 } else { share }
+}
+
+enum Kind {
+    Resize(Rc<dyn Fn(Size)>),
+    /// Visible once at least this share shows; 0 means any of it.
+    Visibility(f64, Rc<dyn Fn(Visibility)>),
+}
+
+struct Watch {
+    element: ElementId,
+    kind: Kind,
+    /// What this watch last heard.
+    heard: Option<Heard>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Heard {
+    Size(Size),
+    Visible(bool),
+}
+
+#[derive(Default)]
+struct Inner {
+    next: u64,
+    watches: BTreeMap<u64, Watch>,
+    layout: BTreeMap<ElementId, Rect>,
+    viewport: Option<Rect>,
+}
+
+/// Ends its watch when dropped.
+pub struct Subscription {
+    inner: Weak<RefCell<Inner>>,
+    id: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.borrow_mut().watches.remove(&self.id);
+        }
+    }
+}
+
+/// The renderer's side: one per window or root.
+#[derive(Default)]
+pub struct Observers {
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl Observers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn watch(&self, element: ElementId, kind: Kind) -> Subscription {
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.next;
+        inner.next += 1;
+        inner.watches.insert(id, Watch { element, kind, heard: None });
+        Subscription { inner: Rc::downgrade(&self.inner), id }
+    }
+
+    /// Calls `on_resize` with the element's size at the next flush, then
+    /// each time it changes.
+    pub fn on_resize(&self, element: ElementId, on_resize: impl Fn(Size) + 'static) -> Subscription {
+        self.watch(element, Kind::Resize(Rc::new(on_resize)))
+    }
+
+    /// Calls `on_change` with whether the element shows at the next flush,
+    /// then each time it crosses `threshold` (the share, 0 to 1, that
+    /// counts as showing; 0 means any part).
+    pub fn on_visibility(&self, element: ElementId, threshold: f64, on_change: impl Fn(Visibility) + 'static) -> Subscription {
+        self.watch(element, Kind::Visibility(threshold.clamp(0.0, 1.0), Rc::new(on_change)))
+    }
+
+    /// The renderer laid an element out at `rect`, in the same page
+    /// coordinates as the viewport.
+    pub fn layout(&self, element: ElementId, rect: Rect) {
+        self.inner.borrow_mut().layout.insert(element, rect);
+    }
+
+    /// The element is gone. A later layout reports it afresh.
+    pub fn remove(&self, element: ElementId) {
+        let mut inner = self.inner.borrow_mut();
+        inner.layout.remove(&element);
+        for watch in inner.watches.values_mut().filter(|watch| watch.element == element) {
+            watch.heard = None;
+        }
+    }
+
+    /// The viewport now shows the part of the page at `rect`: a scroll
+    /// moves it, a window resize resizes it.
+    pub fn viewport(&self, rect: Rect) {
+        self.inner.borrow_mut().viewport = Some(rect);
+    }
+
+    /// Delivers what changed since the last flush and returns how many
+    /// events were delivered. A callback may subscribe, unsubscribe or
+    /// report; that takes effect at the next flush.
+    pub fn flush(&self) -> usize {
+        let mut calls: Vec<Box<dyn FnOnce()>> = Vec::new();
+        {
+            let mut guard = self.inner.borrow_mut();
+            let inner = &mut *guard;
+            for watch in inner.watches.values_mut() {
+                let Some(&rect) = inner.layout.get(&watch.element) else {
+                    continue;
+                };
+                match &watch.kind {
+                    Kind::Resize(on_resize) => {
+                        let size = Size { width: rect.width, height: rect.height };
+                        if watch.heard != Some(Heard::Size(size)) {
+                            watch.heard = Some(Heard::Size(size));
+                            let on_resize = Rc::clone(on_resize);
+                            calls.push(Box::new(move || on_resize(size)));
+                        }
+                    }
+                    Kind::Visibility(threshold, on_change) => {
+                        let Some(viewport) = inner.viewport else {
+                            continue;
+                        };
+                        let ratio = shown(rect, viewport);
+                        let visible = if *threshold == 0.0 { ratio > 0.0 } else { ratio >= *threshold };
+                        if watch.heard != Some(Heard::Visible(visible)) {
+                            watch.heard = Some(Heard::Visible(visible));
+                            let on_change = Rc::clone(on_change);
+                            calls.push(Box::new(move || on_change(Visibility { visible, ratio })));
+                        }
+                    }
+                }
+            }
+        }
+        let count = calls.len();
+        for call in calls {
+            call();
+        }
+        count
+    }
+}

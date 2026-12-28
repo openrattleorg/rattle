@@ -1,0 +1,108 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How far a reader of `Reading` goes into a text, as a number: the positions that the code of `src/` works with.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next
+from Rattle.head.specs.Reading use left, run, taken
+from native.List use drop, drop_of_length-le, get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- The length of the longest start of the text that has bytes of p alone.
+abbrev pub count : (p : ℕ → Bool) (text : List ℕ) → ℕ
+count p [] = 0
+count p (x ∷ xs) = cond (p x) (suc (count p xs)) 0
+
+-- One byte further.
+pub count_next : (p : ℕ → Bool) (text : List ℕ) (i x : ℕ) → get_elem? text i ≡ some x
+    → count p (drop i text) ≡ cond (p x) (suc (count p (drop (i + 1) text))) 0
+count_next p text i x found = ap (count p) (drop_next text i found)
+
+-- Nothing is left past the end.
+pub count_end : (p : ℕ → Bool) (text : List ℕ) (i : ℕ) → length text ≤ i → count p (drop i text) ≡ 0
+count_end p text i past = ap (count p) (drop_of_length-le text past)
+
+-- ---- what `Reading` takes and leaves
+
+pub taken_take : (p : ℕ → Bool) (text : List ℕ) → taken p text ≡ take (count p text) text
+unfolding taken
+taken_take p [] = refl
+taken_take p (x ∷ xs) = go (p x) refl (taken_take p xs)
+  where
+    go : (b : Bool) → p x ≡ b → taken p xs ≡ take (count p xs) xs
+        → cond b (x ∷ taken p xs) [] ≡ take (cond b (suc (count p xs)) 0) (x ∷ xs)
+    go true e later = ap (λ rest. x ∷ rest) later
+    go false e later = refl
+
+pub left_drop : (p : ℕ → Bool) (text : List ℕ) → left p text ≡ drop (count p text) text
+unfolding left
+left_drop p [] = refl
+left_drop p (x ∷ xs) = go (p x) refl (left_drop p xs)
+  where
+    go : (b : Bool) → p x ≡ b → left p xs ≡ drop (count p xs) xs
+        → cond b (left p xs) (x ∷ xs) ≡ drop (cond b (suc (count p xs)) 0) (x ∷ xs)
+    go true e later = later
+    go false e later = refl
+
+-- A run of one byte or more.
+pub run_some : (p : ℕ → Bool) (text : List ℕ) → 0 < count p text
+    → run p text ≡ some (take (count p text) text, drop (count p text) text)
+unfolding run taken left
+run_some p [] more = absurd (omega only more)
+run_some p (x ∷ xs) more = go (p x) refl more (taken_take p xs) (left_drop p xs)
+  where
+    go : (b : Bool) → p x ≡ b → 0 < cond b (suc (count p xs)) 0
+        → taken p xs ≡ take (count p xs) xs → left p xs ≡ drop (count p xs) xs
+        → ◌≡◌ {A = Option (List ℕ × List ℕ)}
+            (elim (cond b (x ∷ taken p xs) []) [ [] ↦ none | y ∷ ys ↦ some (y ∷ ys, cond b (left p xs) (x ∷ xs)) ])
+            (some (take (cond b (suc (count p xs)) 0) (x ∷ xs), drop (cond b (suc (count p xs)) 0) (x ∷ xs)))
+    go true e more first second = rw (first, second) refl
+    go false e more first second = absurd (omega only more)
+
+-- ---- a loop that scans one byte after the other
+
+-- `i` is on the way from `start` to the end of the run: what it has passed is of p, and what is left of the run is
+-- what was.
+abbrev pub Scanned : (p : ℕ → Bool) (text : List ℕ) (start i : ℕ) → Type 0
+Scanned p text start i =
+    (i ≤ length text) × (start ≤ i) × (start + count p (drop start text) ≡ i + count p (drop i text))
+
+pub scanned_init : (p : ℕ → Bool) (text : List ℕ) (start : ℕ) → start ≤ length text → Scanned p text start start
+scanned_init p text start inside = (inside, omega, refl)
+
+pub scanned_step : (p : ℕ → Bool) (text : List ℕ) (start i x : ℕ)
+    → Scanned p text start i
+    → get_elem? text i ≡ some x
+    → p x ≡ true
+    → Scanned p text start (i + 1)
+scanned_step p text start i x here found is_p =
+    let inside = at_bound text i found in
+    let step : count p (drop i text) ≡ suc (count p (drop (i + 1) text)) = rw is_p at (count_next p text i x found) in
+    (omega only inside, omega only here.1, omega only (here.2, step))
+
+-- The loop is over because the text is.
+pub scanned_end : (p : ℕ → Bool) (text : List ℕ) (start i : ℕ)
+    → Scanned p text start i → length text ≤ i → start + count p (drop start text) ≡ i
+scanned_end p text start i here past =
+    let none : count p (drop i text) ≡ 0 = count_end p text i past in
+    omega only (here.2, none)
+
+-- The loop is over because the byte is not of p.
+pub scanned_stop : (p : ℕ → Bool) (text : List ℕ) (start i x : ℕ)
+    → Scanned p text start i → get_elem? text i ≡ some x → p x ≡ false
+    → start + count p (drop start text) ≡ i
+scanned_stop p text start i x here found not_p =
+    let none : count p (drop i text) ≡ 0 = rw not_p at (count_next p text i x found) in
+    omega only (here.2, none)
+
+-- A run is no longer than its text.
+pub count_le_length : (p : ℕ → Bool) (text : List ℕ) → count p text ≤ length text
+count_le_length p [] = omega
+count_le_length p (x ∷ xs) = go (p x) (count_le_length p xs)
+  where
+    go : (b : Bool) → count p xs ≤ length xs → cond b (suc (count p xs)) 0 ≤ suc (length xs)
+    go true later = omega only later
+    go false later = omega
