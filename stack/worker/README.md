@@ -11,7 +11,7 @@ pub extern "C" fn worker_start() {
 
 ```sh
 rustup target add wasm32-unknown-unknown
-python3 stack/worker/build.py app.rs out
+python3 stack/worker/build.py app.rt out
 ```
 
 `out` is then a whole Worker of three files: `app.wasm`, `worker.js` (the JavaScript side, [`src/worker.js`](src/worker.js)) and `index.js`, its entry. `build.py` links the crates that this one uses; an app with more crates links them the same way.

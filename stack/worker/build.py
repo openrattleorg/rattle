@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Builds an app of `worker` with rustc alone: the folder it writes is a whole Worker.
 
-    python3 build.py APP.rs OUTPUT_DIRECTORY
+    python3 build.py APP.rt OUTPUT_DIRECTORY
 
 It needs the target: rustup target add wasm32-unknown-unknown
 """
@@ -32,7 +32,7 @@ def compile_app(app, output, *, native=False):
         flags.append(f"--remap-path-prefix={HERE.parent}=stack")
         for name in LIBRARIES:
             library = Path(work) / f"lib{name}.rlib"
-            subprocess.run([*flags, "--crate-type=rlib", "--crate-name", name, HERE.parent / name / "src/lib.rs", "-o", library], check=True)
+            subprocess.run([*flags, "--crate-type=rlib", "--crate-name", name, HERE.parent / name / "src/lib.rt", "-o", library], check=True)
             flags += ["--extern", f"{name}={library}"]
         if not native:
             flags += ["--crate-type=cdylib", "-Clto", "-Cstrip=symbols"]
@@ -48,5 +48,5 @@ def build(app, directory):
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
-        sys.exit("usage: python3 build.py APP.rs OUTPUT_DIRECTORY")
+        sys.exit("usage: python3 build.py APP.rt OUTPUT_DIRECTORY")
     build(Path(sys.argv[1]), Path(sys.argv[2]))

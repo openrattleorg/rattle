@@ -68,7 +68,7 @@ def running(command, **options):
 @contextmanager
 def worker(workerd, app, folder, site):
     """The port of `app` in the runtime. `site` is the port of what is behind it."""
-    build(HERE / "examples" / app, folder)
+    build(HERE / "src/examples" / app, folder)
     port = free_port()
     (folder / "config.capnp").write_text(CONFIG % (site, port))
     with running([workerd, "serve", "config.capnp"], cwd=folder, stderr=subprocess.DEVNULL) as process:
@@ -123,10 +123,10 @@ REQUESTS = [
 
 
 def test_the_answers_are_those_of_a_socket(workerd, work):
-    compile_app(HERE / "examples/socket.rs", work / "socket", native=True)
+    compile_app(HERE / "src/examples/socket.rt", work / "socket", native=True)
     with running([work / "socket"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
         there = int(process.stdout.readline().rsplit(":", 1)[1])
-        with worker(workerd, "site.rs", work / "site", free_port()) as here:
+        with worker(workerd, "site.rt", work / "site", free_port()) as here:
             different = 0
             for method, target, headers, body in REQUESTS:
                 want, got = ask(there, method, target, headers, body), ask(here, method, target, headers, body)
@@ -166,7 +166,7 @@ class Site(http.server.BaseHTTPRequestHandler):
 def test_a_worker_in_front_of_a_site(workerd, work):
     site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
     threading.Thread(target=site.serve_forever, daemon=True).start()
-    with worker(workerd, "front.rs", work / "front", site.server_port) as port:
+    with worker(workerd, "front.rt", work / "front", site.server_port) as port:
         def seen(*request):
             Site.seen.clear()
             status, headers, body, cut = ask(port, *request)
@@ -271,7 +271,7 @@ def test_a_worker_in_front_of_a_cache(workerd, work):
     cache = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Cache)
     threading.Thread(target=cache.serve_forever, daemon=True).start()
     try:
-        with worker(workerd, "front.rs", work / "front-cache", cache.server_port) as port:
+        with worker(workerd, "front.rt", work / "front-cache", cache.server_port) as port:
             def call(*request):
                 cache_seen.clear()
                 before = len(Origin.seen)
