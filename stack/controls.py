@@ -17344,6 +17344,22 @@ CONTROLS = [
      "if (raw_{idx} < (long long){min_expr} || raw_{idx} > (long long){max_expr}) {{",
      "if (false && (raw_{idx} < (long long){min_expr} || raw_{idx} > (long long){max_expr})) {{",
      "bridge_generates_rfc0075_total_stub_and_abi3_guards"),
+    ("port", "port/src/mcp.rt",
+     "if given != snapshot.handle {",
+     "if false && given != snapshot.handle {",
+     "mcp_reader_enforces_snapshot_budgets_pagination_and_errors"),
+    ("port", "port/src/mcp.rt",
+     "if limit == 0 || limit > MAX_PAGE_LIMIT {",
+     "if limit == 0 || limit > 100 {",
+     "mcp_reader_enforces_snapshot_budgets_pagination_and_errors"),
+    ("port", "port/src/mcp.rt",
+     "if text.len() > MAX_RESPONSE_BYTES {\n        return Err(\"structured payload exceeds 64 KiB budget\".to_string());",
+     "if false && text.len() > MAX_RESPONSE_BYTES {\n        return Err(\"structured payload exceeds 64 KiB budget\".to_string());",
+     "mcp_reader_enforces_snapshot_budgets_pagination_and_errors"),
+    ("port", "port/src/mcp.rt",
+     "// Notification: emit no response.\n        return None;",
+     "// Notification: broken reply.\n        return Some(String::new());",
+     "mcp_reader_enforces_snapshot_budgets_pagination_and_errors"),
 ]
 
 

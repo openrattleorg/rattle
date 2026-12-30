@@ -293,3 +293,127 @@ fn render_includes_a1_disclosure_card_and_sections() {
     assert!(doc.contains("Guarantee level: A1"));
     assert!(doc.contains("H1:") && doc.contains("H8:"));
 }
+
+#[test]
+fn mcp_reader_enforces_snapshot_budgets_pagination_and_errors() {
+    use crate::mcp::{self, Entry, Snapshot};
+
+    let long_msg = "x".repeat(300);
+    let snap = Snapshot {
+        handle: "snap-1".to_string(),
+        module_name: "fast".to_string(),
+        verdict: "accepted".to_string(),
+        clean_trust: true,
+        goals_without_detail: 1,
+        entries: vec![
+            Entry {
+                id: 0,
+                kind: "goal".to_string(),
+                code: "G0".to_string(),
+                location: "lib.rt:10".to_string(),
+                message: long_msg,
+                detail: "full goal detail".to_string(),
+            },
+            Entry {
+                id: 1,
+                kind: "note".to_string(),
+                code: "N1".to_string(),
+                location: "lib.rt:20".to_string(),
+                message: "second".to_string(),
+                detail: "second detail".to_string(),
+            },
+        ],
+        python_source: "def add(x: int, y: int) -> int:\n    return x + y\n".to_string(),
+        rattle_file: "fast/src/lib.rt".to_string(),
+        rattle_source: "fn ok(a: usize, b: usize) -> bool {\n    a < b\n}\n".to_string(),
+    };
+
+    // Handshake and notification (no reply frame).
+    let init = mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
+    assert!(init.contains("stack-port-reader"), "init={init}");
+    assert!(mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+
+    // Compact tools/list schema.
+    let list = mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+    assert!(list.len() < 8000, "list len={}", list.len());
+    assert!(list.contains("mutate_preview") && list.contains("check_spec"), "list={list}");
+
+    // Helper: extract (isError, text) from a JSON-RPC tools/call response.
+    let parse_tool = |raw: &str| -> (bool, String) {
+        let json::Value::Object(root) = json::decode(raw).unwrap() else { panic!("bad root: {raw}") };
+        let Some(json::Value::Object(res)) = root.get("result") else { panic!("missing result: {raw}") };
+        let Some(json::Value::Bool(is_err)) = res.get("isError") else { panic!("missing isError: {raw}") };
+        let Some(json::Value::Array(content)) = res.get("content") else { panic!("missing content: {raw}") };
+        let Some(json::Value::Object(first)) = content.first() else { panic!("empty content: {raw}") };
+        let Some(json::Value::String(text)) = first.get("text") else { panic!("missing text: {raw}") };
+        (*is_err, text.clone())
+    };
+
+    // Summary, pagination with 256-char preview truncation, and detail.
+    let (err, summary_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"summary","arguments":{}}}"#).unwrap());
+    assert!(!err && summary_txt.contains("snap-1") && summary_txt.contains("clean_trust"), "summary={summary_txt}");
+
+    let (err, page1_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":0,"limit":1}}}"#).unwrap());
+    assert!(!err, "page1 err={page1_txt}");
+    let json::Value::Object(p1) = json::decode(&page1_txt).unwrap() else { panic!("bad page1") };
+    assert_eq!(p1.get("next_offset"), Some(&json::Value::Number(1.0)));
+    let Some(json::Value::Array(entries)) = p1.get("entries") else { panic!("missing entries") };
+    let Some(json::Value::Object(e0)) = entries.first() else { panic!("missing e0") };
+    assert_eq!(e0.get("truncated"), Some(&json::Value::Bool(true)));
+
+    let (err, detail_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":1}}}"#).unwrap());
+    assert!(!err && detail_txt.contains("second detail"), "detail={detail_txt}");
+
+    // Advise, check_spec, and mutate_preview.
+    let (err, adv_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"advise","arguments":{"snapshot":"snap-1"}}}"#).unwrap());
+    assert!(!err && adv_txt.contains("port-pure-rattle"), "adv={adv_txt}");
+    let (err, mut_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mutate_preview","arguments":{"snapshot":"snap-1"}}}"#).unwrap());
+    assert!(!err && mut_txt.contains("boundary"), "mut={mut_txt}");
+
+    let spec_json = spec::to_json(&dot_spec());
+    let check_req = json::encode(&{
+        let mut args = json::Object::new();
+        args.push(("spec_json".to_string(), json::Value::String(spec_json)));
+        let mut params = json::Object::new();
+        params.push(("name".to_string(), json::Value::String("check_spec".to_string())));
+        params.push(("arguments".to_string(), json::Value::Object(args)));
+        let mut req = json::Object::new();
+        req.push(("jsonrpc".to_string(), json::Value::String("2.0".to_string())));
+        req.push(("id".to_string(), json::Value::Number(8.0)));
+        req.push(("method".to_string(), json::Value::String("tools/call".to_string())));
+        req.push(("params".to_string(), json::Value::Object(params)));
+        json::Value::Object(req)
+    });
+    let (err, checked_txt) = parse_tool(&mcp::handle_frame(&snap, &check_req).unwrap());
+    assert!(!err && checked_txt.contains("\"valid\":true"), "checked={checked_txt}");
+
+    // Negative controls: stale handle, oversized limit, bad id, malformed JSON, unknown method/tool.
+    let (err, stale_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"old","id":0}}}"#).unwrap());
+    assert!(err && stale_txt.contains("stale"), "stale={stale_txt}");
+    let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":0,"limit":26}}}"#).unwrap());
+    assert!(err, "limit 26 should fail");
+    let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":99}}}"#).unwrap());
+    assert!(err, "id 99 should fail");
+    assert!(mcp::handle_frame(&snap, "{bad").unwrap().contains("-32700"));
+    assert!(mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":12,"method":"nope"}"#).unwrap().contains("-32601"));
+    let (err, bad_tool_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"exec","arguments":{}}}"#).unwrap());
+    assert!(err && bad_tool_txt.contains("unknown tool"), "bad_tool={bad_tool_txt}");
+
+    // Oversized detail response fails closed.
+    let mut big = snap.clone();
+    big.entries[0].detail = "z".repeat(70000);
+    let (err, too_big_txt) = parse_tool(&mcp::handle_frame(&big, r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":0}}}"#).unwrap());
+    assert!(err && too_big_txt.contains("64 KiB"), "too_big={too_big_txt}");
+
+    // Oversized safe integer offset fails closed.
+    let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":1e30,"limit":1}}}"#).unwrap());
+    assert!(err, "offset 1e30 should fail");
+
+    // Envelope overflow from JSON escaping preserves the caller's request id.
+    let mut escaped = snap;
+    escaped.entries[0].detail = "\"".repeat(25000);
+    let overflow_raw = mcp::handle_frame(&escaped, r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":0}}}"#).unwrap();
+    let json::Value::Object(overflow_obj) = json::decode(&overflow_raw).unwrap() else { panic!("bad overflow json") };
+    assert_eq!(overflow_obj.get("id"), Some(&json::Value::Number(16.0)));
+    assert!(overflow_obj.get("error").is_some(), "expected -32603 error envelope: {overflow_raw}");
+}
