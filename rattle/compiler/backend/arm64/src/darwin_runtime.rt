@@ -948,6 +948,24 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             leave(&mut b);
         }
         CallKind::Accept(has_flags) => {
+            if has_flags {
+                // Linux checks its int flags before looking at the listener.
+                let valid = b.new_label();
+                b.emit(uxt(Width::B32, X9, X3));
+                b.load_imm(X10, 0x0008_0800); // SOCK_CLOEXEC | SOCK_NONBLOCK
+                b.emit(and_reg(X10, X9, X10));
+                b.emit(cmp_reg(X10, X9));
+                b.b_cond(Cond::Eq, valid);
+                b.emit(movn(X0, 21, 0)); // -EINVAL
+                b.emit(RET);
+                b.bind(valid);
+
+                // Without an address, Linux ignores the length pointer.
+                let with_address = b.new_label();
+                b.cbnz(X1, with_address);
+                b.emit(movz(X2, 0, 0));
+                b.bind(with_address);
+            }
             // Darwin's new socket copies O_NONBLOCK from the one that listens, and Linux's doesn't.
             let failed = b.new_label();
             enter(&mut b);

@@ -180,6 +180,20 @@ fn failures() -> Result<(), u8> {
         return Err(58);
     }
     let full = SocketAddr::from((Ipv4Addr::LOCALHOST, u16::from_be_bytes([name[2], name[3]])));
+
+    // Linux checks the flags even when the descriptor is invalid.
+    if linux::accept4_no_address(u32::MAX, 0, 0, 1) != -22 {
+        return Err(63);
+    }
+    // With valid flags, a connection can be accepted without asking for its address.
+    let client = TcpStream::connect(full).map_err(|_| 64)?;
+    let accepted = linux::accept4_no_address(queue, 0, 0, 0x80000 | 0x800);
+    if accepted < 0 {
+        return Err(65);
+    }
+    unsafe { linux::close(accepted as u32) };
+    drop(client);
+
     let mut waiting = Vec::new();
     while waiting.len() < 20 {
         let start = Instant::now();
