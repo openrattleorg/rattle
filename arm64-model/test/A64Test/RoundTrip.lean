@@ -141,4 +141,6 @@ theorem eonRegRorRoundTrip : decode (encode (.eonRegRor 1 2 3 4)) = some (.eonRe
 theorem bicsRegLsrRoundTrip : decode (encode (.bicsRegLsr 1 2 3 4)) = some (.bicsRegLsr 1 2 3 4) := by decide
 theorem bicsRegAsrRoundTrip : decode (encode (.bicsRegAsr 1 2 3 4)) = some (.bicsRegAsr 1 2 3 4) := by decide
 theorem bicsRegRorRoundTrip : decode (encode (.bicsRegRor 1 2 3 4)) = some (.bicsRegRor 1 2 3 4) := by decide
+theorem adrpRoundTrip : decode (encode (.adrp 31 0x1FFFFF)) = some (.adrp 31 0x1FFFFF) := by decide
+theorem adrpRoundTrip0 : decode (encode (.adrp 0 0)) = some (.adrp 0 0) := by decide
 end A64Test

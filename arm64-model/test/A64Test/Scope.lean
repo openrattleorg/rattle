@@ -17,7 +17,7 @@ theorem bic32IsNone : decode 0x0A220020 = none := by decide -- bic w0, w1, w2
 theorem addRorIsNone : decode 0x8BC20C20 = none := by decide -- add x0, x1, x2, ror #3
 theorem cbz32IsNone : decode 0x34000000 = none := by decide -- cbz w0, .
 theorem movz32IsNone : decode 0x52800020 = none := by decide -- movz w0, #1
-theorem adrpIsNone : decode 0x90000000 = none := by decide -- adrp x0, .
+-- adrp is now in scope.
 theorem addsHighIsNone : decode 0xB1400420 = none := by decide -- adds x0, x1, #1, lsl #12
 theorem mul32IsNone : decode 0x1B027C20 = none := by decide -- mul w0, w1, w2
 theorem ubfx32IsNone : decode 0x53001C20 = none := by decide -- uxtb w0, w1

@@ -323,6 +323,10 @@ def exec (s : State) (i : Instr) : State :=
   | .subImmHigh rd rn imm =>
     writeRegSP (nextPc s) rd (readRegSP s rn - BitVec.ofNat 64 (imm <<< 12))
   | .adr rd imm => writeReg (nextPc s) rd (s.pc + signedImm 21 imm)
+  | .adrp rd imm =>
+    writeReg (nextPc s) rd
+      ((s.pc &&& BitVec.ofNat 64 0xFFFFFFFFFFFFF000)
+        + signedImm 21 imm * BitVec.ofNat 64 4096)
   | .adc rd rn rm =>
     writeReg (nextPc s) rd (readReg s rn + readReg s rm + BitVec.ofNat 64 (carry s))
   | .adcs rd rn rm =>

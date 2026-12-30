@@ -164,6 +164,8 @@ inductive Instr
   | subImmHigh (rd rn : Fin 32) (imm12 : Nat)
   /-- `ADR Xd`: PC + imm21, with imm21 signed and in bytes. -/
   | adr (rd : Fin 32) (imm21 : Nat)
+  /-- `ADRP Xd`: the 4 KiB page of the PC plus imm21 pages, imm21 signed. -/
+  | adrp (rd : Fin 32) (imm21 : Nat)
   /-- `ADC Xd, Xn, Xm`: the sum with C. -/
   | adc (rd rn rm : Fin 32)
   /-- `ADCS Xd, Xn, Xm`: as `adc`; sets NZCV. -/

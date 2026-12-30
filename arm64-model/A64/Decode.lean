@@ -249,9 +249,10 @@ def decode (w : BitVec 32) : Option Instr :=
     let imm := f 21 10
     some (if f 30 30 == 0 then .addImmHigh (register x 0) (register x 5) imm
       else .subImmHigh (register x 0) (register x 5) imm)
-  -- ADR: op [31] = 0 (1 is ADRP), immlo [30:29], immhi [23:5].
-  else if f 31 31 == 0 && f 28 24 == 0b10000 then
-    some (.adr (register x 0) (f 23 5 * 4 + f 30 29))
+  -- ADR and ADRP: op [31] selects the page form, immlo [30:29], immhi [23:5].
+  else if f 28 24 == 0b10000 then
+    some (if f 31 31 == 0 then .adr (register x 0) (f 23 5 * 4 + f 30 29)
+      else .adrp (register x 0) (f 23 5 * 4 + f 30 29))
   -- Data processing, shifted register: ADD/ADDS/SUB/SUBS, 64-bit. LSL,
   -- LSR and ASR shifts; ROR is refused. Bit [21] = 0 selects this form.
   else if f 31 31 == 1 && f 28 24 == 0b01011 && f 21 21 == 0 && f 23 22 != 3 then

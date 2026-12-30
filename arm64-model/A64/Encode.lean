@@ -140,6 +140,8 @@ def encode (i : Instr) : BitVec 32 :=
     BitVec.ofNat 32 (0xD1400000 ||| ((imm &&& 0xFFF) <<< 10) ||| (rn.val <<< 5) ||| rd.val)
   | .adr rd imm => BitVec.ofNat 32 (0x10000000 ||| ((imm &&& 3) <<< 29)
       ||| (((imm >>> 2) &&& 0x7FFFF) <<< 5) ||| rd.val)
+  | .adrp rd imm => BitVec.ofNat 32 (0x90000000 ||| ((imm &&& 3) <<< 29)
+      ||| (((imm >>> 2) &&& 0x7FFFF) <<< 5) ||| rd.val)
   | .bicReg rd rn rm amt => regForm 0x8A200000 rd rn rm amt
   | .bicRegLsr rd rn rm amt => regForm 0x8A600000 rd rn rm amt
   | .bicRegAsr rd rn rm amt => regForm 0x8AA00000 rd rn rm amt

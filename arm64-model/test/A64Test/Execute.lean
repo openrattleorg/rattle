@@ -229,4 +229,11 @@ def s10 : State := (initSt 0) |> withCode 0 0x00000000
 
 theorem undecodedIsNone : isNone (step s10) = true := by decide
 
+-- ADRP at 0x1FFC, one page on: the page of the PC (0x1000), not the PC itself.
+def sAdrp : State := (initSt 0x1FFC) |> withCode 0x1FFC (encode (.adrp 0 1))
+
+theorem adrpAlignsToPage :
+    check (runN 1 sAdrp) (fun s => (readReg s 0 == 0x2000) && (s.pc == 0x2000)) = true := by
+  decide
+
 end A64Test
