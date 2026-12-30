@@ -108,7 +108,7 @@ So a program that uses one of these parts of `std` isn't built for a Mac yet:
 * **Files**: duplicating a descriptor (`try_clone`), `symlink`, extended metadata, changing the owner, setting times, and asking whether a descriptor is a terminal.
 * **`std::os::linux` and signals**: signal descriptors, `io_uring`, `fork`, `execve`, `wait4`, and mapping a file into memory.
 
-macOS has no `accept4`. A new connection gets its close-on-exec flag just after it is accepted, so a process that another thread starts in between inherits it.
+macOS has no `accept4` and no `pipe2`. A new connection and the ends of a pipe get their close-on-exec flag just after they are made, so a process that another thread starts in between inherits them. `pipe2` takes no other flag than close-on-exec and non-blocking: with `O_DIRECT` it gives `EINVAL`.
 
 Receiving into an empty buffer doesn't wait on macOS: it returns 0 at once, also when no datagram has come yet. On Linux it waits for one and uses it up.
 

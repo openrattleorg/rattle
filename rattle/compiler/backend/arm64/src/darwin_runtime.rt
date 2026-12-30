@@ -487,8 +487,8 @@ fn map_message_flags(b: &mut CodeBuf, flags: u32) {
     b.emit(mov_reg(flags, X10));
 }
 
-/// Gives a new socket what Linux's flags ask for: O_NONBLOCK (0x800), which is also cleared where they don't,
-/// and O_CLOEXEC (0x80000). Both registers are callee-saved.
+/// Gives a new socket or one end of a pipe what Linux's flags ask for: O_NONBLOCK (0x800), which is also
+/// cleared where they don't, and O_CLOEXEC (0x80000). Both registers are callee-saved.
 fn apply_descriptor_flags(b: &mut CodeBuf, descriptor: u32, flags: u32) {
     let done = b.new_label();
     b.emit(sub_imm(SP, SP, 16));
@@ -926,12 +926,26 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             b.emit(RET);
         }
         CallKind::Pipe2 => {
-            b.emit(stp_pre(FP, LR, SP, -2));
-            b.emit(mov_sp(FP, SP));
+            let failed = b.new_label();
+            enter(&mut b);
+            b.emit(mov_reg(X19, X0));
+            b.emit(mov_reg(X20, X1));
+            // Any other flag is refused, as Linux does with one that it doesn't know. O_DIRECT is one: macOS has none.
+            b.load_imm(X9, 0xFFF7_F7FF);
+            b.emit(and_reg(X9, X20, X9));
+            b.load_imm(X0, 0xFFFF_FFFF_FFFF_FFEA); // -EINVAL
+            b.cbnz(X9, failed);
+            b.emit(mov_reg(X0, X19));
             b.call_import(IMP_PIPE);
-            check_posix_error(&mut b);
-            b.emit(ldp_post(FP, LR, SP, 2));
-            b.emit(RET);
+            check_int_error(&mut b);
+            b.cbnz(X0, failed);
+            b.emit(ldr_uoff(Width::B32, X21, X19, 0));
+            apply_descriptor_flags(&mut b, X21, X20);
+            b.emit(ldr_uoff(Width::B32, X21, X19, 1));
+            apply_descriptor_flags(&mut b, X21, X20);
+            b.emit(movz(X0, 0, 0));
+            b.bind(failed);
+            leave(&mut b);
         }
         CallKind::Accept(has_flags) => {
             // Darwin's new socket copies O_NONBLOCK from the one that listens, and Linux's doesn't.
