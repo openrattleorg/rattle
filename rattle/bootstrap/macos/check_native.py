@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import os
 import signal
+import socket
 import subprocess as sp
 import tempfile
 
@@ -168,7 +169,7 @@ def closes_on_exec(process, descriptor):
 
 
 def check_descriptors(compiler, folder, args):
-    """Whether pipes and accepted sockets are closed in a program that the process starts."""
+    """Whether pipes, socket pairs and accepted sockets are closed on exec."""
     source = 'descriptors/src/main.rt'
     built, binary = build(compiler, folder, source, '--target', 'arm64-macos', *args)
     if built.returncode != 0:
@@ -181,8 +182,8 @@ def check_descriptors(compiler, folder, args):
             status = run.wait(timeout=10)
         except sp.TimeoutExpired:
             run.kill()
-            status = 'a read of an empty pipe waits'
-    if (status, closed, kept) != (0, [True] * 5, [False] * 2):
+            status = 'a read of an empty pipe or socket waits'
+    if (status, closed, kept) != (0, [True] * 7, [False] * 4):
         raise SystemExit(f'{source} {args}: status {status}, closed {closed}, kept {kept}')
     print(f'{source} {args[0]} OK', flush=True)
 
@@ -289,6 +290,8 @@ def main():
             for source, expected in PROGRAMS.items():
                 check_program(compiler, Path(temp), args, source, expected)
             check_extremes(compiler, Path(temp), args)
+            check_program(compiler, Path(temp), args, 'multicast/src/main.rt', 42,
+                          str(socket.if_nametoindex('lo0')))
             check_descriptors(compiler, Path(temp), args)
             check_many_threads(compiler, Path(temp), args)
             check_system_calls(compiler, Path(temp), args)

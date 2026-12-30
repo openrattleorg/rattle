@@ -1,0 +1,110 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Round-trip multicast options and join and leave groups on the loopback interface.
+
+use std::os::linux;
+use std::process::ExitCode;
+
+const EINVAL: isize = -22;
+const IPV4: u32 = 0;
+const IPV6: u32 = 41;
+
+/// Check IPv4 multicast options and join and leave a group on loopback.
+fn ipv4() -> Result<(), u8> {
+    let socket = linux::socket(2, 2, 0);
+    if socket < 0 { return Err(1); }
+    let fd = socket as u32;
+    // Use the short Linux form for TTL and a four-byte boolean whose low byte is zero.
+    if linux::setsockopt_ip_multicast_ttl(fd, IPV4, 33, Some(&[173]), 1) != 0
+        || linux::setsockopt_ip_multicast_loop(fd, IPV4, 34, Some(&[0, 0, 0, 0]), 4) != 0
+    { return Err(2); }
+    let mut value = [0xa5u8; 128];
+    let mut size = [128u8, 0, 0, 0];
+    if linux::getsockopt_ip_multicast_ttl(fd, IPV4, 33, &mut value, &mut size) != 0
+        || size != [4, 0, 0, 0] || &value[..5] != &[173, 0, 0, 0, 0xa5]
+    { return Err(3); }
+    size = [128, 0, 0, 0];
+    if linux::getsockopt_ip_multicast_loop(fd, IPV4, 34, &mut value, &mut size) != 0
+        || size != [4, 0, 0, 0] || &value[..4] != &[0; 4]
+    { return Err(4); }
+    if linux::setsockopt_ip_multicast_loop(fd, IPV4, 34, Some(&[0, 1, 0, 0, 0xa5]), 5) != 0 {
+        return Err(5);
+    }
+    value = [0xa5; 128];
+    size = [3, 0, 0, 0];
+    if linux::getsockopt_ip_multicast_loop(fd, IPV4, 34, &mut value, &mut size) != 0
+        || size != [1, 0, 0, 0] || &value[..2] != &[1, 0xa5]
+    { return Err(6); }
+    if linux::setsockopt_ip_multicast_ttl(fd, IPV4, 33, Some(&[0, 1, 0, 0]), 4) != EINVAL
+        || linux::setsockopt_ip_multicast_ttl(fd, IPV4, 33, Some(&[255; 4]), 4) != 0
+    { return Err(7); }
+    size = [128, 0, 0, 0];
+    if linux::getsockopt_ip_multicast_ttl(fd, IPV4, 33, &mut value, &mut size) != 0
+        || size != [4, 0, 0, 0] || &value[..4] != &[1, 0, 0, 0]
+    { return Err(8); }
+
+    let request = [239u8, 255, 42, 19, 127, 0, 0, 1, 0, 0, 0, 0];
+    if linux::setsockopt_ip_add_membership(fd, IPV4, 35, Some(&request[..7]), 7) != EINVAL {
+        return Err(9);
+    }
+    let mut indexed = request;
+    indexed[8] = 1;
+    if linux::setsockopt_ip_add_membership(fd, IPV4, 35, Some(&indexed), 12) != EINVAL {
+        return Err(10);
+    }
+    for length in [8, 12] {
+        if linux::setsockopt_ip_add_membership(fd, IPV4, 35, Some(&request[..length]), length as u32) != 0 {
+            return Err(11);
+        }
+        if linux::setsockopt_ip_drop_membership(fd, IPV4, 36, Some(&request[..8]), 8) != 0 {
+            return Err(12);
+        }
+    }
+    Ok(())
+}
+
+/// Check IPv6 multicast loopback and group membership on the given interface.
+fn ipv6(loopback: u32) -> Result<(), u8> {
+    let socket = linux::socket(10, 2, 0);
+    if socket < 0 { return Err(13); }
+    let fd = socket as u32;
+    if linux::setsockopt_ipv6_multicast_loop(fd, IPV6, 19, Some(&[1]), 1) != EINVAL
+        || linux::setsockopt_ipv6_multicast_loop(fd, IPV6, 19, Some(&[2, 0, 0, 0]), 4) != EINVAL
+    { return Err(14); }
+    for enabled in [0u8, 1] {
+        if linux::setsockopt_ipv6_multicast_loop(fd, IPV6, 19, Some(&[enabled, 0, 0, 0, 0xa5]), 5) != 0 {
+            return Err(15);
+        }
+        let mut value = [0xa5u8; 128];
+        let mut size = [128u8, 0, 0, 0];
+        if linux::getsockopt_ipv6_multicast_loop(fd, IPV6, 19, &mut value, &mut size) != 0
+            || size != [4, 0, 0, 0] || &value[..5] != &[enabled, 0, 0, 0, 0xa5]
+        { return Err(16); }
+    }
+
+    let [a, b, c, d] = loopback.to_le_bytes();
+    // ff02::114 on lo0, with a trailing byte to exercise Linux's minimum-length rule.
+    let request = [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x14, a, b, c, d, 0xa5];
+    if linux::setsockopt_ipv6_add_membership(fd, IPV6, 20, Some(&request[..19]), 19) != EINVAL {
+        return Err(17);
+    }
+    for _ in 0..2 {
+        if linux::setsockopt_ipv6_add_membership(fd, IPV6, 20, Some(&request), 21) != 0 {
+            return Err(18);
+        }
+        if linux::setsockopt_ipv6_drop_membership(fd, IPV6, 21, Some(&request[..20]), 20) != 0 {
+            return Err(19);
+        }
+    }
+    Ok(())
+}
+
+/// Run both multicast checks using the loopback interface index from the command line.
+fn main() -> ExitCode {
+    let loopback = std::env::args().nth(1).unwrap().parse::<u32>().unwrap();
+    ExitCode::from(match ipv4().and_then(|()| ipv6(loopback)) {
+        Ok(()) => 42,
+        Err(check) => check,
+    })
+}

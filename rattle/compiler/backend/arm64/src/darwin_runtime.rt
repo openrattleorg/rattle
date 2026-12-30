@@ -475,15 +475,17 @@ fn emit_translate_stat_buf(b: &mut CodeBuf) {
     b.emit(str_uoff(Width::B64, X9, X20, 14)); // st_ctime_nsec
 }
 
-/// The flags of a message in the register, which Darwin numbers in its own way. A flag that it doesn't have is
-/// left out: MSG_NOSIGNAL is one, and a program ignores SIGPIPE from its start.
-fn map_message_flags(b: &mut CodeBuf, flags: u32) {
+/// The flags of a message in the register, which Darwin numbers in its own way. MSG_NOSIGNAL is left out: a program
+/// ignores SIGPIPE from its start, and not every version of macOS has the flag.
+fn map_message_flags(b: &mut CodeBuf, flags: u32, sending: bool) {
     b.emit(mov_reg(X9, flags));
-    b.emit(movz(X11, 3, 0));
-    b.emit(and_reg(X10, X9, X11)); // MSG_OOB and MSG_PEEK
-    map_flag(b, 0x40, 0x80);  // MSG_DONTWAIT
+    b.emit(movz(X11, if sending { 5 } else { 3 }, 0));
+    b.emit(and_reg(X10, X9, X11)); // MSG_OOB and either MSG_DONTROUTE or MSG_PEEK
     map_flag(b, 0x80, 0x8);   // MSG_EOR
-    map_flag(b, 0x100, 0x40); // MSG_WAITALL
+    if !sending {
+        map_flag(b, 0x40, 0x80);  // MSG_DONTWAIT
+        map_flag(b, 0x100, 0x40); // MSG_WAITALL
+    }
     b.emit(mov_reg(flags, X10));
 }
 
@@ -566,6 +568,323 @@ fn leave(b: &mut CodeBuf) {
     b.emit(ldp_off(X19, X20, SP, 2));
     b.emit(ldp_post(FP, LR, SP, 6));
     b.emit(RET);
+}
+
+/// Make the pair on the stack until both ends have the requested flags.
+fn emit_socketpair(b: &mut CodeBuf) {
+    let domain = b.new_label();
+    let ready = b.new_label();
+    let done = b.new_label();
+
+    enter(b);
+    b.emit(sub_imm(SP, SP, 16));
+    b.emit(mov_reg(X19, X3));
+    b.emit(uxt(Width::B32, X20, X1));
+    b.load_imm(X9, 0xFFF7_F7F0); // all but Linux SOCK_TYPE_MASK, SOCK_NONBLOCK, SOCK_CLOEXEC
+    b.emit(and_reg(X9, X20, X9));
+    let valid_type = b.new_label();
+    b.cbz(X9, valid_type);
+    b.emit(movn(X0, 21, 0)); // -EINVAL
+    b.b(done);
+    b.bind(valid_type);
+
+    // The typed arguments are C ints. AF_INET6 is 10 on Linux and 30 on Darwin.
+    b.emit(uxt(Width::B32, X0, X0));
+    b.emit(cmp_imm(X0, 10));
+    b.b_cond(Cond::Ne, domain);
+    b.emit(movz(X0, 30, 0));
+    b.bind(domain);
+    b.emit(movz(X9, 0xf, 0));
+    b.emit(and_reg(X1, X20, X9));
+    b.emit(mov_sp(X3, SP));
+    b.call_import(IMP_SOCKETPAIR);
+    check_int_error(b);
+    b.cbnz(X0, done);
+    b.emit(ldr_uoff(Width::B32, X21, SP, 0));
+    b.emit(ldr_uoff(Width::B32, X22, SP, 1));
+    b.emit(lsr_imm(X9, X20, 4));
+    b.cbz(X9, ready);
+    finish_pair(b);
+    b.cbnz(X0, done);
+    b.bind(ready);
+    b.emit(str_uoff(Width::B32, X21, X19, 0));
+    b.emit(str_uoff(Width::B32, X22, X19, 1));
+    b.bind(done);
+    b.emit(add_imm(SP, SP, 16));
+    leave(b);
+}
+
+/// Fetch a complete Darwin value before copying back the Linux-sized result.
+fn emit_getsockopt(b: &mut CodeBuf, level: u32, optname: u32, value: SockoptValue) {
+    let invalid = b.new_label();
+    let sized = b.new_label();
+    let done = b.new_label();
+    let native_size = match value {
+        SockoptValue::Timeval => 16,
+        SockoptValue::Ipv4Byte => 1,
+        _ => 4,
+    };
+    let linux_size = match value {
+        SockoptValue::Timeval => 16,
+        _ => 4,
+    };
+    enter(b);
+    b.emit(sub_imm(SP, SP, 32));
+    b.emit(mov_reg(X19, X3));
+    b.emit(mov_reg(X20, X4));
+    b.emit(ldr_uoff(Width::B32, X21, X20, 0));
+    b.emit(sxt(Width::B32, X21, X21));
+    b.emit(cmp_imm(X21, 0));
+    b.b_cond(Cond::Lt, invalid);
+
+    b.emit(movz(X1, level, 0));
+    b.emit(movz(X2, optname, 0));
+    b.emit(mov_sp(X3, SP));
+    b.emit(add_imm(X4, SP, 16));
+    b.emit(movz(X9, native_size, 0));
+    b.emit(str_uoff(Width::B32, X9, X4, 0));
+    b.call_import(IMP_GETSOCKOPT);
+    check_int_error(b);
+    b.cbnz(X0, done);
+    b.emit(ldr_uoff(Width::B32, X9, SP, 4));
+    b.emit(cmp_imm(X9, native_size));
+    b.b_cond(Cond::Ne, invalid);
+
+    match value {
+        SockoptValue::Timeval => {
+            // Darwin writes an i32 at offset 8. Linux wants an i64 there.
+            b.emit(ldr_uoff(Width::B32, X9, SP, 2));
+            b.emit(sxt(Width::B32, X9, X9));
+            b.emit(str_uoff(Width::B64, X9, SP, 1));
+        }
+        SockoptValue::Truth => {
+            // Darwin can return the option bit, where Linux returns 0 or 1.
+            b.emit(ldr_uoff(Width::B32, X9, SP, 0));
+            b.emit(cmp_imm(X9, 0));
+            b.emit(cset(X9, Cond::Ne));
+            b.emit(str_uoff(Width::B32, X9, SP, 0));
+        }
+        SockoptValue::Ipv4Byte => {
+            b.emit(ldr_uoff(Width::B8, X9, SP, 0));
+            b.emit(str_uoff(Width::B32, X9, SP, 0));
+        }
+        SockoptValue::Ipv4Int => {}
+    }
+
+    b.emit(cmp_imm(X21, linux_size));
+    let full = b.new_label();
+    b.b_cond(Cond::Hs, full);
+    if matches!(value, SockoptValue::Ipv4Int | SockoptValue::Ipv4Byte) {
+        // Linux returns a single byte for a short IPv4 result if it fits.
+        b.cbz(X21, sized);
+        b.emit(ldr_uoff(Width::B32, X9, SP, 0));
+        b.emit(cmp_imm(X9, 255));
+        b.b_cond(Cond::Hi, sized);
+        b.emit(movz(X21, 1, 0));
+    }
+    b.b(sized);
+    b.bind(full);
+    b.emit(movz(X21, linux_size, 0));
+    b.bind(sized);
+    b.emit(str_uoff(Width::B32, X21, X20, 0));
+    b.emit(mov_sp(X11, SP));
+    b.emit_memcpy_up(X19, X11, X21);
+    b.b(done);
+
+    b.bind(invalid);
+    b.emit(movn(X0, 21, 0)); // -EINVAL
+    b.bind(done);
+    b.emit(add_imm(SP, SP, 32));
+    leave(b);
+}
+
+/// Linux requires at least 16 bytes. Darwin has a 32-bit microsecond field and four padding bytes.
+fn emit_set_sockopt_timeval(b: &mut CodeBuf, optname: u32) {
+    let invalid = b.new_label();
+    let bad_usec = b.new_label();
+    let done = b.new_label();
+    enter(b);
+    b.emit(sub_imm(SP, SP, 16));
+    b.emit(sxt(Width::B32, X4, X4));
+    b.emit(cmp_imm(X4, 16));
+    b.b_cond(Cond::Lt, invalid);
+    b.emit(ldr_uoff(Width::B64, X9, X3, 0));
+    b.emit(ldr_uoff(Width::B64, X10, X3, 1));
+    b.load_imm(X11, 1_000_000);
+    b.emit(cmp_reg(X10, X11));
+    b.b_cond(Cond::Hs, bad_usec);
+    b.emit(cmp_imm(X9, 0));
+    b.b_cond(Cond::Lt, invalid); // Darwin cannot express Linux's immediate timeout.
+    b.emit(stp_off(X9, X10, SP, 0));
+    b.emit(movz(X1, 0xffff, 0));
+    b.emit(movz(X2, optname, 0));
+    b.emit(mov_sp(X3, SP));
+    b.emit(movz(X4, 16, 0));
+    b.call_import(IMP_SETSOCKOPT);
+    check_int_error(b);
+    b.b(done);
+    b.bind(invalid);
+    b.emit(movn(X0, 21, 0)); // -EINVAL
+    b.b(done);
+    b.bind(bad_usec);
+    b.emit(movn(X0, 32, 0)); // -EDOM
+    b.bind(done);
+    b.emit(add_imm(SP, SP, 16));
+    leave(b);
+}
+
+/// Linux reads an int from a buffer of at least four bytes, or a byte from a shorter one.
+fn emit_ipv4_int(b: &mut CodeBuf, no_value: usize) {
+    let byte = b.new_label();
+    let done = b.new_label();
+    b.emit(sxt(Width::B32, X4, X4));
+    b.emit(cmp_imm(X4, 1));
+    b.b_cond(Cond::Lt, no_value);
+    b.emit(cmp_imm(X4, 4));
+    b.b_cond(Cond::Lo, byte);
+    b.emit(ldr_uoff(Width::B32, X9, X3, 0));
+    b.b(done);
+    b.bind(byte);
+    b.emit(ldr_uoff(Width::B8, X9, X3, 0));
+    b.bind(done);
+}
+
+/// Set the IPv4 unicast time to live, using the host default when Linux passes -1.
+fn emit_set_ip_ttl(b: &mut CodeBuf) {
+    let invalid = b.new_label();
+    let host_default = b.new_label();
+    let call = b.new_label();
+    let done = b.new_label();
+    enter(b);
+    b.emit(sub_imm(SP, SP, 32));
+    b.emit(mov_reg(X19, X0));
+    emit_ipv4_int(b, invalid);
+    b.load_imm(X10, 0xffff_ffff);
+    b.emit(cmp_reg(X9, X10));
+    b.b_cond(Cond::Eq, host_default);
+    b.cbz(X9, invalid);
+    b.emit(cmp_imm(X9, 255));
+    b.b_cond(Cond::Hi, invalid);
+    b.emit(str_uoff(Width::B32, X9, SP, 0));
+    b.b(call);
+
+    b.bind(host_default);
+    // -1 restores the host's default. sysctlbyname takes a size_t length.
+    b.load_imm(X9, 0x7465_6e69_2e74_656e); // "net.inet"
+    b.load_imm(X10, 0x006c_7474_2e70_692e); // ".ip.ttl\0"
+    b.emit(stp_off(X9, X10, SP, 2));
+    b.emit(add_imm(X0, SP, 16));
+    b.emit(mov_sp(X1, SP));
+    b.emit(add_imm(X2, SP, 8));
+    b.emit(movz(X9, 4, 0));
+    b.emit(str_uoff(Width::B64, X9, X2, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    b.call_import(IMP_SYSCTLBYNAME);
+    check_int_error(b);
+    b.cbnz(X0, done);
+    b.emit(ldr_uoff(Width::B64, X9, SP, 1));
+    b.emit(cmp_imm(X9, 4));
+    b.b_cond(Cond::Ne, invalid);
+
+    b.bind(call);
+    b.emit(mov_reg(X0, X19));
+    b.emit(movz(X1, 0, 0)); // IPPROTO_IP
+    b.emit(movz(X2, 4, 0)); // IP_TTL
+    b.emit(mov_sp(X3, SP));
+    b.emit(movz(X4, 4, 0));
+    b.call_import(IMP_SETSOCKOPT);
+    check_int_error(b);
+    b.b(done);
+
+    b.bind(invalid);
+    b.emit(movn(X0, 21, 0)); // -EINVAL
+    b.bind(done);
+    b.emit(add_imm(SP, SP, 32));
+    leave(b);
+}
+
+/// Darwin takes one byte for IPv4 multicast TTL and loopback.
+fn emit_set_multicast_v4(b: &mut CodeBuf, optname: u32, is_loop: bool) {
+    let invalid = b.new_label();
+    let done = b.new_label();
+    enter(b);
+    b.emit(sub_imm(SP, SP, 16));
+    emit_ipv4_int(b, invalid);
+    if is_loop {
+        b.emit(cmp_imm(X9, 0));
+        b.emit(cset(X9, Cond::Ne));
+    } else {
+        let ready = b.new_label();
+        b.load_imm(X10, 0xffff_ffff);
+        b.emit(cmp_reg(X9, X10));
+        b.b_cond(Cond::Ne, ready);
+        b.emit(movz(X9, 1, 0)); // Linux multicast TTL default
+        b.bind(ready);
+        b.emit(cmp_imm(X9, 255));
+        b.b_cond(Cond::Hi, invalid);
+    }
+    b.emit(str_uoff(Width::B8, X9, SP, 0));
+    b.emit(movz(X1, 0, 0));
+    b.emit(movz(X2, optname, 0));
+    b.emit(mov_sp(X3, SP));
+    b.emit(movz(X4, 1, 0));
+    b.call_import(IMP_SETSOCKOPT);
+    check_int_error(b);
+    b.b(done);
+    b.bind(invalid);
+    b.emit(movn(X0, 21, 0)); // -EINVAL
+    b.bind(done);
+    b.emit(add_imm(SP, SP, 16));
+    leave(b);
+}
+
+/// Set whether the host receives its own outgoing IPv6 multicast packets.
+fn emit_set_multicast_v6_loop(b: &mut CodeBuf) {
+    let invalid = b.new_label();
+    enter(b);
+    b.emit(sxt(Width::B32, X4, X4));
+    b.emit(cmp_imm(X4, 4));
+    b.b_cond(Cond::Lt, invalid);
+    b.emit(ldr_uoff(Width::B32, X9, X3, 0));
+    b.emit(cmp_imm(X9, 1));
+    b.b_cond(Cond::Hi, invalid);
+    b.emit(movz(X1, 41, 0)); // IPPROTO_IPV6
+    b.emit(movz(X2, 11, 0)); // IPV6_MULTICAST_LOOP
+    b.emit(movz(X4, 4, 0));
+    b.call_import(IMP_SETSOCKOPT);
+    check_int_error(b);
+    leave(b);
+    b.bind(invalid);
+    b.emit(movn(X0, 21, 0)); // -EINVAL
+    leave(b);
+}
+
+/// Join or leave a multicast group using the request layout Darwin expects.
+fn emit_set_membership(b: &mut CodeBuf, level: u32, optname: u32, size: u32) {
+    let sized = b.new_label();
+    let invalid = b.new_label();
+    enter(b);
+    b.emit(sxt(Width::B32, X4, X4));
+    b.emit(cmp_imm(X4, size));
+    b.b_cond(Cond::Lt, invalid);
+    if size == 8 {
+        // Linux uses ip_mreqn from 12 bytes onward. Darwin's ip_mreq has no interface index.
+        b.emit(cmp_imm(X4, 12));
+        b.b_cond(Cond::Lo, sized);
+        b.emit(ldr_uoff(Width::B32, X9, X3, 2));
+        b.cbnz(X9, invalid);
+    }
+    b.bind(sized);
+    b.emit(movz(X1, level, 0));
+    b.emit(movz(X2, optname, 0));
+    b.emit(movz(X4, size, 0));
+    b.call_import(IMP_SETSOCKOPT);
+    check_int_error(b);
+    leave(b);
+    b.bind(invalid);
+    b.emit(movn(X0, 21, 0)); // -EINVAL
+    leave(b);
 }
 
 /// Calls the import, and gives the address that it writes Linux's form.
@@ -1051,6 +1370,13 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             b.emit(add_imm(SP, SP, 32));
             b.emit(RET);
         }
+        CallKind::Socketpair => emit_socketpair(&mut b),
+        CallKind::Getsockopt(level, optname, value) => emit_getsockopt(&mut b, level, optname, value),
+        CallKind::SetsockoptTimeval(optname) => emit_set_sockopt_timeval(&mut b, optname),
+        CallKind::SetIpTtl => emit_set_ip_ttl(&mut b),
+        CallKind::SetMulticastV4(optname, is_loop) => emit_set_multicast_v4(&mut b, optname, is_loop),
+        CallKind::SetMulticastV6Loop => emit_set_multicast_v6_loop(&mut b),
+        CallKind::SetMembership(level, optname, size) => emit_set_membership(&mut b, level, optname, size),
         CallKind::GetsockoptError(level, optname) => {
             let negative_length = b.new_label();
             let probe_descriptor = b.new_label();
@@ -1208,6 +1534,19 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             let not_unix = b.new_label();
             let do_call = b.new_label();
 
+            if imp == IMP_SENDTO {
+                let supported = b.new_label();
+                // Do not pass unsupported Linux flags to Darwin under a different meaning.
+                // Nor DONTWAIT: Darwin heeds it only when it receives, so the call could wait forever.
+                b.load_imm(X9, 0xFFFF_BF7A); // all but OOB, DONTROUTE, EOR, NOSIGNAL
+                b.emit(and_reg(X9, X3, X9));
+                b.cbz(X9, supported);
+                b.emit(movn(X0, 94, 0)); // -EOPNOTSUPP
+                b.emit(RET);
+                b.bind(supported);
+                map_message_flags(&mut b, X3, true);
+            }
+
             b.emit(sub_imm(SP, SP, 160));
             b.emit(stp_off(FP, LR, SP, 16));
 
@@ -1279,7 +1618,7 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
         }
         CallKind::SockaddrResult(imp, addr, len) => {
             if imp == IMP_RECVFROM {
-                map_message_flags(&mut b, X3);
+                map_message_flags(&mut b, X3, false);
             }
             emit_sockaddr_result(&mut b, imp, addr, len);
             b.emit(RET);
@@ -1288,7 +1627,7 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             // Darwin reads a length even where there is no address.
             b.emit(stp_pre(FP, LR, SP, -2));
             b.emit(mov_sp(FP, SP));
-            map_message_flags(&mut b, X3);
+            map_message_flags(&mut b, X3, false);
             b.emit(movz(X4, 0, 0));
             b.emit(movz(X5, 0, 0));
             b.call_import(IMP_RECVFROM);

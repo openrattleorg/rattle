@@ -87,7 +87,7 @@ mkdir -p build/ray_tracer
 |---|---|---|
 | **Self-Hosted Compiler (`build/rattle`)** | Native `arm64` | Full 210-crate Rattle CLI (`build`, `interface`, `codegen-interface`, `mir`, `shims`, `interpret`, `logic`, `contracts`, `theorem`, `typing`, `verdict`, `arm64-link`). Defaults to `--target arm64-macos` while preserving upstream `--target x86_64-linux` ELF cross-compilation. |
 | **ARM64 Linux Target (`--target aarch64-linux`)** | Cross-compiled | Static-PIE ELF with no libc, ARMv8.0-A baseline (Raspberry Pi, AWS Graviton), contributed by [Daniel Morris](https://github.com/danieljohnmorris). Foreign functions are not supported yet, and the compiler itself does not run on Linux. |
-| **Pure-Rattle ARM64 Mach-O Backend ([`compiler/backend/arm64/`](../../compiler/backend/arm64/))** | Native `arm64` | A `#![never_panics]` crate, in which only `target.rt` knows the differences between macOS and Linux: direct AArch64 ISA encoding, 8–128-bit & wide/carrying/saturating/atomic/SIMD/float ops, 80 `libSystem.B.dylib` imports, Darwin AAPCS64 FFI adapters, deterministic 16 KiB Mach-O + `LC_DYLD_CHAINED_FIXUPS` + `LC_UUID` + embedded SHA-256 ad-hoc `LC_CODE_SIGNATURE` (`CS_ADHOC \| CS_LINKER_SIGNED`). |
+| **Pure-Rattle ARM64 Mach-O Backend ([`compiler/backend/arm64/`](../../compiler/backend/arm64/))** | Native `arm64` | A `#![never_panics]` crate, in which only `target.rt` knows the differences between macOS and Linux: direct AArch64 ISA encoding, 8–128-bit & wide/carrying/saturating/atomic/SIMD/float ops, 83 `libSystem.B.dylib` imports, Darwin AAPCS64 FFI adapters, deterministic 16 KiB Mach-O + `LC_DYLD_CHAINED_FIXUPS` + `LC_UUID` + embedded SHA-256 ad-hoc `LC_CODE_SIGNATURE` (`CS_ADHOC \| CS_LINKER_SIGNED`). |
 | **Embedded AnTT Formal Prover (`build/libantt_facade.dylib`)** | Native `arm64` | Native `aarch64-apple-darwin` dynamic library exporting all 141 `_rattle_shim_*` symbols (`@loader_path/libantt_facade.dylib`). Checks all 42 formal AnTT logic libraries in ~5s, proves contracts/theorems in <1s, rejects false contracts with counterexamples, and writes signed Mach-O or ELF programs via `verdict`. An ARM64 verdict covers the program at the MIR level; no theorem covers the ARM64 code made from it, and `verdict` prints a note that says so. |
 | **Standalone AnTT & its `proved` Kernel (`antt/`)** | Native `arm64` | Builds and runs on macOS with no change from this port. [`raw.rs`](../../../antt/kernels/proved/store/src/raw.rs) already translates Linux's `mmap` flags and `madvise` advice for macOS, and pages it gives back read as zero. |
 | **Stage 0 Formal Backend (`RattleMacOS`, [`src/`](src/))** | Not verified as a whole | 19 pure-AnTT modules. The 19 theorems in [`src/Proofs.antt`](src/Proofs.antt) are small facts: the sizes of some code sequences, the encodings of seven instructions, that inverting a condition twice gives it back, and the page layout of the Mach-O file, some of it for one sample. None says that the code made from a program is right. `antt check` checks them in the self-test, and `rattle-macos verify` rechecks one with `antt-core --kernel proved` (no axioms are used). |
@@ -98,17 +98,19 @@ mkdir -p build/ray_tracer
 
 Rattle's runtime names 309 Linux system calls ([`calls.rt`](../../compiler/backend/runtime/src/calls.rt)). `lookup_syscall` in [`darwin.rt`](../../compiler/backend/arm64/src/darwin.rt) says what becomes of each of them on a Mac:
 
-* **Mapped**: 82 of them reach `libSystem`.
+* **Mapped**: 99 of them reach `libSystem`.
 * **Absent**: 2 of them (`copy_file_range` and `statx`) return "Function not implemented" (`ENOSYS`), and `std` goes on without them.
-* **Refused**: a program that can reach one of the other 225 isn't built. The error names each such call and says why. Code that the program can't reach doesn't count.
+* **Refused**: a program that can reach one of the other 208 isn't built. The error names each such call and says why. Code that the program can't reach doesn't count.
 
 So a program that uses one of these parts of `std` isn't built for a Mac yet:
 
-* **Sockets**: socket pairs, time to live, multicast, and reading an option such as `nodelay` or a timeout.
+* **Sockets**: reading keepalive or buffer sizes, setting or reading linger, and setting or reading IPv6 hop limits.
 * **Files**: duplicating a descriptor (`try_clone`), `symlink`, extended metadata, changing the owner, setting times, and asking whether a descriptor is a terminal.
 * **`std::os::linux` and signals**: signal descriptors, `io_uring`, `fork`, `execve`, `wait4`, and mapping a file into memory.
 
-macOS has no `accept4` and no `pipe2`. A new connection and the ends of a pipe get their close-on-exec flag just after they are made, so a process that another thread starts in between inherits them. `pipe2` takes no other flag than close-on-exec and non-blocking: with `O_DIRECT` it gives `EINVAL`.
+macOS applies close-on-exec just after creating an accepted socket, a pipe or a socket pair. A process that another thread starts in between can inherit the descriptors. For `pipe2` and `socketpair`, the supported flags are close-on-exec and non-blocking. Other flags give `EINVAL`.
+
+IPv4 multicast membership takes an interface address. The Linux `ip_mreqn` form with a nonzero interface index gives `EINVAL`. IPv6 membership takes an interface index. Negative socket timeouts give `EINVAL`. On `sendto`, unsupported Linux message flags give `EOPNOTSUPP`. `MSG_DONTWAIT` is one of them, since macOS heeds it only when it receives: make the socket non-blocking.
 
 Receiving into an empty buffer doesn't wait on macOS: it returns 0 at once, also when no datagram has come yet. On Linux it waits for one and uses it up.
 

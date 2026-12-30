@@ -1,8 +1,9 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-//! Makes pipes and a connection, with and without flags. It prints the descriptors that a program started from here
-//! doesn't get, and then those that it does, and waits until its input ends. check_native.py asks the system.
+//! Makes pipes, socket pairs and a connection, with and without flags. It prints the descriptors that a program
+//! started from here doesn't get, and then those that it does, and waits until its input ends. check_native.py asks
+//! the system.
 
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -15,14 +16,28 @@ const O_CLOEXEC: u32 = 0x80000;
 const EAGAIN: isize = -11;
 const EINVAL: isize = -22;
 
+/// Decode two descriptors from the eight bytes written by the system call.
+fn descriptors(ends: [u8; 8]) -> [u32; 2] {
+    let number = |at: usize| u32::from_le_bytes([ends[at], ends[at + 1], ends[at + 2], ends[at + 3]]);
+    [number(0), number(4)]
+}
+
 /// Create a pipe with the requested flags and return its two descriptors.
 fn pipe(flags: u32) -> Option<[u32; 2]> {
     let mut ends = [0u8; 8];
     if linux::pipe2(&mut ends, flags) != 0 {
         return None;
     }
-    let number = |at: usize| u32::from_le_bytes([ends[at], ends[at + 1], ends[at + 2], ends[at + 3]]);
-    Some([number(0), number(4)])
+    Some(descriptors(ends))
+}
+
+/// Create a Unix stream socket pair with the requested flags.
+fn pair(flags: u32) -> Option<[u32; 2]> {
+    let mut ends = [0u8; 8];
+    if linux::socketpair(1, 1 | flags, 0, &mut ends) != 0 {
+        return None;
+    }
+    Some(descriptors(ends))
 }
 
 /// Check that one end of the pipe can read what the other writes.
@@ -50,9 +65,31 @@ fn main() -> ExitCode {
     let _stream = listener.accept().unwrap();
     // The accepted connection has the next number.
     let accepted = both[1] + 3;
-    println!("{} {} {} {} {accepted}", closed[0], closed[1], both[0], both[1]);
-    println!("{} {}", plain[0], plain[1]);
+    let Some(pair_plain) = pair(0) else { return ExitCode::from(5); };
+    let Some(pair_both) = pair(O_CLOEXEC | O_NONBLOCK) else { return ExitCode::from(6); };
+    let mut bytes = [0u8; 4];
+    for [left, right] in [pair_plain, pair_both] {
+        if linux::write(left, b"left") != 4 || linux::read(right, &mut bytes) != 4 || &bytes != b"left"
+            || linux::write(right, b"back") != 4 || linux::read(left, &mut bytes) != 4 || &bytes != b"back"
+        {
+            return ExitCode::from(7);
+        }
+    }
+    let mut refused = [0xa5u8; 8];
+    if linux::socketpair(1, 1 | 0x4000_0000, 0, &mut refused) != EINVAL || refused != [0xa5; 8] {
+        return ExitCode::from(8);
+    }
+    println!("{} {} {} {} {accepted} {} {}", closed[0], closed[1], both[0], both[1], pair_both[0], pair_both[1]);
+    println!("{} {} {} {}", plain[0], plain[1], pair_plain[0], pair_plain[1]);
     let _ = std::io::stdin().read(&mut [0u8; 1]);
     // Nothing is in this pipe, and it doesn't wait.
-    ExitCode::from(if linux::read(both[0], &mut [0u8; 4]) == EAGAIN { 0 } else { 3 })
+    if linux::read(both[0], &mut bytes) != EAGAIN {
+        return ExitCode::from(3);
+    }
+    for end in pair_both {
+        if linux::read(end, &mut bytes) != EAGAIN {
+            return ExitCode::from(9);
+        }
+    }
+    ExitCode::from(0)
 }

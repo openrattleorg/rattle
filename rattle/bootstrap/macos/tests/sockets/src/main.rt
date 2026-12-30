@@ -62,6 +62,76 @@ fn check(family: u32, bytes: usize) -> u8 {
     size = [128, 0, 0, 0];
     if linux::recvfrom(receiver as u32, &mut data, 0, &mut seen, &mut size) != 4 { return 13; }
     if !has_family(&seen, &size, family, bytes) || data[3] != b'a' { return 14; }
+    // MSG_NOSIGNAL is what every program does here. MSG_DONTWAIT is refused, since macOS would wait.
+    if linux::sendto(client as u32, b"?", 0x4000, None, 0) != 1 { return 15; }
+    if linux::sendto(client as u32, b"?", 0x4000_0000, None, 0) != -95 { return 16; }
+    if linux::sendto(client as u32, b"?", 0x40, None, 0) != -95 { return 17; }
+    0
+}
+
+/// Check unicast socket options, including short buffers and invalid values.
+#[unconfined]
+fn options() -> u8 {
+    let tcp = linux::socket(2, STREAM, 0) as u32;
+    let udp = linux::socket(2, DATAGRAM, 0) as u32;
+    let mut value = [0xa5u8; 128];
+    let mut size = [128u8, 0, 0, 0];
+    if linux::setsockopt_nodelay(tcp, 6, 1, Some(&[1, 0, 0, 0]), 4) != 0
+        || linux::getsockopt_nodelay(tcp, 6, 1, &mut value, &mut size) != 0
+        || size != [4, 0, 0, 0] || &value[..5] != &[1, 0, 0, 0, 0xa5]
+    { return 21; }
+    value = [0xa5; 128];
+    size = [128, 0, 0, 0];
+    if linux::setsockopt_broadcast(udp, 1, 6, Some(&[1, 0, 0, 0]), 4) != 0
+        || linux::getsockopt_broadcast(udp, 1, 6, &mut value, &mut size) != 0
+        || size != [4, 0, 0, 0] || &value[..5] != &[1, 0, 0, 0, 0xa5]
+    { return 22; }
+
+    // Distinct seconds and microseconds catch swapped options and misplaced fields.
+    // The kernel can round the stored timeout to whole clock ticks.
+    let receive = [1, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x0d, 3, 0, 0, 0, 0, 0]; // 1.2 seconds
+    let send = [2, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x1a, 6, 0, 0, 0, 0, 0]; // 2.4 seconds
+    if linux::setsockopt_rcvtimeo(tcp, 1, 20, Some(&receive), 16) != 0
+        || linux::setsockopt_sndtimeo(tcp, 1, 21, Some(&send), 16) != 0
+    { return 23; }
+    value = [0xa5; 128];
+    size = [128, 0, 0, 0];
+    if linux::getsockopt_rcvtimeo(tcp, 1, 20, &mut value, &mut size) != 0
+        || size != [16, 0, 0, 0] || &value[..8] != &receive[..8]
+        || &value[12..17] != &[0, 0, 0, 0, 0xa5]
+    { return 24; }
+    let usec = u32::from_le_bytes([value[8], value[9], value[10], value[11]]);
+    if usec < 180_000 || usec > 220_000 { return 24; }
+    value = [0xa5; 128];
+    size = [12, 0, 0, 0];
+    if linux::getsockopt_sndtimeo(tcp, 1, 21, &mut value, &mut size) != 0
+        || size != [12, 0, 0, 0] || &value[..8] != &send[..8] || value[12] != 0xa5
+    { return 25; }
+    let usec = u32::from_le_bytes([value[8], value[9], value[10], value[11]]);
+    if usec < 380_000 || usec > 420_000 { return 25; }
+    let invalid_usec = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+    if linux::setsockopt_rcvtimeo(tcp, 1, 20, Some(&receive[..15]), 15) != -22
+        || linux::setsockopt_rcvtimeo(tcp, 1, 20, Some(&invalid_usec), 16) != -33
+    { return 31; }
+
+    value = [0xa5; 128];
+    size = [128, 0, 0, 0];
+    if linux::getsockopt_ip_ttl(udp, 0, 2, &mut value, &mut size) != 0 { return 26; }
+    let host_default = [value[0], value[1], value[2], value[3]];
+    let ttl = if host_default[0] == 47 { 53 } else { 47 };
+    if linux::setsockopt_ip_ttl(udp, 0, 2, Some(&[ttl, 0, 0, 0, 0xa5]), 5) != 0 { return 27; }
+    value = [0xa5; 128];
+    size = [3, 0, 0, 0];
+    if linux::getsockopt_ip_ttl(udp, 0, 2, &mut value, &mut size) != 0
+        || size != [1, 0, 0, 0] || &value[..2] != &[ttl, 0xa5]
+    { return 28; }
+    if linux::setsockopt_ip_ttl(udp, 0, 2, Some(&[0, 1, 0, 0]), 4) != -22
+        || linux::setsockopt_ip_ttl(udp, 0, 2, Some(&[255; 4]), 4) != 0
+    { return 29; }
+    size = [128, 0, 0, 0];
+    if linux::getsockopt_ip_ttl(udp, 0, 2, &mut value, &mut size) != 0
+        || size != [4, 0, 0, 0] || &value[..4] != &host_default[..]
+    { return 30; }
     0
 }
 
@@ -71,5 +141,7 @@ fn main() -> ExitCode {
     if ipv4 != 0 { return ExitCode::from(ipv4); }
     let ipv6 = check(10, 28);
     if ipv6 != 0 { return ExitCode::from(100 + ipv6); }
+    let option = options();
+    if option != 0 { return ExitCode::from(option); }
     ExitCode::from(42)
 }
