@@ -460,19 +460,22 @@ impl<'r, 'm> Reader<'r, 'm> {
         if let Some(said) = self.said.get(module) {
             return Ok(Rc::clone(said));
         }
-        let (built, src): (_, std::sync::Arc<str>) = match self.built_in(module) {
-            Some(src) => (false, src.into()),
+        let (built, src, path): (_, std::sync::Arc<str>, _) = match self.built_in(module) {
+            Some(src) => (false, src.into(), None),
             None if is_builtin_module(module) => {
                 return Err(format!("no native extension ships a module `{module}`"));
             }
             // (what stands round a leaf marked `syntax` comes here unchecked, and may be no module's name)
             None => match self.resolve.no_module(module) {
                 Some(why) => return Err(format!("module `{module}`: {why}")),
-                None => (self.resolve.read(module)).map(|it| (it.is_built(), it.src))?,
+                None => (self.resolve.read(module)).map(|it| (it.is_built(), it.src, it.path))?,
             },
         };
         let (toks, cst) = crate::parse_file_with(&src, self.stack, &self.resolve.plugins())
-            .map_err(|e| format!("{module}:{}", e.render(&src)))?;
+            .map_err(|mut e| {
+                crate::project::quote_nothing_through_a_link(&mut e.message, path.as_deref());
+                format!("{module}:{}", e.render(&src))
+            })?;
         let header = Header::of_cst(&src, &toks, &cst);
         let said = self.said((module, built), header, (&src, &toks, &cst));
         self.said.insert(module.to_string(), Rc::clone(&said));

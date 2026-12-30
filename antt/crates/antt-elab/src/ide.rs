@@ -948,7 +948,10 @@ fn analyze_in(
     let visible = |s: Span| antt_ide::Span::visible(text, s.start as usize, s.end as usize);
     let (project, found) = located(path, stack, resolver);
     let plugins = (found.as_ref()).map_or_else(|_| Default::default(), |(_, r)| r.plugins());
-    let mended = mended(text, &found, stack);
+    let mut mended = mended(text, &found, stack);
+    for e in mended.iter_mut().flat_map(|it| &mut it.errors) {
+        crate::project::quote_nothing_through_a_link(&mut e.message, Some(path));
+    }
     let written = text;
     let (text, unread, aside) = match &mended {
         Some(it) => (&*it.text, &it.errors[..], &it.aside[..]),

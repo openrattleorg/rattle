@@ -32,7 +32,9 @@ let mut out = gpu.buffer::<f32>(shape.c().elements())?;
 blas.sgemm(&shape, &a, &b, &mut out)?;
 ```
 
-Run `RATTLE_GPU_REQUIRE_BLAS=1 bash stack/test.sh gpu` to require the hardware test. Without that setting, a machine with no GPU or no cuBLAS can still run the other tests.
+Use `blas.gemm_f16(&shape, &a_bits, &b_bits, &mut out)?` with two `Buffer<u16>` inputs holding IEEE 754 binary16 bit patterns. It accumulates in FP32, overwrites the packed `Buffer<f32>` output and waits for the GPU. When the library lacks `cublasGemmEx`, this call returns `Error::BlasSymbol("cublasGemmEx")` and `sgemm` is still available.
+
+Run `RATTLE_GPU_REQUIRE_BLAS=1 bash stack/test.sh gpu` to require both hardware matrix products. Without that setting, the other tests still run when CUDA or cuBLAS is unavailable.
 
 ## Two machines
 

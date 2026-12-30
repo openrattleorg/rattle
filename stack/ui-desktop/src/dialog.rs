@@ -5,7 +5,7 @@
 //! the app's.
 //!
 //! Owns what a panel is asked for and the event that answers it. Never absorbs the panel itself, which is
-//! `foreign::panel`. macOS only for now; elsewhere the answer is `NotShown::NoWindow`.
+//! `foreign::panel`. There are real panels on macOS.
 
 use crate::native::{Permission, Plugin};
 use crate::windows::{Window, this};
@@ -93,6 +93,8 @@ fn clean(extensions: &[&str]) -> Vec<String> {
 /// Why there is no panel, and will be no event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotShown {
+    /// Linux only at present. File panels are unavailable on this system.
+    Unsupported,
     /// Not called from an app in a window, or this system has no panels here yet.
     NoWindow,
     /// The user has not answered the panel before it.
@@ -104,6 +106,7 @@ pub enum NotShown {
 impl std::fmt::Display for NotShown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Unsupported => "this desktop has no file panels yet",
             Self::NoWindow => "no window is open to show a panel over",
             Self::AlreadyOpen => "another panel is open",
             Self::BadEvent => "this is not a name for an event of the app",
@@ -124,7 +127,7 @@ impl Plugin for OpenFile {
             #[cfg(not(target_os = "macos"))]
             {
                 _ = (&self.message, &self.extensions, self.folders, self.many, window, answer);
-                Err(NotShown::NoWindow)
+                Err(no_panel())
             }
         })
     }
@@ -141,10 +144,19 @@ impl Plugin for SaveFile {
             #[cfg(not(target_os = "macos"))]
             {
                 _ = (&self.message, &self.extensions, &self.name, window, answer);
-                Err(NotShown::NoWindow)
+                Err(no_panel())
             }
         })
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn no_panel() -> NotShown {
+    #[cfg(target_os = "linux")]
+    if crate::webview::running() {
+        return NotShown::Unsupported;
+    }
+    NotShown::NoWindow
 }
 
 type Answer = Box<dyn FnOnce(Vec<String>)>;
@@ -189,7 +201,7 @@ fn system(window: Window, kind: foreign::panel::Kind<'_>, message: &str, extensi
 /// A window that is gone has nobody to tell.
 fn deliver(window: Window, script: &str) {
     #[cfg(target_os = "macos")]
-    foreign::webview::evaluate(window.id(), script);
+    crate::webview::evaluate(window.id(), script);
     #[cfg(not(target_os = "macos"))]
     let _ = (window, script);
 }

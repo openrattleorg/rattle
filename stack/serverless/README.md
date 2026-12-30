@@ -136,7 +136,8 @@ The tests send events in the form that AWS documents, also through Node.js and t
 | Limit | Meaning |
 |---|---|
 | A request body has at most 1 MiB, the limit of `server` | On Azure without forwarding, that is the whole JSON event |
-| An answer made from an event has at most 6 MiB | A larger one is a 500 |
+| An answer made from an event has at most 6 MiB | A larger one is a 500, except on Lambda |
+| On Lambda those 6 MiB are the whole JSON answer, headers included | Base64 makes a body that is not UTF-8 a third longer, so it has at most about 4.5 MiB. A larger answer goes to the invocation's `error` path |
 | At the edge an answer has at most 40 KB near the person and 1 MB near the origin, headers included | CloudFront takes no more |
 | A batch of CloudEvents is refused | Set the trigger to send one event per request |
 | JSON data inside a JSON CloudEvent is written anew, its numbers as 64-bit floats | A whole number over 2^53 can change; events with their attributes in headers keep every byte |

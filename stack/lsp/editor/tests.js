@@ -51,6 +51,7 @@ async function session(port) {
             registerDefinitionProvider: record("definition"),
             registerReferenceProvider: record("references"),
             registerCompletionItemProvider: record("completion"),
+            registerRenameProvider: record("rename"),
         },
         workspace: {
             isTrusted: false,
@@ -79,6 +80,10 @@ async function session(port) {
         CompletionList: plain("items", "isIncomplete"),
         Diagnostic: plain("range", "message", "severity"),
         DiagnosticRelatedInformation: plain("location", "message"),
+        WorkspaceEdit: class {
+            constructor() { this.edits = []; }
+            replace(file, where, newText) { this.edits.push({uri: file.toString(), range: Object.values(where), newText}); }
+        },
     };
     const load = Module._load;
     Module._load = (name, ...rest) => name === "vscode" ? vscode : load(name, ...rest);
@@ -99,11 +104,13 @@ async function session(port) {
         events.ChangeTextDocument.fire({document});
     };
     const at = {line: 2, character: 10};
-    const {hover, definition, references, completion} = {
+    const {hover, definition, references, completion, prepareRename, rename} = {
         hover: () => seen.providers.hover.provideHover(document, at),
         definition: () => seen.providers.definition.provideDefinition(document, at),
         references: (includeDeclaration) => seen.providers.references.provideReferences(document, at, {includeDeclaration}),
         completion: () => seen.providers.completion.provideCompletionItems(document, at),
+        prepareRename: (pos = at) => seen.providers.rename.prepareRename(document, pos),
+        rename: (newName, pos = at) => seen.providers.rename.provideRenameEdits(document, pos, newName),
     };
 
     // With no program there is only highlighting, and no complaint.
@@ -111,6 +118,8 @@ async function session(port) {
     await extension.activate({subscriptions: []});
     assert.match(seen.log, /rattle-lsp\.path is empty/);
     assert.equal(await hover(), null);
+    assert.equal(await prepareRename(), null);
+    assert.equal(await rename("run"), null);
     // The program is not started in a workspace that is not trusted.
     fs.writeFileSync("bridge", `#!/usr/bin/env node
         const it = require("node:net").connect(${port}, "127.0.0.1");
@@ -135,6 +144,27 @@ async function session(port) {
     ];
     assert.deepEqual((await references(false)).map(plainly), calls);
     assert.deepEqual((await references(true)).map(plainly), [place, ...calls]);
+    assert.deepEqual(Object.values(await prepareRename()), [2, 9, 2, 11]);
+    assert.deepEqual((await rename("run")).edits, [place, ...calls].map((it) => ({...it, newText: "run"})));
+    await assert.rejects(() => rename("f"), /already/);
+    await assert.rejects(() => prepareRename({line: 0, character: 0}), /.+/);
+    const savedDocuments = vscode.workspace.textDocuments;
+    let reads = 0;
+    Object.defineProperty(vscode.workspace, "textDocuments", {
+        configurable: true,
+        get: () => ++reads === 1
+            ? [document, other]
+            : [{...document, version: document.version + 1}, other],
+    });
+    try {
+        await assert.rejects(() => rename("run"), /changed/);
+    } finally {
+        Object.defineProperty(vscode.workspace, "textDocuments", {
+            configurable: true,
+            writable: true,
+            value: savedDocuments,
+        });
+    }
     assert.deepEqual(seen.completion, [".", ":"]);
     const offered = await completion();
     assert.equal(offered.isIncomplete, false);

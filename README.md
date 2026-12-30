@@ -1,5 +1,23 @@
 # Open Rattle: open source Rattle you can contribute to
 
+<!-- intro:start -->
+Open Rattle is the open source community fork of Rattle, a Rust-like programming language whose programs carry machine-checked proofs.
+<!-- intro:end -->
+
+<!-- languages:start -->
+English · [简体中文](docs/i18n/README.zh.md) · [繁體中文](docs/i18n/README.zh-tw.md) · [Español](docs/i18n/README.es.md) · [Português](docs/i18n/README.pt.md) · [हिन्दी](docs/i18n/README.hi.md) · [日本語](docs/i18n/README.ja.md) · [Deutsch](docs/i18n/README.de.md) · [Français](docs/i18n/README.fr.md) · [Русский](docs/i18n/README.ru.md) · [한국어](docs/i18n/README.ko.md) · [Bahasa Indonesia](docs/i18n/README.id.md) · [Tiếng Việt](docs/i18n/README.vi.md) · [Türkçe](docs/i18n/README.tr.md) · [العربية](docs/i18n/README.ar.md) · [Italiano](docs/i18n/README.it.md) · [Polski](docs/i18n/README.pl.md) · [বাংলা](docs/i18n/README.bn.md) · [Українська](docs/i18n/README.uk.md) · [Nederlands](docs/i18n/README.nl.md) · [🌐 +79](docs/i18n/README.md)
+<!-- languages:end -->
+
+<!-- sponsors:start -->
+**Sponsors:**
+
+<a href="https://github.com"><img src="site/sponsors/github.svg" alt="GitHub" width="320" height="88"></a><br>
+<a href="https://www.coderabbit.ai"><img src="site/sponsors/coderabbit.svg" alt="CodeRabbit" width="320" height="88"></a><br>
+<a href="https://latchkey.dev"><img src="site/sponsors/latchkey.svg" alt="Latchkey" width="320" height="88"></a><br>
+
+[Become a sponsor →](https://github.com/openrattleorg/rattle/issues/new?title=Sponsor+Open+Rattle)
+<!-- sponsors:end -->
+
 [![GitHub stars](https://img.shields.io/github/stars/openrattleorg/rattle?style=flat)](https://github.com/openrattleorg/rattle/stargazers) [![Contributors](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fopenrattleorg%2Fstats%2Fmain%2Fstats.json&query=%24.repo.contributors&label=contributors&color=c2410c)](https://github.com/openrattleorg/stats#readme) [![Commits ahead of upstream](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fopenrattleorg%2Fstats%2Fmain%2Fstats.json&query=%24.repo.ahead&label=commits%20ahead%20of%20upstream&color=c2410c)](https://github.com/openrattleorg/stats#readme) [![Merged pull requests](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fopenrattleorg%2Fstats%2Fmain%2Fstats.json&query=%24.repo.merged_prs&label=merged%20pull%20requests&color=c2410c)](https://github.com/openrattleorg/stats#readme) [![Website](https://img.shields.io/badge/web-openrattle.org-c2410c)](https://openrattle.org/)
 
 <p align="center">
@@ -440,6 +458,8 @@ See [Rattle's related work](rattle/RELATED_WORK.md), [AnTT's sources](antt/docs/
 ## Thanks
 
 Thank you to [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) and [Latchkey](https://latchkey.dev) for supporting Open Rattle.
+
+<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
 
 ## License
 

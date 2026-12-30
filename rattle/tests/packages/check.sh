@@ -79,7 +79,7 @@ zeros=$(printf '%064d' 0)
 again
 takes '@larger//larger:larger' bazel query @larger//...
 takes '@larger//larger_again:larger_again' bazel query @larger//...
-takes '  deps = ["@rattle//library/core:core", "@rattle//library/std:std", "@larger//larger:larger"],' \
+takes '  deps = ["@rattle//library/core:core", "@rattle//library/std:std", "@larger//larger:larger", "@smaller//smaller:smaller"],' \
   bazel query --output=build @larger//larger_again
 bazel build --nobuild :program 2> "$work/errors" || { echo 'should analyze :program'; tail -20 "$work/errors"; failed=1; }
 
@@ -148,7 +148,7 @@ refuses 'unknown key `proved`' 'crate proved false'
 refuses 'unknown key `cc_deps`' 'crate cc_deps "[]"'
 refuses 'unknown key `rust_deps`' 'crate rust_deps "[]"'
 refuses 'unknown key `packages`' 'package packages "{}"'
-refuses 'has `requires`, which cargo rattle does not support yet' 'package requires "{}"'
+refuses 'unknown key `requires`' 'crate requires "{}"'
 refuses 'unknown key `url`' 'package url '\''"https://example.com/larger.zip"'\'
 refuses 'unknown key `sha256`' 'package sha256 '\''"'"$zeros"'"'\'
 refuses 'needs `path`' 'crate path'
@@ -205,14 +205,28 @@ refuses 'Rattle.json is a symbolic link' 'mv larger/Rattle.json larger/moved.jso
 refuses 'needs a `path` in its package' 'crate path '\''"../src"'\''; by_url'
 refuses 'again is a symbolic link' 'mv larger/again larger/moved; ln -s moved larger/again; by_url'
 
+# Packages that a package, or the program, requires
+refuses 'names `smaller`, which is no crate of its package' 'package requires "{}"'
+refuses 'which is no crate of its package' 'crate deps '\''["smaller_/x"]'\'
+refuses 'has to be an object' 'package requires "[]"'
+refuses "a package's name is lowercase" 'package requires '\''{"Smaller": "0.2.0"}'\'
+refuses 'a version of three numbers' 'package requires '\''{"smaller": "0.2"}'\'
+refuses 'requires its own package' 'package requires '\''{"larger": "0.1.0", "smaller": "0.2.0"}'\'
+refuses 'add `other` to `packages`' 'package requires '\''{"smaller": "0.2.0", "other": "1.0.0"}'\'
+refuses 'requires smaller 0.2.2, and' 'package requires '\''{"smaller": "0.2.2"}'\'
+refuses 'requires smaller 0.1.0, and' 'package requires '\''{"smaller": "0.1.0"}'\'
+refuses 'add `smaller` to `packages`' 'set_key Rattle.json packages smaller; sed -i "s/, \"smaller\")/)/" MODULE.bazel'
+refuses 'the program requires larger 0.2.0, and' 'set_key Rattle.json "" requires '\''{"larger": "0.2.0"}'\'
+refuses 'the program requires other 1.0.0: add' 'set_key Rattle.json "" requires '\''{"other": "1.0.0"}'\'
+
 # Names and versions
-refuses 'neither a crate of its package nor of Rattle' 'crate deps '\''["@evil//:x"]'\'
-refuses 'neither a crate of its package nor of Rattle' 'crate test_deps '\''["compiler"]'\'
+refuses 'which is no crate of its package' 'crate deps '\''["@evil//:x"]'\'
+refuses 'which is no crate of its package' 'crate test_deps '\''["compiler"]'\'
 refuses 'has to be named `larger`' 'package crates '\''{"other": {"path": "."}}'\'
 refuses 'has to be named `larger`' 'package crates '\''{"larger2": {"path": "."}}'\'
 refuses 'has to be named `larger`' 'package crates '\''{"larger_/../../x": {"path": "."}}'\'
 refuses 'asks for larger' 'package name '\''"other"'\'
-refuses 'asks for 0.2.0' 'program version '\''"0.2.0"'\'
+refuses 'asks for 0.1.1' 'program version '\''"0.1.1"'\'
 refuses 'a version of three numbers' 'program version '\''"0.1"'\'
 refuses 'a version of three numbers' 'program version '\''"0.01.0"'\'
 refuses 'a version of three numbers' 'program version 1'

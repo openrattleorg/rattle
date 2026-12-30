@@ -1,0 +1,55 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use ui::element::{Element, Node};
+use ui::render::render_to_string;
+use ui_native::{Page, Px, Rect, layout};
+
+fn node(tag: &str, id: &str, css: &str, children: Vec<Element>) -> Element {
+    Element::node(Node::new(tag).unwrap().attr("id", id).unwrap().attr("style", css)
+        .unwrap().with_children(children).unwrap())
+}
+
+fn edges(rect: Rect) -> [i32; 4] {
+    let (x, y) = (rect.x.units(), rect.y.units());
+    [x, y, x + rect.width.units(), y + rect.height.units()]
+}
+
+fn show(root: Element, picks: &[(&str, &[usize])]) {
+    let found = layout(&Page::new(&root, Px::whole(400), Px::whole(600))).unwrap();
+    println!("{}", render_to_string(&root));
+    println!("\x1e");
+    for (name, path) in picks {
+        let id = found.find(path).unwrap();
+        println!("{name}\t{:?}\t{:?}", edges(found.border_box(id)), edges(found.content_box(id)));
+    }
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("tiny") => {
+            let root = node("main", "page", "", vec![
+                node("div", "first", "height:0.99999999px", vec![]),
+                node("div", "second", "height:0.99999999px", vec![]),
+            ]);
+            show(root, &[("page", &[]), ("first", &[0]), ("second", &[1])]);
+        }
+        Some("large") => {
+            show(node("main", "page", "height:524288.03125px", vec![]), &[("page", &[])]);
+        }
+        _ => {
+            let hidden = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap());
+            let root = node("main", "page", "padding: 4.5px 10.375px 6.125px 8.25px", vec![
+                hidden, Element::text(" "), Element::text("\n"),
+                node("section", "panel", "width:100.01px; padding:2.25px 5.25px 3.25px", vec![
+                    node("div", "block", "height:18.375px; padding:2.125px 1.25px", vec![]),
+                    node("span", "short", "display:block; height:.1px", vec![]),
+                ]),
+                node("div", "footer", "height:8.25px; padding-left:2.5px; background-color:red", vec![]),
+            ]);
+            show(root, &[("page", &[]), ("panel", &[3]), ("block", &[3, 0]), ("short", &[3, 1]), ("footer", &[4])]);
+        }
+    }
+}

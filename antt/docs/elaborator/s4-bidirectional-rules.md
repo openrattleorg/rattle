@@ -507,6 +507,7 @@ A plug-in's tactic has `steps` if it lists `tactic::STEPS`, and is then handed t
   Inside that one call a tactic may go over its goal again; where `simp` begins anew (below), the steps before are given back, so it may take two fifths more than its ceiling, at worst a whole ceiling more.
   In a type, a call gives one term each time it is read, unless each reading went by a closed goal alone ✗ `call-in-a-type-gives-two-terms` (not held yet in a constructor's target and faces, nor of a choice at what is no plain data).
   A variable that the text does not name is one with another if both stand at one place in the patterns: the match, the column, and each constructor with its field on the way.
+  Where the copies of a clause split an argument, named or not, the readings are one term if one term over the names and those places gives each of them.
   A no may be asked again for advice, and beside a hole with the `let`s that hold it hidden or shown.
   The check of clauses takes the term that was made; one of 128 nodes or more becomes `f.@call-k`, but in a type.
 - R4.13.11 **A call's ceiling**: its work may nest 306,000 computations one inside the other (what a native operation's argument opens counts two thirds; in a call of `grind` or `grind_qf` a comparison inside another counts too), and take 10,000,000 steps unless the tactic always ends (`hlevel`, `assumption`); no `--step-limit` moves that, so it is a refusal (`TacticRefused`).

@@ -15,7 +15,8 @@ use antt_matches::elim::{self, LocalForm};
 use antt_matches::sem::*;
 use antt_matches::state::{NodeKind, NodeRecord, Recursion, served_among};
 use antt_matches::text::{
-    Body, Call, CallArg, CallId, Clause, ClauseId, Function, FunctionId, Pat, PatStep, Plicity,
+    Body, Call, CallArg, CallId, Clause, ClauseId, Function, FunctionId, Pat, PatPlace, PatStep,
+    Plicity,
 };
 use antt_matches::tree;
 use antt_matches::why::{Ended, Failed, Why};
@@ -1069,6 +1070,18 @@ impl Judge<'_, '_, '_> {
         self.el.with_values(self.cx, k)
     }
 
+    /// What stands at each place at which a copied clause takes one case of several.
+    fn covered(&mut self, leaf: &Leaf<K>) -> Ask<Vec<(Tm, PatPlace<K>)>> {
+        let mut all = Vec::new();
+        for (place, _) in &leaf.covers {
+            if let Some(slot) = leaf.slot_at(place) {
+                let (now, _) = leaf.nodes.label.read(self, slot)?;
+                all.push((self.el.quote(self.cx, now.val), place.clone()));
+            }
+        }
+        Ok(all)
+    }
+
     /// The clause's names: a binder, or a `let` of what the name stands for, which is given back (matches 9.7).
     fn with_names(&mut self, mut cx: Cx, names: &[LeafName<K>]) -> Ask<(Cx, Vec<Let>)> {
         let (mut lets, mut names, tree) = (Vec::new(), names.to_vec(), self.el.tree);
@@ -1285,7 +1298,12 @@ impl Judge<'_, '_, '_> {
         cx = self.el.in_a_copy(cx);
         cx = self.el.a_new_leaf(cx);
         let level = |el: &El, x: X| el.matches.store.binders[x.0 as usize].level;
-        self.el.note_the_places(cx, &leaf.nodes.label, level);
+        let its_con = leaf.case_of.map(|it| it.0);
+        (self.el).note_the_places(cx, &leaf.nodes.label, its_con, level);
+        if self.el.tree.calls() > 0 && !leaf.covers.is_empty() {
+            let covered = self.covered(&leaf)?;
+            self.el.note_the_covered(cx, self.cx.depth(), covered);
+        }
         cx = self.el.beneath_a_form(cx, clause.whose);
         let places = leaf.covers.iter().map(|it| size_of_val(&it.0.path[..]));
         self.el.m.holds_beside(places.sum());

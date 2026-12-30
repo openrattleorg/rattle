@@ -247,32 +247,32 @@ inductive Act where
   | store (width : Nat) (addr : Wide) (v : UInt64) (t : Thread)
   | atom (width : Nat) (addr : Wide) (change : UInt64 → UInt64) (k : UInt64 → Thread)
 
-private def set {α : Type} (file : Nat → α) (d : Nat) (v : α) : Nat → α := fun x => if x = d then v else file x
+@[expose] def set {α : Type} (file : Nat → α) (d : Nat) (v : α) : Nat → α := fun x => if x = d then v else file x
 
-private def Thread.value (t : Thread) : Source → UInt32
+@[expose] def Thread.value (t : Thread) : Source → UInt32
   | .reg r => t.r r
   | .imm n => UInt32.ofNat n
 
 /-- An address and a number make an address; two addresses make a fault. -/
-private def plus : Wide → Wide → Option Wide
+@[expose] def plus : Wide → Wide → Option Wide
   | .num x, .num y => some (.num (x + y))
   | .offset x, .num y | .num y, .offset x => some (.offset (x + y))
   | .shared x, .num y | .num y, .shared x => some (.shared (x + y))
   | _, _ => none
 
-private def Thread.number (t : Thread) (r : Nat) : Option UInt64 :=
+@[expose] def Thread.number (t : Thread) (r : Nat) : Option UInt64 :=
   match t.rd r with
   | .num x => some (UInt64.ofBitVec x)
   | _ => none
 
 /-- The thread after an instruction whose result is a number of 32 or 64 bits. -/
-private def Thread.gets32 (t : Thread) (d : Nat) (v : UInt64) : Thread :=
+@[expose] def Thread.gets32 (t : Thread) (d : Nat) (v : UInt64) : Thread :=
   { t with pc := t.pc + 1, r := set t.r d v.toUInt32 }
 
-private def Thread.gets64 (t : Thread) (d : Nat) (v : UInt64) : Thread :=
+@[expose] def Thread.gets64 (t : Thread) (d : Nat) (v : UInt64) : Thread :=
   { t with pc := t.pc + 1, rd := set t.rd d (.num v.toBitVec) }
 
-private def step (env : Env) (t : Thread) : Instr → Option Act
+@[expose] def step (env : Env) (t : Thread) : Instr → Option Act
   | .ldParam64 d k => match env.args[k]? with
     | some (.u64 v) => some (.next { t with pc := t.pc + 1, rd := set t.rd d (.num v) })
     | _ => none

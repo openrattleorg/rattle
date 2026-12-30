@@ -3,26 +3,39 @@
 
 #![dialect(Rust)]
 
-//! The three cuBLAS entry points used here follow cublas_api.h. As with the CUDA driver,
+//! The cuBLAS entry points used here follow cublas_api.h. As with the CUDA driver,
 //! we trust those declarations and the library found by the system loader.
 
 use crate::driver::{BlasLibrary, Handle};
-use crate::{Buffer, Error, Gpu};
+use crate::{Buffer, Element, Error, Gpu};
 use gpu_core::GemmShape;
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 
-type Create = unsafe extern "system" fn(*mut Handle) -> c_int;
-type Destroy = unsafe extern "system" fn(Handle) -> c_int;
-type Sgemm = unsafe extern "system" fn(
+pub(super) type Create = unsafe extern "system" fn(*mut Handle) -> c_int;
+pub(super) type Destroy = unsafe extern "system" fn(Handle) -> c_int;
+pub(super) type Sgemm = unsafe extern "system" fn(
     Handle, c_int, c_int, c_int, c_int, c_int,
     *const f32, *const f32, c_int, *const f32, c_int, *const f32, *mut f32, c_int,
 ) -> c_int;
+pub(super) type GemmEx = unsafe extern "system" fn(
+    Handle, c_int, c_int, c_int, c_int, c_int,
+    *const c_void, *const c_void, c_int, c_int, *const c_void, c_int, c_int,
+    *const c_void, *mut c_void, c_int, c_int, c_int, c_int,
+) -> c_int;
+
+const GEMM_EX: &str = "cublasGemmEx";
+const CUBLAS_OP_N: c_int = 0;
+const CUDA_R_16F: c_int = 2;
+const CUDA_R_32F: c_int = 0;
+const CUBLAS_COMPUTE_32F: c_int = 68;
+const CUBLAS_GEMM_DEFAULT: c_int = -1;
 
 /// A reusable cuBLAS handle belonging to one GPU and its thread.
 pub struct Blas<'g> {
     gpu: &'g Gpu,
     handle: Handle,
     sgemm: Sgemm,
+    gemm_ex: Option<GemmEx>,
     destroy: Destroy,
     _library: BlasLibrary,
 }
@@ -34,7 +47,10 @@ fn status(call: &'static str, code: c_int) -> Result<(), Error> {
 impl Gpu {
     /// Loads cuBLAS on Linux only when requested.
     pub fn blas(&self) -> Result<Blas<'_>, Error> {
-        let library = BlasLibrary::open()?;
+        self.blas_with_library(BlasLibrary::open()?)
+    }
+
+    pub(super) fn blas_with_library(&self, library: BlasLibrary) -> Result<Blas<'_>, Error> {
         self.enter()?;
         let mut handle = std::ptr::null_mut();
         // SAFETY: each symbol has the signature declared above. The library outlives the handle,
@@ -43,8 +59,9 @@ impl Gpu {
             let create = std::mem::transmute::<Handle, Create>(library.symbol("cublasCreate_v2")?);
             let destroy = std::mem::transmute::<Handle, Destroy>(library.symbol("cublasDestroy_v2")?);
             let sgemm = std::mem::transmute::<Handle, Sgemm>(library.symbol("cublasSgemm_v2")?);
+            let gemm_ex = library.symbol(GEMM_EX).ok().map(|symbol| std::mem::transmute::<Handle, GemmEx>(symbol));
             status("cublasCreate_v2", create(&mut handle))?;
-            Ok(Blas { gpu: self, handle, sgemm, destroy, _library: library })
+            Ok(Blas { gpu: self, handle, sgemm, gemm_ex, destroy, _library: library })
         }
     }
 }
@@ -54,6 +71,47 @@ impl Blas<'_> {
     pub fn sgemm(
         &self, shape: &GemmShape, a: &Buffer<f32>, b: &Buffer<f32>, c: &mut Buffer<f32>,
     ) -> Result<(), Error> {
+        let (m, n, k) = self.check_product(shape, a, b, c)?;
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        // cuBLAS sees the same bytes in column-major order. Compute C^T = B^T A^T.
+        // SAFETY: all three buffers have the checked shapes in this context. The handle uses
+        // host scalars and the default stream. Both input buffers and the exclusive output
+        // remain borrowed through the wait.
+        let code = unsafe {
+            (self.sgemm)(
+                self.handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k,
+                &alpha, b.address as *const f32, n, a.address as *const f32, k,
+                &beta, c.address as *mut f32, n,
+            )
+        };
+        self.gpu.finish_blas("cublasSgemm_v2", code)
+    }
+
+    /// Computes C = A B in packed row-major order with FP32 accumulation and output, then waits.
+    /// Each `u16` input element carries one IEEE 754 binary16 bit pattern.
+    pub fn gemm_f16(
+        &self, shape: &GemmShape, a: &Buffer<u16>, b: &Buffer<u16>, c: &mut Buffer<f32>,
+    ) -> Result<(), Error> {
+        let gemm_ex = self.gemm_ex.ok_or(Error::BlasSymbol(GEMM_EX))?;
+        let (m, n, k) = self.check_product(shape, a, b, c)?;
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        // SAFETY: as for sgemm, the buffers are exact-sized and stay borrowed through the wait.
+        // C^T = B^T A^T uses the same packed bytes. GemmEx reads binary16 inputs and host FP32
+        // scalars and writes FP32 output according to the supplied type and compute modes.
+        let code = unsafe {
+            gemm_ex(
+                self.handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k,
+                (&alpha as *const f32).cast(), b.address as *const c_void, CUDA_R_16F, n,
+                a.address as *const c_void, CUDA_R_16F, k, (&beta as *const f32).cast(),
+                c.address as *mut c_void, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        self.gpu.finish_blas(GEMM_EX, code)
+    }
+
+    fn check_product<T: Element>(
+        &self, shape: &GemmShape, a: &Buffer<T>, b: &Buffer<T>, c: &Buffer<f32>,
+    ) -> Result<(c_int, c_int, c_int), Error> {
         for context in [a.gpu.context, b.gpu.context, c.gpu.context] {
             if context != self.gpu.context {
                 return Err(Error::WrongContext);
@@ -65,21 +123,8 @@ impl Blas<'_> {
         // GemmShape bounds each dimension to a positive signed 32-bit integer.
         let [m, k] = shape.a().dimensions();
         let [_, n] = shape.b().dimensions();
-        let (m, n, k) = (m as c_int, n as c_int, k as c_int);
         self.gpu.enter()?;
-        let (alpha, beta) = (1.0f32, 0.0f32);
-        // cuBLAS sees the same bytes in column-major order. Compute C^T = B^T A^T.
-        // SAFETY: all three buffers have the checked shapes in this context. The handle uses
-        // host scalars and the default stream. Both input buffers and the exclusive output
-        // remain borrowed through the wait. Zero means CUBLAS_OP_N for each operand.
-        let code = unsafe {
-            (self.sgemm)(
-                self.handle, 0, 0, n, m, k,
-                &alpha, b.address as *const f32, n, a.address as *const f32, k,
-                &beta, c.address as *mut f32, n,
-            )
-        };
-        self.gpu.finish_sgemm(code)
+        Ok((m as c_int, n as c_int, k as c_int))
     }
 }
 
@@ -93,10 +138,10 @@ impl Drop for Blas<'_> {
 }
 
 impl Gpu {
-    fn finish_sgemm(&self, code: c_int) -> Result<(), Error> {
+    fn finish_blas(&self, call: &'static str, code: c_int) -> Result<(), Error> {
         // Even a failed call may have queued work that still uses the buffers.
         let waited = self.synchronize();
-        status("cublasSgemm_v2", code)?;
+        status(call, code)?;
         waited
     }
 }
@@ -115,8 +160,8 @@ fn sgemm_waits_on_error_and_reports_the_first_failure() {
     let mut api = Api::stub();
     api.context_synchronize = failed_wait;
     let gpu = Gpu { api, device: 0, context: std::ptr::null_mut() };
-    let failed = gpu.finish_sgemm(13);
+    let failed = gpu.finish_blas("cublasSgemm_v2", 13);
     assert!(WAITED.load(Ordering::SeqCst));
     assert!(matches!(failed, Err(Error::Blas { call: "cublasSgemm_v2", code: 13 })));
-    assert!(matches!(gpu.finish_sgemm(0), Err(Error::Driver { call: "cuCtxSynchronize", code: 719 })));
+    assert!(matches!(gpu.finish_blas("cublasSgemm_v2", 0), Err(Error::Driver { call: "cuCtxSynchronize", code: 719 })));
 }

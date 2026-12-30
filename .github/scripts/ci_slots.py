@@ -441,19 +441,24 @@ def ask_again(prs: list[dict], gates: list[dict], others: list[dict], holds, lim
 
     gates: the runs of trusted-base; others: runs that ended; holds(sha): the exit code of red_runs.py. A red one may
     have another reason too, and then its new run says so. Nothing is asked again before one more run has ended.
+    Every run at the head matters: a stale duplicate red run blocks merge even when a newer one is green.
     """
     ended: dict[str, str] = {}
     for run in others:
         if red_runs.file_of(run) not in REQUIRED and run.get("conclusion") != "skipped":
             ended[run["head_sha"]] = max(ended.get(run["head_sha"], ""), run["updated_at"])
-    at, out = newest_at_head(gates), []
-    for pr in prs:
-        run = at.get(pr["head"]["sha"])
-        if run is None or parked(pr) or run.get("conclusion") not in ("success", "failure") \
-                or run.get("run_attempt", 1) >= limits["max_waits"] or ended.get(run["head_sha"], "") <= run["run_started_at"]:
+    heads = {pr["head"]["sha"] for pr in prs if not parked(pr)}
+    out, seen, verdict = [], set(), {}
+    for run in gates:
+        sha = run.get("head_sha")
+        if sha not in heads or sha in seen or run.get("conclusion") not in ("success", "failure") \
+                or run.get("run_attempt", 1) >= limits["max_waits"] or ended.get(sha, "") <= run["run_started_at"]:
             continue
-        if holds(run["head_sha"]) == (1 if run["conclusion"] == "success" else 0):
+        if sha not in verdict:
+            verdict[sha] = holds(sha)
+        if verdict[sha] == (1 if run["conclusion"] == "success" else 0):
             out.append(run)
+            seen.add(sha)  # one retry per head at a time; a new attempt can cancel the other
     return out
 
 
@@ -533,10 +538,17 @@ def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> 
     number_of = {c["run"]["id"]: c["pr"] for c in cands}
     base_ref_of = {p["number"]: p["base"]["ref"] for p in prs if (p.get("base") or {}).get("ref")}
 
+    pending = set(number_of)
+
     def may_start(run):
-        why = why_stopped(jobs_of(run["id"]))
+        jobs = jobs_of(run["id"])
+        why = why_stopped(jobs)
+        if why == "real":
+            if jobs:  # A failed read leaves the run in doubt.
+                pending.discard(run["id"])
+            return False
         if why != "box":
-            return why != "real"
+            return True
         num = number_of[run["id"]]
         return box_open(repo, num, run.get("created_at"), api, base_ref_of.get(num, "main"))
 
@@ -564,7 +576,8 @@ def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> 
     starts = fair(cands, going, core_shas, limits, may_start, limits["max_job_reads"], start)
     log(f"pump: {sum(map(is_active, tests))} test run(s) going, {sum(map(is_active, going))} of them in a slot, "
         f"{len(cands)} ended without a verdict or failed, started {len(starts)}")
-    for c in lanes(prs, tests, long_runs, len(cands) > len(starts), limits):
+    pending.difference_update(c["run"]["id"] for c in starts)
+    for c in lanes(prs, tests, long_runs, bool(pending), limits):
         log(f"pump: starting the long job of #{c['pr']} ({c['who']}), run {c['run']['id']}")
         post(f"repos/{repo}/actions/runs/{c['run']['id']}/rerun")
 

@@ -89,14 +89,26 @@ mod platform {
 }
 
 /// One reference to the optional Linux cuBLAS library.
-pub(crate) struct BlasLibrary(Handle);
+pub(crate) struct BlasLibrary {
+    /// From `open_named`, or null in a stub.
+    library: Handle,
+    find: unsafe fn(Handle, &str) -> Handle,
+}
+
+/// # Safety
+///
+/// `library` is from `open_named`.
+unsafe fn find(library: Handle, name: &str) -> Handle {
+    // SAFETY: as the caller says, and the name ends in 0.
+    unsafe { platform::symbol(library, &format!("{name}\0")) }
+}
 
 impl BlasLibrary {
     #[cfg(target_os = "linux")]
     pub fn open() -> Result<Self, Error> {
         platform::open_named(c"libcublas.so.13")
             .or_else(|| platform::open_named(c"libcublas.so.12"))
-            .map(BlasLibrary)
+            .map(|library| Self { library, find })
             .ok_or(Error::NoBlas)
     }
 
@@ -105,10 +117,15 @@ impl BlasLibrary {
         Err(Error::NoBlas)
     }
 
+    #[cfg(test)]
+    /// Each non-null address must point to a function with that cuBLAS export's ABI.
+    pub unsafe fn stub(find: unsafe fn(Handle, &str) -> Handle) -> Self {
+        Self { library: std::ptr::null_mut(), find }
+    }
+
     pub fn symbol(&self, name: &'static str) -> Result<Handle, Error> {
-        let terminated = format!("{name}\0");
-        // SAFETY: the library is live and the name ends in 0.
-        let address = unsafe { platform::symbol(self.0, &terminated) };
+        // SAFETY: the library is live, or null for a stub, which doesn't use it.
+        let address = unsafe { (self.find)(self.library, name) };
         if address.is_null() { Err(Error::BlasSymbol(name)) } else { Ok(address) }
     }
 }
@@ -116,8 +133,10 @@ impl BlasLibrary {
 #[cfg(target_os = "linux")]
 impl Drop for BlasLibrary {
     fn drop(&mut self) {
-        // SAFETY: this is the one reference returned by open_named.
-        unsafe { platform::dlclose(self.0) };
+        if !self.library.is_null() {
+            // SAFETY: this is the one reference returned by open_named.
+            unsafe { platform::dlclose(self.library) };
+        }
     }
 }
 

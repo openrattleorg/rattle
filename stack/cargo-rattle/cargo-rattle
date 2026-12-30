@@ -3232,21 +3232,14 @@ def _must_own(package, name, who, notes, checked):
     checked.append("you (%s) are an owner of %s" % (who[1], name))
 
 
-# Whether crates.bzl takes `requires` and a `deps` entry for a crate of another
-# package. It takes neither today (`_LATER`, and `_dep`, which knows only a crate of
-# the package itself and of Rattle's library), so a package that uses another cannot
-# be built, and the index must not hold one. Step 3 of the RFC for packages makes this
-# True; then the rest of the rules for `requires` (it exists, it is not yanked) apply.
-CRATES_BZL_TAKES_OTHER_PACKAGES = False
 _NOT_LIBRARY = frozenset(["antt", "cargo", "rattle"])  # reserved, but no crate of the library
 
 
 def refuse_other_packages(manifest, reserved):
-    """Refuse a manifest that crates.bzl refuses for naming another package."""
-    if manifest.get("requires"):
-        raise Refusal("requires-unsupported", "the manifest has `requires`, which crates.bzl "
-                      "refuses until step 3 of the RFC for packages lands, so nobody could "
-                      "build this package. Take `requires` out of the manifest")
+    """Refuse a manifest that crates.bzl refuses for a `deps` entry: each names a crate of
+    this package, of Rattle's library, or of a package in `requires`. A crate is named
+    after its package, so the part before the first underscore says which one has it."""
+    requires = manifest.get("requires") or {}
     own = set(manifest["crates"])
     library = set(reserved) - _NOT_LIBRARY
     for crate, settings in manifest["crates"].items():
@@ -3254,11 +3247,13 @@ def refuse_other_packages(manifest, reserved):
             continue
         for key in ("deps", "test_deps"):
             for dep in settings.get(key, []) if type(settings.get(key, [])) is list else []:
-                if dep not in own and dep not in library:
-                    raise Refusal("deps-other-package", "`%s` of the crate %s names %s, which "
-                                  "is neither a crate of this package nor of Rattle's library; "
-                                  "crates.bzl refuses a crate of another package until step 3 "
-                                  "of the RFC for packages lands" % (key, q(crate), q(dep)))
+                if dep in own or dep in library:
+                    continue
+                if type(dep) is str and _CRATE_NAME.fullmatch(dep) and dep.split("_")[0] in requires:
+                    continue
+                raise Refusal("deps-other-package", "`%s` of the crate %s names %s, which "
+                              "is no crate of this package, of Rattle's library or of a "
+                              "package in `requires`" % (key, q(crate), q(dep)))
 
 
 def plan_publish(index, archive, manifest, *, url, license, description, repository, who):
@@ -3271,8 +3266,7 @@ def plan_publish(index, archive, manifest, *, url, license, description, reposit
                "manifest in the archive",
                "the names in the archive follow V5 (one top folder, nothing that Windows "
                "or Bazel reads otherwise)"]
-    if not CRATES_BZL_TAKES_OTHER_PACKAGES:
-        refuse_other_packages(manifest, read_reserved(index))
+    refuse_other_packages(manifest, read_reserved(index))
     hosts = read_hosts(index)
     host = url.split("/")[2]
     if host not in hosts:

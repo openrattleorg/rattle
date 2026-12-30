@@ -176,12 +176,24 @@ refused, by the rules of `Barrier.lean`. `PTXModel/EmittedGroupTests.lean` compa
 folds, and has launches that must be refused: a missing barrier, a load and a store in place of an atomic operation,
 and too little shared memory.
 
-These are runs, not theorems, and the model is stricter than PTX in two places. A thread that ends while others of its
-block wait at a barrier is an error, and so is reading shared memory that no thread of the block wrote. It is also
-simpler: memory has one order for all threads, so it can't judge a kernel that uses an atomic operation to tell another
-thread that other cells are ready. An atomic operation without a scope in its name has the scope `.gpu`, as the PTX
-manual says. Two atomic operations of which one has 32 bits and the other 64 are a data race when they have a byte in
-common: PTX lets them fit only when they overlap completely.
+`block_sums` has a theorem too, of the same name in `PTXModel/EmittedBlockSumsProof.lean`:
+
+> For every memory, every launch whose blocks have a power of two of threads and whose two arrays start at multiples of
+> 4, end below 4 GiB and are apart, and every order of the threads' instructions that the barriers allow: no thread
+> faults, the launch is never stuck and ends after a bounded number of steps, no two accesses are a data race, and once
+> every thread has returned the result has the sum of each block's numbers, wrapping, and no other cell has changed.
+
+`PTXModel/EmittedGroupSteps.lean` says which orders those are: any thread that neither waits nor has returned may do its
+next instruction, and a block goes on when all its threads wait at one barrier. What an instruction does and what a data
+race is are those of the runs. `PTXModel/EmittedBlockSums.lean` has the kernel's instructions, with a `#guard` that they
+are what the reader gets from the file. The theorem is about these steps, not about the program that does the runs.
+
+The other kernels have runs, not theorems, and the model is stricter than PTX in two places. A thread that ends while
+others of its block wait at a barrier is an error, and so is reading shared memory that no thread of the block wrote.
+It is also simpler: memory has one order for all threads, so it can't judge a kernel that uses an atomic operation to
+tell another thread that other cells are ready. An atomic operation without a scope in its name has the scope `.gpu`,
+as the PTX manual says. Two atomic operations of which one has 32 bits and the other 64 are a data race when they have
+a byte in common: PTX lets them fit only when they overlap completely.
 
 `lake` doesn't watch the `.ptx` file, so build from clean after changing it. Nothing yet checks that the files are still
 what `emit_ptx` writes: those kernels are not on `main`.
@@ -192,7 +204,8 @@ What the theorems do not say:
 - What each instruction does is written by hand. `add.rn.f32` and `mul.rn.f32` are taken to be Lean's addition and
   multiplication of `Float32`.
 - Memory is one cell of 4 bytes after another, and one instruction happens at a time. PTX's weaker order of memory is
-  not modeled, though no thread reads a cell that another writes.
+  not modeled. In `vector_add` and `saxpy` no thread reads a cell that another writes. In `block_sums` a barrier is
+  always between the two, and is taken to make every write before it visible after it.
 - The addresses of a thread's own memory are taken to be apart from every global address.
 - `ptxas`, the driver, the firmware and the GPU are trusted, as above.
 

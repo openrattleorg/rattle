@@ -547,14 +547,27 @@ impl Checker<'_> {
     {
         let mut parts = Preorder::new(ty);
         while let Some(part) = parts.next() {
-            let passes_on = match self.cx.head(part) {
+            let head = self.cx.head(part);
+            let mut lifetimes = self.cx.lifetimes(part).iter();
+            let has_higher_ranked =
+                lifetimes.any(|it| matches!(it, Lifetime::HigherRanked { .. }));
+            let passes_on = match head {
                 Head::Named(id) => is_all_covariant(self.cx.definition(id).1.variances()),
                 head => matches!(
                     head,
                     Head::Reference(Access::Shared) | Head::Array | Head::Tuple | Head::Dyn
                 ),
             };
-            if passes_on {
+            // A function pointer is covariant in its result and contravariant in its parameters.
+            if !has_higher_ranked
+                && matches!(head, Head::Function { .. })
+                && let Some((result, parameters)) = self.cx.children(part).split_first()
+            {
+                if self.has_any_lifetime(parameters) {
+                    return false;
+                }
+                parts.push(*result);
+            } else if passes_on && !has_higher_ranked {
                 parts.enter(self.cx.children(part));
             } else if self.has_lifetime(part) {
                 return false;
@@ -566,7 +579,13 @@ impl Checker<'_> {
     fn has_lifetime(&self, ty: Ty) -> bool
         requires { HasTy self.now.cx ty }
     {
-        self.cx.any_part(&[ty], |part| {
+        self.has_any_lifetime(&[ty])
+    }
+
+    fn has_any_lifetime(&self, types: &[Ty]) -> bool
+        requires { HasTys self.now.cx types.now }
+    {
+        self.cx.any_part(types, |part| {
             let mut lifetimes = self.cx.lifetimes(part).iter();
             lifetimes.any(|it| !matches!(it, Lifetime::HigherRanked { .. }))
         })

@@ -745,7 +745,8 @@ class ApproveCi(unittest.TestCase):
         said = []
         with mock.patch.multiple(
                 B, REPO="o/r", base_context=lambda: {"policy": {}}, open_prs=lambda: prs,
-                gh_pages=lambda path: [{"id": 10 + p["number"], "head_sha": p["head"]["sha"]} for p in prs]
+                gh_pages=lambda path: [{"id": 10 + p["number"], "head_sha": p["head"]["sha"],
+                                        "event": "pull_request"} for p in prs]
                 if "action_required" in path else [],
                 read_files=lambda *a: [], log=lambda msg: None,
                 say=lambda number, body, mark=None: said.append(number)), \

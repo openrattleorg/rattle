@@ -14,6 +14,7 @@ proof checker, which is Rust until Rattle builds it, and COMPARES, which only te
 
     python3 -B .github/scripts/rustc_uses.py [--left]    --left prints the counts as LEFT has to hold them
 """
+import collections
 import re
 import subprocess
 import sys
@@ -56,6 +57,10 @@ LEFT = {
     "tools/check.py": 4,
     "tools/hooks/pre-push": 2,
 }
+# A translated page shows the commands of its English page. A call line that is the same, letter for letter, as one of that
+# page is its copy and starts nothing new; any other line in a translation is refused like a line anywhere else.
+TRANSLATIONS = ((re.compile(r"docs/i18n/README\.[a-z]{2,3}(-[a-z]+)?\.md"), "README.md"),
+                (re.compile(r"site/[a-z]{2,3}(-[a-z]+)?/index\.html"), "site/index.html"))
 CARGO_COMMANDS = "add|bench|build|check|clippy|doc|fetch|fmt|install|metadata|miri|run|rustc|test|tree|update|vendor"
 TOOLS = (r"rustup(?=\s+(?:show|toolchain|target|component|default|update|install|run|override|which|self|set)\b)|rustup-init\b"
          r"|rustfmt(?=\s+(?:-|\S+\.r[st]\b))|clippy-driver\b|cargo-(?:miri|fuzz|nextest|clippy|fmt)\b")
@@ -133,10 +138,21 @@ def tree(ref):
     return {path: found for path, found in ((path, calls(path, text)) for path, text in texts(ref, paths)) if found}
 
 
+def copied(path, found):
+    """Whether every call of a translated page is a call line of its English page, and no more often than there."""
+    for names, source in TRANSLATIONS:
+        if names.fullmatch(path):
+            here, there = (collections.Counter(call.split(": ", 1)[1] for call in found.get(p, [])) for p in (path, source))
+            return not here - there
+    return False
+
+
 def problems(found):
     """What differs from LEFT."""
     out = []
     for path in sorted({*found, *LEFT}):
+        if path not in LEFT and copied(path, found):
+            continue
         here, left = found.get(path, []), LEFT.get(path, 0)
         if len(here) > left:
             out += [f"{path}: {len(here)} calls and LEFT allows {left}; one more came in:"] * bool(left) + here

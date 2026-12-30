@@ -395,6 +395,17 @@ const SHOP: &str = r#"{"name": "Shop & <Co>", "id": "com.example.shop", "version
 
 #[test]
 fn an_apps_settings_are_taken_whole_or_refused_with_the_key_at_fault() {
+    assert!(package::valid_app_name("Café Shop"));
+    assert!(package::valid_app_name(&"é".repeat(64)));
+    assert!(!package::valid_app_name(&"é".repeat(65)));
+    assert!(!package::valid_app_name("Shop "));
+
+    assert!(package::valid_id("com.Ex-1.shop2"));
+    assert!(!package::valid_id("com..shop"));
+    let at_limit = format!("com.{}", "a".repeat(151));
+    assert!(package::valid_id(&at_limit));
+    assert!(!package::valid_id(&format!("{at_limit}a")));
+
     let config = package::config(SHOP).unwrap();
     assert_eq!((config.name.as_str(), config.id.as_str(), config.version.as_str()), ("Shop & <Co>", "com.example.shop", "1.4.2"));
     assert_eq!((config.icon, config.resources, config.macos, config.copyright), (None, None, None, None));

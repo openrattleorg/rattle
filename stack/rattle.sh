@@ -100,6 +100,7 @@ KNOWN_TEST_FAILS=(
   "server::tests::asynch::a_head_request_gets_no_body_after_a_panicking_handler|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::asynch::a_101_hands_the_socket_over_and_a_switch_that_cannot_be_served_is_refused|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::transport::a_connection_that_fails_to_set_up_is_closed_unanswered_counted_and_leaves_its_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "ui_desktop::tests::an_app_that_panics_leaves_the_previous_window_and_environment_in_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "ui_desktop::tests::tasks::work_that_panics_is_an_answer|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "app::tests::a_packaged_app_has_the_program_its_icon_and_its_files|it starts a process, which Rattle's std does not do yet"
   "app::tests::bash_completes_commands_options_folders_and_shells|it starts a process, which Rattle's std does not do yet"
@@ -229,9 +230,9 @@ link_program() {
   "$rattle" bodies "${common[@]}" --output "$into/$name.rtb" --export-output "$into/$name.rtg" "${opts[@]}" "$root" &&
   "$rattle" object "${common[@]}" --output "$into/$name.rto" "$into/$name.rtb" "${exports[@]}" || return
   objects+=("$into/$name.rto")
-  # Programs using gpu need a host image for dlopen, dlsym and indirect driver calls.
+  # Programs using gpu or foreign_gtk need a host image for dlopen, dlsym and indirect calls of what they open.
   local image=()
-  if [[ "$seen " == *" gpu "* ]]; then
+  if [[ "$seen " == *" gpu "* || "$seen " == *" foreign_gtk "* ]]; then
     "$rattle" imports "${common[@]}" --output "$into/$name.o" "${objects[@]}" || return
     "${CC:-cc}" "$into/$name.o" -pthread -ldl -o "$into/$name.image" || return
     image=(--image "$into/$name.image")
@@ -407,9 +408,10 @@ done
 direct=
 for spec in "${CRATES[@]}"; do
   IFS=: read -r folder name deps <<< "$spec"
+  [ "$(cat "$out/log/$name.lib" 2> /dev/null)" = ok ] || continue
   if [ -n "${want// /}" ]; then
     [[ $want == *" $folder "* ]] && direct+=" $name"
-  elif [ "$(cat "$out/log/$name.lib" 2> /dev/null)" = ok ]; then
+  else
     direct+=" $name"
   fi
 done

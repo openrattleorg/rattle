@@ -109,10 +109,8 @@ CARGO_RATTLE_URL = "https://github.com/openrattleorg/rattle/tree/main/stack/carg
 PUBLISH_URL = "https://github.com/openrattleorg/rattle/blob/main/stack/cargo-rattle/GUIDE.md#publish-a-package"
 DISCORD_URL = "https://discord.gg/gbQxNXMdR2"
 GITHUB_URL = "https://github.com/openrattleorg/rattle"
-# What the page says of a version that has `requires`. rattle/bazel/crates.bzl line 53 is `_LATER = ["requires"]` ("The
-# RFC has this, and no code reads it yet"), and `_check_keys` (lines 66 and 67) refuses a manifest that has a key of
-# it: "has `requires`, which cargo rattle does not support yet". When that changes, change this sentence.
-REQUIRES_NOTE = "This version depends on other packages. Rattle's Bazel rules cannot build such a package yet."
+# What the page says of a version that has `requires` (rattle/bazel/crates.bzl, `_check_listed`).
+REQUIRES_NOTE = "This version depends on other packages. List each of them in your `packages` too."
 REL = "noopener noreferrer nofollow"
 # The main page's own font files, each with its licence, copied into the site: no page asks another host for one.
 FONTS_FROM = os.path.join(HERE, "..", "..", "site", "fonts")

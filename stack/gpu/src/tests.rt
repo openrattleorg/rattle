@@ -324,3 +324,195 @@ fn cublas_multiplies_packed_rectangular_matrices() {
     assert!(matches!(blas.sgemm(&shape, &a, &short, &mut c), Err(Error::Lengths { .. })));
     assert!(matches!(blas.sgemm(&shape, &a, &b, &mut short), Err(Error::Lengths { .. })));
 }
+
+fn blas_stub_symbol(_: Handle, name: &str) -> Handle {
+    use crate::blas::{Create, Destroy, Sgemm};
+
+    unsafe extern "system" fn create(out: *mut Handle) -> c_int {
+        // SAFETY: Blas supplies a writable handle slot. This stub handle is only compared.
+        unsafe { *out = 1usize as Handle };
+        0
+    }
+
+    unsafe extern "system" fn destroy(handle: Handle) -> c_int {
+        if handle as usize == 1 { 0 } else { 1 }
+    }
+
+    unsafe extern "system" fn sgemm(
+        handle: Handle, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int,
+        _: *const f32, _: *const f32, _: c_int, _: *const f32, _: c_int, _: *const f32, _: *mut f32, _: c_int,
+    ) -> c_int {
+        if handle as usize == 1 { 0 } else { 1 }
+    }
+
+    // SAFETY: each typed system-ABI pointer is returned as the address of its matching export.
+    unsafe {
+        match name {
+            "cublasCreate_v2" => std::mem::transmute::<Create, Handle>(create),
+            "cublasDestroy_v2" => std::mem::transmute::<Destroy, Handle>(destroy),
+            "cublasSgemm_v2" => std::mem::transmute::<Sgemm, Handle>(sgemm),
+            _ => std::ptr::null_mut(),
+        }
+    }
+}
+
+#[test]
+fn gemm_f16_checks_buffers_passes_cublas_arguments_and_waits() {
+    use crate::blas::GemmEx;
+    use crate::driver::{Address, BlasLibrary};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Only this test uses these two callbacks. A wait must follow each dispatch.
+    static STEP: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn allocate(out: *mut Address, size: usize) -> c_int {
+        // SAFETY: the driver receives a writable address slot. No stub dereferences the address.
+        unsafe { *out = 1024 * size as u64 };
+        0
+    }
+
+    unsafe extern "system" fn gemm_ex(
+        handle: Handle, transa: c_int, transb: c_int, m: c_int, n: c_int, k: c_int,
+        alpha: *const c_void, a: *const c_void, a_type: c_int, lda: c_int,
+        b: *const c_void, b_type: c_int, ldb: c_int, beta: *const c_void,
+        c: *mut c_void, c_type: c_int, ldc: c_int, compute: c_int, algorithm: c_int,
+    ) -> c_int {
+        // A is 2 by 3 and B is 3 by 4 in the caller. cuBLAS receives B first.
+        if handle as usize != 1 || [transa, transb, m, n, k] != [0, 0, 4, 2, 3]
+            || [a as usize, b as usize, c as usize] != [24 * 1024, 12 * 1024, 32 * 1024]
+            || [lda, ldb, ldc] != [4, 3, 4] || [a_type, b_type, c_type, compute, algorithm] != [2, 2, 0, 68, -1]
+            || alpha.is_null() || beta.is_null()
+        {
+            return 7;
+        }
+        // SAFETY: the call supplies pointers to one live host FP32 scalar each.
+        if unsafe { *alpha.cast::<f32>() != 1.0 || *beta.cast::<f32>() != 0.0 } {
+            return 7;
+        }
+        match STEP.fetch_add(1, Ordering::SeqCst) {
+            0 | 4 => 0,
+            2 => 13,
+            _ => 7,
+        }
+    }
+
+    unsafe extern "system" fn wait() -> c_int {
+        match STEP.fetch_add(1, Ordering::SeqCst) {
+            1 => 0,
+            3 | 5 => 719,
+            _ => 1,
+        }
+    }
+
+    let mut api = Api::stub();
+    api.memory_allocate = allocate;
+    api.context_synchronize = wait;
+    let gpu = Gpu { api, device: 0, context: std::ptr::null_mut() };
+    let other = Gpu { api: Api::stub(), device: 1, context: 1usize as Handle };
+    // SAFETY: the extra export is a GemmEx pointer, and the ordinary exports come from blas_stub_symbol.
+    let library = unsafe {
+        BlasLibrary::stub(|library, name| {
+            if name == "cublasGemmEx" {
+                std::mem::transmute::<GemmEx, Handle>(gemm_ex)
+            } else {
+                blas_stub_symbol(library, name)
+            }
+        })
+    };
+    let blas = gpu.blas_with_library(library).unwrap();
+    let shape = gpu_core::GemmShape::new(2, 4, 3).unwrap();
+    let a = gpu.buffer::<u16>(6).unwrap();
+    let b = gpu.buffer::<u16>(12).unwrap();
+    let mut c = gpu.buffer::<f32>(8).unwrap();
+
+    let foreign_a = other.buffer::<u16>(6).unwrap();
+    let foreign_b = other.buffer::<u16>(12).unwrap();
+    let mut foreign_c = other.buffer::<f32>(8).unwrap();
+    assert!(matches!(blas.gemm_f16(&shape, &foreign_a, &b, &mut c), Err(Error::WrongContext)));
+    assert!(matches!(blas.gemm_f16(&shape, &a, &foreign_b, &mut c), Err(Error::WrongContext)));
+    assert!(matches!(blas.gemm_f16(&shape, &a, &b, &mut foreign_c), Err(Error::WrongContext)));
+    for (a_len, b_len, c_len) in [(5, 11, 7), (7, 13, 9)] {
+        let wrong_a = gpu.buffer::<u16>(a_len).unwrap();
+        let wrong_b = gpu.buffer::<u16>(b_len).unwrap();
+        let mut wrong_c = gpu.buffer::<f32>(c_len).unwrap();
+        assert!(matches!(blas.gemm_f16(&shape, &wrong_a, &b, &mut c), Err(Error::Lengths { .. })));
+        assert!(matches!(blas.gemm_f16(&shape, &a, &wrong_b, &mut c), Err(Error::Lengths { .. })));
+        assert!(matches!(blas.gemm_f16(&shape, &a, &b, &mut wrong_c), Err(Error::Lengths { .. })));
+    }
+    assert_eq!(STEP.load(Ordering::SeqCst), 0);
+
+    blas.gemm_f16(&shape, &a, &b, &mut c).unwrap();
+    let failed = blas.gemm_f16(&shape, &a, &b, &mut c);
+    assert!(matches!(failed, Err(Error::Blas { call: "cublasGemmEx", code: 13 })));
+    assert_eq!(STEP.load(Ordering::SeqCst), 4);
+    let failed_wait = blas.gemm_f16(&shape, &a, &b, &mut c);
+    assert!(matches!(failed_wait, Err(Error::Driver { call: "cuCtxSynchronize", code: 719 })));
+    assert_eq!(STEP.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn a_cublas_library_without_gemm_ex_still_serves_sgemm() {
+    use crate::driver::BlasLibrary;
+
+    unsafe extern "system" fn wait() -> c_int { 0 }
+
+    let mut api = Api::stub();
+    api.context_synchronize = wait;
+    let gpu = Gpu { api, device: 0, context: std::ptr::null_mut() };
+    // SAFETY: the stub returns matching system-ABI functions for the required exports.
+    let library = unsafe { BlasLibrary::stub(blas_stub_symbol) };
+    let blas = gpu.blas_with_library(library).unwrap();
+    let shape = gpu_core::GemmShape::new(1, 1, 1).unwrap();
+    let half = gpu.buffer::<u16>(1).unwrap();
+    let input = gpu.buffer::<f32>(1).unwrap();
+    let mut output = gpu.buffer::<f32>(1).unwrap();
+    let missing = blas.gemm_f16(&shape, &half, &half, &mut output);
+    assert!(matches!(missing, Err(Error::BlasSymbol("cublasGemmEx"))));
+    blas.sgemm(&shape, &input, &input, &mut output).unwrap();
+}
+
+#[test]
+fn cublas_multiplies_binary16_inputs_with_fp32_output() {
+    let required = std::env::var("RATTLE_GPU_REQUIRE_BLAS").as_deref() == Ok("1");
+    let Some(gpu) = first() else {
+        assert!(!required, "cuBLAS needs a GPU");
+        return;
+    };
+    let blas = match gpu.blas() {
+        Err(Error::NoBlas) if !required => {
+            eprintln!("no cuBLAS here: no binary16 product was run");
+            return;
+        }
+        other => other.unwrap(),
+    };
+
+    let (m, n, k) = (2, 2, 3);
+    let shape = gpu_core::GemmShape::new(m, n, k).unwrap();
+    // Pair each binary16 word with its exact value for the independent host product.
+    let left: [(u16, f64); 6] = [(0x3c00, 1.0), (0x3800, 0.5), (0xc000, -2.0),
+                                (0xbc00, -1.0), (0x4000, 2.0), (0x4200, 3.0)];
+    let right: [(u16, f64); 6] = [(0x0000, 0.0), (0x4000, 2.0), (0xbc00, -1.0),
+                                 (0x3c00, 1.0), (0x4200, 3.0), (0x3800, 0.5)];
+    let a = gpu.buffer_from(&left.map(|(bits, _)| bits)).unwrap();
+    let b = gpu.buffer_from(&right.map(|(bits, _)| bits)).unwrap();
+    let mut c = gpu.buffer_from(&[17.0f32; 4]).unwrap();
+    match blas.gemm_f16(&shape, &a, &b, &mut c) {
+        Err(Error::BlasSymbol("cublasGemmEx")) if !required => {
+            eprintln!("cuBLAS lacks cublasGemmEx: no binary16 product was run");
+            return;
+        }
+        other => other.unwrap(),
+    }
+    let mut got = [0.0f32; 4];
+    c.read(&mut got).unwrap();
+    for row in 0..m {
+        for column in 0..n {
+            let mut expected = 0.0;
+            for inner in 0..k {
+                expected += left[row * k + inner].1 * right[inner * n + column].1;
+            }
+            // These small binary fractions have exact products and sums in FP32.
+            assert_eq!(f64::from(got[row * n + column]), expected, "row {row}, column {column}");
+        }
+    }
+}

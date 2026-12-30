@@ -356,8 +356,10 @@ def own_branch(raw):
 def approve_ci():
     ctx = base_context()
     waiting = gh_pages(f"repos/{REPO}/actions/runs?status=action_required&per_page=100")
+    # A review can start a run on the same head. Only pull_request runs are ours to approve.
+    waiting = [run for run in waiting if run.get("event") == "pull_request"]
     if not waiting:
-        log("approve-ci: no runs wait for approval")
+        log("approve-ci: no pull_request runs wait for approval")
         return 0
     by_head = {p["head"]["sha"]: p for p in open_prs()}
     approved = {}
@@ -398,14 +400,21 @@ def approve_ci():
                 + "\n\nA maintainer will start it soon. You don't need to do anything.",
                 mark="<!-- automerge-ci-hold -->")
             continue
-        log(f"approve-ci: #{number} run {run['id']} approved")
         if acting():
-            gh(f"repos/{REPO}/actions/runs/{run['id']}/approve", "-X", "POST")
+            try:
+                gh(f"repos/{REPO}/actions/runs/{run['id']}/approve", "-X", "POST")
+            except subprocess.CalledProcessError as e:
+                reason = " ".join((e.stderr or e.stdout or str(e)).split())[:300]
+                log(f"approve-ci: #{number} run {run['id']} refused by GitHub: {reason}")
+                continue
+            log(f"approve-ci: #{number} run {run['id']} approved")
             if run["head_sha"] not in done:
                 gh(f"repos/{REPO}/issues/{number}/comments", "-X", "POST", "--input", "-",
                    data={"body": f"{CI_MARK} {uid} {run['head_sha']} -->\nCI started for {run['head_sha'][:7]}."})
                 approved[uid] = approved.get(uid, 0) + 1
                 total += 1
+        else:
+            log(f"approve-ci: #{number} run {run['id']} would be approved")
         done.add(run["head_sha"])
     return 0
 

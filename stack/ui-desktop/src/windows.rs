@@ -60,6 +60,10 @@ pub struct Window(pub(crate) u64);
 /// except that the program's menu keeps the title it has.
 pub fn open<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'static) -> Result<Window, Error> {
     let opener = CURRENT.get().ok_or(Error::NotRunning)?;
+    #[cfg(target_os = "linux")]
+    if crate::webview::running() {
+        return Err(Error::Unsupported);
+    }
     let window = number();
     want(Want::Open { window, opener, config: Box::new(config.clone()), host: Host::new::<A>(config, state) });
     Ok(Window(window))
@@ -68,6 +72,25 @@ pub fn open<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 's
 /// The window whose app is running, `None` outside of one.
 pub fn this() -> Option<Window> {
     CURRENT.get().map(Window)
+}
+
+struct Current {
+    previous: Option<u64>,
+    pending: Option<usize>,
+}
+
+impl Drop for Current {
+    fn drop(&mut self) {
+        CURRENT.set(self.previous);
+        if let Some(pending) = self.pending {
+            // A handler that did not return has no answer to commit its requests.
+            let discarded = WANTED.with_borrow_mut(|wanted| {
+                let keep = pending.min(wanted.len());
+                wanted.split_off(keep)
+            });
+            drop(discarded);
+        }
+    }
 }
 
 impl Window {
@@ -355,9 +378,13 @@ impl Windows {
         if call == Some("start") {
             crate::dialog::dismiss(window);
         }
-        let before = CURRENT.replace(Some(window));
+        let mut before = Current {
+            previous: CURRENT.replace(Some(window)),
+            pending: Some(WANTED.with_borrow(|wanted| wanted.len())),
+        };
         let answer = open.host.answer(method, url, body);
-        CURRENT.set(before);
+        before.pending = None;
+        drop(before);
         if call == Some("start") && answer.status == 200 {
             open.asked = false;
             let waiting = open.waiting.take().unwrap_or_default();

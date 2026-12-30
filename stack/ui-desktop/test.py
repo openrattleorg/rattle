@@ -8,9 +8,20 @@ Last, run examples/server.rs as a server and as an app that calls it.
 
     python3 -B stack/ui-desktop/test.py          # nothing appears
     python3 -B stack/ui-desktop/test.py --show   # the window comes up for a second
+
+On Linux, use examples/check_linux.rt in a real X11 window, with a mouse and a keyboard. This needs WebKitGTK 4.1,
+Openbox, Xvfb, xauth, xdotool, xprop, D-Bus, the Rattle compiler package and cc:
+
+    dbus-run-session -- xvfb-run -a python3 -B stack/ui-desktop/test.py
+
+There, --wayland starts it under a Wayland compositor, with WAYLAND_DISPLAY set, and --counter PATH clicks the Quit
+button of a build of examples/counter.rt.
 """
 
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import argparse
 import os
 import shutil
 import struct
@@ -18,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zlib
 
 HERE = Path(__file__).resolve().parent
@@ -182,9 +194,252 @@ def pictures(work, home):
     print("desktop pictures: four taken with no window, read back by zlib and sips")
 
 
+# The window on Linux: WebKitGTK with a real X11 window, Openbox and XTEST, or a Wayland compositor.
+TIMEOUT = 30
+
+HIDE_WEBKIT = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <string.h>
+
+void *dlopen(const char *name, int flags) {
+    if (name && !strcmp(name, "libwebkit2gtk-4.1.so.0"))
+        return NULL;
+    void *(*next)(const char *, int) = dlsym(RTLD_NEXT, "dlopen");
+    return next(name, flags);
+}
+"""
+
+
+def build_linux(work):
+    built = programs.build(work / "built", ["foreign", "foreign-gtk", "ui", "ui-state", "ui-desktop"],
+                           {"counter": HERE / "examples/counter.rt", "check_linux": HERE / "examples/check_linux.rt"})
+    for name, program in built.items():
+        shutil.copy(program, work / name)
+    subprocess.run(["cc", "-x", "c", "-shared", "-fPIC", "-o", work / "hide-webkit.so", "-", "-ldl"],
+                   input=HIDE_WEBKIT, text=True, check=True)
+
+
+def xdo(*words, env=None):
+    return subprocess.check_output(["xdotool", *map(str, words)], env=env, text=True, timeout=TIMEOUT).strip()
+
+
+def x11_window(title):
+    return xdo("search", "--sync", "--onlyvisible", "--name", "^" + title + "$").splitlines()[0]
+
+
+def x11_click(wid, x, y):
+    xdo("mousemove", "--window", wid, x, y, "click", 1)
+
+
+@contextmanager
+def openbox():
+    with subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as manager:
+        try:
+            # A window that opens before Openbox manages the screen may stay unmapped, and xdotool waits for it in vain.
+            deadline = time.monotonic() + TIMEOUT
+            while "(WINDOW)" not in subprocess.check_output(["xprop", "-root", "_NET_CLIENT_LIST"], text=True,
+                                                            timeout=TIMEOUT):
+                assert manager.poll() is None, "Openbox ended early: " + manager.stderr.read()
+                assert time.monotonic() < deadline, "Openbox doesn't manage the screen"
+                time.sleep(0.02)
+            yield
+        finally:
+            manager.terminate()
+            manager.communicate(timeout=TIMEOUT)
+
+
+@contextmanager
+def linux_app(args, env):
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+                stdout, stderr = process.communicate(timeout=TIMEOUT)
+                if stdout or stderr:
+                    print(stdout + stderr, end="")
+
+
+def finished(process, expected):
+    stdout, stderr = process.communicate(timeout=TIMEOUT)
+    assert process.returncode == 0 and stdout.splitlines() == expected, (process.returncode, stdout, stderr)
+
+
+@contextmanager
+def listen():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"outside the app")
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        running = threading.Thread(target=server.serve_forever)
+        running.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            running.join(timeout=TIMEOUT)
+            if requests:
+                print(f"Unexpected requests at the loopback server: {requests}", file=sys.stderr)
+
+
+def opener(work, env):
+    """Give GIO a test-only HTTP handler that records an address without requesting it."""
+    config, applications = work / "config", work / "data/applications"
+    config.mkdir()
+    applications.mkdir(parents=True)
+    launch = work / "launch"
+    launch.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$LINUX_DESKTOP_LAUNCHED"\n')
+    launch.chmod(0o755)
+    (applications / "desktop-test.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Desktop test\n"
+        f"Exec={launch} %u\nMimeType=x-scheme-handler/http;\n")
+    (config / "mimeapps.list").write_text("[Default Applications]\nx-scheme-handler/http=desktop-test.desktop;\n")
+    logfile = work / "opened-url"
+    env.update(XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(applications.parent), LINUX_DESKTOP_LAUNCHED=str(logfile))
+    return logfile
+
+
+def opened(logfile, url):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        if logfile.exists() and logfile.read_text() == url + "\n":
+            return
+        time.sleep(0.05)
+    assert False, f"the system opener did not receive {url}"
+
+
+def x11(work, env):
+    logfile = opener(work, env)
+    with openbox(), listen() as (origin, requests):
+        with linux_app([work / "check_linux", origin], env) as process:
+            wid = x11_window("Linux desktop ready")
+            xdo("windowactivate", "--sync", wid)
+            x11_click(wid, 70, 22)
+            assert x11_window("Linux desktop counted") == wid
+            x11_click(wid, 70, 57)
+            assert x11_window("Linux desktop canceled") == wid
+            x11_click(wid, 70, 92)
+            xdo("type", "hello")
+            assert x11_window("Linux desktop typed") == wid
+            x11_click(wid, 70, 127)
+            assert x11_window("Linux desktop checked navigation") == wid
+            x11_click(wid, 70, 162)
+            opened(logfile, origin + "/clicked")
+            xdo("key", "Alt+F4")
+            finished(process, ["ready", "count 1", "canceled", "typed hello", "window manager close", "dropped", "returned"])
+        assert requests == [], requests
+        with linux_app([work / "check_linux", origin], env) as process:
+            wid = x11_window("Linux desktop ready")
+            xdo("windowactivate", "--sync", wid)
+            x11_click(wid, 70, 197)
+            finished(process, ["ready", "quit", "dropped", "returned"])
+    print("X11 click, rendered count, canceled form, typing, denied navigation, external link, WM close and quit")
+
+
+@contextmanager
+def pixel_reader():
+    import ctypes as c
+
+    # Xvfb uses an X11 drawable for the client area. Read the center without moving the pointer.
+    x11 = c.CDLL("libX11.so.6")
+    x11.XOpenDisplay.argtypes = [c.c_char_p]
+    x11.XOpenDisplay.restype = c.c_void_p
+    x11.XCloseDisplay.argtypes = [c.c_void_p]
+    x11.XGetImage.argtypes = [c.c_void_p, c.c_ulong, c.c_int, c.c_int, c.c_uint, c.c_uint, c.c_ulong, c.c_int]
+    x11.XGetImage.restype = c.c_void_p
+    x11.XGetPixel.argtypes = [c.c_void_p, c.c_int, c.c_int]
+    x11.XGetPixel.restype = c.c_ulong
+    x11.XDestroyImage.argtypes = [c.c_void_p]
+    display = x11.XOpenDisplay(None)
+    assert display
+    try:
+        def get(wid):
+            image = x11.XGetImage(display, int(wid), 170, 120, 1, 1, c.c_ulong(-1).value, 2)
+            assert image
+            try:
+                return x11.XGetPixel(image, 0, 0)
+            finally:
+                x11.XDestroyImage(image)
+        yield get
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def script_alert(work, env):
+    with openbox(), pixel_reader() as pixel, linux_app([work / "check_linux", "--alert"], env) as process:
+        wid = x11_window("Linux script alert")
+        xdo("windowactivate", "--sync", wid)
+        for cover in (False, True):
+            deadline = time.monotonic() + TIMEOUT
+            while (pixel(wid) != 0xC50010) != cover and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (pixel(wid) != 0xC50010) == cover, "expected the alert to cover the red page" if cover else "page did not paint"
+            if not cover:
+                x11_click(wid, 24, 18)
+        xdo("key", "Alt+F4")
+        finished(process, ["alert app requested quit", "alert app dropped", "alert run returned"])
+    print("app quit while a WebKit script alert covered the page")
+
+
+def startup_errors(work, env):
+    without_library = {**env, "LD_PRELOAD": str(work / "hide-webkit.so")}
+    without_display = {key: value for key, value in env.items() if key not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    for case, wanted in [(without_library, "libwebkit2gtk-4.1-0"), (without_display, "GTK could not open an X11 or Wayland display")]:
+        done = subprocess.run([work / "counter"], env=case, capture_output=True, text=True, timeout=TIMEOUT)
+        assert done.returncode == 1 and wanted in done.stderr, (done.returncode, done.stdout, done.stderr)
+    print("missing WebKitGTK and missing display produce different errors")
+
+
+def linux():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--wayland", action="store_true")
+    mode.add_argument("--counter", type=Path)
+    args = parser.parse_args()
+    env = {**os.environ, "GDK_BACKEND": "wayland" if args.wayland else "x11"}
+    if args.counter:
+        with openbox(), linux_app([args.counter.resolve()], env) as process:
+            wid = x11_window("Counter")
+            xdo("windowactivate", "--sync", wid)
+            xdo("mousemove", "--window", wid, 170, 50)
+            # The native window maps before WebKit finishes mounting. Keep clicking the Quit button
+            # until the running app receives it and exits.
+            deadline = time.monotonic() + TIMEOUT
+            while process.poll() is None and time.monotonic() < deadline:
+                xdo("click", 1)
+                time.sleep(0.05)
+            finished(process, [])
+        print("counter mounted under X11 and its Quit button worked")
+        return
+    with tempfile.TemporaryDirectory(prefix="desktop-linux-") as directory:
+        work = Path(directory)
+        build_linux(work)
+        if args.wayland:
+            with linux_app([work / "check_linux", "", "--auto-quit"], env) as process:
+                finished(process, ["ready", "dropped", "returned"])
+            print("Wayland window and page started, then the app quit")
+        else:
+            x11(work, env)
+            script_alert(work, env)
+            startup_errors(work, env)
+
+
 def main():
+    if sys.platform == "linux":
+        return linux()
     if sys.platform != "darwin":
-        raise SystemExit("ui-desktop: the window is macOS only for now")
+        raise SystemExit("ui-desktop: this test runs on macOS and Linux; click.py is the one for Windows")
     with tempfile.TemporaryDirectory() as work:
         try:
             # The web view keeps its caches under the home folder; this one goes with the test.

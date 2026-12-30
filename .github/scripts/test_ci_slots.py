@@ -409,6 +409,35 @@ class Pump(unittest.TestCase):
         # GitHub may answer 201 for it and start nothing, so it would stay first in line for ever.
         self.assertEqual(self.started(conflicting=[1]), [2, 3])
 
+    def test_failed_tests_do_not_hold_back_long_jobs(self):
+        limits = dict(L, long_jobs=2, long_jobs_idle=4, pr_runs=1, contributor_runs=0)
+        prs = [pr(n, f"sha{n}") for n in range(1, 6)]
+        passed = [done(n, "success") for n in range(1, 5)]
+        lanes = [done(n + 10, "skipped", sha=f"sha{n}") for n in range(1, 5)]
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                started.append(int(path.split("/")[-2]))
+                return {}
+            if "/pulls?" in path:
+                return prs
+            if "/jobs?" in path:
+                return {"jobs": jobs}
+            if path.endswith("&page=1") and "branch=main" not in path:
+                if S.TESTS in path:
+                    return {"workflow_runs": passed + tests}
+                if S.LANE in path:
+                    return {"workflow_runs": lanes}
+            return {"workflow_runs": []}
+
+        for tests, jobs, expected in (([done(5, "failure")], FAILED, [11, 12, 13, 14]),
+                                      ([done(5, "failure")], [], [11, 12]),
+                                      ([done(5, "cancelled"), run(6)], [], [11, 12])):
+            started = []
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", return_value=(limits, KINDS)):
+                S.pump("o/r", False, now=NOW, api=api)
+            self.assertEqual(started, expected)
+
     def test_a_landing_run_below_the_first_page_still_starts(self):
         # Every antt push leaves a skipped landing run, so an older pull request's
         # newest one falls below the first page; its gate must still be found.
@@ -455,6 +484,20 @@ class Pump(unittest.TestCase):
         self.assertFalse(self.again("failure", 0, file="antt.yml"))
         # Not without end.
         self.assertFalse(self.again("failure", 0, run_attempt=L["max_waits"]))
+
+    def test_trusted_base_asks_again_for_stale_duplicate_red_runs(self):
+        """Issue #2131: stale duplicate red trusted-base runs must not block merge when the head is free."""
+        other = dict(done(9, "success", sha="a"), path=".github/workflows/rattle-programs.yml", updated_at=ago(30))
+        # A newer green run does not clear an older red duplicate.
+        new_green = dict(done(2, "success", sha="a"), run_started_at=ago(50))
+        old_red = dict(done(1, "failure", sha="a"), run_started_at=ago(60))
+        out = S.ask_again([pr(1, "a")], [new_green, old_red], [other], lambda sha: 0, L)
+        self.assertEqual([run["id"] for run in out], [1])
+        # One retry at a time: parallel reruns share trusted-base concurrency and can cancel each other.
+        new_red = dict(done(2, "failure", sha="a"), run_started_at=ago(50))
+        old_red = dict(done(1, "failure", sha="a"), run_started_at=ago(60))
+        out = S.ask_again([pr(1, "a")], [new_red, old_red], [other], lambda sha: 0, L)
+        self.assertEqual([run["id"] for run in out], [2])
 
     def test_one_pass_of_the_pump_starts_trusted_base_again(self):
         gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")

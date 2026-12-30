@@ -6,6 +6,7 @@
 use super::crate_items::type_name;
 use super::levels::{
     Attribute, Expectation, Setting, after_attributes, attributes_in, end_of_part, token_from,
+    token_from_in,
 };
 use base::{ItemId, Span};
 use driver::Module;
@@ -18,6 +19,8 @@ pub struct Page<'a> {
     pub items: Vec<Entry<'a>>,
     /// It still has the attributes that the compiler erases.
     pub text: &'a str,
+    /// Whether this file uses `.rs` raw identifiers (`r#<name>`).
+    pub is_rs: bool,
     /// Where the token with each word starts. A word may be a string's or a contract's, and none is a
     /// comment's.
     words: HashMap<&'a str, Vec<usize>>,
@@ -73,11 +76,13 @@ impl<'a> Page<'a> {
         inherited: &mut HashMap<ItemId, Vec<Setting>>,
     ) -> Self {
         let text = written(module);
+        let is_rs = module.is_rs();
         let mut page = Page {
             module,
             items: Vec::new(),
             text,
-            words: words_in(text),
+            is_rs,
+            words: words_in(text, is_rs),
             regions: Vec::new(),
             outside: inherited.remove(&module.id()).unwrap_or_default(),
             expected: Vec::new(),
@@ -243,11 +248,19 @@ fn written(module: &Module) -> &str {
 }
 
 #[never_panics]
-fn words_in(text: &str) -> HashMap<&str, Vec<usize>> {
+fn words_in(text: &str, is_rs: bool) -> HashMap<&str, Vec<usize>> {
     let (mut found, mut position) = (HashMap::<&str, Vec<usize>>::new(), 0usize);
     while position < text.len() {
-        let (start, token) = token_from(text, position);
+        let (start, token) = token_from_in(text, position, is_rs);
         position = start.saturating_add(token.len().max(1));
+        if is_rs
+            && let Some(word) = token.strip_prefix("r#")
+            && !word.ends_with('"')
+            && !word.ends_with('#')
+        {
+            found.entry(word).or_default().push(start);
+            continue;
+        }
         let mut words = Words::of(token);
         while let Some(word) = words.next() {
             found.entry(word).or_default().push(start);

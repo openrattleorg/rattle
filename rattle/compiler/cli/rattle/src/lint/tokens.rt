@@ -3,7 +3,7 @@
 
 //! A function's tokens, and what is around each.
 
-use super::levels::token_from;
+use super::levels::token_from_in;
 
 #[derive(Clone, Copy)]
 pub struct Token<'a> {
@@ -18,16 +18,23 @@ pub struct Token<'a> {
 #[derive(Drop)]
 pub struct Tokens<'a> {
     all: Vec<Token<'a>>,
+    is_rs: bool,
 }
 
 impl<'a> Tokens<'a> {
     /// It gives `None` if the brackets don't match, as may happen in a contract.
     #[never_panics]
     pub fn within(text: &'a str, start: usize, end: usize) -> Option<Self> {
+        Tokens::within_in(text, start, end, false)
+    }
+
+    /// Like [`Tokens::within`], joining `.rs` raw identifiers `r#<name>` when `is_rs` is true.
+    #[never_panics]
+    pub fn within_in(text: &'a str, start: usize, end: usize, is_rs: bool) -> Option<Self> {
         let (mut all, mut open) = (Vec::<Token<'a>>::new(), Vec::<usize>::new());
         let mut position = start;
         while position < end {
-            let (start, text) = token_from(text, position);
+            let (start, text) = token_from_in(text, position, is_rs);
             position = start.saturating_add(text.len().max(1));
             if text.is_empty() || start >= end {
                 continue;
@@ -52,10 +59,15 @@ impl<'a> Tokens<'a> {
             }
         }
         if open.is_empty() {
-            Some(Tokens { all })
+            Some(Tokens { all, is_rs })
         } else {
             None
         }
+    }
+
+    #[never_panics]
+    pub fn is_rs(&self) -> bool {
+        self.is_rs
     }
 
     #[never_panics]
@@ -120,6 +132,23 @@ pub fn bare(text: &str) -> &str {
     text.strip_prefix("r#").unwrap_or(text)
 }
 
+#[never_panics]
+pub fn is_keyword_name(name: &str, is_rs: bool) -> bool {
+    let kind = syntax::first_token(name.as_bytes()).0;
+    !matches!(kind, syntax::TokenKind::Identifier) && !(is_rs && kind.is_name_in_rs(name))
+}
+
+/// Keeps `r#match` distinct from the keyword `match`, while still pairing `r#count` with `count`
+/// (and in `.rs` files, pairing `r#ghost` with contract words that are ordinary names there).
+#[never_panics]
+pub fn matches_name(token: &str, raw_name: &str, name: &str, is_rs: bool) -> bool {
+    if raw_name.starts_with("r#") && is_keyword_name(name, is_rs) {
+        token == raw_name
+    } else {
+        bare(token) == name
+    }
+}
+
 /// A keyword counts too, but not a literal.
 #[never_panics]
 pub fn is_name(text: &str) -> bool {
@@ -132,7 +161,7 @@ pub fn is_name(text: &str) -> bool {
 #[never_panics]
 pub fn only_reads(name: &str) -> bool {
     matches!(
-        name,
+        bare(name),
         "assert"
             | "assert_eq"
             | "assert_ne"

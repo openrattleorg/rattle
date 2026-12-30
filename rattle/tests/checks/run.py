@@ -43,7 +43,12 @@ def check_errors(builder, test):
                              capture_output=True, timeout=SECONDS)
     except subprocess.TimeoutExpired:
         raise Failure(f"the compiler ran for {SECONDS} seconds") from None
-    expected = graph.path(absolute(given["expected"], package)).read_bytes()
+    try:
+        expected = graph.path(absolute(given["expected"], package)).read_bytes()
+    except FileNotFoundError:
+        raise Failure(
+            f"expected file {given['expected']} is missing; compiler ended with {run.returncode}:\n{shown(run.stderr)}"
+        ) from None
     if run.returncode != 1:
         raise Failure(f"the compiler ended with {run.returncode}, not 1: {shown(run.stderr)}")
     if run.stderr != expected:

@@ -144,6 +144,14 @@ class Commit(unittest.TestCase):
         self.assertIn("take the difference off LEFT", self.main(two, {"made-up/a.sh": 3})[1])
         self.assertIn("take the difference off LEFT", self.main({"antt/build.sh": f"{C} build\n"}, {"made-up/a.sh": 1})[1])
 
+    def test_a_translation_may_repeat_the_lines_of_its_english_page_and_no_others(self):
+        english = {"README.md": f"```\n{C} build\n```\n"}
+        copy = {**english, "docs/i18n/README.zh-tw.md": english["README.md"]}
+        self.assertEqual(self.main(copy, {"README.md": 1}), (0, ""))
+        for text in (f"```\n{C} test\n```\n", f"```\n{C} build\n{C} build\n```\n"):
+            self.assertIn("README.zh.md", self.main({**english, "docs/i18n/README.zh.md": text}, {"README.md": 1})[1])
+        self.assertIn("docs/other.md", self.main({**english, "docs/other.md": english["README.md"]}, {"README.md": 1})[1])
+
     def test_one_git_reads_every_file_of_a_commit(self):
         files = {"made-up/a.sh": "two words  # \u00fcber\n", "made-up/empty.sh": "", "made-up/b.sh": "two\nlines"}
         said = b"".join(b"%040d blob %d\n%s\n" % (n, len(t.encode()), t.encode()) for n, t in enumerate(files.values()))

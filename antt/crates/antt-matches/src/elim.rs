@@ -693,7 +693,7 @@ fn method<S: Sem>(
     let orders = tree::Orders::default();
     for a in &mut alive {
         let whole = in_each.iter().find(|whole| whole.clause == a.clause);
-        (a.under_a_motive, a.case_of) = (Some(orders.clone()), Some((decl.con, whole.is_none())));
+        (a.under_a_motive, a.case_of) = (Some(orders.clone()), Some((decl.con, None)));
         let Some(whole) = whole else {
             continue;
         };
@@ -710,6 +710,7 @@ fn method<S: Sem>(
         let slot = st.label.add_whole(value, Some(ty), None, false);
         a.counts_with(whole);
         a.is_copied_at(slot);
+        a.case_of = Some((decl.con, Some(slot)));
         if let Some(Pat::Variable { name, .. }) = takes_the_rest(tree::clause(cases, a.clause)) {
             a.names.push((*name, slot));
         }

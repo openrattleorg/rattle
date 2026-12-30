@@ -135,7 +135,7 @@ enum Page {
 /// one of the next pictures, not always in the first.
 #[cfg(target_os = "macos")]
 pub struct Offscreen {
-    view: foreign::webview::offscreen::Offscreen,
+    view: crate::webview::offscreen::Offscreen,
     page: std::rc::Rc<std::cell::Cell<Page>>,
     line: Line,
 }
@@ -146,7 +146,7 @@ impl Offscreen {
     /// `Config::size`. Only from the main thread, and while no window and no other `Offscreen` is open. The host's own
     /// windows, menu and event loop stay as they are. A window that the app opens stays off the screen.
     pub fn open<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'static) -> Result<Self, Error> {
-        use foreign::webview;
+        use crate::webview;
         let config = crate::told_when_ready(config);
         let host = crate::host::Host::new::<A>(&config, state);
         let program = crate::Program(crate::windows::Windows::new(&config, host));
