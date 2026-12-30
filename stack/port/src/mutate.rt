@@ -3,9 +3,10 @@
 
 //! Pure mutation planning and report formatting compatible with `stack/controls.py`.
 //!
-//! Generates boundary and condition-negation mutants from `.rt` source lines,
-//! scores completed runs fail-closed in basis points, and encodes JSON and
-//! SARIF 2.1.0 outputs via `json`.
+//! Generates boundary and condition-negation mutants from executable `.rt` source
+//! (comments and literals masked), ensures unique control anchors, scores completed
+//! runs fail-closed in basis points (timeouts are not counted as killed), and
+//! encodes JSON, SARIF 2.1.0, and Python-compatible control tuples via `json`.
 
 use json::{encode, Object, Value};
 
@@ -26,12 +27,12 @@ impl MutantKind {
     }
 }
 
-/// One proposed single-line mutation against a `.rt` file.
+/// One proposed mutation against a `.rt` file (expanded with context lines when needed for uniqueness).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mutant {
     pub id: usize,
     pub file: String,
-    /// 1-based line number.
+    /// 1-based line number of the mutated line.
     pub line: usize,
     pub kind: MutantKind,
     pub original: String,
@@ -62,7 +63,7 @@ pub struct MutationReport {
     pub survived: usize,
     pub timeout: usize,
     pub unviable: usize,
-    /// Kill percentage scaled by 100 (`10000` == `100.00%`).
+    /// Kill percentage scaled by 100 (`10000` == `100.00%`). Timeouts are excluded from killed.
     pub score_bps: u32,
     pub meets_threshold: bool,
     pub survived_mutants: Vec<Mutant>,
@@ -77,24 +78,193 @@ const RULES: [(MutantKind, &str, &str); 6] = [
     (MutantKind::CondNeg, " != ", " == "),
 ];
 
-/// Generates single-line boundary and equality-negation mutants for `source`.
+/// Pushes `n` ASCII spaces so masked byte offsets stay aligned with `raw`.
+fn push_spaces(out: &mut String, n: usize) {
+    for _ in 0..n {
+        out.push(' ');
+    }
+}
+
+/// Masks Rust/Rattle line comments, nested block comments, strings, raw strings, and char literals.
+fn mask_executable_lines(source: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Code,
+        Block(usize),
+        Str,
+        Raw(usize),
+    }
+    let mut state = State::Code;
+    let mut masked_lines = Vec::new();
+    for line in source.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match state {
+                State::Block(depth) => {
+                    push_spaces(&mut out, c.len_utf8());
+                    if c == '*' && next == Some('/') {
+                        push_spaces(&mut out, 1);
+                        i += 1;
+                        state = if depth == 1 { State::Code } else { State::Block(depth - 1) };
+                    } else if c == '/' && next == Some('*') {
+                        push_spaces(&mut out, 1);
+                        i += 1;
+                        state = State::Block(depth + 1);
+                    }
+                }
+                State::Str => {
+                    push_spaces(&mut out, c.len_utf8());
+                    if c == '\\' {
+                        if let Some(esc) = next {
+                            push_spaces(&mut out, esc.len_utf8());
+                            i += 1;
+                        }
+                    } else if c == '"' {
+                        state = State::Code;
+                    }
+                }
+                State::Raw(hashes) => {
+                    push_spaces(&mut out, c.len_utf8());
+                    if c == '"' {
+                        let mut matched = 0;
+                        while matched < hashes && chars.get(i + 1 + matched) == Some(&'#') {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            push_spaces(&mut out, hashes);
+                            i += hashes;
+                            state = State::Code;
+                        }
+                    }
+                }
+                State::Code => {
+                    if c == '/' && next == Some('/') {
+                        while i < chars.len() {
+                            push_spaces(&mut out, chars[i].len_utf8());
+                            i += 1;
+                        }
+                        break;
+                    } else if c == '/' && next == Some('*') {
+                        push_spaces(&mut out, 2);
+                        i += 1;
+                        state = State::Block(1);
+                    } else if c == 'r' && matches!(next, Some('"' | '#')) {
+                        let mut hashes = 0;
+                        while chars.get(i + 1 + hashes) == Some(&'#') {
+                            hashes += 1;
+                        }
+                        if chars.get(i + 1 + hashes) == Some(&'"') {
+                            push_spaces(&mut out, 2 + hashes);
+                            i += 1 + hashes;
+                            state = State::Raw(hashes);
+                        } else {
+                            out.push(c);
+                        }
+                    } else if c == '"' {
+                        push_spaces(&mut out, 1);
+                        state = State::Str;
+                    } else if c == '\'' {
+                        // Distinguish char literals ('<', '\'') from lifetimes ('a).
+                        if next == Some('\\') {
+                            let mut j = i + 2;
+                            while j < chars.len() && j <= i + 10 && chars[j] != '\'' {
+                                j += 1;
+                            }
+                            if j < chars.len() && chars[j] == '\'' {
+                                for k in i..=j {
+                                    push_spaces(&mut out, chars[k].len_utf8());
+                                }
+                                i = j;
+                            } else {
+                                out.push(c);
+                            }
+                        } else if chars.get(i + 2) == Some(&'\'') {
+                            push_spaces(&mut out, c.len_utf8() + next.map_or(0, char::len_utf8) + 1);
+                            i += 2;
+                        } else {
+                            out.push(c);
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+            }
+            i += 1;
+        }
+        masked_lines.push(out);
+    }
+    masked_lines
+}
+
+/// Reports whether a masked line is a pure function signature (no body on the same line).
+fn is_signature_only(masked_trimmed: &str) -> bool {
+    let starts_fn = masked_trimmed.starts_with("fn ")
+        || masked_trimmed.starts_with("pub fn ")
+        || masked_trimmed.starts_with("pub(")
+        || masked_trimmed.starts_with("async fn ")
+        || masked_trimmed.starts_with("const fn ")
+        || masked_trimmed.starts_with("unsafe fn ");
+    starts_fn && masked_trimmed.contains("->") && !masked_trimmed.contains('{')
+}
+
+/// Expands `[idx..=idx]` symmetrically with surrounding lines until `original` occurs once in `source`.
+fn build_unique_anchor(source: &str, lines: &[&str], idx: usize, mutated_line: &str) -> (String, String) {
+    let single = lines[idx].trim().to_string();
+    if source.matches(&single).count() == 1 {
+        return (single, mutated_line.trim().to_string());
+    }
+    let mut lo = idx;
+    let mut hi = idx;
+    loop {
+        let orig = lines[lo..=hi].join("\n");
+        if source.matches(&orig).count() == 1 {
+            let mut repl_lines: Vec<&str> = lines[lo..=hi].to_vec();
+            repl_lines[idx - lo] = mutated_line;
+            return (orig, repl_lines.join("\n"));
+        }
+        let moved_lo = if lo > 0 {
+            lo -= 1;
+            true
+        } else {
+            false
+        };
+        let moved_hi = if hi + 1 < lines.len() {
+            hi += 1;
+            true
+        } else {
+            false
+        };
+        if !moved_lo && !moved_hi {
+            return (orig, {
+                let mut repl_lines: Vec<&str> = lines[lo..=hi].to_vec();
+                repl_lines[idx - lo] = mutated_line;
+                repl_lines.join("\n")
+            });
+        }
+    }
+}
+
+/// Generates single-line boundary and equality-negation mutants from executable source.
 ///
-/// Comment-only lines and blank lines are skipped. Each line emits at most the
-/// first matching rule so generated tuples remain minimal and reviewable.
+/// Comments and string/char literals are masked before matching so non-executable
+/// text cannot be mutated or shadow a real comparison on the same line.
 pub fn generate_mutants(file: &str, source: &str) -> Vec<Mutant> {
+    let lines: Vec<&str> = source.lines().collect();
+    let masked = mask_executable_lines(source);
     let mut out = Vec::new();
     let mut next_id = 1usize;
 
-    for (idx, raw) in source.lines().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue;
-        }
-        if trimmed.contains("->") && !trimmed.contains("if ") && !trimmed.contains("while ") {
+    for (idx, (raw, exec)) in lines.iter().zip(masked.iter()).enumerate() {
+        let exec_trimmed = exec.trim();
+        if exec_trimmed.is_empty() || is_signature_only(exec_trimmed) {
             continue;
         }
         for (kind, needle, repl) in RULES {
-            if let Some(pos) = raw.find(needle) {
+            if let Some(pos) = exec.find(needle) {
                 let mut mutated = String::new();
                 if let Some(prefix) = raw.get(..pos) {
                     mutated.push_str(prefix);
@@ -103,13 +273,14 @@ pub fn generate_mutants(file: &str, source: &str) -> Vec<Mutant> {
                 if let Some(suffix) = raw.get(pos + needle.len()..) {
                     mutated.push_str(suffix);
                 }
+                let (original, replacement) = build_unique_anchor(source, &lines, idx, &mutated);
                 out.push(Mutant {
                     id: next_id,
                     file: file.to_string(),
                     line: idx + 1,
                     kind,
-                    original: trimmed.to_string(),
-                    replacement: mutated.trim().to_string(),
+                    original,
+                    replacement,
                 });
                 next_id += 1;
                 break;
@@ -120,18 +291,45 @@ pub fn generate_mutants(file: &str, source: &str) -> Vec<Mutant> {
     out
 }
 
-/// Formats one mutant as a `stack/controls.py` tuple entry.
+/// Encodes a string as a Python-compatible double-quoted literal via JSON escaping.
+fn py_str(text: &str) -> String {
+    encode(&Value::String(text.to_string()))
+}
+
+/// Formats one mutant as a `stack/controls.py` tuple entry using Python-compatible string escaping.
 pub fn format_control_tuple(crate_name: &str, mutant: &Mutant, test_name: &str) -> String {
     format!(
-        "    ({:?}, {:?},\n     {:?}, {:?},\n     {:?}),",
-        crate_name, mutant.file, mutant.original, mutant.replacement, test_name
+        "    ({}, {},\n     {}, {},\n     {}),",
+        py_str(crate_name),
+        py_str(&mutant.file),
+        py_str(&mutant.original),
+        py_str(&mutant.replacement),
+        py_str(test_name),
     )
+}
+
+/// Formats a `stack/controls.py` tuple only when `mutant.original` occurs exactly once in `source`.
+pub fn format_control_tuple_checked(
+    source: &str,
+    crate_name: &str,
+    mutant: &Mutant,
+    test_name: &str,
+) -> Result<String, String> {
+    let count = source.matches(&mutant.original).count();
+    if count != 1 {
+        return Err(format!(
+            "ambiguous control anchor for mutant #{} (matched {count} times)",
+            mutant.id
+        ));
+    }
+    Ok(format_control_tuple(crate_name, mutant, test_name))
 }
 
 /// Evaluates completed mutant results fail-closed against `threshold_bps`.
 ///
-/// `meets_threshold` is false if there are zero mutants, any mutant is
-/// unviable, or `score_bps < threshold_bps`.
+/// Timeouts give no verdict (matching `stack/controls.py`), so they are excluded
+/// from `killed`, and `meets_threshold` is false if there are zero mutants, any
+/// unviable mutant, any timeout, or `score_bps < threshold_bps`.
 pub fn evaluate(results: &[MutantResult], threshold_bps: u32) -> MutationReport {
     let mut killed = 0usize;
     let mut survived = 0usize;
@@ -155,9 +353,9 @@ pub fn evaluate(results: &[MutantResult], threshold_bps: u32) -> MutationReport 
     let score_bps = if total == 0 {
         0
     } else {
-        (((killed + timeout) as u64 * 10000) / (total as u64)) as u32
+        ((killed as u64 * 10000) / (total as u64)) as u32
     };
-    let meets_threshold = total > 0 && unviable == 0 && score_bps >= threshold_bps;
+    let meets_threshold = total > 0 && unviable == 0 && timeout == 0 && score_bps >= threshold_bps;
 
     MutationReport {
         total,

@@ -7,7 +7,22 @@
 //! error codes are accepted. Strings, structs, callbacks, returned allocations,
 //! and non-empty `requires` clauses are rejected so the boundary stays total.
 
+use std::collections::HashSet;
+
 use json::{decode, encode, Object, Value};
+
+/// Maximum identifier length accepted in boundary specs.
+pub const MAX_IDENT_LEN: usize = 128;
+/// Maximum functions accepted in one boundary spec (bounds validation work).
+pub const MAX_FUNCTIONS: usize = 1024;
+/// Maximum parameters accepted on one boundary function.
+pub const MAX_PARAMS: usize = 256;
+/// Maximum error mappings accepted on one boundary function.
+pub const MAX_ERRORS: usize = 256;
+/// Maximum error message length (bytes) accepted on one boundary error code.
+pub const MAX_ERROR_MSG_LEN: usize = 512;
+/// Maximum validation problems collected before stopping early.
+pub const MAX_PROBLEMS: usize = 64;
 
 /// Scalar numeric or boolean type accepted by RFC 0075 v1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,10 +85,10 @@ impl ScalarType {
         }
     }
 
-    /// Returns the matching C type used in generated `abi3` glue.
+    /// Returns the matching C type used in generated `abi3` glue, aligned with `stack/cbindgen`.
     pub fn c_type(self) -> &'static str {
         match self {
-            ScalarType::Bool => "int",
+            ScalarType::Bool => "bool",
             ScalarType::I8 => "int8_t",
             ScalarType::I16 => "int16_t",
             ScalarType::I32 => "int32_t",
@@ -101,22 +116,26 @@ impl ScalarType {
         }
     }
 
-    /// Returns the PEP 3118 single-character format code for this scalar type.
-    pub fn buffer_format(self) -> &'static str {
+    /// Returns all native PEP 3118 single-character format codes with matching signedness.
+    ///
+    /// Generated C glue also checks `itemsize == sizeof(c_elem)` and `format[1] == '\0'`,
+    /// so codes whose width differs on the target platform (or endian-prefixed codes such
+    /// as `<q` / `>q`) remain rejected.
+    pub fn buffer_formats(self) -> &'static [char] {
         match self {
-            ScalarType::Bool => "?",
-            ScalarType::I8 => "b",
-            ScalarType::I16 => "h",
-            ScalarType::I32 | ScalarType::CInt => "i",
-            ScalarType::I64 => "q",
-            ScalarType::U8 => "B",
-            ScalarType::U16 => "H",
-            ScalarType::U32 => "I",
-            ScalarType::U64 => "Q",
-            ScalarType::Isize => "n",
-            ScalarType::Usize => "N",
-            ScalarType::F32 => "f",
-            ScalarType::F64 => "d",
+            ScalarType::Bool => &['?'],
+            ScalarType::I8 => &['b'],
+            ScalarType::I16 => &['h'],
+            ScalarType::I32 | ScalarType::CInt => &['i'],
+            ScalarType::I64 => &['q', 'l', 'n'],
+            ScalarType::U8 => &['B'],
+            ScalarType::U16 => &['H'],
+            ScalarType::U32 => &['I'],
+            ScalarType::U64 => &['Q', 'L', 'N'],
+            ScalarType::Isize => &['n', 'l', 'q'],
+            ScalarType::Usize => &['N', 'L', 'Q'],
+            ScalarType::F32 => &['f'],
+            ScalarType::F64 => &['d'],
         }
     }
 
@@ -256,8 +275,11 @@ pub struct PortSpec {
     pub functions: Vec<FunctionSpec>,
 }
 
-/// Reports whether `name` is a non-empty ASCII identifier.
+/// Reports whether `name` is a non-empty, bounded ASCII identifier.
 fn is_valid_ident(name: &str) -> bool {
+    if name.len() > MAX_IDENT_LEN {
+        return false;
+    }
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -272,11 +294,29 @@ fn is_valid_ident(name: &str) -> bool {
 fn is_c_reserved(name: &str) -> bool {
     matches!(
         name,
-        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double" | "else"
-            | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int" | "long" | "register"
-            | "restrict" | "return" | "short" | "signed" | "sizeof" | "static" | "struct" | "switch"
+        "auto" | "bool" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double" | "else"
+            | "enum" | "extern" | "false" | "float" | "for" | "goto" | "if" | "inline" | "int" | "long" | "register"
+            | "restrict" | "return" | "short" | "signed" | "sizeof" | "static" | "struct" | "switch" | "true"
             | "typedef" | "union" | "unsigned" | "void" | "volatile" | "while"
     )
+}
+
+/// Reports whether `name` is a Rattle keyword (`rattle/compiler/syntax/src/keyword.rt`).
+fn is_rattle_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "_" | "as" | "break" | "continue" | "else" | "ensures" | "false" | "fn" | "if" | "let" | "loop" | "mut"
+            | "pub" | "requires" | "return" | "true" | "use" | "while" | "Self" | "abstract" | "async" | "await"
+            | "become" | "box" | "const" | "crate" | "do" | "dyn" | "enum" | "extern" | "final" | "for" | "gen"
+            | "ghost" | "impl" | "in" | "macro" | "match" | "mod" | "move" | "override" | "priv" | "ref" | "self"
+            | "static" | "struct" | "super" | "trait" | "try" | "type" | "typeof" | "unsafe" | "unsized" | "virtual"
+            | "where" | "yield"
+    )
+}
+
+/// Reports whether `name` is accepted in both generated C and Rattle source.
+fn is_safe_ident(name: &str) -> bool {
+    is_valid_ident(name) && !is_c_reserved(name) && !is_rattle_keyword(name)
 }
 
 /// Reports whether `name` is one of the Python exceptions mapped by v1 glue.
@@ -284,78 +324,147 @@ fn is_allowed_exception(name: &str) -> bool {
     matches!(name, "ValueError" | "TypeError" | "OverflowError" | "RuntimeError")
 }
 
-/// Validates a `PortSpec` against RFC 0075 v1 boundary rules.
+/// Pushes a problem string while enforcing `MAX_PROBLEMS`.
+fn push_problem(problems: &mut Vec<String>, msg: String) {
+    if problems.len() < MAX_PROBLEMS {
+        problems.push(msg);
+    }
+}
+
+/// Validates a `PortSpec` against RFC 0075 v1 boundary rules in O(n) time.
 pub fn validate(spec: &PortSpec) -> Result<(), Vec<String>> {
     let mut problems = Vec::new();
-    if !is_valid_ident(&spec.module_name) || is_c_reserved(&spec.module_name) {
-        problems.push(format!("invalid module_name: {}", spec.module_name));
+    if !is_safe_ident(&spec.module_name) {
+        push_problem(&mut problems, format!("invalid or reserved module_name: {}", spec.module_name));
     }
     if spec.target_python_free_threaded {
-        problems.push("free-threaded Python builds are unsupported in RFC 0075 v1 (H4)".to_string());
+        push_problem(
+            &mut problems,
+            "free-threaded Python builds are unsupported in RFC 0075 v1 (H4)".to_string(),
+        );
     }
     if spec.functions.is_empty() {
-        problems.push("spec must declare at least one function".to_string());
+        push_problem(&mut problems, "spec must declare at least one function".to_string());
+    }
+    if spec.functions.len() > MAX_FUNCTIONS {
+        push_problem(
+            &mut problems,
+            format!("too many functions ({}; max {MAX_FUNCTIONS})", spec.functions.len()),
+        );
+        return Err(problems);
     }
 
-    let mut seen_fns = Vec::new();
+    let mut seen_fns: HashSet<&str> = HashSet::new();
+    let mut seen_c_symbols: HashSet<String> = HashSet::new();
+    seen_c_symbols.insert("port_bridge_ranges_overlap".to_string());
+    seen_c_symbols.insert(format!("{}_methods", spec.module_name));
+    seen_c_symbols.insert(format!("{}_module", spec.module_name));
+    seen_c_symbols.insert(format!("PyInit_{}", spec.module_name));
+
     for func in &spec.functions {
-        if !is_valid_ident(&func.name) || is_c_reserved(&func.name) {
-            problems.push(format!("invalid function name: {}", func.name));
+        if problems.len() >= MAX_PROBLEMS {
+            break;
         }
-        if seen_fns.contains(&func.name) {
-            problems.push(format!("duplicate function name: {}", func.name));
+        let fn_label = if func.name.len() > MAX_IDENT_LEN {
+            "<oversized-name>"
         } else {
-            seen_fns.push(func.name.clone());
+            func.name.as_str()
+        };
+        if !is_safe_ident(&func.name) {
+            push_problem(&mut problems, format!("invalid or reserved function name: {fn_label}"));
+        }
+        if !seen_fns.insert(func.name.as_str()) {
+            push_problem(&mut problems, format!("duplicate function name: {fn_label}"));
+        }
+        if func.name == "ranges_overlap" || func.name == "port_bridge_ranges_overlap" {
+            push_problem(&mut problems, format!("function name collides with bridge helper: {fn_label}"));
+        }
+        if !seen_c_symbols.insert(func.name.clone()) {
+            push_problem(&mut problems, format!("function name collides with generated C symbol: {fn_label}"));
+        }
+        let wrapper_name = format!("port_py_{}", func.name);
+        if !seen_c_symbols.insert(wrapper_name.clone()) {
+            push_problem(
+                &mut problems,
+                format!("generated wrapper collides with C symbol: {wrapper_name}"),
+            );
         }
         if !func.preconditions.is_empty() {
-            problems.push(format!(
-                "{}: non-empty requires rejected by RFC 0075 Rule 2 (check inputs inside Rattle)",
-                func.name
-            ));
+            push_problem(
+                &mut problems,
+                format!("{fn_label}: non-empty requires rejected by RFC 0075 Rule 2 (check inputs inside Rattle)"),
+            );
         }
         if !func.never_panics {
-            problems.push(format!(
-                "{}: never_panics must be true (a panic aborts the host process)",
-                func.name
-            ));
+            push_problem(
+                &mut problems,
+                format!("{fn_label}: never_panics must be true (a panic aborts the host process)"),
+            );
         }
         if !func.returns_c_int {
-            problems.push(format!(
-                "{}: v1 exports must return c_int and write outputs via caller-allocated out parameters",
-                func.name
-            ));
+            push_problem(
+                &mut problems,
+                format!("{fn_label}: v1 exports must return c_int and write outputs via caller-allocated out parameters"),
+            );
+        }
+        if func.params.len() > MAX_PARAMS {
+            push_problem(
+                &mut problems,
+                format!("{fn_label}: too many parameters ({}; max {MAX_PARAMS})", func.params.len()),
+            );
+            continue;
         }
 
-        let mut seen_params = Vec::new();
+        let mut seen_params: HashSet<&str> = HashSet::new();
         for param in &func.params {
-            if !is_valid_ident(&param.name) || is_c_reserved(&param.name) {
-                problems.push(format!("{}: invalid parameter name: {}", func.name, param.name));
+            if problems.len() >= MAX_PROBLEMS {
+                break;
+            }
+            let p_label = if param.name.len() > MAX_IDENT_LEN {
+                "<oversized-param>"
+            } else {
+                param.name.as_str()
+            };
+            if !is_safe_ident(&param.name) {
+                push_problem(&mut problems, format!("{fn_label}: invalid or reserved parameter name: {p_label}"));
             }
             if param.ty.is_buffer() && matches!(param.ty.element(), ScalarType::Bool) {
-                problems.push(format!(
-                    "{}: buffer parameter {} must use a numeric element type, not bool",
-                    func.name, param.name
-                ));
+                push_problem(
+                    &mut problems,
+                    format!("{fn_label}: buffer parameter {p_label} must use a numeric element type, not bool"),
+                );
             }
-            if seen_params.contains(&param.name) {
-                problems.push(format!("{}: duplicate parameter name: {}", func.name, param.name));
-            } else {
-                seen_params.push(param.name.clone());
+            if !seen_params.insert(param.name.as_str()) {
+                push_problem(&mut problems, format!("{fn_label}: duplicate parameter name: {p_label}"));
             }
         }
 
-        let mut seen_codes = Vec::new();
+        if func.errors.len() > MAX_ERRORS {
+            push_problem(
+                &mut problems,
+                format!("{fn_label}: too many error codes ({}; max {MAX_ERRORS})", func.errors.len()),
+            );
+            continue;
+        }
+        let mut seen_codes: HashSet<i32> = HashSet::new();
         for err in &func.errors {
-            if err.code == 0 {
-                problems.push(format!("{}: error code 0 is reserved for success", func.name));
+            if problems.len() >= MAX_PROBLEMS {
+                break;
             }
-            if seen_codes.contains(&err.code) {
-                problems.push(format!("{}: duplicate error code: {}", func.name, err.code));
-            } else {
-                seen_codes.push(err.code);
+            if err.code == 0 {
+                push_problem(&mut problems, format!("{fn_label}: error code 0 is reserved for success"));
+            }
+            if !seen_codes.insert(err.code) {
+                push_problem(&mut problems, format!("{fn_label}: duplicate error code: {}", err.code));
             }
             if !is_allowed_exception(&err.exception) {
-                problems.push(format!("{}: unsupported exception type: {}", func.name, err.exception));
+                push_problem(&mut problems, format!("{fn_label}: unsupported exception type: {}", err.exception));
+            }
+            if err.message.len() > MAX_ERROR_MSG_LEN {
+                push_problem(
+                    &mut problems,
+                    format!("{fn_label}: error message exceeds {MAX_ERROR_MSG_LEN} bytes"),
+                );
             }
         }
     }
@@ -367,11 +476,10 @@ pub fn validate(spec: &PortSpec) -> Result<(), Vec<String>> {
     }
 }
 
-/// Reads a required string field from a decoded JSON object.
+/// Reads a required string field from a decoded JSON object using `json::Value`.
 fn get_str<'a>(obj: &'a Object, key: &str) -> Result<&'a str, String> {
     match obj.get(key) {
-        Some(Value::String(s)) => Ok(s.as_str()),
-        Some(_) => Err(format!("field {key} must be a string")),
+        Some(val) => val.as_str().ok_or_else(|| format!("field {key} must be a string")),
         None => Err(format!("missing field {key}")),
     }
 }
@@ -407,6 +515,9 @@ pub fn parse_json(text: &str) -> Result<PortSpec, String> {
     let Some(Value::Array(raw_fns)) = root.get("functions") else {
         return Err("missing array field functions".to_string());
     };
+    if raw_fns.len() > MAX_FUNCTIONS {
+        return Err(format!("too many functions ({}; max {MAX_FUNCTIONS})", raw_fns.len()));
+    }
 
     let mut functions = Vec::new();
     for entry in raw_fns {
@@ -414,6 +525,7 @@ pub fn parse_json(text: &str) -> Result<PortSpec, String> {
             return Err("each function must be an object".to_string());
         };
         let name = get_str(fobj, "name")?.to_string();
+        let fn_label = if name.len() > MAX_IDENT_LEN { "<oversized-name>" } else { name.as_str() };
         let never_panics = get_bool(fobj, "never_panics", false)?;
         let returns = get_str(fobj, "returns")?;
         let returns_c_int = returns == "c_int";
@@ -421,23 +533,26 @@ pub fn parse_json(text: &str) -> Result<PortSpec, String> {
         let mut preconditions = Vec::new();
         if let Some(val) = fobj.get("requires") {
             let Value::Array(items) = val else {
-                return Err(format!("{name}: requires must be an array of strings"));
+                return Err(format!("{fn_label}: requires must be an array of strings"));
             };
             for item in items {
                 let Value::String(clause) = item else {
-                    return Err(format!("{name}: requires entries must be strings"));
+                    return Err(format!("{fn_label}: requires entries must be strings"));
                 };
                 preconditions.push(clause.clone());
             }
         }
 
         let Some(Value::Array(raw_params)) = fobj.get("params") else {
-            return Err(format!("{name}: missing array field params"));
+            return Err(format!("{fn_label}: missing array field params"));
         };
+        if raw_params.len() > MAX_PARAMS {
+            return Err(format!("{fn_label}: too many parameters ({}; max {MAX_PARAMS})", raw_params.len()));
+        }
         let mut params = Vec::new();
         for p in raw_params {
             let Value::Object(pobj) = p else {
-                return Err(format!("{name}: each param must be an object"));
+                return Err(format!("{fn_label}: each param must be an object"));
             };
             let pname = get_str(pobj, "name")?.to_string();
             let ptype = ParamType::from_type_str(get_str(pobj, "type")?)?;
@@ -447,11 +562,14 @@ pub fn parse_json(text: &str) -> Result<PortSpec, String> {
         let mut errors = Vec::new();
         if let Some(val) = fobj.get("errors") {
             let Value::Array(raw_errors) = val else {
-                return Err(format!("{name}: errors must be an array"));
+                return Err(format!("{fn_label}: errors must be an array"));
             };
+            if raw_errors.len() > MAX_ERRORS {
+                return Err(format!("{fn_label}: too many error codes ({}; max {MAX_ERRORS})", raw_errors.len()));
+            }
             for e in raw_errors {
                 let Value::Object(eobj) = e else {
-                    return Err(format!("{name}: each error must be an object"));
+                    return Err(format!("{fn_label}: each error must be an object"));
                 };
                 let code = get_i32(eobj, "code")?;
                 let exception = get_str(eobj, "exception")?.to_string();

@@ -48,9 +48,34 @@ fn scan_python_classifies_pure_loops_and_host_risks() {
         "    # eval mentioned only in comment\n",
         "    with open(path) as f:\n",
         "        return f.read()\n",
+        "\n",
+        "def pure_doc(x: int) -> int: # note (x)\n",
+        "    \"\"\"Increment without print or eval.\"\"\"\n",
+        "    return x + 1  # eval\n",
+        "\n",
+        "def quoted_default(x: str = \",\", /, y: int = 0) -> str:\n",
+        "    return x\n",
+        "\n",
+        "def col0_comment() -> str:\n",
+        "# Read configuration.\n",
+        "    return open(\"config\").read()\n",
+        "\n",
+        "def inline_env() -> str: return os.environ[\"HOME\"]\n",
+        "\n",
+        "def multi_loop(xs: list[int]) -> int:\n",
+        "    t = 0\n",
+        "    for x in xs:\n",
+        "        t += x\n",
+        "    return t\n",
+        "\n",
+        "def clock_now() -> float:\n",
+        "    return time.time()\n",
+        "\n",
+        "def untyped_colon(x = \":\") -> str:\n",
+        "    return x\n",
     );
     let found = scan::scan_python(source);
-    assert_eq!(found.len(), 2);
+    assert_eq!(found.len(), 9);
     assert_eq!(found[0].name, "dot");
     assert_eq!(found[0].line, 1);
     assert!(found[0].risks.contains(&Risk::NumericLoop));
@@ -60,6 +85,32 @@ fn scan_python_classifies_pure_loops_and_host_risks() {
     assert!(found[1].risks.contains(&Risk::Io));
     assert!(found[1].risks.contains(&Risk::Untyped));
     assert!(!found[1].risks.contains(&Risk::DynamicCode));
+
+    assert_eq!(found[2].name, "pure_doc");
+    assert_eq!(found[2].return_type.as_deref(), Some("int"));
+    assert!(!found[2].risks.contains(&Risk::Untyped));
+    assert!(!found[2].risks.contains(&Risk::Io));
+    assert!(!found[2].risks.contains(&Risk::DynamicCode));
+
+    assert_eq!(found[3].name, "quoted_default");
+    assert_eq!(found[3].params.len(), 2);
+    assert!(!found[3].risks.contains(&Risk::Untyped));
+
+    assert_eq!(found[4].name, "col0_comment");
+    assert!(found[4].risks.contains(&Risk::Io));
+
+    assert_eq!(found[5].name, "inline_env");
+    assert_eq!(found[5].return_type.as_deref(), Some("str"));
+    assert!(found[5].risks.contains(&Risk::Io));
+
+    assert_eq!(found[6].name, "multi_loop");
+    assert!(found[6].risks.contains(&Risk::NumericLoop));
+
+    assert_eq!(found[7].name, "clock_now");
+    assert!(found[7].risks.contains(&Risk::Io));
+
+    assert_eq!(found[8].name, "untyped_colon");
+    assert!(found[8].risks.contains(&Risk::Untyped));
 }
 
 #[test]
@@ -78,6 +129,14 @@ fn spec_json_roundtrip_and_rfc0075_rejections() {
     let encoded = spec::to_json(&spec);
     let parsed = spec::parse_json(&encoded).unwrap();
     assert_eq!(parsed, spec);
+
+    assert_eq!(ScalarType::Bool.c_type(), "bool");
+    assert!(ScalarType::I64.buffer_formats().contains(&'l'));
+    assert!(ScalarType::I64.buffer_formats().contains(&'q'));
+    assert!(ScalarType::I64.buffer_formats().contains(&'n'));
+    assert!(ScalarType::U64.buffer_formats().contains(&'L'));
+    assert!(ScalarType::U64.buffer_formats().contains(&'Q'));
+    assert!(ScalarType::U64.buffer_formats().contains(&'N'));
 
     let mut with_req = dot_spec();
     with_req.functions[0].preconditions.push("a.len() == b.len()".to_string());
@@ -108,6 +167,30 @@ fn spec_json_roundtrip_and_rfc0075_rejections() {
         ty: ParamType::Slice(ScalarType::Bool),
     });
     assert!(spec::validate(&bool_buf).is_err());
+
+    // Rattle keywords and C symbol collisions are rejected.
+    let mut kw_fn = dot_spec();
+    kw_fn.functions[0].name = "fn".to_string();
+    assert!(spec::validate(&kw_fn).is_err());
+
+    let mut kw_param = dot_spec();
+    kw_param.functions[0].params[0].name = "match".to_string();
+    assert!(spec::validate(&kw_param).is_err());
+
+    let mut helper_collide = dot_spec();
+    helper_collide.functions[0].name = "ranges_overlap".to_string();
+    assert!(spec::validate(&helper_collide).is_err());
+
+    let mut wrapper_collide = dot_spec();
+    wrapper_collide.functions.push(FunctionSpec {
+        name: "port_py_dot".to_string(),
+        params: vec![],
+        preconditions: vec![],
+        never_panics: true,
+        returns_c_int: true,
+        errors: vec![],
+    });
+    assert!(spec::validate(&wrapper_collide).is_err());
 }
 
 #[test]
@@ -143,19 +226,27 @@ fn advise_selects_expected_strategy_and_notes() {
 fn bridge_generates_rfc0075_total_stub_and_abi3_guards() {
     let out = bridge::generate_rfc0075(&dot_spec()).unwrap();
     assert!(out.rattle_stub.contains("#![never_panics]"));
+    assert!(out.rattle_stub.contains("use core::ffi::c_int;"));
     assert!(out.rattle_stub.contains("pub extern \"C\" fn dot("));
     assert!(out.rattle_stub.contains("-> c_int"));
     assert!(!out.rattle_stub.contains("requires {"));
 
     let c = &out.c_abi3_source;
-    assert!(c.contains("Py_LIMITED_API"));
+    assert!(c.contains("#define Py_LIMITED_API 0x030B0000"));
+    assert!(c.contains("#include <stdbool.h>"));
+    assert!(c.contains("#include <stdalign.h>"));
     assert!(c.contains("-z nodelete"));
-    assert!(c.contains("H1:") && c.contains("H8:"));
+    for h in render::HYPOTHESES {
+        assert!(c.contains(h), "missing shared hypothesis: {h}");
+    }
     assert!(c.contains("PyBUF_WRITABLE"));
     assert!(c.contains("PyBuffer_IsContiguous"));
-    assert!(c.contains("ranges_overlap(buf_0.buf"));
-    assert!(c.contains("ranges_overlap(buf_1.buf"));
-    assert!(c.contains("fegetenv(&fp_env)"));
+    assert!(c.contains("port_bridge_ranges_overlap(buf_0.buf"));
+    assert!(c.contains("port_bridge_ranges_overlap(buf_1.buf"));
+    assert!(c.contains("if (buf_0.len > 0 && ((uintptr_t)buf_0.buf % _Alignof(float)) != 0) {"));
+    assert!(c.contains("buf_0.len == 0 ? &empty_0 : (const float *)buf_0.buf"));
+    assert!(c.contains("extern int dot(const float *, size_t, const float *, size_t, float *);"));
+    assert!(c.contains("if (have_fp_env) { (void)fesetenv(&fp_env); }"));
     assert!(c.contains("FE_DFL_ENV"));
     assert!(c.contains("PyBuffer_Release(&buf_2)"));
     assert!(c.contains("PyExc_ValueError"));
@@ -173,17 +264,34 @@ fn bridge_generates_rfc0075_total_stub_and_abi3_guards() {
             params: vec![
                 Param { name: "x".to_string(), ty: ParamType::Scalar(ScalarType::I8) },
                 Param { name: "y".to_string(), ty: ParamType::Scalar(ScalarType::U16) },
+                Param { name: "flag".to_string(), ty: ParamType::Scalar(ScalarType::Bool) },
+                Param { name: "z".to_string(), ty: ParamType::Scalar(ScalarType::F32) },
+                Param { name: "vals".to_string(), ty: ParamType::Slice(ScalarType::I64) },
+                Param { name: "uvals".to_string(), ty: ParamType::Slice(ScalarType::U64) },
+                Param { name: "vals_len".to_string(), ty: ParamType::Scalar(ScalarType::Usize) },
             ],
             preconditions: vec![],
             never_panics: true,
             returns_c_int: true,
-            errors: vec![],
+            errors: vec![ErrorCode {
+                code: 2,
+                exception: "ValueError".to_string(),
+                message: "débordement??".to_string(),
+            }],
         }],
     };
     let narrow_c = bridge::generate_rfc0075(&narrowed).unwrap().c_abi3_source;
     assert!(narrow_c.contains("if (raw_0 < (long long)INT8_MIN || raw_0 > (long long)INT8_MAX) {"));
     assert!(narrow_c.contains("if (raw_1 > (unsigned long long)UINT16_MAX) {"));
+    assert!(narrow_c.contains("if (!PyBool_Check(args[2])) {"));
+    assert!(narrow_c.contains("bool val_2 = 0;"));
+    assert!(narrow_c.contains("buf_4.format[0] != 'q' && buf_4.format[0] != 'l' && buf_4.format[0] != 'n'"));
+    assert!(narrow_c.contains("buf_5.format[0] != 'Q' && buf_5.format[0] != 'L' && buf_5.format[0] != 'N'"));
     assert!(narrow_c.contains("PyExc_OverflowError"));
+    assert!(narrow_c.contains("\\303\\251bordement\\?\\?"));
+    let fe_pos = narrow_c.find("fesetenv(FE_DFL_ENV)").unwrap();
+    let cast_pos = narrow_c.find("val_3 = (float)raw_3;").unwrap();
+    assert!(fe_pos < cast_pos, "FE_DFL_ENV must be set before f32 narrowing");
 
     let mut bad = dot_spec();
     bad.functions[0].preconditions.push("a.len() == b.len()".to_string());
@@ -211,6 +319,12 @@ fn verify_handles_bit_exact_nan_signed_zero_and_mismatch() {
     assert_eq!(verify::compare_cases(&cases, loose).mismatches, 0);
     assert!(verify::outcomes_match(&Outcome::F32(f32::NAN), &Outcome::F32(f32::NAN), loose).is_ok());
     assert!(verify::outcomes_match(&Outcome::F32(1.0), &Outcome::F32(2.0), loose).is_err());
+    // Ordered ULP across zero for both f64 and f32.
+    assert!(verify::outcomes_match(&Outcome::F64(-f64::from_bits(1)), &Outcome::F64(0.0), loose).is_ok());
+    assert!(verify::outcomes_match(&Outcome::F64(-f64::from_bits(1)), &Outcome::F64(-0.0), loose).is_ok());
+    assert!(verify::outcomes_match(&Outcome::F64(-f64::from_bits(1)), &Outcome::F64(f64::from_bits(1)), loose).is_err());
+    assert!(verify::outcomes_match(&Outcome::F32(-f32::from_bits(1)), &Outcome::F32(0.0), loose).is_ok());
+    assert!(verify::outcomes_match(&Outcome::F32(-f32::from_bits(1)), &Outcome::F32(f32::from_bits(1)), loose).is_err());
 }
 
 #[test]
@@ -223,6 +337,21 @@ fn bench_filters_noise_and_computes_stats() {
     assert!(cmp.baseline.min_ns == 995);
     assert!(cmp.baseline.p95_ns >= cmp.baseline.median_ns);
 
+    let two = bench::summarize(&[1, 100]).unwrap();
+    assert_eq!(two.median_ns, 50);
+    assert_eq!(two.p95_ns, 100);
+    assert!(two.p95_ns >= two.median_ns);
+
+    // Exact 5.0% gain passes without floating-point shortfall.
+    let exact = bench::compare(&[100, 100, 100, 100, 100], &[95, 95, 95, 95, 95], NoisePolicy::strict()).unwrap();
+    assert_eq!(exact.verdict, Verdict::Faster);
+
+    // Slower regression respects min_gain_pct.
+    let slower = bench::compare(&[100, 100, 100, 100, 100], &[106, 106, 106, 106, 106], NoisePolicy::strict()).unwrap();
+    assert_eq!(slower.verdict, Verdict::Slower);
+    let inside = bench::compare(&[100, 100, 100, 100, 100], &[98, 98, 98, 98, 98], NoisePolicy::strict()).unwrap();
+    assert_eq!(inside.verdict, Verdict::Inconclusive);
+
     let noisy = vec![100, 900, 200, 800, 300];
     assert_eq!(bench::compare(&noisy, &fast, NoisePolicy::strict()).unwrap().verdict, Verdict::Inconclusive);
     assert_eq!(bench::compare(&[1000, 1000], &[500, 500], NoisePolicy::strict()).unwrap().verdict, Verdict::Inconclusive);
@@ -232,27 +361,70 @@ fn bench_filters_noise_and_computes_stats() {
         min_gain_pct: 5.0,
     };
     assert_eq!(bench::compare(&base, &fast, nan_policy).unwrap().verdict, Verdict::Inconclusive);
+    let nan_gain = NoisePolicy {
+        min_samples: 5,
+        max_cv_pct: 10.0,
+        min_gain_pct: f64::NAN,
+    };
+    assert_eq!(bench::compare(&base, &fast, nan_gain).unwrap().verdict, Verdict::Inconclusive);
 }
 
 #[test]
 fn mutate_generates_controls_scores_fail_closed_and_emits_json_sarif() {
-    let source = "fn ok(a: usize, b: usize) -> bool {\n    // a < b ignored\n    if a < b {\n        return a == 0;\n    }\n    false\n}\n";
+    let source = concat!(
+        "fn ok(a: usize, b: usize) -> bool {\n",
+        "    // a < b ignored\n",
+        "    /* a > b ignored */\n",
+        "    let msg = \"a == b\";\n",
+        "    if a < b { // b > a shadowed\n",
+        "        return a == 0;\n",
+        "    }\n",
+        "    false\n",
+        "}\n",
+    );
     let mutants = mutate::generate_mutants("sample/src/lib.rt", source);
     assert_eq!(mutants.len(), 2);
     assert_eq!(mutants[0].kind, MutantKind::Boundary);
-    assert_eq!(mutants[0].line, 3);
+    assert_eq!(mutants[0].line, 5);
+    assert!(mutants[0].replacement.contains("if a <= b {"));
     assert_eq!(mutants[1].kind, MutantKind::CondNeg);
-    assert_eq!(mutants[1].line, 4);
+    assert_eq!(mutants[1].line, 6);
 
     let tuple = mutate::format_control_tuple("sample", &mutants[0], "checks_bounds");
     assert!(tuple.contains("\"sample\""));
     assert!(tuple.contains("if a <= b {"));
+    assert!(mutate::format_control_tuple_checked(source, "sample", &mutants[0], "checks_bounds").is_ok());
+
+    // Duplicate lines expand with surrounding context until unique.
+    let dup = "fn f(a: usize, b: usize) -> bool {\n    if a < b {\n        return true;\n    }\n    if a < b {\n        return false;\n    }\n    false\n}\n";
+    let dup_muts = mutate::generate_mutants("dup/src/lib.rt", dup);
+    assert_eq!(dup_muts.len(), 2);
+    assert_eq!(dup.matches(&dup_muts[0].original).count(), 1);
+    assert_eq!(dup.matches(&dup_muts[1].original).count(), 1);
+    assert!(mutate::format_control_tuple_checked(dup, "dup", &dup_muts[0], "t").is_ok());
+
+    // JSON escaping avoids Rust Debug \u{200b} syntax in Python tuples.
+    let zwsp_mutant = mutate::Mutant {
+        id: 1,
+        file: "a.rt".to_string(),
+        line: 1,
+        kind: MutantKind::Boundary,
+        original: "let s = \"\u{200b}\";".to_string(),
+        replacement: "let s = \"\";".to_string(),
+    };
+    let zwsp_tuple = mutate::format_control_tuple("sample", &zwsp_mutant, "t");
+    assert!(!zwsp_tuple.contains("\\u{200b}"));
 
     let empty = mutate::evaluate(&[], 9000);
     assert!(!empty.meets_threshold);
 
     let unviable = mutate::evaluate(&[MutantResult { mutant: mutants[0].clone(), status: MutantStatus::Unviable }], 0);
     assert!(!unviable.meets_threshold);
+
+    // Timeouts do not count as killed and fail the threshold.
+    let timed_out = mutate::evaluate(&[MutantResult { mutant: mutants[0].clone(), status: MutantStatus::Timeout }], 0);
+    assert_eq!(timed_out.score_bps, 0);
+    assert!(!timed_out.meets_threshold);
 
     let mixed = mutate::evaluate(
         &[
@@ -291,7 +463,10 @@ fn render_includes_a1_disclosure_card_and_sections() {
     assert!(doc.contains("## Verification"));
     assert!(doc.contains("## Benchmark"));
     assert!(doc.contains("Guarantee level: A1"));
-    assert!(doc.contains("H1:") && doc.contains("H8:"));
+    for h in render::HYPOTHESES {
+        assert!(doc.contains(h), "missing shared hypothesis: {h}");
+    }
+    assert!(doc.contains("other thread calls into Rattle"));
 }
 
 #[test]
@@ -351,7 +526,16 @@ fn mcp_reader_enforces_snapshot_budgets_pagination_and_errors() {
 
     // Summary, pagination with 256-char preview truncation, and detail.
     let (err, summary_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"summary","arguments":{}}}"#).unwrap());
-    assert!(!err && summary_txt.contains("snap-1") && summary_txt.contains("clean_trust"), "summary={summary_txt}");
+    assert!(!err && summary_txt.contains("snap-1") && summary_txt.contains("clean_trust") && summary_txt.contains("\"observed\":\"accepted\""), "summary={summary_txt}");
+
+    let ping = mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":9007199254740993,"method":"ping"}"#).unwrap();
+    assert!(ping.contains("\"id\":9007199254740993") && ping.contains("\"result\":{}"), "ping={ping}");
+
+    // Batch requests (including all-notification batch and empty batch rejection).
+    assert!(mcp::handle_frame(&snap, r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#).is_none());
+    let batch = mcp::handle_frame(&snap, r#"[{"jsonrpc":"2.0","id":101,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"}]"#).unwrap();
+    assert!(batch.starts_with('[') && batch.contains("\"id\":101") && batch.ends_with(']'), "batch={batch}");
+    assert!(mcp::handle_frame(&snap, "[]").unwrap().contains("-32600"));
 
     let (err, page1_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":0,"limit":1}}}"#).unwrap());
     assert!(!err, "page1 err={page1_txt}");
@@ -361,14 +545,18 @@ fn mcp_reader_enforces_snapshot_budgets_pagination_and_errors() {
     let Some(json::Value::Object(e0)) = entries.first() else { panic!("missing e0") };
     assert_eq!(e0.get("truncated"), Some(&json::Value::Bool(true)));
 
+    // offset past end is refused rather than returning an empty page.
+    let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":5,"limit":1}}}"#).unwrap());
+    assert!(err, "offset past end should fail");
+
     let (err, detail_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":1}}}"#).unwrap());
     assert!(!err && detail_txt.contains("second detail"), "detail={detail_txt}");
 
-    // Advise, check_spec, and mutate_preview.
-    let (err, adv_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"advise","arguments":{"snapshot":"snap-1"}}}"#).unwrap());
-    assert!(!err && adv_txt.contains("port-pure-rattle"), "adv={adv_txt}");
-    let (err, mut_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mutate_preview","arguments":{"snapshot":"snap-1"}}}"#).unwrap());
-    assert!(!err && mut_txt.contains("boundary"), "mut={mut_txt}");
+    // Advise, check_spec, and mutate_preview (with pagination support).
+    let (err, adv_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"advise","arguments":{"snapshot":"snap-1","offset":0,"limit":1}}}"#).unwrap());
+    assert!(!err && adv_txt.contains("port-pure-rattle") && adv_txt.contains("\"next_offset\":null"), "adv={adv_txt}");
+    let (err, mut_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mutate_preview","arguments":{"snapshot":"snap-1","offset":0,"limit":1}}}"#).unwrap());
+    assert!(!err && mut_txt.contains("boundary") && mut_txt.contains("\"next_offset\":null"), "mut={mut_txt}");
 
     let spec_json = spec::to_json(&dot_spec());
     let check_req = json::encode(&{
@@ -396,10 +584,26 @@ fn mcp_reader_enforces_snapshot_budgets_pagination_and_errors() {
     assert!(err, "id 99 should fail");
     assert!(mcp::handle_frame(&snap, "{bad").unwrap().contains("-32700"));
     assert!(mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":12,"method":"nope"}"#).unwrap().contains("-32601"));
-    let (err, bad_tool_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"exec","arguments":{}}}"#).unwrap());
-    assert!(err && bad_tool_txt.contains("unknown tool"), "bad_tool={bad_tool_txt}");
+    let bad_tool_raw = mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"exec","arguments":{}}}"#).unwrap();
+    assert!(bad_tool_raw.contains("-32602") && bad_tool_raw.contains("unknown tool"), "bad_tool={bad_tool_raw}");
 
-    // Oversized detail response fails closed.
+    // Invalid and oversized request IDs return -32600 with id: null (MCP 2025-03-26).
+    for bad_id in ["null", "true", "1.5", "[]", "{}"] {
+        let req = format!("{{\"jsonrpc\":\"2.0\",\"id\":{bad_id},\"method\":\"ping\"}}");
+        let resp = mcp::handle_frame(&snap, &req).unwrap();
+        assert!(resp.contains("\"id\":null") && resp.contains("-32600") && resp.contains("invalid request id"), "bad_id={bad_id} resp={resp}");
+    }
+    let long_id = format!("\"{}\"", "a".repeat(300));
+    let long_id_req = format!("{{\"jsonrpc\":\"2.0\",\"id\":{long_id},\"method\":\"ping\"}}");
+    let long_id_resp = mcp::handle_frame(&snap, &long_id_req).unwrap();
+    assert!(long_id_resp.contains("\"id\":null") && long_id_resp.contains("-32600") && long_id_resp.contains("invalid request id"), "long_id_resp={long_id_resp}");
+
+    // Oversized single frame (> 16 MiB) fails closed.
+    let huge_frame = " ".repeat(mcp::MAX_INPUT_BYTES + 1);
+    let huge_resp = mcp::handle_frame(&snap, &huge_frame).unwrap();
+    assert!(huge_resp.contains("\"id\":null") && huge_resp.contains("-32600") && huge_resp.contains("16 MiB"), "huge_resp={huge_resp}");
+
+    // Oversized detail response fails closed as a tool error (isError: true).
     let mut big = snap.clone();
     big.entries[0].detail = "z".repeat(70000);
     let (err, too_big_txt) = parse_tool(&mcp::handle_frame(&big, r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":0}}}"#).unwrap());
@@ -409,11 +613,12 @@ fn mcp_reader_enforces_snapshot_budgets_pagination_and_errors() {
     let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":1e30,"limit":1}}}"#).unwrap());
     assert!(err, "offset 1e30 should fail");
 
-    // Envelope overflow from JSON escaping preserves the caller's request id.
+    // Double-escaped detail overflow returns a tool error (isError: true) preserving caller's id.
     let mut escaped = snap;
     escaped.entries[0].detail = "\"".repeat(25000);
     let overflow_raw = mcp::handle_frame(&escaped, r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":0}}}"#).unwrap();
     let json::Value::Object(overflow_obj) = json::decode(&overflow_raw).unwrap() else { panic!("bad overflow json") };
     assert_eq!(overflow_obj.get("id"), Some(&json::Value::Number(16.0)));
-    assert!(overflow_obj.get("error").is_some(), "expected -32603 error envelope: {overflow_raw}");
+    let (err, overflow_txt) = parse_tool(&overflow_raw);
+    assert!(err && overflow_txt.contains("64 KiB"), "expected tool error on double-escaped overflow: {overflow_raw}");
 }

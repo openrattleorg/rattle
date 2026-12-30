@@ -1,11 +1,16 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure, read-only JSON-RPC 2.0 MCP reader aligned with `rfcs/0186-antt-agent-tools.md`.
+//! Pure, read-only JSON-RPC 2.0 MCP reader for `stack/port` snapshots.
 //!
-//! Bound at construction to one immutable `Snapshot`. No tool takes a path,
-//! command, environment variable, or URL, and no process is spawned. Any live
-//! execution or file-editing capability requires a separate RFC.
+//! Follows the read-only snapshot posture of `rfcs/0186-antt-agent-tools.md`
+//! (separate from `antt/bench/proofs/reader.py`, which reads saved AnTT proof
+//! reports). Bound at construction to one immutable `Snapshot`. No tool takes
+//! a path, command, environment variable, or URL, and no process is spawned.
+//! Any live execution or file-editing capability requires a separate RFC.
+//!
+//! Note: JSON-RPC envelope helpers stay local here because `stack/port` depends
+//! on `json` only (not `stack/lsp`).
 
 use json::{decode, encode, Object, Value};
 
@@ -14,14 +19,22 @@ use crate::mutate;
 use crate::scan;
 use crate::spec;
 
-/// Maximum accepted JSON-RPC frame size (16 MiB, per RFC 0186).
+/// Maximum accepted single JSON-RPC request frame size (16 MiB).
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum structured response payload size (64 KiB, per RFC 0186).
+/// Maximum structured-payload response budget (64 KiB).
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
-/// Maximum preview length per diagnostic entry (per RFC 0186).
+/// Maximum preview length per diagnostic entry.
 pub const MAX_PREVIEW_CHARS: usize = 256;
-/// Maximum page size for `diagnostics` (per RFC 0186).
+/// Maximum page size for paginated tools (`diagnostics`, `advise`, `mutate_preview`).
 pub const MAX_PAGE_LIMIT: usize = 25;
+/// Maximum raw JSON-RPC request `id` token length (bytes) echoed in replies.
+pub const MAX_ID_BYTES: usize = 256;
+/// Maximum JSON-RPC batch array length accepted per frame.
+pub const MAX_BATCH_SIZE: usize = 32;
+/// Maximum `spec_json` input size accepted by `check_spec` (256 KiB).
+pub const MAX_SPEC_JSON_BYTES: usize = 256 * 1024;
+/// Maximum error message length (bytes) placed inside a JSON-RPC error frame.
+const MAX_RPC_ERROR_MSG_BYTES: usize = 512;
 
 /// One diagnostic, goal, error, or note captured in a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,11 +61,22 @@ pub struct Snapshot {
     pub rattle_source: String,
 }
 
-/// Truncates `text` to `MAX_PREVIEW_CHARS` and reports whether truncation occurred.
-fn preview_text(text: &str) -> (String, bool) {
+/// Validated raw JSON-RPC 2.0 request `id` token preserved without `f64` rounding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RawId {
+    /// No `id` member (notification).
+    Missing,
+    /// Raw valid JSON string or exact integer literal within `MAX_ID_BYTES`.
+    Token(String),
+    /// Invalid type (`null`, bool, float, array, object) or oversized token.
+    Invalid,
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values.
+fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     let mut out = String::new();
     for (idx, ch) in text.chars().enumerate() {
-        if idx >= MAX_PREVIEW_CHARS {
+        if idx >= max_chars {
             return (out, true);
         }
         out.push(ch);
@@ -60,25 +84,178 @@ fn preview_text(text: &str) -> (String, bool) {
     (out, false)
 }
 
-/// Builds a JSON object `Value` from key-value pairs.
-fn json_obj(entries: Vec<(&str, Value)>) -> Value {
-    let mut obj = Object::new();
-    for (k, v) in entries {
-        obj.push((k.to_string(), v));
-    }
-    Value::Object(obj)
+/// Truncates `text` to `MAX_PREVIEW_CHARS` and reports whether truncation occurred.
+fn preview_text(text: &str) -> (String, bool) {
+    truncate_chars(text, MAX_PREVIEW_CHARS)
 }
 
-/// Encodes a JSON-RPC 2.0 success frame, failing closed if it exceeds 64 KiB.
-fn ok_response(id: Value, result: Value) -> String {
-    let text = encode(&json_obj(vec![
-        ("jsonrpc", Value::String("2.0".to_string())),
-        ("id", id.clone()),
-        ("result", result),
-    ]));
+/// Advances `i` past ASCII JSON whitespace bytes.
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// Advances `i` past a JSON string starting at `bytes[i] == b'"'`, returning the exclusive end.
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return Some(i + 1),
+            0..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Advances `i` past one complete JSON value starting at `start`, returning the exclusive end.
+fn scan_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let i = skip_ws(bytes, start);
+    let &first = bytes.get(i)?;
+    if first == b'"' {
+        return scan_json_string(bytes, i);
+    }
+    if first == b'{' || first == b'[' {
+        let mut depth = 0usize;
+        let mut j = i;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'"' => j = scan_json_string(bytes, j)?,
+                b'{' | b'[' => {
+                    depth += 1;
+                    j += 1;
+                }
+                b'}' | b']' => {
+                    depth = depth.checked_sub(1)?;
+                    j += 1;
+                    if depth == 0 {
+                        return Some(j);
+                    }
+                }
+                _ => j += 1,
+            }
+        }
+        return None;
+    }
+    let mut j = i;
+    while j < bytes.len() && !matches!(bytes[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+        j += 1;
+    }
+    if j > i { Some(j) } else { None }
+}
+
+/// Reports whether `token` is a strict JSON integer (`^-?(0|[1-9][0-9]*)$`).
+fn is_json_integer(token: &str) -> bool {
+    let rest = token.strip_prefix('-').unwrap_or(token);
+    if rest == "0" {
+        return true;
+    }
+    let bytes = rest.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    (b'1'..=b'9').contains(&first) && bytes.iter().all(|b| b.is_ascii_digit())
+}
+
+/// Extracts and validates the raw top-level `"id"` token from a JSON-RPC request object.
+///
+/// Preserves exact integer precision (avoiding `f64` rounding) and enforces
+/// MCP 2025-03-26's string-or-integer requirement (`null`, booleans, floats,
+/// arrays, objects, and oversized tokens are rejected as `RawId::Invalid`).
+fn extract_raw_id(raw_object: &str) -> RawId {
+    let bytes = raw_object.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return RawId::Invalid;
+    }
+    i = skip_ws(bytes, i + 1);
+    let mut found = RawId::Missing;
+    while i < bytes.len() && bytes[i] != b'}' {
+        let Some(key_end) = scan_json_string(bytes, i) else {
+            return RawId::Invalid;
+        };
+        let key_token = raw_object.get(i..key_end).unwrap_or("");
+        let is_id = decode(key_token).ok().as_ref().and_then(Value::as_str) == Some("id");
+        i = skip_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return RawId::Invalid;
+        }
+        let val_start = skip_ws(bytes, i + 1);
+        let Some(val_end) = scan_json_value(bytes, val_start) else {
+            return RawId::Invalid;
+        };
+        if is_id {
+            let token = raw_object.get(val_start..val_end).unwrap_or("");
+            if found == RawId::Invalid {
+                // Keep fail-closed if an earlier duplicate "id" was invalid.
+            } else if token.len() > MAX_ID_BYTES {
+                found = RawId::Invalid;
+            } else if token.starts_with('"') || is_json_integer(token) {
+                found = RawId::Token(token.to_string());
+            } else {
+                found = RawId::Invalid;
+            }
+        }
+        i = skip_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(&b',') => i = skip_ws(bytes, i + 1),
+            Some(&b'}') => break,
+            _ => return RawId::Invalid,
+        }
+    }
+    found
+}
+
+/// Splits a top-level JSON array into raw element slices without re-encoding numbers.
+fn split_top_level_array(raw: &str) -> Result<Vec<&str>, ()> {
+    let bytes = raw.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'[') {
+        return Err(());
+    }
+    i = skip_ws(bytes, i + 1);
+    let mut out = Vec::new();
+    if bytes.get(i) == Some(&b']') {
+        let end = skip_ws(bytes, i + 1);
+        return if end == bytes.len() { Ok(out) } else { Err(()) };
+    }
+    while i < bytes.len() {
+        let elem_start = skip_ws(bytes, i);
+        let elem_end = scan_json_value(bytes, elem_start).ok_or(())?;
+        out.push(raw.get(elem_start..elem_end).ok_or(())?);
+        if out.len() > MAX_BATCH_SIZE {
+            return Err(());
+        }
+        i = skip_ws(bytes, elem_end);
+        match bytes.get(i) {
+            Some(&b',') => i = skip_ws(bytes, i + 1),
+            Some(&b']') => {
+                let end = skip_ws(bytes, i + 1);
+                return if end == bytes.len() { Ok(out) } else { Err(()) };
+            }
+            _ => return Err(()),
+        }
+    }
+    Err(())
+}
+
+/// Builds a JSON object `Value` from key-value pairs.
+fn json_obj(entries: Vec<(&str, Value)>) -> Value {
+    Value::Object(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// Formats a raw JSON-RPC 2.0 success frame preserving exact `id_token`.
+fn ok_response(id_token: &str, result: &Value) -> String {
+    let text = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_token},\"result\":{}}}", encode(result));
     if text.len() > MAX_RESPONSE_BYTES {
         return error_response(
-            id,
+            id_token,
             -32603,
             "response exceeds 64 KiB budget; inspect the saved snapshot directly",
         );
@@ -86,47 +263,58 @@ fn ok_response(id: Value, result: Value) -> String {
     text
 }
 
-/// Encodes a JSON-RPC 2.0 error frame preserving the caller's request `id`.
-fn error_response(id: Value, code: i32, message: &str) -> String {
-    encode(&json_obj(vec![
-        ("jsonrpc", Value::String("2.0".to_string())),
-        ("id", id),
-        (
-            "error",
-            json_obj(vec![
-                ("code", Value::Number(code as f64)),
-                ("message", Value::String(message.to_string())),
-            ]),
-        ),
-    ]))
+/// Formats a bounded JSON-RPC 2.0 error frame preserving exact `id_token` (or `null`).
+fn error_response(id_token: &str, code: i32, message: &str) -> String {
+    let (bounded_msg, _) = truncate_chars(message, MAX_RPC_ERROR_MSG_BYTES);
+    let safe_id = if id_token.len() <= MAX_ID_BYTES { id_token } else { "null" };
+    let msg_json = encode(&Value::String(bounded_msg));
+    let frame = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{safe_id},\"error\":{{\"code\":{code},\"message\":{msg_json}}}}}"
+    );
+    if frame.len() > MAX_RESPONSE_BYTES {
+        return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"error response exceeds 64 KiB budget\"}}".to_string();
+    }
+    frame
 }
 
-/// Wraps a structured tool payload as MCP text content within the 64 KiB cap.
-fn tool_ok(payload: Value) -> Result<Value, String> {
+/// Wraps a structured tool payload as MCP text content, ensuring the full double-escaped frame fits.
+fn tool_ok(id_token: &str, payload: Value) -> Result<Value, String> {
     let text = encode(&payload);
-    if text.len() > MAX_RESPONSE_BYTES {
+    let wrapped = json_obj(vec![
+        (
+            "content",
+            Value::Array(vec![json_obj(vec![
+                ("type", Value::String("text".to_string())),
+                ("text", Value::String(text)),
+            ])]),
+        ),
+        ("isError", Value::Bool(false)),
+    ]);
+    let frame_len = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_token},\"result\":{}}}", encode(&wrapped)).len();
+    if frame_len > MAX_RESPONSE_BYTES {
         return Err("structured payload exceeds 64 KiB budget".to_string());
     }
-    Ok(json_obj(vec![
-        ("content", Value::Array(vec![json_obj(vec![("type", Value::String("text".to_string())), ("text", Value::String(text))])])),
-        ("isError", Value::Bool(false)),
-    ]))
+    Ok(wrapped)
 }
 
-/// Wraps a tool error message as an MCP `isError: true` result.
+/// Wraps a tool error message as an MCP `isError: true` result (bounded to `MAX_RESPONSE_BYTES`).
 fn tool_err(message: &str) -> Value {
+    let (bounded, truncated) = truncate_chars(message, MAX_RPC_ERROR_MSG_BYTES);
+    let final_msg = if truncated {
+        format!("{bounded}...")
+    } else {
+        bounded
+    };
     json_obj(vec![
-        ("content", Value::Array(vec![json_obj(vec![("type", Value::String("text".to_string())), ("text", Value::String(message.to_string()))])])),
+        (
+            "content",
+            Value::Array(vec![json_obj(vec![
+                ("type", Value::String("text".to_string())),
+                ("text", Value::String(final_msg)),
+            ])]),
+        ),
         ("isError", Value::Bool(true)),
     ])
-}
-
-/// Returns the string value for `key` if present and typed as a JSON string.
-fn get_str<'a>(obj: &'a Object, key: &str) -> Option<&'a str> {
-    match obj.get(key) {
-        Some(Value::String(s)) => Some(s.as_str()),
-        _ => None,
-    }
 }
 
 /// Returns a nonnegative IEEE 754 safe integer for `key` if present.
@@ -139,9 +327,30 @@ fn get_usize(obj: &Object, key: &str) -> Option<usize> {
     }
 }
 
-/// Verifies that the caller supplied the active snapshot handle.
+/// Parses optional `(offset, limit)` paging arguments, defaulting to `(0, MAX_PAGE_LIMIT)`.
+fn get_paging(args: &Object, require_explicit: bool, total: usize) -> Result<(usize, usize), String> {
+    let offset = match args.get("offset") {
+        Some(_) => get_usize(args, "offset").ok_or_else(|| "invalid nonnegative integer offset".to_string())?,
+        None if require_explicit => return Err("invalid nonnegative integer offset".to_string()),
+        None => 0,
+    };
+    let limit = match args.get("limit") {
+        Some(_) => get_usize(args, "limit").ok_or_else(|| "invalid integer limit".to_string())?,
+        None if require_explicit => return Err("invalid integer limit".to_string()),
+        None => MAX_PAGE_LIMIT,
+    };
+    if limit == 0 || limit > MAX_PAGE_LIMIT {
+        return Err("limit must be between 1 and 25".to_string());
+    }
+    if offset > total {
+        return Err("offset out of range".to_string());
+    }
+    Ok((offset, limit))
+}
+
+/// Verifies that the caller supplied the active snapshot handle using `json::Value::as_str`.
 fn check_handle(snapshot: &Snapshot, args: &Object) -> Result<(), String> {
-    let Some(given) = get_str(args, "snapshot") else {
+    let Some(given) = args.get("snapshot").and_then(Value::as_str) else {
         return Err("missing snapshot handle".to_string());
     };
     if given != snapshot.handle {
@@ -174,7 +383,7 @@ pub fn tools_list() -> Value {
     json_obj(vec![(
         "tools",
         Value::Array(vec![
-            tool("summary", "Snapshot handle, verdict, trust flag, and counts.", schema(vec![], vec![])),
+            tool("summary", "Snapshot handle, verdict, observed status, trust flag, and counts.", schema(vec![], vec![])),
             tool(
                 "diagnostics",
                 "Paginated entries (limit 1..25) for one snapshot.",
@@ -190,8 +399,11 @@ pub fn tools_list() -> Value {
             ),
             tool(
                 "advise",
-                "Deterministic porting advice over embedded Python source.",
-                schema(vec![("snapshot", "string")], vec!["snapshot"]),
+                "Paginated deterministic porting advice over embedded Python source.",
+                schema(
+                    vec![("snapshot", "string"), ("offset", "integer"), ("limit", "integer")],
+                    vec!["snapshot"],
+                ),
             ),
             tool(
                 "check_spec",
@@ -200,110 +412,141 @@ pub fn tools_list() -> Value {
             ),
             tool(
                 "mutate_preview",
-                "Preview controls.py mutation tuples for embedded .rt source.",
-                schema(vec![("snapshot", "string")], vec!["snapshot"]),
+                "Paginated preview of controls.py mutation tuples for embedded .rt source.",
+                schema(
+                    vec![("snapshot", "string"), ("offset", "integer"), ("limit", "integer")],
+                    vec!["snapshot"],
+                ),
             ),
         ]),
     )])
 }
 
-/// Dispatches one read-only MCP tool call against the immutable `snapshot`.
-fn call_tool(snapshot: &Snapshot, name: &str, args: &Object) -> Value {
+/// Dispatches one read-only MCP tool call; unknown tools return `Err` for `-32602`.
+fn call_tool(id_token: &str, snapshot: &Snapshot, name: &str, args: &Object) -> Result<Value, String> {
     let outcome = match name {
-        "summary" => tool_ok(json_obj(vec![
-            ("snapshot", Value::String(snapshot.handle.clone())),
-            ("module", Value::String(snapshot.module_name.clone())),
-            ("verdict", Value::String(snapshot.verdict.clone())),
-            ("clean_trust", Value::Bool(snapshot.clean_trust)),
-            ("entry_count", Value::Number(snapshot.entries.len() as f64)),
-            ("goals_without_detail", Value::Number(snapshot.goals_without_detail as f64)),
-        ])),
+        "summary" => tool_ok(
+            id_token,
+            json_obj(vec![
+                ("snapshot", Value::String(snapshot.handle.clone())),
+                ("module", Value::String(snapshot.module_name.clone())),
+                ("verdict", Value::String(snapshot.verdict.clone())),
+                ("observed", Value::String(snapshot.verdict.clone())),
+                ("clean_trust", Value::Bool(snapshot.clean_trust)),
+                ("entry_count", Value::Number(snapshot.entries.len() as f64)),
+                ("goals_without_detail", Value::Number(snapshot.goals_without_detail as f64)),
+            ]),
+        ),
         "diagnostics" => match check_handle(snapshot, args) {
             Err(msg) => Err(msg),
-            Ok(()) => {
-                let Some(offset) = get_usize(args, "offset") else {
-                    return tool_err("invalid nonnegative integer offset");
-                };
-                let Some(limit) = get_usize(args, "limit") else {
-                    return tool_err("invalid integer limit");
-                };
-                if limit == 0 || limit > MAX_PAGE_LIMIT {
-                    return tool_err("limit must be between 1 and 25");
-                }
-                let mut page = Vec::new();
-                let mut idx = offset;
-                while idx < snapshot.entries.len() && page.len() < limit {
-                    if let Some(entry) = snapshot.entries.get(idx) {
-                        let (preview, truncated) = preview_text(&entry.message);
-                        page.push(json_obj(vec![
-                            ("id", Value::Number(entry.id as f64)),
-                            ("kind", Value::String(entry.kind.clone())),
-                            ("code", Value::String(entry.code.clone())),
-                            ("location", Value::String(entry.location.clone())),
-                            ("preview", Value::String(preview)),
-                            ("truncated", Value::Bool(truncated)),
-                        ]));
+            Ok(()) => match get_paging(args, true, snapshot.entries.len()) {
+                Err(msg) => Err(msg),
+                Ok((offset, limit)) => {
+                    let mut page = Vec::new();
+                    let mut idx = offset;
+                    while idx < snapshot.entries.len() && page.len() < limit {
+                        if let Some(entry) = snapshot.entries.get(idx) {
+                            let (preview, truncated) = preview_text(&entry.message);
+                            page.push(json_obj(vec![
+                                ("id", Value::Number(entry.id as f64)),
+                                ("kind", Value::String(entry.kind.clone())),
+                                ("code", Value::String(entry.code.clone())),
+                                ("location", Value::String(entry.location.clone())),
+                                ("preview", Value::String(preview)),
+                                ("truncated", Value::Bool(truncated)),
+                            ]));
+                        }
+                        idx += 1;
                     }
-                    idx += 1;
+                    let next_offset = if idx < snapshot.entries.len() {
+                        Value::Number(idx as f64)
+                    } else {
+                        Value::Null
+                    };
+                    tool_ok(
+                        id_token,
+                        json_obj(vec![
+                            ("entries", Value::Array(page)),
+                            ("next_offset", next_offset),
+                        ]),
+                    )
                 }
-                let next_offset = if idx < snapshot.entries.len() {
-                    Value::Number(idx as f64)
-                } else {
-                    Value::Null
-                };
-                tool_ok(json_obj(vec![
-                    ("entries", Value::Array(page)),
-                    ("next_offset", next_offset),
-                ]))
-            }
+            },
         },
         "detail" => match check_handle(snapshot, args) {
             Err(msg) => Err(msg),
             Ok(()) => {
                 let Some(wanted_id) = get_usize(args, "id") else {
-                    return tool_err("invalid nonnegative integer id");
+                    return Ok(tool_err("invalid nonnegative integer id"));
                 };
                 let Some(entry) = snapshot.entries.iter().find(|e| e.id == wanted_id) else {
-                    return tool_err("unknown entry id");
+                    return Ok(tool_err("unknown entry id"));
                 };
-                tool_ok(json_obj(vec![
-                    ("id", Value::Number(entry.id as f64)),
-                    ("kind", Value::String(entry.kind.clone())),
-                    ("code", Value::String(entry.code.clone())),
-                    ("location", Value::String(entry.location.clone())),
-                    ("message", Value::String(entry.message.clone())),
-                    ("detail", Value::String(entry.detail.clone())),
-                ]))
+                tool_ok(
+                    id_token,
+                    json_obj(vec![
+                        ("id", Value::Number(entry.id as f64)),
+                        ("kind", Value::String(entry.kind.clone())),
+                        ("code", Value::String(entry.code.clone())),
+                        ("location", Value::String(entry.location.clone())),
+                        ("message", Value::String(entry.message.clone())),
+                        ("detail", Value::String(entry.detail.clone())),
+                    ]),
+                )
             }
         },
         "advise" => match check_handle(snapshot, args) {
             Err(msg) => Err(msg),
             Ok(()) => {
-                let items: Vec<Value> = scan::scan_python(&snapshot.python_source)
-                    .iter()
-                    .map(|cand| {
-                        let rec = advise::recommend(cand);
-                        json_obj(vec![
-                            ("function", Value::String(rec.function)),
-                            ("strategy", Value::String(rec.strategy.label().to_string())),
-                            ("reasons", Value::Array(rec.reasons.into_iter().map(Value::String).collect())),
-                            ("notes", Value::Array(rec.notes.into_iter().map(Value::String).collect())),
-                        ])
-                    })
-                    .collect();
-                tool_ok(json_obj(vec![("advice", Value::Array(items))]))
+                let all = scan::scan_python(&snapshot.python_source);
+                match get_paging(args, false, all.len()) {
+                    Err(msg) => Err(msg),
+                    Ok((offset, limit)) => {
+                        let end = offset.saturating_add(limit).min(all.len());
+                        let items: Vec<Value> = all[offset..end]
+                            .iter()
+                            .map(|cand| {
+                                let rec = advise::recommend(cand);
+                                json_obj(vec![
+                                    ("function", Value::String(rec.function)),
+                                    ("strategy", Value::String(rec.strategy.label().to_string())),
+                                    ("reasons", Value::Array(rec.reasons.into_iter().map(Value::String).collect())),
+                                    ("notes", Value::Array(rec.notes.into_iter().map(Value::String).collect())),
+                                ])
+                            })
+                            .collect();
+                        let next_offset = if end < all.len() {
+                            Value::Number(end as f64)
+                        } else {
+                            Value::Null
+                        };
+                        tool_ok(
+                            id_token,
+                            json_obj(vec![
+                                ("advice", Value::Array(items)),
+                                ("next_offset", next_offset),
+                            ]),
+                        )
+                    }
+                }
             }
         },
         "check_spec" => {
-            let Some(raw) = get_str(args, "spec_json") else {
-                return tool_err("missing spec_json string");
+            let Some(raw) = args.get("spec_json").and_then(Value::as_str) else {
+                return Ok(tool_err("missing spec_json string"));
             };
+            if raw.len() > MAX_SPEC_JSON_BYTES {
+                return Ok(tool_err("spec_json exceeds 256 KiB budget"));
+            }
             match spec::parse_json(raw) {
-                Ok(parsed) => tool_ok(json_obj(vec![
-                    ("valid", Value::Bool(true)),
-                    ("module", Value::String(parsed.module_name)),
-                    ("functions", Value::Number(parsed.functions.len() as f64)),
-                ])),
+                Ok(parsed) => tool_ok(
+                    id_token,
+                    json_obj(vec![
+                        ("valid", Value::Bool(true)),
+                        ("module", Value::String(parsed.module_name)),
+                        ("functions", Value::Number(parsed.functions.len() as f64)),
+                    ]),
+                ),
                 Err(problem) => Err(problem),
             }
         }
@@ -311,59 +554,78 @@ fn call_tool(snapshot: &Snapshot, name: &str, args: &Object) -> Value {
             Err(msg) => Err(msg),
             Ok(()) => {
                 let mutants = mutate::generate_mutants(&snapshot.rattle_file, &snapshot.rattle_source);
-                let items: Vec<Value> = mutants
-                    .iter()
-                    .map(|m| {
-                        json_obj(vec![
-                            ("id", Value::Number(m.id as f64)),
-                            ("line", Value::Number(m.line as f64)),
-                            ("kind", Value::String(m.kind.label().to_string())),
-                            ("original", Value::String(m.original.clone())),
-                            ("replacement", Value::String(m.replacement.clone())),
-                        ])
-                    })
-                    .collect();
-                tool_ok(json_obj(vec![("mutants", Value::Array(items))]))
+                match get_paging(args, false, mutants.len()) {
+                    Err(msg) => Err(msg),
+                    Ok((offset, limit)) => {
+                        let end = offset.saturating_add(limit).min(mutants.len());
+                        let items: Vec<Value> = mutants[offset..end]
+                            .iter()
+                            .map(|m| {
+                                json_obj(vec![
+                                    ("id", Value::Number(m.id as f64)),
+                                    ("line", Value::Number(m.line as f64)),
+                                    ("kind", Value::String(m.kind.label().to_string())),
+                                    ("original", Value::String(m.original.clone())),
+                                    ("replacement", Value::String(m.replacement.clone())),
+                                ])
+                            })
+                            .collect();
+                        let next_offset = if end < mutants.len() {
+                            Value::Number(end as f64)
+                        } else {
+                            Value::Null
+                        };
+                        tool_ok(
+                            id_token,
+                            json_obj(vec![
+                                ("mutants", Value::Array(items)),
+                                ("next_offset", next_offset),
+                            ]),
+                        )
+                    }
+                }
             }
         },
-        _ => Err(format!("unknown tool: {name}")),
+        _ => return Err(format!("unknown tool: {name}")),
     };
     match outcome {
-        Ok(value) => value,
-        Err(msg) => tool_err(&msg),
+        Ok(value) => Ok(value),
+        Err(msg) => Ok(tool_err(&msg)),
     }
 }
 
-/// Handles one JSON-RPC 2.0 frame against `snapshot`.
-///
-/// Notifications return `None` so callers emit no reply frame.
-pub fn handle_frame(snapshot: &Snapshot, frame: &str) -> Option<String> {
-    if frame.len() > MAX_INPUT_BYTES {
-        return Some(error_response(Value::Null, -32600, "input exceeds 16 MiB budget"));
-    }
-    let Ok(parsed) = decode(frame) else {
-        return Some(error_response(Value::Null, -32700, "invalid JSON"));
+/// Handles one single JSON-RPC 2.0 request object slice.
+fn handle_one(snapshot: &Snapshot, raw: &str) -> Option<String> {
+    let Ok(parsed) = decode(raw) else {
+        return Some(error_response("null", -32700, "invalid JSON"));
     };
     let Value::Object(req) = parsed else {
-        return Some(error_response(Value::Null, -32600, "request must be a JSON object"));
+        return Some(error_response("null", -32600, "request must be a JSON object"));
     };
-    if get_str(&req, "jsonrpc") != Some("2.0") {
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        return Some(error_response(id, -32600, "jsonrpc must be 2.0"));
+    let raw_id = extract_raw_id(raw);
+    let id_token = match raw_id {
+        RawId::Missing => {
+            if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+                || req.get("method").and_then(Value::as_str).is_none()
+            {
+                return Some(error_response("null", -32600, "invalid request"));
+            }
+            return None;
+        }
+        RawId::Invalid => return Some(error_response("null", -32600, "invalid request id")),
+        RawId::Token(tok) => tok,
+    };
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(error_response(&id_token, -32600, "jsonrpc must be 2.0"));
     }
-    let Some(method) = get_str(&req, "method") else {
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        return Some(error_response(id, -32600, "missing method"));
-    };
-    let Some(id) = req.get("id").cloned() else {
-        // Notification: emit no response.
-        return None;
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return Some(error_response(&id_token, -32600, "missing method"));
     };
 
     let reply = match method {
         "initialize" => ok_response(
-            id,
-            json_obj(vec![
+            &id_token,
+            &json_obj(vec![
                 ("protocolVersion", Value::String("2025-03-26".to_string())),
                 ("capabilities", json_obj(vec![("tools", json_obj(vec![]))])),
                 (
@@ -375,23 +637,64 @@ pub fn handle_frame(snapshot: &Snapshot, frame: &str) -> Option<String> {
                 ),
             ]),
         ),
-        "tools/list" => ok_response(id, tools_list()),
+        "ping" => ok_response(&id_token, &json_obj(vec![])),
+        "tools/list" => ok_response(&id_token, &tools_list()),
         "tools/call" => {
             let Some(Value::Object(params)) = req.get("params") else {
-                return Some(error_response(id, -32602, "missing params object"));
+                return Some(error_response(&id_token, -32602, "missing params object"));
             };
-            let Some(tool_name) = get_str(params, "name") else {
-                return Some(error_response(id, -32602, "missing tool name"));
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return Some(error_response(&id_token, -32602, "missing tool name"));
             };
             let empty = Object::new();
             let args = match params.get("arguments") {
                 Some(Value::Object(a)) => a,
                 None => &empty,
-                Some(_) => return Some(error_response(id, -32602, "arguments must be an object")),
+                Some(_) => return Some(error_response(&id_token, -32602, "arguments must be an object")),
             };
-            ok_response(id, call_tool(snapshot, tool_name, args))
+            match call_tool(&id_token, snapshot, tool_name, args) {
+                Ok(result) => ok_response(&id_token, &result),
+                Err(err) => error_response(&id_token, -32602, &err),
+            }
         }
-        _ => error_response(id, -32601, "method not found"),
+        _ => error_response(&id_token, -32601, "method not found"),
     };
     Some(reply)
+}
+
+/// Handles one JSON-RPC 2.0 frame (single request or batch array) against `snapshot`.
+///
+/// Notifications (and all-notification batches) return `None` so callers emit no reply frame.
+pub fn handle_frame(snapshot: &Snapshot, frame: &str) -> Option<String> {
+    if frame.len() > MAX_INPUT_BYTES {
+        return Some(error_response("null", -32600, "input exceeds 16 MiB budget"));
+    }
+    let trimmed = frame.trim_start();
+    if trimmed.starts_with('[') {
+        let Ok(elements) = split_top_level_array(frame) else {
+            return Some(error_response("null", -32600, "invalid or oversized batch request"));
+        };
+        if elements.is_empty() {
+            return Some(error_response("null", -32600, "empty batch request"));
+        }
+        let mut replies = Vec::new();
+        for elem in elements {
+            if let Some(reply) = handle_one(snapshot, elem) {
+                replies.push(reply);
+            }
+        }
+        if replies.is_empty() {
+            return None;
+        }
+        let batch_out = format!("[{}]", replies.join(","));
+        if batch_out.len() > MAX_RESPONSE_BYTES {
+            return Some(error_response(
+                "null",
+                -32603,
+                "batch response exceeds 64 KiB budget",
+            ));
+        }
+        return Some(batch_out);
+    }
+    handle_one(snapshot, frame)
 }

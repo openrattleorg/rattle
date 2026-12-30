@@ -3,8 +3,9 @@
 
 //! Pure source scanner for porting candidates and boundary risks.
 //!
-//! Python functions are found by line-oriented `def` matching; Rust and Rattle
-//! panic sites are delegated directly to `no_panic::sites`.
+//! Python functions are found by line-oriented `def` matching with comment and
+//! string/docstring masking; Rust and Rattle panic sites are delegated directly
+//! to `no_panic::sites`.
 
 use no_panic::Site;
 
@@ -98,81 +99,299 @@ fn contains_word(line: &str, word: &str) -> bool {
     false
 }
 
-/// Strips a `#` comment outside single- or double-quoted strings.
+/// Strips a `#` comment outside single- or double-quoted strings (including triple quotes).
 fn strip_python_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<(u8, usize)> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, qlen)) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if qlen == 3 && i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                quote = None;
+                i += 3;
+                continue;
+            }
+            if qlen == 1 && b == q {
+                quote = None;
+            }
+            i += 1;
             continue;
         }
-        if (in_single || in_double) && ch == '\\' {
-            escaped = true;
+        if b == b'\'' || b == b'"' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                quote = Some((b, 3));
+                i += 3;
+            } else {
+                quote = Some((b, 1));
+                i += 1;
+            }
             continue;
         }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == '#' && !in_single && !in_double {
-            return line.get(..idx).unwrap_or(line);
+        if b == b'#' {
+            return line.get(..i).unwrap_or(line);
         }
+        i += 1;
     }
     line
 }
 
-/// Parses a single-line Python `def` header into name, params, return type, and untyped flag.
-fn parse_def_header(trimmed: &str) -> Option<(String, Vec<String>, Option<String>, bool)> {
-    let after_def = trimmed.strip_prefix("def ")?;
+/// Replaces Python comments and string/docstring contents with spaces across lines.
+fn mask_python_strings_and_comments(line: &str, in_triple: &mut Option<u8>) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut in_single: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = *in_triple {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                out.push_str("  ");
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                out.push_str("   ");
+                *in_triple = None;
+                i += 3;
+                continue;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_single {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                out.push_str("  ");
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                out.push(' ');
+                in_single = None;
+            } else {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'#' {
+            while i < bytes.len() {
+                out.push(' ');
+                i += 1;
+            }
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                *in_triple = Some(b);
+                out.push_str("   ");
+                i += 3;
+            } else {
+                in_single = Some(b);
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = line.get(i..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Checks whether one trimmed Python parameter carries a type annotation before `=`.
+fn param_has_annotation(param: &str) -> bool {
+    let bytes = param.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => return true,
+            b'=' if depth == 0 => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Finds the closing `)` matching the opening `(` at the start of `after_open`.
+fn find_matching_paren(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits a Python parameter list on top-level commas outside quotes and brackets.
+fn split_params(raw_params: &str) -> Vec<String> {
+    let mut params = Vec::new();
+    let bytes = raw_params.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if let Some(part) = raw_params.get(start..i) {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        params.push(p.to_string());
+                    }
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(part) = raw_params.get(start..) {
+        let p = part.trim();
+        if !p.is_empty() {
+            params.push(p.to_string());
+        }
+    }
+    params
+}
+
+/// Finds the header `:` outside brackets and quotes in the tail after `)`.
+fn find_header_colon(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses a single-line Python `def` header into name, params, return type, untyped flag, and optional inline body.
+fn parse_def_header(trimmed: &str) -> Option<(String, Vec<String>, Option<String>, bool, Option<String>)> {
+    let no_comment = strip_python_comment(trimmed).trim();
+    let after_def = no_comment.strip_prefix("def ")?;
     let paren_open = after_def.find('(')?;
     let name = after_def.get(..paren_open)?.trim();
     if name.is_empty() || !name.chars().all(is_ident_char) {
         return None;
     }
     let after_open = after_def.get(paren_open + 1..)?;
-    let paren_close = after_open.rfind(')')?;
+    let paren_close = find_matching_paren(after_open)?;
     let raw_params = after_open.get(..paren_close)?.trim();
     let tail = after_open.get(paren_close + 1..)?.trim();
 
     let mut params = Vec::new();
     let mut untyped = false;
     if !raw_params.is_empty() {
-        let mut depth = 0usize;
-        let mut start = 0usize;
-        for (idx, ch) in raw_params.char_indices() {
-            match ch {
-                '[' | '(' | '{' => depth += 1,
-                ']' | ')' | '}' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    if let Some(part) = raw_params.get(start..idx) {
-                        let p = part.trim();
-                        if !p.is_empty() {
-                            if !p.contains(':') && p != "self" && p != "cls" {
-                                untyped = true;
-                            }
-                            params.push(p.to_string());
-                        }
-                    }
-                    start = idx + 1;
-                }
-                _ => {}
+        for p in split_params(raw_params) {
+            if p == "/" || p == "*" {
+                continue;
             }
-        }
-        if let Some(part) = raw_params.get(start..) {
-            let p = part.trim();
-            if !p.is_empty() {
-                if !p.contains(':') && p != "self" && p != "cls" {
-                    untyped = true;
-                }
-                params.push(p.to_string());
+            if p != "self" && p != "cls" && !param_has_annotation(&p) {
+                untyped = true;
             }
+            params.push(p);
         }
     }
 
-    let return_type = if let Some(after_arrow) = tail.strip_prefix("->") {
-        let ret = after_arrow.trim().trim_end_matches(':').trim();
+    let colon = find_header_colon(tail)?;
+    let sig_tail = tail.get(..colon)?.trim();
+    let inline_raw = tail.get(colon + 1..)?.trim();
+    let inline_body = if inline_raw.is_empty() {
+        None
+    } else {
+        Some(inline_raw.to_string())
+    };
+
+    let return_type = if let Some(after_arrow) = sig_tail.strip_prefix("->") {
+        let ret = after_arrow.trim();
         if ret.is_empty() {
             untyped = true;
             None
@@ -184,37 +403,49 @@ fn parse_def_header(trimmed: &str) -> Option<(String, Vec<String>, Option<String
         None
     };
 
-    Some((name.to_string(), params, return_type, untyped))
+    Some((name.to_string(), params, return_type, untyped, inline_body))
 }
 
-/// Records risk flags found on one line inside a Python function body.
-fn scan_body_line(raw: &str, risks: &mut Vec<Risk>) {
-    let code = strip_python_comment(raw).trim();
-    if code.is_empty() {
+/// Records risk flags found on one masked Python body line and updates loop tracking.
+fn scan_body_line(code: &str, indent: usize, loop_indents: &mut Vec<usize>, risks: &mut Vec<Risk>) {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
         return;
     }
-    for word in ["open", "socket", "subprocess", "urllib", "requests", "os", "sys", "pathlib", "print"] {
-        if contains_word(code, word) {
+    while let Some(&top) = loop_indents.last() {
+        if indent <= top {
+            loop_indents.pop();
+        } else {
+            break;
+        }
+    }
+    for word in ["open", "socket", "subprocess", "urllib", "requests", "os", "sys", "pathlib", "print", "time"] {
+        if contains_word(trimmed, word) {
             push_unique(risks, Risk::Io);
             break;
         }
     }
     for word in ["eval", "exec", "compile", "getattr", "setattr", "__import__"] {
-        if contains_word(code, word) {
+        if contains_word(trimmed, word) {
             push_unique(risks, Risk::DynamicCode);
             break;
         }
     }
-    if contains_word(code, "global") || contains_word(code, "nonlocal") {
+    if contains_word(trimmed, "global") || contains_word(trimmed, "nonlocal") {
         push_unique(risks, Risk::GlobalState);
     }
-    if contains_word(code, "raise") || contains_word(code, "except") {
+    if contains_word(trimmed, "raise") || contains_word(trimmed, "except") {
         push_unique(risks, Risk::Raises);
     }
-    if (contains_word(code, "for") || contains_word(code, "while"))
-        && (code.contains('+') || code.contains('*') || code.contains("range"))
-    {
+    let is_loop_header = contains_word(trimmed, "for") || contains_word(trimmed, "while");
+    if is_loop_header && (trimmed.contains('+') || trimmed.contains('*') || trimmed.contains("range")) {
         push_unique(risks, Risk::NumericLoop);
+    }
+    if !loop_indents.is_empty() && (trimmed.contains('+') || trimmed.contains('*')) {
+        push_unique(risks, Risk::NumericLoop);
+    }
+    if is_loop_header && trimmed.ends_with(':') {
+        loop_indents.push(indent);
     }
 }
 
@@ -234,10 +465,16 @@ pub fn scan_python(source: &str) -> Vec<Candidate> {
         let indent = leading_spaces(line);
         let trimmed = line.trim();
         if indent == 0 && trimmed.starts_with("def ") {
-            if let Some((name, params, return_type, untyped)) = parse_def_header(trimmed) {
+            if let Some((name, params, return_type, untyped, inline_body)) = parse_def_header(trimmed) {
                 let mut risks = Vec::new();
                 if untyped {
                     push_unique(&mut risks, Risk::Untyped);
+                }
+                let mut loop_indents = Vec::new();
+                let mut in_triple: Option<u8> = None;
+                if let Some(body) = inline_body {
+                    let masked = mask_python_strings_and_comments(&body, &mut in_triple);
+                    scan_body_line(&masked, indent + 4, &mut loop_indents, &mut risks);
                 }
                 let mut j = i + 1;
                 let mut last_non_blank = i;
@@ -245,14 +482,16 @@ pub fn scan_python(source: &str) -> Vec<Candidate> {
                     let Some(body_line) = lines.get(j).copied() else {
                         break;
                     };
-                    if body_line.trim().is_empty() {
+                    let body_trim = body_line.trim();
+                    if body_trim.is_empty() || (in_triple.is_none() && body_trim.starts_with('#')) {
                         j += 1;
                         continue;
                     }
-                    if leading_spaces(body_line) <= indent {
+                    if in_triple.is_none() && leading_spaces(body_line) <= indent {
                         break;
                     }
-                    scan_body_line(body_line, &mut risks);
+                    let masked = mask_python_strings_and_comments(body_line, &mut in_triple);
+                    scan_body_line(&masked, leading_spaces(body_line), &mut loop_indents, &mut risks);
                     last_non_blank = j;
                     j += 1;
                 }
