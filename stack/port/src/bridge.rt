@@ -64,9 +64,10 @@ fn emit_rattle_stub(spec: &PortSpec) -> String {
     out.push_str("#![never_panics]\n\n");
     out.push_str("use core::ffi::c_int;\n\n");
     for func in &spec.functions {
+        let c_sym = spec::export_symbol(&spec.module_name, &func.name);
         out.push_str(&format!("/// Total boundary wrapper for `{}`.\n", func.name));
         out.push_str("#[unsafe(no_mangle)]\n");
-        out.push_str(&format!("pub extern \"C\" fn {}(", func.name));
+        out.push_str(&format!("pub extern \"C\" fn {c_sym}("));
         for (idx, param) in func.params.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
@@ -87,9 +88,10 @@ fn emit_rattle_stub(spec: &PortSpec) -> String {
 /// Emits the C `extern` declaration matching one Rattle boundary export.
 ///
 /// Parameter names are omitted so a slice `x: &[T]` beside `x_len: usize` cannot collide.
-fn emit_c_extern_decl(func: &FunctionSpec) -> String {
+fn emit_c_extern_decl(module_name: &str, func: &FunctionSpec) -> String {
+    let c_sym = spec::export_symbol(module_name, &func.name);
     let mut out = String::new();
-    out.push_str(&format!("extern int {}(", func.name));
+    out.push_str(&format!("extern int {c_sym}("));
     for (idx, param) in func.params.iter().enumerate() {
         if idx > 0 {
             out.push_str(", ");
@@ -108,7 +110,9 @@ fn emit_c_extern_decl(func: &FunctionSpec) -> String {
 }
 
 /// Emits one `METH_FASTCALL` CPython `abi3` wrapper function with boundary checks.
-fn emit_c_wrapper(func: &FunctionSpec) -> String {
+fn emit_c_wrapper(module_name: &str, func: &FunctionSpec) -> String {
+    let c_sym = spec::export_symbol(module_name, &func.name);
+    let mut out = String::new();
     let mut out = String::new();
     out.push_str(&format!(
         "static PyObject *port_py_{}(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {{\n",
@@ -126,6 +130,8 @@ fn emit_c_wrapper(func: &FunctionSpec) -> String {
     out.push_str("    int have_fp_env = 0;\n");
 
     let mut buffer_indices = Vec::new();
+    let mut float_params = Vec::new();
+    let mut has_f32_narrow = false;
     for (idx, param) in func.params.iter().enumerate() {
         let c_elem = param.ty.element().c_type();
         if param.ty.is_buffer() {
@@ -138,28 +144,29 @@ fn emit_c_wrapper(func: &FunctionSpec) -> String {
                 out.push_str(&format!("    {c_elem} empty_{idx} = 0;\n"));
             }
         } else {
+            if let ParamType::Scalar(s) = param.ty {
+                if s.is_float() {
+                    float_params.push((idx, s));
+                    if matches!(s, spec::ScalarType::F32) {
+                        has_f32_narrow = true;
+                    }
+                    out.push_str(&format!("    double raw_{idx} = 0.0;\n"));
+                }
+            }
             out.push_str(&format!("    {c_elem} val_{idx} = 0;\n"));
         }
     }
 
-    // H5: save and reset floating-point environment before any float narrowing cast or Rattle call.
-    out.push_str("    if (fegetenv(&fp_env) != 0) {\n");
-    out.push_str("        PyErr_SetString(PyExc_RuntimeError, \"failed to save floating-point environment\");\n");
-    out.push_str("        goto done;\n    }\n");
-    out.push_str("    have_fp_env = 1;\n");
-    out.push_str("    if (fesetenv(FE_DFL_ENV) != 0) {\n");
-    out.push_str("        PyErr_SetString(PyExc_RuntimeError, \"failed to reset floating-point environment\");\n");
-    out.push_str("        goto done;\n    }\n");
-
+    // Pass 1: run all callback-capable Python conversions and buffer checks
+    // before saving/resetting the floating-point environment (__float__, __index__, __buffer__).
     for (idx, param) in func.params.iter().enumerate() {
         let elem = param.ty.element();
         match param.ty {
             ParamType::Scalar(s) if s.is_float() => {
-                out.push_str(&format!("    double raw_{idx} = PyFloat_AsDouble(args[{idx}]);\n"));
+                out.push_str(&format!("    raw_{idx} = PyFloat_AsDouble(args[{idx}]);\n"));
                 out.push_str(&format!(
                     "    if (raw_{idx} == -1.0 && PyErr_Occurred()) {{ goto done; }}\n"
                 ));
-                out.push_str(&format!("    val_{idx} = ({})raw_{idx};\n", s.c_type()));
             }
             ParamType::Scalar(s) if matches!(s, spec::ScalarType::Bool) => {
                 out.push_str(&format!(
@@ -254,7 +261,29 @@ fn emit_c_wrapper(func: &FunctionSpec) -> String {
         }
     }
 
-    out.push_str(&format!("    rc = {}(", func.name));
+    // H5: save caller's floating-point environment after all Python callbacks,
+    // reset to FE_DFL_ENV before float narrowing, and reset again before entry if f32 narrowed.
+    out.push_str("    if (fegetenv(&fp_env) != 0) {\n");
+    out.push_str("        PyErr_SetString(PyExc_RuntimeError, \"failed to save floating-point environment\");\n");
+    out.push_str("        goto done;\n    }\n");
+    out.push_str("    have_fp_env = 1;\n");
+    out.push_str("    if (fesetenv(FE_DFL_ENV) != 0) {\n");
+    out.push_str("        PyErr_SetString(PyExc_RuntimeError, \"failed to reset floating-point environment\");\n");
+    out.push_str("        goto done;\n    }\n");
+    for (idx, s) in float_params {
+        if matches!(s, spec::ScalarType::F32) {
+            out.push_str(&format!("    val_{idx} = (float)raw_{idx};\n"));
+        } else {
+            out.push_str(&format!("    val_{idx} = raw_{idx};\n"));
+        }
+    }
+    if has_f32_narrow {
+        out.push_str("    if (fesetenv(FE_DFL_ENV) != 0) {\n");
+        out.push_str("        PyErr_SetString(PyExc_RuntimeError, \"failed to reset floating-point environment\");\n");
+        out.push_str("        goto done;\n    }\n");
+    }
+
+    out.push_str(&format!("    rc = {c_sym}("));
     for (idx, param) in func.params.iter().enumerate() {
         if idx > 0 {
             out.push_str(", ");
@@ -332,12 +361,12 @@ pub fn generate_rfc0075(spec: &PortSpec) -> Result<GeneratedBridge, Vec<String>>
     c.push_str("}\n\n");
 
     for func in &spec.functions {
-        c.push_str(&emit_c_extern_decl(func));
+        c.push_str(&emit_c_extern_decl(&spec.module_name, func));
     }
     c.push('\n');
 
     for func in &spec.functions {
-        c.push_str(&emit_c_wrapper(func));
+        c.push_str(&emit_c_wrapper(&spec.module_name, func));
     }
 
     c.push_str(&format!("static PyMethodDef {}_methods[] = {{\n", spec.module_name));

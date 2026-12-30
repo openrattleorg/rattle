@@ -331,6 +331,15 @@ fn push_problem(problems: &mut Vec<String>, msg: String) {
     }
 }
 
+/// Returns the module-qualified C/Rattle export symbol for a function.
+///
+/// Namespacing prevents collisions with included C headers (`<stdint.h>`,
+/// `<fenv.h>`, `<limits.h>`, `<Python.h>`) and generated wrapper locals while
+/// keeping the exposed Python method name unchanged.
+pub fn export_symbol(module_name: &str, func_name: &str) -> String {
+    format!("port_rt_{module_name}_{func_name}")
+}
+
 /// Validates a `PortSpec` against RFC 0075 v1 boundary rules in O(n) time.
 pub fn validate(spec: &PortSpec) -> Result<(), Vec<String>> {
     let mut problems = Vec::new();
@@ -379,7 +388,7 @@ pub fn validate(spec: &PortSpec) -> Result<(), Vec<String>> {
         if func.name == "ranges_overlap" || func.name == "port_bridge_ranges_overlap" {
             push_problem(&mut problems, format!("function name collides with bridge helper: {fn_label}"));
         }
-        if !seen_c_symbols.insert(func.name.clone()) {
+        if !seen_c_symbols.insert(export_symbol(&spec.module_name, &func.name)) {
             push_problem(&mut problems, format!("function name collides with generated C symbol: {fn_label}"));
         }
         let wrapper_name = format!("port_py_{}", func.name);
@@ -464,6 +473,12 @@ pub fn validate(spec: &PortSpec) -> Result<(), Vec<String>> {
                 push_problem(
                     &mut problems,
                     format!("{fn_label}: error message exceeds {MAX_ERROR_MSG_LEN} bytes"),
+                );
+            }
+            if err.message.contains('\0') {
+                push_problem(
+                    &mut problems,
+                    format!("{fn_label}: error message must not contain NUL bytes"),
                 );
             }
         }

@@ -211,17 +211,38 @@ fn is_signature_only(masked_trimmed: &str) -> bool {
     starts_fn && masked_trimmed.contains("->") && !masked_trimmed.contains('{')
 }
 
+/// Normalizes CRLF and CR line endings to LF to match `stack/controls.py` universal newlines.
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Counts overlapping occurrences of `needle` inside `haystack`.
+fn count_overlapping(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut start = 0usize;
+    while let Some(pos) = haystack.get(start..).and_then(|rest| rest.find(needle)) {
+        count += 1;
+        let at = start + pos;
+        let step = haystack.get(at..).and_then(|rest| rest.chars().next()).map_or(1, char::len_utf8);
+        start = at + step;
+    }
+    count
+}
+
 /// Expands `[idx..=idx]` symmetrically with surrounding lines until `original` occurs once in `source`.
 fn build_unique_anchor(source: &str, lines: &[&str], idx: usize, mutated_line: &str) -> (String, String) {
     let single = lines[idx].trim().to_string();
-    if source.matches(&single).count() == 1 {
+    if count_overlapping(source, &single) == 1 {
         return (single, mutated_line.trim().to_string());
     }
     let mut lo = idx;
     let mut hi = idx;
     loop {
         let orig = lines[lo..=hi].join("\n");
-        if source.matches(&orig).count() == 1 {
+        if count_overlapping(source, &orig) == 1 {
             let mut repl_lines: Vec<&str> = lines[lo..=hi].to_vec();
             repl_lines[idx - lo] = mutated_line;
             return (orig, repl_lines.join("\n"));
@@ -250,11 +271,13 @@ fn build_unique_anchor(source: &str, lines: &[&str], idx: usize, mutated_line: &
 
 /// Generates single-line boundary and equality-negation mutants from executable source.
 ///
-/// Comments and string/char literals are masked before matching so non-executable
-/// text cannot be mutated or shadow a real comparison on the same line.
+/// Line endings are normalized to `\n` (matching `stack/controls.py`), comments and
+/// string/char literals are masked before locating operators, and only the operator
+/// bytes themselves are replaced in the original line.
 pub fn generate_mutants(file: &str, source: &str) -> Vec<Mutant> {
-    let lines: Vec<&str> = source.lines().collect();
-    let masked = mask_executable_lines(source);
+    let normalized = normalize_newlines(source);
+    let lines: Vec<&str> = normalized.lines().collect();
+    let masked = mask_executable_lines(&normalized);
     let mut out = Vec::new();
     let mut next_id = 1usize;
 
@@ -265,15 +288,25 @@ pub fn generate_mutants(file: &str, source: &str) -> Vec<Mutant> {
         }
         for (kind, needle, repl) in RULES {
             if let Some(pos) = exec.find(needle) {
+                let needle_op = needle.trim();
+                let repl_op = repl.trim();
+                let Some(op_offset) = needle.find(needle_op) else {
+                    continue;
+                };
+                let op_start = pos + op_offset;
+                let op_end = op_start + needle_op.len();
+                if raw.get(op_start..op_end) != Some(needle_op) {
+                    continue;
+                }
                 let mut mutated = String::new();
-                if let Some(prefix) = raw.get(..pos) {
+                if let Some(prefix) = raw.get(..op_start) {
                     mutated.push_str(prefix);
                 }
-                mutated.push_str(repl);
-                if let Some(suffix) = raw.get(pos + needle.len()..) {
+                mutated.push_str(repl_op);
+                if let Some(suffix) = raw.get(op_end..) {
                     mutated.push_str(suffix);
                 }
-                let (original, replacement) = build_unique_anchor(source, &lines, idx, &mutated);
+                let (original, replacement) = build_unique_anchor(&normalized, &lines, idx, &mutated);
                 out.push(Mutant {
                     id: next_id,
                     file: file.to_string(),
@@ -309,13 +342,17 @@ pub fn format_control_tuple(crate_name: &str, mutant: &Mutant, test_name: &str) 
 }
 
 /// Formats a `stack/controls.py` tuple only when `mutant.original` occurs exactly once in `source`.
+///
+/// Normalizes line endings to `\n` and counts overlapping occurrences to match `stack/controls.py`.
 pub fn format_control_tuple_checked(
     source: &str,
     crate_name: &str,
     mutant: &Mutant,
     test_name: &str,
 ) -> Result<String, String> {
-    let count = source.matches(&mutant.original).count();
+    let normalized_source = normalize_newlines(source);
+    let normalized_orig = normalize_newlines(&mutant.original);
+    let count = count_overlapping(&normalized_source, &normalized_orig);
     if count != 1 {
         return Err(format!(
             "ambiguous control anchor for mutant #{} (matched {count} times)",
