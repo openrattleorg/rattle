@@ -233,13 +233,20 @@ pub fn render(krate: &str, path: &[String], module: &Module, links: &Links) -> S
         out.push_str(&format!("<a href=\"{}\">{}</a>", escape(&file_name(krate, &path[..depth])), escape(name)));
     }
     out.push_str(&format!("</nav>\n<h1>{} <code>{}</code></h1>\n", if path.is_empty() { "Crate" } else { "Module" }, escape(&full)));
-    out.push_str(&doc_html(&module.doc, &Place { links, krate, module: path, owner: None }));
+    let place = Place { links, krate, module: path, owner: None };
+    out.push_str(&doc_html(&module.doc, &place));
     if !module.mods.is_empty() {
         out.push_str("<h2>Modules</h2>\n<ul>\n");
+        // `#[cfg]` can give a module twice: the search goes on from the last one, so each keeps its own comment.
+        let mut declared = module.items.iter().filter(|i| i.kind == "mod");
         for name in &module.mods {
             let mut child = path.to_vec();
             child.push(name.clone());
-            out.push_str(&format!("<li><a href=\"{}\">{}</a></li>\n", escape(&file_name(krate, &child)), escape(name)));
+            out.push_str(&format!("<li><a href=\"{}\">{}</a>", escape(&file_name(krate, &child)), escape(name)));
+            if let Some(item) = declared.find(|i| &i.name == name) {
+                out.push_str(&doc_html(&item.doc, &place));
+            }
+            out.push_str("</li>\n");
         }
         out.push_str("</ul>\n");
     }
