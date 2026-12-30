@@ -98,9 +98,9 @@ mkdir -p build/ray_tracer
 
 Rattle's runtime names 309 Linux system calls ([`calls.rt`](../../compiler/backend/runtime/src/calls.rt)). `lookup_syscall` in [`darwin.rt`](../../compiler/backend/arm64/src/darwin.rt) says what becomes of each of them on a Mac:
 
-* **Mapped**: 80 of them reach `libSystem`.
+* **Mapped**: 82 of them reach `libSystem`.
 * **Absent**: 2 of them (`copy_file_range` and `statx`) return "Function not implemented" (`ENOSYS`), and `std` goes on without them.
-* **Refused**: a program that can reach one of the other 227 isn't built. The error names each such call and says why. Code that the program can't reach doesn't count.
+* **Refused**: a program that can reach one of the other 225 isn't built. The error names each such call and says why. Code that the program can't reach doesn't count.
 
 So a program that uses one of these parts of `std` isn't built for a Mac yet:
 

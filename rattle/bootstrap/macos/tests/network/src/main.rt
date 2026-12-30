@@ -224,14 +224,24 @@ fn failures() -> Result<(), u8> {
     if linux::accept4_no_address(u32::MAX, 0, 0, 1) != -22 {
         return Err(63);
     }
-    // With valid flags, a connection can be accepted without asking for its address.
+    // With valid flags, a connection can be accepted without asking for its address. Linux then doesn't look at the
+    // length's address, which nothing could be read from here.
     let client = TcpStream::connect(full).map_err(|_| 64)?;
-    let accepted = linux::accept4_no_address(queue, 0, 0, 0x80000 | 0x800);
+    let accepted = linux::accept4_no_address(queue, 0, 1, 0x80000 | 0x800);
     if accepted < 0 {
         return Err(65);
     }
-    unsafe { linux::close(accepted as u32) };
+    let accepted = accepted as u32;
+    let status_flags = linux::fcntl_getfl(accepted, 3);
+    let descriptor_flags = linux::fcntl_getfd(accepted, 1);
+    unsafe { linux::close(accepted) };
     drop(client);
+    if status_flags < 0 || status_flags & 0x800 == 0 {
+        return Err(73);
+    }
+    if descriptor_flags < 0 || descriptor_flags & 1 == 0 {
+        return Err(74);
+    }
 
     let mut waiting = Vec::new();
     while waiting.len() < 20 {

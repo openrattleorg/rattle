@@ -488,7 +488,7 @@ fn map_message_flags(b: &mut CodeBuf, flags: u32) {
 }
 
 /// Gives a new socket or one end of a pipe what Linux's flags ask for: O_NONBLOCK (0x800), which is also
-/// cleared where they don't, and O_CLOEXEC (0x80000). Both registers are callee-saved.
+/// cleared where they don't, and O_CLOEXEC (0x80000). Both registers are callee-saved. X0 is 0 or the error.
 fn apply_descriptor_flags(b: &mut CodeBuf, descriptor: u32, flags: u32) {
     let done = b.new_label();
     b.emit(sub_imm(SP, SP, 16));
@@ -501,6 +501,8 @@ fn apply_descriptor_flags(b: &mut CodeBuf, descriptor: u32, flags: u32) {
     b.emit(mov_reg(X0, descriptor));
     b.load_imm(X1, 0x8004_667E); // FIONBIO
     b.call_import(IMP_IOCTL);
+    check_int_error(b);
+    b.cbnz(X0, done);
 
     b.emit(lsr_imm(X10, flags, 19));
     b.emit(movz(X11, 1, 0));
@@ -510,8 +512,44 @@ fn apply_descriptor_flags(b: &mut CodeBuf, descriptor: u32, flags: u32) {
     b.emit(mov_reg(X0, descriptor));
     b.emit(movz(X1, 2, 0)); // F_SETFD
     b.call_import(IMP_FCNTL);
+    check_int_error(b);
     b.bind(done);
     b.emit(add_imm(SP, SP, 16));
+}
+
+/// Gives the new socket X21 the flags X20, and returns it. When that fails it is closed, and the error returned.
+fn finish_socket(b: &mut CodeBuf) {
+    let flagged = b.new_label();
+    let done = b.new_label();
+    apply_descriptor_flags(b, X21, X20);
+    b.cbz(X0, flagged);
+    b.emit(mov_reg(X22, X0)); // `close` may change errno, so its value is kept.
+    b.emit(mov_reg(X0, X21));
+    b.call_import(IMP_CLOSE);
+    b.emit(mov_reg(X0, X22));
+    b.b(done);
+    b.bind(flagged);
+    b.emit(mov_reg(X0, X21));
+    b.bind(done);
+}
+
+/// Gives both new descriptors, X21 and X22, the flags X20, and returns 0. When that fails both are closed, and the
+/// error returned.
+fn finish_pair(b: &mut CodeBuf) {
+    let failed = b.new_label();
+    let done = b.new_label();
+    apply_descriptor_flags(b, X21, X20);
+    b.cbnz(X0, failed);
+    apply_descriptor_flags(b, X22, X20);
+    b.cbz(X0, done);
+    b.bind(failed);
+    b.emit(mov_reg(X20, X0));
+    b.emit(mov_reg(X0, X21));
+    b.call_import(IMP_CLOSE);
+    b.emit(mov_reg(X0, X22));
+    b.call_import(IMP_CLOSE);
+    b.emit(mov_reg(X0, X20));
+    b.bind(done);
 }
 
 /// Saves X19 to X22 too.
@@ -940,10 +978,8 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             check_int_error(&mut b);
             b.cbnz(X0, failed);
             b.emit(ldr_uoff(Width::B32, X21, X19, 0));
-            apply_descriptor_flags(&mut b, X21, X20);
-            b.emit(ldr_uoff(Width::B32, X21, X19, 1));
-            apply_descriptor_flags(&mut b, X21, X20);
-            b.emit(movz(X0, 0, 0));
+            b.emit(ldr_uoff(Width::B32, X22, X19, 1));
+            finish_pair(&mut b);
             b.bind(failed);
             leave(&mut b);
         }
@@ -974,10 +1010,35 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             b.emit(cmp_imm(X0, 0));
             b.b_cond(Cond::Lt, failed);
             b.emit(mov_reg(X21, X0));
-            apply_descriptor_flags(&mut b, X21, X20);
-            b.emit(mov_reg(X0, X21));
+            finish_socket(&mut b);
             b.bind(failed);
             leave(&mut b);
+        }
+        CallKind::FcntlGet(command) => {
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(movz(X1, command, 0));
+            b.call_import(IMP_FCNTL);
+            check_int_error(&mut b);
+            if command == 3 { // F_GETFL
+                b.emit(cmp_imm(X0, 0));
+                b.b_cond(Cond::Lt, done);
+                b.emit(mov_reg(X9, X0));
+                b.emit(movz(X11, 3, 0));
+                b.emit(and_reg(X10, X9, X11)); // O_ACCMODE
+                map_flag(&mut b, 0x4, 0x800); // O_NONBLOCK
+                map_flag(&mut b, 0x8, 0x400); // O_APPEND
+                map_flag(&mut b, 0x40, 0x2000); // O_ASYNC
+                map_flag(&mut b, 0x80, 0x101000); // O_SYNC
+                map_flag(&mut b, 0x400000, 0x1000); // O_DSYNC
+                map_flag(&mut b, 0x100, 0x20000); // O_NOFOLLOW
+                map_flag(&mut b, 0x100000, 0x10000); // O_DIRECTORY
+                b.emit(mov_reg(X0, X10));
+            }
+            b.bind(done);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
         }
         CallKind::Ioctl(request) => {
             b.emit(sub_imm(SP, SP, 32));
@@ -1086,19 +1147,14 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
         CallKind::Socket => {
             // Translate Linux AF_INET6 (10) -> Darwin AF_INET6 (30), strip Linux
             // SOCK_NONBLOCK/SOCK_CLOEXEC flags before `_socket`, enable SO_NOSIGPIPE
-            // on Darwin TCP sockets, and apply O_NONBLOCK / FD_CLOEXEC via `_fcntl`.
+            // on Darwin TCP sockets, and apply O_NONBLOCK / FD_CLOEXEC.
             let not_v6 = b.new_label();
-            let on_err = b.new_label();
-            let skip_nosigpipe = b.new_label();
-            let check_nb = b.new_label();
-            let check_cloexec = b.new_label();
-            let ret_fd = b.new_label();
+            let set_nosigpipe = b.new_label();
+            let apply_flags = b.new_label();
             let done = b.new_label();
 
-            b.emit(sub_imm(SP, SP, 64));
-            b.emit(stp_off(FP, LR, SP, 2));
-            b.emit(stp_off(X19, X20, SP, 4));
-            b.emit(stp_off(X21, X22, SP, 6));
+            enter(&mut b);
+            b.emit(sub_imm(SP, SP, 16));
 
             // AF_INET6: Linux 10 -> Darwin 30
             b.emit(cmp_imm(X0, 10));
@@ -1111,20 +1167,21 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             b.emit(movz(X9, 0xff, 0));
             b.emit(and_reg(X1, X1, X9));
             b.call_import(IMP_SOCKET);
+            check_int_error(&mut b);
             b.emit(cmp_imm(X0, 0));
-            b.b_cond(Cond::Lt, on_err);
+            b.b_cond(Cond::Lt, done);
             b.emit(mov_reg(X21, X0)); // fd
 
             // Apply SO_NOSIGPIPE (0x1022) on AF_INET (2) / AF_INET6 (30) SOCK_STREAM (1).
             b.emit(movz(X9, 0xff, 0));
             b.emit(and_reg(X9, X20, X9));
             b.emit(cmp_imm(X9, 1));
-            b.b_cond(Cond::Ne, check_nb);
+            b.b_cond(Cond::Ne, apply_flags);
             b.emit(cmp_imm(X19, 2));
-            b.b_cond(Cond::Eq, skip_nosigpipe);
+            b.b_cond(Cond::Eq, set_nosigpipe);
             b.emit(cmp_imm(X19, 30));
-            b.b_cond(Cond::Ne, check_nb);
-            b.bind(skip_nosigpipe);
+            b.b_cond(Cond::Ne, apply_flags);
+            b.bind(set_nosigpipe);
             b.emit(movz(X9, 1, 0));
             b.emit(str_uoff(Width::B32, X9, SP, 0));
             b.emit(mov_reg(X0, X21));
@@ -1134,41 +1191,12 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             b.emit(movz(X4, 4, 0));
             b.call_import(IMP_SETSOCKOPT);
 
-            // Apply O_NONBLOCK (Darwin 4) if Linux SOCK_NONBLOCK (0x800) was requested.
-            b.bind(check_nb);
-            b.emit(movz(X9, 0x800, 0));
-            b.emit(and_reg(X9, X20, X9));
-            b.cbz(X9, check_cloexec);
-            b.emit(movz(X10, 4, 0)); // Darwin O_NONBLOCK
-            b.emit(str_uoff(Width::B64, X10, SP, 0)); // Apple Silicon variadic arg
-            b.emit(mov_reg(X0, X21));
-            b.emit(movz(X1, 4, 0)); // F_SETFL
-            b.call_import(IMP_FCNTL);
-
-            // Apply FD_CLOEXEC (1) if Linux SOCK_CLOEXEC (0x80000) was requested.
-            b.bind(check_cloexec);
-            b.emit(movz(X9, 0x0008, 1)); // 0x80000
-            b.emit(and_reg(X9, X20, X9));
-            b.cbz(X9, ret_fd);
-            b.emit(movz(X10, 1, 0)); // FD_CLOEXEC
-            b.emit(str_uoff(Width::B64, X10, SP, 0)); // Apple Silicon variadic arg
-            b.emit(mov_reg(X0, X21));
-            b.emit(movz(X1, 2, 0)); // F_SETFD
-            b.call_import(IMP_FCNTL);
-
-            b.bind(ret_fd);
-            b.emit(mov_reg(X0, X21));
-            b.b(done);
-
-            b.bind(on_err);
-            check_posix_error(&mut b);
+            b.bind(apply_flags);
+            finish_socket(&mut b);
 
             b.bind(done);
-            b.emit(ldp_off(X21, X22, SP, 6));
-            b.emit(ldp_off(X19, X20, SP, 4));
-            b.emit(ldp_off(FP, LR, SP, 2));
-            b.emit(add_imm(SP, SP, 64));
-            b.emit(RET);
+            b.emit(add_imm(SP, SP, 16));
+            leave(&mut b);
         }
         CallKind::SockaddrCall(imp, addr, len) => {
             // Translate Linux sockaddr_in ([2, 0]) -> Darwin ([16, 2]) and Linux
