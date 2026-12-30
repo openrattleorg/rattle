@@ -991,19 +991,68 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             b.emit(RET);
         }
         CallKind::GetsockoptError(level, optname) => {
+            let negative_length = b.new_label();
+            let probe_descriptor = b.new_label();
+            let call = b.new_label();
+            let copy_byte = b.new_label();
+            let store_length = b.new_label();
             let done = b.new_label();
             enter(&mut b);
+            b.emit(sub_imm(SP, SP, 16));
             b.emit(mov_reg(X19, X3));
-            b.emit(movz(X1, level, 0));
+            b.emit(mov_reg(X20, X4));
+
+            // An unmapped caller address may stop the program, as with other calls here.
+            b.emit(movn(X21, 13, 0)); // -EFAULT
+            b.cbz(X20, probe_descriptor);
+            b.emit(ldr_uoff(Width::B32, X21, X20, 0));
+            b.emit(sxt(Width::B32, X21, X21));
+            b.emit(cmp_imm(X21, 0));
+            b.b_cond(Cond::Lt, negative_length);
+            b.emit(movz(X9, 4, 0));
+            b.emit(cmp_imm(X21, 4));
+            b.emit(csel(X21, X21, X9, Cond::Ls));
             b.emit(movz(X2, optname, 0));
+            b.b(call);
+
+            b.bind(negative_length);
+            b.emit(movn(X21, 21, 0)); // -EINVAL
+            // The fd error takes precedence. SO_TYPE checks it without clearing SO_ERROR.
+            b.bind(probe_descriptor);
+            b.emit(movz(X2, 0x1008, 0)); // Darwin SO_TYPE
+
+            b.bind(call);
+            b.emit(movz(X1, level, 0));
+            b.emit(movz(X9, 4, 0));
+            b.emit(str_uoff(Width::B32, X9, SP, 1));
+            b.emit(mov_sp(X3, SP)); // Darwin's int value
+            b.emit(add_imm(X4, SP, 4)); // Darwin's socklen_t
             b.call_import(IMP_GETSOCKOPT);
             check_int_error(&mut b);
             b.cbnz(X0, done);
-            b.emit(ldr_uoff(Width::B32, X0, X19, 0));
+            b.emit(mov_reg(X0, X21));
+            b.emit(cmp_imm(X21, 0));
+            b.b_cond(Cond::Lt, done);
+            b.b_cond(Cond::Eq, store_length);
+
+            // Darwin has cleared SO_ERROR even if copying the value to the caller fails.
+            b.emit(movn(X0, 13, 0)); // -EFAULT
+            b.cbz(X19, done);
+            b.emit(ldr_uoff(Width::B32, X0, SP, 0));
             map_errno(&mut b);
-            b.emit(str_uoff(Width::B32, X0, X19, 0));
+            b.emit(mov_reg(X9, X21));
+            b.bind(copy_byte);
+            b.emit(str_uoff(Width::B8, X0, X19, 0));
+            b.emit(lsr_imm(X0, X0, 8));
+            b.emit(add_imm(X19, X19, 1));
+            b.emit(sub_imm(X9, X9, 1));
+            b.cbnz(X9, copy_byte);
+
+            b.bind(store_length);
+            b.emit(str_uoff(Width::B32, X21, X20, 0));
             b.emit(movz(X0, 0, 0));
             b.bind(done);
+            b.emit(add_imm(SP, SP, 16));
             leave(&mut b);
         }
         CallKind::Getcwd => {
