@@ -136,42 +136,29 @@ pub fn encoded_word(text: &str) -> String {
     if text.is_ascii() {
         return text.to_string();
     }
-    let mut words: Vec<String> = Vec::new();
-    let mut chunk = String::new();
-    for c in text.chars() {
-        let mut candidate = chunk.clone();
-        candidate.push(c);
-        if encoded_len(&candidate) <= MAX_ENCODED_WORD {
-            chunk = candidate;
-        } else {
-            if !chunk.is_empty() {
-                words.push(encode_one(&chunk));
-            }
-            chunk = c.to_string();
+    let mut out = String::new();
+    let mut start = 0;
+    let mut q = 0;
+    for (at, c) in text.char_indices() {
+        let end = at + c.len_utf8();
+        let cost = if c == ' ' || (c.is_ascii() && q_plain(c as u8)) { 1 } else { 3 * c.len_utf8() };
+        // Both forms have 12 bytes of framing. Split only when neither fits.
+        if q + cost + 12 > MAX_ENCODED_WORD && (end - start).div_ceil(3) * 4 + 12 > MAX_ENCODED_WORD {
+            out.push_str(&encode_one(&text[start..at]));
+            out.push(' ');
+            start = at;
+            q = 0;
         }
+        q += cost;
     }
-    if !chunk.is_empty() {
-        words.push(encode_one(&chunk));
-    }
-    words.join(" ")
+    out.push_str(&encode_one(&text[start..]));
+    out
 }
 
 /// What RFC 2047 section 5 (3) lets a `Q` encoded-word in a phrase hold
 /// unencoded. A comma or a bracket there would split an address list.
 fn q_plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!*+-/".contains(&byte)
-}
-
-/// The length of the encoded-word `encode_one` would produce for
-/// `text`: the shorter of the base64 and Q forms. Both grow as `text`
-/// grows, so a chunk that fits can be extended character by character.
-fn encoded_len(text: &str) -> usize {
-    let b64 = 12 + text.len().div_ceil(3) * 4;
-    let mut q = 12;
-    for &b in text.as_bytes() {
-        q += if b == b' ' || q_plain(b) { 1 } else { 3 };
-    }
-    b64.min(q)
 }
 
 /// One encoded-word for `text`, which must be non-empty and short enough

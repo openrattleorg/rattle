@@ -14,17 +14,28 @@
 #  * without a level, -g builds with the baseline generator and says so;
 #  * `.debug_frame` has an entry for a function that the baseline generator wrote, and none for one of an
 #    inlining dev build or an -O3 build, which don't write its prologue. Then the build says that a
-#    backtrace may stop early.
+#    backtrace may stop early;
+#  * a backtrace of a -g program names the file and line of each function, and one of a plain program doesn't.
 # `lines.py` reads the tables, so no binutils are needed. If `addr2line` is there, it has to agree.
 # Steps and options that can't give line tables refuse `-g`. It runs the programs, so it needs a sandbox.
 set -euo pipefail
 
 rattle=$(realpath -s "$RATTLE")
-if [[ -n ${RATTLE_STD:-} ]]; then
-    core=$(realpath -s "$RATTLE_STD")/core
-else
-    core=$(realpath -s "$(dirname "$0")/../../library/core/core")
-fi
+# library NAME: where that crate's interface and code are, without the ending.
+library() {
+    if [[ -n ${RATTLE_STD:-} ]]; then
+        echo "$(realpath -s "$RATTLE_STD")/$1"
+    else
+        echo "$(realpath -s "$(dirname "$0")/../../library")/$1/$1"
+    fi
+}
+core=$(library core)
+os=$(library os)
+access=$(library access)
+heap=$(library heap)
+global=$(library global)
+alloc=$(library alloc)
+std=$(library std)
 here=$(realpath -s "$(dirname "$0")")
 mkdir -p "$1"
 cd "$1"
@@ -150,3 +161,50 @@ refuses() {
 refuses "only \`build\` takes \`-g\`" link --unproved -g --crate-name app --output linked "$core.rto" app.rto
 refuses "doesn't go with" build --unproved -g --incremental --crate-name app --output kept "core=$core.rti" \
     app=app.rt,core
+
+# Backtraces report the declaration line for each source function when built with -g.
+# The prebuilt std and the startup frame supply no source locations.
+# rattle-programs.yml builds only `core` for this script. Bazel builds them all, so there it fails without `std`.
+if [[ -n ${RATTLE_STD:-} && ! -e $std.rti ]]; then
+    echo "The lines of a backtrace aren't checked here: $RATTLE_STD has no std."
+    exit 0
+fi
+cp "$here/backtrace.rt" backtrace.rt
+crates=(
+    "core=$core.rti"
+    "os=$os.rti,core"
+    "access=$access.rti,core,os"
+    "heap=$heap.rti,core,access,os"
+    "global=$global.rti,core"
+    "alloc=$alloc.rti,core,global"
+    "std=$std.rti,core,access,alloc,global,heap,os"
+    backtrace=backtrace.rt,core,std
+)
+for debug in plain debug; do
+    options=()
+    if [[ $debug == debug ]]; then
+        options=(-g)
+    fi
+    "$rattle" build --unproved --baseline "${options[@]}" --crate-name backtrace --output "trace.$debug" "${crates[@]}"
+    "./trace.$debug" > "output.$debug"
+done
+
+for function in take_trace main; do
+    symbol="backtrace::$function"
+    line=$(awk -v name="$function" '$0 ~ "^fn " name "\\(" { print NR; exit }' backtrace.rt)
+    test -n "$line"
+    file="$(pwd -P)/backtrace.rt"
+    awk -v frame=": $symbol" -v location="             at $file:$line" '
+        /^[[:space:]]*[0-9]+: / && substr($0, index($0, ": ")) == frame {
+            if (getline > 0 && $0 == location) found = 1
+        }
+        END { exit !found }
+    ' output.debug
+    grep -Fq -- "{ fn: \"$symbol\", file: \"$file\", line: $line }" output.debug
+    grep -Eq -- "^[[:space:]]*[0-9]+: $symbol$" output.plain
+    grep -Fq -- "{ fn: \"$symbol\" }" output.plain
+done
+if grep -Eq '^             at |, file: ' output.plain; then
+    cat output.plain
+    exit 1
+fi

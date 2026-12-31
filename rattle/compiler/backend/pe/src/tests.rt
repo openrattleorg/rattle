@@ -6,7 +6,6 @@
 
 use crate::mapped::{self, FLAGS_CODE, FLAGS_CONSTANTS, FLAGS_VARIABLES};
 use crate::{import_bytes, seal, write, Dll, Layout, Part, Section};
-use std::hash::{FoldHasher, Hasher};
 
 fn u16_at(file: &[u8], at: usize) -> u64 {
     file[at] as u64 | (file[at + 1] as u64) << 8
@@ -242,8 +241,7 @@ fn contents_are_where_the_table_says() {
 
 // The build id: the debug directory's entry of type 16 (`IMAGE_DEBUG_TYPE_REPRO`), and the hash in its data.
 
-/// The hash of `file` with the 32 bytes at `at` as zeros, one `FoldHasher` for each of four words, as the module's
-/// documentation says: the word's number, then all the bytes.
+/// The SHA-256 of `file` with the 32 bytes at `at` as zeros. (`sha256_is_what_others_compute` tests the hash itself.)
 fn expected_hash(file: &[u8], at: usize) -> Vec<u8> {
     let mut zeroed = file.to_vec();
     let mut i = 0;
@@ -251,16 +249,7 @@ fn expected_hash(file: &[u8], at: usize) -> Vec<u8> {
         zeroed[at + i] = 0;
         i += 1;
     }
-    let mut id = Vec::new();
-    let mut word = 0u64;
-    while word < 4 {
-        let mut hasher = FoldHasher::default();
-        hasher.write_u64(word);
-        hasher.write(&zeroed);
-        id.extend_from_slice(&hasher.finish().to_le_bytes());
-        word += 1;
-    }
-    id
+    pe_hash::hash(&zeroed)
 }
 
 fn is_zero(bytes: &[u8]) -> bool {
@@ -516,4 +505,61 @@ fn mapped_tables_hold_the_debug_directory_and_seal_gives_it_the_hash() {
     other[0x1234] ^= 1;
     seal(&mut other);
     assert!(other[hash_at..hash_at + 32] != file[hash_at..hash_at + 32]);
+}
+
+/// `FoldHasher`, which the build id was made with at first, multiplies by the second half of each 16 bytes xor this
+/// number. Where that half is the number itself, it forgets all that came before.
+const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[test]
+fn build_id_changes_with_a_byte_before_the_multiplier_of_fold_hasher() {
+    let layout = Layout::new(16, 32, 0, 0, 0);
+    let mut constants = [7u8; 32];
+    constants[8..16].copy_from_slice(&MULTIPLIER.to_le_bytes());
+    let file = write(&layout, &[], 0, &[0xc3u8; 16], &constants, &[], &[]);
+    let hash_at = check_debug_directory(&file, b".rdata");
+    let constants_at = hash_at - 64;
+    assert!(constants_at % 16 == 0 && u64_at(&file, constants_at + 8) == MULTIPLIER);
+    // One byte of the headers (the entry point), one of the code, and one right before the number.
+    for place in [optional(&file) + 16, 0x400, constants_at + 7] {
+        assert!(place < constants_at + 8);
+        let mut other = file.clone();
+        other[place] ^= 1;
+        seal(&mut other);
+        assert!(other[hash_at..hash_at + 32] != file[hash_at..hash_at + 32]);
+    }
+    // The hash's four words differ from each other.
+    for first in 0..4 {
+        for second in 0..first {
+            assert!(u64_at(&file, hash_at + 8 * first) != u64_at(&file, hash_at + 8 * second));
+        }
+    }
+}
+
+/// The hash of `bytes` in hexadecimal, as `sha256sum` prints it.
+fn sha256(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in pe_hash::hash(bytes) {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// What `sha256sum` gives: "abc" is one of NIST's examples, and the lengths are those where the padding changes.
+#[test]
+fn sha256_is_what_others_compute() {
+    assert!(sha256(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let of_the_letter_a = [
+        (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        (55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"),
+        (56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"),
+        (63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"),
+        (64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"),
+        (119, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"),
+        (120, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"),
+        (1000, "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"),
+    ];
+    for (count, hash) in of_the_letter_a {
+        assert!(sha256(&vec![b'a'; count]) == hash);
+    }
 }

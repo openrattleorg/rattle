@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use std::process::Command;
+
+fn parse_instructions(words: &[u32]) -> Vec<(u16, &[u32])> {
+    let mut out = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let word_count = (words[i] >> 16) as usize;
+        let opcode = (words[i] & 0xFFFF) as u16;
+        assert!(
+            word_count >= 1 && i + word_count <= words.len(),
+            "malformed SPIR-V instruction at word {i}: count={word_count}"
+        );
+        out.push((opcode, &words[i + 1..i + word_count]));
+        i += word_count;
+    }
+    out
+}
+
+#[test]
+fn spirv_headers_are_valid() {
+    for spv in [
+        emit_vector_add(64),
+        emit_saxpy(64),
+        emit_squared_relu(64),
+    ] {
+        assert!(spv.len() >= 10);
+        assert_eq!(spv[0], SPIRV_MAGIC);
+        assert_eq!(spv[1], SPIRV_VERSION_1_0);
+        assert_eq!(spv[4], 0);
+        assert!(spv[3] > 1);
+        assert_eq!(words_to_bytes(&spv).len(), spv.len() * 4);
+    }
+}
+
+#[test]
+fn spirv_instructions_and_decorations_are_valid() {
+    const OP_MEMBER_DECORATE: u16 = 72;
+    const DEC_OFFSET: u32 = 35;
+    const OP_U_LESS_THAN: u16 = 176;
+    const OP_F_ORD_GREATER_THAN: u16 = 186;
+    const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+    const OP_SELECTION_MERGE: u16 = 247;
+
+    let add_spv = emit_vector_add(64);
+    let saxpy_spv = emit_saxpy(64);
+    let relu_spv = emit_squared_relu(64);
+
+    for (name, spv) in [
+        ("vector_add", &add_spv),
+        ("saxpy", &saxpy_spv),
+        ("squared_relu", &relu_spv),
+    ] {
+        let insts = parse_instructions(spv);
+        assert!(
+            insts.iter().any(|&(op, args)| op == OP_U_LESS_THAN && args.len() == 4),
+            "{name} missing OpULessThan bounds guard"
+        );
+        assert!(
+            insts.iter().any(|&(op, _)| op == OP_SELECTION_MERGE),
+            "{name} missing OpSelectionMerge"
+        );
+    }
+
+    let relu_insts = parse_instructions(&relu_spv);
+    assert!(
+        relu_insts
+            .iter()
+            .any(|&(op, args)| op == OP_F_ORD_LESS_THAN_EQUAL && args.len() == 4),
+        "squared_relu missing OpFOrdLessThanEqual (188)"
+    );
+    assert!(
+        !relu_insts.iter().any(|&(op, _)| op == OP_F_ORD_GREATER_THAN),
+        "squared_relu must not use OpFOrdGreaterThan (186)"
+    );
+
+    let saxpy_insts = parse_instructions(&saxpy_spv);
+    assert!(
+        saxpy_insts.iter().any(|&(op, args)| {
+            op == OP_MEMBER_DECORATE && args.len() == 4 && args[1] == 1 && args[2] == DEC_OFFSET && args[3] == 4
+        }),
+        "saxpy missing push-constant member 1 Offset 4 decoration"
+    );
+}
+
+#[test]
+fn dispatch_limits_reject_oversized_inputs() {
+    let min_groups = 65_535u32;
+    let min_range = 128u32 * 1024 * 1024;
+    assert_eq!(runtime::check_dispatch_limits(1000, min_groups, min_range), Ok(16));
+    assert_eq!(
+        runtime::check_dispatch_limits((min_groups as usize) * (LOCAL_SIZE_X as usize), min_groups, min_range),
+        Ok(min_groups)
+    );
+    assert!(matches!(
+        runtime::check_dispatch_limits((min_groups as usize) * (LOCAL_SIZE_X as usize) + 1, min_groups, min_range),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(
+        runtime::check_dispatch_limits(33_554_432, u32::MAX, min_range),
+        Ok(524_288)
+    );
+    assert!(matches!(
+        runtime::check_dispatch_limits(33_554_433, u32::MAX, min_range),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn spirv_val_accepts_all_shaders_when_installed() {
+    let Ok(status) = Command::new("spirv-val").arg("--version").status() else {
+        return;
+    };
+    if !status.success() {
+        return;
+    }
+    // A new folder, or none: the temporary folder is everybody's, and what another user put
+    // there before, such as a link where a shader is written, is not to be used.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("rattle_vulkan_spv_test_{}_{now}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for (name, words) in [
+        ("vector_add.spv", emit_vector_add(LOCAL_SIZE_X)),
+        ("saxpy.spv", emit_saxpy(LOCAL_SIZE_X)),
+        ("squared_relu.spv", emit_squared_relu(LOCAL_SIZE_X)),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, words_to_bytes(&words)).unwrap();
+        let out = Command::new("spirv-val")
+            .arg("--target-env")
+            .arg("vulkan1.0")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "spirv-val failed for {name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn executes_compute_kernels_when_vulkan_available() {
+    let dev = match VulkanDevice::open() {
+        Ok(d) => d,
+        Err(Error::Unavailable(_)) => return,
+        Err(e) => panic!("unexpected Vulkan init error: {e}"),
+    };
+
+    // Empty buffers succeed without dispatch.
+    assert_eq!(dev.run_vector_add(&[], &[]).unwrap(), Vec::<f32>::new());
+    assert_eq!(dev.run_saxpy(2.0, &[], &[]).unwrap(), Vec::<f32>::new());
+    assert_eq!(dev.run_squared_relu(&[]).unwrap(), Vec::<f32>::new());
+
+    // Length mismatch errors.
+    assert!(matches!(
+        dev.run_vector_add(&[1.0], &[1.0, 2.0]),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        dev.run_saxpy(2.0, &[1.0], &[1.0, 2.0]),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Non-multiple-of-64 length tests bounds guard.
+    let n = 1000usize;
+    let a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 10.0).collect();
+    let b: Vec<f32> = (0..n).map(|i| (i as f32) * -0.5 + 3.0).collect();
+    let add_out = dev.run_vector_add(&a, &b).unwrap();
+    assert_eq!(add_out.len(), n);
+    for i in 0..n {
+        assert!((add_out[i] - (a[i] + b[i])).abs() < 1e-5, "vector_add mismatch at {i}");
+    }
+
+    let alpha = 2.5_f32;
+    let saxpy_out = dev.run_saxpy(alpha, &a, &b).unwrap();
+    assert_eq!(saxpy_out.len(), n);
+    for i in 0..n {
+        let expected = alpha * a[i] + b[i];
+        assert!((saxpy_out[i] - expected).abs() < 1e-4, "saxpy mismatch at {i}");
+    }
+
+    let pos_zero = 0.0_f32.to_bits();
+    let special = vec![-5.0_f32, -0.0, 0.0, 0.5, 3.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY];
+    let relu_out = dev.run_squared_relu(&special).unwrap();
+    assert_eq!(relu_out[0].to_bits(), pos_zero);
+    assert_eq!(relu_out[1].to_bits(), pos_zero);
+    assert_eq!(relu_out[2].to_bits(), pos_zero);
+    assert_eq!(relu_out[3].to_bits(), 0.25_f32.to_bits());
+    assert_eq!(relu_out[4].to_bits(), 9.0_f32.to_bits());
+    assert!(relu_out[5].is_nan());
+    assert_eq!(relu_out[6].to_bits(), pos_zero);
+    assert!(relu_out[7].is_infinite() && relu_out[7] > 0.0);
+}
+
+#[test]
+fn a_register_declaration_past_the_limit_is_refused_before_it_is_expanded() {
+    for count in ["524288", "4294967295"] {
+        let text = format!(".visible .entry k(\n)\n{{\n    .reg .u32 %r<{count}>;\n    ret;\n}}\n");
+        let error = ptx::translate(&text, "k").expect_err("too many registers").to_string();
+        assert!(error.contains("registers"), "{error}");
+    }
+}
+
+#[test]
+fn register_names_that_take_too_many_bytes_are_refused_before_any_is_made() {
+    let kernel = |declarations: &[(usize, u32)]| {
+        let lines: String = declarations
+            .iter()
+            .enumerate()
+            .map(|(at, &(length, count))| format!("    .reg .u32 %{at}{}<{count}>;\n", "r".repeat(length - 2)))
+            .collect();
+        format!(".visible .entry k(\n)\n{{\n{lines}    ret;\n}}\n")
+    };
+    let refused = |declarations: &[(usize, u32)]| {
+        let error = ptx::translate(&kernel(declarations), "k").expect_err("too many bytes of names").to_string();
+        assert!(error.contains("register names"), "{error}");
+    };
+    // 524,287 names of 64 bytes are just within 32 MiB, and of 65 bytes just past it.
+    assert!(ptx::translate(&kernel(&[(58, 524_287)]), "k").is_ok());
+    refused(&[(59, 524_287)]);
+    // Counted over all declarations together.
+    refused(&[(59, 262_144), (59, 262_143)]);
+    // A name of the length that PTX asks every implementation to take, on an ordinary number of registers.
+    assert!(ptx::translate(&kernel(&[(1024, 1000)]), "k").is_ok());
+    // These would take hundreds of gigabytes if they were made.
+    refused(&[(1 << 20, 524_287)]);
+}
+
+#[test]
+fn kernel_device_requirements_report_missing_version_and_features() {
+    let vk_1_0 = 1u32 << 22;
+    let vk_1_1 = (1u32 << 22) | (1u32 << 12);
+    let vk_1_2 = (1u32 << 22) | (2u32 << 12);
+    let mut full = [0u32; 55];
+    full[39] = 1; // shaderFloat64
+    full[40] = 1; // shaderInt64
+    let mut full_1_2 = [0u32; 47];
+    full_1_2[38] = 1; // bufferDeviceAddress
+
+    assert_eq!(runtime::missing_kernel_requirements(vk_1_2, &full, &full_1_2), Vec::<&str>::new());
+    assert_eq!(runtime::missing_kernel_requirements(vk_1_0, &full, &full_1_2), vec!["Vulkan 1.2"]);
+    assert_eq!(runtime::missing_kernel_requirements(vk_1_1, &full, &full_1_2), vec!["Vulkan 1.2"]);
+
+    let mut no_f64 = full;
+    no_f64[39] = 0;
+    assert_eq!(runtime::missing_kernel_requirements(vk_1_2, &no_f64, &full_1_2), vec!["shaderFloat64"]);
+
+    let mut no_i64 = full;
+    no_i64[40] = 0;
+    assert_eq!(runtime::missing_kernel_requirements(vk_1_2, &no_i64, &full_1_2), vec!["shaderInt64"]);
+
+    let mut no_bda = full_1_2;
+    no_bda[38] = 0;
+    assert_eq!(runtime::missing_kernel_requirements(vk_1_2, &full, &no_bda), vec!["bufferDeviceAddress"]);
+
+    assert_eq!(
+        runtime::missing_kernel_requirements(vk_1_2, &[0u32; 55], &[0u32; 47]),
+        vec!["shaderFloat64", "shaderInt64", "bufferDeviceAddress"]
+    );
+}

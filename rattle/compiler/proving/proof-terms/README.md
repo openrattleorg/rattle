@@ -156,7 +156,7 @@ The limits that we expect programs to meet most come first. Each line has a case
 - A static that points to itself, or to a part of another.
 - A constant or a static that holds a string from another crate's `const fn`. The same goes for a constant's pointer to a function of an indirect dependency, so depend on that crate directly.
 - A static whose value has another crate's private field, if that holds a private or generic type with an invariant. It can't hold a reference other than a `&str` either. A static with a cell can hold no private type, but may use the type's `first_value`, in which only scalars vary, and which can't hold one hidden type at two generic arguments. Goals don't know such a value, so no invariant around it can depend on it.
-- A string or a table of over 65,536 scalars, or of over 10,000 other elements. A repeat like `[0; 70_000]` is fine.
+- A string or a table of over 1,048,576 bytes, or a table of over 65,536 other scalars or 10,000 other elements. A repeat like `[0; 70_000]` is fine. A crate with an ordinary text of 1,048,576 bytes was proved in 28 seconds and 2.3 GB (4 cores, December 2026).
 - A static whose type has an invariant and holds a recursive type.
 - A static with a cell, if it holds a type that has an `impl Owns` and no `first_values`. A struct of one integer may have `X-integers` instead.
 - A static that holds an `isize` from 2^31 up to 2^32.

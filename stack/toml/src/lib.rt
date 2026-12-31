@@ -25,6 +25,8 @@ mod reader;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
+
 /// The largest input `parse` reads, in bytes.
 pub const MAX_SIZE: usize = 1 << 20;
 
@@ -130,22 +132,25 @@ impl Document {
     }
 
     /// The value at a dotted path such as `server.port`, if every step is
-    /// a table that has the next segment. A key that contains a dot cannot
-    /// be named this way; use `Value::get` on its table instead.
+    /// a table that has the next segment. A key that contains a dot is
+    /// written in double quotes, as in TOML: `servers."a.example.com".port`.
+    /// Inside the quotes `\"` is a quote and `\\` a backslash, and no other
+    /// escape is read. A segment that starts with a quote and doesn't read
+    /// (no closing quote, another escape, text after the closing quote) gives
+    /// `None`. A quote later in a segment is an ordinary character, and
+    /// single quotes are not special.
     pub fn get(&self, path: &str) -> Option<&Value> {
         let mut entries: &[(String, Value)] = &self.entries;
-        let mut segments = path.split('.').peekable();
-        while let Some(segment) = segments.next() {
-            let (_, value) = entries.iter().find(|(k, _)| k == segment)?;
-            if segments.peek().is_none() {
+        let mut rest = path;
+        loop {
+            let (segment, after) = first_key(rest)?;
+            let (_, value) = entries.iter().find(|(k, _)| *k == *segment)?;
+            let Some(after) = after else {
                 return Some(value);
-            }
-            match value {
-                Value::Table(inner) => entries = inner.as_slice(),
-                _ => return None,
-            }
+            };
+            entries = value.as_table()?;
+            rest = after;
         }
-        None
     }
 
     /// The string at `path`, if it is one.
@@ -172,6 +177,34 @@ impl Document {
     pub fn get_datetime(&self, path: &str) -> Option<&str> {
         self.get(path)?.as_datetime()
     }
+}
+
+/// The first key of a `Document::get` path, and what follows its dot when
+/// there is one. `None` when the key is quoted and doesn't read.
+fn first_key(path: &str) -> Option<(Cow<'_, str>, Option<&str>)> {
+    let Some(quoted) = path.strip_prefix('"') else {
+        return Some(match path.split_once('.') {
+            Some((key, rest)) => (Cow::Borrowed(key), Some(rest)),
+            None => (Cow::Borrowed(path), None),
+        });
+    };
+    let mut key = String::new();
+    let mut chars = quoted.chars();
+    loop {
+        match chars.next()? {
+            '"' => break,
+            '\\' => match chars.next()? {
+                c @ ('"' | '\\') => key.push(c),
+                _ => return None,
+            },
+            c => key.push(c),
+        }
+    }
+    let rest = match chars.as_str() {
+        "" => None,
+        after => Some(after.strip_prefix('.')?),
+    };
+    Some((Cow::Owned(key), rest))
 }
 
 /// Read `text` as a TOML 1.0 document, refusing with a 1-based line and

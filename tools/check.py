@@ -166,7 +166,7 @@ def steps_for(files, base, upstream, quick=False):
     ci = ".github/workflows/antt.yml" in files
     if ci or any(f.startswith("antt/") for f in files):
         steps += antt_steps(files)
-    if ci or any(f"{SCRIPTS}/{own}" in files for own in ("stack_scope.py", "stack_browser.py")) or any(f.startswith("stack/") for f in files):
+    if ci or any(f"{SCRIPTS}/{own}" in files for own in ("stack_scope.py", "stack_browser.py", "subjects.py")) or any(f.startswith("stack/") for f in files):
         steps += stack_steps(files, base)
     return steps
 

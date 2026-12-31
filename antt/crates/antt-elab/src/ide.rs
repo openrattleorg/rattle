@@ -403,6 +403,8 @@ impl FrontEnd for Surface {
 /// Everything precomputed from one check of the file, as [`session::try_check_with`] makes it; the answers are plain data, unless the session is kept.
 pub struct SurfaceAnalysis {
     tokens: Vec<Token>,
+    /// At a line break or EOF, typing still extends a line or unfinished block comment.
+    open_comments: Vec<Span>,
     /// the text whose types were recorded, if not all were
     typed: Option<Span>,
     /// then, all the places that have types
@@ -1832,8 +1834,16 @@ fn analyze_in(
             signatures: Default::default(),
         })
     });
+    // Syntax recovery can replace an unfinished comment with a hole.
+    let open_comments = crate::token::comments(written, 0, written.len())
+        .filter_map(|(span, kind)| match kind {
+            crate::token::Comment::Block { closed: true } => None,
+            _ => Some(span),
+        })
+        .collect();
     SurfaceAnalysis {
         tokens,
+        open_comments,
         typed,
         untyped: untyped.unwrap_or_default(),
         long,
@@ -1879,6 +1889,7 @@ impl SurfaceAnalysis {
     fn only(text: &str, message: String, project: Option<Located>) -> SurfaceAnalysis {
         SurfaceAnalysis {
             tokens: Vec::new(),
+            open_comments: Vec::new(),
             typed: None,
             untyped: Vec::new(),
             long: [false; 2],
@@ -2642,7 +2653,7 @@ impl SurfaceAnalysis {
     fn blank_at(&self, offset: u32) -> Option<(Span, &Printed)> {
         let span = Span {
             start: offset,
-            end: offset + 1,
+            end: offset.checked_add(1)?,
         };
         let blank = self.blanks.contains(&span);
         Some((span, self.types.get(&span).filter(|_| blank)?))
@@ -2717,6 +2728,48 @@ impl Analysis for SurfaceAnalysis {
     fn caught(&self) -> Vec<antt_ide::Caught> {
         self.caught.clone()
     }
+    fn is_partial(&self) -> bool {
+        self.typed.is_some() && !self.untyped.is_empty()
+    }
+    fn completions(&self, offset: u32) -> Vec<(String, TokenKind)> {
+        let i = self.open_comments.partition_point(|span| span.end < offset);
+        if self
+            .open_comments
+            .get(i)
+            .is_some_and(|span| span.start <= offset)
+        {
+            return Vec::new();
+        }
+        let next = self.tokens.partition_point(|t| t.span.end <= offset);
+        if self.tokens.get(next).is_some_and(|t| {
+            t.span.contains(offset) && matches!(t.kind, TokenKind::Comment | TokenKind::String)
+        }) {
+            return Vec::new();
+        }
+        self.names_at(offset)
+    }
+    fn goal_hints(&self, range: antt_ide::Span) -> Vec<(antt_ide::Span, String)> {
+        self.goals
+            .iter()
+            .filter_map(|(at, goals)| {
+                if at.end <= range.start || at.end > range.end || self.aside.contains(at) {
+                    return None;
+                }
+                let ty = crate::report::goal_type_text_behind(goals.first()?, 2);
+                let mut label = format!(
+                    "⊢ {}",
+                    ty.chars()
+                        .take_while(|c| !matches!(c, '\r' | '\n'))
+                        .take(78)
+                        .collect::<String>()
+                );
+                if label.len() < "⊢ ".len() + ty.len() || goals.len() > 1 {
+                    label.push('…');
+                }
+                Some(((*at).into(), label))
+            })
+            .collect()
+    }
     fn answers_at(&self, offset: u32) -> bool {
         let before = self.tokens.partition_point(|it| it.span.start <= offset);
         let a_comment = |it: &Token| it.kind == TokenKind::Comment && offset < it.span.end;
@@ -2790,7 +2843,38 @@ impl Analysis for SurfaceAnalysis {
             .collect();
         all.into_iter().cloned().collect()
     }
+    fn references(&self, matches: &dyn Fn(&DefSite) -> bool) -> Vec<antt_ide::Span> {
+        // Use the actual occurrences, including the parts of a mixfix name.
+        // Looking up each colored token would also count a caret immediately
+        // after a name, and miss rows that have no token of their own.
+        let mut uses = Vec::new();
+        for rows in self.refs.chunk_by(|a, b| a.occurrence == b.occurrence) {
+            let [r] = rows else { continue };
+            if r.kind == ResKind::Hole || (r.site.file == FILE && r.site.span == r.occurrence) {
+                continue;
+            }
+            if let Some(site) = self.def_site(LeadsTo {
+                site: r.site,
+                item: r.item,
+            }) && matches(&site)
+            {
+                uses.push(r.occurrence.into());
+            }
+        }
+        // A module name on a 'mod' line has no resolution row.
+        for (at, child) in &self.children {
+            if child.as_ref().is_some_and(matches) {
+                uses.push((*at).into());
+            }
+        }
+        uses.sort_unstable();
+        uses.dedup();
+        uses
+    }
     fn definition(&self, offset: u32) -> Vec<DefSite> {
+        if self.comment_at(offset).is_some() {
+            return Vec::new();
+        }
         self.refs_at(offset)
             .iter()
             // a hole's row points at itself: there is nowhere to go

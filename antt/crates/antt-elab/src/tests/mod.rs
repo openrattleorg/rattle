@@ -421,12 +421,11 @@ pub(crate) const KERNELS_KIND: crate::elab::error::ElabErrorKind =
 /// How the kernel's refusal of [`KERNEL_ONLY_FACE`] begins.
 pub(crate) const KERNELS_WORDS: &str = "vin: under r = 0 the B-component differs";
 
-/// A stopwatch for tests that bound what a piece of work costs. It counts the processor time the
-/// calling thread has used (Linux: the first number of `/proc/thread-self/schedstat`, nanoseconds,
-/// up to a millisecond or so behind), and what threads started through [`with_large_stack`] used
-/// on its behalf; work on any other thread is NOT counted. Unlike the wall clock it stands still
-/// while a thread waits its turn on a busy machine. Time tens of milliseconds or more: a shorter
-/// span can read as zero. Where the file does not exist the stopwatch reads the wall clock.
+/// Count CPU time on this thread and on threads that [`with_large_stack`] starts for it.
+/// Waiting for the scheduler on a busy machine does not count. Linux reads nanoseconds from
+/// `/proc/thread-self/schedstat` and macOS uses `CLOCK_THREAD_CPUTIME_ID`. On Linux a reading
+/// can lag by a millisecond or so, so measure at least tens of milliseconds. If no thread
+/// clock is available, fall back to wall time.
 pub(crate) struct OnCpu {
     used: Option<std::time::Duration>,
     wall: std::time::Instant,
@@ -438,9 +437,15 @@ thread_local! {
 }
 
 fn used_so_far() -> Option<std::time::Duration> {
-    let line = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-    let nanos = line.split_whitespace().next()?.parse().ok()?;
-    Some(std::time::Duration::from_nanos(nanos) + ON_ITS_BEHALF.get())
+    #[cfg(target_os = "macos")]
+    let used = antt_process_sys::thread_cpu_time()?;
+    #[cfg(not(target_os = "macos"))]
+    let used = {
+        let line = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let nanos = line.split_whitespace().next()?.parse().ok()?;
+        std::time::Duration::from_nanos(nanos)
+    };
+    Some(used + ON_ITS_BEHALF.get())
 }
 
 impl OnCpu {
@@ -625,6 +630,8 @@ fn the_stopwatch_counts_work_and_not_waiting() {
         charged >= some,
         "{some:?} of work on a large stack counted as {charged:?}"
     );
+    #[cfg(target_os = "macos")]
+    assert!(used_so_far().is_some(), "missing macOS thread clock");
     if used_so_far().is_some() {
         let watch = OnCpu::start();
         std::thread::sleep(std::time::Duration::from_millis(300));

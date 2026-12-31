@@ -181,6 +181,22 @@ fn resp3_types_parse() {
     }
 }
 
+/// `INFO` and `CLIENT LIST` are bulk strings in RESP2 and verbatim strings in RESP3: the text is the same.
+#[test]
+fn the_text_of_a_verbatim_string_has_no_format() {
+    let replies = [bulk(b"id=3 name="), b"=14\r\ntxt:id=3 name=\r\n".to_vec(), b"=14\r\nmkd:id=3 name=\r\n".to_vec()].concat();
+    for value in parse_all(&replies, Limits::default()).unwrap() {
+        assert_eq!(value.as_str(), Some("id=3 name="), "{value:?}");
+    }
+    let edges = parse_all(b"=4\r\ntxt:\r\n=6\r\ntxt:\xff\xff\r\n", Limits::default()).unwrap();
+    assert_eq!(edges.iter().map(Value::as_str).collect::<Vec<_>>(), [Some(""), None]);
+    // One that a caller made, shorter than its format, is no string and no panic.
+    assert_eq!(Value::VerbatimString(b"txt".to_vec()).as_str(), None);
+    assert_eq!(Value::VerbatimString(b"txtXdata".to_vec()).as_str(), None);
+    // Only the first `:` is not text, and the end of the text stays.
+    assert_eq!(Value::VerbatimString(b"txt:db0:keys=1\r\n".to_vec()).as_str(), Some("db0:keys=1\r\n"));
+}
+
 #[test]
 fn nested_aggregates_parse() {
     // An array containing an array containing a map.
@@ -468,6 +484,58 @@ fn after_a_protocol_error_the_parser_keeps_returning_it() {
     parser.feed(b"+OK\r\n");
     let third = parser.next_value();
     assert!(matches!(third, Err(Error::Protocol(_))));
+}
+
+#[test]
+fn a_length_that_is_missing_or_negative_is_refused() {
+    let refused = |bytes: &[u8], what| assert_eq!(parse_all(bytes, Limits::default()), Err(Error::Protocol(what)));
+    refused(b"$\r\n", "a bulk length is not a decimal number");
+    refused(b"$-2\r\n", "a negative bulk length");
+    refused(b"=-2\r\n", "a negative verbatim length");
+    refused(b"!-1\r\n", "a negative blob error length");
+}
+
+#[test]
+fn a_body_that_is_not_followed_by_crlf_is_refused() {
+    let refused = |bytes: &[u8], what| assert_eq!(parse_all(bytes, Limits::default()), Err(Error::Protocol(what)));
+    refused(b"$2\r\nabXX", "a bulk string is not followed by \\r\\n");
+    refused(b"=5\r\ntxt:aXX", "a verbatim string is not followed by \\r\\n");
+    refused(b"!2\r\nabXX", "a blob error is not followed by \\r\\n");
+}
+
+#[test]
+fn a_verbatim_string_needs_its_colon_and_may_have_no_data() {
+    assert_eq!(parse_all(b"=4\r\ntxt:\r\n", Limits::default()), Ok(vec![Value::VerbatimString(b"txt:".to_vec())]));
+    assert_eq!(parse_all(b"=7\r\ntxtXabc\r\n", Limits::default()), Err(Error::Protocol("a verbatim string has no ':' after its format")));
+}
+
+#[test]
+fn the_bulk_limit_covers_big_numbers_verbatim_strings_and_blob_errors() {
+    let limits = Limits { max_bulk: 3, ..Limits::default() };
+    assert_eq!(parse_all(b"(123\r\n", limits), Ok(vec![Value::BigNumber("123".to_string())]));
+    assert_eq!(parse_all(b"(1234\r\n", limits), Err(Error::TooLarge("a big number from the server")));
+    assert_eq!(parse_all(b"=5\r\ntxt:a\r\n", limits), Err(Error::TooLarge("a verbatim string from the server")));
+    assert_eq!(parse_all(b"!3\r\nabc\r\n", limits), Ok(vec![Value::BlobError(b"abc".to_vec())]));
+}
+
+#[test]
+fn a_reply_of_exactly_the_reply_limit_is_taken() {
+    // `$3\r\nabc\r\n` is nine bytes.
+    assert_eq!(parse_all(b"$3\r\nabc\r\n", Limits { max_reply: 9, ..Limits::default() }), Ok(vec![Value::BulkString(Some(b"abc".to_vec()))]));
+    // Seven bytes of an unfinished reply are still within a limit of seven.
+    assert_eq!(parse_all(b"$5\r\nabc", Limits { max_reply: 7, ..Limits::default() }), Ok(Vec::new()));
+}
+
+#[test]
+fn a_null_with_anything_after_the_underscore_is_refused() {
+    assert_eq!(parse_all(b"_x\r\n", Limits::default()), Err(Error::Protocol("a null is not exactly _\\r\\n")));
+}
+
+#[test]
+fn a_header_that_claims_more_than_the_element_budget_is_refused_at_once() {
+    // None of the three elements has to arrive.
+    let limits = Limits { max_elements: 2, ..Limits::default() };
+    assert_eq!(parse_all(b"*3\r\n", limits), Err(Error::TooLarge("too many elements in a reply")));
 }
 
 // ---- the command writer ----

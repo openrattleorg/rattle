@@ -8,7 +8,7 @@
 //! It reads the stack and the code through `/proc/self/mem`, where an address that isn't mapped is an error and not a fault.
 
 use super::symbols::{Symbols, number};
-use super::Trace;
+use super::{CallFrame, Trace};
 use crate::fs::File;
 use crate::fs::file::offsets::FileExt;
 use crate::vec::Vec;
@@ -223,12 +223,18 @@ fn second_part(memory: &File, function: u64, address: u64) -> Option<u64> {
 }
 
 /// Whether the function at `from` can end with a jump to the one at `start`, which then returns to its caller.
+/// Only its own code counts, not that of the function after it.
 #[partial]
 #[unconfined]
-fn jumps_to(memory: &File, from: u64, start: u64) -> bool {
+fn jumps_to(memory: &File, symbols: &Symbols, from: u64, start: u64) -> bool {
     let mut code = [0u8; JUMP_BYTES];
     let Ok(length) = memory.read_at(&mut code, from) else { return false };
-    for at in 0..length {
+    let own = match symbols.next_after(from) {
+        Some(next) => usize::try_from(next.wrapping_sub(from)).unwrap_or(length).min(length),
+        None => length,
+    };
+    let Some(code) = code.get(..own) else { return false };
+    for at in 0..own {
         let Some(rest) = code.get(at..) else { return false };
         if rest.starts_with(&[0xe9]) {
             let Some(distance) = signed(rest, 1, false) else { return false };
@@ -243,10 +249,10 @@ fn jumps_to(memory: &File, from: u64, start: u64) -> bool {
 /// Whether the word at `place` is an address that the code which starts here returns to.
 #[partial]
 #[unconfined]
-fn is_way_back(memory: &File, place: u64, start: u64) -> bool {
+fn is_way_back(memory: &File, symbols: &Symbols, place: u64, start: u64) -> bool {
     let Some(back) = word(memory, place) else { return false };
     match call_before(memory, back) {
-        Some(Call::To(target)) => target == start || jumps_to(memory, target, start),
+        Some(Call::To(target)) => target == start || jumps_to(memory, symbols, target, start),
         Some(Call::ToSomewhere) => true,
         None => false,
     }
@@ -257,7 +263,13 @@ fn is_way_back(memory: &File, place: u64, start: u64) -> bool {
 /// `low` is `rsp` as the function made its call, and `base` its `rbp` then.
 #[partial]
 #[unconfined]
-fn way_back(memory: &File, start: u64, low: u64, base: Option<u64>) -> Option<(u64, Option<u64>)> {
+fn way_back(
+    memory: &File,
+    symbols: &Symbols,
+    start: u64,
+    low: u64,
+    base: Option<u64>,
+) -> Option<(u64, Option<u64>)> {
     match frame_of(memory, start)? {
         Frame::Plain(size) => {
             for found in [base, low.checked_add(size)] {
@@ -266,19 +278,19 @@ fn way_back(memory: &File, start: u64, low: u64, base: Option<u64>) -> Option<(u
                     continue;
                 }
                 let place = base.checked_add(8)?;
-                if is_way_back(memory, place, start) {
+                if is_way_back(memory, symbols, place, start) {
                     return Some((place, word(memory, base)));
                 }
             }
             None
         }
-        Frame::Optimized(size, saved) => above(memory, start, low.checked_add(size)?, saved, base),
+        Frame::Optimized(size, saved) => above(memory, symbols, start, low.checked_add(size)?, saved, base),
         Frame::Aligned(kept, size, saved) => {
             let before = word(memory, low.checked_add(kept)?)?;
             if before < low {
                 return None;
             }
-            above(memory, start, before.checked_add(size)?, saved, base)
+            above(memory, symbols, start, before.checked_add(size)?, saved, base)
         }
     }
 }
@@ -286,8 +298,15 @@ fn way_back(memory: &File, start: u64, low: u64, base: Option<u64>) -> Option<(u
 /// The same for optimized code whose return address should be at `place`.
 #[partial]
 #[unconfined]
-fn above(memory: &File, start: u64, place: u64, saved: Option<u64>, base: Option<u64>) -> Option<(u64, Option<u64>)> {
-    if !is_way_back(memory, place, start) {
+fn above(
+    memory: &File,
+    symbols: &Symbols,
+    start: u64,
+    place: u64,
+    saved: Option<u64>,
+    base: Option<u64>,
+) -> Option<(u64, Option<u64>)> {
+    if !is_way_back(memory, symbols, place, start) {
         return None;
     }
     match saved {
@@ -332,16 +351,21 @@ pub(super) fn calls_above(mark: &[u64; 1]) -> Option<Trace> {
         Frame::Optimized(_, Some(below)) | Frame::Aligned(_, _, Some(below)) => word(&memory, place.checked_sub(below)?),
         Frame::Optimized(_, None) | Frame::Aligned(_, _, None) => None,
     };
-    let mut trace = Trace { names: Vec::new(), is_whole: false };
+    let mut trace = Trace { frames: Vec::new(), is_whole: false };
+    let lines = symbols.lines();
     let mut is_first_part = false;
     loop {
         let address = word(&memory, place)?;
         let Some(function) = symbols.at(address.wrapping_sub(1)) else { break };
         let name = symbols.bytes_of(function);
         // The first callers are `force_capture` and perhaps `capture`. A thunk only passes a call on.
-        let is_own = trace.names.is_empty() && name.starts_with(OWN_MODULE);
+        let is_own = trace.frames.is_empty() && name.starts_with(OWN_MODULE);
         if !is_own && !is_first_part && !name.ends_with(b".thunk") {
-            trace.names.push(symbols.name_of(function));
+            let location = match &lines {
+                Some(lines) => lines.location(function.linked_start),
+                None => None,
+            };
+            trace.frames.push(CallFrame { name: symbols.name_of(function), location });
         }
         if name == b"_start" || name == b"_spawn" {
             trace.is_whole = true;
@@ -349,7 +373,7 @@ pub(super) fn calls_above(mark: &[u64; 1]) -> Option<Trace> {
         }
         let part = second_part(&memory, function.start, address);
         let start = part.unwrap_or(function.start);
-        let Some((next, older)) = way_back(&memory, start, place.checked_add(8)?, base) else { break };
+        let Some((next, older)) = way_back(&memory, &symbols, start, place.checked_add(8)?, base) else { break };
         if next <= place {
             break;
         }
@@ -358,5 +382,5 @@ pub(super) fn calls_above(mark: &[u64; 1]) -> Option<Trace> {
         // The first part of the same function called this one. It has its name already.
         is_first_part = part.is_some();
     }
-    if trace.names.is_empty() { None } else { Some(trace) }
+    if trace.frames.is_empty() { None } else { Some(trace) }
 }

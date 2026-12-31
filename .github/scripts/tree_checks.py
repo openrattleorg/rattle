@@ -87,6 +87,7 @@ CHECKS = (
     Check("language of each source file", script("source_language.py"), ("--base", "{base}", "--upstream={upstream}")),
     Check("calls of rustc and cargo", script("rustc_uses.py")),
     Check("shipped text of the proved files", script("proved_text.py")),
+    Check("planted bugs of the stack", script("ci_controls.py", "--stack")),  # MISTAKES.yaml planted-bug-named-no-test
     Check("REDTEST-CHECKLIST.yaml", script("redtest_checklist.py", "--check"), warns=True),
 )
 

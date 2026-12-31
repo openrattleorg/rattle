@@ -344,6 +344,16 @@ class RunPassesTheChangedFolder(unittest.TestCase):
         self.assertEqual(seen["env"]["STACK_DIRTY"], "ui")
         self.assertEqual(seen["env"]["STACK_REUSE"], "/clean")
 
+    def test_a_control_whose_text_is_missing_or_duplicated_errors(self):
+        module = load_controls()
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "ui" / "src" / "diff.rt"
+            source.parent.mkdir(parents=True)
+            for text in ("let a = 0;", "let a = 1; let a = 1;"):
+                source.write_text(text)
+                said = module.run(("ui-server", "ui/src/diff.rt", "a = 1", "a = 2", "a_test"), work, "/clean", "/package")
+                self.assertEqual(said, "errored: the text to change is not in ui/src/diff.rt exactly once")
+
     @unittest.skipUnless((STACK / "server" / "src" / "tests.rs").is_file(), "ci_controls.py runs a copy without the servers")
     def test_a_test_may_outlast_the_longest_wait_of_the_servers_tests(self):
         module, seen = load_controls(), {}

@@ -474,16 +474,26 @@ impl Within {
     }
 }
 
+/// What setting a timeout came to. macOS refuses it with `InvalidInput` on a connection that has
+/// ended both ways, as a reset leaves it. A read or a write there returns at once, and only it says
+/// what happened, so the refusal is left out. (`left` never gives the other invalid input, zero.)
+fn unless_ended(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
 impl Read for Within {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.left()?))?;
+        unless_ended(self.stream.set_read_timeout(Some(self.left()?)))?;
         self.stream.read(buf)
     }
 }
 
 impl Write for Within {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.left()?))?;
+        unless_ended(self.stream.set_write_timeout(Some(self.left()?)))?;
         self.stream.write(&buf[..buf.len().min(WRITE_SLICE)])
     }
     fn flush(&mut self) -> io::Result<()> {

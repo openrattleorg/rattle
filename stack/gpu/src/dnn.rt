@@ -1,0 +1,275 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The cuDNN 9 legacy forward API. We trust its ABI and the loaded library.
+
+use crate::driver::{Handle, Library, Vendor};
+use crate::{result, Buffer, Error, Gpu};
+use gpu_core::Conv2dShape;
+use std::ffi::{c_int, c_void};
+
+pub(super) type Create = unsafe extern "system" fn(*mut Handle) -> c_int;
+pub(super) type Destroy = unsafe extern "system" fn(Handle) -> c_int;
+pub(super) type Set4d = unsafe extern "system" fn(Handle, c_int, c_int, c_int, c_int, c_int, c_int) -> c_int;
+pub(super) type SetConvolution = unsafe extern "system" fn(
+    Handle, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int,
+) -> c_int;
+pub(super) type SetMathType = unsafe extern "system" fn(Handle, c_int) -> c_int;
+pub(super) type OutputDimensions = unsafe extern "system" fn(
+    Handle, Handle, Handle, *mut c_int, *mut c_int, *mut c_int, *mut c_int,
+) -> c_int;
+pub(super) type WorkspaceSize = unsafe extern "system" fn(
+    Handle, Handle, Handle, Handle, Handle, c_int, *mut usize,
+) -> c_int;
+pub(super) type Forward = unsafe extern "system" fn(
+    Handle, *const c_void, Handle, *const c_void, Handle, *const c_void, Handle, c_int,
+    *mut c_void, usize, *const c_void, Handle, *mut c_void,
+) -> c_int;
+
+const FLOAT: c_int = 0;
+const NCHW: c_int = 0;
+const CROSS_CORRELATION: c_int = 1;
+const IMPLICIT_GEMM: c_int = 0;
+// cuDNN's default lets newer GPUs calculate in TF32, which keeps only ten bits of each number's fraction.
+const FMA_MATH: c_int = 3;
+const TENSOR_LIMIT: usize = 1 << 31;
+const FORWARD: &str = "cudnnConvolutionForward";
+
+/// Turns cuDNN's status into an error that names the call.
+fn status(call: &'static str, code: c_int) -> Result<(), Error> {
+    if code == 0 { Ok(()) } else { Err(Error::Dnn { call, code }) }
+}
+
+/// The pair of cuDNN functions that creates and destroys one kind of handle.
+struct Factory {
+    create: Create,
+    destroy: Destroy,
+    create_name: &'static str,
+    destroy_name: &'static str,
+}
+
+impl Factory {
+    /// Creates a handle.
+    fn create(&self) -> Result<Handle, Error> {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the current context and library are live and the slot is writable.
+        status(self.create_name, unsafe { (self.create)(&mut handle) })?;
+        Ok(handle)
+    }
+
+    /// Destroys a handle that this factory created.
+    fn destroy(&self, handle: Handle) -> Result<(), Error> {
+        // SAFETY: all callers pass a live handle from this factory exactly once.
+        status(self.destroy_name, unsafe { (self.destroy)(handle) })
+    }
+}
+
+/// The descriptors of one call, destroyed in reverse order on every path.
+struct Descriptors<'a> {
+    live: Vec<(&'a Factory, Handle)>,
+}
+
+impl<'a> Descriptors<'a> {
+    /// Creates a descriptor and keeps it until the end of the call.
+    fn create(&mut self, factory: &'a Factory) -> Result<Handle, Error> {
+        let handle = factory.create()?;
+        self.live.push((factory, handle));
+        Ok(handle)
+    }
+
+    /// Destroys what is left and returns the first error.
+    fn finish(&mut self, mut outcome: Result<(), Error>) -> Result<(), Error> {
+        while let Some((factory, handle)) = self.live.pop() {
+            outcome = outcome.and(factory.destroy(handle));
+        }
+        outcome
+    }
+}
+
+impl Drop for Descriptors<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish(Ok(()));
+    }
+}
+
+/// The cuDNN functions that a convolution calls.
+struct Api {
+    handle: Factory,
+    tensor: Factory,
+    filter: Factory,
+    convolution: Factory,
+    set_tensor: Set4d,
+    set_filter: Set4d,
+    set_convolution: SetConvolution,
+    set_math_type: SetMathType,
+    output_dimensions: OutputDimensions,
+    workspace_size: WorkspaceSize,
+    forward: Forward,
+}
+
+impl Api {
+    /// Finds every function by its name in the library.
+    fn load(library: &Library) -> Result<Self, Error> {
+        macro_rules! symbol {
+            ($name:expr, $ty:ty) => {{
+                let address = library.symbol($name)?;
+                // SAFETY: the named cuDNN 9 export has this ABI.
+                unsafe { std::mem::transmute::<Handle, $ty>(address) }
+            }};
+        }
+        macro_rules! factory {
+            ($kind:literal) => {
+                Factory {
+                    create: symbol!(concat!("cudnnCreate", $kind), Create),
+                    destroy: symbol!(concat!("cudnnDestroy", $kind), Destroy),
+                    create_name: concat!("cudnnCreate", $kind),
+                    destroy_name: concat!("cudnnDestroy", $kind),
+                }
+            };
+        }
+        Ok(Self {
+            handle: factory!(""),
+            tensor: factory!("TensorDescriptor"),
+            filter: factory!("FilterDescriptor"),
+            convolution: factory!("ConvolutionDescriptor"),
+            set_tensor: symbol!("cudnnSetTensor4dDescriptor", Set4d),
+            set_filter: symbol!("cudnnSetFilter4dDescriptor", Set4d),
+            set_convolution: symbol!("cudnnSetConvolution2dDescriptor", SetConvolution),
+            set_math_type: symbol!("cudnnSetConvolutionMathType", SetMathType),
+            output_dimensions: symbol!("cudnnGetConvolution2dForwardOutputDim", OutputDimensions),
+            workspace_size: symbol!("cudnnGetConvolutionForwardWorkspaceSize", WorkspaceSize),
+            forward: symbol!(FORWARD, Forward),
+        })
+    }
+
+    /// Describes a packed NCHW tensor of `f32`.
+    fn set_tensor(&self, tensor: Handle, dims: [c_int; 4]) -> Result<(), Error> {
+        let [n, c, h, w] = dims;
+        // SAFETY: tensor is live and its dimensions fit the descriptor.
+        let code = unsafe { (self.set_tensor)(tensor, NCHW, FLOAT, n, c, h, w) };
+        status("cudnnSetTensor4dDescriptor", code)
+    }
+}
+
+/// A reusable cuDNN 9 handle belonging to one GPU and its thread.
+pub struct Dnn<'g> {
+    gpu: &'g Gpu,
+    handle: Handle,
+    api: Api,
+    _library: Library,
+}
+
+impl Gpu {
+    /// Loads cuDNN 9 on Linux only when requested.
+    pub fn dnn(&self) -> Result<Dnn<'_>, Error> {
+        self.dnn_with_library(Library::open(Vendor::Dnn)?)
+    }
+
+    /// Takes the functions from this library and creates the cuDNN handle.
+    pub(super) fn dnn_with_library(&self, library: Library) -> Result<Dnn<'_>, Error> {
+        let api = Api::load(&library)?;
+        self.enter()?;
+        let handle = api.handle.create()?;
+        Ok(Dnn { gpu: self, handle, api, _library: library })
+    }
+}
+
+impl Dnn<'_> {
+    /// Overwrites packed NCHW output with a single-group FP32 cross-correlation, then waits.
+    /// The input is packed NCHW and the filter is packed KCRS.
+    pub fn convolve(
+        &self, shape: &Conv2dShape, input: &Buffer<f32>, filter: &Buffer<f32>, output: &mut Buffer<f32>,
+    ) -> Result<(), Error> {
+        let buffers = [input, filter, &*output];
+        let counts = [shape.input().elements(), shape.filter().elements(), shape.output().elements()];
+        for (buffer, elements) in buffers.into_iter().zip(counts) {
+            if buffer.gpu.context != self.gpu.context {
+                return Err(Error::WrongContext);
+            }
+            if elements > TENSOR_LIMIT {
+                return Err(Error::TooLarge);
+            }
+            buffer.matching(elements)?;
+        }
+
+        self.gpu.enter()?;
+        let mut descriptors = Descriptors { live: Vec::with_capacity(4) };
+        let outcome = (|| {
+            let x = descriptors.create(&self.api.tensor)?;
+            self.api.set_tensor(x, shape.input().dimensions().map(|value| value as c_int))?;
+            let w = descriptors.create(&self.api.filter)?;
+            let [k, c, r, s] = shape.filter().dimensions().map(|value| value as c_int);
+            let conv = descriptors.create(&self.api.convolution)?;
+            let [ph, pw] = shape.padding().map(|value| value as c_int);
+            let [sh, sw] = shape.stride().map(|value| value as c_int);
+            let [dh, dw] = shape.dilation().map(|value| value as c_int);
+            let (mut n, mut channels, mut h, mut width) = (0, 0, 0, 0);
+            // SAFETY: descriptors are live, shape bounds all dimensions to c_int, and the
+            // four output slots are writable.
+            unsafe {
+                status("cudnnSetFilter4dDescriptor", (self.api.set_filter)(w, FLOAT, NCHW, k, c, r, s))?;
+                status("cudnnSetConvolution2dDescriptor", (self.api.set_convolution)(
+                    conv, ph, pw, sh, sw, dh, dw, CROSS_CORRELATION, FLOAT,
+                ))?;
+                status("cudnnSetConvolutionMathType", (self.api.set_math_type)(conv, FMA_MATH))?;
+                status("cudnnGetConvolution2dForwardOutputDim", (self.api.output_dimensions)(
+                    conv, x, w, &mut n, &mut channels, &mut h, &mut width,
+                ))?;
+            }
+            let actual = [n, channels, h, width];
+            let expected = shape.output().dimensions().map(|value| value as c_int);
+            if actual != expected {
+                return Err(Error::DnnOutputDimensions { expected, actual });
+            }
+
+            let y = descriptors.create(&self.api.tensor)?;
+            self.api.set_tensor(y, expected)?;
+            let mut bytes = 0;
+            // SAFETY: each descriptor is configured and bytes is writable.
+            let code = unsafe {
+                (self.api.workspace_size)(self.handle, x, w, conv, y, IMPLICIT_GEMM, &mut bytes)
+            };
+            status("cudnnGetConvolutionForwardWorkspaceSize", code)?;
+            if bytes > isize::MAX as usize {
+                return Err(Error::TooLarge);
+            }
+            let mut workspace = 0;
+            if bytes != 0 {
+                // SAFETY: CUDA writes the device address to this slot in the current context.
+                result("cuMemAlloc_v2", unsafe { (self.gpu.api.memory_allocate)(&mut workspace, bytes) })?;
+            }
+
+            let (alpha, beta) = (1.0f32, 0.0f32);
+            // SAFETY: all buffers have the checked extents and context. The descriptors,
+            // workspace and borrowed buffers live through the wait. The scalars are on the host.
+            let dispatched = unsafe {
+                (self.api.forward)(
+                    self.handle, (&alpha as *const f32).cast(), x, input.address as *const c_void,
+                    w, filter.address as *const c_void, conv, IMPLICIT_GEMM,
+                    workspace as *mut c_void, bytes, (&beta as *const f32).cast(), y, output.address as *mut c_void,
+                )
+            };
+            // cuDNN uses this thread's current context and the handle's default stream.
+            // SAFETY: the context is still current. A failed dispatch can also queue work.
+            let waited = result("cuCtxSynchronize", unsafe { (self.gpu.api.context_synchronize)() });
+            let freed = if bytes != 0 {
+                // SAFETY: this scratch allocation belongs to the current context.
+                result("cuMemFree_v2", unsafe { (self.gpu.api.memory_free)(workspace) })
+            } else {
+                Ok(())
+            };
+            status(FORWARD, dispatched).and(waited).and(freed)
+        })();
+        descriptors.finish(outcome)
+    }
+}
+
+impl Drop for Dnn<'_> {
+    fn drop(&mut self) {
+        if self.gpu.enter().is_ok() {
+            let _ = self.api.handle.destroy(self.handle);
+        }
+    }
+}

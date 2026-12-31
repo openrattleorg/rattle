@@ -11,7 +11,7 @@
 //! (`docs/elaborator` §3.3, §7.3) and arrive with its front end.
 
 use crate::hashed::{Map, TextMap};
-use crate::lexer::{Piece, Tok, blocks, lex_with_comments, piece};
+use crate::lexer::{Piece, Tok, blocks, piece, scan};
 use crate::pool::{Pool, Schedule};
 use crate::scope::RefKind;
 use crate::{FrontErrorKind, Session};
@@ -232,29 +232,28 @@ fn analyze_under(
     for s in session.field_sites() {
         site_kind.insert((s.start as u32, s.end as u32), TokenKind::Field);
     }
-    // tokens, block by block from the lexer, comments included (a block that fails to lex falls
-    // back to a comment-only scan, so that at least its comments stay gray); identifiers
+    // Keep lexical colors before an error and recover comments across
+    // the entire block, even after the error. Identifiers
     // classified by the resolution recorded for their span. Text before the first block is
     // comment or blank, or the load was refused for it.
     let blks = blocks(text);
     let mut tokens = comment_tokens(text, 0, blks.first().map_or(text.len(), |b| b.0));
     for (start, block) in blks {
         let end = start + block.len();
-        let toks = match lex_with_comments(text, start, end) {
-            Ok(lexed) => {
-                tokens.extend(
-                    lexed
-                        .comments
-                        .into_iter()
-                        .map(|c| comment_token(text, c.start, c.end)),
-                );
-                lexed.tokens
-            }
+        let mut toks = Vec::new();
+        match scan(text, start, end, &mut toks) {
+            Ok(comments) => tokens.extend(
+                comments
+                    .into_iter()
+                    .map(|c| comment_token(text, c.start, c.end)),
+            ),
             Err(_) => {
                 tokens.extend(comment_tokens(text, start, end));
-                continue;
+                // No scope information for this block. Do not guess that an
+                // unresolved identifier (including a quoted name) is a variable.
+                toks.retain(|(t, _)| !matches!(t, Tok::Ident(_) | Tok::Marked(..) | Tok::Proj(_)));
             }
-        };
+        }
         for (tok, sp) in toks {
             let span = Span::new(sp.start, sp.end);
             let kind = match tok {
@@ -389,7 +388,19 @@ fn comment_token(text: &str, start: usize, mut end: usize) -> Token {
 }
 
 impl CoreAnalysis {
+    // At the joint in `name{- … -}` the cursor is in the comment,
+    // even though a caret just past a name normally counts as on it.
+    fn in_comment(&self, offset: u32) -> bool {
+        let next = self.tokens.partition_point(|t| t.span.end <= offset);
+        self.tokens
+            .get(next)
+            .is_some_and(|t| t.kind == TokenKind::Comment && t.span.contains(offset))
+    }
+
     fn name_at(&self, offset: u32) -> Option<(Span, &str)> {
+        if self.in_comment(offset) {
+            return None;
+        }
         // The spans are disjoint. A caret just past a name still counts as on it.
         let k = self.names.partition_point(|(s, _)| s.start <= offset);
         let (span, name) = self.names.get(k.checked_sub(1)?)?;
@@ -406,6 +417,17 @@ impl Analysis for CoreAnalysis {
     }
     fn tokens(&self) -> Vec<Token> {
         self.tokens.clone()
+    }
+    fn references(&self, matches: &dyn Fn(&DefSite) -> bool) -> Vec<Span> {
+        // The resolution table already has exactly the uses. In particular
+        // the span of a marked name excludes the shadowing index `@k`.
+        self.names
+            .iter()
+            .filter_map(|(at, name)| {
+                let site = *self.sites.get(name)?;
+                (*at != site && matches(&DefSite::ThisFile(site))).then_some(*at)
+            })
+            .collect()
     }
     fn definition(&self, offset: u32) -> Vec<DefSite> {
         self.name_at(offset)

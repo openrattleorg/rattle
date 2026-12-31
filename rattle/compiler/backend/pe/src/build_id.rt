@@ -3,29 +3,16 @@
 
 //! The build id: a hash of the whole file, which the debug directory's entry of type `IMAGE_DEBUG_TYPE_REPRO` holds.
 //!
-//! The Linux writer does the same with its GNU build id (`link/src/elf/build_id.rt`): a fast hash of the image that
-//! is not cryptographic, by which two builds are told apart. Here the hash has four 64-bit words. Word `i` is the
-//! `FoldHasher` of the number `i` and then of every byte of the file, with the hash's own 32 bytes read as zeros.
-//! The same file gives the same words, and a changed byte changes each of them.
+//! It is the SHA-256 of the file, taken with the hash's own 32 bytes read as zeros. The same file gives the same hash, and
+//! nobody knows two files that have the same one.
 //!
-//! antt, in a program that this writer wrote, names the build by it (`repro_hash_of` in `antt-elab`).
+//! antt, in a program that this writer wrote, names the build by it (`repro_hash_of` in `antt-elab`; the DLL that holds
+//! antt adds its own), and trusts what a build of the same name has checked. So every byte has to count, whatever the file
+//! holds. `FoldHasher` doesn't give that: where eight bytes at a certain place are the hasher's own multiplier, it forgets
+//! all that it has read before, and that number is in every program that uses it.
 
 use crate::format::*;
-use std::hash::{FoldHasher, Hasher};
-
-/// The hash of `file`, as `BUILD_ID_BYTES` bytes: four words, the lowest byte first.
-pub(crate) fn hash(file: &[u8]) -> Vec<u8> {
-    let mut id = Vec::new();
-    let mut word = 0;
-    while word < BUILD_ID_BYTES / 8 {
-        let mut hasher = FoldHasher::default();
-        hasher.write_u64(word);
-        hasher.write(file);
-        put_u64s(&mut id, &[hasher.finish()]);
-        word += 1;
-    }
-    id
-}
+use pe_hash::put_own_hash;
 
 fn u16_at(file: &[u8], at: usize) -> usize {
     file[at] as usize | (file[at + 1] as usize) << 8
@@ -73,15 +60,7 @@ pub fn seal(file: &mut [u8]) {
         file[entry + 24 + index] = ((data >> (8 * index)) & 0xff) as u8;
         index += 1;
     }
-    index = 0;
-    while index < BUILD_ID_BYTES as usize {
-        file[data + 4 + index] = 0;
-        index += 1;
-    }
-    let id = hash(file);
-    index = 0;
-    while index < BUILD_ID_BYTES as usize {
-        file[data + 4 + index] = id[index];
-        index += 1;
-    }
+    // What `put_own_hash` requires. The rest of what it does is proved: see `pe_hash/`.
+    assert!(BUILD_ID_BYTES == 32 && data + 4 + 32 <= file.len());
+    put_own_hash(file, data + 4);
 }

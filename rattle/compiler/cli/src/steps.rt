@@ -33,7 +33,7 @@ pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
             disk::remove_old(path)?;
             open_for_codegen(arguments, pool)?
         }
-        None => open(arguments, pool)?,
+        None => open_lazily(arguments, arguments.tests, pool)?,
     };
     let outcome = session.interface(pool);
     check_layouts(arguments, &session)?;
@@ -122,7 +122,7 @@ fn add_layouts(versions: &mut Versions, interface: &Interface, layouts: &Arc<Uni
 
 #[unconfined]
 pub fn mir(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let mut session = open(arguments, pool)?;
+    let mut session = open_lazily(arguments, arguments.tests, pool)?;
     let mir = match session.check(pool) {
         Ok(batches) => Ok((
             whole_crate(&batches),
@@ -130,13 +130,16 @@ pub fn mir(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
         )),
         Err(errors) => Err(errors),
     };
+    check_layouts(arguments, &session)?;
     finish(arguments, session, mir)
 }
 
 #[unconfined]
 pub fn analysis(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let mut session = open(arguments, pool)?;
-    session.check(pool).map_err(|errors| render::errors(&session, &errors))?;
+    let mut session = open_lazily(arguments, arguments.tests, pool)?;
+    let checked = session.check(pool);
+    check_layouts(arguments, &session)?;
+    checked.map_err(|errors| render::errors(&session, &errors))?;
     let text = crate::analysis::methods(&session)?;
     disk::write(arguments.output, text.as_bytes())
 }
@@ -184,10 +187,10 @@ pub fn add_own_versions(versions: &mut Versions, interface: &Interface, layouts:
 
 #[unconfined]
 pub fn shims(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let mut session = open(arguments, pool)?;
-    let source = session
-        .shims(pool)
-        .map_err(|errors| render::errors(&session, &errors))?;
+    let mut session = open_lazily(arguments, arguments.tests, pool)?;
+    let source = session.shims(pool);
+    check_layouts(arguments, &session)?;
+    let source = source.map_err(|errors| render::errors(&session, &errors))?;
     disk::write(arguments.output, source.as_bytes())
 }
 
@@ -436,11 +439,6 @@ pub fn link_error(arguments: &Arguments<'_>, error: &BuildError) -> String {
 
 pub fn image_error(path: &str, error: &hosted::Error) -> String {
     format!("error: {}", messages::image_error(path, error))
-}
-
-#[unconfined]
-pub fn open(arguments: &Arguments<'_>, pool: &Pool) -> Result<Session, String> {
-    open_with(arguments, arguments.tests, pool)
 }
 
 #[unconfined]

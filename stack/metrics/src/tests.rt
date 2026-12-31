@@ -203,6 +203,18 @@ size_bytes_count{path=\"/b\"} 1
 }
 
 #[test]
+fn bucket_labels_keep_escapes_but_only_buckets_have_le() {
+    let r = Registry::new();
+    let h = r.histogram_vec("delay", HELP, &["path", "op"], &[1.0]).unwrap();
+    h.with(&["\\\"}\n", "read"]).unwrap().observe(2.0);
+    let text = r.render();
+    let labels = r#"path="\\\"}\n",op="read""#;
+    assert!(text.contains(&format!("delay_bucket{{{labels},le=\"1\"}} 0\n")), "{text}");
+    assert!(text.contains(&format!("delay_bucket{{{labels},le=\"+Inf\"}} 1\n")), "{text}");
+    assert!(text.contains(&format!("delay_sum{{{labels}}} 2\ndelay_count{{{labels}}} 1\n")), "{text}");
+}
+
+#[test]
 fn help_texts_and_label_values_are_escaped_as_the_format_says() {
     let r = Registry::new();
     let v = r.counter_vec("x_total", "back\\slash and\nline", &["v"]).unwrap();

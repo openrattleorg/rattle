@@ -39,6 +39,15 @@ pub struct DateTime {
     offset: Offset,
 }
 
+/// Appends the digits of `value` from the one that counts `unit` down to the ones, zeros included: 7 from 10 is
+/// `07`. Dates are written with this rather than `format!`, which takes several times as long.
+pub(crate) fn push_digits(out: &mut String, value: u32, mut unit: u32) {
+    while unit > 0 {
+        out.push(char::from(b'0' + (value / unit % 10) as u8));
+        unit /= 10;
+    }
+}
+
 /// The first and last days four-digit years can write: 0000-01-01 and 9999-12-31.
 const FIRST_DAY: i64 = -719_528;
 const LAST_DAY: i64 = 2_932_896;
@@ -98,19 +107,26 @@ impl DateTime {
     pub fn rfc3339(&self) -> String {
         let (h, m, s) = self.time();
         let d = self.date;
-        let mut out = format!("{:04}-{:02}-{:02}T{h:02}:{m:02}:{s:02}", d.year(), d.month(), d.day());
+        // The longest text is `9999-12-31T23:59:59.999999999+23:59`, 35 bytes.
+        let mut out = String::with_capacity(35);
+        push_digits(&mut out, d.year() as u32, 1000);
+        out.push('-');
+        push_digits(&mut out, d.month(), 10);
+        out.push('-');
+        push_digits(&mut out, d.day(), 10);
+        out.push('T');
+        push_digits(&mut out, h, 10);
+        out.push(':');
+        push_digits(&mut out, m, 10);
+        out.push(':');
+        push_digits(&mut out, s, 10);
         if self.nanos > 0 {
-            let fraction = format!("{:09}", self.nanos);
+            let mut fraction = String::with_capacity(9);
+            push_digits(&mut fraction, self.nanos, 100_000_000);
             out.push('.');
             out.push_str(fraction.trim_end_matches('0'));
         }
-        match self.offset.seconds() {
-            0 => out.push('Z'),
-            east => {
-                let minutes = east.abs() / 60;
-                out.push_str(&format!("{}{:02}:{:02}", if east < 0 { '-' } else { '+' }, minutes / 60, minutes % 60));
-            }
-        }
+        pattern::push_offset(&mut out, self.offset);
         out
     }
 

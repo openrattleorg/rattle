@@ -176,6 +176,15 @@ class CoreSelfMerge(unittest.TestCase):
         self.assertTrue(T.owners("rfcs/0000-a.md"))
         self.assertEqual(T.owner_only(["rfcs/0000-a.md"]), [])
 
+    def test_an_unmatched_path_fails_closed_to_the_owner(self):
+        # Without a leading `*` line, an unmatched path gets the stricter owner-alone answer;
+        # an explicit ownerless matching line still clears ownership.
+        co = "/docs/\n"
+        self.assertEqual(T.owners("other/file.txt", co), [T.OWNER_ALONE])
+        self.assertEqual(T.owner_only(["other/file.txt"], co), ["other/file.txt"])
+        self.assertEqual(T.owners("docs/guide.md", co), [])
+        self.assertEqual(T.owner_only(["docs/guide.md"], co), [])
+
     def test_core_maintainers_may_merge_everything_that_cannot_take_the_repo_over(self):
         self.assertEqual(T.owner_only(["antt/third_party/x.rs", "rattle/library/third_party/std/a.rt",
                                        "ptx-model/a.lean", "win-model/win-user/b.lean", "NAMING.yaml",

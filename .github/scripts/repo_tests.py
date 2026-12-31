@@ -126,6 +126,7 @@ READS = {
     "test_week_list": ("tools/maintainer/week-list.py",),
     "test_windows_programs": ("rattle/tests/windows/programs/",),
     "test_windows_twins": ("rattle/",),
+    "test_workflow_steps": ("stack/", "tools/"),
 }
 
 # Loaded by each watched Python as sitecustomize: it writes down what the process reads of the repository.

@@ -5,12 +5,14 @@
 //! The environment decides, as in Rust, whether `capture` tries at all.
 
 mod frames;
+mod lines;
 mod symbols;
 
 use crate::env;
 use crate::fmt::{self, Debug, Display, Formatter};
 use crate::string::String;
 use crate::vec::Vec;
+use lines::Location;
 
 #[derive(Drop)]
 pub struct Backtrace {
@@ -26,12 +28,19 @@ enum Calls {
     Known(Trace),
 }
 
-/// The names of the functions, the innermost first.
+/// The functions that led here, innermost first.
 #[derive(Drop)]
 struct Trace {
-    names: Vec<String>,
+    frames: Vec<CallFrame>,
     /// It goes back to where the program or the thread starts.
     is_whole: bool,
+}
+
+/// A function in the backtrace, with its declaration's location when available.
+#[derive(Drop)]
+struct CallFrame {
+    name: String,
+    location: Option<Location>,
 }
 
 #[derive(Debug, Drop, PartialEq, Eq)]
@@ -99,9 +108,13 @@ impl Debug for Backtrace {
             Calls::Known(trace) => {
                 f.write_str("Backtrace [")?;
                 let mut is_first = true;
-                for name in trace.names.iter() {
+                for frame in trace.frames.iter() {
                     f.write_str(if is_first { "" } else { ", " })?;
-                    crate::write!(f, "{{ fn: {name:?} }}")?;
+                    crate::write!(f, "{{ fn: {:?}", frame.name)?;
+                    if let Some(location) = &frame.location {
+                        crate::write!(f, ", file: {:?}, line: {}", location.file, location.line)?;
+                    }
+                    f.write_str(" }")?;
                     is_first = false;
                 }
                 f.write_str("]")
@@ -118,8 +131,11 @@ impl Display for Backtrace {
             Calls::Unsupported => f.write_str("unsupported backtrace"),
             Calls::Known(trace) => {
                 let mut index = 0usize;
-                for name in trace.names.iter() {
-                    crate::write!(f, "{index:>4}: {name}\n")?;
+                for frame in trace.frames.iter() {
+                    crate::write!(f, "{index:>4}: {}\n", frame.name)?;
+                    if let Some(location) = &frame.location {
+                        crate::write!(f, "             at {}:{}\n", location.file, location.line)?;
+                    }
                     index = index.saturating_add(1);
                 }
                 if trace.is_whole { Ok(()) } else { f.write_str("      (the calls before these can't be told)\n") }

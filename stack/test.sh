@@ -47,6 +47,7 @@ CRATES=(
   "https:https:http,http3,crypto,tls,server,ws"
   "metrics:metrics:http,server,no_panic"
   "client:client:http,ws,server,tls,x509,crypto"
+  "load:load:http,server,client"
   "middleware:middleware:http,server,compress,no_panic"
   "object-store:object_store:http,crypto,tls,x509,server,https,client"
   "log:log:http,json,server,datetime"
@@ -59,6 +60,8 @@ CRATES=(
   "session:session:http,crypto,server,no_panic"
   "google-storage:google_storage:json,client,crypto,tls,session,no_panic"
   "secret-store:secret_store:json,datetime,crypto,tls,client,object_store,google_storage"
+  "azure-blob:azure_blob:crypto,datetime,client"
+  "google:google:json,client,google_storage,no_panic"
   "postgres:postgres:crypto,tls,x509"
   "redis:redis:crypto,tls,x509"
   "mail:mail:crypto,tls,x509"
@@ -84,6 +87,9 @@ CRATES=(
   "serverless:serverless:http,json,server,client"
   "gpu-core:gpu_core:"
   "gpu:gpu:gpu_core"
+  "monitoring:monitoring:crypto,datetime,json,client,object_store"
+  "stablehlo:stablehlo:"
+  "vulkan:vulkan:"
 )
 
 # A typo must not report success without running any tests.

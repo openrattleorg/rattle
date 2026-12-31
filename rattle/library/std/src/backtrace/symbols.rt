@@ -3,6 +3,7 @@
 
 //! The names and places of the program's functions, from the symbol table of its own file.
 
+use super::lines::Lines;
 use crate::fs::File;
 use crate::fs::file::offsets::FileExt;
 use crate::io::Read;
@@ -17,16 +18,25 @@ const HEADER_BYTES: u64 = 64;
 const SECTION_BYTES: usize = 64;
 const SYMBOL_BYTES: usize = 24;
 const IS_SYMBOL_TABLE: u64 = 2;
+const IS_STRING_TABLE: u64 = 3;
+const IS_PROGRAM_DATA: u64 = 1;
 const HAS_CODE: u64 = 4;
 const X86_64: u64 = 62;
+
+/// Section numbers from here on have another meaning, such as an absolute address.
+const FIRST_RESERVED: usize = 0xff00;
+/// What a symbol of unknown kind says, as one of assembly code may.
+const NO_KIND: u64 = 0;
+const IS_FUNCTION: u64 = 2;
 
 /// The key of the program's first instruction in what Linux tells it at the start.
 const AT_ENTRY: u64 = 9;
 
-/// A function's address as the program runs, and where its name starts.
+/// A function's runtime and linked addresses, and where its name starts.
 #[derive(Clone, Copy, Drop)]
 pub(super) struct Function {
     pub(super) start: u64,
+    pub(super) linked_start: u64,
     name: usize,
 }
 
@@ -36,6 +46,14 @@ pub(super) struct Symbols {
     /// By address, as the program runs.
     functions: Vec<Function>,
     names: Vec<u8>,
+    debug: Option<LineSections>,
+}
+
+/// The debug line program and its optional string table.
+#[derive(Drop)]
+struct LineSections {
+    program: Vec<u8>,
+    strings: Vec<u8>,
 }
 
 /// A number with its low byte first.
@@ -47,13 +65,17 @@ pub(super) fn number(bytes: &[u8], at: usize, size: usize) -> Option<u64> {
     Some(value)
 }
 
-/// A part of the file, unless it is too large or missing.
+/// A part of the file, unless it is too large or doesn't lie within the file.
 #[partial]
 #[unconfined]
 fn part(file: &File, offset: u64, size: u64) -> Option<Vec<u8>> {
     if size > MOST_BYTES {
         return None;
     }
+    let Some(last) = size.checked_sub(1) else { return Some(Vec::new()) };
+    // Its last byte tells whether the file has all of it, before the memory is taken.
+    let mut end = [0u8];
+    file.read_exact_at(&mut end, offset.checked_add(last)?).ok()?;
     let mut bytes = Vec::new();
     bytes.resize(usize::try_from(size).ok()?, 0u8);
     file.read_exact_at(bytes.as_mut_slice(), offset).ok()?;
@@ -77,11 +99,13 @@ fn entry() -> Option<u64> {
 /// What the file says about one of its sections.
 #[derive(Clone, Copy, Drop)]
 struct Section {
+    name: usize,
     kind: u64,
     flags: u64,
     offset: u64,
     size: u64,
     link: usize,
+    entry_size: u64,
 }
 
 /// The same as an index.
@@ -91,14 +115,51 @@ fn index(bytes: &[u8], at: usize, count: usize) -> Option<usize> {
 
 /// The section with this number.
 fn section(table: &[u8], place: usize) -> Option<Section> {
-    let bytes = table.chunks_exact(SECTION_BYTES).nth(place)?;
+    let bytes = table.get(place.checked_mul(SECTION_BYTES)?..)?.get(..SECTION_BYTES)?;
     Some(Section {
+        name: index(bytes, 0, 4)?,
         kind: number(bytes, 4, 4)?,
         flags: number(bytes, 8, 8)?,
         offset: number(bytes, 24, 8)?,
         size: number(bytes, 32, 8)?,
         link: index(bytes, 40, 4)?,
+        entry_size: number(bytes, 56, 8)?,
     })
+}
+
+/// Find the optional uncompressed DWARF line sections by their ELF names.
+#[partial]
+#[unconfined]
+fn line_sections(file: &File, header: &[u8], sections: &[u8]) -> Option<LineSections> {
+    let names = section(sections, index(header, 62, 2)?)?;
+    if names.kind != IS_STRING_TABLE {
+        return None;
+    }
+    let names = part(file, names.offset, names.size)?;
+    let mut program = None;
+    let mut strings = None;
+    for place in 0..sections.len() / SECTION_BYTES {
+        let found = section(sections, place)?;
+        let name = names.as_slice().get(found.name..)?;
+        if name.starts_with(b".debug_line\0") {
+            if program.is_some() || found.kind != IS_PROGRAM_DATA || found.flags != 0 {
+                return None;
+            }
+            program = Some(found);
+        } else if name.starts_with(b".debug_line_str\0") {
+            // A line string section can also have SHF_MERGE and SHF_STRINGS.
+            if strings.is_some() || found.kind != IS_PROGRAM_DATA || found.flags & !0x30 != 0 {
+                return None;
+            }
+            strings = Some(found);
+        }
+    }
+    let program = program?;
+    let strings = match strings {
+        Some(section) => part(file, section.offset, section.size)?,
+        None => Vec::new(),
+    };
+    Some(LineSections { program: part(file, program.offset, program.size)?, strings })
 }
 
 impl Symbols {
@@ -110,6 +171,9 @@ impl Symbols {
         let header = part(&file, 0, HEADER_BYTES)?;
         let header = header.as_slice();
         if number(header, 0, 6)? != 0x01_02_46_4c_45_7f || number(header, 18, 2)? != X86_64 {
+            return None;
+        }
+        if index(header, 58, 2)? != SECTION_BYTES {
             return None;
         }
         let moved = entry()?.wrapping_sub(number(header, 24, 8)?);
@@ -125,29 +189,51 @@ impl Symbols {
             }
         }
         let table = table?;
+        if table.entry_size != SYMBOL_BYTES as u64 {
+            return None;
+        }
         let texts = section(sections, table.link)?;
         let names = part(&file, texts.offset, texts.size)?;
         let symbols = part(&file, table.offset, table.size)?;
 
         let mut functions = Vec::new();
         for symbol in symbols.as_slice().chunks_exact(SYMBOL_BYTES) {
-            let is_code = match section(sections, index(symbol, 6, 2)?) {
+            let kind = number(symbol, 4, 1)? & 15;
+            let home = index(symbol, 6, 2)?;
+            if home >= FIRST_RESERVED || kind != IS_FUNCTION && kind != NO_KIND {
+                continue;
+            }
+            let is_code = match section(sections, home) {
                 Some(home) => home.flags & HAS_CODE != 0,
                 None => false,
             };
             if is_code {
-                let start = number(symbol, 8, 8)?.wrapping_add(moved);
-                functions.push(Function { start, name: index(symbol, 0, 4)? });
+                let linked_start = number(symbol, 8, 8)?;
+                let start = linked_start.wrapping_add(moved);
+                functions.push(Function { start, linked_start, name: index(symbol, 0, 4)? });
             }
         }
         functions.as_mut_slice().sort_by_key(|function: &Function| function.start);
-        Some(Symbols { functions, names })
+        let debug = line_sections(&file, header, sections);
+        Some(Symbols { functions, names, debug })
+    }
+
+    /// Decode source locations when the file has a supported line table.
+    pub(super) fn lines(&self) -> Option<Lines<'_>> {
+        let debug = self.debug.as_ref()?;
+        Lines::parse(debug.program.as_slice(), debug.strings.as_slice())
     }
 
     /// The function that has this instruction.
     pub(super) fn at(&self, address: u64) -> Option<Function> {
         let after = self.functions.as_slice().partition_point(|function: &Function| function.start <= address);
         self.functions.as_slice().get(after.checked_sub(1)?).copied()
+    }
+
+    /// Where the next function after this address starts.
+    pub(super) fn next_after(&self, address: u64) -> Option<u64> {
+        let after = self.functions.as_slice().partition_point(|function: &Function| function.start <= address);
+        Some(self.functions.as_slice().get(after)?.start)
     }
 
     /// A function's name as the table has it.

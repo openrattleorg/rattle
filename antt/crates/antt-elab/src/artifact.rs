@@ -507,14 +507,22 @@ fn uuid_among(commands: &[u8]) -> Option<String> {
     None
 }
 
-/// The running executable's build id on Windows, in hex: the hash of the file that the linker writes into the debug
-/// directory under `/Brepro` ([`repro_hash_of`]). Read from the image the loader mapped, so it is the one of the file the
-/// process was started from, even after a rebuild has put another at its path. `Err`: why there is none to read, and what
-/// to do about it.
+/// The build id on Windows, in hex, of the module that holds this code, followed by the main program's where that is another
+/// module (`rattle.exe` has antt in a DLL). It is as good as the hashes are. Each is the hash of the file that the linker
+/// writes into the debug directory under `/Brepro` ([`repro_hash_of`]). Read from the images the loader mapped, so they are
+/// the ones of the files that this process runs, even after a rebuild has put others at their paths. `Err`: why there is none
+/// to read, and what to do about it.
 #[cfg(windows)]
 fn linker_build_id() -> Result<String, String> {
-    repro_hash_of(antt_process_sys::own_image).ok_or_else(|| {
-        "its executable has no build id that antt can read, which is the hash that Microsoft's linker writes into a 64-bit program under /Brepro. antt's cargo build asks for it (crates/antt/build.rs); under another build system, pass /Brepro to link.exe".to_string()
+    fn here() {}
+    let hash_of = |module| repro_hash_of(|at, len| antt_process_sys::image_of(module, at, len));
+    let id = || {
+        let (own, program) = antt_process_sys::own_modules(here)?;
+        let program = program.map_or(Some(String::new()), hash_of)?;
+        Some(hash_of(own)? + &program)
+    };
+    id().ok_or_else(|| {
+        "its executable, or the DLL that antt's code is in, has no build id that antt can read, which is the hash that Microsoft's linker writes into a 64-bit file under /Brepro. antt's cargo build asks for it (crates/antt/build.rs), and so does that of rattle_host.dll (its .cargo/config.toml, which a RUSTFLAGS variable replaces); under another build system, pass /Brepro to link.exe".to_string()
     })
 }
 

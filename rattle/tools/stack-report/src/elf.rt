@@ -1,0 +1,170 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads an executable's memory, its functions and the places that hold a function's address.
+
+const MAGIC: &[u8] = b"\x7fELF\x02\x01";
+const X86_64: usize = 62;
+const LOADED: usize = 1;
+const SYMBOL_TABLE: usize = 2;
+const RELOCATIONS: usize = 4;
+const RELATIVE: usize = 8;
+const FUNCTION: u8 = 2;
+const EXECUTABLE: usize = 1;
+
+/// What the report needs of an executable.
+pub struct Elf<'a> {
+    pub entry: usize,
+    segments: Vec<Segment<'a>>,
+    /// Sorted by their addresses.
+    functions: Vec<Function<'a>>,
+    /// What the relocations put into data. Sorted.
+    pub pointers: Vec<usize>,
+}
+
+struct Segment<'a> {
+    address: usize,
+    bytes: &'a [u8],
+    is_code: bool,
+}
+
+/// A function by its symbol. `end` is the address after its last byte.
+#[derive(Clone, Copy)]
+pub struct Function<'a> {
+    pub name: &'a str,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// So many bytes from a place, or `None` if they are not all there.
+fn slice(bytes: &[u8], start: usize, size: usize) -> Option<&[u8]> {
+    bytes.get(start..start.checked_add(size)?)
+}
+
+/// A number of `size` bytes, the lowest first.
+pub fn number_at(bytes: &[u8], at: usize, size: usize) -> Option<usize> {
+    let mut number = 0;
+    for byte in slice(bytes, at, size)?.iter().rev() {
+        number = number << 8 | *byte as usize;
+    }
+    Some(number)
+}
+
+/// The text from a place up to the next zero byte.
+fn string_at(bytes: &[u8], at: usize) -> Option<&str> {
+    let rest = bytes.get(at..)?;
+    std::str::from_utf8(&rest[..rest.iter().position(|it| *it == 0)?]).ok()
+}
+
+impl<'a> Elf<'a> {
+    /// `None` if it isn't an executable for x86-64 with symbols.
+    pub fn read(file: &'a [u8]) -> Option<Elf<'a>> {
+        if !file.starts_with(MAGIC) || number_at(file, 18, 2)? != X86_64 {
+            return None;
+        }
+        let mut elf = Elf {
+            entry: number_at(file, 24, 8)?,
+            segments: Vec::new(),
+            functions: Vec::new(),
+            pointers: Vec::new(),
+        };
+
+        let headers = slice(file, number_at(file, 32, 8)?, number_at(file, 56, 2)? * 56)?;
+        for header in headers.chunks_exact(56) {
+            if number_at(header, 0, 4)? == LOADED {
+                elf.segments.push(Segment {
+                    address: number_at(header, 16, 8)?,
+                    bytes: slice(file, number_at(header, 8, 8)?, number_at(header, 32, 8)?)?,
+                    is_code: number_at(header, 4, 4)? & EXECUTABLE != 0,
+                });
+            }
+        }
+
+        let sections = slice(file, number_at(file, 40, 8)?, number_at(file, 60, 2)? * 64)?;
+        for header in sections.chunks_exact(64) {
+            let kind = number_at(header, 4, 4)?;
+            if kind != SYMBOL_TABLE && kind != RELOCATIONS {
+                continue;
+            }
+            let entries = slice(file, number_at(header, 24, 8)?, number_at(header, 32, 8)?)?;
+            if kind == RELOCATIONS {
+                for entry in entries.chunks_exact(24) {
+                    // Another kind would need a dynamic linker.
+                    if number_at(entry, 8, 8)? != RELATIVE {
+                        return None;
+                    }
+                    elf.pointers.push(number_at(entry, 16, 8)?);
+                }
+                continue;
+            }
+            let names = slice(sections, number_at(header, 40, 4)? * 64, 64)?;
+            let names = slice(file, number_at(names, 24, 8)?, number_at(names, 32, 8)?)?;
+            for entry in entries.chunks_exact(24) {
+                let (start, size) = (number_at(entry, 8, 8)?, number_at(entry, 16, 8)?);
+                if entry[4] & 15 == FUNCTION && size > 0 {
+                    let name = string_at(names, number_at(entry, 0, 4)?)?;
+                    elf.functions.push(Function {
+                        name,
+                        start,
+                        end: start.checked_add(size)?,
+                    });
+                }
+            }
+        }
+        elf.functions.sort_by_key(|it| (it.start, it.end));
+        elf.pointers.sort();
+        if elf.functions.is_empty() {
+            None
+        } else {
+            Some(elf)
+        }
+    }
+
+    /// The function that has this address in it.
+    pub fn function_at(&self, address: usize) -> Option<Function<'a>> {
+        let after = self.functions.partition_point(|it| it.start <= address);
+        self.functions[..after]
+            .last()
+            .copied()
+            .filter(|it| address < it.end)
+    }
+
+    /// Whether a function starts at this address.
+    pub fn starts_function(&self, address: usize) -> bool {
+        self.function_at(address)
+            .is_some_and(|it| it.start == address)
+    }
+
+    /// The bytes from this address to the end of its segment.
+    pub fn bytes_at(&self, address: usize) -> Option<&'a [u8]> {
+        let segment = self.segments.iter().find(|it| {
+            it.address <= address && address - it.address < it.bytes.len()
+        })?;
+        Some(&segment.bytes[address - segment.address..])
+    }
+
+    /// The functions whose address is in the file's data, or in a distance from where it stands.
+    ///
+    /// The recipes for generic code's tables have such distances, of 8 bytes and in the code's segment.
+    /// It tries every byte there, so it may find a function that nothing points to.
+    pub fn pointed_to(&self) -> Vec<usize> {
+        let mut found: Vec<usize> = self.pointers.iter().copied().collect();
+        for segment in self.segments.iter().filter(|it| it.is_code) {
+            for at in 0..segment.bytes.len().saturating_sub(7) {
+                // Nearly every distance starts with other code's bytes, so look at the high ones first.
+                let high = segment.bytes[at + 7];
+                if high != segment.bytes[at + 6] || high != 0 && high != 255 {
+                    continue;
+                }
+                let place = segment.address + at;
+                if let Some(distance) = number_at(segment.bytes, at, 8) {
+                    found.push(place.wrapping_add(distance));
+                }
+            }
+        }
+        found.retain(|it| self.starts_function(*it));
+        found.sort();
+        found.dedup();
+        found
+    }
+}

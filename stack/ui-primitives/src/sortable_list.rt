@@ -129,6 +129,8 @@ impl SortableList {
         self.names.is_empty()
     }
 
+    /// The active preview, with the original row index and its proposed
+    /// final position. A pointer press alone does not start a preview.
     pub fn lifted(&self) -> Option<Move> {
         self.lifted
     }
@@ -176,18 +178,27 @@ impl SortableList {
         }
     }
 
+    /// Replace the live-region announcement with this row's name, its
+    /// one-based place and the current row count. Pass a valid row index and
+    /// a zero-based `place`.
     fn say(&mut self, notice: Notice, row: usize, place: usize) {
         self.announcement = Some(Announcement {
             notice, name: self.names[row].clone(), place: place + 1, count: self.len(),
         });
     }
 
+    /// Lift `row` at the initial preview `place`. A drag can start at a new
+    /// place. Both indices must be in bounds. Set the focused row and
+    /// announce the pickup.
     fn pick_up(&mut self, row: usize, place: usize) {
         self.focused = row;
         self.lifted = Some(Move { from: row, to: place });
         self.say(Notice::PickedUp, row, place);
     }
 
+    /// Change the preview destination and announce the new place; `to`
+    /// must be a valid row index.
+    /// Return `false` if no row is lifted or the destination stays the same.
     fn move_to(&mut self, to: usize) -> bool {
         let Some(lifted) = self.lifted.as_mut() else { return false };
         if to == lifted.to {
@@ -199,6 +210,8 @@ impl SortableList {
         true
     }
 
+    /// Clear the pointer press and end the preview. After a lift, request
+    /// focus at the drop position and return a move only if the row changed places.
     fn finish(&mut self) -> Reply {
         self.press = None;
         let Some(moved) = self.lifted.take() else { return Reply::default() };
@@ -217,6 +230,11 @@ impl SortableList {
         }
     }
 
+    /// Handle a key on a list handle. Up, Down, Home and End request focus
+    /// at rest or preview a new place while lifted. Left and Right also move
+    /// the preview. Space and Enter pick up or drop; Escape cancels a lift
+    /// or pending press. Apply the returned `Reply::focus` request and
+    /// prevent the default action when `Reply::handled` is true.
     pub fn key(&mut self, key: Key) -> Reply {
         if self.is_empty() {
             return Reply::default();

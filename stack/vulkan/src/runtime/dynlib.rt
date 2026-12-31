@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Vulkan loader of the system, opened with `dlopen`. `dynlib.windows.rt` stands in for this file on Windows.
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+const RTLD_NOW: c_int = 2;
+
+unsafe extern "C" {
+    /// Loads a library, or gives null.
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    /// The address of a function in a library, or null.
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    /// Gives a library back.
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+/// The Vulkan loader, which stays loaded while this lives.
+pub struct Lib(*mut c_void);
+
+impl Lib {
+    /// Loads the Vulkan loader of the system, if there is one.
+    pub fn open_vulkan() -> Option<Self> {
+        // SAFETY: static nul-terminated soname.
+        let h = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_NOW) };
+        if h.is_null() { None } else { Some(Self(h)) }
+    }
+
+    /// The address of the function `name`, or null.
+    /// # Safety
+    /// The address must be called only with the signature of that function, and only while this lives.
+    pub unsafe fn sym(&self, name: &CStr) -> *mut c_void {
+        // SAFETY: self.0 is a valid dlopen handle and name is nul-terminated.
+        unsafe { dlsym(self.0, name.as_ptr()) }
+    }
+}
+
+impl Drop for Lib {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 was returned by dlopen and is closed once.
+            unsafe {
+                let _ = dlclose(self.0);
+            }
+        }
+    }
+}

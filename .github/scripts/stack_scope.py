@@ -49,7 +49,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PER_PART = 300
 # Files outside stack/ that decide how the controls run: changing one runs them all.
 RUNS_ALL = {".github/workflows/antt.yml", ".github/scripts/stack_scope.py", ".github/scripts/stack_browser.py",
-            ".github/scripts/rattle_compiler.py", ".github/rattle-compiler.json"}
+            ".github/scripts/rattle_compiler.py", ".github/rattle-compiler.json", ".github/scripts/subjects.py"}
 # The program that runs each test (rattle.sh): what another one said of a planted bug is no proof either.
 HARNESS = "rattle/bazel/harness/"
 # In stack/, but no crate builds or reads them, so no control can notice them.

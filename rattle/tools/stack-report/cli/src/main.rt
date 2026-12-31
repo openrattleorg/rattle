@@ -1,0 +1,50 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `stack_report [--code] EXECUTABLE` says how much stack an executable can take.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use finished_stack::elf::Elf;
+use finished_stack::{graph, report};
+use std::fs;
+use std::process::ExitCode;
+
+const NO_BOUND: u8 = 1;
+const NO_REPORT: u8 = 2;
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let (path, shows_code) = match &arguments[..] {
+        [path] => (path, false),
+        [option, path] if option == "--code" => (path, true),
+        _ => return fail("usage: stack_report [--code] EXECUTABLE"),
+    };
+    let file = match fs::read(path) {
+        Ok(file) => file,
+        Err(error) => return fail(&format!("error: can't read {path}: {error}")),
+    };
+    let Some(elf) = Elf::read(&file) else {
+        return fail(&format!("error: {path} isn't an executable for x86-64 Linux with symbols"));
+    };
+
+    let graph = graph::build(&elf);
+    if shows_code {
+        print!("{}", report::code(&graph));
+        return ExitCode::SUCCESS;
+    }
+    let (is_bounded, text) = report::report(&graph);
+    print!("{text}");
+    if is_bounded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(NO_BOUND)
+    }
+}
+
+/// Prints why there is no report, and gives the exit code for that.
+fn fail(message: &str) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::from(NO_REPORT)
+}

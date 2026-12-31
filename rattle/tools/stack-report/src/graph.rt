@@ -1,0 +1,275 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The calls between functions, their cycles and the deepest chain.
+
+use crate::elf::{Elf, Function};
+use crate::walk::{self, Callee, Gap, Walk};
+use std::collections::BTreeMap;
+
+/// A function that is reached at one address, or the stand-in for calls through pointers.
+pub struct Node<'a> {
+    /// `None` for the node that stands for a call through a pointer.
+    pub place: Option<(usize, Function<'a>)>,
+    pub walk: Option<Walk>,
+    pub calls: Vec<Edge>,
+    /// Jumps to another function, with an address if `rsp` was moved.
+    jumps: Vec<(usize, Option<usize>)>,
+    /// Its cycle, if it is in one.
+    pub cycle: Option<usize>,
+    /// What it and its callees take, with each function of a cycle counted once.
+    pub total: i64,
+    /// The callee on the deepest chain.
+    pub next: Option<usize>,
+}
+
+/// A call of a node, and how far below the start of the caller it starts.
+#[derive(Clone, Copy)]
+pub struct Edge {
+    pub to: usize,
+    pub depth: i64,
+}
+
+/// All functions that the program can reach, and what joins them.
+pub struct Graph<'a> {
+    pub nodes: Vec<Node<'a>>,
+    pub cycles: Vec<Vec<usize>>,
+    /// Where a stack starts: the program's entry, and each callee of code that moved to another stack.
+    pub roots: Vec<Edge>,
+    /// Calls to an address in no function, by their caller.
+    pub lost: Vec<usize>,
+}
+
+const POINTER: usize = 0;
+
+/// Everything that the program's entry leads to. A call through a pointer may lead to any function
+/// whose address is in the file or in the code that was read.
+pub fn build<'a>(elf: &Elf<'a>) -> Graph<'a> {
+    let mut graph = Graph {
+        nodes: vec![node(None)],
+        cycles: Vec::new(),
+        roots: Vec::new(),
+        lost: Vec::new(),
+    };
+    let mut places = BTreeMap::new();
+    let entry = graph.find(elf, &mut places, elf.entry);
+    graph.roots.extend(entry.map(|to| Edge { to, depth: 0 }));
+
+    // Node 0 has the calls through pointers, once there are any.
+    let mut has_pointers = false;
+    let mut position = 1;
+    while position < graph.nodes.len() {
+        let Some((start, function)) = graph.nodes[position].place else {
+            break;
+        };
+        let walk = walk::walk(elf, function, start);
+        for call in &walk.calls {
+            let to = match call.callee {
+                Callee::At(address) => graph.find(elf, &mut places, address),
+                Callee::Pointer => Some(POINTER),
+            };
+            if to == Some(POINTER) && !has_pointers {
+                has_pointers = true;
+                for address in elf.pointed_to() {
+                    graph.point_to(elf, &mut places, address);
+                }
+            }
+            let Some(to) = to else {
+                graph.lost.push(position);
+                continue;
+            };
+            let edge = Edge {
+                to,
+                depth: call.depth,
+            };
+            if call.is_jump {
+                graph.nodes[position].jumps.push((to, call.moved_jump));
+            }
+            if call.is_elsewhere {
+                graph.roots.push(edge)
+            } else {
+                graph.nodes[position].calls.push(edge)
+            }
+        }
+        for address in &walk.addresses {
+            if elf.starts_function(*address) {
+                graph.point_to(elf, &mut places, *address);
+            }
+        }
+        graph.nodes[position].walk = Some(walk);
+        position += 1;
+    }
+    if !has_pointers {
+        graph.nodes[POINTER].calls.clear();
+    }
+    graph.check_jumps();
+    graph.find_cycles();
+    graph.measure();
+    graph
+}
+
+/// A node that nothing is known of yet.
+fn node<'a>(place: Option<(usize, Function<'a>)>) -> Node<'a> {
+    Node {
+        place,
+        walk: None,
+        calls: Vec::new(),
+        jumps: Vec::new(),
+        cycle: None,
+        total: 0,
+        next: None,
+    }
+}
+
+impl<'a> Graph<'a> {
+    fn find(
+        &mut self,
+        elf: &Elf<'a>,
+        places: &mut BTreeMap<usize, usize>,
+        address: usize,
+    ) -> Option<usize> {
+        if let Some(position) = places.get(&address) {
+            return Some(*position);
+        }
+        let function = elf.function_at(address)?;
+        places.insert(address, self.nodes.len());
+        self.nodes.push(node(Some((address, function))));
+        Some(self.nodes.len() - 1)
+    }
+
+    /// Lets a call through a pointer lead to this address.
+    fn point_to(&mut self, elf: &Elf<'a>, places: &mut BTreeMap<usize, usize>, address: usize) {
+        if let Some(to) = self.find(elf, places, address) {
+            if !self.nodes[POINTER].calls.iter().any(|it| it.to == to) {
+                self.nodes[POINTER].calls.push(Edge { to, depth: 0 });
+            }
+        }
+    }
+
+    /// A function that jumps to one that may return has to have `rsp` where it was at the start.
+    fn check_jumps(&mut self) {
+        let mut returns: Vec<bool> = self
+            .nodes
+            .iter()
+            .map(|it| it.walk.as_ref().map_or(true, |walk| walk.returns))
+            .collect();
+        let mut is_done = false;
+        while !is_done {
+            is_done = true;
+            for (at, node) in self.nodes.iter().enumerate() {
+                if !returns[at] && node.jumps.iter().any(|it| returns[it.0]) {
+                    (returns[at], is_done) = (true, false);
+                }
+            }
+        }
+        for node in &mut self.nodes {
+            let moved = node.jumps.iter().find(|it| returns[it.0] && it.1.is_some());
+            if let (Some((_, Some(address))), Some(walk)) = (moved, &mut node.walk) {
+                walk.gaps.entry(Gap::MovedAtReturn).or_insert(*address);
+            }
+        }
+    }
+
+    /// Tarjan's algorithm, with its own stack. It ends a component after all that it leads to.
+    fn find_cycles(&mut self) {
+        let count = self.nodes.len();
+        let (mut order, mut low) = (vec![usize::MAX; count], vec![0; count]);
+        let (mut open, mut is_open) = (Vec::new(), vec![false; count]);
+        let mut seen = 0;
+        for root in 0..count {
+            let mut path = vec![(root, 0)];
+            while let Some((at, edge)) = path.pop() {
+                if edge == 0 {
+                    if order[at] != usize::MAX {
+                        continue;
+                    }
+                    (order[at], low[at], is_open[at]) = (seen, seen, true);
+                    seen += 1;
+                    open.push(at);
+                }
+                if edge > 0 {
+                    let to = self.nodes[at].calls[edge - 1].to;
+                    if is_open[to] {
+                        low[at] = low[at].min(low[to]);
+                    }
+                }
+                if edge < self.nodes[at].calls.len() {
+                    path.push((at, edge + 1));
+                    path.push((self.nodes[at].calls[edge].to, 0));
+                } else if low[at] == order[at] {
+                    self.close(at, &mut open, &mut is_open);
+                }
+            }
+        }
+    }
+
+    /// Takes a finished component off the stack, and keeps it if it is a cycle.
+    fn close(&mut self, first: usize, open: &mut Vec<usize>, is_open: &mut [bool]) {
+        let mut cycle = Vec::new();
+        while let Some(it) = open.pop() {
+            is_open[it] = false;
+            cycle.push(it);
+            if it == first {
+                break;
+            }
+        }
+        if cycle.len() == 1 && !self.nodes[first].calls.iter().any(|it| it.to == first) {
+            return;
+        }
+        cycle.sort();
+        for it in &cycle {
+            self.nodes[*it].cycle = Some(self.cycles.len());
+        }
+        self.cycles.push(cycle);
+    }
+
+    /// Works out each total after those of its callees.
+    fn measure(&mut self) {
+        let mut state = vec![0u8; self.nodes.len()];
+        for root in 0..self.nodes.len() {
+            let mut path = vec![root];
+            while let Some(at) = path.last().copied() {
+                if state[at] == 0 {
+                    state[at] = 1;
+                    path.extend(
+                        self.nodes[at]
+                            .calls
+                            .iter()
+                            .map(|it| it.to)
+                            .filter(|it| state[*it] == 0),
+                    );
+                    continue;
+                }
+                path.pop();
+                if state[at] == 2 {
+                    continue;
+                }
+                let mut total = self.nodes[at].walk.as_ref().map_or(0, |it| it.depth);
+                let mut next = None;
+                for edge in &self.nodes[at].calls {
+                    // A callee that isn't done is further up on this path, so it counts already.
+                    let sum = edge.depth + self.nodes[edge.to].total;
+                    if state[edge.to] == 2 && sum > total {
+                        (total, next) = (sum, Some(edge.to));
+                    }
+                }
+                (self.nodes[at].total, self.nodes[at].next, state[at]) = (total, next, 2);
+            }
+        }
+    }
+
+    /// The gaps by their kinds, each with its functions and an address.
+    pub fn gaps(&self) -> BTreeMap<Gap, Vec<(&'a str, usize)>> {
+        let mut gaps: BTreeMap<Gap, Vec<(&'a str, usize)>> = BTreeMap::new();
+        for node in &self.nodes {
+            if let (Some((_, function)), Some(walk)) = (&node.place, &node.walk) {
+                for (gap, address) in &walk.gaps {
+                    gaps.entry(*gap)
+                        .or_default()
+                        .push((function.name, *address));
+                }
+            }
+        }
+        gaps
+    }
+}

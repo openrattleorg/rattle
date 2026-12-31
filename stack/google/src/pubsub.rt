@@ -1,0 +1,149 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+//! Pub/Sub: publish a message to a topic, pull messages of a subscription and acknowledge them, and make and
+//! delete topics and subscriptions.
+//!
+//! A message is delivered at least once: one that is not acknowledged in time comes again.
+
+use crate::{object, string, Error, Google};
+use json::Value;
+use crate::base64;
+
+const SERVICE: &str = "pubsub";
+
+/// The most bytes of data in a message that the service takes. [`pull`] needs a larger `Options::max_body` than the
+/// default for a message over about 7.8 MB.
+pub const MAX_DATA: usize = 10_000_000;
+
+/// A message that was pulled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub id: String,
+    /// What [`acknowledge`] takes. It is good until the deadline of the subscription has passed.
+    pub ack_id: String,
+    pub data: Vec<u8>,
+    pub attributes: Vec<(String, String)>,
+}
+
+/// `projects/P/topics/T` or `projects/P/subscriptions/S`. The service takes more names than are taken here: these
+/// need no escaping in a path.
+fn name(google: &Google, kind: &str, id: &str) -> Result<String, Error> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.';
+    let starts = id.bytes().next().is_some_and(|b| b.is_ascii_alphabetic());
+    if !(3..=255).contains(&id.len()) || !starts || !id.bytes().all(plain) {
+        return Err(Error::BadInput("not the name of a topic or a subscription"));
+    }
+    Ok(format!("projects/{}/{kind}/{id}", google.project()))
+}
+
+/// Makes the topic. If it is there, `Service` with the code `ALREADY_EXISTS`.
+pub fn create_topic(google: &Google, topic: &str) -> Result<(), Error> {
+    let path = format!("/v1/{}", name(google, "topics", topic)?);
+    google.call(SERVICE, "PUT", &path, Some(&object(Vec::new()))).map(|_| ())
+}
+
+/// Deletes the topic. Its subscriptions stay, without a topic.
+pub fn delete_topic(google: &Google, topic: &str) -> Result<(), Error> {
+    let path = format!("/v1/{}", name(google, "topics", topic)?);
+    google.call(SERVICE, "DELETE", &path, None).map(|_| ())
+}
+
+/// Makes a subscription that is pulled from. It gets what is published to `topic` from then on, and a message comes
+/// again if it is not acknowledged within `ack_seconds`.
+pub fn create_subscription(google: &Google, subscription: &str, topic: &str, ack_seconds: u32) -> Result<(), Error> {
+    if !(10..=600).contains(&ack_seconds) {
+        return Err(Error::BadInput("a deadline is 10 to 600 seconds"));
+    }
+    let path = format!("/v1/{}", name(google, "subscriptions", subscription)?);
+    let body = object(vec![
+        ("topic", string(&name(google, "topics", topic)?)),
+        ("ackDeadlineSeconds", Value::Number(f64::from(ack_seconds))),
+    ]);
+    google.call(SERVICE, "PUT", &path, Some(&body)).map(|_| ())
+}
+
+/// Deletes the subscription, with the messages that it still holds.
+pub fn delete_subscription(google: &Google, subscription: &str) -> Result<(), Error> {
+    let path = format!("/v1/{}", name(google, "subscriptions", subscription)?);
+    google.call(SERVICE, "DELETE", &path, None).map(|_| ())
+}
+
+/// Publishes one message and gives its id. It needs data or an attribute.
+pub fn publish(google: &Google, topic: &str, data: &[u8], attributes: &[(&str, &str)]) -> Result<String, Error> {
+    let path = format!("/v1/{}:publish", name(google, "topics", topic)?);
+    if data.len() > MAX_DATA {
+        return Err(Error::TooLarge);
+    }
+    if data.is_empty() && attributes.is_empty() {
+        return Err(Error::BadInput("a message needs data or an attribute"));
+    }
+    let mut message = vec![("data", string(&base64::encode(data)))];
+    if !attributes.is_empty() {
+        let mut fields: Vec<(String, Value)> = Vec::with_capacity(attributes.len());
+        let mut names = std::collections::BTreeSet::new();
+        for (key, value) in attributes {
+            if key.is_empty() || !names.insert(*key) {
+                return Err(Error::BadInput("an attribute has no name, or a name twice"));
+            }
+            fields.push((key.to_string(), string(value)));
+        }
+        message.push(("attributes", Value::Object(fields.into())));
+    }
+    let body = object(vec![("messages", Value::Array(vec![object(message)]))]);
+    let answer = google.call(SERVICE, "POST", &path, Some(&body))?;
+    match answer.get("messageIds") {
+        Some(Value::Array(ids)) => match ids.as_slice() {
+            [Value::String(id)] => Ok(id.clone()),
+            _ => Err(Error::Answer("messageIds")),
+        },
+        _ => Err(Error::Answer("messageIds")),
+    }
+}
+
+/// Takes up to `max` messages of the subscription. The service waits a while for one, and may give fewer than
+/// there are. The answer has to fit in `Options::max_body`.
+pub fn pull(google: &Google, subscription: &str, max: u32) -> Result<Vec<Message>, Error> {
+    let path = format!("/v1/{}:pull", name(google, "subscriptions", subscription)?);
+    if !(1..=1000).contains(&max) {
+        return Err(Error::BadInput("1 to 1000 messages"));
+    }
+    let body = object(vec![("maxMessages", Value::Number(f64::from(max)))]);
+    let answer = google.call(SERVICE, "POST", &path, Some(&body))?;
+    match answer.get("receivedMessages") {
+        None => Ok(Vec::new()),
+        Some(Value::Array(list)) => list.iter().map(received).collect(),
+        Some(_) => Err(Error::Answer("receivedMessages")),
+    }
+}
+
+/// One entry of the answer to a pull, refused if any part of it is missing.
+fn received(entry: &Value) -> Result<Message, Error> {
+    let message = entry.get("message").ok_or(Error::Answer("message"))?;
+    let text = |of: &Value, field: &'static str| {
+        of.get(field).and_then(Value::as_str).map(str::to_string).ok_or(Error::Answer(field))
+    };
+    let data = match message.get("data") {
+        None => Vec::new(),
+        Some(value) => value.as_str().and_then(|text| base64::decode(text)).ok_or(Error::Answer("data"))?,
+    };
+    let attributes = match message.get("attributes") {
+        None => Vec::new(),
+        Some(Value::Object(fields)) => fields
+            .iter()
+            .map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
+            .collect::<Option<_>>()
+            .ok_or(Error::Answer("attributes"))?,
+        Some(_) => return Err(Error::Answer("attributes")),
+    };
+    Ok(Message { id: text(message, "messageId")?, ack_id: text(entry, "ackId")?, data, attributes })
+}
+
+/// Says that these messages are done, so that they do not come again.
+pub fn acknowledge(google: &Google, subscription: &str, ack_ids: &[&str]) -> Result<(), Error> {
+    let path = format!("/v1/{}:acknowledge", name(google, "subscriptions", subscription)?);
+    if ack_ids.is_empty() || ack_ids.iter().any(|id| id.is_empty()) {
+        return Err(Error::BadInput("no id to acknowledge"));
+    }
+    let ids = Value::Array(ack_ids.iter().map(|id| string(id)).collect());
+    google.call(SERVICE, "POST", &path, Some(&object(vec![("ackIds", ids)]))).map(|_| ())
+}

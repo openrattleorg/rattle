@@ -1037,5 +1037,19 @@ class ReleaseKeyLineTest(unittest.TestCase):
                     with_release_key("", bad)
 
 
+class DraftTest(unittest.TestCase):
+    """The step of release.yml that makes the draft, which no test can run: it is reached only after an approval."""
+
+    def test_the_draft_is_of_the_tag_and_names_no_target(self):
+        # With a target GitHub answers 403 once main has other workflow files than the tag.
+        workflow = (SCRIPT.parents[2] / ".github/workflows/release.yml").read_text()
+        workflow = workflow.replace("\\\n", " ")
+        made = [line.split() for line in workflow.splitlines() if line.strip().startswith("gh release create ")]
+        self.assertEqual(len(made), 1)
+        self.assertIn("--draft", made[0])
+        self.assertIn("--verify-tag", made[0])
+        self.assertFalse([word for word in made[0] if word.startswith("--target")])
+
+
 if __name__ == "__main__":
     unittest.main()

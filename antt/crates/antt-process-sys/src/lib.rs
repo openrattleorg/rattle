@@ -4,7 +4,8 @@
 
 //! The process-level system calls that std does not offer safely: an exit status in place of an abort where memory runs out
 //! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), two
-//! questions about processes, on Windows what a process and the machine hold of memory (`working_set_bytes`, `committed_bytes`, `machine_memory`), who an open file or folder is (`file_id`) and how many names it has (`link_count`), and on macOS the resident and physical memory sizes (`resident_bytes`, `physical_memory`)
+//! questions about processes, on Windows what a process and the machine hold of memory (`working_set_bytes`, `committed_bytes`, `machine_memory`), who an open file or folder is (`file_id`) and how many names it has (`link_count`), and on macOS the calling thread's CPU time
+//! (`thread_cpu_time`), the resident and physical memory sizes (`resident_bytes`, `physical_memory`)
 //! and the load commands of the running executable (`own_load_commands`). Each unsafe block carries its safety argument; nothing here touches antt's own data.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -158,6 +159,23 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Time the calling thread has spent on the CPU, excluding sleep and scheduling delays.
+#[cfg(target_os = "macos")]
+pub fn thread_cpu_time() -> Option<std::time::Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec to the live, aligned output and retains no pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+        return None;
+    }
+    Some(std::time::Duration::new(
+        time.tv_sec.try_into().ok()?,
+        time.tv_nsec.try_into().ok()?,
+    ))
+}
+
 /// This process's resident bytes, excluding address space it only reserved.
 #[cfg(target_os = "macos")]
 pub fn resident_bytes() -> Option<u64> {
@@ -241,14 +259,50 @@ pub fn own_load_commands() -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(header.add(HEADER_64), size as usize) })
 }
 
-/// `len` bytes of the running executable, `at` bytes from where the loader mapped it into this process. They are the ones
-/// of the file that was started, even if a rebuild has since put another file at its path. `None` if not all of them are there.
+/// A module that the loader mapped into this process: the program, or a DLL ([`own_modules`]).
 #[cfg(windows)]
-pub fn own_image(at: u32, len: usize) -> Option<Vec<u8>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Module(usize);
+
+/// The module that holds `code`, a function of the caller's, and the main program where that is another module: a program can
+/// have its code in a DLL. `None` where the loader does not know one of them.
+#[cfg(windows)]
+pub fn own_modules(code: fn()) -> Option<(Module, Option<Module>)> {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> *const c_void;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut c_void) -> i32;
+    }
+    // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: the second argument is an address in the module, not a name;
+    // GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: the call counts no use of it
+    const FROM_ADDRESS: u32 = 4;
+    const UNCHANGED_REFCOUNT: u32 = 2;
+    // SAFETY: with no name it gives the address of the program's own image, and counts no use of it.
+    let program = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let mut own = std::ptr::null_mut();
+    // SAFETY: with FROM_ADDRESS the call only looks up which module holds the address. It writes a handle, or null, into `own`.
+    let found = unsafe {
+        GetModuleHandleExW(
+            FROM_ADDRESS | UNCHANGED_REFCOUNT,
+            code as *const u16,
+            &mut own,
+        )
+    };
+    if found == 0 || own.is_null() || program.is_null() {
+        return None;
+    }
+    let module = |it: *mut c_void| Module(it.expose_provenance());
+    Some((module(own), (own != program).then(|| module(program))))
+}
+
+/// `len` bytes of a module, `at` bytes from where the loader mapped it into this process. They are the ones
+/// of the file that was loaded, even if a rebuild has since put another file at its path. `None` if not all of them are there.
+#[cfg(windows)]
+pub fn image_of(module: Module, at: u32, len: usize) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn ReadProcessMemory(
             process: *mut c_void,
@@ -258,11 +312,7 @@ pub fn own_image(at: u32, len: usize) -> Option<Vec<u8>> {
             read: *mut usize,
         ) -> i32;
     }
-    // SAFETY: with no name it gives the address of the program's own image, and counts no use of it.
-    let base = unsafe { GetModuleHandleW(std::ptr::null()) };
-    if base.is_null() {
-        return None;
-    }
+    let base = std::ptr::with_exposed_provenance::<c_void>(module.0);
     let (mut bytes, mut read) = (vec![0; len], 0);
     // SAFETY: the system copies `len` bytes into `bytes`, which has so many, and fails where the source cannot be read.
     let done = unsafe {
@@ -541,6 +591,40 @@ mod tests {
             .share_mode(all)
             .custom_flags(0x0200_0000);
         open.open(path)
+    }
+
+    /// A function of this program is in the program, so there is one module. One of a DLL is in that DLL, and the program comes beside it.
+    #[test]
+    fn a_function_is_in_the_module_that_holds_its_code() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *const ();
+            fn GetModuleHandleA(name: *const u8) -> *mut std::ffi::c_void;
+        }
+        fn here() {}
+        let (program, other) = super::own_modules(here).expect("the program's module");
+        assert_eq!(other, None);
+        // SAFETY: both names end with a zero byte, and every process has kernel32.
+        let code = unsafe {
+            GetProcAddress(
+                GetModuleHandleA(c"kernel32.dll".as_ptr().cast()),
+                c"GetTickCount".as_ptr().cast(),
+            )
+        };
+        assert!(!code.is_null());
+        // SAFETY: it is the address of a function, and nobody calls it by this type.
+        let code = unsafe { std::mem::transmute::<*const (), fn()>(code) };
+        let (dll, other) = super::own_modules(code).expect("the DLL's module");
+        assert_ne!(dll, program);
+        assert_eq!(other, Some(program));
+
+        // Each begins as an image does, and nothing is read from beyond it.
+        for module in [program, dll] {
+            assert_eq!(super::image_of(module, 0, 2).as_deref(), Some(&b"MZ"[..]));
+        }
+        let headers = |module| super::image_of(module, 0, 0x400).expect("its headers");
+        assert_ne!(headers(program), headers(dll));
+        assert_eq!(super::image_of(super::Module(0), 0, 2), None);
     }
 
     /// What the volume and the id must say. A FAT volume gives no id at all, and a share on the network has the id but not the flag (both measured).

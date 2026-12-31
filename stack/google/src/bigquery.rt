@@ -1,0 +1,176 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+//! BigQuery: run one statement of GoogleSQL with named parameters and read its rows.
+//!
+//! In the sandbox, which needs no billing account, statements that define (`CREATE TABLE ... AS
+//! SELECT`, `DROP SCHEMA`) and queries run; `INSERT`, `UPDATE` and `DELETE` are refused.
+
+use crate::{object, string, Error, Google};
+use json::Value;
+
+const SERVICE: &str = "bigquery";
+/// How long one request waits for the job, in milliseconds. Less than the timeout of the client.
+const WAIT: u32 = 10_000;
+/// The requests that one statement may take: the waits for its job and the pages of its answer.
+const REQUESTS: usize = 60;
+/// The rows that are read at most.
+const ROWS: usize = 10_000;
+
+/// The value of a named parameter, with its type in GoogleSQL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parameter {
+    String(String),
+    Int64(i64),
+    Bool(bool),
+}
+
+/// What a statement answers: the names of the columns, and each value as the API writes it, `None` for
+/// `NULL`. A statement that defines something answers no column and no row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rows {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+/// One entry of `queryParameters`, refused if its name could not be written after an `@`.
+fn parameter(name: &str, value: &Parameter) -> Result<Value, Error> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if name.is_empty() || !name.bytes().all(plain) {
+        return Err(Error::BadInput("not the name of a parameter"));
+    }
+    let (kind, text) = match value {
+        Parameter::String(text) => ("STRING", text.clone()),
+        Parameter::Int64(number) => ("INT64", number.to_string()),
+        Parameter::Bool(value) => ("BOOL", value.to_string()),
+    };
+    Ok(object(vec![
+        ("name", string(name)),
+        ("parameterType", object(vec![("type", string(kind))])),
+        ("parameterValue", object(vec![("value", string(&text))])),
+    ]))
+}
+
+/// Everything but the unreserved characters of a URL, as `%XX`.
+fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The path of the answer of a job, from the `jobReference` of a first answer.
+fn results_path(google: &Google, answer: &Value) -> Result<String, Error> {
+    let reference = answer.get("jobReference").ok_or(Error::Answer("jobReference"))?;
+    let part = |name: &'static str| {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        match reference.get(name).and_then(Value::as_str) {
+            Some(text) if !text.is_empty() && text.bytes().all(plain) => Ok(text),
+            _ => Err(Error::Answer("jobReference")),
+        }
+    };
+    let (job, location) = (part("jobId")?, part("location")?);
+    Ok(format!(
+        "/bigquery/v2/projects/{}/queries/{job}?location={location}&timeoutMs={WAIT}",
+        google.project()
+    ))
+}
+
+/// Adds the columns and the rows of one page.
+fn read(answer: &Value, rows: &mut Rows) -> Result<(), Error> {
+    if rows.columns.is_empty() {
+        if let Some(Value::Array(fields)) = answer.get("schema").and_then(|it| it.get("fields")) {
+            for field in fields {
+                let name = field.get("name").and_then(Value::as_str).ok_or(Error::Answer("schema"))?;
+                rows.columns.push(name.to_string());
+            }
+        }
+    }
+    let Some(page) = answer.get("rows") else {
+        return Ok(());
+    };
+    let Value::Array(page) = page else {
+        return Err(Error::Answer("rows"));
+    };
+    for row in page {
+        let Some(Value::Array(cells)) = row.get("f") else {
+            return Err(Error::Answer("rows"));
+        };
+        if cells.len() != rows.columns.len() {
+            return Err(Error::Answer("a row that does not match the columns"));
+        }
+        if rows.rows.len() == ROWS {
+            return Err(Error::Answer("more rows than are read here"));
+        }
+        let mut values = Vec::with_capacity(cells.len());
+        for cell in cells {
+            values.push(match cell.get("v") {
+                Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                _ => return Err(Error::Answer("a value of a type that is not read here")),
+            });
+        }
+        rows.rows.push(values);
+    }
+    Ok(())
+}
+
+/// Runs `statement` and reads all its rows. The statement fails, at no cost, if it would have to read
+/// more than `max_bytes_billed` bytes.
+pub fn query(
+    google: &Google,
+    statement: &str,
+    parameters: &[(&str, Parameter)],
+    max_bytes_billed: u64,
+) -> Result<Rows, Error> {
+    if statement.is_empty() {
+        return Err(Error::BadInput("an empty statement"));
+    }
+    let mut fields = vec![
+        ("query", string(statement)),
+        ("useLegacySql", Value::Bool(false)),
+        ("timeoutMs", Value::Number(f64::from(WAIT))),
+        ("maximumBytesBilled", string(&max_bytes_billed.to_string())),
+    ];
+    if !parameters.is_empty() {
+        let mut list = Vec::with_capacity(parameters.len());
+        for (name, value) in parameters {
+            list.push(parameter(name, value)?);
+        }
+        fields.push(("parameterMode", string("NAMED")));
+        fields.push(("queryParameters", Value::Array(list)));
+    }
+    let path = format!("/bigquery/v2/projects/{}/queries", google.project());
+    let mut answer = google.call(SERVICE, "POST", &path, Some(&object(fields)))?;
+    let mut rows = Rows::default();
+    let mut results = None;
+    let mut sent = 1;
+    loop {
+        let done = matches!(answer.get("jobComplete"), Some(Value::Bool(true)));
+        let mut next = None;
+        if done {
+            read(&answer, &mut rows)?;
+            match answer.get("pageToken").and_then(Value::as_str) {
+                None => return Ok(rows),
+                Some(token) => next = Some(escape(token)),
+            }
+        }
+        if sent == REQUESTS {
+            return Err(Error::Answer("the job or its pages take more requests than are made"));
+        }
+        if results.is_none() {
+            results = Some(results_path(google, &answer)?);
+        }
+        let mut path = results.clone().unwrap_or_default();
+        if let Some(token) = next {
+            path.push_str("&pageToken=");
+            path.push_str(&token);
+        }
+        answer = google.call(SERVICE, "GET", &path, None)?;
+        sent += 1;
+    }
+}

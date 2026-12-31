@@ -1,0 +1,123 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whole-buffer reductions with the compiler's PTX.
+
+use crate::{Buffer, Element, Error, Gpu, Module};
+use gpu_core::{Arg, Launch};
+
+// A link to the file in ptx-model, so that the model runs the same text.
+const PTX: &str = include_str!("reductions.ptx");
+const THREADS: u32 = 256;
+
+mod sealed {
+    /// For each operation, the name of an element type's kernel and the value that changes nothing.
+    pub trait Kernels: Sized {
+        const SUM: (&'static str, Self);
+        const MIN: (&'static str, Self);
+        const MAX: (&'static str, Self);
+    }
+}
+
+/// A 32-bit number supported by the built-in reductions.
+pub trait ReductionElement: Element + sealed::Kernels {}
+
+impl<T: Element + sealed::Kernels> ReductionElement for T {}
+
+impl sealed::Kernels for u32 {
+    const SUM: (&'static str, Self) = ("sum_u32", 0);
+    const MIN: (&'static str, Self) = ("least_u32", u32::MAX);
+    const MAX: (&'static str, Self) = ("greatest_u32", 0);
+}
+
+impl sealed::Kernels for i32 {
+    // The low 32 bits of addition agree for signed and unsigned integers.
+    const SUM: (&'static str, Self) = ("sum_u32", 0);
+    const MIN: (&'static str, Self) = ("least_i32", i32::MAX);
+    const MAX: (&'static str, Self) = ("greatest_i32", i32::MIN);
+}
+
+impl sealed::Kernels for f32 {
+    const SUM: (&'static str, Self) = ("sum_f32", -0.0);
+    const MIN: (&'static str, Self) = ("least_f32", f32::INFINITY);
+    const MAX: (&'static str, Self) = ("greatest_f32", f32::NEG_INFINITY);
+}
+
+impl Gpu {
+    /// Loads the built-in reductions for this CUDA context.
+    pub fn reductions(&self) -> Result<Reductions<'_>, Error> {
+        Ok(Reductions(self.load(PTX)?))
+    }
+}
+
+/// Reduces whole buffers of up to `u32::MAX` elements in the same CUDA context.
+/// Each call returns the scalar after waiting for its launches, if any.
+pub struct Reductions<'g>(Module<'g>);
+
+impl Reductions<'_> {
+    /// Adds the elements. Integer sums wrap and an empty integer buffer gives zero.
+    ///
+    /// Float sums use a fixed tree on each run and round at each addition. A left-to-right
+    /// sum may round differently. The empty float sum is −0.0. NaN payloads are unspecified.
+    pub fn sum<T: ReductionElement>(&self, input: &Buffer<'_, T>) -> Result<T, Error> {
+        self.reduce(input, T::SUM)
+    }
+
+    /// Returns the least element. An empty buffer gives the integer type's upper bound
+    /// or +∞ for floats. Float NaNs propagate. The tree keeps the left value on ties,
+    /// including opposite signs of zero.
+    pub fn min<T: ReductionElement>(&self, input: &Buffer<'_, T>) -> Result<T, Error> {
+        self.reduce(input, T::MIN)
+    }
+
+    /// Returns the greatest element. An empty buffer gives the integer type's lower bound
+    /// or −∞ for floats. Float NaNs and ties behave as in [`Self::min`].
+    pub fn max<T: ReductionElement>(&self, input: &Buffer<'_, T>) -> Result<T, Error> {
+        self.reduce(input, T::MAX)
+    }
+
+    /// Runs a kernel again and again until one element is left.
+    fn reduce<T: ReductionElement>(&self, input: &Buffer<'_, T>, (kernel, identity): (&str, T)) -> Result<T, Error> {
+        let gpu = self.0.gpu;
+        if !std::ptr::eq(input.gpu.context, gpu.context) {
+            return Err(Error::WrongContext);
+        }
+        if input.is_empty() {
+            return Ok(identity);
+        }
+
+        let mut count = u32::try_from(input.len()).map_err(|_| Error::TooLarge)?;
+        let mut passes = Vec::new();
+        loop {
+            let mut launch = Launch::over(count, THREADS).ok_or(Error::TooLarge)?;
+            launch.shared_bytes = THREADS * 4;
+            let blocks = launch.grid.x;
+            passes.push((count, launch, gpu.buffer::<T>(blocks as usize)?));
+            if blocks == 1 {
+                break;
+            }
+            count = blocks;
+        }
+
+        let mut from = input;
+        let mut started = Ok(());
+        for (count, launch, to) in &passes {
+            let arguments = [from.arg(), to.arg(), Arg::U32(*count)];
+            // SAFETY: each input has `count` elements and each distinct output has one per block. The power-of-two
+            // blocks have four shared bytes per thread. The largest padded launch has 2^32 threads, so its last
+            // index still fits. We wait on the ordered work before releasing any buffer, even after an error.
+            started = unsafe { self.0.start(kernel, launch, &arguments, std::ptr::null_mut()) };
+            if started.is_err() {
+                break;
+            }
+            from = to;
+        }
+        let waited = gpu.synchronize();
+        started?;
+        waited?;
+
+        let mut scalar = [identity];
+        from.read(&mut scalar)?;
+        Ok(scalar[0])
+    }
+}

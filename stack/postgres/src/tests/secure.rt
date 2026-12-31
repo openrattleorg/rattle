@@ -869,8 +869,13 @@ fn a_tls_error_while_a_copy_looks_at_what_the_server_sent_is_a_tls_error() {
         p.stream.cut();
     });
     let mut conn = Connection::connect(&secure(&fake, roots), &options()).unwrap();
+    let socket = match &conn.wire.transport {
+        crate::Transport::Tls(stream) => stream.get_ref().try_clone().unwrap(),
+        crate::Transport::Plain(_) => unreachable!("the connection is secure"),
+    };
     let mut copy = conn.copy_from_stdin("COPY users FROM STDIN").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(200)); // let the end of the socket arrive
+    // The end of the socket has to be there before the look: it waits for that, however late it comes.
+    assert_eq!(socket.peek(&mut [0]).unwrap(), 0);
     assert_eq!(copy.write(b"1\talice\n").err(), Some(Error::Tls(TlsError::Truncated)));
     drop(copy);
     assert!(!conn.is_usable());

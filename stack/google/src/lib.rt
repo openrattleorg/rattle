@@ -1,0 +1,172 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! `google`: clients for Google Cloud APIs: Firestore (documents), BigQuery (queries) and Pub/Sub (messages).
+//! `google-storage` has Cloud Storage (objects).
+//!
+//! Owns: [`Google`] (a project, its access tokens and the options of `client`) and [`Error`]. Every call
+//! goes to `https://{service}.googleapis.com` with the token as `Authorization: Bearer`. The host is
+//! fixed here and is never taken from the caller, so the token can't be sent anywhere else. The one
+//! other address is `http://127.0.0.1`, for tests ([`Google::loopback`]).
+//!
+//! A token is the caller's (`Google::new`), or one of [`Tokens`] of `google-storage`, which renews it before it
+//! ends: that of the machine's service account, or of a key file. The certificates to trust are the caller's:
+//! `Options.tls`. Without them nothing is sent.
+
+mod base64;
+pub mod bigquery;
+mod error;
+pub mod firestore;
+pub mod pubsub;
+
+pub use error::Error;
+
+use client::request::Request;
+use client::{Options, Response};
+use google_storage::{Token, Tokens};
+use json::Value;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The project to work in and the tokens of one of its principals.
+pub struct Google {
+    project: String,
+    tokens: Arc<Tokens>,
+    options: Options,
+    loopback: Option<u16>,
+}
+
+impl fmt::Debug for Google {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Google").field("project", &self.project).field("tokens", &"[redacted]").finish()
+    }
+}
+
+impl Google {
+    /// Refuses a project ID that is not 6 to 30 lower-case letters, digits and hyphens, from a letter to
+    /// a letter or a digit: it becomes part of a path. Refuses a token that could not be a header value.
+    pub fn new(project: &str, token: &str, options: Options) -> Result<Google, Error> {
+        let token = Token::new(token).map_err(|_| Error::BadInput("not an access token"))?;
+        // It is the only one, so the source gives it again whenever it is asked.
+        let same = Tokens::new(move || Ok((token.clone(), Duration::from_secs(3600))));
+        Google::with_tokens(project, Arc::new(same), options)
+    }
+
+    /// The same with tokens that are renewed, such as `Tokens::of_this_machine()` on Google Cloud.
+    pub fn with_tokens(project: &str, tokens: Arc<Tokens>, options: Options) -> Result<Google, Error> {
+        let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        let starts = project.bytes().next().is_some_and(|b| b.is_ascii_lowercase());
+        if !(6..=30).contains(&project.len()) || !starts || project.ends_with('-') || !project.bytes().all(plain) {
+            return Err(Error::BadInput("not the ID of a project"));
+        }
+        Ok(Google { project: project.to_string(), tokens, options, loopback: None })
+    }
+
+    /// Sends to `http://127.0.0.1:{port}` in place of Google.
+    pub fn loopback(mut self, port: u16) -> Google {
+        self.loopback = Some(port);
+        self
+    }
+
+    /// The ID of the project.
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    /// One request, and the JSON of a `2xx` answer.
+    pub(crate) fn call(&self, service: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
+        let text = body.map(json::encode);
+        let headers: &[(&str, &str)] = if text.is_some() { &[("content-type", "application/json")] } else { &[] };
+        let response = self.send(service, method, path, headers, text.as_deref().map(str::as_bytes))?;
+        decode(&response.body)
+    }
+
+    /// One request, and a `2xx` answer. A token that the service refuses is forgotten, and if that brings another
+    /// one, the request goes out once more.
+    pub(crate) fn send(
+        &self,
+        service: &str,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Response, Error> {
+        let url = match self.loopback {
+            Some(port) => format!("http://127.0.0.1:{port}{path}"),
+            None => format!("https://{service}.googleapis.com{path}"),
+        };
+        let mut token = self.tokens.get().map_err(no_token)?;
+        let mut again = true;
+        loop {
+            let mut request = Request::new(method, &url).map_err(Error::Client)?;
+            request = request.header("authorization", &token.header()).map_err(Error::Client)?;
+            for (name, value) in headers {
+                request = request.header(name, value).map_err(Error::Client)?;
+            }
+            if let Some(body) = body {
+                request = request.body(body);
+            }
+            let response = client::send(&request, &self.options).map_err(Error::Client)?;
+            if (200..300).contains(&response.status) {
+                return Ok(response);
+            }
+            if response.status == 401 {
+                self.tokens.forget(&token);
+                if std::mem::take(&mut again) {
+                    let next = self.tokens.get().map_err(no_token)?;
+                    if next != token {
+                        token = next;
+                        continue;
+                    }
+                }
+            }
+            return Err(Error::Service { status: response.status, code: error_code(&response) });
+        }
+    }
+}
+
+/// Why there is no token. It is the text of `google-storage`, which never holds one.
+fn no_token(error: google_storage::Error) -> Error {
+    Error::NoToken(error.to_string())
+}
+
+fn decode(body: &[u8]) -> Result<Value, Error> {
+    let text = std::str::from_utf8(body).map_err(|_| Error::Answer("not UTF-8"))?;
+    json::decode(text).map_err(|_| Error::Answer("not JSON"))
+}
+
+/// The name of the error: `error.status`, such as `PERMISSION_DENIED`, or in the JSON API of Cloud Storage
+/// the `reason` of the first of `error.errors`, such as `rateLimitExceeded`. Only letters and `_` are kept, and no
+/// message: a service may repeat in it what was sent.
+fn error_code(response: &Response) -> String {
+    let body = decode(&response.body).ok();
+    // A method that answers a stream puts its error in an array.
+    let first = match &body {
+        Some(Value::Array(items)) => items.first(),
+        other => other.as_ref(),
+    };
+    let error = first.and_then(|it| it.get("error"));
+    if let Some(status) = error.and_then(|it| it.get("status")).and_then(Value::as_str) {
+        return status.chars().filter(|c| c.is_ascii_uppercase() || *c == '_').take(64).collect();
+    }
+    let reason = match error.and_then(|it| it.get("errors")) {
+        Some(Value::Array(errors)) => errors.first().and_then(|it| it.get("reason")).and_then(Value::as_str),
+        _ => None,
+    };
+    reason.filter(|word| word.len() <= 64 && word.bytes().all(|b| b.is_ascii_alphabetic())).unwrap_or_default().to_string()
+}
+
+/// An object from names and values.
+pub(crate) fn object(fields: Vec<(&str, Value)>) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
+}
+
+pub(crate) fn string(value: &str) -> Value {
+    Value::String(value.to_string())
+}
+
+#[cfg(test)]
+mod tests;

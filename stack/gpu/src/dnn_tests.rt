@@ -1,0 +1,439 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use crate::dnn::{Create, Destroy, Forward, OutputDimensions, Set4d, SetConvolution, SetMathType, WorkspaceSize};
+use crate::driver::{Address, Api, Handle, Library, Vendor};
+use crate::tests::{blas_stub_symbol, first};
+use crate::{Error, Gpu};
+use gpu_core::Conv2dShape;
+use std::ffi::{c_int, c_void};
+use std::sync::Mutex;
+
+const INPUT: [usize; 4] = [2, 2, 6, 9];
+const FILTER: [usize; 4] = [3, 2, 2, 3];
+const OUTPUT: [c_int; 4] = [2, 3, 3, 4];
+const PADDING: [usize; 2] = [1, 2];
+const STRIDE: [usize; 2] = [2, 3];
+const DILATION: [usize; 2] = [2, 1];
+const SCRATCH: usize = 24;
+
+const ENTER: &str = "cuCtxSetCurrent";
+const ALLOC: &str = "cuMemAlloc_v2";
+const WAIT: &str = "cuCtxSynchronize";
+const FREE: &str = "cuMemFree_v2";
+const DIMENSIONS: &str = "cudnnGetConvolution2dForwardOutputDim";
+const WORKSPACE: &str = "cudnnGetConvolutionForwardWorkspaceSize";
+const FORWARD: &str = "cudnnConvolutionForward";
+const SETUP: &[&str] = &[
+    ENTER, "create input", "set input", "cudnnCreateFilterDescriptor",
+    "cudnnCreateConvolutionDescriptor", "cudnnSetFilter4dDescriptor",
+    "cudnnSetConvolution2dDescriptor", "cudnnSetConvolutionMathType", DIMENSIONS, "create output", "set output", WORKSPACE, ALLOC,
+];
+const DISPATCH: &[&str] = &[FORWARD, WAIT, FREE];
+const RELEASE: &[(&str, &str)] = &[
+    ("create output", "destroy output"),
+    ("cudnnCreateConvolutionDescriptor", "cudnnDestroyConvolutionDescriptor"),
+    ("cudnnCreateFilterDescriptor", "cudnnDestroyFilterDescriptor"),
+    ("create input", "destroy input"),
+];
+
+// Only the recording test uses these callbacks. Invalid ABI arguments yield a status,
+// so even a planted fault fails at a Rust assertion outside the foreign call.
+/// The calls that the stand-in library got, and what it should answer.
+struct Recording {
+    calls: Vec<&'static str>,
+    failures: [&'static str; 2],
+    dimensions: [c_int; 4],
+    workspace: usize,
+}
+
+static RECORDING: Mutex<Recording> = Mutex::new(Recording {
+    calls: Vec::new(), failures: [""; 2], dimensions: OUTPUT, workspace: SCRATCH,
+});
+
+/// Adds a call and returns the status it should have. Wrong arguments give 91.
+fn record(call: &'static str, valid: bool) -> c_int {
+    let mut state = RECORDING.lock().unwrap();
+    state.calls.push(call);
+    if !valid { 91 } else if state.failures[0] == call { 10 } else if state.failures[1] == call { 11 } else { 0 }
+}
+
+/// Forgets the calls and sets the next answers.
+fn reset(failures: [&'static str; 2], dimensions: [c_int; 4], workspace: usize) {
+    *RECORDING.lock().unwrap() = Recording { calls: Vec::new(), failures, dimensions, workspace };
+}
+
+/// Checks which calls were made, and in what order.
+fn trace(expected: &[&str]) {
+    let calls = RECORDING.lock().unwrap().calls.clone();
+    assert_eq!(calls.as_slice(), expected);
+}
+
+macro_rules! factory {
+    ($create:ident, $destroy:ident, $id:literal, $creation:literal, $destruction:literal) => {
+        unsafe extern "system" fn $create(out: *mut Handle) -> c_int {
+            // SAFETY: the constructor supplies a writable handle slot.
+            unsafe { make(out, $id, $creation) }
+        }
+        unsafe extern "system" fn $destroy(handle: Handle) -> c_int {
+            record($destruction, handle as usize == $id)
+        }
+    };
+}
+
+/// Records the creation of a handle and gives it this number.
+unsafe fn make(out: *mut Handle, id: usize, call: &'static str) -> c_int {
+    let code = record(call, !out.is_null());
+    if code == 0 {
+        // SAFETY: the caller supplies a handle slot, and the stub IDs are only compared.
+        unsafe { *out = id as Handle };
+    }
+    code
+}
+
+factory!(create, destroy, 1, "cudnnCreate", "cudnnDestroy");
+factory!(create_filter, destroy_filter, 3, "cudnnCreateFilterDescriptor", "cudnnDestroyFilterDescriptor");
+factory!(create_conv, destroy_conv, 4, "cudnnCreateConvolutionDescriptor", "cudnnDestroyConvolutionDescriptor");
+
+/// Stands in for the creation of a tensor descriptor.
+unsafe extern "system" fn create_tensor(out: *mut Handle) -> c_int {
+    let for_output = RECORDING.lock().unwrap().calls.contains(&DIMENSIONS);
+    let (id, call) = if for_output { (5, "create output") } else { (2, "create input") };
+    // SAFETY: the constructor supplies a writable handle slot.
+    unsafe { make(out, id, call) }
+}
+
+/// Stands in for the destruction of a tensor descriptor.
+unsafe extern "system" fn destroy_tensor(tensor: Handle) -> c_int {
+    if tensor as usize == 5 { record("destroy output", true) } else { record("destroy input", tensor as usize == 2) }
+}
+
+/// Stands in for the description of a tensor.
+unsafe extern "system" fn set_tensor(
+    tensor: Handle, format: c_int, dtype: c_int, n: c_int, c: c_int, h: c_int, w: c_int,
+) -> c_int {
+    let dims = [n, c, h, w];
+    let packed = format == 0 && dtype == 0;
+    if tensor as usize == 5 {
+        record("set output", packed && dims == OUTPUT)
+    } else {
+        record("set input", packed && tensor as usize == 2 && dims == [2, 2, 6, 9])
+    }
+}
+
+/// Stands in for the description of the filter.
+unsafe extern "system" fn set_filter(
+    filter: Handle, dtype: c_int, format: c_int, k: c_int, c: c_int, r: c_int, s: c_int,
+) -> c_int {
+    record("cudnnSetFilter4dDescriptor", filter as usize == 3 && [dtype, format, k, c, r, s] == [0, 0, 3, 2, 2, 3])
+}
+
+/// Stands in for the description of the convolution.
+unsafe extern "system" fn set_conv(
+    conv: Handle, ph: c_int, pw: c_int, sh: c_int, sw: c_int, dh: c_int, dw: c_int, mode: c_int, dtype: c_int,
+) -> c_int {
+    record("cudnnSetConvolution2dDescriptor", conv as usize == 4
+        && [ph, pw, sh, sw, dh, dw, mode, dtype] == [1, 2, 2, 3, 2, 1, 1, 0])
+}
+
+/// Stands in for the choice of the kernels' arithmetic, which must rule out TF32.
+unsafe extern "system" fn set_math_type(conv: Handle, math: c_int) -> c_int {
+    record("cudnnSetConvolutionMathType", conv as usize == 4 && math == 3)
+}
+
+/// Stands in for the question about the output's dimensions.
+unsafe extern "system" fn dimensions(
+    conv: Handle, x: Handle, w: Handle, n: *mut c_int, c: *mut c_int, h: *mut c_int, width: *mut c_int,
+) -> c_int {
+    let slots = [n, c, h, width];
+    let valid = [conv as usize, x as usize, w as usize] == [4, 2, 3] && slots.iter().all(|slot| !slot.is_null());
+    let code = record(DIMENSIONS, valid);
+    if code == 0 {
+        let [n_value, c_value, h_value, w_value] = RECORDING.lock().unwrap().dimensions;
+        // SAFETY: the call supplies these four writable output slots.
+        unsafe { *n = n_value; *c = c_value; *h = h_value; *width = w_value; }
+    }
+    code
+}
+
+/// Stands in for the question about the workspace's size.
+unsafe extern "system" fn workspace_size(
+    handle: Handle, x: Handle, w: Handle, conv: Handle, y: Handle, algorithm: c_int, bytes: *mut usize,
+) -> c_int {
+    let valid = [handle as usize, x as usize, w as usize, conv as usize, y as usize] == [1, 2, 3, 4, 5]
+        && algorithm == 0 && !bytes.is_null();
+    let code = record(WORKSPACE, valid);
+    if code == 0 {
+        // SAFETY: the call supplies a writable workspace size slot.
+        unsafe { *bytes = RECORDING.lock().unwrap().workspace };
+    }
+    code
+}
+
+/// Stands in for the convolution itself and checks its arguments.
+unsafe extern "system" fn forward(
+    handle: Handle, alpha: *const c_void, x: Handle, input: *const c_void,
+    w: Handle, filter: *const c_void, conv: Handle, algorithm: c_int,
+    workspace: *mut c_void, bytes: usize, beta: *const c_void, y: Handle, output: *mut c_void,
+) -> c_int {
+    let provided = RECORDING.lock().unwrap().workspace;
+    let valid = [handle as usize, x as usize, w as usize, conv as usize, y as usize] == [1, 2, 3, 4, 5]
+        && [input as usize, filter as usize, output as usize] == [864 * 1024, 144 * 1024, 288 * 1024]
+        && algorithm == 0 && bytes == provided && workspace as usize == provided * 1024
+        && !alpha.is_null() && !beta.is_null();
+    // SAFETY: non-null scalars passed by the adapter point to live FP32 values.
+    record(FORWARD, valid && unsafe { *alpha.cast::<f32>() == 1.0 && *beta.cast::<f32>() == 0.0 })
+}
+
+/// Finds the stand-in for a cuDNN function by its name.
+fn symbol(_: Handle, name: &str) -> Handle {
+    macro_rules! pointer {
+        ($ty:ty, $function:ident) => {{
+            // SAFETY: each matching export is represented by a typed system-ABI pointer.
+            unsafe { std::mem::transmute::<$ty, Handle>($function) }
+        }};
+    }
+    match name {
+        "cudnnCreate" => pointer!(Create, create),
+        "cudnnDestroy" => pointer!(Destroy, destroy),
+        "cudnnCreateTensorDescriptor" => pointer!(Create, create_tensor),
+        "cudnnDestroyTensorDescriptor" => pointer!(Destroy, destroy_tensor),
+        "cudnnCreateFilterDescriptor" => pointer!(Create, create_filter),
+        "cudnnDestroyFilterDescriptor" => pointer!(Destroy, destroy_filter),
+        "cudnnCreateConvolutionDescriptor" => pointer!(Create, create_conv),
+        "cudnnDestroyConvolutionDescriptor" => pointer!(Destroy, destroy_conv),
+        "cudnnSetTensor4dDescriptor" => pointer!(Set4d, set_tensor),
+        "cudnnSetFilter4dDescriptor" => pointer!(Set4d, set_filter),
+        "cudnnSetConvolution2dDescriptor" => pointer!(SetConvolution, set_conv),
+        "cudnnSetConvolutionMathType" => pointer!(SetMathType, set_math_type),
+        DIMENSIONS => pointer!(OutputDimensions, dimensions),
+        WORKSPACE => pointer!(WorkspaceSize, workspace_size),
+        FORWARD => pointer!(Forward, forward),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Stands in for the switch to the GPU's context.
+unsafe extern "system" fn enter(context: Handle) -> c_int {
+    record(ENTER, context as usize == 9)
+}
+
+/// Stands in for the allocation of device memory.
+unsafe extern "system" fn allocate(out: *mut Address, bytes: usize) -> c_int {
+    let code = if bytes == SCRATCH { record(ALLOC, !out.is_null()) } else { 0 };
+    if code == 0 {
+        let Some(address) = (bytes as u64).checked_mul(1024) else { return 91 };
+        // SAFETY: CUDA is given a writable address slot. The tests never dereference device addresses.
+        unsafe { *out = address };
+    }
+    code
+}
+
+/// Stands in for the wait until the GPU is done.
+unsafe extern "system" fn wait() -> c_int { record(WAIT, true) }
+
+/// Stands in for the release of device memory.
+unsafe extern "system" fn free(address: Address) -> c_int {
+    if address == SCRATCH as u64 * 1024 { record(FREE, true) } else { 0 }
+}
+
+/// The convolution that the stand-in library expects.
+fn shape() -> Conv2dShape {
+    Conv2dShape::new(INPUT, FILTER, PADDING, STRIDE, DILATION).unwrap()
+}
+
+/// The calls that must happen when this step fails: the setup up to it, then the cleanup.
+fn expected_trace(failure: &str, workspace: bool) -> Vec<&'static str> {
+    let complete_setup = if workspace { SETUP } else { &SETUP[..SETUP.len() - 1] };
+    let failed_at = complete_setup.iter().position(|&call| call == failure);
+    let acquired = &complete_setup[..failed_at.unwrap_or(complete_setup.len())];
+    let mut expected = acquired.to_vec();
+    if let Some(at) = failed_at {
+        expected.push(complete_setup[at]);
+    } else {
+        expected.extend_from_slice(if workspace { DISPATCH } else { &DISPATCH[..2] });
+    }
+    for &(created, destroyed) in RELEASE {
+        if acquired.contains(&created) {
+            expected.push(destroyed);
+        }
+    }
+    expected
+}
+
+/// Whether the error names the step that failed.
+fn failure_matches(error: Result<(), Error>, step: &str) -> bool {
+    match step {
+        ENTER | ALLOC | WAIT | FREE => matches!(error, Err(Error::Driver { call, code: 10 }) if call == step),
+        "create input" | "create output" => matches!(error, Err(Error::Dnn { call: "cudnnCreateTensorDescriptor", code: 10 })),
+        "set input" | "set output" => matches!(error, Err(Error::Dnn { call: "cudnnSetTensor4dDescriptor", code: 10 })),
+        "destroy input" | "destroy output" => matches!(error, Err(Error::Dnn { call: "cudnnDestroyTensorDescriptor", code: 10 })),
+        _ => matches!(error, Err(Error::Dnn { call, code: 10 }) if call == step),
+    }
+}
+
+#[test]
+fn convolution_checks_arguments_and_cleans_up_in_order() {
+    let mut api = Api::stub();
+    api.context_set_current = enter;
+    api.memory_allocate = allocate;
+    api.context_synchronize = wait;
+    api.memory_free = free;
+    let gpu = Gpu { api, device: 0, context: 9usize as Handle };
+    let other = Gpu { api: Api::stub(), device: 1, context: 8usize as Handle };
+    // SAFETY: the stub's non-null exports have the matching system ABI.
+    let library = || unsafe { Library::stub(Vendor::Dnn, symbol) };
+    reset([ENTER, ""], OUTPUT, SCRATCH);
+    assert!(failure_matches(gpu.dnn_with_library(library()).map(|_| ()), ENTER));
+    trace(&[ENTER]);
+    reset(["cudnnCreate", ""], OUTPUT, SCRATCH);
+    assert!(failure_matches(gpu.dnn_with_library(library()).map(|_| ()), "cudnnCreate"));
+    trace(&[ENTER, "cudnnCreate"]);
+    reset([""; 2], OUTPUT, SCRATCH);
+    let dnn = gpu.dnn_with_library(library()).unwrap();
+    trace(&[ENTER, "cudnnCreate"]);
+
+    let shape = shape();
+    let (x_len, w_len, y_len) = (shape.input().elements(), shape.filter().elements(), shape.output().elements());
+    let input = gpu.buffer::<f32>(x_len).unwrap();
+    let filter = gpu.buffer::<f32>(w_len).unwrap();
+    let mut output = gpu.buffer::<f32>(y_len).unwrap();
+    let foreign_input = other.buffer::<f32>(x_len).unwrap();
+    let foreign_filter = other.buffer::<f32>(w_len).unwrap();
+    let mut foreign_output = other.buffer::<f32>(y_len).unwrap();
+    reset([""; 2], OUTPUT, SCRATCH);
+    assert!(matches!(dnn.convolve(&shape, &foreign_input, &filter, &mut output), Err(Error::WrongContext)));
+    assert!(matches!(dnn.convolve(&shape, &input, &foreign_filter, &mut output), Err(Error::WrongContext)));
+    assert!(matches!(dnn.convolve(&shape, &input, &filter, &mut foreign_output), Err(Error::WrongContext)));
+    trace(&[]);
+    for (x, w, y) in [(x_len - 1, w_len - 1, y_len - 1), (x_len + 1, w_len + 1, y_len + 1)] {
+        let bad_input = gpu.buffer::<f32>(x).unwrap();
+        let bad_filter = gpu.buffer::<f32>(w).unwrap();
+        let mut bad_output = gpu.buffer::<f32>(y).unwrap();
+        reset([""; 2], OUTPUT, SCRATCH);
+        assert!(matches!(dnn.convolve(&shape, &bad_input, &filter, &mut output), Err(Error::Lengths { .. })));
+        assert!(matches!(dnn.convolve(&shape, &input, &bad_filter, &mut output), Err(Error::Lengths { .. })));
+        assert!(matches!(dnn.convolve(&shape, &input, &filter, &mut bad_output), Err(Error::Lengths { .. })));
+        trace(&[]);
+    }
+    if let Ok(huge) = Conv2dShape::new([3, 1, 32768, 32768], [1; 4], [0; 2], [32768; 2], [1; 2]) {
+        reset([""; 2], OUTPUT, SCRATCH);
+        assert!(matches!(dnn.convolve(&huge, &input, &filter, &mut output), Err(Error::TooLarge)));
+        trace(&[]);
+    }
+
+    for bytes in [SCRATCH, 0] {
+        reset([""; 2], OUTPUT, bytes);
+        dnn.convolve(&shape, &input, &filter, &mut output).unwrap();
+        trace(&expected_trace("", bytes != 0));
+    }
+    for failure in SETUP.iter().chain(DISPATCH).copied().chain(RELEASE.iter().map(|&(_, close)| close)) {
+        reset([failure, ""], OUTPUT, SCRATCH);
+        let called = dnn.convolve(&shape, &input, &filter, &mut output);
+        assert!(failure_matches(called, failure), "{failure}");
+        trace(&expected_trace(failure, true));
+    }
+    for (first_failure, later_failure) in [(FORWARD, WAIT), (WAIT, FREE), (FREE, "destroy output")] {
+        reset([first_failure, later_failure], OUTPUT, SCRATCH);
+        assert!(failure_matches(dnn.convolve(&shape, &input, &filter, &mut output), first_failure));
+        trace(&expected_trace("", true));
+    }
+
+    reset([""; 2], [2, 3, 3, 5], SCRATCH);
+    let wrong = dnn.convolve(&shape, &input, &filter, &mut output);
+    assert!(matches!(wrong, Err(Error::DnnOutputDimensions { expected: OUTPUT, actual: [2, 3, 3, 5] })));
+    trace(&expected_trace(DIMENSIONS, true));
+
+    reset([""; 2], OUTPUT, usize::MAX);
+    assert!(matches!(dnn.convolve(&shape, &input, &filter, &mut output), Err(Error::TooLarge)));
+    trace(&expected_trace(WORKSPACE, true));
+
+    reset(["cudnnDestroy", ""], OUTPUT, SCRATCH);
+    drop(dnn);
+    trace(&[ENTER, "cudnnDestroy"]);
+}
+
+#[test]
+fn cudnn_loading_is_independent_of_cublas() {
+    let missing = Vendor::Dnn.open(|name| {
+        assert_eq!(name.to_bytes(), b"libcudnn.so.9");
+        None
+    });
+    assert!(matches!(missing, Err(Error::NoDnn)));
+    assert!(matches!(Vendor::Blas.open(|_| None), Err(Error::NoBlas)));
+
+    let gpu = Gpu { api: Api::stub(), device: 0, context: std::ptr::null_mut() };
+    // SAFETY: the stubs return typed system-ABI pointers for their respective exports.
+    let dnn = unsafe { Library::stub(Vendor::Dnn, |library, name| {
+        if name == FORWARD { std::ptr::null_mut() } else { symbol(library, name) }
+    }) };
+    assert!(matches!(gpu.dnn_with_library(dnn), Err(Error::DnnSymbol(FORWARD))));
+    let blas = unsafe { Library::stub(Vendor::Blas, blas_stub_symbol) };
+    assert!(gpu.blas_with_library(blas).is_ok());
+}
+
+/// The cross-correlation in `f64`, straight from its definition.
+fn reference(shape: &Conv2dShape, input: &[f32], filter: &[f32]) -> Vec<f64> {
+    let [_, channels, height, width] = shape.input().dimensions();
+    let [filters, _, rows, columns] = shape.filter().dimensions();
+    let [_, _, out_height, out_width] = shape.output().dimensions();
+    let [ph, pw] = shape.padding();
+    let [sh, sw] = shape.stride();
+    let [dh, dw] = shape.dilation();
+    let mut output = Vec::new();
+    let plane = out_height * out_width;
+    for at in 0..shape.output().elements() {
+        let (batch, k) = (at / plane / filters, at / plane % filters);
+        let (y, x) = (at / out_width % out_height, at % out_width);
+        let mut value = 0.0f64;
+        for c in 0..channels {
+            for r in 0..rows {
+                for s in 0..columns {
+                    let iy = y * sh + r * dh;
+                    let ix = x * sw + s * dw;
+                    if iy >= ph && iy - ph < height && ix >= pw && ix - pw < width {
+                        let pixel = ((batch * channels + c) * height + iy - ph) * width + ix - pw;
+                        let tap = ((k * channels + c) * rows + r) * columns + s;
+                        value += f64::from(input[pixel]) * f64::from(filter[tap]);
+                    }
+                }
+            }
+        }
+        output.push(value);
+    }
+    output
+}
+
+#[test]
+fn cudnn_matches_host_cross_correlation() {
+    let required = std::env::var("RATTLE_GPU_REQUIRE_DNN").as_deref() == Ok("1");
+    let Some(gpu) = first() else {
+        assert!(!required, "cuDNN needs a GPU");
+        return;
+    };
+    let dnn = match gpu.dnn() {
+        Err(Error::NoDnn) if !required => {
+            eprintln!("no cuDNN here: no convolution was run");
+            return;
+        }
+        other => other.unwrap(),
+    };
+    let shape = shape();
+    // Each input is an integer times 1 + 2^-12, which FP32 holds exactly and TF32 rounds.
+    let input: Vec<f32> = (0..shape.input().elements()).map(|i| ((i % 11) as f32 - 5.0) * 1.000244140625).collect();
+    let filter: Vec<f32> = (0..shape.filter().elements()).map(|i| (i % 7) as f32 - 2.0).collect();
+    let expected = reference(&shape, &input, &filter);
+    let input = gpu.buffer_from(&input).unwrap();
+    let filter = gpu.buffer_from(&filter).unwrap();
+    let mut actual = vec![f32::NAN; shape.output().elements()];
+    let mut output = gpu.buffer_from(&actual).unwrap();
+    dnn.convolve(&shape, &input, &filter, &mut output).unwrap();
+    output.read(&mut actual).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (&value, &wanted) in actual.iter().zip(&expected) {
+        // Integers times 1 + 2^-12 make every product and sum exactly representable in FP32.
+        assert_eq!(f64::from(value), wanted);
+    }
+}

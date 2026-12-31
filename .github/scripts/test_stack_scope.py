@@ -232,7 +232,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("          stack/test.sh $CRATES\n", job)
         self.assertNotIn("continue-on-error", job)
         # A new compiler, or a new way to fetch it, is tried on the stack by the pull request that brings it.
-        self.assertIn(r"rattle_compiler)\.py$|\.github/rattle-compiler\.json$|rattle/bazel/harness/)')", text)
+        self.assertIn(r"rattle_compiler|subjects)\.py$|\.github/rattle-compiler\.json$|rattle/bazel/harness/)')", text)
         self.assertRegex(text.split("\n  ci-ok:\n")[1], r"needs: \[.*\bstack-rattle\b.*\]")
 
     def test_antt_yml_feeds_the_stack_job_from_the_scope(self):

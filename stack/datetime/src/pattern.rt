@@ -25,7 +25,7 @@
 
 use crate::calendar::{Date, Weekday};
 use crate::zone::Offset;
-use crate::DateTime;
+use crate::{push_digits, DateTime};
 
 /// The abbreviated and full names used by a pattern, in that order.
 pub struct Words<'a> {
@@ -186,14 +186,15 @@ pub fn format_with(time: DateTime, pattern: &str, words: &Words) -> Option<Strin
         match token {
             Token::Text(literal) => out.push_str(literal),
             Token::Field(field) => match field {
-                Field::Year => out.push_str(&format!("{:04}", date.year())),
-                Field::Month => out.push_str(&format!("{:02}", date.month())),
-                Field::Day => out.push_str(&format!("{:02}", date.day())),
-                Field::Hour => out.push_str(&format!("{:02}", hour)),
-                Field::Minute => out.push_str(&format!("{:02}", minute)),
-                Field::Second => out.push_str(&format!("{:02}", second)),
+                Field::Year => push_digits(&mut out, date.year() as u32, 1000),
+                Field::Month => push_digits(&mut out, date.month(), 10),
+                Field::Day => push_digits(&mut out, date.day(), 10),
+                Field::Hour => push_digits(&mut out, hour, 10),
+                Field::Minute => push_digits(&mut out, minute, 10),
+                Field::Second => push_digits(&mut out, second, 10),
                 Field::Fraction => {
-                    let digits = format!("{:09}", time.nanos());
+                    let mut digits = String::with_capacity(9);
+                    push_digits(&mut digits, time.nanos(), 100_000_000);
                     let trimmed = digits.trim_end_matches('0');
                     out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
                 }
@@ -212,19 +213,17 @@ pub fn format_with(time: DateTime, pattern: &str, words: &Words) -> Option<Strin
 
 /// `Z` for UTC, otherwise `±hh:mm`. The seconds of an offset are dropped,
 /// as `DateTime::rfc3339` does, so convert to UTC first to keep the instant.
-fn push_offset(out: &mut String, offset: Offset) {
+pub(crate) fn push_offset(out: &mut String, offset: Offset) {
     let seconds = offset.seconds();
     if seconds == 0 {
         out.push('Z');
         return;
     }
-    let minutes = seconds.abs() / 60;
-    out.push_str(&format!(
-        "{}{:02}:{:02}",
-        if seconds < 0 { '-' } else { '+' },
-        minutes / 60,
-        minutes % 60
-    ));
+    let minutes = seconds.unsigned_abs() / 60;
+    out.push(if seconds < 0 { '-' } else { '+' });
+    push_digits(out, minutes / 60, 10);
+    out.push(':');
+    push_digits(out, minutes % 60, 10);
 }
 
 /// The `DateTime` that `text` says by `pattern`, or `None` if the pattern

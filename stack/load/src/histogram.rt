@@ -1,0 +1,140 @@
+//! A histogram of latencies that keeps every percentile within 0.1%.
+//!
+//! Owns: `Histogram`. Never absorbs: timing a request, which is `run.rt`.
+//!
+//! The idea is HdrHistogram's (<https://hdrhistogram.org/>, Gil Tene): a value
+//! is not stored, only the count of its bucket. The first 2048 values each have
+//! a bucket of their own. After that each doubling of the value is cut into
+//! 1024 equal buckets, so a bucket is never wider than 1/1024 (0.098%) of the
+//! values in it, from one nanosecond to hours, in a few thousand counters
+//! that grow only as far as the largest value seen.
+//!
+//! The properties it keeps, tested in `tests.rt`: `count`, `min`, `max` and
+//! `mean` are exact; a percentile is the smallest bucket top that holds at
+//! least that share of the values, so for values under 2048 it is exact, for
+//! larger ones it is above the true value by at most 0.1%, and it never
+//! passes `max`; `value_at_percentile(100.0)` is `max`; a percentile whose
+//! rank is a whole number (99.9 of 1000 values is the 999th) picks that value
+//! and not the next, whatever the float error; `merge` gives the histogram of
+//! both sets of values.
+
+const HALF_BITS: u32 = 10;
+const HALF: u64 = 1 << HALF_BITS;
+/// Values below this have a bucket each.
+const EXACT: u64 = 2 * HALF;
+
+/// The bucket of `value`.
+fn index_of(value: u64) -> usize {
+    if value < EXACT {
+        return value as usize;
+    }
+    let shift = u64::from(64 - value.leading_zeros() - (HALF_BITS + 1));
+    (shift * HALF + (value >> shift)) as usize
+}
+
+/// The lowest and highest value that share bucket `index`.
+fn bounds(index: usize) -> (u64, u64) {
+    let index = index as u64;
+    if index < EXACT {
+        return (index, index);
+    }
+    let shift = index / HALF - 1;
+    let low = (index - shift * HALF) << shift;
+    (low, low + ((1 << shift) - 1))
+}
+
+/// Counts of latencies in nanoseconds, in buckets as narrow as the module doc says.
+#[derive(Clone, Debug, Default)]
+pub struct Histogram {
+    counts: Vec<u64>,
+    count: u64,
+    sum: u128,
+    min: u64,
+    max: u64,
+}
+
+impl Histogram {
+    /// A histogram with no values.
+    pub fn new() -> Histogram {
+        Histogram::default()
+    }
+
+    /// Records one value, in whatever unit the caller uses (nanoseconds here).
+    pub fn record(&mut self, value: u64) {
+        let index = index_of(value);
+        if index >= self.counts.len() {
+            self.counts.resize(index + 1, 0);
+        }
+        self.counts[index] += 1;
+        self.min = if self.count == 0 { value } else { self.min.min(value) };
+        self.max = self.max.max(value);
+        self.count += 1;
+        self.sum += u128::from(value);
+    }
+
+    /// How many values were recorded.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The smallest value recorded, 0 when there is none.
+    pub fn min(&self) -> u64 {
+        self.min
+    }
+
+    /// The largest value recorded, 0 when there is none.
+    pub fn max(&self) -> u64 {
+        self.max
+    }
+
+    /// The mean of the recorded values, or 0 if there are none.
+    pub fn mean(&self) -> f64 {
+        if self.count == 0 { 0.0 } else { self.sum as f64 / self.count as f64 }
+    }
+
+    /// The value below which `percent` (0 to 100) of the values lie, 0 when there is none.
+    pub fn value_at_percentile(&self, percent: f64) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
+        // The rank is the number of values that must be at or below the answer. A float that
+        // is a hair over a whole number (99.9 / 100 * 1000 is 999.0000000000001) must not
+        // push it to the next value, so the product is shrunk by a part in 10^12 before it
+        // is rounded up.
+        let wanted = (percent.clamp(0.0, 100.0) / 100.0 * self.count as f64 * (1.0 - 1e-12)).ceil() as u64;
+        let rank = wanted.clamp(1, self.count);
+        let mut seen = 0;
+        for (index, &n) in self.counts.iter().enumerate() {
+            seen += n;
+            if seen >= rank {
+                return bounds(index).1.min(self.max);
+            }
+        }
+        self.max
+    }
+
+    /// Adds every value of `other`.
+    pub fn merge(&mut self, other: &Histogram) {
+        if other.count == 0 {
+            return;
+        }
+        if other.counts.len() > self.counts.len() {
+            self.counts.resize(other.counts.len(), 0);
+        }
+        for (mine, theirs) in self.counts.iter_mut().zip(&other.counts) {
+            *mine += theirs;
+        }
+        self.min = if self.count == 0 { other.min } else { self.min.min(other.min) };
+        self.max = self.max.max(other.max);
+        self.count += other.count;
+        self.sum += other.sum;
+    }
+}
+
+/// The bucket of a value and its limits, for the tests.
+#[cfg(test)]
+pub(crate) fn bucket(value: u64) -> (usize, u64, u64) {
+    let index = index_of(value);
+    let (low, high) = bounds(index);
+    (index, low, high)
+}

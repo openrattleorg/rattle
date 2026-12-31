@@ -295,6 +295,39 @@ function pack(type, event, target, encoder) {
     return bytes;
 }
 
+// Little-endian words: kind, child count (or call number for ANSWER), child
+// indices from root to target, then coordinates or payload bytes. A custom
+// event's name comes first, after its length. `write` lets `ui-web` allocate
+// directly in Wasm memory; otherwise a Uint8Array is returned, optionally
+// prefixed by `seq` for `ui-live`.
+function encodeEvent(type, path, event, {target, encoder = new TextEncoder(), draft, call, seq, write} = {}) {
+    const short = events.indexOf(type);
+    const custom = isCustomEvent(event);
+    const kind = call !== undefined ? ANSWER : short >= 0 && short < CUSTOM ? short : !custom && typed.has(type) ? typed.get(type)[0] : CUSTOM;
+    const text = kind === 1 ? draft ?? inputValue(target) : kind === 3 ? event?.key :
+        kind === CUSTOM || kind === ANSWER ? detailJson(event) : "";
+    const name = kind === CUSTOM ? encoder.encode(type) : null;
+    const payload = name ? concat(name, encoder.encode(text)) :
+        kind > CUSTOM && kind !== ANSWER ? pack(type, event, target, encoder) : encoder.encode(text ?? "");
+    const prefix = seq !== undefined ? 4 : 0;
+    const offset = prefix + 8 + 4 * path.length + (name ? 4 : 0);
+    const size = offset + (kind === 0 ? 8 : payload.length);
+    const input = write ? write(size) : new Uint8Array(size);
+    const words = new DataView(input.buffer, input.byteOffset, input.byteLength);
+    if (prefix) words.setUint32(0, seq, true);
+    words.setUint32(prefix, kind, true);
+    words.setUint32(prefix + 4, call ?? path.length, true);
+    path.forEach((child, i) => words.setUint32(prefix + 8 + 4 * i, child, true));
+    if (name) words.setUint32(offset - 4, name.length, true);
+    if (kind === 0) {
+        words.setInt32(offset, event?.clientX ?? 0, true);
+        words.setInt32(offset + 4, event?.clientY ?? 0, true);
+    } else {
+        input.set(payload, offset);
+    }
+    return input;
+}
+
 // The names after `data-on-` in a tree, an attribute object or a patch,
 // other than the events above, which the host always listens for.
 function customNames(value, found) {
@@ -501,30 +534,7 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
         if (!handled && call === undefined) return;
         let emitted = [], scripts = [];
         try {
-            // Little-endian words: kind, child count, child indices, then
-            // a pair of signed coordinates or the remaining UTF-8 bytes. A
-            // custom event's name comes first, after its length.
-            const short = events.indexOf(type);
-            const custom = isCustomEvent(event);
-            const kind = call !== undefined ? ANSWER : short >= 0 && short < CUSTOM ? short : !custom && typed.has(type) ? typed.get(type)[0] : CUSTOM;
-            const text = kind === 1 ? draft ?? inputValue(target) : kind === 3 ? event.key :
-                kind === CUSTOM || kind === ANSWER ? detailJson(event) : "";
-            const name = kind === CUSTOM ? encoder.encode(type) : null;
-            const payload = name ? concat(name, encoder.encode(text)) :
-                kind > CUSTOM && kind !== ANSWER ? pack(type, event, target, encoder) : encoder.encode(text ?? "");
-            const offset = 8 + 4 * path.length + (name ? 4 : 0);
-            const input = bytes(offset + (kind === 0 ? 8 : payload.length));
-            const words = new DataView(input.buffer, input.byteOffset, input.byteLength);
-            words.setUint32(0, kind, true);
-            words.setUint32(4, call ?? path.length, true);
-            path.reverse().forEach((child, i) => words.setUint32(8 + 4 * i, child, true));
-            if (name) words.setUint32(offset - 4, name.length, true);
-            if (kind === 0) {
-                words.setInt32(offset, event.clientX ?? 0, true);
-                words.setInt32(offset + 4, event.clientY ?? 0, true);
-            } else {
-                input.set(payload, offset);
-            }
+            encodeEvent(type, path.reverse(), event, {target, encoder, draft, call, write: bytes});
             tellTime();
             const [stop, prevent, patches, out = [], queued = [], wait] = frame(app.ui_event());
             emitted = out;
@@ -547,7 +557,7 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
                     }
                 }
                 // A refused edit can leave the model unchanged with no patches.
-                if (live && kind === 1 && host.contains(target)) syncField(target, pending, composing);
+                if (live && call === undefined && type === "input" && host.contains(target)) syncField(target, pending, composing);
             } finally {
                 applying = false;
             }
@@ -727,4 +737,4 @@ function concat(a, b) {
 const AsyncFunction = (async () => {}).constructor;
 
 // For a client that gets its frames from elsewhere, a socket say (`ui-live`).
-export {apply, build, childSpace, inputValue, syncField};
+export {apply, build, childSpace, encodeEvent, inputValue, syncField};

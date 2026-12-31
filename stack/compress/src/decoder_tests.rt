@@ -589,6 +589,8 @@ fn no_more_than_a_window_of_output_waits_inside() {
     assert_eq!(decoder.finish(), Ok(()));
 }
 
+/// Compares chunked and whole-buffer decoding on streams longer than the
+/// history window. Both return `TooLarge` when the limit is one byte short.
 #[test]
 fn a_long_stream_comes_back_through_small_pieces() {
     // Longer than the window, so the ring wraps: repeats that reach back
@@ -612,6 +614,8 @@ fn a_long_stream_comes_back_through_small_pieces() {
     }
 }
 
+/// An incomplete stored block is `Truncated` even if it would exceed the
+/// output limit. A complete one returns `TooLarge` with no block output.
 #[test]
 fn a_stored_block_over_the_limit_is_read_to_its_end_before_it_is_refused() {
     // Seven stored bytes with a limit of six. The old reader found the
@@ -635,6 +639,8 @@ fn a_stored_block_over_the_limit_is_read_to_its_end_before_it_is_refused() {
     assert_eq!(judge(Format::Deflate, &two[..two.len() - 1], 5, true), Err(Error::Truncated));
 }
 
+/// A repeat may reach the start of available history but cannot use bytes
+/// from an earlier gzip member.
 #[test]
 fn a_distance_reaches_the_window_and_not_the_member_before() {
     // Two members with the same DEFLATE stream, which repeats its first
@@ -659,6 +665,8 @@ fn a_distance_reaches_the_window_and_not_the_member_before() {
     assert_eq!(judge(Format::Deflate, &hex("4b4c0242000000000000000000"), 1, true), Err(Error::TooLarge));
 }
 
+/// A sync flush reaches a byte-aligned boundary after its output is
+/// drained, but does not end the stream.
 #[test]
 fn between_blocks_tells_the_end_of_a_sync_flush() {
     let (start, rest) = (hex(SYNC_START), hex(SYNC_REST));
@@ -703,6 +711,8 @@ fn between_blocks_tells_the_end_of_a_sync_flush() {
     assert!(decoder.is_done());
 }
 
+/// A one-byte result keeps little spare capacity, even with a large
+/// output limit or a long input that produces almost nothing.
 #[test]
 fn a_short_answer_does_not_keep_the_room_of_a_long_one() {
     // ws gives the vector it gets to its caller as the message, so a
@@ -734,6 +744,8 @@ fn made_fixed(stream: &str) -> (Vec<u8>, usize) {
     (output, inflater.made_fixed)
 }
 
+/// Consecutive fixed blocks reuse one table. The first fixed block after
+/// a dynamic one builds it again.
 #[test]
 fn the_fixed_codes_stay_until_a_dynamic_block() {
     // Six blocks with the fixed codes, of one letter each.

@@ -11,6 +11,10 @@ review**. The signatures match two examples of the Amazon S3 documentation,
 a signed `GET` and a presigned one. It was never run against a real store
 with an account.
 
+Temporary keys come with a session token: `Credentials::with_session_token`.
+It is sent and signed, also in a presigned URL, where everybody who has the URL
+can read it. Such a URL stops working when the keys expire.
+
 `Store::new` speaks `https://` and takes the roots to trust (`client::Roots`).
 `Store::plain_http` is the one way to plain `http://`: use it for a server on
 this machine or a private network, never across the internet.

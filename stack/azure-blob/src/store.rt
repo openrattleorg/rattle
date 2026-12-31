@@ -1,0 +1,267 @@
+//! The operations on the blobs of one container.
+//!
+//! A blob's address is the endpoint, the container and the name. The endpoint
+//! is the account's `BlobEndpoint`, which for the Azurite emulator has the
+//! account as a path: `http://127.0.0.1:10000/devstoreaccount1`.
+//!
+//! An `https://` endpoint is reached over TLS 1.3 by `client`, which needs the
+//! roots to trust in `Options.tls`. `http://` is taken for a loopback host
+//! only (`localhost`, `127.0.0.0/8` or `[::1]`), so that a signed request
+//! never crosses a network in the clear.
+//!
+//! Before anything is sent, a container name is checked against what the
+//! service allows, and a blob name must be at most `MAX_NAME` bytes, with no
+//! control character and no empty, `.` or `..` segment, which a server or a
+//! proxy may resolve into another blob. Other bytes are percent-encoded.
+
+use crate::error::{Error, ServerError};
+use crate::shared_key::{self, Key};
+use crate::{VERSION, sas};
+use client::request::Request;
+use client::url::Url;
+use client::{Options, Response};
+use datetime::DateTime;
+use datetime::zone::Offset;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// The longest blob name, in bytes. The service's limit is 1024 characters.
+pub const MAX_NAME: usize = 1024;
+
+/// The largest body that `put` sends, the same as `client`'s default limit
+/// on the body of an answer.
+pub const MAX_BODY: usize = 10 * 1024 * 1024;
+
+/// How much of the body of a refusal is read for its code.
+pub const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// The longest that a link lasts, in seconds: seven days.
+pub const MAX_LINK: u32 = 7 * 24 * 60 * 60;
+
+/// The last second of the year 9999.
+const LAST: i64 = 253_402_300_799;
+
+/// Where the blobs are and who asks.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// `https://`, or `http://` for a loopback host, then the host, and a
+    /// path if the account is part of it.
+    pub endpoint: String,
+    pub account: String,
+    pub key: Key,
+    pub container: String,
+}
+
+/// A client for one container.
+#[derive(Debug)]
+pub struct Store {
+    config: Config,
+    /// The path of the endpoint, without a trailing slash.
+    base: String,
+    options: Options,
+}
+
+impl Store {
+    /// A client for the container that `config` names, with the default options of `client`. An endpoint, account or
+    /// container that the service would not take is refused here, before anything is sent.
+    pub fn new(config: Config) -> Result<Store, Error> {
+        Store::with_options(config, Options::default())
+    }
+
+    /// The same with options of `client`: the roots to trust, the time limit and the size limit.
+    pub fn with_options(mut config: Config, options: Options) -> Result<Store, Error> {
+        while config.endpoint.ends_with('/') {
+            config.endpoint.pop();
+        }
+        let endpoint = &config.endpoint;
+        let after = endpoint
+            .strip_prefix("http://")
+            .or_else(|| endpoint.strip_prefix("https://"))
+            .ok_or(Error::BadConfig("the endpoint is not an http or https URL"))?;
+        if after.is_empty() || after.starts_with('/') {
+            return Err(Error::BadConfig("the endpoint has no host"));
+        }
+        if !after.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:/[]".contains(&b)) {
+            return Err(Error::BadConfig("the endpoint has a query or a byte that a host and path don't"));
+        }
+        let url = Url::parse(endpoint).map_err(|_| Error::BadConfig("the endpoint is not a valid URL"))?;
+        if !url.secure && !is_loopback(&url.host) {
+            return Err(Error::BadConfig("an http:// endpoint is for a loopback host only; use https://"));
+        }
+        let base = after.find('/').map_or(String::new(), |at| after[at..].to_string());
+        let account = &config.account;
+        if !(3..=24).contains(&account.len()) || !account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return Err(Error::BadConfig("an account name is 3 to 24 lowercase letters and digits"));
+        }
+        check_container(&config.container)?;
+        Ok(Store { config, base, options })
+    }
+
+    /// The path of a blob, percent-encoded.
+    fn path(&self, blob: &str) -> Result<String, Error> {
+        check_blob(blob)?;
+        Ok(format!("{}/{}/{}", self.base, self.config.container, encode(blob, true)))
+    }
+
+    /// Signs and sends one request. `now` is in seconds since 1970.
+    fn send(&self, method: &str, blob: &str, body: &[u8], content_type: &str, now: i64) -> Result<Response, Error> {
+        let path = self.path(blob)?;
+        check_time(now)?;
+        let date = datetime::http::format(now);
+        let mut ms_headers = vec![("x-ms-date", date.as_str()), ("x-ms-version", VERSION)];
+        if method == "PUT" {
+            ms_headers.push(("x-ms-blob-type", "BlockBlob"));
+        }
+        let signed = shared_key::string_to_sign(
+            &self.config.account,
+            &shared_key::Request {
+                method,
+                path: &path,
+                query: &[],
+                length: body.len(),
+                content_type,
+                ms_headers: &ms_headers,
+            },
+        );
+        let authorization = format!("SharedKey {}:{}", self.config.account, self.config.key.sign(&signed));
+
+        // The endpoint ends with the base path, which `path` starts with.
+        let url = format!("{}{}", &self.config.endpoint[..self.config.endpoint.len() - self.base.len()], path);
+        let mut request = Request::new(method, &url).map_err(|_| Error::Client("the URL is not valid"))?.body(body);
+        ms_headers.push(("Authorization", &authorization));
+        if !content_type.is_empty() {
+            ms_headers.push(("Content-Type", content_type));
+        }
+        for (name, value) in ms_headers {
+            request = request.header(name, value).map_err(|_| Error::BadContentType)?;
+        }
+
+        let response = client::send(&request, &self.options).map_err(|e| {
+            Error::Client(match e {
+                // Such as: an https:// URL needs `Options.tls`.
+                client::Error::BadUrl(why) => why,
+                client::Error::BadRequest(_) => "the request is not valid",
+                client::Error::Connect(_) => "could not connect",
+                client::Error::Timeout => "timed out",
+                client::Error::Io(_) => "the connection failed",
+                client::Error::Malformed(_) => "the answer is malformed",
+                client::Error::TooLarge(_) => "the answer is too large",
+                client::Error::Tls(_) => "the connection could not be secured",
+            })
+        })?;
+        if (200..300).contains(&response.status) { Ok(response) } else { Err(refusal(&response)) }
+    }
+
+    /// The bytes of a blob.
+    pub fn get(&self, blob: &str, now: i64) -> Result<Vec<u8>, Error> {
+        Ok(self.send("GET", blob, b"", "", now)?.body)
+    }
+
+    /// Writes a block blob, in place of the one that was there.
+    pub fn put(&self, blob: &str, body: &[u8], content_type: &str, now: i64) -> Result<(), Error> {
+        if body.len() > MAX_BODY {
+            return Err(Error::TooLarge("the body of a blob"));
+        }
+        // It would be sent untouched, so what is signed has to be what a
+        // server reads: it takes away the blanks around a value.
+        if content_type.trim() != content_type || !content_type.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return Err(Error::BadContentType);
+        }
+        self.send("PUT", blob, body, content_type, now)?;
+        Ok(())
+    }
+
+    /// The headers of a blob, such as `Content-Length` and `ETag`.
+    pub fn head(&self, blob: &str, now: i64) -> Result<Vec<(String, String)>, Error> {
+        Ok(self.send("HEAD", blob, b"", "", now)?.headers)
+    }
+
+    /// Deletes a blob. A blob that is not there is an error of the service.
+    pub fn delete(&self, blob: &str, now: i64) -> Result<(), Error> {
+        self.send("DELETE", blob, b"", "", now)?;
+        Ok(())
+    }
+
+    /// A link that lets whoever holds it read one blob for `seconds`, from 1
+    /// to `MAX_LINK`, after `now`. With an `https` endpoint, the service
+    /// refuses it over plain HTTP.
+    pub fn link(&self, blob: &str, now: i64, seconds: u32) -> Result<String, Error> {
+        let path = self.path(blob)?;
+        if !(1..=MAX_LINK).contains(&seconds) {
+            return Err(Error::BadTime("a link lasts 1 second to 7 days"));
+        }
+        check_time(now)?;
+        let end = now + i64::from(seconds);
+        check_time(end)?;
+        let expiry = DateTime::from_unix(end, 0, Offset::UTC).ok_or(Error::BadTime("after the year 9999"))?.rfc3339();
+        let protocol = if self.config.endpoint.starts_with("https://") { "https" } else { "" };
+        let query = sas::query(&self.config.key, &self.config.account, &self.config.container, blob, &expiry, protocol);
+        let host = &self.config.endpoint[..self.config.endpoint.len() - self.base.len()];
+        Ok(format!("{host}{path}?{query}"))
+    }
+}
+
+/// Whether `host`, without the brackets of IPv6, is this machine.
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Percent-encodes all but letters, digits, `-._~` and, in a path, `/`.
+pub fn encode(text: &str, path: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (path && b == b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Refuses a time that the date formats of the service cannot write.
+fn check_time(seconds: i64) -> Result<(), Error> {
+    if (0..=LAST).contains(&seconds) { Ok(()) } else { Err(Error::BadTime("before 1970 or after the year 9999")) }
+}
+
+/// 3 to 63 lowercase letters, digits and single hyphens that neither start
+/// nor end the name, or one of the three containers that start with `$`.
+fn check_container(name: &str) -> Result<(), Error> {
+    let ordinary = (3..=63).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--");
+    if ordinary || ["$root", "$web", "$logs"].contains(&name) {
+        Ok(())
+    } else {
+        Err(Error::BadName("not a name that a container can have"))
+    }
+}
+
+/// Refuses a blob name that a server or a proxy could read as another one.
+fn check_blob(name: &str) -> Result<(), Error> {
+    if name.len() > MAX_NAME {
+        return Err(Error::TooLarge("the name of a blob"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(Error::BadName("a blob's name has a control character"));
+    }
+    if name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err(Error::BadName("a blob's name is empty or has an empty, `.` or `..` segment"));
+    }
+    Ok(())
+}
+
+/// The code of a refusal.
+fn refusal(response: &Response) -> Error {
+    let body = String::from_utf8_lossy(&response.body[..response.body.len().min(MAX_ERROR_BODY)]);
+    let in_body = || {
+        let after = &body[body.find("<Code>")? + "<Code>".len()..];
+        Some(&after[..after.find("</Code>")?])
+    };
+    let code = response.header("x-ms-error-code").or_else(in_body).unwrap_or_default().to_string();
+    Error::Server(ServerError { status: response.status, code })
+}

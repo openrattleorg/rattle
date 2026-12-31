@@ -176,6 +176,152 @@ fn front_end_errors_have_kinds_and_positions() {
 }
 
 #[test]
+fn parse_diagnostics_cover_one_character_or_the_end_of_the_clause() {
+    use crate::{lexer::LineMap, parser::Parser};
+    for (src, expected) in [
+        ("", ""),
+        ("α :", ""),
+        ("λ", "λ"),
+        ("f : (Type 𝕀", "𝕀"),
+        ("f :\nα : Type 0", ""),
+    ] {
+        let end = src.find('\n').map_or(src.len(), |i| i + 1);
+        let lines = LineMap::new(src);
+        let err = Parser::clause(src, &lines, 0, end, StackBudget::UNLIMITED)
+            .err()
+            .unwrap();
+        let (start, stop) = err.span.unwrap();
+        assert_eq!(src.get(start..stop), Some(expected), "{src:?}");
+        assert_eq!(err.pos, Some(lines.line_col(start)));
+        if expected.is_empty() {
+            assert_eq!(start, end);
+        }
+    }
+    let src = "𝕏 : Type 0";
+    let error = load(src).err().unwrap();
+    assert_eq!(error.span, Some((0, "𝕏".len())));
+}
+
+#[test]
+fn a_bad_lexing_range_is_a_located_error() {
+    let text = "λ";
+    for (from, to) in [
+        (0, 1),
+        (1, 2),
+        (2, 0),
+        (0, usize::MAX),
+        (usize::MAX, usize::MAX),
+    ] {
+        let error = crate::lexer::lex(text, from, to).unwrap_err();
+        let (start, end) = error.span.unwrap();
+        assert!(text.get(start..end).is_some());
+        assert_eq!(error.pos, Some(crate::lexer::line_col(text, start)));
+    }
+}
+
+#[test]
+fn partial_core_clauses_give_repeatable_errors_on_character_boundaries() {
+    use crate::{
+        lexer::{LineMap, blocks},
+        parser::Parser,
+    };
+    let alphabet = [
+        "λ", "→", "𝕀", "𝔽", "α", "x", "?", ":", " ", "=", "(", ")", "{-", "-}", "--", "\n", "\r",
+        ".", "@", "0", "\"", "⦃", "⊔", "Type", "9", "\\", "\u{200b}", "🤔",
+    ];
+    let mut seed = 17u32;
+    let mut pick = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as usize
+    };
+    for i in 0..8192 {
+        let mut text = String::from(
+            [
+                "",
+                "f = ",
+                "d : ",
+                "data α : Type 0 where\n  β : ",
+                "k = λ x. ",
+            ][i % 5],
+        );
+        for _ in 0..pick() % 48 {
+            text.push_str(alphabet[pick() % alphabet.len()]);
+        }
+        let lines = LineMap::new(&text);
+        for (at, block) in blocks(&text) {
+            let parse = || {
+                Parser::clause(&text, &lines, at, at + block.len(), StackBudget::UNLIMITED).err()
+            };
+            if let Some(e) = parse() {
+                let (a, b) = e.span.unwrap();
+                assert!(
+                    a >= at && b <= at + block.len() && text.get(a..b).is_some(),
+                    "{text:?} {e:?}"
+                );
+                assert_eq!(e.pos, Some(lines.line_col(a)));
+                let again = parse().unwrap();
+                assert_eq!((e.span, e.to_string()), (again.span, again.to_string()));
+            }
+        }
+    }
+}
+
+#[test]
+fn deep_core_terms_stop_with_a_located_stack_limit() {
+    const STACK: usize = 2 << 20;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let stack = StackBudget::at_thread_entry(STACK);
+            for nest in ["(", "λ α. ", "(x : Type 0) → "] {
+                let src = format!("f = {}?", nest.repeat(32000));
+                let lines = crate::lexer::LineMap::new(&src);
+                let e = crate::parser::Parser::clause(&src, &lines, 0, src.len(), stack)
+                    .err()
+                    .unwrap();
+                assert_eq!(e.kind, FrontErrorKind::ResourceLimit, "{nest}");
+                let (a, b) = e.span.unwrap();
+                assert!(src.get(a..b).is_some());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn comments_have_no_binding_and_lexical_errors_keep_the_prefix() {
+    use antt_ide::{Analysis, DefSite, Span, TokenKind};
+    antt_terms::with_large_stack(|stack| {
+        let pool = crate::Pool::new(0);
+        let src = "data ℕ : Type 0 where\n  zero : ℕ\n\na : ℕ\na = zero{- zero -}\n";
+        let a = crate::ide::analyze(src, &pool, stack, &opened);
+        assert!(a.diagnostics().is_empty());
+        let at = src.find("{-").unwrap();
+        assert_eq!(a.hover(at as u32), None);
+        assert!(a.definition(at as u32).is_empty());
+        let decl = src.find("zero").unwrap();
+        let target = DefSite::ThisFile(Span::new(decl, decl + 4));
+        assert_eq!(
+            a.references(&|site| *site == target),
+            [Span::new(at - 4, at)]
+        );
+        for incomplete in ["{- 🤔", "\"abc", "@", "07 -- still a comment"] {
+            let text = format!("x : Type 0 {incomplete}");
+            let a = crate::ide::analyze(&text, &pool, stack, &opened);
+            assert_eq!(a.diagnostics()[0].kind, "Parse");
+            let tokens = a.tokens();
+            assert!(tokens.iter().any(|t| t.kind == TokenKind::Keyword));
+            assert!(tokens.iter().any(|t| t.kind == TokenKind::Number));
+            assert!(tokens.windows(2).all(|p| p[0].span.end <= p[1].span.start));
+            if incomplete.contains('-') {
+                assert_eq!(tokens.last().unwrap().kind, TokenKind::Comment);
+            }
+        }
+    });
+}
+
+#[test]
 fn parser_error_spans_end_on_utf8_character_boundaries() {
     for (src, token) in [
         ("→ : Type 1\n", '→'),

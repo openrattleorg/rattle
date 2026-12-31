@@ -6,11 +6,11 @@ use crate::request::Request;
 use crate::response::{chunk_error, chunk_limits, framing, parse_head, Framing, Head, Parsed};
 use http::chunked::Decoder;
 use crate::url::Url;
-use crate::{open, receive, resolve, send, Error, Options, Response, Within, MAX_INTERIM, WRITE_SLICE};
+use crate::{open, receive, resolve, send, unless_ended, Error, Options, Response, Within, MAX_INTERIM, WRITE_SLICE};
 use http::response::Response as Served;
 use http::router::Router;
 use server::{serve, Call, Handler};
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -789,8 +789,7 @@ fn a_peer_that_sends_a_broken_answer_gets_an_error() {
 }
 
 #[test]
-// On macOS and Windows the reset that the close sends drops the answer the client had not read yet.
-#[cfg_attr(target_os = "macos", ignore = "macOS drops unread data when the peer resets")]
+// On Windows the reset that the close sends drops the answer the client had not read yet.
 #[cfg_attr(windows, ignore = "Windows drops unread data when the peer resets")]
 fn an_answer_sent_before_the_body_was_read_still_counts() {
     let (listener, address) = bind();
@@ -882,6 +881,28 @@ fn refusals_timeouts_and_a_trickling_peer_are_told_apart() {
     });
     assert_eq!(send(&get(&format!("http://{address}/")), &quick), Err(Error::Timeout));
     slow_body.join().unwrap();
+}
+
+#[test]
+fn a_connection_that_was_reset_says_so_and_not_that_its_timeout_was_refused() {
+    let (listener, address) = bind();
+    for write in [true, false] {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.write_all(b"unread").unwrap();
+        let theirs = listener.accept().unwrap().0;
+        theirs.peek(&mut [0]).unwrap();
+        // Closed with bytes still unread: that is a reset.
+        drop(theirs);
+        std::thread::sleep(Duration::from_millis(150));
+        let mut within = Within { stream, deadline: Instant::now() + Duration::from_secs(5) };
+        let error = if write { within.write(b"x") } else { within.read(&mut [0]) }.unwrap_err();
+        let ended = [io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionAborted, io::ErrorKind::BrokenPipe];
+        assert!(ended.contains(&error.kind()), "write: {write}, {error}");
+    }
+    // The same refusal on every system, and nothing else is left out.
+    assert!(unless_ended(Err(io::ErrorKind::InvalidInput.into())).is_ok());
+    let other = unless_ended(Err(io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(other.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 }
 
 #[test]

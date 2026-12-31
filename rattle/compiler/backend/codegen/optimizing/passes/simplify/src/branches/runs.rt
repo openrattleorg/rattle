@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! Runs of checks of neighboring indices against one length. After the first check, one test of the
 //! room that is left leads to a copy of the run, whose checks the next walk decides.
@@ -15,7 +16,8 @@ use crate::analyses::Analyses;
 use crate::analyses::marks::Marks;
 use crate::branches::copies::{has_room, redirect};
 use crate::edit;
-use crate::unroll::copying::{branch, copy_block, set_end};
+use crate::ssa::roles::Roles;
+use crate::unroll::copying::{branch, copy_block, copy_rest, copy_up_to_phis, set_end};
 use crate::unroll::measure::def;
 use crate::unroll::{counted, empty_block};
 use check_reshape::Origin;
@@ -294,16 +296,15 @@ impl Runs {
         }
     }
 
-    /// Copies the block. If it leads to a run, it computes the room in a register after those of `f`.
-    pub fn copy_with_room(&self, f: &Func, out: &mut Func, b: Label)
+    /// Copies the block. If it leads to a run, it computes the room in a register after those of
+    /// `f`, before the writes of phi registers that end the block, as SSA form has them.
+    pub fn copy_with_room(&self, f: &Func, out: &mut Func, roles: &Roles, b: Label)
         requires { Good f.now × Sized out.old × (b.id < f.now.nblocks) }
         ensures { Sized out.new }
     {
-        build::start(out, b);
-        edit::copy_insts(f, out, f.blocks[b.id as usize].insts);
+        let rest = copy_up_to_phis(f, out, roles, b);
         self.push_rooms(out, b, f.nregs);
-        let term = edit::copy_term(f, out, f.blocks[b.id as usize].term);
-        build::end(out, b, term);
+        copy_rest(f, out, b, rest);
     }
 
     /// Puts two empty blocks before each run, for the test of the room and, before it, of the order.

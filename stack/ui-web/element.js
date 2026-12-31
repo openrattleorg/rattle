@@ -36,7 +36,7 @@ export function define(tag, instantiate, {attributes = []} = {}) {
             this.#loading = false;
             // Removed while loading, or already started by a later connect.
             if (!this.isConnected || this.#stop) {
-                app.ui_stop?.();
+                app?.ui_stop?.();
                 return;
             }
             this.#stop = mount(this.#root, app, {

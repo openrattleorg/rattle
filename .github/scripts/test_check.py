@@ -79,6 +79,7 @@ class Ci:
 
 class SameAsCi(unittest.TestCase):
     CHANGES = ([".github/workflows/antt.yml"], [".github/scripts/stack_browser.py"], [".github/scripts/stack_scope.py"],
+               [".github/scripts/subjects.py"],
                ["antt/lib/x.antt"], ["antt/crates/antt-text/src/lib.rs"], ["stack/ui-web/src/lib.rs"],
                ["stack/postgres/src/lib.rt"], ["stack/cargo-rattle/cargo-rattle"], ["stack/README.md"], ["stack/test.sh"],
                ["docs/a.md"])

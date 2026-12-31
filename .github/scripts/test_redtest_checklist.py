@@ -53,6 +53,18 @@ class Covered(unittest.TestCase):
     def test_no_module_left_reads_as_an_empty_list(self):
         self.assertIn("  unmapped: []\n", r.render(["stack/a.rs"]))
 
+    def test_uncovered_and_render_read_one_coverage_map(self):
+        files = ["ptx-model/PTXModel.lean", "stack/a.rs", "antt/crates/antt-lsp/src/a.rs"]
+        with mock.patch.object(r, "CHECKS", [c for c in r.CHECKS if "ptx-model" not in c["owners"]]):
+            covered = r.coverage(r.census(files)[2])
+            self.assertEqual(r.uncovered(covered), ["ptx-model"])
+            self.assertEqual(r.uncovered(covered, covered), ["ptx-model"])
+            with mock.patch.object(r, "coverage", wraps=r.coverage) as build:
+                text = r.render(files)
+            self.assertEqual(build.call_count, 1)
+            self.assertIn("  unmapped:\n    - ptx-model\n", text)
+            self.assertIn("  - id: stack\n    check_ids: [" + ", ".join(covered["stack"]) + "]\n", text)
+
 
 class CheckMode(unittest.TestCase):
     def test_check_fails_on_a_stale_file_and_passes_on_a_fresh_one(self):

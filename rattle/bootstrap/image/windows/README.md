@@ -14,10 +14,10 @@ On GitHub, `.github/workflows/windows-compiler.yml` does the steps below.
 |---|---|
 | `write-shims.sh` | On Linux: writes `antt.shims` with a Rattle compiler, in a few seconds, without a stage 2 (`write_shims_alone` in `../../steps.sh`) |
 | `build.ps1` | On Windows: lays out a workspace, builds the DLL with cargo, then runs `test-host.ps1` on it |
-| `test-host.ps1` | On Windows: checks the DLL's export table against `antt.shims` and `rattle.imports`, loads it and calls three functions |
+| `test-host.ps1` | On Windows: checks the DLL's export table against `antt.shims` and `rattle.imports`, looks for the hash of `/Brepro` in it, loads it and calls three functions |
 | `Cargo.toml`, `host.rs`, `facade/Cargo.toml` | The DLL crate and the facade's manifest. The facade's own files are not copied into this folder: `build.ps1` takes `../../../compiler/antt-facade` |
 | `Cargo.lock` | The lock of that workspace: see below |
-| `.cargo/config.toml` | `+crt-static`: the C runtime is inside the DLL, which then needs only system DLLs. Its entry point starts it when the loader maps the DLL |
+| `.cargo/config.toml` | `+crt-static`: the C runtime is inside the DLL, which then needs only system DLLs. Its entry point starts it when the loader maps the DLL. `/Brepro`: the linker writes a hash of the DLL into it, by which antt's cache tells one build of the DLL from another |
 
 ## Build and check
 
@@ -36,7 +36,7 @@ On GitHub, `.github/workflows/windows-compiler.yml` does the steps below.
    The fat-LTO build of the DLL takes about 15 to 20 minutes on 16 cores. The output is `rattle\build\windows-host\rattle_host.dll`
    (about 56 MB) and ends with a line of `test-host.ps1`:
 
-       test-host: ok (141 exports, all 141 shims found, all 141 imports of the compiler found, 3 calls made)
+       test-host: ok (141 exports, all 141 shims found, all 141 imports of the compiler found, a build id, 3 calls made)
 
    (The numbers are those of the run for the pull request that added this folder: 141 shims, and the compiler built from commit
    d674e0c42 imports every one of them.)

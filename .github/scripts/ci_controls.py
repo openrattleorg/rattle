@@ -5,6 +5,7 @@
     python3 -B .github/scripts/ci_controls.py --list    # name them
     python3 -B .github/scripts/ci_controls.py MODULE... # only those of these test modules
     python3 -B .github/scripts/ci_controls.py none      # none: the change touches nothing that a control reads
+    python3 -B .github/scripts/ci_controls.py --stack   # plant nothing: does the list of stack/controls.py fit stack/?
 
 Which modules a change can turn is said by repo_tests.py (scope): a control runs
 in a copy that holds .github/ and the few other files of WORLD, so only a
@@ -25,6 +26,7 @@ This is the negative-control harness of the REDTEST-CHECKLIST.yaml check
 `ci-queue`; the repo checks job runs it.
 """
 
+import ast
 import concurrent.futures
 import pathlib
 import posixpath
@@ -54,6 +56,13 @@ RC = "scripts/rattle_compiler.py"
 CHECKER = "../docs/templates/project-yaml/check_project_yaml.py"
 
 CONTROLS = [
+    # A planted bug of the stack may name a test that is gone, and an hour later CI says so.
+    ("scripts/ci_controls.py", 'if name.split("::")[-1] ' "not in tests[crate]:", "if not tests[crate]:",
+     "test_ci_controls", "test_a_planted_bug_of_the_stack_names_a_test_of_its_crate"),
+    ("scripts/ci_controls.py", 'elif "tests::" ' "in name:", "elif False:",
+     "test_ci_controls", "test_a_planted_bug_of_the_stack_names_a_test_as_its_failure_is_told"),
+    ("scripts/ci_controls.py", "        if found != 1:\n" "            slips", "        if found == 0:\n            slips",
+     "test_ci_controls", "test_a_planted_bug_of_the_stack_changes_a_text_that_is_there_once"),
     # A pull request's own upload, named like main's, is taken for the compiler.
     (RC, 'and run.get("head_branch") == "main"', 'and run.get("head_branch")',
      "test_rattle_compiler", "test_only_an_artifact_of_a_run_on_main_of_this_repository_counts"),
@@ -153,6 +162,9 @@ CONTROLS = [
     # The question whether a change needs every platform crashes, and the builds are skipped with a green gate.
     ("workflows/platforms.yml", "        shell: bash   # with pipefail, so a crash of the question is red\n", "",
      "test_workflow_steps", "test_an_answer_that_goes_through_a_pipe_fails_with_its_program"),
+    # A workflow that was taken from elsewhere runs an action of an account that is not ours.
+    ("workflows/slow-kernel.yml", "uses: Swatinem/rust-cache@", "uses: someone/rust-cache@",
+     "test_workflow_steps", "test_an_action_of_another_owner_is_not_used"),
     # Of two equal ids in a list the second goes unseen, or only the lists at the top are read.
     ("scripts/root_yaml.py", "            seen.add(one)", "            seen = {one}",
      "test_root_yaml", "test_an_id_used_twice_with_another_between_is_refused"),
@@ -419,7 +431,7 @@ CONTROLS = [
                        "test_what_changed_beside_the_tested_commit_is_planted_again",
                        "test_what_the_merge_changes_and_the_run_did_not_is_planted")),
     # Another compiler, or another program that runs the tests, is believed on the word of the one before.
-    ("scripts/stack_scope.py", ".github/rattle-compiler.json\"}", "\"}",
+    ("scripts/stack_scope.py", ".github/rattle-compiler.json\", \".github/scripts/subjects.py\"}", ".github/scripts/subjects.py\"}",
      "test_ci_queue", "test_another_compiler_or_harness_plants_everything_again"),
     ("scripts/stack_scope.py", " or f.startswith(HARNESS)", "",
      "test_ci_queue", "test_another_compiler_or_harness_plants_everything_again"),
@@ -1264,8 +1276,8 @@ CONTROLS = [
     (S, 'return pr_box.problem(pr) is None and pr_box.waits(pr) is None', 'return True',
      "test_ci_slots", "test_a_run_held_by_the_box_starts_once_the_description_is_right"),
     # The merge bot's own reading of CODEOWNERS knows fewer forms than trusted_base.py's.
-    (G, "return any(form.match(pat) for form in trusted_base.FORMS) and",
-     "return any(form.match(pat) for form in trusted_base.FORMS[:-1]) and",
+    ("scripts/trusted_base.py", "return any(form.match(pat) for form in FORMS) and",
+     "return any(form.match(pat) for form in FORMS[:-1]) and",
      "test_automerge_gate", "test_the_licence_files_never_count_as_ownerless"),
     # A licence file is the owner's only where its name is LICENSE and nothing more.
     ("scripts/trusted_base.py", 'if ("/" + path).find("/" + part[:-1]) >= 0:', 'if path.endswith("/" + part[:-1]):',
@@ -1647,6 +1659,12 @@ CONTROLS = [
     # A crate with `proved = False` is given to Bazel as if it had a theorem, and is called failed.
     ("scripts/prove_crates.py", 'if ask(bazel, workspace, crate, f"attr(proved, 0, {label})").strip():', "if False:",
      "test_prove_crates.Prove", "test_a_crate_without_proofs_is_not_called_failed"),
+    # A test program beside a library counts as a second crate, so the library's proof can't start.
+    ("scripts/prove_crates.py", 'if kind == "_library" or label not in run]', "]",
+     "test_prove_crates.Target", "test_a_test_program_beside_a_library_is_not_the_crate"),
+    # A program that stands alone is taken for a test of nothing, so its own proof can't start.
+    ("scripts/prove_crates.py", 'if any(kind == "_library" for kind, _ in found):', "if True:",
+     "test_prove_crates.Target", "test_a_test_program_beside_a_library_is_not_the_crate"),
     # A program is given to a theorem_test, which takes only a library, so its proof is never tried.
     ("scripts/prove_crates.py", 'if kind == "_binary":', "if False:",
      "test_prove_crates.Prove", "test_a_program_is_proved_by_its_verdict"),
@@ -1656,6 +1674,10 @@ CONTROLS = [
     # A fork's commit writes the cache that every branch reads.
     ("scripts/prove_crates.py", "if ref == MAIN and not git(", "if False and not git(",
      "test_prove_crates.Plan", "test_a_forks_commit_never_runs_on_main"),
+    # A proof run fails because GitHub says once that the repository asked too much.
+    ("scripts/source_build.py", "if not left or ", "if True or ",
+     "test_source_build.Ask", ("test_a_repository_that_asked_too_much_waits_and_asks_again",
+                               "test_another_refusal_is_not_waited_out_and_the_wait_ends")),
     # A file that a fork's pull request made is taken for the commit's compiler.
     ("scripts/source_build.py", "if not own or run", "if run",
      "test_source_build.Find", "test_a_run_that_does_not_count_is_passed_over"),
@@ -1773,10 +1795,10 @@ CONTROLS = [
 
 def apply(base, rel, old, new):
     path = base / ".github" / rel
-    text = path.read_text()
-    if text.count(old) != 1:
-        raise SystemExit(f"ci-controls: the text of a control on {rel} occurs {text.count(old)} times, not once; repair the control")
-    path.write_text(text.replace(old, new, 1))
+    try:
+        path.write_text(subjects.replace_once(path.read_text(), old, new, rel))
+    except ValueError as error:
+        raise SystemExit(f"ci-controls: {error}; repair the control") from None
 
 
 RESULT = re.compile(r"^(FAIL|ERROR): (\w+) \(", re.M)
@@ -1815,7 +1837,7 @@ def world(base, root=ROOT):
     """Makes the copy in the folder base: every file of root that in_world names, and no other."""
     root = pathlib.Path(root)
     for folder in WORLD_FOLDERS:
-        shutil.copytree(root / folder, base / folder, ignore=shutil.ignore_patterns("__pycache__"))
+        subjects.copy_tree(root / folder, base / folder, ("__pycache__",))
     for source in [root / name for name in WORLD_FILES] + sorted(
             [*(root / "stack").rglob("*.py"), *(root / "stack").glob("*/test_*.mjs")]):
         copy = base / source.relative_to(root)
@@ -1873,7 +1895,61 @@ def asked(controls, words):
     return [row for row in controls if module_of(row) in words]
 
 
+def stack_rows(text):
+    """The rows of CONTROLS in stack/controls.py, which is read and never run: a row may only hold text, tuples and
+    the names of tuples that stand above it."""
+    known = {}
+
+    def value(node):
+        if isinstance(node, ast.Name) and node.id in known:
+            return known[node.id]
+        if isinstance(node, ast.Tuple):
+            parts = []
+            for one in node.elts:
+                parts.extend(value(one.value) if isinstance(one, ast.Starred) else [value(one)])
+            return tuple(parts)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return value(node.left) + value(node.right)
+        return ast.literal_eval(node)
+
+    for node in ast.parse(text).body:
+        if not (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)):
+            continue
+        if node.targets[0].id == "CONTROLS":
+            return [value(row) for row in node.value.elts]
+        if isinstance(node.value, ast.Tuple):
+            known[node.targets[0].id] = value(node.value)
+    return []
+
+
+def stack_slips(root=ROOT):
+    """What no longer fits between the planted bugs of stack/ and its files. A run of the bugs finds the same, but
+    takes an hour, and a landing waits for it."""
+    stack, slips, texts, tests = root / "stack", [], {}, {}
+    rows = subjects.some("ci-controls", "planted bugs of the stack", stack_rows((stack / "controls.py").read_text("utf-8")))
+    for crate, path, old, _, named in rows:
+        if path not in texts:
+            texts[path] = (stack / path).read_text("utf-8") if (stack / path).is_file() else ""
+        found = texts[path].count(old)
+        if found != 1:
+            slips.append(f"stack/{path} has this text {found} times, not once: {old.strip()[:100]!r}")
+        if crate not in tests:
+            tests[crate] = {name for kind in ("*.rt", "*.rs") for file in (stack / crate).rglob(kind)
+                            for name in re.findall(r"\bfn\s+(\w+)", file.read_text("utf-8"))}
+        for name in (named,) if isinstance(named, str) else named:
+            name = name.removeprefix("?")
+            if name.split("::")[-1] not in tests[crate]:
+                slips.append(f"stack/{crate} has no test {name}, which a planted bug of {path} names")
+            elif "tests::" in name:
+                slips.append(f"a planted bug of stack/{path} names {name}: a failure is told without its module of tests")
+    return slips
+
+
 def main(argv):
+    if "--stack" in argv:
+        slips = stack_slips()
+        print("\n".join(f"stack/controls.py: {slip}" for slip in slips) or "stack/controls.py: every planted bug fits")
+        return 1 if slips else 0
     controls = subjects.some("ci-controls", "planted faults (rows of CONTROLS)", CONTROLS)
     if "--list" in argv:
         for rel, _, _, module, test in CONTROLS:

@@ -1,0 +1,122 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![total]
+
+mod lines;
+
+use lines::Lines;
+use std::vec::Vec;
+use std::{str, string, vec};
+
+/// One directory and three file entries, with file 0 repeating the first source file.
+const INLINE: &[u8] = b"\x01\x01\x01\xfb\x0e\x0d\0\x01\x01\x01\x01\0\0\0\x01\0\0\x01\
+                        \x01\x01\x08\x01/src\0\x02\x01\x08\x02\x0f\x03a.rt\0\0a.rt\0\0/other/b.rt\0\0";
+
+/// Paths in the line string section, at offsets 0 and 6.
+const INDIRECT: &[u8] = b"\x01\x01\x01\xfb\x0e\x0d\0\x01\x01\x01\x01\0\0\0\x01\0\0\x01\
+                          \x01\x01\x1f\x01\0\0\0\0\x02\x01\x1f\x02\x0f\x02\x06\0\0\0\0\x06\0\0\0\0";
+
+/// The function at 0x10 is eight bytes long and starts on line 1 in file 1.
+const FIRST: &[u8] = b"\0\x09\x02\x10\0\0\0\0\0\0\0\x04\x01\x05\x01\x03\0\x01\x02\x08\0\x01\x01";
+
+/// The function at 0x30 is four bytes long and starts on line 66 in file 2.
+const SECOND: &[u8] = b"\0\x09\x02\x30\0\0\0\0\0\0\0\x04\x02\x05\x01\x03\xc1\0\x01\x02\x04\0\x01\x01";
+
+/// Wrap fixture bytes in a DWARF32 version 5 unit with 8-byte addresses.
+fn unit(header: &[u8], program: &[u8]) -> Option<Vec<u8>> {
+    let len = header.len().checked_add(program.len())?.checked_add(8)?;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&u32::try_from(len).ok()?.to_le_bytes());
+    bytes.extend_from_slice(&[5, 0, 8, 0]);
+    bytes.extend_from_slice(&u32::try_from(header.len()).ok()?.to_le_bytes());
+    bytes.extend_from_slice(header);
+    bytes.extend_from_slice(program);
+    Some(bytes)
+}
+
+/// Inline and indirect paths both work, and only a function's exact start has a location.
+fn valid_tables() -> Option<bool> {
+    let mut program = Vec::new();
+    program.extend_from_slice(FIRST);
+    program.extend_from_slice(SECOND);
+    let bytes = unit(INLINE, program.as_slice())?;
+    let lines = Lines::parse(bytes.as_slice(), &[])?;
+    let first = lines.location(0x10)?;
+    let second = lines.location(0x30)?;
+    let bytes = unit(INDIRECT, FIRST)?;
+    let indirect = Lines::parse(bytes.as_slice(), b"/src/\0a.rt\0")?.location(0x10)?;
+    Some(
+        first.file.as_str() == "/src/a.rt" && first.line == 1
+        && second.file.as_str() == "/other/b.rt" && second.line == 66
+        && indirect.file.as_str() == "/src/a.rt" && indirect.line == 1
+        && lines.location(0xf).is_none() && lines.location(0x11).is_none()
+        && lines.location(0x18).is_none() && lines.location(0x34).is_none(),
+    )
+}
+
+/// Unsupported headers and sequences fail even if their other bytes form a good unit.
+fn invalid_fields() -> Option<bool> {
+    let start = INLINE.len().checked_add(12)?;
+    for (index, value) in [(4usize, 4u8), (6, 4), (8, 0), (12, 2)] {
+        let mut bytes = unit(INLINE, FIRST)?;
+        *bytes.as_mut_slice().get_mut(index)? = value;
+        if Lines::parse(bytes.as_slice(), &[]).is_some() {
+            return Some(false);
+        }
+    }
+    // Bad extended opcode length, file, column opcode, line delta, size and sequence end.
+    for (index, value) in [(1usize, 8u8), (12, 3), (13, 6), (16, 0x7f), (19, 0), (22, 2)] {
+        let mut bytes = unit(INLINE, FIRST)?;
+        *bytes.as_mut_slice().get_mut(start.checked_add(index)?)? = value;
+        if Lines::parse(bytes.as_slice(), &[]).is_some() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Truncation, bad strings, overlaps and overflow invalidate the unit.
+fn invalid_tables() -> Option<bool> {
+    let good = unit(INLINE, FIRST)?;
+    let cut = good.len().checked_sub(1)?;
+    let partial = unit(INLINE, FIRST.get(..FIRST.len().checked_sub(1)?)?)?;
+    let indirect = unit(INDIRECT, FIRST)?;
+    let mut program = Vec::new();
+    program.extend_from_slice(FIRST);
+    program.extend_from_slice(FIRST);
+    let overlapping = unit(INLINE, program.as_slice())?;
+    let address_overflow = unit(
+        INLINE,
+        b"\0\x09\x02\xff\xff\xff\xff\xff\xff\xff\xff\x04\x01\x05\x01\x03\0\x01\x02\x08\0\x01\x01",
+    )?;
+    let leb_overflow = unit(
+        INLINE,
+        b"\0\x09\x02\x10\0\0\0\0\0\0\0\x04\x01\x05\x01\x03\0\x01\x02\
+          \xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\0\x01\x01",
+    )?;
+    Some(
+        Lines::parse(good.as_slice().get(..cut)?, &[]).is_none()
+        && Lines::parse(partial.as_slice(), &[]).is_none()
+        && Lines::parse(indirect.as_slice(), &[]).is_none()
+        && Lines::parse(indirect.as_slice(), b"/src/\0a.rt").is_none()
+        && Lines::parse(indirect.as_slice(), b"/src/\0\xff\0").is_none()
+        && Lines::parse(overlapping.as_slice(), &[]).is_none()
+        && Lines::parse(address_overflow.as_slice(), &[]).is_none()
+        && Lines::parse(leb_overflow.as_slice(), &[]).is_none(),
+    )
+}
+
+/// Run the reader tests, identifying which group failed by its exit status.
+fn main() -> u8 {
+    if valid_tables() != Some(true) {
+        return 1;
+    }
+    if invalid_fields() != Some(true) {
+        return 2;
+    }
+    if invalid_tables() != Some(true) {
+        return 3;
+    }
+    0
+}

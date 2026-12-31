@@ -1,0 +1,134 @@
+-- Copyright 2026 The Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes that a term holds as one number: it stands for the constants that they were.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.quote.specs.Bodies use byte_in, quote_after, quote_constants, taken
+from RattleGenerated.Terms use bytes_before, sixteen_bytes
+from RattleLanguage.Syntax use
+    Constant, Constants, int, next_constant, no_constants, scalar_constant, u8
+from native.Bool use ltb
+from native.Nat use div-div-eq-div-mul, div-one, mul-le-mul_left, mul-le-mul_right, one-le-pow, pow-suc
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+abbrev pub after : (count : ℕ) → Constants → Constants
+after zero all = all
+after (suc _) no_constants = no_constants
+after (suc count) (next_constant _ later) = after count later
+
+pub quote_later :
+    (count : ℕ) (all : Constants) → quote_after count all ≡ quote_constants (after count all)
+quote_later zero no_constants = refl
+quote_later zero (next_constant _ _) = refl
+quote_later (suc _) no_constants = refl
+quote_later (suc count) (next_constant _ later) = quote_later count later
+
+byte_is : (first : Constant) {byte : ℕ}
+    → byte_in first ≡ some byte
+    → (byte < 256) × (first ≡ scalar_constant (int u8) byte)
+byte_is (scalar_constant (int u8) bits) is = below (ltb bits 256) refl is
+  where
+    below : (test : Bool) {byte : ℕ}
+        → ltb bits 256 ≡ test
+        → cond test (some bits) none ≡ some byte
+        → (byte < 256) × (scalar_constant (int u8) bits ≡ scalar_constant (int u8) byte)
+    below true {byte} is_below same =
+        let its : bits ≡ byte = cc only same in
+        (grind only (is_below, its), ap (scalar_constant (int u8)) its)
+    below false _ never = absurd (cc only never)
+byte_is _ is = absurd (cc only is)
+
+-- What `taken` leaves is what follows so many constants.
+pub taken_leaves : (count earlier : ℕ) (all : Constants) {number : ℕ} {later : Constants}
+    → taken count earlier all ≡ some (number, later)
+    → after count all ≡ later
+taken_leaves zero _ _ is = cc only is
+taken_leaves (suc _) _ no_constants is = absurd (cc only is)
+taken_leaves (suc count) earlier (next_constant first rest) {number} {later} is =
+    go (λ byte. taken_leaves count (earlier * 256 + byte) rest) (byte_in first) is
+  where
+    go :
+        ((byte : ℕ)
+          → taken count (earlier * 256 + byte) rest ≡ some (number, later)
+          → after count rest ≡ later)
+        → (seen : Option ℕ)
+        → elim seen [ some byte ↦ taken count (earlier * 256 + byte) rest | none ↦ none ]
+          ≡ some (number, later)
+        → after count rest ≡ later
+    go more (some byte) is = more byte is
+    go _ none is = absurd (cc only is)
+
+-- The number that `taken` starts with is above the bytes that it adds.
+stays_above : (count earlier : ℕ) (all : Constants) {number : ℕ} {later : Constants}
+    → taken count earlier all ≡ some (number, later)
+    → number / 256 ^ count ≡ earlier
+stays_above zero earlier _ {number} is =
+    let same : number ≡ earlier = cc only is in
+    rw same (div-one earlier)
+stays_above (suc _) _ no_constants is = absurd (cc only is)
+stays_above (suc count) earlier (next_constant first rest) {number} {later} is =
+    go (λ byte. stays_above count (earlier * 256 + byte) rest) (byte_in first) refl is
+  where
+    go : ((byte : ℕ)
+          → taken count (earlier * 256 + byte) rest ≡ some (number, later)
+          → number / 256 ^ count ≡ earlier * 256 + byte)
+        → (seen : Option ℕ)
+        → byte_in first ≡ seen
+        → elim seen [ some byte ↦ taken count (earlier * 256 + byte) rest | none ↦ none ]
+          ≡ some (number, later)
+        → number / 256 ^ suc count ≡ earlier
+    go more (some byte) its is =
+        let small = (byte_is first its).0 in
+        let front : (earlier * 256 + byte) / 256 ≡ earlier = grind only small in
+        let twice : number / 256 ^ count / 256 ≡ number / (256 ^ count * 256) =
+          div-div-eq-div-mul number (256 ^ count) 256 in
+        rw (pow-suc 256 count, sym twice, more byte is) front
+    go _ none _ is = absurd (cc only is)
+
+put_back : (count earlier : ℕ) (all : Constants) {number : ℕ} {later : Constants}
+    → taken count earlier all ≡ some (number, later)
+    → bytes_before count number later ≡ all
+put_back zero _ _ is = cc only is
+put_back (suc _) _ no_constants is = absurd (cc only is)
+put_back (suc count) earlier (next_constant first rest) {number} {later} is =
+    go (λ byte. put_back count (earlier * 256 + byte) rest) (byte_in first) refl is
+  where
+    go : ((byte : ℕ)
+          → taken count (earlier * 256 + byte) rest ≡ some (number, later)
+          → bytes_before count number later ≡ rest)
+        → (seen : Option ℕ)
+        → byte_in first ≡ seen
+        → elim seen [ some byte ↦ taken count (earlier * 256 + byte) rest | none ↦ none ]
+          ≡ some (number, later)
+        → bytes_before (suc count) number later ≡ next_constant first rest
+    go more (some byte) its is =
+        let (small, same) = byte_is first its in
+        let above = stays_above count (earlier * 256 + byte) rest is in
+        let back : (earlier * 256 + byte) % 256 ≡ byte = grind only small in
+        rw (above, back, same, more byte is)
+    go _ none _ is = absurd (cc only is)
+
+pub puts_back : (all : Constants) {number : ℕ} {later : Constants}
+    → taken 16 0 all ≡ some (number, later)
+    → sixteen_bytes number later ≡ all
+puts_back all is = put_back 16 0 all is
+
+-- A number with room for `left` more bytes has room for one, and then for the others.
+pub has_room : (number left byte : ℕ)
+    → 0 < left
+    → byte < 256
+    → suc number * 256 ^ left ≤ 256 ^ 16
+    → (number * 256 + byte < 256 ^ 16) × (suc (number * 256 + byte) * 256 ^ (left - 1) ≤ 256 ^ 16)
+has_room _ zero _ never _ _ = absurd omega
+has_room number (suc left) byte _ small fits =
+    let there = 256 ^ left in
+    let begun = suc (number * 256 + byte) in
+    let some_room : begun * 1 ≤ begun * there = mul-le-mul_left begun (one-le-pow left 256 omega) in
+    let narrower : begun * there ≤ suc number * 256 * there =
+      mul-le-mul_right there (omega small) in
+    let same : suc number * 256 ^ suc left ≡ suc number * 256 * there = rw pow-suc omega in
+    let next : begun * there ≤ 256 ^ 16 = omega (narrower, same, fits) in
+    let less : suc left - 1 ≡ left = omega in (omega (some_room, next), rw less next)

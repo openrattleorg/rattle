@@ -42,12 +42,16 @@ pub(crate) fn float(x: f64) -> String {
     }
 }
 
-fn labels(names: &[String], values: &[String], le: Option<&str>) -> String {
-    let mut pairs: Vec<String> = names.iter().zip(values).map(|(n, v)| format!("{n}=\"{}\"", escape_value(v))).collect();
-    if let Some(le) = le {
-        pairs.push(format!("le=\"{le}\""));
+fn labels(names: &[String], values: &[String]) -> String {
+    let mut text = String::new();
+    for (name, value) in names.iter().zip(values) {
+        text.push(if text.is_empty() { '{' } else { ',' });
+        let _ = write!(text, "{name}=\"{}\"", escape_value(value));
     }
-    if pairs.is_empty() { String::new() } else { format!("{{{}}}", pairs.join(",")) }
+    if !text.is_empty() {
+        text.push('}');
+    }
+    text
 }
 
 fn write_family(out: &mut String, family: &Family) {
@@ -61,21 +65,26 @@ fn write_family(out: &mut String, family: &Family) {
     let series = family.series.read().unwrap_or_else(|p| p.into_inner());
     for (values, cell) in series.iter() {
         let name = &family.name;
+        let plain = labels(&family.labels, values);
         match cell {
             Cell::Counter(c) => {
-                let _ = writeln!(out, "{name}{} {}", labels(&family.labels, values, None), c.get());
+                let _ = writeln!(out, "{name}{plain} {}", c.get());
             }
             Cell::Gauge(g) => {
-                let _ = writeln!(out, "{name}{} {}", labels(&family.labels, values, None), float(g.get()));
+                let _ = writeln!(out, "{name}{plain} {}", float(g.get()));
             }
             Cell::Histogram(h) => {
                 let Kind::Histogram(bounds) = &family.kind else { continue };
                 let (cumulative, sum) = h.0.read();
+                // Only the final label changes from one bucket to the next.
+                let (prefix, sep) = match plain.strip_suffix('}') {
+                    Some(before) => (before, ","),
+                    None => ("{", ""),
+                };
                 for (i, count) in cumulative.iter().enumerate() {
-                    let le = bounds.get(i).map_or("+Inf".to_string(), |b| float(*b));
-                    let _ = writeln!(out, "{name}_bucket{} {count}", labels(&family.labels, values, Some(&le)));
+                    let le = bounds.get(i).map_or_else(|| "+Inf".to_string(), |b| float(*b));
+                    let _ = writeln!(out, "{name}_bucket{prefix}{sep}le=\"{le}\"}} {count}");
                 }
-                let plain = labels(&family.labels, values, None);
                 let _ = writeln!(out, "{name}_sum{plain} {}", float(sum));
                 let _ = writeln!(out, "{name}_count{plain} {}", cumulative.last().copied().unwrap_or(0));
             }

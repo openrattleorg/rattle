@@ -490,12 +490,18 @@ impl<'a> Known<'a> {
         self.inference.fresh(kind)
     }
 
+    /// Reports whether `left` and `right` might be made equal.
+    /// This is a conservative check: it can return `true` when `unify` would fail,
+    /// but `false` means the two types cannot unify.
     pub fn may_unify(&self, left: Ty, right: Ty) -> bool
         requires { HasTy self.now left × HasTy self.now right }
     {
         self.inference.may_unify(left, right)
     }
 
+    /// Makes `left` and `right` equal.
+    /// Returns `false` if they cannot be unified; some unknowns may still be bound
+    /// even when unification fails.
     pub fn unify(&mut self, left: Ty, right: Ty) -> bool
         requires { HasTy self.old left × HasTy self.old right }
         ensures { Extends self.old self.new }
@@ -503,6 +509,10 @@ impl<'a> Known<'a> {
         self.inference.unify(left, right)
     }
 
+    /// Copies `ty` from `item`'s table into this context, substituting `arguments`
+    /// for the item's parameters and erasing free lifetimes.
+    /// Any associated type becomes a fresh unknown and a goal in `goals`.
+    /// The caller must provide enough arguments for `item`.
     pub fn instantiate(
         &mut self,
         item: &Item,
@@ -547,6 +557,8 @@ impl<'a> Known<'a> {
             .instantiate_counting(item, ty, arguments, goals)
     }
 
+    /// Adds a goal for each bound of `item`, instantiated with `arguments`.
+    /// The caller must provide enough arguments for `item`.
     pub fn require_bounds(&mut self, item: &Item, arguments: &[Ty], goals: &mut Vec<Goal>)
         requires {
             HasItem self.old item.now
@@ -561,6 +573,9 @@ impl<'a> Known<'a> {
 
     // Traits
 
+    /// Solves `goal` and those that it leads to.
+    /// Any of the latter that are stuck go in `more`; if `goal` itself is `Stuck`,
+    /// the caller has to try it again.
     pub fn solve(&mut self, goal: Goal, more: &mut Vec<Goal>) -> Progress
         requires { HasGoal self.old goal × HasGoals self.old more.old }
         ensures { Extends self.old self.new × HasGoals self.new more.new }
@@ -568,6 +583,10 @@ impl<'a> Known<'a> {
         self.solver.solve(&mut self.inference, goal, more)
     }
 
+    /// Finds a witness that `ty` implements the trait `trait_id`.
+    /// This is for a type with no unknowns and a trait with no other arguments.
+    /// Returns a solved witness when one is found; if the search does not yield a
+    /// solved witness and `ty` already holds an error, it returns the error type.
     pub fn witness(&mut self, trait_id: ItemId, ty: Ty) -> Option<Ty>
         requires { HasTrait self.old trait_id × HasTy self.old ty }
         ensures { Extends self.old self.new × HasAnyTy self.new result }
@@ -575,6 +594,9 @@ impl<'a> Known<'a> {
         self.solver.witness(&mut self.inference, trait_id, ty)
     }
 
+    /// For a built-in `Drop` witness, returns the library impl witness that carries
+    /// its proof.
+    /// Returns `None` when `witness` is not a built-in `Drop` shape with such an impl.
     pub fn library_drop(&mut self, witness: Ty) -> Option<Ty>
         requires { HasTy self.old witness }
         ensures { Extends self.old self.new × HasAnyTy self.new result }
@@ -582,6 +604,9 @@ impl<'a> Known<'a> {
         self.solver.library_drop(&mut self.inference, witness)
     }
 
+    /// Returns the bound by which the `dyn` object `object` exposes methods of
+    /// `trait_id`.
+    /// Returns `None` unless there is exactly one such bound.
     pub fn dyn_bound(&mut self, object: Ty, trait_id: ItemId) -> Option<Ty>
         requires { HasTy self.old object }
         ensures { Extends self.old self.new }
@@ -589,6 +614,9 @@ impl<'a> Known<'a> {
         self.solver.dyn_bound(&mut self.inference, object, trait_id)
     }
 
+    /// Whether working out the associated types of the impl behind `witness` comes
+    /// to an end.
+    /// It is `false` only if the solver gave up on one.
     pub fn has_finite_types(&mut self, witness: Ty) -> bool
         requires { HasTy self.old witness }
         ensures { Extends self.old self.new }
@@ -596,6 +624,9 @@ impl<'a> Known<'a> {
         self.solver.has_finite_types(&mut self.inference, witness)
     }
 
+    /// What is wrong with the named impls that the impl behind `witness` is used
+    /// with, if anything.
+    /// It leaves out the witnesses that this one is built on.
     pub fn mixing_in(&mut self, witness: Ty) -> Option<Mixing>
         requires { HasTy self.old witness }
         ensures { Extends self.old self.new }
@@ -606,32 +637,43 @@ impl<'a> Known<'a> {
         self.solver.mixing_in_impl(&mut self.inference, witness)
     }
 
+    /// Whether a witness may hold at only some lifetimes. It doesn't look inside a closure's
+    /// captures, so a caller with closures must check those itself.
     pub fn depends_on_lifetimes(&self, witness: Ty) -> bool
         requires { HasTy self.now witness }
     {
         self.solver.depends_on_lifetimes(&self.inference, witness)
     }
 
+    /// Whether the trait could be implemented for this type. A cheap possibility check, not a
+    /// proof that it is.
     pub fn has_candidate(&self, trait_id: ItemId, ty: Ty) -> bool
         requires { HasTy self.now ty }
     {
         self.solver.has_candidate(&self.inference, trait_id, ty)
     }
 
+    /// Whether the item assumes the trait of a type that is not a parameter, as a bound on a
+    /// concrete type is.
     pub fn assumes_of_compound(&self, trait_id: ItemId) -> bool {
         self.solver.assumes_of_compound(trait_id)
     }
 
+    /// Whether an imported impl may override this type's default impl of the trait.
     pub fn is_overridden(&self, trait_id: ItemId, ty: Ty) -> bool
         requires { HasTy self.now ty }
     {
         self.solver.is_overridden(&self.inference, trait_id, ty)
     }
 
+    /// Whether the item's module imports any named impls. When it has none, no import can override
+    /// a default.
     pub fn has_imports(&self) -> bool {
         !self.solver.imported().is_empty()
     }
 
+    /// Whether any part of the type or witness is a named impl, one that can be imported and
+    /// override a default.
     pub fn has_named_impl(&self, witness: Ty) -> bool
         requires { HasTy self.now witness }
     {
@@ -640,10 +682,14 @@ impl<'a> Known<'a> {
 
     // Closures
 
+    /// The number of closures in the item, drafted or not. Their paths are numbered from 1 up to
+    /// this, and the impls written for pointers to a `dyn Fn` come after them.
     pub fn closure_count(&self) -> usize {
         self.closures.len()
     }
 
+    /// Whether the item has any closures. When it has none, code that looks into closure captures
+    /// can be skipped.
     pub fn has_closures(&self) -> bool {
         !self.closures.is_empty()
     }
@@ -687,10 +733,14 @@ impl<'a> Known<'a> {
         Some(id)
     }
 
+    /// The statics made for constants that some body reads in place. They are added to the
+    /// elaborated output.
     pub fn statics(&self) -> &[Item] {
         &self.statics
     }
 
+    /// Takes the closures drafted since the last call and empties the list, so the caller elaborates
+    /// each one exactly once.
     pub fn take_drafted(&mut self) -> Vec<Drafted>
         ensures { Extends self.old self.new × HasDrafted self.new result }
     {

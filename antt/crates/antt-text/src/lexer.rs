@@ -460,18 +460,44 @@ pub struct Lexed {
 /// [`lex`], also returning the spans of the comments it skipped (for the editor: comments are
 /// trivia to the parser but tokens to a highlighter).
 pub fn lex_with_comments(full: &str, base: usize, end: usize) -> Result<Lexed, FrontError> {
-    let mut comments: Vec<Span> = Vec::new();
-    let src = &full[..end];
-    let mut out: Vec<(Tok, Span)> = Vec::new();
+    let mut tokens = Vec::new();
+    let comments = scan(full, base, end, &mut tokens)?;
+    Ok(Lexed { tokens, comments })
+}
+
+/// Scan one block into an empty buffer. Only the editor keeps the prefix
+/// on error. A parser always receives either the whole block or an error.
+pub(crate) fn scan(
+    full: &str,
+    base: usize,
+    end: usize,
+    out: &mut Vec<(Tok, Span)>,
+) -> Result<Vec<Span>, FrontError> {
+    let mut comments = Vec::new();
     let mut i = base;
     let err = |at: usize, msg: String| FrontError {
         kind: FrontErrorKind::Parse,
         message: msg,
         pos: Some(line_col(full, at)),
-        span: Some((at, at + full[at..].chars().next().map_or(1, char::len_utf8))),
+        span: Some(crate::parser::error_span(full, full.len(), at)),
         definition: None,
         limit: None,
     };
+    if full.get(base..end).is_none() {
+        let bad = if base > end || !full.is_char_boundary(base) {
+            base
+        } else {
+            end
+        };
+        return Err(err(
+            full.floor_char_boundary(bad),
+            format!(
+                "invalid source byte range {base}..{end} for a text of {} bytes",
+                full.len()
+            ),
+        ));
+    }
+    let src = &full[..end];
     while i < src.len() {
         let (piece, end) = piece(src, i);
         let (start, text) = (i, &src[i..end]);
@@ -621,10 +647,7 @@ pub fn lex_with_comments(full: &str, base: usize, end: usize) -> Result<Lexed, F
         };
         out.push((tok, span));
     }
-    Ok(Lexed {
-        tokens: out,
-        comments,
-    })
+    Ok(comments)
 }
 
 /// The line starts of one source text, for converting byte offsets to 1-based (line, column)

@@ -1,0 +1,125 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+//! Cloud Firestore: put, get and delete one document of the database `(default)`. Fields are strings,
+//! integers and booleans.
+
+use crate::{object, string, Error, Google};
+use json::Value;
+
+const SERVICE: &str = "firestore";
+
+/// The value of a field, of the three types that are read and written here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Field {
+    String(String),
+    Integer(i64),
+    Bool(bool),
+}
+
+/// The fields of a document, by name.
+pub type Document = Vec<(String, Field)>;
+
+/// A collection or a document ID. Firestore takes more than this; only what needs no escaping in a path
+/// is taken here. `.`, `..` and `__name__` forms mean something else.
+fn check_id(id: &str) -> Result<(), Error> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.';
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(plain) || id == "." || id == ".." || id.starts_with("__") {
+        return Err(Error::BadInput("not the ID of a collection or a document"));
+    }
+    Ok(())
+}
+
+/// `projects/P/databases/(default)/documents`, the parent of every document.
+fn root(google: &Google) -> String {
+    format!("projects/{}/databases/(default)/documents", google.project())
+}
+
+/// The full name of a document, which its path and the answers of the service use.
+fn name(google: &Google, collection: &str, id: &str) -> Result<String, Error> {
+    check_id(collection)?;
+    check_id(id)?;
+    Ok(format!("{}/{collection}/{id}", root(google)))
+}
+
+/// The fields of a document as the service takes them, each with its type.
+fn write(document: &Document) -> Result<Value, Error> {
+    let mut fields: Vec<(String, Value)> = Vec::with_capacity(document.len());
+    let mut names = std::collections::BTreeSet::new();
+    for (name, field) in document {
+        if name.is_empty() || !names.insert(name.as_str()) {
+            return Err(Error::BadInput("a field has no name, or a name twice"));
+        }
+        let value = match field {
+            Field::String(text) => ("stringValue", string(text)),
+            // As text: a JSON number would lose digits of a large one.
+            Field::Integer(number) => ("integerValue", string(&number.to_string())),
+            Field::Bool(value) => ("booleanValue", Value::Bool(*value)),
+        };
+        fields.push((name.clone(), object(vec![value])));
+    }
+    Ok(Value::Object(fields.into()))
+}
+
+/// The fields of a document that the service sent.
+fn read(found: &Value) -> Result<Document, Error> {
+    // A document with no field has no `fields` member.
+    let Some(fields) = found.get("fields") else {
+        return Ok(Vec::new());
+    };
+    let Value::Object(fields) = fields else {
+        return Err(Error::Answer("fields"));
+    };
+    let mut document = Vec::with_capacity(fields.len());
+    for (name, typed) in fields {
+        let field = match typed {
+            Value::Object(one) => match one.as_slice() {
+                [(kind, Value::String(text))] if kind == "stringValue" => Field::String(text.clone()),
+                [(kind, Value::String(text))] if kind == "integerValue" => {
+                    Field::Integer(text.parse().map_err(|_| Error::Answer("integerValue"))?)
+                }
+                [(kind, Value::Bool(value))] if kind == "booleanValue" => Field::Bool(*value),
+                _ => return Err(Error::Answer("a field of a type that is not read here")),
+            },
+            _ => return Err(Error::Answer("fields")),
+        };
+        document.push((name.clone(), field));
+    }
+    Ok(document)
+}
+
+/// Writes the document, replacing the one with the same ID.
+pub fn put(google: &Google, collection: &str, id: &str, document: &Document) -> Result<(), Error> {
+    let path = format!("/v1/{}", name(google, collection, id)?);
+    let body = object(vec![("fields", write(document)?)]);
+    google.call(SERVICE, "PATCH", &path, Some(&body)).map(|_| ())
+}
+
+/// The document with this ID, or `None`. A database or a project that is not there is an error, not
+/// `None`: this asks with `batchGet`, which says `missing` only for a document.
+pub fn get(google: &Google, collection: &str, id: &str) -> Result<Option<Document>, Error> {
+    let name = name(google, collection, id)?;
+    let path = format!("/v1/{}:batchGet", root(google));
+    let body = object(vec![("documents", Value::Array(vec![string(&name)]))]);
+    let answer = google.call(SERVICE, "POST", &path, Some(&body))?;
+    let Value::Array(items) = &answer else {
+        return Err(Error::Answer("not a list"));
+    };
+    for item in items {
+        if let Some(found) = item.get("found") {
+            return match found.get("name").and_then(Value::as_str) {
+                Some(other) if other == name => read(found).map(Some),
+                _ => Err(Error::Answer("another document than the one asked for")),
+            };
+        }
+        if item.get("missing").and_then(Value::as_str) == Some(name.as_str()) {
+            return Ok(None);
+        }
+    }
+    Err(Error::Answer("neither found nor missing"))
+}
+
+/// Deletes the document with this ID. It is not an error if there is none.
+pub fn delete(google: &Google, collection: &str, id: &str) -> Result<(), Error> {
+    let path = format!("/v1/{}", name(google, collection, id)?);
+    google.call(SERVICE, "DELETE", &path, None).map(|_| ())
+}

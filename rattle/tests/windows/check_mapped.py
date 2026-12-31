@@ -4,7 +4,7 @@
 """check_mapped.py --size SECTION EXE prints the size in the file of that section, which build.sh uses to find a program whose section
 fills its pages exactly.
 check_mapped.py EXE [--imports DLL!NAME,...] [--entry HEX]: reads a PE written by the linker for Windows (`pe::mapped`), with
-`struct` only, and checks what Windows needs of it: the headers, the sections (page aligned, one after the other, not both writable
+Python's own modules only, and checks what Windows needs of it: the headers, the sections (page aligned, one after the other, not both writable
 and executable, entry in the code), the import directory (names in the lookup table, an address table that starts as its copy, and
 the address table first in the last section, where the runtime looks for it) and the relocation directory. With `--imports`, the
 imports are exactly that list, in that order (the runtime calls them by number). With `--uses`, the imports are the runtime's 13
@@ -18,7 +18,7 @@ and then `call rax` (the runtime) or `jmp rax` (the routine that the link adds f
 adapter calls). Every such site has to point at the address table and at the slot of a function (not at a zero that ends
 a DLL's list, not beyond the table). The runtime's sites use only its 13 slots, and the routines use each slot after
 those 13, and no other except those 13, once. Exits 1 on the first rule that fails."""
-import os, re, struct, sys
+import hashlib, os, re, struct, sys
 
 PAGE = 4096
 if sys.argv[1] == '--size':
@@ -181,22 +181,6 @@ if rel:
 # The debug directory (`check_image.py` judges images of `pe::write`, which have another layout, and cannot read this one; the
 # build id is read the same way as there). One entry of type 16 (REPRO) in a section, whose data is a length and a hash of the whole file
 # with the hash's own bytes zero, and that the writer filled in last.
-M64 = (1 << 64) - 1
-def folded(a, b):
-    product = (a & M64) * (b & M64)
-    return (product & M64) ^ (product >> 64)
-def fold_hash(word, data):
-    """`FoldHasher` of library/core/src/hash/fold.rt over `write_u64(word)` and `write(data)`, as in check_image.py."""
-    def read(end, n): return int.from_bytes(data[end - n:end], 'little')
-    state = folded(0x243F6A8885A308D3 ^ word, 0x9E3779B97F4A7C15 ^ (8 << 1))
-    n = len(data)
-    state = (state + n) & M64
-    at_ = 0
-    while n - at_ > 16:
-        at_ += 16
-        state = folded(read(at_ - 8, 8) ^ state, read(at_, 8) ^ 0x9E3779B97F4A7C15)
-    first = 8 if n < 16 else n - 8
-    return folded(read(first, 8) ^ state, read(n, 8) ^ 0x9E3779B97F4A7C15)
 dbg, dbgsize = dirs[6]
 need(dbgsize == 28, 'the debug directory is not one entry of 28 bytes')
 e = at(dbg, 28)
@@ -207,5 +191,5 @@ need(struct.unpack_from('<I', d, dptr)[0] == 32, 'the build id length word is no
 sealed = d[dptr + 4:dptr + 36]
 need(any(sealed), 'the build id is not filled in (all zero)')
 zeroed = d[:dptr + 4] + bytes(32) + d[dptr + 36:]
-need(sealed == b''.join(struct.pack('<Q', fold_hash(w, zeroed)) for w in range(4)), 'the build id is not the hash of the file')
+need(sealed == hashlib.sha256(zeroed).digest(), 'the build id is not the SHA-256 of the file')
 print(f"OK   {sys.argv[1]}: {len(secs)} sections, entry {entry:#x}, imports {', '.join(names)}")

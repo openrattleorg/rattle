@@ -26,6 +26,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import subjects
+
 ROOT = Path(__file__).resolve().parents[2]
 CC = ["cc", "-O2", "-Wall", "-Wextra", "-Werror"]
 
@@ -97,9 +99,7 @@ def compare(folder, program, arguments):
 
 
 def plant(text, old, new):
-    if text.count(old) != 1:
-        raise ValueError(f"the text to change is there {text.count(old)} times: {old}")
-    return text.replace(old, new)
+    return subjects.replace_once(text, old, new)
 
 
 def judge(name, clean, planted, seen):

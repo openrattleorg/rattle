@@ -63,8 +63,9 @@ class Models(unittest.TestCase):
             self.assertNotEqual(m.plant(text, old, new), text, name)
 
     def test_a_plant_whose_line_moved_is_an_error(self):
-        with self.assertRaises(ValueError):
-            m.plant("a = 1\n", "a = 2", "a = 3")
+        for text in ("a = 1\n", "a = 2\na = 2\n"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                m.plant(text, "a = 2", "a = 3")
 
 
 if __name__ == "__main__":

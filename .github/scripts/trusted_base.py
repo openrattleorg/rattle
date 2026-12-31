@@ -127,6 +127,7 @@ def trusted(path, pats):
 
 
 CORE_TEAM = "@openrattleorg/core-maintainers"
+OWNER_ALONE = "@" + review_hold.OWNER
 
 
 def core_maintainers(text=None):
@@ -136,16 +137,43 @@ def core_maintainers(text=None):
     return review_hold.core_maintainers(text)
 
 
-def owners(path, text=None):
-    """The owners GitHub gives path: those of the last CODEOWNERS line matching it."""
+def owner_rules(text=None):
+    """CODEOWNERS as (pattern, owners) pairs, in file order."""
     if text is None:
         text = (ROOT / ".github/CODEOWNERS").read_text()
-    found = []
-    for line in text.splitlines():
-        parts = line.split("#", 1)[0].split()
-        if parts and (parts[0] == "*" or trusted(path, [parts[0]])):
-            found = parts[1:]
+    rules = []
+    for raw in text.splitlines():
+        parts = raw.split("#", 1)[0].split()
+        if parts:
+            rules.append((parts[0], tuple(parts[1:])))
+    return rules
+
+
+def _matches_owner(path, pat):
+    """One reading of CODEOWNERS: a form that patterns() refuses never matches, so it never clears an owner."""
+    if pat == "*":
+        return True
+    return any(form.match(pat) for form in FORMS) and trusted(path, [pat])
+
+
+def owners_of(path, rules):
+    """GitHub's rule: the last matching line decides; a line with no owner clears it.
+
+    Fail closed: a path that no line matches is treated as the owner's alone.
+    """
+    found = (OWNER_ALONE,)
+    for pat, names in rules:
+        if _matches_owner(path, pat):
+            found = names
     return found
+
+
+def owners(path, text=None):
+    """The owners GitHub gives path: those of the last CODEOWNERS line matching it.
+
+    Fail closed: a path that no line matches is treated as the owner's alone.
+    """
+    return list(owners_of(path, owner_rules(text)))
 
 
 def owner_only(files, text=None):

@@ -692,6 +692,16 @@ class Owners(unittest.TestCase):
         with self.assertRaises(T.BadPattern):
             T.patterns("/antt/kernels/ @o\n* @o\n")
 
+    def test_gate_and_trusted_base_share_one_owners_function(self):
+        self.assertIs(G.owner_rules, T.owner_rules)
+        self.assertIs(G.owners, T.owners_of)
+        co = "/docs/\n"
+        rules = G.owner_rules(co)
+        self.assertEqual(G.owners("other/file.txt", rules), (G.OWNER_ALONE,))
+        self.assertEqual(list(G.owners("other/file.txt", rules)), T.owners("other/file.txt", co))
+        self.assertEqual(G.owners("docs/guide.md", rules), ())
+        self.assertEqual(list(G.owners("docs/guide.md", rules)), T.owners("docs/guide.md", co))
+
 
 class Policy(unittest.TestCase):
     def test_bad_values_are_refused(self):

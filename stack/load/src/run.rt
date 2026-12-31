@@ -1,0 +1,315 @@
+//! Sending the requests: the schedule, the worker threads and their counts.
+//!
+//! Owns: `Schedule`, `Config`, `Running` and `run`. Never absorbs: one exchange, which is
+//! `exchange.rt`, and what a run is judged by, which is `soak.rt`.
+//!
+//! There are two ways to load a server, and they measure different things. In a closed
+//! loop each connection sends its next request when the last answer has come, so a server
+//! that stalls also stalls the load, and the requests that would have waited are never
+//! sent and never timed. Gil Tene calls this coordinated omission (his talk "How NOT to
+//! Measure Latency", and the README of `wrk2`, which fixed `wrk`). At a fixed rate the
+//! requests are due at fixed times, whatever the answers do, and a request's latency runs
+//! from when it was due: a request that had to wait for a slow answer ahead of it on its
+//! connection is late by that wait, as a user would be.
+//!
+//! The properties it keeps, tested in `tests.rt`: with a number of requests, exactly that
+//! many are sent, over any number of connections; with a duration at a rate, the requests
+//! sent are the rate times the duration (rounded up), the i-th due at i over the rate
+//! with no drift, and they arrive at the server at about that rate and not in one burst;
+//! without a rate the connections send as fast as they are answered; with keep-alive a
+//! connection is opened once for each worker (and again after the server closes it), and
+//! without it once for each request; a request that fails is counted by kind and is not an
+//! answer, with no latency recorded; a slow answer shows in the latency of the requests that
+//! were due behind it, which is what a closed loop would hide; a run ends when its number
+//! of requests or its duration is reached, and a `stop` ends it at once; a worker that
+//! panics ends the run rather than leaving it waiting for a thread that will never finish,
+//! and the request it lost is one failed request in the report as in the counters a soak run
+//! reads while it waits, after the ones it counted before the panic.
+
+use crate::exchange::{Failure, Link, Outcome};
+use crate::histogram::Histogram;
+use crate::report::Report;
+use crate::spec::Spec;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// When requests are due, and when the run ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Schedule {
+    /// Requests a second over all connections; none is a closed loop.
+    pub rate: Option<u64>,
+    pub duration: Option<Duration>,
+    pub requests: Option<u64>,
+}
+
+impl Schedule {
+    /// When request number `index` (from 0) is due, as the time since the start, or `None` if the
+    /// run is over before it. `now` is the time since the start, which is when a request is due in a
+    /// closed loop. At a rate the i-th is due at `i / rate`, worked out from `i` and not by adding up
+    /// intervals, so there is no drift.
+    pub fn due(&self, index: u64, now: Duration) -> Option<Duration> {
+        if self.requests.is_some_and(|n| index >= n) {
+            return None;
+        }
+        let due = match self.rate {
+            Some(rate) => Duration::from_nanos((u128::from(index) * 1_000_000_000 / u128::from(rate)) as u64),
+            None => now,
+        };
+        if self.duration.is_some_and(|d| due >= d) {
+            return None;
+        }
+        Some(due)
+    }
+}
+
+/// What to send, to whom, and how.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub spec: Spec,
+    pub addresses: Vec<SocketAddr>,
+    /// Worker threads, each with one connection at a time.
+    pub connections: usize,
+    /// Keep a connection for the next request (otherwise one for each request).
+    pub keep_alive: bool,
+    pub schedule: Schedule,
+    /// For one request: connecting, sending and the whole answer.
+    pub timeout: Duration,
+}
+
+impl Config {
+    /// Says what is wrong with these settings, before anything is sent.
+    pub fn check(&self) -> Result<(), String> {
+        let Schedule { rate, duration, requests } = self.schedule;
+        if self.connections == 0 {
+            return Err("there must be at least one connection".to_string());
+        }
+        if rate == Some(0) {
+            return Err("the rate must be at least 1 request a second".to_string());
+        }
+        if duration.is_none() && requests.is_none() {
+            return Err("give a duration or a number of requests, or the run would never end".to_string());
+        }
+        if duration == Some(Duration::ZERO) || requests == Some(0) {
+            return Err("the duration and the number of requests must not be zero".to_string());
+        }
+        if self.timeout.is_zero() {
+            return Err("the timeout must not be zero".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// What the workers share, and what a soak run can read while they work.
+struct Shared {
+    next: AtomicU64,
+    answered: AtomicU64,
+    failed: AtomicU64,
+    alive: AtomicUsize,
+    stop: AtomicBool,
+}
+
+/// What one worker counted.
+#[derive(Default)]
+struct Partial {
+    sent: u64,
+    answered: u64,
+    statuses: BTreeMap<u16, u64>,
+    failures: BTreeMap<Failure, u64>,
+    latency: Histogram,
+    service: Histogram,
+    bytes: u64,
+    connects: u64,
+    retries: u64,
+    last: Option<Instant>,
+}
+
+impl Partial {
+    /// Counts one request that has ended.
+    fn record(&mut self, outcome: Outcome, latency: Duration, service: Duration) {
+        self.sent += 1;
+        self.connects += outcome.connects;
+        self.retries += u64::from(outcome.retried);
+        match outcome.result {
+            Ok(answer) => {
+                self.answered += 1;
+                *self.statuses.entry(answer.status).or_insert(0) += 1;
+                self.bytes += answer.body as u64;
+                self.latency.record(nanos(latency));
+                self.service.record(nanos(service));
+            }
+            Err(failure) => {
+                *self.failures.entry(failure).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Counts a request that was started and got no outcome to record: the worker that sent it
+    /// panicked. It is a request that failed like any other, and the only kind the run has no
+    /// word of its own for, so it is `Other`.
+    fn lost(&mut self) {
+        self.sent += 1;
+        *self.failures.entry(Failure::Other).or_insert(0) += 1;
+    }
+}
+
+/// The time in nanoseconds, or the largest `u64` when it does not fit.
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// A run that is going on.
+pub struct Running {
+    shared: Arc<Shared>,
+    start: Instant,
+    open_loop: bool,
+    handles: Vec<JoinHandle<Partial>>,
+}
+
+/// Starts the workers. `config` must have passed `check`.
+pub fn start(config: Config) -> std::io::Result<Running> {
+    let shared = Arc::new(Shared {
+        next: AtomicU64::new(0),
+        answered: AtomicU64::new(0),
+        failed: AtomicU64::new(0),
+        alive: AtomicUsize::new(config.connections),
+        stop: AtomicBool::new(false),
+    });
+    let start = Instant::now();
+    let config = Arc::new(config);
+    let mut handles = Vec::new();
+    for _ in 0..config.connections {
+        let (mine, plan) = (Arc::clone(&shared), Arc::clone(&config));
+        let spawned = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+            // A worker that panics ends the run rather than leaving it waiting for a thread that
+            // will never say it is done, and its request is counted as one that failed. What it
+            // counted before the panic is kept: the partial is made here, outside the unwind
+            // boundary, and not by `work`.
+            let mut part = Partial::default();
+            if catch_unwind(AssertUnwindSafe(|| work(&mine, &plan, start, &mut part))).is_err() {
+                mine.failed.fetch_add(1, Ordering::SeqCst);
+                part.lost();
+            }
+            mine.alive.fetch_sub(1, Ordering::SeqCst);
+            part
+        });
+        match spawned {
+            Ok(handle) => handles.push(handle),
+            Err(e) => {
+                // Fewer connections than asked for would be a different test: stop and say so.
+                shared.stop.store(true, Ordering::SeqCst);
+                for handle in handles {
+                    let _ = handle.join();
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(Running { shared, start, open_loop: config.schedule.rate.is_some(), handles })
+}
+
+/// Runs `config` to its end.
+pub fn run(config: Config) -> std::io::Result<Report> {
+    Ok(start(config)?.finish())
+}
+
+impl Running {
+    /// Requests that failed so far: those with no answer, and answers of status 500 or more.
+    pub fn failed(&self) -> u64 {
+        self.shared.failed.load(Ordering::SeqCst)
+    }
+
+    /// How many requests were answered so far.
+    pub fn answered(&self) -> u64 {
+        self.shared.answered.load(Ordering::SeqCst)
+    }
+
+    /// The time since the run started.
+    pub fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    /// Whether every worker has ended.
+    pub fn is_finished(&self) -> bool {
+        self.shared.alive.load(Ordering::SeqCst) == 0
+    }
+
+    /// Ends the run soon: requests not yet started are not sent.
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits for the workers and adds up what they counted.
+    pub fn finish(self) -> Report {
+        let mut report = Report { open_loop: self.open_loop, ..Report::default() };
+        let mut last = self.start;
+        for handle in self.handles {
+            let Ok(part) = handle.join() else { continue };
+            report.sent += part.sent;
+            report.answered += part.answered;
+            report.bytes += part.bytes;
+            report.connects += part.connects;
+            report.retries += part.retries;
+            report.latency.merge(&part.latency);
+            report.service.merge(&part.service);
+            for (status, n) in part.statuses {
+                *report.statuses.entry(status).or_insert(0) += n;
+            }
+            for (failure, n) in part.failures {
+                *report.failures.entry(failure).or_insert(0) += n;
+            }
+            last = last.max(part.last.unwrap_or(self.start));
+        }
+        report.elapsed = last.duration_since(self.start);
+        report
+    }
+}
+
+/// What one worker does: takes the next request, waits until it is due, sends it and counts it.
+fn work(shared: &Shared, config: &Config, start: Instant, part: &mut Partial) {
+    let mut link = Link::new(&config.spec, config.addresses.clone(), config.keep_alive, config.timeout);
+    let open_loop = config.schedule.rate.is_some();
+    while !shared.stop.load(Ordering::SeqCst) {
+        let index = shared.next.fetch_add(1, Ordering::SeqCst);
+        let Some(due) = config.schedule.due(index, start.elapsed()) else { break };
+        let due_at = start + due;
+        if open_loop && !wait_until(due_at, &shared.stop) {
+            break;
+        }
+        let sent_at = Instant::now();
+        let outcome = link.request();
+        let done = Instant::now();
+        let from = if open_loop { due_at } else { sent_at };
+        match &outcome.result {
+            Ok(answer) => {
+                shared.answered.fetch_add(1, Ordering::SeqCst);
+                if answer.status >= 500 {
+                    shared.failed.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Err(_) => {
+                shared.failed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        part.record(outcome, done.saturating_duration_since(from), done.duration_since(sent_at));
+        part.last = Some(done);
+    }
+}
+
+/// Sleeps until `when`; false if `stop` was set first.
+fn wait_until(when: Instant, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let left = when.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}

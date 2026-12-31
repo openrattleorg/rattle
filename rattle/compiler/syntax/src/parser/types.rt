@@ -612,6 +612,8 @@ pub(super) fn more_bounds(parser: &mut Parser<'_>, limit: u32)
     }
 }
 
+/// Parses one bound in a bound list: a lifetime, a `use<...>` capture bound, or a trait bound
+/// with an optional `(`, `?`, and `for<...>` binder followed by its trait path.
 fn bound(parser: &mut Parser<'_>)
     ensures { Begins bound (rank 4) parser.old parser.new }
 {
@@ -630,6 +632,7 @@ fn bound(parser: &mut Parser<'_>)
     parser.later(&[Task::TraitPath, Task::Close(start, Form::TraitBound)]);
 }
 
+/// Parses a `use<...>` precise-capturing bound and wraps it as a `UseBound` node.
 fn use_bound(parser: &mut Parser<'_>)
     ensures { Parses use_bound parser.old parser.new }
 {
@@ -641,6 +644,7 @@ fn use_bound(parser: &mut Parser<'_>)
     parser.close(start, Form::UseBound);
 }
 
+/// Parses the comma-separated capture items inside a `use<...>` bound until `>` or end of input.
 fn captures(parser: &mut Parser<'_>)
     ensures { Parses captures parser.old parser.new }
 {
@@ -654,6 +658,7 @@ fn captures(parser: &mut Parser<'_>)
     parser.fail(Error::TooLong);
 }
 
+/// Parses one capture in a `use<...>` bound: a lifetime token or a name.
 fn capture(parser: &mut Parser<'_>)
     ensures { Parses capture parser.old parser.new }
 {
@@ -664,6 +669,7 @@ fn capture(parser: &mut Parser<'_>)
     }
 }
 
+/// Parses the path of a trait bound, or reports an error when no plain path starts here.
 pub(super) fn trait_path(parser: &mut Parser<'_>)
     ensures { Begins trait_path (rank 3) parser.old parser.new }
 {
@@ -674,6 +680,8 @@ pub(super) fn trait_path(parser: &mut Parser<'_>)
     }
 }
 
+/// Reports whether the current token is a clause keyword (`always`, `canceled`,
+/// `panics_only_if`, `spec`, or `total_if`) that can introduce a contract clause.
 fn at_clause_word(parser: &Parser<'_>) -> bool
     ensures { result ≡ passes at_clause_word parser.now }
 {
@@ -695,6 +703,9 @@ pub(super) fn at_clause(parser: &Parser<'_>) -> bool
         || (at_clause_word(parser) && (parser.second_is(OpenBrace) || parser.second_is(Identifier)))
 }
 
+/// Reports whether a bound can start here: a lifetime, `(`, `?`, a `for` binder, a `use<...>`
+/// bound, or a plain path that is not a `logic` binder. When this returns `true`, the current
+/// token exists.
 fn at_bound(parser: &Parser<'_>) -> bool
     ensures passes { result ≡ passes at_bound parser.now }
     ensures text { result ≡ true → 0 < size parser.now.tokens.rest }
@@ -741,6 +752,8 @@ fn at_bound_ahead(tokens: &Lexer<'_>) -> bool
             && !(is_word(tokens, "logic") && is_second(tokens, Identifier)))
 }
 
+/// Lookahead form of `at_plain_path`: reports whether a plain (unqualified) path starts at
+/// the current token of `tokens`.
 fn at_plain_path_ahead(tokens: &Lexer<'_>) -> bool
     ensures { result ≡ at_plain_path tokens.now.rest }
 {
@@ -753,12 +766,14 @@ fn at_plain_path_ahead(tokens: &Lexer<'_>) -> bool
         || is_at(tokens, OpenPath)
 }
 
+/// Reports whether the current lookahead token's text is exactly `word`.
 fn is_word(tokens: &Lexer<'_>, word: &str) -> bool
     ensures { result ≡ at_word word.now tokens.now.rest }
 {
     tokens.token_text() == word.as_bytes()
 }
 
+/// Reports whether the token after the current lookahead token has kind `kind`.
 fn is_second(tokens: &Lexer<'_>, kind: TokenKind) -> bool
     ensures { result ≡ second_is kind tokens.now.rest }
 {

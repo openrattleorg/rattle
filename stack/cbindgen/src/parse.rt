@@ -294,6 +294,8 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// Consume the rest of this token range and keep up to 60 characters
+    /// to describe the unsupported type.
     fn unread(&mut self) -> Type {
         let text = text_of(self.rest());
         self.at = self.end;
@@ -301,6 +303,8 @@ impl<'a> Reader<'a> {
         Type::Other(format!("`{short}`"))
     }
 
+    /// Read a type once `ty` has checked the nesting limit. Read nested
+    /// types through `ty` so they count against that limit too.
     fn ty_inside(&mut self) -> Type {
         if self.eat_sign('*') {
             let mutable = self.is_word(0, "mut");
@@ -379,6 +383,8 @@ impl<'a> Reader<'a> {
         Type::Path(words, arguments)
     }
 
+    /// Read a function signature. Only the C calling convention yields a
+    /// `Type::Function`; other conventions get a reason for leaving it out.
     fn function_pointer(&mut self) -> Type {
         self.eat_word("unsafe");
         let abi = self.abi();
@@ -465,6 +471,8 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Read past a function and return it only if it has an export attribute.
+    /// Keep the reason for refusing a conditional, generic, method, or non-C export.
     fn function(&mut self, attributes: Attributes, abi: Option<String>, method: bool) -> Option<Export> {
         let name = self.word();
         let generic = self.parameters_of_type();
@@ -501,6 +509,8 @@ impl<'a> Reader<'a> {
         Some(Export { symbol, docs: attributes.docs, parameters, result, refused })
     }
 
+    /// Read named or tuple fields, keeping their docs and conditions.
+    /// Skip fields that are present only in tests.
     fn fields(mut self, named: bool) -> Vec<Field> {
         let mut found = Vec::new();
         while self.at < self.end {
@@ -532,6 +542,8 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// Read non-test enum variants and their explicit values, if any.
+    /// Note whether each variant has fields without reading those fields.
     fn variants(mut self) -> Vec<Variant> {
         let mut found = Vec::new();
         while self.at < self.end {
@@ -567,6 +579,8 @@ impl<'a> Reader<'a> {
         !limited
     }
 
+    /// Expand a `use` tree, carrying `before` into each nested group.
+    /// A glob has no local name, and `as _` adds nothing.
     fn uses(&mut self, before: &[String], found: &mut Vec<Use>) {
         self.depth += 1;
         let mut path = before.to_vec();
@@ -607,6 +621,8 @@ impl<'a> Reader<'a> {
         self.depth -= 1;
     }
 
+    /// Collect the items in this token range. If reading an item makes no
+    /// progress, move past one token or a whole bracketed group.
     fn module(mut self, method: bool) -> Module {
         let mut found = Module { items: Vec::new(), exports: Vec::new(), uses: Vec::new(), children: Vec::new() };
         while self.at < self.end {
@@ -623,6 +639,8 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// Read one item after its attributes. Skip test-only items and keep
+    /// exported methods so the header can say why they were left out.
     fn item(&mut self, attributes: Attributes, method: bool, found: &mut Module) {
         let public = self.visibility();
         let mut ahead = *self;
@@ -706,6 +724,8 @@ impl<'a> Reader<'a> {
         Reader { depth: self.depth + 1, end, ..self }
     }
 
+    /// Read the rest of a type, constant, struct, enum, or union after its
+    /// name and generic parameters. Leave a constant's value as tokens.
     fn definition(&mut self, keyword: &str) -> Option<Kind> {
         match keyword {
             "type" => {
@@ -748,10 +768,14 @@ impl<'a> Reader<'a> {
 }
 
 impl Attributes {
+    /// Records settings from the tokens inside one `#[...]`, starting at
+    /// depth zero.
     fn add(&mut self, inside: Reader<'_>) -> Result<(), String> {
         self.add_depth(inside, 0)
     }
 
+    /// Reads recognized attributes, tracking nesting through `unsafe(...)`
+    /// and `cfg_attr(...)`. Returns an error at the nesting limit.
     fn add_depth(&mut self, mut inside: Reader<'_>, depth: usize) -> Result<(), String> {
         if depth >= MAX_DEPTH {
             return Err("attributes are nested too deeply".to_string());
@@ -819,6 +843,9 @@ impl Attributes {
     }
 }
 
+/// Collects one source file's items for a C header without compiling it.
+/// Reports tokenizing errors, unmatched brackets, or attributes nested
+/// too deeply.
 pub fn read(source: &str) -> Result<Module, String> {
     let tokens = lex::read(source)?;
     let ends = lex::pairs(&tokens)?;

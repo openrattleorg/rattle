@@ -1,0 +1,617 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Follows one function's code, and keeps how far each register is below the function's start.
+//!
+//! It runs the code on ranges: a stack pointer is so many bytes below where it was when the function
+//! started, and any other value is unknown. Where paths meet, the ranges join.
+
+use crate::decode::{self, Inst, Memory, Op, RBP, REGISTERS, RSP};
+use crate::elf::{Elf, Function, number_at};
+use std::collections::{BTreeMap, VecDeque};
+
+/// How often paths may move the ranges at one address. Then a loop is taken to move them forever.
+const MAX_VISITS: u32 = 64;
+
+/// A jump table has at most this many entries.
+const MAX_CASES: i64 = 1 << 16;
+
+/// What is known of a register.
+#[derive(Clone, Copy, PartialEq)]
+enum Value {
+    Unknown,
+    /// This many bytes below the start, at least and at most.
+    Below(i64, i64),
+    /// A number from 0 to this one.
+    UpTo(i64),
+    /// Such a number times this one.
+    Multiple(i64, i64),
+    /// Below the start by a number of bytes that only a run knows.
+    FarBelow,
+    /// On a stack that the code was given.
+    Elsewhere(i64, i64),
+    Address(usize),
+    /// An entry of the table of distances here, which has at most so many entries.
+    Offset(usize, i64),
+    /// The table's address and an entry.
+    Case(usize, i64),
+    /// An address, plus up to so many times a number.
+    Places(usize, i64, i64),
+}
+
+use Value::{Below, Elsewhere, FarBelow, Unknown, UpTo};
+
+impl Value {
+    /// What holds on both of two paths.
+    fn join(self, other: Value) -> Value {
+        match (self, other) {
+            _ if self == other => self,
+            (Below(a, b), Below(c, d)) => Below(a.min(c), b.max(d)),
+            (Elsewhere(a, b), Elsewhere(c, d)) => Elsewhere(a.min(c), b.max(d)),
+            (FarBelow, Below(..)) | (Below(..), FarBelow) => FarBelow,
+            (UpTo(a), UpTo(b)) => UpTo(a.max(b)),
+            _ => Unknown,
+        }
+    }
+
+    /// The value less a number.
+    fn lowered(self, by: i64) -> Value {
+        match self {
+            Below(a, b) => Below(a.saturating_add(by), b.saturating_add(by)),
+            Elsewhere(a, b) => Elsewhere(a.saturating_add(by), b.saturating_add(by)),
+            Value::Address(it) => Value::Address(it.wrapping_sub(by as usize)),
+            FarBelow => FarBelow,
+            _ => Unknown,
+        }
+    }
+
+    /// The value less one that isn't known.
+    fn less_unknown(self) -> Value {
+        match self {
+            Below(..) | FarBelow => FarBelow,
+            _ => Unknown,
+        }
+    }
+}
+
+/// What is known before an instruction.
+#[derive(Clone, Copy, PartialEq)]
+struct State {
+    registers: [Value; REGISTERS],
+    /// The last comparison of a register with a number, if the flags may still have it.
+    compared: Option<(u8, i64)>,
+    /// Where the frame keeps the stack pointer of the start, as so many bytes below that. A frame
+    /// that is aligned to more than 16 bytes gets it from there. Nothing else is taken to write it.
+    saved: Option<(i64, i64)>,
+}
+
+impl State {
+    /// Writes a register, so a comparison of it no longer counts.
+    fn set(&mut self, register: u8, value: Value) {
+        self.registers[register as usize] = value;
+        if self.compared.is_some_and(|it| it.0 == register) {
+            self.compared = None;
+        }
+    }
+
+    /// What is known of a register.
+    fn get(&self, register: u8) -> Value {
+        self.registers[register as usize]
+    }
+
+    /// The address that an operand in memory stands for.
+    fn sum(&self, at: Memory) -> Value {
+        let base = match at.base {
+            Some(it) => self.get(it),
+            None if at.index.is_none() && at.is_plain => return Value::Address(at.offset as usize),
+            None => return Unknown,
+        };
+        match at.index {
+            None => base.lowered(at.offset.wrapping_neg()),
+            Some(it) => match (base, self.get(it)) {
+                (UpTo(last), UpTo(_)) if at.base == at.index && at.offset == 0 => {
+                    Value::Multiple(at.scale as i64 + 1, last)
+                }
+                _ => base.less_unknown(),
+            },
+        }
+    }
+
+    /// What holds on both of two paths.
+    fn join(&mut self, other: &State) {
+        for (mine, other) in self.registers.iter_mut().zip(&other.registers) {
+            *mine = mine.join(*other);
+        }
+        if self.compared != other.compared {
+            self.compared = None;
+        }
+        if self.saved != other.saved {
+            self.saved = None;
+        }
+    }
+
+    /// The comparison said that the register is at most `last`, as a number with no sign.
+    fn limit(&mut self, register: u8, last: i64) {
+        if self.get(register) == Unknown && 0 <= last && last < MAX_CASES {
+            self.registers[register as usize] = UpTo(last);
+        }
+    }
+}
+
+/// Why a function's stack isn't known.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Gap {
+    UnknownInstruction,
+    /// Such as a frame with room for a value of a generic type.
+    SizeAtRunTime,
+    GrowsInLoop,
+    /// Outside the runtime, whose code does so to start a thread and to give up on a table.
+    UnknownPointer,
+    /// It returns, or leaves that to another function, and `rsp` isn't where it was at the start.
+    MovedAtReturn,
+    UnknownJump,
+}
+
+/// Where a call leads.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Callee {
+    At(usize),
+    Pointer,
+}
+
+/// A call, or a jump to another function.
+#[derive(Clone, Copy)]
+pub struct Call {
+    pub callee: Callee,
+    /// How far below the function's start the callee starts.
+    pub depth: i64,
+    /// The code before it moved to another stack, from whose start the depth counts.
+    pub is_elsewhere: bool,
+    /// It is a jump, so the callee returns for the function.
+    pub is_jump: bool,
+    /// The jump's address, if `rsp` isn't where it was at the start. Then the callee must not return.
+    pub moved_jump: Option<usize>,
+}
+
+/// What following a function gave.
+pub struct Walk {
+    /// The furthest that the function itself moves `rsp`.
+    pub depth: i64,
+    pub calls: Vec<Call>,
+    /// Each with an address where it is so.
+    pub gaps: BTreeMap<Gap, usize>,
+    /// It has a `ret` of its own.
+    pub returns: bool,
+    /// It moves to a stack that it was given.
+    pub has_other_stack: bool,
+    /// Addresses that the code makes.
+    pub addresses: Vec<usize>,
+    /// Each instruction with its length and where `rsp` may be before it, if that is known.
+    pub code: BTreeMap<usize, (usize, Option<(i64, i64)>)>,
+}
+
+/// Follows the code from `start`, which is in `function`.
+pub fn walk(elf: &Elf, function: Function, start: usize) -> Walk {
+    let mut walker = Walker {
+        elf,
+        function,
+        states: BTreeMap::new(),
+        pending: Vec::new(),
+        tables: VecDeque::new(),
+        walk: Walk {
+            depth: 0,
+            calls: Vec::new(),
+            gaps: BTreeMap::new(),
+            returns: false,
+            has_other_stack: false,
+            addresses: Vec::new(),
+            code: BTreeMap::new(),
+        },
+    };
+    let mut first = State {
+        registers: [Unknown; REGISTERS],
+        compared: None,
+        saved: None,
+    };
+    first.set(RSP, Below(0, 0));
+    walker.reach(start, &first);
+    loop {
+        while let Some(address) = walker.pending.pop() {
+            walker.step(address);
+        }
+        let Some(table) = walker.tables.pop_front() else {
+            break;
+        };
+        walker.follow_entry(table);
+    }
+    walker.finish()
+}
+
+/// An address that a path has reached, and what the paths to it agree on.
+struct Visit {
+    state: State,
+    count: u32,
+    is_pending: bool,
+}
+
+/// Distances from the table's address to code in the function.
+struct JumpTable {
+    address: usize,
+    /// The next entry to follow, and how many there are at most.
+    index: usize,
+    count: usize,
+    state: State,
+}
+
+/// The work of following a function.
+struct Walker<'a, 'b> {
+    elf: &'a Elf<'b>,
+    function: Function<'b>,
+    states: BTreeMap<usize, Visit>,
+    pending: Vec<usize>,
+    /// They wait until all other code is read, since a table may end where another starts.
+    tables: VecDeque<JumpTable>,
+    walk: Walk,
+}
+
+impl Walker<'_, '_> {
+    /// Notes why the stack is not known, with the first address where that is so.
+    fn gap(&mut self, gap: Gap, address: usize) {
+        self.walk.gaps.entry(gap).or_insert(address);
+    }
+
+    /// A path leads to this address in this state.
+    fn reach(&mut self, address: usize, state: &State) {
+        let Some(visit) = self.states.get_mut(&address) else {
+            self.states.insert(
+                address,
+                Visit {
+                    state: *state,
+                    count: 1,
+                    is_pending: true,
+                },
+            );
+            self.pending.push(address);
+            return;
+        };
+        let before = visit.state;
+        visit.state.join(state);
+        if visit.state == before {
+            return;
+        }
+        visit.count += 1;
+        if visit.count > MAX_VISITS {
+            let is_growing = visit.state.get(RSP) != before.get(RSP);
+            for register in 0..REGISTERS as u8 {
+                if visit.state.get(register) != before.get(register) {
+                    visit
+                        .state
+                        .set(register, if register == RSP { FarBelow } else { Unknown });
+                }
+            }
+            if visit.state == before {
+                return;
+            }
+            if is_growing {
+                self.gap(Gap::GrowsInLoop, address);
+            }
+        }
+        let Some(visit) = self.states.get_mut(&address) else {
+            return;
+        };
+        if !visit.is_pending {
+            visit.is_pending = true;
+            self.pending.push(address);
+        }
+    }
+
+    /// The code goes on at an address that may be in another function, which then returns for this one.
+    fn go(&mut self, from: usize, address: usize, state: &State) {
+        if self.function.start <= address && address < self.function.end {
+            self.reach(address, state);
+        } else {
+            self.call(Callee::At(address), state, Some(from));
+        }
+    }
+
+    /// Notes a call, with how deep the callee starts.
+    fn call(&mut self, callee: Callee, state: &State, jump: Option<usize>) {
+        // A call pushes where to return.
+        let pushed = if jump.is_some() { 0 } else { 8 };
+        let (depth, is_elsewhere) = match state.get(RSP) {
+            Below(_, it) => (it + pushed, false),
+            Elsewhere(_, it) => (it + pushed, true),
+            // The function has a gap already, so the callee only has to be known.
+            _ => (0, false),
+        };
+        let is_jump = jump.is_some();
+        let is_moved = !matches!(state.get(RSP), Below(0, 0) | Elsewhere(..));
+        // One through a pointer has its own gap.
+        let moved_jump = jump.filter(|_| is_moved && callee != Callee::Pointer);
+        self.walk.calls.push(Call {
+            callee,
+            depth,
+            is_elsewhere,
+            is_jump,
+            moved_jump,
+        });
+    }
+
+    /// The instruction at an address of the function.
+    fn inst(&self, address: usize) -> Option<Inst> {
+        let size = self.function.end.checked_sub(address)?;
+        let bytes = self.elf.bytes_at(address)?;
+        decode::decode(&bytes[..size.min(bytes.len())], address)
+    }
+
+    /// Follows the instruction at an address, and goes on where it leads.
+    fn step(&mut self, address: usize) {
+        let Some(visit) = self.states.get_mut(&address) else {
+            return;
+        };
+        visit.is_pending = false;
+        let mut state = visit.state;
+        let Some(inst) = self.inst(address) else {
+            self.gap(Gap::UnknownInstruction, address);
+            return;
+        };
+        let next = address + inst.length;
+
+        match inst.op {
+            Op::Call(to) => {
+                self.call(Callee::At(to), &state, None);
+                after_call(&mut state);
+            }
+            Op::CallThrough => {
+                self.call(Callee::Pointer, &state, None);
+                after_call(&mut state);
+            }
+            Op::Jump(to) => return self.go(address, to, &state),
+            Op::Branch(to, condition) => {
+                let mut taken = state;
+                if let Some((register, number)) = state.compared {
+                    // `jb`, `jae`, `jbe` and `ja`
+                    match condition {
+                        2 => taken.limit(register, number - 1),
+                        3 => state.limit(register, number - 1),
+                        6 => taken.limit(register, number),
+                        7 => state.limit(register, number),
+                        _ => {}
+                    }
+                }
+                self.go(address, to, &taken);
+            }
+            Op::JumpThrough(register) => return self.jump_through(address, register, &state),
+            Op::Return => {
+                self.walk.returns = true;
+                if !matches!(state.get(RSP), Below(0, 0) | Elsewhere(..)) {
+                    self.gap(Gap::MovedAtReturn, address);
+                }
+                return;
+            }
+            Op::Stop => return,
+            // Only one that ends the thread has no code after it.
+            Op::SystemCall if next >= self.function.end => return,
+            Op::SystemCall => {
+                // `rax`, `rcx` and `r11`
+                for register in [0, 1, 11] {
+                    state.set(register, Unknown);
+                }
+            }
+            _ => self.compute(&mut state, inst.op, address),
+        }
+        self.go(address, next, &state);
+    }
+
+    /// Follows an instruction that only computes.
+    fn compute(&mut self, state: &mut State, op: Op, address: usize) {
+        let rsp = state.get(RSP);
+        match op {
+            Op::Push => state.set(RSP, rsp.lowered(8)),
+            Op::Pop(to) => {
+                state.set(RSP, rsp.lowered(-8));
+                if let Some(to) = to {
+                    state.set(to, Unknown);
+                }
+            }
+            Op::Leave => {
+                state.set(RSP, state.get(RBP).lowered(-8));
+                state.set(RBP, Unknown);
+            }
+            Op::Move { to, from } => state.set(to, state.get(from)),
+            Op::MayMove {
+                to,
+                from,
+                condition,
+            } => {
+                // `cmovae` and `cmova` with the number that the register was compared with
+                let value = match (state.compared, state.get(from)) {
+                    (Some((it, number)), UpTo(last))
+                        if it == to && number == last && matches!(condition, 3 | 7) => UpTo(last),
+                    (_, other) => state.get(to).join(other),
+                };
+                state.set(to, value);
+            }
+            Op::Set { to, number } => state.set(to, UpTo(number)),
+            Op::Load { to, at } => {
+                let value = match state.sum(at) {
+                    Below(a, b) if state.saved == Some((a, b)) => Below(0, 0),
+                    _ => Unknown,
+                };
+                state.set(to, value);
+            }
+            Op::Store { at, from } => {
+                if let Below(a, b) = state.sum(at) {
+                    if state.get(from) == Below(0, 0) && state.saved.is_none() {
+                        state.saved = Some((a, b));
+                    } else if state.saved == Some((a, b)) {
+                        state.saved = None;
+                    }
+                }
+            }
+            Op::Add { to, number } => state.set(to, state.get(to).lowered(number.wrapping_neg())),
+            Op::AddRegister { to, from } => {
+                let sum = match (state.get(to), state.get(from)) {
+                    (Value::Offset(table, count), Value::Address(at))
+                    | (Value::Address(at), Value::Offset(table, count))
+                        if at == table => { Value::Case(table, count) }
+                    (Value::Multiple(step, last), Value::Address(at))
+                    | (Value::Address(at), Value::Multiple(step, last)) => {
+                        Value::Places(at, step, last)
+                    }
+                    (it @ (Below(..) | FarBelow), _) | (_, it) => it.less_unknown(),
+                };
+                state.set(to, sum);
+            }
+            Op::Lower { to } => state.set(to, state.get(to).less_unknown()),
+            // This rounds down. Another mask gives no stack pointer.
+            Op::And { to, mask } => {
+                let is_rounding = mask < 0 && (mask.wrapping_neg() & !mask) == 0;
+                let value = match state.get(to) {
+                    Below(a, b) if is_rounding => Below(a, b + !mask),
+                    Elsewhere(a, b) if is_rounding => Elsewhere(a, b + !mask),
+                    FarBelow if is_rounding => FarBelow,
+                    _ => Unknown,
+                };
+                state.set(to, value);
+            }
+            Op::Address { to, at } => {
+                let value = state.sum(at);
+                if let Value::Address(it) = value {
+                    self.walk.addresses.push(it);
+                }
+                state.set(to, value);
+            }
+            Op::LoadOffset { to, at } => state.set(to, entry_of(state, at)),
+            Op::Compare { register, number } => state.compared = Some((register, number)),
+            Op::CompareRegisters { register, with } => {
+                state.compared = match state.get(with) {
+                    UpTo(number) => Some((register, number)),
+                    _ => None,
+                };
+            }
+            Op::Other(written) => {
+                state.compared = None;
+                for register in 0..REGISTERS as u8 {
+                    if written >> register as u32 & 1 != 0 {
+                        state.set(register, Unknown);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        match state.get(RSP) {
+            Below(..) | Elsewhere(..) => {}
+            FarBelow if rsp == FarBelow => {}
+            FarBelow => self.gap(Gap::SizeAtRunTime, address),
+            _ => {
+                if self.function.name.starts_with('_') {
+                    self.walk.has_other_stack = true;
+                    state.set(RSP, Elsewhere(0, 0));
+                } else {
+                    self.gap(Gap::UnknownPointer, address);
+                    state.set(RSP, FarBelow);
+                }
+            }
+        }
+    }
+
+    /// Follows a jump through a register: over a jump table, over even steps, or to another function.
+    fn jump_through(&mut self, address: usize, register: Option<u8>, state: &State) {
+        match register.map(|it| state.get(it)) {
+            Some(Value::Case(address, count)) => {
+                let table = JumpTable {
+                    address,
+                    index: 0,
+                    count: count as usize,
+                    state: *state,
+                };
+                self.tables.push_back(table);
+            }
+            Some(Value::Places(first, step, last)) => {
+                for index in 0..=last {
+                    self.go(address, first + (step * index) as usize, state);
+                }
+            }
+            _ => {
+                // It leads to another function, or else `rsp` would be where this one's code needs it.
+                if state.get(RSP) != Below(0, 0) {
+                    self.gap(Gap::UnknownJump, address);
+                }
+                self.call(Callee::Pointer, state, Some(address));
+            }
+        }
+    }
+
+    /// Each entry leads into the function. So a table whose index has no bound in the code, as that of an
+    /// enum, ends at the latest where one doesn't, or at an address that the code makes.
+    fn follow_entry(&mut self, mut table: JumpTable) {
+        let at = table.address + 4 * table.index;
+        let is_inside = self.function.start <= at && at + 4 <= self.function.end;
+        if !is_inside
+            || table.index == table.count
+            || table.index > 0 && self.walk.addresses.contains(&at)
+        {
+            return;
+        }
+        let Some(distance) = self.elf.bytes_at(at).and_then(|it| number_at(it, 0, 4)) else {
+            return;
+        };
+        let to = table.address.wrapping_add(distance as u32 as i32 as usize);
+        if self.function.start <= to && to < self.function.end {
+            self.reach(to, &table.state);
+            table.index += 1;
+            self.tables.push_back(table);
+        }
+    }
+
+    fn finish(mut self) -> Walk {
+        let mut last = 0;
+        for (address, visit) in &self.states {
+            let range = match visit.state.get(RSP) {
+                Below(low, high) => {
+                    self.walk.depth = self.walk.depth.max(high);
+                    Some((low, high))
+                }
+                _ => None,
+            };
+            // Code that is read from two starts isn't what the compiler wrote.
+            if *address < last {
+                self.walk
+                    .gaps
+                    .entry(Gap::UnknownInstruction)
+                    .or_insert(*address);
+            }
+            if let Some(inst) = self.inst(*address) {
+                last = address + inst.length;
+                self.walk.code.insert(*address, (inst.length, range));
+            }
+        }
+        self.walk
+    }
+}
+
+/// A callee gives back `rsp`, which is checked where it returns, and `rbp`, which is assumed.
+fn after_call(state: &mut State) {
+    for register in 0..REGISTERS as u8 {
+        if register != RSP && register != RBP {
+            state.set(register, Unknown);
+        }
+    }
+}
+
+/// The entry of a jump table that an index picks.
+fn entry_of(state: &State, at: Memory) -> Value {
+    if let (Some(base), Some(index), 4, 0) = (at.base, at.index, at.scale, at.offset) {
+        if let Value::Address(table) = state.get(base) {
+            let last = if let UpTo(it) = state.get(index) {
+                it
+            } else {
+                MAX_CASES
+            };
+            return Value::Offset(table, last + 1);
+        }
+    }
+    Unknown
+}

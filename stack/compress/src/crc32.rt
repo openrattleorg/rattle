@@ -3,10 +3,12 @@
 //! CRC-32 of ISO 3309 and gzip (RFC 1952 section 8): reflected polynomial
 //! 0xEDB88320, starting from and ending with all bits flipped.
 
-const TABLE: [u32; 256] = table();
+static TABLES: [[u32; 256]; 8] = tables();
+static TABLE: [u32; 256] = tables()[0];
 
-const fn table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+/// `tables()[k][n]` is what the byte `n` does to the CRC with `k` zero bytes after it.
+const fn tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut n = 0;
     while n < 256 {
         let mut c = n as u32;
@@ -15,16 +17,40 @@ const fn table() -> [u32; 256] {
             c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
             k += 1;
         }
-        table[n] = c;
+        tables[0][n] = c;
         n += 1;
     }
-    table
+    let mut k = 1;
+    while k < 8 {
+        n = 0;
+        while n < 256 {
+            let c = tables[k - 1][n];
+            tables[k][n] = tables[0][(c & 0xFF) as usize] ^ (c >> 8);
+            n += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
 /// Adds `bytes` to a CRC so far: `update(update(0, a), b) == crc32(a ++ b)`.
 pub fn update(crc: u32, bytes: &[u8]) -> u32 {
     let mut c = !crc;
-    for &b in bytes {
+    let mut rest = bytes;
+    // Eight bytes at a time: each one's part is looked up by how many come after it.
+    while let [b0, b1, b2, b3, b4, b5, b6, b7, after @ ..] = rest {
+        let first = c ^ u32::from_le_bytes([*b0, *b1, *b2, *b3]);
+        c = TABLES[7][(first & 0xFF) as usize]
+            ^ TABLES[6][(first >> 8 & 0xFF) as usize]
+            ^ TABLES[5][(first >> 16 & 0xFF) as usize]
+            ^ TABLES[4][(first >> 24) as usize]
+            ^ TABLES[3][*b4 as usize]
+            ^ TABLES[2][*b5 as usize]
+            ^ TABLES[1][*b6 as usize]
+            ^ TABLES[0][*b7 as usize];
+        rest = after;
+    }
+    for &b in rest {
         c = TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
     !c

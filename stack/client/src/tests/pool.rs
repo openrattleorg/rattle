@@ -749,8 +749,7 @@ fn a_mixed_case_connection_close_is_not_pooled() {
 }
 
 #[test]
-// On macOS and Windows the reset that the close sends drops the answer the client had not read yet.
-#[cfg_attr(target_os = "macos", ignore = "macOS drops unread data when the peer resets")]
+// On Windows the reset that the close sends drops the answer the client had not read yet.
 #[cfg_attr(windows, ignore = "Windows drops unread data when the peer resets")]
 fn an_answer_sent_before_the_body_was_read_still_counts_in_the_pool() {
     let (listener, address) = bind();

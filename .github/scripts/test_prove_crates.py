@@ -119,6 +119,18 @@ class Target(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "this needs one"):
             P.target("a", "_library rule //a:pe\n_binary rule //a:pe_run_harness\n")
 
+    def test_a_test_program_beside_a_library_is_not_the_crate(self):
+        program = "_binary rule //a:lines\n_binary rule //a:lines.baseline\n_run_test rule //a:lines_test\n" \
+                  "_run_test rule //a:lines.baseline_test\n"
+        for kinds, crate in (("_library rule //a:std\n" + program, ("_library", "//a:std")), (program, ("_binary", "//a:lines"))):
+            try:
+                found = P.target("a", kinds)
+            except ValueError as refused:
+                found = refused
+            self.assertEqual(found, crate)
+        with self.assertRaisesRegex(ValueError, "this needs one"):
+            P.target("a", "_library rule //a:std\n_library rule //a:other\n" + program)
+
     def test_none_or_several_is_no_guess(self):
         for kinds in ("", "genrule rule //a:b\n", "_library rule //a:b\n_binary rule //a:c\n"):
             with self.assertRaisesRegex(ValueError, "this needs one"):

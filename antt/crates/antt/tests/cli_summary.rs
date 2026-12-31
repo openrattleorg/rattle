@@ -172,7 +172,9 @@ fn an_errors_advice_is_printed_after_what_it_found() {
     .expect("write");
     let out = Command::new(common::antt_program())
         .arg("check")
-        .arg(&file)
+        // Test the one-line form, independent of the length of the build path.
+        .current_dir(&dir)
+        .arg("Advice.antt")
         .output()
         .expect("antt runs");
     let stdout = String::from_utf8_lossy(&out.stdout);

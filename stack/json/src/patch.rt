@@ -13,7 +13,8 @@
 //! drop past the stack. The check comes before the value is copied: a value
 //! that would not fit is measured where it lies and never cloned. The size
 //! is kept as it changes, so an operation costs what it moves and not the
-//! whole document.
+//! whole document. What all operations together may cost is bounded too, by
+//! `MAX_WORK`: a short operation can move a large value again and again.
 
 use crate::decode::MAX_DEPTH;
 use crate::pointer;
@@ -35,6 +36,16 @@ pub const MAX_SIZE: usize = 1_000_000;
 /// copied 10,000 times is 10,000 nodes and still about 10 GB. The same
 /// bound applies to a `value` member of a patch and to the input document.
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most work the operations of one patch may take together.
+///
+/// The size of the document does not bound the time: `copy` onto a member
+/// that is there leaves the document as large as it was, and thousands of
+/// such operations fit in a megabyte. One unit is a value measured or
+/// copied, 64 bytes of strings and keys, or 16 entries of an object or an
+/// array that are searched or shifted. Building the document's own copy and
+/// reading the patch's values is not counted: both cost what was sent.
+pub const MAX_WORK: usize = 16 * MAX_SIZE;
 
 /// One operation of a JSON Patch.
 #[derive(Clone, Debug, PartialEq)]
@@ -166,7 +177,8 @@ fn valued(val: Option<&Value>) -> Result<Value, &'static str> {
 /// the operation that failed. A document over `MAX_SIZE` nodes or deeper
 /// than `MAX_DEPTH` is refused, both the input and the result after every
 /// operation: a recursive walk, encode or drop of a deeper value could
-/// overflow the stack.
+/// overflow the stack. A patch whose operations take more than `MAX_WORK`
+/// together is refused at the operation that passes it.
 pub fn apply(document: &Value, patch: &[Operation]) -> Result<Value, PatchError> {
     let (size, bytes, depth) = measure(document);
     if size > MAX_SIZE || bytes > MAX_BYTES {
@@ -175,19 +187,71 @@ pub fn apply(document: &Value, patch: &[Operation]) -> Result<Value, PatchError>
     if depth > MAX_DEPTH {
         return Err(PatchError { at: 0, why: "document is too deep" });
     }
-    let mut doc = Document { root: document.clone(), size, bytes };
+    let mut doc = Document { root: document.clone(), size, bytes, work: 0 };
     for (at, op) in patch.iter().enumerate() {
         apply_one(&mut doc, op).map_err(|why| PatchError { at, why })?;
     }
     Ok(doc.root)
 }
 
-/// The document being patched, with its number of nodes and the bytes of
-/// its strings and keys.
+/// The document being patched, with its number of nodes, the bytes of its
+/// strings and keys, and the work done on it so far (`MAX_WORK`).
 struct Document {
     root: Value,
     size: usize,
     bytes: usize,
+    work: usize,
+}
+
+impl Document {
+    /// Counts `work` and refuses when it is more than all operations may take.
+    fn charge(&mut self, work: usize) -> Result<(), &'static str> {
+        self.work = self.work.saturating_add(work);
+        if self.work > MAX_WORK {
+            return Err("the patch takes too much work");
+        }
+        Ok(())
+    }
+
+    /// Counts what an operation at `path` searches and shifts, and the value
+    /// there, which it takes out, copies or puts another in the place of.
+    fn charge_path(&mut self, path: &str) -> Result<(), &'static str> {
+        let (entries, there) = searched(&self.root, path);
+        self.charge(entries / 16 + there.map_or(0, |value| weight(measure(value))) + 1)
+    }
+}
+
+/// How many entries an operation at `path` searches or shifts at most (those
+/// of each object on the way, and those of an array at the end), and the value
+/// there. A path that does not resolve counts as far as it goes and has no
+/// value; the operation itself reports it.
+fn searched<'a>(root: &'a Value, path: &str) -> (usize, Option<&'a Value>) {
+    let tokens = pointer::parse(path).unwrap_or_default();
+    let mut current = root;
+    let mut entries = 0;
+    for (at, token) in tokens.iter().enumerate() {
+        let next = match current {
+            Value::Object(members) => {
+                entries += members.len();
+                members.iter().find(|(k, _)| k == token).map(|(_, v)| v)
+            }
+            Value::Array(items) => {
+                if at + 1 == tokens.len() {
+                    entries += items.len();
+                }
+                pointer::index(token).ok().and_then(|index| items.get(index))
+            }
+            _ => None,
+        };
+        let Some(next) = next else { return (entries, None) };
+        current = next;
+    }
+    (entries, Some(current))
+}
+
+/// The units of `MAX_WORK` that a value with this `measure` counts.
+fn weight((nodes, bytes, _): (usize, usize, usize)) -> usize {
+    nodes.saturating_add(bytes / 64)
 }
 
 /// The total nodes, the bytes of strings and keys, and the deepest
@@ -248,21 +312,30 @@ fn apply_one(doc: &mut Document, op: &Operation) -> Result<(), &'static str> {
     match op {
         Operation::Add { path, value } => {
             bounded_value(value)?;
+            doc.charge_path(path)?;
             add(doc, path, Cow::Borrowed(value))
         }
-        Operation::Remove { path } => remove(doc, path).map(drop),
+        Operation::Remove { path } => {
+            doc.charge_path(path)?;
+            remove(doc, path).map(drop)
+        }
         Operation::Replace { path, value } => {
             bounded_value(value)?;
+            doc.charge_path(path)?;
             replace(doc, path, Cow::Borrowed(value))
         }
         Operation::Move { from, path } => {
             if is_child(from, path) {
                 return Err("cannot move into a child of the from location");
             }
+            doc.charge_path(from)?;
             let value = remove(doc, from)?;
+            doc.charge_path(path)?;
             add(doc, path, Cow::Owned(value))
         }
         Operation::Copy { from, path } => {
+            doc.charge_path(from)?;
+            doc.charge_path(path)?;
             // Measure the source where it lies and refuse before cloning it:
             // a copy that does not fit must not first build the copy.
             let source = pointer::resolve(&doc.root, from).map_err(|e| e.0)?;
@@ -274,6 +347,8 @@ fn apply_one(doc: &mut Document, op: &Operation) -> Result<(), &'static str> {
         }
         Operation::Test { path, value } => {
             bounded_value(value)?;
+            // (The value there is read only as far as the patch's own goes.)
+            doc.charge(searched(&doc.root, path).0 / 16 + 1)?;
             let actual = pointer::resolve(&doc.root, path).map_err(|e| e.0)?;
             if !json_eq(actual, value) {
                 return Err("test operation failed");

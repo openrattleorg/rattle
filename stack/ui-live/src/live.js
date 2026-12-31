@@ -9,7 +9,7 @@
 // on the server. An input sends what ui-web's own would (a Form's checkbox
 // its state), and after its answer the field shows the server's view, as
 // in ui-web, unless a newer edit of it is still to be sent.
-import {apply, build, childSpace, inputValue, syncField} from "./ui.js";
+import {apply, build, childSpace, encodeEvent, inputValue, syncField} from "./ui.js";
 
 const KINDS = ["click", "input", "submit", "keydown"];
 
@@ -76,23 +76,8 @@ export function connect(host, url, {retry = 1000} = {}) {
         const {type, target, text, x, y} = queue.shift();
         const steps = path(target, type);
         if (!steps) return next();
-        // seq, kind, child count, child indices, then coordinates or text,
-        // as `ui_web::event` reads them, all little-endian.
-        const payload = encoder.encode(text);
-        const offset = 12 + 4 * steps.length;
-        const bytes = new Uint8Array(offset + (type === "click" ? 8 : payload.length));
-        const words = new DataView(bytes.buffer);
-        words.setUint32(0, seq, true);
-        words.setUint32(4, KINDS.indexOf(type), true);
-        words.setUint32(8, steps.length, true);
-        steps.forEach((step, i) => words.setUint32(12 + 4 * i, step, true));
-        if (type === "click") {
-            words.setInt32(offset, x, true);
-            words.setInt32(offset + 4, y, true);
-        } else {
-            bytes.set(payload, offset);
-        }
-        socket.send(bytes);
+        // seq followed by the event frame `ui_web::event` reads, all little-endian.
+        socket.send(encodeEvent(type, steps, {clientX: x, clientY: y, key: text}, {encoder, draft: text ?? "", seq}));
         edited = type === "input" ? target : null;
         waiting = true;
     }

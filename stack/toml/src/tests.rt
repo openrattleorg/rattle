@@ -285,9 +285,45 @@ v = 4
     assert_eq!(doc.get_integer("root.c"), Some(6));
     assert_eq!(doc.get_integer("key with space"), Some(7));
     assert_eq!(doc.get_integer("literal key"), Some(8));
-    // A key that contains a dot is not nameable by a dotted path.
+    // A key that contains a dot is named in quotes.
     assert_eq!(doc.get("root").and_then(|r| r.get("dotted.key")), Some(&Value::Integer(9)));
+    assert_eq!(doc.get_integer(r#"root."dotted.key""#), Some(9));
+    assert_eq!(doc.get_integer(r#""root"."dotted.key""#), Some(9));
+    assert_eq!(doc.get_integer("root.dotted.key"), None);
     assert_eq!(doc.get_integer(""), Some(10));
+    assert_eq!(doc.get_integer(r#""""#), Some(10));
+}
+
+#[test]
+fn a_quoted_segment_of_a_path_names_any_key() {
+    let doc = ok(r#"
+[servers]
+"a.example.com" = { port = 8080, host = "h", load = 0.5, up = true, since = 1979-05-27 }
+'q"u\o.te' = 1
+'mid"dle' = 2
+"#);
+    let path = |key: &str| format!("servers.\"a.example.com\".{key}");
+    assert_eq!(doc.get(&path("port")), Some(&Value::Integer(8080)));
+    assert_eq!(doc.get_integer(&path("port")), Some(8080));
+    assert_eq!(doc.get_str(&path("host")), Some("h"));
+    assert_eq!(doc.get_float(&path("load")), Some(0.5));
+    assert_eq!(doc.get_bool(&path("up")), Some(true));
+    assert_eq!(doc.get_datetime(&path("since")), Some("1979-05-27"));
+    // The two escapes, and a quote that is not at the start of a segment.
+    assert_eq!(doc.get_integer(r#"servers."q\"u\\o.te""#), Some(1));
+    assert_eq!(doc.get_integer(r#"servers.mid"dle"#), Some(2));
+    for bad in [
+        r#"servers."a.example.com"#,
+        r#"servers."a.example.com"port"#,
+        r#"servers."a.example.com" .port"#,
+        r#"servers."a\.example.com".port"#,
+        r#"servers."a.example.com\"#,
+        r#"servers."a.example.com"."#,
+        r#"servers.""#,
+        r#"""#,
+    ] {
+        assert_eq!(doc.get(bad), None, "{bad}");
+    }
 }
 
 #[test]

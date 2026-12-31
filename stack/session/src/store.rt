@@ -81,17 +81,44 @@ struct Entry {
     expires: u64,
 }
 
+/// The sessions of a `Memory`.
+struct Sessions {
+    by_id: HashMap<String, Entry>,
+    /// No session expires before this: up to and with it, there is none to drop. It may be too early (the first
+    /// one to expire was deleted or renewed), and then the next look at every session corrects it.
+    first_expiry: u64,
+}
+
+impl Sessions {
+    /// Drops every session that has expired at `now`. It looks at all of them only when one may have expired, so a
+    /// store that is full of live sessions costs each new one no more than an empty store does.
+    fn purge(&mut self, now: u64) {
+        if now <= self.first_expiry {
+            return;
+        }
+        let mut first = u64::MAX;
+        self.by_id.retain(|_, entry| {
+            if entry.expires < now {
+                return false;
+            }
+            first = first.min(entry.expires);
+            true
+        });
+        self.first_expiry = first;
+    }
+}
+
 /// An in-memory `Store`: a `Mutex` around a `HashMap`, holding at most
 /// `max` live sessions. Thread-safe; shared between threads through `Arc`.
 pub struct Memory {
-    sessions: Mutex<HashMap<String, Entry>>,
+    sessions: Mutex<Sessions>,
     max: usize,
 }
 
 impl Memory {
     /// An empty store holding at most `max` live sessions.
     pub fn new(max: usize) -> Memory {
-        Memory { sessions: Mutex::new(HashMap::new()), max }
+        Memory { sessions: Mutex::new(Sessions { by_id: HashMap::new(), first_expiry: u64::MAX }), max }
     }
 
     /// An empty store holding at most `DEFAULT_MAX` live sessions.
@@ -102,7 +129,7 @@ impl Memory {
     /// How many sessions are stored now, live or not. Expired sessions are
     /// dropped on the next call that looks at them or creates a new one.
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().by_id.len()
     }
 
     /// Whether the store holds no session at all.
@@ -110,13 +137,8 @@ impl Memory {
         self.len() == 0
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+    fn lock(&self) -> MutexGuard<'_, Sessions> {
         self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Drops every session that has expired at `now`.
-    fn purge(sessions: &mut HashMap<String, Entry>, now: u64) {
-        sessions.retain(|_, entry| now <= entry.expires);
     }
 }
 
@@ -133,25 +155,27 @@ impl Store for Memory {
         }
         let id = base64url::encode(random);
         let mut sessions = self.lock();
-        Self::purge(&mut sessions, now);
-        if sessions.contains_key(&id) {
+        sessions.purge(now);
+        if sessions.by_id.contains_key(&id) {
             return Err(Error::Duplicate);
         }
-        if sessions.len() >= self.max {
+        if sessions.by_id.len() >= self.max {
             return Err(Error::Full);
         }
-        sessions.insert(id.clone(), Entry { user: user.to_string(), expires: now.saturating_add(ttl) });
+        let expires = now.saturating_add(ttl);
+        sessions.first_expiry = sessions.first_expiry.min(expires);
+        sessions.by_id.insert(id.clone(), Entry { user: user.to_string(), expires });
         Ok(id)
     }
 
     fn get(&self, id: &str, now: u64) -> Option<Session> {
         let mut sessions = self.lock();
-        match sessions.get(id) {
+        match sessions.by_id.get(id) {
             Some(entry) if now <= entry.expires => {
                 Some(Session { user: entry.user.clone(), expires: entry.expires })
             }
             Some(_) => {
-                sessions.remove(id);
+                sessions.by_id.remove(id);
                 None
             }
             None => None,
@@ -160,13 +184,13 @@ impl Store for Memory {
 
     fn renew(&self, id: &str, now: u64, ttl: u64) -> bool {
         let mut sessions = self.lock();
-        match sessions.get_mut(id) {
+        match sessions.by_id.get_mut(id) {
             Some(entry) if now <= entry.expires => {
                 entry.expires = entry.expires.max(now.saturating_add(ttl));
                 true
             }
             Some(_) => {
-                sessions.remove(id);
+                sessions.by_id.remove(id);
                 false
             }
             None => false,
@@ -174,13 +198,13 @@ impl Store for Memory {
     }
 
     fn delete(&self, id: &str) -> bool {
-        self.lock().remove(id).is_some()
+        self.lock().by_id.remove(id).is_some()
     }
 
     fn delete_all(&self, user: &str) -> usize {
         let mut sessions = self.lock();
-        let before = sessions.len();
-        sessions.retain(|_, entry| entry.user != user);
-        before - sessions.len()
+        let before = sessions.by_id.len();
+        sessions.by_id.retain(|_, entry| entry.user != user);
+        before - sessions.by_id.len()
     }
 }

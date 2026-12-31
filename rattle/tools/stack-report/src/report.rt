@@ -1,0 +1,126 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes what was found.
+
+use crate::graph::Graph;
+use crate::walk::Gap;
+use std::fmt::Write;
+
+/// How many functions a line names.
+const NAMED: usize = 6;
+
+macro_rules! line {
+    ($text:ident, $($part:tt)*) => {{
+        // A `String` takes any text.
+        let _ = writeln!($text, $($part)*);
+    }};
+}
+
+/// A line for each instruction: where its function starts, its address and length, and how far `rsp`
+/// is below its place at the start, at least and at most.
+pub fn code(graph: &Graph) -> String {
+    let mut text = String::new();
+    for node in &graph.nodes {
+        let (Some((start, _)), Some(walk)) = (&node.place, &node.walk) else {
+            continue;
+        };
+        for (address, (length, range)) in &walk.code {
+            match range {
+                Some((low, high)) => {
+                    line!(text, "{start:x} {address:x} {length} {low} {high}");
+                }
+                None => line!(text, "{start:x} {address:x} {length} ? ?"),
+            }
+        }
+    }
+    text
+}
+
+/// The report, and whether it has a bound for every stack.
+pub fn report(graph: &Graph) -> (bool, String) {
+    let mut text = String::new();
+    let name = |it: usize| match &graph.nodes[it].place {
+        Some((_, function)) => function.name,
+        None => "(through a pointer)",
+    };
+    let gaps = graph.gaps();
+    let is_bounded = gaps.is_empty()
+        && graph.cycles.is_empty()
+        && graph.lost.is_empty()
+        && !graph.roots.is_empty();
+    let word = if is_bounded {
+        "at most"
+    } else {
+        "NO BOUND, at least"
+    };
+
+    let mut roots = graph.roots.clone();
+    roots.sort_by_key(|it| -(it.depth + graph.nodes[it.to].total));
+    let mut seen = Vec::new();
+    for root in roots {
+        if seen.contains(&root.to) {
+            continue;
+        }
+        seen.push(root.to);
+        line!(text, "{}: {word} {} bytes", name(root.to), root.depth + graph.nodes[root.to].total);
+        let mut at = root.to;
+        while let Some(next) = graph.nodes[at].next {
+            let depth = graph.nodes[at].total - graph.nodes[next].total;
+            line!(text, "  {depth:>8}  {}", name(at));
+            at = next;
+        }
+        line!(text, "  {:>8}  {}", graph.nodes[at].total, name(at));
+    }
+
+    for cycle in &graph.cycles {
+        let names: Vec<&str> = cycle.iter().map(|it| name(*it)).collect();
+        line!(text, "no bound: recursion of {} functions: {}", names.len(), shortened(&names));
+    }
+    for (gap, functions) in &gaps {
+        let what = match gap {
+            Gap::UnknownInstruction => "an instruction that this can't read",
+            Gap::SizeAtRunTime => "a frame whose size only a run knows",
+            Gap::GrowsInLoop => "a loop that takes more stack each time",
+            Gap::UnknownPointer => "a stack pointer that this can't follow",
+            Gap::MovedAtReturn => "a return with `rsp` moved",
+            Gap::UnknownJump => "a jump that this can't follow",
+        };
+        let names: Vec<&str> = functions.iter().map(|it| it.0).collect();
+        line!(
+            text,
+            "no bound: {what}, in {} functions: {} (such as at {:#x})",
+            names.len(),
+            shortened(&names),
+            functions[0].1,
+        );
+    }
+    if graph.roots.is_empty() {
+        line!(text, "no bound: the program starts at code with no symbol");
+    }
+    if !graph.lost.is_empty() {
+        let names: Vec<&str> = graph.lost.iter().map(|it| name(*it)).collect();
+        line!(text, "no bound: a call to code with no symbol, from {}", shortened(&names));
+    }
+
+    let given: Vec<&str> = (0..graph.nodes.len())
+        .filter(|it| graph.nodes[*it]
+            .walk
+            .as_ref()
+            .is_some_and(|walk| walk.has_other_stack))
+        .map(name)
+        .collect();
+    if !given.is_empty() {
+        line!(text, "note: {} functions go on with a stack pointer that they were given: {}", given.len(), shortened(&given));
+    }
+    (is_bounded, text)
+}
+
+/// The first few names, with two dots if there are more.
+fn shortened(names: &[&str]) -> String {
+    let mut text = names[..names.len().min(NAMED)].join(", ");
+    if names.len() > NAMED {
+        text.push_str(", ..");
+    }
+    text
+}

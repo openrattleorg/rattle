@@ -1,0 +1,249 @@
+//! Metric points, log entries, and input validation shared across clouds.
+//!
+//! Owns: `MetricPoint`, `LogEntry`, `Severity`, size limits, CloudWatch
+//! `StandardUnit` allowlist, endpoint scheme validation (`https://`, or
+//! `http://` for loopback only), and validation of metric names, namespaces,
+//! and resource identifiers before any request is built or sent.
+
+use crate::error::Error;
+use client::url::Url;
+use datetime::DateTime;
+use std::collections::HashSet;
+
+/// Maximum length of a metric name, namespace or resource identifier in bytes.
+pub const MAX_NAME: usize = 256;
+
+/// Maximum length of a single log message in bytes.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+
+/// Maximum number of metric points or log entries in a single batch.
+pub const MAX_BATCH: usize = 200;
+
+/// Maximum serialized request body size in bytes (1 MiB).
+pub const MAX_BODY: usize = 1024 * 1024;
+
+/// AWS CloudWatch `StandardUnit` allowlist from `API_MetricDatum`.
+pub const CLOUDWATCH_UNITS: &[&str] = &[
+    "Seconds",
+    "Microseconds",
+    "Milliseconds",
+    "Bytes",
+    "Kilobytes",
+    "Megabytes",
+    "Gigabytes",
+    "Terabytes",
+    "Bits",
+    "Kilobits",
+    "Megabits",
+    "Gigabits",
+    "Terabits",
+    "Percent",
+    "Count",
+    "Bytes/Second",
+    "Kilobytes/Second",
+    "Megabytes/Second",
+    "Gigabytes/Second",
+    "Terabytes/Second",
+    "Bits/Second",
+    "Kilobits/Second",
+    "Megabits/Second",
+    "Gigabits/Second",
+    "Terabits/Second",
+    "Count/Second",
+    "None",
+];
+
+/// A single metric observation to send to a cloud monitoring service.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetricPoint {
+    /// Metric name (e.g. `"http_requests_total"` or `"latency_ms"`).
+    pub name: String,
+    /// Numeric value; must be finite (not NaN or infinity).
+    pub value: f64,
+    /// Unit label (e.g. `"Count"`, `"Milliseconds"`, `"None"`).
+    pub unit: String,
+    /// Observation timestamp.
+    pub timestamp: DateTime,
+}
+
+/// Severity level for structured log entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Debug,
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
+
+impl Severity {
+    /// Canonical uppercase severity name accepted by Cloud Logging and Azure Monitor.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Debug => "DEBUG",
+            Severity::Info => "INFO",
+            Severity::Warning => "WARNING",
+            Severity::Error => "ERROR",
+            Severity::Critical => "CRITICAL",
+        }
+    }
+}
+
+/// A single structured log entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEntry {
+    pub severity: Severity,
+    pub message: String,
+    pub timestamp: DateTime,
+}
+
+/// Whether the host is this machine: `localhost`, or an address that never leaves it.
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Validates an endpoint URL (`https://host` or loopback-only `http://host`)
+/// and appends `path` (which must start with `/`).
+pub fn build_endpoint_url(endpoint: &str, path: &str) -> Result<String, Error> {
+    if endpoint.is_empty() {
+        return Err(Error::BadInput("endpoint is empty"));
+    }
+    if endpoint.len() > MAX_NAME {
+        return Err(Error::TooLarge("endpoint"));
+    }
+    if endpoint.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::BadInput("endpoint contains a control character"));
+    }
+    let trimmed = endpoint.trim_end_matches('/');
+    let base = Url::parse(trimmed)
+        .map_err(|_| Error::BadInput("endpoint must be a valid https:// or http:// URL"))?;
+    if base.target != "/" {
+        return Err(Error::BadInput("endpoint must not include a path or query"));
+    }
+    if !base.secure && !is_loopback_host(&base.host) {
+        return Err(Error::BadInput("plain http:// is only allowed for loopback endpoints"));
+    }
+    let full = format!("{trimmed}{path}");
+    Url::parse(&full).map_err(|_| Error::BadInput("request URL is not valid"))?;
+    Ok(full)
+}
+
+/// Validates a resource identifier (project, DCR ID, stream name, log stream).
+/// Refuses empty strings, ASCII control characters, `/` or `..` path traversal, and
+/// values over `MAX_NAME`.
+pub fn validate_segment(value: &str) -> Result<(), Error> {
+    if value.is_empty() {
+        return Err(Error::BadInput("identifier is empty"));
+    }
+    if value.len() > MAX_NAME {
+        return Err(Error::TooLarge("identifier"));
+    }
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::BadInput("identifier contains a control character"));
+    }
+    if value.contains('/') || value.contains('\\') || value == "." || value == ".." {
+        return Err(Error::BadInput("identifier contains a slash or dot segment"));
+    }
+    Ok(())
+}
+
+/// Validates a metric name, namespace, resource path, or log group.
+/// Allows `/` inside hierarchical names (such as `Rattle/App` or `/aws/lambda/fn`),
+/// while refusing empty values, control characters, `.` or `..` segments, and
+/// lengths over `MAX_NAME`.
+pub fn validate_name(value: &str) -> Result<(), Error> {
+    if value.is_empty() {
+        return Err(Error::BadInput("metric or namespace name is empty"));
+    }
+    if value.len() > MAX_NAME {
+        return Err(Error::TooLarge("metric or namespace name"));
+    }
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::BadInput("metric or namespace name contains a control character"));
+    }
+    let trimmed = value.strip_prefix('/').unwrap_or(value);
+    if trimmed.is_empty() || trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(Error::BadInput("metric or namespace name has an empty or dot segment"));
+    }
+    Ok(())
+}
+
+/// Validates a CloudWatch `StandardUnit` (empty string means unset).
+pub fn validate_cloudwatch_unit(unit: &str) -> Result<(), Error> {
+    if unit.is_empty() || CLOUDWATCH_UNITS.contains(&unit) {
+        Ok(())
+    } else {
+        Err(Error::BadInput("metric unit is not a valid CloudWatch StandardUnit"))
+    }
+}
+
+/// Validates a single `MetricPoint`.
+pub fn validate_point(point: &MetricPoint) -> Result<(), Error> {
+    validate_name(&point.name)?;
+    if !point.value.is_finite() {
+        return Err(Error::BadInput("metric value must be finite"));
+    }
+    if point.unit.len() > MAX_NAME {
+        return Err(Error::TooLarge("metric unit"));
+    }
+    if point.unit.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::BadInput("metric unit contains a control character"));
+    }
+    Ok(())
+}
+
+/// Validates a single `LogEntry`.
+pub fn validate_log(entry: &LogEntry) -> Result<(), Error> {
+    if entry.message.is_empty() {
+        return Err(Error::BadInput("log message is empty"));
+    }
+    if entry.message.len() > MAX_MESSAGE {
+        return Err(Error::TooLarge("log message"));
+    }
+    Ok(())
+}
+
+/// Validates a non-empty slice of metric points with distinct metric names.
+pub fn validate_points(points: &[MetricPoint]) -> Result<(), Error> {
+    if points.is_empty() {
+        return Err(Error::BadInput("metric batch is empty"));
+    }
+    if points.len() > MAX_BATCH {
+        return Err(Error::TooLarge("metric batch"));
+    }
+    let mut seen = HashSet::with_capacity(points.len());
+    for point in points {
+        validate_point(point)?;
+        if !seen.insert(point.name.as_str()) {
+            return Err(Error::BadInput("duplicate metric name in batch"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a non-empty slice of log entries.
+pub fn validate_logs(entries: &[LogEntry]) -> Result<(), Error> {
+    if entries.is_empty() {
+        return Err(Error::BadInput("log batch is empty"));
+    }
+    if entries.len() > MAX_BATCH {
+        return Err(Error::TooLarge("log batch"));
+    }
+    for entry in entries {
+        validate_log(entry)?;
+    }
+    Ok(())
+}

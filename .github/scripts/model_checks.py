@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import posixpath
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import subjects
 
 ROOT = Path(__file__).resolve().parents[2]
 PY = [sys.executable, "-B"]
@@ -73,9 +74,7 @@ def run(command, folder):
 
 
 def plant(text, old, new):
-    if text.count(old) != 1:
-        raise ValueError(f"the text to change is there {text.count(old)} times: {old}")
-    return text.replace(old, new)
+    return subjects.replace_once(text, old, new)
 
 
 def check(name, run=run):
@@ -83,7 +82,7 @@ def check(name, run=run):
     build, commands, (file, old, new) = MODELS[name]
     with tempfile.TemporaryDirectory() as temporary:
         for part in [build.split("/")[0], *ALSO.get(name, [])]:
-            shutil.copytree(ROOT / part, Path(temporary) / part, ignore=shutil.ignore_patterns(".lake", "antt.lib"))
+            subjects.copy_tree(ROOT / part, Path(temporary) / part, (".lake", "antt.lib"))
         folder = Path(temporary) / build
         for command in [["lake", "build"], *commands]:
             code, said = run(command, folder)

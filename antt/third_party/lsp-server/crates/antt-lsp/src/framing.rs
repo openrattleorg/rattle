@@ -1,71 +1,110 @@
 // Modified by Anthropic, 2026-12-15
+// Modified by Open Rattle contributors, 2026-12-29
 
 //! The base protocol's framing: `Content-Length: N\r\n\r\n` then N bytes of UTF-8 JSON.
 
 use std::io::{self, BufRead, Read, Write};
 
-/// Larger than any document an editor sends whole (sync is full-text); a header claiming more
-/// is an error, not an allocation.
-const MAX_MESSAGE: usize = 256 << 20;
+pub(crate) const MAX_MESSAGE: usize = 256 << 20;
+const MAX_HEADER_LINE: u64 = 8 << 10;
+const MAX_HEADER: u64 = 16 << 10;
 
-/// The longest header line accepted, newline included. Header lines are read one at a time
-/// into a reused buffer, so this is also the most a header line can make the server allocate
-/// before `Content-Length` is even seen; legitimate headers (`Content-Length`,
-/// `Content-Type`) are tens of bytes.
-const MAX_HEADER_LINE: usize = 8 << 10;
-
-/// The next message's body, or `None` at end of input. Header fields other than
-/// `Content-Length` are skipped (`Content-Type` is the only other one the specification defines).
+/// Only EOF between frames is clean. On a framing error the next boundary is unknown:
+/// callers must stop, never look for a header inside the untrusted body.
 pub fn read_message(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
-    let mut length: Option<usize> = None;
-    let mut line = String::new();
+    let mut headers = input.by_ref().take(MAX_HEADER);
+    let mut length = None;
+    let mut line = Vec::new();
     loop {
-        if read_header_line(input, &mut line)? == 0 {
+        line.clear();
+        let n = headers
+            .by_ref()
+            .take(MAX_HEADER_LINE + 1)
+            .read_until(b'\n', &mut line)?;
+        if n as u64 > MAX_HEADER_LINE {
+            return Err(invalid("LSP header line exceeds 8 KiB".into()));
+        }
+        if n == 0 && headers.limit() == MAX_HEADER {
             return Ok(None);
         }
-        let l = line.trim_end_matches(['\r', '\n']);
-        if l.is_empty() {
-            break; // end of headers
+        if !line.ends_with(b"\n") {
+            if headers.limit() == 0 {
+                return Err(invalid("LSP headers exceed 16 KiB".into()));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated LSP header",
+            ));
         }
-        let (name, value) = l
+        let field = line
+            .strip_suffix(b"\r\n")
+            .ok_or_else(|| invalid("expected CRLF".into()))?;
+        if field.is_empty() {
+            break;
+        }
+        if !field
+            .iter()
+            .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t'))
+        {
+            return Err(invalid("invalid byte in LSP header".into()));
+        }
+        let (name, value) = std::str::from_utf8(field)
+            .expect("ASCII")
             .split_once(':')
-            .ok_or_else(|| invalid(format!("malformed header line {l:?}")))?;
-        if name.trim().eq_ignore_ascii_case("content-length") {
+            .ok_or_else(|| invalid("missing colon in LSP header".into()))?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(invalid("invalid LSP header name".into()));
+        }
+        if name.eq_ignore_ascii_case("Content-Length") {
             if length.is_some() {
                 return Err(invalid("duplicate Content-Length".into()));
             }
-            length = Some(
-                value
-                    .trim()
-                    .parse()
-                    .map_err(|_| invalid(format!("bad Content-Length {value:?}")))?,
-            );
+            let value = value.trim_matches([' ', '\t']);
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("expected decimal Content-Length".into()));
+            }
+            let n: usize = value
+                .parse()
+                .map_err(|_| invalid("invalid Content-Length".into()))?;
+            if n > MAX_MESSAGE {
+                return Err(invalid(format!("Content-Length {n} exceeds {MAX_MESSAGE}")));
+            }
+            length = Some(n);
+        } else if name.eq_ignore_ascii_case("Content-Type") {
+            // UTF-8 is the default. Earlier clients spell it "utf8".
+            for param in value.split(';').skip(1) {
+                let (key, encoding) = param.split_once('=').unwrap_or((param, ""));
+                if key.trim().eq_ignore_ascii_case("charset") {
+                    let value = encoding.trim();
+                    let charset = value
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(value);
+                    if !charset.eq_ignore_ascii_case("utf-8")
+                        && !charset.eq_ignore_ascii_case("utf8")
+                    {
+                        return Err(invalid("expected a UTF-8 LSP body".into()));
+                    }
+                }
+            }
         }
     }
     let n = length.ok_or_else(|| invalid("message without Content-Length".into()))?;
-    if n > MAX_MESSAGE {
-        return Err(invalid(format!("Content-Length {n} exceeds {MAX_MESSAGE}")));
+    // Grow with the bytes received, so even an allowed length cannot reserve a huge
+    // buffer for an empty or truncated body.
+    let mut body = Vec::new();
+    input.take(n as u64).read_to_end(&mut body)?;
+    if body.len() != n {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated LSP body",
+        ));
     }
-    let mut body = vec![0u8; n];
-    input.read_exact(&mut body)?;
     Ok(Some(body))
-}
-
-/// One header line, bounded: reading through `Take` stops one byte past the limit, so an
-/// over-long line is an error rather than an ever-growing allocation. The caller treats the
-/// error as fatal, so the unread remainder of the line does not matter.
-fn read_header_line(input: &mut impl BufRead, line: &mut String) -> io::Result<usize> {
-    line.clear();
-    let n = input
-        .by_ref()
-        .take(MAX_HEADER_LINE as u64 + 1)
-        .read_line(line)?;
-    if n > MAX_HEADER_LINE {
-        return Err(invalid(format!(
-            "header line exceeds {MAX_HEADER_LINE} bytes"
-        )));
-    }
-    Ok(n)
 }
 
 pub fn write_message(output: &mut impl Write, body: &serde_json::Value) -> io::Result<()> {

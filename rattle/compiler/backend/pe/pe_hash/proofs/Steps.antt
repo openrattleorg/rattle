@@ -1,0 +1,252 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one step of each loop adds, in the terms of the standard.
+
+from Prim.Native.Nat use
+    bit_or, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian, rotate_right
+from Rattle.pe_hash.specs use
+    K, ROTR, block, bytes_of, pad, put, round, rounds, schedule, schedule_word, sigma0, sigma1, word, zeros, ◌⊞◌
+from native.Bits use bit_or_comm, mul-two-pow-bit_or, two-pow-pos
+from native.Bool use ltb
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-eq-get_or-cons, drop-take, get_elem?, get_elem?-eq-get_or, get_or,
+    get_or-take, length, length-append, length-drop, lengths, replicate, set, take,
+    length-take_of_le, take-append_of_le,
+    take-take, drop_left, take_left
+from native.Nat use
+    add-mul-mod_self_right, div-lt_iff_lt-mul, mod-add-div', mod-eq_of_lt, mod-lt, mul-le-mul_right, mul_comm, pow-add
+from std.Bool use false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A loop's counter.
+pub next : (i n limit : ℕ) → i < n → n < limit → (i + 1) % limit ≡ suc i
+next i n limit below fits = mod-eq_of_lt (omega (below, fits)) ∙ omega
+
+-- ---- Words
+
+-- Moving a word's low part above its high one, for `P * Q` = 2 ^ 32.
+low_part : (P Q x : ℕ) → 0 < P → 0 < Q → x * Q % (P * Q) ≡ x % P * Q
+low_part P Q x some_p some_q =
+  let split : x * Q ≡ x % P * Q + x / P * (P * Q) = grind only (mod-add-div' x P) in
+  let below : x % P * Q < P * Q = grind only (mod-lt x some_p, some_q, mul-le-mul_right) in
+  ap (λ n. n % (P * Q)) split ∙ add-mul-mod_self_right (x % P * Q) (x / P) (P * Q) ∙ mod-eq_of_lt below
+
+both_parts : (P Q x : ℕ) → 0 < P → 0 < Q → x < P * Q → (x * Q + x / P) % (P * Q) ≡ x % P * Q + x / P
+both_parts P Q x some_p some_q bound =
+  let split : x * Q + x / P ≡ x % P * Q + x / P + x / P * (P * Q) = grind only (mod-add-div' x P) in
+  let high : x / P < Q = (div-lt_iff_lt-mul some_p).1 (rw (mul_comm Q P) bound) in
+  let below : x % P * Q + x / P < P * Q = grind only (high, mul-le-mul_right Q (mod-lt x some_p)) in
+  ap (λ n. n % (P * Q)) split ∙ add-mul-mod_self_right (x % P * Q + x / P) (x / P) (P * Q) ∙ mod-eq_of_lt below
+
+-- The library's `rotate_right` adds the two parts, which share no bit.
+pub rotated : (n x : ℕ) → 0 < n → n < 32 → x < 2 ^ 32 → rotate_right 32 x n ≡ ROTR n x
+rotated n x some_bits below bound =
+  let same : n % 32 ≡ n = mod-eq_of_lt below in
+  let k = 32 - n in
+  let parts : 2 ^ n * 2 ^ k ≡ 2 ^ 32 = sym (pow-add 2 n k) ∙ ap (λ m. 2 ^ m) {x = n + k} {y = 32} omega in
+  let inside : x < 2 ^ n * 2 ^ k = rw parts bound in
+  let high : x / 2 ^ n < 2 ^ k = (div-lt_iff_lt-mul (two-pow-pos n)).1 (rw (mul_comm (2 ^ k) (2 ^ n)) inside) in
+  rw same (
+    ap (λ m. (x * 2 ^ k + x / 2 ^ n) % m) (sym parts)
+    ∙ both_parts (2 ^ n) (2 ^ k) x (two-pow-pos n) (two-pow-pos k) inside
+    ∙ sym (mul-two-pow-bit_or k (x % 2 ^ n) (x / 2 ^ n) high)
+    ∙ bit_or_comm (x % 2 ^ n * 2 ^ k) (x / 2 ^ n)
+    ∙ ap (bit_or (x / 2 ^ n)) (
+        sym (low_part (2 ^ n) (2 ^ k) x (two-pow-pos n) (two-pow-pos k))
+        ∙ ap (λ m. x * 2 ^ k % m) parts))
+
+-- ---- The message schedule
+
+-- `words[i] = value`, where the words before `i` are done.
+pub stored : (words : List ℕ) (i value : ℕ)
+    → i < length words
+    → take (suc i) (set words i value) ≡ take i words ++ [ value ]
+stored [] i value inside = absurd omega
+stored (x ∷ words) zero value inside = refl
+stored (x ∷ words) (suc i) value inside = ap (λ rest. x ∷ rest) (stored words i value omega)
+
+-- `words[j]` reads the schedule, where the words before `i` are done.
+pub earlier : (words M : List ℕ) (i j value : ℕ)
+    → take i words ≡ schedule M i
+    → j < i
+    → i ≤ length words
+    → get_elem? words j ≡ some value
+    → get_or (schedule M i) j 0 ≡ value
+earlier words M i j value done before inside found =
+  grind only (
+    sym done, before, inside, found,
+    get_or-take i words j 0 before, get_elem?-eq-get_or words 0 {n = j} omega)
+
+-- What a read gives, by the function that the standard's text uses.
+pub found_at : (l : List ℕ) (j value : ℕ) → j < length l → get_elem? l j ≡ some value → get_or l j 0 ≡ value
+found_at l j value inside found = grind only (get_elem?-eq-get_or l 0 {n = j} inside, found)
+
+-- The four bytes at `at`.
+pub four : (l : List ℕ) (at : ℕ) {a b c d : ℕ}
+    → at + 4 ≤ length l
+    → get_elem? l at ≡ some a
+    → get_elem? l (at + 1) ≡ some b
+    → get_elem? l (at + 2) ≡ some c
+    → get_elem? l (at + 3) ≡ some d
+    → take 4 (drop at l) ≡ [ a, b, c, d ]
+four l at {a} {b} {c} {d} inside is-a is-b is-c is-d =
+  let step : (j : ℕ) → j < length l → drop j l ≡ get_or l j 0 ∷ drop (suc j) l = λ j. drop-eq-get_or-cons l j 0 in
+  rw (step at omega, step (suc at) omega, step (suc (suc at)) omega, step (suc (suc (suc at))) omega)
+    (grind only (
+      found_at l at a omega is-a,
+      found_at l (at + 1) b omega is-b,
+      found_at l (at + 2) c omega is-c,
+      found_at l (at + 3) d omega is-d))
+
+pub loaded : (M : List ℕ) (i : ℕ) {a b c d : ℕ}
+    → i < 16
+    → length M ≡ 64
+    → get_elem? M (4 * i) ≡ some a
+    → get_elem? M (4 * i + 1) ≡ some b
+    → get_elem? M (4 * i + 2) ≡ some c
+    → get_elem? M (4 * i + 3) ≡ some d
+    → of_big_endian [ a, b, c, d ] ≡ schedule_word M i (schedule M i)
+unfolding schedule_word word
+loaded M i {a} {b} {c} {d} below size is-a is-b is-c is-d =
+  let first : ltb i 16 ≡ true = grind in
+  rw first (sym (ap of_big_endian (four M (4 * i) omega is-a is-b is-c is-d)))
+
+pub add_word : (words M : List ℕ) (i value : ℕ)
+    → take i words ≡ schedule M i
+    → i < length words
+    → value ≡ schedule_word M i (schedule M i)
+    → take (suc i) (set words i value) ≡ schedule M (suc i)
+unfolding schedule
+add_word words M i value done inside is =
+  stored words i value inside ∙ ap (λ l. l ++ [ value ]) done ∙ ap (λ n. schedule M i ++ [ n ]) is
+
+pub mixed : (M W : List ℕ) (i : ℕ)
+    → 16 ≤ i
+    → schedule_word M i W
+      ≡ sigma1 (get_or W (i - 2) 0) ⊞ get_or W (i - 7) 0 ⊞ sigma0 (get_or W (i - 15) 0) ⊞ get_or W (i - 16) 0
+unfolding schedule_word
+mixed M W i later =
+  let first : ltb i 16 ≡ false = grind in
+  rw first refl
+
+-- ---- The working variables
+
+pub after_round : (W before now : List ℕ) (i k w : ℕ)
+    → now ≡ rounds W i before
+    → get_or K i 0 ≡ k
+    → get_or W i 0 ≡ w
+    → round k w now ≡ rounds W (suc i) before
+unfolding rounds
+after_round W before now i k w done is-k is-w = rw (done, is-k, is-w) refl
+
+pub eight : (l : List ℕ) {a b c d e f g h : ℕ}
+    → length l ≡ 8
+    → get_elem? l 0 ≡ some a
+    → get_elem? l 1 ≡ some b
+    → get_elem? l 2 ≡ some c
+    → get_elem? l 3 ≡ some d
+    → get_elem? l 4 ≡ some e
+    → get_elem? l 5 ≡ some f
+    → get_elem? l 6 ≡ some g
+    → get_elem? l 7 ≡ some h
+    → l ≡ [ a, b, c, d, e, f, g, h ]
+eight (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) size = λ p0 p1 p2 p3 p4 p5 p6 p7. grind_qf
+eight _ size = absurd omega
+
+-- ---- The padded message
+
+pub longer : (message : List ℕ) → length message ≤ length (pad message)
+unfolding pad
+longer message = grind (lengths)
+
+-- The length's 64 bits.
+pub same_length_bytes : (n : ℕ) → big_endian 8 (n * 8 % 2 ^ 64) ≡ big_endian 8 (8 * n)
+same_length_bytes n = grind_qf
+
+pub picked : (l : List ℕ) (at : ℕ) → drop at (take (at + 64) l) ≡ take 64 (drop at l)
+picked l at = drop-take at (at + 64) l ∙ (let size : at + 64 - at ≡ 64 = omega in ap (λ n. take n (drop at l)) size)
+
+-- What padding adds is after the message.
+drop_pad : (message added length_bytes : List ℕ) (at : ℕ)
+    → at ≤ length message
+    → drop at (message ++ added ++ length_bytes) ≡ drop at message ++ added ++ length_bytes
+drop_pad message added length_bytes at inside =
+  drop-append_of_le at (message ++ added) length_bytes (omega (length-append message added, inside))
+  ∙ ap (λ l. l ++ length_bytes) (drop-append_of_le at message added inside)
+
+-- A block that lies in the message is the padded message's.
+pub whole_block : (message : List ℕ) (i : ℕ)
+    → i < length message / 64
+    → take 64 (drop (64 * i) message) ≡ block i (pad message)
+unfolding block pad
+whole_block message i inside =
+  let added = 0x80 ∷ replicate (zeros (length message)) 0 in
+  let length_bytes = big_endian 8 (8 * length message) in
+  let rest = drop (64 * i) message in
+  let enough : 64 ≤ length rest = omega (length-drop (64 * i) message) in
+  sym (
+    ap (take 64) (drop_pad message added length_bytes (64 * i) omega ∙ append_assoc rest added length_bytes)
+    ∙ take-append_of_le 64 rest (added ++ length_bytes) enough)
+
+-- The last blocks, from byte `at`: what is left of the message, and what padding adds.
+pub last_blocks : (message : List ℕ) (at : ℕ)
+    → at ≤ length message
+    → drop at message ++ 0x80 ∷ replicate (zeros (length message)) 0 ++ big_endian 8 (length message * 8 % 2 ^ 64)
+      ≡ drop at (pad message)
+unfolding pad
+last_blocks message at inside =
+  let added = 0x80 ∷ replicate (zeros (length message)) 0 in
+  ap (λ bytes. drop at message ++ added ++ bytes) (same_length_bytes (length message))
+  ∙ sym (drop_pad message added (big_endian 8 (8 * length message)) at inside)
+
+pub later_block : (padded : List ℕ) (full j : ℕ) → block j (drop (64 * full) padded) ≡ block (full + j) padded
+unfolding block
+later_block padded full j =
+  ap (take 64) (drop-drop (64 * j) (64 * full) padded ∙ ap (λ n. drop n padded) omega)
+
+-- The loop writes one more zero.
+pub one_more_zero : (n : ℕ) → replicate n zero ++ [ zero ] ≡ replicate (suc n) zero
+unfolding replicate
+one_more_zero zero = refl
+one_more_zero (suc n) = ap (λ l. zero ∷ l) (one_more_zero n)
+
+-- ---- The hash's bytes
+
+pub length-bytes_of : (words : List ℕ) → length (bytes_of words) ≡ 4 * length words
+unfolding bytes_of
+length-bytes_of [] = refl
+length-bytes_of (word ∷ words) = omega (length-append (big_endian 4 word) (bytes_of words), length-bytes_of words)
+
+-- What `file[at..at + 32].copy_from_slice(..)` leaves.
+pub written : (at : ℕ) (bytes file : List ℕ)
+    → length bytes ≡ 32
+    → take at (take (at + 32) file) ++ bytes ++ drop (at + 32) file ≡ put at bytes file
+written at bytes file size =
+  let least : min at (at + 32) ≡ at = omega in
+  rw (take-take at (at + 32) file, least, size) refl
+
+-- The second bytes take the first ones' place.
+pub put_again : (at : ℕ) (first second file : List ℕ)
+    → at + 32 ≤ length file
+    → length first ≡ 32
+    → length second ≡ 32
+    → put at second (put at first file) ≡ put at second file
+put_again at first second file inside size-first size-second =
+  let front = take at file in
+  let rest = drop (at + length first) file in
+  let size-front : length front ≡ at = length-take_of_le at file omega in
+  let at_front : at ≡ length front = sym size-front in
+  let past_first : at + length second ≡ length (front ++ first) =
+    omega (length-append front first, size-front, size-first, size-second) in
+  let same_front : take at (front ++ first ++ rest) ≡ front =
+    ap (take at) (append_assoc front first rest) ∙ ap (λ n. take n (front ++ (first ++ rest))) at_front
+    ∙ take_left front (first ++ rest) in
+  let same_rest : drop (at + length second) (front ++ first ++ rest) ≡ drop (at + length second) file =
+    ap (λ n. drop n (front ++ first ++ rest)) past_first ∙ drop_left (front ++ first) rest
+    ∙ ap (λ n. drop (at + n) file) (size-first ∙ sym size-second) in
+  ap (λ l. l ++ second ++ drop (at + length second) (put at first file)) same_front
+  ∙ ap (λ l. front ++ second ++ l) same_rest

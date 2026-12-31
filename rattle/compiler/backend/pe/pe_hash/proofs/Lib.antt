@@ -1,0 +1,258 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.pe_hash.crate.needs use
+    hash-loop-i-init-goal, hash-loop-i-preserved-goal, hash-loop-j-preserved-goal, hash-loop-word-preserved-goal,
+    hash-loop-zero-preserved-goal, hash-prove-2-goal, hash-prove-goal, hash-returns-clause-hash-goal,
+    hash-returns-clause-size-goal, put_own_hash-returns-goal, schedule-loop-i-2-preserved-goal,
+    schedule-loop-i-init-goal, schedule-loop-i-preserved-goal, take_in-loop-i-init-goal,
+    take_in-loop-i-preserved-goal, take_in-returns-goal
+from Rattle.pe_hash.crate.proofs.Steps use
+    add_word, after_round, earlier, eight, found_at, last_blocks, later_block, length-bytes_of, loaded, longer, mixed,
+    next, one_more_zero, picked, put_again, rotated, whole_block, written
+from Rattle.pe_hash.specs use
+    Ch, K, Maj, Sum0, Sum1, block, bytes_of, compress, hash_value, initial, pad, put, round, rounds, schedule, sha256,
+    zero_bytes, zeros, ◌⊞◌
+from native.List use drop, length, length-drop, length-replicate, replicate, take
+from native.Nat use add-suc
+from std.List use [], append-nil, append_assoc, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub mod Steps
+pub mod Vectors
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub schedule-loop-i-init {𝓁} : schedule-loop-i-init-goal {𝓁}
+unfolding schedule
+schedule-loop-i-init known = refl
+
+pub schedule-loop-i-preserved {𝓁} : schedule-loop-i-preserved-goal {𝓁}
+schedule-loop-i-preserved known =
+  let below = known.loop-i-test.is in
+  rw (next known.loop-i.i 16 _ below (omega (known.ranges.block-length, known.requires)))
+    (add_word known.loop-i.words known.args.block.now known.loop-i.i known.from_be_bytes-words.result
+      known.loop-i.invariant
+      (omega (below, known.ranges-loop-i.words-length))
+      (known.from_be_bytes-words.ensures.value.0
+        ∙ loaded known.args.block.now known.loop-i.i below known.requires
+            known.element-block.is known.element-block-2.is known.element-block-3.is known.element-block-4.is))
+
+pub schedule-loop-i-2-preserved {𝓁} : schedule-loop-i-2-preserved-goal {𝓁}
+schedule-loop-i-2-preserved known =
+  let i = known.loop-i-2.i in
+  let words = known.loop-i-2.words in
+  let block = known.args.block.now in
+  let below = known.loop-i-2-test.is in
+  let later = known.loop-i-2.is-between.0 in
+  let size = known.ranges-loop-i-2.words-length in
+  let read = earlier words block i in
+  let done = known.loop-i-2.invariant in
+  let inside : i ≤ length words = omega (below, size) in
+  rw (next i 64 _ below (omega (known.ranges.block-length, known.requires)))
+    (add_word words block i known.wrapping_add-words.result done
+      (omega (below, size))
+      (rw (
+          mixed block (schedule block i) i later,
+          known.wrapping_add-words.ensures.value, known.wrapping_add-2.ensures.value, known.wrapping_add.ensures.value,
+          known.second.is, known.rotate_right-3.ensures.value, known.rotate_right-4.ensures.value,
+          known.first.is, known.rotate_right.ensures.value, known.rotate_right-2.ensures.value,
+          rotated 17 known.element-words-2.value omega omega known.ranges-words-2.value,
+          rotated 19 known.element-words-2.value omega omega known.ranges-words-2.value,
+          rotated 7 known.element-words.value omega omega known.ranges-words.value,
+          rotated 18 known.element-words.value omega omega known.ranges-words.value,
+          read (i - 2) known.element-words-2.value done omega inside known.element-words-2.is,
+          read (i - 7) known.element-words-3.value done omega inside known.element-words-3.is,
+          read (i - 15) known.element-words.value done omega inside known.element-words.is,
+          read (i - 16) known.element-words-4.value done omega inside known.element-words-4.is)
+        refl))
+
+pub take_in-loop-i-init {𝓁} : take_in-loop-i-init-goal {𝓁}
+unfolding rounds
+take_in-loop-i-init known =
+  sym (eight known.args.state.old known.ranges.state-length
+    known.element-state.is known.element-state-2.is known.element-state-3.is known.element-state-4.is
+    known.element-state-5.is known.element-state-6.is known.element-state-7.is known.element-state-8.is)
+
+pub take_in-loop-i-preserved {𝓁} : take_in-loop-i-preserved-goal {𝓁}
+unfolding K round
+take_in-loop-i-preserved known =
+  let i = known.loop-i.i in
+  let below = known.loop-i-test.is in
+  let words = known.schedule-words.result in
+  let in-words : i < length words = omega (below, known.schedule-words.range-length) in
+  let step = after_round words known.args.state.old _ i known.element-value.value known.element-words.value
+    known.loop-i.invariant
+    (found_at K i known.element-value.value below known.element-value.is)
+    (found_at words i known.element-words.value in-words known.element-words.is) in
+  let a-bound = known.ranges-loop-i.a in
+  let e-bound = known.ranges-loop-i.e in
+  let first : known.wrapping_add-first.result
+      ≡ known.loop-i.h ⊞ Sum1 known.loop-i.e ⊞ Ch known.loop-i.e known.loop-i.f known.loop-i.g
+        ⊞ known.element-value.value ⊞ known.element-words.value =
+    rw (
+        known.wrapping_add-first.ensures.value, known.wrapping_add-3.ensures.value, known.wrapping_add-2.ensures.value,
+        known.wrapping_add.ensures.value, known.choice.is, known.sum.is,
+        known.rotate_right.ensures.value, known.rotate_right-2.ensures.value, known.rotate_right-3.ensures.value,
+        rotated 6 known.loop-i.e omega omega e-bound,
+        rotated 11 known.loop-i.e omega omega e-bound,
+        rotated 25 known.loop-i.e omega omega e-bound)
+      refl in
+  let second : known.wrapping_add-second.result
+      ≡ Sum0 known.loop-i.a ⊞ Maj known.loop-i.a known.loop-i.b known.loop-i.c =
+    rw (
+        known.wrapping_add-second.ensures.value, known.majority.is, known.sum-2.is,
+        known.rotate_right-4.ensures.value, known.rotate_right-5.ensures.value, known.rotate_right-6.ensures.value,
+        rotated 2 known.loop-i.a omega omega a-bound,
+        rotated 13 known.loop-i.a omega omega a-bound,
+        rotated 22 known.loop-i.a omega omega a-bound)
+      refl in
+  rw (next i 64 _ below (omega (known.ranges.block-length, known.requires)))
+    (rw (known.wrapping_add-a.ensures.value, known.wrapping_add-e.ensures.value, first, second) step)
+
+pub take_in-returns {𝓁} : take_in-returns-goal {𝓁}
+unfolding compress zip_with
+take_in-returns known =
+  let old = known.args.state.old in
+  let ended : known.loop-i.i ≡ 64 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let words = known.schedule-words.result in
+  let now = known.loop-i in
+  let variables = [ now.a, now.b, now.c, now.d, now.e, now.f, now.g, now.h ] in
+  let done : rounds (schedule known.args.block.now 64) 64 old ≡ variables =
+    ap (λ W. rounds W 64 old) (sym known.schedule-words.ensures.value)
+    ∙ ap (λ t. rounds words t old) (sym ended)
+    ∙ sym known.loop-i.invariant in
+  let start = eight old known.ranges.state-length
+    known.element-state.is known.element-state-2.is known.element-state-3.is known.element-state-4.is
+    known.element-state-5.is known.element-state-6.is known.element-state-7.is known.element-state-8.is in
+  known.end-state ∙ rw (
+      known.wrapping_add-4.ensures.value, known.wrapping_add-5.ensures.value, known.wrapping_add-6.ensures.value,
+      known.wrapping_add-7.ensures.value, known.wrapping_add-8.ensures.value, known.wrapping_add-9.ensures.value,
+      known.wrapping_add-10.ensures.value, known.wrapping_add-11.ensures.value)
+    (sym (ap (λ l. zip_with ◌⊞◌ l old) done ∙ ap (zip_with ◌⊞◌ variables) start))
+
+pub hash-loop-i-init {𝓁} : hash-loop-i-init-goal {𝓁}
+unfolding hash_value initial
+hash-loop-i-init known = refl
+
+pub hash-loop-i-preserved {𝓁} : hash-loop-i-preserved-goal {𝓁}
+unfolding hash_value
+hash-loop-i-preserved known =
+  let i = known.loop-i.i in
+  let bytes = known.args.bytes.now in
+  let is-full : known.full.result ≡ length bytes / 64 = known.full.is ∙ ap (λ n. n / 64) known.len.ensures.value in
+  let whole : i < length bytes / 64 = omega (known.loop-i-test.is, is-full) in
+  rw (next i known.full.result _ known.loop-i-test.is known.full.range)
+    (known.take_in.ensures.value
+      ∙ ap (λ state. compress state known.index.result.now) known.loop-i.invariant
+      ∙ ap (compress (hash_value (pad bytes) i))
+        (known.index.ensures.value ∙ picked bytes (64 * i) ∙ whole_block bytes i whole))
+
+pub hash-loop-zero-preserved {𝓁} : hash-loop-zero-preserved-goal {𝓁}
+hash-loop-zero-preserved known =
+  let count = known.loop-zero.zero in
+  let bytes = known.args.bytes.now in
+  let left = drop (64 * (length bytes / 64)) bytes in
+  rw (next count _ _ known.loop-zero-test.is known.ranges-loop-zero.zero-end)
+    (known.push-2.ensures.value
+      ∙ ap (λ last. last ++ [ 0 ]) known.loop-zero.invariant
+      ∙ append_assoc left (0x80 ∷ replicate count 0) [ 0 ]
+      ∙ ap (λ rest. left ++ 0x80 ∷ rest) (one_more_zero count))
+
+pub hash-prove {𝓁} : hash-prove-goal {𝓁}
+unfolding zeros
+hash-prove known =
+  let bytes = known.args.bytes.now in
+  let n = length bytes in
+  let at = 64 * (n / 64) in
+  let left = drop at bytes in
+  let ended : known.loop-zero.zero ≡ zeros n =
+    omega (known.loop-zero.is-between, known.loop-zero-test.is, known.len-2.ensures.value) in
+  let before : known.loop-zero.last ≡ left ++ 0x80 ∷ replicate (zeros n) 0 =
+    known.loop-zero.invariant ∙ ap (λ count. left ++ 0x80 ∷ replicate count 0) ended in
+  let bits : known.wrapping_mul.result ≡ n * 8 % 2 ^ 64 =
+    known.wrapping_mul.ensures.value ∙ ap (λ m. m * 8 % 2 ^ 64) known.len-3.ensures.value in
+  let added = known.extend_from_slice-2.ensures.value in
+  let copied : added.0 ≡ big_endian 8 (n * 8 % 2 ^ 64) =
+    equal_clones _ _ added.1 ∙ known.to_be_bytes.ensures.value ∙ ap (big_endian 8) bits in
+  added.2 ∙ ap (λ l. l ++ added.0) before ∙ ap (λ l. left ++ 0x80 ∷ replicate (zeros n) 0 ++ l) copied
+  ∙ last_blocks bytes at omega
+
+pub hash-loop-j-preserved {𝓁} : hash-loop-j-preserved-goal {𝓁}
+unfolding hash_value block
+hash-loop-j-preserved known =
+  let j = known.loop-j.j in
+  let bytes = known.args.bytes.now in
+  let full = length bytes / 64 in
+  let last = known.borrow-extend_from_slice-2.new in
+  let picks : known.index-3.result.now ≡ block (full + j) (pad bytes) =
+    known.index-3.ensures.value
+    ∙ ap (λ l. drop (64 * j) (take (64 * j + 64) l)) (known.deref.ensures.value ∙ known.prove)
+    ∙ picked (drop (64 * full) (pad bytes)) (64 * j)
+    ∙ later_block (pad bytes) full j in
+  rw (next j _ _ known.loop-j-test.is known.ranges-loop-j.j-end, add-suc full j)
+    (known.take_in-2.ensures.value
+      ∙ ap (λ state. compress state known.index-3.result.now) known.loop-j.invariant
+      ∙ ap (compress (hash_value (pad bytes) (full + j))) picks)
+
+pub hash-loop-word-preserved {𝓁} : hash-loop-word-preserved-goal {𝓁}
+unfolding bytes_of
+hash-loop-word-preserved known =
+  let word = known.in-Some.field-0 in
+  let added = known.extend_from_slice-3.ensures.value in
+  let copied : added.0 ≡ big_endian 4 word = equal_clones _ _ added.1 ∙ known.to_be_bytes-2.ensures.value in
+  let taken : known.loop-word.word-iterator ≡ word ∷ known.borrow-next.new =
+    grind_qf only (known.next.ensures.value, known.in-Some.is) in
+  ap (λ l. l ++ bytes_of known.borrow-next.new) (added.2 ∙ ap (λ l. known.loop-word.hash ++ l) copied)
+  ∙ append_assoc known.loop-word.hash (big_endian 4 word) (bytes_of known.borrow-next.new)
+  ∙ ap (λ words. known.loop-word.hash ++ bytes_of words) (sym taken)
+  ∙ known.loop-word.invariant
+
+pub hash-prove-2 {𝓁} : hash-prove-2-goal {𝓁}
+unfolding bytes_of
+hash-prove-2 known =
+  let left : known.loop-word.word-iterator ≡ [] = grind_qf only (known.next.ensures.value, known.in-None.is) in
+  sym (append-nil known.loop-word.hash)
+  ∙ ap (λ words. known.loop-word.hash ++ bytes_of words) (sym left)
+  ∙ known.loop-word.invariant
+
+pub hash-returns-clause-hash {𝓁} : hash-returns-clause-hash-goal {𝓁}
+unfolding sha256
+hash-returns-clause-hash known =
+  let bytes = known.args.bytes.now in
+  let padded = pad bytes in
+  let full = length bytes / 64 in
+  let last = known.borrow-extend_from_slice-2.new in
+  let size : length last ≡ length padded - 64 * full = ap length known.prove ∙ length-drop (64 * full) padded in
+  let count : full + known.loop-j.j ≡ length padded / 64 =
+    omega (size, longer bytes, known.loop-j.is-between, known.loop-j-test.is, known.len-4.ensures.value) in
+  known.prove-2 ∙ ap bytes_of (known.loop-j.invariant ∙ ap (hash_value padded) count)
+
+pub hash-returns-clause-size {𝓁} : hash-returns-clause-size-goal {𝓁}
+hash-returns-clause-size known =
+  ap length known.prove-2 ∙ length-bytes_of known.loop-j.state ∙ ap (λ n. 4 * n) known.ranges-loop-j.state-length
+
+pub put_own_hash-returns {𝓁} : put_own_hash-returns-goal {𝓁}
+put_own_hash-returns known =
+  let file = known.args.file.old in
+  let at = known.args.at in
+  let hash = known.hash-hash.result in
+  let blank : known.index.result.new ≡ zero_bytes 32 = unfold replicate in known.copy_from_slice.ensures.value in
+  let zeroed : known.borrow-index.new ≡ put at (zero_bytes 32) file =
+    known.index.ensures.value.1
+    ∙ ap (λ bytes. take at (take (at + 32) file) ++ bytes ++ drop (at + 32) file) blank
+    ∙ written at (zero_bytes 32) file (length-replicate 32 0) in
+  let bytes : known.index-2.result.new ≡ hash =
+    known.copy_from_slice-2.ensures.value ∙ known.deref.ensures.value in
+  known.end-file
+  ∙ known.index-2.ensures.value.1
+  ∙ ap (λ bytes. take at (take (at + 32) known.borrow-index.new) ++ bytes ++ drop (at + 32) known.borrow-index.new) bytes
+  ∙ written at hash known.borrow-index.new known.hash-hash.ensures.size
+  ∙ ap (put at hash) zeroed
+  ∙ put_again at (zero_bytes 32) hash file known.requires (length-replicate 32 0) known.hash-hash.ensures.size
+  ∙ ap (λ hash. put at hash file) (known.hash-hash.ensures.hash ∙ ap sha256 zeroed)

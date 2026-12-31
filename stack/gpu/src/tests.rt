@@ -37,7 +37,7 @@ const ADD: &str = "
 ";
 
 /// The first GPU, unless this machine has no driver or no GPU.
-fn first() -> Option<Gpu> {
+pub(super) fn first() -> Option<Gpu> {
     match Gpu::new(0) {
         Ok(gpu) => Some(gpu),
         // `CUDA_ERROR_NO_DEVICE`.
@@ -325,7 +325,7 @@ fn cublas_multiplies_packed_rectangular_matrices() {
     assert!(matches!(blas.sgemm(&shape, &a, &b, &mut short), Err(Error::Lengths { .. })));
 }
 
-fn blas_stub_symbol(_: Handle, name: &str) -> Handle {
+pub(super) fn blas_stub_symbol(_: Handle, name: &str) -> Handle {
     use crate::blas::{Create, Destroy, Sgemm};
 
     unsafe extern "system" fn create(out: *mut Handle) -> c_int {
@@ -359,7 +359,7 @@ fn blas_stub_symbol(_: Handle, name: &str) -> Handle {
 #[test]
 fn gemm_f16_checks_buffers_passes_cublas_arguments_and_waits() {
     use crate::blas::GemmEx;
-    use crate::driver::{Address, BlasLibrary};
+    use crate::driver::{Address, Library, Vendor};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Only this test uses these two callbacks. A wait must follow each dispatch.
@@ -411,7 +411,7 @@ fn gemm_f16_checks_buffers_passes_cublas_arguments_and_waits() {
     let other = Gpu { api: Api::stub(), device: 1, context: 1usize as Handle };
     // SAFETY: the extra export is a GemmEx pointer, and the ordinary exports come from blas_stub_symbol.
     let library = unsafe {
-        BlasLibrary::stub(|library, name| {
+        Library::stub(Vendor::Blas, |library, name| {
             if name == "cublasGemmEx" {
                 std::mem::transmute::<GemmEx, Handle>(gemm_ex)
             } else {
@@ -452,7 +452,7 @@ fn gemm_f16_checks_buffers_passes_cublas_arguments_and_waits() {
 
 #[test]
 fn a_cublas_library_without_gemm_ex_still_serves_sgemm() {
-    use crate::driver::BlasLibrary;
+    use crate::driver::{Library, Vendor};
 
     unsafe extern "system" fn wait() -> c_int { 0 }
 
@@ -460,7 +460,7 @@ fn a_cublas_library_without_gemm_ex_still_serves_sgemm() {
     api.context_synchronize = wait;
     let gpu = Gpu { api, device: 0, context: std::ptr::null_mut() };
     // SAFETY: the stub returns matching system-ABI functions for the required exports.
-    let library = unsafe { BlasLibrary::stub(blas_stub_symbol) };
+    let library = unsafe { Library::stub(Vendor::Blas, blas_stub_symbol) };
     let blas = gpu.blas_with_library(library).unwrap();
     let shape = gpu_core::GemmShape::new(1, 1, 1).unwrap();
     let half = gpu.buffer::<u16>(1).unwrap();
@@ -514,5 +514,382 @@ fn cublas_multiplies_binary16_inputs_with_fp32_output() {
             // These small binary fractions have exact products and sums in FP32.
             assert_eq!(f64::from(got[row * n + column]), expected, "row {row}, column {column}");
         }
+    }
+}
+
+mod reductions {
+    use super::*;
+    use crate::driver::Address;
+    use std::sync::Mutex;
+
+    const INPUT: Address = 0x1000;
+    const SCRATCH: Address = 0x2000;
+    const MODULE: usize = 1;
+    const FUNCTION: usize = 2;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Call {
+        Enter,
+        Load,
+        Allocate(usize, Address),
+        Clear(Address, usize),
+        Find(usize, String),
+        Launch(usize, Launch, usize, [u64; 3], usize),
+        Wait,
+        Read(Address, usize),
+        Free(Address),
+    }
+
+    struct Trace {
+        calls: Vec<Call>,
+        next_address: Address,
+        failures: [(usize, c_int); 2],
+    }
+
+    impl Trace {
+        fn record(&mut self, call: Call) -> c_int {
+            let index = self.calls.len();
+            self.calls.push(call);
+            for (at, code) in self.failures {
+                if at == index {
+                    return code;
+                }
+            }
+            0
+        }
+    }
+
+    // Only the recording test calls these callbacks.
+    static TRACE: Mutex<Trace> = Mutex::new(Trace {
+        calls: Vec::new(), next_address: SCRATCH, failures: [(usize::MAX, 0); 2],
+    });
+
+    fn reset(failures: [(usize, c_int); 2]) {
+        *TRACE.lock().unwrap() = Trace { calls: Vec::new(), next_address: SCRATCH, failures };
+    }
+
+    fn record(call: Call) -> c_int {
+        TRACE.lock().unwrap().record(call)
+    }
+
+    unsafe extern "system" fn enter(_: Handle) -> c_int {
+        record(Call::Enter)
+    }
+
+    unsafe extern "system" fn load(
+        out: *mut Handle, ptx: *const c_void, _: u32, _: *mut c_int, _: *mut *mut c_void,
+    ) -> c_int {
+        // SAFETY: Gpu::load supplies a C string and a writable handle slot.
+        unsafe {
+            if !CStr::from_ptr(ptx.cast()).to_string_lossy().contains(".visible .entry sum_u32(") {
+                return 218;
+            }
+            *out = MODULE as Handle;
+        }
+        record(Call::Load)
+    }
+
+    unsafe extern "system" fn allocate(out: *mut Address, bytes: usize) -> c_int {
+        let mut trace = TRACE.lock().unwrap();
+        let address = trace.next_address;
+        trace.next_address += 0x1000;
+        // SAFETY: the driver receives a writable address slot. Stub addresses are never dereferenced.
+        unsafe { *out = address };
+        trace.record(Call::Allocate(bytes, address))
+    }
+
+    unsafe extern "system" fn allocate_input(out: *mut Address, _: usize) -> c_int {
+        // SAFETY: as above, for the separate input allocator.
+        unsafe { *out = INPUT };
+        0
+    }
+
+    unsafe extern "system" fn clear(address: Address, _: *const c_void, bytes: usize) -> c_int {
+        record(Call::Clear(address, bytes))
+    }
+
+    unsafe extern "system" fn find(out: *mut Handle, module: Handle, name: *const c_char) -> c_int {
+        // SAFETY: Module::start supplies a C string and a writable handle slot.
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        // SAFETY: the writable handle slot holds an ID that the stub compares.
+        unsafe { *out = FUNCTION as Handle };
+        record(Call::Find(module as usize, name))
+    }
+
+    unsafe extern "system" fn launch(
+        function: Handle, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared_bytes: u32,
+        stream: Handle, parameters: *mut *mut c_void, extra: *mut *mut c_void,
+    ) -> c_int {
+        // SAFETY: after the PTX argument check there are two 64-bit and one 32-bit slot,
+        // stored as little-endian bytes. The slots need not be aligned.
+        let args = unsafe {
+            let input = (*parameters).cast::<u64>().read_unaligned();
+            let out = (*parameters.add(1)).cast::<u64>().read_unaligned();
+            let count = (*parameters.add(2)).cast::<u32>().read_unaligned();
+            [u64::from_le(input), u64::from_le(out), u64::from(u32::from_le(count))]
+        };
+        let shape = Launch { grid: Dim3 { x: gx, y: gy, z: gz }, block: Dim3 { x: bx, y: by, z: bz }, shared_bytes };
+        record(Call::Launch(function as usize, shape, stream as usize, args, extra as usize))
+    }
+
+    unsafe extern "system" fn wait() -> c_int {
+        record(Call::Wait)
+    }
+
+    unsafe extern "system" fn read(out: *mut c_void, address: Address, bytes: usize) -> c_int {
+        let code = record(Call::Read(address, bytes));
+        if code == 0 && bytes == 4 {
+            // SAFETY: a successful four-byte copy has room to write one u32.
+            unsafe { out.cast::<u32>().write_unaligned(37) };
+        }
+        code
+    }
+
+    unsafe extern "system" fn free(address: Address) -> c_int {
+        record(Call::Free(address))
+    }
+
+    fn scratch(pass: usize) -> Address {
+        SCRATCH + pass as Address * 0x1000
+    }
+
+    fn expected(kernel: &str, steps: &[(u32, u32)]) -> Vec<Call> {
+        let mut calls = Vec::new();
+        for (pass, &(_, blocks)) in steps.iter().enumerate() {
+            let bytes = blocks as usize * 4;
+            calls.push(Call::Enter);
+            calls.push(Call::Allocate(bytes, scratch(pass)));
+            calls.push(Call::Clear(scratch(pass), bytes));
+        }
+        let mut from = INPUT;
+        for (pass, &(count, blocks)) in steps.iter().enumerate() {
+            let to = scratch(pass);
+            calls.push(Call::Enter);
+            calls.push(Call::Find(MODULE, String::from(kernel)));
+            calls.push(Call::Launch(
+                FUNCTION, Launch { grid: Dim3::line(blocks), block: Dim3::line(256), shared_bytes: 1024 },
+                0, [from, to, u64::from(count)], 0,
+            ));
+            from = to;
+        }
+        calls.extend([Call::Enter, Call::Wait, Call::Enter, Call::Read(from, 4)]);
+        calls
+    }
+
+    fn check_trace(expected: &[Call], freed: usize) {
+        let calls = std::mem::take(&mut TRACE.lock().unwrap().calls);
+        assert_eq!(calls.len(), expected.len() + 2 * freed, "{calls:?}");
+        assert_eq!(&calls[..expected.len()], expected);
+        let cleanup = &calls[expected.len()..];
+        for pass in 0..freed {
+            assert!(cleanup.chunks_exact(2).any(|pair| pair == [Call::Enter, Call::Free(scratch(pass))]), "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn whole_buffer_reductions_check_launches_and_errors() {
+        let mut api = Api::stub();
+        api.context_set_current = enter;
+        api.module_load = load;
+        api.memory_allocate = allocate;
+        api.copy_to_device = clear;
+        api.module_get_function = find;
+        api.launch = launch;
+        api.context_synchronize = wait;
+        api.copy_to_host = read;
+        api.memory_free = free;
+        let gpu = Gpu { api, device: 0, context: std::ptr::null_mut() };
+        let mut source_api = Api::stub();
+        source_api.memory_allocate = allocate_input;
+        let source = Gpu { api: source_api, device: 0, context: gpu.context };
+        let other = Gpu { api: Api::stub(), device: 1, context: 1usize as Handle };
+        let no_fault = (usize::MAX, 0);
+
+        reset([(0, 201), no_fault]);
+        assert!(matches!(gpu.reductions(), Err(Error::Driver { call: "cuCtxSetCurrent", code: 201 })));
+        check_trace(&[Call::Enter], 0);
+        reset([(1, 218), no_fault]);
+        assert!(matches!(gpu.reductions(), Err(Error::Module(_))));
+        check_trace(&[Call::Enter, Call::Load], 0);
+        reset([no_fault; 2]);
+        let reduce = gpu.reductions().unwrap();
+        check_trace(&[Call::Enter, Call::Load], 0);
+
+        let unsigned = source.buffer::<u32>(0).unwrap();
+        let signed = source.buffer::<i32>(0).unwrap();
+        let floats = source.buffer::<f32>(0).unwrap();
+        assert_eq!(reduce.sum(&unsigned).unwrap(), 0);
+        assert_eq!(reduce.min(&unsigned).unwrap(), u32::MAX);
+        assert_eq!(reduce.max(&unsigned).unwrap(), 0);
+        assert_eq!(reduce.sum(&signed).unwrap(), 0);
+        assert_eq!(reduce.min(&signed).unwrap(), i32::MAX);
+        assert_eq!(reduce.max(&signed).unwrap(), i32::MIN);
+        assert_eq!(reduce.sum(&floats).unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(reduce.min(&floats).unwrap(), f32::INFINITY);
+        assert_eq!(reduce.max(&floats).unwrap(), f32::NEG_INFINITY);
+        check_trace(&[], 0);
+
+        for len in [0, 1] {
+            let foreign = other.buffer::<u32>(len).unwrap();
+            assert!(matches!(reduce.sum(&foreign), Err(Error::WrongContext)));
+            check_trace(&[], 0);
+        }
+        if let Ok(length) = usize::try_from((1u64 << 32) + 1) {
+            let oversized = source.buffer::<u32>(length).unwrap();
+            assert!(matches!(reduce.sum(&oversized), Err(Error::TooLarge)));
+            check_trace(&[], 0);
+        }
+
+        let cases: &[&[(u32, u32)]] = &[
+            &[(1, 1)], &[(255, 1)], &[(256, 1)], &[(257, 2), (2, 1)],
+            &[(65_537, 257), (257, 2), (2, 1)],
+        ];
+        for &steps in cases {
+            reset([no_fault; 2]);
+            let input = source.buffer::<u32>(steps[0].0 as usize).unwrap();
+            assert_eq!(reduce.sum(&input).unwrap(), 37);
+            check_trace(&expected("sum_u32", steps), steps.len());
+        }
+
+        reset([no_fault; 2]);
+        let unsigned = source.buffer::<u32>(1).unwrap();
+        let signed = source.buffer::<i32>(1).unwrap();
+        let floats = source.buffer::<f32>(1).unwrap();
+        let one = &[(1, 1)];
+        assert_eq!(reduce.min(&unsigned).unwrap(), 37);
+        check_trace(&expected("least_u32", one), 1);
+        reset([no_fault; 2]);
+        assert_eq!(reduce.max(&unsigned).unwrap(), 37);
+        check_trace(&expected("greatest_u32", one), 1);
+        reset([no_fault; 2]);
+        assert_eq!(reduce.sum(&signed).unwrap(), 37);
+        check_trace(&expected("sum_u32", one), 1);
+        reset([no_fault; 2]);
+        assert_eq!(reduce.min(&signed).unwrap(), 37);
+        check_trace(&expected("least_i32", one), 1);
+        reset([no_fault; 2]);
+        assert_eq!(reduce.max(&signed).unwrap(), 37);
+        check_trace(&expected("greatest_i32", one), 1);
+        reset([no_fault; 2]);
+        assert_eq!(reduce.sum(&floats).unwrap().to_bits(), 37);
+        check_trace(&expected("sum_f32", one), 1);
+        reset([no_fault; 2]);
+        assert_eq!(reduce.min(&floats).unwrap().to_bits(), 37);
+        check_trace(&expected("least_f32", one), 1);
+        reset([no_fault; 2]);
+        assert_eq!(reduce.max(&floats).unwrap().to_bits(), 37);
+        check_trace(&expected("greatest_f32", one), 1);
+
+        let steps = cases[cases.len() - 1];
+        let input = source.buffer::<u32>(steps[0].0 as usize).unwrap();
+        let calls = expected("sum_u32", steps);
+        let wait_at = calls.len() - 4;
+        for (at, call) in calls.iter().enumerate() {
+            let needs_wait = (3 * steps.len()..wait_at).contains(&at);
+            // The wait fails too when a pass fails. The earlier error must win.
+            let second = if needs_wait { (at + 2, 719) } else { no_fault };
+            reset([(at, 700), second]);
+            let failed = reduce.sum(&input);
+            let wanted = match call {
+                Call::Enter => "cuCtxSetCurrent",
+                Call::Allocate(..) => "cuMemAlloc_v2",
+                Call::Clear(..) => "cuMemcpyHtoD_v2",
+                Call::Find(..) => "cuModuleGetFunction",
+                Call::Launch(..) => "cuLaunchKernel",
+                Call::Wait => "cuCtxSynchronize",
+                Call::Read(..) => "cuMemcpyDtoH_v2",
+                _ => unreachable!(),
+            };
+            assert!(matches!(failed, Err(Error::Driver { call, code: 700 }) if call == wanted), "{failed:?}");
+            let mut trace = calls[..=at].to_vec();
+            if needs_wait {
+                trace.extend([Call::Enter, Call::Wait]);
+            }
+            let freed = calls[..at].iter().filter(|call| matches!(call, Call::Allocate(..))).count();
+            check_trace(&trace, freed);
+        }
+    }
+
+    // Match the GPU's pairing order and round each sum to f32 before the next addition.
+    fn cpu_float(input: &[f32], identity: f32, combine: fn(f32, f32) -> f32) -> f32 {
+        let mut values = input.to_vec();
+        while values.len() > 1 {
+            let mut next = Vec::new();
+            for group in values.chunks(256) {
+                let mut block = [identity; 256];
+                block[..group.len()].copy_from_slice(group);
+                let mut half = 128;
+                while half != 0 {
+                    for i in 0..half {
+                        block[i] = combine(block[i], block[i + half]);
+                    }
+                    half /= 2;
+                }
+                next.push(block[0]);
+            }
+            values = next;
+        }
+        values.first().copied().unwrap_or(identity)
+    }
+
+    fn compare_float(reduce: &Reductions<'_>, gpu: &Gpu, input: &[f32]) {
+        let buffer = gpu.buffer_from(input).unwrap();
+        let want_sum = cpu_float(input, -0.0, |a, b| a + b);
+        let want_min = cpu_float(input, f32::INFINITY, |a, b| if b < a || b.is_nan() { b } else { a });
+        let want_max = cpu_float(input, f32::NEG_INFINITY, |a, b| if b > a || b.is_nan() { b } else { a });
+        for (got, want) in [
+            (reduce.sum(&buffer).unwrap(), want_sum),
+            (reduce.sum(&buffer).unwrap(), want_sum),
+            (reduce.min(&buffer).unwrap(), want_min),
+            (reduce.max(&buffer).unwrap(), want_max),
+        ] {
+            if want.is_nan() {
+                assert!(got.is_nan(), "length {}: expected NaN, got {got:?}", input.len());
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "length {}", input.len());
+            }
+        }
+    }
+
+    #[test]
+    fn whole_buffer_reductions_match_the_cpu() {
+        let Some(gpu) = first() else { return };
+        let reduce = gpu.reductions().unwrap();
+
+        // A fixed seed makes the comparisons reproducible.
+        let mut state = 0x8a2e_4503u32;
+        for length in [0, 1, 3, 255, 257, 1025, 65_537] {
+            let unsigned: Vec<u32> = (0..length).map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state
+            }).collect();
+            let signed: Vec<i32> = unsigned.iter().map(|&bits| bits as i32).collect();
+            let floats: Vec<f32> = unsigned.iter().map(|&bits| {
+                // Fill a range of binary exponents to exercise rounding as well as addition.
+                let exponent = 107 + (bits >> 24) % 40;
+                f32::from_bits((bits & 0x807f_ffff) | (exponent << 23))
+            }).collect();
+
+            let input = gpu.buffer_from(&unsigned).unwrap();
+            assert_eq!(reduce.sum(&input).unwrap(), unsigned.iter().copied().fold(0, u32::wrapping_add));
+            assert_eq!(reduce.min(&input).unwrap(), unsigned.iter().copied().min().unwrap_or(u32::MAX));
+            assert_eq!(reduce.max(&input).unwrap(), unsigned.iter().copied().max().unwrap_or(0));
+
+            let input = gpu.buffer_from(&signed).unwrap();
+            assert_eq!(reduce.sum(&input).unwrap(), signed.iter().copied().fold(0, i32::wrapping_add));
+            assert_eq!(reduce.min(&input).unwrap(), signed.iter().copied().min().unwrap_or(i32::MAX));
+            assert_eq!(reduce.max(&input).unwrap(), signed.iter().copied().max().unwrap_or(i32::MIN));
+            compare_float(&reduce, &gpu, &floats);
+        }
+
+        for input in [
+            &[-0.0][..], &[0.0, -0.0], &[-0.0, 0.0], &[f32::NAN, 1.0, 2.0],
+            &[1.0, f32::NAN, 2.0], &[f32::INFINITY, f32::NEG_INFINITY, 1.0],
+        ] {
+            compare_float(&reduce, &gpu, input);
+        }
+        let mut floats = vec![1.0; 257];
+        floats[256] = f32::NAN;
+        compare_float(&reduce, &gpu, &floats);
     }
 }

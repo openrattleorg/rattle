@@ -1,7 +1,9 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
-//! What `simplify` keeps of a function when a step fails doesn't depend on earlier functions.
+//! What `simplify` keeps of a function when a step fails doesn't depend on earlier functions, and a
+//! function that needs no step to fail gets none refused.
 
 use o3_sources::Builder;
 use simplify::PHIS;
@@ -24,6 +26,7 @@ fn main() {
         ("room to spare", merges(most / 4)),
         ("no room", merges(most + 1)),
         ("short", merges(3)),
+        ("twin counters", twins()),
     ];
     let (mut forward, mut backward) = (Builder::new(1), Builder::new(1));
     let (mut first, mut second) = (Vec::new(), Vec::new());
@@ -40,6 +43,27 @@ fn main() {
             println!("  {note}");
         }
     }
+}
+
+/// Two counters that run alike and 23 more variables that a loop carries, so that its head reads
+/// 25 phis. The second counter then reads the first, and the read of the 25th phi has to stay
+/// ahead of that line. Before, it did not, and the SSA check refused the whole function.
+fn twins() -> String {
+    let mut text = String::from(START);
+    text.push_str("let (mut i, mut j) = (0u64, 0u64);");
+    for v in 0..23 {
+        text.push_str(&format!("let mut v{v} = g({v});"));
+    }
+    text.push_str("while i < x {");
+    for v in 0..23 {
+        text.push_str(&format!("v{v} = v{v}.wrapping_mul(3) ^ j;"));
+    }
+    text.push_str("i += 1; j += 1; } i ^ j");
+    for v in 0..23 {
+        text.push_str(&format!(" ^ v{v}"));
+    }
+    text.push_str(" }");
+    text
 }
 
 /// After each branch, all variables merge.

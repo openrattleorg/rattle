@@ -630,6 +630,11 @@ impl Names {
         }
     }
 
+    /// Reports whether `module` is allowed to see a binding with `visibility`.
+    ///
+    /// Public visibility is always allowed. A restriction to the crate root is also allowed for any
+    /// `module`. Other restricted visibility is allowed only when `module` is that scope or one of
+    /// its descendant modules.
     #[inline(always)]
     pub(crate) fn can_see(&self, module: ItemId, visibility: Visibility) -> bool {
         let Visibility::Within(outer) = visibility else {
@@ -649,6 +654,12 @@ impl Names {
         false
     }
 
+    /// Resolves `name` as a module that can appear at the start of a type path.
+    ///
+    /// Handles the special names `crate`, `self`, and `super`. For `::`, it returns the crate root
+    /// in modules that start at the root (pre-2018), and the `ALL_CRATES` marker otherwise. It also
+    /// falls back to an extern crate with that name. Returns `None` when `name` does not name such a
+    /// module.
     #[inline(always)]
     fn outer_module(&self, module: ItemId, name: &str) -> Option<ItemId> {
         match name {
@@ -663,6 +674,10 @@ impl Names {
         }
     }
 
+    /// Returns the glob imports that apply in `module`.
+    ///
+    /// Each entry is the imported module and the visibility the glob has in `module`. Returns an
+    /// empty slice when the module has no globs.
     #[inline(always)]
     pub(crate) fn globs_of(&self, module: ItemId) -> &[(ItemId, Visibility)] {
         match self.globs_by_module.get(&module) {
@@ -679,6 +694,10 @@ fn key_to_find(parent: ItemId, name: &str) -> ItemId {
     ItemId::from_bits(hash_with(parent.to_bits(), name.as_bytes()))
 }
 
+/// Finds the index of `binding` in `all`.
+///
+/// Returns `None` when no equal binding is present. Used for unnamed bindings, which cannot be
+/// looked up by key.
 fn position_of(all: &[Binding], binding: &Binding) -> Option<usize>
     ensures { IfSome result (λ it. it < length all.now) }
 {
