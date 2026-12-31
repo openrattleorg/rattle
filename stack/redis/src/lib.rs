@@ -562,6 +562,9 @@ impl Connection {
     }
 
     fn command_until(&mut self, args: &[&[u8]], deadline: Instant) -> Result<Value, Error> {
+        if args.is_empty() {
+            return Err(Error::BadRequest("a command needs a name"));
+        }
         if Self::taints_state(args) {
             self.tainted = true;
         }
@@ -605,6 +608,9 @@ impl Connection {
     /// connection unusable.
     pub fn pipe(&mut self, commands: &[&[&[u8]]]) -> Result<Vec<Value>, Error> {
         let deadline = self.command_deadline()?;
+        if commands.iter().any(|args| args.is_empty()) {
+            return Err(Error::BadRequest("a command needs a name"));
+        }
         let mut bytes = Vec::new();
         for args in commands {
             if Self::taints_state(args) {

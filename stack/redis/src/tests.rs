@@ -789,6 +789,32 @@ fn a_session_auth_selects_and_runs_commands_in_order() {
 }
 
 #[test]
+fn an_empty_command_is_refused_before_anything_is_sent() {
+    let fake = Fake::start(|p| {
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    let result = conn.command(&[]);
+    assert!(matches!(result, Err(Error::BadRequest(_))), "{result:?}");
+    assert!(conn.is_usable());
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn an_empty_command_in_a_pipe_keeps_the_whole_batch_from_being_sent() {
+    let fake = Fake::start(|p| {
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    let result = conn.pipe(&[&[b"INCR", b"counter"], &[]]);
+    assert!(matches!(result, Err(Error::BadRequest(_))), "{result:?}");
+    assert!(conn.is_usable());
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
 fn a_sub_millisecond_expiry_is_refused_before_anything_is_sent() {
     over_sockets(|socket| {
         // An expiry under one millisecond would be sent as `PX 0`, which the
