@@ -54,7 +54,7 @@ r[fn.main-type]
 Any other type, but for `!` and `u8` (below), needs `std::process::Termination`, which a type of your own can implement. `i32` is refused: ``` `i32` doesn't implement `Termination` ```. The error of a `Result` needs `Debug`: ``` `Result<(), Failure>` doesn't implement `Termination`, since `Failure` doesn't implement `Debug` ```.
 
 r[fn.main-byte] differs
-`main` may also return a `u8`, which is the status. A `Result` can't hold one: ``` `Result<u8, String>` doesn't implement `Termination`, since `u8` doesn't implement `Termination` ```.
+`main` may also return a `u8`, which is the status. The `Ok` of a `Result` can't be one: ``` `Result<u8, String>` doesn't implement `Termination`, since `u8` doesn't implement `Termination` ```.
 
 r[fn.main-not-yet] differs
 Two results that Rust takes are refused so far: `impl Termination`, and a `Result` whose `Ok` can't happen, as in `Result<!, String>`.

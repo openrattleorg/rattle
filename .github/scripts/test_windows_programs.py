@@ -120,7 +120,7 @@ class Keywords(unittest.TestCase):
         # The attributes of a rule that `program_test` never reaches are none of its keywords.
         reached = ("_binary", "_hosted_binary", "_conditional_binary")
         rule = re.compile(r"^(\w+) = (?:repository_)?rule\(\n.*?^\)", re.M | re.S)
-        known = {"tags"}.union(*(re.findall(r'"(\w+)": attr\.', rule.sub(lambda it: it[0] if it[1] in reached else "", text))
+        known = {"tags", "visibility"}.union(*(re.findall(r'"(\w+)": attr\.', rule.sub(lambda it: it[0] if it[1] in reached else "", text))
                                  for text in rules.values()))
         self.assertNotIn("harness", known)
         for text, name in (((rattle / "tests/defs.bzl").read_text(encoding="utf-8"), "program_test"),
