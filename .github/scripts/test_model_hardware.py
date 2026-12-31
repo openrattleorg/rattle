@@ -80,6 +80,11 @@ class Arm64Generator(unittest.TestCase):
                     check.assert_not_called()
                     self.assertEqual(output.read_bytes(), b"keep these cases")
 
+    def test_a_file_named_dash_does_not_select_standard_input(self):
+        with mock.patch.object(m, "run") as run:
+            m.arm64(Path("work"), Path("-"))
+        run.assert_called_with([Path("work/record"), Path.cwd() / "-", Path("work/records")])
+
     @unittest.skipUnless("RATTLE_HARDWARE_COMPILER" in os.environ, "model-hardware supplies the pinned compiler")
     def test_each_form_matches_the_previous_generator(self):
         # The old test compared case 5 of each form to itself. Check all six cases against

@@ -63,7 +63,7 @@ def generate_arm64(compiler, inputs, output):
 def arm64(work, inputs):
     here = ROOT / "arm64-model"
     run([*CC, "-fno-stack-protector", "-o", work / "record", here / "test/hardware/record.c"])
-    run([work / "record", inputs, work / "records"])
+    run([work / "record", inputs.absolute(), work / "records"])
     return here, "a64-compare", [work / "records"]
 
 
