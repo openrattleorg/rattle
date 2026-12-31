@@ -1705,6 +1705,21 @@ fn a_check_that_can_not_run_says_so() {
     editor.open("src/lib.rt", "");
     let messages = editor.check();
     assert!(messages[0].contains("window/logMessage") && messages[0].contains("no such crate: core"), "{messages:?}");
+
+    // A warning has a place, but it does not explain why the check failed.
+    let check = ["sh", "-c", "if grep -q x src/lib.rt; then echo 'warning: unused variable'; echo ' --> src/lib.rt:1:1'; fi
+        echo 'error: could not write output'; exit 1"];
+    let mut editor = Editor::new(&check, &[("src/lib.rt", "x")]);
+    editor.open("src/lib.rt", "x");
+    let messages = editor.check();
+    assert!(messages.iter().any(|m| m.contains("window/logMessage") && m.contains("could not write output")), "{messages:?}");
+    assert!(messages.iter().any(|m| m.contains("publishDiagnostics") && m.contains("unused variable")), "{messages:?}");
+
+    // With no places at all, the check leaves the previous diagnostics alone.
+    editor.change("src/lib.rt", "");
+    let messages = editor.check();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("window/logMessage"), "{messages:?}");
 }
 
 #[test]
