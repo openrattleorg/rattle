@@ -9,7 +9,7 @@
 //!    looks in, and the current directory is not one of them. A `.bat` or `.cmd` file is run through `cmd.exe`, with
 //!    the arguments quoted for it, or refused if they can't be quoted safely (CVE-2024-24576).
 //! 2. The command line is made from the name as it was given and the arguments (`commandline`), and the environment
-//!    is made if the command changed it. Both are UTF-16. A text that is neither UTF-8 nor the three bytes of a
+//!    is made if the command or this program changed it (`std::env::set_var`). Both are UTF-16. A text that is neither UTF-8 nor the three bytes of a
 //!    lone surrogate (see `os/windows/wide.rt`), or that holds a zero, is refused. The variables that the command
 //!    doesn't name are copied from this program's as they are, also if they are not valid UTF-16.
 //! 3. The three streams are made: a copy of this program's own stream, the null device, or a pipe of which the child
@@ -27,6 +27,7 @@
 //! separator (`C:`, `C:tool`) is `NotFound`, where Rust takes it from that drive's current folder; and `env_clear`
 //! passes nothing at all (as Rust does: a child may then lack `SystemRoot`).
 
+use crate::env;
 use crate::io::{self, Error, message};
 use crate::os::fd::{IntoRawFd, OwnedFd};
 use crate::os::windows::process::commandline::{
@@ -124,12 +125,44 @@ fn is_path(name: &[u8]) -> bool {
     true
 }
 
-/// The variables that the child gets, or `None` if the command changed nothing, and the child is then given a copy
-/// of this program's. `own` are this program's.
+/// This program's variables as they are now, and whether `set_var` or `remove_var` made them so. Those two only add to a
+/// list of `std::env`, so Windows still has the block that the program started with.
 #[partial]
 #[unconfined]
-fn child_variables(command: &Command, own: &[Variable]) -> io::Result<Option<Vec<Variable>>> {
-    if !command.clear && command.changes.len() == 0 {
+fn own_variables() -> io::Result<(Vec<Variable>, bool)> {
+    let started = environment::own();
+    let changes = env::since_start();
+    if changes.len() == 0 {
+        return Ok((started, false));
+    }
+    let mut variables: Vec<Variable> = Vec::new();
+    let mut at = 0;
+    while at < started.len() {
+        environment::set(&mut variables, started[at].name.as_slice(), Some(started[at].value.as_slice()));
+        at += 1;
+    }
+    at = 0;
+    while at < changes.len() {
+        let (name, value) = changes[at];
+        let name = wide(name)?;
+        match value {
+            Some(bytes) => {
+                let value = wide(bytes)?;
+                environment::set(&mut variables, name.as_slice(), Some(value.as_slice()));
+            }
+            None => environment::set(&mut variables, name.as_slice(), None),
+        }
+        at += 1;
+    }
+    Ok((variables, true))
+}
+
+/// The variables that the child gets, or `None` if nothing changed them since this program started: Windows then gives
+/// the child a copy. `own` are this program's, and `is_changed` says whether it changed them.
+#[partial]
+#[unconfined]
+fn child_variables(command: &Command, own: &[Variable], is_changed: bool) -> io::Result<Option<Vec<Variable>>> {
+    if !is_changed && !command.clear && command.changes.len() == 0 {
         return Ok(None);
     }
     let mut variables: Vec<Variable> = Vec::new();
@@ -188,8 +221,8 @@ pub(crate) fn start(command: &Command, capture: bool) -> io::Result<Child> {
         arguments.push(wide(command.arguments[at].as_slice())?);
         at += 1;
     }
-    let own = environment::own();
-    let variables = child_variables(command, own.as_slice())?;
+    let (own, is_changed) = own_variables()?;
+    let variables = child_variables(command, own.as_slice(), is_changed)?;
 
     // The `PATH` of the child comes first if the command set or removed it, then this program's.
     let mut saw_path = false;

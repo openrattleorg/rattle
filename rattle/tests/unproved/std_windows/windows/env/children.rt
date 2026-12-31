@@ -1,0 +1,86 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program that `Command` starts gets the variables as `set_var` and `remove_var` left them, and is looked for in the
+//! `PATH` that they left. Run on Windows only: this program starts itself. It prints one line for each check that fails
+//! (and `children ok` if none), and exits with the number of the first check that failed, 0 if none.
+
+use std::env;
+use std::fs;
+use std::process::Command;
+
+/// The number of the first check that failed, or 0.
+#[derive(Drop)]
+struct Report {
+    first: u8,
+}
+
+impl Report {
+    fn check(&mut self, number: u8, what: &str, found: &str, wanted: &str) {
+        if found != wanted {
+            println!("FAIL {number}: {what}: {found}");
+            if self.first == 0 {
+                self.first = number;
+            }
+        }
+    }
+}
+
+/// What the child prints, or the kind of the error.
+fn answer(command: &mut Command) -> String {
+    match command.output() {
+        Ok(output) => String::from_utf8_lossy(output.stdout.as_slice()).into_owned(),
+        Err(error) => format!("{:?}", error.kind()),
+    }
+}
+
+/// This program again, which prints the variable `name`.
+fn child(name: &str) -> Command {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.args(["--env", name]);
+    command
+}
+
+fn main() -> u8 {
+    let words: Vec<String> = env::args().collect();
+    if words.len() == 3 {
+        print!("{:?}", env::var(words[2].as_str()).ok());
+        return 0;
+    }
+
+    let mut report = Report { first: 0 };
+    let set = "Some(\"one\")";
+    unsafe { env::set_var("RATTLE_CHILD_A", "one") };
+    report.check(1, "a variable that was set", answer(&mut child("RATTLE_CHILD_A")).as_str(), set);
+    let mut beside = child("RATTLE_CHILD_A");
+    beside.env("RATTLE_CHILD_B", "two");
+    report.check(2, "the same beside one of the command", answer(&mut beside).as_str(), set);
+    let mut over = child("RATTLE_CHILD_A");
+    over.env("rattle_child_a", "three");
+    report.check(3, "the command's own value", answer(&mut over).as_str(), "Some(\"three\")");
+    let mut clear = child("RATTLE_CHILD_A");
+    clear.env_clear();
+    report.check(4, "a cleared environment", answer(&mut clear).as_str(), "None");
+    unsafe { env::set_var("Rattle_Child_A", "four") };
+    report.check(5, "a name in other capitals", answer(&mut child("RATTLE_CHILD_A")).as_str(), "Some(\"four\")");
+    unsafe { env::remove_var("RATTLE_CHILD_A") };
+    report.check(6, "a variable that was removed", answer(&mut child("RATTLE_CHILD_A")).as_str(), "None");
+
+    // SystemRoot is there from the start.
+    report.check(7, "SystemRoot at first", if env::var("SystemRoot").is_ok() { "there" } else { "gone" }, "there");
+    unsafe { env::remove_var("SYSTEMROOT") };
+    report.check(8, "a variable of the start, removed", answer(&mut child("SystemRoot")).as_str(), "None");
+
+    fs::create_dir("tools").unwrap();
+    fs::copy(env::current_exe().unwrap(), "tools\\rattlechildtool.exe").unwrap();
+    let mut tool = Command::new("rattlechildtool");
+    tool.args(["--env", "RATTLE_CHILD_A"]);
+    report.check(9, "a program that is in no folder of PATH", answer(&mut tool).as_str(), "NotFound");
+    unsafe { env::set_var("PATH", env::current_dir().unwrap().join("tools")) };
+    report.check(10, "a program in the PATH that was set", answer(&mut tool).as_str(), "None");
+
+    if report.first == 0 {
+        println!("children ok");
+    }
+    report.first
+}

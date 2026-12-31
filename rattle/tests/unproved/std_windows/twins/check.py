@@ -65,6 +65,7 @@ INTERFACE_DIFFERENCES = {
         ("    pub const EXE_SUFFIX: &str = \"\";", "    pub const EXE_SUFFIX: &str = \".exe\";", "the constants of the target"),
         ("const NAMES_HAVE_SIGNS: bool = true;", "const NAMES_HAVE_SIGNS: bool = false;", "a name ends at the first `=` after its first byte"),
         ("", "use crate::os::windows::env::{environment, inputs};", "the twin reads `inputs::ensure` and compares names"),
+        ("", "pub(crate) use changes::since_start;", "`Command` makes the block of a child from it"),
         ("fn after_name(mut name: &[u8], mut entry: &'static [u8]) -> Option<&'static [u8]>", "fn after_name(name: &[u8], entry: &'static [u8]) -> Option<&'static [u8]>", "private; the twin does not walk `name` and `entry` away"),
     ],
     "lookup": [

@@ -81,7 +81,8 @@ if [[ ${1:-} == --on-windows ]]; then
 
     programs=(files/calls files/public files/positional files/offsets files/stream_vectored files/metadata files/sockets
         files/status files/control files/socketcalls files/descriptors
-        windows/net/calls windows/net/inherit windows/net/join windows/net/options windows/net/tcp windows/os_names)
+        windows/net/calls windows/net/inherit windows/net/join windows/net/options windows/net/tcp windows/os_names
+        windows/env/children)
     [[ $# == 2 ]] || programs=(files/descriptors)
 
     failed=()
@@ -551,7 +552,7 @@ status=0
 [[ $status == 0 ]] || { echo "sleep.exe exits with $status, the number of the check that failed"; exit 1; }
 
 # The programs that run on a Windows machine (`std_windows/windows/`) compile for Windows.
-for program in args/argprint env/environment env/exitcode env/paths extensions net/calls net/inherit net/join net/names \
+for program in args/argprint env/children env/environment env/exitcode env/paths extensions net/calls net/inherit net/join net/names \
     net/options net/tcp streams/stdin os_names; do
     rm -rf program
     mkdir -p program
