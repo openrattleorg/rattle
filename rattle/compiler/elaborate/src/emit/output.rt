@@ -325,6 +325,11 @@ impl Output {
         self.writer.begin_loop(site);
     }
 
+    /// Opens an `await` statement that polls `future` until ready and leaves its result in
+    /// `destination`. `polled` is the local of type `Poll<Output>` that only lowering uses,
+    /// `witness` is the witness for the `Future` implementation whose `poll` and `finish` are
+    /// called, and `kept` are the variables that outlast it. What follows, up to `end`, runs
+    /// if the coroutine is dropped here. The body must not have ended yet.
     #[inline(always)]
     pub fn begin_await(
         &mut self,
@@ -349,6 +354,8 @@ impl Output {
             .begin_await(site, destination, future, polled, witness, kept);
     }
 
+    /// Ends a coroutine's body; what follows is written into its `on_cancel` path.
+    /// All open statements must be closed, and the body must not have ended yet.
     #[inline(always)]
     pub fn begin_cancel(&mut self)
         requires { (self.old.opened ≡ []) × (self.old.has_ended ≡ false) }
@@ -359,6 +366,10 @@ impl Output {
         self.writer.begin_cancel();
     }
 
+    /// Closes the innermost open statement, which is not a scope (a block, loop, branch,
+    /// switch or await). A switch is closed whole, after its `otherwise` arm; `begin_arm`
+    /// starts the next arm without closing it. Closing a block or loop also gives up one of
+    /// the loop/block targets.
     #[inline(always)]
     pub fn end(&mut self)
         requires { CanEnd self.old.opened }
@@ -369,6 +380,8 @@ impl Output {
         self.writer.end();
     }
 
+    /// Closes the innermost open scope, letting go of `variables`, the ones declared in it.
+    /// Every variable must have been declared before it was given here.
     #[inline(always)]
     pub fn end_scope(&mut self, variables: &[Variable])
         requires {
