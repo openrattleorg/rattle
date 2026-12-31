@@ -22259,6 +22259,12 @@ CONTROLS = [
     ("db-token", "db-token/src/lib.rt",
      "if host.len() > 253 || !host.contains('.') || !host.split('.').all(label) {", "if host.len() > 253 || !host.contains('.') || !host.split('.').any(label) {",
      "what_cannot_be_right_is_refused"),
+    ("runtime", "runtime/src/time.rt",
+     "let key = new_key();", "let key = new_key().min(self.heap.len() as u64);",
+     "time::a_timer_kept_from_an_earlier_block_on_is_not_taken_for_a_new_one"),
+    ("runtime", "runtime/src/reactor.rs",
+     "let key = crate::executor::new_key();", "let _ = crate::executor::new_key();\n        let key = crate::executor::polls() << 32 | self.waiting.len() as u64;",
+     "net::a_read_kept_from_an_earlier_block_on_is_not_taken_for_a_new_one"),
 ]
 
 
