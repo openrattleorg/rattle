@@ -13,6 +13,7 @@ on:
       - "x86-model/x86-compare/**"
       - "rattle/compiler/backend/x86/tests/forms/**"
       - ".github/scripts/model_hardware.py"
+      - ".github/scripts/test_model_hardware.py"
       - ".github/workflows/model-hardware.yml"
   push:
     branches: [main]
@@ -23,6 +24,7 @@ on:
       - "x86-model/x86-compare/**"
       - "rattle/compiler/backend/x86/tests/forms/**"
       - ".github/scripts/model_hardware.py"
+      - ".github/scripts/test_model_hardware.py"
       - ".github/workflows/model-hardware.yml"
   workflow_dispatch:
 
@@ -61,9 +63,39 @@ jobs:
           [ -f base/.github/scripts/pr_box.py ] || { echo "::notice::pr_box.py is not on the base yet"; exit 0; }
           python3 -B base/.github/scripts/pr_box.py "$PR"
 
+  # The pinned Rattle compiler runs on x86-64 Linux. Only its inputs travel to ARM.
+  inputs:
+    name: Generate the ARM64 cases with Rattle
+    needs: ready
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the pinned Linux compiler and its standard library
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/rattle_compiler.py fetch "$RUNNER_TEMP/rattle"
+      - name: Check the byte comparison before generating the full set
+        env:
+          RATTLE_HARDWARE_COMPILER: ${{ runner.temp }}/rattle/package/rattle
+        run: |
+          python3 -B .github/scripts/test_model_hardware.py Arm64Generator
+          python3 -B .github/scripts/model_hardware.py arm64 --compiler "$RATTLE_HARDWARE_COMPILER" --generate inputs.tsv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm64-inputs
+          path: inputs.tsv
+          if-no-files-found: error
+          retention-days: 1
+
   compare:
     name: The ${{ matrix.model }} model does what this processor does
-    needs: ready
+    needs: [ready, inputs]
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -97,7 +129,15 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
           tar --zstd -xf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$ARCHIVE/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.model == 'arm64'
+        with:
+          name: arm64-inputs
+          path: ${{ runner.temp }}/arm64-inputs
       - name: Run the instructions, compare, and find a planted error
         env:
           MODEL: ${{ matrix.model }}
-        run: python3 -B .github/scripts/model_hardware.py "$MODEL"
+        run: |
+          args=()
+          if [ "$MODEL" = arm64 ]; then args+=(--from-file "$RUNNER_TEMP/arm64-inputs/inputs.tsv"); fi
+          python3 -B .github/scripts/model_hardware.py "$MODEL" "${args[@]}"

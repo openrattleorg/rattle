@@ -2,7 +2,9 @@
 """Compare the models of the processors with the processor this runs on, one instruction at a time.
 
     python3 -B .github/scripts/model_hardware.py x86      # on x86-64 Linux with AVX2, FMA and BMI2
-    python3 -B .github/scripts/model_hardware.py arm64    # on ARM64 Linux
+    # Generate with the pinned compiler on x86-64 Linux, then copy inputs.tsv to ARM64 Linux.
+    python3 -B .github/scripts/model_hardware.py arm64 --compiler package/rattle --generate inputs.tsv
+    python3 -B .github/scripts/model_hardware.py arm64 --from-file inputs.tsv
 
 A C program runs each instruction from many states and writes down the states after it. A Lean program
 then runs the model from the same states. For each of the two this checks:
@@ -36,12 +38,32 @@ def x86(work, inputs):
     return here, "x86-compare", [forms, work / "records"]
 
 
+def generate_arm64(compiler, inputs, output):
+    """Build the input generator against the compiler's own std, as in stack/rattle.sh."""
+    compiler = compiler.resolve()
+    std = compiler.parent / "std"
+    libraries = "core,os,access,heap,global,alloc,std"
+    common = ["--library-crates", libraries, "--crate-name", "inputs"]
+    source = ROOT / "arm64-model/test/hardware/inputs.rt"
+    deps = []
+    for name in ("core", "alloc", "std"):
+        deps.extend(["--interface", std / f"{name}.rti", "--codegen-interface", std / f"{name}.rtc"])
+    exports = [std / f"{name}.rtg" for name in libraries.split(",")]
+    objects = [std / f"{name}.rts" for name in libraries.split(",")]
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        bodies, obj, program = work / "inputs.rtb", work / "inputs.rto", work / "inputs"
+        run([compiler, "bodies", *common, "--output", bodies, "--export-output", work / "inputs.rtg", *deps, source])
+        run([compiler, "object", *common, "--output", obj, bodies, *exports])
+        run([compiler, "link", "--unproved", *common, "--output", program, *objects, obj])
+        with output.open("wb") as out:
+            run([program, inputs], stdout=out)
+
+
 def arm64(work, inputs):
     here = ROOT / "arm64-model"
-    with open(work / "inputs", "w", encoding="utf-8") as out:
-        run([sys.executable, "-B", here / "test/hardware/inputs.py", str(inputs or 2000)], stdout=out)
     run([*CC, "-fno-stack-protector", "-o", work / "record", here / "test/hardware/record.c"])
-    run([work / "record", work / "inputs", work / "records"])
+    run([work / "record", inputs, work / "records"])
     return here, "a64-compare", [work / "records"]
 
 
@@ -116,14 +138,28 @@ def main(argv):
     parser.add_argument("model", choices=MODELS)
     parser.add_argument("--inputs", type=int, default=0, help="states for each instruction")
     parser.add_argument("--work", type=Path, help="where the recording goes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--generate", type=Path, help="write ARM64 inputs only (on the compiler host)")
+    mode.add_argument("--from-file", type=Path, help="record trusted generated inputs on ARM64 Linux")
+    parser.add_argument("--compiler", type=Path, help="path to package/rattle for --generate")
     asked = parser.parse_args(argv)
+    if asked.model == "x86":
+        if asked.generate or asked.from_file or asked.compiler:
+            parser.error("--generate, --compiler and --from-file are for arm64 only")
+    elif asked.generate:
+        if not asked.compiler or asked.work:
+            parser.error("--generate requires --compiler and does not use --work")
+        generate_arm64(asked.compiler, asked.inputs or 2000, asked.generate)
+        return 0
+    elif not asked.from_file or asked.inputs or asked.compiler:
+        parser.error("arm64 needs --from-file FILE or --compiler PATH --generate FILE [--inputs N]")
     if platform.system() != "Linux" or platform.machine() not in MODELS[asked.model][0]:
         print(f"{asked.model} is compared on Linux on that processor; this is {platform.system()} on {platform.machine()}")
         return 2
     with tempfile.TemporaryDirectory() as temporary:
         work = (asked.work or Path(temporary)).resolve()
         work.mkdir(parents=True, exist_ok=True)
-        found = check(asked.model, work, asked.inputs)
+        found = check(asked.model, work, asked.from_file or asked.inputs)
     print("\n".join(found), end="\n" if found else "")
     return 1 if found else 0
 

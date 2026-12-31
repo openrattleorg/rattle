@@ -1,6 +1,11 @@
 """model_hardware.py: a model passes only when the processor agrees with it and a planted error is found."""
-import importlib.util
+import hashlib
+import io
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 import model_hardware as m
 
@@ -41,15 +46,33 @@ class Sources(unittest.TestCase):
             text = (m.ROOT / file).read_text(encoding="utf-8")
             self.assertNotEqual(m.plant(text, old, new), text, name)
 
-    def test_the_arm64_inputs_are_the_same_each_time(self):
-        path = m.ROOT / "arm64-model/test/hardware/inputs.py"
-        spec = importlib.util.spec_from_file_location("a64_inputs", path)
-        inputs = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(inputs)
-        for name in inputs.FORMS:
-            line = inputs.case(name, 5)
-            self.assertEqual(line, inputs.case(name, 5))
-            self.assertEqual(len(line.split("\t")), 7)
+
+class Arm64Generator(unittest.TestCase):
+    def test_generate_only_uses_the_recorder_count_without_running_the_model(self):
+        with mock.patch.object(m, "generate_arm64") as generate, mock.patch.object(m, "check") as compare:
+            self.assertEqual(m.main(["arm64", "--generate", "inputs", "--compiler", "compiler"]), 0)
+            generate.assert_called_once_with(Path("compiler"), 2000, Path("inputs"))
+            compare.assert_not_called()
+
+    def test_cannot_overwrite_the_inputs_to_be_recorded(self):
+        with mock.patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit) as error:
+            m.main(["arm64", "--generate", "inputs", "--compiler", "compiler", "--from-file", "inputs"])
+        self.assertEqual(error.exception.code, 2)
+
+    @unittest.skipUnless("RATTLE_HARDWARE_COMPILER" in os.environ, "model-hardware supplies the pinned compiler")
+    def test_each_form_matches_the_previous_generator(self):
+        # The old test compared case 5 of each form to itself. Check all six cases against
+        # the Python output at 38a9fd54a26d with COUNT=6, including register order.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "inputs"
+            m.generate_arm64(Path(os.environ["RATTLE_HARDWARE_COMPILER"]), 6, output)
+            data = output.read_bytes()
+        rows = data.splitlines()
+        self.assertEqual(len(rows), 162 * 6)
+        for row in rows:
+            self.assertEqual(len(row.split(b"\t")), 7, row)
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         "6f083303977faabf4153437242bcb016c4222408a7d878b7278bf714b9d4f89c")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,9 @@
 # Replay A64 instructions and functions
 
-`inputs.py` generates cases independently for the hardware harness; its extend/shift rule is a deliberate copy of the model's `extendReg`.
+[`inputs.rt`](inputs.rt) generates seven tab-separated fields per case.
+It follows the model's `extendReg` rule for extends and shifts. The program
+takes a count per instruction (default 1,000). [The hardware comparison](../../README.md#co-simulation)
+passes 2,000. Generating inputs does not execute them or check a proof.
 
 From `arm64-model/`, on any host with the pinned Lean toolchain:
 

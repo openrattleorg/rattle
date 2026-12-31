@@ -118,11 +118,19 @@ when `A64Test` builds, in the style of x86-model's example library.
 `test/hardware/` replays 40 single instructions recorded on one ARM64
 processor under Linux, whenever `A64Test` builds.
 
-A larger run takes 2000 cases of each of the model's instructions, with
-operands and states from a fixed seed (`test/hardware/inputs.py`), records
-them on the ARM64 Linux machine it is on and compares every state after them:
+The larger comparison records 2,000 cases per instruction on ARM64 Linux.
+[The Rattle generator](test/hardware/inputs.rt) uses a fixed seed for each
+case. The pinned compiler runs on x86-64 Linux. From the repository root
+there, with GitHub CLI signed in, choose a fresh directory for the compiler:
 
-    python3 -B .github/scripts/model_hardware.py arm64
+    python3 -B .github/scripts/rattle_compiler.py fetch /tmp/inputs-rattle
+    python3 -B .github/scripts/model_hardware.py arm64 --compiler /tmp/inputs-rattle/package/rattle --generate inputs.tsv
+
+Copy your generated `inputs.tsv` to the same checkout revision on ARM64 Linux.
+Use only trusted inputs, as the recorder executes the instruction words.
+From the repository root on that machine, run:
+
+    python3 -B .github/scripts/model_hardware.py arm64 --from-file inputs.tsv
 
 It fails if an instruction of the model has no case, and it plants a wrong
 rule in the model, which the comparison has to find. CI runs it on a hosted
