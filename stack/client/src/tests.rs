@@ -708,6 +708,43 @@ fn an_opened_chunked_body_may_be_longer_than_a_body_that_is_held_and_a_broken_on
 }
 
 #[test]
+fn an_opened_answer_keeps_its_head_when_the_first_chunk_is_broken() {
+    let head = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let bad_chunk = b"zz\r\n";
+
+    // One write: head and bad first chunk arrive together.
+    let mut together = head.to_vec();
+    together.extend_from_slice(bad_chunk);
+    let (address, thread) = peer(together, usize::MAX);
+    let mut opened = open(&get(&format!("http://{address}/s")), &options()).unwrap();
+    assert_eq!(opened.head.status, 503);
+    assert_eq!(opened.head.header("retry-after"), Some("7"));
+    let mut buf = [0u8; 8];
+    assert_eq!(opened.body.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    drop(opened);
+    thread.join().unwrap();
+
+    // Two writes: head arrives first, bad first chunk follows after `open` returns.
+    let (listener, address) = bind();
+    let (go, wait) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream.write_all(head).unwrap();
+        wait.recv().unwrap();
+        let _ = stream.write_all(bad_chunk);
+    });
+    let mut opened = open(&get(&format!("http://{address}/s")), &options()).unwrap();
+    assert_eq!(opened.head.status, 503);
+    assert_eq!(opened.head.header("retry-after"), Some("7"));
+    go.send(()).unwrap();
+    assert_eq!(opened.body.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    drop(opened);
+    thread.join().unwrap();
+}
+
+#[test]
 fn a_peer_that_trickles_a_size_line_cannot_hold_a_read_of_an_opened_body() {
     let (listener, address) = bind();
     let thread = std::thread::spawn(move || {

@@ -1,0 +1,885 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+// Compares two kernel terms as `antt print` writes them for cached modules (.oantt).
+//
+// usage: compare_terms THEIRS_FILE THEIRS_NAME MINE_FILE MINE_NAME
+//
+// This is the Rattle port of the term comparison tool, and keeps its interface and its output byte for
+// byte. Each file holds `antt print` output; the line `"NAME" = TERM` is read from it. The terms
+// are compared after two rewrites, and no other: a list is the same list whether the compiler's
+// `RattleGenerated.Terms.cons` or `std.List`'s `∷` builds it, and the type argument that a list
+// constructor carries is dropped. A literal is read as a number. Exit status 0 if equal, 1 if
+// not (and the first difference is printed), 2 if no line.
+//
+// Tokenizing and comparison work on bytes. Input is validated as UTF-8 in Python's 8192-byte
+// chunks, so an early match can precede later invalid input just as it can in the script. Where
+// the script would end in a traceback (a term that `antt print` does not write, a name that is
+// not text, a file that cannot be read), the port says what is wrong on standard error and exits
+// 1, as the script does; the message differs from a traceback, and nothing else can.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::process;
+
+// A term as the tokens make it: one token, or a list of terms.
+enum Tree {
+    Tok(Vec<u8>),
+    List(Vec<Tree>),
+}
+
+// A term after canon. Str is a token's text. Num is a number's bytes, little-endian and without
+// the zeroes at the top, so that [] and [00] are the number 0 and [01 00] is 1. Tup is a tuple.
+enum Value {
+    Str(Vec<u8>),
+    Num(Vec<u8>),
+    Tup(Vec<Value>),
+}
+
+// The list constructor of std.List, `.◌∷◌`, in UTF-8.
+static CONS_SUFFIX: [u8; 10] = [0x2E, 0xE2, 0x97, 0x8C, 0xE2, 0x88, 0xB7, 0xE2, 0x97, 0x8C];
+
+// Where the script ends in a traceback: say what is wrong, and end as the script does.
+fn malformed(what: &'static str) -> ! {
+    eprintln!("compare_terms: {}", what);
+    process::exit(1);
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+// The spaces the script's regex and split() take: the ASCII ones. Text from `antt print` holds
+// no others.
+fn is_space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0b || c == 0x0c
+}
+
+fn tok_is(x: &Tree, w: &[u8]) -> bool {
+    match x {
+        Tree::Tok(t) => same(t, w),
+        Tree::List(_) => false,
+    }
+}
+
+// A token's text, where the script would call a text method on it.
+fn as_tok<'a>(x: &'a Tree, what: &'static str) -> &'a [u8] {
+    match x {
+        Tree::Tok(t) => t,
+        Tree::List(_) => malformed(what),
+    }
+}
+
+// The tokens the script's regex picks out: a quoted run, `(`, `)`, a bracketed run, and runs of
+// anything that is not space, punctuation or a quote. A quote or a bracket that never closes
+// matches no alternative, and the regex moves on by one character: so does this, and a `]` that
+// opens nothing is skipped the same way.
+fn tokenize(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        if c == b'"' || c == b'[' {
+            let close = if c == b'"' { b'"' } else { b']' };
+            let mut j = i + 1;
+            while j < text.len() && text[j] != close {
+                j += 1;
+            }
+            if j < text.len() {
+                toks.push(text[i..=j].to_vec());
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        } else if c == b'(' || c == b')' {
+            toks.push(vec![c]);
+            i += 1;
+        } else if c == b']' || is_space(c) {
+            i += 1;
+        } else {
+            let start = i;
+            while i < text.len()
+                && !is_space(text[i])
+                && text[i] != b'('
+                && text[i] != b')'
+                && text[i] != b'['
+                && text[i] != b']'
+                && text[i] != b'"'
+            {
+                i += 1;
+            }
+            toks.push(text[start..i].to_vec());
+        }
+    }
+    toks
+}
+
+// Python's text reader validates each 8192-byte input chunk before returning its lines. Keep
+// an incomplete UTF-8 sequence for the next chunk, and only look for complete lines in the
+// validated prefix. A trailing carriage return waits for the next byte to distinguish CRLF.
+// The scan and line start stay in term_of so each chunk continues where the last one stopped.
+fn matching_line(
+    text: &[u8],
+    prefix: &[u8],
+    at_end: bool,
+    line_start: &mut usize,
+    scan: &mut usize,
+) -> Option<usize> {
+    while *scan < text.len() {
+        let i = *scan;
+        if text[i] == b'\n' || text[i] == b'\r' {
+            if text[i] == b'\r' && i + 1 == text.len() && !at_end {
+                return None;
+            }
+            if text[*line_start..i].starts_with(prefix) {
+                return Some(i);
+            }
+            let mut end = i + 1;
+            if text[i] == b'\r' && end < text.len() && text[end] == b'\n' {
+                end += 1;
+            }
+            *line_start = end;
+            *scan = end;
+        } else {
+            *scan += 1;
+        }
+    }
+    if at_end && *line_start < text.len() {
+        if text[*line_start..].starts_with(prefix) {
+            return Some(text.len());
+        }
+    }
+    None
+}
+
+// The valid prefix of a chunk, or an error for invalid UTF-8. An incomplete sequence at the
+// end is not an error until the next chunk or end of file supplies its remaining bytes.
+fn utf8_prefix(bytes: &[u8]) -> Result<usize, ()> {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => Ok(bytes.len()),
+        Err(error) => match error.error_len() {
+            Some(_) => Err(()),
+            None => Ok(error.valid_up_to()),
+        },
+    }
+}
+
+fn parse_line(line: &[u8]) -> Tree {
+    let mut at = 0;
+    while at + 3 <= line.len() && !same(&line[at..at + 3], b" = ") {
+        at += 1;
+    }
+    if at + 3 > line.len() {
+        // Cannot happen: the prefix holds a ` = `, and the line begins with the prefix.
+        malformed("a line with no ` = `");
+    }
+    let toks = tokenize(&line[at + 3..]);
+    let mut at_tok = 0;
+    parse(&toks, &mut at_tok)
+}
+
+// The term of the first line that begins with `"NAME" = `, as the script reads it: the tokens
+// after the first ` = ` of the whole line, which is not always the one after the name, for a
+// name can hold ` = ` itself. Ends the process at 2 when no line has that name, as the script
+// does, and prints nothing.
+#[unconfined]
+fn term_of(path: &OsString, name: &[u8]) -> Tree {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => malformed("a file that cannot be read"),
+    };
+    let mut prefix = vec![b'"'];
+    prefix.extend_from_slice(name);
+    prefix.push(b'"');
+    prefix.push(b' ');
+    prefix.push(b'=');
+    prefix.push(b' ');
+    let mut text = Vec::new();
+    let mut pending = Vec::new();
+    let mut line_start = 0;
+    let mut scan = 0;
+    let mut chunk = [0; 8192];
+    loop {
+        let count = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(_) => malformed("a file that cannot be read"),
+        };
+        let mut combined = pending.clone();
+        combined.extend_from_slice(&chunk[..count]);
+        let valid = match utf8_prefix(&combined) {
+            Ok(valid) => valid,
+            Err(_) => malformed("a file that is not text"),
+        };
+        text.extend_from_slice(&combined[..valid]);
+        pending = combined[valid..].to_vec();
+        if let Some(end) = matching_line(&text, &prefix, false, &mut line_start, &mut scan) {
+            return parse_line(&text[line_start..end]);
+        }
+        // Only the unfinished line can affect a later match; discard everything before it.
+        let keep = line_start;
+        text = text.split_off(keep);
+        scan -= keep;
+        line_start = 0;
+    }
+    if !pending.is_empty() {
+        malformed("a file that is not text");
+    }
+    if let Some(end) = matching_line(&text, &prefix, true, &mut line_start, &mut scan) {
+        return parse_line(&text[line_start..end]);
+    }
+    process::exit(2);
+}
+
+// One term of tokens: a list when it starts with `(`, and one token otherwise.
+fn parse(toks: &Vec<Vec<u8>>, at: &mut usize) -> Tree {
+    if *at >= toks.len() {
+        // The script's next() on an empty token stream ends in StopIteration.
+        malformed("a term that ends inside a list");
+    }
+    let t = toks[*at].clone();
+    *at += 1;
+    if t.len() == 1 && t[0] == b'(' {
+        let mut out = Vec::new();
+        loop {
+            let x = parse(toks, at);
+            if let Tree::Tok(ref close) = x {
+                if close.len() == 1 && close[0] == b')' {
+                    return Tree::List(out);
+                }
+            }
+            out.push(x);
+        }
+    }
+    Tree::Tok(t)
+}
+
+// The two rewrites and nothing else, as the script's canon does.
+fn canon(x: &Tree) -> Value {
+    if let Tree::Tok(s) = x {
+        return Value::Str(s.clone());
+    }
+    let items = match x {
+        Tree::List(items) => items,
+        Tree::Tok(_) => malformed("a term that is not a list"),
+    };
+    if items.is_empty() {
+        return Value::Tup(Vec::new());
+    }
+    if tok_is(&items[0], b"rec") {
+        // The field's name stays as the token is, and its term is canon-ed.
+        let mut out = vec![Value::Str(b"rec".to_vec())];
+        for f in &items[1..] {
+            let parts = match f {
+                Tree::List(parts) if parts.len() >= 2 => parts,
+                _ => malformed("a `rec` field that is not a name and a term"),
+            };
+            let name = match &parts[0] {
+                Tree::Tok(t) => Value::Str(t.clone()),
+                _ => malformed("a `rec` field name that is not text"),
+            };
+            out.push(Value::Tup(vec![name, canon(&parts[1])]));
+        }
+        return Value::Tup(out);
+    }
+    if tok_is(&items[0], b"con") {
+        // (con "T" . "Ns.ctor" args...), as the tokens split it, or (con "T"."Ns.ctor" args...)
+        // when joined: the same tokens either way, and the type argument is dropped.
+        let rest = &items[1..];
+        let (name, args) = if rest.len() >= 2 && tok_is(&rest[1], b".") {
+            if rest.len() < 3 {
+                malformed("a `con` with a dot and no name");
+            }
+            (&rest[2], &rest[3..])
+        } else {
+            if rest.is_empty() {
+                malformed("a bare `con`");
+            }
+            (&rest[0], &rest[1..])
+        };
+        let bare = strip_chars(as_tok(name, "a `con` name that is not text"), b"\"");
+        if bare.ends_with(b".[]") {
+            return Value::Str(b"nil".to_vec());
+        }
+        if bare.ends_with(&CONS_SUFFIX) {
+            let mut out = vec![Value::Str(b"cons".to_vec())];
+            for a in args {
+                out.push(canon(a));
+            }
+            return Value::Tup(out);
+        }
+        let mut out = vec![Value::Str(b"con".to_vec()), Value::Str(bare)];
+        for a in args {
+            out.push(canon(a));
+        }
+        return Value::Tup(out);
+    }
+    if tok_is(&items[0], b"lit") {
+        if items.len() < 3 {
+            malformed("a `lit` without its bytes");
+        }
+        return Value::Tup(vec![Value::Str(b"lit".to_vec()), number(&items[2])]);
+    }
+    if items.len() == 2 {
+        if let Tree::List(inner) = &items[0] {
+            if !inner.is_empty() && tok_is(&inner[0], b"def") {
+                if inner.len() < 2 {
+                    malformed("a `def` without its name");
+                }
+                // ((def "Ns.nil") x): an empty generated list, whatever its argument is.
+                if as_tok(&inner[1], "a `def` name that is not text").ends_with(b".nil\"") {
+                    return Value::Str(b"nil".to_vec());
+                }
+            }
+        }
+        if let Tree::List(left) = &items[0] {
+            if left.len() == 2 {
+                if let Tree::List(f) = &left[0] {
+                    if !f.is_empty() {
+                        if let Tree::List(def_form) = &f[0] {
+                            if !def_form.is_empty() && tok_is(&def_form[0], b"def") {
+                                if def_form.len() < 2 {
+                                    malformed("a `def` without its name");
+                                }
+                                // ((([def "Ns.cons" ...] ...) head) tail): the generated list's
+                                // constructor is nested one list deeper than the nil form.
+                                if as_tok(&def_form[1], "a `def` name that is not text").ends_with(b".cons\"")
+                                {
+                                    return Value::Tup(vec![
+                                        Value::Str(b"cons".to_vec()),
+                                        canon(&left[1]),
+                                        canon(&items[1]),
+                                    ]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Value::Tup(items.iter().map(canon).collect())
+}
+
+// Python's str.strip(chars): every leading and trailing character of the set, however many.
+fn strip_chars(s: &[u8], chars: &[u8]) -> Vec<u8> {
+    let mut start = 0;
+    let mut end = s.len();
+    while start < end && chars.contains(&s[start]) {
+        start += 1;
+    }
+    while end > start && chars.contains(&s[end - 1]) {
+        end -= 1;
+    }
+    s[start..end].to_vec()
+}
+
+// A literal reads as a number: the groups between the brackets are hex, little-endian, and the
+// zeroes at the top go, so that [00] and [] are the number 0.
+fn number(tok: &Tree) -> Value {
+    let inner = strip_chars(as_tok(tok, "a literal that is not text"), b"[]");
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    while i < inner.len() {
+        if is_space(inner[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < inner.len() && !is_space(inner[i]) {
+            i += 1;
+        }
+        bytes.push(hex(&inner[start..i]));
+    }
+    while !bytes.is_empty() && bytes[bytes.len() - 1] == 0 {
+        bytes.pop();
+    }
+    Value::Num(bytes)
+}
+
+// int(h, 16) as the script's bytes() takes it: an optional sign and 0x prefix, hex digits,
+// and underscores in the places Python accepts. A number outside 0..256 is a ValueError there,
+// and so here.
+fn hex(part: &[u8]) -> u8 {
+    let mut i = 0;
+    let mut neg = false;
+    if !part.is_empty() && (part[0] == b'+' || part[0] == b'-') {
+        neg = part[0] == b'-';
+        i = 1;
+    }
+    let mut prefix_underscore = false;
+    if i + 1 < part.len() && part[i] == b'0' && (part[i + 1] == b'x' || part[i + 1] == b'X') {
+        i += 2;
+        if i < part.len() && part[i] == b'_' {
+            if i + 1 >= part.len() {
+                malformed("a literal that is not hex");
+            }
+            i += 1;
+            prefix_underscore = true;
+        }
+    }
+    let mut v: u32 = 0;
+    let mut seen = false;
+    let mut last_digit = false;
+    while i < part.len() {
+        let c = part[i];
+        if c == b'_' {
+            if prefix_underscore || !last_digit || i + 1 >= part.len() {
+                malformed("a literal that is not hex");
+            }
+            last_digit = false;
+            seen = true;
+            i += 1;
+            continue;
+        }
+        prefix_underscore = false;
+        let d = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u32
+        } else if (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F') {
+            let base = if c >= b'a' { b'a' } else { b'A' };
+            (c - base + 10) as u32
+        } else {
+            malformed("a literal that is not hex");
+        };
+        v = v * 16 + d;
+        if v > 255 {
+            v = 256; // the check below refuses it, however many digits follow
+        }
+        last_digit = true;
+        seen = true;
+        i += 1;
+    }
+    if !seen || (neg && v != 0) || v > 255 {
+        malformed("a literal that is not a byte");
+    }
+    v as u8
+}
+
+// The number as Python's %r writes it: decimal, with no separators. The bytes are
+// little-endian and without the zeroes at the top, so the top byte is never zero, and an empty
+// list is 0. School-wise over decimal digits: for each byte from the top, digits = digits * 256
+// + byte, and the carry stays below 256.
+fn decimal(bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return b"0".to_vec();
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    for k in (0..bytes.len()).rev() {
+        let mut carry = bytes[k] as usize;
+        let mut i = digits.len();
+        while i > 0 {
+            i -= 1;
+            let d = (digits[i] - b'0') as usize * 256 + carry;
+            digits[i] = b'0' + (d % 10) as u8;
+            carry = d / 10;
+        }
+        while carry > 0 {
+            digits.insert(0, b'0' + (carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    digits
+}
+
+// Python's %r of a text: quoted, with the quote the text does not hold when it holds one, and
+// the escapes a token can need. Text that is not UTF-8 cannot reach here with output the script
+// would give either: the script fails to read such a file.
+// Python `str.isprintable()` ranges from Python 3.14 (Unicode 16.0.0).
+// Each pair is an inclusive, sorted, non-overlapping range.
+fn escaped(code: u32) -> bool {
+    let mut index = 0;
+    while index + 1 < NONPRINTABLE.len() {
+        if code < NONPRINTABLE[index] {
+            return false;
+        }
+        if code <= NONPRINTABLE[index + 1] {
+            return true;
+        }
+        index += 2;
+    }
+    false
+}
+
+const NONPRINTABLE: &[u32] = &[
+    0x80, 0xa0, 0xad, 0xad, 0x378, 0x379, 0x380, 0x383, 0x38b, 0x38b, 0x38d, 0x38d,
+    0x3a2, 0x3a2, 0x530, 0x530, 0x557, 0x558, 0x58b, 0x58c, 0x590, 0x590, 0x5c8, 0x5cf,
+    0x5eb, 0x5ee, 0x5f5, 0x605, 0x61c, 0x61c, 0x6dd, 0x6dd, 0x70e, 0x70f, 0x74b, 0x74c,
+    0x7b2, 0x7bf, 0x7fb, 0x7fc, 0x82e, 0x82f, 0x83f, 0x83f, 0x85c, 0x85d, 0x85f, 0x85f,
+    0x86b, 0x86f, 0x88f, 0x896, 0x8e2, 0x8e2, 0x984, 0x984, 0x98d, 0x98e, 0x991, 0x992,
+    0x9a9, 0x9a9, 0x9b1, 0x9b1, 0x9b3, 0x9b5, 0x9ba, 0x9bb, 0x9c5, 0x9c6, 0x9c9, 0x9ca,
+    0x9cf, 0x9d6, 0x9d8, 0x9db, 0x9de, 0x9de, 0x9e4, 0x9e5, 0x9ff, 0xa00, 0xa04, 0xa04,
+    0xa0b, 0xa0e, 0xa11, 0xa12, 0xa29, 0xa29, 0xa31, 0xa31, 0xa34, 0xa34, 0xa37, 0xa37,
+    0xa3a, 0xa3b, 0xa3d, 0xa3d, 0xa43, 0xa46, 0xa49, 0xa4a, 0xa4e, 0xa50, 0xa52, 0xa58,
+    0xa5d, 0xa5d, 0xa5f, 0xa65, 0xa77, 0xa80, 0xa84, 0xa84, 0xa8e, 0xa8e, 0xa92, 0xa92,
+    0xaa9, 0xaa9, 0xab1, 0xab1, 0xab4, 0xab4, 0xaba, 0xabb, 0xac6, 0xac6, 0xaca, 0xaca,
+    0xace, 0xacf, 0xad1, 0xadf, 0xae4, 0xae5, 0xaf2, 0xaf8, 0xb00, 0xb00, 0xb04, 0xb04,
+    0xb0d, 0xb0e, 0xb11, 0xb12, 0xb29, 0xb29, 0xb31, 0xb31, 0xb34, 0xb34, 0xb3a, 0xb3b,
+    0xb45, 0xb46, 0xb49, 0xb4a, 0xb4e, 0xb54, 0xb58, 0xb5b, 0xb5e, 0xb5e, 0xb64, 0xb65,
+    0xb78, 0xb81, 0xb84, 0xb84, 0xb8b, 0xb8d, 0xb91, 0xb91, 0xb96, 0xb98, 0xb9b, 0xb9b,
+    0xb9d, 0xb9d, 0xba0, 0xba2, 0xba5, 0xba7, 0xbab, 0xbad, 0xbba, 0xbbd, 0xbc3, 0xbc5,
+    0xbc9, 0xbc9, 0xbce, 0xbcf, 0xbd1, 0xbd6, 0xbd8, 0xbe5, 0xbfb, 0xbff, 0xc0d, 0xc0d,
+    0xc11, 0xc11, 0xc29, 0xc29, 0xc3a, 0xc3b, 0xc45, 0xc45, 0xc49, 0xc49, 0xc4e, 0xc54,
+    0xc57, 0xc57, 0xc5b, 0xc5c, 0xc5e, 0xc5f, 0xc64, 0xc65, 0xc70, 0xc76, 0xc8d, 0xc8d,
+    0xc91, 0xc91, 0xca9, 0xca9, 0xcb4, 0xcb4, 0xcba, 0xcbb, 0xcc5, 0xcc5, 0xcc9, 0xcc9,
+    0xcce, 0xcd4, 0xcd7, 0xcdc, 0xcdf, 0xcdf, 0xce4, 0xce5, 0xcf0, 0xcf0, 0xcf4, 0xcff,
+    0xd0d, 0xd0d, 0xd11, 0xd11, 0xd45, 0xd45, 0xd49, 0xd49, 0xd50, 0xd53, 0xd64, 0xd65,
+    0xd80, 0xd80, 0xd84, 0xd84, 0xd97, 0xd99, 0xdb2, 0xdb2, 0xdbc, 0xdbc, 0xdbe, 0xdbf,
+    0xdc7, 0xdc9, 0xdcb, 0xdce, 0xdd5, 0xdd5, 0xdd7, 0xdd7, 0xde0, 0xde5, 0xdf0, 0xdf1,
+    0xdf5, 0xe00, 0xe3b, 0xe3e, 0xe5c, 0xe80, 0xe83, 0xe83, 0xe85, 0xe85, 0xe8b, 0xe8b,
+    0xea4, 0xea4, 0xea6, 0xea6, 0xebe, 0xebf, 0xec5, 0xec5, 0xec7, 0xec7, 0xecf, 0xecf,
+    0xeda, 0xedb, 0xee0, 0xeff, 0xf48, 0xf48, 0xf6d, 0xf70, 0xf98, 0xf98, 0xfbd, 0xfbd,
+    0xfcd, 0xfcd, 0xfdb, 0xfff, 0x10c6, 0x10c6, 0x10c8, 0x10cc, 0x10ce, 0x10cf, 0x1249, 0x1249,
+    0x124e, 0x124f, 0x1257, 0x1257, 0x1259, 0x1259, 0x125e, 0x125f, 0x1289, 0x1289, 0x128e, 0x128f,
+    0x12b1, 0x12b1, 0x12b6, 0x12b7, 0x12bf, 0x12bf, 0x12c1, 0x12c1, 0x12c6, 0x12c7, 0x12d7, 0x12d7,
+    0x1311, 0x1311, 0x1316, 0x1317, 0x135b, 0x135c, 0x137d, 0x137f, 0x139a, 0x139f, 0x13f6, 0x13f7,
+    0x13fe, 0x13ff, 0x1680, 0x1680, 0x169d, 0x169f, 0x16f9, 0x16ff, 0x1716, 0x171e, 0x1737, 0x173f,
+    0x1754, 0x175f, 0x176d, 0x176d, 0x1771, 0x1771, 0x1774, 0x177f, 0x17de, 0x17df, 0x17ea, 0x17ef,
+    0x17fa, 0x17ff, 0x180e, 0x180e, 0x181a, 0x181f, 0x1879, 0x187f, 0x18ab, 0x18af, 0x18f6, 0x18ff,
+    0x191f, 0x191f, 0x192c, 0x192f, 0x193c, 0x193f, 0x1941, 0x1943, 0x196e, 0x196f, 0x1975, 0x197f,
+    0x19ac, 0x19af, 0x19ca, 0x19cf, 0x19db, 0x19dd, 0x1a1c, 0x1a1d, 0x1a5f, 0x1a5f, 0x1a7d, 0x1a7e,
+    0x1a8a, 0x1a8f, 0x1a9a, 0x1a9f, 0x1aae, 0x1aaf, 0x1acf, 0x1aff, 0x1b4d, 0x1b4d, 0x1bf4, 0x1bfb,
+    0x1c38, 0x1c3a, 0x1c4a, 0x1c4c, 0x1c8b, 0x1c8f, 0x1cbb, 0x1cbc, 0x1cc8, 0x1ccf, 0x1cfb, 0x1cff,
+    0x1f16, 0x1f17, 0x1f1e, 0x1f1f, 0x1f46, 0x1f47, 0x1f4e, 0x1f4f, 0x1f58, 0x1f58, 0x1f5a, 0x1f5a,
+    0x1f5c, 0x1f5c, 0x1f5e, 0x1f5e, 0x1f7e, 0x1f7f, 0x1fb5, 0x1fb5, 0x1fc5, 0x1fc5, 0x1fd4, 0x1fd5,
+    0x1fdc, 0x1fdc, 0x1ff0, 0x1ff1, 0x1ff5, 0x1ff5, 0x1fff, 0x200f, 0x2028, 0x202f, 0x205f, 0x206f,
+    0x2072, 0x2073, 0x208f, 0x208f, 0x209d, 0x209f, 0x20c1, 0x20cf, 0x20f1, 0x20ff, 0x218c, 0x218f,
+    0x242a, 0x243f, 0x244b, 0x245f, 0x2b74, 0x2b75, 0x2b96, 0x2b96, 0x2cf4, 0x2cf8, 0x2d26, 0x2d26,
+    0x2d28, 0x2d2c, 0x2d2e, 0x2d2f, 0x2d68, 0x2d6e, 0x2d71, 0x2d7e, 0x2d97, 0x2d9f, 0x2da7, 0x2da7,
+    0x2daf, 0x2daf, 0x2db7, 0x2db7, 0x2dbf, 0x2dbf, 0x2dc7, 0x2dc7, 0x2dcf, 0x2dcf, 0x2dd7, 0x2dd7,
+    0x2ddf, 0x2ddf, 0x2e5e, 0x2e7f, 0x2e9a, 0x2e9a, 0x2ef4, 0x2eff, 0x2fd6, 0x2fef, 0x3000, 0x3000,
+    0x3040, 0x3040, 0x3097, 0x3098, 0x3100, 0x3104, 0x3130, 0x3130, 0x318f, 0x318f, 0x31e6, 0x31ee,
+    0x321f, 0x321f, 0xa48d, 0xa48f, 0xa4c7, 0xa4cf, 0xa62c, 0xa63f, 0xa6f8, 0xa6ff, 0xa7ce, 0xa7cf,
+    0xa7d2, 0xa7d2, 0xa7d4, 0xa7d4, 0xa7dd, 0xa7f1, 0xa82d, 0xa82f, 0xa83a, 0xa83f, 0xa878, 0xa87f,
+    0xa8c6, 0xa8cd, 0xa8da, 0xa8df, 0xa954, 0xa95e, 0xa97d, 0xa97f, 0xa9ce, 0xa9ce, 0xa9da, 0xa9dd,
+    0xa9ff, 0xa9ff, 0xaa37, 0xaa3f, 0xaa4e, 0xaa4f, 0xaa5a, 0xaa5b, 0xaac3, 0xaada, 0xaaf7, 0xab00,
+    0xab07, 0xab08, 0xab0f, 0xab10, 0xab17, 0xab1f, 0xab27, 0xab27, 0xab2f, 0xab2f, 0xab6c, 0xab6f,
+    0xabee, 0xabef, 0xabfa, 0xabff, 0xd7a4, 0xd7af, 0xd7c7, 0xd7ca, 0xd7fc, 0xd7ff, 0xe000, 0xf8ff,
+    0xfa6e, 0xfa6f, 0xfada, 0xfaff, 0xfb07, 0xfb12, 0xfb18, 0xfb1c, 0xfb37, 0xfb37, 0xfb3d, 0xfb3d,
+    0xfb3f, 0xfb3f, 0xfb42, 0xfb42, 0xfb45, 0xfb45, 0xfbc3, 0xfbd2, 0xfd90, 0xfd91, 0xfdc8, 0xfdce,
+    0xfdd0, 0xfdef, 0xfe1a, 0xfe1f, 0xfe53, 0xfe53, 0xfe67, 0xfe67, 0xfe6c, 0xfe6f, 0xfe75, 0xfe75,
+    0xfefd, 0xff00, 0xffbf, 0xffc1, 0xffc8, 0xffc9, 0xffd0, 0xffd1, 0xffd8, 0xffd9, 0xffdd, 0xffdf,
+    0xffe7, 0xffe7, 0xffef, 0xfffb, 0xfffe, 0xffff, 0x1000c, 0x1000c, 0x10027, 0x10027, 0x1003b, 0x1003b,
+    0x1003e, 0x1003e, 0x1004e, 0x1004f, 0x1005e, 0x1007f, 0x100fb, 0x100ff, 0x10103, 0x10106, 0x10134, 0x10136,
+    0x1018f, 0x1018f, 0x1019d, 0x1019f, 0x101a1, 0x101cf, 0x101fe, 0x1027f, 0x1029d, 0x1029f, 0x102d1, 0x102df,
+    0x102fc, 0x102ff, 0x10324, 0x1032c, 0x1034b, 0x1034f, 0x1037b, 0x1037f, 0x1039e, 0x1039e, 0x103c4, 0x103c7,
+    0x103d6, 0x103ff, 0x1049e, 0x1049f, 0x104aa, 0x104af, 0x104d4, 0x104d7, 0x104fc, 0x104ff, 0x10528, 0x1052f,
+    0x10564, 0x1056e, 0x1057b, 0x1057b, 0x1058b, 0x1058b, 0x10593, 0x10593, 0x10596, 0x10596, 0x105a2, 0x105a2,
+    0x105b2, 0x105b2, 0x105ba, 0x105ba, 0x105bd, 0x105bf, 0x105f4, 0x105ff, 0x10737, 0x1073f, 0x10756, 0x1075f,
+    0x10768, 0x1077f, 0x10786, 0x10786, 0x107b1, 0x107b1, 0x107bb, 0x107ff, 0x10806, 0x10807, 0x10809, 0x10809,
+    0x10836, 0x10836, 0x10839, 0x1083b, 0x1083d, 0x1083e, 0x10856, 0x10856, 0x1089f, 0x108a6, 0x108b0, 0x108df,
+    0x108f3, 0x108f3, 0x108f6, 0x108fa, 0x1091c, 0x1091e, 0x1093a, 0x1093e, 0x10940, 0x1097f, 0x109b8, 0x109bb,
+    0x109d0, 0x109d1, 0x10a04, 0x10a04, 0x10a07, 0x10a0b, 0x10a14, 0x10a14, 0x10a18, 0x10a18, 0x10a36, 0x10a37,
+    0x10a3b, 0x10a3e, 0x10a49, 0x10a4f, 0x10a59, 0x10a5f, 0x10aa0, 0x10abf, 0x10ae7, 0x10aea, 0x10af7, 0x10aff,
+    0x10b36, 0x10b38, 0x10b56, 0x10b57, 0x10b73, 0x10b77, 0x10b92, 0x10b98, 0x10b9d, 0x10ba8, 0x10bb0, 0x10bff,
+    0x10c49, 0x10c7f, 0x10cb3, 0x10cbf, 0x10cf3, 0x10cf9, 0x10d28, 0x10d2f, 0x10d3a, 0x10d3f, 0x10d66, 0x10d68,
+    0x10d86, 0x10d8d, 0x10d90, 0x10e5f, 0x10e7f, 0x10e7f, 0x10eaa, 0x10eaa, 0x10eae, 0x10eaf, 0x10eb2, 0x10ec1,
+    0x10ec5, 0x10efb, 0x10f28, 0x10f2f, 0x10f5a, 0x10f6f, 0x10f8a, 0x10faf, 0x10fcc, 0x10fdf, 0x10ff7, 0x10fff,
+    0x1104e, 0x11051, 0x11076, 0x1107e, 0x110bd, 0x110bd, 0x110c3, 0x110cf, 0x110e9, 0x110ef, 0x110fa, 0x110ff,
+    0x11135, 0x11135, 0x11148, 0x1114f, 0x11177, 0x1117f, 0x111e0, 0x111e0, 0x111f5, 0x111ff, 0x11212, 0x11212,
+    0x11242, 0x1127f, 0x11287, 0x11287, 0x11289, 0x11289, 0x1128e, 0x1128e, 0x1129e, 0x1129e, 0x112aa, 0x112af,
+    0x112eb, 0x112ef, 0x112fa, 0x112ff, 0x11304, 0x11304, 0x1130d, 0x1130e, 0x11311, 0x11312, 0x11329, 0x11329,
+    0x11331, 0x11331, 0x11334, 0x11334, 0x1133a, 0x1133a, 0x11345, 0x11346, 0x11349, 0x1134a, 0x1134e, 0x1134f,
+    0x11351, 0x11356, 0x11358, 0x1135c, 0x11364, 0x11365, 0x1136d, 0x1136f, 0x11375, 0x1137f, 0x1138a, 0x1138a,
+    0x1138c, 0x1138d, 0x1138f, 0x1138f, 0x113b6, 0x113b6, 0x113c1, 0x113c1, 0x113c3, 0x113c4, 0x113c6, 0x113c6,
+    0x113cb, 0x113cb, 0x113d6, 0x113d6, 0x113d9, 0x113e0, 0x113e3, 0x113ff, 0x1145c, 0x1145c, 0x11462, 0x1147f,
+    0x114c8, 0x114cf, 0x114da, 0x1157f, 0x115b6, 0x115b7, 0x115de, 0x115ff, 0x11645, 0x1164f, 0x1165a, 0x1165f,
+    0x1166d, 0x1167f, 0x116ba, 0x116bf, 0x116ca, 0x116cf, 0x116e4, 0x116ff, 0x1171b, 0x1171c, 0x1172c, 0x1172f,
+    0x11747, 0x117ff, 0x1183c, 0x1189f, 0x118f3, 0x118fe, 0x11907, 0x11908, 0x1190a, 0x1190b, 0x11914, 0x11914,
+    0x11917, 0x11917, 0x11936, 0x11936, 0x11939, 0x1193a, 0x11947, 0x1194f, 0x1195a, 0x1199f, 0x119a8, 0x119a9,
+    0x119d8, 0x119d9, 0x119e5, 0x119ff, 0x11a48, 0x11a4f, 0x11aa3, 0x11aaf, 0x11af9, 0x11aff, 0x11b0a, 0x11bbf,
+    0x11be2, 0x11bef, 0x11bfa, 0x11bff, 0x11c09, 0x11c09, 0x11c37, 0x11c37, 0x11c46, 0x11c4f, 0x11c6d, 0x11c6f,
+    0x11c90, 0x11c91, 0x11ca8, 0x11ca8, 0x11cb7, 0x11cff, 0x11d07, 0x11d07, 0x11d0a, 0x11d0a, 0x11d37, 0x11d39,
+    0x11d3b, 0x11d3b, 0x11d3e, 0x11d3e, 0x11d48, 0x11d4f, 0x11d5a, 0x11d5f, 0x11d66, 0x11d66, 0x11d69, 0x11d69,
+    0x11d8f, 0x11d8f, 0x11d92, 0x11d92, 0x11d99, 0x11d9f, 0x11daa, 0x11edf, 0x11ef9, 0x11eff, 0x11f11, 0x11f11,
+    0x11f3b, 0x11f3d, 0x11f5b, 0x11faf, 0x11fb1, 0x11fbf, 0x11ff2, 0x11ffe, 0x1239a, 0x123ff, 0x1246f, 0x1246f,
+    0x12475, 0x1247f, 0x12544, 0x12f8f, 0x12ff3, 0x12fff, 0x13430, 0x1343f, 0x13456, 0x1345f, 0x143fb, 0x143ff,
+    0x14647, 0x160ff, 0x1613a, 0x167ff, 0x16a39, 0x16a3f, 0x16a5f, 0x16a5f, 0x16a6a, 0x16a6d, 0x16abf, 0x16abf,
+    0x16aca, 0x16acf, 0x16aee, 0x16aef, 0x16af6, 0x16aff, 0x16b46, 0x16b4f, 0x16b5a, 0x16b5a, 0x16b62, 0x16b62,
+    0x16b78, 0x16b7c, 0x16b90, 0x16d3f, 0x16d7a, 0x16e3f, 0x16e9b, 0x16eff, 0x16f4b, 0x16f4e, 0x16f88, 0x16f8e,
+    0x16fa0, 0x16fdf, 0x16fe5, 0x16fef, 0x16ff2, 0x16fff, 0x187f8, 0x187ff, 0x18cd6, 0x18cfe, 0x18d09, 0x1afef,
+    0x1aff4, 0x1aff4, 0x1affc, 0x1affc, 0x1afff, 0x1afff, 0x1b123, 0x1b131, 0x1b133, 0x1b14f, 0x1b153, 0x1b154,
+    0x1b156, 0x1b163, 0x1b168, 0x1b16f, 0x1b2fc, 0x1bbff, 0x1bc6b, 0x1bc6f, 0x1bc7d, 0x1bc7f, 0x1bc89, 0x1bc8f,
+    0x1bc9a, 0x1bc9b, 0x1bca0, 0x1cbff, 0x1ccfa, 0x1ccff, 0x1ceb4, 0x1ceff, 0x1cf2e, 0x1cf2f, 0x1cf47, 0x1cf4f,
+    0x1cfc4, 0x1cfff, 0x1d0f6, 0x1d0ff, 0x1d127, 0x1d128, 0x1d173, 0x1d17a, 0x1d1eb, 0x1d1ff, 0x1d246, 0x1d2bf,
+    0x1d2d4, 0x1d2df, 0x1d2f4, 0x1d2ff, 0x1d357, 0x1d35f, 0x1d379, 0x1d3ff, 0x1d455, 0x1d455, 0x1d49d, 0x1d49d,
+    0x1d4a0, 0x1d4a1, 0x1d4a3, 0x1d4a4, 0x1d4a7, 0x1d4a8, 0x1d4ad, 0x1d4ad, 0x1d4ba, 0x1d4ba, 0x1d4bc, 0x1d4bc,
+    0x1d4c4, 0x1d4c4, 0x1d506, 0x1d506, 0x1d50b, 0x1d50c, 0x1d515, 0x1d515, 0x1d51d, 0x1d51d, 0x1d53a, 0x1d53a,
+    0x1d53f, 0x1d53f, 0x1d545, 0x1d545, 0x1d547, 0x1d549, 0x1d551, 0x1d551, 0x1d6a6, 0x1d6a7, 0x1d7cc, 0x1d7cd,
+    0x1da8c, 0x1da9a, 0x1daa0, 0x1daa0, 0x1dab0, 0x1deff, 0x1df1f, 0x1df24, 0x1df2b, 0x1dfff, 0x1e007, 0x1e007,
+    0x1e019, 0x1e01a, 0x1e022, 0x1e022, 0x1e025, 0x1e025, 0x1e02b, 0x1e02f, 0x1e06e, 0x1e08e, 0x1e090, 0x1e0ff,
+    0x1e12d, 0x1e12f, 0x1e13e, 0x1e13f, 0x1e14a, 0x1e14d, 0x1e150, 0x1e28f, 0x1e2af, 0x1e2bf, 0x1e2fa, 0x1e2fe,
+    0x1e300, 0x1e4cf, 0x1e4fa, 0x1e5cf, 0x1e5fb, 0x1e5fe, 0x1e600, 0x1e7df, 0x1e7e7, 0x1e7e7, 0x1e7ec, 0x1e7ec,
+    0x1e7ef, 0x1e7ef, 0x1e7ff, 0x1e7ff, 0x1e8c5, 0x1e8c6, 0x1e8d7, 0x1e8ff, 0x1e94c, 0x1e94f, 0x1e95a, 0x1e95d,
+    0x1e960, 0x1ec70, 0x1ecb5, 0x1ed00, 0x1ed3e, 0x1edff, 0x1ee04, 0x1ee04, 0x1ee20, 0x1ee20, 0x1ee23, 0x1ee23,
+    0x1ee25, 0x1ee26, 0x1ee28, 0x1ee28, 0x1ee33, 0x1ee33, 0x1ee38, 0x1ee38, 0x1ee3a, 0x1ee3a, 0x1ee3c, 0x1ee41,
+    0x1ee43, 0x1ee46, 0x1ee48, 0x1ee48, 0x1ee4a, 0x1ee4a, 0x1ee4c, 0x1ee4c, 0x1ee50, 0x1ee50, 0x1ee53, 0x1ee53,
+    0x1ee55, 0x1ee56, 0x1ee58, 0x1ee58, 0x1ee5a, 0x1ee5a, 0x1ee5c, 0x1ee5c, 0x1ee5e, 0x1ee5e, 0x1ee60, 0x1ee60,
+    0x1ee63, 0x1ee63, 0x1ee65, 0x1ee66, 0x1ee6b, 0x1ee6b, 0x1ee73, 0x1ee73, 0x1ee78, 0x1ee78, 0x1ee7d, 0x1ee7d,
+    0x1ee7f, 0x1ee7f, 0x1ee8a, 0x1ee8a, 0x1ee9c, 0x1eea0, 0x1eea4, 0x1eea4, 0x1eeaa, 0x1eeaa, 0x1eebc, 0x1eeef,
+    0x1eef2, 0x1efff, 0x1f02c, 0x1f02f, 0x1f094, 0x1f09f, 0x1f0af, 0x1f0b0, 0x1f0c0, 0x1f0c0, 0x1f0d0, 0x1f0d0,
+    0x1f0f6, 0x1f0ff, 0x1f1ae, 0x1f1e5, 0x1f203, 0x1f20f, 0x1f23c, 0x1f23f, 0x1f249, 0x1f24f, 0x1f252, 0x1f25f,
+    0x1f266, 0x1f2ff, 0x1f6d8, 0x1f6db, 0x1f6ed, 0x1f6ef, 0x1f6fd, 0x1f6ff, 0x1f777, 0x1f77a, 0x1f7da, 0x1f7df,
+    0x1f7ec, 0x1f7ef, 0x1f7f1, 0x1f7ff, 0x1f80c, 0x1f80f, 0x1f848, 0x1f84f, 0x1f85a, 0x1f85f, 0x1f888, 0x1f88f,
+    0x1f8ae, 0x1f8af, 0x1f8bc, 0x1f8bf, 0x1f8c2, 0x1f8ff, 0x1fa54, 0x1fa5f, 0x1fa6e, 0x1fa6f, 0x1fa7d, 0x1fa7f,
+    0x1fa8a, 0x1fa8e, 0x1fac7, 0x1facd, 0x1fadd, 0x1fade, 0x1faea, 0x1faef, 0x1faf9, 0x1faff, 0x1fb93, 0x1fb93,
+    0x1fbfa, 0x1ffff, 0x2a6e0, 0x2a6ff, 0x2b73a, 0x2b73f, 0x2b81e, 0x2b81f, 0x2cea2, 0x2ceaf, 0x2ebe1, 0x2ebef,
+    0x2ee5e, 0x2f7ff, 0x2fa1e, 0x2ffff, 0x3134b, 0x3134f, 0x323b0, 0xe00ff, 0xe01f0, 0x10ffff,
+];
+fn py_str(s: &[u8]) -> Vec<u8> {
+    if std::str::from_utf8(s).is_err() {
+        malformed("a term that is not text");
+    }
+    let quote = if s.contains(&b'\'') && !s.contains(&b'"') {
+        b'"'
+    } else {
+        b'\''
+    };
+    let mut out = vec![quote];
+    let mut at = 0;
+    while at < s.len() {
+        let c = s[at];
+        if c < 0x80 {
+            if c == quote || c == b'\\' {
+                out.push(b'\\');
+                out.push(c);
+            } else if c == b'\n' {
+                out.push(b'\\');
+                out.push(b'n');
+            } else if c == b'\r' {
+                out.push(b'\\');
+                out.push(b'r');
+            } else if c == b'\t' {
+                out.push(b'\\');
+                out.push(b't');
+            } else if c < 0x20 || c == 0x7f {
+                out.push(b'\\');
+                out.push(b'x');
+                out.push(hex_digit(c >> 4));
+                out.push(hex_digit(c & 0x0f));
+            } else {
+                out.push(c);
+            }
+            at += 1;
+        } else {
+            let width = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 };
+            let code = decode_utf8(&s[at..at + width]);
+            if escaped(code) {
+                push_escape(&mut out, code);
+            } else {
+                out.extend_from_slice(&s[at..at + width]);
+            }
+            at += width;
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn decode_utf8(s: &[u8]) -> u32 {
+    let first = s[0] as u32;
+    if first < 0xe0 {
+        ((first & 0x1f) << 6) | (s[1] as u32 & 0x3f)
+    } else if first < 0xf0 {
+        ((first & 0x0f) << 12) | ((s[1] as u32 & 0x3f) << 6) | (s[2] as u32 & 0x3f)
+    } else {
+        ((first & 0x07) << 18)
+            | ((s[1] as u32 & 0x3f) << 12)
+            | ((s[2] as u32 & 0x3f) << 6)
+            | (s[3] as u32 & 0x3f)
+    }
+}
+
+fn push_escape(out: &mut Vec<u8>, code: u32) {
+    if code <= 0xff {
+        out.extend_from_slice(b"\\x");
+        push_hex(out, code, 2);
+    } else if code <= 0xffff {
+        out.extend_from_slice(b"\\u");
+        push_hex(out, code, 4);
+    } else {
+        out.extend_from_slice(b"\\U");
+        push_hex(out, code, 8);
+    }
+}
+
+fn push_hex(out: &mut Vec<u8>, code: u32, digits: u32) {
+    let mut shift = digits * 4;
+    while shift > 0 {
+        shift -= 4;
+        out.push(hex_digit(((code >> shift) & 0x0f) as u8));
+    }
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10 {
+        b'0' + v
+    } else {
+        b'a' + v - 10
+    }
+}
+
+fn repr(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Str(s) => py_str(s),
+        Value::Num(n) => decimal(n),
+        Value::Tup(items) => {
+            let mut out = vec![b'('];
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                    out.push(b' ');
+                }
+                out.extend_from_slice(&repr(item));
+                if items.len() == 1 {
+                    out.push(b',');
+                }
+            }
+            out.push(b')');
+            out
+        }
+    }
+}
+
+fn repr_text(v: &Value) -> String {
+    match String::from_utf8(repr(v)) {
+        Ok(s) => s,
+        Err(_) => malformed("a term that is not text"),
+    }
+}
+
+// The first difference as the script writes it: the path, then the two values as %r, or the two
+// lengths. None when the terms are the same.
+fn first_difference(a: &Value, b: &Value, path: &str) -> Option<String> {
+    match (a, b) {
+        (Value::Str(x), Value::Str(y)) => {
+            if same(x, y) {
+                None
+            } else {
+                Some(format!("{}: {} vs {}", path, repr_text(a), repr_text(b)))
+            }
+        }
+        (Value::Num(x), Value::Num(y)) => {
+            if same(x, y) {
+                None
+            } else {
+                Some(format!("{}: {} vs {}", path, repr_text(a), repr_text(b)))
+            }
+        }
+        (Value::Tup(x), Value::Tup(y)) => {
+            if x.len() != y.len() {
+                return Some(format!("{}: lengths {} vs {}", path, x.len(), y.len()));
+            }
+            for i in 0..x.len() {
+                if let Some(d) = first_difference(&x[i], &y[i], &format!("{}/{}", path, i)) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        _ => Some(format!("{}: {} vs {}", path, repr_text(a), repr_text(b))),
+    }
+}
+
+fn next_arg(args: &mut env::ArgsOs) -> OsString {
+    match args.next() {
+        Some(arg) => arg,
+        // The script's sys.argv[i] ends in IndexError.
+        None => malformed("usage: compare_terms THEIRS_FILE THEIRS_NAME MINE_FILE MINE_NAME"),
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut args = env::args_os();
+    args.next(); // the program's own path
+    // The script reads its four arguments as it goes: theirs is compared before mine is asked
+    // for, and ends at 2 before a missing fourth argument is missed.
+    let theirs_file = next_arg(&mut args);
+    let theirs_name = next_arg(&mut args).into_vec();
+    let theirs = canon(&term_of(&theirs_file, &theirs_name));
+    let mine_file = next_arg(&mut args);
+    let mine_name = next_arg(&mut args).into_vec();
+    let mine = canon(&term_of(&mine_file, &mine_name));
+    match first_difference(&theirs, &mine, "$") {
+        Some(d) => {
+            println!("DIFFERENT {}", d);
+            process::exit(1);
+        }
+        None => println!("SAME"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn difference(theirs: &[u8], mine: &[u8]) -> Option<String> {
+        let theirs = canon(&parse_line(theirs));
+        let mine = canon(&parse_line(mine));
+        first_difference(&theirs, &mine, "$")
+    }
+
+    #[test]
+    fn canonicalizes_list_rewrites_and_numbers() {
+        assert!(difference(
+            b"\"N\" = (con \"std.List.\xe2\x97\x8c\xe2\x88\xb7\xe2\x97\x8c\" (lit nat [01]) (lit nat [02]))",
+            b"\"N\" = ((((def \"RattleGenerated.Terms.cons\" 0) (data \"T\")) (lit nat [01])) (lit nat [02]))",
+        )
+        .is_none());
+        assert!(difference(
+            b"\"N\" = (con \"std.List.[]\" (lit nat [09]))",
+            b"\"N\" = ((def \"RattleGenerated.Terms.nil\" 0) (lit nat [99]))",
+        )
+        .is_none());
+        assert!(difference(
+            b"\"N\" = (lit u8 [01 00 00])",
+            b"\"N\" = (lit u8 [01])",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn formats_tokens_like_python() {
+        assert_eq!(py_str(b"a\n\t\x01"), b"'a\\n\\t\\x01'".to_vec());
+        assert_eq!(py_str(b"it's"), b"\"it's\"".to_vec());
+        assert_eq!(py_str(b"\xc2\x80"), b"'\\x80'".to_vec());
+        assert_eq!(py_str(b"\xee\x80\x80"), b"'\\ue000'".to_vec());
+        assert_eq!(py_str(b"\xe2\x80\xa8"), b"'\\u2028'".to_vec());
+        assert_eq!(py_str(b"\xf4\x8f\xbf\xbf"), b"'\\U0010ffff'".to_vec());
+        assert_eq!(py_str(b"\xd7\x90"), b"'\xd7\x90'".to_vec());
+        assert_eq!(py_str(b"\xf0\x9f\x98\x80"), b"'\xf0\x9f\x98\x80'".to_vec());
+    }
+
+    #[test]
+    fn utf8_prefix_waits_for_split_sequences() {
+        assert!(matches!(utf8_prefix(b"a\xe2\x97"), Ok(1)));
+        assert!(matches!(utf8_prefix(b"a\xe2\x97\x8c"), Ok(4)));
+        assert!(utf8_prefix(b"\x80").is_err());
+    }
+
+    #[test]
+    fn crlf_waits_for_the_next_chunk() {
+        let prefix = b"\"N\" = ";
+        let mut text = b"\"N\" = (a)\r".to_vec();
+        let (mut line_start, mut scan) = (0, 0);
+        assert!(matching_line(&text, prefix, false, &mut line_start, &mut scan).is_none());
+        text.extend_from_slice(b"\n");
+        assert_eq!(
+            matching_line(&text, prefix, false, &mut line_start, &mut scan),
+            Some(9)
+        );
+    }
+}

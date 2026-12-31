@@ -136,6 +136,8 @@ private def runReduceArgs (args : List String) : Except String String :=
           .error "runCtaPhased exhausted fuel"
         | .error (.trap tid) =>
           .error s!"runCtaPhased trapped in thread {tid}"
+        | .error .mixedAtomics =>
+          .error "runCtaPhased refuses atomics on both memory spaces"
         | .ok res =>
           match res.globalMem.head? with
           | none => .error "empty global memory after reduction"

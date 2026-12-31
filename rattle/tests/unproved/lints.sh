@@ -315,6 +315,35 @@ fails each.rs \
     'each.rs:10:21 warning: variable `a` doesn'"'"'t need to be `mut` [unused_mut]' \
     'each.rs:10:37 error: unused `Result` of `may_fail`, which may be an error [unused_must_use]'
 
+# A literal-true loop: both dialects, a labelled loop, and cases to leave alone.
+message='use `loop` instead of `while true` [while_true]'
+for file in while-true.rs while-true.rt; do
+    cat > "$file" <<'END'
+#![allow(unused)]
+fn main() {
+    while true { break; }
+    'again: while /* always */ true { break 'again; }
+    while false {}
+    while true && false {}
+    while (true) { break; }
+    loop { break; }
+    let _ = "while true { break; }";
+    // while true { break; }
+    hidden!(while true { break; });
+    allowed();
+}
+macro_rules! hidden { ($($it:tt)*) => {} }
+#[allow(while_true)]
+fn allowed() { while true { break; } }
+END
+    finds "$file" \
+        "$file:3:5 warning: $message" \
+        "$file:4:13 warning: $message"
+done
+
+printf '#![deny(while_true)]\nfn main() { while true { break; } }\n' > denied-while-true.rs
+fails denied-while-true.rs "denied-while-true.rs:2:13 error: $message"
+
 # A contract uses a name too.
 cat > contract.rt <<'END'
 pub fn same(number: u32, other: u32) -> u32
@@ -858,3 +887,33 @@ pub fn temporary_bool(cell: &std::cell::RefCell<bool>, other: bool) -> (bool, bo
 END
     finds fine$file
 done
+
+# Raw identifiers in `.rs` files pair with plain names and contract words, stay distinct from keywords,
+# and keep their full name in `non_snake_case` after `rs_text` strips `r#`.
+cat > raw_idents.rs <<'END'
+pub fn raw_idents(flag: bool) -> u32 {
+    let mut r#count = 0;
+    count += 1;
+    let mut r#ghost = 0;
+    ghost += count;
+    let mut r#match = ghost;
+    let r#badVar = r#match;
+    match flag {
+        true => r#badVar,
+        false => badVar + 1,
+    }
+}
+#[must_use]
+pub fn r#match() -> u32 { 1 }
+pub fn call_raw_match(flag: bool) -> u32 {
+    r#match();
+    match flag {
+        true => 1,
+        false => 2,
+    }
+}
+END
+finds raw_idents.rs \
+    'raw_idents.rs:6:13 warning: variable `match` doesn'"'"'t need to be `mut` [unused_mut]' \
+    'raw_idents.rs:7:9 warning: variable `badVar` should have a name `like_this` [non_snake_case]' \
+    'raw_idents.rs:16:5 warning: unused result of `match`, which is `#[must_use]` [unused_must_use]'

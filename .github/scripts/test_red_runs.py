@@ -19,7 +19,7 @@ def run(number, conclusion="failure", event="pull_request", file="rattle-program
 
 
 class Runs(unittest.TestCase):
-    def ask(self, runs, jobs, **more):
+    def ask(self, runs, jobs, require_landing=None, **more):
         """(exit code, what is printed) for these runs at the head; jobs: {run id: its jobs}."""
         def pages(path):
             if "/jobs?" in path:
@@ -27,7 +27,7 @@ class Runs(unittest.TestCase):
             self.assertIn(f"head_sha={HEAD}&", path)
             return [{"workflow_runs": runs}]
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            return R.main(["o/r", HEAD], more.get("pages", pages)), out.getvalue()
+            return R.main(["o/r", HEAD], more.get("pages", pages), require_landing=require_landing), out.getvalue()
 
     def test_a_red_run_beside_ci_ok_holds(self):
         """#1652 and #1645 landed while programs and proofs of other workflows were red."""
@@ -41,7 +41,7 @@ class Runs(unittest.TestCase):
         self.assertEqual(self.ask([run(1, "startup_failure")], {1: []})[0], 1)
 
     def test_green_runs_and_the_required_checks_own_hold_nothing(self):
-        runs = [run(1, "success"), run(2, "skipped", file="landing.yml"), run(3, file="antt.yml"),
+        runs = [run(1, "success"), run(2, "skipped"), run(3, file="antt.yml"),
                 run(4, file="trusted-base.yml"), run(5, event="push", file="x.yml")]
         self.assertEqual(self.ask(runs, {}), (0, ""))
         self.assertEqual(self.ask([], {}), (0, ""))
@@ -65,6 +65,54 @@ class Runs(unittest.TestCase):
     def test_an_advisory_job_holds_nothing(self):
         for name in R.ADVISORY:
             self.assertEqual(self.ask([run(1)], {1: [job(name, "failure")]}), (0, ""))
+
+    def test_the_landing_gate_is_required_for_antt_code(self):
+        # The first run of landing is deliberately skipped; the pump starts it later.
+        self.assertEqual(self.ask([run(2, "skipped", file="landing.yml")],
+                                  {2: [job(R.LANDING, "skipped")]})[0], 3)
+        # A gate that has not appeared yet still holds when the files need it.
+        code, said = self.ask([], {}, require_landing=True)
+        self.assertEqual(code, 3)
+        self.assertIn("landing.yml", said)
+        self.assertIn("has not passed yet", said)
+        # Running and cancelled-without-a-machine are not passes either.
+        for landing_run, landing_job in (
+                (run(2, None, file="landing.yml", status="in_progress"), job(R.LANDING, None, "in_progress")),
+                (run(2, "cancelled", file="landing.yml"), job(R.LANDING, "cancelled", machine=False)),
+                (run(2, "neutral", file="landing.yml"), job(R.LANDING, "neutral"))):
+            self.assertEqual(self.ask([landing_run], {2: [landing_job]})[0], 3, landing_job)
+        # Only a completed success releases it.
+        self.assertEqual(self.ask([run(2, "success", file="landing.yml")],
+                                  {2: [job(R.LANDING)]}), (0, ""))
+        self.assertEqual(self.ask([run(2, "failure", file="landing.yml")],
+                                  {2: [job(R.LANDING, "failure")]})[0], 1)
+
+    def test_the_landing_gate_requires_its_named_job(self):
+        # A successful auxiliary job does not stand in for the Linux landing job.
+        code, said = self.ask([run(2, "success", file="landing.yml")],
+                              {2: [job(R.LANDING, "skipped"), job("helper")]},
+                              require_landing=True)
+        self.assertEqual(code, 3)
+        self.assertIn(R.LANDING, said)
+        self.assertEqual(self.ask([run(2, "success", file="landing.yml")],
+                                  {2: [job(R.LANDING), job("helper")]},
+                                  require_landing=True), (0, ""))
+        # Other jobs in the landing workflow still report their own failures.
+        self.assertEqual(self.ask([run(2, "success", file="landing.yml")],
+                                  {2: [job(R.LANDING), job("helper", "failure")]},
+                                  require_landing=True)[0], 1)
+
+    def test_the_landing_gate_is_ignored_when_the_change_does_not_need_it(self):
+        # Markdown and antt/docs changes do not need the landing gate, even if a run exists.
+        for conclusion in ("failure", "skipped"):
+            self.assertEqual(self.ask([run(2, conclusion, file="landing.yml")],
+                                      {2: [job(R.LANDING, conclusion)]}, require_landing=False), (0, ""))
+
+    def test_needs_landing_paths(self):
+        for path in ("antt/src/a.rs", "antt/README.rs", ".github/workflows/landing.yml"):
+            self.assertTrue(R.needs_landing([path]), path)
+        for path in ("antt/docs/a.rs", "antt/README.md", "stack/a.rs", ".github/workflows/antt.yml"):
+            self.assertFalse(R.needs_landing([path]), path)
 
     def test_a_job_that_passed_in_a_run_started_by_hand_counts(self):
         runs = [run(2, "success", "workflow_dispatch"), run(1)]

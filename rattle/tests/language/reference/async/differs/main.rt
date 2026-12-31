@@ -1,0 +1,112 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The statements of docs/language/async.md that Rust doesn't share. `rustc` refuses this program.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct Pause(bool);
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+async fn four() -> u32 {
+    Pause(false).await;
+    4
+}
+
+// reference: future.poll-in-place
+fn poll_in_place() {
+    let mut context = Context::from_waker(Waker::noop());
+    let mut future = four();
+    println!("{:?}", future.poll(&mut context));
+    println!("{:?}", future.poll(&mut context));
+
+    let mut pause = Pause(false);
+    println!("{:?}", pause.poll(&mut context));
+    let mut moved = pause;
+    println!("{:?}", moved.poll(&mut context));
+
+    let mut captured = Pause(false);
+    let mut poll = move || captured.poll(&mut context);
+    println!("{:?} {:?}", poll(), poll());
+}
+
+// reference: future.pin-field
+struct Counted<F> {
+    pin inner: F,
+    polls: u32,
+}
+
+impl<F: Future> Future for Counted<F> {
+    type Output = (F::Output, u32);
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        self.polls += 1;
+        match self.inner.poll(context) {
+            Poll::Ready(output) => Poll::Ready((output, self.polls)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn run<F: Future>(mut future: F) -> F::Output {
+    loop {
+        if let Poll::Ready(output) = future.poll(&mut Context::from_waker(Waker::noop())) {
+            return output;
+        }
+    }
+}
+
+// reference: async.dyn
+trait Source {
+    async fn next(&mut self) -> u32;
+}
+
+struct Count(u32);
+
+impl Source for Count {
+    async fn next(&mut self) -> u32 {
+        Pause(false).await;
+        self.0 += 1;
+        self.0
+    }
+}
+
+struct Same(u32);
+
+impl Source for Same {
+    async fn next(&mut self) -> u32 {
+        self.0
+    }
+}
+
+async fn sum(sources: &mut [Box<dyn Source>]) -> u32 {
+    let mut sum = 0;
+    for source in sources.iter_mut() {
+        sum += source.next().await;
+    }
+    sum
+}
+
+fn main() {
+    poll_in_place();
+    println!("{:?}", run(Counted { inner: four(), polls: 0 }));
+
+    let mut sources: Vec<Box<dyn Source>> = vec![Box::new(Count(1)), Box::new(Same(100))];
+    println!("{} {}", run(sum(&mut sources)), run(sum(&mut sources)));
+}

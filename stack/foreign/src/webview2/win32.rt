@@ -111,7 +111,7 @@ unsafe extern "system" {
 }
 
 /// Text as Windows wants it: UTF-16 with a zero at the end.
-pub(super) fn wide(text: &str) -> Vec<u16> {
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
@@ -138,12 +138,12 @@ pub(super) fn function(library: Id, name: &CStr) -> Option<Id> {
 
 /// Each function with its type from the page of the same name on learn.microsoft.com.
 macro_rules! system {
-    ($($library:literal { $($name:ident: $function:literal ($($argument:ty),*) -> $answer:ty;)* })*) => {
-        pub(super) struct System {
-            $($(pub(super) $name: unsafe extern "system" fn($($argument),*) -> $answer,)*)*
+    ($vis:vis $table:ident, $load:ident; $($library:literal { $($name:ident: $function:literal ($($argument:ty),*) -> $answer:ty;)* })*) => {
+        $vis struct $table {
+            $($($vis $name: unsafe extern "system" fn($($argument),*) -> $answer,)*)*
         }
 
-        fn load() -> Option<System> {
+        fn $load() -> Option<$table> {
             $(
                 let opened = library(&wide($library), true);
                 $(
@@ -154,12 +154,13 @@ macro_rules! system {
                     };
                 )*
             )*
-            Some(System { $($($name,)*)* })
+            Some($table { $($($name,)*)* })
         }
     };
 }
 
 system! {
+    pub(super) System, load;
     "user32.dll" {
         register_class: c"RegisterClassExW" (*const Class) -> u16;
         load_cursor: c"LoadCursorW" (Id, *const u16) -> Id;
@@ -207,12 +208,25 @@ system! {
     "shlwapi.dll" {
         memory_stream: c"SHCreateMemStream" (*const u8, u32) -> Id;
     }
-    "shell32.dll" {
-        execute: c"ShellExecuteW" (Id, *const u16, *const u16, *const u16, *const u16, i32) -> Id;
-    }
     "advapi32.dll" {
         registry_value: c"RegGetValueW" (isize, *const u16, *const u16, u32, Id, *mut u16, *mut u32) -> i32;
     }
+}
+
+system! {
+    pub(crate) Shell, load_shell;
+    "ole32.dll" {
+        start_com: c"CoInitializeEx" (Id, u32) -> i32;
+        end_com: c"CoUninitialize" () -> ();
+    }
+    "shell32.dll" {
+        execute: c"ShellExecuteW" (Id, *const u16, *const u16, *const u16, *const u16, i32) -> isize;
+    }
+}
+
+pub(crate) fn shell() -> Option<&'static Shell> {
+    static SHELL: OnceLock<Option<Shell>> = OnceLock::new();
+    SHELL.get_or_init(load_shell).as_ref()
 }
 
 /// The functions, or `None` on a Windows that lacks one of them (before Windows 10, version 1607).

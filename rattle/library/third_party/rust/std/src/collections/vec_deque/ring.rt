@@ -194,6 +194,35 @@ pub(super) fn straighten<T>(slots: &mut [Slot<T>], head: usize, len: usize) -> u
     0
 }
 
+/// The head once a block of `old` slots has grown to `new` slots.
+#[inline]
+pub(super) fn rejoined(old: usize, new: usize, head: usize, len: usize) -> usize
+    requires { head ≤ old × len ≤ old × old ≤ new }
+    ensures { result ≡ specs.ring.rejoined old new head len }
+{
+    let (front, added) = (old - head, new - old);
+    // The first test changes no result: from it the compiler sees that the head of a queue that only grows stays 0.
+    if head == 0 || len <= front || len - front <= least(front, added) { head } else { head + added }
+}
+
+/// Slots were added after the first `old`. The shorter half of the values moves there, if they wrapped around.
+pub(super) fn rejoin<T>(slots: &mut [Slot<T>], old: usize, head: usize, len: usize)
+    requires fits { old < length slots.old × specs.ring.Fits (take old slots.old) head len }
+    requires full { specs.ring.AreFull (take old slots.old) head 0 len }
+    ensures { specs.ring.HasGrown (take old slots.old) slots.new head len }
+{
+    let front = old - head;
+    if len <= front {
+        return;
+    }
+    let to = rejoined(old, slots.len(), head, len);
+    if to == head {
+        slot::move_within(slots, 0, old, len - front);
+    } else {
+        slot::move_within(slots, head, to, front);
+    }
+}
+
 /// Moves the values so that the head is 0.
 pub(super) fn to_start<T>(slots: &mut [Slot<T>], head: usize, len: usize)
     requires fits { specs.ring.Fits slots.old head len }

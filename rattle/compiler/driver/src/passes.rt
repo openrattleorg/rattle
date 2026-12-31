@@ -42,8 +42,8 @@ use demands::Task;
 use elaborate::Elaborated;
 pub(crate) use failures::solver_error;
 use failures::{
-    derive_failure, elaboration_failure, lowering, next_promotion, refuse_flaw, refused, solved,
-    solver_failure,
+    derive_failure, elaboration_failure, head_in, lowering, next_promotion, refuse_flaw, refused,
+    solved, solver_failure,
 };
 use field_order::Orders;
 pub(crate) use headers::{IllFormed, checked_header};
@@ -61,7 +61,10 @@ pub use statics::is_simple;
 use std::sync::Arc;
 use syntax::ParsedFile;
 use traits::{Solver, Trust};
-use types::{Implementation, Inference, Initializer, Item, ItemKind, Items, Origin, Owner, Tested};
+use types::{
+    Definition, Head, Implementation, Inference, Initializer, Item, ItemKind, Items, LangItem,
+    Origin, Owner, Tested,
+};
 use typing::check_text;
 
 pub(crate) const ILL_FORMED: Error = Error::Borrows(borrowck::Error::IllFormed);
@@ -514,6 +517,19 @@ fn derive(scope: &Scope, scratch: &mut Scratch, id: ItemId) -> Result<Box<Elabor
     }
 }
 
+/// Whether a type's fields have to be of some sort: those of a union, and those that a `packed`
+/// struct moves.
+fn limits_fields(items: &Items, item: &Item, definition: &Definition) -> bool {
+    let Some(only) = definition.variants().first() else {
+        return false;
+    };
+    let Some(moved) = items.lang(LangItem::Moved) else {
+        return only.is_union();
+    };
+    let moved = Some(Head::Named(moved));
+    only.is_union() || only.fields().iter().any(|it| head_in(item, it.ty()) == moved)
+}
+
 fn check_declaration(
     scope: &Scope,
     scratch: &mut Scratch,
@@ -526,7 +542,7 @@ fn check_declaration(
     }
     let is_checked = match item.kind() {
         ItemKind::Trait(_) | ItemKind::Impl(_) | ItemKind::ThreadLocal(_) => true,
-        ItemKind::Type(it) => matches!(it.variants().first(), Some(only) if only.is_union()),
+        ItemKind::Type(it) => limits_fields(items, item, it),
         _ => false,
     };
     if is_checked

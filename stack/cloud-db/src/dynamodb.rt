@@ -1,7 +1,7 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! DynamoDB: `GetItem`, `PutItem`, `DeleteItem` and `Query` on one table.
+//! DynamoDB: `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem` and `Query` on one table.
 
 use crate::{Attribute, Error, If, Item};
 use aws::{base64, Api, Keys};
@@ -17,6 +17,19 @@ const MAX_ANSWER: usize = 16 * 1024 * 1024;
 
 /// The longest name or ARN of a table, by the service's reference.
 const MAX_NAME: usize = 1024;
+
+/// One change to a single attribute in `UpdateItem`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change<'a> {
+    /// Sets the attribute to this value (`SET #n = :v`).
+    Set(&'a str, &'a Attribute),
+    /// Adds a number or set value atomically (`ADD #n :v`).
+    Add(&'a str, &'a Attribute),
+    /// Removes the attribute (`REMOVE #n`).
+    Remove(&'a str),
+    /// Deletes elements from a set attribute (`DELETE #n :v`).
+    Delete(&'a str, &'a Attribute),
+}
 
 /// One table.
 #[derive(Clone, Debug)]
@@ -100,6 +113,37 @@ impl Table {
         self.write("PutItem", field("Item", map(item)), condition)
     }
 
+    /// Changes single attributes of the item with this key (`UpdateItem`), returning the whole updated item
+    /// (`ReturnValues: ALL_NEW`). An empty `changes` slice is refused before anything is sent.
+    pub fn update(&self, key: &Item, changes: &[Change<'_>], condition: If<'_>) -> Result<Item, Error> {
+        if changes.is_empty() {
+            return Err(Error::BadName("an update has at least one change"));
+        }
+        let mut expression = Expression::default();
+        let (mut sets, mut adds, mut removes, mut deletes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for change in changes {
+            match change {
+                Change::Set(name, value) => sets.push(format!("{} = {}", expression.name(name), expression.value(value))),
+                Change::Add(name, value) => adds.push(format!("{} {}", expression.name(name), expression.value(value))),
+                Change::Remove(name) => removes.push(expression.name(name)),
+                Change::Delete(name, value) => deletes.push(format!("{} {}", expression.name(name), expression.value(value))),
+            }
+        }
+        let mut clauses = Vec::new();
+        for (keyword, parts) in [("SET", sets), ("ADD", adds), ("REMOVE", removes), ("DELETE", deletes)] {
+            if !parts.is_empty() {
+                clauses.push(format!("{keyword} {}", parts.join(", ")));
+            }
+        }
+        let mut asked = vec![field("Key", map(key)), field("ReturnValues", Value::String("ALL_NEW".to_string()))];
+        if let Some(text) = condition_text(&mut expression, condition) {
+            asked.push(field("ConditionExpression", Value::String(text)));
+        }
+        asked.extend(expression.fields("UpdateExpression", clauses.join(" ")));
+        let answer = self.call("UpdateItem", asked)?;
+        answer.get("Attributes").and_then(read_item).ok_or(Error::Unreadable)
+    }
+
     /// Deletes the item with this key. With `If::Always` it is no error when there is none.
     pub fn delete(&self, key: &Item, condition: If<'_>) -> Result<(), Error> {
         self.write("DeleteItem", field("Key", map(key)), condition)
@@ -132,13 +176,8 @@ impl Table {
 
     fn write(&self, action: &str, what: (String, Value), condition: If<'_>) -> Result<(), Error> {
         let mut expression = Expression::default();
-        let text = match condition {
-            If::Always => None,
-            If::Absent(name) => Some(format!("attribute_not_exists({})", expression.name(name))),
-            If::Equals(name, value) => Some(format!("{} = {}", expression.name(name), expression.value(value))),
-        };
         let mut asked = vec![what];
-        if let Some(text) = text {
+        if let Some(text) = condition_text(&mut expression, condition) {
             asked.extend(expression.fields("ConditionExpression", text));
         }
         self.call(action, asked).map(|_| ())
@@ -150,6 +189,14 @@ impl Table {
             answer @ Value::Object(_) => Ok(answer),
             _ => Err(Error::Unreadable),
         }
+    }
+}
+
+fn condition_text(expression: &mut Expression, condition: If<'_>) -> Option<String> {
+    match condition {
+        If::Always => None,
+        If::Absent(name) => Some(format!("attribute_not_exists({})", expression.name(name))),
+        If::Equals(name, value) => Some(format!("{} = {}", expression.name(name), expression.value(value))),
     }
 }
 

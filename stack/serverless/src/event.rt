@@ -8,7 +8,7 @@
 //! which is `request`'s; routing and answering, which are `server::handle`'s.
 
 use crate::base64;
-use crate::request::{is_field_byte, is_target, Request};
+use crate::request::{is_field_byte, is_target, Request, MAX_ANSWER};
 use http::router::Router;
 use json::Value;
 use server::Handler;
@@ -26,7 +26,7 @@ pub enum BadEvent {
     BadBody,
     /// A form of event that this crate does not read.
     Unsupported(&'static str),
-    /// The app's answer could not be read back (too large, say).
+    /// The app's answer could not be read back, or is larger than the cloud takes.
     NoAnswer,
 }
 
@@ -34,7 +34,12 @@ pub enum BadEvent {
 pub fn invoke(event: &str, router: &Router<Handler>) -> Result<String, BadEvent> {
     let event = json::decode(event).map_err(|_| BadEvent::NotJson)?;
     let (request, body) = read(&event)?;
-    Ok(json::encode(&answer_value(&request.answer(&body, router)?)))
+    let answer = json::encode(&answer_value(&request.answer(&body, router)?));
+    // Lambda's limit is for this text: base64, escapes and headers have made it longer than the body.
+    if answer.len() > MAX_ANSWER {
+        return Err(BadEvent::NoAnswer);
+    }
+    Ok(answer)
 }
 
 /// The request the event stands for, and its body.

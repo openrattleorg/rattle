@@ -1,9 +1,9 @@
 // Copyright 2026 Open Rattle contributors. Apache-2.0.
 // Keeps the page's support tables, and the one that compares us with the
-// original Rattle, the same as the README's. The stats job
+// original Rattle, current. The stats job
 // (tools/site-stats) makes both from our main branch every few minutes and
-// puts them in the public repo openrattleorg/stats: the README shows its
-// drawings, and this script shows its tables as text. The page as built holds
+// puts them in the public repo openrattleorg/stats as tables.json and
+// original.json, and this script shows their tables as text. The page as built holds
 // every table already, so a visitor without this script, or whose request
 // fails, still reads them as they were at the last deploy.
 (() => {

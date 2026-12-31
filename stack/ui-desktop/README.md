@@ -4,8 +4,8 @@ Desktop windows for [`ui-state`](../ui-state/README.md) apps ([#261](https://git
 The app runs in the program itself as native code, with files, threads and sockets at hand, and the system's own web
 view shows it. No browser is bundled, nothing is compiled to WebAssembly and no port is opened.
 
-**macOS, and part of it on Windows.** Windows opens windows, runs their apps, changes the windows and closes them; what
-it leaves out so far is [listed below](#on-windows). On Linux the crate builds and `run` answers `Err(Error::Unsupported)`.
+**macOS, Windows and Linux.** Windows supports [part of the API](#on-windows).
+Linux supports [one window](#on-linux).
 
 ```rust
 fn main() -> Result<(), ui_desktop::Error> {
@@ -318,8 +318,8 @@ still cancel a submit or a link, and a slow handler holds up the page, as it doe
 If the user quits the program instead (Command-Q, the Dock, logging out), macOS ends the process: the app's state is
 dropped first, no window is asked, and `run` does not return.
 
-The calls to AppKit and WebKit, and on Windows to WebView2, are in [`foreign::webview`](../foreign/README.md); this
-crate has no `unsafe`. Those libraries, the Objective-C runtime and the declarations in that module are trusted. These
+The calls to AppKit and WebKit, and on Windows to WebView2, are in [`foreign::webview`](../foreign/README.md), those to
+GTK and WebKitGTK in [`foreign-gtk`](../foreign-gtk/README.md); this crate has no `unsafe`. Those libraries, the Objective-C runtime and the declarations in that module are trusted. These
 are tests, not proofs.
 
 ## On Windows
@@ -360,9 +360,43 @@ A `child` window stays in front of the one that opens it and closes with it, but
 that the user asked for a page, not that it was by a click on a link: for a few seconds after a click or a key, a script
 of the page can open the browser too.
 
+## On Linux
+
+Install WebKitGTK 4.1 version 2.40 or later and run from an X11 or Wayland session. The runtime package
+is `libwebkit2gtk-4.1-0` on Ubuntu and Debian, `webkit2gtk4.1` on Fedora, and `webkit2gtk-4.1` on Arch.
+`run` opens the library on the main thread. The app and its assets are served from memory in an
+ephemeral WebKit context with the sandbox enabled. A clicked HTTP, HTTPS or mail link goes to the
+system's handler. The window manager's close command and `quit` both end the window and drop the app.
+
+`NoSandbox` reports a refusal during the sandbox configuration check, before WebKit creates a page process.
+A host can still deny that process at launch. Under Docker's default namespace policy on Debian 13, the
+configuration check passed and the user saw an empty window. The app received no error or event for the
+failed launch. A follow-up Linux load-error slice would report WebKitGTK's `web-process-terminated` and
+`load-failed` signals.
+
+The first window honors its initial size, title, visibility, title bar and whether it can be resized.
+The desktop bridge handles the page's events, including cancelable form submissions.
+These desktop features are still pending on Linux:
+
+- `open`, background work through `task::start`, and global shortcut registration return `Unsupported`.
+- Native open and save panels, camera and microphone permissions, `picture` and `offscreen::open` report
+  `Unsupported`.
+- Menu bars, popup menus, the tray and the Dock badge have no Linux implementation.
+- Window size and position commands, minimum size and initial position, zoom, forced appearance, keeping a
+  window on top, fullscreen, minimizing, focus commands, and native move, resize and focus events are pending.
+  Window commands with no return value have no effect until implemented. The page still receives its viewport
+  and system preferences through the bridge.
+
+To test real input and close under X11, install `xvfb xauth xdotool openbox x11-utils dbus-daemon` on Ubuntu or Debian.
+The test builds the examples with the stack's Rattle compiler and uses `cc` for the hosted image. Run:
+
+```sh
+dbus-run-session -- xvfb-run -a python3 -B stack/ui-desktop/test.py
+```
+
 ## What it doesn't do yet
 
-Linux, and [the rest of Windows](#on-windows); a texture of the graphics card as the target
+The remaining features on [Windows](#on-windows) and [Linux](#on-linux), and a graphics card texture as the target
 ([#346](https://github.com/openrattleorg/rattle/issues/346)). A link with `target="_blank"` to one of the app's own
 pages does nothing, and on macOS neither do a file input and `alert`. Work on another thread tells the app once, when it
 is done: it can't yet report how far it is, and it can't be stopped.
@@ -374,7 +408,7 @@ The scripts for macOS and Windows wait until Rattle builds programs for those sy
 ```sh
 stack/test.sh ui-desktop
 stack/controls.py ui-desktop    # and foreign
-python3 -B stack/ui-desktop/test.py          # macOS
+python3 -B stack/ui-desktop/test.py          # macOS; for Linux see above
 python3 -B stack/ui-desktop/native.py        # macOS
 python -B stack/ui-desktop/click.py          # Windows; shows windows and takes the mouse for a second
 ```

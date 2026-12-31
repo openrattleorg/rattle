@@ -1994,3 +1994,56 @@ fn a_uri_has_no_dot_segments() {
         assert_eq!(path_to_uri(path), uri, "{path}");
     }
 }
+
+/// Two leading slashes are not an empty segment: POSIX leaves `//` to the system, and Windows names a share host.
+#[test]
+fn leading_double_slash_is_kept() {
+    use crate::server::{path_to_uri, path_to_uri_for, uri_to_path};
+    let posix_cases = [
+        ("//x", "file:////x"),
+        ("//x/a/../b.antt", "file:////x/b.antt"),
+        ("//x/./a//b.antt", "file:////x/a/b.antt"),
+        ("//x/b c.antt", "file:////x/b%20c.antt"),
+        ("//", "file:////"),
+        ("///a/b.antt", "file:///a/b.antt"),
+    ];
+    let windows_cases = [
+        (
+            r"\\server\share\dir\f.antt",
+            "file://server/share/dir/f.antt",
+        ),
+        (
+            "//server/share/dir/f.antt",
+            "file://server/share/dir/f.antt",
+        ),
+        (
+            r"\\server\share\dir\..\..\f.antt",
+            "file://server/share/f.antt",
+        ),
+        (r"\\server\share\..", "file://server/share/"),
+        (
+            r"\\server\share\a b\c.antt",
+            "file://server/share/a%20b/c.antt",
+        ),
+        (r"\\server\share", "file://server/share"),
+        ("//x", "file://x"),
+        ("///a/b.antt", "file:///a/b.antt"),
+    ];
+    for (path, uri) in posix_cases {
+        assert_eq!(path_to_uri_for(path, false), uri, "posix: {path}");
+    }
+    for (path, uri) in windows_cases {
+        assert_eq!(path_to_uri_for(path, true), uri, "windows: {path}");
+    }
+    if cfg!(windows) {
+        for (path, uri) in windows_cases {
+            assert_eq!(path_to_uri(path), uri, "{path}");
+        }
+    } else {
+        for (path, uri) in posix_cases {
+            assert_eq!(path_to_uri(path), uri, "{path}");
+        }
+        assert_eq!(uri_to_path(&path_to_uri("//x/b c.antt")), "//x/b c.antt");
+        assert_eq!(uri_to_path(&path_to_uri("//x")), "//x");
+    }
+}

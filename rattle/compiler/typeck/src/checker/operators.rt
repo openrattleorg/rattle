@@ -194,6 +194,7 @@ impl<'src> Checker<'src> {
         requires { HasExpr self.old.cx operand }
         ensures { Builds self.old.cx self.new.cx result }
     {
+        self.as_unaligned_place(operand);
         let place = self.as_place(operand);
         if is_mutable {
             self.use_uniquely(place);
@@ -458,8 +459,7 @@ impl<'src> Checker<'src> {
         requires { HasExpr self.old.cx target }
         ensures { Continues self.old.cx self.new.cx result }
     {
-        let place = self.as_place(target);
-        self.use_uniquely(place);
+        let place = self.as_target(target);
         let Some(operator) = written else {
             return self.coerced(source, self.cx.ty(place), Rest::AssignedValue(span, place));
         };
@@ -478,8 +478,13 @@ impl<'src> Checker<'src> {
         requires { HasExpr self.old.cx place × HasExpr self.old.cx value }
         ensures { Builds self.old.cx self.new.cx result }
     {
+        let (mut target, mut given) = (place, value);
+        if let Some(field) = self.moved_field(place) {
+            given = self.into_moved(self.cx.ty(field), value);
+            target = field;
+        }
         self.cx
-            .add(ExprKind::Assign(None, place, value), self.cx.unit(), span)
+            .add(ExprKind::Assign(None, target, given), self.cx.unit(), span)
     }
 
     fn assign_after_right(&mut self, applied: Applied, operation: Operation, value: Expr) -> Expr
@@ -495,7 +500,16 @@ impl<'src> Checker<'src> {
             return self.trait_call(span, lang, &given, &[receiver, value]);
         }
 
-        // With a reference on its right, it has a call's order.
+        if let Some(field) = self.moved_field(place) {
+            if !self.is_path(field) {
+                return self.reject(span, Error::UnalignedPart);
+            }
+            // With a reference on its right, it has a call's order.
+            let is_found_first =
+                operation == Operation::ThroughReference && !self.stays_put(field, value);
+            return self.assign_to_moved(span, op, field, place, value, is_found_first);
+        }
+
         if operation == Operation::ThroughReference && !self.stays_put(place, value) {
             let receiver = self.autoref(Access::Unique, place);
             place = self.pointee(receiver, self.cx.ty(place));

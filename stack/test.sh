@@ -16,7 +16,9 @@ cd "$(dirname "$0")"
 CRATES=(
   "no-panic:no_panic:"
   "foreign:foreign:"
+  "foreign-gtk:foreign_gtk:foreign"
   "ui:ui:"
+  "ui-native:ui_native:ui"
   "ui-state:ui_state:ui"
   "datetime:datetime:"
   "ui-primitives:ui_primitives:ui,datetime"
@@ -30,7 +32,7 @@ CRATES=(
   "csv:csv:"
   "toml:toml:"
   "ui-web:ui_web:ui,ui_state,json"
-  "ui-desktop:ui_desktop:foreign,ui,ui_state,json,ui_web,compress"
+  "ui-desktop:ui_desktop:foreign,foreign_gtk,ui,ui_state,json,ui_web,compress"
   "crypto:crypto:foreign"
   "uuid:uuid:crypto"
   "tls:tls:crypto"
@@ -53,18 +55,19 @@ CRATES=(
   "app:app:http,json,crypto,assets,server,datetime,files,compress,image"
   "docs:docs:"
   "bindgen:bindgen:"
-  "lsp:lsp:json"
+  "lsp:lsp:json,foreign"
   "session:session:http,crypto,server,no_panic"
   "google-storage:google_storage:json,client,crypto,tls,session,no_panic"
   "secret-store:secret_store:json,datetime,crypto,tls,client,object_store,google_storage"
   "postgres:postgres:crypto,tls,x509"
   "redis:redis:crypto,tls,x509"
   "mail:mail:crypto,tls,x509"
+  "number:number:"
   "db:db:"
   "migrate:migrate:crypto,postgres,db"
   "orm:orm:postgres,db"
   "auth:auth:http,json,crypto,session,no_panic"
-  "openid:openid:json,http,crypto,x509,server,https,client,session,auth,tls"
+  "openid:openid:foreign,json,http,crypto,x509,server,https,client,session,auth,tls"
   "notes:notes:ui,http,json,server,crypto,session,db,orm,auth,middleware,https,no_panic"
   "cloud-save:cloud_save:http,json,crypto,server,client,session"
   "rpc:rpc:http,json,ws,server,client,session,crypto"
@@ -98,24 +101,36 @@ fail() {
   failures+=("$1")
 }
 
-if [ -z "${STACK_BUILD_ONLY:-}" ] && command -v python3 > /dev/null; then
-  # The grammar that the proof of stack/http uses must be the one of rattle/examples/http (http/specs.py).
-  if [ -f http/specs.py ] && [ -d ../rattle/examples/http ]; then
-    python3 -B http/specs.py || fail "http: http/specs.py failed"
-    # And its proofs have to be about the request heads that the tests use (http/README.md).
-    python3 -B http/heads.py || fail "http: http/heads.py failed"
+if [ -z "${STACK_BUILD_ONLY:-}" ]; then
+  # Check the HTTP grammar on every test run, including CI runs with selected crates.
+  if [ -f http/src/specs.rt ] && [ -d ../rattle/examples/http ]; then
+    STACK_PROGRAMS="$(printenv STACK_PROGRAMS || true)"
+    STACK_PROGRAMS="$STACK_PROGRAMS
+http_specs	http/src/specs.rt"
+    export STACK_PROGRAMS
+    specs=1
   fi
-  # The example release workflow of app does what app/README.md says, and those that deploy do what cloud/README.md says.
-  # Only in a whole run: no crate is in them.
-  if [ $# -eq 0 ] && [ -f app/release_test.py ]; then
-    python3 -B app/release_test.py || fail "app: app/release_test.py failed"
-    python3 -B cloud/deploy_test.py || fail "cloud: cloud/deploy_test.py failed"
+  if command -v python3 > /dev/null; then
+    # The proofs have to be about the request heads that the tests use (http/README.md).
+    if [ -f http/heads.py ] && [ -d ../rattle/examples/http ]; then
+      python3 -B http/heads.py || fail "http: http/heads.py failed"
+    fi
+    # The example release workflow of app does what app/README.md says, and those that deploy do what cloud/README.md says.
+    # Only in a whole run: no crate is in them.
+    if [ $# -eq 0 ] && [ -f app/release_test.py ]; then
+      python3 -B app/release_test.py || fail "app: app/release_test.py failed"
+      python3 -B cloud/deploy_test.py || fail "cloud: cloud/deploy_test.py failed"
+    fi
   fi
 fi
 
 package=$(bash ./compiler.sh)
 out=${STACK_OUT:-$(mktemp -d)}
 STACK_OUT=$out bash ./rattle.sh "$package" "$@" || fail "the Rattle build or a test (see above)"
+# A program that was not built fails here too.
+if [ -n "${specs:-}" ]; then
+  "$out/asked/http_specs" || fail "http: grammar copies differ from rattle/examples/http"
+fi
 for program in "$out"/programs/*_main; do
   [ ! -f "$program" ] || ln -sf "programs/${program##*/}" "$out/$(basename "${program%_main}")"
 done

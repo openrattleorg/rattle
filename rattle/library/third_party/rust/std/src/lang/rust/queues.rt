@@ -3,12 +3,13 @@
 //! A queue or a linked list compares and hashes as a slice of its elements does.
 
 use super::{LooseEq, LooseHash, LooseOrd, LoosePartialEq, LoosePartialOrd};
+use crate::alloc::Allocator;
 use crate::collections::{LinkedList, VecDeque};
 use crate::vec::Vec;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
-impl<T: LoosePartialEq> LoosePartialEq for VecDeque<T> {
+impl<T: LoosePartialEq, A: Allocator> LoosePartialEq for VecDeque<T, A> {
     #[partial]
     #[never_panics]
     fn eq(&self, other: &Self) -> bool {
@@ -39,10 +40,10 @@ impl<T: LoosePartialEq> LoosePartialEq for LinkedList<T> {
 }
 
 macro_rules! by_elements {
-    ($Queue:ident) => {
-        impl<T: LooseEq> LooseEq for $Queue<T> {}
+    ($Queue:ident<T $(, $A:ident)?>) => {
+        impl<T: LooseEq $(, $A: Allocator)?> LooseEq for $Queue<T $(, $A)?> {}
 
-        impl<T: LoosePartialOrd> LoosePartialOrd for $Queue<T> {
+        impl<T: LoosePartialOrd $(, $A: Allocator)?> LoosePartialOrd for $Queue<T $(, $A)?> {
             #[partial]
             #[never_panics]
             fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -56,7 +57,7 @@ macro_rules! by_elements {
             }
         }
 
-        impl<T: LooseOrd> LooseOrd for $Queue<T> {
+        impl<T: LooseOrd $(, $A: Allocator)?> LooseOrd for $Queue<T $(, $A)?> {
             #[partial]
             #[never_panics]
             fn cmp(&self, other: &Self) -> Ordering {
@@ -70,7 +71,7 @@ macro_rules! by_elements {
             }
         }
 
-        impl<T: LooseHash> LooseHash for $Queue<T> {
+        impl<T: LooseHash $(, $A: Allocator)?> LooseHash for $Queue<T $(, $A)?> {
             #[partial]
             #[never_panics]
             fn hash<H: Hasher>(&self, state: &mut H) {
@@ -83,10 +84,10 @@ macro_rules! by_elements {
     };
 }
 
-by_elements!(VecDeque);
-by_elements!(LinkedList);
+by_elements!(VecDeque<T, A>);
+by_elements!(LinkedList<T>);
 
-fn has_elements<T: LoosePartialEq<U>, U>(queue: &VecDeque<T>, elements: &[U]) -> bool {
+fn has_elements<T: LoosePartialEq<U>, U, A: Allocator>(queue: &VecDeque<T, A>, elements: &[U]) -> bool {
     let (front, back) = queue.as_slices();
     match elements.split_at_checked(front.len()) {
         Some((first, rest)) if rest.len() == back.len() => {
@@ -98,7 +99,7 @@ fn has_elements<T: LoosePartialEq<U>, U>(queue: &VecDeque<T>, elements: &[U]) ->
 
 macro_rules! equal_to_slices {
     ($([$($more:tt)*] $other:ty),*) => {$(
-        impl<$($more)*> LoosePartialEq<$other> for VecDeque<T>
+        impl<$($more)*> LoosePartialEq<$other> for VecDeque<T, A>
         where
             T: LoosePartialEq<U>,
         {
@@ -110,10 +111,10 @@ macro_rules! equal_to_slices {
 }
 
 equal_to_slices! {
-    [T, U] Vec<U>,
-    ['a, T, U] &'a [U],
-    ['a, T, U] &'a mut [U],
-    [T, U, const N: usize] [U; N],
-    ['a, T, U, const N: usize] &'a [U; N],
-    ['a, T, U, const N: usize] &'a mut [U; N]
+    [T, U, A: Allocator] Vec<U, A>,
+    ['a, T, U, A: Allocator] &'a [U],
+    ['a, T, U, A: Allocator] &'a mut [U],
+    [T, U, A: Allocator, const N: usize] [U; N],
+    ['a, T, U, A: Allocator, const N: usize] &'a [U; N],
+    ['a, T, U, A: Allocator, const N: usize] &'a mut [U; N]
 }

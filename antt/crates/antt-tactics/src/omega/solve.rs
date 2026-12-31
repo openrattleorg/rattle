@@ -835,11 +835,7 @@ impl Call<'_, '_, '_> {
                 let brings = self.brought_by(cx, x, how);
                 (brings.cases.is_some() || !brings.facts.is_empty()).then_some(())?;
                 let (a, b) = (of(self, a), of(self, b));
-                Some(match op {
-                    K::Div if b.is_zero() => b,
-                    K::Mod if b.is_zero() => a,
-                    _ => self.worked_out(op, &a, &b),
-                })
+                Some(self.worked_out(op, &a, &b))
             }
             Is::Plain | Is::Pred(_) => {
                 let a = self.brought_by(cx, x, how).cases.as_ref()?.1[0];

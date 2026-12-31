@@ -75,7 +75,7 @@ impl Check {
         }
         let run = Arc::new(Run { outcome: Mutex::new(None), done: Condvar::new() });
         let (func, mine) = (self.func.clone(), run.clone());
-        let spawned = std::thread::Builder::new().name(format!("check {}", self.name)).spawn(move || {
+        let spawned = std::thread::Builder::new().name(format!("check {}", plain(&self.name))).spawn(move || {
             let outcome = match catch_unwind(AssertUnwindSafe(|| func())) {
                 Ok(outcome) => outcome,
                 Err(_) => Err("panicked".to_string()),

@@ -1,0 +1,394 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{at, attr, role_attr, text, with_role};
+use crate::sortable_list::{Move, Notice, SortableList, Viewport, Words, WrongRowCount, ENGLISH};
+use crate::{Key, Target};
+use ui::a11y::{focus_order, Role};
+use ui::element::{Element, Node};
+
+fn names(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+fn list() -> SortableList {
+    SortableList::new(names(&["Alpha", "Beta", "Gamma", "Delta"]))
+}
+
+fn view(list: &SortableList, words: &Words) -> Element {
+    list.view("Order", words, |row| text(&format!("Row {row}"))).unwrap()
+}
+
+fn spoken(shown: &Element) -> String {
+    let node = with_role(shown, Role::Status).remove(0);
+    let children = at(shown, &node.path).children();
+    children.iter().filter_map(|child| match child {
+        Element::Text(text) => Some(text.as_str()),
+        Element::Node(_) => None,
+    }).collect()
+}
+
+fn pickup(name: &str, place: usize, count: usize) -> String {
+    format!("Picked up {name}, place {place} of {count}. Use Up and Down to move, Space to drop, or Escape to cancel.")
+}
+
+#[test]
+fn a_list_has_one_tab_stop_with_named_handles_and_a_polite_status() {
+    let mut list = SortableList::new(names(&["<Beta & Gamma>", "second"]));
+    let shown = view(&list, &ENGLISH);
+    assert_eq!(with_role(&shown, Role::List)[0].name, "Order");
+    let handles = with_role(&shown, Role::Button);
+    assert_eq!(handles.iter().map(|button| button.name.as_str()).collect::<Vec<_>>(), ["Move <Beta & Gamma>", "Move second"]);
+    assert_eq!(focus_order(&shown), [handles[0].path.clone()]);
+    assert_eq!(role_attr(&shown, Role::Status, "aria-live").as_deref(), Some("polite"));
+    assert_eq!(role_attr(&shown, Role::Status, "aria-atomic").as_deref(), Some("true"));
+    assert_eq!(spoken(&shown), "");
+    assert_eq!(list.key(Key::End).focus, Some(Target::Item(1)));
+    let shown = view(&list, &ENGLISH);
+    assert_eq!(focus_order(&shown), [with_role(&shown, Role::Button)[1].path.clone()]);
+    list.set_len(0);
+    let shown = view(&list, &ENGLISH);
+    assert_eq!(focus_order(&shown), [with_role(&shown, Role::List)[0].path.clone()]);
+    assert!(with_role(&shown, Role::Button).is_empty());
+    assert!(!list.key(Key::Space).handled);
+}
+
+#[test]
+fn nested_display_content_leaves_one_roving_handle_in_the_tab_order() {
+    let mut list = list();
+    let render = |list: &SortableList| {
+        list.view("Order", &ENGLISH, |row| {
+            let detail = Node::new("strong").unwrap().child(text(&format!("Task {}", row + 1))).unwrap();
+            Element::node(Node::new("p").unwrap().child(Element::node(detail)).unwrap())
+        }).unwrap()
+    };
+    let shown = render(&list);
+    let rows = with_role(&shown, Role::ListItem);
+    let mut detail = rows[0].path.clone();
+    detail.extend([1, 0]);
+    assert_eq!(at(&shown, &detail).children(), &[text("Task 1")]);
+    assert_eq!(focus_order(&shown), [with_role(&shown, Role::Button)[0].path.clone()]);
+
+    list.key(Key::Down);
+    let shown = render(&list);
+    assert_eq!(focus_order(&shown), [with_role(&shown, Role::Button)[1].path.clone()]);
+}
+
+#[test]
+fn arrows_preview_the_move_and_drop_only_returns_the_new_position() {
+    let mut list = list();
+    assert_eq!(list.key(Key::Down).focus, Some(Target::Item(1)));
+    assert!(!list.key(Key::Left).handled);
+    assert!(list.key(Key::Space).handled);
+    assert_eq!(spoken(&view(&list, &ENGLISH)), pickup("Beta", 2, 4));
+
+    assert!(list.key(Key::Right).handled);
+    let shown = view(&list, &ENGLISH);
+    assert_eq!(spoken(&shown), "Moved Beta, place 3 of 4");
+    let rows = with_role(&shown, Role::ListItem);
+    assert_eq!(attr(&shown, &rows[2].path, "data-row").as_deref(), Some("1"));
+    assert_eq!(attr(&shown, &rows[2].path, "aria-posinset").as_deref(), Some("3"));
+    assert_eq!(attr(&shown, &rows[2].path, "aria-setsize").as_deref(), Some("4"));
+    assert_eq!(attr(&shown, &rows[2].path, "data-state").as_deref(), Some("lifted"));
+    assert_eq!(at(&shown, &rows[2].path).key_of(), Some("1"));
+    let handle = &with_role(&shown, Role::Button)[2];
+    assert_eq!(handle.name, "Move Beta");
+    assert_eq!(attr(&shown, &handle.path, "aria-pressed").as_deref(), Some("true"));
+    assert_eq!(focus_order(&shown), [handle.path.clone()]);
+
+    list.key(Key::End);
+    let before = view(&list, &ENGLISH);
+    assert!(list.key(Key::Down).handled, "the page must stay still at the boundary");
+    assert_eq!(view(&list, &ENGLISH), before, "the status has no new words at the boundary");
+    assert_eq!(list.shown(), [0, 2, 3, 1]);
+    let drop = list.key(Key::Space);
+    assert_eq!(drop.moved, Some(Move { from: 1, to: 3 }));
+    assert_eq!(drop.focus, Some(Target::Item(3)));
+    assert_eq!(list.shown(), [0, 1, 2, 3], "the app owns the order");
+    list.set_names(names(&["Alpha", "Gamma", "Delta", "Beta"]));
+    let shown = view(&list, &ENGLISH);
+    assert_eq!(spoken(&shown), "Dropped Beta, place 4 of 4");
+    let handle = &with_role(&shown, Role::Button)[3];
+    assert_eq!(handle.name, "Move Beta");
+    assert_eq!(attr(&shown, &handle.path, "aria-pressed").as_deref(), Some("false"));
+    assert_eq!(focus_order(&shown), [handle.path.clone()]);
+
+    assert!(list.key(Key::Enter).handled);
+    assert_eq!(list.lifted(), Some(Move { from: 3, to: 3 }));
+    assert!(list.key(Key::Enter).moved.is_none(), "dropping at the same place tells the app nothing");
+}
+
+#[test]
+fn cancel_focus_loss_and_new_rows_restore_the_original_order() {
+    let mut list = list();
+    list.key(Key::End);
+    list.key(Key::Space);
+    list.key(Key::Home);
+    assert_eq!(list.shown(), [3, 0, 1, 2]);
+    let cancel = list.key(Key::Escape);
+    assert_eq!(cancel.focus, Some(Target::Item(3)));
+    assert!(cancel.moved.is_none());
+    assert_eq!(list.shown(), [0, 1, 2, 3]);
+    assert_eq!(spoken(&view(&list, &ENGLISH)), "Canceled move for Delta, originally at place 4 of 4");
+
+    list.key(Key::Space);
+    list.key(Key::Up);
+    assert!(!list.key(Key::Tab).handled, "Tab belongs to the browser");
+    list.cancel();
+    assert!(list.lifted().is_none());
+    assert_eq!(spoken(&view(&list, &ENGLISH)), "Canceled move for Delta, originally at place 4 of 4");
+
+    list.key(Key::Space);
+    list.key(Key::Left);
+    list.set_names(names(&["Alpha", "Beta", "Gamma", "Delta"]));
+    assert!(list.lifted().is_some(), "an unchanged redraw keeps the preview");
+    list.set_names(names(&["Alpha", "Beta", "Gamma", "Renamed"]));
+    assert!(list.lifted().is_none());
+    assert_eq!(spoken(&view(&list, &ENGLISH)), "Canceled move for Delta, originally at place 4 of 4");
+
+    list.key(Key::Space);
+    list.key(Key::Home);
+    list.set_len(1);
+    assert_eq!(list.shown(), [0]);
+    let shown = view(&list, &ENGLISH);
+    assert_eq!(spoken(&shown), "Canceled move for Renamed, originally at place 4 of 4");
+    assert_eq!(focus_order(&shown), [with_role(&shown, Role::Button)[0].path.clone()]);
+}
+
+#[test]
+fn escape_cancels_a_pending_pointer_press_before_it_can_lift() {
+    let mut list = list();
+    assert!(!list.key(Key::Escape).handled);
+    assert!(list.press(0, (0, 10)));
+    assert!(list.key(Key::Escape).handled);
+    assert!(!list.drag((0, 40), 0, &[20; 4]).unwrap());
+    assert!(list.lifted().is_none());
+    assert!(!list.release().handled);
+    assert_eq!(spoken(&view(&list, &ENGLISH)), "");
+    assert!(list.press(1, (0, 30)));
+}
+
+#[test]
+fn canceling_before_identical_names_are_reused_discards_the_old_move() {
+    let mut list = SortableList::new(names(&["Draft", "Draft"]));
+    list.press(0, (0, 10));
+    list.drag((0, 35), 0, &[20; 2]).unwrap();
+    assert_eq!(list.shown(), [1, 0]);
+    list.cancel();
+    list.set_names(names(&["Draft", "Draft"]));
+    assert_eq!(list.shown(), [0, 1]);
+    assert_eq!(list.release().moved, None);
+    assert_eq!(spoken(&view(&list, &ENGLISH)), "Canceled move for Draft, originally at place 1 of 2");
+}
+
+#[test]
+fn two_lists_in_a_right_to_left_tree_have_independent_focus_and_status() {
+    let mut first = list();
+    let second = list();
+    first.key(Key::Space);
+    first.key(Key::Down);
+    let left = first.view("First", &ENGLISH, |_| text("First task")).unwrap();
+    let right = second.view("Second", &ENGLISH, |_| text("Second task")).unwrap();
+    assert_eq!(first.shown(), [1, 0, 2, 3]);
+    assert_eq!(second.shown(), [0, 1, 2, 3]);
+    assert_eq!(spoken(&left), "Moved Alpha, place 2 of 4");
+    assert_eq!(spoken(&right), "");
+    let page = Element::node(Node::new("div").unwrap().attr("dir", "rtl").unwrap()
+        .child(left).unwrap().child(right).unwrap());
+    let lists = with_role(&page, Role::List);
+    assert_eq!((lists[0].name.as_str(), lists[1].name.as_str()), ("First", "Second"));
+    let handles = with_role(&page, Role::Button);
+    assert_eq!(focus_order(&page), [handles[1].path.clone(), handles[4].path.clone()]);
+}
+
+#[test]
+fn an_app_can_supply_the_handle_and_each_announcement() {
+    let mut list = list();
+    let handle = |name: &str| format!("Déplacer {name}");
+    let announce = |event, name: &str, place, count| {
+        let verb = match event {
+            Notice::PickedUp => "pris",
+            Notice::Moved => "déplacé",
+            Notice::Dropped => "posé",
+            Notice::PutBack => "remis",
+        };
+        format!("{name} {verb}, place {place} sur {count}")
+    };
+    let words = Words { handle: &handle, announce: &announce };
+    assert_eq!(with_role(&view(&list, &words), Role::Button)[0].name, "Déplacer Alpha");
+    for (key, expected) in [
+        (Key::Space, "Alpha pris, place 1 sur 4"),
+        (Key::Down, "Alpha déplacé, place 2 sur 4"),
+        (Key::Escape, "Alpha remis, place 1 sur 4"),
+        (Key::Space, "Alpha pris, place 1 sur 4"),
+        (Key::Space, "Alpha posé, place 1 sur 4"),
+    ] {
+        list.key(key);
+        assert_eq!(spoken(&view(&list, &words)), expected);
+    }
+}
+
+#[test]
+fn pointer_taps_stay_clicks_and_drags_cross_the_actual_neighbor_midpoints() {
+    let mut list = list();
+    let sizes = [20, 80, 30, 60];
+    assert!(!list.press(usize::MAX, (0, 10)));
+    assert!(list.press(0, (0, 10)));
+    assert!(!list.press(2, (0, 10)), "a second press cannot take the first");
+    assert!(!list.drag((2, 14), 0, &sizes).unwrap());
+    assert_eq!(list.release().moved, None);
+    assert_eq!(spoken(&view(&list, &ENGLISH)), "");
+
+    list.focus(1);
+    assert!(list.press(0, (0, 10)));
+    list.focus(0);
+    assert_eq!(list.drag((0, 15), 0, &sizes[..1]), Err(WrongRowCount { expected: 4, actual: 1 }));
+    assert!(list.lifted().is_none());
+    assert!(list.drag((0, 15), 0, &sizes).unwrap());
+    assert_eq!(spoken(&view(&list, &ENGLISH)), pickup("Alpha", 1, 4));
+    assert!(!list.drag((0, 60), 0, &sizes).unwrap(), "at the tall neighbor's exact midpoint");
+    assert!(list.drag((0, 61), 0, &sizes).unwrap());
+    assert_eq!(list.shown(), [1, 0, 2, 3]);
+    assert!(!list.drag((0, 40), 0, &sizes).unwrap(), "the tall row moved to the top");
+    assert!(list.drag((0, 39), 0, &sizes).unwrap());
+    assert_eq!(list.shown(), [0, 1, 2, 3]);
+
+    assert!(list.drag((0, 95), 200, &sizes).unwrap(), "the same viewport point can move after scroll");
+    assert_eq!(list.shown(), [1, 2, 3, 0]);
+    assert_eq!(list.release().moved, Some(Move { from: 0, to: 3 }));
+    assert_eq!(list.release().moved, None);
+}
+
+#[test]
+fn the_first_movement_can_preview_a_row_past_two_neighbors() {
+    let mut list = SortableList::new(names(&["Alpha", "Beta", "Gamma"]));
+    assert!(list.press(0, (0, 10)));
+    assert!(list.drag((0, 56), 0, &[20; 3]).unwrap());
+    assert_eq!(list.shown(), [1, 2, 0]);
+    assert_eq!(spoken(&view(&list, &ENGLISH)), pickup("Alpha", 3, 3));
+    assert!(!list.drag((0, 56), 0, &[20; 3]).unwrap());
+    assert_eq!(list.release().moved, Some(Move { from: 0, to: 2 }));
+    assert_eq!(list.release().moved, None);
+}
+
+#[test]
+fn edge_scroll_respects_the_visible_area_and_both_scroll_limits() {
+    let mut list = list();
+    let at = |top| Viewport { top, height: 100, content: 300 };
+    assert_eq!(list.edge(100, at(50)), 0);
+    list.key(Key::Space);
+    assert_eq!(list.edge(100, at(50)), 0, "keyboard-only pickup");
+    list.cancel();
+    list.press(0, (0, 0));
+    list.drag((0, 6), 0, &[80; 4]).unwrap();
+    assert_eq!(list.edge(0, at(3)), -3);
+    assert_eq!(list.edge(100, at(198)), 2);
+    assert_eq!(list.edge(-100, at(0)), 0);
+    assert_eq!(list.edge(150, at(200)), 0);
+    assert_eq!(list.edge(50, at(50)), 0);
+    assert!(list.edge(84, at(50)) < list.edge(99, at(50)));
+    assert_eq!(list.edge(100, Viewport { top: 0, height: 300, content: 100 }), 0);
+    list.cancel();
+    assert_eq!(list.shown(), [0, 1, 2, 3]);
+    assert_eq!(list.release().moved, None);
+    assert_eq!(list.edge(100, at(50)), 0);
+}
+
+fn model_names(rows: &[usize]) -> Vec<String> {
+    rows.iter().map(|row| format!("Item {row}")).collect()
+}
+
+fn place_y(rows: &[usize], place: usize) -> i64 {
+    let height = |row| 20 + 8 * (row % 5) as i64;
+    rows[..place].iter().map(|&row| height(row)).sum::<i64>() + height(rows[place]) / 2
+}
+
+fn relocate(rows: &mut Vec<usize>, from: usize, to: usize) {
+    let row = rows.remove(from);
+    rows.insert(to, row);
+}
+
+#[test]
+fn a_walk_of_pointer_and_keyboard_moves_agrees_with_a_plain_vec() {
+    let mut app: Vec<usize> = (0..8).collect();
+    let mut preview = app.clone();
+    let mut list = SortableList::new(model_names(&app));
+    let mut focus = 0usize;
+    let mut held: Option<(usize, usize, bool)> = None;
+    let mut seed = 142u32;
+    for step in 0..750 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let action = (seed >> 24) % 8;
+        let heights: Vec<u32> = app.iter().map(|&row| 20 + 8 * (row % 5) as u32).collect();
+        if let Some((from, to, pointer)) = held {
+            match action {
+                0 | 1 => {
+                    let next = if action == 0 { to.saturating_sub(1) } else { (to + 1).min(app.len() - 1) };
+                    if pointer {
+                        let y = place_y(&preview, next) + if action == 0 { -1 } else { 1 };
+                        list.drag((10, y), 0, &heights).unwrap();
+                    } else {
+                        list.key(if action == 0 { Key::Up } else { Key::Down });
+                    }
+                    relocate(&mut preview, to, next);
+                    held = Some((from, next, pointer));
+                }
+                2 | 3 if !pointer => {
+                    let next = if action == 2 { 0 } else { app.len() - 1 };
+                    list.key(if action == 2 { Key::Home } else { Key::End });
+                    relocate(&mut preview, to, next);
+                    held = Some((from, next, pointer));
+                }
+                4 | 5 => {
+                    let reply = if pointer { list.release() } else { list.key(Key::Enter) };
+                    assert_eq!(reply.moved, (from != to).then_some(Move { from, to }), "step {step}");
+                    if let Some(moved) = reply.moved {
+                        relocate(&mut app, moved.from, moved.to);
+                        list.set_names(model_names(&app));
+                    }
+                    assert_eq!(app, preview);
+                    focus = to;
+                    held = None;
+                }
+                _ => {
+                    if pointer {
+                        list.cancel();
+                    } else {
+                        assert_eq!(list.key(Key::Escape).moved, None);
+                    }
+                    preview.clone_from(&app);
+                    focus = from;
+                    held = None;
+                }
+            }
+        } else {
+            match action {
+                0..=3 => {
+                    let (key, to) = match action {
+                        0 => (Key::Up, focus.saturating_sub(1)),
+                        1 => (Key::Down, (focus + 1).min(app.len() - 1)),
+                        2 => (Key::Home, 0),
+                        _ => (Key::End, app.len() - 1),
+                    };
+                    focus = to;
+                    assert_eq!(list.key(key).focus, Some(Target::Item(focus)));
+                }
+                4 | 5 => {
+                    list.key(Key::Space);
+                    held = Some((focus, focus, false));
+                }
+                _ => {
+                    let y = place_y(&preview, focus);
+                    assert!(list.press(focus, (0, y)));
+                    assert!(list.drag((10, y), 0, &heights).unwrap());
+                    held = Some((focus, focus, true));
+                }
+            }
+        }
+        let shown: Vec<_> = list.shown().into_iter().map(|row| app[row]).collect();
+        assert_eq!(shown, preview, "step {step}");
+        assert_eq!(list.lifted(), held.map(|(from, to, _)| Move { from, to }), "step {step}");
+    }
+}

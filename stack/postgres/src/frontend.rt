@@ -116,7 +116,7 @@ fn parse(out: &mut Vec<u8>, name: &str, sql: &str) -> Result<(), Error> {
 }
 
 /// `Bind`: the values to the unnamed portal, from the statement `name`.
-fn bind(out: &mut Vec<u8>, name: &str, params: &[Option<String>]) -> Result<(), Error> {
+fn bind(out: &mut Vec<u8>, name: &str, params: &[Option<String>], result_format: crate::message::Format) -> Result<(), Error> {
     message(out, Some(b'B'), |b| {
         cstr(b, ""); // the unnamed portal
         cstr(b, name);
@@ -132,7 +132,15 @@ fn bind(out: &mut Vec<u8>, name: &str, params: &[Option<String>]) -> Result<(), 
                 }
             }
         }
-        b.extend_from_slice(&0i16.to_be_bytes()); // no result format codes: all text
+        match result_format {
+            crate::message::Format::Text => {
+                b.extend_from_slice(&0i16.to_be_bytes()); // no result format codes: all text
+            }
+            crate::message::Format::Binary => {
+                b.extend_from_slice(&1i16.to_be_bytes());
+                b.extend_from_slice(&1i16.to_be_bytes()); // all columns binary
+            }
+        }
     })
 }
 
@@ -166,17 +174,22 @@ fn close(out: &mut Vec<u8>, names: &[String]) -> Result<(), Error> {
 
 /// One whole extended-protocol round trip in one write: `Parse` the SQL as
 /// the unnamed statement, `Bind` the values to the unnamed portal (every
-/// value and every result column in text format), `Describe` the portal so
-/// the column names come back, `Execute` with no row limit, `Sync`.
+/// value in text format), `Describe` the portal so the column names come
+/// back, `Execute` with no row limit, `Sync`.
 ///
 /// `None` is SQL NULL. After an error the server skips the rest up to
 /// `Sync` and then answers `ReadyForQuery`, so the connection is in a
 /// known state either way.
 pub fn query(sql: &str, params: &[Option<String>]) -> Result<Vec<u8>, Error> {
+    query_with_format(sql, params, crate::message::Format::Text)
+}
+
+/// Like `query`, but the result columns come in `result_format`.
+pub fn query_with_format(sql: &str, params: &[Option<String>], result_format: crate::message::Format) -> Result<Vec<u8>, Error> {
     check(sql, params.len())?;
     let mut out = Vec::new();
     parse(&mut out, "", sql)?;
-    bind(&mut out, "", params)?;
+    bind(&mut out, "", params, result_format)?;
     describe(&mut out, b'P', "")?;
     execute_and_sync(&mut out)?;
     Ok(out)
@@ -186,11 +199,16 @@ pub fn query(sql: &str, params: &[Option<String>]) -> Result<Vec<u8>, Error> {
 /// for each name in `close_names`, then the same round trip with the SQL parsed
 /// under `name`, so that it lasts beyond this call.
 pub fn prepare(close_names: &[String], name: &str, sql: &str, params: &[Option<String>]) -> Result<Vec<u8>, Error> {
+    prepare_with_format(close_names, name, sql, params, crate::message::Format::Text)
+}
+
+/// Like `prepare`, but the result columns come in `result_format`.
+pub fn prepare_with_format(close_names: &[String], name: &str, sql: &str, params: &[Option<String>], result_format: crate::message::Format) -> Result<Vec<u8>, Error> {
     check(sql, params.len())?;
     let mut out = Vec::new();
     close(&mut out, close_names)?;
     parse(&mut out, name, sql)?;
-    bind(&mut out, name, params)?;
+    bind(&mut out, name, params, result_format)?;
     describe(&mut out, b'P', "")?;
     execute_and_sync(&mut out)?;
     Ok(out)
@@ -203,11 +221,16 @@ pub fn prepare(close_names: &[String], name: &str, sql: &str, params: &[Option<S
 /// statement or cannot describe it, the error answers `Describe` and the
 /// server discards `Bind` and `Execute` unread.
 pub fn reuse(close_names: &[String], name: &str, params: &[Option<String>]) -> Result<Vec<u8>, Error> {
+    reuse_with_format(close_names, name, params, crate::message::Format::Text)
+}
+
+/// Like `reuse`, but the result columns come in `result_format`.
+pub fn reuse_with_format(close_names: &[String], name: &str, params: &[Option<String>], result_format: crate::message::Format) -> Result<Vec<u8>, Error> {
     check("", params.len())?;
     let mut out = Vec::new();
     close(&mut out, close_names)?;
     describe(&mut out, b'S', name)?;
-    bind(&mut out, name, params)?;
+    bind(&mut out, name, params, result_format)?;
     execute_and_sync(&mut out)?;
     Ok(out)
 }

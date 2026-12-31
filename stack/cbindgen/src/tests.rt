@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::lex;
 use crate::names::{self, Crate};
 use crate::run;
 use crate::write::{self, Written};
@@ -82,6 +83,53 @@ pub struct Hidden { list: Vec<u8> }
 #[repr(transparent)] pub struct Handle<'a>(NonNull<Hidden>, PhantomData<&'a Hidden>);
 type Call = extern \"C\" fn(c_int) -> *const c_char;
 ";
+
+#[test]
+fn a_word_starts_with_a_letter_or_underscore_and_keeps_digits() {
+    for (letter, starts, continues) in [
+        ('a', true, true),
+        ('Z', true, true),
+        ('_', true, true),
+        ('0', false, true),
+        ('9', false, true),
+        ('é', true, true),
+        ('٣', false, true),
+        ('-', false, false),
+        (' ', false, false),
+        ('🦀', false, false),
+    ] {
+        assert_eq!(lex::starts_word(letter), starts, "starts_word({letter:?})");
+        assert_eq!(lex::in_word(letter), continues, "in_word({letter:?})");
+    }
+}
+
+#[test]
+fn pairs_match_nested_brackets_and_keep_other_positions() {
+    use crate::lex::Token::{Sign, Text, Word};
+
+    let tokens = [
+        Sign('('),
+        Word("item".to_string()),
+        Sign('['),
+        Sign('{'),
+        Text(Some("]".to_string())),
+        Sign('}'),
+        Sign(']'),
+        Sign(')'),
+        Sign(','),
+    ];
+    assert_eq!(lex::pairs(&tokens).unwrap(), [7, 1, 6, 5, 4, 5, 6, 7, 8]);
+    assert!(lex::pairs(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn pairs_reject_unbalanced_brackets() {
+    use crate::lex::Token::Sign;
+
+    assert!(lex::pairs(&[Sign(']')]).is_err());
+    assert!(lex::pairs(&[Sign('('), Sign(']')]).is_err());
+    assert!(lex::pairs(&[Sign('{')]).is_err());
+}
 
 #[test]
 fn numbers_and_pointers_have_their_types_in_c() {

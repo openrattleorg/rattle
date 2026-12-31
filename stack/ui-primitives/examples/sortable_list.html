@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sortable tasks</title>
+<style>
+    body { font: 1rem system-ui; margin: 1rem; }
+    #viewport { max-width: 24rem; height: 150px; overflow: auto; overscroll-behavior: contain; }
+    [data-part="list"] { list-style: none; margin: 0; padding: 0; }
+    [data-part="row"] { display: flex; align-items: center; gap: .6rem; }
+    [data-state="lifted"] { background: #def; }
+    [data-part="handle"] { width: 2rem; height: 2rem; }
+    .task-name { display: flex; align-items: center; }
+    [role="status"] { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+</style>
+<button id="outside" type="button">Before tasks</button>
+<main></main>
+<script type="module">
+    import {mount} from "./ui.js";
+
+    const {instance} = await WebAssembly.instantiateStreaming(fetch("./sortable_list.wasm"));
+    const host = document.querySelector("main");
+    let viewport;
+    let pointer = null;
+    let frame = 0;
+    const rowOf = handle => Number(handle.closest('[data-part="row"]').dataset.row);
+    const handleOf = target => target.closest?.('[data-part="handle"]');
+    const lifted = () => viewport.querySelector('[data-state="lifted"]');
+    const send = (...detail) => viewport.dispatchEvent(new CustomEvent("sort", {
+        detail: detail.map(String), bubbles: true, cancelable: true,
+    }));
+    const point = p => {
+        const box = viewport.getBoundingClientRect();
+        return [Math.round(p.clientX - box.left), Math.round(p.clientY - box.top)];
+    };
+
+    mount(host, instance.exports, {emit(name, value) {
+        if (name === "sort-focus") {
+            viewport.querySelector(`[data-row="${value}"] button`)?.focus();
+        }
+        if (name === "sort-scroll") viewport.scrollTop += value;
+    }});
+    viewport = document.getElementById("viewport");
+
+    function drag() {
+        const heights = [];
+        for (const row of viewport.querySelectorAll('[data-part="row"]')) {
+            heights[Number(row.dataset.row)] = Math.ceil(row.getBoundingClientRect().height);
+        }
+        send("drag", ...point(pointer), Math.round(viewport.scrollTop), ...heights);
+    }
+
+    function scheduleScroll() {
+        if (frame || !pointer || !lifted()) return;
+        frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (pointer && lifted()) {
+                send("edge", point(pointer)[1], Math.round(viewport.scrollTop), viewport.clientHeight, viewport.scrollHeight);
+            }
+        });
+    }
+
+    function clearPointer() {
+        const id = pointer?.pointerId;
+        pointer = null;
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        if (id != null && viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id);
+    }
+
+    viewport.addEventListener("pointerdown", event => {
+        const handle = handleOf(event.target);
+        if (!handle || !event.isPrimary || event.button !== 0 || pointer || lifted()) return;
+        pointer = event;
+        send("press", rowOf(handle), ...point(pointer));
+    });
+    document.addEventListener("pointermove", event => {
+        if (event.pointerId !== pointer?.pointerId) return;
+        pointer = event;
+        const wasLifted = lifted();
+        drag();
+        if (!wasLifted && lifted()) viewport.setPointerCapture(event.pointerId);
+        scheduleScroll();
+    });
+    document.addEventListener("pointerup", event => {
+        if (event.pointerId !== pointer?.pointerId) return;
+        pointer = event;
+        if (lifted()) drag();
+        send("release");
+        clearPointer();
+    });
+    function cancelPointer(event) {
+        if (event.pointerId !== pointer?.pointerId) return;
+        send("cancel");
+        clearPointer();
+    }
+    document.addEventListener("pointercancel", cancelPointer);
+    viewport.addEventListener("lostpointercapture", event => {
+        if (event.target === viewport) cancelPointer(event);
+    });
+    viewport.addEventListener("scroll", () => {
+        if (!pointer || !lifted()) return;
+        drag();
+        scheduleScroll();
+    });
+
+    viewport.addEventListener("keydown", event => {
+        const activation = [" ", "Spacebar", "Enter"].includes(event.key);
+        if (event.repeat && handleOf(event.target) && activation) {
+            event.preventDefault();
+            return;
+        }
+        if (!send("key", event.key, event.shiftKey)) {
+            event.preventDefault();
+            if (activation || event.key === "Escape") clearPointer();
+            lifted()?.querySelector("button").scrollIntoView({block: "nearest"});
+        }
+    });
+    viewport.addEventListener("focusin", event => {
+        const handle = handleOf(event.target);
+        if (!handle) return;
+        const wasLifted = lifted();
+        send("focus", rowOf(handle));
+        if (wasLifted && !lifted()) clearPointer();
+    });
+    viewport.addEventListener("focusout", event => {
+        if (viewport.contains(event.relatedTarget)) return;
+        queueMicrotask(() => {
+            if (!viewport.contains(document.activeElement)) {
+                send("cancel");
+                clearPointer();
+            }
+        });
+    });
+    window.handleClicks = 0;
+    viewport.addEventListener("click", event => {
+        const handle = handleOf(event.target);
+        if (!handle) return;
+        window.handleClicks++;
+        // Assistive technology can activate the button without a key or pointer event.
+        if (event.detail === 0) {
+            handle.focus();
+            if (!send("key", " ", false)) clearPointer();
+        }
+    });
+</script>
+</html>

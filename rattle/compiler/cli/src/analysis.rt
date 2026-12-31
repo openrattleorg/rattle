@@ -1,0 +1,67 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the checker knows about places in the source, for an editor.
+//! Each line starts with a kind, a file and a half-open range of byte offsets.
+
+use crate::render;
+use body::{Callee, Point, Statement};
+use driver::Session;
+use std::collections::HashMap;
+use std::sync::Arc;
+use syntax::ItemKind;
+
+pub fn methods(session: &Session) -> Result<String, String> {
+    // Only use spans in the file the editor has, never those of an expansion.
+    let mut methods = HashMap::new();
+    let mut functions = Vec::new();
+    for module in session.modules() {
+        let path = module.path();
+        if path.contains('\t') || path.contains('\n') || path.contains('\r')
+            || module.text_as_read() != module.source().as_str()
+        {
+            continue;
+        }
+        for (id, written) in session.items_in(module.id()) {
+            if Arc::ptr_eq(written.file(), module.file())
+                && let ItemKind::Function(function) = written.item().kind()
+            {
+                if let Some(item) = session.items().find(id)
+                    && let types::ItemKind::Function(signature) = item.kind()
+                    && signature.receiver().is_some()
+                {
+                    methods.insert(id, (path, function.name().span()));
+                }
+                functions.push((id, path));
+            }
+        }
+    }
+
+    let mut text = String::new();
+    for (id, path) in functions {
+        let typed = session
+            .try_typed_bodies(id)
+            .map_err(|errors| render::errors(session, &errors))?;
+        let Some((bodies, None)) = typed else { continue };
+        for (_, typed) in bodies.bodies() {
+            let body = typed.ranged();
+            for index in body.body().start().index()..body.body().end().index() {
+                let point = Point::from_index(index);
+                if let Statement::Call(_, callee, _) = *body.statement(point)
+                    && let Callee::Function(target, _) = body.callee(callee)
+                    && let Some((file, name)) = methods.get(&target)
+                {
+                    let span = body.site(point).span();
+                    let start = span.start();
+                    let end = start.saturating_add(span.len());
+                    let from = name.start();
+                    let to = from.saturating_add(name.len());
+                    text.push_str(&format!(
+                        "method\t{path}\t{start}\t{end}\t{file}\t{from}\t{to}\n"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(text)
+}

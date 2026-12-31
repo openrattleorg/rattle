@@ -83,6 +83,12 @@ pub fn run<A: App>(
             if session.closed() {
                 return Ok(());
             }
+            if session.wants_suspend() {
+                suspend()?;
+                session.took_suspend();
+                shown = None;
+                measured = None;
+            }
         }
     }
 }
@@ -123,14 +129,7 @@ struct Terminal;
 
 impl Terminal {
     fn take() -> io::Result<Terminal> {
-        let saved = stty(&["-g"])?;
-        {
-            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-            if held.is_some() {
-                return Err(io::Error::new(io::ErrorKind::ResourceBusy, "a session already uses the terminal"));
-            }
-            *held = Some((thread::current().id(), saved));
-        }
+        take_terminal()?;
         // From here on, dropping it puts everything back.
         let terminal = Terminal;
         HOOK.call_once(|| {
@@ -141,19 +140,50 @@ impl Terminal {
                 before(panic);
             }));
         });
-        // A read ends after a tenth of a second with nothing.
-        stty(&["raw", "-echo", "min", "0", "time", "1"])?;
-        let mut out = io::stdout().lock();
-        out.write_all(ENTER.as_bytes())?;
-        out.flush()?;
         Ok(terminal)
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        release(false);
+        release(true);
     }
+}
+
+fn take_terminal() -> io::Result<()> {
+    let saved = stty(&["-g"])?;
+    {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_some() {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "a session already uses the terminal"));
+        }
+        *held = Some((thread::current().id(), saved));
+    }
+    // A read ends after a tenth of a second with nothing.
+    let configured = (|| -> io::Result<()> {
+        stty(&["raw", "-echo", "min", "0", "time", "1"])?;
+        let mut out = io::stdout().lock();
+        out.write_all(ENTER.as_bytes())?;
+        out.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = configured {
+        release(false);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Gives the terminal back, stops this process, and takes the terminal again
+/// when it goes on.
+fn suspend() -> io::Result<()> {
+    release(false);
+    // The whole job stops, as when the terminal handles Ctrl+Z. This `sh` alone ignores it, so it can end.
+    let status = Command::new("sh").args(["-c", "trap '' TSTP; kill -s TSTP 0"]).status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("kill -s TSTP failed: {status}")));
+    }
+    take_terminal()
 }
 
 /// Puts the terminal back, once. A panic on another thread leaves it alone.

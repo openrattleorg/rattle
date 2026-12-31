@@ -1,0 +1,453 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The statements of docs/language/threads.md that hold as in Rust.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Barrier, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock, RwLockWriteGuard, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn answer() -> i32 {
+    42
+}
+
+fn own_name() -> Option<String> {
+    thread::current().name().map(|name| name.to_string())
+}
+
+fn starting() {
+    // reference: thread.spawn
+    let handle = thread::spawn(|| 6 * 7);
+    println!("{} {}", handle.join().unwrap(), thread::spawn(answer).join().unwrap());
+
+    // reference: thread.move
+    let items = vec![1, 2, 3];
+    let handle = thread::spawn(move || items.len());
+    println!("{}", handle.join().unwrap());
+
+    // reference: thread.name
+    let worker = thread::Builder::new().name("worker".to_string()).spawn(own_name).unwrap();
+    print!("{:?} ", worker.thread().name());
+    println!("{:?}", worker.join().unwrap());
+    println!("{:?}", thread::spawn(own_name).join().unwrap());
+    let main_id = thread::current().id();
+    println!("{}", thread::spawn(move || thread::current().id() == main_id).join().unwrap());
+
+    let (sender, receiver) = mpsc::channel::<()>();
+    let handle = thread::spawn(move || receiver.recv().is_ok());
+    print!("{} ", handle.is_finished());
+    sender.send(()).unwrap();
+    while !handle.is_finished() {
+        thread::yield_now();
+    }
+    println!("{}", handle.is_finished());
+
+    // reference: thread.park
+    thread::current().unpark();
+    thread::park();
+    let ready = Arc::new(AtomicBool::new(false));
+    let copy = Arc::clone(&ready);
+    let handle = thread::spawn(move || {
+        while !copy.load(Ordering::Acquire) {
+            thread::park();
+        }
+        "woken"
+    });
+    ready.store(true, Ordering::Release);
+    handle.thread().unpark();
+    println!("{}", handle.join().unwrap());
+
+    // reference: thread.park
+    let start = Instant::now();
+    thread::sleep(Duration::from_millis(5));
+    println!("{}", start.elapsed() >= Duration::from_millis(5));
+}
+
+// reference: send.generic
+fn drop_elsewhere<T: Send>(value: T) {
+    thread::scope(|scope| {
+        scope.spawn(move || drop(value));
+    });
+}
+
+fn scopes() {
+    // reference: scope.borrow
+    let numbers = vec![1, 2, 3, 4];
+    let mut last = 0;
+    let sum: i32 = thread::scope(|scope| {
+        scope.spawn(|| last = numbers[3]);
+        let halves: Vec<_> = numbers.chunks(2).map(|half| scope.spawn(move || half.iter().sum::<i32>())).collect();
+        halves.into_iter().map(|half| half.join().unwrap()).sum()
+    });
+    println!("{} {}", sum, last);
+    drop_elsewhere(&numbers);
+
+    // reference: scope.inner
+    let outside = 6;
+    thread::scope(|scope| {
+        let inside = 7;
+        println!("{}", scope.spawn(move || inside * outside).join().unwrap());
+    });
+
+    // reference: scope.waits
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(5));
+            scope.spawn(|| done.store(true, Ordering::Release));
+        });
+    });
+    println!("{}", done.load(Ordering::Acquire));
+}
+
+struct Handle(*mut i32);
+
+// reference: send.unsafe
+// SAFETY: `sending` makes the only `Handle`. Its number outlives the scope of the thread that reads it, and nothing
+// writes it in that time.
+unsafe impl Send for Handle {}
+
+impl Handle {
+    fn get(&self) -> i32 {
+        // SAFETY: as above, the pointer is to a live `i32`.
+        unsafe { *self.0 }
+    }
+}
+
+fn sending() {
+    // reference: send.capture
+    let shared = Rc::new(3);
+    let number = *shared;
+    println!("{} {}", thread::spawn(move || number).join().unwrap(), thread::spawn(|| *Rc::new(4)).join().unwrap());
+
+    // reference: send.sync
+    let count = Mutex::new(Cell::new(1));
+    thread::scope(|scope| {
+        scope.spawn(|| count.lock().unwrap().set(2));
+    });
+    println!("{}", count.into_inner().unwrap().get());
+
+    let mut number = 5;
+    let handle = Handle(&mut number);
+    println!("{}", thread::scope(|scope| scope.spawn(move || handle.get()).join().unwrap()));
+}
+
+fn locks() {
+    // reference: lock.mutex
+    let total = Arc::new(Mutex::new(0));
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let total = Arc::clone(&total);
+            thread::spawn(move || {
+                let mut guard = total.lock().unwrap();
+                let seen = *guard;
+                // The others would come in here, if they could.
+                thread::sleep(Duration::from_millis(10));
+                *guard = seen + 1;
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    println!("{}", *total.lock().unwrap());
+
+    let guard = total.lock().unwrap();
+    println!("{} {:?}", matches!(total.try_lock(), Err(TryLockError::WouldBlock)), total);
+    drop(guard);
+    println!("{} {:?}", total.try_lock().is_ok(), total);
+
+    // reference: lock.guard
+    let queue = Mutex::new(vec![1, 2, 3]);
+    let length = queue.lock().unwrap().len();
+    println!("{} {}", length, queue.try_lock().is_ok());
+    match queue.lock().unwrap().pop() {
+        Some(n) => println!("{} {}", n, queue.try_lock().is_ok()),
+        None => println!("empty"),
+    }
+    while let Some(n) = queue.lock().unwrap().pop() {
+        println!("{} {}", n, queue.try_lock().is_ok());
+    }
+    queue.lock().unwrap().push(1);
+    let popped = queue.lock().unwrap().pop();
+    match popped {
+        Some(n) => println!("{} {}", n, queue.try_lock().is_ok()),
+        None => println!("empty"),
+    }
+
+    let mut own = Mutex::new(5);
+    *own.get_mut().unwrap() += 1;
+    println!("{}", own.into_inner().unwrap());
+
+    // reference: lock.read-write
+    let limit = RwLock::new(1);
+    let (first, second) = (limit.read().unwrap(), limit.read().unwrap());
+    println!("{} {}", *first + *second, limit.try_write().is_err());
+    drop((first, second));
+    let mut writer = limit.write().unwrap();
+    *writer = 7;
+    thread::scope(|scope| {
+        scope.spawn(|| *limit.write().unwrap() += 1);
+        // Most often the other writer waits by now. The output is the same if it doesn't.
+        thread::sleep(Duration::from_millis(20));
+        let reader = RwLockWriteGuard::downgrade(writer);
+        print!("{} ", *reader);
+    });
+    println!("{}", *limit.read().unwrap());
+}
+
+fn waiting() {
+    // reference: wait.condvar
+    let ready = Mutex::new(false);
+    let changed = Condvar::new();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            *ready.lock().unwrap() = true;
+            changed.notify_one();
+        });
+        let guard = changed.wait_while(ready.lock().unwrap(), |ready| !*ready).unwrap();
+        println!("{}", *guard);
+    });
+
+    let brief = Duration::from_millis(5);
+    let (guard, result) = changed.wait_timeout_while(ready.lock().unwrap(), brief, |ready| *ready).unwrap();
+    println!("{} {}", *guard, result.timed_out());
+
+    // reference: wait.barrier
+    let (barrier, arrived) = (Barrier::new(3), AtomicU32::new(0));
+    let waiters: Vec<(u32, bool)> = thread::scope(|scope| {
+        let arrive = |after| {
+            thread::sleep(Duration::from_millis(after));
+            arrived.fetch_add(1, Ordering::SeqCst);
+            let leads = barrier.wait().is_leader();
+            (arrived.load(Ordering::SeqCst), leads)
+        };
+        let waiters: Vec<_> = [0, 0, 20].map(|after| scope.spawn(move || arrive(after))).into_iter().collect();
+        waiters.into_iter().map(|waiter| waiter.join().unwrap()).collect()
+    });
+    let leaders = waiters.iter().filter(|(_, leads)| *leads).count();
+    println!("{} {}", waiters.iter().all(|(seen, _)| *seen == 3), leaders);
+}
+
+static START: Once = Once::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
+static NAME: OnceLock<String> = OnceLock::new();
+static SQUARES: LazyLock<Vec<i32>> = LazyLock::new(|| {
+    println!("making the squares");
+    (0..5).map(|n| n * n).collect()
+});
+
+fn once() {
+    let total: i32 = thread::scope(|scope| {
+        let users: Vec<_> = (1..5)
+            .map(|n| {
+                scope.spawn(move || {
+                    let square = SQUARES[n];
+                    // reference: once.call
+                    START.call_once(|| {
+                        println!("starting");
+                        thread::sleep(Duration::from_millis(20));
+                        STARTED.store(true, Ordering::Release);
+                    });
+                    if STARTED.load(Ordering::Acquire) { square } else { -100 }
+                })
+            })
+            .collect();
+        users.into_iter().map(|user| user.join().unwrap()).sum()
+    });
+    println!("{} {}", total, START.is_completed());
+
+    // reference: once.call
+    print!("{:?} ", NAME.get());
+    println!("{} {:?}", NAME.get_or_init(|| "first".to_string()), NAME.set("second".to_string()));
+}
+
+struct Loud(&'static str);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("dropping {}", self.0);
+    }
+}
+
+// reference: local.each
+thread_local! {
+    static SEEN: RefCell<Vec<i32>> = RefCell::new(vec![0]);
+    static HELD: RefCell<Option<Loud>> = const { RefCell::new(None) };
+}
+
+fn locals() {
+    SEEN.with_borrow_mut(|seen| seen.push(1));
+    let other = thread::spawn(|| {
+        SEEN.with_borrow_mut(|seen| seen.push(2));
+        SEEN.take()
+    });
+    println!("{:?} {:?}", other.join().unwrap(), SEEN.take());
+
+    // reference: local.each
+    let handle = thread::spawn(|| {
+        HELD.set(Some(Loud("the thread's value")));
+        println!("the thread's last line");
+    });
+    handle.join().unwrap();
+    println!("joined");
+}
+
+/// Sends one message more than there is room for. True if the last `send` ended after the first `recv` began.
+fn waits_for_room(sender: SyncSender<i32>, receiver: Receiver<i32>, room: i32) -> bool {
+    let receiving = Arc::new(AtomicBool::new(false));
+    let copy = Arc::clone(&receiving);
+    let taker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        copy.store(true, Ordering::Release);
+        receiver.iter().count()
+    });
+    for n in 0..=room {
+        sender.send(n).unwrap();
+    }
+    let waited = receiving.load(Ordering::Acquire);
+    drop(sender);
+    waited && taker.join().unwrap() == room as usize + 1
+}
+
+fn channels() {
+    // reference: channel.send
+    let (sender, receiver) = mpsc::channel();
+    let senders: Vec<_> = (0..3)
+        .map(|n| {
+            let sender = sender.clone();
+            thread::spawn(move || {
+                sender.send((n, "first")).unwrap();
+                sender.send((n, "second")).unwrap();
+            })
+        })
+        .collect();
+    drop(sender);
+    let mut received = [const { Vec::new() }; 3];
+    for (n, word) in &receiver {
+        received[n].push(word);
+    }
+    println!("{:?}", received);
+    for sender in senders {
+        sender.join().unwrap();
+    }
+
+    // reference: channel.end
+    println!("{:?} {:?}", receiver.recv(), receiver.try_recv());
+    let (sender, receiver) = mpsc::channel::<i32>();
+    println!("{:?} {}", receiver.try_recv(), receiver.try_recv() == Err(TryRecvError::Empty));
+    println!("{:?}", receiver.recv_timeout(Duration::from_millis(5)));
+    sender.send(1).unwrap();
+    drop(receiver);
+    println!("{}", sender.send(2).unwrap_err().0);
+
+    // reference: channel.bound
+    let (sender, receiver) = mpsc::sync_channel(1);
+    println!("{:?} {}", sender.try_send(1), matches!(sender.try_send(2), Err(TrySendError::Full(2))));
+    println!("{:?}", receiver.recv());
+    let (sender, receiver) = mpsc::sync_channel(0);
+    print!("{} ", matches!(sender.try_send(3), Err(TrySendError::Full(3))));
+    println!("{} {}", waits_for_room(sender, receiver, 0), {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        waits_for_room(sender, receiver, 1)
+    });
+
+    // reference: channel.receiver
+    let (sender, receiver) = mpsc::channel();
+    let receiver = Arc::new(Mutex::new(receiver));
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let receiver = Arc::clone(&receiver);
+            thread::spawn(move || {
+                let mut sum = 0;
+                loop {
+                    let message = receiver.lock().unwrap().recv();
+                    match message {
+                        Ok(n) => sum += n,
+                        Err(_) => return sum,
+                    }
+                }
+            })
+        })
+        .collect();
+    for n in 1..=4 {
+        sender.send(n).unwrap();
+    }
+    drop(sender);
+    println!("{}", workers.into_iter().map(|worker| worker.join().unwrap()).sum::<i32>());
+}
+
+// reference: atomic.change
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+fn atomics() {
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| NEXT.fetch_add(10, Ordering::Relaxed));
+        }
+    });
+    println!("{}", NEXT.load(Ordering::Relaxed));
+
+    // reference: atomic.change
+    let small = AtomicU8::new(255);
+    println!("{} {}", small.fetch_add(1, Ordering::SeqCst), small.load(Ordering::SeqCst));
+    println!("{} {}", small.swap(7, Ordering::AcqRel), small.fetch_max(9, Ordering::AcqRel));
+    let set = |old, new| small.compare_exchange(old, new, Ordering::SeqCst, Ordering::Relaxed);
+    println!("{:?} {:?}", set(9, 1), set(9, 2));
+}
+
+fn sharing() {
+    // reference: arc.count
+    let first = Arc::new(5);
+    let second = Arc::clone(&first);
+    let weak = Arc::downgrade(&first);
+    println!("{} {}", Arc::strong_count(&first), Arc::ptr_eq(&first, &second));
+    println!("{:?} {:?}", weak.upgrade(), Arc::try_unwrap(first));
+    println!("{:?} {:?}", Arc::try_unwrap(second), weak.upgrade());
+
+    // reference: arc.change
+    let mut items = Arc::new(vec![1]);
+    let copy = Arc::clone(&items);
+    print!("{} {} ", Arc::get_mut(&mut items).is_none(), Arc::get_mut(&mut Arc::new(1)).is_some());
+    Arc::make_mut(&mut items).push(2);
+    println!("{:?} {:?}", items, copy);
+    let weak = Arc::downgrade(&items);
+    print!("{} ", Arc::get_mut(&mut items).is_none());
+    Arc::make_mut(&mut items).push(3);
+    println!("{:?} {:?}", items, weak.upgrade());
+}
+
+fn main() {
+    starting();
+    scopes();
+    sending();
+    locks();
+    waiting();
+    once();
+    locals();
+    channels();
+    atomics();
+    sharing();
+
+    // reference: thread.detach
+    let (ask, asked) = mpsc::channel::<()>();
+    let (sender, receiver) = mpsc::channel();
+    drop(thread::spawn(move || {
+        asked.recv().unwrap();
+        sender.send("still running").unwrap();
+    }));
+    ask.send(()).unwrap();
+    println!("{}", receiver.recv().unwrap());
+    thread::spawn(|| {
+        loop {
+            thread::park();
+        }
+    });
+    println!("the end");
+}

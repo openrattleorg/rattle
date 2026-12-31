@@ -1,0 +1,62 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![conditional]
+
+//! The path of an open file. It can change as soon as the call returns.
+
+use std::fs::File;
+use std::path::PathBuf;
+
+/// Ask the kernel about this handle, even if a different file now has the original name.
+#[cfg(windows)]
+pub fn of_file(file: &File) -> Option<PathBuf> {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Write the final path of a Windows handle or report the buffer size needed.
+        fn GetFinalPathNameByHandleW(handle: *mut c_void, path: *mut u16, size: u32, flags: u32) -> u32;
+    }
+
+    // The default flags give the same form as canonicalize on Windows.
+    let mut path = vec![0u16; 512];
+    loop {
+        let size = u32::try_from(path.len()).ok()?;
+        // SAFETY: file keeps the handle open. The buffer holds size writable UTF-16 units.
+        // The call keeps neither the pointer nor the handle.
+        let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), size, 0) };
+        if len == 0 || len == size || len > 32768 {
+            return None;
+        }
+        if len < size {
+            return Some(OsString::from_wide(&path[..len as usize]).into());
+        }
+        // An insufficient buffer returns the required size including the terminator.
+        path.resize(len as usize, 0);
+    }
+}
+
+/// Ask macOS for the current path of the open file descriptor.
+#[cfg(target_os = "macos")]
+pub fn of_file(file: &File) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+
+    unsafe extern "C" {
+        /// Pass a command and its argument to the file descriptor.
+        fn fcntl(fd: i32, command: i32, ...) -> i32;
+    }
+    const F_GETPATH: i32 = 50;
+    const PATH_MAX: usize = 1024;
+    let mut path = [0u8; PATH_MAX];
+    // SAFETY: file keeps the descriptor open. F_GETPATH writes a terminated path
+    // into PATH_MAX writable bytes and does not keep the pointer.
+    if unsafe { fcntl(file.as_raw_fd(), F_GETPATH, path.as_mut_ptr()) } == -1 {
+        return None;
+    }
+    let end = path.iter().position(|&b| b == 0)?;
+    Some(OsStr::from_bytes(&path[..end]).into())
+}

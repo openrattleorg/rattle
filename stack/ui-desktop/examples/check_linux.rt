@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+//! Drives the shared desktop bridge from a real Linux view. test.py supplies the input.
+
+use ui::element::{Element, Node};
+use ui_desktop::{Config, this};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+
+mod check_linux {
+    pub(super) mod alert;
+}
+use check_linux::alert;
+
+struct Check;
+
+struct State {
+    count: u32,
+    auto_quit: bool,
+    origin: String,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        println!("dropped");
+    }
+}
+
+fn node(tag: &str, attrs: &[(&str, &str)], children: Vec<Element>) -> Element {
+    let mut node = Node::new(tag).unwrap();
+    for &(name, value) in attrs {
+        node = node.attr(name, value).unwrap();
+    }
+    for child in children {
+        node = node.child(child).unwrap();
+    }
+    Element::node(node)
+}
+
+impl App for Check {
+    type State = State;
+    type Msg = ();
+
+    fn update(_: &mut State, _: (), _: &mut Outbox<()>) {}
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+
+    fn on_event(state: &mut State, name: &str, event: Event<'_>, control: &mut Control, _: &mut Outbox<()>) {
+        let window = this().unwrap();
+        match (name, event) {
+            ("ready", _) => {
+                println!("ready");
+                window.set_title("Linux desktop ready");
+                if state.auto_quit {
+                    ui_desktop::quit();
+                }
+            }
+            ("count", _) => {
+                state.count += 1;
+                println!("count {}", state.count);
+            }
+            ("painted", _) => window.set_title("Linux desktop counted"),
+            ("submit", Event::Submit) => control.prevent_default(),
+            ("canceled", _) => {
+                println!("canceled");
+                window.set_title("Linux desktop canceled");
+            }
+            ("type", Event::Input { value: "hello" }) => {
+                println!("typed hello");
+                window.set_title("Linux desktop typed");
+            }
+            ("denied", _) => window.set_title("Linux desktop checked navigation"),
+            ("close", _) => println!("window manager close"),
+            ("quit", _) => {
+                println!("quit");
+                ui_desktop::quit();
+            }
+            _ => {}
+        }
+    }
+
+    fn view(state: &State) -> Element {
+        let link = format!("{}/clicked", state.origin);
+        node("main", &[
+            ("data-on-fixture-ready", "ready"), ("data-on-fixture-painted", "painted"),
+            ("data-on-fixture-canceled", "canceled"), ("data-on-fixture-denied", "denied"),
+            ("data-on-window-close", "close"),
+        ], vec![
+            node("button", &[("id", "count"), ("data-on-click", "count")],
+                 vec![Element::text(&format!("Count {}", state.count))]),
+            node("form", &[("data-on-submit", "submit"), ("action", "/unexpected-form")], vec![
+                node("button", &[("id", "submit")], vec![Element::text("Submit")]),
+            ]),
+            node("input", &[("id", "entry"), ("data-on-input", "type"), ("aria-label", "Type here")], vec![]),
+            node("button", &[("id", "deny"), ("data-origin", &state.origin)], vec![Element::text("Try navigation")]),
+            node("a", &[("id", "link"), ("href", &link), ("target", "_blank")], vec![Element::text("Open link")]),
+            node("button", &[("id", "quit"), ("data-on-click", "quit")], vec![Element::text("Quit")]),
+        ])
+    }
+}
+
+const HEAD: &str = r##"
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  button, input, a { position: absolute; left: 10px; width: 180px; height: 24px; box-sizing: border-box; }
+  #count { top: 10px; } #submit { top: 45px; } #entry { top: 80px; }
+  #deny { top: 115px; } #link { top: 150px; } #quit { top: 185px; }
+</style>
+<script>
+addEventListener("DOMContentLoaded", () => {
+    const report = name => globalThis.__app("fixture-" + name, {}, false);
+    const count = document.querySelector("#count");
+    new MutationObserver(() => {
+        if (count.textContent === "Count 1") report("painted");
+    }).observe(count, {childList: true, subtree: true, characterData: true});
+    addEventListener("submit", event => {
+        if (event.defaultPrevented) report("canceled");
+    });
+    document.querySelector("#deny").addEventListener("click", async event => {
+        const origin = event.currentTarget.dataset.origin;
+        const frame = document.createElement("iframe");
+        frame.hidden = true;
+        frame.src = origin + "/denied-frame";
+        document.body.append(frame);
+        window.open(origin + "/denied-popup");
+        location.assign(origin + "/denied-top");
+        const reply = await fetch("/fixture");
+        if (reply.ok && await reply.text() === "still here") report("denied");
+    });
+    report("ready");
+}, {once: true});
+</script>
+"##;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let origin = args.next().unwrap_or_default();
+    if origin == "--alert" {
+        alert::run();
+        return;
+    }
+    let auto_quit = args.next().as_deref() == Some("--auto-quit");
+    let config = Config::new("Linux desktop loading").size(340.0, 240.0).head(HEAD)
+        .asset("/fixture", "text/plain", b"still here");
+    ui_desktop::run::<Check>(&config, move || State { count: 0, auto_quit, origin: origin.clone() }).unwrap();
+    println!("returned");
+}

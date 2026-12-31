@@ -58,6 +58,9 @@ live.load(doc, get, win, at).then((done) => console.log(JSON.stringify({ done, e
 """
 
 
+TABLES = "https://raw.githubusercontent.com/openrattleorg/stats/main/tables"  # where the stats job puts them
+
+
 def tables(as_of=NEW, note="native"):
     d = {"legend": {"yes": ["Y", "Works"]}, "grids": [{"id": "g", "title": "Runs", "columns": ["A"], "rows": [
         {"capability": "x <b>", "cells": [["yes", note, 15, "4 of 8 features"]]}]}]}
@@ -82,7 +85,7 @@ class LiveTables(unittest.TestCase):
         self.assertEqual((got["attrs"]["data-tables"], got["attrs"]["data-as-of"]), (file["tables"], NEW))
         self.assertEqual(got["events"], ["resize"])  # fit.js fits them to the window: nothing scrolls sideways
         self.assertEqual(got["scrolls"], [65])  # the heading above the window's top stays where it was
-        self.assertEqual(got["asked"], [{"url": f"{sm.PICTURES}/tables.json",
+        self.assertEqual(got["asked"], [{"url": f"{TABLES}/tables.json",
                                          "init": {"credentials": "omit", "referrerPolicy": "no-referrer"}}])
 
     def test_the_table_beside_the_original_rattle_has_its_own_file_and_box(self):
@@ -90,7 +93,7 @@ class LiveTables(unittest.TestCase):
         got = self.load({"version": 1, "as_of": NEW, "tables": sm.digest(block), "nodes": sm.Tree(block).nodes}, box="#original-table")
         self.assertTrue(got["done"])
         self.assertEqual(got["nodes"], sm.Tree(block).nodes)
-        self.assertEqual(got["asked"][0]["url"], f"{sm.PICTURES}/original.json")
+        self.assertEqual(got["asked"][0]["url"], f"{TABLES}/original.json")
 
     def test_the_page_keeps_its_tables_when_the_file_is_not_newer_or_fails(self):
         for job in ({"file": tables(OLD)}, {"file": tables("2026-12-21T01:00:00Z")}, {"file": tables(), "has": tables()["tables"]},
@@ -123,7 +126,7 @@ class LiveTables(unittest.TestCase):
         self.assertRegex(page, r'<script src="/live-tables\.js\?v=[0-9a-f]{10}" defer></script>')
         self.assertNotIn("<table class=\"support", page)  # the build writes them, so nobody commits an old copy
         build = (ROOT / ".github/scripts/build_site.sh").read_text(encoding="utf-8")
-        self.assertIn('support_matrix.py --page "$out/index.html" --source "$data" --as-of "$as_of"', build)
+        self.assertIn('support_matrix.py" --page "$out/index.html" --source "$data" --as-of "$as_of"', build)
 
 
 if __name__ == "__main__":

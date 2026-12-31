@@ -1,20 +1,17 @@
 """Make the support tables from site/support.json and FUNCTIONALITY-CHECKLIST.yaml.
 
-One source, two readers, the same tables. The site has every table as real text
-(selectable, searchable, read by screen readers). The README shows the same
-tables drawn by table_svg.py, because GitHub puts a sideways scroll bar under a
-wide text table and the owner wants none; each drawing links to its text on the
-site. Both have the same titles, columns, rows and order (the owner, 22 Dec
-2026: "make sure tables on github and website is same!"): a drawing is never
-turned on its side, and a table with many columns gets smaller letters.
+One source, two readers, the same tables, as real text on both: selectable,
+searchable, translatable and read by screen readers. Both have the same titles,
+columns, rows and order (the owner, 22 Dec 2026: "make sure tables on github and
+website is same!"). The README's tables were drawings until the owner lifted the
+ban on sideways scrolling (31 Dec 2026: "we need github readme to be text, so it
+can be translated and indexed properly").
 
-Nobody has to redraw anything when a feature is done. A pull request that sets
-a checklist row to Yes is enough: the stats job (tools/site-stats) runs this
-with --publish on main about every six minutes and commits the drawings and
-tables.json to openrattleorg/stats. The README shows the drawings from there,
-site/live-tables.js puts tables.json into the page, and build_site.sh writes
-the same tables into the page it builds. So neither the README nor the page in
-this repository holds a count, and neither changes when a row does.
+The page is kept current by itself: the stats job (tools/site-stats) runs this
+with --publish on main about every six minutes, site/live-tables.js puts
+tables.json into the page, and build_site.sh writes the same tables into the
+page it builds. The README and its translations hold the counts of their last
+refresh: run this with no argument to fill every marked table anew.
 
 No table is folded away behind a click, on either. Each grid is ONE table with
 every row and column in it, like a spreadsheet, at every width: its columns are
@@ -35,12 +32,17 @@ One more table stands apart, in its own section and block (the owner, 23 Dec
 2026: "a seperate table, dont merge into existing one and cause confusion"): how
 much of the checklist Anthropic's Rattle had, by each row's origin, next to ours.
 
-Usage: support_matrix.py                       rewrite the README's blocks
-       support_matrix.py --check               fail if one of them is stale
+Usage: support_matrix.py                       fill the tables of the README and its translations
+       support_matrix.py --forks FILE          also take the fork table from the stats repository's README.md
+       support_matrix.py --check               fail if a marked table has no source
        support_matrix.py --page FILE --as-of T [--source DIR]   put the tables into a built page
-       support_matrix.py --publish DIR --as-of T                write DIR/tables/
+       support_matrix.py --publish DIR --as-of T                write DIR/tables/*.json
 T is the date of the commit the tables are made from, as 2026-12-22T02:00:00Z.
 """
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import argparse
 import hashlib
 import html
@@ -51,7 +53,6 @@ import sys
 from pathlib import Path
 
 import functionality_checklist
-import table_svg
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = "site/support.json"
@@ -60,16 +61,11 @@ START, END = "<!-- support:start -->", "<!-- support:end -->"
 ORIGINAL = "<!-- original:start -->", "<!-- original:end -->"  # a table of its own, in a section of its own
 NOT_PLANNED = "Not planned"
 NOT_APPLICABLE = "n/a"
-PICTURES = "https://raw.githubusercontent.com/openrattleorg/stats/main/tables"  # where the stats job puts the drawings
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 PAGE = "https://openrattle.org/"
-DENSE = 6  # a drawn grid with more columns than this gets smaller letters
-# The widths of the drawn columns, for each kind of table made from the checklist.
-WIDTHS = {"platforms": [170] + [90] * 7, "list": [272, 112, 256, 94, 66], "areas": [320, 160, 160, 160], "original": [320, 240, 240]}
 BLOB = "https://github.com/openrattleorg/rattle/blob/main/"
 WORDS = {"no": "Not planned", "na": "n/a"}  # everything else shows its count: 2/2, 25/150, 0/2
 PARTS = {"yes": "Done", "dev": "In development", "no": "Not planned"}  # a list's tables
-UNITS = ("features", "checks", "checkpoints")
 TOTALS = "How much works, counted"  # the first of a platforms grid's tables
 EMPTY = "Nothing here right now"  # a list always has its first two tables, so a finished feature never renames one
 DESKTOP, MOBILE = 261, 262  # the issues of the native renderers
@@ -247,19 +243,30 @@ def prose(text):
     return html.escape(text, quote=False).replace("*", "\\*").replace("_", "\\_")
 
 
-def small(count):
-    """A count for a drawing: ("2/3", "checkpoints"), the unit in small letters under it."""
-    unit = next((u for u in UNITS if count.endswith(" " + u)), "")
-    return (count.removesuffix(" " + unit), unit) if unit else (count, "")
+def marked(name, body):
+    """A table of the README between its own two comments, so a translated page can take the new one in its place."""
+    return f"<!-- table:{name} -->\n\n{body}\n\n<!-- /table -->"
 
 
-def picture(files, name, title, heads, rows, widths=None, anchor="support", dense=False):
-    """Draw one table into files and return the README's line for it: the drawing, linked to its text on the site."""
-    path = f"{name}.svg"
-    if path in files:
+def markdown(files, name, heads, rows, icons):
+    """Put one table into files and return it: real Markdown, so it can be searched, translated and read aloud."""
+    if name in files:
         raise ValueError(f"two tables are called {name}")
-    files[path] = table_svg.draw(title, heads, rows, widths, dense)
-    return f"[![{prose(f'Table: {title}; click for the text version.')}]({PICTURES}/{path})]({PAGE}#{anchor})"
+
+    def cell(state, text, under):
+        return prose(" ".join(w for w in (icons.get(state, ""), text, under) if w)).replace("|", "\\|")
+
+    lines = ["| " + " | ".join(cell("", h, "") or " " for h in heads) + " |", "|" + "---|" * len(heads)]
+    for row in rows:
+        if len(row) != len(heads):
+            raise ValueError(f"{name}: a row with {len(row)} cells under {len(heads)} headings")
+        lines.append("| " + " | ".join(cell(*c) for c in row) + " |")
+    files[name] = marked(name, "\n".join(lines))
+    return files[name]
+
+
+def icons_of(legend):
+    return {state: icon for state, (icon, _) in legend.items()}
 
 
 def made_grid(data, grid, fmt, files):
@@ -271,10 +278,10 @@ def made_grid(data, grid, fmt, files):
         return f'<a href="{html.escape(address)}">{text}</a>' if page else text
 
     def words(text):
-        return html.escape(text) if page else text  # table_svg escapes what it draws
+        return html.escape(text) if page else text  # markdown() escapes each cell
 
     def sign(name):
-        return f"{legend[name][0]} " if page else ""  # a drawing has its own dots
+        return f"{legend[name][0]} " if page else ""  # markdown() puts it before the cell
 
     def state(name, issue, text):
         text = sign(name) + text
@@ -352,9 +359,8 @@ def made_grid(data, grid, fmt, files):
     for tag, (part, part_lines) in zip(tags, parts):
         if part:
             out += ["", f"**{prose(part)}**"]
-        rows = [[("", name, ""), *((c[2:], *small(t)) if c.startswith("s-") else ("", t, "") for c, t in cells)] for name, cells in part_lines]
-        out += ["", picture(files, tag, f"{grid['title']}, {part}" if part else grid["title"], [first, *columns], rows,
-                            WIDTHS[grid["kind"]], tag if part else "support")]
+        rows = [[("", name, ""), *((c[2:], t, "") if c.startswith("s-") else ("", t, "") for c, t in cells)] for name, cells in part_lines]
+        out += ["", markdown(files, tag, [first, *columns], rows, icons_of(legend))]
         if part in notes:
             out += ["", notes[part]]
     return out
@@ -457,17 +463,14 @@ def cell_text(legend, cell):
     return f'<a href="{ISSUES}{issue}">{text}</a>' if issue else text
 
 
-def drawn_grid(files, grid):
-    """A hand-made grid as one drawing: the site's table, its columns and rows where the site has them."""
+def text_grid(files, legend, grid):
+    """A hand-made grid as the README's table: the site's columns and rows, in the site's order."""
     def cell(c):
         status, note, _, count = c
-        count, unit = small(count)
-        return (status, count, " · ".join(w for w in (unit, note) if w))
+        return (status, " · ".join(w for w in (count, note) if w), "")
 
-    cols, dense = grid["columns"], len(grid["columns"]) > DENSE
-    widths = [107] + [(table_svg.WIDTH - 107) / len(cols)] * len(cols) if dense else None
     rows = [[("", row["capability"], ""), *map(cell, row["cells"])] for row in grid["rows"]]
-    return picture(files, grid["id"], grid["title"], [grid.get("first", ""), *cols], rows, widths, dense=dense)
+    return markdown(files, grid["id"], [grid.get("first", ""), *grid["columns"]], rows, icons_of(legend))
 
 
 def legend_line(legend, fmt):
@@ -477,7 +480,7 @@ def legend_line(legend, fmt):
 
 
 def render(data, fmt, files=None):
-    """The block between the markers. For the README, the drawings it shows are put in files: path -> SVG."""
+    """The block between the markers. For the README, its tables are put in files too: name -> marked table."""
     legend, files = data["legend"], {} if files is None else files
     out = [START]
     if fmt == "md":
@@ -511,7 +514,7 @@ def render(data, fmt, files=None):
             if note:
                 out.append(note + "</p>")
         else:
-            out += ["", f"**{prose(grid['title'])}**", "", drawn_grid(files, grid)]
+            out += ["", f"**{prose(grid['title'])}**", "", text_grid(files, legend, grid)]
             if grid.get("note"):
                 more = ", ".join(f"[{prose(n)}]({a})" for n, a in links)
                 out += ["", prose(grid["note"]) + (f" Sources: {more}." if links else "")]
@@ -539,20 +542,38 @@ def original_rows(table, rows):
 
 
 def original(data, fmt, files=None):
-    """The block that compares Anthropic's Rattle with this fork: text for the page, a drawing for the README."""
+    """The block that compares Anthropic's Rattle with this fork, for the page or for the README."""
     table, files = data["original"], {} if files is None else files
     heads = ["Part", *table["columns"]]
     rows = [*original_rows(table, data["checklist"]), *table["facts"]]
     start, end = ORIGINAL
     if fmt == "md":
-        drawn = [[("", name, ""), *(("", *small(words)) for words in cells)] for name, *cells in rows]
-        return "\n".join([start, "", picture(files, "original", table["title"], heads, drawn, WIDTHS["original"], "original"),
-                          "", prose(table["note"]), "", end])
+        cells_of = [[("", name, ""), *(("", words, "") for words in cells)] for name, *cells in rows]
+        return "\n".join([start, "", markdown(files, "original", heads, cells_of, {}), "", prose(table["note"]), "", end])
     out = [start, '<div class="scroll"><table class="support by-original">',
            "<thead><tr>" + "".join(f'<th scope="col">{html.escape(h)}</th>' for h in heads) + "</tr></thead><tbody>"]
     for name, *cells in rows:
         out.append(f'<tr><th scope="row">{html.escape(name)}</th>' + "".join(f"<td>{html.escape(c)}</td>" for c in cells) + "</tr>")
     return "\n".join([*out, "</tbody></table></div>", f'<p class="note">{html.escape(table["note"])}</p>', end])
+
+
+TRANSLATED = "docs/i18n/README.*.md"
+TABLE = re.compile(r"<!-- table:([a-z0-9-]+) -->.*?<!-- /table -->", re.S)
+
+
+def refill(text, tables):
+    """text with every marked table filled anew; a translated page keeps its own words around them."""
+    return TABLE.sub(lambda m: tables.get(m[1], m[0]), text)
+
+
+def fork_rows(stats):
+    """The fork table of the stats repository's README.md, as the README holds it."""
+    lines = stats.split("\n")
+    start = next((i for i, line in enumerate(lines) if line.startswith("| Fork |")), None)
+    if start is None:
+        raise ValueError("the file holds no fork table")
+    end = next((i for i in range(start, len(lines)) if not lines[i].startswith("|")), len(lines))
+    return marked("forks", "\n".join(lines[start:end]))
 
 
 def splice(text, block, marks=(START, END)):
@@ -611,10 +632,8 @@ class Tree(html.parser.HTMLParser):
 
 
 def publish(data, folder, as_of):
-    """Write tables.json, original.json and every drawing into folder, and remove the drawings no table uses any more."""
+    """Write tables.json and original.json into folder, and remove what else is in it."""
     blocks, files = {"tables.json": render(data, "html"), "original.json": original(data, "html")}, {}
-    render(data, "md", files)
-    original(data, "md", files)
     for name, block in blocks.items():
         old, date = folder / name, as_of
         if old.exists():
@@ -636,6 +655,7 @@ def main(argv):
     ask.add_argument("--check", action="store_true")
     ask.add_argument("--page", type=Path)
     ask.add_argument("--publish", type=Path)
+    ask.add_argument("--forks", type=Path)
     ask.add_argument("--as-of", default="")
     ask.add_argument("--source", type=Path, default=ROOT, help="a folder with the two data files, if not this checkout")
     args = ask.parse_args(argv)
@@ -647,14 +667,30 @@ def main(argv):
         return 0
     path = args.page or ROOT / "README.md"
     old = path.read_text(encoding="utf-8")
-    new = splice(old, page_block(data, args.as_of) if args.page else render(data, "md"))
-    new = splice(new, boxed(original(data, "html"), ORIGINAL, "original-table", args.as_of) if args.page else original(data, "md"), ORIGINAL)
+    tables = {}
+    new = splice(old, page_block(data, args.as_of) if args.page else render(data, "md", tables))
+    new = splice(new, boxed(original(data, "html"), ORIGINAL, "original-table", args.as_of) if args.page else original(data, "md", tables), ORIGINAL)
+    if args.forks and not args.page:
+        tables["forks"] = fork_rows(args.forks.read_text(encoding="utf-8"))
+        new = refill(new, tables)
+    others = [] if args.page else sorted(ROOT.glob(TRANSLATED))
     if args.check:
-        if new != old:
-            print("::error file=README.md::the support tables differ from site/support.json; run .github/scripts/support_matrix.py")
-        return int(new != old)
+        # The counts on a README are those of its last refresh: a pull request that finishes a row does not
+        # have to rewrite a hundred pages. What it must not leave is a table that nothing fills.
+        bad = 0
+        for page in [path, *others]:
+            unknown = sorted(set(TABLE.findall(page.read_text(encoding="utf-8"))) - set(tables) - {"forks"})
+            if unknown:
+                print(f"::error file={page.relative_to(ROOT)}::no table is called {', '.join(unknown)}; run .github/scripts/support_matrix.py")
+                bad = 1
+        return bad
     if new != old:
         path.write_text(new, encoding="utf-8")
+    for page in others:
+        was = page.read_text(encoding="utf-8")
+        now = refill(was, tables)
+        if now != was:
+            page.write_text(now, encoding="utf-8")
     return 0
 
 

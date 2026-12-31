@@ -53,7 +53,7 @@ for script in incremental sessions entries; do
     test_script "$script"
     test_script "$script" --baseline
 done
-for script in by_item few_files kernel_calls libc macro_modules num_bigint pointers serde_json unwinding unwinding_paths unwinding_size unwinding_std unwinding_turns; do
+for script in analysis by_item few_files joined_objects kernel_calls libc macro_modules num_bigint pointers serde_json unwinding unwinding_paths unwinding_size unwinding_std unwinding_turns; do
     test_script "$script"
 done
 echo "$passed of $((passed + ${#failed[@]})) scripts passed"

@@ -64,7 +64,7 @@ class LandQueue(unittest.TestCase):
         pulls = [pull(1, isDraft=True), pull(2, headRefOid="b" * 40, author={"login": queue.OWNER}),
                  pull(3, headRefOid="c" * 40, author={"login": queue.OWNER}), pull(4), pull(5), pull(6)]
         clone = FakeClone(unproved=[4], refused=[5])
-        rows = queue.one_pass(pulls, clone, checks, land=True)
+        rows = queue.one_pass(pulls, clone, checks, land=True, file_list=lambda number: [])
         self.assertEqual(clone.landed, [6])
         self.assertEqual([state.split(":")[0] for *_, state in rows],
                          ["parked", "unread", "ci", "proofs", "not landed", "LANDED"])
@@ -73,6 +73,41 @@ class LandQueue(unittest.TestCase):
         clone = FakeClone()
         self.assertEqual(queue.one_pass([pull()], clone, lambda head: GREEN)[0][2], "ready")
         self.assertEqual(clone.landed, [])
+
+    def test_an_unfinished_landing_gate_stops_before_the_serial_landing(self):
+        runs = GREEN + [check(queue.red_runs.LANDING, None, status="in_progress")]
+        clone = FakeClone()
+        rows = queue.one_pass([pull()], clone, lambda head: runs, land=True,
+                              file_list=lambda number: [{"filename": "antt/src/a.rt"}])
+        self.assertTrue(rows[0][2].startswith("landing:"))
+        self.assertEqual(clone.landed, [])
+
+    def test_an_antt_rename_keeps_the_landing_hold_through_its_old_path(self):
+        runs = GREEN + [check(queue.red_runs.LANDING, None, status="in_progress")]
+        clone = FakeClone()
+        files = [{"filename": "antt/docs/a.rt", "previous_filename": "antt/src/a.rt"}]
+        rows = queue.one_pass([pull()], clone, lambda head: runs, land=True, file_list=lambda number: files)
+        self.assertTrue(rows[0][2].startswith("landing:"))
+        self.assertEqual(clone.landed, [])
+
+    def test_a_landing_check_outside_the_scope_does_not_hold_the_queue(self):
+        runs = [check("ci-ok"), check(queue.red_runs.LANDING, "failure")]
+        clone = FakeClone()
+        rows = queue.one_pass([pull()], clone, lambda head: runs, land=True,
+                              file_list=lambda number: [{"filename": "docs/a.md"}])
+        self.assertEqual(rows[0][2], "LANDED")
+        self.assertEqual(clone.landed, [1])
+
+    def test_changed_files_keeps_both_names(self):
+        asked = []
+
+        def ask(*args):
+            asked.append(args)
+            return json.dumps([[{"filename": "antt/docs/a.rt", "previous_filename": "antt/src/a.rt"}]])
+
+        got = queue.changed_files(7, ask=ask)
+        self.assertEqual(got[0]["previous_filename"], "antt/src/a.rt")
+        self.assertTrue(asked[0][-1].endswith("/pulls/7/files?per_page=100"))
 
     def test_a_missing_proof_is_named_without_land_and_not_started(self):
         said, started = self.proofs(start=False)
@@ -122,7 +157,8 @@ class LandQueue(unittest.TestCase):
                 raise subprocess.TimeoutExpired(command, limit)
             return subprocess.CompletedProcess(command, int("deploy" in command[-1] and not publishes), "")
         clone.run, clone.proofs, clone.recover = run, lambda pull, start: None, lambda: None
-        return queue.one_pass([pull()], clone, lambda head: GREEN, land=True), limits, ran
+        return queue.one_pass([pull()], clone, lambda head: GREEN, land=True,
+                              file_list=lambda number: []), limits, ran
 
     def test_a_landing_stopped_after_its_merge_still_publishes_the_site(self):
         rows, _, ran = self.stopped_landing("MERGED")
@@ -198,6 +234,9 @@ class LandQueue(unittest.TestCase):
         self.assertIsNone(queue.waits_for_ci([check("ci-ok"), check("trusted-base", "failure", 2)]))
         self.assertIn("ci-ok", queue.waits_for_ci([check("tests")]))
         self.assertIn("ci-ok", queue.waits_for_ci([check("ci-ok", app=1)]))  # another app's word counts for nothing
+
+    def test_a_landing_failure_is_left_to_the_path_check(self):
+        self.assertIsNone(queue.waits_for_ci([check("ci-ok"), check(queue.red_runs.LANDING, "failure")]))
 
     def test_a_check_that_neither_passed_nor_failed_by_name_is_red(self):
         for conclusion in ("startup_failure", "action_required", "stale", "cancelled", "timed_out"):

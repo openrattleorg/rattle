@@ -313,7 +313,15 @@ impl Call<'_, '_, '_> {
         let divides = matches!(op, K::Div | K::Mod);
         if divides {
             let by = of(self, b, false)?;
-            if self.numeral(by).is_none_or(Int::is_zero) {
+            // (by 0 it is worked out of a numeral alone: of another number no theorem of the kit says so in one step)
+            let whole = match self.numeral(by) {
+                Some(n) if n.is_zero() => {
+                    let of = of(self, a, false)?;
+                    self.numeral(of).is_none()
+                }
+                by => by.is_none(),
+            };
+            if whole {
                 return Ok(self.at(cx, v, Is::Op(op, a, b), None));
             }
         }
@@ -343,7 +351,7 @@ impl Call<'_, '_, '_> {
         }
     }
 
-    /// The divisor is not 0.
+    /// What the operation comes to at two numerals. As in `Prim.Native.Nat`, `n / 0` is 0 and `n % 0` is `n`.
     pub fn worked_out(&mut self, op: K, a: &Int, b: &Int) -> Int {
         match op {
             K::Mul | K::Div | K::Mod => self.pays_for(a, b),
@@ -353,6 +361,8 @@ impl Call<'_, '_, '_> {
             K::Add => a + b,
             K::Mul => a * b,
             K::Sub => (a - b).max(Int::ZERO),
+            K::Div if b.is_zero() => Int::ZERO,
+            K::Mod if b.is_zero() => a.clone(),
             K::Div => a.div_floor(b),
             K::Mod => a.rem_euclid(b),
             K::Min => a.min(b).clone(),
@@ -410,7 +420,6 @@ impl Call<'_, '_, '_> {
                     Shape::Pred(a) => self.atoms_in(a, true, found),
                     Shape::Op(K::Div | K::Mod, a, by) => {
                         self.atoms_in(by, true, found) | self.atoms_in(a, true, found)
-                            || self.tc.m.force(by) == Val::nat(0)
                     }
                     Shape::Op(_, a, b) => {
                         self.atoms_in(a, true, found) | self.atoms_in(b, true, found)

@@ -1,0 +1,44 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A `VecDeque` wraps around and grows in an arena until that is full, and keeps its order.
+
+#![total]
+
+use arena::Arena;
+use std::alloc::{Allocator, Global};
+use std::collections::VecDeque;
+
+/// Takes the first element, and puts another one after the last.
+fn turn<A: Allocator>(queue: &mut VecDeque<u8, A>, number: u8) -> u8
+    requires { queue.old ≡ [] → ⊥ }
+    ensures { result ∷ queue.new ≡ queue.old ++ number ∷ [] }
+{
+    let first = queue.pop_front().unwrap();
+    queue.push_back(number);
+    first
+}
+
+fn main() -> u8 {
+    let Ok(arena) = Arena::new_in(24, Global) else { return 1 };
+    let mut queue = VecDeque::with_capacity_in(4, &*arena);
+    queue.push_back(1);
+    queue.push_back(2);
+    queue.push_back(3);
+    queue.push_back(4);
+    if turn(&mut queue, 5) != 1 {
+        return 2;
+    }
+
+    // The values wrap around in a full block, which now grows.
+    queue.push_back(42);
+    let Err(_) = queue.try_reserve(64) else { return 3 };
+    let copy = queue.clone();
+    if copy.len() != 5 || copy != queue {
+        return 4;
+    }
+    if queue.pop_front() != Some(2) {
+        return 5;
+    }
+    queue.pop_back().unwrap_or(6)
+}

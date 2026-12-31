@@ -103,6 +103,35 @@ jobs:
           # A PR opened with GITHUB_TOKEN starts no workflows. Start the gate on
           # the branch by hand, so its checks show on the PR.
           gh workflow run antt.yml --ref upstream-sync
+          # The landing gate is required for AnTT code through trusted-base.
+          git diff -z --no-renames --name-only main upstream-sync > "$RUNNER_TEMP/landing-paths"
+          set +e
+          python3 -c '
+          import sys
+          sys.path.insert(0, ".github/scripts")
+          from red_runs import needs_landing
+          try:
+            paths = [p.decode("utf-8", "surrogateescape") for p in open(sys.argv[1], "rb").read().split(b"\0") if p]
+            raise SystemExit(0 if needs_landing(paths) else 1)
+          except SystemExit:
+            raise
+          except Exception as error:
+            print(f"landing selector failed: {error}", file=sys.stderr)
+            raise SystemExit(2)
+          ' "$RUNNER_TEMP/landing-paths"
+          landing_status=$?
+          set -e
+          if [ "$landing_status" -eq 2 ]; then
+            echo "error: could not decide whether landing is required" >&2
+            exit 1
+          fi
+          landing_failed=0
+          if [ "$landing_status" -eq 0 ]; then
+            if ! gh workflow run landing.yml --ref upstream-sync; then
+              landing_failed=1
+              echo "error: landing dispatch failed; start landing on the sync head" >&2
+            fi
+          fi
 
           # Which trusted-base paths upstream changes, judged by main's own
           # script and CODEOWNERS, for the PR's Soundness section.
@@ -141,8 +170,10 @@ jobs:
             # The organization may not let Actions open pull requests. Then a maintainer opens it in one click.
             echo "Open the pull request: https://github.com/${GITHUB_REPOSITORY}/compare/main...upstream-sync?expand=1" >> "$body"
             tell "Upstream has new commits" "$body"
+            [ "$landing_failed" -eq 0 ] || exit 1
             exit 0
           fi
           # Like the gate above, the trusted-base check would not start on its own.
           number=$(gh pr view upstream-sync --json number --jq .number)
           gh workflow run trusted-base.yml --ref upstream-sync -f pr="$number"
+          [ "$landing_failed" -eq 0 ] || exit 1

@@ -12,6 +12,7 @@ pub enum Lint {
     UnusedMustUse,
     DeadCode,
     Deprecated,
+    WhileTrue,
     UnfulfilledExpectation,
     UnusedParens,
     UnreachableCode,
@@ -41,6 +42,7 @@ impl Lint {
             Lint::UnusedMustUse => "unused_must_use",
             Lint::DeadCode => "dead_code",
             Lint::Deprecated => "deprecated",
+            Lint::WhileTrue => "while_true",
             Lint::UnfulfilledExpectation => "unfulfilled_lint_expectations",
             Lint::UnusedParens => "unused_parens",
             Lint::UnreachableCode => "unreachable_code",
@@ -258,6 +260,30 @@ pub fn token_from(text: &str, position: usize) -> (usize, &str) {
     }
 }
 
+/// Like [`token_from`], and in `.rs` files joins `r#<name>` into one raw-identifier token
+/// (excluding Rust's reserved raw identifiers `self`, `Self`, `crate`, `super`, and `_`).
+#[never_panics]
+pub fn token_from_in(text: &str, position: usize, is_rs: bool) -> (usize, &str) {
+    let (start, token) = token_from(text, position);
+    if is_rs
+        && token == "r"
+        && let Some(after_r) = start.checked_add(1)
+        && text.as_bytes().get(after_r) == Some(&b'#')
+        && let Some(name_at) = after_r.checked_add(1)
+        && let (word_start, Some((kind, word))) = syntax::token_after(text, name_at)
+        && word_start == name_at
+        && !matches!(kind, syntax::TokenKind::Quoted | syntax::TokenKind::Number)
+        && !matches!(word, "self" | "Self" | "crate" | "super" | "_")
+        && !word.starts_with("r#")
+        && matches!(word.as_bytes().first(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+        && let Some(end) = name_at.checked_add(word.len())
+        && let Some(raw) = text.get(start..end)
+    {
+        return (start, raw);
+    }
+    (start, token)
+}
+
 /// A `#` is there. In a `cfg_attr` only an `allow` or an `expect` counts, whatever its condition.
 #[never_panics]
 fn attribute_at(text: &str, start: usize, page: usize) -> Option<Attribute<'_>> {
@@ -403,6 +429,7 @@ fn subject_named(word: &str) -> Option<Subject> {
         "unused_must_use" => Some(Subject::One(Lint::UnusedMustUse)),
         "dead_code" => Some(Subject::One(Lint::DeadCode)),
         "deprecated" => Some(Subject::One(Lint::Deprecated)),
+        "while_true" => Some(Subject::One(Lint::WhileTrue)),
         "unfulfilled_lint_expectations" => Some(Subject::One(Lint::UnfulfilledExpectation)),
         "unused_parens" => Some(Subject::One(Lint::UnusedParens)),
         "unreachable_code" => Some(Subject::One(Lint::UnreachableCode)),

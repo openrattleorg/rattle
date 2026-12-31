@@ -32,7 +32,7 @@
 //!   server did and what it never read.
 
 use crate::error::{Error, ServerError};
-use crate::message::{Backend, Column, TxStatus};
+use crate::message::{Backend, Column, Format, TxStatus};
 use crate::row::{Row, Rows};
 
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +105,8 @@ pub struct Exchange {
     closed: usize,
     parsed: bool,
     failed: Option<Stage>,
+    /// The result column format requested in Bind (all columns use this).
+    result_format: Format,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,24 +121,42 @@ pub enum Outcome {
 impl Exchange {
     /// The answer to `Parse, Bind, Describe, Execute, Sync`.
     pub fn new(limits: Limits) -> Exchange {
-        Exchange::after(limits, 0, false)
+        Exchange::after(limits, 0, false, Format::Text)
+    }
+
+    /// The answer to `Parse, Bind, Describe, Execute, Sync`, with the
+    /// requested result column format.
+    pub fn new_with_format(limits: Limits, result_format: Format) -> Exchange {
+        Exchange::after(limits, 0, false, result_format)
     }
 
     /// The answer to `closes` `Close` messages and then `Parse, Bind,
     /// Describe, Execute, Sync`.
     pub fn named(limits: Limits, closes: usize) -> Exchange {
-        Exchange::after(limits, closes, false)
+        Exchange::after(limits, closes, false, Format::Text)
+    }
+
+    /// The answer to `closes` `Close` messages and then `Parse, Bind,
+    /// Describe, Execute, Sync`, with the requested result column format.
+    pub fn named_with_format(limits: Limits, closes: usize, result_format: Format) -> Exchange {
+        Exchange::after(limits, closes, false, result_format)
     }
 
     /// The answer to `closes` `Close` messages and then `Describe` of a kept
     /// statement, `Bind, Execute, Sync`.
     pub fn kept(limits: Limits, closes: usize) -> Exchange {
-        Exchange::after(limits, closes, true)
+        Exchange::after(limits, closes, true, Format::Text)
     }
 
-    fn after(limits: Limits, closes: usize, kept: bool) -> Exchange {
+    /// The answer to `closes` `Close` messages and then `Describe` of a kept
+    /// statement, `Bind, Execute, Sync`, with the requested result column format.
+    pub fn kept_with_format(limits: Limits, closes: usize, result_format: Format) -> Exchange {
+        Exchange::after(limits, closes, true, result_format)
+    }
+
+    fn after(limits: Limits, closes: usize, kept: bool, result_format: Format) -> Exchange {
         let state = if closes > 0 { State::Close } else { Exchange::first(kept) };
-        Exchange { state, limits, columns: Vec::new(), rows: Vec::new(), bytes: 0, tag: String::new(), closes, kept, closed: 0, parsed: false, failed: None }
+        Exchange { state, limits, columns: Vec::new(), rows: Vec::new(), bytes: 0, tag: String::new(), closes, kept, closed: 0, parsed: false, failed: None, result_format }
     }
 
     /// The state after the `CloseComplete`s.
@@ -215,7 +235,12 @@ impl Exchange {
                 }
                 let size: usize = values.iter().map(|v| v.as_ref().map_or(0, Vec::len)).sum();
                 self.bytes = self.bytes.checked_add(size).filter(|&b| b <= self.limits.max_bytes).ok_or(Error::TooLarge("the size of the result"))?;
-                self.rows.push(Row::new(values));
+                // Use the format we requested in Bind. For a reused statement the
+                // Describe(S) row description reports text because Bind has not
+                // selected the result format yet, so the column formats can be stale.
+                let formats = vec![self.result_format; values.len()];
+                let type_oids = self.columns.iter().map(|c| c.type_oid).collect();
+                self.rows.push(Row::with_meta(values, formats, type_oids));
                 State::Rows
             }
             (State::Rows | State::Tag, Backend::CommandComplete(tag)) => {

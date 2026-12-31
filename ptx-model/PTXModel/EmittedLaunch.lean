@@ -49,6 +49,13 @@ private def identifier (s : String) : Bool :=
   | c :: cs => (c.isAlpha || c == '_' || c == '$') &&
     cs.all (fun c => c.isAlphanum || c == '_' || c == '$')
 
+/-- `labelsOf`, when each line that ends in a colon is one valid name and no name comes twice. -/
+def checkedLabels (lines : List String) : Except String (List (String × Nat)) := do
+  let labels := labelsOf lines 0
+  let names := labels.map Prod.fst
+  unless names.all identifier && names.eraseDups.length == names.length do throw "invalid or duplicate label"
+  return labels
+
 private def registerClasses : List (String × String) :=
   [(".pred", "%p"), (".u32", "%r"), (".u64", "%rd"), (".f32", "%f")]
 
@@ -126,9 +133,7 @@ private def readEntry (text entry : String) (args : Array Argument) : Except Str
   let some regs := decls.mapM declaration | throw "unsupported register declaration"
   unless (regs.map Prod.fst).eraseDups.length == regs.length do throw "duplicate register declaration"
   let body := body.drop decls.length
-  let labels := labelsOf body 0
-  let names := labels.map Prod.fst
-  unless names.all identifier && names.eraseDups.length == names.length do throw "invalid or duplicate label"
+  let labels ← checkedLabels body
   let code := body.filter (!·.endsWith ":")
   if code.isEmpty then throw "empty entry body"
   let loads := params.map fun (ty, name) => (s!"ld.param.{ty}", name)

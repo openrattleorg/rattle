@@ -875,29 +875,52 @@ pub fn uri_to_path(uri: &str) -> String {
 }
 
 /// An editor knows a file by the text of its URI, so an absolute path loses its `.`, `..` and empty segments (RFC 3986,
-/// section 5.2.4). The file system is not asked: `/tmp` stays `/tmp` where it is a link.
+/// section 5.2.4). Two leading slashes are kept: POSIX leaves `//` to the system (while three or more still collapse to
+/// `/`), and on Windows `\\host\share\...` or `//host/share/...` puts the host in the URI's authority (RFC 8089 §E.3.2).
+/// The file system is not asked: `/tmp` stays `/tmp` where it is a link.
 pub fn path_to_uri(path: &str) -> String {
-    // (a Windows path `C:\dir\f.antt` is `/C:/dir/f.antt` in a URI)
-    let drive = cfg!(windows)
+    path_to_uri_for(path, cfg!(windows))
+}
+
+pub(crate) fn path_to_uri_for(path: &str, windows: bool) -> String {
+    // (a Windows path `C:\dir\f.antt` is `/C:/dir/f.antt` in a URI, and `\\host\share\f.antt` is `file://host/share/f.antt`)
+    let drive = windows
         && matches!(path.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    let share = windows
+        && matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', c, ..] if *c != b'/' && *c != b'\\');
     let path = &(if drive {
         format!("/{}", path.replace('\\', "/"))
+    } else if share {
+        path.replace('\\', "/")
     } else {
         path.to_owned()
     });
     let mut plain = path.to_owned();
-    if path.starts_with('/') {
-        // Keep the drive and its root slash out of reach of parent segments.
-        let (root, rest) = path.split_at(if drive { 4 } else { 1 });
-        let mut segments = Vec::new();
-        for segment in rest.split('/') {
-            match segment {
-                "" | "." => {}
-                ".." => _ = segments.pop(),
-                _ => segments.push(segment),
-            }
+    if share {
+        // Keep the host (and share name, when present) out of reach of parent segments.
+        let after = &path[2..];
+        if let Some((host, tail)) = after.split_once('/') {
+            let (root, rest) = match tail.split_once('/') {
+                Some((share_name, rest)) if !matches!(share_name, "" | "." | "..") => {
+                    (format!("{host}/{share_name}/"), rest)
+                }
+                _ => (format!("{host}/"), tail),
+            };
+            plain = format!("{root}{}", normalize_segments(rest).join("/"));
+        } else {
+            plain = after.to_owned();
         }
-        plain = format!("{root}{}", segments.join("/"));
+    } else if path.starts_with('/') {
+        // Keep the drive root, or a POSIX leading `//` (exactly two slashes), out of reach of parent segments.
+        let double_slash = !drive && !windows && path.starts_with("//") && !path.starts_with("///");
+        let (root, rest) = path.split_at(if drive {
+            4
+        } else if double_slash {
+            2
+        } else {
+            1
+        });
+        plain = format!("{root}{}", normalize_segments(rest).join("/"));
     }
     let mut s = String::from("file://");
     for b in plain.bytes() {
@@ -908,6 +931,18 @@ pub fn path_to_uri(path: &str) -> String {
         }
     }
     s
+}
+
+fn normalize_segments(rest: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => _ = segments.pop(),
+            _ => segments.push(segment),
+        }
+    }
+    segments
 }
 
 /// The analysis of a document whose front end panicked: one diagnostic, nothing else.

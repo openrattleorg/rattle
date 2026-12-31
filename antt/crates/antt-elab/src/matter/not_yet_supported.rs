@@ -13,7 +13,7 @@ shaped! {
 /// What is found.
 pub enum Finding in NotYetSupported {
     // TODO: join what the readings gave
-    /// antt reads a type more than once, and a tactic's call in it gave two terms. A variable that no text names goes by its place in the patterns.
+    /// antt reads a type more than once, and a tactic's call in it gave two terms. A variable that no text names goes by its place in the patterns. Readings are one term if one term over the names and those places gives each of them.
     CallInATypeGivesTwoTerms = "call-in-a-type-gives-two-terms" { tactic: NamedItem },
     // TODO: bind it in each signature of the block
     /// A parameter that a block of declarations shares (in antt's text, of `mod _`) is the proofs of a cofibration.

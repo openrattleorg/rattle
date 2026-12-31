@@ -115,6 +115,9 @@ impl Exporter {
         if url.target.contains('?') {
             return Err(Error::BadAddress("the address has a query"));
         }
+        if settings.address.contains('#') {
+            return Err(Error::BadAddress("the address has a fragment"));
+        }
         let help = "Log records, spans and metric points that did not reach the monitoring service.";
         let counters = registry.counter_vec("telemetry_dropped_total", help, &["kind"]).map_err(Error::Metric)?;
         let counter = |kind: &str| counters.with(&[kind]).map_err(Error::Metric);

@@ -1,0 +1,205 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The statements of docs/language/traits-and-generics.md that a program can show.
+
+use std::fmt::Display;
+use std::ops::Add;
+
+trait Shape {
+    const SIDES: u32;
+
+    fn area(&self) -> u32;
+
+    // reference: trait.default
+    fn describe(&self) -> String {
+        format!("{} sides, area {}", Self::SIDES, self.area())
+    }
+}
+
+struct Square(u32);
+struct Triangle(u32, u32);
+
+// reference: trait.impl, trait.const
+impl Shape for Square {
+    const SIDES: u32 = 4;
+    fn area(&self) -> u32 {
+        self.0 * self.0
+    }
+}
+
+impl Shape for Triangle {
+    const SIDES: u32 = 3;
+    fn area(&self) -> u32 {
+        self.0 * self.1 / 2
+    }
+    // reference: trait.override
+    fn describe(&self) -> String {
+        String::from("a triangle")
+    }
+}
+
+// reference: generic.bound
+fn total_area<T: Shape>(items: &[T]) -> u32 {
+    let mut sum = 0;
+    for s in items {
+        sum += s.area();
+    }
+    sum
+}
+
+// reference: generic.where
+fn show_all<T>(items: &[T]) -> String
+where
+    T: Display,
+{
+    let mut out = String::new();
+    for x in items {
+        out.push_str(&x.to_string());
+        out.push(';');
+    }
+    out
+}
+
+// reference: generic.struct
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+impl<T: PartialOrd + Copy> Pair<T> {
+    fn larger(&self) -> T {
+        if self.a > self.b {
+            self.a
+        } else {
+            self.b
+        }
+    }
+}
+
+// reference: trait.assoc-type
+trait Container {
+    type Item;
+    fn first(&self) -> Option<Self::Item>;
+}
+
+struct Numbers(Vec<i32>);
+
+impl Container for Numbers {
+    type Item = i32;
+    fn first(&self) -> Option<i32> {
+        self.0.first().copied()
+    }
+}
+
+fn first_or<C: Container>(c: &C, fallback: C::Item) -> C::Item {
+    c.first().unwrap_or(fallback)
+}
+
+// reference: trait.supertrait
+trait Named {
+    fn name(&self) -> String;
+}
+
+trait Greeter: Named {
+    fn greet(&self) -> String {
+        format!("hello, {}", self.name())
+    }
+}
+
+struct Person;
+
+impl Named for Person {
+    fn name(&self) -> String {
+        String::from("Ada")
+    }
+}
+
+impl Greeter for Person {}
+
+// reference: trait.blanket
+trait Loud {
+    fn loud(&self) -> String;
+}
+
+impl<T: Display> Loud for T {
+    fn loud(&self) -> String {
+        self.to_string().to_uppercase()
+    }
+}
+
+// reference: trait.operator
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct V2 {
+    x: i32,
+    y: i32,
+}
+
+impl Add for V2 {
+    type Output = V2;
+    fn add(self, other: V2) -> V2 {
+        V2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+// reference: trait.dyn
+trait Animal {
+    fn sound(&self) -> &'static str;
+}
+
+struct Dog;
+struct Cat;
+
+impl Animal for Dog {
+    fn sound(&self) -> &'static str {
+        "woof"
+    }
+}
+
+impl Animal for Cat {
+    fn sound(&self) -> &'static str {
+        "meow"
+    }
+}
+
+fn chorus(animals: &[Box<dyn Animal>]) -> String {
+    let mut sounds: Vec<&str> = Vec::new();
+    for a in animals {
+        sounds.push(a.sound());
+    }
+    sounds.join(" ")
+}
+
+// reference: generic.impl-trait
+fn evens(limit: u32) -> impl Iterator<Item = u32> {
+    (0..limit).filter(|n| n % 2 == 0)
+}
+
+fn print_it(x: impl Display) -> String {
+    format!("<{}>", x)
+}
+
+// reference: generic.turbofish
+fn zero<T: Default>() -> T {
+    T::default()
+}
+
+fn main() {
+    println!("{}", Square(3).describe());
+    println!("{}", Triangle(4, 5).describe());
+    println!("{}", total_area(&[Square(1), Square(2)]));
+    println!("{}", <Square as Shape>::SIDES);
+    println!("{}", show_all(&[1, 2, 3]));
+    println!("{}", Pair { a: 3, b: 9 }.larger());
+    println!("{}", first_or(&Numbers(vec![]), 7));
+    println!("{}", first_or(&Numbers(vec![4]), 7));
+    println!("{}", Person.greet());
+    println!("{} {}", 42.loud(), "abc".loud());
+    println!("{:?}", V2 { x: 1, y: 2 } + V2 { x: 10, y: 20 });
+    println!("{}", chorus(&[Box::new(Dog), Box::new(Cat)]));
+    let v: Vec<u32> = evens(7).collect();
+    println!("{:?} {}", v, print_it(5));
+    println!("{} {:?}", zero::<i64>(), zero::<String>());
+}

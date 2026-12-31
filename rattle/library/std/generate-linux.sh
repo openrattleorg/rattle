@@ -451,9 +451,47 @@ wrap() {
   write) limit='λ _ number_1 _. call_on "write" number_1' ;;
   esac
 
+  local doc=
+  case $call in
+  getgid) doc='    /// Returns the calling process'\''s real group ID.
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  getegid) doc='    /// Returns the calling process'\''s effective group ID.
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  getresuid) doc='    /// Writes the calling process'\''s real, effective, and saved user IDs into `buffer_1`, `buffer_2`, and `buffer_3` (4 bytes each).
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  getresgid) doc='    /// Writes the calling process'\''s real, effective, and saved group IDs into `buffer_1`, `buffer_2`, and `buffer_3` (4 bytes each).
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  capget) doc='    /// Reads and updates the Linux capability header in `buffer_1` (8 bytes) and capability data in `buffer_2` (24 bytes); prepare the header before the call.
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  lsm_list_modules) doc='    /// Lists active Linux Security Modules into `buffer_1` (128 bytes) and writes the needed size into `buffer_2` (4 bytes, initially `[128, 0, 0, 0]`); `number_3` is flags.
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  lsm_get_self_attr) doc='    /// Gets the calling thread'\''s LSM attribute `number_1` into `buffer_2` (128 bytes) and writes the size into `buffer_3` (4 bytes, initially `[128, 0, 0, 0]`); `number_4` is flags and `number_5` must be 128.
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  statmount) doc='    /// Reads mount information for the request in `bytes_1` (128 bytes) into `buffer_2` (`number_3` bytes); `number_4` is flags and `number_5` must be 128.
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  listmount) doc='    /// Lists mount IDs for the request in `bytes_1` (128 bytes) into `buffer_2` (`number_3` 8-byte entries); `number_4` is flags and `number_5` must be 128.
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  getgroups) doc='    /// Fills `buffer_2` with up to `number_1` supplementary group IDs, 4 bytes each.
+    /// Not supported on Windows; returns `-38` (`ENOSYS`).' ;;
+  getpid) doc='    /// Returns the process ID of the calling process.' ;;
+  gettid) doc='    /// Returns the thread ID of the calling thread.' ;;
+  getppid) doc='    /// Returns the process ID of the parent of the calling process.' ;;
+  getpgrp) doc='    /// Returns the process group ID of the calling process.' ;;
+  getpgid) doc='    /// Returns the process group ID of process `number_1`, or of the calling process when `number_1` is 0.' ;;
+  getsid) doc='    /// Returns the session ID of process `number_1`, or of the calling process when `number_1` is 0.' ;;
+  getpriority) doc='    /// Returns the scheduling priority of the process, process group, or real user selected by `number_1` and `number_2`.
+    /// On success the kernel returns `20 - nice` (1 to 40), not the nice value itself; `number_2` of 0 means the caller for the selected kind.' ;;
+  ioprio_get) doc='    /// Returns the I/O scheduling class and priority of the target selected by `number_1` and `number_2`.
+    /// `number_2` of 0 means the calling thread, process, process group, or user for the selected kind.' ;;
+  sched_getparam) doc='    /// Reads the scheduling parameters of thread `number_1` into `buffer_2`.
+    /// `number_1` of 0 means the calling thread, and `buffer_2` must point to a `sched_param`.' ;;
+  sched_getscheduler) doc='    /// Returns the scheduling policy of thread `number_1`, or of the calling thread when `number_1` is 0.' ;;
+  esac
+
   declarations+="
 
-    #[system_call = \"$call\"]
+${doc:+$doc
+}    #[system_call = \"$call\"]
     pub unsafe fn $call($(joined ', ' "${operands[@]}" "${last_operands[@]}")) -> isize;"
   wrappers+="
 
@@ -504,7 +542,32 @@ done <<< "$calls"
 # replace FILE TEXT: keeps what is above the file's mention of this script.
 replace() {
   local head=$(sed '/generate-linux.sh wrote/q' "$1")
-  printf '%s\n' "$head$2" > "$1"
+  local body="$2"
+  if [ "$(basename "$1")" = "linux.rt" ]; then
+    body=$(python3 -c '
+import sys, re
+old = open(sys.argv[1]).read()
+new = sys.stdin.read()
+comments = {}
+for m in re.finditer(r"((?:    ///[^\n]*\n)+)    #\[system_call = \"([^\"]+)\"\]", old):
+    comments[m.group(2)] = m.group(1)
+def repl(m):
+    name = m.group(2)
+    c = comments.get(name)
+    return (m.group(1) or c or "") + f"    #[system_call = \"{name}\"]"
+new = re.sub(r"((?:    ///[^\n]*\n)*)    #\[system_call = \"([^\"]+)\"\]", repl, new)
+wrap_comments = {}
+for m in re.finditer(r"((?:///[^\n]*\n)+)(?:#\[[^\n]*\n)*(?:pub(?:\(crate\))?(?: unsafe)? fn) (\w+)\(", old):
+    wrap_comments[m.group(2)] = m.group(1)
+def repl_wrap(m):
+    name = m.group(2)
+    c = wrap_comments.get(name)
+    return (c + m.group(0)) if c else m.group(0)
+new = re.sub(r"^((?:#\[[^\n]*\n)*(?:pub(?:\(crate\))?(?: unsafe)? fn) (\w+)\()", repl_wrap, new, flags=re.MULTILINE)
+sys.stdout.write(new)
+' "$1" <<< "$body")
+  fi
+  printf '%s\n' "$head$body" > "$1"
 }
 
 replace src/os/linux.rt "$wrappers

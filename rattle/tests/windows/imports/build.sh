@@ -2,7 +2,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# build.sh COMPILER LIBDIR OUT LINKER: links each program of src/ for Windows into OUT/NAME.exe, reads each file back
+# build.sh COMPILER LIBDIR OUT LINKER CHECKER: links each program of src/ for Windows into OUT/NAME.exe, reads each file back
 # with check_mapped.py, and requires that each program of errors/ is refused with its message. Run the files on
 # Windows with run.cmd.
 #
@@ -12,15 +12,15 @@
 # through that interface, which `../build.sh`'s do not.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-compiler=$(realpath "$1"); lib=$(realpath "$2"); out=$(realpath -m "$3"); linker=$(realpath "$4")
+compiler=$(realpath "$1"); lib=$(realpath "$2"); out=$(realpath -m "$3"); linker=$(realpath "$4"); imports_checker=$(realpath -s "$5")
 checker=$here/../check_mapped.py
 libs=core,os,access,heap,global,alloc,std
 options=(); for name in ${libs//,/ }; do options+=(--interface "$lib/$name.interface" --codegen-interface "$lib/$name.codegen-interface"); done
 mkdir -p "$out"
 
 # The closed list in the compiler is the interface that std has to Windows.
-python3 -B "$here/../../../compiler/backend/windows/check/windows_imports.py" --check
-python3 -B "$here/../../../compiler/backend/windows/check/windows_imports.py" --list > "$out/imports.txt"
+"$imports_checker" --check "$here/../../.."
+"$imports_checker" --list "$here/../../.." > "$out/imports.txt"
 
 # The table: the runtime's 13 functions first (three of the synch DLL, then ten of `kernel32.dll`), then what the program calls from `kernel32.dll` in
 # the order of the list (the order of kernel32.rt), then each other DLL in the order of the list with its functions in

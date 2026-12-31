@@ -3,7 +3,10 @@
 
 -- From what one call of a closure does to what they all do.
 
-from Rattle.core.specs.Traits.Calls use EachCall, Reaches, at_start, called
+from Rattle.core.specs.Traits.Calls use EachCall, Makes, Reaches, at_start, called
+from native.List use length, replicate
+from std.List use List, [], ◌∷◌
+from std.Path use ap₂, refl, ◌≡◌
 
 mod _ {ℓ} {F Arguments R : Type 0} (post : F → Arguments → R → F → Type ℓ)
     (Holds : F → Type 0) where
@@ -30,3 +33,16 @@ mod _ {ℓ} {F Arguments R : Type 0} (post : F → Arguments → R → F → Typ
   each_call _ step holds it arguments result after reaches call =
       let kept = calls_keep (λ before x y next h made. (step before x y next h made).0) holds reaches in
       (step it arguments result after kept call).1
+
+-- A closure that always gives one value made a list of that value.
+pub same_made {ℓ} :
+    {State A : Type 0} (post : State → Unit {0} → A → State → Type ℓ) (value : A) {start : State}
+    → EachCall post start (λ _ made. made ≡ value)
+    → (state : State) (list : List A) → Reaches post start state
+    → Makes post state list
+    → list ≡ replicate (length list) value
+unfolding replicate
+same_made _ _ _ _ [] _ _ = refl
+same_made post value same state (x ∷ rest) reaches (next, call, makes) =
+    ap₂ (λ first others. first ∷ others) (same state tt x next reaches call)
+      (same_made post value same next rest (called state tt x next reaches call) makes)

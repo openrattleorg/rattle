@@ -1029,6 +1029,28 @@ fn a_division_by_zero_is_known() {
     assert!(out.contains("1 declaration(s) admitted"), "{out}");
 }
 
+/// Of numerals it is worked out, as any other operation is, so that a product of two such is no unknown.
+#[test]
+fn a_numeral_divided_by_zero_is_a_numeral() {
+    let text = "from Prim.Native.Nat use ◌%◌\n\n\
+                products : ((1 / 0) * (1 % 0) ≤ 0) × ((1 % 0) * (1 % 0) ≤ 1) × ((1 / 0) * (1 / 0) ≤ 0)\n\
+                products = omega arith\n\n\
+                nested : (7 % (3 / 0)) * ((2 + 3) % (4 - 4)) ≡ 35\nnested = omega arith\n\n\
+                long : (2 ^ 100 % 0) * (2 ^ 100 / 0 + 1) ≡ 2 ^ 100\nlong = omega arith\n\n\
+                unknown : (n m : ℕ) → n ≤ m → (5 / 0) * n + (3 % 0) * n ≤ 3 * m\nunknown n m h = omega arith\n";
+    let out = check("numerals-by-zero", text);
+    assert!(out.contains("4 declaration(s) admitted"), "{out}");
+    let out = check(
+        "false-by-zero",
+        "from Prim.Native.Nat use ◌%◌\n\nt : (3 % 0) * (2 % 0) ≤ 5\nt = omega arith\n",
+    );
+    assert!(
+        out.contains("0 declaration(s) admitted, 1 rejected"),
+        "{out}"
+    );
+    assert!(!out.contains("`3 % 0 * (2 % 0)` ="), "{out}");
+}
+
 /// Quotients and remainders come as equations, many in one goal.
 #[test]
 fn many_quotients_and_remainders() {

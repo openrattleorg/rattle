@@ -1,0 +1,123 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! An always-visible list of choices. Focus and selection are independent:
+//! arrows, Home, End and typeahead move the active option; Space toggles it.
+//! Shift with an arrow moves and toggles the new option, and Control+A
+//! selects the enabled options. See the
+//! [ARIA listbox pattern](https://www.w3.org/WAI/ARIA/apg/patterns/listbox/).
+
+use crate::part::{bool_text, Part};
+use crate::roving::{first, step, typeahead, Orientation};
+use crate::{Key, Reply, Target};
+use ui::element::{BuildError, Element};
+
+/// An accessible multi-select list with independent focus and selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListBox {
+    id: String,
+    labels: Vec<String>,
+    disabled: Vec<bool>,
+    selected: Vec<bool>,
+    active: Option<usize>,
+}
+
+impl ListBox {
+    /// A list of options (label, disabled) with nothing selected.
+    /// `id` must be distinct from other list boxes on the page.
+    pub fn new(id: &str, options: &[(&str, bool)]) -> ListBox {
+        let disabled: Vec<bool> = options.iter().map(|(_, disabled)| *disabled).collect();
+        let active = first(&disabled);
+        ListBox {
+            id: id.to_string(),
+            labels: options.iter().map(|(label, _)| label.to_string()).collect(),
+            disabled,
+            selected: vec![false; options.len()],
+            active,
+        }
+    }
+
+    /// Selected zero-based option indices, in the order of the list.
+    pub fn selected(&self) -> Vec<usize> {
+        self.selected.iter().enumerate().filter_map(|(at, selected)| (*selected).then_some(at)).collect()
+    }
+
+    /// A click moves the active option and toggles its selection.
+    pub fn click(&mut self, option: usize) -> Reply {
+        if self.disabled.get(option) != Some(&false) {
+            return Reply::default();
+        }
+        self.active = Some(option);
+        self.selected[option] = !self.selected[option];
+        Reply { focus: Some(Target::Trigger), chose: Some(option) }
+    }
+
+    /// Focus is on the list box itself (`Target::Trigger`). Pass unmodified
+    /// keys, typeahead characters, Shift+Up/Down and Control+A. A reply is
+    /// nonempty when a key is handled; other modifier chords stay with the
+    /// renderer. `selected` gives the whole selection after an action.
+    pub fn key(&mut self, key: Key, shift: bool, control: bool) -> Reply {
+        let Some(active) = self.active else { return Reply::default() };
+        if control {
+            if !shift && matches!(key, Key::Char('a' | 'A')) {
+                for (selected, disabled) in self.selected.iter_mut().zip(&self.disabled) {
+                    *selected = !*disabled;
+                }
+                return Reply::focus(Target::Trigger);
+            }
+            return Reply::default();
+        }
+        if key == Key::Space && !shift {
+            return self.click(active);
+        }
+        let next = match key {
+            Key::Char(c) => {
+                let labels: Vec<&str> = self.labels.iter().map(String::as_str).collect();
+                typeahead(&labels, &self.disabled, active, c)
+            }
+            Key::Up | Key::Down => step(&self.disabled, active, key, Orientation::Vertical, false),
+            Key::Home | Key::End if !shift => step(&self.disabled, active, key, Orientation::Vertical, false),
+            _ => None,
+        };
+        let Some(at) = next else { return Reply::default() };
+        if shift && matches!(key, Key::Up | Key::Down) && at != active {
+            return self.click(at);
+        }
+        self.active = Some(at);
+        Reply::focus(Target::Trigger)
+    }
+
+    /// Call when focus leaves the list: the next entry starts at its first
+    /// selected option, or the first enabled option if none is selected.
+    pub fn leave(&mut self) {
+        self.active = self.selected.iter().position(|selected| *selected).or(first(&self.disabled));
+    }
+
+    /// The stable element id for an option within this list.
+    fn option_id(&self, option: usize) -> String {
+        format!("{}-option-{option}", self.id)
+    }
+
+    /// A named list box with one Tab stop, or none if no option is enabled.
+    pub fn view(&self, label: &str) -> Result<Element, BuildError> {
+        let options = self.labels.iter().enumerate().map(|(at, text)| {
+            Part::new("li", "option")
+                .attr("role", "option")
+                .attr("id", self.option_id(at))
+                .attr("aria-selected", bool_text(self.selected[at]))
+                .attr_if(self.disabled[at], "aria-disabled", "true")
+                .attr_if(self.active == Some(at), "data-state", "active")
+                .text(text)
+                .build()
+        });
+        let mut list = Part::new("ul", "list")
+            .attr("role", "listbox")
+            .attr("aria-label", label)
+            .attr("aria-multiselectable", "true");
+        if let Some(active) = self.active {
+            list = list.attr("tabindex", "0").attr("aria-activedescendant", self.option_id(active));
+        }
+        list.children(options).build()
+    }
+}

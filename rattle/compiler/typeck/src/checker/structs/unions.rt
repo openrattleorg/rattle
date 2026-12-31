@@ -10,7 +10,7 @@ ghost { from RattleLemmas.Options use IfSome };
 use crate::checker::Checker;
 use crate::{Error, Expr, ExprKind};
 use base::Span;
-use types::{Head, Ty};
+use types::{Head, LangItem, Ty};
 
 impl Checker<'_> {
     /// `list` is the field's type in the definition, an array of no `K`s.
@@ -33,7 +33,14 @@ impl Checker<'_> {
         self.cx.add(ExprKind::Deref(pointer), field, span)
     }
 
-    fn pointer_to_field(&mut self, span: Span, is_mutable: bool, whole: Expr, field: Ty) -> Expr
+    /// `whole` is a union, or a `Moved`, which starts where its value does.
+    pub(super) fn pointer_to_field(
+        &mut self,
+        span: Span,
+        is_mutable: bool,
+        whole: Expr,
+        field: Ty,
+    ) -> Expr
         requires { HasExpr self.old.cx whole × HasTy self.old.cx field }
         ensures { Builds self.old.cx self.new.cx result }
     {
@@ -44,8 +51,8 @@ impl Checker<'_> {
         self.cx.add(ExprKind::Cast(address), field_ty, span)
     }
 
-    /// The union that this place is a field of, if it is one that `union_field` made. A written cast
-    /// is an `ExprKind::Value`, so it can't look the same.
+    /// The union that this place is a field of, if it is one that `union_field` made. It may also be the
+    /// `Moved` whose value this is. A written cast is an `ExprKind::Value`, so it can't look the same.
     pub(crate) fn union_around(&self, place: Expr) -> Option<Expr>
         requires { HasExpr self.now.cx place }
         ensures { IfSome result (HasExpr self.now.cx) }
@@ -55,7 +62,7 @@ impl Checker<'_> {
             && let ExprKind::Address(whole) = self.cx.kind(address)
             && let Head::Named(id) = self.cx.head(self.cx.ty(whole))
             && let Some(variant) = self.cx.definition(id).1.variants().first()
-            && variant.is_union()
+            && (variant.is_union() || self.cx.is_lang(id, LangItem::Moved))
         {
             return Some(whole);
         }

@@ -98,12 +98,38 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         result("cuMemcpyDtoHAsync_v2", code)
     }
 
+    /// Borrows a buffer for a kernel until the stream has finished. The host cannot read or free
+    /// it in the meantime. Use the returned address only for launches in this scope.
+    ///
+    /// ```compile_fail
+    /// # fn example(gpu: &gpu::Gpu) -> Result<(), gpu::Error> {
+    /// let mut out = gpu.buffer::<u64>(1)?;
+    /// gpu.stream()?.scope(|scope| {
+    ///     let address = scope.arg(&mut out)?;
+    ///     out.read(&mut [0])?; // Too early, even after the last use of the address.
+    ///     Ok(())
+    /// })
+    /// # }
+    /// ```
+    pub fn arg<T: Element>(&self, buffer: &'env mut Buffer<'_, T>) -> Result<Arg, Error> {
+        self.input(buffer)
+    }
+
+    /// Borrows an input until the wait. Other streams can read it too. The caller of
+    /// `launch` must keep the buffer free of writes, including through shared references.
+    pub fn input<T: Element>(&self, buffer: &'env Buffer<'_, T>) -> Result<Arg, Error> {
+        if !std::ptr::eq(buffer.gpu.context, self.stream.gpu.context) {
+            return Err(Error::Driver { call: "cuLaunchKernel", code: 1 });
+        }
+        Ok(buffer.arg())
+    }
+
     /// Launches a kernel, after what is already on the stream.
     ///
     /// # Safety
     ///
-    /// As `Module::launch`. The buffers whose addresses are among the arguments also have to live until the scope
-    /// ends.
+    /// As `Module::launch`. Keep the buffers alive and free of conflicting accesses until the scope
+    /// ends. Use `Scope::input` for read-only inputs and `Scope::arg` for buffers the kernel writes.
     pub unsafe fn launch(
         &self,
         module: &'env Module<'_>,

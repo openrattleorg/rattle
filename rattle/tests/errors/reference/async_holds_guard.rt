@@ -1,0 +1,47 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// reference: async.send-borrowed
+
+#![dialect(Rust)]
+
+use std::future;
+use std::sync::Mutex;
+
+fn check_send<T: Send>(_: T) {}
+
+async fn drops_it(total: &Mutex<u32>) {
+    let mut guard = total.lock().unwrap();
+    *guard += 1;
+    drop(guard);
+    future::ready(()).await;
+}
+
+async fn matches_on_it(total: &Mutex<Vec<u32>>) {
+    if let Some(last) = total.lock().unwrap().pop() {
+        future::ready(()).await;
+        println!("{}", last);
+    }
+}
+
+async fn wait(_: usize) {
+    future::ready(()).await;
+}
+
+async fn passes_its_value(total: &Mutex<Vec<u32>>) {
+    wait(total.lock().unwrap().len()).await;
+}
+
+fn send_third(total: &Mutex<Vec<u32>>) {
+    check_send(passes_its_value(total));
+}
+
+fn send_first(total: &Mutex<u32>) {
+    check_send(drops_it(total));
+}
+
+fn send_second(total: &Mutex<Vec<u32>>) {
+    check_send(matches_on_it(total));
+}
+
+fn main() {}

@@ -4,49 +4,59 @@
 -- Each value in a slot has its type's facts.
 from RattleGenerated.Prelude use ThisTarget
 mod Facts {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.Nat use suc, zero
 use Rattle.alloc.contracts {𝓁} as contracts
 use Rattle.alloc.crate.goals {𝓁} as goals
 from Rattle.alloc.crate.proofs.Slot.Laws {𝓁} use
-    IfAny, Slots, look_block, slots_in, slots_meaning, slots_out
-from Rattle.alloc.specs.Slots {𝓁} use shared_slots, start_of
+    OpensSlots, Slots, look_slots, opened_by, slots_out, slots_pack
+from Rattle.alloc.crate.proofs.Vec.Laws {𝓁} use members
+from Rattle.alloc.crate.proofs.Vec.Lent {𝓁} use buffer_close, buffer_open
+use Rattle.alloc.mir as mir
 from Rattle.alloc.specs.Vec use All
 use Rattle.alloc.types {𝓁} as types
 use Rattle.core.contracts {𝓁} as core
 use Rattle.core.mir as core_mir
+use Rattle.core.types {𝓁} as core_types
+from Rattle.core.specs.Lemmas.Unsafe.Memory.SharedSlots {𝓁} use look_slot
 from Rattle.core.specs.Lemmas.Unsafe.Memory.Slots {𝓁} use
-    MayBeSlots, Slot, are_slots, full_in, full_out
-from Rattle.core.specs.Unsafe.Memory use size_of
+    MayBeSlots, Slot, are_slots, full_in, full_out, slot_meaning
+from Rattle.core.specs.Unsafe.Allocator.Trait use Members, life_of
 from Rattle.core.specs.Unsafe.Slot use contents
 from Rattle.core.specs.Unsafe.Slot.Owning use decode as decode_slot
-from RattleAssertions.Assertion {𝓁} use Resources
+from RattleAssertions.Assertion {𝓁} use Resources, emp
 from RattleDescriptions.Use {𝓁} use mir_type
 from RattleGenerated.Ranges {𝓁} use GivesFacts, OwnedIn, ShareGivesFacts, SharedIn, TypeFacts
-from RattleGenerated.StatedFacts {𝓁} use of_decoded
+from RattleGenerated.StatedFacts {𝓁} use HasFacts, of_decoded
+from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Pointer
 from RattleOwnership.Builtin {𝓁} use HasBuiltins
 from RattleOwnership.Ends use Ends
-from RattleOwnership.Lifetime use Lifetime
-from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use own
 from RattleOwnership.Model use Model, number, pair, unlisted
-from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.Name {𝓁} use Name, nothing
+from RattleOwnership.Proofs.Lifetime use ⊑_trans
 from RattleOwnership.References use decode_list
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Stored.Setting {𝓁} use Defines
+from RattleOwnership.Tokens use halved
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Laws {𝓁} use points_place
 from RattleSpecs.Contract {𝓁} use the_logic
-from RattleSpecs.Proofs.SepAssertion {𝓁} use forget, itself, ◌⨾◌
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, first, forget, itself, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
-from RattleSpecs.Proofs.SepQuantifiers use give
+from RattleSpecs.Proofs.SepQuantifiers use for_each, give
 from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, ◌>>=◌, ◌>>◌
-from RattleTriples.Locations use offset_by
+from RattleTypes.Alive {𝓁} use alive_join, alive_split
+from RattleTypes.Lifetime use append_left, ⊑_meet
 from RattleTypes.Observing use observed_always, observed_both, observed_mono
-from RattleTypes.Slice.Elements {𝓁} use next_element, places
+from RattleTypes.Slice.Elements {𝓁} use next_element, places, shared_places
 from RattleTyping.Ranges {𝓁} use by_a_fact, stored_in
 from RattleTyping.Rules.StatedFacts {𝓁} use assumed_by
-from native.List use length
+from native.List use get_or, length
 from std.List use List, [], map, ◌∷◌
-from std.Path use refl, subst
+from std.Path use ap, refl, subst
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {V : Type 0} (decode : Ends → Model → V)
     (Holds : V → Type 0) where
@@ -71,97 +81,128 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {V : Type 0} (
   all_decoded (pair _ _ ∷ rest) π each (suc i) item found = all_decoded rest π each.1 i item found
   all_decoded (number _ ∷ rest) π each i item found = all_decoded rest π each i item found
 
-  mod _ {T : Name} {ϝ : Lifetime} where
+  mod _ {T : Name} {ϝ : Lifetime} (defined : Defines core_types.slot-Slot-head.id slot_meaning) where
     fulls_stored :
         OwnedIn ϝ T of_value
-        → (p : Pointer) (ms : List Model) → IfAny T (length ms)
+        → MayBeSlots T
+        → (p : Pointer) (ms : List Model)
         → GivesFacts ϝ (places (Slot T) p ms) (EachFull ms)
-    fulls_stored _ _ [] _ = by_a_fact {A = Unit {0}} _ _ (forget ⨾ give tt) λ _ _. tt
-    fulls_stored law p (pair value other ∷ rest) if_any = λ σ lasts. by do
-      let it = if_any grind
+    fulls_stored _ _ _ [] = by_a_fact {A = Unit {0}} _ _ (forget ⨾ give tt) λ _ _. tt
+    fulls_stored law slots p (pair value other ∷ rest) = λ σ lasts. by do
       begin [ "all", "alive" ]
       have [ "all" ] [ "this", "others" ] itself
+      is_place ← learn [ "this" ] (for_each λ _. first _ ⨾ points_place _ _ _ _)
+      let it = slots is_place.has_layout
       have [ "this" ] [ "this" ] (full_out it value other p)
       update [ "this", "alive" ] [ "seen", "this", "alive" ] (stored_in law value p σ lasts)
       have [ "this" ] [ "this" ] (full_in it value other p)
       update [ "others", "alive" ] [ "more", "others", "alive" ]
-          (fulls_stored law (next_element (Slot T) p) rest (λ _. it) σ lasts)
+          (fulls_stored law slots (next_element (Slot T) p) rest σ lasts)
       have [ "seen", "more" ] [ "seen" ] (observed_both (of_value value) (EachFull rest))
       have [ "this", "others" ] [ "all" ] itself
       finish [ "seen", "all", "alive" ] itself
-    fulls_stored law p (number _ ∷ rest) if_any = λ σ lasts. by do
+    fulls_stored law slots p (number _ ∷ rest) = λ σ lasts. by do
       begin [ "all", "alive" ]
       have [ "all" ] [ "this", "others" ] itself
       update [ "others", "alive" ] [ "seen", "others", "alive" ]
-          (fulls_stored law (next_element (Slot T) p) rest (λ _. if_any grind) σ lasts)
+          (fulls_stored law slots (next_element (Slot T) p) rest σ lasts)
       have [ "this", "others" ] [ "all" ] itself
       finish [ "seen", "all", "alive" ] itself
 
     fulls_shared :
         SharedIn ϝ T of_value
-        → (α : Lifetime) (size : ℕ) (p : Pointer) (ms : List Model)
-        → ShareGivesFacts ϝ α (mean (shared_slots T size α p ms)) (EachFull ms)
+        → MayBeSlots T
+        → (α : Lifetime) (p : Pointer) (ms : List Model)
+        → ShareGivesFacts ϝ α (shared_places (Slot T) α p ms) (EachFull ms)
     fulls_shared _ _ _ _ [] _ _ _ = by do
       begin [ "none", "alive" ]
       have [ "none" ] [ "seen" ] (forget ⨾ observed_always {P = λ _. Unit {𝓁}} λ _. tt)
       finish [ "seen", "alive" ] itself
-    fulls_shared law α size p (pair value _ ∷ rest) σ lasts is_shared = by do
+    fulls_shared law slots α p (pair value other ∷ rest) σ lasts is_shared = by do
       begin [ "all", "alive" ]
       have [ "all" ] [ "this", "others" ] itself
+      update [ "this", "alive" ] [ "this", "alive" ]
+          (look_slot defined slots σ value other p is_shared)
       update [ "this", "alive" ] [ "seen", "alive" ] (law.it α value p σ lasts is_shared)
       update [ "others", "alive" ] [ "more", "alive" ]
-          (fulls_shared law α size (offset_by p size) rest σ lasts is_shared)
+          (fulls_shared law slots α (next_element (Slot T) p) rest σ lasts is_shared)
       have [ "seen", "more" ] [ "seen" ] (observed_both (of_value value) (EachFull rest))
       finish [ "seen", "alive" ] itself
-    fulls_shared law α size p (number _ ∷ rest) σ lasts is_shared = by do
+    fulls_shared law slots α p (number _ ∷ rest) σ lasts is_shared = by do
       begin [ "all", "alive" ]
       have [ "all" ] [ "_", "others" ] itself
       update [ "others", "alive" ] [ "seen", "alive" ]
-          (fulls_shared law α size (offset_by p size) rest σ lasts is_shared)
+          (fulls_shared law slots α (next_element (Slot T) p) rest σ lasts is_shared)
       finish [ "seen", "alive" ] itself
 
-    mod _ (defined : Defines types.vec-block-Slots-head.id slots_meaning)
-        (slots : MayBeSlots T) where
-      as_facts : (m : Model) (π : Ends) → EachFull (unlisted m) π → of_slots m π
-      as_facts m π each = record { lower = all_decoded (unlisted m) π each }
+  as_facts : (m : Model) (π : Ends) → EachFull (unlisted m) π → of_slots m π
+  as_facts m π each = record { lower = all_decoded (unlisted m) π each }
 
-      slots_owned : OwnedIn ϝ T of_value → OwnedIn ϝ (Slots T) of_slots
-      slots_owned law = record {
-        it = λ m v _ σ lasts. by do
-          begin [ "block", "alive" ]
-          facts ← obtain "block" (slots_out defined T m v)
-          have [ "block" ] [ "values", "right" ] itself
-          update [ "values", "alive" ] [ "seen", "values", "alive" ] (
-              fulls_stored law (start_of v) (unlisted m)
-                (λ any. slots (facts.0 (omega only (any, (facts.1).1)))) σ lasts)
-          have [ "values", "right" ] [ "block" ] (give facts ⨾ slots_in defined T m v)
-          have [ "seen" ] [ "seen" ] (observed_mono (as_facts m))
-          finish [ "seen", "block", "alive" ] itself;
-      }
+  mod _ {c : Concrete} {X : Members {𝓁}} {T A : Name} (sees : OpensSlots c X T A) {ϝ : Lifetime}
+      (in_life : ϝ ⊑ life_of A) (defined : Defines core_types.slot-Slot-head.id slot_meaning)
+      (slots : MayBeSlots T) where
+    slots_owned : OwnedIn ϝ T of_value → OwnedIn ϝ (Slots sees) of_slots
+    slots_owned law = record {
+      it = λ m v _ σ lasts. by do
+        begin [ "slots", "alive" ]
+        let τ = halved σ
+        let count = length (unlisted m)
+        z ← obtain "slots" (slots_out sees m v)
+        have [ "slots" ] [ "alloc", "held" ] itself
+        have [ "alive" ] [ "alive", "spare" ] (alive_split σ)
+        update [ "held", "spare" ] [ "contents", "vacated" ]
+            (buffer_open X (Slot T) A z.1 z.0 count τ emp (unlisted m) (⊑_trans lasts in_life))
+        facts ← obtain "contents" itself
+        have [ "contents" ] [ "values", "rooms" ] itself
+        update [ "values", "alive" ] [ "seen", "values", "alive" ]
+            (fulls_stored defined law slots z.0 (unlisted m) τ lasts)
+        have [ "values", "rooms" ] [ "contents" ] (give facts)
+        update [ "contents", "vacated" ] [ "held", "spare" ]
+            (buffer_close X (Slot T) A z.1 z.0 count τ (unlisted m))
+        have [ "alloc", "held" ] [ "slots" ]
+            (slots_pack sees m z.1 z.0 z.2 ⨾ along (own (Slots sees) m) z.3)
+        have [ "alive", "spare" ] [ "alive" ] (alive_join σ)
+        have [ "seen" ] [ "seen" ] (observed_mono (as_facts m))
+        finish [ "seen", "slots", "alive" ] itself;
+    }
 
-      slots_shared : SharedIn ϝ T of_value → SharedIn ϝ (Slots T) of_slots
-      slots_shared law = record {
-        it = λ α m p σ lasts is_shared. by do
-          begin [ "both" ]
-          update [ "both" ] [ "view", "alive" ] (look_block defined T σ m p slots is_shared)
-          z ← obtain "view" itself
-          have [ "view" ] [ "_", "values" ] itself
-          update [ "values", "alive" ] [ "seen", "alive" ]
-              (fulls_shared law α (size_of (Slot T)) (start_of z.0) (unlisted m) σ lasts is_shared)
-          have [ "seen" ] [ "seen" ] (observed_mono (as_facts m))
-          finish [ "seen", "alive" ] itself;
-      }
+    slots_shared : SharedIn ϝ T of_value → SharedIn ϝ (Slots sees) of_slots
+    slots_shared law = record {
+      it = λ α m p σ lasts is_shared. by do
+        begin [ "both" ]
+        let inside = ⊑_trans lasts in_life
+        update [ "both" ] [ "view", "alive" ] (look_slots sees σ m p is_shared inside)
+        z ← obtain "view" itself
+        have [ "view" ] [ "_", "_", "values" ] itself
+        _ ← obtain "values" itself
+        update [ "values", "alive" ] [ "seen", "alive" ] (
+            fulls_shared defined law slots (meet α (life_of A)) z.0 (unlisted m) σ lasts
+              (⊑_meet is_shared inside))
+        have [ "seen" ] [ "seen" ] (observed_mono (as_facts m))
+        finish [ "seen", "alive" ] itself;
+    }
 
 pub vec-block-Slots-facts-by_hand : ⦃R : Resources⦄ ⦃S : Setting⦄ → goals.vec-block-Slots-facts
-vec-block-Slots-facts-by_hand ⦃R⦄ ⦃S⦄ runtime markers callees hold builtins T T-facts ϝ _ _ _
-      parameters =
+vec-block-Slots-facts-by_hand ⦃R⦄ ⦃S⦄ runtime markers callees hold builtins T A witness kept T-facts
+      A-facts ϝ _ in_life is_kept parameters =
     let instance B = builtins in
+    let D = S.declarations in
     let has = assumed_by runtime markers callees goals.vec-block-Slots-facts-uses hold in
-    let defined = has contracts.vec-block-Slots-ownership refl in
+    let sees =
+      opened_by (members (core.alloc-allocator-Allocator-kept_in A.Value kept)) T.name A.name witness
+        (has contracts.vec-block-Slots-ownership refl)
+        (has (mir_type types.vec-block-Slots-head.id mir.vec-block-Slots) refl).lower
+        (has (mir_type types.vec-block-Block-head.id mir.vec-block-Block) refl).lower in
+    let defined = has core.slot-Slot-ownership refl in
     let slots =
-      are_slots T.name (has core.slot-Slot-ownership refl)
+      are_slots T.name defined
         (has (mir_type core.slot-Slot-head.id core_mir.slot-Slot) refl).lower refl in
-    record {
-      owned = slots_owned T.decode T-facts defined slots parameters.0.owned;
-      shared = slots_shared T.decode T-facts defined slots parameters.0.shared;
-    }
+    let lasts = ⊑_trans in_life (append_left (life_of A.name) []) in
+    let Claim = λ (it : Name). HasFacts ϝ (record {
+      source = contracts.vec-block-Slots-source D T A witness it;
+      Holds = contracts.vec-block-Slots-facts T.Value A.Value D.target T-facts A-facts;
+    }) in
+    subst Claim (ap (λ (all : List Name). get_or all 0 nothing) is_kept) (record {
+      owned = slots_owned T.decode T-facts sees lasts defined slots parameters.0.owned;
+      shared = slots_shared T.decode T-facts sees lasts defined slots parameters.0.shared;
+    })

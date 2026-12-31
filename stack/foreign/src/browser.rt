@@ -1,0 +1,74 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Windows' handler for a URL. The call can block, so callers use a worker.
+
+use crate::webview2::win32::{shell, wide};
+use std::ptr::{null, null_mut};
+
+/// Asks the system to open an HTTPS URL. True means the shell accepted the request.
+/// Call on a worker that can enter a COM single-threaded apartment.
+pub fn open_https(address: &str) -> bool {
+    open_https_with(address, execute)
+}
+
+fn open_https_with(address: &str, launch: impl FnOnce(&[u16]) -> bool) -> bool {
+    let Some(rest) = address.strip_prefix("https://") else { return false };
+    if rest.is_empty() || rest.starts_with(['/', '?', '#']) || rest.contains(['\\', '"', '<', '>'])
+        || rest.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    launch(&wide(address))
+}
+
+/// The webview's policy has already allowed this URL, which may use a scheme like mailto.
+pub(crate) fn open_url(address: &str) -> bool {
+    !address.contains('\0') && execute(&wide(address))
+}
+
+fn execute(address: &[u16]) -> bool {
+    const APARTMENT_THREADED: u32 = 2;
+    const DISABLE_OLE1DDE: u32 = 4;
+    const SHOW_NORMAL: i32 = 1;
+    let Some(shell) = shell() else { return false };
+    let verb = wide("open");
+    // SAFETY: Both strings are live and zero-terminated. All other pointers may be null. The shell call stays
+    // on the thread that initialized COM, and each successful initialization is balanced on that thread.
+    unsafe {
+        if (shell.start_com)(null_mut(), APARTMENT_THREADED | DISABLE_OLE1DDE) < 0 {
+            return false;
+        }
+        let result = (shell.execute)(null_mut(), verb.as_ptr(), address.as_ptr(), null(), null(), SHOW_NORMAL);
+        (shell.end_com)();
+        result > 32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shell_gets_the_whole_https_address_in_utf16() {
+        let address = "https://example.test/café?name=a&state=b";
+        assert!(open_https_with(address, |wide| {
+            assert_eq!(wide.last(), Some(&0));
+            assert_eq!(String::from_utf16(&wide[..wide.len() - 1]).unwrap(), address);
+            true
+        }));
+        assert!(!open_https_with(address, |_| false));
+    }
+
+    #[test]
+    fn other_schemes_and_truncated_addresses_never_reach_the_shell() {
+        for address in [
+            "http://example.test", "-h", "https://", "https:///test", "https://example.test\0tail",
+            "https://example.test/a\"b", "https://example.test/a<b", "https://example.test/a>b",
+        ] {
+            assert!(!open_https_with(address, |_| panic!("called the shell")));
+        }
+    }
+}

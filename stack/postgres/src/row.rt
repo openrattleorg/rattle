@@ -1,17 +1,30 @@
-//! Rows and the typed getters. Every value arrives in text format (the
-//! client never asks for binary), as the bytes the server sent.
+//! Rows and the typed getters. Values arrive in text format by default, or
+//! in binary format when the query asks for it. The getter reads either form.
 
 use crate::error::Error;
-use crate::message::Column;
+use crate::message::{Column, Format};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     values: Vec<Option<Vec<u8>>>,
+    formats: Vec<Format>,
+    type_oids: Vec<u32>,
 }
 
 impl Row {
     pub(crate) fn new(values: Vec<Option<Vec<u8>>>) -> Row {
-        Row { values }
+        let formats = vec![Format::Text; values.len()];
+        let type_oids = vec![0; values.len()];
+        Row { values, formats, type_oids }
+    }
+
+    pub(crate) fn with_formats(values: Vec<Option<Vec<u8>>>, formats: Vec<Format>) -> Row {
+        let type_oids = vec![0; values.len()];
+        Row { values, formats, type_oids }
+    }
+
+    pub(crate) fn with_meta(values: Vec<Option<Vec<u8>>>, formats: Vec<Format>, type_oids: Vec<u32>) -> Row {
+        Row { values, formats, type_oids }
     }
 
     pub fn len(&self) -> usize {
@@ -27,29 +40,132 @@ impl Row {
         self.values.get(i).map(|v| v.as_deref()).ok_or(Error::NoColumn(i))
     }
 
+    /// The format of column `i`: text or binary.
+    pub fn format(&self, i: usize) -> Result<Format, Error> {
+        self.formats.get(i).copied().ok_or(Error::NoColumn(i))
+    }
+
+    /// The PostgreSQL type OID of column `i`, or 0 when unknown.
+    pub fn type_oid(&self, i: usize) -> Result<u32, Error> {
+        self.type_oids.get(i).copied().ok_or(Error::NoColumn(i))
+    }
+
     /// Column `i` as text. A value that is not UTF-8 is an error.
     pub fn get_text(&self, i: usize) -> Result<Option<&str>, Error> {
         match self.get(i)? {
             None => Ok(None),
-            Some(bytes) => std::str::from_utf8(bytes).map(Some).map_err(|_| Error::BadValue("not UTF-8 text")),
+            Some(bytes) => {
+                // Text-typed columns are sent as their UTF-8 bytes in the binary
+                // form too, so they can be read with `get_text` in either form.
+                if self.format(i)? == Format::Binary
+                    && !matches!(self.type_oid(i)?, 19 | 25 | 1042 | 1043)
+                {
+                    return Err(Error::BadValue("the value is in binary format, not text"));
+                }
+                std::str::from_utf8(bytes).map(Some).map_err(|_| Error::BadValue("not UTF-8 text"))
+            }
         }
     }
 
     pub fn get_i64(&self, i: usize) -> Result<Option<i64>, Error> {
-        self.get_text(i)?.map(|t| t.parse().map_err(|_| Error::BadValue("not an integer that fits 64 bits"))).transpose()
+        match self.get(i)? {
+            None => Ok(None),
+            Some(bytes) => match self.format(i)? {
+                Format::Text => std::str::from_utf8(bytes)
+                    .map_err(|_| Error::BadValue("not UTF-8 text"))?
+                    .parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| Error::BadValue("not an integer that fits 64 bits")),
+                Format::Binary => {
+                    let oid = self.type_oid(i)?;
+                    match oid {
+                        0 | 20 | 21 | 23 => {}
+                        _ => return Err(Error::BadValue("not an integer column")),
+                    }
+                    let expected = match oid {
+                        21 => Some(2usize), // int2
+                        23 => Some(4usize), // int4
+                        20 => Some(8usize), // int8
+                        _ => None,
+                    };
+                    if let Some(n) = expected {
+                        if bytes.len() != n {
+                            return Err(Error::BadValue("a binary integer has the wrong length"));
+                        }
+                    }
+                    match bytes.len() {
+                        2 => Ok(Some(i16::from_be_bytes([bytes[0], bytes[1]]) as i64)),
+                        4 => Ok(Some(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64)),
+                        8 => Ok(Some(i64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]))),
+                        _ => Err(Error::BadValue("a binary integer has the wrong length")),
+                    }
+                }
+            },
+        }
     }
 
     pub fn get_i32(&self, i: usize) -> Result<Option<i32>, Error> {
-        self.get_text(i)?.map(|t| t.parse().map_err(|_| Error::BadValue("not an integer that fits 32 bits"))).transpose()
+        match self.get(i)? {
+            None => Ok(None),
+            Some(bytes) => match self.format(i)? {
+                Format::Text => std::str::from_utf8(bytes)
+                    .map_err(|_| Error::BadValue("not UTF-8 text"))?
+                    .parse::<i32>()
+                    .map(Some)
+                    .map_err(|_| Error::BadValue("not an integer that fits 32 bits")),
+                Format::Binary => {
+                    let oid = self.type_oid(i)?;
+                    match oid {
+                        0 | 20 | 21 | 23 => {}
+                        _ => return Err(Error::BadValue("not an integer column")),
+                    }
+                    let expected = match oid {
+                        21 => Some(2usize), // int2
+                        23 => Some(4usize), // int4
+                        20 => Some(8usize), // int8
+                        _ => None,
+                    };
+                    if let Some(n) = expected {
+                        if bytes.len() != n {
+                            return Err(Error::BadValue("a binary integer has the wrong length"));
+                        }
+                    }
+                    match bytes.len() {
+                        2 => Ok(Some(i16::from_be_bytes([bytes[0], bytes[1]]) as i32)),
+                        4 => Ok(Some(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))),
+                        8 => {
+                            let v = i64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+                            i32::try_from(v).map(Some).map_err(|_| Error::BadValue("not an integer that fits 32 bits"))
+                        }
+                        _ => Err(Error::BadValue("a binary integer has the wrong length")),
+                    }
+                }
+            },
+        }
     }
 
     /// A `boolean`: the server writes `t` or `f` (anything else is an error).
     pub fn get_bool(&self, i: usize) -> Result<Option<bool>, Error> {
-        match self.get_text(i)? {
+        match self.get(i)? {
             None => Ok(None),
-            Some("t") => Ok(Some(true)),
-            Some("f") => Ok(Some(false)),
-            Some(_) => Err(Error::BadValue("not a boolean (t or f)")),
+            Some(bytes) => match self.format(i)? {
+                Format::Text => match std::str::from_utf8(bytes).map_err(|_| Error::BadValue("not UTF-8 text"))? {
+                    "t" => Ok(Some(true)),
+                    "f" => Ok(Some(false)),
+                    _ => Err(Error::BadValue("not a boolean (t or f)")),
+                },
+                Format::Binary => {
+                    let oid = self.type_oid(i)?;
+                    if oid != 0 && oid != 16 {
+                        return Err(Error::BadValue("not a boolean column"));
+                    }
+                    match bytes {
+                        [0] => Ok(Some(false)),
+                        [1] => Ok(Some(true)),
+                        _ => Err(Error::BadValue("a binary boolean has the wrong length")),
+                    }
+                }
+            },
         }
     }
 }

@@ -23,6 +23,10 @@ match table.put(&item, If::Equals("Version", &seen)) {
 ```
 
 `If::Absent("ForumName")` writes only when there is no such item yet.
+With `seen` read again from the table,
+`table.update(&key, &[Change::Set("Title", &title), Change::Add("Views", &one), Change::Add("Version", &one)], If::Equals("Version", &seen))`
+changes single attributes in place (`SET`, `ADD`, `REMOVE`, `DELETE`) and returns
+the updated item (`ReturnValues: ALL_NEW`).
 `Query::all("ForumName", &forum)` asks for a partition; its fields choose a
 part of the sort keys, the order, the size of a page and where to go on.
 
@@ -48,8 +52,7 @@ signed, the keys never printed.
 - No request is sent twice. After `Error::Busy` the same can be sent again;
   after a lost answer or a status from 500 on, a write may have been done, so
   read the item first.
-- One condition for a write: an attribute is absent, or has a value. No
-  update of single attributes, no transactions, no batches, no scan of a whole
+- One condition for a write: an attribute is absent, or has a value. No transactions, no batches, no scan of a whole
   table, no other index, no filter.
 - An answer has at most 16 MiB. A page of a query has at most 1 MB of data, so
   only one made of very many tiny values could be longer; `limit` helps then.

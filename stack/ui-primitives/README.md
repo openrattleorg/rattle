@@ -14,12 +14,15 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/context_menu.rt`](src/context_menu.rt) | The menu of an area: opens by right click, a long press, the menu key or Shift+F10, and stays inside the window |
 | [`src/tabs.rt`](src/tabs.rt) | Tabs: Left/Right select and go round, only the selected tab takes Tab, other panels hidden |
 | [`src/accordion.rt`](src/accordion.rt) | Headings with buttons that show or hide named regions, one or several open |
+| [`src/collapsible.rt`](src/collapsible.rt) | A button that shows or hides one region |
 | [`src/slider.rt`](src/slider.rt) | A whole-number slider: arrows, Page Up/Down, Home/End, clamped and snapped to steps |
 | [`src/range_slider.rt`](src/range_slider.rt) | Two slider thumbs for a low and a high value: each has its own label and limits, they can meet but not cross |
 | [`src/switch.rt`](src/switch.rt) | An on/off switch: Space or Enter flips it |
+| [`src/checkbox.rt`](src/checkbox.rt) | A checkbox: on, off or mixed; Space flips it, a mixed box becomes checked |
 | [`src/tooltip.rt`](src/tooltip.rt) | A tip shown on focus or hover that describes its trigger; Escape hides it |
 | [`src/hover_card.rt`](src/hover_card.rt) | A link with a panel about where it leads: opens on hover after a rest or on focus at once, stays while the pointer or focus is on it, Escape closes it |
 | [`src/select.rt`](src/select.rt) | A combobox over a listbox: opens on the choice, Up/Down, typeahead, Enter chooses, Escape cancels |
+| [`src/listbox.rt`](src/listbox.rt) | A multi-select list box: Up/Down and typeahead move focus, Space and Shift+arrows toggle choices, Control+A selects all enabled options |
 | [`src/combobox.rt`](src/combobox.rt) | A text box that filters a list: matches any part of a label, arrows go round the matches, Enter chooses, Escape or leaving puts the choice back |
 | [`src/number_field.rt`](src/number_field.rt) | A whole number typed or stepped by arrows and buttons: kept within its limits, half-typed text left alone until the user is done |
 | [`src/search_field.rt`](src/search_field.rt) | A search box with a clear button that appears once there is text: Escape clears it, and clearing returns focus to the box |
@@ -39,6 +42,7 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/table_of_contents.rt`](src/table_of_contents.rt) | A table of contents: links to the headings of a long page, nested by level, marking the section in view as the page scrolls |
 | [`src/virtual_list.rt`](src/virtual_list.rt) | A list of any length that builds only the rows near the visible part and the focused one; rows of different heights, measured as they show |
 | [`src/feed.rt`](src/feed.rt) | A growing list of articles with paging keys, load announcements and a retry button |
+| [`src/sortable_list.rt`](src/sortable_list.rt) | Reorder a list with a keyboard or pointer, with a preview and spoken positions |
 | [`src/scroll_area.rt`](src/scroll_area.rt) | A part that scrolls, with a scroll bar to style: the thumb is dragged, a press beside it moves a page, and the area takes the keys |
 | [`src/pull_to_refresh.rt`](src/pull_to_refresh.rt) | A list that loads again when a finger pulls it down from its top, or by its button |
 | [`src/file_drop.rt`](src/file_drop.rt) | A drop zone with a real file button: drag or choose files, checked against type, count and size limits, with a remove button for each chosen file |
@@ -52,12 +56,15 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/rich_text.rt`](src/rich_text.rt) and [`src/rich_text/`](src/rich_text/) | The document of a rich text editor: paragraphs, headings and lists with bold, italic and links, a selection, undo by the word, compositions, and pasted HTML read down to those. [Browser editing](#rich-text) |
 | [`src/toast.rt`](src/toast.rt) | Toasts in a polite region, errors in an assertive one, closing on time, by button or by Escape |
 | [`src/progress.rt`](src/progress.rt) | A read-only progress bar: a value in a range, or no value while it is indeterminate |
+| [`src/meter.rt`](src/meter.rt) | A read-only meter: a value in a range marked as low, good or high, named in text as well as colour |
 | [`src/loading.rt`](src/loading.rt) | A spinner and a skeleton: announced waits that take no focus |
 | [`src/avatar.rt`](src/avatar.rt) | An avatar: the image, or the name's initials when it fails |
+| [`src/avatar_group.rt`](src/avatar_group.rt) | A group of avatars: the first few, then one item for the rest |
 | [`src/badge.rt`](src/badge.rt) | A badge: a count that caps at its maximum and hides at zero |
 | [`src/separator.rt`](src/separator.rt) | A horizontal or vertical divider: announced when meaningful, ignored when decorative; never a Tab stop |
 | [`src/breadcrumb.rt`](src/breadcrumb.rt) | A breadcrumb: the trail ending in the current page, with decorative separators |
 | [`src/pagination.rt`](src/pagination.rt) | Pagination: page numbers with gaps, and Previous/Next that stop at the ends |
+| [`src/stepper.rt`](src/stepper.rt) | The steps of a form of several pages, each done, current or still to come: the user can go to a done step and to the first that is not done, and to the others only when the caller allows skipping |
 | [`src/roving.rt`](src/roving.rt) | The shared arrow, Home/End and typeahead model, skipping disabled items |
 | [`src/key.rt`](src/key.rt) | `Key`, read from the platform's key names |
 | `src/tests.rt` and [`src/tests/`](src/tests/) | Keyboard and accessibility-tree tests, one file per component |
@@ -71,6 +78,20 @@ let mut wifi = Switch::new(false);
 wifi.key(Key::Space);               // on
 let view = wifi.view("Wi-Fi")?;     // <button role="switch" aria-checked="true" data-state="on">Wi-Fi</button>
 ```
+
+## Multi-select list boxes
+
+`ListBox::new("fruit", &[("Apple", false), ("Banana", false)])` uses a
+unique ID and pairs of the label and whether the option is disabled.
+Call `view("Fruit")` with the accessible name. The list itself takes Tab;
+move focus to that list on a `Target::Trigger` reply, and render again to
+announce its active option. `click` takes the zero-based option index and
+`selected` returns all selected indices. Pass `Key` and the Shift and Control
+flags to `key`: cancel the default on a nonempty reply; leave other chords
+(including Alt and Meta combinations) and Tab to the platform. Call `leave`
+when focus exits the list so the next entry starts at the first selected or
+first enabled option. Control+A selects all enabled choices without moving
+focus; use `selected` rather than the single `Reply::chose` to read the result.
 
 ## Tree grids
 
@@ -146,8 +167,11 @@ The components hold state and markup; the app passes them what happened. For tho
 | Sidebar | The same, and the width of the window when it changes, with whether focus is in the sidebar |
 | Tree grid | Pass keys and clicked rows or cells to the grid, render again, and move focus to the target in its reply. Call `leave` when focus exits the whole table |
 | Data table | A click on a column name (`press`), and the text of a filter after each edit (`filter`); `shown` says which of its rows are shown |
+| Stepper | A click on a step (`press`), and `finish` when the current page is filled in: it returns the page to show, or none after the last when all are done. Move focus to the current step, as the reply of `press` says, or into the new page. When `finish` returns none, no step is current: move focus to what the app shows next. When a done step has to be filled in again, build the stepper anew with that step not done, and with `skippable` again if it was set |
+| Pagination | A click on a page number (`press`), on Previous (`previous`) and on Next (`next`). When the reply has a focus, render again and move it to the current page, the one with `aria-current` |
 | Virtual list | How far it is scrolled (`scroll`), the height of the visible part (`set_view`) and of each row built (`measured`); after each change, scroll to `top` |
 | Feed | Which post received focus (`focus_post`), the last visible post when the page scrolls and after each render (`visible_through`), and each load's result |
+| Sortable list | Keys, handle focus and button activation, measured row heights and pointer positions, and cancellation on focus loss or pointer cancel. Apply a returned move to the app's rows after the drop. |
 | Scroll area | The lengths of the content and the view (`resize`), the position when it scrolls (`scroll`), and the pointer on the bar: `press`, `drag`, `release`; after each change, scroll to `position` |
 | Pull to refresh | The position when it scrolls (`scroll`), and the first finger: `press`, `drag`, `release`, or `cancel` when the platform takes the touch over. Load when `release` or `refresh` (the button) returns true, then call `done` |
 | File drop | `drag_over` when a drag enters, `leave` or `cancel` when it leaves, and `drop` or `choose` with the files; `remove` for the button on a chosen file |
@@ -204,6 +228,53 @@ the last article, or to the feed when it is empty. After `ended` the
 status announces the end, with a separate app-supplied message when
 there were no posts. The [example](examples/feed.rt) renders these
 states for the [Chrome check](test_tree_grid.py).
+
+## Sortable lists
+
+Give `SortableList::new` the row names in the app's order. `view` builds a
+named list and a polite live region. Give its row callback display content
+without focusable elements so the list has one Tab stop. Use `ENGLISH` or
+supply a `Words` formatter for the handle labels and announcements. The
+formatter receives a one-based place. When a move is canceled, it receives
+the original place and row count, even if the app removed the row.
+
+Up, Down, Home and End focus handles. Space or Enter picks up the focused
+row and sets the handle's pressed state. `ENGLISH` includes the move keys in
+the pickup announcement. A custom `Words` formatter supplies its own
+announcement. Up and Down preview the previous and next place in either
+text direction. Left and Right are aliases while lifted. Home and End preview
+the first and last place. Space or Enter drops the row. Escape or loss of focus cancels the move.
+Move focus according to `Reply::focus`,
+keep the handle visible, and prevent the key's default when `Reply::handled`
+is true. Prevent the default on repeated Space and Enter keydowns at the
+handle and skip passing them to `key`. Pass repeated arrow keys through.
+Route button activation without a key or pointer event through the same
+action. Pass a new handle's focus to `focus` and call `cancel` when focus
+leaves a lifted handle.
+
+For a pointer, pass a press on a handle and the primary pointer coordinates
+relative to the viewport. Pass the row heights in the app's order, including
+spacing, and the current scroll position to `drag`. The first movement past
+the threshold lifts the row and previews its current place. Feed each tick's
+`edge` result to the host's scroller, then pass the actual scroll position and
+pointer back to `drag`. On pointer up call
+`release`, and on pointer cancellation call `cancel`. Escape also cancels
+a press before it reaches the drag threshold.
+
+A returned `Move` supplies two zero-based indices. Remove the row at `from`,
+insert it at `to`, then update the names with `set_names`. A change to the
+names or row count during a lift cancels the move. Before replacing or
+reordering rows with the same names in the same order, call `cancel` so
+the pending move cannot apply to a different row. The preview does not
+change the app's order. This component builds all its rows. Moving between
+lists, moving several rows, and combining it with `virtual_list` are outside
+its scope.
+
+Run `python3 -B stack/ui-primitives/test_tree_grid.py --adapter` to check the
+example's event adapter and its planted faults in Chrome without building the app.
+Without `--adapter` the command runs that check and those of the tree grid and
+the feed. Once Rattle supports the browser target, it also checks the compiled
+example's keyboard, mouse and touch input, including a drag that scrolls.
 
 ## One-time codes
 

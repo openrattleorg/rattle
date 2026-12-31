@@ -13,6 +13,7 @@ from Rattle.core.specs.Unsafe.Allocator.Kept {𝓁} use fkept
 from Rattle.core.specs.Unsafe.Allocator.Trait use life_of
 from Rattle.core.specs.Unsafe.Allocator.Words use HeapModel
 from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use with_marks
+from Rattle.core.specs.Lemmas.Unsafe.Memory.Slots {𝓁} use Slot
 from Rattle.core.specs.Unsafe.Memory use size_of
 from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌⊢◌
 from RattleDescriptions.DataType {𝓁} use fixed_in, parameter_in
@@ -27,7 +28,7 @@ from RattleOwnership.Name {𝓁} use Name, concrete_of
 from RattleOwnership.Proofs.Lifetime use ⊑_static
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
-from RattleOwnership.Values use first_value, other_values, pointer_of, slice_length, values_in
+from RattleOwnership.Values use first_value, other_values, pointer_of, values_in
 from RattleSep.Script {𝓁} use ◌▸◌
 from RattleSpecs.Contract {𝓁} use the_logic
 from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, alone, choosing₁, itself, mono, ◌⨾◌
@@ -37,14 +38,14 @@ from RattleSpecs.Proofs.SepScript {𝓁} use entailed
 from RattleTypes.Rules.Inclusion {𝓁} use included_statically
 from RattleTypes.Rules.Ownership {𝓁} use below_refl
 from std.List use [], ◌∷◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- For the shape of a type that holds `Vec::new()` or `Slots::new()`.
 abbrev pub empty_vec : Shape
 empty_vec = owner_with [ with_fields [ dangling, word 0, word 0 ], with_fields [] ]
 
 abbrev pub no_slots : Shape
-no_slots = owner_with [ dangling, word 0 ]
+no_slots = owner_with [ with_fields [ dangling, word 0 ], with_fields [] ]
 
 mod _ ⦃D : Declarations⦄ where
   pub no_room_at : (T : Name) (p : Pointer) (capacity : ℕ)
@@ -104,25 +105,29 @@ vec-Vec-first_values = record {
       ▸ entailed (choosing _ (p, 0, alloc, allocator_in v, met.0.lower) (alone ⨾ mono itself empty));
 }
 
-abbrev pub slot_content : (arguments : Name) → Name
-slot_content a = parameter_in types.vec-block-Slots-head a 0
-
-abbrev pub vec-block-Slots-first_values :
-    FirstValues λ D a. slots.definition ⦃D = D⦄ (fixed_in a).self (slot_content a)
+-- Its allocator comes after its two words.
+abbrev pub vec-block-Slots-first_values : FirstValues λ D a.
+    let parameter = parameter_in types.vec-block-Slots-head a in
+    let it = core.alloc-allocator-Allocator-kept_in Model (parameter 2) in
+    slots.definition ⦃D = D⦄ (fixed_in a).self it.heap it.Extra (parameter 0) (parameter 1)
 vec-block-Slots-first_values = record {
   of_value = λ D a v.
-      let c = concrete_of (slot_content a) in
+      let parameter = parameter_in types.vec-block-Slots-head a in
+      let c = concrete_of (Slot (parameter 0)) in
+      let empty = slots.block ⦃D = D⦄ c (buffer_in v) 0 in
       record outright {
+        parts = [ (parameter 1, allocator_in v) ];
         demand = λ _.
-            both_of (computes_to ℕ (slice_length v) 0)
-              (dangles D c (slots.start_of ⦃D = D⦄ v).address);
+            both_of (computes_to Value (fields ⦃D = D⦄ (fixed_in a).self empty (allocator_in v)) v)
+              (dangles D c (buffer_in v).address);
       };
-  owns = λ a v _ _ met.
-      let is_zero = met.0.lower in
-      let no_room = no_room_at (slot_content a) (slots.start_of v) _ is_zero met.1.lower in
-      entailed (
-        add_emp
-        ⨾ mono itself (give no_room ⨾ on_left _)
-        ⨾ give (λ has_room. absurd (omega only (has_room, is_zero)), (refl, sym is_zero),
-            (no_room.1).0));
+  owns = λ a v models each met.
+      let parameter = parameter_in types.vec-block-Slots-head a in
+      let U = Slot (parameter 0) in
+      let p = buffer_in v in
+      let it = core.alloc-allocator-Allocator-kept_in Model (parameter 2) in
+      let alloc = models (parameter 1) (allocator_in v) in
+      let empty = no_room_buffer it.heap it.Extra U (parameter 1) alloc p
+        (no_room_at U p 0 refl met.1.lower) in
+      each.0 ▸ entailed (choosing _ (p, alloc, allocator_in v, met.0.lower) (alone ⨾ mono itself empty));
 }

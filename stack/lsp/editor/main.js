@@ -3,7 +3,7 @@
 //
 // The editor's side of the Rattle language server: starts the program that the
 // user's own settings name, and shows its errors, hovers, definitions,
-// references and completions. It has no other parts, downloads nothing and
+// references, completions and renames. It has no other parts, downloads nothing and
 // sends nothing.
 "use strict";
 
@@ -37,10 +37,12 @@ function activate(context) {
         workspace.onDidSaveTextDocument((document) => tell("didSave", document)),
         workspace.onDidCloseTextDocument((document) => tell("didClose", document)),
         languages.registerDocumentSymbolProvider(FILES, {provideDocumentSymbols: symbols}),
+        languages.registerWorkspaceSymbolProvider({provideWorkspaceSymbols: workspaceSymbols}),
         languages.registerHoverProvider(FILES, {provideHover: hover}),
         languages.registerDefinitionProvider(FILES, {provideDefinition: definition}),
         languages.registerReferenceProvider(FILES, {provideReferences: references}),
         languages.registerCompletionItemProvider(FILES, {provideCompletionItems: completion}, ".", ":"),
+        languages.registerRenameProvider(FILES, {prepareRename, provideRenameEdits: rename}),
     );
     return restart();
 }
@@ -147,6 +149,40 @@ async function references(document, position, {includeDeclaration}) {
     return (await ask("references", document, position, {includeDeclaration}))?.map(place);
 }
 
+async function prepareRename(document, {line, character}) {
+    if (!isReady) return null;
+    const found = await client.askResult("textDocument/prepareRename", {
+        textDocument: {uri: document.uri.toString()},
+        position: {line, character},
+    });
+    return found && range(found);
+}
+
+async function rename(document, {line, character}, newName) {
+    if (!isReady) return null;
+    const versions = new Map((vscode.workspace.textDocuments ?? []).map((doc) => [doc.uri.toString(), doc.version]));
+    const found = await client.askResult("textDocument/rename", {
+        textDocument: {uri: document.uri.toString()},
+        position: {line, character},
+        newName,
+    });
+    if (!found) return null;
+    const edit = new vscode.WorkspaceEdit();
+    if (found.changes) {
+        const current = new Map((vscode.workspace.textDocuments ?? []).map((doc) => [doc.uri.toString(), doc.version]));
+        for (const uri of Object.keys(found.changes)) {
+            if ((versions.has(uri) || current.has(uri)) && current.get(uri) !== versions.get(uri)) {
+                throw new Error("The document changed while renaming.");
+            }
+        }
+        for (const [uri, edits] of Object.entries(found.changes)) {
+            const file = vscode.Uri.parse(uri);
+            for (const {range: where, newText} of edits) edit.replace(file, range(where), newText);
+        }
+    }
+    return edit;
+}
+
 async function completion(document, position) {
     const found = await ask("completion", document, position);
     if (!found) return null;
@@ -156,6 +192,14 @@ async function completion(document, position) {
         return Object.assign(item, {sortText, detail});
     });
     return new vscode.CompletionList(items, found.isIncomplete);
+}
+
+async function workspaceSymbols(query, token) {
+    if (!isReady || token.isCancellationRequested) return null;
+    const found = await client.ask("workspace/symbol", {query}, token);
+    if (token.isCancellationRequested) return null;
+    return found?.map(({name, kind, containerName, location}) =>
+        new vscode.SymbolInformation(name, kind - 1, containerName ?? "", place(location)));
 }
 
 async function symbols(document) {

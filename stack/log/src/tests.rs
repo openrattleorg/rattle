@@ -491,6 +491,30 @@ fn get_with(router: &Router<Handler>, target: &str, extra: &str) -> String {
 }
 
 #[test]
+fn wrap_keeps_the_response_when_the_request_line_is_filtered_out() {
+    for (min, expected_lines) in [(Level::Info, 1), (Level::Warn, 0)] {
+        let (log, mem) = logger(min);
+        let requests = Requests::new(log, Counting(AtomicUsize::new(1)));
+        let handler = requests.wrap(
+            "/wrapped",
+            Box::new(|_: &Call, _: &crate::Ctx| Response::text(201, "created")) as Routed,
+        );
+        let router = Router::new().route("GET", "/wrapped", handler);
+
+        let answer = get(&router, "/wrapped");
+        assert!(answer.starts_with("HTTP/1.1 201 "), "{answer}");
+        assert!(answer.ends_with("\r\n\r\ncreated"), "{answer}");
+
+        let lines = mem.lines();
+        assert_eq!(lines.len(), expected_lines, "{}", mem.text());
+        if let Some(line) = lines.first() {
+            assert_eq!((text(line, "msg"), text(line, "level")), ("request", "info"));
+            assert_eq!(line.get("status").and_then(Value::as_f64), Some(201.0));
+        }
+    }
+}
+
+#[test]
 fn a_request_line_has_method_route_pattern_status_duration_and_id() {
     let (log, mem) = logger(Level::Info);
     let router = app(log);

@@ -1,16 +1,37 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Nothing can walk the stack, so a backtrace has no frames. These types let an error that carries one compile.
+//! The calls that led to a place, on x86-64 Linux. Elsewhere a backtrace is unsupported.
 //! The environment decides, as in Rust, whether `capture` tries at all.
+
+mod frames;
+mod symbols;
 
 use crate::env;
 use crate::fmt::{self, Debug, Display, Formatter};
+use crate::string::String;
+use crate::vec::Vec;
 
 #[derive(Drop)]
 pub struct Backtrace {
+    calls: Calls,
+}
+
+/// What a backtrace knows.
+#[derive(Drop)]
+enum Calls {
+    Disabled,
     /// Something asked for frames, and there are none to give.
-    was_tried: bool,
+    Unsupported,
+    Known(Trace),
+}
+
+/// The names of the functions, the innermost first.
+#[derive(Drop)]
+struct Trace {
+    names: Vec<String>,
+    /// It goes back to where the program or the thread starts.
+    is_whole: bool,
 }
 
 #[derive(Debug, Drop, PartialEq, Eq)]
@@ -22,10 +43,13 @@ pub enum BacktraceStatus {
 
 impl Backtrace {
     pub const fn disabled() -> Backtrace {
-        Backtrace { was_tried: false }
+        Backtrace { calls: Calls::Disabled }
     }
 
     /// It is disabled unless the environment asks for backtraces. Otherwise it is what `force_capture` gives.
+    #[inline(never)]
+    #[partial]
+    #[unconfined]
     pub fn capture() -> Backtrace {
         if is_enabled() {
             Backtrace::force_capture()
@@ -34,15 +58,23 @@ impl Backtrace {
         }
     }
 
+    /// Its first name is that of the function that calls this.
+    #[inline(never)]
+    #[partial]
+    #[unconfined]
     pub fn force_capture() -> Backtrace {
-        Backtrace { was_tried: true }
+        let mark = [0u64];
+        match frames::calls_above(&mark) {
+            Some(trace) => Backtrace { calls: Calls::Known(trace) },
+            None => Backtrace { calls: Calls::Unsupported },
+        }
     }
 
     pub fn status(&self) -> BacktraceStatus {
-        if self.was_tried {
-            BacktraceStatus::Unsupported
-        } else {
-            BacktraceStatus::Disabled
+        match &self.calls {
+            Calls::Disabled => BacktraceStatus::Disabled,
+            Calls::Unsupported => BacktraceStatus::Unsupported,
+            Calls::Known(_) => BacktraceStatus::Captured,
         }
     }
 }
@@ -61,20 +93,37 @@ fn is_enabled() -> bool {
 
 impl Debug for Backtrace {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.was_tried {
-            "<unsupported>"
-        } else {
-            "<disabled>"
-        })
+        match &self.calls {
+            Calls::Disabled => f.write_str("<disabled>"),
+            Calls::Unsupported => f.write_str("<unsupported>"),
+            Calls::Known(trace) => {
+                f.write_str("Backtrace [")?;
+                let mut is_first = true;
+                for name in trace.names.iter() {
+                    f.write_str(if is_first { "" } else { ", " })?;
+                    crate::write!(f, "{{ fn: {name:?} }}")?;
+                    is_first = false;
+                }
+                f.write_str("]")
+            }
+        }
     }
 }
 
+/// A line for each call, as Rust prints them.
 impl Display for Backtrace {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.was_tried {
-            "unsupported backtrace"
-        } else {
-            "disabled backtrace"
-        })
+        match &self.calls {
+            Calls::Disabled => f.write_str("disabled backtrace"),
+            Calls::Unsupported => f.write_str("unsupported backtrace"),
+            Calls::Known(trace) => {
+                let mut index = 0usize;
+                for name in trace.names.iter() {
+                    crate::write!(f, "{index:>4}: {name}\n")?;
+                    index = index.saturating_add(1);
+                }
+                if trace.is_whole { Ok(()) } else { f.write_str("      (the calls before these can't be told)\n") }
+            }
+        }
     }
 }

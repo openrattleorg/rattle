@@ -52,6 +52,10 @@ class PrePushHookTest(unittest.TestCase):
         scripts.mkdir(parents=True)
         for name in ("fork_changes.py", "mistakes.py"):
             (scripts / name).write_bytes((ROOT / ".github/scripts" / name).read_bytes())
+        box = self.repo / "tools/maintainer/sandboxed.sh"
+        box.parent.mkdir(parents=True)
+        box.write_bytes((ROOT / "tools/maintainer/sandboxed.sh").read_bytes())
+        box.chmod(0o755)
         (self.repo / "README.md").write_text("base\n")
         self.git("-C", str(self.repo), "add", "-A")
         self.commit("base")

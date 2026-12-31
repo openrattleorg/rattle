@@ -26,6 +26,7 @@ step=$1; shift; name=; tests=; program=
 while [ $# -gt 0 ]; do
   case $1 in
     --tests) tests=" tests" ;;
+    */early.rt) if [ -n "$BORROW_ERROR" ]; then echo "$BORROW_ERROR" >&2; exit 1; fi ;;
     --crate-name) shift; name=$1 ;;
     --output) shift; : > "$1"; program=$1 ;;
     --codegen-output|--export-output) shift; : > "$1" ;;
@@ -156,6 +157,22 @@ class WhatRattleShBuilds(unittest.TestCase):
         self.assertIn(("object", "http tests"), asked)
         self.assertIn(("link", "http_tests"), asked)
         self.assertNotIn(("object", "server tests"), asked)
+
+    def test_gpu_borrow_requires_the_expected_diagnostic_with_or_without_its_code(self):
+        source = self.root / "stack" / "gpu" / "src"
+        source.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, source.parent)
+        (source / "stream.rt").write_text("    /// ```compile_fail\n    /// out.read();\n    /// ```\n")
+        message = "this is borrowed while it is mutably borrowed"
+        for diagnostic, accepted in ((f"error: {message}", True),
+                                     (f"error[borrow-conflict]: {message}", True),
+                                     (f"error[other]: {message}", False),
+                                     ("error[borrow-conflict]: another error", False),
+                                     ("", False)):
+            with self.subTest(diagnostic=diagnostic):
+                self.from_the_clean_build("gpu", STACK_DIRTY="gpu", CC="true", BORROW_ERROR=diagnostic)
+                verdict = "ok" if accepted else "FAILED"
+                self.assertIn(f"{verdict} gpu::scope_borrow", (self.out / "log/gpu.results").read_text())
 
     def test_the_one_crate_that_changed_is_built_once_with_its_tests_and_without_its_program(self):
         source = self.root / "stack" / "docs" / "src"
@@ -498,12 +515,15 @@ class StopsTestsThatRunAway(unittest.TestCase):
                          "    time.sleep(0.2); signal.pthread_kill(threading.get_ident(), %d)\n"
                          "threading.Thread(target=tell).start()\n" % (str(started), number))
             code += "sys.exit(it.main())"
+            # One job: a second one may be just starting its program when the signal comes, and whether the first end
+            # misses that is chance. The tests with missing_once hold that case, every time.
             run = subprocess.Popen([sys.executable, "-c", code, str(STACK / "controls.py")], env=dict(
-                os.environ, TMPDIR=str(temporary), STACK_RATTLE=str(top / "package"), STACK_JOBS="2"))
+                os.environ, TMPDIR=str(temporary), STACK_RATTLE=str(top / "package"), STACK_JOBS="1"))
             try:
-                until = time.monotonic() + 30
+                until = time.monotonic() + 240  # (a busy machine takes long to start three programs)
                 while not started.exists() and run.poll() is None and time.monotonic() < until:
                     time.sleep(0.02)
+                self.assertTrue(started.exists(), "the test program never started; the run ended with %s" % run.poll())
                 program = int(started.read_text())
                 if not beside:
                     run.send_signal(number)

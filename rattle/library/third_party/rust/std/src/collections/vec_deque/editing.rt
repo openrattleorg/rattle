@@ -5,13 +5,18 @@
 use super::capacity::make_room;
 use super::ring::{self, position};
 use super::{VecDeque, at, at_mut};
+use crate::alloc::Allocator;
 use crate::slot::{Slot, Slots};
 use core::mem;
 
-impl<T> VecDeque<T> {
+impl<T, A: Allocator> VecDeque<T, A> {
     pub fn insert(&mut self, index: usize, value: T)
         ensures { self.new ≡ take index self.old ++ (value ∷ drop index self.old) }
-        panics_only_if { length self.old < index }
+        panics_only_if {
+            length self.old < index
+            ⊎ specs.vec.InSomeCall A-Allocator.allocate-allows A-Allocator.deallocate-allows
+                A-Allocator.allocate_zeroed-allows A-Allocator.reallocate-allows
+        }
     {
         if index > self.len {
             core::panicking::abort("index out of bounds");
@@ -87,7 +92,7 @@ impl<T> VecDeque<T> {
         self.pop_back()
     }
 
-    pub fn append(&mut self, other: &mut VecDeque<T>)
+    pub fn append(&mut self, other: &mut VecDeque<T, A>)
         ensures gains { self.new ≡ self.old ++ other.old }
         ensures empties { other.new ≡ [] }
     {
@@ -111,18 +116,24 @@ impl<T> VecDeque<T> {
         self.len -= count;
     }
 
-    pub fn split_off(&mut self, start: usize) -> VecDeque<T>
+    pub fn split_off(&mut self, start: usize) -> VecDeque<T, A>
+    where
+        A: Copy,
         ensures kept { self.new ≡ take start self.old }
         ensures rest { result ≡ drop start self.old }
         ensures fits { start ≤ length self.old }
-        panics_only_if { length self.old < start }
+        panics_only_if {
+            length self.old < start
+            ⊎ specs.vec.InSomeCall A-Allocator.allocate-allows A-Allocator.deallocate-allows
+                A-Allocator.allocate_zeroed-allows A-Allocator.reallocate-allows
+        }
     {
         if start > self.len {
             core::panicking::abort("index out of bounds");
         }
         let len = self.len - start;
         let from = position(self.slots.capacity(), self.head, start);
-        let mut slots = Slots::with_capacity(len);
+        let mut slots = Slots::with_capacity_in(len, *self.allocator());
         ring::move_in(slots.as_mut_slice(), 0, 0, self.slots.as_mut_slice(), from, len);
         self.len = start;
         VecDeque { slots, head: 0, len }
@@ -163,7 +174,7 @@ impl<T> VecDeque<T> {
     }
 }
 
-impl<T: Drop> VecDeque<T> {
+impl<T: Drop, A: Allocator> VecDeque<T, A> {
     /// Nothing is dropped until every element has been tested.
     pub fn retain<F: FnMut(&T) -> bool + Unconditional + Drop>(&mut self, mut keep: F)
         ensures { specs.vec.Retains F-FnMut.post keep self.old self.new }

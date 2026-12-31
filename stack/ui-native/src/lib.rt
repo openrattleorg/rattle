@@ -1,0 +1,375 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use ui::diff::Path;
+use ui::element::{Element, Node};
+
+mod style;
+use style::{Paint, Style};
+
+/// A signed length in units of 1/64 CSS pixel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Px(i32);
+
+impl Px {
+    /// Converts whole pixels, saturating at the ends of the representable range.
+    pub const fn whole(px: i32) -> Px {
+        if px < i32::MIN / 64 { Px(i32::MIN) }
+        else if px > i32::MAX / 64 { Px(i32::MAX) }
+        else { Px(px * 64) }
+    }
+
+    /// Creates a length from units of 1/64 CSS pixel.
+    pub const fn from_units(units: i32) -> Px { Px(units) }
+    /// Returns the length in units of 1/64 CSS pixel.
+    pub const fn units(self) -> i32 { self.0 }
+
+    /// Reads a signed decimal in pixels, rounding down to the next unit.
+    pub fn parse(decimal: &str) -> Option<Px> {
+        let (negative, number) = match decimal.as_bytes().first() {
+            Some(b'-') => (true, &decimal[1..]),
+            Some(b'+') => (false, &decimal[1..]),
+            _ => (false, decimal),
+        };
+        let (whole, fraction) = match number.split_once('.') {
+            Some((_, "")) => return None,
+            Some(parts) => parts,
+            None => (number, ""),
+        };
+        if whole.is_empty() && fraction.is_empty() { return None; }
+        let mut integer = 0i64;
+        for digit in whole.bytes() {
+            if !digit.is_ascii_digit() { return None; }
+            integer = integer * 10 + (digit - b'0') as i64;
+            if integer > 33_554_432 { return None; }
+        }
+        // A 1/64 boundary always terminates within six decimal places.
+        let mut numerator = 0i64;
+        let mut denominator = 1;
+        let mut tail = false;
+        for digit in fraction.bytes() {
+            if !digit.is_ascii_digit() { return None; }
+            if denominator < 1_000_000 {
+                numerator = numerator * 10 + (digit - b'0') as i64;
+                denominator *= 10;
+            } else {
+                tail |= digit != b'0';
+            }
+        }
+        let fraction_units = numerator * 64;
+        let magnitude = integer * 64 + fraction_units / denominator;
+        let units = if negative {
+            -magnitude - i64::from(fraction_units % denominator != 0 || tail)
+        } else {
+            magnitude
+        };
+        i32::try_from(units).ok().map(Px)
+    }
+}
+
+/// An axis-aligned rectangle in viewport coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: Px,
+    pub y: Px,
+    pub width: Px,
+    pub height: Px,
+}
+
+/// An element tree and the viewport to lay it out in.
+pub struct Page<'a> {
+    root: &'a Element,
+    width: Px,
+    height: Px,
+}
+
+impl<'a> Page<'a> {
+    /// Sets the element tree and viewport dimensions excluding scrollbars.
+    pub fn new(root: &'a Element, width: Px, height: Px) -> Page<'a> {
+        Page { root, width, height }
+    }
+}
+
+/// Identifies a box in the layout that returned it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoxId(u32);
+
+/// Stores a box and its links into the input tree.
+#[derive(Debug)]
+struct Entry<'a> {
+    parent: Option<BoxId>,
+    slot: usize,
+    children: Vec<(usize, BoxId)>,
+    border: Rect,
+    content: Rect,
+    _paint: Paint<'a>,
+}
+
+/// Boxes for the visible elements in a page.
+#[derive(Debug, Default)]
+pub struct Layout<'a> {
+    entries: Vec<Entry<'a>>,
+}
+
+impl<'a> Layout<'a> {
+    /// Returns the number of boxes in this layout.
+    pub fn len(&self) -> usize { self.entries.len() }
+
+    /// Finds a box by its child indices in the input tree.
+    pub fn find(&self, path: &[usize]) -> Option<BoxId> {
+        self.entries.first()?;
+        let mut id = BoxId(0);
+        for slot in path {
+            let children = &self.entries[id.0 as usize].children;
+            let index = children.binary_search_by_key(slot, |child: &(usize, BoxId)| child.0).ok()?;
+            id = children[index].1;
+        }
+        Some(id)
+    }
+
+    /// Returns the child indices of this box's element in the input tree.
+    pub fn path(&self, mut id: BoxId) -> Path {
+        let mut path = Vec::new();
+        while let Some(parent) = self.parent(id) {
+            path.push(self.entries[id.0 as usize].slot);
+            id = parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// Returns the enclosing box, if there is one.
+    pub fn parent(&self, id: BoxId) -> Option<BoxId> { self.entries[id.0 as usize].parent }
+    /// Returns the box's outer rectangle, including padding.
+    pub fn border_box(&self, id: BoxId) -> Rect { self.entries[id.0 as usize].border }
+    /// Returns the rectangle inside the padding.
+    pub fn content_box(&self, id: BoxId) -> Rect { self.entries[id.0 as usize].content }
+}
+
+/// The kind of input or computation that prevented layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Declaration, Selector, Rule, Attribute, Tag, Text, Font, Image, Geometry, Viewport, Limit }
+
+/// The input location of a diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum At { Node(Path), Sheet { sheet: usize, offset: usize }, Input }
+
+/// One reason that layout refused the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub kind: Kind,
+    pub at: At,
+    pub name: String,
+    pub value: String,
+}
+
+/// The diagnostics returned when layout cannot produce boxes.
+#[derive(Debug, Default)]
+pub struct Refused {
+    diagnostics: Vec<Diagnostic>,
+    more: bool,
+}
+
+impl Refused {
+    /// Returns the diagnostics retained for this page.
+    pub fn diagnostics(&self) -> &[Diagnostic] { &self.diagnostics }
+    /// Reports whether the diagnostic limit hid another issue.
+    pub fn more(&self) -> bool { self.more }
+
+    /// Records an issue at an element path or at the page input.
+    fn add(&mut self, kind: Kind, path: Option<&[usize]>, name: &str, value: &str) {
+        if self.diagnostics.len() == 100 {
+            self.more = true;
+            return;
+        }
+        let at = match path {
+            Some(path) => At::Node(path.to_vec()),
+            None => At::Input,
+        };
+        self.diagnostics.push(Diagnostic { kind, at, name: name.into(), value: value.into() });
+    }
+
+    /// Says whether a geometry error or a limit ended layout.
+    fn stop(&self) -> bool {
+        self.more || self.diagnostics.last().is_some_and(|issue| issue.kind == Kind::Geometry || issue.kind == Kind::Limit)
+    }
+}
+
+const MAX: i32 = 64_000_000;
+
+/// Checks that a coordinate or length lies within the layout range.
+fn size(units: i64) -> Option<Px> {
+    if (0..=MAX as i64).contains(&units) { Some(Px(units as i32)) } else { None }
+}
+
+// Round the decimal to nearest-even binary32 before snapping to layout units.
+// Work in multiples of that float's binary step without floating-point math.
+/// Rounds a CSS decimal to binary32 and snaps it down to a layout unit.
+fn css_pixels(number: &str) -> Option<Px> {
+    let floor = size(Px::parse(number)?.units() as i64)?;
+    let exponent = if floor.units() == 0 { -7 } else { 25 - (floor.units() as u32).leading_zeros() as i32 };
+    let factor = 1i64 << (23 - exponent);
+    let number = number.trim_start_matches(['+', '-']);
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let integer = if whole.is_empty() { 0 } else { whole.parse::<i64>().ok()? };
+
+    // Decimal long multiplication keeps the leading discarded digit and
+    // whether any following digit was nonzero, even for a long fraction.
+    let mut carry = 0;
+    let mut remainder = 0;
+    let mut sticky = false;
+    // The first twelve decimals of the part below one step, and whether anything follows them.
+    let mut below = 0;
+    let mut more = false;
+    for digit in fraction.bytes().rev() {
+        let scaled = i64::from(digit - b'0') * factor + carry;
+        carry = scaled / 10;
+        sticky |= remainder != 0;
+        remainder = scaled % 10;
+        more |= below % 10 != 0;
+        below = remainder * 100_000_000_000 + below / 10;
+    }
+    // Browsers round to binary64 first, which moves a number by up to 2^-30 of a binary32 step. So close to the
+    // middle of a step, but not on it, that could turn the second rounding the other way.
+    let middle = 500_000_000_000;
+    if (below != middle || more) && (below - middle).abs() <= 1_000 { return None; }
+    let mantissa = integer * factor + carry;
+    let rounded = mantissa + i64::from(remainder > 5 || (remainder == 5 && (sticky || mantissa % 2 != 0)));
+    size(rounded * 64 / factor)
+}
+
+/// Finds markup that HTML parsing could handle differently, even under a hidden node.
+fn unsupported_markup(root: &Element) -> Option<(Path, &str)> {
+    let Element::Node(root) = root else { return None; };
+    if !style::supported_tag(root.tag()) { return Some((Vec::new(), root.tag())); }
+    let mut stack = vec![(root.children().iter().enumerate(), root.tag() == "a")];
+    let mut path = Vec::new();
+    while let Some((children, inside_anchor)) = stack.last_mut() {
+        match children.next() {
+            Some((slot, Element::Node(node))) => {
+                path.push(slot);
+                let anchor = node.tag() == "a";
+                if anchor && *inside_anchor { return Some((path, "a inside a")); }
+                if !style::supported_tag(node.tag()) { return Some((path, node.tag())); }
+                let inside_anchor = anchor || *inside_anchor;
+                stack.push((node.children().iter().enumerate(), inside_anchor));
+            }
+            Some(_) => {}
+            None => { stack.pop(); path.pop(); }
+        }
+    }
+    None
+}
+
+/// Tracks a block while its children are being laid out.
+struct Frame<'a> {
+    node: &'a Node,
+    id: BoxId,
+    next: usize,
+    children_height: i64,
+    height: Option<Px>,
+    padding_height: i64,
+}
+
+impl<'a> Frame<'a> {
+    /// Starts a visible box and leaves its height open until its children are placed.
+    fn open(element: &'a Element, area: Rect, parent: Option<(BoxId, usize)>, path: &[usize],
+            found: &mut Layout<'a>, refused: &mut Refused) -> Option<Self> {
+        let node = match element {
+            Element::Node(node) => node,
+            Element::Text(text) => {
+                if !text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+                    refused.add(Kind::Text, Some(path), "#text", text);
+                }
+                return None;
+            }
+        };
+        let style = Style::read(node, path, refused)?;
+        let [top, right, bottom, left] = style.padding.map(|px: Px| px.0 as i64);
+        let width = style.width.map_or((area.width.0 as i64 - left - right).max(0), |px| px.0 as i64);
+        let x = area.x.0 as i64 + left;
+        let y = area.y.0 as i64 + top;
+        let right_edge = x + width + right;
+        if size(right_edge).is_none() || size(y).is_none() {
+            refused.add(Kind::Geometry, Some(path), "edge",
+                        &format!("right={right_edge}, content-top={y} (1/64 px units)"));
+            return None;
+        }
+        let Ok(index) = u32::try_from(found.entries.len()) else {
+            refused.add(Kind::Limit, Some(path), "boxes", "too many boxes");
+            return None;
+        };
+        let id = BoxId(index);
+        let content = Rect { x: Px(x as i32), y: Px(y as i32), width: Px(width as i32), height: Px(0) };
+        let border = Rect { width: Px((left + width + right) as i32), height: Px(0), ..area };
+        let (parent, slot) = match parent {
+            Some((parent, slot)) => {
+                found.entries[parent.0 as usize].children.push((slot, id));
+                (Some(parent), slot)
+            }
+            None => (None, 0),
+        };
+        found.entries.push(Entry { parent, slot, children: Vec::new(), border, content, _paint: style.paint });
+        Some(Self { node, id, next: 0, children_height: 0, height: style.height, padding_height: top + bottom })
+    }
+}
+
+/// Lays out a tree at a zero-margin body, with the given viewport excluding scrollbars.
+/// Hidden subtrees and collapsible whitespace have no boxes.
+pub fn layout<'a>(page: &Page<'a>) -> Result<Layout<'a>, Refused> {
+    let mut refused = Refused::default();
+    for (name, length) in [("width", page.width), ("height", page.height)] {
+        if size(length.0 as i64).is_none() {
+            refused.add(Kind::Viewport, None, name, &format!("{} (1/64 px units)", length.0));
+        }
+    }
+    if !refused.diagnostics.is_empty() { return Err(refused); }
+    if let Some((path, tag)) = unsupported_markup(page.root) {
+        refused.add(Kind::Tag, Some(&path), "tag", tag);
+        return Err(refused);
+    }
+
+    let mut found = Layout::default();
+    let mut path = Vec::new();
+    let mut stack = Vec::new();
+    let viewport = Rect { x: Px(0), y: Px(0), width: page.width, height: page.height };
+    if let Some(frame) = Frame::open(page.root, viewport, None, &path, &mut found, &mut refused) {
+        stack.push(frame);
+    }
+    while !refused.stop() {
+        let Some(frame) = stack.last_mut() else { break; };
+        let entry = &mut found.entries[frame.id.0 as usize];
+        if let Some(child) = frame.node.children().get(frame.next) {
+            let slot = frame.next;
+            frame.next += 1;
+            path.push(slot);
+            // A completed child already checked its bottom edge.
+            let area = Rect { y: Px(entry.content.y.0 + frame.children_height as i32), ..entry.content };
+            if let Some(next) = Frame::open(child, area, Some((frame.id, slot)), &path, &mut found, &mut refused) {
+                stack.push(next);
+            } else {
+                path.pop();
+            }
+        } else {
+            let height = frame.height.map_or(frame.children_height, |px| px.0 as i64);
+            let border_height = height + frame.padding_height;
+            if size(entry.border.y.0 as i64 + border_height).is_none() {
+                refused.add(Kind::Geometry, Some(&path), "bottom", &format!("{} (1/64 px units)",
+                            entry.border.y.0 as i64 + border_height));
+                break;
+            }
+            entry.content.height = Px(height as i32);
+            entry.border.height = Px(border_height as i32);
+            stack.pop();
+            path.pop();
+            if let Some(parent) = stack.last_mut() { parent.children_height += border_height; }
+        }
+    }
+
+    if refused.diagnostics.is_empty() { Ok(found) } else { Err(refused) }
+}
+
+#[cfg(test)]
+mod tests;

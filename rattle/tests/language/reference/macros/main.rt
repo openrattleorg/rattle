@@ -1,0 +1,269 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The statements of docs/language/macros.md that hold as in Rust.
+
+// reference: macro.first-rule, macro.no-retry
+macro_rules! kind {
+    (stop) => { "the word stop" };
+    ($value:expr) => { "an expression" };
+    ($($token:tt)*) => { "tokens" };
+}
+
+fn rules() {
+    println!("{}, {}", kind!(stop), kind!(1 + 2));
+    println!("{}, {}", kind!(struct A), kind!(1, 2));
+}
+
+// reference: macro.fragments
+macro_rules! fragment {
+    (block $x:block) => { "block" };
+    (expr $x:expr) => { "expr" };
+    (ident $x:ident) => { "ident" };
+    (item $x:item) => { "item" };
+    (lifetime $x:lifetime) => { "lifetime" };
+    (literal $x:literal) => { "literal" };
+    (meta $x:meta) => { "meta" };
+    (pat $x:pat) => { "pat" };
+    (pat_param $x:pat_param) => { "pat_param" };
+    (path $x:path) => { "path" };
+    (stmt $x:stmt) => { "stmt" };
+    (tt $x:tt) => { "tt" };
+    (ty $x:ty) => { "ty" };
+    (vis $x:vis struct) => { "vis" };
+    ($($token:tt)*) => { "none" };
+}
+
+fn fragments() {
+    println!("{} {} {}", fragment!(block { 1 }), fragment!(expr 1 + 2), fragment!(ident name));
+    println!("{} {} {}", fragment!(item struct A;), fragment!(lifetime 'a), fragment!(literal -1));
+    println!("{} {} {}", fragment!(meta derive(Debug)), fragment!(path std::mem::swap), fragment!(stmt let x = 1));
+    println!("{} {}", fragment!(tt (1, 2)), fragment!(ty Vec<u8>));
+    println!("{} {}", fragment!(vis pub struct), fragment!(vis struct));
+    println!("{} {}", fragment!(pat 1 | 2), fragment!(pat_param 1 | 2));
+    println!("{} {}", fragment!(expr _), fragment!(expr const { 1 }));
+}
+
+// reference: macro.opaque
+macro_rules! is_five {
+    (5) => { "five" };
+    ($value:expr) => { "some expression" };
+}
+
+macro_rules! by_expr { ($value:expr) => { is_five!($value) }; }
+macro_rules! by_tt { ($value:tt) => { is_five!($value) }; }
+
+macro_rules! is_literal {
+    ($value:literal) => { "a literal" };
+    ($value:expr) => { "some expression" };
+}
+
+macro_rules! to_literal { ($value:expr) => { is_literal!($value) }; }
+macro_rules! to_word { ($word:ident) => { kind!($word) }; }
+
+fn passed_on() {
+    println!("{}, {}, {}", is_five!(5), by_expr!(5), by_tt!(5));
+    println!("{}, {}", to_literal!(5), to_word!(stop));
+}
+
+// reference: macro.repeat
+macro_rules! sum {
+    ($($value:expr),* $(,)?) => { 0 $(+ $value)* };
+}
+
+macro_rules! table {
+    ($($name:ident: $($value:expr),+;)*) => { [$((stringify!($name), sum!($($value),+))),*] };
+}
+
+// reference: macro.repeat-together
+macro_rules! add_pairs {
+    ($($left:expr),*; $($right:expr),*) => { [$($left + $right),*] };
+}
+
+macro_rules! scale {
+    ($by:expr; $($value:expr),*) => { [$($value * $by),*] };
+}
+
+// reference: macro.recursion
+macro_rules! count {
+    () => { 0 };
+    ($first:tt $($rest:tt)*) => { 1 + count!($($rest)*) };
+}
+
+fn repetitions() {
+    println!("{} {} {}", sum!(), sum!(1, 2, 3), sum!(1, 2,));
+    println!("{:?}", table!(a: 1, 2; b: 3;));
+    println!("{:?} {:?}", add_pairs!(1, 2; 30, 40), scale!(10; 1, 2, 3));
+    println!("{}", count!(a (b c) [d]));
+}
+
+// reference: macro.grouping
+macro_rules! double { ($value:expr) => { $value * 2 }; }
+macro_rules! double_tokens { ($($token:tt)*) => { $($token)* * 2 }; }
+macro_rules! add { ($a:expr, $b:expr) => { $a + $b }; }
+
+fn grouping() {
+    println!("{} {} {}", double!(1 + 2), double_tokens!(1 + 2), add!(1, 2) * 10);
+}
+
+fn next(n: &mut i32) -> i32 {
+    *n += 1;
+    *n
+}
+
+// reference: macro.argument-twice
+macro_rules! square { ($value:expr) => { $value * $value }; }
+macro_rules! only_if { ($condition:expr, $value:expr) => { if $condition { $value } else { 0 } }; }
+
+macro_rules! square_once {
+    ($value:expr) => {{
+        let value = $value;
+        value * value
+    }};
+}
+
+fn arguments() {
+    let mut n = 1;
+    println!("{}, then n is {}", square!(next(&mut n)), n);
+    let mut n = 1;
+    println!("{}, then n is {}", square_once!(next(&mut n)), n);
+    let mut n = 1;
+    println!("{}, then n is {}", only_if!(false, next(&mut n)), n);
+}
+
+// reference: macro.places
+macro_rules! bytes { ($length:expr) => { [u8; $length] }; }
+macro_rules! small { () => { 1 | 2 }; }
+
+struct Shape;
+
+macro_rules! getters {
+    ($($name:ident $value:expr;)*) => { $(fn $name(&self) -> i32 { $value })* };
+}
+
+impl Shape {
+    getters! { sides 4; corners 5; }
+}
+
+fn length(all: bytes!(3)) -> usize {
+    all.len()
+}
+
+fn places() {
+    let size = match 2 {
+        small!() => "small",
+        _ => "large",
+    };
+    println!("{} {} {} {}", length([0; 3]), size, Shape.sides(), Shape.corners());
+}
+
+// reference: macro.hygiene, macro.places
+macro_rules! add_ten {
+    ($value:expr) => {{
+        let x = 10;
+        $value + x
+    }};
+}
+
+macro_rules! set { ($name:ident) => { let $name = 7; }; }
+
+// reference: macro.hygiene-items, macro.places
+macro_rules! make_function { () => { fn made() -> i32 { 8 } }; }
+make_function!();
+
+// reference: macro.self
+struct Meters(i32);
+
+macro_rules! first_field { ($value:ident) => { $value.0 }; }
+macro_rules! make_twice { () => { fn twice(&self) -> i32 { self.0 * 2 } }; }
+
+impl Meters {
+    fn get(&self) -> i32 {
+        first_field!(self)
+    }
+
+    make_twice!();
+
+    fn more(&self) -> i32 {
+        macro_rules! plus_one { () => { self.0 + 1 }; }
+        plus_one!()
+    }
+}
+
+fn names() {
+    let x = 1;
+    set!(shown);
+    println!("{} {} {} {}", add_ten!(x), shown, made(), Meters(9).get());
+    println!("{} {}", Meters(9).twice(), Meters(9).more());
+    macro_rules! add_one { () => { x + 1 }; }
+    println!("{}", add_one!());
+}
+
+// reference: macro.shadow
+macro_rules! version { () => { 1 }; }
+
+fn early() -> i32 {
+    version!()
+}
+
+macro_rules! version { () => { 2 }; }
+
+fn standard() -> usize {
+    vec!(1, 2).len()
+}
+
+macro_rules! vec { ($($token:tt)*) => { [0; 9] }; }
+
+// reference: macro.scope
+mod inside {
+    pub fn call() -> i32 {
+        version!()
+    }
+}
+
+#[macro_use]
+mod opened {
+    macro_rules! from_opened { () => { 3 }; }
+}
+
+// reference: macro.path
+mod closed {
+    macro_rules! from_closed { () => { 4 }; }
+    pub(crate) use from_closed;
+}
+
+// reference: macro.export
+mod exported {
+    #[macro_export]
+    macro_rules! shared { () => { $crate::exported::helper() }; }
+
+    pub fn helper() -> i32 {
+        5
+    }
+}
+
+// reference: macro.namespace
+fn version() -> &'static str {
+    "a function"
+}
+
+fn scopes() {
+    println!("{} {} {}", early(), version!(), inside::call());
+    println!("{} {}", standard(), vec!(1, 2).len());
+    println!("{} {} {}", from_opened!(), closed::from_closed!(), crate::shared!());
+    println!("{} {}", version!(), version());
+}
+
+fn main() {
+    rules();
+    fragments();
+    passed_on();
+    repetitions();
+    grouping();
+    arguments();
+    places();
+    names();
+    scopes();
+}

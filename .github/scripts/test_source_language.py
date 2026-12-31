@@ -60,6 +60,30 @@ class State(unittest.TestCase):
         self.assertEqual(S.crates("no list"), set())
 
 
+class DocComments(unittest.TestCase):
+    PATH = "stack/orm/src/lib.rt"
+
+    def added(self, new, old="", upstream=""):
+        return S.comment_problems({self.PATH: old}, {self.PATH: new}, {self.PATH: upstream})
+
+    def test_a_new_item_with_no_comment_is_refused(self):
+        for text in ("fn a() {}", "pub struct a;", "#[inline]\nfn a() {}", "impl B {\n    pub fn a() {}\n}"):
+            self.assertEqual(kinds(self.added(text)), ["no-doc-comment"], text)
+
+    def test_a_comment_above_attributes_counts(self):
+        self.assertEqual(self.added("/// Does.\n#[inline]\nfn a() {}"), [])
+
+    def test_what_needs_no_comment_passes(self):
+        for text in ("fn main() {}", "#[test]\nfn a() {}", "impl T for B {\n    fn a() {}\n}",
+                     "#[cfg(test)]\nmod tests {\n    fn a() {}\n}", "/// Does.\nfn b() {\n    fn a() {}\n}"):
+            self.assertEqual(self.added(text), [], text)
+
+    def test_an_item_that_was_there_or_is_upstreams_passes(self):
+        self.assertEqual(self.added("fn a() {}\n", old="fn a() {}"), [])
+        self.assertEqual(self.added("fn a() {}", upstream="fn a() {}"), [])
+        self.assertEqual(S.comment_problems({"stack/x.rt": "fn a() {}"}, {"stack/y.rt": "fn a() {}"}, {}), [])
+
+
 class LeftOut(unittest.TestCase):
     """The list of stack/rattle.sh of what is in no Rattle build, against the marks in the sources."""
     SCRIPT = ("set -uo pipefail\n\n# Left out, and not in the lists below: a test under the mark is in no build.\n"

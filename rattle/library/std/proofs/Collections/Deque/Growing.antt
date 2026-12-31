@@ -1,0 +1,212 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A queue whose block changes its size.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Growing {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_elements
+use Rattle.core.specs.Unsafe.Slot as flat
+use Rattle.std.crate.needs {𝓁} as needs
+from Rattle.std.crate.proofs.Collections.Deque.Elements use at_element, counts, determines
+from Rattle.std.crate.proofs.Collections.Deque.Lists use by_index
+from Rattle.std.specs.Collections.Ring use
+    AreFull, Fits, HasGrown, elements, position, rejoined, slot
+from native.List use get_elem?, length, lengths, take
+from std.List use List, ◌++◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option
+from std.Path use subst, sym, ◌≡◌, ◌∙◌
+
+mod _ {A : Type 0} (old new : List (Option A)) (head first len : ℕ) where
+  pub same_ring : Fits old head len
+      → AreFull old head 0 len
+      → Fits new first len
+      → ((i : ℕ) → i < len → slot new first i ≡ slot old head i)
+      → AreFull new first 0 len × (elements new first len ≡ elements old head len)
+  same_ring fits full now same = (
+      (λ i above below empty. full i above below (sym (same i below) ∙ empty)),
+      determines new first len (elements old head len) (now, counts old head len fits full)
+        λ i below. same i below ∙ sym (at_element old head len fits full i below))
+
+mod _ {A : Type 0} (old extra : List (Option A)) (capacity : ℕ) where
+  pub first_part : (below : length old ≤ capacity) → take (length old) (take capacity old ++ extra) ≡ old
+  first_part below = same_elements _ _ λ i. grind only (by_index, below)
+
+  pub cut_ring : (len : ℕ) → len ≤ capacity × len ≤ length old × AreFull old 0 0 len
+      → let new = take capacity old ++ extra in
+        Fits new 0 len × AreFull new 0 0 len × (elements new 0 len ≡ elements old 0 len)
+  unfolding position slot
+  cut_ring len facts =
+      let new = take capacity old ++ extra in
+      let fits : Fits new 0 len = grind only (lengths, facts.0, facts.1) in
+      let ring = same_ring old new 0 0 len (grind only (lengths, facts.1)) facts.2 fits
+        λ i below. grind only (by_index, facts.0, facts.1, below) in
+      (fits, ring.0, ring.1)
+
+mod _ {A : Type 0} (slots : List (Option A)) (len : ℕ) where
+  unfolding position slot
+
+  pub from_start : len ≤ length slots → flat.AreFull (take len slots) → AreFull slots 0 0 len
+  from_start fits full i _ below empty = full i (grind only (by_index, fits, below, empty))
+
+mod _ {A : Type 0} (slots new : List (Option A)) (old head len : ℕ) where
+  abbrev Before : Type 0
+  Before =
+      let base = take old slots in
+      old < length slots × Fits base head len × AreFull base head 0 len × (length new ≡ length slots)
+
+  mod _ where
+    unfolding position slot rejoined
+
+    pub stayed : Before → len ≤ old - head → new ≡ slots → HasGrown (take old slots) new head len
+    stayed facts fits same =
+        let base = take old slots in
+        let now : Fits new head len = grind only (lengths, facts.0, facts.1, facts.3) in
+        let ring = same_ring base new head head len facts.1 facts.2 now
+          λ i below. grind only (by_index, facts.0, facts.1, facts.3, fits, same, below) in
+        let first : rejoined (length base) (length new) head len ≡ head =
+          grind only (lengths, facts.0, facts.1, facts.3, fits) in
+        subst (λ at. length base ≤ length new × Fits new at len × AreFull new at 0 len
+            × (elements new at len ≡ elements base head len)) (sym first)
+          (grind only (lengths, facts.0, facts.3), now, ring.0, ring.1)
+
+    pub moved : Before → (from to count : ℕ) → old - head < len
+        → let first = rejoined old (length slots) head len in
+          ((first ≡ head) × (from ≡ 0) × (to ≡ old) × (count ≡ len - (old - head)))
+          ⊎ ((first ≢ head) × (from ≡ head) × (to ≡ first) × (count ≡ old - head))
+        → flat.Gains slots new from to count
+        → ((at : ℕ) → flat.IsOutside at to count → flat.IsOutside at from count
+            → get_elem? new at ≡ get_elem? slots at)
+        → HasGrown (take old slots) new head len
+    moved facts from to count wraps way gains keeps =
+        let base = take old slots in
+        let first = rejoined old (length slots) head len in
+        let now : Fits new first len = grind only (lengths, facts.0, facts.1, facts.3, wraps) in
+        let same : (i : ℕ) → i < len → slot new first i ≡ slot base head i =
+          λ i below.
+            let there = position old head i in
+            let here = position (length slots) first i in
+            grind only (by_index, facts.0, facts.1, facts.3, wraps, way, below, gains here,
+              keeps there) in
+        let ring = same_ring base new head first len facts.1 facts.2 now same in
+        let is_first : rejoined (length base) (length new) head len ≡ first =
+          grind only (lengths, facts.0, facts.3) in
+        subst (λ at. length base ≤ length new × Fits new at len × AreFull new at 0 len
+            × (elements new at len ≡ elements base head len)) (sym is_first)
+          (grind only (lengths, facts.0, facts.3), now, ring.0, ring.1)
+
+pub collections-vec_deque-ring-rejoined-returns : needs.collections-vec_deque-ring-rejoined-returns-goal
+unfolding rejoined
+collections-vec_deque-ring-rejoined-returns known = grind
+
+pub collections-vec_deque-ring-rejoin-returns-then-len-front :
+    needs.collections-vec_deque-ring-rejoin-returns-then-len-front-goal
+collections-vec_deque-ring-rejoin-returns-then-len-front _ known =
+    let it = known.args in
+    stayed it.slots.old it.slots.new it.old it.head it.len
+      (known.requires.fits.0, known.requires.fits.1, known.requires.full, grind) grind grind
+
+pub collections-vec_deque-ring-rejoin-returns : needs.collections-vec_deque-ring-rejoin-returns-goal
+collections-vec_deque-ring-rejoin-returns _ known =
+    let it = known.args in
+    let before : Before it.slots.old it.slots.new it.old it.head it.len =
+      (known.requires.fits.0, known.requires.fits.1, known.requires.full, grind) in
+    elim known.if-to-head.branch [
+      | inl way ↦ grind (moved it.slots.old it.slots.new it.old it.head it.len before
+          0 it.old (it.len - (it.old - it.head)) grind (inl grind) grind grind)
+      | inr way ↦ grind (moved it.slots.old it.slots.new it.old it.head it.len before
+          it.head known.rejoined-to.result (it.old - it.head) grind (inr grind) grind grind)
+    ]
+
+pub collections-vec_deque-capacity-grown-rejoin-requires-clause-full :
+    needs.collections-vec_deque-capacity-grown-rejoin-requires-clause-full-goal
+collections-vec_deque-capacity-grown-rejoin-requires-clause-full _ known =
+    let it = known.args in
+    let same : take known.capacity-old.result known.as_mut_slice.result.old ≡ it.slots =
+      grind (first_part it.slots (flat.vacant (length known.resized-slots.result
+        - length (take known.next_capacity-capacity.result it.slots))) known.next_capacity-capacity.result grind) in
+    subst (λ slots. AreFull slots it.head 0 it.len) (sym same) known.requires.full
+
+pub collections-vec_deque-capacity-grown-returns-clause-grows :
+    needs.collections-vec_deque-capacity-grown-returns-clause-grows-goal
+collections-vec_deque-capacity-grown-returns-clause-grows _ known =
+    let it = known.args in
+    let same : take known.capacity-old.result known.as_mut_slice.result.old ≡ it.slots =
+      grind (first_part it.slots (flat.vacant (length known.resized-slots.result
+        - length (take known.next_capacity-capacity.result it.slots))) known.next_capacity-capacity.result grind) in
+    let there : known.borrow-as_mut_slice.new ≡ known.borrow.new = grind in
+    subst (λ new. HasGrown it.slots new it.head it.len) (sym there)
+      (subst (λ old. HasGrown old known.borrow.new it.head it.len) same known.rejoin.ensures.value)
+
+mod _ {A : Type 0} (old extra now : List (Option A)) where
+  pub still_first : now ≡ old ++ extra → take (length old) now ≡ old
+  still_first is = same_elements _ _ λ i. grind only (by_index, is)
+
+pub collections-vec_deque-capacity-try_grow-rejoin-requires-clause-full :
+    needs.collections-vec_deque-capacity-try_grow-rejoin-requires-clause-full-goal
+collections-vec_deque-capacity-try_grow-rejoin-requires-clause-full _ known =
+    let it = known.args in
+    let same : take known.capacity-old.result known.as_mut_slice.result.old ≡ it.slots.old =
+      grind (still_first it.slots.old (flat.vacant (it.capacity - length it.slots.old)) known.as_mut_slice.result.old
+        grind) in
+    subst (λ slots. AreFull slots it.head.old 0 it.len) (sym same) known.requires.full
+
+pub collections-vec_deque-capacity-try_grow-returns-clause-same :
+    needs.collections-vec_deque-capacity-try_grow-returns-clause-same-goal
+collections-vec_deque-capacity-try_grow-returns-clause-same _ known =
+    let it = known.args in
+    let same : take known.capacity-old.result known.as_mut_slice.result.old ≡ it.slots.old =
+      grind (still_first it.slots.old (flat.vacant (it.capacity - length it.slots.old)) known.as_mut_slice.result.old
+        grind) in
+    let grew : HasGrown it.slots.old known.borrow.new it.head.old it.len =
+      subst (λ old. HasGrown old known.borrow.new it.head.old it.len) same known.rejoin.ensures.value in
+    let long : length known.borrow.new ≡ it.capacity = grind lengths in
+    grind (grew.3, long)
+
+pub collections-vec_deque-ring-rejoin-move_within-requires-clause-target_fits :
+    needs.collections-vec_deque-ring-rejoin-move_within-requires-clause-target_fits-goal
+unfolding rejoined
+collections-vec_deque-ring-rejoin-move_within-requires-clause-target_fits _ known = grind lengths
+
+pub collections-vec_deque-ring-rejoin-move_within-else-to-head-requires-clause-target_fits :
+    needs.collections-vec_deque-ring-rejoin-move_within-else-to-head-requires-clause-target_fits-goal
+unfolding rejoined
+collections-vec_deque-ring-rejoin-move_within-else-to-head-requires-clause-target_fits _ known = grind lengths
+
+mod _ {A : Type 0} (old turned now : List (Option A)) (head len capacity : ℕ) where
+  pub shrunk : len ≤ capacity × capacity ≤ length turned
+      → flat.AreFull (take len turned)
+      → (elements turned 0 len ≡ elements old head len)
+      → now ≡ take capacity turned ++ flat.vacant (length now - capacity)
+      → Fits now 0 len × AreFull now 0 0 len × (elements now 0 len ≡ elements old head len)
+  shrunk fits full same is =
+      let start = from_start turned len (omega only fits) full in
+      let cut = cut_ring turned (flat.vacant (length now - capacity)) capacity len
+        (fits.0, omega only fits, start) in
+      subst (λ slots. Fits slots 0 len × AreFull slots 0 0 len × (elements slots 0 len ≡ elements old head len))
+        (sym is) (cut.0, cut.1, cut.2 ∙ same)
+
+pub collections-vec_deque-capacity-impl-VecDeque-T-A-shrink_to-invariant_of-self :
+    needs.collections-vec_deque-capacity-impl-VecDeque-T-A-shrink_to-invariant_of-self-goal
+collections-vec_deque-capacity-impl-VecDeque-T-A-shrink_to-invariant_of-self _ known =
+    let it = known.fields_of-self in
+    elim known.if-capacity-capacity.branch [
+      | inl way ↦
+          let kept = shrunk it.slots way.borrow.new way.borrow-replace_with.new it.head it.len
+            known.if-capacity-len.capacity grind way.to_start.ensures.full grind grind in
+          rw (way.self-slots-is, way.self-head-is) (record { fits = kept.0; full = kept.1 })
+      | inr way ↦ rw (way.self-slots-is, way.self-head-is) known.invariant_of-self
+    ]
+
+pub collections-vec_deque-capacity-impl-VecDeque-T-A-shrink_to-returns :
+    needs.collections-vec_deque-capacity-impl-VecDeque-T-A-shrink_to-returns-goal
+collections-vec_deque-capacity-impl-VecDeque-T-A-shrink_to-returns _ known =
+    let it = known.fields_of-self in
+    elim known.if-capacity-capacity.branch [
+      | inl way ↦
+          let kept = shrunk it.slots way.borrow.new way.borrow-replace_with.new it.head it.len
+            known.if-capacity-len.capacity grind way.to_start.ensures.full grind grind in
+          grind kept.2
+      | inr way ↦ grind
+    ]

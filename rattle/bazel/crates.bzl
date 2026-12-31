@@ -49,9 +49,6 @@ _SETTINGS = {
     "unproved_tests": "list",
 }
 
-# The RFC has this, and no code reads it yet. So a manifest can't have it, rather than have it ignored.
-_LATER = ["requires"]
-
 _BUILD = """load("{rules}", "rattle_library")
 
 rattle_library(
@@ -63,8 +60,6 @@ def _check_keys(what, value, required, optional = []):
     if type(value) != "dict":
         fail("%s has to be an object, not %s" % (what, value))
     for key in value:
-        if key in _LATER:
-            fail("%s has `%s`, which cargo rattle does not support yet" % (what, key))
         if key not in required and key not in optional:
             fail("%s has an unknown key `%s`" % (what, key))
     for key in required:
@@ -78,6 +73,35 @@ def _check_version(what, version):
 
 def _consists_of(text, characters):
     return not [it for it in text.elems() if it not in characters]
+
+def _is_name(name):
+    """Whether this can be a package's name."""
+    return type(name) == "string" and name[:1] in _LETTERS.elems() and _consists_of(name, _LETTERS + _DIGITS)
+
+def _check_requires(what, requires):
+    """`requires` names packages, and the least version of each that will do."""
+    if type(requires) != "dict":
+        fail("`requires` of %s has to be an object, not %s" % (what, repr(requires)))
+    for name, version in requires.items():
+        if not _is_name(name):
+            fail("`requires` of %s has the name %s, and a package's name is lowercase letters and digits that start with a letter" % (what, repr(name)))
+        _check_version("`requires` of %s for `%s`" % (what, name), version)
+
+def _meets(have, least):
+    """Whether `have` is at least `least`, with the same first number, or the same first two if that is 0."""
+    have = [int(it) for it in have.split(".")]
+    least = [int(it) for it in least.split(".")]
+    same = 1 if least[0] > 0 else 2
+    return have >= least and have[:same] == least[:same]
+
+def _check_listed(what, requires, listed, program):
+    """The program lists each package that is needed, in a version that will do. Nothing is chosen for it."""
+    for name in sorted(requires):
+        least = requires[name]
+        if name not in listed:
+            fail("%s requires %s %s: add `%s` to `packages` of %s, with that version or a compatible newer one" % (what, name, least, name, program))
+        if not _meets(listed[name], least):
+            fail("%s requires %s %s, and `packages` of %s has %s" % (what, name, least, program, listed[name]))
 
 def _check_source(what, package):
     """Where the package is from: a `path`, or a `url` with its `sha256`, and one of the two."""
@@ -158,21 +182,27 @@ def _quoted(what, text):
         fail("%s has to be text without quotes, backslashes and control characters, not %s" % (what, repr(text)))
     return '"%s"' % text
 
-def _dep(what, name, crates, library):
+def _dep(what, name, crates, library, requires):
     _quoted(what, name)
     if name in crates:
         return "//" + name
     if name in library:
         return str(Label("//library/" + name))
-    fail("%s names `%s`, which is neither a crate of its package nor of Rattle's library" % (what, name))
 
-def _setting(what, key, value, crates, library):
+    # A crate is named after its package, so the part before the first underscore says which one has it. The
+    # repositories that this extension makes see each other by their packages' names.
+    package = name.split("_")[0]
+    if package in requires and _consists_of(name, _LETTERS + _DIGITS + "_"):
+        return "@%s//%s" % (package, name)
+    fail("%s names `%s`, which is no crate of its package, of Rattle's library or of a package in `requires`" % (what, name))
+
+def _setting(what, key, value, crates, library, requires):
     what = "`%s` of %s" % (key, what)
     if type(value) != _SETTINGS[key]:
         fail("%s has to be a%s, not %s" % (what, {"bool": " boolean", "int": " whole number", "list": " list"}[_SETTINGS[key]], repr(value)))
     if type(value) == "list":
         if key in ["deps", "test_deps"]:
-            value = [_dep(what, it, crates, library) for it in value]
+            value = [_dep(what, it, crates, library, requires) for it in value]
         return "[%s]" % ", ".join([_quoted(what, it) for it in value])
     if type(value) == "int" and (value < 1 or value > _MOST):
         fail("%s has to be from 1 to %d, not %d" % (what, _MOST, value))
@@ -205,11 +235,17 @@ def _package_impl(rctx):
     file = _child(package, _MANIFEST)
     manifest = _read(rctx, file)
 
-    _check_keys(str(file), manifest, ["crates", "name", "version"], ["rattle"])
+    _check_keys(str(file), manifest, ["crates", "name", "version"], ["rattle", "requires"])
     for key, expected in {"name": rctx.attr.package, "version": rctx.attr.version}.items():
         if manifest[key] != expected:
             fail("%s has the %s %s, but %s asks for %s" % (file, key, manifest[key], rctx.attr.program, expected))
     _quoted("`rattle` of %s" % file, manifest.get("rattle", ""))
+
+    requires = manifest.get("requires", {})
+    _check_requires(str(file), requires)
+    if rctx.attr.package in requires:
+        fail("%s requires its own package" % file)
+    _check_listed("the package `%s`" % rctx.attr.package, requires, rctx.attr.listed, rctx.attr.program)
 
     crates, library = manifest["crates"], _library(rctx)
     if type(crates) != "dict" or not crates:
@@ -222,13 +258,14 @@ def _package_impl(rctx):
 
         for path, source in _sources(_crate_folder(what, package, crate["path"])).items():
             rctx.symlink(source, name + "/" + path)
-        settings = {key: _setting(what, key, crate[key], crates, library) for key in sorted(crate) if key != "path"}
+        settings = {key: _setting(what, key, crate[key], crates, library, requires) for key in sorted(crate) if key != "path"}
         lines = ["    %s = %s," % it for it in ({"name": _quoted(what, name)} | settings).items()]
         rctx.file(name + "/BUILD.bazel", _BUILD.format(attributes = "\n".join(lines), rules = Label(":rules.bzl")), executable = False)
 
 _package = repository_rule(
     implementation = _package_impl,
     attrs = {
+        "listed": attr.string_dict(doc = "The version of each package that the program lists.", mandatory = True),
         "package": attr.string(doc = "Its name.", mandatory = True),
         "path": attr.string(doc = "Its folder, from that of the program's manifest."),
         "program": attr.label(doc = "The program's manifest.", mandatory = True),
@@ -251,19 +288,26 @@ def _crates_impl(mctx):
     library = _library(mctx)
     for file in files:
         manifest = _read(mctx, file)
-        _check_keys(str(file), manifest, ["packages"])
+        _check_keys(str(file), manifest, ["packages"], ["requires"])
         if type(manifest["packages"]) != "dict":
             fail("`packages` of %s has to be an object" % file)
+        listed = {}
         for name, package in manifest["packages"].items():
             what = "the package `%s` of %s" % (name, file)
-            if name[:1] not in _LETTERS.elems() or not _consists_of(name, _LETTERS + _DIGITS):
+            if not _is_name(name):
                 fail("%s needs a name of lowercase letters and digits that starts with a letter" % what)
             if name in library:
                 fail("%s has the name of a crate in Rattle's library" % what)
             _check_keys(what, package, ["version"], ["path", "sha256", "url"])
             _check_version(what, package["version"])
             _check_source(what, package)
-            _package(name = name, package = name, program = file, version = package["version"], **{k: package[k] for k in ["path", "sha256", "url"] if k in package})
+            listed[name] = package["version"]
+
+        requires = manifest.get("requires", {})
+        _check_requires(str(file), requires)
+        _check_listed("the program", requires, listed, file)
+        for name, package in manifest["packages"].items():
+            _package(name = name, listed = listed, package = name, program = file, version = package["version"], **{k: package[k] for k in ["path", "sha256", "url"] if k in package})
 
     # It depends on these files alone, so the lock file needs no copy of it.
     return mctx.extension_metadata(reproducible = True)

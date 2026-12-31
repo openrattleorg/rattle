@@ -1,0 +1,384 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Reorder a list with the keyboard or by dragging a handle. Both inputs
+//! preview the same move. The app applies the move returned on drop to its
+//! own rows. Escape, focus loss and pointer cancellation put the row back.
+
+use crate::part::Part;
+use crate::{Key, Target};
+use ui::element::{BuildError, Element};
+
+const DRAG_PIXELS: u64 = 5;
+const EDGE_PIXELS: i64 = 24;
+const SCROLL_STEP: i64 = 16;
+
+/// Remove the row at `from` and insert it at `to` in the remaining rows.
+/// Both are zero-based, and `to` is the row's final position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Move {
+    pub from: usize,
+    pub to: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub handled: bool,
+    pub focus: Option<Target>,
+    pub moved: Option<Move>,
+}
+
+impl Reply {
+    fn at(row: usize) -> Self {
+        Self { handled: true, focus: Some(Target::Item(row)), moved: None }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    PickedUp,
+    Moved,
+    Dropped,
+    /// The move was canceled. The place and count describe the original order.
+    PutBack,
+}
+
+/// Formatters in the user's language. `announce` receives the row's name,
+/// its one-based place and the number of rows.
+pub struct Words<'a> {
+    pub handle: &'a dyn Fn(&str) -> String,
+    pub announce: &'a dyn Fn(Notice, &str, usize, usize) -> String,
+}
+
+pub const ENGLISH: Words<'static> = Words { handle: &english_handle, announce: &english_notice };
+
+fn english_handle(name: &str) -> String {
+    format!("Move {name}")
+}
+
+fn english_notice(notice: Notice, name: &str, place: usize, count: usize) -> String {
+    match notice {
+        Notice::PickedUp => format!(
+            "Picked up {name}, place {place} of {count}. Use Up and Down to move, Space to drop, or Escape to cancel."
+        ),
+        Notice::Moved => format!("Moved {name}, place {place} of {count}"),
+        Notice::Dropped => format!("Dropped {name}, place {place} of {count}"),
+        Notice::PutBack => format!("Canceled move for {name}, originally at place {place} of {count}"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Announcement {
+    notice: Notice,
+    name: String,
+    place: usize,
+    count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Press {
+    row: usize,
+    point: (i64, i64),
+}
+
+/// The scroll container's position, visible height and content height in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub top: u64,
+    pub height: u32,
+    pub content: u64,
+}
+
+/// The pointer was moved without a height for every row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongRowCount {
+    pub expected: usize,
+    pub actual: usize,
+}
+
+impl std::fmt::Display for WrongRowCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sortable list expected {} row heights, got {}", self.expected, self.actual)
+    }
+}
+
+impl std::error::Error for WrongRowCount {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortableList {
+    names: Vec<String>,
+    focused: usize,
+    press: Option<Press>,
+    lifted: Option<Move>,
+    announcement: Option<Announcement>,
+}
+
+impl SortableList {
+    /// Names in the app's current order.
+    pub fn new(names: Vec<String>) -> Self {
+        Self { names, focused: 0, press: None, lifted: None, announcement: None }
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn lifted(&self) -> Option<Move> {
+        self.lifted
+    }
+
+    /// The current preview as indices into the app's order.
+    pub fn shown(&self) -> Vec<usize> {
+        (0..self.len()).map(|place| match self.lifted {
+            Some(moved) if place == moved.to => moved.from,
+            Some(moved) => without(place - usize::from(place > moved.to), moved.from),
+            None => place,
+        }).collect()
+    }
+
+    /// Replace the app's names, also after applying a drop. An actual change
+    /// cancels an active move. If row identities change with identical
+    /// names in the same order, call `cancel` before changing the app's rows.
+    pub fn set_names(&mut self, names: Vec<String>) {
+        if self.names != names {
+            self.cancel();
+            self.names = names;
+            self.focused = self.focused.min(self.len().saturating_sub(1));
+        }
+    }
+
+    /// Resize the list, preserving the names that fit and naming added rows
+    /// by their place. Use `set_names` for app-provided names.
+    pub fn set_len(&mut self, count: usize) {
+        if count != self.len() {
+            self.cancel();
+            let before = self.len();
+            self.names.truncate(count);
+            self.names.extend((before..count).map(|row| format!("Row {}", row + 1)));
+            self.focused = self.focused.min(count.saturating_sub(1));
+        }
+    }
+
+    /// The renderer focused a handle. A move belongs to the handle that
+    /// picked the row up.
+    pub fn focus(&mut self, row: usize) {
+        if row < self.len() && self.focused != row {
+            if self.press.is_none_or(|press| press.row != row) {
+                self.cancel();
+            }
+            self.focused = row;
+        }
+    }
+
+    fn say(&mut self, notice: Notice, row: usize, place: usize) {
+        self.announcement = Some(Announcement {
+            notice, name: self.names[row].clone(), place: place + 1, count: self.len(),
+        });
+    }
+
+    fn pick_up(&mut self, row: usize, place: usize) {
+        self.focused = row;
+        self.lifted = Some(Move { from: row, to: place });
+        self.say(Notice::PickedUp, row, place);
+    }
+
+    fn move_to(&mut self, to: usize) -> bool {
+        let Some(lifted) = self.lifted.as_mut() else { return false };
+        if to == lifted.to {
+            return false;
+        }
+        lifted.to = to;
+        let from = lifted.from;
+        self.say(Notice::Moved, from, to);
+        true
+    }
+
+    fn finish(&mut self) -> Reply {
+        self.press = None;
+        let Some(moved) = self.lifted.take() else { return Reply::default() };
+        self.say(Notice::Dropped, moved.from, moved.to);
+        self.focused = moved.to;
+        Reply { moved: (moved.from != moved.to).then_some(moved), ..Reply::at(moved.to) }
+    }
+
+    /// The platform canceled the drag or focus left the lifted handle. The
+    /// renderer may leave focus wherever it went.
+    pub fn cancel(&mut self) {
+        self.press = None;
+        if let Some(moved) = self.lifted.take() {
+            self.focused = moved.from;
+            self.say(Notice::PutBack, moved.from, moved.from);
+        }
+    }
+
+    pub fn key(&mut self, key: Key) -> Reply {
+        if self.is_empty() {
+            return Reply::default();
+        }
+        let last = self.len() - 1;
+        if let Some(moved) = self.lifted {
+            let to = match key {
+                Key::Space | Key::Enter => return self.finish(),
+                Key::Escape => {
+                    self.cancel();
+                    return Reply::at(moved.from);
+                }
+                Key::Up | Key::Left => moved.to.saturating_sub(1),
+                Key::Down | Key::Right => (moved.to + 1).min(last),
+                Key::Home => 0,
+                Key::End => last,
+                _ => return Reply::default(),
+            };
+            self.move_to(to);
+            return Reply { handled: true, ..Reply::default() };
+        }
+        if key == Key::Escape && self.press.is_some() {
+            self.cancel();
+            return Reply { handled: true, ..Reply::default() };
+        }
+        self.focused = match key {
+            Key::Space | Key::Enter => {
+                self.press = None;
+                self.pick_up(self.focused, self.focused);
+                return Reply { handled: true, ..Reply::default() };
+            }
+            Key::Up => self.focused.saturating_sub(1),
+            Key::Down => (self.focused + 1).min(last),
+            Key::Home => 0,
+            Key::End => last,
+            _ => return Reply::default(),
+        };
+        Reply::at(self.focused)
+    }
+
+    /// The primary pointer pressed a handle. Pass coordinates relative to
+    /// the viewport. A press alone does not lift the row.
+    pub fn press(&mut self, row: usize, point: (i64, i64)) -> bool {
+        if row >= self.len() || self.press.is_some() || self.lifted.is_some() {
+            return false;
+        }
+        self.press = Some(Press { row, point });
+        true
+    }
+
+    /// Move the pressed pointer, or give its same position after scrolling.
+    /// Supply each row's height, including spacing, in the app's order.
+    /// The first movement past the threshold lifts the row and previews its
+    /// position relative to its neighbors' midpoints.
+    pub fn drag(&mut self, point: (i64, i64), top: u64, heights: &[u32]) -> Result<bool, WrongRowCount> {
+        let Some(press) = self.press else { return Ok(false) };
+        if heights.len() != self.len() {
+            return Err(WrongRowCount { expected: self.len(), actual: heights.len() });
+        }
+        let lifting = self.lifted.is_none();
+        if lifting {
+            let x = point.0.saturating_sub(press.point.0).unsigned_abs();
+            let y = point.1.saturating_sub(press.point.1).unsigned_abs();
+            if x.max(y) < DRAG_PIXELS {
+                return Ok(false);
+            }
+        }
+
+        let height = |row: usize| i128::from(heights[without(row, press.row)].max(1));
+        let size = i128::from(heights[press.row].max(1));
+        let y = 2 * (i128::from(top) + i128::from(point.1));
+        let mut to = self.lifted.map_or(press.row, |moved| moved.to);
+        let mut before: i128 = (0..to).map(height).sum();
+        while to > 0 && y < 2 * before - height(to - 1) {
+            to -= 1;
+            before -= height(to);
+        }
+        while to + 1 < self.len() && y > 2 * (before + size) + height(to) {
+            before += height(to);
+            to += 1;
+        }
+        if lifting {
+            self.pick_up(press.row, to);
+            return Ok(true);
+        }
+        Ok(self.move_to(to))
+    }
+
+    /// The pointer was lifted. Return one move only if a row changed places.
+    pub fn release(&mut self) -> Reply {
+        if self.press.is_none() {
+            return Reply::default();
+        }
+        self.finish()
+    }
+
+    /// Scroll by this many pixels on a drag tick, then pass the actual new
+    /// scroll position to `drag`. The pointer's height is viewport-relative.
+    pub fn edge(&self, pointer: i64, view: Viewport) -> i64 {
+        let height = i64::from(view.height);
+        let band = (height / 2).min(EDGE_PIXELS);
+        if self.press.is_none() || self.lifted.is_none() || band == 0 {
+            return 0;
+        }
+        let y = pointer.clamp(0, height);
+        let farthest = view.content.saturating_sub(u64::from(view.height));
+        let top = view.top.min(farthest);
+        let step = |depth| (depth * SCROLL_STEP + band - 1) / band;
+        if y < band {
+            -step(band - y).min(top.min(SCROLL_STEP as u64) as i64)
+        } else if y > height - band {
+            step(y - (height - band)).min((farthest - top).min(SCROLL_STEP as u64) as i64)
+        } else {
+            0
+        }
+    }
+
+    /// A named list with one Tab stop and a persistent polite live region.
+    /// `content` gives display content in the app's order. Keep each row's
+    /// supplied content free of focusable elements so the handles share one Tab stop.
+    pub fn view(&self, label: &str, words: &Words, content: impl Fn(usize) -> Element) -> Result<Element, BuildError> {
+        let rows = self.shown().into_iter().enumerate().map(|(place, row)| {
+            let lifted = self.lifted.is_some_and(|moved| moved.from == row);
+            Part::new("li", "row")
+                .key(&row.to_string())
+                .attr("role", "listitem")
+                .attr("data-row", row.to_string())
+                .attr("data-state", if lifted { "lifted" } else { "resting" })
+                .attr("aria-posinset", (place + 1).to_string())
+                .attr("aria-setsize", self.len().to_string())
+                .child(
+                    Part::new("button", "handle")
+                        .attr("type", "button")
+                        .attr("aria-label", (words.handle)(&self.names[row]))
+                        .attr("aria-pressed", if lifted { "true" } else { "false" })
+                        .attr("tabindex", if row == self.focused { "0" } else { "-1" })
+                        .attr("style", "touch-action:none")
+                        .text("↕")
+                        .build(),
+                )
+                .child(Ok(content(row)))
+                .build()
+        });
+        let live = self.announcement.as_ref().map_or_else(String::new, |said| {
+            (words.announce)(said.notice, &said.name, said.place, said.count)
+        });
+        Part::new("div", "root")
+            .child(
+                Part::new("ol", "list")
+                    .attr("role", "list")
+                    .attr("aria-label", label)
+                    .attr_if(self.is_empty(), "tabindex", "0")
+                    .children(rows)
+                    .build(),
+            )
+            .child(Part::new("div", "status").attr("role", "status").attr("aria-live", "polite")
+                .attr("aria-atomic", "true").text(&live).build())
+            .build()
+    }
+}
+
+/// The original index of a row in a list with one index left out.
+fn without(row: usize, removed: usize) -> usize {
+    row + usize::from(row >= removed)
+}

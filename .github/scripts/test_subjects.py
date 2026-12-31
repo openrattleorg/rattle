@@ -144,7 +144,8 @@ class Checks(unittest.TestCase):
 
     def test_md_links_with_no_document(self):
         with mock.patch.object(md_links, "tracked_markdown", return_value=[]), \
-                mock.patch.object(md_links, "tracked_pages", return_value=[]):
+                mock.patch.object(md_links, "tracked_pages", return_value=[]), \
+                mock.patch.object(md_links, "tracked_files", return_value=set()):
             self.ends("md-links: found 0 tracked .md files", md_links.main, [])
 
     def test_site_assets_with_no_page(self):

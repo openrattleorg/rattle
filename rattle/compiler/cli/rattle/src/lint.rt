@@ -10,6 +10,7 @@ mod crate_items;
 mod deprecated;
 mod imports;
 mod levels;
+mod loops;
 mod mutable;
 mod names;
 mod page;
@@ -82,7 +83,7 @@ pub fn run(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
         add_deprecated_uses(page, &items, &deprecated, &mut findings);
         for &entry in &page.items {
             let span = entry.item.span();
-            let tokens = Tokens::within(page.text, start_of(span), end_of(span));
+            let tokens = Tokens::within_in(page.text, start_of(span), end_of(span), page.is_rs);
             add_names(entry, tokens.as_ref(), &mut findings);
             if let Some(tokens) = &tokens {
                 add_long_types(page, entry, tokens, &mut findings);
@@ -102,6 +103,10 @@ pub fn run(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
                 continue;
             }
             let body = read_body(page, function, &mut scratch)?;
+            if let Some((start, body)) = &body {
+                let start = usize::try_from(*start).unwrap_or(usize::MAX);
+                loops::add_while_true(page.text, start, body.root(), &mut findings);
+            }
             let (bound, definite) = bound_by(function, body.as_ref(), &mut doubts);
             add_variable_names(page, &bound, &definite, &items, &mut findings);
             if let Some(tokens) = &tokens {

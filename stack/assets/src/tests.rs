@@ -245,6 +245,13 @@ fn the_manifest_is_written_and_read_back() {
 
 #[test]
 fn urls_and_the_import_map_name_the_hashed_files_under_the_prefix() {
+    for prefix in ["", "/assets", "/static/v1.2-rc_1~preview"] {
+        assert!(plain_prefix(prefix), "refused {prefix:?}");
+    }
+    for prefix in ["assets", "/", "//assets", "/assets/", "/assets//icons", "/assets/./icons", "/assets/../icons", "/a b"] {
+        assert!(!plain_prefix(prefix), "accepted {prefix:?}");
+    }
+
     let manifest = Manifest::from_json(
         r#"{"app.js":"app.1.js","lib/util.mjs":"lib/util.2.mjs","a.css":"a.3.css","d.json":"d.4.json","bg.png":"bg.5.png"}"#,
     )

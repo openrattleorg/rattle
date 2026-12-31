@@ -13,7 +13,7 @@
 //! never closed inside a call from WebView2: what the program wants done is done by a message of its own (`SETTLE`).
 
 mod com;
-mod win32;
+pub(crate) mod win32;
 
 pub use crate::program::*;
 
@@ -764,27 +764,11 @@ fn new_window_requested(_: u64, _: usize, event: Id) {
 fn follow(url: &str, by_user: bool) -> Follow {
     let follow = FOLLOW.get()(url, by_user);
     if follow == Follow::Outside {
-        let url = wide(url);
+        let url = url.to_owned();
         // This can take seconds, and the windows would not answer until then. Without a thread nothing opens.
-        _ = std::thread::Builder::new().spawn(move || outside(&url));
+        _ = std::thread::Builder::new().spawn(move || crate::browser::open_url(&url));
     }
     follow
-}
-
-/// Opens this URL, which ends in a zero, in the program that the user has for it.
-fn outside(url: &[u16]) {
-    const ONE_THREAD: u32 = 2;
-    const NORMAL: i32 = 1;
-    let Some(system) = system() else { return };
-    // SAFETY: both texts end in a zero, and the rest may be null. COM, which opening a URL may need, starts on this
-    // thread and ends on it.
-    unsafe {
-        let com = (system.start_com)(null_mut(), ONE_THREAD);
-        (system.execute)(null_mut(), wide("open").as_ptr(), url.as_ptr(), null(), null(), NORMAL);
-        if com >= 0 {
-            (system.end_com)();
-        }
-    }
 }
 
 /// A process of WebView2 died. When it was the page's own, the page is loaded again; when it was the one behind all of

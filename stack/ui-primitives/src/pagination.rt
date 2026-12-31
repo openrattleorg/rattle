@@ -2,9 +2,24 @@
 //! Next or by choosing a number. The current page is marked, long ranges
 //! keep the ends and a window around it, and every control is a native
 //! button, so Tab then Enter or Space is the keyboard.
+//!
+//! `Target::Item` and `Reply::chose` count the pages from 0, all of them,
+//! shown or not: item 0 is page 1. Focus only ever goes to the current page,
+//! which is always shown and has `aria-current`.
 
 use crate::part::Part;
+use crate::{Reply, Target};
 use ui::element::{BuildError, Element};
+
+/// The words of a pagination, in the user's language.
+pub struct Words<'a> {
+    /// "Previous".
+    pub previous: &'a str,
+    /// "Next".
+    pub next: &'a str,
+    /// The name of the button of a page, 1-based: "Page 3".
+    pub page: &'a dyn Fn(usize) -> String,
+}
 
 /// A page among `pages`, 1-based. With no pages there is no page, `0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,22 +53,32 @@ impl Pagination {
         self.page
     }
 
-    /// Goes one page back and returns it, or `None` at the first page.
-    pub fn previous(&mut self) -> Option<usize> {
-        if self.page <= 1 {
-            return None;
+    /// The button of `page`, 1-based, was pressed: goes there. That button is
+    /// then gone or stands for another page, so the reply asks for focus to
+    /// move to the current page. The current page, or one that is not there,
+    /// does nothing.
+    pub fn press(&mut self, page: usize) -> Reply {
+        if page == 0 || page > self.pages || page == self.page {
+            return Reply::default();
         }
-        self.page -= 1;
-        Some(self.page)
+        self.page = page;
+        Reply { focus: Some(Target::Item(page - 1)), chose: Some(page - 1) }
     }
 
-    /// Goes one page forward and returns it, or `None` at the last page.
-    pub fn next(&mut self) -> Option<usize> {
-        if self.page >= self.pages {
-            return None;
-        }
-        self.page += 1;
-        Some(self.page)
+    /// Previous was pressed: goes one page back, if there is one. Focus stays
+    /// on the button, until the first page disables it: then the reply asks
+    /// for focus to move to the current page.
+    pub fn previous(&mut self) -> Reply {
+        let reply = self.press(self.page.saturating_sub(1));
+        Reply { focus: reply.focus.filter(|_| self.page == 1), ..reply }
+    }
+
+    /// Next was pressed: goes one page forward, if there is one. Focus stays
+    /// on the button, until the last page disables it: then the reply asks
+    /// for focus to move to the current page.
+    pub fn next(&mut self) -> Reply {
+        let reply = self.press(self.page.saturating_add(1));
+        Reply { focus: reply.focus.filter(|_| self.page == self.pages), ..reply }
     }
 
     /// The page numbers to show, `None` for a gap: all of them for up to
@@ -86,19 +111,19 @@ impl Pagination {
     }
 
     /// The pagination, named `label`.
-    pub fn view(&self, label: &str) -> Result<Element, BuildError> {
+    pub fn view(&self, label: &str, words: &Words) -> Result<Element, BuildError> {
         let item = |part: Result<Element, BuildError>| Part::new("li", "item").child(part).build();
         let previous = Part::new("button", "previous")
             .attr("type", "button")
             .attr("data-state", if self.page <= 1 { "disabled" } else { "enabled" })
             .attr_if(self.page <= 1, "disabled", "")
-            .text("Previous")
+            .text(words.previous)
             .build();
         let next = Part::new("button", "next")
             .attr("type", "button")
             .attr("data-state", if self.page >= self.pages { "disabled" } else { "enabled" })
             .attr_if(self.page >= self.pages, "disabled", "")
-            .text("Next")
+            .text(words.next)
             .build();
         let numbers = self.numbers();
         let mut pages = Vec::new();
@@ -111,12 +136,13 @@ impl Pagination {
                 Part::new("span", "page")
                     .attr("data-state", "active")
                     .attr("aria-current", "page")
+                    .attr("tabindex", "-1")
                     .text(&text)
             } else {
                 Part::new("button", "page")
                     .attr("type", "button")
                     .attr("data-state", "inactive")
-                    .attr("aria-label", format!("Page {number}"))
+                    .attr("aria-label", (words.page)(*number))
                     .text(&text)
             };
             let part = if gap {
@@ -126,13 +152,16 @@ impl Pagination {
             };
             pages.push(item(part.build()));
         }
+        // The number of items before Next changes from page to page. Its key
+        // keeps it the same element, so that focus stays on it.
+        let next = Part::new("li", "item").key("next").child(next).build();
         Part::new("nav", "root")
             .attr("aria-label", label)
             .child(
                 Part::new("ul", "list")
                     .child(item(previous))
                     .children(pages)
-                    .child(item(next))
+                    .child(next)
                     .build(),
             )
             .build()

@@ -53,10 +53,15 @@ git fetch -q origin main
 git fetch -q https://github.com/anthropics/rattle.git main:refs/upstream/main
 git switch -q main && git merge -q --ff-only origin/main
 # main's own copy, kept aside: the PR's copy must not judge the PR.
-aside=$(mktemp -d)
+# They are kept in the git folder, which boxed code cannot write (it could change them in a temp folder).
+aside=$(mktemp -d "$(cd "$(git rev-parse --git-common-dir)" && pwd)/land-pr.XXXXXX")
 trap 'rm -rf "$aside"' EXIT
-cp tools/maintainer/ci_ok.py tools/maintainer/why_red.py .github/scripts/keep_both.py .github/scripts/review_hold.py .github/scripts/red_runs.py "$aside"
-ci_ok=$aside/ci_ok.py; keep_both=$aside/keep_both.py; review_hold=$aside/review_hold.py; red_runs=$aside/red_runs.py
+cp tools/maintainer/ci_ok.py tools/maintainer/why_red.py tools/maintainer/sandboxed.sh tools/maintainer/landing_guard.py \
+  .github/scripts/keep_both.py .github/scripts/review_hold.py .github/scripts/red_runs.py .github/scripts/landing_proofs.py "$aside"
+# Core maintainers merge CI scripts, and this machine has the owner's login: every script of the tree runs boxed,
+# with no network, keychain or login files and a git folder it cannot write.
+sb=$aside/sandboxed.sh
+keep_both=$aside/keep_both.py
 roles=$aside/MAINTAINERS
 main_before=$(git rev-parse HEAD)
 git show "$main_before:MAINTAINERS" >"$roles"
@@ -83,7 +88,7 @@ if ! git -c merge.conflictStyle=merge merge -q --no-edit origin/main; then
   # rows when neither side changed an old one. Anything else is resolved by hand.
   for list in NAMING.yaml stack/README.md stack/test.sh stack/controls.py; do
     if git diff --name-only --diff-filter=U | grep -qxF "$list"; then
-      python3 -B "$keep_both" "$list" || true  # what it leaves is still in conflict, and stops the landing below
+      "$sb" python3 -B "$keep_both" "$list" || true  # what it leaves is still in conflict, and stops the landing below
     fi
   done
   conflicted=$(git diff --name-only --diff-filter=U)
@@ -92,7 +97,7 @@ if ! git -c merge.conflictStyle=merge merge -q --no-edit origin/main; then
     echo "land-pr: resolve these by hand, then commit and rerun:" >&2; echo "$others" >&2; exit 1
   fi
   if printf '%s\n' "$conflicted" | grep -qxF FORK-CHANGES.yaml; then
-    python3 -B - <<'PY'
+    python3 -I -B - <<'PY'
 import re
 p = "FORK-CHANGES.yaml"
 s = open(p, encoding="utf-8").read()
@@ -102,35 +107,44 @@ def keep_both(m):
 s = re.sub(r"<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n", keep_both, s, flags=re.S)
 open(p, "w", encoding="utf-8").write(s)
 PY
-    python3 -B .github/scripts/fork_changes.py --tidy >/dev/null
+    "$sb" python3 -B .github/scripts/fork_changes.py --tidy >/dev/null
     git add FORK-CHANGES.yaml
   fi
   if printf '%s\n' "$conflicted" | grep -qxF MISTAKES.yaml; then
-    python3 -B .github/scripts/mistakes.py --resolve
+    "$sb" python3 -B .github/scripts/mistakes.py --resolve
     git add MISTAKES.yaml
   fi
   if printf '%s\n' "$conflicted" | grep -qxF REDTEST-CHECKLIST.yaml; then
     git checkout -q --theirs REDTEST-CHECKLIST.yaml
-    python3 -B .github/scripts/redtest_checklist.py >/dev/null
+    "$sb" python3 -B .github/scripts/redtest_checklist.py >/dev/null
     git add REDTEST-CHECKLIST.yaml
   fi
   git commit -q --no-edit
 fi
 
-python3 -B .github/scripts/redtest_checklist.py >/dev/null
+"$sb" python3 -B .github/scripts/redtest_checklist.py >/dev/null
 if ! git diff --quiet REDTEST-CHECKLIST.yaml; then
   git commit -q -m "REDTEST-CHECKLIST.yaml: regenerate for #$pr" -m "No-lesson: routine reconcile when landing a PR" REDTEST-CHECKLIST.yaml
 fi
 
-python3 -B .github/scripts/tree_checks.py --base origin/main --upstream refs/upstream/main
-[ ! -f antt/tools/american/american.py ] || python3 -B antt/tools/american/american.py --check >/dev/null
+head=$(git rev-parse HEAD)  # our own last commit; everything below only reads
 
-head=$(git rev-parse HEAD)
+"$sb" python3 -B .github/scripts/tree_checks.py --base origin/main --upstream refs/upstream/main
+[ ! -f antt/tools/american/american.py ] || "$sb" python3 -B antt/tools/american/american.py --check >/dev/null
+
+# The landing hold follows the merge tree's files, not whether a landing run
+# merely exists. The merge branch is still checked out here.
+landing_paths="$aside/landing-paths"
+git diff -z --no-renames --name-only origin/main "$head" > "$landing_paths"
+
+# The push and the merge use the owner's login, and scripts of the tree ran just before them.
+python3 -I -B "$aside/landing_guard.py" "$before" "$main_before" "$head" "land-$pr" REDTEST-CHECKLIST.yaml || {
+  echo "land-pr: #$pr is not pushed: this is not what was reviewed" >&2; exit 1; }
 if [ "$head" != "$before" ]; then
-  if [ -n "$clean" ] && [ -z "$nomerge" ] && python3 -B "$ci_ok" "$before"; then
+  if [ -n "$clean" ] && [ -z "$nomerge" ] && python3 -I -B "$aside/ci_ok.py" "$before"; then
     head=$before  # CI passed on what was reviewed, and the checks above passed on it merged with main
   else
-    git push -q --no-verify "https://github.com/$owner/$name.git" "HEAD:$ref"
+    git push -q --no-verify "https://github.com/$owner/$name.git" "$head:refs/heads/$ref"
   fi
 fi
 git switch -q main
@@ -141,14 +155,14 @@ gh api -X POST "repos/$repo/statuses/$head" -f state=success -f context=owner-ap
   -f "description=The owner lands this commit with land-pr.sh (#$pr)" >/dev/null
 # trusted-base may have run before the approval was there: start it once more.
 # It passes only when the other workflows have ended, so they are waited for before it.
-if ! python3 -B "$ci_ok" "$head" --wait || ! python3 -B "$red_runs" "$repo" "$head" --wait >&2 ||
-   ! python3 -B "$ci_ok" "$head" --check trusted-base --rerun --wait; then
+if ! python3 -I -B "$aside/ci_ok.py" "$head" --wait || ! python3 -I -B "$aside/red_runs.py" "$repo" "$head" --wait --landing-paths "$landing_paths" >&2 ||
+   ! python3 -I -B "$aside/ci_ok.py" "$head" --check trusted-base --rerun --wait; then
   git branch -D "land-$pr" >/dev/null
-  echo "land-pr: #$pr is not merged, ${head:0:9} is not green: $(python3 -B "$aside/why_red.py" "$head" | tr '\n' ' ')" >&2; exit 1
+  echo "land-pr: #$pr is not merged, ${head:0:9} is not green: $(python3 -I -B "$aside/why_red.py" "$head" | tr '\n' ' ')" >&2; exit 1
 fi
 # Asked now and not earlier: a check that passed an hour ago knows no newer
 # review (MISTAKES: landed-over-a-request-for-changes).
-if ! python3 -B "$review_hold" "$repo" "$pr" "$head" "$roles" >&2; then
+if ! python3 -I -B "$aside/review_hold.py" "$repo" "$pr" "$head" "$roles" >&2; then
   git branch -D "land-$pr" >/dev/null
   echo "land-pr: #$pr is not merged: its reviews hold it, or could not be read" >&2; exit 1
 fi
@@ -156,11 +170,33 @@ fi
 # be red together (MISTAKES: green-apart-red-together). So the quick checks run once
 # more on the tree that this merge makes, unless that is the one they ran on above.
 git fetch -q origin main
-if [ "$(git rev-parse origin/main)" != "$main_before" ] &&
-   ! PR_BODY=$(gh pr view "$pr" -R "$repo" --json body --jq .body) \
-     python3 -B .github/scripts/tree_checks.py --merge origin/main "$head" --upstream refs/upstream/main >&2; then
-  git branch -D "land-$pr" >/dev/null
-  echo "land-pr: #$pr is not merged: main moved, and the quick checks fail on the two together" >&2; exit 1
+if [ "$(git rev-parse origin/main)" != "$main_before" ]; then
+  # The merge is made here, outside the box, which cannot write the git folder; its checks run boxed.
+  together=$(git merge-tree --write-tree --no-messages origin/main "$head") &&
+    together=$(git commit-tree "$together" -p origin/main -p "$head" -m "The merge that is checked") &&
+    git checkout -q --detach "$together" &&
+    PR_BODY=$(gh pr view "$pr" -R "$repo" --json body --jq .body) &&
+    PR_BODY=$PR_BODY "$sb" python3 -B .github/scripts/tree_checks.py --base origin/main --upstream refs/upstream/main >&2 &&
+    together=ok || together=
+  git checkout -q -f main
+  if [ -z "$together" ]; then
+    git branch -D "land-$pr" >/dev/null
+    echo "land-pr: #$pr is not merged: main moved, and the quick checks fail on the two together" >&2; exit 1
+  fi
+fi
+# A rename on main can bring the pull request's change into the landing
+# requirement after the paths above were frozen. Recompute the requirement on
+# the tree this merge makes and hold if the gate is not satisfied there.
+if [ "$(git rev-parse origin/main)" != "$main_before" ]; then
+  merged_tree=$(git merge-tree --write-tree --no-messages origin/main "$head") || {
+    git branch -D "land-$pr" >/dev/null
+    echo "land-pr: #$pr is not merged: main moved, and it no longer merges cleanly" >&2; exit 1
+  }
+  git diff --name-only -z --no-renames origin/main "$merged_tree" > "$aside/landing-paths-new"
+  if ! python3 -I -B "$aside/red_runs.py" "$repo" "$head" --landing-paths "$aside/landing-paths-new" >&2; then
+    git branch -D "land-$pr" >/dev/null
+    echo "land-pr: #$pr is not merged: main moved, and the landing hold is not satisfied on the new merge" >&2; exit 1
+  fi
 fi
 # Never with administrator rights: those pass over the required checks
 # (MISTAKES: admin-merge-skips-every-check). GitHub refuses when the head moved.
@@ -180,7 +216,7 @@ echo "land-pr: #$pr merged"
 # anything the page is built from. This is pages.yml's path list (test_land_pr.py
 # keeps the two in step): the GitHub workflow only builds, so a publish
 # happens here or not at all.
-page_paths='^(site/|\.github/workflows/pages\.yml$|\.github/wrangler/|\.github/scripts/(build_site\.sh|fork_table\.py|functionality_checklist\.py|subjects\.py|support_matrix\.py|table_svg\.py)$|FUNCTIONALITY-CHECKLIST\.yaml$|tools/site-stats/numbers\.json$)'
+page_paths='^(site/|\.github/workflows/pages\.yml$|\.github/wrangler/|\.github/scripts/(build_site\.sh|fork_table\.py|functionality_checklist\.py|subjects\.py|support_matrix\.py)$|FUNCTIONALITY-CHECKLIST\.yaml$|tools/site-stats/numbers\.json$)'
 if git -c core.quotePath=false diff --name-only "$main_before" HEAD | grep -qE "$page_paths"; then
   # The fork table asks GitHub about every fork, for many minutes. Whoever holds a lock while this script runs names a
   # file in LAND_SITE_LATER, and publishes once the next landing may begin.

@@ -4,7 +4,7 @@
 //! The properties the module docs claim, over a socket on this machine. The answers have the form of the service's own
 //! reference.
 
-use crate::dynamodb::{Page, Query, Range, Table};
+use crate::dynamodb::{Change, Page, Query, Range, Table};
 use crate::{Attribute, Error, If, Item};
 use aws::Keys;
 use client::Roots;
@@ -120,6 +120,46 @@ fn an_item_is_written_whole() {
 }
 
 #[test]
+fn an_item_is_updated_in_place() {
+    let (all, text) = every_type();
+    let title = "New".into();
+    let one = 1.into();
+    let gone = Attribute::TextSet(vec!["Hippo".to_string()]);
+    let seven = 7.into();
+    let changes = [
+        Change::Set("Title", &title),
+        Change::Add("Views", &one),
+        Change::Remove("Old"),
+        Change::Delete("Tags", &gone),
+    ];
+    let (got, updated) = ask(200, &format!(r#"{{"Attributes":{text}}}"#), |table| {
+        table.update(&key(), &changes, If::Equals("Version", &seven))
+    });
+    assert_eq!(updated, Ok(all));
+    assert_eq!(got.field("x-amz-target"), Some("DynamoDB_20120810.UpdateItem"));
+    let body = json::decode(&got.body).unwrap();
+    assert_eq!(body.get("ReturnValues").and_then(|v| v.as_str()), Some("ALL_NEW"));
+    assert_eq!(
+        body.get("UpdateExpression").and_then(|v| v.as_str()),
+        Some("SET #0 = :0 ADD #1 :1 REMOVE #2 DELETE #3 :2")
+    );
+    assert_eq!(body.get("ConditionExpression").and_then(|v| v.as_str()), Some("#4 = :3"));
+    assert_eq!(body.get("ExpressionAttributeNames").and_then(|v| v.get("#4")).and_then(|v| v.as_str()), Some("Version"));
+
+    // A failed condition returns Error::Changed.
+    let refused = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","message":"The conditional request failed"}"#;
+    assert_eq!(ask(400, refused, |table| table.update(&key(), &changes, If::Equals("Version", &seven))).1, Err(Error::Changed));
+
+    // Empty changes are refused before anything is sent.
+    let empty = table("http://127.0.0.1:1", "Thread").unwrap();
+    assert!(matches!(empty.update(&key(), &[], If::Always), Err(Error::BadName(_))));
+
+    // Missing or unreadable Attributes is an error, never an empty item.
+    assert_eq!(ask(200, "{}", |table| table.update(&key(), &changes, If::Always)).1, Err(Error::Unreadable));
+    assert_eq!(ask(200, r#"{"Attributes":{"bad":{"T":"1"}}}"#, |table| table.update(&key(), &changes, If::Always)).1, Err(Error::Unreadable));
+}
+
+#[test]
 fn an_item_is_deleted_by_its_key() {
     let (got, done) = ask(200, "{}", |table| table.delete(&key(), If::Always));
     assert_eq!((done, got.field("x-amz-target")), (Ok(()), Some("DynamoDB_20120810.DeleteItem")));
@@ -190,16 +230,20 @@ fn a_query_reads_a_part_of_the_sort_keys() {
 fn no_name_or_value_is_a_part_of_an_expression() {
     let evil = r#"x = :0 OR attribute_exists(y)"#;
     let value = evil.into();
-    let requests: [&dyn Fn(&Table) -> Result<(), Error>; 4] = [
+    let requests: [&dyn Fn(&Table) -> Result<(), Error>; 5] = [
         &|table| table.put(&Item::new(), If::Absent(evil)),
         &|table| table.put(&Item::new(), If::Equals(evil, &value)),
         &|table| table.delete(&Item::new(), If::Equals(evil, &value)),
+        &|table| table.update(&Item::new(), &[Change::Set(evil, &value), Change::Remove(evil)], If::Equals(evil, &value)).map(|_| ()),
         &|table| table.query(&Query { sort: Some((evil, Range::Equals(&value))), ..Query::all(evil, &value) }).map(|_| ()),
     ];
     for request in requests {
-        let body = json::decode(&ask(200, r#"{"Items":[]}"#, request).0.body).unwrap();
+        let body = json::decode(&ask(200, r#"{"Items":[],"Attributes":{}}"#, request).0.body).unwrap();
         let text = body.get("ConditionExpression").or(body.get("KeyConditionExpression")).and_then(|t| t.as_str()).unwrap();
         assert!(!text.contains('x') || text == "attribute_not_exists(#0)", "{text}");
+        if let Some(update) = body.get("UpdateExpression").and_then(|t| t.as_str()) {
+            assert!(!update.contains('x'), "{update}");
+        }
     }
 }
 

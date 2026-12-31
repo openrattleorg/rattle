@@ -10,20 +10,24 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use auth::id_token::{self, Expected};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use auth::oauth::{self, AuthorizationRequest, Nonce, PublicRedirect, State, Verifier};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use client::{Options, url::Url};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::net::SocketAddr;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod browser;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(windows)]
+mod browser_windows;
+#[cfg(windows)]
+use self::browser_windows as browser;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod loopback;
 
 /// Settings from the public client's provider, chosen by the app.
@@ -63,7 +67,7 @@ impl Cancel {
         self.0.store(true, Ordering::Release);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn check(&self) -> Result<(), Error> {
         if self.0.load(Ordering::Acquire) { Err(Error::Cancelled) } else { Ok(()) }
     }
@@ -106,8 +110,8 @@ pub enum Error {
 }
 
 /// Runs one attempt. Call on a worker. The browser has five minutes to return.
-/// Windows and targets without process launch return Unsupported.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Available on Windows, macOS and Linux. On macOS and Linux it needs process launch.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn sign_in(app: &App, roots: Arc<Roots>, cancel: &Cancel) -> Result<SignedIn, Error> {
     run(app, roots, cancel, Limits::default(), |address: &str| {
         let mut browser = browser::Browser::start(address)?;
@@ -115,7 +119,7 @@ pub fn sign_in(app: &App, roots: Arc<Roots>, cancel: &Cancel) -> Result<SignedIn
     }, unix_time)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn sign_in(_app: &App, _roots: Arc<Roots>, _cancel: &Cancel) -> Result<SignedIn, Error> {
     Err(Error::Unsupported)
 }
@@ -123,7 +127,7 @@ pub fn sign_in(_app: &App, _roots: Arc<Roots>, _cancel: &Cancel) -> Result<Signe
 /// Runs one attempt with the app's opener. Call on a worker. The opener gets
 /// the checked HTTPS URL and should return promptly after opening it in the
 /// system browser or showing a link to the person. Return false if it failed.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn sign_in_with(
     app: &App,
     roots: Arc<Roots>,
@@ -135,31 +139,31 @@ pub fn sign_in_with(
     }, unix_time)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn sign_in_with(_app: &App, _roots: Arc<Roots>, _cancel: &Cancel, _open: impl FnOnce(&str) -> bool) -> Result<SignedIn, Error> {
     Err(Error::Unsupported)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn unix_time() -> Result<u64, Error> {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|time: Duration| time.as_secs()).map_err(|_| Error::Clock)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) struct Limits {
     pub(crate) lifetime: Duration,
     pub(crate) connection_time: Duration,
     pub(crate) ipv4: Option<SocketAddr>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl Default for Limits {
     fn default() -> Limits {
         Limits { lifetime: Duration::from_secs(300), connection_time: loopback::connection_time(), ipv4: None }
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) fn run<B: FnMut() -> Result<(), Error>>(
     app: &App,
     roots: Arc<Roots>,
@@ -214,7 +218,7 @@ pub(crate) fn run<B: FnMut() -> Result<(), Error>>(
     Ok(SignedIn { id: id?, tokens })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn exchange(app: &App, uri: &str, code: &str, verifier: &Verifier, options: &Options) -> Result<Token, Error> {
     let body = oauth::code_request_body(code, &app.client_id, uri, verifier, None).map_err(Error::Request)?;
     let request = crate::form_request(&app.provider.token_endpoint).map_err(Error::TokenEndpoint)?.body(body.as_bytes());
@@ -229,7 +233,7 @@ fn exchange(app: &App, uri: &str, code: &str, verifier: &Verifier, options: &Opt
     oauth::parse_token_response(text).map_err(Error::TokenBody)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn validate(app: &App) -> Result<(), Error> {
     for address in [&app.provider.issuer, &app.provider.authorization_endpoint, &app.provider.token_endpoint, &app.provider.jwks_uri] {
         if !address.starts_with("https://") || address.contains(['#', '\\']) || Url::parse(address).is_err() {

@@ -132,8 +132,7 @@ impl<'src> Checker<'src> {
         }
         ensures { Continues self.old.cx self.new.cx result }
     {
-        let place = self.as_place(leaf);
-        self.use_uniquely(place);
+        let place = self.as_target(leaf);
         let value = self.coerce(variable, self.cx.ty(place));
         let assignment = self.assign_after_value(span, place, value);
         let statements = self
@@ -160,6 +159,10 @@ impl<'src> Checker<'src> {
         let mut walk = Postorder::new(whole);
         'walk: loop {
             match walk.step() {
+                walk::Step::Enter(it) if self.is_moved(it.ty) && !is_wildcard(it.source) => {
+                    self.report(self.at(it.source.span()), Error::UnalignedPattern);
+                    return None;
+                }
                 walk::Step::Enter(it) if is_destructuring(it.source) => {
                     let (variant, parts) = self.target_parts(it)?;
                     walk.open(Target { variant, ..it }, parts.as_slice());

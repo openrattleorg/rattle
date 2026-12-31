@@ -254,6 +254,30 @@ pub(crate) fn what_is_at(p: &Path) -> Option<std::fs::FileType> {
     look_at(p).ok().flatten()
 }
 
+/// What is said in place of the words of a refusal that would quote a text reached through a symbolic link.
+pub(crate) const NOTHING_IS_QUOTED: &str = "this does not read as antt. The file is a symbolic link, which may lead anywhere, so none of its text is quoted";
+
+/// Whether the file at `path` is a symbolic link, or the system cannot say what stands there.
+pub(crate) fn may_lead_anywhere(path: Option<&Path>) -> bool {
+    path.is_some_and(|p| match look_at(p) {
+        Ok(it) => it.is_some_and(|it| it.is_symlink()),
+        Err(_) => true,
+    })
+}
+
+/// Takes the text of a file out of `message`, a refusal to lex, lay out or parse it, where the file at `path` is a symbolic link: the
+/// link may lead to a key or a token, and such a refusal quotes what it cannot read. The refusal of a text nested too deep quotes
+/// none of it, and is left.
+pub fn quote_nothing_through_a_link(message: &mut crate::message::Message, path: Option<&Path>) {
+    let too_deep = matches!(
+        message.matter(),
+        Some(crate::matter::Matter::ResourceLimit(_))
+    );
+    if !too_deep && may_lead_anywhere(path) {
+        *message = NOTHING_IS_QUOTED.into();
+    }
+}
+
 /// What a check goes by at a path: what stands there, of a folder only whether it is a link; and whether a link leads to a file.
 type Stood = (Option<std::fs::FileType>, bool);
 

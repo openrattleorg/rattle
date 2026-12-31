@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crate::check::Methods;
 use crate::lexer::{is_word, Kind};
 use crate::lookup::{choose, declared, definitions, first_of_path, is_shorthand, named, own_name, shown, token_at, Declared, Found, Key, Named, Reach};
 use crate::source::{Decl, Source, What, KEYWORDS};
@@ -66,7 +67,7 @@ impl Finder<'_> {
 }
 
 /// The places of the name at a place, in the order of the files.
-pub fn references(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<Use> {
+pub fn references(workspace: &mut Workspace, path: &Path, offset: usize, methods: &mut Methods<'_>) -> Vec<Use> {
     let Some(source) = workspace.source(path) else {
         return Vec::new();
     };
@@ -83,7 +84,7 @@ pub fn references(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<
         let same = tokens(&source, name).filter(|&t| named(&source, t) == local);
         return same.map(|t| place(path, &source, t, source.tokens[t].start == start)).collect();
     }
-    let targets = definitions(workspace, path, offset);
+    let targets = crate::lookup::with_calls(workspace, path, offset, methods);
     let name = own_name(&source, token, name).to_owned();
     let files = scope(workspace, &targets, &name);
     let mut finder = Finder { workspace, name: name.clone(), near: HashMap::new(), far: None };
@@ -99,7 +100,18 @@ pub fn references(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<
         for token in tokens(&source, &name) {
             let (found, is_declaration) = match named(&source, token) {
                 Some(Named::Declared(decl)) => (matches(&shown(finder.workspace, &file, &source, &source.decls[decl])), true),
-                Some(Named::Other(key)) => (finder.definitions(&file, &key).iter().any(matches), false),
+                Some(Named::Other(key)) => {
+                    // A list of possible targets can be cut short at MAX_FOUND.
+                    // Only rule out other calls when we know which one was meant.
+                    let method = if targets.len() == 1 {
+                        key.method(finder.workspace, &file, &source, token, methods)
+                    } else {
+                        None
+                    };
+                    let mut found = finder.definitions(&file, &key);
+                    crate::lookup::narrow(finder.workspace, &mut found, method);
+                    (found.iter().any(matches), false)
+                }
                 Some(Named::ThroughAlias(local)) => {
                     let same = aliases.entry(local).or_insert_with(|| {
                         definitions(finder.workspace, &file, source.tokens[token].start).iter().any(matches)

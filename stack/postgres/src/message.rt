@@ -29,11 +29,42 @@ pub enum TxStatus {
     Failed,
 }
 
+/// The format of one column's values: 0 is text, 1 is binary (the
+/// `format_code` of `RowDescription` in the protocol docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Text,
+    Binary,
+}
+
+impl Format {
+    fn from_code(code: i16) -> Result<Format, Error> {
+        match code {
+            0 => Ok(Format::Text),
+            1 => Ok(Format::Binary),
+            _ => Err(Error::Protocol("an unknown column format code")),
+        }
+    }
+
+    /// The wire code: 0 for text, 1 for binary.
+    pub fn code(self) -> i16 {
+        match self {
+            Format::Text => 0,
+            Format::Binary => 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
     pub name: String,
     /// The OID of the column's type (23 is `int4`, 25 `text`, ...).
     pub type_oid: u32,
+    /// The format reported by `RowDescription`: 0 is text, 1 is binary.
+    /// For a reused statement this reports text, because Bind has not
+    /// selected the result format yet; the format actually used is the one
+    /// requested in Bind (see `Exchange::result_format`).
+    pub format: Format,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,8 +231,8 @@ fn row_description(r: &mut Reader) -> Result<Backend, Error> {
         let type_oid = r.u32()?;
         r.i16()?; // type size
         r.i32()?; // type modifier
-        r.i16()?; // format code
-        columns.push(Column { name, type_oid });
+        let format = Format::from_code(r.i16()?)?;
+        columns.push(Column { name, type_oid, format });
     }
     r.finish()?;
     Ok(Backend::RowDescription(columns))

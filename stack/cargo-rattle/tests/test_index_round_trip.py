@@ -5,10 +5,10 @@
 index, the validator's checks of that change (what the index's bot runs on a pull request), `search`,
 `add NAME` in a program, and a build of the program with the package.
 
-The index is a folder that the test makes, with the `config.json`, `hosts.txt` and `reserved.txt` of
-tests/fixtures/index. The archive is never uploaded: the record names an https:// URL, as the index asks,
-and the build takes the archive from `--archives` with `--offline`. No test opens a connection, and none
-names the real index.
+The tests copy the index layout from tests/fixtures/index. The submission case runs the real client
+command, records its requests with the test substitutes, checks the resulting local Git branch and
+fast-forwards the copy. The archive is served from a local file and the build takes it from
+`--archives` with `--offline`. The test needs no network or account.
 
 The first class uses the stand-in for the compiler, so it runs on any system. The second builds and runs
 the program with the real compiler, and runs only when $RATTLE_COMPILER names a compiler package
@@ -17,6 +17,7 @@ the program with the real compiler, and runs only when $RATTLE_COMPILER names a 
 Run: python3 -m unittest discover -s tests -v
 """
 
+import base64
 import json
 import os
 import shutil
@@ -32,6 +33,7 @@ from unittest import mock
 from test_build import Fake, make_compiler, write
 from test_cargo_rattle import SCRIPT, _cwd, cargo_rattle, run_cargo_rattle
 from test_metadata import no_network
+from test_publish import FakeGh
 
 HERE = Path(__file__).resolve().parent
 VALIDATOR = HERE.parents[2] / ".github/scripts/crate_index.py"
@@ -40,6 +42,8 @@ URL = "https://github.com/someone/greet/releases/download/v0.1.0/greet-0.1.0.zip
 MAIN = 'fn main() {\n    println!("Twice 21 is {}.", greet::double(21));\n}\n'
 POSIX = os.name != "nt"
 REAL = os.environ.get("RATTLE_COMPILER")
+GIT = shutil.which("git")
+GREET_PATH = "packages/gr/greet.json"
 
 
 class Way:
@@ -76,6 +80,96 @@ class Way:
         write(self.index / "packages/gr/greet.json", "".join(line + "\n" for line in lines))
         shutil.copy(self.tmp / "greet-0.1.0.zip", self.shelf / "greet-0.1.0.zip")
         return lines
+
+    def git(self, *argv):
+        # GIT_DIR and its like would send these commands to another repository than the copy.
+        env = {name: value for name, value in os.environ.items()
+               if name.upper() not in cargo_rattle._GIT_LOCAL_ENV}
+        env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"})
+        command = [GIT, "-C", str(self.index), "-c", "user.name=Index round trip",
+                   "-c", "user.email=round-trip@localhost", "-c", "commit.gpgSign=false",
+                   "-c", "core.autocrlf=false", "-c", f"core.hooksPath={self.tmp / 'hooks'}"]
+        done = subprocess.run([*command, *argv], env=env, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout.strip()
+
+    def validator(self, *argv):
+        return subprocess.run([sys.executable, "-B", str(VALIDATOR), *argv], capture_output=True,
+                              text=True, encoding="utf-8")
+
+    def publish_to_copy(self):
+        self.ok(self.tmp, "new", "--lib", "greet")
+        package = self.tmp / "greet"
+        self.ok(package, "pack")
+        archive = self.shelf / "greet-0.1.0.zip"
+        shutil.copy(package / archive.name, archive)
+        self.git("init", "--quiet", "--initial-branch=main", "--template=")
+        self.git("add", "config.json", "hosts.txt", "reserved.txt")
+        self.git("commit", "--quiet", "-m", "Index fixture")
+        base = self.git("rev-parse", "HEAD")
+        gh = FakeGh(login=LOGIN, ident=int(OWNER))
+
+        def local_gh(args, stdin=None):
+            response = gh(args, stdin)
+            if args[1:2] == [f"repos/{cargo_rattle.INDEX_REPO}/git/ref/heads/main"]:
+                return base + "\n"
+            return response
+
+        def local_archive(url, _most, missing_ok=False):
+            self.assertEqual(url, URL)
+            return archive.read_bytes()
+
+        with (
+            mock.patch.object(cargo_rattle, "run_gh", local_gh),
+            mock.patch.object(cargo_rattle, "fetch", local_archive),
+            mock.patch.object(urllib.request, "urlopen", no_network),
+            mock.patch.object(urllib.request, "urlretrieve", no_network),
+            mock.patch.object(socket, "create_connection", no_network),
+            _cwd(self.tmp),
+        ):
+            code, out, err = run_cargo_rattle(
+                "publish", str(archive), "--submit", "--index", str(self.index), "--url", URL,
+                "--license", "Apache-2.0", "--description", "Doubles a small number",
+            )
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("pull request: ", out)
+
+        upload, = [index for index, call in enumerate(gh.calls) if call[:3] == ["api", "-X", "PUT"]]
+        self.assertEqual(gh.calls[upload][3], f"repos/{LOGIN}/crates-index/contents/{GREET_PATH}")
+        payload = json.loads(gh.stdin[upload])
+        branch = payload["branch"]
+        self.assertEqual(branch, "add-greet-0-1-0")
+        request, = gh.refs
+        self.assertIn(f"repos/{LOGIN}/crates-index/git/refs", request)
+        self.assertEqual(request[-3:], [f"ref=refs/heads/{branch}", "-f", f"sha={base}"])
+        opened, = [call for call in gh.calls if call[:2] == ["pr", "create"]]
+        self.assertEqual(opened[opened.index("--head") + 1], f"{LOGIN}:{branch}")
+        self.assertEqual(opened[opened.index("--base") + 1], "main")
+
+        self.git("switch", "--quiet", "-c", branch, base)
+        target = self.index / GREET_PATH
+        target.parent.mkdir(parents=True)
+        target.write_bytes(base64.b64decode(payload["content"], validate=True))
+        self.git("add", GREET_PATH)
+        self.git("commit", "--quiet", "-m", payload["message"])
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("diff", "--name-only", base, head), GREET_PATH)
+        proposed = self.tmp / "proposed"
+        shutil.copytree(self.index, proposed, ignore=shutil.ignore_patterns(".git"))
+        self.git("switch", "--quiet", "main")
+        self.assertFalse(target.exists())
+        change = self.validator("check", self.index, proposed, "--author", OWNER,
+                                "--author-login", LOGIN, "--recent-new-names", "0")
+        self.assertEqual(change.returncode, 0, change.stdout + change.stderr)
+        owners, version = (proposed / GREET_PATH).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(owners)["t"], "owners")
+        record = write(self.tmp / "submitted.json", version + "\n")
+        checked = self.validator("archive", "greet", record, "--file", archive)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), base)
+        self.git("merge", "--quiet", "--ff-only", head)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
 
     def program(self):
         """A program that finds the package, adds it by name and calls it. Returns its folder."""
@@ -119,8 +213,9 @@ class RoundTrip(Way, unittest.TestCase):
         with _cwd(folder):
             return run_cargo_rattle(*argv)
 
-    def test_a_published_package_is_found_added_by_name_and_built_into_a_program(self):
-        self.publish()
+    @unittest.skipUnless(GIT and VALIDATOR.is_file(), "needs local Git and the index validator")
+    def test_a_submitted_package_is_found_added_by_name_and_built_into_a_program(self):
+        self.publish_to_copy()
         app = self.program()
         _, err = self.ok(app, "build", "--compiler", str(self.compiler), "--offline",
                          "--archives", str(self.shelf))
@@ -142,25 +237,22 @@ class RoundTrip(Way, unittest.TestCase):
     def test_the_validator_passes_the_change_that_publish_printed(self):
         lines = self.publish()
 
-        def validator(*argv):
-            return subprocess.run([sys.executable, "-B", str(VALIDATOR), *argv], capture_output=True, text=True,
-                                  encoding="utf-8")
-        change = validator("check", str(self.tmp / "before"), str(self.index), "--author", OWNER,
-                           "--author-login", LOGIN, "--recent-new-names", "0")
+        change = self.validator("check", self.tmp / "before", self.index, "--author", OWNER,
+                                "--author-login", LOGIN, "--recent-new-names", "0")
         self.assertEqual(change.returncode, 0, change.stdout + change.stderr)
-        whole = validator("lint", str(self.index))
+        whole = self.validator("lint", self.index)
         self.assertEqual((whole.returncode, whole.stdout), (0, "ok: 1 packages, 1 versions\n"), whole.stderr)
         record = write(self.tmp / "record.json", lines[1] + "\n")
-        archive = validator("archive", "greet", str(record), "--file", str(self.shelf / "greet-0.1.0.zip"))
+        archive = self.validator("archive", "greet", record, "--file", self.shelf / "greet-0.1.0.zip")
         self.assertEqual(archive.returncode, 0, archive.stdout + archive.stderr)
         # Another author than the first owner is refused.
-        other = validator("check", str(self.tmp / "before"), str(self.index), "--author", "1000002",
-                          "--author-login", "other", "--recent-new-names", "0")
+        other = self.validator("check", self.tmp / "before", self.index, "--author", "1000002",
+                               "--author-login", "other", "--recent-new-names", "0")
         self.assertEqual(other.returncode, 1, other.stdout + other.stderr)
         self.assertIn("owner-author", other.stdout)
         # So is a fourth new name of one account in a day.
-        many = validator("check", str(self.tmp / "before"), str(self.index), "--author", OWNER,
-                         "--author-login", LOGIN, "--recent-new-names", "3")
+        many = self.validator("check", self.tmp / "before", self.index, "--author", OWNER,
+                              "--author-login", LOGIN, "--recent-new-names", "3")
         self.assertEqual(many.returncode, 1, many.stdout + many.stderr)
         self.assertIn("name-rate", many.stdout + many.stderr)
 
@@ -177,8 +269,9 @@ class RealCompiler(Way, unittest.TestCase):
                               encoding="utf-8")
         return done.returncode, done.stdout, done.stderr
 
+    @unittest.skipUnless(GIT and VALIDATOR.is_file(), "needs local Git and the index validator")
     def test_the_program_runs_with_the_package_it_added_by_name(self):
-        self.publish()
+        self.publish_to_copy()
         app = self.program()
         out, err = self.ok(app, "run", "--offline", "--archives", str(self.shelf))
         self.assertEqual(out, "Twice 21 is 42.\n")

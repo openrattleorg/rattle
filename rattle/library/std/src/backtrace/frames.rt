@@ -1,0 +1,362 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The walk over the stack. It takes no step on trust: a function's first instructions tell how large its frame is, and the
+//! step counts only if a call ends just before the return address found there: a call of that function, of one that ends with
+//! a jump to it, or one through a register or memory. Where that fails, the walk ends early.
+//!
+//! It reads the stack and the code through `/proc/self/mem`, where an address that isn't mapped is an error and not a fault.
+
+use super::symbols::{Symbols, number};
+use super::Trace;
+use crate::fs::File;
+use crate::fs::file::offsets::FileExt;
+use crate::vec::Vec;
+
+/// How `--baseline` starts a function: `lea rsp, [rsp - 8]; mov [rsp], rbp; lea rbp, [rsp]`. After it, `rbp` leads to the
+/// caller's `rbp`, and the return address is just above.
+const PLAIN: [u8; 13] = [0x48, 0x8d, 0x64, 0x24, 0xf8, 0x48, 0x89, 0x2c, 0x24, 0x48, 0x8d, 0x2c, 0x24];
+
+/// `mov rax, rsp; and rsp, -64; sub rsp, 8; mov [rsp], rax`
+const ALIGN: [u8; 15] = [0x48, 0x8b, 0xc4, 0x48, 0x83, 0xe4, 0xc0, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0x04, 0x24];
+
+/// As many bytes as the instructions take that this looks at.
+const START_BYTES: usize = 64;
+
+/// Where the first part of split generic code ends at the latest.
+const PART_BYTES: usize = 1024;
+
+/// A jump that ends a larger function isn't found.
+const JUMP_BYTES: usize = 4096;
+
+/// There are no more registers to save.
+const MOST_PUSHES: usize = 16;
+
+const OWN_NAME: &[u8] = b"std::backtrace::frames::calls_above";
+const OWN_MODULE: &[u8] = b"std::backtrace::";
+
+/// More than the two innermost frames take.
+const MOST_ROOM: u64 = 1 << 16;
+
+/// What a call instruction calls.
+#[derive(Clone, Copy, Drop)]
+enum Call {
+    To(u64),
+    /// Through a register or a place in memory, as for a `dyn` or a closure.
+    ToSomewhere,
+}
+
+/// The eight bytes at this address, if it is mapped.
+#[partial]
+#[unconfined]
+fn word(memory: &File, address: u64) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    memory.read_exact_at(&mut bytes, address).ok()?;
+    number(&bytes, 0, 8)
+}
+
+/// The call that ends just before this address.
+#[partial]
+#[unconfined]
+fn call_before(memory: &File, address: u64) -> Option<Call> {
+    let mut code = [0u8; 8];
+    memory.read_exact_at(&mut code, address.checked_sub(8)?).ok()?;
+    if code[3] == 0xe8 {
+        let distance = i64::from(i32::from_le_bytes([code[4], code[5], code[6], code[7]]));
+        return Some(Call::To(address.wrapping_add(distance.cast_unsigned())));
+    }
+    for start in [6usize, 5, 4, 2, 1] {
+        let pair = code.get(start..)?;
+        if *pair.get(0)? == 0xff && *pair.get(1)? & 0x38 == 0x10 {
+            return Some(Call::ToSomewhere);
+        }
+    }
+    None
+}
+
+/// What a function's first instructions tell about its frame.
+#[derive(Clone, Copy, Drop)]
+enum Frame {
+    /// `rbp` leads to the caller's, this many bytes above `rsp`. Generic code may take more as it runs.
+    Plain(u64),
+    /// The return address is this far above `rsp`. If the function saves `rbp`, it does so this far below that address.
+    Optimized(u64, Option<u64>),
+    /// The same for a frame aligned for vectors: this far above `rsp` is what `rsp` was once the registers were saved. Then
+    /// come the bytes that those take, and where `rbp` is among them.
+    Aligned(u64, u64, Option<u64>),
+}
+
+/// A signed number of one byte or four.
+fn signed(code: &[u8], at: usize, is_byte: bool) -> Option<i64> {
+    Some(if is_byte {
+        i64::from(i8::from_le_bytes([*code.get(at)?]))
+    } else {
+        i64::from(i32::from_le_bytes([
+            *code.get(at)?,
+            *code.get(at.checked_add(1)?)?,
+            *code.get(at.checked_add(2)?)?,
+            *code.get(at.checked_add(3)?)?,
+        ]))
+    })
+}
+
+/// The register that a `push` here saves, by the last byte of the instruction, and how long it is.
+fn pushed(code: &[u8], at: usize) -> Option<(u8, usize)> {
+    let first = *code.get(at)?;
+    if first & 0xf8 == 0x50 {
+        return Some((first, 1));
+    }
+    let second = *code.get(at.checked_add(1)?)?;
+    if first == 0x41 && second & 0xf8 == 0x50 { Some((second | 8, 2)) } else { None }
+}
+
+/// A `lea` of `rax` or `rsp` from `rsp` with this second byte: how far below it points, and how long it is.
+fn lowered_by_lea(code: &[u8], at: usize, short: u8, long: u8) -> Option<(i64, usize)> {
+    let rest = code.get(at..)?;
+    if rest.starts_with(&[0x48, 0x8d, short, 0x24]) {
+        Some((signed(rest, 4, true)?.checked_neg()?, 5))
+    } else if rest.starts_with(&[0x48, 0x8d, long, 0x24]) {
+        Some((signed(rest, 4, false)?.checked_neg()?, 8))
+    } else {
+        None
+    }
+}
+
+/// `lea rax, [rsp - n]; cmp rax, r15; jl _overflow`, which checks the room on the stack: how much, and how long it is. The
+/// two backends encode the comparison differently.
+fn checked_room(code: &[u8], at: usize) -> Option<(i64, usize)> {
+    let (room, length) = lowered_by_lea(code, at, 0x44, 0x84)?;
+    let rest = code.get(at.checked_add(length)?..)?;
+    if rest.starts_with(&[0x49, 0x3b, 0xc7, 0x0f, 0x8c]) || rest.starts_with(&[0x4c, 0x39, 0xf8, 0x0f, 0x8c]) {
+        Some((room, length.checked_add(9)?))
+    } else {
+        None
+    }
+}
+
+/// By how much the instruction here lowers `rsp`. `mov rsp, rax` does by what was `checked` before.
+fn lowered(code: &[u8], at: usize, checked: i64) -> Option<u64> {
+    let rest = code.get(at..)?;
+    let bytes = if rest.starts_with(&[0x48, 0x83, 0xec]) {
+        signed(rest, 3, true)?
+    } else if rest.starts_with(&[0x48, 0x81, 0xec]) {
+        signed(rest, 3, false)?
+    } else if rest.starts_with(&[0x48, 0x8b, 0xe0]) {
+        checked
+    } else {
+        match lowered_by_lea(code, at, 0x64, 0xa4) {
+            Some((bytes, _)) => bytes,
+            None => 0,
+        }
+    };
+    if bytes < 0 { None } else { Some(bytes.cast_unsigned()) }
+}
+
+/// The optimizer may first check the room on the stack. Then it pushes the registers that it saves, and lowers `rsp` once.
+/// A dev build checks a large frame's room only after it has saved the registers.
+fn frame(code: &[u8]) -> Option<Frame> {
+    if code.starts_with(&PLAIN) {
+        let rest = code.get(PLAIN.len()..)?;
+        // `lea rax, [rbp - size]`, or `lea rsp` if the function has nothing to check.
+        let below = if rest.starts_with(&[0x48, 0x8d, 0x45]) || rest.starts_with(&[0x48, 0x8d, 0x65]) {
+            signed(rest, 3, true)?
+        } else if rest.starts_with(&[0x48, 0x8d, 0x85]) || rest.starts_with(&[0x48, 0x8d, 0xa5]) {
+            signed(rest, 3, false)?
+        } else {
+            0
+        };
+        return Some(Frame::Plain(below.checked_neg()?.cast_unsigned()));
+    }
+
+    let (mut checked, mut at) = checked_room(code, 0).unwrap_or((0, 0));
+    let mut size = 0u64;
+    let mut saved = None;
+    for _ in 0..MOST_PUSHES {
+        let Some((register, length)) = pushed(code, at) else { break };
+        at = at.checked_add(length)?;
+        size = size.checked_add(8)?;
+        if register == 0x55 {
+            saved = Some(size);
+        }
+    }
+    if let Some((room, length)) = checked_room(code, at) {
+        checked = room;
+        at = at.checked_add(length)?;
+    }
+    if code.get(at..)?.starts_with(&ALIGN) {
+        let kept = lowered(code, at.checked_add(ALIGN.len())?, 0)?;
+        return Some(Frame::Aligned(kept, size, saved));
+    }
+    Some(Frame::Optimized(size.checked_add(lowered(code, at, checked)?)?, saved))
+}
+
+/// The frame of the function that starts at this address.
+#[partial]
+#[unconfined]
+fn frame_of(memory: &File, function: u64) -> Option<Frame> {
+    let mut code = [0u8; START_BYTES];
+    memory.read_exact_at(&mut code, function).ok()?;
+    frame(&code)
+}
+
+/// Where the second part of generic code starts, if this address is in it.
+///
+/// The first part makes room that depends on the types, and ends with `mov r10, rbp; call second; lea rsp, [rbp]`.
+#[partial]
+#[unconfined]
+fn second_part(memory: &File, function: u64, address: u64) -> Option<u64> {
+    let mut code = [0u8; PART_BYTES];
+    let length = memory.read_at(&mut code, function).ok()?;
+    let code = code.get(..length)?;
+    if !code.starts_with(&PLAIN) {
+        return None;
+    }
+    for at in 0..length {
+        let rest = code.get(at..)?;
+        if rest.starts_with(&[0x4c, 0x8b, 0xd5, 0xe8]) && rest.get(8..)?.starts_with(&[0x48, 0x8d, 0x65, 0x00]) {
+            let after = function.checked_add(u64::try_from(at).ok()?)?.checked_add(8)?;
+            let part = after.wrapping_add(signed(rest, 4, false)?.cast_unsigned());
+            return if after <= part && part < address { Some(part) } else { None };
+        }
+    }
+    None
+}
+
+/// Whether the function at `from` can end with a jump to the one at `start`, which then returns to its caller.
+#[partial]
+#[unconfined]
+fn jumps_to(memory: &File, from: u64, start: u64) -> bool {
+    let mut code = [0u8; JUMP_BYTES];
+    let Ok(length) = memory.read_at(&mut code, from) else { return false };
+    for at in 0..length {
+        let Some(rest) = code.get(at..) else { return false };
+        if rest.starts_with(&[0xe9]) {
+            let Some(distance) = signed(rest, 1, false) else { return false };
+            if from.wrapping_add(at as u64).wrapping_add(5).wrapping_add(distance.cast_unsigned()) == start {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the word at `place` is an address that the code which starts here returns to.
+#[partial]
+#[unconfined]
+fn is_way_back(memory: &File, place: u64, start: u64) -> bool {
+    let Some(back) = word(memory, place) else { return false };
+    match call_before(memory, back) {
+        Some(Call::To(target)) => target == start || jumps_to(memory, target, start),
+        Some(Call::ToSomewhere) => true,
+        None => false,
+    }
+}
+
+/// Where the return address is of the function that starts here, and its caller's `rbp` if that can be told.
+///
+/// `low` is `rsp` as the function made its call, and `base` its `rbp` then.
+#[partial]
+#[unconfined]
+fn way_back(memory: &File, start: u64, low: u64, base: Option<u64>) -> Option<(u64, Option<u64>)> {
+    match frame_of(memory, start)? {
+        Frame::Plain(size) => {
+            for found in [base, low.checked_add(size)] {
+                let Some(base) = found else { continue };
+                if base < low || base % 8 != 0 {
+                    continue;
+                }
+                let place = base.checked_add(8)?;
+                if is_way_back(memory, place, start) {
+                    return Some((place, word(memory, base)));
+                }
+            }
+            None
+        }
+        Frame::Optimized(size, saved) => above(memory, start, low.checked_add(size)?, saved, base),
+        Frame::Aligned(kept, size, saved) => {
+            let before = word(memory, low.checked_add(kept)?)?;
+            if before < low {
+                return None;
+            }
+            above(memory, start, before.checked_add(size)?, saved, base)
+        }
+    }
+}
+
+/// The same for optimized code whose return address should be at `place`.
+#[partial]
+#[unconfined]
+fn above(memory: &File, start: u64, place: u64, saved: Option<u64>, base: Option<u64>) -> Option<(u64, Option<u64>)> {
+    if !is_way_back(memory, place, start) {
+        return None;
+    }
+    match saved {
+        Some(below) => Some((place, word(memory, place.checked_sub(below)?))),
+        None => Some((place, base)),
+    }
+}
+
+/// The calls that led to the caller of the function whose variable `mark` is.
+///
+/// The return address of this function lies between a variable of its own and that one. Were there two that could be it,
+/// the walk doesn't choose.
+#[inline(never)]
+#[partial]
+#[unconfined]
+pub(super) fn calls_above(mark: &[u64; 1]) -> Option<Trace> {
+    let here = [0u64];
+    let (low, high) = (here.as_slice().as_ptr().addr() as u64, mark.as_slice().as_ptr().addr() as u64);
+    if low % 8 != 0 || high < low || high - low > MOST_ROOM {
+        return None;
+    }
+    let symbols = Symbols::read()?;
+    let own = symbols.named(OWN_NAME)?.start;
+    let memory = File::open("/proc/self/mem").ok()?;
+
+    let mut found = None;
+    for step in 0..(high - low) / 8 {
+        let at = low.checked_add(step.checked_mul(8)?)?;
+        if let Some(Call::To(target)) = call_before(&memory, word(&memory, at)?) {
+            if target == own {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(at);
+            }
+        }
+    }
+
+    let mut place = found?;
+    let mut base = match frame_of(&memory, own)? {
+        Frame::Plain(_) => word(&memory, place.checked_sub(8)?),
+        Frame::Optimized(_, Some(below)) | Frame::Aligned(_, _, Some(below)) => word(&memory, place.checked_sub(below)?),
+        Frame::Optimized(_, None) | Frame::Aligned(_, _, None) => None,
+    };
+    let mut trace = Trace { names: Vec::new(), is_whole: false };
+    let mut is_first_part = false;
+    loop {
+        let address = word(&memory, place)?;
+        let Some(function) = symbols.at(address.wrapping_sub(1)) else { break };
+        let name = symbols.bytes_of(function);
+        // The first callers are `force_capture` and perhaps `capture`. A thunk only passes a call on.
+        let is_own = trace.names.is_empty() && name.starts_with(OWN_MODULE);
+        if !is_own && !is_first_part && !name.ends_with(b".thunk") {
+            trace.names.push(symbols.name_of(function));
+        }
+        if name == b"_start" || name == b"_spawn" {
+            trace.is_whole = true;
+            break;
+        }
+        let part = second_part(&memory, function.start, address);
+        let start = part.unwrap_or(function.start);
+        let Some((next, older)) = way_back(&memory, start, place.checked_add(8)?, base) else { break };
+        if next <= place {
+            break;
+        }
+        place = next;
+        base = older;
+        // The first part of the same function called this one. It has its name already.
+        is_first_part = part.is_some();
+    }
+    if trace.names.is_empty() { None } else { Some(trace) }
+}

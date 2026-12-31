@@ -1,7 +1,7 @@
 //! The properties the crate doc claims, checked here until they are
 //! contracts: round trips over generated values, and the RFC 8259 edges.
 
-use crate::{decode, encode, Object, Value, MAX_DEPTH};
+use crate::{decode, encode, quote, Object, Value, MAX_DEPTH};
 
 /// A small deterministic generator, so a failure reproduces from its seed.
 struct Rng(u64);
@@ -64,6 +64,24 @@ fn escapes_and_whitespace_are_read() {
     assert_eq!(encode(&Value::String("\u{1}\"".into())), "\"\\u0001\\\"\"");
     // A number with no JSON form is written as null, as JSON.stringify does.
     assert_eq!(encode(&Value::Array(vec![Value::Number(f64::INFINITY), Value::Number(f64::NAN)])), "[null,null]");
+}
+
+#[test]
+fn quote_appends_strings_to_an_existing_buffer() {
+    let mut out = String::from("[");
+    quote("café 😀", &mut out);
+    assert_eq!(out, r#"["café 😀""#);
+    out.push(',');
+    quote("", &mut out);
+    out.push(']');
+    assert_eq!(out, r#"["café 😀",""]"#);
+}
+
+#[test]
+fn quote_escapes_special_characters() {
+    let mut out = String::new();
+    quote("\"\\\n\r\t\0\u{1f} ", &mut out);
+    assert_eq!(out, r#""\"\\\n\r\t\u0000\u001f ""#);
 }
 
 #[test]

@@ -7,8 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use crate::symbols::{symbols, Symbol};
 use crate::uses;
 use crate::workspace::{Open, Workspace};
 
-/// How often a check that runs, or is about to, is looked at.
+/// How often to look for checks and searches that have finished.
 const TICK: Duration = Duration::from_millis(20);
 
 /// The most of a failed check's report that is passed on as it is.
@@ -33,10 +34,14 @@ const MAX_LOGGED: usize = 2000;
 /// The most declarations that hover shows for one name.
 const MAX_HOVERS: usize = 3;
 
+/// Bound the number of open-document snapshots waiting for one worker.
+const MAX_SEARCHES: usize = 16;
+
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const UNKNOWN_METHOD: i32 = -32601;
 const NOT_INITIALIZED: i32 = -32002;
+const REQUEST_CANCELLED: i32 = -32800;
 const REQUEST_FAILED: i32 = -32803;
 
 #[derive(PartialEq)]
@@ -54,6 +59,9 @@ pub struct Server {
     check: Check,
     /// The files whose problems the editor shows now.
     shown: HashSet<String>,
+    /// Only search a folder chosen by the editor.
+    has_root: bool,
+    searches: Searches,
     /// Whether the editor can show symbols inside one another.
     has_tree: bool,
     /// Whether it can take changes for one version of a file.
@@ -77,7 +85,7 @@ pub fn run(mut input: impl BufRead + Send + 'static, mut output: impl Write, mut
         }
     });
     loop {
-        let message = if server.check.is_idle() {
+        let message = if server.check.is_idle() && server.searches.pending.is_empty() {
             receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             receiver.recv_timeout(TICK)
@@ -101,7 +109,10 @@ impl Server {
     /// `check` is the command that finds errors, or empty for none.
     pub fn new(check: Vec<String>) -> Server {
         let (workspace, check) = (Workspace::default(), Check::new(check));
-        Server { state: State::New, workspace, check, shown: HashSet::new(), has_tree: false, has_versions: false, plain_hover: false }
+        Server {
+            state: State::New, workspace, check, shown: HashSet::new(),
+            has_root: false, searches: Searches::default(), has_tree: false, has_versions: false, plain_hover: false,
+        }
     }
 
     /// Answers one message.
@@ -113,8 +124,24 @@ impl Server {
         let nothing = Value::Null;
         let asked = message.get("params").unwrap_or(&nothing);
         match (message.get("method").and_then(Value::as_str), message.get("id")) {
+            (Some("workspace/symbol"), Some(id)) if self.state == State::Ready => {
+                let Some(query) = asked.get("query").and_then(Value::as_str) else {
+                    return vec![reply(id, Value::Null)];
+                };
+                if !self.has_root {
+                    return vec![reply(id, Value::Array(Vec::new()))];
+                }
+                self.searches.start(&self.workspace, id, query)
+            }
+            (Some("shutdown"), Some(id)) if self.state == State::Ready => {
+                self.state = State::ShutDown;
+                let mut answers = self.searches.finish(REQUEST_CANCELLED, "search cancelled");
+                answers.push(reply(id, Value::Null));
+                answers
+            }
+            (Some("$/cancelRequest"), None) => self.searches.cancel(asked.get("id")),
             (Some(method), Some(id)) => vec![match self.request(method, asked) {
-                Ok(result) => object([("jsonrpc", string("2.0")), ("id", id.clone()), ("result", result)]),
+                Ok(result) => reply(id, result),
                 Err((code, why)) => refusal(id, code, &why),
             }],
             (Some(method), None) => {
@@ -129,7 +156,9 @@ impl Server {
     fn request(&mut self, method: &str, asked: &Value) -> Result<Value, (i32, String)> {
         match (&self.state, method) {
             (State::New, "initialize") => {
-                self.workspace.root = root(asked);
+                let folder = root(asked);
+                self.has_root = folder.is_some();
+                self.workspace.root = folder.unwrap_or_else(|| plain(&std::env::current_dir().unwrap_or_default()));
                 let capability = |path: [&str; 3]| {
                     path.iter().try_fold(asked.get("capabilities")?, |value, name| value.get(name))
                 };
@@ -146,10 +175,6 @@ impl Server {
             }
             (State::New, _) => Err((NOT_INITIALIZED, "`initialize` comes first".to_owned())),
             (State::ShutDown | State::Ended(_), _) => Err((INVALID_REQUEST, "the server is shut down".to_owned())),
-            (State::Ready, "shutdown") => {
-                self.state = State::ShutDown;
-                Ok(Value::Null)
-            }
             (State::Ready, "textDocument/hover") => Ok(self.hover(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/definition") => Ok(self.definition(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/completion") => Ok(self.completion(asked).unwrap_or(Value::Null)),
@@ -203,20 +228,27 @@ impl Server {
     }
 
     fn put(&mut self, path: PathBuf, uri: &str, version: Value, text: &str) {
-        let source = Rc::new(Source::new(text.to_owned()));
+        let source = Arc::new(Source::new(text.to_owned()));
         self.workspace.open.insert(path, Open { uri: uri.to_owned(), version, source });
     }
 
-    /// Starts or ends a check if it is time, and gives what to tell the editor.
+    /// Also collect search results while the editor is otherwise idle.
     pub(crate) fn tick(&mut self, now: Instant) -> Vec<Value> {
         if self.state != State::Ready {
             return Vec::new();
         }
+        let mut messages = self.searches.answers();
+        messages.extend(self.diagnostics(now));
+        messages
+    }
+
+    /// Start a check when due and publish the diagnostics of a finished one.
+    fn diagnostics(&mut self, now: Instant) -> Vec<Value> {
         let open = &self.workspace.open;
         let texts = || -> HashMap<PathBuf, String> {
             open.iter().map(|(path, open)| (path.clone(), open.source.text.clone())).collect()
         };
-        let ended = self.check.start(now, &self.workspace.root, texts).and_then(|()| self.check.end());
+        let ended = self.check.start(now, &self.workspace, texts).and_then(|()| self.check.end(&self.workspace.root));
         match ended {
             Ok(None) => Vec::new(),
             Ok(Some(ended)) => self.publish(&ended),
@@ -286,7 +318,7 @@ impl Server {
     /// Where a reported place is in the workspace.
     fn reported(&mut self, place: &report::Place, ended: &Ended) -> Option<(String, Value)> {
         let path = ended.shadow.original(&self.workspace.root, Path::new(&place.path));
-        let uri = self.uri(&path)?;
+        let uri = self.workspace.uri(&path)?;
         let line = place.line - 1;
         let source = self.asked(&path);
         let shown = source.as_ref().map_or("", |s| s.lines.line(&s.text, line));
@@ -299,17 +331,9 @@ impl Server {
         Some((uri, range([line, column(start)], [line, column(start.saturating_add(place.width))])))
     }
 
-    /// A file's URI, as the editor writes it if the file is open.
-    fn uri(&self, path: &Path) -> Option<String> {
-        match self.workspace.open.get(path) {
-            Some(open) => Some(open.uri.clone()),
-            None => uri_of(path),
-        }
-    }
-
     /// The file that a request names, which can be any path: only an open file or
     /// one of the workspace is read.
-    fn asked(&mut self, path: &Path) -> Option<Rc<Source>> {
+    fn asked(&mut self, path: &Path) -> Option<Arc<Source>> {
         let is_ours = self.workspace.open.contains_key(path) || self.workspace.holds(path);
         if is_ours { self.workspace.source(path) } else { None }
     }
@@ -326,7 +350,7 @@ impl Server {
 
     fn found(&mut self, asked: &Value) -> Option<Vec<Found>> {
         let (path, offset) = self.place(asked)?;
-        let found = lookup::definitions(&mut self.workspace, &path, offset);
+        let found = lookup::with_calls(&mut self.workspace, &path, offset, &mut self.check.methods());
         (!found.is_empty()).then_some(found)
     }
 
@@ -340,14 +364,14 @@ impl Server {
 
     fn location(&mut self, path: &Path, at: &Range<usize>) -> Option<Value> {
         let source = self.workspace.source(path)?;
-        Some(object([("uri", Value::String(self.uri(path)?)), ("range", range_of(&source, at))]))
+        Some(object([("uri", Value::String(self.workspace.uri(path)?)), ("range", range_of(&source, at))]))
     }
 
     fn references(&mut self, asked: &Value) -> Option<Value> {
         let (path, offset) = self.place(asked)?;
         let with_declaration = asked.get("context").and_then(|c| c.get("includeDeclaration")) != Some(&Value::Bool(false));
         let mut places = Vec::new();
-        for one in uses::references(&mut self.workspace, &path, offset) {
+        for one in uses::references(&mut self.workspace, &path, offset, &mut self.check.methods()) {
             if with_declaration || !one.is_declaration {
                 places.push(self.location(&one.path, &one.at)?);
             }
@@ -363,7 +387,10 @@ impl Server {
             return Some(Value::Array(tree.iter().map(|s| nested(&source, s)).collect()));
         }
         let mut list = Vec::new();
-        flat(&source, &self.uri(&path)?, &tree, None, &mut list);
+        let uri = self.workspace.uri(&path)?;
+        visit(&tree, None, &mut |symbol, around| {
+            list.push(flat(&uri, symbol, around, range_of(&source, &symbol.whole)));
+        });
         Some(Value::Array(list))
     }
 
@@ -385,7 +412,7 @@ impl Server {
         };
         let mut changes = Vec::new();
         for (path, places) in edits {
-            let (Some(source), Some(uri)) = (self.workspace.source(&path), self.uri(&path)) else {
+            let (Some(source), Some(uri)) = (self.workspace.source(&path), self.workspace.uri(&path)) else {
                 return Err(failed(format!("{} can't be read", path.display())));
             };
             let change = |at: &Range<usize>| object([("range", range_of(&source, at)), ("newText", string(new))]);
@@ -451,17 +478,170 @@ impl Server {
     }
 }
 
-/// The workspace's folder from the `initialize` request, or else the current one.
-fn root(asked: &Value) -> PathBuf {
+/// One worker per server owns the outline cache. It sees the open documents
+/// as they were when each request arrived, without copying their source text.
+#[derive(Default)]
+struct Searches {
+    worker: Option<mpsc::SyncSender<Search>>,
+    pending: Vec<Pending>,
+}
+
+/// A query and the open documents the worker should search.
+struct Search {
+    query: String,
+    open: HashMap<PathBuf, Open>,
+    answer: mpsc::Sender<Value>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// A request awaiting a reply. It holds the job until the worker takes it.
+struct Pending {
+    id: Value,
+    job: Option<Search>,
+    answer: mpsc::Receiver<Value>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Searches {
+    /// Queue a search or refuse it before taking another snapshot if the queue is full.
+    fn start(&mut self, workspace: &Workspace, id: &Value, query: &str) -> Vec<Value> {
+        if self.pending.len() >= MAX_SEARCHES {
+            return vec![refusal(id, REQUEST_FAILED, "too many pending searches")];
+        }
+        self.worker.get_or_insert_with(|| {
+            let root = workspace.root.clone();
+            let (send, jobs) = mpsc::sync_channel::<Search>(1);
+            thread::spawn(move || {
+                let mut files = Workspace::default();
+                files.root = root;
+                while let Ok(job) = jobs.recv() {
+                    files.cancel = Some(job.cancelled);
+                    if !files.cancelled() {
+                        files.open = job.open;
+                        let result = files.workspace_symbols(&job.query);
+                        files.open.clear();
+                        let _ = job.answer.send(result);
+                    }
+                }
+            });
+            send
+        });
+        let (answer, receive) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let job = Search { query: query.to_owned(), open: workspace.open.clone(), answer, cancelled: Arc::clone(&cancelled) };
+        self.pending.push(Pending { id: id.clone(), job: Some(job), answer: receive, cancelled });
+        Vec::new()
+    }
+
+    /// Stop sending work and answer every outstanding request with the given error.
+    fn finish(&mut self, code: i32, why: &str) -> Vec<Value> {
+        self.worker = None;
+        self.pending.drain(..).map(|p| refusal(&p.id, code, why)).collect()
+    }
+
+    /// Cancel a search by request id if it still awaits a reply.
+    fn cancel(&mut self, id: Option<&Value>) -> Vec<Value> {
+        let Some(at) = self.pending.iter().position(|p| Some(&p.id) == id) else {
+            return Vec::new();
+        };
+        vec![refusal(&self.pending.remove(at).id, REQUEST_CANCELLED, "search cancelled")]
+    }
+
+    /// Send queued jobs and collect replies without waiting for the worker.
+    fn answers(&mut self) -> Vec<Value> {
+        // Keep waiting jobs here so cancellation drops their snapshots.
+        // Never wait for a busy worker on the editor's thread.
+        let Some(worker) = &self.worker else { return Vec::new() };
+        for pending in &mut self.pending {
+            let Some(job) = pending.job.take() else { continue };
+            match worker.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(job)) => {
+                    pending.job = Some(job);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return self.finish(REQUEST_FAILED, "search stopped"),
+            }
+        }
+        let mut answers = Vec::new();
+        self.pending.retain(|p| {
+            answers.push(match p.answer.try_recv() {
+                Ok(result) => reply(&p.id, result),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => refusal(&p.id, REQUEST_FAILED, "search stopped"),
+            });
+            false
+        });
+        answers
+    }
+}
+
+impl Workspace {
+    /// A file's URI, as the editor writes it if the file is open.
+    fn uri(&self, path: &Path) -> Option<String> {
+        match self.open.get(path) {
+            Some(open) => Some(open.uri.clone()),
+            None => uri_of(path),
+        }
+    }
+
+    /// Find declarations whose names contain the query letters in order, exact matches first.
+    fn workspace_symbols(&mut self, query: &str) -> Value {
+        // Bound copied text separately so a page of loose matches cannot
+        // crowd out an exact match in a later file.
+        let (mut exact, mut other) = (Vec::new(), Vec::new());
+        let (mut exact_left, mut other_left) = (4 << 20, 4 << 20);
+        let query: String = query.chars().flat_map(char::to_lowercase).collect();
+        for path in self.symbol_files() {
+            if self.cancelled() {
+                break;
+            }
+            let Some(uri) = self.uri(&path) else { continue };
+            let Some(tree) = self.outline(&path) else { continue };
+            visit(&tree, None, &mut |symbol, around| {
+                // Keep looking for exact names after looser matches have filled the list.
+                let letters = || symbol.name.chars().flat_map(char::to_lowercase);
+                let (list, left) = if query.is_empty() || letters().eq(query.chars()) {
+                    (&mut exact, &mut exact_left)
+                } else {
+                    // The editor scores the names whose letters occur in order.
+                    let mut rest = letters();
+                    if other.len() == lookup::MAX_OFFERED || !query.chars().all(|c| rest.any(|letter| letter == c)) {
+                        return;
+                    }
+                    (&mut other, &mut other_left)
+                };
+                // An impl header can be long and appear once for every method.
+                let around = around.filter(|name| name.len() <= 1024);
+                let bytes = uri.len() + symbol.name.len() + around.map_or(0, str::len);
+                if list.len() < lookup::MAX_OFFERED && bytes <= *left {
+                    *left -= bytes;
+                    list.push(flat(&uri, symbol, around, range(symbol.at.start, symbol.at.end)));
+                }
+            });
+            if exact.len() == lookup::MAX_OFFERED {
+                break;
+            }
+        }
+        exact.extend(other.into_iter().take(lookup::MAX_OFFERED - exact.len()));
+        Value::Array(exact)
+    }
+}
+
+/// The workspace's folder from the `initialize` request.
+fn root(asked: &Value) -> Option<PathBuf> {
     let folder = match asked.get("workspaceFolders") {
         Some(Value::Array(folders)) => folders.first().and_then(|f| f.get("uri")),
         _ => None,
     };
     let uri = folder.or(asked.get("rootUri")).and_then(Value::as_str);
-    match uri.and_then(path_of) {
-        Some(path) => path,
-        None => plain(&std::env::current_dir().unwrap_or_default()),
-    }
+    uri.and_then(path_of)
 }
 
 fn abilities() -> Value {
@@ -473,6 +653,7 @@ fn abilities() -> Value {
         ("definitionProvider", Value::Bool(true)),
         ("referencesProvider", Value::Bool(true)),
         ("documentSymbolProvider", Value::Bool(true)),
+        ("workspaceSymbolProvider", Value::Bool(true)),
         ("renameProvider", object([("prepareProvider", Value::Bool(true))])),
         ("completionProvider", object([("triggerCharacters", triggers)])),
     ]);
@@ -514,24 +695,29 @@ fn nested(source: &Source, symbol: &Symbol) -> Value {
         ("name", string(&symbol.name)),
         ("kind", number(symbol_kind(symbol))),
         ("range", range_of(source, &symbol.whole)),
-        ("selectionRange", range_of(source, &symbol.at)),
+        ("selectionRange", range(symbol.at.start, symbol.at.end)),
         ("children", Value::Array(symbol.inside.iter().map(|s| nested(source, s)).collect())),
     ])
 }
 
-/// For an editor that knows no tree: each symbol with the name of the one around it.
-fn flat(source: &Source, uri: &str, symbols: &[Symbol], around: Option<&str>, list: &mut Vec<Value>) {
+/// Visit children even when the name of their parent does not match.
+fn visit(symbols: &[Symbol], around: Option<&str>, see: &mut impl FnMut(&Symbol, Option<&str>)) {
     for symbol in symbols {
-        let location = object([("uri", string(uri)), ("range", range_of(source, &symbol.whole))]);
-        let mut entries = vec![
-            ("name", string(&symbol.name)),
-            ("kind", number(symbol_kind(symbol))),
-            ("location", location),
-        ];
-        entries.extend(around.map(|name| ("containerName", string(name))));
-        list.push(object(entries));
-        flat(source, uri, &symbol.inside, Some(&symbol.name), list);
+        see(symbol, around);
+        visit(&symbol.inside, Some(&symbol.name), see);
     }
+}
+
+/// A document lists whole declarations. A workspace search jumps to their names.
+fn flat(uri: &str, symbol: &Symbol, around: Option<&str>, place: Value) -> Value {
+    let location = object([("uri", string(uri)), ("range", place)]);
+    let mut entries = vec![
+        ("name", string(&symbol.name)),
+        ("kind", number(symbol_kind(symbol))),
+        ("location", location),
+    ];
+    entries.extend(around.map(|name| ("containerName", string(name))));
+    object(entries)
 }
 
 /// Backticks that do not occur in the code, as many as it takes.
@@ -550,6 +736,11 @@ fn range(start: [usize; 2], end: [usize; 2]) -> Value {
         object([("line", Value::Number(line as f64)), ("character", Value::Number(column as f64))])
     };
     object([("start", place(start)), ("end", place(end))])
+}
+
+/// A successful JSON-RPC response with the request's id.
+fn reply(id: &Value, result: Value) -> Value {
+    object([("jsonrpc", string("2.0")), ("id", id.clone()), ("result", result)])
 }
 
 fn refusal(id: &Value, code: i32, why: &str) -> Value {

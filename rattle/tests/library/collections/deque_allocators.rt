@@ -1,0 +1,146 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A `VecDeque` keeps its elements in blocks of its own allocator's, and gives them back to it.
+
+use std::alloc::{AllocError, Allocator, Global};
+use std::cell::Cell;
+use std::collections::VecDeque;
+
+/// How many bytes are on loan.
+struct Counted<'a>(&'a Cell<usize>, &'static str);
+
+unsafe impl Allocator for Counted<'_> {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        self.0.set(self.0.get() + size);
+        Global.allocate(size, align)
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        self.0.set(self.0.get() - size);
+        unsafe { Global.deallocate(block, size, align) }
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        println!("{} ends with {} bytes on loan", self.1, self.0.get());
+    }
+}
+
+trait Element: PartialEq + Drop {
+    const NAME: &'static str;
+
+    fn numbered(number: u8) -> Self;
+}
+
+impl Element for u8 {
+    const NAME: &'static str = "a byte";
+
+    fn numbered(number: u8) -> u8 {
+        number
+    }
+}
+
+#[derive(PartialEq, Drop)]
+struct Words(u64, u64, u64);
+
+impl Element for Words {
+    const NAME: &'static str = "three words";
+
+    fn numbered(number: u8) -> Words {
+        let number = number as u64;
+        Words(number, !number, number * 3)
+    }
+}
+
+#[derive(PartialEq, Drop)]
+struct Nothing;
+
+impl Element for Nothing {
+    const NAME: &'static str = "nothing";
+
+    fn numbered(_number: u8) -> Nothing {
+        Nothing
+    }
+}
+
+/// A full block of 8, whose values start at `head`.
+fn full_from<'a, T: Element>(head: u8, bytes: &'a Cell<usize>) -> VecDeque<T, Counted<'a>> {
+    let mut queue = VecDeque::with_capacity_in(8, Counted(bytes, T::NAME));
+    for number in 0..head {
+        queue.push_back(T::numbered(number));
+        queue.pop_front();
+    }
+    for number in 0..8 {
+        queue.push_back(T::numbered(number));
+    }
+    queue
+}
+
+fn in_order<T: Element>(queue: &VecDeque<T, Counted<'_>>) -> bool {
+    for number in 0..queue.len() {
+        if queue[number] != T::numbered(number as u8) {
+            return false;
+        }
+    }
+    true
+}
+
+/// From 0 nothing wraps around. From 1 to 4 the values at the start of the block are the fewer ones, and move behind
+/// the others. From 5 on, those at its end move to the new end. One more slot has room for one value, so there
+/// those at the end move from 2 on.
+fn grown<T: Element>() {
+    for head in 0..8 {
+        let bytes = Cell::new(0);
+        let mut doubled = full_from::<T>(head, &bytes);
+        let (slots, full) = (doubled.capacity(), bytes.get());
+        doubled.push_back(T::numbered(8));
+        println!("{} from {}: {} and {} slots, {} and {} bytes", T::NAME, head, slots, doubled.capacity(), full, bytes.get());
+        println!("{} {}", doubled.len(), in_order(&doubled));
+        drop(doubled);
+
+        let mut longer = full_from::<T>(head, &bytes);
+        let more = longer.try_reserve_exact(1).is_ok();
+        longer.push_back(T::numbered(8));
+        println!("{} {} slots, {} {}", more, longer.capacity(), longer.len(), in_order(&longer));
+    }
+}
+
+fn main() {
+    let (first, second) = (Cell::new(0), Cell::new(0));
+    let mut queue = VecDeque::new_in(Counted(&first, "first"));
+    println!("{} {} {}", queue.allocator().1, first.get(), queue.capacity());
+    queue.extend([3u32, 9, 1]);
+    queue.extend(&[7, 5]);
+    println!("{:?} {}", queue, first.get());
+
+    grown::<u8>();
+    grown::<Words>();
+    grown::<Nothing>();
+
+    let mut other = VecDeque::with_capacity_in(4, Counted(&second, "second"));
+    for number in 10..14 {
+        other.push_front(number);
+    }
+    queue.append(&mut other);
+    println!("{:?} {} {}", queue, other.is_empty(), second.get());
+    drop(other);
+
+    println!("{:?} {:?}", queue.pop_front(), queue.pop_back());
+    queue.insert(2, 40);
+    queue.shrink_to_fit();
+    println!("{:?} {}", queue, first.get());
+    println!("{}", queue.try_reserve_exact(100).is_ok());
+    println!("{:?} {}", queue, first.get());
+
+    let mut rest = queue.into_iter();
+    println!("{:?} {:?} {}", rest.next(), rest.next_back(), rest.len());
+    drop(rest);
+
+    let mut vec = Vec::new_in(Counted(&second, "vec"));
+    vec.push(1u8);
+    let mut queue = VecDeque::from(vec);
+    queue.push_front(0);
+    println!("{:?} {}", queue, second.get());
+}

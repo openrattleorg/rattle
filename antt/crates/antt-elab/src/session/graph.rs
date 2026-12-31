@@ -4239,7 +4239,13 @@ impl DepGraph {
         }
         if self.mods[k].parsed.is_none() {
             let m = &mut self.mods[k];
-            let parsed = parse(&m.text.src);
+            let mut parsed = parse(&m.text.src);
+            if let Err(e) = &mut parsed {
+                crate::project::quote_nothing_through_a_link(
+                    &mut e.message,
+                    m.text.path.as_deref(),
+                );
+            }
             if let Ok((t, c)) = &parsed {
                 // the graph was built from this same header, read by itself. A graph built from another is wrong
                 // for this module, which is then reported rather than elaborated against missing imports

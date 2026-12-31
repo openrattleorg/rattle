@@ -80,6 +80,19 @@ function reports() {
     exports.report_bytes.value = 0;
     exports.stops(4);
     check("the page can empty the report", report(exports), "a warning");
+    check("single long write", ends(() => exports.stops(7)), "returns");
+    const longReport = report(exports);
+    check(
+        "long write keeps last 4096 bytes",
+        exports.report_bytes.value === 4096 &&
+            longReport.length === 4096 &&
+            longReport.startsWith("x") &&
+            longReport.endsWith("TAIL_MARKER"),
+        true,
+    );
+    exports.report_bytes.value = 5000;
+    check("out-of-range report_bytes clamps", ends(() => exports.stops(4)), "returns");
+    check("clamped report keeps new write", report(exports), "a warning");
 
     check("endless recursion", ends(() => start().stops(6)), "stops");
     check("a wait that nothing ends", ends(() => start().stops(5)), "stops");

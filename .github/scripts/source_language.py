@@ -17,6 +17,8 @@ stack-was-rattle-in-name-only). This reads names and a few lines, builds nothing
 - left-out-list: a crate of stack/ with a line such as `#[cfg(panic = "unwind")]` that the list at the top of
   stack/rattle.sh does not name with its reason, or a crate in that list that has no such line;
 and with --base REF, against that commit:
+- no-doc-comment: a function or type of stack/ or rattle/ that comes in with no /// comment (not a test, main or a method of a
+  trait impl, and not one of upstream's);
 - hidden-from-rattle: more lines such as `#[cfg(panic = "unwind")]` in a crate than before
   (what it marks is in no build: Rattle ends a panic with an abort);
 - contracts-lost: NAME.rt gone and NAME.rs there in its place;
@@ -29,6 +31,7 @@ and with --base REF, against that commit:
 
     python3 -B .github/scripts/source_language.py [--base REF] [--upstream=REF]
 """
+import collections
 import re
 import subprocess
 import sys
@@ -127,7 +130,15 @@ OPEN_BEFORE_THE_REFUSAL = (
 )
 # Where another language is, for the long term, the better make than Rattle (the owner, 29 Dec 2026): path, or folder ending
 # in "/", and the reason. A pull request that adds a line says what Rattle cannot do there, and why that will stay so.
-KEPT = {}
+KEPT = {
+    "tools/maintainer/landing_guard.py": "part of land-pr.sh, run on a machine with the owner's login before any compiler is built",
+    "tools/maintainer/sandboxed.sh": "starts macOS sandbox-exec around repo scripts, the Rattle compiler's build included",
+    ".github/scripts/language_reference.py": "a check of tree_checks.py, which runs on any machine and in the merge bot, with no compiler there",
+    ".github/scripts/test_language_reference.py": "tests of that check",
+    ".github/scripts/test_landing_guard.py": "tests of the shell and Python landing tools",
+    ".github/scripts/test_sandboxed.py": "tests of the shell sandbox and of who calls it",
+    ".github/scripts/test_build_site.py": "tests of the shell script that builds the page",
+}
 HIDDEN = '#[cfg(panic = "unwind")]'
 # The same mark in each spelling, also with more conditions. stack/controls.py (Waiting.left_out) looks for it too, and
 # test_source_language.py holds the two together.
@@ -218,6 +229,57 @@ def delta_problems(old_files, new_files, old_hidden, new_hidden):
     return out
 
 
+ITEM = re.compile(r'\s*(?:pub(?:\([^)]*\))? )?(?:(?:const|unsafe|async|extern "[^"]*") )*(fn|struct|enum|trait) (\w+)')
+DOCUMENTED = ("///", "/**", "*/", "#[doc")
+
+
+def undocumented(path, text):
+    """How often each item of a file has no doc comment. As in Rust, tests and what a trait already explains need none."""
+    out = collections.Counter()
+    if "/tests/" in path or path.endswith("/tests.rt"):
+        return out
+    lines = text.split("\n")
+    for number, line in enumerate(lines):
+        found = ITEM.match(line)
+        if not found or found[2] == "main":
+            continue
+        above = number - 1
+        while above >= 0 and lines[above].strip().startswith(("#[", "#!")) and not lines[above].strip().startswith("#[doc"):
+            if lines[above].strip() == "#[test]":
+                break
+            above -= 1
+        if above >= 0 and (lines[above].strip() == "#[test]" or lines[above].strip().startswith(DOCUMENTED)):
+            continue
+        indent, around = len(line) - len(line.lstrip()), []
+        for outer in reversed(lines[:number]):
+            if outer.strip() and len(outer) - len(outer.lstrip()) < indent and not outer.lstrip().startswith(("//", "#", ")", "where")):
+                around.append(outer.strip())
+                indent = len(outer) - len(outer.lstrip())
+        # A method of a trait impl has the trait's comment; a function inside a function is nobody's interface.
+        if around and (re.match(r"(unsafe )?impl\b.*\sfor\s", around[0]) or re.search(r"\bfn \w", around[0])):
+            continue
+        if not any(re.match(r"(pub(\([^)]*\))? )?mod tests\b", a) for a in around):
+            out[found[2]] += 1
+    return out
+
+
+def comment_problems(old, new, upstream):
+    """Items that a change brings in with no doc comment. Each argument is path -> text of the files it touches; an
+    item that was moved is not new, and upstream's own bare items may come in."""
+    had, theirs = collections.Counter(), {path: undocumented(path, text) for path, text in upstream.items()}
+    for path, text in old.items():
+        had += undocumented(path, text)
+    out = []
+    for path in sorted(new):
+        for name, count in sorted((undocumented(path, new[path]) - theirs.get(path, collections.Counter())).items()):
+            moved = min(count, had[name])
+            had[name] -= moved
+            if count > moved:
+                out.append(f"no-doc-comment: {path}: `{name}` comes in without one. Write a short /// line above it that says "
+                           "what it is for")
+    return out
+
+
 def kept(path, table):
     """Whether a line of KEPT names the file or a folder above it."""
     return any(path == k or k.endswith("/") and path.startswith(k) for k, why in table.items() if why.strip())
@@ -277,6 +339,17 @@ def marked(ref):
     return [name.split(":", 1)[1] for name in said.stdout.split("\0") if name]
 
 
+def changed(base, upstream):
+    """The texts of the .rt files of stack/ and rattle/ that the change touches: before, after, and upstream's."""
+    said = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
+    paths = [f for f in said if f.endswith(".rt") and f.startswith(("stack/", "rattle/"))]
+    out = []
+    for ref in (base, "HEAD", upstream):
+        there = set(git("ls-tree", "-rz", "--name-only", ref, "--", *paths).split("\0")) if ref and paths else set()
+        out.append({path: git("show", f"{ref}:{path}") for path in paths if path in there})
+    return out
+
+
 def main(argv):
     base = argv[argv.index("--base") + 1] if "--base" in argv else None
     # As one word, so that tree_checks.py can leave it empty where upstream's main is not here.
@@ -289,6 +362,7 @@ def main(argv):
         problems += delta_problems(old_files, files, hidden(old_texts), hidden(texts))
         problems += comes_back(old_files, files, tree(upstream)[0] if upstream else ())
         problems += dialect_comes_in(old_files, marked(base), marked("HEAD"))
+        problems += comment_problems(*changed(base, upstream))
     for line in problems:
         print(f"source_language: {line}", file=sys.stderr)
     if problems:

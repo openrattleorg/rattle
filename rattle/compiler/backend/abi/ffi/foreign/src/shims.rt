@@ -169,12 +169,23 @@ fn lifetime(number: Option<u32>) -> String {
     }
 }
 
-/// A value's parameters in C, and the expression that rebuilds it. A slice takes two, since only one
-/// of its words may fit in a register.
+/// A value's parameters in C, and the expression that rebuilds it. An opaque value is behind a pointer
+/// that came from a Box. A slice takes two, since only one of its words may fit in a register.
 fn from_c(value: &Value, name: &str) -> (String, String) {
-    let (word, unbox) = match &value.base {
-        Base::Primitive(ty) => (ty.clone(), ""),
-        Base::Opaque { path, .. } => (format!("Box<::{}>", path.as_str()), "*"),
+    let word = match &value.base {
+        Base::Primitive(ty) => ty.clone(),
+        Base::Opaque { path, .. } => {
+            let word = format!("*mut ::{}", path.as_str());
+            return match value.holder {
+                Holder::Owned => (format!("{name}: {word}"), format!("*Box::from_raw({name})")),
+                Holder::InPlace => (
+                    format!("{name}: *const {word}"),
+                    format!("*Box::from_raw({name}.read())"),
+                ),
+                Holder::Shared(_) => (format!("{name}: *const {word}"), format!("&**{name}")),
+                Holder::Unique(_) => (format!("{name}: *mut {word}"), format!("&mut **{name}")),
+            };
+        }
         Base::Slice(element) => return slice_from_c(value.holder, *element, name),
         Base::Str => {
             let (parameters, bytes) = slice_from_c(value.holder, "u8", name);
@@ -186,16 +197,10 @@ fn from_c(value: &Value, name: &str) -> (String, String) {
     };
 
     match value.holder {
-        Holder::Owned => (format!("{name}: {word}"), format!("{unbox}{name}")),
-        Holder::InPlace => (
-            format!("{name}: *const {word}"),
-            format!("{unbox}{name}.read()"),
-        ),
-        Holder::Shared(_) => (format!("{name}: *const {word}"), format!("&{unbox}*{name}")),
-        Holder::Unique(_) => (
-            format!("{name}: *mut {word}"),
-            format!("&mut {unbox}*{name}"),
-        ),
+        Holder::Owned => (format!("{name}: {word}"), String::from(name)),
+        Holder::InPlace => (format!("{name}: *const {word}"), format!("{name}.read()")),
+        Holder::Shared(_) => (format!("{name}: *const {word}"), format!("&*{name}")),
+        Holder::Unique(_) => (format!("{name}: *mut {word}"), format!("&mut *{name}")),
     }
 }
 
@@ -216,7 +221,10 @@ fn to_c(value: &Value) -> (String, &'static str) {
     match &value.base {
         Base::Primitive(ty) if matches!(value.holder, Holder::Owned) => (ty.clone(), "result"),
         Base::Primitive(ty) => (format!("*const {ty}"), "result"),
-        Base::Opaque { path, .. } => (format!("Box<::{}>", path.as_str()), "Box::new(result)"),
+        Base::Opaque { path, .. } => (
+            format!("*mut ::{}", path.as_str()),
+            "Box::into_raw(Box::new(result))",
+        ),
         Base::Slice(element) => (
             format!("Slice<{element}>"),
             "Slice(result.as_ptr(), result.len())",

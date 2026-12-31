@@ -544,8 +544,18 @@ def load_unoptimized(gpu: Gpu, ptx: bytes) -> None:
     gpu.call("cuModuleLoadDataEx", C.byref(gpu.module), ptx, 1, options, values)
 
 
-def differences(ptx: bytes, expected: list, pairs: list, skipped, cancelled=None) -> tuple:
+# A multiprocessing Event can be shared at spawn time, but not sent through the pool's task queue.
+_worker_cancelled = None
+
+
+def _init_worker(cancelled) -> None:
+    global _worker_cancelled
+    _worker_cancelled = cancelled
+
+
+def differences(ptx: bytes, expected: list, pairs: list, skipped) -> tuple:
     """Launches every kernel. Gives the GPU's name, and by a kernel's place what is wrong with its results."""
+    cancelled = _worker_cancelled
     if cancelled is not None and cancelled.is_set():
         return "", {}
     ptx += b"\0"
@@ -588,12 +598,23 @@ def differences(ptx: bytes, expected: list, pairs: list, skipped, cancelled=None
 
 class Processes:
     """Runs `differences` in processes, each of them once: a kernel that fails spoils the driver for its process, and
-    the driver compiles one module at a time for each."""
+    the driver compiles one module at a time for each.
+
+    A cancelled task must reach a spawned worker and return before it opens the driver.
+    This runs without a GPU with `python3 -m doctest random_kernels.py`.
+
+    >>> with Processes() as pool:
+    ...     pool.cancelled.set()
+    ...     pool.differences(b"", [], [], [])
+    ('', {})
+    """
 
     def __init__(self):
         context = multiprocessing.get_context("spawn")
-        self.pool = context.Pool(GPU_PROCESSES, maxtasksperchild=1)
         self.cancelled = context.Event()
+        self.pool = context.Pool(
+            GPU_PROCESSES, initializer=_init_worker, initargs=(self.cancelled,), maxtasksperchild=1
+        )
         self.stopped = False
 
     def __enter__(self):
@@ -607,7 +628,7 @@ class Processes:
         if self.stopped:
             return "", {}
         try:
-            name, found = self.pool.apply_async(differences, (*arguments, self.cancelled)).get(PATIENCE)
+            name, found = self.pool.apply_async(differences, arguments).get(PATIENCE)
         except multiprocessing.TimeoutError:
             # The process has died, or waits for the driver.
             name, found = "", {0: "no result from the process that launches it"}

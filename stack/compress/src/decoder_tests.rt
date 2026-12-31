@@ -528,6 +528,30 @@ fn the_caller_learns_where_a_stream_ends() {
 }
 
 #[test]
+fn a_split_empty_gzip_member_can_finish_after_a_complete_member() {
+    let member = hex(GZIP_NAME);
+    let mut buffer = vec![0u8; TEXT.len()];
+    let mut decoder = Decoder::new(Format::Gzip, TEXT.len());
+    assert!(!decoder.is_done());
+    assert_eq!(decoder.feed(&member, &mut buffer), Ok((member.len(), TEXT.len())));
+    assert_eq!(buffer.as_slice(), TEXT);
+    assert!(decoder.is_done());
+
+    // The first member used the whole output limit. An empty member can
+    // still follow, but its split header and trailer are not ends.
+    let empty = gzip(b"");
+    let (first, rest) = empty.split_at(1);
+    let (middle, last) = rest.split_at(rest.len() - 1);
+    assert_eq!(decoder.feed(first, &mut []), Ok((1, 0)));
+    assert!(!decoder.is_done());
+    assert_eq!(decoder.feed(middle, &mut []), Ok((middle.len(), 0)));
+    assert!(!decoder.is_done());
+    assert_eq!(decoder.feed(last, &mut []), Ok((1, 0)));
+    assert!(decoder.is_done());
+    assert_eq!(decoder.finish(), Ok(()));
+}
+
+#[test]
 fn no_more_than_a_window_of_output_waits_inside() {
     // 114 bytes that are 100 000: fed at once, with nowhere to put output.
     let packed = zeros();

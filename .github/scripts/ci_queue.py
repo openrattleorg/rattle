@@ -96,7 +96,10 @@ QUEUE_BRANCH = "gh-readonly-queue/"
 QUEUE_ENTRIES = """query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) { mergeQueue(branch: "main") { entries(first: 100) { nodes {
     enqueuer { login } headCommit { oid } pullRequest { number } } } } } }"""
-BRANCH_GATES = (".github/workflows/antt.yml", ".github/workflows/trusted-base.yml")
+# The two required checks the merge queue runs. The landing gate is a PR gate
+# that trusted-base carries; the queue does not start it for every entry.
+REQUIRED_GATES = (".github/workflows/antt.yml", ".github/workflows/trusted-base.yml")
+BRANCH_GATES = REQUIRED_GATES + (".github/workflows/landing.yml",)
 
 
 def when(stamp: str) -> dt.datetime:

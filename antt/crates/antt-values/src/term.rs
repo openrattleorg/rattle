@@ -419,7 +419,7 @@ impl Terms {
     }
 
     /// One former over as many children, whatever their variables are called.
-    pub(crate) fn same_former(&self, t: Tm, u: Tm) -> bool {
+    pub fn same_former(&self, t: Tm, u: Tm) -> bool {
         let (tag, [x, y]) = (self.tag(t), [t, u].map(|t| self.ops(t.0)));
         let named = matches!(tag, LAM | ILAM | CLAM | LAMP | PI | LET);
         let own = plain(tag, x.len());

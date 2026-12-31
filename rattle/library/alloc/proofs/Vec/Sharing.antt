@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Moved here from `Laws.antt` by Open Rattle contributors
+
+-- Sharing a type whose fields are a header, with a pointer to a buffer, and then the buffer's allocator.
+from RattleGenerated.Prelude use ThisTarget
+mod Sharing {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.alloc.crate.proofs.Vec.Lent {𝓁} use
+    all_bytes, buffer_open, buffered, buffered_parts, elements_bytes, elements_kept, elements_of,
+    held
+from Rattle.alloc.specs.Vec use fields, life_for, shared_contents
+from Rattle.core.specs.Unsafe.Allocator.Trait use Members, life_of
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use lend_frozen
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use life_below
+from Rattle.core.specs.Unsafe.Memory use IsSize, element, rooms_at, size_of, values_at
+from Rattle.core.specs.Sequences.Slice use AreParts
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use Share, half, whole
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Formula {𝓁} use fpoints, ◌⋆◌
+from RattleOwnership.Formula.Forms {𝓁} use flent_place, fplace
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean, own, shared
+from RattleOwnership.Model use Model, listed
+from RattleOwnership.Name {𝓁} use Name, Subtype, concrete_of, item
+from RattleOwnership.Place {𝓁} use lent_points
+from RattleOwnership.Proofs.Lifetime use ⊑_trans
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use included
+from RattleOwnership.Stored.World {𝓁} use world
+from RattleOwnership.Tokens use Token, halved
+from RattleOwnership.Values use IsPlace, IsVariant, field_pointer
+from RattleSep.Obtaining use learn
+from RattleSep.Place {𝓁} use field_share
+from RattleSep.Places.Fields {𝓁} use lent_in, lent_out
+from RattleSep.Places.Laws {𝓁} use lent_read, lent_typed
+from RattleSep.Script {𝓁} use both_twice
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, applied, assoc', forget, itself, mono, same, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use offset_by
+from RattleTypes.Alive {𝓁} use alive_join, alive_split
+from RattleTypes.Builtin.Mutable {𝓁} use included_both, included_longer
+from RattleTypes.Builtin.Shared {𝓁} use lent_place, place_lent, readable, some_twice
+from RattleTypes.Lifetime use meet_left, meet_right, ⊑_meet, ⊑_refl
+from RattleTypes.Name {𝓁} use same_concrete
+from RattleTypes.Rules.Borrows {𝓁} use
+    borrow_iff, borrow_included, borrow_open, borrow_split, end_lending, fracture,
+    fractured_included, fractured_twice, lend_part, lending_lasts, start_lending
+from RattleTypes.Rules.Inclusion {𝓁} use
+    included_meet, included_shorter, included_trans, included_twice
+from RattleTypes.Rules.Ownership {𝓁} use share, shared_included, shared_subtype, shared_twice
+from RattleTypes.Setting {𝓁} use borrow
+from RattleTypes.Slice.Elements {𝓁} use
+    shared_places, shared_places_below, shared_places_included, shared_places_twice, unlisted_listed
+from native.List use length
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Path use subst, sym, ◌≡◌
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  share_values : {β : Lifetime} (G : Assertion) (σ : Token) (T : Name)
+      → σ.lifetime ⊑ β
+      → (p : Pointer) (models : List Model)
+      → Update
+          (world G)
+          (borrow β (values_at T p models) ∗ alive σ)
+          (shared_places T β p models ∗ alive σ)
+  share_values G σ T lasts p [] = entailed (mono forget itself)
+  share_values {β} G σ T lasts p (m ∷ rest) = by do
+    begin [ "both" ]
+    update [ "both" ] [ "first", "rest" ]
+        (borrow_split G σ (fplace T m p) (values_at T (offset_by p (size_of T)) rest) lasts)
+    update [ "rest" ] [ "rest", "alive" ]
+        (share_values {β = β} G σ T lasts (offset_by p (size_of T)) rest)
+    update [ "first", "alive" ] [ "first", "alive" ] (
+        borrow_iff G σ (fplace T m p) (flent_place T whole m p) lasts (place_lent m p T)
+          (lent_place m p T))
+    update [ "first" ] [ "first" ] (share G β T whole m p)
+    finish [ "first", "rest", "alive" ] (assoc' _ _ _)
+
+  both_within : (α β γ δ : Lifetime) → included α γ ∗ included β δ ⊢ included (meet α β) (meet γ δ)
+  both_within α β γ δ =
+      let ω = meet α β in
+      mono (included_shorter _ (meet_left α β) ⨾ included_meet _ _)
+        (included_shorter _ (⊑_trans (meet_left ω γ) (meet_right α β)) ⨾ included_meet _ _)
+      ⨾ included_trans _ _ _
+      ⨾ included_longer _
+          (⊑_meet (⊑_trans (meet_left (meet ω γ) δ) (meet_right ω γ)) (meet_right (meet ω γ) δ))
+  -- What a reader of the owner sees: its header, its allocator and its buffer's elements.
+  abbrev pub seen_parts :
+      (Head : Concrete) (head : Value) (T A : Name) (κ : Lifetime) (a : Model) (p q buffer : Pointer)
+      (models : List Model)
+      → Assertion
+  seen_parts Head head T A κ a p q buffer models =
+      readable Head κ p head
+      ∗ shared A κ a q
+      ∗ mean (shared_contents T (meet κ (life_of A)) buffer models)
+
+  pub seen_twice :
+      (Head : Concrete) (head : Value) (T A : Name) (κ : Lifetime) (a : Model) (p q buffer : Pointer)
+      (models : List Model)
+      → let parts = seen_parts Head head T A κ a p q buffer models in parts ⊢ parts ∗ parts
+  seen_twice _ _ T _ _ _ _ _ buffer models =
+      both_twice (fractured_twice _ _) (
+        both_twice (shared_twice _ _ _ _)
+          (some_twice λ _. shared_places_twice T _ buffer models))
+
+  -- The same at a shorter lifetime, and at types above.
+  pub seen_shorter :
+      {U T A B : Name} (Head : Concrete → Concrete) (head : Concrete → Value) (κ β : Lifetime)
+      (a : Model) (p q buffer : Pointer) (models : List Model)
+      → Subtype U T
+      → Subtype B A
+      → included κ β ∗ seen_parts (Head (concrete_of U)) (head (concrete_of U)) U B β a p q buffer models
+        ⊢ seen_parts (Head (concrete_of T)) (head (concrete_of T)) T A κ a p q buffer models
+  seen_shorter {U} {T} {A} {B} Head head κ β a p q buffer models s t = by do
+    let e = same_concrete s
+    from [ "included", "seen" ]
+    have [ "seen" ] [ "header", "alloc", "values" ] itself
+    facts ← obtain "values" itself
+    have [ "included" ] [ "included", "one", "two" ]
+        (included_twice _ _ ⨾ mono itself (included_twice _ _))
+    have [ "included", "header" ] [ "header" ]
+        (fractured_included _ _ _ ⨾ along (λ d. readable (Head d) κ p (head d)) e)
+    have [ "one", "alloc" ] [ "alloc" ] (shared_included _ _ _ _ _ ⨾ shared_subtype _ _ _ t)
+    have [ "two", "values" ] [ "values" ] (
+        mono
+          (included_shorter _ (meet_left κ (life_of A))
+            ⨾ included_both β (⊑_trans (meet_right κ (life_of A)) (life_below B A t)))
+          itself
+        ⨾ shared_places_included U _ _ buffer models
+        ⨾ shared_places_below s ⊑_refl buffer models)
+    let parts = subst (λ d. AreParts (item d 0 T) buffer (length models)) e facts
+    exact [ "header", "alloc", "values" ] (mono itself (mono itself (give parts)))
+
+  -- `Fits` is what the owner says of its buffer's capacity.
+  mod _ (Head : Concrete) (X : Members {𝓁}) (T A Self : Name) (models : List Model) (m : Model)
+      (Fits : (capacity : ℕ) → Type 0) (head : Pointer → (capacity : ℕ) → Value) where
+    abbrev c : Concrete
+    c = concrete_of Self
+
+    -- The buffer, its capacity, and the allocator's model and value.
+    abbrev pub Held : Value → Type 0
+    Held v =
+        (buffer : Pointer) × (capacity : ℕ) × Model
+        × (alloc : Value) × Fits capacity × (fields c (head buffer capacity) alloc ≡ v)
+
+    pub record OwnsBuffer : Type (𝓁 + 1) where
+      pub outer : IsVariant c false 0 [ Head, concrete_of A ]
+      pub at_start : {p : Pointer} → IsPlace c p → field_pointer c 0 0 p ≡ p
+      pub out : (v : Value)
+          → own Self m v ⊢ exists λ (z : Held v). own A z.2 z.3 ∗ held X T A z.2 z.0 z.1 models
+      pub into : (a : Model) (buffer : Pointer) (capacity : ℕ) (alloc : Value)
+          → Fits capacity
+          → own A a alloc ∗ held X T A a buffer capacity models
+            ⊢ own Self m (fields c (head buffer capacity) alloc)
+
+    abbrev pub Seen : Pointer → Type 0
+    Seen p =
+        (buffer : Pointer) × (capacity : ℕ) × Model × Fits capacity
+        × length models ≤ capacity × IsPlace c p × IsSize capacity
+
+    pub share_owner : OwnsBuffer
+        → (β : Lifetime) (p : Pointer) (r : Share) (G : Assertion) (σ : Token)
+        → σ.lifetime ⊑ β
+        → σ.lifetime ⊑ life_of A
+        → Update
+            (world G)
+            (borrow β (flent_place Self r m p) ∗ alive σ)
+            ((exists λ (z : Seen p). seen_parts Head (head z.0 z.1) T A β z.2 p (field_pointer c 0 1 p) z.0 models)
+              ∗ alive σ)
+    share_owner owns β p r G σ lasts inside = by do
+      begin [ "borrow", "alive" ]
+      let len = length models
+      let P = flent_place Self r m p
+      let at_0 = field_pointer c 0 0 p
+      let at_1 = field_pointer c 0 1 p
+      let r_0 = field_share c 0 0 Head r
+      let r_1 = field_share c 0 1 (concrete_of A) r
+      have [ "alive" ] [ "alive", "spare" ] (alive_split σ)
+      update [ "borrow", "alive" ] [ "lending", "owner" ] (borrow_open G (halved σ) P lasts)
+      ω ← obtain "lending" (start_lending _ _ (⊑_refl {α = β}))
+      have [ "lending" ] [ "lending", "lasts" ] (lending_lasts _ _ _ _ _ _)
+      _ ← obtain "lasts" itself
+      v ← obtain "owner" itself
+      have [ "owner" ] [ "header", "owner" ] itself
+      typed ← learn [ "header" ] (lent_typed _ _ _ _)
+      z ← obtain "owner" (owns.out v)
+      let life = life_for (X.heap z.2) z.1
+      let it = head z.0 z.1
+      let Rooms = rooms_at T (element T z.0 len) (z.1 - len)
+      let e = unlisted_listed models
+      have [ "header" ] [ "header", "alloc", "rest" ]
+          (along (lent_points c r p) (sym z.5) ⨾ lent_out r p owns.outer (it, (z.3, tt)))
+      have [ "header" ] [ "header", "back" ] (lent_read _ _ _ _)
+      have [ "owner" ] [ "handle", "held" ] itself
+      have [ "alloc", "handle" ] [ "alloc" ]
+          (choosing _ z.3 itself ⨾ same (mean (flent_place A r_1 z.2 at_1)))
+      update [ "lending", "alloc" ] [ "lending", "alloc" ]
+          (lend_part _ _ _ _ _ _ _ (flent_place A r_1 z.2 at_1))
+      update [ "lending", "header" ] [ "lending", "header" ]
+          (lend_part _ _ _ _ _ _ _ (fpoints Head (half r_0) at_0 it))
+      update [ "held", "spare" ] [ "contents", "opened", "included", "right" ]
+          (buffer_open X T A z.2 z.0 z.1 (halved σ) G models inside)
+      parts ← learn [ "contents" ] (buffered_parts T z.0 z.1 models)
+      facts ← learn [ "contents" ] (for_each λ facts. forget ⨾ give facts)
+      have [ "contents" ] [ "contents" ] (along (buffered T z.0 z.1) (sym e))
+      have [ "included" ] [ "included", "one", "two" ]
+          (included_twice _ _ ⨾ mono itself (included_twice _ _))
+      update [ "one", "opened", "contents" ] [ "contents", "later", "spare" ] (
+          lend_frozen G ω life (elements_of T z.0 z.1) (all_bytes T z.0 z.1)
+            (values_at T z.0 models ⋆ Rooms) (listed models) (halved σ) inside
+            (elements_bytes T z.0 z.1) (along (buffered T z.0 z.1) e ⨾ for_each λ _. itself)
+            (give facts ⨾ along (buffered T z.0 z.1) (sym e)))
+      update [ "lending", "back", "rest", "included", "later", "right" ] [ "_", "alive" ] (
+          end_lending _ _ _ _ _ _ _ P (
+            by do
+              from [ "dead", "lent", "back", "rest", "included", "later", "right" ]
+              have [ "lent" ] [ "header", "alloc", "_" ] itself
+              w ← obtain "alloc" itself
+              have [ "alloc" ] [ "alloc", "handle" ] itself
+              have [ "back", "header" ] [ "header" ] (applied _)
+              have [ "header", "alloc", "rest" ] [ "place" ] (lent_in r p owns.outer (it, (w, tt)))
+              have [ "later", "dead" ] [ "kept" ] (applied _ ⨾ elements_kept life T z.0 z.1 models)
+              exact [ "place", "handle", "included", "kept", "right" ]
+                  (choosing _ (fields c it w) (mono itself (owns.into z.2 z.0 z.1 w z.4)))))
+      update [ "header" ] [ "header" ] (fracture _ _ (λ q. fpoints Head q at_0 it) (half r_0))
+      have [ "header" ] [ "header" ] (along (λ q. readable Head β q it) (owns.at_start typed.1))
+      update [ "alloc" ] [ "alloc" ] (share _ _ A r_1 z.2 at_1)
+      have [ "lasts", "two", "contents" ] [ "contents" ] (
+          assoc' _ _ _ ⨾ mono (both_within β (life_of A) ω life) itself ⨾ borrow_included _ _ _)
+      have [ "alive", "spare" ] [ "alive" ] (alive_join σ)
+      update [ "contents", "alive" ] [ "values", "_", "alive" ]
+          (borrow_split G σ (values_at T z.0 models) Rooms (⊑_meet lasts inside))
+      update [ "values", "alive" ] [ "values", "alive" ]
+          (share_values G σ T (⊑_meet lasts inside) z.0 models)
+      have [ "header", "alloc", "values" ] [ "seen" ] (mono itself (mono itself (give parts)))
+      finish [ "seen", "alive" ]
+          (mono (choosing _ (z.0, z.1, z.2, z.4, facts.0, typed.1, facts.1.0.0) itself) itself)

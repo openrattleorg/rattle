@@ -1,0 +1,181 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{Kind, Px, Refused, css_pixels};
+use ui::element::Node;
+
+/// The display values needed to handle block boxes and omitted nodes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Display {
+    #[default]
+    Default,
+    Block,
+    None,
+}
+
+/// Style values saved for later painting.
+#[derive(Debug, Default)]
+pub(super) struct Paint<'a> {
+    color: Option<&'a str>,
+    background_color: Option<&'a str>,
+    border_color: [Option<&'a str>; 4],
+    border_radius: Option<&'a str>,
+    opacity: Option<&'a str>,
+    cursor: Option<&'a str>,
+}
+
+/// The layout and paint values for one element.
+#[derive(Default)]
+pub(super) struct Style<'a> {
+    display: Display,
+    pub(super) width: Option<Px>,
+    pub(super) height: Option<Px>,
+    pub(super) padding: [Px; 4],
+    pub(super) paint: Paint<'a>,
+}
+
+/// Recognizes the whitespace that separates CSS tokens.
+pub(super) fn space(c: char) -> bool { matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c') }
+
+/// Reads decimal pixels or unitless zero.
+fn length(value: &str) -> Option<Px> {
+    let lower = value.to_ascii_lowercase();
+    let px = css_pixels(lower.strip_suffix("px").unwrap_or(&lower))?;
+    if !lower.ends_with("px") && lower.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return None;
+    }
+    Some(px)
+}
+
+/// Reads a size that can be auto.
+fn optional_length(value: &str) -> Option<Option<Px>> {
+    if value.eq_ignore_ascii_case("auto") { Some(None) } else { length(value).map(Some) }
+}
+
+/// Recognizes attributes this layout can accept as metadata.
+fn metadata(name: &str) -> bool {
+    matches!(name, "style" | "id" | "role" | "title" | "lang" | "type" | "tabindex" | "href" | "for" | "alt" | "name" | "value")
+        || (name.starts_with("data-") && name != "data-scope") || name.starts_with("aria-")
+}
+
+/// Recognizes supported tags that start with block display.
+fn default_block(tag: &str) -> bool {
+    matches!(tag, "address" | "article" | "aside" | "div" | "footer" | "header" | "main" | "nav" | "section")
+}
+
+/// Recognizes supported tags that need explicit block display.
+fn plain_inline(tag: &str) -> bool {
+    matches!(tag, "a" | "b" | "cite" | "code" | "em" | "i" | "small" | "span" | "strong") || tag.contains('-')
+}
+
+/// Checks whether a tag can occur in the input HTML tree.
+pub(super) fn supported_tag(tag: &str) -> bool { default_block(tag) || plain_inline(tag) }
+
+/// Whether every parenthesis closes in its order. A browser takes a `;` inside an open one as part of the value.
+fn closes(text: &str) -> bool {
+    let mut open = 0i32;
+    for byte in text.bytes() {
+        open += i32::from(byte == b'(') - i32::from(byte == b')');
+        if open < 0 { return false; }
+    }
+    open == 0
+}
+
+impl<'a> Style<'a> {
+    /// Applies one supported inline declaration.
+    fn apply(&mut self, name: &str, value: &'a str) -> Option<()> {
+        if value.is_empty() || value.to_ascii_lowercase().contains("var(") { return None; }
+        match name.to_ascii_lowercase().as_str() {
+            "display" if value.eq_ignore_ascii_case("block") => self.display = Display::Block,
+            "display" if value.eq_ignore_ascii_case("none") => self.display = Display::None,
+            "width" => self.width = optional_length(value)?,
+            "height" => self.height = optional_length(value)?,
+            "padding" => {
+                let mut sides = [Px::default(); 4];
+                let mut count = 0;
+                for word in value.split(space).filter(|word: &&str| !word.is_empty()) {
+                    *sides.get_mut(count)? = length(word)?;
+                    count += 1;
+                }
+                self.padding = match count {
+                    1 => [sides[0]; 4],
+                    2 => [sides[0], sides[1], sides[0], sides[1]],
+                    3 => [sides[0], sides[1], sides[2], sides[1]],
+                    4 => sides,
+                    _ => return None,
+                };
+            }
+            "padding-top" => self.padding[0] = length(value)?,
+            "padding-right" => self.padding[1] = length(value)?,
+            "padding-bottom" => self.padding[2] = length(value)?,
+            "padding-left" => self.padding[3] = length(value)?,
+            "color" => self.paint.color = Some(value),
+            "background-color" => self.paint.background_color = Some(value),
+            "border-top-color" => self.paint.border_color[0] = Some(value),
+            "border-right-color" => self.paint.border_color[1] = Some(value),
+            "border-bottom-color" => self.paint.border_color[2] = Some(value),
+            "border-left-color" => self.paint.border_color[3] = Some(value),
+            "border-radius" => self.paint.border_radius = Some(value),
+            "opacity" => self.paint.opacity = Some(value),
+            "cursor" => self.paint.cursor = Some(value),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// Resolves the element's supported style and skips an omitted box.
+    pub(super) fn read(node: &'a Node, path: &[usize], refused: &mut Refused) -> Option<Self> {
+        let mut style = Self::default();
+        let mut hidden = false;
+        for (name, value) in node.attrs() {
+            match name.as_str() {
+                "hidden" if value.eq_ignore_ascii_case("until-found") =>
+                    refused.add(Kind::Attribute, Some(path), name, value),
+                "hidden" => hidden = true,
+                "style" => {
+                    if value.contains("/*") || value.contains(['\\', '"', '\'', '[', ']', '{', '}']) {
+                        refused.add(Kind::Declaration, Some(path), name, value);
+                        continue;
+                    }
+                    for declaration in value.split(';').map(|value: &str| value.trim_matches(space)) {
+                        if declaration.is_empty() { continue; }
+                        if !closes(declaration) {
+                            refused.add(Kind::Declaration, Some(path), name, declaration);
+                            if refused.more() { return None; }
+                            continue;
+                        }
+                        match declaration.split_once(':') {
+                            Some((name, value)) => {
+                                let name = name.trim_matches(space);
+                                let value = value.trim_matches(space);
+                                if style.apply(name, value).is_none() {
+                                    refused.add(Kind::Declaration, Some(path), name, value);
+                                }
+                            }
+                            None => refused.add(Kind::Declaration, Some(path), name, declaration),
+                        }
+                        if refused.more() { return None; }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if hidden && style.display == Display::Block {
+            refused.add(Kind::Declaration, Some(path), "display", "block on an element with hidden");
+        }
+        let omitted = hidden || style.display == Display::None;
+        for (name, value) in node.attrs() {
+            if !metadata(name) && name != "hidden" && (!omitted || matches!(name.as_str(), "class" | "data-scope")) {
+                refused.add(Kind::Attribute, Some(path), name, value);
+                if refused.more() { return None; }
+            }
+        }
+        if omitted { return None; }
+        if !default_block(node.tag()) && !(style.display == Display::Block && plain_inline(node.tag())) {
+            refused.add(Kind::Tag, Some(path), "tag", node.tag());
+        }
+        Some(style)
+    }
+}

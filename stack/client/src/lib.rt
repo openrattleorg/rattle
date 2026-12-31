@@ -338,6 +338,8 @@ pub struct Body {
     stream: Option<Conn>,
     /// Bytes of the body that were read and not given yet.
     early: Vec<u8>,
+    /// Raw chunked bytes read along with the head, not yet fed to `chunks`.
+    pending_chunks: Vec<u8>,
     /// Bytes still to come, when the length is known.
     left: Option<usize>,
     /// Reads the chunks, when the body is sent in them.
@@ -384,6 +386,14 @@ impl Body {
     /// a size line a byte at a time cannot hold the caller.
     fn read_chunks(&mut self) -> io::Result<()> {
         let (Some(chunks), Some(stream)) = (self.chunks.as_mut(), self.stream.as_mut()) else { return Ok(()) };
+        if !self.pending_chunks.is_empty() {
+            let pending = std::mem::take(&mut self.pending_chunks);
+            chunks.feed(&pending).map_err(|_| io::ErrorKind::InvalidData)?;
+            self.early = chunks.take_body();
+            if !self.early.is_empty() || chunks.is_done() {
+                return Ok(());
+            }
+        }
         stream.set_deadline(Instant::now().checked_add(self.idle).ok_or(io::ErrorKind::InvalidInput)?);
         let mut buf = [0u8; 4096];
         while self.early.is_empty() && !chunks.is_done() {
@@ -425,15 +435,12 @@ pub fn open(request: &Request, options: &Options) -> Result<Opened, Error> {
             (Some(conn), None)
         }
     };
-    let early = match (left, chunks.as_mut()) {
-        (Some(n), _) => early.into_iter().take(n).collect(),
-        (None, Some(chunks)) => {
-            chunks.feed(&early).map_err(chunk_error)?;
-            chunks.take_body()
-        }
-        (None, None) => early,
+    let (early, pending_chunks) = match (left, chunks.is_some()) {
+        (Some(n), _) => (early.into_iter().take(n).collect(), Vec::new()),
+        (None, true) => (Vec::new(), early),
+        (None, false) => (early, Vec::new()),
     };
-    Ok(Opened { head, body: Body { stream, early, left, chunks, idle: options.timeout } })
+    Ok(Opened { head, body: Body { stream, early, pending_chunks, left, chunks, idle: options.timeout } })
 }
 
 /// Runs `look`, a lookup of a host's addresses, and waits for it only until

@@ -45,6 +45,7 @@
 //! against it.
 
 use crate::error::Error;
+use crate::message::Format;
 use crate::param::ToParam;
 use crate::row::Row;
 
@@ -183,6 +184,61 @@ impl FromText for Bytea {
             out.push((high << 4) | low);
         }
         Ok(Bytea(out))
+    }
+}
+
+// ---- uuid ----
+
+/// A PostgreSQL `uuid`: 16 bytes, written as `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uuid(pub [u8; 16]);
+
+impl ToParam for Uuid {
+    fn to_param(&self) -> Option<String> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(36);
+        for (i, &byte) in self.0.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                out.push('-');
+            }
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        Some(out)
+    }
+}
+
+impl FromText for Uuid {
+    fn from_text(text: &str) -> Result<Uuid, Error> {
+        let bytes = text.as_bytes();
+        // Canonical 8-4-4-4-12 form.
+        if bytes.len() != 36 {
+            return Err(Error::BadValue("a uuid has the wrong length"));
+        }
+        let mut out = [0u8; 16];
+        let mut i = 0;
+        let mut b = 0;
+        while i < bytes.len() {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                if bytes[i] != b'-' {
+                    return Err(Error::BadValue("a uuid has a missing hyphen"));
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 >= bytes.len() || b >= 16 {
+                return Err(Error::BadValue("a uuid has the wrong shape"));
+            }
+            let high = hex_digit(bytes[i]).ok_or(Error::BadValue("a uuid has a non-hex digit"))?;
+            let low = hex_digit(bytes[i + 1]).ok_or(Error::BadValue("a uuid has a non-hex digit"))?;
+            out[b] = (high << 4) | low;
+            b += 1;
+            i += 2;
+        }
+        if b != 16 {
+            return Err(Error::BadValue("a uuid has the wrong length"));
+        }
+        Ok(Uuid(out))
     }
 }
 
@@ -906,17 +962,165 @@ impl<T: FromText> FromText for Vec<Option<T>> {
     }
 }
 
+
+// ---- binary form ----
+// PostgreSQL's binary result format (format code 1): fixed-width big-endian
+// numbers, bytea as raw bytes, uuid as 16 bytes, timestamptz as microseconds
+// since 2000-01-01 00:00:00 UTC.
+
+fn bad_len(what: &'static str) -> Error {
+    Error::BadValue(what)
+}
+
+fn read_i64_binary(bytes: &[u8], what: &'static str) -> Result<i64, Error> {
+    let b: [u8; 8] = bytes.try_into().map_err(|_| bad_len(what))?;
+    Ok(i64::from_be_bytes(b))
+}
+
+fn read_f32_binary(bytes: &[u8], what: &'static str) -> Result<f32, Error> {
+    let b: [u8; 4] = bytes.try_into().map_err(|_| bad_len(what))?;
+    Ok(f32::from_bits(u32::from_be_bytes(b)))
+}
+
+fn read_f64_binary(bytes: &[u8], what: &'static str) -> Result<f64, Error> {
+    let b: [u8; 8] = bytes.try_into().map_err(|_| bad_len(what))?;
+    Ok(f64::from_bits(u64::from_be_bytes(b)))
+}
+
+impl Bytea {
+    /// Decodes the binary `bytea` form: the raw bytes.
+    pub fn from_binary(bytes: &[u8]) -> Result<Bytea, Error> {
+        Ok(Bytea(bytes.to_vec()))
+    }
+}
+
+impl Uuid {
+    /// Decodes the binary `uuid` form: 16 bytes.
+    pub fn from_binary(bytes: &[u8]) -> Result<Uuid, Error> {
+        let b: [u8; 16] = bytes.try_into().map_err(|_| bad_len("a binary uuid has the wrong length"))?;
+        Ok(Uuid(b))
+    }
+}
+
+impl TimestampTz {
+    /// Decodes the binary `timestamptz` form: microseconds since
+    /// 2000-01-01 00:00:00 UTC, or the two infinity sentinels.
+    pub fn from_binary(bytes: &[u8]) -> Result<TimestampTz, Error> {
+        let micros = read_i64_binary(bytes, "a binary timestamptz has the wrong length")?;
+        match micros {
+            i64::MAX => Ok(TimestampTz::Infinity),
+            i64::MIN => Ok(TimestampTz::NegInfinity),
+            _ => {
+                // Microseconds since 2000-01-01 00:00:00 UTC (Postgres epoch).
+                // Convert directly to avoid overflowing an intermediate Unix micros value.
+                const MICROS_PER_DAY: i64 = 86_400_000_000;
+                const PG_EPOCH_DAYS_FROM_UNIX: i64 = 10_957; // days 1970-01-01 -> 2000-01-01
+                let days = micros.div_euclid(MICROS_PER_DAY);
+                let micros_of_day = micros.rem_euclid(MICROS_PER_DAY);
+                let (year, month, day) = civil_from_days(days + PG_EPOCH_DAYS_FROM_UNIX);
+                let year = i32::try_from(year).map_err(|_| Error::BadValue("timestamptz year does not fit"))?;
+                let hour = (micros_of_day / 3_600_000_000) as u32;
+                let minute = ((micros_of_day / 60_000_000) % 60) as u32;
+                let second = ((micros_of_day / 1_000_000) % 60) as u32;
+                let microsecond = (micros_of_day % 1_000_000) as u32;
+                TimestampTz::new(year, month, day, hour, minute, second, microsecond, 0)
+            }
+        }
+    }
+}
 // ---- the row getters ----
 
 impl Row {
     /// Column `i` as `f64`: `NaN`, `Infinity` and `-Infinity` are read too.
     pub fn get_f64(&self, i: usize) -> Result<Option<f64>, Error> {
-        self.get_text(i)?.map(f64::from_text).transpose()
+        match self.get(i)? {
+            None => Ok(None),
+            Some(bytes) => match self.format(i)? {
+                Format::Text => {
+                    let text = std::str::from_utf8(bytes).map_err(|_| Error::BadValue("not UTF-8 text"))?;
+                    match self.type_oid(i)? {
+                        21 | 23 | 20 => {
+                            // integer column: parse as integer, then widen.
+                            let v: i64 = text.parse().map_err(|_| Error::BadValue("not an integer that fits 64 bits"))?;
+                            Ok(Some(v as f64))
+                        }
+                        700 => {
+                            // float4: parse at float4 precision to avoid double rounding.
+                            let v = match text {
+                                "NaN" => f32::NAN,
+                                "Infinity" => f32::INFINITY,
+                                "-Infinity" => f32::NEG_INFINITY,
+                                _ => {
+                                    let v: f32 = text.parse().map_err(|_| Error::BadValue("not a float4"))?;
+                                    if v.is_infinite() && !is_infinity_word(text) {
+                                        return Err(Error::BadValue("float4 value is out of range"));
+                                    }
+                                    v
+                                }
+                            };
+                            Ok(Some(v as f64))
+                        }
+                        _ => Ok(Some(f64::from_text(text)?)),
+                    }
+                }
+                Format::Binary => {
+                    let oid = self.type_oid(i)?;
+                    match oid {
+                        21 => {
+                            if bytes.len() != 2 { return Err(Error::BadValue("a binary int2 has the wrong length")); }
+                            Ok(Some(i16::from_be_bytes([bytes[0], bytes[1]]) as f64))
+                        }
+                        23 => {
+                            if bytes.len() != 4 { return Err(Error::BadValue("a binary int4 has the wrong length")); }
+                            Ok(Some(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64))
+                        }
+                        20 => {
+                            if bytes.len() != 8 { return Err(Error::BadValue("a binary int8 has the wrong length")); }
+                            Ok(Some(i64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]) as f64))
+                        }
+                        700 => Ok(Some(read_f32_binary(bytes, "a binary float4 has the wrong length")? as f64)),
+                        701 => Ok(Some(read_f64_binary(bytes, "a binary float8 has the wrong length")?)),
+                        0 => match bytes.len() {
+                            2 => Ok(Some(i16::from_be_bytes([bytes[0], bytes[1]]) as f64)),
+                            4 => Ok(Some(read_f32_binary(bytes, "a binary float4 has the wrong length")? as f64)),
+                            8 => Ok(Some(read_f64_binary(bytes, "a binary float8 has the wrong length")?)),
+                            _ => Err(Error::BadValue("a binary float has the wrong length")),
+                        },
+                        _ => Err(Error::BadValue("not a numeric column")),
+                    }
+                }
+            },
+        }
     }
 
     /// Column `i` as `bytea`, in the hex format.
     pub fn get_bytea(&self, i: usize) -> Result<Option<Bytea>, Error> {
-        self.get_text(i)?.map(Bytea::from_text).transpose()
+        match self.get(i)? {
+            None => Ok(None),
+            Some(bytes) => match self.format(i)? {
+                Format::Text => Bytea::from_text(std::str::from_utf8(bytes).map_err(|_| Error::BadValue("not UTF-8 text"))?).map(Some),
+                Format::Binary => {
+                    let oid = self.type_oid(i)?;
+                    if oid != 0 && oid != 17 { return Err(Error::BadValue("not a bytea column")); }
+                    Bytea::from_binary(bytes).map(Some)
+                }
+            },
+        }
+    }
+
+    /// Column `i` as `uuid`.
+    pub fn get_uuid(&self, i: usize) -> Result<Option<Uuid>, Error> {
+        match self.get(i)? {
+            None => Ok(None),
+            Some(bytes) => match self.format(i)? {
+                Format::Text => Uuid::from_text(std::str::from_utf8(bytes).map_err(|_| Error::BadValue("not UTF-8 text"))?).map(Some),
+                Format::Binary => {
+                    let oid = self.type_oid(i)?;
+                    if oid != 0 && oid != 2950 { return Err(Error::BadValue("not a uuid column")); }
+                    Uuid::from_binary(bytes).map(Some)
+                }
+            },
+        }
     }
 
     /// Column `i` as `date`.
@@ -926,7 +1130,17 @@ impl Row {
 
     /// Column `i` as `timestamptz`.
     pub fn get_timestamptz(&self, i: usize) -> Result<Option<TimestampTz>, Error> {
-        self.get_text(i)?.map(TimestampTz::from_text).transpose()
+        match self.get(i)? {
+            None => Ok(None),
+            Some(bytes) => match self.format(i)? {
+                Format::Text => TimestampTz::from_text(std::str::from_utf8(bytes).map_err(|_| Error::BadValue("not UTF-8 text"))?).map(Some),
+                Format::Binary => {
+                    let oid = self.type_oid(i)?;
+                    if oid != 0 && oid != 1184 { return Err(Error::BadValue("not a timestamptz column")); }
+                    TimestampTz::from_binary(bytes).map(Some)
+                }
+            },
+        }
     }
 
     /// Column `i` as a one-dimensional array. The outer `None` is SQL NULL;

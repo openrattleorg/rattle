@@ -10,6 +10,29 @@
 | `random_kernels.py` | Random kernels, which mix loops, branches, casts, calls, arrays and structs | The same functions on the CPU, compiled with `--baseline`, which skips the MIR optimizer |
 | `driver_faults.py` | Two kernels that NVIDIA's own compiler gets wrong (`driver/`) | The right result |
 
+## Find a kernel in Nsight Systems and CUDA-GDB
+
+Saved bodies keep the kernel name but have no source positions. To put the file and line of each kernel declaration in PTX, pass the dependencies' bodies first, then `--from-source` and the options and source file you would give `rattle bodies` for the kernel crate. For example, in the output directory of `build_check.sh`, with `KERNELS` set to the absolute path of `kernels/lib.rt`:
+
+```sh
+emit_ptx --crate-name kernels --output lines.ptx operations.bodies core.bodies \
+    --from-source --library-crates core --interface core.interface --codegen-interface core.codegen-interface \
+    --interface operations.interface --codegen-interface operations.codegen-interface --lossy-casts kernels "$KERNELS"
+```
+
+The paths are visible in the PTX. The default build omits them. Source mode uses forward slashes for Windows paths. It rejects double quotes, control characters and literal backslashes in file names because the assembler cannot preserve them. The compiler gets the bodies and the source positions from the same session. With `--from-source`, it warns on standard error for each kernel it cannot trace to a file, such as a macro expansion, and omits that kernel’s line record.
+
+On Linux with the [GPU host](../../../stack/gpu/README.md) on `PATH`, try:
+
+```sh
+nsys profile --trace=cuda --sample=none --cpuctxsw=none -o kernels gpu lines.ptx 100003
+nsys stats --report cuda_gpu_kern_sum kernels.nsys-rep
+line=$(grep -n 'fn vector_add(' "$KERNELS" | cut -d: -f1)
+cuda-gdb -ex 'set breakpoint pending on' -ex "break $KERNELS:$line" -ex run --args gpu lines.ptx 100003
+```
+
+The report lists `vector_add`. Once the driver loads the module the pending breakpoint can stop a GPU thread at the function name. Use `stepi` for the next device instruction and `continue` to finish. The compiler records the entry line only. It has no line for each statement in the optimized body.
+
 ## Running them
 
 No CI job has a GPU, so run them yourself after a change to `compiler/backend/ptx`, to the MIR optimizer or to a kernel's front end. They need Linux (WSL works), an NVIDIA driver, Python 3.9 or newer, a stage 2 `rattle` and `emit_ptx`:

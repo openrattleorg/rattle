@@ -18,6 +18,7 @@ class Client {
         this.onNotice = onNotice;
         this.onEnd = onEnd;
         this.waiting = new Map();
+        this.failures = new Map();
         this.last = 0;
         this.unread = Buffer.alloc(0);
         // No shell: the words reach the program as they are.
@@ -29,6 +30,7 @@ class Client {
         this.ended.then((why) => {
             for (const answer of this.waiting.values()) answer(null);
             this.waiting.clear();
+            this.failures.clear();
             this.onEnd?.(why);
         });
         this.child.stdout.on("data", (bytes) => this.read(bytes));
@@ -38,10 +40,23 @@ class Client {
     }
 
     // The result, or null if the server refuses or ends.
-    ask(method, params) {
+    ask(method, params, token) {
         const id = ++this.last;
-        return new Promise((answer) => {
+        const reply = new Promise((answer) => {
             this.waiting.set(id, answer);
+            this.send({id, method, params});
+        });
+        if (!token) return reply;
+        const listener = token.onCancellationRequested(() => this.tell("$/cancelRequest", {id}));
+        return reply.finally(() => listener.dispose());
+    }
+
+    // The result, or null if the server ends; rejects with the server's message if it refuses.
+    askResult(method, params) {
+        const id = ++this.last;
+        return new Promise((done, fail) => {
+            this.waiting.set(id, done);
+            this.failures.set(id, fail);
             this.send({id, method, params});
         });
     }
@@ -85,12 +100,15 @@ class Client {
         }
     }
 
-    message({id, method, params, result}) {
+    message({id, method, params, result, error}) {
         if (method !== undefined) {
             this.onNotice(method, params);
         } else {
-            this.waiting.get(id)?.(result ?? null);
+            const done = this.waiting.get(id), fail = this.failures.get(id);
             this.waiting.delete(id);
+            this.failures.delete(id);
+            if (error != null && fail) fail(new Error(error.message ?? String(error)));
+            else done?.(result ?? null);
         }
     }
 }

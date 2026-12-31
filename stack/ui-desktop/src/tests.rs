@@ -271,9 +271,41 @@ fn a_report_wakes_the_readers_of_what_changed() {
 #[test]
 fn a_window_that_cannot_open_is_an_error() {
     let opened = std::thread::spawn(|| run::<Counter>(&Config::new("Counter"), || 0)).join().unwrap();
-    let expected = if cfg!(target_os = "macos") { Error::NotMainThread } else { Error::Unsupported };
+    let expected = if cfg!(any(target_os = "macos", target_os = "linux")) { Error::NotMainThread } else { Error::Unsupported };
     assert_eq!(opened, Err(expected));
     quit();
+}
+
+#[test]
+fn an_app_that_panics_leaves_the_previous_window_and_environment_in_place() {
+    let config = Config::new("Panics");
+    let host = Host::new::<Counter>(&config, || {
+        open::<Counter>(&Config::new("Child of failed app"), || 0).unwrap();
+        panic!("the app failed to start")
+    });
+    let mut windows = windows::Windows::new(&config, host);
+    let (window, _) = windows.next().unwrap();
+    let changed = "app://localhost/__app/window";
+    assert_eq!(windows.answer(window, "POST", changed, b"400 200 dark reduce").status, 200);
+    let before = environment::read(b"320 240 light no-preference");
+    let old = environment::exchange(before);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        windows.answer(window, "POST", "app://localhost/__app/start", b"")
+    }));
+    assert!(result.is_err());
+    assert_eq!(this(), None);
+    assert_eq!(environment::exchange(old), before);
+    drop(windows);
+
+    let config = Config::new("Next run");
+    let host = Host::new::<Counter>(&config, || 0);
+    let mut next = windows::Windows::new(&config, host);
+    let (window, _) = next.next().unwrap();
+    while let Some((owner, _)) = next.next() {
+        assert_eq!(owner, window, "only the initial window has actions before startup");
+    }
+    assert_eq!(next.answer(window, "POST", "app://localhost/__app/start", b"").status, 200);
+    assert!(next.next().is_none(), "the failed run's child must not open in the next run");
 }
 
 #[test]
@@ -342,7 +374,8 @@ mod several {
         fn view(state: &Heard) -> Element {
             let names = ["add", "open", "act", "send", "refuse", "hear", "choose"];
             let button = |name| Element::node(Node::new("button").unwrap().attr("data-on-click", name).unwrap());
-            let main = names.into_iter().fold(Node::new("main").unwrap(), |main, name| main.child(button(name)).unwrap());
+            let main = Node::new("main").unwrap().attr("data-on-window-closed", "hear").unwrap();
+            let main = names.into_iter().fold(main, |main, name| main.child(button(name)).unwrap());
             Element::node(main.child(Element::text(&format!("{} {:?}", state.count, state.heard))).unwrap())
         }
         fn message(_: &str) -> Option<()> {
@@ -466,6 +499,30 @@ mod several {
         ask(&mut windows, 1, "start", b"");
         windows.happened(1, Happened::CloseAsked);
         assert_eq!(scripts(&mut windows)[0].1, r#"("window-close", {}, true)"#, "a new page is asked again");
+    }
+
+    #[test]
+    fn closing_a_child_tells_its_opener_once_and_leaves_it_running() {
+        let mut windows = desk();
+        click(&mut windows, 1, 0); // Give the opener state that a restart would lose.
+        click(&mut windows, 1, 1);
+        assert!(matches!(windows.next(), Some((2, Act::Open { above: Some(1), .. }))));
+        assert_eq!(acts(&mut windows), [(2, Act::Position(3.0, 4.0))]);
+        assert_eq!(ask(&mut windows, 2, "start", b"").0, 200);
+        windows.happened(2, Happened::CloseAsked);
+        assert_eq!(scripts(&mut windows), [(2, r#"("window-close", {}, true)"#.to_owned())]);
+        assert_eq!(ask(&mut windows, 2, "close", b"").0, 200);
+        assert_eq!(acts(&mut windows), [(2, Act::Close)]);
+        windows.happened(2, Happened::Closed);
+        windows.happened(2, Happened::Closed);
+        assert_eq!(scripts(&mut windows), [(1, r#"("window-closed", {"window":2}, false)"#.to_owned())]);
+        assert_eq!(ask(&mut windows, 2, "start", b"").0, 404);
+
+        // The opener's page sends the event to its root. The next click must see both the count and the event.
+        let words = [4, 0, "window-closed".len() as u32].map(u32::to_le_bytes);
+        let body = [words.as_flattened(), b"window-closed", br#"{"window":2}"#].concat();
+        assert_eq!(ask(&mut windows, 1, "event", &body).0, 200);
+        assert!(click(&mut windows, 1, 0).contains("2 [Closed { window: Window(2) }]"));
     }
 
     #[test]

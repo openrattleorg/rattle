@@ -180,6 +180,50 @@ theorem bBackward : check (runN 1 s9) (fun s => s.pc == 4) = true := by decide
 -- An empty code map: the fetch misses and `step` yields none.
 theorem fetchMissIsNone : isNone (step (initSt 0)) = true := by decide
 
+-- STR X2, [X1], #8 (post-index): store 42 at 0x100, then X1 = 0x108.
+def strPostState : State :=
+  (initSt 0)
+  |> withCode 0 (encode (.movZ 1 0x100 0))
+  |> withCode 4 (encode (.movZ 2 42 0))
+  |> withCode 8 (encode (.strPost 3 2 1 8))
+
+theorem strPostExec :
+    check (runN 3 strPostState)
+      (fun s => s.mem 0x100 == some 42 && readReg s 1 == 0x108 && s.pc == 12) = true := by decide
+
+-- LDR X0, [X1], #8 (post-index): load 77 from 0x100, then X1 = 0x108.
+def ldrPostState : State :=
+  (initSt 0)
+  |> withCode 0 (encode (.movZ 1 0x100 0))
+  |> withCode 4 (encode (.ldrPost 3 0 1 8))
+  |> withMem 0x100 77
+
+theorem ldrPostExec :
+    check (runN 2 ldrPostState)
+      (fun s => readReg s 0 == 77 && readReg s 1 == 0x108 && s.pc == 8) = true := by decide
+
+-- STR X2, [X1, #16]! (pre-index): store 55 at 0x110, then X1 = 0x110.
+def strPreState : State :=
+  (initSt 0)
+  |> withCode 0 (encode (.movZ 1 0x100 0))
+  |> withCode 4 (encode (.movZ 2 55 0))
+  |> withCode 8 (encode (.strPre 3 2 1 16))
+
+theorem strPreExec :
+    check (runN 3 strPreState)
+      (fun s => s.mem 0x110 == some 55 && readReg s 1 == 0x110 && s.pc == 12) = true := by decide
+
+-- LDR X0, [X1, #16]! (pre-index): load 99 from 0x110, then X1 = 0x110.
+def ldrPreState : State :=
+  (initSt 0)
+  |> withCode 0 (encode (.movZ 1 0x100 0))
+  |> withCode 4 (encode (.ldrPre 3 0 1 16))
+  |> withMem 0x110 99
+
+theorem ldrPreExec :
+    check (runN 2 ldrPreState)
+      (fun s => readReg s 0 == 99 && readReg s 1 == 0x110 && s.pc == 8) = true := by decide
+
 -- A word that does not decode in this cut: `step` yields none.
 def s10 : State := (initSt 0) |> withCode 0 0x00000000
 

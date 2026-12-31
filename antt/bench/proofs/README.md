@@ -4,6 +4,7 @@ The exercises and the report reader of the [agent tools RFC](../../../rfcs/0186-
 
 - `exercises/`: five projects of one declaration each, whose body is the hole `?answer`. `answers.json` has a solution and an ill-typed term for each.
 - `exercise.py` copies an exercise into an empty folder, with `?answer` filled in or not. `verdict.py` checks a report against the four outcomes that the RFC expects.
+- `strict.py` runs AnTT on one project and passes only what it accepts in full (below).
 - `reader.py` serves one saved report over MCP, read-only (below). `fixtures/` holds the reports that its tests read.
 
 Run the tests from the root of the repository:
@@ -12,7 +13,31 @@ Run the tests from the root of the repository:
 python3 -B -m unittest discover -s antt/bench/proofs -p 'test_*.py'
 ```
 
-Without the MCP SDK, the tests that go through its client are skipped. Run them with the Python of the virtual environment below.
+Without the MCP SDK, the tests that go through its client are skipped. Run them with the Python of the virtual environment below. Set `ANTT` to the path of a built `antt` to also check every exercise with `strict.py` and that program.
+
+## The strict check
+
+`antt check` ends with status 0 also where a project allows itself an axiom or a native extension. `strict.py` does not pass those. It needs Python alone:
+
+```sh
+python3 antt/bench/proofs/strict.py --antt /path/to/antt path/to/project
+```
+
+It runs `antt report --no-cache -j 1 .` in the project's folder and judges what that run wrote. It never takes a saved report.
+
+| Exit status | First line | Meaning |
+|---|---|---|
+| 0 | `strict check: PASS` | The verdict is `accepted`, every library and module was checked in this run, no goal is open, and nothing was taken on trust |
+| 1 | `strict check: DOES NOT PASS` | Under `not accepted:`, what AnTT refused or did not finish. Under `trust that a strict check does not allow:`, axioms, native extensions and whatever else this run did not check |
+| 2 | `strict check: NO RESULT` | AnTT did not start, was stopped, ran out of time, or wrote no report that can be judged. A wrong option also ends with 2 |
+
+- `--timeout SECONDS` sets how long the run may take (600 by default). Then it is stopped, on Linux and macOS with every process of its group.
+- `--save DIR` keeps `report.json` and `stderr.txt` in an existing folder outside the project. Without it nothing is kept.
+- The report can be up to 16 MiB, as for the reader, and standard error up to 1 MiB.
+- AnTT gets no other option, no input and no environment variable (on Windows, `SYSTEMROOT`). `--antt` is a path and is not looked up in `PATH`. A program inside the project is refused.
+- The output has fixed words and numbers only, and the build of AnTT. No name or message of the project is in it, so none can pose as a command to a CI service that reads the log.
+
+**It is no sandbox.** AnTT runs with your rights on what the project says, so use it on projects that you trust. Whether and how a CI action wraps it is the rest of step 3 of the RFC, and is not decided here.
 
 ## Reading a saved report over MCP
 
@@ -73,7 +98,7 @@ As a tool error, while it runs: a handle from another run of the reader, an offs
 
 ### Boundaries
 
-- **A saved report can be fabricated.** Anyone who can write the file can make it say anything. The reader checks the document's shape and that its statuses agree, not that AnTT wrote it. It has no authority to accept a proof. It writes no artifact, never touches AnTT's cache and runs no command. Only a fresh strict check by AnTT decides whether a proof stands: no `--allow-holes`, no cache, exit status 0, the verdict `accepted` and clean trust. That check is step 3 of the RFC, and it is not here.
+- **A saved report can be fabricated.** Anyone who can write the file can make it say anything. The reader checks the document's shape and that its statuses agree, not that AnTT wrote it. It has no authority to accept a proof. It writes no artifact, never touches AnTT's cache and runs no command. Only a fresh strict check by AnTT decides whether a proof stands: no `--allow-holes`, no cache, exit status 0, the verdict `accepted` and clean trust. `strict.py` above makes that check.
 - **Every string in a report is data.** A message, a name or a goal can hold text aimed at the agent. The reader passes it on as JSON, and the server's instructions say that it is never an instruction.
 - **A snapshot handle identifies a view.** It grants no permission.
 - **What the reader trusts:** the person who starts it, who chooses the file and the status on its command line; the Python that runs it; and the SDK.

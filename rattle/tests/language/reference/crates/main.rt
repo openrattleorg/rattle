@@ -1,0 +1,124 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// reference: crate.rename
+extern crate lengths as measures;
+
+// reference: crate.path
+mod inner {
+    pub fn sides() -> u32 {
+        geometry::SIDES + geometry::nested::deep()
+    }
+}
+
+// reference: crate.own-name
+mod own {
+    mod geometry {
+        pub const SIDES: u32 = 9;
+    }
+
+    pub fn both() -> (u32, u32) {
+        (geometry::SIDES, ::geometry::SIDES)
+    }
+}
+
+// reference: crate.rename
+mod renamed {
+    extern crate geometry as shapes;
+    extern crate self as me;
+    use geometry as again;
+
+    pub fn sides() -> (u32, u32, u32, u32) {
+        (shapes::SIDES, again::SIDES, me::inner::sides(), measures::Metres(6).0)
+    }
+}
+
+// reference: crate.reexport, crate.static
+fn passed_on() {
+    let before = geometry::made();
+    let square = geometry::Square::new(3);
+    let side: geometry::Metres = square.side();
+    let same: lengths::Metres = side;
+    lengths::measured(5);
+    println!("{same:?} {} {}", geometry::made() - before, lengths::made() - before);
+}
+
+// reference: crate.trait-in-scope
+fn with_the_trait() -> u32 {
+    use geometry::Area;
+    geometry::Square::new(3).doubled()
+}
+
+fn by_a_bound<T: geometry::Area>(shape: &T, other: &dyn geometry::Area) -> u32 {
+    shape.area() + other.area()
+}
+
+// reference: crate.impl-owner
+struct Field {
+    width: u32,
+    length: u32,
+}
+
+impl geometry::Area for Field {
+    fn area(&self) -> u32 {
+        self.width * self.length
+    }
+}
+
+trait Corners {
+    fn corners(&self) -> u32;
+}
+
+impl Corners for geometry::Square {
+    fn corners(&self) -> u32 {
+        geometry::SIDES
+    }
+}
+
+impl From<Field> for geometry::Square {
+    fn from(field: Field) -> geometry::Square {
+        geometry::Square::new(field.width.min(field.length))
+    }
+}
+
+impl geometry::Area for Box<Field> {
+    fn area(&self) -> u32 {
+        self.width
+    }
+}
+
+fn impls() {
+    use geometry::{Area, Show};
+    let field = Field { width: 2, length: 5 };
+    println!("{} {} {}", field.area(), field.show(), geometry::Square::new(1).corners());
+    println!("{}", Area::area(&Box::new(Field { width: 7, length: 8 })));
+    let square: geometry::Square = field.into();
+    println!("{}", geometry::Named::from(square).text());
+}
+
+// reference: crate.non-exhaustive
+fn may_grow(shape: geometry::Shape) -> u32 {
+    let geometry::Options { scale, .. } = geometry::options();
+    match shape {
+        geometry::Shape::Square => scale,
+        geometry::Shape::Circle => 0,
+        _ => 1,
+    }
+}
+
+// reference: crate.macro
+fn macros() -> (u32, u32) {
+    use geometry::square;
+    (square!(4).side().0, geometry::square!(5).side().0)
+}
+
+fn main() {
+    println!("{} {:?} {:?}", inner::sides(), own::both(), renamed::sides());
+    passed_on();
+    println!("{} {}", with_the_trait(), by_a_bound(&geometry::Square::new(3), &geometry::Square::new(2)));
+    impls();
+    println!("{}", may_grow(geometry::Shape::Square));
+    println!("{:?}", macros());
+}

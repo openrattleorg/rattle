@@ -1069,7 +1069,7 @@ class Archive(unittest.TestCase):
         line = B.build_version(manifest, url=URL, sha256=hashlib.sha256(data).hexdigest(), size=len(data), license=LICENSE)
         self.assertEqual(line.decode("utf-8"), (
             '{"t":"version","vers":"0.1.0","url":"https://example.org/larger-0.1.0.zip","sha256":"%s","size":%d,"crates":["larger","larger_again"],'
-            '"requires":{},"rattle":"347c7abccbaeb4e9160bfd1e9bba4b22986b2ebc","license":"Apache-2.0"}\n') % (hashlib.sha256(data).hexdigest(), len(data)))
+            '"requires":{"smaller":"0.2.0"},"rattle":"347c7abccbaeb4e9160bfd1e9bba4b22986b2ebc","license":"Apache-2.0"}\n') % (hashlib.sha256(data).hexdigest(), len(data)))
         self.assertEqual(check(data, json.loads(line)).manifest["name"], NAME)
 
     def test_the_command_that_the_rfc_names_for_the_good_archive_is_the_same_archive(self):

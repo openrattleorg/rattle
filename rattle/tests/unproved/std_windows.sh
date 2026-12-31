@@ -43,10 +43,11 @@ rattle=$(realpath -s "$RATTLE")
 here=$(realpath -s "$(dirname "$0")")
 library=$here/../../library
 work=$1
+checker=$(realpath -s "${@: -1}")
 mkdir -p "$work"
 cd "$work"
 
-python3 -B "$here/../../compiler/backend/windows/check/windows_imports.py" --check "$here/../.."
+"$checker" --check "$here/../.."
 
 crates=(core global os access heap alloc std)
 list=$(IFS=,; echo "${crates[*]}")

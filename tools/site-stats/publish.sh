@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # One run of the stats job against a clone of openrattleorg/stats: asks
-# GitHub, writes stats.json, README.md, the drawn fork table, the sponsor list
-# (sponsors.json and its two drawings) and the support tables (tables/: a
-# drawing of each for rattle's README, and tables.json for the web page), and
+# GitHub, writes stats.json, README.md, the sponsor list (sponsors.json and
+# its two drawings) and the support tables (tables/, for the web page), and
 # commits and pushes them when they changed. The workflow in
 # openrattleorg/stats (stats.yml) runs this.
 #
@@ -16,15 +15,15 @@ set -euo pipefail
 data=${1:?usage: publish.sh DATA}
 here=$(cd "$(dirname "$0")" && pwd)
 
-# Allow up to four rounds for the first table. Its drawing stays in place
+# Allow up to four rounds for the first table. It stays in place
 # during later sweeps, when even an incomplete table gets just one round:
 # 39 calls x 12 runs an hour is 468 of the token's 1000.
 for _ in 1 2 3 4; do
   node "$here/src/main.mjs" "$data/stats.json"
-  if [ -f "$data/forks.svg" ] || grep -q '^  "complete": true' "$data/stats.json"; then break; fi
+  if grep -qs '^| Fork |' "$data/README.md" || grep -q '^  "complete": true' "$data/stats.json"; then break; fi
 done
 # The support tables, counted from the checklist on rattle's main: this is what
-# turns a feature green on the README and the web page minutes after the pull
+# turns a feature green on the web page minutes after the pull
 # request that finished it lands. A failure here never holds the numbers back;
 # they are still pushed, and then the run fails so that somebody looks.
 tables=0
@@ -41,7 +40,9 @@ finish() {
 trap finish EXIT
 cd "$data"
 if [ "$tables" = 0 ]; then git add tables; fi
-for file in stats.json README.md forks.svg forks-dark.svg sponsors.json sponsors.svg sponsors-dark.svg; do
+# The fork table was drawn too until the README held it as text.
+git rm -q --ignore-unmatch forks.svg forks-dark.svg
+for file in stats.json README.md sponsors.json sponsors.svg sponsors-dark.svg; do
   if [ -f "$file" ]; then git add "$file"; fi
 done
 if git diff --cached --quiet; then

@@ -5,10 +5,8 @@ import json
 import re
 import tempfile
 import unittest
-from xml.etree import ElementTree
 
 import support_matrix as sm
-import table_svg
 
 LEGEND = {"yes": ["Y", "Finished"], "dev": ["D", "In development"]}
 
@@ -24,14 +22,10 @@ def data(cells):
                                          "rows": [{"capability": "Runs", "cells": cells}]}]}
 
 
-def words_apart(svg):
-    """The words of a drawing, one by one, as its lines hold them."""
-    return [w for line in re.findall(r"<text[^>]*>(.*?)</text>", svg) for w in html.unescape(line).split()]
-
-
-def words_of(svg):
-    """Every word a drawing shows, without the spaces, so that a wrapped name is still found."""
-    return re.sub(r"\s", "", html.unescape("".join(re.findall(r"<text[^>]*>(.*?)</text>", svg))))
+def words_of(table):
+    """Every word a Markdown table shows, without the spaces, the pipes and the escapes."""
+    rows = [line for line in table.split("\n") if line.startswith("|") and not line.startswith("|---")]
+    return re.sub(r"\s", "", html.unescape("".join(cell for row in rows for cell in re.split(r"(?<!\\)\|", row)).replace("\\", "")))
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @functools.cache
 def real():
-    """The real tables: (their data, the site's block, the README's block, {drawing: SVG})."""
+    """The real tables: (their data, the site's block, the README's block, {name: table})."""
     if not (ROOT / sm.DATA).is_file():
         raise unittest.SkipTest("a copy of .github alone (ci_controls); the checkout's CI runs this")
     data, files = sm.build(ROOT), {}
@@ -48,56 +42,57 @@ def real():
 
 
 class SupportMatrix(unittest.TestCase):
-    def test_the_page_gets_text_and_the_readme_a_drawing_of_the_same_table(self):
+    def test_the_page_and_the_readme_get_text_of_the_same_table(self):
         d = data([["yes", "native", 15, "4/8 features"], ["dev", "", 0, "0/8 features"]])
         files = {}
         md, page = sm.render(d, "md", files), sm.render(d, "html")
-        self.assertEqual(list(files), ["g.svg"])
-        self.assertIn(f"\n[![Table: T; click for the text version.]({sm.PICTURES}/g.svg)](https://openrattle.org/#support)\n", md)
-        svg = files["g.svg"]
-        # The count is full size, the unit and the note small under it.
-        self.assertRegex(svg, r'<circle class="yes"[^>]*/>\n<text class="t" [^>]*>4/8</text>\n<text class="s"[^>]*>features · native</text>')
-        self.assertEqual(words_of(svg), "ABRuns4/8features·native0/8features")
+        self.assertEqual(list(files), ["g"])
+        self.assertIn("\n<!-- table:g -->\n\n|   | A | B |\n|---|---|---|\n| Runs | Y 4/8 features · native | D 0/8 features |\n\n<!-- /table -->", md)
         wide = ('<td class="s-yes" data-label="A"><a href="https://github.com/openrattleorg/rattle/issues/15">'
                 'Y 4/8 features, native</a></td><td class="s-dev" data-label="B">D 0/8 features</td>')
         self.assertIn(wide, page)
 
-    def test_the_site_has_text_and_the_readme_only_drawings(self):
+    def test_the_site_and_the_readme_hold_text_and_no_drawing(self):
         # The owner, 22 Dec 2026, of the site: "why are you using screenshot
-        # [...] instead of text, for the table?"; and of GitHub, which scrolls
-        # a wide text table: "i also refuse left right scroll, use image if
-        # needed". So the site is text and the README's tables are drawings.
-        d = data([["yes", "native", 15, "4/8 features"], ["dev", "", 0, "0/8 features"]])
-        self.assertNotRegex(sm.render(d, "html"), r"<img|<svg|\.svg|\.png|<picture|<canvas")
-        _, page, _, files = real()
+        # [...] instead of text, for the table?"; and 31 Dec 2026, of GitHub:
+        # "we need github readme to be text, so it can be translated and
+        # indexed properly".
+        _, page, readme, files = real()
         self.assertNotRegex(page, r"<img|<svg|\.svg|<picture|<canvas")
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        readme = readme[readme.index(sm.START):readme.index(sm.END)]
-        self.assertNotRegex(readme, r"(?m)^\s*\||<table")
-        shown = re.findall(re.escape(sm.PICTURES) + r"/([a-z0-9-]+\.svg)\)\]\(https://openrattle\.org/#([a-z0-9-]+)\)", readme)
-        self.assertEqual([p for p, _ in shown], list(files))
-        ids = set(re.findall(r' id="([a-z0-9-]+)"', page + (ROOT / "site/index.html").read_text(encoding="utf-8")))
-        self.assertLessEqual({anchor for _, anchor in shown}, ids)  # a click on a drawing lands on its text
+        for path in [ROOT / "README.md", *ROOT.glob(sm.TRANSLATED)]:
+            whole = path.read_text(encoding="utf-8")
+            self.assertNotRegex(whole, r"/(tables/[a-z0-9-]+|forks(-dark)?)\.svg", path.name)
+            names = sm.TABLE.findall(whole)
+            self.assertEqual(sorted(names), sorted([*files, "original", "forks"]), path.name)
 
     def test_the_readme_and_the_site_show_the_same_tables(self):
         # The owner, 22 Dec 2026: "make sure tables on github and website is
         # same! how can they be different arrangement and sorting etc". Every
-        # drawing has the site table's title, columns, rows, order and words.
+        # README table has the site table's title, columns, rows, order and words.
         data, page, readme, files = real()
         icons = "|".join(re.escape(icon) for icon, _ in data["legend"].values())
 
-        def plain(text):  # wrapped lines, icons and the comma or dot between a count and its note aside
+        def plain(text):  # icons and the comma or dot between a count and its note aside
             return re.sub(rf"[\s,·]|{icons}", "", html.unescape(re.sub(r"<[^>]+>", "", text)))
 
         tables = re.findall(r"<table[^>]*>(.*?)</table>", page, re.S)
         self.assertEqual(len(tables), len(files))
-        for table, (name, svg) in zip(tables, files.items()):
-            cells = re.findall(r"<t[hd]([^>]*)>(.*?)</t[hd]>", table, re.S)
-            self.assertEqual(plain("".join(re.findall(r"<text[^>]*>(.*?)</text>", svg))), plain("".join(w for _, w in cells)), name)
-            states = [m[1] for attrs, _ in cells if (m := re.search(r'class="s-([a-z]+)"', attrs))]
-            self.assertEqual(re.findall(r'<circle class="([a-z]+)"', svg), states, name)
+        for table, (name, text) in zip(tables, files.items()):
+            cells = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", table, re.S)
+            self.assertEqual(plain(words_of(text)), plain("".join(cells)), name)
         titles = [plain(x) for x in re.findall(r"<h[34][^>]*>(.*?)</h[34]>", page)]
         self.assertEqual([plain(x.replace("\\", "")) for x in re.findall(r"(?m)^\*\*(.*)\*\*$", readme)], titles)
+
+    def test_a_translated_page_takes_new_tables_and_keeps_its_words(self):
+        old = "Vorwort\n" + sm.marked("g", "| alt |") + "\nWort\n" + sm.marked("other", "| x |")
+        self.assertEqual(sm.refill(old, {"g": sm.marked("g", "| neu |")}),
+                         "Vorwort\n" + sm.marked("g", "| neu |") + "\nWort\n" + sm.marked("other", "| x |"))
+
+    def test_the_fork_table_is_taken_from_the_stats_readme(self):
+        stats = "# N\n\n| Open | Count |\n|---|--:|\n| a | 1 |\n\n| Fork | Its own work |\n|---|---|\n| 1. x | 2 |\n\nCommits: y\n"
+        self.assertEqual(sm.fork_rows(stats), sm.marked("forks", "| Fork | Its own work |\n|---|---|\n| 1. x | 2 |"))
+        with self.assertRaises(ValueError):
+            sm.fork_rows("# nothing")
 
     def test_sign_in_is_its_own_table_with_a_row_for_each_provider(self):
         # The owner, 22 Dec 2026: "sign in should be on it's own table, github,
@@ -124,31 +119,6 @@ class SupportMatrix(unittest.TestCase):
         for text in texts:
             self.assertNotRegex(text, r"<details|<summary|\bhidden\b[^<]*><table")
 
-    def test_a_drawing_shrinks_with_the_page_and_holds_its_words(self):
-        svgs = dict(real()[3]) if (ROOT / sm.DATA).is_file() else {}
-        svgs["made"] = table_svg.draw("a <b> & c", ["", "Finished <x>"], [[("", "row & <script>", ""), ("yes", "w" * 400, "n" * 90)]])
-        self.assertIn("row &amp;", svgs["made"])
-        for name, svg in svgs.items():
-            size = re.match(r'<svg xmlns="http://www.w3.org/2000/svg" width="(\d+)" height="(\d+)" viewBox="0 0 (\d+) (\d+)"', svg)
-            self.assertEqual(size.groups()[:2], size.groups()[2:], name)
-            self.assertLessEqual(int(size[1]), 838, name)  # GitHub's page
-            ElementTree.fromstring(svg)
-            self.assertNotRegex(svg, r"<script|<a |href=|<image|<foreignObject|url\(", name)
-            self.assertIn("prefers-color-scheme:dark", svg)
-            for x, words in re.findall(r'<text class="[^"]*"[^>]* x="([\d.]+)" y="\d+">(.*?)</text>', svg):
-                self.assertLessEqual(float(x) + .88 * table_svg.width(html.unescape(words), 12), int(size[1]), f"{name}: {words}")
-            if name != "made":  # a state is one word on one line, never "checkpoin" over "ts"
-                self.assertNotRegex(svg, r">(checkpo?i?n?|featur?|Windo?w?|Androi)</text>", name)
-        for grid in real()[0]["grids"] if (ROOT / sm.DATA).is_file() else []:  # nor "(WebAsse" over "mbly)" in a heading
-            drawn = set(words_apart(svgs.get(f"{grid['id']}.svg", "")))
-            if drawn:
-                self.assertLessEqual({w for c in grid["columns"] for w in c.split()}, drawn, grid["id"])
-        self.assertEqual(table_svg.wrap("one two", 1000), ["one two"])
-        self.assertEqual("".join(table_svg.wrap("a_long_name_that_breaks", 60)), "a_long_name_that_breaks")
-        for bad in ([[("", "a", "")]], [[("", "a", ""), ("maybe", "b", "")]]):
-            with self.assertRaises(ValueError):
-                table_svg.draw("T", ["", "B"], bad)
-
     def test_each_grid_is_one_table_like_a_spreadsheet(self):
         # The owner, 22 Dec 2026: "why our website the table become bullet
         # point again, i want the excel like table". A grid had been split
@@ -161,15 +131,15 @@ class SupportMatrix(unittest.TestCase):
         self.assertEqual(page.count("<td"), 8)
         self.assertNotIn("narrow", page)
         files = {}
-        self.assertEqual(sm.render(d, "md", files).count(".svg"), 1)
-        self.assertIn("ABRuns1/2", words_of(files["g.svg"]))
+        self.assertEqual(sm.render(d, "md", files).count("<!-- table:"), 1)
+        self.assertIn("ABRunsY1/2", words_of(files["g"]))
         # many columns: still upright, as on the site, never turned on its side
         grid["columns"] = [f"P{n}" for n in range(9)]
         for row in grid["rows"]:
             row["cells"] = [["yes", "", 0, "1/2 features"]] * 9
         files = {}
-        self.assertEqual(sm.render(d, "md", files).count(".svg"), 1)
-        self.assertTrue(words_of(files["g.svg"]).startswith("P0P1P2P3P4P5P6P7P8Runs1/2features"))
+        self.assertEqual(sm.render(d, "md", files).count("<!-- table:"), 1)
+        self.assertTrue(words_of(files["g"]).startswith("P0P1P2P3P4P5P6P7P8RunsY1/2features"))
 
     def test_the_infra_grid_names_every_provider(self):
         root = Path(__file__).resolve().parents[2]
@@ -211,7 +181,7 @@ class SupportMatrix(unittest.TestCase):
             self.assertGreaterEqual(sum(c[0] != "na" for c in cells), 10, name)
             self.assertGreaterEqual(len({c[1] for c in cells if c[1]}), 8, name)
         for grid in chips:  # the README keeps the chips in the columns too
-            shown = words_of(real()[3][f"{grid['id']}.svg"])
+            shown = words_of(real()[3][grid["id"]])
             self.assertTrue(shown.startswith(re.sub(r"\s", "", "".join(columns))), shown[:120])
 
     def test_every_feature_has_its_own_row_and_no_grid_is_one_line(self):
@@ -236,9 +206,9 @@ class SupportMatrix(unittest.TestCase):
         for row in rows:
             if row["area"] in shown:
                 self.assertTrue(f'<th scope="row">{html.escape(row["feature"])}</th>' in page, row["id"])
-        drawn = {name: words_of(svg) for name, svg in files.items()}
-        for grid in grids.values():  # and the README's drawings show the same rows
-            mine = "".join(w for n, w in drawn.items() if re.fullmatch(re.escape(grid["id"]) + (r"-[a-z0-9]+" if "kind" in grid and grid["kind"] != "areas" else "(-1)?") + r"\.svg", n))
+        shown_in = {name: words_of(text) for name, text in files.items()}
+        for grid in grids.values():  # and the README's tables show the same rows
+            mine = "".join(w for n, w in shown_in.items() if re.fullmatch(re.escape(grid["id"]) + (r"-[a-z0-9]+" if "kind" in grid and grid["kind"] != "areas" else "(-1)?"), n))
             for name in [r["capability"] for r in grid.get("rows", [])] + [r["feature"] for r in rows if r["area"] == grid.get("area")]:
                 self.assertIn(re.sub(r"\s", "", name), mine, grid["id"])
         for text in (page, readme):
@@ -311,20 +281,20 @@ class SupportMatrix(unittest.TestCase):
             files = {}
             made = sm.from_checklist(d, these)
             got.append((sm.render(made, "md", files), sm.render(made, "html"), files))
-        self.assertEqual(got[0][0], got[1][0])  # the README's text stays; only the drawings behind it change
+        self.assertNotEqual(got[0][0], got[1][0])  # the next refresh of the README takes it
         self.assertNotEqual(got[0][1], got[1][1])
         self.assertEqual({n for n in got[0][2] if got[0][2][n] != got[1][2][n]},
-                         {"sign-in.svg", "list-cloud-yes.svg", "list-cloud-dev.svg", "stack-1.svg"} & set(got[0][2]))
+                         {"sign-in", "list-cloud-yes", "list-cloud-dev", "stack-1"} & set(got[0][2]))
 
     def test_the_published_files_are_the_pages_tables_and_keep_their_date(self):
         d = data([["yes", "a <b> & c", 15, "4/8 features"], ["dev", "", 0, "0/8 features"]])
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "tables"
             sm.publish(d, folder, "2026-12-22T02:00:00Z")
-            (folder / "old.svg").write_text("x", encoding="utf-8")
+            (folder / "g.svg").write_text("x", encoding="utf-8")
             first = json.loads((folder / "tables.json").read_text(encoding="utf-8"))
             sm.publish(d, folder, "2026-12-22T03:00:00Z")
-            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["g.svg", "original.json", "original.svg", "tables.json"])
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["original.json", "tables.json"])
             self.assertEqual(json.loads((folder / "tables.json").read_text(encoding="utf-8")), first)  # nothing new: nothing to commit
             d["grids"][0]["rows"][0]["cells"][0][0] = "dev"
             sm.publish(d, folder, "2026-12-22T04:00:00Z")
@@ -344,17 +314,17 @@ class SupportMatrix(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sm.original_rows(BESIDE, rows)
         d, page, _, files = real()
-        self.assertNotIn("original.svg", files)
+        self.assertNotIn("original", files)
         self.assertNotIn(d["original"]["title"], page)
         drawn = {}
         md, text = sm.original(d, "md", drawn), sm.original(d, "html")
         cells = re.findall(r"<t[hd](?: [^>]*)?>(.*?)</t[hd]>", text)
-        self.assertEqual(words_of(drawn["original.svg"]), re.sub(r"\s", "", html.unescape("".join(cells))))
-        self.assertIn("https://openrattle.org/#original", md)
+        self.assertEqual(words_of(drawn["original"]), re.sub(r"\s", "", html.unescape("".join(cells))))
+        self.assertIn(drawn["original"], md)
         for name in ("README.md", "site/index.html"):
             whole = (ROOT / name).read_text(encoding="utf-8")
             self.assertLess(whole.index(sm.ORIGINAL[1]), whole.index(sm.START), name)
-            self.assertEqual(whole.count(d["original"]["title"]), 1 + (name == "README.md"), name)
+            self.assertEqual(whole.count(d["original"]["title"]), 1, name)
 
     def test_a_row_with_the_wrong_width_or_an_unknown_status_is_refused(self):
         with self.assertRaises(ValueError):
@@ -464,7 +434,7 @@ class SupportMatrix(unittest.TestCase):
                 self.assertLessEqual(rows, 20, table[:200])
         readme = (root / "README.md").read_text(encoding="utf-8")
         block = readme[readme.index(sm.START):readme.index(sm.END)]
-        self.assertEqual(block.count(".svg)"), tables)
+        self.assertEqual(block.count("<!-- table:"), tables)
         # On a phone the whole grid is the desktop one zoomed out, headers
         # included (the generic 14px spaced-out th rule split "COMPILER").
         phone = css[css.index("@media (max-width: 960px)"):]

@@ -10,7 +10,8 @@ use crate::fragment::Value;
 use crate::token::Tokens;
 use base::Span;
 use syntax::{
-    FieldKind, Fields, File, Generic, GenericKind, Ident, Item, ItemKind, List, TokenBuf, TokenKind,
+    ExprKind, FieldKind, Fields, File, Generic, GenericKind, Ident, Item, ItemKind, List, TokenBuf,
+    TokenKind,
 };
 
 pub(super) fn write(built_in: BuiltIn<'_>, item: Value<'_>) -> Result<TokenBuf, Error> {
@@ -25,7 +26,8 @@ pub(super) fn write(built_in: BuiltIn<'_>, item: Value<'_>) -> Result<TokenBuf, 
     let mut arms = String::new();
     let (name, generics) = match items.element(0).kind() {
         ItemKind::Struct(it) => {
-            arms.push_str(&arm("Self", it.name(), it.fields()));
+            let is_packed = is_packed(items.element(0));
+            arms.push_str(&arm("Self", it.name(), it.fields(), is_packed));
             (it.name(), it.generics())
         }
         ItemKind::Enum(it) => {
@@ -33,7 +35,7 @@ pub(super) fn write(built_in: BuiltIn<'_>, item: Value<'_>) -> Result<TokenBuf, 
             for index in 0..variants.len() {
                 let variant = variants.element(index);
                 let path = format!("Self::{}", variant.name().as_str());
-                arms.push_str(&arm(&path, variant.name(), variant.fields()));
+                arms.push_str(&arm(&path, variant.name(), variant.fields(), false));
             }
             (it.name(), it.generics())
         }
@@ -56,8 +58,34 @@ pub(super) fn write(built_in: BuiltIn<'_>, item: Value<'_>) -> Result<TokenBuf, 
     Ok(out)
 }
 
-/// Each arm returns by itself, and its proof goes by these calls.
-fn arm(path: &str, name: Ident<'_>, fields: Fields<'_>) -> String {
+/// Whether a field may be at an address that no reference to it could have.
+fn is_packed(item: Item<'_>) -> bool {
+    let attributes = item.attributes();
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.name().as_str() != "repr" {
+            continue;
+        }
+        let arguments = attribute.arguments();
+        for position in 0..arguments.len() {
+            let argument = match arguments.element(position).kind() {
+                ExprKind::Call { callee, .. } => callee.kind(),
+                other => other,
+            };
+            if let ExprKind::Path(path) = argument
+                && let Some(word) = path.as_ident()
+                && word.as_str() == "packed"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Each arm returns by itself, and its proof goes by these calls. A `packed` struct shows a copy of
+/// each field, as in Rust.
+fn arm(path: &str, name: Ident<'_>, fields: Fields<'_>, is_packed: bool) -> String {
     let name = name.bare();
     let alone = format!("return __formatter.write_str({name:?})");
     let (open, close, fields) = match fields {
@@ -69,6 +97,7 @@ fn arm(path: &str, name: Ident<'_>, fields: Fields<'_>) -> String {
     // Each call is the first argument of the next.
     let room = || String::with_capacity(fields.len().saturating_mul(32));
     let (mut patterns, mut calls, mut rest) = (room(), room(), room());
+    let mut position = 0usize;
     for index in 0..fields.len() {
         let (field, label) = match fields.element(index).kind() {
             FieldKind::Real { name: Some(it), .. } => (format!("{}:", it.as_str()), it.bare()),
@@ -81,8 +110,18 @@ fn arm(path: &str, name: Ident<'_>, fields: Fields<'_>) -> String {
             calls.push_str("$::derived::next(");
             rest.push_str(", __formatter");
         }
-        patterns.push_str(&format!("{field} __field_{index},"));
-        rest.push_str(&format!(", {label:?}, __field_{index})"));
+        if is_packed {
+            let place = match field.strip_suffix(":") {
+                Some(name) => String::from(name),
+                None => format!("{position}"),
+            };
+            patterns.push_str(&format!("{field} _,"));
+            rest.push_str(&format!(", {label:?}, &{{ self.{place} }})"));
+        } else {
+            patterns.push_str(&format!("{field} __field_{index},"));
+            rest.push_str(&format!(", {label:?}, __field_{index})"));
+        }
+        position = position.saturating_add(1);
     }
 
     if rest.is_empty() {

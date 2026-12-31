@@ -1,6 +1,6 @@
 //! Dates, zones and RFC 3339 text against instants worked out by hand.
 
-use crate::calendar::{is_leap, Date, Weekday};
+use crate::calendar::{civil_from_days, is_leap, Date, Weekday};
 use crate::zone::{Offset, Zone, ZoneError};
 use crate::DateTime;
 
@@ -16,6 +16,14 @@ fn offset_east_accepts_only_less_than_a_day_without_overflow() {
     for seconds in [-86_399, -1, 0, 1, 86_399] {
         assert_eq!(Offset::east(seconds).unwrap().seconds(), seconds, "{seconds}");
     }
+}
+
+#[test]
+fn civil_from_days_accepts_ordinary_and_extreme_day_counts() {
+    assert_eq!(civil_from_days(19_908), (2024, 7, 4));
+    // Reduce each limit by whole Gregorian cycles of 146,097 days (400 years).
+    assert_eq!(civil_from_days(i64::MIN), (-25_252_734_927_764_585, 6, 7));
+    assert_eq!(civil_from_days(i64::MAX), (25_252_734_927_768_524, 7, 27));
 }
 
 #[test]
@@ -505,4 +513,33 @@ fn an_offset_with_seconds_is_written_in_whole_minutes_and_utc_keeps_the_instant(
     // Writing it in UTC first keeps the instant.
     let utc = DateTime::from_unix(time.unix(), time.nanos(), Offset::UTC).unwrap();
     assert_eq!(DateTime::parse_rfc3339(&utc.rfc3339()).map(|t| t.unix()), Some(time.unix()));
+}
+
+#[test]
+fn rfc850_picks_latest_candidate_within_cutoff_and_skips_i64_overflow() {
+    use crate::calendar::days_from_civil;
+    use crate::http;
+
+    // 2000-01-01 00:00:00 UTC: 2050-01-01 is 18,263 days ahead (leap year 2000)
+    // and still within the 50-calendar-year cutoff, while 1950-01-01 is 18,262 days back.
+    let y2k = days_from_civil(2000, 1, 1) * 86_400;
+    let y2050 = days_from_civil(2050, 1, 1) * 86_400;
+    assert_eq!(http::parse("Saturday, 01-Jan-50 00:00:00 GMT", y2k), Some(y2050));
+
+    // At now = i64::MIN, candidate year -292277022750 overflows i64 and must be skipped
+    // so the valid candidate -292277022650 is returned without panicking.
+    assert_eq!(
+        http::parse("Sunday, 01-Jan-50 00:00:00 GMT", i64::MIN),
+        Some(-9_223_372_036_636_128_000)
+    );
+}
+
+#[test]
+fn extreme_dates_keep_exact_day_count_for_weekday_and_add_days() {
+    assert_eq!(Date::new(i64::MIN, 1, 1).unwrap().weekday(), Weekday::Sunday);
+    assert_eq!(Date::new(i64::MIN, 1, 2).unwrap().weekday(), Weekday::Monday);
+    assert_eq!(
+        Date::new(25_252_734_927_768_524, 12, 31).unwrap().add_days(-366),
+        Date::new(25_252_734_927_768_523, 12, 31).unwrap()
+    );
 }

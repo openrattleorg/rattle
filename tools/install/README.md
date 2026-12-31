@@ -2,7 +2,7 @@
 
 *This page is Open Rattle's, not upstream's (#1371). It is kept beside the script, under `tools/`, where the owner reads a change before it merges: it holds the command that people paste into a shell, and the steps that make the release key.*
 
-**No release has been published yet.** Everything below is ready for the first one, which is the owner's decision. Until then, contributors use the compiler that CI uses, which [stack/README.md](../../stack/README.md#build-and-test) says how to fetch, and everyone else builds it from source as [the README](../../rattle/README.md#building-from-source) says. `install.sh` installs nothing: its release key is empty until the owner makes the key, and after that there is nothing to download until the first release is published.
+**No release has been published yet.** Everything below is ready for the first one, which is the owner's decision. Until then, contributors use the compiler that CI uses, which [stack/README.md](../../stack/README.md#build-and-test) says how to fetch, and everyone else builds it from source as [the README](../../rattle/README.md#building-from-source) says. `install.sh` installs nothing: it holds the project's release key, and there is nothing to download until the first release is published.
 
 ## One command
 
@@ -23,7 +23,7 @@ curl --proto '=https' --tlsv1.2 -sSf -o install.sh https://raw.githubusercontent
 
 It needs a POSIX shell, `curl`, `tar`, `gzip`, `find`, `readlink`, `sha256sum` (or `shasum`), and `ssh-keygen` from OpenSSH 8.1 or later, which checks the signature. To use the compiler you also need Python 3.11 or later for `cargo-rattle`. Rust, Bazel and a C compiler are not needed.
 
-This is a real run, on x86-64 Linux, of a package made by `package.sh` and signed with a key made for the test, installed from a folder (`--base-url file://…`) because no release exists yet. The `install.sh` it ran is a copy with that test key on its `RELEASE_KEY` line: the script in this repository has no key yet and installs nothing.
+This is a real run, on x86-64 Linux, of a package made by `package.sh` and signed with a key made for the test, installed from a folder (`--base-url file://…`) because no release exists yet. The `install.sh` it ran is a copy with that test key on its `RELEASE_KEY` line: the script in this repository holds the project's own key, and there is no release to install yet.
 
 ```console
 $ sh install.sh --base-url file:///tmp/rattle-demo/release
@@ -78,13 +78,13 @@ A port that ships a package adds one line to the platform table in `install.sh` 
 - `cargo-rattle`, as it is at the tag's commit;
 - `VERSION` (the tag, the commit, the compiler's SHA-256 and the platform), `LICENSE`, `NOTICE`, and under `licenses/` every license and notice file of `rattle/` and `antt/`, at its path.
 
-**It does not yet hold every notice of what is linked into the compiler.** `rattle` is linked statically: besides this repository's code it holds the Rust standard library, musl, LLVM's unwinder and the crates that AnTT depends on. [`rattle/bootstrap/notices.sh`](../../rattle/bootstrap/notices.sh) gathers the licenses and notices of all of that into `build/notices`, and says that the folder has to go wherever the compiler goes. No workflow runs that script, so the package has only what is in this repository: musl's and the unwinder's texts are under `licenses/rattle/bootstrap/`, and the Rust standard library's (`COPYRIGHT-library.html` and its license texts) and each outside crate's are missing. What a published release must hold is the owner's decision; until it is made this stays an open step of the checklist's row.
+**What is linked into the compiler.** `rattle` is linked statically: besides this repository's code it holds the Rust standard library, musl, LLVM's unwinder and the crates that AnTT depends on. [`package.sh`](package.sh) runs [`rattle/bootstrap/notices.sh`](../../rattle/bootstrap/notices.sh) and puts what it gathers, their licenses and notices with a `README.md` that lists them, under `licenses/linked/`. That needs `rustup` and a network.
 
 [`package.sh`](package.sh) makes it, and the same inputs give the same bytes, whatever the umask and whatever an earlier build left in `bazel-bin`. `install.yml` makes it twice, the second time under another umask, and compares the two sums. `package.sh` itself reads its tar back and stops unless the files above, a license under `licenses/` and the modes are there as they must be.
 
 ## What the checks show, and what they don't
 
-- **The signature** shows that `SHA256SUMS` was signed with the release key. Only a run on a tag `v*` that the owner approved can read that key ([Making a release](#making-a-release)). The sum then ties the package to it. Both together show that the package is the one the release workflow made. They don't show that the compiler is correct.
+- **The signature** shows that `SHA256SUMS` was signed with the release key. Only a run on a tag `v*` that a reviewer of the `release` environment approved can read that key ([Making a release](#making-a-release)). The sum then ties the package to it. Both together show that the package is the one the release workflow made. They don't show that the compiler is correct.
 - **The compiler is unverified.** It links AnTT and musl and was built without checking proofs ([the README](../../rattle/README.md#bootstrapping)), and nobody has rechecked its backend's proofs for a release with AnTT alone ([the recheck](../../rattle/bootstrap/recheck/README.md)).
 - **`std/` is built without proofs**, so a program built with `--unproved`, as above, has no theorem. A proved build still goes through Bazel in a checkout ([Getting started](../../rattle/README.md#getting-started)), with this compiler at `rattle/build/rattle`.
 - **An older release** is signed by the same key, so someone who controls the download can serve an older version in place of the latest. `--version` names the one you want, and the script then refuses a package whose `VERSION` names another release. `~/.rattle/rattle-x86_64-linux/VERSION` says which one you have.
@@ -102,7 +102,9 @@ A port that ships a package adds one line to the platform table in `install.sh` 
   - No project ran with both compilers, or a project's job broke. Start the release again on the same tag. If a project's job is red, re-running the failed jobs within two days can be enough. A project that could not be fetched leaves its job green, so that re-run would not try it again.
 
   A project that fails at the same step with both compilers does not hold the release. Read the table before you approve.
-- **`sign`** waits for the owner to approve the run. It downloads the same ID, checks the archive against the trial's digest, and checks both tools against their release inputs. It checks the names and modes of all 42 library files. Their contents come from the package build and are covered by the trial digest. The signing job does not rebuild them, and hello world exercises only part of the library. It stops if the tag moved or already has a draft or release. It signs `SHA256SUMS`, installs with the tag's own `install.sh` and uploads the three files to a **draft**. It never runs the installed programs.
+- **`sign`** waits for one of the reviewers to approve the run. It downloads the same ID, checks the archive against the trial's digest, and checks both tools against their release inputs. It checks the names and modes of all 42 library files. Their contents come from the package build and are covered by the trial digest. The signing job does not rebuild them, and hello world exercises only part of the library. It stops if the tag moved or already has a draft or release. It signs `SHA256SUMS`, installs with the tag's own `install.sh` and uploads the three files to a **draft**. It never runs the installed programs.
+
+Version numbers below 1.0 make no compatibility promise: any release may change things. The first test release is `v0.20.0-rc.1`, and the draft's notes say the same.
 
 Publishing the draft is the owner's decision. A published release also gets its entry in [`RELEASE_NOTES.yaml`](../../RELEASE_NOTES.yaml), which holds one for each release tag, by a pull request.
 
@@ -123,7 +125,7 @@ The owner, who has admin access to the repository, sets up the environment and t
 
 1. In the repository's settings, under "Environments", the owner makes the environment `release` and sets its limits **before it holds the secret**:
    - "Deployment branches and tags" is set to "Selected branches and tags", with one rule: ref type "Tag", name pattern `v*`. There is no rule for a branch.
-   - "Required reviewers" is selected, with the owner as the only reviewer. Any one reviewer in that list can approve a run.
+   - "Required reviewers" is selected, with the owner and `papaonlegs`, whom the owner named so that a release does not depend on one person. Any one reviewer in that list can approve a run.
    - "Allow administrators to bypass configured protection rules" is deselected. GitHub selects it by default, and with it an administrator can start a waiting job that nobody approved.
 
    "Save protection rules" saves them. If the environment is already there, the owner checks the same settings: GitHub makes a missing environment, with no limits, the first time a job names it.
@@ -138,9 +140,9 @@ gh api repos/openrattleorg/rattle/environments/release
 gh api repos/openrattleorg/rattle/environments/release/deployment-branch-policies
 ```
 
-The first must show `"can_admins_bypass": false` and a rule of type `required_reviewers` that names only the owner. The second must show one policy: `"name": "v*"` with `"type": "tag"`.
+The first must show `"can_admins_bypass": false` and a rule of type `required_reviewers` that names only the owner and `papaonlegs`. The second must show one policy: `"name": "v*"` with `"type": "tag"`.
 
-**Both limits are required, and they come first.** A run uses the workflow files of its own branch or tag. So anyone who may push a branch can change `release.yml` there, take out its checks or print the secret, or add another workflow that names the environment, and start it. Nothing written in a workflow file protects the key. The environment's limits do: GitHub applies them before a job that names the environment starts, and no workflow file can change them. On a ref that is not a tag `v*`, the tag limit refuses every job that names the environment, so no job on a branch gets the key, whatever its workflow file says. On a tag `v*` it refuses nothing, and such a tag can sit on any commit, so there the approval decides: the owner approves only after seeing, on the run's page, that it is on the tag they pushed and at the commit they tagged, and that `package`, `trial`, `macos` and `outside` all passed. `release.yml`'s own checks of the tag cannot stand in for that: a changed file need not have them. A secret stored before both limits are set can be read by a run on any branch until they are, so a key that was stored early is replaced, not kept. The limits guard the key against people who can push. People with admin access to the repository can change them.
+**Both limits are required, and they come first.** A run uses the workflow files of its own branch or tag. So anyone who may push a branch can change `release.yml` there, take out its checks or print the secret, or add another workflow that names the environment, and start it. Nothing written in a workflow file protects the key. The environment's limits do: GitHub applies them before a job that names the environment starts, and no workflow file can change them. On a ref that is not a tag `v*`, the tag limit refuses every job that names the environment, so no job on a branch gets the key, whatever its workflow file says. On a tag `v*` it refuses nothing, and such a tag can sit on any commit, so there the approval decides: a reviewer approves only after seeing, on the run's page, that it is on the tag the owner pushed and at the commit the owner tagged, and that `package`, `trial`, `macos` and `outside` all passed. `release.yml`'s own checks of the tag cannot stand in for that: a changed file need not have them. A secret stored before both limits are set can be read by a run on any branch until they are, so a key that was stored early is replaced, not kept. The limits guard the key against people who can push. People with admin access to the repository can change them.
 
 **Keep the signing key away from built programs.** Only `sign` names the environment. Both consumers download the same upload by ID with digest verification and accept exactly two regular files. The trial runs on a separate machine after upload, so it cannot rewrite the build folder. Before signing, [verify_package.py](verify_package.py) checks the archive's paths, modes, `VERSION`, library files and license layout, compares the compiler with its digest recorded before the build, compares `cargo-rattle` with a fresh checkout of the tagged commit, and checks the entire archive against the digest recorded before the trial.
 

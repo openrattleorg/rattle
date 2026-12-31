@@ -1,0 +1,253 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::*;
+
+fn node(tag: &str, css: &str, children: Vec<Element>) -> Element {
+    Element::node(Node::new(tag).unwrap().attr("style", css).unwrap().with_children(children).unwrap())
+}
+
+fn page(root: &Element) -> Page<'_> { Page::new(root, Px::whole(100), Px::whole(200)) }
+
+fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect { x: Px::whole(x), y: Px::whole(y), width: Px::whole(width), height: Px::whole(height) }
+}
+
+#[test]
+fn decimals_use_integer_units_and_refuse_exponents() {
+    for (value, units) in [
+        ("100.01", 6400), ("+1.015625", 65), (".015624999", 0), (".015625000", 1),
+        ("-1.03125", -66), ("-.0156250001", -2), ("-0.0000000001", -1),
+        ("33554431.984375", i32::MAX), ("-33554432", i32::MIN),
+    ] {
+        assert_eq!(Px::parse(value), Some(Px::from_units(units)), "{value}");
+    }
+    for value in ["", ".", "1.", "1.e1", "1e1", "1.2.3", " 1", "33554432", "-33554432.1"] {
+        assert_eq!(Px::parse(value), None, "{value}");
+    }
+    assert_eq!(Px::whole(i32::MAX).units(), i32::MAX);
+    let root = node("div", "width:1.e1px", vec![]);
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].value, "1.e1px");
+}
+
+#[test]
+fn the_viewport_keeps_subpixels() {
+    let root = node("div", "", vec![]);
+    let size = Px::from_units(6401);
+    let boxes = layout(&Page::new(&root, size, Px::whole(120))).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).width, size);
+}
+
+#[test]
+fn three_padding_values_reuse_the_right_on_the_left() {
+    let root = node("div", "padding:1px 2px 3px", vec![node("div", "", vec![])]);
+    let boxes = layout(&page(&root)).unwrap();
+    let outer = boxes.find(&[]).unwrap();
+    assert_eq!(boxes.border_box(outer), rect(0, 0, 100, 4));
+    assert_eq!(boxes.content_box(outer), rect(2, 1, 96, 0));
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(2, 1, 96, 0));
+}
+
+#[test]
+fn paths_keep_hidden_and_text_slots_and_follow_explicit_height() {
+    let hidden = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap()
+        .child(Element::text("this subtree contributes no boxes")).unwrap());
+    let root = node("div", "", vec![
+        hidden, Element::text(" \t\n"), node("div", "height: 2px", vec![node("div", "height:10px", vec![])]),
+        node("div", "height:3px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    let outer = boxes.find(&[]).unwrap();
+    let inner = boxes.find(&[2, 0]).unwrap();
+    assert_eq!(boxes.len(), 4);
+    assert_eq!(boxes.parent(outer), None);
+    assert_eq!(boxes.parent(inner), boxes.find(&[2]));
+    assert_eq!(boxes.path(inner), vec![2, 0]);
+    assert_eq!(boxes.border_box(boxes.find(&[3]).unwrap()), rect(0, 2, 100, 3));
+    assert_eq!(boxes.border_box(outer), rect(0, 0, 100, 5));
+    assert_eq!(boxes.find(&[0]), None);
+    assert_eq!(boxes.find(&[1]), None);
+    let hidden_root = node("div", "display:none", vec![Element::text("hidden")]);
+    assert_eq!(layout(&page(&hidden_root)).unwrap().len(), 0);
+}
+
+#[test]
+fn both_edges_are_checked_and_only_the_first_geometry_failure_is_reported() {
+    let right = node("div", "width:1000000px; padding-right:1px", vec![]);
+    let error = layout(&page(&right)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Geometry);
+    assert!(error.diagnostics()[0].value.contains("right="));
+    let bottom = node("div", "", vec![node("div", "", vec![
+        node("div", "height:1000000px", vec![]), node("div", "height:1px", vec![]),
+    ])]);
+    let error = layout(&page(&bottom)).unwrap_err();
+    assert_eq!(error.diagnostics().len(), 1);
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0, 1]));
+    assert_eq!(error.diagnostics()[0].name, "bottom");
+}
+
+#[test]
+fn harmless_metadata_is_accepted_but_class_and_scope_need_a_sheet() {
+    let mut root = Node::new("div").unwrap();
+    for name in ["id", "role", "title", "lang", "type", "tabindex", "href", "for", "alt",
+                 "name", "value", "data-id", "aria-label"] {
+        root = root.attr(name, "example").unwrap();
+    }
+    assert!(layout(&page(&Element::node(root.clone()))).is_ok());
+    let root = Element::node(root.attr("class", "p-4").unwrap().attr("data-scope", "frame").unwrap());
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics().len(), 2);
+    assert_eq!(error.diagnostics()[0].name, "class");
+    assert_eq!(error.diagnostics()[1].name, "data-scope");
+
+    let concealed = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap()
+        .attr("class", "p-4").unwrap().attr("data-scope", "frame").unwrap());
+    assert_eq!(layout(&page(&concealed)).unwrap_err().diagnostics(), error.diagnostics());
+}
+
+#[test]
+fn only_known_block_tags_and_explicit_plain_boxes_are_accepted() {
+    for tag in ["address", "article", "aside", "div", "footer", "header", "main", "nav", "section"] {
+        assert!(layout(&page(&node(tag, "", vec![]))).is_ok(), "{tag}");
+    }
+    for tag in ["a", "span", "test-card"] {
+        assert!(layout(&page(&node(tag, "display:block", vec![]))).is_ok(), "{tag}");
+    }
+    let error = layout(&page(&node("img", "display:block", vec![]))).unwrap_err();
+    assert_eq!(error.diagnostics()[0].value, "img");
+}
+
+#[test]
+fn diagnostics_distinguish_declarations_tags_text_and_viewports() {
+    let root = node("div", "tag:span", vec![node("span", "", vec![]), Element::text("hello")]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics().iter().map(|d: &Diagnostic| d.kind).collect::<Vec<_>>(),
+               vec![Kind::Declaration, Kind::Tag, Kind::Text]);
+    assert_eq!(error.diagnostics()[1].at, At::Node(vec![0]));
+    let error = layout(&Page::new(&root, Px::whole(10), Px::whole(-1))).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Viewport);
+    assert_eq!(error.diagnostics()[0].at, At::Input);
+    assert_eq!(error.diagnostics()[0].name, "height");
+}
+
+#[test]
+fn deep_refusals_keep_only_one_hundred_paths() {
+    let mut root = node("div", "width:2%", vec![]);
+    for _ in 0..25_000 { root = node("div", "width:2%", vec![root]); }
+    let errors = layout(&page(&root)).unwrap_err();
+    // The isolated test measures layout, independently of Element's recursive drop.
+    std::mem::forget(root);
+    assert_eq!(errors.diagnostics().len(), 100);
+    assert_eq!(errors.diagnostics()[99].at, At::Node(vec![0; 99]));
+    assert!(errors.more());
+}
+
+#[test]
+fn nested_anchors_are_refused_even_under_hidden() {
+    let root = node("a", "display:block", vec![node("div", "display:none", vec![
+        node("a", "display:block", vec![]),
+    ])]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Tag);
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0, 0]));
+}
+
+#[test]
+fn paint_declarations_leave_geometry_alone() {
+    let root = node("div", "height: 7px; color: currentcolor; background-color: rgb(25, 35, 45); \
+                            border-top-color: red; border-right-color: lime; border-bottom-color: blue; \
+                            border-left-color: transparent; border-radius: 9px; opacity: .6; cursor: pointer",
+                    vec![]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 7));
+}
+
+#[test]
+fn a_semicolon_inside_parentheses_starts_no_declaration() {
+    for css in ["cursor:url(a;width:5px;color:b)", "color:)(;width:5px", "color:rgb(1,2,3;height:4px"] {
+        let error = layout(&page(&node("div", css, vec![]))).unwrap_err();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Declaration, "{css}");
+    }
+    let root = node("div", "color:rgb(1,2,3);width:5px", vec![]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).width, Px::whole(5));
+}
+
+#[test]
+fn lengths_that_binary64_could_tip_are_refused() {
+    assert_eq!(css_pixels("524288.03125000000001"), None);
+    assert_eq!(css_pixels("524288.03125000000000"), Some(Px::whole(524288)));
+    assert_eq!(css_pixels("131071.99999999"), Some(Px::whole(131072)));
+    // 1 - 2^-25 is the middle between 1 - 2^-24 and 1.
+    assert_eq!(css_pixels("0.9999999701976776123046875"), Some(Px::whole(1)));
+    assert_eq!(css_pixels("0.999999970197677612304"), None);
+    assert_eq!(css_pixels("0.99999997019767761230468751"), None);
+    assert_eq!(css_pixels("0.9999999701"), Some(Px::from_units(63)));
+    assert_eq!(css_pixels("0.9999999702"), Some(Px::whole(1)));
+    assert_eq!(css_pixels("131071.99609375"), Some(Px::whole(131072)));
+    assert_eq!(css_pixels("131071.996093749999"), None);
+    assert_eq!(css_pixels("131071.99609374"), Some(Px::from_units(8_388_607)));
+    let root = node("div", "height:0.999999970197677612304px", vec![]);
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].kind, Kind::Declaration);
+}
+
+#[test]
+fn omitted_markup_cannot_move_boxes_or_apply_css() {
+    let paragraph = Element::node(Node::new("p").unwrap().attr("hidden", "").unwrap()
+        .child(node("div", "height:10px", vec![])).unwrap());
+    let style = node("div", "display:none", vec![Element::node(Node::new("style").unwrap()
+        .child(Element::text("main {height:10px}")).unwrap())]);
+    for (child, path) in [(paragraph, vec![0]), (style, vec![0, 0])] {
+        let root = node("main", "", vec![child]);
+        let error = layout(&page(&root)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Tag);
+        assert_eq!(error.diagnostics()[0].at, At::Node(path));
+    }
+}
+
+#[test]
+fn layout_literals_round_like_browser_pixels() {
+    let root = node("main", "", vec![
+        node("div", "height:0.99999999px", vec![]),
+        node("div", "height:0.99999999px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(2));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()).y, Px::whole(1));
+    let root = node("main", "height:524288.03125px", vec![]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(524288));
+    assert_eq!(css_pixels("524288.09375"), Some(Px::from_units(33_554_440)));
+    assert_eq!(css_pixels("0.01562499999999999999"), Some(Px::from_units(1)));
+}
+
+#[test]
+fn two_value_padding_can_exceed_the_available_width() {
+    let root = node("div", "", vec![node("div", "padding:2px 60px", vec![])]);
+    let boxes = layout(&page(&root)).unwrap();
+    let child = boxes.find(&[0]).unwrap();
+    assert_eq!(boxes.content_box(child), rect(60, 2, 0, 0));
+    assert_eq!(boxes.border_box(child), rect(0, 0, 120, 4));
+}
+
+#[test]
+fn explicit_auto_clears_earlier_sizes_and_units_ignore_case() {
+    let root = node("div", "WIDTH:125PX; HEIGHT:10PX", vec![]);
+    let found = layout(&page(&root)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()), rect(0, 0, 125, 10));
+    let root = node("div", "width:7px; height:3px; width:auto; height:auto",
+                    vec![node("div", "height:5px", vec![])]);
+    let found = layout(&page(&root)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()), rect(0, 0, 100, 5));
+}
+
+#[test]
+fn hidden_modes_and_display_overrides_are_diagnosed() {
+    let root = Element::node(Node::new("div").unwrap().attr("hidden", "until-found").unwrap());
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].kind, Kind::Attribute);
+    let root = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap()
+        .attr("style", "display:block").unwrap());
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].kind, Kind::Declaration);
+}

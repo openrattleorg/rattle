@@ -24,6 +24,7 @@
 //! # }
 //! ```
 
+mod blas;
 mod driver;
 mod memory;
 mod stream;
@@ -31,6 +32,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
+pub use blas::Blas;
 pub use memory::{Buffer, Element, Pinned};
 pub use stream::{Event, Scope, Stream};
 
@@ -42,6 +44,11 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 pub enum Error {
     /// This machine has no CUDA driver.
     NoDriver,
+    /// The optional cuBLAS library could not be loaded.
+    NoBlas,
+    BlasSymbol(&'static str),
+    Blas { call: &'static str, code: i32 },
+    WrongContext,
     /// The driver lacks this function.
     OldDriver(&'static str),
     /// A call of the driver failed, with its `CUresult`.
@@ -61,6 +68,10 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Error::NoBlas => f.write_str("could not load cuBLAS 13 or 12 on Linux"),
+            Error::BlasSymbol(name) => write!(f, "cuBLAS lacks `{name}`"),
+            Error::Blas { call, code } => write!(f, "{call} failed with cuBLAS status {code}"),
+            Error::WrongContext => f.write_str("the matrix belongs to a different CUDA context"),
             Error::NoDriver => f.write_str("no CUDA driver on this machine"),
             Error::OldDriver(name) => write!(f, "the CUDA driver lacks `{name}`"),
             Error::Driver { call, code } => write!(f, "{call} failed with CUDA error {code}"),

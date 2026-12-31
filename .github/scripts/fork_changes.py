@@ -29,9 +29,11 @@ Usage: fork_changes.py UPSTREAM_REV (for example FETCH_HEAD after
        fork_changes.py --tidy
 """
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,15 +50,22 @@ def changed_files(upstream, cwd=ROOT):
     delete/modify conflict it keeps the file upstream modified, so a diff
     against it hides the fork's deletion. Such a tree is refused, not read.
     """
-    tree = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", upstream, "HEAD"],
-                          cwd=cwd, capture_output=True, text=True)
-    if tree.returncode == 1:
-        return None
-    if tree.returncode != 0 or not tree.stdout.split():
-        raise subprocess.CalledProcessError(tree.returncode, tree.args, tree.stdout, tree.stderr)
-    out = subprocess.run(
-        ["git", "diff", "--name-status", "-z", "--no-renames", "--diff-filter=MDT", upstream, tree.stdout.split()[0]],
-        cwd=cwd, check=True, capture_output=True).stdout.decode()
+    objects = subprocess.run(["git", "rev-parse", "--git-path", "objects"], cwd=cwd, check=True, capture_output=True,
+                             text=True).stdout.strip()
+    # The merged tree goes to a folder of its own: land-pr.sh runs this boxed, where the git folder is read-only.
+    with tempfile.TemporaryDirectory(prefix="merged-objects-") as tmp:
+        others = [str(Path(cwd, objects).resolve()), os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")]
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": tmp,
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(filter(None, others))}
+        tree = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", upstream, "HEAD"],
+                              cwd=cwd, env=env, capture_output=True, text=True)
+        if tree.returncode == 1:
+            return None
+        if tree.returncode != 0 or not tree.stdout.split():
+            raise subprocess.CalledProcessError(tree.returncode, tree.args, tree.stdout, tree.stderr)
+        out = subprocess.run(
+            ["git", "diff", "--name-status", "-z", "--no-renames", "--diff-filter=MDT", upstream, tree.stdout.split()[0]],
+            cwd=cwd, env=env, check=True, capture_output=True).stdout.decode()
     fields = [f for f in out.split("\0") if f]
     return {fields[i + 1]: fields[i] for i in range(0, len(fields), 2)}
 

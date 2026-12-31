@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+//! WebKitGTK's custom-scheme request and navigation callbacks.
+
+use super::gtk::{self, Api, Callback, Ptr};
+use super::{Follow, Object, Request, Response, Running, active, callback};
+use std::ffi::{CStr, CString, c_int};
+use std::mem::transmute;
+use std::ptr::{null, null_mut};
+
+/// A page event is held in memory while the program answers it.
+pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
+
+pub(super) unsafe extern "C" fn serve(request: Ptr, _: Ptr) {
+    let Some(api) = gtk::loaded() else { return };
+    if let Some(run) = active() {
+        // SAFETY: WebKit lends request for the callback; the returned view is borrowed.
+        let view = unsafe { (api.request_view)(request) };
+        if !view.is_null() && view == run.view.get() && !run.stopping.get() {
+            let response = callback(&run, empty(500), || answer(&run, request));
+            finish(api, request, &response);
+            run.queue();
+            return;
+        }
+    }
+    finish(api, request, &empty(404));
+}
+
+fn answer(run: &Running, request: Ptr) -> Response {
+    // SAFETY: the request is live during dispatch. Its method and URI are borrowed NUL-terminated
+    // strings for this call. Check NULL and UTF-8 before passing either string to the program.
+    let (method, url) = unsafe {
+        let method = (run.api.request_method)(request);
+        let url = (run.api.request_uri)(request);
+        if method.is_null() || url.is_null() {
+            return empty(400);
+        }
+        (CStr::from_ptr(method), CStr::from_ptr(url))
+    };
+    let (Ok(method), Ok(url)) = (method.to_str(), url.to_str()) else { return empty(400) };
+    let body = match body(run.api, request) {
+        Ok(body) => body,
+        Err(status) => return empty(status),
+    };
+    let Ok(mut program) = run.program.try_borrow_mut() else { return empty(503) };
+    program.serve(run.number.get(), &Request { method, url, body: &body })
+}
+
+fn body(api: &'static Api, request: Ptr) -> Result<Vec<u8>, u16> {
+    // SAFETY: the request is live and get_http_body returns a full reference or NULL.
+    let ptr = unsafe { (api.request_body)(request) };
+    let mut body = Vec::new();
+    if ptr.is_null() {
+        return Ok(body);
+    }
+    let stream = Object { ptr, api };
+    let mut chunk = [0u8; 4096];
+    loop {
+        // SAFETY: stream owns a GInputStream; chunk is writable for the requested size.
+        // NULL means no cancellation and no GError output.
+        let count = unsafe { (api.stream_read)(stream.ptr, chunk.as_mut_ptr().cast(), chunk.len(), null_mut(), null_mut()) };
+        if count == 0 {
+            return Ok(body);
+        }
+        let bytes = chunk.get(..count as usize).ok_or(400u16)?;
+        check_length(body.len(), bytes.len())?;
+        body.extend_from_slice(bytes);
+    }
+}
+
+pub(super) fn check_length(before: usize, received: usize) -> Result<(), u16> {
+    if received > MAX_BODY.saturating_sub(before) { Err(413) } else { Ok(()) }
+}
+
+fn empty(status: u16) -> Response {
+    Response { status, content_type: "text/plain".to_owned(), body: Vec::new() }
+}
+
+fn finish(api: &'static Api, request: Ptr, answer: &Response) {
+    let mime = CString::new(answer.content_type.as_str()).unwrap_or_default();
+    let status = if (100..=599).contains(&answer.status) { answer.status } else { 500 };
+    // SAFETY: request is still live, GBytes copies the slice, and the memory stream refs GBytes.
+    // The response refs the stream, takes the response headers and is itself borrowed by finish.
+    // WebKit copies the MIME string and owns any references it needs after finish returns.
+    unsafe {
+        let bytes = (api.bytes_new)(answer.body.as_ptr().cast(), answer.body.len());
+        let stream = Object { ptr: (api.stream_new)(bytes), api };
+        (api.bytes_unref)(bytes);
+        let response = Object { ptr: (api.response_new)(stream.ptr, answer.body.len() as i64), api };
+        (api.response_status)(response.ptr, status as u32, null());
+        if !mime.as_bytes().is_empty() {
+            (api.response_type)(response.ptr, mime.as_ptr());
+        }
+        let headers = (api.headers_new)(1); // SOUP_MESSAGE_HEADERS_RESPONSE.
+        (api.headers_append)(headers, c"Cache-Control".as_ptr(), c"no-store".as_ptr());
+        (api.response_headers)(response.ptr, headers);
+        (api.request_finish)(request, response.ptr);
+    }
+}
+
+pub(super) fn connect_policy(api: &Api, view: Ptr) {
+    // SAFETY: view is live and decide_policy has the WebKitWebView::decide-policy signal signature.
+    unsafe {
+        (api.connect)(view, c"decide-policy".as_ptr(),
+            transmute::<unsafe extern "C" fn(Ptr, Ptr, c_int, Ptr) -> c_int, Callback>(decide_policy),
+            null_mut(), None, 0);
+    }
+}
+
+const NAVIGATION: c_int = 0;
+const NEW_WINDOW: c_int = 1;
+const RESPONSE: c_int = 2;
+pub(super) const LINK_CLICKED: c_int = 0;
+
+unsafe extern "C" fn decide_policy(view: Ptr, decision: Ptr, kind: c_int, _: Ptr) -> c_int {
+    let Some(api) = gtk::loaded() else { return 0 };
+    let mut use_decision = false;
+    if let Some(run) = active() {
+        if view == run.view.get() && !run.stopping.get() {
+            use_decision = callback(&run, false, || navigation(&run, decision, kind));
+        }
+    }
+    // SAFETY: WebKit lends one undecided WebKitPolicyDecision for this callback.
+    unsafe {
+        if use_decision {
+            (api.policy_use)(decision);
+        } else {
+            (api.policy_ignore)(decision);
+        }
+    }
+    1
+}
+
+fn navigation(run: &Running, decision: Ptr, kind: c_int) -> bool {
+    if kind == RESPONSE {
+        return true;
+    }
+    if kind != NAVIGATION && kind != NEW_WINDOW {
+        return false;
+    }
+    let api = run.api;
+    // SAFETY: these two decision kinds carry a navigation decision. The action, request and
+    // NUL-terminated URI are borrowed from it throughout this callback.
+    unsafe {
+        let action = (api.navigation)(decision);
+        let uri = (api.navigation_uri)((api.navigation_request)(action));
+        if uri.is_null() {
+            return false;
+        }
+        let Ok(url) = CStr::from_ptr(uri).to_str() else { return false };
+        let clicked = clicked((api.navigation_type)(action), (api.user_gesture)(action), (api.redirect)(action));
+        match (run.follow)(url, clicked) {
+            Follow::Here => kind == NAVIGATION,
+            Follow::Outside => {
+                // GIO copies the URI for the async launch. There is no completion callback or user data.
+                (api.launch_uri)(uri, null_mut(), null_mut(), None, null_mut());
+                false
+            }
+            Follow::Refuse => false,
+        }
+    }
+}
+
+pub(super) fn clicked(kind: c_int, gesture: c_int, redirect: c_int) -> bool {
+    kind == LINK_CLICKED && gesture != 0 && redirect == 0
+}

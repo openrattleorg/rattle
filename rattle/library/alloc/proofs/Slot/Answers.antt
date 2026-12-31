@@ -1,0 +1,69 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the tactic leaves of `vec/block.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Answers {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+use Rattle.alloc.crate.needs {𝓁} as needs
+from Rattle.core.specs.Unsafe.Slot use vacant
+from native.List use length, length-eq-zero_iff, lengths, take, take_of_length-le
+from std.List use List, append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Option use Option
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+none_added : {A : Type 0} (slots : List (Option A)) (count : ℕ) → count ≡ 0 → slots ++ vacant count ≡ slots
+none_added slots count none =
+    ap (λ more. slots ++ more) ((length-eq-zero_iff (vacant count)).0 (grind lengths)) ∙ append-nil slots
+
+-- Slots that kept their number, or got the one asked for.
+only_grown : {A : Type 0} (old new : List (Option A)) (capacity : ℕ)
+    → length old ≤ capacity
+    → new ≡ take capacity old ++ vacant (length new - length (take capacity old))
+    → new ≡ old ++ vacant (length new - length old)
+only_grown old new capacity fits is =
+    let all = take_of_length-le old fits in
+    is ∙ λ i. all i ++ vacant (length new - length (all i))
+
+pub vec-block-impl-Slots-T-A-try_grow-closure-1-FnOnce-call_once-returns :
+    needs.vec-block-impl-Slots-T-A-try_grow-closure-1-FnOnce-call_once-returns-goal
+vec-block-impl-Slots-T-A-try_grow-closure-1-FnOnce-call_once-returns _ it =
+    let old = it.args.parameter-1 in
+    let new = it.resized.result in
+    let is = only_grown old new it.args.self.capacity it.requires.lower it.resized.ensures.slots in
+    record { lower = elim it.resized.ensures.size [
+      | inl size ↦ inr (is ∙ ap (λ n. old ++ vacant (n - length old)) size)
+      | inr size ↦ inl (is ∙ none_added old (length new - length old) (omega only size))
+    ] }
+
+pub vec-block-impl-Slots-T-A-try_grow-returns : needs.vec-block-impl-Slots-T-A-try_grow-returns-goal
+vec-block-impl-Slots-T-A-try_grow-returns _ it =
+    let old = it.args.self.old in
+    let same = none_added old (it.args.capacity - length old) in
+    let size = it.capacity.ensures.value in
+    elim it.replace_with.ensures.value.lower [
+      | inl kept ↦ elim it.if-capacity-capacity.branch [
+          | inl way ↦ grind (same, size, ap length kept)
+          | inr way ↦ grind
+        ]
+      | inr grown ↦ elim it.if-capacity-capacity.branch [
+          | inl way ↦ grind
+          | inr way ↦ absurd (grind (lengths, size, ap length grown))
+        ]
+    ]
+
+pub vec-block-impl-Slots-T-A-2-into_vec-into_values-requires :
+    needs.vec-block-impl-Slots-T-A-2-into_vec-into_values-requires-goal
+vec-block-impl-Slots-T-A-2-into_vec-into_values-requires _ it =
+    let new = it.borrow-set_slot_count.new in
+    let added = length new - length it.into_slots-slots.result in
+    let none : added ≡ 0 = grind (it.set_slot_count.ensures.len, ap length it.into_slots-slots.ensures.value) in
+    grind (none_added (take it.args.len it.args.self) added none)
+
+pub vec-block-impl-Slots-T-A-2-into_vec-returns : needs.vec-block-impl-Slots-T-A-2-into_vec-returns-goal
+vec-block-impl-Slots-T-A-2-into_vec-returns _ it =
+    let new = it.borrow-set_slot_count.new in
+    let added = length new - length it.into_slots-slots.result in
+    let none : added ≡ 0 = grind (it.set_slot_count.ensures.len, ap length it.into_slots-slots.ensures.value) in
+    grind (none_added (take it.args.len it.args.self) added none)

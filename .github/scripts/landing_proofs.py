@@ -34,6 +34,10 @@ Usage: landing_proofs.py REPO BRANCH BASE_REV HEAD_REV     (exit 0: free to land
                                                             pull request in $PR_BODY)
        landing_proofs.py due REPO                          (prints crates=... for GITHUB_OUTPUT; HEAD is main's)
 """
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import ast
 import datetime as dt
 import functools

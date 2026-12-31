@@ -102,18 +102,18 @@ fn add(ptx: &str, device: u32, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<
     let gpu = gpu::Gpu::new(device)?;
     let module = gpu.load(ptx)?;
     let (left, right) = (gpu.buffer_from(a)?, gpu.buffer_from(b)?);
-    let sums = gpu.buffer::<f32>(a.len())?;
+    let mut sums = gpu.buffer::<f32>(a.len())?;
     let (before, after) = (gpu.event()?, gpu.event()?);
     let stream = gpu.stream()?;
-    stream.record(&before)?;
-    if let Some(launch) = Launch::over(count, 256) {
-        let arguments = [left.arg(), right.arg(), sums.arg(), Arg::U32(count)];
-        stream.scope(|scope| {
+    stream.scope(|scope| {
+        stream.record(&before)?;
+        if let Some(launch) = Launch::over(count, 256) {
+            let arguments = [scope.input(&left)?, scope.input(&right)?, scope.arg(&mut sums)?, Arg::U32(count)];
             // SAFETY: vector_add reads and writes only the first count elements of these equal-length parts.
-            unsafe { scope.launch(&module, "vector_add", &launch, &arguments) }
-        })?;
-    }
-    stream.record(&after)?;
+            unsafe { scope.launch(&module, "vector_add", &launch, &arguments)? };
+        }
+        stream.record(&after)
+    })?;
     after.synchronize()?;
     sums.read(out)?;
     println!("GPU {device} ({}): {count} sums in {:.3} ms", gpu.name()?, after.since(&before)?);

@@ -13,7 +13,7 @@ executable model and a set of checked examples, not a complete PTX ISA model.
 - 1D grid/block launch structures, overflow-free launch validation and ceiling division matching RFC #74 (`PTXModel/Grid.lean`);
 - traced sequential grid execution (`runGridTraced`) and data-race / bounds checking (`PTXModel/RaceCheck.lean`);
 - an executable co-simulation driver (`ptx-cosim` in `PTXModel/Main.lean`) and Python CUDA Driver API harness (`cosim/run_cosim.py`);
-- a CTA-level model (`PTXModel/Barrier.lean`, checked tests in `PTXModel/BarrierTests.lean`) with `.shared` and `.global` address spaces (`MemSpace`), explicit `AtomMem` (`List UInt32`) atomic counter cells, phase-locked `bar.sync` execution (`runCtaPhased`), barrier-divergence detection (early `ret` vs `bar.sync`, mismatched barrier IDs), phase-scoped data-race detection (`checkPhaseRaceFree`, with pure proofs `ctaConflicts_symm` and `ctaConflicts_irrefl`), scoped `atom.add.u32` (`cta` | `gpu` | `sys`) and launches of several CTAs (`runCtas`) that check whether the scopes fit, and generic power-of-two tree reduction (`reduceSumCtaCode`).
+- a CTA-level model (`PTXModel/Barrier.lean`, checked tests in `PTXModel/BarrierTests.lean`) with `.shared` and `.global` address spaces (`MemSpace`), explicit `AtomMem` (`List UInt32`) atomic counter cells, phase-locked `bar.sync` execution (`runCtaPhased`), barrier-divergence detection (early `ret` vs `bar.sync`, mismatched barrier IDs), phase-scoped data-race detection (`checkPhaseRaceFree`, with pure proofs `ctaConflicts_symm` and `ctaConflicts_irrefl`), scoped atomics on 32-bit integers (`cta` | `gpu` | `sys`) and launches of several CTAs (`runCtas`) that check whether the scopes fit, and generic power-of-two tree reduction (`reduceSumCtaCode`).
 
 The vector-add example stores three contiguous vectors in one memory allocation.
 The tests check the result, out-of-bounds threads, sentinel cells beyond `count`,
@@ -66,6 +66,16 @@ elan run leanprover/lean4:v4.33.1 lake exe ptx-cosim --reduce 4 3f800000,4000000
 `globs` to `#[.one `PTXModel]` so `lake build PTXModel` stays library-clean.
 No `lakefile.lean` changes are needed to add `Barrier.lean` and
 `BarrierTests.lean` because both are imported by `PTXModel.lean`.
+
+## Atomic operations
+
+On a 32-bit integer cell the CTA model has `atom.add.u32`, `atom.exch.b32`, `atom.min` and `atom.max` for `.u32` and
+`.s32`, `atom.and.b32`, `atom.or.b32`, `atom.xor.b32` (`CtaInstr.atomU32`) and `atom.cas.b32` (`CtaInstr.atomCasU32`).
+Each gives back what the cell held before. An operation of 64 bits or on floats is not modeled.
+
+`AtomOp.apply_right_comm` proves that the order of two threads does not change what they leave in a cell, for each of
+them but `exch`. The proof says nothing about compare-and-exchange, nor about the values that the threads get back: both
+depend on the order, and the model runs one order only.
 
 ## Scopes of atomics
 
@@ -155,6 +165,36 @@ Neither kernel has a data race. `PTXModel/EmittedRaceProof.lean` has a theorem f
 `EmittedAccessTrace.lean` says what counts as a conflict and records the loads and stores of a run without changing the
 run. `EmittedConflictTests.lean` and `EmittedRaceTests.lean` have examples of both.
 
+### Kernels whose threads work together
+
+`emitted/group.ptx` has nine kernels of `rattle/tests/ptx/kernels/lib.rt` as `emit_ptx` wrote them, cut out of the
+module with its first lines: `block_sums` adds up each block's numbers in shared memory with `bar.sync`, `atomics_u32`
+has every thread change the same six cells, and `exchanges_u32` counts with compare-and-exchange and passes numbers on
+with exchange. The last two are there for `i32`, `u64` and `i64` too. `PTXModel/EmittedGroup.lean` reads such a text
+and runs it. The threads of all blocks take turns of a chosen length, from either end, and a launch with a data race is
+refused, by the rules of `Barrier.lean`. `PTXModel/EmittedGroupTests.lean` compares the results with plain sums and
+folds, and has launches that must be refused: a missing barrier, a load and a store in place of an atomic operation,
+and too little shared memory.
+
+`block_sums` has a theorem too, of the same name in `PTXModel/EmittedBlockSumsProof.lean`:
+
+> For every memory, every launch whose blocks have a power of two of threads and whose two arrays start at multiples of
+> 4, end below 4 GiB and are apart, and every order of the threads' instructions that the barriers allow: no thread
+> faults, the launch is never stuck and ends after a bounded number of steps, no two accesses are a data race, and once
+> every thread has returned the result has the sum of each block's numbers, wrapping, and no other cell has changed.
+
+`PTXModel/EmittedGroupSteps.lean` says which orders those are: any thread that neither waits nor has returned may do its
+next instruction, and a block goes on when all its threads wait at one barrier. What an instruction does and what a data
+race is are those of the runs. `PTXModel/EmittedBlockSums.lean` has the kernel's instructions, with a `#guard` that they
+are what the reader gets from the file. The theorem is about these steps, not about the program that does the runs.
+
+The other kernels have runs, not theorems, and the model is stricter than PTX in two places. A thread that ends while
+others of its block wait at a barrier is an error, and so is reading shared memory that no thread of the block wrote.
+It is also simpler: memory has one order for all threads, so it can't judge a kernel that uses an atomic operation to
+tell another thread that other cells are ready. An atomic operation without a scope in its name has the scope `.gpu`,
+as the PTX manual says. Two atomic operations of which one has 32 bits and the other 64 are a data race when they have
+a byte in common: PTX lets them fit only when they overlap completely.
+
 `lake` doesn't watch the `.ptx` file, so build from clean after changing it. Nothing yet checks that the files are still
 what `emit_ptx` writes: those kernels are not on `main`.
 
@@ -164,7 +204,8 @@ What the theorems do not say:
 - What each instruction does is written by hand. `add.rn.f32` and `mul.rn.f32` are taken to be Lean's addition and
   multiplication of `Float32`.
 - Memory is one cell of 4 bytes after another, and one instruction happens at a time. PTX's weaker order of memory is
-  not modeled, though no thread reads a cell that another writes.
+  not modeled. In `vector_add` and `saxpy` no thread reads a cell that another writes. In `block_sums` a barrier is
+  always between the two, and is taken to make every write before it visible after it.
 - The addresses of a thread's own memory are taken to be apart from every global address.
 - `ptxas`, the driver, the firmware and the GPU are trusted, as above.
 

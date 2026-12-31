@@ -182,7 +182,7 @@ def event(name, ref="refs/heads/main", number=None, action=None, sha="a" * 40, p
     payload = {"action": action}
     if number is not None:
         payload["pull_request"] = {"number": number}
-    return {"github": {"event_name": name, "ref": ref, "sha": sha, "event": payload},
+    return {"github": {"event_name": name, "ref": ref, "ref_name": ref.rsplit("/", 1)[-1], "sha": sha, "event": payload},
             "inputs": {"pr": pr_input} if pr_input else {}}
 
 
@@ -543,9 +543,9 @@ class Fetches(unittest.TestCase):
 
 
 class PassedBase(unittest.TestCase):
-    # The landing gate is advisory and red on main, so a run whose ci-ok
-    # passed still ends `failure`: the job decides, not the run.
-    JOBS = {1: [{"name": "ci-ok", "conclusion": "success"}, {"name": "landing", "conclusion": "failure"}],
+    # An advisory job can be red on main while ci-ok passed: the job decides, not the run.
+    JOBS = {1: [{"name": "ci-ok", "conclusion": "success"},
+                {"name": "release build (Windows arm64)", "conclusion": "failure"}],
             2: [{"name": "ci-ok", "conclusion": "failure"}]}
 
     def base(self, runs):
@@ -937,6 +937,30 @@ class Workflows(unittest.TestCase):
             # the merge bot needs a finished run of main.
             self.assertEqual(first[0], second[0], name)
             self.assertFalse(first[1], name)
+
+    def test_a_branch_dispatch_does_not_share_main_landing_group(self):
+        text = self.texts["landing.yml"]
+        main = group_of(text, event("push"))[0]
+        branch = group_of(text, event("workflow_dispatch", ref="refs/heads/upstream-sync"))[0]
+        self.assertNotEqual(main, branch)
+
+    def test_a_branch_named_like_a_pull_request_does_not_share_its_landing_group(self):
+        text = self.texts["landing.yml"]
+        pr = group_of(text, pull(7))[0]
+        branch = group_of(text, event("workflow_dispatch", ref="refs/heads/pr-7"))[0]
+        self.assertNotEqual(pr, branch)
+
+    def test_landing_groups_a_pull_request_by_head(self):
+        text = self.texts["landing.yml"]
+        old = group_of(text, event("pull_request", ref="refs/pull/7/merge", number=7, sha="a" * 40))[0]
+        new = group_of(text, event("pull_request", ref="refs/pull/7/merge", number=7, sha="b" * 40))[0]
+        self.assertNotEqual(old, new)
+
+    def test_trusted_base_groups_runs_by_head(self):
+        text = self.texts["trusted-base.yml"]
+        old = group_of(text, event("pull_request", ref="refs/pull/7/merge", number=7, sha="a" * 40))[0]
+        new = group_of(text, event("pull_request", ref="refs/pull/7/merge", number=7, sha="b" * 40))[0]
+        self.assertNotEqual(old, new)
 
     def test_only_main_starts_runs_on_a_push(self):
         for name, on in self.on.items():

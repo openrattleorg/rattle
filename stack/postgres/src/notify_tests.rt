@@ -436,6 +436,91 @@ fn a_listen_from_a_do_block_is_seen_when_the_connection_comes_back_to_the_pool()
 }
 
 #[test]
+fn a_pool_can_skip_the_listening_check_for_a_server_without_pg_listening_channels() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let thread = std::thread::spawn(move || {
+        // One session serves both borrows: the pool never asks for the
+        // channels, so a server that does not have pg_listening_channels is
+        // fine and the connection is reused.
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer = Peer { stream };
+        peer.trust_login();
+        assert_eq!(peer.query(), "SELECT 1");
+        peer.answer("SELECT 1", &[]);
+        assert_eq!(peer.query(), "SELECT 2");
+        peer.answer("SELECT 2", &[]);
+        peer.expect_terminate();
+    });
+    let pool = Pool::new(
+        &Config::new("127.0.0.1", port, "alice"),
+        &options(),
+        &PoolOptions { max_size: 1, checkout_timeout: Duration::from_secs(2), check_listening: false, ..PoolOptions::default() },
+    )
+    .unwrap();
+    {
+        let mut db = pool.get().unwrap();
+        db.query("SELECT 1", &[]).unwrap();
+    }
+    {
+        let mut db = pool.get().unwrap();
+        db.query("SELECT 2", &[]).unwrap();
+    }
+    pool.close();
+    thread.join().expect("the script of the fake server failed");
+}
+
+#[test]
+fn the_listening_check_has_a_short_time_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let thread = std::thread::spawn(move || {
+        // First session: answers the query, then never answers the listening
+        // check. The pool closes it after the short limit instead of waiting
+        // for the connection's full timeout.
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut peer = Peer { stream };
+        peer.trust_login();
+        assert_eq!(peer.query(), "SELECT 1");
+        peer.answer("SELECT 1", &[]);
+        assert_eq!(peer.query(), "SELECT pg_catalog.pg_listening_channels()");
+        // No answer: the check times out. Wait until the client closes.
+        let mut buf = [0u8; 1];
+        let _ = peer.stream.read(&mut buf);
+        // Second session: a fresh connection, proving the first was closed.
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer = Peer { stream };
+        peer.trust_login();
+        assert_eq!(peer.query(), "SELECT 2");
+        peer.answer("SELECT 2", &[]);
+        assert_eq!(peer.query(), "SELECT pg_catalog.pg_listening_channels()");
+        peer.answer_channels(&[]);
+        peer.expect_terminate();
+    });
+    let pool = Pool::new(
+        &Config::new("127.0.0.1", port, "alice"),
+        &Options { timeout: Duration::from_secs(30), cancel_timeout: Duration::from_secs(20), ..options() },
+        &PoolOptions { max_size: 1, checkout_timeout: Duration::from_secs(10), ..PoolOptions::default() },
+    )
+    .unwrap();
+    let mut db = pool.get().unwrap();
+    db.query("SELECT 1", &[]).unwrap();
+    let start = std::time::Instant::now();
+    drop(db); // runs the listener check
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(10), "the listening check waited for the connection timeout: {took:?}");
+    {
+        let mut db = pool.get().unwrap();
+        db.query("SELECT 2", &[]).unwrap();
+    }
+    pool.close();
+    thread.join().expect("the script of the fake server failed");
+}
+
+#[test]
 fn a_server_error_while_waiting_is_drained_to_ready_for_query() {
     let fake = Fake::start(|peer| {
         peer.trust_login();

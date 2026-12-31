@@ -1,0 +1,152 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+use super::{attr, role_attr, with_role};
+use crate::listbox::ListBox;
+use crate::{Key, Reply, Target};
+use ui::a11y::{focus_order, Role};
+
+const CHOICES: [(&str, bool); 5] = [
+    ("Apple", false), ("Avocado", true), ("Banana", false), (" apricot", false), ("Cherry", false),
+];
+
+fn choices() -> ListBox {
+    ListBox::new("fruit", &CHOICES)
+}
+
+fn active(list: &ListBox) -> Option<String> {
+    role_attr(&list.view("Fruit").unwrap(), Role::ListBox, "aria-activedescendant")
+}
+
+#[test]
+fn arrows_home_and_end_move_without_selecting() {
+    let mut list = choices();
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-0"));
+    assert_eq!(list.key(Key::Up, false, false), Reply::focus(Target::Trigger));
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-0"), "no wrap at the start");
+    list.key(Key::Down, false, false);
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-2"), "disabled option skipped");
+    list.key(Key::End, false, false);
+    list.key(Key::Down, false, false);
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-4"), "no wrap at the end");
+    list.key(Key::Home, false, false);
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-0"));
+    assert_eq!(list.key(Key::Tab, false, false), Reply::default(), "Tab leaves");
+    assert_eq!(list.key(Key::BackTab, true, false), Reply::default());
+    assert_eq!(list.key(Key::Right, false, false), Reply::default());
+    assert!(list.selected().is_empty(), "moving focus must not choose");
+}
+
+#[test]
+fn space_and_click_toggle_independent_options() {
+    let mut list = choices();
+    assert_eq!(list.key(Key::Space, false, false).chose, Some(0));
+    assert_eq!(list.click(3), Reply { focus: Some(Target::Trigger), chose: Some(3) });
+    assert_eq!(list.selected(), [0, 3]);
+    assert_eq!(list.key(Key::Space, false, false).chose, Some(3));
+    assert_eq!(list.selected(), [0], "Space toggles off");
+    list.click(0);
+    assert!(list.selected().is_empty(), "a second click toggles off");
+    assert_eq!(list.click(1), Reply::default(), "disabled");
+    assert_eq!(list.click(9), Reply::default(), "no such option");
+    assert!(list.selected().is_empty());
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-0"), "ignored clicks do not move focus");
+}
+
+#[test]
+fn shift_arrows_toggle_the_option_they_move_to() {
+    let mut list = choices();
+    list.key(Key::Space, false, false);
+    assert_eq!(list.key(Key::Down, true, false).chose, Some(2));
+    assert_eq!(list.selected(), [0, 2], "Shift+Down adds the next enabled item");
+    list.key(Key::Down, true, false);
+    assert_eq!(list.selected(), [0, 2, 3]);
+    list.key(Key::Up, true, false);
+    assert_eq!(list.selected(), [0, 3], "Shift+Up toggles the prior selection");
+    list.key(Key::Home, false, false);
+    assert_eq!(list.key(Key::Up, true, false).chose, None, "no new option at the boundary");
+    assert_eq!(list.selected(), [0, 3]);
+    list.key(Key::End, false, false);
+    assert_eq!(list.key(Key::Down, true, false).chose, None);
+    assert_eq!(list.selected(), [0, 3]);
+}
+
+#[test]
+fn control_a_selects_only_enabled_options_and_keeps_focus() {
+    let mut list = choices();
+    list.key(Key::End, false, false);
+    assert_eq!(list.key(Key::Char('a'), false, true), Reply::focus(Target::Trigger));
+    assert_eq!(list.selected(), [0, 2, 3, 4], "disabled option is not selected");
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-4"));
+    list.key(Key::Char('A'), false, true);
+    assert_eq!(list.selected(), [0, 2, 3, 4], "select all is idempotent");
+    assert_eq!(list.key(Key::Char('b'), false, true), Reply::default(), "other control chords do not type ahead");
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-4"));
+}
+
+#[test]
+fn typeahead_finds_the_next_enabled_match_going_round() {
+    let mut list = choices();
+    list.key(Key::Char('a'), false, false);
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-3"), "disabled match skipped and space ignored");
+    list.key(Key::Char('A'), true, false);
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-0"), "case ignored and wraps");
+    assert_eq!(list.key(Key::Char('z'), false, false), Reply::default(), "no match");
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-0"));
+    assert!(list.selected().is_empty());
+}
+
+#[test]
+fn the_list_is_named_multiselectable_and_has_one_tab_stop() {
+    let mut list = choices();
+    list.click(0);
+    list.click(3);
+    let shown = list.view("Fruit").unwrap();
+    let boxes = with_role(&shown, Role::ListBox);
+    assert_eq!(boxes.len(), 1);
+    assert_eq!(boxes[0].name, "Fruit");
+    assert_eq!(role_attr(&shown, Role::ListBox, "aria-multiselectable").as_deref(), Some("true"));
+    let options = with_role(&shown, Role::Option);
+    assert_eq!(options.len(), CHOICES.len());
+    assert_eq!(options.iter().map(|o| o.states.selected).collect::<Vec<_>>(), [Some(true), Some(false), Some(false), Some(true), Some(false)]);
+    assert!(options[1].states.disabled);
+    assert_eq!(role_attr(&shown, Role::ListBox, "aria-activedescendant"), attr(&shown, &options[3].path, "id"));
+    assert_eq!(focus_order(&shown), [boxes[0].path.clone()], "only the list itself takes Tab");
+}
+
+#[test]
+fn entry_uses_the_first_selection_or_the_first_enabled_option() {
+    let mut list = choices();
+    list.click(2);
+    list.click(4);
+    list.leave();
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-2"), "first selection on re-entry");
+    assert_eq!(list.selected(), [2, 4]);
+    list.click(2);
+    list.click(4);
+    list.leave();
+    assert_eq!(active(&list).as_deref(), Some("fruit-option-0"), "first enabled if no selection");
+    assert!(list.selected().is_empty());
+    let leading_disabled = ListBox::new("fruit", &[("Apple", true), ("Banana", false)]);
+    assert_eq!(active(&leading_disabled).as_deref(), Some("fruit-option-1"));
+}
+
+#[test]
+fn empty_and_all_disabled_lists_have_no_active_option() {
+    for options in [&[][..], &[("Apple", true)][..]] {
+        let mut list = ListBox::new("fruit", options);
+        assert_eq!(active(&list), None);
+        assert_eq!(list.key(Key::Down, false, false), Reply::default());
+        assert_eq!(list.key(Key::Space, false, false), Reply::default());
+        assert_eq!(list.key(Key::Char('a'), false, true), Reply::default());
+        assert_eq!(list.click(0), Reply::default());
+        assert!(list.selected().is_empty());
+        let shown = list.view("Fruit").unwrap();
+        assert!(focus_order(&shown).is_empty());
+        for option in with_role(&shown, Role::Option) {
+            assert!(option.states.disabled);
+            assert_eq!(option.states.selected, Some(false));
+        }
+    }
+}

@@ -10,12 +10,13 @@ with it over standard input and output. AnTT files have
 | Feature | Where the answer comes from |
 |---|---|
 | Errors and warnings as you type | A command that you give, such as a step of the `rattle` compiler |
-| Go to definition | The text of the crate, by names and scopes |
+| Go to definition | Names and scopes, with the compiler's choice of method when available |
 | Hover: the declaration and its doc comment | The same |
-| Completion: variables, items, fields, methods, variants, keywords | The same |
-| Find references | The same, over the workspace if the name is public |
+| Completion: variables, items, fields, methods, variants, keywords | Names and scopes |
+| Find references | Names and scopes, over the workspace if the name is public, with the compiler's choice of method when available |
 | Document symbols: fields in their type, methods in their `impl` | The text of the file |
-| Rename | The same as references, and only where no place is in doubt |
+| Workspace symbols: search for a declaration by name | The outlines of the files in the workspace |
+| Rename | Names and scopes, and only where no place is in doubt |
 
 ## Errors
 
@@ -36,7 +37,48 @@ lsp -- rattle mir src/lib.rt --crate-name hello --output {out} --interface /path
 - The command comes from your editor's settings alone. Nothing in a workspace
   can choose what runs, but the command itself reads the workspace's files.
 
-Without a command, everything else still works.
+Without a command, navigation uses names and scopes alone.
+
+## Go to a method
+
+When two types have a method called `len`, the compiler can tell which one
+`x.len()` calls. To use its answer for go to definition, hover and find
+references, run `analysis` as the check command.
+
+```
+lsp -- rattle analysis src/lib.rt --crate-name hello --output {analysis} --interface /path/to/core.interface
+```
+
+The server replaces the argument `{analysis}` with a temporary file name.
+The compiler checks the crate and writes one line per place it can report.
+Each line starts with a kind, a file, a start and an end, separated by tabs.
+Offsets count bytes from zero after any leading UTF-8 byte order mark
+and exclude the end. A `method` line gives
+the span of the call, then the file, start and end of the method's name.
+The server skips unknown kinds and ignores reports larger than 4 MiB.
+
+After a successful check, the server uses these answers to choose among
+the declarations it found itself. An edit in the editor discards them.
+Before using an answer, the server also compares the names and file
+metadata of closed source files under the crate folder with those at the
+start of the check. It cannot detect edits to files outside that folder,
+including files loaded through `--source-folder`. If a tracked file
+changes, the server gives the usual candidates and schedules
+another check. The comparison includes modules in hidden folders, `target`
+and `node_modules`. If a folder cannot be read, a link leads to a source
+or folder, or the walk exceeds 20,000 entries, the server keeps the usual
+candidates. It checks the metadata of closed files over 8 MiB but does
+not search them for declarations.
+
+This covers ordinary calls to methods in the same crate. If a function calls a macro,
+the compiler reports no method targets for that function, even for calls
+outside the expansion. Those calls, calls through traits and calls with
+explicit type arguments can still give several answers.
+
+Find references works from either a method declaration or a call. For
+example, a search for `A::len` leaves out calls known to use `B::len`.
+Calls that the compiler could not distinguish remain possible references.
+Rename still needs to establish every use by name and scope.
 
 ## What it reads
 
@@ -95,17 +137,48 @@ crate after a rename.
 
 ## What it does not know
 
-It has no types. `x.len` therefore leads to every field and method `len` of the
-crate, and completion after `x.` offers those of all types; after `self.` and
+Without a compiler answer, `x.len` leads to every field and method `len` of the
+crate. Completion after `x.` offers those of all types. After `self.` and
 `Self::` only the type's own. Items that a macro writes, names renamed with `as`
 in other files, and lifetime and const parameters are not found. When the crate
 has no such name, the rest of the workspace is searched. The check needs symbolic links,
 so it runs on macOS and Linux only.
 
-For the same reason references show each place that has the name and could mean
-it, which can be too many. Better answers need three things that no step of
-`rattle` prints today: where each name was declared, the type of each
+References show each place that has the name and could mean it, which can be
+too many. Better answers need the declaration of each name, the type of each
 expression, and which name of AnTT each name in a contract or proof stands for.
+
+## Find a symbol in the workspace
+
+`workspace/symbol` searches the first folder the editor opened, including
+unsaved text. Without a folder it returns an empty list. Type the letters
+of a name in order, in either case. For example, `fb` finds `find_book`.
+Exact names come first. The answer has at most 500 entries, even for an
+empty query. Each entry leads to the name. The enclosing symbol helps
+tell methods apart. The server omits that label if it exceeds 1 KiB.
+Exact and partial matches each have a 4 MiB budget for names, URIs and
+labels before JSON encoding.
+
+Search runs in the background on the open documents as they were when
+you asked. The server still handles edits and other requests while it reads
+the folder. Send `$/cancelRequest` to stop a search between files.
+The server accepts up to 16 outstanding searches. Further requests get
+`RequestFailed` (−32803). Cancellation and shutdown answer outstanding
+searches with `RequestCancelled` (−32800).
+
+An unsaved buffer opened through a link inside the folder can supply
+the text of a file found directly by the search. If both are open, the
+direct path wins. Links never add files to the search.
+
+On Unix, the worker caches outlines for up to 512 files of at most
+64 KiB each. It compares inode, change time, modification time and size.
+On other platforms it reads closed files again for each search.
+
+Before reading a closed file or using its cached symbols, the server asks
+the OS for the path of the open file. It skips the file if the path is
+unavailable or differs from the one expected in the folder. On Linux this
+needs `/proc/self/fd`. On Unix the server opens the file in nonblocking
+mode so a named pipe cannot leave it waiting for a writer.
 
 ## Use it in an editor
 
@@ -117,7 +190,9 @@ program, so they belong in your own settings and not in a project's.
 
 [editor/](editor) is an extension without dependencies. It gives `.rt` files
 highlighting, and starts the program for errors, hover, go to definition,
-find references and completion. To try the unpublished extension, run:
+find references, completion, rename and workspace symbol search (Go to Symbol
+in Workspace). Open a folder containing a `.rt` file to search before opening
+the file itself. To try the unpublished extension, run:
 
 ```
 code --extensionDevelopmentPath=/path/to/rattle/stack/lsp/editor /path/to/project

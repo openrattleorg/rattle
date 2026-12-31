@@ -17,11 +17,18 @@ const read = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, name), "u
 
 // An event of the editor: `on` adds a listener, `fire` calls each.
 function event() {
-    const listeners = [];
-    return {on: (listener) => (listeners.push(listener), {dispose() {}}), fire: (what) => listeners.map((it) => it(what))};
+    const listeners = new Set();
+    return {
+        on(listener) {
+            listeners.add(listener);
+            return {dispose: () => listeners.delete(listener)};
+        },
+        fire: (what) => [...listeners].map((it) => it(what)),
+    };
 }
 
 async function session(port) {
+    assert(read("package.json").activationEvents.includes("workspaceContains:**/*.rt"));
     const seen = {errors: [], problems: new Map(), log: "", providers: {}, commands: {}};
     const events = Object.fromEntries(["ChangeConfiguration", "ChangeWorkspaceFolders", "GrantWorkspaceTrust",
         "OpenTextDocument", "ChangeTextDocument", "SaveTextDocument", "CloseTextDocument"].map((name) => [name, event()]));
@@ -47,10 +54,15 @@ async function session(port) {
                 clear: () => seen.problems.clear(),
             }),
             registerDocumentSymbolProvider: record("symbols"),
+            registerWorkspaceSymbolProvider(provider) {
+                seen.providers.workspace = provider;
+                return {dispose() {}};
+            },
             registerHoverProvider: record("hover"),
             registerDefinitionProvider: record("definition"),
             registerReferenceProvider: record("references"),
             registerCompletionItemProvider: record("completion"),
+            registerRenameProvider: record("rename"),
         },
         workspace: {
             isTrusted: false,
@@ -73,12 +85,17 @@ async function session(port) {
         Range: plain("line", "character", "endLine", "endCharacter"),
         Location: plain("uri", "range"),
         DocumentSymbol: plain("name", "detail", "kind", "range", "selectionRange"),
+        SymbolInformation: plain("name", "kind", "containerName", "location"),
         Hover: plain("contents"),
         MarkdownString: plain("value"),
         CompletionItem: plain("label", "kind"),
         CompletionList: plain("items", "isIncomplete"),
         Diagnostic: plain("range", "message", "severity"),
         DiagnosticRelatedInformation: plain("location", "message"),
+        WorkspaceEdit: class {
+            constructor() { this.edits = []; }
+            replace(file, where, newText) { this.edits.push({uri: file.toString(), range: Object.values(where), newText}); }
+        },
     };
     const load = Module._load;
     Module._load = (name, ...rest) => name === "vscode" ? vscode : load(name, ...rest);
@@ -99,11 +116,13 @@ async function session(port) {
         events.ChangeTextDocument.fire({document});
     };
     const at = {line: 2, character: 10};
-    const {hover, definition, references, completion} = {
+    const {hover, definition, references, completion, prepareRename, rename} = {
         hover: () => seen.providers.hover.provideHover(document, at),
         definition: () => seen.providers.definition.provideDefinition(document, at),
         references: (includeDeclaration) => seen.providers.references.provideReferences(document, at, {includeDeclaration}),
         completion: () => seen.providers.completion.provideCompletionItems(document, at),
+        prepareRename: (pos = at) => seen.providers.rename.prepareRename(document, pos),
+        rename: (newName, pos = at) => seen.providers.rename.provideRenameEdits(document, pos, newName),
     };
 
     // With no program there is only highlighting, and no complaint.
@@ -111,6 +130,11 @@ async function session(port) {
     await extension.activate({subscriptions: []});
     assert.match(seen.log, /rattle-lsp\.path is empty/);
     assert.equal(await hover(), null);
+    assert.equal(await prepareRename(), null);
+    assert.equal(await rename("run"), null);
+    const token = {isCancellationRequested: false, onCancellationRequested: event().on};
+    const search = (query) => seen.providers.workspace.provideWorkspaceSymbols(query, token);
+    assert.equal(await search("go"), null);
     // The program is not started in a workspace that is not trusted.
     fs.writeFileSync("bridge", `#!/usr/bin/env node
         const it = require("node:net").connect(${port}, "127.0.0.1");
@@ -135,6 +159,27 @@ async function session(port) {
     ];
     assert.deepEqual((await references(false)).map(plainly), calls);
     assert.deepEqual((await references(true)).map(plainly), [place, ...calls]);
+    assert.deepEqual(Object.values(await prepareRename()), [2, 9, 2, 11]);
+    assert.deepEqual((await rename("run")).edits, [place, ...calls].map((it) => ({...it, newText: "run"})));
+    await assert.rejects(() => rename("f"), /already/);
+    await assert.rejects(() => prepareRename({line: 0, character: 0}), /.+/);
+    const savedDocuments = vscode.workspace.textDocuments;
+    let reads = 0;
+    Object.defineProperty(vscode.workspace, "textDocuments", {
+        configurable: true,
+        get: () => ++reads === 1
+            ? [document, other]
+            : [{...document, version: document.version + 1}, other],
+    });
+    try {
+        await assert.rejects(() => rename("run"), /changed/);
+    } finally {
+        Object.defineProperty(vscode.workspace, "textDocuments", {
+            configurable: true,
+            writable: true,
+            value: savedDocuments,
+        });
+    }
     assert.deepEqual(seen.completion, [".", ":"]);
     const offered = await completion();
     assert.equal(offered.isIncomplete, false);
@@ -158,8 +203,34 @@ async function session(port) {
     assert.deepEqual(outline.map(tree), [["P", 22, [["x", 7, []]]], ["impl P", 18, [["f", 5, []]]]]);
     assert.deepEqual(Object.values(outline[0].range), [0, 0, 0, 18]);
     assert.deepEqual(Object.values(outline[0].selectionRange), [0, 7, 0, 8]);
+    const [method] = await search("F");
+    assert.deepEqual([method.name, method.kind, method.containerName], ["f", 5, "impl P"]);
+    assert.deepEqual(plainly(method.location), {...place, range: [1, 12, 1, 13]});
+    const [onDisk] = await search("g");
+    assert.equal(onDisk.name, "g");
+    assert.deepEqual(plainly(onDisk.location), {uri: pathToFileURL(more).href, range: [0, 3, 0, 4]});
+    // The result may already be on the way when the editor cancels.
+    const pending = search("g");
+    token.isCancellationRequested = true;
+    assert.equal(await pending, null);
+    token.isCancellationRequested = false;
+    // Forward cancellation with the request's id, and stop listening once it ends.
+    const {Client} = require("./client.js");
+    const send = Client.prototype.send, sent = [], cancel = event();
+    Client.prototype.send = function(message) {
+        sent.push(message);
+        send.call(this, message);
+    };
+    const request = seen.providers.workspace.provideWorkspaceSymbols("g", {onCancellationRequested: cancel.on});
+    cancel.fire();
+    assert.deepEqual(sent[1], {method: "$/cancelRequest", params: {id: sent[0].id}});
+    await request;
+    cancel.fire();
+    assert.equal(sent.length, 2);
+    Client.prototype.send = send;
     type("");
     assert.deepEqual(await symbols(), []);
+    assert.deepEqual(await search("F"), []);
 
     // A restart gives the new server the text in the editor, not the one on the disk.
     type("\n\nfn new() { new(); }");

@@ -1,400 +1,458 @@
--- Copyright 2026 Anthropic PBC
+-- Copyright 2026 Open Rattle contributors
 -- SPDX-License-Identifier: Apache-2.0
 
--- What owning or sharing `Slots<T>` gives.
-mod Laws {𝓁} where
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.alloc.specs.Heap use block
-from Rattle.alloc.specs.Lemmas.Blocks {𝓁} use
-    allocation_defining, allocation_span, allocation_subtype
-from Rattle.alloc.specs.Slots {𝓁} use IsBlock, definition, shared_slots, start_of
-from Rattle.alloc.specs.Vec use HasNoRoom, IsCapacity, allocation_if_any, contents
+-- Opening and closing `Slots<T, A>`, by value, through a `&mut` and through a `&`.
+from RattleGenerated.Prelude use ThisTarget
+mod Laws {𝓁} ⦃this_target : ThisTarget⦄ where
+from native.List use get_elem?, length-map, map-take, take, take_of_length-le
+from std.List use map, map-append, ◌++◌
+from Rattle.core.specs.Unsafe.Slot use vacant
+from Rattle.core.specs.Unsafe.Slot.Owning use decode
+from Rattle.core.specs.Lemmas.Unsafe.Memory.Slots {𝓁} use decoded_vacant
+from Rattle.alloc.crate.proofs.Vec.Lent {𝓁} use buffered_bounds
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Values use FieldValues
+from RattleSep.Places.Fields {𝓁} use get_field, points_field, set_field
+from RattleSep.Typing use field_values
+from RattleSpecs.Proofs.SepQuantifiers use picking
+from RattleAssertions.Assertion {𝓁} use ◌-∗◌
+from RattleAssertions.Shares use Share
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+use Rattle.alloc.contracts {𝓁} as contracts
+from Rattle.alloc.crate.proofs.Vec.Casting {𝓁} use resize_slots, resized
+from Rattle.alloc.crate.proofs.Vec.Lent {𝓁} use buffer_close, buffer_open, buffered, held, vacated
+from Rattle.alloc.crate.proofs.Vec.Reborrowing {𝓁} use lend_elements, quarter
+from Rattle.alloc.crate.proofs.Vec.Sharing {𝓁} use OwnsBuffer, seen_shorter, seen_twice, share_owner
+use Rattle.alloc.mir as mir
+from Rattle.alloc.specs.Lemmas.Vectors {𝓁} use
+    for_subtypes, held_defining, held_subtype, vec_arguments
+from Rattle.alloc.specs.Slots {𝓁} use block, block_type, definition
+from Rattle.alloc.specs.Vec use fields
 use Rattle.alloc.types {𝓁} as types
-from Rattle.core.specs.Lemmas.Unsafe.Memory {𝓁} use rooms, values_defining, values_subtype
-from Rattle.core.specs.Lemmas.Unsafe.Memory.Slots {𝓁} use
-    AllFull, AreSlots, MayBeSlots, Slot, blanks_length, for_subtype, full, full_in, full_out,
-    fulls_in, fulls_out, rooms_in, rooms_out, slot_meaning, slot_type
-from Rattle.core.specs.Unsafe.Memory use IsAddressable, align_of, element, size_of, values_at
-from Rattle.core.specs.Sequences.Slice use AreParts
-from Rattle.core.specs.Unsafe.Slot.Owning use if_full
-use Rattle.core.types {𝓁} as core
+use Rattle.core.contracts {𝓁} as core
+use Rattle.core.types {𝓁} as core_types
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use life_below
+from Rattle.core.specs.Lemmas.Unsafe.Memory.Slots {𝓁} use MayBeSlots, Slot, slot_type
+from Rattle.core.specs.Lemmas.Written use fact_among
+from Rattle.core.specs.Sequences.Slice use borrowed_values_at
+from Rattle.core.specs.Unsafe.Allocator.Trait use Members, life_of
+from Rattle.core.specs.Unsafe.Memory use IsSize
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
-from RattleAssertions.Derived {𝓁} use Update
-from RattleAssertions.Quantifiers use truth
+from RattleAssertions.Quantifiers use exists, given
 from RattleAssertions.Shares use whole
-from RattleDenotation.Coroutine use inside
-from RattleDescriptions.DataType {𝓁} use fixed_in, parameters_in
+from RattleDescriptions.DataType {𝓁} use fixed_in, parameter_in
 from RattleDescriptions.Derived {𝓁} use arguments_of
-from RattleLanguage.Layout use Layout
-from RattleLanguage.Layout.Scalars use unit_layout
-from RattleLanguage.Options use repeat
-from RattleLanguage.Target use address_space
-from RattleLanguage.Types use Concrete
-from RattleLanguage.Value use Pointer, Value, fits, ptr
+from RattleDescriptions.Use {𝓁} use Basics, Use, UsesHold, mir_type
+from RattleLanguage.Types use Concrete, Declarations, instance_of, to_args
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr
 from RattleOwnership.Alive {𝓁} use alive
-from RattleOwnership.Formula {𝓁} use Definition, fown, fpoints, fshared, ◌⋆◌
-from RattleOwnership.Formula.Forms {𝓁} use flent_place, fplace
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut
+from RattleOwnership.Formula {𝓁} use Definition, by_value
 from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
-from RattleOwnership.Meaning {𝓁} use defining, mean, own, shared
-from RattleOwnership.Model use Model, left_of, listed, nil, number, pair, unlisted
+from RattleOwnership.Meaning {𝓁} use defining, mean, own, place, shared
+from RattleOwnership.Model use Model, listed, unlisted
 from RattleOwnership.Name {𝓁} use
-    Name, Subtype, arg_0, args, concrete_of, fixed, item, nothing, sub_args, sub_fixed, sub_item,
+    Name, Subtype, arg_0, args, concrete_of, item, nothing, sub_args, sub_fixed, sub_item,
     sub_nothing
+from RattleOwnership.Observations.Observing use observed
+from RattleOwnership.Place {𝓁} use points, remainder
+from RattleOwnership.Proofs.Lifetime use ⊑_trans
+from RattleOwnership.References use as_long_as, mut_name, mut_now, reference
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
-from RattleOwnership.Stored.Meaning {𝓁} use or_no_type
 from RattleOwnership.Stored.Setting {𝓁} use Defines, included
-from RattleOwnership.Stored.World {𝓁} use world, ◌⇛◌
-from RattleOwnership.Tokens use Token
-from RattleOwnership.Values use
-    a_usize, layout_for, layout_if_any, or_else, slice_length, slice_value, type_size
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token, halved
+from RattleOwnership.Values use IsPlace, IsVariant, a_usize, field_pointer, pointer_of
 from RattleSep.Obtaining use learn
-from RattleSep.Places.Arrays {𝓁} use element_aligned
+from RattleSep.Place {𝓁} use fields_at
+from RattleSep.Places.Fields {𝓁} use fields_points, points_fields
 from RattleSep.Places.Laws {𝓁} use points_place
-from RattleSep.Script {𝓁} use both_twice
-from RattleSpecs.Proofs.SepAssertion {𝓁} use
-    add_emp, along, assoc, assoc', comm, forget, itself, mono, second, ◌⨾◌
-from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right
+from RattleSep.Places.Offsets {𝓁} use first_field
+from RattleSep.Places.Typing use declared_variants, the_variant
+from RattleSep.Statements.Scalars use usize_type
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, assoc', first, itself, mono, same, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
-from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give
-from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
-from RattleTriples.Locations use offset_by
-from RattleTypes.Builtin.Shared {𝓁} use
-    borrow_peek, both_included, freeze_bytes, lent_place, place_lent, read_close, read_open,
-    readable
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleStatements.Goal {𝓁} use Budget
+from RattleTypes.Alive {𝓁} use alive_split
+from RattleTypes.Builtin.Mutable {𝓁} use mut_in, mut_open, mut_out, mut_shape, opened_mut
+from RattleTypes.Builtin.Owned {𝓁} use place_in
+from RattleTypes.Builtin.Shared {𝓁} use readable, some_twice
 from RattleTypes.Name {𝓁} use same_concrete
-from RattleTypes.Rules.Borrows {𝓁} use
-    borrow_close, borrow_iff, borrow_open, borrow_split, fractured_included, fractured_twice
-from RattleTypes.Rules.Ownership {𝓁} use
-    Shares, look, pack, share, share_lent, shared_included, shared_subtype, shared_twice, unpack
-from RattleTypes.Setting {𝓁} use borrow
-from RattleTypes.Slice.Elements {𝓁} use
-    listed_length, places, places_join, places_split, shared_places, unlisted_listed
-from native.List use drop, length, length-append, length-map, take, take-append-drop
-from std.List use List, [], map, ◌++◌, ◌∷◌
-from std.Option use Option, none, some
+from RattleTypes.Rules.Ownership {𝓁} use Shares, look, pack, subtype, unpack
+from RattleTypes.Slice.Elements {𝓁} use unlisted_listed
+from RattleTyping.Givens use find_use, key_of_use
+from RattleTyping.Givens {𝓁} use use_among
+from native.List use length
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-abbrev pub Slots : Name → Name
-Slots = types.vec-block-Slots-name
+-- As the compiler names it. Its arguments are those of a vector.
+abbrev pub slots_meaning : Declarations → (arguments : Name) → Definition
+slots_meaning D a =
+    let parameter = parameter_in types.vec-block-Slots-head a in
+    let it = core.alloc-allocator-Allocator-kept_in Model (parameter 2) in
+    definition ⦃D = D⦄ (fixed_in a).self it.heap it.Extra (parameter 0) (parameter 1)
+
+abbrev pub slots_name : Concrete → Members {𝓁} → (T A : Name) → Name
+slots_name c X T A = item c types.vec-block-Slots-head.id (vec_arguments c X T A)
+
+abbrev pub slots_of : (element alloc witness : Concrete) → Concrete
+slots_of t a w = instance_of types.vec-block-Slots-head.id (to_args [ t, a, w ])
 
 pub sub_slot : {U T : Name} → Subtype U T → Subtype (Slot U) (Slot T)
 sub_slot {U} {T} below =
     let At = λ (c : Concrete).
-      item (slot_type c) core.slot-Slot-head.id
+      item (slot_type c) core_types.slot-Slot-head.id
         (args (arg_0 (arguments_of (Slot (item c 0 nothing)))) (args T nothing)) in
     subst (λ c. Subtype (Slot U) (At c)) (same_concrete below)
       (sub_item (sub_args sub_fixed (sub_args below sub_nothing)))
 
+pub decoded_resized_all : {A : Type 0} (f : Ends → Model → A) (π : Ends) (slots : List Model) (count : ℕ)
+    → map (decode f π) (resized slots count)
+      ≡ take count (map (decode f π) slots) ++ vacant (count - length slots)
+decoded_resized_all f π slots count =
+    let g = decode f π in
+    map-append g (take count slots) _
+    ∙ λ i. map-take g count slots i ++ decoded_vacant f π (count - length slots) i
+
+pub decoded_resized : {A : Type 0} (f : Ends → Model → A) (π : Ends) (slots : List Model) (count : ℕ)
+    → length slots ≤ count
+    → map (decode f π) (resized slots count)
+      ≡ map (decode f π) slots ++ vacant (count - length slots)
+decoded_resized f π slots count fits =
+    let whole = map (decode f π) slots in
+    let front = take_of_length-le whole (omega (length-map slots (decode f π), fits)) in
+    decoded_resized_all f π slots count ∙ λ i. front i ++ vacant (count - length slots)
+
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
-  abbrev pub slots_meaning : Name → Definition
-  slots_meaning a =
-      definition (fixed_in a).self ((parameters_in types.vec-block-Slots-head a).type 0)
+  abbrev pub block_fields : List Concrete
+  block_fields = [ reference, usize_type ]
 
-  abbrev pub block_at : Name → Model → Value → Assertion
-  block_at T m v = mean ((definition (concrete_of (Slots T)) T).owned m v)
+  pub record IsLaidOut (c slot alloc : Concrete) : Type 0 where
+    pub outer : IsVariant c false 0 [ block_type slot, alloc ]
+    pub inner : IsVariant (block_type slot) false 0 block_fields
+    pub at_start : {p : Pointer} → IsPlace c p → field_pointer c 0 0 p ≡ p
 
-  right_below : {U T : Name} (p : Pointer) (capacity : ℕ)
-      → Subtype U T
-      → mean (allocation_if_any U p capacity) ⊢ mean (allocation_if_any T p capacity)
-  right_below {U} {T} p capacity below =
-      either
-        (along (λ c. truth (HasNoRoom (item c 0 T) p capacity)) (same_concrete below) ⨾ on_left _)
-        (allocation_subtype p capacity below ⨾ on_right _)
+  -- What a proof has from its uses.
+  pub record OpensSlots (c : Concrete) (X : Members {𝓁}) (T A : Name) : Type (𝓁 + 1) where
+    pub defined : Defines types.vec-block-Slots-head.id (slots_meaning S.declarations)
+    pub layout : IsLaidOut c (concrete_of (Slot T)) (concrete_of A)
 
-  block_below : {U T : Name} (m : Model) (v : Value) → Subtype U T → block_at U m v ⊢ block_at T m v
-  block_below m v below = for_each λ facts.
-      mono (values_subtype _ (unlisted m) (sub_slot below)) (right_below _ _ below)
-      ⨾ give (subst (λ c. IsBlock (slot_type c) c m v) (same_concrete below) facts)
+  pub opened_by : (X : Members {𝓁}) (T A : Name) (witness : Concrete)
+      → Defines types.vec-block-Slots-head.id (slots_meaning S.declarations)
+      → S.declarations.types types.vec-block-Slots-head.id ≡ some mir.vec-block-Slots
+      → S.declarations.types types.vec-block-Block-head.id ≡ some mir.vec-block-Block
+      → OpensSlots (slots_of (concrete_of T) (concrete_of A) witness) X T A
+  opened_by X T A witness defined is_slots is_block =
+      let slot = concrete_of (Slot T) in
+      let variants =
+        declared_variants {variants = [ [ block_type slot, concrete_of A ] ]} is_slots
+          (to_args [ concrete_of T, concrete_of A, witness ]) refl in
+      record {
+        defined = defined;
+        layout = record {
+          outer = the_variant variants 0 refl;
+          inner =
+              the_variant
+                (declared_variants {variants = [ block_fields ]} is_block (to_args [ slot ]) refl) 0
+                refl;
+          at_start = λ {p} is_place. first_field is_place.has_layout variants is_slots refl p;
+        };
+      }
 
-  block_defined : (T : Name) (m : Model) (v : Value)
-      → block_at T m v ⊢ defining ((definition (concrete_of (Slots T)) T).owned m v)
-  block_defined T m v = for_each λ facts.
-      mono (values_defining (Slot T) _ (unlisted m))
-        (either (on_left _) (allocation_defining T _ _ ⨾ on_right _))
-      ⨾ give facts
+  -- The equations are `refl`.
+  pub opening :
+      (G : Basics) (B : Budget) (used : List Use) (uses : UsesHold G B.callees used) (X : Members {𝓁})
+      (T A : Name) (witness : Concrete)
+      → let IsUsed = λ (it : Use). find_use (key_of_use it) used ≡ some it in
+        IsUsed contracts.vec-block-Slots-ownership
+        → IsUsed (mir_type types.vec-block-Slots-head.id mir.vec-block-Slots)
+        → IsUsed (mir_type types.vec-block-Block-head.id mir.vec-block-Block)
+        → OpensSlots (slots_of (concrete_of T) (concrete_of A) witness) X T A
+  opening G B used uses X T A witness = λ owns outer inner.
+      let has = use_among G B.callees used uses in
+      let fact = fact_among G B.callees used uses in
+      opened_by X T A witness (has contracts.vec-block-Slots-ownership owns)
+        (fact (mir_type _ mir.vec-block-Slots) outer) (fact (mir_type _ mir.vec-block-Block) inner)
 
-  slots_vary : (own_part T : Name) (m : Model) (v : Value) (b : Name)
-      → Subtype b (args (fixed own_part) (args T nothing))
-      → mean ((slots_meaning b).owned m v) ⊢ block_at T m v
-  slots_vary _ _ m v _ (sub_args sub_fixed (sub_args below sub_nothing)) = block_below m v below
-
-  -- With no slots, their type may have no layout.
-  abbrev pub IfAny : Name → (count : ℕ) → Type (𝓁 + 1)
-  IfAny T count = 0 < count → AreSlots T
-
-  same_size : {T : Name} (count : ℕ) → IfAny T count → count * size_of (Slot T) ≡ count * size_of T
-  same_size zero _ = omega
-  same_size (suc count) it = ap (λ size. suc count * size) (it omega).laid.size
-
-  slot_aligned : {T : Name} (address : ℕ)
+  -- Empties the slots after `count`, or adds empty ones.
+  pub resize_held : (X : Members {𝓁}) (T A : Name) (a : Model) (p : Pointer) (capacity count : ℕ)
+      (slots : List Model) (τ : Token)
+      → τ.lifetime ⊑ life_of A
       → MayBeSlots T
-      → address % align_of T ≡ 0
-      → address % align_of (Slot T) ≡ 0
-  unfolding layout_for
-  slot_aligned {T} address slots aligned = by_layout _ refl
-    where
-      by_layout : (found : Option Layout)
-          → layout_if_any (concrete_of (Slot T)) ≡ found
-          → address % align_of (Slot T) ≡ 0
-      by_layout (some _) e =
-          let it = slots (record { found = e ∙ ap (λ it. some (or_else unit_layout it)) (sym e) }) in
-          ap (λ a. address % a) it.laid.align ∙ aligned
-      by_layout none e =
-          let by_one : address % 1 ≡ 0 = omega in
-          ap (λ it. address % (or_else unit_layout it).align) e ∙ by_one
+      → count ≤ capacity
+      → held X (Slot T) A a p capacity slots ∗ alive τ
+        ⇛ given (length slots ≤ capacity)
+            (held X (Slot T) A a p capacity (resized slots count) ∗ alive τ)
+  resize_held X T A a p capacity count slots τ inside are_slots fits = by do
+    begin [ "held", "alive" ]
+    update [ "held", "alive" ] [ "contents", "vacated" ]
+        (buffer_open X (Slot T) A a p capacity τ emp slots inside)
+    bounds ← learn [ "contents" ] (buffered_bounds (Slot T) p capacity slots)
+    have [ "contents" ] [ "contents" ] (resize_slots T p capacity count slots are_slots fits)
+    update [ "contents", "vacated" ] [ "held", "alive" ]
+        (buffer_close X (Slot T) A a p capacity τ (resized slots count))
+    finish [ "held", "alive" ] (give bounds.0)
 
-  pub any_rooms : {T : Name} (p : Pointer) (ms : List Model)
-      → IfAny T (length ms)
-      → places (Slot T) p ms ⊢ rooms T p (length ms)
-  any_rooms _ [] _ = itself
-  any_rooms p (m ∷ rest) it = rooms_out (it grind) p (m ∷ rest)
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ {c : Concrete} {X : Members {𝓁}} {T A : Name}
+    (sees : OpensSlots c X T A) where
+  abbrev pub Slots : Name
+  Slots = slots_name c X T A
 
-  any_fulls : {T : Name} (p : Pointer) (ms : List Model)
-      → IfAny T (length ms)
-      → AllFull ms
-      → places (Slot T) p ms ⊢ places T p (map left_of ms)
-  any_fulls _ [] _ _ = itself
-  any_fulls p (m ∷ rest) it are_full = fulls_out (it grind) p (m ∷ rest) are_full
+  abbrev meaning : Definition
+  meaning = definition c X.heap X.Extra T A
 
-  any_vacant : {T : Name} (p : Pointer) (count : ℕ)
-      → IfAny T count
-      → rooms T p count ⊢ places (Slot T) p (repeat count nil)
-  any_vacant _ zero _ = itself
-  any_vacant p (suc count) it = rooms_in (it omega) p (suc count)
+  abbrev slot : Concrete
+  slot = concrete_of (Slot T)
 
-  pub block_vacated : {T : Name} (m : Model) (v : Value)
-      → MayBeSlots T
-      → block_at T m v ⊢ block_at T (listed (repeat (length (unlisted m)) nil)) v
-  block_vacated {T} m v slots = for_each λ facts.
-      let count = length (unlisted m) in
-      let if_any : IfAny T count = λ any. slots (facts.0 (omega only (any, (facts.1).1))) in
-      mono
-        (any_rooms (start_of v) (unlisted m) if_any
-          ⨾ any_vacant (start_of v) count if_any
-          ⨾ along (places (Slot T) (start_of v)) (sym (unlisted_listed (repeat count nil))))
-        itself
-      ⨾ give (facts.0, listed_length _ (blanks_length count nil ∙ (facts.1).1), facts.2)
+  abbrev pub slots_value : (start : Pointer) (capacity : ℕ) (alloc : Value) → Value
+  slots_value start capacity = fields c (block slot start capacity)
 
-  pub block_parts : {T : Name} (m : Model) (v : Value)
-      → MayBeSlots T
-      → block_at T m v ⊢ truth (
-          (length (unlisted m) ≡ slice_length v) × AreParts (Slot T) (start_of v) (length (unlisted m)))
-  block_parts {T} m v slots = for_each λ facts.
-      second _
-      ⨾ either (for_each λ it. give (it.1).1) (allocation_span T (start_of v) (slice_length v))
-      ⨾ for_each λ span.
-        let total : length (unlisted m) * size_of (Slot T) ≡ slice_length v * size_of T =
-          ap (λ count. count * size_of (Slot T)) (facts.1).1
-          ∙ same_size (slice_length v) λ has_room. slots (facts.0 has_room) in
-        give ((facts.1).1,
-          (span.not_null, slot_aligned (start_of v).address slots span.aligned,
-            omega only (span.in_space, total), omega only ((facts.2).1, total)))
+  -- ---- An owner
 
-  mod _ (T : Name) (size : ℕ) where
-    abbrev each_shared : Lifetime → Pointer → List Model → Assertion
-    each_shared κ p ms = mean (shared_slots T size κ p ms)
+  pub slots_pack : (m a : Model) (start : Pointer) (alloc : Value)
+      → let slots = unlisted m in
+        own A a alloc ∗ held X (Slot T) A a start (length slots) slots
+        ⊢ own Slots m (slots_value start (length slots) alloc)
+  slots_pack m a start alloc =
+      let slots = unlisted m in
+      let v = slots_value start (length slots) alloc in
+      choosing _ (start, a, alloc, refl)
+        (mono itself (held_defining X (Slot T) A a start (length slots) slots))
+      ⨾ same (defining (meaning.owned m v))
+      ⨾ pack m v sees.defined c (vec_arguments c X T A)
 
-    each_twice : (κ : Lifetime) (p : Pointer) (ms : List Model)
-        → each_shared κ p ms ⊢ each_shared κ p ms ∗ each_shared κ p ms
-    each_twice _ _ [] = add_emp
-    each_twice κ p (pair m _ ∷ rest) =
-        both_twice (shared_twice T κ m p) (each_twice κ (offset_by p size) rest)
-    each_twice κ p (number _ ∷ rest) = both_twice add_emp (each_twice κ (offset_by p size) rest)
+  pub slots_in : (a : Model) (start : Pointer) (capacity : ℕ) (slots : List Model) (alloc : Value)
+      → capacity ≡ length slots
+      → own A a alloc ∗ held X (Slot T) A a start capacity slots
+        ⊢ own Slots (listed slots) (slots_value start capacity alloc)
+  slots_in a start capacity slots alloc is_length =
+      let e = unlisted_listed slots in
+      let long = is_length ∙ ap length (sym e) in
+      mono itself (along (λ n. held X (Slot T) A a start n slots) long
+        ⨾ along (held X (Slot T) A a start (length (unlisted (listed slots)))) (sym e))
+      ⨾ slots_pack (listed slots) a start alloc
+      ⨾ along (λ n. own Slots (listed slots) (slots_value start n alloc)) (sym long)
 
-  each_shorter : {U T : Name} (size : ℕ) (κ β : Lifetime) → Subtype U T
-      → (p : Pointer) (ms : List Model)
-      → included κ β ∗ each_shared U size β p ms ⊢ each_shared T size κ p ms
-  each_shorter _ _ _ _ _ [] = forget
-  each_shorter {U} size κ β below p (pair m _ ∷ rest) =
-      both_included κ β _ _ (shared_included U κ β m p ⨾ shared_subtype κ m p below)
-        (each_shorter size κ β below (offset_by p size) rest)
-  each_shorter size κ β below p (number _ ∷ rest) =
-      both_included κ β emp _ forget (each_shorter size κ β below (offset_by p size) rest)
+  pub slots_out : (m : Model) (v : Value) → own Slots m v ⊢ mean (meaning.owned m v)
+  slots_out m v = unpack _ _ _ sees.defined (vec_arguments c X T A) (
+      for_subtypes (λ b. mean ((slots_meaning S.declarations b).owned m v) ⊢ mean (meaning.owned m v)) c
+        X T A
+        λ U B s t. for_each λ z.
+          let slots = unlisted m in
+          choosing _ (z.0, z.1, z.2,
+              ap (λ d. fields c (block (slot_type d) z.0 (length slots)) z.2) (sym (same_concrete s)) ∙ z.3)
+            (mono (subtype z.1 (by_value z.2) t)
+              (held_subtype X (Slot T) A z.1 z.0 (length slots) slots (sub_slot s) t)))
 
-  mod _ {T : Name} (W : Assertion) where
-    share_one : {β : Lifetime} (it : AreSlots T) (σ : Token) → σ.lifetime ⊑ β
-        → (p : Pointer) (m : Model)
-        → Update (world W) (borrow β (fplace (Slot T) m p) ∗ alive σ)
-            (mean (if_full m λ value. fshared T β value p) ∗ alive σ)
-    share_one _ _ _ _ (number _) = entailed (mono forget itself)
-    share_one {β} it σ lasts p (pair m r) = by do
-      begin [ "both" ]
-      update [ "both" ] [ "borrow", "alive" ] (
-          borrow_iff W σ (fplace (Slot T) (pair m r) p) (flent_place T whole m p) lasts
-            (full_out it m r p ⨾ place_lent m p T) (lent_place m p T ⨾ full_in it m r p))
-      update [ "borrow" ] [ "shared" ] (share W β T whole m p)
-      finish [ "shared", "alive" ] itself
+  -- ---- A place
 
-    share_each : {β : Lifetime} (σ : Token) → σ.lifetime ⊑ β
-        → (p : Pointer) (ms : List Model)
-        → IfAny T (length ms)
-        → Update (world W) (borrow β (values_at (Slot T) p ms) ∗ alive σ)
-            (each_shared T (size_of (Slot T)) β p ms ∗ alive σ)
-    share_each _ _ _ [] _ = entailed (mono forget itself)
-    share_each σ lasts p (m ∷ rest) if_any = by do
-      let it = if_any grind
-      let next = offset_by p (size_of (Slot T))
-      begin [ "both" ]
-      update [ "both" ] [ "first", "rest", "alive" ]
-          (borrow_split W σ (fplace (Slot T) m p) (values_at (Slot T) next rest) lasts)
-      update [ "first", "alive" ] [ "first", "alive" ] (share_one it σ lasts p m)
-      update [ "rest", "alive" ] [ "rest", "alive" ] (share_each σ lasts next rest λ _. it)
-      finish [ "first", "rest", "alive" ] (assoc' _ _ _)
+  abbrev pub alloc_at : Pointer → Pointer
+  alloc_at = field_pointer c 0 1
 
-    pub as_shared_slots : Defines core.slot-Slot-head.id slot_meaning
-        → (κ : Lifetime) (p : Pointer) (ms : List Model)
-        → p.address % align_of (Slot T) ≡ 0
-        → IsAddressable (element (Slot T) p (length ms))
-        → Update (world W) (mean (shared_slots T (size_of (Slot T)) κ p ms))
-            (shared_places (Slot T) κ p ms)
-    as_shared_slots _ _ _ [] _ _ = entailed itself
-    as_shared_slots defined κ p (m ∷ rest) aligned has_end = by do
-      begin [ "first", "rest" ]
-      let size = size_of (Slot T)
-      let ends : p.address + size + length rest * size < address_space S.declarations.target =
-          grind only has_end
-      let once : size ≡ 1 * size = omega only
-      update [ "first" ] [ "first" ] (
-          share_lent W (Slot T) κ m p (ap (or_no_type (arguments_of (Slot T))) defined.is)
-            (record { aligned = aligned; in_space = λ _. omega only ends }))
-      update [ "rest" ] [ "rest" ] (
-          as_shared_slots defined κ (offset_by p size) rest
-            (ap (λ n. (p.address + n) % align_of (Slot T)) once
-              ∙ element_aligned S.valid_target (concrete_of (Slot T)) p.address aligned 1)
-            ends)
-      finish [ "first", "rest" ] itself
+  -- The block's two fields, and then its padding.
+  abbrev pub block_at : Pointer → (start : Pointer) (capacity : ℕ) → Assertion
+  block_at p start capacity =
+      fields_at (block_type slot) whole p 0 block_fields (ptr start, (a_usize capacity, tt))
 
-  mod _ (defined : Defines types.vec-block-Slots-head.id slots_meaning) (T : Name) where
-    abbrev self : Concrete
-    self = concrete_of (Slots T)
+  -- The allocator, and the padding.
+  abbrev pub after_block : (a : Model) → Pointer → Assertion
+  after_block a p = place A a (alloc_at p) ∗ given (IsPlace c p) (remainder c whole p 0)
 
-    pub slots_in : (m : Model) (v : Value) → block_at T m v ⊢ own (Slots T) m v
-    slots_in m v = block_defined T m v ⨾ pack m v defined self (arguments_of (Slots T))
+  take_apart : (m : Model) (p : Pointer)
+      → let slots = unlisted m in
+        place Slots m p
+        ⊢ exists λ (z : Pointer × Model).
+          block_at p z.0 (length slots)
+          ∗ after_block z.1 p
+          ∗ held X (Slot T) A z.1 z.0 (length slots) slots
+  take_apart m p = for_each λ v. by do
+    let count = length (unlisted m)
+    from [ "place", "slots" ]
+    z ← obtain "slots" (slots_out m v)
+    let it = block slot z.0 count
+    is_place ← learn [ "place" ] (points_place _ _ _ _)
+    have [ "slots" ] [ "alloc", "held" ] itself
+    have [ "place" ] [ "block", "cell", "padding" ] (
+        along (points c whole p) (sym z.3)
+        ⨾ points_fields whole p sees.layout.outer (it, (z.2, tt)))
+    have [ "block" ] [ "block" ] (
+        along (λ r. points (block_type slot) whole r it) (sees.layout.at_start is_place)
+        ⨾ points_fields whole p sees.layout.inner (ptr z.0, (a_usize count, tt)))
+    have [ "cell", "alloc", "padding" ] [ "rest" ]
+        (assoc' _ _ _ ⨾ mono (place_in z.1 (alloc_at p) z.2 A) (give is_place))
+    exact [ "block", "rest", "held" ] (choosing _ (z.0, z.1) itself)
 
-    pub slots_out : (m : Model) (v : Value) → own (Slots T) m v ⊢ block_at T m v
-    slots_out m v = unpack self m v defined (arguments_of (Slots T)) (slots_vary _ T m v)
+  put_together : (a : Model) (p start : Pointer) (capacity : ℕ) (slots : List Model)
+      → capacity ≡ length slots
+      → block_at p start capacity ∗ after_block a p ∗ held X (Slot T) A a start capacity slots
+        ⊢ place Slots (listed slots) p
+  put_together a p start capacity slots is_length = by do
+    from [ "block", "rest", "held" ]
+    let it = block slot start capacity
+    have [ "rest" ] [ "alloc", "padding" ] itself
+    is_place ← obtain "padding" itself
+    alloc ← obtain "alloc" itself
+    have [ "alloc" ] [ "cell", "alloc" ] itself
+    have [ "block" ] [ "block" ] (
+        fields_points whole p sees.layout.inner (ptr start, (a_usize capacity, tt))
+        ⨾ along (λ r. points (block_type slot) whole r it) (sym (sees.layout.at_start is_place)))
+    have [ "block", "cell", "padding" ] [ "place" ]
+        (fields_points whole p sees.layout.outer (it, (alloc, tt)))
+    exact [ "place", "alloc", "held" ]
+        (mono itself (slots_in a start capacity slots alloc is_length) ⨾ place_in _ p _ Slots)
 
-    abbrev pub slots_view : Lifetime → Model → Pointer → Assertion
-    slots_view κ m p = mean ((definition self T).lent κ m p)
+  -- ---- A `&mut`
 
-    slots_share : MayBeSlots T
-        → (ϝ κ : Lifetime) (m : Model) (p : Pointer) (b : Name) (β : Lifetime)
-        → Subtype b (arguments_of (Slots T))
-        → Shares (item self types.vec-block-Slots-head.id b) (slots_meaning b) ϝ κ β m p
-            (slots_view κ m p)
-    slots_share slots ϝ κ m p _ β (sub_args sub_fixed (sub_args {a = U} below sub_nothing)) =
-        let b = args (arg_0 (arguments_of (Slots T))) (args U nothing) in
-        let It = item self types.vec-block-Slots-head.id b in
-        let ms = unlisted m in
-        record {
-          begins = λ r W σ lasts _. by do
-            begin [ "both" ]
-            update [ "both" ] [ "all" ] (freeze_bytes W σ It r m p lasts)
-            v ← obtain "all" itself
-            typed ← obtain "all" itself
-            have [ "all" ] [ "bytes", "copy", "borrow", "alive" ]
-                (mono (fractured_twice _ _) itself ⨾ assoc _ _ _)
-            update [ "copy", "alive" ] [ "copy" ] (read_open W σ self p v lasts)
-            q ← obtain "copy" itself
-            is_place ← learn [ "copy" ] (second _ ⨾ points_place self q p v)
-            update [ "copy" ] [ "alive" ] (read_close W β σ (fpoints self q p v))
-            let out = unpack self m v defined b (slots_vary _ U m v)
-            let Values = values_at (Slot U) (start_of v) ms
-            let Right = allocation_if_any U (start_of v) (slice_length v)
-            update [ "borrow", "alive" ] [ "opened", "value" ] (borrow_open W σ (fown It m v) lasts)
-            facts ← learn [ "value" ] (out ⨾ for_each λ h. forget ⨾ give h)
-            parts ← learn [ "value" ] (out ⨾ block_parts m v (for_subtype below slots))
-            update [ "opened", "value" ] [ "borrow" ] (borrow_close W β σ (fown It m v))
-            update [ "borrow" ] [ "borrow" ] (
-                borrow_iff W σ (fown It m v) (Values ⋆ Right) lasts (out ⨾ for_each λ _. itself)
-                  (give facts ⨾ block_defined U m v ⨾ pack m v defined self b))
-            update [ "borrow" ] [ "values", "_", "alive" ] (borrow_split W σ Values Right lasts)
-            update [ "values", "alive" ] [ "values", "alive" ]
-                (share_each W σ lasts (start_of v) ms λ some_slot.
-                  for_subtype below slots (facts.0 (omega only (some_slot, parts.0))))
-            finish [ "bytes", "values", "alive" ]
-                (assoc' _ _ _ ⨾ mono (choosing _ (v, typed, is_place, parts.0, parts.1) itself) itself);
-          begins_pinned = tt;
-          twice = for_each λ z.
-              both_twice (fractured_twice _ _) (each_twice U _ β (start_of z.0) ms)
-              ⨾ mono (choosing _ z itself) (choosing _ z itself);
-          shortens = comm _ _ ⨾ for_each_beside _ _ λ z.
-              choosing _
-                (z.0, z.1, z.2, z.3,
-                  subst (λ c. AreParts {𝓁} (item (slot_type c) 0 nothing) (start_of z.0) (length ms))
-                    (same_concrete below) z.4)
-                (comm _ _
-                  ⨾ both_included κ β _ _ (fractured_included κ β _) (
-                      each_shorter (size_of (Slot U)) κ β below (start_of z.0) ms
-                      ⨾ along (λ c. each_shared T (type_size (slot_type c)) κ (start_of z.0) ms)
-                          (same_concrete below)));
-        }
+  mod _ ⦃B : HasBuiltins⦄ (κ : Lifetime) (τ : Token) where
+    abbrev pub opened_slots : (γ : ℕ) (p : Pointer) → Pointer × Model → List Model → Assertion
+    opened_slots γ p z slots =
+        (opened_mut κ Slots γ (ptr p) (halved τ)
+          ∗ after_block z.1 p
+          ∗ vacated X (Slot T) A z.1 z.0 (length slots) (quarter τ))
+        ∗ alive (quarter τ)
+        ∗ buffered (Slot T) z.0 (length slots) slots
+        ∗ block_at p z.0 (length slots)
 
-    pub look_block : {κ : Lifetime} (τ : Token) (m : Model) (p : Pointer)
-        → MayBeSlots T
+    pub open_slots : (m : Model) (v : Value)
         → τ.lifetime ⊑ κ
-        → shared (Slots T) κ m p ∗ alive τ ⇛ slots_view κ m p ∗ alive τ
-    look_block {κ} τ m p slots lasts =
-        look self τ m p _ defined (arguments_of (Slots T)) lasts
-          (slots_share slots τ.lifetime κ m p)
+        → τ.lifetime ⊑ life_of A
+        → own (Mut κ Slots) m v ∗ alive τ
+          ⇛ given
+              (IsPlace c (pointer_of v))
+              (exists λ z. opened_slots (mut_name m) (pointer_of v) z (unlisted (mut_now m)))
+    open_slots m v lasts inside = by do
+      let p = pointer_of v
+      let slots = unlisted (mut_now m)
+      begin [ "self", "alive" ]
+      is_mut ← learn [ "self" ] (mut_shape κ Slots m v)
+      have [ "self" ] [ "self" ] (
+          mut_out κ Slots m v
+          ⨾ mut_in κ Slots m (ptr p)
+          ⨾ along (λ n. own (Mut κ Slots) n (ptr p)) is_mut)
+      have [ "alive" ] [ "half", "spare", "alive" ]
+          (alive_split τ ⨾ mono itself (alive_split (halved τ)))
+      update [ "self", "half" ] [ "opened", "place" ]
+          (mut_open emp (halved τ) Slots (mut_name m) (mut_now m) (ptr p) lasts)
+      is_place ← learn [ "place" ] (for_each λ _. first _ ⨾ points_place _ _ _ _)
+      z ← obtain "place" (take_apart (mut_now m) p)
+      have [ "place" ] [ "block", "rest", "held" ] itself
+      update [ "held", "spare" ] [ "contents", "vacated" ]
+          (buffer_open X (Slot T) A z.1 z.0 (length slots) (quarter τ) emp slots inside)
+      have [ "opened", "rest", "vacated" ] [ "opened" ] itself
+      finish [ "opened", "alive", "contents", "block" ] (choosing _ z itself ⨾ give is_place)
 
-  -- ---- A vector's contents
+    -- The reference becomes one to all of the slots.
+    pub lend_slots : (γ : ℕ) (p : Pointer) (z : Pointer × Model) (slots : List Model)
+        → τ.lifetime ⊑ κ
+        → κ ⊑ life_of A
+        → opened_slots γ p z slots
+          ⇛ (exists λ ε.
+              mean (borrowed_values_at (Slot T) κ ε z.0 slots)
+              ∗ observed λ π. π γ ≡ listed (unlisted (as_long_as (listed slots) (π ε))))
+            ∗ alive τ
+    lend_slots γ p z slots =
+        let count = length slots in
+        lend_elements X (Slot T) A Slots κ τ γ p (z.0, count, z.1) (block_at p z.0 count)
+          (after_block z.1 p) slots (put_together z.1 p z.0 count)
 
-  abbrev pub padded : List Model → (capacity : ℕ) → List Model
-  padded models capacity = map full models ++ repeat (capacity - length models) nil
+  -- ---- A `&`
 
-  pub padded_length : (models : List Model) (capacity : ℕ)
-      → length models ≤ capacity
-      → length (padded models capacity) ≡ capacity
-  padded_length models capacity fits =
-      let spare = capacity - length models in
-      omega only (fits, length-append (map full models) (repeat spare nil), length-map models full,
-        blanks_length spare nil)
+  abbrev pub slots_view : Lifetime → Model → Pointer → Assertion
+  slots_view κ m p = mean (meaning.lent κ m p)
 
-  pub contents_block : {T : Name} (c : Concrete) (p : Pointer) (capacity : ℕ) (models : List Model)
-      → AreSlots T
-      → mean (contents T p capacity models)
-        ⊢ block_at T (listed (padded models capacity)) (slice_value c (ptr p) (a_usize capacity))
-  contents_block {T} c p capacity models it = for_each λ facts.
-      let spare = capacity - length models in
-      let after : element T p (length models) ≡ element (Slot T) p (length (map full models)) =
-        λ i. offset_by p (sym (length-map models full) i * sym it.laid.size i) in
-      assoc' _ _ _
-      ⨾ mono
-          (mono (fulls_in it p models)
-              (rooms_in it _ spare ⨾ along (λ q. places (Slot T) q (repeat spare nil)) after)
-            ⨾ places_join (Slot T) p (map full models) (repeat spare nil)
-            ⨾ along (places (Slot T) p) (sym (unlisted_listed (padded models capacity))))
-          itself
-      ⨾ give (λ _. it.laid.outer, listed_length _ (padded_length models capacity facts.0), facts.1)
+  owns_buffer : (m : Model)
+      → OwnsBuffer (block_type slot) X (Slot T) A Slots (unlisted m) m
+          (λ capacity. capacity ≡ length (unlisted m)) (block slot)
+  owns_buffer m =
+      let slots = unlisted m in
+      record {
+        outer = sees.layout.outer;
+        at_start = sees.layout.at_start;
+        out = λ v.
+            slots_out m v ⨾ for_each λ z. choosing _ (z.0, length slots, z.1, z.2, refl, z.3) itself;
+        into = λ a start capacity alloc e.
+            mono itself (along (λ n. held X (Slot T) A a start n slots) e)
+            ⨾ slots_pack m a start alloc
+            ⨾ along (λ n. own Slots m (slots_value start n alloc)) (sym e);
+      }
 
-  pub block_contents : {T : Name} (m : Model) (v : Value) (len : ℕ)
-      → MayBeSlots T
-      → len ≤ length (unlisted m)
-      → AllFull (take len (unlisted m))
-      → block_at T m v
-        ⊢ mean (contents T (start_of v) (slice_length v) (map left_of (take len (unlisted m))))
-  block_contents {T} m v len slots inside are_full = for_each λ facts.
-      let p = start_of v in
-      let front = take len (unlisted m) in
-      let rear = drop len (unlisted m) in
-      let kept = length (map left_of front) in
-      let total = sym (length-append front rear) ∙ ap length (take-append-drop len (unlisted m)) in
-      let among : (count : ℕ) → count ≤ length front + length rear → IfAny T count =
-        λ _ within any. slots (facts.0 (omega only (within, any, total, (facts.1).1))) in
-      let after : element (Slot T) p (length front) ≡ element T p kept = ap (offset_by p) (
-        same_size (length front) (among (length front) omega)
-        ∙ ap (λ count. count * size_of T) (sym (length-map front left_of))) in
-      let spare : length rear ≡ slice_length v - kept =
-        omega only (total, (facts.1).1, length-map front left_of) in
-      mono
-        (along (places (Slot T) p) (sym (take-append-drop len (unlisted m)))
-          ⨾ places_split (Slot T) p front rear
-          ⨾ mono (any_fulls p front (among (length front) omega) are_full) (
-              along (λ q. places (Slot T) q rear) after
-              ⨾ any_rooms _ rear (among (length rear) omega)
-              ⨾ along (rooms T (element T p kept)) spare))
-        itself
-      ⨾ assoc _ _ _
-      ⨾ give (omega only (total, (facts.1).1, length-map front left_of), facts.2)
+  -- One field of a readable block, and the way back.
+  abbrev pub block_field : Share → Pointer → (index : ℕ) → Concrete → Value → Assertion
+  block_field q p index d = points d q (field_pointer (block_type slot) 0 index p)
+
+  pub one_field : {d : Concrete} (q : Share) (p start : Pointer) (capacity index : ℕ)
+      → get_elem? block_fields index ≡ some d
+      → let all = points (block_type slot) q p in
+        let parts : FieldValues block_fields = (ptr start, (a_usize capacity, tt)) in
+        let v = get_field block_fields parts index in
+        all (block slot start capacity)
+        ⊢ block_field q p index d v
+          ∗ (block_field q p index d v
+              -∗ all (
+                  aggregate (block_type slot) 0
+                    (field_values block_fields (set_field block_fields parts index v))))
+  one_field q p start capacity index found =
+      points_field q p sees.layout.inner (ptr start, (a_usize capacity, tt)) index found
+      ⨾ mono itself (picking _ _)
+
+  slots_share : (ϝ κ β : Lifetime) (m : Model) (p : Pointer) (Q : Assertion)
+      → ϝ ⊑ life_of A
+      → included κ β ∗ slots_view β m p ⊢ Q
+      → Shares Slots meaning ϝ κ β m p Q
+  slots_share ϝ κ β m p Q in_life shortens =
+      let slots = unlisted m in
+      record {
+        begins = λ r G σ lasts caller. by do
+          begin [ "both" ]
+          update [ "both" ] [ "seen", "alive" ] (
+              share_owner _ X (Slot T) A Slots _ m _ _ (owns_buffer m) β p r G σ lasts
+                (⊑_trans caller in_life))
+          z ← obtain "seen" itself
+          have [ "seen" ] [ "block", "others" ] itself
+          have [ "block" ] [ "block" ]
+              (along (λ n. readable (block_type slot) β p (block slot z.0 n)) z.3)
+          finish [ "block", "others", "alive" ] (
+              assoc' _ _ _ ⨾ mono (choosing _ (z.0, z.2, z.5, subst IsSize z.3 z.6) itself) itself);
+        begins_pinned = tt;
+        twice = some_twice λ z. seen_twice _ _ (Slot T) A β z.1 p _ z.0 slots;
+        shortens = shortens;
+      }
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ {c : Concrete} {X : Members {𝓁}} {T A : Name}
+    (sees : OpensSlots c X T A) where
+  pub look_slots : {κ : Lifetime} (τ : Token) (m : Model) (p : Pointer)
+      → τ.lifetime ⊑ κ
+      → τ.lifetime ⊑ life_of A
+      → shared (Slots sees) κ m p ∗ alive τ ⇛ slots_view sees κ m p ∗ alive τ
+  look_slots {κ} τ m p lasts inside =
+      let slots = unlisted m in
+      look _ _ _ _ _ sees.defined (vec_arguments c X T A) lasts λ b β.
+        for_subtypes
+          (λ a.
+            Shares (item c types.vec-block-Slots-head.id a) (slots_meaning S.declarations a) τ.lifetime κ
+              β m p (slots_view sees κ m p))
+          c X T A
+          (λ U B s t.
+            let below : OpensSlots c X U B = record {
+              defined = sees.defined;
+              layout =
+                  subst (IsLaidOut c (concrete_of (Slot U))) (sym (same_concrete t))
+                    (subst (λ d. IsLaidOut c (slot_type d) (concrete_of A)) (sym (same_concrete s))
+                      sees.layout);
+            } in
+            slots_share below τ.lifetime κ β m p (slots_view sees κ m p) (⊑_trans inside (life_below B A t)) (
+              by do
+                from [ "included", "seen" ]
+                z ← obtain "seen" itself
+                exact [ "included", "seen" ] (
+                    seen_shorter block_type (λ d. block d z.0 (length slots)) κ β z.1 p _ z.0 slots
+                      (sub_slot s) t
+                    ⨾ choosing _ z itself)))
+          b

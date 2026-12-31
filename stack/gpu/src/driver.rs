@@ -45,6 +45,7 @@ mod platform {
     // Rattle links libdl into the host image. rustc takes the library name here.
     #[cfg_attr(not(target_env = ""), link(name = "dl"))]
     unsafe extern "C" {
+        pub(super) fn dlclose(library: *mut c_void) -> c_int;
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
     }
@@ -52,8 +53,12 @@ mod platform {
     const RTLD_NOW: c_int = 2;
 
     pub fn open() -> Option<*mut c_void> {
+        open_named(c"libcuda.so.1")
+    }
+
+    pub(super) fn open_named(name: &std::ffi::CStr) -> Option<*mut c_void> {
         // SAFETY: the name ends in 0.
-        let library = unsafe { dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW) };
+        let library = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
         (!library.is_null()).then_some(library)
     }
 
@@ -83,6 +88,58 @@ mod platform {
     }
 }
 
+/// One reference to the optional Linux cuBLAS library.
+pub(crate) struct BlasLibrary {
+    /// From `open_named`, or null in a stub.
+    library: Handle,
+    find: unsafe fn(Handle, &str) -> Handle,
+}
+
+/// # Safety
+///
+/// `library` is from `open_named`.
+unsafe fn find(library: Handle, name: &str) -> Handle {
+    // SAFETY: as the caller says, and the name ends in 0.
+    unsafe { platform::symbol(library, &format!("{name}\0")) }
+}
+
+impl BlasLibrary {
+    #[cfg(target_os = "linux")]
+    pub fn open() -> Result<Self, Error> {
+        platform::open_named(c"libcublas.so.13")
+            .or_else(|| platform::open_named(c"libcublas.so.12"))
+            .map(|library| Self { library, find })
+            .ok_or(Error::NoBlas)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn open() -> Result<Self, Error> {
+        Err(Error::NoBlas)
+    }
+
+    #[cfg(test)]
+    /// Each non-null address must point to a function with that cuBLAS export's ABI.
+    pub unsafe fn stub(find: unsafe fn(Handle, &str) -> Handle) -> Self {
+        Self { library: std::ptr::null_mut(), find }
+    }
+
+    pub fn symbol(&self, name: &'static str) -> Result<Handle, Error> {
+        // SAFETY: the library is live, or null for a stub, which doesn't use it.
+        let address = unsafe { (self.find)(self.library, name) };
+        if address.is_null() { Err(Error::BlasSymbol(name)) } else { Ok(address) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BlasLibrary {
+    fn drop(&mut self) {
+        if !self.library.is_null() {
+            // SAFETY: this is the one reference returned by open_named.
+            unsafe { platform::dlclose(self.library) };
+        }
+    }
+}
+
 macro_rules! api {
     ($($field:ident = $symbol:literal ($($argument:ty),*);)*) => {
         pub struct Api {
@@ -90,6 +147,15 @@ macro_rules! api {
         }
 
         impl Api {
+            // Keep the test driver's signatures in step with the real ones.
+            #[cfg(test)]
+            pub fn stub() -> Api {
+                $(unsafe extern "system" fn $field($(_: $argument),*) -> c_int {
+                    crate::tests::driver_status($symbol)
+                })*
+                Api { $($field,)* }
+            }
+
             /// The driver's functions. The library stays loaded until the process ends, so they stay good.
             pub fn load() -> Result<Api, Error> {
                 let library = platform::open().ok_or(Error::NoDriver)?;

@@ -12,8 +12,8 @@ use limits::CompilationConfig;
 use mir::{Declaration, Generics, List, Repr, Term, TermBuf, TypeDefinition, VariantBuf};
 use std::collections::HashSet;
 use types::{
-    Definition, FloatTy, Footprint, Head, IntTy, Item, ItemKind, Items, Origin, Scalar, Table, Ty,
-    Variant,
+    Definition, FloatTy, Footprint, Head, IntTy, Item, ItemKind, Items, LangItem, Origin, Scalar,
+    Table, Ty, Variant,
 };
 
 /// Those of one crate's view that have been met, which are good until an item changes. Their
@@ -22,6 +22,8 @@ use types::{
 pub struct SimpleTypes {
     declared: ItemMap,
     seen: HashSet<ItemId>,
+    /// `core`'s type for a field that `packed` moves.
+    moved: Option<ItemId>,
 }
 
 /// A declaration that lacks only its orders.
@@ -46,6 +48,7 @@ impl SimpleTypes {
         SimpleTypes {
             declared: ItemMap::new(CompilationConfig::default()),
             seen: HashSet::new(),
+            moved: None,
         }
     }
 
@@ -54,6 +57,7 @@ impl SimpleTypes {
     pub(crate) fn add_held(&mut self, items: &Items, outer: &Item, sees_private: bool) {
         let mut left = Vec::new();
         push_held(outer, &mut left);
+        self.moved = items.lang(LangItem::Moved);
         self.add_left(items, outer.krate(), left, sees_private);
     }
 
@@ -65,6 +69,7 @@ impl SimpleTypes {
         table: &Table,
         ty: Ty,
     ) -> Option<Layout> {
+        self.moved = items.lang(LangItem::Moved);
         if let (Head::Named(id), _) = elements_of(table, ty)? {
             self.add_left(items, krate, vec![(id, false)], true);
         }
@@ -311,6 +316,19 @@ impl SimpleTypes {
 
     /// A type with the same layout, if this one is simple.
     fn erase(&self, table: &Table, ty: Ty, terms: &mut TermBuf) -> Option<mir::Ty> {
+        if self.moved.is_some()
+            && let Head::Named(id) = table.has(ty).then(|| table.head_at(ty))?
+            && self.moved == Some(id)
+        {
+            let children = table.children_at(ty);
+            let count = number_of(table, *children.get(2)?)?;
+            let (Head::Scalar(Scalar::Int(int)), 1) = elements_of(table, *children.get(1)?)? else {
+                return None;
+            };
+            let element = mir::Ty::Int(as_wide_as(int));
+            return Some(mir::Ty::Term(terms.push(&Term::FixedArray(element, count))));
+        }
+
         let (head, count) = elements_of(table, ty)?;
         let element = match head {
             Head::Named(id) => self.named(id, terms)?,

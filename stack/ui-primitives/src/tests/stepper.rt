@@ -1,0 +1,199 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{at, attr, with_role};
+use crate::stepper::{Stepper, Words};
+use crate::{Reply, Target};
+use ui::a11y::{check, focus_order, next_focus, Role};
+use ui::element::Element;
+use ui::render::render_to_string;
+
+const WORDS: Words = Words { done: "Done", to_come: "To come" };
+
+/// A checkout with the first two steps done and the user on the third.
+fn checkout() -> Stepper {
+    Stepper::new(&[("Address", true), ("Delivery", true), ("Payment", false), ("Review", false)], 2)
+}
+
+fn view(stepper: &Stepper) -> Element {
+    stepper.view("Checkout", &WORDS).unwrap()
+}
+
+/// The names a screen reader gives to the nodes with `role`.
+fn names(stepper: &Stepper, role: Role) -> Vec<String> {
+    with_role(&view(stepper), role).into_iter().map(|node| node.name).collect()
+}
+
+fn states(stepper: &Stepper) -> Vec<String> {
+    let view = view(stepper);
+    with_role(&view, Role::ListItem).iter().map(|item| attr(&view, &item.path, "data-state").unwrap()).collect()
+}
+
+fn went_to(step: usize) -> Reply {
+    Reply { focus: Some(Target::Item(step)), chose: Some(step) }
+}
+
+#[test]
+fn the_tree_is_a_named_ordered_list_with_the_state_of_each_step_in_words() {
+    let stepper = checkout();
+    let view = view(&stepper);
+    let nav = with_role(&view, Role::Navigation);
+    assert_eq!(nav.len(), 1);
+    assert_eq!(nav[0].name, "Checkout");
+    assert_eq!(attr(&view, &nav[0].path, "data-part").as_deref(), Some("root"));
+    let lists = with_role(&view, Role::List);
+    assert_eq!(lists.len(), 1);
+    assert_eq!(at(&view, &lists[0].path).tag(), "ol", "the steps have an order");
+    assert_eq!(names(&stepper, Role::ListItem), ["Address Done", "Delivery Done", "Payment", "Review To come"]);
+    assert_eq!(states(&stepper), ["done", "done", "current", "to-come"]);
+    let html = render_to_string(&view);
+    assert!(html.contains(r#">Address <span data-part="state">Done</span>"#), "two words, not one: {html}");
+    assert!(check(&view).is_empty());
+}
+
+#[test]
+fn only_the_current_step_is_marked_and_it_is_no_control() {
+    let view = view(&checkout());
+    let marks: Vec<_> = (0..4).map(|step| attr(&view, &vec![0, step, 0], "aria-current")).collect();
+    assert_eq!(marks, [None, None, Some("step".to_string()), None]);
+    let current = vec![0, 2, 0];
+    assert_eq!(at(&view, &current).tag(), "span");
+    assert_eq!(attr(&view, &current, "tabindex").as_deref(), Some("-1"), "takes focus from its button, but not Tab");
+    assert_eq!(attr(&view, &vec![0, 3, 0], "tabindex"), None);
+}
+
+#[test]
+fn tab_reaches_the_done_steps_and_their_buttons_go_back() {
+    let mut stepper = checkout();
+    assert_eq!(names(&stepper, Role::Button), ["Address Done", "Delivery Done"]);
+    let shown = view(&stepper);
+    let order = focus_order(&shown);
+    assert_eq!(order, [vec![0, 0, 0], vec![0, 1, 0]]);
+    assert_eq!(next_focus(&order, Some(&order[0]), false).as_ref(), Some(&order[1]), "Tab");
+    assert_eq!(next_focus(&order, Some(&order[1]), true).as_ref(), Some(&order[0]), "Shift+Tab");
+    for path in &order {
+        assert_eq!(at(&shown, path).tag(), "button", "Enter and Space press it");
+        assert_eq!(attr(&shown, path, "type").as_deref(), Some("button"), "it does not send the form");
+    }
+    assert_eq!(stepper.press(0), went_to(0));
+    assert_eq!(stepper.current(), Some(0));
+    assert_eq!(attr(&view(&stepper), &vec![0, 0, 0], "tabindex").as_deref(), Some("-1"), "where focus goes");
+}
+
+#[test]
+fn after_going_back_the_user_can_return_to_the_first_step_not_done() {
+    let mut stepper = checkout();
+    stepper.press(0);
+    assert_eq!(states(&stepper), ["current", "done", "to-come", "to-come"]);
+    assert_eq!(names(&stepper, Role::Button), ["Delivery Done", "Payment To come"], "not past Payment");
+    assert_eq!(stepper.press(3), Reply::default());
+    assert_eq!(stepper.press(2), went_to(2));
+    assert_eq!(stepper, checkout(), "as before going back");
+}
+
+#[test]
+fn a_step_not_done_stops_the_way_to_later_ones_that_are_not_done() {
+    let steps = [("Address", false), ("Delivery", true), ("Payment", false)];
+    let mut stepper = Stepper::new(&steps, 0);
+    assert_eq!(names(&stepper, Role::Button), ["Delivery Done"], "Payment comes after Address");
+    assert_eq!(stepper.press(2), Reply::default());
+    assert_eq!(stepper.press(1), went_to(1));
+    assert_eq!(names(&stepper, Role::Button), ["Address To come"], "behind the user");
+    assert_eq!(stepper.press(0), went_to(0));
+}
+
+#[test]
+fn a_step_that_may_not_be_gone_to_does_nothing() {
+    let mut stepper = checkout();
+    for step in [2, 3, 4, usize::MAX] {
+        assert_eq!(stepper.press(step), Reply::default(), "step {step}");
+        assert_eq!(stepper, checkout(), "step {step}");
+    }
+    let mut skippable = checkout().skippable(true);
+    for step in [2, 4, usize::MAX] {
+        assert_eq!(skippable.press(step), Reply::default(), "step {step}");
+        assert_eq!(skippable, checkout().skippable(true), "step {step}");
+    }
+}
+
+#[test]
+fn skipping_makes_every_other_step_a_button() {
+    let mut stepper = checkout().skippable(true);
+    assert_eq!(names(&stepper, Role::Button), ["Address Done", "Delivery Done", "Review To come"]);
+    assert_eq!(focus_order(&view(&stepper)).len(), 3);
+    assert_eq!(stepper.press(3), went_to(3));
+    assert_eq!(states(&stepper), ["done", "done", "to-come", "current"], "skipped is not done");
+    assert_eq!(names(&checkout().skippable(false), Role::Button), ["Address Done", "Delivery Done"]);
+}
+
+#[test]
+fn finishing_goes_on_until_every_step_is_done() {
+    let mut stepper = checkout();
+    stepper.press(0);
+    assert_eq!(stepper.finish(), Some(1), "the next one, though it is done");
+    assert_eq!(stepper.finish(), Some(2));
+    assert_eq!(stepper.finish(), Some(3));
+    assert!(stepper.is_done(2));
+    assert!(!stepper.is_done(3));
+    assert_eq!(stepper.finish(), None);
+    assert_eq!(states(&stepper), ["done"; 4]);
+    assert_eq!(names(&stepper, Role::Button).len(), 4, "each can be gone back to");
+    let all_done = stepper.clone();
+    assert_eq!(stepper.finish(), None);
+    assert_eq!(stepper, all_done, "nothing is left to finish");
+
+    let mut skipped = checkout().skippable(true);
+    skipped.press(3);
+    assert_eq!(skipped.finish(), Some(2), "the step that was skipped");
+    assert_eq!(skipped.finish(), Some(3), "then the next, done or not");
+    assert_eq!(skipped.finish(), None);
+}
+
+#[test]
+fn finishing_goes_past_a_step_not_done_only_when_the_caller_allows_skipping() {
+    let steps = [("Address", true), ("Delivery", false), ("Payment", true), ("Review", false)];
+    let mut stepper = Stepper::new(&steps, 1);
+    assert_eq!(stepper.press(3), Reply::default());
+    assert_eq!(stepper.press(2), went_to(2));
+    assert_eq!(stepper.finish(), Some(1), "Delivery comes before Review");
+    let mut skippable = Stepper::new(&steps, 2).skippable(true);
+    assert_eq!(skippable.finish(), Some(3));
+}
+
+#[test]
+fn past_the_last_step_is_the_first_that_is_not_done() {
+    let steps = [("Address", true), ("Payment", false), ("Review", false)];
+    assert_eq!(Stepper::new(&steps, 3).current(), Some(1));
+    assert_eq!(Stepper::new(&steps, usize::MAX).current(), Some(1));
+    assert_eq!(Stepper::new(&[("Address", true)], 1).current(), None, "all are done");
+}
+
+#[test]
+fn no_steps_and_one_step() {
+    let mut none = Stepper::new(&[], 0);
+    assert_eq!((none.current(), none.finish(), none.press(0)), (None, None, Reply::default()));
+    assert_eq!(names(&none, Role::Navigation), ["Checkout"]);
+    assert_eq!(with_role(&view(&none), Role::List).len(), 1);
+    assert!(names(&none, Role::ListItem).is_empty());
+
+    let mut one = Stepper::new(&[("Address", false)], 0);
+    assert_eq!(states(&one), ["current"]);
+    assert!(focus_order(&view(&one)).is_empty());
+    assert_eq!(one.finish(), None);
+    assert_eq!(names(&one, Role::Button), ["Address Done"]);
+}
+
+#[test]
+fn the_words_are_the_callers_and_markup_in_them_is_text() {
+    let stepper = Stepper::new(&[("<b>Adresse</b>", true), ("Zahlung", false), ("A & B", false)], 1);
+    let words = Words { done: "<i>Erledigt</i>", to_come: "Offen" };
+    let view = stepper.view("\"Kasse\"", &words).unwrap();
+    let items: Vec<String> = with_role(&view, Role::ListItem).into_iter().map(|item| item.name).collect();
+    assert_eq!(items, ["<b>Adresse</b> <i>Erledigt</i>", "Zahlung", "A & B Offen"]);
+    assert_eq!(with_role(&view, Role::Navigation)[0].name, "\"Kasse\"");
+    let html = render_to_string(&view);
+    assert!(html.contains("&lt;b&gt;Adresse&lt;/b&gt;"), "{html}");
+    assert!(!html.contains("<b>") && !html.contains("<i>"), "{html}");
+}

@@ -1,124 +1,34 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- What a reference to a slot gives.
+-- What a `&mut` to a slot gives.
 mod Borrowing {𝓁} where
 from Prim.Native.Nat use ℕ
-from Rattle.core.specs.Lemmas.Unsafe.Memory.Slots {𝓁} use
-    AllFull, AreSlots, MayBeSlots, Slot, for_subtype, full_in, full_out, slot_meaning, slot_type
-from Rattle.core.specs.Unsafe.Memory use size_of
-use Rattle.core.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌∗◌
-from RattleAssertions.Quantifiers use given, truth
-from RattleAssertions.Shares use Share, whole
-from RattleDescriptions.Derived {𝓁} use arguments_of
-from RattleLanguage.Types use Concrete
-from RattleLanguage.Value use Pointer, Value
+from RattleAssertions.Quantifiers use given
+from RattleAssertions.Shares use whole
+from RattleLanguage.Value use Value
 from RattleOwnership.Alive {𝓁} use alive
 from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut
-from RattleOwnership.Formula {𝓁} use fshared
-from RattleOwnership.Formula.Forms {𝓁} use flent_place
 from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
-from RattleOwnership.Meaning {𝓁} use own, place, shared
-from RattleOwnership.Model use Model, left_of, number, pair
-from RattleOwnership.Name {𝓁} use
-    Name, Subtype, arg_0, args, concrete_of, item, nothing, sub_args, sub_fixed, sub_nothing
+from RattleOwnership.Meaning {𝓁} use own, place
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name, concrete_of
 from RattleOwnership.References use mut_name, mut_now
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
-from RattleOwnership.Stored.Setting {𝓁} use Defines
 from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
 from RattleOwnership.Tokens use Token
 from RattleOwnership.Values use IsPlace, pointer_of
 from RattleSep.Obtaining use learn
-from RattleSep.Places.Laws {𝓁} use
-    lent_typed, lent_without_niche, points_place, points_without_niche
+from RattleSep.Places.Laws {𝓁} use points_place
 from RattleSep.Script {𝓁} use ◌▸◌
-from RattleSpecs.Proofs.SepAssertion {𝓁} use along, assoc', first, itself, mono, same, ◌⨾◌
-from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, first, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use for_each, give
 from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
-from RattleTriples.Locations use offset_by
 from RattleTypes.Builtin.Mutable {𝓁} use mut_close, mut_drop, mut_open, mut_shape, opened_mut
-from RattleTypes.Builtin.Shared {𝓁} use borrow_peek, lent_place, place_lent
-from RattleTypes.Name {𝓁} use same_concrete
-from RattleTypes.Rules.Borrows {𝓁} use borrow_close, borrow_iff, borrow_open
-from RattleTypes.Rules.Ownership {𝓁} use
-    Converts, Shares, look, share, shared_included, shared_subtype, shared_twice
-from RattleTypes.Slice.Elements {𝓁} use shared_places
 from RattleTypes.Tracking {𝓁} use ended_with, tracks_ends
-from std.List use List, [], map, ◌∷◌
-from std.Path use subst
-
-mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
-  slot_begins : {T : Name} (ϝ β : Lifetime) (m r : Model) (p : Pointer)
-      → MayBeSlots T
-      → (q : Share) → Converts ϝ β (flent_place (Slot T) q (pair m r) p) (fshared T β m p)
-  slot_begins {T} ϝ β m r p slots q W σ lasts _ = by do
-    let c = concrete_of (Slot T)
-    let P = flent_place (Slot T) q (pair m r) p
-    begin [ "both" ]
-    update [ "both" ] [ "opened", "place" ] (borrow_open W σ P lasts)
-    is_place ←
-        learn [ "place" ]
-          (for_each (λ v. first _ ⨾ lent_typed c q p v ⨾ for_each λ z. give z.1)
-            ⨾ same (truth (IsPlace c p)))
-    update [ "opened", "place" ] [ "both" ] (borrow_close W β σ P)
-    let it = slots is_place.has_layout
-    update [ "both" ] [ "borrow", "alive" ] (
-        borrow_iff W σ P (flent_place T whole m p) lasts
-          (for_each
-              (λ v. choosing _ v (mono (lent_without_niche c q p v λ _. it.laid.has_no_niche) itself))
-            ⨾ full_out it m r p
-            ⨾ place_lent m p T)
-          (lent_place m p T
-            ⨾ full_in it m r p
-            ⨾ for_each λ v.
-              choosing _ v (mono (points_without_niche c q p v λ _. it.laid.has_no_niche) itself)))
-    update [ "borrow" ] [ "shared" ] (share W β T whole m p)
-    finish [ "shared", "alive" ] itself
-
-  mod _ {T : Name} (defined : Defines types.slot-Slot-head.id slot_meaning)
-      (slots : MayBeSlots T) where
-    slot_shares : (ϝ κ : Lifetime) (m r : Model) (p : Pointer) (b : Name) (β : Lifetime)
-        → Subtype b (arguments_of (Slot T))
-        → Shares (item (concrete_of (Slot T)) types.slot-Slot-head.id b) (slot_meaning b) ϝ κ β
-            (pair m r) p (shared T κ m p)
-    slot_shares ϝ κ m r p _ β (sub_args sub_fixed (sub_args {a = U} below sub_nothing)) =
-        let At = λ (c : Concrete).
-          item (slot_type c) types.slot-Slot-head.id
-            (args (arg_0 (arguments_of (Slot (item c 0 nothing)))) (args U nothing)) in
-        record {
-          begins = λ q.
-              subst (λ c. Converts ϝ β (flent_place (At c) q (pair m r) p) (fshared U β m p))
-                (same_concrete below) (slot_begins ϝ β m r p (for_subtype below slots) q);
-          begins_pinned = tt;
-          twice = shared_twice U β m p;
-          shortens = shared_included U κ β m p ⨾ shared_subtype κ m p below;
-        }
-
-    pub look_slot : {κ : Lifetime} (τ : Token) (m r : Model) (p : Pointer)
-        → τ.lifetime ⊑ κ
-        → shared (Slot T) κ (pair m r) p ∗ alive τ ⇛ shared T κ m p ∗ alive τ
-    look_slot {κ} τ m r p lasts =
-        look (concrete_of (Slot T)) τ (pair m r) p _ defined (arguments_of (Slot T)) lasts
-          (slot_shares τ.lifetime κ m r p)
-
-  pub look_slots : {T : Name} {κ : Lifetime} (it : AreSlots T) (τ : Token) (p : Pointer)
-      (ms : List Model)
-      → τ.lifetime ⊑ κ
-      → AllFull ms
-      → shared_places (Slot T) κ p ms ∗ alive τ
-        ⇛ shared_places T κ p (map left_of ms) ∗ alive τ
-  look_slots _ _ _ [] _ _ = entailed itself
-  look_slots {T} {κ} it τ p (pair m r ∷ rest) lasts h = by do
-    begin [ "all", "alive" ]
-    have [ "all" ] [ "first", "rest" ]
-        (mono itself (along (λ n. shared_places (Slot T) κ (offset_by p n) rest) it.laid.size))
-    update [ "first", "alive" ] [ "first", "alive" ] (look_slot it.defined (λ _. it) τ m r p lasts)
-    update [ "rest", "alive" ] [ "rest", "alive" ]
-        (look_slots it τ (offset_by p (size_of T)) rest lasts h)
-    finish [ "first", "rest", "alive" ] (assoc' _ _ _)
-  look_slots _ _ _ (number _ ∷ _) _ h = absurd h
+from std.List use [], ◌∷◌
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃builtins : HasBuiltins⦄ where
   pub opening : {κ : Lifetime} (τ : Token) (U : Name) (m : Model) (v : Value)

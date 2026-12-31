@@ -39,6 +39,10 @@ enforcement:
   a-not-yet-sentence-outlived-its-issue:
   - test:.github/scripts/test_plan.py::test_a_sentence_that_waits_on_a_closed_issue_is_found
   - workflow:.github/workflows/plan-drift.yml::Nothing open points at a closed issue (.github/scripts/plan.py)
+  a-path-guard-landed-inside-a-docstring:
+  - test:.github/scripts/test_build_site.py::test_the_copy_that_deploy_site_makes_finds_its_own_modules
+  a-planted-bug-broke-one-more-test-now-and-then:
+  - test:.github/scripts/test_stack_controls.py::test_a_run_that_is_told_to_stop_ends_its_test_programs_and_leaves_no_folder
   a-proof-not-tried-was-called-failed:
   - test:.github/scripts/test_prove_crates.py::test_a_program_is_proved_by_its_verdict
   - test:.github/scripts/test_prove_crates.py::test_a_proof_that_was_not_tried_is_not_called_failed
@@ -380,12 +384,10 @@ enforcement:
   - test:.github/scripts/test_support_matrix.py::test_the_readme_and_the_site_show_the_same_tables
   - test:.github/scripts/test_support_matrix.py::test_a_finished_row_reaches_both_without_a_change_to_the_readme
   readme-table-replaced-by-links:
-  - test:.github/scripts/test_fork_table.py::test_the_list_of_numbers_is_whole_and_the_readme_types_no_count
-  - test:.github/scripts/test_site_stats.py::test_it_shows_every_row_of_the_file_in_order_with_its_date
+  - test:.github/scripts/test_fork_table.py::test_the_list_of_numbers_is_whole_and_the_readme_holds_the_fork_table
   readme-table-scrolls-sideways:
   - gate:.github/scripts/support_matrix.py
-  - test:.github/scripts/test_support_matrix.py::test_the_site_has_text_and_the_readme_only_drawings
-  - test:.github/scripts/test_support_matrix.py::test_a_drawing_shrinks_with_the_page_and_holds_its_words
+  - test:.github/scripts/test_support_matrix.py::test_the_site_and_the_readme_hold_text_and_no_drawing
   reference-copy-stale:
   - test:.github/scripts/test_reference_mounts.py::test_a_new_parser_case_without_its_copy_is_refused
   - gate:rattle/reference/mounts/generate.sh
@@ -604,6 +606,14 @@ lessons:
     cause: 'Documents said that something was still to come and gave an issue as the reason, and nothing read those sentences when the issue closed. On 26 Dec 2026 stack/log still said that stack/ had no random source, 24 crates said that a closed issue tracked them, and CONTRIBUTING.yaml named a closed issue for the landing gate.'
     prevention: 'A README names its issue with the word Issue, which stays true. A sentence that says not yet, until or tracked in and names an issue is read every day against the issues that are closed.'
     guards: ['plan.py --issues in plan-drift.yml, which opens one issue that lists the sentences and closes itself']
+  a-path-guard-landed-inside-a-docstring:
+    cause: 'A script put the lines that keep a script''s own folder on the path before the first line starting with "import" or "from", which in support_matrix.py was a line of its docstring; python3 -I then could not import its neighbours, the pages job and deploy-site.sh failed after #8644 landed, and the build_site test had not seen it because it stood stubs in for those scripts (31 Dec 2026)'
+    prevention: A test copies the files deploy-site.sh copies and runs the real scripts with python3 -I; after an edit made by a script, read the diff
+    guards: [.github/scripts/test_build_site.py in the repo checks job]
+  a-planted-bug-broke-one-more-test-now-and-then:
+    cause: 'The test of a run that is told to stop had two jobs. With the planted bug that ends only the shell of a group, the second job was now and then just starting its program when the signal came, so this test failed too (3 of 200 runs, 30 at once). A planted bug has to break exactly the tests that its row names, so it was reported as missed and the whole check had to run again. On a busy machine the program could also take longer to start than the 30 seconds that the test waited, and the test then read a file that was not there.'
+    prevention: 'A test that a planted bug can reach has one possible course: what depends on chance gets a test of its own that makes it happen every time. A wait for a program to start is long, and says what it waited for when it ends.'
+    guards: [.github/scripts/test_stack_controls.py, its planted bugs in ci_controls.py]
   a-proof-not-tried-was-called-failed:
     cause: prove_crates.py gave every crate to a theorem_test, which takes only a library, so Bazel stopped at the program compiler/cli/verified before it proved anything, and the report said that its proof had failed (24 Dec 2026)
     prevention: Call a proof failed only when a step of that crate's own proof failed, and everything else that stops the build not tried, with Bazel's reason; prove a program by its verdict
@@ -689,8 +699,8 @@ lessons:
     prevention: Read unresolved review threads by GraphQL and hold with a stated reason; also check that the fetched head equals the API head the checks belong to, and mark old hold comments cleared
     guards: [.github/scripts/test_automerge_gate.py threads and moved tests in the repo checks job]
   bot-merged-code-ci-ok-never-tested:
-    cause: antt/crates/ is ownerless, so the bot could merge Rust there once ci-ok passed, yet ci-ok only builds antt on macOS; its tests run in the landing gate, which stays advisory and is usually cancelled
-    prevention: Hold any antt code change until the landing gate itself passed on the head; when a gate joins ci-ok, drop the extra rule
+    cause: antt/crates/ is ownerless, so the bot could merge Rust there once ci-ok passed, yet ci-ok only builds antt on macOS; its tests run in the landing gate, which was advisory at the time and was usually cancelled
+    prevention: Hold any antt code change until the landing gate itself passed on the head; the gate now also blocks through trusted-base, and the bot keeps its direct untested rule
     guards: [.github/scripts/test_automerge_gate.py untested tests in the repo checks job]
   branch-check-cancelled-as-an-orphan:
     cause: check-branch.yml checks a branch before it has a pull request, and the sweep cancels runs on a branch without one after 30 minutes; the check takes about 50, so none of the first nine finished (23 Dec 2026). The workflow was added without reading the rules that cancel runs. The first fix named that one workflow, and hours later the sweep cancelled a build of the compiler (bootstrap.yml) on such a branch
@@ -890,7 +900,7 @@ lessons:
     guards: [stack/controls.py LIVE_CLIENT and LIVE_SERVER controls, stack/tls/src/connection_openssl.rt usable]
   long-job-holds-ci-slots:
     cause: The landing gate (70 minutes median, 98 at most) was a job of the test workflow, so it started on every push that touched antt, before the tests had passed, kept one of about 7 machines each and kept main's run open for over an hour; matrices started every part at once
-    prevention: A job limited above long_minutes lives in a workflow of kind long (landing.yml), which on a pull request is skipped with no machine until the sweep starts it, only after that commit's tests passed and at most long_jobs at a time while tests wait; the merge bot still requires the landing check to have passed for antt code, so a skipped one never merges; every matrix sets max-parallel to matrix_parallel
+    prevention: A job limited above long_minutes lives in a workflow of kind long (landing.yml), which on a pull request is skipped with no machine until the sweep starts it, only after that commit's tests passed and at most long_jobs at a time while tests wait; trusted-base and the merge bot require the landing check to have passed for antt code, so a skipped one never merges; every matrix sets max-parallel to matrix_parallel
     guards: [ci_slots.py check in the repo checks job, .github/scripts/test_ci_slots.py lane and budget tests and their planted bugs in ci_controls.py]
   main-proved-again-what-a-pull-request-had-proved:
     cause: 'After a merge, main planted every bug of the changed crates again, although the green run that let the pull request in had caught the same bugs in the same code. After a change to a shared file that was all of them: 15 parts of about 16 minutes, two at a time, while everything that waits for main waited (26 Dec 2026).'
@@ -970,12 +980,12 @@ lessons:
     guards: [.github/scripts/test_support_matrix.py test_the_readme_and_the_site_show_the_same_tables]
   readme-table-replaced-by-links:
     cause: To stop typed counts going stale, the fork table on the GitHub front page was taken out and three links put in its place (#1204), and a test was written that forbade a picture; the owner found the comparison gone from the page
-    prevention: Never trade content for a link to it; a table whose numbers change is drawn by the stats job as an SVG that shrinks with the page, with the text version one click away
-    guards: [.github/scripts/test_fork_table.py asks for the drawn table between the forks markers]
+    prevention: Never trade content for a link to it; a table whose numbers change is a text table on the page itself, filled from what the stats job counts
+    guards: [.github/scripts/test_fork_table.py asks for the table between the forks markers]
   readme-table-scrolls-sideways:
     cause: The README's support tables were wide Markdown tables, and GitHub gives any table wider than its page a sideways scroll bar (46 of 50 on a phone, two on a desktop); a test forbade the drawings that would have fitted
-    prevention: Every generated README table is an SVG that shrinks with the page and links to its text on the site; the site keeps the text, and its own tables fit the width
-    guards: [.github/scripts/test_support_matrix.py text-or-drawing and shrinks tests in the repo checks job, support_matrix.py --check]
+    prevention: 'The owner lifted the ban on 31 Dec 2026: README tables are text, so they can be translated and indexed; a wide one may scroll. The site keeps its tables to its width'
+    guards: [.github/scripts/test_support_matrix.py text-and-no-drawing test in the repo checks job, support_matrix.py --check]
   reference-copy-stale:
     cause: '#1061 gave the parser a new case, BeforeBound, but not its copy in rattle/reference/mounts, which generate.sh writes; nothing in CI ran generate.sh --check or built Stage 1 from source, so main could not be built from source for a day, and the macOS port''s first real run found it (22 Dec 2026)'
     prevention: After changing a token, an instruction, a limit or the parser's item parts, run rattle/reference/mounts/generate.sh and commit what it writes; the repo checks job and tools/check.py run it with --check

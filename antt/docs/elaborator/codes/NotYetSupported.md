@@ -6,7 +6,7 @@ Declared in `crates/antt-elab/src/matter/not_yet_supported.rs`. What the columns
 
 | Code | Variant | What was found | Fields |
 |---|---|---|---|
-| `call-in-a-type-gives-two-terms` | `CallInATypeGivesTwoTerms` | antt reads a type more than once, and a tactic's call in it gave two terms. A variable that no text names goes by its place in the patterns. | `tactic: NamedItem` |
+| `call-in-a-type-gives-two-terms` | `CallInATypeGivesTwoTerms` | antt reads a type more than once, and a tactic's call in it gave two terms. A variable that no text names goes by its place in the patterns. Readings are one term if one term over the names and those places gives each of them. | `tactic: NamedItem` |
 | `cofibration-parameter-of-a-block` | `CofibrationParameterOfABlock` | A parameter that a block of declarations shares (in antt's text, of `mod _`) is the proofs of a cofibration. `written_so`: it is written `[φ]`; else its type came out as the proofs of a cofibration. | `written_so: bool` |
 | `ins-or-outs-written` | `InSOrOutSWritten` | `in_s` or `out_s` is written. `ins`: it is `in_s`; else `out_s`. | `ins: bool` |
 | `match-call-beside-a-dimension-or-an-argument-at-a-pretype` | `MatchCallBesideADimensionOrAnArgumentAtAPretype` | A recursive call stands in a function whose clauses leave to the body an argument that cannot be bound again (it stands at a pretype, or is a dimension that is kept): the call is a function of that argument, and the induction hypothesis is not (the matches specification, 11.8, 15.6). The error's place is the call. `entry`: the dimension, or the argument at a pretype, that the clauses leave to the body. | `of: Box<Of>`; `entry: Box<Entry>` |

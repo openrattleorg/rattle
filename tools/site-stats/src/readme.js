@@ -2,9 +2,8 @@
 // Writes README.md of openrattleorg/stats from a stats.json document: our
 // numbers, and the ranked fork table once every fork has been looked at.
 // It is text, never a picture: a reader can select it, search it and hear
-// it, and a program can read it. Rattle's own README shows the fork table as
-// the picture table.js draws, which links here, so no count is typed into
-// that README and none there goes stale.
+// it, and a program can read it. Rattle's own README holds a copy of the fork
+// table, refilled by .github/scripts/support_matrix.py --forks.
 // Which numbers it shows, their words and their format come from
 // numbers.json. Plain text in, text out: nothing here asks the network.
 

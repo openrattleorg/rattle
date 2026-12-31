@@ -38,12 +38,16 @@
 
 mod collections;
 pub mod error;
+pub mod pool;
 pub mod resp;
+pub mod reuse;
 pub mod subscribe;
 
 pub use collections::Scan;
 pub use error::Error;
+pub use pool::{Pool, PoolError, PooledConnection, Stats};
 pub use resp::{Limits, Parser, Value};
+pub use reuse::PoolOptions;
 pub use subscribe::{Message, QueueLimits};
 pub use x509::trust::Roots;
 
@@ -448,6 +452,10 @@ pub struct Connection {
     wire: Wire,
     options: Options,
     unusable: bool,
+    /// A command left session state behind (another database, a transaction,
+    /// another user, reply suppression or a subscription). The pool must not
+    /// hand such a connection to the next caller.
+    tainted: bool,
 }
 
 impl Connection {
@@ -508,6 +516,7 @@ impl Connection {
             // Until it has signed in: a start-up that fails ends at once, with
             // no wait past the deadline for a `close_notify`.
             unusable: true,
+            tainted: false,
         };
         // `AUTH` first: a server with a password answers `NOAUTH` to a
         // `HELLO` that comes before it.
@@ -542,6 +551,9 @@ impl Connection {
     }
 
     fn command_until(&mut self, args: &[&[u8]], deadline: Instant) -> Result<Value, Error> {
+        if Self::taints_state(args) {
+            self.tainted = true;
+        }
         let result = self.round_trip(args, deadline);
         if let Err(e) = &result {
             if !e.leaves_connection_usable() {
@@ -549,6 +561,27 @@ impl Connection {
             }
         }
         result
+    }
+
+    /// Commands that leave session state behind, or end the connection. A
+    /// connection that ran one is closed when it comes back to the pool, so the
+    /// next caller gets a clean session. Redis lists that state itself: it is
+    /// what `RESET` clears, the connection's name included.
+    fn taints_state(args: &[&[u8]]) -> bool {
+        let Some(cmd) = args.first() else { return false; };
+        let is = |name: &[u8]| cmd.len() == name.len() && cmd.iter().zip(name.iter()).all(|(a, b)| a.to_ascii_uppercase() == *b);
+        if is(b"SELECT") || is(b"MULTI") || is(b"WATCH") || is(b"AUTH") || is(b"HELLO") || is(b"RESET") || is(b"MONITOR") || is(b"SUBSCRIBE") || is(b"PSUBSCRIBE") || is(b"UNSUBSCRIBE") || is(b"PUNSUBSCRIBE") || is(b"SSUBSCRIBE") || is(b"SUNSUBSCRIBE") || is(b"DISCARD") || is(b"READONLY") || is(b"ASKING") || is(b"QUIT") {
+            return true;
+        }
+        if is(b"CLIENT") {
+            if let Some(sub) = args.get(1) {
+                let sub_is = |name: &[u8]| sub.len() == name.len() && sub.iter().zip(name.iter()).all(|(a, b)| a.to_ascii_uppercase() == *b);
+                if sub_is(b"REPLY") || sub_is(b"TRACKING") || sub_is(b"NO-EVICT") || sub_is(b"NO-TOUCH") || sub_is(b"SETNAME") {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Sends several commands in one write and reads all their replies, in
@@ -563,6 +596,9 @@ impl Connection {
         let deadline = self.command_deadline()?;
         let mut bytes = Vec::new();
         for args in commands {
+            if Self::taints_state(args) {
+                self.tainted = true;
+            }
             bytes.extend_from_slice(&command(args));
         }
         let result = (|| -> Result<Vec<Value>, Error> {
@@ -690,6 +726,21 @@ impl Connection {
     /// Whether the connection can run another command.
     pub fn is_usable(&self) -> bool {
         !self.unusable
+    }
+
+    /// Whether the connection still has the state the pool gave it. A command
+    /// that changes session state (`SELECT`, `MULTI`, `WATCH`, `AUTH`,
+    /// `SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE`, `CLIENT REPLY`,
+    /// `CLIENT TRACKING`, `QUIT` ...) marks it not reusable, so the pool closes
+    /// it instead of handing the changed session to the next caller.
+    pub fn is_reusable(&self) -> bool {
+        !self.unusable && !self.tainted
+    }
+
+    /// Whether a reply is only partly read: bytes are still pending in the
+    /// parser. Such a connection is not safe to hand to another caller.
+    pub fn has_pending(&self) -> bool {
+        self.wire.parser.has_pending()
     }
 
     /// Ends the connection.

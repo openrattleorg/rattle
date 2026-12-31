@@ -1,200 +1,161 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- Looking into `Slots<T>`, and dropping it.
+-- Reading the fields of `Slots<T, A>`, and borrowing its slots.
 from RattleGenerated.Prelude use ThisTarget
 mod Access {𝓁} ⦃this_target : ThisTarget⦄ where
 use Rattle.alloc.contracts {𝓁} as contracts
 use Rattle.alloc.crate.goals {𝓁} as goals
 from Rattle.alloc.crate.proofs.Slot.Laws {𝓁} use
-    Slots, as_shared_slots, block_parts, look_block, slots_in, slots_out
+    Slots, alloc_at, lend_slots, look_slots, one_field, open_slots, opening
 from Rattle.alloc.crate.proofs.Vec.Asking {𝓁} use asking_within
+from Rattle.alloc.crate.proofs.Vec.Laws {𝓁} use members
+from Rattle.alloc.crate.proofs.Vec.Lent {𝓁} use buffered_parts
 use Rattle.alloc.crate.src
-from Rattle.alloc.specs.Slots {𝓁} use start_of
-from Rattle.alloc.specs.Vec use allocation_if_any
-use Rattle.alloc.types {𝓁} as types
+from Rattle.alloc.specs.Lemmas.Lists {𝓁} use decoded_list
 use Rattle.core.contracts {𝓁} as core
 from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
-    and_scalar, calls_down, only_starred, rewriting_latest, the_callee, typing_latest
+    and_scalar, calls_down, only_starred, rewriting_latest, the_callee, typing_latest, with_plain
 from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
 from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
-from Rattle.core.specs.Lemmas.Unsafe.Memory.Slots {𝓁} use Slot, are_slots
-from Rattle.core.specs.Lemmas.Unsafe.Slices {𝓁} use
-    array_as_values, parts_array, slice_parts, slices_used
 from Rattle.core.specs.Lemmas.Tokens {𝓁} use bounded_callee, for_ever
+from Rattle.core.specs.Lemmas.Unsafe.Memory.Slots {𝓁} use Slot
+from Rattle.core.specs.Lemmas.Unsafe.Slices {𝓁} use slice_parts
 use Rattle.core.specs.Lemmas.Written
 from Rattle.core.specs.Lemmas.Written use fact_of, to_clause, with_clause
 from Rattle.core.specs.Unsafe.Slot.Owning use decode
-from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
-from RattleAssertions.Shares use Share, whole
+from RattleAssertions.Assertion {𝓁} use Resources, emp
 from RattleContracts.Forms.Facts use by_fact
-from RattleContracts.Steps {𝓁, 𝓁} use leaving
 from RattleContracts.Steps use implementing
-from RattleLanguage.Types use Concrete, to_args
-from RattleLanguage.Value use Pointer, Value, ptr, to_values
-from RattleOwnership.Builtin {𝓁} use Mut
-from RattleOwnership.Formula {𝓁} use fpoints
+from RattleContracts.Steps {𝓁, 𝓁} use leaving
+from RattleLanguage.Types use to_args
+from RattleLanguage.Value use ptr, to_values
 from RattleOwnership.Lifetime use ◌⊑◌
-from RattleOwnership.Meaning {𝓁} use mean, own, place
+from RattleOwnership.Meaning {𝓁} use own
 from RattleOwnership.Model use left_of, listed, number, unlisted
 from RattleOwnership.Name {𝓁} use concrete_of
-from RattleOwnership.Place {𝓁} use points, remainder
 from RattleOwnership.Proofs.Lifetime use ⊑_static, ⊑_trans
-from RattleOwnership.References use
-    as_long_as, decode_list, decode_mut_slice, mut_name, mut_now, scalar_model
+from RattleOwnership.References use as_long_as, decode_mut_slice, mut_name, mut_now, pointer_model
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
-from RattleOwnership.Slice {𝓁} use Array
-from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
-from RattleOwnership.Values use
-    HasType, HasVariants, a_usize, field_pointer, first_value, non_null_type, pointer_of,
-    slice_length
+from RattleOwnership.Values use a_usize, first_value, pointer_of
 from RattleSep.Obtaining use learn
-from RattleSep.Places.Fields {𝓁} use fields_points, points_fields
-from RattleSep.Places.Laws {𝓁} use points_typed
-from RattleSep.Places.Typing use declared_variants, the_variant
-from RattleSep.Statements.Accesses {𝓁} use loading
-from RattleSep.Statements.Copies {𝓁} use converting, past_copies
-from RattleSep.Statements.Scalars use as_raw, usize_type
-from RattleSep.Statements.Steps {𝓁} use assigning, returning, sizing
+from RattleSep.Places.Typing use declared_variants
+from RattleSep.Statements.Accesses {𝓁} use loading, loading_from
+from RattleSep.Statements.Copies {𝓁} use converting
+from RattleSep.Statements.Effects {𝓁} use addressing
+from RattleSep.Statements.Scalars use as_raw
+from RattleSep.Statements.Steps {𝓁} use assigning, returning
 from RattleSpecs.Contract {𝓁} use the_logic
-from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, along, first, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, along, first, itself, mono, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, give
-from RattleSpecs.Proofs.SepScript {𝓁} use by, exact, from, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepScript {𝓁} use have, update, ◌>>=◌, ◌>>◌
 from RattleStatements.Proofs.Calls {𝓁} use goal_contract, known_by
 from RattleStatements.Proofs.Floors {𝓁} use may_call_at
 from RattleStatements.Use {𝓁} use calls_function
-from RattleTypes.Builtin.Mutable {𝓁} use mut_open, mut_shape
-from RattleTypes.Builtin.Owned {𝓁} use place_in
-from RattleTypes.Builtin.Shared {𝓁} use read_close, read_open, ref_out
-from RattleTypes.Lifetime use meet_left, ⊑_append, ⊑_meet
+from RattleTypes.Builtin.Shared {𝓁} use read_close, read_open, ref_in, ref_out
+from RattleTypes.Lifetime use meet_left, meet_right, ⊑_append, ⊑_meet, ⊑_refl
+from RattleTypes.Name {𝓁} use sub_refl
 from RattleTypes.Observing use observed_possible
-from RattleTypes.Rules.Borrows {𝓁} use ghost
-from RattleTypes.Slice.Arrays {𝓁} use array_facts, array_places, places_array
-from RattleTypes.Slice.Elements {𝓁} use listed_length, places, unlisted_listed
-from RattleTypes.Slice.Lengths {𝓁} use is_as_long
-from RattleTypes.Slice.References {𝓁} use mut_onto
+from RattleTypes.Slice.Elements {𝓁} use shared_places_below
 from RattleTyping.Givens {𝓁} use use_among
 from native.List use length, length-map
-from std.Bool use false
-from std.List use [], map, ◌∷◌
+from std.List use [], ◌∷◌
 from std.Option use none
 from std.Path use ap, refl, sym, ◌∙◌
 
-mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ {c : Concrete} {v : Value}
-    (declared : HasVariants c false [ [ non_null_type, usize_type ] ]) (typed : HasType c v) where
-  abbrev pub two_fields : Share → Pointer → Assertion
-  two_fields q p =
-      points non_null_type q (field_pointer c 0 0 p) (ptr (start_of v))
-      ∗ points usize_type q (field_pointer c 0 1 p) (a_usize (slice_length v))
-      ∗ remainder c q p 0
-
-  pub fields_out : (q : Share) (p : Pointer) → points c q p v ⊢ two_fields q p
-  fields_out q p =
-      along (points c q p) (slice_parts declared typed).0
-      ⨾ points_fields q p (the_variant declared 0 refl)
-          (ptr (start_of v), (a_usize (slice_length v), tt))
-
-  pub fields_in : (q : Share) (p : Pointer) → two_fields q p ⊢ points c q p v
-  fields_in q p =
-      fields_points q p (the_variant declared 0 refl)
-        (ptr (start_of v), (a_usize (slice_length v), tt))
-      ⨾ along (points c q p) (sym (slice_parts declared typed).0)
-
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
-  pub vec-block-impl-Slots-T-2-capacity-by_hand : goals.vec-block-impl-Slots-T-2-capacity
-  vec-block-impl-Slots-T-2-capacity-by_hand G B x uses _ _ =
-      let used = goals.vec-block-impl-Slots-T-2-capacity-uses in
+  pub vec-block-impl-Slots-T-A-2-capacity-by_hand : goals.vec-block-impl-Slots-T-A-2-capacity
+  vec-block-impl-Slots-T-A-2-capacity-by_hand G B g uses met _ =
+      let T = g.T.name in
+      let A = g.A.name in
+      let used = goals.vec-block-impl-Slots-T-A-2-capacity-uses in
       let K = known_by G B.callees used uses in
-      let defined = use_among G B.callees used uses core.slot-Slot-ownership refl in
-      let slots = are_slots x.T.name defined (K.has_types core.slot-Slot-head.id _ refl) refl in
-      let blocks = use_among G B.callees used uses contracts.vec-block-Slots-ownership refl in
-      implementing src.vec-block-impl-Slots-T-2-capacity [ concrete_of x.T.name ]
-        (goal_contract contracts.vec-block-impl-Slots-T-2-capacity-contract none B x) K refl refl
+      let sees =
+        opening G B used uses (members g.A-Allocator) T A g.A-Allocator-witness refl refl refl in
+      implementing src.vec-block-impl-Slots-T-A-2-capacity
+        [ concrete_of T, concrete_of A, g.A-Allocator-witness ]
+        (goal_contract contracts.vec-block-impl-Slots-T-A-2-capacity-contract none B g) K refl refl
         λ (a, _) τ _ lasts _. do
           let instance builtins = G.runtime.builtins
-          let T = x.T.name
           let κ = a.ghost.0 0
-          let in_use = ⊑_trans lasts (meet_left κ _)
-          let m = left_of a.models
-          let self = first_value a.values
-          let p = pointer_of self
-          let c = concrete_of (Slots T)
-          let declared =
-              declared_variants (K.has_types types.vec-block-Slots-head.id _ refl)
-                (to_args [ concrete_of T ]) refl
-          have [ "pre" ] [ "view" ] (first _ ⨾ first _ ⨾ ref_out κ (Slots T) m self)
-          update [ "view", "alive" ] [ "view", "alive" ] (look_block blocks T τ m p slots in_use)
-          z ← obtain "view" itself
-          have [ "view" ] [ "fields", "values" ] itself
-          update [ "fields", "alive" ] [ "fields" ] (read_open emp τ c p z.0 in_use)
-          q ← obtain "fields" itself
-          have [ "fields" ] [ "opened", "start", "capacity", "padding" ]
-              (mono itself (fields_out declared z.1 q p))
-          loading _ _ "capacity" refl itself
-          have [ "start", "capacity", "padding" ] [ "fields" ] (fields_in declared z.1 q p)
-          update [ "opened", "fields" ] [ "alive" ] (read_close emp κ τ (fpoints c q p z.0))
-          past_copies refl
+          let within = ⊑_trans (fact_of met.0.satisfied) (fact_of met.1.0.satisfied)
+          let inside = ⊑_trans (⊑_trans lasts (meet_right κ _)) within
+          let self = left_of a.models
+          let p = pointer_of (first_value a.values)
+          let slots = unlisted self
+          let in_use : τ.lifetime ⊑ κ = ⊑_trans lasts (meet_left κ _)
+          have [ "pre" ] [ "view" ] (first _ ⨾ first _ ⨾ ref_out κ (Slots sees) self _)
+          update [ "view", "alive" ] [ "view", "alive" ] (look_slots sees τ self p in_use inside)
+          old ← obtain "view" itself
+          have [ "view" ] [ "block", "_", "values" ] itself
+          update [ "block", "alive" ] [ "block" ] (read_open emp τ _ p _ in_use)
+          q ← obtain "block" itself
+          have [ "block" ] [ "opened", "block" ] itself
+          addressing refl old.2
+          assigning refl
+          loading_from _ _ _ "block" refl (one_field sees q p old.0 (length slots) 1 refl)
+          update [ "opened", "block" ] [ "alive" ] (read_close emp κ τ _)
           returning refl
           leaving [] refl (
-              Written.plain_result G _ _ (a_usize (slice_length z.0))
-                λ π. sym (length-map (unlisted m) (decode x.T.decode π) ∙ z.3))
+              Written.plain_result G _ _ (a_usize (length slots))
+                λ π. sym (length-map slots (decode g.T.decode π)))
 
-  pub vec-block-impl-Slots-T-as_slice-by_hand : goals.vec-block-impl-Slots-T-as_slice
-  vec-block-impl-Slots-T-as_slice-by_hand G B x uses met _ =
-      let used = goals.vec-block-impl-Slots-T-as_slice-uses in
+  pub vec-block-impl-Slots-T-A-as_slice-by_hand : goals.vec-block-impl-Slots-T-A-as_slice
+  vec-block-impl-Slots-T-A-as_slice-by_hand G B g uses met _ =
+      let T = g.T.name in
+      let A = g.A.name in
+      let U = Slot T in
+      let used = goals.vec-block-impl-Slots-T-A-as_slice-uses in
       let K = known_by G B.callees used uses in
-      let defined = use_among G B.callees used uses core.slot-Slot-ownership refl in
-      let slots = are_slots x.T.name defined (K.has_types core.slot-Slot-head.id _ refl) refl in
-      let blocks = use_among G B.callees used uses contracts.vec-block-Slots-ownership refl in
-      implementing src.vec-block-impl-Slots-T-as_slice [ concrete_of x.T.name ]
-        (goal_contract contracts.vec-block-impl-Slots-T-as_slice-contract none B x) K refl refl
+      let sees =
+        opening G B used uses (members g.A-Allocator) T A g.A-Allocator-witness refl refl refl in
+      implementing src.vec-block-impl-Slots-T-A-as_slice
+        [ concrete_of T, concrete_of A, g.A-Allocator-witness ]
+        (goal_contract contracts.vec-block-impl-Slots-T-A-as_slice-contract none B g) K refl refl
         λ (a, _) τ t lasts suits. do
           let instance calm = entered B t suits
           let instance builtins = G.runtime.builtins
-          let T = x.T.name
           let κ = a.ghost.0 0
-          let in_use = ⊑_trans lasts (meet_left κ _)
-          let m = left_of a.models
-          let self = first_value a.values
-          let p = pointer_of self
-          let c = concrete_of (Slots T)
-          let declared =
-              declared_variants (K.has_types types.vec-block-Slots-head.id _ refl)
-                (to_args [ concrete_of T ]) refl
-          asked ← learn [ "pre" ] (second _ ⨾ observed_possible _)
-          have [ "pre" ] [ "view" ] (first _ ⨾ first _ ⨾ ref_out κ (Slots T) m self)
-          update [ "view", "alive" ] [ "view", "alive" ] (look_block blocks T τ m p slots in_use)
-          z ← obtain "view" itself
-          have [ "view" ] [ "fields", "values" ] itself
-          update [ "fields", "alive" ] [ "fields" ] (read_open emp τ c p z.0 in_use)
-          q ← obtain "fields" itself
-          have [ "fields" ] [ "opened", "start", "capacity", "padding" ]
-              (mono itself (fields_out declared z.1 q p))
-          let ms = unlisted m
-          let start = start_of z.0
-          let parts = z.4
-          update [ "values" ] [ "values" ]
-              (as_shared_slots {T = T} emp defined κ start ms parts.1 parts.2)
-          loading _ _ "start" refl itself
+          let within = ⊑_trans (fact_of met.1.0.satisfied) (fact_of met.1.1.0.satisfied)
+          let inside = ⊑_trans (⊑_trans lasts (meet_right κ _)) within
+          let self = left_of a.models
+          let p = pointer_of (first_value a.values)
+          let slots = unlisted self
+          let count = length slots
+          let in_use : τ.lifetime ⊑ κ = ⊑_trans lasts (meet_left κ _)
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "view" ] (first _ ⨾ ref_out κ (Slots sees) self _)
+          update [ "view", "alive" ] [ "view", "alive" ] (look_slots sees τ self p in_use inside)
+          old ← obtain "view" itself
+          have [ "view" ] [ "block", "_", "values" ] itself
+          update [ "block", "alive" ] [ "block" ] (read_open emp τ _ p _ in_use)
+          q ← obtain "block" itself
+          have [ "block" ] [ "opened", "block" ] itself
+          addressing refl old.2
+          assigning refl
+          loading_from _ _ _ "block" refl (one_field sees q p old.0 count 0 refl)
+          parts ← obtain "values" itself
+          asked ← learn [ "requires" ] (observed_possible _)
+          have [ "values" ] [ "values" ] (
+              shared_places_below (sub_refl U)
+                (⊑_meet ⊑_refl (⊑_trans (asked.1).3.1.0 (fact_of met.1.1.0.satisfied))) old.0 slots)
           converting refl as_raw refl
-          loading _ _ "capacity" refl itself
-          rewriting_latest refl (ap a_usize (sym z.3))
-          have [ "start", "capacity", "padding" ] [ "fields" ] (fields_in declared z.1 q p)
-          update [ "opened", "fields" ] [ "alive" ] (read_close emp κ τ (fpoints c q p z.0))
+          loading_from _ _ _ "block" refl (one_field sees q p old.0 count 1 refl)
+          update [ "opened", "block" ] [ "alive" ] (read_close emp κ τ _)
           let f = core.slice-from_raw_parts-contract
           _ ←
-              invoking τ t
+              invoking _ _
                 (bounded_callee G B f
-                  (record { T = core.slot-Slot-source S.declarations x.T; T-lives = x.T-lives })
+                  (record { T = core.slot-Slot-source S.declarations g.T; T-lives = g.T-lives })
                   (use_among G B.callees used uses (calls_function f) refl)
                   (tt, (met.0,
-                    (record { satisfied = by_fact (⊑_append (fact_of met.1.0.satisfied) ⊑_static) }, tt))))
+                    (record { satisfied = by_fact (⊑_append (fact_of met.1.1.1.1.1.1.1.1.0.satisfied) ⊑_static) }, tt))))
                 (record {
-                  ghost = (λ _. κ, record { lower = record { models = ms } });
-                  models = listed [ scalar_model (ptr start), number (length ms) ];
-                  values = to_values [ ptr start, a_usize (length ms) ];
+                  ghost = (λ _. κ, record { lower = record { models = slots } });
+                  models = listed [ pointer_model old.0, number count ];
+                  values = to_values [ ptr old.0, a_usize count ];
                 },
                   tt)
                 [ "values" ] "slice" refl lasts (passed_on B t _ suits)
@@ -202,7 +163,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 (add_emp
                   ⨾ mono (give parts) itself
                   ⨾ only_starred
-                      (and_scalar G _ (ptr start) (and_scalar G _ (a_usize (length ms)) itself))
+                      (and_scalar G _ (ptr old.0) (and_scalar G _ (a_usize count) itself))
                       λ _. asking_within B.wanted (record { lower = refl }) (asked.1).3.0)
           o ← obtain "slice" itself
           have [ "slice" ] [ "slice", "_", "model" ] itself
@@ -212,9 +173,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           let (is_slice, _) =
               slice_parts
                 (declared_variants (K.has_types core.slice-RefSlice-head.id _ refl)
-                  (to_args [ concrete_of (Slot T) ]) refl)
+                  (to_args [ concrete_of U ]) refl)
                 typed
           rewriting_latest refl is_slice
+          -- The slice is taken apart and rebuilt at each of three reborrows.
           assigning refl
           assigning refl
           assigning refl
@@ -228,85 +190,65 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           leaving [ "slice" ] refl (
               choosing _ o.0 (
                 along (own _ o.0) is_slice
-                ⨾ with_clause λ π.
-                    ap (map (decode x.T.decode π)) (ap unlisted is_model ∙ unlisted_listed ms)))
+                ⨾ with_clause λ π. decoded_list (decode g.T.decode π) slots is_model))
 
-  pub vec-block-impl-Slots-T-2-as_mut_slice-by_hand : goals.vec-block-impl-Slots-T-2-as_mut_slice
-  vec-block-impl-Slots-T-2-as_mut_slice-by_hand G B x uses _ _ =
-      let used = goals.vec-block-impl-Slots-T-2-as_mut_slice-uses in
+  pub vec-block-impl-Slots-T-A-2-as_mut_slice-by_hand :
+      goals.vec-block-impl-Slots-T-A-2-as_mut_slice
+  vec-block-impl-Slots-T-A-2-as_mut_slice-by_hand G B g uses met _ =
+      let T = g.T.name in
+      let A = g.A.name in
+      let U = Slot T in
+      let used = goals.vec-block-impl-Slots-T-A-2-as_mut_slice-uses in
       let K = known_by G B.callees used uses in
-      let defined = use_among G B.callees used uses core.slot-Slot-ownership refl in
-      let slots = are_slots x.T.name defined (K.has_types core.slot-Slot-head.id _ refl) refl in
-      let blocks = use_among G B.callees used uses contracts.vec-block-Slots-ownership refl in
-      implementing src.vec-block-impl-Slots-T-2-as_mut_slice [ concrete_of x.T.name ]
-        (goal_contract contracts.vec-block-impl-Slots-T-2-as_mut_slice-contract none B x) K refl refl
+      let sees =
+        opening G B used uses (members g.A-Allocator) T A g.A-Allocator-witness refl refl refl in
+      implementing src.vec-block-impl-Slots-T-A-2-as_mut_slice
+        [ concrete_of T, concrete_of A, g.A-Allocator-witness ]
+        (goal_contract contracts.vec-block-impl-Slots-T-A-2-as_mut_slice-contract none B g) K refl
+        refl
         λ (a, _) τ t lasts suits. do
           let instance calm = entered B t suits
           let instance builtins = G.runtime.builtins
-          let instance slices = slices_used G B.callees used uses refl
-          let T = x.T.name
           let κ = a.ghost.0 0
+          let within = ⊑_trans (fact_of met.1.0.satisfied) (fact_of met.1.1.0.satisfied)
+          let inside = ⊑_trans (⊑_trans lasts (meet_right κ _)) within
           let in_use = ⊑_trans lasts (meet_left κ _)
-          let m = left_of a.models
-          let self = first_value a.values
-          let p = pointer_of self
-          let c = concrete_of (Slots T)
-          let declared =
-              declared_variants (K.has_types types.vec-block-Slots-head.id _ refl)
-                (to_args [ concrete_of T ]) refl
-          let now = mut_now m
-          let ms = unlisted now
-          let n = length ms
-          let U = Slot T
-          have [ "pre" ] [ "self" ] (first _ ⨾ first _)
-          is_mut ← learn [ "self" ] (mut_shape κ (Slots T) m self)
-          have [ "self" ] [ "self" ] (along (λ y. own (Mut κ (Slots T)) y self) is_mut)
-          update [ "self", "alive" ] [ "opened", "self" ]
-              (mut_open emp τ (Slots T) (mut_name m) now self in_use)
-          v ← obtain "self" itself
-          let start = start_of v
-          typed ← learn [ "self" ] (first _ ⨾ points_typed c whole p v)
-          have [ "self" ] [ "fields", "block" ] (mono itself (slots_out blocks T now v))
-          both ← learn [ "block" ] (block_parts now v slots)
-          let parts = both.1
-          facts ← obtain "block" itself
-          have [ "fields" ] [ "start", "capacity", "padding" ] (fields_out declared typed whole p)
-          laid ← sizing refl
-          let is_array = parts_array U start n laid parts
+          let γ = mut_name (left_of a.models)
+          let p = pointer_of (first_value a.values)
+          let slots = unlisted (mut_now (left_of a.models))
+          let count = length slots
+          let decoding = decode g.T.decode
+          have [ "pre" ] [ "arguments", "requires" ] itself
+          have [ "arguments" ] [ "self", "other" ] itself
+          update [ "self", "alive" ] [ "self" ]
+              (open_slots sees κ τ (left_of a.models) (first_value a.values) in_use inside)
+          is_place ← obtain "self" itself
+          old ← obtain "self" itself
+          have [ "self" ] [ "opened", "alive", "contents", "block" ] itself
+          addressing refl is_place
+          assigning refl
+          asked ← learn [ "requires" ] (observed_possible _)
+          parts ← learn [ "contents" ] (buffered_parts U old.0 count slots)
+          have [ "block" ] [ "start", "capacity", "padding" ] itself
           loading _ _ "start" refl itself
           converting refl as_raw refl
           loading _ _ "capacity" refl itself
-          rewriting_latest refl (ap a_usize (sym both.0))
-          have [ "start", "capacity", "padding" ] [ "fields" ] (fields_in declared typed whole p)
-          have [ "block" ] [ "array", "right" ] (mono (places_array U ms is_array refl) itself)
-          update [ "opened", "array", "fields", "right" ] [ "all" ] (
-              mut_onto emp (points c whole p v ∗ mean (allocation_if_any T start (slice_length v))) κ τ
-                (Slots T) (mut_name m) self (Array U n) (listed ms) start (as_long_as (listed ms))
-                λ w. by do
-                  from [ "array", "fields", "right" ]
-                  is ← learn [ "array" ] (array_facts U n w start)
-                  have [ "array", "right" ] [ "block" ] (
-                      mono (array_places U n w start) itself
-                      ⨾ give (facts.0, ((is.0).0, (is.0).1 ∙ both.0), facts.2)
-                      ⨾ slots_in blocks T w v)
-                  exact [ "fields", "block" ] (
-                      place_in w p v (Slots T)
-                      ⨾ along (λ y. place (Slots T) y p)
-                          (sym (is_as_long (listed ms) w (listed_length ms refl) is.0))))
-          ε ← obtain "all" itself
-          have [ "all" ] [ "array", "link", "alive" ] itself
-          update [ "array", "alive" ] [ "values", "alive" ]
-              (array_as_values τ U ε start ms in_use is_array)
+          update [ "opened", "alive", "contents", "start", "capacity", "padding" ]
+              [ "values", "alive" ]
+              (lend_slots sees κ τ γ p old slots in_use
+                (⊑_trans (asked.1).3.1.0 (fact_of met.1.1.0.satisfied)))
+          ε ← obtain "values" itself
+          have [ "values" ] [ "values", "link" ] itself
           let f = core.slice-from_raw_parts_mut-contract
           _ ←
-              invoking τ t
+              invoking _ _
                 (the_callee G B f
-                  (record { T = core.slot-Slot-source S.declarations x.T; T-lives = [] })
+                  (record { T = core.slot-Slot-source S.declarations g.T; T-lives = [] })
                   (use_among G B.callees used uses (calls_function f) refl) (tt, (for_ever, tt)))
                 (record {
-                  ghost = (λ _. κ, record { lower = record { name = ε; models = ms } });
-                  models = listed [ scalar_model (ptr start), number (length ms) ];
-                  values = to_values [ ptr start, a_usize (length ms) ];
+                  ghost = (λ _. κ, record { lower = record { name = ε; models = slots } });
+                  models = listed [ pointer_model old.0, number count ];
+                  values = to_values [ ptr old.0, a_usize count ];
                 },
                   tt)
                 [ "values" ] "slice" refl (⊑_meet in_use ⊑_static) (passed_on B t _ suits)
@@ -314,7 +256,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 (add_emp
                   ⨾ mono (give parts) itself
                   ⨾ only_starred
-                      (and_scalar G _ (ptr start) (and_scalar G _ (a_usize (length ms)) itself))
+                      (and_scalar G _ (ptr old.0) (and_scalar G _ (a_usize count) itself))
                       λ _. asking_within B.wanted (record { lower = refl }) ⊑_static)
           o ← obtain "slice" itself
           have [ "slice" ] [ "slice", "_", "model" ] itself
@@ -324,9 +266,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           let (is_slice, _) =
               slice_parts
                 (declared_variants (K.has_types core.slice-MutSlice-head.id _ refl)
-                  (to_args [ concrete_of (Slot T) ]) refl)
+                  (to_args [ concrete_of U ]) refl)
                 typed
           rewriting_latest refl is_slice
+          -- The slice is taken apart and rebuilt at each of three reborrows.
           assigning refl
           assigning refl
           assigning refl
@@ -341,10 +284,38 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
               choosing _ o.0 (
                 mono (along (own _ o.0) is_slice) (
                   to_clause λ π e. record {
-                    before =
-                        ap (map (decode x.T.decode π))
-                          (ap (λ y. unlisted (mut_now y)) is_model ∙ unlisted_listed ms);
+                    before = decoded_list (decoding π) slots (ap mut_now is_model);
                     after =
-                        ap (decode_list (decode x.T.decode) π) e
-                        ∙ ap (λ y. (decode_mut_slice (decode x.T.decode) π y).new) (sym is_model);
+                        decoded_list (decoding π) (unlisted (as_long_as (listed slots) (π ε))) e
+                        ∙ ap (λ m. (decode_mut_slice decoding π m).new) (sym is_model);
                   })))
+
+  pub vec-block-impl-Slots-T-A-allocator-by_hand : goals.vec-block-impl-Slots-T-A-allocator
+  vec-block-impl-Slots-T-A-allocator-by_hand G B g uses met _ =
+      let T = g.T.name in
+      let A = g.A.name in
+      let used = goals.vec-block-impl-Slots-T-A-allocator-uses in
+      let K = known_by G B.callees used uses in
+      let sees =
+        opening G B used uses (members g.A-Allocator) T A g.A-Allocator-witness refl refl refl in
+      implementing src.vec-block-impl-Slots-T-A-allocator
+        [ concrete_of T, concrete_of A, g.A-Allocator-witness ]
+        (goal_contract contracts.vec-block-impl-Slots-T-A-allocator-contract none B g) K refl refl
+        λ (a, _) τ _ lasts _. do
+          let instance builtins = G.runtime.builtins
+          let κ = a.ghost.0 0
+          let within = ⊑_trans (fact_of met.1.0.satisfied) (fact_of met.1.1.0.satisfied)
+          let inside = ⊑_trans (⊑_trans lasts (meet_right κ _)) within
+          let self = left_of a.models
+          let p = pointer_of (first_value a.values)
+          let in_use : τ.lifetime ⊑ κ = ⊑_trans lasts (meet_left κ _)
+          have [ "pre" ] [ "view" ] (first _ ⨾ first _ ⨾ ref_out κ (Slots sees) self _)
+          update [ "view", "alive" ] [ "view", "alive" ] (look_slots sees τ self p in_use inside)
+          old ← obtain "view" itself
+          have [ "view" ] [ "_", "alloc", "_" ] itself
+          addressing refl old.2
+          returning refl
+          leaving [ "alloc" ] refl (
+              choosing _ old.1 (
+                ref_in κ A old.1 (ptr (alloc_at sees p))
+                ⨾ with_plain λ _. tt))

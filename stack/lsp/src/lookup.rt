@@ -3,14 +3,15 @@
 
 //! What a name in a file means, and which names can be written at a place.
 //!
-//! By names alone: `x.len` finds every field and method `len` of the crate,
-//! as the type of `x` is not known here. A path to something that the
+//! By name, `x.len` finds every field and method `len` of the crate.
+//! A checked call can narrow that choice. A path to something that the
 //! workspace does not declare finds nothing, rather than its namesakes.
 
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::check::{Method, Methods};
 use crate::lexer::{Kind, Token};
 use crate::source::{Decl, Source, What, KEYWORDS};
 use crate::workspace::Workspace;
@@ -279,6 +280,40 @@ pub fn shown(workspace: &Workspace, path: &Path, source: &Source, decl: &Decl) -
 
 /// The declarations of the name at a place, the likeliest kind only.
 pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<Found> {
+    with_calls(workspace, path, offset, &mut Methods::default())
+}
+
+impl Key {
+    /// Only a call with an unknown receiver type needs the compiler's choice.
+    pub fn method<'a>(
+        &self, workspace: &mut Workspace, path: &Path, source: &Source, token: usize, methods: &'a mut Methods<'_>,
+    ) -> Option<&'a Method> {
+        if self.reach != Reach::Dot(None) {
+            return None;
+        }
+        let method = methods.method(workspace, path, source.analysis_offset(source.call_end(token)?))?;
+        (method.call_start <= source.analysis_offset(source.tokens[token].start)).then_some(method)
+    }
+}
+
+/// Narrow a method lookup only to a declaration that the workspace already found.
+pub fn narrow(workspace: &mut Workspace, found: &mut Vec<Found>, target: Option<&Method>) {
+    if let Some(method) = target
+        && let Some(at) = found.iter().position(|f| {
+            f.path == method.file && workspace.source(&f.path).is_some_and(|file| {
+                (file.analysis_offset(f.at.start)..file.analysis_offset(f.at.end)) == method.name
+            })
+        })
+    {
+        found.swap(0, at);
+        found.truncate(1);
+    }
+}
+
+/// The declarations at a place, using checked calls when available.
+pub fn with_calls(
+    workspace: &mut Workspace, path: &Path, offset: usize, methods: &mut Methods<'_>,
+) -> Vec<Found> {
     let Some(source) = workspace.source(path) else {
         return Vec::new();
     };
@@ -301,10 +336,12 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
         Some(Named::Other(key)) => (name, key),
     };
     let name = own_name(&source, token, name);
+    let target = key.method(workspace, path, &source, token, methods);
     for is_near in [true, false] {
         let files = if is_near { workspace.crate_of(path) } else { workspace.files() };
         let mut found = choose(&declared(workspace, files, name), path, &key);
         if !found.is_empty() {
+            narrow(workspace, &mut found, target);
             found.truncate(MAX_FOUND);
             return found;
         }

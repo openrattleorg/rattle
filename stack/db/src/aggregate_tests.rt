@@ -324,6 +324,39 @@ fn fold_skips_nulls_and_gives_null_over_nothing() {
 }
 
 #[test]
+fn fold_passes_through_an_input_error() {
+    for agg in [Agg::Sum, Agg::Avg, Agg::Min, Agg::Max] {
+        let values = [Ok(int(12)), Err("could not read value".to_string()), Ok(int(3))];
+        assert_eq!(aggregate::fold(agg, values.into_iter()).unwrap_err(), "could not read value", "{agg:?}");
+    }
+}
+
+#[test]
+fn fold_column_reads_the_requested_column() {
+    let first = [text("east"), int(-9)];
+    let missing = [text("west"), Value::Null];
+    let last = [text("north"), int(4)];
+    let rows: [&[Value]; 3] = [&first, &missing, &last];
+    // The second column has two numbers: -9 + 4 = -5, and -5 / 2 truncates to -2.
+    assert_eq!(aggregate::fold_column(Agg::Sum, &rows, 1).unwrap(), int(-5));
+    assert_eq!(aggregate::fold_column(Agg::Avg, &rows, 1).unwrap(), int(-2));
+    assert_eq!(aggregate::fold_column(Agg::Min, &rows, 1).unwrap(), int(-9));
+    assert_eq!(aggregate::fold_column(Agg::Max, &rows, 1).unwrap(), int(4));
+    assert_eq!(aggregate::fold_column(Agg::Sum, &rows, 0).unwrap_err(), "sum can't take text");
+    assert_eq!(aggregate::fold_column(Agg::Avg, &rows, 0).unwrap_err(), "avg can't take text");
+}
+
+#[test]
+fn fold_column_without_values_gives_null() {
+    let missing = [int(42), Value::Null];
+    let rows: [&[Value]; 1] = [&missing];
+    for agg in [Agg::Sum, Agg::Avg, Agg::Min, Agg::Max] {
+        assert_eq!(aggregate::fold_column(agg, &rows, 1).unwrap(), Value::Null, "{agg:?}");
+        assert_eq!(aggregate::fold_column(agg, &[], 1).unwrap(), Value::Null, "{agg:?}");
+    }
+}
+
+#[test]
 fn check_grouped_accepts_grouping_columns_and_rejects_others() {
     let group = vec![Expr::Column("a".into())];
     assert!(aggregate::check_grouped(&Expr::Column("a".into()), &group).is_ok());

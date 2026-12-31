@@ -348,7 +348,7 @@ CONTROLS = [
     ("scripts/tree_checks.py", '    Check("no build output or huge file is tracked", script("tracked_binaries.py")),  # MISTAKES.yaml build-output-committed\n', "",
      "test_tracked_binaries", "test_the_repo_checks_run_it"),
     # ... or leaves the landing, so it reaches main.
-    ("../tools/maintainer/land-pr.sh", "python3 -B .github/scripts/tree_checks.py --base origin/main --upstream refs/upstream/main\n", "",
+    ("../tools/maintainer/land-pr.sh", '"$sb" python3 -B .github/scripts/tree_checks.py --base origin/main --upstream refs/upstream/main\n', "",
      "test_tracked_binaries", "test_the_landing_runs_it_before_the_push"),
     # Only direct dependents count, so a change two crates down skips controls it can break.
     ("scripts/stack_scope.py", "if folder not in reach and deps & reach:", "if folder not in reach and deps & changed:",
@@ -439,6 +439,12 @@ CONTROLS = [
     # The timer starts a run of main like any other, and the scope step never hears that it should be whole.
     ("workflows/main-whole.yml", "gh workflow run antt.yml --ref main -f whole=true", "gh workflow run antt.yml --ref main",
      "test_stack_scope", "test_the_timed_run_is_whole"),
+    # The upstream sync drops the required landing gate when its tree needs it.
+    ("workflows/upstream-sync.yml", "gh workflow run landing.yml --ref upstream-sync", "true",
+     "test_upstream_sync", "test_it_dispatches_landing_for_antt_code"),
+    # The sync misreads a renamed AnTT source path as the excluded destination.
+    ("workflows/upstream-sync.yml", "git diff -z --no-renames --name-only main upstream-sync",
+     "git diff --name-only main upstream-sync", "test_upstream_sync", "test_it_dispatches_landing_for_antt_code"),
     (ANTT, "          WHOLE: ${{ inputs.whole }}\n", "",
      "test_stack_scope", "test_the_timed_run_is_whole"),
     # The whole run waits in the group of the runs started by hand, and the next of them takes its place.
@@ -535,6 +541,10 @@ CONTROLS = [
     # A comment of anyone that holds the mark counts as a start of CI.
     ("scripts/automerge_bot.py", 'if (c.get("user") or {}).get("login") == "github-actions[bot]" and CI_MARK in body:', "if CI_MARK in body:",
      "test_automerge_bot.HeadAndCaps", "test_only_the_bots_own_comments_count_as_ci_starts_of_an_author"),
+    # One waiting run that GitHub refuses to start ends the step, and with it every merge (#2301).
+    ("scripts/automerge_bot.py", "            except subprocess.CalledProcessError as e:\n                reason",
+     "            except ZeroDivisionError as e:\n                reason",
+     "test_automerge_bot.HeadAndCaps", "test_a_run_that_github_refuses_to_start_holds_up_no_other"),
     # /claim releases and /release claims.
     ("scripts/claim.py", '    if first == "/claim":\n        return claim(', '    if first == "/release":\n        return claim(',
      "test_claim.Commands", "test_each_command_does_its_own_work_and_other_text_does_none"),
@@ -697,7 +707,8 @@ CONTROLS = [
      "test_rustc_uses", ("test_a_call_is_found_in_each_kind_of_file", "test_every_rust_tool_is_a_call_and_so_is_installing_one")),
     # The text of a document counts as well as its code blocks.
     ("scripts/rustc_uses.py", "code = not path.endswith(\".md\")", "code = True",
-     "test_rustc_uses", ("test_a_document_counts_by_its_code_blocks", "test_what_starts_no_program_is_no_call")),
+     "test_rustc_uses", ("test_a_document_counts_by_its_code_blocks", "test_what_starts_no_program_is_no_call",
+                          "test_a_translation_may_repeat_the_lines_of_its_english_page_and_no_others")),
     # Shipped text that is no longer the proved one passes.
     ("scripts/proved_text.py", "        if a != b:\n", "        if False:\n",
      "test_proved_text", ("test_a_changed_line_is_named", "test_a_shipped_file_of_rattle_is_read_too")),
@@ -988,7 +999,7 @@ CONTROLS = [
      "test_land_pr.Landing.test_the_page_is_published_at_once_or_left_to_the_caller",
      "test_the_page_is_published_at_once_or_left_to_the_caller"),
     # The landing asks nothing when main moved while it waited for the checks.
-    ("../tools/maintainer/land-pr.sh", 'if [ "$(git rev-parse origin/main)" != "$main_before" ] &&', "if false &&",
+    ("../tools/maintainer/land-pr.sh", 'if [ "$(git rev-parse origin/main)" != "$main_before" ]; then\n  # The merge is made here', "if false; then\n  # The merge is made here",
      "test_land_pr.Landing.test_main_that_moved_while_the_checks_ran_is_checked_with_the_pull_request",
      "test_main_that_moved_while_the_checks_ran_is_checked_with_the_pull_request"),
     # A refused checklist pull request leaves the bot's run green, so nobody hears of it.
@@ -1084,6 +1095,13 @@ CONTROLS = [
     # (MISTAKES.yaml bot-greets-its-own-branch).
     ("scripts/automerge_bot.py", "        if own_branch(raw):\n", "        if False:\n",
      "test_automerge_gate", "test_the_bots_own_branch_gets_no_first_contribution_note"),
+    # A review shares the head of a pull request and is sent for approval too.
+    ("scripts/automerge_bot.py", 'if run.get("event") == "pull_request"]', 'if run.get("event")]',
+     "test_automerge_bot.ApproveCi", "test_a_review_on_the_same_head_is_left_alone"),
+    # Giving up on one approval gives up on all the runs behind it.
+    ("scripts/automerge_bot.py", 'refused by GitHub: {reason}")\n                continue',
+     'refused by GitHub: {reason}")\n                break',
+     "test_automerge_bot.ApproveCi", "test_a_refusal_takes_no_slot_and_the_next_run_starts"),
     # One pusher may fill every slot (MISTAKES.yaml own-pushes-crowd-out-contributors).
     (S, 'if own >= limits["author_runs"]:', 'if own > limits["pr_runs"]:',
      "test_ci_slots", "test_one_pusher_starts_no_more_than_their_share"),
@@ -1122,7 +1140,8 @@ CONTROLS = [
     (S, 'return bool(left) and all(', 'return all(',
      "test_ci_slots", ("test_a_run_whose_jobs_cannot_be_read_takes_a_slot",
                        "test_a_mac_job_beside_a_linux_job_takes_a_slot",
-                       "test_the_pump_fills_the_slot_of_a_run_with_only_a_mac_left")),
+                       "test_the_pump_fills_the_slot_of_a_run_with_only_a_mac_left",
+                       "test_failed_tests_do_not_hold_back_long_jobs")),
     # The admit step counts by a rule of its own.
     (S, 'in_the_way(runs["workflow_runs"], jobs_of), limits)', 'runs["workflow_runs"], limits)',
      "test_ci_slots", "test_a_run_with_only_mac_jobs_left_takes_no_slot"),
@@ -1139,7 +1158,7 @@ CONTROLS = [
      "test_ci_slots", "test_the_hold_label_stops_merging_and_nothing_else"),
     # Two long jobs run while test runs wait for a machine.
     (S, '(limits["long_jobs"] if tests_wait else limits["long_jobs_idle"])', 'limits["long_jobs_idle"]',
-     "test_ci_slots", "test_one_long_job_while_tests_wait"),
+     "test_ci_slots", ("test_one_long_job_while_tests_wait", "test_failed_tests_do_not_hold_back_long_jobs")),
     # A run of main that got no machine is taken for a verdict, so main waits for the next merge.
     (S, 'verdict(jobs_of(newest["id"])) is not None or', 'verdict(jobs_of(newest["id"])) is None or',
      "test_ci_slots", "test_main_gets_a_run_when_its_newest_commit_has_no_verdict"),
@@ -1273,7 +1292,7 @@ CONTROLS = [
     ("scripts/review_hold.py", "WAIT_DAYS = 7 ", "WAIT_DAYS = 0 ",
      "test_review_hold", "test_substitute_before_seven_days_does_not_count"),
     # The landing merges on green checks alone.
-    ("../tools/maintainer/land-pr.sh", 'if ! python3 -B "$review_hold" "$repo" "$pr" "$head" "$roles" >&2; then', "if false; then",
+    ("../tools/maintainer/land-pr.sh", 'if ! python3 -I -B "$aside/review_hold.py" "$repo" "$pr" "$head" "$roles" >&2; then', "if false; then",
      "test_land_pr.Landing.test_standing_request_stops_the_merge_call", "test_standing_request_stops_the_merge_call"),
     # A pull request that takes a reviewer off MAINTAINERS is free of that reviewer's request.
     ("../tools/maintainer/land-pr.sh", 'git show "$main_before:MAINTAINERS" >"$roles"',
@@ -1281,7 +1300,8 @@ CONTROLS = [
      "test_land_pr.Landing.test_roles_are_read_from_main_and_not_from_the_pull_request",
      "test_roles_are_read_from_main_and_not_from_the_pull_request"),
     # The required check leaves the reviews out.
-    ("scripts/trusted_base.py", "max(code, holds(head), proofs(argv[0], head), runs(head))", "max(code, proofs(argv[0], head), runs(head))",
+    ("scripts/trusted_base.py", "max(code, holds(head), proofs(argv[0], head), runs(head, files))",
+     "max(code, proofs(argv[0], head), runs(head, files))",
      "test_trusted_base", "test_standing_request_fails_the_required_check"),
     # The required check judges by main as it was at the last push, and a proof from a newer main never counts.
     ("workflows/trusted-base.yml", 'echo "base=$base"', 'echo "base=$(jq -r .base.sha "$RUNNER_TEMP/pr.json")"',
@@ -1328,7 +1348,7 @@ CONTROLS = [
     ("../tools/maintainer/land-queue.py", "if wanted and not start:", "if False:",
      "test_land_queue", "test_a_missing_proof_is_named_without_land_and_not_started"),
     # A pull request that waits for its checks is landed all the same.
-    ("../tools/maintainer/land-queue.py", 'waits_for_a_person(pull) or waits_for_ci(checks(pull["headRefOid"]))', "waits_for_a_person(pull)",
+    ("../tools/maintainer/land-queue.py", 'waits_for_a_person(pull) or waits_for_ci(runs)', "waits_for_a_person(pull)",
      "test_land_queue", "test_a_pull_request_that_waits_never_holds_a_ready_one"),
     # An old red run beside a newer green one is left, and GitHub refuses the merge.
     ("../tools/maintainer/ci_ok.py", 'if now == "passed" and old:', "if False:",
@@ -1342,7 +1362,7 @@ CONTROLS = [
     ("../tools/maintainer/ci_ok.py", "if started and tries < 2 and", "if False and",
      "test_land_pr", "test_a_run_that_never_starts_is_started_again"),
     # A refused landing says that something is red, and not what.
-    ("../tools/maintainer/land-pr.sh", 'is not green: $(python3 -B "$aside/why_red.py" "$head"', 'is not green: $(true',
+    ("../tools/maintainer/land-pr.sh", 'is not green: $(python3 -I -B "$aside/why_red.py" "$head"', 'is not green: $(true',
      "test_land_pr", "test_a_refused_landing_ends_with_the_reason"),
     # A status that anybody set counts as the owner's approval.
     ("../tools/maintainer/land-queue.py", 'return (status.get("creator") or {}).get("login") == OWNER', "return True",
@@ -1365,26 +1385,56 @@ CONTROLS = [
     ("../tools/maintainer/land-queue.py", 'run["conclusion"] not in red_runs.PASSING', 'run["conclusion"] == "failure"',
      "test_land_queue", "test_a_check_that_neither_passed_nor_failed_by_name_is_red"),
     # The required check leaves the proof runs out.
-    ("scripts/trusted_base.py", "max(code, holds(head), proofs(argv[0], head), runs(head))", "max(code, holds(head), runs(head))",
+    ("scripts/trusted_base.py", "max(code, holds(head), proofs(argv[0], head), runs(head, files))",
+     "max(code, holds(head), runs(head, files))",
      "test_trusted_base", "test_a_missing_proof_run_fails_the_required_check"),
     # The required check leaves the runs of the other workflows out.
-    ("scripts/trusted_base.py", "proofs(argv[0], head), runs(head))", "proofs(argv[0], head))",
-     "test_trusted_base", "test_a_red_run_of_another_workflow_fails_the_required_check"),
+    ("scripts/trusted_base.py", "proofs(argv[0], head), runs(head, files))", "proofs(argv[0], head))",
+     "test_trusted_base", ("test_a_red_run_of_another_workflow_fails_the_required_check",
+                           "test_the_other_runs_see_the_changed_files")),
+    # The required check reads the changed files but never asks for the landing gate.
+    ("scripts/trusted_base.py", "require_landing=red_runs.needs_landing(files)", "require_landing=False",
+     "test_trusted_base", ("test_the_other_runs_of_the_pull_request_in_the_environment_are_read",
+                           "test_the_landing_gate_is_asked_by_the_other_runs_only_for_antt_code")),
+    # The landing gate's name is put back among the advisory jobs.
+    ("scripts/red_runs.py", 'ADVISORY = {"release build (Windows x86-64)", "release build (Windows arm64)"}',
+     'ADVISORY = {"release build (Windows x86-64)", "release build (Windows arm64)", "devloop --landing (Linux x86-64)"}',
+     "test_red_runs", "test_the_landing_gate_is_required_for_antt_code"),
+    # A landing gate that was cancelled before a machine, or skipped, is taken for a pass.
+    ("scripts/red_runs.py", "            if said == NO_MACHINE:\n                said = GOING\n",
+     "            if False:\n                said = GOING\n",
+     "test_red_runs", "test_the_landing_gate_is_required_for_antt_code"),
+    # The landing gate is never required because its missing run is not a going gate.
+    ("scripts/red_runs.py", "    if require_landing:\n        last = list(newest_jobs(landing_runs, jobs_of))\n",
+     "    if False:\n        last = list(newest_jobs(landing_runs, jobs_of))\n",
+     "test_red_runs", ("test_the_landing_gate_is_required_for_antt_code",
+                       "test_the_landing_gate_requires_its_named_job")),
+    # A passing job beside the named landing job stands in for the gate.
+    ("scripts/red_runs.py", '        gate = [job for job in last if job["name"] == LANDING]\n', "        gate = last\n",
+     "test_red_runs", "test_the_landing_gate_requires_its_named_job"),
     # A run that is still going passes for one that passed.
     ("scripts/red_runs.py", "return NO_MACHINE if waits_for_a_mac(job) else GOING", "return None",
-     "test_red_runs", ("test_a_run_that_is_still_going_is_waited_for", "test_it_waits_until_the_last_one_has_ended")),
+     "test_red_runs", ("test_a_run_that_is_still_going_is_waited_for", "test_it_waits_until_the_last_one_has_ended",
+                       "test_the_landing_gate_is_required_for_antt_code")),
     # A job that no machine took is red.
     ("scripts/red_runs.py", 'if job["conclusion"] == "cancelled" and not had_a_machine(job) else RED', "if False else RED",
-     "test_red_runs", "test_a_job_without_a_machine_is_named_and_holds_nothing"),
+     "test_red_runs", ("test_a_job_without_a_machine_is_named_and_holds_nothing",
+                       "test_the_landing_gate_is_required_for_antt_code")),
     # A run started by hand that skipped the red job, or found no machine for it, hides it.
     ("scripts/red_runs.py", 'if job["conclusion"] != "skipped" and not (says(job) == NO_MACHINE and job["name"] in last):', "if True:",
      "test_red_runs", "test_a_job_that_passed_in_a_run_started_by_hand_counts"),
     # Nobody starts the required check again, and a finished pull request stays red.
     ("scripts/ci_slots.py", "(1 if run[\"conclusion\"] == \"success\" else 0)", "None",
      "test_ci_slots", ("test_trusted_base_is_asked_again_when_the_other_runs_have_ended",
-                       "test_one_pass_of_the_pump_starts_trusted_base_again")),
+                       "test_one_pass_of_the_pump_starts_trusted_base_again",
+                       "test_a_skipped_landing_run_does_not_ask_trusted_base_again",
+                       "test_the_pump_rechecks_when_the_paths_no_longer_need_landing",
+                       "test_trusted_base_asks_again_for_stale_duplicate_red_runs")),
+    # A missing landing run at a head that no longer needs the gate keeps trusted-base red.
+    ("scripts/ci_slots.py", 'require_landing=needed[number]', "require_landing=None",
+     "test_ci_slots", "test_the_pump_rechecks_when_the_paths_no_longer_need_landing"),
     # The landing by hand does not look at the other workflows.
-    ("../tools/maintainer/land-pr.sh", ' || ! python3 -B "$red_runs" "$repo" "$head" --wait >&2 ||\n', " ||\n",
+    ("../tools/maintainer/land-pr.sh", ' || ! python3 -I -B "$aside/red_runs.py" "$repo" "$head" --wait --landing-paths "$landing_paths" >&2 ||\n', " ||\n",
      "test_land_pr.Landing", ("test_a_red_run_of_another_workflow_stops_the_landing",
                               "test_the_other_runs_are_waited_for_before_trusted_base_is_asked")),
     # A change to antt asks for no proof.

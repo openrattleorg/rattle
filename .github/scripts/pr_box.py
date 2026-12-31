@@ -40,6 +40,10 @@ on it or approves it. Their own pull requests start at once.
 Usage: GH_REPO=OWNER/NAME pr_box.py [--line] NUMBER    (needs gh and GH_TOKEN)
        --line judges the description alone, for trusted-base, which starts nothing
 """
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import json
 import os
 import re

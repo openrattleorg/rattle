@@ -1,0 +1,251 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The fields of a `packed` struct that may lie where their type isn't allowed to. Each is declared as
+//! `core`'s `Moved`, so `p.k` is `moved_into(p.k)`, a copy of what is there. The checker turns that back
+//! into a place where one is needed: for a `&raw`, which doesn't have to be aligned, and to assign.
+
+ghost { from Rattle.typeck.specs.Forms use HasOpenVariant };
+ghost { from Rattle.typeck.specs.Ids use Builds, Grows, HasExpr, HasField, HasTy };
+ghost { from RattleLemmas.Options use IfSome };
+
+use super::OpenVariant;
+use crate::checker::Checker;
+use crate::tree::Filling;
+use crate::{BinaryOp, Callee, Error, Expr, ExprKind, Statement};
+use base::{SmallVec, Span};
+use types::{Access, Head, LangItem, Ty};
+
+impl Checker<'_> {
+    /// The type of the value, the type that gives the alignment, and how many of those there are.
+    fn parts_of_moved(&self, ty: Ty) -> Option<(Ty, Ty, Ty)>
+        requires { HasTy self.now.cx ty }
+        ensures {
+            IfSome result
+              (λ it. HasTy self.now.cx it.0 × HasTy self.now.cx it.1 × HasTy self.now.cx it.2)
+        }
+    {
+        if let Head::Named(id) = self.cx.head(ty)
+            && self.cx.is_lang(id, LangItem::Moved)
+            && let &[value, unit, count] = self.cx.children(ty)
+        {
+            return Some((value, unit, count));
+        }
+        None
+    }
+
+    pub(crate) fn is_moved(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.parts_of_moved(ty).is_some()
+    }
+
+    /// The type that the source wrote for a field.
+    pub(crate) fn written_field_type(&self, declared: Ty) -> Ty
+        requires { HasTy self.now.cx declared }
+        ensures { HasTy self.now.cx result }
+    {
+        match self.parts_of_moved(declared) {
+            Some((value, _, _)) => value,
+            None => declared,
+        }
+    }
+
+    /// The value in a field, if that is a `Moved`.
+    pub(crate) fn out_of_moved(&mut self, field: Expr) -> Expr
+        requires { HasExpr self.old.cx field }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let Some((value, unit, count)) = self.parts_of_moved(self.cx.ty(field)) else {
+            return field;
+        };
+        let span = self.cx.span(field);
+        let Some(moved_into) = self.cx.lang(LangItem::MovedInto) else {
+            return self.reject(span, Error::MissingLangItem);
+        };
+        let callee = Callee::Item(moved_into, self.cx.add_types(&[value, unit, count]));
+        let operands = self.cx.add_exprs(&[field]);
+        self.cx.add(ExprKind::Call(callee, operands), value, span)
+    }
+
+    /// What a field of type `declared` holds for this value.
+    pub(crate) fn into_moved(&mut self, declared: Ty, value: Expr) -> Expr
+        requires { HasTy self.old.cx declared × HasExpr self.old.cx value }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let Some((ty, unit, count)) = self.parts_of_moved(declared) else {
+            return value;
+        };
+        let span = self.cx.span(value);
+        let Some(moved_from) = self.cx.lang(LangItem::MovedFrom) else {
+            return self.reject(span, Error::MissingLangItem);
+        };
+        let callee = Callee::Item(moved_from, self.cx.add_types(&[ty, unit, count]));
+        let operands = self.cx.add_exprs(&[value]);
+        self.cx.add(ExprKind::Call(callee, operands), declared, span)
+    }
+
+    /// A field that a literal gives this value.
+    pub(super) fn field_for(&mut self, begun: OpenVariant<'_>, field: (u32, Expr)) -> (u32, Expr)
+        requires { HasOpenVariant self.old.cx begun × HasField self.old.cx field }
+        ensures { Grows self.old.cx self.new.cx × HasField self.new.cx result }
+    {
+        let Some(declared) = begun.variant.fields().get(field.0 as usize) else {
+            return field;
+        };
+        let Head::Named(id) = begun.item.table().head_at(declared.ty()) else {
+            return field;
+        };
+        if !self.cx.is_lang(id, LangItem::Moved) {
+            return field;
+        }
+        let ty = self.instantiate_field(begun.span, begun.item, declared, begun.ty);
+        (field.0, self.into_moved(ty, field.1))
+    }
+
+    /// The field whose value this is, if `out_of_moved` made it.
+    pub(crate) fn moved_field(&self, value: Expr) -> Option<Expr>
+        requires { HasExpr self.now.cx value }
+        ensures { IfSome result (HasExpr self.now.cx) }
+    {
+        if let ExprKind::Call(Callee::Item(id, _), operands) = self.cx.kind(value)
+            && self.cx.is_lang(id, LangItem::MovedInto)
+            && let &[field] = self.cx.exprs(operands)
+        {
+            return Some(field);
+        }
+        None
+    }
+
+    /// The value of a `Moved` that a place is a part of, or is itself.
+    pub(crate) fn moved_around(&self, place: Expr) -> Option<Expr>
+        requires { HasExpr self.now.cx place }
+        ensures { IfSome result (HasExpr self.now.cx) }
+    {
+        let mut whole = place;
+        while let ExprKind::Field(base, _) | ExprKind::Index(base, _) = self.cx.kind(whole) {
+            whole = base;
+        }
+        self.moved_field(whole)?;
+        Some(whole)
+    }
+
+    /// Makes the value of each `Moved` that is around `operand` a place again, which may lie at any
+    /// address. A `Moved` can lie in the value of another one, if a `packed` struct is a field of one that
+    /// is packed more. A value left in between would be a copy, and the address that of the copy.
+    pub(crate) fn as_unaligned_place(&mut self, operand: Expr)
+        requires { HasExpr self.old.cx operand }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let mut place = operand;
+        while let Some(value) = self.moved_around(place)
+            && let Some(field) = self.moved_field(value)
+        {
+            let (span, ty) = (self.cx.span(value), self.cx.ty(value));
+            let pointer = self.pointer_to_field(span, false, field, ty);
+            self.cx.set_kind(value, ExprKind::Deref(pointer));
+            place = field;
+        }
+    }
+
+    /// What an assignment writes to: a place, or the value of a `Moved` that is replaced as a whole. That
+    /// `Moved` can't be a part of another one's value, which is a copy.
+    pub(crate) fn as_target(&mut self, written: Expr) -> Expr
+        requires { HasExpr self.old.cx written }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let field = self.moved_field(written);
+        if self.moved_around(field.unwrap_or(written)).is_some() {
+            return self.reject(self.cx.span(written), Error::UnalignedPart);
+        }
+        if let Some(field) = field {
+            self.use_uniquely(field);
+            return written;
+        }
+        let place = self.as_place(written);
+        self.use_uniquely(place);
+        place
+    }
+
+    /// `p.k += value`, as `{ let new = value; p.k = p.k + new; }`. If the value may change which place that
+    /// is, the block finds it first, with `let place = &mut p.k;`. A `Moved` is aligned, so that is fine.
+    pub(crate) fn assign_to_moved(
+        &mut self,
+        span: Span,
+        op: BinaryOp,
+        field: Expr,
+        old: Expr,
+        value: Expr,
+        is_found_first: bool,
+    ) -> Expr
+        requires { HasExpr self.old.cx field × HasExpr self.old.cx old × HasExpr self.old.cx value }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let (mut field, mut old) = (field, old);
+        let mut begun = Filling::new(3);
+        if is_found_first {
+            let declared = self.cx.ty(field);
+            let place = self.autoref(Access::Unique, field);
+            let (pattern, found) = self.unnamed(span, self.cx.ty(place), false);
+            let finding = Statement::Let {
+                pattern,
+                written: None,
+                value: Some(place),
+                otherwise: None,
+            };
+            begun = self.cx.fill_statement(begun, finding);
+            field = self.pointee(found, declared);
+            old = self.out_of_moved(field);
+        }
+
+        let (pattern, right) = self.unnamed(span, self.cx.ty(value), false);
+        let first = Statement::Let {
+            pattern,
+            written: None,
+            value: Some(value),
+            otherwise: None,
+        };
+        let started = self.cx.fill_statement(begun, first);
+
+        let ty = self.cx.ty(old);
+        let target = self.same_path(field);
+        let sum = self.operator(ExprKind::Binary(op, old, right), ty, span);
+        let made = self.into_moved(self.cx.ty(field), sum);
+        let unit = self.cx.unit();
+        let assignment = self
+            .cx
+            .add(ExprKind::Assign(None, target, made), unit, span);
+        let statements = self
+            .cx
+            .fill_statement(started, Statement::Expr(assignment));
+        let end = self.unit(span);
+        self.cx
+            .add(ExprKind::Block(statements.run(), end), unit, span)
+    }
+
+    /// Another expression for a place that `is_path`.
+    fn same_path(&mut self, path: Expr) -> Expr
+        requires { HasExpr self.old.cx path }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let mut steps = SmallVec::new();
+        let mut start = path;
+        while let ExprKind::Field(base, _)
+        | ExprKind::Deref(base)
+        | ExprKind::Borrow(_, base) = self.cx.kind(start)
+        {
+            steps.push(start);
+            start = base;
+        }
+        let mut made = self.copied_to(start, start);
+        while let Some(step) = steps.pop() {
+            let kind = match self.cx.kind(step) {
+                ExprKind::Field(_, index) => ExprKind::Field(made, index),
+                ExprKind::Borrow(access, _) => ExprKind::Borrow(access, made),
+                _ => ExprKind::Deref(made),
+            };
+            made = self.cx.add(kind, self.cx.ty(step), self.cx.span(step));
+        }
+        made
+    }
+}

@@ -1,17 +1,19 @@
 -- Copyright 2026 Open Rattle contributors
 -- SPDX-License-Identifier: Apache-2.0
 
--- Asking a function about each element of a slice and the next.
+-- Asking a function about each element of a slice and the next, or for the key of each.
 from RattleGenerated.Prelude use ThisTarget
 mod InOrder {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
-from Rattle.core.crate.invariants {𝓁} use HasPassed
+from Rattle.core.crate.invariants {𝓁} use HasPassed, HasPassedKeys
 use Rattle.core.crate.needs {𝓁} as needs
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop
-from Rattle.core.specs.Sequences.Search use AllNeighbors
+from Rattle.core.specs.Sequences.Search use AllNeighbors, Computes
 from Rattle.core.specs.Sequences.Slice use HasAt
 from Rattle.core.specs.Traits.Calls use EachCall, Reaches, at_start, called
-from Rattle.core.specs.Values.Splitting use Misses, OfNeighbors, first_break, upward
+from Rattle.core.specs.Traits.Cmp use Ordering, is_le
+from Rattle.core.specs.Values.Splitting use
+    FindsFirst, Misses, OfNeighbors, OfNextKey, first_break, first_break_by_key, upward
 from RattleOwnership.References use RefValue
 from native.List use drop, drop-drop, get_elem?, length, length-drop
 from std.Bool use Bool, false, false≢true, true
@@ -159,3 +161,204 @@ slice-sortedness-impl-RefSlice-a-T-is_sorted_by-returns-else-split_first-clause-
       does =
     tested g.F-FnMut.post _ _ test does true
       (slice-sortedness-impl-RefSlice-a-T-is_sorted_by-returns-else-split_first-clause-asks g known)
+
+-- ---- By a key
+
+mod _ {A F K : Type 0} (cmp : K → K → Option Ordering)
+    (post : F → RefValue A → K → F → Type 𝓁) where
+  abbrev FindsIn :
+      (list : List A) (start : F × K) (found : Option ℕ) (after : F × K) (count : ℕ) → Type 𝓁
+  FindsIn list start found after count =
+      FindsFirst (OfNextKey cmp post list) false count start found after
+
+  mod _ (list : List A) (start : F × K) where
+    abbrev Breaks : (result : Bool) → Type 𝓁
+    Breaks result =
+        (found : Option ℕ) × (after : F × K) × FindsFirst (OfNextKey cmp post list) false
+          (length list - 1) start found after
+        × ((result ≡ true) ↔ (found ≡ none))
+
+    mod _ (f g : F) (earlier later : K) (item : RefValue A) (ahead : List A)
+        (call : post f item later g) where
+      refused_key :
+          HasPassedKeys cmp post list start (f, earlier) (item.now ∷ ahead)
+          → is_le (cmp earlier later) ≡ false
+          → Breaks false
+      refused_key (turn, _, misses, left) refuses = (some turn, (g, later), (turn, (f, earlier),
+            omega (count list turn left), refl, misses, (item.now,
+            here list (turn + 1) (passed list turn left), call, sym refuses)),
+          (λ e. absurd (false≢true e), λ e. absurd (some-ne-none turn e)))
+
+      agreed_key :
+          HasPassedKeys cmp post list start (f, earlier) (item.now ∷ ahead)
+          → is_le (cmp earlier later) ≡ true
+          → HasPassedKeys cmp post list start (g, later) ahead
+      agreed_key (turn, _, misses, left) agrees = (suc turn, item.now, ((f, earlier), misses,
+            (item.now, here list (turn + 1) (passed list turn left), call, sym agrees)),
+          moved list turn left)
+
+    ended_keys : (f : F × K) → HasPassedKeys cmp post list start f [] → Breaks true
+    ended_keys f (turn, _, misses, left) =
+        let is : turn ≡ length list - 1 = omega (count list turn left) in
+        (none, f,
+          subst (λ count. Misses (OfNextKey cmp post list) false upward start count f) is misses,
+          (λ _. refl, λ _. refl))
+
+  abbrev KeyAnswers : (list : List A) (first : F) (result : Bool) → Type 𝓁
+  KeyAnswers list first result =
+      (found : Option ℕ) × (after : F) × first_break_by_key cmp post list first found after
+      × ((result ≡ true) ↔ (found ≡ none))
+
+  pairs : (x : A) (rest : List A) → length (x ∷ rest) - 1 ≡ length rest
+  pairs _ _ = omega
+
+  from_first :
+      (list : List A) (first next : F) (item : RefValue A) (rest : List A) (key : K) (result : Bool)
+      → list ≡ item.now ∷ rest
+      → post first item key next
+      → Breaks list (next, key) result
+      → KeyAnswers list first result
+  from_first list first next item rest key result parts call breaks =
+      subst (λ all. KeyAnswers all first result) (sym parts)
+        let (found, (after, last), finds, answers) =
+            subst (λ all. Breaks all (next, key) result) parts breaks in
+          (found, after, (key, next, last, call,
+              subst (FindsIn (item.now ∷ rest) (next, key) found (after, last))
+                (pairs item.now rest) finds),
+            answers)
+
+  empty_row : (list : List A) (first : F) → length list ≡ 0 → KeyAnswers list first true
+  empty_row [] first _ = (none, first, record { lower = (refl, refl) }, (λ _. refl, λ _. refl))
+  empty_row (_ ∷ _) _ is = absurd (omega only is)
+
+  -- What the answers say of a function that always gives an element the same key.
+  mod _ (first : F) (part : A → K) (does : Computes post first part) where
+    abbrev IsNext : A → A → Bool
+    IsNext x y = is_le (cmp (part x) (part y))
+
+    mod _ (list : List A) (start : F × K) (x : A) (at_first : HasAt list 0 x)
+        (starts : Reaches post first start.0) (is_key : start.1 ≡ part x) where
+      -- The state remembers the key of the element that it has come to.
+      remembers : (turns : ℕ) (state : F × K)
+          → Misses (OfNextKey cmp post list) false upward start turns state
+          → Reaches post first state.0 × (y : A) × HasAt list turns y × (state.1 ≡ part y)
+      remembers zero state same = (subst (λ it. Reaches post first it.0) same.lower starts, x,
+          at_first, sym (ap (λ it. it.1) same.lower) ∙ is_key)
+      remembers (suc turn) state (before, misses, (y, at_y, call, _)) =
+          let so_far = (remembers turn before misses).0 in
+          let same : turn + 1 ≡ suc turn = omega in
+          (called before.0 (record { now = y }) state.1 state.0 so_far call, y,
+            subst (λ place. HasAt list place y) same at_y,
+            does before.0 (record { now = y }) state.1 state.0 so_far call)
+
+      -- An answer is what the keys of the two neighbors say.
+      says : (turn : ℕ) (before after : F × K) (answer : Bool) (y z : A)
+          → Misses (OfNextKey cmp post list) false upward start turn before
+          → OfNextKey cmp post list before turn answer after
+          → HasAt list turn y
+          → HasAt list (turn + 1) z
+          → answer ≡ IsNext y z
+      says turn before after answer y z misses (w, at_w, call, is) at_y at_z =
+          let (so_far, v, at_v, earlier) = remembers turn before misses in
+          let later = does before.0 (record { now = w }) after.1 after.0 so_far call in
+          let y_is : v ≡ y = grind (at_v, at_y) in
+          let z_is : w ≡ z = grind (at_w, at_z) in
+          is
+          ∙ ap (λ k. is_le (cmp k after.1)) (earlier ∙ ap part y_is)
+          ∙ ap (λ k. is_le (cmp (part y) k)) (later ∙ ap part z_is)
+
+      all_keys : (turns : ℕ) (state : F × K)
+          → Misses (OfNextKey cmp post list) false upward start turns state
+          → (i : ℕ) (y z : A) → i < turns
+          → HasAt list i y
+          → HasAt list (i + 1) z
+          → IsNext y z ≡ true
+      all_keys zero _ _ _ _ _ below _ _ = absurd (omega only below)
+      all_keys (suc turn) state (before, misses, asked) i y z below at_y at_z =
+          let earlier = all_keys turn before misses i y z in
+          let now = says turn before state true y z misses asked in
+          grind (earlier, now, below, at_y, at_z)
+
+      keys_tested : (result : Bool)
+          → Breaks list start result
+          → (result ≡ true) ↔ AllNeighbors IsNext list (length list)
+      keys_tested _ (none, state, misses, answers) =
+          (λ _ i y z below. all_keys (length list - 1) state misses i y z (omega only below),
+            λ _. answers.1 refl)
+      keys_tested _ (some place, state, (turn, before, below, is, misses, asked), answers) =
+          (λ yes. absurd (some-ne-none place (answers.0 yes)),
+            λ all.
+              let at_turn = subst (λ it. OfNextKey cmp post list before it false state) is asked in
+              let (_, y, at_y, _) = remembers turn before misses in
+              let (z, at_z, _, _) = at_turn in
+              absurd (false≢true (
+                says turn before state false y z misses at_turn at_y at_z
+                ∙ all turn y z (omega only below) at_y at_z)))
+
+    by_key : (list : List A) (result : Bool)
+        → KeyAnswers list first result
+        → (result ≡ true) ↔ AllNeighbors IsNext list (length list)
+    by_key [] _ (_, _, is, answers) =
+        (λ _ _ _ _ below. absurd (omega only below), λ _. answers.1 is.lower.0)
+    by_key (x ∷ rest) result (found, after, (key, next, last, call, finds), answers) =
+        keys_tested (x ∷ rest) (next, key) x refl
+          (called first (record { now = x }) key next at_start call)
+          (does first (record { now = x }) key next at_start call) result (found, (after, last),
+            subst (FindsIn (x ∷ rest) (next, key) found (after, last)) (sym (pairs x rest)) finds,
+            answers)
+
+pub slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-loop-item-preserved :
+    needs.slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-loop-item-preserved-goal
+slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-loop-item-preserved g known =
+    let step = (rw known.in-Some-next.is at known.next.ensures.value).lower in
+    let agrees : is_le
+          (g.K-PartialOrd.partial_cmp known.loop-item.earlier known.key_of-later.result)
+        ≡ true =
+      grind
+        (known.partial_cmp.ensures.value, known.after-match-partial_cmp.branch, known.if-not.is) in
+    agreed_key g.K-PartialOrd.partial_cmp g.F-FnMut.post _ _ _ _ _ _ _ _
+      known.key_of-later.ensures.value (rw step at known.loop-item.invariant) agrees
+
+pub slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-then-not-clause-asks :
+    needs.slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-then-not-clause-asks-goal
+slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-then-not-clause-asks g known =
+    let parts = (rw known.in-Some.is at known.split_first-first.ensures.value).1 in
+    let step = (rw known.in-Some-next.is at known.next.ensures.value).lower in
+    let refuses : is_le
+          (g.K-PartialOrd.partial_cmp known.loop-item.earlier known.key_of-later.result)
+        ≡ false =
+      grind
+        (known.partial_cmp.ensures.value, known.after-match-partial_cmp.branch, known.if-not.is) in
+    from_first g.K-PartialOrd.partial_cmp g.F-FnMut.post _ _ _ _ _ _ _ parts
+      known.key_of-earlier.ensures.value
+      (refused_key g.K-PartialOrd.partial_cmp g.F-FnMut.post _ _ _ _ _ _ _ _
+        known.key_of-later.ensures.value (rw step at known.loop-item.invariant) refuses)
+
+pub slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-then-not-clause-tests :
+    needs.slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-then-not-clause-tests-goal
+slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-then-not-clause-tests g known part
+      does =
+    by_key g.K-PartialOrd.partial_cmp g.F-FnMut.post _ part does _ false
+      (slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-then-not-clause-asks g known)
+
+pub slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-clause-asks :
+    needs.slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-clause-asks-goal
+slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-clause-asks g known =
+    let parts = (rw known.in-Some.is at known.split_first-first.ensures.value).1 in
+    let step = (rw known.in-None-next.is at known.next.ensures.value).lower in
+    from_first g.K-PartialOrd.partial_cmp g.F-FnMut.post _ _ _ _ _ _ _ parts
+      known.key_of-earlier.ensures.value
+      (ended_keys g.K-PartialOrd.partial_cmp g.F-FnMut.post _ _ _
+        (rw step.0 at known.loop-item.invariant))
+
+pub slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-clause-tests :
+    needs.slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-clause-tests-goal
+slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-clause-tests g known part does =
+    by_key g.K-PartialOrd.partial_cmp g.F-FnMut.post _ part does _ true
+      (slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-clause-asks g known)
+
+pub slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-else-split_first-clause-asks :
+    needs.slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-else-split_first-clause-asks-goal
+slice-sortedness-impl-RefSlice-a-T-is_sorted_by_key-returns-else-split_first-clause-asks g known =
+    let is_empty = rw known.in-None.is at known.split_first-first.ensures.value in
+    empty_row g.K-PartialOrd.partial_cmp g.F-FnMut.post _ _ (omega is_empty)

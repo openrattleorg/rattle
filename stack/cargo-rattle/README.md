@@ -172,7 +172,7 @@ computer, is built again. Where that key cannot be kept, every build runs. The c
 that ends has no use for it. A library is built by the compiler's steps (`interface`, `bodies`,
 `object`) into `target/debug/NAME.rti` and its companions. `check` runs `interface` and `bodies` only,
 into `target/check`: it reads the code and checks its types, which is what a type error needs, and
-makes no program. A crate may name the same crates there as in `build`. `clean` removes `target` (`--release`: only `target/release`) and says how much; a
+makes no program. A crate may name the same crates there as in `build`. `clean` removes `target` (`--release`: only `target/release`; `--dry-run`: nothing) and says how much; a
 `target` that is a link is unlinked and what it points to is left alone.
 
 **Several programs, examples and tests.** As Cargo does, the commands find these in the package's folders,
@@ -381,9 +381,8 @@ license, repository); the manifest's keys; the names in the archive (V5: one top
 folder, no `..`, no Windows device or Bazel file name, depth and length); the host of
 the URL against `hosts.txt`; the name against `reserved.txt` and, for a folder index,
 against the other names (V2); that the version is new, and that you are an owner of an
-existing package; that each `requires` exists and is not yanked (but a manifest with `requires`, or a
-`deps` entry naming a crate of another package, is refused for now: `crates.bzl` refuses
-both until step 3 of the RFC for packages, so no one could build the package). What only the bot
+existing package; that each `requires` exists and is not yanked, and that a `deps` entry naming a
+crate of another package names one in `requires`. What only the bot
 can check is left to it, and `publish` says so: the contents of the zip beyond its
 names, a name's likeness to others when the index is an address, and what the URL
 serves for the bot.
@@ -1420,6 +1419,7 @@ order of crates, what makes a build fresh, a failed build and Ctrl+C, paths with
 letters, packages by path and by archive, and the status lines. The compiler is a stand-in (`run_compiler`),
 so no test needs the real one; with `RATTLE_COMPILER` set to a Linux compiler package it also builds and runs
 real programs.
+`tests/test_clean.py` covers `clean --dry-run` and the removal of a read-only file.
 `tests/test_package_targets.py` covers `src/bin/`, `examples/` and `tests/`: what is found, each refusal, the
 right program for each name, and passing, failing and unbuildable tests, with and without a Bazel module; with
 `RATTLE_COMPILER` set it also builds and runs a real package.

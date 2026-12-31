@@ -65,7 +65,7 @@ class Order(unittest.TestCase):
     def test_the_page_builds_imported_scripts_are_listed(self):
         """Every script the page build imports must be in both path lists."""
         build = (ROOT / ".github/scripts/build_site.sh").read_text(encoding="utf-8")
-        pending = set(re.findall(r"\.github/scripts/(\w+\.py)", build))
+        pending = set(re.findall(r"(?:\.github/scripts|\$here)/(\w+\.py)", build))
         required = set()
         while pending:
             name = pending.pop()
@@ -265,9 +265,13 @@ class Landing(unittest.TestCase):
         for name in re.findall(r"\.github/scripts/(\w+\.py)", LAND.read_text()):
             self.put(f".github/scripts/{name}", "")
         self.put("tools/maintainer/land-pr.sh", LAND.read_text())
-        for name in ("ci_ok.py", "why_red.py"):
+        for name in ("ci_ok.py", "why_red.py", "landing_guard.py"):
             shutil.copy2(MAINTAINER / name, self.work / "tools/maintainer" / name)
-        for name in ("keep_both.py", "review_hold.py", "red_runs.py"):
+        # The real box is tested in test_sandboxed.py and is macOS only. This one has no walls.
+        self.put("tools/maintainer/sandboxed.sh", '#!/bin/bash\nexec "$@"\n')
+        (self.work / "tools/maintainer/sandboxed.sh").chmod(0o755)
+        self.put(".github/CODEOWNERS", "* @o @openrattleorg/core-maintainers\n/tools/maintainer/ @o\n")
+        for name in ("keep_both.py", "review_hold.py", "red_runs.py", "trusted_base.py", "landing_proofs.py"):
             shutil.copy2(MAINTAINER.parents[1] / ".github/scripts" / name, self.work / ".github/scripts" / name)
         self.put("MAINTAINERS", "Core maintainers: @Ann @Bo\n")
         for name in ("FUNCTIONALITY-CHECKLIST.yaml", "REDTEST-CHECKLIST.yaml", "a"):
@@ -423,6 +427,12 @@ class Landing(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("the page goes out", out.stdout)
 
+    def test_a_stack_only_pr_ignores_a_dispatched_landing_run(self):
+        landing = ('[{"id": 9, "event": "workflow_dispatch", "path": ".github/workflows/landing.yml",'
+                   ' "status": "completed", "conclusion": "skipped", "run_started_at": "2026-12-24T08:00:00Z"}]')
+        out, merges = self.land(green="all", RUNS=landing)
+        self.assertEqual((out.returncode, len(merges)), (0, 1), out.stderr)
+
     def test_a_green_reviewed_commit_lands_without_a_new_push(self):
         self.move_main()
         out, merges = self.land(green=self.reviewed)
@@ -485,6 +495,26 @@ class Landing(unittest.TestCase):
         self.assertEqual((merges, out.returncode), ([], 1), out.stderr)
         self.assertIn("FAILED   not both", out.stderr)
         self.assertIn("main moved", out.stderr)
+        self.assertEqual(self.git("branch", "--list", "land-*"), "")
+
+    def test_main_that_renames_a_path_into_scope_holds_the_merge(self):
+        self.git("switch", "-q", "main")
+        self.put("docs/x.rs", "base\n")
+        self.commit("docs file")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "topic")
+        self.git("merge", "-q", "main", "-m", "main")
+        self.put("docs/x.rs", "mine\n")
+        self.reviewed = self.commit("edit docs")
+        self.git("push", "-q", "origin", "topic")
+        self.git("switch", "-q", "main")
+        other = self.top / "other"
+        self.git("clone", "-q", "https://github.com/openrattleorg/rattle.git", str(other), cwd=self.top)
+        rename = ("cd '%s' && git pull -q && mkdir -p antt && git mv docs/x.rs antt/x.rs && "
+                  "git commit -qm rename && git push -q origin main") % other
+        out, merges = self.land(green="all", MEANWHILE=rename)
+        self.assertEqual((merges, out.returncode), ([], 1), out.stderr)
+        self.assertIn("landing hold is not satisfied", out.stderr)
         self.assertEqual(self.git("branch", "--list", "land-*"), "")
 
     def test_no_landing_merges_with_administrator_rights(self):

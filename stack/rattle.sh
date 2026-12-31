@@ -100,6 +100,7 @@ KNOWN_TEST_FAILS=(
   "server::tests::asynch::a_head_request_gets_no_body_after_a_panicking_handler|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::asynch::a_101_hands_the_socket_over_and_a_switch_that_cannot_be_served_is_refused|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::transport::a_connection_that_fails_to_set_up_is_closed_unanswered_counted_and_leaves_its_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "ui_desktop::tests::an_app_that_panics_leaves_the_previous_window_and_environment_in_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "ui_desktop::tests::tasks::work_that_panics_is_an_answer|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "app::tests::a_packaged_app_has_the_program_its_icon_and_its_files|it starts a process, which Rattle's std does not do yet"
   "app::tests::bash_completes_commands_options_folders_and_shells|it starts a process, which Rattle's std does not do yet"
@@ -229,9 +230,9 @@ link_program() {
   "$rattle" bodies "${common[@]}" --output "$into/$name.rtb" --export-output "$into/$name.rtg" "${opts[@]}" "$root" &&
   "$rattle" object "${common[@]}" --output "$into/$name.rto" "$into/$name.rtb" "${exports[@]}" || return
   objects+=("$into/$name.rto")
-  # Programs using gpu need a host image for dlopen, dlsym and indirect driver calls.
+  # Programs using gpu or foreign_gtk need a host image for dlopen, dlsym and indirect calls of what they open.
   local image=()
-  if [[ "$seen " == *" gpu "* ]]; then
+  if [[ "$seen " == *" gpu "* || "$seen " == *" foreign_gtk "* ]]; then
     "$rattle" imports "${common[@]}" --output "$into/$name.o" "${objects[@]}" || return
     "${CC:-cc}" "$into/$name.o" -pthread -ldl -o "$into/$name.image" || return
     image=(--image "$into/$name.image")
@@ -316,6 +317,31 @@ run_test() {
   if [ -z "$reason" ]; then echo "ok $test"; else echo "FAILED $test: $reason"; fi > "$log.$id.result"
 }
 
+# Compile Scope::arg's example with and without the early read. Neither run needs a driver.
+check_gpu_borrow() {
+  local dir=$out/tests/borrow
+  local opts=()
+  mkdir -p "$dir" || return
+  mapfile -t opts < <(interfaces gpu "$out/lib")
+  opts+=(--interface "$out/tests/gpu.rti" --codegen-interface "$out/tests/gpu.rtc")
+  local compiler=("$rattle" bodies --library-crates "$libraries" --crate-name borrow "${opts[@]}")
+  sed -n '/^    \/\/\/ ```compile_fail$/,/^    \/\/\/ ```$/ {
+    /```/d
+    s|^    /// # ||
+    s|^    /// ||
+    p
+  }' "$here/gpu/src/stream.rt" > "$dir/early.rt" || return
+  sed '/out\.read(/d' "$dir/early.rt" > "$dir/valid.rt" || return
+  "${compiler[@]}" --output "$dir/valid.rtb" "$dir/valid.rt" || return
+  if "${compiler[@]}" --output "$dir/early.rtb" "$dir/early.rt" > "$dir/error" 2>&1; then
+    echo "the host could read the output before the stream waited"
+    return 1
+  fi
+  # The pinned compiler omits the code that newer compilers print.
+  local message='this is borrowed while it is mutably borrowed'
+  grep -Fxq -e "error: $message" -e "error[borrow-conflict]: $message" "$dir/error" || { cat "$dir/error"; return 1; }
+}
+
 run_crate() {
   local folder=$1 name=$2 deps=$3 id test expected text
   local log=$out/log/$name
@@ -344,6 +370,13 @@ run_crate() {
   while read -r id test expected text; do
     [ "$expected" = ignored ] || cat "$log.$id.result" 2> /dev/null || echo "FAILED $test: no word from it"
   done < "$log.list" >> "$log.results"
+  if [ "$name" = gpu ]; then
+    if check_gpu_borrow > "$log.borrow.log" 2>&1; then
+      echo "ok gpu::scope_borrow" >> "$log.results"
+    else
+      echo "FAILED gpu::scope_borrow: see $log.borrow.log" >> "$log.results"
+    fi
+  fi
   echo ran > "$log.tests"
 }
 
@@ -377,9 +410,10 @@ done
 direct=
 for spec in "${CRATES[@]}"; do
   IFS=: read -r folder name deps <<< "$spec"
+  [ "$(cat "$out/log/$name.lib" 2> /dev/null)" = ok ] || continue
   if [ -n "${want// /}" ]; then
     [[ $want == *" $folder "* ]] && direct+=" $name"
-  elif [ "$(cat "$out/log/$name.lib" 2> /dev/null)" = ok ]; then
+  else
     direct+=" $name"
   fi
 done

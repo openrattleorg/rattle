@@ -5,7 +5,11 @@
 //!
 //! `assume_init_read` makes a second owner. `take` and `drop` leave a `&mut` with nothing to give back.
 
+use crate::cmp::Ordering;
+use crate::hash::Hasher;
 use crate::intrinsics;
+use crate::lang::rust::{LooseEq, LooseHash, LooseOrd, LoosePartialEq, LoosePartialOrd};
+use crate::marker::PhantomData;
 use crate::mem::{ManuallyDrop, MaybeUninit};
 use crate::ptr;
 use crate::slice::{self, MutSlice, RefSlice};
@@ -94,6 +98,80 @@ pub const unsafe fn union_from<U, K>(value: K) -> U {
     unsafe {
         ptr::write(room.as_mut_ptr() as *mut K, value);
         room.assume_init()
+    }
+}
+
+/// The bytes of a `T`, aligned only as `E` is. A field of a `packed` struct has this type if a `T`
+/// needs more than the `packed` allows. `K` is how many `E`s are as large as a `T`.
+#[lang = "moved"]
+#[derive_where(Drop)]
+#[repr(C)]
+pub struct Moved<T, E, const K: usize>(PhantomData<T>, [MaybeUninit<E>; K]);
+
+impl<T: Copy, E: Copy, const K: usize> Copy for Moved<T, E, K> {}
+
+/// `E` and `K` have to be right for a `T`.
+#[lang = "moved_from"]
+#[inline]
+pub const unsafe fn moved_from<T, E, const K: usize>(value: T) -> Moved<T, E, K> {
+    let mut room = MaybeUninit::<T>::uninit();
+    unsafe {
+        ptr::write(room.as_mut_ptr(), value);
+        intrinsics::load(room.as_ptr() as *const Moved<T, E, K>)
+    }
+}
+
+/// The value that `moved_from` was given.
+#[lang = "moved_into"]
+#[inline]
+pub const unsafe fn moved_into<T, E, const K: usize>(it: Moved<T, E, K>) -> T {
+    let mut room = MaybeUninit::<T>::uninit();
+    unsafe {
+        ptr::write(room.as_mut_ptr() as *mut Moved<T, E, K>, it);
+        room.assume_init()
+    }
+}
+
+// A derive on the struct asks these of its fields. Only a `Copy` type can be in a `Moved`.
+
+impl<T: Default, E, const K: usize> Default for Moved<T, E, K> {
+    #[inline]
+    fn default() -> Self {
+        unsafe { moved_from(T::default()) }
+    }
+}
+
+impl<T: LoosePartialEq + Copy, E: Copy, const K: usize> LoosePartialEq for Moved<T, E, K> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let (ours, theirs) = unsafe { (moved_into(*self), moved_into(*other)) };
+        T::eq(&ours, &theirs)
+    }
+}
+
+impl<T: LooseEq + Copy, E: Copy, const K: usize> LooseEq for Moved<T, E, K> {}
+
+impl<T: LoosePartialOrd + Copy, E: Copy, const K: usize> LoosePartialOrd for Moved<T, E, K> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let (ours, theirs) = unsafe { (moved_into(*self), moved_into(*other)) };
+        T::partial_cmp(&ours, &theirs)
+    }
+}
+
+impl<T: LooseOrd + Copy, E: Copy, const K: usize> LooseOrd for Moved<T, E, K> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (ours, theirs) = unsafe { (moved_into(*self), moved_into(*other)) };
+        T::cmp(&ours, &theirs)
+    }
+}
+
+impl<T: LooseHash + Copy, E: Copy, const K: usize> LooseHash for Moved<T, E, K> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let ours = unsafe { moved_into(*self) };
+        T::hash(&ours, state);
     }
 }
 

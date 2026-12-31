@@ -1,0 +1,170 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Exclusive loopback TCP listeners on Windows.
+
+use std::ffi::c_void;
+use std::io;
+use std::mem::{MaybeUninit, size_of};
+use std::net::{SocketAddr, TcpListener};
+use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
+use std::ptr::null;
+use std::sync::OnceLock;
+
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 23;
+const SOL_SOCKET: i32 = 0xffff;
+const SO_EXCLUSIVEADDRUSE: i32 = !4;
+
+// WSADATA is 408 bytes on 64-bit Windows and 400 on 32-bit Windows. Only Winsock reads its layout.
+#[repr(C, align(8))]
+struct WsaData([u8; 408]);
+
+#[repr(C, align(4))]
+struct Address4 { family: u16, port: u16, ip: [u8; 4], padding: [u8; 8] }
+
+#[repr(C)]
+struct Address6 { family: u16, port: u16, flow: u32, ip: [u8; 16], scope: u32 }
+
+#[link(name = "ws2_32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WSAStartup(version: u16, data: *mut WsaData) -> i32;
+    fn WSASocketW(family: i32, kind: i32, protocol: i32, info: *const c_void, group: u32, flags: u32) -> RawSocket;
+    fn WSAGetLastError() -> i32;
+    fn setsockopt(socket: RawSocket, level: i32, name: i32, value: *const i32, len: i32) -> i32;
+    fn bind(socket: RawSocket, address: *const c_void, len: i32) -> i32;
+    fn listen(socket: RawSocket, backlog: i32) -> i32;
+}
+
+/// Listens on a loopback address and prevents another socket from sharing that address and port.
+/// Pass port zero to let Windows choose the port.
+pub fn listen_exclusive(address: SocketAddr) -> io::Result<TcpListener> {
+    if !address.ip().is_loopback() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let socket = new_socket(address)?;
+    set_option(&socket, SO_EXCLUSIVEADDRUSE)?;
+    bind_socket(&socket, address)?;
+    // SAFETY: The owned socket is live and bound. Winsock retains no Rust pointers.
+    check(unsafe { listen(socket.as_raw_socket(), 128) })?;
+    Ok(TcpListener::from(socket))
+}
+
+fn new_socket(address: SocketAddr) -> io::Result<OwnedSocket> {
+    // Retain one Winsock reference for the process lifetime. Returned listeners and accepted streams
+    // own their sockets independently and can outlive this call or be moved to other threads.
+    static STARTED: OnceLock<i32> = OnceLock::new();
+    let status = *STARTED.get_or_init(|| {
+        let mut data = MaybeUninit::<WsaData>::uninit();
+        // SAFETY: The buffer is aligned and large enough for the Winsock 2.2 output structure.
+        unsafe { WSAStartup(0x0202, data.as_mut_ptr()) }
+    });
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status));
+    }
+    let family = if address.is_ipv4() { AF_INET } else { AF_INET6 };
+    const SOCK_STREAM: i32 = 1;
+    const TCP: i32 = 6;
+    const OVERLAPPED: u32 = 1;
+    const NO_HANDLE_INHERIT: u32 = 0x80;
+    // SAFETY: Winsock is started. Null selects the provider for this family and protocol.
+    let raw = unsafe { WSASocketW(family.into(), SOCK_STREAM, TCP, null(), 0, OVERLAPPED | NO_HANDLE_INHERIT) };
+    if raw == RawSocket::MAX {
+        return Err(last_error());
+    }
+    // SAFETY: A successful WSASocketW returns a new handle. OwnedSocket now owns and closes it once.
+    Ok(unsafe { OwnedSocket::from_raw_socket(raw) })
+}
+
+fn set_option(socket: &OwnedSocket, option: i32) -> io::Result<()> {
+    let enabled: i32 = 1;
+    // SAFETY: The socket is live and the option's value is a readable Win32 BOOL for this call.
+    check(unsafe { setsockopt(socket.as_raw_socket(), SOL_SOCKET, option, &enabled, size_of::<i32>() as i32) })
+}
+
+fn bind_socket(socket: &OwnedSocket, address: SocketAddr) -> io::Result<()> {
+    let (v4, v6);
+    let (ptr, len) = match address {
+        SocketAddr::V4(address) => {
+            v4 = Address4 { family: AF_INET, port: address.port().to_be(), ip: address.ip().octets(), padding: [0; 8] };
+            ((&raw const v4).cast(), size_of::<Address4>())
+        }
+        SocketAddr::V6(address) => {
+            v6 = Address6 { family: AF_INET6, port: address.port().to_be(), flow: address.flowinfo().to_be(),
+                ip: address.ip().octets(), scope: address.scope_id() };
+            ((&raw const v6).cast(), size_of::<Address6>())
+        }
+    };
+    // SAFETY: The socket is live. `ptr` points to the corresponding initialized Winsock sockaddr, and `len`
+    // is its size in bytes. Winsock reads it only for the duration of bind.
+    check(unsafe { bind(socket.as_raw_socket(), ptr, len as i32) })
+}
+
+fn check(result: i32) -> io::Result<()> {
+    if result == 0 { Ok(()) } else { Err(last_error()) }
+}
+
+fn last_error() -> io::Error {
+    // SAFETY: No pointers. This reads the last Winsock error on this thread.
+    io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpStream;
+    use std::process::Command;
+
+    const ADDRESS: &str = "FOREIGN_LOOPBACK_TEST_ADDRESS";
+
+    #[link(name = "ws2_32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn getsockopt(socket: RawSocket, level: i32, name: i32, value: *mut i32, len: *mut i32) -> i32;
+    }
+
+    #[test]
+    fn loopback_listener_refuses_non_loopback_addresses() {
+        for address in ["0.0.0.0:0", "[::]:0"] {
+            assert_eq!(listen_exclusive(address.parse().unwrap()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn another_process_cannot_share_either_loopback_address() {
+        for requested in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = listen_exclusive(requested.parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            assert!(address.ip().is_loopback());
+            assert_ne!(address.port(), 0);
+            let mut exclusive = 0;
+            let mut len = size_of::<i32>() as i32;
+            // SAFETY: The listener is live and the two outputs are writable Win32 integers of the requested size.
+            check(unsafe { getsockopt(listener.as_raw_socket(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, &mut exclusive, &mut len) }).unwrap();
+            assert_ne!(exclusive, 0, "Windows must report an exclusive listener");
+
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "loopback::tests::second_process", "--nocapture"])
+                .env(ADDRESS, address.to_string()).output().unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&child.stderr));
+
+            let _client = TcpStream::connect(address).unwrap();
+            let (_, peer) = listener.accept().unwrap();
+            assert_eq!(peer.ip(), address.ip());
+        }
+    }
+
+    #[test]
+    fn second_process() {
+        let Ok(address) = std::env::var(ADDRESS) else { return };
+        let address = address.parse().unwrap();
+        let socket = new_socket(address).unwrap();
+        const SO_REUSEADDR: i32 = 4;
+        set_option(&socket, SO_REUSEADDR).unwrap();
+        let error = bind_socket(&socket, address).unwrap_err();
+        // Winsock permits either WSAEADDRINUSE or WSAEACCES for an exclusive binding.
+        assert!(matches!(error.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied), "{error}");
+    }
+}

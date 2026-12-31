@@ -1,0 +1,452 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes the MIR `Function` that `antt print` shows for a compiled function as AnTT source.
+//!
+//! usage: kernel_to_antt KERNEL_TEXT_FILE NAME OUT.antt
+//!
+//! KERNEL_TEXT_FILE holds the line `"Crate-src.NAME" = (rec ...)` as `antt print` writes it for the cached module
+//! `crate-src` of a theorem. The script knows only what a MIR `Function` is made of; any other form stops it. It is not
+//! trusted: `check_loop.sh` prints the result again and compares it with the compiler's own line.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::process;
+
+#[unconfined]
+fn fail(message: String) -> ! {
+    eprintln!("{}", message);
+    process::exit(1);
+}
+
+#[unconfined]
+fn read_file(path: &str) -> String {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => fail(format!("could not open {}", path)),
+    };
+    let mut text = String::new();
+    match file.read_to_string(&mut text) {
+        Ok(_) => text,
+        Err(_) => fail(format!("could not read {}", path)),
+    }
+}
+
+#[unconfined]
+fn write_file(path: &str, text: &str) {
+    match fs::write(path, text.as_bytes()) {
+        Ok(()) => {}
+        Err(_) => fail(format!("could not write {}", path)),
+    }
+}
+
+#[derive(Clone)]
+enum Node {
+    Atom(String),
+    List(Vec<Node>),
+}
+
+fn is_space(ch: char) -> bool {
+    ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t'
+}
+
+fn is_delim(ch: char) -> bool {
+    is_space(ch) || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '"'
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_space(ch) {
+            i += 1;
+            continue;
+        }
+        if ch == '(' || ch == ')' {
+            let mut token = String::new();
+            token.push(ch);
+            tokens.push(token);
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            let mut token = String::new();
+            token.push(ch);
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                token.push(c);
+                i += 1;
+                if c == '"' {
+                    break;
+                }
+            }
+            tokens.push(token);
+            continue;
+        }
+        if ch == '[' {
+            let mut token = String::new();
+            while i < chars.len() {
+                let c = chars[i];
+                token.push(c);
+                i += 1;
+                if c == ']' {
+                    break;
+                }
+            }
+            tokens.push(token);
+            continue;
+        }
+        if ch == ']' {
+            fail("unexpected ]".to_string());
+        }
+        let mut token = String::new();
+        while i < chars.len() && !is_delim(chars[i]) {
+            token.push(chars[i]);
+            i += 1;
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+struct Parser {
+    tokens: Vec<String>,
+    index: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<String>) -> Parser {
+        Parser { tokens: tokens, index: 0 }
+    }
+
+    fn next_token(&mut self) -> String {
+        if self.index >= self.tokens.len() {
+            fail("unexpected end of input".to_string());
+        }
+        let token = self.tokens[self.index].clone();
+        self.index += 1;
+        token
+    }
+
+    fn parse(&mut self) -> Node {
+        let token = self.next_token();
+        if token == "(" {
+            let mut items: Vec<Node> = Vec::new();
+            loop {
+                if self.index >= self.tokens.len() {
+                    fail("unterminated list".to_string());
+                }
+                if self.tokens[self.index] == ")" {
+                    self.index += 1;
+                    return Node::List(items);
+                }
+                let item = self.parse();
+                items.push(item);
+            }
+        }
+        Node::Atom(token)
+    }
+}
+
+fn atom(node: &Node) -> Option<&str> {
+    match node {
+        Node::Atom(text) => Some(text.as_str()),
+        Node::List(_) => None,
+    }
+}
+
+fn list(node: &Node) -> Option<&Vec<Node>> {
+    match node {
+        Node::Atom(_) => None,
+        Node::List(items) => Some(items),
+    }
+}
+
+fn is_def(node: &Node, suffix: &str) -> bool {
+    let Some(items) = list(node) else {
+        return false;
+    };
+    if items.len() < 2 {
+        return false;
+    }
+    let Some(head) = atom(&items[0]) else {
+        return false;
+    };
+    if head != "def" {
+        return false;
+    }
+    let Some(name) = atom(&items[1]) else {
+        return false;
+    };
+    name.ends_with(suffix)
+}
+
+fn is_list_nil(node: &Node) -> bool {
+    let Some(items) = list(node) else {
+        return false;
+    };
+    if items.len() != 2 {
+        return false;
+    }
+    is_def(&items[0], ".nil\"")
+}
+
+fn is_list_cons(node: &Node) -> bool {
+    let Some(items) = list(node) else {
+        return false;
+    };
+    if items.len() != 2 {
+        return false;
+    }
+    let Some(left) = list(&items[0]) else {
+        return false;
+    };
+    if left.len() != 2 {
+        return false;
+    }
+    let Some(f) = list(&left[0]) else {
+        return false;
+    };
+    if f.len() < 2 {
+        return false;
+    }
+    let Some(def_form) = list(&f[0]) else {
+        return false;
+    };
+    if def_form.len() < 2 {
+        return false;
+    }
+    let Some(tag) = atom(&def_form[0]) else {
+        return false;
+    };
+    if tag != "def" {
+        return false;
+    }
+    let Some(name) = atom(&def_form[1]) else {
+        return false;
+    };
+    name.contains(".cons\"")
+}
+
+fn hex_value(ch: char) -> u8 {
+    if ch >= '0' && ch <= '9' {
+        return (ch as u8) - ('0' as u8);
+    }
+    if ch >= 'a' && ch <= 'f' {
+        return (ch as u8) - ('a' as u8) + 10;
+    }
+    if ch >= 'A' && ch <= 'F' {
+        return (ch as u8) - ('A' as u8) + 10;
+    }
+    fail(format!("bad hex: {}", ch));
+}
+
+fn parse_hex_byte(text: &str) -> u8 {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() == 1 {
+        return hex_value(chars[0]);
+    }
+    if chars.len() == 2 {
+        return hex_value(chars[0]) * 16 + hex_value(chars[1]);
+    }
+    fail(format!("bad nat byte: {}", text));
+}
+
+fn nat(token: &str) -> String {
+    let mut hexes: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in token.chars() {
+        if ch == '[' || ch == ']' {
+            continue;
+        }
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if current.len() > 0 {
+                hexes.push(current);
+                current = String::new();
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if current.len() > 0 {
+        hexes.push(current);
+    }
+    if hexes.len() > 16 {
+        fail("nat literal has more than 16 bytes".to_string());
+    }
+    let mut value: u128 = 0;
+    let mut index: usize = 0;
+    while index < hexes.len() {
+        let byte = parse_hex_byte(hexes[index].as_str());
+        let shift = (8 * index) as u32;
+        if shift >= 128 {
+            fail("nat literal shift is out of range".to_string());
+        }
+        value = value + ((byte as u128) << shift);
+        index += 1;
+    }
+    format!("{}", value)
+}
+
+fn ctor(name: &str) -> String {
+    let trimmed = name.trim_matches('"');
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut last_dot: Option<usize> = None;
+    let mut index: usize = 0;
+    while index < chars.len() {
+        if chars[index] == '.' {
+            last_dot = Some(index);
+        }
+        index += 1;
+    }
+    let last = match last_dot {
+        Some(pos) => {
+            let mut tail = String::new();
+            let mut j = pos + 1;
+            while j < chars.len() {
+                tail.push(chars[j]);
+                j += 1;
+            }
+            tail
+        }
+        None => trimmed.to_string(),
+    };
+    format!("Mir.{}", last)
+}
+
+fn conv(node: &Node) -> String {
+    match node {
+        Node::Atom(text) => text.clone(),
+        Node::List(items) => {
+            if items.len() == 0 {
+                fail("empty list".to_string());
+            }
+            let Some(head) = atom(&items[0]) else {
+                if is_list_nil(node) {
+                    return "[]".to_string();
+                }
+                if is_list_cons(node) {
+                    match list(&items[0]) {
+                        Some(left) => {
+                            let head_value = &left[1];
+                            let tail_value = &items[1];
+                            return format!("({} ∷ {})", conv(head_value), conv(tail_value));
+                        }
+                        None => fail("unknown form: list".to_string()),
+                    }
+                }
+                fail("unknown form: list".to_string());
+            };
+            if head == "rec" {
+                let mut fields: Vec<String> = Vec::new();
+                let mut index: usize = 1;
+                while index < items.len() {
+                    let Some(field) = list(&items[index]) else {
+                        fail("bad rec field".to_string());
+                    };
+                    if field.len() != 2 {
+                        fail("bad rec field".to_string());
+                    }
+                    let Some(name) = atom(&field[0]) else {
+                        fail("bad rec field name".to_string());
+                    };
+                    fields.push(format!("{} = {}", name, conv(&field[1])));
+                    index += 1;
+                }
+                return format!("record {{ {} }}", fields.join("; "));
+            }
+            if head == "con" {
+                let mut args: Vec<String> = Vec::new();
+                let mut index: usize = 4;
+                while index < items.len() {
+                    args.push(conv(&items[index]));
+                    index += 1;
+                }
+                let Some(name) = atom(&items[3]) else {
+                    fail("bad con name".to_string());
+                };
+                let head_text = ctor(name);
+                if args.len() == 0 {
+                    return head_text;
+                }
+                return format!("({} {})", head_text, args.join(" "));
+            }
+            if head == "lit" && items.len() >= 3 {
+                let Some(kind) = atom(&items[1]) else {
+                    fail("bad lit kind".to_string());
+                };
+                if kind == "nat" {
+                    let Some(value) = atom(&items[2]) else {
+                        fail("bad nat literal".to_string());
+                    };
+                    return nat(value);
+                }
+            }
+            if is_list_nil(node) {
+                return "[]".to_string();
+            }
+            if is_list_cons(node) {
+                match list(&items[0]) {
+                    Some(left) => {
+                        let head_value = &left[1];
+                        let tail_value = &items[1];
+                        return format!("({} ∷ {})", conv(head_value), conv(tail_value));
+                    }
+                    None => {}
+                }
+            }
+            fail("unknown form".to_string());
+        }
+    }
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 4 {
+        fail("usage: kernel_to_antt KERNEL_TEXT_FILE NAME OUT.antt".to_string());
+    }
+    let src = &args[1];
+    let name = &args[2];
+    let out = &args[3];
+
+    let text = read_file(src.as_str());
+    let mut line_value: Option<String> = None;
+    for line in text.lines() {
+        if line.starts_with('"') && line.contains(" = (rec") {
+            line_value = Some(line.to_string());
+            break;
+        }
+    }
+    let Some(line) = line_value else {
+        fail("no kernel record line found".to_string());
+    };
+    let split = line.find(" = ");
+    let Some(pos) = split else {
+        fail("bad kernel line".to_string());
+    };
+    let value = &line[pos + 3..];
+
+    let tokens = tokenize(value);
+    let mut parser = Parser::new(tokens);
+    let tree = parser.parse();
+    let body = conv(&tree);
+
+    let mut output = String::new();
+    output.push_str("-- Copyright 2026 Open Rattle contributors\n");
+    output.push_str("-- SPDX-License-Identifier: Apache-2.0\n\n");
+    output.push_str("-- Written by tools/kernel_to_antt/src/main.rt from the compiler's own term. `tools/check_loop.sh` compares it again.\n");
+    output.push_str("use RattleLanguage.Syntax as Mir\n");
+    output.push_str("from std.List use List, [], ◌∷◌\n\n");
+    output.push_str(format!("abbrev pub {} : Mir.Function\n", name).as_str());
+    output.push_str(format!("{} = {}\n", name, body).as_str());
+
+    write_file(out.as_str(), output.as_str());
+}

@@ -57,6 +57,8 @@ pub struct Session<A: App> {
     /// Of the tree and state as they are now, or `None`.
     page: Option<Page>,
     closed: bool,
+    /// The person pressed Ctrl+Z and the terminal should be given back.
+    suspend: bool,
     /// Open dialogs focus is inside, each with where focus was before it
     /// entered, innermost last.
     dialog_openers: Vec<(Path, Option<Path>)>,
@@ -161,6 +163,7 @@ impl<A: App> Session<A> {
             reveal: true,
             page: None,
             closed: false,
+            suspend: false,
             dialog_openers: Vec::new(),
         };
         session.caret = session.value().len();
@@ -186,6 +189,16 @@ impl<A: App> Session<A> {
 
     pub fn close(&mut self) {
         self.closed = true;
+    }
+
+    /// The person pressed Ctrl+Z, asking to suspend the session.
+    pub fn wants_suspend(&self) -> bool {
+        self.suspend
+    }
+
+    /// Clears the suspend request after the terminal has been handed back.
+    pub fn took_suspend(&mut self) {
+        self.suspend = false;
     }
 
     pub fn resize(&mut self, columns: usize, lines: usize) {
@@ -394,37 +407,29 @@ impl<A: App> Session<A> {
                 self.drafts.insert(path, draft);
             }
         }
-        // Follow patches through the remembered dialog paths too.
-        let mut openers = std::mem::take(&mut self.dialog_openers);
-        for (dialog, opener) in &mut openers {
-            *dialog = match follow(dialog, patches) { Some(path) => path, None => continue };
-            *opener = opener.take().and_then(|path| follow(&path, patches));
-        }
-        // Drop entries whose dialog vanished in the patch; restore focus for
-        // those that closed while focus was still inside them, innermost first.
-        let mut closed: Vec<(Path, Option<Path>)> = Vec::new();
-        let mut kept: Vec<(Path, Option<Path>)> = Vec::new();
+        // Follow patches through the remembered paths too. A dialog that closed
+        // gives focus back if it was still inside, the innermost first.
         let current_dialogs = self.open_dialogs();
-        for (dialog, opener) in openers {
-            if current_dialogs.iter().any(|path| path == &dialog) {
-                kept.push((dialog, opener));
-            } else {
-                closed.push((dialog, opener));
+        let mut kept: Vec<(Path, Option<Path>)> = Vec::new();
+        let mut closed: Vec<(usize, Option<Path>, Option<Path>)> = Vec::new();
+        for (dialog, opener) in std::mem::take(&mut self.dialog_openers) {
+            let opener = opener.and_then(|path| follow(&path, patches));
+            match follow(&dialog, patches) {
+                Some(path) if current_dialogs.contains(&path) => kept.push((path, opener)),
+                now => closed.push((dialog.len(), now, opener)),
             }
         }
-        // Innermost first: sort by dialog path length descending.
-        closed.sort_by_key(|(dialog, _)| std::cmp::Reverse(dialog.len()));
-        for (dialog, opener) in closed {
-            let focus_inside = self.focus.as_ref().map_or(true, |focus| focus.starts_with(&dialog));
-            if focus_inside {
-                if let Some(opener) = opener.filter(|path| self.node(path).is_some()) {
-                    let _ = self.set_focus(Some(opener));
-                } else {
-                    let _ = self.set_focus(None);
-                }
-            }
-        }
+        closed.sort_by_key(|(depth, _, _)| std::cmp::Reverse(*depth));
         self.dialog_openers = kept;
+        for (_, dialog, opener) in closed {
+            // Focus that was inside a removed dialog is gone with it.
+            let focus_inside = self.focus.as_ref().map_or(true, |focus| {
+                dialog.as_ref().is_some_and(|dialog| focus.starts_with(dialog))
+            });
+            if focus_inside {
+                let _ = self.set_focus(opener.filter(|path| self.node(path).is_some()));
+            }
+        }
     }
 
     /// Moves focus, and tells both elements. `None` takes it away.
@@ -432,20 +437,21 @@ impl<A: App> Session<A> {
         if to == self.focus {
             return Ok(());
         }
-        // Remember where focus was before it enters an open dialog, so it
-        // can go back when that dialog closes. Keep one entry per dialog on a
-        // stack, so nested dialogs return focus in order.
-        let old_focus = self.focus.clone();
-        let new_dialog = to
-            .as_ref()
-            .and_then(|path| self.open_dialogs().into_iter().find(|dialog| path.starts_with(dialog)));
-        if let Some(dialog) = new_dialog {
-            if !self.dialog_openers.iter().any(|(existing, _)| existing == &dialog) {
-                self.dialog_openers.push((dialog, old_focus));
+        // Remember where focus was before it enters an open dialog, so it can
+        // go back when that dialog closes. Each dialog it enters has its own
+        // entry, so nested dialogs return focus in order.
+        if let Some(to) = &to {
+            let inside: Vec<Path> = self.open_dialogs().into_iter().filter(|dialog| to.starts_with(dialog)).collect();
+            if inside.is_empty() {
+                // Focus left every open dialog: drop the remembered openers.
+                self.dialog_openers.clear();
             }
-        } else {
-            // Focus left every open dialog: drop the remembered openers.
-            self.dialog_openers.clear();
+            for dialog in inside {
+                let was_inside = self.focus.as_ref().is_some_and(|focus| focus.starts_with(&dialog));
+                if !was_inside && !self.dialog_openers.iter().any(|(existing, _)| existing == &dialog) {
+                    self.dialog_openers.push((dialog, self.focus.clone()));
+                }
+            }
         }
         self.coming = to;
         self.commit()?;
@@ -491,6 +497,7 @@ impl<A: App> Session<A> {
         }
         if command {
             self.closed |= key == "c" && modifiers.ctrl;
+            self.suspend |= key == "z" && modifiers.ctrl;
             return Ok(());
         }
         if key == "Tab" {

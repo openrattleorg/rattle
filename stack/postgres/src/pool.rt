@@ -320,13 +320,13 @@ impl DerefMut for PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         let Some(mut conn) = self.conn.take() else { return };
+        let shared = &*self.shared;
         // A query can LISTEN through a DO block, a function or a trigger:
         // ask the server before the connection may go back to the pool.
-        if conn.is_usable() && conn.tx_status() == TxStatus::Idle && !conn.is_listening() && conn.listening_may_have_changed() {
+        if shared.pool.check_listening && conn.is_usable() && conn.tx_status() == TxStatus::Idle && !conn.is_listening() && conn.listening_may_have_changed() {
             conn.refresh_listening();
         }
         conn.drop_notifications();
-        let shared = &*self.shared;
         let mut state = shared.lock();
         let now = Instant::now();
         let doomed = if conn.is_listening() {

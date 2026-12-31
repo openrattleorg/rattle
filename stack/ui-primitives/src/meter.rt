@@ -1,0 +1,103 @@
+//! A meter: a level within a known range, such as disk space or a
+//! password's strength. It is announced as a meter with its range and
+//! value, and takes no focus: it only shows. The range it falls in is
+//! exposed as `data-state` and must be named in the value text too, so
+//! colour is never the only sign.
+#![dialect(Rust)]
+
+use crate::part::Part;
+use ui::element::{BuildError, Element};
+
+/// Which range the value falls in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Range {
+    Low,
+    Good,
+    High,
+}
+
+impl Range {
+    fn as_str(self) -> &'static str {
+        match self {
+            Range::Low => "low",
+            Range::Good => "good",
+            Range::High => "high",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Meter {
+    min: i64,
+    max: i64,
+    low: i64,
+    high: i64,
+    value: i64,
+}
+
+impl Meter {
+    /// A meter over `min..=max` at `value`. `low` and `high` split the
+    /// range into low, good and high bands. Values and thresholds are
+    /// clamped into the range, and `high` is kept at or above `low`.
+    pub fn new(min: i64, max: i64, low: i64, high: i64, value: i64) -> Meter {
+        let max = max.max(min);
+        let low = low.clamp(min, max);
+        let high = high.clamp(low, max);
+        Meter { min, max, low, high, value: value.clamp(min, max) }
+    }
+
+    pub fn min(&self) -> i64 {
+        self.min
+    }
+
+    pub fn max(&self) -> i64 {
+        self.max
+    }
+
+    pub fn low(&self) -> i64 {
+        self.low
+    }
+
+    pub fn high(&self) -> i64 {
+        self.high
+    }
+
+    pub fn value(&self) -> i64 {
+        self.value
+    }
+
+    /// Sets the value, clamped into the range. Returns the value kept.
+    pub fn set(&mut self, value: i64) -> i64 {
+        self.value = value.clamp(self.min, self.max);
+        self.value
+    }
+
+    /// The range the current value falls in.
+    pub fn range(&self) -> Range {
+        if self.value < self.low {
+            Range::Low
+        } else if self.value > self.high {
+            Range::High
+        } else {
+            Range::Good
+        }
+    }
+
+    /// The meter, named `label`. `value_text` is what a screen reader
+    /// says for the value and must name the range too ("40% (low)"), so
+    /// colour is never the only sign.
+    pub fn view(&self, label: &str, value_text: &str) -> Result<Element, BuildError> {
+        if value_text.trim().is_empty() {
+            return Err(BuildError::BadAttribute("aria-valuetext".to_string()));
+        }
+        Part::new("div", "meter")
+            .attr("role", "meter")
+            .attr("data-state", self.range().as_str())
+            .attr("aria-label", label)
+            .attr("aria-valuemin", self.min.to_string())
+            .attr("aria-valuemax", self.max.to_string())
+            .attr("aria-valuenow", self.value.to_string())
+            .attr("aria-valuetext", value_text)
+            .build()
+    }
+}

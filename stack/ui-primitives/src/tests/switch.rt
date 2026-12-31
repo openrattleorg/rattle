@@ -1,7 +1,7 @@
 use super::with_role;
 use crate::switch::Switch;
 use crate::Key;
-use ui::a11y::Role;
+use ui::a11y::{Checked, Role};
 
 #[test]
 fn space_and_enter_flip_it_unless_disabled() {
@@ -21,10 +21,10 @@ fn space_and_enter_flip_it_unless_disabled() {
 fn the_tree_has_a_named_switch_that_is_on_or_off() {
     let mut switch = Switch::new(false);
     let found = with_role(&switch.view("Wi-Fi").unwrap(), Role::Switch);
-    assert_eq!((found[0].name.as_str(), found[0].states.checked), ("Wi-Fi", Some(false)));
+    assert_eq!((found[0].name.as_str(), found[0].states.checked), ("Wi-Fi", Some(Checked::False)));
     switch.toggle();
     let found = with_role(&switch.view("Wi-Fi").unwrap(), Role::Switch);
-    assert_eq!(found[0].states.checked, Some(true));
+    assert_eq!(found[0].states.checked, Some(Checked::True));
     let off = with_role(&Switch::new(false).disabled(true).view("Wi-Fi").unwrap(), Role::Switch);
     assert!(off[0].states.disabled);
 }

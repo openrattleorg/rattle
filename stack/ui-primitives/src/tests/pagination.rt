@@ -1,6 +1,24 @@
-use super::{attr, nodes, with_role};
-use crate::pagination::Pagination;
-use ui::a11y::Role;
+use super::{at, attr, nodes, told, with_role};
+use crate::pagination::{Pagination, Words};
+use crate::{Reply, Target};
+use ui::a11y::{focus_order, Role};
+use ui::diff::{diff, Patch};
+use ui::element::Element;
+
+fn view(pagination: &Pagination) -> Element {
+    let words = Words { previous: "Previous", next: "Next", page: &|page| format!("Page {page}") };
+    pagination.view("Pages", &words).unwrap()
+}
+
+/// Went to `page`, and focus stays where it is.
+fn went_to(page: usize) -> Reply {
+    Reply { focus: None, chose: Some(page - 1) }
+}
+
+/// Went to `page`, and focus goes there too.
+fn focus_to(page: usize) -> Reply {
+    Reply { focus: Some(Target::Item(page - 1)), chose: Some(page - 1) }
+}
 
 #[test]
 fn pages_are_clamped_and_no_pages_has_no_page() {
@@ -8,15 +26,16 @@ fn pages_are_clamped_and_no_pages_has_no_page() {
     assert_eq!(pagination.page(), 1, "below the first page is the first");
     assert_eq!(pagination.set(99), 20, "above the last page is the last");
     assert_eq!(pagination.set(0), 1);
-    assert_eq!(pagination.previous(), None, "nothing before the first");
-    assert_eq!(pagination.next(), Some(2));
+    assert_eq!(pagination.previous(), Reply::default(), "nothing before the first");
+    assert_eq!(pagination.next(), went_to(2));
     pagination.set(20);
-    assert_eq!(pagination.next(), None, "nothing after the last");
-    assert_eq!(pagination.previous(), Some(19));
-    let empty = Pagination::new(0, 5);
+    assert_eq!(pagination.next(), Reply::default(), "nothing after the last");
+    assert_eq!(pagination.previous(), went_to(19));
+    let mut empty = Pagination::new(0, 5);
     assert_eq!((empty.page(), empty.pages()), (0, 0), "no pages, no page");
     assert!(empty.numbers().is_empty());
-    let buttons = with_role(&empty.view("Pages").unwrap(), Role::Button);
+    assert_eq!([empty.previous(), empty.next(), empty.press(0), empty.press(1)], [Reply::default(); 4]);
+    let buttons = with_role(&view(&empty), Role::Button);
     assert_eq!(buttons.len(), 2, "only the Previous and Next buttons");
     assert!(buttons.iter().all(|button| button.states.disabled), "nothing to move to");
 }
@@ -36,7 +55,7 @@ fn the_numbers_show_the_ends_and_the_current_page_with_gaps() {
 
 #[test]
 fn the_tree_is_a_named_navigation_with_the_current_page_marked() {
-    let view = Pagination::new(20, 2).view("Pages").unwrap();
+    let view = view(&Pagination::new(20, 2));
     let nav = with_role(&view, Role::Navigation);
     assert_eq!(nav.len(), 1);
     assert_eq!(nav[0].name, "Pages");
@@ -47,29 +66,130 @@ fn the_tree_is_a_named_navigation_with_the_current_page_marked() {
     assert_eq!(attr(&view, &vec![0, 2, 0], "data-state").as_deref(), Some("active"));
     assert!(nodes(&view).iter().all(|node| node.name != "…"), "the gap is not announced");
     assert_eq!(
-        ui::a11y::focus_order(&view),
+        focus_order(&view),
         vec![vec![0, 0, 0], vec![0, 1, 0], vec![0, 3, 0], vec![0, 4, 0], vec![0, 5, 0], vec![0, 6, 0], vec![0, 7, 0]],
     );
 }
 
 #[test]
 fn previous_and_next_stop_at_the_ends() {
-    let first = Pagination::new(3, 1).view("Pages").unwrap();
+    let first = view(&Pagination::new(3, 1));
     let buttons = with_role(&first, Role::Button);
     assert!(buttons[0].states.disabled, "Previous is disabled on the first page");
     assert!(!buttons[buttons.len() - 1].states.disabled);
     assert_eq!(attr(&first, &vec![0, 0, 0], "data-state").as_deref(), Some("disabled"));
     assert_eq!(attr(&first, &vec![0, 4, 0], "data-state").as_deref(), Some("enabled"));
-    assert_eq!(ui::a11y::focus_order(&first).len(), 3, "Previous is skipped");
-    let last = Pagination::new(3, 3).view("Pages").unwrap();
+    assert_eq!(focus_order(&first).len(), 3, "Previous is skipped");
+    let last = view(&Pagination::new(3, 3));
     let buttons = with_role(&last, Role::Button);
     assert!(!buttons[0].states.disabled);
     assert!(buttons[buttons.len() - 1].states.disabled, "Next is disabled on the last page");
     assert_eq!(attr(&last, &vec![0, 0, 0], "data-state").as_deref(), Some("enabled"));
     assert_eq!(attr(&last, &vec![0, 4, 0], "data-state").as_deref(), Some("disabled"));
-    assert_eq!(ui::a11y::focus_order(&last).len(), 3, "Next is skipped");
-    let only = Pagination::new(1, 1).view("Pages").unwrap();
+    assert_eq!(focus_order(&last).len(), 3, "Next is skipped");
+    let only = view(&Pagination::new(1, 1));
     let buttons = with_role(&only, Role::Button);
     assert_eq!(buttons.len(), 2, "one page has no other number");
     assert!(buttons.iter().all(|button| button.states.disabled), "both ends at once");
+}
+
+#[test]
+fn a_press_on_a_number_goes_there_with_focus() {
+    let mut pagination = Pagination::new(20, 10);
+    assert_eq!(pagination.press(12), focus_to(12));
+    assert_eq!(pagination.press(20), focus_to(20));
+    assert_eq!(pagination.press(1), focus_to(1));
+    for page in [0, 1, 21, usize::MAX] {
+        assert_eq!(pagination.press(page), Reply::default(), "page {page}");
+        assert_eq!(pagination.page(), 1, "page {page}");
+    }
+    let mut most = Pagination::new(usize::MAX, 1);
+    assert_eq!(most.press(usize::MAX), focus_to(usize::MAX));
+    assert_eq!(most.next(), Reply::default());
+    assert_eq!(most.previous(), went_to(usize::MAX - 1));
+    assert_eq!(most.next(), focus_to(usize::MAX));
+}
+
+#[test]
+fn previous_and_next_keep_focus_until_they_are_disabled() {
+    let mut pagination = Pagination::new(4, 1);
+    assert_eq!([pagination.next(), pagination.next(), pagination.next()], [went_to(2), went_to(3), focus_to(4)]);
+    let back = [pagination.previous(), pagination.previous(), pagination.previous()];
+    assert_eq!(back, [went_to(3), went_to(2), focus_to(1)]);
+}
+
+/// Where a renderer has what was item `item` of the list after `patches`.
+/// None when it is gone. This view never moves an item, so a move counts as gone.
+fn kept(patches: &[Patch], mut item: usize) -> Option<usize> {
+    for patch in patches {
+        match patch {
+            Patch::Insert { path, index, .. } if path[..] == [0] && *index <= item => item += 1,
+            Patch::Remove { path, index } if path[..] == [0] && *index == item => return None,
+            Patch::Remove { path, index } if path[..] == [0] && *index < item => item -= 1,
+            Patch::Move { .. } => return None,
+            Patch::Replace { path, .. } if [0, item, 0].starts_with(path) => return None,
+            _ => {}
+        }
+    }
+    Some(item)
+}
+
+/// Every button, pressed on pages at the ends and in the middle: focus is then on something that can take it, and
+/// Previous and Next give it up only when they can't keep it.
+#[test]
+fn no_press_loses_focus() {
+    for pages in [0, 1, 2, 7, 8, 20, usize::MAX] {
+        let ends = (0..5).flat_map(|from_end| [from_end + 1, pages.saturating_sub(from_end)]);
+        for page in ends.chain([pages / 2]) {
+            let start = Pagination::new(pages, page);
+            let before = view(&start);
+            let buttons = focus_order(&before);
+            assert_eq!(buttons.is_empty(), pages < 2, "{start:?}");
+            for button in buttons {
+                let part = attr(&before, &button, "data-part").unwrap();
+                let Element::Text(text) = &at(&before, &button).children()[0] else { panic!("{button:?} has no text") };
+                let mut pagination = start;
+                let reply = match part.as_str() {
+                    "previous" => pagination.previous(),
+                    "next" => pagination.next(),
+                    _ => pagination.press(text.parse().unwrap()),
+                };
+                let case = format!("{text} pressed on {start:?}");
+                let after = view(&pagination);
+                let pressed = kept(&diff(&before, &after), button[1]).map(|item| vec![0, item, 0]);
+                let pressed = pressed.filter(|path| attr(&after, path, "data-part").as_ref() == Some(&part));
+                let usable = pressed.filter(|path| attr(&after, path, "disabled").is_none());
+                let Some(target) = reply.focus else {
+                    assert!(usable.is_some(), "focus stays on what is gone: {case}");
+                    continue;
+                };
+                assert!(part == "page" || usable.is_none(), "focus leaves a button that can keep it: {case}");
+                assert_eq!(target, Target::Item(pagination.page() - 1), "{case}");
+                let items = at(&after, &vec![0]).children().len();
+                let current: Vec<_> = (0..items)
+                    .map(|item| vec![0, item, 0])
+                    .filter(|path| attr(&after, path, "aria-current").is_some())
+                    .collect();
+                assert_eq!(current.len(), 1, "{case}");
+                let shown = Element::text(&pagination.page().to_string());
+                assert_eq!(at(&after, &current[0]).children()[0], shown, "{case}");
+                assert_eq!(attr(&after, &current[0], "tabindex").as_deref(), Some("-1"), "it can take focus: {case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_words_are_the_callers() {
+    let words = Words { previous: "前へ", next: "次へ", page: &|page| format!("{page}ページ") };
+    let told = |pages, page| told(&Pagination::new(pages, page).view("ページ一覧", &words).unwrap());
+    assert_eq!(told(0, 0), ["ページ一覧", "前へ", "次へ"]);
+    assert_eq!(told(3, 2), ["ページ一覧", "前へ", "1ページ", "1", "2", "3ページ", "3", "次へ"]);
+    assert_eq!(
+        told(20, 10),
+        [
+            "ページ一覧", "前へ", "1ページ", "1", "…", "8ページ", "8", "9ページ", "9", "10", "11ページ", "11", "12ページ", "12", "…",
+            "20ページ", "20", "次へ",
+        ],
+    );
 }

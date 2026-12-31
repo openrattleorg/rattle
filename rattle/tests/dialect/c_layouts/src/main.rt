@@ -3,7 +3,7 @@
 
 #![dialect(Rust)]
 
-//! Enums with fields under `repr(C)`, and `packed` structs. Each enum is read and written as the struct
+//! Enums with fields under `repr(C)`, and `packed` structs, also with fields that aren't aligned. Each enum is read and written as the struct
 //! that C would declare for one of its variants. `rustc` accepts this file too, and its program prints
 //! the same.
 
@@ -97,6 +97,42 @@ struct Loose(u32, u8);
 #[derive(Clone, Copy)]
 struct Bytes([u8; 3]);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+struct Point(i16, i64);
+
+/// Each field but the first lies where its type isn't aligned.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+struct Record {
+    kind: u8,
+    length: u32,
+    point: Point,
+    list: [u16; 3],
+    ratio: f64,
+}
+
+#[repr(C, packed(2))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Outer {
+    first: u8,
+    // This is packed too, so it isn't moved.
+    inner: Inner,
+    code: char,
+    next: *const u8,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Inner(u16, u64);
+
+fn fixed() -> Inner {
+    Inner(7, 1 << 40)
+}
+
+fn small() -> Record {
+    Record { kind: 1, length: 2, point: Point(3, 4), list: [5, 6, 7], ratio: 0.5 }
+}
+
 fn area(shape: Shape) -> f32 {
     match shape {
         Shape::Circle(radius) => 3.0 * radius * radius,
@@ -165,7 +201,124 @@ fn structs() {
     println!("{:?}", { Bytes([8, 9, 10]).0 });
 }
 
+fn double(it: &mut Record) -> u32 {
+    it.length *= 2;
+    it.length
+}
+
+fn moved() {
+    println!("{} {}", size_of::<Record>(), align_of::<Record>());
+    let mut record = Record { kind: 9, length: 0x01020304, point: Point(-1, -2), list: [1, 2, 3], ratio: 1.5 };
+    println!("{} {} {}", { record.length }, { record.point }.1, { record.list[2] });
+    println!("{:?}", record);
+
+    record.length = 5;
+    record.length += 6;
+    record.point = Point(record.point.0 - 1, 1 << 33);
+    record.ratio /= 4.0;
+    println!("{} {}", double(&mut record), record.length.count_ones());
+    (record.kind, record.length) = (record.kind + 1, record.length - 1);
+    println!("{:?} {:?}", record, small());
+
+    let start = &raw const record as *const u8;
+    let length = &raw const record.length;
+    println!("{}", length as usize - start as usize);
+    println!("{}", unsafe { length.read_unaligned() });
+    unsafe { (&raw mut record.ratio).write_unaligned(8.0) };
+    unsafe { (&raw mut record.list[1]).write_unaligned(44) };
+    let changed = Record { kind: 0, ..record };
+    println!("{:?} {} {}", changed, changed == record, changed < record);
+    println!("{:?} {}", Record::default(), small() == small());
+    let read = || record.length + 1;
+    println!("{}", read());
+
+    let bytes: [u8; 10] = unsafe { transmute(Inner(0x0102, 0x030405060708090a)) };
+    println!("{:?}", bytes);
+    println!("{} {}", size_of::<Outer>(), align_of::<Outer>());
+    let mut outer = Outer { first: 1, inner: fixed(), code: 'x', next: std::ptr::null() };
+    outer.inner.1 += 1;
+    println!("{:?} {}", { outer.code }, outer.next.is_null());
+    println!("{} {}", { outer.inner.1 }, outer.inner == fixed());
+    let make = [(1, 2), (3, 4)].map(|(a, b)| Inner(a, b));
+    println!("{:?}", make);
+    println!("{} {}", std::mem::offset_of!(Record, ratio), std::mem::offset_of!(Outer, code));
+}
+
+/// With a reference on its right, the place is found before the value, which changes `it` here.
+fn found_first() {
+    let (mut one, mut two) = (small(), small());
+    let mut it = &raw mut one;
+    unsafe {
+        (*it).length += {
+            it = &raw mut two;
+            &10
+        };
+        (*it).length += {
+            it = &raw mut one;
+            20
+        };
+        (*it).length += &300;
+    }
+    println!("{} {}", { one.length }, { two.length });
+}
+
+/// Each struct is packed more than the one in it, so `value` is moved at three levels.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct Low {
+    mark: u8,
+    value: u64,
+}
+
+#[repr(C, packed(2))]
+#[derive(Clone, Copy)]
+struct Middle {
+    mark: u8,
+    low: Low,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Top {
+    mark: u8,
+    middle: Middle,
+    list: [Middle; 2],
+}
+
+fn address_in(top: &Top) -> usize {
+    &raw const top.middle.low.value as usize - &raw const *top as usize
+}
+
+fn write_in(top: &mut Top, value: u64) {
+    unsafe { (&raw mut top.middle.low.value).write_unaligned(value) }
+}
+
+fn nested() {
+    let middle = Middle { mark: 2, low: Low { mark: 3, value: 4 } };
+    let mut top = Top { mark: 1, middle, list: [middle; 2] };
+    println!("{} {}", size_of::<Top>(), align_of::<Top>());
+    let start = &raw const top as usize;
+    println!("{} {}", &raw const top.middle.low.value as usize - start, address_in(&top));
+    println!("{}", &raw mut top.middle.low.value as usize - start);
+    println!("{}", &raw const top.list[1].low.value as usize - start);
+    println!("{}", &raw mut top.list[1].low as usize - start);
+
+    write_in(&mut top, 1 << 40);
+    unsafe { (&raw mut top.list[1].low.value).write_unaligned(5) };
+    println!("{} {} {}", { top.middle.low.value }, { top.list[0].low.value }, { top.list[1].low.value });
+
+    let (mut middle, mut low) = (top.middle, top.middle.low);
+    low.value += 6;
+    middle.low = low;
+    top.middle = middle;
+    println!("{} {}", { top.middle.low.value }, unsafe { (&raw const top.middle.low.value).read_unaligned() });
+    println!("{} {} {}", top.mark, { top.middle.mark }, { top.middle.low.mark });
+}
+
 fn main() {
     enums();
     structs();
+    moved();
+    found_first();
+    nested();
 }

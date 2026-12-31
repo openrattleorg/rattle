@@ -409,6 +409,38 @@ class Pump(unittest.TestCase):
         # GitHub may answer 201 for it and start nothing, so it would stay first in line for ever.
         self.assertEqual(self.started(conflicting=[1]), [2, 3])
 
+    def test_failed_tests_do_not_hold_back_long_jobs(self):
+        limits = dict(L, long_jobs=2, long_jobs_idle=4, pr_runs=1, contributor_runs=0)
+        prs = [pr(n, f"sha{n}") for n in range(1, 6)]
+        passed = [done(n, "success") for n in range(1, 5)]
+        lanes = [done(n + 10, "skipped", sha=f"sha{n}") for n in range(1, 5)]
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                started.append(int(path.split("/")[-2]))
+                return {}
+            if "/pulls/" in path:
+                number = int(path.rsplit("/", 1)[-1])
+                return {"head": {"sha": f"sha{number}"}}
+            if "/pulls?" in path:
+                return prs
+            if "/jobs?" in path:
+                return {"jobs": jobs}
+            if path.endswith("&page=1") and "branch=main" not in path:
+                if S.TESTS in path:
+                    return {"workflow_runs": passed + tests}
+                if S.LANE in path:
+                    return {"workflow_runs": lanes}
+            return {"workflow_runs": []}
+
+        for tests, jobs, expected in (([done(5, "failure")], FAILED, [11, 12, 13, 14]),
+                                      ([done(5, "failure")], [], [11, 12]),
+                                      ([done(5, "cancelled"), run(6)], [], [11, 12])):
+            started = []
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", return_value=(limits, KINDS)):
+                S.pump("o/r", False, now=NOW, api=api)
+            self.assertEqual(started, expected)
+
     def test_a_landing_run_below_the_first_page_still_starts(self):
         # Every antt push leaves a skipped landing run, so an older pull request's
         # newest one falls below the first page; its gate must still be found.
@@ -419,7 +451,7 @@ class Pump(unittest.TestCase):
                 started.append(int(path.split("/")[-2]))
                 return {}
             if "/pulls/" in path:
-                return {"mergeable": True}
+                return {"mergeable": True, "head": {"sha": head}}
             if "/pulls?" in path:
                 return [pr(1, head)]
             if "/jobs?" in path:
@@ -435,6 +467,31 @@ class Pump(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
             S.pump("o/r", False, now=NOW, api=api)
         self.assertEqual(started, [11])
+
+    def test_a_long_job_for_a_superseded_head_is_not_started(self):
+        head, started = "a", []
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                started.append(int(path.split("/")[-2]))
+                return {}
+            if "/pulls/" in path:
+                return {"mergeable": True, "head": {"sha": "b"}}
+            if "/pulls?" in path:
+                return [pr(1, head)]
+            if "/jobs?" in path:
+                return {"jobs": []}
+            if S.TESTS in path and "branch=main" not in path:
+                return {"workflow_runs": [done(5, "success", sha=head)] if path.endswith("&page=1") else []}
+            if S.LANE in path:
+                page = int(path.rsplit("page=", 1)[1])
+                return {"workflow_runs": ([done(100 + n, "skipped", sha=f"x{n}") for n in range(100)] if page == 1
+                                          else [done(11, "skipped", sha=head)] if page == 2 else [])}
+            return {}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertEqual(started, [])
 
     def again(self, said, now, ended=30, file="rattle-programs.yml", **more):
         """Whether the pump starts trusted-base again: it said `said` 60 minutes ago, and red_runs.py says `now`."""
@@ -456,6 +513,27 @@ class Pump(unittest.TestCase):
         # Not without end.
         self.assertFalse(self.again("failure", 0, run_attempt=L["max_waits"]))
 
+    def test_a_skipped_landing_run_does_not_ask_trusted_base_again(self):
+        gate = dict(done(1, "failure", sha="a"), run_started_at=ago(60))
+        skipped = dict(done(2, "skipped", sha="a"), path=".github/workflows/landing.yml", updated_at=ago(30))
+        self.assertFalse(S.ask_again([pr(1, "a")], [gate], [skipped], lambda sha: 3, L))
+        passed = dict(done(2, "success", sha="a"), path=".github/workflows/landing.yml", updated_at=ago(30))
+        self.assertTrue(S.ask_again([pr(1, "a")], [gate], [passed], lambda sha: 0, L))
+
+    def test_trusted_base_asks_again_for_stale_duplicate_red_runs(self):
+        """Issue #2131: stale duplicate red trusted-base runs must not block merge when the head is free."""
+        other = dict(done(9, "success", sha="a"), path=".github/workflows/rattle-programs.yml", updated_at=ago(30))
+        # A newer green run does not clear an older red duplicate.
+        new_green = dict(done(2, "success", sha="a"), run_started_at=ago(50))
+        old_red = dict(done(1, "failure", sha="a"), run_started_at=ago(60))
+        out = S.ask_again([pr(1, "a")], [new_green, old_red], [other], lambda sha: 0, L)
+        self.assertEqual([run["id"] for run in out], [1])
+        # One retry at a time: parallel reruns share trusted-base concurrency and can cancel each other.
+        new_red = dict(done(2, "failure", sha="a"), run_started_at=ago(50))
+        old_red = dict(done(1, "failure", sha="a"), run_started_at=ago(60))
+        out = S.ask_again([pr(1, "a")], [new_red, old_red], [other], lambda sha: 0, L)
+        self.assertEqual([run["id"] for run in out], [2])
+
     def test_one_pass_of_the_pump_starts_trusted_base_again(self):
         gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")
         other = dict(done(2, "success", sha="a"), path=".github/workflows/x86-run.yml", updated_at="2026-12-20T01:00:00Z",
@@ -466,10 +544,12 @@ class Pump(unittest.TestCase):
             if "-X" in args:
                 asked.append(path)
                 return {}
+            if "/pulls/1/files" in path:
+                return [{"filename": "docs/a.md"}]
             if "/pulls?" in path:
                 return [pr(1, "a")]
             if "/pulls/" in path:
-                return {"mergeable": True}
+                return {"mergeable": True, "head": {"sha": "a"}}
             if "trusted-base.yml" in path:
                 return {"workflow_runs": [gate] if path.endswith("&page=1") else []}
             return {"workflow_runs": [other] if "runs?event=pull_request" in path and path.endswith("&page=1")
@@ -478,6 +558,80 @@ class Pump(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
             S.pump("o/r", False, now=NOW, api=api)
         self.assertEqual(asked, ["repos/o/r/actions/runs/1/rerun"])
+
+    def test_the_pump_does_not_rerun_trusted_base_for_a_superseded_head(self):
+        gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")
+        other = dict(done(2, "success", sha="a"), path=".github/workflows/x86-run.yml",
+                     updated_at="2026-12-20T01:00:00Z", event="pull_request")
+        asked = []
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                asked.append(path)
+                return {}
+            if "/pulls/1/files" in path:
+                return [{"filename": "docs/a.md"}]
+            if "/pulls?" in path:
+                return [pr(1, "a")]
+            if "/pulls/" in path:
+                return {"mergeable": True, "head": {"sha": "b"}}
+            if "trusted-base.yml" in path:
+                return {"workflow_runs": [gate] if path.endswith("&page=1") else []}
+            return {"workflow_runs": [other] if "runs?event=pull_request" in path and path.endswith("&page=1")
+                    or "head_sha=a&" in path else []}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertEqual(asked, [])
+
+    def test_the_pump_rechecks_when_the_paths_no_longer_need_landing(self):
+        gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")
+        other = dict(done(2, "success", sha="a"), path=".github/workflows/x86-run.yml",
+                     updated_at="2026-12-20T01:00:00Z", event="pull_request")
+        skipped = dict(done(3, "skipped", sha="a"), path=".github/workflows/landing.yml",
+                       updated_at="2026-12-20T02:00:00Z")
+        asked = []
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                asked.append(path)
+                return {}
+            if "/pulls/1/files" in path:
+                return [{"filename": "antt/docs/a.rs"}]
+            if "/pulls?" in path:
+                return [pr(1, "a")]
+            if "/pulls/" in path:
+                return {"mergeable": True, "head": {"sha": "a"}}
+            if "trusted-base.yml" in path:
+                return {"workflow_runs": [gate] if path.endswith("&page=1") else []}
+            if "head_sha=a&" in path:
+                return {"workflow_runs": [other, skipped]}
+            if "workflows/landing.yml/runs" in path:
+                return {"workflow_runs": []}
+            return {"workflow_runs": [other] if "runs?event=pull_request" in path and path.endswith("&page=1") else []}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertEqual(asked, ["repos/o/r/actions/runs/1/rerun"])
+
+    def test_landing_needed_reads_all_pr_files(self):
+        seen = []
+
+        def api(path, *args, check=True):
+            seen.append(path)
+            if path.endswith("&page=1"):
+                return [{"filename": "docs/a.md"} for _ in range(100)]
+            if path.endswith("&page=2"):
+                return [{"filename": "antt/src/a.rs"}]
+            return []
+
+        self.assertTrue(S.landing_needed("o/r", 1, api))
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(S.landing_needed("o/r", 1, lambda path, *a, **k: [{"filename": "docs/a.md"}]))
+        self.assertTrue(S.landing_needed(
+            "o/r", 1, lambda path, *a, **k: [{"filename": "antt/docs/a.rs", "previous_filename": "antt/src/a.rs"}]
+        ))
+        self.assertTrue(S.landing_needed("o/r", 1, lambda path, *a, **k: None))
 
     def lanes(self, prs, tests, long_runs, tests_wait=False):
         return [c["pr"] for c in S.lanes(prs, tests, long_runs, tests_wait, L)]
@@ -900,8 +1054,8 @@ class Wiring(unittest.TestCase):
         self.assertIn(f"    if: {S.LANE_IF}\n", landing)
         self.assertEqual((KINDS["landing.yml"], S.LANE), ("long", "landing.yml"))
         self.assertNotIn("landing", S.job_blocks((WF / "antt.yml").read_text(encoding="utf-8")))
-        # Still not a job ci-ok waits for, and still what antt code needs to merge.
-        self.assertIn(G.LANDING, G.ADVISORY)
+        # Not a job ci-ok waits for: trusted-base holds it for antt code.
+        self.assertNotIn(G.LANDING, G.ADVISORY)
         self.assertTrue(G.untested([{"path": "antt/src/a.rs"}], [{"name": G.LANDING, "app": "github-actions", "conclusion": "skipped"}]))
 
     def test_the_sweep_pumps_and_watches_from_main(self):

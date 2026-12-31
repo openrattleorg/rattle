@@ -747,6 +747,12 @@ impl<T: Types> Clone for Parts<T> {
 }
 
 impl<T: Types> Label<T> {
+    /// The slot to which `path` leads from a column, if the label has one there.
+    pub fn slot_at(&self, column: usize, path: &[PatStep<T>]) -> Option<Slot> {
+        let column = *self.columns.get(column)?;
+        (path.iter()).try_fold(column, |slot, &step| self.row(slot).parts.at(step))
+    }
+
     /// An answer passes; a stop becomes the refusal, told with who asked and about what (19.7). The answer
     /// comes first among the arguments, as in [`settle`], so that `label.asked(s.sort(ty), s, …)`
     /// borrows `s` twice in turn and not at once.

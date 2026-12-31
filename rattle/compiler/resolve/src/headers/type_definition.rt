@@ -18,7 +18,7 @@ ghost { from Rattle.types.specs.Table use Has };
 ghost { from RattleLemmas.Results use IfOk };
 
 use crate::attributes::{
-    Attributes, check_absent, default_variant, find, is_non_exhaustive, paths,
+    Attributes, check_absent, default_variant, find, is_non_exhaustive, paths, reprs,
 };
 use crate::collect::{Declared, visibility};
 use crate::error::{Outcome, at};
@@ -27,7 +27,7 @@ use crate::scope::{Bounds, Scope};
 use crate::terms::{intern, intern_bound};
 use crate::{Definitions, Error, Feature, ImplError};
 use base::{ItemId, Name, checked};
-use field_order::{SimpleTypes, extent_of};
+use field_order::{Extent, SimpleTypes, extent_of};
 use forms::check_forms;
 use repr::{
     align_of, check_packed, check_repr, check_transparent, fixes_layout, keeps_order, tag_of,
@@ -660,6 +660,12 @@ impl<'a> Variants<'a> {
 
         // Except under `repr(C)`, the public fields go first, and so do their types in the table.
         let is_in_order = keeps_order(attributes);
+        let limit = if is_in_enum {
+            None
+        } else {
+            reprs(attributes)?.packed
+        };
+        let mut held = SimpleTypes::new();
         let mut fields: Vec<Field> = Vec::new();
         for wants_public in [true, false] {
             let mut position = 0u32;
@@ -680,7 +686,12 @@ impl<'a> Variants<'a> {
                     .ok_or((written.span(), Error::InvalidVisibility))?;
                 if (is_in_order | (visibility == Visibility::Public)) == wants_public {
                     let name = field_name(name, position, written.span(), &fields)?;
-                    let ty = self.field_type(types, written)?;
+                    let mut ty = self.field_type(types, written)?;
+                    if let Some((limit, _)) = limit
+                        && !is_pinned
+                    {
+                        ty = self.moved(ty, limit, &mut held);
+                    }
                     push_field(
                         Field::new(name, position, visibility, is_pinned, ty),
                         &mut fields,
@@ -787,10 +798,49 @@ impl<'a> Variants<'a> {
         Ok(())
     }
 
-    fn size_of(&self, ty: Ty, held: &mut SimpleTypes) -> Option<u64> {
+    fn extent_of(&self, ty: Ty, held: &mut SimpleTypes) -> Option<Extent> {
         let definitions = self.scope.definitions();
-        let extent = extent_of(definitions.items(), definitions.krate(), self.table.table(), ty, held);
-        Some(extent?.size)
+        extent_of(definitions.items(), definitions.krate(), self.table.table(), ty, held)
+    }
+
+    fn size_of(&self, ty: Ty, held: &mut SimpleTypes) -> Option<u64> {
+        Some(self.extent_of(ty, held)?.size)
+    }
+
+    /// What the field of a struct that is `packed` to `limit` holds. It is `core`'s `Moved` of the type
+    /// if that is known to be aligned to more. MIR then puts it where the `packed` does.
+    ///
+    /// As with a union, an outline doesn't tell, and the resolver asks again.
+    fn moved(&mut self, ty: Ty, limit: u32, held: &mut SimpleTypes) -> Ty
+        requires has { Has self.old.table.table ty }
+        ensures keeps { Stays self.old.scope self.new.scope }
+        ensures has { Has self.new.table.table result }
+        ensures grows { Grows self.old.table.table self.new.table.table }
+        ensures variants { self.new.variants ≡ self.old.variants }
+        ensures traits { KeepsTraits self.old.table.table self.new.table.table }
+    {
+        let Some(Extent { size, align }) = self.extent_of(ty, held) else {
+            return ty;
+        };
+        let unit = match limit {
+            1 => IntTy::U8,
+            2 => IntTy::U16,
+            4 => IntTy::U32,
+            8 => IntTy::U64,
+            _ => return ty,
+        };
+        if align <= limit as u64 {
+            return ty;
+        }
+        let (Some(id), Some(count)) = (
+            self.scope.definitions().items().lang(LangItem::Moved),
+            size.checked_div(limit as u64),
+        ) else {
+            return ty;
+        };
+        let unit = self.table.add(Head::Scalar(Scalar::Int(unit)), &[], &[]);
+        let count = self.table.add(Head::Number(count), &[], &[]);
+        self.table.add(Head::Named(id), &[], &[ty, unit, count])
     }
 
     fn complete_in(&self, attributes: Attributes<'_>) -> Visibility {

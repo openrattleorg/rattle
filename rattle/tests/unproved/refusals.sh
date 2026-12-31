@@ -181,6 +181,16 @@ rm app.object
 refuses 'would overwrite' object -O3 --profile core.rtc --output core.rtc app.rt
 cmp core.rtc core.codegen-interface
 
+# Shims are source too, so the step that writes them replaces only its own earlier file.
+cp app.rt module.rt
+refuses 'would overwrite an input' shims --interface core.interface --output app.rt app.rt
+refuses 'would overwrite a source file' shims --interface core.interface --output module.rt app.rt
+cmp app.rt module.rt
+for run in first second; do
+    step shims app --interface core.interface --output shims.rt app.rt
+done
+grep -qF 'by `rattle shims`' shims.rt
+
 # The first crate with an error is the one that is reported, on any number of threads.
 echo 'pub fn f() -> u8 { in_a_body }' > a.rt
 echo 'pub fn g() -> InAnInterface { 2 }' > b.rt
