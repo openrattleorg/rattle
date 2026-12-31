@@ -48,10 +48,12 @@ from RattleMemory.Memory use ThreadId
 from RattleThreads.Kernel use
     Transfer, filled_with, fits_buffers, in_ranges, request_for, sent_from, transfers
 from X86.Base.Bits use Byte, toNat
-from X86.Base.Prelude use compareNat
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
 use X86.Init
+from X86.Init use if◌then◌else◌
 from X86.State.Translation use AccessKind
 use X86.Std.List
+from X86User.Abi.Commands use UIO_MAXIOV
 from X86User.Abi.Signal use Signo
 use X86User.Abi.Sysno
 from X86User.Abi.Sysno use Sysno
@@ -168,7 +170,9 @@ mod _ (word : ℕ → U64) (it : ListCall) where
   any_result result = Result-allows list_words result Result.wide
 
   abbrev first_item : Buffer
-  first_item = buffer_for AccessKind.read (word 1) (16 * Init.min 1 (number_at 2))
+  first_item =
+      buffer_for AccessKind.read (word 1)
+        (if number_at 2 ≤ᵇ UIO_MAXIOV then 16 * Init.min 1 (number_at 2) else 0)
 
   abbrev pub others_fault : State → Bool
   others_fault kernel =
@@ -386,11 +390,16 @@ mod _ (word : ℕ → U64) (it : ListCall) where
       unfolding MmState-bufferMustFault
       has_no_bad_pointer others =
           let is_mapped : MmState-bufferMustFault kernel.mm first_item ≡ false =
-            by_equality (number_at 2) 0 (λ is_empty. grind_qf only is_empty)
-              λ has_items.
-                pages.are_mapped (word 1) first_item.size
-                  (λ address inside. (is_sent fills the_parts).list address (grind_qf only inside))
-                  (grind_qf only has_items) in
+            by_test (number_at 2 ≤ᵇ UIO_MAXIOV)
+              (λ in_bounds.
+                rw in_bounds (
+                  by_equality (number_at 2) 0 (λ is_empty. grind_qf only is_empty)
+                    λ has_items.
+                      pages.are_mapped (word 1) (16 * Init.min 1 (number_at 2))
+                        (λ address inside.
+                          (is_sent fills the_parts).list address (grind_qf only inside))
+                        (grind_qf only has_items)))
+              λ too_many. rw too_many refl in
           checks_first fills kernel ∙ λ i. is_mapped i || (is_mapped i || others i)
 
       is_marshaled :

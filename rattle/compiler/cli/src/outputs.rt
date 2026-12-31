@@ -1,0 +1,190 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The files that a step writes. None of them is one that it reads, under any name, and none of an earlier
+//! run's outlives a step that fails or crashes.
+//!
+//! Two names of a file that doesn't exist yet are told apart by how they are spelled once their folder's links
+//! are resolved. So a link to a missing file isn't known to be that file, and neither is a name that differs only
+//! in case on a disk that ignores case. Nor is a file in the folder of a `--logic` or a `--checked-logic` known to
+//! be an input, unless it is an `.antt` file or the list of a checked logic's libraries.
+
+use crate::arguments::{Arguments, Step, writes_unproved};
+use crate::{beside, disk, paths};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+
+/// Call this before the step, which reads its inputs only afterwards.
+#[unconfined]
+pub fn begin(arguments: &Arguments<'_>) -> Result<(), String> {
+    let written = written_by(arguments);
+    check(arguments, &written)?;
+    for path in &written {
+        disk::remove_old(path)?;
+    }
+    Ok(())
+}
+
+/// Every file that the step will write, also those that no argument names.
+fn written_by(arguments: &Arguments<'_>) -> Vec<String> {
+    let mut written = Vec::new();
+    written.push(String::from(arguments.output));
+
+    // An executable with no verdict has no such list, and an old one would pass for its own.
+    if matches!(arguments.step, Step::Verdict) || writes_unproved(arguments.step) {
+        written.push(beside::axioms_of(arguments.output));
+    }
+    if matches!(arguments.step, Step::Contracts) {
+        for &extension in &beside::OF_CONTRACTS {
+            written.push(beside::contracts_file(arguments.output, extension));
+        }
+    }
+    if let Some(path) = arguments.codegen_output.or(arguments.export_output) {
+        written.push(String::from(path));
+    }
+    written
+}
+
+/// Refuses an output that is an input, or that is also the other output.
+#[unconfined]
+fn check(arguments: &Arguments<'_>, written: &[String]) -> Result<(), String> {
+    let mut read = Vec::new();
+    for path in &named_inputs(arguments) {
+        read.push(place_of(path));
+    }
+    for path in &beside_inputs(arguments) {
+        read.push(place_of(path));
+    }
+
+    let mut earlier = Vec::new();
+    for path in written {
+        let place = place_of(path);
+        if may_be_unnamed_input(arguments.step, path) || is_among(&read, &place) {
+            return Err(format!("error: writing {path} would overwrite an input"));
+        }
+        if is_among(&earlier, &place) {
+            return Err(format!("error: both outputs are {path}"));
+        }
+        earlier.push(place);
+    }
+    Ok(())
+}
+
+/// The paths of the files that the arguments give the step to read.
+fn named_inputs<'a>(arguments: &Arguments<'a>) -> Vec<&'a str> {
+    let mut inputs = Vec::new();
+    for &word in &arguments.inputs {
+        inputs.push(match (arguments.step, word.split_once('=')) {
+            (Step::Build, Some((_, rest))) => paths::root_and_dependencies(rest).0,
+            _ => word,
+        });
+    }
+    for &list in &[
+        &arguments.interfaces,
+        &arguments.codegen_interfaces,
+        &arguments.if_io_tests,
+        &arguments.contracts,
+        &arguments.records,
+        &arguments.bodies,
+    ] {
+        inputs.extend_from_slice(list);
+    }
+    for &list in &[&arguments.antt_files, &arguments.spec_files, &arguments.logic] {
+        for &word in list {
+            inputs.push(word.split_once('=').map_or(word, |(_, path)| path));
+        }
+    }
+    for file in &[
+        arguments.image,
+        arguments.logic_hashes,
+        arguments.checked_logic,
+        arguments.profile,
+    ] {
+        if let Some(path) = *file {
+            inputs.push(path);
+        }
+    }
+    inputs
+}
+
+/// Not every step reads all of these, but none may write over one.
+fn beside_inputs(arguments: &Arguments<'_>) -> Vec<String> {
+    let mut inputs = Vec::new();
+    for contracts in &arguments.contracts {
+        for &extension in &beside::OF_CONTRACTS {
+            inputs.push(beside::contracts_file(contracts, extension));
+        }
+    }
+    if let Some(checked) = arguments.checked_logic {
+        inputs.push(beside::libraries_in(checked));
+    }
+    inputs
+}
+
+/// A step also reads source files that no argument names, and `build` a built crate's files beside its interface.
+fn may_be_unnamed_input(step: Step, path: &str) -> bool {
+    match path.rsplit_once('.') {
+        Some((_, "antt")) => true,
+        // Shims are source too. `disk::remove_old` keeps a file that isn't an earlier run's.
+        Some((_, "rt" | "rs")) => !matches!(step, Step::Shims),
+        Some((_, "rti" | "rtc" | "rto" | "rtg" | "rts" | "rtb")) => matches!(step, Step::Build),
+        _ => false,
+    }
+}
+
+/// What tells a file from the others, however it is named.
+#[derive(Drop)]
+enum Place {
+    File { device: u64, inode: u64 },
+    /// Of anything but a file that exists.
+    Resolved(PathBuf),
+}
+
+/// Whether one of `places` is the same file as `place`.
+fn is_among(places: &[Place], place: &Place) -> bool {
+    for it in places {
+        let is_same = match (it, place) {
+            (Place::File { device, inode }, Place::File { device: other_device, inode: other_inode }) => {
+                device == other_device && inode == other_inode
+            }
+            (Place::Resolved(path), Place::Resolved(other)) => path == other,
+            _ => false,
+        };
+        if is_same {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where `path` leads now, through its links.
+#[unconfined]
+fn place_of(path: &str) -> Place {
+    match fs::metadata(path) {
+        Ok(it) if it.is_file() => Place::File {
+            device: it.dev(),
+            inode: it.ino(),
+        },
+        _ => Place::Resolved(resolved(path)),
+    }
+}
+
+/// Its absolute path, with no links in it that exist.
+#[unconfined]
+fn resolved(path: &str) -> PathBuf {
+    if let Ok(whole) = fs::canonicalize(path) {
+        return whole;
+    }
+    let Ok(absolute) = std::path::absolute(path) else {
+        return PathBuf::from(path);
+    };
+    if let Some(folder) = absolute.as_path().parent()
+        && let Some(name) = absolute.as_path().file_name()
+        && let Ok(mut whole) = fs::canonicalize(folder)
+    {
+        whole.push(name);
+        return whole;
+    }
+    absolute
+}

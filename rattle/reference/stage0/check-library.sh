@@ -4,18 +4,27 @@
 
 # Fails if the library has an intrinsic that the reference lacks, or the reference has an intrinsic
 # that the backend lacks. It compares only names. Of std's system calls the reference has
-# just the few that the compiler makes, and stage0.sh stops if a program needs another.
+# just the few that the compiler makes: here, those that the specs of compiler/cli allow. Stage 1
+# stops if it needs another, but only after hours.
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 lang=reference/src/Encoding/Lang.antt vectors=reference/src/Encoding/Vectors.antt
-backend=bootstrap/backend/src
+backend=bootstrap/backend/src allows=compiler/cli/specs/Allows.antt
 
 intrinsics() {
   grep -RhoE --include='*.rt' '#\[intrinsic = "\w+' library/{alloc,core,os,std}/src | cut -d '"' -f 2 | sort -u
 }
 
+# The names in the lists after `calls_named`, which may go on over several lines.
+system_calls() {
+  tr '\n' ' ' < $allows | grep -oE 'calls_named[[:space:]]*\[[^]]*\]' | grep -oE '"\w+"' | tr -d '"' | sort -u
+}
+
 gaps() {
+  for name in $(system_calls); do
+    grep -q "\"$name\"" $lang || echo "$lang lacks the system call $name, which $allows allows"
+  done
   # The reference defines uninit and stage itself.
   for name in $(intrinsics | grep -vxE 'uninit|stage'); do
     grep -q "\"$name\"" $lang $vectors || echo "$lang lacks $name"

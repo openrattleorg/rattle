@@ -478,7 +478,6 @@ impl<'a> Arguments<'a> {
         if matches!(arguments.step, Step::Build) {
             arguments.check_build()?;
         }
-        arguments.check_outputs()?;
         Ok(arguments)
     }
 
@@ -537,16 +536,6 @@ impl<'a> Arguments<'a> {
         Err(format!(
             "error: an option names `{krate}`, which isn't a crate of this build"
         ))
-    }
-
-    fn check_outputs(&self) -> Result<(), String> {
-        let overwrites = |path: &str| format!("error: writing {path} would overwrite an input");
-        match self.codegen_output.or(self.export_output) {
-            _ if self.may_read(self.output) => Err(overwrites(self.output)),
-            Some(path) if self.may_read(path) => Err(overwrites(path)),
-            Some(path) if path == self.output => Err(format!("error: both outputs are {path}")),
-            _ => Ok(()),
-        }
     }
 
     fn check_incremental(&self) -> Result<(), String> {
@@ -776,23 +765,6 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
-    /// A step also reads source files that no argument names.
-    fn may_read(&self, path: &str) -> bool {
-        ((path.ends_with(".rt") || path.ends_with(".rs")) && !matches!(self.step, Step::Shims))
-            || path.ends_with(".antt")
-            || (matches!(self.step, Step::Build) && is_of_a_built_crate(path))
-            || has_name(&self.inputs, path)
-            || has_name(&self.interfaces, path)
-            || has_name(&self.codegen_interfaces, path)
-            || has_name(&self.if_io_tests, path)
-            || has_name(&self.contracts, path)
-            || has_name(&self.records, path)
-            || has_name(&self.bodies, path)
-            || matches!(self.image, Some(it) if it == path)
-            || matches!(self.logic_hashes, Some(it) if it == path)
-            || matches!(self.profile, Some(it) if it == path)
-    }
-
     pub fn level(&self) -> Level {
         self.level.unwrap_or(Level::Dev)
     }
@@ -970,7 +942,7 @@ fn allows_unwinding(step: Step) -> bool {
 }
 
 /// Whether the step writes an executable with no verdict.
-fn writes_unproved(step: Step) -> bool {
+pub(crate) fn writes_unproved(step: Step) -> bool {
     match step {
         Step::Build | Step::Link | Step::Archive => true,
         Step::Interface
@@ -992,13 +964,6 @@ fn writes_unproved(step: Step) -> bool {
         | Step::Verdict
         | Step::TestList => false,
     }
-}
-
-fn is_of_a_built_crate(path: &str) -> bool {
-    matches!(
-        path.rsplit_once('.'),
-        Some((_, "rti" | "rtc" | "rto" | "rtg" | "rts" | "rtb"))
-    )
 }
 
 pub fn name_and_path(word: &str) -> Result<(&str, &str), String> {

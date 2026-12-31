@@ -181,6 +181,53 @@ rm app.object
 refuses 'would overwrite' object -O3 --profile core.rtc --output core.rtc app.rt
 cmp core.rtc core.codegen-interface
 
+# The AnTT and logic inputs count too, even when their paths have no `.antt` to give them away. So does each of them
+# under another name, and the file stays as it was.
+echo kept > given
+ln -s given given-link
+ln given given-too
+for name in given ./given .//given "$PWD/given" given-link given-too; do
+    for option in --spec --antt; do
+        refuses "writing $name would overwrite an input" theorem $option app=given --output "$name" app.rt
+        refuses 'writing given would overwrite an input' theorem $option "app=$name" --output given app.rt
+    done
+    refuses "writing $name would overwrite an input" logic --logic-hashes given --output "$name"
+    [[ -L given-link && $(cat given) == kept && $(cat given-too) == kept ]]
+done
+mkdir given-logic
+echo kept > given-logic/list
+for name in given-logic ./given-logic "$PWD/given-logic"; do
+    refuses "writing $name would overwrite an input" logic --logic-hashes hashes --logic app=given-logic --output "$name"
+    refuses "writing $name would overwrite an input" theorem --checked-logic given-logic --output "$name" app.rt
+    [[ $(cat given-logic/list) == kept ]]
+done
+
+# A step reads these with what it is given, though no argument names them.
+echo kept > given-logic/libraries
+for extension in below records layouts; do
+    echo kept > "given.$extension"
+done
+for name in given-logic/libraries ./given-logic/libraries "$PWD/given-logic/libraries"; do
+    refuses "writing $name would overwrite an input" theorem --checked-logic given-logic --output "$name" app.rt
+    [[ $(cat given-logic/libraries) == kept ]]
+done
+for extension in below records layouts; do
+    refuses "writing given.$extension would overwrite an input" theorem --contracts given --output "given.$extension" app.rt
+    refuses "writing given.$extension would overwrite an input" contracts --antt "app=given.$extension" --output given app.rt
+    [[ $(cat "given.$extension") == kept ]]
+done
+refuses 'writing absent would overwrite an input' theorem --spec app=./absent --output absent app.rt
+
+# The `--axiom` of a verdict is a function's path or a crate, so it may be spelled like the output.
+if step verdict app --image app.image --axiom app --output app app.rt 2> errors; then
+    echo 'the verdict should have failed, since there is no image'
+    exit 1
+fi
+if grep -F 'would overwrite' errors; then
+    echo 'the name of a crate was taken for a file'
+    exit 1
+fi
+
 # Shims are source too, so the step that writes them replaces only its own earlier file.
 cp app.rt module.rt
 refuses 'would overwrite an input' shims --interface core.interface --output app.rt app.rt

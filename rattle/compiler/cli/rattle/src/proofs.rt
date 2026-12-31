@@ -14,6 +14,7 @@ use crate::sources::Sources;
 use antt::{Interface, StoredInterface};
 use base::{IdVec, Name};
 use cli::arguments::{Arguments, name_and_path};
+use cli::beside::{axioms_of, libraries_in};
 use cli::disk::Summed;
 use cli::header::{self, Kind};
 use cli::steps::{open_summed, whole_crate};
@@ -42,7 +43,7 @@ pub fn logic(arguments: &Arguments<'_>) -> Result<(), String>
     if arguments.checked_logic.is_some() {
         return Err(String::from("error: this step doesn't take `--checked-logic`"));
     }
-    let ((known, files), list) = (known_logic_of(arguments)?, list_in(arguments.output));
+    let ((known, files), list) = (known_logic_of(arguments)?, libraries_in(arguments.output));
     begin_logic(&known, arguments.output)?;
     disk::remove_old(&list)?;
     let prover = Prover::new(
@@ -65,12 +66,6 @@ fn begin_logic(known: &KnownLogic, folder: &str) -> Result<(), String> {
     }
     std::fs::create_dir_all(folder).map_err(|error| disk::cannot("create", folder, &error))?;
     disk::write(&begun, &known.stamp(&[]))
-}
-
-/// The file that says which libraries a checked logic has.
-#[never_panics]
-fn list_in(checked: &str) -> String {
-    format!("{checked}/libraries")
 }
 
 #[unconfined]
@@ -551,7 +546,7 @@ pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
         crate::proved::write_executable(arguments, &verdict, ids, config, pool)
     };
     if let Err(message) = written {
-        disk::remove_old(&disk::axioms_beside(arguments.output))?;
+        disk::remove_old(&axioms_of(arguments.output))?;
         return Err(message);
     }
     Ok(())
@@ -612,7 +607,7 @@ fn list_axioms(executable: &str, descriptions: &[String]) -> Result<(), String> 
         return Ok(());
     }
     let list = axioms::list_of_logic(descriptions);
-    disk::write(&disk::axioms_beside(executable), list.as_bytes())?;
+    disk::write(&axioms_of(executable), list.as_bytes())?;
     disk::note(list.trim_end())
 }
 
@@ -710,7 +705,7 @@ fn start(arguments: &Arguments<'_>) -> Result<(Prover, KnownLogic), String>
 
     let (mut known, files) = known_logic_of(arguments)?;
     if let Some(checked) = arguments.checked_logic
-        && !matches!(disk::read(&list_in(checked)), Ok(list) if known.is_within(&list))
+        && !matches!(disk::read(&libraries_in(checked)), Ok(list) if known.is_within(&list))
     {
         return Err(format!("error: {checked} is out of date; run the logic step again"));
     }
