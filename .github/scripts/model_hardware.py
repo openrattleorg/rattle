@@ -153,6 +153,10 @@ def main(argv):
         return 0
     elif not asked.from_file or asked.inputs or asked.compiler:
         parser.error("arm64 needs --from-file FILE or --compiler PATH --generate FILE [--inputs N]")
+    if asked.from_file and asked.work and asked.from_file.is_file():
+        for output in (asked.work / "record", asked.work / "records"):
+            if output.exists() and asked.from_file.samefile(output):
+                parser.error(f"--from-file would be overwritten by {output}")
     if platform.system() != "Linux" or platform.machine() not in MODELS[asked.model][0]:
         print(f"{asked.model} is compared on Linux on that processor; this is {platform.system()} on {platform.machine()}")
         return 2

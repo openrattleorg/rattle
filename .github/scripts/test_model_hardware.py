@@ -59,6 +59,27 @@ class Arm64Generator(unittest.TestCase):
             m.main(["arm64", "--generate", "inputs", "--compiler", "compiler", "--from-file", "inputs"])
         self.assertEqual(error.exception.code, 2)
 
+    @mock.patch.object(m, "check", return_value=[])
+    def test_from_file_cannot_be_a_recorder_output(self, check):
+        for name in ("record", "records"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                output = work / name
+                output.write_bytes(b"keep these cases")
+                hardlink = work / "hardlink"
+                hardlink.hardlink_to(output)
+                paths = [output, hardlink]
+                if os.name == "posix":
+                    symlink = work / "symlink"
+                    symlink.symlink_to(output)
+                    paths.append(symlink)
+                for source in paths:
+                    with mock.patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit) as error:
+                        m.main(["arm64", "--from-file", str(source), "--work", tmp])
+                    self.assertEqual(error.exception.code, 2)
+                    check.assert_not_called()
+                    self.assertEqual(output.read_bytes(), b"keep these cases")
+
     @unittest.skipUnless("RATTLE_HARDWARE_COMPILER" in os.environ, "model-hardware supplies the pinned compiler")
     def test_each_form_matches_the_previous_generator(self):
         # The old test compared case 5 of each form to itself. Check all six cases against
