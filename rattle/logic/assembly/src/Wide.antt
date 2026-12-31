@@ -16,7 +16,7 @@ from RattleAssembly.Vector use
     Source, bits128, bits256, bits512, cut, fetch, give_lanes, lane_count, twice
 unfoldable pub from RattleAssembly.Vector use with_bits
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, not
+from std.Bool use Bool, cond, false, not, true
 from std.Option use some
 
 -- ## Lanes
@@ -29,6 +29,14 @@ abbrev pub byte_products : (a b : ℕ) → ℕ
 byte_products a b =
     let product = λ (k : ℕ). lane size8 k a * sign_extended size8 size32 (lane size8 k b) in
     product 0 + product 1 + product 2 + product 3
+
+-- `old` and the byte products, in a lane of 32 bits. Saturating clamps to the signed range.
+abbrev pub with_byte_products : (saturates : Bool) (old a b : ℕ) → ℕ
+with_byte_products false old a b = old + byte_products a b
+with_byte_products true old a b =
+    let product = λ (k : ℕ). lane size8 k a * sign_extended size8 size64 (lane size8 k b) in
+    V.nearest true size32
+      ((sign_extended size32 size64 old + product 0 + product 1 + product 2 + product 3) % 2 ^ 64)
 
 -- The bits where those of `a`, `b` and `c` spell `row`, with `a` highest.
 abbrev pub spelling : Size → (row a b c : ℕ) → ℕ
@@ -104,7 +112,7 @@ pub data Wide : Type 0 where
   of_floats : F.OfFloat → Width → (to : ℕ) → Source → Wide
   shuffle : (to from order : ℕ) → Wide
   -- It adds to the destination's lanes of 32 bits.
-  add_byte_products : (to a : ℕ) → Source → Wide
+  add_byte_products : (saturates : Bool) (to a : ℕ) → Source → Wide
   ternary : Width → (to a : ℕ) → Source → (table : ℕ) → Wide
   -- The lanes from `count` on, of the source and then `high`.
   slide : Width → (to high : ℕ) → Source → (count : ℕ) → Wide
@@ -167,9 +175,10 @@ wide_step (shift_lanes o size to from count) s =
 wide_step (floats o w to a from) s = V.vector_step (V.floats o w bits512 to a from) s
 wide_step (of_floats o w to from) s = V.vector_step (V.of_floats o w bits512 to from) s
 wide_step (shuffle to from order) s = V.vector_step (V.shuffle bits512 to from order) s
-wide_step (add_byte_products to a from) s = fetch 64 from s λ b.
+wide_step (add_byte_products saturates to a from) s = fetch 64 from s λ b.
     fill to s size32 λ k.
-      lane size32 k (s.vector to) + byte_products (lane size32 k (s.vector a)) (lane size32 k b)
+      with_byte_products saturates (lane size32 k (s.vector to)) (lane size32 k (s.vector a))
+        (lane size32 k b)
 wide_step (ternary w to a from table) s = fetch 64 from s λ b.
     let at = lane (size_of w) in
     fill to s (size_of w)

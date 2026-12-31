@@ -38,9 +38,9 @@ from RattleX86Words.Proofs.Signed use ofInt-add, ofInt-mul, ofInt-ofNat, sext-eq
 from RattleX86Words.Proofs.Widths use toNat-sext_at_width
 from RattleX86Words.Proofs.Words use
     ofNat-toNat, toNat-add, toNat-lane as toNat_lane, toNat-mul, toNat-ofNat_of_lt, toNat-zext
-from X86.Arith.Lanes use mapLanes, zipLanes, zipLanes3
+from X86.Arith.Lanes use clamp, mapLanes, saturateSigned, zipLanes, zipLanes3
 from X86.Arith.Packed use
-    LogicOp-packedOp, Overflow-add, PackedOp-apply, dotProduct, product52, sumLanes
+    LogicOp-packedOp, Overflow-add, PackedOp-apply, Sign-saturate, dotProduct, product52, sumLanes
 from X86.Arith.Scalar use ShiftOp-apply, Sign-extend, Sign-product, Sign-toInt
 use X86.Base.Bits
 from X86.Base.Bits use Bits, ofInt, toInt, toNat, zext
@@ -59,7 +59,7 @@ from X86.Syntax.General use ShiftOp, Sign
 from X86.Syntax.Instr use Instr
 from X86.Syntax.LaneSize use PmaddOp-lane
 from X86.Syntax.Operand use Encoding, Half, Length
-from X86.Syntax.Simd use PackedOp, PmaddOp
+from X86.Syntax.Simd use Overflow, PackedOp, PmaddOp
 from X86.Syntax.VecShape use
     Half-index, Packed-operands, Shape, Shape-whole, Shifted-embed, Unary-operands,
     Unmasked-operands
@@ -289,12 +289,59 @@ products x y = adds_product _ _ x y 3 (
       adds_product _ _ x y 1
         (adds_product _ 0 x y 0 (ap toNat (ofInt-ofNat 32 0) ∙ toNat_ofNat 32 0) ∙ omega)))
 
-pub add_byte_products : (to a : ℕ) (b : V.Source) → IsRight (W.add_byte_products to a b)
-unfolding runs Overflow-add
-add_byte_products to a b is_valid =
+-- The exact signed sum of the four byte products, and its range: each unsigned byte is
+-- at most 255 and each signed byte lies in [-128, 127], so one product lies in
+-- [-32640, 32385] and the sum in [-130560, 129540]. The saturating clamp needs this
+-- exact value; `products` alone only gives it modulo 2 ^ 32.
+products_exact : (x y : Bits 32)
+    → (dotProduct 8 Sign.unsigned Sign.signed x y
+        ≡ I.add
+            (I.add
+              (I.add
+                (I.add (I.ofNat 0)
+                  (I.mul (I.ofNat (lane size8 0 (toNat x))) (toInt (Bits.lane y 8 0))))
+                (I.mul (I.ofNat (lane size8 1 (toNat x))) (toInt (Bits.lane y 8 1))))
+              (I.mul (I.ofNat (lane size8 2 (toNat x))) (toInt (Bits.lane y 8 2))))
+            (I.mul (I.ofNat (lane size8 3 (toNat x))) (toInt (Bits.lane y 8 3))))
+      × (I.ble (I.neg (I.ofNat 130560)) (dotProduct 8 Sign.unsigned Sign.signed x y) ≡ true)
+      × (I.ble (dotProduct 8 Sign.unsigned Sign.signed x y) (I.ofNat 129540) ≡ true)
+unfolding dotProduct sumLanes Sign-toInt toInt
+products_exact x y =
+    let exact : dotProduct 8 Sign.unsigned Sign.signed x y
+        ≡ I.add
+            (I.add
+              (I.add
+                (I.add (I.ofNat 0)
+                  (I.mul (I.ofNat (lane size8 0 (toNat x))) (toInt (Bits.lane y 8 0))))
+                (I.mul (I.ofNat (lane size8 1 (toNat x))) (toInt (Bits.lane y 8 1))))
+              (I.mul (I.ofNat (lane size8 2 (toNat x))) (toInt (Bits.lane y 8 2))))
+            (I.mul (I.ofNat (lane size8 3 (toNat x))) (toInt (Bits.lane y 8 3))) =
+      rw (toNat-lane size8 x 0, toNat-lane size8 x 1, toNat-lane size8 x 2, toNat-lane size8 x 3)
+        refl in
+    (exact,
+      grind (exact, toNat_lt (Bits.lane x 8 0), toNat_lt (Bits.lane x 8 1),
+        toNat_lt (Bits.lane x 8 2), toNat_lt (Bits.lane x 8 3), toNat_lt (Bits.lane y 8 0),
+        toNat_lt (Bits.lane y 8 1), toNat_lt (Bits.lane y 8 2), toNat_lt (Bits.lane y 8 3),
+        toNat-lane size8 x 0, toNat-lane size8 x 1, toNat-lane size8 x 2, toNat-lane size8 x 3),
+      grind (exact, toNat_lt (Bits.lane x 8 0), toNat_lt (Bits.lane x 8 1),
+        toNat_lt (Bits.lane x 8 2), toNat_lt (Bits.lane x 8 3), toNat_lt (Bits.lane y 8 0),
+        toNat_lt (Bits.lane y 8 1), toNat_lt (Bits.lane y 8 2), toNat_lt (Bits.lane y 8 3),
+        toNat-lane size8 x 0, toNat-lane size8 x 1, toNat-lane size8 x 2, toNat-lane size8 x 3))
+
+pub add_byte_products :
+    (saturates : Bool) (to a : ℕ) (b : V.Source) → IsRight (W.add_byte_products saturates to a b)
+unfolding runs Overflow-add Sign-saturate saturateSigned clamp Sign-toInt toInt
+add_byte_products false to a b is_valid =
     by_lanes size32 to a b (λ x y z. add x (ofInt 32 (dotProduct 8 Sign.unsigned Sign.signed y z)))
-      (λ old x y. old + W.byte_products x y) is_valid refl
+      (W.with_byte_products false) is_valid refl
       λ _ y z. toNat-add _ _ ∙ omega (products y z)
+add_byte_products true to a b is_valid =
+    by_lanes size32 to a b
+      (λ x y z.
+        Overflow-add Sign.signed x (dotProduct 8 Sign.unsigned Sign.signed y z) Overflow.saturate)
+      (W.with_byte_products true) is_valid refl
+      λ x y z.
+        grind (products y z, products_exact y z, toNat_lt x, toNat_lt y, toNat_lt z)
 
 whole_product : (x y : Bits 64) → toNat (product52 x y) ≡ toNat x % 2 ^ 52 * (toNat y % 2 ^ 52)
 unfolding product52 Sign-product Sign-extend
