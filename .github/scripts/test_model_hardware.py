@@ -67,7 +67,7 @@ class Arm64Generator(unittest.TestCase):
                 output = work / name
                 output.write_bytes(b"keep these cases")
                 hardlink = work / "hardlink"
-                hardlink.hardlink_to(output)
+                os.link(output, hardlink)
                 paths = [output, hardlink]
                 if os.name == "posix":
                     symlink = work / "symlink"
