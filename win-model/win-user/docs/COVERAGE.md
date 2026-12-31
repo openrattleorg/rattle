@@ -45,5 +45,4 @@ The answer is `undefined` for these, so nothing is claimed after them.
 - A thread's exit code: `GetExitCodeThread` gives one, and the model does not keep exit codes.
 - Stacks: their size, their guard page and what happens at their end.
 - The instructions between the calls. Joining this model to `../../../x86-model` is step 5 of the RFC, and so is the entry for the threat model.
-- Starting other processes. `std` has no such function on Windows yet.
 - ARM64 Windows.

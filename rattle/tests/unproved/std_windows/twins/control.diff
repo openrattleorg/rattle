@@ -18,14 +18,15 @@
 +use crate::fs::system::{to_string, to_unit};
 +use crate::fs::{AsPath, File, Metadata, OpenOptions, Permissions, metadata};
  use crate::io::{self, Error, ErrorKind, message};
-@@ -68,3 +74,5 @@
+@@ -68,3 +74,6 @@
 
 -    // ---- A lock keeps out only others who lock, and ends when the file closes.
-+    // ---- A lock ends when the file closes. On Windows it keeps out more than others who lock: no other open file can
-+    // read or write a file that is locked, and nobody can write one that is locked for sharing, not even who locked it.
-+    // `read_at` and `write_at` open the file again for each call, so a lock keeps them out for its own `File` too.
++    // ---- A lock ends when the file closes. On Windows it keeps out more than others who lock. No other open file can
++    // read or write a file that is locked with `lock`. One that is locked for sharing can be read by all, and nobody can write
++    // it, not even who locked it. `read_at` and `write_at` open the file again for each call, so `lock` keeps both out for
++    // its own `File` too, and a lock for sharing keeps out `write_at`.
 
-@@ -113,3 +121,6 @@
+@@ -113,3 +122,6 @@
 
 -/// Copies the contents and the permissions, and returns how many bytes there were.
 +/// Copies the file with `CopyFileExW`, as Rust's standard library does on Windows (`os::windows::files::copying`), and
@@ -33,7 +34,7 @@
 +/// the target is replaced. A name that is not there is `NotFound`, a directory as the source is `PermissionDenied`, and
 +/// the same file as source and target is `ResourceBusy` and changes nothing.
  #[partial]
-@@ -118,19 +129,9 @@
+@@ -118,19 +130,9 @@
  pub fn copy<P: AsPath + Drop, Q: AsPath + Drop>(from: P, to: Q) -> io::Result<u64> {
 -    let mut source = File::open(from.as_ref())?;
 -    let status = source.status()?;

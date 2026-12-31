@@ -226,7 +226,7 @@ def parse_functions(structs, cache):
             body = re.sub(r"^\s*//.*$", "", block.group(1), flags=re.M)
             body = re.sub(r"#\[[^\]]*\]", "", body)
             declared = list(DECLARATION.finditer(body))
-            if len(declared) != len(re.findall(r"\bfn \w+", body)):
+            if len(declared) != len(re.findall(r"\bfn\s+\w+", body)):
                 raise SystemExit(f"check.py: {module} has a function that it can't read")
             for m in declared:
                 parameters = [rust_class(p.split(":", 1)[1], structs, cache) for p in split_top(m.group(2))]

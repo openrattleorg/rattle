@@ -9,6 +9,8 @@
 //! - `DuplicateHandle`: "the current file position is always the same for both handles";
 //! - `LockFileEx`: a lock keeps out every other object, and a shared one keeps writes out of its own object too.
 //!
+//! A file that `finish_later` was called for finishes its placed calls only in the second wait for its handle.
+//!
 //! After each of its calls `OTHER` runs, if it is set: what another thread does at that moment.
 
 pub mod consts;
@@ -71,6 +73,20 @@ pub mod kernel32 {
         last_error: u32,
         /// What `ReOpenFile` fails with, or 0.
         refusal: u32,
+        /// Whether a placed call is only begun, and then how many waits it has seen and what it was asked.
+        is_later: bool,
+        waits: u32,
+        begun: Option<Begun>,
+    }
+
+    /// A call that is not done: its file, buffer, size and place, and whether it writes.
+    #[derive(Clone, Copy)]
+    struct Begun {
+        file: Handle,
+        at: usize,
+        size: usize,
+        place: usize,
+        writing: bool,
     }
 
     static STATE: Mutex<State> = Mutex::new(State {
@@ -79,6 +95,9 @@ pub mod kernel32 {
         handles: Vec::new(),
         last_error: 0,
         refusal: 0,
+        is_later: false,
+        waits: 0,
+        begun: None,
     });
     pub static OTHER: Mutex<Option<fn()>> = Mutex::new(None);
 
@@ -143,6 +162,8 @@ pub mod kernel32 {
         state.objects.clear();
         state.handles.clear();
         state.refusal = 0;
+        state.is_later = false;
+        state.begun = None;
         state.add(None, EVERYTHING) as u32
     }
 
@@ -159,6 +180,11 @@ pub mod kernel32 {
 
     pub fn refuse_reopening(code: u32) {
         STATE.lock().unwrap().refusal = code;
+    }
+
+    /// From now on a placed call answers `ERROR_IO_PENDING`.
+    pub fn finish_later() {
+        STATE.lock().unwrap().is_later = true;
     }
 
     pub fn contents() -> Vec<u8> {
@@ -242,10 +268,50 @@ pub mod kernel32 {
     }
 
     pub fn ReadFile(file: Handle, buffer: *mut u8, size: u32, done: *mut u32, place: *mut Overlapped) -> i32 {
-        call(|state| transfer(state, file, buffer, size as usize, done, place, false))
+        call(|state| begin(state, file, buffer, size as usize, done, place, false))
     }
     pub fn WriteFile(file: Handle, bytes: *const u8, size: u32, done: *mut u32, place: *mut Overlapped) -> i32 {
-        call(|state| transfer(state, file, bytes as *mut u8, size as usize, done, place, true))
+        call(|state| begin(state, file, bytes as *mut u8, size as usize, done, place, true))
+    }
+
+    /// The first wait ends for another call on the handle, and the second when the begun one is done.
+    pub fn WaitForSingleObject(handle: Handle, _milliseconds: u32) -> u32 {
+        call(|state| {
+            let Some(begun) = state.begun else { return u32::MAX };
+            state.waits += 1;
+            if begun.file != handle || state.waits < 2 {
+                return 0;
+            }
+            state.begun = None;
+            let place = begun.place as *mut Overlapped;
+            let mut count = 0u32;
+            let ok = transfer(state, handle, begun.at as *mut u8, begun.size, &mut count as *mut u32, place, begun.writing);
+            let status = match state.last_error {
+                _ if ok != 0 => 0,
+                ERROR_HANDLE_EOF => 0xC0000011,
+                ERROR_LOCK_VIOLATION => 0xC0000054,
+                _ => 0xC0000001,
+            };
+            unsafe {
+                (*place).internal_high = count as usize;
+                (*place).internal = status;
+            }
+            0
+        })
+    }
+
+    fn begin(
+        state: &mut State, file: Handle, at: *mut u8, size: usize, done: *mut u32, place: *mut Overlapped,
+        writing: bool,
+    ) -> i32 {
+        if !state.is_later || place as usize == 0 {
+            return transfer(state, file, at, size, done, place, writing);
+        }
+        unsafe { (*place).internal = 0x103 };
+        state.begun = Some(Begun { file, at: at as usize, size, place: place as usize, writing });
+        state.waits = 0;
+        state.last_error = 997;
+        0
     }
 
     fn transfer(

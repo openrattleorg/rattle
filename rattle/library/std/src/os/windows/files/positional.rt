@@ -25,8 +25,9 @@
 //! Three things that the descriptor may do are refused to a second handle, though Linux allows them. The call answers
 //! the error, and nothing is read or written:
 //!
-//! - **The descriptor has locked the file** (`flock`, which is `File::lock`). A lock of Windows belongs to one handle
-//!   and keeps out every other, the second one too: `EAGAIN` (`ERROR_LOCK_VIOLATION`), as if somebody else held it.
+//! - **The descriptor has locked the file** (`flock`, which is `File::lock`). A lock of Windows belongs to one handle.
+//!   An exclusive one keeps out every other, the second one too, and a shared one lets it read and not write: `EAGAIN`
+//!   (`ERROR_LOCK_VIOLATION`), as if somebody else held it.
 //! - **The file has become read-only** since the descriptor was opened for writing: `EACCES` (`ERROR_ACCESS_DENIED` of
 //!   `ReOpenFile`).
 //! - **The descriptor was opened without sharing** (not by `openat`, which shares everything): `EBUSY`
@@ -80,15 +81,17 @@
 
 pub mod pure;
 
+use core::ptr::read_volatile;
+
 use crate::os::windows::consts::{
-    ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, FILE_APPEND_DATA, FILE_READ_DATA, FILE_TYPE_CHAR, FILE_TYPE_DISK,
-    FILE_TYPE_UNKNOWN, FILE_WRITE_DATA,
+    ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_LOCK_VIOLATION, FILE_APPEND_DATA, FILE_READ_DATA, FILE_TYPE_CHAR,
+    FILE_TYPE_DISK, FILE_TYPE_UNKNOWN, FILE_WRITE_DATA, INFINITE,
 };
 use crate::os::windows::error::{EBADF, EISDIR, ESPIPE, errno_of};
 use crate::os::windows::handle::is_invalid;
 use crate::os::windows::kernel32::{
     CloseHandle, DuplicateHandle, GetConsoleMode, GetCurrentProcess, GetFileType, GetLastError, ReOpenFile, ReadFile,
-    WriteFile,
+    WaitForSingleObject, WriteFile,
 };
 use crate::os::windows::net;
 use crate::os::windows::types::{Handle, Overlapped};
@@ -96,6 +99,14 @@ use crate::os::windows::types::{Handle, Overlapped};
 use super::query::{handle_for, is_directory};
 use super::{read, write};
 use pure::{Place, Way, SHARE_ALL, access_for, check_size, count_of, halves_of};
+
+const ERROR_IO_PENDING: u32 = 997;
+const ERROR_IO_DEVICE: u32 = 1117;
+
+// `win32/api/minwinbase/ns-minwinbase-overlapped`: while a call runs, `Internal` is `STATUS_PENDING`, and then its status.
+const STATUS_PENDING: u32 = 0x103;
+const STATUS_END_OF_FILE: u32 = 0xC0000011;
+const STATUS_FILE_LOCK_CONFLICT: u32 = 0xC0000054;
 
 /// What a file is to a positional call.
 #[derive(Clone, Copy, PartialEq)]
@@ -193,9 +204,34 @@ unsafe fn transfer(handle: Handle, reading: bool, at: *mut u8, size: usize, offs
         }
     };
     if ok == 0 {
-        return Err(unsafe { GetLastError() });
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_PENDING {
+            return unsafe { finish(handle, &mut place as *mut Overlapped) };
+        }
+        return Err(code);
     }
     Ok(count)
+}
+
+/// The answer of a call that Windows has only begun, as it may on a handle that somebody opened for asynchronous calls,
+/// such as an inherited one. Until it is done Windows writes to `place` and uses the caller's bytes, so this waits. The
+/// handle also wakes for other calls on it, so `place` says when this one is done.
+#[partial]
+#[unconfined]
+unsafe fn finish(handle: Handle, place: *mut Overlapped) -> Result<u32, u32> {
+    loop {
+        unsafe { WaitForSingleObject(handle, INFINITE) };
+        if unsafe { read_volatile(place) }.internal as u32 != STATUS_PENDING {
+            break;
+        }
+    }
+    let done = unsafe { read_volatile(place) };
+    match done.internal as u32 {
+        0 => Ok(done.internal_high as u32),
+        STATUS_END_OF_FILE => Err(ERROR_HANDLE_EOF),
+        STATUS_FILE_LOCK_CONFLICT => Err(ERROR_LOCK_VIOLATION),
+        _ => Err(ERROR_IO_DEVICE),
+    }
 }
 
 /// The file that one positional call, or one vector call, works on: the second handle of the descriptor's file, or none

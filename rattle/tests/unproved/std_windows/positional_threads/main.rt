@@ -11,7 +11,7 @@ mod os;
 
 use os::windows::error::{EACCES, EAGAIN, EBUSY};
 use os::windows::files::{lseek, pread64, pwrite64, read, seek_read, seek_write, write};
-use os::windows::kernel32::{Lock, OTHER, contents, lock, open_again, refuse_reopening, start};
+use os::windows::kernel32::{Lock, OTHER, contents, finish_later, lock, open_again, refuse_reopening, start};
 use std::string::String;
 use std::sync::Mutex;
 use std::vec::Vec;
@@ -131,13 +131,25 @@ fn checks() -> u8 {
     if unsafe { seek_read(file, two.as_mut_ptr(), 2, 2) } != 2 || &two != b"2x" || unsafe { lseek(file, 0, 1) } != 4 {
         return 10;
     }
+    // A handle for asynchronous calls: the answer comes after the call, and at the end of the file it is 0.
+    let file = start(b"0123456789");
+    finish_later();
+    if unsafe { seek_write(file, b"xy".as_ptr(), 2, 3) } != 2 || contents() != b"012xy56789" {
+        return 11;
+    }
+    if unsafe { seek_read(file, two.as_mut_ptr(), 2, 4) } != 2 || &two != b"y5" {
+        return 12;
+    }
+    if unsafe { seek_read(file, two.as_mut_ptr(), 2, 10) } != 0 {
+        return 13;
+    }
     0
 }
 
 fn main() -> u8 {
     let failed = checks();
     if failed == 0 {
-        println!("positional_threads: 10 checks passed");
+        println!("positional_threads: 13 checks passed");
     } else {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let (file, done) = (text(&contents()), text(&DONE.lock().unwrap()));
