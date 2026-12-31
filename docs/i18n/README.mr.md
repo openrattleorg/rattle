@@ -1340,8 +1340,6 @@ pub fn at(&self, index: usize) -> &T
 
 Open Rattle ला पाठिंबा दिल्याबद्दल [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) आणि [Latchkey](https://latchkey.dev) यांचे आभार.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## परवाना
 
 Copyright 2026 Anthropic PBC

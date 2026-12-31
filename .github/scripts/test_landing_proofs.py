@@ -2,6 +2,7 @@
 import ast
 import contextlib
 import datetime as dt
+import hashlib
 import io
 import re
 import subprocess
@@ -647,6 +648,30 @@ class Night(unittest.TestCase):
         name = group_of(called, {"inputs": inputs})[0]
         self.assertLess(len(name), 400)  # GitHub's limit
         self.assertIn(HEAD, name)
+
+
+class ModelLocks(unittest.TestCase):
+    """The two lists that say which files of the model of x86 the compiler reads, each with its sum."""
+
+    @staticmethod
+    def body(text):
+        """A file without its licence header, as model_body in rattle/bootstrap/steps.sh gives it."""
+        lines = text.split(b"\n")
+        if lines[0].startswith(b"-- Copyright "):
+            for i, line in enumerate(lines):
+                if not re.fullmatch(rb"--( [^\r]*)?", line):
+                    break
+                if re.match(rb"-- (SPDX-License-Identifier: |Modified by )", line):
+                    return b"\n".join(lines[i + 1:])
+        return text
+
+    def test_the_locks_are_those_of_the_model(self):
+        # Stage 0 of the compiler stops at a sum that differs, and no check of a pull request builds it.
+        for lock in L.MODEL_LOCKS:
+            for line in (L.ROOT / lock).read_text().splitlines():
+                found, file = line.split(None, 1)
+                text = (L.ROOT / "x86-model" / file).read_bytes()
+                self.assertEqual(hashlib.sha256(self.body(text)).hexdigest(), found, f"{lock} has an old sum of {file}")
 
 
 if __name__ == "__main__":

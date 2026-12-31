@@ -48,7 +48,7 @@ r[scope.locals] differs
 When a `scope` ends, the thread locals of its threads have been dropped. Rust doesn't promise that.
 
 r[thread.missing] differs
-Some functions of Rust aren't there: `Arc::new_cyclic`, `Arc::pin`, `Arc::new_uninit`, `LazyLock::default`, an atomic's `update` and `compare_and_swap`, and others. The error is ``error: this type or trait has no member `new_cyclic` ``.
+Some functions of Rust aren't there: `Arc::pin`, `Arc::new_uninit`, `LazyLock::default`, an atomic's `update` and `compare_and_swap`, and others. The error is ``error: this type or trait has no member `pin` ``.
 
 r[thread.plain] differs
 All this is about the Rust dialect. Without `#![dialect(Rust)]`, `join` gives the value and `lock` the guard, with no `Result` around them, and there is no `mpsc`.

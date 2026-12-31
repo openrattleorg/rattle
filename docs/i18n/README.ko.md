@@ -1340,8 +1340,6 @@ Rattle은 프로그래밍 언어 커뮤니티의 수십 년에 걸친 성과 위
 
 Open Rattle을 지원해 주신 [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai), [Latchkey](https://latchkey.dev)에 감사드립니다.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## 라이선스
 
 Copyright 2026 Anthropic PBC

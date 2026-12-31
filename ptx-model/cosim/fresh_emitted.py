@@ -59,7 +59,7 @@ def emit(args, work, name, source):
     return output
 
 
-def run_model(args, work, ptx, entry, launch, label, *, timeout=None):
+def run_model(args, work, ptx, entry, launch, label, *, timeout=120):
     result = subprocess.run(
         [args.model, "--emitted", ptx, entry, *launch],
         cwd=work, capture_output=True, text=True, timeout=timeout,
@@ -91,7 +91,7 @@ def expected_result(case, result):
 
 
 def matrix_fixtures(reference):
-    text = subprocess.check_output([reference], text=True)
+    text = subprocess.check_output([reference], text=True, timeout=120)
     fixtures = []
     for line in text.splitlines():
         rows, columns, inner, left, right, output = line.split()
@@ -111,7 +111,13 @@ def run_matrix(args, work, ptx, fixture, output_cells, label):
     result = run_model(args, work, ptx, "matmul", launch, label)
     if result.stderr:
         raise SystemExit(1)
-    return result.returncode, json.loads(result.stdout)
+    try:
+        record = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"{label}: model output is not valid JSON") from error
+    if not isinstance(record, dict):
+        raise SystemExit(f"{label}: expected a JSON object from the model")
+    return result.returncode, record
 
 
 def expect_product(args, work, ptx, fixture, wanted, label):

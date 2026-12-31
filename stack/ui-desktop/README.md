@@ -365,7 +365,8 @@ Install WebKitGTK 4.1 version 2.40 or later and run from an X11 or Wayland sessi
 is `libwebkit2gtk-4.1-0` on Ubuntu and Debian, `webkit2gtk4.1` on Fedora, and `webkit2gtk-4.1` on Arch.
 `run` opens the library on the main thread. The app and its assets are served from memory in an
 ephemeral WebKit context with the sandbox enabled. A clicked HTTP, HTTPS or mail link goes to the
-system's handler. The window manager's close command and `quit` both end the window and drop the app.
+system's handler. The window manager asks the app whether to close that window. Closing the last window
+ends `run` unless the app opens another in response. Calling `quit` closes all windows and ends `run`.
 
 `NoSandbox` reports a refusal during the sandbox configuration check, before WebKit creates a page process.
 A host can still deny that process at launch. Under Docker's default namespace policy on Debian 13, the

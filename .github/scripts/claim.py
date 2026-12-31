@@ -7,7 +7,9 @@
 claim.yml runs this for one comment at a time. The work it does:
 
   * refuse a closed issue, a tracking issue, or a person who already holds
-    ten open claimed issues;
+    ten open claimed issues, or thirty of documentation, which are counted
+    apart (one comment cannot claim several: GitHub assigns an outside
+    contributor only to an issue on which that person has commented);
   * assign the issue and label it `claimed`;
   * count the person's open claims again afterwards, and when that pushes
     them over the limit, give the issue back with a friendly answer, so that
@@ -28,6 +30,8 @@ import subprocess
 import sys
 
 LIMIT = 10
+DOCS = "A-docs"
+DOCS_LIMIT = 30  # its issues are small and there are thousands; each claim takes six of the requests that all our workflows share
 BOT = "github-actions[bot]"
 
 
@@ -54,8 +58,8 @@ def pages(path):
     return [json.loads(line) for line in out.splitlines() if line.strip()]
 
 
-def open_claims(who, repo, read=pages):
-    """How many open, non-pull-request issues `who` holds with the `claimed` label."""
+def open_claims(who, repo, read=pages, docs=False):
+    """How many open, non-pull-request issues `who` holds with the `claimed` label: those of documentation, or the others."""
     path = "repos/%s/issues?assignee=%s&labels=claimed&state=open" % (repo, who)
     items = read(path)
     if isinstance(items, str):
@@ -66,7 +70,7 @@ def open_claims(who, repo, read=pages):
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("open_claims: expected an issue object, got %s" % type(item).__name__)
-        if item.get("pull_request") is None:
+        if item.get("pull_request") is None and (DOCS in _labels(item)) == docs:
             count += 1
     return count
 
@@ -121,9 +125,9 @@ def _issue(issue, repo, call):
     return _read_issue(call, repo, int(issue))
 
 
-def _count(who, repo, read, count=None):
+def _count(who, repo, read, count=None, docs=False):
     if count is None:
-        return open_claims(who, repo, read=read)
+        return open_claims(who, repo, read=read, docs=docs)
     if callable(count):
         return int(count(who, repo))
     return int(count)
@@ -181,8 +185,10 @@ def claim(issue, who, repo, *, call=gh, read=pages, dry=False, count=None):
                  body="@%s tracking issues are too big for one person — pick one of the sub-issues linked above instead." % who)
         return "tracking"
 
-    before = _count(who, repo, read, count=count)
-    if before >= LIMIT:
+    docs = DOCS in labels
+    limit = DOCS_LIMIT if docs else LIMIT
+    before = _count(who, repo, read, count=count, docs=docs)
+    if before >= limit:
         if not dry:
             call("-X", "POST", path + "/comments",
                  body="@%s you already have %d open claimed issues; finish or `/release` one before claiming another." % (who, before))
@@ -216,7 +222,7 @@ def claim(issue, who, repo, *, call=gh, read=pages, dry=False, count=None):
         raise
 
     try:
-        after = _count(who, repo, read, count=count)
+        after = _count(who, repo, read, count=count, docs=docs)
     except Exception:
         rollback_note = ""
         try:
@@ -238,14 +244,14 @@ def claim(issue, who, repo, *, call=gh, read=pages, dry=False, count=None):
             pass
         raise
 
-    if after > LIMIT:
+    if after > limit:
         try:
             _undo_claim(call, repo, number, who, added_assignment=added_assignment, added_label=added_label)
         except LabelCleanupError:
             try:
                 call("-X", "POST", path + "/comments",
                      body=("@%s this claim is over the limit of %d. The assignment was removed, but the `claimed` label "
-                           "could not be cleaned up automatically. Please ask a maintainer to remove the `claimed` label.") % (who, LIMIT))
+                           "could not be cleaned up automatically. Please ask a maintainer to remove the `claimed` label.") % (who, limit))
             except Exception:
                 pass
             raise
@@ -253,13 +259,13 @@ def claim(issue, who, repo, *, call=gh, read=pages, dry=False, count=None):
             try:
                 call("-X", "POST", path + "/comments",
                      body=("@%s this claim is over the limit of %d, but releasing it automatically failed. "
-                           "Please `/release` this issue so others can claim it.") % (who, LIMIT))
+                           "Please `/release` this issue so others can claim it.") % (who, limit))
             except Exception:
                 pass
             raise
         call("-X", "POST", path + "/comments",
              body=("@%s this claim was released to keep you within the limit of %d. "
-                   "You can `/release` one and `/claim` again whenever you like.") % (who, LIMIT))
+                   "You can `/release` one and `/claim` again whenever you like.") % (who, limit))
         return "over-limit"
 
     others = _others(assignees, who)

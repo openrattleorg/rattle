@@ -1340,8 +1340,6 @@ Rattle ສ້າງເທິງວຽກຫຼາຍທົດສະວັດຈ�
 
 ຂໍຂອບໃຈ [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) ແລະ [Latchkey](https://latchkey.dev) ທີ່ສະໜັບສະໜູນ Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## ໃບອະນຸຍາດ
 
 Copyright 2026 Anthropic PBC

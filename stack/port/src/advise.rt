@@ -1,0 +1,109 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Deterministic porting strategy advisor.
+
+use crate::scan::{Candidate, Risk};
+
+/// Recommended migration path for a single candidate function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strategy {
+    /// Leave in the host language because of I/O, dynamic code, or global state.
+    KeepInHost,
+    /// Port as a standalone pure `.rt` function (no C boundary needed).
+    PortPureRattle,
+    /// Port first in `#![dialect(Rust)]`, removing panics before adding contracts.
+    PortRustDialect,
+    /// Port as a total `#[never_panics]` kernel exported through RFC 0075 `abi3`.
+    BridgeTotalAbi3,
+}
+
+impl Strategy {
+    /// Returns the short kebab-case name of this strategy.
+    pub fn label(self) -> &'static str {
+        match self {
+            Strategy::KeepInHost => "keep-in-host",
+            Strategy::PortPureRattle => "port-pure-rattle",
+            Strategy::PortRustDialect => "port-rust-dialect",
+            Strategy::BridgeTotalAbi3 => "bridge-total-abi3",
+        }
+    }
+}
+
+/// Strategy decision with human-readable reasons and risk notes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Advice {
+    pub function: String,
+    pub strategy: Strategy,
+    pub reasons: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// Recommends a strategy for a scanned Python candidate.
+pub fn recommend(candidate: &Candidate) -> Advice {
+    let mut reasons = Vec::new();
+    let mut notes = Vec::new();
+
+    if candidate.risks.contains(&Risk::Io) {
+        reasons.push("performs host I/O".to_string());
+    }
+    if candidate.risks.contains(&Risk::DynamicCode) {
+        reasons.push("uses dynamic execution or reflection".to_string());
+    }
+    if candidate.risks.contains(&Risk::GlobalState) {
+        reasons.push("mutates global or nonlocal state".to_string());
+    }
+    if candidate.risks.contains(&Risk::NumericLoop) {
+        notes.push(
+            "numeric loop: benchmark after porting because overflow checks can keep loops scalar (issue #108)"
+                .to_string(),
+        );
+    }
+    if candidate.risks.contains(&Risk::Untyped) {
+        notes.push("add explicit type annotations before generating an RFC 0075 v1 spec".to_string());
+    }
+    if candidate.risks.contains(&Risk::Raises) {
+        notes.push("convert raised exceptions into explicit c_int status codes (RFC 0075 Rule 2)".to_string());
+    }
+
+    let strategy = if !reasons.is_empty() {
+        Strategy::KeepInHost
+    } else if candidate.risks.contains(&Risk::NumericLoop) && !candidate.risks.contains(&Risk::Untyped) {
+        reasons.push("pure typed numeric loop fits a total RFC 0075 abi3 export".to_string());
+        notes.push("H4: free-threaded Python and GIL-releasing NumPy writers are unsupported in v1".to_string());
+        notes.push("H7: bundle one Rattle crate group per extension module".to_string());
+        Strategy::BridgeTotalAbi3
+    } else if candidate.risks.contains(&Risk::Untyped) || candidate.risks.contains(&Risk::Raises) {
+        reasons.push("pure logic with annotations or error codes still to settle".to_string());
+        Strategy::PortRustDialect
+    } else {
+        reasons.push("pure typed function with no host I/O or dynamic code".to_string());
+        Strategy::PortPureRattle
+    };
+
+    Advice {
+        function: candidate.name.clone(),
+        strategy,
+        reasons,
+        notes,
+    }
+}
+
+/// Recommends a readiness action for a Rust or Rattle file given `no_panic` site count.
+pub fn advise_panic_sites(name: &str, panic_site_count: usize) -> Advice {
+    if panic_site_count == 0 {
+        Advice {
+            function: name.to_string(),
+            strategy: Strategy::BridgeTotalAbi3,
+            reasons: vec!["no panic sites found by no-panic".to_string()],
+            notes: vec!["static lint only: prove #[never_panics] for overflow, division, and casts".to_string()],
+        }
+    } else {
+        Advice {
+            function: name.to_string(),
+            strategy: Strategy::PortRustDialect,
+            reasons: vec![format!("{panic_site_count} potential panic site(s) reported by no-panic")],
+            notes: vec!["replace panicking operations with checked returns before exporting (a panic aborts the host)".to_string()],
+        }
+    }
+}

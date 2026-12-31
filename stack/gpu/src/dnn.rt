@@ -178,7 +178,7 @@ impl Gpu {
 
 impl Dnn<'_> {
     /// Overwrites packed NCHW output with a single-group FP32 cross-correlation, then waits.
-    /// The input is packed NCHW and the filter is packed KCRS.
+    /// The input is packed NCHW and the filter is packed KCRS. A failed wait leaves any device workspace allocated.
     pub fn convolve(
         &self, shape: &Conv2dShape, input: &Buffer<f32>, filter: &Buffer<f32>, output: &mut Buffer<f32>,
     ) -> Result<(), Error> {
@@ -254,7 +254,8 @@ impl Dnn<'_> {
             // cuDNN uses this thread's current context and the handle's default stream.
             // SAFETY: the context is still current. A failed dispatch can also queue work.
             let waited = result("cuCtxSynchronize", unsafe { (self.gpu.api.context_synchronize)() });
-            let freed = if bytes != 0 {
+            // Keep the scratch allocation if the wait did not establish that the device was done.
+            let freed = if bytes != 0 && waited.is_ok() {
                 // SAFETY: this scratch allocation belongs to the current context.
                 result("cuMemFree_v2", unsafe { (self.gpu.api.memory_free)(workspace) })
             } else {

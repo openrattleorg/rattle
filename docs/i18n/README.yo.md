@@ -1340,8 +1340,6 @@ Fún àtòjọ kíkún, wo [iṣẹ́ tó jẹmọ́ ti Rattle](../../rattle/REL
 
 Ẹ ṣeun, [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) àti [Latchkey](https://latchkey.dev), fún ṣíṣètìlẹ́yìn Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Àṣẹ
 
 Copyright 2026 Anthropic PBC

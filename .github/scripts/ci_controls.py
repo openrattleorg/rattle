@@ -568,6 +568,9 @@ CONTROLS = [
     ("scripts/automerge_bot.py", "            except subprocess.CalledProcessError as e:\n                reason",
      "            except ZeroDivisionError as e:\n                reason",
      "test_automerge_bot.HeadAndCaps", "test_a_run_that_github_refuses_to_start_holds_up_no_other"),
+    # Claims of documentation use up the ten of the other issues.
+    ("scripts/claim.py", " and (DOCS in _labels(item)) == docs:", ":",
+     "test_claim", "test_documentation_issues_have_a_larger_limit_and_are_counted_apart"),
     # /claim releases and /release claims.
     ("scripts/claim.py", '    if first == "/claim":\n        return claim(', '    if first == "/release":\n        return claim(',
      "test_claim.Commands", "test_each_command_does_its_own_work_and_other_text_does_none"),
@@ -1771,7 +1774,7 @@ CONTROLS = [
      "    return sorted(f for f in found if not f.endswith(planted) and not planted.endswith(f))",
      "test_model_checks", "test_an_error_in_another_folder_with_the_same_name_is_seen"),
     # A pull request assigned to a person counts as one of their open claims.
-    ("scripts/claim.py", 'if item.get("pull_request") is None:', 'if True:',
+    ("scripts/claim.py", 'if item.get("pull_request") is None and', 'if',
      "test_claim", "test_open_claims_counts_only_open_claimed_issues_for_the_person"),
     # Scoring a review bot (tools/maintainer/review-score).
     # The findings in a renamed file's old text are refused, and the whole review with them.

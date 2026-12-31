@@ -1340,8 +1340,6 @@ Për listat e plota shihni [punët e lidhura të Rattle](../../rattle/RELATED_WO
 
 Faleminderit [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) dhe [Latchkey](https://latchkey.dev) për mbështetjen e Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Licenca
 
 Copyright 2026 Anthropic PBC

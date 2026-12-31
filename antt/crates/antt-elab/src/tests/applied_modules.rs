@@ -1948,7 +1948,7 @@ fn a_goal_is_not_shown_behind_a_name_that_a_block_has_given_to_another_module() 
 
 fn check_ruleset_line_after_block(argument: &str, closed: bool) {
     let source = format!(
-        "from lib.Base use ℕ\nfrom lib.Mon use Mon, nat\nmod _ (M : Mon ℕ) where\n  from lib.Props {argument} use ε-left\n  ruleset selected = ε-left\n  keep : ℕ\n  keep = M.e\n"
+        "from lib.Base use ℕ\nfrom lib.Mon use Mon, nat, other\nmod _ (M : Mon ℕ) where\n  from lib.Props {argument} use ε-left\n  ruleset selected = ε-left\n  keep : ℕ\n  keep = M.e\n"
     );
     let checked = run(&source);
     assert!(checked.stopped.is_none(), "{:?}", checked.stopped);
@@ -1978,6 +1978,7 @@ fn check_ruleset_line_after_block(argument: &str, closed: bool) {
 #[test]
 fn a_closed_ruleset_line_still_gives_its_arguments_after_a_parameterized_block() {
     check_ruleset_line_after_block("nat", true);
+    check_ruleset_line_after_block("(other nat)", true);
 }
 
 #[test]

@@ -220,14 +220,14 @@ private def gives (result : Except String UInt32) (bits : UInt32) : Bool :=
 private def f32 (op : Float32 → Float32 → Float32) (a b : UInt32) : UInt32 :=
   (op (.ofBits a) (.ofBits b)).toBits
 
-/-- The least float, or a NaN if one of the two is one. The bits of the chosen one stay as they are. -/
+/-- The least float, taking the right operand if it is a NaN and keeping the selected bits. -/
 private def leastF32 (a b : UInt32) : UInt32 :=
   let (x, y) := (Float32.ofBits a, Float32.ofBits b)
-  if x.isNaN then a else if y.isNaN || y < x then b else a
+  if y.isNaN || y < x then b else a
 
 private def greatestF32 (a b : UInt32) : UInt32 :=
   let (x, y) := (Float32.ofBits a, Float32.ofBits b)
-  if x.isNaN then a else if y.isNaN || x < y then b else a
+  if y.isNaN || x < y then b else a
 
 /-- Floats of many sizes and both signs, none of them a NaN or infinite. -/
 private def floats (count : Nat) : Array UInt32 :=
@@ -276,6 +276,16 @@ private def greatestOf (values : Array UInt32) (turn : Nat × Bool := (1, false)
 #guard (List.range 17).all fun at_ =>
   let values := (floats 17).set! at_ 0xFFC12345
   gives (leastOf values) 0xFFC12345 && gives (greatestOf values) 0xFFC12345
+-- In a pair of NaNs the right operand wins. A signaling NaN keeps its bits in either position.
+#guard turns.all fun turn =>
+  [(#[0xFFC12345, 0x7FC54321], (0x7FC54321 : UInt32)), (#[0x7FC54321, 0xFFC12345], 0xFFC12345),
+    (#[0x7F800001, 0x3F800000], 0x7F800001), (#[0x3F800000, 0x7F800001], 0x7F800001)].all fun (values, bits) =>
+      gives (leastOf values turn) bits && gives (greatestOf values turn) bits
+-- The comparisons preserve subnormals, and equal signed zeros keep the first operand's bits.
+#guard turns.all fun turn =>
+  gives (leastOf #[2, 1] turn) 1 && gives (greatestOf #[0x80000002, 0x80000001] turn) 0x80000001 &&
+  gives (leastOf #[0x80000000, 0] turn) 0x80000000 && gives (greatestOf #[0x80000000, 0] turn) 0x80000000 &&
+  gives (leastOf #[0, 0x80000000] turn) 0 && gives (greatestOf #[0, 0x80000000] turn) 0
 #guard gives (leastOf #[0x3F800000, 0xFF800000, 0x7F800000]) 0xFF800000 &&
   gives (greatestOf #[0x3F800000, 0xFF800000, 0x7F800000]) 0x7F800000
 

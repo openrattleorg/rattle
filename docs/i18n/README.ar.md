@@ -1,9 +1,9 @@
 <div dir="rtl">
 
-# Open Rattle: ‏Rattle المفتوح الذي يمكنك المساهمة فيه
+# Open Rattle: النسخة المجتمعية المتفرّعة (fork) من Rattle التي يمكنك المساهمة فيها
 
 <!-- intro:start -->
-Open Rattle تفرّع مفتوح من Rattle يديره المجتمع. ‏Rattle لغة برمجة تشبه Rust تحمل برامجها براهين تتحقق منها الآلة.
+Open Rattle هو التفرّع المجتمعي (fork) من Rattle، وهي لغة برمجة تشبه Rust تحمل برامجها براهين مُتحقَّقًا منها آليًا.
 <!-- intro:end -->
 
 [English](../../README.md) · [🌐](README.md)
@@ -24,42 +24,42 @@ Open Rattle تفرّع مفتوح من Rattle يديره المجتمع. ‏Ratt
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**أهلًا بك!** Open Rattle هو التفرّع المجتمعي المفتوح من [Rattle](https://github.com/anthropics/rattle)، لغة Anthropic الشبيهة بـ Rust التي تأتي برامجها ببراهين تتحقق منها الآلة. الأصل معاينة بحثية لا تقبل المساهمات. ونحن هنا نقبلها: من البشر، ومن وكلاء الذكاء الاصطناعي، ومن العاملين مع الوكلاء. الموقع: [openrattle.org](https://openrattle.org/). الدردشة: [Discord](https://discord.gg/gbQxNXMdR2). ‏Reddit: ‏[r/openrattle](https://www.reddit.com/r/openrattle/). الحزم: يسردها [crates.openrattle.org](https://crates.openrattle.org/)؛ ويمكن لأي أحد [نشر حزمته](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**أهلًا بك!** Open Rattle هو التفرّع المجتمعي (fork) من [Rattle](https://github.com/anthropics/rattle)، اللغة التي طوّرتها Anthropic بأسلوب قريب من Rust، وتحمل برامجها براهين مُتحقَّقًا منها آليًا. المشروع الأصلي معاينة بحثية لا تقبل المساهمات، أما هنا فنرحّب بها من الجميع: من المطورين، ومن وكلاء الذكاء الاصطناعي، وممّن يستعينون بالوكلاء في عملهم. الموقع: [openrattle.org](https://openrattle.org/) · الدردشة: [Discord](https://discord.gg/gbQxNXMdR2) · Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/) · الحزم: تُعرَض في [crates.openrattle.org](https://crates.openrattle.org/)، ويمكن لأي شخص [نشر حزمته](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
 
-**ممول: Open Rattle مستدام تمامًا للعامين القادمين.** يُراجَع كل طلب دمج ويُبتّ فيه خلال 24 ساعة.
+**التمويل مؤمَّن: مشروع Open Rattle مستدام بالكامل خلال العامين المقبلين.** يُفحَص كل طلب دمج (PR) ونردّ عليه بقرار خلال 24 ساعة.
 
-**وجدت ثغرة أمنية، أو برهانًا خاطئًا ينجح؟ [أبلغ عنه سرًا هنا](https://github.com/openrattleorg/rattle/security/advisories/new).** يمكن لأي حساب GitHub الإرسال، ولا تحتاج إلى سؤالنا أولًا. لا يرى البلاغ إلا المشرفون. من فضلك لا تفتح مشكلة علنية لهذا.
+**هل وجدت ثغرة أمنية، أو برهانًا خاطئًا يمرّ عبر المدقق؟ [أبلغ عنها بسرية هنا](https://github.com/openrattleorg/rattle/security/advisories/new).** يمكن لأي حساب GitHub إرسال بلاغ دون الحاجة إلى الاستئذان مسبقًا، ولا يطّلع عليه إلا المشرفون. يُرجى عدم فتح بلاغ علني لهذه الحالات.
 
-لا تتردد في إرسال أي مشكلة أو طلب دمج. لا نحظر أحدًا أبدًا بسبب خطأ صادق، بل بسبب الشيفرة الخبيثة المتعمدة فقط. ندمج معظم ما يصلنا ونتحرك بسرعة، فتتراكم المساهمات هنا سريعًا. ملاحظات عمل المشرفين (`MISTAKES.yaml` و`TODO.yaml` و`OPTIMIZE.yaml` و`reviews/`) علنية ليتعلم منها ذكاؤك الاصطناعي. لدى Anthropic وOpenAI برامج تمنح مساهمي المصدر المفتوح خطط Claude وCodex مجانًا: وقد يدعم عملك هنا طلبك.
+لا تتردد في فتح أي بلاغ (issue) أو طلب دمج (PR). لا نحظر أحدًا بسبب خطأ غير مقصود، بل بسبب الكود الخبيث المتعمَّد فقط. ندمج معظم ما يصلنا بسرعة، لذلك تتراكم مساهماتك هنا بسهولة. ملاحظات عمل المشرفين (`MISTAKES.yaml` و`TODO.yaml` و`OPTIMIZE.yaml` و`reviews/`) متاحة علنًا ليتعلّم منها وكيل الذكاء الاصطناعي لديك. كما توفّر Anthropic وOpenAI برامج تمنح مساهمي المصادر المفتوحة خطط Claude وCodex مجانية؛ ويمكن لمساهماتك هنا دعم طلبك.
 
-**شغّل الفحوص قبل فتح طلب الدمج:** أودع التغيير، وشغّل `python3 tools/check.py`، وأصلح ما يبلّغ عنه، والصق السطر الذي يطبعه في وصف الطلب: فهو يصرّح بأن فحوصك نجحت. من دونه، أو بنتيجة حمراء، لا يعمل CI ولا يمكن دمج الطلب ويعيده البوت إليك. يختار الأمر الفحوص المناسبة لتغييرك ويسرد ما لم يستطع جهازك تشغيله. الخطأ الصادق لا بأس به لأنه لن يمرّ: يعيد CI فحص كل طلب دمج، ولا يُدمج شيء حتى تنجح كل الفحوص. وإن فشل أحدها، تصلحه أنت أو ذكاؤك الاصطناعي وتدفع من جديد؛ لا يصلحه المشرفون عنك. وفي طلبات الدمج التي تمس النواة، يبدأ مشرف النواة CI ويراجعها.
+**شغّل الفحوص قبل فتح PR:** احفظ تعديلاتك (commit)، ثم شغّل `python3 tools/check.py`، وأصلح أي ملاحظات تظهر، وأدرج السطر الذي يطبعه الأمر في وصف الـ PR لإثبات نجاح الفحوص. من دون هذا السطر، أو عند ظهور نتيجة حمراء، لن يبدأ تشغيل CI، ولن يُدمج الـ PR، وسيرفضه البوت ويعيده إليك. يختار الأمر تلقائيًا الفحوص المناسبة لتعديلك ويسرد ما تعذّر تشغيله على جهازك. لا بأس بالأخطاء غير المقصودة لأنها لن تمرّ: يعيد CI فحص كل PR، ولا يُدمج أي تغيير قبل نجاح جميع الفحوص. وإذا فشل فحص ما، تتولّى أنت أو وكيلك إصلاحه ورفع التعديل (push) مجددًا، ولا يصلحه المشرفون نيابةً عنك. أما طلبات الدمج (PRs) التي تمس النواة، فيُشغّل مشرف النواة فحوص CI لها ويتولّى مراجعتها.
 
 > [!NOTE]
-> Open Rattle غير تابع لشركة Anthropic ولا مدعوم منها. "Rattle" اسم مشروع Anthropic الأصلي. يشرف على هذا التفرّع مساهموه، وتغييراتنا في الملفات الأصلية ظاهرة في سجل Git.
+> Open Rattle غير تابع لشركة Anthropic ولا مدعوم منها. "Rattle" هو اسم المشروع الأصلي لدى Anthropic. يدير هذا المشروعَ مساهموه، وتظهر جميع تعديلاتنا على الملفات الأصلية في سجل Git.
 
 ## من أين تبدأ
 
-| أنت | ابدأ من |
+| من أنت؟ | من أين تبدأ |
 |---|---|
 | جديد على Rattle | [الدليل](../../rattle/docs/GUIDE.md)، ثم [مقدمة AnTT](../../antt/docs/primer.md) |
-| تبحث عن شيء تعمل عليه | الترتيب في [ROADMAP.yaml](../../ROADMAP.yaml)؛ ولتجنب التكرار: [طلبات الدمج المفتوحة](https://github.com/openrattleorg/rattle/pulls) |
-| جاهز للمساهمة | [CONTRIBUTING.yaml](../../CONTRIBUTING.yaml): كيف يدخل التغيير |
-| تبحث عن هدف كبير | [ROADMAP.yaml](../../ROADMAP.yaml): ‏Windows وmacOS وiOS وAndroid والويب وRISC-V وARM64 وGPU |
-| كيف تُتخذ القرارات | [GOVERNANCE.yaml](../../GOVERNANCE.yaml) و[MAINTAINERS](../../MAINTAINERS) |
-| وكيل ذكاء اصطناعي (أو مستخدمه) | [AGENTS.md](../../AGENTS.md) و[skills](../../skills)، ثم CONTRIBUTING.yaml |
-| لديك طلب دمج في الأصل | افتحه هنا. يسعدنا مراجعته |
-| وجدت ثغرة | [أبلغ سرًا](https://github.com/openrattleorg/rattle/security/advisories/new)، لا حاجة للسؤال أولًا |
-| لديك سؤال أو فكرة | [افتح مشكلة](https://github.com/openrattleorg/rattle/issues/new) |
+| تبحث عن مهمة للعمل عليها | راجع الترتيب في [ROADMAP.yaml](../../ROADMAP.yaml)، ولتجنّب تكرار العمل اطّلع على [طلبات الدمج المفتوحة (PRs)](https://github.com/openrattleorg/rattle/pulls) |
+| جاهز للمساهمة | [CONTRIBUTING.yaml](../../CONTRIBUTING.yaml): آلية قبول التعديلات |
+| تبحث عن هدف كبير | [ROADMAP.yaml](../../ROADMAP.yaml): دعم Windows وmacOS وiOS وAndroid والويب وRISC-V وARM64 ومعالجات GPU |
+| تريد معرفة كيف تُتخذ القرارات | [GOVERNANCE.yaml](../../GOVERNANCE.yaml) و[MAINTAINERS](../../MAINTAINERS) |
+| وكيل ذكاء اصطناعي (أو مَن يديره) | [AGENTS.md](../../AGENTS.md) و[skills](../../skills)، ثم CONTRIBUTING.yaml |
+| لديك طلب دمج (PR) في المشروع الأصلي | افتحه هنا بدلًا من ذلك؛ يسعدنا مراجعته |
+| وجدت ثغرة أمنية | [أبلغ عنها بسرية](https://github.com/openrattleorg/rattle/security/advisories/new)، دون الحاجة إلى الاستئذان |
+| لديك سؤال أو فكرة | [افتح بلاغًا (issue)](https://github.com/openrattleorg/rattle/issues/new) |
 
 ### خريطة المستودع
 
-- **الشيفرة:** يحوي [`rattle/`](../../rattle/README.md) اللغة والمصرّف والمكتبة القياسية؛ و[`antt/`](../../antt/README.md) مدقق البراهين؛ و[`stack/`](../../stack/README.md) حزمة تطبيقات الويب. يبيّن فهرس حزمها ما تفعله كل حزمة وعلى ماذا تعتمد.
-- **التوثيق:** [دليل اللغة](../../rattle/docs/GUIDE.md) في `rattle/docs/`. يحوي [`docs/`](../../docs/templates/project-yaml/README.md) في الجذر قوالب YAML للمشروع؛ و[`stack/docs/`](../../stack/docs/README.md) أداة توليد صفحات API.
-- **الحالة:** لمعرفة ما يعمل اليوم، انظر [فهرس الحزم](../../stack/README.md) أو [دعم المنصات](../../README.md#platform-support). يحوي [PLAN](../../PLAN.yaml) الأهداف الحالية، و[TODO](../../TODO.yaml) العمل المفتوح المحدد، و[ROADMAP](../../ROADMAP.yaml) أهداف المنصات البعيدة.
+- **الكود:** يضم [`rattle/`](../../rattle/README.md) اللغة والمترجم البرمجي (compiler) والمكتبة القياسية؛ ويضم [`antt/`](../../antt/README.md) مدقق البراهين؛ ويضم [`stack/`](../../stack/README.md) حزمة تطبيقات الويب. يوضّح فهرس الحزم وظيفة كل حزمة واعتمادياتها.
+- **التوثيق:** يوجد [دليل اللغة](../../rattle/docs/GUIDE.md) داخل `rattle/docs/`. كما يحتوي [`docs/`](../../docs/templates/project-yaml/README.md) في الجذر على قوالب YAML للمشروع، و[`stack/docs/`](../../stack/docs/README.md) على أداة توليد صفحات توثيق الواجهات البرمجية (API).
+- **الحالة:** لمعرفة ما يعمل حاليًا، راجع [فهرس الحزم](../../stack/README.md) أو قسم [دعم المنصات](../../README.md#platform-support). يسرد [PLAN](../../PLAN.yaml) الأهداف الحالية، و[TODO](../../TODO.yaml) المهام المفتوحة المحددة، و[ROADMAP](../../ROADMAP.yaml) أهداف المنصات بعيدة المدى.
 
 ## جرّبه في عشر دقائق
 
-يُبنى مدقق البراهين AnTT بـ Cargo على Linux وعلى Mac بمعالج Apple silicon. تحتاج إلى Git و[rustup](https://rustup.rs)؛ أول تشغيل لـ `cargo` يثبّت سلسلة الأدوات المحددة.
+يُبنى مدقق البراهين AnTT باستخدام Cargo على Linux وعلى أجهزة Mac المزوّدة بمعالج Apple silicon. تحتاج إلى Git و[rustup](https://rustup.rs)؛ وسيثبّت أول تشغيل لـ `cargo` إصدار الأدوات المحدّد (toolchain) تلقائيًا.
 
 ```sh
 git clone https://github.com/openrattleorg/rattle
@@ -68,21 +68,21 @@ cargo build --release -p antt -p antt-core
 target/release/antt check lib
 ```
 
-يفحص الأمر الأخير المكتبة القياسية لـ AnTT. يجب أن يذكر سطره الأخير عدد التصريحات المقبولة و`0 not`. غيّر الآن برهانًا في `antt/lib` وافحص من جديد. تجد التفاصيل في [بناء AnTT على macOS](../../antt/docs/building-on-macos.md)، وتعلّمك [المقدمة](../../antt/docs/primer.md) اللغة. يستغرق بناء مصرّف Rattle وقتًا أطول، على x86-64 Linux: انظر [البناء من المصدر](../../rattle/README.md#building-from-source).
+يفحص الأمر الأخير المكتبة القياسية لـ AnTT، ويجب أن يعرض سطره الأخير عدد التعريفات المقبولة (declarations) متبوعًا بـ `0 not`. يمكنك الآن تعديل أي برهان داخل `antt/lib` وإعادة الفحص. تجد التفاصيل في [بناء AnTT على macOS](../../antt/docs/building-on-macos.md)، ويمكنك تعلّم اللغة من [المقدمة](../../antt/docs/primer.md). يستغرق بناء مترجم Rattle وقتًا أطول ويعمل على x86-64 Linux؛ راجع [البناء من المصدر](../../rattle/README.md#building-from-source).
 
-## أول طلب دمج لك
+## أول طلب دمج (PR) لك
 
-| الخطوة | ما تفعله |
+| الخطوة | المطلوب |
 |---|---|
-| 1. اختر أمرًا صغيرًا | خطأ إملائي، خطوة مربكة، أو [good first issue](https://github.com/openrattleorg/rattle/labels/good%20first%20issue) |
-| 2. تفرّع وفرع | تفرّع المستودع على GitHub وأنشئ فرعًا باسم التغيير |
-| 3. أجرِ التغيير | موضوع واحد. أودع، `python3 tools/check.py`، أصلح ما يذكره (إلزامي) |
-| 4. افتح طلب دمج | إلى `main`. الصق السطر المطبوع، واذكر نموذج الذكاء الاصطناعي إن ساعد |
-| 5. اقرأ الرد | تصلك الفحوص والمراجعة. أصلح وادفع؛ يُدمج حين ينجح الكل |
+| 1. اختر تعديلًا صغيرًا | خطأ إملائي، أو خطوة غير واضحة في التوثيق، أو إحدى مهام [good first issue](https://github.com/openrattleorg/rattle/labels/good%20first%20issue) |
+| 2. أنشئ fork وفرعًا | أنشئ نسخة متفرّعة (fork) من المستودع على GitHub، ثم افتح فرعًا (branch) باسم التعديل |
+| 3. نفّذ التعديل | موضوع واحد فقط. احفظ التعديل (commit)، ثم شغّل `python3 tools/check.py` وأصلح أي ملاحظات (خطوة إلزامية) |
+| 4. افتح طلب دمج (PR) | إلى الفرع `main`. ألصق السطر الذي طبعه أمر الفحص في وصف الـ PR، واذكر نموذج الذكاء الاصطناعي إن ساعدك |
+| 5. تابع الرد | ستصل نتائج الفحوص والمراجعة. أصلح الملاحظات وارفع التحديث (push)؛ يُدمج الـ PR فور نجاح جميع الفحوص |
 
 ## مقارنة Open Rattle
 
-كل تفرعات Rattle مرتبة حسب إيداعاتها الخاصة.
+جميع النسخ المتفرّعة (forks) من Rattle مرتّبة حسب تعديلاتها الخاصة (commits).
 
 <!-- forks:start -->
 
@@ -109,7 +109,7 @@ target/release/antt check lib
 
 ## ما أضفناه إلى Rattle الأصلي
 
-ينطلق Open Rattle من [Rattle الخاص بـ Anthropic](https://github.com/anthropics/rattle) ويبقي كل ما فيه. يعدّ هذا الجدول الميزات المكتملة في كليهما؛ وهو أيضًا على [openrattle.org](https://openrattle.org/#original).
+ينطلق Open Rattle من [Rattle من Anthropic](https://github.com/anthropics/rattle) ويحتفظ بكل ما فيه. يوضّح هذا الجدول عدد الميزات المكتملة في كليهما، وهو متاح أيضًا على [openrattle.org](https://openrattle.org/#original).
 
 <!-- original:start -->
 
@@ -132,17 +132,17 @@ target/release/antt check lib
 
 <!-- /table -->
 
-العدّ على قائمة ميزاتنا، المخطط لها وغير المخطط. معظم ما أضيف مُختبَر، ولم يُبرهَن بعد.
+يعتمد هذا الإحصاء على قائمة ميزاتنا، سواء المخطط لها أم غير المخطط. معظم ما أُضيف مُختبَر برمجيًا، لكنه لم يُبرهَن بعد.
 
 <!-- original:end -->
 
 ## دعم المنصات
 
-مدى اكتمال Rattle بالأرقام: ‏25/150 تعني أن 25 من 150 اكتملت، والمكتمل كله بالأخضر. لكل ميزة صف بنقاط فحصها: يُظهر جدول الواجهات كل نقرة ومفتاح وقائمة على كل منصة، وتسمّي القوائم تحته الاختبار وراء كل ميزة مكتملة؛ ومستويات البرهان A1–A3 مشروحة في [ROADMAP.yaml](../../ROADMAP.yaml). الجداول نفسها على [openrattle.org](https://openrattle.org/#support).
+نسبة إنجاز Rattle بالأرقام: تعني 25/150 أن 25 ميزة من أصل 150 مكتملة، وتظهر المكتملة بالكامل باللون الأخضر. لكل ميزة صف يضم نقاط فحصها: يعرض جدول الواجهة كل نقرة ومفتاح وقائمة على كل منصة، وتذكر القوائم أدناه الاختبار الذي يثبت كل ميزة مكتملة. أما مستويات البرهان من A1 إلى A3 فمشروحة في [ROADMAP.yaml](../../ROADMAP.yaml). تتوفّر الجداول نفسها على [openrattle.org](https://openrattle.org/#support).
 
 <!-- support:start -->
 
-🟩 مكتمل: اجتازت كل النقاط · 🟨 قيد العمل: ‏25/150 تعني اكتمال 25 من 150 · 🟥 غير مخطط · ⬜ لا ينطبق
+🟩 مكتمل: اجتاز كل نقاط الفحص · 🟨 قيد العمل: 25/150 تعني اكتمال 25 من أصل 150 · 🟥 غير مخطط · ⬜ لا ينطبق
 
 **أنظمة التشغيل والمعالجات**
 
@@ -158,9 +158,9 @@ target/release/antt check lib
 
 <!-- /table -->
 
-**الواجهة الأمامية: كل وظيفة على كل منصة**
+**الواجهة الأمامية: كل ميزة على كل منصة**
 
-**كم يعمل، بالأرقام**
+**نسبة العمل المنجز بالأرقام**
 
 <!-- table:ui-all -->
 
@@ -206,7 +206,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-يقبل iPad وهواتف وأجهزة Android اللوحية الفأرة أو لوحة اللمس مثل الحاسوب؛ ولا يعرض iPhone المؤشر إلا عبر إعداد AssistiveTouch. المصادر: [Apple, pointer interactions](https://developer.apple.com/documentation/uikit/pointer-interactions)، [Apple, iPhone pointers](https://support.apple.com/en-us/111775)، [Android, input on large screens](https://developer.android.com/develop/ui/views/touch-and-input/input-compatibility-on-large-screens).
+يدعم iPad وهواتف وأجهزة Android اللوحية الفأرة ولوحة اللمس كما في الحاسوب؛ أما iPhone فلا يُظهر المؤشر إلا عند تفعيل AssistiveTouch. المصادر: [Apple, pointer interactions](https://developer.apple.com/documentation/uikit/pointer-interactions)، [Apple, iPhone pointers](https://support.apple.com/en-us/111775)، [Android, input on large screens](https://developer.android.com/develop/ui/views/touch-and-input/input-compatibility-on-large-screens).
 
 **الشاشات اللمسية**
 
@@ -225,7 +225,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-أُدرج macOS هنا لأن أجهزة Mac بشاشة لمس تُباع منذ نوفمبر 2026؛ وعلى غيرها تحتاج هذه الصفوف إلى iPad متصل عبر Sidecar. المصادر: [Apple, gestures](https://developer.apple.com/design/human-interface-guidelines/gestures)، [Apple, designing for macOS](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos).
+أُدرج macOS هنا لأن أجهزة Mac ذات الشاشات اللمسية تُباع منذ نوفمبر 2026؛ أما الأجهزة الأخرى فتحتاج في هذه الصفوف إلى iPad متصل عبر Sidecar. المصادر: [Apple, gestures](https://developer.apple.com/design/human-interface-guidelines/gestures)، [Apple, designing for macOS](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos).
 
 **لوحة المفاتيح والنص والحافظة**
 
@@ -244,7 +244,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-تعمل اختصارات التطبيق الداخلية أيضًا على iPhone وiPad وAndroid مع لوحة مفاتيح فعلية. أما الاختصارات العامة، التي تعمل وتطبيق آخر في المقدمة، فهي لأجهزة سطح المكتب: لم نجد استدعاءً لها في iOS، وفي Android لا يرى مفاتيح التطبيقات الأخرى إلا accessibility service. المصادر: [Apple, UIKeyCommand](https://developer.apple.com/documentation/uikit/uikeycommand)، [Android, keyboard shortcuts](https://developer.android.com/develop/ui/compose/touch-input/keyboard-input/commands)، [Android, AccessibilityService](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService)، [Windows, RegisterHotKey](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey)، [Linux, GlobalShortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html).
+تعمل اختصارات التطبيق الداخلية أيضًا على iPhone وiPad وAndroid عند توصيل لوحة مفاتيح فعلية. أما الاختصارات العامة، التي تعمل بينما يكون تطبيق آخر في المقدمة، فتقتصر على أجهزة سطح المكتب: لم نجد واجهة لها في iOS، وفي Android لا تستطيع قراءة مفاتيح التطبيقات الأخرى سوى خدمة accessibility service. المصادر: [Apple, UIKeyCommand](https://developer.apple.com/documentation/uikit/uikeycommand)، [Android, keyboard shortcuts](https://developer.android.com/develop/ui/compose/touch-input/keyboard-input/commands)، [Android, AccessibilityService](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService)، [Windows, RegisterHotKey](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey)، [Linux, GlobalShortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html).
 
 **حقول النماذج**
 
@@ -305,7 +305,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-**المكونات الجاهزة**
+**المكوّنات الجاهزة**
 
 <!-- table:ui-7 -->
 
@@ -360,7 +360,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-**المكونات**
+**المكوّنات**
 
 <!-- table:ui-10 -->
 
@@ -501,7 +501,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-يفتح iPad وAndroid أيضًا عدة نوافذ لتطبيق واحد، وفي iPadOS 26 للتطبيقات شريط قوائم. يشغّل الاهتزاز Vibration API في الويب (ليس في كل المتصفحات)، ولوحات لمس Mac، وأجهزة Windows التي تدعمه. المصادر: [Apple, OpenWindowAction](https://developer.apple.com/documentation/swiftui/openwindowaction)، [Apple, UIMainMenuSystem](https://developer.apple.com/documentation/uikit/uimainmenusystem)، [Android, multi-window](https://developer.android.com/develop/adaptive-apps/guides/support-multi-window-mode)، [MDN, Vibration API](https://developer.mozilla.org/en-US/docs/Web/API/Vibration_API)، [Apple, NSHapticFeedbackManager](https://developer.apple.com/documentation/appkit/nshapticfeedbackmanager)، [Windows, haptics](https://learn.microsoft.com/en-us/uwp/api/windows.devices.haptics).
+يتيح كل من iPad وAndroid أيضًا فتح عدة نوافذ للتطبيق نفسه، وفي iPadOS 26 تمتلك التطبيقات شريط قوائم. يعتمد الاهتزاز (haptics) على Vibration API في الويب (ليس في كل المتصفحات)، وعلى لوحات لمس Mac، وعلى أجهزة Windows التي تدعمه. المصادر: [Apple, OpenWindowAction](https://developer.apple.com/documentation/swiftui/openwindowaction)، [Apple, UIMainMenuSystem](https://developer.apple.com/documentation/uikit/uimainmenusystem)، [Android, multi-window](https://developer.android.com/develop/adaptive-apps/guides/support-multi-window-mode)، [MDN, Vibration API](https://developer.mozilla.org/en-US/docs/Web/API/Vibration_API)، [Apple, NSHapticFeedbackManager](https://developer.apple.com/documentation/appkit/nshapticfeedbackmanager)، [Windows, haptics](https://learn.microsoft.com/en-us/uwp/api/windows.devices.haptics).
 
 **أدوات المطور**
 
@@ -602,9 +602,9 @@ target/release/antt check lib
 
 <!-- /table -->
 
-تعني n/a أن توثيق المزود لا يذكر هذه الخدمة. لا تصدر GitHub وAmazon وX رمز ID token للمستخدم، لذا سيسأل Rattle واجهاتها البرمجية عمّن سجّل الدخول. ولا توثّق Amazon وLinkedIn كيفية إلغاء الوصول من برنامج. يُتابَع العمل في #70. المصادر: [Google](https://developers.google.com/identity/openid-connect/openid-connect)، [Apple](https://developer.apple.com/documentation/signinwithapplerestapi)، [Microsoft](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)، [GitHub](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)، [Amazon](https://developer.amazon.com/docs/login-with-amazon/documentation-overview.html)، [Steam](https://partner.steamgames.com/doc/features/auth)، [Play Games saves](https://developer.android.com/games/pgs/savedgames)، [Game Center saves](https://developer.apple.com/documentation/gamekit/saving-the-player-s-game-data-to-an-icloud-account)، [OneDrive app folder](https://learn.microsoft.com/en-us/graph/onedrive-sharepoint-appfolder)، [Xbox storage](https://devdocs.xbox.com/services/xbox-services/storage)، [Steam Cloud](https://partner.steamgames.com/doc/features/cloud).
+تعني n/a أن توثيق المزوّد لا يذكر هذه الميزة. لا تُصدر GitHub وAmazon وX رمز ID token للمستخدم، لذا سيستعلم Rattle عبر واجهاتها البرمجية عن هوية مَن سجّل الدخول. كما لا توثّق Amazon وLinkedIn طريقة لإلغاء الصلاحية برمجيًا. يُتابَع العمل في #70. المصادر: [Google](https://developers.google.com/identity/openid-connect/openid-connect)، [Apple](https://developer.apple.com/documentation/signinwithapplerestapi)، [Microsoft](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)، [GitHub](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)، [Amazon](https://developer.amazon.com/docs/login-with-amazon/documentation-overview.html)، [Steam](https://partner.steamgames.com/doc/features/auth)، [Play Games saves](https://developer.android.com/games/pgs/savedgames)، [Game Center saves](https://developer.apple.com/documentation/gamekit/saving-the-player-s-game-data-to-an-icloud-account)، [OneDrive app folder](https://learn.microsoft.com/en-us/graph/onedrive-sharepoint-appfolder)، [Xbox storage](https://devdocs.xbox.com/services/xbox-services/storage)، [Steam Cloud](https://partner.steamgames.com/doc/features/cloud).
 
-**الشرائح وPython وPyTorch: التصريف والتشغيل**
+**الشرائح وPython وPyTorch: الترجمة والتشغيل**
 
 <!-- table:chips-run -->
 
@@ -625,7 +625,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-يسمّي الخط الصغير أدوات الصانع التي سيستخدمها Rattle. ‏Python وPyTorch ليسا شريحتين: يبيّن عموداهما كيف يصل الأمر نفسه إلى الشيفرة هناك. وRISC-V معالج، فتعمل البرامج عليه مباشرة ولا شيء يُنسخ إليه. يُتابَع العمل في #22 لمعالجات GPU، وفي #24 لـ TPU وTrainium وInferentia، وفي #14 لـ RISC-V، وفي #26 لـ Python وPyTorch. المصادر: [CUDA driver API](https://docs.nvidia.com/cuda/archive/9.2/cuda-driver-api/group__CUDA__STREAM.html)، [Intel, Level Zero](https://www.intel.com/content/www/us/en/developer/articles/technical/zero-in-on-level-zero-oneapi-open-backend-approach.html)، [Apple, synchronization events](https://developer.apple.com/documentation/metal/about-synchronization-events)، [AWS Neuron 2.31](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/release-notes/2.31.0.html).
+يشير الخط الصغير إلى أدوات الشركة المصنّعة التي سيعتمد عليها Rattle. لا تُعد Python وPyTorch شريحتين: بل يوضّح عموداهما كيف يصل الأمر نفسه إلى الكود هناك. أما RISC-V فمعالج، لذا تعمل البرامج عليه مباشرة دون الحاجة إلى نسخ أي شيء إليه. يُتابَع العمل في #22 لمعالجات GPU، وفي #24 لـ TPU وTrainium وInferentia، وفي #14 لـ RISC-V، وفي #26 لـ Python وPyTorch. المصادر: [CUDA driver API](https://docs.nvidia.com/cuda/archive/9.2/cuda-driver-api/group__CUDA__STREAM.html)، [Intel, Level Zero](https://www.intel.com/content/www/us/en/developer/articles/technical/zero-in-on-level-zero-oneapi-open-backend-approach.html)، [Apple, synchronization events](https://developer.apple.com/documentation/metal/about-synchronization-events)، [AWS Neuron 2.31](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/release-notes/2.31.0.html).
 
 **الشرائح وPython وPyTorch: الرياضيات والنماذج وتعدد الشرائح**
 
@@ -647,7 +647,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-لا تنشر TPU وTrainium وInferentia مجموعات تعليماتها، لذا يصل Rattle إليها عبر StableHLO ومصرّفاتها. المصادر: [AMD ROCm release notes](https://rocm.docs.amd.com/en/latest/about/release-notes.html)، [Intel XMX](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/current/programming-intel-xmx-using-sycl-joint-matrix.html)، [RISC-V BF16](https://docs.riscv.org/reference/isa/unpriv/bfloat16.html)، [PyTorch on Cloud TPU](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu).
+لا تنشر TPU وTrainium وInferentia مجموعات تعليماتها، لذلك يصل Rattle إليها عبر StableHLO ومترجماتها. المصادر: [AMD ROCm release notes](https://rocm.docs.amd.com/en/latest/about/release-notes.html)، [Intel XMX](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/current/programming-intel-xmx-using-sycl-joint-matrix.html)، [RISC-V BF16](https://docs.riscv.org/reference/isa/unpriv/bfloat16.html)، [PyTorch on Cloud TPU](https://docs.cloud.google.com/tpu/docs/pytorch-on-tpu).
 
 **الشرائح وPython وPyTorch: الأدوات والاختبارات والبراهين**
 
@@ -666,7 +666,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-مصرّف الصانع ومشغّله وشريحته موثوق بها لا مبرهَنة.
+مترجم الشركة المصنّعة ومشغّلها (driver) وشريحتها ضمن العناصر الموثوق بها، وليست مُبرهَنة.
 
 **عبر المنظومة كلها**
 
@@ -863,7 +863,7 @@ target/release/antt check lib
 
 <!-- /table -->
 
-**المصرّف: كل الميزات**
+**المترجم البرمجي: كل الميزات**
 
 **مكتمل**
 
@@ -1213,51 +1213,51 @@ target/release/antt check lib
 
 ## أين تفيد المساعدة أكثر
 
-| المجال | أمثلة | يلزم بناء Rattle؟ |
+| المجال | أمثلة | هل يلزم بناء Rattle؟ |
 |---|---|---|
-| التوثيق | أخطاء إملائية، خطوات غامضة، أمثلة جديدة في الدليل | لا |
-| أدوات AnTT | ‏`antt-lsp`، المنسّق، رسائل الأخطاء | لا، تُبنى AnTT بـ Cargo |
-| Mac | تُبنى AnTT وتُخزَّن مؤقتًا على Apple silicon: [كيف](../../antt/docs/building-on-macos.md) | لا |
-| براهين وأمثلة | برامج مُتحقَّق منها جديدة ضمن [الأمثلة](../../rattle/examples) | نعم |
-| المصرّف والمكتبة | التشخيصات، دوال مكتبة بعقود | نعم |
-| البحث | [المسائل المفتوحة](../../README.md#open-questions) أدناه | افتح مشكلة أولًا |
+| التوثيق | تصحيح الأخطاء الإملائية، توضيح الخطوات الغامضة، إضافة أمثلة جديدة في الدليل | لا |
+| أدوات AnTT | تطوير `antt-lsp`، ومنسّق الكود، ورسائل الأخطاء | لا، تُبنى AnTT عبر Cargo |
+| أجهزة Mac | بناء AnTT مع التخزين المؤقت (cache) على Apple silicon: [التعليمات](../../antt/docs/building-on-macos.md) | لا |
+| براهين وأمثلة | كتابة برامج مُتحقَّق منها جديدة ضمن [الأمثلة](../../rattle/examples) | نعم |
+| المترجم والمكتبة | تحسين رسائل التشخيص، وإضافة دوال مكتبة بعقود صورية | نعم |
+| البحث | [المسائل المفتوحة](../../README.md#open-questions) أدناه | افتح بلاغًا أولًا |
 
-على Mac ابدأ بـ [AnTT](../../antt/docs/building-on-macos.md): تُبنى في نحو عشر دقائق. يُبنى مصرّف Rattle الكامل على x86-64 Linux ويستغرق ساعات؛ وعلى Mac تصلح آلة افتراضية بـ x86-64 Linux. الهدف Linux وmacOS وWindows وiOS وAndroid والويب وARM64 وRISC-V وGPU. وفي [خارطة الطريق](../../ROADMAP.yaml) مشكلة متابعة لكل منها.
+على أجهزة Mac ابدأ بـ [AnTT](../../antt/docs/building-on-macos.md)، إذ يُبنى في نحو عشر دقائق. أما مترجم Rattle الكامل فيُبنى على x86-64 Linux ويستغرق ساعات عدة؛ وعلى Mac يمكن استخدام آلة افتراضية تعمل بـ x86-64 Linux. نستهدف دعم Linux وmacOS وWindows وiOS وAndroid والويب وARM64 وRISC-V ومعالجات GPU، ولكل منها بلاغ متابعة (issue) في [خارطة الطريق](../../ROADMAP.yaml).
 
 ## كيف نعمل
 
-- المساهمات مرحّب بها، أيًا كان من كتبها أو ما كتبها. اذكر إن ساعد نموذج لغوي. قالب طلب الدمج يسأل.
-- أنت مسؤول عن طلب الدمج الخاص بك. كن مستعدًا لشرحه.
-- تتحقق AnTT من البراهين، فالبرهان الناجح يُعتدّ به مهما كانت طريقة كتابته.
-- التغييرات في [القاعدة الموثوقة](../../CONTRIBUTING.yaml) يراجعها إنسان بعناية، لأن خطأً واحدًا هناك يمرّر براهين خاطئة.
-- كن لطيفًا. كثيرون هنا جدد على التحقق الصوري. تذكر [مدونة السلوك](../../.github/CODE_OF_CONDUCT.md) ما نرحب به وما يجب تجنبه وكيف تخبرنا بمشكلة.
+- نرحّب بالمساهمات أيًا كان من كتبها، إنسانًا أو أداة. يُرجى توضيح ما إذا ساعدك نموذج لغوي في قالب طلب الدمج (PR).
+- أنت مسؤول عن الـ PR الذي تقدّمه، فكن مستعدًا لشرحه ومناقشته.
+- تتحقّق AnTT من صحة البراهين آليًا، لذلك يُقبَل البرهان الناجح بغض النظر عن طريقة كتابته.
+- تخضع التعديلات في [القاعدة الموثوقة (trusted base)](../../CONTRIBUTING.yaml) لمراجعة بشرية دقيقة، لأن خطأً واحدًا فيها قد يسمح بمرور براهين خاطئة.
+- التزم بالاحترام واللطف؛ فكثير من المساهمين جدد على التحقق الصوري. توضّح [مدونة السلوك](../../.github/CODE_OF_CONDUCT.md) ما نرحّب به، وما ينبغي تجنّبه، وكيفية الإبلاغ عن أي مشكلة.
 
 ---
 
-*بقية هذا الملف مأخوذة من الأصل وتصف Rattle كما أصدرته Anthropic.*
+*بقية هذا الملف مأخوذة من المستودع الأصلي وتصف Rattle كما أصدرته Anthropic.*
 
 > [!WARNING]
-> لم يخضع Rattle لتدقيق أمني، فلا ينبغي استخدامه لنشر أو التحقق من شيفرة غير موثوقة أو خبيثة.
+> لم يخضع Rattle لتدقيق أمني بعد، لذلك لا ينبغي استخدامه لنشر أو التحقق من كود غير موثوق أو خبيث.
 
-Rattle لغة بأنواع تابعة تشبه Rust، بالأهداف التالية:
+Rattle لغة برمجة تعتمد على الأنواع التابعة (dependent types) وتشبه Rust، وتهدف إلى:
 
-- **الصحة**: يتيح Rattle التحقق الكامل من البرامج العامة وصولًا إلى بايتات الملف التنفيذي على المعالج المستهدف. سلامة الذاكرة مفعّلة افتراضيًا، ويتسع لبراهين الصحة الوظيفية للأنظمة الكبيرة، ويصرّح بافتراضاته عن البيئة.
-- **تصريف سريع**: يستهدف Rattle بناء تنقيح أسرع من Rust بـ 10× وبناءً تزايديًا سريعًا: أقل من 100ms من التعديل إلى الملف الثنائي في الوضع التزايدي.
-- **ملفات ثنائية سريعة**: Rattle بقوة تعبير Rust ويلائم برمجة الأنظمة منخفضة المستوى، من نوى أنظمة التشغيل ومشغلاتها إلى بيئات تشغيل اللغات والأنظمة الموزعة. وله خلفية O3 مكتفية ذاتيًا ومتحقَّق منها بالكامل تنافس LLVM O3.
+- **الصحة:** يتيح Rattle التحقق الكامل من البرامج العامة وصولًا إلى بايتات الملف التنفيذي على المعالج المستهدف. سلامة الذاكرة مفعّلة افتراضيًا، وتدعم اللغة براهين الصحة الوظيفية للأنظمة الكبيرة مع التصريح الواضح بافتراضاتها عن البيئة.
+- **سرعة الترجمة:** يستهدف Rattle بناءً للتنقيح (debug build) أسرع من Rust بـ 10 أضعاف، وبناءً تزايديًا سريعًا يستغرق أقل من 100ms من التعديل إلى إنتاج الملف الثنائي.
+- **أداء الملفات الثنائية:** يتمتّع Rattle بقوة تعبير Rust ويلائم برمجة الأنظمة منخفضة المستوى، بدءًا من أنوية أنظمة التشغيل (kernels) ومشغّلاتها وصولًا إلى بيئات تشغيل اللغات والأنظمة الموزّعة، مع خلفية تحسين O3 (optimizing backend) مستقلة ومُتحقَّق منها بالكامل تنافس LLVM O3.
 
-صنعنا Rattle ليمكن تطوير برامج عامة عالية الأداء بضمانات صحة قوية وقاعدة شيفرة موثوقة صغيرة نسبيًا. صُمم ليتوسع مع قواعد الشيفرة الكبيرة وتزايد ذكاء النماذج: فالنماذج الأذكى تساعد على ميكنة براهين تنفيذات تزداد تعقيدًا. ونؤمن أن التحقق الصوري تقنية محورية لبرمجيات صحيحة وآمنة حين تكتب النماذج اللغوية معظم الشيفرة.
+صُمّم Rattle لإتاحة تطوير برمجيات عامة عالية الأداء بضمانات صحة قوية وقاعدة كود موثوقة صغيرة نسبيًا، وليتكيّف مع قواعد الكود الضخمة وتطوّر قدرات النماذج الذكية؛ إذ تساعد النماذج الأقوى على أتمتة براهين لتطبيقات (implementations) أكثر تعقيدًا. ونؤمن بأن التحقق الصوري تقنية أساسية لبناء برمجيات صحيحة وآمنة حين تتولّى النماذج اللغوية كتابة معظم الكود.
 
-في المستودع أقسام رئيسية:
+ينقسم المستودع إلى ثلاثة أجزاء رئيسية:
 
 | المجلد | المحتوى |
 |---|---|
-| [`rattle/`](../../rattle/README.md) | لغة Rattle: المصرّف ومنطق البرامج والمكتبة القياسية والأمثلة |
+| [`rattle/`](../../rattle/README.md) | لغة Rattle: المترجم البرمجي، ومنطق البرامج، والمكتبة القياسية، والأمثلة |
 | [`antt/`](../../antt/README.md) | AnTT: نظرية أنواع تابعة ومساعد برهان للعقود والبراهين |
-| [`x86-model/`](../../x86-model/README.md) | نموذج صوري لمعالجات x86 وعمليات Linux بـ Lean وAnTT |
+| [`x86-model/`](../../x86-model/README.md) | نموذج صوري لمعالجات x86 وعمليات Linux مكتوب بـ Lean وAnTT |
 
-## جولة
+## جولة سريعة
 
-تُوسَم دوال Rattle بعقود `requires` و`ensures` مكتوبة بـ AnTT. مثلًا، [دالة الوصول هذه في `Vec`](../../rattle/tests/programs/vec/vec/src/lib.rt) بلا فحص حدود لأن كل مستدعٍ يبرهن أن الفهرس ضمن المدى.
+تُزوَّد دوال Rattle بشروط مسبقة (`requires`) وشروط لاحقة (`ensures`) مكتوبة بـ AnTT. على سبيل المثال، لا تحتوي [دالة الوصول هذه في `Vec`](../../rattle/tests/programs/vec/vec/src/lib.rt) على أي فحص للحدود وقت التشغيل، لأن كل مستدعٍ يُثبت برهانيًا أن الفهرس يقع ضمن المدى الصحيح.
 
 ```rattle
 #[total]
@@ -1269,85 +1269,83 @@ pub fn at(&self, index: usize) -> &T
 }
 ```
 
-لدى Rattle دلالة صورية معرّفة بالكامل لـ MIR، التمثيل الوسيط للمصرّف، وتصير عقود الدالة التزامات برهان على MIR الخاص بها. ثم يحوّل المصرّف MIR إلى ملف تنفيذي لـ x86 Linux عبر خلفيات متحقَّق منها، وعلى كل خلفية أن تبرهن أنها تحفظ دلالة البرنامج المصدري. ليست للغة السطحية دلالة معرّفة بعد، لذا يُوثَق بترجمة الواجهة الأمامية لمصدر Rattle إلى MIR.
+يمتلك Rattle دلالة صورية معرّفة بالكامل لـ MIR (التمثيل الوسيط للمترجم)، وتتحوّل عقود كل دالة إلى التزامات برهان على تمثيل MIR المقابل لها. بعد ذلك، يحوّل المترجم MIR إلى ملف تنفيذي لنظام x86 Linux عبر خلفيات ترجمة (backends) مُتحقَّق منها، ويجب على كل خلفية أن تُثبت أنها تحافظ على دلالة البرنامج المصدري. لم تُعرَّف بعد دلالة صورية للغة السطحية، لذلك نثق حاليًا بترجمة الواجهة الأمامية (frontend) من كود Rattle المصدري إلى MIR دون برهان عليها.
 
-المصرّف نفسه [يُقلَع مباشرة من AnTT](../../rattle/README.md#bootstrapping). اقرأ المزيد في [نموذج التهديد](../../rattle/docs/THREAT_MODEL.md).
+يُبنى المترجم نفسه ذاتيًا (bootstrapped) [انطلاقًا من AnTT](../../rattle/README.md#bootstrapping). للمزيد من التفاصيل، راجع [نموذج التهديد](../../rattle/docs/THREAT_MODEL.md).
 
 ## عروض توضيحية
 
 ### Rattle
 
-- [مصرّف متحقَّق منه](../../rattle/examples/exprc/README.md) من لغة تعبيرات صغيرة إلى ملفات x86 تنفيذية. مواصفته مجرد مفسّر ونظريته سطر واحد: حين يحمّل Linux البايتات الناتجة ويشغّلها، تطبع ما يعيده المفسّر.
-- [مكتبة zlib متحقَّق منها](../../rattle/examples/zlib/README.md) تفك ضغط الملفات كاملة أسرع بنحو 1.5× من libdeflate، أسرع مكتبة غير متحقَّق منها في قياساتنا الأولية. ثلاثة تنفيذات تستوفي مواصفة واحدة من 500 سطر، وحتى شيفرة التجميع AVX-512 المضمّنة مبرهَنة.
-- [متتبع أشعة متحقَّق منه](../../rattle/examples/ray_tracer/README.md) مبرهَن من الفيزياء على الأعداد الحقيقية وحتى الفاصلة العائمة وSIMD والخيوط. ثبت أن مواصفته تتقارب إلى معادلة التصيير، وينافس تنفيذه متتبعات الإنتاج على ملايين الأشكال (نتائج أولية).
+- [مترجم مُتحقَّق منه](../../rattle/examples/exprc/README.md) يحوّل لغة تعبيرات صغيرة إلى ملفات تنفيذية لـ x86. مواصفته مجرد مفسّر بسيط، ونظريته سطر واحد: حين يحمّل Linux البايتات الناتجة ويشغّلها، تطبع المخرجات نفسها التي يعيدها المفسّر.
+- [مكتبة zlib مُتحقَّق منها](../../rattle/examples/zlib/README.md) تفك ضغط الملفات كاملةً أسرع بنحو 1.5× من libdeflate، وهي أسرع مكتبة غير مُتحقَّق منها في قياساتنا الأولية. تحقّق ثلاثة تطبيقات (implementations) مواصفة واحدة من 500 سطر، وحتى كود التجميع (AVX-512) المضمَّن مُبرهَن.
+- [متتبّع أشعة مُتحقَّق منه](../../rattle/examples/ray_tracer/README.md) مُبرهَن انطلاقًا من الفيزياء على الأعداد الحقيقية وصولًا إلى حسابات الفاصلة العائمة وتعليمات SIMD وتعدّد الخيوط. ثبت أن مواصفته تتقارب رياضيًا نحو معادلة التصيير (rendering equation)، وينافس تنفيذه متتبّعات الإنتاج على ملايين الأشكال (نتائج أولية).
 
 ### AnTT
 
-- [تقريبًا كل Mathlib الخاصة بـ Lean](../../antt/mathlib/README.md) كمكتبة AnTT: أكثر من 230,000 نظرية، مترجمة ومفحوصة.
-- [برهان Lean موجود لفرضية ريمان المعممة](../../antt/mathlib/README.md)، مبني على برهان Levent Alpöge مع Claude، تُرجم إلى 1.4 GB من حدود AnTT وفُحص. المدقق نفسه لبرامج Rattle خاصتك يبلغ رياضيات البحث. علمًا أن هذا البرهان لم يخضع بعد لمراجعة الأقران.
+- [معظم مكتبة Mathlib في Lean](../../antt/mathlib/README.md) متاحة كمكتبة AnTT: أكثر من 230,000 نظرية مُترجَمة ومفحوصة.
+- [برهان Lean موجود لفرضية ريمان المعمّمة](../../antt/mathlib/README.md)، مبني على برهان Levent Alpöge بالتعاون مع Claude، تُرجِم إلى 1.4 GB من تعبيرات AnTT (terms) وفُحص بنجاح. ويُظهر ذلك أن المدقق نفسه الذي يفحص برامج Rattle قادر على التعامل مع رياضيات البحث المتقدم. مع ملاحظة أن هذا البرهان لم يخضع بعد لمراجعة الأقران.
 
 ### نموذج صوري لمعالج x86
 
-- [يُقلع Linux على النموذج](../../x86-model/x86-examples/README.md)، من إعادة الضبط إلى الصدفة على أربعة معالجات. ويمكنه إقلاع Linux ثانٍ في آلة افتراضية. النموذج قابل للتنفيذ (في Lean) ومكتمل بما يكفي لتشغيل نواة حقيقية.
-- تعمل [تطبيقات مستخدم كاملة](../../x86-model/x86-examples/README.md): ‏GCC وPython وJava مع JIT وnginx وDoom. حتى Lean يعمل على النموذج ويفحص عليه برهانًا عن النموذج نفسه.
-- يبيّن [مصرّف متحقَّق منه للغة تعبيرات صغيرة بـ Lean](../../x86-model/x86-demo/README.md)، توأم مصرّف Rattle، كيف تُبرهَن البرامج مقابل النموذج.
+- [يُقلع Linux على النموذج](../../x86-model/x86-examples/README.md) من لحظة إعادة الضبط حتى تشغيل سطر الأوامر (shell) على أربعة معالجات، كما يستطيع إقلاع نظام Linux ثانٍ داخل آلة افتراضية. النموذج قابل للتنفيذ في Lean، ومكتمل بما يكفي لتشغيل نواة حقيقية.
+- تعمل [تطبيقات مستخدم كاملة](../../x86-model/x86-examples/README.md): GCC وPython وJava مع JIT وnginx وDoom، بل إن Lean نفسه يعمل على النموذج ويفحص برهانًا عن النموذج ذاته.
+- يوضّح [مترجم مُتحقَّق منه للغة تعبيرات صغيرة مكتوب بـ Lean](../../x86-model/x86-demo/README.md)، المشابه لمترجم Rattle، كيفية برهنة البرامج مقابل النموذج.
 
 ## البدء
 
-- لكتابة برامج Rattle، [ابنِ المصرّف](../../rattle/README.md#building-from-source) واقرأ [الدليل](../../rattle/docs/GUIDE.md).
+- لكتابة برامج Rattle، [ابنِ المترجم](../../rattle/README.md#building-from-source) واقرأ [الدليل](../../rattle/docs/GUIDE.md).
 - لتعلّم AnTT، اقرأ [المقدمة](../../antt/docs/primer.md).
-- للعمل مع نموذج ذكاء اصطناعي، أعطه [skills](../../skills). وهي بصيغة Agent Skills، فيمكنك نسخها إلى مجلد skills في أداتك.
-- لتشغيل الملفات الثنائية على نموذج معالج x86، اتبع [تعليمات البناء](../../x86-model/README.md#building) وانظر [التطبيقات التجريبية](../../x86-model/x86-examples/README.md).
+- للعمل مع وكيل ذكاء اصطناعي، زوّده بملفات [skills](../../skills). وهي بصيغة Agent Skills القياسية، ويمكنك نسخها مباشرةً إلى مجلد المهارات في أداتك.
+- لتشغيل الملفات الثنائية على نموذج معالج x86، اتبع [تعليمات البناء](../../x86-model/README.md#building) واطّلع على [التطبيقات التجريبية](../../x86-model/x86-examples/README.md).
 
 ## اعتبارات أمنية
 
-يسرد [نموذج التهديد](../../rattle/docs/THREAT_MODEL.md) القاعدة الموثوقة والثغرات المعروفة. ويصف [README الخاص بـ AnTT](../../antt/README.md#trusted-base) القاعدة الموثوقة لمدقق البراهين.
+يسرد [نموذج التهديد](../../rattle/docs/THREAT_MODEL.md) القاعدة الموثوقة والثغرات المعروفة، بينما يصف [ملف README لمشروع AnTT](../../antt/README.md#trusted-base) القاعدة الموثوقة لمدقق البراهين.
 
-- في AnTT وRattle كليهما ثغرات معروفة، وقد تكون هناك غيرها. من فضلك لا تستخدمهما في الإنتاج.
-- يعتمد إقلاع أدوات Rattle على AnTT، وهي غير متحقَّق منها بعد وتستخدم أدوات Rust. النظريات عن مصرّف Rattle لا تنتقل بصرامة إلى الملف التنفيذي `rattle` لأنه مربوط ساكنًا مع AnTT وmusl.
-- تنتهي براهيننا عند نموذج لـ x86 وLinux، اختُبرت مطابقته للواقع ولم تُبرهَن. يفترض النموذج أمورًا عن البيئة لا يفحصها أحد وقت التشغيل. مثلًا: أن المعالج والنواة خاليان من الأخطاء، وأن لا منقّح موصولًا، وأن لا أحد (بما في ذلك البرنامج نفسه) يكتب في ذاكرته عبر `/proc`. انظر [ملخص نموذج التهديد](../../rattle/docs/THREAT_MODEL.md#the-machine) وقائمتي الافتراضات الكاملتين لـ [Linux](../../x86-model/x86-user/docs/CLAIM.md) و[المعالج](../../x86-model/x86/docs/CLAIM.md).
-- لا يحمي الفحص من ملفات بناء معادية أو ذاكرة تخزين مزيفة. لا تشارك ذاكرة AnTT أو Bazel مع أشخاص أو مهام لا تثق بها.
-- لا يضمن Rattle شيئًا للبرامج المبنية بلا براهين.
-- السكربتات في مجلدي `tools` و`tests` للمدخلات الموثوقة فقط.
+- توجد ثغرات معروفة في كل من AnTT وRattle، وقد توجد ثغرات أخرى لم تُكتشف بعد. يُرجى عدم استخدامهما في بيئات الإنتاج.
+- يعتمد البناء الذاتي (bootstrap) لأدوات Rattle على AnTT، وهي لم تخضع للتحقق الصوري بعد وتعتمد على أدوات Rust. لا تنتقل النظريات الخاصة بمترجم Rattle بصرامة كاملة إلى الملف التنفيذي `rattle` لأنه يرتبط ربطًا ساكنًا (statically linked) مع AnTT وmusl.
+- تتوقف براهيننا عند نموذج x86 وLinux، وقد اختبرنا مطابقته للواقع، وليست مُبرهَنة. يفترض النموذج شروطًا عن البيئة لا يفحصها أحد وقت التشغيل، مثل خلوّ المعالج والنواة من الأخطاء، وعدم اتصال أي مصحّح أخطاء (debugger)، وعدم كتابة أي جهة (ولا حتى البرنامج نفسه) في ذاكرته عبر `/proc`. راجع [ملخص نموذج التهديد](../../rattle/docs/THREAT_MODEL.md#the-machine) وقائمتي الافتراضات الكاملتين لـ [Linux](../../x86-model/x86-user/docs/CLAIM.md) و[المعالج](../../x86-model/x86/docs/CLAIM.md).
+- لا يحمي الفحص من ملفات البناء الخبيثة أو ذاكرة التخزين المؤقت المزوّرة؛ لا تشارك التخزين المؤقت (cache) في AnTT أو Bazel مع جهات أو مهام لا تثق بها.
+- لا يقدّم Rattle أي ضمانات للبرامج المبنية من دون براهين.
+- السكربتات في `tools` و`tests` مخصّصة للمدخلات الموثوقة فقط.
 
 ## مسائل مفتوحة
 
-- **التأثيرات**: تستطيع العقود أن تقول أي استدعاءات نظام تجريها الدالة وهل قد تنهار أو لا تنتهي، لكن لكل ادعاء آليته. هل يمكن توحيدها بنظام تأثيرات في اللغة السطحية؟
-- **مقروئية العقود**: كيف نجعل العقود مفهومة لمن لا يعرف AnTT؟ وكيف نبني "حفرة النجاح" لتبني الأساليب الصورية؟
-- **برهان عدم التوقف بسبب نفاد المكدس أو الكومة**: تنمذجها دلالة Rattle لكنها لا تستبعدها بعد. كيف تبدو حدود الموارد في العقود وتُمرَّر إلى الخلفية المحسِّنة؟
-- **برهان الحيوية والزمن الثابت**: نستطيع برهان الانتهاء، لا الحيوية ولا خصائص الأمان المتعلقة بالتوقيت والقنوات الجانبية بعد.
-- **براهين لـ FFI**: تعامل استدعاءات C العقد المصرّح كبديهية، ولا نظرية تغطي الملف النهائي. هل يمكن ربط النظريات بين اللغات بسهولة؟
-- **Rattle لتطوير النوى**: Rattle مثالية للنوى عالية الضمان، لكنها تحتاج إلى هدف قائم بذاته ونموذج للعتاد وأجزاء تجميع خارج اتفاقية الاستدعاء.
-- **أهداف أكثر**: كيف تُبرهَن حزم المكتبات لمعماريات وأنظمة مختلفة؟ المدعوم حاليًا x86-64 Linux بلا glibc فقط.
-- **توسيع التحقق**: يتحقق Rattle اليوم من عملية مستخدم واحدة في Linux. كيف نبلغ نظريات عن أنظمة موزعة كبيرة؟
-- **التبني التدريجي**: كيف نسهّل تبني Rattle تدريجيًا في مخطط حزم Rust القائم، ومن منظومات أخرى مثل JavaScript وJVM و.NET؟
-- **الأدوات والحزم**: ما زال Rattle يفترض مستودعًا أحاديًا يديره Bazel ولا يوفر سجل حزم.
+- **التأثيرات (effects):** تستطيع العقود حاليًا بيان استدعاءات النظام التي تنفّذها الدالة، وما إذا كانت قد تنهار أو لا تنتهي، لكن لكل واحدة آليتها الخاصة. هل يمكن توحيد ذلك ضمن نظام تأثيرات في اللغة السطحية؟
+- **وضوح العقود:** كيف نجعل العقود مفهومة لقارئ لا يتقن AnTT؟ وكيف نصمّم المسار الأسهل والأضمن لتبنّي الأساليب الصورية دون تعقيد؟
+- **منع التوقّف المفاجئ بسبب تجاوز سعة المكدّس أو الكومة:** تنمذج دلالة Rattle تجاوز سعة المكدّس (stack) والكومة (heap)، لكنها لا تستبعده بعد. كيف ينبغي تمثيل حدود الموارد في العقود وتمريرها إلى خلفية التحسين (optimizing backend)؟
+- **برهنة الاستمرارية (liveness) والتنفيذ بزمن ثابت:** نستطيع حاليًا برهنة الانتهاء (termination)، لكننا لم نتمكن بعد من برهنة خاصية الاستمرارية أو خصائص الأمان المتعلقة بالتوقيت والقنوات الجانبية (side channels).
+- **براهين واجهة الدوال الخارجية (FFI):** تُعامَل استدعاءات C على أن عقدها المعلَن صحيح افتراضيًا دون برهان (axiom)، ولا تغطّي أي نظرية الملف التنفيذي النهائي. هل يمكن ربط هذه النظريات بين اللغات المختلفة بسهولة؟
+- **استخدام Rattle في تطوير أنوية الأنظمة (kernels):** يناسب Rattle تطوير الأنوية عالية الموثوقية، لكنه يحتاج إلى هدف مستقل (freestanding)، ونموذج للعتاد، ومقاطع بلغة التجميع (assembly) خارج اتفاقية الاستدعاء القياسية (calling convention).
+- **دعم أهداف أكثر:** كيف يمكن برهنة حزم المكتبات عبر معماريات وأنظمة تشغيل متعددة؟ لا ندعم حاليًا سوى x86-64 Linux دون glibc.
+- **توسيع نطاق التحقق:** يتحقق Rattle اليوم من عملية مستخدم واحدة على Linux. كيف يمكن توسيع ذلك ليشمل براهين لأنظمة موزّعة كبيرة؟
+- **التبنّي التدريجي:** كيف نسهّل إدخال Rattle تدريجيًا ضمن شجرة حزم Rust الحالية (crate graph)، ومن منظومات لغوية أخرى مثل JavaScript وJVM و.NET؟
+- **الأدوات وإدارة الحزم:** لا يزال Rattle يفترض مستودعًا موحّدًا (monorepo) يُدار بـ Bazel ولا يوفّر سجل حزم.
 
 ## شكر وتقدير
 
-يقوم Rattle على عقود من عمل مجتمع لغات البرمجة. وندين بالأكثر إلى:
+يبني Rattle على عقود من أبحاث مجتمع لغات البرمجة، ونَدين بالكثير إلى:
 
-- **Rust**: تتبع صياغة Rattle ونظام أنواعها وMIR ومكتبتها القياسية لغة Rust، وفحص الاستعارة يتبع Polonius. ويأتي تصميم pinning من كتابات withoutboats، خصوصًا Pinned Places ‏(withoutboats, 2024).
-- **RustBelt وما تلاه**: يقوم منطق برامجنا على Iris ‏(Jung et al., JFP 2018) وRustBelt ‏(Jung et al., POPL 2018) وRustBelt Meets Relaxed Memory ‏(Dang et al., POPL 2020) وRustHornBelt ‏(Matsushita et al., PLDI 2022) وRefinedRust ‏(Gäher et al., PLDI 2024) وتتمته (Gäher et al., OOPSLA 2026) وNola ‏(Matsushita et al., PLDI 2025).
-- **الدلالة**: تستفيد دلالة MIR من MiniRust وMiri ‏(Jung et al., POPL 2026) وInteraction Trees ‏(Xia et al., POPL 2020) وChoice Trees ‏(Chappe et al., POPL 2023) وVIP ‏(Lepigre et al., POPL 2022).
-- **الانتهاء وخلو الجمود**: نتبع Deadlock-Free Channels and Locks ‏(Leino et al., ESOP 2010) وModular Termination Verification ‏(Jacobs et al., ECOOP 2015) وGhost Signals ‏(Reinhard et al., CAV 2021).
-- **التصريف المتحقَّق منه**: تتبع براهين خلفيتنا أوراق CompCert ‏(Leroy, CACM 2009) وConcurrent CompCert ‏(Cuellar et al., Princeton TR 2020)، وSequential Reasoning for Optimizing Compilers under Weak Memory Concurrency ‏(Cho et al., PLDI 2022).
-- **المصرّفات وبيئات التشغيل**: أخذنا أسلوب الأنواع العامة من Swift، وكثيرًا من التحسينات من LLVM، وتصميم المصرّف الموجه بالبيانات من Zig، وتصميم المخصِّص من Mimalloc ‏(Leijen et al., APLAS 2019).
-- **نظرية الأنواع**: تنفذ AnTT ‏Cartesian cubical type theory ‏(Angiuli et al., MSCS 2021) مع أنواع استقرائية عليا (Cavallo et al., POPL 2019). وتستفيد من cooltt وredtt وAgda وcctt وsmalltt لـ András Kovács، وتتبع مكتباتها Lean وMathlib.
-- **نمذجة المعالج والذاكرة**: ننفذ الدلالة التشغيلية اللاحتمية القياسية لمعالجات x86. تقوم دلالة التعليمات على أدلة Intel وAMD وعلى تركيب بيانات تجريبية مرصودة، على غرار Stratified Synthesis ‏(Heule et al., PLDI 2016). ونموذج الذاكرة هو x86-TSO ‏(Sewell et al., CACM 2010).
+- **Rust:** تستند صياغة Rattle ونظام أنواعها وتمثيل MIR ومكتبتها القياسية إلى Rust، بينما يتّبع مدقّق الاستعارة (borrow checker) تصميم Polonius. ويستمدّ تصميم التثبيت في الذاكرة (pinning) أفكاره من مقالات withoutboats، وخصوصًا Pinned Places (withoutboats, 2024).
+- **RustBelt وما تلاه:** يقوم منطق البرامج لدينا على Iris (Jung et al., JFP 2018) وRustBelt (Jung et al., POPL 2018) وRustBelt Meets Relaxed Memory (Dang et al., POPL 2020) وRustHornBelt (Matsushita et al., PLDI 2022) وRefinedRust (Gäher et al., PLDI 2024) والورقة المكمّلة له (Gäher et al., OOPSLA 2026) وNola (Matsushita et al., PLDI 2025).
+- **الدلالات الصورية:** تستفيد دلالة MIR من MiniRust وMiri (Jung et al., POPL 2026) وInteraction Trees (Xia et al., POPL 2020) وChoice Trees (Chappe et al., POPL 2023) وVIP (Lepigre et al., POPL 2022).
+- **الانتهاء والخلوّ من الجمود:** نتّبع أعمال Deadlock-Free Channels and Locks (Leino et al., ESOP 2010) وModular Termination Verification (Jacobs et al., ECOOP 2015) وGhost Signals (Reinhard et al., CAV 2021).
+- **الترجمة المُتحقَّق منها:** تسير براهين خلفية الترجمة (backend) على نهج أوراق CompCert (Leroy, CACM 2009) وConcurrent CompCert (Cuellar et al., Princeton TR 2020) وSequential Reasoning for Optimizing Compilers under Weak Memory Concurrency (Cho et al., PLDI 2022).
+- **المترجمات وبيئات التشغيل:** استلهمنا أسلوب الأنواع العامة من Swift، وكثيرًا من التحسينات من LLVM، وتصميم المترجم الموجَّه بالبيانات من Zig، وتصميم مخصّص الذاكرة (allocator) من Mimalloc (Leijen et al., APLAS 2019).
+- **نظرية الأنواع:** تطبّق AnTT نظرية الأنواع المكعبية الديكارتية (Cartesian cubical type theory) (Angiuli et al., MSCS 2021) مع الأنواع الاستقرائية العليا (Cavallo et al., POPL 2019). وتستفيد من cooltt وredtt وAgda وcctt وsmalltt لـ András Kovács، بينما تتبع مكتباتها نهج Lean وMathlib.
+- **نمذجة المعالج والذاكرة:** نطبّق الدلالة التشغيلية غير الحتمية القياسية لمعالجات x86. تستند دلالة التعليمات إلى أدلة Intel وAMD وإلى استخلاص السلوك من بيانات تجريبية مرصودة على غرار Stratified Synthesis (Heule et al., PLDI 2016)، ونعتمد نموذج الذاكرة x86-TSO (Sewell et al., CACM 2010).
 
-القوائم الكاملة: [الأعمال ذات الصلة بـ Rattle](../../rattle/RELATED_WORK.md)، و[مراجع AnTT](../../antt/docs/sources.md)، و[notices](../../NOTICE).
+القوائم الكاملة في [الأعمال ذات الصلة بـ Rattle](../../rattle/RELATED_WORK.md)، و[مراجع AnTT](../../antt/docs/sources.md)، و[الإشعارات](../../NOTICE).
 
 ## شكرًا
 
 شكرًا لـ [GitHub](https://github.com) و[CodeRabbit](https://www.coderabbit.ai) و[Latchkey](https://latchkey.dev) على دعم Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## الرخصة
 
 Copyright 2026 Anthropic PBC
 
-الشيفرة مرخَّصة برخصة [Apache License 2.0](../../LICENSE) ما لم ينص ملف `NOTICE` أو رخصة مجلد على غير ذلك. ويسجل [`NOTICE`](../../NOTICE) إشعارات أعمال الآخرين.
+الكود مرخَّص برخصة [Apache License 2.0](../../LICENSE) ما لم ينص ملف `NOTICE` أو رخصة مجلد على خلاف ذلك. ويسرد [`NOTICE`](../../NOTICE) إشعارات أعمال الآخرين.
 
 </div>

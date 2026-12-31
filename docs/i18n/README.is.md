@@ -1340,8 +1340,6 @@ Heila lista má sjá í [tengdum verkum Rattle](../../rattle/RELATED_WORK.md), [
 
 Takk [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) og [Latchkey](https://latchkey.dev) fyrir að styðja Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Leyfi
 
 Copyright 2026 Anthropic PBC

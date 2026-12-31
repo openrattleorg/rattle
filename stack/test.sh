@@ -90,6 +90,7 @@ CRATES=(
   "monitoring:monitoring:crypto,datetime,json,client,object_store"
   "stablehlo:stablehlo:"
   "vulkan:vulkan:"
+  "port:port:no_panic"
 )
 
 # A typo must not report success without running any tests.

@@ -608,6 +608,11 @@ impl<'a> Plan<'a> {
         self.takes_and_drops(&ids)
     }
 
+    /// Returns `true` if the given callees include both:
+    /// - at least one that acquires a lock, and
+    /// - at least one that either performs a releasing drop or binds an account.
+    ///
+    /// The two conditions can be met by different callees; call order is not checked.
     fn takes_and_drops(&self, ids: &[ItemId]) -> bool {
         let (mut takes, mut drops) = (false, false);
         for id in ids {
@@ -620,6 +625,9 @@ impl<'a> Plan<'a> {
         takes && drops
     }
 
+    /// Returns `true` if the callee's summary marks it as releasing a lock (via `releases_a_lock`).
+    /// Plain contracts are excluded, including releasing drops; `takes_and_drops` accounts for those
+    /// (together with account-binding triples) only when a lock is also acquired.
     fn is_a_release(&self, id: ItemId) -> bool {
         matches!(self.callee(id), Some(callee) if callee.releases_a_lock())
     }
@@ -640,6 +648,8 @@ impl<'a> Plan<'a> {
         groups
     }
 
+    /// Adds marker groups for the given type to the groups list.
+    /// Includes both built-in markers and any user-defined `Copy` impl markers for the type.
     fn add_markers(&self, ty: ItemId, groups: &mut Groups) {
         if let Some(uses) = self.built_in_markers(ty, &[]) {
             groups.push((Group::Marker(ty, 0), uses));
@@ -669,6 +679,7 @@ impl<'a> Plan<'a> {
         self.recursive_types.contains(&id)
     }
 
+    /// Returns `true` if the group's item belongs to this crate.
     pub fn is_own_group(&self, group: Group) -> bool {
         group.item().is_some_and(|id| self.is_own(id))
     }
@@ -690,6 +701,8 @@ impl<'a> Plan<'a> {
         self.uses_beside(Use::Ownership(ty))
     }
 
+    /// Returns all uses reachable from `own`, excluding `own` itself.
+    /// Used to gather the additional context a proof needs beyond the primary item.
     fn uses_beside(&self, own: Use) -> Uses {
         let mut uses = Vec::new();
         for id in self.reached_from(vec![own.id()]) {
@@ -699,6 +712,7 @@ impl<'a> Plan<'a> {
         uses
     }
 
+    /// Returns `true` if the item has a declaration in this plan.
     pub fn is_declared(&self, id: ItemId) -> bool {
         self.declared.contains_key(&id)
     }
@@ -721,6 +735,9 @@ impl<'a> Plan<'a> {
         self.markers.get(&id)?.hidden_copy
     }
 
+    /// Returns the item reference from `closed`, or `None` if the item is in `unstated` (this crate
+    /// cannot see what it owns, as with another crate's hidden types) or `closed` has no entry for
+    /// `id`.
     pub(crate) fn stated(&self, id: ItemId) -> Option<ItemRef<'a>> {
         if self.unstated.contains(&id) {
             None

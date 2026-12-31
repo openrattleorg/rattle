@@ -516,12 +516,16 @@ pub fn is_shown(b: &Builder, start: u32, value: Value, width: u8) -> bool
     }
 }
 
+/// Whether the test compares `value` as one of its two operands, and the bytes asked
+/// for fit in the test's width.
 fn is_tested(test: Op, value: Value, width: u8) -> bool
     ensures { IsTrue result → ((value ≡ test.a) ⊎ (value ≡ test.b)) × (width ≤ test.width) }
 {
     (value == test.a || value == test.b) && width <= test.width
 }
 
+/// Whether an ALU operation takes `value` as one of the operands it computes, and the
+/// bytes asked for fit in its width.
 fn is_fed(op: Op, value: Value, width: u8) -> bool
     ensures {
         IsTrue result
@@ -531,6 +535,8 @@ fn is_fed(op: Op, value: Value, width: u8) -> bool
     op.kind == Kind::Alu && (value == op.a || value == op.b) && width <= op.width
 }
 
+/// Whether a variable can be read back into a register with a `Get`: it is known and
+/// not a float, and already has its number among the variables that have a `Get`.
 fn may_get(b: &Builder, variable: Variable) -> bool
     ensures {
         IsTrue result
@@ -545,12 +551,16 @@ fn may_get(b: &Builder, variable: Variable) -> bool
     }
 }
 
+/// Whether `op` is a `Select` of one of the shapes a pick can hold, as `is_valid` says.
 fn is_select(op: Op) -> bool
     ensures { IsTrue result → (op.kind ≡ Kinds.Select) × (is_valid op ≡ true) × (op.class ≡ 8) }
 {
     op.kind == Kind::Select && is_valid(op)
 }
 
+/// Whether `condition` is the negation of the test's condition, at the same width:
+/// the test's condition code with its low bit flipped, so equal answers for not equal
+/// and below for above or equal, and so on.
 fn is_opposite(condition: u8, width: u8, test: Op) -> bool
     ensures { IsTrue result → (condition ≡ opposite test.x) × (width ≡ test.width) }
 {
@@ -562,12 +572,16 @@ fn is_opposite(condition: u8, width: u8, test: Op) -> bool
     condition == opposite && width == test.width
 }
 
+/// Whether a condition code is one of the ordinary comparisons `can_test` accepts:
+/// the unsigned codes 2 to 7 and the signed codes 12 to 15. Parity tests are not.
 fn is_condition(condition: u8) -> bool
     ensures { IsTrue result → is_among [ 1, 2, 3, 6, 7 ] (condition / 2) ≡ true }
 {
     matches!(condition / 2, 1 | 2 | 3 | 6 | 7)
 }
 
+/// The left operand of a comparison, by the code in `op.x / 16`: `op.b` for
+/// `B_WITH_C`, `op.a` for `A_WITH_C`, and `op.c` for the others.
 fn left_of(op: Op) -> Value
     ensures { result ≡ left_of op }
 {
@@ -578,6 +592,9 @@ fn left_of(op: Op) -> Value
     }
 }
 
+/// The right operand of a comparison, by the code in `op.x / 16`: `op.b` for
+/// `C_WITH_B`, `op.a` for `C_WITH_A`, and `op.c` for the others. A `C_WITH_D`
+/// compares with the number `d`, which is no operand, so callers keep that apart.
 fn right_of(op: Op) -> Value
     ensures { result ≡ right_of op }
 {
@@ -599,12 +616,16 @@ fn is_number(op: Op, number: u32, width: u8) -> bool
     op.kind == Kind::Constant && op.class <= 8 && width <= 8 && own == other
 }
 
+/// The low `width` bytes of a word, as a `u64` with everything above them cleared.
 fn low_part(word: u64, width: u8) -> u64
     ensures { width ≤ 8 → result ≡ word % 256 ^ width }
 {
     extended(word, width, false)
 }
 
+/// Whether a kind leaves a value that an operand can read: every kind before `Store`
+/// but `Nothing`, and `Atomic`, which comes after `Store` but gives a value too.
+/// `Constant` and `Frame` count although they carry their value in the operation.
 fn is_value(kind: Kind) -> bool
     ensures {
         IsTrue result → (gives_value kind ≡ true) ⊎ (kind ≡ Kinds.Constant) ⊎ (kind ≡ Kinds.Frame)

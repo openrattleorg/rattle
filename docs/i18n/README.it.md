@@ -1340,8 +1340,6 @@ Elenchi completi: [lavori correlati di Rattle](../../rattle/RELATED_WORK.md), [r
 
 Grazie a [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) e [Latchkey](https://latchkey.dev) per il sostegno a Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Licenza
 
 Copyright 2026 Anthropic PBC

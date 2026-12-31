@@ -1340,8 +1340,6 @@ Liisaska buuxa, eeg [shaqada la xiriirta ee Rattle](../../rattle/RELATED_WORK.md
 
 Waad ku mahadsan tihiin, [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) iyo [Latchkey](https://latchkey.dev), taageerada Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Laysanka
 
 Copyright 2026 Anthropic PBC

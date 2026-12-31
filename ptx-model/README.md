@@ -189,10 +189,15 @@ race is are those of the runs. `PTXModel/EmittedBlockSums.lean` has the kernel's
 are what the reader gets from the file. The theorem is about these steps, not about the program that does the runs.
 
 `emitted/reductions.ptx` has eight more from the same place. They bring a whole array to one number: `sum_u32`,
-`sum_f32`, and `least_…` and `greatest_…` for `u32`, `i32` and `f32`. Each works like `block_sums`, for an array of any
-length, and is launched again on the blocks' results until one is left. The tests do these launches too, for lengths
-that fill no block and for none. They have a NaN in every place, and see that a sum of floats doesn't depend on the
-threads' turns. PTX leaves open which NaN an addition gives; here it is always the same one.
+`sum_f32`, and `least_…` and `greatest_…` for `u32`, `i32` and `f32`. Each works like `block_sums` for an array of any
+length when the block size is a power of two. At other block sizes the halving loop can omit values. A block size of
+one works for a single launch, but reducing multiple values takes blocks of at least two threads to make progress.
+The tests launch again on the blocks' results until one is left, including for partial blocks and empty inputs.
+
+The tests check that a float sum does not depend on the threads' turns. PTX leaves open which NaN an addition gives.
+Float minimum and maximum use `setp`, whose ordered comparisons are false on NaNs and whose unordered `neu`
+comparison is true on NaNs. PTX leaves the operand selection to this instruction sequence. These kernels copy the
+right operand when both are NaNs and keep the selected operand's bits, including for signaling NaNs.
 
 The other kernels have runs, not theorems, and the model is stricter than PTX in two places. A thread that ends while
 others of its block wait at a barrier is an error, and so is reading shared memory that no thread of the block wrote.

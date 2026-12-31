@@ -1340,8 +1340,6 @@ Don cikakkun jerin, duba [ayyuka masu alaƙa na Rattle](../../rattle/RELATED_WOR
 
 Mun gode, [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) da [Latchkey](https://latchkey.dev), saboda tallafa wa Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Lasisi
 
 Copyright 2026 Anthropic PBC

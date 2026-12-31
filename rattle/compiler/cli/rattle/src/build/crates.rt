@@ -112,6 +112,7 @@ pub fn parse<'a>(
     arguments: &Arguments<'_>,
 ) -> Result<Vec<Crate<'a>>, String> {
     let (mut crates, mut names, mut first_named) = (Vec::new(), HashMap::new(), HashMap::new());
+    let mut with_partners = true;
     for &word in words {
         let mut it = parse_one(word, &names, &crates, &mut first_named, arguments)?;
         if names.insert(it.name, it.position).is_some() {
@@ -124,8 +125,10 @@ pub fn parse<'a>(
             ));
         }
         if it.built().is_none() {
-            add_dependent(&mut crates, &it.dependencies);
-            it.partners = partners_among(&crates, &it.dependencies);
+            it.partners = add_dependent(&mut crates, &it.dependencies, &it.below, with_partners);
+        } else if !it.is_library {
+            // A previously built non-library may already contain a copy of any partner.
+            with_partners = false;
         }
         crates.push(it);
     }
@@ -147,25 +150,30 @@ fn measure_chains(crates: &mut [Crate<'_>]) {
 }
 
 #[never_panics]
-fn add_dependent(earlier: &mut [Crate<'_>], dependencies: &[&str]) {
-    for it in earlier {
-        if has_name(dependencies, it.name) {
+fn add_dependent<'a>(
+    earlier: &mut [Crate<'a>],
+    dependencies: &[&str],
+    below: &[usize],
+    with_partners: bool,
+) -> Vec<&'a str> {
+    // Visit only the named crates, once each and in their original declaration order.
+    let mut sorted;
+    let positions = if below.windows(2).all(|pair| matches!(pair, [a, b] if a < b)) {
+        below
+    } else {
+        sorted = below.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.as_slice()
+    };
+    let mut partners = Vec::new();
+    for &position in positions {
+        if let Some(it) = earlier.get_mut(position) {
             it.is_wanted = true;
             it.given = shared_names(&it.given, dependencies);
-        }
-    }
-}
-
-/// A built crate's copy of an item may be stale. The standard library depends on no other crate.
-#[never_panics]
-fn partners_among<'a>(earlier: &[Crate<'a>], dependencies: &[&str]) -> Vec<&'a str> {
-    let mut partners = Vec::new();
-    for it in earlier {
-        if it.built().is_some() && !it.is_library {
-            return Vec::new();
-        }
-        if !it.is_library && has_name(dependencies, it.name) {
-            partners.push(it.name);
+            if with_partners && !it.is_library {
+                partners.push(it.name);
+            }
         }
     }
     partners

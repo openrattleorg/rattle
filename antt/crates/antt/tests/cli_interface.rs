@@ -931,6 +931,9 @@ unfolding ◌·◌ ε
         // The inner parameter is gone, but the outer M still names the same variable.
         ("M", " (x : ℕ)", true, false, false),
         ("nat", " (x : ℕ)", false, false, false),
+        // Compound arguments can depend on an outer parameter, but not on x.
+        ("(other nat)", " (x : ℕ)", false, false, false),
+        ("(other M)", " (x : ℕ)", true, false, false),
         ("M", " (M : Mon ℕ)", false, true, false),
         ("M", " (M : Mon ℕ)", false, false, true),
     ] {

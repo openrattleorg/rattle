@@ -1340,8 +1340,6 @@ Ji bo lîsteya tevahî li [xebatên têkildarî Rattle](../../rattle/RELATED_WOR
 
 Spas, [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) û [Latchkey](https://latchkey.dev), ji bo piştgiriya Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Lîsans
 
 Copyright 2026 Anthropic PBC

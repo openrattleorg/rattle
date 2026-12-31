@@ -1340,8 +1340,6 @@ Rattle 建立在程式語言社群數十年的成果之上。我們最應感謝�
 
 感謝 [GitHub](https://github.com)、[CodeRabbit](https://www.coderabbit.ai) 和 [Latchkey](https://latchkey.dev) 對 Open Rattle 的支持。
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## 授權條款
 
 版權所有 2026 Anthropic PBC

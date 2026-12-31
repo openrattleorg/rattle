@@ -805,9 +805,20 @@ mod reductions {
             if needs_wait {
                 trace.extend([Call::Enter, Call::Wait]);
             }
-            let freed = calls[..at].iter().filter(|call| matches!(call, Call::Allocate(..))).count();
+            let wait_failed = needs_wait || (wait_at..wait_at + 2).contains(&at);
+            let freed = if wait_failed { 0 } else {
+                calls[..at].iter().filter(|call| matches!(call, Call::Allocate(..))).count()
+            };
             check_trace(&trace, freed);
         }
+
+        // The second launch fails with the first already queued. Drop must wait before freeing scratch.
+        let second_launch = calls.iter().enumerate().filter(|(_, call)| matches!(call, Call::Launch(..))).nth(1).unwrap().0;
+        reset([(second_launch, 700), no_fault]);
+        assert!(matches!(reduce.sum(&input), Err(Error::Driver { call: "cuLaunchKernel", code: 700 })));
+        let mut trace = calls[..=second_launch].to_vec();
+        trace.extend([Call::Enter, Call::Wait]);
+        check_trace(&trace, steps.len());
     }
 
     // Match the GPU's pairing order and round each sum to f32 before the next addition.
