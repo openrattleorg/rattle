@@ -242,6 +242,17 @@ fn every_split_gives_the_same_values() {
 }
 
 #[test]
+fn a_big_number_keeps_its_sign() {
+    for text in ["+9223372036854775808", "-9223372036854775809"] {
+        let reply = format!("({text}\r\n");
+        assert_eq!(parse_byte_by_byte(reply.as_bytes(), Limits::default()), Ok(vec![Value::BigNumber(text.to_string())]));
+    }
+    for reply in [b"(+\r\n".as_slice(), b"(+-1\r\n"] {
+        assert!(matches!(parse_all(reply, Limits::default()), Err(Error::Protocol(_))));
+    }
+}
+
+#[test]
 fn the_extremes_of_an_integer_parse() {
     // i64::MIN and i64::MAX are valid RESP integers. The magnitude of
     // i64::MIN does not fit in a positive i64, so it is accumulated as a
