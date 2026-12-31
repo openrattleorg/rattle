@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+#![forbid(unsafe_code)]
+
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `mutants`: pure, zero-I/O single-site mutation discovery for `.rt` and `.rs` sources
+//! (RFC 5954, Phase 1).
+//!
+//! Owns: Tier 1 discovery (`boundary`, `cond_neg`, `eq_neg`), syntax-aware skip zones,
+//! anchored inline suppressions (`// mutants: ignore FAMILY: REASON`), exact single-site
+//! patching (`apply_patch`), and deterministic JSON formatting (`to_json`).
+
+mod scan;
+
+#[cfg(test)]
+mod tests;
+
+/// Mutator family enabled in Phase 1 (RFC 5954).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// Relational boundary flips (`<` <-> `<=`, `>` <-> `>=`).
+    Boundary,
+    /// Logical connective flips (`&&` <-> `||`).
+    CondNeg,
+    /// Equality negation flips (`==` <-> `!=`).
+    EqNeg,
+}
+
+impl Family {
+    /// Stable lowercase family name used in IDs, JSON, and inline suppressions.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Family::Boundary => "boundary",
+            Family::CondNeg => "cond_neg",
+            Family::EqNeg => "eq_neg",
+        }
+    }
+
+    /// Parses a family name from an inline suppression directive.
+    pub fn from_name(name: &str) -> Option<Family> {
+        match name {
+            "boundary" => Some(Family::Boundary),
+            "cond_neg" => Some(Family::CondNeg),
+            "eq_neg" => Some(Family::EqNeg),
+            _ => None,
+        }
+    }
+}
+
+/// One discovered single-site mutation with exact byte offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MutantSite {
+    /// Deterministic identifier: `family:line:col:start`.
+    pub id: String,
+    /// Mutator family that produced this candidate.
+    pub family: Family,
+    /// 1-based line number in the original source.
+    pub line: usize,
+    /// 1-based Unicode scalar column number on `line`.
+    pub col: usize,
+    /// Inclusive UTF-8 byte offset of the original operator.
+    pub start: usize,
+    /// Exclusive UTF-8 byte offset of the original operator.
+    pub end: usize,
+    /// Exact original source slice at `start..end`.
+    pub original: String,
+    /// Replacement source slice for this mutation.
+    pub replacement: String,
+    /// Name of the enclosing function, when inside an `fn` body.
+    pub enclosing_fn: Option<String>,
+}
+
+/// Error reported for a malformed `// mutants: ignore ...` comment outside skipped code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuppressionError {
+    /// 1-based line number of the invalid directive.
+    pub line: usize,
+    /// Trimmed comment body starting at `mutants:`.
+    pub raw: String,
+    /// Plain explanation of why the directive was rejected.
+    pub reason: String,
+}
+
+/// Configuration for Phase 1 mutation discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// When false (default), paths under `specs/`, `lemmas/`, or `proofs/` are skipped.
+    pub include_contracts: bool,
+    /// Enables `boundary` (`<`/`<=`, `>`/`>=`).
+    pub enable_boundary: bool,
+    /// Enables `cond_neg` (`&&`/`||`).
+    pub enable_cond_neg: bool,
+    /// Enables `eq_neg` (`==`/`!=`).
+    pub enable_eq_neg: bool,
+    /// Maximum combined brace/paren/bracket nesting depth before stopping safely.
+    pub max_depth: usize,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        ScanOptions {
+            include_contracts: false,
+            enable_boundary: true,
+            enable_cond_neg: true,
+            enable_eq_neg: true,
+            max_depth: 128,
+        }
+    }
+}
+
+/// Deterministic output of scanning one source file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanReport {
+    /// Discovered candidate mutations in source order.
+    pub sites: Vec<MutantSite>,
+    /// Invalid inline suppression comments encountered outside skipped zones.
+    pub errors: Vec<SuppressionError>,
+    /// Number of candidate mutations suppressed by valid inline directives.
+    pub suppressed: usize,
+    /// True when scanning halted early because nesting exceeded `options.max_depth`.
+    pub truncated_depth: bool,
+}
+
+/// Returns true when `path` sits inside `specs/`, `lemmas/`, or `proofs/` and contracts are excluded.
+pub fn should_skip_path(path: &str, include_contracts: bool) -> bool {
+    if include_contracts {
+        return false;
+    }
+    let normalized = path.replace('\\', "/");
+    for segment in normalized.split('/') {
+        if segment == "specs" || segment == "lemmas" || segment == "proofs" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans `source` for Tier 1 candidate mutations using `options`.
+pub fn scan(source: &str, options: &ScanOptions) -> ScanReport {
+    scan::scan_source(source, options)
+}
+
+/// Scans `source` unless `path` is excluded by `should_skip_path`.
+pub fn scan_file(path: &str, source: &str, options: &ScanOptions) -> ScanReport {
+    if should_skip_path(path, options.include_contracts) {
+        return ScanReport {
+            sites: Vec::new(),
+            errors: Vec::new(),
+            suppressed: 0,
+            truncated_depth: false,
+        };
+    }
+    scan::scan_source(source, options)
+}
+
+/// Replaces `site.start..site.end` with `site.replacement` after checking bounds and exact original text.
+pub fn apply_patch(source: &str, site: &MutantSite) -> Result<String, String> {
+    if site.start > site.end || site.end > source.len() {
+        return Err("mutant byte span is out of bounds".to_string());
+    }
+    if !source.is_char_boundary(site.start) || !source.is_char_boundary(site.end) {
+        return Err("mutant byte span splits a UTF-8 character".to_string());
+    }
+    let current = &source[site.start..site.end];
+    if current != site.original {
+        return Err("source slice does not match mutant original text".to_string());
+    }
+    let mut patched = String::with_capacity(source.len() - site.original.len() + site.replacement.len());
+    patched.push_str(&source[..site.start]);
+    patched.push_str(&site.replacement);
+    patched.push_str(&source[site.end..]);
+    Ok(patched)
+}
+
+/// Appends `value` as a properly escaped JSON string literal.
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let code = c as u32;
+                out.push_str(&format!("\\u{code:04x}"));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Formats `report` as deterministic JSON (`schema_version: 1`).
+pub fn to_json(report: &ScanReport) -> String {
+    let mut out = String::new();
+    out.push_str("{\"schema_version\":1,\"suppressed\":");
+    out.push_str(&report.suppressed.to_string());
+    out.push_str(",\"truncated_depth\":");
+    out.push_str(if report.truncated_depth { "true" } else { "false" });
+    out.push_str(",\"sites\":[");
+    for (i, site) in report.sites.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":");
+        push_json_string(&mut out, &site.id);
+        out.push_str(",\"family\":");
+        push_json_string(&mut out, site.family.as_str());
+        out.push_str(",\"line\":");
+        out.push_str(&site.line.to_string());
+        out.push_str(",\"col\":");
+        out.push_str(&site.col.to_string());
+        out.push_str(",\"start\":");
+        out.push_str(&site.start.to_string());
+        out.push_str(",\"end\":");
+        out.push_str(&site.end.to_string());
+        out.push_str(",\"original\":");
+        push_json_string(&mut out, &site.original);
+        out.push_str(",\"replacement\":");
+        push_json_string(&mut out, &site.replacement);
+        out.push_str(",\"enclosing_fn\":");
+        match &site.enclosing_fn {
+            Some(name) => push_json_string(&mut out, name),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push_str("],\"errors\":[");
+    for (i, err) in report.errors.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"line\":");
+        out.push_str(&err.line.to_string());
+        out.push_str(",\"raw\":");
+        push_json_string(&mut out, &err.raw);
+        out.push_str(",\"reason\":");
+        push_json_string(&mut out, &err.reason);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}

@@ -1,0 +1,242 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unit tests for `stack/mutants` Phase 1 discovery, skip zones, suppressions, patching, and JSON.
+
+use crate::{apply_patch, scan, scan_file, should_skip_path, to_json, Family, ScanOptions};
+
+#[test]
+fn discovers_three_tier1_families_and_enclosing_fn() {
+    let src = "\
+fn check(a: usize, b: usize) -> bool {
+    let ok = a < b && b >= 1;
+    ok || a == b
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert!(!report.truncated_depth);
+    assert_eq!(report.suppressed, 0);
+    assert_eq!(report.sites.len(), 5);
+
+    let pairs: Vec<(Family, &str, &str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.family, s.original.as_str(), s.replacement.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (Family::Boundary, "<", "<=", Some("check")),
+            (Family::CondNeg, "&&", "||", Some("check")),
+            (Family::Boundary, ">=", ">", Some("check")),
+            (Family::CondNeg, "||", "&&", Some("check")),
+            (Family::EqNeg, "==", "!=", Some("check")),
+        ]
+    );
+}
+
+#[test]
+fn skips_comments_strings_chars_and_raw_strings() {
+    let src = r##"
+fn safe_literals(x: usize) -> bool {
+    // a < b && c == d
+    /* outer /* x <= 1 */ y != 2 */
+    let _s = "x < 10 && y == 2";
+    let _b = b"a >= b";
+    let _r = r#"a < b || c != d"#;
+    let _c = '<';
+    let _bc = b'>';
+    let _e = '\'';
+    let _m = include_str!("foo.txt");
+    let _n = include_bytes!("bar.bin");
+    x != 0
+}
+"##;
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].family, Family::EqNeg);
+    assert_eq!(report.sites[0].original, "!=");
+    assert_eq!(report.sites[0].replacement, "==");
+}
+
+#[test]
+fn skips_generics_lifetimes_shifts_closures_and_double_borrows() {
+    let src = "\
+fn tricky<'a>(x: &'a usize, items: Vec<usize>) -> bool {
+    let _v: Vec<usize> = Vec::new();
+    let _s = items.len() << 1;
+    let _r = items.len() >> 1;
+    let _f = || 1 == 2;
+    let _d = &&x;
+    let _t = x.to_string().parse::<usize>();
+    *x > 0
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.sites.len(), 2);
+    assert_eq!(report.sites[0].original, "==");
+    assert_eq!(report.sites[1].original, ">");
+}
+
+#[test]
+fn skips_declarations_and_cfg_test_items() {
+    let src = "\
+use core::cmp::Ordering;
+const LIMIT: bool = 1 < 2;
+static FLAG: bool = 3 == 4;
+struct Pair { a: usize, b: usize }
+extern \"C\" {
+    fn ext_check(x: usize) -> bool;
+}
+
+const fn helper(x: usize) -> bool {
+    x <= 5
+}
+
+#[cfg(test)]
+fn skipped_test() {
+    let _ = 1 < 2 && 3 == 4; // mutants: ignore boundary:
+}
+
+#[cfg( test )]
+mod tests {
+    fn inside_mod() -> bool {
+        9 > 0
+    }
+}
+
+fn live(x: usize) -> bool {
+    match x {
+        v if v < 3 => v == 2,
+        _ => {
+            if x >= 10 {
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("<=", Some("helper")),
+            ("==", Some("live")),
+            (">=", Some("live")),
+        ]
+    );
+}
+
+#[test]
+fn file_level_cfg_test_skips_everything() {
+    let src = "\
+#![cfg(test)]
+fn f(x: usize) -> bool {
+    x < 10
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.sites.is_empty());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.suppressed, 0);
+}
+
+#[test]
+fn inline_suppression_honors_family_and_rejects_empty_reason() {
+    let src = "\
+fn f(a: usize, b: usize) -> bool {
+    let x = a < b && a == b; // mutants: ignore boundary: invariant enforced by caller
+    let y = a > b; // mutants: ignore boundary:
+    let z = a <= b; // mutants: ignore bogus: not a family
+    let w = a != b; // mutants: ignore all: equivalent guard
+    x || y || z || w
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert_eq!(report.suppressed, 2);
+    assert_eq!(report.errors.len(), 2);
+    assert_eq!(report.errors[0].line, 3);
+    assert_eq!(report.errors[0].reason, "empty suppression reason");
+    assert_eq!(report.errors[1].line, 4);
+    assert!(report.errors[1].reason.contains("unknown mutator family"));
+    // Line 2 keeps `&&` and `==`; line 3 keeps `>` (empty reason); line 4 keeps `<=` (unknown family); line 5 suppressed.
+    let kept: Vec<(usize, &str)> = report.sites.iter().map(|s| (s.line, s.original.as_str())).collect();
+    assert_eq!(
+        kept,
+        vec![(2, "&&"), (2, "=="), (3, ">"), (4, "<="), (6, "||"), (6, "||"), (6, "||")]
+    );
+}
+
+#[test]
+fn skip_path_filters_contract_folders_only() {
+    assert!(should_skip_path("stack/crypto/specs/aes.antt", false));
+    assert!(should_skip_path("lemmas/list.antt", false));
+    assert!(should_skip_path("rattle\\library\\proofs\\a.antt", false));
+    assert!(!should_skip_path("stack/crypto/specs/aes.antt", true));
+    assert!(!should_skip_path("stack/inspects/src/lib.rt", false));
+
+    let src = "fn f(x: usize) -> bool { x < 1 }";
+    assert!(scan_file("stack/foo/proofs/a.rt", src, &ScanOptions::default()).sites.is_empty());
+    let mut opts = ScanOptions::default();
+    opts.include_contracts = true;
+    assert_eq!(scan_file("stack/foo/proofs/a.rt", src, &opts).sites.len(), 1);
+}
+
+#[test]
+fn max_depth_stops_safely() {
+    let mut src = String::from("fn deep(x: usize) -> bool { ");
+    for _ in 0..20 {
+        src.push('(');
+    }
+    src.push_str("x < 1");
+    for _ in 0..20 {
+        src.push(')');
+    }
+    src.push_str(" }");
+
+    let mut opts = ScanOptions::default();
+    opts.max_depth = 8;
+    let report = scan(&src, &opts);
+    assert!(report.truncated_depth);
+    assert!(report.sites.is_empty());
+}
+
+#[test]
+fn apply_patch_and_json_roundtrip() {
+    let src = "fn f(x: usize) -> bool {\n    let _s = \"a\\tb\";\n    x < 10\n}\n";
+    let report = scan(src, &ScanOptions::default());
+    assert_eq!(report.sites.len(), 1);
+    let patched = apply_patch(src, &report.sites[0]).unwrap();
+    assert_eq!(patched, "fn f(x: usize) -> bool {\n    let _s = \"a\\tb\";\n    x <= 10\n}\n");
+    assert!(apply_patch("fn f() {}", &report.sites[0]).is_err());
+    // Same byte length as `src`, but original operator differs at `site.start..site.end`.
+    assert!(apply_patch("fn f(x: usize) -> bool {\n    let _s = \"a\\tb\";\n    x > 10\n}\n", &report.sites[0]).is_err());
+
+    let json = to_json(&report);
+    assert!(json.starts_with("{\"schema_version\":1,\"suppressed\":0,\"truncated_depth\":false,\"sites\":["));
+    assert!(json.contains("\"family\":\"boundary\""));
+    assert!(json.contains("\"original\":\"<\""));
+    assert!(json.contains("\"replacement\":\"<=\""));
+    assert!(json.contains("\"enclosing_fn\":\"f\""));
+    assert!(json.ends_with("],\"errors\":[]}"));
+}
+
+#[test]
+fn json_escapes_control_chars_and_quotes() {
+    let src = "fn f(x: usize) -> bool { x < 1 // mutants: ignore \"bad\tword\":\n}\n";
+    let report = scan(src, &ScanOptions::default());
+    assert_eq!(report.errors.len(), 1);
+    let json = to_json(&report);
+    assert!(json.contains("\\\"bad\\tword\\\""));
+}

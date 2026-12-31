@@ -1,0 +1,1280 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Syntax-aware tokenizer, skip-zone tracker, and Tier 1 mutant emitter for `stack/mutants`.
+
+use crate::{Family, MutantSite, ScanOptions, ScanReport, SuppressionError};
+
+/// Token class preserved by the byte-aligned lexer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TokKind {
+    Ident(String),
+    Literal,
+    Lifetime,
+    Attr { inner: bool, cfg_test: bool },
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    EqEq,
+    Ne,
+    AndAnd,
+    OrOr,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Semi,
+    Comma,
+    Colon,
+    ColonColon,
+    FatArrow,
+    Bang,
+    Eq,
+    Question,
+    Other,
+}
+
+/// One lexed token with exact byte span and 1-based location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Token {
+    kind: TokKind,
+    start: usize,
+    end: usize,
+    line: usize,
+    col: usize,
+}
+
+/// Parsed `// mutants: ignore ...` comment captured beside token order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Directive {
+    line: usize,
+    token_pos: usize,
+    raw: String,
+    result: Result<Option<Family>, String>,
+}
+
+/// Kind of open brace frame on the parser stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BraceKind {
+    FnBody,
+    Block,
+    Match,
+    MatchArmBlock,
+    TypeDef,
+    ExternBlock,
+    DeclSkip,
+    Module,
+}
+
+/// Active brace frame tracked during discovery.
+#[derive(Clone, Debug)]
+struct BraceFrame {
+    kind: BraceKind,
+    enclosing_fn: Option<String>,
+    in_pattern: bool,
+    paren_base: usize,
+    bracket_base: usize,
+}
+
+/// Active `#[cfg(test)]` skip span measured relative to its starting delimiter depths.
+#[derive(Clone, Copy, Debug)]
+struct SkipItem {
+    brace_base: usize,
+    paren_base: usize,
+    bracket_base: usize,
+    is_item: bool,
+}
+
+/// Returns true when `b` can start an ASCII identifier.
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+/// Returns true when `b` can continue an ASCII identifier.
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Advances `(line, col)` over one byte slice while counting UTF-8 scalar columns.
+fn advance_pos(bytes: &[u8], from: usize, to: usize, line: &mut usize, col: &mut usize) {
+    let mut i = from;
+    while i < to {
+        if bytes[i] == b'\n' {
+            *line += 1;
+            *col = 1;
+        } else if (bytes[i] & 0xC0) != 0x80 {
+            *col += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Returns true when an attribute's inner text contains a `cfg(test)` condition.
+fn is_cfg_test_attr(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"cfg" {
+            let prev_ok = i == 0 || !is_ident_cont(bytes[i - 1]);
+            if prev_ok {
+                let mut j = i + 3;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j + 4 <= bytes.len() && &bytes[j..j + 4] == b"test" {
+                        let mut k = j + 4;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b')' {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parses a `//` comment line if it starts with `mutants:`.
+fn parse_directive(comment: &str, line: usize, token_pos: usize) -> Option<Directive> {
+    let trimmed = comment.trim_start();
+    let rest = trimmed.strip_prefix("mutants:")?;
+    let raw = trimmed.trim_end().to_string();
+    let after_kw = rest.trim_start();
+    let Some(after_ignore) = after_kw.strip_prefix("ignore") else {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err("expected 'ignore FAMILY: REASON' after 'mutants:'".to_string()),
+        });
+    };
+    if let Some(first) = after_ignore.chars().next() {
+        if !first.is_ascii_whitespace() && first != ':' {
+            return Some(Directive {
+                line,
+                token_pos,
+                raw,
+                result: Err("expected whitespace or ':' after 'ignore'".to_string()),
+            });
+        }
+    }
+    let body = after_ignore.trim_start();
+    let Some(colon) = body.find(':') else {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err("missing ': REASON' in mutants ignore directive".to_string()),
+        });
+    };
+    let family_text = body[..colon].trim();
+    let reason = body[colon + 1..].trim();
+    if family_text.is_empty() {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err("missing mutator family in mutants ignore directive".to_string()),
+        });
+    }
+    if reason.is_empty() {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err("empty suppression reason".to_string()),
+        });
+    }
+    if family_text == "all" {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Ok(None),
+        });
+    }
+    match Family::from_name(family_text) {
+        Some(family) => Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Ok(Some(family)),
+        }),
+        None => Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err(format!("unknown mutator family '{family_text}'")),
+        }),
+    }
+}
+
+/// Scans past a normal quoted string starting at the opening `"`.
+fn scan_quoted(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Scans past a raw string whose opening `"` sits at `quote` with `hashes` leading `#`.
+fn scan_raw_string(bytes: &[u8], quote: usize, hashes: usize) -> usize {
+    let mut i = quote + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0;
+            while matched < hashes && i + 1 + matched < bytes.len() && bytes[i + 1 + matched] == b'#' {
+                matched += 1;
+            }
+            if matched == hashes {
+                return i + 1 + hashes;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Scans past a nested block comment starting at `/*`.
+fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i + 1 < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth > 0 {
+        bytes.len()
+    } else {
+        i
+    }
+}
+
+/// Scans past a `#[...]` or `#![...]` attribute starting at `#`.
+fn scan_attr(bytes: &[u8], start: usize, inner: bool) -> usize {
+    let mut i = start + if inner { 3 } else { 2 };
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i = scan_block_comment(bytes, i);
+        } else if bytes[i] == b'"' {
+            i = scan_quoted(bytes, i);
+        } else if bytes[i] == b'[' {
+            depth += 1;
+            i += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Returns the end offset if `start` begins a char literal (`'a'`, `'\n'`, `'\u{..}'`).
+fn try_scan_char(bytes: &[u8], start: usize) -> Option<usize> {
+    if start + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[start + 1] == b'\\' {
+        let mut j = start + 2;
+        while j < bytes.len() && j <= start + 12 {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            if bytes[j] == b'\n' {
+                return None;
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let first = bytes[start + 1];
+    if first == b'\'' || first == b'\n' {
+        return None;
+    }
+    let char_len = if (first & 0x80) == 0 {
+        1
+    } else if (first & 0xE0) == 0xC0 {
+        2
+    } else if (first & 0xF0) == 0xE0 {
+        3
+    } else {
+        4
+    };
+    let close = start + 1 + char_len;
+    if close < bytes.len() && bytes[close] == b'\'' {
+        Some(close + 1)
+    } else {
+        None
+    }
+}
+
+/// Lexes `source` into byte-aligned tokens and inline suppression directives.
+fn lex(source: &str) -> (Vec<Token>, Vec<Directive>) {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut directives = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            advance_pos(bytes, start, i, &mut line, &mut col);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            let comment_line = line;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            let comment = &source[start + 2..i];
+            if let Some(dir) = parse_directive(comment, comment_line, tokens.len()) {
+                directives.push(dir);
+            }
+            advance_pos(bytes, start, i, &mut line, &mut col);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let end = scan_block_comment(bytes, i);
+            advance_pos(bytes, i, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let start = i;
+            let tok_line = line;
+            let tok_col = col;
+            let end = scan_attr(bytes, i, false);
+            let cfg_test = is_cfg_test_attr(&source[start..end]);
+            tokens.push(Token {
+                kind: TokKind::Attr { inner: false, cfg_test },
+                start,
+                end,
+                line: tok_line,
+                col: tok_col,
+            });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b == b'#' && i + 2 < bytes.len() && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            let start = i;
+            let tok_line = line;
+            let tok_col = col;
+            let end = scan_attr(bytes, i, true);
+            let cfg_test = is_cfg_test_attr(&source[start..end]);
+            tokens.push(Token {
+                kind: TokKind::Attr { inner: true, cfg_test },
+                start,
+                end,
+                line: tok_line,
+                col: tok_col,
+            });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        // Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#.
+        if b == b'r' || ((b == b'b' || b == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r') {
+            let start = i;
+            let mut j = if b == b'r' { i + 1 } else { i + 2 };
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let end = scan_raw_string(bytes, j, hashes);
+                tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+                advance_pos(bytes, start, end, &mut line, &mut col);
+                i = end;
+                continue;
+            }
+        }
+        // Byte/C string or byte char literal.
+        if (b == b'b' || b == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            let start = i;
+            let end = scan_quoted(bytes, i + 1);
+            tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if let Some(end) = try_scan_char(bytes, i + 1) {
+                let start = i;
+                tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+                advance_pos(bytes, start, end, &mut line, &mut col);
+                i = end;
+                continue;
+            }
+        }
+        if b == b'"' {
+            let start = i;
+            let end = scan_quoted(bytes, i);
+            tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(end) = try_scan_char(bytes, i) {
+                let start = i;
+                tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+                advance_pos(bytes, start, end, &mut line, &mut col);
+                i = end;
+                continue;
+            }
+            if i + 1 < bytes.len() && is_ident_start(bytes[i + 1]) {
+                let start = i;
+                let mut end = i + 2;
+                while end < bytes.len() && is_ident_cont(bytes[end]) {
+                    end += 1;
+                }
+                tokens.push(Token { kind: TokKind::Lifetime, start, end, line, col });
+                advance_pos(bytes, start, end, &mut line, &mut col);
+                i = end;
+                continue;
+            }
+        }
+        if is_ident_start(b) {
+            let start = i;
+            let mut end = i + 1;
+            while end < bytes.len() && is_ident_cont(bytes[end]) {
+                end += 1;
+            }
+            let text = source[start..end].to_string();
+            tokens.push(Token { kind: TokKind::Ident(text), start, end, line, col });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            let mut end = i + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'.') {
+                if bytes[end] == b'.' && end + 1 < bytes.len() && bytes[end + 1] == b'.' {
+                    break;
+                }
+                end += 1;
+            }
+            tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+
+        // Greedy multi-character punctuation.
+        let rest = &bytes[i..];
+        let (kind, len) = if rest.starts_with(b"<<=") || rest.starts_with(b">>=") || rest.starts_with(b"..=") {
+            (TokKind::Other, 3)
+        } else if rest.starts_with(b"==") {
+            if rest.len() >= 3 && rest[2] == b'=' {
+                (TokKind::Other, 3)
+            } else {
+                (TokKind::EqEq, 2)
+            }
+        } else if rest.starts_with(b"!=") {
+            if rest.len() >= 3 && rest[2] == b'=' {
+                (TokKind::Other, 3)
+            } else {
+                (TokKind::Ne, 2)
+            }
+        } else if rest.starts_with(b"<=") {
+            (TokKind::Le, 2)
+        } else if rest.starts_with(b">=") {
+            (TokKind::Ge, 2)
+        } else if rest.starts_with(b"&&") {
+            (TokKind::AndAnd, 2)
+        } else if rest.starts_with(b"||") {
+            (TokKind::OrOr, 2)
+        } else if rest.starts_with(b"<<") || rest.starts_with(b">>") || rest.starts_with(b"->") || rest.starts_with(b"..") {
+            (TokKind::Other, 2)
+        } else if rest.starts_with(b"=>") {
+            (TokKind::FatArrow, 2)
+        } else if rest.starts_with(b"::") {
+            (TokKind::ColonColon, 2)
+        } else if rest.starts_with(b"+=")
+            || rest.starts_with(b"-=")
+            || rest.starts_with(b"*=")
+            || rest.starts_with(b"/=")
+            || rest.starts_with(b"%=")
+            || rest.starts_with(b"&=")
+            || rest.starts_with(b"|=")
+            || rest.starts_with(b"^=")
+        {
+            (TokKind::Other, 2)
+        } else {
+            let single = match b {
+                b'<' => TokKind::Lt,
+                b'>' => TokKind::Gt,
+                b'{' => TokKind::LBrace,
+                b'}' => TokKind::RBrace,
+                b'(' => TokKind::LParen,
+                b')' => TokKind::RParen,
+                b'[' => TokKind::LBracket,
+                b']' => TokKind::RBracket,
+                b';' => TokKind::Semi,
+                b',' => TokKind::Comma,
+                b':' => TokKind::Colon,
+                b'!' => TokKind::Bang,
+                b'=' => TokKind::Eq,
+                b'?' => TokKind::Question,
+                _ => TokKind::Other,
+            };
+            let step = if (b & 0x80) == 0 {
+                1
+            } else if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else {
+                4
+            };
+            (single, step.min(bytes.len() - i))
+        };
+        tokens.push(Token { kind, start: i, end: i + len, line, col });
+        advance_pos(bytes, i, i + len, &mut line, &mut col);
+        i += len;
+    }
+
+    (tokens, directives)
+}
+
+/// Returns true when a token can end an expression, distinguishing binary operators from prefix forms.
+fn can_end_expr(kind: &TokKind) -> bool {
+    match kind {
+        TokKind::Literal | TokKind::RParen | TokKind::RBracket | TokKind::RBrace | TokKind::Question => true,
+        TokKind::Ident(word) => !matches!(
+            word.as_str(),
+            "let"
+                | "return"
+                | "if"
+                | "else"
+                | "while"
+                | "for"
+                | "in"
+                | "match"
+                | "loop"
+                | "as"
+                | "ref"
+                | "mut"
+                | "move"
+                | "break"
+                | "continue"
+                | "where"
+                | "pub"
+                | "fn"
+        ),
+        _ => false,
+    }
+}
+
+/// Returns true when `options` enables `family`.
+fn family_enabled(options: &ScanOptions, family: Family) -> bool {
+    match family {
+        Family::Boundary => options.enable_boundary,
+        Family::CondNeg => options.enable_cond_neg,
+        Family::EqNeg => options.enable_eq_neg,
+    }
+}
+
+/// Returns `(family, original, replacement)` for a candidate Tier 1 operator token.
+fn mutation_for(tok: &Token, bytes: &[u8], prev: Option<&Token>, next: Option<&Token>) -> Option<(Family, &'static str, &'static str)> {
+    let prev_tok = prev?;
+    if !can_end_expr(&prev_tok.kind) {
+        return None;
+    }
+    match tok.kind {
+        TokKind::Le => Some((Family::Boundary, "<=", "<")),
+        TokKind::Ge => Some((Family::Boundary, ">=", ">")),
+        TokKind::EqEq => Some((Family::EqNeg, "==", "!=")),
+        TokKind::Ne => Some((Family::EqNeg, "!=", "==")),
+        TokKind::AndAnd => Some((Family::CondNeg, "&&", "||")),
+        TokKind::OrOr => Some((Family::CondNeg, "||", "&&")),
+        TokKind::Lt | TokKind::Gt => {
+            if matches!(prev_tok.kind, TokKind::ColonColon) {
+                return None;
+            }
+            if matches!(next.map(|t| &t.kind), Some(TokKind::Lifetime)) {
+                return None;
+            }
+            let space_before = tok.start > 0 && bytes[tok.start - 1].is_ascii_whitespace();
+            let space_after = tok.end < bytes.len() && bytes[tok.end].is_ascii_whitespace();
+            if !space_before || !space_after {
+                return None;
+            }
+            if tok.kind == TokKind::Lt {
+                Some((Family::Boundary, "<", "<="))
+            } else {
+                Some((Family::Boundary, ">", ">="))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Scans `source` for Tier 1 mutations while respecting skip zones and inline suppressions.
+pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
+    let mut report = ScanReport {
+        sites: Vec::new(),
+        errors: Vec::new(),
+        suppressed: 0,
+        truncated_depth: false,
+    };
+    let bytes = source.as_bytes();
+    let (tokens, directives) = lex(source);
+
+    // `#![cfg(test)]` skips the entire file.
+    for tok in &tokens {
+        if let TokKind::Attr { inner: true, cfg_test: true } = tok.kind {
+            return report;
+        }
+    }
+
+    // Track which tokens lie outside skipped zones so directives inside skipped items stay quiet.
+    let mut active_tokens = vec![true; tokens.len()];
+    let mut frames: Vec<BraceFrame> = Vec::new();
+    let mut skip_item: Option<SkipItem> = None;
+    let mut pending_cfg_test = false;
+    let mut in_fn_sig = false;
+    let mut fn_sig_paren = 0usize;
+    let mut fn_sig_bracket = 0usize;
+    let mut pending_fn_name: Option<String> = None;
+    let mut expect_fn_name = false;
+    let mut in_decl_header = false;
+    let mut in_decl_semi = false;
+    let mut decl_brace_base = 0usize;
+    let mut decl_paren_base = 0usize;
+    let mut decl_bracket_base = 0usize;
+    let mut pending_extern = false;
+    let mut pending_type_def = false;
+    let mut pending_module = false;
+    let mut pending_match = false;
+    let mut pending_match_arm_block = false;
+    let mut in_let_stmt = false;
+    let mut in_let_type = false;
+    let mut let_paren_base = 0usize;
+    let mut let_bracket_base = 0usize;
+    let mut in_where = false;
+    let mut skip_macro_depth: Option<(usize, usize, usize)> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut idx = 0usize;
+
+    let mut suppressed_lines: Vec<(usize, Option<Family>)> = Vec::new();
+
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let depth = frames.len() + paren_depth + bracket_depth;
+        if depth > options.max_depth {
+            report.truncated_depth = true;
+            break;
+        }
+
+        // Skip `include_str!(...)` and `include_bytes!(...)` payloads.
+        if let Some((b_base, p_base, k_base)) = skip_macro_depth {
+            active_tokens[idx] = false;
+            match tok.kind {
+                TokKind::LBrace => frames.push(BraceFrame {
+                    kind: BraceKind::DeclSkip,
+                    enclosing_fn: None,
+                    in_pattern: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                }),
+                TokKind::RBrace => {
+                    frames.pop();
+                }
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+            if frames.len() == b_base && paren_depth == p_base && bracket_depth == k_base {
+                skip_macro_depth = None;
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Skip `#[cfg(test)]` items, match arms, struct fields, or enum variants.
+        if let Some(sk) = skip_item {
+            active_tokens[idx] = false;
+            let at_base = frames.len() == sk.brace_base
+                && paren_depth == sk.paren_base
+                && bracket_depth == sk.bracket_base;
+            match tok.kind {
+                TokKind::LBrace => {
+                    frames.push(BraceFrame {
+                        kind: BraceKind::DeclSkip,
+                        enclosing_fn: None,
+                        in_pattern: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RBrace => {
+                    if at_base && !sk.is_item {
+                        skip_item = None;
+                        // Fall through so the parent closing brace is handled normally.
+                    } else {
+                        frames.pop();
+                        if frames.len() == sk.brace_base && paren_depth == sk.paren_base && bracket_depth == sk.bracket_base {
+                            skip_item = None;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::LParen => {
+                    paren_depth += 1;
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RParen => {
+                    if at_base && !sk.is_item {
+                        skip_item = None;
+                    } else {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::LBracket => {
+                    bracket_depth += 1;
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RBracket => {
+                    if at_base && !sk.is_item {
+                        skip_item = None;
+                    } else {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::Semi if at_base && sk.is_item => {
+                    skip_item = None;
+                    idx += 1;
+                    continue;
+                }
+                TokKind::Comma if at_base && !sk.is_item => {
+                    skip_item = None;
+                    idx += 1;
+                    continue;
+                }
+                _ => {
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Handle attributes (`#[cfg(test)]` marks the following construct skipped).
+        if let TokKind::Attr { inner, cfg_test } = tok.kind {
+            active_tokens[idx] = false;
+            if !inner && cfg_test {
+                pending_cfg_test = true;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if pending_cfg_test {
+            let is_item = match &tok.kind {
+                TokKind::Ident(word) => matches!(
+                    word.as_str(),
+                    "pub" | "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "mod" | "use" | "const" | "static" | "type" | "extern" | "unsafe" | "async"
+                ),
+                _ => false,
+            };
+            pending_cfg_test = false;
+            skip_item = Some(SkipItem {
+                brace_base: frames.len(),
+                paren_base: paren_depth,
+                bracket_base: bracket_depth,
+                is_item,
+            });
+            continue;
+        }
+
+        // Inside skipped brace frames (`extern { ... }`, `struct { ... }`, `enum { ... }`, `union { ... }`).
+        let top_kind = frames.last().map(|f| f.kind);
+        if matches!(top_kind, Some(BraceKind::ExternBlock | BraceKind::TypeDef | BraceKind::DeclSkip)) {
+            active_tokens[idx] = false;
+            match tok.kind {
+                TokKind::LBrace => frames.push(BraceFrame {
+                    kind: BraceKind::DeclSkip,
+                    enclosing_fn: None,
+                    in_pattern: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                }),
+                TokKind::RBrace => {
+                    frames.pop();
+                }
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Check `include_str!(...)` and `include_bytes!(...)`.
+        if let TokKind::Ident(word) = &tok.kind {
+            if (word == "include_str" || word == "include_bytes")
+                && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokKind::Bang))
+                && matches!(
+                    tokens.get(idx + 2).map(|t| &t.kind),
+                    Some(TokKind::LParen | TokKind::LBracket | TokKind::LBrace)
+                )
+            {
+                active_tokens[idx] = false;
+                active_tokens[idx + 1] = false;
+                skip_macro_depth = Some((frames.len(), paren_depth, bracket_depth));
+                idx += 2;
+                continue;
+            }
+        }
+
+        // Handle declaration statements skipped up to `;` (`use`, `type`, `const`, `static`).
+        if in_decl_semi {
+            active_tokens[idx] = false;
+            match tok.kind {
+                TokKind::LBrace => frames.push(BraceFrame {
+                    kind: BraceKind::DeclSkip,
+                    enclosing_fn: None,
+                    in_pattern: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                }),
+                TokKind::RBrace => {
+                    frames.pop();
+                }
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokKind::Semi
+                    if frames.len() == decl_brace_base
+                        && paren_depth == decl_paren_base
+                        && bracket_depth == decl_bracket_base =>
+                {
+                    in_decl_semi = false;
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Track `fn` signatures up to `{` or `;`.
+        if in_fn_sig {
+            active_tokens[idx] = false;
+            if expect_fn_name {
+                if let TokKind::Ident(name) = &tok.kind {
+                    pending_fn_name = Some(name.clone());
+                }
+                expect_fn_name = false;
+            }
+            match tok.kind {
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokKind::LBrace if paren_depth == fn_sig_paren && bracket_depth == fn_sig_bracket => {
+                    in_fn_sig = false;
+                    let name = pending_fn_name.take();
+                    frames.push(BraceFrame {
+                        kind: BraceKind::FnBody,
+                        enclosing_fn: name,
+                        in_pattern: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                }
+                TokKind::Semi if paren_depth == fn_sig_paren && bracket_depth == fn_sig_bracket => {
+                    in_fn_sig = false;
+                    pending_fn_name = None;
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Track `trait`/`impl` headers and `where` clauses up to `{` or `;`.
+        if in_decl_header || in_where {
+            active_tokens[idx] = false;
+            match tok.kind {
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokKind::LBrace if paren_depth == decl_paren_base && bracket_depth == decl_bracket_base => {
+                    in_decl_header = false;
+                    in_where = false;
+                    let inherited = frames.last().and_then(|f| f.enclosing_fn.clone());
+                    frames.push(BraceFrame {
+                        kind: BraceKind::Module,
+                        enclosing_fn: inherited,
+                        in_pattern: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                }
+                TokKind::Semi if paren_depth == decl_paren_base && bracket_depth == decl_bracket_base => {
+                    in_decl_header = false;
+                    in_where = false;
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Track `let` type annotations between `:` and `=` or `;`.
+        if in_let_type {
+            active_tokens[idx] = false;
+            match tok.kind {
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokKind::Eq if paren_depth == let_paren_base && bracket_depth == let_bracket_base => {
+                    in_let_type = false;
+                    in_let_stmt = false;
+                }
+                TokKind::Semi if paren_depth == let_paren_base && bracket_depth == let_bracket_base => {
+                    in_let_type = false;
+                    in_let_stmt = false;
+                }
+                TokKind::LBrace if paren_depth == let_paren_base && bracket_depth == let_bracket_base => {
+                    in_let_type = false;
+                    in_let_stmt = false;
+                    let inherited = frames.last().and_then(|f| f.enclosing_fn.clone());
+                    frames.push(BraceFrame {
+                        kind: BraceKind::Block,
+                        enclosing_fn: inherited,
+                        in_pattern: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        let prev = if idx > 0 { Some(&tokens[idx - 1]) } else { None };
+        let next = tokens.get(idx + 1);
+
+        // Recognize declaration keywords.
+        if let TokKind::Ident(word) = &tok.kind {
+            if pending_extern && word == "fn" {
+                pending_extern = false;
+            }
+            if word == "fn" {
+                if matches!(next.map(|t| &t.kind), Some(TokKind::Ident(_))) {
+                    in_fn_sig = true;
+                    fn_sig_paren = paren_depth;
+                    fn_sig_bracket = bracket_depth;
+                    expect_fn_name = true;
+                    active_tokens[idx] = false;
+                    idx += 1;
+                    continue;
+                }
+            } else if word == "use" || word == "type" || word == "static" {
+                in_decl_semi = true;
+                decl_brace_base = frames.len();
+                decl_paren_base = paren_depth;
+                decl_bracket_base = bracket_depth;
+                active_tokens[idx] = false;
+                idx += 1;
+                continue;
+            } else if word == "const" {
+                let next_is_fn = matches!(next.map(|t| &t.kind), Some(TokKind::Ident(n)) if n == "fn" || n == "unsafe");
+                if !next_is_fn {
+                    in_decl_semi = true;
+                    decl_brace_base = frames.len();
+                    decl_paren_base = paren_depth;
+                    decl_bracket_base = bracket_depth;
+                    active_tokens[idx] = false;
+                    idx += 1;
+                    continue;
+                }
+            } else if word == "struct" || word == "enum" || word == "union" {
+                pending_type_def = true;
+                active_tokens[idx] = false;
+                idx += 1;
+                continue;
+            } else if word == "trait" || word == "impl" {
+                in_decl_header = true;
+                decl_paren_base = paren_depth;
+                decl_bracket_base = bracket_depth;
+                active_tokens[idx] = false;
+                idx += 1;
+                continue;
+            } else if word == "extern" {
+                pending_extern = true;
+                active_tokens[idx] = false;
+                idx += 1;
+                continue;
+            } else if word == "mod" {
+                pending_module = true;
+                active_tokens[idx] = false;
+                idx += 1;
+                continue;
+            } else if word == "where" {
+                in_where = true;
+                decl_paren_base = paren_depth;
+                decl_bracket_base = bracket_depth;
+                active_tokens[idx] = false;
+                idx += 1;
+                continue;
+            } else if word == "match" {
+                pending_match = true;
+            } else if word == "let" {
+                let is_cond_let = matches!(
+                    prev.map(|t| &t.kind),
+                    Some(TokKind::Ident(w)) if w == "if" || w == "while"
+                ) || matches!(prev.map(|t| &t.kind), Some(TokKind::AndAnd));
+                if !is_cond_let {
+                    in_let_stmt = true;
+                    let_paren_base = paren_depth;
+                    let_bracket_base = bracket_depth;
+                }
+            }
+        }
+
+        // Update delimiters and pending frame kinds.
+        match tok.kind {
+            TokKind::Colon if in_let_stmt && paren_depth == let_paren_base && bracket_depth == let_bracket_base => {
+                in_let_type = true;
+                active_tokens[idx] = false;
+                idx += 1;
+                continue;
+            }
+            TokKind::Eq if in_let_stmt && paren_depth == let_paren_base && bracket_depth == let_bracket_base => {
+                in_let_stmt = false;
+            }
+            TokKind::Semi => {
+                if pending_type_def || pending_module || pending_extern {
+                    pending_type_def = false;
+                    pending_module = false;
+                    pending_extern = false;
+                }
+                in_let_stmt = false;
+                pending_match = false;
+                pending_match_arm_block = false;
+            }
+            TokKind::FatArrow => {
+                if let Some(frame) = frames.last_mut() {
+                    if frame.kind == BraceKind::Match
+                        && paren_depth == frame.paren_base
+                        && bracket_depth == frame.bracket_base
+                    {
+                        frame.in_pattern = false;
+                        pending_match_arm_block = true;
+                    }
+                }
+            }
+            TokKind::Comma => {
+                pending_match_arm_block = false;
+                if let Some(frame) = frames.last_mut() {
+                    if frame.kind == BraceKind::Match
+                        && paren_depth == frame.paren_base
+                        && bracket_depth == frame.bracket_base
+                    {
+                        frame.in_pattern = true;
+                    }
+                }
+            }
+            TokKind::LParen => {
+                paren_depth += 1;
+                pending_match_arm_block = false;
+            }
+            TokKind::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            TokKind::LBracket => {
+                bracket_depth += 1;
+                pending_match_arm_block = false;
+            }
+            TokKind::RBracket => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+            }
+            TokKind::LBrace => {
+                let inherited = frames.last().and_then(|f| f.enclosing_fn.clone());
+                let kind = if pending_extern {
+                    pending_extern = false;
+                    BraceKind::ExternBlock
+                } else if pending_type_def {
+                    pending_type_def = false;
+                    BraceKind::TypeDef
+                } else if pending_module {
+                    pending_module = false;
+                    BraceKind::Module
+                } else if pending_match {
+                    pending_match = false;
+                    BraceKind::Match
+                } else if pending_match_arm_block {
+                    pending_match_arm_block = false;
+                    BraceKind::MatchArmBlock
+                } else {
+                    BraceKind::Block
+                };
+                if matches!(kind, BraceKind::ExternBlock | BraceKind::TypeDef) {
+                    active_tokens[idx] = false;
+                }
+                frames.push(BraceFrame {
+                    kind,
+                    enclosing_fn: inherited,
+                    in_pattern: kind == BraceKind::Match,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                });
+                idx += 1;
+                continue;
+            }
+            TokKind::RBrace => {
+                if let Some(popped) = frames.pop() {
+                    if popped.kind == BraceKind::MatchArmBlock {
+                        if let Some(parent) = frames.last_mut() {
+                            if parent.kind == BraceKind::Match {
+                                parent.in_pattern = true;
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+            _ => {
+                if pending_match_arm_block {
+                    pending_match_arm_block = false;
+                }
+                if pending_extern && !matches!(tok.kind, TokKind::Literal) {
+                    pending_extern = false;
+                }
+            }
+        }
+
+        // Only emit mutations inside an `fn` body and outside `match`-arm patterns.
+        let enclosing_fn = frames.last().and_then(|f| f.enclosing_fn.clone());
+        let in_match_pattern = matches!(
+            frames.last(),
+            Some(f) if f.kind == BraceKind::Match
+                && f.in_pattern
+                && paren_depth == f.paren_base
+                && bracket_depth == f.bracket_base
+        );
+        if enclosing_fn.is_some() && !in_match_pattern && !pending_type_def {
+            if let Some((family, original, replacement)) = mutation_for(tok, bytes, prev, next) {
+                if family_enabled(options, family) {
+                    // Defer directive validation until after active_tokens is finalized below.
+                    let id = format!("{}:{}:{}:{}", family.as_str(), tok.line, tok.col, tok.start);
+                    report.sites.push(MutantSite {
+                        id,
+                        family,
+                        line: tok.line,
+                        col: tok.col,
+                        start: tok.start,
+                        end: tok.end,
+                        original: original.to_string(),
+                        replacement: replacement.to_string(),
+                        enclosing_fn,
+                    });
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    // Validate inline directives outside skipped zones and apply suppressions.
+    for dir in directives {
+        let skipped = if dir.token_pos > 0 && dir.token_pos <= active_tokens.len() {
+            !active_tokens[dir.token_pos - 1]
+        } else {
+            false
+        };
+        if skipped {
+            continue;
+        }
+        match dir.result {
+            Ok(target) => suppressed_lines.push((dir.line, target)),
+            Err(reason) => report.errors.push(SuppressionError {
+                line: dir.line,
+                raw: dir.raw,
+                reason,
+            }),
+        }
+    }
+
+    if !suppressed_lines.is_empty() {
+        let mut kept = Vec::with_capacity(report.sites.len());
+        for site in report.sites {
+            let is_suppressed = suppressed_lines
+                .iter()
+                .any(|(line, fam)| *line == site.line && fam.map_or(true, |f| f == site.family));
+            if is_suppressed {
+                report.suppressed += 1;
+            } else {
+                kept.push(site);
+            }
+        }
+        report.sites = kept;
+    }
+
+    report
+}

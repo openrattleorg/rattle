@@ -15,6 +15,7 @@ cd "$(dirname "$0")"
 # folder:crate_name:dependencies (comma separated crate names), in build order
 CRATES=(
   "no-panic:no_panic:"
+  "mutants:mutants:"
   "foreign:foreign:"
   "foreign-gtk:foreign_gtk:foreign"
   "ui:ui:"
