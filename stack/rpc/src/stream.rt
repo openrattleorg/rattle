@@ -217,7 +217,10 @@ pub(crate) fn not_streamed<E: Wire>(opened: Opened, media: Option<&str>, malform
     let mut body = Vec::new();
     let read = opened.body.take(MAX_ANSWER).read_to_end(&mut body);
     if media == Some("application/json") {
-        let failed = read.ok().and_then(|_| json::decode(std::str::from_utf8(&body).ok()?).ok()).and_then(|answer| {
+        if let Err(e) = read {
+            return Error::Transport(e.to_string());
+        }
+        let failed = std::str::from_utf8(&body).ok().and_then(|text| json::decode(text).ok()).and_then(|answer| {
             let Value::Object(mut entries) = answer else { return None };
             let (key, value) = entries.pop().filter(|_| entries.is_empty())?;
             (key == "err").then(|| E::from_value(&value).map_err(|m| Error::Malformed(m.why)))

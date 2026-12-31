@@ -109,6 +109,22 @@ impl Transport for Plain {
 }
 
 #[test]
+fn a_cut_json_answer_keeps_the_read_error() {
+    struct Cut;
+
+    impl io::Read for Cut {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the connection closed early"))
+        }
+    }
+
+    let body = io::Read::chain(&br#"{"err":"#[..], Cut);
+    let opened = crate::Opened { status: 200, content_type: Some("application/json".into()), body: Box::new(body) };
+    let error = super::not_streamed::<String>(opened, Some("application/json"), "not a stream");
+    assert_eq!(error, Error::Transport("the connection closed early".into()));
+}
+
+#[test]
 fn the_queue_is_read_in_order_and_stops_at_the_first_error() {
     // The first event straddles two reads. The second read brings the rest.
     let first = &b"data: "[..];
