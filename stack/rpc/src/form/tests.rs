@@ -242,7 +242,8 @@ fn multipart(boundary: &str, body: &str) -> Result<Form, BadForm> {
 fn forms_read_as_browsers_write_them() {
     // Written forms read back, whatever their names and bytes hold.
     let odd = Form::new().with("a\"b\r\nc", "").with("", "x").with_file("f", "", "application/octet-stream", b"");
-    for form in [profile(), Form::new(), odd] {
+    let spaces = Form::new().with("tag ", "a").with("tag", "b").with_file("photo", "me.png ", "image/png", b"");
+    for form in [profile(), Form::new(), odd, spaces] {
         let (content_type, body) = form.to_multipart();
         assert_eq!(Form::read(&content_type, &body), Ok(form));
     }
