@@ -68,23 +68,30 @@ jobs:
             sudo apt-get install -y -qq python3-dev python3-pytest > /dev/null
           }
       - name: Build dot_ext.abi3.so and run pytest
+        shell: bash
         run: |
           set -euo pipefail
           PKG="$RUNNER_TEMP/rattle/package"
           OUT="$RUNNER_TEMP/python-ffi"
           mkdir -p "$OUT"
-          STD_LIBS="--library-crates core,os,access,heap,global,alloc,std"
-          IFACES="--interface $PKG/std/core.rti --interface $PKG/std/os.rti --interface $PKG/std/access.rti --interface $PKG/std/heap.rti --interface $PKG/std/global.rti --interface $PKG/std/alloc.rti --interface $PKG/std/std.rti"
-          CIFACES="--codegen-interface $PKG/std/core.rtc --codegen-interface $PKG/std/os.rtc --codegen-interface $PKG/std/access.rtc --codegen-interface $PKG/std/heap.rtc --codegen-interface $PKG/std/global.rtc --codegen-interface $PKG/std/alloc.rtc --codegen-interface $PKG/std/std.rtc"
-          STD_RTB="$PKG/std/core.rtb $PKG/std/os.rtb $PKG/std/access.rtb $PKG/std/heap.rtb $PKG/std/global.rtb $PKG/std/alloc.rtb $PKG/std/std.rtb"
-          STD_RTS="$PKG/std/core.rts $PKG/std/os.rts $PKG/std/access.rts $PKG/std/heap.rts $PKG/std/global.rts $PKG/std/alloc.rts $PKG/std/std.rts"
-          "$PKG/rattle" interface --crate-name dot_lib --output "$OUT/dot_lib.rti" --codegen-output "$OUT/dot_lib.rtc" $IFACES $CIFACES $STD_LIBS rattle/tests/ffi/python/src/lib.rt
-          "$PKG/rattle" bodies --crate-name dot_lib --output "$OUT/dot_lib.rtb" --export-output "$OUT/dot_lib.rtg" $IFACES $CIFACES $STD_LIBS rattle/tests/ffi/python/src/lib.rt
-          "$PKG/rattle" object --crate-name dot_lib --output "$OUT/dot_lib.rts" $IFACES $CIFACES $STD_LIBS "$OUT/dot_lib.rtb" $STD_RTB
-          "$PKG/rattle" imports --crate-name dot_lib --output "$OUT/imports.o" $STD_RTS "$OUT/dot_lib.rts"
-          INCLUDES="$(python3-config --includes)"
-          gcc -O2 -Wall -Wextra -Werror -fPIC -shared $INCLUDES rattle/tests/ffi/python/dot_ext.c "$OUT/imports.o" \
+          STD_LIBS=(--library-crates core,os,access,heap,global,alloc,std)
+          IFACES=()
+          CIFACES=()
+          STD_RTB=()
+          STD_RTS=()
+          for crate in core os access heap global alloc std; do
+            IFACES+=(--interface "$PKG/std/$crate.rti")
+            CIFACES+=(--codegen-interface "$PKG/std/$crate.rtc")
+            STD_RTB+=("$PKG/std/$crate.rtb")
+            STD_RTS+=("$PKG/std/$crate.rts")
+          done
+          "$PKG/rattle" interface --crate-name dot_lib --output "$OUT/dot_lib.rti" --codegen-output "$OUT/dot_lib.rtc" "${IFACES[@]}" "${CIFACES[@]}" "${STD_LIBS[@]}" rattle/tests/ffi/python/src/lib.rt
+          "$PKG/rattle" bodies --crate-name dot_lib --output "$OUT/dot_lib.rtb" --export-output "$OUT/dot_lib.rtg" "${IFACES[@]}" "${CIFACES[@]}" "${STD_LIBS[@]}" rattle/tests/ffi/python/src/lib.rt
+          "$PKG/rattle" object --crate-name dot_lib --output "$OUT/dot_lib.rts" "${IFACES[@]}" "${CIFACES[@]}" "${STD_LIBS[@]}" "$OUT/dot_lib.rtb" "${STD_RTB[@]}"
+          "$PKG/rattle" imports --crate-name dot_lib --output "$OUT/imports.o" "${STD_RTS[@]}" "$OUT/dot_lib.rts"
+          mapfile -t INCLUDES < <(python3-config --includes | tr ' ' '\n' | sed '/^$/d')
+          gcc -O2 -Wall -Wextra -Werror -fPIC -shared "${INCLUDES[@]}" rattle/tests/ffi/python/dot_ext.c "$OUT/imports.o" \
             -Wl,-z,nodelete -lm -pthread -o "$OUT/dot_ext_image.so"
           "$PKG/rattle" link --unproved --crate-name dot_lib --image "$OUT/dot_ext_image.so" \
-            --output "$OUT/dot_ext.abi3.so" $STD_RTS "$OUT/dot_lib.rts"
+            --output "$OUT/dot_ext.abi3.so" "${STD_RTS[@]}" "$OUT/dot_lib.rts"
           PYTHONPATH="$OUT" python3 -m pytest -p no:cacheprovider -v rattle/tests/ffi/python/test_python_ext.py
