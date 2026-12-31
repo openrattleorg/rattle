@@ -460,11 +460,17 @@ def boxes():
                 say(number, "Thanks for this PR! CI has not started and the PR can't merge yet.\n\n" + why[number],
                     mark=BOX_MARK)
         # Editing the description starts trusted-base by itself, and the pump
-        # starts the tests once a slot is free (ci_slots.py).
+        # starts the tests once a slot is free (ci_slots.py). It starts the
+        # others too, minutes after the edit; this pass may come hours later,
+        # but its list of failed runs goes back further.
         if why[number] is None and run["name"] not in ("trusted-base", "antt"):
             log(f"boxes: #{number} run {run['id']} ({run['name']}) started again")
             if acting():
-                gh(f"repos/{REPO}/actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
+                try:
+                    gh(f"repos/{REPO}/actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
+                except subprocess.CalledProcessError as e:  # the pump or a person was first
+                    why_not = " ".join((e.stderr or e.stdout or str(e)).split())[:300]
+                    log(f"boxes: #{number} run {run['id']} refused by GitHub: {why_not}")
     log(f"boxes: {len(why)} PR(s) had runs that waited")
     return 0
 

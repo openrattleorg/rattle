@@ -10,7 +10,7 @@ import automerge_bot as B
 class Boxes(unittest.TestCase):
     """boxes(): a PR without the tools/check.py line is sent back; one that has it now gets its runs."""
 
-    def go(self, body, step="failure", minutes=5, files=(), started_by=(), **run):
+    def go(self, body, step="failure", minutes=5, files=(), started_by=(), runs=1, refused=(), **run):
         sha = "0123456789ab" + "c" * 28
         pr = {"number": 7, "head": {"sha": sha}, "body": body, "created_at": "2026-12-24T00:00:00Z",
               "user": {"type": "User", "login": "someone"}, "commits": [sha], "files": list(files),
@@ -21,11 +21,14 @@ class Boxes(unittest.TestCase):
 
         def gh(path, *args, data=None):
             if "-X" in args:
-                return posts.append(path)
+                posts.append(path)
+                if path.split("/")[-2] in refused:
+                    raise subprocess.CalledProcessError(1, "gh", stderr="This workflow is already running")
+                return None
             return {"jobs": [{"steps": [{"name": B.BOX_STEP, "conclusion": step}]}, {"steps": None}]}
         with mock.patch.object(B, "gh", gh), mock.patch.object(B, "acting", lambda: True), \
                 mock.patch.object(B, "open_prs", lambda: [pr]), mock.patch.object(B, "log"), \
-                mock.patch.object(B, "gh_pages", lambda path: [run]), \
+                mock.patch.object(B, "gh_pages", lambda path: [dict(run, id=n + 1) for n in range(runs)]), \
                 mock.patch.object(B.pr_box, "read", lambda repo, number: pr), \
                 mock.patch.object(B, "say", lambda number, text, mark: said.append(text)):
             B.boxes()
@@ -40,6 +43,13 @@ class Boxes(unittest.TestCase):
         posts, said = self.go(B.pr_box.receipt("0123456789ab") + "\n- [x] No LLM was used.")
         self.assertEqual([p.rsplit("/", 1)[1] for p in posts], ["rerun-failed-jobs"])
         self.assertEqual(said, [])
+
+    def test_a_held_run_that_was_started_already_holds_up_no_other(self):
+        try:
+            posts, _ = self.go(B.pr_box.receipt("0123456789ab") + "\n- [x] No LLM was used.", runs=2, refused=["1"])
+        except subprocess.CalledProcessError:
+            self.fail("one refused run ended the step")
+        self.assertEqual([p.split("/")[-2] for p in posts], ["1", "2"])
 
     def test_protected_files_wait_until_a_core_maintainer_starts_them(self):
         line, files = B.pr_box.receipt("0123456789ab") + "\n- [x] No LLM was used.", ["tools/x.sh"]
