@@ -51,7 +51,7 @@ r[fn.main-code]
 A `std::process::ExitCode` is the status itself, also inside an `Ok`. `ExitCode::from(9)` gives 9, and `ExitCode::SUCCESS` gives 0.
 
 r[fn.main-type]
-Any other type, but for `u8` (below), needs `std::process::Termination`, which a type of your own can implement. `i32` is refused: ``` `i32` doesn't implement `Termination` ```. The error of a `Result` needs `Debug`: ``` `Result<(), Failure>` doesn't implement `Termination`, since `Failure` doesn't implement `Debug` ```.
+Any other type, but for `!` and `u8` (below), needs `std::process::Termination`, which a type of your own can implement. `i32` is refused: ``` `i32` doesn't implement `Termination` ```. The error of a `Result` needs `Debug`: ``` `Result<(), Failure>` doesn't implement `Termination`, since `Failure` doesn't implement `Debug` ```.
 
 r[fn.main-byte] differs
 `main` may also return a `u8`, which is the status. A `Result` can't hold one: ``` `Result<u8, String>` doesn't implement `Termination`, since `u8` doesn't implement `Termination` ```.

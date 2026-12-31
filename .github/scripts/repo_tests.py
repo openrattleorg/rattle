@@ -124,7 +124,7 @@ READS = {
     "test_unsafe_owners": ("*",),
     "test_unwinding_twins": ("rattle/library/",),
     "test_week_list": ("tools/maintainer/week-list.py",),
-    "test_windows_programs": ("rattle/tests/windows/programs/",),
+    "test_windows_programs": ("rattle/",),
     "test_windows_twins": ("rattle/",),
     "test_workflow_steps": ("stack/", "tools/"),
 }

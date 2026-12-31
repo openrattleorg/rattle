@@ -137,7 +137,6 @@ KEPT = {
     "antt/mathlib/tools/port/test_workers.py": "tests of check.py and find.py beside it, which are Python of the original project",
     "win-model/win-load/trace/check_image.py": "writes an .exe as an AnTT project, on any machine and with no compiler there, like win-user/trace",
     "win-model/win-load/trace/record_entry.py": "stops a program under a debugger on a Windows machine that has no compiler, like win-user/trace",
-    "rattle/tests/programs/operations/editor.sh": "speaks an editor's protocol with the shell program of a .dev trial",
     "rattle/tests/debug_info/gdb.sh": "drives gdb, a program of the system, as lines.sh beside it drives addr2line",
     "rattle/tests/debug_info/gdb_planted.sh": "runs gdb.sh on a damaged program and reads how it fails",
     ".github/scripts/language_reference.py": "a check of tree_checks.py, which runs on any machine and in the merge bot, with no compiler there",
