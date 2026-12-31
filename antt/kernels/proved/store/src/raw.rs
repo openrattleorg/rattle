@@ -205,32 +205,36 @@ mod windows {
         at
     }
 
-    #[cfg(test)]
-    thread_local! {
-        static RELEASED: std::cell::RefCell<Vec<(usize, i32)>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    #[cfg(test)]
-    pub(super) fn take_released() -> Vec<(usize, i32)> {
-        RELEASED.with(|log| std::mem::take(&mut *log.borrow_mut()))
-    }
-
-    /// Calls `VirtualFree(..., MEM_RELEASE)` and, under test builds, records the call on the current thread
-    /// so tests verify release without racing another thread via a post-free `VirtualQuery`.
-    unsafe fn release(at: *mut c_void) -> i32 {
-        // SAFETY: caller ensures `at` is the base of a reservation owned by the mapping being freed.
-        let ok = unsafe { VirtualFree(at, 0, RELEASE) };
-        #[cfg(test)]
-        RELEASED.with(|log| log.borrow_mut().push((at as usize, ok)));
-        ok
-    }
-
     /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all, and
     /// nothing goes unless `at` begins one. All of it is looked at first, since a heap keeps what is not given back.
     /// A single reservation split into committed and decommitted regions (for example after a failed recommit in
     /// `madvise`) still shares one `AllocationBase` and is released once by that base.
     pub unsafe fn munmap(at: usize, len: usize) -> i32 {
+        // SAFETY: caller ensures the range belongs to mappings created by `mmap`.
+        unsafe { munmap_with(at, len, |base| VirtualFree(base, 0, RELEASE)) }
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn munmap_recording(
+        at: usize,
+        len: usize,
+        released: &mut Vec<(usize, i32)>,
+    ) -> i32 {
+        // SAFETY: caller ensures the range belongs to mappings created by `mmap`.
+        unsafe {
+            munmap_with(at, len, |base| {
+                let ok = VirtualFree(base, 0, RELEASE);
+                released.push((base as usize, ok));
+                ok
+            })
+        }
+    }
+
+    unsafe fn munmap_with(
+        at: usize,
+        len: usize,
+        mut release: impl FnMut(*mut c_void) -> i32,
+    ) -> i32 {
         for free in [false, true] {
             let mut seen = 0;
             let mut cur_alloc: *mut c_void = std::ptr::null_mut();
@@ -285,7 +289,7 @@ mod windows {
                     return -1;
                 }
             }
-            if free && !cur_alloc.is_null() && unsafe { release(cur_alloc) } == 0 {
+            if free && !cur_alloc.is_null() && release(cur_alloc) == 0 {
                 return -1;
             }
         }
