@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+
+use super::{ID, WHO};
+use crate::steam::scores::*;
+use crate::steam::{Refused, SteamId};
+
+#[test]
+fn values_are_set_for_one_player_by_name() {
+    assert_eq!(
+        set_form(480, WHO, &[("ACH_WIN_ONE_GAME", 1), ("Games & more", u32::MAX)]).unwrap(),
+        "appid=480&steamid=76561197960287930&count=2&name%5B0%5D=ACH_WIN_ONE_GAME&value%5B0%5D=1&name%5B1%5D=Games%20%26%20more&value%5B1%5D=4294967295"
+    );
+    for bad in [&[][..], &[("", 1)], &[("a\nb", 1)], &[("a", 1), ("b", 1), ("a", 0)]] {
+        assert_eq!(set_form(480, WHO, bad), Err(Refused::Input), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_score_is_posted_with_the_rule_for_the_old_one() {
+    assert_eq!(score_form(480, 14, WHO, i32::MIN, Keep::Best), "appid=480&steamid=76561197960287930&leaderboardid=14&score=-2147483648&scoremethod=KeepBest");
+    assert_eq!(score_form(480, 14, WHO, 7, Keep::Latest), "appid=480&steamid=76561197960287930&leaderboardid=14&score=7&scoremethod=ForceUpdate");
+}
+
+#[test]
+fn only_a_clear_yes_is_done() {
+    for good in [r#"{"response":{"result":1}}"#, r#"{"result":{"result":1,"score_changed":true}}"#, r#"{"response":{"result":1,"failedvalidation":[]}}"#] {
+        assert_eq!(done(good), Ok(()), "{good}");
+    }
+    for (bad, refused) in [
+        (r#"{"response":{"result":8,"failedvalidation":[{"name":"kills"}]}}"#, Refused::NotDone(8)),
+        (r#"{"response":{"result":1,"failedvalidation":[{"name":"kills"}]}}"#, Refused::NotDone(1)),
+        (r#"{"response":{"result":1,"failedvalidation":"kills"}}"#, Refused::NotDone(1)),
+        (r#"{"result":{"result":15}}"#, Refused::NotDone(15)),
+        (r#"{"result":{"result":0}}"#, Refused::NotDone(0)),
+        (r#"{"result":{"result":1.5}}"#, Refused::Json),
+        (r#"{"result":{"result":"1"}}"#, Refused::Json),
+        (r#"{"result":1}"#, Refused::Json),
+        (r#"{"response":{}}"#, Refused::Json),
+        ("{}", Refused::Json),
+        ("", Refused::Json),
+    ] {
+        assert_eq!(done(bad), Err(refused), "{bad}");
+    }
+}
+
+#[test]
+fn achievements_are_those_of_the_player_asked_for() {
+    let text = r#"{"playerstats":{"steamID":"76561197960287930","gameName":"Game","achievements":[
+        {"apiname":"WIN","achieved":1,"unlocktime":1700000000},{"apiname":"LOSE","achieved":0,"unlocktime":0},{"apiname":"OLD","achieved":1}],"success":true}}"#;
+    let one = |name: &str, unlocked, at| Achievement { name: name.to_string(), unlocked, at };
+    assert_eq!(achievements(text, WHO), Ok(vec![one("WIN", true, Some(1_700_000_000)), one("LOSE", false, None), one("OLD", true, None)]));
+    // A time without the achievement tells nothing.
+    assert_eq!(achievements(&text.replace("\"unlocktime\":0", "\"unlocktime\":5"), WHO).unwrap()[1], one("LOSE", false, None));
+    // A game without any.
+    assert_eq!(achievements(r#"{"playerstats":{"steamID":"76561197960287930","success":true}}"#, WHO), Ok(vec![]));
+    for (from, to) in [
+        ("76561197960287930", "76561197960287931"),
+        ("\"steamID\"", "\"steam\""),
+        ("\"gameName\"", "\"error\""),
+        ("\"playerstats\"", "\"other\""),
+        ("\"achieved\":0", "\"achieved\":2"),
+        ("\"achieved\":0,", ""),
+        ("\"LOSE\"", "\"\""),
+        ("\"apiname\":\"LOSE\",", ""),
+        ("}}", ""),
+    ] {
+        assert_eq!(achievements(&text.replace(from, to), WHO), Err(Refused::Json), "{from} {to}");
+    }
+    assert_eq!(achievements(r#"{"playerstats":{"steamID":"76561197960287930","achievements":{}}}"#, WHO), Err(Refused::Json));
+}
+
+#[test]
+fn stats_are_those_of_the_player_asked_for() {
+    let text = r#"{"playerstats":{"steamID":"76561197960287930","gameName":"","stats":[{"name":"kills","value":-12},{"name":"accuracy","value":0.25}],"achievements":[{"name":"WIN","achieved":1}]}}"#;
+    assert_eq!(player_query(480, WHO), "appid=480&steamid=76561197960287930");
+    assert_eq!(stats(text, WHO), Ok(vec![("kills".to_string(), -12.0), ("accuracy".to_string(), 0.25)]));
+    assert_eq!(stats(text, SteamId::from_own_records(ID + 1)), Err(Refused::Json));
+    for (from, to) in [("-12", "\"12\""), ("\"kills\"", "5"), (",\"value\":0.25", "")] {
+        assert_eq!(stats(&text.replace(from, to), WHO), Err(Refused::Json), "{from} {to}");
+    }
+}
+
+#[test]
+fn places_are_asked_for_by_rank_or_around_a_player() {
+    let ranks = |first, last| entries_query(480, 14, Places::Ranks { first, last });
+    assert_eq!(ranks(1, 10).unwrap(), "appid=480&leaderboardid=14&rangestart=1&rangeend=10&datarequest=RequestGlobal");
+    ranks(5, 5).unwrap();
+    ranks(1, MAX_ENTRIES).unwrap();
+    for (first, last) in [(0, 10), (2, 1), (1, MAX_ENTRIES + 1), (u32::MAX, u32::MAX)] {
+        assert_eq!(ranks(first, last), Err(Refused::Input), "{first} {last}");
+    }
+    let around = |before, after| entries_query(480, 14, Places::Around { player: WHO, before, after });
+    assert_eq!(around(3, 4).unwrap(), "appid=480&leaderboardid=14&rangestart=-3&rangeend=4&datarequest=RequestAroundUser&steamid=76561197960287930");
+    around(MAX_ENTRIES - 1, 0).unwrap();
+    assert_eq!(around(MAX_ENTRIES, 0), Err(Refused::Input));
+    assert_eq!(around(u32::MAX, u32::MAX), Err(Refused::Input));
+}
+
+#[test]
+fn places_have_a_player_a_score_and_a_rank() {
+    let text = r#"{"leaderboardEntryInformation":{"appID":480,"leaderboardID":14,"totalLeaderBoardEntryCount":9,"leaderboardEntries":[
+        {"steamID":"76561197960287930","score":-2147483648,"rank":1,"ugcid":"-1"},{"steamID":"76561197960287931","score":2147483647,"rank":2}]}}"#;
+    assert_eq!(entries(text), Ok(vec![Entry { id: ID, score: i32::MIN, rank: 1 }, Entry { id: ID + 1, score: i32::MAX, rank: 2 }]));
+    assert_eq!(entries(r#"{"leaderboardEntryInformation":{"leaderboardEntries":[]}}"#), Ok(vec![]));
+    for (from, to) in [
+        ("2147483647", "2147483648"),
+        ("2147483647", "1.5"),
+        ("\"rank\":2", "\"rank\":0"),
+        (",\"rank\":2", ""),
+        ("\"76561197960287931\"", "76561197960287931"),
+        ("\"leaderboardEntries\"", "\"entries\""),
+        ("\"leaderboardEntryInformation\"", "\"result\""),
+    ] {
+        assert_eq!(entries(&text.replace(from, to)), Err(Refused::Json), "{from} {to}");
+    }
+}

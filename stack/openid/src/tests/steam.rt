@@ -8,11 +8,13 @@
 //! exchange with the real Steam was recorded, and nobody signed in there.
 
 use super::*;
-use auth::steam::{Player, Refused};
+use auth::steam::scores::{Achievement, Entry, Keep, Places};
+use auth::steam::{Player, Refused, SteamId};
 use crypto::hmac::hmac_sha256;
 
 const PERSON: &str = "https://steamcommunity.com/openid/id/76561197960287930";
 const ID: u64 = 76_561_197_960_287_930;
+const WHO: SteamId = SteamId::from_own_records(ID);
 const KEY: &str = "THE-WEB-API-KEY";
 const SIGNED: &str = "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle";
 const PLAYER: &str = r#"{"response":{"params":{"result":"OK","steamid":"76561197960287930","ownersteamid":"76561197960287931","vacbanned":false,"publisherbanned":false}}}"#;
@@ -26,7 +28,7 @@ struct Steam {
     asked: Mutex<Vec<String>>,
     /// What it says in place of its own check.
     says: Mutex<Option<(u16, &'static str)>>,
-    /// The addresses it was asked at its web API, and what it answers there.
+    /// The addresses it was asked at its web API, each with the form that came along, and what it answers there.
     api: Mutex<Vec<String>>,
     api_says: Mutex<(u16, &'static str)>,
 }
@@ -90,11 +92,21 @@ impl Steam {
             api: Mutex::new(Vec::new()),
             api_says: Mutex::new((200, PLAYER)),
         });
-        let [check, ticket, names] = [(); 3].map(|()| Arc::clone(&steam));
-        let router = Router::new()
-            .route("POST", "/openid/login", Box::new(move |call: &Call| check.check(std::str::from_utf8(call.body).unwrap())) as Handler)
-            .route("GET", "/ISteamUserAuth/AuthenticateUserTicket/v1/", Box::new(move |call: &Call| ticket.web_api(call)) as Handler)
-            .route("GET", "/ISteamUser/GetPlayerSummaries/v2/", Box::new(move |call: &Call| names.web_api(call)) as Handler);
+        let check = Arc::clone(&steam);
+        let mut router = Router::new()
+            .route("POST", "/openid/login", Box::new(move |call: &Call| check.check(std::str::from_utf8(call.body).unwrap())) as Handler);
+        for (method, path) in [
+            ("GET", "/ISteamUserAuth/AuthenticateUserTicket/v1/"),
+            ("GET", "/ISteamUser/GetPlayerSummaries/v2/"),
+            ("GET", "/ISteamUserStats/GetPlayerAchievements/v1/"),
+            ("GET", "/ISteamUserStats/GetUserStatsForGame/v2/"),
+            ("POST", "/ISteamUserStats/SetUserStatsForGame/v1/"),
+            ("GET", "/ISteamLeaderboards/GetLeaderboardEntries/v1/"),
+            ("POST", "/ISteamLeaderboards/SetLeaderboardScore/v1/"),
+        ] {
+            let steam = Arc::clone(&steam);
+            router = router.route(method, path, Box::new(move |call: &Call| steam.web_api(call)) as Handler);
+        }
         let tls = https::Tls::new(vec![certificates::server()], certificates::key(9)).unwrap();
         let running = https::server(listener, tls).unwrap();
         let stopper = running.stopper();
@@ -122,7 +134,15 @@ impl Steam {
         if call.request.header("x-webapi-key") != Some(KEY) {
             return plain(403, "<html>Forbidden</html>");
         }
-        lock(&self.api).push(format!("{}?{}", call.request.path, call.request.query.as_deref().unwrap_or("")));
+        // A form without its type is not read.
+        let is_form = call.request.header("Content-Type") == Some("application/x-www-form-urlencoded");
+        if is_form != (call.request.method == "POST") {
+            return plain(400, "");
+        }
+        let form = std::str::from_utf8(call.body).unwrap();
+        let line = format!("{}?{}{form}", call.request.path, call.request.query.as_deref().unwrap_or(""));
+        assert!(!line.contains(KEY), "{line}");
+        lock(&self.api).push(line);
         let (status, text) = *lock(&self.api_says);
         json(status, text)
     }
@@ -181,7 +201,7 @@ fn a_person_signs_in_with_steam() {
         assert!(cookie.contains(attribute), "{attribute} in {cookie}");
     }
     let back = steam.agree(header(&answer, "Location"));
-    assert_eq!(sign_in.finish(&request(Some(&back), &[cookie.split(';').next().unwrap()]), NOW + 60), Ok(ID));
+    assert_eq!(sign_in.finish(&request(Some(&back), &[cookie.split(';').next().unwrap()]), NOW + 60), Ok(WHO));
     assert_eq!(lock(&steam.asked).len(), 1);
 }
 
@@ -260,7 +280,7 @@ fn a_wrong_state_another_browser_a_second_use_and_a_late_return_are_refused() {
     assert_eq!(finish(Some(&back), &[&other], NOW), Err(Error::NotStarted));
     assert_eq!(finish(Some(&back), &[], NOW), Err(Error::NotStarted));
     assert_eq!(finish(None, &[&cookie], NOW), Err(Error::NotStarted));
-    assert_eq!(finish(Some(&back), &[&cookie], NOW), Ok(ID));
+    assert_eq!(finish(Some(&back), &[&cookie], NOW), Ok(WHO));
     // Steam would say yes again: the sign-in is used up here.
     *lock(&steam.says) = Some((200, "ns:http://specs.openid.net/auth/2.0\nis_valid:true\n"));
     assert_eq!(finish(Some(&back), &[&cookie], NOW), Err(Error::NotStarted));
@@ -289,7 +309,7 @@ fn steam_is_reached_at_its_own_addresses_and_only_with_a_good_certificate() {
 fn a_game_signs_in_with_a_session_ticket() {
     let steam = Steam::new();
     let api = steam.api(KEY);
-    assert_eq!(api.player(480, &[0x14, 0, 0xff], "my game"), Ok(Player { id: ID, owner: ID + 1, vac_banned: false, publisher_banned: false }));
+    assert_eq!(api.player(480, &[0x14, 0, 0xff], "my game"), Ok(Player { id: WHO, owner: ID + 1, vac_banned: false, publisher_banned: false }));
     // The key is in no address.
     assert_eq!(*lock(&steam.api), ["/ISteamUserAuth/AuthenticateUserTicket/v1/?appid=480&ticket=1400ff&identity=my%20game"]);
     // Nothing is asked without a ticket or without the name of this service.
@@ -315,5 +335,63 @@ fn a_players_name_is_read_by_id() {
     assert_eq!(refused, Error::Status(403));
     // Not even a key that cannot be sent is shown.
     let broken = steam.api("SECRET\nKEY").name(ID).unwrap_err();
+    assert!(matches!(broken, Error::Http(_)) && !format!("{broken:?}").contains("SECRET"), "{broken:?}");
+}
+
+#[test]
+fn a_player_who_signed_in_gets_an_achievement_and_a_place_on_a_leaderboard() {
+    let steam = Steam::new();
+    let api = steam.api(KEY);
+    // The id is the one that Steam told, whatever the game says about itself.
+    let player = api.player(480, &[1], "my game").unwrap().id;
+    *lock(&steam.api_says) = (200, r#"{"response":{"result":1}}"#);
+    assert_eq!(api.unlock(480, player, "WIN"), Ok(()));
+    assert_eq!(api.set_stats(480, player, &[("wins", 3), ("WIN", 0)]), Ok(()));
+    *lock(&steam.api_says) = (200, r#"{"result":{"result":1}}"#);
+    assert_eq!(api.post_score(480, 14, player, -5, Keep::Best), Ok(()));
+    *lock(&steam.api_says) = (200, r#"{"leaderboardEntryInformation":{"leaderboardEntries":[{"steamID":"76561197960287930","score":-5,"rank":1}]}}"#);
+    assert_eq!(api.scores(480, 14, Places::Around { player, before: 1, after: 1 }), Ok(vec![Entry { id: ID, score: -5, rank: 1 }]));
+    *lock(&steam.api_says) = (200, r#"{"playerstats":{"steamID":"76561197960287930","achievements":[{"apiname":"WIN","achieved":1,"unlocktime":7}],"success":true}}"#);
+    assert_eq!(api.achievements(480, player), Ok(vec![Achievement { name: "WIN".to_string(), unlocked: true, at: Some(7) }]));
+    *lock(&steam.api_says) = (200, r#"{"playerstats":{"steamID":"76561197960287930","stats":[{"name":"wins","value":3}]}}"#);
+    assert_eq!(api.stats(480, player), Ok(vec![("wins".to_string(), 3.0)]));
+    assert_eq!(lock(&steam.api)[1..], [
+        "/ISteamUserStats/SetUserStatsForGame/v1/?appid=480&steamid=76561197960287930&count=1&name%5B0%5D=WIN&value%5B0%5D=1",
+        "/ISteamUserStats/SetUserStatsForGame/v1/?appid=480&steamid=76561197960287930&count=2&name%5B0%5D=wins&value%5B0%5D=3&name%5B1%5D=WIN&value%5B1%5D=0",
+        "/ISteamLeaderboards/SetLeaderboardScore/v1/?appid=480&steamid=76561197960287930&leaderboardid=14&score=-5&scoremethod=KeepBest",
+        "/ISteamLeaderboards/GetLeaderboardEntries/v1/?appid=480&leaderboardid=14&rangestart=-1&rangeend=1&datarequest=RequestAroundUser&steamid=76561197960287930",
+        "/ISteamUserStats/GetPlayerAchievements/v1/?appid=480&steamid=76561197960287930",
+        "/ISteamUserStats/GetUserStatsForGame/v2/?appid=480&steamid=76561197960287930",
+    ]);
+}
+
+#[test]
+fn what_steam_did_not_do_is_an_error() {
+    let steam = Steam::new();
+    let api = steam.api(KEY);
+    for (status, text, error) in [
+        (200, r#"{"response":{"result":8,"failedvalidation":[{"name":"WIN"}]}}"#, Error::Steam(Refused::NotDone(8))),
+        (200, "", Error::Steam(Refused::Json)),
+        (403, r#"{"response":{"result":1}}"#, Error::Status(403)),
+        (500, r#"{"response":{"result":1}}"#, Error::Status(500)),
+    ] {
+        *lock(&steam.api_says) = (status, text);
+        assert_eq!(api.unlock(480, WHO, "WIN"), Err(error.clone()), "{status} {text}");
+        assert_eq!(api.post_score(480, 14, WHO, 1, Keep::Latest), Err(error), "{status} {text}");
+    }
+    // Nothing is asked for what cannot be right.
+    let asked = lock(&steam.api).len();
+    assert_eq!(api.set_stats(480, WHO, &[]), Err(Error::Steam(Refused::Input)));
+    assert_eq!(api.unlock(480, WHO, ""), Err(Error::Steam(Refused::Input)));
+    assert_eq!(api.scores(480, 14, Places::Ranks { first: 0, last: 9 }), Err(Error::Steam(Refused::Input)));
+    assert_eq!(lock(&steam.api).len(), asked);
+    // An answer about another player tells nothing about this one.
+    *lock(&steam.api_says) = (200, r#"{"playerstats":{"steamID":"76561197960287931","stats":[],"achievements":[]}}"#);
+    assert_eq!(api.stats(480, WHO), Err(Error::Steam(Refused::Json)));
+    assert_eq!(api.achievements(480, WHO), Err(Error::Steam(Refused::Json)));
+    // Without the right key nothing is set, and the wrong one is not shown.
+    let refused = steam.api("another key").post_score(480, 14, WHO, 1, Keep::Best).unwrap_err();
+    assert_eq!(refused, Error::Status(403));
+    let broken = steam.api("SECRET\nKEY").unlock(480, WHO, "WIN").unwrap_err();
     assert!(matches!(broken, Error::Http(_)) && !format!("{broken:?}").contains("SECRET"), "{broken:?}");
 }

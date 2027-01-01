@@ -157,7 +157,7 @@ Steam speaks OpenID 2.0, an older standard with no client id and no secret. A we
 let sign_in = SteamSignIn::new(back, roots);               // reads nothing yet
 
 let answer = sign_in.start(call.request, now)?;            // GET /sign-in
-let id: u64 = sign_in.finish(call.request, now)?;          // GET /sign-in/back: the 64-bit Steam id
+let id = sign_in.finish(call.request, now)?;               // GET /sign-in/back: the SteamId; id.get() is the number
 ```
 
 A game sends the bytes it got from `GetAuthTicketForWebApi`, and the server asks Steam whose they are:
@@ -165,7 +165,7 @@ A game sends the bytes it got from `GetAuthTicketForWebApi`, and the server asks
 ```rust
 let steam = SteamApi::publisher(key, roots);               // or ::user, with the key of a Steam account
 let player = steam.player(app_id, &ticket, "my-service")?; // id, owner, vac_banned, publisher_banned
-let name = steam.name(player.id)?;                         // None when Steam tells none
+let name = steam.name(player.id.get())?;                   // None when Steam tells none
 ```
 
 - **What the browser brings proves nothing until Steam says so.** Each answer goes back to Steam (`check_authentication`), and only a clear yes gives an id. Before that, the answer has to come from Steam's own address, carry exactly the return address of this sign-in, name an id in Steam's own form, and have all of that under its signature.
@@ -175,6 +175,29 @@ let name = steam.name(player.id)?;                         // None when Steam te
 - **Bans and lent games are for the app to decide.** `owner` is another id than `id` when the game is lent.
 - **The id is the account.** A name can change at any time and two players can have the same one.
 - The web API key goes in a header, never in an address. A publisher's key belongs on a server only.
+
+### Achievements, stats and scores
+
+The game's own server sets them, with the publisher's key ([#1438](https://github.com/openrattleorg/rattle/issues/1438)):
+
+```rust
+steam.unlock(app_id, player.id, "ACH_WIN")?;                        // one achievement
+steam.set_stats(app_id, player.id, &[("wins", 3), ("ACH_WIN", 0)])?; // several values; 0 takes an achievement back
+steam.post_score(app_id, board, player.id, 1200, Keep::Best)?;      // or Keep::Latest
+let top = steam.scores(app_id, board, Places::Ranks { first: 1, last: 10 })?;             // id, score, rank
+let near = steam.scores(app_id, board, Places::Around { player: player.id, before: 2, after: 2 })?;
+let has = steam.achievements(app_id, player.id)?;                   // name, unlocked, at
+let stats = steam.stats(app_id, player.id)?;                        // name and value
+```
+
+`Keep` and `Places` are in `auth::steam::scores`. `board` is the number of the leaderboard at Steam.
+
+- **The player is whoever signed in.** These calls take a `SteamId`, which a checked sign-in gives, and no number. For a later request keep `id.get()` in your own session and make it a `SteamId` again with `SteamId::from_own_records`. Never do that with a number that a request brought: this crate cannot tell.
+- **Decide on the server what was earned.** The game can say anything. Set the leaderboard to trusted writes at Steam, and let achievements and stats be set by a server, or a changed game can go past yours.
+- **Only Steam's clear yes is a yes.** `NotDone` holds the number that Steam gave. After an error on the way it may have been done or not; ask again, since a value replaces the old one and no call adds to it.
+- **100 places in one request** at most.
+- **What needs Steam on the player's machine is not here.** Reading and writing saves in Steam Cloud from a game, unlocking without a server, and the notice in the game go through Steam's own native library. It is closed and this repository does not hold it. Steam also has a web way to a player's cloud files, with a token that the player grants. That is not here either.
+- Not here: making a leaderboard or listing them, a score's extra details, and the places of friends.
 
 ## What it keeps
 
@@ -193,4 +216,4 @@ let name = steam.name(player.id)?;                         // None when Steam te
 - **Not a store for tokens.** Keep the refresh token yourself, and renew once at a time for each person: a provider that sees an old one again may end them all.
 - **One server's memory.** The sign-ins that wait are kept in memory: with several servers, send a browser back to the one it started at. A restart ends the sign-ins that were under way; the person tries again.
 - **Not a way to reach an account by e-mail address.** Find it by issuer and subject together. An address can change hands.
-- **Tested, not proved, and with no outside review.** `stack/test.sh openid` runs whole sign-ins against a provider on loopback that speaks TLS and checks what it is sent. The documents of Google, GitLab.com, Microsoft and Apple were read from the real addresses on 23 December 2026, and the answers of GitHub, Discord, X, Amazon, Facebook and LinkedIn in the tests are made up after their pages, not recorded, but nobody has signed in with a real account yet. For Steam the tests ask a stand-in on loopback that was written from the documentation, and Steam itself was never asked. Its page on session tickets shows no example answer, so the names of the fields in that answer come from what other clients read. `stack/controls.py openid` plants a bug in each guard and requires that its test fails.
+- **Tested, not proved, and with no outside review.** `stack/test.sh openid` runs whole sign-ins against a provider on loopback that speaks TLS and checks what it is sent. The documents of Google, GitLab.com, Microsoft and Apple were read from the real addresses on 23 December 2026, and the answers of GitHub, Discord, X, Amazon, Facebook and LinkedIn in the tests are made up after their pages, not recorded, but nobody has signed in with a real account yet. For Steam the tests ask a stand-in on loopback that was written from the documentation, and Steam itself was never asked. Its page on session tickets shows no example answer, so the names of the fields in that answer come from what other clients read. The same goes for every answer about achievements, stats and scores, and for the values 1 and 0 of an achievement. `stack/controls.py openid` plants a bug in each guard and requires that its test fails.

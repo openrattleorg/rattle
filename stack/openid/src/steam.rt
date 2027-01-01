@@ -5,8 +5,10 @@
 
 //! Sign-in with Steam: a website over OpenID 2.0, a game with a session ticket, and the player's name.
 //!
+//! And what a game's own server keeps at Steam for a player: achievements, stats and scores.
+//!
 //! Owns: the requests to Steam, the wait for the person to come back, and the web API key.
-//! Never absorbs: what an answer has to be, which is in `auth::steam`.
+//! Never absorbs: what an answer has to be, which is in `auth::steam`, and whether a player earned a score.
 //!
 //! OpenID 2.0 has no secret between the app and Steam, so what the browser brings proves nothing by itself. Each answer
 //! is checked here, and then Steam is asked whether it is its own. An answer is good once: it has to carry the state
@@ -16,7 +18,8 @@ use crate::waiting::{Pending, Waiting};
 use crate::{browser_for, browser_of, random, send, sent_to, state_of, Error, COOKIE, LIFETIME, MAX_WAITING, TIMEOUT};
 use auth::oauth::State;
 use auth::providers::{MAX_PROFILE, STEAM_ENDPOINT};
-use auth::steam::{self, Player};
+use auth::steam::scores::{self, Achievement, Entry, Keep, Places};
+use auth::steam::{self, Player, SteamId};
 use client::{Options, Roots};
 use session::cookie::{SameSite, SetCookie};
 use std::sync::Arc;
@@ -46,11 +49,11 @@ impl SteamSignIn {
         sent_to(&steam::start_url(&self.endpoint, &return_to), cookie)
     }
 
-    /// Finishes a sign-in: `request` is the browser's, at the address `back`. Gives the person's 64-bit Steam id, once
-    /// Steam has confirmed it.
+    /// Finishes a sign-in: `request` is the browser's, at the address `back`. Gives the person's Steam id, once Steam
+    /// has confirmed it.
     ///
     /// Find the account by the id, start the app's own session with a new session id, and send the browser on.
-    pub fn finish(&self, request: &http::request::Request, now: u64) -> Result<u64, Error> {
+    pub fn finish(&self, request: &http::request::Request, now: u64) -> Result<SteamId, Error> {
         let query = request.query.as_deref().unwrap_or("");
         // Taken out first: from here on this state is used up.
         let pending = browser_of(request, COOKIE)
@@ -104,9 +107,64 @@ impl SteamApi {
         steam::name(&self.ask("ISteamUser/GetPlayerSummaries/v2", &steam::name_query(id))?, id).map_err(Error::Steam)
     }
 
+    /// All the achievements of the game, and which of them `player` has. Players can keep this private at Steam; the
+    /// call is then an error.
+    pub fn achievements(&self, app_id: u32, player: SteamId) -> Result<Vec<Achievement>, Error> {
+        let said = self.ask("ISteamUserStats/GetPlayerAchievements/v1", &scores::player_query(app_id, player))?;
+        scores::achievements(&said, player).map_err(Error::Steam)
+    }
+
+    /// The stats of `player` that were ever set: name and value.
+    pub fn stats(&self, app_id: u32, player: SteamId) -> Result<Vec<(String, f64)>, Error> {
+        let said = self.ask("ISteamUserStats/GetUserStatsForGame/v2", &scores::player_query(app_id, player))?;
+        scores::stats(&said, player).map_err(Error::Steam)
+    }
+
+    /// Sets stats of `player`, and achievements, where 1 unlocks and 0 takes back: Steam's page takes both here and does
+    /// not name the two numbers, other clients do. Needs the publisher's key. Each name
+    /// is an API name set up at Steam, in a kind that a server may set.
+    ///
+    /// After an `Error::Http` it may have been done or not. The values are whole ones and no steps, so ask again.
+    pub fn set_stats(&self, app_id: u32, player: SteamId, values: &[(&str, u32)]) -> Result<(), Error> {
+        let form = scores::set_form(app_id, player, values).map_err(Error::Steam)?;
+        self.tell("ISteamUserStats/SetUserStatsForGame/v1", &form)
+    }
+
+    /// Unlocks one achievement: `set_stats` with the value 1.
+    pub fn unlock(&self, app_id: u32, player: SteamId, achievement: &str) -> Result<(), Error> {
+        self.set_stats(app_id, player, &[(achievement, 1)])
+    }
+
+    /// Posts a score for `player` to the leaderboard with the number `board`. Needs the publisher's key. Set the
+    /// leaderboard to trusted writes at Steam, or a changed game can post there too, past this server.
+    ///
+    /// After an `Error::Http` it may have been done or not. The same score again does no harm.
+    pub fn post_score(&self, app_id: u32, board: u32, player: SteamId, score: i32, keep: Keep) -> Result<(), Error> {
+        self.tell("ISteamLeaderboards/SetLeaderboardScore/v1", &scores::score_form(app_id, board, player, score, keep))
+    }
+
+    /// Some places of the leaderboard with the number `board`, at most `scores::MAX_ENTRIES`. Needs the publisher's key.
+    pub fn scores(&self, app_id: u32, board: u32, places: Places) -> Result<Vec<Entry>, Error> {
+        let query = scores::entries_query(app_id, board, places).map_err(Error::Steam)?;
+        scores::entries(&self.ask("ISteamLeaderboards/GetLeaderboardEntries/v1", &query)?).map_err(Error::Steam)
+    }
+
     /// The answer of Steam's web API to one question. The key goes in a header.
     fn ask(&self, method: &str, query: &str) -> Result<String, Error> {
-        let request = client::request::Request::new("GET", &format!("{}/{method}/?{query}", self.host))
+        self.answer(client::request::Request::new("GET", &format!("{}/{method}/?{query}", self.host)))
+    }
+
+    /// Has Steam change something: good only when it says that it did.
+    fn tell(&self, method: &str, form: &str) -> Result<(), Error> {
+        let request = client::request::Request::new("POST", &format!("{}/{method}/", self.host))
+            .and_then(|r| r.header("Content-Type", "application/x-www-form-urlencoded"))
+            .map(|r| r.body(form.as_bytes()));
+        scores::done(&self.answer(request)?).map_err(Error::Steam)
+    }
+
+    /// Sends one request with the key in its header and gives back the text of a good answer.
+    fn answer(&self, request: Result<client::request::Request, client::Error>) -> Result<String, Error> {
+        let request = request
             .and_then(|r| r.header("Accept", "application/json"))
             .and_then(|r| r.header("x-webapi-key", &self.key))
             .map_err(Error::Http)?;

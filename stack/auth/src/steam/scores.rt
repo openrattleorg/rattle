@@ -1,0 +1,188 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A player's achievements and stats, and leaderboards, over Steam's web API: what is sent and what the answers say.
+//!
+//! Owns: the queries, the forms and the answers.
+//! Never absorbs: the requests and the key, which are in `openid::SteamApi`, and whether a player earned it: that is
+//! for the app's own server to know.
+//!
+//! Steam's pages list what to send and show no answer. The answers here have the form that other clients describe.
+//!
+//! <https://partner.steamgames.com/doc/webapi/ISteamUserStats>
+//! <https://partner.steamgames.com/doc/webapi/ISteamLeaderboards>
+
+use super::{steam_number, Refused, SteamId};
+use crate::oauth::percent_encode;
+use json::Value;
+
+/// The most places of a leaderboard in one request. The limit is this crate's, so that an answer stays small.
+pub const MAX_ENTRIES: u32 = 100;
+
+/// One achievement of the game, for one player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Achievement {
+    /// Its API name, as set up at Steam.
+    pub name: String,
+    pub unlocked: bool,
+    /// When, in seconds since 1970, if Steam tells.
+    pub at: Option<u64>,
+}
+
+/// Which score stays when the player has one already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// The better one, by the order that the leaderboard has.
+    Best,
+    /// The new one.
+    Latest,
+}
+
+/// Which places of a leaderboard to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Places {
+    /// From the rank `first` to the rank `last`, both included. The best rank is 1.
+    Ranks { first: u32, last: u32 },
+    /// The player's own place, with so many before and after it.
+    Around { player: SteamId, before: u32, after: u32 },
+}
+
+/// One place on a leaderboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The 64-bit Steam id of whoever has the place. It is a number and no `SteamId`: this person did not sign in here.
+    pub id: u64,
+    pub score: i32,
+    pub rank: u32,
+}
+
+/// The query for the achievements or the stats of `player`.
+pub fn player_query(app_id: u32, player: SteamId) -> String {
+    format!("appid={app_id}&steamid={}", player.get())
+}
+
+/// The achievements in the answer to `player_query`.
+pub fn achievements(text: &str, player: SteamId) -> Result<Vec<Achievement>, Refused> {
+    list(&about(text, player)?, "achievements")?
+        .iter()
+        .map(|one| {
+            let at = one.get("unlocktime").and_then(|at| whole(at, 1.0, u32::MAX as f64));
+            let unlocked = match one.get("achieved").and_then(|n| whole(n, 0.0, 1.0)) {
+                Some(n) => n == 1,
+                None => return Err(Refused::Json),
+            };
+            Ok(Achievement { name: text_of(one, "apiname")?, unlocked, at: at.map(|at| at as u64).filter(|_| unlocked) })
+        })
+        .collect()
+}
+
+/// The stats in the answer to `player_query`: name and value. Steam leaves out those that were never set.
+pub fn stats(text: &str, player: SteamId) -> Result<Vec<(String, f64)>, Refused> {
+    list(&about(text, player)?, "stats")?
+        .iter()
+        .map(|one| Ok((text_of(one, "name")?, one.get("value").and_then(Value::as_f64).ok_or(Refused::Json)?)))
+        .collect()
+}
+
+/// The form that sets `values` for `player`: stats by their API name, and achievements, where 1 unlocks and 0 takes back.
+pub fn set_form(app_id: u32, player: SteamId, values: &[(&str, u32)]) -> Result<String, Refused> {
+    let is_bad = |name: &str| name.is_empty() || name.chars().any(char::is_control);
+    let twice = |at: usize, name: &str| values.iter().take(at).any(|(other, _)| *other == name);
+    if values.is_empty() || values.iter().enumerate().any(|(at, (name, _))| is_bad(name) || twice(at, name)) {
+        return Err(Refused::Input);
+    }
+    let mut form = format!("{}&count={}", player_query(app_id, player), values.len());
+    for (at, (name, value)) in values.iter().enumerate() {
+        form += &format!("&name%5B{at}%5D={}&value%5B{at}%5D={value}", percent_encode(name));
+    }
+    Ok(form)
+}
+
+/// The form that posts `score` for `player` to the leaderboard with the number `board`.
+pub fn score_form(app_id: u32, board: u32, player: SteamId, score: i32, keep: Keep) -> String {
+    let keep = match keep {
+        Keep::Best => "KeepBest",
+        Keep::Latest => "ForceUpdate",
+    };
+    format!("{}&leaderboardid={board}&score={score}&scoremethod={keep}", player_query(app_id, player))
+}
+
+/// Whether Steam did what `set_form` or `score_form` asked: only its clear yes counts.
+pub fn done(text: &str) -> Result<(), Refused> {
+    let answer = json::decode(text).map_err(|_| Refused::Json)?;
+    // The two interfaces wrap it under different names.
+    let answer = answer.get("response").or_else(|| answer.get("result")).ok_or(Refused::Json)?;
+    let result = answer.get("result").and_then(|n| whole(n, 0.0, i32::MAX as f64)).ok_or(Refused::Json)?;
+    // The names of the values that Steam did not take.
+    let all_taken = match answer.get("failedvalidation") {
+        None => true,
+        Some(Value::Array(names)) => names.is_empty(),
+        Some(_) => false,
+    };
+    if result == 1 && all_taken { Ok(()) } else { Err(Refused::NotDone(result as i32)) }
+}
+
+/// The query for some places of the leaderboard with the number `board`.
+pub fn entries_query(app_id: u32, board: u32, places: Places) -> Result<String, Refused> {
+    let range = |start: i64, end: i64, kind: &str| {
+        if end - start >= i64::from(MAX_ENTRIES) || end > i64::from(i32::MAX) {
+            return Err(Refused::Input);
+        }
+        Ok(format!("appid={app_id}&leaderboardid={board}&rangestart={start}&rangeend={end}&datarequest={kind}"))
+    };
+    match places {
+        Places::Ranks { first, last } if first >= 1 && first <= last => range(first.into(), last.into(), "RequestGlobal"),
+        Places::Ranks { .. } => Err(Refused::Input),
+        Places::Around { player, before, after } => {
+            Ok(format!("{}&steamid={}", range(-i64::from(before), after.into(), "RequestAroundUser")?, player.get()))
+        }
+    }
+}
+
+/// The places in the answer to `entries_query`. There are fewer than asked for where the leaderboard ends.
+pub fn entries(text: &str) -> Result<Vec<Entry>, Refused> {
+    let answer = json::decode(text).map_err(|_| Refused::Json)?;
+    let answer = answer.get("leaderboardEntryInformation").ok_or(Refused::Json)?;
+    let read = |one: &Value| {
+        let id = one.get("steamID").and_then(Value::as_str).and_then(steam_number)?;
+        let score = one.get("score").and_then(|n| whole(n, i32::MIN as f64, i32::MAX as f64))?;
+        let rank = one.get("rank").and_then(|n| whole(n, 1.0, u32::MAX as f64))?;
+        Some(Entry { id, score: score as i32, rank: rank as u32 })
+    };
+    match answer.get("leaderboardEntries") {
+        Some(Value::Array(all)) => all.iter().map(|one| read(one).ok_or(Refused::Json)).collect(),
+        _ => Err(Refused::Json),
+    }
+}
+
+/// The part of an answer that tells about `player`, and about nobody else.
+fn about(text: &str, player: SteamId) -> Result<Value, Refused> {
+    let answer = json::decode(text).map_err(|_| Refused::Json)?;
+    let answer = answer.get("playerstats").ok_or(Refused::Json)?;
+    let id = answer.get("steamID").and_then(Value::as_str).and_then(steam_number);
+    if id != Some(player.get()) || answer.get("error").is_some() {
+        return Err(Refused::Json);
+    }
+    Ok(answer.clone())
+}
+
+/// The list `name`. Steam leaves it out when it is empty.
+fn list<'a>(answer: &'a Value, name: &str) -> Result<&'a [Value], Refused> {
+    match answer.get(name) {
+        None => Ok(&[]),
+        Some(Value::Array(all)) => Ok(all),
+        Some(_) => Err(Refused::Json),
+    }
+}
+
+/// The text in the field `name` of `one`, or a refusal when there is none.
+fn text_of(one: &Value, name: &str) -> Result<String, Refused> {
+    one.get(name).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_string).ok_or(Refused::Json)
+}
+
+/// A whole number from `low` to `high`.
+fn whole(value: &Value, low: f64, high: f64) -> Option<i64> {
+    value.as_f64().filter(|n| n.fract() == 0.0 && (low..=high).contains(n)).map(|n| n as i64)
+}

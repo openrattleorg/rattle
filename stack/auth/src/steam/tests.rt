@@ -3,8 +3,11 @@
 use super::*;
 use crate::providers::STEAM_ENDPOINT;
 
+mod scores;
+
 const BACK: &str = "https://app.example/sign-in/back?state=abc";
 const ID: u64 = 76_561_197_960_287_930;
+const WHO: SteamId = SteamId::from_own_records(ID);
 const YES: &str = "ns:http://specs.openid.net/auth/2.0\nis_valid:true\n";
 
 /// The fields of an answer in the form of OpenID 2.0, section 10.1, made up here.
@@ -61,7 +64,7 @@ fn a_confirmed_answer_names_the_person() {
     let mut asked = answer();
     asked[1].1 = "check_authentication".to_string();
     assert_eq!(format!("state=abc&{}", read.question()), query(&asked));
-    assert_eq!(read.confirmed(YES), Ok(ID));
+    assert_eq!(read.confirmed(YES), Ok(WHO));
 }
 
 #[test]
@@ -79,7 +82,7 @@ fn only_a_clear_yes_confirms() {
     ] {
         assert_eq!(with("sig", "x").unwrap().confirmed(said), Err(Refused::NotConfirmed), "{said}");
     }
-    assert_eq!(with("sig", "x").unwrap().confirmed("is_valid:true\nns:http://specs.openid.net/auth/2.0"), Ok(ID));
+    assert_eq!(with("sig", "x").unwrap().confirmed("is_valid:true\nns:http://specs.openid.net/auth/2.0"), Ok(WHO));
 }
 
 #[test]
@@ -163,7 +166,7 @@ fn a_ticket_goes_out_as_hex_with_the_name_of_this_service() {
 #[test]
 fn a_ticket_names_a_player_only_when_steam_says_ok() {
     let good = r#"{"response":{"params":{"result":"OK","steamid":"76561197960287930","ownersteamid":"76561197960287931","vacbanned":false,"publisherbanned":true}}}"#;
-    assert_eq!(Player::read(good), Ok(Player { id: ID, owner: ID + 1, vac_banned: false, publisher_banned: true }));
+    assert_eq!(Player::read(good), Ok(Player { id: WHO, owner: ID + 1, vac_banned: false, publisher_banned: true }));
     for (from, to, refused) in [
         ("\"OK\"", "\"Expired\"", Refused::Ticket),
         ("\"params\"", "\"error\":{\"errorcode\":101,\"errordesc\":\"Invalid ticket\"},\"params\"", Refused::Ticket),

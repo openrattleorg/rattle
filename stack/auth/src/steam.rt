@@ -6,7 +6,8 @@
 //! Sign-in with Steam: what is sent, and what an answer has to be before it names anybody.
 //!
 //! Owns: the OpenID 2.0 sign-in of a website (`return_address`, `start_url`, `read` and `Answer`), the session ticket
-//! of a game (`ticket_query`, `Player`) and a player's name (`name_query`, `name`).
+//! of a game (`ticket_query`, `Player`), a player's name (`name_query`, `name`), and in `scores` the player's
+//! achievements, stats and places on a leaderboard.
 //! Never absorbs: the requests, the wait for the person and the web API key, which are in `openid::SteamSignIn` and
 //! `openid::SteamApi`.
 //!
@@ -20,6 +21,8 @@ use crate::oauth::{self, State};
 use crate::providers::{steam_id, steam_number};
 use json::Value;
 
+pub mod scores;
+
 const VERSION: &str = "http://specs.openid.net/auth/2.0";
 /// Lets the person choose the account at Steam (OpenID 2.0, section 9.1).
 const ANY_ACCOUNT: &str = "http://specs.openid.net/auth/2.0/identifier_select";
@@ -29,7 +32,25 @@ const SIGNED: [&str; 6] = ["op_endpoint", "return_to", "response_nonce", "assoc_
 /// <https://partner.steamgames.com/doc/api/ISteamUser>
 pub const MAX_TICKET: usize = 2560;
 
-/// Why an answer names nobody. It holds nothing of the answer.
+/// The 64-bit id of a player who signed in: `Answer::confirmed` and `Player::read` give it. What is written for a player
+/// takes this type and no number, so an id that a game or a browser sent along does not get there by accident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SteamId(u64);
+
+impl SteamId {
+    /// The number, to keep with the account or in the session.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The id that this server kept from a checked sign-in, read back from its own session or account. Whoever calls
+    /// this vouches for the number: never call it with one that a request brought.
+    pub const fn from_own_records(id: u64) -> SteamId {
+        SteamId(id)
+    }
+}
+
+/// Why an answer names nobody, or a request was not made or not done. It holds no text of the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// The person went back without signing in.
@@ -50,10 +71,13 @@ pub enum Refused {
     Unsigned,
     /// Steam did not confirm the answer.
     NotConfirmed,
-    /// The ticket is empty or too long, or no identity was named.
+    /// The ticket is empty or too long, no identity was named, or `scores` was given something it does not send.
     Input,
     /// Steam did not take the ticket.
     Ticket,
+    /// Steam answered that it did not do it, with this number of its own: 8 is a value it does not take, 15 a right
+    /// that the key lacks. <https://partner.steamgames.com/doc/api/steam_api#EResult>
+    NotDone(i32),
     /// The answer of the web API is not the JSON that was asked for.
     Json,
 }
@@ -137,12 +161,12 @@ impl Answer {
         &self.question
     }
 
-    /// The person's 64-bit Steam id, when `said`, the body of Steam's answer to `question`, confirms it
+    /// The person's Steam id, when `said`, the body of Steam's answer to `question`, confirms it
     /// (OpenID 2.0, sections 4.1.1 and 11.4.2.2). Give it nothing but what Steam sent with the status 200.
-    pub fn confirmed(self, said: &str) -> Result<u64, Refused> {
+    pub fn confirmed(self, said: &str) -> Result<SteamId, Refused> {
         let only = |name: &str, line: &str| said.split('\n').filter(|l| l.starts_with(name)).eq([line]);
         if only("is_valid:", "is_valid:true") && only("ns:", &format!("ns:{VERSION}")) {
-            Ok(self.id)
+            Ok(SteamId(self.id))
         } else {
             Err(Refused::NotConfirmed)
         }
@@ -164,8 +188,8 @@ pub fn ticket_query(app_id: u32, ticket: &[u8], identity: &str) -> Result<String
 /// The player whose session ticket Steam took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Player {
-    /// The player's 64-bit Steam id. Find the account by this one.
-    pub id: u64,
+    /// The player's Steam id. Find the account by this one.
+    pub id: SteamId,
     /// Who owns the game: somebody else when the game is lent through a Steam family.
     pub owner: u64,
     /// Valve's anti-cheat system banned the player from this game.
@@ -192,7 +216,7 @@ impl Player {
             Some(Value::Bool(banned)) => Ok(*banned),
             _ => Err(Refused::Json),
         };
-        Ok(Player { id: id("steamid")?, owner: id("ownersteamid")?, vac_banned: banned("vacbanned")?, publisher_banned: banned("publisherbanned")? })
+        Ok(Player { id: SteamId(id("steamid")?), owner: id("ownersteamid")?, vac_banned: banned("vacbanned")?, publisher_banned: banned("publisherbanned")? })
     }
 }
 
