@@ -82,6 +82,7 @@ READS = {
     "test_library_consts": ("rattle/",),
     "test_live_stats": ("AGENTS.md", "site/", "tools/"),
     "test_live_tables": ("FUNCTIONALITY-CHECKLIST.yaml", "site/index.html", "site/live-tables.js", "site/support.json"),
+    "test_macos_port": ("rattle/",),
     "test_md_links": ("*",),
     "test_merge_queue": ("GC.yaml",),
     "test_merge_tier": ("tools/maintainer/merge_tier.py",),
