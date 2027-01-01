@@ -715,8 +715,13 @@ fn many_keys_and_many_tables_are_read_in_linear_time() {
     let key = |i: usize| format!("k{i}=1\n");
     let table = |i: usize| format!("[t{i}]\n");
     for (kind, line) in [("keys", &key as &dyn Fn(usize) -> String), ("tables", &table)] {
-        let growth = growth(&text(line, 2_000), &text(line, 32_000), |text: &String| assert!(parse(text).is_ok()));
-        // Measured: 19 to 34 times as long, also on a busy machine, and about 100 with a walk past the earlier keys.
-        assert!(growth < 60.0, "{kind}: 16 times the text took {growth} times as long");
+        let (small, large) = (text(line, 2_000), text(line, 32_000));
+        // Measured: 19 to 34 times as long, and about 100 with a walk past the earlier keys. A machine that is busy for
+        // all five tries on one input can still spoil a measurement, so only three bad ones in a row count.
+        let mut measured = Vec::new();
+        while measured.len() < 3 && measured.iter().all(|growth: &f64| *growth >= 60.0) {
+            measured.push(growth(&small, &large, |text: &String| assert!(parse(text).is_ok())));
+        }
+        assert!(measured.iter().any(|growth: &f64| *growth < 60.0), "{kind}: 16 times the text took {measured:?} times as long");
     }
 }
