@@ -244,6 +244,21 @@ class Verdict(unittest.TestCase):
                              lambda: now[0], rerun=asked.append, rerun_whole=refused)
             self.assertEqual((got, now[0] < 1000), (code, code == 0), left)
 
+    def test_after_a_lost_run_the_next_red_one_has_its_turn(self):
+        def of(suite, conclusion, number):
+            return {**check(conclusion, number=number, name="trusted-base"), "check_suite": {"id": suite}}
+        first, second, green, asked, now = of(1, "failure", 1), of(2, "cancelled", 2), of(3, "success", 3), [], [0]
+        def answer(*_):
+            return [[first, second, green], [second, green], [of(2, "success", 4), green]][len(asked)]
+        def pass_time(seconds):
+            now[0] += seconds
+            self.assertLess(now[0], 3600, "it waits for ever")
+        def refused(_):
+            raise OSError("HTTP 403")
+        got = ci_ok.main(["a" * 40, "--check", "trusted-base", "--rerun", "--wait"], answer, pass_time, lambda: now[0],
+                         rerun=asked.append, rerun_whole=refused)
+        self.assertEqual((got, asked), (0, [first, second]))
+
     def test_an_answer_github_did_not_give_is_no_pass(self):
         def down(*_):
             raise OSError("no network")
