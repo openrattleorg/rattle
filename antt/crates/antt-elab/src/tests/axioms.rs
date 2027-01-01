@@ -1407,9 +1407,9 @@ fn axiom_statements_forbid_tactics_unfold_and_synthesized_instances() {
 #[test]
 fn choice_sensitive_axiom_cone_enforces_layer3a_guard_rule() {
     // 1. Sealed (abstract) definition whose body uses a tactic, NOT unfolded by the axiom -> accepted.
-    let sealed_ok = check(&format!(
-        "{NAT}sealed_tac : ℕ → ℕ\nsealed_tac n = assumption\n\nP : ℕ → Type 0\nP _ = ℕ\n\naxiom ok_sealed : P (sealed_tac zero)\n"
-    ));
+    let sealed_ok = check(
+        "sealed_tac : ℕ → ℕ\nsealed_tac n = assumption\n\nP : ℕ → Type 0\nP _ = ℕ\n\naxiom ok_sealed : P (sealed_tac zero)\n",
+    );
     assert_eq!(
         decl(&sealed_ok, "sealed_tac").status,
         Status::Admitted,
@@ -1424,9 +1424,9 @@ fn choice_sensitive_axiom_cone_enforces_layer3a_guard_rule() {
     );
 
     // 2. Plain `abbrev` whose body uses a tactic and IS unfolded while checking the axiom's type -> rejected (from_body = true).
-    let abbrev_unfolded = check(&format!(
-        "{NAT}abbrev ty_tac : ℕ → Type 0\nty_tac n = let x : ℕ = assumption in ℕ\n\naxiom bad_abbrev_cone : ty_tac zero\n"
-    ));
+    let abbrev_unfolded = check(
+        "abbrev ty_tac : ℕ → Type 0\nty_tac n = let x : ℕ = assumption in ℕ\n\naxiom bad_abbrev_cone : Id (ty_tac zero) zero zero\n",
+    );
     assert_eq!(
         decl(&abbrev_unfolded, "ty_tac").status,
         Status::Admitted,
@@ -1450,9 +1450,9 @@ fn choice_sensitive_axiom_cone_enforces_layer3a_guard_rule() {
     );
 
     // 3. Definition whose signature uses a tactic (type_choice_sensitive), merely referenced by an axiom -> rejected (from_body = false).
-    let sig_tainted = check(&format!(
-        "{NAT}helper_sig : (n : ℕ) → Id ℕ (assumption) n\nhelper_sig n = refl\n\naxiom bad_sig_cone : (n : ℕ) → Id (Id ℕ n n) (helper_sig n) (helper_sig n)\n"
-    ));
+    let sig_tainted = check(
+        "helper_sig : (n : ℕ) → Id ℕ (assumption) n\nhelper_sig n = refl\n\naxiom bad_sig_cone : (n : ℕ) → Id (Id ℕ n n) (helper_sig n) (helper_sig n)\n",
+    );
     assert_eq!(
         decl(&sig_tainted, "helper_sig").status,
         Status::Admitted,
@@ -1476,9 +1476,9 @@ fn choice_sensitive_axiom_cone_enforces_layer3a_guard_rule() {
     );
 
     // 4. Clean `abbrev` with no tactics, `unfold … in`, or synthesized instance lookups -> accepted.
-    let clean = check(&format!(
-        "{NAT}abbrev id_clean : ℕ → ℕ\nid_clean n = n\n\naxiom ok_clean : Id ℕ (id_clean zero) zero\n"
-    ));
+    let clean = check(
+        "abbrev id_clean : ℕ → ℕ\nid_clean n = n\n\naxiom ok_clean : Id ℕ (id_clean zero) zero\n",
+    );
     assert_eq!(
         decl(&clean, "ok_clean").status,
         Status::Axiom,

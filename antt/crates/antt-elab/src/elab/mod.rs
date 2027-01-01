@@ -2736,6 +2736,8 @@ impl Table {
             declared_here: _,
             // which modules a host's entry has: names alone, and only a datum of a refusal's message goes by them
             modules_of_an_entry: _,
+            // NOT HELD (transitional Layer 3a): in-memory, single-crate choice-sensitivity marks; Layer 3b moves these into `Global` + artifact envelope for cross-module persistence and oracle parity
+            choice_marks: _,
         } = &**shared;
         let mut left: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         let mut put = |kind: &str, name: &str, what: String| {

@@ -1151,9 +1151,10 @@ impl Elaborating {
             let (mut figs, at) = (Figures::default(), first_place(tk, group));
             figs.pending.kind = kind_of(group);
             let told = telling::broke_down(tk, at, stopped, telling::nothing());
-            let (rows, derived, opened, no_type_at, hold_calls, door) = Default::default();
+            let (rows, choices, derived, opened, no_type_at, hold_calls, door) = Default::default();
             Ran {
                 rows,
+                choices,
                 derived,
                 opened,
                 no_type_at,

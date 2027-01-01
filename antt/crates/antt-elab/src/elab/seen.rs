@@ -595,6 +595,8 @@ impl<'a> Seen<'a> {
     pub fn choice_marks(&self, g: GlobalId) -> antt_tree::made::ChoiceMarks {
         let kernel = self.table.get(g).kernel;
         self.table
+            .part(g)
+            .0
             .choice_marks
             .get(&g)
             .filter(|(k, _)| *k == kernel)
