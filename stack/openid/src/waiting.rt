@@ -10,7 +10,7 @@
 //!
 //! In memory: with several servers, send a browser back to the one it started at.
 
-use auth::oauth::{Nonce, State, Verifier};
+use auth::oauth::State;
 use crypto::ct;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -20,27 +20,27 @@ pub const LIFETIME: u64 = 600;
 /// The most sign-ins that wait at once.
 pub const MAX_WAITING: usize = 10_000;
 
-pub(crate) struct Pending {
+pub(crate) struct Pending<T> {
     pub browser: String,
-    pub verifier: Verifier,
     pub state: State,
-    pub nonce: Nonce,
+    /// What else this kind of sign-in needs when the person comes back.
+    pub kept: T,
     pub started: u64,
 }
 
-pub(crate) struct Waiting {
+pub(crate) struct Waiting<T> {
     /// The oldest first.
-    list: Mutex<VecDeque<Pending>>,
+    list: Mutex<VecDeque<Pending<T>>>,
     max: usize,
 }
 
-impl Waiting {
-    pub fn new(max: usize) -> Waiting {
+impl<T> Waiting<T> {
+    pub fn new(max: usize) -> Waiting<T> {
         Waiting { list: Mutex::new(VecDeque::new()), max }
     }
 
     /// Adds one. When `max` wait already, the oldest makes room.
-    pub fn put(&self, pending: Pending, now: u64) {
+    pub fn put(&self, pending: Pending<T>, now: u64) {
         let mut list = crate::lock(&self.list);
         list.retain(|p| is_live(p, now));
         while list.len() >= self.max {
@@ -55,7 +55,7 @@ impl Waiting {
     }
 
     /// Takes out the sign-in with this state, if this browser started it and it is not too old.
-    pub fn take(&self, browser: &str, state: &str, now: u64) -> Option<Pending> {
+    pub fn take(&self, browser: &str, state: &str, now: u64) -> Option<Pending<T>> {
         let mut list = crate::lock(&self.list);
         let at = list.iter().position(|p| {
             ct::eq(p.state.as_str().as_bytes(), state.as_bytes()) && ct::eq(p.browser.as_bytes(), browser.as_bytes())
@@ -64,6 +64,6 @@ impl Waiting {
     }
 }
 
-fn is_live(pending: &Pending, now: u64) -> bool {
+fn is_live<T>(pending: &Pending<T>, now: u64) -> bool {
     now.saturating_sub(pending.started) <= LIFETIME
 }

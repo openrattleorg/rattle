@@ -1,0 +1,218 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Sign-in with Steam: what is sent, and what an answer has to be before it names anybody.
+//!
+//! Owns: the OpenID 2.0 sign-in of a website (`return_address`, `start_url`, `read` and `Answer`), the session ticket
+//! of a game (`ticket_query`, `Player`) and a player's name (`name_query`, `name`).
+//! Never absorbs: the requests, the wait for the person and the web API key, which are in `openid::SteamSignIn` and
+//! `openid::SteamApi`.
+//!
+//! The browser brings the answer of a website sign-in, so anyone can write one. `read` therefore gives no id: it gives
+//! an `Answer`, which gives its id only for the text in which Steam itself confirmed it.
+//!
+//! <https://openid.net/specs/openid-authentication-2_0.html>
+//! <https://partner.steamgames.com/doc/features/auth>
+
+use crate::oauth::{self, State};
+use crate::providers::{steam_id, steam_number};
+use json::Value;
+
+const VERSION: &str = "http://specs.openid.net/auth/2.0";
+/// Lets the person choose the account at Steam (OpenID 2.0, section 9.1).
+const ANY_ACCOUNT: &str = "http://specs.openid.net/auth/2.0/identifier_select";
+/// What the signature has to cover (OpenID 2.0, section 10.1).
+const SIGNED: [&str; 6] = ["op_endpoint", "return_to", "response_nonce", "assoc_handle", "claimed_id", "identity"];
+/// The longest ticket: `GetTicketForWebApiResponse_t` has room for this many bytes.
+/// <https://partner.steamgames.com/doc/api/ISteamUser>
+pub const MAX_TICKET: usize = 2560;
+
+/// Why an answer names nobody. It holds nothing of the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The person went back without signing in.
+    Cancelled,
+    /// Not a query, a field twice, or a control character in a field.
+    Query,
+    /// Neither a sign-in nor a cancelled one.
+    Mode,
+    /// Not OpenID 2.0.
+    Version,
+    /// Another provider's answer.
+    Endpoint,
+    /// An answer for another address or another sign-in.
+    ReturnAddress,
+    /// The claimed id is not the address of a Steam account, or the two ids differ.
+    Id,
+    /// The signature leaves out a field that has to be covered.
+    Unsigned,
+    /// Steam did not confirm the answer.
+    NotConfirmed,
+    /// The ticket is empty or too long, or no identity was named.
+    Input,
+    /// Steam did not take the ticket.
+    Ticket,
+    /// The answer of the web API is not the JSON that was asked for.
+    Json,
+}
+
+/// The address that Steam sends the person back to: `back`, the full address of the app's route, with the state of
+/// this one sign-in. `back` is `https` (or `http` on this computer) and has no query.
+pub fn return_address(back: &str, state: &State) -> Result<String, oauth::Refused> {
+    oauth::check_endpoint(back)?;
+    Ok(format!("{back}?state={}", state.as_str()))
+}
+
+/// The address to send the browser to (OpenID 2.0, section 9.1). Steam shows the person the site of `return_to`.
+pub fn start_url(endpoint: &str, return_to: &str) -> String {
+    let site = return_to.match_indices('/').nth(2).and_then(|(at, _)| return_to.get(..=at)).unwrap_or(return_to);
+    let fields = [
+        ("ns", VERSION),
+        ("mode", "checkid_setup"),
+        ("claimed_id", ANY_ACCOUNT),
+        ("identity", ANY_ACCOUNT),
+        ("return_to", return_to),
+        ("realm", site),
+    ];
+    format!("{endpoint}?{}", form(fields))
+}
+
+/// The fields as a query, each with `openid.` before its name.
+fn form<'a>(fields: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let fields: Vec<String> =
+        fields.into_iter().map(|(name, value)| format!("openid.{}={}", oauth::percent_encode(name), oauth::percent_encode(value))).collect();
+    fields.join("&")
+}
+
+/// An answer that fits this sign-in, and that Steam has not confirmed yet.
+#[derive(Debug)]
+pub struct Answer {
+    id: u64,
+    question: String,
+}
+
+/// Reads the query that the browser came back with. `endpoint` is Steam's and `return_to` is the address that this
+/// sign-in was started with.
+pub fn read(query: &str, endpoint: &str, return_to: &str) -> Result<Answer, Refused> {
+    let pairs = oauth::parse_query(query).map_err(|()| Refused::Query)?;
+    let fields: Vec<(&str, &str)> =
+        pairs.iter().filter_map(|(name, value)| Some((name.strip_prefix("openid.")?, value.as_str()))).collect();
+    // The text that Steam signs has a field in each line, so a line break could pass one field off as two.
+    if fields.iter().any(|(name, value)| name.chars().chain(value.chars()).any(char::is_control)) {
+        return Err(Refused::Query);
+    }
+    let field = |wanted: &str| fields.iter().find(|(name, _)| *name == wanted).map(|(_, value)| *value).unwrap_or("");
+    match field("mode") {
+        "id_res" => {}
+        "cancel" => return Err(Refused::Cancelled),
+        _ => return Err(Refused::Mode),
+    }
+    if field("ns") != VERSION {
+        return Err(Refused::Version);
+    }
+    if field("op_endpoint") != endpoint {
+        return Err(Refused::Endpoint);
+    }
+    if field("return_to") != return_to {
+        return Err(Refused::ReturnAddress);
+    }
+    let id = steam_id(field("claimed_id")).ok_or(Refused::Id)?;
+    if field("identity") != field("claimed_id") {
+        return Err(Refused::Id);
+    }
+    let covers = |name: &&str| !field(name).is_empty() && field("signed").split(',').any(|signed| signed == *name);
+    if !SIGNED.iter().all(covers) {
+        return Err(Refused::Unsigned);
+    }
+    // OpenID 2.0, section 11.4.2.1: every field as it came, but for the mode.
+    let question = form(fields.iter().map(|&(name, value)| (name, if name == "mode" { "check_authentication" } else { value })));
+    Ok(Answer { id, question })
+}
+
+impl Answer {
+    /// The form to post to Steam's endpoint, to ask whether the answer is its own.
+    pub fn question(&self) -> &str {
+        &self.question
+    }
+
+    /// The person's 64-bit Steam id, when `said`, the body of Steam's answer to `question`, confirms it
+    /// (OpenID 2.0, sections 4.1.1 and 11.4.2.2). Give it nothing but what Steam sent with the status 200.
+    pub fn confirmed(self, said: &str) -> Result<u64, Refused> {
+        let only = |name: &str, line: &str| said.split('\n').filter(|l| l.starts_with(name)).eq([line]);
+        if only("is_valid:", "is_valid:true") && only("ns:", &format!("ns:{VERSION}")) {
+            Ok(self.id)
+        } else {
+            Err(Refused::NotConfirmed)
+        }
+    }
+}
+
+/// The query that asks Steam whose `ticket` this is. `identity` is the text that the game gave to
+/// `GetAuthTicketForWebApi`. It has to be there: without one, Steam also takes a ticket that the player gave to
+/// somebody else's server, who could then sign in here as that player.
+/// <https://partner.steamgames.com/doc/webapi/ISteamUserAuth>
+pub fn ticket_query(app_id: u32, ticket: &[u8], identity: &str) -> Result<String, Refused> {
+    if ticket.is_empty() || ticket.len() > MAX_TICKET || identity.is_empty() {
+        return Err(Refused::Input);
+    }
+    let ticket: String = ticket.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("appid={app_id}&ticket={ticket}&identity={}", oauth::percent_encode(identity)))
+}
+
+/// The player whose session ticket Steam took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Player {
+    /// The player's 64-bit Steam id. Find the account by this one.
+    pub id: u64,
+    /// Who owns the game: somebody else when the game is lent through a Steam family.
+    pub owner: u64,
+    /// Valve's anti-cheat system banned the player from this game.
+    pub vac_banned: bool,
+    /// The game's publisher banned the player.
+    pub publisher_banned: bool,
+}
+
+impl Player {
+    /// Reads the answer to `ticket_query`. Steam's page does not show one; this is the form that other clients describe.
+    pub fn read(text: &str) -> Result<Player, Refused> {
+        let answer = json::decode(text).map_err(|_| Refused::Json)?;
+        let answer = answer.get("response").ok_or(Refused::Json)?;
+        if answer.get("error").is_some() {
+            return Err(Refused::Ticket);
+        }
+        let member = |name: &str| answer.get("params").and_then(|params| params.get(name));
+        if member("result").and_then(Value::as_str).ok_or(Refused::Json)? != "OK" {
+            return Err(Refused::Ticket);
+        }
+        let id = |name: &str| member(name).and_then(Value::as_str).and_then(steam_number).ok_or(Refused::Json);
+        // A missing one is not a no.
+        let banned = |name: &str| match member(name) {
+            Some(Value::Bool(banned)) => Ok(*banned),
+            _ => Err(Refused::Json),
+        };
+        Ok(Player { id: id("steamid")?, owner: id("ownersteamid")?, vac_banned: banned("vacbanned")?, publisher_banned: banned("publisherbanned")? })
+    }
+}
+
+/// The query that asks for the name of the player `id`.
+/// <https://partner.steamgames.com/doc/webapi/ISteamUser#GetPlayerSummaries>
+pub fn name_query(id: u64) -> String {
+    format!("steamids={id}")
+}
+
+/// The name of the player `id` in the answer to `name_query`: `None` when Steam told none. Players can change it at
+/// any time and two can have the same one.
+pub fn name(text: &str, id: u64) -> Result<Option<String>, Refused> {
+    let answer = json::decode(text).map_err(|_| Refused::Json)?;
+    let Some(Value::Array(players)) = answer.get("response").and_then(|answer| answer.get("players")) else {
+        return Err(Refused::Json);
+    };
+    let is_the_player = |player: &&Value| player.get("steamid").and_then(Value::as_str).and_then(steam_number) == Some(id);
+    let name = players.iter().find(is_the_player).and_then(|player| player.get("personaname")).and_then(Value::as_str);
+    Ok(name.filter(|name| !name.is_empty()).map(str::to_string))
+}
+
+#[cfg(test)]
+mod tests;

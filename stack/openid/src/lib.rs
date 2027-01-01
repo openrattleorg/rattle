@@ -5,6 +5,8 @@
 //! (OpenID Connect Core 1.0, section 3.1: the authorization code flow, always with PKCE). See issue #1408.
 //! `AccountSignIn` does the same at GitHub, Discord, X, Amazon, Facebook and LinkedIn, where the provider is asked who it
 //! is (#1411, #1409). LinkedIn alone takes no PKCE from a website.
+//! `SteamSignIn` signs people in at Steam, which speaks the older OpenID 2.0, and `SteamApi` checks a game's session
+//! ticket and reads a player's name (#1412).
 //!
 //! Owns: the requests to the provider over `https` (its discovery document, its keys, the change of the code for
 //! tokens, a person's profile, the renewal and the return of a token), the sign-ins that wait for the person to come back, and the cookie that ties each to one browser.
@@ -38,8 +40,9 @@
 //! - A name that came through the browser, as Apple's does, fills a gap at most. An address that came so is not read.
 //! - A provider without an ID token is asked who holds the access token, and only one that this server got for its own
 //!   code. An answer without a usable id signs nobody in.
+//! - An answer from Steam names somebody only when Steam itself, asked by this server, confirmed it (`auth::steam`).
 //! - A renewal always leaves the refresh token to use next: the new one, or the old one when none came.
-//! - The client secret, the code and the tokens are in no error and in no `Debug`, and neither is a profile.
+//! - The client secret, Steam's web API key, the code, the tokens and the tickets are in no error and in no `Debug`, and neither is a profile.
 
 use auth::discovery::{self, Document};
 use auth::id_token::{self, Expected, IdToken, Issuer};
@@ -59,12 +62,14 @@ mod apple;
 pub mod desktop;
 mod known;
 mod profile;
+mod steam;
 mod waiting;
 
 pub use account::{Account, AccountSignIn};
 pub use apple::AppleKey;
 pub use known::{Tenant, TokenIssuer};
 pub use profile::Profile;
+pub use steam::{SteamApi, SteamSignIn};
 pub use waiting::{LIFETIME, MAX_WAITING};
 
 /// The cookie that names the browser. It holds a random value and nothing else.
@@ -167,6 +172,8 @@ pub enum Error {
     Profile,
     /// The provider's document names no address for this.
     NotOffered,
+    /// An answer about somebody at Steam was refused, or Steam did not confirm it.
+    Steam(auth::steam::Refused),
 }
 
 /// Somebody who signed in.
@@ -213,7 +220,13 @@ struct Flow {
     /// The `User-Agent` field, for a provider that wants one.
     agent: Option<&'static str>,
     ways: Ways,
-    waiting: Waiting,
+    waiting: Waiting<Kept>,
+}
+
+/// What a sign-in with a code keeps here until the person comes back.
+struct Kept {
+    verifier: Verifier,
+    nonce: Nonce,
 }
 
 /// A person who came back with a good code.
@@ -359,11 +372,7 @@ impl SignIn {
 
 impl Flow {
     fn start(&self, request: &http::request::Request, now: u64) -> Result<http::response::Response, Error> {
-        // One name for each browser, so sign-ins in two tabs do not disturb each other.
-        let browser = match browser_of(request, self.app.cookie()) {
-            Some(browser) => browser,
-            None => base64url::encode(&random()?),
-        };
+        let browser = browser_for(request, self.app.cookie())?;
         // Three buffers: the state is in the address, and must say nothing about the other two.
         let verifier = Verifier::new(&random()?).map_err(Error::Request)?;
         let state = State::new(&random()?).map_err(Error::Request)?;
@@ -381,12 +390,8 @@ impl Flow {
         let address = oauth::authorization_url(&self.document.authorization_endpoint, &asked).map_err(Error::Request)?;
         let same_site = if self.app.comes_back_in_a_form() { SameSite::None } else { SameSite::Lax };
         let cookie = SetCookie::new(self.app.cookie(), &browser).max_age(LIFETIME).same_site(same_site);
-        self.waiting.put(Pending { browser, verifier, state, nonce, started: now }, now);
-        let answer = http::response::Response::new(302)
-            .header("Location", &address)
-            .and_then(|answer| answer.header("Cache-Control", "no-store"))
-            .map_err(|_| Error::Request(oauth::Refused::Endpoint))?;
-        cookie.add_to(answer).map_err(|_| Error::Settings("the cookie could not be written"))
+        self.waiting.put(Pending { browser, state, kept: Kept { verifier, nonce }, started: now }, now);
+        sent_to(&address, cookie)
     }
 
     fn finish(&self, request: &http::request::Request, body: &[u8], now: u64) -> Result<Back, Error> {
@@ -402,9 +407,9 @@ impl Flow {
             RedirectResult::Code(code) => code,
             RedirectResult::Error { error, .. } => return Err(Error::Denied(error)),
         };
-        let token = self.change(&code, &pending.verifier, now)?;
+        let token = self.change(&code, &pending.kept.verifier, now)?;
         let name = oauth::redirect_parameter(query, "user").filter(|_| form).and_then(|user| apple::name(&user));
-        Ok(Back { token, nonce: pending.nonce, unsigned: Profile { name, email: None, email_verified: None } })
+        Ok(Back { token, nonce: pending.kept.nonce, unsigned: Profile { name, email: None, email_verified: None } })
     }
 
     /// Changes the code for tokens at the token endpoint.
@@ -519,6 +524,24 @@ fn browser_of(request: &http::request::Request, name: &str) -> Option<String> {
         [one] if base64url::decode(one).is_ok_and(|bytes| bytes.len() == oauth::MIN_RANDOM) => Some(one.to_string()),
         _ => None,
     }
+}
+
+/// The browser's name in the cookie `name`, or a new one. One name for each browser, so sign-ins in two tabs do not
+/// disturb each other.
+fn browser_for(request: &http::request::Request, name: &str) -> Result<String, Error> {
+    Ok(match browser_of(request, name) {
+        Some(browser) => browser,
+        None => base64url::encode(&random()?),
+    })
+}
+
+/// The answer that sends the browser to the provider at `address`, with the cookie that names it.
+fn sent_to(address: &str, cookie: SetCookie) -> Result<http::response::Response, Error> {
+    let answer = http::response::Response::new(302)
+        .header("Location", address)
+        .and_then(|answer| answer.header("Cache-Control", "no-store"))
+        .map_err(|_| Error::Request(oauth::Refused::Endpoint))?;
+    cookie.add_to(answer).map_err(|_| Error::Settings("the cookie could not be written"))
 }
 
 /// The first `state` of a query. `oauth::check_redirect` reads the query in full and refuses a second one.

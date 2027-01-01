@@ -1,6 +1,6 @@
 # openid
 
-Sign in with any OpenID Connect provider, from the button to a checked ID token (OpenID Connect Core 1.0, the authorization code flow with PKCE), and with GitHub, Discord, X, Amazon, Facebook and LinkedIn. Issue: [#1408](https://github.com/openrattleorg/rattle/issues/1408). The checks are [`auth`](../auth/README.md)'s; this crate makes the requests over https with [`client`](../client/README.md), keeps what a sign-in needs until the person comes back, and ties it to their browser.
+Sign in with any OpenID Connect provider, from the button to a checked ID token (OpenID Connect Core 1.0, the authorization code flow with PKCE), and with GitHub, Discord, X, Amazon, Facebook, LinkedIn and Steam. Issues: [#1408](https://github.com/openrattleorg/rattle/issues/1408), [#1412](https://github.com/openrattleorg/rattle/issues/1412). The checks are [`auth`](../auth/README.md)'s; this crate makes the requests over https with [`client`](../client/README.md), keeps what a sign-in needs until the person comes back, and ties it to their browser.
 
 ```rust
 let sign_in = openid::SignIn::connect(app, roots, now)?;  // once, at start: reads the provider's document and keys
@@ -149,6 +149,33 @@ let profile = sign_in.profile(&person)?;                   // name, email, email
 - **X** ends a code after 30 seconds. A person who waits longer on the way back has to start again.
 - **Renewing and giving back**: Discord and X take tokens back. For the others `revoke` answers `Error::NotOffered`: GitHub and Facebook have ways of their own, which are not here, and Amazon's and LinkedIn's pages name none. Discord and Amazon give a refresh token, LinkedIn only to some partners. X gives one only for the scope `offline.access`, which is not asked for. GitHub's OAuth apps get tokens that do not expire. Facebook has no refresh tokens, so `renew` answers `Error::NotOffered` too.
 
+## Steam
+
+Steam speaks OpenID 2.0, an older standard with no client id and no secret. A website has nothing to register:
+
+```rust
+let sign_in = SteamSignIn::new(back, roots);               // reads nothing yet
+
+let answer = sign_in.start(call.request, now)?;            // GET /sign-in
+let id: u64 = sign_in.finish(call.request, now)?;          // GET /sign-in/back: the 64-bit Steam id
+```
+
+A game sends the bytes it got from `GetAuthTicketForWebApi`, and the server asks Steam whose they are:
+
+```rust
+let steam = SteamApi::publisher(key, roots);               // or ::user, with the key of a Steam account
+let player = steam.player(app_id, &ticket, "my-service")?; // id, owner, vac_banned, publisher_banned
+let name = steam.name(player.id)?;                         // None when Steam tells none
+```
+
+- **What the browser brings proves nothing until Steam says so.** Each answer goes back to Steam (`check_authentication`), and only a clear yes gives an id. Before that, the answer has to come from Steam's own address, carry exactly the return address of this sign-in, name an id in Steam's own form, and have all of that under its signature.
+- **The return address carries the state**, and Steam signs it. So an answer works once, and only in the browser that started.
+- **`identity` names your service.** Give the same text to `GetAuthTicketForWebApi` in the game. Steam then refuses a ticket that was made for somebody else.
+- **Take a ticket once, over `https`**, and start your own session for the id. This crate does not remember the tickets it has seen.
+- **Bans and lent games are for the app to decide.** `owner` is another id than `id` when the game is lent.
+- **The id is the account.** A name can change at any time and two players can have the same one.
+- The web API key goes in a header, never in an address. A publisher's key belongs on a server only.
+
 ## What it keeps
 
 - **Only https, only to who it should be.** The provider's certificate has to lead to `roots`. An answer that redirects is an error, never followed.
@@ -166,4 +193,4 @@ let profile = sign_in.profile(&person)?;                   // name, email, email
 - **Not a store for tokens.** Keep the refresh token yourself, and renew once at a time for each person: a provider that sees an old one again may end them all.
 - **One server's memory.** The sign-ins that wait are kept in memory: with several servers, send a browser back to the one it started at. A restart ends the sign-ins that were under way; the person tries again.
 - **Not a way to reach an account by e-mail address.** Find it by issuer and subject together. An address can change hands.
-- **Tested, not proved, and with no outside review.** `stack/test.sh openid` runs whole sign-ins against a provider on loopback that speaks TLS and checks what it is sent. The documents of Google, GitLab.com, Microsoft and Apple were read from the real addresses on 23 December 2026, and the answers of GitHub, Discord, X, Amazon, Facebook and LinkedIn in the tests are made up after their pages, not recorded, but nobody has signed in with a real account yet. `stack/controls.py openid` plants a bug in each guard and requires that its test fails.
+- **Tested, not proved, and with no outside review.** `stack/test.sh openid` runs whole sign-ins against a provider on loopback that speaks TLS and checks what it is sent. The documents of Google, GitLab.com, Microsoft and Apple were read from the real addresses on 23 December 2026, and the answers of GitHub, Discord, X, Amazon, Facebook and LinkedIn in the tests are made up after their pages, not recorded, but nobody has signed in with a real account yet. For Steam the tests ask a stand-in on loopback that was written from the documentation, and Steam itself was never asked. Its page on session tickets shows no example answer, so the names of the fields in that answer come from what other clients read. `stack/controls.py openid` plants a bug in each guard and requires that its test fails.

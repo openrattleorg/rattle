@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::providers::STEAM_ENDPOINT;
+
+const BACK: &str = "https://app.example/sign-in/back?state=abc";
+const ID: u64 = 76_561_197_960_287_930;
+const YES: &str = "ns:http://specs.openid.net/auth/2.0\nis_valid:true\n";
+
+/// The fields of an answer in the form of OpenID 2.0, section 10.1, made up here.
+fn answer() -> Vec<(&'static str, String)> {
+    let person = format!("https://steamcommunity.com/openid/id/{ID}");
+    vec![
+        ("ns", VERSION.to_string()),
+        ("mode", "id_res".to_string()),
+        ("op_endpoint", STEAM_ENDPOINT.to_string()),
+        ("claimed_id", person.clone()),
+        ("identity", person),
+        ("return_to", BACK.to_string()),
+        ("response_nonce", "2026-12-23T12:00:00Zmade+up/=".to_string()),
+        ("assoc_handle", "1234567890".to_string()),
+        ("signed", "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle".to_string()),
+        ("sig", "bWFkZSB1cA+/=".to_string()),
+    ]
+}
+
+fn query(fields: &[(&str, String)]) -> String {
+    format!("state=abc&{}", form(fields.iter().map(|(name, value)| (*name, value.as_str()))))
+}
+
+/// What comes of the answer with `name` changed to `value`.
+fn with(name: &str, value: &str) -> Result<Answer, Refused> {
+    let mut fields = answer();
+    fields.iter_mut().find(|(n, _)| *n == name).unwrap().1 = value.to_string();
+    read(&query(&fields), STEAM_ENDPOINT, BACK)
+}
+
+fn no(result: Result<Answer, Refused>) -> Refused {
+    result.expect_err("read")
+}
+
+#[test]
+fn the_browser_is_sent_to_steam_with_the_fields_of_the_standard() {
+    let state = State::new(&[7; 32]).unwrap();
+    let back = return_address("https://app.example:8443/a/back", &state).unwrap();
+    assert_eq!(back, format!("https://app.example:8443/a/back?state={}", state.as_str()));
+    let any = "http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select";
+    assert_eq!(start_url(STEAM_ENDPOINT, &back), format!(
+        "https://steamcommunity.com/openid/login?openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&openid.mode=checkid_setup&openid.claimed_id={any}&openid.identity={any}&openid.return_to=https%3A%2F%2Fapp.example%3A8443%2Fa%2Fback%3Fstate%3D{}&openid.realm=https%3A%2F%2Fapp.example%3A8443%2F",
+        state.as_str()
+    ));
+    for bad in ["", "/back", "http://app.example/back", "https://app.example/back?a=b", "https://app.example/back#a", "https://app.example/a b"] {
+        assert_eq!(return_address(bad, &state), Err(oauth::Refused::Endpoint), "{bad}");
+    }
+}
+
+#[test]
+fn a_confirmed_answer_names_the_person() {
+    let read = read(&query(&answer()), STEAM_ENDPOINT, BACK).unwrap();
+    // Every field goes back as it came, but for the mode, and nothing else does.
+    let mut asked = answer();
+    asked[1].1 = "check_authentication".to_string();
+    assert_eq!(format!("state=abc&{}", read.question()), query(&asked));
+    assert_eq!(read.confirmed(YES), Ok(ID));
+}
+
+#[test]
+fn only_a_clear_yes_confirms() {
+    for said in [
+        "",
+        "is_valid:true",
+        "ns:http://specs.openid.net/auth/2.0\nis_valid:false\n",
+        "ns:http://specs.openid.net/auth/2.0\nis_valid:true\nis_valid:false\n",
+        "ns:http://specs.openid.net/auth/2.0\nis_valid:true \n",
+        "ns:http://specs.openid.net/auth/2.0\nis_valid: true\n",
+        "ns:http://specs.openid.net/auth/2.0\nerror:is_valid:true\n",
+        "ns:http://openid.net/signon/1.1\nis_valid:true\n",
+        "<html>is_valid:true</html>",
+    ] {
+        assert_eq!(with("sig", "x").unwrap().confirmed(said), Err(Refused::NotConfirmed), "{said}");
+    }
+    assert_eq!(with("sig", "x").unwrap().confirmed("is_valid:true\nns:http://specs.openid.net/auth/2.0"), Ok(ID));
+}
+
+#[test]
+fn an_answer_of_another_kind_is_refused() {
+    assert_eq!(no(with("mode", "cancel")), Refused::Cancelled);
+    for mode in ["", "error", "setup_needed", "check_authentication", "ID_RES"] {
+        assert_eq!(no(with("mode", mode)), Refused::Mode, "{mode}");
+    }
+    for version in ["", "http://openid.net/signon/1.1"] {
+        assert_eq!(no(with("ns", version)), Refused::Version, "{version}");
+    }
+}
+
+#[test]
+fn an_answer_of_another_provider_is_refused() {
+    for endpoint in ["", "https://steamcommunity.com/openid/", "https://steamcommunity.com/openid/login/", "http://steamcommunity.com/openid/login", "https://steamcommunity.com.example/openid/login"] {
+        assert_eq!(no(with("op_endpoint", endpoint)), Refused::Endpoint, "{endpoint}");
+    }
+}
+
+#[test]
+fn an_answer_for_another_address_or_sign_in_is_refused() {
+    for address in ["", "https://app.example/sign-in/back", "https://app.example/sign-in/back?state=abd", "https://app.example/sign-in/back?state=abc&a=b", "https://other.example/sign-in/back?state=abc", "http://app.example/sign-in/back?state=abc"] {
+        assert_eq!(no(with("return_to", address)), Refused::ReturnAddress, "{address}");
+    }
+}
+
+#[test]
+fn a_claimed_id_that_is_no_steam_account_is_refused() {
+    for id in ["", "76561197960287930", "https://steamcommunity.com/openid/id/", "https://steamcommunity.com/openid/id/76561197960287930/", "https://steamcommunity.com/openid/id/76561197960287930#a", "https://steamcommunity.com.example/openid/id/76561197960287930", "https://steamcommunity.com/id/somebody"] {
+        let mut fields = answer();
+        (fields[3].1, fields[4].1) = (id.to_string(), id.to_string());
+        assert_eq!(no(read(&query(&fields), STEAM_ENDPOINT, BACK)), Refused::Id, "{id}");
+    }
+    // The two ids have to be the same one.
+    assert_eq!(no(with("identity", "https://steamcommunity.com/openid/id/76561197960287931")), Refused::Id);
+    assert_eq!(no(with("identity", "")), Refused::Id);
+}
+
+#[test]
+fn the_signature_has_to_cover_what_is_read() {
+    // The list of OpenID 2.0, section 10.1, with both ids.
+    let all = ["op_endpoint", "return_to", "response_nonce", "assoc_handle", "claimed_id", "identity"];
+    with("signed", &all.join(",")).unwrap();
+    for left_out in all {
+        let rest: Vec<&str> = all.into_iter().filter(|name| *name != left_out).collect();
+        assert_eq!(no(with("signed", &rest.join(","))), Refused::Unsigned, "{left_out}");
+        // A longer name that holds it does not count.
+        assert_eq!(no(with("signed", &format!("{},x{left_out}", rest.join(",")))), Refused::Unsigned, "{left_out}");
+    }
+    // Named as signed, and not there.
+    for missing in ["response_nonce", "assoc_handle"] {
+        assert_eq!(no(with(missing, "")), Refused::Unsigned, "{missing}");
+    }
+}
+
+#[test]
+fn a_field_twice_or_a_line_break_in_one_is_refused() {
+    let good = query(&answer());
+    for bad in [
+        String::new(),
+        format!("{good}&openid.claimed_id=https%3A%2F%2Fsteamcommunity.com%2Fopenid%2Fid%2F1"),
+        format!("{good}&openid%2Eclaimed_id=x"),
+        format!("{good}&openid.x=%zz"),
+        format!("{good}&openid.x=a%0Aclaimed_id:b"),
+        format!("{good}&openid.x%0Ay=a"),
+    ] {
+        assert_eq!(no(read(&bad, STEAM_ENDPOINT, BACK)), Refused::Query, "{bad}");
+    }
+}
+
+#[test]
+fn a_ticket_goes_out_as_hex_with_the_name_of_this_service() {
+    assert_eq!(ticket_query(480, &[0x14, 0, 0xff], "my game & co").unwrap(), "appid=480&ticket=1400ff&identity=my%20game%20%26%20co");
+    ticket_query(480, &[1; MAX_TICKET], "x").unwrap();
+    for (ticket, identity) in [(&[][..], "x"), (&[1; MAX_TICKET + 1], "x"), (&[1], "")] {
+        assert_eq!(ticket_query(480, ticket, identity), Err(Refused::Input), "{} {identity}", ticket.len());
+    }
+}
+
+#[test]
+fn a_ticket_names_a_player_only_when_steam_says_ok() {
+    let good = r#"{"response":{"params":{"result":"OK","steamid":"76561197960287930","ownersteamid":"76561197960287931","vacbanned":false,"publisherbanned":true}}}"#;
+    assert_eq!(Player::read(good), Ok(Player { id: ID, owner: ID + 1, vac_banned: false, publisher_banned: true }));
+    for (from, to, refused) in [
+        ("\"OK\"", "\"Expired\"", Refused::Ticket),
+        ("\"params\"", "\"error\":{\"errorcode\":101,\"errordesc\":\"Invalid ticket\"},\"params\"", Refused::Ticket),
+        ("\"result\":\"OK\",", "", Refused::Json),
+        ("\"76561197960287930\"", "\"076561197960287930\"", Refused::Json),
+        ("\"76561197960287930\"", "76561197960287930", Refused::Json),
+        ("\"ownersteamid\"", "\"owner\"", Refused::Json),
+        ("\"vacbanned\":false,", "", Refused::Json),
+        (",\"publisherbanned\":true", "", Refused::Json),
+        ("\"response\"", "\"other\"", Refused::Json),
+        ("}}}", "", Refused::Json),
+    ] {
+        assert_eq!(Player::read(&good.replace(from, to)), Err(refused), "{from} {to}");
+    }
+}
+
+#[test]
+fn a_name_is_that_of_the_player_asked_for() {
+    let list = r#"{"response":{"players":[{"steamid":"76561197960287931","personaname":"Another"},{"steamid":"76561197960287930","personaname":"Ada"}]}}"#;
+    assert_eq!(name(list, ID), Ok(Some("Ada".to_string())));
+    assert_eq!(name(list, 7), Ok(None));
+    assert_eq!(name(&list.replace("\"Ada\"", "\"\""), ID), Ok(None));
+    assert_eq!(name(r#"{"response":{"players":[]}}"#, ID), Ok(None));
+    for bad in ["", "[]", r#"{"response":{}}"#, r#"{"players":[]}"#] {
+        assert_eq!(name(bad, ID), Err(Refused::Json), "{bad}");
+    }
+}

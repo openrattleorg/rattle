@@ -1,0 +1,319 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Sign-ins at a stand-in for Steam on loopback that speaks real TLS. It follows OpenID 2.0 and Steam's own pages as
+//! they were on 23 December 2026: it signs its answers, confirms each once, and wants its key for the web API. No
+//! exchange with the real Steam was recorded, and nobody signed in there.
+
+use super::*;
+use auth::steam::{Player, Refused};
+use crypto::hmac::hmac_sha256;
+
+const PERSON: &str = "https://steamcommunity.com/openid/id/76561197960287930";
+const ID: u64 = 76_561_197_960_287_930;
+const KEY: &str = "THE-WEB-API-KEY";
+const SIGNED: &str = "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle";
+const PLAYER: &str = r#"{"response":{"params":{"result":"OK","steamid":"76561197960287930","ownersteamid":"76561197960287931","vacbanned":false,"publisherbanned":false}}}"#;
+const NAMES: &str = r#"{"response":{"players":[{"steamid":"76561197960287930","communityvisibilitystate":3,"profilestate":1,"personaname":"Ada","profileurl":"https://steamcommunity.com/id/ada/"}]}}"#;
+
+struct Steam {
+    at: String,
+    /// The nonces it gave and has not confirmed yet.
+    given: Mutex<Vec<String>>,
+    /// The forms it was asked to confirm.
+    asked: Mutex<Vec<String>>,
+    /// What it says in place of its own check.
+    says: Mutex<Option<(u16, &'static str)>>,
+    /// The addresses it was asked at its web API, and what it answers there.
+    api: Mutex<Vec<String>>,
+    api_says: Mutex<(u16, &'static str)>,
+}
+
+struct Running {
+    steam: Arc<Steam>,
+    stopper: Stopper,
+    served: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stopper.stop(Duration::from_secs(5));
+        let _ = self.served.take().map(JoinHandle::join);
+    }
+}
+
+impl std::ops::Deref for Running {
+    type Target = Steam;
+    fn deref(&self) -> &Steam {
+        &self.steam
+    }
+}
+
+fn plain(status: u16, text: &str) -> Response {
+    Response::text(status, text)
+}
+
+/// The signature over the fields that `signed` lists (OpenID 2.0, section 6.1).
+fn signature(form: &str) -> String {
+    let value = |name: &str| field(form, &format!("openid.{name}")).unwrap_or_default();
+    let text: String = value("signed").split(',').map(|name| format!("{name}:{}\n", value(name))).collect();
+    base64url::encode(&hmac_sha256(b"Steam's own key", text.as_bytes()))
+}
+
+fn encoded(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// `query` with the field `openid.name` changed to `value`.
+fn with(query: &str, name: &str, value: &str) -> String {
+    let start = format!("openid.{name}=");
+    let parts: Vec<String> =
+        query.split('&').map(|part| if part.starts_with(&start) { format!("{start}{}", encoded(value)) } else { part.to_string() }).collect();
+    parts.join("&")
+}
+
+/// `query` signed again.
+fn signed_again(query: &str) -> String {
+    with(query, "sig", &signature(query))
+}
+
+impl Steam {
+    fn new() -> Running {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let steam = Arc::new(Steam {
+            at: format!("https://{}", listener.local_addr().unwrap()),
+            given: Mutex::new(Vec::new()),
+            asked: Mutex::new(Vec::new()),
+            says: Mutex::new(None),
+            api: Mutex::new(Vec::new()),
+            api_says: Mutex::new((200, PLAYER)),
+        });
+        let [check, ticket, names] = [(); 3].map(|()| Arc::clone(&steam));
+        let router = Router::new()
+            .route("POST", "/openid/login", Box::new(move |call: &Call| check.check(std::str::from_utf8(call.body).unwrap())) as Handler)
+            .route("GET", "/ISteamUserAuth/AuthenticateUserTicket/v1/", Box::new(move |call: &Call| ticket.web_api(call)) as Handler)
+            .route("GET", "/ISteamUser/GetPlayerSummaries/v2/", Box::new(move |call: &Call| names.web_api(call)) as Handler);
+        let tls = https::Tls::new(vec![certificates::server()], certificates::key(9)).unwrap();
+        let running = https::server(listener, tls).unwrap();
+        let stopper = running.stopper();
+        Running { steam, stopper, served: Some(std::thread::spawn(move || running.serve(router))) }
+    }
+
+    fn check(&self, form: &str) -> Response {
+        lock(&self.asked).push(form.to_string());
+        if let Some((status, text)) = *lock(&self.says) {
+            return plain(status, text);
+        }
+        let value = |name: &str| field(form, &format!("openid.{name}"));
+        let nonce = value("response_nonce");
+        let mut given = lock(&self.given);
+        let known = given.iter().position(|one| Some(one) == nonce.as_ref());
+        let valid = value("mode").as_deref() == Some("check_authentication") && value("sig") == Some(signature(form)) && known.is_some();
+        // Section 11.4.2.1: one confirmation for each answer.
+        if let Some(at) = known.filter(|_| valid) {
+            given.remove(at);
+        }
+        plain(200, &format!("ns:http://specs.openid.net/auth/2.0\nis_valid:{valid}\n"))
+    }
+
+    fn web_api(&self, call: &Call) -> Response {
+        if call.request.header("x-webapi-key") != Some(KEY) {
+            return plain(403, "<html>Forbidden</html>");
+        }
+        lock(&self.api).push(format!("{}?{}", call.request.path, call.request.query.as_deref().unwrap_or("")));
+        let (status, text) = *lock(&self.api_says);
+        json(status, text)
+    }
+
+    fn sign_in(&self) -> SteamSignIn {
+        let mut sign_in = SteamSignIn::new(BACK, certificates::roots(1));
+        sign_in.endpoint = format!("{}/openid/login", self.at);
+        sign_in
+    }
+
+    fn api(&self, key: &str) -> SteamApi {
+        let mut api = SteamApi::publisher(key, certificates::roots(1));
+        api.host = self.at.clone();
+        api
+    }
+
+    /// The person agrees on Steam's page: the query that their browser takes back.
+    fn agree(&self, address: &str) -> String {
+        let query = address.strip_prefix(&format!("{}/openid/login?", self.at)).expect(address);
+        let ask = |name: &str| field(query, &format!("openid.{name}")).unwrap_or_else(|| panic!("no {name} in {query}"));
+        assert_eq!((ask("ns"), ask("mode")), ("http://specs.openid.net/auth/2.0".into(), "checkid_setup".into()));
+        assert_eq!((ask("claimed_id"), ask("identity")), ("http://specs.openid.net/auth/2.0/identifier_select".into(), "http://specs.openid.net/auth/2.0/identifier_select".into()));
+        let return_to = ask("return_to");
+        assert!(return_to.starts_with(&ask("realm")) && ask("realm") == "https://app.example/", "{query}");
+        let nonce = {
+            let mut given = lock(&self.given);
+            let nonce = format!("2027-01-15T08:00:00Z+/{}", lock(&self.asked).len() + given.len());
+            given.push(nonce.clone());
+            nonce
+        };
+        let fields = [
+            ("ns", "http://specs.openid.net/auth/2.0"), ("mode", "id_res"), ("op_endpoint", &format!("{}/openid/login", self.at)),
+            ("claimed_id", PERSON), ("identity", PERSON), ("return_to", &return_to), ("response_nonce", &nonce),
+            ("assoc_handle", "1234567890"), ("signed", SIGNED), ("sig", ""),
+        ];
+        let answer: Vec<String> = fields.iter().map(|(name, value)| format!("openid.{name}={}", encoded(value))).collect();
+        signed_again(&format!("{}&{}", return_to.split_once('?').unwrap().1, answer.join("&")))
+    }
+}
+
+/// Starts a sign-in: the query that a person who agrees brings back, and the browser's cookie.
+fn agreed(steam: &Steam, sign_in: &SteamSignIn) -> (String, String) {
+    let answer = sign_in.start(&request(None, &[]), NOW).unwrap();
+    let cookie = header(&answer, "Set-Cookie").split(';').next().unwrap().to_string();
+    (steam.agree(header(&answer, "Location")), cookie)
+}
+
+#[test]
+fn a_person_signs_in_with_steam() {
+    let steam = Steam::new();
+    let sign_in = steam.sign_in();
+    let answer = sign_in.start(&request(None, &[]), NOW).unwrap();
+    assert_eq!((answer.status, header(&answer, "Cache-Control")), (302, "no-store"));
+    let cookie = header(&answer, "Set-Cookie");
+    for attribute in ["__Host-openid=", "; Path=/", "; Max-Age=600", "; Secure", "; HttpOnly", "; SameSite=Lax"] {
+        assert!(cookie.contains(attribute), "{attribute} in {cookie}");
+    }
+    let back = steam.agree(header(&answer, "Location"));
+    assert_eq!(sign_in.finish(&request(Some(&back), &[cookie.split(';').next().unwrap()]), NOW + 60), Ok(ID));
+    assert_eq!(lock(&steam.asked).len(), 1);
+}
+
+#[test]
+fn an_answer_that_steam_does_not_confirm_signs_nobody_in() {
+    let steam = Steam::new();
+    let sign_in = steam.sign_in();
+    let other = "https://steamcommunity.com/openid/id/76561197960287931";
+    // Changed on the way: another person, another nonce or another signature. Everything fits, but for Steam's word.
+    for change in [
+        |back: &str, other: &str| with(&with(back, "claimed_id", other), "identity", other),
+        |back: &str, _: &str| with(back, "response_nonce", "2027-01-15T08:00:00Zother"),
+        |back: &str, _: &str| with(back, "sig", "bWFkZSB1cA"),
+        // Well signed, with a nonce that Steam never gave.
+        |back: &str, _: &str| signed_again(&with(back, "response_nonce", "2027-01-15T08:00:00Zother")),
+    ] {
+        let (back, cookie) = agreed(&steam, &sign_in);
+        assert_eq!(sign_in.finish(&request(Some(&change(&back, other)), &[&cookie]), NOW), Err(Error::Steam(Refused::NotConfirmed)));
+    }
+    // Nor does any other answer to the question.
+    let yes = "ns:http://specs.openid.net/auth/2.0\nis_valid:true\n";
+    for (status, text, error) in [
+        (200, "", Error::Steam(Refused::NotConfirmed)),
+        (400, yes, Error::Status(400)),
+        (302, yes, Error::Status(302)),
+        (201, yes, Error::Status(201)),
+    ] {
+        *lock(&steam.says) = Some((status, text));
+        let (back, cookie) = agreed(&steam, &sign_in);
+        assert_eq!(sign_in.finish(&request(Some(&back), &[&cookie]), NOW), Err(error), "{status} {text}");
+    }
+}
+
+#[test]
+fn what_does_not_fit_is_refused_before_steam_is_asked() {
+    let steam = Steam::new();
+    // This one would confirm anything.
+    *lock(&steam.says) = Some((200, "ns:http://specs.openid.net/auth/2.0\nis_valid:true\n"));
+    let sign_in = steam.sign_in();
+    let (first, _) = agreed(&steam, &sign_in);
+    let elsewhere = field(&first, "openid.return_to").unwrap();
+    for (name, value, refused) in [
+        ("mode", "cancel", Refused::Cancelled),
+        ("mode", "setup_needed", Refused::Mode),
+        ("ns", "http://openid.net/signon/1.1", Refused::Version),
+        ("op_endpoint", "https://steamcommunity.com/openid/login", Refused::Endpoint),
+        ("return_to", "https://other.example/sign-in/back", Refused::ReturnAddress),
+        // This app's address, and another sign-in that waits.
+        ("return_to", &elsewhere, Refused::ReturnAddress),
+        ("claimed_id", "https://steamcommunity.com.example/openid/id/76561197960287930", Refused::Id),
+        ("identity", "https://steamcommunity.com/openid/id/76561197960287931", Refused::Id),
+        ("signed", "op_endpoint,return_to,response_nonce,assoc_handle,identity", Refused::Unsigned),
+        ("sig", "a\nb", Refused::Query),
+    ] {
+        let (back, cookie) = agreed(&steam, &sign_in);
+        let changed = signed_or_not(&back, name, value);
+        assert_eq!(sign_in.finish(&request(Some(&changed), &[&cookie]), NOW), Err(Error::Steam(refused)), "{name} {value}");
+    }
+    assert_eq!(*lock(&steam.asked), Vec::<String>::new());
+}
+
+/// A changed field, signed again unless it is the signature.
+fn signed_or_not(query: &str, name: &str, value: &str) -> String {
+    let changed = with(query, name, value);
+    if name == "sig" { changed } else { signed_again(&changed) }
+}
+
+#[test]
+fn a_wrong_state_another_browser_a_second_use_and_a_late_return_are_refused() {
+    let steam = Steam::new();
+    let sign_in = steam.sign_in();
+    let (back, cookie) = agreed(&steam, &sign_in);
+    let (_, other) = agreed(&steam, &sign_in);
+    let finish = |query: Option<&str>, cookies: &[&str], now: u64| sign_in.finish(&request(query, cookies), now);
+    assert_eq!(finish(Some(&back.replacen("state=", "state=x", 1)), &[&cookie], NOW), Err(Error::NotStarted));
+    assert_eq!(finish(Some(&back), &[&other], NOW), Err(Error::NotStarted));
+    assert_eq!(finish(Some(&back), &[], NOW), Err(Error::NotStarted));
+    assert_eq!(finish(None, &[&cookie], NOW), Err(Error::NotStarted));
+    assert_eq!(finish(Some(&back), &[&cookie], NOW), Ok(ID));
+    // Steam would say yes again: the sign-in is used up here.
+    *lock(&steam.says) = Some((200, "ns:http://specs.openid.net/auth/2.0\nis_valid:true\n"));
+    assert_eq!(finish(Some(&back), &[&cookie], NOW), Err(Error::NotStarted));
+    let (back, cookie) = agreed(&steam, &sign_in);
+    assert_eq!(finish(Some(&back), &[&cookie], NOW + LIFETIME + 1), Err(Error::NotStarted));
+    assert_eq!(lock(&steam.asked).len(), 1);
+}
+
+#[test]
+fn steam_is_reached_at_its_own_addresses_and_only_with_a_good_certificate() {
+    let sign_in = SteamSignIn::new(BACK, certificates::roots(1));
+    assert_eq!(sign_in.endpoint, "https://steamcommunity.com/openid/login");
+    assert_eq!(SteamApi::publisher(KEY, certificates::roots(1)).host, "https://partner.steam-api.com");
+    assert_eq!(SteamApi::user(KEY, certificates::roots(1)).host, "https://api.steampowered.com");
+    let steam = Steam::new();
+    let mut stranger = SteamSignIn::new(BACK, certificates::roots(2));
+    stranger.endpoint = format!("{}/openid/login", steam.at);
+    let (back, cookie) = agreed(&steam, &stranger);
+    assert!(matches!(stranger.finish(&request(Some(&back), &[&cookie]), NOW), Err(Error::Http(client::Error::Tls(_)))));
+    assert_eq!(lock(&steam.asked).len(), 0);
+    let bad = SteamSignIn::new("http://app.example/back", certificates::roots(1));
+    assert_eq!(bad.start(&request(None, &[]), NOW).err(), Some(Error::Request(oauth::Refused::Endpoint)));
+}
+
+#[test]
+fn a_game_signs_in_with_a_session_ticket() {
+    let steam = Steam::new();
+    let api = steam.api(KEY);
+    assert_eq!(api.player(480, &[0x14, 0, 0xff], "my game"), Ok(Player { id: ID, owner: ID + 1, vac_banned: false, publisher_banned: false }));
+    // The key is in no address.
+    assert_eq!(*lock(&steam.api), ["/ISteamUserAuth/AuthenticateUserTicket/v1/?appid=480&ticket=1400ff&identity=my%20game"]);
+    // Nothing is asked without a ticket or without the name of this service.
+    assert_eq!(api.player(480, &[], "my game"), Err(Error::Steam(Refused::Input)));
+    assert_eq!(api.player(480, &[1], ""), Err(Error::Steam(Refused::Input)));
+    assert_eq!(lock(&steam.api).len(), 1);
+    *lock(&steam.api_says) = (200, r#"{"response":{"error":{"errorcode":101,"errordesc":"Invalid ticket"}}}"#);
+    assert_eq!(api.player(480, &[1], "my game"), Err(Error::Steam(Refused::Ticket)));
+    *lock(&steam.api_says) = (500, PLAYER);
+    assert_eq!(api.player(480, &[1], "my game"), Err(Error::Status(500)));
+}
+
+#[test]
+fn a_players_name_is_read_by_id() {
+    let steam = Steam::new();
+    *lock(&steam.api_says) = (200, NAMES);
+    let api = steam.api(KEY);
+    assert_eq!(api.name(ID), Ok(Some("Ada".to_string())));
+    assert_eq!(*lock(&steam.api), ["/ISteamUser/GetPlayerSummaries/v2/?steamids=76561197960287930"]);
+    // An answer about somebody else tells nothing about this one.
+    assert_eq!(api.name(ID + 1), Ok(None));
+    let refused = steam.api("another key").name(ID).unwrap_err();
+    assert_eq!(refused, Error::Status(403));
+    // Not even a key that cannot be sent is shown.
+    let broken = steam.api("SECRET\nKEY").name(ID).unwrap_err();
+    assert!(matches!(broken, Error::Http(_)) && !format!("{broken:?}").contains("SECRET"), "{broken:?}");
+}

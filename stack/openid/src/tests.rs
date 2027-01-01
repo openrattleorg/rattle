@@ -23,6 +23,7 @@ mod certificates;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod desktop;
 mod known;
+mod steam;
 
 const NOW: u64 = 1_800_000_000;
 const CLIENT: &str = "the app";
@@ -672,14 +673,13 @@ fn a_flood_drops_the_oldest_and_never_grows_past_the_limit() {
         let random = sha256(&n.to_be_bytes());
         Pending {
             browser: format!("browser {n}"),
-            verifier: Verifier::new(&random).unwrap(),
             state: State::new(&random).unwrap(),
-            nonce: Nonce::new(&random).unwrap(),
+            kept: (),
             started,
         }
     };
     let state = |n: u32| State::new(&sha256(&n.to_be_bytes())).unwrap().as_str().to_string();
-    let take = |waiting: &Waiting, n: u32, now: u64| waiting.take(&format!("browser {n}"), &state(n), now).is_some();
+    let take = |waiting: &Waiting<()>, n: u32, now: u64| waiting.take(&format!("browser {n}"), &state(n), now).is_some();
     let waiting = Waiting::new(3);
     for n in 0..5 {
         waiting.put(pending(n, NOW), NOW);
