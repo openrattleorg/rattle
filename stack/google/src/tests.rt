@@ -181,6 +181,16 @@ fn a_statement_is_sent_with_its_parameters_and_a_limit_of_bytes() {
 }
 
 #[test]
+fn an_empty_page_token_ends_the_query() {
+    let answer = concat!(
+        r#"{"jobComplete":true,"jobReference":{"jobId":"job_1","location":"EU"},"pageToken":"","#,
+        r#""schema":{"fields":[{"name":"n","type":"INTEGER"}]},"rows":[{"f":[{"v":"1"}]}]}"#
+    );
+    let (result, _) = exchange(&[answer], |google| query(google, "SELECT 1 AS n", &[], 0));
+    assert_eq!(result.unwrap().rows, vec![vec![Some("1".to_string())]]);
+}
+
+#[test]
 fn a_job_that_is_not_finished_is_waited_for_and_every_page_is_read() {
     let waiting = r#"{"jobComplete":false,"jobReference":{"jobId":"job_1","location":"EU"}}"#;
     let first = r#"{"jobComplete":true,"schema":{"fields":[{"name":"n"}]},"rows":[{"f":[{"v":"1"}]}],"pageToken":"a+b/="}"#;
