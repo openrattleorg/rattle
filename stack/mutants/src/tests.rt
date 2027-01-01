@@ -236,7 +236,8 @@ fn first_line_bad_directive(x: usize) -> bool {
 }
 "##;
     let report = scan(src, &ScanOptions::default());
-    assert_eq!(report.empty_fn_bodies, 0);
+    // `fn inner() {}` inside `after_struct` is intentionally empty.
+    assert_eq!(report.empty_fn_bodies, 1);
     assert_eq!(report.errors.len(), 1);
     assert_eq!(report.errors[0].reason, "empty suppression reason");
     let found: Vec<(&str, Option<&str>)> = report
@@ -464,4 +465,52 @@ fn json_escapes_control_chars_and_quotes() {
     assert_eq!(report.errors.len(), 1);
     let json = to_json(&report);
     assert!(json.contains("\\\"bad\\tword\\\""));
+}
+
+#[test]
+fn handles_let_chains_const_generics_cfg_test_multi_block_and_empty_bodies() {
+    let src = "\
+fn empty() {}
+
+fn let_chain_and_const_generics(opt: Option<usize>, a: bool, b: bool) -> bool {
+    let _g = g::<{ 1 == 1 }>();
+    let _v: Vec<bool>=vec![a == b];
+    let _n: Vec<Vec<bool>>=vec![vec![a != b]];
+    let _: S<{ 2 == 2 }> = S;
+    if let Some(v) = opt && v > 0 {
+        return v == 1;
+    }
+    false
+}
+
+fn with_nested_cfg_test(q: bool, n: usize, x: usize) -> bool {
+    #[cfg(test)]
+    fn inner() -> bool
+        ensures { result == true }
+    {
+        n == n
+    }
+    #[cfg(test)]
+    let _z = if q { 1 } else { n < 2 };
+    x == 7
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 1);
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("==", Some("let_chain_and_const_generics")),
+            ("!=", Some("let_chain_and_const_generics")),
+            (">", Some("let_chain_and_const_generics")),
+            ("==", Some("let_chain_and_const_generics")),
+            ("==", Some("with_nested_cfg_test")),
+        ]
+    );
 }
