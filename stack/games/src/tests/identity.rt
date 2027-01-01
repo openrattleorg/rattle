@@ -1,0 +1,324 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Proofs that OpenSSL signed for these tests, in the form that Apple's page
+//! describes. No proof of Apple's was at hand.
+
+use super::identity_vectors::{AUTHORITY, CERTIFICATE, FORGED, LIAR, OTHER, SIGNATURE, SIGNATURE_384};
+use crate::identity::{fetch, max_age, of_apple, Checker, Fetched, Proof, WINDOW};
+use crate::Error;
+use client::Options;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MADE: u64 = 1_798_000_000_123;
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect()
+}
+
+fn proof() -> Proof {
+    Proof {
+        player: "T:_0a1b2c3d".into(),
+        url: "https://static.gc.apple.com/public-key/gc-prod-9.cer".into(),
+        signature: hex(SIGNATURE),
+        salt: vec![1, 2, 3, 0xfa],
+        timestamp: MADE,
+    }
+}
+
+fn made() -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(MADE)
+}
+
+/// What the stand-in for Apple's address answers, and what it was asked for.
+#[derive(Clone)]
+struct Address(Arc<Mutex<(Result<Fetched, Error>, Vec<String>)>>);
+
+impl Address {
+    fn new(certificate: &str, keep: Duration) -> Address {
+        Address(Arc::new(Mutex::new((Ok((hex(certificate), keep)), Vec::new()))))
+    }
+
+    fn gives(&self, certificate: &str, keep: Duration) {
+        self.0.lock().unwrap().0 = Ok((hex(certificate), keep));
+    }
+
+    fn asked(&self) -> usize {
+        std::mem::take(&mut self.0.lock().unwrap().1).len()
+    }
+
+    fn checker(&self, bundle: &str, issuers: &[&str]) -> Result<Checker, Error> {
+        let issuers: Vec<Vec<u8>> = issuers.iter().map(|issuer| hex(issuer)).collect();
+        let issuers: Vec<&[u8]> = issuers.iter().map(Vec::as_slice).collect();
+        let this = self.clone();
+        Checker::with(bundle, &issuers, Box::new(move |url| {
+            let mut address = this.0.lock().unwrap();
+            address.1.push(url.into());
+            address.0.clone()
+        }))
+    }
+}
+
+fn why(answer: Result<String, Error>) -> String {
+    match answer {
+        Err(Error::Refused(why)) => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_good_proof_gives_the_player() {
+    let checker = Address::new(CERTIFICATE, HOUR).checker("com.example.game", &[LIAR, AUTHORITY]).unwrap();
+    assert_eq!(checker.check(&proof(), made()), Ok("T:_0a1b2c3d".into()));
+}
+
+/// Apple's format has nothing between the parts, so an app whose id ends in ours can bring a longer player id, as
+/// the README says. It can't bring the player's own.
+#[test]
+fn another_app_never_gives_the_players_own_id() {
+    let checks = |bundle: &str, player: &str| {
+        let checker = Address::new(CERTIFICATE, HOUR).checker(bundle, &[AUTHORITY]).unwrap();
+        checker.check(&Proof { player: player.into(), ..proof() }, made())
+    };
+    assert_eq!(why(checks("om.example.game", "T:_0a1b2c3d")), "the signature does not hold");
+    assert_eq!(checks("om.example.game", "T:_0a1b2c3dc"), Ok("T:_0a1b2c3dc".into()));
+    assert_eq!(why(checks("example.game", "T:_0a1b2c3dcom.")), "not a proof of Game Center");
+}
+
+#[test]
+fn a_change_in_any_part_breaks_the_signature() {
+    let address = Address::new(CERTIFICATE, HOUR);
+    let checker = address.checker("com.example.game", &[AUTHORITY]).unwrap();
+    let changes: [fn(&mut Proof); 7] = [
+        |proof| proof.player = "T:_0a1b2c3e".into(),
+        |proof| proof.timestamp += 1,
+        |proof| proof.salt[0] = 0,
+        |proof| proof.salt.clear(),
+        |proof| proof.signature[9] ^= 1,
+        |proof| proof.signature.clear(),
+        |proof| proof.signature = hex(SIGNATURE_384),
+    ];
+    for (at, change) in changes.iter().enumerate() {
+        let mut proof = proof();
+        change(&mut proof);
+        assert_eq!(why(checker.check(&proof, made())), "the signature does not hold", "{at}");
+    }
+    // The proof of another game of the same developer, where the player has the same id.
+    let other = address.checker("com.example.other", &[AUTHORITY]).unwrap();
+    assert_eq!(why(other.check(&proof(), made())), "the signature does not hold");
+}
+
+#[test]
+fn a_proof_is_good_for_five_minutes() {
+    let address = Address::new(CERTIFICATE, HOUR);
+    let checker = address.checker("com.example.game", &[AUTHORITY]).unwrap();
+    let more = WINDOW + Duration::from_millis(1);
+    assert!(checker.check(&proof(), made() + WINDOW).is_ok());
+    assert!(checker.check(&proof(), made() - WINDOW).is_ok());
+    address.asked();
+    for now in [made() + more, made() - more, UNIX_EPOCH, made() + 20 * 365 * 24 * HOUR] {
+        assert!(why(checker.check(&proof(), now)).starts_with("the proof is too old"));
+    }
+    for timestamp in [0, 1_798_000_000, u64::MAX] {
+        why(checker.check(&Proof { timestamp, ..proof() }, made()));
+    }
+    // Nothing was fetched for those.
+    assert_eq!(address.asked(), 0);
+}
+
+#[test]
+fn a_certificate_that_is_not_apples_is_refused() {
+    let checks = |certificate: &str, issuers: &[&str]| {
+        why(Address::new(certificate, HOUR).checker("com.example.game", issuers).unwrap().check(&proof(), made()))
+    };
+    let not_trusted = "the certificate is not from an authority that this server trusts";
+    assert_eq!(checks(CERTIFICATE, &[LIAR]), not_trusted);
+    assert_eq!(checks(FORGED, &[AUTHORITY]), not_trusted);
+    // The key that signed it, in a certificate for another name: its last "Example Code Signing CA" is the subject.
+    let name: String = b"Example Code Signing CA".iter().map(|byte| format!("{byte:02x}")).collect();
+    let at = AUTHORITY.rfind(&name).unwrap();
+    let renamed = format!("{}5a{}", &AUTHORITY[..at], &AUTHORITY[at + 2..]);
+    assert_eq!(checks(CERTIFICATE, &[&renamed]), not_trusted);
+    assert_eq!(checks(OTHER, &[AUTHORITY]), "the certificate is not Apple's");
+    assert_eq!(checks(AUTHORITY, &[AUTHORITY]), "the certificate is not Apple's");
+    assert_eq!(checks("3000", &[AUTHORITY]), "not a certificate");
+    assert_eq!(checks("", &[AUTHORITY]), "not a certificate");
+    assert_eq!(checks(&format!("{CERTIFICATE}00"), &[AUTHORITY]), "not a certificate");
+}
+
+/// The certificate is good from 2026 to 2036. The proof can't be made for another time without the key, so its
+/// signature would fail too: the certificate is looked at first.
+#[test]
+fn a_certificate_counts_only_in_its_time() {
+    let checker = Address::new(CERTIFICATE, HOUR).checker("com.example.game", &[AUTHORITY]).unwrap();
+    let at = |seconds: u64| {
+        let proof = Proof { timestamp: seconds * 1000, ..proof() };
+        why(checker.check(&proof, UNIX_EPOCH + Duration::from_secs(seconds)))
+    };
+    let (starts, ends) = (1_767_225_600, 2_082_758_400);
+    assert_eq!(at(starts - 1), "the certificate has ended or not begun");
+    assert_eq!(at(starts), "the signature does not hold");
+    assert_eq!(at(ends), "the signature does not hold");
+    assert_eq!(at(ends + 1), "the certificate has ended or not begun");
+}
+
+#[test]
+fn what_is_not_a_proof_is_refused_before_anything_is_fetched() {
+    let address = Address::new(CERTIFICATE, HOUR);
+    let checker = address.checker("com.example.game", &[AUTHORITY]).unwrap();
+    let url = |url: &str| Proof { url: url.into(), ..proof() };
+    let long = format!("https://a.apple.com/{}", "a".repeat(500));
+    let wrong = [
+        Proof { player: String::new(), ..proof() },
+        Proof { player: "T:_0a\n".into(), ..proof() },
+        Proof { player: "a".repeat(129), ..proof() },
+        Proof { salt: vec![0; 257], ..proof() },
+        Proof { signature: vec![0; 1025], ..proof() },
+        url("https://apple.com.example.org/k.cer"),
+        url(&long),
+    ];
+    for proof in wrong {
+        assert_eq!(why(checker.check(&proof, made())), "not a proof of Game Center", "{proof:?}");
+    }
+    assert_eq!(address.asked(), 0);
+}
+
+#[test]
+fn only_a_plain_path_of_apple_is_an_address() {
+    for good in ["https://static.gc.apple.com/public-key/gc-prod-9.cer", "https://a.apple.com/"] {
+        assert!(of_apple(good), "{good}");
+    }
+    let bad = [
+        "http://static.gc.apple.com/k.cer", "https://notapple.com/k.cer", "https://apple.com.example.org/k.cer",
+        "https://example.org/.apple.com/k.cer", "https://example.org#.apple.com/k.cer", "https://me@a.apple.com/k.cer",
+        "https://a.apple.com:8443/k.cer", "https://a.apple.com", "https://a.apple.com/k.cer?next=1", "https://a.apple.com/%2e",
+        "https://example.org\\.apple.com/k.cer", "https://a.apple.com/k\r\nx", "",
+    ];
+    for bad in bad {
+        assert!(!of_apple(bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_checker_needs_a_bundle_and_authorities() {
+    let address = Address::new(CERTIFICATE, HOUR);
+    for (bundle, issuers) in [("", &[AUTHORITY][..]), ("com.example.game", &[]), ("com.example.game", &[AUTHORITY, "3000"])] {
+        assert!(matches!(address.checker(bundle, issuers), Err(Error::Refused(_))));
+    }
+}
+
+#[test]
+fn a_certificate_is_kept_as_long_as_its_server_says() {
+    let address = Address::new(CERTIFICATE, Duration::from_secs(60));
+    let checker = address.checker("com.example.game", &[AUTHORITY]).unwrap();
+    let after = |seconds| checker.check(&proof(), made() + Duration::from_secs(seconds)).map(|_| address.asked());
+    assert_eq!(after(0), Ok(1));
+    assert_eq!(after(59), Ok(0));
+    assert_eq!(after(60), Ok(1));
+    // Another address is another certificate.
+    let other = Proof { url: "https://static.gc.apple.com/public-key/gc-prod-10.cer".into(), ..proof() };
+    checker.check(&other, made()).unwrap();
+    assert_eq!(address.asked(), 1);
+    let never = Address::new(CERTIFICATE, Duration::ZERO);
+    let checker = never.checker("com.example.game", &[AUTHORITY]).unwrap();
+    for _ in 0..2 {
+        checker.check(&proof(), made()).unwrap();
+        assert_eq!(never.asked(), 1);
+    }
+}
+
+#[test]
+fn a_certificate_is_kept_for_a_day_at_most() {
+    let address = Address::new(CERTIFICATE, Duration::MAX);
+    let checker = address.checker("com.example.game", &[AUTHORITY]).unwrap();
+    checker.check(&proof(), made()).unwrap();
+    let day = 24 * HOUR;
+    // The proof is as new as the clock here, and the signature fails after the certificate was looked for.
+    for (after, fetched) in [(day - Duration::from_millis(1), 0), (day, 1)] {
+        address.asked();
+        let proof = Proof { timestamp: MADE + after.as_millis() as u64, ..proof() };
+        assert_eq!(why(checker.check(&proof, made() + after)), "the signature does not hold");
+        assert_eq!(address.asked(), fetched);
+    }
+}
+
+#[test]
+fn a_bad_certificate_is_not_kept() {
+    let address = Address::new(FORGED, HOUR);
+    let checker = address.checker("com.example.game", &[AUTHORITY]).unwrap();
+    why(checker.check(&proof(), made()));
+    address.gives(CERTIFICATE, HOUR);
+    assert!(checker.check(&proof(), made()).is_ok());
+    // One that can't be fetched is no word about the proof.
+    let address = Address(Arc::new(Mutex::new((Err(Error::Unavailable("offline".into())), Vec::new()))));
+    let checker = address.checker("com.example.game", &[AUTHORITY]).unwrap();
+    assert!(matches!(checker.check(&proof(), made()), Err(Error::Unavailable(_))));
+}
+
+#[test]
+fn sixteen_certificates_are_kept() {
+    let address = Address::new(CERTIFICATE, HOUR);
+    let checker = address.checker("com.example.game", &[AUTHORITY]).unwrap();
+    let at = |n: usize| {
+        let url = format!("https://static.gc.apple.com/{n}");
+        checker.check(&Proof { url, ..proof() }, made()).map(|_| address.asked())
+    };
+    for n in 0..17 {
+        assert_eq!(at(n), Ok(1));
+    }
+    assert_eq!(at(1), Ok(0));
+    assert_eq!(at(16), Ok(0));
+    assert_eq!(at(0), Ok(1)); // the oldest made room
+}
+
+#[test]
+fn the_age_of_a_certificate_is_read() {
+    let ages = [
+        ("max-age=60", 60), ("public, Max-Age=60", 60), ("max-age=60, no-store", 0), ("no-cache, max-age=60", 0),
+        ("max-age=-1", 0), ("max-age=\"60\"", 0), ("s-maxage=60", 0), ("", 0), ("max-age=99999999999999999999", 0),
+    ];
+    for (field, seconds) in ages {
+        assert_eq!(max_age(field), Duration::from_secs(seconds), "{field}");
+    }
+}
+
+/// A server that answers each request with the next of `answers`.
+fn server(answers: Vec<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/k.cer", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for answer in answers {
+            let (stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+            let _ = (&stream).write_all(answer.as_bytes());
+        }
+    });
+    address
+}
+
+#[test]
+fn a_certificate_is_fetched() {
+    let answer = |status, field: &str, body: &str| {
+        format!("HTTP/1.1 {status} X\r\n{field}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+    };
+    let options = Options { max_body: 9, timeout: Duration::from_secs(10), ..Options::default() };
+    let url = server(vec![
+        answer(200, "cache-control: max-age=5\r\n", "der"),
+        answer(200, "", "der"),
+        answer(404, "cache-control: max-age=5\r\n", "der"),
+        answer(302, "location: http://127.0.0.1:1/\r\n", ""),
+        answer(200, "", "0123456789"),
+    ]);
+    assert_eq!(fetch(&url, &options), Ok((b"der".to_vec(), Duration::from_secs(5))));
+    assert_eq!(fetch(&url, &options), Ok((b"der".to_vec(), Duration::ZERO)));
+    assert_eq!(fetch(&url, &options), Err(Error::Unavailable("the certificate: status 404".into())));
+    assert_eq!(fetch(&url, &options), Err(Error::Unavailable("the certificate: status 302".into())));
+    assert!(matches!(fetch(&url, &options), Err(Error::Unavailable(_))));
+}

@@ -18,6 +18,7 @@ in `test.sh`, uses no other crate, and has no dependency.
 | `panel` (macOS only) | `show(window, panel, answer) -> Result<(), NotShown>`, `dismiss(window)` | A panel for opening or saving a file, over a window of `webview`. `answer` is called once with the paths, none if the user cancelled, or dropped by `dismiss` |
 | `entitlement` (macOS only) | `has(key) -> bool` | Whether the program's signature has an entitlement, which opens a service of Apple's to it |
 | `icloud` (macOS only) | `signed_in()`, `container(id)`, `coordinated(path, access, work)`, `uploaded(path)` | The files that a program keeps in iCloud: whether somebody is signed in, where the folder is, reading and writing in turn with the system, and whether it has sent a file. Without the entitlement there is no container |
+| `gamekit` (macOS only) | `serving(work)`, `local(patience)`, `submit`, `board`, `achievements`, `known_achievements`, `report`, `proof` | Game Center for whoever is signed in to it on this Mac. Each call waits for GameKit's answer, at most `patience`, and is refused on the main thread, where GameKit gives it; `serving` keeps that thread free in a program without a window. To be called only by a program with the entitlement: `local` tells GameKit that a game has started, which may greet the player on the screen |
 
 On Linux only `program` is there. The window itself is in [`foreign-gtk`](../foreign-gtk/README.md): Rattle links every
 function of a crate, so a `dlopen` here would make each program that uses `crypto` need the system's C library.
@@ -32,7 +33,8 @@ On macOS, `webview` opens the frameworks (CoreGraphics too, for a picture) with 
 `platform` also loads its frameworks when called. Every program that uses `crypto` links this crate too.
 The web view and platform functions are used by
 [`ui-desktop`](../ui-desktop/README.md), which decides what to answer.
-The same holds for `entitlement` and `icloud`, which [`cloud-save`](../cloud-save/README.md) uses.
+The same holds for `entitlement` and `icloud`, which [`cloud-save`](../cloud-save/README.md) uses, and
+`gamekit`, which [`games`](../games/README.md) uses together with `entitlement`.
 
 On Windows `webview` loads its window and webview libraries with `LoadLibraryExW` when needed and finds the installed
 WebView2 through the registry key that Edge's updater keeps. It then calls the library of that WebView2 itself, without
@@ -57,5 +59,7 @@ reason and asks nothing, and leaves the Dock icon alone without a window; `stack
 `icloud` reads, writes and removes files of the temporary folder through the system's own coordination: a reader waits
 until the writer is done, and a call inside another is refused. A program without the entitlement gets no container,
 and a copy of the test program, signed for this Mac alone with three entitlements that anyone may use, finds them.
-iCloud itself was never used: that needs an app of a developer account.
+iCloud itself was never used: that needs an app of a developer account. Nor was Game Center. `gamekit` opens GameKit
+and compares the types of the methods and properties that it calls with those that macOS has; an object of the tests' own
+plays the answers, and a test that needs the main thread runs in a process of its own.
 On Linux the crate has no function, so its test binary has no tests. Nothing here is proved.

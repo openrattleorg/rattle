@@ -48,6 +48,7 @@ impl Drive {
         Drive { address: address.trim_end_matches('/').to_string(), access, options }
     }
 
+    /// A request to Drive for `path`, without its token yet.
     fn request(&self, method: &str, path: &str) -> Result<Request, Error> {
         Request::new(method, &format!("{}{path}", self.address)).map_err(|error| Error::Refused(format!("{error:?}")))
     }
@@ -58,6 +59,7 @@ impl Drive {
     }
 }
 
+/// What a caller is told when a request got no answer.
 pub(crate) fn not_sent(error: bearer::Error) -> Error {
     match error {
         bearer::Error::NoToken => Error::NotSignedIn,
@@ -67,6 +69,7 @@ pub(crate) fn not_sent(error: bearer::Error) -> Error {
     }
 }
 
+/// The JSON of an answer, or an error when it is none.
 pub(crate) fn read_json(body: &[u8]) -> Result<Value, Error> {
     let value = std::str::from_utf8(body).ok().and_then(|body| json::decode(body).ok());
     value.ok_or_else(|| Error::Refused("an answer that is not JSON".into()))
@@ -77,6 +80,7 @@ pub(crate) fn is_word(key: &str) -> bool {
     (1..=256).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
+/// The milliseconds since 1970 of a time as RFC 3339 writes it.
 pub(crate) fn milliseconds(time: &str) -> Option<u64> {
     let time = DateTime::parse_rfc3339(time)?;
     u64::try_from(time.unix()).ok()?.checked_mul(1000)?.checked_add(u64::from(time.nanos() / 1_000_000))
@@ -102,6 +106,7 @@ fn refused(response: &Response) -> Error {
     }
 }
 
+/// One file of an answer. `None` when a field is missing or has another form.
 fn read_file(value: &Value) -> Option<File> {
     let text = |name: &str| value.get(name).and_then(Value::as_str);
     let key = text("id").filter(|key| is_word(key))?.to_string();
@@ -110,6 +115,7 @@ fn read_file(value: &Value) -> Option<File> {
     Some(File { key, name: text("name")?.to_string(), size, made: milliseconds(text("createdTime")?)? })
 }
 
+/// The error for JSON that does not say what was asked.
 fn no_sense() -> Error {
     Error::Refused("an answer that is not about files".into())
 }

@@ -19,6 +19,7 @@ const ADDRESS: &str = "https://games.googleapis.com";
 /// The most pages of achievements that are read: more are an error, not left out.
 const MAX_PAGES: usize = 20;
 
+/// The scores and achievements of the player whose token `access` holds, at Google Play Games.
 pub struct PlayGames {
     address: String,
     access: Bearer,
@@ -48,6 +49,7 @@ impl PlayGames {
     }
 }
 
+/// What a caller is told when a request got no answer.
 fn not_sent(error: bearer::Error) -> Error {
     match error {
         bearer::Error::NoToken => Error::NotSignedIn,
@@ -62,10 +64,12 @@ fn no_sense() -> Error {
     Error::Unavailable("an answer that Google does not document".into())
 }
 
+/// The JSON of an answer, if it is JSON.
 fn read(body: &[u8]) -> Option<Value> {
     json::decode(std::str::from_utf8(body).ok()?).ok()
 }
 
+/// The text in the field `name` of `value`.
 fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
     value.get(name)?.as_str()
 }
@@ -79,6 +83,7 @@ fn items(value: &Value) -> Result<&[Value], Error> {
     }
 }
 
+/// Whether `id` has only characters that change nothing in an address, and 256 at most.
 fn is_word(id: &str) -> bool {
     (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
@@ -105,6 +110,7 @@ fn refused(response: &Response) -> Error {
     }
 }
 
+/// Whether the answer says that this call unlocked the achievement.
 fn newly(value: &Value) -> bool {
     value.get("newlyUnlocked") == Some(&Value::Bool(true))
 }
@@ -118,10 +124,12 @@ fn steps(value: &Value) -> Result<Option<u32>, Error> {
     }
 }
 
+/// The player in an answer. `None` without an id.
 fn read_player(value: &Value) -> Option<Player> {
     Some(Player { id: text(value, "playerId").filter(|id| !id.is_empty())?.to_string(), name: text(value, "displayName").unwrap_or("").to_string() })
 }
 
+/// One score of an answer. `None` when a field is missing or has another form.
 fn read_score(value: &Value) -> Option<Score> {
     let rank = match value.get("scoreRank") {
         None => None,
@@ -131,6 +139,7 @@ fn read_score(value: &Value) -> Option<Score> {
     Some(Score { player: read_player(value.get("player")?)?, rank, score, text: text(value, "formattedScore").unwrap_or("").to_string() })
 }
 
+/// One achievement of an answer. `None` when a field is missing or has another form.
 fn read_achievement(value: &Value) -> Option<Achievement> {
     let (unlocked, hidden) = match text(value, "achievementState")? {
         "UNLOCKED" => (true, false),

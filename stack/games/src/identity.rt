@@ -1,0 +1,213 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! For a server: whether a player is who their game says, by the proof that
+//! Game Center made for it (`apple::GameCenter::proof`). See issue #1436.
+//!
+//! The game sends the `Proof`; nothing in it is believed before its signature
+//! holds. In order: every part has the size and the form it should have, it was
+//! made in the last five minutes, the certificate comes from Apple's address, is
+//! Apple's by one of the authorities that the server named, and its key signed
+//! this player, this server's app, this time and this salt.
+//!
+//! **Not a session, and good more than once.** Whoever has a proof can send it
+//! again until it is five minutes old. Take it over `https://` only, make a
+//! session of your own from it, and keep it out of logs.
+//!
+//! Apple's pages name neither the hash nor the unit of the time. This takes
+//! SHA-256 and milliseconds, and has never seen a proof that Apple made.
+
+use crate::Error;
+use client::request::Request;
+use client::Options;
+use crypto::rsa::{self, verify_pkcs1_v15, Hash};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use x509::algorithm::{PublicKey, SignatureAlgorithm};
+use x509::{Certificate, MAX_CERT_LEN};
+
+/// How old a proof may be, and how far a clock may be off the other way.
+pub const WINDOW: Duration = Duration::from_secs(5 * 60);
+
+const MAX_PLAYER: usize = 128;
+const MAX_URL: usize = 512;
+const MAX_SALT: usize = 256;
+const MAX_SIGNATURE: usize = 1024;
+/// The certificates that are kept, and for how long at most.
+const MAX_KEPT: usize = 16;
+const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0a];
+
+/// What a game sends to its server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proof {
+    /// The player's id for all games of one developer, as `Games::player` gives it.
+    pub player: String,
+    /// Where the certificate is.
+    pub url: String,
+    pub signature: Vec<u8>,
+    pub salt: Vec<u8>,
+    /// Milliseconds since 1970.
+    pub timestamp: u64,
+}
+
+/// A certificate, and how long its server says that it may be kept.
+pub(crate) type Fetched = (Vec<u8>, Duration);
+type Fetch = Box<dyn Fn(&str) -> Result<Fetched, Error> + Send + Sync>;
+
+/// A certificate that was fetched, and how long it may be used again.
+struct Kept {
+    url: String,
+    certificate: Vec<u8>,
+    until: SystemTime,
+}
+
+/// Checks Game Center's proofs of who plays, for the app with one bundle id.
+pub struct Checker {
+    bundle: String,
+    issuers: Vec<Vec<u8>>,
+    fetch: Fetch,
+    kept: Mutex<Vec<Kept>>,
+}
+
+/// The error for a proof that is not good, with the reason.
+fn refused(why: &str) -> Error {
+    Error::Refused(why.into())
+}
+
+impl Checker {
+    /// `bundle` is the bundle id of your game. `issuers` are the certificates (DER) of the authorities that you trust
+    /// to have signed Apple's: the direct issuer, since Apple's address gives no chain. There is no way to ask for no
+    /// check. `options.tls` has to hold the roots that Apple's web servers lead to.
+    pub fn new(bundle: &str, issuers: &[&[u8]], options: Options) -> Result<Checker, Error> {
+        let options = Options { max_body: MAX_CERT_LEN, ..options };
+        Checker::with(bundle, issuers, Box::new(move |url| fetch(url, &options)))
+    }
+
+    /// A checker for the app `bundle` that trusts `issuers` and gets certificates with `fetch`.
+    pub(crate) fn with(bundle: &str, issuers: &[&[u8]], fetch: Fetch) -> Result<Checker, Error> {
+        if bundle.is_empty() || issuers.is_empty() {
+            return Err(refused("a bundle id and an authority are needed"));
+        }
+        if issuers.iter().any(|issuer| Certificate::parse(issuer).is_err()) {
+            return Err(refused("an authority that is not a certificate"));
+        }
+        Ok(Checker { bundle: bundle.into(), issuers: issuers.iter().map(|issuer| issuer.to_vec()).collect(), fetch, kept: Mutex::default() })
+    }
+
+    /// The player's id, when the proof holds at `now`. `Unavailable` when the certificate can't be fetched now;
+    /// anything wrong with the proof is `Refused`.
+    pub fn check(&self, proof: &Proof, now: SystemTime) -> Result<String, Error> {
+        if !well_formed(proof) {
+            return Err(refused("not a proof of Game Center"));
+        }
+        let made = UNIX_EPOCH.checked_add(Duration::from_millis(proof.timestamp)).ok_or_else(|| refused("no such time"))?;
+        let off = now.duration_since(made).unwrap_or_else(|early| early.duration());
+        if off > WINDOW {
+            return Err(refused("the proof is too old, or a clock is wrong"));
+        }
+        let message = [proof.player.as_bytes(), self.bundle.as_bytes(), &proof.timestamp.to_be_bytes(), &proof.salt].concat();
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner).iter()
+            .find(|kept| kept.url == proof.url && kept.until > now).map(|kept| kept.certificate.clone());
+        let (certificate, keep) = match kept {
+            Some(certificate) => (certificate, Duration::ZERO),
+            None => (self.fetch)(&proof.url)?,
+        };
+        let key = self.key(&certificate, now)?;
+        if !keep.is_zero() {
+            self.keep(&proof.url, certificate, now, keep);
+        }
+        verify_pkcs1_v15(&key, Hash::Sha256, &message, &proof.signature).map_err(|_| refused("the signature does not hold"))?;
+        Ok(proof.player.clone())
+    }
+
+    /// The key of a certificate that is Apple's at `now`.
+    fn key(&self, certificate: &[u8], now: SystemTime) -> Result<rsa::PublicKey, Error> {
+        let certificate = Certificate::parse(certificate).map_err(|_| refused("not a certificate"))?;
+        let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+        if !(certificate.not_before..=certificate.not_after).contains(&seconds) {
+            return Err(refused("the certificate has ended or not begun"));
+        }
+        if certificate.subject.attribute(ORGANIZATION) != Some(b"Apple Inc.") {
+            return Err(refused("the certificate is not Apple's"));
+        }
+        if !self.issuers.iter().any(|issuer| signed_by(&certificate, issuer)) {
+            return Err(refused("the certificate is not from an authority that this server trusts"));
+        }
+        rsa_key(&certificate).ok_or_else(|| refused("not a key that this can use"))
+    }
+
+    /// Keeps the certificate from `url` for `age`, in the place of the oldest one when there are too many.
+    fn keep(&self, url: &str, certificate: Vec<u8>, now: SystemTime, age: Duration) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|kept| kept.until > now && kept.url != url);
+        if kept.len() >= MAX_KEPT {
+            kept.remove(0);
+        }
+        kept.push(Kept { url: url.into(), certificate, until: now + age.min(MAX_AGE) });
+    }
+}
+
+/// The RSA key of a certificate. `None` for a key of another kind.
+fn rsa_key(certificate: &Certificate<'_>) -> Option<rsa::PublicKey> {
+    let PublicKey::Rsa { modulus, exponent } = certificate.public_key.key else { return None };
+    rsa::PublicKey::from_components(modulus, exponent).ok()
+}
+
+/// Whether the key of `issuer` signed this certificate, with RSA and a SHA-2 hash.
+fn signed_by(certificate: &Certificate<'_>, issuer: &[u8]) -> bool {
+    let hash = match certificate.signature_algorithm.algorithm {
+        SignatureAlgorithm::RsaPkcs1Sha256 => Hash::Sha256,
+        SignatureAlgorithm::RsaPkcs1Sha384 => Hash::Sha384,
+        SignatureAlgorithm::RsaPkcs1Sha512 => Hash::Sha512,
+        _ => return false,
+    };
+    let Ok(issuer) = Certificate::parse(issuer) else { return false };
+    let Some(key) = rsa_key(&issuer) else { return false };
+    issuer.subject.der() == certificate.issuer.der() && verify_pkcs1_v15(&key, hash, certificate.tbs, certificate.signature).is_ok()
+}
+
+/// Whether each part of a proof has a form and a size that Game Center could send.
+fn well_formed(proof: &Proof) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b":_-".contains(&b);
+    (1..=MAX_PLAYER).contains(&proof.player.len())
+        && proof.player.bytes().all(plain)
+        && proof.salt.len() <= MAX_SALT
+        && proof.signature.len() <= MAX_SIGNATURE
+        && proof.url.len() <= MAX_URL
+        && of_apple(&proof.url)
+}
+
+/// Whether `url` is a plain path on a server of `apple.com`, over `https://`: no port, no user, no query.
+pub(crate) fn of_apple(url: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|rest| rest.split_once('/')) else { return false };
+    host.ends_with(".apple.com")
+        && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b))
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
+/// The seconds that a `Cache-Control` field allows.
+pub(crate) fn max_age(field: &str) -> Duration {
+    let mut age = Duration::ZERO;
+    for part in field.split(',').map(|part| part.trim().to_ascii_lowercase()) {
+        match part.split_once('=') {
+            None if part == "no-store" || part == "no-cache" => return Duration::ZERO,
+            Some(("max-age", seconds)) => age = Duration::from_secs(seconds.parse().unwrap_or(0)),
+            _ => {}
+        }
+    }
+    age
+}
+
+/// Fetches a certificate, and how long its server lets it be kept.
+pub(crate) fn fetch(url: &str, options: &Options) -> Result<Fetched, Error> {
+    let unavailable = |error: client::Error| Error::Unavailable(format!("the certificate: {error:?}"));
+    let response = client::send(&Request::new("GET", url).map_err(unavailable)?, options).map_err(unavailable)?;
+    if response.status != 200 {
+        return Err(Error::Unavailable(format!("the certificate: status {}", response.status)));
+    }
+    let keep = response.header("cache-control").map_or(Duration::ZERO, max_age);
+    Ok((response.body, keep))
+}

@@ -23,14 +23,19 @@ use crate::webview::{Id, RTLD_LAZY, Sel, class, dlopen, sel, send, send_for_int,
 
 #[allow(clashing_extern_declarations)]
 unsafe extern "C" {
+    /// Calls a method that takes nothing and gives yes or no.
     #[link_name = "objc_msgSend"]
     fn send_for_bool(to: Id, sel: Sel) -> bool;
+    /// Calls a method that takes nothing and gives a C string.
     #[link_name = "objc_msgSend"]
     fn send_for_chars(to: Id, sel: Sel) -> *const c_char;
+    /// Calls a method that takes a key and writes its value, or an error, to the places it is given.
     #[link_name = "objc_msgSend"]
     fn send_out_id_out(to: Id, sel: Sel, value: *mut Id, key: Id, error: *mut Id) -> bool;
+    /// Calls a coordinator's method, which calls the block `accessor` before it returns.
     #[link_name = "objc_msgSend"]
     fn send_accessor(to: Id, sel: Sel, url: Id, options: usize, error: *mut Id, accessor: *const Accessor);
+    /// The address of `name` in an open library, or null.
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
     static _NSConcreteStackBlock: [*const c_void; 32];
 }
@@ -69,6 +74,7 @@ struct Accessor {
     called: *const Cell<bool>,
 }
 
+/// The size of a block, as the block ABI wants it.
 #[repr(C)]
 struct About {
     reserved: c_ulong,
@@ -81,19 +87,21 @@ thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Opens Foundation. Null when that is not possible.
 fn foundation() -> *mut c_void {
     const FOUNDATION: &CStr = c"/System/Library/Frameworks/Foundation.framework/Foundation";
     // SAFETY: a C string; the callers check for null.
     unsafe { dlopen(FOUNDATION.as_ptr(), RTLD_LAZY) }
 }
 
-fn refused(why: &str) -> Failure {
+/// A reason that this crate gives, and not the system.
+pub(crate) fn refused(why: &str) -> Failure {
     Failure { domain: String::new(), code: 0, text: why.into() }
 }
 
 /// # Safety
 /// `error` is null or an `NSError`.
-unsafe fn failure(error: Id) -> Failure {
+pub(crate) unsafe fn failure(error: Id) -> Failure {
     if error.is_null() {
         return refused("the system gave no reason");
     }
@@ -128,6 +136,7 @@ fn url(path: &Path) -> Result<Id, Failure> {
     if url.is_null() { Err(refused("not a path")) } else { Ok(url) }
 }
 
+/// The system's shared `NSFileManager`, or null when Foundation is not open.
 fn manager() -> Id {
     // SAFETY: a class method without arguments; with Foundation not open the class is null and so is the answer.
     unsafe { send(class(c"NSFileManager"), sel(c"defaultManager")) }
@@ -156,6 +165,7 @@ pub fn container(id: Option<&str>) -> Option<PathBuf> {
     })
 }
 
+/// The code of the block: it gives the caller's work the path to use, once.
 unsafe extern "C" fn access(accessor: *mut Accessor, url: Id) {
     // SAFETY: the coordinator passes the block of `coordinated`, or a copy of it, while `coordinated` waits; so
     // `work` and `called` are there, and nothing else uses them. The `NSURL` lives through this call.

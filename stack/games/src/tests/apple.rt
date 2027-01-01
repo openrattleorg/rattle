@@ -1,0 +1,358 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![conditional]
+
+//! `GameCenter` over a stand-in for the system, written from Apple's pages. Of
+//! the real system only one thing is asked: whether this test program has the
+//! entitlement, which it has not.
+
+use crate::apple::{refusal, Board, GameCenter, Known, Local, Reached, System};
+use crate::identity::Proof;
+use crate::outbox::{Deed, Outbox};
+use crate::{Achievement, Among, Error, Games, Places, Player, Progress, Score, Span};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+struct Model {
+    entitled: bool,
+    local: Result<Option<Local>, Error>,
+    /// The scores of the only board, `b`, each with who has it; the best is first.
+    scores: Vec<(String, i64)>,
+    reached: Vec<Reached>,
+    /// Every call, in order.
+    asked: Vec<String>,
+    /// From how many calls on the system can't be reached.
+    ends: usize,
+    /// Whether a board gives more than was asked for.
+    generous: bool,
+}
+
+#[derive(Clone)]
+struct Fake(Arc<Mutex<Model>>);
+
+fn player(id: &str) -> Player {
+    Player { id: id.into(), name: format!("name of {id}") }
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let local = Ok(Some(Local { player: player("me"), lasting: true }));
+        let (scores, reached, asked) = (Vec::new(), Vec::new(), Vec::new());
+        Fake(Arc::new(Mutex::new(Model { entitled: true, local, scores, reached, asked, ends: usize::MAX, generous: false })))
+    }
+
+    fn game(&self) -> GameCenter<Fake> {
+        GameCenter::over(self.clone(), &[("walk", 3)])
+    }
+
+    fn model(&self) -> MutexGuard<'_, Model> {
+        self.0.lock().unwrap()
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.model().asked)
+    }
+
+    fn has(&self, id: &str, percent: f64) {
+        self.model().reached = vec![Reached { id: id.into(), percent }];
+    }
+
+    fn hears(&self, call: String) -> Result<MutexGuard<'_, Model>, Error> {
+        let mut model = self.model();
+        model.asked.push(call);
+        if model.asked.len() > model.ends { Err(Error::Unavailable("offline".into())) } else { Ok(model) }
+    }
+}
+
+impl System for Fake {
+    fn entitled(&self) -> bool {
+        self.model().entitled
+    }
+
+    fn local(&self) -> Result<Option<Local>, Error> {
+        self.model().local.clone()
+    }
+
+    fn submit(&self, board: &str, score: i64) -> Result<(), Error> {
+        let mut model = self.hears(format!("submit {board} {score}"))?;
+        let had = model.scores.iter().find(|(who, _)| who == "me").map(|(_, had)| *had);
+        if had.is_none_or(|had| score > had) {
+            model.scores.retain(|(who, _)| who != "me");
+            model.scores.push(("me".into(), score));
+            model.scores.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+        }
+        Ok(())
+    }
+
+    fn board(&self, id: &str, span: Span, among: Among, first: usize, count: usize) -> Result<Option<Board>, Error> {
+        let model = self.hears(format!("board {id} {span:?} {among:?} {first} {count}"))?;
+        if id != "b" {
+            return Ok(None);
+        }
+        let entry = |(at, (who, score)): (usize, &(String, i64))| {
+            Score { player: player(who), rank: Some(at as u64 + 1), score: *score, text: format!("{score} points") }
+        };
+        let all: Vec<Score> = model.scores.iter().enumerate().map(entry).collect();
+        let own = all.iter().find(|entry| entry.player.id == "me").cloned();
+        let count = if model.generous { usize::MAX } else { count };
+        Ok(Some(Board { own, entries: all.into_iter().skip(first - 1).take(count).collect() }))
+    }
+
+    fn known(&self) -> Result<Vec<Known>, Error> {
+        drop(self.hears("known".into())?);
+        Ok([("first", false), ("walk", false), ("secret", true)].map(|(id, hidden)| Known { id: id.into(), hidden }).into())
+    }
+
+    fn reached(&self) -> Result<Vec<Reached>, Error> {
+        Ok(self.hears("reached".into())?.reached.clone())
+    }
+
+    fn report(&self, achievement: &str, percent: f64) -> Result<(), Error> {
+        let mut model = self.hears(format!("report {achievement} {percent:.2}"))?;
+        model.reached.retain(|reached| reached.id != achievement);
+        model.reached.push(Reached { id: achievement.into(), percent });
+        Ok(())
+    }
+
+    fn proof(&self, player: &str) -> Result<Proof, Error> {
+        drop(self.hears("proof".into())?);
+        Ok(Proof { player: player.into(), url: "u".into(), signature: vec![1], salt: vec![2], timestamp: 3 })
+    }
+}
+
+/// What every call answers.
+fn all(game: &GameCenter<Fake>) -> Vec<Error> {
+    vec![
+        game.player().unwrap_err(),
+        game.post_score("b", 1).unwrap_err(),
+        game.unlock("first").unwrap_err(),
+        game.reach("walk", 1).unwrap_err(),
+        game.achievements().unwrap_err(),
+        game.scores("b", Span::Ever, Among::Everyone, Places::Top, 5).unwrap_err(),
+        game.proof().unwrap_err(),
+    ]
+}
+
+#[test]
+fn a_program_without_the_entitlement_hears_that_and_nothing_is_asked() {
+    let fake = Fake::new();
+    fake.model().entitled = false;
+    fake.model().local = Err(Error::Unavailable("asked all the same".into()));
+    for error in all(&fake.game()) {
+        assert!(matches!(&error, Error::NotAllowed(why) if why.contains("entitlement")), "{error:?}");
+    }
+    assert_eq!(fake.asked(), Vec::<String>::new());
+}
+
+#[test]
+fn nobody_signed_in_is_an_answer() {
+    let fake = Fake::new();
+    fake.model().local = Ok(None);
+    assert_eq!(all(&fake.game()), vec![Error::NotSignedIn; 7]);
+    let offline = Error::Unavailable("offline".into());
+    fake.model().local = Err(offline.clone());
+    assert_eq!(all(&fake.game()), vec![offline; 7]);
+    assert_eq!(fake.asked(), Vec::<String>::new());
+}
+
+/// Else a score would go to an id that is another one tomorrow.
+#[test]
+fn a_player_without_a_lasting_id_is_refused() {
+    let fake = Fake::new();
+    fake.model().local = Ok(Some(Local { player: player("me"), lasting: false }));
+    for error in all(&fake.game()) {
+        assert!(matches!(&error, Error::NotAllowed(why) if why.contains("lasting")), "{error:?}");
+    }
+    fake.model().local = Ok(Some(Local { player: player(""), lasting: true }));
+    for error in all(&fake.game()) {
+        assert!(matches!(&error, Error::Unavailable(_)), "{error:?}");
+    }
+    assert_eq!(fake.asked(), Vec::<String>::new());
+}
+
+#[test]
+fn the_player_and_a_proof_of_them() {
+    let fake = Fake::new();
+    assert_eq!(fake.game().player(), Ok(player("me")));
+    assert_eq!(fake.game().proof().unwrap().player, "me");
+}
+
+#[test]
+fn a_score_is_the_best_ever_only_when_the_board_changed_to_it() {
+    let fake = Fake::new();
+    let game = fake.game();
+    assert_eq!(game.post_score("b", 5), Ok(true));
+    let look = "board b Ever Everyone 1 1";
+    assert_eq!(fake.asked(), [look, "submit b 5", look]);
+    assert_eq!(game.post_score("b", 5), Ok(false)); // the same again
+    assert_eq!(game.post_score("b", 4), Ok(false));
+    assert_eq!(game.post_score("b", i64::MAX), Ok(true));
+    assert_eq!(fake.model().scores, [("me".to_string(), i64::MAX)]);
+}
+
+/// The outbox would send it again for ever.
+#[test]
+fn a_posted_score_that_can_not_be_looked_up_is_posted() {
+    let fake = Fake::new();
+    fake.model().ends = 2;
+    assert_eq!(fake.game().post_score("b", 5), Ok(false));
+    assert_eq!(fake.model().scores, [("me".to_string(), 5)]);
+    // When the post itself fails, that is told.
+    fake.asked();
+    fake.model().ends = 1;
+    assert!(matches!(fake.game().post_score("b", 6), Err(Error::Unavailable(_))));
+}
+
+#[test]
+fn a_board_or_an_achievement_that_is_not_there_is_refused() {
+    let fake = Fake::new();
+    let game = fake.game();
+    let refused = |error: Error| assert!(matches!(&error, Error::Refused(why) if why.starts_with("no such")), "{error:?}");
+    refused(game.post_score("c", 5).unwrap_err());
+    refused(game.scores("c", Span::Ever, Among::Everyone, Places::Top, 5).unwrap_err());
+    refused(game.scores("c", Span::Ever, Among::Everyone, Places::Around, 5).unwrap_err());
+    refused(game.unlock("last").unwrap_err());
+    assert!(!fake.asked().iter().any(|call| call.starts_with("submit") || call.starts_with("report")));
+    // One without steps in the table of the game.
+    assert!(matches!(game.reach("first", 1), Err(Error::Refused(_))));
+    assert_eq!(fake.asked(), Vec::<String>::new());
+}
+
+#[test]
+fn an_achievement_is_unlocked_once() {
+    let fake = Fake::new();
+    let game = fake.game();
+    assert_eq!(game.unlock("first"), Ok(Progress { unlocked_now: true, steps: None }));
+    assert_eq!(fake.asked(), ["known", "reached", "report first 100.00"]);
+    assert_eq!(game.unlock("first"), Ok(Progress { unlocked_now: false, steps: None }));
+    assert_eq!(fake.asked(), ["known", "reached"]);
+    assert_eq!(game.unlock("walk"), Ok(Progress { unlocked_now: true, steps: Some(3) }));
+}
+
+#[test]
+fn steps_are_at_least_and_never_fewer() {
+    let fake = Fake::new();
+    let game = fake.game();
+    let has = |unlocked_now, steps| Ok(Progress { unlocked_now, steps: Some(steps) });
+    assert_eq!(game.reach("walk", 0), has(false, 0));
+    assert_eq!(fake.asked(), ["known", "reached"]);
+    assert_eq!(game.reach("walk", 2), has(false, 2));
+    assert_eq!(fake.asked(), ["known", "reached", "report walk 66.67"]);
+    assert_eq!(game.reach("walk", 1), has(false, 2));
+    assert_eq!(game.reach("walk", 2), has(false, 2));
+    assert_eq!(fake.asked(), ["known", "reached", "known", "reached"]);
+    assert_eq!(game.reach("walk", 9), has(true, 3));
+    assert_eq!(fake.asked()[2], "report walk 100.00");
+    assert_eq!(game.reach("walk", 3), has(false, 3));
+    // The percentage of this one is not exact, and comes out just below 5 steps.
+    let fake = Fake::new();
+    assert_eq!(GameCenter::over(fake.clone(), &[("walk", 19)]).reach("walk", 5), has(false, 5));
+}
+
+/// A total of 0 in the table of the game divides by nothing.
+#[test]
+fn strange_numbers_stay_between_0_and_100() {
+    let fake = Fake::new();
+    let game = GameCenter::over(fake.clone(), &[("walk", 0), ("first", u32::MAX)]);
+    assert_eq!(game.reach("walk", 5), Ok(Progress { unlocked_now: false, steps: Some(0) }));
+    assert_eq!(fake.asked(), ["known", "reached"]);
+    assert_eq!(game.reach("first", u32::MAX - 1), Ok(Progress { unlocked_now: false, steps: Some(u32::MAX - 1) }));
+    for (says, unlocked) in [(f64::NAN, false), (-5.0, false), (99.9, false), (f64::INFINITY, true), (250.0, true)] {
+        fake.has("walk", says);
+        let found = fake.game().achievements().unwrap();
+        assert_eq!((found[1].id.as_str(), found[1].unlocked), ("walk", unlocked), "{says}");
+        assert!(found[1].steps <= 3);
+        assert_eq!(fake.game().unlock("walk").unwrap().unlocked_now, !unlocked, "{says}");
+    }
+}
+
+#[test]
+fn achievements_are_listed_with_what_was_reached() {
+    let fake = Fake::new();
+    let one = |id: &str, unlocked, hidden, steps| Achievement { id: id.into(), unlocked, hidden, steps };
+    fake.has("walk", 200.0 / 3.0);
+    let listed = fake.game().achievements();
+    assert_eq!(listed, Ok(vec![one("first", false, false, 0), one("walk", false, false, 2), one("secret", false, true, 0)]));
+    // Hidden until something of it is reached.
+    fake.has("secret", 1.0);
+    assert_eq!(fake.game().achievements().unwrap()[2], one("secret", false, false, 0));
+    fake.has("secret", 100.0);
+    assert_eq!(fake.game().achievements().unwrap()[2], one("secret", true, false, 0));
+}
+
+#[test]
+fn scores_come_from_the_top_or_around_the_player() {
+    let fake = Fake::new();
+    let game = fake.game();
+    let ranks = |places, limit| {
+        let scores = game.scores("b", Span::Week, Among::Friends, places, limit).unwrap();
+        scores.iter().map(|score| score.rank.unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(ranks(Places::Around, 5), []);
+    fake.model().scores = (1..=60).map(|at| (if at == 40 { "me".into() } else { format!("p{at}") }, 100 - at)).collect();
+    fake.asked();
+    assert_eq!(ranks(Places::Around, 5), [38, 39, 40, 41, 42]);
+    assert_eq!(fake.asked(), ["board b Week Friends 1 1", "board b Week Friends 38 5"]);
+    assert_eq!(ranks(Places::Top, 3), [1, 2, 3]);
+    assert_eq!(ranks(Places::Top, 0), [1]);
+    assert_eq!(ranks(Places::Top, 1000).len(), 25);
+    fake.model().generous = true;
+    assert_eq!(ranks(Places::Top, 3), [1, 2, 3]);
+    fake.model().generous = false;
+    fake.model().scores.swap(0, 39);
+    assert_eq!(ranks(Places::Around, 5), [1, 2, 3, 4, 5]);
+    let first = &game.scores("b", Span::Day, Among::Everyone, Places::Top, 1).unwrap()[0];
+    assert_eq!((first.player.clone(), first.score, first.text.as_str()), (player("me"), 60, "60 points"));
+}
+
+/// The outbox drops what is refused, so only what would fail again for this score or achievement may be.
+#[test]
+fn the_numbers_of_gamekit_are_told_apart() {
+    let of = |code| refusal("GKErrorDomain", code, "why");
+    for code in [2, 5, 6] {
+        assert_eq!(of(code), Error::NotSignedIn, "{code}");
+    }
+    for code in [9, 17] {
+        assert_eq!(of(code), Error::Refused(format!("why (GKErrorDomain {code})")));
+    }
+    for code in [10, 14, 15, 16, 31, 32, 34, 35, 36, 37, 100, 101, 102] {
+        assert_eq!(of(code), Error::NotAllowed(format!("why (GKErrorDomain {code})")));
+    }
+    for code in [0, 1, 3, 4, 7, 8, 11, 13, 18, 30, 33, 38, 99, 103, -1] {
+        assert_eq!(of(code), Error::Unavailable(format!("why (GKErrorDomain {code})")));
+    }
+    assert_eq!(refusal("NSURLErrorDomain", 6, "why"), Error::Unavailable("why (NSURLErrorDomain 6)".into()));
+    assert_eq!(refusal("", 0, "not in time"), Error::Unavailable("not in time".into()));
+}
+
+#[test]
+fn the_outbox_works_with_it_as_with_any_service() {
+    let folder = std::env::temp_dir().join(format!("games-apple-{}", std::process::id()));
+    let outbox = Outbox::open(&folder, "me").unwrap();
+    let deeds = [
+        Deed::Score { board: "b".into(), score: 7 },
+        Deed::Reach { achievement: "walk".into(), steps: 3 },
+        Deed::Unlock { achievement: "last".into() },
+    ];
+    for deed in &deeds {
+        outbox.add(deed.clone()).unwrap();
+    }
+    let fake = Fake::new();
+    fake.model().local = Ok(None);
+    assert_eq!(outbox.send(&fake.game()), Err(Error::NotSignedIn));
+    assert_eq!(outbox.waiting(), deeds);
+    fake.model().local = Ok(Some(Local { player: player("me"), lasting: true }));
+    let sent = outbox.send(&fake.game()).unwrap();
+    assert_eq!(sent.done, deeds[..2]);
+    assert_eq!(sent.refused.len(), 1);
+    assert_eq!(outbox.waiting(), []);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Nothing else is asked of it here: that could greet the player of this Mac.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_real_system_is_closed_to_this_test_program() {
+    assert!(!crate::apple::Mac.entitled());
+}

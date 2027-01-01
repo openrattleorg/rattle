@@ -1,0 +1,311 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![conditional]
+
+//! Game Center on a Mac, for the player who is signed in to it there. See
+//! issue #1436.
+//!
+//! The rules are here and the calls to the system are behind `System`: `Mac`
+//! makes them (`foreign::gamekit`), and a test has a stand-in.
+//!
+//! - **A program without the entitlement hears that.** GameKit is not touched
+//!   for it, so nothing appears on the screen.
+//! - **Nothing is reported that Game Center has already.** It counts an
+//!   achievement in percent; the steps are turned into them here, and a smaller
+//!   number than it has is not sent.
+//! - **What was new is found by looking before and after**, since Game Center
+//!   doesn't say it.
+
+use crate::identity::Proof;
+use crate::{Achievement, Among, Error, Games, Places, Player, Progress, Score, Span, MAX_SCORES};
+
+/// The line in the program's signature that opens Game Center to it.
+pub const ENTITLEMENT: &str = "com.apple.developer.game-center";
+
+/// Who is signed in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Local {
+    pub player: Player,
+    /// Whether the id is the same the next time. It is not for an app that
+    /// Game Center doesn't know.
+    pub lasting: bool,
+}
+
+/// What a board says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Board {
+    /// The entry of who is signed in.
+    pub own: Option<Score>,
+    pub entries: Vec<Score>,
+}
+
+/// An achievement of the game, as App Store Connect has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub id: String,
+    pub hidden: bool,
+}
+
+/// How far who is signed in has come with an achievement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reached {
+    pub id: String,
+    /// From 0 to 100.
+    pub percent: f64,
+}
+
+/// What the system does for `GameCenter`. `Mac` is the real one; a test has its
+/// own. Each call waits for its answer.
+pub trait System: Send + Sync {
+    /// Whether the program's signature opens Game Center to it. Nothing else is
+    /// called when it doesn't.
+    fn entitled(&self) -> bool;
+    /// The player who is signed in, if somebody is.
+    fn local(&self) -> Result<Option<Local>, Error>;
+    /// Sends a score to `board`.
+    fn submit(&self, board: &str, score: i64) -> Result<(), Error>;
+    /// At most `count` entries from the place `first`, counted from 1. `None`
+    /// when there is no such board.
+    fn board(&self, id: &str, span: Span, among: Among, first: usize, count: usize) -> Result<Option<Board>, Error>;
+    /// The achievements that the game has.
+    fn known(&self) -> Result<Vec<Known>, Error>;
+    /// Without those that were never reported.
+    fn reached(&self) -> Result<Vec<Reached>, Error>;
+    /// Says how far the player is with `achievement`.
+    fn report(&self, achievement: &str, percent: f64) -> Result<(), Error>;
+    /// A new proof that `player` is signed in.
+    fn proof(&self, player: &str) -> Result<Proof, Error>;
+}
+
+/// The scores and achievements of whoever is signed in to Game Center on this
+/// Mac. Never on the main thread: that is where the system gives its answers.
+pub struct GameCenter<S> {
+    system: S,
+    steps: Vec<(String, u32)>,
+}
+
+#[cfg(target_os = "macos")]
+impl GameCenter<Mac> {
+    /// `steps` has the achievements that take several steps, each with how many
+    /// it takes in all.
+    pub fn new(steps: &[(&str, u32)]) -> GameCenter<Mac> {
+        GameCenter::over(Mac, steps)
+    }
+}
+
+/// How much of `total` the `steps` are, 100 at most.
+fn percent_of(steps: u32, total: u32) -> f64 {
+    f64::from(steps.min(total)) * 100.0 / f64::from(total.max(1))
+}
+
+/// The steps out of `total` that `percent` stands for.
+fn steps_of(percent: f64, total: u32) -> u32 {
+    (percent * f64::from(total) / 100.0).round() as u32
+}
+
+/// A percentage between 0 and 100, whatever the system says.
+fn tidy(percent: f64) -> f64 {
+    if percent.is_nan() { 0.0 } else { percent.clamp(0.0, 100.0) }
+}
+
+/// The error for a board that Game Center does not have.
+fn no_board() -> Error {
+    Error::Refused("no such board in Game Center".into())
+}
+
+impl<S: System> GameCenter<S> {
+    /// The same over a `System` of your own, for a test of your game.
+    pub fn over(system: S, steps: &[(&str, u32)]) -> GameCenter<S> {
+        GameCenter { system, steps: steps.iter().map(|(id, total)| (id.to_string(), *total)).collect() }
+    }
+
+    /// What your server checks with `identity::Checker` to know who plays. Ask
+    /// for a new one each time that you send it.
+    pub fn proof(&self) -> Result<Proof, Error> {
+        self.system.proof(&self.player()?.id)
+    }
+
+    /// How many steps the app said that `achievement` takes, if it did.
+    fn total(&self, achievement: &str) -> Option<u32> {
+        self.steps.iter().find(|(id, _)| id == achievement).map(|(_, total)| *total)
+    }
+
+    /// The player's best ever on a board, as Game Center has it now.
+    fn best(&self, board: &str) -> Result<Option<i64>, Error> {
+        let board = self.system.board(board, Span::Ever, Among::Everyone, 1, 1)?.ok_or_else(no_board)?;
+        Ok(board.own.map(|own| own.score))
+    }
+
+    /// Brings an achievement to at least `wanted` percent. What it had before,
+    /// and what it has now.
+    fn raise(&self, achievement: &str, wanted: f64) -> Result<(f64, f64), Error> {
+        self.player()?;
+        if !self.system.known()?.iter().any(|known| known.id == achievement) {
+            return Err(Error::Refused("no such achievement in Game Center".into()));
+        }
+        let reached = self.system.reached()?;
+        let had = reached.iter().find(|reached| reached.id == achievement).map_or(0.0, |reached| tidy(reached.percent));
+        if wanted <= had {
+            return Ok((had, had));
+        }
+        self.system.report(achievement, wanted)?;
+        Ok((had, wanted))
+    }
+}
+
+impl<S: System> Games for GameCenter<S> {
+    fn player(&self) -> Result<Player, Error> {
+        if !self.system.entitled() {
+            return Err(Error::NotAllowed("this program is not signed with the entitlement for Game Center".into()));
+        }
+        let local = self.system.local()?.ok_or(Error::NotSignedIn)?;
+        if !local.lasting {
+            return Err(Error::NotAllowed("Game Center gives this app no lasting ids: does App Store Connect have the game?".into()));
+        }
+        if local.player.id.is_empty() {
+            return Err(Error::Unavailable("Game Center gave a player without an id".into()));
+        }
+        Ok(local.player)
+    }
+
+    fn post_score(&self, board: &str, score: i64) -> Result<bool, Error> {
+        self.player()?;
+        let before = self.best(board)?;
+        self.system.submit(board, score)?;
+        // The score is there now. That this can't be looked up is no reason to send it again.
+        let after = self.best(board).unwrap_or(before);
+        Ok(after == Some(score) && before != after)
+    }
+
+    fn unlock(&self, achievement: &str) -> Result<Progress, Error> {
+        let (had, _) = self.raise(achievement, 100.0)?;
+        Ok(Progress { unlocked_now: had < 100.0, steps: self.total(achievement) })
+    }
+
+    fn reach(&self, achievement: &str, steps: u32) -> Result<Progress, Error> {
+        let total = self.total(achievement).ok_or_else(|| Error::Refused("not one of the achievements with steps".into()))?;
+        let (had, has) = self.raise(achievement, percent_of(steps, total))?;
+        Ok(Progress { unlocked_now: had < 100.0 && has >= 100.0, steps: Some(steps_of(has, total)) })
+    }
+
+    fn achievements(&self) -> Result<Vec<Achievement>, Error> {
+        self.player()?;
+        let (known, reached) = (self.system.known()?, self.system.reached()?);
+        let entry = |known: Known| {
+            let percent = reached.iter().find(|reached| reached.id == known.id).map_or(0.0, |reached| tidy(reached.percent));
+            let steps = self.total(&known.id).map_or(0, |total| steps_of(percent, total));
+            Achievement { unlocked: percent >= 100.0, hidden: known.hidden && percent == 0.0, steps, id: known.id }
+        };
+        Ok(known.into_iter().map(entry).collect())
+    }
+
+    fn scores(&self, board: &str, span: Span, among: Among, places: Places, limit: usize) -> Result<Vec<Score>, Error> {
+        self.player()?;
+        let limit = limit.clamp(1, MAX_SCORES);
+        let first = match places {
+            Places::Top => 1,
+            Places::Around => {
+                let own = self.system.board(board, span, among, 1, 1)?.ok_or_else(no_board)?.own;
+                let Some(rank) = own.and_then(|own| own.rank) else { return Ok(Vec::new()) };
+                usize::try_from(rank).unwrap_or(usize::MAX).saturating_sub(limit / 2).max(1)
+            }
+        };
+        let mut entries = self.system.board(board, span, among, first, limit)?.ok_or_else(no_board)?.entries;
+        entries.truncate(limit);
+        Ok(entries)
+    }
+}
+
+/// What a number of GameKit's means. Only what would fail again for the same
+/// score or achievement is `Refused`: the outbox drops that.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn refusal(domain: &str, code: isize, text: &str) -> Error {
+    let why = if domain.is_empty() { text.to_string() } else { format!("{text} ({domain} {code})") };
+    match (domain, code) {
+        // The person closed the sign-in; the credentials are wrong; nobody is signed in.
+        ("GKErrorDomain", 2 | 5 | 6) => Error::NotSignedIn,
+        // No score in the entry; a parameter that is not valid.
+        ("GKErrorDomain", 9 | 17) => Error::Refused(why),
+        // Parental controls; under age; a game that Game Center doesn't know; not supported on this Mac; no such
+        // call here; not authorized; an obsolete call; iCloud off; lockdown mode; an app that is not listed; and
+        // the three reasons not to share friends.
+        ("GKErrorDomain", 10 | 14 | 15 | 16 | 31 | 32 | 34 | 35 | 36 | 37 | 100 | 101 | 102) => Error::NotAllowed(why),
+        _ => Error::Unavailable(why),
+    }
+}
+
+/// Game Center on this Mac.
+#[cfg(target_os = "macos")]
+pub struct Mac;
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{refusal, Board, Known, Local, Mac, Reached, System, ENTITLEMENT};
+    use crate::identity::Proof;
+    use crate::{Among, Error, Player, Score, Span};
+    use foreign::gamekit::{self, Failure, Time};
+    use std::time::Duration;
+
+    /// For one answer of Game Center.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// Game Center's own reason as an error of this crate.
+    fn why(failure: Failure) -> Error {
+        refusal(&failure.domain, failure.code, &failure.text)
+    }
+
+    /// An entry of a board as this crate gives it.
+    fn score(entry: gamekit::Entry) -> Score {
+        let player = Player { id: entry.person.id, name: entry.person.name };
+        Score { player, rank: u64::try_from(entry.rank).ok().filter(|rank| *rank > 0), score: entry.score as i64, text: entry.text }
+    }
+
+    impl System for Mac {
+        fn entitled(&self) -> bool {
+            foreign::entitlement::has(ENTITLEMENT)
+        }
+
+        fn local(&self) -> Result<Option<Local>, Error> {
+            match gamekit::local(PATIENCE).map_err(why)? {
+                gamekit::Local::In(person) => Ok(Some(Local { player: Player { id: person.id, name: person.name }, lasting: person.lasting })),
+                gamekit::Local::Out(None) => Ok(None),
+                gamekit::Local::Out(Some(failure)) => Err(why(failure)),
+            }
+        }
+
+        fn submit(&self, board: &str, score: i64) -> Result<(), Error> {
+            gamekit::submit(board, score as isize, PATIENCE).map_err(why)
+        }
+
+        fn board(&self, id: &str, span: Span, among: Among, first: usize, count: usize) -> Result<Option<Board>, Error> {
+            let time = match span {
+                Span::Ever => Time::Ever,
+                Span::Week => Time::Week,
+                Span::Day => Time::Today,
+            };
+            let board = gamekit::board(id, among == Among::Friends, time, first, count, PATIENCE).map_err(why)?;
+            Ok(board.map(|board| Board { own: board.own.map(score), entries: board.entries.into_iter().map(score).collect() }))
+        }
+
+        fn known(&self) -> Result<Vec<Known>, Error> {
+            let known = gamekit::known_achievements(PATIENCE).map_err(why)?;
+            Ok(known.into_iter().map(|known| Known { id: known.id, hidden: known.hidden }).collect())
+        }
+
+        fn reached(&self) -> Result<Vec<Reached>, Error> {
+            let reached = gamekit::achievements(PATIENCE).map_err(why)?;
+            Ok(reached.into_iter().map(|reached| Reached { id: reached.id, percent: reached.percent }).collect())
+        }
+
+        fn report(&self, achievement: &str, percent: f64) -> Result<(), Error> {
+            gamekit::report(achievement, percent, PATIENCE).map_err(why)
+        }
+
+        fn proof(&self, player: &str) -> Result<Proof, Error> {
+            let proof = gamekit::proof(PATIENCE).map_err(why)?;
+            Ok(Proof { player: player.into(), url: proof.url, signature: proof.signature, salt: proof.salt, timestamp: proof.timestamp })
+        }
+    }
+}

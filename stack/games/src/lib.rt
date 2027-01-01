@@ -4,12 +4,14 @@
 #![dialect(Rust)]
 
 //! `games`: the scores and achievements of a player, whatever service keeps
-//! them. See issue #1435.
+//! them. See issues #1435 and #1436.
 //!
 //! Owns: `Games`, the interface that a game is written against; `google`,
-//! Google Play Games over its web API; `outbox`, which keeps what the player did
+//! Google Play Games over its web API; `apple`, Game Center on a Mac; `identity`,
+//! with which a server checks who a player of Game Center is; `outbox`, which keeps what the player did
 //! while the service could not be reached, and sends it later.
-//! Never absorbs: who is signed in (the caller gives a `client::bearer::Bearer`),
+//! Never absorbs: the sign-in (the caller gives a `client::bearer::Bearer`; for
+//! Game Center it is the system's),
 //! how the scores are shown, and whether a score was honestly won: a service
 //! believes the game that posts it.
 //!
@@ -27,12 +29,15 @@
 //! Like `ui`, these files are Rattle's Rust dialect (`.rs`), so rustc builds
 //! them today; contracts come when a file is renamed to `.rt`.
 
+pub mod apple;
 pub mod google;
+pub mod identity;
 pub mod outbox;
 
 /// The most entries that `scores` gives.
 pub const MAX_SCORES: usize = 25;
 
+/// Why a call did not do what it was asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Nobody is signed in, or the sign-in has ended.
@@ -56,6 +61,7 @@ pub struct Player {
     pub name: String,
 }
 
+/// An achievement of the game, and how far the player is with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Achievement {
     pub id: String,
@@ -83,6 +89,7 @@ pub enum Span {
     Day,
 }
 
+/// Which places of a board are asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Places {
     /// From the first place.
@@ -91,12 +98,14 @@ pub enum Places {
     Around,
 }
 
+/// Whose scores are asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Among {
     Everyone,
     Friends,
 }
 
+/// One place on a board.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Score {
     pub player: Player,
@@ -114,13 +123,18 @@ pub trait Games: Send + Sync {
     /// Whether it is the player's best ever on this board. The board keeps the better of
     /// the old and the new one; which way round is better is a setting of the board.
     fn post_score(&self, board: &str, score: i64) -> Result<bool, Error>;
+    /// Unlocks an achievement of the player.
     fn unlock(&self, achievement: &str) -> Result<Progress, Error>;
     /// Brings an achievement that takes several steps to at least `steps`; fewer change nothing.
     fn reach(&self, achievement: &str, steps: u32) -> Result<Progress, Error>;
+    /// All the achievements that the service names for this player.
     fn achievements(&self) -> Result<Vec<Achievement>, Error>;
     /// At most `limit` entries, and never more than `MAX_SCORES`.
     fn scores(&self, board: &str, span: Span, among: Among, places: Places, limit: usize) -> Result<Vec<Score>, Error>;
 }
 
+/// The example names the crate as an app does, and the tests run it.
+#[cfg(test)]
+extern crate self as games;
 #[cfg(test)]
 mod tests;

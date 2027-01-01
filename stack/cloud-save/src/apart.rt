@@ -67,6 +67,7 @@ struct Kept {
     replaced: Vec<String>,
 }
 
+/// Whether `text` is `length` lowercase hexadecimal digits.
 fn is_hex(text: &str, length: usize) -> bool {
     text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -76,6 +77,7 @@ fn short(id: &Id) -> Option<&str> {
     if is_hex(id.as_str(), 64) { id.as_str().get(..SHORT) } else { None }
 }
 
+/// The name of the file for the version `id` of `slot`, which took the place of the versions in `seen`.
 fn name_of(slot: &str, id: &Id, seen: &[Id]) -> String {
     let mut replaced: Vec<&str> = seen.iter().filter_map(short).collect();
     replaced.sort_unstable();
@@ -94,6 +96,7 @@ fn kept(file: File) -> Option<Kept> {
     ours.then_some(Kept { file, slot, id, replaced })
 }
 
+/// Whether one of `files` was saved in the place of the version `id`.
 fn took_the_place_of(files: &[Kept], id: &Id) -> bool {
     short(id).is_some_and(|short| files.iter().any(|kept| kept.replaced.iter().any(|replaced| replaced == short)))
 }
@@ -115,6 +118,7 @@ fn info(kept: &Kept) -> Info {
     Info { id: kept.id.clone(), size: kept.file.size.saturating_sub(HEAD as u64), saved: kept.file.made / 1000 }
 }
 
+/// What a caller is told about those of `files` that no other one replaced.
 fn infos(files: &[Kept]) -> Vec<Info> {
     current(files).into_iter().map(info).collect()
 }
@@ -123,15 +127,18 @@ fn digest(name: &str, bytes: &[u8]) -> String {
     hex(&sha256(&[name.as_bytes(), b"\n", bytes].concat()))
 }
 
+/// The content of a file: the digest of its name and bytes, and then the bytes.
 fn pack(name: &str, bytes: &[u8]) -> Vec<u8> {
     [digest(name, bytes).as_bytes(), b"\n", bytes].concat()
 }
 
+/// The bytes in a file's content, when the digest before them fits.
 fn unpack(name: &str, content: &[u8]) -> Result<Vec<u8>, Error> {
     let (head, bytes) = content.split_at_checked(HEAD).ok_or(Error::Damaged)?;
     if head.strip_suffix(b"\n") == Some(digest(name, bytes).as_bytes()) { Ok(bytes.to_vec()) } else { Err(Error::Damaged) }
 }
 
+/// The files in `folder` that are versions of `slot`, replaced ones too.
 fn versions_of<F: Files + ?Sized>(folder: &F, slot: &str) -> Result<Vec<Kept>, Error> {
     Ok(folder.files()?.into_iter().filter_map(kept).filter(|kept| kept.slot == slot).collect())
 }

@@ -1,0 +1,54 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![conditional]
+
+// Scores and achievements in Game Center, from a terminal on a Mac:
+//
+//     gamecenter me | achievements | unlock ID | scores BOARD | post BOARD SCORE
+//
+// games/README.md says how to build it and what its signature needs. Without that it prints what is missing and
+// ends. `answer` is all that a game does with its scores, whatever service keeps them.
+
+use games::{Among, Error, Games, Places, Span};
+
+/// Does what `asked` says with `games`, and gives the lines to print.
+pub fn answer(games: &dyn Games, asked: &[&str]) -> Result<String, Error> {
+    match asked {
+        ["me"] => Ok(format!("{}\n", games.player()?.name)),
+        ["achievements"] => {
+            let all = games.achievements()?;
+            let line = |id: &str, unlocked| format!("{id}: {}\n", if unlocked { "unlocked" } else { "not yet" });
+            Ok(all.iter().filter(|one| !one.hidden).map(|one| line(&one.id, one.unlocked)).collect())
+        }
+        ["unlock", id] => Ok(if games.unlock(id)?.unlocked_now { "unlocked\n" } else { "unlocked before\n" }.into()),
+        ["scores", board] => {
+            let scores = games.scores(board, Span::Ever, Among::Everyone, Places::Top, 10)?;
+            Ok(scores.iter().map(|one| format!("{}: {}\n", one.player.name, one.text)).collect())
+        }
+        ["post", board, score] => {
+            let Ok(score) = score.parse() else { return Ok("a score is a whole number\n".into()) };
+            Ok(if games.post_score(board, score)? { "your best ever\n" } else { "posted\n" }.into())
+        }
+        _ => Ok("gamecenter me | achievements | unlock ID | scores BOARD | post BOARD SCORE\n".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    let asked: Vec<String> = std::env::args().skip(1).collect();
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    // Game Center answers on the main thread, which `serving` keeps free. A game with a window has its own loop.
+    let told = foreign::gamekit::serving(|| answer(&games::apple::GameCenter::new(&[]), &asked));
+    match told {
+        Ok(text) => print!("{text}"),
+        Err(Error::NotSignedIn) => println!("Sign in to Game Center in System Settings."),
+        Err(error) => println!("{error:?}"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    println!("This example needs macOS.");
+}

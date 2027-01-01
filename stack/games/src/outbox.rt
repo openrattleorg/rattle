@@ -48,6 +48,7 @@ pub struct Sent {
     pub stopped: Option<Error>,
 }
 
+/// What a player did and the service has not heard of yet, kept in a file.
 pub struct Outbox {
     path: PathBuf,
     player: String,
@@ -56,6 +57,7 @@ pub struct Outbox {
     sending: Mutex<()>,
 }
 
+/// The error for a file that could not be read or written.
 fn failed(error: io::Error) -> Error {
     Error::Storage(error.to_string())
 }
@@ -66,10 +68,12 @@ fn check(id: &str) -> Result<(), Error> {
     if fits { Ok(()) } else { Err(Error::Refused("an id that is empty, too long or not plain".into())) }
 }
 
+/// The file of `player` in `folder`. Its name does not show the player's id.
 fn path_of(folder: &Path, player: &str) -> PathBuf {
     folder.join(format!("{}.outbox", hex(player.as_bytes())))
 }
 
+/// `text` as JSON.
 fn string(text: &str) -> Value {
     Value::String(text.to_string())
 }
@@ -84,6 +88,7 @@ fn write(deed: &Deed) -> Value {
     Value::Array(vec![string(kind), string(id), string(&number)])
 }
 
+/// One deed from the file. `None` when it is not written as this crate does.
 fn read(value: &Value) -> Option<Deed> {
     let Value::Array(parts) = value else { return None };
     let [kind, id, number] = parts.as_slice() else { return None };
@@ -102,6 +107,7 @@ pub(crate) fn pack(player: &str, deeds: &[Deed]) -> String {
     format!("{}\n{rest}", hex(rest.as_bytes()))
 }
 
+/// The deeds in the content of a file, when its digest fits.
 fn unpack(player: &str, content: &str) -> Option<Vec<Deed>> {
     let (digest, rest) = content.split_once('\n')?;
     if digest != hex(rest.as_bytes()) {
@@ -114,6 +120,7 @@ fn unpack(player: &str, content: &str) -> Option<Vec<Deed>> {
     }
 }
 
+/// The SHA-256 of `bytes` in hexadecimal digits.
 fn hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -143,6 +150,7 @@ fn joined(waiting: &[Deed], deed: Deed) -> Vec<Deed> {
     all
 }
 
+/// What `lock` holds, also after a panic in another thread.
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     // What a panic left is still what is on the disk: it is changed there first.
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

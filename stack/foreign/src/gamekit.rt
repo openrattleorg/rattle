@@ -1,0 +1,537 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Game Center on macOS: who plays, their scores and achievements, and the proof of who they are for a server.
+//!
+//! Each function asks GameKit and waits for its answer, so none of them may be called on the main thread, where
+//! GameKit gives its answers: there they are refused at once. A program without a window lets the main thread wait
+//! with `serving`. What an answer means is for the caller (`games::apple`), and so is to ask here only when the
+//! program's signature has the entitlement.
+//!
+//! GameKit is opened with `dlopen`, for the reason `webview` gives.
+
+use std::collections::BTreeMap;
+use std::ffi::{CStr, c_int, c_ulong, c_void};
+use std::mem::transmute;
+use std::panic::resume_unwind;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use crate::entitlement::found;
+pub use crate::icloud::Failure;
+use crate::icloud::{failure, refused};
+use crate::platform::pooled;
+use crate::webview::{Id, RTLD_LAZY, Sel, _dispatch_main_q, class, dispatch_async_f, dlopen, sel, send, send_for_int, send_id, send_int, string, text};
+
+/// Which entries of a board: `location` is a rank, from 1.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub(crate) location: usize,
+    pub(crate) length: usize,
+}
+
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    /// Calls a method that takes nothing and gives yes or no.
+    #[link_name = "objc_msgSend"]
+    fn send_for_bool(to: Id, sel: Sel) -> bool;
+    /// Calls a method that takes a selector and gives yes or no.
+    #[link_name = "objc_msgSend"]
+    fn send_sel_for_bool(to: Id, sel: Sel, a: Sel) -> bool;
+    /// Calls a method that takes nothing and gives a number.
+    #[link_name = "objc_msgSend"]
+    fn send_for_f64(to: Id, sel: Sel) -> f64;
+    /// Calls a method that takes a number.
+    #[link_name = "objc_msgSend"]
+    fn send_f64(to: Id, sel: Sel, a: f64);
+    /// Calls a method that takes nothing and gives the start of some bytes.
+    #[link_name = "objc_msgSend"]
+    fn send_for_bytes(to: Id, sel: Sel) -> *const u8;
+    /// Sets the block that hears who signs in.
+    #[link_name = "objc_msgSend"]
+    fn send_handler(to: Id, sel: Sel, handler: *const Handler);
+    /// Calls a method that answers to a block.
+    #[link_name = "objc_msgSend"]
+    fn send_ask(to: Id, sel: Sel, ask: *const Ask);
+    /// Calls a method that takes an object and answers to a block.
+    #[link_name = "objc_msgSend"]
+    fn send_id_ask(to: Id, sel: Sel, a: Id, ask: *const Ask);
+    /// Calls the method that takes a score, and answers to a block.
+    #[link_name = "objc_msgSend"]
+    fn send_score(to: Id, sel: Sel, score: isize, context: usize, player: Id, boards: Id, ask: *const Ask);
+    /// Calls the method that reads entries of a board, and answers to a block.
+    #[link_name = "objc_msgSend"]
+    fn send_entries(to: Id, sel: Sel, players: isize, time: isize, range: Range, ask: *const Ask);
+    /// 1 on the main thread, otherwise 0.
+    fn pthread_main_np() -> c_int;
+    static _NSConcreteStackBlock: [*const c_void; 32];
+    static _NSConcreteGlobalBlock: [*const c_void; 32];
+}
+
+type RunInMode = unsafe extern "C" fn(*const c_void, f64, u8) -> i32;
+
+/// The size of a block, as the block ABI wants it.
+#[repr(C)]
+struct About {
+    reserved: c_ulong,
+    size: c_ulong,
+}
+
+/// The block that GameKit calls when somebody signs in or out, by the published block ABI. It holds nothing.
+#[repr(C)]
+pub(crate) struct Handler {
+    class: *const [*const c_void; 32],
+    flags: c_int,
+    reserved: c_int,
+    pub(crate) invoke: unsafe extern "C" fn(*const Handler, Id, Id),
+    about: &'static About,
+}
+
+// SAFETY: nothing in it changes, and what it points at is there as long as the program.
+unsafe impl Sync for Handler {}
+
+pub(crate) static HANDLER: Handler = Handler {
+    class: &raw const _NSConcreteGlobalBlock,
+    flags: 1 << 28,
+    reserved: 0,
+    invoke: person_changed,
+    about: &About { reserved: 0, size: size_of::<Handler>() as c_ulong },
+};
+
+/// A block for one answer. GameKit copies its bytes; there is nothing in it to retain, and `ticket` finds who
+/// waits, if somebody still does.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ask {
+    class: *const c_void,
+    flags: c_int,
+    reserved: c_int,
+    /// A function that takes the block and then what the method's page says.
+    pub(crate) invoke: *const c_void,
+    about: *const About,
+    ticket: u64,
+    /// What to ask of the board, once GameKit has found it.
+    pub(crate) players: isize,
+    pub(crate) time: isize,
+    pub(crate) range: Range,
+}
+static ABOUT: About = About { reserved: 0, size: size_of::<Ask>() as c_ulong };
+
+impl Ask {
+    pub(crate) fn new(ticket: u64, invoke: *const c_void) -> Ask {
+        let range = Range { location: 1, length: 1 };
+        let class = (&raw const _NSConcreteStackBlock).cast();
+        Ask { class, flags: 0, reserved: 0, invoke, about: &ABOUT, ticket, players: 0, time: 0, range }
+    }
+}
+
+/// A player as GameKit names them to the games of one developer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    /// Whether `id` is the same the next time. It is not for an app that Game Center doesn't know yet.
+    pub lasting: bool,
+}
+
+/// Who is signed in to Game Center on this Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Local {
+    In(Person),
+    /// Nobody, or the person was asked to sign in and has not. With the reason, when GameKit gave one.
+    Out(Option<Failure>),
+}
+
+/// One entry of a board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub person: Person,
+    pub rank: isize,
+    pub score: isize,
+    /// The score as the board writes it.
+    pub text: String,
+}
+
+/// What a board says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Board {
+    /// The entry of who is signed in.
+    pub own: Option<Entry>,
+    pub entries: Vec<Entry>,
+}
+
+/// The days that a board looks back, by GameKit's numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Time {
+    Today = 0,
+    Week = 1,
+    Ever = 2,
+}
+
+/// How far who is signed in has come with an achievement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reached {
+    pub id: String,
+    /// From 0 to 100.
+    pub percent: f64,
+}
+
+/// An achievement of the game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    pub id: String,
+    pub hidden: bool,
+}
+
+/// What a server needs to know who is signed in, without believing the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proof {
+    /// Where the certificate is whose key made the signature.
+    pub url: String,
+    pub signature: Vec<u8>,
+    pub salt: Vec<u8>,
+    pub timestamp: u64,
+}
+
+/// What a block was told.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Told {
+    Done,
+    NoBoard,
+    Board(Board),
+    Reached(Vec<Reached>),
+    Known(Vec<Known>),
+    Proof(Proof),
+}
+
+type Answer = Result<Told, Failure>;
+
+/// Who waits for an answer, by ticket.
+static WAITING: Mutex<BTreeMap<u64, Sender<Answer>>> = Mutex::new(BTreeMap::new());
+/// What GameKit said last about signing in: nothing yet, or a reason or none why nobody is.
+static SAID: Mutex<Option<Option<Failure>>> = Mutex::new(None);
+static HEARD: Condvar = Condvar::new();
+
+/// What the lock holds, also after a panic in another thread.
+fn locked<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether this is the main thread.
+fn on_main_thread() -> bool {
+    // SAFETY: takes nothing and only says which thread this is.
+    unsafe { pthread_main_np() != 0 }
+}
+
+/// Opens GameKit, for a caller that may wait.
+pub(crate) fn open() -> Result<(), Failure> {
+    const GAME_KIT: &CStr = c"/System/Library/Frameworks/GameKit.framework/GameKit";
+    if on_main_thread() {
+        return Err(refused("not on the main thread, where Game Center answers"));
+    }
+    // SAFETY: a C string, and the answer is checked. It is never closed.
+    if unsafe { dlopen(GAME_KIT.as_ptr(), RTLD_LAZY) }.is_null() { Err(refused("GameKit could not be opened")) } else { Ok(()) }
+}
+
+/// Gives `answer` to who waits with `ticket`. Nobody does after `asked` gave up, or for a second answer.
+pub(crate) fn told(ticket: u64, answer: Answer) {
+    if let Some(waits) = locked(&WAITING).remove(&ticket) {
+        let _ = waits.send(answer);
+    }
+}
+
+/// What `begin` is told with the ticket that it gets, at most `patience` later.
+pub(crate) fn asked(patience: Duration, begin: impl FnOnce(u64)) -> Answer {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (waits, answer) = channel();
+    locked(&WAITING).insert(ticket, waits);
+    pooled(|| begin(ticket));
+    let answer = answer.recv_timeout(patience);
+    locked(&WAITING).remove(&ticket);
+    answer.unwrap_or_else(|_| Err(refused("Game Center did not answer in time")))
+}
+
+/// The reason when an answer is not of the kind that was asked for.
+fn another() -> Failure {
+    refused("Game Center gave another kind of answer")
+}
+
+/// # Safety
+/// `array` is null or an `NSArray`, and `read` may be called with what is in it.
+unsafe fn each<T>(array: Id, read: unsafe fn(Id) -> T) -> Vec<T> {
+    // SAFETY: by the contract; every index is below the count.
+    unsafe { (0..send_for_int(array, sel(c"count"))).map(|at| read(send_int(array, sel(c"objectAtIndex:"), at))).collect() }
+}
+
+/// # Safety
+/// `data` is null or an `NSData`.
+unsafe fn bytes(data: Id) -> Vec<u8> {
+    // SAFETY: by the contract, `bytes` points at `length` bytes, or is null when there are none.
+    unsafe {
+        let start = send_for_bytes(data, sel(c"bytes"));
+        let length = usize::try_from(send_for_int(data, sel(c"length"))).unwrap_or(0);
+        if start.is_null() { Vec::new() } else { std::slice::from_raw_parts(start, length).to_vec() }
+    }
+}
+
+/// # Safety
+/// `player` is null or a `GKPlayer`.
+unsafe fn person(player: Id) -> Person {
+    // SAFETY: by the contract; the last method is only called where macOS has it.
+    unsafe {
+        let lasting = sel(c"scopedIDsArePersistent");
+        let asks = send_sel_for_bool(player, sel(c"respondsToSelector:"), lasting);
+        let id = text(send(player, sel(c"teamPlayerID")));
+        Person { id, name: text(send(player, sel(c"displayName"))), lasting: !asks || send_for_bool(player, lasting) }
+    }
+}
+
+/// # Safety
+/// `entry` is a `GKLeaderboardEntry`.
+unsafe fn entry(entry: Id) -> Entry {
+    // SAFETY: by the contract.
+    unsafe {
+        Entry {
+            person: person(send(entry, sel(c"player"))),
+            rank: send_for_int(entry, sel(c"rank")),
+            score: send_for_int(entry, sel(c"score")),
+            text: text(send(entry, sel(c"formattedScore"))),
+        }
+    }
+}
+
+/// # Safety
+/// `achievement` is a `GKAchievement`.
+unsafe fn reached(achievement: Id) -> Reached {
+    // SAFETY: by the contract.
+    unsafe { Reached { id: text(send(achievement, sel(c"identifier"))), percent: send_for_f64(achievement, sel(c"percentComplete")) } }
+}
+
+/// # Safety
+/// `description` is a `GKAchievementDescription`.
+unsafe fn known(description: Id) -> Known {
+    // SAFETY: by the contract.
+    unsafe { Known { id: text(send(description, sel(c"identifier"))), hidden: send_for_bool(description, sel(c"isHidden")) } }
+}
+
+/// The error, or what `read` finds when there is none.
+///
+/// # Safety
+/// `error` is null or an `NSError`.
+unsafe fn unless(error: Id, read: impl FnOnce() -> Told) -> Answer {
+    // SAFETY: by the contract.
+    if error.is_null() { Ok(read()) } else { Err(unsafe { failure(error) }) }
+}
+
+/// Somebody signed in or out, or nobody could: writes it down and wakes who waits.
+unsafe extern "C" fn person_changed(_: *const Handler, _window: Id, error: Id) {
+    // SAFETY: GameKit passes a view controller or null, which is not used, and an `NSError` or null.
+    let why = pooled(|| if error.is_null() { None } else { Some(unsafe { failure(error) }) });
+    *locked(&SAID) = Some(why);
+    HEARD.notify_all();
+}
+
+// The blocks. GameKit calls each once with a copy of the `Ask` and with what the page of its method lists: an
+// `NSError` or null, last, and before it objects of the classes that the functions above ask for, or null.
+
+/// The end of a call that only says whether it worked.
+pub(crate) unsafe extern "C" fn on_done(ask: *const Ask, error: Id) {
+    // SAFETY: see above.
+    unsafe { told((*ask).ticket, pooled(|| unless(error, || Told::Done))) }
+}
+
+/// The boards that were asked for: asks the first one for its entries.
+pub(crate) unsafe extern "C" fn on_boards(ask: *const Ask, boards: Id, error: Id) {
+    // SAFETY: see above. The second question goes with a block of its own, with the ticket of the first.
+    unsafe {
+        let ask = *ask;
+        pooled(|| {
+            let board = if error.is_null() { send(boards, sel(c"firstObject")) } else { null_mut() };
+            if board.is_null() {
+                return told(ask.ticket, unless(error, || Told::NoBoard));
+            }
+            let next = Ask { class: (&raw const _NSConcreteStackBlock).cast(), flags: 0, invoke: on_entries as *const c_void, ..ask };
+            let method = sel(c"loadEntriesForPlayerScope:timeScope:range:completionHandler:");
+            send_entries(board, method, ask.players, ask.time, ask.range, &next);
+        });
+    }
+}
+
+/// The entries of a board, and the player's own one.
+pub(crate) unsafe extern "C" fn on_entries(ask: *const Ask, own: Id, entries: Id, _total: isize, error: Id) {
+    // SAFETY: see above.
+    unsafe {
+        let read = || Told::Board(Board { own: if own.is_null() { None } else { Some(entry(own)) }, entries: each(entries, entry) });
+        told((*ask).ticket, pooled(|| unless(error, read)));
+    }
+}
+
+/// The achievements that the player began or reached.
+pub(crate) unsafe extern "C" fn on_reached(ask: *const Ask, achievements: Id, error: Id) {
+    // SAFETY: see above.
+    unsafe { told((*ask).ticket, pooled(|| unless(error, || Told::Reached(each(achievements, reached))))) }
+}
+
+/// The achievements that the game has.
+pub(crate) unsafe extern "C" fn on_known(ask: *const Ask, descriptions: Id, error: Id) {
+    // SAFETY: see above.
+    unsafe { told((*ask).ticket, pooled(|| unless(error, || Told::Known(each(descriptions, known))))) }
+}
+
+/// The proof of who plays, for a server.
+pub(crate) unsafe extern "C" fn on_proof(ask: *const Ask, url: Id, signature: Id, salt: Id, timestamp: u64, error: Id) {
+    // SAFETY: see above; the first is an `NSURL`, the next two are `NSData`.
+    unsafe {
+        let url = || text(send(url, sel(c"absoluteString")));
+        let read = || Told::Proof(Proof { url: url(), signature: bytes(signature), salt: bytes(salt), timestamp });
+        told((*ask).ticket, pooled(|| unless(error, read)));
+    }
+}
+
+/// Sets the block that hears who signs in. Runs on the main thread.
+unsafe extern "C" fn listen(_: *mut c_void) {
+    // SAFETY: on the main thread, with GameKit open. The property keeps a block, which is there for ever.
+    pooled(|| unsafe {
+        let local = send(class(c"GKLocalPlayer"), sel(c"localPlayer"));
+        send_handler(local, sel(c"setAuthenticateHandler:"), &HANDLER);
+    });
+}
+
+/// What GameKit said last about who is not signed in, waiting for its first word at most `patience`.
+pub(crate) fn heard(patience: Duration) -> Result<Option<Failure>, Failure> {
+    let said = HEARD.wait_timeout_while(locked(&SAID), patience, |said| said.is_none()).unwrap_or_else(PoisonError::into_inner);
+    said.0.clone().ok_or_else(|| refused("Game Center did not answer in time"))
+}
+
+/// Who is signed in. The first call tells GameKit that this is a game, which may greet the player on the screen,
+/// and waits at most `patience` for what it says. It never shows a window for signing in.
+pub fn local(patience: Duration) -> Result<Local, Failure> {
+    static LISTENING: AtomicBool = AtomicBool::new(false);
+    open()?;
+    if !LISTENING.swap(true, Ordering::Relaxed) {
+        // SAFETY: the queue is there as long as the program, and `listen` does not look at its argument.
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, null_mut(), listen) };
+    }
+    let why = heard(patience)?;
+    // SAFETY: a class method and a property of the local player, from any thread.
+    let signed_in = pooled(|| unsafe {
+        let local = send(class(c"GKLocalPlayer"), sel(c"localPlayer"));
+        if send_for_bool(local, sel(c"isAuthenticated")) { Some(person(local)) } else { None }
+    });
+    Ok(signed_in.map_or(Local::Out(why), Local::In))
+}
+
+/// Posts a score of who is signed in.
+pub fn submit(board: &str, score: isize, patience: Duration) -> Result<(), Failure> {
+    open()?;
+    let answer = asked(patience, |ticket| {
+        let method = sel(c"submitScore:context:player:leaderboardIDs:completionHandler:");
+        // SAFETY: a class method of this type. The block and the objects outlive the call; GameKit keeps its own.
+        unsafe {
+            let local = send(class(c"GKLocalPlayer"), sel(c"localPlayer"));
+            let boards = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), string(board));
+            send_score(class(c"GKLeaderboard"), method, score, 0, local, boards, &Ask::new(ticket, on_done as *const c_void));
+        }
+    });
+    if answer? == Told::Done { Ok(()) } else { Err(another()) }
+}
+
+/// The entries of a board from the place `first`, counted from 1, and at most `count`, up to 100. `None` when there
+/// is no such board.
+pub fn board(id: &str, friends: bool, time: Time, first: usize, count: usize, patience: Duration) -> Result<Option<Board>, Failure> {
+    open()?;
+    let range = Range { location: first.max(1), length: count.clamp(1, 100) };
+    let answer = asked(patience, |ticket| {
+        let ask = Ask { players: isize::from(friends), time: time as isize, range, ..Ask::new(ticket, on_boards as *const c_void) };
+        // SAFETY: as in `submit`.
+        unsafe {
+            let boards = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), string(id));
+            send_id_ask(class(c"GKLeaderboard"), sel(c"loadLeaderboardsWithIDs:completionHandler:"), boards, &ask);
+        }
+    });
+    match answer? {
+        Told::NoBoard => Ok(None),
+        Told::Board(board) => Ok(Some(board)),
+        _ => Err(another()),
+    }
+}
+
+/// What who is signed in has reached. An achievement that was never reported is not in it.
+pub fn achievements(patience: Duration) -> Result<Vec<Reached>, Failure> {
+    open()?;
+    let method = sel(c"loadAchievementsWithCompletionHandler:");
+    // SAFETY: as in `submit`.
+    let answer = asked(patience, |ticket| unsafe { send_ask(class(c"GKAchievement"), method, &Ask::new(ticket, on_reached as *const c_void)) });
+    if let Told::Reached(found) = answer? { Ok(found) } else { Err(another()) }
+}
+
+/// Every achievement of the game.
+pub fn known_achievements(patience: Duration) -> Result<Vec<Known>, Failure> {
+    open()?;
+    let (whose, method) = (class(c"GKAchievementDescription"), sel(c"loadAchievementDescriptionsWithCompletionHandler:"));
+    // SAFETY: as in `submit`.
+    let answer = asked(patience, |ticket| unsafe { send_ask(whose, method, &Ask::new(ticket, on_known as *const c_void)) });
+    if let Told::Known(found) = answer? { Ok(found) } else { Err(another()) }
+}
+
+/// Says that who is signed in has reached `percent` of an achievement.
+pub fn report(achievement: &str, percent: f64, patience: Duration) -> Result<(), Failure> {
+    open()?;
+    let answer = asked(patience, |ticket| {
+        let method = sel(c"reportAchievements:withCompletionHandler:");
+        // SAFETY: as in `submit`. The achievement is ours until the `autorelease`.
+        unsafe {
+            let new = send(class(c"GKAchievement"), sel(c"alloc"));
+            let new = send(send_id(new, sel(c"initWithIdentifier:"), string(achievement)), sel(c"autorelease"));
+            if new.is_null() {
+                return told(ticket, Err(refused("not an achievement")));
+            }
+            send_f64(new, sel(c"setPercentComplete:"), percent);
+            let all = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), new);
+            send_id_ask(class(c"GKAchievement"), method, all, &Ask::new(ticket, on_done as *const c_void));
+        }
+    });
+    if answer? == Told::Done { Ok(()) } else { Err(another()) }
+}
+
+/// A new proof of who is signed in.
+pub fn proof(patience: Duration) -> Result<Proof, Failure> {
+    open()?;
+    let answer = asked(patience, |ticket| {
+        let method = sel(c"fetchItemsForIdentityVerificationSignature:");
+        // SAFETY: as in `submit`.
+        unsafe {
+            let local = send(class(c"GKLocalPlayer"), sel(c"localPlayer"));
+            send_ask(local, method, &Ask::new(ticket, on_proof as *const c_void));
+        }
+    });
+    if let Told::Proof(proof) = answer? { Ok(proof) } else { Err(another()) }
+}
+
+/// Does `work` on another thread while the main thread, from which this is called, takes the system's calls: for a
+/// program without a window. From any other thread it only does the work.
+pub fn serving<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    const CORE: &CStr = c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    if !on_main_thread() {
+        return work();
+    }
+    let run = found(CORE, c"CFRunLoopRunInMode").zip(found(CORE, c"kCFRunLoopDefaultMode"));
+    thread::scope(|scope| {
+        let worker = scope.spawn(work);
+        while !worker.is_finished() {
+            let Some((run, mode)) = run else { break };
+            // SAFETY: the function has the type of its header, and the mode is a constant string of the system, found
+            // where its symbol points. This runs the loop of this thread, for a moment.
+            unsafe { transmute::<*mut c_void, RunInMode>(run)(*mode.cast(), 0.02, 0) };
+        }
+        worker.join().unwrap_or_else(|panic| resume_unwind(panic))
+    })
+}

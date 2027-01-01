@@ -1,6 +1,6 @@
 //! Tests of `foreign`. Each module is for one system, so its tests run only there: `prng` and the second `webview` on
-//! Windows (once Rattle builds for it), the first `webview`, `platform` and `icloud` on macOS. On any other system the crate is
-//! empty.
+//! Windows (once Rattle builds for it), the first `webview`, `platform`, `icloud` and `gamekit` on macOS. On any other
+//! system the crate is empty.
 
 #[cfg(target_os = "macos")]
 mod webview {
@@ -241,6 +241,384 @@ mod icloud {
         coordinated(&file, Access::Read, &mut |path| found = fs::read(path).unwrap()).unwrap();
         assert_eq!(found, b"whole");
         writer.join().unwrap().unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod gamekit {
+    //! GameKit is opened here and its classes are looked at, but none of its methods is called: that would greet the
+    //! player of this Mac. Its answers are played by an object of a class of our own with the same methods.
+
+    use crate::gamekit::{
+        Ask, Board, Entry, HANDLER, Known, Person, Range, Reached, Told, achievements, asked, board, heard, known_achievements,
+        local, on_boards, on_done, on_entries, on_known, on_proof, on_reached, open, proof, report, serving, submit, told, Time,
+    };
+    use crate::icloud::Failure;
+    use crate::platform::pooled;
+    use crate::webview::{Id, Sel, _dispatch_main_q, class, dispatch_async_f, sel, send, send_id, string};
+    use std::ffi::{CStr, c_char, c_void};
+    use std::mem::transmute;
+    use std::process::Command;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use std::{env, thread};
+
+    #[allow(clashing_extern_declarations)]
+    unsafe extern "C" {
+        #[link_name = "objc_msgSend"]
+        fn send_two(to: Id, sel: Sel, a: Id, b: isize, c: Id) -> Id;
+        #[link_name = "objc_msgSend"]
+        fn send_data(to: Id, sel: Sel, bytes: *const u8, length: usize) -> Id;
+        fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
+        fn objc_registerClassPair(class: Id);
+        fn class_addMethod(class: Id, name: Sel, does: *const c_void, types: *const c_char) -> bool;
+        fn class_getInstanceMethod(class: Id, name: Sel) -> *const c_void;
+        fn class_getClassMethod(class: Id, name: Sel) -> *const c_void;
+        fn class_getProperty(class: Id, name: *const c_char) -> *const c_void;
+        fn property_getAttributes(property: *const c_void) -> *const c_char;
+        fn method_getTypeEncoding(method: *const c_void) -> *const c_char;
+        fn _Block_copy(block: *const c_void) -> *mut c_void;
+        fn _Block_release(block: *const c_void);
+    }
+
+    const SOON: Duration = Duration::from_millis(50);
+    const LATER: Duration = Duration::from_secs(20);
+
+    fn failed(domain: &str, code: isize) -> Id {
+        // SAFETY: a class method of this type; the text is an `NSString` and there is no dictionary.
+        unsafe { send_two(class(c"NSError"), sel(c"errorWithDomain:code:userInfo:"), string(domain), code, null_mut()) }
+    }
+
+    fn list(of: Id) -> Id {
+        // SAFETY: a class method that takes an object which is not null.
+        unsafe { send_id(class(c"NSArray"), sel(c"arrayWithObject:"), of) }
+    }
+
+    fn data(bytes: &[u8]) -> Id {
+        // SAFETY: copies `length` bytes, all inside `bytes`.
+        unsafe { send_data(class(c"NSData"), sel(c"dataWithBytes:length:"), bytes.as_ptr(), bytes.len()) }
+    }
+
+    extern "C" fn itself(this: Id, _: Sel) -> Id {
+        this
+    }
+    extern "C" fn id(_: Id, _: Sel) -> Id {
+        string("T:_0a")
+    }
+    extern "C" fn name(_: Id, _: Sel) -> Id {
+        string("Ann\u{e9}")
+    }
+    extern "C" fn wins(_: Id, _: Sel) -> Id {
+        string("org.wins")
+    }
+    extern "C" fn shown(_: Id, _: Sel) -> Id {
+        string("1,200 points")
+    }
+    extern "C" fn three(_: Id, _: Sel) -> isize {
+        3
+    }
+    extern "C" fn score(_: Id, _: Sel) -> isize {
+        -1200
+    }
+    extern "C" fn half(_: Id, _: Sel) -> f64 {
+        50.5
+    }
+    extern "C" fn yes(_: Id, _: Sel) -> bool {
+        true
+    }
+    extern "C" fn no(_: Id, _: Sel) -> bool {
+        false
+    }
+    static ASKED: Mutex<Option<(isize, isize, Range)>> = Mutex::new(None);
+    /// The board's own method: writes down the question, and answers with itself.
+    unsafe extern "C" fn load(this: Id, _: Sel, players: isize, time: isize, range: Range, ask: *const Ask) {
+        *ASKED.lock().unwrap() = Some((players, time, range));
+        // SAFETY: the block takes these.
+        unsafe { transmute::<*const c_void, OnEntries>((*ask).invoke)(ask, this, list(this), 1, null_mut()) };
+    }
+    type OnEntries = unsafe extern "C" fn(*const Ask, Id, Id, isize, Id);
+    type OnDone = unsafe extern "C" fn(*const Ask, Id);
+
+    /// An object with the methods of everything that GameKit answers with.
+    fn stand_in() -> Id {
+        static CLASS: OnceLock<usize> = OnceLock::new();
+        open().unwrap();
+        let class = *CLASS.get_or_init(|| {
+            let methods: [(&CStr, *const c_void, &CStr); 13] = [
+                (c"player", itself as *const c_void, c"@@:"),
+                (c"teamPlayerID", id as *const c_void, c"@@:"),
+                (c"displayName", name as *const c_void, c"@@:"),
+                (c"scopedIDsArePersistent", no as *const c_void, c"B@:"),
+                (c"rank", three as *const c_void, c"q@:"),
+                (c"score", score as *const c_void, c"q@:"),
+                (c"formattedScore", shown as *const c_void, c"@@:"),
+                (c"identifier", wins as *const c_void, c"@@:"),
+                (c"percentComplete", half as *const c_void, c"d@:"),
+                (c"isHidden", yes as *const c_void, c"B@:"),
+                (c"absoluteString", shown as *const c_void, c"@@:"),
+                (c"isAuthenticated", yes as *const c_void, c"B@:"),
+                (c"loadEntriesForPlayerScope:timeScope:range:completionHandler:", load as *const c_void, c"v@:qq{_NSRange=QQ}@?"),
+            ];
+            // SAFETY: a new class with a name of its own, made once; each function has the type that is written beside it.
+            unsafe {
+                let new = objc_allocateClassPair(class(c"NSObject"), c"OpenRattleGameKitStandIn".as_ptr(), 0);
+                assert!(!new.is_null());
+                for (name, does, types) in methods {
+                    assert!(class_addMethod(new, sel(name), does, types.as_ptr()));
+                }
+                objc_registerClassPair(new);
+                new as usize
+            }
+        });
+        // SAFETY: a class from above; `new` and `autorelease` are those of `NSObject`.
+        unsafe { send(send(class as Id, sel(c"new")), sel(c"autorelease")) }
+    }
+
+    fn person() -> Person {
+        Person { id: "T:_0a".into(), name: "Ann\u{e9}".into(), lasting: false }
+    }
+
+    fn entry() -> Entry {
+        Entry { person: person(), rank: 3, score: -1200, text: "1,200 points".into() }
+    }
+
+    /// The methods are called by the types that are written here, so macOS has to have them with the same ones.
+    #[test]
+    fn gamekit_has_each_method_with_the_type_that_it_is_called_by() {
+        open().unwrap();
+        let methods: [(bool, &CStr, &CStr, &str); 15] = [
+            (true, c"GKLocalPlayer", c"localPlayer", "@@:"),
+            (false, c"GKLocalPlayer", c"setAuthenticateHandler:", "v@:@?"),
+            (false, c"GKLocalPlayer", c"isAuthenticated", "B@:"),
+            (false, c"GKLocalPlayer", c"fetchItemsForIdentityVerificationSignature:", "v@:@?"),
+            (false, c"GKPlayer", c"teamPlayerID", "@@:"),
+            (false, c"GKPlayer", c"displayName", "@@:"),
+            (false, c"GKPlayer", c"scopedIDsArePersistent", "B@:"),
+            (true, c"GKLeaderboard", c"submitScore:context:player:leaderboardIDs:completionHandler:", "v@:qQ@@@?"),
+            (true, c"GKLeaderboard", c"loadLeaderboardsWithIDs:completionHandler:", "v@:@@?"),
+            (false, c"GKLeaderboard", c"loadEntriesForPlayerScope:timeScope:range:completionHandler:", "v@:qq{_NSRange=QQ}@?"),
+            (false, c"GKLeaderboardEntry", c"player", "@@:"),
+            (true, c"GKAchievement", c"loadAchievementsWithCompletionHandler:", "v@:@?"),
+            (true, c"GKAchievement", c"reportAchievements:withCompletionHandler:", "v@:@@?"),
+            (false, c"GKAchievement", c"initWithIdentifier:", "@@:@"),
+            (true, c"GKAchievementDescription", c"loadAchievementDescriptionsWithCompletionHandler:", "v@:@?"),
+        ];
+        for (of_class, whose, method, types) in methods {
+            // SAFETY: looks a method up without calling it; each answer is checked.
+            let found = unsafe {
+                let look = if of_class { class_getClassMethod } else { class_getInstanceMethod };
+                let found = look(class(whose), sel(method));
+                assert!(!found.is_null(), "{whose:?} {method:?}");
+                CStr::from_ptr(method_getTypeEncoding(found)).to_str().unwrap()
+            };
+            // Without the sizes. A `BOOL` is a `char` on a Mac with an Intel processor.
+            let found: String = found.chars().filter(|c| !c.is_ascii_digit()).map(|c| if c == 'c' { 'B' } else { c }).collect();
+            assert_eq!(found, types, "{whose:?} {method:?}");
+        }
+        // These an object hands on to another one, so that the class only declares them.
+        let properties = [
+            (c"GKLeaderboardEntry", c"rank", "Tq,R"),
+            (c"GKLeaderboardEntry", c"score", "Tq,R"),
+            (c"GKLeaderboardEntry", c"formattedScore", "T@\"NSString\",R"),
+            (c"GKAchievement", c"identifier", "T@\"NSString\""),
+            (c"GKAchievement", c"percentComplete", "Td,D"), // not `R`: it can be set
+            (c"GKAchievementDescription", c"identifier", "T@\"NSString\",R"),
+            (c"GKAchievementDescription", c"hidden", "TB,R,D,GisHidden"),
+        ];
+        for (whose, property, types) in properties {
+            // SAFETY: looks a property up; the answer is checked.
+            let found = unsafe {
+                let found = class_getProperty(class(whose), property.as_ptr());
+                assert!(!found.is_null(), "{whose:?} {property:?}");
+                CStr::from_ptr(property_getAttributes(found)).to_str().unwrap().replacen("Tc", "TB", 1)
+            };
+            assert!(found.starts_with(types), "{whose:?} {property:?} {found}");
+        }
+    }
+
+    #[test]
+    fn a_block_is_copied_and_called_as_the_system_does_it() {
+        let answer = asked(LATER, |ticket| {
+            let ask = Ask::new(ticket, on_done as *const c_void);
+            // SAFETY: a block by the published layout; its copy is called once with what `on_done` takes.
+            unsafe {
+                let copy = _Block_copy((&raw const ask).cast());
+                assert_ne!(copy.cast_const(), (&raw const ask).cast());
+                thread::spawn({
+                    let copy = copy as usize;
+                    move || {
+                        let copy = copy as *const Ask;
+                        transmute::<*const c_void, OnDone>((*copy).invoke)(copy, null_mut());
+                        _Block_release(copy.cast());
+                    }
+                });
+            }
+        });
+        assert_eq!(answer, Ok(Told::Done));
+        let handler = (&raw const HANDLER).cast();
+        // SAFETY: a block without anything in it, which the system does not copy.
+        assert_eq!(unsafe { _Block_copy(handler) }.cast_const(), handler);
+    }
+
+    #[test]
+    fn an_answer_goes_to_who_asked_and_only_the_first_one_counts() {
+        let mut late = 0;
+        let none = asked(SOON, |ticket| late = ticket).unwrap_err();
+        assert_eq!((none.domain.as_str(), none.text.as_str()), ("", "Game Center did not answer in time"));
+        let answer = asked(LATER, |ticket| {
+            assert_ne!(ticket, late);
+            told(late, Ok(Told::Done)); // for a question that nobody waits for any more
+            told(ticket, Ok(Told::NoBoard));
+            told(ticket, Ok(Told::Done));
+        });
+        assert_eq!(answer, Ok(Told::NoBoard));
+    }
+
+    #[test]
+    fn what_gamekit_answers_is_read() {
+        let it = stand_in();
+        let nothing = null_mut();
+        let entries = |own, all| asked(LATER, |ticket| unsafe { on_entries(&Ask::new(ticket, null()), own, all, 9, nothing) });
+        // SAFETY, here and below: the functions get a block with a ticket, and objects with the methods that they call.
+        assert_eq!(entries(it, list(it)), Ok(Told::Board(Board { own: Some(entry()), entries: vec![entry()] })));
+        assert_eq!(entries(nothing, nothing), Ok(Told::Board(Board { own: None, entries: Vec::new() })));
+        let reached = asked(LATER, |ticket| unsafe { on_reached(&Ask::new(ticket, null()), list(it), nothing) });
+        assert_eq!(reached, Ok(Told::Reached(vec![Reached { id: "org.wins".into(), percent: 50.5 }])));
+        let known = asked(LATER, |ticket| unsafe { on_known(&Ask::new(ticket, null()), list(it), nothing) });
+        assert_eq!(known, Ok(Told::Known(vec![Known { id: "org.wins".into(), hidden: true }])));
+        let proof = asked(LATER, |ticket| unsafe { on_proof(&Ask::new(ticket, null()), it, data(b"sig"), data(b""), 1 << 40, nothing) });
+        let Ok(Told::Proof(proof)) = proof else { panic!("{proof:?}") };
+        assert_eq!((proof.url.as_str(), &*proof.signature, &*proof.salt, proof.timestamp), ("1,200 points", &b"sig"[..], &b""[..], 1 << 40));
+    }
+
+    #[test]
+    fn an_error_of_gamekit_is_the_answer_whatever_comes_with_it() {
+        let it = stand_in();
+        type Call = fn(*const Ask, Id, Id);
+        // SAFETY: as in the test above.
+        let calls: [Call; 6] = [
+            |ask, _, error| unsafe { on_done(ask, error) },
+            |ask, it, error| unsafe { on_boards(ask, list(it), error) },
+            |ask, it, error| unsafe { on_entries(ask, it, list(it), 1, error) },
+            |ask, it, error| unsafe { on_reached(ask, list(it), error) },
+            |ask, it, error| unsafe { on_known(ask, list(it), error) },
+            |ask, _, error| unsafe { on_proof(ask, null_mut(), null_mut(), null_mut(), 0, error) },
+        ];
+        for call in calls {
+            let failure = asked(LATER, |ticket| call(&Ask::new(ticket, null()), it, failed("GKErrorDomain", 6))).unwrap_err();
+            assert_eq!((failure.domain.as_str(), failure.code), ("GKErrorDomain", 6));
+        }
+    }
+
+    #[test]
+    fn a_board_is_found_first_and_then_asked_for_the_entries() {
+        let it = stand_in();
+        let range = Range { location: 4, length: 7 };
+        let boards = |found| asked(LATER, |ticket| {
+            let mut ask = Ask::new(ticket, null());
+            (ask.players, ask.time, ask.range) = (1, 2, range);
+            unsafe { on_boards(&ask, found, null_mut()) }
+        });
+        assert_eq!(boards(list(it)), Ok(Told::Board(Board { own: Some(entry()), entries: vec![entry()] })));
+        assert_eq!(*ASKED.lock().unwrap(), Some((1, 2, range)));
+        // SAFETY: a class method without arguments.
+        assert_eq!(boards(unsafe { send(class(c"NSArray"), sel(c"array")) }), Ok(Told::NoBoard));
+        assert_eq!(boards(null_mut()), Ok(Told::NoBoard));
+    }
+
+    /// The handler is called by hand, since `local` would tell GameKit that a game has started.
+    #[test]
+    fn the_last_word_about_who_is_signed_in_counts() {
+        open().unwrap();
+        let late = Failure { domain: String::new(), code: 0, text: "Game Center did not answer in time".into() };
+        assert_eq!(heard(SOON), Err(late));
+        // SAFETY: what GameKit passes: no window, and an error or none.
+        let say = |error| pooled(|| unsafe { (HANDLER.invoke)(&HANDLER, null_mut(), error) });
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(SOON);
+                say(failed("GKErrorDomain", 2));
+            });
+            let start = Instant::now();
+            assert_eq!(heard(LATER).unwrap().map(|why| why.code), Some(2));
+            assert!(start.elapsed() < LATER);
+        });
+        say(null_mut());
+        assert_eq!(heard(LATER), Ok(None));
+    }
+
+    /// The test runner has the main thread to itself. So a new process does this before its `main`, with the name of
+    /// the work in a variable, and ends.
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static BEFORE_MAIN: extern "C" fn() = {
+        extern "C" fn before_main() {
+            match env::var(WORK).as_deref() {
+                Ok("ask") => ask_everything(),
+                Ok("serve") => serve_the_system(),
+                _ => return,
+            }
+            println!("done");
+            std::process::exit(0);
+        }
+        before_main
+    };
+    const WORK: &str = "FOREIGN_TESTS_ON_MAIN";
+
+    fn on_the_main_thread(work: &str) {
+        let ran = Command::new(env::current_exe().unwrap()).env(WORK, work).output().unwrap();
+        assert!(ran.status.success() && ran.stdout == b"done\n", "{ran:?}");
+    }
+
+    /// If one of these asked all the same, it would wait there for an answer that can't come.
+    fn ask_everything() {
+        // One after the other: when the first is not refused, none of the others is called.
+        let calls: [fn() -> Option<Failure>; 8] = [
+            || open().err(),
+            || local(SOON).err(),
+            || submit("b", 1, SOON).err(),
+            || board("b", false, Time::Ever, 1, 1, SOON).err(),
+            || achievements(SOON).err(),
+            || known_achievements(SOON).err(),
+            || report("a", 1.0, SOON).err(),
+            || proof(SOON).err(),
+        ];
+        for call in calls {
+            assert_eq!(call().unwrap().text, "not on the main thread, where Game Center answers");
+        }
+    }
+
+    #[test]
+    fn nothing_is_asked_on_the_main_thread() {
+        on_the_main_thread("ask");
+    }
+
+    fn serve_the_system() {
+        static SERVED: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn serve(_: *mut c_void) {
+            SERVED.store(true, Ordering::SeqCst);
+        }
+        let main = thread::current().id();
+        let (elsewhere, served) = serving(|| {
+            // SAFETY: the queue of the main thread, and a function that does not look at its argument.
+            unsafe { dispatch_async_f(&raw const _dispatch_main_q, null_mut(), serve) };
+            let start = Instant::now();
+            while !SERVED.load(Ordering::SeqCst) && start.elapsed() < LATER {
+                thread::sleep(Duration::from_millis(5));
+            }
+            (thread::current().id() != main, SERVED.load(Ordering::SeqCst))
+        });
+        assert!(elsewhere && served, "{elsewhere} {served}");
+    }
+
+    #[test]
+    fn the_main_thread_serves_while_the_work_is_done() {
+        on_the_main_thread("serve");
+        // Any other thread does the work itself.
+        let here = thread::current().id();
+        assert_eq!(serving(|| thread::current().id()), here);
     }
 }
 
