@@ -400,6 +400,17 @@ fn comments_declarations_and_script_text_are_left_alone() {
 }
 
 #[test]
+fn a_script_in_a_textarea_is_text() {
+    let sample = r#"<textarea><script src="assets/app.js"></script></textarea>"#;
+    let html = format!(r#"{sample}<script type=module src="assets/app.js"></script>"#);
+    let map = r#"{"imports":{}}"#;
+    assert_eq!(
+        page::rewrite(&html, hashes, Some(map)).unwrap(),
+        format!("{sample}<script type=\"importmap\">{map}</script>\n<script type=module src=\"assets/app.111.js\"></script>")
+    );
+}
+
+#[test]
 fn the_import_map_goes_once_before_the_first_script() {
     let map = "{\"imports\":{}}";
     let html = "<head><title>t</title><Script type=module src=\"assets/app.js\"></script><script>1</script></head>";

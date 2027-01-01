@@ -93,6 +93,11 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
             Ok(())
         };
         at = attributes(html, name_end, &mut found)?;
+        if tag == "textarea" {
+            // Markup in the initial value is text until the matching end tag.
+            at = find_raw_text_end(html, at, &tag).unwrap_or(html.len());
+            continue;
+        }
         if tag == "style" {
             let end = find_raw_text_end(html, at, &tag).unwrap_or(html.len());
             styles(html, at, end, &[], &mut found)?;
