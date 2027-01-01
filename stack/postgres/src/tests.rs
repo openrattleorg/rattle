@@ -623,6 +623,47 @@ fn a_clear_text_or_md5_password_request_is_refused_and_says_why() {
     assert!(matches!(login(Some("pw")).on_message(Backend::AuthSasl(vec!["SCRAM-SHA-256-PLUS".into()])), Err(Error::Unsupported(_))));
 }
 
+fn token_login(make: fn() -> Result<String, &'static str>) -> Login {
+    Login::with_token(std::sync::Arc::new(make), fixed_nonce, 10_000)
+}
+
+#[test]
+fn a_token_is_sent_only_when_the_server_asks_for_clear_text() {
+    let mut l = token_login(|| Ok("tok/?en".into()));
+    assert_eq!(l.on_message(Backend::AuthCleartext), Ok(Step::Send(frame(b'p', b"tok/?en\0"))));
+    // Asked twice is a protocol error: the token goes out once.
+    assert!(matches!(l.on_message(Backend::AuthCleartext), Err(Error::Protocol(_))));
+
+    let mut l = token_login(|| Ok("tok".into()));
+    l.on_message(Backend::AuthCleartext).unwrap();
+    assert_eq!(l.on_message(Backend::AuthOk), Ok(Step::Continue));
+
+    let never = || panic!("no token was wanted");
+    assert!(matches!(token_login(never).on_message(sasl_offer()), Err(Error::Auth(why)) if why.contains("not a sign-in token")));
+    assert!(matches!(token_login(never).on_message(Backend::AuthMd5), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn a_token_that_cannot_be_made_or_sent_ends_the_sign_in() {
+    assert_eq!(token_login(|| Err("no keys")).on_message(Backend::AuthCleartext), Err(Error::Auth("no keys")));
+    assert!(matches!(token_login(|| Ok(String::new())).on_message(Backend::AuthCleartext), Err(Error::Auth(_))));
+    assert!(matches!(token_login(|| Ok("a\0b".into())).on_message(Backend::AuthCleartext), Err(Error::BadRequest(_))));
+}
+
+#[test]
+fn a_token_without_tls_next_to_a_password_or_with_a_binding_is_refused_before_connecting() {
+    // Nothing listens on port 1: a refused call must not even try.
+    let config = Config::new("127.0.0.1", 1, "alice").token(|| panic!("no token was wanted"));
+    assert!(matches!(Connection::connect(&config, &options()), Err(Error::BadRequest(why)) if why.contains("TLS")));
+    let mut tls = crate::Tls::new(std::sync::Arc::new(crate::Roots::new()));
+    tls.require_channel_binding = true;
+    let mut bound = config.clone();
+    bound.tls = Some(tls);
+    assert!(matches!(Connection::connect(&bound, &options()), Err(Error::BadRequest(why)) if why.contains("binding")));
+    let both = config.password("pencil").tls(std::sync::Arc::new(crate::Roots::new()));
+    assert!(matches!(Connection::connect(&both, &options()), Err(Error::BadRequest(why)) if why.contains("password")));
+}
+
 #[test]
 fn the_server_must_prove_itself_before_authentication_ok_counts() {
     let mut l = login(Some("pencil"));
@@ -2491,3 +2532,7 @@ mod kept;
 // ---- cancelling a statement at its deadline: a server that takes a second connection ----
 
 mod cancel;
+
+// ---- transactions that run again ----
+
+mod retry_tests;

@@ -5,6 +5,7 @@
 
     python3 tools/check.py            # everything your change needs
     python3 tools/check.py --quick    # only the repo checks, a few minutes
+    python3 tools/check.py --shell-syntax   # only parse tracked shell scripts, offline
     python3 tools/check.py --before-ci   # only what CI does not run for your pull request, and the repo checks
     python3 tools/check.py --list     # name the steps, run nothing
     python3 tools/check.py --merge-of COMMIT   # HEAD is COMMIT merged with main: name COMMIT in the result
@@ -55,6 +56,7 @@ END, NAMED = 40, 30
 # (stack/controls.py says on the lines after its FAIL what went wrong, and what the tests that failed said)
 NAMES_A_FAILURE = re.compile(r"(FAIL|ERROR|FAILED|MISSED)\b|error(\[\w+\])?:|test .* \.\.\. FAILED$"
                              r"|\s+(errored|undetected): |\S+ said:$|thread '.*' .*panicked at ")
+SHELL_SHEBANG = re.compile(rb"^#![ \t]*(?:/bin/|/usr/bin/env[ \t]+)(bash|sh)(?=[ \t\r]|$)")
 
 
 class Step:
@@ -68,6 +70,51 @@ class Step:
 
 def script(name, *args):
     return PY + [f"{SCRIPTS}/{name}", *args]
+
+
+def check_shell_syntax(root):
+    """Parse each tracked regular shell file using the shell named by its first line."""
+    listing = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=root, stdout=subprocess.PIPE)
+    if listing.returncode:
+        return 1
+
+    checked = 0
+    failed = False
+    for entry in listing.stdout.split(b"\0"):
+        # Only regular files. Git links and symbolic links have no script body in the index.
+        if not entry.startswith((b"100644 ", b"100755 ")):
+            continue
+        path = os.fsdecode(entry.split(b"\t", 1)[1])
+        try:
+            with (root / path).open("rb", buffering=0) as source:
+                first_line = source.read(256).partition(b"\n")[0]
+        except FileNotFoundError:
+            print(f"ERROR {path}: tracked file is missing, shell syntax needs a full checkout", file=sys.stderr)
+            return 1
+        except OSError as error:
+            print(f"ERROR {path}: {error.strerror}", file=sys.stderr)
+            return 1
+
+        shebang = SHELL_SHEBANG.match(first_line)
+        if not shebang and not path.endswith(".sh"):
+            continue
+        shell = shebang[1].decode("ascii") if shebang else "bash"
+        try:
+            parsed = subprocess.run([shell, "-n", "--", path], cwd=root, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, errors="replace")
+        except OSError as error:
+            print(f"ERROR {path}: could not start {shell}: {error.strerror}", file=sys.stderr)
+            return 1
+        checked += 1
+        if parsed.returncode:
+            detail = parsed.stderr.strip() or f"{path}: {shell} exited with {parsed.returncode}"
+            print(f"ERROR {detail}", file=sys.stderr)
+            failed = True
+
+    if not checked:
+        print("ERROR no tracked shell scripts found", file=sys.stderr)
+        return 1
+    return int(failed)
 
 
 def repo_scope(files):
@@ -261,9 +308,12 @@ def main(argv):
     how_much = ap.add_mutually_exclusive_group()
     how_much.add_argument("--quick", action="store_true", help="only the repo checks")
     how_much.add_argument("--before-ci", action="store_true", help="leave out what CI runs on the pull request")
+    how_much.add_argument("--shell-syntax", action="store_true", help="only parse tracked shell scripts")
     ap.add_argument("--list", action="store_true", help="name the steps, run nothing")
     ap.add_argument("--merge-of", metavar="COMMIT", help="HEAD is this commit (its full id) merged with main; name it in the result")
     args = ap.parse_args(argv)
+    if args.shell_syntax:
+        return check_shell_syntax(ROOT)
     if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
         print("check: commit your changes first; CI sees commits, not your working tree", file=sys.stderr)
         return 2

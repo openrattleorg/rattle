@@ -16,11 +16,12 @@ Each control is (file under .github/, exact text, replacement, test module,
 the one test that must fail, or a tuple of the tests that must all fail when
 one bug breaks a rule several tests guard). The text must occur exactly once, so a control
 whose context moved is an error, never a silent pass. The bug is planted in a
-copy of .github/ in a temporary folder; the test module runs there, and the
-control is caught only when exactly the named tests fail and nothing errors.
-The same tests run in a copy with no bug first, and have to pass: one that fails
-there, since the copy lacks a file it reads, would seem to catch every bug.
-Any other result (no failure, another test failing, an import error, a crash)
+copy of .github/ in a temporary folder; the test classes that hold the named
+tests run there, and the control is caught only when exactly the named tests
+fail in them and nothing errors. A test of another class that the bug breaks too
+isn't seen. The whole module runs in a copy with no bug first, and has to pass:
+one that fails there, since the copy lacks a file it reads, would seem to catch
+every bug. Any other result (no failure, another test failing, an import error, a crash)
 fails this script. Each bug is a plausible regression, never a raise or a
 deleted body.
 
@@ -384,6 +385,9 @@ CONTROLS = [
     # A file outside stack/ that a crate embeds changes, and the crate's tests stay out.
     ("scripts/stack_scope.py", "            changed.add(EXTERNAL_INPUTS[f])\n", "",
      "test_stack_scope", "test_embedded_ptx_reaches_gpu_and_every_crate_built_on_it"),
+    # A file that a crate embeds through a link is missing in the table, so a change to it runs no test of the crate.
+    ("scripts/stack_scope.py", '"ptx-model/emitted/matmul.ptx": "gpu", ', "",
+     "test_stack_scope", "test_the_links_out_of_stack_are_the_external_inputs"),
     # A new control is not seen as a change, so the pull request that brings it never runs it.
     ("scripts/stack_scope.py", "rows_of(old) ^ rows_of(new)}", "rows_of(old) - rows_of(new)}",
      "test_stack_scope", "test_only_the_crates_of_changed_controls_count"),
@@ -1121,11 +1125,15 @@ CONTROLS = [
         "    for run in runs:\n        if run.get(\"event\") != \"push\" or run.get(\"head_branch\") != \"main\" "
         "or (run.get(\"head_repository\") or {}).get(\"full_name\") != repo:\n",
      "test_automerge_gate", ("test_cancelled_runs_are_skipped", "test_only_cancelled_or_no_runs_is_red",
-                             "test_a_page_of_cancelled_runs_is_read_past", "test_a_dispatched_run_of_main_counts")),
+                             "test_a_page_of_cancelled_runs_is_read_past", "test_a_dispatched_run_of_main_counts",
+                             "test_a_page_of_runs_without_a_verdict_is_read_past")),
     # A job no machine ever took turns main red again and stops every merge
     # (MISTAKES.yaml missing-machine-turns-main-red).
     (G, "            no_machine = True\n", "            return \"red\"\n",
-     "test_automerge_gate", ("test_a_job_that_got_no_machine_says_nothing", "test_an_advisory_job_never_makes_main_red")),
+     "test_automerge_gate", ("test_a_job_that_got_no_machine_says_nothing", "test_an_advisory_job_never_makes_main_red",
+                             "test_a_page_of_runs_without_a_verdict_is_read_past",
+                             "test_a_real_failure_after_a_run_without_a_verdict_is_red",
+                             "test_pages_stop_after_the_jobs_read_limit")),
     # A job cut off by its own time limit passes for one that got no machine.
     (G, "            if had_a_machine(j):\n                return \"red\"\n", "",
      "test_automerge_gate", "test_a_job_cut_off_by_its_time_limit_is_red"),
@@ -1866,6 +1874,12 @@ CONTROLS = [
     # A whole run asks for the stack's scope alone; the unit tests get no word. (Seen by the run of the step itself.)
     (ANTT, "echo stack=true; python3 -B .github/scripts/repo_tests.py scope " "--all; }", "echo stack=true; }",
      "test_ci_queue.WhatAPushToMainStarts", "test_the_unit_tests_of_the_repo_checks_are_scoped_by_the_files_of_the_change"),
+    # Each bug runs all tests of its module again, and the job outgrows its time.
+    ("scripts/ci_controls.py", "return [module] if wanted " "else found", "return [module]",
+     "test_ci_controls", "test_a_planted_bug_runs_the_classes_of_its_tests"),
+    # A test that is in no class of the file is taken for one that passes.
+    ("scripts/ci_controls.py", "return [module] if wanted " "else found", "return found",
+     "test_ci_controls", "test_a_planted_bug_runs_the_classes_of_its_tests"),
     # One control waits for the one before it again, and the job outgrows its time.
     ("scripts/ci_controls.py", "AT_ONCE = 4" "  #", "AT_ONCE = 1  #",
      "test_ci_controls", "test_controls_run_beside_each_other_and_are_told_in_order"),
@@ -1955,12 +1969,14 @@ WORLD_FILES = (
 
 NODE_TEST = re.compile(r"stack/[^/]+/test_[^/]+\.mjs")
 WORKSPACE = re.compile(r"stack/[^/]+/MODULE\.bazel")  # test_crypto_proofs.py asks that each such folder is checked
+PTX_LINK = re.compile(r"stack/[^/]+/src/[^/]+\.ptx")  # test_stack_scope.py reads where each of these links points
 
 
 def in_world(path):
     """Whether a control's copy holds the file of this path in the repository."""
     return path.startswith(WORLD_FOLDERS) or path in WORLD_FILES or (
-        path.startswith("stack/") and path.endswith(".py")) or bool(NODE_TEST.fullmatch(path) or WORKSPACE.fullmatch(path))
+        path.startswith("stack/") and path.endswith(".py")) or bool(
+            NODE_TEST.fullmatch(path) or WORKSPACE.fullmatch(path) or PTX_LINK.fullmatch(path))
 
 
 def world(base, root=ROOT):
@@ -1969,25 +1985,42 @@ def world(base, root=ROOT):
     for folder in WORLD_FOLDERS:
         subjects.copy_tree(root / folder, base / folder, ("__pycache__",))
     for source in [root / name for name in WORLD_FILES] + sorted(
-            [*(root / "stack").rglob("*.py"), *(root / "stack").glob("*/test_*.mjs"), *(root / "stack").glob("*/MODULE.bazel")]):
+            [*(root / "stack").rglob("*.py"), *(root / "stack").glob("*/test_*.mjs"), *(root / "stack").glob("*/MODULE.bazel"),
+             *(root / "stack").glob("*/src/*.ptx")]):
         copy = base / source.relative_to(root)
         copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, copy)
+        shutil.copy2(source, copy, follow_symlinks=source.suffix != ".ptx")
+
+
+def classes_of(module, test, scripts=ROOT / ".github/scripts"):
+    """The classes of a module that hold the named tests, as MODULE.CLASS, or the module itself if a name is in none.
+
+    A planted bug runs only these. With each bug the whole module ran, and the 29 bugs of test_stack_controls.py took
+    half of the 20 minutes that the job has (1 January 2027)."""
+    if "." in module:
+        return [module]
+    found, wanted = [], set(test if isinstance(test, tuple) else (test,))
+    for node in ast.parse((scripts / f"{module}.py").read_text("utf-8")).body:
+        held = {it.name for it in node.body if isinstance(it, ast.FunctionDef)} & wanted if isinstance(node, ast.ClassDef) else ()
+        if held:
+            found.append(f"{module}.{node.name}")
+            wanted -= held
+    return [module] if wanted else found
 
 
 def run(control):
-    rel, old, new, module, _ = control
-    return tested(module, lambda base: apply(base, rel, old, new))
+    rel, old, new, module, test = control
+    return tested(module, lambda base: apply(base, rel, old, new), classes_of(module, test))
 
 
-def tested(module, plant=lambda base: None):
-    """The verdict on a module's tests in a copy of its own, which plant may change first."""
+def tested(module, plant=lambda base: None, parts=None):
+    """The verdict on a module's tests, or on those of some of its classes, in a copy of its own, which plant may change first."""
     with tempfile.TemporaryDirectory(prefix="ci-controls-") as tmp:
         base = pathlib.Path(tmp)
         world(base)
         plant(base)
         out = subprocess.run(
-            [sys.executable, "-B", "-m", "unittest", module],
+            [sys.executable, "-B", "-m", "unittest", *(parts or [module])],
             cwd=base / ".github" / "scripts", capture_output=True, text=True, timeout=600,
         )
     return verdict(module, out)

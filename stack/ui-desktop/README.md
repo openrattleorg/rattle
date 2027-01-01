@@ -133,19 +133,19 @@ answer comes later, as an event with the name you give, on the app's root elemen
 | | What |
 |---|---|
 | `OpenFile::new(event)` | One file; `many()` for several, `folders()` for a folder instead |
-| `SaveFile::new(event, name)` | A place for a file, with a name to begin with. macOS asks before a name that is taken |
-| `message`, `extensions` | A line at the top; the endings a name may have |
+| `SaveFile::new(event, name)` | A place for a file, with a name to begin with. macOS and GTK ask before accepting a name that is taken |
+| `message`, `extensions` | A line at the top and file-name endings for the panel |
 | `dialog::paths(&event)` | What the user chose, empty if they cancelled |
-| `Ok(Err(NotShown))` | `NoWindow`, `AlreadyOpen` (one panel at a time in all windows) or `BadEvent`; then no event comes |
+| `Ok(Err(NotShown))` | `NoWindow`, `AlreadyOpen` (one panel at a time in all windows), `BadEvent`, or `Unsupported` where there are no native file panels, including Windows. No event is sent |
 | `dialog::answer_with(user)` | For your tests: `user` gives the paths and no panel is shown |
 
 Nothing is opened, read or written: the app does that with the path. The answer goes to the window
-whose app asked. A panel closes without an answer when that window's page starts again or the window closes. Under
-`visible(false)`, where nobody could answer, it is made, transparent, and cancelled at once.
+whose app asked. A panel closes without an answer when that window's page starts again or the window closes.
+A panel made for a `visible(false)` window is cancelled without appearing.
 
 | What is there | What is not |
 |---|---|
-| The panels for files | A first folder, files and folders in one panel, a file input in the page |
+| The panels for files | A first folder, files and folders in one panel, a file input in the page on macOS |
 | The Dock label; how the camera and the microphone stand, and asking for them | Taking a picture or a sound, location, Bluetooth, notifications |
 | macOS | iOS and Android, Windows and Linux: every permission is `Unsupported` |
 | A plugin's `NEEDS`, checked when it is called | Copying `NEEDS` into `app.json` by itself: you write the reason there |
@@ -195,11 +195,10 @@ std::fs::write("counter.png", picture.png())?;
 
 It is taken once the app has drawn itself and its `<img>` images and fonts are there, one pixel for each point of
 `size`, in sRGB and in the light appearance. An image that only a style names is not waited for if the app added the
-element. An image that never finishes loading is waited for without end; an app that can't start or quits first, or a
-side over 16,384 points, is `Err(NoPicture)`. The system draws the text, so its exact pixels can differ
-between two versions of macOS or two screens: compare boxes and colours, or allow a small difference. It pictures an
-app's first state, so give it the state you want to see. It shows no scrollbars,
-whatever the Mac's setting. It was only tried with a user logged in to the Mac's desktop.
+element. On macOS an image that never finishes loading is waited for without end. Linux has the waits listed
+[below](#on-linux). An app that can't start or quits first, or a side over 16,384 points, gives `Err(NoPicture)`.
+System text rendering can vary between systems and displays. Compare boxes and colours with a small tolerance.
+The picture shows the app's first state and hides its scrollbars, including on macOS with scrollbars set to Always.
 
 ## Inside another program
 
@@ -228,11 +227,11 @@ panel took about a millisecond on the Mac it was tried on.
 | `render` answers `Err(NoPicture)` and leaves the memory alone | It has another length, the app quit or can't start, or the page was silent for 10 seconds |
 | `is_open()` is `false` once the app called `quit` | The host's own event loop goes on; drop the `Offscreen` |
 | The host's menu, its delegate and its windows are left as they are | Its run loop does run inside `render`, so a timer of the host can fire there |
-| The hidden window is in `NSApplication`'s list and says that it is visible | WebKit stops the animations of a page that is not. A host that goes through that list will meet it |
+| On macOS the hidden window is in `NSApplication`'s list and says that it is visible | WebKit stops the animations of a page that is not. A host that goes through that list will meet it |
 | The page is opaque and has one pixel for each point | No see-through panels and no Retina sharpness yet |
 | Pixels go through memory | Copying them into a texture of the graphics card is the host's work |
 | Not there yet | The wheel, the other mouse buttons, a double click, keys held with Shift or Command, a new size |
-| In a drag the page reads `event.buttons` as 0 | macOS reports the real mouse there; `pointerdown` and `pointerup` are right |
+| On macOS the page reads `event.buttons` as 0 during a drag | The system reports the real mouse there; `pointerdown` and `pointerup` are right |
 
 ## Menus and a tray icon
 
@@ -286,14 +285,16 @@ shortcuts::register("find", &Shortcut::new("k", COMMAND_SHIFT))?;
 
 | `Refusal` | Why the keys do not work |
 |---|---|
-| `Taken` | macOS uses them, or a program holds them for itself, this one too |
+| `Taken` | The system or another registration has reserved the keys |
 | `NoKey` | The user's keyboard layout has no such key |
-| `Failed` | macOS said no for another reason |
+| `Failed` | The system said no for another reason |
 
-The keys are held for this program alone, so no other gets them while it runs. macOS does not tell when another program
-holds the same keys without asking for them alone: they are then registered here with no word of it. A letter is looked
-up in the keyboard layout in use when it is registered, and stays on that key if the user changes the layout. An app in
-`offscreen` is refused with `Failed`, since the keys are the host program's to give, and one in a `picture` hears nothing.
+The keys are reserved for the program while registered. On macOS the lookup uses the current keyboard layout. A registration can succeed there when another app uses the chord non-exclusively.
+On macOS, an app in `offscreen` receives `Failed`, and one in a `picture` hears nothing.
+Linux supports global shortcuts on the display's default X screen. The lookup uses the base level of the primary X11
+keymap group, and `meta` maps to Super. On a US layout, register `"1"` with Shift for `!`. The registration keeps its
+physical key until released.
+Wayland and Linux offscreen registration return `Unsupported`.
 
 ## How it works
 
@@ -331,7 +332,7 @@ files in `%LOCALAPPDATA%\PROGRAM NAME\WebView2`.
 |---|---|
 | Menus and the tray icon | Nothing is shown |
 | Shortcuts that work in every program | Refused with `Failed` |
-| `picture`, `Offscreen`, panels for files, permissions | An error or `Unsupported`, as on Linux |
+| `picture`, `Offscreen`, panels for files, permissions | An error or `Unsupported` |
 
 Windows chooses where a window opens; without a title bar that is the top left of the main screen. With `position` it
 moves from there at once, which can be seen. `alert` shows WebView2's own dialog, and a file input is left to WebView2
@@ -384,19 +385,93 @@ to the window manager. On Wayland, the compositor chooses placement and the posi
 effect. An explicit `Window::set_color_scheme` sets the document's CSS `color-scheme` and the app's reported
 appearance, including after reload. CSS `prefers-color-scheme` media queries read WebKitGTK's system preference.
 
+Open, save and folder panels use the GTK native file chooser and answer asynchronously. A window's
+panel is dismissed when that window closes or its app reloads. GTK filters the file list and adds the first
+extension to a save suggestion that lacks an allowed one, but returns the name the user accepts after its
+overwrite check. A selection with a path outside Unicode is reported as canceled.
+
+GTK displays the shared menu bar in each window and sends its choices to the app that owns the menus.
+When the bar changes height, GTK requests the window size needed to preserve each page's viewport.
+The window manager can constrain the requested size.
+Popup menus open at the pointer. Menu shortcuts use GTK accelerators and the Edit commands use WebKit
+editing actions.
+
+`picture` and `Offscreen` use a GTK window backed by memory. They need a connection to X11 or Wayland.
+A release with unusable coordinates during a press uses the last accepted pointer position.
+A picture gives the page up to 10 seconds to become ready, then up to 10 seconds to return the snapshot.
+While waiting for WebKit, they dispatch events from the main GLib context, including callbacks from the host.
+Their document uses a light CSS color scheme. WebKitGTK still supplies the system value to
+`prefers-color-scheme` media queries.
+
 These desktop features are still pending on Linux:
 
-- Global shortcut registration returns `Unsupported`.
-- Native open and save panels, camera and microphone permissions, `picture` and `offscreen::open` report
-  `Unsupported`.
-- Menu bars, popup menus, the tray and the Dock badge have no Linux implementation.
+- Camera and microphone permissions return `Unsupported`.
+- The tray stays out of the Linux backend. GTK 3's status icon API depends on an X11 tray protocol, and
+  Wayland desktops differ in how they host status items. The Dock badge is a macOS feature.
 
-To test real input and close under X11, install `xvfb xauth xdotool openbox x11-utils dbus-daemon` on Ubuntu or Debian.
-The test builds the examples with the stack's Rattle compiler and uses `cc` for the hosted image. Run:
+The feature report runs the Linux fixtures under Xvfb and Openbox. On Ubuntu or Debian, install
+`libwebkit2gtk-4.1-0 xvfb xauth xdotool x11-utils openbox dbus-daemon gcc`.
+The test builds the examples with the stack's Rattle compiler and uses `cc` for the hosted image.
+The report goes to stdout and failure details go to stderr.
 
 ```sh
-dbus-run-session -- xvfb-run -a python3 -B stack/ui-desktop/test.py
+dbus-run-session -- xvfb-run -a sh -c \
+    'python3 -B stack/ui-desktop/test.py --report 2>&3' 3>&2
 ```
+
+The following results were measured on Ubuntu 24.04 with WebKitGTK 2.52.6. The file-panel checks open and
+cancel real choosers and accept the corrected save suggestion. The stand-in checks the other selected paths.
+Weston also ran the window startup and close checks and generated the same picture pixels. On Debian 13
+under Docker's default policy, Bubblewrap could not create the namespace needed to start a sandboxed page.
+
+| Feature | X11 result |
+| --- | --- |
+| Window and in-memory page | works |
+| Click, repaint and typing | works |
+| Cancel a form | works |
+| Block page and frame navigation | works |
+| Open a clicked link via the system | works |
+| Window-manager close | works |
+| App quit | works |
+| Quit with a WebKit alert visible | works |
+| Secondary window with independent state and assets | works |
+| Transient child closes with opener | works |
+| Submit a same-origin form | works |
+| Reload the child | works |
+| Focus the opener | works |
+| Worker completion during animation | works |
+| X11 window size and position | works |
+| Light and dark appearance | works |
+| Keep above | works |
+| Enter and leave fullscreen | works |
+| Minimize | works |
+| Page zoom | works |
+| App-requested window close | works |
+| Camera access | refused |
+| Microphone access | refused |
+| Dock badge | not on this system |
+| Global shortcuts | works |
+| Open file panel | works |
+| Save file panel | works |
+| Choose folder panel | works |
+| Cancel the native chooser | works |
+| Accept the corrected save suggestion | works |
+| Deliver panel paths from the stand-in | works |
+| Release a hidden owner's chooser | works |
+| Menu bar | works |
+| Menu accelerator | works |
+| Popup menu opens and delivers an item | works |
+| Programmatic menu choice | works |
+| Preserve two viewports when the menu bar changes | works |
+| Unshown picture with loaded images and text | works |
+| Offscreen pixels and animation | works |
+| Offscreen click, drag, hover and typing | works |
+| Offscreen release after unusable coordinates | works |
+| Offscreen quit and restart | works |
+| Startup without WebKitGTK | refused |
+| Startup without a display | refused |
+| Startup with an explicit WebKit sandbox opt-out | refused |
+| Tray icon | not on this system |
 
 ## What it doesn't do yet
 

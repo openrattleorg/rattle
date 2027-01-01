@@ -125,7 +125,7 @@ class LeftOut(unittest.TestCase):
         self.assertEqual(kinds(found), ["left-out-list"])
         self.assertIn("names ui-state, which has no line like", found[0])
 
-    @unittest.skipUnless(any((S_ROOT / "stack").glob("*/src")), "ci_controls.py runs a copy without the sources of stack/")
+    @unittest.skipUnless(any((S_ROOT / "stack").glob("*/src/lib.r[st]")), "ci_controls.py runs a copy without the sources of stack/")
     def test_the_list_of_today_names_the_crates_that_have_a_mark(self):
         texts = {path.relative_to(S_ROOT).as_posix(): path.read_text(encoding="utf-8")
                  for end in ("rs", "rt") for path in (S_ROOT / "stack").glob(f"*/src/**/*.{end}")}

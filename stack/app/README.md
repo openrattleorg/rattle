@@ -190,7 +190,57 @@ To install into another folder: `msiexec /i Shop-1.0-x64.msi INSTALLDIR="D:\Shop
   input gives the same bytes, dated 1 January 2000.
 - The package is not signed, so Windows warns that it does not know the publisher.
 
-Android and iOS packages are still to come.
+## An Android APK
+
+`app package PROGRAM --apk` packages a built browser-target WebAssembly
+program for Android. It reads the same `app.json` settings as the desktop
+packages and writes `dist/ID-VERSION.apk`. The program must implement the `ui-web` host ABI and target
+`wasm32-unknown-unknown`; this command packages an existing program and does
+not compile it. Rattle does not yet compile programs for the browser (#779).
+
+For example, with `app.json` beside the project:
+
+`app package target/shop.wasm --apk`
+
+Rattle cannot yet start a process (#779), so an app built with Rattle cannot
+invoke this wrapper. For now, run the builder directly from the repository
+root:
+
+```sh
+python3 -B stack/ui-web/android/build.py dist \
+  --program target/shop.wasm \
+  --app-name Shop \
+  --app-id com.example.shop \
+  --version 1.0.0
+```
+
+The Android application ID must have lowercase package-name parts separated by
+dots; each part starts with a letter and contains lowercase letters, numbers or
+underscores. The full ID is limited to 155 characters. Android version-code fields
+must each be at most 999. The optional
+128, 256, 512 or 1024 pixel PNG icon becomes the launcher icon. Files under
+`resources` are included under `Resources/` in the APK and can be
+loaded from the app with paths such as `/Resources/data.json`.
+
+Requirements are Python 3, a JDK with `javac` and `keytool`, Android
+SDK platform `android-36`, and build-tools `36.0.0` (including
+`aapt2`, `d8`, `zipalign` and `apksigner`). Set
+`ANDROID_HOME` to the SDK root. The APK gets a generated temporary debug
+key by default, which is suitable for local installation and testing. For a
+release key, pass the keystore and alias and name environment variables that
+hold the passwords:
+
+`app package target/shop.wasm --apk --keystore release.p12 --keystore-type PKCS12 --key-alias shop --ks-pass-env RATTLE_STORE_PASSWORD --key-pass-env RATTLE_KEY_PASSWORD`
+
+The passwords are read from those environment variables and are not passed on
+the command line to Android's signer. Use `JKS` when that is the
+keystore's format. The command verifies the completed APK signature before
+writing the final artifact. The emulator test is
+`python3 -B stack/ui-web/test_android.py`; it packages a small test Wasm fixture with metadata, icon and resources,
+installs the APK, opens it in Android WebView, fetches a packaged resource,
+rotates the device, and verifies the app ID, version and label.
+
+iOS packaging is still to come.
 
 ## A GitHub release
 

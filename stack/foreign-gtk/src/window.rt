@@ -3,7 +3,15 @@
 //! GTK 3 windows with WebKitGTK 4.1 views. GTK objects and the Rust program stay on the main thread.
 
 mod gtk;
+mod image;
+mod native_menu;
+pub mod offscreen {
+    pub use super::image::Offscreen;
+}
+pub use image::{Picture, picture, take};
+pub mod panel;
 mod request;
+mod shortcuts;
 #[cfg(test)]
 mod tests;
 pub use foreign::program::*;
@@ -34,7 +42,13 @@ struct Running {
     follow: fn(&str, bool) -> Follow,
     program: RefCell<Box<dyn Program>>,
     windows: RefCell<Vec<Shown>>,
+    panels: RefCell<panel::Panels>,
+    menus: RefCell<native_menu::Menus>,
+    shortcuts: RefCell<Option<shortcuts::Shortcuts>>,
     x11: bool,
+    offscreen: bool,
+    picture: Cell<Option<u64>>,
+    first_view: Cell<Option<u64>>,
     stopping: Cell<bool>,
     panic: Cell<Option<Panic>>,
 }
@@ -45,6 +59,8 @@ struct Shown {
     number: u64,
     window: Ptr,
     view: Ptr,
+    layout: Ptr,
+    accelerators: Ptr,
     visible: bool,
     loaded: bool,
     size: Option<(c_int, c_int)>,
@@ -103,6 +119,11 @@ pub fn running() -> bool {
     ACTIVE.with_borrow(Option::is_some)
 }
 
+/// Whether the current run is an X11 desktop window run.
+pub fn supports_shortcuts() -> bool {
+    ACTIVE.with_borrow(|run| run.as_ref().is_some_and(|run| run.x11))
+}
+
 /// Teardown also runs if Rust unwinds before the first GTK callback.
 struct Active;
 
@@ -115,6 +136,8 @@ impl Drop for Active {
                 // SAFETY: this source was installed on the default context and has not yet dispatched.
                 unsafe { (run.api.source_remove)(source) };
             }
+            run.shortcuts.borrow_mut().take();
+            panel::clear(&run);
             let windows = run.windows.borrow().clone();
             for shown in windows {
                 run.close(shown.window);
@@ -125,6 +148,28 @@ impl Drop for Active {
 }
 
 pub fn run(app: &App<'_>, program: Box<dyn Program>) -> Result<(), Error> {
+    let (run, guard) = start(app, program, false)?;
+    if !run.windows.borrow().is_empty() && !run.stopping.get() {
+        run.main_loop.run();
+    }
+    drop(guard);
+    let panic = run.panic.take();
+    drop(run);
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
+    }
+    Ok(())
+}
+
+/// Resumes a panic caught in a GTK signal while Rust owns the run's teardown guard.
+fn resume_panic(run: &Running) {
+    if let Some(payload) = run.panic.take() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// Creates the GTK run and applies its initial actions for a visible or offscreen host.
+fn start(app: &App<'_>, program: Box<dyn Program>, offscreen: bool) -> Result<(Rc<Running>, Active), Error> {
     if !gtk::is_main_thread() {
         return Err(Error::NotMainThread);
     }
@@ -150,7 +195,9 @@ pub fn run(app: &App<'_>, program: Box<dyn Program>) -> Result<(), Error> {
     }
     let run = Rc::new(Running {
         api, context, main_loop: MainLoop::new(api), url, follow: app.follow, program: RefCell::new(program),
-        windows: RefCell::new(Vec::new()), x11: is_x11(api), stopping: Cell::new(false), panic: Cell::new(None),
+        windows: RefCell::new(Vec::new()), panels: RefCell::default(), menus: RefCell::default(), x11: !offscreen && is_x11(api), offscreen, picture: Cell::new(None), first_view: Cell::new(None),
+        shortcuts: RefCell::new(None),
+        stopping: Cell::new(false), panic: Cell::new(None),
     });
     ACTIVE.set(Some(run.clone()));
     let guard = Active;
@@ -158,16 +205,7 @@ pub fn run(app: &App<'_>, program: Box<dyn Program>) -> Result<(), Error> {
     // SAFETY: the context is live, WebKit copies the scheme, and the callback uses no user data.
     unsafe { (api.register_scheme)(ptr, scheme.as_ptr(), request::serve, null_mut(), None) };
     run.apply();
-    if !run.windows.borrow().is_empty() && !run.stopping.get() {
-        run.main_loop.run();
-    }
-    drop(guard);
-    let panic = run.panic.take();
-    drop(run);
-    if let Some(payload) = panic {
-        std::panic::resume_unwind(payload);
-    }
-    Ok(())
+    Ok((run, guard))
 }
 
 /// Whether GTK shows its windows through X11, where a window can be placed.
@@ -242,6 +280,17 @@ pub fn quit() {
     }
 }
 
+/// Evaluates code in a live window on the GTK thread.
+pub fn evaluate(window: u64, code: &str) {
+    let Some(run) = active() else { return };
+    if run.stopping.get() {
+        return;
+    }
+    if let (Some(shown), Ok(code)) = (run.shown(window), CString::new(code)) {
+        run.script(shown.view, code.as_c_str());
+    }
+}
+
 /// No Rust panic may cross into GTK. Resume it in run after unwinding all native resources.
 fn callback<T>(run: &Running, otherwise: T, work: impl FnOnce() -> T) -> T {
     match catch_unwind(AssertUnwindSafe(work)) {
@@ -282,24 +331,50 @@ impl Running {
     }
 
     fn apply(&self) {
+        native_menu::discard_popup(self);
         while !self.stopping.get() {
             let next = self.program.borrow_mut().next();
             let Some((number, action)) = next else { break };
-            // Shortcuts belong to the program, not to a window, and there are none on Linux yet.
             if let Act::Hold(hotkey) = &action {
-                self.program.borrow_mut().refused(hotkey.number, hotkey::Refusal::Failed);
+                let result = if self.x11 {
+                    shortcuts::hold(self, number, hotkey)
+                } else {
+                    Err(hotkey::Refusal::Failed)
+                };
+                if let Err(reason) = result {
+                    callback(self, (), || self.program.borrow_mut().refused(hotkey.number, reason));
+                }
+                continue;
+            }
+            if let Act::Bar(menus) = action {
+                if !self.offscreen { native_menu::set_bar(self, menus); }
+                continue;
+            }
+            if let Act::Choose(item) = action {
+                if !self.offscreen { native_menu::choose(self, number, item); }
                 continue;
             }
             if let Act::Open(config) = action {
                 if self.shown(number).is_none() {
+                    if self.offscreen && self.first_view.get().is_none() {
+                        self.first_view.set(Some(number));
+                    }
                     self.open(number, &config);
                 }
+                continue;
+            }
+            if let Act::LetGo(hotkey) = action {
+                shortcuts::let_go(self, hotkey);
+                continue;
+            }
+            if let Act::Press(hotkey) = action {
+                shortcuts::press(self, hotkey);
                 continue;
             }
             let Some(shown) = self.shown(number) else { continue };
             let (window, view) = (shown.window, shown.view);
             match action {
-                Act::Title(title) => {
+                Act::Title(title) if !self.offscreen => {
                     if let Ok(title) = CString::new(title) {
                         // SAFETY: window is a live GtkWindow and title is a C string copied by GTK.
                         unsafe { (self.api.window_title)(window, title.as_ptr()) };
@@ -309,13 +384,16 @@ impl Running {
                 Act::Close => self.close(window),
                 Act::Script(code) => if let Ok(code) = CString::new(code) { self.script(view, code.as_c_str()); },
                 Act::Dark(dark) => self.appearance(shown, dark),
+                Act::Popup(menu) if shown.visible => native_menu::popup(self, shown, &menu),
                 _ => self.change(shown, &action),
             }
         }
         self.start_pages();
-        // Not before the program has had its say: it may open another window when it hears that the last one closed.
+        // Give actions queued by the close callback a chance to open another window.
         if self.windows.borrow().is_empty() {
             self.stop();
+        } else {
+            shortcuts::dispatch(self);
         }
     }
 
@@ -332,37 +410,62 @@ impl Running {
         // SAFETY: GTK is initialized on this thread and context is live. GTK owns the toplevel
         // reference, and the view's floating widget reference is sunk by gtk_container_add.
         unsafe {
-            let window = (api.window_new)(0); // GTK_WINDOW_TOPLEVEL.
+            let window = if self.offscreen { (api.offscreen_window)() } else { (api.window_new)(0) };
             let view = (api.view_new)(self.context.ptr);
-            self.windows.borrow_mut().push(Shown {
-                number, window, view, visible: config.visible, loaded: false, size: None, position: None,
-            });
-            (api.window_size)(window, side(config.size.0), side(config.size.1));
-            (api.widget_minimum)(view, minimum(config.min_size.0), minimum(config.min_size.1));
-            (api.window_title)(window, title.as_ptr());
-            (api.window_resizable)(window, config.resizable as c_int);
-            (api.window_decorated)(window, config.title_bar as c_int);
-            if let Some(parent) = config.parent.and_then(|parent| self.shown(parent)) {
-                (api.window_transient)(window, parent.window);
+            let (layout, accelerators) = if self.offscreen {
+                (window, null_mut())
+            } else {
+                let layout = (api.box_new)(1, 0); // GTK_ORIENTATION_VERTICAL.
+                let accelerators = (api.accel_group)();
+                (api.accel_attach)(window, accelerators);
+                (api.unref)(accelerators); // The window now owns its reference.
+                (layout, accelerators)
+            };
+            let shown = Shown {
+                number, window, view, layout, accelerators, visible: config.visible && !self.offscreen, loaded: false,
+                size: None, position: None,
+            };
+            self.windows.borrow_mut().push(shown);
+            if self.offscreen {
+                (api.widget_minimum)(view, side(config.size.0), side(config.size.1));
+            } else {
+                (api.widget_minimum)(view, minimum(config.min_size.0), minimum(config.min_size.1));
+                (api.window_title)(window, title.as_ptr());
+                (api.window_resizable)(window, config.resizable as c_int);
+                (api.window_decorated)(window, config.title_bar as c_int);
+                if let Some(parent) = config.parent.and_then(|parent| self.shown(parent)) {
+                    (api.window_transient)(window, parent.window);
+                }
+                (api.connect)(window, c"delete-event".as_ptr(),
+                    transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, Callback>(close_asked), null_mut(), None, 0);
+                (api.connect)(window, c"notify::has-toplevel-focus".as_ptr(),
+                    transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr), Callback>(focus_changed), null_mut(), None, 0);
             }
-            // The erased handlers have the GTK signatures of Widget::destroy and Widget::delete-event.
+            // The erased handlers have the GTK signatures of the signals that provide their arguments.
             (api.connect)(window, c"destroy".as_ptr(),
                 transmute::<unsafe extern "C" fn(Ptr, Ptr), Callback>(closed), null_mut(), None, 0);
-            (api.connect)(window, c"delete-event".as_ptr(),
-                transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, Callback>(close_asked), null_mut(), None, 0);
-            // The allocation and GParamSpec arguments are borrowed from GTK. These handlers need only the widget.
+            // The allocation argument is borrowed from GTK. This handler needs only the widget.
             (api.connect)(view, c"size-allocate".as_ptr(),
                 transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr), Callback>(resized), null_mut(), None, 0);
-            (api.connect)(window, c"notify::has-toplevel-focus".as_ptr(),
-                transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr), Callback>(focus_changed), null_mut(), None, 0);
             if self.x11 {
                 (api.connect)(window, c"configure-event".as_ptr(),
                     transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, Callback>(moved), null_mut(), None, 0);
             }
             request::connect_policy(api, view);
-            (api.add)(window, view);
+            if self.offscreen {
+                // GtkOffscreenWindow is a GtkBin. Its child requests the snapshot size.
+                (api.add)(window, view);
+                self.appearance(shown, Some(false));
+            } else {
+                (api.add)(window, layout);
+                (api.box_pack)(layout, view, 1, 1, 0);
+                native_menu::connect_input(api, view);
+                native_menu::add_bar(self, shown);
+                (api.window_size)(window, side(config.size.0), side(config.size.1) + native_menu::height(self, number));
+                (api.show)(layout);
+            }
             (api.show)(view);
-            if config.visible {
+            if config.visible || self.offscreen {
                 (api.show)(window);
             }
         }
@@ -418,13 +521,15 @@ impl Running {
         // numeric arguments, and the GTK event handlers may run without a borrow of the window list.
         unsafe {
             match action {
-                Act::Size(width, height) => (api.window_resize)(window, side(*width), side(*height)),
+                Act::Size(width, height) if !self.offscreen => {
+                    (api.window_resize)(window, side(*width), side(*height) + native_menu::height(self, shown.number));
+                }
                 Act::Position(x, y) if self.x11 && x.is_finite() && y.is_finite() => {
                     let (left, top) = primary_origin(api);
                     (api.window_move)(window, place(*x).saturating_add(left), place(*y).saturating_add(top));
                 }
                 Act::Zoom(zoom) if valid_zoom(*zoom) => (api.zoom)(view, *zoom),
-                Act::OnTop(on) => (api.window_on_top)(window, *on as c_int),
+                Act::OnTop(on) if !self.offscreen => (api.window_on_top)(window, *on as c_int),
                 Act::FullScreen(true) if shown.visible => (api.window_fullscreen)(window),
                 Act::FullScreen(false) if shown.visible => (api.window_unfullscreen)(window),
                 Act::Minimized(true) if shown.visible => (api.window_iconify)(window),
@@ -436,7 +541,9 @@ impl Running {
     }
 
     fn close(&self, window: Ptr) {
-        if self.number_for_window(window).is_some() {
+        if let Some(number) = self.number_for_window(window) {
+            panel::dismiss_now(self, number);
+            native_menu::closed(self, number);
             // SAFETY: the window has a live record. GTK's destroy signal removes that record.
             unsafe { (self.api.destroy)(window) };
         }
@@ -446,7 +553,10 @@ impl Running {
 unsafe extern "C" fn act(_: Ptr) -> c_int {
     if let Some(run) = active() {
         *source() = Some(0);
-        callback(&run, (), || run.apply());
+        callback(&run, (), || {
+            run.apply();
+            panel::dispatch(&run);
+        });
         if run.stopping.get() {
             run.main_loop.quit();
         }
@@ -469,6 +579,9 @@ unsafe extern "C" fn closed(window: Ptr, _: Ptr) {
     if let Some(run) = active() {
         if let Some(number) = run.number_for_window(window) {
             run.windows.borrow_mut().retain(|shown| shown.window != window);
+            shortcuts::closed(&run, number);
+            panel::dismiss(number);
+            native_menu::closed(&run, number);
             if !run.stopping.get() {
                 run.tell(number, Happened::Closed);
             }

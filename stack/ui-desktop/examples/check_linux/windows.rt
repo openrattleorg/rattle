@@ -5,9 +5,11 @@
 use super::node;
 use std::cell::Cell;
 use ui::element::Element;
-use ui_desktop::{Config, Window, WindowEvent, environment, open, quit, task, this};
+use ui_desktop::{Config, Error, Window, WindowEvent, environment, open, quit, shortcuts, task, this};
+use ui_state::events::data::Modifiers;
 use ui_state::events::{Control, Event};
 use ui_state::runtime::{App, Outbox};
+use ui_state::shortcuts::Shortcut;
 use ui_state::window::ColorScheme;
 
 /// The page that both windows show.
@@ -25,6 +27,7 @@ struct State {
     wants_geometry: bool,
     resized: bool,
     moved: bool,
+    waiting_for_blur: bool,
     wants_scheme: Option<ColorScheme>,
 }
 
@@ -38,7 +41,7 @@ impl Drop for State {
 fn state(role: &'static str, load: u32, opener: Option<Window>, wayland: bool) -> State {
     State {
         role, load, opener, wayland, replaced: false, work: None, wants_geometry: false, resized: false, moved: false,
-        wants_scheme: None,
+        waiting_for_blur: false, wants_scheme: None,
     }
 }
 
@@ -80,7 +83,15 @@ impl App for Check {
                     window.close();
                 }
                 if state.wayland {
-                    if state.role == "parent" { child(window, true, !state.replaced); } else { quit(); }
+                    if state.role == "parent" {
+                        let held = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+                        let result = shortcuts::register("find", &Shortcut::new("F9", held));
+                        assert_eq!(result, Err(Error::Unsupported));
+                        println!("Wayland global shortcut unsupported");
+                        child(window, true, !state.replaced);
+                    } else {
+                        quit();
+                    }
                 }
             }
             ("open", _) => child(window, false, true),
@@ -134,7 +145,15 @@ impl App for Check {
                     window.set_title(&format!("Linux parent {scheme:?}"));
                 }
             }
-            ("focus", _) => state.opener.unwrap().focus(),
+            ("focus", _) => {
+                state.waiting_for_blur = true;
+                state.opener.unwrap().focus();
+            }
+            ("blur", _) if state.waiting_for_blur => {
+                assert!(matches!(WindowEvent::read(&event), Some(WindowEvent::Blurred)));
+                state.waiting_for_blur = false;
+                window.set_title("Linux child blurred");
+            }
             ("entry-focus", Event::Focus(_)) => window.set_title("Linux child entry focused"),
             ("type", Event::Input { value: "cat" }) => {
                 println!("child typed cat");
@@ -176,6 +195,7 @@ impl App for Check {
             ("data-role", state.role), ("data-load", &state.load.to_string()),
             ("data-on-fixture-ready", "ready"), ("data-on-fixture-work", "done"),
             ("data-on-window-resize", "geometry"), ("data-on-window-move", "geometry"),
+            ("data-on-window-blur", "blur"),
             ("data-on-window-change", "appearance"),
             ("data-on-window-closed", "closed"),
         ], children)
@@ -198,6 +218,7 @@ addEventListener("DOMContentLoaded", async () => {
     if (!reply.ok || await reply.text() !== state.role) return;
     if (state.role === "child") {
         if (getComputedStyle(document.documentElement).colorScheme !== "dark") return;
+        if (matchMedia("(prefers-color-scheme: dark)").matches) return;
         if (state.load !== "1" && location.search !== "?word=cat") return;
         document.querySelector("#reload").addEventListener("click", () => location.reload());
     }

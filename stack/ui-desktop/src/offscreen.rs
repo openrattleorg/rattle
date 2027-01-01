@@ -4,8 +4,8 @@
 //! Owns `Offscreen`, `Key`, which key each character is, and the order of the input. Never absorbs a call to the system, which
 //! `foreign::webview::offscreen` makes, nor what the page is answered, which is `crate::host`.
 
-// The input is only sent on macOS; its order and its keys are tested everywhere.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// macOS and Linux deliver input. Its order and keys are tested everywhere.
+#![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 
 use crate::{Config, Error};
 use std::collections::VecDeque;
@@ -118,7 +118,7 @@ impl Line {
 }
 
 /// How far the page is.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Loading,
@@ -133,14 +133,14 @@ enum Page {
 /// The app runs only while the host waits in `render`, or runs the main thread's run loop itself. The input reaches
 /// it in the order it was given, some of it only after a few more calls of `render`. So what a click changes is in
 /// one of the next pictures, not always in the first.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct Offscreen {
     view: crate::webview::offscreen::Offscreen,
     page: std::rc::Rc<std::cell::Cell<Page>>,
     line: Line,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Offscreen {
     /// Starts `A` with nothing on the screen, whatever `Config::visible` says, one pixel for each point of
     /// `Config::size`. Only from the main thread, and while no window and no other `Offscreen` is open. The host's own
@@ -153,7 +153,8 @@ impl Offscreen {
         let page = std::rc::Rc::new(std::cell::Cell::new(Page::Loading));
         let now = page.clone();
         let told = move |_, ready| now.set(if ready { Page::Ready } else { Page::Failed });
-        let program = Box::new(crate::Told { program, told });
+        let first = program.0.first();
+        let program = Box::new(crate::Told { program, first, told });
         let view = webview::offscreen::Offscreen::open(&crate::app(&config), config.size, program).map_err(crate::error)?;
         Ok(Self { view, page, line: Line::default() })
     }
@@ -195,7 +196,8 @@ impl Offscreen {
         self.send(Input::Press(x, y));
     }
 
-    /// The main mouse button comes up.
+    /// The main mouse button comes up. On GTK, if this position is unusable during a press,
+    /// release is delivered at the last accepted position.
     pub fn release(&mut self, x: f64, y: f64) {
         self.send(Input::Release(x, y));
     }
@@ -234,10 +236,10 @@ impl Offscreen {
 }
 
 /// No renderer here yet, so there is never one: `open` always answers `Err(Error::Unsupported)`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub struct Offscreen(std::convert::Infallible);
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl Offscreen {
     pub fn open<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static) -> Result<Self, Error> {
         Err(Error::Unsupported)

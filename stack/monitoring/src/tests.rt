@@ -272,6 +272,55 @@ fn aws_put_metric_data_signs_with_sigv4_and_sends_form_body() {
     }
 }
 
+/// The keys of a container's role, which end in `left` seconds. A busy machine can be so slow that they have ended
+/// before they are read, and then it asks for others.
+fn role(left: i64) -> Credentials {
+    (0..20).find_map(|_| role_once(left).ok()).unwrap()
+}
+
+/// The same from a server that gives them once and is gone.
+fn role_once(left: i64) -> Result<Credentials, object_store::role::Error> {
+    let end = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + left;
+    let body = format!(
+        r#"{{"AccessKeyId":"ROLEKEY","SecretAccessKey":"role-secret","Token":"ROLE-TOKEN","Expiration":"{}"}}"#,
+        time_at(end).rfc3339()
+    );
+    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let (addr, thread) = fake_server(answer.into_bytes());
+    let full = format!("http://{addr}/keys");
+    let keys = Credentials::of_task_role_with(None, |name| (name == "AWS_CONTAINER_CREDENTIALS_FULL_URI").then(|| full.clone()));
+    thread.join().unwrap();
+    keys
+}
+
+#[test]
+fn aws_calls_use_the_keys_that_a_role_has_now() {
+    let config = |endpoint, credentials| AwsConfig {
+        endpoint,
+        region: "us-east-1".to_string(),
+        namespace: "Rattle/App".to_string(),
+        credentials,
+    };
+    let log = || [sample_log()];
+    for is_log in [false, true] {
+        let (addr, thread) = fake_server(ok_response());
+        let client = AwsClient::new(config(http_endpoint(addr), role(3600)));
+        if is_log {
+            client.put_log_events("group", "stream", &log(), &sample_date()).unwrap();
+        } else {
+            client.put_metric_data(&[sample_point()], &sample_date()).unwrap();
+        }
+        let raw = String::from_utf8(thread.join().unwrap()).unwrap();
+        assert!(raw.contains("Credential=ROLEKEY/"), "{raw}");
+        assert!(raw.contains("X-Amz-Security-Token: ROLE-TOKEN\r\n"), "{raw}");
+    }
+    // These run out, and the server with new ones is gone. Nothing listens at the endpoint, which would be another error.
+    let client = AwsClient::new(config("http://127.0.0.1:1".to_string(), role(3)));
+    std::thread::sleep(std::time::Duration::from_millis(3100));
+    assert!(matches!(client.put_metric_data(&[sample_point()], &sample_date()), Err(Error::Keys(_))));
+    assert!(matches!(client.put_log_events("group", "stream", &log(), &sample_date()), Err(Error::Keys(_))));
+}
+
 #[test]
 fn aws_put_log_events_signs_with_sigv4_and_sends_required_schema() {
     let (addr, thread) = fake_server(ok_response());

@@ -381,6 +381,8 @@ pub(super) fn access(parser: &mut Parser<'_>)
     }
 }
 
+/// Eats `const` or `mut` in a pointer type. After `const` no `mut` node is
+/// recorded; otherwise `mut` is required.
 pub(super) fn const_or_mut(parser: &mut Parser<'_>)
     ensures { Parses const_or_mut parser.old parser.new }
 {
@@ -391,6 +393,9 @@ pub(super) fn const_or_mut(parser: &mut Parser<'_>)
     }
 }
 
+/// Parses a reference type such as `&'a mut T` or `&T`: consumes the `&`, an
+/// optional lifetime, an optional access (`mut`, `pin const` or `pin mut`),
+/// then schedules the referent type for parsing once this returns.
 fn reference_type(parser: &mut Parser<'_>)
     requires { IsAtSign parser.old }
     ensures { Begins reference_type (rank 0) parser.old parser.new }
@@ -402,6 +407,8 @@ fn reference_type(parser: &mut Parser<'_>)
     parser.later(&[Task::Type, Task::Close(start, Form::ReferenceType)]);
 }
 
+/// Parses a raw pointer type `*const T` or `*mut T`, expecting the `*` and
+/// then `const` or `mut` before the pointee type.
 fn pointer_type(parser: &mut Parser<'_>)
     requires { 0 < size parser.old.tokens.rest }
     ensures { Begins pointer_type (rank 0) parser.old parser.new }
@@ -412,6 +419,8 @@ fn pointer_type(parser: &mut Parser<'_>)
     parser.later(&[Task::Type, Task::Close(start, Form::PointerType)]);
 }
 
+/// Parses a tuple type `(A, B)`, or the unit type `()`; `(A)` is a
+/// parenthesized type and is decided in `tuple_type_rest`.
 fn tuple_type(parser: &mut Parser<'_>)
     requires { 0 < size parser.old.tokens.rest }
     ensures { Begins tuple_type (rank 0) parser.old parser.new }
@@ -438,6 +447,8 @@ pub(super) fn tuple_type_rest(parser: &mut Parser<'_>, start: Mark)
     }
 }
 
+/// Parses the parenthesized input type list of `Fn(A, B)` or `Fn<l>(A)`,
+/// which may be empty.
 fn type_list(parser: &mut Parser<'_>)
     ensures { Begins type_list (rank 1) parser.old parser.new }
 {
@@ -447,6 +458,9 @@ fn type_list(parser: &mut Parser<'_>)
     types(parser, MAX_FILE_BYTES);
 }
 
+/// Schedules one type in a comma-separated list for deferred parsing, plus
+/// `MoreTypes` to continue until `)` or the `limit` is used up. An empty list
+/// schedules neither; `limit` 0 records `Error::TooLong` instead.
 pub(super) fn types(parser: &mut Parser<'_>, limit: u32)
     ensures { Begins (types_up_to limit) (rounds limit 5 parser.old) parser.old parser.new }
 {
@@ -455,6 +469,8 @@ pub(super) fn types(parser: &mut Parser<'_>, limit: u32)
     }
 }
 
+/// Parses an array or slice type starting with `[`; whether it is an array
+/// or a slice is decided in `array_type_rest`.
 fn array_type(parser: &mut Parser<'_>)
     requires { 0 < size parser.old.tokens.rest }
     ensures { Begins array_type (rank 0) parser.old parser.new }
@@ -464,6 +480,8 @@ fn array_type(parser: &mut Parser<'_>)
     parser.later(&[Task::Type, Task::ArrayTypeRest(start)]);
 }
 
+/// Finishes a type after `[`: `; N]` makes an array type and `]` a slice
+/// type.
 pub(super) fn array_type_rest(parser: &mut Parser<'_>, start: Mark)
     requires { IsMark start parser.old }
     ensures { Extends start (array_type_rest start.stack_len) (rank 0) parser.old parser.new }
@@ -477,6 +495,7 @@ pub(super) fn array_type_rest(parser: &mut Parser<'_>, start: Mark)
     }
 }
 
+/// Parses a `dyn` trait object type: `dyn` followed by a bound list.
 fn dyn_type(parser: &mut Parser<'_>)
     requires { 0 < size parser.old.tokens.rest }
     ensures { Begins dyn_type (rank 0) parser.old parser.new }
@@ -486,6 +505,7 @@ fn dyn_type(parser: &mut Parser<'_>)
     parser.later(&[Task::BoundList, Task::Close(start, Form::DynType)]);
 }
 
+/// Parses an `impl` type: `impl` followed by a bound list.
 fn impl_type(parser: &mut Parser<'_>)
     requires { 0 < size parser.old.tokens.rest }
     ensures { Begins impl_type (rank 0) parser.old parser.new }

@@ -5,10 +5,14 @@
 //! the app's.
 //!
 //! Owns what a panel is asked for and the event that answers it. Never absorbs the panel itself, which is
-//! `foreign::panel`. There are real panels on macOS.
+//! owned by the native backend on macOS and Linux.
 
 use crate::native::{Permission, Plugin};
 use crate::windows::{Window, this};
+#[cfg(not(target_os = "linux"))]
+use foreign::panel;
+#[cfg(target_os = "linux")]
+use foreign_gtk::panel;
 use json::Value;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -77,7 +81,8 @@ impl SaveFile {
         self
     }
 
-    /// The endings the name may have. The system adds the first to a name with none of them.
+    /// The endings the name may have. On macOS the system adds the first to a name with none of them.
+    /// GTK filters the file list and adds the first extension to a suggestion that lacks an allowed one, but returns the name the user accepts.
     pub fn extensions(mut self, extensions: &[&str]) -> Self {
         self.extensions = clean(extensions);
         self
@@ -93,9 +98,9 @@ fn clean(extensions: &[&str]) -> Vec<String> {
 /// Why there is no panel, and will be no event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotShown {
-    /// Linux only at present. File panels are unavailable on this system.
+    /// This backend has no native file panels, including when called from a running Windows window.
     Unsupported,
-    /// Not called from an app in a window, or this system has no panels here yet.
+    /// Not called from an app in a window.
     NoWindow,
     /// The user has not answered the panel before it.
     AlreadyOpen,
@@ -122,13 +127,7 @@ impl Plugin for OpenFile {
 
     fn run(self) -> Self::Answer {
         show(&self.event, |window, answer| {
-            #[cfg(target_os = "macos")]
-            return system(window, foreign::panel::Kind::Open { folders: self.folders, many: self.many }, &self.message, &self.extensions, answer);
-            #[cfg(not(target_os = "macos"))]
-            {
-                _ = (&self.message, &self.extensions, self.folders, self.many, window, answer);
-                Err(no_panel())
-            }
+            system(window, panel::Kind::Open { folders: self.folders, many: self.many }, &self.message, &self.extensions, answer)
         })
     }
 }
@@ -139,24 +138,9 @@ impl Plugin for SaveFile {
 
     fn run(self) -> Self::Answer {
         show(&self.event, |window, answer| {
-            #[cfg(target_os = "macos")]
-            return system(window, foreign::panel::Kind::Save { name: &self.name }, &self.message, &self.extensions, answer);
-            #[cfg(not(target_os = "macos"))]
-            {
-                _ = (&self.message, &self.extensions, &self.name, window, answer);
-                Err(no_panel())
-            }
+            system(window, panel::Kind::Save { name: &self.name }, &self.message, &self.extensions, answer)
         })
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn no_panel() -> NotShown {
-    #[cfg(target_os = "linux")]
-    if crate::webview::running() {
-        return NotShown::Unsupported;
-    }
-    NotShown::NoWindow
 }
 
 type Answer = Box<dyn FnOnce(Vec<String>)>;
@@ -189,28 +173,29 @@ fn show(event: &str, system: impl FnOnce(Window, Answer) -> Result<(), NotShown>
     }
 }
 
-#[cfg(target_os = "macos")]
-fn system(window: Window, kind: foreign::panel::Kind<'_>, message: &str, extensions: &[String], answer: Answer) -> Result<(), NotShown> {
-    foreign::panel::show(window.id(), &foreign::panel::Panel { kind, message, extensions }, answer).map_err(|error| match error {
-        foreign::panel::NotShown::NoWindow => NotShown::NoWindow,
-        foreign::panel::NotShown::AlreadyOpen => NotShown::AlreadyOpen,
+/// Sends the request to the platform chooser and translates its refusal.
+fn system(window: Window, kind: panel::Kind<'_>, message: &str, extensions: &[String], answer: Answer) -> Result<(), NotShown> {
+    panel::show(window.id(), &panel::Panel { kind, message, extensions }, answer).map_err(|error| match error {
+        panel::NotShown::Unsupported => NotShown::Unsupported,
+        panel::NotShown::NoWindow => NotShown::NoWindow,
+        panel::NotShown::AlreadyOpen => NotShown::AlreadyOpen,
     })
 }
 
 /// Runs `script` in the page of the window that asked. Its app is not running now, so nothing would take a `Want`.
 /// A window that is gone has nobody to tell.
 fn deliver(window: Window, script: &str) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     crate::webview::evaluate(window.id(), script);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = (window, script);
 }
 
 /// Closes the panel that `window` has open, without an answer: its page starts again, with a new app that did not ask.
 pub(crate) fn dismiss(window: u64) {
-    #[cfg(target_os = "macos")]
-    foreign::panel::dismiss(window);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    panel::dismiss(window);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = window;
 }
 

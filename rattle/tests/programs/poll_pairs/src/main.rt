@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Only two Ready values require payload equality. Check both operand
+//! orders, including comparisons against a known Pending value.
+
+#![total]
+
+use core::task::Poll;
+
+fn same<T: PartialEq>(left: &Poll<T>, right: &Poll<T>) -> bool
+    total_if {
+        (x y : T) → left.now ≡ Poll.Ready x → right.now ≡ Poll.Ready y →
+        T-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y })
+    }
+{
+    *left == *right
+}
+
+// Even a partial equality implementation is enough to compare against Poll::Pending.
+fn is_pending<T: PartialEq + Drop>(value: &Poll<T>) -> bool
+    total_if { ⊤ }
+{
+    *value == Poll::Pending
+}
+
+fn pending_on_left<T: PartialEq + Drop>(value: &Poll<T>) -> bool
+    total_if { ⊤ }
+{
+    Poll::Pending == *value
+}
+
+// Comparing borrowed polls must leave both owned payloads available.
+#[derive(Drop, PartialEq)]
+struct Payload(Box<u8>);
+
+fn owned_pairs() -> bool {
+    let a = Poll::Ready(Payload(Box::new(1u8)));
+    let b = Poll::Ready(Payload(Box::new(1u8)));
+    let c = Poll::Ready(Payload(Box::new(2u8)));
+    same(&a, &b) && same(&b, &a) && !same(&a, &c) && !same(&b, &c)
+}
+
+fn main() -> u8 {
+    let pending_left: Poll<u8> = Poll::Pending;
+    let pending_right: Poll<u8> = Poll::Pending;
+    let one_left: Poll<u8> = Poll::Ready(1);
+    let one_right: Poll<u8> = Poll::Ready(1);
+    let two: Poll<u8> = Poll::Ready(2);
+    let both_pending = same(&pending_left, &pending_right) && same(&pending_right, &pending_left);
+    let mixed = !same(&one_left, &pending_left) && !same(&pending_left, &one_left);
+    let equal_ready = same(&one_left, &one_right) && same(&one_right, &one_left);
+    let unequal_ready = !same(&one_left, &two) && !same(&two, &one_left);
+    let right = is_pending(&pending_left) && !is_pending(&one_left);
+    let left = pending_on_left(&pending_left) && !pending_on_left(&one_left);
+    let cases = both_pending && mixed && equal_ready && unequal_ready;
+    if cases && left && right && owned_pairs() { 0 } else { 1 }
+}

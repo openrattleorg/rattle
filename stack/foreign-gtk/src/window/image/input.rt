@@ -1,0 +1,184 @@
+#![dialect(Rust)]
+
+//! Input forwarded directly to the offscreen GtkWidget.
+
+use super::Offscreen;
+use super::super::gtk::{Api, Ptr};
+use super::super::native_menu::keyval;
+use std::ffi::{CString, c_char, c_int, c_uint};
+use std::ptr::null_mut;
+
+// Public GDK 3 layouts. The key layout stops at group; gdk_event_new zeros the is_modifier bit.
+/// Matches the fields shared by all GDK events.
+#[repr(C)]
+struct Header { kind: c_int, window: Ptr, sent: i8 }
+/// Matches the GDK event fields for a button press or release.
+#[repr(C)]
+struct Button {
+    kind: c_int, window: Ptr, sent: i8, time: u32, x: f64, y: f64, axes: Ptr, state: c_uint,
+    button: c_uint, device: Ptr, root_x: f64, root_y: f64,
+}
+/// Matches the GDK event fields for a pointer move or drag.
+#[repr(C)]
+struct Motion {
+    kind: c_int, window: Ptr, sent: i8, time: u32, x: f64, y: f64, axes: Ptr, state: c_uint,
+    hint: i16, device: Ptr, root_x: f64, root_y: f64,
+}
+/// Matches the GDK key event fields through the keyboard group.
+#[repr(C)]
+struct Key {
+    kind: c_int, window: Ptr, sent: i8, time: u32, state: c_uint, keyval: c_uint, length: c_int,
+    string: *mut c_char, hardware: u16, group: u8,
+}
+/// Matches the GDK focus event used to enter the offscreen view.
+#[repr(C)]
+struct Focus { kind: c_int, window: Ptr, sent: i8, entered: i16 }
+
+/// Owns a synthetic event and releases it through GDK.
+struct Event { ptr: Ptr, api: &'static Api }
+
+impl Event {
+    /// Allocates a synthetic event with a reference to its destination window.
+    fn new(api: &'static Api, kind: c_int, window: Ptr) -> Self {
+        // SAFETY: kind is a GdkEventType. GDK allocates and zeros the event. The shared header owns
+        // one reference to the live GdkWindow, which gdk_event_free will release.
+        unsafe {
+            let ptr = (api.event_new)(kind);
+            let header = &mut *ptr.cast::<Header>();
+            header.window = (api.object_ref)(window);
+            header.sent = 1;
+            Self { ptr, api }
+        }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: this is the owned GdkEvent from gdk_event_new.
+        unsafe { (self.api.event_free)(self.ptr) };
+    }
+}
+
+/// Finds the live offscreen widget and gives it focus before its first input.
+fn target(host: &mut Offscreen) -> Option<(Ptr, Ptr, &'static Api)> {
+    if !host.is_open() || host.run.program.try_borrow().is_err() {
+        return None;
+    }
+    let view = host.run.shown(host.window)?.view;
+    let api = host.run.api;
+    // SAFETY: the view belongs to a live offscreen GTK toplevel on this thread.
+    let window = unsafe { (api.widget_window)(view) };
+    if window.is_null() {
+        return None;
+    }
+    if !host.focused {
+        host.focused = true;
+        let event = Event::new(api, 12, window); // GDK_FOCUS_CHANGE.
+        // SAFETY: this event has the GdkEventFocus layout. The send call borrows it.
+        unsafe {
+            (*event.ptr.cast::<Focus>()).entered = 1;
+            (api.widget_focus)(view);
+            (api.send_focus)(view, event.ptr);
+        }
+    }
+    Some((view, window, api))
+}
+
+/// Sends pointer input to the offscreen widget when the coordinates can be represented.
+pub(super) fn mouse(host: &mut Offscreen, kind: c_int, x: f64, y: f64) -> bool {
+    if !x.is_finite() || !y.is_finite() || x.abs() > i32::MAX as f64 || y.abs() > i32::MAX as f64 {
+        return false;
+    }
+    let Some((view, window, api)) = target(host) else { return false };
+    let event = Event::new(api, kind, window);
+    let state = if host.down.is_some() { 1 << 8 } else { 0 }; // GDK_BUTTON1_MASK.
+    // SAFETY: the event is allocated for the selected C layout, and the widget and its window are live.
+    // A default seat, when present, lends the device to GDK, and widget_event borrows the event.
+    unsafe {
+        let time = ((api.now)() / 1000) as u32;
+        if kind == 3 {
+            let motion = &mut *event.ptr.cast::<Motion>();
+            motion.time = time;
+            motion.x = x;
+            motion.y = y;
+            motion.state = state;
+            motion.root_x = x;
+            motion.root_y = y;
+        } else {
+            let button = &mut *event.ptr.cast::<Button>();
+            button.time = time;
+            button.x = x;
+            button.y = y;
+            button.state = state;
+            button.button = 1;
+            button.root_x = x;
+            button.root_y = y;
+        }
+        let seat = (api.seat)((api.display)());
+        if !seat.is_null() {
+            let pointer = (api.seat_pointer)(seat);
+            if !pointer.is_null() { (api.event_device)(event.ptr, pointer); }
+        }
+        (api.widget_event)(view, event.ptr);
+    }
+    true
+}
+
+/// GTK 3 looks up editing commands using the physical keycode and group.
+fn physical_key(api: &Api, symbol: c_uint) -> Option<(u16, u8)> {
+    let mut keys = null_mut();
+    let mut count = 0;
+    // SAFETY: GTK is active on this thread. The display owns its keymap. GDK returns `count`
+    // initialized entries on success, and its allocation is released with g_free after the lookup.
+    unsafe {
+        let display = (api.display)();
+        if display.is_null() { return None };
+        let map = (api.keymap)(display);
+        if map.is_null() { return None };
+        let found = (api.keymap_entries)(map, symbol, &mut keys, &mut count);
+        let physical = if found != 0 && count > 0 && !keys.is_null() {
+            std::slice::from_raw_parts(keys, count as usize).iter().find_map(|key| {
+                if key.level != 0 { return None };
+                Some((u16::try_from(key.keycode).ok()?, u8::try_from(key.group).ok()?))
+            })
+        } else {
+            None
+        };
+        (api.free)(keys.cast());
+        physical
+    }
+}
+
+/// Sends a press and release using the active keymap for named keys.
+pub(super) fn key(host: &mut Offscreen, text: &str, code: u16) {
+    let Some(character) = text.chars().next() else { return };
+    let Some((view, window, api)) = target(host) else { return };
+    let text = CString::new(text).unwrap_or_default();
+    // SAFETY: GDK's Unicode conversion has no caller preconditions.
+    let symbol = match code {
+        0xff => unsafe { (api.unicode_key)(character as u32) },
+        51 => 0xff08, // Backspace, whose shared text is the macOS Delete character.
+        _ => keyval(api, character),
+    };
+    let (hardware, group) = if code == 0xff { (0, 0) } else { physical_key(api, symbol).unwrap_or_default() };
+    for kind in [8, 9] { // GDK_KEY_PRESS and GDK_KEY_RELEASE.
+        let event = Event::new(api, kind, window);
+        // SAFETY: the event has the GdkEventKey layout. Its text is GLib-owned from g_strdup, and
+        // GDK will free it with the event. GTK borrows the event during this call.
+        unsafe {
+            let key = &mut *event.ptr.cast::<Key>();
+            key.time = ((api.now)() / 1000) as u32;
+            key.keyval = symbol;
+            key.hardware = hardware;
+            key.group = group;
+            key.length = text.as_bytes().len() as c_int;
+            key.string = (api.duplicate)(text.as_ptr());
+            let seat = (api.seat)((api.display)());
+            if !seat.is_null() {
+                let keyboard = (api.seat_keyboard)(seat);
+                if !keyboard.is_null() { (api.event_device)(event.ptr, keyboard); }
+            }
+            (api.widget_event)(view, event.ptr);
+        }
+    }
+}

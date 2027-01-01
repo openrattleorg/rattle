@@ -33,7 +33,14 @@ DECL = re.compile(r"^(?P<harness>[A-Za-z][\w .+/-]*?)\s*\((?P<model>[^()]+)\)$")
 # The same tool written twice, as a form that adds the tool to a full declaration does.
 TWICE = re.compile(r"^(?P<harness>[A-Za-z][\w .+/-]*?)\s*\(\s*(?P<inner>(?P=harness)\s*\([^()]+\))\s*\)$", re.I)
 # A declaration and then what it did, without the words "and what it did".
-SAID = re.compile(r"^(?P<named>[A-Za-z][\w .+/-]*?\s*\([^()]+\)):?\s+(?!(?:and|with|plus|or)\b)[a-z]")
+SAID = re.compile(r"^(?P<named>[A-Za-z][\w .+/-]*?\s*\([^()]+\))(?::|,(?=\s+(?:which|that|who|it)\b))?\s+(?!(?:and|with|plus|or)\b)[a-z]")
+TOOLS = ("Aider", "Antigravity", "ChatGPT", "Claude", "Claude Code", "Cline", "Codex", "Copilot", "Cursor", "Devin", "Gemini",
+         "OpenCode", "Windsurf")
+TOOL = rf"(?:(?:GitHub|Google|OpenAI)\s+)?(?:{'|'.join(TOOLS)})(?:\s+[A-Z\d][\w.+/-]*)*"
+# One more tool, named after what the first one did: with a model, or its bare name at the end of a part of the list.
+# "Cursor settings (optional)" names what was written, and no tool. "compared Claude and Cursor" names what was compared.
+ALSO = re.compile(rf"(?:[.;,+]|\b(?:and|plus)\b)\s*(?:(?:and|also)\s+)*({TOOL}\s*\([^()]+\))"
+                  rf"|{''.join(rf'(?<!{tool})' for tool in TOOLS)}\s+and\s+({TOOL})(?=\s*(?:[,;]|\.?$))")
 VAGUE = {"auto", "latest", "default", "unknown", "any", "best", "max", "fast", "thinking", "pro", "mini"}
 # Words that name no exact model by themselves, so a versionless model made only
 # of them is a placeholder, a family or a bare tool name rather than a model id.
@@ -89,7 +96,7 @@ def body_problems(body):
     field = re.split(r"\band what it did\b", m.group(1), maxsplit=1, flags=re.I)[0].strip()
     said = SAID.match(field)
     if said:
-        field = said.group("named")
+        field = ", ".join([said.group("named"), *(it[1] or it[2] for it in ALSO.finditer(field, said.end("named")))])
     if not field:
         return [f"the PR ticks 'An LLM helped' but names no model: write Harness (model), e.g. {EXAMPLE}"]
     return [f"PR description: {p}" for d in split_declarations(field) if (p := declaration_problem(d))]

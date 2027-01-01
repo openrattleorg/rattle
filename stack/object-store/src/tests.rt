@@ -21,6 +21,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::thread::JoinHandle;
 
 mod certificates;
+mod role;
 mod secure;
 
 // ---- helpers ----

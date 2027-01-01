@@ -1,0 +1,199 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{node, show_flex};
+
+/// Picks values for a page. The same page number always gives the same page.
+struct Picks(usize);
+
+impl Picks {
+    /// Takes the next number below `end`.
+    fn below(&mut self, end: usize) -> usize {
+        self.0 = (self.0 * 1_103_515_245 + 12_345) % (1 << 31);
+        (self.0 >> 12) % end
+    }
+
+    /// Takes one of the texts.
+    fn of(&mut self, texts: &[&'static str]) -> &'static str { texts[self.below(texts.len())] }
+}
+
+/// Emits one of 8 pages on which parts of a unit add up, or a nested container is measured.
+pub(super) fn sums(case: usize) {
+    let (css, count, item) = [
+        ("width:1996.09375px;grid-template-columns:repeat(500, minmax(2px, 1fr) 1fr)", 1000, ""),
+        ("width:100px;grid-template-columns:repeat(8, 10px);justify-content:space-between", 8, ""),
+        ("width:100px;grid-template-columns:repeat(7, 10px);justify-content:space-around", 7, ""),
+        ("width:100px;grid-template-columns:repeat(7, 10px);justify-content:space-evenly", 7, ""),
+        ("width:50px;height:100px;grid-template-rows:repeat(8, 10px);align-content:space-between", 8, ""),
+        ("width:50px;height:100px;grid-template-rows:repeat(7, 10px);align-content:space-around", 7, ""),
+        ("width:100px;grid-template-columns:auto auto;justify-content:start", 3,
+         "display:grid;width:20px;height:10px;max-width:15px"),
+        ("width:200px;grid-template-rows:repeat(auto-fill, 100000px);grid-auto-flow:column;max-height:1000000px", 3,
+         ""),
+    ][case];
+    let items = (0..count).map(|index: i32| {
+        let inner = if item.is_empty() { vec![] } else {
+            vec![node("div", &format!("inner-{index}"), "width:60px", vec![])]
+        };
+        node("div", &format!("item-{index}"), item, inner)
+    }).collect();
+    show_flex(node("main", "root", &format!("display:grid;{css}"), items), "");
+}
+
+/// Emits small pages that compare intrinsic track sizing with Chrome.
+pub(super) fn content(case: usize) {
+    let (css, items): (&str, &[(&str, &str)]) = match case {
+        // Can the content pass supply the whole width when the automatic minimum is zero?
+        0 => ("width:120px;grid-template-columns:min-content max-content;gap:0 4px", &[
+            ("grid-column:span 2;height:1px", "width:100px"), ("grid-column:2;height:1px", ""),
+        ]),
+        // Do small shares still divide in proportion, and does the first keep its larger single-item base?
+        1 => ("width:60px;grid-template-columns:minmax(min-content, 0.1fr) minmax(max-content, 0.3fr)", &[
+            ("grid-column:span 2;height:1px", "width:100px"),
+            ("grid-column:1;height:1px;min-width:30px", ""), ("grid-column:2;height:1px", ""),
+        ]),
+        // Does the first track pass its upper limit even though the second has room up to its growth limit?
+        2 => ("width:100px;grid-template-columns:minmax(min-content, 10px) minmax(0, max-content)", &[
+            ("grid-column:span 2;height:1px", "width:100px"),
+            ("grid-column:2;width:100px;height:1px", ""), ("grid-column:1;height:1px", ""),
+        ]),
+        // Can a finite max-content limit take what the initially unbounded fit-content track cannot?
+        3 => ("width:100px;column-gap:4px;grid-template-columns:fit-content(20px) minmax(0, max-content)", &[
+            ("grid-column:span 2;min-width:0;height:1px", "width:80px"),
+            ("grid-column:2;min-width:10px;height:1px", ""),
+        ]),
+        // Can the minimum pass grow the fit-content track past its cap after the fixed maximum fills?
+        4 => ("width:100px;grid-template-columns:fit-content(20px) minmax(auto, 30px)", &[
+            ("grid-column:span 2;height:1px", "width:80px"),
+            ("grid-column:2;height:1px", ""),
+        ]),
+        // Do intrinsic rows keep growing past a max-height on the grid if no row takes a share?
+        5 => ("width:100px;max-height:20px;grid-template-rows:fit-content(25px) max-content", &[
+            ("min-height:0", "height:35px"), ("height:15px", ""),
+        ]),
+        // The cap does not count while the minimum is shared out, although it would fit within the limits.
+        6 => ("width:100px;grid-template-columns:fit-content(20px) minmax(auto, 30px)", &[
+            ("grid-column:span 2;height:1px", "width:48px"),
+            ("grid-column:2;height:1px", ""),
+        ]),
+        // Does the minimum pass count beside the 30px that the first share has, before the content pass adds to both?
+        7 => ("width:60px;grid-template-columns:minmax(min-content, 1fr) minmax(auto, 3fr) minmax(max-content, 1fr)", &[
+            ("grid-column:span 3;height:1px;min-width:40px", "width:100px"),
+            ("grid-column:1;height:1px;min-width:30px", ""), ("grid-column:2;height:1px;min-width:10px", ""),
+            ("grid-column:3;height:1px", ""),
+        ]),
+        _ => panic!("no such grid content case"),
+    };
+    let items = items.iter().enumerate().map(|(index, &(item, inner)): (usize, &(&str, &str))| {
+        let children = if inner.is_empty() { vec![] } else {
+            vec![node("div", &format!("inner-{index}"), inner, vec![])]
+        };
+        node("div", &format!("item-{index}"), item, children)
+    }).collect();
+    show_flex(node("main", "root", &format!("display:grid;{css}"), items), "");
+}
+
+/// Emits one of 1,700 pages with a grid of seven items.
+pub(super) fn show(case: usize) {
+    let mut pick = Picks(case * 7919 + 17);
+    // What sticks out on the left or at the top stays on the page.
+    let mut css = format!("display:grid;padding:160px;width:{}px", 90 + pick.below(120));
+    css += &format!(";grid-template-columns:{}", pick.of(&[
+        "1fr 1fr 1fr", "40px 1fr 2fr", "auto auto", "minmax(0, 1fr) 30px auto", "repeat(2, 1fr 25px)", "20% auto 1fr",
+        "minmax(20px, 60px) minmax(auto, 1fr)", "none", "0.3fr 0.2fr", "repeat(4, 11.5px)",
+    ]));
+    css += &format!(";grid-auto-columns:{}", pick.of(&["auto", "12px 1fr", "minmax(5px, auto)"]));
+    css += &format!(";grid-auto-rows:{}", pick.of(&["auto", "9px 14px", "1fr", "minmax(8px, auto)"]));
+    css += &format!(";grid-auto-flow:{}", pick.of(&["row", "column", "row dense", "column dense", "row"]));
+    css += pick.of(&["", ";height:151px", ";min-height:133px", ";max-height:41px"]);
+    css += &format!(";grid-template-rows:{}", pick.of(&[
+        "none", "20px", "1fr 2fr", "auto 15px", "minmax(10px, auto) 1fr",
+    ]));
+    css += &format!(";gap:{}px {}px", pick.below(6), pick.below(8));
+    let content = ["normal", "start", "end", "center", "space-between", "space-around", "space-evenly", "stretch"];
+    css += &format!(";justify-content:{};align-content:{}", pick.of(&content), pick.of(&content));
+    let item = ["normal", "start", "end", "center", "stretch", "flex-end"];
+    css += &format!(";justify-items:{};align-items:{}", pick.of(&item), pick.of(&item));
+    if case >= 1_000 {
+        css += &format!(";grid-template-columns:{}", pick.of(&[
+            "repeat(auto-fill, 31px)", "repeat(auto-fit, 23px)", "repeat(auto-fit, minmax(25px, 1fr))",
+            "repeat(auto-fill, minmax(40px, auto))", "12px repeat(auto-fit, 20px 9px) 15px",
+            "repeat(auto-fill, minmax(10px, 20%))", "repeat(auto-fit, minmax(auto, 30px)) 20px",
+        ]));
+        css += &format!(";grid-template-rows:{}", pick.of(&[
+            "none", "repeat(auto-fill, 21px)", "repeat(auto-fit, 13px)", "9px repeat(auto-fit, minmax(12px, auto))",
+        ]));
+    }
+
+    let named = (1_200..1_400).contains(&case);
+    // Here each item holds a box, so that its content can be larger than its automatic minimum.
+    let filled = case >= 1_400;
+    if filled {
+        css += &format!(";grid-template-columns:{}", pick.of(&[
+            "min-content max-content 1fr", "fit-content(30px) auto", "fit-content(20%) min-content 20px",
+            "minmax(min-content, 30px) minmax(0, max-content)", "minmax(max-content, 1fr) minmax(5px, min-content) 1fr",
+            "minmax(0, max-content) fit-content(25px) auto", "minmax(min-content, 0.2fr) minmax(0, 0.3fr)",
+            "repeat(3, fit-content(18px))",
+        ]));
+        css += &format!(";grid-auto-columns:{}", pick.of(&["min-content", "fit-content(15px) auto", "max-content 9px"]));
+        css += &format!(";grid-template-rows:{}", pick.of(&[
+            "none", "min-content fit-content(12px)", "minmax(0, max-content) auto", "fit-content(9px) 1fr",
+        ]));
+        css += &format!(";grid-auto-rows:{}", pick.of(&["auto", "max-content", "fit-content(10px)", "minmax(min-content, 8px)"]));
+    }
+    if named {
+        css += &format!(";grid-template-columns:{}", pick.of(&[
+            "[a] 20px [b c] 1fr [a] auto [d]", "repeat(3, [a] 25px [b])",
+            "[c] 15px repeat(auto-fill, [a] 20px [b] 12px) [d]",
+            "none", "40px", "[main-start] 1fr 2fr [main-end] 20px", "[side-end] 30px [side-start a] auto",
+        ]));
+        css += &format!(";grid-template-rows:{}", pick.of(&[
+            "none", "[a] 12px [b] auto [a]", "repeat(2, [c] auto [d])",
+        ]));
+        css += &format!(";grid-template-areas:{}", pick.of(&[
+            "none", "'side main main' 'side foot foot'", "'main side'", "'. side' 'main .' 'main foot'",
+        ]));
+    }
+
+    let mut items = Vec::new();
+    for index in 0..7 {
+        let mut css = String::new();
+        let spans = pick.below(5) == 0;
+        if spans { css += &format!("{}:span 2", pick.of(&["grid-column", "grid-row"])); }
+        // On the first 200 pages an item over several tracks asks for nothing.
+        if !spans || case >= 200 {
+            if pick.below(3) != 0 { css += &format!(";width:{}px", 5 + pick.below(50)); }
+            if pick.below(3) != 0 { css += &format!(";height:{}px", 3 + pick.below(25)); }
+            css += pick.of(&[
+                "", "", ";margin:1px 2px 3px 4px", ";margin:auto", ";margin-left:auto", ";padding:2px 3px",
+            ]);
+            css += pick.of(&["", "", ";min-width:12px", ";max-width:20px", ";max-height:9px", ";min-height:7px"]);
+        }
+        css += pick.of(&[
+            "", "", "", ";grid-column-start:2", ";grid-row-start:2", ";grid-column-start:-1", ";order:1", ";order:-1",
+        ]);
+        css += pick.of(&[
+            "", "", "", ";justify-self:end", ";align-self:center", ";align-self:start;justify-self:start",
+        ]);
+        if named && pick.below(3) != 0 {
+            let property = pick.of(&["grid-column", "grid-row", "grid-area", "grid-column-end", "grid-row-start"]);
+            css += &format!(";{property}:{}", pick.of(&[
+                "main", "side", "foot", "a", "2 a", "-1 b", "span a", "main-start", "nope",
+                "span 2 c", "side-end", "3 d",
+            ]));
+            if matches!(property, "grid-column" | "grid-row" | "grid-area") {
+                css += pick.of(&["", "", " / span b", " / side", " / 2", " / span 2 a", " / d", " / -1 a"]);
+            }
+        }
+        let mut inner = Vec::new();
+        if filled {
+            css += pick.of(&["", ";min-width:0", ";min-height:0", ";min-width:0;min-height:0"]);
+            let size = format!("width:{}px;height:{}px", 5 + pick.below(70), 3 + pick.below(30));
+            inner.push(node("div", &format!("inner-{index}"), &size, vec![]));
+        }
+        items.push(node("div", &format!("item-{index}"), &css, inner));
+    }
+    show_flex(node("main", "root", &css, items), "");
+}

@@ -300,7 +300,7 @@ const NOT_READ: &[&str] = &[
 
 /// How many functions of the reject fixtures loop by this reading and are not admitted by antt either.
 /// In the other trees of the repository, which other gates hold admitted whole, there is to be none.
-const REFUSED_TOO: usize = 20;
+const REFUSED_TOO: usize = 26;
 
 /// At least so many functions are read in the repository's trees, and at least so many descend in each tree listed: set
 /// just under the figures, so that no part of a tree drops out of sight unseen.

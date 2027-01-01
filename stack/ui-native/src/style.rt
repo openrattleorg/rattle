@@ -6,10 +6,11 @@
 use super::{At, Kind, Px, Refused, css_pixels, size};
 use crate::sheet::{Candidate, Cascade, Rank, Visit};
 use crate::flex::{Key, Properties, Setting};
+use crate::grid;
 
 /// The display values needed to handle block boxes and omitted nodes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Display { Inline, Block, ListItem, Flex, None }
+enum Display { Inline, Block, ListItem, Flex, Grid, None }
 
 /// Style values saved for later painting.
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,7 +44,7 @@ impl PaintField {
 /// The CSS properties understood by the cascade.
 #[derive(Clone, Copy)]
 enum Property {
-    Display, Width, Height, Padding, Side(usize), Font, Paint(PaintField), Flex(Key),
+    Display, Width, Height, Padding, Side(usize), Font, Paint(PaintField), Flex(Key), Grid(grid::Key),
     Margin, MarginSide(usize), Border, BorderWidth, BorderStyle, ListStyle,
 }
 
@@ -62,6 +63,10 @@ impl Property {
                 let slots = key.length_slots();
                 slots.start + 11..slots.end + 11
             }
+            Self::Grid(key) => {
+                let slots = key.length_slots();
+                slots.start + 18..slots.end + 18
+            }
             _ => 0..0,
         }
     }
@@ -77,7 +82,7 @@ impl Default for Length {
 
 // Relative factors use up to six decimal places in the typed style.
 pub(super) const SCALE: i64 = 1_000_000;
-const BASE_FONT: Px = Px::whole(16);
+pub(super) const BASE_FONT: Px = Px::whole(16);
 const MAX_FONT: Px = Px::whole(10_000);
 
 /// The known size and whether it survives a change of generic font family.
@@ -234,7 +239,7 @@ impl Length {
 /// The specified value of a supported declaration.
 #[derive(Clone, Copy)]
 enum Spec {
-    Display(Display), Length(Option<Length>), Padding([Length; 4]), Paint, Flex(Setting),
+    Display(Display), Length(Option<Length>), Padding([Length; 4]), Paint, Flex(Setting), Grid(grid::Setting),
     Margin([Option<Length>; 4]), Border(Length, bool), Visible(bool), Inherit, Initial,
 }
 
@@ -274,7 +279,10 @@ impl Value {
             "border-radius" => Property::Paint(PaintField::Radius),
             "opacity" => Property::Paint(PaintField::Opacity),
             "cursor" => Property::Paint(PaintField::Cursor),
-            other => Property::Flex(Key::named(other)?),
+            other => match Key::named(other) {
+                Some(key) => Property::Flex(key),
+                None => Property::Grid(grid::Key::named(other)?),
+            },
         };
         let spec = if text.eq_ignore_ascii_case("inherit") { Spec::Inherit }
         else if text.eq_ignore_ascii_case("initial") { Spec::Initial }
@@ -286,6 +294,7 @@ impl Value {
             match property {
                 Property::Display if text.eq_ignore_ascii_case("block") => Spec::Display(Display::Block),
                 Property::Display if text.eq_ignore_ascii_case("flex") => Spec::Display(Display::Flex),
+                Property::Display if text.eq_ignore_ascii_case("grid") => Spec::Display(Display::Grid),
                 Property::Display if text.eq_ignore_ascii_case("list-item") => Spec::Display(Display::ListItem),
                 Property::Display if text.eq_ignore_ascii_case("none") => Spec::Display(Display::None),
                 Property::Display if text.eq_ignore_ascii_case("inline") => Spec::Display(Display::Inline),
@@ -306,6 +315,7 @@ impl Value {
                 Property::ListStyle => return None,
                 Property::Paint(_) => Spec::Paint,
                 Property::Flex(key) => Spec::Flex(key.parse(text)?),
+                Property::Grid(key) => Spec::Grid(key.parse(text)?),
             }
         };
         Some(Self(property, spec))
@@ -384,6 +394,7 @@ pub(super) struct Style<'a> {
     inside_list: bool,
     pub(super) paint: Paint<'a>,
     pub(super) flex: Properties,
+    pub(super) grid: grid::Properties<'a>,
     font_size: Option<FontSize>,
     monospace: bool,
 }
@@ -391,7 +402,7 @@ pub(super) struct Style<'a> {
 impl Default for Style<'_> {
     fn default() -> Self {
         Self { display: Display::Inline, width: None, height: None, padding: [Length::default(); 4],
-               paint: Paint::default(), flex: Properties::default(),
+               paint: Paint::default(), flex: Properties::default(), grid: grid::Properties::default(),
                font_size: Some(FontSize { units: Binary32::units(BASE_FONT), absolute: false }), monospace: false,
                margin: [Some(Length::default()); 4], border_width: Length::Pixels(Px::whole(3)),
                border_visible: false, marker: true, inside_list: false }
@@ -473,12 +484,13 @@ impl<'a> Style<'a> {
             Property::ListStyle => self.marker = from.marker,
             Property::Paint(field) => *field.field(&mut self.paint) = *field.field(&mut from.paint),
             Property::Flex(key) => self.flex.set(key.get(from.flex)),
+            Property::Grid(key) => self.grid.reset(key, from.grid),
         }
     }
 
     /// Resolves the element's supported style and skips an omitted box.
     pub(super) fn read(node: Visit<'a>, path: &[usize], parent: Option<Self>, cascade: &mut Cascade<'a>,
-                       flex_item: bool, refused: &mut Refused) -> Option<Self> {
+                       arranged: bool, refused: &mut Refused) -> Option<Self> {
         let base = Self::default();
         let mut inherited = parent.unwrap_or(Self { display: Display::Block, ..base });
         if parent.is_none() { inherited.border_width = Length::default(); }
@@ -553,7 +565,7 @@ impl<'a> Style<'a> {
             }
         }
         candidates.sort_by(|a, b| a.rank.cmp(&b.rank));
-        let mut sources = [None; 18];
+        let mut sources = [None; 22];
         let mut uncertain_font = None;
         for (index, candidate) in candidates.iter().enumerate() {
             if let Some(Value(property, _)) = candidate.value {
@@ -589,6 +601,7 @@ impl<'a> Style<'a> {
                 }
                 Some(Value(Property::Paint(field), Spec::Paint)) => *field.field(&mut style.paint) = Some(candidate.text),
                 Some(Value(_, Spec::Flex(setting))) => style.flex.set(setting),
+                Some(Value(Property::Grid(key), Spec::Grid(setting))) => style.grid.set(key, setting, candidate.text),
                 _ => refuse_declaration(candidate, path, refused),
             }
             if refused.more() { return None; }
@@ -635,8 +648,15 @@ impl<'a> Style<'a> {
             }
             return None;
         }
+        if let Err(slot) = style.grid.computed(style.font_size) {
+            match sources[18 + slot] {
+                Some(index) => refuse_declaration(&candidates[index], path, refused),
+                None => refused.add(Kind::Geometry, Some(path), "grid", "cannot resolve the computed length"),
+            }
+            return None;
+        }
         if style.display == Display::Inline {
-            if flex_item { style.display = Display::Block; }
+            if arranged { style.display = Display::Block; }
             else if !(matches!(tag, "span" | "label") && node.node.children().is_empty()
                       && style.padding.iter().all(|side| matches!(side, Length::Pixels(px) if px.units() == 0))
                       && !style.has_margins() && style.border() == 0) {
@@ -644,7 +664,13 @@ impl<'a> Style<'a> {
             }
         }
         if matches!(style.display, Display::Block | Display::ListItem) && style.flex.aligns_content() {
-            refused.add(Kind::Declaration, Some(path), "align-content", "only flex containers align their content");
+            refused.add(Kind::Declaration, Some(path), "align-content", "only flex and grid containers do this");
+        }
+        if matches!(style.display, Display::Block | Display::ListItem) && style.grid.justifies_items() {
+            refused.add(Kind::Declaration, Some(path), "justify-items", "only grid containers do this");
+        }
+        if !arranged && style.grid.justifies_itself() {
+            refused.add(Kind::Declaration, Some(path), "justify-self", "only grid items do this");
         }
         if style.display == Display::ListItem && style.marker {
             refused.add(Kind::Font, Some(path), "list-marker", "a visible marker needs line metrics");
@@ -671,8 +697,17 @@ impl<'a> Style<'a> {
         Some(())
     }
 
-    /// Reports whether the box lays out a flex line.
-    pub(super) fn is_flex(self) -> bool { self.display == Display::Flex }
+    /// Reports whether the box is a grid container.
+    pub(super) fn is_grid(self) -> bool { self.display == Display::Grid }
+
+    /// Reports whether the box places its children itself, as flex and grid containers do.
+    pub(super) fn arranges(self) -> bool { matches!(self.display, Display::Flex | Display::Grid) }
+
+    /// Reports whether a padding or margin depends on the width of the containing box.
+    pub(super) fn has_relative_sides(self) -> bool {
+        self.padding.iter().any(|side| matches!(side, Length::Percent(_)))
+            || self.margin.iter().flatten().any(|side| matches!(side, Length::Percent(_)))
+    }
 
     /// Identifies the supported zero-size inline boxes.
     pub(super) fn is_empty_inline(self) -> bool { self.display == Display::Inline }

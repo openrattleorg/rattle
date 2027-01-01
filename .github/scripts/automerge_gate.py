@@ -187,25 +187,15 @@ def says_something(run, repo):
             and run.get("conclusion") not in ("cancelled", "skipped"))
 
 
-def main_runs(page_of, repo, pages=5):
-    """Finished runs of main, newest first, read until one says something.
-
-    page_of(n) is page n of the finished runs. Pushes to main share one
-    group, so a push that is still waiting when the next one comes ends
-    cancelled; on a busy day one page can hold nothing else, and stopping
-    there would call main red though a finished run lies on the next page.
-    """
-    runs = []
-    for n in range(1, pages + 1):
-        got = page_of(n)
-        runs += got
-        if not got or any(says_something(r, repo) for r in got):
-            break
-    return runs
-
-
 # How many runs of main the bot reads the jobs of to find one with a verdict.
 VERDICT_READS = 6
+
+
+def verdict_of_run(run, jobs):
+    """`green`, `red`, or None when this run's jobs say nothing about the code."""
+    if not any(j.get("name") == "ci-ok" for j in jobs):
+        return "green" if run.get("conclusion") == "success" else "red"
+    return verdict(jobs)
 
 
 def verdict(jobs):
@@ -237,6 +227,36 @@ def verdict(jobs):
     return None if no_machine else "red"
 
 
+def main_runs(page_of, repo, jobs_of, pages=5):
+    """Finished runs of main, newest first, read until one has a verdict.
+
+    page_of(n) is page n of the finished runs. Pushes to main share one
+    group, so a push that is still waiting when the next one comes ends
+    cancelled; on a busy day one page can hold nothing else, and stopping
+    there would call main red though a finished run lies on the next page.
+    A failed run is not a verdict by itself: its Mac job may never have got a
+    machine. jobs_of(run_id) tells that apart, for at most VERDICT_READS runs.
+    """
+    runs = []
+    reads = 0
+    for n in range(1, pages + 1):
+        got = page_of(n)
+        runs += got
+        if not got:
+            break
+        for run in got:
+            if not says_something(run, repo):
+                continue
+            if reads == VERDICT_READS:
+                return runs
+            reads += 1
+            if verdict_of_run(run, jobs_of(run["id"])) is not None:
+                return runs
+        if reads == VERDICT_READS:
+            return runs
+    return runs
+
+
 def main_verdict(runs, repo, jobs_of):
     """(`green` or `red`, commit) of the newest run of main in this repo with a verdict, or (None, None).
 
@@ -257,10 +277,7 @@ def main_verdict(runs, repo, jobs_of):
         if reads == VERDICT_READS:
             break
         reads += 1
-        jobs = jobs_of(run["id"])
-        if not any(j.get("name") == "ci-ok" for j in jobs):
-            return ("green" if run.get("conclusion") == "success" else "red"), run.get("head_sha")
-        said = verdict(jobs)
+        said = verdict_of_run(run, jobs_of(run["id"]))
         if said is not None:
             return said, run.get("head_sha")
     return None, None

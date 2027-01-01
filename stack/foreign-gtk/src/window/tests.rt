@@ -1,7 +1,13 @@
 #![dialect(Rust)]
 
-use super::{place, valid_zoom};
+use super::{ACTIVE, Act, App, Error, Follow, Happened, MainLoop, Object, Program, Request, Response, Running, Shown, hotkey};
+use super::{focus_changed, minimum, place, primary_origin, run, side, valid_zoom};
+use super::gtk::{Api, Ptr, Rectangle};
 use super::request::{LINK_CLICKED, MAX_BODY, check_length, clicked};
+use std::cell::{Cell, RefCell};
+use std::ffi::{CString, c_int};
+use std::ptr::null_mut;
+use std::rc::Rc;
 
 #[test]
 fn a_redirect_or_script_navigation_is_not_a_click() {
@@ -25,6 +31,18 @@ fn a_place_is_brought_back_to_the_limit() {
     assert_eq!([place(75.9), place(-75.9)], [75, -75]);
 }
 
+/// Checks that GTK menu handlers are removed before their native widgets are destroyed.
+#[test]
+fn a_retired_menu_disconnects_before_destroy() {
+    super::native_menu::test_support::check_retired_menu();
+}
+
+/// Checks that a popup without a realized anchor is released.
+#[test]
+fn a_popup_without_an_anchor_is_released() {
+    super::native_menu::test_support::check_unanchored_popup();
+}
+
 /// Accepts only finite positive zoom factors for WebKitGTK.
 #[test]
 fn zoom_requires_a_finite_positive_factor() {
@@ -34,4 +52,179 @@ fn zoom_requires_a_finite_positive_factor() {
     for value in [0.1, 1.0, 10.0] {
         assert!(valid_zoom(value));
     }
+}
+
+/// Checks that a late callback releases an abandoned snapshot's Cairo surface.
+#[test]
+fn an_abandoned_snapshot_releases_its_surface() {
+    super::image::test_support::check_abandoned_snapshot();
+}
+
+/// Checks that the GTK offscreen host ends when its original view closes.
+#[test]
+fn an_offscreen_host_does_not_take_over_a_replacement() {
+    super::image::test_support::check_initial_window();
+}
+
+/// Returns a non-null stand-in for a borrowed GDK object.
+unsafe extern "C" fn display() -> Ptr { 1usize as Ptr }
+
+/// Returns a stand-in for a primary monitor whose origin differs on both axes.
+unsafe extern "C" fn monitor(_: Ptr) -> Ptr { 2usize as Ptr }
+
+/// Writes the primary monitor's root coordinates into GDK's result slot.
+unsafe extern "C" fn origin(_: Ptr, rect: *mut Rectangle) {
+    // SAFETY: primary_origin passes a writable rectangle.
+    unsafe { (*rect).x = 800; (*rect).y = -200; }
+}
+
+/// Adapts the result of a primary monitor query, including both missing-object cases.
+#[test]
+fn windows_use_the_primary_origin_or_the_root() {
+    let mut api = Api::stub();
+    api.monitor_geometry = origin;
+    api.primary_monitor = monitor;
+    assert_eq!(primary_origin(&api), (0, 0));
+    api.display = display;
+    assert_eq!(primary_origin(&api), (800, -200));
+
+    let mut api = Api::stub();
+    api.display = display;
+    api.monitor_geometry = origin;
+    assert_eq!(primary_origin(&api), (0, 0));
+}
+
+thread_local! {
+    static MOVED: Cell<Option<(usize, c_int, c_int)>> = const { Cell::new(None) };
+}
+
+/// Records which window GTK would move and its requested root coordinates.
+unsafe extern "C" fn record_move(window: Ptr, x: c_int, y: c_int) {
+    MOVED.set(Some((window as usize, x, y)));
+}
+
+/// A program that records window events and supplies no actions.
+#[derive(Default)]
+pub(super) struct Idle {
+    events: Rc<RefCell<Vec<(u64, Happened)>>>,
+}
+
+impl Program for Idle {
+    /// No page is opened by these tests.
+    fn serve(&mut self, _: u64, _: &Request<'_>) -> Response { unreachable!() }
+    /// Records the window event and its recipient.
+    fn happened(&mut self, number: u64, event: Happened) { self.events.borrow_mut().push((number, event)); }
+    /// Ignores a menu event.
+    fn chosen(&mut self, _: u64) {}
+    /// Ignores a shortcut event.
+    fn pressed(&mut self, _: u64) {}
+    /// Ignores a shortcut refusal.
+    fn refused(&mut self, _: u64, _: hotkey::Refusal) {}
+    /// Supplies no actions.
+    fn next(&mut self) -> Option<(u64, Act)> { None }
+}
+
+/// Makes a window record whose GTK handle is used only for comparisons.
+pub(super) fn shown(number: u64, handle: usize) -> Shown {
+    Shown {
+        number, window: handle as Ptr, view: null_mut(), layout: null_mut(), accelerators: null_mut(), visible: true, loaded: false, size: None, position: None,
+    }
+}
+
+/// Creates the adapter with stand-ins for GTK and the desktop program.
+pub(super) fn test_run(api: Api, windows: Vec<Shown>, program: Idle) -> Running {
+    let api: &'static Api = Box::leak(Box::new(api));
+    Running {
+        api, context: Object { api, ptr: null_mut() }, main_loop: MainLoop::new(api), url: CString::new("fixture:").unwrap(),
+        follow: |_, _| Follow::Refuse, program: RefCell::new(Box::new(program)), windows: RefCell::new(windows),
+        panels: RefCell::default(), menus: RefCell::default(), x11: false, offscreen: false, picture: Cell::new(None), first_view: Cell::new(None), shortcuts: RefCell::new(None), stopping: Cell::new(false), panic: Cell::new(None),
+    }
+}
+
+/// Checks the actual move request on X11 and its absence on Wayland.
+#[test]
+fn only_x11_requests_a_move_in_root_coordinates() {
+    let mut api = Api::stub();
+    api.display = display;
+    api.primary_monitor = monitor;
+    api.monitor_geometry = origin;
+    api.window_move = record_move;
+    let shown = shown(1, 3);
+    let mut running = test_run(api, vec![shown], Idle::default());
+    MOVED.set(None);
+    running.change(shown, &Act::Position(75.0, 80.0));
+    assert_eq!(MOVED.get(), None);
+    running.x11 = true;
+    running.change(shown, &Act::Position(75.0, 80.0));
+    assert_eq!(MOVED.get(), Some((3, 875, -120)));
+}
+
+/// Says which of the fixture windows has keyboard focus.
+unsafe extern "C" fn has_focus(window: Ptr) -> c_int { i32::from(window as usize == 4) }
+
+/// Checks that both native focus events go to the window whose focus changed.
+#[test]
+fn focus_events_go_to_the_window_that_changed() {
+    let mut api = Api::stub();
+    api.window_has_focus = has_focus;
+    let program = Idle::default();
+    let events = program.events.clone();
+    let parent = shown(12, 3);
+    let child = shown(34, 4);
+    ACTIVE.set(Some(Rc::new(test_run(api, vec![parent, child], program))));
+    // SAFETY: the stub stands in for GTK and identifies the two window handles by number only.
+    unsafe {
+        focus_changed(parent.window, null_mut(), null_mut());
+        focus_changed(child.window, null_mut(), null_mut());
+    }
+    ACTIVE.set(None);
+    assert_eq!(*events.borrow(), vec![(12, Happened::Blurred), (34, Happened::Focused)]);
+}
+
+/// Verifies the GTK thread restriction without loading any native libraries.
+#[test]
+fn gtk_run_refuses_a_worker_thread_before_startup() {
+    let result = std::thread::spawn(|| {
+        // The embedded nul makes startup stop before accessing any native API even under the planted fault.
+        let app = App { title: "Fixture", visible: true, scheme: "fixture\0", url: "fixture:", follow: |_, _| Follow::Refuse };
+        run(&app, Box::new(Idle::default()))
+    }).join().unwrap();
+    assert_eq!(result, Err(Error::NotMainThread));
+}
+
+/// Checks the size and the sentinel for an unspecified minimum side.
+#[test]
+fn window_sizes_use_whole_pixels_and_an_unset_minimum() {
+    assert_eq!([side(-1.0), side(75.9), side(20_000.0)], [1, 75, 16_384]);
+    assert_eq!([minimum(0.0), minimum(0.5), minimum(20_000.0)], [-1, 1, 16_384]);
+}
+
+/// Checks that the backend reserves only the requested modifier combinations and lock variants.
+#[test]
+fn shortcut_lock_variants_never_grab_unrelated_modifiers() {
+    super::shortcuts::test_support::check_lock_variants();
+}
+
+/// Checks that presses with another key or unrelated modifiers are ignored.
+#[test]
+fn x11_shortcuts_match_the_key_and_only_the_requested_modifiers() {
+    super::shortcuts::test_support::check_matching();
+}
+
+/// Checks that queued presses from closed windows or released registrations are discarded.
+#[test]
+fn x11_shortcuts_retire_pending_presses_by_owner() {
+    super::shortcuts::test_support::check_waiting();
+}
+
+/// Checks that a key held down while its chord changes hands does nothing for the new shortcut.
+#[test]
+fn x11_shortcuts_repeat_only_for_the_one_that_was_pressed() {
+    super::shortcuts::test_support::check_repeats();
+}
+
+/// Checks that GTK cannot call a retired chooser's handler during destruction.
+#[test]
+fn a_retired_panel_disconnects_before_destroy() {
+    super::panel::test_support::check_retired_panel();
 }

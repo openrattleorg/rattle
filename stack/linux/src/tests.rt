@@ -1,16 +1,21 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{Access, Mapping, Share, page_size};
-use std::ffi::c_int;
+use crate::{Access, Done, Mapping, Ring, Share, page_size};
+use std::ffi::{c_int, c_long};
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn fork() -> c_int;
     fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
+    fn pipe(ends: *mut c_int) -> c_int;
+    fn prctl(option: c_int, ...) -> c_int;
 }
 
 const SIGBUS: c_int = 7;
@@ -22,7 +27,9 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str, bytes: &[u8]) -> Scratch {
         let path = std::env::temp_dir().join(format!("linux-{}-{name}", std::process::id()));
-        fs::write(&path, bytes).unwrap();
+        // An earlier process with the same number may have left one.
+        let _ = fs::remove_file(&path);
+        OpenOptions::new().write(true).create_new(true).open(&path).unwrap().write_all(bytes).unwrap();
         Scratch(path)
     }
 
@@ -59,6 +66,7 @@ fn signal_of(work: impl FnOnce()) -> Option<c_int> {
         }
         let mut status = 0;
         assert_eq!(waitpid(child, &mut status, 0), child);
+        assert_eq!(status >> 8, 0, "the child said no");
         (status & 0x7f != 0).then_some(status & 0x7f)
     }
 }
@@ -215,7 +223,205 @@ fn dropping_a_mapping_gives_every_page_back() {
     assert_eq!(listed(at.wrapping_add(page)), Some((page, "---s".to_string())));
     drop(mapping);
     for index in 0..3 {
+        assert_eq!(listed(at.wrapping_add(index * page)), None);
         // SAFETY: the child only reads, and ends there if the page is gone.
         assert_eq!(signal_of(|| unsafe { at.wrapping_add(index * page).read_volatile(); }), Some(SIGSEGV));
     }
+}
+
+/// The answers of everything that is under way, by ticket.
+fn all(ring: &mut Ring) -> Vec<Done> {
+    let mut done = Vec::new();
+    while ring.under_way() > 0 {
+        done.push(ring.wait().unwrap());
+    }
+    done
+}
+
+/// A pipe's reading and writing end.
+fn pipe_ends() -> (Arc<File>, File) {
+    let mut ends = [0; 2];
+    // SAFETY: it fills in both numbers, and nothing else has these descriptors.
+    unsafe {
+        assert_eq!(pipe(ends.as_mut_ptr()), 0);
+        (Arc::new(File::from_raw_fd(ends[0])), File::from_raw_fd(ends[1]))
+    }
+}
+
+#[test]
+fn a_ring_reads_what_the_ordinary_calls_wrote_in_many_pieces() {
+    let content = pattern(100_003);
+    let scratch = Scratch::new("ring-read", &content);
+    let file = Arc::new(scratch.open());
+    let mut ring = Ring::new(4).unwrap();
+    let (mut asked, mut got) = (Vec::new(), vec![0u8; content.len()]);
+    let (mut next, mut left) = (0, content.len());
+    while left > 0 {
+        while next < content.len() {
+            let Ok(ticket) = ring.read(&file, next as u64, vec![0; 1000]) else { break };
+            asked.push((ticket, next));
+            next += 1000;
+        }
+        let done = ring.wait().unwrap();
+        let place = asked.iter().position(|(ticket, _)| *ticket == done.ticket).unwrap();
+        let (_, offset) = asked.swap_remove(place);
+        let count = done.result.unwrap();
+        assert_eq!((count, done.buffer.len()), (1000.min(content.len() - offset), 1000));
+        got[offset..offset + count].copy_from_slice(&done.buffer[..count]);
+        left -= count;
+    }
+    assert!(asked.is_empty() && got == content);
+    assert_eq!(ring.wait().unwrap_err().kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn a_ring_writes_what_the_ordinary_calls_read() {
+    let scratch = Scratch::new("ring-write", b"");
+    let file = Arc::new(scratch.open());
+    let mut ring = Ring::new(8).unwrap();
+    for index in 0..8 {
+        ring.write(&file, index * 500, vec![b'a' + index as u8; 500]).unwrap();
+    }
+    for done in all(&mut ring) {
+        assert_eq!((done.result.unwrap(), done.buffer.len()), (500, 500));
+    }
+    let synced = ring.fsync(&file).unwrap();
+    let done = ring.wait().unwrap();
+    assert_eq!((done.ticket, done.result.unwrap(), done.buffer.len()), (synced, 0, 0));
+    let wanted: Vec<u8> = (0..4000).map(|index| b'a' + (index / 500) as u8).collect();
+    assert_eq!(fs::read(&scratch.0).unwrap(), wanted);
+}
+
+#[test]
+fn an_error_of_linux_comes_with_the_answer_and_the_buffer() {
+    let scratch = Scratch::new("ring-error", b"12345");
+    let (file, closed) = (Arc::new(scratch.open()), Arc::new(File::open(&scratch.0).unwrap()));
+    let mut ring = Ring::new(2).unwrap();
+    let refused = ring.write(&closed, 0, b"no".to_vec()).unwrap();
+    let nowhere = ring.read(&file, u64::MAX, vec![7; 3]).unwrap();
+    let behind = ring.read(&file, 5, vec![7; 3]).unwrap();
+    for done in all(&mut ring) {
+        let code = done.result.map_err(|error| error.raw_os_error());
+        let wanted = [(refused, Err(Some(9)), b"no".to_vec()), (nowhere, Err(Some(22)), vec![7; 3]), (behind, Ok(0), vec![7; 3])];
+        assert!(wanted.contains(&(done.ticket, code, done.buffer)));
+    }
+}
+
+#[test]
+fn a_request_that_linux_cannot_read_holds_up_none_behind_it() {
+    let scratch = Scratch::new("ring-nonsense", b"12345");
+    let file = Arc::new(scratch.open());
+    let mut ring = Ring::new(4).unwrap();
+    let nonsense = ring.nonsense(&file);
+    let good = ring.read(&file, 0, vec![0; 5]).unwrap();
+    ring.submit().unwrap();
+    // `take` hands over nothing, so both are with Linux already.
+    let (start, mut answers) = (Instant::now(), Vec::new());
+    while answers.len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10), "an answer never came");
+        match ring.take() {
+            Some(done) => answers.push((done.ticket, done.result.map_err(|error| error.raw_os_error()))),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert!(answers.contains(&(nonsense, Err(Some(22)))) && answers.contains(&(good, Ok(5))));
+}
+
+#[test]
+fn a_full_ring_gives_the_buffer_back_and_takes_it_after_an_answer() {
+    let (empty, mut writer) = pipe_ends();
+    let mut ring = Ring::new(1).unwrap();
+    // Nothing is in the pipe, so these two wait.
+    ring.read(&empty, 0, vec![0; 1]).unwrap();
+    ring.read(&empty, 0, vec![0; 1]).unwrap();
+    assert_eq!(ring.read(&empty, 0, b"mine".to_vec()).unwrap_err(), b"mine");
+    assert!(ring.fsync(&empty).is_none() && ring.take().is_none());
+    assert_eq!(ring.under_way(), 2);
+    writer.write_all(b"x").unwrap();
+    assert_eq!(ring.wait().unwrap().buffer, b"x");
+    ring.read(&empty, 0, vec![0; 1]).unwrap();
+    writer.write_all(b"yz").unwrap();
+    let mut text: Vec<u8> = all(&mut ring).into_iter().flat_map(|done| done.buffer[..done.result.unwrap()].to_vec()).collect();
+    text.sort();
+    assert_eq!(text, b"yz");
+}
+
+/// Everything that is still in a pipe, once its writing end is closed.
+fn rest(reader: &File) -> Vec<u8> {
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut &*reader, &mut text).unwrap();
+    text
+}
+
+#[test]
+fn a_dropped_ring_cancels_what_waits_and_lets_go_of_the_files() {
+    let (empty, mut writer) = pipe_ends();
+    let mut ring = Ring::new(4).unwrap();
+    // As many as it holds, which is more than it submits at once.
+    for _ in 0..8 {
+        ring.read(&empty, 0, vec![0; 100]).unwrap();
+    }
+    ring.submit().unwrap();
+    assert_eq!(Arc::strong_count(&empty), 9);
+    // What a drop does first. The ring is still there, so a read that wasn't cancelled would take these bytes.
+    ring.close().unwrap();
+    assert_eq!(Arc::strong_count(&empty), 1);
+    writer.write_all(b"still here").unwrap();
+    drop(writer);
+    assert_eq!(rest(&empty), b"still here");
+    drop(ring);
+}
+
+#[test]
+fn a_dropped_ring_does_not_carry_out_what_was_never_submitted() {
+    let (reader, writer) = pipe_ends();
+    let writer = Arc::new(writer);
+    let mut ring = Ring::new(4).unwrap();
+    ring.write(&writer, 0, b"too late".to_vec()).unwrap();
+    drop(ring);
+    assert_eq!(Arc::strong_count(&writer), 1);
+    drop(writer);
+    assert_eq!(rest(&reader), b"");
+}
+
+/// Makes `io_uring_setup` fail with this error in this process from now on, as a container does.
+fn refuse_setup(error: u32) {
+    #[repr(C)]
+    struct Step {
+        code: u16,
+        yes: u8,
+        no: u8,
+        number: u32,
+    }
+    #[repr(C)]
+    struct Filter {
+        len: u16,
+        steps: *const Step,
+    }
+    // Load the call's number. If it is 425, answer with the error, else allow it.
+    let steps = [
+        Step { code: 0x20, yes: 0, no: 0, number: 0 },
+        Step { code: 0x15, yes: 0, no: 1, number: 425 },
+        Step { code: 0x06, yes: 0, no: 0, number: 0x5_0000 | error },
+        Step { code: 0x06, yes: 0, no: 0, number: 0x7fff_0000 },
+    ];
+    let filter = Filter { len: 4, steps: steps.as_ptr() };
+    // SAFETY: Linux copies the filter's steps during the call.
+    unsafe {
+        assert_eq!(prctl(38, 1 as c_long, 0 as c_long, 0 as c_long, 0 as c_long), 0);
+        assert_eq!(prctl(22, 2 as c_long, &raw const filter), 0);
+    }
+}
+
+#[test]
+fn a_system_without_io_uring_says_so() {
+    for error in [1, 38] {
+        assert_eq!(signal_of(|| {
+            refuse_setup(error);
+            let kind = Ring::new(4).err().map(|error| error.kind());
+            // SAFETY: the child ends here.
+            unsafe { _exit((kind != Some(ErrorKind::Unsupported)) as c_int) }
+        }), None);
+    }
+    assert_eq!(Ring::new(0).err().unwrap().kind(), ErrorKind::InvalidInput);
 }

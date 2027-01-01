@@ -330,7 +330,10 @@ impl<'a, 't> Scoper<'a, 't> {
             }
             if ops.qualified(*op).is_some_and(|it| it.refused.is_some()) {
                 let at = self.qualified.1 + (op.0 - QUALIFIED) as usize;
-                return Err(self.qualified.0[at].refused.take().expect("just seen"));
+                // (one refusal is kept for the operator, made where it was first looked up: it is told at this use)
+                let mut refused = self.qualified.0[at].refused.take().expect("just seen");
+                refused.span = parts.first().copied().unwrap_or(refused.span);
+                return Err(refused);
             }
             if let Head::Global(g, _) = fixity::Operators::info(&ops, *op).head {
                 self.refuse_a_bundle(g, parts.first().copied().unwrap_or(span))?;

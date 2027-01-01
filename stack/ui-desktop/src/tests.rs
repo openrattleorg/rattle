@@ -710,11 +710,19 @@ fn a_dot_before_an_extension_is_left_out_and_an_empty_one_is_no_extension() {
     assert_ne!(expected, dialog::OpenFile::new("opened"));
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn a_picture_that_cannot_be_taken_is_an_error() {
     let taken = std::thread::spawn(|| picture::<Counter>(&Config::new("Counter"), || 0)).join().unwrap();
-    let expected = if cfg!(target_os = "macos") { Error::NotMainThread } else { Error::Unsupported };
-    assert_eq!(taken, Err(expected));
+    assert_eq!(taken, Err(Error::Unsupported));
+}
+
+/// Checks that picture capture reports the main-thread requirement.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_picture_refuses_a_worker_thread() {
+    let taken = std::thread::spawn(|| picture::<Counter>(&Config::new("Counter"), || 0)).join().unwrap();
+    assert_eq!(taken, Err(Error::NotMainThread));
 }
 
 /// `picture.js` builds these two paths from the names it holds.
@@ -765,11 +773,19 @@ fn a_png_holds_every_row_with_its_check_sums() {
     assert_eq!(u16::from_be_bytes([data[0], data[1]]) % 31, 0);
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn an_offscreen_app_that_cannot_open_is_an_error() {
     let opened = std::thread::spawn(|| offscreen::Offscreen::open::<Counter>(&Config::new("Counter"), || 0).err());
-    let expected = if cfg!(target_os = "macos") { Error::NotMainThread } else { Error::Unsupported };
-    assert_eq!(opened.join().unwrap(), Some(expected));
+    assert_eq!(opened.join().unwrap(), Some(Error::Unsupported));
+}
+
+/// Checks that offscreen startup reports the main-thread requirement.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_offscreen_app_refuses_a_worker_thread() {
+    let opened = std::thread::spawn(|| offscreen::Offscreen::open::<Counter>(&Config::new("Counter"), || 0).err());
+    assert_eq!(opened.join().unwrap(), Some(Error::NotMainThread));
 }
 
 #[test]

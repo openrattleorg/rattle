@@ -91,7 +91,6 @@ impl Drop for Current {
 
 impl Window {
     /// The number the system's calls know it by.
-    #[cfg(target_os = "macos")]
     pub(crate) fn id(self) -> u64 {
         self.0
     }
@@ -335,6 +334,12 @@ impl Windows {
         windows.acts.push_back((first, Act::Bar(vec![Menu::edit(), Menu::window()])));
         windows.add(first, None, Box::new(config.clone()), host);
         windows
+    }
+
+    /// Identifies the initial page whose readiness controls offscreen rendering.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn first(&self) -> u64 {
+        self.open[0].window
     }
 
     fn add(&mut self, window: u64, opener: Option<u64>, config: Box<Config>, host: Host) {

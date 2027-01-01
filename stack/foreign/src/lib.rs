@@ -15,8 +15,8 @@
 //!
 //! The platform web views call back into `webview`, which asks its caller what to answer.
 //!
-//! On Linux there is only `program`, which calls nothing: a call to another library here would make every program that
-//! uses `crypto` need the system's C library. On any other system the crate is empty.
+//! On Linux this crate supplies `program` and shared panel types without native calls. The GTK implementation lives
+//! in `foreign_gtk` so programs using `crypto` can still link without the system's C library.
 
 #[cfg(any(windows, target_os = "macos"))]
 pub mod path;
@@ -32,8 +32,21 @@ pub mod gamekit;
 pub mod icloud;
 #[cfg(windows)]
 pub mod prng;
+pub mod panel_types;
 #[cfg(target_os = "macos")]
 pub mod panel;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub mod panel {
+    pub use crate::panel_types::*;
+
+    /// File panels are unavailable on this target.
+    pub fn show(_: u64, _: &Panel<'_>, _: Answer) -> Result<(), NotShown> {
+        Err(NotShown::Unsupported)
+    }
+
+    /// There is no native panel to dismiss on this target.
+    pub fn dismiss(_: u64) {}
+}
 #[cfg(target_os = "macos")]
 pub mod platform;
 #[cfg(target_os = "macos")]

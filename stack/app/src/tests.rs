@@ -627,13 +627,60 @@ fn serve_answers_for_this_machine_only() {
 }
 
 #[test]
+fn package_builder_options_keep_dash_prefixed_values_attached() {
+    assert_eq!(
+        run::option_with_value("--key-alias", std::ffi::OsStr::new("-shop")),
+        std::ffi::OsString::from("--key-alias=-shop"),
+    );
+    assert_eq!(
+        run::option_with_value("--keystore", std::ffi::OsStr::new("-release.p12")),
+        std::ffi::OsString::from("--keystore=-release.p12"),
+    );
+}
+
+#[test]
+fn android_builder_output_is_safe_when_its_name_starts_with_a_dash() {
+    let mut command = std::process::Command::new("python");
+    run::append_builder_output(&mut command, std::path::Path::new("-dist"));
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        vec![
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("-dist"),
+        ],
+    );
+}
+
+#[test]
 fn a_package_command_names_one_program() {
     let plain = Command::Package { program: "shop".into(), config: "app.json".into(), out: "dist".into(), sign: None, dmg: false };
     assert_eq!(parsed("package shop"), Ok(plain));
     let full = Command::Package { program: "shop".into(), config: "a.json".into(), out: "o".into(), sign: Some("Me".into()), dmg: true };
     assert_eq!(parsed("package --dmg --config a.json shop --sign Me --out o"), Ok(full));
+    let apk = Command::Apk {
+        program: "shop.wasm".into(), config: "app.json".into(), out: "dist".into(),
+        keystore: None, keystore_type: "PKCS12".into(), key_alias: None,
+        ks_pass_env: None, key_pass_env: None,
+    };
+    assert_eq!(parsed("package shop.wasm --apk"), Ok(apk));
+    let release = Command::Apk {
+        program: "shop.wasm".into(), config: "app.json".into(), out: "build".into(),
+        keystore: Some("release.jks".into()), keystore_type: "JKS".into(),
+        key_alias: Some("shop".into()), ks_pass_env: Some("STORE".into()),
+        key_pass_env: Some("KEY".into()),
+    };
+    assert_eq!(parsed(
+        "package shop.wasm --apk --out build --keystore release.jks --keystore-type JKS --key-alias shop --ks-pass-env STORE --key-pass-env KEY",
+    ), Ok(release));
     for refused in ["package", "package --dmg", "package a b", "package a --dmg --dmg", "package a --sign", "package a --out x --out y",
-                    "package a --icon i.png", "package a --config"] {
+                    "package a --icon i.png", "package a --config",
+                    "package shop.wasm --apk --keystore release.p12",
+                    "package shop.wasm --apk --keystore-type JKS",
+                    "package shop.wasm --apk --key-alias shop",
+                    "package shop.wasm --keystore release.p12",
+                    "package shop.wasm --apk --keystore release.p12 --key-alias shop --ks-pass-env STORE --key-pass-env KEY --sign Apple",
+                    "package shop.wasm --apk --keystore release.p12 --key-alias shop --ks-pass-env STORE --key-pass-env KEY --keystore-type BKS",
+                    ] {
         assert!(parsed(refused).is_err(), "{refused:?} was taken");
     }
 }
@@ -644,6 +691,45 @@ fn png(width: u32, height: u32) -> Vec<u8> {
 }
 
 const SHOP: &str = r#"{"name": "Shop & <Co>", "id": "com.example.shop", "version": "1.4.2"}"#;
+
+#[test]
+fn android_settings_leave_android_metadata_validation_to_the_builder() {
+    let text = SHOP.replace("com.example.shop", "com.my_shop");
+    let settings = package::config_android(&text).unwrap();
+    assert_eq!(settings.id, "com.my_shop");
+    assert!(package::config(&text).is_err());
+    for id in ["shop", "com.1shop", "com.Example", "com.my-shop", "com..shop", "com.shop."] {
+        let text = SHOP.replace("com.example.shop", id);
+        assert_eq!(package::config_android(&text).unwrap().id, id);
+    }
+    let too_long_id = format!("a.{}", "a".repeat(154));
+    let text = SHOP.replace("com.example.shop", &too_long_id);
+    assert_eq!(package::config_android(&text).unwrap().id, too_long_id);
+
+    let text = SHOP.replace("Shop & <Co>", "Shop/Android");
+    assert_eq!(package::config_android(&text).unwrap().name, "Shop/Android");
+    assert!(package::config(&text).is_err());
+
+    let text = SHOP.replace("Shop & <Co>", "bad\\u0085name");
+    assert_eq!(package::config_android(&text).unwrap().name, "bad\u{0085}name");
+    assert!(package::config(&text).is_err());
+
+    let text = SHOP.replace("1.4.2", "01.4.2");
+    assert_eq!(package::config_android(&text).unwrap().version, "01.4.2");
+    assert!(package::config(&text).is_err());
+}
+
+#[test]
+fn the_android_builder_is_found_above_the_working_directory() {
+    let root = folder("android-builder");
+    let script = root.join("stack/ui-web/android/build.py");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "pass").unwrap();
+    let start = root.join("projects/shop");
+    fs::create_dir_all(&start).unwrap();
+    assert_eq!(run::android_builder_from(&start), Some(script.clone()));
+    fs::remove_dir_all(&root).unwrap();
+}
 
 #[test]
 fn an_apps_settings_are_taken_whole_or_refused_with_the_key_at_fault() {
@@ -935,7 +1021,7 @@ fn the_completions_offer_just_what_the_command_line_takes() {
                 // A flag stands alone; the others take a value.
                 line.push_str(&format!(" {option}"));
                 if *value != complete::Value::Nothing {
-                    line.push_str(" 80");
+                    line.push_str(if *option == "--keystore-type" { " JKS" } else { " 80" });
                 }
             }
             assert_eq!(usage.matches("--").count(), here, "{usage}");
@@ -982,8 +1068,8 @@ fn bash_completes_commands_options_folders_and_shells() {
         ("bundle shop --", "--out|"),
         ("bundle --out show", "show room|"),
         ("package sh", "shop|show room|shot.txt|"),
-        ("package shop --", "--config|--out|--sign|--dmg|--deb|--rpm|--msi|"),
-        ("package shop --dmg --", "--config|--out|--sign|--dmg|--deb|--rpm|--msi|"),
+        ("package shop --", "--config|--out|--sign|--dmg|--deb|--rpm|--msi|--apk|--keystore|--keystore-type|--key-alias|--ks-pass-env|--key-pass-env|"),
+        ("package shop --dmg --", "--config|--out|--sign|--dmg|--deb|--rpm|--msi|--apk|--keystore|--keystore-type|--key-alias|--ks-pass-env|--key-pass-env|"),
         ("package --dmg sho", "shop|show room|shot.txt|"),
         ("package shop --config shot", "shot.txt|"),
         ("package shop --out show", "show room|"),
@@ -1019,8 +1105,8 @@ fn zsh_is_asked_for_the_right_words() {
         ("new ''", "new\n2\n1:name: \n"),
         ("serve ''", "serve\n2\n--port[the port to listen on]:port: \n1:folder:_files -/\n"),
         ("bundle --out ''", "bundle\n3\n--out[the folder to write]:folder:_files -/\n1:folder:_files -/\n"),
-        ("package ''", "package\n2\n--config[the settings file]:file:_files\n--out[the folder to write]:folder:_files -/\n--sign[the identity to sign with]:identity: \n--dmg[also write a disk image]\n--deb[make a package for Debian and Ubuntu instead]\n--rpm[make a package for Fedora and openSUSE instead]\n--msi[make a package for Windows instead]\n1:file:_files\n"),
-        ("package --dmg ''", "package\n3\n--config[the settings file]:file:_files\n--out[the folder to write]:folder:_files -/\n--sign[the identity to sign with]:identity: \n--dmg[also write a disk image]\n--deb[make a package for Debian and Ubuntu instead]\n--rpm[make a package for Fedora and openSUSE instead]\n--msi[make a package for Windows instead]\n1:file:_files\n"),
+        ("package ''", "package\n2\n--config[the settings file]:file:_files\n--out[the folder to write]:folder:_files -/\n--sign[the identity to sign with]:identity: \n--dmg[also write a disk image]\n--deb[make a package for Debian and Ubuntu instead]\n--rpm[make a package for Fedora and openSUSE instead]\n--msi[make a package for Windows instead]\n--apk[make a package for Android instead]\n--keystore[the keystore for release signing]:file:_files\n--keystore-type[the keystore format JKS or PKCS12]:type: \n--key-alias[the release key alias]:alias: \n--ks-pass-env[the keystore password environment variable]:name: \n--key-pass-env[the key password environment variable]:name: \n1:file:_files\n"),
+        ("package --dmg ''", "package\n3\n--config[the settings file]:file:_files\n--out[the folder to write]:folder:_files -/\n--sign[the identity to sign with]:identity: \n--dmg[also write a disk image]\n--deb[make a package for Debian and Ubuntu instead]\n--rpm[make a package for Fedora and openSUSE instead]\n--msi[make a package for Windows instead]\n--apk[make a package for Android instead]\n--keystore[the keystore for release signing]:file:_files\n--keystore-type[the keystore format JKS or PKCS12]:type: \n--key-alias[the release key alias]:alias: \n--ks-pass-env[the keystore password environment variable]:name: \n--key-pass-env[the key password environment variable]:name: \n1:file:_files\n"),
         ("completions ''", "completions\n2\n1:shell:(bash zsh fish)\n"),
         ("doctor ''", ""),
         ("help ''", ""),
@@ -1046,8 +1132,8 @@ fn fish_offers_commands_options_folders_and_shells() {
         ("serve --", "--port"),
         ("bundle --", "--out"),
         ("bundle sh", "shop/|show room/"),
-        ("package --", "--config|--out|--sign|--dmg|--deb|--rpm|--msi"),
-        ("package shop --dmg --", "--config|--out|--sign|--dmg|--deb|--rpm|--msi"),
+        ("package --", "--config|--out|--sign|--dmg|--deb|--rpm|--msi|--apk|--keystore|--keystore-type|--key-alias|--ks-pass-env|--key-pass-env"),
+        ("package shop --dmg --", "--config|--out|--sign|--dmg|--deb|--rpm|--msi|--apk|--keystore|--keystore-type|--key-alias|--ks-pass-env|--key-pass-env"),
         ("package sh", "shop/|show room/|shot.txt"),
         ("completions ", "bash|zsh|fish"),
         ("completions z", "zsh"),

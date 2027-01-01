@@ -7,6 +7,7 @@ use ui::diff::Path;
 use ui::element::{Element, Node};
 
 mod flex;
+mod grid;
 mod selectors;
 mod sheet;
 mod style;
@@ -303,8 +304,10 @@ fn unsupported_markup(root: &Element) -> Option<(Path, &str)> {
 /// Holds a visible node's computed style, children and intrinsic sizes.
 struct Prepared<'a> {
     style: Style<'a>,
-    flex_item: bool,
+    /// Whether a flex or grid container places the box.
+    arranged: bool,
     children: Vec<(usize, usize)>,
+    /// The min-content and max-content sizes coincide for the textless boxes we can measure.
     intrinsic: [Option<i64>; 2],
 }
 
@@ -332,11 +335,11 @@ impl<'a> Walk<'a> {
         };
         let visit = Visit { node, first: parent.map_or(true, |p| p.2), last: parent.map_or(true, |p| p.3) };
         let inherited = parent.map(|p| tree[p.0].style);
-        let flex_item = inherited.is_some_and(|style| style.is_flex());
-        let style = Style::read(visit, path, inherited, cascade, flex_item, refused)?;
+        let arranged = inherited.is_some_and(|style| style.arranges());
+        let style = Style::read(visit, path, inherited, cascade, arranged, refused)?;
         let index = tree.len();
         if let Some((parent, slot, _, _)) = parent { tree[parent].children.push((slot, index)); }
-        tree.push(Prepared { style, flex_item, children: Vec::new(), intrinsic: [Some(0); 2] });
+        tree.push(Prepared { style, arranged, children: Vec::new(), intrinsic: [Some(0); 2] });
         let first = node.children().iter().position(|child| matches!(child, Element::Node(_))).unwrap_or(0);
         let last = node.children().iter().rposition(|child| matches!(child, Element::Node(_))).unwrap_or(0);
         cascade.ancestors.push(visit);
@@ -403,12 +406,18 @@ impl Prepared<'_> {
 fn measure(tree: &mut [Prepared<'_>]) {
     for index in (0..tree.len()).rev() {
         let mut size = [Some(0i64); 2];
-        if tree[index].style.is_flex() && !tree[index].children.is_empty() {
-            // A nested flexible container needs definite contributions from
+        let style = tree[index].style;
+        if style.arranges() && tree[index].children.is_empty() {
+            // The written tracks of a grid take room without items too.
+            for axis in 0..2 {
+                if style.is_grid() && !style.grid.is_bare(axis) { size[axis] = None; }
+            }
+        } else if style.arranges() {
+            // A nested flex or grid container needs definite contributions from
             // its own styles before its parent's line can use its intrinsic size.
             size = [None; 2];
         } else {
-            let parent_is_item = tree[index].flex_item;
+            let parent_is_item = tree[index].arranged;
             let mut trailing = 0i64;
             for &(_, child) in &tree[index].children {
                 let child = &tree[child];
@@ -467,8 +476,9 @@ impl Frame {
                 return Some((rect, rect, Some(Px(0)), [0, 0], [0, 0]));
             }
             let border = style.border();
-            let [top, right, bottom, left] = style.padding_at(area.width)?.map(|side| side + border);
-            let [_, end, _, start] = style.margins_at(area.width)?;
+            let within = placement.map_or(area.width, |item| item.within);
+            let [top, right, bottom, left] = style.padding_at(within)?.map(|side| side + border);
+            let [_, end, _, start] = style.margins_at(within)?;
             let horizontal = area.width.0 as i64 - start.unwrap_or(0) - end.unwrap_or(0) - left - right;
             let (width, height, height_bounds) = if let Some(item) = placement {
                 (item.size[0], Some(size(item.size[1])?), [0, MAX as i64])
@@ -506,13 +516,18 @@ impl Frame {
             }
             return None;
         };
-        let plan = if style.is_flex() {
-            match flex::Plan::make(&tree[index], tree, content.width, height, height_bounds) {
+        let plan = if style.arranges() {
+            let made = if style.is_grid() {
+                grid::plan(&tree[index], tree, content.width, height, height_bounds)
+            } else {
+                flex::Plan::make(&tree[index], tree, content.width, height, height_bounds)
+            };
+            match made {
                 Ok(plan) => { height = size(plan.height); Some(plan) }
                 Err((slot, message)) => {
                     let mut at = path.to_vec();
                     if let Some(slot) = slot { at.push(slot); }
-                    refused.add(Kind::Declaration, Some(&at), "flex", message);
+                    refused.add(Kind::Declaration, Some(&at), if style.is_grid() { "grid" } else { "flex" }, message);
                     return None;
                 }
             }
@@ -532,7 +547,7 @@ impl Frame {
         found.entries.push(Entry { parent, slot, children: Vec::new(), border, content, _paint: style.paint });
         Some(Self { index, id, next: 0, children_height: 0, height, height_bounds, block_inset,
                     trailing_margin: 0, adjoining_margin,
-                    collapse_children: placement.is_none() && !style.is_flex(), plan })
+                    collapse_children: placement.is_none() && !style.arranges(), plan })
     }
 }
 
@@ -553,7 +568,7 @@ pub fn layout<'a>(page: &Page<'a>) -> Result<Layout<'a>, Refused> {
 
     let mut tree = collect(page, &mut refused);
     if !refused.diagnostics.is_empty() { return Err(refused); }
-    if tree.iter().any(|node: &Prepared<'_>| node.style.is_flex()) { measure(&mut tree); }
+    if tree.iter().any(|node: &Prepared<'_>| node.style.arranges()) { measure(&mut tree); }
     let mut found = Layout::default();
     if tree.is_empty() { return Ok(found); }
 

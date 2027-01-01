@@ -407,6 +407,52 @@ fn a_certificate_that_does_not_verify_is_refused_before_anything_is_sent() {
 }
 
 #[test]
+fn a_token_signs_in_over_tls_and_every_connection_gets_a_new_one() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let made = Arc::new(AtomicU32::new(0));
+    let count = made.clone();
+    let make = move || Ok(format!("token-{}", count.fetch_add(1, Ordering::SeqCst)));
+    for n in 0..2 {
+        let pki = Pki::new();
+        let roots = pki.roots();
+        let fake = serve(pki, move |p| {
+            p.startup();
+            p.send(&auth(3, &[]));
+            assert_eq!(p.msg(), (b'p', cstr(&format!("token-{n}"))));
+            p.send(&auth(0, &[]));
+            p.send(&ready(b'I'));
+            assert_eq!(p.msg().0, b'X');
+        });
+        let config = Config::new("127.0.0.1", fake.port, "alice").tls(roots).token(make.clone());
+        Connection::connect(&config, &options()).unwrap().close().unwrap();
+        fake.finish();
+    }
+    assert_eq!(made.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn no_token_is_made_for_a_server_whose_certificate_is_refused() {
+    let fake = serve_refused(Pki::new());
+    let config = Config::new("127.0.0.1", fake.port, "alice").tls(Arc::new(Roots::new())).token(|| panic!("no token was wanted"));
+    refused_with(Connection::connect(&config, &options()), AlertDescription::UnknownCa);
+    fake.finish();
+}
+
+#[test]
+fn a_password_is_not_sent_in_clear_text_inside_tls_either() {
+    let pki = Pki::new();
+    let roots = pki.roots();
+    let fake = serve(pki, |p| {
+        p.startup();
+        p.send(&auth(3, &[]));
+        assert!(p.closed());
+    });
+    let result = Connection::connect(&fake.config().password("pencil").tls(roots), &options());
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{:?}", result.err());
+    fake.finish();
+}
+
+#[test]
 fn a_name_that_no_certificate_can_be_for_is_refused_before_connecting() {
     // Nothing listens on port 1: a refused call must not even try.
     for host in ["", "a b", "x\0y"] {
@@ -559,6 +605,8 @@ fn the_debug_form_shows_the_tls_settings_and_no_password() {
     let text = format!("{config:?}");
     assert!(text.contains("Tls { roots: 1, server_name: None, direct: false, require_channel_binding: false }"), "{text}");
     assert!(!text.contains("pencil"));
+    let text = format!("{:?}", config.token(|| Ok("secret-token".into())));
+    assert!(text.contains("token: Some") && !text.contains("secret-token"), "{text}");
 }
 
 // ---- channel binding ----

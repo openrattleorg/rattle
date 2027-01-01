@@ -15,10 +15,13 @@ because `crypto` uses that one: a program with this crate needs the system's C l
 
 The first call to `run` loads WebKitGTK and GTK with `dlopen`. It returns `NoFramework` if they are not installed or older than
 2.40, `NoDisplay` if GTK cannot open a display, and `NoSandbox` if WebKitGTK's sandbox is switched off. The view keeps
-nothing after the program ends. A shortcut for the whole system is refused with `Refusal::Failed`: there are none on
-Linux yet. Child windows share the run's WebKit context and have their own app state, assets and appearance.
-Menus, file panels and offscreen rendering are pending.
+nothing after the program ends. Global shortcuts use XCB on the default X screen. The GTK backend returns
+`Refusal::Failed` for a shortcut request outside an X11 window run. Child windows share the run's WebKit context and have their own app state, assets and appearance.
+The `panel` module presents native open, save and folder choosers. GTK draws menu bars and context menus and handles their accelerators.
 
-The unit tests cover the limit of a request's body and what counts as a clicked link. `stack/ui-desktop/test.py` tests a
+`picture` takes WebKit snapshots through Cairo. `offscreen::Offscreen` draws a live web view into memory and accepts
+pointer and keyboard input. Both require an X11 or Wayland connection.
+
+The unit tests cover the request body limit, link clicks and X11 shortcut matching. `stack/ui-desktop/test.py` tests a
 real window, with its start, input and end. Nothing here is proved. The crate is for Linux only: a build
 of `ui-desktop` for another system leaves it out.

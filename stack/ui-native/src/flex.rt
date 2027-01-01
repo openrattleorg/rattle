@@ -28,19 +28,19 @@ impl Basis {
 
 /// The supported positions and distributions of free space.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Align { Start, End, FlexStart, FlexEnd, Center, Stretch, Between, Around, Evenly }
+pub(super) enum Align { Start, End, FlexStart, FlexEnd, Center, Stretch, Between, Around, Evenly }
 
 impl Align {
     /// Parses the alignment values supported in the given axis.
-    fn parse(text: &str, justify: bool) -> Option<Self> {
+    pub(super) fn parse(text: &str, justify: bool) -> Option<Self> {
         match text {
             "start" => Some(Self::Start),
             "end" => Some(Self::End),
             "flex-start" => Some(Self::FlexStart),
             "flex-end" => Some(Self::FlexEnd),
             "center" => Some(Self::Center),
-            // Flexible lengths already fill the line, so nothing stretches along it.
-            "normal" | "stretch" => Some(if justify { Self::FlexStart } else { Self::Stretch }),
+            // Flexible lengths already fill the line, so along it this is the edge where the axis begins.
+            "normal" | "stretch" => Some(Self::Stretch),
             "space-between" if justify => Some(Self::Between),
             "space-around" if justify => Some(Self::Around),
             "space-evenly" if justify => Some(Self::Evenly),
@@ -51,7 +51,7 @@ impl Align {
     /// Says which edge of a possibly reversed axis is meant. `start` is always the left or upper edge, and
     /// `flex-start` the one where the axis begins. As in Chrome, the distributions with space at both ends
     /// become `start` if there is none, while `space-between` stays where the axis begins.
-    fn along(self, reversed: bool, space: i64) -> Self {
+    pub(super) fn along(self, reversed: bool, space: i64) -> Self {
         let surrounds = matches!(self, Self::Around | Self::Evenly);
         match if surrounds && space < 0 { Self::Start } else { self } {
             Self::Start if reversed => Self::FlexEnd,
@@ -63,7 +63,7 @@ impl Align {
     }
 
     /// Computes the offset from the edge where the axis begins, for the result of `along`.
-    fn offset(self, space: i64, index: i64, count: i64) -> i64 {
+    pub(super) fn offset(self, space: i64, index: i64, count: i64) -> i64 {
         match self {
             Self::FlexEnd => space,
             Self::Center => space / 2,
@@ -77,7 +77,7 @@ impl Align {
 
 /// The alignment of wrapped lines in the cross axis.
 #[derive(Clone, Copy)]
-struct ContentAlign { align: Align, safe: bool, normal: bool }
+pub(super) struct ContentAlign { align: Align, safe: bool, normal: bool }
 
 impl ContentAlign {
     /// Parses the line distributions and positional alignments.
@@ -96,6 +96,9 @@ impl ContentAlign {
         };
         Some(Self { align, safe: first == "safe", normal: first == "normal" })
     }
+
+    /// Gets the alignment for this free space. A safe one never loses content at the start.
+    pub(super) fn at(self, free: i64) -> Align { if self.safe && free < 0 { Align::Start } else { self.align } }
 }
 
 /// The CSS properties that participate in flex layout.
@@ -125,24 +128,24 @@ pub(super) struct Properties {
     direction: (usize, bool),
     /// Whether there may be several lines, and whether they follow each other backwards.
     wrap: (bool, bool),
-    order: i32,
+    pub(super) order: i32,
     grow: i64,
     shrink: i64,
     basis: Basis,
-    gap: [Length; 2],
-    align: Align,
-    item_align: Option<Align>,
-    justify: Align,
-    content_align: ContentAlign,
+    pub(super) gap: [Length; 2],
+    pub(super) align: Align,
+    pub(super) item_align: Option<Align>,
+    pub(super) justify: Align,
+    pub(super) content_align: ContentAlign,
     min: [Option<Length>; 2],
-    max: [Option<Length>; 2],
+    pub(super) max: [Option<Length>; 2],
 }
 
 impl Default for Properties {
     fn default() -> Self {
         Self { direction: (0, false), wrap: (false, false), order: 0,
                grow: 0, shrink: ONE, basis: Basis::Auto, gap: [Length::default(); 2],
-               align: Align::Stretch, item_align: None, justify: Align::FlexStart,
+               align: Align::Stretch, item_align: None, justify: Align::Stretch,
                content_align: ContentAlign { align: Align::Stretch, safe: false, normal: true }, min: [None; 2], max: [None; 2] }
     }
 }
@@ -383,14 +386,16 @@ impl Properties {
     }
 }
 
-/// The content size and border offset of a placed item.
+/// The content size and border offset of an item that a flex or grid container placed.
 #[derive(Clone, Copy)]
 pub(super) struct Placement {
     pub(super) pos: [i64; 2],
     pub(super) size: [i64; 2],
+    /// The width that percentages of its padding and margins refer to.
+    pub(super) within: Px,
 }
 
-/// The placed children and content height of one flex container.
+/// The placed children and content height of one flex or grid container.
 pub(super) struct Plan {
     pub(super) children: Vec<Placement>,
     pub(super) height: i64,
@@ -491,7 +496,7 @@ fn distribute(items: &mut [Item], room: i64) -> Option<()> {
     Some(())
 }
 
-type PlanError = (Option<usize>, &'static str);
+pub(super) type PlanError = (Option<usize>, &'static str);
 
 /// A consecutive run of items and its used cross size.
 struct Line {
@@ -587,7 +592,7 @@ fn place_line(items: &mut [Item], slots: &[(usize, usize)], props: Properties,
             cross_start.unwrap_or(share)
         };
         let [start, end] = item.margin[main].map(|side| side.unwrap_or(share));
-        let mut child = Placement { pos: [0; 2], size: [0; 2] };
+        let mut child = Placement { pos: [0; 2], size: [0; 2], within: Px::default() };
         child.size[main] = item.target;
         child.size[cross] = cross_content;
         child.pos[main] = starts_at + start + justify.offset(free, index as i64, count);
@@ -655,7 +660,7 @@ impl Plan {
         let main_size = if let Some(main_size) = definite_main { main_size } else {
             let natural_main = items.iter().map(|item: &Item| item.hypothetical(main)).sum::<i64>()
                 + gap * items.len().saturating_sub(1) as i64;
-            if wrap && items.len() > 1 && natural_main > height_bounds[1] && height_bounds[1] < MAX as i64 {
+            if wrap && items.len() > 1 && natural_main > height_bounds[1] {
                 return Err((None, "wrapping a column with auto height limited by max-height"));
             }
             natural_main.clamp(height_bounds[0], height_bounds[1])
@@ -685,8 +690,7 @@ impl Plan {
         let mut free = 0;
         if wrap {
             free = cross_size - natural_cross;
-            let content = if props.content_align.safe && free < 0 { Align::Start } else { props.content_align.align };
-            align = content.along(cross_reversed, free);
+            align = props.content_align.at(free).along(cross_reversed, free);
             free = align_lines(&mut lines, align, free, definite_cross.is_some())?;
         } else {
             // The lone line fills the definite cross size or the clamped auto cross size.
@@ -703,12 +707,12 @@ impl Plan {
             start = line.end;
         }
         // Back to the order of the document, and to distances from the left and upper edges.
-        let mut children = vec![Placement { pos: [0; 2], size: [0; 2] }; placed.len()];
+        let mut children = vec![Placement { pos: [0; 2], size: [0; 2], within: width }; placed.len()];
         for ((mut child, item), at) in placed.into_iter().zip(&items).zip(sequence) {
             for (axis, whole, reversed) in [(main, main_size, main_reversed), (cross, cross_size, cross_reversed)] {
                 if reversed { child.pos[axis] = whole - child.pos[axis] - child.size[axis] - item.inset[axis]; }
             }
-            children[at] = child;
+            children[at] = Placement { within: width, ..child };
         }
         let height = if main == 1 { main_size } else { cross_size };
         size(height).ok_or((None, "flex height outside the layout range"))?;

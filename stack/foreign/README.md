@@ -20,9 +20,9 @@ in `test.sh`, uses no other crate, and has no dependency.
 | `icloud` (macOS only) | `signed_in()`, `container(id)`, `coordinated(path, access, work)`, `uploaded(path)` | The files that a program keeps in iCloud: whether somebody is signed in, where the folder is, reading and writing in turn with the system, and whether it has sent a file. Without the entitlement there is no container |
 | `gamekit` (macOS only) | `serving(work)`, `local(patience)`, `submit`, `board`, `achievements`, `known_achievements`, `report`, `proof` | Game Center for whoever is signed in to it on this Mac. Each call waits for GameKit's answer, at most `patience`, and is refused on the main thread, where GameKit gives it; `serving` keeps that thread free in a program without a window. To be called only by a program with the entitlement: `local` tells GameKit that a game has started, which may greet the player on the screen |
 
-On Linux only `program` is there. The window itself is in [`foreign-gtk`](../foreign-gtk/README.md): Rattle links every
+On Linux this crate supplies `program` and shared panel types. The window and GTK panels are in [`foreign-gtk`](../foreign-gtk/README.md): Rattle links every
 function of a crate, so a `dlopen` here would make each program that uses `crypto` need the system's C library.
-On any other system the crate is empty.
+Other systems without a panel backend supply an `Unsupported` result from `panel::show`.
 
 `ProcessPrng` is declared with `#[link(name = "bcryptprimitives", kind = "raw-dylib")]`, so the compiler writes the import
 itself: no import library, no build script, no dependency. It is what Rust's own `std` takes its random keys from.
@@ -62,4 +62,4 @@ and a copy of the test program, signed for this Mac alone with three entitlement
 iCloud itself was never used: that needs an app of a developer account. Nor was Game Center. `gamekit` opens GameKit
 and compares the types of the methods and properties that it calls with those that macOS has; an object of the tests' own
 plays the answers, and a test that needs the main thread runs in a process of its own.
-On Linux the crate has no function, so its test binary has no tests. Nothing here is proved.
+On Linux the crate makes no native calls and its test binary has no tests. Nothing here is proved.

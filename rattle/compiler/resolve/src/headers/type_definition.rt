@@ -803,6 +803,7 @@ impl<'a> Variants<'a> {
         extent_of(definitions.items(), definitions.krate(), self.table.table(), ty, held)
     }
 
+    /// Returns the size in bytes of `ty`, or `None` when its extent is not known.
     fn size_of(&self, ty: Ty, held: &mut SimpleTypes) -> Option<u64> {
         Some(self.extent_of(ty, held)?.size)
     }
@@ -843,6 +844,8 @@ impl<'a> Variants<'a> {
         self.table.add(Head::Named(id), &[], &[ty, unit, count])
     }
 
+    /// Returns the visibility within which a type or variant is considered complete. A
+    /// `#[non_exhaustive]` attribute limits this to the defining crate; otherwise it is public.
     fn complete_in(&self, attributes: Attributes<'_>) -> Visibility {
         if is_non_exhaustive(attributes) {
             Visibility::Within(self.scope.definitions().names().root())
@@ -851,6 +854,7 @@ impl<'a> Variants<'a> {
         }
     }
 
+    /// Resolves a field's written type in scope and interns it, returning its `Ty`.
     fn field_type(&mut self, types: &mut Inference, written: syntax::Type<'a>) -> Outcome<Ty>
         requires { IsReady self.old.scope types.old }
         ensures keeps { Declares self.old.scope self.new.scope types.old types.new }
@@ -863,6 +867,7 @@ impl<'a> Variants<'a> {
         Ok(intern(types, ty, &mut self.table))
     }
 
+    /// Marks the variant at `marked` as the default when the index is in bounds.
     fn mark_default(&mut self, marked: Option<usize>)
         requires { HasVariants self.old.table.table self.old.variants }
         ensures keeps { Stays self.old.scope self.new.scope }
@@ -877,6 +882,8 @@ impl<'a> Variants<'a> {
         }
     }
 
+    /// Resolves a field's written visibility. Enum fields are always public, and any explicit
+    /// visibility on an enum field is rejected. Returns `None` when the visibility is invalid.
     fn visibility(&self, written: syntax::Visibility<'_>, is_in_enum: bool) -> Option<Visibility> {
         match written {
             syntax::Visibility::Private if is_in_enum => Some(Visibility::Public),
@@ -891,6 +898,8 @@ impl<'a> Variants<'a> {
     }
 }
 
+/// Returns the name for a field, using its written name or its tuple position, and rejects
+/// a name already used by an earlier field.
 fn field_name(
     written: Option<syntax::Ident<'_>>,
     position: u32,
@@ -907,6 +916,8 @@ fn field_name(
     Ok(name)
 }
 
+/// Appends a field to `fields`. The proof contract preserves that all field types remain in the
+/// same table when the existing fields and the new field's type are in that table.
 fn push_field(field: Field, fields: &mut Vec<Field>)
     ensures {
         (table : _)

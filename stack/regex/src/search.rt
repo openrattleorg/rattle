@@ -9,10 +9,26 @@
 //! That bounds the work for each character by the number of steps.
 //! It also ends a way that comes back to a step without having read anything.
 
+use crate::parser::Place;
 use crate::program::{Program, Step};
 
 /// The place of a group that a way hasn't passed.
 pub(crate) const NOWHERE: usize = usize::MAX;
+
+/// Whether the byte `at` of the text is such a place. All that matters here is ASCII, so bytes are enough.
+fn is_at(place: Place, text: &[u8], at: usize) -> bool {
+    let before = if at == 0 { None } else { Some(text[at - 1]) };
+    let after = text.get(at).copied();
+    let word = |byte: Option<u8>| byte.is_some_and(|byte: u8| byte.is_ascii_alphanumeric() || byte == b'_');
+    match place {
+        Place::Start => before.is_none(),
+        Place::End => after.is_none(),
+        Place::LineStart => before.is_none() || before == Some(b'\n'),
+        Place::LineEnd => after.is_none() || after == Some(b'\n'),
+        Place::Border => word(before) != word(after),
+        Place::NoBorder => word(before) == word(after),
+    }
+}
 
 /// The ways that are at one place in the text, the preferred ones first.
 #[derive(Debug)]
@@ -63,7 +79,7 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// Adds every way from a step on that gets to a character or to the end of the pattern without reading.
-    fn follow(&mut self, ways: &mut Ways, step: usize, at: usize, end: usize) {
+    fn follow(&mut self, ways: &mut Ways, step: usize, text: &str, at: usize) {
         self.waiting.push(Task::Step(step));
         while let Some(task) = self.waiting.pop() {
             self.work += 1;
@@ -83,9 +99,11 @@ impl Walk<'_> {
                     ways.list.push(step);
                     ways.places.extend_from_slice(&self.places);
                 }
-                Step::Start if at == 0 => self.waiting.push(Task::Step(step + 1)),
-                Step::End if at == end => self.waiting.push(Task::Step(step + 1)),
-                Step::Start | Step::End => {}
+                Step::At(place) => {
+                    if is_at(place, text.as_bytes(), at) {
+                        self.waiting.push(Task::Step(step + 1));
+                    }
+                }
                 Step::Keep(number) => {
                     if number < self.places.len() {
                         self.waiting.push(Task::Restore(number, self.places[number]));
@@ -142,11 +160,19 @@ impl<'a> Search<'a> {
         let mut at = from;
         let mut rest = text[from..].chars();
         loop {
+            // Without a way there is nothing to do up to a character that a match can start with.
+            if let Some(first) = program.first && found.is_none() && now.list.is_empty() {
+                let bytes = &text.as_bytes()[at..];
+                at += bytes.iter().position(|&byte: &u8| byte >= 128 || first >> byte & 1 == 1).unwrap_or(bytes.len());
+                rest = text[at..].chars();
+                // What a way didn't get past at the place before, such as a border, says nothing about this one.
+                now.clear();
+            }
             // A match may start here too, unless there is one that starts earlier.
             if found.is_none() {
                 walk.places.fill(NOWHERE);
                 walk.places[0] = at;
-                walk.follow(now, 0, at, text.len());
+                walk.follow(now, 0, text, at);
             }
             let next = rest.next();
             let after = at + next.map_or(0, char::len_utf8);
@@ -157,7 +183,7 @@ impl<'a> Search<'a> {
                     Step::One(set) => {
                         if next.is_some_and(|next: char| program.sets[set].has(next)) {
                             walk.places.copy_from_slice(places);
-                            walk.follow(then, step + 1, after, text.len());
+                            walk.follow(then, step + 1, text, after);
                         }
                     }
                     _ => {

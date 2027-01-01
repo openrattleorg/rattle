@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+//! `run_transaction` against the scripted fake server of `tests.rs`. The
+//! answers are those of PostgreSQL, of Aurora DSQL, and of the proxy in front
+//! of Spanner: a transaction that met another one fails with `40001`.
+
+use super::{connect, fixed_nonce, no_randomness, Fake, Peer};
+use crate::error::{Error, ServerError};
+use crate::message::TxStatus;
+use crate::retry::pause;
+use crate::{Connection, Transaction};
+use std::time::Duration;
+
+const UPDATE: &str = "UPDATE accounts SET balance = balance - $1 WHERE id = $2";
+
+/// The next statement must be `sql`; it works, and the session is then in `status`.
+fn expect(p: &mut Peer, sql: &str, tag: &str, status: u8) {
+    assert_eq!(p.query().0, sql);
+    p.answer(&[], &[], tag, status);
+}
+
+/// The next statement must be `sql`; it fails with `code`.
+fn refuse(p: &mut Peer, sql: &str, code: &str, status: u8) {
+    assert_eq!(p.query().0, sql);
+    p.fail(code, "the transaction was aborted", status);
+}
+
+fn pay(tx: &mut Transaction<'_>) -> Result<u64, Error> {
+    tx.execute(UPDATE, &[&50, &1])
+}
+
+fn sqlstate<T: std::fmt::Debug>(result: Result<T, Error>) -> String {
+    match result {
+        Err(Error::Server(e)) => e.sqlstate,
+        other => panic!("not a server error: {other:?}"),
+    }
+}
+
+/// The session is outside any transaction and answers the next statement.
+fn still_works(conn: &mut Connection) {
+    assert_eq!(conn.tx_status(), TxStatus::Idle);
+    conn.execute("SELECT 1", &[]).unwrap();
+}
+
+#[test]
+fn a_transaction_reads_writes_with_values_beside_the_sql_and_commits() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        expect(p, "BEGIN", "BEGIN", b'T');
+        let (sql, values) = p.query();
+        assert_eq!(sql, "SELECT balance FROM accounts WHERE id = $1");
+        assert_eq!(values, vec![Some(b"1".to_vec())]);
+        p.answer(&[("balance", 20)], &[vec![Some(&b"70"[..])]], "SELECT 1", b'T');
+        let (sql, values) = p.query();
+        assert_eq!(sql, UPDATE);
+        assert_eq!(values, vec![Some(b"50".to_vec()), Some(b"1".to_vec())]);
+        p.answer(&[], &[], "UPDATE 1", b'T');
+        expect(p, "COMMIT", "COMMIT", b'I');
+        assert_eq!(p.msg().0, b'X');
+    });
+    let mut conn = connect(&fake);
+    let left = conn.run_transaction(3, |tx| {
+        let rows = tx.query("SELECT balance FROM accounts WHERE id = $1", &[&1])?;
+        let balance = rows.get(0).and_then(|row| row.get_i64(0).ok().flatten()).unwrap();
+        assert_eq!(pay(tx)?, 1);
+        Ok(balance - 50)
+    });
+    assert_eq!(left, Ok(20));
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn a_transaction_aborted_in_a_statement_runs_again_from_the_start() {
+    for code in ["40001", "40P01"] {
+        let fake = Fake::start(move |p| {
+            p.trust_login();
+            expect(p, "BEGIN", "BEGIN", b'T');
+            refuse(p, UPDATE, code, b'E');
+            expect(p, "ROLLBACK", "ROLLBACK", b'I');
+            expect(p, "BEGIN", "BEGIN", b'T');
+            expect(p, UPDATE, "UPDATE 1", b'T');
+            expect(p, "COMMIT", "COMMIT", b'I');
+            expect(p, "SELECT 1", "SELECT 1", b'I');
+        });
+        let mut conn = connect(&fake);
+        let mut runs = 0;
+        let paid = conn.run_transaction(3, |tx| {
+            runs += 1;
+            pay(tx)
+        });
+        assert_eq!((paid, runs), (Ok(1), 2), "{code}");
+        still_works(&mut conn);
+        drop(conn);
+        fake.finish();
+    }
+}
+
+#[test]
+fn a_transaction_aborted_at_the_commit_runs_again_from_the_start() {
+    // PostgreSQL is out of the transaction then. A server that says it is not gets a ROLLBACK first.
+    for status in [b'I', b'E'] {
+        let fake = Fake::start(move |p| {
+            p.trust_login();
+            expect(p, "BEGIN", "BEGIN", b'T');
+            expect(p, UPDATE, "UPDATE 1", b'T');
+            refuse(p, "COMMIT", "40001", status);
+            if status == b'E' {
+                expect(p, "ROLLBACK", "ROLLBACK", b'I');
+            }
+            expect(p, "BEGIN", "BEGIN", b'T');
+            expect(p, UPDATE, "UPDATE 1", b'T');
+            expect(p, "COMMIT", "COMMIT", b'I');
+            expect(p, "SELECT 1", "SELECT 1", b'I');
+        });
+        let mut conn = connect(&fake);
+        assert_eq!(conn.run_transaction(2, pay), Ok(1));
+        still_works(&mut conn);
+        drop(conn);
+        fake.finish();
+    }
+}
+
+#[test]
+fn the_attempts_run_out_with_the_servers_error() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        for _ in 0..3 {
+            expect(p, "BEGIN", "BEGIN", b'T');
+            refuse(p, UPDATE, "40001", b'E');
+            expect(p, "ROLLBACK", "ROLLBACK", b'I');
+        }
+        expect(p, "SELECT 1", "SELECT 1", b'I');
+    });
+    let mut conn = connect(&fake);
+    assert_eq!(conn.run_transaction(0, pay), Err(Error::BadRequest("a transaction needs at least one attempt")));
+    assert_eq!(sqlstate(conn.run_transaction(3, pay)), "40001");
+    still_works(&mut conn);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn any_other_error_rolls_back_and_does_not_run_again() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        expect(p, "BEGIN", "BEGIN", b'T');
+        refuse(p, UPDATE, "23514", b'E');
+        expect(p, "ROLLBACK", "ROLLBACK", b'I');
+        // The caller's own refusal.
+        expect(p, "BEGIN", "BEGIN", b'T');
+        expect(p, "ROLLBACK", "ROLLBACK", b'I');
+        // A failed statement whose error was dropped: the server rolls back at the commit.
+        expect(p, "BEGIN", "BEGIN", b'T');
+        refuse(p, UPDATE, "40001", b'E');
+        expect(p, "COMMIT", "ROLLBACK", b'I');
+        expect(p, "SELECT 1", "SELECT 1", b'I');
+    });
+    let mut conn = connect(&fake);
+    assert_eq!(sqlstate(conn.run_transaction(3, pay)), "23514");
+    let refused: Result<(), Error> = conn.run_transaction(3, |_| Err(Error::BadValue("not enough money")));
+    assert_eq!(refused, Err(Error::BadValue("not enough money")));
+    let dropped = conn.run_transaction(3, |tx| {
+        let _ = pay(tx);
+        Ok(())
+    });
+    assert_eq!(dropped, Err(Error::RolledBack));
+    still_works(&mut conn);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn a_connection_that_breaks_during_the_commit_is_not_run_again() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        expect(p, "BEGIN", "BEGIN", b'T');
+        expect(p, UPDATE, "UPDATE 1", b'T');
+        assert_eq!(p.query().0, "COMMIT");
+    });
+    let mut conn = connect(&fake);
+    let mut runs = 0;
+    let result = conn.run_transaction(3, |tx| {
+        runs += 1;
+        pay(tx)
+    });
+    assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    assert_eq!(runs, 1);
+    assert!(!conn.is_usable());
+    fake.finish();
+}
+
+#[test]
+fn a_rollback_that_fails_ends_it_with_the_first_error() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        expect(p, "BEGIN", "BEGIN", b'T');
+        refuse(p, UPDATE, "40001", b'E');
+        refuse(p, "ROLLBACK", "XX000", b'E');
+        assert_eq!(p.msg().0, b'X');
+    });
+    let mut conn = connect(&fake);
+    assert_eq!(sqlstate(conn.run_transaction(3, pay)), "40001");
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn a_transaction_the_caller_began_is_left_alone() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        expect(p, "BEGIN", "BEGIN", b'T');
+        expect(p, "COMMIT", "COMMIT", b'I');
+    });
+    let mut conn = connect(&fake);
+    conn.execute("BEGIN", &[]).unwrap();
+    assert_eq!(conn.run_transaction(3, pay), Err(Error::BadRequest("already in a transaction")));
+    conn.execute("COMMIT", &[]).unwrap();
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn a_conflict_is_a_server_error_that_leaves_the_session() {
+    let server = |severity: &str, sqlstate: &str| {
+        Error::Server(ServerError { severity: severity.into(), sqlstate: sqlstate.into(), ..ServerError::default() })
+    };
+    assert!(server("ERROR", "40001").is_conflict());
+    assert!(server("ERROR", "40P01").is_conflict());
+    for e in [server("FATAL", "40001"), server("ERROR", "40003"), server("ERROR", "23505"), Error::RolledBack, Error::Timeout, Error::Unusable] {
+        assert!(!e.is_conflict(), "{e:?}");
+    }
+}
+
+#[test]
+fn the_pause_doubles_up_to_a_second_and_is_partly_random() {
+    fn lowest(buf: &mut [u8]) -> std::io::Result<()> {
+        buf.fill(0);
+        Ok(())
+    }
+    let ms = Duration::from_millis;
+    assert_eq!([1, 2, 3, 7, 8, 9, u32::MAX].map(|n| pause(n, no_randomness)), [ms(10), ms(20), ms(40), ms(640), ms(1000), ms(1000), ms(1000)]);
+    assert_eq!([1, 2, 8].map(|n| pause(n, lowest)), [ms(5), ms(10), ms(500)]);
+    let some = pause(8, fixed_nonce);
+    assert!(some > ms(500) && some < ms(1000), "{some:?}");
+}

@@ -960,6 +960,13 @@ shebang=$'#!/usr/bin/env run\n'
 current_until main.rs main.rs "$mark$shebang$plain" "$shebang$plain" "$mark$plain" "$mark$mark$shebang$plain"
 rm "$work/main.rs"
 
+# As a Windows editor writes a file: the mark first, and CRLF line ends. Losing the mark or the carriage returns is an edit.
+crlf=$'fn main() -> u8 {\r\n    7\r\n}\r\n'
+for root in main.rt main.rs; do
+  current_until $root $root "$mark$crlf" "$crlf" "$mark${crlf//$'\r'/}" "$mark$mark$crlf"
+done
+rm "$work/main.rs"
+
 # A module's file is read in the same way, even if a condition leaves out all of it.
 printf 'mod marked; %s' "$plain" > "$work/main.rt"
 current_until main.rt marked.rt "$mark#[test] fn is_erased() {}" '#[test] fn is_erased() {}' "$mark" "$mark$mark"

@@ -296,7 +296,9 @@ pub few : Few\nfew = both none (some 7)";
         matching(&format!("specs.both _ (specs.some {name})")).unwrap();
     }
     let constants = ["LIMIT", "«LIMIT»", "MAX_2", "-LIMIT", "u8::MAX", "types::LIMIT", "Color::Red"];
-    let literals = ["1u8", "-1", "-1i8", "2f64", "1e5", "'a'"];
+    let literals = [
+        "1u8", "-1", "-1i8", "2f64", "1e5", "'a'", "-0x80", "-0xFF", "-0b101", "-0o17", "-b'a'", "-1_000",
+    ];
     for name in constants.into_iter().chain(literals) {
         for pattern in [
             format!("specs.some {name}"),
@@ -309,8 +311,10 @@ pub few : Few\nfew = both none (some 7)";
 
     // Outside a pattern they are what they seem, or antt refuses them.
     check_beside(specs, "elim specs.few [ specs.some n ↦ specs.LIMIT | _ ↦ 1 ]").unwrap();
-    let error = matching("specs.some 7").unwrap_err();
-    assert!(!error.message().contains("match anything"), "{error:?}");
+    for numeral in ["7", "0xFF", "b'a'"] {
+        let error = matching(&format!("specs.some {numeral}")).unwrap_err();
+        assert!(!error.message().contains("match anything"), "{error:?}");
+    }
 }
 
 fn check_cases(is_open: bool, imported: &str, cases: &str) -> Result<Vec<u8>, Error> {

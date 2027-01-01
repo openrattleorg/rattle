@@ -10,10 +10,13 @@
 use crate::aws::{Config, Store};
 use crate::{azure, base64, google, oracle, Error, Secret, Version};
 use client::Roots;
+use datetime::zone::Offset;
+use datetime::DateTime;
 use object_store::sigv4::{Credentials, Date};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const KEY: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 const TOKEN: &str = "EXAMPLE-SESSION-TOKEN";
@@ -90,6 +93,48 @@ fn a_secret_is_read_by_name_and_version() {
         assert!(request.contains(&format!("\r\nx-amz-security-token: {TOKEN}\r\n")), "{request}");
         assert!(request.ends_with(&format!("\r\n\r\n{body}")), "{request}");
     }
+}
+
+/// The keys of a role from a server that gives `answer` once and is gone.
+fn role(status: &str, answer: &str) -> Result<Credentials, object_store::role::Error> {
+    let (address, asked) = serve(status, answer);
+    let full = format!("http://{address}/keys");
+    let credentials = Credentials::of_task_role_with(None, |name| (name == "AWS_CONTAINER_CREDENTIALS_FULL_URI").then(|| full.clone()));
+    assert!(asked.join().unwrap().starts_with("GET /keys HTTP/1.1\r\n"));
+    credentials
+}
+
+/// The answer of such a server, with keys that end in `left` seconds.
+fn role_keys(left: u64) -> String {
+    let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + left;
+    let end = DateTime::from_unix(end as i64, 0, Offset::UTC).unwrap().rfc3339();
+    format!(r#"{{"AccessKeyId":"ROLEKEY","SecretAccessKey":"{KEY}","Token":"ROLE-TOKEN","Expiration":"{end}"}}"#)
+}
+
+#[test]
+fn a_secret_is_read_with_the_keys_of_a_role() {
+    let credentials = role("200 OK", &role_keys(3600)).unwrap();
+    let (address, thread) = serve("200 OK", &text_answer());
+    // The token of the role wins over one that is left in the settings.
+    let store = Store::on_this_machine(Config { credentials, ..config() }, address).unwrap();
+    store.get(NAME, Version::Latest).unwrap();
+    let request = thread.join().unwrap();
+    assert!(request.contains("Credential=ROLEKEY/"), "{request}");
+    assert!(request.contains("\r\nx-amz-security-token: ROLE-TOKEN\r\n"), "{request}");
+    assert!(!request.contains(TOKEN), "{request}");
+}
+
+#[test]
+fn a_store_without_keys_of_its_role_sends_nothing() {
+    // On a busy machine they can have ended before they are read.
+    let credentials = (0..20).find_map(|_| role("200 OK", &role_keys(3)).ok()).unwrap();
+    std::thread::sleep(Duration::from_millis(3100));
+    // Nothing listens there, which would be another error.
+    let nobody = SocketAddr::from(([127, 0, 0, 1], 1));
+    let store = Store::on_this_machine(Config { credentials, ..config() }, nobody).unwrap();
+    assert!(matches!(store.get(NAME, Version::Latest), Err(Error::Keys(_))));
+    let refused = Error::Keys(role("403 Forbidden", "").unwrap_err());
+    assert_eq!(refused.to_string(), "the address for the role's keys refused with status 403");
 }
 
 #[test]

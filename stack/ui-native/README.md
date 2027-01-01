@@ -87,7 +87,8 @@ Sheets refuse HTML comment tokens, unclosed blocks and at-rules other than
 top-level media queries. Separated sheet comments preserve source offsets.
 Comments inside parentheses or between adjacent tokens are refused.
 Declarations in either source refuse unbalanced parentheses, semicolons
-within parentheses, and bracket, brace, quote and escape tokens in values.
+within parentheses, and brace and escape tokens in values. Strings there can't
+be in parentheses, and brackets hold neither of the two.
 An optional trailing `!important` uses CSS whitespace and ASCII case.
 
 The block geometry accepts width, height and padding in pixels, `em`,
@@ -159,8 +160,8 @@ Flex items accept nonnegative margins in pixels, `em`, `rem` and percentages
 and accept `auto`. All four percentage margins use the container's content
 width. Fixed margins count toward the outer size and reduce the space
 available for stretch. Flex item margins never collapse. Auto margins
-absorb positive space before alignment, use zero on overflow and prevent
-stretch in the cross axis. A fractional share of a layout unit for an auto
+absorb positive space before alignment and use zero on overflow. Those in the
+cross axis also prevent stretch, while those in the main axis don't. A fractional share of a layout unit for an auto
 margin is diagnosed at the item. Intrinsic sizing still requires a known
 basis for descendant margins.
 
@@ -173,8 +174,9 @@ Each line accepts up to 256 visible items.
 
 `align-content` supports `normal`, `stretch`, `start`, `end`, `flex-start`,
 `flex-end`, `center`, `space-between`, `space-around` and `space-evenly`.
-Positional values accept `safe` or `unsafe`. On a box that is no flex
-container any value but `normal` is diagnosed. A `nowrap` container has a
+Positional values accept `safe` or `unsafe`. On a block or list item that is
+neither a flex nor a grid container any value but `normal` is diagnosed. A
+`nowrap` container has a
 single line that fills its cross size. A `wrap` container measures each
 line from its items and aligns the lines even when there is only one.
 Percentage gaps with an indefinite basis resolve to zero. A fractional
@@ -196,4 +198,35 @@ intrinsic size. Stretch applies to computed `auto` cross sizes. An unresolved
 percentage minimum is zero. Overflowing `space-around` and `space-evenly`
 align at `start`, as in Chrome. Geometry and work limits also apply.
 
-The same `--native-boxes` run compares the flex fixtures at the 1/64 px edge bound.
+## Grid
+
+Use `display: grid` with `grid-template-columns`, `grid-template-rows`,
+`grid-auto-columns`, `grid-auto-rows` and `grid-auto-flow`, `dense` included.
+A track is a length, a percentage, `auto`, `min-content`, `max-content`, a share
+such as `2fr`, or `minmax()` of these with a share only as the upper limit.
+`fit-content()` with a length or percentage is a whole track: its content sizes
+it up to that cap, or beyond if the items can't be smaller. `repeat()` writes up
+to 1,000 tracks. Lines get names in brackets, or from the areas of
+`grid-template-areas`.
+Items go to the lines, spans or areas that `grid-column`, `grid-row`, `grid-area`
+or their four parts give by number or name, and the others fill the free cells. Gaps,
+`order` and the alignment of items and tracks work as for flex containers, with
+`justify-items` and `justify-self` for the columns.
+
+`repeat()` takes a number, `auto-fill` or `auto-fit`, and the last two need a
+length or percentage in each of their tracks. These are diagnosed: escapes in
+names, and percentages of a height that isn't given, also in `fit-content()`.
+
+Without text, the narrowest and the widest content of an item are the same size.
+A track that depends on its items needs to know their sizes. So an item that
+holds a flex or grid container, or is an empty grid with tracks, needs a width
+or height of its own there. In a track sized by its content the item can't have
+a minimum or maximum size in percent either. The error names the track's keyword.
+A grid takes up to 1,000 items, and far fewer if the flow is dense.
+
+An item over several tracks widens them as in Chrome, which differs from CSS in
+two cases. Shares that add up to less than one grow in proportion, and nothing is
+split equally. And past the upper limits the tracks with an automatic minimum
+grow on, even if another track under the item still has room.
+
+The same `--native-boxes` run compares the flex and grid fixtures at the 1/64 px edge bound.

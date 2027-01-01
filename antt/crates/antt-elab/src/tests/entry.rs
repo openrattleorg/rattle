@@ -6363,7 +6363,7 @@ fn a_lent_path_refuses_only_the_operator_that_it_is_spelled_like() {
     };
     let (z, ty, other) = (named(0, "z"), named(2, "M"), named(2, "other"));
     let operators = [named(1, "◌+◌"), named(1, "+◌")];
-    let src = "z M.+ z| M.+ z";
+    let src = "z M.+ z| M.+ z|z M.+ M.+ z";
     let of = |path: &[&str], brings| {
         GuestUse::new(path.iter().map(|it| nm(it)).collect(), false, brings)
     };
@@ -6381,11 +6381,15 @@ fn a_lent_path_refuses_only_the_operator_that_it_is_spelled_like() {
         let mut g = builder.group(&[], &[]);
         let read = entry.term(&mut names, &mut g, Span::new(from, to), &scope);
         read.map(|_| applied_in(&g, &operators))
-            .map_err(|refusal| refusal.message.to_string())
+            .map_err(|refusal| (refusal.message.to_string(), refusal.at.start))
     };
     assert_eq!(read(0, 7).expect("the infix one"), [operators[0]]);
-    let said = read(9, 14).expect_err("two readings");
-    assert!(said.contains("`M.+` is ambiguous"), "{said}");
+    // (the third text has both: the refusal points at the prefix one)
+    for (from, to, at) in [(9, 14, 9), (15, 26, 21)] {
+        let (said, start) = read(from, to).expect_err("two readings");
+        assert!(said.contains("`M.+` is ambiguous"), "{said}");
+        assert_eq!(start, at);
+    }
 }
 
 /// In a pattern nothing that a host lends is read, so there `M.+` is the module's constructor, whatever is lent.

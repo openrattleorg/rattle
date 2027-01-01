@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod grid;
+
 fn node(tag: &str, css: &str, children: Vec<Element>) -> Element {
     Element::node(Node::new(tag).unwrap().attr("style", css).unwrap().with_children(children).unwrap())
 }
@@ -379,8 +381,8 @@ fn sheet_errors_preserve_rule_and_declaration_positions() {
     let comment = Sheet::parse("div/**/.card {width: 11px}").err().unwrap();
     assert_eq!(comment.diagnostics()[0].at, At::Sheet { sheet: 0, offset: 3 });
     let root = node("div", "", vec![]);
-    let clean = Sheet::parse("/* separated */ .absent { display: grid }").unwrap();
-    let matched = Sheet::parse("div { width: 11px; display: grid }").unwrap();
+    let clean = Sheet::parse("/* separated */ .absent { display: inline-grid }").unwrap();
+    let matched = Sheet::parse("div { width: 11px; display: inline-grid }").unwrap();
     assert!(layout(&page(&root).sheet(&clean)).is_ok());
     let error = layout(&page(&root).sheet(&clean).sheet(&matched)).unwrap_err();
     assert_eq!(error.diagnostics()[0].kind, Kind::Declaration);
@@ -406,17 +408,26 @@ fn ambiguous_sheet_delimiters_report_their_byte_offsets() {
         ("main{color:rgb(1,2,3}", "}"),
         ("main{color:rgb(1,2,3", "EOF"),
         ("main{cursor:url(a{b);height:40px}", "{b"),
-        ("main{cursor:url(a[b);height:40px}", "["),
+        ("main{cursor:url(a[b);height:40px}", ")"),
         ("main{color:rgb(\");height:40px\");width:80px}", "\""),
         (r"main{he\69 ght:40px}", "\\"),
         ("main{@media (min-width:0px){height:40px}}", "@"),
+        ("main{color:[a;height:40px}", ";"),
+        ("main{color:[a} p{height:40px}", "}"),
+        ("main{color:[a [b]]}", "[b"),
+        ("main{color:[(a)]}", "("),
+        ("main{color:a];height:40px}", "]"),
+        ("main{color:[a", "EOF"),
+        ("main{color:\"a", "EOF"),
+        ("main{color:\"a\\\"b\";height:40px}", "\\"),
+        ("main{color:\"a\nb\";height:40px}", "\n"),
     ] {
         let error = Sheet::parse(css).err().unwrap();
         assert_eq!(error.diagnostics()[0].kind, Kind::Declaration, "{css}");
         assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find(token).unwrap_or(css.len()) });
     }
     let root = node("main", "", vec![]);
-    let sheet = Sheet::parse("main{color:rgb(1,2,3);width:5px}").unwrap();
+    let sheet = Sheet::parse("p{content:\";}'\";left:[a b]} main{color:rgb(1,2,3);width:5px}").unwrap();
     let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
     assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).width, Px::whole(5));
 }
@@ -1512,6 +1523,15 @@ fn a_hidden_flex_item_leaves_its_input_slot_but_no_gap() {
     let boxes = layout(&page(&root)).unwrap();
     assert_eq!(boxes.find(&[1]), None);
     assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(15, 0, 20, 0));
+}
+
+/// Checks that the largest `max-height` is a limit like every other one.
+#[test]
+fn a_column_over_the_largest_limit_is_diagnosed() {
+    let item = || node("div", "width:10px;height:600000px", vec![]);
+    let root = node("main", "display:flex;flex-flow:column wrap;max-height:1000000px", vec![item(), item()]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].value, "wrapping a column with auto height limited by max-height");
 }
 
 /// Checks the sequence by `order`, equal numbers by the document, and that the boxes keep their paths.

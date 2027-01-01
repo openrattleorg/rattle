@@ -189,18 +189,19 @@ pub fn run<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'st
 /// while no window is open. A window that the app opens meanwhile stays off the screen too, and closes with it.
 ///
 /// Text is drawn by the system, so its exact pixels can differ between two versions of macOS or two screens.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn picture<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'static) -> Result<Picture, Error> {
     use crate::webview;
     let config = told_when_ready(config);
     let program = Program(windows::Windows::new(&config, host::Host::new::<A>(&config, state)));
+    let first = program.0.first();
     let told = |window, ready| if ready { webview::take(window) } else { webview::quit() };
-    let taken = webview::picture(&app(&config), config.size, Box::new(Told { program, told })).map_err(error)?;
+    let taken = webview::picture(&app(&config), config.size, Box::new(Told { program, first, told })).map_err(error)?;
     Ok(Picture { width: taken.width, height: taken.height, rgba: taken.rgba })
 }
 
 /// With the script that posts to `host::READY` or `host::FAILED`, and of the size of its picture.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn told_when_ready(config: &Config) -> Config {
     let (width, height) = config.size;
     let config = config.clone().size(width.ceil(), height.ceil()).min_size(0.0, 0.0);
@@ -238,25 +239,27 @@ fn error(from: crate::webview::Error) -> Error {
 
 fn shortcut_unavailable() -> bool {
     #[cfg(target_os = "linux")]
-    { crate::webview::running() }
+    { crate::webview::running() && !crate::webview::supports_shortcuts() }
     #[cfg(not(target_os = "linux"))]
     { false }
 }
 
 /// A program whose page says when there is something to see: `told` hears which window, and whether it is ready
 /// or never will be.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Told<T> {
     program: Program,
+    first: u64,
     told: T,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl<T: Fn(u64, bool)> crate::webview::Program for Told<T> {
     fn serve(&mut self, window: u64, request: &crate::webview::Request<'_>) -> crate::webview::Response {
         match (request.method, request.url) {
-            ("POST", host::READY) => (self.told)(window, true),
-            ("POST", host::FAILED) => (self.told)(window, false),
+            ("POST", host::READY) if window == self.first => (self.told)(window, true),
+            ("POST", host::FAILED) if window == self.first => (self.told)(window, false),
+            ("POST", host::READY | host::FAILED) => {},
             _ => return self.program.serve(window, request),
         }
         crate::webview::Response { status: 200, content_type: "text/plain".to_owned(), body: Vec::new() }
@@ -290,7 +293,7 @@ pub fn run<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static) -> 
 }
 
 /// No renderer here yet: always `Err(Error::Unsupported)`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn picture<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static) -> Result<Picture, Error> {
     Err(Error::Unsupported)
 }

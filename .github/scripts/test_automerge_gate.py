@@ -856,11 +856,54 @@ class MainRed(unittest.TestCase):
         def page_of(n):
             asked.append(n)
             return pages.get(n, [])
-        runs = G.main_runs(page_of, "o/r")
+        jobs = {1: self.JOBS[1], 2: self.JOBS[2], 9: []}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
         self.assertEqual(asked, [1, 2])
         self.assertFalse(self.red(runs))
-        self.assertTrue(self.red(G.main_runs(lambda n: [run(9, "cancelled")] * 100, "o/r")))
-        self.assertEqual(G.main_runs(lambda n: [], "o/r"), [])
+        self.assertTrue(self.red(G.main_runs(lambda n: [run(9, "cancelled")] * 100, "o/r", lambda i: [])))
+        self.assertEqual(G.main_runs(lambda n: [], "o/r", lambda i: []), [])
+
+    def test_a_page_of_runs_without_a_verdict_is_read_past(self):
+        # A failure whose Mac job never got a machine says nothing about the
+        # code. It is not cancelled, but it must not stop the search before
+        # the green run on the next page.
+        pages = {1: [run(9, "cancelled")] * 99 + [run(5, "failure")], 2: [run(1)]}
+        asked = []
+
+        def page_of(n):
+            asked.append(n)
+            return pages.get(n, [])
+        jobs = {1: self.JOBS[1], 5: self.NO_MAC, 9: []}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
+        self.assertEqual(asked, [1, 2])
+        self.assertFalse(G.main_red(runs, "o/r", lambda i: jobs.get(i, [])))
+
+    def test_a_real_failure_after_a_run_without_a_verdict_is_red(self):
+        pages = {1: [run(5, "failure")], 2: [run(2, "failure")], 3: [run(1)]}
+        asked = []
+
+        def page_of(n):
+            asked.append(n)
+            return pages.get(n, [])
+        jobs = {1: self.JOBS[1], 2: self.JOBS[2], 5: self.NO_MAC}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
+        self.assertEqual(asked, [1, 2])
+        self.assertTrue(G.main_red(runs, "o/r", lambda i: jobs.get(i, [])))
+
+    def test_pages_stop_after_the_jobs_read_limit(self):
+        asked, reads = [], []
+
+        def page_of(n):
+            asked.append(n)
+            return [run(2 * n - 1, "failure"), run(2 * n, "failure")]
+
+        def jobs_of(run_id):
+            reads.append(run_id)
+            return self.NO_MAC
+        runs = G.main_runs(page_of, "o/r", jobs_of)
+        self.assertEqual(len(reads), G.VERDICT_READS)
+        self.assertEqual(asked, [1, 2, 3])
+        self.assertTrue(G.main_red(runs, "o/r", lambda i: self.NO_MAC))
 
 
 def criss_cross(dir):

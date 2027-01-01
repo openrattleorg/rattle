@@ -974,7 +974,12 @@ impl Project {
                 }
             }
         };
-        look(&file);
+        // (each folder on the way too: a change of its spelling is a change of what an editor's check read)
+        let mut place = src.to_path_buf();
+        for part in file.strip_prefix(src).ok()?.components() {
+            place.push(part);
+            look(&place);
+        }
         let at = misspelled_below(src, &file)?;
         Some(format!(
             "{} is spelled with other capitals on disk, so no import reads it under this name: rename it",

@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parents[2] / "stack"
+CRATE_ROW = re.compile(r'  "([^:"]+):[^:"]+:[^"]*"$')
 FAKE_RATTLE = """#!/bin/sh
 # Writes down "STEP crate_name" (with " tests" for a build of the tests), and each output file, empty.
 step=$1; shift; name=; tests=; program=
@@ -58,9 +59,9 @@ def load_controls():
     return module
 
 
-def crate_graph():
+def crate_graph(text=None):
     """{folder: (crate name, [dependency crate names])}, as test.sh lists them."""
-    text = (STACK / "test.sh").read_text()
+    text = text or (STACK / "test.sh").read_text()
     return {folder: (name, [d for d in deps.split(",") if d])
             for folder, name, deps in re.findall(r'^  "([^:"]+):([^:"]+):([^"]*)"$', text, re.M)}
 
@@ -107,6 +108,14 @@ class WhatRattleShBuilds(unittest.TestCase):
         (root / "stack").mkdir()
         for name in ("test.sh", "reach.sh", "rattle.sh"):
             (root / "stack" / name).write_bytes((STACK / name).read_bytes())
+        # Only the crates that the tests below name, what these use, and one more that uses json. With all of them one
+        # build takes 20 seconds.
+        graph = crate_graph()
+        kept = set().union(*(reach(graph, folder) for folder in ("http", "ws", "session", "ui-pwa", "docs", "gpu", "log")))
+        table = "".join(line for line in (STACK / "test.sh").read_text().splitlines(True)
+                        if not CRATE_ROW.match(line) or CRATE_ROW.match(line)[1] in kept)
+        (root / "stack" / "test.sh").write_text(table)
+        cls.graph = crate_graph(table)
         harness = root / "rattle" / "bazel" / "harness"
         harness.mkdir(parents=True)
         for name in ("plain.rt", "protocol.rt"):
@@ -153,7 +162,7 @@ class WhatRattleShBuilds(unittest.TestCase):
 
     def test_without_a_clean_build_every_library_is_built_and_the_named_crate_is_tested(self):
         result, asked, libraries = self.run_rattle_sh("http", out=self.out)
-        self.assertEqual(set(libraries), {name for name, _ in crate_graph().values()})
+        self.assertEqual(set(libraries), {name for name, _ in self.graph.values()})
         self.assertIn(("object", "http tests"), asked)
         self.assertIn(("link", "http_tests"), asked)
         self.assertNotIn(("object", "server tests"), asked)
@@ -202,7 +211,7 @@ class WhatRattleShBuilds(unittest.TestCase):
         # The stand-in builds everything, also what rattle.sh lists as not building: the verdict names each
         # such line, and that is all it has to say against this clean build.
         result, asked, libraries = self.clean_run
-        self.assertEqual(set(libraries), {name for name, _ in crate_graph().values()})
+        self.assertEqual(set(libraries), {name for name, _ in self.graph.values()})
         self.assertEqual({step for step, _ in asked}, {"interface", "bodies", "object"},
                          "a clean build builds no tests and links no program")
         said = result.stdout

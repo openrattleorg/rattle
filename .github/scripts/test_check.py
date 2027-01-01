@@ -1,5 +1,7 @@
 """Tests for tools/check.py: it runs what the required CI jobs run."""
+import contextlib
 import importlib.util
+import io
 import re
 import shlex
 import subprocess
@@ -185,13 +187,44 @@ class SameAsCi(unittest.TestCase):
             self.assertEqual([step[-2:] for step in steps], [wanted.split()] if wanted else [])
 
 
+class ShellSyntax(unittest.TestCase):
+    """check_shell_syntax: each tracked script is read by the shell that its first line names."""
+
+    def said(self, **files):
+        """The exit code and the errors for a repository with these files; `__` in a name is a dot."""
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            for file, text in files.items():
+                (root / file.replace("__", ".")).write_text(text, encoding="utf-8")
+            subprocess.run(["git", "add", "--all"], cwd=root, check=True)
+            (root / "untracked").write_text("#!/bin/bash\n)\n", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                return C.check_shell_syntax(root), errors.getvalue()
+
+    def test_good_scripts_pass_and_other_files_are_not_read(self):
+        self.assertEqual(self.said(a__sh="values=(ok)\n", runner="#!/usr/bin/env bash\nvalues=(ok)\n", notes="if (\n"), (0, ""))
+
+    def test_a_broken_script_is_named_with_its_line(self):
+        code, errors = self.said(good="#!/bin/sh\ntrue\n", bad__sh="true\nif true; then\n)\n", runner="#!/bin/bash\n)\n")
+        self.assertEqual(code, 1)
+        self.assertRegex(errors, r"bad\.sh: line 3:")
+        self.assertRegex(errors, r"runner: line 2:")
+        self.assertNotIn("good", errors)
+
+    def test_no_script_at_all_fails(self):
+        self.assertEqual(self.said(notes="text\n")[0], 1)
+
+
 class Scope(unittest.TestCase):
     def names(self, *files, **kw):
         return [s.name for s in C.steps_for(list(files), "BASE", "UP", **kw)]
 
     def test_a_docs_change_runs_only_the_repo_checks(self):
-        self.assertEqual(self.names("docs/a.md"), [s.name for s in C.repo_steps("BASE", "UP", ["docs/a.md"])])
-        self.assertNotIn("planted CI bugs are caught", self.names("docs/a.md"))
+        names = self.names("docs/a.md")
+        self.assertEqual(names, [s.name for s in C.repo_steps("BASE", "UP", ["docs/a.md"])])
+        self.assertIn("shell syntax", names)
+        self.assertNotIn("planted CI bugs are caught", names)
         self.assertIn("planted CI bugs are caught", self.names(".github/scripts/plan.py"))
 
     def test_antt_and_stack_changes_add_their_own(self):

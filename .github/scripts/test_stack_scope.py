@@ -39,14 +39,18 @@ class Graph(unittest.TestCase):
             self.assertLessEqual(deps, set(graph), folder)
         self.assertLessEqual(set(S.counts(S.load_controls(ROOT / "stack/controls.py"))), set(graph))
 
-    def test_every_link_out_of_stack_has_an_external_input(self):
-        # Read from the folder, since the copy in which bugs are planted is no Git checkout.
+    def test_the_links_out_of_stack_are_the_external_inputs(self):
+        # Read from the folder, since the copy in which bugs are planted is no Git checkout. Build output may be in a
+        # hidden folder and has links of its own.
+        targets = set()
         for folder, folders, files in os.walk(ROOT / "stack"):
+            folders[:] = [name for name in folders if not name.startswith(".")]
             for link in (Path(folder, name) for name in folders + files):
                 if link.is_symlink():
                     target = os.path.relpath(os.path.normpath(link.parent / os.readlink(link)), ROOT).replace(os.sep, "/")
                     if target.split("/")[0] != "stack":
-                        self.assertIn(target, S.EXTERNAL_INPUTS, f"{link} points outside stack/")
+                        targets.add(target)
+        self.assertEqual(targets, set(S.EXTERNAL_INPUTS))
 
 
 class Scope(unittest.TestCase):

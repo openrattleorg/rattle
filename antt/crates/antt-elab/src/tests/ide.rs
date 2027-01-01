@@ -3639,6 +3639,45 @@ fn an_analysis_names_a_root_file_whose_refused_spelling_was_mended() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file whose folder is spelled otherwise on disk is refused. An analysis that got this refusal is out of date once the folder is spelled right.
+/// (Only a file system that ignores case finds the file under both spellings.)
+#[test]
+fn an_analysis_notes_the_spelling_of_the_folders_above_its_file() {
+    let dir = std::env::temp_dir().join(format!("antt-ide-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src/NAT")).unwrap();
+    std::fs::write(dir.join("antt-project.json"), r#"{"name": "p"}"#).unwrap();
+    std::fs::write(dir.join("src/Lib.antt"), "mod Nat\n").unwrap();
+    std::fs::write(dir.join("src/NAT/Lib.antt"), "mod One\n").unwrap();
+    let src = "abbrev x : Type 1\nx = Type 0\n";
+    std::fs::write(dir.join("src/NAT/One.antt"), src).unwrap();
+    let path = dir.join("src/Nat/One.antt");
+    if path.exists() {
+        let analyzed = || {
+            let p = path.clone();
+            antt_terms::with_large_stack(move |stack| {
+                crate::ide::analyze_path(&p, src, stack, None)
+            })
+        };
+        let mut a = analyzed();
+        let said = format!("{:?}", a.diagnostics());
+        assert!(
+            said.contains("is spelled with other capitals on disk"),
+            "the folder has another spelling: {said}"
+        );
+        assert_eq!(a.changed_files(), Vec::new(), "nothing has changed yet");
+        std::fs::rename(dir.join("src/NAT"), dir.join("src/Nat")).unwrap();
+        assert_ne!(
+            a.changed_files(),
+            Vec::new(),
+            "it has the right spelling now"
+        );
+        let again = analyzed();
+        assert!(again.diagnostics().is_empty(), "{:?}", again.diagnostics());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Two open documents can hold different versions of one import. Share its current hash,
 /// never the answer for a particular analysis. A new poll must read the disk again.
 #[test]
@@ -6522,6 +6561,73 @@ fn a_full_arena_while_an_import_s_cache_file_loads_stops_the_analysis_with_one_d
     let told: Vec<_> = all.iter().filter(|d| d.kind != "UnusedUse").collect();
     assert!(told.is_empty(), "{told:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where a step is refused and no name stands, the hover shows the type that the step was checked against. A part of the step keeps its own type, also one that
+/// ends where the step does.
+#[test]
+fn a_hover_at_a_refused_step_leaves_its_parts_their_own_types() {
+    let src = "data ℕ : Type 0 where\n  zero : ℕ\n  suc : ℕ → ℕ\n\ndata Color : Type 0 where\n  red : Color\n\nf : ℕ → ℕ\nf n = n\n\nwrong : Color\nwrong = f  (suc zero)\n";
+    let a = analyze(src);
+    let declared = |ctx, sub| a.hover(off(src, ctx, sub)).map(|h| h.declared);
+    assert_eq!(declared(" (suc zero)", " (").as_deref(), Some("⊢ Color"));
+    let part = declared(" (suc zero)", "(").expect("the part's type");
+    assert!(part.contains('ℕ') && !part.contains("Color"), "{part}");
+}
+
+/// The hover at a refused step is cut at the limit that its caller gives, and says so.
+#[test]
+fn a_hover_at_a_refused_step_keeps_to_the_limit_of_its_caller() {
+    let src = "data Color : Type 0 where\n  red : Color\n\nwrong : Color\nwrong = Type 0\n";
+    let hover = |limit| {
+        antt_terms::with_large_stack(move |stack| {
+            let room = crate::report::DATA_ROOM;
+            crate::ide::analyze_path_in(
+                super::scratch_path(),
+                src,
+                stack,
+                None,
+                antt_terms::syntax::ArenaCapacity::for_this_process(),
+                None,
+                Some(crate::report::WholeTypes { room, limit }),
+                Default::default(),
+            )
+            .hover(off(src, "= Type 0", "Type"))
+            .expect("a goal")
+        })
+    };
+    let (whole, limited) = (hover(None), hover(Some(6)));
+    assert_eq!(
+        (whole.declared.as_str(), whole.declared_cut),
+        ("⊢ Color", None)
+    );
+    // (`⊢` takes three bytes)
+    assert_eq!(limited.declared, "⊢ Co");
+    assert_eq!(limited.declared_cut, Some(antt_ide::Cut::Caller));
+}
+
+/// The hover at a refused step has no room for `use` lines, so it writes a name that is not in scope with its path.
+#[test]
+fn a_hover_at_a_refused_step_writes_whole_paths() {
+    let dir = std::env::temp_dir().join(format!("antt-ide-step-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("antt-project.json"), r#"{"name":"lib"}"#).unwrap();
+    std::fs::write(dir.join("src/Lib.antt"), "mod A\nmod B\n").unwrap();
+    std::fs::write(
+        dir.join("src/A.antt"),
+        "pub data T : Type 0 where\n  t : T\n",
+    )
+    .unwrap();
+    let path = dir.join("src/B.antt");
+    let src = "h : lib.A.T\nh = (λ x. x)  (Type 0)\n\nk : lib.A.T\nk = Type 0\n";
+    std::fs::write(&path, src).unwrap();
+    let a = antt_terms::with_large_stack(move |stack| {
+        crate::ide::analyze_path(&path, src, stack, None)
+    });
+    let shown = a.hover(off(src, "k = Type 0", "Type")).expect("a goal");
+    assert_eq!(shown.declared, "⊢ lib.A.T", "{:?}", a.diagnostics());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A hover shows a field's implicit arguments as a goal does. (A build with debug assertions also holds each

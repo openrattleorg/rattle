@@ -1,0 +1,336 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `io_uring`: reads and writes that Linux carries out while the program goes on.
+//!
+//! The program and Linux share two queues. Requests go into one, and their answers come back in the other, in any
+//! order. Linux uses a request's buffer until its answer is there, so the ring owns the buffer for that time, and
+//! the answer gives it back. Dropping the ring waits until Linux has let go of every buffer.
+
+use crate::mapping::{Access, MAP_SHARED, Mapping, invalid, last_error};
+use std::ffi::c_long;
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::mem;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+unsafe extern "C" {
+    /// Makes the system call with this number, or gives -1.
+    fn syscall(number: c_long, ...) -> c_long;
+}
+
+const SETUP: c_long = 425;
+const ENTER: c_long = 426;
+
+const OFFSET_RINGS: u64 = 0;
+const OFFSET_REQUESTS: u64 = 0x1000_0000;
+/// Both queues are in one mapping, no answer is ever dropped, and Linux is done with a request's own record once
+/// it has been submitted. Linux has all three since 5.5.
+const FEATURES: u32 = 1 | 2 | 4;
+const GET_ANSWERS: c_long = 1;
+
+const FSYNC: u8 = 3;
+const CANCEL: u8 = 14;
+const READ: u8 = 22;
+const WRITE: u8 = 23;
+
+const EPERM: i32 = 1;
+const EINTR: i32 = 4;
+const EBUSY: i32 = 16;
+const ENOSYS: i32 = 38;
+
+/// The bytes of a request and of an answer.
+const REQUEST: usize = 64;
+const ANSWER: usize = 16;
+/// Linux moves at most this many bytes in one call.
+const MOST: usize = 0x7fff_f000;
+/// The name of a request to cancel another, which has no ticket.
+const NO_TICKET: u64 = u64::MAX;
+
+/// Names one request of a ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ticket(u64);
+
+/// The answer to a request.
+#[derive(Debug)]
+pub struct Done {
+    pub ticket: Ticket,
+    /// The buffer that the request was given, with its old length. An `fsync` has an empty one.
+    pub buffer: Vec<u8>,
+    /// How many bytes were moved, which can be fewer than the buffer has.
+    pub result: io::Result<usize>,
+}
+
+/// What Linux may use until the answer is there.
+struct Request {
+    ticket: u64,
+    buffer: Vec<u8>,
+    /// Keeps the descriptor open.
+    _file: Arc<File>,
+}
+
+/// Where a queue's numbers are in the mapping of both queues.
+#[derive(Clone, Copy)]
+struct Queue {
+    head: usize,
+    tail: usize,
+    mask: u32,
+    /// Where its items start.
+    items: usize,
+}
+
+/// A pair of queues shared with Linux.
+pub struct Ring {
+    file: File,
+    queues: Mapping,
+    /// The records of the requests, which the first queue names by their index.
+    records: Mapping,
+    requests: Queue,
+    answers: Queue,
+    /// How many records there are.
+    size: u32,
+    /// How many requests are in the first queue that Linux hasn't taken.
+    queued: u32,
+    /// The requests without an answer. Each ticket's low half is its place here.
+    open: Vec<Option<Request>>,
+    /// The free places in `open`.
+    free: Vec<usize>,
+    /// The high half of the next ticket.
+    round: u32,
+}
+
+impl Ring {
+    /// A ring that takes `size` requests between two calls of `submit`, rounded up to a power of two, and has twice
+    /// as many under way. Linux takes a size from 1 to 32768.
+    ///
+    /// The error is `Unsupported` where the system doesn't let the program use `io_uring`, as in many containers, or
+    /// is older than Linux 5.5.
+    pub fn new(size: u32) -> io::Result<Ring> {
+        // Linux's `io_uring_params`, whose numbers all have 32 bits but for two addresses that stay 0.
+        let mut settings = [0u32; 30];
+        // SAFETY: Linux reads and writes the 120 bytes of its own struct, and keeps no pointer to them.
+        let answer = unsafe { syscall(SETUP, size as c_long, settings.as_mut_ptr()) };
+        if answer < 0 {
+            let error = last_error();
+            return Err(match error.raw_os_error() {
+                Some(EPERM | ENOSYS) => io::Error::new(ErrorKind::Unsupported, "the system doesn't allow io_uring"),
+                _ => error,
+            });
+        }
+        // SAFETY: Linux has just opened this descriptor, and nothing else has it.
+        let file = unsafe { File::from_raw_fd(answer as i32) };
+        if settings[5] & FEATURES != FEATURES {
+            return Err(io::Error::new(ErrorKind::Unsupported, "this io_uring is older than Linux 5.5"));
+        }
+        let at = |index: usize| settings[index] as usize;
+        let (size, most) = (settings[0], settings[1]);
+        let bytes = (at(16) + size as usize * 4).max(at(25) + most as usize * ANSWER);
+        let map = |offset, bytes| Mapping::map(file.as_raw_fd(), offset, bytes, Access::ReadWrite, MAP_SHARED);
+        let (mut queues, records) = (map(OFFSET_RINGS, bytes)?, map(OFFSET_REQUESTS, size as usize * REQUEST)?);
+        // The first queue names records by index. Each place always names the record with its own number.
+        for index in 0..size {
+            queues.write(at(16) + index as usize * 4, &index.to_ne_bytes())?;
+        }
+        let requests = Queue { head: at(10), tail: at(11), mask: size - 1, items: at(16) };
+        let answers = Queue { head: at(20), tail: at(21), mask: most - 1, items: at(25) };
+        let open = (0..most).map(|_| None).collect();
+        let free = (0..most as usize).rev().collect();
+        Ok(Ring { file, queues, records, requests, answers, size, queued: 0, open, free, round: 0 })
+    }
+
+    /// One of the numbers that Linux and the program both read and write.
+    fn number(&self, at: usize) -> &AtomicU32 {
+        // SAFETY: Linux put this aligned number into the mapping, which lives as long as `self`, and uses it
+        // atomically, as every access here does.
+        unsafe { AtomicU32::from_ptr(self.queues.as_ptr().wrapping_add(at) as *mut u32) }
+    }
+
+    /// How many requests have no answer yet, submitted or not.
+    pub fn under_way(&self) -> usize {
+        self.open.len() - self.free.len()
+    }
+
+    /// Asks for bytes of `file` from `offset` on, as many as `buffer` is long. `Err` gives the buffer back: the ring
+    /// holds no more requests without an answer, or Linux takes none just now. Take an answer and ask again.
+    pub fn read(&mut self, file: &Arc<File>, offset: u64, buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
+        self.request(READ, file, offset, buffer)
+    }
+
+    /// Asks to write all of `buffer` to `file` at `offset`. `Err` gives the buffer back, as in `read`.
+    pub fn write(&mut self, file: &Arc<File>, offset: u64, buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
+        self.request(WRITE, file, offset, buffer)
+    }
+
+    /// Asks that what was written to `file` is on the disk. It doesn't wait for writes that have no answer yet, so
+    /// take their answers first. `None` if the ring is full, as in `read`.
+    pub fn fsync(&mut self, file: &Arc<File>) -> Option<Ticket> {
+        self.request(FSYNC, file, 0, Vec::new()).ok()
+    }
+
+    /// Queues a request and takes over what Linux needs for it.
+    fn request(&mut self, kind: u8, file: &Arc<File>, offset: u64, mut buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
+        if self.queued == self.size && self.submit().is_err() || self.queued == self.size {
+            return Err(buffer);
+        }
+        let Some(place) = self.free.pop() else { return Err(buffer) };
+        let ticket = (self.round as u64) << 32 | place as u64;
+        self.round = (self.round + 1) % u32::MAX;
+        let (address, len) = match kind {
+            FSYNC => (0, 0),
+            _ => (buffer.as_mut_ptr() as u64, buffer.len().min(MOST) as u32),
+        };
+        // To Linux, -1 is the file's own position. No file is that long, so the answer has to be an error.
+        let offset = if offset == u64::MAX { 1 << 63 } else { offset };
+        self.open[place] = Some(Request { ticket, buffer, _file: file.clone() });
+        self.queue(kind, file.as_raw_fd(), offset, address, len, ticket);
+        Ok(Ticket(ticket))
+    }
+
+    /// Writes a record into the first queue, which has room for it.
+    fn queue(&mut self, kind: u8, file: i32, offset: u64, address: u64, len: u32, name: u64) {
+        let mut record = [0; REQUEST];
+        record[0] = kind;
+        record[4..8].copy_from_slice(&file.to_ne_bytes());
+        record[8..16].copy_from_slice(&offset.to_ne_bytes());
+        record[16..24].copy_from_slice(&address.to_ne_bytes());
+        record[24..28].copy_from_slice(&len.to_ne_bytes());
+        record[32..40].copy_from_slice(&name.to_ne_bytes());
+        let tail = self.number(self.requests.tail).load(Ordering::Relaxed);
+        let index = (tail & self.requests.mask) as usize;
+        self.records.write(index * REQUEST, &record).expect("the record is in the mapping");
+        // Linux reads the record after this number.
+        self.number(self.requests.tail).store(tail.wrapping_add(1), Ordering::Release);
+        self.queued += 1;
+    }
+
+    /// Hands the queued requests to Linux and waits for `answers` answers.
+    fn enter(&mut self, answers: u32) -> io::Result<()> {
+        loop {
+            let flags = if answers > 0 { GET_ANSWERS } else { 0 };
+            // SAFETY: every queued record names a buffer and a descriptor that `open` keeps until the answer is there.
+            let taken = unsafe {
+                syscall(ENTER, self.file.as_raw_fd() as c_long, self.queued as c_long, answers as c_long, flags, 0 as c_long, 0 as c_long)
+            };
+            if taken >= 0 {
+                self.queued -= taken as u32;
+                return Ok(());
+            }
+            let error = last_error();
+            if error.raw_os_error() != Some(EINTR) {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Does what `enter` does, but leaves the requests queued if Linux takes none before its answers are taken, as
+    /// older systems do when their answers find the second queue full.
+    fn enter_unless_busy(&mut self, answers: u32) -> io::Result<()> {
+        match self.enter(answers) {
+            Err(error) if error.raw_os_error() == Some(EBUSY) => Ok(()),
+            entered => entered,
+        }
+    }
+
+    /// Hands the queued requests to Linux and waits for none of them. `wait` does this too. After an error some may
+    /// still be queued; take the answers that are there and try again.
+    pub fn submit(&mut self) -> io::Result<()> {
+        // Linux stops behind a request that it can't read.
+        while self.queued > 0 {
+            let before = self.queued;
+            self.enter(0)?;
+            if self.queued == before {
+                return Err(io::Error::from(ErrorKind::WouldBlock));
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues a request that Linux doesn't know.
+    #[cfg(test)]
+    pub(crate) fn nonsense(&mut self, file: &Arc<File>) -> Ticket {
+        self.request(255, file, 0, Vec::new()).expect("there is room")
+    }
+
+    /// An answer that is there already, if there is one.
+    pub fn take(&mut self) -> Option<Done> {
+        loop {
+            let head = self.number(self.answers.head).load(Ordering::Relaxed);
+            // What Linux wrote before this number is there once it has been read.
+            if head == self.number(self.answers.tail).load(Ordering::Acquire) {
+                return None;
+            }
+            let mut answer = [0; ANSWER];
+            let at = self.answers.items + (head & self.answers.mask) as usize * ANSWER;
+            self.queues.read(at, &mut answer).expect("the answer is in the mapping");
+            // From here on Linux may write another answer there.
+            self.number(self.answers.head).store(head.wrapping_add(1), Ordering::Release);
+            let name = u64::from_ne_bytes(answer[..8].try_into().expect("8 bytes"));
+            let result = i32::from_ne_bytes(answer[8..12].try_into().expect("4 bytes"));
+            if name == NO_TICKET {
+                continue;
+            }
+            let place = name as u32 as usize;
+            let request = self.open[place].take().expect("Linux answers each request once");
+            assert_eq!(request.ticket, name, "Linux answers each request once");
+            self.free.push(place);
+            let result = if result < 0 { Err(io::Error::from_raw_os_error(-result)) } else { Ok(result as usize) };
+            return Some(Done { ticket: Ticket(name), buffer: request.buffer, result });
+        }
+    }
+
+    /// Hands the queued requests to Linux and waits for the next answer, in whatever order they come.
+    /// With no request under way it is an error.
+    pub fn wait(&mut self) -> io::Result<Done> {
+        if self.under_way() == 0 {
+            return Err(invalid("no request is under way"));
+        }
+        loop {
+            if self.queued > 0 {
+                self.enter_unless_busy(0)?;
+            }
+            if let Some(done) = self.take() {
+                return Ok(done);
+            }
+            self.enter_unless_busy(1)?;
+        }
+    }
+
+    /// Takes the requests back that Linux hasn't seen, cancels the others and waits for their answers.
+    pub(crate) fn close(&mut self) -> io::Result<()> {
+        let tail = self.number(self.requests.tail).load(Ordering::Relaxed);
+        for index in 1..=self.queued {
+            let mut name = [0; 8];
+            let record = (tail.wrapping_sub(index) & self.requests.mask) as usize;
+            self.records.read(record * REQUEST + 32, &mut name)?;
+            let place = u64::from_ne_bytes(name) as u32 as usize;
+            self.open[place] = None;
+            self.free.push(place);
+        }
+        self.number(self.requests.tail).store(tail.wrapping_sub(self.queued), Ordering::Release);
+        self.queued = 0;
+        let names: Vec<u64> = self.open.iter().flatten().map(|request| request.ticket).collect();
+        for name in names {
+            while self.queued == self.size {
+                self.enter_unless_busy(0)?;
+                // The answers so far make room for the next ones.
+                while self.take().is_some() {}
+            }
+            self.queue(CANCEL, -1, 0, name, 0, NO_TICKET);
+        }
+        while self.under_way() > 0 {
+            self.wait()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        if self.close().is_err() {
+            // Linux may still use these buffers, so they are never freed.
+            mem::forget(mem::take(&mut self.open));
+        }
+    }
+}
