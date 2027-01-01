@@ -114,6 +114,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Msg {
         Ee,
+        Request(&'static [u8]),
         Cert,
         Cv,
         Fin,
@@ -344,6 +345,7 @@ mod tests {
                         }
                         server::write_encrypted_extensions(&list).unwrap()
                     }
+                    Msg::Request(body) => handshake::write_message(ht::CERTIFICATE_REQUEST, body).unwrap(),
                     Msg::Cert => {
                         let chain = server_harness::chain();
                         let empty = [Extension { kind: 0x0005, data: &[0] }];
@@ -544,6 +546,78 @@ mod tests {
         let mut config = ServerConfig::new(server_harness::chain(), Box::new(EcdsaP256(key())));
         config.alpn = vec![b"h2".to_vec()];
         Arc::new(config)
+    }
+
+    fn requesting_server(required: bool) -> ServerConnection {
+        use crate::client_auth::{ClientAuth, harness::Known};
+        let verifier = Box::new(Known { leaf: leaf(), key: key().verifying_key() });
+        let mut config = server_harness::config();
+        config.client_auth = if required { ClientAuth::Required(verifier) } else { ClientAuth::Optional(verifier) };
+        server_harness::connection(config)
+    }
+
+    #[test]
+    fn client_config_can_be_built_with_its_original_fields() {
+        let config = ClientConfig {
+            server_name: ServerName::parse("example.org").unwrap(),
+            alpn: Vec::new(),
+            verifier: pinned(),
+            limits: Limits::default(),
+            ask_for_retry: false,
+            resumption: None,
+        };
+        assert_eq!(client_with(config).status(), Status::Handshaking);
+    }
+
+    fn without_certificate() -> ClientConnection {
+        let mut c = client();
+        c.allow_empty_certificate();
+        c
+    }
+
+    #[test]
+    fn an_empty_client_certificate_completes_an_optional_request() {
+        let mut c = without_certificate();
+        let mut s = requesting_server(false);
+        pump(&mut c, &mut s, 1);
+        assert!(matches!(s.status(), ServerStatus::Connected { .. }));
+        assert_eq!(s.client_certificate(), None);
+        assert_eq!(c.peer_certificate(), Some(&leaf()[..]));
+        c.write(b"query").unwrap();
+        pump(&mut c, &mut s, 1);
+        assert_eq!(s.read(5), b"query");
+    }
+
+    #[test]
+    fn requests_are_opt_in_and_the_server_can_still_require_a_certificate() {
+        let mut c = client();
+        let mut s = requesting_server(false);
+        s.receive(&c.output()).unwrap();
+        assert_eq!(c.receive(&s.output()).unwrap_err().alert.description, A::UnexpectedMessage);
+
+        let mut c = without_certificate();
+        let mut s = requesting_server(true);
+        s.receive(&c.output()).unwrap();
+        feed(&mut c, &s.output(), 1).unwrap();
+        assert_eq!(s.receive(&c.output()).unwrap_err().alert.description, A::CertificateRequired);
+    }
+
+    #[test]
+    fn a_request_cannot_repeat_replace_server_authentication_or_carry_a_context() {
+        use Msg::*;
+        let request = Request(&[0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3]);
+        for (order, alert) in [
+            (vec![Ee, request, request, Cert, Cv, Fin], A::UnexpectedMessage),
+            (vec![Ee, request, Fin], A::UnexpectedMessage),
+            (vec![Ee, Request(&[0, 0, 0]), Cert, Cv, Fin], A::MissingExtension),
+            (vec![Ee, Request(&[0, 0, 6, 0, 13, 0, 2, 0, 0]), Cert, Cv, Fin], A::DecodeError),
+            (vec![Ee, Request(&[1, 7, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3]), Cert, Cv, Fin], A::IllegalParameter),
+        ] {
+            let mut opts = Opts::honest();
+            opts.order = order;
+            let err = handshake_with(&mut without_certificate(), &mut Fake::new(opts), 100).unwrap_err();
+            assert_eq!(err.alert.description, alert);
+        }
     }
 
     /// Carries bytes between the two until neither has more to say.

@@ -1,12 +1,15 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""run.py [--jobs N] [--summary FILE] COMPILER CACHE [PATTERN...]: runs each errors_test, rattle_test and sh_test with no Bazel.
+"""run.py [--jobs N] [--summary FILE] [--linked FILE] COMPILER CACHE [PATTERN...]: runs each errors_test, rattle_test and sh_test with no Bazel.
 
 An errors_test compiles a file that has to fail, and compares what the compiler prints. A rattle_test runs each #[test]
 function of a crate in a process of its own, through bazel/run_tests.sh as Bazel does. An sh_test is a script. The programs
 that its arguments name are built for it, and one without the tag runs_program is left out. The tests are those that the
 BUILD.bazel files name in the packages that a PATTERN names, like compiler/syntax/tests or tests/... (all, if none is given).
+
+Some tests can't run here, and Bazel has to run them. With --linked, which names a list of such tests, one that is left out
+and is not on the list fails: no lane would run it. A test with the tag manual may be left out.
 
 Nothing is proved: the program_test rule and the proofs have lanes of their own. CACHE keeps what is built. Each failure is
 printed with the test's name, and each test that can't run here with the reason. If one fails, or none is found, it exits with 1.
@@ -147,15 +150,18 @@ def end_scripts_too():
 CHECKS = {"errors_test": check_errors, "rattle_test": check_unit_tests, "sh_test": check_script}
 
 
-def outcome(builder, test):
+def outcome(builder, test, linked=None):
     """What a test came to: ok, skipped or FAILED, with how many tests it ran or with the reason."""
     start = time.monotonic()
     try:
         if "manual" in test.attributes.get("tags", []):
-            raise Unsupported("Bazel too runs it only when it is named")
-        result, note = "ok", CHECKS[test.kind](builder, test)
+            result, note = "skipped", "Bazel too runs it only when it is named"
+        else:
+            result, note = "ok", CHECKS[test.kind](builder, test)
     except Unsupported as reason:
         result, note = "skipped", str(reason)
+        if linked is not None and test.label not in linked:
+            result, note = "FAILED", f"no lane runs it, as it is not in the list of --linked: {reason}"
     except Failure as reason:
         result, note = "FAILED", str(reason)
     text = "" if result == "ok" else f": {note}"
@@ -179,6 +185,7 @@ def main(words, rattle=RATTLE):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--summary", type=Path, help="add the result to this file, in Markdown")
+    parser.add_argument("--linked", type=Path, help="the tests that another job runs through Bazel, one in a line")
     parser.add_argument("compiler", type=Path)
     parser.add_argument("cache", type=Path)
     parser.add_argument("patterns", nargs="*", default=PATTERNS)
@@ -190,8 +197,9 @@ def main(words, rattle=RATTLE):
     for package in dict.fromkeys(it for pattern in args.patterns for it in graph.packages_of(pattern)):
         graph.read(package)
         tests += [graph.tests[it] for it in graph.packages[package] if graph.tests[it].kind in CHECKS]
+    linked = None if args.linked is None else args.linked.read_text().split()
     with ThreadPoolExecutor(args.jobs) as pool:
-        outcomes = list(pool.map(lambda it: outcome(builder, it), tests))
+        outcomes = list(pool.map(lambda it: outcome(builder, it, linked), tests))
     text = summary(outcomes)
     print(text)
     if args.summary:

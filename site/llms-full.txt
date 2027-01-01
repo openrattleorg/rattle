@@ -1,6 +1,6 @@
-# Open Rattle (open Rattle)
+# Open Rattle
 
-> Open Rattle is the open source, fan-made, not-for-profit community fork of the Rattle programming language and the AnTT proof assistant. Unlike upstream anthropics/rattle, it accepts contributions from humans and AI agents. Apache License 2.0. Not affiliated with or endorsed by Anthropic.
+> Open Rattle is the open source community fork of Rattle, a Rust-like programming language whose programs carry machine-checked proofs, and of the AnTT proof assistant. It is fan-made and not for profit. Unlike upstream anthropics/rattle, it accepts contributions from humans and AI agents. Apache License 2.0. Not affiliated with or endorsed by Anthropic.
 
 Rattle is a Rust-like systems language with dependent types, built for AI coding: an AI writes the code and the proof checker tells it when the code is wrong. Contracts and proofs are written in AnTT, and the compiler proves that its x86-64 Linux output matches the program's MIR (the source-to-MIR step is trusted). AnTT builds and runs natively on Apple silicon Macs, with its cache working.
 
@@ -14,7 +14,7 @@ Source: https://github.com/openrattleorg/rattle/blob/main/rattle/docs/GUIDE.md
 
 Rattle should feel familiar if you know Rust. Each value has a single owner, who can lend it to many readers with `&` or to one writer with `&mut`, and the language has structs, enums, pattern matching, generics, traits, closures and `async`.
 
-The main difference is that Rattle asks for a proof wherever the type system can't show that code is safe. You can then use the same machinery to prove that your code is correct. Contracts and proofs are written in AnTT, a proof assistant similar to Agda or Lean, and we explain its syntax as we go. This guide covers the basics, and [the reference](REFERENCE.md) has the detailed rules and edge cases.
+The main difference is that Rattle asks for a proof wherever the type system can't show that code is safe. You can then use the same machinery to prove that your code is correct. Contracts and proofs are written in AnTT, a proof assistant similar to Agda or Lean, and we explain its syntax as we go. This guide covers the basics, and [the reference](REFERENCE.md) has the detailed rules and edge cases. [The cheat sheet for Rust programmers](RUST_TO_RATTLE.md) lists what differs from Rust on one page.
 
 ## Setting up a crate
 
@@ -331,7 +331,7 @@ See the READMEs for [`core`](../library/core/README.md) and [`std`](../library/s
 - **Verified FFI**: Calling [a foreign function](../compiler/backend/abi/ffi/README.md#with-a-verdict) takes its contract as an axiom, and no theorem covers the resulting executable. A program that foreign code calls into needs `proved = False`.
 - **Complete proof generation**: The compiler can't generate proofs for [some safe code](../compiler/proving/proof-terms/README.md#what-is-unsupported), and for some valid functions it generates a proof that doesn't check. Very large functions and crates can also exceed AnTT's step limit.
 - **Compile-time checks for generic types**: A type that is too large, nests too deeply or contains itself may compile and then abort at run time, even in a verified program.
-- **Debug information**: Executables have function names but no line or unwind tables, and an inlined function shows up under its caller's name in profiles and debuggers.
+- **Debug information**: Executables have function names, and line and unwind tables only from a build with no proof and `-g` ([Debugging](DEBUGGING.md)), which place whole functions and not the lines inside them. An inlined function shows up under its caller's name in profiles and debuggers.
 - **Windows**: The compiler runs on Windows, and builds programs for it, only as an unproved preview that you build yourself. [Rattle on Windows](windows.md) says how, and what does not work.
 
 [The reference](REFERENCE.md#other-rules) lists the smaller restrictions.
@@ -402,6 +402,9 @@ What you may look for, coming from Lean, Agda or Rocq, and what AnTT has:
 
 - `sorry`, `admit`: write a hole, `?`, and check with `--allow-holes` (§2.2).
 - `postulate`: write `axiom f : A`, a name with a type and no definition. It is not proved.
+  An axiom statement, and the parameters of a `mod _` block that leads it, refuse two things:
+  tactic calls other than `cap` (`tactic-in-axiom-statement`), and omitted instance lookups (`instance-search-in-axiom-statement`).
+  The statement itself also refuses `unfold … in` (`unfold-in-axiom-statement`).
   A check refuses it until its whole name is in the list `"axioms"` of `antt-project.json`, or behind `--allow-axioms`; the verdict is then `accepted:with-axioms`.
   What a few declarations assume is better a section's parameter (§4.7); excluded middle and choice are axioms of `Prim.Axiom` (§4.8).
   A signature with no definition is refused.
@@ -1249,7 +1252,7 @@ A definition's clauses are shut to everything, the rest of its own file too.
   Its body is then read with `f` unfolded.
   Its signature is not, ever.
   One line serves several declarations if it stands first in a `mod _ where` block around them.
-- `unfold f g in e` opens them for the one expression `e`, in a signature too.
+- `unfold f g in e` opens them for the one expression `e`, in a signature too, except in an `axiom` statement.
   Not in a section's parameters, nor round a recursive call that names a variable bound inside it (`NotYetSupported`).
   A body that must see into an `unfold f g in e` of its own signature needs `unfolding f g` as well.
 - `abbrev f : A` is the exception: such an `f` unfolds everywhere.
@@ -1644,7 +1647,7 @@ AnTT, the proof checker, builds and runs on Apple silicon Macs. The full Rattle 
    target/release/antt check lib
    ```
 
-   It should end with `85 module(s), 2178 declaration(s) admitted, 0 not`.
+   The command should exit with status 0 (`echo $?` right after it shows the status), and the last line should say `0 not` with nothing about errors or limits. The line also counts the modules and declarations, which grow with the library.
 
 4. Try the primer's worked files:
 
@@ -1697,6 +1700,26 @@ Source: https://en.openrattle.org/
 ### What is Rattle?
 
 Rattle is a Rust-like, dependently typed programming language released by Anthropic as a research preview. Programs carry proofs that the AnTT proof assistant checks, down to the machine code on x86-64 Linux. Open Rattle is its open source community fork.
+
+### Who made Rattle?
+
+Anthropic published Rattle and the AnTT proof assistant on 17 December 2026 as a research preview under the Apache License 2.0. Open Rattle is the community fork of both, begun on 19 December 2026.
+
+### How is Rattle different from Rust?
+
+Rattle follows Rust's syntax, ownership and borrowing, and adds contracts and machine-checked proofs. Rust's compiler checks memory safety. A verified Rattle build also checks that each function does what its contract says.
+
+### What is AnTT?
+
+AnTT is the proof assistant in which Rattle's contracts and proofs are written. It implements a cubical type theory, and its small kernel rechecks every proof term.
+
+### Is Rattle ready for production?
+
+No. Rattle is a research preview: it is not security audited and it has known holes. Use it to learn, to experiment and to help build it.
+
+### How do I install Rattle?
+
+There is no installer yet. The AnTT proof checker builds with Cargo in about ten minutes on Linux or on an Apple silicon Mac. The compiler runs on x86-64 Linux. Building it from source takes four to six hours on 12 cores. With a GitHub login you can instead fetch the test build that the project's own checks use, in a few minutes.
 
 ### Is Rattle a programming language for AI coding?
 

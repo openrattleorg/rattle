@@ -171,6 +171,22 @@ fn variables_are_refused_in_nested_constants_but_allowed_in_runtime_arguments() 
     assert_eq!(parse(&source).unwrap_err().kind, ErrorKind::Expected("a constant value"));
     let source = format!("query Q @meta(v: {{nested: {value}}}) {{a}}");
     assert!(parse(&source).is_ok());
+
+    // Every schema value position is constant, even inside a list or object.
+    for source in [
+        "schema @d(v: { nested: [$x] }) { query: Query }",
+        "scalar X @d(v: { nested: [$x] })",
+        "type X { f(x: Int @d(v: [$x])): Int }",
+        "type X { f(x: Int = { nested: [$x] }): Int }",
+        "type X { f: Int @d(v: [$x]) }",
+        "input X { f: Int = { nested: [$x] } }",
+        "enum X { A @d(v: [$x]) }",
+        "directive @d(x: Int = { nested: [$x] }) on FIELD",
+    ] {
+        assert_eq!(parse_schema(source).unwrap_err(), Error {
+            at: source.find("$x").unwrap(), kind: ErrorKind::Expected("a constant value"),
+        }, "{source}");
+    }
 }
 
 #[test]
@@ -188,6 +204,21 @@ fn limits_nested_selections_input_values_and_types() {
                 assert_eq!(parse(&source).unwrap_err().kind, ErrorKind::DepthLimit, "{source}");
             }
         }
+
+        let left = "[".repeat(depth);
+        let right = "]".repeat(depth);
+        let ty = format!("type X {{ f: {left}X{right} }}");
+        let value = format!("input X {{ f: X = {left}1{right} }}");
+        let directive = format!("scalar X @d(v: {left}1{right})");
+        for source in [ty, value, directive] {
+            if depth == MAX_DEPTH {
+                assert!(parse_schema(&source).is_ok(), "{source}");
+            } else {
+                assert_eq!(parse_schema(&source).unwrap_err(), Error {
+                    at: source.find('[').unwrap() + MAX_DEPTH, kind: ErrorKind::DepthLimit,
+                }, "{source}");
+            }
+        }
     }
 }
 
@@ -197,6 +228,12 @@ fn limits_source_bytes_before_scanning_ignored_text() {
     assert!(parse(&format!("{prefix}{{a}}")).is_ok());
     let source = format!("{prefix}{{ab}}");
     assert_eq!(parse(&source).unwrap_err(), Error { at: MAX_BYTES, kind: ErrorKind::ByteLimit });
+
+    let suffix = "scalar S";
+    let at_limit = format!("{}{}", " ".repeat(MAX_BYTES - suffix.len()), suffix);
+    assert!(parse_schema(&at_limit).is_ok());
+    let over_limit = format!("{at_limit} ");
+    assert_eq!(parse_schema(&over_limit).unwrap_err(), Error { at: MAX_BYTES, kind: ErrorKind::ByteLimit });
 }
 
 #[test]
@@ -208,6 +245,11 @@ fn limits_significant_tokens_without_counting_ignored_commas() {
     let too_many = format!("{{{fields}a}}");
     let err = parse(&too_many).unwrap_err();
     assert_eq!(err, Error { at: too_many.len() - 1, kind: ErrorKind::TokenLimit });
+
+    let at_limit = "scalar S,".repeat(MAX_TOKENS / 2);
+    assert_eq!(parse_schema(&at_limit).unwrap().definitions.len(), MAX_TOKENS / 2);
+    let over_limit = format!("{at_limit}scalar T");
+    assert_eq!(parse_schema(&over_limit).unwrap_err(), Error { at: at_limit.len(), kind: ErrorKind::TokenLimit });
 }
 
 #[test]

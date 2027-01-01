@@ -19,7 +19,8 @@ whose context moved is an error, never a silent pass. The bug is planted in a
 copy of .github/ in a temporary folder; the test classes that hold the named
 tests run there, and the control is caught only when exactly the named tests
 fail in them and nothing errors. A test of another class that the bug breaks too
-isn't seen. The whole module runs in a copy with no bug first, and has to pass:
+isn't seen. A row that names a class after the module (MODULE.CLASS, or
+MODULE.CLASS.TEST) runs only that. The whole module runs in a copy with no bug first, and has to pass:
 one that fails there, since the copy lacks a file it reads, would seem to catch
 every bug. Any other result (no failure, another test failing, an import error, a crash)
 fails this script. Each bug is a plausible regression, never a raise or a
@@ -1756,6 +1757,9 @@ CONTROLS = [
     # A job that is cancelled leaves its scripts running.
     ("../rattle/tests/checks/run.py", "for group in list(RUNNING):", "for group in []:",
      "test_crate_checks", "test_a_run_that_is_stopped_ends_its_scripts_too"),
+    # A test that only Bazel can run is left out, and no lane is asked for it.
+    ("../rattle/tests/checks/run.py", "if linked is not None and test.label not in linked:", "if False:",
+     "test_crate_checks", "test_what_no_lane_runs_fails_the_run"),
     # A compiler that prints more than it should passes an errors_test.
     ("../rattle/tests/checks/run.py", "if run.stderr != expected:", "if expected not in run.stderr:",
      "test_crate_checks", "test_a_message_with_a_line_too_many_fails_the_run"),

@@ -1,4 +1,4 @@
-# Open Rattle: open source Rattle you can contribute to
+# Open Rattle: a Rust-like language whose programs carry machine-checked proofs
 
 <!-- intro:start -->
 Open Rattle is the open source community fork of Rattle, a Rust-like programming language whose programs carry machine-checked proofs.
@@ -11,9 +11,7 @@ English · [简体中文](docs/i18n/README.zh.md) · [繁體中文](docs/i18n/RE
 <!-- sponsors:start -->
 **Sponsors:**
 
-<a href="https://github.com"><img src="site/sponsors/github.svg" alt="GitHub" width="320" height="88"></a><br>
-<a href="https://www.coderabbit.ai"><img src="site/sponsors/coderabbit.svg" alt="CodeRabbit" width="320" height="88"></a><br>
-<a href="https://latchkey.dev"><img src="site/sponsors/latchkey.svg" alt="Latchkey" width="320" height="88"></a><br>
+<a href="https://github.com"><img src="site/sponsors/github.svg" alt="GitHub" width="232" height="64"></a> &nbsp; <a href="https://www.coderabbit.ai"><img src="site/sponsors/coderabbit.svg" alt="CodeRabbit" width="232" height="64"></a> &nbsp; <a href="https://latchkey.dev"><img src="site/sponsors/latchkey.svg" alt="Latchkey" width="232" height="64"></a>
 
 [Become a sponsor →](https://github.com/openrattleorg/rattle/issues/new?title=Sponsor+Open+Rattle)
 <!-- sponsors:end -->
@@ -23,6 +21,73 @@ English · [简体中文](docs/i18n/README.zh.md) · [繁體中文](docs/i18n/RE
 <p align="center">
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
+
+## What Rattle is
+
+Rattle is a systems programming language in the Rust family. It has ownership, borrowing, traits and generics, and no garbage collector. What it adds is proof: a function states what it requires and what it ensures, and a verified build fails until AnTT, the proof checker, accepts a proof of each statement.
+
+This matters most when an AI model writes the code. A model writes faster than a person can read, so a machine has to do the checking. In Rattle, a program that breaks its own contract fails the verified build, whoever wrote it. The contracts of foreign functions, such as C code that you link, are the exception: Rattle assumes them and does not prove them.
+
+Anthropic published Rattle on 17 December 2026 as a research preview that takes no contributions. Open Rattle is the community fork that does, from people and from AI agents. It is not affiliated with or endorsed by Anthropic.
+
+## A function and its proof
+
+The code, from [a small test crate](rattle/tests/programs/separate/a/src/lib.rt). `#[total]` says that the function does not panic and terminates. `ensures` says what it returns.
+
+```rattle
+#[total]
+pub fn max(x: u8, y: u8) -> u8
+    ensures { result ≡ specs.larger x y }
+{
+    if x < y { y } else { x }
+}
+```
+
+The meaning of `larger`, written in AnTT in [the crate's `specs/` folder](rattle/tests/programs/separate/a/specs/Lib.antt):
+
+```antt
+abbrev pub larger : ℕ → ℕ → ℕ
+larger x y = cond (ltb x y) y x
+```
+
+The proof, in [the crate's `proofs/` folder](rattle/tests/programs/separate/a/proofs/Lib.antt). It has one case for each branch of the `if`, and a tactic closes each:
+
+```antt
+pub max {𝓁} : needs.max-needs {𝓁}
+max = record { returns = λ known. elim known.if-x-y.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+```
+
+If `max` returned `y` in both branches, its contract would be false for `x = 1` and `y = 0`, so no proof could exist and the verified build would fail. [The guide](rattle/docs/GUIDE.md#contracts) explains every line of this example.
+
+## Where it stands
+
+The facts on 1 January 2027. The counted tables under [Platform support](#platform-support) hold the details.
+
+| Question | Answer |
+|---|---|
+| Who made Rattle? | Anthropic published it on 17 December 2026 as a research preview under the Apache License 2.0 |
+| What is Open Rattle? | The community fork of Rattle, begun on 19 December 2026. It takes contributions; upstream does not |
+| Where does the compiler run? | On x86-64 Linux, and it compiles programs for x86-64 Linux. Other systems are in development |
+| Where does the proof checker run? | AnTT builds with Cargo on Linux and on Apple silicon Macs |
+| How far do the proofs reach? | To the machine code on x86-64 Linux, for a program without foreign code. The step from source to MIR is trusted: see [the threat model](rattle/docs/THREAT_MODEL.md) |
+| Is it ready for production? | No. It is not security audited and has known holes: see [Security considerations](#security-considerations) |
+| How do I get it? | Build the proof checker in [about ten minutes](#try-it-in-ten-minutes). [Build the compiler](rattle/README.md#building-from-source), which takes hours, or [fetch the one that CI uses](stack/README.md#build-and-test) |
+| Is it part of Anthropic? | No. Open Rattle is not affiliated with or endorsed by Anthropic |
+
+## Try it in ten minutes
+
+AnTT, the proof checker, builds with Cargo on Linux and on Apple silicon Macs. You need Git and [rustup](https://rustup.rs); the first `cargo` run installs the pinned toolchain.
+
+```sh
+git clone https://github.com/openrattleorg/rattle
+cd rattle/antt
+cargo build --release -p antt -p antt-core
+target/release/antt check lib
+```
+
+The last command checks AnTT's standard library. Its last line should say how many declarations were admitted, and `0 not`. Now you can change a proof under `antt/lib` and check it again. [Building AnTT on macOS](antt/docs/building-on-macos.md) has the details, and [the primer](antt/docs/primer.md) teaches the language. The Rattle compiler is a longer build, on x86-64 Linux: see [building from source](rattle/README.md#building-from-source). To skip that build, log in to GitHub with `gh` and [fetch the compiler that CI uses](stack/README.md#build-and-test). It is a test build, not a release, and the scripts on that page build without proofs.
+
+## You are welcome here
 
 **Welcome!** Open Rattle is the open source community fork of [Rattle](https://github.com/anthropics/rattle), the Rust-like language from Anthropic whose programs come with machine-checked proofs. Upstream is a research preview that does not take contributions. Here, we do: from people, from AI agents, and from people working with agents. Website: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Packages: [crates.openrattle.org](https://crates.openrattle.org/) lists them; anyone can [publish one](stack/cargo-rattle/GUIDE.md#publish-a-package).
 
@@ -36,6 +101,16 @@ Feel free to submit any issue or pull request. We never ban anyone for an honest
 
 > [!NOTE]
 > Open Rattle is not affiliated with or endorsed by Anthropic. "Rattle" is the name of Anthropic's upstream project. This fork is run by its contributors, and our changes to upstream files are in the Git history.
+
+## Your first pull request
+
+| Step | What to do |
+|---|---|
+| 1. Pick one small thing | A typo, an unclear step in a doc, or a [good first issue](https://github.com/openrattleorg/rattle/labels/good%20first%20issue) |
+| 2. Fork and branch | Fork this repository on GitHub and make a branch named for the change |
+| 3. Make the change | One topic. Commit, run `python3 tools/check.py` and fix what it reports (required) |
+| 4. Open the pull request | Into `main`. Put the line the command printed in the template, and say which AI model helped, if one did |
+| 5. Read the answer | Checks and a review come back. Fix what they find and push again; it merges once every check passes |
 
 ## Start here
 
@@ -56,29 +131,6 @@ Feel free to submit any issue or pull request. We never ban anyone for an honest
 - **Code:** [`rattle/`](rattle/README.md) contains the language, compiler and standard library; [`antt/`](antt/README.md) is the proof checker; [`stack/`](stack/README.md) is the web application stack. Its crate index shows what each crate does and what it depends on.
 - **Docs:** The [language guide](rattle/docs/GUIDE.md) lives under `rattle/docs/`. Root [`docs/`](docs/templates/project-yaml/README.md) holds project YAML templates; [`stack/docs/`](stack/docs/README.md) is the tool that generates API pages.
 - **Status:** Start with the [crate index](stack/README.md) or [platform support](#platform-support) for what works now. [PLAN](PLAN.yaml) lists current goals, [TODO](TODO.yaml) lists specific open tasks, and [ROADMAP](ROADMAP.yaml) maps longer-term platform targets.
-
-## Try it in ten minutes
-
-AnTT, the proof checker, builds with Cargo on Linux and on Apple silicon Macs. You need Git and [rustup](https://rustup.rs); the first `cargo` run installs the pinned toolchain.
-
-```sh
-git clone https://github.com/openrattleorg/rattle
-cd rattle/antt
-cargo build --release -p antt -p antt-core
-target/release/antt check lib
-```
-
-The last command checks AnTT's standard library. Its last line should say how many declarations were admitted, and `0 not`. Now you can change a proof under `antt/lib` and check it again. [Building AnTT on macOS](antt/docs/building-on-macos.md) has the details, and [the primer](antt/docs/primer.md) teaches the language. The Rattle compiler is a longer build, on x86-64 Linux: see [building from source](rattle/README.md#building-from-source).
-
-## Your first pull request
-
-| Step | What to do |
-|---|---|
-| 1. Pick one small thing | A typo, an unclear step in a doc, or a [good first issue](https://github.com/openrattleorg/rattle/labels/good%20first%20issue) |
-| 2. Fork and branch | Fork this repository on GitHub and make a branch named for the change |
-| 3. Make the change | One topic. Commit, run `python3 tools/check.py` and fix what it reports (required) |
-| 4. Open the pull request | Into `main`. Put the line the command printed in the template, and say which AI model helped, if one did |
-| 5. Read the answer | Checks and a review come back. Fix what they find and push again; it merges once every check passes |
 
 ## How Open Rattle compares
 

@@ -207,6 +207,7 @@ impl Facts {
         self.labels.get(id)
     }
 
+    /// The jump `id`: the step that it leaves from, and the jump before it to the same label.
     #[inline]
     pub fn jump(&self, id: JumpId) -> Jump
         requires { HasJump self.now id }
@@ -215,6 +216,7 @@ impl Facts {
         self.jumps.get(id)
     }
 
+    /// The local `id`: its root place, its scope and its last access.
     #[inline]
     pub fn local(&self, id: LocalId) -> Local
         requires { HasLocal self.now id }
@@ -223,6 +225,7 @@ impl Facts {
         self.locals.get(id)
     }
 
+    /// The place `id`: its parent, how it is reached from that, and its regions.
     #[inline]
     pub fn place(&self, id: PlaceId) -> Place
         requires { HasPlace self.now id }
@@ -231,6 +234,7 @@ impl Facts {
         self.places.get(id)
     }
 
+    /// The loan `id`: what is borrowed, how, into which origin and at which step.
     #[inline]
     pub fn loan(&self, id: LoanId) -> Loan
         requires { HasLoan self.now id }
@@ -239,6 +243,8 @@ impl Facts {
         self.loans.get(id)
     }
 
+    /// The last local in scope at the step being built, from which `Local::outer` leads to others. Plain
+    /// temporaries are left out, unless the body has freezes.
     #[inline]
     pub fn innermost(&self) -> Option<LocalId>
         ensures { IfSome result (HasLocal self.now) }
@@ -246,11 +252,14 @@ impl Facts {
         self.innermost
     }
 
+    /// Whether an access has been added since the last step was made.
     #[inline]
     pub fn has_pending_access(&self) -> bool {
         self.pending != self.accesses.next_id()
     }
 
+    /// The variable's local, or `None` if it has none: it isn't declared yet, or it holds no loan and can't be
+    /// lent.
     #[inline]
     pub fn local_of(&self, variable: Variable) -> Option<LocalId>
         requires { variable.field-0 < self.now.variables }
@@ -259,6 +268,7 @@ impl Facts {
         self.bindings.get(Id::new(variable.index()))
     }
 
+    /// The place that was remembered for the body's `source`, or `None` if there is none yet.
     #[inline]
     pub fn known_place(&self, source: body::Place) -> Option<PlaceId>
         requires { source.field-0 < self.now.sources }
@@ -267,6 +277,7 @@ impl Facts {
         self.known.get(Id::new(source.index()))
     }
 
+    /// The last place in the bucket of `hash`. `Place::earlier_in_bucket` leads to the others.
     #[inline]
     pub fn last_in_bucket(&self, hash: u32) -> Option<PlaceId>
         ensures { IfSome result (HasPlace self.now) }
@@ -274,6 +285,8 @@ impl Facts {
         self.buckets.get(Id::new(hash % self.buckets.len()))
     }
 
+    /// Makes `place` the last of the bucket of `hash`. Its `earlier_in_bucket` has to name the one that was last
+    /// before.
     #[inline]
     pub fn set_last_in_bucket(&mut self, hash: u32, place: PlaceId)
         requires { HasPlace self.old place }
@@ -283,6 +296,7 @@ impl Facts {
         self.buckets.set(bucket, Some(place));
     }
 
+    /// Records the variable's local, which `local_of` then gives.
     #[inline]
     pub fn bind(&mut self, variable: Variable, local: LocalId)
         requires variable { variable.field-0 < self.old.variables }
@@ -292,6 +306,7 @@ impl Facts {
         self.bindings.set(Id::new(variable.index()), Some(local));
     }
 
+    /// Records the place of the body's `source`, which `known_place` then gives.
     #[inline]
     pub fn remember(&mut self, source: body::Place, place: PlaceId)
         requires source { source.field-0 < self.old.sources }
@@ -301,6 +316,8 @@ impl Facts {
         self.known.set(Id::new(source.index()), Some(place));
     }
 
+    /// The label that an exit of this depth goes to, where 0 is the innermost block or loop: a block's end or a
+    /// loop's head.
     pub fn target(&self, depth: u32) -> LabelId
         requires { depth < self.now.targets }
         ensures { HasLabel self.now result }
@@ -323,6 +340,7 @@ impl Facts {
 
     // Building
 
+    /// Lets places name regions, and loans origins, below these counts. The counts can't shrink.
     #[inline]
     pub fn allow(&mut self, regions: u32, origins: u32)
         requires { (self.old.regions ≤ regions) × (self.old.origins ≤ origins) }
@@ -334,6 +352,7 @@ impl Facts {
         self.origin_count = origins;
     }
 
+    /// Sets what `innermost` gives, as when a local is declared or a scope ends.
     #[inline]
     pub fn set_innermost(&mut self, local: Option<LocalId>)
         requires { IfSome local (HasLocal self.old) }
@@ -342,6 +361,7 @@ impl Facts {
         self.innermost = local;
     }
 
+    /// Enters a block or a loop, whose exits go to `label`.
     pub fn push_target(&mut self, label: LabelId)
         requires { HasLabel self.old label }
         ensures keeps { KeepAll self.old self.new }
@@ -350,6 +370,7 @@ impl Facts {
         self.targets.push(label);
     }
 
+    /// Leaves the innermost block or loop.
     pub fn pop_target(&mut self)
         ensures keeps { KeepAll self.old self.new }
         ensures targets { self.new.targets ≡ self.old.targets - 1 }
@@ -357,6 +378,7 @@ impl Facts {
         self.targets.pop();
     }
 
+    /// Adds an access of `place` to the step being built, and makes it the last access of the place's local.
     #[inline(always)]
     pub fn add_access(&mut self, action: Action, place: PlaceId)
         requires { HasPlace self.old place }
@@ -377,6 +399,7 @@ impl Facts {
         self.set_local(id, local);
     }
 
+    /// Adds `access` to the accesses table and returns its id. The local's `last_access` is the caller's to set.
     #[inline]
     fn push_access(&mut self, access: Access) -> AccessId
         requires { IsAccess self.old access }
@@ -419,6 +442,8 @@ impl Facts {
         }
     }
 
+    /// Builds the step from `point`, `control` and the pending accesses, and starts the next one. Returns the built
+    /// step's id. It records no label or jump, which `add_step` does.
     #[inline]
     fn push_step(&mut self, point: Point, control: Control) -> StepId
         requires point { point.field-0 < self.old.points }

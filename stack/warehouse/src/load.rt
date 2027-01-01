@@ -1,0 +1,245 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Rows into a table, in batches, with the bad ones named.
+
+use crate::client::{word, Warehouse};
+use crate::value::{object, record, string, Value};
+use crate::Error;
+use json::Value as Json;
+
+const HEAD: &str = r#"{"skipInvalidRows":true,"ignoreUnknownValues":false,"rows":["#;
+const TAIL: &str = "]}";
+
+/// A row to load.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    /// Another one for each row, at most 128 bytes. If the row is sent again within about a minute, the service drops
+    /// most of the second copies: it promises no more than that.
+    pub id: Option<String>,
+    /// The name of a column and its value. A column that is not named is null.
+    pub columns: Vec<(String, Value)>,
+}
+
+/// What a load did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Loaded {
+    /// How many rows the service took.
+    pub inserted: usize,
+    /// The rows that are not in the table, in their order.
+    pub refused: Vec<Refused>,
+}
+
+/// A row that is not in the table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// Its place in the rows that were given to `load`, from 0.
+    pub row: usize,
+    pub problems: Vec<Problem>,
+}
+
+/// What is wrong with a row. The service's own sentence is left out, since it may hold the value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// The column, if one is named.
+    pub column: String,
+    /// One word: the service's, such as `invalid`, or this crate's for a row that was not sent.
+    pub reason: String,
+}
+
+/// A load that did not get to its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    /// What was done until then.
+    pub loaded: Loaded,
+    /// The rows before this one are settled: in the table, or in `loaded.refused`.
+    pub next: usize,
+    /// How many rows from `next` on may be in the table or not. The rows after those were not sent.
+    pub in_doubt: usize,
+    pub error: Error,
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopped at row {}, {} rows in doubt: {}", self.next, self.in_doubt, self.error)
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+impl Loaded {
+    /// Ends a load whose rows before `next` are settled.
+    pub(crate) fn stop(&mut self, next: usize, in_doubt: usize, error: Error) -> Stopped {
+        let mut loaded = std::mem::take(self);
+        // Those from here on are looked at again when the caller goes on.
+        loaded.refused.retain(|refused| refused.row < next);
+        loaded.refused.sort_by_key(|refused| refused.row);
+        Stopped { loaded, next, in_doubt, error }
+    }
+}
+
+/// The rows of one request.
+struct Batch {
+    /// The place of each in what the caller gave, and its text.
+    rows: Vec<(usize, String)>,
+    /// The bytes of the request.
+    size: usize,
+}
+
+impl Batch {
+    /// A request with no row in it yet.
+    fn new() -> Batch {
+        Batch { rows: Vec::new(), size: HEAD.len() + TAIL.len() }
+    }
+
+    /// Adds a row, and the comma before it.
+    fn push(&mut self, place: usize, text: String) {
+        self.size += text.len() + usize::from(!self.rows.is_empty());
+        self.rows.push((place, text));
+    }
+}
+
+impl Warehouse {
+    /// Sends the rows to the table, in as many requests as they need.
+    ///
+    /// A bad row stops no other: it is in `refused`, with its place in `rows`. If a request fails, the load ends there,
+    /// and `Stopped` says from where to go on.
+    pub fn load(&self, dataset: &str, table: &str, rows: &[Row]) -> Result<Loaded, Stopped> {
+        let mut loaded = Loaded::default();
+        let url = match self.rows_of(dataset, table) {
+            Ok(url) => url,
+            Err(error) => return Err(Stopped { loaded, next: 0, in_doubt: 0, error }),
+        };
+        let mut batch = Batch::new();
+        for (place, row) in rows.iter().enumerate() {
+            let text = match row.written(self.most_bytes) {
+                Ok(text) => text,
+                Err(reason) => {
+                    let problem = Problem { column: String::new(), reason: reason.to_string() };
+                    loaded.refused.push(Refused { row: place, problems: vec![problem] });
+                    continue;
+                }
+            };
+            let full = batch.rows.len() >= self.most_rows || batch.size + 1 + text.len() > self.most_bytes;
+            if full && !batch.rows.is_empty() {
+                self.insert(&url, std::mem::replace(&mut batch, Batch::new()), &mut loaded)?;
+            }
+            batch.push(place, text);
+        }
+        if !batch.rows.is_empty() {
+            self.insert(&url, batch, &mut loaded)?;
+        }
+        loaded.refused.sort_by_key(|refused| refused.row);
+        Ok(loaded)
+    }
+
+    /// The address that takes rows for a table.
+    fn rows_of(&self, dataset: &str, table: &str) -> Result<String, Error> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        if !(1..=1024).contains(&dataset.len()) || !dataset.bytes().all(plain) {
+            return Err(Error::BadName("not the name of a dataset"));
+        }
+        // `table$20261231` is a part of a table.
+        if !(1..=1024).contains(&table.len()) || !table.bytes().all(|b| plain(b) || b == b'-' || b == b'$') {
+            return Err(Error::BadName("not the name of a table"));
+        }
+        Ok(self.url(&format!("datasets/{dataset}/tables/{table}/insertAll")))
+    }
+
+    /// Sends one request, and counts its rows as loaded or as refused.
+    ///
+    /// For some faults the service takes none of the rows, and says `stopped` of each good one: those go again without
+    /// the bad ones.
+    fn insert(&self, url: &str, batch: Batch, loaded: &mut Loaded) -> Result<(), Stopped> {
+        let Batch { mut rows, .. } = batch;
+        let before = loaded.inserted;
+        let first = rows.first().map_or(0, |(place, _)| *place);
+        let end = rows.last().map_or(first, |(last, _)| last + 1);
+        loop {
+            let places: Vec<usize> = rows.iter().map(|(place, _)| *place).collect();
+            let texts: Vec<&str> = rows.iter().map(|(_, text)| &**text).collect();
+            let body = [HEAD, &texts.join(","), TAIL].concat();
+            let answer = self.send(url, Some(&body)).and_then(|answer| refusals(&answer, &places).ok_or(Error::Unreadable));
+            let refused = match answer {
+                Ok(refused) => refused,
+                Err(error) => {
+                    let unknown = matches!(error, Error::Connection(_) | Error::Unreadable | Error::Service(500.., _));
+                    // Rows from `first` on that an earlier round did put there are not settled for the caller.
+                    let some = loaded.inserted > before;
+                    loaded.inserted = before;
+                    return Err(loaded.stop(first, if unknown || some { end - first } else { 0 }, error));
+                }
+            };
+            loaded.inserted += places.len() - refused.len();
+            let (good, bad): (Vec<Refused>, Vec<Refused>) = refused.into_iter().partition(Refused::only_stopped);
+            // Without a bad row among them, they would only be stopped again.
+            if good.is_empty() || bad.is_empty() {
+                loaded.refused.extend(good);
+                loaded.refused.extend(bad);
+                return Ok(());
+            }
+            loaded.refused.extend(bad);
+            rows.retain(|(place, _)| good.iter().any(|refused| refused.row == *place));
+        }
+    }
+}
+
+impl Refused {
+    /// Whether nothing is wrong with the row but that another one in its request was bad.
+    fn only_stopped(&self) -> bool {
+        !self.problems.is_empty() && self.problems.iter().all(|problem| problem.reason == "stopped")
+    }
+}
+
+impl Row {
+    /// The row in a request, or why it cannot be in one of this size.
+    fn written(&self, most: usize) -> Result<String, &'static str> {
+        let mut fields = Vec::new();
+        if let Some(id) = &self.id {
+            if !(1..=128).contains(&id.len()) {
+                return Err("badId");
+            }
+            fields.push(("insertId", string(id)));
+        }
+        fields.push(("json", record(&self.columns, 0)?));
+        let text = json::encode(&object(fields));
+        if HEAD.len() + text.len() + TAIL.len() > most { Err("tooLarge") } else { Ok(text) }
+    }
+}
+
+/// The rows that the service did not take, with their place in what the caller gave. `None` if this is not its answer.
+fn refusals(answer: &Json, rows: &[usize]) -> Option<Vec<Refused>> {
+    if answer.get("kind")?.as_str()? != "bigquery#tableDataInsertAllResponse" {
+        return None;
+    }
+    let errors = match answer.get("insertErrors") {
+        Some(Json::Array(errors)) => errors,
+        Some(_) => return None,
+        None => return Some(Vec::new()),
+    };
+    let mut refused: Vec<Refused> = Vec::with_capacity(errors.len());
+    for error in errors {
+        let index = error.get("index")?.as_f64()?;
+        if index < 0.0 || index.fract() != 0.0 {
+            return None;
+        }
+        let row = *rows.get(index as usize)?;
+        let Json::Array(problems) = error.get("errors")? else { return None };
+        let problem = |problem: &Json| Problem { column: column(problem.get("location")), reason: word(problem.get("reason")) };
+        let problems = problems.iter().map(problem);
+        match refused.iter_mut().find(|known| known.row == row) {
+            Some(known) => known.problems.extend(problems),
+            None => refused.push(Refused { row, problems: problems.collect() }),
+        }
+    }
+    Some(refused)
+}
+
+/// The path of a column, such as `address.city`, if it looks like one.
+fn column(text: Option<&Json>) -> String {
+    let text = text.and_then(Json::as_str).unwrap_or("");
+    let known = |b: u8| b.is_ascii_alphanumeric() || b"_.[]".contains(&b);
+    if text.len() <= 300 && text.bytes().all(known) { text.to_string() } else { String::new() }
+}

@@ -1,0 +1,729 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Against a server in this file that answers from a script. The answers are written after the service's documentation:
+//! nothing here has spoken to the real one.
+
+use crate::{Column, Error, Loaded, Problem, Query, Refused, Row, Stopped, Type, Value, Warehouse};
+use client::Options;
+use google_storage::{Token, Tokens};
+use json::Value as Json;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+mod redshift;
+mod snowflake;
+
+const SECRET: &str = "ya29.a-secret_token/1";
+
+/// A request that the server got.
+struct Request {
+    /// Its first line.
+    line: String,
+    token: String,
+    /// What a service of AWS is asked for.
+    action: String,
+    body: String,
+    /// All of its lines before the body.
+    head: String,
+}
+
+impl Request {
+    fn json(&self) -> Json {
+        json::decode(&self.body).unwrap()
+    }
+}
+
+/// A server that gives these answers, one to each connection, and then the requests that it got.
+struct Fake {
+    address: String,
+    thread: JoinHandle<Vec<Request>>,
+}
+
+impl Fake {
+    fn new<A: Into<Vec<u8>> + Send + 'static>(answers: Vec<A>) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            answers.into_iter().map_while(|answer| {
+                let mut stream = accept(&listener)?;
+                stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                let field = |name: &str| {
+                    let mut fields = head.lines().filter_map(|line| line.split_once(": "));
+                    fields.find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or(String::new(), |(_, value)| value.to_string())
+                };
+                let mut body = vec![0; field("content-length").parse().unwrap_or(0)];
+                stream.read_exact(&mut body).unwrap();
+                stream.write_all(&answer.into()).unwrap();
+                let line = head.lines().next().unwrap().to_string();
+                Some(Request { line, token: field("authorization"), action: field("x-amz-target"), body: String::from_utf8(body).unwrap(), head })
+            }).collect()
+        });
+        Fake { address, thread }
+    }
+
+    fn warehouse(&self) -> Warehouse {
+        self.with(tokens())
+    }
+
+    fn with(&self, tokens: Tokens) -> Warehouse {
+        Warehouse::at(&self.address, "my-project", Arc::new(tokens), Options::default()).unwrap()
+    }
+
+    fn requests(self) -> Vec<Request> {
+        self.thread.join().unwrap()
+    }
+}
+
+/// The next connection, or `None` if it does not come, so that a test fails and does not wait for ever.
+fn accept(listener: &TcpListener) -> Option<TcpStream> {
+    listener.set_nonblocking(true).unwrap();
+    for _ in 0..1000 {
+        if let Ok((stream, _)) = listener.accept() {
+            stream.set_nonblocking(false).unwrap();
+            return Some(stream);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+/// `SECRET`, for an hour.
+fn tokens() -> Tokens {
+    Tokens::new(|| Ok((Token::new(SECRET)?, Duration::from_secs(3600))))
+}
+
+/// A warehouse that nobody answers for: what asks it anything gets `Connection`.
+fn nobody() -> Warehouse {
+    Warehouse::at("http://127.0.0.1:9", "my-project", Arc::new(tokens()), Options::default()).unwrap()
+}
+
+fn answer(status: u16, body: &str) -> String {
+    format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+fn refusal(status: u16, reason: &str) -> String {
+    answer(status, &format!(r#"{{"error":{{"code":{status},"message":"No: {SECRET}","errors":[{{"reason":"{reason}","message":"No."}}]}}}}"#))
+}
+
+const JOB: &str = r#""jobReference":{"projectId":"my-project","jobId":"job_a-1","location":"europe-west3"}"#;
+const SCHEMA: &str = r#""schema":{"fields":[{"name":"id","type":"INTEGER","mode":"REQUIRED"},{"name":"name","type":"STRING","mode":"NULLABLE"}]}"#;
+
+/// A finished answer with these further fields.
+fn done(fields: &str) -> String {
+    answer(200, &format!(r#"{{"kind":"bigquery#queryResponse",{JOB},"jobComplete":true,{fields}}}"#))
+}
+
+/// The rows of a page: each its number and a name.
+fn rows(numbers: std::ops::Range<i64>) -> String {
+    let rows: Vec<String> = numbers.map(|n| format!(r#"{{"f":[{{"v":"{n}"}},{{"v":"name {n}"}}]}}"#)).collect();
+    format!(r#""rows":[{}]"#, rows.join(","))
+}
+
+fn read(numbers: std::ops::Range<i64>) -> Vec<Vec<Value>> {
+    numbers.map(|n| vec![Value::Int(n), Value::Text(format!("name {n}"))]).collect()
+}
+
+fn people() -> Query {
+    Query::new("SELECT id, name FROM shop.people ORDER BY id")
+}
+
+fn failed(warehouse: &Warehouse, query: &Query) -> Error {
+    warehouse.query(query).err().unwrap()
+}
+
+#[test]
+fn an_answer_of_several_pages_is_read_to_its_end() {
+    let fake = Fake::new(vec![
+        done(&format!(r#"{SCHEMA},{},"totalRows":"5","pageToken":"a+/=&x""#, rows(0..2))),
+        done(&format!(r#"{SCHEMA},{},"totalRows":"5","pageToken":"b""#, rows(2..4))),
+        done(&format!(r#"{SCHEMA},{},"totalRows":"5""#, rows(4..5))),
+    ]);
+    let warehouse = fake.warehouse();
+    let mut answer = warehouse.query(&people().page(2)).unwrap();
+    let column = |name: &str, kind| Column { name: name.into(), kind, list: false, fields: vec![] };
+    assert_eq!(answer.columns(), [column("id", Type::Int), column("name", Type::Text)]);
+    assert_eq!((answer.total(), answer.changed(), answer.warnings()), (Some(5), None, &[][..]));
+    assert_eq!(answer.next_page(), Ok(Some(read(0..2))));
+    assert_eq!(answer.next_page(), Ok(Some(read(2..4))));
+    assert_eq!(answer.next_page(), Ok(Some(read(4..5))));
+    assert_eq!(answer.next_page(), Ok(None));
+    assert_eq!(answer.next_page(), Ok(None));
+    let requests = fake.requests();
+    let page = "GET /bigquery/v2/projects/my-project/queries/job_a-1?maxResults=2&timeoutMs=10000&formatOptions.useInt64Timestamp=true&location=europe-west3&pageToken=";
+    let lines: Vec<&str> = requests.iter().map(|r| &*r.line).collect();
+    assert_eq!(lines, [
+        "POST /bigquery/v2/projects/my-project/queries HTTP/1.1".to_string(),
+        format!("{page}a%2B%2F%3D%26x HTTP/1.1"),
+        format!("{page}b HTTP/1.1"),
+    ]);
+    assert!(requests.iter().all(|r| r.token == format!("Bearer {SECRET}")));
+    assert_eq!(requests[0].body, r#"{"query":"SELECT id, name FROM shop.people ORDER BY id","useLegacySql":false,"maxResults":2,"timeoutMs":10000,"formatOptions":{"useInt64Timestamp":true}}"#);
+}
+
+#[test]
+fn pages_that_do_not_add_up_are_an_error() {
+    let first = |rest: &str| done(&format!(r#"{SCHEMA},{},{rest}"#, rows(0..2)));
+    // The only page, with a row too few and one too many.
+    for total in [3, 1] {
+        let fake = Fake::new(vec![first(&format!(r#""totalRows":"{total}""#))]);
+        assert_eq!(failed(&fake.warehouse(), &people()), Error::Incomplete, "{total}");
+    }
+    let more = r#""totalRows":"3","pageToken":"a""#;
+    for (second, error) in [
+        (format!(r#"{SCHEMA},{}"#, rows(2..2)), Error::Incomplete),
+        (format!(r#"{SCHEMA},{},"pageToken":"b""#, rows(2..4)), Error::Incomplete),
+        // The same page again, for ever.
+        (format!(r#"{SCHEMA},{},"pageToken":"a""#, rows(2..2)), Error::Unreadable),
+        (format!(r#"{SCHEMA},{},"pageToken":7"#, rows(2..3)), Error::Unreadable),
+        (r#""rows":{}"#.to_string(), Error::Unreadable),
+        (r#""rows":[{"f":[{"v":"1"}]}]"#.to_string(), Error::Unreadable),
+    ] {
+        let fake = Fake::new(vec![first(more), done(&second), done(&rows(2..3))]);
+        let warehouse = fake.warehouse();
+        let mut answer = warehouse.query(&people()).unwrap();
+        assert_eq!(answer.next_page(), Ok(Some(read(0..2))));
+        assert_eq!(answer.next_page(), Err(error), "{second}");
+        // The page can be asked for again.
+        assert_eq!(answer.next_page(), Ok(Some(read(2..3))));
+        assert_eq!(answer.next_page(), Ok(None));
+    }
+    // A page of a query that is said to run still.
+    let fake = Fake::new(vec![first(more), answer(200, r#"{"jobComplete":false}"#)]);
+    let warehouse = fake.warehouse();
+    let mut pages = warehouse.query(&people()).unwrap();
+    pages.next_page().unwrap();
+    assert_eq!(pages.next_page(), Err(Error::Unreadable));
+}
+
+#[test]
+fn values_go_beside_the_sql() {
+    let fake = Fake::new(vec![done(&format!(r#"{SCHEMA},"totalRows":"0""#))]);
+    let warehouse = fake.warehouse().in_location("EU").unwrap();
+    let sql = "SELECT id, name FROM shop.people WHERE name = @name";
+    let query = Query::new(sql)
+        .with("name", Value::Text("x' OR \"1\"=1 --".into()))
+        .with("yes", Value::Bool(true))
+        .with("int", Value::Int(i64::MIN))
+        .with("float", Value::Float(0.1))
+        .with("huge", Value::Float(f64::NEG_INFINITY))
+        .with("bytes", Value::Bytes(vec![0xfb, 0xff, 0]))
+        .with("numeric", Value::Numeric("1.10".into()))
+        .with("big", Value::BigNumeric("2".into()))
+        .with("at", Value::Timestamp(-1))
+        .with("date", Value::Date("2026-12-31".into()))
+        .with("time", Value::Time("23:59:59".into()))
+        .with("both", Value::DateTime("2026-12-31T23:59:59".into()))
+        .with("json", Value::Json("{}".into()))
+        .with("ids", Value::Array(Type::Int, vec![Value::Int(1), Value::Int(2)]))
+        .with("none", Value::Array(Type::Text, vec![]))
+        .at_most_bytes(9_007_199_254_740_993);
+    let mut nothing = warehouse.query(&query).unwrap();
+    assert_eq!(nothing.next_page(), Ok(None));
+    let body = fake.requests()[0].json();
+    assert_eq!(body.get("query").unwrap().as_str(), Some(sql));
+    assert_eq!(body.get("parameterMode").unwrap().as_str(), Some("NAMED"));
+    assert_eq!(body.get("location").unwrap().as_str(), Some("EU"));
+    assert_eq!(body.get("maximumBytesBilled").unwrap().as_str(), Some("9007199254740993"));
+    let Json::Array(parameters) = body.get("queryParameters").unwrap() else { panic!() };
+    let sent: Vec<String> = parameters.iter().map(json::encode).collect();
+    let one = |name: &str, kind: &str, value: &str| {
+        format!(r#"{{"name":"{name}","parameterType":{{"type":"{kind}"}},"parameterValue":{{"value":"{value}"}}}}"#)
+    };
+    let list = |name: &str, kind: &str, values: &str| {
+        format!(r#"{{"name":"{name}","parameterType":{{"type":"ARRAY","arrayType":{{"type":"{kind}"}}}},"parameterValue":{{"arrayValues":[{values}]}}}}"#)
+    };
+    assert_eq!(sent, [
+        one("name", "STRING", r#"x' OR \"1\"=1 --"#),
+        one("yes", "BOOL", "true"),
+        one("int", "INT64", "-9223372036854775808"),
+        one("float", "FLOAT64", "0.1"),
+        one("huge", "FLOAT64", "-Infinity"),
+        one("bytes", "BYTES", "+/8A"),
+        one("numeric", "NUMERIC", "1.10"),
+        one("big", "BIGNUMERIC", "2"),
+        one("at", "TIMESTAMP", "1969-12-31T23:59:59.999999Z"),
+        one("date", "DATE", "2026-12-31"),
+        one("time", "TIME", "23:59:59"),
+        one("both", "DATETIME", "2026-12-31T23:59:59"),
+        one("json", "JSON", "{}"),
+        list("ids", "INT64", r#"{"value":"1"},{"value":"2"}"#),
+        list("none", "STRING", ""),
+    ]);
+}
+
+#[test]
+fn a_parameter_that_cannot_be_one_is_not_sent() {
+    let int = || Value::Int(1);
+    let long = "a".repeat(129);
+    for (name, value) in [
+        ("", int()),
+        ("1a", int()),
+        ("a b", int()),
+        ("a-b", int()),
+        ("é", int()),
+        (&*long, int()),
+        ("a", Value::Null),
+        ("a", Value::Record(vec![])),
+        ("a", Value::Other("POINT(1 2)".into())),
+        ("a", Value::Array(Type::Record, vec![])),
+        ("a", Value::Array(Type::Int, vec![int(), Value::Text("1".into())])),
+        ("a", Value::Array(Type::Int, vec![Value::Null])),
+        ("a", Value::Array(Type::Int, vec![Value::Array(Type::Int, vec![])])),
+        // The first microsecond of the year 10000 and the last before the year 1.
+        ("a", Value::Timestamp(253_402_300_800_000_000)),
+        ("a", Value::Timestamp(-62_135_596_800_000_001)),
+        ("a", Value::Array(Type::Timestamp, vec![Value::Timestamp(i64::MAX)])),
+    ] {
+        let error = failed(&nobody(), &people().with(name, value.clone()));
+        assert!(matches!(error, Error::BadParameter(_)), "{name} {value:?} {error:?}");
+    }
+    let error = failed(&nobody(), &people().with("name", int()).with("Name", int()));
+    assert_eq!(error, Error::BadParameter("two parameters have the same name"));
+    for micros in [253_402_300_799_999_999, -62_135_596_800_000_000] {
+        let error = failed(&nobody(), &people().with("a", Value::Timestamp(micros)));
+        assert!(matches!(error, Error::Connection(_)), "{error:?}");
+    }
+}
+
+/// The value of a cell of this type, as an answer has it.
+fn cell(kind: &str, mode: &str, value: &str) -> Result<Value, Error> {
+    let fake = Fake::new(vec![done(&format!(
+        r#""schema":{{"fields":[{{"name":"a","type":"{kind}","mode":"{mode}","fields":[{{"name":"x","type":"INTEGER"}},{{"name":"y","type":"BOOLEAN","mode":"REPEATED"}}]}}]}},"rows":[{{"f":[{{"v":{value}}}]}}],"totalRows":"1""#
+    ))]);
+    let warehouse = fake.warehouse();
+    let mut answer = warehouse.query(&people())?;
+    Ok(answer.next_page().unwrap().unwrap().remove(0).remove(0))
+}
+
+#[test]
+fn every_type_of_cell_is_read() {
+    for (kind, value, read) in [
+        ("INTEGER", r#""-9223372036854775808""#, Value::Int(i64::MIN)),
+        ("INT64", r#""7""#, Value::Int(7)),
+        ("FLOAT", r#""1.5E10""#, Value::Float(1.5e10)),
+        ("FLOAT64", r#""-Infinity""#, Value::Float(f64::NEG_INFINITY)),
+        ("BOOLEAN", r#""true""#, Value::Bool(true)),
+        ("BOOL", r#""false""#, Value::Bool(false)),
+        ("STRING", r#""a\"b""#, Value::Text("a\"b".into())),
+        ("BYTES", r#""+/8A""#, Value::Bytes(vec![0xfb, 0xff, 0])),
+        ("BYTES", r#""+w==""#, Value::Bytes(vec![0xfb])),
+        ("NUMERIC", r#""0.1""#, Value::Numeric("0.1".into())),
+        ("BIGNUMERIC", r#""0.1""#, Value::BigNumeric("0.1".into())),
+        ("TIMESTAMP", r#""-1""#, Value::Timestamp(-1)),
+        ("DATE", r#""2026-12-31""#, Value::Date("2026-12-31".into())),
+        ("TIME", r#""23:59:59""#, Value::Time("23:59:59".into())),
+        ("DATETIME", r#""2026-12-31T23:59:59""#, Value::DateTime("2026-12-31T23:59:59".into())),
+        ("JSON", r#""{}""#, Value::Json("{}".into())),
+        ("GEOGRAPHY", r#""POINT(1 2)""#, Value::Other("POINT(1 2)".into())),
+        ("STRING", "null", Value::Null),
+    ] {
+        assert_eq!(cell(kind, "NULLABLE", value), Ok(read), "{kind} {value}");
+    }
+    let record = r#"{"f":[{"v":"1"},{"v":[{"v":"true"},{"v":"false"}]}]}"#;
+    let list = Value::Array(Type::Bool, vec![Value::Bool(true), Value::Bool(false)]);
+    let read = Value::Record(vec![("x".into(), Value::Int(1)), ("y".into(), list)]);
+    assert_eq!(cell("RECORD", "NULLABLE", record), Ok(read.clone()));
+    assert_eq!(cell("STRUCT", "REPEATED", &format!(r#"[{{"v":{record}}}]"#)), Ok(Value::Array(Type::Record, vec![read])));
+    assert_eq!(cell("INTEGER", "REPEATED", "[]"), Ok(Value::Array(Type::Int, vec![])));
+}
+
+#[test]
+fn a_cell_that_is_not_of_its_type_is_an_error() {
+    for (kind, mode, value) in [
+        ("INTEGER", "NULLABLE", r#""1.5""#),
+        ("INTEGER", "NULLABLE", r#""9223372036854775808""#),
+        ("INTEGER", "NULLABLE", "1"),
+        ("INTEGER", "NULLABLE", r#"[{"v":"1"}]"#),
+        ("INTEGER", "REPEATED", r#""1""#),
+        ("INTEGER", "REPEATED", r#"["1"]"#),
+        ("INTEGER", "REPEATED", r#"[{"v":null}]"#),
+        ("BOOLEAN", "NULLABLE", r#""yes""#),
+        ("FLOAT", "NULLABLE", r#""""#),
+        ("BYTES", "NULLABLE", r#""-_8A""#),
+        ("BYTES", "NULLABLE", r#""+w""#),
+        ("BYTES", "NULLABLE", r#""A===""#),
+        ("RECORD", "NULLABLE", r#""1""#),
+        ("RECORD", "NULLABLE", r#"{"f":[{"v":"1"}]}"#),
+    ] {
+        assert_eq!(cell(kind, mode, value), Err(Error::Unreadable), "{kind} {mode} {value}");
+    }
+}
+
+#[test]
+fn a_slow_query_is_asked_for_until_it_ends() {
+    let running = || answer(200, &format!(r#"{{{JOB},"jobComplete":false}}"#));
+    let fake = Fake::new(vec![running(), running(), done(&format!(r#"{SCHEMA},{},"totalRows":"1""#, rows(0..1)))]);
+    let warehouse = fake.warehouse();
+    let mut pages = warehouse.query(&people().page(9)).unwrap();
+    assert_eq!(pages.next_page(), Ok(Some(read(0..1))));
+    let requests = fake.requests();
+    for request in &requests[1..] {
+        assert!(request.line.starts_with("GET /bigquery/v2/projects/my-project/queries/job_a-1?maxResults=9&timeoutMs="), "{}", request.line);
+        assert!(request.line.ends_with("&location=europe-west3 HTTP/1.1"), "{}", request.line);
+    }
+
+    // Its time is over after the first question, and there is no second.
+    let fake = Fake::new(vec![running()]);
+    assert_eq!(failed(&fake.warehouse(), &people().wait(Duration::ZERO)), Error::StillRunning);
+    assert!(fake.requests()[0].body.contains(r#""timeoutMs":0,"#));
+}
+
+#[test]
+fn an_answer_of_another_job_is_not_followed() {
+    for job in [
+        r#""projectId":"other","jobId":"a""#,
+        r#""projectId":"my-project","jobId":"""#,
+        r#""projectId":"my-project","jobId":"../../datasets""#,
+        r#""projectId":"my-project","jobId":"a?b=c""#,
+        r#""projectId":"my-project","jobId":"a","location":"eu&x=y""#,
+        r#""projectId":"my-project","jobId":"a","location":7"#,
+        r#""projectId":"my-project""#,
+    ] {
+        let fake = Fake::new(vec![answer(200, &format!(r#"{{"jobReference":{{{job}}},"jobComplete":true}}"#))]);
+        assert_eq!(failed(&fake.warehouse(), &people()), Error::Unreadable, "{job}");
+    }
+    for body in ["", "{}", "[]", "no", &format!("{{{JOB}}}"), &format!(r#"{{{JOB},"jobComplete":"true"}}"#), &format!(r#"{{{JOB},"jobComplete":true,"totalRows":5}}"#)] {
+        let fake = Fake::new(vec![answer(200, body)]);
+        assert_eq!(failed(&fake.warehouse(), &people()), Error::Unreadable, "{body}");
+    }
+}
+
+#[test]
+fn names_of_pages_that_go_round_are_an_error() {
+    let page = |rest: &str| done(&format!(r#"{SCHEMA},"rows":[]{rest}"#));
+    let fake = Fake::new(vec![page(r#","pageToken":"a""#), page(r#","pageToken":"b""#), page(r#","pageToken":"a""#), page("")]);
+    let warehouse = fake.warehouse();
+    let mut answer = warehouse.query(&people()).unwrap();
+    assert_eq!(answer.next_page(), Ok(Some(vec![])));
+    assert_eq!(answer.next_page(), Err(Error::Unreadable));
+    assert_eq!(answer.next_page(), Ok(Some(vec![])));
+    assert_eq!(answer.next_page(), Ok(None));
+}
+
+#[test]
+fn a_statement_says_how_many_rows_it_changed() {
+    let fake = Fake::new(vec![done(r#""numDmlAffectedRows":"3","totalRows":"3","errors":[{"reason":"stopped","message":"x"},{"reason":"a b"}]"#)]);
+    let warehouse = fake.warehouse();
+    let mut answer = warehouse.query(&Query::new("DELETE FROM shop.people WHERE id > 2")).unwrap();
+    assert_eq!((answer.changed(), answer.columns().len()), (Some(3), 0));
+    assert_eq!(answer.warnings(), ["stopped", ""]);
+    assert_eq!(answer.next_page(), Ok(None));
+}
+
+fn person(id: i64) -> Row {
+    Row { id: Some(format!("row-{id}")), columns: vec![("id".into(), Value::Int(id))] }
+}
+
+fn people_to_load(count: i64) -> Vec<Row> {
+    (0..count).map(person).collect()
+}
+
+/// The service's answer to a request of a load, with these errors.
+fn taken(errors: &str) -> String {
+    let errors = if errors.is_empty() { String::new() } else { format!(r#","insertErrors":[{errors}]"#) };
+    answer(200, &format!(r#"{{"kind":"bigquery#tableDataInsertAllResponse"{errors}}}"#))
+}
+
+fn refused(row: usize, column: &str, reason: &str) -> Refused {
+    Refused { row, problems: vec![Problem { column: column.into(), reason: reason.into() }] }
+}
+
+/// The ids of the rows of each request.
+fn ids(requests: &[Request]) -> Vec<Vec<String>> {
+    let ids = |request: &Request| {
+        let body = request.json();
+        let Some(Json::Array(rows)) = body.get("rows") else { panic!() };
+        rows.iter().map(|row| row.get("insertId").unwrap().as_str().unwrap().to_string()).collect()
+    };
+    requests.iter().map(ids).collect()
+}
+
+#[test]
+fn a_load_with_one_bad_row_takes_the_others() {
+    let fake = Fake::new(vec![taken(
+        r#"{"index":1,"errors":[{"reason":"invalid","location":"age","debugInfo":"","message":"Cannot convert value to integer (bad value): forty"}]}"#,
+    )]);
+    let ages = ["39", "forty", "41"].map(|age| Row { id: None, columns: vec![("age".into(), Value::Text(age.into()))] });
+    let loaded = fake.warehouse().load("shop", "people$20261231", &ages);
+    assert_eq!(loaded, Ok(Loaded { inserted: 2, refused: vec![refused(1, "age", "invalid")] }));
+    let requests = fake.requests();
+    assert_eq!(requests[0].line, "POST /bigquery/v2/projects/my-project/datasets/shop/tables/people$20261231/insertAll HTTP/1.1");
+    assert_eq!(requests[0].token, format!("Bearer {SECRET}"));
+    assert_eq!(requests[0].body, r#"{"skipInvalidRows":true,"ignoreUnknownValues":false,"rows":[{"json":{"age":"39"}},{"json":{"age":"forty"}},{"json":{"age":"41"}}]}"#);
+}
+
+#[test]
+fn a_load_goes_in_batches() {
+    // By their number. The bad row is the second of the second request, and the fourth of all.
+    let fake = Fake::new(vec![taken(""), taken(r#"{"index":1,"errors":[{"reason":"invalid"}]}"#), taken("")]);
+    let loaded = fake.warehouse().in_batches_of(2, 5_000_000).load("shop", "people", &people_to_load(5));
+    assert_eq!(loaded, Ok(Loaded { inserted: 4, refused: vec![refused(3, "", "invalid")] }));
+    assert_eq!(ids(&fake.requests()), [vec!["row-0", "row-1"], vec!["row-2", "row-3"], vec!["row-4"]]);
+
+    // By their size: two rows fit to the byte, and then one byte less is too little.
+    let fake = Fake::new(vec![taken("")]);
+    fake.warehouse().load("shop", "people", &people_to_load(2)).unwrap();
+    let size = fake.requests()[0].body.len();
+    for (most, requests) in [(size, vec![vec!["row-0", "row-1"], vec!["row-2"]]), (size - 1, vec![vec!["row-0"], vec!["row-1"], vec!["row-2"]])] {
+        let fake = Fake::new(requests.iter().map(|_| taken("")).collect());
+        let loaded = fake.warehouse().in_batches_of(500, most).load("shop", "people", &people_to_load(3));
+        assert_eq!(loaded, Ok(Loaded { inserted: 3, refused: vec![] }));
+        let sent = fake.requests();
+        assert!(sent.iter().all(|request| request.body.len() <= most));
+        assert_eq!(ids(&sent), requests);
+    }
+
+    // The commas between three rows count too.
+    let fake = Fake::new(vec![taken("")]);
+    fake.warehouse().load("shop", "people", &people_to_load(3)).unwrap();
+    let most = fake.requests()[0].body.len() - 1;
+    let fake = Fake::new(vec![taken(""), taken("")]);
+    fake.warehouse().in_batches_of(500, most).load("shop", "people", &people_to_load(3)).unwrap();
+    assert_eq!(ids(&fake.requests()), [vec!["row-0", "row-1"], vec!["row-2"]]);
+
+    // No rows are no request.
+    assert_eq!(nobody().load("shop", "people", &[]), Ok(Loaded::default()));
+}
+
+#[test]
+fn a_row_that_cannot_be_sent_stops_no_other() {
+    let row = |columns: Vec<(&str, Value)>| Row { id: None, columns: columns.into_iter().map(|(n, v)| (n.to_string(), v)).collect() };
+    let mut deep = Value::Int(1);
+    for _ in 0..16 {
+        deep = Value::Record(vec![("a".into(), deep)]);
+    }
+    let Value::Record(just) = deep.clone() else { panic!() };
+    let long = "a".repeat(301);
+    let rows = [
+        row(vec![("a-b", Value::Null)]),
+        row(vec![("", Value::Null)]),
+        row(vec![(&*long, Value::Null)]),
+        row(vec![("a", Value::Null), ("A", Value::Null)]),
+        row(vec![("a", Value::Timestamp(i64::MAX))]),
+        row(vec![("a", Value::Array(Type::Int, vec![Value::Int(1), Value::Null]))]),
+        row(vec![("a", Value::Record(vec![("1".into(), Value::Null)]))]),
+        row(vec![("a", deep)]),
+        row(vec![("a", Value::Text("x".repeat(2000)))]),
+        Row { id: Some(String::new()), columns: vec![] },
+        Row { id: Some("x".repeat(129)), columns: vec![] },
+        Row { id: None, columns: just },
+        person(7),
+    ];
+    let fake = Fake::new(vec![taken(r#"{"index":1,"errors":[{"reason":"invalid"}]}"#)]);
+    let loaded = fake.warehouse().in_batches_of(500, 2000).load("shop", "people", &rows).unwrap();
+    let reasons = [
+        "badColumnName", "badColumnName", "badColumnName", "repeatedColumn", "outOfRange", "mixedList", "badColumnName", "tooDeep",
+        "tooLarge", "badId", "badId",
+    ];
+    let mut expected: Vec<Refused> = reasons.iter().enumerate().map(|(place, reason)| refused(place, "", reason)).collect();
+    // The service's second row is the last of these.
+    expected.push(refused(12, "", "invalid"));
+    assert_eq!(loaded, Loaded { inserted: 1, refused: expected });
+    drop(fake.requests());
+
+    // In the order of the rows, whoever refused them.
+    let fake = Fake::new(vec![taken(r#"{"index":0,"errors":[{"reason":"invalid"}]}"#)]);
+    let loaded = fake.warehouse().load("shop", "people", &[person(0), row(vec![("", Value::Null)])]).unwrap();
+    assert_eq!(loaded.refused, [refused(0, "", "invalid"), refused(1, "", "badColumnName")]);
+}
+
+#[test]
+fn rows_that_a_bad_one_stopped_are_sent_again() {
+    let stopped = |place: usize| format!(r#"{{"index":{place},"errors":[{{"reason":"stopped"}}]}}"#);
+    let bad = r#"{"index":1,"errors":[{"reason":"invalid"}]}"#;
+    let first = || taken(&[stopped(0), bad.to_string(), stopped(2), stopped(3)].join(","));
+    let rows = people_to_load(4);
+    let fake = Fake::new(vec![first(), taken("")]);
+    assert_eq!(fake.warehouse().load("shop", "people", &rows), Ok(Loaded { inserted: 3, refused: vec![refused(1, "", "invalid")] }));
+    let sent = ids(&fake.requests());
+    assert_eq!(sent[0].len(), 4);
+    assert_eq!(sent[1..], [[&sent[0][0], &sent[0][2], &sent[0][3]].map(String::clone).to_vec()]);
+
+    // If nothing is said to be bad, they would only be stopped again.
+    let fake = Fake::new(vec![taken(&stopped(1))]);
+    assert_eq!(fake.warehouse().load("shop", "people", &rows), Ok(Loaded { inserted: 3, refused: vec![refused(1, "", "stopped")] }));
+    assert_eq!(fake.requests().len(), 1);
+
+    // All four are looked at again, and some may be in the table already.
+    let some = taken(&[stopped(0), bad.to_string()].join(","));
+    for (first, second, in_doubt) in [(first(), 404, 0), (first(), 503, 4), (some, 404, 4)] {
+        let fake = Fake::new(vec![first, refusal(second, "a")]);
+        let end = fake.warehouse().load("shop", "people", &rows).unwrap_err();
+        assert_eq!((end.loaded, end.next, end.in_doubt), (Loaded::default(), 0, in_doubt), "{second}");
+    }
+}
+
+#[test]
+fn every_type_of_value_is_loaded() {
+    let fake = Fake::new(vec![taken("")]);
+    let columns = vec![
+        ("a", Value::Null),
+        ("b", Value::Bool(true)),
+        ("c", Value::Int(9_007_199_254_740_993)),
+        ("d", Value::Float(f64::NAN)),
+        ("e", Value::Bytes(vec![0xfb])),
+        ("f", Value::Timestamp(1_500_000)),
+        ("g", Value::Array(Type::Record, vec![Value::Record(vec![("x".into(), Value::Date("2026-12-31".into()))])])),
+        ("h", Value::Float(f64::INFINITY)),
+        ("i", Value::Other("POINT(1 2)".into())),
+    ];
+    let row = Row { id: None, columns: columns.into_iter().map(|(n, v)| (n.to_string(), v)).collect() };
+    fake.warehouse().load("shop", "people", &[row]).unwrap();
+    let body = fake.requests().remove(0).body;
+    let sent = r#""rows":[{"json":{"a":null,"b":true,"c":"9007199254740993","d":"NaN","e":"+w==","f":"1970-01-01T00:00:01.5Z","g":[{"x":"2026-12-31"}],"h":"Infinity","i":"POINT(1 2)"}}]}"#;
+    assert!(body.ends_with(sent), "{body}");
+}
+
+#[test]
+fn a_load_that_stops_says_how_far_it_got() {
+    let bad = Row { id: None, columns: vec![("".into(), Value::Null)] };
+    let rows = [person(0), bad.clone(), person(2), bad.clone(), person(4), bad, person(6)];
+    let garbage = || answer(200, "{}");
+    for (second, error, in_doubt) in [
+        (refusal(503, "backendError"), Error::Service(503, "backendError".into()), 3),
+        (garbage(), Error::Unreadable, 3),
+        ("HTTP/1.1 200 X\r\nContent-Length: 9\r\n\r\n{".to_string(), Error::Connection(client::Error::Malformed("")), 3),
+        (refusal(403, "quotaExceeded"), Error::Service(403, "quotaExceeded".into()), 0),
+        (refusal(404, "notFound"), Error::NotFound, 0),
+    ] {
+        // The rows 0 and 2, then 4 and 6.
+        let fake = Fake::new(vec![taken(r#"{"index":0,"errors":[{"reason":"invalid"}]}"#), second]);
+        let stopped = fake.warehouse().in_batches_of(2, 5_000_000).load("shop", "people", &rows).unwrap_err();
+        let loaded = Loaded { inserted: 1, refused: vec![refused(0, "", "invalid"), refused(1, "", "badColumnName"), refused(3, "", "badColumnName")] };
+        if let (Error::Connection(_), Error::Connection(_)) = (&stopped.error, &error) {
+            assert_eq!((stopped.loaded, stopped.next, stopped.in_doubt), (loaded, 4, in_doubt));
+        } else {
+            assert_eq!(stopped, Stopped { loaded, next: 4, in_doubt, error });
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_does_not_fit_the_load_is_an_error() {
+    let errors = [
+        r#"{"index":2,"errors":[]}"#,
+        r#"{"index":-1,"errors":[]}"#,
+        r#"{"index":0.5,"errors":[]}"#,
+        r#"{"index":"0","errors":[]}"#,
+        r#"{"errors":[]}"#,
+        r#"{"index":0}"#,
+    ];
+    let other = [r#"{"kind":"bigquery#queryResponse"}"#, r#"{"kind":"bigquery#tableDataInsertAllResponse","insertErrors":{}}"#];
+    for body in errors.map(taken).into_iter().chain(other.map(|body| answer(200, body))) {
+        let fake = Fake::new(vec![body.clone()]);
+        let stopped = fake.warehouse().load("shop", "people", &people_to_load(2)).unwrap_err();
+        assert_eq!(stopped, Stopped { loaded: Loaded::default(), next: 0, in_doubt: 2, error: Error::Unreadable }, "{body}");
+    }
+    // Two entries for one row are one row, and a column's name is none if it does not look like one.
+    let fake = Fake::new(vec![taken(
+        r#"{"index":0,"errors":[{"reason":"invalid","location":"a.b[1]"}]},{"index":0,"errors":[{"reason":"it is 'x'","location":"it is 'x'"}]}"#,
+    )]);
+    let loaded = fake.warehouse().load("shop", "people", &people_to_load(2)).unwrap();
+    let problem = |column: &str, reason: &str| Problem { column: column.into(), reason: reason.into() };
+    assert_eq!(loaded, Loaded { inserted: 1, refused: vec![Refused { row: 0, problems: vec![problem("a.b[1]", "invalid"), problem("", "")] }] });
+}
+
+#[test]
+fn a_name_stays_one_name() {
+    let long = "a".repeat(1025);
+    let rows = people_to_load(1);
+    for (dataset, table) in [("", "a"), ("..", "a"), ("a/b", "a"), ("a-b", "a"), (&*long, "a"), ("a", ""), ("a", ".."), ("a", "b/c"), ("a", "b?c"), ("a", "b%2F"), ("a", &*long)] {
+        let stopped = nobody().load(dataset, table, &rows).unwrap_err();
+        assert!(matches!(stopped.error, Error::BadName(_)), "{dataset} {table}");
+        assert_eq!((stopped.next, stopped.in_doubt), (0, 0));
+    }
+    let at = |address: &str, project: &str| Warehouse::at(address, project, Arc::new(tokens()), Options::default()).err();
+    for project in ["", "..", "A", "1a", "a/b", "a?b", "a b", &*"a".repeat(129)] {
+        assert_eq!(at("https://example.org", project), Some(Error::BadName("not the name of a project")), "{project}");
+    }
+    assert_eq!(at("https://example.org", "example.org:my-project1"), None);
+    for location in ["", "eu&a=b", "eu/", &*"a".repeat(65)] {
+        assert!(matches!(nobody().in_location(location).err(), Some(Error::BadName(_))), "{location}");
+    }
+}
+
+#[test]
+fn a_token_goes_to_this_machine_or_over_tls() {
+    let at = |address: &str| Warehouse::at(address, "my-project", Arc::new(tokens()), Options::default()).err();
+    for address in ["https://example.org", "https://example.org/", "http://localhost:1", "http://127.0.0.1:1", "http://[::1]:1"] {
+        assert_eq!(at(address), None, "{address}");
+    }
+    for address in ["http://example.org", "http://localhost.example.org", "http://10.0.0.1", "https://example.org/a", "https://example.org#a", "https://example.org/#", "ftp://localhost", ""] {
+        assert!(matches!(at(address), Some(Error::BadName(_))), "{address}");
+    }
+}
+
+#[test]
+fn a_refused_token_is_replaced_once() {
+    let counted = || {
+        let count = AtomicU64::new(0);
+        Tokens::new(move || Ok((Token::new(&format!("token-{}", count.fetch_add(1, Ordering::SeqCst) + 1))?, Duration::from_secs(3600))))
+    };
+    let fake = Fake::new(vec![refusal(401, "authError"), taken("")]);
+    assert_eq!(fake.with(counted()).load("shop", "people", &people_to_load(1)).unwrap().inserted, 1);
+    let requests = fake.requests();
+    assert_eq!((&*requests[0].token, &*requests[1].token), ("Bearer token-1", "Bearer token-2"));
+    assert_eq!(requests[0].body, requests[1].body);
+
+    let fake = Fake::new(vec![refusal(401, "authError"), refusal(401, "authError")]);
+    let stopped = fake.with(counted()).load("shop", "people", &people_to_load(1)).unwrap_err();
+    assert_eq!((stopped.in_doubt, stopped.error), (0, Error::TokenRefused));
+    drop(fake.requests());
+
+    let none = Tokens::new(|| Err(google_storage::Error::NoToken("not today".into())));
+    let warehouse = Warehouse::at("http://127.0.0.1:9", "my-project", Arc::new(none), Options::default()).unwrap();
+    assert_eq!(failed(&warehouse, &people()), Error::NoToken(google_storage::Error::NoToken("not today".into())));
+}
+
+#[test]
+fn a_refusal_says_what_it_was_and_nothing_else() {
+    for (said, error) in [
+        (refusal(400, "invalidQuery"), Error::Service(400, "invalidQuery".into())),
+        (refusal(403, "accessDenied"), Error::Forbidden),
+        (refusal(403, "rateLimitExceeded"), Error::Service(403, "rateLimitExceeded".into())),
+        (refusal(404, "notFound"), Error::NotFound),
+        (refusal(500, "accessDenied"), Error::Service(500, "accessDenied".into())),
+        // A reason that is no word, and may be anything.
+        (refusal(400, SECRET), Error::Service(400, String::new())),
+        (refusal(400, &"a".repeat(65)), Error::Service(400, String::new())),
+        (answer(302, SECRET), Error::Service(302, String::new())),
+    ] {
+        // Once: a statement that may have run is not sent again.
+        let fake = Fake::new(vec![said]);
+        let query = people().with("name", Value::Text("a secret".into()));
+        let got = failed(&fake.warehouse(), &query);
+        assert!(!format!("{got:?} {got}").contains("secret"), "{got:?}");
+        assert_eq!(got, error);
+    }
+}
+
+#[test]
+fn no_part_of_the_code_can_panic_by_construction() {
+    // A program built with Rattle aborts on a panic, so no answer of a server may have a way to one.
+    for (file, source) in [
+        ("client.rt", include_str!("client.rt")),
+        ("lib.rt", include_str!("lib.rt")),
+        ("load.rt", include_str!("load.rt")),
+        ("query.rt", include_str!("query.rt")),
+        ("redshift.rt", include_str!("redshift.rt")),
+        ("snowflake.rt", include_str!("snowflake.rt")),
+        ("value.rt", include_str!("value.rt")),
+    ] {
+        let found = no_panic::sites(source);
+        assert!(found.is_empty(), "{file} can panic here: {found:?}");
+    }
+}

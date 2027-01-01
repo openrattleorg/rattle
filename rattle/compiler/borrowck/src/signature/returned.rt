@@ -456,6 +456,8 @@ fn named<'a>(reals: &'a [Item], head: Head) -> Option<&'a Item> {
     None
 }
 
+/// Pushes a copy of `ty` in which each real type that it names is replaced by that type's field. `None` if what
+/// elaboration gave is ill formed.
 fn push_revealed(table: &mut Table, ty: Ty, reals: &[Item]) -> Option<Ty>
     requires { Has table.old ty }
     ensures grows { TableGrows table.old table.new }
@@ -519,6 +521,8 @@ fn require_promise(
 }
 
 impl Limits {
+    /// Adds the limits that the promise just required puts on the choices, as `add` does. Clears `is_checked` if
+    /// that promise may not hold at every choice that the limits allow.
     fn add_promise(&mut self, relations: &mut Relations)
         ensures { Grows relations.old.tables relations.new.tables }
     {
@@ -578,6 +582,8 @@ impl Limits {
         self.is_checked
     }
 
+    /// Refuses each choice for the open lifetime `longer` that isn't known to outlive `shorter`. With too few tries
+    /// left, it clears `is_checked` instead. It does nothing once `is_checked` is false.
     fn refuse_short(&mut self, relations: &Relations, longer: u32, shorter: OriginId) {
         if !self.may_try(self.choice_count) {
             return;
@@ -589,6 +595,9 @@ impl Limits {
         }
     }
 
+    /// For two open lifetimes of which `longer` outlives `shorter`, refuses each pair of choices that isn't known
+    /// to do so. With too few tries left, it clears `is_checked` instead. It does nothing once `is_checked` is
+    /// false.
     fn refuse_between(&mut self, relations: &Relations, longer: u32, shorter: u32) {
         if !self.may_try(self.choice_count.saturating_mul(self.choice_count)) {
             return;
@@ -625,6 +634,8 @@ impl Limits {
         known.any(|it| it.0 == longer && lifetime_of(OriginId::new(it.1)) == lifetime)
     }
 
+    /// Rules out for a lifetime each choice that is ruled out for one that outlives it, through any number of
+    /// flows.
     fn spread(&mut self) {
         let mut pending = self.ruled_out.clone();
         while let Some((open, choice)) = pending.pop() {
@@ -648,6 +659,8 @@ impl Limits {
         (choice < self.choice_count && !self.ruled_out.contains(&(open, choice))).then_some(choice)
     }
 
+    /// The choice for an open lifetime of the type `ty`: `preferred`, or one that is known to outlive the best so
+    /// far, among those not ruled out. `None` if each is ruled out.
     fn best(&self, ty: ItemId, open: u32) -> Option<u32> {
         let mut best = self.preferred(ty, open);
         for choice in 0..self.choice_count {

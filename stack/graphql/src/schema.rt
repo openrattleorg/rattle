@@ -1,0 +1,115 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Syntax trees for GraphQL type-system definitions, before schema validation.
+
+use crate::{Directive, OperationKind, Type, Value};
+
+/// A nonempty type-system document, with definitions in source order.
+/// Names and number spellings borrow the input.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SchemaDocument<'a> {
+    pub definitions: Vec<SchemaDefinition<'a>>,
+}
+
+/// One top-level definition. References are kept by name, not resolved.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SchemaDefinition<'a> {
+    Schema {
+        description: Option<String>,
+        directives: Vec<Directive<'a>>,
+        operations: Vec<RootOperation<'a>>,
+    },
+    Type(TypeDefinition<'a>),
+    Directive(DirectiveDefinition<'a>),
+}
+
+/// An explicit schema root mapping, such as `query: Query`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RootOperation<'a> {
+    pub kind: OperationKind,
+    pub name: &'a str,
+}
+
+/// A named type with its description and applied constant directives.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypeDefinition<'a> {
+    pub description: Option<String>,
+    pub name: &'a str,
+    pub directives: Vec<Directive<'a>>,
+    pub kind: TypeKind<'a>,
+}
+
+/// The part of a type definition specific to its kind. An omitted body or
+/// member list is empty; a present body must contain at least one entry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TypeKind<'a> {
+    Scalar,
+    Object { interfaces: Vec<&'a str>, fields: Vec<FieldDefinition<'a>> },
+    Interface { interfaces: Vec<&'a str>, fields: Vec<FieldDefinition<'a>> },
+    Union(Vec<&'a str>),
+    Enum(Vec<EnumValueDefinition<'a>>),
+    InputObject(Vec<InputDefinition<'a>>),
+}
+
+/// A field of an object or interface, with its input arguments and output type.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FieldDefinition<'a> {
+    pub description: Option<String>,
+    pub name: &'a str,
+    pub arguments: Vec<InputDefinition<'a>>,
+    pub ty: Type<'a>,
+    pub directives: Vec<Directive<'a>>,
+}
+
+/// An argument or input-object field, with an optional constant default.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InputDefinition<'a> {
+    pub description: Option<String>,
+    pub name: &'a str,
+    pub ty: Type<'a>,
+    pub default: Option<Value<'a>>,
+    pub directives: Vec<Directive<'a>>,
+}
+
+/// One allowed name in an enum definition.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnumValueDefinition<'a> {
+    pub description: Option<String>,
+    pub name: &'a str,
+    pub directives: Vec<Directive<'a>>,
+}
+
+/// A directive declaration, distinct from an application of the directive.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DirectiveDefinition<'a> {
+    pub description: Option<String>,
+    pub name: &'a str,
+    pub arguments: Vec<InputDefinition<'a>>,
+    pub repeatable: bool,
+    pub locations: Vec<DirectiveLocation>,
+}
+
+/// A location keyword from the directive definition grammar.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirectiveLocation {
+    Query,
+    Mutation,
+    Subscription,
+    Field,
+    FragmentDefinition,
+    FragmentSpread,
+    InlineFragment,
+    VariableDefinition,
+    Schema,
+    Scalar,
+    Object,
+    FieldDefinition,
+    ArgumentDefinition,
+    Interface,
+    Union,
+    Enum,
+    EnumValue,
+    InputObject,
+    InputFieldDefinition,
+}

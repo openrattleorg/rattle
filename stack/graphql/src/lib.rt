@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
 
-//! Syntax trees for GraphQL executable documents, without a schema or I/O.
+//! Syntax trees for GraphQL executable and type-system documents, without I/O.
 
 mod lexer;
 mod parser;
+pub mod schema;
+#[cfg(test)]
+mod schema_tests;
 #[cfg(test)]
 mod tests;
 
@@ -166,8 +169,22 @@ impl std::error::Error for Error {}
 /// Parses a whole executable document. Does not perform GraphQL validation, variable
 /// coercion, fragment expansion, or operation selection.
 pub fn parse(source: &str) -> Result<Document<'_>, Error> {
+    check_source(source)?;
+    parser::parse(source)
+}
+
+/// Parses one type-system document using the same budgets as [`parse`].
+/// Does not accept extensions or executable definitions, and does not
+/// resolve names, combine definitions, or validate a schema.
+pub fn parse_schema(source: &str) -> Result<schema::SchemaDocument<'_>, Error> {
+    check_source(source)?;
+    parser::parse_schema(source)
+}
+
+/// Checks the common byte limit before either grammar scans the input.
+fn check_source(source: &str) -> Result<(), Error> {
     if source.len() > MAX_BYTES {
         return Err(Error { at: MAX_BYTES, kind: ErrorKind::ByteLimit });
     }
-    parser::parse(source)
+    Ok(())
 }

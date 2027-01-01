@@ -23,7 +23,7 @@ The same calls take a `postgres::Connection`.
 | `apply`, `apply_at` | Makes the table, checks the list against it, runs what is missing, in order. Returns the versions it ran. `apply_at` takes the time to record (seconds since 1970); `apply` reads the clock |
 | `status` | `Status { current, pending }` and every refusal `apply` would give, with no write (not even the table). On PostgreSQL an open transaction must be `READ COMMITTED` |
 | `checksum` | SHA-256 of the SQL in hex, with `\r\n` read as `\n` |
-| `statements` | The SQL split at `;` outside quotes and comments |
+| `statements` | The SQL split at each `;` that ends one |
 | `Backend` | What a database must do (begin with a lock, commit, roll back, make the table, read and write its rows, run a statement). `Database` and `Connection` have it |
 | `Error` | `List`, `Sql`, `Changed`, `Unknown`, `Missing`, `Failed` and `Backend`; each one that is about a migration names its version |
 
@@ -41,7 +41,7 @@ Each point has a test in `src/tests.rt`, and the guards have controls in `stack/
 
 ## Several statements, and what the splitter refuses
 
-Both databases run one statement at a time, so `statements` cuts the SQL at each `;` that is not inside `'...'` or `"..."` (a doubled quote stays inside) or a comment. Comments are taken out: `/* ... */` (which nest, as in PostgreSQL) becomes a space, and of `-- ...` only the line feed or carriage return that ends it stays, or a space at the end of the input. So both can be used in a migration for either database. PostgreSQL joins two strings as it would in the file itself: over a line end, but not with a `/* ... */` between them. It refuses what it cannot cut safely: `$` outside a quote (dollar quoting), `E'...'` strings, and a quote or `/*` that never closes. Put such SQL in a function that the migration calls, or write it as plain SQL.
+Both databases run one statement at a time, so `statements` cuts the SQL at each `;` that is not inside `'...'` or `"..."` (a doubled quote stays inside) or a comment, nor in parentheses (`CREATE RULE ... DO (...; ...)`) or in the `BEGIN ATOMIC ... END` of a `CREATE FUNCTION` or `CREATE PROCEDURE`. Comments are taken out: `/* ... */` (which nest, as in PostgreSQL) becomes a space, and of `-- ...` only the line feed or carriage return that ends it stays, or a space at the end of the input. So both can be used in a migration for either database. PostgreSQL joins two strings as it would in the file itself: over a line end, but not with a `/* ... */` between them. It refuses what it cannot cut safely: `$` outside a quote (dollar quoting), `E'...'` strings, and a quote, `/*`, `(` or `BEGIN ATOMIC` that never closes. Put such SQL in a function that the migration calls, or write it as plain SQL.
 
 ## One process at a time
 

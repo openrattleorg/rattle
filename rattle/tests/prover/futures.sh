@@ -248,6 +248,7 @@ pub fn stored<'a>(p: fn(&'a u8)) -> impl Future<Output = ()> + Drop + 'a { store
 pub fn stored_again<'a>(p: fn(&'a u8)) -> impl Future<Output = ()> + 'a ensures { ⊥ } { store(stored(p)) }
 END
 proving_step contracts app "${source[@]}"
+echo 'pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic' > "$work/Lib.antt"
 fails proving_step theorem app "${source[@]}" --contracts "$work/app.contracts" --antt "Lib.antt=$work/Lib.antt"
 if [ "$(grep -c 'error: ' "$work/errors")" != 8 ] || [ "$(grep -c 'goal returns, line .*⟦⊥⟧' "$work/errors")" != 8 ]; then
   cat "$work/errors"

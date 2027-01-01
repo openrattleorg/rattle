@@ -394,6 +394,8 @@ impl Relations {
         self.tables.regions_since(first)
     }
 
+    /// The origin that the lifetimes inferred together under `key` share. It is added at the first request, and
+    /// kept until the tied origins are cleared.
     #[cold]
     fn tied_origin(&mut self, key: u32) -> OriginId
         ensures grows { Grows self.old.tables self.new.tables }
@@ -414,6 +416,8 @@ impl Relations {
         origin
     }
 
+    /// The regions of `front` and then of `back`, as one list. It may share rows with them, and copies only if it
+    /// has to.
     #[inline]
     pub fn concat(&mut self, front: Regions, back: Regions) -> Regions
         requires front { front.end ≤ self.old.tables.regions }
@@ -440,6 +444,8 @@ impl Relations {
         self.tables.regions_since(start)
     }
 
+    /// Appends a copy of `original` to the regions, notes it in `unheld`, and gives the id of the copy's first
+    /// region.
     #[inline]
     fn copy(&mut self, original: Regions) -> RegionId
         requires { original.end ≤ self.old.tables.regions }
@@ -549,6 +555,8 @@ impl Relations {
 
     // Relating them
 
+    /// Makes `from` outlive `to` at the current step. A flow from an origin to itself, or from `'static`, is not
+    /// recorded.
     #[inline(always)]
     pub fn flow(&mut self, from: OriginId, to: OriginId)
         requires from { HasOrigin self.old.tables from }
@@ -560,6 +568,8 @@ impl Relations {
         self.tables.add_flow(from, to, step);
     }
 
+    /// Relates the lifetimes at two positions: covariant means that `from` outlives `to`, contravariant the
+    /// reverse, invariant both. Regions that aren't both origins have to be equal, or an error is reported.
     #[inline]
     pub fn relate(&mut self, from: RegionId, to: RegionId, variance: Variance)
         requires from { HasRegion self.old.tables from }
@@ -583,6 +593,8 @@ impl Relations {
         }
     }
 
+    /// Whether the two lists have equal regions. Flows aren't looked at: two origins that outlive each other aren't
+    /// the same.
     pub fn are_same(&self, left: Regions, right: Regions) -> bool
         requires { (left.end ≤ self.now.tables.regions) × (right.end ≤ self.now.tables.regions) }
     {
@@ -597,6 +609,7 @@ impl Relations {
         true
     }
 
+    /// Relates the two lists invariantly, region by region. Refuses the program if their lengths differ.
     pub fn equate(&mut self, left: Regions, right: Regions)
         requires left { left.end ≤ self.old.tables.regions }
         requires right { right.end ≤ self.old.tables.regions }
@@ -612,6 +625,9 @@ impl Relations {
         }
     }
 
+    /// Makes each lifetime in `longer` outlive `shorter`, except those under a `for<..>` and those that aren't
+    /// held. For a `Region::Applied`, the associated type's own origin flows into `shorter`, and the arguments flow
+    /// into that origin, unless a promise or an assumption stands in for them.
     pub fn outlive(&mut self, mut longer: Regions, shorter: OriginId)
         requires longer { longer.end ≤ self.old.tables.regions }
         requires shorter { HasOrigin self.old.tables shorter }
@@ -677,6 +693,7 @@ impl Relations {
         true
     }
 
+    /// Whether `origin` was made after the placeholders and isn't one of the caller's.
     pub fn is_inside(&self, origin: OriginId, placeholders: IdRange<key::Origin>) -> bool
         requires origin { HasOrigin self.now.tables origin }
         requires placeholders { placeholders.end ≤ self.now.tables.origins }
@@ -685,6 +702,7 @@ impl Relations {
             && !matches!(self.tables.holder(origin), Holder::Caller)
     }
 
+    /// Records `error` at the current step, and marks the step as one to keep. The check goes on.
     #[cold]
     pub fn report(&mut self, error: Error)
         ensures grows { Grows self.old.tables self.new.tables }
@@ -695,6 +713,7 @@ impl Relations {
     }
 }
 
+/// The first child of `ty`, which has to have one.
 #[inline]
 pub fn first_part(table: &Table, ty: Ty) -> Ty
     requires has { Has table.now ty }
@@ -705,6 +724,7 @@ pub fn first_part(table: &Table, ty: Ty) -> Ty
     table.children_at(ty)[0]
 }
 
+/// Like `items[index]`, with a contract that says which item it gives.
 #[inline]
 pub fn nth<T: Copy>(items: &[T], index: usize) -> T
     requires { index < length items.now }
@@ -713,6 +733,8 @@ pub fn nth<T: Copy>(items: &[T], index: usize) -> T
     items[index]
 }
 
+/// Whether `ty` has neither children nor written lifetimes. A type parameter is bare too, though it may have
+/// regions.
 #[inline(always)]
 fn is_bare(table: &Table, ty: Ty) -> bool
     requires { Has table.now ty }

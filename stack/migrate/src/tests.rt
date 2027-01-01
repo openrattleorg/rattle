@@ -373,8 +373,29 @@ fn a_block_comment_counts_only_up_to_the_next_token() {
 }
 
 #[test]
+fn a_semicolon_inside_a_statement_does_not_end_it() {
+    // Each is one statement to PostgreSQL 14 and up, from its own tests or after them.
+    for sql in [
+        "CREATE RULE r AS ON DELETE TO a DO ALSO (DELETE FROM b WHERE x = old.x; DELETE FROM c WHERE x = old.x;)",
+        "CREATE FUNCTION f() RETURNS boolean\n    BEGIN ATOMIC\n        SELECT 1;\n        SELECT false;\n    END",
+        "create or replace function f(x int) returns boolean begin atomic ;;select case when x % 2 = 0 then true else false end; end",
+        "CREATE FUNCTION\"f\"() RETURNS int BEGIN ATOMIC SELECT 1; END",
+        "CREATE PROCEDURE p(x int)BEGIN ATOMIC INSERT INTO t VALUES (CASE x WHEN 1 THEN 2 END); SELECT 'END;'; END",
+    ] {
+        assert_eq!(statements(&format!("{sql}; SELECT 1;")).unwrap(), [sql, "SELECT 1"]);
+        // The `END` of the body does not end the migration's transaction.
+        let mut db = open(&scratch("inside"));
+        assert_eq!(status(&mut db, &[m(1, "inside", sql)]).map(|s| s.pending.len()), Ok(1), "{sql}");
+    }
+    // Without `CREATE FUNCTION` these words are names like any other.
+    assert_eq!(statements("SELECT begin atomic FROM t; SELECT 1").unwrap(), ["SELECT begin atomic FROM t", "SELECT 1"]);
+    assert_eq!(statements("SELECT CASE WHEN a THEN 1 END; SELECT 1").unwrap().len(), 2);
+}
+
+#[test]
 fn what_cannot_be_split_safely_is_refused() {
-    for sql in ["SELECT 'open", "SELECT \"open", "SELECT 1 /* open", "SELECT 1 /* a /* b */", "SELECT $$a;b$$", "SELECT E'a\\';b'", "select e'x'"] {
+    let body = "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1;";
+    for sql in [body, "CREATE TABLE a (x INTEGER; SELECT 1", "SELECT 'open", "SELECT \"open", "SELECT 1 /* open", "SELECT 1 /* a /* b */", "SELECT $$a;b$$", "SELECT E'a\\';b'", "select e'x'"] {
         assert!(statements(sql).is_err(), "{sql}");
     }
     // An E inside a word is not the prefix of a string.
