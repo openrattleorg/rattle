@@ -79,6 +79,14 @@ impl Model {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let parts: Vec<&str> = path.strip_prefix("/games/v1/").unwrap().split('/').collect();
         let body = match (method, parts.as_slice()) {
+            ("GET", ["players", "me", "achievements"]) => {
+                let item = |(id, (steps, unlocked)): (&String, &(u32, bool))| {
+                    let state = if *unlocked { "UNLOCKED" } else { "REVEALED" };
+                    format!("{{\"id\":\"{id}\",\"achievementState\":\"{state}\",\"currentSteps\":{steps}}}")
+                };
+                let items: Vec<String> = self.achievements.iter().map(item).collect();
+                format!("\"kind\":\"games#playerAchievementListResponse\",\"items\":[{}]", items.join(","))
+            }
             ("GET", ["players", "me"]) => format!("\"kind\":\"games#player\",\"playerId\":\"{}\",\"displayName\":\"Ann\"", self.player),
             ("POST", ["leaderboards", board, "scores"]) => {
                 let score: i64 = query.strip_prefix("score=").unwrap().parse().unwrap();
@@ -102,8 +110,9 @@ impl Model {
                     *unlocked |= *steps >= 3;
                     "games#achievementSetStepsAtLeastResponse"
                 };
-                let steps = if *change == "unlock" { String::new() } else { format!(",\"currentSteps\":{steps}") };
-                format!("\"kind\":\"{kind}\",\"newlyUnlocked\":{}{steps}", *unlocked && !before)
+                // Of steps it says whether they are enough, not whether they were before.
+                let (newly, steps) = if *change == "unlock" { (!before, String::new()) } else { (*unlocked, format!(",\"currentSteps\":{steps}")) };
+                format!("\"kind\":\"{kind}\",\"newlyUnlocked\":{newly}{steps}")
             }
             _ => return error(404, "notFound"),
         };

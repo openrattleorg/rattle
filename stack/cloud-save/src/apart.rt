@@ -17,6 +17,9 @@
 //! the ids that were replaced. The same save has the same name, so one that is
 //! sent again is found and not made twice, and two files with one name are one
 //! version. The first line of the file is a digest over the name and the bytes.
+//!
+//! A save that is sent again after two others took its place in turn comes back
+//! as a version beside them: a conflict that is told, and nothing lost.
 
 use crate::{check_slot, hex, id_of, Error, Id, Info, Saved, Saves, Slot, Version, MAX_BYTES, MAX_VERSIONS};
 use crypto::sha256;
@@ -123,6 +126,19 @@ fn infos(files: &[Kept]) -> Vec<Info> {
     current(files).into_iter().map(info).collect()
 }
 
+/// What another error of the service becomes once something has changed: only `Unavailable` leaves that open.
+fn halfway(error: Error) -> Error {
+    match error {
+        Error::Unavailable(why) => Error::Unavailable(why),
+        error => Error::Unavailable(format!("a part is done; then: {error}")),
+    }
+}
+
+/// The error for a file whose bytes are not those that were sent.
+pub(crate) fn something_else() -> Error {
+    Error::Unavailable("the service kept something else than was sent".into())
+}
+
 fn digest(name: &str, bytes: &[u8]) -> String {
     hex(&sha256(&[name.as_bytes(), b"\n", bytes].concat()))
 }
@@ -149,10 +165,12 @@ fn versions_of<F: Files + ?Sized>(folder: &F, slot: &str) -> Result<Vec<Kept>, E
 fn tidy<F: Files + ?Sized>(folder: &F, files: Vec<Kept>, seen: &[Id]) -> Result<Vec<Kept>, Error> {
     let gone = |kept: &Kept| seen.contains(&kept.id) || took_the_place_of(&files, &kept.id);
     let (mut old, left): (Vec<Kept>, Vec<Kept>) = files.iter().cloned().partition(gone);
+    let mut removed = false;
     while !old.is_empty() {
         let first = |kept: &Kept| !old.iter().any(|other| took_the_place_of(std::slice::from_ref(kept), &other.id));
         let next = old.iter().position(first).unwrap_or(0);
-        folder.remove(&old.remove(next).file.key)?;
+        folder.remove(&old.remove(next).file.key).map_err(|error| if removed { halfway(error) } else { error })?;
+        removed = true;
     }
     Ok(left)
 }
@@ -202,11 +220,11 @@ impl<F: Files> Saves for F {
             let content = pack(&name, bytes);
             let made = self.write(&name, &content)?;
             if made.name != name || made.size != content.len() as u64 {
-                self.remove(&made.key)?;
-                return Err(Error::Unavailable("the service kept something else than was sent".into()));
+                self.remove(&made.key).map_err(halfway)?;
+                return Err(something_else());
             }
             // Read again, so that of two devices that save at once the later one hears of the other.
-            files = versions_of(self, slot)?;
+            files = versions_of(self, slot).map_err(halfway)?;
             if !files.iter().any(|kept| kept.id == id) {
                 files.extend(kept(made));
             }

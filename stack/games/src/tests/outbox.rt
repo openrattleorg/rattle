@@ -5,10 +5,9 @@
 
 use super::{offline, Google};
 use crate::outbox::{Deed, Outbox, Sent, MAX_WAITING};
-use crate::Error;
+use crate::{Achievement, Among, Error, Games, Places, Player, Progress, Score, Span};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 
 /// A folder of its own for each test, removed at the end.
 struct Temp(PathBuf);
@@ -22,6 +21,11 @@ impl Temp {
 
     fn open(&self) -> Outbox {
         Outbox::open(&self.0, "a_1").unwrap()
+    }
+
+    /// What is on the disk, whoever has it open.
+    fn disk(&self) -> Vec<Deed> {
+        crate::outbox::on_disk(&crate::outbox::path_of(&self.0, "a_1"), "a_1").unwrap()
     }
 }
 
@@ -54,13 +58,17 @@ fn what_was_done_offline_is_sent_later_once() {
     }
     assert!(matches!(outbox.send(&offline()), Err(Error::Unavailable(_))));
     assert_eq!(outbox.waiting(), deeds);
+    assert_eq!(folder.disk(), deeds);
     // The device is switched off and on again.
+    drop(outbox);
     let outbox = folder.open();
     assert_eq!(outbox.waiting(), deeds);
     assert_eq!(outbox.send(&google.game()), Ok(Sent { done: deeds.to_vec(), ..Sent::default() }));
-    assert_eq!(google.asked().len(), 4);
+    // The player before each of the three, and the list before the steps.
+    assert_eq!(google.asked().len(), 7);
     assert_eq!(outbox.waiting(), []);
     assert_eq!(outbox.send(&google.game()), Ok(Sent::default()));
+    drop(outbox);
     assert_eq!(folder.open().send(&google.game()), Ok(Sent::default()));
     assert_eq!(google.asked(), Vec::<String>::new());
     assert_eq!(google.model.lock().unwrap().best["b"], i64::MIN);
@@ -79,7 +87,7 @@ fn a_deed_whose_answer_was_lost_is_sent_again_and_counts_once() {
     assert_eq!(sent.done, [reach("walk", 2)]);
     assert!(matches!(sent.stopped, Some(Error::Unavailable(_))));
     // It waits behind the others now, so that it can't hold them up.
-    assert_eq!(folder.open().waiting(), [unlock("first"), score("b", 5)]);
+    assert_eq!(folder.disk(), [unlock("first"), score("b", 5)]);
     assert_eq!(outbox.waiting(), [unlock("first"), score("b", 5)]);
     let sent = outbox.send(&google.game()).unwrap();
     assert_eq!((sent.done.len(), sent.stopped), (2, None));
@@ -104,9 +112,11 @@ fn a_clear_no_is_given_back_and_everything_else_waits() {
     let outbox = fill();
     google.says(player);
     google.refuses(404, "notFound");
+    google.says(player);
     let sent = outbox.send(&google.game()).unwrap();
     assert_eq!(sent, Sent { done: vec![unlock("next")], refused: vec![(unlock("gone"), "status 404 notFound".into())], stopped: None });
-    assert_eq!(folder.open().waiting(), []);
+    assert_eq!(folder.disk(), []);
+    drop(outbox);
     for (status, reason, why) in [
         (403, "insufficientPermissions", Error::NotAllowed("insufficientPermissions".into())),
         (503, "x", Error::Unavailable("status 503".into())),
@@ -119,7 +129,7 @@ fn a_clear_no_is_given_back_and_everything_else_waits() {
         let sent = outbox.send(&google.game()).unwrap();
         assert_eq!(sent, Sent { stopped: Some(why), ..Sent::default() });
         assert_eq!(google.asked().len(), 2);
-        assert_eq!(folder.open().waiting(), [unlock("next"), unlock("gone")]);
+        assert_eq!(folder.disk(), [unlock("next"), unlock("gone")]);
     }
 }
 
@@ -140,6 +150,7 @@ fn deeds_go_to_the_player_they_are_of() {
     let files: Vec<PathBuf> = std::fs::read_dir(&folder.0).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert_eq!(files.len(), 2);
     std::fs::copy(&files[0], &files[1]).unwrap();
+    drop((outbox, other));
     let opened = [Outbox::open(&folder.0, "a_1").map(drop), Outbox::open(&folder.0, "b_2").map(drop)];
     assert_eq!(opened.iter().filter(|opened| **opened == Err(Error::Damaged)).count(), 1);
 }
@@ -182,10 +193,12 @@ fn the_outbox_has_limits_and_tells_of_damage() {
     };
     let path = std::fs::read_dir(&folder.0).unwrap().next().unwrap().unwrap().path();
     std::fs::write(&path, &content).unwrap();
+    drop(outbox);
     let outbox = folder.open();
     assert_eq!(outbox.waiting().len(), MAX_WAITING);
     assert_eq!(outbox.add(unlock("more")), Err(Error::Storage("1000 deeds wait already".into())));
     assert_eq!(outbox.waiting().len(), MAX_WAITING);
+    drop(outbox);
     // One letter is another, the end is missing, or it is far too large.
     let huge = crate::outbox::pack("a_1", &(0..2100).map(long).collect::<Vec<Deed>>());
     assert!(huge.len() > 1 << 20);
@@ -215,21 +228,82 @@ fn what_can_not_be_written_is_told_and_does_not_wait() {
     assert_eq!(outbox.waiting(), [unlock("a")]);
 }
 
+/// A service at which something happens before it hears of an achievement.
+struct During<G, F>(G, F);
+
+impl<G: Games, F: Fn() + Send + Sync> Games for During<G, F> {
+    fn player(&self) -> Result<Player, Error> {
+        self.0.player()
+    }
+
+    fn post_score(&self, board: &str, score: i64) -> Result<bool, Error> {
+        self.0.post_score(board, score)
+    }
+
+    fn unlock(&self, achievement: &str) -> Result<Progress, Error> {
+        (self.1)();
+        self.0.unlock(achievement)
+    }
+
+    fn reach(&self, achievement: &str, steps: u32) -> Result<Progress, Error> {
+        self.0.reach(achievement, steps)
+    }
+
+    fn achievements(&self) -> Result<Vec<Achievement>, Error> {
+        self.0.achievements()
+    }
+
+    fn scores(&self, board: &str, span: Span, among: Among, places: Places, limit: usize) -> Result<Vec<Score>, Error> {
+        self.0.scores(board, span, among, places, limit)
+    }
+}
+
+#[test]
+fn a_player_who_signs_in_between_two_deeds_gets_none() {
+    let google = Google::new();
+    let folder = Temp::new();
+    let outbox = folder.open();
+    outbox.add(unlock("mine")).unwrap();
+    outbox.add(unlock("mine too")).unwrap_err();
+    outbox.add(unlock("mine-too")).unwrap();
+    let game = During(google.game(), || google.model.lock().unwrap().player = "b_2".into());
+    let stopped = Some(Error::NotAllowed("another player is signed in".into()));
+    assert_eq!(outbox.send(&game), Ok(Sent { done: vec![unlock("mine")], stopped, ..Sent::default() }));
+    assert_eq!(outbox.waiting(), [unlock("mine-too")]);
+    assert_eq!(google.asked().len(), 3);
+}
+
+/// Two that write the same file would lose each other's deeds.
+#[test]
+fn an_outbox_is_open_once() {
+    let folder = Temp::new();
+    let outbox = folder.open();
+    outbox.add(unlock("first")).unwrap();
+    let open = Error::Storage("this outbox is open already".into());
+    assert_eq!(Outbox::open(&folder.0.join("."), "a_1").map(drop), Err(open.clone()));
+    assert_eq!(Outbox::forget(&folder.0, "a_1"), Err(open));
+    assert_eq!(Outbox::open(&folder.0, "b_2").map(drop), Ok(()));
+    drop(outbox);
+    assert_eq!(folder.open().waiting(), [unlock("first")]);
+    assert_eq!(Outbox::forget(&folder.0, "a_1"), Ok(()));
+    assert_eq!(folder.open().waiting(), []);
+    assert_eq!(Outbox::forget(&folder.0.join("never"), "a_1"), Ok(()));
+}
+
 #[test]
 fn two_threads_send_each_deed_once() {
     let google = Google::new();
     let folder = Temp::new();
-    let outbox = Arc::new(folder.open());
+    let outbox = folder.open();
     for n in 0..20 {
         outbox.add(unlock(&format!("a{n}"))).unwrap();
     }
-    let threads: Vec<_> = (0..4)
-        .map(|_| {
-            let (outbox, game) = (outbox.clone(), google.game());
-            std::thread::spawn(move || outbox.send(&game).unwrap().done.len())
-        })
-        .collect();
-    let done: usize = threads.into_iter().map(|thread| thread.join().unwrap()).sum();
+    // While the service is asked, the others wait: that is looked at, since they seldom meet by themselves.
+    let game = During(google.game(), || assert!(outbox.is_sending()));
+    let done: usize = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4).map(|_| scope.spawn(|| outbox.send(&game).unwrap().done.len())).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).sum()
+    });
     assert_eq!(done, 20);
     assert_eq!(google.asked().iter().filter(|asked| asked.starts_with("POST")).count(), 20);
 }

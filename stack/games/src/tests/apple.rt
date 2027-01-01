@@ -24,8 +24,20 @@ struct Model {
     asked: Vec<String>,
     /// From how many calls on the system can't be reached.
     ends: usize,
+    /// At which call another player signs in.
+    leaves: usize,
     /// Whether a board gives more than was asked for.
     generous: bool,
+}
+
+impl Model {
+    /// What `Mac` does before it sends something of a player.
+    fn is_here(&self, player: &str) -> Result<(), Error> {
+        match &self.local {
+            Ok(Some(local)) if local.player.id == player => Ok(()),
+            _ => Err(Error::Unavailable("another player is signed in".into())),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -39,7 +51,7 @@ impl Fake {
     fn new() -> Fake {
         let local = Ok(Some(Local { player: player("me"), lasting: true }));
         let (scores, reached, asked) = (Vec::new(), Vec::new(), Vec::new());
-        Fake(Arc::new(Mutex::new(Model { entitled: true, local, scores, reached, asked, ends: usize::MAX, generous: false })))
+        Fake(Arc::new(Mutex::new(Model { entitled: true, local, scores, reached, asked, ends: usize::MAX, leaves: usize::MAX, generous: false })))
     }
 
     fn game(&self) -> GameCenter<Fake> {
@@ -61,6 +73,9 @@ impl Fake {
     fn hears(&self, call: String) -> Result<MutexGuard<'_, Model>, Error> {
         let mut model = self.model();
         model.asked.push(call);
+        if model.asked.len() == model.leaves {
+            model.local = Ok(Some(Local { player: player("other"), lasting: true }));
+        }
         if model.asked.len() > model.ends { Err(Error::Unavailable("offline".into())) } else { Ok(model) }
     }
 }
@@ -74,8 +89,9 @@ impl System for Fake {
         self.model().local.clone()
     }
 
-    fn submit(&self, board: &str, score: i64) -> Result<(), Error> {
+    fn submit(&self, player: &str, board: &str, score: i64) -> Result<(), Error> {
         let mut model = self.hears(format!("submit {board} {score}"))?;
+        model.is_here(player)?;
         let had = model.scores.iter().find(|(who, _)| who == "me").map(|(_, had)| *had);
         if had.is_none_or(|had| score > had) {
             model.scores.retain(|(who, _)| who != "me");
@@ -108,8 +124,9 @@ impl System for Fake {
         Ok(self.hears("reached".into())?.reached.clone())
     }
 
-    fn report(&self, achievement: &str, percent: f64) -> Result<(), Error> {
+    fn report(&self, player: &str, achievement: &str, percent: f64) -> Result<(), Error> {
         let mut model = self.hears(format!("report {achievement} {percent:.2}"))?;
+        model.is_here(player)?;
         model.reached.retain(|reached| reached.id != achievement);
         model.reached.push(Reached { id: achievement.into(), percent });
         Ok(())
@@ -189,6 +206,19 @@ fn a_score_is_the_best_ever_only_when_the_board_changed_to_it() {
     assert_eq!(game.post_score("b", 4), Ok(false));
     assert_eq!(game.post_score("b", i64::MAX), Ok(true));
     assert_eq!(fake.model().scores, [("me".to_string(), i64::MAX)]);
+}
+
+/// Another player signs in while Game Center is asked something: nothing of the first one goes to the second.
+#[test]
+fn what_one_player_did_never_goes_to_another() {
+    let calls: [fn(&GameCenter<Fake>) -> Option<Error>; 3] =
+        [|game| game.post_score("b", 5).err(), |game| game.unlock("first").err(), |game| game.reach("walk", 2).err()];
+    for call in calls {
+        let fake = Fake::new();
+        fake.model().leaves = 1;
+        assert_eq!(call(&fake.game()), Some(Error::Unavailable("another player is signed in".into())));
+        assert!(fake.model().scores.is_empty() && fake.model().reached.is_empty());
+    }
 }
 
 /// The outbox would send it again for ever.
@@ -295,7 +325,9 @@ fn scores_come_from_the_top_or_around_the_player() {
     assert_eq!(ranks(Places::Around, 5), [38, 39, 40, 41, 42]);
     assert_eq!(fake.asked(), ["board b Week Friends 1 1", "board b Week Friends 38 5"]);
     assert_eq!(ranks(Places::Top, 3), [1, 2, 3]);
-    assert_eq!(ranks(Places::Top, 0), [1]);
+    fake.asked();
+    assert_eq!(ranks(Places::Top, 0), []);
+    assert_eq!(fake.asked(), Vec::<String>::new());
     assert_eq!(ranks(Places::Top, 1000).len(), 25);
     fake.model().generous = true;
     assert_eq!(ranks(Places::Top, 3), [1, 2, 3]);

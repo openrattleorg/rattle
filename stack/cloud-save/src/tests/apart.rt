@@ -16,6 +16,8 @@ enum Fails {
     Before,
     /// It was done, and the answer was lost.
     After,
+    /// It was refused: nobody is signed in any more.
+    Refused,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -58,8 +60,10 @@ impl Shelf {
             _ => None,
         };
         let offline = Err(Error::Unavailable("offline".into()));
-        if fails == Some(Fails::Before) {
-            return offline;
+        match fails {
+            Some(Fails::Before) => return offline,
+            Some(Fails::Refused) => return Err(Error::NotSignedIn),
+            _ => {}
         }
         let done = work(&mut inside);
         if fails == Some(Fails::After) { offline } else { Ok(done) }
@@ -139,6 +143,50 @@ fn a_save_made_offline_is_made_once_when_sent_again() {
             assert_eq!(shelf.names().len(), 1, "{kind} {after}");
         }
     }
+}
+
+/// An error that says "nothing was changed" has to be true.
+#[test]
+fn what_is_refused_after_a_part_was_done_says_so() {
+    let shelf = Shelf::default();
+    for (kind, after, whole) in [("files", 0, true), ("write", 0, true), ("files", 1, false)] {
+        shelf.fail(kind, after, Fails::Refused);
+        let before = shelf.names().len();
+        let error = shelf.save("main", kind.as_bytes(), &[]).unwrap_err();
+        assert_eq!((error == Error::NotSignedIn, shelf.names().len() == before), (whole, whole), "{kind} {after}: {error}");
+        assert!(whole || matches!(error, Error::Unavailable(_)));
+    }
+    let shelf = Shelf::default();
+    shelf.save("main", b"1", &[]).unwrap();
+    let all = ids(&shelf.save("main", b"2", &[]).unwrap().versions);
+    shelf.fail("remove", 0, Fails::Refused);
+    assert_eq!(shelf.delete("main", &all), Err(Error::NotSignedIn));
+    assert_eq!(shelf.names().len(), 2);
+    shelf.fail("remove", 1, Fails::Refused);
+    assert!(matches!(shelf.delete("main", &all), Err(Error::Unavailable(_))));
+    assert_eq!(shelf.names().len(), 1);
+    assert_eq!(shelf.delete("main", &all), Ok(vec![]));
+}
+
+/// Devices that save at the same moment can't see each other's version, so there can be more than may wait.
+#[test]
+fn more_versions_than_may_wait_are_settled_in_two_saves() {
+    let shelf = Shelf::default();
+    for n in 0..MAX_VERSIONS as u8 + 2 {
+        let other = Shelf::default();
+        other.save("main", &[n], &[]).unwrap();
+        for (file, content) in &other.0.lock().unwrap().files {
+            shelf.put(&file.name, content);
+        }
+    }
+    let all: Vec<Id> = shelf.load("main").unwrap().into_iter().map(|version| version.info.id).collect();
+    assert_eq!(all.len(), MAX_VERSIONS + 2);
+    assert_eq!(shelf.save("main", b"all", &all), Err(Error::TooManyVersions));
+    let (first, left) = all.split_at(MAX_VERSIONS);
+    let half = shelf.save("main", b"all", first).unwrap();
+    assert!(half.conflict());
+    assert!(!shelf.save("main", b"all", &[left, &[half.id]].concat()).unwrap().conflict());
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"all"]);
 }
 
 #[test]

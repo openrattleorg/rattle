@@ -176,8 +176,10 @@ impl Games for PlayGames {
 
     fn reach(&self, achievement: &str, wanted: u32) -> Result<Progress, Error> {
         let path = format!("achievements/{}/setStepsAtLeast?steps={wanted}", checked(achievement)?);
+        // Of steps Google says only that they are enough, also the next time.
+        let had = self.achievements()?.iter().any(|known| known.id == achievement && known.unlocked);
         let value = self.call("POST", &path, "games#achievementSetStepsAtLeastResponse")?;
-        Ok(Progress { unlocked_now: newly(&value), steps: steps(&value)? })
+        Ok(Progress { unlocked_now: newly(&value) && !had, steps: steps(&value)? })
     }
 
     fn achievements(&self) -> Result<Vec<Achievement>, Error> {
@@ -197,7 +199,10 @@ impl Games for PlayGames {
     }
 
     fn scores(&self, board: &str, span: Span, among: Among, places: Places, limit: usize) -> Result<Vec<Score>, Error> {
-        let limit = limit.clamp(1, MAX_SCORES);
+        let (board, limit) = (checked(board)?, limit.min(MAX_SCORES));
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let (list, more) = match places {
             Places::Top => ("scores", String::new()),
             Places::Around => ("window", format!("&resultsAbove={}&returnTopIfAbsent=false", limit / 2)),
@@ -211,7 +216,7 @@ impl Games for PlayGames {
             Span::Week => "WEEKLY",
             Span::Day => "DAILY",
         };
-        let path = format!("leaderboards/{}/{list}/{among}?timeSpan={span}&maxResults={limit}{more}", checked(board)?);
+        let path = format!("leaderboards/{}/{list}/{among}?timeSpan={span}&maxResults={limit}{more}", board);
         let value = self.call("GET", &path, "games#leaderboardScores")?;
         let scores: Option<Vec<Score>> = items(&value)?.iter().take(limit).map(read_score).collect();
         scores.ok_or_else(no_sense)

@@ -64,8 +64,8 @@ pub trait System: Send + Sync {
     fn entitled(&self) -> bool;
     /// The player who is signed in, if somebody is.
     fn local(&self) -> Result<Option<Local>, Error>;
-    /// Sends a score to `board`.
-    fn submit(&self, board: &str, score: i64) -> Result<(), Error>;
+    /// Sends a score of `player` to `board`, and nothing when somebody else is signed in by now.
+    fn submit(&self, player: &str, board: &str, score: i64) -> Result<(), Error>;
     /// At most `count` entries from the place `first`, counted from 1. `None`
     /// when there is no such board.
     fn board(&self, id: &str, span: Span, among: Among, first: usize, count: usize) -> Result<Option<Board>, Error>;
@@ -73,8 +73,8 @@ pub trait System: Send + Sync {
     fn known(&self) -> Result<Vec<Known>, Error>;
     /// Without those that were never reported.
     fn reached(&self) -> Result<Vec<Reached>, Error>;
-    /// Says how far the player is with `achievement`.
-    fn report(&self, achievement: &str, percent: f64) -> Result<(), Error>;
+    /// Says how far `player` is with `achievement`, and nothing when somebody else is signed in by now.
+    fn report(&self, player: &str, achievement: &str, percent: f64) -> Result<(), Error>;
     /// A new proof that `player` is signed in.
     fn proof(&self, player: &str) -> Result<Proof, Error>;
 }
@@ -141,7 +141,7 @@ impl<S: System> GameCenter<S> {
     /// Brings an achievement to at least `wanted` percent. What it had before,
     /// and what it has now.
     fn raise(&self, achievement: &str, wanted: f64) -> Result<(f64, f64), Error> {
-        self.player()?;
+        let player = self.player()?;
         if !self.system.known()?.iter().any(|known| known.id == achievement) {
             return Err(Error::Refused("no such achievement in Game Center".into()));
         }
@@ -150,7 +150,7 @@ impl<S: System> GameCenter<S> {
         if wanted <= had {
             return Ok((had, had));
         }
-        self.system.report(achievement, wanted)?;
+        self.system.report(&player.id, achievement, wanted)?;
         Ok((had, wanted))
     }
 }
@@ -171,9 +171,9 @@ impl<S: System> Games for GameCenter<S> {
     }
 
     fn post_score(&self, board: &str, score: i64) -> Result<bool, Error> {
-        self.player()?;
+        let player = self.player()?;
         let before = self.best(board)?;
-        self.system.submit(board, score)?;
+        self.system.submit(&player.id, board, score)?;
         // The score is there now. That this can't be looked up is no reason to send it again.
         let after = self.best(board).unwrap_or(before);
         Ok(after == Some(score) && before != after)
@@ -203,7 +203,10 @@ impl<S: System> Games for GameCenter<S> {
 
     fn scores(&self, board: &str, span: Span, among: Among, places: Places, limit: usize) -> Result<Vec<Score>, Error> {
         self.player()?;
-        let limit = limit.clamp(1, MAX_SCORES);
+        let limit = limit.min(MAX_SCORES);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let first = match places {
             Places::Top => 1,
             Places::Around => {
@@ -275,8 +278,8 @@ mod mac {
             }
         }
 
-        fn submit(&self, board: &str, score: i64) -> Result<(), Error> {
-            gamekit::submit(board, score as isize, PATIENCE).map_err(why)
+        fn submit(&self, player: &str, board: &str, score: i64) -> Result<(), Error> {
+            gamekit::submit(player, board, score as isize, PATIENCE).map_err(why)
         }
 
         fn board(&self, id: &str, span: Span, among: Among, first: usize, count: usize) -> Result<Option<Board>, Error> {
@@ -299,8 +302,8 @@ mod mac {
             Ok(reached.into_iter().map(|reached| Reached { id: reached.id, percent: reached.percent }).collect())
         }
 
-        fn report(&self, achievement: &str, percent: f64) -> Result<(), Error> {
-            gamekit::report(achievement, percent, PATIENCE).map_err(why)
+        fn report(&self, player: &str, achievement: &str, percent: f64) -> Result<(), Error> {
+            gamekit::report(player, achievement, percent, PATIENCE).map_err(why)
         }
 
         fn proof(&self, player: &str) -> Result<Proof, Error> {

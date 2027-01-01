@@ -224,23 +224,21 @@ mod icloud {
     fn a_reader_waits_until_the_writer_is_done() {
         let place = Place::new("turn");
         let file = place.0.join("a.save");
-        let (began, writing) = channel();
-        let writer = thread::spawn({
-            let file = file.clone();
-            move || {
-                coordinated(&file, Access::Write, &mut |path| {
-                    fs::write(path, b"half").unwrap();
-                    began.send(()).unwrap();
-                    thread::sleep(Duration::from_millis(300));
-                    fs::write(path, b"whole").unwrap();
-                })
-            }
-        });
-        writing.recv().unwrap();
-        let mut found = Vec::new();
-        coordinated(&file, Access::Read, &mut |path| found = fs::read(path).unwrap()).unwrap();
-        assert_eq!(found, b"whole");
-        writer.join().unwrap().unwrap();
+        let (read, found) = channel();
+        coordinated(&file, Access::Write, &mut |path| {
+            fs::write(path, b"half").unwrap();
+            let (asks, asking) = channel();
+            let (file, read) = (file.clone(), read.clone());
+            thread::spawn(move || {
+                asks.send(()).unwrap();
+                coordinated(&file, Access::Read, &mut |path| read.send(fs::read(path).unwrap()).unwrap()).unwrap();
+            });
+            asking.recv().unwrap();
+            // The reader runs, and is not done while the writer is at it.
+            assert!(found.recv_timeout(Duration::from_millis(300)).is_err());
+            fs::write(path, b"whole").unwrap();
+        }).unwrap();
+        assert_eq!(found.recv_timeout(Duration::from_secs(20)).unwrap(), b"whole");
     }
 }
 
@@ -578,11 +576,11 @@ mod gamekit {
         let calls: [fn() -> Option<Failure>; 8] = [
             || open().err(),
             || local(SOON).err(),
-            || submit("b", 1, SOON).err(),
+            || submit("p", "b", 1, SOON).err(),
             || board("b", false, Time::Ever, 1, 1, SOON).err(),
             || achievements(SOON).err(),
             || known_achievements(SOON).err(),
-            || report("a", 1.0, SOON).err(),
+            || report("p", "a", 1.0, SOON).err(),
             || proof(SOON).err(),
         ];
         for call in calls {

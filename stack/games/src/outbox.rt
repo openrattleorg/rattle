@@ -12,12 +12,16 @@
 //! stops between the yes and the disk, the deed is sent once more, and that
 //! changes nothing at the service (see `Games`).
 //!
-//! An outbox belongs to one player: `send` asks the service whose sign-in it is
-//! and sends nothing for anybody else. One process may use a folder at a time.
+//! An outbox belongs to one player: before each deed `send` asks the service
+//! whose sign-in it is, and sends nothing for anybody else. The `Games` that it is
+//! given is of one sign-in: one whose tokens change from a person to another
+//! would send the deeds of the first as the second's. One process may use a
+//! folder at a time, and has one `Outbox` for a player at a time.
 
 use crate::{Error, Games};
 use crypto::sha256;
 use json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -50,6 +54,7 @@ pub struct Sent {
 
 /// What a player did and the service has not heard of yet, kept in a file.
 pub struct Outbox {
+    _place: Place,
     path: PathBuf,
     player: String,
     waiting: Mutex<Vec<Deed>>,
@@ -68,8 +73,26 @@ fn check(id: &str) -> Result<(), Error> {
     if fits { Ok(()) } else { Err(Error::Refused("an id that is empty, too long or not plain".into())) }
 }
 
+/// The files whose `Outbox` is open in this program.
+static OPEN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// The right to one file, until it is dropped: two that write it would lose each other's deeds.
+struct Place(PathBuf);
+
+impl Place {
+    fn take(path: PathBuf) -> Result<Place, Error> {
+        if held(&OPEN).insert(path.clone()) { Ok(Place(path)) } else { Err(Error::Storage("this outbox is open already".into())) }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        held(&OPEN).remove(&self.0);
+    }
+}
+
 /// The file of `player` in `folder`. Its name does not show the player's id.
-fn path_of(folder: &Path, player: &str) -> PathBuf {
+pub(crate) fn path_of(folder: &Path, player: &str) -> PathBuf {
     folder.join(format!("{}.outbox", hex(player.as_bytes())))
 }
 
@@ -161,32 +184,51 @@ fn settle(folder: &Path) -> io::Result<()> {
     if cfg!(windows) { Ok(()) } else { fs::File::open(folder)?.sync_all() }
 }
 
+/// The deeds in the file at `path`, none when it is not there.
+pub(crate) fn on_disk(path: &Path, player: &str) -> Result<Vec<Deed>, Error> {
+    match fs::metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(failed(error)),
+        Ok(about) if about.len() > MAX_FILE => Err(Error::Damaged),
+        Ok(_) => {
+            let content = String::from_utf8(fs::read(path).map_err(failed)?).map_err(|_| Error::Damaged)?;
+            unpack(player, &content).ok_or(Error::Damaged)
+        }
+    }
+}
+
 impl Outbox {
     /// The outbox of `player` in `folder`, which is made when it is not there.
     /// `player` is the id that `Games::player` gave when the player was signed
     /// in; keep it, so that the outbox opens when the service can't be reached.
+    /// `Error::Storage` while another `Outbox` of this player and folder is open.
     pub fn open(folder: &Path, player: &str) -> Result<Outbox, Error> {
         check(player)?;
         fs::create_dir_all(folder).map_err(failed)?;
+        let place = Place::take(path_of(&fs::canonicalize(folder).map_err(failed)?, player))?;
         let path = path_of(folder, player);
-        let waiting = match fs::metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(failed(error)),
-            Ok(about) if about.len() > MAX_FILE => return Err(Error::Damaged),
-            Ok(_) => {
-                let content = String::from_utf8(fs::read(&path).map_err(failed)?).map_err(|_| Error::Damaged)?;
-                unpack(player, &content).ok_or(Error::Damaged)?
-            }
-        };
-        Ok(Outbox { path, player: player.to_string(), waiting: Mutex::new(waiting), sending: Mutex::new(()) })
+        let waiting = on_disk(&path, player)?;
+        Ok(Outbox { _place: place, path, player: player.to_string(), waiting: Mutex::new(waiting), sending: Mutex::new(()) })
     }
 
     /// Removes what waits for `player`, also when it is damaged. Nothing of it is sent.
+    /// `Error::Storage` while an `Outbox` of this player and folder is open: it would write its deeds again.
     pub fn forget(folder: &Path, player: &str) -> Result<(), Error> {
-        match fs::remove_file(path_of(folder, player)) {
+        let folder = match fs::canonicalize(folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            folder => folder.map_err(failed)?,
+        };
+        let place = Place::take(path_of(&folder, player))?;
+        match fs::remove_file(&place.0) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(error)),
-            _ => settle(folder).map_err(failed),
+            _ => settle(&folder).map_err(failed),
         }
+    }
+
+    /// Whether a thread is in `send` now.
+    #[cfg(test)]
+    pub(crate) fn is_sending(&self) -> bool {
+        self.sending.try_lock().is_err()
     }
 
     /// What waits, for the game to show or to count.
@@ -216,10 +258,16 @@ impl Outbox {
         if deeds.is_empty() {
             return Ok(sent);
         }
-        if games.player()?.id != self.player {
-            return Err(Error::NotAllowed("another player is signed in".into()));
-        }
         for deed in deeds {
+            // Each time: a person can sign out on the way.
+            match self.is_theirs(games) {
+                Ok(()) => {}
+                Err(error) if sent == Sent::default() => return Err(error),
+                Err(error) => {
+                    sent.stopped = Some(error);
+                    break;
+                }
+            }
             let answer = match &deed {
                 Deed::Score { board, score } => games.post_score(board, *score).map(drop),
                 Deed::Unlock { achievement } => games.unlock(achievement).map(drop),
@@ -246,6 +294,11 @@ impl Outbox {
             }
         }
         Ok(sent)
+    }
+
+    /// An error when the sign-in of `games` is not the one of this outbox.
+    fn is_theirs(&self, games: &dyn Games) -> Result<(), Error> {
+        if games.player()?.id == self.player { Ok(()) } else { Err(Error::NotAllowed("another player is signed in".into())) }
     }
 
     /// Writes the whole file beside the old one and puts it in its place, then changes `waiting`.

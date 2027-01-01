@@ -8,9 +8,20 @@ use crate::request::Request;
 use crate::url::Url;
 use crate::Options;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
+
+/// A request up to its empty line.
+fn head_of(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
 
 /// A service that takes only the token `good`, and the heads of what it was sent.
 fn service(good: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -21,13 +32,7 @@ fn service(good: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8(head).unwrap();
+            let head = head_of(&mut stream);
             let status = if head.contains(&format!("Authorization: Bearer {good}\r\n")) { 200 } else { 401 };
             kept.lock().unwrap().push(head);
             write!(stream, "HTTP/1.1 {status} x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
@@ -68,7 +73,23 @@ fn a_token_that_ended_is_replaced_once() {
 
 #[test]
 fn many_calls_at_once_ask_for_one_token() {
-    let (address, _) = service("t2");
+    // The service says nothing to any of the eight before it has all of them, so each has the first token.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/x", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let all = Arc::new(Barrier::new(8));
+        for stream in listener.incoming() {
+            let (mut stream, all) = (stream.unwrap(), all.clone());
+            std::thread::spawn(move || {
+                let head = head_of(&mut stream);
+                let status = if head.contains("Authorization: Bearer t1\r\n") { 401 } else { 200 };
+                if status == 401 {
+                    all.wait();
+                }
+                write!(stream, "HTTP/1.1 {status} x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            });
+        }
+    });
     let (bearer, asked) = numbered();
     std::thread::scope(|scope| {
         for _ in 0..8 {
@@ -107,5 +128,11 @@ fn without_a_token_nothing_is_sent() {
     for bad in ["", "a b", "a\r\nX: y", "\u{e9}"] {
         assert_eq!(send(Bearer::new(move || Ok(Some(bad.into())))), Some(Error::NoToken), "{bad:?}");
     }
+    // Nor with a sign-in that the request brings itself, whose token isn't told.
+    let (bearer, asked) = numbered();
+    let own = get(&address).header("authorization", "Bearer secret").unwrap();
+    let error = bearer.send(&own, &Options::default()).unwrap_err();
+    assert!(matches!(error, Error::Client(crate::Error::BadRequest(_))) && !format!("{error:?}").contains("secret"));
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
     assert!(heads.lock().unwrap().is_empty());
 }

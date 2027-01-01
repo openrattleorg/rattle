@@ -233,14 +233,27 @@ fn a_save_whose_answer_was_lost_is_in_onedrive_once() {
     assert_eq!(bytes(&ann.load("main").unwrap()), [b"2"]);
     assert_eq!(microsoft.model.lock().unwrap().files.len(), 1);
     // Offline altogether, and back.
-    let nowhere = {
-        let gone = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", gone.local_addr().unwrap())
-    };
-    let offline = OneDrive::at(&nowhere, Bearer::new(|| Ok(Some("good".into()))), client::Options::default());
+    // Nobody listens at port 1.
+    let offline = OneDrive::at("http://127.0.0.1:1", Bearer::new(|| Ok(Some("good".into()))), client::Options::default());
     assert!(matches!(offline.save("trip", b"3", &[]), Err(Error::Unavailable(_))));
     assert!(!ann.save("trip", b"3", &[]).unwrap().conflict());
     assert_eq!(microsoft.model.lock().unwrap().files.len(), 2);
+}
+
+/// Microsoft takes no name with `_vti_` in it.
+#[test]
+fn a_slot_with_a_name_that_onedrive_refuses_is_kept_under_another() {
+    let microsoft = Microsoft::new();
+    let ann = microsoft.device();
+    for slot in ["a_vti_b", "_vti_vti_", "_vti"] {
+        let first = ann.save(slot, b"1", &[]).unwrap();
+        let second = ann.save(slot, b"2", &[first.id]).unwrap();
+        assert!(!second.conflict());
+        assert_eq!(bytes(&ann.load(slot).unwrap()), [b"2"], "{slot}");
+    }
+    let names: Vec<String> = ann.list().unwrap().into_iter().map(|slot| slot.name).collect();
+    assert_eq!(names, ["_vti", "_vti_vti_", "a_vti_b"]);
+    assert!(microsoft.model.lock().unwrap().files.iter().all(|file| !file.name.contains("_vti_")));
 }
 
 #[test]
@@ -255,6 +268,12 @@ fn the_same_save_of_two_requests_at_once_is_one_file() {
     assert_eq!(microsoft.model.lock().unwrap().files.len(), 1);
     // Something else has that name: it goes, and the save is told as not made.
     microsoft.model.lock().unwrap().files[0].bytes.pop();
+    microsoft.says(200, nothing);
+    assert_eq!(again.save("main", b"1", &[]), Err(Error::Unavailable("the service kept something else than was sent".into())));
+    assert_eq!(again.save("main", b"1", &[]).unwrap().id, saved.id);
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+    // So does something else of the same length.
+    *microsoft.model.lock().unwrap().files[0].bytes.last_mut().unwrap() ^= 1;
     microsoft.says(200, nothing);
     assert_eq!(again.save("main", b"1", &[]), Err(Error::Unavailable("the service kept something else than was sent".into())));
     assert_eq!(again.save("main", b"1", &[]).unwrap().id, saved.id);

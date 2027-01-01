@@ -27,7 +27,7 @@ use crate::entitlement::found;
 pub use crate::icloud::Failure;
 use crate::icloud::{failure, refused};
 use crate::platform::pooled;
-use crate::webview::{Id, RTLD_LAZY, Sel, _dispatch_main_q, class, dispatch_async_f, dlopen, sel, send, send_for_int, send_id, send_int, string, text};
+use crate::webview::{Id, RTLD_LAZY, Sel, _dispatch_main_q, class, dispatch_async_f, dlopen, sel, send, send_for_bool, send_for_bytes, send_for_int, send_id, send_int, string, text};
 
 /// Which entries of a board: `location` is a rank, from 1.
 #[repr(C)]
@@ -39,9 +39,6 @@ pub(crate) struct Range {
 
 #[allow(clashing_extern_declarations)]
 unsafe extern "C" {
-    /// Calls a method that takes nothing and gives yes or no.
-    #[link_name = "objc_msgSend"]
-    fn send_for_bool(to: Id, sel: Sel) -> bool;
     /// Calls a method that takes a selector and gives yes or no.
     #[link_name = "objc_msgSend"]
     fn send_sel_for_bool(to: Id, sel: Sel, a: Sel) -> bool;
@@ -51,9 +48,6 @@ unsafe extern "C" {
     /// Calls a method that takes a number.
     #[link_name = "objc_msgSend"]
     fn send_f64(to: Id, sel: Sel, a: f64);
-    /// Calls a method that takes nothing and gives the start of some bytes.
-    #[link_name = "objc_msgSend"]
-    fn send_for_bytes(to: Id, sel: Sel) -> *const u8;
     /// Sets the block that hears who signs in.
     #[link_name = "objc_msgSend"]
     fn send_handler(to: Id, sel: Sel, handler: *const Handler);
@@ -430,13 +424,16 @@ pub fn local(patience: Duration) -> Result<Local, Failure> {
 }
 
 /// Posts a score of who is signed in.
-pub fn submit(board: &str, score: isize, patience: Duration) -> Result<(), Failure> {
+pub fn submit(player: &str, board: &str, score: isize, patience: Duration) -> Result<(), Failure> {
     open()?;
     let answer = asked(patience, |ticket| {
         let method = sel(c"submitScore:context:player:leaderboardIDs:completionHandler:");
         // SAFETY: a class method of this type. The block and the objects outlive the call; GameKit keeps its own.
         unsafe {
             let local = send(class(c"GKLocalPlayer"), sel(c"localPlayer"));
+            if person(local).id != player {
+                return told(ticket, Err(refused("another player is signed in")));
+            }
             let boards = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), string(board));
             send_score(class(c"GKLeaderboard"), method, score, 0, local, boards, &Ask::new(ticket, on_done as *const c_void));
         }
@@ -483,12 +480,15 @@ pub fn known_achievements(patience: Duration) -> Result<Vec<Known>, Failure> {
 }
 
 /// Says that who is signed in has reached `percent` of an achievement.
-pub fn report(achievement: &str, percent: f64, patience: Duration) -> Result<(), Failure> {
+pub fn report(player: &str, achievement: &str, percent: f64, patience: Duration) -> Result<(), Failure> {
     open()?;
     let answer = asked(patience, |ticket| {
         let method = sel(c"reportAchievements:withCompletionHandler:");
         // SAFETY: as in `submit`. The achievement is ours until the `autorelease`.
         unsafe {
+            if person(send(class(c"GKLocalPlayer"), sel(c"localPlayer"))).id != player {
+                return told(ticket, Err(refused("another player is signed in")));
+            }
             let new = send(class(c"GKAchievement"), sel(c"alloc"));
             let new = send(send_id(new, sel(c"initWithIdentifier:"), string(achievement)), sel(c"autorelease"));
             if new.is_null() {

@@ -67,7 +67,8 @@ The game sends the `Proof` over `https://`; the server believes nothing of it be
 - **Not a proof that a score was won.** A service believes the game on the player's device, and so does this crate.
 - **Not the time of the score.** Google counts a score for the day and the week in which it arrives, as far as its pages say; one from the outbox arrives later.
 - **Not the saves of a game.** Those are in [`cloud-save`](../cloud-save/README.md).
-- **One process for one outbox.** The locks are in memory.
+- **One process for one outbox.** The locks are in memory. Within the process a second `Outbox::open` of the same player and folder is an error while the first is open.
+- **Steps cost two requests at Google.** It says of steps only that they are enough, also the next time, so `reach` asks for the list of achievements first to know what is new.
 - **Game Center from a Mac only.** An iPhone app isn't covered.
 - **No other service yet.** Microsoft and Steam are tracked in [#1437](https://github.com/openrattleorg/rattle/issues/1437) and [#1438](https://github.com/openrattleorg/rattle/issues/1438).
 - **Tested, not proved, and with no outside review.** It has never run against the real Google or the real Game Center: `stack/test.sh games` uses stand-ins on this machine that were written from Google's and Apple's pages. `stack/controls.py games` plants a bug in each guard and requires that its test fails.

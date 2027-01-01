@@ -9,7 +9,7 @@
 //! The access token needs the scope `SCOPE` and nothing more: with it the app
 //! reaches this folder and no other file of the person.
 
-use crate::apart::{File, Files};
+use crate::apart::{something_else, File, Files};
 use crate::google::{is_word, milliseconds, not_sent, read_json};
 use crate::{wire, Error, MAX_BYTES};
 use client::bearer::{in_the_open, Bearer};
@@ -61,7 +61,7 @@ impl OneDrive {
 
     /// The file with this name, which another request made.
     fn named(&self, name: &str) -> Result<File, Error> {
-        let response = self.send(&self.request("GET", &format!("{FOLDER}:/{name}"))?)?;
+        let response = self.send(&self.request("GET", &format!("{FOLDER}:/{}", their_name(name)))?)?;
         match response.status {
             200 => read_file(&read_json(&response.body)?).ok_or_else(no_sense),
             404 => Err(Error::Unavailable("the file was there and is gone".into())),
@@ -114,12 +114,22 @@ fn is_id(id: &str) -> bool {
     is_word(&id.replace('!', "-"))
 }
 
+/// The name that a file has in OneDrive, which takes no name with `_vti_` in it. No slot has a `~`.
+fn their_name(name: &str) -> String {
+    name.replace("_vti", "_vti~")
+}
+
+/// The name that `their_name` was given.
+fn own_name(name: &str) -> String {
+    name.replace("_vti~", "_vti")
+}
+
 /// One file of an answer. `None` when a field is missing or has another form.
 fn read_file(value: &Value) -> Option<File> {
     let text = |name: &str| value.get(name).and_then(Value::as_str);
     let key = text("id").filter(|id| is_id(id))?.to_string();
     let size = wire::whole(value.get("size"))?;
-    Some(File { key, name: text("name")?.to_string(), size, made: milliseconds(text("createdDateTime")?)? })
+    Some(File { key, name: own_name(text("name")?), size, made: milliseconds(text("createdDateTime")?)? })
 }
 
 /// The error for JSON that does not say what was asked.
@@ -166,14 +176,22 @@ impl Files for OneDrive {
 
     fn write(&self, name: &str, bytes: &[u8]) -> Result<File, Error> {
         let request = self
-            .request("PUT", &format!("{FOLDER}:/{name}:/content?@microsoft.graph.conflictBehavior=fail"))?
+            .request("PUT", &format!("{FOLDER}:/{}:/content?@microsoft.graph.conflictBehavior=fail", their_name(name)))?
             .header("Content-Type", "application/octet-stream")
             .map_err(|error| Error::Refused(format!("{error:?}")))?;
         let response = self.send(&request.body(bytes))?;
         match response.status {
             200 | 201 => read_file(&read_json(&response.body)?).ok_or_else(no_sense),
             // The same save, sent by a request whose answer was lost or by another device.
-            409 if codes(&response.body).iter().any(|code| code == "nameAlreadyExists") => self.named(name),
+            409 if codes(&response.body).iter().any(|code| code == "nameAlreadyExists") => {
+                let file = self.named(name)?;
+                match self.read(&file.key)? {
+                    Some(kept) if kept == bytes => Ok(file),
+                    // It is no version that can be read, and the right bytes are here: the next try writes them.
+                    Some(_) => self.remove(&file.key).and(Err(something_else())),
+                    None => Err(Error::Unavailable("the file was there and is gone".into())),
+                }
+            }
             _ => Err(refused(&response)),
         }
     }

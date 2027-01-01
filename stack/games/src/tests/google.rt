@@ -24,7 +24,9 @@ fn scores_and_achievements_are_written_as_documented() {
     assert_eq!(game.unlock("first"), Ok(Progress { unlocked_now: false, steps: None }));
     assert_eq!(game.reach("walk", 2), Ok(Progress { unlocked_now: false, steps: Some(2) }));
     assert_eq!(game.reach("walk", 3), Ok(Progress { unlocked_now: true, steps: Some(3) }));
-    assert_eq!(game.reach("walk", 1), Ok(Progress { unlocked_now: false, steps: Some(3) }));
+    // Google says "newly unlocked" of steps that are enough, also when they were before.
+    assert_eq!(game.reach("walk", 3), Ok(Progress { unlocked_now: false, steps: Some(3) }));
+    let list = "GET /games/v1/players/me/achievements?state=ALL";
     let expected = [
         "GET /games/v1/players/me",
         "POST /games/v1/leaderboards/Cg-k_1/scores?score=50",
@@ -32,9 +34,12 @@ fn scores_and_achievements_are_written_as_documented() {
         "POST /games/v1/leaderboards/big/scores?score=9223372036854775807",
         "POST /games/v1/achievements/first/unlock",
         "POST /games/v1/achievements/first/unlock",
+        list,
         "POST /games/v1/achievements/walk/setStepsAtLeast?steps=2",
+        list,
         "POST /games/v1/achievements/walk/setStepsAtLeast?steps=3",
-        "POST /games/v1/achievements/walk/setStepsAtLeast?steps=1",
+        list,
+        "POST /games/v1/achievements/walk/setStepsAtLeast?steps=3",
     ];
     assert_eq!(google.asked(), expected);
     assert_eq!(google.model.lock().unwrap().best["Cg-k_1"], 50);
@@ -60,7 +65,10 @@ fn a_board_is_read_as_documented() {
     google.says(&board(&vec![entry("", "\"1\""); 40]));
     assert_eq!(game.scores("b1", Span::Day, Among::Everyone, Places::Top, 1000).unwrap().len(), 25);
     google.says(&board(&[]));
+    assert_eq!(read(1), Ok(vec![]));
+    // None are wanted, so nobody is asked; a bad name is told all the same.
     assert_eq!(read(0), Ok(vec![]));
+    assert!(matches!(game.scores("a/b", Span::Ever, Among::Everyone, Places::Top, 0), Err(Error::Refused(_))));
     let expected = [
         "GET /games/v1/leaderboards/b1/scores/PUBLIC?timeSpan=ALL_TIME&maxResults=10",
         "GET /games/v1/leaderboards/b1/window/FRIENDS?timeSpan=WEEKLY&maxResults=9&resultsAbove=4&returnTopIfAbsent=false",
