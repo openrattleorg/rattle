@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reading `application/x-www-form-urlencoded` query strings and form bodies
+//! (WHATWG URL Standard, section 5). Pure: no I/O, no panic on any input.
+//!
+//! Owns: splitting on `&` and the first `=`, turning `+` into a space,
+//! percent-decoding each component, and enforcing the field count limit.
+//! Never absorbs: path decoding (`router::percent_decode`), where `+` stays
+//! a plus.
+
+/// The most fields one query string or form body may carry by default.
+pub const MAX_FIELDS: usize = 1000;
+
+/// Why a query string or form body was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Raw bytes or percent-decoded bytes are not valid UTF-8.
+    NotUtf8,
+    /// A `%` is not followed by two ASCII hex digits.
+    BadEscape,
+    /// More non-empty fields than the limit allows.
+    TooManyFields,
+}
+
+/// Reads all fields from `body` in order, allowing at most [`MAX_FIELDS`].
+pub fn parse(body: &[u8]) -> Result<Vec<(String, String)>, Refused> {
+    parse_limited(body, MAX_FIELDS)
+}
+
+/// Reads all fields from `text` in order, allowing at most [`MAX_FIELDS`].
+pub fn parse_str(text: &str) -> Result<Vec<(String, String)>, Refused> {
+    parse_limited(text.as_bytes(), MAX_FIELDS)
+}
+
+/// Reads all fields from `body` in order, refusing input with more than
+/// `max_fields` non-empty entries.
+///
+/// Empty pieces (`a=1&&b=2`, leading or trailing `&`) are skipped and do not
+/// count toward `max_fields`. A piece with no `=` has an empty value; a later
+/// `=` stays in the value. Each `+` becomes a space, and `%XX` is decoded in
+/// one pass, so `%2B` becomes `+` and `%252B` becomes `%2B`.
+pub fn parse_limited(body: &[u8], max_fields: usize) -> Result<Vec<(String, String)>, Refused> {
+    let text = std::str::from_utf8(body).map_err(|_| Refused::NotUtf8)?;
+    let mut fields = Vec::new();
+    for piece in text.split('&').filter(|piece| !piece.is_empty()) {
+        if fields.len() == max_fields {
+            return Err(Refused::TooManyFields);
+        }
+        let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
+        fields.push((decode_component(name.as_bytes())?, decode_component(value.as_bytes())?));
+    }
+    Ok(fields)
+}
+
+/// Reads the first field named `name` from `body` in one call.
+///
+/// Returns `Err` if the body is not valid UTF-8, has a bad `%` escape, or
+/// exceeds [`MAX_FIELDS`].
+pub fn field(body: &[u8], name: &str) -> Result<Option<String>, Refused> {
+    Ok(parse(body)?.into_iter().find(|(key, _)| key == name).map(|(_, value)| value))
+}
+
+/// The first field value called `name`.
+pub fn get<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+}
+
+/// Every field value called `name`, in the order sent.
+pub fn all<'a>(fields: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    fields.iter().filter(move |(key, _)| key == name).map(|(_, value)| value.as_str())
+}
+
+/// Decodes one `application/x-www-form-urlencoded` name or value in a single
+/// pass: `+` becomes a space, and `%XX` decodes to a raw byte without turning
+/// `%2B` into a space or decoding twice.
+fn decode_component(bytes: &[u8]) -> Result<String, Refused> {
+    if !bytes.iter().any(|&b| b == b'+' || b == b'%') {
+        return std::str::from_utf8(bytes).map(str::to_string).map_err(|_| Refused::NotUtf8);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
+                    return Err(Refused::BadEscape);
+                };
+                let (Some(hi), Some(lo)) = (hex_value(hi), hex_value(lo)) else {
+                    return Err(Refused::BadEscape);
+                };
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| Refused::NotUtf8)
+}
+
+/// What one hex digit stands for, in either case.
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}

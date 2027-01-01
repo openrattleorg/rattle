@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests for `form` and `Request::query_param` / `query_params`.
+
+use crate::form::{self, Refused, MAX_FIELDS};
+use crate::request::{self, Parsed};
+use crate::router::percent_decode;
+
+fn pair(name: &str, value: &str) -> (String, String) {
+    (name.to_string(), value.to_string())
+}
+
+#[test]
+fn parses_empty_pieces_missing_equals_and_repeated_equals() {
+    assert_eq!(form::parse(b""), Ok(vec![]));
+    assert_eq!(form::parse(b"&&&"), Ok(vec![]));
+    assert_eq!(
+        form::parse(b"&a=1&&flag&b=x=y&=only_value&"),
+        Ok(vec![
+            pair("a", "1"),
+            pair("flag", ""),
+            pair("b", "x=y"),
+            pair("", "only_value"),
+        ])
+    );
+}
+
+#[test]
+fn decodes_plus_as_space_and_percent_2b_as_plus_without_double_decoding() {
+    assert_eq!(
+        form::parse(b"q+k=a+b&plus=%2B&lower=%2b&once=%252B&sp=%20&utf8=%c3%A9%F0%9F%98%80"),
+        Ok(vec![
+            pair("q k", "a b"),
+            pair("plus", "+"),
+            pair("lower", "+"),
+            pair("once", "%2B"),
+            pair("sp", " "),
+            pair("utf8", "é😀"),
+        ])
+    );
+    // Path percent decoding keeps `+` literal.
+    assert_eq!(percent_decode("a+b%2B"), Some("a+b+".to_string()));
+}
+
+#[test]
+fn keeps_duplicate_names_in_order() {
+    let fields = form::parse(b"tag=one&other=x&tag=two&tag=three").unwrap();
+    assert_eq!(form::get(&fields, "tag"), Some("one"));
+    assert_eq!(form::get(&fields, "missing"), None);
+    assert_eq!(form::all(&fields, "tag").collect::<Vec<_>>(), vec!["one", "two", "three"]);
+    assert_eq!(form::field(b"tag=one&tag=two", "tag"), Ok(Some("one".to_string())));
+    assert_eq!(form::field(b"tag=one&tag=two", "missing"), Ok(None));
+}
+
+#[test]
+fn refuses_bad_escapes_and_invalid_utf8() {
+    for bad in [
+        b"%".as_slice(),
+        b"%2",
+        b"a=%",
+        b"a=%2",
+        b"a=%zz",
+        b"a=%2g",
+        b"%G0=1",
+    ] {
+        assert_eq!(form::parse(bad), Err(Refused::BadEscape), "{bad:?}");
+        assert_eq!(form::field(bad, "a"), Err(Refused::BadEscape), "{bad:?}");
+    }
+    for bad in [
+        b"\xff".as_slice(),
+        b"a=\xff",
+        b"a=%ff",
+        b"a=%c3%28",
+        b"a=%ed%a0%80",
+    ] {
+        assert_eq!(form::parse(bad), Err(Refused::NotUtf8), "{bad:?}");
+        assert_eq!(form::field(bad, "a"), Err(Refused::NotUtf8), "{bad:?}");
+    }
+}
+
+#[test]
+fn enforces_field_limits_and_ignores_empty_pieces_in_the_count() {
+    let at_limit = vec!["a=1"; MAX_FIELDS].join("&");
+    assert_eq!(form::parse(at_limit.as_bytes()).unwrap().len(), MAX_FIELDS);
+
+    let over_limit = vec!["a=1"; MAX_FIELDS + 1].join("&");
+    assert_eq!(form::parse(over_limit.as_bytes()), Err(Refused::TooManyFields));
+
+    assert_eq!(form::parse_limited(b"", 0), Ok(vec![]));
+    assert_eq!(form::parse_limited(b"&&", 0), Ok(vec![]));
+    assert_eq!(form::parse_limited(b"a=1", 0), Err(Refused::TooManyFields));
+    assert_eq!(form::parse_limited(b"a=1&b=2", 2).unwrap().len(), 2);
+    assert_eq!(form::parse_limited(b"a=1&b=2&c=3", 2), Err(Refused::TooManyFields));
+
+    let many_empty = "&".repeat(MAX_FIELDS + 50);
+    assert_eq!(form::parse(many_empty.as_bytes()), Ok(vec![]));
+}
+
+#[test]
+fn request_reads_query_parameters_in_one_call() {
+    let parse_req = |raw: &[u8]| match request::parse(raw).unwrap() {
+        Parsed::Done(req, _) => req,
+        Parsed::Incomplete => panic!("incomplete request"),
+    };
+
+    let req = parse_req(b"GET /search?q=a+b&plus=%2B&tag=x&tag=y HTTP/1.1\r\nHost: example\r\n\r\n");
+    assert_eq!(req.query_param("q"), Ok(Some("a b".to_string())));
+    assert_eq!(req.query_param("plus"), Ok(Some("+".to_string())));
+    assert_eq!(req.query_param("tag"), Ok(Some("x".to_string())));
+    assert_eq!(req.query_param("missing"), Ok(None));
+    assert_eq!(
+        form::all(&req.query_params().unwrap(), "tag").collect::<Vec<_>>(),
+        vec!["x", "y"]
+    );
+
+    let none = parse_req(b"GET /search HTTP/1.1\r\nHost: example\r\n\r\n");
+    assert_eq!(none.query_params(), Ok(vec![]));
+    assert_eq!(none.query_param("q"), Ok(None));
+
+    let empty = parse_req(b"GET /search? HTTP/1.1\r\nHost: example\r\n\r\n");
+    assert_eq!(empty.query_params(), Ok(vec![]));
+
+    let bad = parse_req(b"GET /search?good=1&bad=%zz HTTP/1.1\r\nHost: example\r\n\r\n");
+    assert_eq!(bad.query_param("good"), Err(Refused::BadEscape));
+}
+
+#[test]
+fn does_not_panic_on_short_byte_sequences_or_percent_combinations() {
+    for b in 0u8..=255 {
+        let _ = form::parse(&[b]);
+        let _ = form::parse(&[b'%', b]);
+        let _ = form::parse(&[b'%', b'2', b]);
+        let _ = form::parse(&[b'k', b'=', b]);
+    }
+}
