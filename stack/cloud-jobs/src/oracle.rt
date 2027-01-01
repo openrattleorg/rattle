@@ -1,0 +1,165 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Oracle Cloud Queue: `PutMessages`, `GetMessages`, `UpdateMessage` and `DeleteMessage` on one standard queue.
+//! <https://docs.oracle.com/en-us/iaas/Content/queue/overview.htm>
+//!
+//! It differs from Amazon SQS in this: a job cannot be sent with a delay.
+
+use crate::web::{escaped, is_name, now, object, only, Place, SOON};
+use crate::{field, finish, seconds, text, whole, Held, Job, Once, Outcome, LONGEST_RETRY};
+use client::{Response, Roots};
+use json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use crate::Error;
+pub use secret_store::oracle::Signer;
+
+/// The longest job, in bytes.
+pub const MAX_BODY: usize = 256_000;
+
+/// One job, each byte as six in JSON, and what stands around it.
+const MAX_ANSWER: usize = 2 * 1024 * 1024;
+
+/// By the service's documentation: the longest that a job can be hidden, and that a request can wait for one.
+const MAX_HIDDEN: Duration = Duration::from_secs(12 * 3600);
+const MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// One queue.
+#[derive(Clone, Debug)]
+pub struct Queue {
+    place: Place,
+    path: String,
+    signer: Signer,
+    hold: Duration,
+    retry: Duration,
+}
+
+impl Queue {
+    /// The queue with the id `queue` (`ocid1.queue.` and more). `endpoint` is its messages endpoint, as its page in the
+    /// console shows it: `https://cell-1.queue.messaging.REGION.oci.oraclecloud.com`. Requests go there over https, or to
+    /// this machine, signed by `signer`. The certificate has to chain to one of `roots`.
+    pub fn new(endpoint: &str, queue: &str, signer: Signer, roots: Arc<Roots>) -> Result<Queue, Error> {
+        if !is_name(queue, 1..=255, "-_.") {
+            return Err(Error::BadQueue("not the id of a queue"));
+        }
+        Ok(Queue {
+            place: Place::at(endpoint, roots, MAX_ANSWER)?,
+            path: format!("/20210201/queues/{queue}/messages"),
+            signer,
+            hold: Duration::from_secs(300),
+            retry: Duration::from_secs(10),
+        })
+    }
+
+    /// How long a job may run before the queue gives it to another machine too: five minutes without this, at least a
+    /// second, at most 12 hours. `keep` gives a running job more.
+    pub fn hold(mut self, hold: Duration) -> Queue {
+        self.hold = hold.clamp(Duration::from_secs(1), MAX_HIDDEN);
+        self
+    }
+
+    /// How long a job waits after it failed for the first time: ten seconds without this. Each time it fails again the
+    /// wait doubles, up to an hour.
+    pub fn retry(mut self, retry: Duration) -> Queue {
+        self.retry = retry;
+        self
+    }
+
+    /// Sends a job. Gives the queue's name for it. `delay` has to be zero: this service cannot wait. After
+    /// `Error::Connection` the job may be in the queue all the same, and sent again it is another job.
+    pub fn send(&self, body: &str, delay: Duration) -> Result<String, Error> {
+        if body.is_empty() || body.len() > MAX_BODY {
+            return Err(Error::BadJob("a job has 1 byte to 256 KB"));
+        }
+        if !delay.is_zero() {
+            return Err(Error::BadJob("this service cannot send a job with a delay"));
+        }
+        let message = Value::Object(vec![field("content", text(body))].into());
+        let asked = Value::Object(vec![field("messages", Value::Array(vec![message]))].into());
+        let answer = self.ask("POST", &self.path, Some(&asked), SOON)?;
+        only(&object(&answer)?, "messages").flatten().and_then(|_| id(&answer)).ok_or(Error::Unreadable)
+    }
+
+    /// Waits for a job, 30 seconds at most, and hides it from others for the time of `hold`. The caller then has to
+    /// `delete` it or `give_back`; `work` does it all.
+    pub fn receive(&self, wait: Duration) -> Result<Option<Job>, Error> {
+        let wait = wait.min(MAX_WAIT);
+        // One, since the others would wait hidden until this one is done, and come back meanwhile.
+        let target = format!("{}?visibilityInSeconds={}&timeoutInSeconds={}&limit=1", self.path, whole(self.hold), whole(wait));
+        read(&self.ask("GET", &target, None, wait + SOON)?).ok_or(Error::Unreadable)
+    }
+
+    /// Takes the job out of the queue for good.
+    pub fn delete(&self, job: &Job) -> Result<(), Error> {
+        self.ask("DELETE", &self.one(job), None, SOON).map(|_| ())
+    }
+
+    /// Lets a job that still runs stay hidden for `time` from now on, at most 12 hours.
+    pub fn keep(&self, job: &Job, time: Duration) -> Result<(), Error> {
+        let asked = Value::Object(vec![field("visibilityInSeconds", seconds(time.min(MAX_HIDDEN)))].into());
+        self.ask("PUT", &self.one(job), Some(&asked), SOON).map(|_| ())
+    }
+
+    /// Lets the job come back after `time`.
+    pub fn give_back(&self, job: &Job, time: Duration) -> Result<(), Error> {
+        self.keep(job, time)
+    }
+
+    /// Waits for one job, runs it, and deletes it if it succeeded: see `sqs::Queue::work`.
+    pub fn work(&self, wait: Duration, once: &dyn Once, run: impl FnOnce(&Job) -> Result<(), String>) -> Result<Option<Outcome>, Error> {
+        let Some(job) = self.receive(wait)? else { return Ok(None) };
+        finish(self, &job, (self.retry, LONGEST_RETRY), once, run).map(Some)
+    }
+
+    /// The address of one job, by its receipt.
+    fn one(&self, job: &Job) -> String {
+        format!("{}/{}", self.path, escaped(&job.receipt.lock()))
+    }
+
+    fn ask(&self, method: &str, target: &str, asked: Option<&Value>, limit: Duration) -> Result<Response, Error> {
+        let mut request = self.place.request(method, target)?;
+        if let Some(asked) = asked {
+            request = request.body(json::encode(asked).as_bytes());
+        }
+        let request = self.signer.sign(request, now()).map_err(|error| Error::Token(error.to_string()))?;
+        self.place.send(&request, limit, |body| json::decode(body).ok()?.get("code")?.as_str().map(str::to_string))
+    }
+}
+
+impl Held for Queue {
+    fn delete(&self, job: &Job) -> Result<(), Error> {
+        Queue::delete(self, job)
+    }
+
+    fn give_back(&self, job: &Job, time: Duration) -> Result<Duration, Error> {
+        Queue::give_back(self, job, time).map(|()| time)
+    }
+}
+
+/// The one job in the answer. The outer `None`: it cannot be read.
+fn read(answer: &Response) -> Option<Option<Job>> {
+    let list = object(answer).ok()?;
+    let Some(message) = only(&list, "messages")? else { return Some(None) };
+    let word = |name: &str| message.get(name)?.as_str();
+    let tries = message.get("deliveryCount")?.as_f64()? as u32;
+    Some(Some(Job { id: id(answer)?, body: word("content")?.to_string(), tries, receipt: word("receipt")?.into(), ends: None }))
+}
+
+/// The number of the one message in the answer, digit for digit. `json` reads numbers with 53 bits and these have 64, so
+/// two jobs could get one name, and the second would never run.
+///
+/// A quotation mark inside a text is written `\"`, so `"id":` stands only where a member with this name begins. Members
+/// that the sender may add have texts, not numbers.
+fn id(answer: &Response) -> Option<String> {
+    let answer = std::str::from_utf8(&answer.body).ok()?;
+    let mut numbers = answer.split("\"id\"").skip(1).filter_map(|rest| {
+        let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+        let digits = &rest[..rest.bytes().take_while(u8::is_ascii_digit).count()];
+        (!digits.is_empty()).then(|| digits.to_string())
+    });
+    numbers.next().filter(|_| numbers.next().is_none())
+}

@@ -26,11 +26,12 @@ unsafe extern "C" {
 
 /// A block that owns nothing, by the published block ABI.
 #[repr(C)]
-struct Block {
+pub(crate) struct Block {
     class: *const c_void,
     flags: c_int,
     reserved: c_int,
-    invoke: unsafe extern "C" fn(*const Block, bool),
+    /// A function that takes the block and then what the method that is given the block says.
+    pub(crate) invoke: *const c_void,
     about: &'static About,
 }
 
@@ -40,6 +41,14 @@ struct About {
     size: c_ulong,
 }
 
+impl Block {
+    /// A block that calls `invoke`, whose arguments have to be those of the method that gets the block.
+    pub(crate) const fn new(invoke: *const c_void) -> Self {
+        const ABOUT: &About = &About { reserved: 0, size: size_of::<Block>() as c_ulong };
+        Self { class: &raw const _NSConcreteGlobalBlock, flags: 1 << 28, reserved: 0, invoke, about: ABOUT }
+    }
+}
+
 // SAFETY: nothing writes to a `Block` after it is made: it has the global flag, so copying it and letting go
 // of it do nothing.
 unsafe impl Sync for Block {}
@@ -47,13 +56,7 @@ unsafe impl Sync for Block {}
 /// Called on a thread of the system's when the user has answered. The answer is not lost: `media_status` has it.
 unsafe extern "C" fn answered(_: *const Block, _: bool) {}
 
-static ANSWERED: Block = Block {
-    class: &raw const _NSConcreteGlobalBlock,
-    flags: 1 << 28,
-    reserved: 0,
-    invoke: answered,
-    about: &About { reserved: 0, size: size_of::<Block>() as c_ulong },
-};
+static ANSWERED: Block = Block::new(answered as *const c_void);
 
 /// What records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

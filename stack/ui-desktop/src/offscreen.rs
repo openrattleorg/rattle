@@ -155,8 +155,12 @@ impl Offscreen {
         let told = move |_, ready| now.set(if ready { Page::Ready } else { Page::Failed });
         let first = program.0.first();
         let program = Box::new(crate::Told { program, first, told });
-        let view = webview::offscreen::Offscreen::open(&crate::app(&config), config.size, program).map_err(crate::error)?;
-        Ok(Self { view, page, line: Line::default() })
+        let app = crate::app(&config);
+        #[cfg(target_os = "macos")]
+        let view = webview::offscreen::Offscreen::open(&app, config.size, config.see_through, program);
+        #[cfg(target_os = "linux")]
+        let view = webview::offscreen::Offscreen::open(&app, config.size, program);
+        Ok(Self { view: view.map_err(crate::error)?, page, line: Line::default() })
     }
 
     /// The width and height in pixels.
@@ -171,16 +175,40 @@ impl Offscreen {
 
     /// Writes what the app looks like now over `rgba`, the host's own memory: four bytes for each pixel (red, green,
     /// blue and opacity, in sRGB), from the top left, row by row. The first call waits until the app has drawn itself
-    /// and its images and fonts are there.
+    /// and its images and fonts are there. With `Config::see_through` the colours are already multiplied by the opacity,
+    /// so the host shows `panel + picture * (1 - opacity)`.
     ///
     /// `Err(NoPicture)` leaves `rgba` as it was: it has another length, the app quit or could not start, the page
     /// gave no answer for 10 seconds, or one of the app's own handlers called this.
     pub fn render(&mut self, rgba: &mut [u8]) -> Result<(), Error> {
+        self.drawn(|view| view.draw(rgba))
+    }
+
+    /// As `render`, into memory that the graphics card reads too: the `IOSurface` of the host with this number
+    /// (`IOSurfaceGetID`). A Metal texture that the host made from it then shows the app, with nothing to copy.
+    ///
+    /// The surface has the panel's `size`, and `BGRA` or `RGBA` pixels with eight bits for each colour; any other is
+    /// `Err(NoSurface)` and stays as it was. The card should not be reading it meanwhile, so a host that is still
+    /// showing the last picture gives a second surface, and takes turns. On Linux every surface is `Err(NoSurface)`.
+    pub fn render_to(&mut self, surface: u32) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        return self.drawn(|view| view.draw_to(surface));
+        #[cfg(target_os = "linux")]
+        {
+            let _ = surface;
+            Err(Error::NoSurface)
+        }
+    }
+
+    /// Waits until the app has drawn itself, has its picture taken by `draw`, and passes on what was said meanwhile.
+    fn drawn(
+        &mut self, draw: impl FnOnce(&mut crate::webview::offscreen::Offscreen) -> Result<(), crate::webview::Error>,
+    ) -> Result<(), Error> {
         let settled = self.view.wait(&|| self.page.get() != Page::Loading || !self.view.is_open());
         if !settled || self.page.get() != Page::Ready {
             return Err(Error::NoPicture);
         }
-        self.view.draw(rgba).map_err(crate::error)?;
+        draw(&mut self.view).map_err(crate::error)?;
         self.line.drawn();
         self.pass_on();
         Ok(())
@@ -254,6 +282,11 @@ impl Offscreen {
     }
 
     pub fn render(&mut self, _: &mut [u8]) -> Result<(), Error> {
+        match self.0 {}
+    }
+
+    /// As on macOS, for a panel that this system can't open.
+    pub fn render_to(&mut self, _: u32) -> Result<(), Error> {
         match self.0 {}
     }
 

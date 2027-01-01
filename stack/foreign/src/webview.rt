@@ -20,11 +20,12 @@ pub mod menu;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
-use std::mem::transmute;
 use std::ptr::{null, null_mut};
 
 pub mod offscreen;
+pub(crate) mod surface;
 pub use crate::program::*;
+use surface::{Memory, Surface};
 
 /// What a page looks like: `width * height` pixels of red, green, blue and opacity in sRGB, one byte each, from
 /// the top left, row by row.
@@ -205,6 +206,11 @@ thread_local! {
     static WANTED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     /// Whether `quit` was called for an `offscreen` page.
     static ENDED: Cell<bool> = const { Cell::new(false) };
+    /// Where the picture goes instead of `TAKEN`, and whether it got there.
+    static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
+    static SHOWN: Cell<bool> = const { Cell::new(false) };
+    /// Whether an `offscreen` page has no background of its own.
+    static CLEAR: Cell<bool> = const { Cell::new(false) };
     static TAKEN: RefCell<Option<Picture>> = const { RefCell::new(None) };
     /// How many times this module was started, so that a late picture of an earlier time is known.
     static RUNS: Cell<usize> = const { Cell::new(0) };
@@ -368,52 +374,41 @@ unsafe extern "C" fn snapshot(block: *mut Snapshot, image: Id, _: Id) {
         return;
     }
     if let Some((width, height)) = WANTED.take() {
-        // SAFETY: `image` is null or a live `NSImage`.
-        TAKEN.set(unsafe { pixels(image, width, height) });
+        // SAFETY: `image` is null or a live `NSImage`, and WebKit has a pool here.
+        unsafe {
+            let image = full(image);
+            match SURFACE.take() {
+                Some(surface) => SHOWN.set(!image.is_null() && surface.show(image).is_some()),
+                None => TAKEN.set(pixels(image, width, height)),
+            }
+        }
         if MODE.get() == Mode::Picture {
             quit();
         }
     }
 }
 
-/// Draws an image at this size, whatever the screen's own scale and colours are.
+/// The `CGImage` in an `NSImage`, null for null. It lives as long as the pool.
 ///
 /// # Safety
 /// `image` is null or an `NSImage`, on the main thread.
+unsafe fn full(image: Id) -> Id {
+    // SAFETY: by the contract; null asks for all of the image.
+    unsafe { send_rect_id_id(image, sel(c"CGImageForProposedRect:context:hints:"), null(), null_mut(), null_mut()) }
+}
+
+/// The pixels of a `CGImage` at this size.
+///
+/// # Safety
+/// `image` is null or a live `CGImage`.
 unsafe fn pixels(image: Id, width: usize, height: usize) -> Option<Picture> {
-    const CORE_GRAPHICS: &CStr = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
-    const RGBA: u32 = 1; // kCGImageAlphaPremultipliedLast
-    type Named = unsafe extern "C" fn(Id) -> Id;
-    type Create = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, Id, u32) -> Id;
-    type Draw = unsafe extern "C" fn(Id, Rect, Id);
-    type Release = unsafe extern "C" fn(Id);
-    let mut rgba = vec![0; width * height * 4];
-    // SAFETY: each name is a function with the type it is given here, or a constant that holds a string, and
-    // null is checked before any is used. The context writes `height` rows of `width * 4` bytes, which is all of
-    // `rgba`, and is released before `rgba` moves. The image lives as long as the pool.
-    unsafe {
-        let whole = sel(c"CGImageForProposedRect:context:hints:");
-        let image = send_rect_id_id(image, whole, null(), null_mut(), null_mut());
-        let library = dlopen(CORE_GRAPHICS.as_ptr(), RTLD_LAZY);
-        if image.is_null() || library.is_null() {
-            return None;
-        }
-        let find = |name: &CStr| Some(dlsym(library, name.as_ptr())).filter(|found| !found.is_null());
-        let named = transmute::<*mut c_void, Named>(find(c"CGColorSpaceCreateWithName")?);
-        let create = transmute::<*mut c_void, Create>(find(c"CGBitmapContextCreate")?);
-        let draw = transmute::<*mut c_void, Draw>(find(c"CGContextDrawImage")?);
-        let release_context = transmute::<*mut c_void, Release>(find(c"CGContextRelease")?);
-        let release_space = transmute::<*mut c_void, Release>(find(c"CGColorSpaceRelease")?);
-        let space = named(*find(c"kCGColorSpaceSRGB")?.cast::<Id>());
-        let context = create(rgba.as_mut_ptr(), width, height, 8, width * 4, space, RGBA);
-        release_space(space);
-        if context.is_null() {
-            return None;
-        }
-        let all = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Point { x: width as f64, y: height as f64 } };
-        draw(context, all, image);
-        release_context(context);
+    if image.is_null() {
+        return None;
     }
+    let mut rgba = vec![0; width * height * 4];
+    let memory = Memory { start: rgba.as_mut_ptr(), width, height, row: width * 4, order: surface::RGBA };
+    // SAFETY: by the contract, and the memory is all of `rgba`.
+    unsafe { surface::draw(image, &memory)? };
     Some(Picture { width, height, rgba })
 }
 
@@ -588,6 +583,9 @@ fn open(window: u64, new: &Window) {
         let view = send_rect_id(view, sel(c"initWithFrame:configuration:"), content, config);
         send(view, sel(c"autorelease"));
         send_id(view, sel(c"setNavigationDelegate:"), delegate);
+        if CLEAR.get() {
+            send_bool(view, offscreen::background(), false);
+        }
 
         let style = STYLE
             | if new.resizable { RESIZABLE } else { 0 }
@@ -791,6 +789,7 @@ fn begin(app: &App<'_>, program: Box<dyn Program>, mode: Mode) -> Result<(), Err
     TAKEN.set(None);
     WANTED.set(None);
     ENDED.set(false);
+    CLEAR.set(false);
     SHARED.set(Some(Shared {
         delegate: delegate(),
         title: app.title.to_owned(),

@@ -1,8 +1,8 @@
 //! Oracle Cloud's vaults: the `GetSecretBundleByName` call.
 //!
-//! Owns: `Config` (region, vault and signing key), `Store`, the request with its
-//! signature (Oracle's version 1 of HTTP signatures, RSA with SHA-256), and
-//! reading the answer. Finding the key is the caller's part.
+//! Owns: `Config` (region, vault and signing key), `Store`, `Signer`, which signs
+//! any request to Oracle Cloud (Oracle's version 1 of HTTP signatures, RSA with
+//! SHA-256), and reading the answer. Finding the key is the caller's part.
 
 use crate::exchange::{is_name, Place};
 use crate::{base64, Error, Secret, Version};
@@ -44,11 +44,66 @@ impl fmt::Debug for Config {
     }
 }
 
+/// Signs requests to a service of Oracle Cloud.
+#[derive(Clone)]
+pub struct Signer {
+    key_id: String,
+    key: PrivateKey,
+}
+
+impl fmt::Debug for Signer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Signer(hidden)")
+    }
+}
+
+impl Signer {
+    /// `key_id` and `private_key` as in `Config`.
+    pub fn new(key_id: &str, private_key: &str) -> Result<Signer, Error> {
+        // It stands between quotation marks in a header.
+        if key_id.is_empty() || !key_id.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\') {
+            return Err(Error::BadRequest("a key id is visible ASCII characters without quotation marks"));
+        }
+        let key = tls::pem::rsa_key(private_key)
+            .map_err(|_| Error::BadRequest("the private key is not an RSA key of 2048 to 4096 bits in PEM, without a password"))?;
+        Ok(Signer { key_id: key_id.to_string(), key })
+    }
+
+    /// `request`, which has its body already, with the fields that Oracle wants signed and their signature. `now` is in
+    /// seconds since 1970; Oracle refuses a request that is more than five minutes off. A body is JSON.
+    pub fn sign(&self, request: Request, now: i64) -> Result<Request, Error> {
+        let date = datetime::http::format(now);
+        let (method, url) = (request.method().to_ascii_lowercase(), request.url());
+        // The names and the lines in the same order; the client writes `host` and `content-length`.
+        let mut headers = "date (request-target) host".to_string();
+        let mut signed = format!("date: {date}\n(request-target): {method} {}\nhost: {}", url.target, url.authority());
+        let mut fields = vec![("date", date)];
+        if method == "post" || method == "put" {
+            let body = request.body_bytes();
+            let digest = base64::encode(&crypto::sha256(body));
+            headers += " content-length content-type x-content-sha256";
+            signed += &format!("\ncontent-length: {}\ncontent-type: application/json\nx-content-sha256: {digest}", body.len());
+            fields.extend([("content-type", "application/json".to_string()), ("x-content-sha256", digest)]);
+        }
+        let signature = self
+            .key
+            .sign_pkcs1_v15(Hash::Sha256, signed.as_bytes())
+            .map_err(|_| Error::BadRequest("the signature came out wrong"))?;
+        let authorization = format!(
+            r#"Signature version="1",keyId="{}",algorithm="rsa-sha256",headers="{headers}",signature="{}""#,
+            self.key_id,
+            base64::encode(&signature)
+        );
+        fields.push(("authorization", authorization));
+        fields.iter().try_fold(request, |request, (field, value)| request.header(field, value).map_err(Error::Client))
+    }
+}
+
 /// Reads the secrets of one vault.
 #[derive(Clone)]
 pub struct Store {
     config: Config,
-    key: PrivateKey,
+    signer: Signer,
     place: Place,
 }
 
@@ -79,13 +134,8 @@ impl Store {
         if !is_name(&config.vault, 255, "-_.") {
             return Err(Error::BadRequest("a vault is an OCID: letters, digits, hyphens, underscores and periods"));
         }
-        // It stands between quotation marks in a header.
-        if config.key_id.is_empty() || !config.key_id.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\') {
-            return Err(Error::BadRequest("a key id is visible ASCII characters without quotation marks"));
-        }
-        let key = tls::pem::rsa_key(&config.private_key)
-            .map_err(|_| Error::BadRequest("the private key is not an RSA key of 2048 to 4096 bits in PEM, without a password"))?;
-        Ok(Store { config, key, place })
+        let signer = Signer::new(&config.key_id, &config.private_key)?;
+        Ok(Store { config, signer, place })
     }
 
     /// Sets how long one read may take, connecting included.
@@ -120,27 +170,7 @@ impl Store {
         };
         // Every part is of characters that need no escape in a query.
         let target = format!("/20190301/secretbundles/actions/getByName?secretName={name}&vaultId={}&{version}", self.config.vault);
-        let request = self.place.request("POST", &target)?;
-        let date = datetime::http::format(now);
-        let digest = base64::encode(&crypto::sha256(b""));
-        // The names and the lines in the same order; the client writes `host` and `content-length`.
-        let headers = "date (request-target) host content-length content-type x-content-sha256";
-        let signed = format!(
-            "date: {date}\n(request-target): post {target}\nhost: {}\ncontent-length: 0\ncontent-type: application/json\nx-content-sha256: {digest}",
-            request.url().authority()
-        );
-        let signature = self
-            .key
-            .sign_pkcs1_v15(Hash::Sha256, signed.as_bytes())
-            .map_err(|_| Error::BadRequest("the signature came out wrong"))?;
-        let authorization = format!(
-            r#"Signature version="1",keyId="{}",algorithm="rsa-sha256",headers="{headers}",signature="{}""#,
-            self.config.key_id,
-            base64::encode(&signature)
-        );
-        let fields =
-            [("date", date.as_str()), ("content-type", "application/json"), ("x-content-sha256", &digest), ("authorization", &authorization)];
-        fields.iter().try_fold(request, |request, (field, value)| request.header(field, value).map_err(Error::Client))
+        self.signer.sign(self.place.request("POST", &target)?, now)
     }
 }
 

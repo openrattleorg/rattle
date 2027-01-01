@@ -35,7 +35,7 @@ let tokens = Tokens::of_this_machine(); // or Tokens::of_key_file_for(&text, goo
 let config = google::Config { project: "my-project".to_string(), token: tokens.get()?.text().to_string() };
 ```
 
-An AWS name can also be an ARN. For Oracle Cloud, `vault` is the vault's OCID, `private_key` the text of a PEM file without a password, and `key_id` what the console shows for an API key: `TENANCY_OCID/USER_OCID/FINGERPRINT`. Only regions of the commercial cloud work.
+An AWS name can also be an ARN. For Oracle Cloud, `vault` is the vault's OCID, `private_key` the text of a PEM file without a password, and `key_id` what the console shows for an API key: `TENANCY_OCID/USER_OCID/FINGERPRINT`. Only regions of the commercial cloud work. `oracle::Signer` signs any other request to Oracle Cloud with the same key; [`cloud-jobs`](../cloud-jobs/README.md) uses it.
 
 ## Read this first
 

@@ -4,7 +4,8 @@
 //! way to run it, and does so only when the user has allowed all of them. An app's own plugins work like the
 //! ones here. macOS asks through the system. A Linux app document can ask its window's Rust permission handler.
 //!
-//! Owns what a permission's state means. Never absorbs a call to the system, which `foreign::platform` makes.
+//! Owns what a permission's state means. Never absorbs a call to the system, which `foreign::platform` and
+//! `foreign::notify` make.
 
 use crate::Window;
 use std::marker::PhantomData;
@@ -32,6 +33,8 @@ impl PartialEq for MediaHandler {
 pub enum Permission {
     Camera,
     Microphone,
+    /// To show a `Notice`. It needs no reason in `app.json`, only an app.
+    Notices,
 }
 
 /// How a permission stands.
@@ -57,11 +60,16 @@ pub enum Access {
 pub fn access(permission: Permission) -> Access {
     #[cfg(target_os = "macos")]
     {
-        let media = media(permission);
+        let Some(media) = media(permission) else {
+            return notice_access_of(foreign::notify::in_app(), foreign::notify::status());
+        };
         access_of(foreign::platform::declared(media.key()), foreign::platform::media_status(media))
     }
     #[cfg(target_os = "linux")]
     {
+        if permission == Permission::Notices {
+            return Access::Unsupported;
+        }
         use crate::webview::media::Access as From;
         match crate::this().and_then(|window| {
             crate::webview::media_access(window.0, permission == Permission::Camera)
@@ -84,7 +92,10 @@ pub fn access(permission: Permission) -> Access {
 pub fn ask(permission: Permission) {
     #[cfg(target_os = "macos")]
     if access(permission) == Access::NotAsked {
-        foreign::platform::ask_media(media(permission));
+        match media(permission) {
+            Some(media) => foreign::platform::ask_media(media),
+            None => foreign::notify::ask(),
+        };
     }
     #[cfg(not(target_os = "macos"))]
     let _ = permission;
@@ -135,11 +146,27 @@ impl Drop for MediaRequest {
     fn drop(&mut self) { self.finish(false); }
 }
 
+/// What records, or `None` for the notices, which macOS asks about in another way.
 #[cfg(target_os = "macos")]
-fn media(permission: Permission) -> foreign::platform::Media {
+fn media(permission: Permission) -> Option<foreign::platform::Media> {
     match permission {
-        Permission::Camera => foreign::platform::Media::Camera,
-        Permission::Microphone => foreign::platform::Media::Microphone,
+        Permission::Camera => Some(foreign::platform::Media::Camera),
+        Permission::Microphone => Some(foreign::platform::Media::Microphone),
+        Permission::Notices => None,
+    }
+}
+
+/// From whether the program is in an app and the system's number for the user's answer about notices.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn notice_access_of(in_app: bool, status: Option<isize>) -> Access {
+    match status {
+        _ if !in_app => Access::Undeclared,
+        None => Access::Unsupported,
+        Some(0) => Access::NotAsked,
+        Some(1) => Access::Refused,
+        // 3 is a notice that goes to the list without a banner.
+        Some(2 | 3) => Access::Allowed,
+        Some(_) => Access::Blocked,
     }
 }
 
@@ -178,8 +205,10 @@ impl std::fmt::Display for Denied {
         let name = match self.permission {
             Permission::Camera => "camera",
             Permission::Microphone => "microphone",
+            Permission::Notices => "notices",
         };
         match self.access {
+            Access::Undeclared if self.permission == Permission::Notices => write!(f, "{name}: the program is not in an app"),
             Access::Undeclared => write!(f, "{name}: app.json does not say why the app wants it"),
             Access::NotAsked => write!(f, "{name}: the user has not been asked"),
             Access::Refused if cfg!(target_os = "linux") => write!(f, "{name}: the request was refused"),
@@ -222,5 +251,27 @@ impl Plugin for Badge {
         return foreign::platform::badge(&self.0);
         #[cfg(not(target_os = "macos"))]
         None
+    }
+}
+
+/// A notice in the system's Notification Center, shown at once, also while the app is in front. One with the same
+/// `name` takes the place of the last. The answer is whether the system was given it, not whether it took it or
+/// anybody saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub name: String,
+    pub title: String,
+    pub body: String,
+}
+
+impl Plugin for Notice {
+    type Answer = bool;
+    const NEEDS: &'static [Permission] = &[Permission::Notices];
+
+    fn run(self) -> bool {
+        #[cfg(target_os = "macos")]
+        return foreign::notify::show(&self.name, &self.title, &self.body);
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 }

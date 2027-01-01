@@ -93,7 +93,7 @@ CRATES=(
   "publish-site:publish_site:crypto,tls,x509,client,object_store,files,assets,datetime"
   "aws:aws:json,crypto,client,object_store,datetime"
   "cloud-db:cloud_db:json,crypto,client,object_store,datetime,aws"
-  "cloud-jobs:cloud_jobs:http,json,crypto,session,client,object_store,datetime,no_panic,auth,aws"
+  "cloud-jobs:cloud_jobs:http,json,crypto,session,client,object_store,datetime,no_panic,auth,aws,google_storage,secret_store"
   "cbindgen:cbindgen:"
   "serverless:serverless:http,json,server,client"
   "gpu-core:gpu_core:"
