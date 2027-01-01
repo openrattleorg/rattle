@@ -246,6 +246,9 @@ impl<F: Files> Saves for F {
         let mut files = versions_of(self, slot)?;
         let name = name_of(slot, &id, seen);
         let content = pack(&name, bytes);
+        // Once a damaged copy is taken away, no later error may say that nothing was done.
+        let mut repaired = false;
+        let told = |repaired: bool, error: Error| if repaired { halfway(error) } else { error };
         if !took_the_place_of(&files, &id) {
             // The same save again, since the first answer was lost. What holds something else is made again, or the
             // versions it took the place of would go for nothing.
@@ -255,17 +258,20 @@ impl<F: Files> Saves for F {
                 match self.read(&kept.file.key) {
                     Ok(Some(found)) if found == content => files.push(kept),
                     Ok(None) => {}
-                    Ok(Some(_)) | Err(Error::Damaged) => self.remove(&kept.file.key).map_err(halfway)?,
-                    Err(error) => return Err(error),
+                    Ok(Some(_)) | Err(Error::Damaged) => {
+                        self.remove(&kept.file.key).map_err(halfway)?;
+                        repaired = true;
+                    }
+                    Err(error) => return Err(told(repaired, error)),
                 }
             }
         }
         let mut versions = infos(&files);
         if !files.iter().any(|kept| kept.id == id) && !took_the_place_of(&files, &id) {
             if current(&files).iter().filter(|kept| !seen.contains(&kept.id)).count() >= MAX_VERSIONS {
-                return Err(Error::TooManyVersions);
+                return Err(told(repaired, Error::TooManyVersions));
             }
-            let made = self.write(&name, &content)?;
+            let made = self.write(&name, &content).map_err(|error| told(repaired, error))?;
             if made.name != name || made.size != content.len() as u64 {
                 self.remove(&made.key).map_err(halfway)?;
                 return Err(something_else());

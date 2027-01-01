@@ -473,3 +473,48 @@ fn the_limits_hold_for_files_too() {
     assert_eq!(saved.id, id_of(b"1", &odd));
     assert_eq!(bytes(&shelf.load("odd").unwrap()), [b"1"]);
 }
+
+#[test]
+fn an_error_after_a_damaged_copy_was_taken_away_says_that_a_part_is_done() {
+    let halfway = |told: Result<(), Error>| matches!(told, Err(Error::Unavailable(why)) if why.starts_with("a part is done"));
+    let damaged = |copies: usize| {
+        let shelf = Shelf::default();
+        shelf.save("main", b"mine", &[]).unwrap();
+        let name = shelf.names().remove(0);
+        shelf.0.lock().unwrap().files.clear();
+        for _ in 0..copies {
+            shelf.put(&name, b"broken");
+        }
+        shelf
+    };
+    let save = |shelf: &Shelf| shelf.save("main", b"mine", &[]).map(|_| ());
+
+    // The new copy can't be written.
+    let shelf = damaged(1);
+    shelf.fail("write", 0, Fails::Refused);
+    assert!(halfway(save(&shelf)));
+    assert_eq!(shelf.names(), Vec::<String>::new());
+    shelf.fail("write", 0, Fails::Refused);
+    assert_eq!(save(&shelf), Err(Error::NotSignedIn));
+    assert_eq!(save(&shelf), Ok(()));
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"mine"]);
+
+    // Of two copies, the second can't be read.
+    let shelf = damaged(2);
+    shelf.fail("read", 1, Fails::Refused);
+    assert!(halfway(save(&shelf)));
+    assert_eq!(shelf.names().len(), 1);
+
+    // There are too many others by now.
+    let shelf = damaged(1);
+    for n in 0..MAX_VERSIONS as u8 {
+        let other = Shelf::default();
+        other.save("main", &[n], &[]).unwrap();
+        for (file, content) in &other.0.lock().unwrap().files {
+            shelf.put(&file.name, content);
+        }
+    }
+    assert!(halfway(save(&shelf)));
+    assert_eq!(shelf.names().len(), MAX_VERSIONS);
+    assert_eq!(save(&shelf), Err(Error::TooManyVersions));
+}

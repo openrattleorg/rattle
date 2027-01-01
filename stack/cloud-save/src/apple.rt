@@ -262,7 +262,12 @@ impl<S: System> Files for ICloud<S> {
 
     fn remove(&self, key: &str) -> Result<(), Error> {
         let path = place(&self.folder()?, key)?;
-        self.within(&path, Access::Delete, |path| fs::remove_file(path)).map(|_| ())
+        let removed = self.within(&path, Access::Delete, |path| fs::remove_file(path))?;
+        // Until macOS 14 a file that is only in iCloud is not at its own place, and is still there.
+        if removed.is_none() && path.with_file_name(format!(".{key}.icloud")).exists() {
+            return Err(Error::Unavailable("the save is only in iCloud, and the system did not remove it there".into()));
+        }
+        Ok(())
     }
 }
 

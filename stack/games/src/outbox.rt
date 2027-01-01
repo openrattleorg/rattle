@@ -187,6 +187,16 @@ fn settle(folder: &Path) -> io::Result<()> {
     if cfg!(windows) { Ok(()) } else { fs::File::open(folder)?.sync_all() }
 }
 
+/// Makes the folder and those above it, each so that it is still there after the power was cut.
+fn make(folder: &Path) -> io::Result<()> {
+    let new: Vec<&Path> = folder.ancestors().take_while(|folder| !folder.exists()).collect();
+    fs::create_dir_all(folder)?;
+    for above in new.iter().filter_map(|folder| folder.parent()) {
+        settle(if above.as_os_str().is_empty() { Path::new(".") } else { above })?;
+    }
+    Ok(())
+}
+
 /// The deeds in the file at `path`, none when it is not there.
 pub(crate) fn on_disk(path: &Path, player: &str) -> Result<Vec<Deed>, Error> {
     match fs::metadata(path) {
@@ -207,7 +217,7 @@ impl Outbox {
     /// `Error::Storage` while another `Outbox` of this player and folder is open.
     pub fn open(folder: &Path, player: &str) -> Result<Outbox, Error> {
         check(player)?;
-        fs::create_dir_all(folder).map_err(failed)?;
+        make(folder).map_err(failed)?;
         let place = Place::take(path_of(&fs::canonicalize(folder).map_err(failed)?, player))?;
         // The folder itself: a relative path, or one through a link, can lead to another one later.
         let path = place.0.clone();

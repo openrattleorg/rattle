@@ -26,6 +26,8 @@ struct Model {
     ends: usize,
     /// At which call another player signs in.
     leaves: usize,
+    /// Whose entry the board gives as the player's own.
+    own: &'static str,
     /// Whether a board gives more than was asked for.
     generous: bool,
 }
@@ -51,7 +53,7 @@ impl Fake {
     fn new() -> Fake {
         let local = Ok(Some(Local { player: player("me"), lasting: true }));
         let (scores, reached, asked) = (Vec::new(), Vec::new(), Vec::new());
-        Fake(Arc::new(Mutex::new(Model { entitled: true, local, scores, reached, asked, ends: usize::MAX, leaves: usize::MAX, generous: false })))
+        Fake(Arc::new(Mutex::new(Model { entitled: true, local, scores, reached, asked, ends: usize::MAX, leaves: usize::MAX, own: "me", generous: false })))
     }
 
     fn game(&self) -> GameCenter<Fake> {
@@ -110,7 +112,7 @@ impl System for Fake {
             Score { player: player(who), rank: Some(at as u64 + 1), score: *score, text: format!("{score} points") }
         };
         let all: Vec<Score> = model.scores.iter().enumerate().map(entry).collect();
-        let own = all.iter().find(|entry| entry.player.id == "me").cloned();
+        let own = all.iter().find(|entry| entry.player.id == model.own).cloned();
         let count = if model.generous { usize::MAX } else { count };
         Ok(Some(Board { own, entries: all.into_iter().skip(first - 1).take(count).collect() }))
     }
@@ -230,6 +232,15 @@ fn what_another_player_reached_is_not_told_as_ones_own() {
     // Somebody else signs in while the progress is read, and it is theirs.
     fake.model().leaves = 2;
     assert_eq!(fake.game().unlock("first").err(), Some(Error::Unavailable("another player is signed in".into())));
+}
+
+#[test]
+fn the_best_of_another_player_is_not_taken_for_this_ones() {
+    let fake = Fake::new();
+    fake.model().scores = vec![("other".into(), 9)];
+    fake.model().own = "other";
+    assert_eq!(fake.game().post_score("b", 5), Err(Error::Unavailable("another player is signed in".into())));
+    assert_eq!(fake.model().scores, [("other".to_string(), 9)]);
 }
 
 /// The outbox would send it again for ever.
