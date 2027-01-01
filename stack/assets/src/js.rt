@@ -62,6 +62,12 @@ fn word_part(b: u8) -> bool {
     word_start(b) || b.is_ascii_digit()
 }
 
+/// Whether a word, or the flags of a regular expression, has one more byte at
+/// `i`. Blanks and line ends outside ASCII are not part of it.
+fn name_goes_on(s: &[u8], i: usize) -> bool {
+    i < s.len() && word_part(s[i]) && !(s[i] >= 0x80 && (blank(s, i) > 0 || line_end(s, i)))
+}
+
 /// Whitespace other than line ends: tab, VT, FF, space, and the non-ASCII
 /// spaces NBSP (C2 A0) and BOM (EF BB BF). Any other non-ASCII byte is taken
 /// for part of a name, so another kind of space stays where it is, with the
@@ -202,11 +208,7 @@ impl Reader<'_> {
 
     fn word(&self, mut j: usize) -> Result<usize, Unsure> {
         let s = self.s;
-        while j < s.len() && word_part(s[j]) {
-            // Leave non-ASCII whitespace to gap so a keyword still ends here.
-            if s[j] >= 0x80 && (blank(s, j) > 0 || line_end(s, j)) {
-                break;
-            }
+        while name_goes_on(s, j) {
             if s[j] == b'\\' {
                 // `\uXXXX` or `\u{X...}`.
                 if s.get(j + 1) != Some(&b'u') {
@@ -311,7 +313,7 @@ impl Reader<'_> {
             }
         }
         k += 1;
-        while k < s.len() && word_part(s[k]) {
+        while name_goes_on(s, k) {
             k += 1;
         }
         Ok(k)
