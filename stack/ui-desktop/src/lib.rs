@@ -45,6 +45,7 @@ pub struct Config {
     position: Option<(f64, f64)>,
     head: String,
     assets: Vec<(String, String, Vec<u8>)>,
+    media: Option<native::MediaHandler>,
 }
 
 impl Config {
@@ -61,6 +62,7 @@ impl Config {
             position: None,
             head: String::new(),
             assets: Vec::new(),
+            media: None,
         }
     }
 
@@ -121,6 +123,16 @@ impl Config {
     pub fn asset(mut self, path: &str, content_type: &str, bytes: &[u8]) -> Self {
         self.assets.retain(|(at, ..)| at != path);
         self.assets.push((path.to_owned(), content_type.to_owned(), bytes.to_vec()));
+        self
+    }
+
+    /// On Linux, asks `handler` when the window's app document requests its camera or microphone. The handler
+    /// can ask the user before answering. Dropping the request refuses it. Only visible desktop windows ask.
+    pub fn on_media_request(
+        mut self,
+        handler: impl Fn(Window, native::MediaRequest) + Send + Sync + 'static,
+    ) -> Self {
+        self.media = Some(native::MediaHandler(std::sync::Arc::new(handler)));
         self
     }
 }

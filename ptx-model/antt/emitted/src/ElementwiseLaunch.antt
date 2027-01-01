@@ -4,17 +4,15 @@
 from PTXEmitted.ElementwiseState use Expr, World, address, eval-expr, gpu-index, in-range
 from PTXEmitted.ElementwiseState.Expr use input, param, product, sum
 from PTXEmitted.ElementwiseStep use Abi
-from PTXEmitted.Emitted use Env, Floats, Instr, Thread, action, set
-from PTXEmitted.Emitted.Act use load, next, store
+from PTXEmitted.Emitted use Env, Floats, Instr, Thread
 use PTXEmitted.EmittedVectorAdd as Vector
-from PTXEmitted.EmittedVectorAdd use Config, Mem, Point, accessible
+from PTXEmitted.EmittedVectorAdd use Config, Mem, Point
 from PTXEmitted.EmittedVectorAddProof.Arithmetic use byte-offset, index-fits, kernel-index-exact
-from PTXEmitted.EmittedVectorAddStatement use reads, writes
-from PTXModel.Interleaving use Access, log-access
+from PTXModel.Interleaving use Access
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from native.Bool use ltb
 from native.Nat use mod-eq_of_lt
-from std.Bool use Bool, cond
+from std.Bool use Bool
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
@@ -127,12 +125,7 @@ abbrev pub tick : {F : Type 0}
     → Mem F
     → Option (Thread F × Mem F × Option Access)
 tick floats code bytes env valid t m =
-    cond t.halted (some (t, m, none)) (elim (action floats code bytes env t) [
-      | some (next s) ↦ some (s, m, none)
-      | some (load x k) ↦ cond (accessible valid x) (some (k (m x), m, some (reads x))) none
-      | some (store x v s) ↦ cond (accessible valid x) (some (s, set m x v, some (writes x))) none
-      | none ↦ none
-    ])
+    Vector.tick-with floats code bytes env valid t m
 
 abbrev pub turn : {F : Type 0}
     → Floats F
@@ -144,13 +137,7 @@ abbrev pub turn : {F : Type 0}
     → Config F
     → Option (Config F)
 turn floats code abi l valid q s =
-    let i = index l q in
-    elim (tick floats code abi.private-bytes (environment l q) valid (s.locals i) s.mem) [
-      | none ↦ none
-      | some r ↦
-          some
-            (record { locals = set s.locals i r.0; mem = r.1; events = log-access i r.2 s.events })
-    ]
+    Vector.turn-with floats code abi.private-bytes (index l) (environment l) valid q s
 
 abbrev pub run : {F : Type 0}
     → Floats F
@@ -161,11 +148,8 @@ abbrev pub run : {F : Type 0}
     → List Point
     → Config F
     → Option (Config F)
-run floats code abi l valid [] s = some s
-run floats code abi l valid (q ∷ rest) s = elim (turn floats code abi l valid q s) [
-  | none ↦ none
-  | some updated ↦ run floats code abi l valid rest updated
-]
+run floats code abi l valid order s =
+    Vector.run-with floats code abi.private-bytes (index l) (environment l) valid order s
 
 pub vector-run :
     {F : Type 0} (floats : Floats F) (code : List Instr) (abi : Abi) (l : Vector.Launch) (m : Mem F)

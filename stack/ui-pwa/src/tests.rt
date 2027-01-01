@@ -43,6 +43,38 @@ fn the_manifest_carries_colors_icons_and_escapes_text() {
 }
 
 #[test]
+fn a_link_goes_to_the_open_window_when_asked() {
+    let manifest = Manifest { one_window: true, ..Manifest::new("Notes") };
+    let text = manifest.to_json();
+    assert!(text.ends_with(r#","launch_handler":{"client_mode":"focus-existing"}}"#), "{text}");
+}
+
+#[test]
+fn a_link_of_the_apps_scheme_opens_the_app() {
+    let manifest = Manifest { schemes: vec!["web+notes".into(), "web+memo".into()], ..Manifest::new("Notes") };
+    let text = manifest.to_json();
+    let handlers = concat!(
+        r#","protocol_handlers":[{"protocol":"web+notes","url":"./open?link=%s"},"#,
+        r#"{"protocol":"web+memo","url":"./open?link=%s"}]}"#
+    );
+    assert!(text.ends_with(handlers), "{text}");
+}
+
+#[test]
+fn a_scheme_no_browser_gives_a_site_is_refused_and_nothing_is_written() {
+    let dir = folder("scheme");
+    fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
+    for bad in ["", "notes", "web+", "web+Notes", "WEB+notes", "web+notes2", "web+my-notes", "web+notes:", "https", "mailto"] {
+        let manifest = Manifest { schemes: vec!["web+notes".into(), bad.into()], ..Manifest::new("Notes") };
+        assert_eq!(write(&dir, &manifest, "index.html", &["index.html"]), Err(PwaError::BadScheme { scheme: bad.into() }));
+    }
+    assert!(!dir.join(WORKER).exists() && !dir.join(MANIFEST).exists());
+    let manifest = Manifest { schemes: vec!["web+notes".into()], ..Manifest::new("Notes") };
+    write(&dir, &manifest, "index.html", &["index.html"]).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_version_is_stable_and_changes_with_any_byte_or_name() {
     let a = files(&[("index.html", "<p>1</p>"), ("app.js", "x")]);
     assert_eq!(version(&a), version(&a.clone()));

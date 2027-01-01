@@ -7,6 +7,22 @@ meta import PTXModel.EmittedMatmulRaceProof
 
 @[expose] public section
 
+namespace PTXModel.Emitted.Scheduler
+
+/-- Repeat one round of a test schedule. -/
+def rounds (round : List Point) : Nat → List Point
+  | 0 => []
+  | n + 1 => round ++ rounds round n
+
+/-- A point visited once per round gets one turn for each repetition. -/
+theorem rounds_count (round : List Point) (p : Point) (one : round.count p = 1) (n : Nat) :
+    (rounds round n).count p = n := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [rounds, List.count_append, one, ih, Nat.add_comm]
+
+end PTXModel.Emitted.Scheduler
+
 namespace PTXModel.Emitted.Matmul
 
 /-- The listing with the declarations of its two input matrices in the other order. -/
@@ -44,21 +60,14 @@ def round : List Point :=
    (3, 0), (3, 1), (3, 2), (3, 3), (3, 4),
    (4, 0), (4, 1), (4, 2), (4, 3), (4, 4)]
 
-def rounds : Nat → List Point
-  | 0 => []
-  | n + 1 => round ++ rounds n
+abbrev rounds : Nat → List Point :=
+  Scheduler.rounds round
 
 private theorem round_count (g t : Nat) (hg : g < 5) (ht : t < 5) : round.count (g, t) = 1 := by
   obtain rfl | rfl | rfl | rfl | rfl : g = 0 ∨ g = 1 ∨ g = 2 ∨ g = 3 ∨ g = 4 := by omega
   all_goals
     obtain rfl | rfl | rfl | rfl | rfl : t = 0 ∨ t = 1 ∨ t = 2 ∨ t = 3 ∨ t = 4 := by omega
   all_goals decide
-
-private theorem rounds_count (g t : Nat) (hg : g < 5) (ht : t < 5) (n : Nat) :
-    (rounds n).count (g, t) = n := by
-  induction n with
-  | zero => rfl
-  | succ n ih => simp [rounds, List.count_append, round_count g t hg ht, ih, Nat.add_comm]
 
 private theorem small_fits (r c : BitVec 32) (hr : r.toNat ≤ 4) (hc : c.toNat ≤ 4) :
     Fits (small r c) (smallValid (small r c)) := by
@@ -136,7 +145,8 @@ private theorem small_runs (r c : BitVec 32) (hr : r.toNat ≤ 4) (hc : c.toNat 
   obtain ⟨final, runEq, done, computed, _, _⟩ := matmul l smallMemory (smallValid l)
     fits.blocks32 fits.threads32 coverRows coverColumns fits.rightIndex fits.outIndex fits.leftFit fits.rightFit
     fits.outFit fits.apart fits.leftAligned fits.rightAligned fits.outAligned fits.inputValid fits.outValid
-    (rounds 50) (fun g t hg ht => by rw [rounds_count g t hg ht]; exact length_le l g t)
+    (rounds 50) (fun g t hg ht => by
+      simpa only [rounds, Scheduler.rounds_count round (g, t) (round_count g t hg ht)] using length_le l g t)
   exact ⟨final, runEq, done, fun g t hg ht => computed g t ⟨hg, ht⟩⟩
 
 -- Instantiate the full theorem for both rectangular shapes.

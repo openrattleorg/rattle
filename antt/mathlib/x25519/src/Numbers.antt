@@ -1,0 +1,242 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The numbers of the ladder in RFC 7748, as elements of the field: one turn computes the polynomials of `XOnly`.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑, #◌
+from mathlib.Algebra.Group.Monoid use pow-succ
+from mathlib.Algebra.GroupWithZero.Basic use zero-pow
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.Base.Notation use ◌≢◌
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≡◌
+from mathlib.Solve.Omega use nat_arith
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from p256.Primes use same_mod
+from specs use P, a24, fadd, fmul, fsub, ladderStep
+from std.Path use ap, ap₂, refl, sym, ◌∙◌
+from package.x25519.Field use gap, modulus, not_zero, prime
+from package.x25519.XOnly use sum_x, sum_z, twice_x, twice_z
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul, cast-pow
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-add, cast-of_nat, cast-one, cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-eq-nat_cast_iff', nat_cast-mod, nat_cast_self
+  pub from mathlib.FieldTheory.Finite.Basic.ZMod use pow-card-sub-one-eq-one
+
+mod _ (p : ℕ) where
+  reduced : (n : ℕ) → ℕ↑ {R = ZMod p} (N.◌%◌ n p) ≡ ℕ↑ n
+  reduced n = ap ℕ↑ (same_mod n p) ∙ ZMod.nat_cast-mod n p
+
+  plus : (m n : ℕ) → ℕ↑ {R = ZMod p} (N.◌+◌ m n) ≡ ℕ↑ m + ℕ↑ n
+  plus m n = ap ℕ↑ (omega nat_arith) ∙ Nat.cast-add m n
+
+  times : (m n : ℕ) → ℕ↑ {R = ZMod p} (N.◌*◌ m n) ≡ ℕ↑ m * ℕ↑ n
+  times m n = ap ℕ↑ (simp nat_arith) ∙ Nat.cast-mul m n
+
+  -- p - r is the opposite of r, for r below p.
+  opposite : (r : ℕ) → r N.≤ p → ℕ↑ {R = ZMod p} (N.◌-◌ p r) ≡ - ℕ↑ r
+  opposite r h =
+      let e : ℕ↑ {R = ZMod p} (N.◌-◌ p r) + ℕ↑ r ≡ 𝟘 =
+        sym (plus (N.◌-◌ p r) r) ∙ ap ℕ↑ (omega h) ∙ ZMod.nat_cast_self p in
+      let k : ℕ↑ {R = ZMod p} (N.◌-◌ p r) ≡ ℕ↑ {R = ZMod p} (N.◌-◌ p r) + ℕ↑ r - ℕ↑ r =
+        by_ring (reify terms) tt in
+      k ∙ ap (λ t. t - ℕ↑ r) e ∙ by_ring (reify terms) tt
+
+  power_mod : (z e : ℕ) → ℕ↑ {R = ZMod p} (N.◌%◌ (N.◌^◌ z e) p) ≡ ℕ↑ z ^ e
+  power_mod z e = reduced (N.◌^◌ z e) ∙ ap ℕ↑ (simp nat_arith) ∙ Nat.cast-pow z e
+
+  -- 4n + 2 and (4n + 2)² - 4, for a number n of the field.
+  four_times : (n : ℕ) → # 4 * ℕ↑ {R = ZMod p} n + # 2 ≡ ℕ↑ (N.◌+◌ (N.◌*◌ 4 n) 2)
+  four_times n = sym (
+      plus (N.◌*◌ 4 n) 2 ∙ ap₂ ◌+◌ (times 4 n ∙ ap (λ t. t * ℕ↑ n) Nat.cast-of_nat) Nat.cast-of_nat)
+
+  sixteen_times :
+      (n : ℕ) → # 16 * (ℕ↑ {R = ZMod p} n * ℕ↑ n + ℕ↑ n) ≡ ℕ↑ (N.◌*◌ 16 (N.◌+◌ (N.◌*◌ n n) n))
+  sixteen_times n = sym (
+      times 16 (N.◌+◌ (N.◌*◌ n n) n)
+      ∙ ap₂ ◌*◌ Nat.cast-of_nat (plus (N.◌*◌ n n) n ∙ ap (λ t. t + ℕ↑ n) (times n n)))
+
+  same_residue : (m n : ℕ) → ℕ↑ {R = ZMod p} m ≡ ℕ↑ n → N.◌%◌ m p ≡ N.◌%◌ n p
+  same_residue m n h =
+      same_mod m p ∙ (ZMod.nat_cast-eq-nat_cast_iff' m n p).0 h ∙ sym (same_mod n p)
+
+  -- e is p - 2, and z^e the inverse of z.
+  mod _ ⦃hp : Fact (Primeᵖ p)⦄ (e : ℕ) (is : N.◌+◌ e 2 ≡ p) where
+    power_inverse : (z : ZMod p) → z ≢ 𝟘 → z * z ^ e ≡ 𝟙
+    power_inverse z n =
+        let k : z * z ^ e ≡ z ^ e * z = by_ring (reify terms) tt in
+        k
+        ∙ sym (pow-succ z e)
+        ∙ ap {A = ℕ} (λ t. z ^ t) (omega (nat_arith, is))
+        ∙ ZMod.pow-card-sub-one-eq-one n
+
+abbrev pub Field : Type 0
+Field = ZMod modulus
+
+-- Shut, so that nothing computes with the modulus.
+unfoldable pub at : ℕ → Field
+at n = ℕ↑ n
+
+pub at-add : (m n : ℕ) → at (fadd m n) ≡ at m + at n
+unfolding at
+at-add m n = reduced modulus (N.◌+◌ m n) ∙ plus modulus m n
+
+pub at-mul : (m n : ℕ) → at (fmul m n) ≡ at m * at n
+unfolding at
+at-mul m n = reduced modulus (N.◌*◌ m n) ∙ times modulus m n
+
+pub at-sub : (m n : ℕ) → at (fsub m n) ≡ at m - at n
+unfolding at
+at-sub m n =
+    let r = N.◌%◌ n modulus in
+    let below : r N.≤ modulus = omega in
+    let k : at m + - at n ≡ at m - at n = by_ring (reify terms) tt in
+    reduced modulus (N.◌+◌ m (N.◌-◌ modulus r))
+    ∙ plus modulus m (N.◌-◌ modulus r)
+    ∙ ap (λ t. at m + t) (opposite modulus r below ∙ ap (λ t. - t) (reduced modulus n))
+    ∙ k
+
+-- The same with the values of both sides at hand.
+by_add : (m n : ℕ) {s t : Field} → at m ≡ s → at n ≡ t → at (fadd m n) ≡ s + t
+by_add m n h k = at-add m n ∙ ap₂ ◌+◌ h k
+
+by_sub : (m n : ℕ) {s t : Field} → at m ≡ s → at n ≡ t → at (fsub m n) ≡ s - t
+by_sub m n h k = at-sub m n ∙ ap₂ ◌-◌ h k
+
+by_mul : (m n : ℕ) {s t : Field} → at m ≡ s → at n ≡ t → at (fmul m n) ≡ s * t
+by_mul m n h k = at-mul m n ∙ ap₂ ◌*◌ h k
+
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ (a u x z x' z' : R) where
+  shape_x : (x + z) * (x + z) * ((x - z) * (x - z)) ≡ twice_x x z
+  shape_x = by_ring (reify terms) tt
+
+  shape_z :
+      let E = (x + z) * (x + z) - (x - z) * (x - z) in
+      E * ((x + z) * (x + z) + a * E) ≡ twice_z a x z
+  shape_z = by_ring (reify terms) tt
+
+  shape_x' : let S = (x' - z') * (x + z) + (x' + z') * (x - z) in S * S ≡ sum_x x z x' z'
+  shape_x' = by_ring (reify terms) tt
+
+  shape_z' : let S = (x' - z') * (x + z) - (x' + z') * (x - z) in u * (S * S) ≡ sum_z u x z x' z'
+  shape_z' = by_ring (reify terms) tt
+
+-- One turn of the ladder, between the swaps.
+mod _ (u x z x' z' : ℕ) where
+  A : ℕ
+  A = fadd x z
+
+  B : ℕ
+  B = fsub x z
+
+  DA : ℕ
+  DA = fmul (fsub x' z') A
+
+  CB : ℕ
+  CB = fmul (fadd x' z') B
+
+  E : ℕ
+  E = fsub (fmul A A) (fmul B B)
+
+  A-is : at A ≡ at x + at z
+  unfolding A
+  A-is = at-add x z
+
+  B-is : at B ≡ at x - at z
+  unfolding B
+  B-is = at-sub x z
+
+  AA-is : at (fmul A A) ≡ (at x + at z) * (at x + at z)
+  AA-is = by_mul A A A-is A-is
+
+  BB-is : at (fmul B B) ≡ (at x - at z) * (at x - at z)
+  BB-is = by_mul B B B-is B-is
+
+  E-is : at E ≡ (at x + at z) * (at x + at z) - (at x - at z) * (at x - at z)
+  unfolding E
+  E-is = by_sub (fmul A A) (fmul B B) AA-is BB-is
+
+  DA-is : at DA ≡ (at x' - at z') * (at x + at z)
+  unfolding DA
+  DA-is = by_mul (fsub x' z') A (at-sub x' z') A-is
+
+  CB-is : at CB ≡ (at x' + at z') * (at x - at z)
+  unfolding CB
+  CB-is = by_mul (fadd x' z') B (at-add x' z') B-is
+
+  plus-is : at (fadd DA CB) ≡ (at x' - at z') * (at x + at z) + (at x' + at z') * (at x - at z)
+  plus-is = by_add DA CB DA-is CB-is
+
+  minus-is : at (fsub DA CB) ≡ (at x' - at z') * (at x + at z) - (at x' + at z') * (at x - at z)
+  minus-is = by_sub DA CB DA-is CB-is
+
+  parts : ladderStep u x z x' z' ≡ (fmul (fmul A A) (fmul B B),
+      fmul E (fadd (fmul A A) (fmul a24 E)), fmul (fadd DA CB) (fadd DA CB),
+      fmul u (fmul (fsub DA CB) (fsub DA CB)))
+  unfolding A B DA CB E
+  parts = refl
+
+  pub step_x : at (ladderStep u x z x' z').0 ≡ twice_x (at x) (at z)
+  step_x =
+      ap (λ t. at t.0) parts
+      ∙ by_mul (fmul A A) (fmul B B) AA-is BB-is
+      ∙ shape_x (at a24) (at u) (at x) (at z) (at x') (at z')
+
+  pub step_z : at (ladderStep u x z x' z').1 ≡ twice_z (at a24) (at x) (at z)
+  step_z =
+      ap (λ t. at t.1) parts
+      ∙ by_mul E (fadd (fmul A A) (fmul a24 E)) E-is
+          (by_add (fmul A A) (fmul a24 E) AA-is (by_mul a24 E refl E-is))
+      ∙ shape_z (at a24) (at u) (at x) (at z) (at x') (at z')
+
+  pub step_x' : at (ladderStep u x z x' z').2 ≡ sum_x (at x) (at z) (at x') (at z')
+  step_x' =
+      ap (λ t. at t.2) parts
+      ∙ by_mul (fadd DA CB) (fadd DA CB) plus-is plus-is
+      ∙ shape_x' (at a24) (at u) (at x) (at z) (at x') (at z')
+
+  pub step_z' : at (ladderStep u x z x' z').3 ≡ sum_z (at u) (at x) (at z) (at x') (at z')
+  step_z' =
+      ap (λ t. at t.3) parts
+      ∙ by_mul u (fmul (fsub DA CB) (fsub DA CB)) refl
+          (by_mul (fsub DA CB) (fsub DA CB) minus-is minus-is)
+      ∙ shape_z' (at a24) (at u) (at x) (at z) (at x') (at z')
+
+pub at-zero : at 0 ≡ 𝟘
+unfolding at
+at-zero = Nat.cast-zero
+
+pub at-one : at 1 ≡ 𝟙
+unfolding at
+at-one = Nat.cast-one
+
+pub one-not_zero : at 1 ≢ 𝟘
+unfolding at
+one-not_zero = not_zero modulus 1 (λ e. omega e) refl
+
+pub at-power : (z : ℕ) → at (N.◌%◌ (N.◌^◌ z (N.◌-◌ P 2)) P) ≡ at z ^ (N.◌-◌ modulus 2)
+unfolding at
+at-power z = power_mod modulus z (N.◌-◌ modulus 2)
+
+pub inverse : (z : Field) → z ≢ 𝟘 → z * z ^ (N.◌-◌ modulus 2) ≡ 𝟙
+inverse = power_inverse modulus (N.◌-◌ modulus 2) refl
+
+pub inverse-zero : (z : Field) → z ≡ 𝟘 → z ^ (N.◌-◌ modulus 2) ≡ 𝟘
+inverse-zero z h = ap (λ t. t ^ (N.◌-◌ modulus 2)) h ∙ zero-pow λ (e : N.◌-◌ modulus 2 ≡ 0). omega e
+
+pub a24-big : # 4 * at a24 + # 2 ≡ # 486662
+unfolding at
+a24-big = four_times modulus a24 ∙ Nat.cast-of_nat {n = 486662}
+
+pub a24-gap : # 16 * (at a24 * at a24 + at a24) ≡ ℕ↑ gap
+unfolding at
+a24-gap = sixteen_times modulus a24
+
+pub residue : (m n : ℕ) → at m ≡ at n → N.◌%◌ m P ≡ N.◌%◌ n P
+unfolding at
+residue m n = same_residue modulus m n

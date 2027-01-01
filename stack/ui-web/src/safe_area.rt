@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+//! Keep content clear of notches, rounded corners and the on-screen
+//! keyboard, over `script`. Issue #1460.
+//!
+//! Owns: the snippet that lets the page reach the screen's edges and
+//! measures what covers them, the CSS variables it sets, and reading its
+//! report.
+//! Never absorbs: the channel rules and running a snippet, which stay
+//! `script`'s, or what an app does with the space.
+//!
+//! The property it keeps, tested in `tests/safe_area.rs`: a report is five
+//! whole numbers or it is not read at all.
+
+use crate::js::Answer;
+use crate::script::{ScriptError, run};
+
+/// Padding that keeps an element which fills the screen clear on all four
+/// sides, for its `style`. Without `watch`, and on a screen that nothing
+/// covers, it is no padding.
+pub const CLEAR: &str = "padding:var(--ui-top,0px) var(--ui-right,0px) \
+max(var(--ui-bottom,0px),var(--ui-keyboard,0px)) var(--ui-left,0px);box-sizing:border-box";
+
+/// What covers the page at each edge, in CSS pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Covered {
+    pub top: u32,
+    pub right: u32,
+    /// By the screen's shape and the system's bar, not by the keyboard.
+    pub bottom: u32,
+    pub left: u32,
+    /// By the on-screen keyboard, measured from the bottom edge, so it
+    /// takes in `bottom`: keep clear of the larger one, not of the sum.
+    pub keyboard: u32,
+}
+
+impl Covered {
+    /// Reads the detail of a custom event on the channel. `None` when it is
+    /// not one that `watch` sends.
+    pub fn read(detail: &str) -> Option<Covered> {
+        let Answer::Message(message) = Answer::read(detail)? else { return None };
+        let sizes = message.as_str()?.split(' ').map(|size| size.parse().ok()).collect::<Option<Vec<u32>>>()?;
+        let [top, right, bottom, left, keyboard] = sizes[..] else { return None };
+        Some(Covered { top, right, bottom, left, keyboard })
+    }
+}
+
+// The browser gives the edges to CSS alone, so the variables take them from
+// there and are read back. It gives the keyboard to neither: that is the
+// part of the layout viewport under the visual one. Zoomed in, the visual
+// one is smaller and moves about, so its size is brought back to scale.
+const SNIPPET: &str = "const {signal} = channel;
+if (signal.aborted) return;
+const page = document, root = page.documentElement, seen = window.visualViewport;
+let meta = page.querySelector('meta[name=viewport]');
+if (!meta) {
+    meta = page.createElement('meta');
+    meta.name = 'viewport';
+    meta.content = 'width=device-width, initial-scale=1';
+    page.head.append(meta);
+}
+if (!meta.content.includes('viewport-fit')) meta.content += ', viewport-fit=cover';
+const sides = ['top', 'right', 'bottom', 'left'];
+for (const side of sides) root.style.setProperty('--ui-' + side, `env(safe-area-inset-${side}, 0px)`);
+let last = '';
+const measure = () => {
+    const style = getComputedStyle(root);
+    const sizes = sides.map(side => Math.ceil(parseFloat(style.getPropertyValue('--ui-' + side)) || 0));
+    let keyboard = 0;
+    if (seen) {
+        const shown = seen.scale > 1 ? seen.height * seen.scale : seen.offsetTop + seen.height;
+        keyboard = Math.max(0, Math.round(root.clientHeight - shown));
+    }
+    root.style.setProperty('--ui-keyboard', keyboard + 'px');
+    const report = [...sizes, keyboard].join(' ');
+    if (report !== last) channel.send(last = report);
+};
+window.addEventListener('resize', measure, {signal});
+seen?.addEventListener('resize', measure, {signal});
+seen?.addEventListener('scroll', measure, {signal});
+measure();
+await new Promise(done => signal.addEventListener('abort', done));";
+
+/// Lets the page reach the screen's edges, sets `--ui-top`, `--ui-right`,
+/// `--ui-bottom`, `--ui-left` and `--ui-keyboard` on the page's root for
+/// `CLEAR` and the app's own CSS, and keeps them right as the phone turns and
+/// the keyboard comes and goes. Each change comes as a `Covered` on
+/// `channel`, the first one at once.
+pub fn watch(channel: &str) -> Result<(), ScriptError> {
+    run(channel, SNIPPET)
+}

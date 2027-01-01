@@ -87,7 +87,7 @@ class Quiet(SimpleHTTPRequestHandler):
 
 
 def write_worker(program, site):
-    subprocess.run([program, str(site), "Open Rattle PWA test", "index.html",
+    subprocess.run([program, "--scheme", "web+notes", str(site), "Open Rattle PWA test", "index.html",
                     "index.html", "app.js", "pwa.js"], check=True, stdout=subprocess.DEVNULL)
 
 
@@ -251,6 +251,12 @@ def main():
                         True, "worker controls the page")
             chrome.wait("window.stay === true", True, "no reload on the first install")
             print("ok installed and controlling")
+
+            read = chrome.page("Page.getAppManifest")
+            assert not read["errors"], read["errors"]
+            assert read["manifest"]["protocolHandlers"] == [
+                {"protocol": "web+notes", "url": f"{origin}/open?link=%s"}], read["manifest"]
+            print("ok the browser takes the app's scheme")
 
             server.stop()
             chrome.page("Page.reload")

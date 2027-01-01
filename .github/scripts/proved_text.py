@@ -17,6 +17,8 @@ BEGIN = re.compile(r"// BEGIN (\S+\.rt)\b.*")
 LABEL = re.compile(r"'[a-z_]+: (?=(?:for|while|loop)\b)")
 ONLY_PROVED = ("#[total]", "#[never_panics]")
 DROPPED = ("#![", "ghost {", "use ")
+# The proved crate must export a function that the shipped one keeps to itself.
+OWN = "pub(crate) fn "
 # Fewer marks than this means that the search is broken, or that proved code lost its mark.
 FEWEST = 10
 
@@ -68,6 +70,11 @@ def marks(text):
             yield name, at + 2, lines[at + 1:lines.index(end)] if end in lines[at:] else None
 
 
+def declared(line):
+    """The line, with the function that it declares made public."""
+    return f"pub fn {line[len(OWN):]}" if line.startswith(OWN) else line
+
+
 def compare(path, name, first, here):
     """What is wrong with one marked part of the file path, or None."""
     if here is None:
@@ -80,7 +87,7 @@ def compare(path, name, first, here):
         here.pop()
     there = without_clauses(proved.read_text())
     for at, (a, b) in enumerate(zip(here, there)):
-        if a != b:
+        if a != b and declared(a) != b:
             return f"{path}:{first + at}: differs from the proved {name}:\n  shipped: {a}\n  proved:  {b}"
     if len(here) != len(there):
         return f"{path}: {len(here)} lines between the marks of {name}, but {len(there)} proved ones"

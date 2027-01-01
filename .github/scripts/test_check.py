@@ -212,6 +212,20 @@ class ShellSyntax(unittest.TestCase):
         self.assertRegex(errors, r"runner: line 2:")
         self.assertNotIn("good", errors)
 
+    def test_every_way_to_name_the_shell_counts(self):
+        for first in ("/bin/sh", "/usr/bin/sh", "/usr/bin/bash", " /usr/local/bin/bash -e", "/usr/bin/env -S bash -e", "/usr/bin/env -Sbash"):
+            with self.subTest(first):
+                code, errors = self.said(runner=f"#!{first}\n)\n")
+                self.assertEqual(code, 1)
+                self.assertIn("runner: ", errors)
+        self.assertEqual(self.said(a__sh="true\n", other="#!/usr/bin/env -S python3 -I\n)\n", fish="#!/usr/bin/fish\n)\n"), (0, ""))
+
+    def test_list_names_the_check_and_runs_nothing(self):
+        with mock.patch.object(C, "check_shell_syntax") as check, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(C.main(["--shell-syntax", "--list"]), 0)
+        check.assert_not_called()
+        self.assertEqual(out.getvalue(), "shell syntax\n")
+
     def test_no_script_at_all_fails(self):
         self.assertEqual(self.said(notes="text\n")[0], 1)
 

@@ -114,9 +114,9 @@ pub(super) fn set_bar(run: &Running, menus: Vec<Menu>) {
     for (shown, previous_height) in windows {
         add_bar(run, shown);
         let bar_height = height(run, shown.number);
-        if let Some((width, height)) = shown.size {
+        if let Some((width, height)) = shown.asked_size.or(shown.size) {
             if bar_height != previous_height && width > 0 && height > 0 {
-                // SAFETY: the GTK window is live and the registry is unborrowed. Its page allocation
+                // SAFETY: the GTK window is live and the registry is unborrowed. The size of its page
                 // was captured before removing the old bar.
                 unsafe { (run.api.window_resize)(shown.window, width, height.saturating_add(bar_height)) };
             }
@@ -416,6 +416,7 @@ unsafe extern "C" fn input(view: Ptr, event: Ptr, _: Ptr) -> c_int {
 pub(super) mod test_support {
     use super::*;
     use super::super::tests::{shown, test_run, Idle};
+    use super::super::{Act, ACTIVE, resized};
     use std::cell::RefCell;
 
     thread_local! {
@@ -470,5 +471,56 @@ pub(super) mod test_support {
         popup(&run, owner, &Menu { title: "test".to_owned(), entries: Vec::new() });
         assert!(run.menus.borrow().popup.is_none());
         DISCONNECTED.with_borrow(|calls| assert_eq!(calls.as_slice(), &[(42, 7), (42, 0)]));
+    }
+
+    thread_local! {
+        static RESIZED: RefCell<Vec<(c_int, c_int)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records the size that a GTK window would get.
+    unsafe extern "C" fn resize(_: Ptr, width: c_int, height: c_int) {
+        RESIZED.with_borrow_mut(|sizes| sizes.push((width, height)));
+    }
+
+    /// Reports a bar that is 27 pixels high.
+    unsafe extern "C" fn bar_height(_: Ptr, _: *mut c_int, height: *mut c_int) {
+        // SAFETY: `height` passes a writable integer.
+        unsafe { *height = 27 }
+    }
+
+    /// Reports the width of a page that GTK has laid out.
+    unsafe extern "C" fn width(_: Ptr) -> c_int { 640 }
+
+    /// Reports the height of a page that GTK has laid out.
+    unsafe extern "C" fn page_height(_: Ptr) -> c_int { 480 }
+
+    /// Checks which page size a window keeps when its bar goes: the one it asked for, until GTK has given it one.
+    pub(crate) fn check_bar_keeps_requested_size() {
+        let mut api = Api::stub();
+        api.preferred_height = bar_height;
+        api.window_resize = resize;
+        api.widget_width = width;
+        api.widget_height = page_height;
+        let mut owner = shown(1, 3);
+        owner.size = Some((800, 600));
+        let run = Rc::new(test_run(api, vec![owner], Idle::default()));
+        let without_bar = || {
+            run.menus.borrow_mut().bars = vec![(1, Native {
+                root: Object { ptr: null_mut(), api: run.api },
+                items: Items { by_number: Vec::new(), signals: Vec::new() },
+                deactivate: 0,
+            })];
+            RESIZED.with_borrow_mut(Vec::clear);
+            set_bar(&run, Vec::new());
+            RESIZED.take()
+        };
+        assert_eq!(without_bar(), [(800, 600)]);
+        run.change(owner, &Act::Size(900.0, 700.0));
+        assert_eq!(without_bar(), [(900, 700)]);
+        ACTIVE.set(Some(run.clone()));
+        // SAFETY: the stand-ins read no widget, and a null view is the one of this window.
+        unsafe { resized(null_mut(), null_mut(), null_mut()) };
+        ACTIVE.set(None);
+        assert_eq!(without_bar(), [(640, 480)]);
     }
 }

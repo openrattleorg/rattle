@@ -535,6 +535,11 @@ CONTROLS = [
     # Every step that lacks its tool counts as left out by choice.
     (CHECK, "left_out=bool(long)", "left_out=True",
      "test_check.Report", "test_only_the_long_tests_are_left_out_by_choice"),
+    # A script that names its shell in a less common way is passed over.
+    (CHECK, "(?:-S[ \\t]*)?)(bash|sh)", ")(bash|sh)",
+     "test_check.ShellSyntax", "test_every_way_to_name_the_shell_counts"),
+    (CHECK, "(?:(?:/usr|/usr/local)?/bin/|", "(?:/bin/|",
+     "test_check.ShellSyntax", "test_every_way_to_name_the_shell_counts"),
     # The runner that checks a branch gets another actionlint than the repo job, unchecked.
     ("workflows/check-branch.yml", "          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8\n", "",
      "test_check_branch", "test_the_runner_has_the_tools_that_the_repo_checks_need"),
@@ -749,8 +754,15 @@ CONTROLS = [
      "test_rustc_uses", ("test_a_document_counts_by_its_code_blocks", "test_what_starts_no_program_is_no_call",
                           "test_a_translation_may_repeat_the_lines_of_its_english_page_and_no_others")),
     # Shipped text that is no longer the proved one passes.
-    ("scripts/proved_text.py", "        if a != b:\n", "        if False:\n",
-     "test_proved_text", ("test_a_changed_line_is_named", "test_a_shipped_file_of_rattle_is_read_too")),
+    ("scripts/proved_text.py", '        if a != b and declared(a) != b:\n', "        if False:\n",
+     "test_proved_text", ("test_a_changed_line_is_named", "test_a_shipped_file_of_rattle_is_read_too",
+                          "test_the_shipped_function_may_be_private_to_its_crate")),
+    # A function of one crate only, whose proved text is public, counts as changed.
+    ("scripts/proved_text.py", ' and declared(a) != b', "",
+     "test_proved_text", "test_the_shipped_function_may_be_private_to_its_crate"),
+    # The words of a declaration are passed over in the middle of a line too, such as in a text of the program.
+    ("scripts/proved_text.py", 'return f"pub fn {line[len(OWN):]}" if line.startswith(OWN) else line', 'return line.replace(OWN, "pub fn ", 1)',
+     "test_proved_text", "test_the_shipped_function_may_be_private_to_its_crate"),
     # Only the Rust files are read, though new ones are .rt files.
     ("scripts/proved_text.py", "**/*.r[st]", "**/*.rs",
      "test_proved_text", "test_a_shipped_file_of_rattle_is_read_too"),

@@ -89,10 +89,13 @@ Label spelling, parameter-name prefixes and other entry points are outside this 
 
 ## Reading guide
 
-Start with `Emitted.antt` for the instruction rules, `EmittedVectorAdd.antt`
-for the instruction list and turns, and `EmittedVectorAddStatement.antt`
-for the theorem statements. The Lean guard ties the instruction list to the
-saved file. `ElementwiseCheck.antt` proves that a certificate describes both
+Start with `Emitted.antt` for the instruction rules and the laws of `set`,
+`EmittedVectorAdd.antt` for the vector-add listing and the shared executor,
+and `EmittedVectorAddStatement.antt` for the theorem statements.
+The vector-add and elementwise launch functions supply the listing, private
+byte count, and launch-specific thread index and environment to that executor.
+The Lean guard ties the instruction list to the saved file.
+`ElementwiseCheck.antt` proves that a certificate describes both
 paths of a thread, and `ElementwiseSchedule.antt` uses that certificate to
 prove correctness for any finite in-grid schedule.
 

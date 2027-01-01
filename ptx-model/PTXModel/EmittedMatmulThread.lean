@@ -57,17 +57,11 @@ def Reads (l : Launch) (g t : Nat) (x : BitVec 64) : Prop :=
 def action (l : Launch) (g t : Nat) (s : Thread) : Option Act :=
   code[s.pc]? >>= exec 0 (l.env g t) s
 
-def soloStep (l : Launch) (m : Global) (g t : Nat) (s : Thread) : Option Thread :=
-  if s.done then some s else
-  match action l g t s with
-  | some (.next s') => some s'
-  | some (.load x k) => some (k (m x))
-  | some (.store _ _ s') => some s'
-  | none => none
+abbrev soloStep (l : Launch) (m : Global) (g t : Nat) (s : Thread) : Option Thread :=
+  Scheduler.soloStep (action l) m g t s
 
-def solo (l : Launch) (m : Global) (g t : Nat) : Nat → Option Thread
-  | 0 => some Thread.start
-  | k + 1 => solo l m g t k >>= soloStep l m g t
+abbrev solo (l : Launch) (m : Global) (g t : Nat) : Nat → Option Thread :=
+  Scheduler.solo (action l) m g t
 
 /-- A rejected row returns after ten instructions, a rejected column after twelve. -/
 def length (l : Launch) (g t : Nat) : Nat :=
@@ -127,7 +121,8 @@ private theorem trace_no_row (l : Launch) (m : Global) (g t k : Nat)
   obtain rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl :
       k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 := by omega
   all_goals
-    simp [Trace, length, row, solo, soloStep, action, Fine, code, exec, set, Launch.env, Env.special, Thread.start, p]
+    simp [Trace, length, row, solo, Scheduler.solo, Scheduler.soloStep, action, Fine, code, exec, set,
+      Launch.env, Env.special, Thread.start, p]
 
 private theorem trace_no_column (l : Launch) (m : Global) (g t k : Nat)
     (hg : g < 2 ^ 32) (ht : t < 2 ^ 32) (row : g < l.rows.toNat) (column : ¬ t < l.columns.toNat)
@@ -140,8 +135,8 @@ private theorem trace_no_column (l : Launch) (m : Global) (g t k : Nat)
       k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 ∨ k = 11 ∨
         k = 12 := by omega
   all_goals
-    simp [Trace, length, row, column, solo, soloStep, action, Fine, code, exec, set, Launch.env, Env.special,
-      Thread.start, p, q]
+    simp [Trace, length, row, column, solo, Scheduler.solo, Scheduler.soloStep, action, Fine, code, exec, set,
+      Launch.env, Env.special, Thread.start, p, q]
 
 set_option maxHeartbeats 40000000 in
 private theorem trace_active (l : Launch) (m : Global) (g t k : Nat) (inside : active l g t)
@@ -185,7 +180,8 @@ private theorem trace_active (l : Launch) (m : Global) (g t k : Nat) (inside : a
         k = 34 ∨ k = 35 ∨ k = 36 ∨ k = 37 ∨ k = 38 ∨ k = 39 ∨ k = 40 ∨ k = 41 ∨ k = 42 ∨ k = 43 ∨ k = 44 ∨
         k = 45 ∨ k = 46 ∨ k = 47 ∨ k = 48 ∨ k = 49 ∨ k = 50 := by omega
   all_goals
-    simp [Trace, length, row, column, solo, soloStep, action, Fine, code, exec, set, plus, number, Launch.env,
+    simp [Trace, length, row, column, solo, Scheduler.solo, Scheduler.soloStep, action, Fine, code, exec, set,
+      plus, number, Launch.env,
       Env.special, Thread.start, p, q, a0, a1, a2, b0, b1, b2, dst, active, Reads, result]
 
 theorem trace (l : Launch) (m : Global) (g t k : Nat)

@@ -41,6 +41,7 @@ struct Open {
     dialog: Dialog,
     started: bool,
     visible: bool,
+    wanted: Option<Wanted>,
     answer: Answer,
 }
 
@@ -59,9 +60,23 @@ pub fn show(window: u64, panel: &Panel<'_>, answer: Answer) -> Result<(), NotSho
         return Err(NotShown::AlreadyOpen);
     }
     let dialog = make(&run, shown.window, panel);
-    run.panels.borrow_mut().pending = Some(Open { window, dialog, started: false, visible: shown.visible, answer });
+    let wanted = match panel.kind {
+        Kind::Open { folders, .. } => Some(Wanted { folders, extensions: panel.extensions.to_vec() }),
+        Kind::Save { .. } => None,
+    };
+    let visible = shown.visible;
+    run.panels.borrow_mut().pending = Some(Open { window, dialog, started: false, visible, wanted, answer });
     wake();
     Ok(())
+}
+
+/// The names that have this ending, in any case, as GTK's list and the desktop's portal match them.
+fn pattern(extension: &str) -> String {
+    let any_case = |letter: char| match letter.is_ascii_alphabetic() {
+        true => format!("[{}{}]", letter.to_ascii_lowercase(), letter.to_ascii_uppercase()),
+        false => letter.to_string(),
+    };
+    format!("*.{}", extension.chars().map(any_case).collect::<String>())
 }
 
 /// Configures a native chooser without showing it while the page is being answered.
@@ -99,7 +114,7 @@ fn make(run: &Running, parent: Ptr, panel: &Panel<'_>) -> Dialog {
             let filter = (api.filter_new)();
             for extension in panel.extensions {
                 if !extension.contains(['*', '?']) {
-                    if let Ok(pattern) = CString::new(format!("*.{extension}")) {
+                    if let Ok(pattern) = CString::new(pattern(extension)) {
                         (api.filter_pattern)(filter, pattern.as_ptr());
                     }
                 }
@@ -174,8 +189,26 @@ fn finish(run: &Running, dialog: Ptr, response: c_int) {
                 return;
             }
             let paths = if response == ACCEPT { filenames(run.api, dialog) } else { Vec::new() };
-            (open.answer)(paths);
+            let fits = open.wanted.is_none_or(|wanted| paths.iter().all(|path: &String| wanted.fits(path)));
+            (open.answer)(if fits { paths } else { Vec::new() });
         });
+    }
+}
+
+/// What a panel that opens something may answer with. GTK shows only such files in its list, but its chooser also takes
+/// a typed name of another file, or of none.
+struct Wanted {
+    folders: bool,
+    extensions: Vec<String>,
+}
+
+impl Wanted {
+    /// Checks that the path is there, as a folder or a file, and that a file has one of the endings if there are any.
+    fn fits(&self, path: &str) -> bool {
+        if !std::fs::metadata(path).is_ok_and(|found| found.is_dir() == self.folders) { return false; }
+        let path = path.to_ascii_lowercase();
+        let ending = |extension: &String| path.ends_with(&format!(".{}", extension.to_ascii_lowercase()));
+        self.folders || self.extensions.is_empty() || self.extensions.iter().any(ending)
     }
 }
 
@@ -213,6 +246,7 @@ fn filenames(api: &Api, dialog: Ptr) -> Vec<String> {
 pub(super) mod test_support {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     thread_local! {
         static TEARDOWN: RefCell<Vec<(usize, c_ulong)>> = const { RefCell::new(Vec::new()) };
@@ -231,6 +265,32 @@ pub(super) mod test_support {
     /// Records release of the application's reference.
     unsafe extern "C" fn unref(dialog: Ptr) {
         TEARDOWN.with_borrow_mut(|calls| calls.push((dialog as usize, 1)));
+    }
+
+    /// Checks that only what is there, and has an ending that the program asked for, can be opened.
+    pub(crate) fn check_wanted() {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let made = MADE.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("foreign-gtk-panel-{}-{made}", std::process::id()));
+        std::fs::create_dir_all(folder.join("folder.txt")).unwrap();
+        for name in ["note.txt", "NOTE2.TXT", "notetxt"] { std::fs::write(folder.join(name), "").unwrap(); }
+        let fits = |name: &str, folders: bool, extensions: &[&str]| {
+            let extensions = extensions.iter().map(|extension| (*extension).to_owned()).collect();
+            Wanted { folders, extensions }.fits(folder.join(name).to_str().unwrap())
+        };
+        let answers = [
+            fits("note.txt", false, &["png", "txt"]), fits("NOTE2.TXT", false, &["txt"]), fits("notetxt", false, &[]),
+            fits("folder.txt", true, &["png"]),
+        ];
+        let refusals = [
+            fits("missing.txt", false, &["txt"]), fits("missing", true, &[]), fits("note.txt", false, &["png"]),
+            fits("notetxt", false, &["txt"]), fits("folder.txt", false, &["txt"]), fits("note.txt", true, &[]),
+        ];
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(answers, [true; 4]);
+        assert_eq!(refusals, [false; 6]);
+        assert_eq!(pattern("txt"), "*.[tT][xX][tT]");
+        assert_eq!(pattern("tar.B2"), "*.[tT][aA][rR].[bB]2");
     }
 
     /// Checks that a retired chooser cannot deliver responses during or after its destruction.

@@ -38,6 +38,7 @@ Signals and the app runtime for the Rattle UI library: the `ui-state` layer of [
 | [`src/mapped.rt`](src/mapped.rt) | `Mapped<T, U>` borrows a field or another part of a signal for read-only access |
 | `src/render_writes.rt` | The debug-build warning for a signal written while a component renders |
 | [`src/timers.rt`](src/timers.rt) | `Timers` and the `Scope::interval` and `Scope::timeout` hooks cancel timers on unmount |
+| [`src/app_links.rt`](src/app_links.rt) | Links from outside that open the app, and the ones it refuses |
 | `src/tests.rs` and [`src/tests/`](src/tests/) | The properties below |
 
 ## What it keeps
@@ -88,6 +89,7 @@ Signals and the app runtime for the Rattle UI library: the `ui-state` layer of [
 | Going between two pages under one layout keeps the layout mounted, and its nodes: every patch is inside the outlet | `going_between_two_pages_under_one_layout_keeps_the_layout_mounted` |
 | A layout's name at another depth is another layout | `a_layout_of_the_same_name_at_another_depth_is_another_layout` |
 | Pages and error pages sit in their layouts; a layout without exactly one outlet is a 500 | `pages_and_error_pages_sit_in_their_layouts_and_a_layout_needs_one_outlet` |
+| A link from outside opens its route, and another site's, a malformed or an unknown one changes nothing | `app_links::a_link_to_the_apps_site_or_scheme_goes_to_its_route`, `app_links::another_site_or_scheme_is_refused`, `app_links::a_link_no_route_knows_changes_nothing` |
 | A redirect loop changes nothing; a chain of `MAX_REDIRECTS` arrives | `a_redirect_loop_goes_nowhere_but_a_long_chain_arrives` |
 | Bad links leave history intact and a new branch replaces forward entries | `a_shadowed_or_unrepresentable_link_does_not_change_history`, `a_new_branch_replaces_only_the_forward_entries` |
 | A headless screen, built only from the patches, is the app's view after every click, typing and removal | `testing::the_screen_after_every_action_is_the_view_reached_by_patches` |
@@ -977,6 +979,32 @@ the current one. A route redirects by returning another from
 goes into history. More than `MAX_REDIRECTS` (8) hops is a loop, which is
 `BadLink` and changes nothing. On the server, `ui-server` answers a
 redirecting route with 302 to the same place.
+
+### Links that open the app
+
+A link in an email or another app can open yours. `AppLinks` names the
+app's own sites and schemes, and `history.open(&links, address)` goes to the
+route an address names, as a new entry:
+
+```rust
+let links = AppLinks { hosts: &["example.org"], schemes: &["notes"] };
+history.open(&links, "https://example.org/blog/42")?;
+history.open(&links, "notes://blog/42")?; // the same page
+assert_eq!(history.open(&links, "https://example.org@evil.test/"), Err(Refused::Foreign));
+assert_eq!(history.open(&links, "https://example.org/nowhere"), Err(Refused::Unknown));
+```
+
+A site matches whole and over `https` only: no subdomain, port, user name or
+password. A refused address changes nothing. Anyone can write a link, so a
+page it opens may show something, and must ask before it changes, sends or
+deletes anything. [`ui-web`](../ui-web/README.md#links-that-open-the-app)
+hands the browser's addresses over.
+
+A browser opens an installed site for a link of its own scheme at
+`/open?link=` with the link in it, once its
+[manifest](../ui-pwa/README.md) names the scheme. `AppLinks` takes the link
+out and checks it like any other. With another link in it, or none, `/open` is
+a page like the rest; one that cannot be decoded is refused.
 
 ### Scroll position
 

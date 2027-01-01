@@ -13,17 +13,9 @@ open Elementwise (Config update write)
 def action (l : Launch) (code : List Instr) (p : Point) (s : Thread) : Option Act :=
   code[s.pc]? >>= exec 0 (l.env p) s
 
-def step (l : Launch) (code : List Instr) (valid : BitVec 64 → Bool)
+abbrev step (l : Launch) (code : List Instr) (valid : BitVec 64 → Bool)
     (c : Config) (p : Point) : Option Config :=
-  if ¬ l.InGrid p then some c else
-  if (c.threads p.1 p.2).done then some c else
-  match action l code p (c.threads p.1 p.2) with
-  | some (.next s) => some { c with threads := update c.threads p.1 p.2 s }
-  | some (.load x after) =>
-    if valid x && isAligned x then some { c with threads := update c.threads p.1 p.2 (after (c.mem x)) } else none
-  | some (.store x v s) =>
-    if valid x && isAligned x then some { threads := update c.threads p.1 p.2 s, mem := write c.mem x v } else none
-  | none => none
+  Scheduler.step l.InGrid (fun q => inferInstance) (action l code) valid c p
 
 def observe (l : Launch) (code : List Instr) (c : Config) (p : Point) : List GlobalAccess :=
   if ¬ l.InGrid p then [] else observeAccess p (c.threads p.1 p.2) (action l code p (c.threads p.1 p.2))
@@ -76,7 +68,7 @@ private theorem step_inv (fits : Fits l valid) (solo : SoloTrace l code m)
       ∀ e ∈ observe l code c p, AccessIn l e := by
   by_cases grid : l.InGrid p
   case neg =>
-    refine ⟨c, by simp [step, grid], ?_, by simp [observe, grid]⟩
+    refine ⟨c, by simp [step, Scheduler.step, grid], ?_, by simp [observe, grid]⟩
     have same : advance l p k = k := by
       funext r
       simp [advance, grid]
@@ -118,7 +110,8 @@ private theorem step_inv (fits : Fits l valid) (solo : SoloTrace l code m)
   by_cases done : (c.threads p.1 p.2).done = true
   · obtain ⟨state, same⟩ := show s' = c.threads p.1 p.2 ∧ solo.completed p (k p + 1) = q by
       simpa [Fine, done] using fine
-    refine ⟨c, by simp [step, grid, done], noWrite c ?_ rfl same, by simp [observe, observeAccess, grid, done]⟩
+    refine ⟨c, by simp [step, Scheduler.step, grid, done], noWrite c ?_ rfl same,
+      by simp [observe, observeAccess, grid, done]⟩
     intro r hr
     by_cases eq : r = p
     · subst r
@@ -133,14 +126,14 @@ private theorem step_inv (fits : Fits l valid) (solo : SoloTrace l code m)
     | next next =>
       obtain ⟨state, same⟩ := show s' = next ∧ solo.completed p (k p + 1) = q by
         simpa [Fine, done, ha] using fine
-      exact ⟨{ c with threads := update c.threads p.1 p.2 s' }, by simp [step, grid, done, ha, state],
+      exact ⟨{ c with threads := update c.threads p.1 p.2 s' }, by simp [step, Scheduler.step, grid, done, ha, state],
         noWrite _ updated rfl same, by simp [observe, observeAccess, grid, done, ha]⟩
     | load x after =>
       obtain ⟨input, state, same⟩ := show Input l x ∧ s' = after (m x) ∧ solo.completed p (k p + 1) = q by
         simpa [Fine, done, ha] using fine
       have mem : c.mem x = m x := inv.other x (fun row col h => Ne.symm (fits.apart row col x h.1 input))
       refine ⟨{ c with threads := update c.threads p.1 p.2 s' },
-        by simp [step, grid, done, ha, fits.inputValid x input, fits.input_aligned input, mem, state],
+        by simp [step, Scheduler.step, grid, done, ha, fits.inputValid x input, fits.input_aligned input, mem, state],
         noWrite _ updated rfl same, ?_⟩
       intro e he
       simp [observe, observeAccess, grid, done, ha] at he
@@ -170,7 +163,7 @@ private theorem step_inv (fits : Fits l valid) (solo : SoloTrace l code m)
         · rw [elsewhere eq]
           exact h.2
       refine ⟨{ threads := update c.threads p.1 p.2 s', mem := write c.mem x value },
-        by simp [step, grid, done, ha, writable, aligned, state], ⟨updated, ?_, ?_⟩, ?_⟩
+        by simp [step, Scheduler.step, grid, done, ha, writable, aligned, state], ⟨updated, ?_, ?_⟩, ?_⟩
       · intro y hy
         have ne : y ≠ x := by rw [addr]; exact hy p.1 col wrote
         simp only [write, ne, if_false]

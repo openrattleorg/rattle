@@ -5,7 +5,7 @@ use super::{focus_changed, minimum, place, primary_origin, run, side, valid_zoom
 use super::gtk::{Api, Ptr, Rectangle};
 use super::request::{LINK_CLICKED, MAX_BODY, check_length, clicked};
 use std::cell::{Cell, RefCell};
-use std::ffi::{CString, c_int};
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::ptr::null_mut;
 use std::rc::Rc;
 
@@ -43,6 +43,12 @@ fn a_popup_without_an_anchor_is_released() {
     super::native_menu::test_support::check_unanchored_popup();
 }
 
+/// Checks that a window gets the size its program asked for when the bar changes before GTK has answered.
+#[test]
+fn a_changed_bar_keeps_the_size_that_was_asked_for() {
+    super::native_menu::test_support::check_bar_keeps_requested_size();
+}
+
 /// Accepts only finite positive zoom factors for WebKitGTK.
 #[test]
 fn zoom_requires_a_finite_positive_factor() {
@@ -58,6 +64,40 @@ fn zoom_requires_a_finite_positive_factor() {
 #[test]
 fn an_abandoned_snapshot_releases_its_surface() {
     super::image::test_support::check_abandoned_snapshot();
+}
+
+/// Checks that waiting for a page asks no more once the answer was yes.
+#[test]
+fn a_wait_ends_with_the_first_yes() {
+    super::image::test_support::check_wait();
+}
+
+thread_local! {
+    static STARTUP: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Records the source of a script that runs before the page's own.
+unsafe extern "C" fn record_script(source: *const c_char, _: c_int, _: c_int, _: *const *const c_char, _: *const *const c_char) -> Ptr {
+    // SAFETY: appearance passes a C string.
+    STARTUP.with_borrow_mut(|scripts| scripts.push(unsafe { CStr::from_ptr(source) }.to_str().unwrap().to_owned()));
+    null_mut()
+}
+
+/// Checks that without a wish of the program a picture is light and a window is as the system is.
+#[test]
+fn a_page_off_the_screen_is_light_unless_told_otherwise() {
+    for (offscreen, dark, expected) in [
+        (true, None, Some("light")), (true, Some(true), Some("dark")), (false, None, None), (false, Some(false), Some("light")),
+    ] {
+        let mut api = Api::stub();
+        api.user_script_new = record_script;
+        let mut run = test_run(api, vec![shown(1, 10)], Idle::default());
+        run.offscreen = offscreen;
+        STARTUP.with_borrow_mut(Vec::clear);
+        run.appearance(shown(1, 10), dark);
+        let expected: Vec<String> = expected.map(|name| format!("globalThis.__appAppearance = '{name}'")).into_iter().collect();
+        STARTUP.with_borrow(|scripts| assert_eq!(*scripts, expected));
+    }
 }
 
 /// Checks that the GTK offscreen host ends when its original view closes.
@@ -127,7 +167,7 @@ impl Program for Idle {
 /// Makes a window record whose GTK handle is used only for comparisons.
 pub(super) fn shown(number: u64, handle: usize) -> Shown {
     Shown {
-        number, window: handle as Ptr, view: null_mut(), layout: null_mut(), accelerators: null_mut(), visible: true, loaded: false, size: None, position: None,
+        number, window: handle as Ptr, view: null_mut(), layout: null_mut(), accelerators: null_mut(), visible: true, loaded: false, size: None, asked_size: None, position: None,
     }
 }
 
@@ -137,7 +177,8 @@ pub(super) fn test_run(api: Api, windows: Vec<Shown>, program: Idle) -> Running 
     Running {
         api, context: Object { api, ptr: null_mut() }, main_loop: MainLoop::new(api), url: CString::new("fixture:").unwrap(),
         follow: |_, _| Follow::Refuse, program: RefCell::new(Box::new(program)), windows: RefCell::new(windows),
-        panels: RefCell::default(), menus: RefCell::default(), x11: false, offscreen: false, picture: Cell::new(None), first_view: Cell::new(None), shortcuts: RefCell::new(None), stopping: Cell::new(false), panic: Cell::new(None),
+        panels: RefCell::default(), menus: RefCell::default(), x11: false, offscreen: false, picture: Cell::new(None), first_view: Cell::new(None), shortcuts: RefCell::new(None),
+        media_requests: RefCell::default(), capture_origin: false, stopping: Cell::new(false), panic: Cell::new(None),
     }
 }
 
@@ -223,8 +264,32 @@ fn x11_shortcuts_repeat_only_for_the_one_that_was_pressed() {
     super::shortcuts::test_support::check_repeats();
 }
 
+/// Checks that a name typed into a chooser can't bring a file that is missing or has another ending.
+#[test]
+fn a_panel_opens_only_what_was_asked_for() {
+    super::panel::test_support::check_wanted();
+}
+
 /// Checks that GTK cannot call a retired chooser's handler during destruction.
 #[test]
 fn a_retired_panel_disconnects_before_destroy() {
     super::panel::test_support::check_retired_panel();
+}
+
+/// Checks media handlers span each reload and disconnect when the window closes.
+#[test]
+fn media_reload_keeps_signals_and_close_disconnects_them() {
+    super::media_requests::test_support::check_reload_and_close();
+}
+
+/// Checks that answering a request cancels its timer before calling WebKit.
+#[test]
+fn a_media_answer_disarms_expiry_before_calling_webkit() {
+    super::media_requests::test_support::check_answer_teardown();
+}
+
+/// Checks that an app that was busy past the deadline can't allow a camera or microphone any more.
+#[test]
+fn a_late_media_answer_is_a_refusal() {
+    super::media_requests::test_support::check_late_answer();
 }

@@ -1,0 +1,118 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use super::Parallel;
+
+#[test]
+fn zero_sizes_are_refused() {
+    assert!(Parallel::new(0, 3).is_none());
+    assert!(Parallel::new(3, 0).is_none());
+    assert!(Parallel::new(0, 0).is_none());
+}
+
+#[test]
+fn empty_input_calls_neither_map_nor_filter() {
+    let parallel = Parallel::new(4, 2).unwrap();
+    let mapped: Vec<u8> = parallel.map(&[] as &[u8], |_| panic!("map ran on an empty slice"));
+    let kept: Vec<u8> = parallel.filter(&[], |_| panic!("filter ran on an empty slice"));
+    assert!(mapped.is_empty());
+    assert!(kept.is_empty());
+}
+
+#[test]
+fn one_chunk_or_one_worker_runs_on_the_caller() {
+    let caller = thread::current().id();
+    let input = [2, 1, 0];
+    for plan in [Parallel::new(4, usize::MAX), Parallel::new(1, 1)] {
+        assert_eq!(plan.unwrap().map(&input, |n| {
+            assert_eq!(thread::current().id(), caller);
+            n + 2
+        }), [4, 3, 2]);
+    }
+}
+
+#[test]
+fn ordered_map_matches_serial_on_uneven_chunks() {
+    let input = [5u32, 1, 4, 2, 7, 0, 3];
+    let expected: Vec<_> = input.iter().map(|n| n * n).collect();
+    for (workers, size) in [(2, 1), (3, 2), (9, 3), (2, 5)] {
+        assert_eq!(Parallel::new(workers, size).unwrap().map(&input, |n| n * n), expected);
+    }
+}
+
+#[test]
+fn ordered_filter_matches_serial_and_owns_its_output() {
+    let input = ["ab".to_string(), "x".to_string(), "ba".to_string(), "ab".to_string(), "z".to_string()];
+    let expected: Vec<_> = input.iter().filter(|word| word.len() > 1).cloned().collect();
+    let plan = Parallel::new(3, 2).unwrap();
+    assert_eq!(plan.filter(&input, |word| word.len() > 1), expected);
+    assert_eq!(plan.filter(&input, |_| true), input);
+    assert!(plan.filter(&input, |_| false).is_empty());
+}
+
+#[test]
+fn a_free_worker_steals_from_a_busy_peer() {
+    // Worker 0 starts on 0, then waits for its second chunk. Worker 1 starts
+    // on 2, waits for 0 to enter, and has to steal 1 after finishing its own 3.
+    let state = Mutex::new([false; 2]);
+    let ready = Condvar::new();
+    let timeout = Duration::from_secs(10);
+    let plan = Parallel::new(2, 1).unwrap();
+    let tags = plan.map(&[0, 1, 2, 3], |index| {
+        let id = thread::current().id();
+        match *index {
+            0 => {
+                let mut state = state.lock().unwrap();
+                state[0] = true;
+                ready.notify_all();
+                let (state, _) = ready.wait_timeout_while(state, timeout, |state| !state[1]).unwrap();
+                assert!(state[1], "idle worker did not steal chunk 1");
+            }
+            1 => {
+                state.lock().unwrap()[1] = true;
+                ready.notify_all();
+            }
+            2 => {
+                let (state, _) = ready.wait_timeout_while(state.lock().unwrap(), timeout, |state| !state[0]).unwrap();
+                assert!(state[0], "the other worker did not start");
+            }
+            _ => {}
+        }
+        id
+    });
+    assert_ne!(tags[0], tags[1]);
+    assert_eq!(tags[1], tags[2]);
+    assert_eq!(tags[1], tags[3]);
+}
+
+#[test]
+#[should_panic(expected = "parallel map callback panicked")]
+fn a_panicking_map_worker_does_not_return_a_result() {
+    let caller = thread::current().id();
+    let mapped = Parallel::new(2, 1).unwrap().map(&[1, 2], |n| {
+        assert_ne!(thread::current().id(), caller);
+        if *n == 2 {
+            panic!("parallel map callback panicked");
+        }
+        *n
+    });
+    assert_eq!(mapped.len(), 2);
+}
+
+#[test]
+#[should_panic(expected = "parallel filter callback panicked")]
+fn a_panicking_filter_worker_does_not_return_a_result() {
+    let caller = thread::current().id();
+    let kept = Parallel::new(2, 1).unwrap().filter(&[1, 2], |n| {
+        assert_ne!(thread::current().id(), caller);
+        if *n == 2 {
+            panic!("parallel filter callback panicked");
+        }
+        true
+    });
+    assert_eq!(kept.len(), 2);
+}

@@ -2270,6 +2270,10 @@ fn implicit_required(t: &mut T<'_, '_, '_, '_>, at: Span, it: &f::ImplicitRequir
             let (binder, head) = (t.bare(binder), t.bare(head));
             return ElabError::of(at, F::InstanceOfAnOpenedName { binder, head });
         }
+        I::InstanceSearchInAxiomStatement { binder, head } => {
+            let (binder, head) = (t.bare(binder), t.bare(head));
+            return ElabError::of(at, F::InstanceSearchInAxiomStatement { binder, head });
+        }
         I::InstanceIsNotFilled {
             binder,
             head,
@@ -2883,6 +2887,10 @@ fn scope(t: &mut T<'_, '_, '_, '_>, it: &f::Scope) -> sc::Finding {
         S::MutualBlockMarkedUnfoldableAndUnfoldsAlready => {
             F::MutualBlockMarkedUnfoldableAndUnfoldsAlready
         }
+        S::TacticInAxiomStatement { tactic } => F::TacticInAxiomStatement {
+            tactic: t.bare(tactic),
+        },
+        S::UnfoldInAxiomStatement => F::UnfoldInAxiomStatement,
         S::MutualBlockOfDataAndDefinitions { first_function } => {
             F::MutualBlockOfDataAndDefinitions {
                 first_function: t.of_the_module(first_function),

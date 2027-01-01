@@ -24,21 +24,14 @@ def smallValid (x : BitVec 64) : Bool :=
 def round : List Point :=
   [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
 
-def rounds : Nat → List Point
-  | 0 => []
-  | n + 1 => round ++ rounds n
+abbrev rounds : Nat → List Point :=
+  Scheduler.rounds round
 
 private theorem round_count (g t : Nat) (hg : g < 3) (ht : t < 2) : round.count (g, t) = 1 := by
   obtain rfl | rfl | rfl : g = 0 ∨ g = 1 ∨ g = 2 := by omega
   all_goals
     obtain rfl | rfl : t = 0 ∨ t = 1 := by omega
   all_goals decide
-
-private theorem rounds_count (g t : Nat) (hg : g < 3) (ht : t < 2) (n : Nat) :
-    (rounds n).count (g, t) = n := by
-  induction n with
-  | zero => rfl
-  | succ n ih => simp [rounds, List.count_append, round_count g t hg ht, ih, Nat.add_comm]
 
 private theorem small_fits (r n c : BitVec 32) (hr : r.toNat ≤ 3) (hn : n.toNat ≤ 4) (hc : c.toNat ≤ 4) :
     Fits (small r n c) smallValid := by
@@ -109,8 +102,8 @@ private theorem small_runs (r n c : BitVec 32) (hr : r.toNat ≤ 3) (hn : n.toNa
     matmul_any (small r n c) smallMemory smallValid (small_fits r n c hr hn hc) (rounds 150)
   refine ⟨final, events, run, free, fun row col h h' => (finish ?_).2 row col ⟨h, h'⟩⟩
   intro p grid
-  rw [rounds_count p.1 p.2 grid.1 grid.2]
-  exact enough p.1 grid.1 p.2 grid.2
+  have one : round.count p = 1 := round_count p.1 p.2 grid.1 grid.2
+  simpa only [rounds, Scheduler.rounds_count round p one] using enough p.1 grid.1 p.2 grid.2
 
 example := small_runs 2 3 4 (by decide) (by decide) (by decide) (by decide)
 example := small_runs 3 2 3 (by decide) (by decide) (by decide) (by decide)

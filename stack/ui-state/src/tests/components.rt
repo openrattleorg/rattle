@@ -218,21 +218,24 @@ fn finding_many_keyed_children_again_costs_about_as_much_as_making_them() {
     fn rows(order: &Vec<usize>, cx: &mut Scope) -> Element {
         tag("ul", order.iter().map(|at| cx.child(Some(&at.to_string()), row, *at)).collect())
     }
-    let mut order: Vec<usize> = (0..3000).collect();
+    let mut order: Vec<usize> = (0..8000).collect();
     let time = |tree: &mut Tree, order: &Vec<usize>| {
         let started = std::time::Instant::now();
         let rendered = tree.render(rows, order.clone());
-        assert_eq!((tree.len(), rendered.dropped.len()), (3001, 0));
+        assert_eq!((tree.len(), rendered.dropped.len()), (8001, 0));
         started.elapsed()
     };
-    // Three tries, for a machine with other work.
-    let quick = (0..3).any(|_| {
+    // The best of five tries each, so that a pause of a busy machine in
+    // either of the two neither hides nor makes a difference.
+    let tries = (0..5).map(|_| {
         let mut tree = Tree::new();
         let made = time(&mut tree, &order);
         order.reverse();
-        time(&mut tree, &order) < 10 * made
+        (made, time(&mut tree, &order))
     });
-    assert!(quick, "each row is looked for among all the others");
+    let (made, found): (Vec<_>, Vec<_>) = tries.unzip();
+    let (made, found) = (made.into_iter().min().unwrap(), found.into_iter().min().unwrap());
+    assert!(found < 10 * made, "each row is looked for among all the others: {found:?} after {made:?}");
 }
 
 #[test]

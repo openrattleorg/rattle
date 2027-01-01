@@ -1,0 +1,103 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Ordered parallel operations on a borrowed slice.
+
+use std::lang::rust::native::sync::Mutex;
+use std::ops::Range;
+use std::thread;
+
+/// The most workers to start and the number of input items to take at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parallel {
+    workers: usize,
+    chunk_size: usize,
+}
+
+impl Parallel {
+    /// Both sizes must be nonzero. A call never starts more workers than it has chunks.
+    pub fn new(workers: usize, chunk_size: usize) -> Option<Parallel> {
+        if workers == 0 || chunk_size == 0 {
+            return None;
+        }
+        Some(Parallel { workers, chunk_size })
+    }
+
+    /// Apply `f` to the items and return the results in input order. Calls to `f` may overlap.
+    pub fn map<T: Sync, U: Send, F: Fn(&T) -> U + Sync>(&self, items: &[T], f: F) -> Vec<U> {
+        self.collect(items, &|chunk: &[T]| chunk.iter().map(&f).collect())
+    }
+
+    /// Keep a copy of each item that `keep` accepts, in input order.
+    pub fn filter<T: Clone + Send + Sync, F: Fn(&T) -> bool + Sync>(&self, items: &[T], keep: F) -> Vec<T> {
+        self.collect(items, &|chunk: &[T]| chunk.iter().filter(|item: &&T| keep(*item)).cloned().collect())
+    }
+
+    /// Run `work` on the chunks and collect its results in slice order.
+    fn collect<T: Sync, U: Send, F: Fn(&[T]) -> Vec<U> + Sync>(&self, items: &[T], work: &F) -> Vec<U> {
+        let count = items.len().div_ceil(self.chunk_size);
+        if count == 0 {
+            return Vec::new();
+        }
+        let workers = self.workers.min(count);
+        if workers == 1 {
+            return work(items);
+        }
+
+        // Give each worker a consecutive span, sharing out any extra chunks first.
+        let each = count / workers;
+        let extra = count % workers;
+        let queues: Vec<_> = (0..workers).map(|worker| {
+            let start = worker * each + worker.min(extra);
+            let end = start + each + usize::from(worker < extra);
+            Mutex::new(start..end)
+        }).collect();
+        let chunk_size = self.chunk_size;
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let queues = &queues;
+            for worker in 0..workers {
+                handles.push(scope.spawn(move || {
+                    let mut parts = Vec::new();
+                    while let Some(index) = take(queues, worker) {
+                        let start = index * chunk_size;
+                        let len = chunk_size.min(items.len() - start);
+                        parts.push((index, work(&items[start..start + len])));
+                    }
+                    parts
+                }));
+            }
+
+            let mut ordered: Vec<Option<Vec<U>>> = (0..count).map(|_| None).collect();
+            for handle in handles {
+                for (index, part) in handle.join().expect("a parallel worker panicked") {
+                    ordered[index] = Some(part);
+                }
+            }
+            let mut output = Vec::new();
+            for part in ordered {
+                output.extend(part.expect("each chunk was taken once"));
+            }
+            output
+        })
+    }
+}
+
+/// Take the next index from this worker's range, or the last from a peer's range.
+/// No two queues are locked at once, and no lock is held while a callback runs.
+fn take(queues: &[Mutex<Range<usize>>], worker: usize) -> Option<usize> {
+    if let Some(index) = queues[worker].lock().next() {
+        return Some(index);
+    }
+    for queue in queues[worker + 1..].iter().chain(queues[..worker].iter()) {
+        if let Some(index) = queue.lock().next_back() {
+            return Some(index);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

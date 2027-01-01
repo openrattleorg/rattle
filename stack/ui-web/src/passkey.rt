@@ -1,0 +1,115 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Add a passkey and sign in with one, over `script`. Issue #1415.
+//!
+//! Owns: the snippet that asks the app's server for a challenge, hands it to
+//! the browser's passkey functions and sends their answer back, and reading
+//! what became of it.
+//! Never absorbs: the server's side, which is `passkeys` (and the checks,
+//! which are `auth::passkey`), or the channel rules, which stay `script`'s.
+//!
+//! The properties it keeps, tested in `tests/passkey.rt`: an address is written as JSON, so none adds
+//! code to the snippet, and nothing secret passes through it: the private key
+//! never leaves the device.
+
+use crate::js::Answer;
+use crate::script::{ScriptError, run};
+use json::{Value, encode};
+
+/// What became of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The server took it. This is the text it answered.
+    Done(String),
+    /// The person closed the browser's window or took too long, or has no
+    /// passkey for this site: browsers do not say which.
+    Dismissed,
+    /// This device has a passkey for the account already.
+    Exists,
+    /// This browser has no passkeys, or the page is not on https.
+    Unsupported,
+    /// The server answered one of the two requests with this status.
+    Refused(u16),
+    /// It could not be done, with the browser's reason: no connection, or a
+    /// page on another domain than the passkeys are for.
+    Failed(String),
+}
+
+impl Outcome {
+    /// Reads the detail of a custom event on the channel. `None` when it is
+    /// not one that `register` or `sign_in` sends.
+    pub fn read(detail: &str) -> Option<Outcome> {
+        let value = match Answer::read(detail)? {
+            Answer::Message(_) => return None,
+            Answer::Done(value) => value,
+            Answer::Failed(why) => return Some(Outcome::Failed(why)),
+        };
+        if let Some(text) = value.get("done") {
+            return Some(Outcome::Done(text.as_str()?.to_owned()));
+        }
+        if let Some(Value::Number(status)) = value.get("refused") {
+            return (100..=999).find(|s| f64::from(*s) == *status).map(Outcome::Refused);
+        }
+        match value.as_str()? {
+            "dismissed" => Some(Outcome::Dismissed),
+            "exists" => Some(Outcome::Exists),
+            "unsupported" => Some(Outcome::Unsupported),
+            _ => None,
+        }
+    }
+}
+
+/// The snippet both send. `ask` calls the browser with the server's
+/// `options`, and `answer` lists what it gives back.
+pub(crate) fn snippet(start: &str, finish: &str, ask: &str, answer: &str) -> String {
+    let address = |url: &str| encode(&Value::String(url.to_owned()));
+    format!(
+        "if (!window.PublicKeyCredential || !navigator.credentials) return \"unsupported\";
+const start = {};
+const finish = {};
+const bytes = text => Uint8Array.from(atob(text.replace(/-/g, \"+\").replace(/_/g, \"/\")), c => c.charCodeAt(0));
+const text = buffer => btoa(Array.from(new Uint8Array(buffer), b => String.fromCharCode(b)).join(\"\"))
+    .replace(/\\+/g, \"-\").replace(/\\//g, \"_\").replace(/=/g, \"\");
+const signal = channel.signal;
+const begun = await fetch(start, {{method: \"POST\", signal}});
+if (!begun.ok) return {{refused: begun.status}};
+const options = await begun.json();
+options.challenge = bytes(options.challenge);
+let made;
+try {{
+    {ask}
+}} catch (error) {{
+    if (error.name === \"NotAllowedError\") return \"dismissed\";
+    if (error.name === \"InvalidStateError\") return \"exists\";
+    throw error;
+}}
+const response = {{}};
+for (const name of {answer}) if (made.response[name]) response[name] = text(made.response[name]);
+const body = JSON.stringify({{type: made.type, id: made.id, rawId: text(made.rawId), response}});
+const ended = await fetch(finish, {{method: \"POST\", headers: {{\"Content-Type\": \"application/json\"}}, body, signal}});
+return ended.ok ? {{done: await ended.text()}} : {{refused: ended.status}};",
+        address(start),
+        address(finish)
+    )
+}
+
+/// Adds a passkey to the account that is signed in, once this event is
+/// handled; call it from a click. `start` and `finish` are the addresses of
+/// the app's two routes, on the page's own site. The `Outcome` comes back on
+/// `channel`.
+pub fn register(channel: &str, start: &str, finish: &str) -> Result<(), ScriptError> {
+    let ask = "options.user.id = bytes(options.user.id);
+    for (const known of options.excludeCredentials ?? []) known.id = bytes(known.id);
+    made = await navigator.credentials.create({publicKey: options, signal});";
+    run(channel, &snippet(start, finish, ask, r#"["clientDataJSON", "attestationObject"]"#))
+}
+
+/// Signs in with a passkey that the person picks, without asking for a name;
+/// otherwise like `register`.
+pub fn sign_in(channel: &str, start: &str, finish: &str) -> Result<(), ScriptError> {
+    let ask = "made = await navigator.credentials.get({publicKey: options, signal});";
+    run(channel, &snippet(start, finish, ask, r#"["clientDataJSON", "authenticatorData", "signature", "userHandle"]"#))
+}

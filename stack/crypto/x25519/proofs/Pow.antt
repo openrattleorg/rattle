@@ -1,0 +1,61 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Powers modulo a number. The modulus and the base stay variables, so that no power is ever worked out.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from native.Nat use mod-mod, mul-mod, pow-add, pow-suc, pow-zero, two-pow-succ
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub pow-mod : (a m n : ℕ) → (a % m) ^ n % m ≡ a ^ n % m
+pow-mod a m zero = ap (λ v. v % m) (pow-zero (a % m) ∙ sym (pow-zero a))
+pow-mod a m (suc n) =
+    ap (λ v. v % m) (pow-suc (a % m) n)
+    ∙ mul-mod ((a % m) ^ n) (a % m) m
+    ∙ ap (λ v. v * (a % m % m) % m) (pow-mod a m n)
+    ∙ ap (λ v. a ^ n % m * v % m) (mod-mod a m)
+    ∙ sym (mul-mod (a ^ n) a m)
+    ∙ ap (λ v. v % m) (sym (pow-suc a n))
+
+pub pow-pow : (x i k : ℕ) → (x ^ i) ^ k ≡ x ^ (i * k)
+pow-pow x i zero =
+    let none : i * 0 ≡ 0 = omega in
+    pow-zero (x ^ i) ∙ sym (ap (λ e. x ^ e) none ∙ pow-zero x)
+pow-pow x i (suc k) =
+    let more : i * suc k ≡ i * k + i = grind in
+    pow-suc (x ^ i) k
+    ∙ ap (λ v. v * x ^ i) (pow-pow x i k)
+    ∙ sym (ap (λ e. x ^ e) more ∙ pow-add x (i * k) i)
+
+-- A product of two powers of x.
+pub times : (r a b x i j m : ℕ) → r % m ≡ a * b % m → a % m ≡ x ^ i % m → b % m ≡ x ^ j % m
+    → r % m ≡ x ^ (i + j) % m
+times r a b x i j m is left right =
+    is
+    ∙ mul-mod a b m
+    ∙ ap (λ v. v * (b % m) % m) left
+    ∙ ap (λ v. x ^ i % m * v % m) right
+    ∙ sym (mul-mod (x ^ i) (x ^ j) m)
+    ∙ ap (λ v. v % m) (sym (pow-add x i j))
+
+-- A power of a power of x.
+pub raised : (r a x i k m : ℕ) → r % m ≡ a ^ k % m → a % m ≡ x ^ i % m → r % m ≡ x ^ (i * k) % m
+raised r a x i k m is base =
+    is
+    ∙ sym (pow-mod a m k)
+    ∙ ap (λ v. v ^ k % m) base
+    ∙ pow-mod (x ^ i) m k
+    ∙ ap (λ v. v % m) (pow-pow x i k)
+
+-- One more squaring: from x^(2^i) to x^(2^(i+1)).
+pub doubled : (r h x i next m : ℕ) → next ≡ i + 1 → r % m ≡ h * h % m → h % m ≡ x ^ (2 ^ i) % m
+    → r % m ≡ x ^ (2 ^ next) % m
+doubled r h x i next m step is before =
+    let succ : next ≡ suc i = omega step in
+    let two : 2 ^ next ≡ 2 ^ i + 2 ^ i = ap (λ n. 2 ^ n) succ ∙ two-pow-succ i in
+    times r h h x (2 ^ i) (2 ^ i) m is before before ∙ ap (λ e. x ^ e % m) (sym two)
+
+pub pow-one : (x : ℕ) → x ^ 1 ≡ x
+pow-one x =
+    let done : 1 * x ≡ x = omega in
+    pow-suc x 0 ∙ ap (λ v. v * x) (pow-zero x) ∙ done

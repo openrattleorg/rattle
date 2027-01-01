@@ -79,16 +79,18 @@ aligned addr = eqb (addr % 4) 0
 abbrev pub accessible : (ℕ → Bool) → ℕ → Bool
 accessible valid addr = cond (valid addr) (aligned addr) false
 
-abbrev pub tick : {F : Type 0}
+-- The executor takes the listing and private byte count from the caller.
+abbrev pub tick-with : {F : Type 0}
     → Floats F
     → List Instr
+    → ℕ
     → Env
     → (ℕ → Bool)
     → Thread F
     → Mem F
     → Option (Thread F × Mem F × Option Access)
-tick floats code env valid t m =
-    cond t.halted (some (t, m, none)) (elim (action floats code values-bytes env t) [
+tick-with floats code bytes env valid t m =
+    cond t.halted (some (t, m, none)) (elim (action floats code bytes env t) [
       | some (next s) ↦ some (s, m, none)
       | some (load x k) ↦
           cond (accessible valid x) (some (k (m x), m, some (record { cell = x; write = false })))
@@ -99,6 +101,52 @@ tick floats code env valid t m =
       | none ↦ none
     ])
 
+abbrev pub turn-with : {F : Type 0}
+    → Floats F
+    → List Instr
+    → ℕ
+    → (Point → ℕ)
+    → (Point → Env)
+    → (ℕ → Bool)
+    → Point
+    → Config F
+    → Option (Config F)
+turn-with floats code bytes thread-index env valid q s =
+    let i = thread-index q in
+    elim (tick-with floats code bytes (env q) valid (s.locals i) s.mem) [
+      | none ↦ none
+      | some r ↦
+          some
+            (record { locals = set s.locals i r.0; mem = r.1; events = log-access i r.2 s.events })
+    ]
+
+abbrev pub run-with : {F : Type 0}
+    → Floats F
+    → List Instr
+    → ℕ
+    → (Point → ℕ)
+    → (Point → Env)
+    → (ℕ → Bool)
+    → List Point
+    → Config F
+    → Option (Config F)
+run-with floats code bytes thread-index env valid [] s = some s
+run-with floats code bytes thread-index env valid (q ∷ rest) s =
+    elim (turn-with floats code bytes thread-index env valid q s) [
+      | none ↦ none
+      | some updated ↦ run-with floats code bytes thread-index env valid rest updated
+    ]
+
+abbrev pub tick : {F : Type 0}
+    → Floats F
+    → List Instr
+    → Env
+    → (ℕ → Bool)
+    → Thread F
+    → Mem F
+    → Option (Thread F × Mem F × Option Access)
+tick floats code env valid t m = tick-with floats code values-bytes env valid t m
+
 abbrev pub turn : {F : Type 0}
     → Floats F
     → List Instr
@@ -108,13 +156,7 @@ abbrev pub turn : {F : Type 0}
     → Config F
     → Option (Config F)
 turn floats code l valid q s =
-    let i = index l q in
-    elim (tick floats code (environment l q) valid (s.locals i) s.mem) [
-      | none ↦ none
-      | some r ↦
-          some
-            (record { locals = set s.locals i r.0; mem = r.1; events = log-access i r.2 s.events })
-    ]
+    turn-with floats code values-bytes (index l) (environment l) valid q s
 
 abbrev pub run : {F : Type 0}
     → Floats F
@@ -124,8 +166,5 @@ abbrev pub run : {F : Type 0}
     → List Point
     → Config F
     → Option (Config F)
-run floats code l valid [] s = some s
-run floats code l valid (q ∷ rest) s = elim (turn floats code l valid q s) [
-  | none ↦ none
-  | some updated ↦ run floats code l valid rest updated
-]
+run floats code l valid order s =
+    run-with floats code values-bytes (index l) (environment l) valid order s

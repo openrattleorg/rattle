@@ -79,14 +79,16 @@ impl Offscreen {
             return false;
         }
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.is_open() && !done() && Instant::now() < deadline {
+        while self.is_open() {
+            if done() { return true; }
+            if Instant::now() >= deadline { break; }
             // SAFETY: this is the GTK thread. NULL selects its default context, and 0 polls once.
             if unsafe { (self.run.api.iterate)(null_mut(), 0) } == 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
             resume_panic(&self.run);
         }
-        self.is_open() && done()
+        false
     }
 
     /// Requests a WebKit snapshot for the given window and waits for its converted pixels.
@@ -257,14 +259,30 @@ pub(super) mod test_support {
         FREED.with_borrow(|freed| assert_eq!(freed.as_slice(), &[42]));
     }
 
+    /// Makes a picture of one pixel for the run, with no native view behind it.
+    fn offscreen(run: Running) -> Offscreen {
+        Offscreen { _active: super::super::Active, run: Rc::new(run), window: 1, size: (1, 1), down: None, focused: false }
+    }
+
+    /// A wait ends with the first answer that is true, and doesn't ask again.
+    pub(crate) fn check_wait() {
+        let view = offscreen(test_run(Api::stub(), vec![shown(1, 10)], Idle::default()));
+        let ready = Cell::new(true);
+        assert!(view.wait(&|| ready.replace(false)));
+        view.run.stopping.set(true);
+        assert!(!view.wait(&|| true), "a view that is gone has nothing to wait for");
+    }
+
     /// The host keeps the first view even if it has other windows to choose from.
     pub(crate) fn check_initial_window() {
         let first = shown(1, 10);
         let second = shown(2, 20);
-        let run = test_run(Api::stub(), vec![first, second], Idle::default());
+        let mut run = test_run(Api::stub(), vec![first, second], Idle::default());
+        run.offscreen = true;
         run.first_view.set(Some(first.number));
         assert_eq!(initial_window(&run), Ok(first.number));
         run.windows.borrow_mut().remove(0);
         assert_eq!(initial_window(&run), Err(Error::NoPicture));
+        assert!(!run.can_open(first.number) && !run.can_open(second.number) && run.can_open(3));
     }
 }

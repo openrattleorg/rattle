@@ -11,6 +11,7 @@
 //! them; contracts come when a file is renamed to `.rt`.
 
 pub mod action;
+pub mod app_links;
 pub mod boundary;
 pub mod components;
 pub mod context;

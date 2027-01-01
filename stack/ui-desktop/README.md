@@ -142,12 +142,14 @@ answer comes later, as an event with the name you give, on the app's root elemen
 Nothing is opened, read or written: the app does that with the path. The answer goes to the window
 whose app asked. A panel closes without an answer when that window's page starts again or the window closes.
 A panel made for a `visible(false)` window is cancelled without appearing.
+GTK's chooser also takes a typed name. If that file isn't there, or has none of the endings of an `OpenFile`, the panel
+counts as cancelled.
 
 | What is there | What is not |
 |---|---|
 | The panels for files | A first folder, files and folders in one panel, a file input in the page on macOS |
 | The Dock label; how the camera and the microphone stand, and asking for them | Taking a picture or a sound, location, Bluetooth, notifications |
-| macOS | iOS and Android, Windows and Linux: every permission is `Unsupported` |
+| macOS authorization and [Linux app-document requests](#on-linux) | iOS, Android and Windows permissions |
 | A plugin's `NEEDS`, checked when it is called | Copying `NEEDS` into `app.json` by itself: you write the reason there |
 
 ## Work that takes a while, and calls to a server
@@ -403,14 +405,20 @@ While waiting for WebKit, they dispatch events from the main GLib context, inclu
 Their document uses a light CSS color scheme. WebKitGTK still supplies the system value to
 `prefers-color-scheme` media queries.
 
-These desktop features are still pending on Linux:
+For a visible GTK window with `Config::on_media_request`, the app's document can call `getUserMedia` for the
+camera, microphone or both. The Rust handler receives the window and one `native::MediaRequest`. Ask the user,
+then consume the request with `allow()` or `refuse()`. Dropping the request, leaving it unanswered for 30 seconds,
+closing or reloading the window, and quitting the app all refuse it. `native::access` reports the latest answer in
+this window's document. A window without a handler refuses document capture. `native::access` returns
+`Unsupported` there and in pictures and offscreen apps.
 
-- Camera and microphone permissions return `Unsupported`.
-- The tray stays out of the Linux backend. GTK 3's status icon API depends on an X11 tray protocol, and
-  Wayland desktops differ in how they host status items. The Dock badge is a macOS feature.
+The Xvfb fixture uses WebKitGTK mock devices. Physical camera and microphone access, device discovery and system
+policy need a machine with the corresponding devices. The tray stays out of the Linux backend. GTK 3's status icon
+API depends on an X11 tray protocol, and Wayland desktops differ in how they host status items. The Dock badge is a
+macOS feature.
 
 The feature report runs the Linux fixtures under Xvfb and Openbox. On Ubuntu or Debian, install
-`libwebkit2gtk-4.1-0 xvfb xauth xdotool x11-utils openbox dbus-daemon gcc`.
+`libwebkit2gtk-4.1-0 xvfb xauth xdotool x11-utils openbox dbus-daemon gcc gstreamer1.0-plugins-base gstreamer1.0-plugins-good`.
 The test builds the examples with the stack's Rattle compiler and uses `cc` for the hosted image.
 The report goes to stdout and failure details go to stderr.
 
@@ -447,10 +455,10 @@ under Docker's default policy, Bubblewrap could not create the namespace needed 
 | Minimize | works |
 | Page zoom | works |
 | App-requested window close | works |
-| Camera access | refused |
-| Microphone access | refused |
 | Dock badge | not on this system |
 | Global shortcuts | works |
+| Camera access | works |
+| Microphone access | works |
 | Open file panel | works |
 | Save file panel | works |
 | Choose folder panel | works |

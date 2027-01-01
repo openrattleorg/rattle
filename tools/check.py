@@ -56,7 +56,7 @@ END, NAMED = 40, 30
 # (stack/controls.py says on the lines after its FAIL what went wrong, and what the tests that failed said)
 NAMES_A_FAILURE = re.compile(r"(FAIL|ERROR|FAILED|MISSED)\b|error(\[\w+\])?:|test .* \.\.\. FAILED$"
                              r"|\s+(errored|undetected): |\S+ said:$|thread '.*' .*panicked at ")
-SHELL_SHEBANG = re.compile(rb"^#![ \t]*(?:/bin/|/usr/bin/env[ \t]+)(bash|sh)(?=[ \t\r]|$)")
+SHELL_SHEBANG = re.compile(rb"^#![ \t]*(?:(?:/usr|/usr/local)?/bin/|/usr/bin/env[ \t]+(?:-S[ \t]*)?)(bash|sh)(?=[ \t\r]|$)")
 
 
 class Step:
@@ -313,6 +313,9 @@ def main(argv):
     ap.add_argument("--merge-of", metavar="COMMIT", help="HEAD is this commit (its full id) merged with main; name it in the result")
     args = ap.parse_args(argv)
     if args.shell_syntax:
+        if args.list:
+            print("shell syntax")
+            return 0
         return check_shell_syntax(ROOT)
     if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
         print("check: commit your changes first; CI sees commits, not your working tree", file=sys.stderr)

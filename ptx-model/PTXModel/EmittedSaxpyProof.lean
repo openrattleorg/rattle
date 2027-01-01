@@ -46,8 +46,8 @@ theorem trace_past (l : Launch) (m : Global) (g t : Nat) (h : ((kernel l).index 
       k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 ∨ k = 11 ∨ k = 12 ∨ k
       = 13 ∨ k = 14 ∨ k = 15 ∨ k = 16 ∨ k = 17 ∨ k = 18 ∨ k = 19 ∨ k = 20 := by omega
   all_goals
-    simp [Elementwise.solo, Elementwise.soloStep, Elementwise.action, Elementwise.Fine, Elementwise.index, kernel,
-      code, exec, set, plus, isCell, valuesBytes, Launch.env, Env.special, Thread.start, element, h']
+    simp [Elementwise.solo, Scheduler.solo, Scheduler.soloStep, Elementwise.action, Elementwise.Fine, Elementwise.index,
+      kernel, code, exec, set, plus, isCell, valuesBytes, Launch.env, Env.special, Thread.start, element, h']
 
 set_option maxHeartbeats 40000000 in
 theorem trace_in (l : Launch) (m : Global) (g t : Nat) (h : ((kernel l).index g t).ult l.n = true) (k : Nat)
@@ -63,8 +63,8 @@ theorem trace_in (l : Launch) (m : Global) (g t : Nat) (h : ((kernel l).index g 
       ∨ k = 36 ∨ k = 37 ∨ k = 38 ∨ k = 39 ∨ k = 40 ∨ k = 41 ∨ k = 42 ∨ k = 43 ∨ k = 44 ∨ k = 45 ∨ k = 46 ∨ k
       = 47 ∨ k = 48 ∨ k = 49 ∨ k = 50 := by omega
   all_goals
-    simp [Elementwise.solo, Elementwise.soloStep, Elementwise.action, Elementwise.Fine, Elementwise.index, kernel,
-      code, exec, set, plus, number, isCell, valuesBytes, Launch.env, Env.special, Thread.start, element, h']
+    simp [Elementwise.solo, Scheduler.solo, Scheduler.soloStep, Elementwise.action, Elementwise.Fine, Elementwise.index,
+      kernel, code, exec, set, plus, number, isCell, valuesBytes, Launch.env, Env.special, Thread.start, element, h']
 
 theorem traces (l : Launch) : (kernel l).Traces := by
   intro m g t k hk

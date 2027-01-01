@@ -414,8 +414,12 @@ mod frames;
 #[cfg(not(target_arch = "wasm32"))]
 mod geo;
 mod js;
+mod media;
 mod notify;
+mod opened;
+mod passkey;
 mod print;
+mod safe_area;
 mod share;
 mod stream;
 mod typed;

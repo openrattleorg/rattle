@@ -4,6 +4,7 @@
 
 mod gtk;
 mod image;
+mod media_requests;
 mod native_menu;
 pub mod offscreen {
     pub use super::image::Offscreen;
@@ -44,6 +45,8 @@ struct Running {
     windows: RefCell<Vec<Shown>>,
     panels: RefCell<panel::Panels>,
     menus: RefCell<native_menu::Menus>,
+    media_requests: RefCell<media_requests::Requests>,
+    capture_origin: bool,
     shortcuts: RefCell<Option<shortcuts::Shortcuts>>,
     x11: bool,
     offscreen: bool,
@@ -64,6 +67,8 @@ struct Shown {
     visible: bool,
     loaded: bool,
     size: Option<(c_int, c_int)>,
+    /// The page size that the program asked for and GTK hasn't given yet.
+    asked_size: Option<(c_int, c_int)>,
     position: Option<(c_int, c_int)>,
 }
 
@@ -124,6 +129,17 @@ pub fn supports_shortcuts() -> bool {
     ACTIVE.with_borrow(|run| run.as_ref().is_some_and(|run| run.x11))
 }
 
+/// The last permission answer for the device in this window's current document.
+pub fn media_access(window: u64, camera: bool) -> Option<media::Access> {
+    let run = active()?;
+    media_requests::access(&run, window, camera)
+}
+
+/// Answers a pending request. An expired request or one from a closed or reloaded window has ended.
+pub fn answer_media(number: usize, allow: bool) -> bool {
+    active().is_some_and(|run| !run.stopping.get() && media_requests::answer(&run, number, allow))
+}
+
 /// Teardown also runs if Rust unwinds before the first GTK callback.
 struct Active;
 
@@ -137,6 +153,7 @@ impl Drop for Active {
                 unsafe { (run.api.source_remove)(source) };
             }
             run.shortcuts.borrow_mut().take();
+            media_requests::clear(&run);
             panel::clear(&run);
             let windows = run.windows.borrow().clone();
             for shown in windows {
@@ -193,17 +210,25 @@ fn start(app: &App<'_>, program: Box<dyn Program>, offscreen: bool) -> Result<(R
     } == 0 || std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() {
         return Err(Error::NoSandbox);
     }
+    let capture_origin = !offscreen && app.scheme == "app" && app.url == "app://localhost/";
     let run = Rc::new(Running {
         api, context, main_loop: MainLoop::new(api), url, follow: app.follow, program: RefCell::new(program),
         windows: RefCell::new(Vec::new()), panels: RefCell::default(), menus: RefCell::default(), x11: !offscreen && is_x11(api), offscreen, picture: Cell::new(None), first_view: Cell::new(None),
         shortcuts: RefCell::new(None),
+        media_requests: RefCell::default(), capture_origin,
         stopping: Cell::new(false), panic: Cell::new(None),
     });
     ACTIVE.set(Some(run.clone()));
     let guard = Active;
     *source() = Some(0);
     // SAFETY: the context is live, WebKit copies the scheme, and the callback uses no user data.
-    unsafe { (api.register_scheme)(ptr, scheme.as_ptr(), request::serve, null_mut(), None) };
+    unsafe {
+        (api.register_scheme)(ptr, scheme.as_ptr(), request::serve, null_mut(), None);
+        if capture_origin {
+            // This scheme only serves the in-process desktop app. No network schemes are changed.
+            (api.scheme_secure)((api.scheme_manager)(ptr), scheme.as_ptr());
+        }
+    }
     run.apply();
     Ok((run, guard))
 }
@@ -314,6 +339,12 @@ impl Running {
         self.windows.borrow().iter().find(|shown| shown.number == number).copied()
     }
 
+    /// Checks that no window has this number. Offscreen, the first one's isn't given again after it closed, because
+    /// the host knows that window by its number.
+    fn can_open(&self, number: u64) -> bool {
+        self.shown(number).is_none() && !(self.offscreen && self.first_view.get() == Some(number))
+    }
+
     /// The program's number for the window with this web view.
     fn number_for_view(&self, view: Ptr) -> Option<u64> {
         self.windows.borrow().iter().find(|shown| shown.view == view).map(|shown| shown.number)
@@ -355,7 +386,7 @@ impl Running {
                 continue;
             }
             if let Act::Open(config) = action {
-                if self.shown(number).is_none() {
+                if self.can_open(number) {
                     if self.offscreen && self.first_view.get().is_none() {
                         self.first_view.set(Some(number));
                     }
@@ -423,7 +454,7 @@ impl Running {
             };
             let shown = Shown {
                 number, window, view, layout, accelerators, visible: config.visible && !self.offscreen, loaded: false,
-                size: None, position: None,
+                size: None, asked_size: None, position: None,
             };
             self.windows.borrow_mut().push(shown);
             if self.offscreen {
@@ -452,6 +483,7 @@ impl Running {
                     transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, Callback>(moved), null_mut(), None, 0);
             }
             request::connect_policy(api, view);
+            media_requests::connect(self, number, view, shown.visible);
             if self.offscreen {
                 // GtkOffscreenWindow is a GtkBin. Its child requests the snapshot size.
                 (api.add)(window, view);
@@ -487,6 +519,8 @@ impl Running {
 
     /// Tells a page which color scheme the program chose, or that the system's counts again.
     fn appearance(&self, shown: Shown, dark: Option<bool>) {
+        // Off the screen, a page is light unless the program says otherwise, whatever the system is.
+        let dark = if self.offscreen { dark.or(Some(false)) } else { dark };
         // A change also stores the value, for a page that loads now and has yet to read it.
         let (startup, change) = match dark {
             Some(true) => (Some(c"globalThis.__appAppearance = 'dark'"),
@@ -522,7 +556,11 @@ impl Running {
         unsafe {
             match action {
                 Act::Size(width, height) if !self.offscreen => {
-                    (api.window_resize)(window, side(*width), side(*height) + native_menu::height(self, shown.number));
+                    let size = (side(*width), side(*height));
+                    if let Some(shown) = self.windows.borrow_mut().iter_mut().find(|other| other.number == shown.number) {
+                        shown.asked_size = Some(size);
+                    }
+                    (api.window_resize)(window, size.0, size.1 + native_menu::height(self, shown.number));
                 }
                 Act::Position(x, y) if self.x11 && x.is_finite() && y.is_finite() => {
                     let (left, top) = primary_origin(api);
@@ -542,6 +580,7 @@ impl Running {
 
     fn close(&self, window: Ptr) {
         if let Some(number) = self.number_for_window(window) {
+            media_requests::cancel(self, number, true);
             panel::dismiss_now(self, number);
             native_menu::closed(self, number);
             // SAFETY: the window has a live record. GTK's destroy signal removes that record.
@@ -579,6 +618,7 @@ unsafe extern "C" fn closed(window: Ptr, _: Ptr) {
     if let Some(run) = active() {
         if let Some(number) = run.number_for_window(window) {
             run.windows.borrow_mut().retain(|shown| shown.window != window);
+            media_requests::cancel(&run, number, true);
             shortcuts::closed(&run, number);
             panel::dismiss(number);
             native_menu::closed(&run, number);
@@ -600,6 +640,7 @@ unsafe extern "C" fn resized(view: Ptr, _: Ptr, _: Ptr) {
     let changed = {
         let mut windows = run.windows.borrow_mut();
         let Some(shown) = windows.iter_mut().find(|shown| shown.view == view) else { return };
+        shown.asked_size = None;
         (shown.size.replace(size) != Some(size)).then_some((shown.number, size))
     };
     if let Some((number, (width, height))) = changed {

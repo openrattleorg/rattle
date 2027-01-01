@@ -67,6 +67,13 @@ class ProvedTextTests(unittest.TestCase):
     def test_the_same_text_passes(self):
         self.assertEqual(self.wrong(SHIPPED), [None])
 
+    def test_the_shipped_function_may_be_private_to_its_crate(self):
+        self.assertEqual(self.wrong(SHIPPED.replace("pub fn", "pub(crate) fn")), [None])
+        self.assertIn("a.rs:3: differs", str(self.wrong(SHIPPED.replace("pub fn", "fn"))))
+        # (only where the line begins with it, not in a text that the program holds)
+        self.assertEqual([P.declared(line) for line in ("pub(crate) fn f() {", '    "pub(crate) fn f"')],
+                         ["pub fn f() {", '    "pub(crate) fn f"'])
+
     def test_a_changed_line_is_named(self):
         self.assertIn("a.rs:5: differs", str(self.wrong(SHIPPED.replace("    x + x", "    x * 2"))))
 

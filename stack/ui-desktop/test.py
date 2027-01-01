@@ -223,6 +223,44 @@ void *dlopen(const char *name, int flags) {
 """
 
 
+# This fixture uses the exact runtime libraries, so it can run without GTK development headers.
+MOCK_MEDIA_DEVICES = """
+#include <assert.h>
+#include <stddef.h>
+
+typedef struct GValue GValue;
+typedef int (*EmissionHook)(void *, unsigned, const GValue *, void *);
+
+extern unsigned long webkit_web_view_get_type(void);
+extern void *webkit_web_view_get_settings(void *view);
+extern void webkit_settings_set_enable_mock_capture_devices(void *settings, int enabled);
+extern void *g_type_class_ref(unsigned long type);
+extern void g_type_class_unref(void *type_class);
+extern unsigned g_signal_lookup(const char *name, unsigned long type);
+extern unsigned long g_signal_add_emission_hook(unsigned signal, unsigned detail, EmissionHook hook,
+                                                void *data, void (*destroy)(void *));
+extern void *g_value_get_object(const GValue *value);
+
+static int loaded(void *hint, unsigned count, const GValue *arguments, void *data) {
+    (void)hint;
+    (void)data;
+    assert(count == 2);
+    void *view = g_value_get_object(arguments);
+    webkit_settings_set_enable_mock_capture_devices(webkit_web_view_get_settings(view), 1);
+    return 1;
+}
+
+__attribute__((constructor)) static void install(void) {
+    unsigned long view = webkit_web_view_get_type();
+    void *type_class = g_type_class_ref(view);
+    unsigned signal = g_signal_lookup("load-changed", view);
+    assert(signal != 0);
+    assert(g_signal_add_emission_hook(signal, 0, loaded, NULL, NULL) != 0);
+    g_type_class_unref(type_class);
+}
+"""
+
+
 def build_linux(work):
     examples = {
         "counter": HERE / "examples/counter.rt",
@@ -266,7 +304,9 @@ def x11_click(wid, x, y, bar):
 
 @contextmanager
 def openbox():
-    with subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as manager:
+    # The one before may still hold the screen for a moment after it ended, and then this one waits for it.
+    with subprocess.Popen(["openbox", "--replace"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                          text=True) as manager:
         try:
             # A window that opens before Openbox manages the screen may stay unmapped, and xdotool waits for it in vain.
             deadline = time.monotonic() + TIMEOUT
@@ -285,9 +325,9 @@ def openbox():
 
 
 @contextmanager
-def linux_app(args, env):
+def linux_app(args, env, folder=None):
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          env=env, text=True) as process:
+                          env=env, cwd=folder, text=True) as process:
         try:
             yield process
         finally:
@@ -299,8 +339,8 @@ def linux_app(args, env):
                     print(stdout + stderr, end="")
 
 
-def finished(process, expected):
-    stdout, stderr = process.communicate(timeout=TIMEOUT)
+def finished(process, expected, timeout=TIMEOUT):
+    stdout, stderr = process.communicate(timeout=timeout)
     assert process.returncode == 0 and stdout.splitlines() == expected, (process.returncode, stdout, stderr)
 
 
@@ -558,9 +598,31 @@ def script_alert(work, env):
     print("app quit while a WebKit script alert covered the page")
 
 
+def type_name(name, title):
+    # A chooser that is still reading its folder can lose the letters. Without an answer, type the whole name again in
+    # place of what is there. Each answer gives the window another title than the one before.
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        xdo("key", "ctrl+a")
+        xdo("type", "--delay", "40", name)
+        time.sleep(0.3)
+        xdo("key", "Return")
+        for _ in range(60):
+            found = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^" + re.escape(title) + "$"],
+                                   capture_output=True, text=True, timeout=TIMEOUT)
+            if found.returncode == 0:
+                return
+            time.sleep(0.05)
+    raise AssertionError(f"typing {name} gave no window titled {title!r}")
+
+
 def native_panels(work, env):
     dialogs(work, env)
-    with openbox(), linux_app([work / "check_linux", "--panels"], env) as process:
+    # The save panel starts here, so no file of an earlier run can bring up the question about overwriting.
+    saves = work / "saves"
+    saves.mkdir()
+    with openbox(), linux_app([work / "check_linux", "--panels"], {**env, "HOME": str(saves)}, saves) as process:
         owner = x11_window("Linux panels ready")
         bar = window_bar(owner, 210)
         for title, y in (("Open review file", 22), ("Save review file", 57), ("Choose review folder", 92)):
@@ -570,6 +632,17 @@ def native_panels(work, env):
             xdo("windowactivate", "--sync", chooser)
             xdo("key", "Escape")
             assert x11_window(f"Canceled {title}") == owner
+        # GTK's own chooser takes each of these names. Only the second is a file that the program asked for.
+        for name in ("note.txt", "note.png"):
+            (work / name).touch()
+        for name, title in (("missing.txt", "Canceled Open review file"), ("note.txt", "Linux panels opened"),
+                            ("note.png", "Canceled Open review file")):
+            xdo("windowactivate", "--sync", owner)
+            x11_click(owner, 60, 22, bar)
+            chooser = x11_window("Open review file")
+            xdo("windowactivate", "--sync", chooser)
+            type_name(str(work / name), title)
+            assert x11_window(title) == owner
         x11_click(owner, 60, 57, bar)
         chooser = x11_window("Save review file")
         xdo("windowactivate", "--sync", chooser)
@@ -577,8 +650,9 @@ def native_panels(work, env):
         assert x11_window("Linux panels saved") == owner
         xdo("windowactivate", "--sync", owner)
         xdo("key", "Alt+F4")
-        finished(process, ["picked canceled", "saved canceled", "folder canceled", "saved report.csv.txt", "panel run returned"])
-    print("GTK native file panels reported Escape and accepted the save suggestion with its allowed ending")
+        finished(process, ["picked canceled", "saved canceled", "folder canceled", "picked canceled", "opened note.txt",
+                           "picked canceled", "saved report.csv.txt", "panel run returned"])
+    print("GTK native file panels reported Escape, opened only an existing file with the allowed ending, and accepted the save suggestion")
 
 
 def mapped_x11_menu():
@@ -732,15 +806,19 @@ def global_shortcuts(work, env):
             send(target, "q")
             finished(other, ["shortcut run returned"])
     with openbox(), linux_app([*command, "--queue"], env) as owner:
-        def says(line):
+        def says(line, late=None):
             # Two lines can come at once. Take no more than one from the pipe, so that select still sees the other.
-            said = b""
-            while not said.endswith(b"\n"):
-                readable, _, _ = select.select([owner.stdout], [], [], TIMEOUT)
-                assert readable, f"the shortcut queue fixture did not say {line!r}"
-                byte = os.read(owner.stdout.fileno(), 1)
-                assert byte, f"the shortcut queue fixture ended before {line!r}"
-                said += byte
+            # Any number of `late` lines may come first.
+            while True:
+                said = b""
+                while not said.endswith(b"\n"):
+                    readable, _, _ = select.select([owner.stdout], [], [], TIMEOUT)
+                    assert readable, f"the shortcut queue fixture did not say {line!r}"
+                    byte = os.read(owner.stdout.fileno(), 1)
+                    assert byte, f"the shortcut queue fixture ended before {line!r}"
+                    said += byte
+                if said.decode() != f"{late}\n":
+                    break
             assert said.decode() == line + "\n", (said, line)
 
         def repeats():
@@ -759,27 +837,61 @@ def global_shortcuts(work, env):
         answer("replace")
         says("shortcut 2 delivered")
         says("press and hold")
-        xdo("keydown", "ctrl", "keydown", "shift", "keydown", "F9")
-        answer("held")
-        says("shortcut reassigned")
-        # The key repeats well within this time, and none of that is for the shortcut that has the chord now.
-        readable, _, _ = select.select([owner.stdout], [], [], 2)
-        assert not readable, owner.stdout.readline()
-        # A new press repeats, also after a tap of Caps Lock with the key still down.
-        xdo("keyup", "F9", "keydown", "F9")
-        says("shortcut 4 delivered")
-        xdo("key", "Caps_Lock")
-        repeats()
-        says("shortcut 4 delivered")
-        xdo("keyup", "F9", "key", "Caps_Lock")
-        repeats()
-        xdo("key", "F10")
-        says("shortcut 5 delivered")
-        says("press once more")
-        xdo("key", "F10", "keyup", "shift", "keyup", "ctrl")
+        locked = False
+        try:
+            xdo("keydown", "ctrl", "keydown", "shift", "keydown", "F9")
+            answer("held")
+            says("shortcut reassigned")
+            # The key repeats well within this time, and none of that is for the shortcut that has the chord now.
+            readable, _, _ = select.select([owner.stdout], [], [], 2)
+            assert not readable, owner.stdout.readline()
+            # A new press repeats, also after a tap of Caps Lock with the key still down.
+            xdo("keyup", "F9", "keydown", "F9")
+            says("shortcut 4 delivered")
+            xdo("key", "Caps_Lock")
+            locked = True
+            repeats()
+            says("shortcut 4 delivered")
+            xdo("keyup", "F9", "key", "F10")
+            says("shortcut 5 delivered", late="shortcut 4 delivered")
+            says("press once more")
+            xdo("key", "F10")
+        finally:
+            # The checks after this one use the same keyboard.
+            xdo("keyup", "F9", "keyup", "shift", "keyup", "ctrl", *(["key", "Caps_Lock"] if locked else []))
         answer("pressed")
         finished(owner, ["shortcut queue run returned"])
     print("X11 global shortcuts, Caps Lock, conflict, a held key, programmatic press, unregister, last-window replacement and release on quit")
+
+
+def media_capture(work, env, cases=("camera", "microphone", "both", "refuse", "no-answer", "no-handler", "close", "quit")):
+    library = work / "mock-media.so"
+    subprocess.run(["cc", "-x", "c", "-shared", "-fPIC", "-o", library, "-",
+                    "-l:libwebkit2gtk-4.1.so.0", "-l:libgobject-2.0.so.0"],
+                   input=MOCK_MEDIA_DEVICES, text=True, check=True)
+    with openbox():
+        for case in cases:
+            camera = "false" if case in ("microphone", "refuse") else "true"
+            microphone = "true" if case in ("microphone", "both", "refuse", "no-handler") else "false"
+            verdict = "allowed" if case in ("camera", "microphone", "both") else "refused"
+            with linux_app([work / "check_linux", "--media", case, library], env) as process:
+                owner = x11_window("Linux media ready")
+                activate_window(owner)
+                xdo("key", "g")
+                expected = [] if case == "no-handler" else [f"asked camera={camera} microphone={microphone}"]
+                if case == "close":
+                    replacement = x11_window("Linux media replacement ready")
+                    assert replacement != owner
+                    activate_window(replacement)
+                    xdo("key", "g")
+                    expected.extend(["media closed with request pending", "asked camera=true microphone=false"])
+                    verdict = "allowed"
+                elif case == "quit":
+                    verdict = "quit with request pending"
+                expected.extend([f"media {verdict}", "media run returned"])
+                # The expiry case waits for the backend's 30-second permission deadline.
+                finished(process, expected, timeout=TIMEOUT + 10 if case == "timeout" else TIMEOUT)
+    print("GTK mock capture passed", ", ".join(cases))
 
 
 def startup_errors(work, env):
@@ -811,10 +923,10 @@ def feature_report(work, env):
         ]),
         (window_controls, [
             "Keep above", "Enter and leave fullscreen", "Minimize", "Page zoom", "App-requested window close",
-            ("Camera access", "refused"), ("Microphone access", "refused"),
             ("Dock badge", "not on this system"),
         ]),
         (global_shortcuts, ["Global shortcuts"]),
+        (media_capture, ["Camera access", "Microphone access"]),
         (native_panels, [
             "Open file panel", "Save file panel", "Choose folder panel", "Cancel the native chooser",
             "Accept the corrected save suggestion", "Deliver panel paths from the stand-in", "Release a hidden owner's chooser",
@@ -841,10 +953,10 @@ def feature_report(work, env):
             with redirect_stdout(messages):
                 check(work, env)
             status = "works"
-        except (Exception, SystemExit) as error:
+        except (Exception, SystemExit):
             # Whatever a check raises, its rows say so and the other checks still run.
             print(messages.getvalue(), end="", file=sys.stderr)
-            traceback.print_exception(error, file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
             failures.append(check.__name__)
             status = "check failed"
         for feature in features:
@@ -861,6 +973,9 @@ def linux():
     mode.add_argument("--wayland", action="store_true")
     mode.add_argument("--report", action="store_true", help="write the X11 feature table")
     mode.add_argument("--shortcuts", action="store_true", help="run the X11 global shortcut fixture")
+    mode.add_argument("--media", nargs="?", const="all",
+                      choices=("all", "camera", "microphone", "both", "refuse", "no-answer", "no-handler",
+                               "timeout", "close", "quit"), help="run the X11 mock capture fixture or one case")
     mode.add_argument("--counter", type=Path)
     mode.add_argument("--primary-origin", type=int, nargs=2, metavar=("X", "Y"))
     args = parser.parse_args()
@@ -882,7 +997,7 @@ def linux():
     with tempfile.TemporaryDirectory(prefix="desktop-linux-") as directory:
         work = Path(directory)
         build_linux(work)
-        if args.wayland or args.primary_origin is not None or args.shortcuts:
+        if args.wayland or args.primary_origin is not None or args.shortcuts or args.media:
             # Standalone modes skip opener(), which supplies an isolated config for the suites.
             config = work / "config"
             config.mkdir()
@@ -894,6 +1009,11 @@ def linux():
             feature_report(work, env)
         elif args.shortcuts:
             global_shortcuts(work, env)
+        elif args.media:
+            if args.media == "all":
+                media_capture(work, env)
+            else:
+                media_capture(work, env, (args.media,))
         elif args.primary_origin is not None:
             windows(work, env, args.primary_origin)
         else:
@@ -902,6 +1022,7 @@ def linux():
             windows(work, env)
             window_controls(work, env)
             global_shortcuts(work, env)
+            media_capture(work, env)
             native_panels(work, env)
             native_menus(work, env)
             pictures(work, env)

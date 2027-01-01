@@ -56,21 +56,11 @@ theorem outCell_inj (l : Launch) {g t g' t' : Nat} (h : active l g t) (h' : acti
   exact ⟨by rw [← quotient g t h.2, ← quotient g' t' h'.2, index],
     by rw [← remainder g t h.2, ← remainder g' t' h'.2, index]⟩
 
-/-- One turn is ignored if the point is outside the grid or the thread has returned. -/
-def step (l : Launch) (valid : BitVec 64 → Bool) (c : Config) (p : Nat × Nat) : Option Config :=
-  if ¬ l.InGrid p.1 p.2 then some c else
-  if (c.threads p.1 p.2).done then some c else
-  match action l p.1 p.2 (c.threads p.1 p.2) with
-  | some (.next s) => some { c with threads := update c.threads p.1 p.2 s }
-  | some (.load x after) =>
-    if valid x && isAligned x then some { c with threads := update c.threads p.1 p.2 (after (c.mem x)) } else none
-  | some (.store x v s) =>
-    if valid x && isAligned x then some { threads := update c.threads p.1 p.2 s, mem := write c.mem x v } else none
-  | none => none
+abbrev step (l : Launch) (valid : BitVec 64 → Bool) (c : Config) (p : Nat × Nat) : Option Config :=
+  Scheduler.step (fun q => l.InGrid q.1 q.2) (fun q => inferInstance) (fun q => action l q.1 q.2) valid c p
 
-def run (l : Launch) (valid : BitVec 64 → Bool) : List (Nat × Nat) → Config → Option Config
-  | [], c => some c
-  | p :: rest, c => step l valid c p >>= run l valid rest
+abbrev run (l : Launch) (valid : BitVec 64 → Bool) : List (Nat × Nat) → Config → Option Config :=
+  Scheduler.run (step l valid)
 
 /-- Shared hypotheses for the instruction-order and access-trace proofs. -/
 structure Fits (l : Launch) (valid : BitVec 64 → Bool) : Prop where
@@ -127,9 +117,10 @@ theorem step_inv (l : Launch) (m : Global) (valid : BitVec 64 → Bool) (fits : 
       (∀ r s, (c.threads r s).done = true → (c'.threads r s).done = true) := by
   by_cases grid : l.InGrid g t
   case neg =>
-    exact ⟨c, k, by simp [step, grid], inv, fun _ _ => Nat.le_refl _, fun h => absurd h grid, fun _ _ h => h⟩
+    exact ⟨c, k, by simp [step, Scheduler.step, grid], inv, fun _ _ => Nat.le_refl _, fun h => absurd h grid,
+      fun _ _ h => h⟩
   by_cases done : (c.threads g t).done = true
-  · exact ⟨c, k, by simp [step, grid, done], inv, fun _ _ => Nat.le_refl _, fun _ => Or.inl done,
+  · exact ⟨c, k, by simp [step, Scheduler.step, grid, done], inv, fun _ _ => Nat.le_refl _, fun _ => Or.inl done,
       fun _ _ h => h⟩
   obtain ⟨s, hs, fine, returned⟩ := fits.trace m grid (inv.bound g t grid)
   rw [inv.thread g t grid] at hs
@@ -140,7 +131,10 @@ theorem step_inv (l : Launch) (m : Global) (valid : BitVec 64 → Bool) (fits : 
     omega
   obtain ⟨s1, hs1, _, _⟩ := fits.trace m grid nextBound
   have soloNext : soloStep l m g t (c.threads g t) = some s1 := by
-    simpa [solo, inv.thread g t grid] using hs1
+    have oneTurn := hs1
+    change (solo l m g t (k g t) >>= soloStep l m g t) = some s1 at oneTurn
+    rw [inv.thread g t grid] at oneTurn
+    exact oneTurn
   let k' := update k g t (k g t + 1)
   have inc : k' g t = k g t + 1 := by simp [k', update]
   have unchanged (r s : Nat) (ne : ¬ (r = g ∧ s = t)) : k' r s = k r s := by simp [k', update, ne]
@@ -182,8 +176,7 @@ theorem step_inv (l : Launch) (m : Global) (valid : BitVec 64 → Bool) (fits : 
   unfold Fine at fine
   rcases fine with h | fine
   · exact absurd h done
-  unfold soloStep at soloNext
-  simp only [done] at soloNext
+  simp only [soloStep, Scheduler.soloStep, done] at soloNext
   cases ha : action l g t (c.threads g t) with
   | none => simp [ha] at fine
   | some act =>
@@ -192,7 +185,7 @@ theorem step_inv (l : Launch) (m : Global) (valid : BitVec 64 → Bool) (fits : 
       simp only [ha] at fine soloNext
       have eq := Option.some.inj soloNext
       subst next
-      exact ⟨{ c with threads := update c.threads g t s1 }, k', by simp [step, grid, done, ha],
+      exact ⟨{ c with threads := update c.threads g t s1 }, k', by simp [step, Scheduler.step, grid, done, ha],
         noStoreInv fine, mono, fun _ => Or.inr (by omega), keep⟩
     | load x after =>
       simp only [ha] at fine soloNext
@@ -201,7 +194,7 @@ theorem step_inv (l : Launch) (m : Global) (valid : BitVec 64 → Bool) (fits : 
       have hmem : c.mem x = m x := inv.other x fun r s h => Ne.symm (fits.apart r s x h.2.1 input)
       have eq : after (c.mem x) = s1 := by rw [hmem]; exact Option.some.inj soloNext
       exact ⟨{ c with threads := update c.threads g t s1 }, k',
-        by simp [step, grid, done, ha, fits.inputValid x input, fits.input_aligned input, eq],
+        by simp [step, Scheduler.step, grid, done, ha, fits.inputValid x input, fits.input_aligned input, eq],
         noStoreInv (fun h => by have := h.2; omega), mono, fun _ => Or.inr (by omega), keep⟩
     | store x v next =>
       simp only [ha] at fine soloNext
@@ -212,7 +205,7 @@ theorem step_inv (l : Launch) (m : Global) (valid : BitVec 64 → Bool) (fits : 
       have aligned : isAligned x = true := by rw [hx]; exact fits.output_aligned on
       have written : Stored l g t (k' g t) := ⟨grid, on, by omega⟩
       refine ⟨{ threads := update c.threads g t s1, mem := write c.mem x v }, k',
-        by simp [step, grid, done, ha, writable, aligned], ⟨thread, bound, ?_, ?_⟩, mono,
+        by simp [step, Scheduler.step, grid, done, ha, writable, aligned], ⟨thread, bound, ?_, ?_⟩, mono,
         fun _ => Or.inr (by omega), keep⟩
       · intro y hy
         have ne : y ≠ x := by rw [hx]; exact hy g t written
@@ -243,7 +236,8 @@ theorem run_inv (l : Launch) (m : Global) (valid : BitVec 64 → Bool) (fits : F
     obtain ⟨c2, k2, hrun, inv2, keep2, count⟩ := ih c1 k1 inv1
     refine ⟨c2, k2, ?_, inv2, fun g t h => keep2 g t (keep g t h), ?_⟩
     · change step l valid c p = some c1 at hstep
-      simp [run, hstep, hrun]
+      change (step l valid c p >>= run l valid rest) = some c2
+      simp [hstep, hrun]
     intro g t grid
     rcases count g t grid with h | h
     · exact Or.inl h
