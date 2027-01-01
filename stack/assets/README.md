@@ -3,12 +3,13 @@
 A site's static files with the hash of their content in their names, so a browser may keep each one for good, and a new build never shows a stale one. Issue: [#323](https://github.com/openrattleorg/rattle/issues/323). This is its build-time half: the compile-time check that a referenced file exists waits for build scripts ([#232](https://github.com/openrattleorg/rattle/issues/232)), and AVIF comes in a later step.
 
 ```sh
+export STACK_OUT="$PWD/out"
 stack/test.sh assets                        # builds $STACK_OUT/assets too
-$STACK_OUT/assets public site/assets        # public/css/app.css -> site/assets/css/app.3f2a9c1e5b7d0a42.css
-$STACK_OUT/assets --minify-css --minify-js public site/assets   # the same, with sheets and scripts minified
-$STACK_OUT/assets --image-widths 480,960,1920 public site/assets   # each PNG and JPEG at those widths too
-$STACK_OUT/assets --import-map /assets site/assets/assets.json
-$STACK_OUT/assets --srcset /assets img/photo.jpg site/assets/assets.json
+"$STACK_OUT/assets" public site/assets        # public/css/app.css -> site/assets/css/app.3f2a9c1e5b7d0a42.css
+"$STACK_OUT/assets" --minify-css --minify-js public site/assets   # the same, with sheets and scripts minified
+"$STACK_OUT/assets" --image-widths 480,960,1920 public site/assets   # each PNG and JPEG at those widths too
+"$STACK_OUT/assets" --import-map /assets site/assets/assets.json
+"$STACK_OUT/assets" --srcset /assets img/photo.jpg site/assets/assets.json
 ```
 
 Serve the folder, which never changes under a name, and link to the hashed names from the pages:
