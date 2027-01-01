@@ -200,6 +200,7 @@ fn macros_are_constants_with_cs_type_and_value() {
     // The text of a macro is replaced, and not its value: 1 + 2 * 2.
     has(header, "pub const PRODUCT: c_int = 5;");
     has(header, "pub const TEXT: &[u8; 4] = b\"a\\n\\x7f\\0\";");
+    has("#define NAME \"notes\"\n#define TITLE ((NAME \" app\"))", "pub const TITLE: &[u8; 10] = b\"notes app\\0\";");
     has(header, "pub const MASK: c_uint = 4294967280;");
     has(header, "pub const LOWEST: c_int = -2147483648;");
     has(header, "pub const WIDE: c_ulong = 18446744073709551615;");
@@ -312,7 +313,7 @@ fn the_command_line_ends_with_the_compilers_arguments() {
 const SAMPLE: &str = "#include <stddef.h>
 #include <stdint.h>
 #define SCALE (1 << 3)
-#define GREETING \"hello\"
+#define GREETING (\"hello\")
 typedef struct { char tag; double x, y; } point;
 struct shape { point corners[2]; const char *name; uint8_t kind; union { int32_t i; double d; } extra; struct { short a, b; }; };
 typedef int (*compare)(const void *, const void *);
