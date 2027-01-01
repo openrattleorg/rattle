@@ -1,11 +1,12 @@
 # json
 
-JSON for the Rattle back end: a `Value`, `decode` and `encode`, with no I/O. Issue: [#69](https://github.com/openrattleorg/rattle/issues/69).
+JSON for the Rattle back end: a `Value`, `decode`, `encode` and `encode_pretty`, with no I/O. Issue: [#69](https://github.com/openrattleorg/rattle/issues/69).
 
 ```rust
 let value = json::decode(r#"{"name": "rattle", "stars": 5}"#)?;
 assert_eq!(value.get("name").and_then(|v| v.as_str()), Some("rattle"));
 let text = json::encode(&value); // {"name":"rattle","stars":5}
+let pretty = json::encode_pretty(&value);
 ```
 
 | Rule | Why |
@@ -14,6 +15,7 @@ let text = json::encode(&value); // {"name":"rattle","stars":5}
 | Nesting deeper than 128 is refused | A hostile body cannot overflow the stack |
 | A key written twice is refused | Readers that keep the first and readers that keep the last can't be made to disagree |
 | Object keys keep their written order | `encode(decode(t))` does not reorder them. It can change more than whitespace: a number is read as an `f64` (`1e2` is written as `100`, `9007199254740993` as `9007199254740992`), and a string's escapes may change (`\/` is written as `/`) |
+| `encode_pretty` writes two-space indented JSON with empty containers kept as `[]` and `{}` and indentation capped at `MAX_DEPTH` levels | Numbers and strings match `encode` byte for byte; an explicit stack and the indent cap stop deeply nested values built by hand from overflowing the stack or growing indentation without bound |
 | A number that is not finite is written as `null` | JSON has no `Infinity` or `NaN`; this matches `JSON.stringify` |
 
 `json::quote(text, &mut out)` writes one string. A program that puts its JSON together from strings alone, as `ui-web` does its frames, then carries no number formatting.

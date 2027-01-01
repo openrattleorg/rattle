@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writing a `Value` as indented JSON text.
+//!
+//! Owns: line breaks and indentation only.
+//! Never absorbs: number formatting or string escaping, which come from
+//! `encode` and `quote`.
+
+use crate::{encode, quote, Value, MAX_DEPTH};
+
+/// Sixteen levels of two-space indentation for copying in chunks.
+const SPACES: &str = "                                ";
+
+/// Writes `value` with two-space indentation and line breaks, matching
+/// `serde_json::to_string_pretty` and `JSON.stringify(v, null, 2)`. Empty
+/// arrays and objects stay on one line as `[]` and `{}`. Numbers, strings and
+/// empty containers are written through [`encode`] and object keys through
+/// [`quote`], so only whitespace differs from [`encode`]. Uses an explicit
+/// stack and caps indentation at [`MAX_DEPTH`] levels so a deeply nested
+/// value built by hand does not overflow the stack or grow line indentation
+/// without bound.
+pub fn encode_pretty(value: &Value) -> String {
+    let mut out = String::with_capacity(128);
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    open(value, &mut stack, &mut out);
+    while !stack.is_empty() {
+        let next = match stack.last_mut().expect("non-empty stack") {
+            Frame::Array { iter, first } => match iter.next() {
+                Some(item) => {
+                    if !*first {
+                        out.push(',');
+                    }
+                    *first = false;
+                    out.push('\n');
+                    write_indent(stack.len(), &mut out);
+                    Some(item)
+                }
+                None => None,
+            },
+            Frame::Object { iter, first } => match iter.next() {
+                Some((key, item)) => {
+                    if !*first {
+                        out.push(',');
+                    }
+                    *first = false;
+                    out.push('\n');
+                    write_indent(stack.len(), &mut out);
+                    quote(key, &mut out);
+                    out.push_str(": ");
+                    Some(item)
+                }
+                None => None,
+            },
+        };
+        match next {
+            Some(child) => open(child, &mut stack, &mut out),
+            None => {
+                let closing = match stack.pop().expect("non-empty stack") {
+                    Frame::Array { .. } => ']',
+                    Frame::Object { .. } => '}',
+                };
+                out.push('\n');
+                write_indent(stack.len(), &mut out);
+                out.push(closing);
+            }
+        }
+    }
+    out
+}
+
+enum Frame<'a> {
+    Array { iter: std::slice::Iter<'a, Value>, first: bool },
+    Object { iter: std::slice::Iter<'a, (String, Value)>, first: bool },
+}
+
+fn open<'a>(value: &'a Value, stack: &mut Vec<Frame<'a>>, out: &mut String) {
+    match value {
+        Value::Array(items) if !items.is_empty() => {
+            out.push('[');
+            stack.push(Frame::Array { iter: items.iter(), first: true });
+        }
+        Value::Object(entries) if !entries.is_empty() => {
+            out.push('{');
+            stack.push(Frame::Object { iter: entries.iter(), first: true });
+        }
+        // Scalars and empty containers go straight through `encode`.
+        _ => out.push_str(&encode(value)),
+    }
+}
+
+#[inline]
+fn write_indent(depth: usize, out: &mut String) {
+    let mut left = depth.min(MAX_DEPTH) * 2;
+    while left >= SPACES.len() {
+        out.push_str(SPACES);
+        left -= SPACES.len();
+    }
+    out.push_str(&SPACES[..left]);
+}
