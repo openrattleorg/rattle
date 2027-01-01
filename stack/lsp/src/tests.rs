@@ -155,9 +155,54 @@ fn columns_count_utf_16_units() {
     assert_eq!(lines.place(text, z), (1, 3));
     assert_eq!(lines.offset(text, 1, 3), z);
     assert_eq!(lines.line(text, 0), "a");
+    // Both bytes of CRLF are at the end of the same line.
+    assert_eq!(lines.place(text, 2), (0, 1));
     // Past the end of a line, and of the file.
     assert_eq!(lines.offset(text, 0, 99), 1);
     assert_eq!(lines.offset(text, 99, 0), text.len());
+}
+
+#[test]
+fn line_endings_keep_comments_and_positions_on_the_same_line() {
+    let text = "// heading\rfn f() {}\r\né𝄞z\n\r";
+    let lines = Lines::new(text);
+    let z = text.find('z').unwrap();
+    assert_eq!(lines.place(text, z), (2, 3));
+    assert_eq!(lines.offset(text, 2, 3), z);
+    assert_eq!(lines.line(text, 1), "fn f() {}");
+    assert_eq!(lines.offset(text, 3, 1), text.len() - 1);
+    assert_eq!(lines.place(text, text.len()), (4, 0));
+    let source = "// old file\rstruct P {\r    a: u8,\r}\rfn f() { <|>P; }";
+    let matches = found(&[("src/lib.rt", source)]);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].code, "struct P {\n    a: u8,\n}");
+}
+
+#[test]
+fn an_incomplete_escape_stops_at_the_end_of_its_line() {
+    for end in ["\r", "\n", "\r\n"] {
+        for start in ["'\\x", "'\\"] {
+            let text = format!("{start}{end}struct P;");
+            let lexed = lex(&text);
+            let words: Vec<&str> = lexed.tokens.iter().filter(|t| t.kind == Kind::Word).map(|t| &text[t.start..t.end]).collect();
+            assert_eq!(words, ["struct", "P"], "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hover_counts_lines_separated_by_cr() {
+    for fields in [38, 39] {
+        let mut item = String::from("struct P {\r");
+        for i in 0..fields {
+            item.push_str(&format!("    field{i}: u8,\r"));
+        }
+        item.push('}');
+        let text = format!("{item}\rfn f() {{ <|>P; }}");
+        let matches = found(&[("src/lib.rt", &text)]);
+        let wanted = if fields == 38 { item.replace('\r', "\n") } else { String::from("struct P") };
+        assert_eq!(matches[0].code, wanted);
+    }
 }
 
 #[test]
@@ -391,6 +436,30 @@ fn a_rename_changes_each_place_and_no_other() {
     let files = [("src/lib.rt", "mod part; use part::{<|>go}; fn f() { go(); part::go(); }"), ("src/part.rt", "pub fn go() {}")];
     let new = ["mod part; use part::{n}; fn f() { n(); part::n(); }", "pub fn n() {}"];
     assert_eq!(renamed(&files, "n").unwrap(), new);
+}
+
+#[test]
+fn a_rename_in_a_file_that_is_not_read_whole_is_refused() {
+    // The macro's words use up what may be spent on looking ahead, and from there on no variable is known:
+    // the parameter of `g` would keep its name, and its use would not.
+    let after = "fn target() {}\nfn g(_: u8, target: u8) -> u8 { target }\nfn h(own: u8) -> u8 { own }\n";
+    let text = format!("m! {{ {} }}\n{after}", "let ".repeat(2_000));
+    // (deeper than the items of a file are read)
+    let deep = format!("{}{}\n{after}", "mod a { ".repeat(40), "} ".repeat(40));
+    for text in [text, deep] {
+        for (asked, name) in [("fn target", "target"), ("fn h(own", "own")] {
+            let at = text.find(asked).unwrap() + asked.len() - name.len();
+            let asked = format!("{}<|>{}", &text[..at], &text[at..]);
+            let error = renamed(&[("src/lib.rt", &asked)], "n").expect_err(name);
+            // (a variable that was not read is not known at all)
+            let unread = name == "own" && error.contains("is not declared in this workspace");
+            assert!(unread || error.contains("too intricate to be read whole"), "{error}");
+        }
+    }
+    // A file without the name takes no part.
+    let other = format!("m! {{ {} }}", "let ".repeat(2_000));
+    let files = [("src/lib.rt", "mod a;\nfn <|>target() {}"), ("src/a.rt", other.as_str())];
+    assert!(renamed(&files, "n").is_ok());
 }
 
 #[test]
@@ -1992,4 +2061,37 @@ fn the_server_ends_as_the_editor_asks() {
         assert_eq!(output.matches("Content-Length").count(), answers, "{output}");
         assert_eq!(output.contains("-32002"), answers == 3);
     }
+}
+
+#[test]
+fn hover_over_a_declaration_with_wide_blanks_does_not_cut_one() {
+    // The first line is indented by one byte, the second starts with a blank of three: moving the text
+    // left by one byte cut that blank in two, and the server stopped.
+    let text = "struct P {\n x: Map<u8,\n\u{3000}u8>,\n}\nfn f() { p.<|>x; }";
+    let hovered = found(&[("src/lib.rt", text)]);
+    assert_eq!(hovered.len(), 1);
+    assert_eq!(hovered[0].code, "x: Map<u8,\n\u{3000}u8>");
+    let text = "struct P {\n\tx: Map<u8,\n\u{a0}\u{a0}u8>,\n}\nfn f() { p.<|>x; }";
+    assert_eq!(found(&[("src/lib.rt", text)])[0].code, "x: Map<u8,\n\u{a0}\u{a0}u8>");
+}
+
+#[test]
+fn text_that_looks_ahead_from_each_word_is_read_in_one_pass() {
+    // Each of these makes every word look for the end of a statement, an arm or a pattern, which is not
+    // there: n words cost n * n steps, and a file of a megabyte kept the server busy for minutes.
+    let n = 40_000;
+    for word in ["fn ", "let ", "for ", "=> ", "a => ", "where ", "if let "] {
+        let text = word.repeat(n);
+        let (tell, hear) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let source = crate::source::Source::new(text);
+            let _ = tell.send(source.tokens.len());
+        });
+        let tokens = hear.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(tokens.is_ok(), "{word:?} repeated {n} times was not read in 20 seconds");
+    }
+    // Code that someone wrote is nowhere near the limit.
+    let code = "fn f(x: u8) {\nlet y = 1;\nfor z in x { match z { A(w) => w, _ => y } }\n}\n".repeat(2_000);
+    let source = crate::source::Source::new(code);
+    assert_eq!(source.binds.len(), 2_000 * 4, "x, y, z and w of each copy are found");
 }

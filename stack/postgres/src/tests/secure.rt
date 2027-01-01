@@ -361,7 +361,7 @@ fn the_name_to_check_is_the_host_unless_another_is_given() {
     refused_with(result, AlertDescription::BadCertificate);
     fake.finish();
 
-    let fake = serve(only_name(), |p| drop(p.trust_login()));
+    let fake = serve(only_name(), |p| drop(p.trust_login_over_tls()));
     let mut tls = Tls::new(only_name().roots());
     tls.server_name = Some("db.example.test".to_string());
     let conn = Connection::connect(&fake.config().with_tls(tls), &options()).unwrap();
@@ -486,7 +486,7 @@ fn direct_negotiation_starts_the_handshake_at_once_and_needs_the_alpn_name() {
     let mut tls = Tls::new(pki.roots());
     tls.direct = true;
     let fake = serve_direct(pki, &[b"postgresql"], |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         let (sql, _) = p.query();
         assert_eq!(sql, "SELECT 1");
         p.answer(&[], &[], "SELECT 0", b'I');
@@ -509,7 +509,7 @@ fn a_connection_cut_without_close_notify_is_an_error_and_the_connection_unusable
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         p.query();
         // Gone, as an attacker would cut it: no `close_notify`.
     });
@@ -525,7 +525,7 @@ fn a_server_that_goes_quiet_inside_tls_ends_in_a_timeout() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         p.query();
         assert!(p.closed());
     });
@@ -543,7 +543,7 @@ fn a_dropped_tls_connection_says_terminate_and_close_notify() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         assert_eq!(p.msg(), (b'X', vec![]));
         // After `Terminate` the stream ends the way TLS says: the client's `close_notify`, so this is a clean end.
         let mut one = [0u8; 1];
@@ -745,7 +745,7 @@ fn cancel_over_tls(second: fn() -> Pki, request: Option<&'static str>) -> Result
         let mut first = accept(listener, &pki);
         first.handshake().unwrap();
         let mut session = Peer { stream: Box::new(first) };
-        session.trust_login();
+        session.trust_login_over_tls();
         let mut other = accept(listener, &second());
         assert_eq!(other.handshake().is_ok(), request.is_some());
         if let Some(expected) = request {
@@ -785,7 +785,7 @@ fn copy_from_stdin_over_tls_reads_what_the_server_sent_through_the_channel() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         let frames: Vec<(u8, Vec<u8>)> = (0..4).map(|_| p.msg()).collect();
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"PBEH");
         let mut out = frame(b'1', &[]);
@@ -828,7 +828,7 @@ fn copy_to_stdout_over_tls_returns_the_data() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         let frames: Vec<(u8, Vec<u8>)> = (0..4).map(|_| p.msg()).collect();
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"PBES");
         let mut out = frame(b'1', &[]);
@@ -859,7 +859,7 @@ fn a_tls_error_while_a_copy_looks_at_what_the_server_sent_is_a_tls_error() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         let frames: Vec<(u8, Vec<u8>)> = (0..4).map(|_| p.msg()).collect();
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"PBEH");
         let mut out = frame(b'1', &[]);

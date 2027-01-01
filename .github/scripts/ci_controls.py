@@ -18,6 +18,8 @@ one bug breaks a rule several tests guard). The text must occur exactly once, so
 whose context moved is an error, never a silent pass. The bug is planted in a
 copy of .github/ in a temporary folder; the test module runs there, and the
 control is caught only when exactly the named tests fail and nothing errors.
+The same tests run in a copy with no bug first, and have to pass: one that fails
+there, since the copy lacks a file it reads, would seem to catch every bug.
 Any other result (no failure, another test failing, an import error, a crash)
 fails this script. Each bug is a plausible regression, never a raise or a
 deleted body.
@@ -1675,6 +1677,28 @@ CONTROLS = [
     # A crash of the question is hidden by the program that prints its answer.
     ("workflows/crypto-proofs.yml", "        shell: bash   # with pipefail, so a crash of the question is red\n", "",
      "test_nightly", "test_a_question_that_crashes_is_red_and_only_a_no_skips_the_job"),
+    # A proof of stack/ is checked by no job: its step is gone, or a change of it starts nothing.
+    ("workflows/crypto-proofs.yml", '      - "stack/playground/**"\n', '      - "stack/playground/**"\n      - "!stack/http/**"\n',
+     "test_crypto_proofs.EveryProof", "test_each_proof_of_the_stack_is_checked_here"),
+    ("workflows/crypto-proofs.yml",
+     "if: steps.compiler_state.outputs.cold != 'true' && steps.proofs.outputs.covered == ''\n        working-directory: stack/http",
+     "if: false && steps.compiler_state.outputs.cold != 'true' && steps.proofs.outputs.covered == ''\n        working-directory: stack/http",
+     "test_crypto_proofs.EveryProof", "test_each_proof_of_the_stack_is_checked_here"),
+    ("workflows/crypto-proofs.yml", "        working-directory: stack/http\n", "",
+     "test_crypto_proofs.EveryProof", "test_each_proof_of_the_stack_is_checked_here"),
+    ("workflows/crypto-proofs.yml", '      - "stack/http/**"\n', "",
+     "test_crypto_proofs.EveryProof", "test_each_proof_of_the_stack_is_checked_here"),
+    # The same with the folder still named: no change of it starts the run, or its step proves nothing.
+    ("workflows/crypto-proofs.yml", "  pull_request:\n    paths:\n", "  pull_request:\n    paths-ignore:\n",
+     "test_crypto_proofs.EveryProof", "test_each_proof_of_the_stack_is_checked_here"),
+    ("workflows/crypto-proofs.yml", " --jobs=3 //:head\n", " --jobs=3 --version\n",
+     "test_crypto_proofs.EveryProof", "test_each_proof_of_the_stack_is_checked_here"),
+    # A test that is red without any bug seems to catch each one.
+    ("scripts/ci_controls.py", "        if " "red:\n", "        if False:\n",
+     "test_ci_controls", "test_a_module_that_is_red_without_a_bug_catches_none"),
+    # That is said, and the run is green all the same.
+    ("scripts/ci_controls.py", "            return 1\n        for control, (fails, errors)", "            return 0\n        for control, (fails, errors)",
+     "test_ci_controls", "test_a_module_that_is_red_without_a_bug_catches_none"),
     # A compiler is found under sources that it was not built from.
     ("scripts/compiler_key.py", 'FOLDERS = ("antt", "rattle", "x86-model")', 'FOLDERS = ("antt", "rattle")',
      "test_compiler_key.Key", "test_the_key_changes_with_a_source_and_not_with_a_page"),
@@ -1754,6 +1778,24 @@ CONTROLS = [
     # Whatever stops Bazel before the crate's own proof is called a failed proof.
     ("scripts/prove_crates.py", "if status == 3 or re.search(", "if status in (1, 3) or re.search(",
      "test_prove_crates.Prove", "test_a_proof_that_was_not_tried_is_not_called_failed"),
+    # Runs that no landing asks for hold the machines that others wait for.
+    ("scripts/prove_crates.py", "if leaves_proofs_alone(commit):", "if False:",
+     "test_prove_crates.Plan", ("test_a_commit_that_only_adds_comments_gets_no_machine",
+                                "test_the_whole_change_of_a_forks_commit_is_looked_at")),
+    # A change of code is taken for one of comments, so nobody can start its proof.
+    ("scripts/prove_crates.py", 'changed = landing_proofs.with_code(files, landing_proofs.tree_of("origin/main"), landing_proofs.tree_of(merged))', "changed = []",
+     "test_prove_crates.Plan", ("test_a_commit_that_only_adds_comments_gets_no_machine",
+                                "test_the_whole_change_of_a_forks_commit_is_looked_at")),
+    # What main got since the branch left it counts as a change of the branch.
+    ("scripts/prove_crates.py", "merged = said.stdout.strip()", "merged = commit",
+     "test_prove_crates.Plan", "test_the_whole_change_of_a_forks_commit_is_looked_at"),
+    # Main stopped proving a crate, and a branch that the landing asks for its proof gets no run.
+    ("scripts/prove_crates.py", "tree = landing_proofs.tree_of(commit)", "tree = landing_proofs.tree_of(merged)",
+     "test_prove_crates.Plan", "test_the_whole_change_of_a_forks_commit_is_looked_at"),
+    # A fork's commit comes without those before it, so nobody can tell what it changes, and its proof starts.
+    ("scripts/prove_crates.py", 'git("fetch", "-q", "--filter=blob:none", "origin", commit)',
+     'git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", commit)',
+     "test_prove_crates.Plan", "test_the_whole_change_of_a_forks_commit_is_looked_at"),
     # A fork's commit writes the cache that every branch reads.
     ("scripts/prove_crates.py", "if ref == MAIN and not git(", "if False and not git(",
      "test_prove_crates.Plan", "test_a_forks_commit_never_runs_on_main"),
@@ -1908,12 +1950,13 @@ WORLD_FILES = (
 
 
 NODE_TEST = re.compile(r"stack/[^/]+/test_[^/]+\.mjs")
+WORKSPACE = re.compile(r"stack/[^/]+/MODULE\.bazel")  # test_crypto_proofs.py asks that each such folder is checked
 
 
 def in_world(path):
     """Whether a control's copy holds the file of this path in the repository."""
     return path.startswith(WORLD_FOLDERS) or path in WORLD_FILES or (
-        path.startswith("stack/") and path.endswith(".py")) or bool(NODE_TEST.fullmatch(path))
+        path.startswith("stack/") and path.endswith(".py")) or bool(NODE_TEST.fullmatch(path) or WORKSPACE.fullmatch(path))
 
 
 def world(base, root=ROOT):
@@ -1922,18 +1965,23 @@ def world(base, root=ROOT):
     for folder in WORLD_FOLDERS:
         subjects.copy_tree(root / folder, base / folder, ("__pycache__",))
     for source in [root / name for name in WORLD_FILES] + sorted(
-            [*(root / "stack").rglob("*.py"), *(root / "stack").glob("*/test_*.mjs")]):
+            [*(root / "stack").rglob("*.py"), *(root / "stack").glob("*/test_*.mjs"), *(root / "stack").glob("*/MODULE.bazel")]):
         copy = base / source.relative_to(root)
         copy.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, copy)
 
 
 def run(control):
-    rel, old, new, module, test = control
+    rel, old, new, module, _ = control
+    return tested(module, lambda base: apply(base, rel, old, new))
+
+
+def tested(module, plant=lambda base: None):
+    """The verdict on a module's tests in a copy of its own, which plant may change first."""
     with tempfile.TemporaryDirectory(prefix="ci-controls-") as tmp:
         base = pathlib.Path(tmp)
         world(base)
-        apply(base, rel, old, new)
+        plant(base)
         out = subprocess.run(
             [sys.executable, "-B", "-m", "unittest", module],
             cwd=base / ".github" / "scripts", capture_output=True, text=True, timeout=600,
@@ -2045,6 +2093,12 @@ def main(argv):
     bad = 0
     pool = concurrent.futures.ThreadPoolExecutor(AT_ONCE)
     try:
+        modules = sorted({control[3] for control in controls})
+        red = {module: fails | errors for module, (fails, errors) in zip(modules, pool.map(tested, modules)) if fails or errors}
+        for module, said in red.items():
+            print(f"RED     {module}: {sorted(said)} without any planted bug, so its planted bugs say nothing", flush=True)
+        if red:
+            return 1
         for control, (fails, errors) in zip(controls, pool.map(run, controls)):
             rel, _, _, module, test = control
             want = set(test) if isinstance(test, tuple) else {test}

@@ -1,0 +1,50 @@
+// Copyright 2026 Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A result's lifetime that is only in a named impl among the parameters, as in `Set<ByAge<'x>>`, is one
+//! lifetime for each use of the function's name, and not any. No argument can tell which it was, so any borrow
+//! could become `'static`.
+
+trait Key { fn key(&self) -> u64; }
+
+#[derive(Clone, Copy)]
+struct Point;
+
+#[keyed_by(Key)]
+#[derive(Clone, Copy)]
+struct Set<T: Key>(T);
+
+impl<'a> Key for Point as ByAge { fn key(&self) -> u64 { 1 } }
+
+trait Call<A> { type Out; }
+
+impl<A, R, F: Fn(A) -> R> Call<A> for F { type Out = R; }
+
+struct Got<F: Call<A>, A>(F::Out);
+
+fn put<'a, F: Call<Set<ByAge<'a>>>>(_: &F, it: F::Out) -> Got<F, Set<ByAge<'a>>> { Got(it) }
+
+fn out<F: Call<Set<ByAge<'static>>>>(_: &F, it: Got<F, Set<ByAge<'static>>>) -> F::Out { it.0 }
+
+fn only<'x>(_: Set<ByAge<'x>>) -> &'x u64 { &0 }
+
+fn both<'x>(_: Set<ByAge<'x>>, other: &'x u64) -> &'x u64 { other }
+
+fn makes_static() -> &'static u64 {
+    let local = 5;
+    let kept = put(&only, &local);
+    out(&only, kept)
+}
+
+// Here an argument has the lifetime too.
+fn at_each<F: for<'x> Fn(Set<ByAge<'x>>, &'x u64) -> &'x u64 + Copy>(function: F) -> u64 {
+    let first = 1;
+    let sum = *function(Set(Point), &first);
+    let second = 2;
+    sum + *function(Set(Point), &second)
+}
+
+fn main() {
+    let _ = makes_static();
+    let _ = at_each(both);
+}

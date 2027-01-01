@@ -62,6 +62,8 @@ pub struct Tag {
     /// How C writes it, if C can.
     pub in_c: Option<String>,
     pub body: Body,
+    /// How many structs and unions one inside another it holds by value, itself included; 0 until it has fields.
+    pub depth: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +152,10 @@ pub struct Parser {
 /// Deeper nesting than this is refused, so that no header can overflow the stack.
 const MAX_DEPTH: usize = 100;
 
+/// The most pointers, or array lengths, of one declarator. Each is a level of a type, and a type is walked
+/// by recursion.
+const MAX_SUFFIXES: usize = 100;
+
 pub fn read(source: &Source) -> Header {
     let mut parser = Parser {
         tokens: source.tokens.clone(),
@@ -188,6 +194,32 @@ pub fn evaluate(tokens: Vec<Token>, header: Header) -> (Option<Value>, Header) {
 }
 
 impl Header {
+    /// Whether `kind` holds the struct or union `target` by value, through arrays, typedefs and the fields of
+    /// other structs. C refuses that, but the preprocessor's output is not checked until the end.
+    fn holds(&self, kind: &Type, target: usize, seen: &mut BTreeSet<usize>) -> bool {
+        match self.resolve(kind) {
+            Type::Array(of, _) => self.holds(of, target, seen),
+            Type::Tag(index) if *index == target => true,
+            Type::Tag(index) => {
+                seen.insert(*index)
+                    && match &self.tags[*index].body {
+                        Body::Fields(fields) => fields.iter().any(|(_, field)| self.holds(field, target, seen)),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// How many structs and unions deep `kind` holds one in another.
+    fn nesting(&self, kind: &Type) -> usize {
+        match self.resolve(kind) {
+            Type::Array(of, _) => self.nesting(of),
+            Type::Tag(index) => self.tags[*index].depth,
+            _ => 0,
+        }
+    }
+
     /// A type with the typedefs at its top taken away (bounded against typedef cycles).
     pub fn resolve<'a>(&'a self, mut kind: &'a Type) -> &'a Type {
         let mut seen: Vec<&'a str> = Vec::new();
@@ -497,7 +529,7 @@ impl Parser {
             Some(index) => index,
             None => {
                 let in_c = name.as_ref().map(|name| format!("{keyword} {name}"));
-                self.header.tags.push(Tag { kind, name: name.clone(), in_c, body: Body::Unknown });
+                self.header.tags.push(Tag { kind, name: name.clone(), in_c, body: Body::Unknown, depth: 0 });
                 let index = self.header.tags.len() - 1;
                 if let Some(name) = name {
                     self.by_tag.insert(name, index);
@@ -508,12 +540,26 @@ impl Parser {
         if self.is("{") {
             let body = if kind == Kind::Enum { self.constants(of) } else { self.fields() }?;
             self.attributes(&mut attributes)?;
-            self.header.tags[index].body = match (body, attributes.changes) {
+            let mut body = match (body, attributes.changes) {
                 (Body::Refused(reason), _) => Body::Refused(reason),
                 (_, Some(reason)) => Body::Refused(reason),
                 (Body::Fields(_), None) if packed => Body::Refused("a `#pragma pack`".to_string()),
                 (body, None) => body,
             };
+            let mut depth = 0;
+            if let Body::Fields(fields) = &body {
+                // The layout, the writing and the checks walk a struct's fields by recursion, so a struct
+                // that holds itself, or holds others without end, is refused here and none of them loops.
+                let holds_itself = fields.iter().any(|(_, field)| self.header.holds(field, index, &mut BTreeSet::new()));
+                depth = 1 + fields.iter().map(|(_, field)| self.header.nesting(field)).max().unwrap_or(0);
+                if holds_itself {
+                    body = Body::Refused("a field that holds the struct itself".to_string());
+                } else if depth > MAX_DEPTH {
+                    body = Body::Refused("structs inside structs more deeply than it reads".to_string());
+                }
+            }
+            self.header.tags[index].depth = if matches!(body, Body::Fields(_)) { depth } else { 0 };
+            self.header.tags[index].body = body;
             self.item(Item::Tag(index), file);
         } else if self.header.tags[index].name.is_none() {
             return Err(format!("expected `{{`, and found {}", self.found()));
@@ -621,9 +667,14 @@ impl Parser {
         self.deeper()?;
         let (mut kind, mut constant) = (base, constant);
         let mut attributes = Attributes::default();
+        let mut pointers = 0;
         loop {
             self.attributes(&mut attributes)?;
             if self.take("*") {
+                pointers += 1;
+                if pointers > MAX_SUFFIXES {
+                    return Err("it has more pointers in a row than it reads".to_string());
+                }
                 kind = Type::Pointer { to: Box::new(kind), constant };
                 constant = false;
             } else if self.take("^") {
@@ -656,6 +707,9 @@ impl Parser {
         self.attributes(&mut attributes)?;
         let mut suffixes = Vec::new();
         loop {
+            if suffixes.len() > MAX_SUFFIXES {
+                return Err("it has more array lengths and parameter lists in a row than it reads".to_string());
+            }
             if self.take("[") {
                 while self.word().is_some_and(|word| QUALIFIERS.contains(&word.as_str()) || is_const(&word) || word == "static") {
                     self.at += 1;
@@ -829,6 +883,14 @@ impl Parser {
                 tag.name = Some(name.clone());
                 tag.in_c = Some(name.clone());
             }
+        }
+        // C11 lets a typedef be written again for the type that it already is, as in `typedef A B; typedef B A;`.
+        // Keeping the first meaning keeps `resolve` from going round. C refuses one that is written again as
+        // another type, but only when the check runs, after the module is written: so only a type that names no
+        // other takes the first one's place, or `typedef int A; typedef A *A;` would be walked without end.
+        if self.header.typedefs.contains_key(&name) && (!matches!(kind, Type::Scalar(_) | Type::Void | Type::Refused(_)) || self.header.resolve(&kind) == self.header.resolve(&Type::Named(name.clone()))) {
+            self.item(Item::Typedef(name), file);
+            return;
         }
         self.header.typedefs.insert(name.clone(), kind);
         self.item(Item::Typedef(name), file);

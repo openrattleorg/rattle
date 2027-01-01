@@ -118,7 +118,7 @@ What it doesn't record, or gets wrong:
 - If the program can't read all of a `write`'s buffer, the record may say that more bytes follow than do. `calls` then fails, or misreads the file from there.
 - The signal masks that `ppoll`, `pselect6`, `epoll_pwait` and `rt_sigsuspend` take aren't looked at. One that blocks `SIGSYS` is used as it is.
 - A `close_range` over descriptor 1000 ends the program with 122 even with `CLOSE_RANGE_CLOEXEC`, which would have closed nothing.
-- A bad address for the set or the old set of `rt_sigprocmask`, the action of `rt_sigaction` or the argument of `clone3` ends the program with `SIGSEGV`, where Linux gives `EFAULT`.
+- A bad address for the set or the old set of `rt_sigprocmask`, the action of `rt_sigaction`, the argument of `clone3` or the path of an `openat` that a seccomp policy refuses ends the program with `SIGSEGV`, where Linux gives `EFAULT`.
 - An `rt_sigaction` for signal 31, which is `SIGSYS`, doesn't write the old action.
 - A child process that shares its maker's memory and gets a stack of its own, as `posix_spawn` makes it, has no alternate stack for its handlers until it sets one.
 - A new thread has its maker's x87 and SSE registers. The upper halves of wider ones are 0.

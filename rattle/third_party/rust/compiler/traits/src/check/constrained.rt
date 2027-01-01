@@ -18,6 +18,8 @@ use walk::Preorder;
 enum Generic {
     Lifetime(u32),
     Other(u32),
+    /// It is only in a named impl's arguments. They decide it, but for the lifetimes in it.
+    UpToLifetimes(u32),
 }
 
 type Known = SmallVec<Generic>;
@@ -63,12 +65,12 @@ pub(crate) fn check_constrained(impls: &Impls, item: &Item) -> Result<(), Error>
     }
 
     for index in 0..parameters.len() {
-        if !known
-            .as_slice()
-            .contains(&Generic::Other(checked::to_u32(index)))
+        let own = checked::to_u32(index);
+        if !known.as_slice().contains(&Generic::Other(own))
+            && !known.as_slice().contains(&Generic::UpToLifetimes(own))
             && !matches!(&parameters[index], Parameter::Witness(_))
         {
-            return Err(Error::UnconstrainedParameter(checked::to_u32(index)));
+            return Err(Error::UnconstrainedParameter(own));
         }
     }
 
@@ -107,15 +109,34 @@ fn mark_lifetimes(table: &Table, ty: Ty, known: &mut Known)
     }
 }
 
-/// A projection decides nothing about what it is taken from.
+/// A projection decides nothing about what it is taken from. Neither does a named impl about lifetimes: in
+/// `S<N<'a>>`, no use of the type can tell which `'a` it was made with.
 fn mark_parameters(table: &Table, ty: Ty, known: &mut Known)
     requires { Has table.now ty }
 {
     let mut walk = Preorder::new(ty);
     while let Some(part) = walk.next() {
-        if !matches!(table.head_at(part), Head::Part(_)) {
-            mark_head(table, part, known);
-            walk.enter(table.children_at(part));
+        match table.head_at(part) {
+            Head::Part(_) => {}
+            Head::Impl(_) => mark_up_to_lifetimes(table, part, known),
+            _ => {
+                mark_head(table, part, known);
+                walk.enter(table.children_at(part));
+            }
+        }
+    }
+}
+
+/// Marks the parameters in a named impl's arguments as decided, but for the lifetimes in them.
+fn mark_up_to_lifetimes(table: &Table, witness: Ty, known: &mut Known)
+    requires { Has table.now witness }
+{
+    let mut walk = Preorder::new(witness);
+    while let Some(part) = walk.next() {
+        match table.head_at(part) {
+            Head::Part(_) => {}
+            Head::Parameter(index) => mark(Generic::UpToLifetimes(index), known),
+            _ => walk.enter(table.children_at(part)),
         }
     }
 }

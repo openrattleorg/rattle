@@ -4,7 +4,7 @@
 
 use crate::aws::{format_emf, AwsClient, AwsConfig, MAX_EMF_METRICS};
 use crate::azure::{format_custom_metric, AzureClient, AzureConfig};
-use crate::error::Error;
+use crate::error::{parse_server_error, Error};
 use crate::gcp::{format_log_line, GcpClient, GcpConfig};
 use crate::point::{
     build_endpoint_url, LogEntry, MetricPoint, Severity, MAX_BATCH, MAX_BODY, MAX_MESSAGE, MAX_NAME,
@@ -617,6 +617,37 @@ fn server_error_parses_json_code_and_message() {
         }
         other => panic!("expected Server error, got {other:?}"),
     }
+}
+
+#[test]
+fn a_refusal_has_the_name_that_the_service_gives_it() {
+    // The first three are what the services answered to a request with no valid key, on 2026-12-30, the messages cut.
+    let google = r#"{"error":{"code":401,"message":"No token.","status":"UNAUTHENTICATED","details":[]}}"#;
+    let logs = r#"{"__type":"InvalidSignatureException","message":"Signature expired."}"#;
+    let metrics = "<ErrorResponse xmlns=\"http://monitoring.amazonaws.com/doc/2010-08-01/\">\n  <Error>\n    <Type>Sender</Type>\n    \
+                   <Code>SignatureDoesNotMatch</Code>\n    <Message>Not yet current.</Message>\n  </Error>\n</ErrorResponse>\n";
+    for (status, body, code, message) in [
+        (401, google, "UNAUTHENTICATED", "No token."),
+        (400, logs, "InvalidSignatureException", "Signature expired."),
+        (403, metrics, "SignatureDoesNotMatch", "Not yet current."),
+        (403, r#"{"error":{"code":"AuthorizationFailed","message":"No."}}"#, "AuthorizationFailed", "No."),
+        (403, r#"{"error":{"code":403,"message":"No."}}"#, "", "No."),
+        (403, r#"{"status":403,"code":"Forbidden","message":"No."}"#, "Forbidden", "No."),
+        (403, r#"{"__type":"N\u0430me"}"#, "Nme", ""),
+        (400, r#"{"__type":"x.y#Not_Found.Here:http://internal.amazon.com/coral/x.y/#z"}"#, "Not_Found.Here", ""),
+        (403, "<Code>Bad\n\u{1b}[1mName</Code>", "Bad1mName", ""),
+        (400, "<Message>&lt;b&gt; &quot;R&amp;D&quot; isn&apos;t &#233;&#xE9; here</Message>", "", "<b> \"R&D\" isn't \u{e9}\u{e9} here"),
+        (400, "<Message>&amp;lt; a & b; &no; &; &#; &#x110000; &#xD800; &lt</Message>", "", "&lt; a & b; &no; &; &#; &#x110000; &#xD800; &lt"),
+        (502, "<html>", "", ""),
+        (502, "<Code>cut", "", ""),
+    ] {
+        let response = client::Response { status, headers: Vec::new(), body: body.as_bytes().to_vec() };
+        let Error::Server(refused) = parse_server_error(&response) else { panic!("{body}") };
+        assert_eq!((refused.status, refused.code.as_str(), refused.message.as_str()), (status, code, message), "{body}");
+    }
+    let body = format!("<Code>{}</Code>", "x".repeat(1000)).into_bytes();
+    let Error::Server(refused) = parse_server_error(&client::Response { status: 400, headers: Vec::new(), body }) else { panic!() };
+    assert_eq!(refused.code, "x".repeat(64));
 }
 
 // ---- Validation & secret redaction ----

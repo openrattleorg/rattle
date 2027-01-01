@@ -252,8 +252,11 @@ fn an_emitted_event_needs_a_name_a_listener_can_use_and_a_new_app_starts_empty()
     for bad in ["", "Value", "value_change", "9lives", "a b"] {
         assert_eq!(emit::emit(bad, Value::Null), Err(emit::EmitError::BadName(bad.into())));
     }
-    // Queued outside any dispatch: the next app must not send it.
-    emit::emit("stale", Value::Null).unwrap();
+    // Outside any event of a page nothing would ever take it, so it is refused, and not sent by the next app.
+    assert_eq!(emit::emit("stale", Value::Null), Err(emit::EmitError::NoPage));
+    assert!(emit::take().is_empty());
+    // Queued inside an event and never taken: the next app must not send it.
+    crate::script::in_page_event(|| emit::emit("stale", Value::Null).unwrap());
     assert!(start::<Dial>(0) > 0);
     let len = dispatch(&custom(&[], "dial-set", r#"{"value":1}"#));
     let text = PAGE.with_borrow(|slot| String::from_utf8(slot.as_ref().unwrap().bytes[..len].to_vec()).unwrap());

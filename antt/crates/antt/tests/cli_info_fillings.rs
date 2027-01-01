@@ -1500,5 +1500,88 @@ fn the_step_limit_holds_for_the_check_of_a_core_text() {
     assert_eq!(whole.status.code(), Some(0), "{whole:?}");
     assert!(!String::from_utf8_lossy(&whole.stdout).contains("ResourceLimit"));
     json_of(&whole);
+}
+
+/// A hole inside a tactic call answers with its goal and context at its place, as a plain
+/// hole does: `rw e ?m`'s hole stands at the rewritten goal.
+#[test]
+fn asked_inside_a_tactic_call_it_gives_the_holes_goal() {
+    let dir = fresh("tactic-hole");
+    let text = "\
+pub data ℕ : Type 0 where
+  zero : ℕ
+  suc : ℕ → ℕ
+
+pub eq_self : (n : ℕ) → Path ℕ n n
+eq_self n = λ _. n
+
+pub t : (n : ℕ) → Path ℕ (suc n) (suc n)
+t n = rw (eq_self n) ?m
+";
+    common::write(dir.join("Lib.antt"), text).expect("written");
+    let line = text
+        .lines()
+        .position(|l| l.contains("?m"))
+        .expect("the hole")
+        + 1;
+    let column = text
+        .lines()
+        .nth(line - 1)
+        .expect("the line")
+        .find("?m")
+        .expect("the hole")
+        + 1;
+    // (the hover itself: the diagnostic of a hole names the goal too)
+    let out = antt(
+        &dir,
+        &["info", "--json", &format!("Lib.antt:{line}:{column}")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let hover = &json_of(&out)["hover"];
+    assert_eq!(hover["declared"], "⊢ Path ℕ (suc n) (suc n)", "{hover}");
+    assert_eq!(hover["context"], "n : ℕ", "{hover}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A step that is no hole — a tactic call whose last argument has the wrong type — answers
+/// at its place with what it was checked against: the goal it stood at.
+#[test]
+fn asked_at_a_failing_step_it_gives_what_it_was_checked_against() {
+    let dir = fresh("failing-step");
+    let text = "\
+pub data ℕ : Type 0 where
+  zero : ℕ
+  suc : ℕ → ℕ
+
+pub eq_self : (n : ℕ) → Path ℕ n n
+eq_self n = λ _. n
+
+pub idf : {A : Type 0} → A → A
+idf x = x
+
+pub t : (P : ℕ → Type 0) (n : ℕ) → P (idf {A = ℕ → ℕ} suc n)
+t P n = rw (eq_self n) (n, n)
+";
+    common::write(dir.join("Lib.antt"), text).expect("written");
+    let line = text
+        .lines()
+        .position(|l| l.contains("rw (eq_self n) (n, n)"))
+        .expect("the call")
+        + 1;
+    let column = text
+        .lines()
+        .nth(line - 1)
+        .expect("the line")
+        .rfind("(n, n)")
+        .expect("the argument")
+        + 1;
+    let out = antt(&dir, &["info", &format!("Lib.antt:{line}:{column}")]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let words = said(&out);
+    // (as the surface language writes it, with the name of an implicit argument)
+    assert!(
+        words.contains("⊢ P (idf {A = ℕ → ℕ} (λ x. suc x) n)"),
+        "{words}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

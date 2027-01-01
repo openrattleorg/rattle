@@ -16,6 +16,16 @@ use pool::Pool;
 use std::collections::HashMap;
 use syntax::{ItemIn, ItemKind};
 
+/// Whether one of the added items is a trait.
+fn has_trait(added: Source<'_>) -> bool {
+    for origin in added.items() {
+        if matches!(origin.item().kind(), ItemKind::Trait(_)) {
+            return true;
+        }
+    }
+    false
+}
+
 impl Definitions {
     /// Like [`Self::update_file`], for an edit that only adds items next to each other. The others may
     /// have macros and computed constants, since they stay as they are.
@@ -37,6 +47,8 @@ impl Definitions {
             || contents.has_macros(added)
             || !contents.crate_wide().is_empty()
             || imports_impls(self, &contents.modules(new.module()))
+            // A new trait may have a method of the same name as one that only passes calls on.
+            || (!self.passing_on.is_empty() && has_trait(added))
             || !self.are_plain_and_new(added)
         {
             return None;

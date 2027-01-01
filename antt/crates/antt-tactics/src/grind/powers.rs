@@ -42,7 +42,8 @@ impl Search<'_, '_, '_> {
         if !self.call.for_search {
             let wants = &mut self.met.wants;
             wants.more |= step && less.is_none() && !self.ground;
-            wants.exponents |= less.is_some() || !plain || step && self.ground;
+            wants.exponents |=
+                less.is_some() || !plain || step && self.ground || self.products.powers.len() > 1;
             wants.widest |= open;
         }
         let due = means.exponents || step && (means.more || self.numeral(c).is_some());
@@ -148,14 +149,228 @@ impl Search<'_, '_, '_> {
     pub fn late_powers(&mut self) -> Try<bool> {
         let all = self.products.powers.so_far();
         let added = all.iter().filter(|&&n| self.by_its_own_form(n)).count() > 0;
-        if added || !self.how.means.widest {
-            return Ok(added);
+        if added {
+            return Ok(true);
+        }
+        if self.how.means.exponents && self.exponents_apart(&all, true)? {
+            return Ok(true);
+        }
+        if !self.how.means.widest {
+            return Ok(false);
         }
         let by_the_class = |&n: &N| {
             let form = (self.form(self.kid(n, 1))).filter(|&it| self.head(it) == Head::Suc);
             form.is_some_and(|it| self.opened(n, it))
         };
-        Ok(all.iter().any(by_the_class) || self.exponents_apart(&all)?)
+        Ok(all.iter().any(by_the_class) || self.exponents_apart(&all, false)?)
+    }
+
+    fn mark_pow_brought(&mut self, p: N) {
+        if !self.products.powers.so_far().contains(&p) {
+            self.products.pow_brought.insert(p);
+        }
+    }
+
+    /// Proves `1 ≤ c ^ d` when `1 ≤ c`, returning `(pow_d, proof)` where `pow_d` is joined with `c ^ d`.
+    fn pow_pos_of(&mut self, c: N, d: N) -> Try<Option<(N, P)>> {
+        let one = self.numeral_term(&Int::ONE);
+        if let Some(less) = self
+            .numeral(c)
+            .filter(|it| it.is_pos())
+            .map(|it| it - &Int::ONE)
+        {
+            let (less, pow_d) = (self.numeral_term(&less), self.operate(K::Pow, &[c, d]));
+            self.mark_pow_brought(pow_d);
+            let (at, says) = ([less, d].map(|it| self.term(it)), self.order(one, pow_d));
+            let by = self.by(K::PowPos, &at, Of::Type(self.ty(says)));
+            self.know_an_order(one, pow_d, by);
+            return Ok(Some((pow_d, by)));
+        }
+        if self.follows_le(one, c)?.is_none() {
+            return Ok(None);
+        }
+        let c_less = self.operate(K::Sub, &[c, one]);
+        let sc = self.suc(c_less);
+        let Some(p_c) = self.follows_eq(sc, c)? else {
+            return Ok(None);
+        };
+        let sc_pow_d = self.operate(K::Pow, &[sc, d]);
+        let c_pow_d = self.operate(K::Pow, &[c, d]);
+        self.mark_pow_brought(sc_pow_d);
+        self.mark_pow_brought(c_pow_d);
+        let (at, says) = (
+            [c_less, d].map(|it| self.term(it)),
+            self.order(one, sc_pow_d),
+        );
+        let by = self.by(K::PowPos, &at, Of::Type(self.ty(says)));
+        self.know_an_order(one, sc_pow_d, by);
+        let p_pow = self.along(sc_pow_d, &[(0, p_c)], c_pow_d);
+        self.see_and_join(p_pow);
+        Ok(Some((sc_pow_d, by)))
+    }
+
+    /// Joins `target` (which converts with `c ^ k`) with `c ^ a * c ^ (k - a)` and asserts `c ^ a ≤ target`
+    /// (or `c * c ^ j ≤ target` when `strict` and `a = suc j`).
+    fn prove_pow_le(&mut self, c: N, j: N, target: N, k: N, strict: bool) -> Try<bool> {
+        let one = self.numeral_term(&Int::ONE);
+        let a = if strict { self.suc(j) } else { j };
+        if self.follows_le(a, k)?.is_none() {
+            return Ok(false);
+        }
+        let d = self.operate(K::Sub, &[k, a]);
+        let sum = self.operate(K::Add, &[a, d]);
+        let Some(by_exp) = self.follows_eq(sum, k)? else {
+            return Ok(false);
+        };
+        let pow_sum = self.operate(K::Pow, &[c, sum]);
+        if self.operation(pow_sum) != Some(K::Pow) {
+            return Ok(false);
+        }
+        self.mark_pow_brought(pow_sum);
+        let Some((pow_d, by_pos)) = self.pow_pos_of(c, d)? else {
+            return Ok(false);
+        };
+        let pow_a = self.operate(K::Pow, &[c, a]);
+        let c_pow_d = self.operate(K::Pow, &[c, d]);
+        self.mark_pow_brought(pow_a);
+        self.mark_pow_brought(c_pow_d);
+        let prod = self.operate(K::Mul, &[pow_a, c_pow_d]);
+        let p_to_target = self.along(pow_sum, &[(1, by_exp)], target);
+        let p_sum = self.by_path(K::PowSum, &[c, a, d], [pow_sum, prod]);
+        let p_from_target = self.sym(p_to_target);
+        let p_target_prod = self.trans(&[p_from_target, p_sum]);
+        self.see_and_join(p_target_prod);
+        if strict {
+            let _ = self.pow_pos_of(c, j)?;
+            let pow_j = self.operate(K::Pow, &[c, j]);
+            let stepped = self.operate(K::Mul, &[c, pow_j]);
+            let p_step = self.by_path(K::PowStep, &[c, j], [pow_a, stepped]);
+            self.see_and_join(p_step);
+            if self.numeral(c).is_none() {
+                let two = self.numeral_term(&Int::from(2));
+                if let Some(ge2) = self.follows_le(two, c)? {
+                    let l2 = self.operate(K::Mul, &[pow_j, two]);
+                    let r2 = self.operate(K::Mul, &[pow_j, c]);
+                    let comm = self.alike_multiplied_out(r2, stepped);
+                    self.see_and_join(comm);
+                    let says = self.order(l2, r2);
+                    let args = [self.term(pow_j), self.term(two), self.term(c), ge2];
+                    let le2 = self.by(K::LeMul, &args, Of::Type(self.ty(says)));
+                    self.know_an_order(l2, r2, le2);
+                }
+            }
+        }
+        let lhs = self.operate(K::Mul, &[pow_a, one]);
+        let rhs = self.operate(K::Mul, &[pow_a, pow_d]);
+        let says = self.order(lhs, rhs);
+        let args = [self.term(pow_a), self.term(one), self.term(pow_d), by_pos];
+        let le_mul = self.by(K::LeMul, &args, Of::Type(self.ty(says)));
+        self.know_an_order(lhs, rhs, le_mul);
+        Ok(true)
+    }
+
+    /// Proves power monotonicity `j ≤ k → c ^ j ≤ c ^ k` (and `j < k → c * c ^ j ≤ c ^ k`) when the model violates it,
+    /// both between two powers of one base and between a numeral-base power and a seen numeral upper bound.
+    pub fn monotone_powers(&mut self) -> Try<bool> {
+        let all = self.products.powers.so_far();
+        let two = Int::from(2);
+        for &m in &all {
+            if self.products.pow_brought.contains(&m) {
+                continue;
+            }
+            let (base, j) = self.base_and_exponent(m);
+            if self.numeral(base).is_none()
+                && self.value(m).is_zero()
+                && self.value(base).is_pos()
+                && self.products.of_powers.insert((m, m))
+                && self.pow_pos_of(base, j)?.is_some()
+            {
+                return Ok(true);
+            }
+            for &n in &all {
+                if n == m
+                    || self.products.pow_brought.contains(&n)
+                    || self.products.opened_to.get(&n).is_some()
+                {
+                    continue;
+                }
+                self.toil(1);
+                let (c, k) = self.base_and_exponent(n);
+                if !self.same(c, base) {
+                    continue;
+                }
+                let vj = self.value(j);
+                let vk = self.value(k);
+                if vj > vk {
+                    continue;
+                }
+                let vm = self.value(m);
+                let vn = self.value(n);
+                let vc = self.value(c);
+                let strict = vj < vk && vc >= two && &vc * &vm > vn;
+                let non_strict = vm > vn;
+                if !(strict || non_strict) {
+                    continue;
+                }
+                let tag = u64::MAX ^ (self.way.depth.0 << 2 | u64::from(strict) << 1 | 1);
+                if !self.products.held_apart.insert((n, m, tag)) {
+                    continue;
+                }
+                if strict && self.prove_pow_le(c, j, n, k, true)? {
+                    return Ok(true);
+                }
+                if non_strict && self.prove_pow_le(c, j, n, k, false)? {
+                    return Ok(true);
+                }
+            }
+            // Also compare a numeral-base power `c ^ j` against seen numeral bounds (e.g. `2 ^ place ≤ 2 ^ 63` folded to a numeral).
+            let Some(cb) = self
+                .numeral(base)
+                .filter(|it| *it >= &two && it.bits() <= 64)
+                .cloned()
+            else {
+                continue;
+            };
+            if self.numeral(j).is_some() {
+                continue;
+            }
+            let vm = self.value(m);
+            let vm_plus = &vm + &Int::ONE;
+            let seen_nums: Vec<(N, Int)> = self
+                .equal
+                .seen
+                .iter()
+                .filter_map(|&u| {
+                    let v = self.numeral(u)?;
+                    (v.is_pos() && v.bits() <= BITS as u32 && v <= &vm_plus).then(|| (u, v.clone()))
+                })
+                .collect();
+            for (u, bound) in seen_nums {
+                let target_bound = if bound < vm {
+                    bound.clone()
+                } else {
+                    &vm - &Int::ONE
+                };
+                if !target_bound.is_pos() {
+                    continue;
+                }
+                let tried = (u, m, u64::MAX ^ (self.way.depth.0 << 2 | 3));
+                if self.products.held_apart.contains(&tried) {
+                    continue;
+                }
+                let (exp, pow_val) = self.floor_log(&cb, &target_bound);
+                if self.value(j) > Int::from(exp) {
+                    continue;
+                }
+                self.products.held_apart.insert(tried);
+                let k_term = self.numeral_term(&Int::from(exp));
+                let target = self.numeral_term(&pow_val);
+                if self.prove_pow_le(base, j, target, k_term, false)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The next case for which `exponents_apart` asks. Else, for a numeral's power with a wrong value: its exponent is proved to be a
@@ -192,9 +407,9 @@ impl Search<'_, '_, '_> {
         Ok(None)
     }
 
-    /// Relates two powers of one base whose exponents differ by a small number. If they only may, a case is asked for, once for each
-    /// exponent.
-    fn exponents_apart(&mut self, all: &[N]) -> Try<bool> {
+    /// Relates two powers of one base whose exponents differ by a small number (or, for numerals, by any exponent of a power already in
+    /// sight). If they only may, a case is asked for, once for each exponent.
+    fn exponents_apart(&mut self, all: &[N], numerals_only: bool) -> Try<bool> {
         for &n in all {
             for &m in all {
                 if self.products.opened_to.get(&n).is_some() {
@@ -202,29 +417,67 @@ impl Search<'_, '_, '_> {
                 }
                 self.toil(1);
                 let ((c, k), (base, j)) = (self.base_and_exponent(n), self.base_and_exponent(m));
+                if numerals_only && (self.numeral(k).is_none() || self.numeral(j).is_none()) {
+                    continue;
+                }
                 let key = (n, m, self.way.depth.0);
                 if n == m || !self.same(c, base) || self.products.held_apart.contains(&key) {
                     continue;
                 }
                 let apart = &self.value(k) - &self.value(j);
-                if !matches!(apart.to_i128(), Some(1..=APART)) {
+                let in_sight = numerals_only
+                    && apart.is_pos()
+                    && all.iter().any(|&p| {
+                        let (b, e) = self.base_and_exponent(p);
+                        self.same(c, b) && self.numeral(e) == Some(&apart)
+                    });
+                if !in_sight && !matches!(apart.to_i128(), Some(1..=APART)) {
                     continue;
                 }
                 self.products.held_apart.insert(key);
                 let apart = self.numeral_term(&apart);
                 let sum = self.operate(K::Add, &[j, apart]);
-                if let Some(by) = self.follows_eq(k, sum)?
-                    && let Some(then) = self.by_its_exponent(c, sum)
-                {
-                    let path = self.at_the_exponent(n, by, then);
-                    self.open_by(n, path);
-                    return Ok(true);
-                } else if self.products.apart.iter().all(|it| it.0 != k) {
+                if let Some(by) = self.follows_eq(k, sum)? {
+                    let then = if self.operation(sum) == Some(K::Add) {
+                        self.by_its_exponent(c, sum)
+                    } else {
+                        // `j + apart` computed to a numeral (`sum`); apply `PowSum` directly at `(c, j, apart)`.
+                        let power = |s: &mut Self, e| s.operate(K::Pow, &[c, e]);
+                        let (whole, both) =
+                            (power(self, sum), [power(self, j), power(self, apart)]);
+                        let to = self.operate(K::Mul, &both);
+                        Some(self.by_path(K::PowSum, &[c, j, apart], [whole, to]))
+                    };
+                    if let Some(then) = then {
+                        let path = if self.same(k, sum) && k == sum {
+                            then
+                        } else {
+                            self.at_the_exponent(n, by, then)
+                        };
+                        self.open_by(n, path);
+                        return Ok(true);
+                    }
+                } else if !numerals_only && self.products.apart.iter().all(|it| it.0 != k) {
                     self.products.apart.push((k, sum));
                     return Ok(true);
                 }
             }
         }
         Ok(false)
+    }
+
+    /// Largest `(k, base ^ k)` such that `base ^ k ≤ bound`, for `base ≥ 2` and `bound ≥ 1`. Each step is paid for.
+    fn floor_log(&mut self, base: &Int, bound: &Int) -> (i128, Int) {
+        let mut k = 0i128;
+        let mut cur = Int::ONE;
+        loop {
+            self.toil(1);
+            let next = self.times(&cur, base);
+            if &next > bound || next.bits() > BITS as u32 {
+                return (k, cur);
+            }
+            cur = next;
+            k += 1;
+        }
     }
 }

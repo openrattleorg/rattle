@@ -1,0 +1,191 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXEmitted.ElementwiseState use Expr, World, address, eval-expr, gpu-index, in-range
+from PTXEmitted.ElementwiseState.Expr use input, param, product, sum
+from PTXEmitted.ElementwiseStep use Abi
+from PTXEmitted.Emitted use Env, Floats, Instr, Thread, action, set
+from PTXEmitted.Emitted.Act use load, next, store
+use PTXEmitted.EmittedVectorAdd as Vector
+from PTXEmitted.EmittedVectorAdd use Config, Mem, Point, accessible
+from PTXEmitted.EmittedVectorAddProof.Arithmetic use byte-offset, index-fits, kernel-index-exact
+from PTXEmitted.EmittedVectorAddStatement use reads, writes
+from PTXModel.Interleaving use Access, log-access
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+-- A one-row launch with the values of the declared slots and its initial memory.
+pub record Launch (F : Type 0) : Type 0 where
+  pub blocks : ℕ
+  pub threads : ℕ
+  pub param64 : ℕ → ℕ
+  pub param32 : ℕ → ℕ
+  pub memory : Mem F
+
+abbrev pub environment : {F : Type 0} → Launch F → Point → Env
+environment l q = record {
+  param64 = l.param64;
+  param32 = l.param32;
+  block-x = q.0;
+  width-x = l.threads;
+  thread-x = q.1;
+}
+
+abbrev pub from-vector-add : {F : Type 0} → Vector.Launch → Mem F → Launch F
+from-vector-add l m = record {
+  blocks = l.blocks;
+  threads = l.threads;
+  param64 = (Vector.environment l (0, 0)).param64;
+  param32 = (Vector.environment l (0, 0)).param32;
+  memory = m;
+}
+
+pub vector-environment : {F : Type 0} (l : Vector.Launch) (m : Mem F) (q : Point)
+    → environment (from-vector-add l m) q ≡ Vector.environment l q
+vector-environment l m q = refl
+
+abbrev pub index : {F : Type 0} → Launch F → Point → ℕ
+index l q = q.0 * l.threads + q.1
+
+abbrev pub cell : {F : Type 0} → Launch F → ℕ → ℕ → ℕ
+cell l slot i = Vector.cell (l.param64 slot) i
+
+abbrev pub PointIn : {F : Type 0} → Launch F → Point → Type 0
+PointIn l q = (q.0 < l.blocks) × (q.1 < l.threads)
+
+abbrev pub InGrid : {F : Type 0} → List Point → Launch F → Type 0
+InGrid [] l = Unit
+InGrid (q ∷ rest) l = PointIn l q × InGrid rest l
+
+abbrev pub geometry : {F : Type 0} (l : Launch F) (n : ℕ) → n < 4294967296 → Vector.Launch
+geometry l n fits = record {
+  blocks = l.blocks;
+  threads = l.threads;
+  a = 0;
+  b = 0;
+  out = 0;
+  n = n;
+  n-fits = fits;
+}
+
+pub grid-guard :
+    {F : Type 0} (l : Launch F) (abi : Abi) (q : Point)
+    (fits : l.param32 abi.length-slot < 4294967296)
+    → PointIn l q
+    → l.blocks * l.threads ≤ 4294967296
+    → in-range abi.length-slot (environment l q) ≡ ltb (index l q) (l.param32 abi.length-slot)
+grid-guard l abi q fits point capacity =
+    ap₂ ltb (kernel-index-exact (geometry l (l.param32 abi.length-slot) fits) q point capacity)
+      (mod-eq_of_lt fits)
+
+pub grid-cell : {F : Type 0} (l : Launch F) (q : Point) (slot : ℕ)
+    → PointIn l q
+    → l.blocks * l.threads ≤ 4294967296
+    → address (environment l q) slot ≡ cell l slot (index l q)
+grid-cell l q slot point capacity =
+    let g = geometry l 0 omega in
+    let linear : gpu-index (environment l q) ≡ index l q = kernel-index-exact g q point capacity in
+    rw (linear, byte-offset (index l q) (index-fits g q point capacity)) refl
+
+abbrev pub value-at : {F : Type 0} → Floats F → Launch F → ℕ → Expr → F
+value-at floats l i (input slot) = l.memory (cell l slot i)
+value-at floats l i (sum x y) = floats.add (value-at floats l i x) (value-at floats l i y)
+value-at floats l i (product x y) = floats.mul (value-at floats l i x) (value-at floats l i y)
+value-at floats l i (param slot) = floats.param slot
+
+abbrev pub world : {F : Type 0} → Floats F → Launch F → Point → World F
+world floats l q = record {
+  env = environment l q;
+  floats = floats;
+  initial = l.memory 0;
+  memory = l.memory;
+}
+
+pub grid-value : {F : Type 0} (floats : Floats F) (l : Launch F) (q : Point)
+    → PointIn l q
+    → l.blocks * l.threads ≤ 4294967296
+    → (expr : Expr) → eval-expr (world floats l q) expr ≡ value-at floats l (index l q) expr
+grid-value floats l q inside fits (input slot) = ap l.memory (grid-cell l q slot inside fits)
+grid-value floats l q inside fits (sum a b) =
+    ap₂ floats.add (grid-value floats l q inside fits a) (grid-value floats l q inside fits b)
+grid-value floats l q inside fits (product a b) =
+    ap₂ floats.mul (grid-value floats l q inside fits a) (grid-value floats l q inside fits b)
+grid-value floats l q inside fits (param slot) = refl
+
+abbrev pub tick : {F : Type 0}
+    → Floats F
+    → List Instr
+    → ℕ
+    → Env
+    → (ℕ → Bool)
+    → Thread F
+    → Mem F
+    → Option (Thread F × Mem F × Option Access)
+tick floats code bytes env valid t m =
+    cond t.halted (some (t, m, none)) (elim (action floats code bytes env t) [
+      | some (next s) ↦ some (s, m, none)
+      | some (load x k) ↦ cond (accessible valid x) (some (k (m x), m, some (reads x))) none
+      | some (store x v s) ↦ cond (accessible valid x) (some (s, set m x v, some (writes x))) none
+      | none ↦ none
+    ])
+
+abbrev pub turn : {F : Type 0}
+    → Floats F
+    → List Instr
+    → Abi
+    → Launch F
+    → (ℕ → Bool)
+    → Point
+    → Config F
+    → Option (Config F)
+turn floats code abi l valid q s =
+    let i = index l q in
+    elim (tick floats code abi.private-bytes (environment l q) valid (s.locals i) s.mem) [
+      | none ↦ none
+      | some r ↦
+          some
+            (record { locals = set s.locals i r.0; mem = r.1; events = log-access i r.2 s.events })
+    ]
+
+abbrev pub run : {F : Type 0}
+    → Floats F
+    → List Instr
+    → Abi
+    → Launch F
+    → (ℕ → Bool)
+    → List Point
+    → Config F
+    → Option (Config F)
+run floats code abi l valid [] s = some s
+run floats code abi l valid (q ∷ rest) s = elim (turn floats code abi l valid q s) [
+  | none ↦ none
+  | some updated ↦ run floats code abi l valid rest updated
+]
+
+pub vector-run :
+    {F : Type 0} (floats : Floats F) (code : List Instr) (abi : Abi) (l : Vector.Launch) (m : Mem F)
+    (valid : ℕ → Bool) (order : List Point) (s : Config F)
+    → abi.private-bytes ≡ Vector.values-bytes
+    → run floats code abi (from-vector-add l m) valid order s ≡ Vector.run floats code l valid order s
+vector-run floats code abi l m valid [] s bytes = refl
+vector-run floats code abi l m valid (q ∷ rest) s bytes =
+    let continue : Option (Config _) → Option (Config _) = λ result. elim result [
+      | none ↦ none
+      | some t ↦ run floats code abi (from-vector-add l m) valid rest t
+    ] in
+    let agree : turn floats code abi (from-vector-add l m) valid q s
+        ≡ Vector.turn floats code l valid q s =
+      rw bytes refl in
+    ap continue agree
+    ∙ elim (Vector.turn floats code l valid q s)
+        as (λ result.
+          continue result
+          ≡ elim result [ none ↦ none | some t ↦ Vector.run floats code l valid rest t ]) [
+            | none ↦ refl
+            | some t ↦ vector-run floats code abi l m valid rest t bytes
+          ]

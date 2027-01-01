@@ -20,6 +20,7 @@
 //! (default "copy"). A zone that does not take the drag lets the zone
 //! around it try.
 
+use std::collections::BTreeSet;
 use crate::files::{accepts, FileInfo};
 use ui::diff::Path;
 use ui::element::{Element, Node};
@@ -72,6 +73,20 @@ impl Transfer {
         let kind = kind.trim().to_ascii_lowercase();
         self.items.retain(|(existing, _)| *existing != kind);
         self.items.push((kind, data.to_string()));
+        self
+    }
+
+    /// [`Transfer::with`] for each pair in turn, in time that does not grow with
+    /// the square of their number, as when the pairs come from outside.
+    pub fn with_all<'a>(mut self, pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Transfer {
+        let mut items = std::mem::take(&mut self.items);
+        items.extend(pairs.into_iter().map(|(kind, data)| (kind.trim().to_ascii_lowercase(), data.to_string())));
+        // The last of each kind stays, where it stood.
+        let mut seen = BTreeSet::new();
+        let mut kept: Vec<bool> = items.iter().rev().map(|(kind, _)| seen.insert(kind.as_str())).collect();
+        let mut items: Vec<(String, String)> = items.into_iter().rev().zip(kept.drain(..)).filter(|(_, keep)| *keep).map(|(item, _)| item).collect();
+        items.reverse();
+        self.items = items;
         self
     }
 

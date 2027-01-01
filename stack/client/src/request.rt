@@ -1,7 +1,7 @@
 //! Writing a request: request line, fields and body, as bytes.
 //!
-//! Owns: `Request`, `to_bytes`, `to_bytes_keep_alive`, `head_bytes`,
-//! `head_bytes_keep_alive` and `body_bytes`.
+//! Owns: `Request`, `to_bytes`, `write_to`, `to_bytes_keep_alive`, `head_bytes`,
+//! `head_bytes_to`, `head_bytes_keep_alive` and `body_bytes`.
 //! Never absorbs: writing to the socket, which is `lib.rt`.
 //! The properties it keeps, tested in `tests.rs`: nothing the caller gives
 //! can split or add a request: a method or field name that is not a token,
@@ -13,8 +13,13 @@
 //! open (HTTP/1.1 defaults to persistent, RFC 9112 section 9.3). A request
 //! that opts into `Expect: 100-continue` (RFC 9110 section 10.1.1) writes the
 //! field and can give its head and body separately, so `lib.rt` can send the
-//! head first and wait for the interim answer before the body.
+//! head first and wait for the interim answer before the body. Through a
+//! proxy, the target is written in absolute-form (RFC 9112 section 3.2.2)
+//! and `Proxy-Authorization` is added when the proxy has one; that field
+//! comes only from a `Proxy`, whose constructor refuses the same bytes, and
+//! without a proxy it is never written.
 
+use crate::proxy::Proxy;
 use crate::url::Url;
 use crate::Error;
 
@@ -41,11 +46,11 @@ impl Request {
     /// Adds a field, refusing one that would break the request.
     pub fn header(mut self, name: &str, value: &str) -> Result<Request, Error> {
         let ours = ["host", "content-length", "transfer-encoding", "connection"];
-        if !is_token(name) || ours.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        if !is_token(name) || ours.iter().any(|n| name.eq_ignore_ascii_case(n)) || name.eq_ignore_ascii_case("proxy-authorization") {
             return Err(Error::BadRequest("a field name that is not a token, or one this client writes itself"));
         }
         if value.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
-            return Err(Error::BadRequest("a field value with a control byte"));
+            return Err(Error::BadRequest("a field value with a control byte other than TAB, or DEL"));
         }
         self.headers.push((name.to_string(), value.to_string()));
         Ok(self)
@@ -91,30 +96,54 @@ impl Request {
     /// The request line, fields and blank line, without the body. A request
     /// that opted into `Expect: 100-continue` says so here.
     pub fn head_bytes(&self) -> Vec<u8> {
-        self.write_head(true)
+        self.write_head(None, true)
+    }
+
+    /// `head_bytes` through `proxy`, when there is one: the target in
+    /// absolute-form, and `Proxy-Authorization` when the proxy has one.
+    pub fn head_bytes_to(&self, proxy: Option<&Proxy>) -> Vec<u8> {
+        self.write_head(proxy, true)
     }
 
     /// Like `head_bytes`, without `Connection: close`, for a connection the
     /// pool keeps open.
     pub fn head_bytes_keep_alive(&self) -> Vec<u8> {
-        self.write_head(false)
+        self.write_head(None, false)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.write(true)
+        self.write_to(None)
+    }
+
+    /// Writes the request as bytes. Through `proxy`, the target is given in
+    /// absolute-form (RFC 9112 section 3.2.2) and `Proxy-Authorization` is
+    /// added when the proxy has one; without a proxy, the target is the path
+    /// and no `Proxy-Authorization` is ever written.
+    pub fn write_to(&self, proxy: Option<&Proxy>) -> Vec<u8> {
+        self.write(proxy, true)
     }
 
     /// The request bytes for a connection the pool keeps open: the same
     /// request, but without `Connection: close` (RFC 9112 section 9.3:
     /// HTTP/1.1 defaults to a persistent connection).
     pub fn to_bytes_keep_alive(&self) -> Vec<u8> {
-        self.write(false)
+        self.write(None, false)
     }
 
-    fn write_head(&self, close: bool) -> Vec<u8> {
-        let mut out = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", self.method, self.url.target, self.url.authority());
+    /// The head for `proxy` (absolute-form), or for the server itself.
+    pub(crate) fn write_head(&self, proxy: Option<&Proxy>, close: bool) -> Vec<u8> {
+        let target = match proxy {
+            Some(_) => format!("http://{}{}", self.url.authority(), self.url.target),
+            None => self.url.target.clone(),
+        };
+        let mut out = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", self.method, target, self.url.authority());
         for (name, value) in &self.headers {
             out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if let Some(proxy) = proxy {
+            if let Some(authorization) = proxy.authorization() {
+                out.push_str(&format!("Proxy-Authorization: {authorization}\r\n"));
+            }
         }
         // RFC 9110 section 10.1.1: never for a request without content.
         if self.expect_continue && !self.body.is_empty() {
@@ -131,11 +160,27 @@ impl Request {
         out.into_bytes()
     }
 
-    fn write(&self, close: bool) -> Vec<u8> {
-        let mut bytes = self.write_head(close);
+    /// The head and the body for `proxy`, or for the server itself.
+    pub(crate) fn write(&self, proxy: Option<&Proxy>, close: bool) -> Vec<u8> {
+        let mut bytes = self.write_head(proxy, close);
         bytes.extend_from_slice(&self.body);
         bytes
     }
+}
+
+/// The `CONNECT` request that asks `proxy` for a tunnel to the host of `url`. The port is always written
+/// (RFC 9112 section 3.2.3), and only the proxy reads this.
+pub(crate) fn connect_bytes(url: &Url, proxy: &Proxy) -> Vec<u8> {
+    let authority = match url.host.contains(':') {
+        true => format!("[{}]:{}", url.host, url.port),
+        false => format!("{}:{}", url.host, url.port),
+    };
+    let mut out = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(authorization) = proxy.authorization() {
+        out.push_str(&format!("Proxy-Authorization: {authorization}\r\n"));
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
 }
 
 /// RFC 9110 `token` characters, used by methods and field names.

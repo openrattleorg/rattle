@@ -313,3 +313,22 @@ fn no_page_answer_can_panic_by_construction() {
         assert!(found.is_empty(), "{file} can panic here: {found:?}");
     }
 }
+
+#[test]
+fn a_segment_that_means_something_else_on_windows_is_refused_on_every_system() {
+    use super::site::{file_for, SiteError};
+    use std::path::Path;
+
+    let dir = Path::new("site");
+    let refused = [
+        "C:", "c:x", "a:b", "a.txt::$DATA", "nul", "NUL", "nul.txt", "Con", "prn.x.y", "aux .txt", "com1", "COM9.log", "lpt1", "com\u{b9}", "CONIN$",
+        "CLOCK$", "a.", "a ", "...", "a?b", "a*", "a<b", "a>b", "a|b", "a\"b", "a\nb", "a\u{7f}", "a\\b",
+    ];
+    for name in refused {
+        let bad = Err(SiteError::BadSegment { link: "/x".into(), segment: name.into() });
+        assert_eq!(file_for(dir, "/x", &["a".into(), name.into()]), bad, "{name:?}");
+    }
+    for name in ["console", "com10", "nulled", "aux2", "lpt", "a.b", "my page", "caf\u{e9}", ".well-known"] {
+        assert_eq!(file_for(dir, "/x", &[name.into()]), Ok(dir.join(name).join("index.html")), "{name:?}");
+    }
+}

@@ -14,8 +14,19 @@ pub struct Lines {
 
 impl Lines {
     pub fn new(text: &str) -> Lines {
-        let ends = text.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(at, _)| at + 1);
-        Lines { starts: std::iter::once(0).chain(ends).collect() }
+        // CRLF is one line end. The protocol also accepts either byte alone.
+        let mut starts = vec![0];
+        for (at, byte) in text.bytes().enumerate() {
+            if byte == b'\n' || (byte == b'\r' && text.as_bytes().get(at + 1) != Some(&b'\n')) {
+                starts.push(at + 1);
+            }
+        }
+        Lines { starts }
+    }
+
+    /// How many lines there are; an empty text has one.
+    pub fn count(&self) -> usize {
+        self.starts.len()
     }
 
     /// The text of a line, without its end; empty past the last one.
@@ -46,7 +57,8 @@ impl Lines {
     /// The line and column of a byte that starts a character.
     pub fn place(&self, text: &str, offset: usize) -> (usize, usize) {
         let line = self.starts.partition_point(|&s| s <= offset) - 1;
-        (line, units(&text[self.starts[line]..offset]))
+        let before = &text[self.starts[line]..offset];
+        (line, units(before.trim_end_matches('\r')))
     }
 }
 

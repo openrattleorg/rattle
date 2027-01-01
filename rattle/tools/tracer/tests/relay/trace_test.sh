@@ -114,9 +114,11 @@ at = libc.mmap(None, ctypes.c_size_t(4096), 7, 0x22, -1, ctypes.c_long(0))
 ctypes.memmove(at, code, len(code))
 print(ctypes.CFUNCTYPE(ctypes.c_long)(at)())")
   [[ $said == -1 ]]
-  "$copy" -c "import os
-os.pread(os.open('$program', 0), 4, 77)"
-  "$tracer" calls "$TEST_TMPDIR/calls" | expect ' pread64\(.*, 4, 77\) = 4$'
+  # Linux takes the low 32 bits of a number, so the last call here is a close.
+  "$copy" -c "import ctypes, os
+os.pread(os.open('$program', 0), 4, 77)
+ctypes.CDLL(None).syscall(ctypes.c_long(2**32 + 3), ctypes.c_long(777777))"
+  "$tracer" calls "$TEST_TMPDIR/calls" | expect ' pread64\(.*, 4, 77\) = 4$' ' close\(777777\) = -9$'
 fi
 "$tracer" record "$trace" "$copy" "$TEST_TMPDIR/calls" && exit 1
 

@@ -2478,6 +2478,26 @@ ill-typed = grind arith
     assert_eq!(said["value-written"].0, "admitted");
 }
 
+/// A bound met in the search names, in the refusal itself, the hypotheses
+/// of which the first search took no instance: the line under a refusal
+/// that says it is left out in a trial, and in minted text.
+#[test]
+fn a_bound_met_names_the_hypotheses_it_took_no_instance_of() {
+    let said = report(
+        "untaken",
+        "chain : (f : ℕ → ℕ) → ((n : ℕ) → f n ≤ f (suc n)) → f 0 ≤ f 9
+chain f h = grind arith steps 10
+",
+    );
+    let (_, code, words) = &said["chain"];
+    assert_eq!(code, "grind-count-met", "{words}");
+    // (the line under a refusal says it too, so its place in the words counts)
+    let inline =
+        "so the goal may hold; the first search took no instance of `h` (if the goal needs one";
+    assert!(words.contains(inline), "{words}");
+    assert_eq!(words.matches("took no instance of").count(), 1, "{words}");
+}
+
 /// What does not unfold is named in a row and at a count, also behind an abbreviation and in a field.
 #[test]
 fn what_does_not_unfold_is_named_where_it_was_read() {
@@ -13657,6 +13677,205 @@ by_steps = refl
         ),
     );
     for name in ["is_7", "left", "by_steps"] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+}
+
+/// Same-base numeral powers past `FACTORS`, multi-quotient Euclidean mod uniqueness, and generic denial-premise / extensionality turning.
+#[test]
+fn powers_apart_quotient_sums_and_denial_extensionality() {
+    let said = report(
+        "powers-quotients-ext",
+        "pow_step : (a : ℕ) → a ^ 40 * a ≡ a ^ 41
+pow_step a = grind
+
+pow_asym : (a : ℕ) → a ^ 40 * a ^ 13 ≡ a ^ 53
+pow_asym a = grind
+
+pow_double : (a : ℕ) → (a + 1) ^ 8 ≡ (a + 1) ^ 4 * (a + 1) ^ 4
+pow_double a = grind
+
+pow_compound : (a b : ℕ) → (a + b) ^ 12 * (a + b) ^ 8 ≡ (a + b) ^ 20
+pow_compound a b = grind
+
+pow_congr : (a b c : ℕ) → a ^ 40 * b ≡ c → a ^ 41 * b ≡ a * c
+pow_congr a b c h = grind
+
+add_mod_var : (a b m : ℕ) → 0 < m → (a + b) % m ≡ (a % m + b % m) % m
+add_mod_var a b m hm = grind
+
+shift_mod_var : (a k m : ℕ) → 0 < m → (a + k * m) % m ≡ a % m
+shift_mod_var a k m hm = grind
+
+add_div_var : (a b m : ℕ) → 0 < m → (a + b) / m ≡ a / m + b / m + (a % m + b % m) / m
+add_div_var a b m hm = grind
+
+mod _ (Box : Type 0) (val : Box → ℕ)
+    (box_ext : (x y : Box) → val x ≡ val y → x ≡ y)
+    (box_ne : (x y : Box) → ¬ (x ≡ y) → ¬ (val x ≡ val y)) where
+  box_strict : (x y : Box) → val x ≤ val y → ¬ (x ≡ y) → val x < val y
+  box_strict x y h k = grind (box_ext, box_ne)
+
+  box_split : (x y z : Box) → val x ≤ val y → val y ≤ val x + 1 → val z ≡ val x + 1 → (y ≡ x) ⊎ (y ≡ z)
+  box_split x y z h k hz = grind (box_ext, box_ne)
+
+  box_counterexample : (x y z : Box) → val x ≤ val y → val y ≤ val x + 2 → val z ≡ val x + 1 → (y ≡ x) ⊎ (y ≡ z)
+  box_counterexample x y z h k hz = grind (box_ext, box_ne)
+",
+    );
+    for name in [
+        "pow_step",
+        "pow_asym",
+        "pow_double",
+        "pow_compound",
+        "pow_congr",
+        "add_mod_var",
+        "shift_mod_var",
+        "add_div_var",
+        "box_strict",
+        "box_split",
+    ] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+    assert_eq!(
+        said["box_counterexample"].0, "rejected",
+        "box_counterexample should refuse cleanly: {}",
+        said["box_counterexample"].2
+    );
+}
+
+/// A lemma with a denied equality as a premise is taken at a denial of the goal's context written either way.
+#[test]
+fn a_denial_written_the_other_way_round_serves_a_lemma() {
+    let said = report(
+        "denial-either-way",
+        "mod _ (A : Type 0) (f g : A → ℕ) (joins : (x y : A) → ¬ (x ≡ y) → f x ≡ g y) where
+  as_written : (a b : A) → ¬ (a ≡ b) → f a ≡ g b
+  as_written a b h = grind (joins)
+
+  turned : (a b : A) → ¬ (b ≡ a) → f a ≡ g b
+  turned a b h = grind (joins)
+",
+    );
+    for name in ["as_written", "turned"] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+}
+
+/// Powers of one base are monotone in their exponents, including against folded numeral upper bounds.
+#[test]
+fn powers_are_monotone_in_their_exponents() {
+    let said = report(
+        "pow-monotone",
+        "pow_63 : (k : ℕ) → k ≤ 63 → 2 ^ k ≤ 2 ^ 63
+pow_63 k h = grind arith
+
+pow_u64 : (place : ℕ) → place < 64 → 2 ^ place < 18446744073709551616
+pow_u64 place h = grind arith
+
+pow_u64_pow : (place : ℕ) → place < 64 → 2 ^ place < 2 ^ 64
+pow_u64_pow place h = grind arith
+
+pow_le_2 : (a b : ℕ) → a ≤ b → 2 ^ a ≤ 2 ^ b
+pow_le_2 a b h = grind arith
+
+pow_lt_2 : (a b : ℕ) → a < b → 2 ^ a < 2 ^ b
+pow_lt_2 a b h = grind arith
+
+pow_double_2 : (a b : ℕ) → a < b → 2 * 2 ^ a ≤ 2 ^ b
+pow_double_2 a b h = grind arith
+
+pow_le_sym : (c a b : ℕ) → 1 ≤ c → a ≤ b → c ^ a ≤ c ^ b
+pow_le_sym c a b hc h = grind arith
+
+pow_lt_sym : (c a b : ℕ) → 2 ≤ c → a < b → c ^ a < c ^ b
+pow_lt_sym c a b hc h = grind arith
+
+pow_false : (a b : ℕ) → a ≤ b → 2 ^ a < 2 ^ b
+pow_false a b h = grind arith
+",
+    );
+    for name in [
+        "pow_63",
+        "pow_u64",
+        "pow_u64_pow",
+        "pow_le_2",
+        "pow_lt_2",
+        "pow_double_2",
+        "pow_le_sym",
+        "pow_lt_sym",
+    ] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+    assert_eq!(said["pow_false"].0, "rejected", "{}", said["pow_false"].2);
+}
+
+/// Listed lemmas match closed numbers and affine-by-numeral arguments (`suc k`, `k + c`, `k - c`) modulo linear arithmetic.
+#[test]
+fn listed_lemmas_match_affine_and_closed_numbers() {
+    let said = report(
+        "affine-match",
+        "bump : ℕ → ℕ → ℕ
+bump a b = a + b + 1
+
+bump_step : (k : ℕ) → bump (k + 1) k ≡ 2 * k + 2
+unfolding bump
+bump_step k = omega arith
+
+bump_sub : (k : ℕ) → 1 ≤ k → bump (k - 1) k ≡ 2 * k
+unfolding bump
+bump_sub k h = omega arith
+
+bump_zero : (k : ℕ) → bump 0 k ≡ k + 1
+unfolding bump
+bump_zero k = omega arith
+
+g_add_ineq : (i n : ℕ) → i < n → n ≤ i + 1 → bump n i ≡ 2 * i + 2
+g_add_ineq i n h1 h2 = grind (arith, bump_step)
+
+g_sub_eq : (i n : ℕ) → i + 1 ≡ n → bump i n ≡ 2 * n
+g_sub_eq i n h = grind (arith, bump_sub)
+
+g_zero_lt1 : (i k : ℕ) → i < 1 → bump i k ≡ k + 1
+g_zero_lt1 i k h = grind (arith, bump_zero)
+
+g_add1_vs_suc : (f : ℕ → List ℕ → ℕ) (step : (k : ℕ) (xs : List ℕ) → f (k + 1) xs ≡ 42) (i : ℕ) (xs : List ℕ) → f (suc i) xs ≡ 42
+g_add1_vs_suc f step i xs = grind (arith, step)
+
+g_suc_repeated : (f : ℕ → ℕ → ℕ) (step : (k : ℕ) → f (k + 1) k ≡ 42) (i : ℕ) → f (suc i) i ≡ 42
+g_suc_repeated f step i = grind (arith, step)
+
+g_false : (i n : ℕ) → i ≤ n → bump n i ≡ 2 * i + 2
+g_false i n h = grind (arith, bump_step)
+",
+    );
+    for name in [
+        "g_add_ineq",
+        "g_sub_eq",
+        "g_zero_lt1",
+        "g_add1_vs_suc",
+        "g_suc_repeated",
+    ] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+    assert_eq!(said["g_false"].0, "rejected", "{}", said["g_false"].2);
+}
+
+/// A rule `(P x y → ⊥) → x ≡ y` is taken at a denial of the context, and where its end itself is wanted: the facts may deny `P` for
+/// all values at once.
+#[test]
+fn a_rule_with_a_denied_premise_still_serves_by_its_end() {
+    let said = report(
+        "denial-and-end",
+        "mod _ (A : Type 0) (P : A → A → Type 0) (tight : (x y : A) → (P x y → ⊥) → x ≡ y) where
+  as_an_end : ((x y : A) → P x y → ⊥) → (a b : A) → a ≡ b
+  as_an_end never a b = grind (tight)
+
+  at_a_denial : (a b : A) → (P a b → ⊥) → a ≡ b
+  at_a_denial a b h = grind (tight)
+",
+    );
+    for name in ["as_an_end", "at_a_denial"] {
         assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
     }
 }

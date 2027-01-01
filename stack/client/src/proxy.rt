@@ -1,0 +1,249 @@
+//! Forward proxy support for `http://` and `https://` requests (RFC 9110 section 7.6,
+//! RFC 9112 section 3.2.2): a caller-given proxy address, requests in
+//! absolute-form, and the environment variables `http_proxy` and `no_proxy`.
+//!
+//! Owns: `Proxy`, its address parsing, and `from_env`, which reads the
+//! environment only when the caller asks for it.
+//! Never absorbs: connecting to the proxy or writing the request, which is
+//! `lib.rt` and `request.rt`.
+//! The properties it keeps, tested in `tests/proxy.rt`: the address is a
+//! host and a port (an IPv6 address in brackets) with an optional
+//! `http://` prefix; the fields are private, so a `Proxy-Authorization`
+//! value is only given through the constructor that refuses a control byte
+//! other than TAB, and is never written on its own; `from_env`
+//! reads `http_proxy` and `https_proxy` and honors `no_proxy`, matching the variable names
+//! exactly — never `HTTP_PROXY`, which a CGI script could set from the
+//! `Proxy:` header of a request (the system lookup of a name ignores case
+//! on Windows).
+
+use crate::url::{is_host_name, Url};
+use crate::Error;
+use std::net::Ipv6Addr;
+
+/// A forward proxy: it forwards `http://` requests, and opens a tunnel for `https://` ones.
+///
+/// The fields are private: a `Proxy` is built only by the constructors,
+/// which refuse an address that does not parse and a `Proxy-Authorization`
+/// value with a control byte other than TAB, or DEL, so nothing the caller
+/// gives can split the request written through it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Proxy {
+    host: String,
+    port: u16,
+    authorization: Option<String>,
+}
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The authorization is a password: only whether there is one.
+        f.debug_struct("Proxy")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("authorization", &self.authorization.as_ref().map(|_| "..."))
+            .finish()
+    }
+}
+
+impl Proxy {
+    /// A proxy at `address` (`host:port`, optionally prefixed with
+    /// `http://`), with no authorization.
+    pub fn new(address: &str) -> Result<Proxy, Error> {
+        Self::with_authorization(address, None)
+    }
+
+    /// A proxy at `address` (`host:port`, optionally prefixed with
+    /// `http://`) with a `Proxy-Authorization` value, or `None` for none.
+    /// The value is sent to the proxy only, and is refused when it holds a
+    /// control byte other than TAB, or DEL.
+    pub fn with_authorization(address: &str, authorization: Option<&str>) -> Result<Proxy, Error> {
+        let (host, port) = parse_address(address)?;
+        if let Some(value) = authorization {
+            if value.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
+                return Err(Error::BadRequest("a Proxy-Authorization value with a control byte other than TAB, or DEL"));
+            }
+        }
+        Ok(Proxy { host, port, authorization: authorization.map(str::to_string) })
+    }
+
+    /// The proxy to connect to: a name or an address; an IPv6 address has
+    /// no brackets here.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The port to connect to.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The value of `Proxy-Authorization`, when the caller set one. It is
+    /// sent to the proxy only, never to the target.
+    pub fn authorization(&self) -> Option<&str> {
+        self.authorization.as_deref()
+    }
+}
+
+/// Reads `http_proxy` (or `https_proxy`) and `no_proxy` from the environment for `url`, and
+/// gives the proxy that applies, or `None` when there is none. `HTTP_PROXY`
+/// (uppercase) is ignored: a CGI script can set it from the `Proxy:` header
+/// of a request, and a client that followed it would send its requests
+/// through an attacker's proxy. Nothing is read unless the caller calls
+/// this function.
+///
+/// The names are matched exactly against the entries the system lists: on
+/// Windows the system lookup of a name ignores case, so looking `http_proxy`
+/// up by name would also find `HTTP_PROXY`.
+pub fn from_env(url: &Url) -> Option<Proxy> {
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
+        .collect();
+    from_vars(url, &vars)
+}
+
+/// The proxy for `url` from the environment entries `vars`, each a name and
+/// a value. Only the exact names `http_proxy`, `https_proxy` and `no_proxy` are read, never
+/// `HTTP_PROXY`: a CGI script can set the uppercase one from the `Proxy:`
+/// header of a request, and on Windows the system lookup of a name ignores
+/// case, so the entries are matched by exact name rather than looked up.
+/// An empty `http_proxy` means no proxy, a `no_proxy` that names the host
+/// bypasses the proxy, and a proxy address that does not parse gives no
+/// proxy; a `user:password@` before the host (percent-encoded, as in a URL) becomes a `Basic` `Proxy-Authorization`. A secure (`https://`) URL reads `https_proxy` instead of `http_proxy`. The address is `host:port` with an optional `http://` prefix, the
+/// form `http_proxy` commonly holds. `from_env` is this over the system
+/// environment.
+pub(crate) fn from_vars(url: &Url, vars: &[(String, String)]) -> Option<Proxy> {
+    // Each scheme has its own variable. `https://` goes through the tunnel of `CONNECT`.
+    let address = var(vars, if url.secure { "https_proxy" } else { "http_proxy" })?;
+    if address.is_empty() {
+        return None;
+    }
+    if let Some(no_proxy) = var(vars, "no_proxy") {
+        if no_proxy_matches(no_proxy, &url.host, url.port) {
+            return None;
+        }
+    }
+    // The form of `http_proxy` for a proxy that asks who is calling: `http://user:password@host:port`.
+    // Without this it would not parse, and the request would go straight to the target, past the proxy.
+    let (credentials, address) = split_credentials(address);
+    let authorization = match credentials {
+        Some(credentials) => Some(basic(credentials)?),
+        None => None,
+    };
+    Proxy::with_authorization(&address, authorization.as_deref()).ok()
+}
+
+/// `address` without the `user:password@` before its host, and that part (still percent-encoded).
+fn split_credentials(address: &str) -> (Option<&str>, String) {
+    let at = match address.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("http://") => 7,
+        _ => 0,
+    };
+    let (scheme, rest) = address.split_at(at);
+    let end = rest.find('/').unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(found) => (Some(&rest[..found]), format!("{scheme}{}", &rest[found + 1..])),
+        None => (None, address.to_string()),
+    }
+}
+
+/// The `Proxy-Authorization` value for `user:password`, each part percent-decoded, or `None` when they are not text.
+/// A name without a colon has an empty password.
+fn basic(credentials: &str) -> Option<String> {
+    let (user, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+    let pair = format!("{}:{}", http::router::percent_decode(user)?, http::router::percent_decode(password)?);
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("Basic ");
+    for chunk in pair.as_bytes().chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (at, &byte)| n | u32::from(byte) << (16 - 8 * at));
+        for at in 0..4 {
+            out.push(if at <= chunk.len() { ALPHABET[(n >> (18 - 6 * at) & 63) as usize] as char } else { '=' });
+        }
+    }
+    Some(out)
+}
+
+/// The value of the variable `name` in the entries `vars`, matched by exact
+/// name: on Windows the system lookup of a name ignores case, so a lookup
+/// would also find `HTTP_PROXY` when `http_proxy` is asked for.
+fn var<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    vars.iter().find(|(n, _)| n.as_str() == name).map(|(_, v)| v.as_str())
+}
+
+/// Whether `host` is named by `no_proxy`, a comma-separated list: `*` matches
+/// everything, an item starting with `.` or `*.` matches that domain and its
+/// subdomains, any other item matches the host exactly (ignoring case). A
+/// plain item names the host exactly, so an entry never bypasses the proxy
+/// for a subdomain the caller did not name; only a leading dot does that.
+/// This is narrower than curl, where `example.com` also covers its
+/// subdomains. An item `host:port` names that port of the host only.
+fn no_proxy_matches(no_proxy: &str, host: &str, port: u16) -> bool {
+    let host = host.to_lowercase();
+    no_proxy.split(',').any(|item| {
+        let item = item.trim().to_lowercase();
+        if item == "*" {
+            return true;
+        }
+        // `host:port` names that port only; a port that is not a number names none.
+        let (item, only) = split_port(&item);
+        if only.is_some_and(|only| only != port) {
+            return false;
+        }
+        // `*.example.com` names a domain as `.example.com` does.
+        let item = match item.strip_prefix("*.") {
+            Some(rest) => format!(".{rest}"),
+            None => item.to_string(),
+        };
+        if let Some(suffix) = item.strip_prefix('.') {
+            return host == suffix || host.ends_with(&format!(".{suffix}"));
+        }
+        // An IPv6 address is in brackets in the list, and has none in the host.
+        host == item || host.contains(':') && item == format!("[{host}]")
+    })
+}
+
+/// An item of `no_proxy` without its `:port`, and that port (`Some(0)`, which no URL has, when it is not a number).
+/// A bare IPv6 address has several colons and no port.
+fn split_port(item: &str) -> (&str, Option<u16>) {
+    let colon = match item.strip_prefix('[') {
+        Some(_) => item.rfind(']').and_then(|close| item[close..].find(':').map(|at| close + at)),
+        None => item.find(':').filter(|&at| item[at + 1..].find(':').is_none()),
+    };
+    match colon {
+        Some(at) => (&item[..at], Some(item[at + 1..].parse().unwrap_or(0))),
+        None => (item, None),
+    }
+}
+
+/// Parses a proxy address `host:port`, or `[IPv6]:port`, each with an
+/// optional `http://` prefix and one trailing `/` (`http_proxy` commonly holds
+/// the address that way).
+fn parse_address(address: &str) -> Result<(String, u16), Error> {
+    let bad = Error::BadUrl("a proxy address is host:port");
+    let address = match address.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("http://") => &address[7..],
+        _ => address,
+    };
+    let address = address.strip_suffix('/').unwrap_or(address);
+    let (host, port) = match address.strip_prefix('[') {
+        Some(inner) => {
+            let (ip, after) = inner.split_once(']').ok_or(bad)?;
+            ip.parse::<Ipv6Addr>().map_err(|_| Error::BadUrl("not an IPv6 proxy address"))?;
+            let port = after.strip_prefix(':').ok_or(bad)?;
+            (ip.to_string(), port)
+        }
+        None => {
+            let (host, port) = address.rsplit_once(':').ok_or(bad)?;
+            if !is_host_name(host) {
+                return Err(Error::BadUrl("not a proxy host name or IPv4 address"));
+            }
+            (host.to_string(), port)
+        }
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::BadUrl("not a proxy port"));
+    }
+    let port: u16 = port.parse().map_err(|_| Error::BadUrl("not a proxy port"))?;
+    if port == 0 {
+        return Err(Error::BadUrl("the proxy port is 1 to 65535"));
+    }
+    Ok((host, port))
+}

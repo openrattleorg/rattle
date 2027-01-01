@@ -5,6 +5,7 @@ use crate::{fallible, handle, parse_more, run, serve, Call, Failure, Handler, Li
 use http::request::{parse, Parsed, Refused, MAX_HEAD};
 use http::response::Response;
 use http::router::Router;
+use std::cell::RefCell;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -31,6 +32,26 @@ fn own_listener() -> TcpListener {
         }
     }
     panic!("no free port from {FIRST} on");
+}
+
+/// An output that takes nothing, such as standard error once its reader has ended.
+struct Unread;
+
+impl Write for Unread {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[test]
+fn a_reason_that_standard_error_does_not_take_ends_nothing() {
+    crate::fallible::report(&mut Unread, "constant reason");
+    let mut out = Vec::new();
+    crate::fallible::report(&mut out, "constant reason");
+    assert_eq!(out, b"server: a handler failed: constant reason\n");
 }
 
 #[test]
@@ -110,11 +131,28 @@ fn exchange_to_its_end(router: &Router<Handler>, request: &[u8]) -> (String, Res
         .map(|step| {
             let mut pipe = Pipe { step, input: Cursor::new(request.to_vec()), output: Vec::new() };
             let ended = handle(&mut pipe, router).map_err(|e| e.kind());
-            (String::from_utf8(pipe.output).unwrap(), ended)
+            (undated(&String::from_utf8(pipe.output).unwrap()), ended)
         })
         .collect();
     assert_eq!(answers[0], answers[1], "{}", String::from_utf8_lossy(request));
     answers[0].clone()
+}
+
+/// `out` without its `Date` lines, which say when the test ran. `tests/date.rt` looks at them.
+fn undated(out: &str) -> String {
+    let mut parts = out.split("\r\nDate: ");
+    let mut kept = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        // Only a date as the server writes it, 29 bytes: a body with `Date: ` in it stays as it is.
+        match part.get(25..31) {
+            Some(" GMT\r\n") => kept.push_str(&part[29..]),
+            _ => {
+                kept.push_str("\r\nDate: ");
+                kept.push_str(part);
+            }
+        }
+    }
+    kept
 }
 
 fn status(response: &str) -> &str {
@@ -429,7 +467,7 @@ fn a_handler_that_says_close_has_the_last_word_and_says_it_once() {
 fn exchange_in_steps(router: &Router<Handler>, request: &[u8], step: usize) -> String {
     let mut pipe = Pipe { step, input: Cursor::new(request.to_vec()), output: Vec::new() };
     handle(&mut pipe, router).unwrap();
-    String::from_utf8(pipe.output).unwrap()
+    undated(&String::from_utf8(pipe.output).unwrap())
 }
 
 #[test]
@@ -657,7 +695,7 @@ fn a_read_that_a_signal_interrupts_is_made_again() {
         for step in [1, usize::MAX] {
             let mut stream = Signals::new(request.as_bytes(), step, true);
             handle(&mut stream, &router).unwrap();
-            assert_eq!(String::from_utf8(stream.pipe.output).unwrap(), expected, "{step}: {request}");
+            assert_eq!(undated(&String::from_utf8(stream.pipe.output).unwrap()), expected, "{step}: {request}");
         }
     }
 }
@@ -951,7 +989,7 @@ fn a_streamed_response_reads_nothing_for_head_204_205_and_304() {
     let router = streams(Arc::clone(&pulled));
     let mut pipe = Pipe { step: usize::MAX, input: Cursor::new(b"HEAD /pieces HTTP/1.1\r\nHost: a\r\n\r\nGET /nocontent HTTP/1.1\r\nHost: a\r\n\r\nGET /unchanged HTTP/1.1\r\nHost: a\r\n\r\nGET /reset HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()), output: Vec::new() };
     handle(&mut pipe, &router).unwrap();
-    let out = String::from_utf8(pipe.output).unwrap();
+    let out = undated(&String::from_utf8(pipe.output).unwrap());
     assert_eq!(
         out,
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 304 Not Modified\r\n\r\nHTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"
@@ -1550,6 +1588,35 @@ fn a_client_that_reads_slowly_cannot_hold_a_response_or_a_streamed_piece_past_th
     assert!(client.output.len() > 40_000);
 }
 
+/// The socket is told what is left of the one deadline, not the whole time again: a call that moved some bytes used
+/// part of it. (So an answer in one piece is one `put`, and the socket gets all that is left.)
+#[test]
+fn the_socket_is_given_only_what_is_left_after_each_piece() {
+    let never = AtomicBool::new(false);
+    let timeout = Duration::from_secs(30);
+    let pause = Duration::from_millis(2);
+    let chunked = "POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n14\r\nabcdefghijabcdefghij\r\n0\r\n\r\n";
+    let length = "POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 20\r\n\r\nabcdefghijabcdefghij";
+    for request in [chunked, length] {
+        let (reads, writes) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let (read, write) = (|left| reads.borrow_mut().push(left), |left| writes.borrow_mut().push(left));
+        let mut client = Slow::new(request.as_bytes(), 10, 10, pause);
+        let life = Life { stopping: &never, set_timeout: Some(&read), set_write_timeout: Some(&write), timeout, peer: None, can_switch: false, prior_knowledge: false, reserve: None, reserve_tunnel: None, release_tunnel: None };
+        let began = Instant::now();
+        run(&mut client, &big(), &life).map(drop).unwrap();
+        let took = began.elapsed();
+        // The ticks of the wait for the first byte come before the request.
+        let reads: Vec<Duration> = reads.into_inner().into_iter().filter(|left| *left > crate::IDLE_TICK).collect();
+        for (what, given) in [("read", reads), ("write", writes.into_inner())] {
+            assert!(given.len() > 5, "{what}: {given:?}");
+            assert!(given[0] <= timeout, "{what}: {given:?}");
+            // Between two calls lies one piece, which took about `pause` (a sleep may end a little early).
+            assert!(given.windows(2).all(|two| two[1] + pause / 2 <= two[0]), "{what}: {given:?}");
+            assert!(given[given.len() - 1] + took >= timeout, "{what}: less than what is left, {given:?}");
+        }
+    }
+}
+
 #[test]
 fn a_write_is_given_at_most_a_slice_so_the_deadline_is_checked_between_slices() {
     // On macOS the timeout of a socket counts each wait for room, not the
@@ -1629,6 +1696,7 @@ fn a_handler_sees_the_client_address_over_a_socket_and_none_on_a_pipe() {
 }
 
 mod h2;
+mod date;
 #[cfg(any(unix, windows))]
 mod asynch;
 #[cfg(any(unix, windows))]
@@ -1638,3 +1706,9 @@ mod signals;
 mod switch;
 mod transport;
 mod tunnel;
+
+#[test]
+fn only_the_servers_date_lines_are_taken_out_of_an_answer() {
+    let out = "HTTP/1.1 200 OK\r\nDate: Tue, 29 Dec 2026 08:00:00 GMT\r\nContent-Length: 13\r\n\r\nhi\r\nDate: extra";
+    assert_eq!(undated(out), "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nhi\r\nDate: extra");
+}

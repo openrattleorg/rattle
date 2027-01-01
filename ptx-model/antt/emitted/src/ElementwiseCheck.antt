@@ -4,16 +4,16 @@
 from PTXEmitted.ElementwiseState use
     Expr, Registers, World, address, empty, eval-expr, in-range, materialize
 from PTXEmitted.ElementwiseStep use Abi, Concrete, Effect, Transfer, transfer
-from PTXEmitted.ElementwiseStep.Effect use branch, plain, read-cell, returned, write-cell
+from PTXEmitted.ElementwiseStep.Effect use branch, jump, plain, read-cell, returned, write-cell
 from PTXEmitted.Emitted use Act, Instr, Thread, action, initial-thread
 from PTXEmitted.Emitted.Act use load, next, store
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
-from native.Bool use eqb, ltb
+from native.Bool use ltb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, true
-from std.List use List, [], reverse, ◌∷◌
-from std.Option use Option, bind, none, none-ne-some, pbind, some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-cons, ◌++◌, ◌∷◌
+from std.Option use Option, bind, bind-eq-some_iff, none, none-ne-some, pbind, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub data Event : Type 0 where
   quiet : Event
@@ -23,7 +23,7 @@ pub data Event : Type 0 where
   stop : Event
 
 abbrev instruction : {F : Type 0} → Abi → List Instr → World F → Thread F → Option (Act F)
-instruction abi code w = action w.add code abi.private-bytes w.env
+instruction abi code w = action w.floats code abi.private-bytes w.env
 
 -- The existing model supplies each action. A load takes its value from
 -- the snapshot. The shape check puts every load before the sole write.
@@ -107,6 +107,13 @@ walk (suc fuel) abi code inside pc s = pbind (get_elem? code pc) λ instr found.
                           guarded refl (here F w ∙ ap choose test) (tail.replay F w test);
                     }))
                   none
+            | jump target ↦ λ here.
+                cond (ltb pc target)
+                  (bind (walk fuel abi code inside target s) λ tail. some (record {
+                    events = quiet ∷ tail.events;
+                    replay = λ F w test. silent refl (here F w) (tail.replay F w test);
+                  }))
+                  none
             | returned ↦ λ here.
                 some (record { events = [ stop ]; replay = λ F w _. finished refl refl (here F w) })
           ])
@@ -133,16 +140,15 @@ returns (quiet ∷ rest) = returns rest
 returns [ stop ] = true
 returns _ = false
 
-abbrev includes : ℕ → List ℕ → Bool
-includes slot [] = false
-includes slot (k ∷ rest) = cond (eqb slot k) true (includes slot rest)
-
+-- The store may go to an array that is also an input: every read comes before it.
+-- A further guard has the same outcome as the first one, since both compare the
+-- index with the length.
 abbrev active-body : List Event → List ℕ → Option (List ℕ × Store)
 active-body (quiet ∷ rest) slots = active-body rest slots
+active-body (guard ∷ rest) slots = active-body rest slots
 active-body (read slot ∷ rest) slots = active-body rest (slot ∷ slots)
 active-body (write pc slot expr ∷ rest) slots =
-    cond (includes slot slots) none (
-      cond (returns rest) (some (reverse slots, record { pc = pc; slot = slot; expr = expr })) none)
+    cond (returns rest) (some (reverse slots, record { pc = pc; slot = slot; expr = expr })) none
 active-body _ _ = none
 
 abbrev pub summarize : List Event → List Event → Option Certificate
@@ -200,3 +206,170 @@ check-sound abi code cert successful = finish (checked abi code) successful
       active-replay = answer.active.replay;
       inactive-replay = answer.inactive.replay;
     }
+
+abbrev pub read-slots : List Event → List ℕ
+read-slots [] = []
+read-slots (read slot ∷ rest) = slot ∷ read-slots rest
+read-slots (_ ∷ rest) = read-slots rest
+
+abbrev pub stores : List Event → List Store
+stores [] = []
+stores (write pc slot expr ∷ rest) = record { pc = pc; slot = slot; expr = expr } ∷ stores rest
+stores (_ ∷ rest) = stores rest
+
+before-shape : (es body : List Event)
+    → before-guard es ≡ some body
+    → (read-slots es ≡ read-slots body) × (stores es ≡ stores body)
+before-shape [] body h = absurd (none-ne-some body h)
+before-shape (quiet ∷ rest) body h = before-shape rest body h
+before-shape (guard ∷ rest) body h = rw (some-injective rest body h) (refl, refl)
+before-shape (read _ ∷ _) body h = absurd (none-ne-some body h)
+before-shape (write _ _ _ ∷ _) body h = absurd (none-ne-some body h)
+before-shape (stop ∷ _) body h = absurd (none-ne-some body h)
+
+return-shape : (es : List Event) → returns es ≡ true → (read-slots es ≡ []) × (stores es ≡ [])
+return-shape [] h = absurd (false≢true h)
+return-shape (quiet ∷ rest) h = return-shape rest h
+return-shape (guard ∷ _) h = absurd (false≢true h)
+return-shape (read _ ∷ _) h = absurd (false≢true h)
+return-shape (write _ _ _ ∷ _) h = absurd (false≢true h)
+return-shape [ stop ] h = (refl, refl)
+return-shape (stop ∷ _ ∷ _) h = absurd (false≢true h)
+
+chosen : {A : Type 0} (when-true : Option A) (b : Bool) (out : A)
+    → cond b when-true none ≡ some out
+    → (b ≡ true) × (when-true ≡ some out)
+chosen when-true false out h = absurd (none-ne-some out h)
+chosen when-true true out h = (refl, h)
+
+body-shape : (es : List Event) (acc : List ℕ) (out : List ℕ × Store)
+    → active-body es acc ≡ some out
+    → (reverse acc ++ read-slots es ≡ out.0) × (stores es ≡ [ out.1 ])
+body-shape [] acc out h = absurd (none-ne-some out h)
+body-shape (quiet ∷ rest) acc out h = body-shape rest acc out h
+body-shape (guard ∷ rest) acc out h = body-shape rest acc out h
+body-shape (stop ∷ _) acc out h = absurd (none-ne-some out h)
+body-shape (read slot ∷ rest) acc out h =
+    let (reads, writes) = body-shape rest (slot ∷ acc) out h in
+    (sym (append_assoc (reverse acc) [ slot ] (read-slots rest))
+        ∙ sym (ap (λ xs. xs ++ read-slots rest) (reverse-cons slot acc))
+        ∙ reads,
+      writes)
+body-shape (write pc slot expr ∷ rest) acc out h =
+    let result : List ℕ × Store = (reverse acc, record { pc = pc; slot = slot; expr = expr }) in
+    let (ret, found) = chosen (some result) (returns rest) out h in
+    let (reads, writes) = return-shape rest ret in
+    let matched = some-injective result out found in
+    (ap (λ xs. reverse acc ++ xs) reads ∙ append-nil (reverse acc) ∙ ap (λ r. r.0) matched,
+      ap (λ es. result.1 ∷ es) writes ∙ ap (λ r. [ r.1 ]) matched)
+
+pub trace-shape : (active inactive : List Event) (cert : Certificate)
+    → summarize active inactive ≡ some cert
+    → (read-slots active ≡ cert.inputs)
+      × (stores active ≡ [ cert.output ])
+      × (length active ≡ cert.active-turns)
+      × (read-slots inactive ≡ [])
+      × (stores inactive ≡ [])
+      × (length inactive ≡ cert.inactive-turns)
+trace-shape active inactive cert h =
+    let certificate-result : List ℕ × Store → Option Certificate = λ (slots, output). some (record {
+      inputs = slots;
+      output = output;
+      active-turns = length active;
+      inactive-turns = length inactive;
+    }) in
+    let scan : List Event → Option Certificate =
+      λ es. bind (active-body es []) certificate-result in
+    let (tail, before, after) =
+      (bind-eq-some_iff (before-guard inactive)
+          λ es. cond (returns es) (bind (before-guard active) scan) none).0
+        h in
+    let (idle, found) = chosen (bind (before-guard active) scan) (returns tail) cert after in
+    let (body, prefix-match, scanned) = (bind-eq-some_iff (before-guard active) scan).0 found in
+    let (out, footprint, exact) =
+      (bind-eq-some_iff (active-body body []) certificate-result).0 scanned in
+    let (active-reads, active-writes) = before-shape active body prefix-match in
+    let (reads, writes) = body-shape body [] out footprint in
+    let (inactive-reads, inactive-writes) = before-shape inactive tail before in
+    let (no-reads, no-writes) = return-shape tail idle in
+    let matched =
+      some-injective
+        (record {
+          inputs = out.0;
+          output = out.1;
+          active-turns = length active;
+          inactive-turns = length inactive;
+        })
+        cert exact in
+    (active-reads ∙ reads ∙ ap (λ r. r.inputs) matched,
+      active-writes ∙ writes ∙ ap (λ r. [ r.output ]) matched, ap (λ r. r.active-turns) matched,
+      inactive-reads ∙ no-reads, inactive-writes ∙ no-writes, ap (λ r. r.inactive-turns) matched)
+
+-- Nothing is read after a write.
+abbrev pub reads-first : List Event → Type 0
+reads-first [] = Unit
+reads-first (write pc slot expr ∷ rest) = (read-slots rest ≡ []) × reads-first rest
+reads-first (_ ∷ rest) = reads-first rest
+
+pub rest-ordered : (e : Event) (rest : List Event) → reads-first (e ∷ rest) → reads-first rest
+rest-ordered quiet rest h = h
+rest-ordered guard rest h = h
+rest-ordered (read _) rest h = h
+rest-ordered (write _ _ _) rest h = h.1
+rest-ordered stop rest h = h
+
+before-order : (es body : List Event)
+    → before-guard es ≡ some body
+    → reads-first body
+    → reads-first es
+before-order [] body h _ = absurd (none-ne-some body h)
+before-order (quiet ∷ rest) body h ordered = before-order rest body h ordered
+before-order (guard ∷ rest) body h ordered =
+    subst reads-first (sym (some-injective rest body h)) ordered
+before-order (read _ ∷ _) body h _ = absurd (none-ne-some body h)
+before-order (write _ _ _ ∷ _) body h _ = absurd (none-ne-some body h)
+before-order (stop ∷ _) body h _ = absurd (none-ne-some body h)
+
+return-order : (es : List Event) → returns es ≡ true → reads-first es
+return-order [] h = tt
+return-order (quiet ∷ rest) h = return-order rest h
+return-order (guard ∷ _) h = absurd (false≢true h)
+return-order (read _ ∷ _) h = absurd (false≢true h)
+return-order (write _ _ _ ∷ _) h = absurd (false≢true h)
+return-order [ stop ] h = tt
+return-order (stop ∷ _ ∷ _) h = absurd (false≢true h)
+
+body-order : (es : List Event) (acc : List ℕ) (out : List ℕ × Store)
+    → active-body es acc ≡ some out
+    → reads-first es
+body-order [] acc out h = tt
+body-order (quiet ∷ rest) acc out h = body-order rest acc out h
+body-order (guard ∷ rest) acc out h = body-order rest acc out h
+body-order (read slot ∷ rest) acc out h = body-order rest (slot ∷ acc) out h
+body-order (write pc slot expr ∷ rest) acc out h =
+    let result : List ℕ × Store = (reverse acc, record { pc = pc; slot = slot; expr = expr }) in
+    let ret = (chosen (some result) (returns rest) out h).0 in
+    ((return-shape rest ret).0, return-order rest ret)
+body-order (stop ∷ _) acc out h = absurd (none-ne-some out h)
+
+pub trace-order : (active inactive : List Event) (cert : Certificate)
+    → summarize active inactive ≡ some cert
+    → reads-first active × reads-first inactive
+trace-order active inactive cert h =
+    let certificate-result : List ℕ × Store → Option Certificate = λ (slots, output). some (record {
+      inputs = slots;
+      output = output;
+      active-turns = length active;
+      inactive-turns = length inactive;
+    }) in
+    let scan : List Event → Option Certificate =
+      λ es. bind (active-body es []) certificate-result in
+    let (tail, before, after) =
+      (bind-eq-some_iff (before-guard inactive)
+          λ es. cond (returns es) (bind (before-guard active) scan) none).0
+        h in
+    let (idle, found) = chosen (bind (before-guard active) scan) (returns tail) cert after in
+    let (body, prefix-match, scanned) = (bind-eq-some_iff (before-guard active) scan).0 found in
+    let (out, footprint, _) = (bind-eq-some_iff (active-body body []) certificate-result).0 scanned in
+    (before-order active body prefix-match (body-order body [] out footprint),
+      before-order inactive tail before (return-order tail idle))

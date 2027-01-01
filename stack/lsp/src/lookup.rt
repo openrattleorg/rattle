@@ -551,14 +551,26 @@ fn code(source: &Source, decl: &Decl) -> String {
     let line = source.lines.line(&source.text, source.lines.place(&source.text, decl.shown.start).0);
     let indent = line.len() - line.trim_start().len();
     let mut out = String::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in text.lines().flat_map(|row| row.split('\r')).enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        let blank = line.len() - line.trim_start().len();
-        out.push_str(if i == 0 { line } else { &line[blank.min(indent)..] });
+        out.push_str(if i == 0 { line } else { &line[unindent(line, indent)..] });
     }
     out
+}
+
+/// Where a line starts once at most `indent` bytes of the blanks at its start are cut. A blank can be more
+/// than one byte (`\u{3000}`, a no-break space), and a cut through the middle of one is a panic.
+fn unindent(line: &str, indent: usize) -> usize {
+    let mut cut = 0;
+    for (at, c) in line.char_indices() {
+        if !c.is_whitespace() || at + c.len_utf8() > indent {
+            break;
+        }
+        cut = at + c.len_utf8();
+    }
+    cut
 }
 
 /// The names that can be written at a place, and whether there were too many.

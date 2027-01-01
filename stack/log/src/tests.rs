@@ -254,6 +254,27 @@ fn a_field_named_like_a_fixed_key_cannot_forge_or_repeat_it() {
 }
 
 #[test]
+fn a_key_given_many_times_gets_short_distinct_names_quickly() {
+    let (log, mem) = logger(Level::Debug);
+    let started = std::time::Instant::now();
+    log.log(Level::Info, "m", || {
+        let mut fields = vec![field("k_10", "its own")];
+        fields.extend((0..5000).map(|i| field("k", i as u64)));
+        fields
+    });
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(mem.text().len() < 200_000, "{}", mem.text().len());
+    // Reading it is the check that no key is there twice.
+    let line = &mem.lines()[0];
+    assert_eq!(line.get("k").and_then(Value::as_f64), Some(0.0));
+    assert_eq!(line.get("k________").and_then(Value::as_f64), Some(8.0));
+    assert_eq!(line.get("k_9").and_then(Value::as_f64), Some(9.0));
+    assert_eq!(text(line, "k_10"), "its own");
+    assert_eq!(line.get("k_11").and_then(Value::as_f64), Some(10.0));
+    assert_eq!(line.get("k_5000").and_then(Value::as_f64), Some(4999.0));
+}
+
+#[test]
 fn nothing_in_a_message_key_or_value_ends_a_line_forges_one_or_reaches_a_terminal() {
     let nasty = [
         "a\nb",
@@ -742,4 +763,11 @@ fn a_trace_sent_over_a_loopback_socket_is_in_the_line_that_the_server_writes() {
     client.read_to_string(&mut answer).unwrap();
     let lines = mem.lines();
     assert_eq!((text(&lines[0], "trace_id"), text(&lines[1], "trace_id")), (TRACE, TRACE));
+}
+
+#[test]
+fn hex_writes_every_byte_as_two_lower_case_digits() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    let expected: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(crate::requests::hex(&bytes), expected);
 }

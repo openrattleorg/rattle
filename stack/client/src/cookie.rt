@@ -27,7 +27,7 @@
 //! labels that is a public suffix itself and names itself gets a cookie for
 //! that host only; a
 //! `Secure` cookie is stored only from an `https` request and sent only
-//! over `https`, and an `http` answer cannot replace or delete it; the
+//! over `https`, and an `http` answer cannot replace, delete or evict it; the
 //! `__Secure-` and `__Host-` name prefixes are enforced; `Max-Age` wins over `Expires`, and a non-positive
 //! `Max-Age` deletes the cookie; cookies are sent longest path first,
 //! then earliest creation; the per-host and total limits are kept by
@@ -46,7 +46,8 @@ pub struct Limits {
     pub per_host: usize,
     /// The most cookies the jar holds in total. When a new cookie would
     /// pass it, the oldest cookies are evicted, preferring ones of the
-    /// same domain.
+    /// same domain. In both, those that are not `Secure` go first, and an
+    /// `http` answer evicts no `Secure` cookie: its own is dropped instead.
     pub total: usize,
 }
 
@@ -167,7 +168,7 @@ impl Jar {
     /// Stores `cookie`, replacing one with the same name, domain and path
     /// (keeping its creation time). A cookie that is already expired by
     /// `now` deletes instead. The per-host and total limits are kept: when
-    /// one would be passed, the oldest cookies are evicted. `secure_request`
+    /// one would be passed, older cookies are evicted. `secure_request`
     /// says whether the answer came over `https`.
     fn put(&mut self, cookie: Cookie, secure_request: bool, now: u64) {
         // Leave `Secure` cookies alone (RFC 6265bis section 5.7): an `http`
@@ -204,19 +205,24 @@ impl Jar {
         if self.limits.total == 0 || self.limits.per_host == 0 {
             return;
         }
-        // Evict the oldest cookies until there is room for the new one.
-        while self.cookies.len() + 1 > self.limits.total
-            || self.cookies.iter().filter(|c| c.domain == cookie.domain).count() + 1 > self.limits.per_host
-        {
-            // Prefer evicting a cookie of the same domain; otherwise the
-            // oldest cookie overall.
+        // Evict cookies until there is room for the new one: expired ones, then
+        // the oldest that is not `Secure`, then the oldest (RFC 6265bis section
+        // 5.7), of the same domain first. An `http` answer evicts no `Secure`
+        // cookie, which would be a way to delete it.
+        self.expire(now);
+        loop {
+            let of_host = self.cookies.iter().filter(|c| c.domain == cookie.domain).count();
+            let host_full = of_host + 1 > self.limits.per_host;
+            if !host_full && self.cookies.len() + 1 <= self.limits.total {
+                break;
+            }
             let victim = self
                 .cookies
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.domain == cookie.domain)
-                .min_by_key(|(_, c)| c.creation)
-                .or_else(|| self.cookies.iter().enumerate().min_by_key(|(_, c)| c.creation));
+                .filter(|(_, c)| secure_request || !c.secure)
+                .filter(|(_, c)| !host_full || c.domain == cookie.domain)
+                .min_by_key(|(_, c)| (c.domain != cookie.domain, c.secure, c.creation));
             let Some((index, _)) = victim else { return };
             self.cookies.remove(index);
         }
@@ -435,14 +441,10 @@ fn is_ip(s: &str) -> bool {
 }
 
 /// True if `s` could be a host name in a URL, by the rule `url.rt` uses:
-/// letters, digits, `-`, `.`, `_`, and if it is only digits and dots, it
-/// must be a valid IPv4 address.
+/// letters, digits, `-`, `.`, `_`, and if it ends in a number, it must be a
+/// valid IPv4 address.
 fn is_host_name(s: &str) -> bool {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
-        return false;
-    }
-    let number = s.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    !number || s.parse::<Ipv4Addr>().is_ok()
+    crate::url::is_host_name(s)
 }
 
 /// RFC 9110 section 5.6.2 `token`, used by a cookie name.

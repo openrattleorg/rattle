@@ -139,8 +139,9 @@ impl Client {
 
     /// Answered over bytes a few at a time and over all at once: the same.
     fn answer(&self, router: &Router<Handler>) -> Out {
-        let slow = self.run(router, 7);
-        let fast = self.run(router, usize::MAX);
+        // The two runs may fall in different seconds.
+        let slow = self.run(router, 7).undated();
+        let fast = self.run(router, usize::MAX).undated();
         // The frames may come in another order, and the windows be given back in other pieces.
         assert_eq!(format!("{:?}", slow.replies), format!("{:?}", fast.replies));
         assert_eq!(slow.goaway, fast.goaway);
@@ -223,6 +224,14 @@ impl Out {
         &mut self.replies.iter_mut().find(|(id, _)| *id == stream).unwrap().1
     }
 
+    /// Without the `date` fields, which say when the test ran.
+    fn undated(mut self) -> Out {
+        for (_, reply) in &mut self.replies {
+            reply.fields.retain(|(name, _)| name != "date");
+        }
+        self
+    }
+
     fn on(&self, stream: u32) -> &Reply {
         &self.replies.iter().find(|(id, _)| *id == stream).unwrap_or_else(|| panic!("no frame on stream {stream}: {:?}", self.frames)).1
     }
@@ -253,7 +262,7 @@ fn a_read_that_a_signal_interrupts_is_made_again_in_http2() {
     for step in [7, usize::MAX] {
         let mut stream = Signals::new(&client.sent, step, true);
         handle(&mut stream, &router).unwrap();
-        assert_eq!(format!("{:?}", Out::new(&stream.pipe.output).replies), format!("{:?}", expected.replies), "{step}");
+        assert_eq!(format!("{:?}", Out::new(&stream.pipe.output).undated().replies), format!("{:?}", expected.replies), "{step}");
     }
 }
 
@@ -273,6 +282,15 @@ fn a_get_gets_its_response_over_http2() {
     assert!(reply.ended && reply.reset.is_none());
     // Nothing is left to say when the client has gone.
     assert_eq!(out.goaway, None);
+}
+
+#[test]
+fn an_answer_over_http2_has_one_date() {
+    let (_, router) = counted();
+    let out = Client::new().get(1, "/hi").run(&router, usize::MAX);
+    let reply = out.on(1);
+    let dates: Vec<&str> = reply.fields.iter().filter(|(name, _)| name == "date").map(|(_, value)| value.as_str()).collect();
+    assert!(matches!(dates[..], [date] if date.len() == 29 && date.ends_with(" GMT")), "{dates:?}");
 }
 
 #[test]

@@ -18,8 +18,8 @@ The core of a UI library for Rattle, of our own design. The design is [RFC 0058]
 | `src/i18n/direction.rt` | `TextDirection`: whether a locale is written from left to right or from right to left |
 | `src/format.rt` | Formatter: lays out every `markup!` in a Rust file, leaving what it cannot read as written |
 | `src/lint.rt` | Hook rules and server-only references: reports unsafe hook calls and calls to server-marked functions from unmarked callers |
-| `src/server_only.rs` | `server_only!` and `on_server!`: code that only the server build has |
-| `src/main.rt` | The `ui` command: HTML to `markup!` (default), `ui fmt` (format a Rust file) and `ui lint FILE...` (hook and server-only rules) |
+| `src/server_only.rs`, `src/command.rt` | `server_only!` and `on_server!`: code that only the server build has |
+| `src/main.rt` | The `ui` command: HTML to `markup!` (default), `ui fmt` (format a Rust file) and `ui lint FILE...` (hook and server-only rules); `ui --help` lists its forms. HTML and `ui fmt` read standard input only, and a file name after them is refused |
 | `editor/` | Editor extension: `ui fmt` and HTML to `markup!` as commands |
 | `src/a11y.rt` | Accessible output: the accessibility tree (roles, names, states), keyboard focus order and a check for unnamed controls |
 | `src/tests.rt` | The properties below, checked on thousands of generated trees |
@@ -249,6 +249,8 @@ let list = markup!(ul { class: "todo",
   with rustc's "a constant with a similar name exists" suggestion. A value
   that is not an attribute value or a child fails there too.
 - Text is escaped when rendered, as all text is: no value becomes markup.
+- A `javascript:` link is refused (and left out by the `head` calls, which cannot fail), since a link often comes from a visitor and
+  would run as a script on a click.
 - The text of a `<script>` is code, so it goes in as written. One that holds
   `</script` or `<!--` is escaped, and then fails or runs with a changed text:
   in a string, write that `<` as `\u003c`. A visitor's text has a place there

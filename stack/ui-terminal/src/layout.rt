@@ -127,6 +127,27 @@ enum Item {
     Whole(Vec<Cell>),
 }
 
+/// The pieces of the lines not wrapped yet.
+#[derive(Default)]
+struct Run {
+    items: Vec<Item>,
+    /// How far the last line has come, for a tab. Counted here, because a
+    /// look back over the line would cost each tab as much as all before it.
+    column: usize,
+}
+
+impl Run {
+    /// Adds `item` and moves the column to where it ends.
+    fn push(&mut self, item: Item) {
+        self.column = match &item {
+            Item::Break => 0,
+            Item::Text(cells) => self.column + cells.len(),
+            Item::Space(_) | Item::Whole(_) => self.column + 1,
+        };
+        self.items.push(item);
+    }
+}
+
 fn blank(ink: Ink) -> Cell {
     Cell { lead: ' ', marks: String::new(), style: ink.style, owner: ink.owner, caret: false }
 }
@@ -225,21 +246,24 @@ impl Lines {
         }
         self.row.extend(self.space.take());
         self.row.append(&mut self.word);
-        // A word longer than a line is cut, but not inside a character.
-        while self.row.len() > self.width {
-            let mut cut = self.width;
-            if self.row[cut].lead == TAIL {
-                cut -= 1;
-            }
-            if cut == 0 {
+        if self.row.len() <= self.width {
+            return;
+        }
+        // A word longer than a line is cut, but not inside a character. Each
+        // cell moves once, however many rows the word takes.
+        let mut cells = std::mem::take(&mut self.row).into_iter().peekable();
+        while let Some(mut cell) = cells.next() {
+            let mut tail = cells.next_if(|next| next.lead == TAIL);
+            if tail.is_some() && self.width == 1 {
                 // A wide character on a page of one column.
-                self.row[0] = Cell { lead: char::REPLACEMENT_CHARACTER, marks: String::new(), ..self.row[0].clone() };
-                self.row.remove(1);
-                continue;
+                cell = Cell { lead: char::REPLACEMENT_CHARACTER, marks: String::new(), ..cell };
+                tail = None;
             }
-            let rest = self.row.split_off(cut);
-            self.end_row();
-            self.row = rest;
+            if self.row.len() + 1 + usize::from(tail.is_some()) > self.width {
+                self.end_row();
+            }
+            self.row.push(cell);
+            self.row.extend(tail);
         }
     }
 }
@@ -366,15 +390,30 @@ fn bar(node: &Node, ink: Ink) -> Option<Vec<Cell>> {
 }
 
 /// Takes from the widest until `widths` fit in `room`, which has at least one
-/// column for each.
+/// column for each. Of equally wide ones, the last keep a column more.
 fn shrink(widths: &mut [usize], room: usize) {
     for width in widths.iter_mut() {
         *width = (*width).min(room);
     }
-    while widths.iter().sum::<usize>() > room
-        && let Some(widest) = widths.iter_mut().rev().max()
-    {
-        *widest -= 1;
+    let taken = |most: usize| widths.iter().map(|&width| width.min(most)).sum::<usize>();
+    if taken(room) <= room {
+        return;
+    }
+    // The largest width that all can be cut to and fit, by halving: taking one
+    // column at a time would cost a hostile page a round for each.
+    let (mut fits, mut over) = (0, room);
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        if taken(middle) <= room {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    let mut left = room - taken(fits);
+    for width in widths.iter_mut().rev().filter(|width| **width > fits) {
+        *width = fits + usize::from(left > 0);
+        left = left.saturating_sub(1);
     }
 }
 
@@ -419,13 +458,13 @@ impl Layout<'_> {
     /// Adjacent block margins collapse to the larger one.
     fn flow(&mut self, parts: &[Part<'_>], width: usize, ink: Ink) -> Vec<Row> {
         let mut stack = Stack::default();
-        let mut run = Vec::new();
+        let mut run = Run::default();
         let mut items = 0;
         for part in parts {
             match part.element {
                 Element::Node(node) if !drawn(node) => {}
                 Element::Node(node) if is_block(node) => {
-                    stack.push(wrap(std::mem::take(&mut run), width), 0, 0);
+                    stack.push(wrap(std::mem::take(&mut run).items, width), 0, 0);
                     let (above, below) = margins(node, &shape(node));
                     let marker = marker(node, ink, &mut items);
                     stack.push(self.block(node, &part.path, width, ink, &marker), above, below);
@@ -433,13 +472,13 @@ impl Layout<'_> {
                 element => self.inline(element, &part.path, ink, &mut run),
             }
         }
-        stack.push(wrap(run, width), 0, 0);
+        stack.push(wrap(run.items, width), 0, 0);
         stack.rows
     }
 
     /// Appends items to the current inline run without wrapping them yet.
     /// Line breaks are explicit items; controls can contribute a group of cells.
-    fn inline(&mut self, element: &Element, path: &Path, ink: Ink, out: &mut Vec<Item>) {
+    fn inline(&mut self, element: &Element, path: &Path, ink: Ink, out: &mut Run) {
         let node = match element {
             Element::Text(text) => return push_text(text, ink, out),
             Element::Node(node) if !drawn(node) => return,
@@ -485,9 +524,9 @@ impl Layout<'_> {
                 format!("[ {} ]", attr(node, "value").or(attr(node, "alt")).unwrap_or(or))
             }
             Some(Kind::Button) => {
-                let mut items = Vec::new();
+                let mut run = Run::default();
                 for part in parts(node, path) {
-                    self.inline(part.element, &part.path, ink, &mut items);
+                    self.inline(part.element, &part.path, ink, &mut run);
                 }
                 let mut cells = line(
                     match attr(node, "aria-checked") {
@@ -497,7 +536,7 @@ impl Layout<'_> {
                     },
                     ink,
                 );
-                for row in wrap(items, usize::MAX) {
+                for row in wrap(run.items, usize::MAX) {
                     cells.extend(row);
                     cells.push(blank(ink));
                 }
@@ -765,6 +804,9 @@ impl Layout<'_> {
     }
 
     /// Finds the rows of a table, in its sections too, and draws the caption.
+    /// The table is as wide as its rows, so for its size alone the caption is
+    /// left out: laid out for each size too, captions in captions would double
+    /// the work at each level.
     fn table_rows<'e>(
         &mut self, node: &'e Node, path: &Path, width: usize, ink: Ink, lines: &mut Vec<(Ink, Vec<Part<'e>>)>, above: &mut Stack,
     ) {
@@ -782,6 +824,7 @@ impl Layout<'_> {
                     let cells = cells.filter(|cell| matches!(cell.element, Element::Node(cell) if drawn(cell)));
                     lines.push((ink, cells.collect()));
                 }
+                _ if self.measuring => {}
                 _ => above.push(self.flow(&[part], width, ink), 0, 0),
             }
         }
@@ -810,9 +853,9 @@ impl Layout<'_> {
     /// before wrapping to fit. Does not record cell owners.
     fn natural_flow(&mut self, parts: &[Part<'_>], ink: Ink) -> usize {
         let outer = std::mem::replace(&mut self.measuring, true);
-        let widest = |items| wrap(items, usize::MAX).iter().map(Vec::len).max().unwrap_or(0);
+        let widest = |run: Run| wrap(run.items, usize::MAX).iter().map(Vec::len).max().unwrap_or(0);
         let mut most = 0;
-        let mut run = Vec::new();
+        let mut run = Run::default();
         let mut items = 0;
         for part in parts {
             match part.element {
@@ -911,15 +954,15 @@ fn join(columns: Vec<(Vec<Row>, Ink)>, widths: &[usize], gap: usize, room: usize
 
 /// Adds text before wrapping. Preformatted text keeps line breaks and
 /// expands tabs; otherwise, ordinary white space becomes collapsible.
-fn push_text(text: &str, ink: Ink, out: &mut Vec<Item>) {
+fn push_text(text: &str, ink: Ink, out: &mut Run) {
     for cluster in clusters(text) {
         match cluster {
             "\n" if ink.pre => out.push(Item::Break),
             "\r" if ink.pre => {}
             "\t" if ink.pre => {
-                let since = out.iter().rev().take_while(|item| !matches!(item, Item::Break));
-                let column: usize = since.map(|item| if let Item::Text(cells) = item { cells.len() } else { 1 }).sum();
-                out.extend((column % 8..8).map(|_| Item::Text(vec![blank(ink)])));
+                for _ in out.column % 8..8 {
+                    out.push(Item::Text(vec![blank(ink)]));
+                }
             }
             " " | "\n" | "\t" | "\r" | "\x0c" if !ink.pre => out.push(Item::Space(blank(ink))),
             _ => out.push(Item::Text(cells(cluster, ink))),

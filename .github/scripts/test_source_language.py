@@ -78,6 +78,20 @@ class DocComments(unittest.TestCase):
                      "#[cfg(test)]\nmod tests {\n    fn a() {}\n}", "/// Does.\nfn b() {\n    fn a() {}\n}"):
             self.assertEqual(self.added(text), [], text)
 
+    def test_what_a_string_holds_is_no_item(self):
+        for string in ('"\nfn a() {}\n\\"\nfn b() {}\n"', 'r#"\nfn a() {}\n"\nfn b() {}\n"#', 'br"\nfn a() {}\\"'):
+            self.assertEqual(self.added(f"const S: &str = {string};"), [], string)
+            # The code goes on behind the string.
+            self.assertEqual(kinds(self.added(f"const S: &str = {string};\nfn c() {{}}")), ["no-doc-comment"], string)
+
+    def test_the_indent_in_a_string_does_not_count(self):
+        self.assertEqual(self.added('impl T for B {\n    fn a() {\n        let b = r#"\nc\n"#;\n    }\n    fn d() {}\n}'), [])
+
+    def test_a_quote_outside_a_string_hides_no_item(self):
+        for text in ("// one \"\nfn a() {}\n// two \"", "/* \" */\nfn a() {}\n/* \" */", "const Q: char = '\"';\nfn a() {}\nconst R: char = '\"';",
+                     "fn a<'a>(b: &'a str) {}\nconst Q: u8 = b'\\'';"):
+            self.assertEqual(kinds(self.added(text)), ["no-doc-comment"], text)
+
     def test_an_item_that_was_there_or_is_upstreams_passes(self):
         self.assertEqual(self.added("fn a() {}\n", old="fn a() {}"), [])
         self.assertEqual(self.added("fn a() {}", upstream="fn a() {}"), [])

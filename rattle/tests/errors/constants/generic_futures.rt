@@ -1,0 +1,98 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A constant's value is laid out once, so its type can't name a closure or a future whose size depends
+//! on a type parameter, even if only a variable that is never assigned does.
+
+#![dialect(Rust)]
+
+use std::future::ready;
+use std::marker::PhantomData;
+
+const fn room_for<F>() -> Vec<F> {
+    if size_of::<F>() > 64 { Vec::with_capacity(4) } else { Vec::new() }
+}
+
+const fn measured<F>() -> (usize, PhantomData<F>) {
+    (size_of::<F>(), PhantomData)
+}
+
+fn unmeasured<F>(_: &F) -> &'static (usize, PhantomData<F>) {
+    Box::leak(Box::new((0, PhantomData)))
+}
+
+fn borrows_a_tuple<T: 'static>() -> u64 {
+    let mut kept: &'static (Option<_>, u64) = &(None, 42);
+    if false {
+        let future = async {
+            let _unassigned: T;
+            ready(()).await;
+        };
+        kept = Box::leak(Box::new((Some(future), 0)));
+    }
+    kept.1
+}
+
+fn borrows_what_a_closure_makes<T: 'static>() -> u64 {
+    let make = || async {
+        let _unassigned: T;
+        ready(()).await;
+    };
+    let mut kept: &'static (Option<_>, u64) = &(None, 42);
+    if false {
+        kept = Box::leak(Box::new((Some(make()), 0)));
+    }
+    kept.1
+}
+
+fn repeats_a_vec<T>() -> usize {
+    let future = async {
+        let _unassigned: T;
+        ready(()).await;
+    };
+    let mut rooms = [const { room_for() }; 2];
+    rooms[0].push(future);
+    rooms[1].capacity()
+}
+
+fn measures<T: 'static>() -> usize {
+    let mut kept: &'static (usize, PhantomData<_>) = &const { measured() };
+    if false {
+        let future = async {
+            let _unassigned: T;
+            ready(()).await;
+        };
+        kept = unmeasured(&future);
+    }
+    kept.0
+}
+
+/// No type parameter is in it, so its size is known.
+fn depends_on_nothing() -> usize {
+    let mut kept: &'static (usize, PhantomData<_>) = &const { measured() };
+    if false {
+        let future = async {
+            let _unassigned: [u64; 32];
+            ready(()).await;
+        };
+        kept = unmeasured(&future);
+    }
+    kept.0
+}
+
+/// Nothing in these blocks can ask how large the closure is.
+fn makes_empty_slots<T: 'static>(items: Vec<T>) -> usize {
+    let closure = move || items.len();
+    let mut slots = [const { None }; 2];
+    let mut pairs = [const { (1, None) }; 2];
+    if items_are_few() {
+        slots[1] = Some(closure);
+    } else {
+        pairs[1] = (2, Some(closure));
+    }
+    slots.iter().flatten().map(|it| it()).sum::<usize>() + pairs[0].0
+}
+
+fn items_are_few() -> bool {
+    true
+}

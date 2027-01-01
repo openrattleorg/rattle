@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use std::io::ErrorKind;
 
 /// A fresh empty folder under the system's temporary folder.
 fn folder(name: &str) -> PathBuf {
@@ -212,6 +213,18 @@ fn dotfiles_are_left_out_and_a_linked_folder_is_refused() {
     let (source, output) = site("linked", &[("a/b.png", "x")]);
     make_folder_link(&source.join("a"), &source.join("loop"));
     assert_eq!(build(&source, &output), Err(AssetError::LinkedFolder { path: "loop".into() }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_a_link_is_refused_and_nothing_is_written() {
+    for target in ["../outside.txt", ".env", "a.png"] {
+        let (source, output) = site("file-link", &[("a.png", "x"), (".env", "SECRET=1")]);
+        fs::write(source.join("../outside.txt"), "private").unwrap();
+        std::os::unix::fs::symlink(target, source.join("b.txt")).unwrap();
+        assert!(build(&source, &output).is_err(), "{target}");
+        assert!(!output.join(MANIFEST).exists(), "{target}");
+    }
 }
 
 /// Makes `link` a folder that leads to `target`. On Unix a symbolic link; on Windows a junction
@@ -736,4 +749,48 @@ fn a_very_long_chain_of_imports_is_followed_and_a_circle_at_its_end_is_named() {
     files.insert(format!("{chain}.css"), format!("@import \"{}.css\";", chain - 1).into_bytes());
     let Err(AssetError::Circle { sheets }) = crate::hash_all(&files, &Options::default()) else { panic!("no circle") };
     assert_eq!(sheets, [format!("{}.css", chain - 1), format!("{chain}.css"), format!("{}.css", chain - 1)]);
+}
+
+/// A reader that goes, or a disk that is full, once it has this many bytes. With `late` it only says so at the flush.
+struct Ends {
+    left: usize,
+    kind: ErrorKind,
+    late: bool,
+    got: Vec<u8>,
+    over: bool,
+}
+
+impl Write for Ends {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        assert!(!self.over, "written to after it failed");
+        let n = buf.len().min(self.left - self.got.len());
+        if n == 0 && !self.late {
+            self.over = true;
+            return Err(self.kind.into());
+        }
+        self.got.extend_from_slice(&buf[..n]);
+        Ok(if self.late { buf.len() } else { n })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.late { Err(self.kind.into()) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn the_names_are_printed_a_file_a_line_and_only_a_reader_that_has_gone_is_no_error() {
+    let manifest = Manifest::from_json(r#"{"a.css": "a.1111111111111111.css", "b.js": "b.2222222222222222.js"}"#).unwrap();
+    let whole = b"a.css a.1111111111111111.css\nb.js b.2222222222222222.js\n";
+    let mut out = Vec::new();
+    manifest.print(&mut out).unwrap();
+    assert_eq!(out, whole);
+    for left in 0..whole.len() {
+        for late in [false, true] {
+            let mut gone = Ends { left, kind: ErrorKind::BrokenPipe, late, got: Vec::new(), over: false };
+            assert!(manifest.print(&mut gone).is_ok(), "gone after {left} bytes");
+            assert_eq!(gone.got, whole[..left]);
+            let mut full = Ends { left, kind: ErrorKind::StorageFull, late, got: Vec::new(), over: false };
+            assert_eq!(manifest.print(&mut full).unwrap_err().kind(), ErrorKind::StorageFull, "full after {left} bytes");
+        }
+    }
 }

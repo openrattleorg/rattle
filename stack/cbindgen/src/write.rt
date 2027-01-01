@@ -238,6 +238,29 @@ impl<'a> Writer<'a> {
         let all = self.all;
         let (item, module) = &all.items[index];
         let name = &item.name;
+        // Whether it is wide comes first: a pointer to what is only unsaid below is a `void *`, which has one word.
+        let wide = match &item.kind {
+            Kind::Alias(ty) => match self.settle(*module, ty, by_value, depth + 1) {
+                Err(No::Wide(reason)) => Some(reason),
+                // (refused below)
+                _ if item.generic || item.condition.is_some() => None,
+                // (the name of an alias is not written)
+                settled => return settled,
+            },
+            // A struct is as wide as its last field.
+            Kind::Struct(fields) => match fields.last().map(|last| self.settle(*module, &last.ty, false, depth + 1)) {
+                Some(Err(No::Wide(reason))) if name.len() > MAX_NAME => Some(format!("a type whose name has more than {MAX_NAME} letters, which ends with {reason}")),
+                Some(Err(No::Wide(reason))) => Some(format!("`{name}`, which ends with {reason}")),
+                _ => None,
+            },
+            Kind::Enum(_) | Kind::Union | Kind::Const(..) => None,
+        };
+        if let Some(reason) = wide {
+            return Err(No::Wide(reason));
+        }
+        if name.len() > MAX_NAME {
+            return unsaid(&format!("a type whose name has more than {MAX_NAME} letters"));
+        }
         if item.generic {
             return unsaid(&format!("`{name}`, which has a generic parameter"));
         }
@@ -245,12 +268,7 @@ impl<'a> Writer<'a> {
             return unsaid(&format!("`{name}`, which is only there under `{condition}`"));
         }
         match &item.kind {
-            Kind::Alias(ty) => return self.settle(*module, ty, by_value, depth + 1),
             Kind::Struct(fields) => {
-                // A struct is as wide as its last field.
-                if let Some(last) = fields.last() && let Err(No::Wide(reason)) = self.settle(*module, &last.ty, false, depth + 1) {
-                    return Err(No::Wide(format!("`{name}`, which ends with {reason}")));
-                }
                 if item.repr == ["transparent"] {
                     let mut held = Settled { ty: CType::Nothing, never_null: false };
                     for field in fields {
@@ -262,7 +280,7 @@ impl<'a> Writer<'a> {
                     return Ok(held);
                 }
             }
-            Kind::Enum(_) | Kind::Union | Kind::Const(..) => {}
+            Kind::Alias(_) | Kind::Enum(_) | Kind::Union | Kind::Const(..) => {}
         }
         if by_value && let Body::Opaque(reason) = self.body(index) {
             return unsaid(&match reason {
@@ -303,32 +321,27 @@ impl<'a> Writer<'a> {
     }
 
     fn fields(&mut self, module: usize, fields: &[crate::parse::Field]) -> Result<Vec<Place>, No> {
-        let mut found: Vec<Place> = Vec::new();
+        let (mut found, mut taken) = (Vec::new(), Names::default());
         for (index, field) in fields.iter().enumerate() {
             if let Some(condition) = &field.condition {
                 return unsaid(&format!("a field that is only there under `{condition}`"));
             }
             let name = field.name.clone().unwrap_or_else(|| format!("field{index}"));
-            self.places(module, &name, &field.ty, field.docs.clone(), &mut found, 0)?;
+            self.places(module, &name, &field.ty, field.docs.clone(), &mut found, &mut taken, 0)?;
         }
         Ok(found)
     }
 
     /// A parameter or a field, which is two if it is a slice. Says whether it is never null.
-    fn places(&mut self, module: usize, name: &str, ty: &Type, docs: Vec<String>, found: &mut Vec<Place>, depth: usize) -> Result<bool, No> {
-        let mut free = in_c(name);
-        while found.iter().any(|place| place.name == free) {
-            free.push('_');
-        }
+    fn places(&mut self, module: usize, name: &str, ty: &Type, docs: Vec<String>, found: &mut Vec<Place>, taken: &mut Names, depth: usize) -> Result<bool, No> {
+        // A name is taken only where a place gets it: what takes no place leaves it to the next one.
         if let Type::Reference(mutable, to) = ty && let Type::Slice(element) = &**to {
             let element = self.settle(module, element, true, depth + 1)?.ty;
             if element == CType::Nothing {
                 return unsaid("a slice of what takes no place");
             }
-            let mut length = format!("{free}_len");
-            while found.iter().any(|place| place.name == length) {
-                length.push('_');
-            }
+            let free = claim(in_c(name), taken);
+            let length = claim(format!("{free}_len"), taken);
             found.push(Place { name: free, ty: CType::Pointer(*mutable, Box::new(element)), docs });
             found.push(Place { name: length, ty: CType::Base("size_t".to_string()), docs: Vec::new() });
             return Ok(false);
@@ -337,7 +350,7 @@ impl<'a> Writer<'a> {
         match settled.ty {
             CType::Nothing => {}
             CType::Base(base) if base == "void" => return unsaid("`c_void` by value"),
-            ty => found.push(Place { name: free, ty, docs }),
+            ty => found.push(Place { name: claim(in_c(name), taken), ty, docs }),
         }
         Ok(settled.never_null)
     }
@@ -374,11 +387,11 @@ impl<'a> Writer<'a> {
     /// The parameters in C's words, and the names of those that are never null.
     fn parameters(&mut self, module: usize, parameters: &[(Option<String>, Type)], depth: usize) -> Result<(Vec<Place>, Vec<String>), No> {
         let mut found: Vec<Place> = Vec::new();
-        let mut never_null = Vec::new();
+        let (mut never_null, mut taken) = (Vec::new(), Names::default());
         for (index, (name, ty)) in parameters.iter().enumerate() {
             let name = name.clone().unwrap_or_else(|| format!("arg{}", index + 1));
             let before = found.len();
-            let is_never_null = self.places(module, &name, ty, Vec::new(), &mut found, depth)?;
+            let is_never_null = self.places(module, &name, ty, Vec::new(), &mut found, &mut taken, depth)?;
             let Some(place) = found.get(before) else { return unsaid("a parameter that takes no place") };
             if matches!(place.ty, CType::Array(..)) {
                 return unsaid("an array by value");
@@ -558,13 +571,37 @@ fn words(text: &str) -> BTreeSet<String> {
     text.split(|letter: char| !lex::in_word(letter)).filter(|word| !word.is_empty()).map(|word| word.to_string()).collect()
 }
 
-/// A name that nothing has yet.
-fn claim(name: String, taken: &mut BTreeSet<String>) -> String {
-    let mut name = name;
-    while !taken.insert(name.clone()) {
-        name.push('_');
+/// The longest name of a struct or an enum that is written. Each use of it in the header writes it again.
+const MAX_NAME: usize = 1000;
+
+/// The names that are taken, and for each one that was asked for again, the last number it got.
+#[derive(Default)]
+struct Names {
+    taken: BTreeSet<String>,
+    numbers: BTreeMap<String, usize>,
+}
+
+/// A name that nothing has yet: `name`, else with up to three `_`, else with a number. Many names of
+/// the crate can be one name in C, so a search that starts over for each would take their number squared.
+fn claim(name: String, names: &mut Names) -> String {
+    let mut found = name.clone();
+    for _ in 0..3 {
+        if names.taken.insert(found.clone()) {
+            return found;
+        }
+        found.push('_');
     }
-    name
+    if names.taken.insert(found.clone()) {
+        return found;
+    }
+    let number = names.numbers.entry(name.clone()).or_insert(3);
+    loop {
+        *number += 1;
+        let found = format!("{name}_{number}");
+        if names.taken.insert(found.clone()) {
+            return found;
+        }
+    }
 }
 
 /// The name of a parameter or a field, which can't be a type's.
@@ -598,13 +635,13 @@ pub fn header(all: &Crate, title: &str) -> Written {
         writer.reach(&CType::Item(index), true, &mut seen, &mut order, &mut later);
     }
 
-    let mut taken: BTreeSet<String> = functions.iter().map(|function| function.symbol.clone()).collect();
+    let mut taken = Names { taken: functions.iter().map(|function| function.symbol.clone()).collect(), numbers: BTreeMap::new() };
     let mut names = BTreeMap::new();
     for index in &order {
         let (item, module) = &all.items[*index];
         let mut name = in_c(&item.name);
         let path = &all.modules[*module].path;
-        if taken.contains(&name) && !path.is_empty() {
+        if taken.taken.contains(&name) && !path.is_empty() {
             name = in_c(&format!("{}_{}", path.join("_"), item.name));
         }
         names.insert(*index, claim(name, &mut taken));
@@ -695,7 +732,7 @@ pub fn header(all: &Crate, title: &str) -> Written {
 
     let mut macros = String::new();
     let mut used = words(&format!("{opaque}{enums}{structs}{calls}"));
-    used.append(&mut taken);
+    used.append(&mut taken.taken);
     for (item, module) in &all.items {
         let Kind::Const(ty, value) = &item.kind else { continue };
         if !item.public || item.condition.is_some() || !is_c_name(&item.name) || in_c(&item.name) != item.name || number_name(&item.name) {

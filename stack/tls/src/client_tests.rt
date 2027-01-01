@@ -626,6 +626,40 @@ mod tests {
     }
 
     #[test]
+    fn reading_into_a_slice_and_taking_a_vec_share_one_queue_on_each_end() {
+        let mut c = client();
+        let mut s = ServerConnection::new(server_config(), Box::new(Scripted::new(40)));
+        pump(&mut c, &mut s, 7);
+        assert_eq!(c.write(b"request"), Ok(7));
+        assert_eq!(s.write(b"response"), Ok(8));
+        pump(&mut c, &mut s, 7);
+        assert_eq!(c.read_into(&mut []), 0);
+        assert_eq!(s.read_into(&mut []), 0);
+        let mut buf = [b'.'; 8];
+        assert_eq!(s.read_into(&mut buf[..3]), 3);
+        assert_eq!(s.read(99), b"uest");
+        assert_eq!(c.read(3), b"res");
+        assert_eq!(c.read_into(&mut buf[1..]), 5);
+        assert_eq!(c.read_into(&mut buf), 0);
+        assert_eq!(s.read_into(&mut buf), 0);
+        assert_eq!(&buf, b"rponse..");
+    }
+
+    #[test]
+    fn reading_into_a_slice_takes_both_sides_of_a_wrapped_queue() {
+        let mut queue = std::collections::VecDeque::with_capacity(16);
+        let len = queue.capacity();
+        queue.extend(vec![1u8; len]);
+        queue.drain(..len - 2);
+        queue.extend([2, 3, 4, 5]);
+        let mut buf = [0; 5];
+        assert_eq!(crate::connection::copy_queued(&mut queue, &mut buf), 5);
+        assert_eq!(buf, [1, 1, 2, 3, 4]);
+        assert_eq!(queue.pop_front(), Some(5));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
     fn a_hello_without_a_share_gets_a_retry_request_from_the_server_and_the_second_hello_finishes() {
         let mut config = harness::config(pinned());
         config.ask_for_retry = true;

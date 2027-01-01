@@ -192,6 +192,11 @@ fn serve_answers_a_folder_with_its_index_and_leaves_the_rest_to_files() {
     let docs = get(&router, "/docs/");
     assert!(docs.starts_with("HTTP/1.1 200") && docs.ends_with(&format!("docs page{tag}")), "{docs}");
     assert!(get(&router, "/docs/index.html").ends_with(&format!("docs page{tag}")));
+    // A browser is sure to ask for a file again after an edit only if it is told to.
+    fs::write(dir.join("style.css"), "p {}").unwrap();
+    let sheet = get(&router, "/style.css");
+    assert!(sheet.starts_with("HTTP/1.1 200") && sheet.contains("\r\nCache-Control: no-cache\r\n") && sheet.contains("\r\nETag: "), "{sheet}");
+    assert!(top.contains("\r\nCache-Control: no-store\r\n") && !top.contains("no-cache"), "{top}");
     for missing in ["/empty/", "/docs", "/nothing.html", "/.secret", "/../index.html", "/%2e%2e/"] {
         let answer = get(&router, missing);
         assert!(answer.starts_with("HTTP/1.1 404") || answer.starts_with("HTTP/1.1 400"), "{missing}: {answer}");
@@ -455,6 +460,76 @@ fn the_reload_script_goes_before_the_last_body_end() {
     assert_eq!(watch::inject("bare", "12ab"), format!("bare{tag}"));
 }
 
+/// As much of a browser as the reload script asks for: a page at `address`
+/// whose body is one text, with four style sheets. `tell` is the server's event.
+const BROWSER: &str = r#"
+const links = ["/assets/style.css?t=1", "/assets/my%20style.css", "/assets/100%.css", "/assets/%C3%A9t%C3%A9.css"].map((path) => ({ href: "http://127.0.0.1" + path }));
+const said = [];
+const heard = {};
+let text = "one";
+globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
+const body = (data) => ({ nodeType: 3, nodeName: "text", childNodes: [], data });
+globalThis.document = { currentScript: { dataset: { seen: "12ab" } }, body: body(text), querySelectorAll: () => links };
+globalThis.location = { pathname: address, reload: () => said.push("reload") };
+globalThis.fetch = async () => ({ text: async () => text });
+globalThis.DOMParser = class { parseFromString(data) { return { body: body(data) }; } };
+globalThis.EventSource = class { addEventListener(type, listener) { heard[type] = listener; } };
+const settle = () => new Promise((done) => setTimeout(done, 5));
+const tell = async (type, data) => {
+  const before = links.map((link) => link.href);
+  text = "two";
+  await heard[type]({ data });
+  links.forEach((link, i) => link.href !== before[i] && said.push("swap " + new URL(link.href).pathname));
+  if (document.body.data === "two") said.push("patch");
+  console.log(`${type} ${data}: ${said.splice(0).join(", ") || "nothing"}`);
+  document.body.data = "one";
+};
+"#;
+
+/// Runs the reload script in Node.
+fn told(address: &str, events: &[(&str, &str)]) -> String {
+    let dir = folder("told");
+    let mut program = format!("const address = {address:?};\n{BROWSER}{}(async () => {{\nawait settle();\n", watch::RELOAD_JS);
+    for (event, path) in events {
+        program.push_str(&format!("await tell({event:?}, {path:?});\n"));
+    }
+    program.push_str("})();\n");
+    fs::write(dir.join("told.js"), program).unwrap();
+    let run = std::process::Command::new("node").arg(dir.join("told.js")).output().expect("node runs (the stack tests need Node.js)");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    String::from_utf8(run.stdout).unwrap()
+}
+
+#[test]
+fn an_edited_sheet_or_page_shows_whatever_its_name_and_however_it_is_loaded() {
+    let events = [
+        ("style", "assets/style.css"),
+        ("style", "assets/my style.css"),
+        ("style", "assets/100%.css"),
+        // On the disk of a Mac an accent can be a character of its own; the address has `é` as one.
+        ("style", "assets/e\u{301}te\u{301}.css"),
+        // No link names it: another sheet may import it.
+        ("style", "assets/base.css"),
+        ("markup", "index.html"),
+        ("markup", "our team.html"),
+    ];
+    let shown = told("/our%20team.html", &events);
+    let want = [
+        "style assets/style.css: swap /assets/style.css",
+        "style assets/my style.css: swap /assets/my%20style.css",
+        "style assets/100%.css: swap /assets/100%.css",
+        "style assets/e\u{301}te\u{301}.css: swap /assets/%C3%A9t%C3%A9.css",
+        "style assets/base.css: reload",
+        "markup index.html: nothing",
+        "markup our team.html: patch",
+    ];
+    assert_eq!(shown.lines().collect::<Vec<_>>(), want);
+    for (address, file) in [("/%C3%A9quipe.html", "e\u{301}quipe.html"), ("/e%CC%81quipe.html", "\u{e9}quipe.html")] {
+        let shown = told(address, &[("markup", file), ("markup", "equipe.html")]);
+        assert_eq!(shown, format!("markup {file}: patch\nmarkup equipe.html: nothing\n"));
+    }
+}
+
 #[test]
 fn serve_streams_each_change_and_never_watches_dot_files_or_dist() {
     let dir = folder("watch");
@@ -498,6 +573,57 @@ fn an_edit_before_the_page_asks_for_changes_reloads_it() {
     assert_eq!(first(mark), ": watching\n\n");
     fs::write(dir.join("index.html"), "edited").unwrap();
     assert_eq!(first(mark), "event: reload\ndata: \n\n");
+}
+
+/// A connection that closes once the stream of changes, which has no end, has begun.
+struct Closing(Duplex);
+
+impl Closing {
+    fn begun(&self) -> io::Result<()> {
+        let begun = self.0.output.windows(8).any(|w| w == b"watching");
+        if begun { Err(io::ErrorKind::BrokenPipe.into()) } else { Ok(()) }
+    }
+}
+
+impl Read for Closing {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Closing {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.begun()?;
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.begun()
+    }
+}
+
+#[test]
+fn serve_answers_for_this_machine_only() {
+    let dir = folder("serve-host");
+    fs::write(dir.join("index.html"), "<p>mine</p>").unwrap();
+    let router = run::router(&dir).unwrap();
+    let ask = |host: &str, path: &str| {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let mut stream = Closing(Duplex { input: Cursor::new(request.into_bytes()), output: Vec::new() });
+        let _ = server::handle(&mut stream, &router);
+        String::from_utf8_lossy(&stream.0.output).into_owned()
+    };
+    for host in ["localhost", "localhost:8000", "LOCALHOST:8000", "shop.localhost:8000", "127.0.0.1:8000", "127.0.0.2", "[::1]:8000", "[::1]"] {
+        assert!(ask(host, "/").contains("mine"), "{host}");
+        assert!(ask(host, "/__app/changes").contains("watching"), "{host}");
+    }
+    // A page of evil.example, whose name points at 127.0.0.1, asks with its own name.
+    for host in ["evil.example:8000", "localhost.evil.example", "evillocalhost", "127.0.0.1.evil.example:8000", "10.0.0.1", "[::2]:8000", "[::1]evil.example"] {
+        for path in ["/", "/index.html", "/__app/changes", "/__app/reload.js"] {
+            let answer = ask(host, path);
+            assert!(answer.starts_with("HTTP/1.1 4") && !answer.contains("mine") && !answer.contains("watching"), "{host} {path}: {answer}");
+        }
+    }
 }
 
 #[test]
@@ -1022,4 +1148,86 @@ fn doctor_can_do_without_chrome_and_takes_the_one_it_is_given() {
     assert!(is_missing(finding(&findings, "Chrome")));
     let findings = machine(System::Mac, Some("/my/chrome"), |ask| (ask.program == "/my/chrome").then(|| Answer::Said("Mine 1.0\u{1b}[2J".into())));
     assert_eq!(finding(&findings, "Chrome").detail, "Mine 1.0[2J", "a control character went to the terminal");
+}
+
+#[test]
+fn resources_and_icon_stay_inside_the_folder_of_the_settings() {
+    let with = |key: &str, value: &str| {
+        package::config(&format!(r#"{{"name": "Shop", "id": "com.example.shop", "version": "1.0", "{key}": {}}}"#, json::encode(&json::Value::String(value.to_string()))))
+    };
+    for key in ["resources", "icon"] {
+        for bad in ["", "/home/me/.ssh", "\\x", "../files", "files/../../x", "a\\..\\b", "C:\\Users", "C:files", ".."] {
+            let error = with(key, bad).unwrap_err();
+            assert!(error.starts_with(key), "{key} {bad:?}: {error}");
+        }
+        for good in ["files", "./files", "files/deep", "a..b", "icon.png"] {
+            assert!(with(key, good).is_ok(), "{key} {good:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_place_of_the_resources_is_refused() {
+    let dir = settings("package-link");
+    let secret = dir.join("secret");
+    fs::create_dir_all(&secret).unwrap();
+    fs::write(secret.join("key"), "private").unwrap();
+    fs::remove_dir_all(dir.join("files")).unwrap();
+    std::os::unix::fs::symlink(&secret, dir.join("files")).unwrap();
+    let ask = run::Package { program: &program(), config: &dir.join("app.json"), out: &dir.join("out"), sign: None, dmg: false };
+    let error = run::package(&ask).unwrap_err();
+    assert!(error.contains("not a link"), "{error}");
+    assert!(!dir.join("out/My Shop.app").exists());
+    let error = run::deb(&program(), &dir.join("app.json"), &dir.join("out")).unwrap_err();
+    assert!(error.contains("not a link"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn no_part_of_the_way_to_the_resources_or_the_icon_may_be_a_link() {
+    use std::os::unix::fs::symlink;
+    let dir = settings("package-way");
+    let outside = folder("package-way-outside");
+    fs::create_dir(outside.join("private")).unwrap();
+    fs::write(outside.join("private/key"), "private").unwrap();
+    fs::write(outside.join("i.png"), png(512, 512)).unwrap();
+    symlink(&outside, dir.join("way")).unwrap();
+    symlink(outside.join("i.png"), dir.join("link.png")).unwrap();
+    let program = dir.join("shop");
+    fs::write(&program, [&b"\x7fELF\x02\x01"[..], &[0; 12], &[62, 0], &[0; 44]].concat()).unwrap();
+    let (config, out) = (dir.join("app.json"), dir.join("out"));
+    for (key, place, fine) in [("resources", "way/private", false), ("icon", "way/i.png", false), ("icon", "link.png", false), ("icon", "./i.png", true), ("resources", "files/deep", true)] {
+        let text = format!(r#"{{"name": "Shop", "id": "com.example.shop", "version": "1.0", "maintainer": "Example <shop@example.com>", "description": "Sells tea", "{key}": "{place}"}}"#);
+        fs::write(&config, text).unwrap();
+        let ask = run::Package { program: &program, config: &config, out: &out, sign: None, dmg: false };
+        // On a Mac this program, a header alone, cannot be signed.
+        if !(fine && cfg!(target_os = "macos")) {
+            assert_eq!(run::package(&ask).is_ok(), fine, "{key} {place}");
+        }
+        assert_eq!(run::deb(&program, &config, &out).is_ok(), fine, "{key} {place}");
+        assert_eq!(out.join("com.example.shop_1.0_amd64.deb").exists(), fine, "{key} {place}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_takes_no_file_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let parent = folder("bundle-way");
+    let outside = parent.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("notes.txt"), "private").unwrap();
+    // The folder of the assets is a link.
+    let app = parent.join("one");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("index.html"), "<p>hi</p>").unwrap();
+    symlink(&outside, app.join("assets")).unwrap();
+    assert!(run::bundle(&app, None).is_err());
+    // One file of them is.
+    let app = run::create(&parent, "two").unwrap();
+    symlink(outside.join("notes.txt"), app.join("assets/notes.txt")).unwrap();
+    assert!(run::bundle(&app, None).is_err());
+    fs::remove_file(app.join("assets/notes.txt")).unwrap();
+    assert!(run::bundle(&app, None).is_ok());
 }

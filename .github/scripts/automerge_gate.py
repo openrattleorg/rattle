@@ -61,7 +61,8 @@ REASONS = {
     "guidance": "it is a file of instructions for agents below the root",
     "link": "it links to a web host the tree does not already link to",
     "list": "it removes or rewrites an entry of a shared list (MISTAKES.yaml, NAMING.yaml), which may be what guards a rule",
-    "unproved": "it changes proved Rattle code, and the bot can't see a proof run of this commit: a maintainer lands it after that run",
+    "unproved": "it changes proved Rattle code, and the bot can't see a proof run of this commit: a maintainer lands it after that run. "
+                "Comments alone in `.rt` files need no such run, so please start none for them",
     "axiom": "it adds an axiom, an unproved escape or a `sorry`",
     "unsafe": "it adds or removes a line of Rust or Rattle with `unsafe` in it, a symbol's name, or a file taken in as code",
     "ci": "its checks have not all finished and passed yet",

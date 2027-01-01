@@ -1,0 +1,46 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a build that failed says, in words and for a tool.
+
+use cli::render;
+use driver::{Diagnostic, Session};
+
+/// Why a build failed: its text, and with `--diagnostic-format json` the report on its errors.
+#[derive(Drop)]
+pub struct Failure {
+    text: String,
+    report: Option<String>,
+}
+
+impl From<String> for Failure {
+    #[never_panics]
+    fn from(text: String) -> Self {
+        Failure { text, report: None }
+    }
+}
+
+impl Failure {
+    /// The failure of a build that found `errors` in a crate.
+    #[never_panics]
+    pub fn from_diagnostics(session: &Session, errors: &[Diagnostic], json: bool) -> Self {
+        let text = render::errors(session, errors);
+        let report = if json { Some(render::json_errors(session, errors)) } else { None };
+        Failure { text, report }
+    }
+
+    /// The text for the terminal.
+    #[never_panics]
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    /// The report. A failure without a place in a source, such as a file that is missing, is one error.
+    #[never_panics]
+    pub fn json(&self) -> String {
+        match &self.report {
+            Some(report) => report.clone(),
+            None => render::json_build_error(&self.text),
+        }
+    }
+}

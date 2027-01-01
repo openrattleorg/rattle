@@ -640,6 +640,36 @@ fn the_server_must_prove_itself_before_authentication_ok_counts() {
     assert!(matches!(l.on_message(Backend::ReadyForQuery(TxStatus::Idle)), Err(Error::Unusable)));
 }
 
+/// The server chooses the salt and the count, and it gets a proof that it can test guesses of the password against.
+/// With a small count each guess costs next to nothing, so a count below what PostgreSQL uses is refused.
+#[test]
+fn an_iteration_count_below_the_minimum_is_refused_before_a_proof_is_sent() {
+    let nonce = base64::encode(&[7u8; 18]);
+    let first = move |count: u32| format!("r={nonce}srv,s=W22ZaJ0SNY7soEsUEjb6gQ==,i={count}").into_bytes();
+    for count in [1, 2, 1000, 4095] {
+        let mut l = login(Some("pencil"));
+        l.on_message(sasl_offer()).unwrap();
+        assert!(matches!(l.on_message(Backend::AuthSaslContinue(first(count))), Err(Error::Auth(_))), "{count}");
+        // It stays failed.
+        assert!(matches!(l.on_message(Backend::AuthSaslContinue(first(4096))), Err(Error::Unusable)), "{count}");
+    }
+    for count in [4096, 4097, 10_000] {
+        let mut l = login(Some("pencil"));
+        l.on_message(sasl_offer()).unwrap();
+        assert!(matches!(l.on_message(Backend::AuthSaslContinue(first(count))), Ok(Step::Send(_))), "{count}");
+    }
+    // The same for a whole connection with the default options: nothing follows the client's first message.
+    let fake = Fake::start(move |p| {
+        p.startup();
+        p.send(&auth(10, b"SCRAM-SHA-256\0\0"));
+        assert_eq!(p.msg().0, b'p');
+        p.send(&auth(11, &first(1)));
+        assert!(p.closed(), "the client answered a count of 1 with a proof");
+    });
+    assert!(matches!(Connection::connect(&fake.config(), &options()), Err(Error::Auth(_))));
+    fake.finish();
+}
+
 #[test]
 fn a_sasl_request_needs_a_password_and_a_nonce() {
     assert!(matches!(login(None).on_message(sasl_offer()), Err(Error::Auth(_))));
@@ -673,10 +703,38 @@ fn notices_and_a_server_error_are_taken_at_any_point_of_signing_in() {
     assert_eq!(login(Some("x")).on_message(Backend::Error(e.clone())), Err(Error::Server(e)));
 }
 
+#[test]
+fn the_parameters_of_a_server_are_limited_and_a_later_value_replaces_an_earlier_one() {
+    let parameter = |name: String, value: String| Backend::ParameterStatus { name, value };
+    let mut l = login(None);
+    l.on_message(Backend::AuthOk).unwrap();
+    // One name said again and again is one parameter: its last value.
+    for n in 0..1000 {
+        assert_eq!(l.on_message(parameter("search_path".into(), format!("{n:01000}"))), Ok(Step::Continue));
+    }
+    assert_eq!(l.params, vec![("search_path".to_string(), format!("{:01000}", 999))]);
+    // New names are kept up to the limit, then the server is given up: it could send them until the deadline.
+    let taken = (0..10_000).take_while(|n| l.on_message(parameter(format!("p{n}"), "x".repeat(1000))).is_ok()).count();
+    assert!((200..300).contains(&taken), "{taken} parameters of 1,000 bytes were kept");
+    // Empty ones are not free.
+    let mut l = login(None);
+    l.on_message(Backend::AuthOk).unwrap();
+    let mut n = 0;
+    let end = loop {
+        n += 1;
+        match l.on_message(parameter(format!("{n}"), String::new())) {
+            Ok(_) if n < 100_000 => {}
+            end => break end,
+        }
+    };
+    assert_eq!(end, Err(Error::TooLarge("the parameters that the server reports")));
+}
+
 // ---- one answer ----
 
 fn limits() -> Limits {
-    Limits { max_rows: 3, max_bytes: 100 }
+    // 100 bytes of values, and the cost of the two cells that hold them.
+    Limits { max_rows: 3, max_bytes: 100 + 2 * crate::exchange::CELL_BYTES }
 }
 
 fn feed(exchange: &mut Exchange, messages: Vec<Backend>) -> Result<Outcome, Error> {
@@ -804,6 +862,24 @@ fn rows_and_bytes_over_the_limits_are_refused() {
     e.on_message(row(&[&"y".repeat(60)])).unwrap();
     e.on_message(row(&[&"y".repeat(40)])).unwrap();
     assert!(matches!(e.on_message(row(&["z"])), Err(Error::TooLarge(_))));
+}
+
+#[test]
+fn values_that_hold_nothing_still_count() {
+    // A row of NULLs and empty values is a few bytes on the wire and 24 bytes a value in memory.
+    let start = vec![Backend::ParseComplete, Backend::BindComplete, columns(&["a"; 100])];
+    let mut e = Exchange::new(Limits { max_rows: 1000, max_bytes: 10 * crate::exchange::CELL_BYTES * 100 });
+    feed(&mut e, start).unwrap();
+    for _ in 0..10 {
+        e.on_message(Backend::DataRow(vec![None; 100])).unwrap();
+    }
+    assert!(matches!(e.on_message(Backend::DataRow(vec![None; 100])), Err(Error::TooLarge(_))));
+    let mut e = Exchange::new(Limits { max_rows: 1000, max_bytes: 10 * crate::exchange::CELL_BYTES * 100 });
+    feed(&mut e, vec![Backend::ParseComplete, Backend::BindComplete, columns(&["a"; 100])]).unwrap();
+    for _ in 0..10 {
+        e.on_message(Backend::DataRow(vec![Some(vec![]); 100])).unwrap();
+    }
+    assert!(matches!(e.on_message(Backend::DataRow(vec![Some(vec![]); 100])), Err(Error::TooLarge(_))));
 }
 
 #[test]
@@ -955,9 +1031,24 @@ impl Peer {
         matches!(self.stream.read(&mut one), Ok(0) | Err(_))
     }
 
+    /// A sign-in that ends well, for the tests of what happens after it. The configs of these tests carry the
+    /// password `pencil`, and a client with a password and no TLS refuses a server that does not prove it
+    /// knows it, so this is SCRAM with that password.
     fn trust_login(&mut self) -> Vec<u8> {
+        self.login_saying("n,,")
+    }
+
+    /// The same over TLS: the client says that it saw no offer of channel binding.
+    fn trust_login_over_tls(&mut self) -> Vec<u8> {
+        self.login_saying("y,,")
+    }
+
+    /// The sign-in of a client that says `header` about channel binding.
+    fn login_saying(&mut self, header: &str) -> Vec<u8> {
         let start = self.startup();
-        self.send(&auth(0, &[]));
+        self.send(&auth(10, b"SCRAM-SHA-256\0\0"));
+        let end_point: &[u8] = &[];
+        assert!(self.scram_with(MECHANISM, header, end_point, "pencil", false));
         let mut status = cstr("server_version");
         status.extend(cstr("17.2"));
         self.send(&frame(b'S', &status));
@@ -1156,6 +1247,41 @@ fn a_session_signs_in_with_scram_asks_and_ends_in_order() {
 }
 
 #[test]
+fn a_message_is_short_until_the_sign_in_is_done() {
+    // The list of mechanisms is the first thing that a server says: nothing has shown yet who it is. Each name of
+    // one letter is 2 bytes here and a `String` in the client, so the 16 MiB of `max_message` would be hundreds of MB there.
+    let mut names = b"SCRAM-SHA-256\0".to_vec();
+    names.extend(b"x\0".repeat(20_000));
+    names.push(0);
+    let fake = Fake::start(move |p| {
+        p.startup();
+        p.send(&auth(10, &names));
+        assert!(p.closed(), "the client answered an offer of 40 KB");
+    });
+    let result = Connection::connect(&fake.config(), &options());
+    assert!(matches!(result, Err(Error::TooLarge("a message from the server"))), "{:?}", result.err());
+    fake.finish();
+    // A caller's own limit counts too, and after the sign-in a row may be long.
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        p.query();
+        p.answer(&[("t", 25)], &[vec![Some(&[b'x'; 100_000][..])]], "SELECT 1", b'I');
+        assert_eq!(p.msg().0, b'X');
+    });
+    let mut conn = connect(&fake);
+    assert_eq!(conn.query("SELECT t", &[]).unwrap().get(0).unwrap().get_text(0).unwrap().map(|t| t.len()), Some(100_000));
+    conn.close().unwrap();
+    fake.finish();
+    let fake = Fake::start(|p| {
+        p.startup();
+        p.send(&auth(10, b"SCRAM-SHA-256\0\0"));
+    });
+    let result = Connection::connect(&fake.config(), &Options { max_message: 10, ..options() });
+    assert!(matches!(result, Err(Error::TooLarge(_))), "{:?}", result.err());
+    fake.finish();
+}
+
+#[test]
 fn a_binary_query_reads_values_with_max_statements_zero() {
     let fake = Fake::start(|p| {
         p.startup();
@@ -1255,6 +1381,28 @@ fn a_wrong_password_is_the_servers_error_with_its_sqlstate() {
 }
 
 #[test]
+fn a_server_that_says_ok_at_once_is_refused_when_a_password_was_given_and_there_is_no_tls() {
+    // Whoever sits on the path can answer `AuthenticationOk` and never ask for the password: nothing then
+    // shows that this is the server that was meant, and every statement would go to it.
+    let fake = Fake::start(|p| {
+        p.startup();
+        p.send(&auth(0, &[]));
+        p.send(&ready(b'I'));
+    });
+    let result = Connection::connect(&Config::new("127.0.0.1", fake.port, "alice").password("pencil"), &options());
+    assert!(matches!(result, Err(Error::Auth(_))));
+    fake.finish();
+    // With no password to protect, the same answer is the way a trust-authenticated server says hello.
+    let fake = Fake::start(|p| {
+        p.startup();
+        p.send(&auth(0, &[]));
+        p.send(&ready(b'I'));
+    });
+    assert!(Connection::connect(&Config::new("127.0.0.1", fake.port, "alice"), &options()).is_ok());
+    fake.finish();
+}
+
+#[test]
 fn a_clear_text_request_is_refused_and_the_password_is_never_sent() {
     let fake = Fake::start(|p| {
         p.startup();
@@ -1331,8 +1479,15 @@ fn the_reason_that_a_server_gave_before_it_closed_is_read_after_the_reset() {
     std::thread::sleep(Duration::from_millis(50)); // the reset comes back
     let Ok(Backend::Error(e)) = conn.wire.read_message(deadline) else { panic!("the reason is lost") };
     assert_eq!(e.sqlstate, "57P01");
-    // A write says that the connection is over, and not that a timeout was refused.
-    let Err(Error::Io(kind)) = conn.wire.write(b"Q", deadline) else { panic!("the connection is over") };
+    // A write says that the connection is over, and not that a timeout was refused. On a Mac it can take a few.
+    let kind = loop {
+        match conn.wire.write(b"Q", deadline) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            Err(Error::Io(kind)) => break kind,
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    assert!(Instant::now() < deadline, "the connection is over");
     assert_ne!(kind, std::io::ErrorKind::InvalidInput);
 }
 
@@ -1879,6 +2034,39 @@ fn pool_of(many: &Many, max_size: usize) -> Pool {
 fn one_row(db: &mut Connection) {
     let rows = db.query("SELECT 1", &[]).unwrap();
     assert_eq!(rows.get(0).unwrap().get_i32(0).unwrap(), Some(1));
+}
+
+#[test]
+fn a_notification_that_arrives_with_the_reset_does_not_reach_the_next_borrower() {
+    let ended = Arc::new(AtomicUsize::new(0));
+    let many = Many::start(&ended, |_, p| {
+        p.trust_login();
+        while let Some((b'P', body)) = p.try_msg() {
+            for _ in 0..4 {
+                p.msg();
+            }
+            let end = body[1..].iter().position(|&b| b == 0).unwrap() + 1;
+            if &body[1..end] == b"DISCARD ALL" {
+                // NotificationResponse: pid 7, channel "c", payload "of the one before".
+                p.send(&frame(b'A', b"\0\0\0\x07c\0of the one before\0"));
+            }
+            let sql = std::str::from_utf8(&body[1..end]).unwrap();
+            if sql == "SELECT pg_catalog.pg_listening_channels()" {
+                p.answer(&[("pg_listening_channels", 25)], &[], "SELECT 0", b'I');
+                continue;
+            }
+            p.answer(&[("n", 23)], &[vec![Some(&b"1"[..])]], "SELECT 1", b'I');
+        }
+    });
+    let pool = pool_of(&many, 1);
+    one_row(&mut pool.get().unwrap());
+    let mut next = pool.get().unwrap();
+    assert_eq!(many.accepted(), 1, "the same connection");
+    assert_eq!(next.pending_notifications(), 0);
+    assert_eq!(next.next_notification(Duration::from_millis(50)).unwrap(), None);
+    drop(next);
+    pool.close();
+    many.finish();
 }
 
 #[test]

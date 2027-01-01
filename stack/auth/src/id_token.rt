@@ -20,7 +20,9 @@ pub const MAX_SUBJECT: usize = 255;
 /// The largest time a claim may hold: 2^53 - 1, as in `token`.
 pub const MAX_TIME: u64 = (1 << 53) - 1;
 
-/// Which `iss` is right.
+/// Which `iss` is right. When the key set says whose tokens the signing key
+/// signs (the `issuer` member of a key, as Microsoft writes it, with
+/// `{tenantid}` for every tenant), that has to fit as well, for each of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Issuer<'a> {
     /// This one, compared byte for byte.
@@ -29,9 +31,8 @@ pub enum Issuer<'a> {
     /// first is the one that `IdToken::issuer` gives for all of them.
     OneOf(&'a [&'a str]),
     /// `before`, the tenant of the `tid` claim, `after`: Microsoft's tokens
-    /// for accounts of any organization. The signing key has to be one that
-    /// the key set gives to that issuer, or to every tenant (its `issuer`
-    /// member, with `{tenantid}` for the tenant).
+    /// for accounts of any organization. One key set serves all of them, so
+    /// here a key without an `issuer` member is refused.
     PerTenant { before: &'a str, after: &'a str },
 }
 
@@ -192,11 +193,24 @@ fn check_issuer<'v>(claims: &'v Value, key_issuer: Option<&str>, expected: &Issu
         Issuer::OneOf(names) => names.first().copied().filter(|_| names.contains(&iss)),
         Issuer::PerTenant { before, after } => {
             let tenant = text(claims, "tid")?.filter(|tid| is_guid(tid)).ok_or(Failure::Issuer)?;
-            let key_fits = key_issuer.is_some_and(|k| k == iss || k == format!("{before}{{tenantid}}{after}"));
-            (key_fits && iss == format!("{before}{tenant}{after}")).then_some(iss)
+            (key_issuer.is_some() && iss == format!("{before}{tenant}{after}")).then_some(iss)
         }
     };
-    known.ok_or(Failure::Issuer)
+    let known = known.ok_or(Failure::Issuer)?;
+    if key_issuer.is_some_and(|owner| !signs_for(owner, iss, claims, expected)) {
+        return Err(Failure::Issuer);
+    }
+    Ok(known)
+}
+
+/// Whether a key that the set gives to `owner` may sign for `iss`: the same
+/// issuer, another name of the one provider, or every tenant, that of the
+/// `tid` claim among them.
+fn signs_for(owner: &str, iss: &str, claims: &Value, expected: &Issuer) -> bool {
+    let tenant = claims.get("tid").and_then(Value::as_str).filter(|tid| is_guid(tid));
+    owner == iss
+        || matches!(expected, Issuer::OneOf(names) if names.contains(&owner))
+        || tenant.is_some_and(|tid| owner.replace("{tenantid}", tid) == iss)
 }
 
 /// Lowercase, as in the documented issuers, so a tenant has one spelling.

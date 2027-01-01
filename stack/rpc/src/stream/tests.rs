@@ -109,6 +109,21 @@ impl Transport for Plain {
 }
 
 #[test]
+fn the_queue_is_read_in_order_and_stops_at_the_first_error() {
+    // The first event straddles two reads. The second read brings the rest.
+    let first = &b"data: "[..];
+    let rest = &b"1\n\nevent: other\ndata: skip\n\ndata: 2\n\ndata: bad\n\ndata: 3\n\n"[..];
+    let body = io::Read::chain(first, rest);
+    let mut stream = crate::subscribe::<u32, String>(&Plain, "ticks", Vec::new()).retry(Duration::ZERO);
+    stream.reader = Some((Box::new(body), super::Parser::new()));
+    assert_eq!(stream.next(), Some(Ok(1)));
+    assert_eq!(stream.next(), Some(Ok(2)));
+    assert_eq!(stream.next(), Some(Err(Error::Malformed("an event that is not JSON"))));
+    assert_eq!(stream.next(), None);
+    assert_eq!(stream.calls, 0, "no reconnect while there are queued events");
+}
+
+#[test]
 fn a_server_that_cannot_be_reached_is_given_up_after_a_bound() {
     let down = Down(AtomicUsize::new(0));
     let got: Vec<Result<u32, Error<String>>> = ticks::subscribe(&down, 5, 5).retry(Duration::from_millis(1)).collect();

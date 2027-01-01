@@ -77,6 +77,11 @@ impl std::error::Error for Error {}
 /// What a database must do for migrations. `db::store::Database` and
 /// `postgres::Connection` have it (see `backend.rt`).
 pub trait Backend {
+    /// Whether the caller has a transaction open: `apply` refuses then, since its own commits and rollbacks
+    /// would end it.
+    fn in_transaction(&self) -> bool {
+        false
+    }
     /// Starts a transaction. A backend that other processes can reach takes
     /// a lock here that lasts until `commit` or `rollback`.
     fn begin(&mut self) -> Result<(), String>;
@@ -121,9 +126,13 @@ fn check_list(list: &[Migration]) -> Result<(), Error> {
             return Err(Error::Sql { version: m.version, message: "has no statement".into() });
         }
         for part in &parts {
-            let first = part.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            let mut words = part.split(|c: char| !c.is_ascii_alphabetic());
+            let first = words.next().unwrap_or("");
             const CONTROL: [&str; 6] = ["begin", "commit", "rollback", "end", "start", "abort"];
-            if CONTROL.iter().any(|word| first.eq_ignore_ascii_case(word)) {
+            // `PREPARE TRANSACTION` ends it too; `PREPARE name AS ...` does not.
+            let prepares = first.eq_ignore_ascii_case("prepare")
+                && words.find(|word| !word.is_empty()).is_some_and(|word| word.eq_ignore_ascii_case("transaction"));
+            if prepares || CONTROL.iter().any(|word| first.eq_ignore_ascii_case(word)) {
                 return Err(Error::Sql {
                     version: m.version,
                     message: "starts or ends a transaction, and a migration runs in one of its own".into(),
@@ -207,6 +216,9 @@ pub fn apply<B: Backend>(b: &mut B, list: &[Migration]) -> Result<Vec<u64>, Erro
 /// `apply` with the time to record, in seconds since 1970.
 pub fn apply_at<B: Backend>(b: &mut B, list: &[Migration], now: i64) -> Result<Vec<u64>, Error> {
     check_list(list)?;
+    if b.in_transaction() {
+        return Err(Error::Backend("a transaction is open: commit it or roll it back before migrating".into()));
+    }
     in_transaction(b, |b| b.create_table().map_err(backend_error), |_, message| Error::Backend(message))?;
     let mut done = Vec::new();
     let commit_failed = |version: &Option<u64>, message| match version {

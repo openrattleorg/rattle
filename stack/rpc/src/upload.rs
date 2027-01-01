@@ -222,7 +222,10 @@ pub(crate) fn answer(call: &Call, checks: &[Check], state: &Arc<State>, uploads:
         }
         let (sender, parts) = sync_channel(1);
         let upload = Upload { parts, held: Vec::new(), at: 0, ended: false, state: state.clone() };
-        let body = std::thread::spawn(move || started(upload));
+        // Not `thread::spawn`: when the system has no thread to give, that ends the server.
+        let Ok(body) = std::thread::Builder::new().spawn(move || started(upload)) else {
+            return Response::text(503, "no thread for the upload");
+        };
         open.insert(id.clone(), Arc::new(Mutex::new(Open { parts: sender, received: 0, body: Some(body), touched: Instant::now(), in_flight: false })));
         return answer_with(cx, "ok", Value::String(id));
     }

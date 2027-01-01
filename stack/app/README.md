@@ -27,13 +27,16 @@ An app's folder has its pages at the top (`index.html` and any other
   hyphens starting with a letter, and a folder that is already there.
 - `serve` listens on 127.0.0.1 only. A path that ends in `/` gets that
   folder's `index.html`; everything else is `files`, which never leaves the
-  folder and hides dot files.
+  folder and hides dot files. A request for another host than `localhost`,
+  `*.localhost`, `127.0.0.1` or `[::1]` gets a 403, so that a web page can't
+  read the folder through a name that its owner points at 127.0.0.1.
 - `serve` reloads hot (issue #263). Each page gets a small script that
   listens on `/__app/changes`; the server looks at the folder four times a
   second. A changed style sheet is swapped in place, a changed page patches
   only the text and attributes that changed (so what your scripts did stays),
-  and any other change, or a file that comes or goes, reloads the page. Dot
-  files and `dist/` are not watched.
+  and any other change, or a file that comes or goes, reloads the page. So does
+  a style sheet that the page doesn't link itself, such as one that another
+  sheet imports. Dot files and `dist/` are not watched.
 - `bundle` writes `assets/` under hashed names, its style sheets and scripts
   minified (`assets --minify-css --minify-js`), then each page with its
   `src`, `href`, `srcset`, `imagesrcset`, `poster` and `url(...)` in a `style`
@@ -97,7 +100,9 @@ looks at the answer with [`ui_desktop::native`](../ui-desktop/README.md). A `.de
 
 The app is made beside its place and moved there once it is whole and its
 signature checks, so a failure leaves the earlier app. Only an app with the same
-`id` is ever replaced. A link among the resources is refused.
+`id` is ever replaced. A link among the resources is refused, and so is a link anywhere on the way to
+them or to the icon. `icon` and `resources` are places inside the folder of `app.json`: a path that starts with a slash or
+a drive, or has `..` in it, is an error (a cloned project's `app.json` is not to pull your files into an app).
 
 It does not send the app to Apple to be notarised, which others' Macs ask for
 before they open it without a warning, and it does not build the program or join two

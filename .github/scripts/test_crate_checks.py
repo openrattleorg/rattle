@@ -190,21 +190,37 @@ class Checks(unittest.TestCase):
     def test_a_package_that_another_thread_reads_is_waited_for(self):
         with tempfile.TemporaryDirectory() as folder:
             rattle, _ = tree(folder, {"a/BUILD.bazel": SCRIPT})
-            graph, begun, answers = Graph(rattle), threading.Event(), []
+            graph, begun, came, answers, free = Graph(rattle), threading.Event(), threading.Event(), [], []
 
             class Slow(type(rattle)):
-                """The file of the package, which is read slowly."""
+                """The file of the package, which is read only when the other thread has come for it."""
                 def read_text(self, *given, **named):
                     begun.set()
-                    time.sleep(0.2)
+                    came.wait(30)
                     return super().read_text(*given, **named)
 
-            graph.rattle = Slow(rattle)
+            class Watched:
+                """The lock of the graph, which tells when the other thread wants it."""
+                def __enter__(self, lock=graph.reads):
+                    if begun.is_set():
+                        if threading.current_thread() is not first and not free:
+                            free.append(lock.acquire(blocking=False))
+                            if free[0]:
+                                lock.release()
+                        came.set()
+                    return lock.__enter__()
+
+                def __exit__(self, *raised, lock=graph.reads):
+                    return lock.__exit__(*raised)
+
+            graph.rattle, graph.reads = Slow(rattle), Watched()
             first = threading.Thread(target=graph.read, args=["a"])
             first.start()
             begun.wait(30)
             answers.append(graph.is_named("//a:tool"))
+            came.set()
             first.join()
+        self.assertEqual(free, [False], "the package was read without the lock")
         self.assertEqual(answers, [True])
 
     def test_a_run_that_is_stopped_ends_its_scripts_too(self):

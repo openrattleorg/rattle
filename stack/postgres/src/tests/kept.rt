@@ -903,14 +903,17 @@ fn the_second_try_has_what_is_left_of_the_one_deadline() {
 #[test]
 fn without_random_bytes_for_the_names_nothing_is_kept() {
     let fake = Fake::start(|p| {
-        p.trust_login();
+        // A server that asks for no password: the proof of one would need random bytes too.
+        p.startup();
+        p.send(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+        p.send(&ready(b'I'));
         for _ in 0..2 {
             assert_eq!(p.batch(), plain(A, &["1"]));
             p.answer(&[("a", 25)], &[vec![Some(&b"a"[..])]], "SELECT 1", b'I');
         }
         assert_eq!(p.msg().0, b'X');
     });
-    let mut conn = Connection::connect(&fake.config(), &Options { nonce: no_randomness, ..keeping(8) }).unwrap();
+    let mut conn = Connection::connect(&crate::Config::new("127.0.0.1", fake.port, "alice"), &Options { nonce: no_randomness, ..keeping(8) }).unwrap();
     conn.query(A, &[&1]).unwrap();
     conn.query(A, &[&1]).unwrap();
     drop(conn);
@@ -919,6 +922,22 @@ fn without_random_bytes_for_the_names_nothing_is_kept() {
     let mut token = [0u8; 8];
     fixed_nonce(&mut token).unwrap();
     assert_eq!(token, TOKEN);
+}
+
+/// The reset of a connection that keeps statements: what `DISCARD ALL` does but for the prepared statements.
+fn reset_keeping(p: &mut Peer) {
+    for sql in [
+        "CLOSE ALL",
+        "SET SESSION AUTHORIZATION DEFAULT",
+        "RESET ALL",
+        "UNLISTEN *",
+        "SELECT pg_catalog.pg_advisory_unlock_all()",
+        "DISCARD TEMP",
+        "DISCARD SEQUENCES",
+    ] {
+        assert_eq!(p.batch(), plain(sql, &[]));
+        p.answer(&[], &[], "RESET", b'I');
+    }
 }
 
 #[test]
@@ -930,12 +949,14 @@ fn a_connection_that_goes_back_to_the_pool_keeps_its_statements() {
         // The pool asks the server for its channels with a plain unnamed query before reusing the connection.
         assert_eq!(p.batch(), plain("SELECT pg_catalog.pg_listening_channels()", &[]));
         p.answer(&[("pg_listening_channels", 25)], &[], "SELECT 0", b'I');
+        reset_keeping(p);
         // The next borrower has the same session, and with it the statement.
         assert_eq!(p.batch(), kept(&[], &name(1, A), &["2"]));
         p.answer_kept(0, &[("a", 25)], &[&["a"]], "SELECT 1", b'I');
         // The same plain channel check runs when the second borrower returns it.
         assert_eq!(p.batch(), plain("SELECT pg_catalog.pg_listening_channels()", &[]));
         p.answer(&[("pg_listening_channels", 25)], &[], "SELECT 0", b'I');
+        reset_keeping(p);
         assert_eq!(p.msg().0, b'X');
     });
     let pool = Pool::new(&many.config(), &keeping(8), &PoolOptions { max_size: 1, checkout_timeout: Duration::from_secs(5), max_lifetime: None, max_idle_age: None, check_listening: true }).unwrap();
@@ -952,6 +973,31 @@ fn a_connection_that_goes_back_to_the_pool_keeps_its_statements() {
 
 fn count(db: &mut Connection, sql: &str) -> i64 {
     db.query(sql, &[]).unwrap().get(0).unwrap().get_i64(0).unwrap().unwrap()
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL server: PGHOST, PGPORT; run with --ignored"]
+fn a_pool_leaves_a_real_session_clean_and_keeps_its_statements() {
+    let seen = "SELECT coalesce(current_setting('app.tenant', true), '') || '|' || (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()) || '|' || coalesce(to_regclass('pg_temp.reset_probe')::text, '')";
+    let ours = "SELECT count(*) FROM pg_prepared_statements WHERE name LIKE 'rattle\\_%'";
+    for (kept, options) in [(0, Options::default()), (1, Options { max_statements: 8, ..Options::default() })] {
+        let pool = Pool::new(&real_config(), &options, &PoolOptions { max_size: 1, checkout_timeout: Duration::from_secs(5), max_lifetime: None, max_idle_age: None, check_listening: true }).unwrap();
+        let pid = {
+            let mut db = pool.get().unwrap();
+            for sql in ["SELECT set_config('app.tenant', 'a', false)", "CREATE TEMP TABLE reset_probe (n int)", "DO $$ BEGIN PERFORM pg_advisory_lock(7); END $$"] {
+                db.query(sql, &[]).unwrap();
+            }
+            assert_eq!(first(&db.query(seen, &[]).unwrap()), Some("a|1|reset_probe"));
+            db.backend_pid()
+        };
+        let mut db = pool.get().unwrap();
+        assert_eq!(db.backend_pid(), pid, "the same session");
+        // The statements of the first borrower are still there, or none is.
+        assert_eq!(count(&mut db, ours) > 0, kept == 1);
+        assert_eq!(first(&db.query(seen, &[]).unwrap()), Some("|0|"));
+        drop(db);
+        pool.close();
+    }
 }
 
 #[test]

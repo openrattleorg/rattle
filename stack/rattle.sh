@@ -85,6 +85,8 @@ KNOWN_TEST_FAILS=(
   "server::tests::a_failure_in_the_first_piece_gives_a_clean_500_not_a_cut_200|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::switch::a_101_hands_the_socket_over_with_the_bytes_read_past_the_request|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "ui_live::tests::a_handler_that_panics_ends_only_its_session|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "ui_state::tests::components::after_a_caught_panic_the_tree_renders_again_with_its_state|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "ui_live::tests::a_state_that_panics_while_it_is_dropped_ends_no_other_connection|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "metrics::tests::a_check_that_panics_fails_alone_and_runs_again_next_time|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "metrics::tests::requests_are_counted_and_timed_by_method_route_pattern_and_status|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "client::pool::tests::a_poisoned_idle_lock_is_recovered|a panic aborts the process under Rattle, so catch_unwind catches nothing"
@@ -104,6 +106,7 @@ KNOWN_TEST_FAILS=(
   "ui_desktop::tests::an_app_that_panics_leaves_the_previous_window_and_environment_in_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "ui_desktop::tests::tasks::work_that_panics_is_an_answer|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "app::tests::a_packaged_app_has_the_program_its_icon_and_its_files|it starts a process, which Rattle's std does not do yet"
+  "app::tests::an_edited_sheet_or_page_shows_whatever_its_name_and_however_it_is_loaded|it starts a process, which Rattle's std does not do yet"
   "app::tests::bash_completes_commands_options_folders_and_shells|it starts a process, which Rattle's std does not do yet"
   "app::tests::deb::dpkg_reads_the_package_and_its_program_runs|it starts a process, which Rattle's std does not do yet"
   "app::tests::rpm::rpm_reads_the_package|it starts a process, which Rattle's std does not do yet"
@@ -232,9 +235,10 @@ link_program() {
   "$rattle" bodies "${common[@]}" --output "$into/$name.rtb" --export-output "$into/$name.rtg" "${opts[@]}" "$root" &&
   "$rattle" object "${common[@]}" --output "$into/$name.rto" "$into/$name.rtb" "${exports[@]}" || return
   objects+=("$into/$name.rto")
-  # Programs using gpu, vulkan or foreign_gtk need a host image for dlopen, dlsym and indirect calls of what they open.
+  # Programs using gpu, vulkan, foreign_gtk or linux need a host image, for dlopen, dlsym and indirect calls of what they
+  # open, and for the C library's calls that linux makes.
   local image=()
-  if [[ "$seen " == *" gpu "* || "$seen " == *" vulkan "* || "$seen " == *" foreign_gtk "* ]]; then
+  if [[ "$seen " == *" gpu "* || "$seen " == *" vulkan "* || "$seen " == *" foreign_gtk "* || "$seen " == *" linux "* ]]; then
     "$rattle" imports "${common[@]}" --output "$into/$name.o" "${objects[@]}" || return
     "${CC:-cc}" "$into/$name.o" -pthread -ldl -o "$into/$name.image" || return
     image=(--image "$into/$name.image")

@@ -315,6 +315,18 @@ fn a_newer_public_suffix_list_takes_the_place_of_the_old_one() {
     }
 }
 
+#[test]
+fn a_domain_attribute_that_ends_in_a_number_is_refused_unless_it_is_an_address_that_is_refused_too() {
+    // (`0x7f.1` is 127.0.0.1 to a resolver: it is not a name for a cookie to be shared over)
+    let mut jar = new_jar();
+    for domain in ["0x7f.1", "127.1", "1.2.3.", "2130706433", "example.1"] {
+        jar.store(&format!("www.{domain}"), "/", false, NOW, &[&format!("sid=abc; Domain={domain}")]);
+    }
+    assert_eq!(jar.cookies().len(), 0);
+    jar.store("www.example.com", "/", false, NOW, &["sid=abc; Domain=example.com"]);
+    assert_eq!(jar.cookies().len(), 1);
+}
+
 // The Path attribute and path matching.
 
 #[test]
@@ -798,4 +810,44 @@ fn a_limit_of_zero_evicts_nothing() {
     let mut jar = Jar::new(Limits { per_host: 0, total: 3 });
     jar.store("example.com", "/", false, NOW, &["a=1"]);
     assert!(jar.cookies().is_empty());
+}
+
+#[test]
+fn a_plain_http_answer_cannot_evict_a_secure_cookie() {
+    // By the limit of the host.
+    let mut jar = small();
+    jar.store("example.com", "/", true, NOW, &["sid=abc; Secure"]);
+    for (n, field) in ["a=1", "b=2", "c=3", "d=4"].into_iter().enumerate() {
+        jar.store("example.com", "/", false, NOW + 1 + n as u64, &[field]);
+    }
+    assert_eq!(jar.cookie_header("example.com", "/", true, NOW + 9), Some("sid=abc; d=4".to_string()));
+    // By the limit of the jar, from hosts of its own.
+    let mut jar = small();
+    jar.store("a.com", "/", true, NOW, &["sid=abc; Secure"]);
+    for (n, host) in ["b.com", "c.com", "d.com", "e.com"].into_iter().enumerate() {
+        jar.store(host, "/", false, NOW + 1 + n as u64, &["x=1"]);
+    }
+    assert_eq!(jar.cookie_header("a.com", "/", true, NOW + 9), Some("sid=abc".to_string()));
+    assert_eq!(jar.cookies().len(), 3);
+    // Where only `Secure` cookies could make room, the new cookie is dropped.
+    let mut jar = small();
+    jar.store("example.com", "/", true, NOW, &["sid=abc; Secure", "csrf=def; Secure"]);
+    jar.store("other.com", "/", false, NOW, &["x=1"]);
+    jar.store("example.com", "/", false, NOW + 1, &["a=1"]);
+    assert_eq!(jar.cookie_header("example.com", "/", true, NOW + 1), Some("sid=abc; csrf=def".to_string()));
+    assert_eq!(jar.cookie_header("other.com", "/", false, NOW + 1), Some("x=1".to_string()));
+}
+
+#[test]
+fn expired_cookies_go_first_then_those_that_are_not_secure() {
+    let mut jar = small();
+    jar.store("example.com", "/", true, NOW, &["old=1; Secure", "short=2; Secure; Max-Age=5"]);
+    jar.store("example.com", "/", true, NOW + 6, &["new=3"]);
+    assert_eq!(jar.cookie_header("example.com", "/", true, NOW + 6), Some("old=1; new=3".to_string()));
+    // `old` is older, and `new` is the one that is not `Secure`.
+    jar.store("example.com", "/", true, NOW + 7, &["next=4; Secure"]);
+    assert_eq!(jar.cookie_header("example.com", "/", true, NOW + 7), Some("old=1; next=4".to_string()));
+    // An `https` answer may evict a `Secure` cookie when there is no other.
+    jar.store("example.com", "/", true, NOW + 8, &["last=5; Secure"]);
+    assert_eq!(jar.cookie_header("example.com", "/", true, NOW + 8), Some("next=4; last=5".to_string()));
 }

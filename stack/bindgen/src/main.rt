@@ -6,35 +6,37 @@
 //! `bindgen HEADER [-o OUTPUT] [--allowlist-file FILE].. [-- CC-ARGUMENTS..]`:
 //! writes Rattle's declarations for a C header.
 
+use std::io::Write;
+
 const USAGE: &str = "usage: bindgen HEADER [-o OUTPUT] [--allowlist-file FILE].. [-- CC-ARGUMENTS..]";
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     if words.iter().any(|word| word == "-h" || word == "--help") {
-        println!("{USAGE}");
+        if let Err(error) = bindgen::run::print(&format!("{USAGE}\n"), &mut std::io::stdout().lock()) {
+            let _ = writeln!(std::io::stderr(), "bindgen: {error}");
+            std::process::exit(1);
+        }
         return;
     }
     let (options, output) = match bindgen::run::arguments(&words) {
         Ok(read) => read,
         Err(error) => {
-            eprintln!("bindgen: {error}\n{USAGE}");
+            let _ = writeln!(std::io::stderr(), "bindgen: {error}\n{USAGE}");
             std::process::exit(2);
         }
     };
     let done = bindgen::run::generate(&options).and_then(|written| {
         for (name, reason) in &written.left_out {
-            eprintln!("bindgen: left out {name}: {reason}");
+            let _ = writeln!(std::io::stderr(), "bindgen: left out {name}: {reason}");
         }
         match &output {
             Some(path) => std::fs::write(path, &written.rattle).map_err(|error| format!("{path}: {error}")),
-            None => {
-                print!("{}", written.rattle);
-                Ok(())
-            }
+            None => bindgen::run::print(&written.rattle, &mut std::io::stdout().lock()),
         }
     });
     if let Err(error) = done {
-        eprintln!("bindgen: {error}");
+        let _ = writeln!(std::io::stderr(), "bindgen: {error}");
         std::process::exit(1);
     }
 }

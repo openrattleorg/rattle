@@ -61,6 +61,7 @@ READS = {
     "test_crate_checks": ("rattle/tests/checks/",),
     "test_crate_index": ("rattle/bazel/crates.bzl", "rattle/tests/packages/larger/"),
     "test_crate_site": ("site/",),
+    "test_crypto_proofs": ("stack/",),
     "test_first_proof": ("antt/docs/first-proof.md", "antt/docs/first-proof/"),
     "test_flaky_tests": ("*",),
     "test_floor_docs": ("*",),

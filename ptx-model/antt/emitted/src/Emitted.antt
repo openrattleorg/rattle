@@ -43,6 +43,16 @@ pub data Instr : Type 0 where
   addF32 : ℕ → ℕ → ℕ → Instr
   stF32 : ℕ → ℕ → Instr
   ret : Instr
+  ldParamF32 : ℕ → ℕ → Instr
+  mulF32 : ℕ → ℕ → ℕ → Instr
+  bra : ℕ → Instr
+
+-- What a launch says about f32: its two operations, and its f32 parameters by slot.
+-- No law is assumed of them, so a theorem for all of them holds for the rounded ones.
+pub record Floats (F : Type 0) : Type 0 where
+  pub add : F → F → F
+  pub mul : F → F → F
+  pub param : ℕ → F
 
 pub record Env : Type 0 where
   pub param64 : ℕ → ℕ
@@ -100,21 +110,21 @@ plus (loc o) y = loc (o + y)
 -- All integer register inputs read from the ABI are reduced to their word
 -- widths. The other rules preserve those widths. A tagged local offset is
 -- checked at access, and has no meaning outside this thread's local window.
-abbrev pub exec : {F : Type 0} → (F → F → F) → ℕ → Env → Thread F → Instr → Option (Act F)
+abbrev pub exec : {F : Type 0} → Floats F → ℕ → Env → Thread F → Instr → Option (Act F)
 -- 5.1.6, 9.7.8.8. Parameter space loads.
-exec add bytes env s (ldParam64 d k) =
+exec floats bytes env s (ldParam64 d k) =
     some (next (record s { pc = s.pc + 1; rd = set s.rd d (num (word64 (env.param64 k))) }))
-exec add bytes env s (ldParam32 d k) =
+exec floats bytes env s (ldParam32 d k) =
     some (next (record s { pc = s.pc + 1; r = set s.r d (word32 (env.param32 k)) }))
 -- 9.7.8.3, 9.7.8.17. The tag survives conversion to a generic address.
-exec add bytes env s (movValues d) =
+exec floats bytes env s (movValues d) =
     some (next (record s { pc = s.pc + 1; rd = set s.rd d (loc 0) }))
-exec add bytes env s (cvtaLocal d src) = elim (s.rd src) [
+exec floats bytes env s (cvtaLocal d src) = elim (s.rd src) [
   | num _ ↦ none
   | loc offset ↦ some (next (record s { pc = s.pc + 1; rd = set s.rd d (loc offset) }))
 ]
 -- 9.7.8.11, 9.7.8.8. Generic loads and stores routed to local memory.
-exec add bytes env s (st64 addr src) = elim (s.rd addr) [
+exec floats bytes env s (st64 addr src) = elim (s.rd addr) [
   | loc o ↦ elim (s.rd src) [
     | num v ↦
         cond (is-cell bytes o) (some (next (record s { pc = s.pc + 1; values = set s.values o v })))
@@ -123,59 +133,65 @@ exec add bytes env s (st64 addr src) = elim (s.rd addr) [
   ]
   | num _ ↦ none
 ]
-exec add bytes env s (ld64 d addr) = elim (s.rd addr) [
+exec floats bytes env s (ld64 d addr) = elim (s.rd addr) [
   | loc o ↦
       cond (is-cell bytes o)
         (some (next (record s { pc = s.pc + 1; rd = set s.rd d (num (s.values o)) }))) none
   | num _ ↦ none
 ]
 -- 9.7.1.1. Integer addition with a register or immediate operand.
-exec add bytes env s (add64 d a b) = elim (s.rd b) [
+exec floats bytes env s (add64 d a b) = elim (s.rd b) [
   | num y ↦ some (next (record s { pc = s.pc + 1; rd = set s.rd d (plus (s.rd a) y) }))
   | loc _ ↦ none
 ]
-exec add bytes env s (add64Imm d a imm) =
+exec floats bytes env s (add64Imm d a imm) =
     some (next (record s { pc = s.pc + 1; rd = set s.rd d (plus (s.rd a) (word64 imm)) }))
 -- 9.7.1.3. The low 64 bits of the unsigned product.
-exec add bytes env s (mulLo64Imm d a imm) = elim (s.rd a) [
+exec floats bytes env s (mulLo64Imm d a imm) = elim (s.rd a) [
   | num x ↦
       some (next (record s { pc = s.pc + 1; rd = set s.rd d (num (word64 (x * word64 imm))) }))
   | loc _ ↦ none
 ]
 -- 9.7.8.18. Zero extension of an unsigned 32-bit register.
-exec add bytes env s (cvtU64U32 d src) =
+exec floats bytes env s (cvtU64U32 d src) =
     some (next (record s { pc = s.pc + 1; rd = set s.rd d (num (s.r src)) }))
 -- 9.7.8.3, 10.1, 10.2, 10.6. Read the x component of a special register.
-exec add bytes env s (movSpecial d src) =
+exec floats bytes env s (movSpecial d src) =
     some (next (record s { pc = s.pc + 1; r = set s.r d (word32 (special env src)) }))
 -- 9.7.1.3, 9.7.1.1. Unsigned arithmetic modulo 2^32.
-exec add bytes env s (mulLo32 d a b) =
+exec floats bytes env s (mulLo32 d a b) =
     some (next (record s { pc = s.pc + 1; r = set s.r d (word32 (s.r a * s.r b)) }))
-exec add bytes env s (add32 d a b) =
+exec floats bytes env s (add32 d a b) =
     some (next (record s { pc = s.pc + 1; r = set s.r d (word32 (s.r a + s.r b)) }))
 -- 9.7.5.2. Unsigned comparison into a predicate register.
-exec add bytes env s (setpLt32 d a b) =
+exec floats bytes env s (setpLt32 d a b) =
     some (next (record s { pc = s.pc + 1; p = set s.p d (ltb (s.r a) (s.r b)) }))
 -- 9.7.11.2, 9.7.11.3. Negated predicate and resolved label.
-exec add bytes env s (braUnless guard target) =
+exec floats bytes env s (braUnless guard target) =
     some (next (record s { pc = cond (s.p guard) (s.pc + 1) target }))
--- 9.7.8.8, 9.7.3.3, 9.7.8.11. The caller supplies the operation for add.rn.f32.
+-- 9.7.8.8, 9.7.3.3, 9.7.8.11. The caller supplies add.rn.f32, mul.rn.f32 and the f32 parameters.
 -- The run supplies the value of a global load and applies a global store.
-exec add bytes env s (ldF32 d addr) = elim (s.rd addr) [
+exec floats bytes env s (ldF32 d addr) = elim (s.rd addr) [
   | num x ↦ some (load x λ v. record s { pc = s.pc + 1; f = set s.f d v })
   | loc _ ↦ none
 ]
-exec add bytes env s (addF32 d a b) =
-    some (next (record s { pc = s.pc + 1; f = set s.f d (add (s.f a) (s.f b)) }))
-exec add bytes env s (stF32 addr src) = elim (s.rd addr) [
+exec floats bytes env s (addF32 d a b) =
+    some (next (record s { pc = s.pc + 1; f = set s.f d (floats.add (s.f a) (s.f b)) }))
+exec floats bytes env s (mulF32 d a b) =
+    some (next (record s { pc = s.pc + 1; f = set s.f d (floats.mul (s.f a) (s.f b)) }))
+exec floats bytes env s (ldParamF32 d k) =
+    some (next (record s { pc = s.pc + 1; f = set s.f d (floats.param k) }))
+exec floats bytes env s (stF32 addr src) = elim (s.rd addr) [
   | num x ↦ some (store x (s.f src) (record s { pc = s.pc + 1 }))
   | loc _ ↦ none
 ]
+-- 9.7.11.2. An unconditional branch to a resolved label.
+exec floats bytes env s (bra target) = some (next (record s { pc = target }))
 -- 9.7.11.6. Return from this entry point.
-exec add bytes env s ret = some (next (record s { pc = s.pc + 1; halted = true }))
+exec floats bytes env s ret = some (next (record s { pc = s.pc + 1; halted = true }))
 
-abbrev pub action : {F : Type 0} → (F → F → F) → List Instr → ℕ → Env → Thread F → Option (Act F)
-action add code bytes env s = elim (get_elem? code s.pc) [
-  | some insn ↦ exec add bytes env s insn
+abbrev pub action : {F : Type 0} → Floats F → List Instr → ℕ → Env → Thread F → Option (Act F)
+action floats code bytes env s = elim (get_elem? code s.pc) [
+  | some insn ↦ exec floats bytes env s insn
   | none ↦ none
 ]

@@ -231,7 +231,7 @@ fn changing_any_character_of_a_token_makes_it_invalid() {
 #[test]
 fn only_hs256_is_taken_even_with_a_good_mac() {
     let keys = keys(&[KEY_A]);
-    let claims = r#"{"sub":"u"}"#;
+    let claims = r#"{"sub":"u","exp":60}"#;
     assert!(token::verify(&keys, &forge(KEY_A, r#"{"alg":"HS256"}"#, claims), 0, &Policy::new()).is_ok());
     assert!(token::verify(&keys, &forge(KEY_A, r#"{"alg":"HS256","typ":"jwt"}"#, claims), 0, &Policy::new()).is_ok());
     for header in [
@@ -269,9 +269,20 @@ fn claims_are_objects_and_times_are_whole_seconds() {
 }
 
 #[test]
+fn a_token_that_never_ends_is_refused() {
+    let keys = keys(&[KEY_A]);
+    let read = |claims: &str| token::verify(&keys, &forge(KEY_A, r#"{"alg":"HS256"}"#, claims), 100, &Policy::new());
+    assert!(read(r#"{"sub":"u","exp":100}"#).is_ok());
+    // The mac is good, and nothing says when the token ends.
+    for claims in ["{}", r#"{"sub":"u"}"#, r#"{"sub":"u","iat":0,"nbf":0}"#, r#"{"exp":null}"#, r#"{"EXP":100}"#] {
+        assert_eq!(read(claims), Err(Failure::Invalid), "{claims}");
+    }
+}
+
+#[test]
 fn not_before_waits_for_the_leeway() {
     let keys = keys(&[KEY_A]);
-    let jwt = forge(KEY_A, r#"{"alg":"HS256"}"#, r#"{"nbf":1000}"#);
+    let jwt = forge(KEY_A, r#"{"alg":"HS256"}"#, r#"{"nbf":1000,"exp":2000}"#);
     assert_eq!(token::verify(&keys, &jwt, 969, &Policy::new()), Err(Failure::Invalid));
     assert!(token::verify(&keys, &jwt, 970, &Policy::new()).is_ok());
     let strict = Policy { leeway: 0, audience: None };
@@ -284,13 +295,22 @@ fn a_named_audience_must_be_in_aud() {
     let keys = keys(&[KEY_A]);
     let header = r#"{"alg":"HS256"}"#;
     let want = Policy { leeway: 30, audience: Some("api") };
-    assert!(token::verify(&keys, &forge(KEY_A, header, r#"{"aud":"api"}"#), 0, &want).is_ok());
-    assert!(token::verify(&keys, &forge(KEY_A, header, r#"{"aud":["web","api"]}"#), 0, &want).is_ok());
-    for claims in [r#"{}"#, r#"{"aud":"web"}"#, r#"{"aud":["web"]}"#, r#"{"aud":"API"}"#] {
+    assert!(token::verify(&keys, &forge(KEY_A, header, r#"{"aud":"api","exp":9}"#), 0, &want).is_ok());
+    assert!(token::verify(&keys, &forge(KEY_A, header, r#"{"aud":["web","api"],"exp":9}"#), 0, &want).is_ok());
+    for claims in [r#"{"exp":9}"#, r#"{"aud":"web","exp":9}"#, r#"{"aud":["web"],"exp":9}"#, r#"{"aud":"API","exp":9}"#] {
         assert_eq!(token::verify(&keys, &forge(KEY_A, header, claims), 0, &want), Err(Failure::Invalid), "{claims}");
     }
-    // With no audience named, aud is not looked at.
-    assert!(token::verify(&keys, &forge(KEY_A, header, r#"{"aud":"web"}"#), 0, &Policy::new()).is_ok());
+}
+
+#[test]
+fn a_token_that_names_an_audience_is_refused_when_none_is_named() {
+    // RFC 7519 section 4.1.3: a reader that is not named in `aud` refuses the token.
+    let keys = keys(&[KEY_A]);
+    let header = r#"{"alg":"HS256"}"#;
+    for claims in [r#"{"aud":"web","exp":9}"#, r#"{"aud":["web"],"exp":9}"#, r#"{"aud":[],"exp":9}"#, r#"{"aud":null,"exp":9}"#] {
+        assert_eq!(token::verify(&keys, &forge(KEY_A, header, claims), 0, &Policy::new()), Err(Failure::Invalid), "{claims}");
+    }
+    assert!(token::verify(&keys, &forge(KEY_A, header, r#"{"exp":9}"#), 0, &Policy::new()).is_ok());
 }
 
 #[test]
@@ -752,4 +772,18 @@ fn no_part_of_the_auth_code_can_panic_by_construction() {
         let found = no_panic::sites(source);
         assert!(found.is_empty(), "{file} can panic here: {found:?}");
     }
+}
+
+#[test]
+fn accepting_any_audience_has_to_be_asked_for_by_name() {
+    let keys = keys(&[KEY_A]);
+    let header = r#"{"alg":"HS256"}"#;
+    for claims in [r#"{"aud":"web","exp":9}"#, r#"{"aud":["web","api"],"exp":9}"#, r#"{"exp":9}"#] {
+        assert!(token::verify_accepting_any_audience(&keys, &forge(KEY_A, header, claims), 0, 30).is_ok(), "{claims}");
+    }
+    // Everything else is checked as `verify` checks it.
+    let read = |key, claims| token::verify_accepting_any_audience(&keys, &forge(key, header, claims), 100, 30);
+    assert_eq!(read(KEY_B, r#"{"aud":"web","exp":200}"#), Err(Failure::Invalid));
+    assert_eq!(read(KEY_A, r#"{"aud":"web","exp":10}"#), Err(Failure::Expired));
+    assert_eq!(read(KEY_A, r#"{"aud":"web"}"#), Err(Failure::Invalid));
 }

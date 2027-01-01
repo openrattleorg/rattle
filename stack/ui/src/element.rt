@@ -46,6 +46,8 @@ pub fn is_name(name: &str) -> bool {
 pub enum BuildError {
     BadTag(String),
     BadAttribute(String),
+    /// The attribute's name. Its value is a link that would run as a script.
+    ScriptUrl(String),
     DuplicateAttribute(String),
     DuplicateKey(String),
     ChildOfVoid(String),
@@ -61,6 +63,25 @@ impl Element {
     pub fn node(node: Node) -> Element {
         Element::Node(node)
     }
+}
+
+/// The attributes whose value a browser follows or loads.
+const LINKS: [&str; 6] = ["href", "xlink:href", "src", "action", "formaction", "data"];
+/// Those in which an SVG animation gives a link another value.
+const ANIMATED: [&str; 4] = ["to", "from", "by", "values"];
+
+/// Whether the attribute `name` with this value would run as a script.
+pub(crate) fn runs_script(name: &str, value: &str) -> bool {
+    let is = |names: &[&str]| names.iter().any(|it| name.eq_ignore_ascii_case(it));
+    is(&LINKS) && is_script(value) || is(&ANIMATED) && value.split(';').any(is_script)
+}
+
+/// Whether a browser would run this link. As the URL standard says, it skips
+/// spaces and controls before a link, and tabs and line ends anywhere in it.
+fn is_script(link: &str) -> bool {
+    let link = link.trim_start_matches(|c: char| c <= ' ');
+    let mut seen = link.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r'));
+    "javascript:".chars().all(|c| seen.next().is_some_and(|it| it.eq_ignore_ascii_case(&c)))
 }
 
 impl Node {
@@ -84,6 +105,8 @@ impl Node {
 
     /// Adds an attribute; refuses a bad or repeated name. A name with a
     /// `:` must be one of SVG's prefixed names, such as `xlink:href`.
+    /// Refuses a `javascript:` link too: a link often comes from a visitor,
+    /// and escaping its text doesn't stop it from running.
     pub fn attr(mut self, name: &str, value: &str) -> Result<Node, BuildError> {
         if !is_name(name) && !crate::svg::is_prefixed(name) {
             return Err(BuildError::BadAttribute(name.to_string()));
@@ -91,6 +114,9 @@ impl Node {
         let name = crate::svg::attr_name(name);
         if self.attrs.iter().any(|(n, _)| *n == name) {
             return Err(BuildError::DuplicateAttribute(name));
+        }
+        if runs_script(&name, value) {
+            return Err(BuildError::ScriptUrl(name));
         }
         self.attrs.push((name, value.to_string()));
         Ok(self)

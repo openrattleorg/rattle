@@ -1026,9 +1026,12 @@ impl<'a> Parser<'a> {
                 let (o, mut scan, _) = stack.pop().expect("nonempty while scanning");
                 let want = self.kind(o).closer().expect("an opener");
                 if k != want {
+                    let ot = &self.toks.toks[o];
                     return Err(
                         self.finds(i, move |this| Finding::GroupClosedByAnotherCloser {
                             closer: found::token_of(want, ""),
+                            opener: this.token(o),
+                            opened_at: Place::of(ot),
                             found: this.token(i),
                         }),
                     );

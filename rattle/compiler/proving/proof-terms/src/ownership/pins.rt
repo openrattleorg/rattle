@@ -46,9 +46,13 @@ impl<'a> Builder<'a> {
             && self.is_whole_local(place)
             && self.goes_behind(place)
             && !self.is_projecting(place)
-            // Its slot in the frame has just one type.
-            && !(self.is_parameter(place)
-                && self.is_kept_by_an_await(self.function.places().root(place)))
+            && !self.is_kept_parameter(place)
+    }
+
+    /// Whether it is a parameter that lasts across an `await`. Its slot in the frame has just one type.
+    pub(crate) fn is_kept_parameter(&self, place: Place<'a>) -> bool {
+        self.is_parameter(place)
+            && self.is_kept_by_an_await(self.function.places().root(place))
     }
 
     fn is_parameter(&self, place: Place<'a>) -> bool {
@@ -305,7 +309,7 @@ impl<'a> Builder<'a> {
         let Ok(it) = self.borrowed(pinning) else {
             return;
         };
-        if self.unpin_law(&it.target).is_none() {
+        if self.unpin_law_behind(&it.target).is_none() {
             self.refuse("this use of a `&pin mut` to a future or to a generic type");
         }
         self.row(pinning).pinning = Pinning::IsUnpin;
@@ -384,10 +388,10 @@ impl<'a> Builder<'a> {
             ),
             _ => None,
         };
-        let unpin = if matches!(pinning, Pinning::IsUnpin | Pinning::IsReceived) {
-            self.unpin_law(pinned.unwrap_or(ty))
-        } else {
-            None
+        let unpin = match pinned {
+            Some(referent) if pinning == Pinning::IsUnpin => self.unpin_law_behind(referent),
+            None if matches!(pinning, Pinning::IsUnpin | Pinning::IsReceived) => self.unpin_law(ty),
+            _ => None,
         };
         if let Some(referent) = pinned {
             let info = x.call(
@@ -439,5 +443,18 @@ impl<'a> Builder<'a> {
             x.field(self.copies(ty).ok()?, "is_unpin")
         };
         Some(x.function(&["regions"], law))
+    }
+
+    /// The same for what a `&pin mut` points to. That may be `Copy`, or have `pin` fields that are, without
+    /// the bound `Unpin`.
+    pub(crate) fn unpin_law_behind(&mut self, ty: &Type<'a>) -> Option<Expr<'a>> {
+        if let Some(law) = self.unpin_law(ty) {
+            return Some(law);
+        }
+        let law = match self.unpin_by_fields(ty) {
+            Some(it) => it,
+            None => self.unpin_by_copies(ty)?,
+        };
+        Some(self.exprs.function(&["regions"], law))
     }
 }

@@ -524,6 +524,53 @@ fn the_specifications_invalid_examples_are_refused() {
 }
 
 #[test]
+fn a_key_is_found_again_in_a_table_of_any_size() {
+    // Around the size at which a table starts its index of keys.
+    for n in [15, 16, 17, 18, 40] {
+        let text: String = (0..n).map(|i| format!("k{i} = {i}
+")).collect();
+        assert_eq!(ok(&text).entries().len(), n);
+        for i in 0..n {
+            bad_why(&format!("{text}k{i} = 1"), "redefining a key");
+            assert!(parse(&format!("{text}[k{i}]")).is_err(), "[k{i}] after {n} keys");
+        }
+    }
+}
+
+#[test]
+fn lookups_in_a_large_root_keep_written_order_and_quoted_paths() {
+    let mut text = String::from("\"z.α\".port = 5\n");
+    for i in (0..40).rev() {
+        text.push_str(&format!("k{i} = {i}\n"));
+    }
+    let doc = ok(&text);
+    assert_eq!(doc.entries()[0].0, "z.α");
+    assert_eq!(doc.entries()[1].0, "k39");
+    assert_eq!(doc.get_integer("\"z.α\".port"), Some(5));
+    assert_eq!(doc.get_integer("z.α.port"), None);
+    for i in 0..40 {
+        assert_eq!(doc.get_integer(&format!("k{i}")), Some(i));
+    }
+    assert_eq!(doc.get("k4a"), None);
+    assert_eq!(doc.get("k4.port"), None);
+}
+
+#[test]
+fn a_dotted_key_returns_to_its_table_after_the_index_grows() {
+    let mut text = String::new();
+    for i in 0..20 {
+        text.push_str(&format!("t{i}.a = {i}\n"));
+    }
+    for i in (0..20).rev() {
+        text.push_str(&format!("t{i}.b = {i}\n"));
+    }
+    let doc = ok(&text);
+    for i in 0..20 {
+        assert_eq!(doc.get_integer(&format!("t{i}.b")), Some(i));
+    }
+}
+
+#[test]
 fn limits_are_enforced() {
     // Input size.
     let big = "#".repeat(MAX_SIZE + 1);

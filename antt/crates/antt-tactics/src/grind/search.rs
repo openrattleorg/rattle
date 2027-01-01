@@ -543,7 +543,8 @@ impl<'a, 'h> Search<'_, 'a, 'h> {
         if self.fields_of_calls()?
             || self.at_the_goals_variables(false)?
             || self.two_arguments()?
-            || self.asked_by_equal_terms()?
+            || self.asked_by_denials()?
+            || self.asked_by_equal_terms(goal)?
             || self.pointwise()?
             || self.join_proofs()?
             || self.join_across(goal)?
@@ -643,6 +644,7 @@ impl<'a, 'h> Search<'_, 'a, 'h> {
             || self.keys_up_to(4, goal)?
             || self.keys_up_to(5, goal)?
             || self.at_chosen_numbers(goal)?
+            || self.how.means.exponents && self.monotone_powers()?
         {
             return Ok(Late::More);
         }

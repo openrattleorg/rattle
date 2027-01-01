@@ -1,6 +1,6 @@
 # middleware
 
-Layers around [`server`](../server/README.md) handlers: CORS, gzip, a rate limit and protection against cross-site request forgery. Issue: [#276](https://github.com/openrattleorg/rattle/issues/276).
+Layers around [`server`](../server/README.md) handlers: CORS, gzip, a rate limit, protection against cross-site request forgery and security headers. Issue: [#276](https://github.com/openrattleorg/rattle/issues/276).
 
 ## What a middleware is
 
@@ -95,6 +95,31 @@ let router = Stack::new().layer(cors).layer(csrf).router(router);   // CORS outs
 Where it differs from Go: an `Origin` must be a bare `scheme://host[:port]`; an empty host never matches (in Go, `null` and a missing `Host` are both empty, so equal); names are compared without regard to case; a second `Origin` or `Sec-Fetch-Site` header is refused, where Go reads the first; exempt paths are exact, where Go takes `ServeMux` patterns; there is no deny handler. The module doc has the reasons.
 
 What it does not do: a browser from before 2023 sends no `Sec-Fetch-Site`, and `Origin` has no scheme to compare, so an `http://` page can post to the `https://` app (send `Strict-Transport-Security`). It does not stop a script that runs on the app's own page, where every request is same-origin. CORS does not replace it: an origin that CORS allows to read answers still has to be named in `trust_origin` to post. Tests: `src/csrf/tests.rt`.
+
+## Security headers
+
+`security::Config::new().build()?` is a layer that adds the headers that tell a browser to be stricter with an answer.
+
+```rust
+use middleware::{security, Stack};
+use std::time::Duration;
+
+let security = security::Config::new()
+    .strict_transport(Duration::from_secs(31_536_000))   // only when the host serves HTTPS
+    .content_security_policy("default-src 'self'")
+    .build()?;
+let router = Stack::new().layer(security).router(router);   // first, so every layer's answer has them
+```
+
+| Header | Value |
+|---|---|
+| `X-Content-Type-Options` | `nosniff`, always |
+| `X-Frame-Options` | `DENY`. `frames(Frames::SameOrigin)` sends `SAMEORIGIN`, `frames(Frames::Any)` sends nothing |
+| `Referrer-Policy` | `strict-origin-when-cross-origin`. `referrer_policy(p)` takes another of the standard's policies |
+| `Strict-Transport-Security` | Only with `strict_transport(age)` or `strict_transport_with_subdomains(age)`, because a browser remembers it |
+| `Content-Security-Policy` | Only with `content_security_policy(p)`: what a page may load is the app's to say |
+
+A header that the handler set itself is left as it is, so one route can differ. `build` refuses a value that cannot be sent. The layer does not see what the server answers by itself: a request that it cannot read, or a handler that panics. Tests: `src/security/tests.rt`.
 
 ## A time limit for a handler: left out
 

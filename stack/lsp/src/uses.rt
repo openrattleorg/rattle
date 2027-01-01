@@ -198,6 +198,11 @@ fn missed(workspace: &Workspace, name: &str, (path, why): &Missed) -> String {
     format!("`{name}` is not renamed: {} may have it, and can't be looked at: {why}", inside(workspace, path).display())
 }
 
+/// The same for a file that was not read to its end, in which a variable can pass for an item.
+fn partly_read(workspace: &Workspace, name: &str, path: &Path) -> String {
+    format!("`{name}` is not renamed: {} has it, and is too intricate to be read whole", inside(workspace, path).display())
+}
+
 const FIELD_TOO: &str = "it is a field's name and a variable's at once; write `field: variable` there first";
 const TAKEN: &str = "the new name is already used";
 const TYPE_PARAMETER: &str = "a type parameter has this name";
@@ -207,6 +212,9 @@ const IN_TEXT: &str = "a string has it in braces, which may print it";
 fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize, new: Option<&str>) -> Result<Edits, String> {
     let own = &source.binds[bind];
     let name = own.name.as_str();
+    if source.is_partial {
+        return Err(partly_read(workspace, name, path));
+    }
     let refuse = |workspace: &Workspace, at: usize, why: &str| Err(unsure(workspace, path, source, at, name, why));
     if let Some(param) = source.binds.iter().find(|b| b.is_type && b.name == name && b.live.contains(&own.at.start)) {
         return refuse(workspace, param.at.start, TYPE_PARAMETER);
@@ -290,6 +298,9 @@ fn item(workspace: &mut Workspace, path: &Path, offset: usize, name: &str, new: 
     let mut edits: Edits = Vec::new();
     for file in files {
         let source = finder.workspace.source(&file).ok_or("a file can't be read")?;
+        if source.is_partial && tokens(&source, name).next().is_some() {
+            return Err(partly_read(finder.workspace, name, &file));
+        }
         let imports = |finder: &mut Finder| {
             tokens(&source, name).any(|t| match named(&source, t) {
                 Some(Named::Other(key)) if source.in_import(source.tokens[t].start) => finder.definitions(&file, &key).contains(&target),

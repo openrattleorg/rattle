@@ -208,8 +208,15 @@ def if_io_tests(ctx, interfaces):
     """The options that end a harness's step at once, if its dependencies have no test for it."""
     return [word for file in interfaces for word in ["--if-io-tests", file.path]] if is_io_harness(ctx) else []
 
+def antt_word(ctx, folder, file, path):
+    """The NAME=FILE word for a file of the logic, which is at this path. An `=` in either part would let the word be split in another place."""
+    name = antt_name(ctx, folder, file)
+    if "=" in name or "=" in path:
+        fail("a file of specs/, lemmas/ or proofs/ can't have `=` in its path: %s" % file.short_path)
+    return "%s=%s" % (name, path)
+
 def _antt_files(ctx, option, folder, files):
-    return [word for file in files for word in [option, "%s=%s" % (antt_name(ctx, folder, file), file.path)]]
+    return [word for file in files for word in [option, antt_word(ctx, folder, file, file.path)]]
 
 def _run_crate_step(ctx, step, interfaces, codegen_interfaces, contracts, options, other_inputs, other_outputs = [], extension = None):
     arguments = ctx.actions.args()

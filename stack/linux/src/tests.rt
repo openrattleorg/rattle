@@ -1,0 +1,221 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{Access, Mapping, Share, page_size};
+use std::ffi::c_int;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+
+unsafe extern "C" {
+    fn fork() -> c_int;
+    fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
+}
+
+const SIGBUS: c_int = 7;
+const SIGSEGV: c_int = 11;
+
+/// A file of its own, deleted at the end.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str, bytes: &[u8]) -> Scratch {
+        let path = std::env::temp_dir().join(format!("linux-{}-{name}", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        Scratch(path)
+    }
+
+    fn open(&self) -> File {
+        OpenOptions::new().read(true).write(true).open(&self.0).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|index| (index * 7 + index / 251) as u8).collect()
+}
+
+fn bytes(mapping: &Mapping, offset: usize, len: usize) -> Vec<u8> {
+    let mut into = vec![0; len];
+    mapping.read(offset, &mut into).unwrap();
+    into
+}
+
+/// The signal that ends a child which runs `work`, or `None` if it gets to the end of it.
+fn signal_of(work: impl FnOnce()) -> Option<c_int> {
+    // SAFETY: each test runs alone in its process, so the child has every lock. It runs `work` and ends.
+    unsafe {
+        let child = fork();
+        assert!(child >= 0);
+        if child == 0 {
+            work();
+            _exit(0);
+        }
+        let mut status = 0;
+        assert_eq!(waitpid(child, &mut status, 0), child);
+        (status & 0x7f != 0).then_some(status & 0x7f)
+    }
+}
+
+/// What Linux says of the mapping at this address: its first field (the range) and the second (the access).
+fn listed(at: *const u8) -> Option<(usize, String)> {
+    let start = format!("{:x}-", at as usize);
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    let line = maps.lines().find(|line| line.trim_start_matches('0').starts_with(&start))?;
+    let mut fields = line.split(' ');
+    let end = usize::from_str_radix(fields.next()?.split_once('-')?.1, 16).ok()?;
+    Some((end - at as usize, fields.next()?.to_string()))
+}
+
+#[test]
+fn a_part_of_a_file_is_mapped_from_any_offset() {
+    let page = page_size();
+    let content = pattern(3 * page + 123);
+    let scratch = Scratch::new("offset", &content);
+    let file = scratch.open();
+    for (offset, len) in [(0, content.len()), (1, 1), (page - 1, 2), (page, page), (page + 5, 2 * page + 118), (3 * page + 122, 1)] {
+        let mapping = Mapping::file(&file, offset as u64, len, Access::Read, Share::Private).unwrap();
+        assert_eq!(mapping.len(), len);
+        assert_eq!(bytes(&mapping, 0, len), content[offset..offset + len], "{len} bytes from {offset}");
+        // SAFETY: the pages are readable, and only this test has the file.
+        assert_eq!(unsafe { mapping.as_slice() }, &content[offset..offset + len]);
+    }
+}
+
+#[test]
+fn a_range_that_is_not_in_the_file_is_refused() {
+    let scratch = Scratch::new("outside", b"12345");
+    let file = scratch.open();
+    for (offset, len) in [(0, 6), (5, 1), (4, 2), (u64::MAX, 2), (0, 0), (5, 0)] {
+        let error = Mapping::file(&file, offset, len, Access::Read, Share::Shared).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{len} bytes from {offset}");
+    }
+    for len in [0, isize::MAX as usize, usize::MAX] {
+        assert!(Mapping::anonymous(len).is_err(), "{len} bytes");
+    }
+}
+
+#[test]
+fn a_shared_mapping_writes_to_the_file_and_a_private_one_does_not() {
+    let page = page_size();
+    let content = pattern(page + 10);
+    let scratch = Scratch::new("share", &content);
+    let file = scratch.open();
+    let map = |share| Mapping::file(&file, 3, page + 7, Access::ReadWrite, share).unwrap();
+    let (mut shared, other, mut private) = (map(Share::Shared), map(Share::Shared), map(Share::Private));
+
+    private.write(page - 6, b"private bytes").unwrap();
+    assert_eq!(bytes(&private, page - 6, 13), b"private bytes");
+    assert_eq!(fs::read(&scratch.0).unwrap(), content);
+
+    shared.write(page - 6, b"shared bytes").unwrap();
+    assert_eq!(bytes(&other, page - 6, 12), b"shared bytes");
+    shared.flush(page - 6..page + 6).unwrap();
+    let mut wanted = content.clone();
+    wanted[page - 3..page + 9].copy_from_slice(b"shared bytes");
+    assert_eq!(fs::read(&scratch.0).unwrap(), wanted);
+    assert_eq!(private.flush(0..1).unwrap_err().kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn bytes_outside_the_mapping_are_refused() {
+    let mut mapping = Mapping::anonymous(100).unwrap();
+    assert_eq!(bytes(&mapping, 0, 100), [0; 100]);
+    mapping.write(99, b"x").unwrap();
+    mapping.write(100, b"").unwrap();
+    // The page is longer than what was asked for, but the rest isn't the caller's.
+    for (offset, len) in [(100, 1), (99, 2), (101, 0), (0, 101), (usize::MAX, 2)] {
+        assert_eq!(mapping.read(offset, &mut vec![0; len]).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(mapping.write(offset, &vec![0; len]).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+    for range in [0..0, 5..5, 99..101, 100..101] {
+        assert_eq!(mapping.protect(range, Access::Read).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+    assert_eq!(bytes(&mapping, 99, 1), b"x");
+}
+
+#[test]
+fn a_protected_page_refuses_safe_accesses_and_its_neighbors_do_not() {
+    let page = page_size();
+    let mut mapping = Mapping::anonymous(4 * page).unwrap();
+    mapping.write(0, &pattern(4 * page)).unwrap();
+    mapping.protect(page + 1..page + 2, Access::Read).unwrap();
+    mapping.protect(2 * page..3 * page, Access::None).unwrap();
+
+    let refused = |answer: std::io::Result<()>| answer.is_err_and(|error| error.kind() == ErrorKind::PermissionDenied);
+    assert_eq!(bytes(&mapping, 0, 2 * page), pattern(4 * page)[..2 * page]);
+    assert!(refused(mapping.read(2 * page - 1, &mut [0; 2])));
+    assert!(refused(mapping.read(3 * page - 1, &mut [0; 1])));
+    mapping.write(0, &vec![1; page]).unwrap();
+    assert!(refused(mapping.write(page - 1, &[1; 2])));
+    assert!(refused(mapping.write(2 * page - 1, &[1; 1])));
+    mapping.write(3 * page, &vec![1; page]).unwrap();
+
+    mapping.protect(0..4 * page, Access::ReadWrite).unwrap();
+    assert_eq!(bytes(&mapping, 2 * page, page), pattern(4 * page)[2 * page..3 * page]);
+    mapping.write(0, &pattern(4 * page)).unwrap();
+}
+
+#[test]
+fn linux_itself_guards_a_protected_page() {
+    let page = page_size();
+    let mut mapping = Mapping::anonymous(3 * page).unwrap();
+    mapping.protect(page..2 * page, Access::Read).unwrap();
+    mapping.protect(2 * page..3 * page, Access::None).unwrap();
+    let at = mapping.as_mut_ptr();
+    // SAFETY: each child touches mapped pages, and one that a page refuses ends there.
+    unsafe {
+        assert_eq!(signal_of(|| at.write_volatile(1)), None);
+        assert_eq!(signal_of(|| { at.add(page).read_volatile(); }), None);
+        assert_eq!(signal_of(|| at.add(page).write_volatile(1)), Some(SIGSEGV));
+        assert_eq!(signal_of(|| { at.add(2 * page).read_volatile(); }), Some(SIGSEGV));
+    }
+}
+
+#[test]
+fn a_refused_change_leaves_what_was_allowed_before() {
+    let page = page_size();
+    let scratch = Scratch::new("refused", &pattern(2 * page));
+    let file = File::open(&scratch.0).unwrap();
+    assert!(Mapping::file(&file, 0, 1, Access::ReadWrite, Share::Shared).is_err());
+    let mut mapping = Mapping::file(&file, 0, 2 * page, Access::Read, Share::Shared).unwrap();
+    assert_eq!(mapping.protect(0..page, Access::ReadWrite).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(bytes(&mapping, 0, 2 * page), pattern(2 * page));
+    assert_eq!(mapping.write(0, b"x").unwrap_err().kind(), ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn a_file_cut_short_reads_as_zeros_to_the_end_of_its_last_page_and_then_ends_the_program() {
+    let page = page_size();
+    let scratch = Scratch::new("short", &pattern(3 * page));
+    let file = scratch.open();
+    let mapping = Mapping::file(&file, 0, 3 * page, Access::Read, Share::Shared).unwrap();
+    file.set_len(page as u64 + 10).unwrap();
+    let mut wanted = pattern(3 * page)[..page + 10].to_vec();
+    wanted.resize(2 * page, 0);
+    assert_eq!(bytes(&mapping, 0, 2 * page), wanted);
+    assert_eq!(signal_of(|| { let _ = mapping.read(2 * page, &mut [0]); }), Some(SIGBUS));
+}
+
+#[test]
+fn dropping_a_mapping_gives_every_page_back() {
+    let page = page_size();
+    let scratch = Scratch::new("drop", &pattern(3 * page));
+    let mut mapping = Mapping::file(&scratch.open(), 1, 2 * page, Access::Read, Share::Shared).unwrap();
+    let at = mapping.as_ptr().wrapping_sub(1);
+    assert_eq!(listed(at), Some((3 * page, "r--s".to_string())));
+    mapping.protect(page..page + 1, Access::None).unwrap();
+    assert_eq!(listed(at), Some((page, "r--s".to_string())));
+    assert_eq!(listed(at.wrapping_add(page)), Some((page, "---s".to_string())));
+    drop(mapping);
+    for index in 0..3 {
+        // SAFETY: the child only reads, and ends there if the page is gone.
+        assert_eq!(signal_of(|| unsafe { at.wrapping_add(index * page).read_volatile(); }), Some(SIGSEGV));
+    }
+}

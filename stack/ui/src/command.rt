@@ -1,0 +1,126 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! What the `ui` command does with its words. `main.rt` gives it the process's own streams.
+//!
+//! The properties it keeps, tested in `tests/command.rt`: standard input is read only for a command that takes it,
+//! so `ui --help` and a mistake answer at once; a word that a command does not take is an error and is not passed
+//! over; a reader that has gone, as in `ui lint *.rs | head -1`, is no error and changes no exit status.
+
+use crate::render::shown_name;
+use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
+
+/// How the command is called.
+pub const USAGE: &str = "\
+usage: ui [html] < page.html      HTML as `markup!` source
+       ui fmt < page.rs           a Rust file with every `markup!` laid out
+       ui lint [FILE...]          hook and server-only findings, of standard input without files; exit 1 if any
+       ui component-registry list REGISTRY
+       ui component-registry add REGISTRY NAME PROJECT";
+
+/// Where a command reads and writes.
+pub struct Streams<'a> {
+    pub input: &'a mut dyn Read,
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+}
+
+impl Streams<'_> {
+    /// Writes `text`, and gives `status` back, or 1 if it can't be written.
+    fn answer(&mut self, text: &str, status: i32) -> i32 {
+        match self.out.write_all(text.as_bytes()).and_then(|()| self.out.flush()) {
+            Err(error) if error.kind() != ErrorKind::BrokenPipe => self.fail(&format!("the answer can't be written: {error}"), 1),
+            _ => status,
+        }
+    }
+
+    /// Says `message`, and gives `status` back, or 1 for a 0 if it can't be written: then a warning would be lost.
+    fn fail(&mut self, message: &str, status: i32) -> i32 {
+        match writeln!(self.err, "ui: {message}").and_then(|()| self.err.flush()) {
+            Err(error) if error.kind() != ErrorKind::BrokenPipe => status.max(1),
+            _ => status,
+        }
+    }
+
+    /// All of standard input as text, or the exit status if it can't be read.
+    fn read(&mut self) -> Result<String, i32> {
+        let mut text = String::new();
+        match self.input.read_to_string(&mut text) {
+            Ok(_) => Ok(text),
+            Err(error) => Err(self.fail(&format!("cannot read standard input: {error}"), 1)),
+        }
+    }
+}
+
+/// Runs `ui WORDS` and gives its exit status.
+pub fn run(words: &[String], mut streams: Streams<'_>) -> i32 {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    if words.iter().any(|word| matches!(*word, "-h" | "--help")) {
+        return streams.answer(&format!("{USAGE}\n"), 0);
+    }
+    let done = match words.as_slice() {
+        [] | ["html"] => html(&mut streams),
+        ["fmt"] => fmt(&mut streams),
+        ["lint", files @ ..] => lint(files, &mut streams),
+        ["component-registry", words @ ..] => Ok(component_registry(words, &mut streams)),
+        [command @ ("html" | "fmt"), word, ..] => {
+            Err(streams.fail(&format!("`{command}` reads standard input and takes no {word:?}\n{USAGE}"), 2))
+        }
+        [other, ..] => Err(streams.fail(&format!("unknown command {other:?}\n{USAGE}"), 2)),
+    };
+    done.unwrap_or_else(|status| status)
+}
+
+/// `ui html`: standard input as `markup!` source, and what it could not translate.
+fn html(streams: &mut Streams<'_>) -> Result<i32, i32> {
+    let translation = crate::html::to_markup(&streams.read()?);
+    let mut status = streams.answer(&translation.code, 0);
+    for flag in &translation.flags {
+        status = streams.fail(&format!("{flag:?}"), status);
+    }
+    Ok(status)
+}
+
+/// `ui fmt`: standard input with every `markup!` laid out.
+fn fmt(streams: &mut Streams<'_>) -> Result<i32, i32> {
+    let formatted = crate::format::format(&streams.read()?);
+    let mut status = streams.answer(&formatted.text, 0);
+    for line in &formatted.skipped {
+        status = streams.fail(&format!("line {line}: markup! left as written"), status);
+    }
+    Ok(status)
+}
+
+/// `ui lint`: the findings in the files, or in standard input without files.
+fn lint(files: &[&str], streams: &mut Streams<'_>) -> Result<i32, i32> {
+    if files.is_empty() {
+        let report = crate::lint::report("<stdin>", &streams.read()?);
+        return Ok(streams.answer(&report, i32::from(!report.is_empty())));
+    }
+    let mut status = 0;
+    for path in files {
+        let source = std::fs::read_to_string(path)
+            .map_err(|error| streams.fail(&format!("cannot read {}: {error}", shown_name(path)), 2))?;
+        let report = crate::lint::report(path, &source);
+        status = streams.answer(&report, if report.is_empty() { status } else { 1 });
+    }
+    Ok(status)
+}
+
+/// `ui component-registry`: lists the components, or adds one to a project.
+fn component_registry(words: &[&str], streams: &mut Streams<'_>) -> i32 {
+    let answer = match words {
+        ["list", registry] => crate::registry::list(Path::new(registry))
+            .map(|names| names.iter().map(|name| format!("{}\n", shown_name(name))).collect()),
+        ["add", registry, name, project] => crate::registry::install(Path::new(registry), name, Path::new(project))
+            .map(|path| format!("{}\n", shown_name(&path.display().to_string()))),
+        _ => return streams.fail(USAGE, 2),
+    };
+    match answer {
+        Ok(text) => streams.answer(&text, 0),
+        Err(error) => streams.fail(&shown_name(&error.to_string()), 1),
+    }
+}

@@ -51,6 +51,7 @@ match id_token::verify(&keys, &id_token, now, &expected) {
 - **Find the account by issuer and `subject()`, never by the email address.** An address can change hands, and not every provider checks it.
 - **Use a nonce once.** Make it from `crypto::random` for each sign-in, tie it to the browser's session, and forget it once a token was taken. This crate does not remember nonces.
 - **What is refused:** any `alg` but RS256 and ES256, any `crit` header, a `typ` other than `JWT`, a second audience, and an `azp` that is not this client or one listed in `authorized_parties`. A key inside the token's header is never looked at.
+- **A key of another issuer** is refused: when the key set says whose tokens a key signs (Microsoft's does, in the `issuer` member of a key), that has to fit the token's `iss`.
 - **Not checked:** `at_hash`, `c_hash` and `acr`; read them with `claim(name)` if you need them. Encrypted ID tokens are not read.
 
 ### Which provider

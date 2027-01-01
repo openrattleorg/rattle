@@ -54,6 +54,7 @@ pub fn create(parent: &Path, name: &str) -> io::Result<PathBuf> {
 /// path that ends in `/` to that folder's `index.html`. Each page gets
 /// `watch::script_tag`, and `/__app/reload.js` and `/__app/changes` (the
 /// events of `watch`, looked for every `POLL`) make it reload as `dir` changes.
+/// A request whose `Host` is not this machine gets a 403 (`page::is_local`).
 pub fn router(dir: &Path) -> io::Result<Router<Handler>> {
     let files = Files::new(dir, "")?;
     let root = fs::canonicalize(dir)?;
@@ -69,6 +70,9 @@ pub fn router(dir: &Path) -> io::Result<Router<Handler>> {
             }
             None => files.respond(call.request),
         };
+        // A browser may keep a file that says nothing about it for a share of its age, also over a
+        // reload, so an edit of an old one would not show. With this it asks each time.
+        let response = response.header("Cache-Control", "no-cache").unwrap_or_else(|_| Response::new(500));
         with_reload(response, &mark)
     };
     let script = |_: &Call| {
@@ -86,9 +90,17 @@ pub fn router(dir: &Path) -> io::Result<Router<Handler>> {
         changes(root.clone(), POLL, seen)
     };
     Ok(Router::new()
-        .route("GET", "/__app/reload.js", Box::new(script) as Handler)
-        .route("GET", "/__app/changes", Box::new(changes) as Handler)
-        .fallback(Box::new(handler) as Handler))
+        .route("GET", "/__app/reload.js", local(script))
+        .route("GET", "/__app/changes", local(changes))
+        .fallback(local(handler)))
+}
+
+/// `handler` for the requests that name this machine as their `Host`.
+fn local(handler: impl Fn(&Call) -> Response + Send + Sync + 'static) -> Handler {
+    Box::new(move |call: &Call| match call.request.header("Host") {
+        Some(host) if page::is_local(host) => handler(call),
+        _ => Response::text(403, "app serve answers for localhost and 127.0.0.1 only, not for another name of this machine\n"),
+    })
 }
 
 /// How often `serve` looks at the folder for changes.
@@ -223,6 +235,9 @@ pub fn bundle(dir: &Path, out: Option<&Path>) -> Result<Bundled, String> {
         return Err(format!("{} would write over the app in {}", out.display(), dir.display()));
     }
     let source = dir.join(page::ASSETS);
+    if fs::symlink_metadata(&source).is_ok_and(|about| about.file_type().is_symlink()) {
+        return Err(format!("{}: the assets are a folder of the app, and not a link", source.display()));
+    }
     let manifest = if source.is_dir() {
         let options = assets::Options { minify_css: true, minify_js: true, ..assets::Options::default() };
         assets::build_with(&source, &out.join(page::ASSETS), options).map_err(|e| format!("{e:?}"))?
@@ -317,7 +332,7 @@ pub fn package(ask: &Package) -> Result<Packaged, String> {
     let put = |path: PathBuf, bytes: &[u8]| fs::write(&path, bytes).map_err(|e| shown(&path, e));
     put(contents.join("Info.plist"), package::info_plist(&config, program).as_bytes())?;
     if let Some(folder) = &config.resources {
-        let folder = beside_config.join(folder);
+        let folder = inside(beside_config, folder)?;
         let whole = |path: &Path| fs::canonicalize(path).map_err(|e| shown(path, e));
         if whole(&work.0)?.starts_with(whole(&folder)?) {
             return Err(format!("{} would be copied into itself: write outside it", folder.display()));
@@ -325,7 +340,7 @@ pub fn package(ask: &Package) -> Result<Packaged, String> {
         copy_folder(&folder, &resources)?;
     }
     if let Some(icon) = &config.icon {
-        let path = beside_config.join(icon);
+        let path = inside(beside_config, icon)?;
         let png = fs::read(&path).map_err(|e| shown(&path, e))?;
         put(resources.join(package::ICON), &package::icns(&png).map_err(|e| format!("{}: {e}", path.display()))?)?;
     }
@@ -405,10 +420,10 @@ fn installer(
     let beside_config = config.parent().unwrap_or(Path::new(""));
     let name = program.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{}: its name is not plain text", program.display()))?;
     let bytes = read(program)?;
-    let icon = settings.icon.as_ref().map(|icon| read(&beside_config.join(icon))).transpose()?;
+    let icon = settings.icon.as_ref().map(|icon| read(&inside(beside_config, icon)?)).transpose()?;
     let mut resources = Vec::new();
     if let Some(folder) = &settings.resources {
-        collect(&beside_config.join(folder), "", &mut resources)?;
+        collect(&inside(beside_config, folder)?, "", &mut resources)?;
     }
     let (made, contents) = build(&settings, name, &bytes, icon.as_deref(), &resources)?;
     fs::create_dir_all(out).map_err(|e| shown(out, e))?;
@@ -480,6 +495,19 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     let mut target = new.open(to)?;
     target.set_permissions(source.metadata()?.permissions())?;
     io::copy(&mut source, &mut target).map(|_| ())
+}
+
+/// The place that `path` of the settings names from their folder `base`. No part of the way there may be a
+/// link: a project that is cloned may bring one, and it would lead to files of the user.
+fn inside(base: &Path, path: &str) -> Result<PathBuf, String> {
+    let mut place = base.to_path_buf();
+    for name in Path::new(path).components() {
+        place.push(name);
+        if fs::symlink_metadata(&place).is_ok_and(|about| about.file_type().is_symlink()) {
+            return Err(format!("{}: what goes into a package is in the folder of its settings, and not a link", place.display()));
+        }
+    }
+    Ok(place)
 }
 
 /// Copies the files and folders of `from` into `to`, which is there. A link is

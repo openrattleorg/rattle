@@ -227,6 +227,9 @@ impl Connection {
     fn error(&mut self, e: FrameError, events: &mut Vec<Event>) {
         match e {
             FrameError::Connection(code) => self.fail_connection(code),
+            // RST_STREAM is never sent for an idle stream (RFC 9113 section 6.4),
+            // so the whole connection ends instead (section 5.4 allows it).
+            FrameError::Stream(stream, code) if self.streams.state(stream) == State::Idle => self.fail_connection(code),
             FrameError::Stream(stream, code) => {
                 self.streams.send_reset(stream);
                 self.queue(&Frame::RstStream { stream, code });

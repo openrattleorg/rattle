@@ -799,8 +799,7 @@ Where it follows `cargo search`: the output, `--limit` (10 by default, at most 1
   files when they are at the top of the site. The default is `https://crates.openrattle.org/index/`,
   so `https://crates.openrattle.org/search.json`. When that file is not served, `search`
   says so and names the way out: `--index FOLDER`, a checkout of the index, which is read
-  package file by package file and needs no network. Use that option for the public
-  index until its site serves the generated listing.
+  package file by package file and needs no network.
 - **The search is by words in the name and the description**, done here, not by a server
   (the RFC has none). There are no keywords or categories in a record.
 - **`search.json` is limited to 4 MiB.** Each entry must be an object with string

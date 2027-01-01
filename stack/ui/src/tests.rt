@@ -4,6 +4,7 @@
 //! make, checked here until they are contracts.
 
 mod a11y;
+mod command;
 mod css_module;
 mod direction;
 mod format;
@@ -572,6 +573,15 @@ fn a_components_head_entries_go_and_come_with_it_and_the_last_title_wins() {
 }
 
 #[test]
+fn a_link_that_runs_a_script_in_the_head_is_left_out_and_ends_nothing() {
+    use crate::head;
+    for entry in [head::link("canonical", "javascript:x"), head::stylesheet("javascript:x"), head::script(" JavaScript:x")] {
+        let page = crate::render::render_to_string(&entry);
+        assert!(!page.to_ascii_lowercase().contains("javascript:"), "{page}");
+    }
+}
+
+#[test]
 fn head_values_cannot_leave_their_place() {
     use crate::head::{self, render_document};
     let document = render_document("en\"x", &page(vec![head::title("</title><script>"), head::meta("description", "\"><script>")]));
@@ -594,6 +604,23 @@ fn chart(first: &str) -> Element {
         n("a", &[("XLINK:HREF", "#total")], vec![n("text", &[("x", "50"), ("y", "48"), ("textLength", "40")], vec![Element::text("Sales")])]),
         n("foreignObject", &[("width", "100"), ("height", "10")], vec![n("p", &[], vec![Element::text("2026")])]),
     ])])
+}
+
+#[test]
+fn a_link_that_runs_a_script_is_refused() {
+    let node = |name: &str, value: &str| Node::new("a").unwrap().attr(name, value).err();
+    for link in ["javascript:alert(1)", "JavaScript:x", " \u{1}javascript:x", "java\nscr\tipt\r:x", "\tjavascript\n:x"] {
+        for name in ["href", "HREF", "xlink:href", "src", "action", "formaction", "data"] {
+            assert!(matches!(node(name, link), Some(BuildError::ScriptUrl(_))), "{name} {link:?}");
+        }
+    }
+    for link in ["/javascript:x", "https://a.example/?q=javascript:x", "#javascript:x", "javascript", "java script:x", "mailto:a@a.example", ""] {
+        assert_eq!(node("href", link), None, "{link:?}");
+    }
+    assert_eq!(node("title", "javascript:x"), None);
+    assert!(matches!(node("to", "javascript:x"), Some(BuildError::ScriptUrl(_))));
+    assert!(matches!(node("values", "/a; javascript:x"), Some(BuildError::ScriptUrl(_))));
+    assert_eq!(node("values", "0;1;0"), None);
 }
 
 #[test]

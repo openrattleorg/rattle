@@ -29,6 +29,11 @@ public import PTXModel.Elementwise
 public import PTXModel.EmittedSaxpy
 public import PTXModel.EmittedSaxpyProof
 public import PTXModel.EmittedSaxpyTests
+public import PTXModel.EmittedMatmul
+public import PTXModel.EmittedMatmulThread
+public import PTXModel.EmittedMatmulProof
+public import PTXModel.EmittedMatmulRaceProof
+public import PTXModel.EmittedMatmulTests
 public import PTXModel.EmittedAccessTrace
 public import PTXModel.EmittedConflictTests
 public import PTXModel.EmittedRaceProof

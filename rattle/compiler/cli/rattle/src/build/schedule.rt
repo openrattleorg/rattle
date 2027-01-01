@@ -6,6 +6,7 @@
 //! A chain of interfaces keeps few threads busy, so its steps go first, and bodies fill the rest.
 
 use super::crates::{Crate, Interfaces};
+use super::Failure;
 use super::jobs::{self, Below, Compiled, Exchange, Finish, Finished, Input, Opened, Parsed};
 use cli::arguments::Level;
 use cli::disk;
@@ -30,6 +31,7 @@ pub struct Schedule<'a> {
     level: Level,
     /// Whether each crate that is compiled from source gives its functions' positions, for `-g`.
     has_debug_info: bool,
+    json_diagnostics: bool,
     /// How many the pool has or is about to have, and the most that it may.
     threads: usize,
     most_threads: usize,
@@ -49,7 +51,7 @@ pub struct Schedule<'a> {
     packed: Vec<(usize, &'a str, Layouts)>,
     bases: Vec<Base<'a>>,
     /// Those in opening a crate or in its interface, by its position.
-    errors: BTreeMap<usize, String>,
+    errors: BTreeMap<usize, Failure>,
     finished: Vec<Finished>,
 }
 
@@ -97,7 +99,7 @@ pub enum Done<'a> {
     Loaded(&'a [&'a str], Option<Loaded>),
     Exchanged(
         &'a Crate<'a>,
-        Result<(Parsed<'a>, Option<Interfaces>), String>,
+        Result<(Parsed<'a>, Option<Interfaces>), Failure>,
     ),
     Finished(Finished),
     Grown,
@@ -110,6 +112,7 @@ impl<'a> Schedule<'a> {
         effort: EffortConfig,
         level: Level,
         has_debug_info: bool,
+        json_diagnostics: bool,
     ) -> Self {
         Schedule {
             limits,
@@ -117,6 +120,7 @@ impl<'a> Schedule<'a> {
             scratches: Scratches::new(),
             level,
             has_debug_info,
+            json_diagnostics,
             threads: 1,
             most_threads: 1,
             started: None,
@@ -232,7 +236,7 @@ impl<'a> Schedule<'a> {
     /// Gives what came of each crate in order. Whatever the threads did, the first error is that of the
     /// first crate with one, as if each had waited for those before it.
     #[never_panics]
-    pub fn take_finished(&mut self) -> Result<Vec<Result<Compiled, String>>, String> {
+    pub fn take_finished(&mut self) -> Result<Vec<Result<Compiled, Failure>>, Failure> {
         self.note_damage();
         let mut finished = mem::replace(&mut self.finished, Vec::new());
         finished.sort_unstable_by_key(|it| it.0);
@@ -250,7 +254,7 @@ impl<'a> Schedule<'a> {
         for (position, stem, layouts) in &self.packed {
             if layouts.is_damaged() {
                 let error = disk::damaged(&format!("{stem}.rtc"));
-                self.errors.insert(*position, error);
+                self.errors.insert(*position, Failure::from(error));
             }
         }
     }
@@ -266,6 +270,7 @@ impl<'a> Schedule<'a> {
                 input,
                 level,
                 has_debug_info,
+                json_diagnostics: self.json_diagnostics,
             }),
         );
     }
@@ -348,7 +353,7 @@ impl<'a> Schedule<'a> {
             given: Interfaces::of_each(&listed.given, &self.interfaces),
             loaded: base.and_then(|it| it.loaded.clone().flatten()),
         };
-        let exchange = Exchange { parsed, below };
+        let exchange = Exchange { parsed, below, json_diagnostics: self.json_diagnostics };
         add_step(&mut self.ready, on_chain(listed), Step::Exchange(exchange));
     }
 }
@@ -415,7 +420,7 @@ impl<'a> Agenda for Schedule<'a> {
         match done {
             Done::Opened(_, Ok(opened)) => self.opened(opened),
             Done::Opened(listed, Err(error)) => {
-                self.errors.insert(listed.position, error);
+                self.errors.insert(listed.position, Failure::from(error));
             }
             Done::Loaded(names, loaded) => self.loaded(names, loaded),
             Done::Exchanged(listed, Ok((parsed, own))) => {

@@ -141,7 +141,9 @@ host listens while the event captures, so an event that does not bubble
 still reaches the app. Event names are lowercase letters, digits and `-`.
 
 A handler sends events out with `ui_web::emit::emit(name, detail)`. They
-leave after the event's patches, to `mount`'s `emit(name, detail)` option.
+leave after the event's patches, to `mount`'s `emit(name, detail)` option. Outside an event
+that `ui-web` delivered (under `ui-live`, in a server render) nothing would take them:
+`emit` answers `EmitError::NoPage`, as `script::run` does.
 
 [`element.js`](element.js) exports an app as a custom element that plain
 HTML can use. [The dial](examples/dial.rt) is one:

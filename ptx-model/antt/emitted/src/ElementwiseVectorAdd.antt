@@ -2,16 +2,32 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 from PTXEmitted.ElementwiseCheck use Certificate, check
+use PTXEmitted.ElementwiseLaunch as FamilyLaunch
+use PTXEmitted.ElementwiseSchedule as Family
 from PTXEmitted.ElementwiseState.Expr use input, sum
 from PTXEmitted.ElementwiseStep use Abi
+from PTXEmitted.Emitted use Floats
+use PTXEmitted.EmittedVectorAdd as Vector
 from PTXEmitted.EmittedVectorAdd use emitted-code, values-bytes
+from PTXEmitted.EmittedVectorAddProof.Arithmetic use cell-aligned
+use PTXEmitted.EmittedVectorAddStatement as Legacy
+from PTXModel.Interleaving use Access, Event
+from Prim.Native.Nat use ℕ, ◌*◌, ◌≤◌
 from native.Bool use ltb
-from std.List use [], ◌∷◌
+from std.Bool use Bool, false, true
+from std.List use List, Memᴰ, [], ◌∷◌
+from std.List.Memᴰ use cases_cons, head, not-nil, tail
+from std.Logic use inl, inr
 from std.Option use bind, pbind, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
 abbrev pub vector-abi : Abi
-vector-abi = record { pointer = λ slot. ltb slot 3; length-slot = 3; private-bytes = values-bytes }
+vector-abi = record {
+  pointer = λ slot. ltb slot 3;
+  float = λ _. false;
+  length-slot = 3;
+  private-bytes = values-bytes;
+}
 
 abbrev vector-result : Certificate
 vector-result = record {
@@ -24,3 +40,85 @@ vector-result = record {
 pub vector-add-accepted : check vector-abi emitted-code ≡ some vector-result
 unfolding bind pbind
 vector-add-accepted = refl
+
+three-slots : (P : ℕ → Type 0) {slot : ℕ} → Memᴰ slot [ 2, 0, 1 ] → P 2 → P 0 → P 1 → P slot
+three-slots P (head e) output a b = rw e output
+three-slots P (tail (head e)) output a b = rw e a
+three-slots P (tail (tail (head e))) output a b = rw e b
+three-slots P (tail (tail (tail m))) output a b = absurd (not-nil m)
+
+legacy-access : {F : Type 0} (l : Vector.Launch) (m : Vector.Mem F) (i : ℕ) {a : Access}
+    → Family.AccessAt (FamilyLaunch.from-vector-add l m) vector-abi vector-result i a
+    → Legacy.AccessAt l i a
+legacy-access l m i (Family.AccessAt.input-cell slot (head e) small) =
+    rw e (Legacy.AccessAt.left small)
+legacy-access l m i (Family.AccessAt.input-cell slot (tail (head e)) small) =
+    rw e (Legacy.AccessAt.right small)
+legacy-access l m i (Family.AccessAt.input-cell slot (tail (tail member)) small) =
+    absurd (not-nil member)
+legacy-access l m i (Family.AccessAt.output-cell small) = Legacy.AccessAt.result small
+
+legacy-events : {F : Type 0} (l : Vector.Launch) (m : Vector.Mem F) (log : List Event)
+    → Family.Footprint (FamilyLaunch.from-vector-add l m) vector-abi vector-result log
+    → Legacy.Footprint l log
+legacy-events l m [] facts = tt
+legacy-events l m (e ∷ rest) facts =
+    let (q, inside, indexed, access) = facts.0 in
+    ((q, inside, indexed, legacy-access l m e.thread access), facts.1,
+      legacy-events l m rest facts.2)
+
+legacy-grid : {F : Type 0} (l : Vector.Launch) (m : Vector.Mem F) (order : List Vector.Point)
+    → Legacy.InGrid order l
+    → FamilyLaunch.InGrid order (FamilyLaunch.from-vector-add l m)
+legacy-grid l m [] _ = tt
+legacy-grid l m (q ∷ rest) (inside, tail-grid) = (inside, legacy-grid l m rest tail-grid)
+
+vector-schedule :
+    (F : Type 0) (floats : Floats F) (l : Vector.Launch) (m : Vector.Mem F) (valid : ℕ → Bool)
+    (order : List Vector.Point)
+    → Legacy.Aligned l
+    → Legacy.Separate l
+    → Legacy.Holds l valid
+    → l.blocks * l.threads ≤ 4294967296
+    → Legacy.InGrid order l
+    → Family.Scheduled
+        (FamilyLaunch.from-vector-add l m)
+        vector-abi vector-result floats emitted-code valid order
+vector-schedule F floats l m valid order aligned apart mapped capacity grid =
+    let family = FamilyLaunch.from-vector-add l m in
+    Family.schedules family vector-abi vector-result floats emitted-code vector-add-accepted valid
+      order (legacy-grid l m order grid) capacity l.n-fits
+      (λ slot member i small.
+        three-slots (λ k. Vector.aligned (FamilyLaunch.cell family k i) ≡ true) member
+          (cell-aligned l.out i aligned.2) (cell-aligned l.a i aligned.0)
+          (cell-aligned l.b i aligned.1))
+      (λ slot member i small.
+        let (a, b, output) = mapped i small in
+        three-slots (λ k. valid (FamilyLaunch.cell family k i) ≡ true) member output a b)
+      λ slot member i j hi hj _. elim (cases_cons member) [
+        | inl first ↦ rw first (apart i j hi hj).0
+        | inr rest ↦ elim (cases_cons rest) [
+          | inl second ↦ rw second (apart i j hi hj).1
+          | inr impossible ↦ absurd (not-nil impossible)
+        ]
+      ]
+
+pub vector-every-order : Legacy.EveryOrder
+vector-every-order F floats l m valid order al separate holds capacity grid =
+    let proof = vector-schedule F floats l m valid order al separate holds capacity grid in
+    let execution =
+      sym (
+        FamilyLaunch.vector-run floats emitted-code vector-abi l m valid order (Vector.start m)
+          refl) in
+    (proof.final, execution ∙ proof.execution, proof.no-conflicts,
+      legacy-events l m proof.final.events proof.footprint, proof.output, proof.frame)
+
+pub vector-every-order-finishes : Legacy.EveryOrderFinishes
+vector-every-order-finishes F floats l m valid order al separate holds capacity grid enough =
+    let proof = vector-schedule F floats l m valid order al separate holds capacity grid in
+    let execution =
+      sym (
+        FamilyLaunch.vector-run floats emitted-code vector-abi l m valid order (Vector.start m)
+          refl) in
+    let halted = proof.halts enough in
+    (proof.final, execution ∙ proof.execution, halted, proof.output halted)

@@ -6,10 +6,12 @@
 use crate::engine::{self, Output, Table, Tables};
 use crate::file::{self, MAGIC};
 use crate::parse::{self, ColumnDef, MAX_DEPTH};
-use crate::store::Database;
+use crate::print::print;
+use crate::store::{Database, folder_of};
 use crate::value::{Type, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn int(n: i64) -> Value {
@@ -514,6 +516,60 @@ fn a_crafted_file_with_a_good_sum_is_still_checked() {
     assert!(file::decode(&file::encode(&dotted_col)).unwrap_err().contains("invalid column name"));
 }
 
+/// `CREATE TABLE` refuses these definitions, so no file that was written holds one, and the engine relies on it: a
+/// primary key is never NULL and there is one at most, and a name stands for one column.
+#[test]
+fn a_crafted_definition_that_create_table_refuses_is_refused_in_a_file_too() {
+    // One table `a` with the columns given as a name and flags (1 a primary key, 2 NOT NULL), and one row of NULLs or 1s.
+    let file = |columns: &[(u8, u8)], null: bool| {
+        let mut body = MAGIC.to_vec();
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.push(b'a');
+        body.extend_from_slice(&(columns.len() as u64).to_le_bytes());
+        for &(name, flags) in columns {
+            body.extend_from_slice(&1u64.to_le_bytes());
+            body.extend_from_slice(&[name, 0, flags]);
+        }
+        body.extend_from_slice(&1u64.to_le_bytes());
+        for _ in columns {
+            if null {
+                body.push(0);
+            } else {
+                body.push(1);
+                body.extend_from_slice(&1i64.to_le_bytes());
+            }
+        }
+        resum(body)
+    };
+    assert_eq!(file::decode(&file(&[(b'x', 3), (b'y', 0)], false)).unwrap()["a"].rows, vec![vec![int(1), int(1)]]);
+    for (columns, null, why) in [
+        (&[(b'x', 1), (b'y', 0)][..], true, "may not be NULL"),
+        (&[(b'x', 1), (b'y', 0)], false, "may not be NULL"),
+        (&[(b'x', 3), (b'y', 3)], false, "one primary key"),
+        (&[(b'x', 3), (b'x', 0)], false, "named twice"),
+    ] {
+        let read = file::decode(&file(columns, null));
+        assert!(read.as_ref().is_err_and(|e| e.contains("table a") && e.contains(why)), "{columns:?}: {read:?}");
+    }
+}
+
+/// A commit whose folder can't be flushed: the file has the change, so ROLLBACK must not say that it is gone.
+#[test]
+fn a_change_that_is_in_the_file_is_not_rolled_back() {
+    let path = scratch("not_flushed");
+    let mut db = Database::open(&path).unwrap();
+    db.execute("CREATE TABLE a (x INTEGER)", &[]).unwrap();
+    let mut other = Database::open(&path).unwrap();
+    other.execute("INSERT INTO a VALUES (1)", &[]).unwrap();
+    let written = file::decode(&fs::read(&path).unwrap()).unwrap();
+    let (error, not_saved) = db.take_written(written, Err(std::io::Error::other("no flush"))).unwrap_err();
+    assert!(error.contains("no flush") && error.contains("may not be durable"), "{error}");
+    assert!(not_saved.is_none(), "the transaction must be over");
+    assert_eq!(db.execute("SELECT x FROM a", &[]).unwrap().rows, vec![vec![int(1)]]);
+    let _ = fs::remove_file(&path);
+}
+
 #[test]
 fn save_recovers_from_regular_partial_file() {
     let path = scratch("preexisting_partial");
@@ -624,4 +680,76 @@ fn a_read_or_a_no_op_writes_nothing() {
     db.execute("BEGIN", &[]).unwrap();
     db.execute("COMMIT", &[]).unwrap();
     assert!(!path.exists(), "a statement that changed nothing wrote the file");
+}
+
+#[test]
+fn a_short_row_after_a_long_one_keeps_empty_cells_and_no_tail() {
+    let output = Output {
+        columns: vec!["name".into(), "count".into(), "note".into()],
+        rows: vec![vec![text("café\t東京"), int(i64::MIN), text("first\nline")], vec![text(""), int(0), text("")]],
+        changed: 0,
+    };
+    let mut out = Vec::new();
+    print(&output, &mut out).unwrap();
+    assert_eq!(out, "name\tcount\tnote\ncafé 東京\t-9223372036854775808\tfirst line\n\t0\t\n".as_bytes());
+}
+
+/// A reader that goes, or a disk that is full, once it has this many bytes. With `late` it only says so at the flush.
+struct Ends {
+    left: usize,
+    kind: ErrorKind,
+    late: bool,
+    got: Vec<u8>,
+    over: bool,
+}
+
+impl Write for Ends {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        assert!(!self.over, "written to after it failed");
+        let n = buf.len().min(self.left - self.got.len());
+        if n == 0 && !self.late {
+            self.over = true;
+            return Err(self.kind.into());
+        }
+        self.got.extend_from_slice(&buf[..n]);
+        Ok(if self.late { buf.len() } else { n })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.late { Err(self.kind.into()) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn an_answer_is_printed_a_row_a_line_and_only_a_reader_that_has_gone_is_no_error() {
+    let output = Output {
+        columns: vec!["id".into(), "a\tb\u{7}".into()],
+        rows: vec![vec![int(1), text("x\ny\r\u{9b}\u{1b}[2J")], vec![int(2), Value::Null]],
+        changed: 3,
+    };
+    let whole = b"id\ta b\\u{7}\n1\tx y\\r\\u{9b}\\u{1b}[2J\n2\tNULL\n3 rows changed\n";
+    let mut out = Vec::new();
+    print(&output, &mut out).unwrap();
+    assert_eq!(out, whole);
+    let mut out = Vec::new();
+    print(&Output { columns: vec![], rows: vec![], changed: 2 }, &mut out).unwrap();
+    print(&Output { columns: vec!["id".into()], rows: vec![], changed: 0 }, &mut out).unwrap();
+    assert_eq!(out, b"2 rows changed\nid\n");
+    for left in 0..whole.len() {
+        for late in [false, true] {
+            let mut gone = Ends { left, kind: ErrorKind::BrokenPipe, late, got: Vec::new(), over: false };
+            assert!(print(&output, &mut gone).is_ok(), "gone after {left} bytes");
+            assert_eq!(gone.got, whole[..left]);
+            let mut full = Ends { left, kind: ErrorKind::StorageFull, late, got: Vec::new(), over: false };
+            assert_eq!(print(&output, &mut full).unwrap_err().kind(), ErrorKind::StorageFull, "full after {left} bytes");
+        }
+    }
+}
+
+/// A path with no folder part is in the folder that the process runs in.
+#[test]
+fn a_bare_path_is_in_the_folder_dot() {
+    assert_eq!(folder_of(Path::new("x.db")), Path::new("."));
+    assert_eq!(folder_of(Path::new("a/x.db")), Path::new("a"));
+    assert_eq!(folder_of(Path::new("/x.db")), Path::new("/"));
 }

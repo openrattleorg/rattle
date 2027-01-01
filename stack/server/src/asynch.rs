@@ -22,7 +22,7 @@
 //! request's handler to finish needs more workers than it has waiting.
 
 use crate::{
-    closing, ends_at_close, discard_head, final_answer, parse_more, pull, refusal, says_close, sweep, Call, Conn, Drain, DrainPlace, End, Handle, Handler,
+    closing, dated, ends_at_close, discard_head, final_answer, parse_more, pull, refusal, says_close, sweep, Call, Conn, Drain, DrainPlace, End, Handle, Handler,
     Patience, Plain, Sent, Server, Shared, CONTINUE, DRAIN_TIME, MAX_BODY, MAX_DRAIN, MAX_REQUESTS, MAX_UPGRADED, TIMEOUT, WRITE_SLICE,
 };
 use http::chunked::{self, Decoder};
@@ -522,7 +522,7 @@ fn turn_away(shared: &Arc<Shared>, live: &Rc<Live>, socket: std::net::TcpStream,
     if socket.set_nonblocking(true).is_err() {
         return;
     }
-    let _ = (&socket).write(&closing(response).to_bytes());
+    let _ = (&socket).write(&closing(dated(response)).to_bytes());
     let Some(place) = DrainPlace::take(shared) else { return sweep(&socket) };
     let Ok(stream) = TcpStream::from_std(socket) else { return };
     let live = LiveGuard::new(live);
@@ -735,12 +735,13 @@ async fn run(io: &Io, booking: &mut Booking) -> io::Result<End<Response>> {
                 _ => return Ok(End::Switch(answer.response, buffer)),
             };
             // A refused switch still answers a `HEAD` with no body.
-            let refusal = closing(refusal);
+            let refusal = closing(dated(refusal));
             io.put(&if answer.head { refusal.to_head_bytes() } else { refusal.to_bytes() }).await?;
             return Ok(End::Answered);
         }
         let keep = keep && !says_close(&answer.response);
-        let response = if keep { answer.response } else { closing(answer.response) };
+        let response = dated(answer.response);
+        let response = if keep { response } else { closing(response) };
         if response.is_streamed() {
             match send_streamed(io, &response, answer.head).await? {
                 Sent::Whole if keep => continue,
@@ -909,7 +910,7 @@ async fn send_streamed(io: &Io, response: &Response, head: bool) -> io::Result<S
     let has_body = !head && response.has_body();
     let mut next = if has_body { Some(next_piece(io, response).await?) } else { None };
     if let Some(Some(Err(_))) = next {
-        io.put(&closing(Response::text(500, "internal server error")).to_bytes()).await?;
+        io.put(&closing(dated(Response::text(500, "internal server error"))).to_bytes()).await?;
         return Ok(Sent::Refused);
     }
     io.put(&response.to_head_bytes()).await?;

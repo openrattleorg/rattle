@@ -6,40 +6,22 @@
 //! `db FILE SQL`: runs one statement on the database file FILE and prints
 //! what it returns, one row a line, values split by tabs.
 
+use std::io::{self, Write};
 use std::path::Path;
 
-use db::value::Value;
+use db::print::{print, shown};
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let [file, sql] = words.as_slice() else {
-        eprintln!("usage: db FILE SQL");
+        let _ = writeln!(io::stderr(), "usage: db FILE SQL");
         std::process::exit(2);
     };
-    let result = db::store::Database::open(Path::new(file)).and_then(|mut db| db.execute(sql, &[]));
-    match result {
-        Ok(output) => {
-            if !output.columns.is_empty() {
-                println!("{}", output.columns.join("\t"));
-            }
-            for row in output.rows {
-                let cells: Vec<String> = row
-                    .iter()
-                    .map(|v| match v {
-                        Value::Null => "NULL".to_string(),
-                        Value::Int(n) => n.to_string(),
-                        Value::Text(t) => t.replace(['\t', '\n'], " "),
-                    })
-                    .collect();
-                println!("{}", cells.join("\t"));
-            }
-            if output.changed > 0 {
-                println!("{} rows changed", output.changed);
-            }
-        }
-        Err(e) => {
-            eprintln!("db: {e}");
-            std::process::exit(1);
-        }
+    let result = db::store::Database::open(Path::new(file)).and_then(|mut db| db.execute(sql, &[])).and_then(|output| {
+        print(&output, &mut io::stdout().lock()).map_err(|e| format!("the statement ran, but its answer can't be written: {e}"))
+    });
+    if let Err(e) = result {
+        let _ = writeln!(io::stderr(), "db: {}", shown(&e));
+        std::process::exit(1);
     }
 }

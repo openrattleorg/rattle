@@ -5,7 +5,7 @@
 //! pipe (which `exchange` checks one byte at a time and all at once) and to a server of this mode, and the two
 //! answers must be the same bytes.
 
-use super::{answers, asks_for_an_interim_status_then_hi, dechunk, exchange_to_its_end, interim, interim_exchanges, own_listener, read_answer, router, sayer, sayer_exchanges, sized, status, streams};
+use super::{date, answers, asks_for_an_interim_status_then_hi, dechunk, exchange_to_its_end, interim, interim_exchanges, own_listener, read_answer, router, sayer, sayer_exchanges, sized, status, streams, undated};
 use crate::{AsyncConfig, Call, Handler, Report, Server, Stopper, MAX_BODY, MAX_REQUESTS, MAX_UPGRADED};
 use http::response::Response;
 use http::router::Router;
@@ -89,7 +89,7 @@ fn read_all(stream: &mut TcpStream) -> String {
             Err(e) => panic!("{e}"),
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    undated(&String::from_utf8_lossy(&out))
 }
 
 /// Sends `request`, closes the sending side, and reads what comes back until the server closes.
@@ -105,6 +105,17 @@ fn ask(address: SocketAddr, request: &[u8]) -> String {
 fn lossy(request: &[u8]) -> String {
     let text = String::from_utf8_lossy(request);
     text.chars().take(300).collect()
+}
+
+#[test]
+fn the_async_mode_dates_its_answers() {
+    let server = up(date::router(), config(LONG));
+    let mut stream = connect(server.address);
+    stream.write_all(b"GET /none HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
+    // (`read_all` would take the date out.)
+    let mut out = String::new();
+    stream.read_to_string(&mut out).unwrap();
+    assert!(matches!(date::dates(&out)[..], [value] if date::is_now(value)), "{out}");
 }
 
 /// Every request must get the answer, byte for byte, that the thread mode gives.

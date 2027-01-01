@@ -107,9 +107,10 @@ impl Table {
         Ok(())
     }
 
-    /// Whether every row fits its columns: the type, NOT NULL, and a
-    /// primary key that no two rows share.
+    /// Whether the columns make a table and every row fits them: the type,
+    /// NOT NULL, and a primary key that no two rows share.
     pub fn check(&self) -> Result<(), String> {
+        check_columns(&self.columns)?;
         let mut keys = self.new_keys();
         for row in &self.rows {
             self.check_shape(row)?;
@@ -247,6 +248,23 @@ impl Table {
         });
         changed
     }
+}
+
+/// Whether `columns` can be a table's: no name twice, and one primary key at most, which is never NULL.
+fn check_columns(columns: &[ColumnDef]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for column in columns {
+        if !seen.insert(&column.name) {
+            return Err(format!("column {} is named twice", column.name));
+        }
+        if column.primary_key && !column.not_null {
+            return Err(format!("the primary key {} may not be NULL, and its column says otherwise", column.name));
+        }
+    }
+    if columns.iter().filter(|c| c.primary_key).count() > 1 {
+        return Err("a table has one primary key column at most".into());
+    }
+    Ok(())
 }
 
 fn shown(value: &Value) -> String {
@@ -747,14 +765,29 @@ fn window(offset: &Option<Expr>, limit: &Option<Expr>, table: &Table, params: &[
 /// The column names a SELECT returns, in pick order.
 fn column_names(table: &Table, picks: &[Pick]) -> Vec<String> {
     let mut columns = Vec::new();
-    for pick in picks {
+    for (at, pick) in picks.iter().enumerate() {
         match pick {
             // A joined column is `q.col` inside; its name outside is `col`.
             Pick::All => columns.extend(table.columns.iter().map(|c| c.name.rsplit('.').next().unwrap_or(&c.name).to_string())),
+            Pick::Expr(_, label) if label.is_empty() => columns.push(format!("column{}", at + 1)),
             Pick::Expr(_, label) => columns.push(label.clone()),
         }
     }
     columns
+}
+
+/// Refuses a list of columns, given by their numbers in `table`, that has one of them twice. The numbers are all below
+/// the width of the table, so one flag each finds the repeat in one walk, where looking back over the list takes its
+/// square.
+fn named_once(targets: impl Iterator<Item = usize>, table: &Table) -> Result<(), String> {
+    let mut named = vec![false; table.columns.len()];
+    for target in targets {
+        if named[target] {
+            return Err("a column is named twice".into());
+        }
+        named[target] = true;
+    }
+    Ok(())
 }
 
 /// Runs one statement that is not BEGIN, COMMIT or ROLLBACK (those belong
@@ -765,15 +798,7 @@ pub fn run(tables: &mut Tables, statement: &Statement, params: &[Value]) -> Resu
             if tables.contains_key(name) {
                 return if *if_not_exists { Ok(Output::default()) } else { Err(format!("table {name} is there already")) };
             }
-            let mut seen = BTreeSet::new();
-            for column in columns {
-                if !seen.insert(&column.name) {
-                    return Err(format!("column {} is named twice", column.name));
-                }
-            }
-            if columns.iter().filter(|c| c.primary_key).count() > 1 {
-                return Err("a table has one primary key column at most".into());
-            }
+            check_columns(columns)?;
             tables.insert(name.clone(), Table::empty(columns.clone()));
             Ok(Output::default())
         }
@@ -789,9 +814,7 @@ pub fn run(tables: &mut Tables, statement: &Statement, params: &[Value]) -> Resu
                 Some(names) => names.iter().map(|n| table.column(n)).collect::<Result<_, _>>()?,
                 None => (0..table.columns.len()).collect(),
             };
-            if targets.iter().collect::<BTreeSet<_>>().len() != targets.len() {
-                return Err("a column is named twice".into());
-            }
+            named_once(targets.iter().copied(), table)?;
             if table.rows.len() + rows.len() > MAX_ROWS {
                 return Err(format!("a table holds {MAX_ROWS} rows at most"));
             }
@@ -815,6 +838,7 @@ pub fn run(tables: &mut Tables, statement: &Statement, params: &[Value]) -> Resu
         Statement::Update { table: name, set, filter } => {
             let table = tables.get(name).ok_or_else(|| format!("no table {name}"))?;
             let targets: Vec<(usize, &Expr)> = set.iter().map(|(n, e)| Ok((table.column(n)?, e))).collect::<Result<_, String>>()?;
+            named_once(targets.iter().map(|(target, _)| *target), table)?;
             // A key lookup or a scan may find no row on which to evaluate SET.
             for (_, expr) in &targets {
                 aggregate::check_columns(expr, &table.columns)?;
@@ -899,6 +923,7 @@ pub fn select(tables: &Tables, statement: &Statement, params: &[Value]) -> Resul
             // The names are rewritten first, so what follows sees one table
             // and plain names whether or not the query joins or qualifies.
             let mut exprs = Exprs { picks: picks.clone(), filter: filter.clone(), group: group.clone(), having: having.clone(), order: order.clone() };
+            let terms = crate::order::take(picks, &mut exprs.order);
             let joined;
             let table = if joins.is_empty() {
                 let table = tables.get(name).ok_or_else(|| format!("no table {name}"))?;
@@ -908,6 +933,7 @@ pub fn select(tables: &Tables, statement: &Statement, params: &[Value]) -> Resul
                 joined = join::joined(tables, name, alias.as_deref(), joins, &mut exprs, params)?;
                 &joined
             };
+            crate::order::put(terms, &exprs.picks, &mut exprs.order, table)?;
             let Exprs { picks, filter, group, having, order } = &exprs;
             let grouped = !group.is_empty()
                 || picks.iter().any(|p| matches!(p, Pick::Expr(e, _) if aggregate::has_agg(e)))

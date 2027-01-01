@@ -16,8 +16,9 @@ below the length has its sum and nothing outside those output cells changes.
 least 45 turns makes every thread return. Under that bound it gives the
 output sums directly. An active thread executes all 45 instructions including
 `ret`. An inactive thread takes the bounds branch on its 22nd turn and
-executes `ret` on its 23rd. The proof counts the remaining
-instructions in each replay. Extra turns after `ret` leave the count at zero.
+executes `ret` on its 23rd. The shared schedule proof uses these certified
+path lengths to bound each thread's remaining instructions. Extra turns
+after `ret` leave the count at zero.
 The examples check 44 and 45 turns for an active thread and 22 and 23 for an
 inactive one. The theorem concerns interleaved turns with immediate store
 visibility.
@@ -90,12 +91,15 @@ Label spelling, parameter-name prefixes and other entry points are outside this 
 
 Start with `Emitted.antt` for the instruction rules, `EmittedVectorAdd.antt`
 for the instruction list and turns, and `EmittedVectorAddStatement.antt`
-for the theorem. Read the Lean guard and this document for the connection
-to the saved file. Those five files are about 620 lines. The checker checks
-the proofs of the one-thread execution and of any sequence of turns. At
-the end of `EmittedVectorAddProof.antt`, check that
-`emitted-vector-add-every-order` has type `EveryOrder`, and that
-`emitted-vector-add-finishes` has type `EveryOrderFinishes`. Read the axiom report.
+for the theorem statements. The Lean guard ties the instruction list to the
+saved file. `ElementwiseCheck.antt` proves that a certificate describes both
+paths of a thread, and `ElementwiseSchedule.antt` uses that certificate to
+prove correctness for any finite in-grid schedule.
+
+`EmittedVectorAddProof.antt` exports `emitted-vector-add-every-order` at type
+`EveryOrder` and `emitted-vector-add-finishes` at type `EveryOrderFinishes`.
+Both call the specializations in `ElementwiseVectorAdd.antt`, which proves
+that the saved listing has the expected certificate.
 `omega` generates proof terms that the kernel checks using the native
 natural-number extension. The extension's trusted computations are
 separate from the report's list of declared axioms.
@@ -107,7 +111,7 @@ For local changes to the included text, use a clean build in `ptx-model`
 so the guard is re-elaborated. From `ptx-model/antt/emitted`, use the pinned checker and resolved standard-library mounts:
 
 ```sh
-antt fmt --check src/Emitted*.antt src/EmittedVectorAddProof/*.antt
+antt fmt --check src/Elementwise*.antt src/Emitted*.antt src/EmittedVectorAddProof/Arithmetic.antt
 antt check --no-cache src
 antt report --no-cache src/EmittedVectorAddProof.antt
 python3 -B ../check_emitted_controls.py /path/to/antt

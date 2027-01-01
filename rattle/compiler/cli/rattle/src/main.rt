@@ -74,9 +74,20 @@ fn run() -> Result<(), String>
     // A Windows program gets paths with `\`, and the loader reads only `/`.
     let words = Arguments::for_this_host(words)?;
     let arguments = Arguments::parse(&words)?;
-    disk::remove_old_output(arguments.output)?;
-    if !arguments.if_io_tests.is_empty() && !testing::has_io_test(&arguments.if_io_tests)? {
-        return disk::write(arguments.output, &[]);
+    let prepared = disk::remove_old_output(arguments.output);
+    if arguments.json_diagnostics && prepared.is_err() {
+        return finish_build(prepared.map_err(build::Failure::from), true);
+    }
+    prepared?;
+    if !arguments.if_io_tests.is_empty() {
+        let has_one = testing::has_io_test(&arguments.if_io_tests);
+        if !matches!(has_one, Ok(true)) {
+            let outcome = match has_one {
+                Ok(_) => disk::write(arguments.output, &[]),
+                Err(text) => Err(text),
+            };
+            return finish_build(outcome.map_err(build::Failure::from), arguments.json_diagnostics);
+        }
     }
 
     // The other steps run side by side, so they don't assume that they have the machine.
@@ -111,9 +122,11 @@ fn run() -> Result<(), String>
         Step::Verdict => proofs::verdict(&arguments, &pool),
         Step::Interpret => interpret::run(&arguments),
         Step::Build => {
-            build::build(&arguments, &pool, &started, most)?;
-            pool.end(started);
-            Ok(())
+            let outcome = build::build(&arguments, &pool, &started, most);
+            if outcome.is_ok() {
+                pool.end(started);
+            }
+            finish_build(outcome, arguments.json_diagnostics)
         }
         Step::Bodies => bodies::bodies(&arguments, &pool),
         Step::Export => bodies::export(&arguments),
@@ -130,6 +143,27 @@ fn run() -> Result<(), String>
         | Step::Link
         | Step::Archive => { cli::compile(&arguments, &pool) }
         Step::TestList => testing::list(&arguments, &pool),
+    }
+}
+
+/// Gives what came of a build. With `json` it first writes the report to standard output, whether or not the build failed.
+#[never_panics]
+#[unconfined]
+fn finish_build(outcome: Result<(), build::Failure>, json: bool) -> Result<(), String> {
+    if !json {
+        return outcome.map_err(|failure| failure.into_text());
+    }
+    let report = match &outcome {
+        Ok(()) => String::from("{\"version\":1,\"error_count\":0,\"diagnostics\":[]}"),
+        Err(failure) => failure.json(),
+    };
+    let written = std::io::stdout().write_all(format!("{report}\n").as_bytes());
+    let outcome = outcome.map_err(|failure| failure.into_text());
+    let Err(error) = written else { return outcome };
+    let unwritten = format!("error: can't print the diagnostic report: {error}");
+    match outcome {
+        Ok(()) => Err(unwritten),
+        Err(text) => Err(format!("{text}\n{unwritten}")),
     }
 }
 

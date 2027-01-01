@@ -1,7 +1,7 @@
 -- Copyright 2026 Open Rattle contributors
 -- SPDX-License-Identifier: Apache-2.0
 
-from PTXEmitted.Emitted use Env, Instr, Thread, action, initial-thread, set, word64
+from PTXEmitted.Emitted use Env, Floats, Instr, Thread, action, initial-thread, set, word64
 from PTXEmitted.Emitted.Act use load, next, store
 from PTXEmitted.Emitted.Instr use
     add32, add64, add64Imm, addF32, braUnless, cvtU64U32, cvtaLocal, ld64, ldF32, ldParam32,
@@ -80,15 +80,15 @@ abbrev pub accessible : (ℕ → Bool) → ℕ → Bool
 accessible valid addr = cond (valid addr) (aligned addr) false
 
 abbrev pub tick : {F : Type 0}
-    → (F → F → F)
+    → Floats F
     → List Instr
     → Env
     → (ℕ → Bool)
     → Thread F
     → Mem F
     → Option (Thread F × Mem F × Option Access)
-tick add code env valid t m =
-    cond t.halted (some (t, m, none)) (elim (action add code values-bytes env t) [
+tick floats code env valid t m =
+    cond t.halted (some (t, m, none)) (elim (action floats code values-bytes env t) [
       | some (next s) ↦ some (s, m, none)
       | some (load x k) ↦
           cond (accessible valid x) (some (k (m x), m, some (record { cell = x; write = false })))
@@ -100,16 +100,16 @@ tick add code env valid t m =
     ])
 
 abbrev pub turn : {F : Type 0}
-    → (F → F → F)
+    → Floats F
     → List Instr
     → Launch
     → (ℕ → Bool)
     → Point
     → Config F
     → Option (Config F)
-turn add code l valid q s =
+turn floats code l valid q s =
     let i = index l q in
-    elim (tick add code (environment l q) valid (s.locals i) s.mem) [
+    elim (tick floats code (environment l q) valid (s.locals i) s.mem) [
       | none ↦ none
       | some r ↦
           some
@@ -117,15 +117,15 @@ turn add code l valid q s =
     ]
 
 abbrev pub run : {F : Type 0}
-    → (F → F → F)
+    → Floats F
     → List Instr
     → Launch
     → (ℕ → Bool)
     → List Point
     → Config F
     → Option (Config F)
-run add code l valid [] s = some s
-run add code l valid (q ∷ rest) s = elim (turn add code l valid q s) [
+run floats code l valid [] s = some s
+run floats code l valid (q ∷ rest) s = elim (turn floats code l valid q s) [
   | none ↦ none
-  | some updated ↦ run add code l valid rest updated
+  | some updated ↦ run floats code l valid rest updated
 ]

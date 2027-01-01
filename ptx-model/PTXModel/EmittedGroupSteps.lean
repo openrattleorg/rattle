@@ -104,4 +104,13 @@ inductive Grid.Steps (G : Grid) : Nat → World → World → Prop
   | none (c : World) : G.Steps 0 c c
   | more {n c c' c''} (before : G.Steps n c c') (last : G.Step c' c'') : G.Steps (n + 1) c c''
 
+theorem Grid.Steps.append {G : Grid} {n k : Nat} {c mid final : World}
+    (first : G.Steps n c mid) (rest : G.Steps k mid final) : G.Steps (n + k) c final := by
+  revert first
+  induction rest with
+  | none => intro first; exact first
+  | more _ last ih =>
+    intro first
+    exact .more (ih first) last
+
 end PTXModel.EmittedGroup

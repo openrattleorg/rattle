@@ -3,7 +3,7 @@
 //! Owns: `Decoder` and `Input`. Never absorbs: reading the terminal
 //! (`screen`) or what a key does (`session`).
 //! The properties it keeps, tested in `tests/keys.rt`: bytes give the same
-//! inputs however they are split; pasted text is one `Paste`, never keys, so
+//! inputs however they are split; pasted text gives only `Paste` inputs, so
 //! a paste cannot press Enter; a sequence it doesn't know gives nothing.
 
 use ui_state::events::data::{Modifiers, MouseKind};
@@ -29,6 +29,9 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 pub struct Decoder {
     held: Vec<u8>,
     pasting: bool,
+    /// Of the held bytes, how many are known to hold no end of a paste, so
+    /// that a long paste is searched once and not again for each read.
+    searched: usize,
 }
 
 /// What the start of the held bytes is.
@@ -54,8 +57,13 @@ impl Decoder {
         let mut inputs = Vec::new();
         let mut at = 0;
         while at < self.held.len() {
-            let step = if self.pasting { paste(&self.held[at..]) } else { step(&self.held[at..]) };
-            let Step::Took(count, input) = step else { break };
+            let step = if self.pasting { paste(&self.held[at..], self.searched) } else { step(&self.held[at..]) };
+            let Step::Took(count, input) = step else {
+                // An end of the paste may start in the last bytes searched.
+                self.searched = (self.held.len() - at).saturating_sub(PASTE_END.len() - 1);
+                break;
+            };
+            self.searched = 0;
             if self.held[at..].starts_with(b"\x1b[200~") && !self.pasting {
                 self.pasting = true;
             } else if self.pasting && self.held[at..at + count].ends_with(PASTE_END) {
@@ -81,15 +89,20 @@ impl Decoder {
     }
 }
 
-fn paste(bytes: &[u8]) -> Step {
+/// `searched` bytes at the start of `bytes` hold no end of the paste.
+fn paste(bytes: &[u8], searched: usize) -> Step {
     let text = |bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n");
         (!text.is_empty()).then_some(Input::Paste(text))
     };
-    if let Some(end) = bytes.windows(PASTE_END.len()).position(|window| window == PASTE_END) {
+    // An end past this part belongs to the next one, even if it arrived in the same read.
+    let part = &bytes[..bytes.len().min(LONGEST_PASTE + PASTE_END.len())];
+    let from = searched.min(part.len());
+    if let Some(end) = part[from..].windows(PASTE_END.len()).position(|window| window == PASTE_END) {
+        let end = from + end;
         return Step::Took(end + PASTE_END.len(), text(&bytes[..end]));
     }
-    if bytes.len() <= LONGEST_PASTE + PASTE_END.len() {
+    if bytes.len() == part.len() {
         return Step::Open;
     }
     // Cut before a character's first byte, and before a CR that may have its

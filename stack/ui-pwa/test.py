@@ -298,9 +298,6 @@ def main():
                 raise SystemExit(f"FAIL redirected shell offline: {nav['errorText']}")
             chrome.wait("document.getElementById('out')?.textContent", "v3", "redirected shell offline")
             print("ok offline fallback to a redirected shell")
-            # Let Chrome finish its profile writes before TemporaryDirectory removes it.
-            chrome.send("Browser.close")
-            chrome.process.wait(timeout=5)
         finally:
             chrome.close()
             server.stop()

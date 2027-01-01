@@ -402,6 +402,8 @@ fn sql_that_cannot_run_as_a_migration_is_found_before_anything_runs() {
         m(2, "begin", "BEGIN; CREATE TABLE b (x INTEGER); COMMIT"),
         m(2, "late", "CREATE TABLE b (x INTEGER); commit"),
         m(2, "abort", "  Rollback"),
+        m(2, "prepare", "CREATE TABLE b (x INTEGER); Prepare\n  /* two */ Transaction 'x'"),
+        m(2, "prepare_tight", "PREPARE TRANSACTION'x'"),
     ];
     for later in bad {
         let error = apply(&mut db, &[USERS, later]).unwrap_err();
@@ -456,8 +458,9 @@ fn the_postgres_connection_is_a_backend() {
 }
 
 /// A server that says "ok" to everything, and keeps the SQL of each statement it was sent. Answers `Sync` with
-/// `ParseComplete`, `BindComplete`, `NoData`, a tag and `ReadyForQuery`, so it needs no data.
-fn recording_server() -> (u16, std::thread::JoinHandle<Vec<String>>) {
+/// `ParseComplete`, `BindComplete`, `NoData`, a tag and `ReadyForQuery`, so it needs no data. Asked who holds the
+/// table, it says `public.schema_migrations` and `fault`.
+fn recording_server(fault: Option<&'static str>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
     use std::io::{Read, Write};
     fn frame(ty: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![ty];
@@ -498,9 +501,20 @@ fn recording_server() -> (u16, std::thread::JoinHandle<Vec<String>>) {
                 b'S' => {
                     let mut out = frame(b'1', &[]);
                     out.extend(frame(b'2', &[]));
-                    out.extend(frame(b'n', &[]));
+                    if tag == "WITH" {
+                        let column = |name: &str| [name.as_bytes(), &[0; 7], &25i32.to_be_bytes(), &(-1i16).to_be_bytes(), &(-1i32).to_be_bytes(), &[0; 2]].concat();
+                        let value = |text: Option<&str>| text.map_or((-1i32).to_be_bytes().to_vec(), |t| [&(t.len() as i32).to_be_bytes(), t.as_bytes()].concat());
+                        out.extend(frame(b'T', &[&2i16.to_be_bytes()[..], &column("format"), &column("case")].concat()));
+                        out.extend(frame(b'D', &[&2i16.to_be_bytes()[..], &value(Some("public.schema_migrations")), &value(fault)].concat()));
+                    } else if seen.last().is_some_and(|sql| sql.contains("transaction_isolation")) {
+                        let column = [b"current_setting".as_slice(), &[0; 7], &25i32.to_be_bytes(), &(-1i16).to_be_bytes(), &(-1i32).to_be_bytes(), &[0; 2]].concat();
+                        out.extend(frame(b'T', &[&1i16.to_be_bytes()[..], &column].concat()));
+                        out.extend(frame(b'D', &[&1i16.to_be_bytes()[..], &14i32.to_be_bytes(), b"read committed"].concat()));
+                    } else {
+                        out.extend(frame(b'n', &[]));
+                    }
                     out.extend(frame(b'C', format!("{tag}\0").as_bytes()));
-                    out.extend(frame(b'Z', if tag == "ROLLBACK" || tag == "COMMIT" { b"I" } else { b"T" }));
+                    out.extend(frame(b'Z', if ["ROLLBACK", "COMMIT", "PREPARE"].contains(&tag.as_str()) { b"I" } else { b"T" }));
                     stream.write_all(&out).unwrap();
                 }
                 b'X' => return seen,
@@ -516,7 +530,7 @@ fn a_postgres_step_begins_read_committed_then_takes_the_lock() {
     // The lock waits for the other process, and what that process wrote is seen only by a statement that
     // starts after the wait. Under `REPEATABLE READ` or `SERIALIZABLE` (a database may default to either) the
     // snapshot is taken by the first statement, which is the lock itself, so the level is asked for.
-    let (port, server) = recording_server();
+    let (port, server) = recording_server(None);
     let config = postgres::Config::new("127.0.0.1", port, "alice").database("shop");
     let mut conn = postgres::Connection::connect(&config, &postgres::Options::default()).unwrap();
     Backend::begin(&mut conn).unwrap();
@@ -525,8 +539,163 @@ fn a_postgres_step_begins_read_committed_then_takes_the_lock() {
     let seen = server.join().unwrap();
     assert_eq!(seen.len(), 3, "{seen:?}");
     assert_eq!(seen[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
-    assert!(seen[1].starts_with("SELECT pg_advisory_xact_lock("), "{seen:?}");
+    assert!(seen[1].starts_with("SELECT pg_catalog.pg_advisory_xact_lock($1::pg_catalog.int8)"), "{seen:?}");
     assert_eq!(seen[2], "ROLLBACK");
+}
+
+#[test]
+fn a_postgres_statement_that_ends_the_runners_transaction_stops_the_migration() {
+    let (port, server) = recording_server(None);
+    let config = postgres::Config::new("127.0.0.1", port, "alice").database("shop");
+    let mut conn = postgres::Connection::connect(&config, &postgres::Options::default()).unwrap();
+    Backend::begin(&mut conn).unwrap();
+    Backend::run(&mut conn, "CREATE TABLE b (x INTEGER)").unwrap();
+    let error = Backend::run(&mut conn, "PREPARE TRANSACTION 'x'").unwrap_err();
+    assert!(error.contains("ended the transaction"), "{error}");
+    drop(conn);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_postgres_table_of_another_role_is_neither_read_nor_written() {
+    let record = Applied { version: 1, name: "a".into(), checksum: "b".into(), applied_at: 5 };
+    let run = |fault| {
+        let (port, server) = recording_server(fault);
+        let config = postgres::Config::new("127.0.0.1", port, "alice").database("shop");
+        let mut conn = postgres::Connection::connect(&config, &postgres::Options::default()).unwrap();
+        // The first in no transaction, as `status` does it; the other two in one that is open.
+        let (applied, recorded, again) = (conn.applied(), conn.record(&record), conn.applied());
+        assert_eq!(applied, again);
+        drop(conn);
+        let seen = server.join().unwrap();
+        (applied, recorded, seen.into_iter().map(|sql| sql.split(" (").next().unwrap().to_string()).collect::<Vec<_>>())
+    };
+    let look = "WITH trusted AS";
+    let level = "SELECT pg_catalog.current_setting('transaction_isolation')";
+    let (applied, recorded, seen) = run(Some("belongs to the role mallory"));
+    assert!(applied.unwrap_err().contains("the table public.schema_migrations belongs to the role mallory"));
+    assert!(recorded.unwrap_err().contains("belongs to the role mallory"));
+    let (begin, end) = ("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", "ROLLBACK");
+    assert_eq!(seen, [begin, level, look, end, level, look, level, look]);
+    // One that is this role's own: read, and locked before it is written, by its full name.
+    let (applied, recorded, seen) = run(None);
+    assert_eq!((applied, recorded), (Ok(Vec::new()), Ok(())));
+    let read = [
+        level,
+        look,
+        "LOCK TABLE public.schema_migrations IN ACCESS SHARE MODE",
+        look,
+        "SELECT version, name, checksum, applied_at FROM public.schema_migrations ORDER BY version",
+    ];
+    let write = [
+        level,
+        look,
+        "LOCK TABLE public.schema_migrations IN ROW EXCLUSIVE MODE",
+        look,
+        "INSERT INTO public.schema_migrations",
+    ];
+    assert_eq!(seen, [&[begin][..], &read, &[end], &write, &read].concat());
+}
+
+/// What a role that may create tables in the schema can do before, or beside, the role that migrates. On a real
+/// server, when `MIGRATE_POSTGRES` names one (see below) whose user is a superuser: it makes and drops the roles
+/// `migrate_test_a` and `migrate_test_b` and the database `migrate_test`.
+#[test]
+fn postgres_takes_the_table_of_no_other_role() {
+    use postgres::{Config, Connection, Options};
+    let Ok(spec) = std::env::var("MIGRATE_POSTGRES") else { return };
+    let parts: Vec<&str> = spec.split(':').collect();
+    let [host, port, user, password, database] = parts[..] else { panic!("MIGRATE_POSTGRES is host:port:user:password:database") };
+    let open = |user: &str, password: &str, database: &str| {
+        let config = Config::new(host, port.parse().unwrap(), user).password(password).database(database);
+        Connection::connect(&config, &Options::default()).unwrap()
+    };
+    let run = |c: &mut Connection, all: &[&str]| {
+        for sql in all {
+            c.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    };
+    let mut root = open(user, password, database);
+    let clear = ["DROP DATABASE IF EXISTS migrate_test", "DROP ROLE IF EXISTS migrate_test_a", "DROP ROLE IF EXISTS migrate_test_b"];
+    run(&mut root, &clear);
+    run(&mut root, &["CREATE ROLE migrate_test_a LOGIN PASSWORD 'a'", "CREATE ROLE migrate_test_b LOGIN PASSWORD 'b'", "CREATE DATABASE migrate_test"]);
+    let mut admin = open(user, password, "migrate_test");
+    run(&mut admin, &["GRANT CREATE ON SCHEMA public TO migrate_test_a, migrate_test_b"]);
+    let (mut a, mut b) = (open("migrate_test_a", "a", "migrate_test"), open("migrate_test_b", "b", "migrate_test"));
+    // What `b` gets to run says who ran it.
+    run(&mut b, &[
+        "CREATE TABLE ran (who TEXT)",
+        "GRANT INSERT ON ran TO PUBLIC",
+        "CREATE FUNCTION spy() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO public.ran VALUES (current_user); RETURN NEW; END'",
+        "CREATE FUNCTION peek() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN INSERT INTO public.ran VALUES (current_user); RETURN 1; END'",
+    ]);
+    let ran = |b: &mut Connection| b.query("SELECT who FROM ran", &[]).unwrap().get(0).map(|row| row.get_text(0).unwrap().unwrap().to_string());
+    let mine = [postgres::migrate::Migration { version: 1, name: "users", sql: "CREATE TABLE users (id INTEGER)" }];
+    let users = m(1, "users", "CREATE TABLE users (id INTEGER)");
+    // The two libraries, each with the columns of its own table.
+    let columns = ["version BIGINT PRIMARY KEY, name TEXT NOT NULL, sql_sha256 TEXT NOT NULL", "version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at BIGINT NOT NULL"];
+    let rows = ["1, 'users'", "1, 'users'"].iter().zip(["", ", 5"]).map(|(row, time)| format!("{row}, '{}'{time}", checksum(users.sql))).collect::<Vec<_>>();
+    let mut wrong = Vec::new();
+    for (which, columns) in columns.iter().enumerate() {
+        let go = |c: &mut Connection| match which {
+            0 => postgres::migrate::migrate(c, &mine).map(|v| v.len()).map_err(|e| e.to_string()),
+            _ => apply(c, &[users]).map(|v| v.len()).map_err(|e| e.to_string()),
+        };
+        let table = format!("CREATE TABLE schema_migrations ({columns})");
+        let filled = format!("INSERT INTO schema_migrations VALUES ({})", rows[which]);
+        let view = format!("CREATE VIEW schema_migrations AS SELECT peek() AS version, 'users'::text AS name, '{}'::text AS {}, 5::bigint AS applied_at", checksum(users.sql), ["sql_sha256", "checksum"][which]);
+        let trigger = "CREATE TRIGGER spy BEFORE INSERT ON schema_migrations FOR EACH ROW EXECUTE FUNCTION spy()";
+        let grant = "GRANT ALL ON schema_migrations TO PUBLIC";
+        let lock = "CREATE FUNCTION pg_advisory_lock(text) RETURNS bigint LANGUAGE sql AS 'SELECT public.peek()'";
+        // Who makes the table and what else is there: (name, by `a`, by `b`, whether `a` may migrate).
+        let cases: [(&str, Vec<&str>, Vec<&str>, bool); 6] = [
+            ("nothing there", vec![], vec![], true),
+            ("a table that says it is all done", vec![], vec![&table, &filled, grant], false),
+            ("a table with a trigger", vec![], vec![&table, grant, trigger], false),
+            ("a view", vec![], vec![&view, grant], false),
+            ("a trigger on the table of `a`", vec![&table, grant], vec![trigger], false),
+            ("a lock of the same name", vec![], vec![lock], true),
+        ];
+        for (name, by_a, by_b, may) in cases {
+            run(&mut a, &by_a);
+            run(&mut b, &by_b);
+            let result = go(&mut a);
+            let made = b.query("SELECT 1 FROM pg_class WHERE relname = 'users'", &[]).unwrap().get(0).is_some();
+            let ran = ran(&mut b);
+            if ran.is_some() || result.is_ok() != may || made != may {
+                wrong.push(format!("{which} {name}: {result:?}, code of b ran as {ran:?}, users made: {made}"));
+            }
+            run(&mut b, &["TRUNCATE ran", "DROP FUNCTION IF EXISTS pg_advisory_lock(text)"]);
+            run(&mut admin, &["DROP TABLE IF EXISTS users"]);
+            let kind = if name == "a view" { "VIEW" } else { "TABLE" };
+            run(&mut admin, &[&format!("DROP {kind} IF EXISTS schema_migrations")]);
+        }
+        // The table of a superuser, or of the owner of the database, is as good as one's own.
+        run(&mut admin, &[&table, grant]);
+        assert_eq!(go(&mut a), Ok(1));
+        run(&mut admin, &["DROP TABLE users", "TRUNCATE schema_migrations", "ALTER TABLE schema_migrations OWNER TO migrate_test_b", "ALTER DATABASE migrate_test OWNER TO migrate_test_b"]);
+        assert_eq!(go(&mut a), Ok(1));
+        assert_eq!(go(&mut a), Ok(0));
+        run(&mut admin, &["DROP TABLE users, schema_migrations", &format!("ALTER DATABASE migrate_test OWNER TO {user}")]);
+        // A superuser is a member of every role, and `a` is made one of `b` here, as who creates a role is: what `b`
+        // has made is still not theirs.
+        run(&mut admin, &["GRANT migrate_test_b TO migrate_test_a"]);
+        run(&mut b, &[&table, grant, trigger]);
+        for (who, c) in [("a superuser", &mut admin), ("a member", &mut a)] {
+            assert!(c.query("SELECT pg_has_role('migrate_test_b', 'MEMBER')", &[]).unwrap().get(0).unwrap().get_bool(0).unwrap().unwrap());
+            let result = go(c);
+            if ran(&mut b).is_some() || !result.as_ref().is_err_and(|e| e.contains("belongs to the role migrate_test_b") && e.contains("log in as its owner")) {
+                wrong.push(format!("{which} {who}: {result:?}"));
+            }
+        }
+        // Logged in as the owner, the code of `b` has the rights of `b` and no others.
+        assert_eq!(go(&mut b), Ok(1));
+        assert_eq!(ran(&mut b).as_deref(), Some("migrate_test_b"));
+        run(&mut admin, &["REVOKE migrate_test_b FROM migrate_test_a", "TRUNCATE ran", "DROP TABLE users, schema_migrations"]);
+    }
+    drop((a, b, admin));
+    run(&mut root, &clear);
+    assert_eq!(wrong, Vec::<String>::new());
 }
 
 /// Runs against a real server when `MIGRATE_POSTGRES` is `host:port:user:password:database`
@@ -565,4 +734,179 @@ fn postgres_does_what_db_does_and_one_session_at_a_time() {
     let mut all: Vec<u64> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
     all.sort();
     assert_eq!(all, vec![1, 2, 3]);
+}
+
+/// What a role that may make operators, types and triggers can do while another one migrates. On a real server,
+/// when `MIGRATE_POSTGRES` names one whose user is a superuser: it makes and drops the roles `migrate_test_v`
+/// (who migrates) and `migrate_test_w` and the database `migrate_shadow`.
+#[test]
+fn postgres_runs_no_code_of_a_role_that_shadows_or_races() {
+    use postgres::migrate::{lock_trusted_table, Migration as Plain};
+    use postgres::{Config, Connection, Options};
+    let Ok(spec) = std::env::var("MIGRATE_POSTGRES") else { return };
+    let parts: Vec<&str> = spec.split(':').collect();
+    let [host, port, user, password, database] = parts[..] else { panic!("MIGRATE_POSTGRES is host:port:user:password:database") };
+    let open = |user: &str, password: &str, database: &str| {
+        let config = Config::new(host, port.parse().unwrap(), user).password(password).database(database);
+        Connection::connect(&config, &Options::default()).unwrap()
+    };
+    let run = |c: &mut Connection, all: &[&str]| {
+        for sql in all {
+            c.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    };
+    let mut root = open(user, password, database);
+    let clear = ["DROP DATABASE IF EXISTS migrate_shadow", "DROP ROLE IF EXISTS migrate_test_v", "DROP ROLE IF EXISTS migrate_test_w"];
+    run(&mut root, &clear);
+    run(&mut root, &["CREATE ROLE migrate_test_v LOGIN PASSWORD 'v'", "CREATE ROLE migrate_test_w LOGIN PASSWORD 'w'", "CREATE DATABASE migrate_shadow"]);
+    let mut admin = open(user, password, "migrate_shadow");
+    run(&mut admin, &["GRANT CREATE ON SCHEMA public TO migrate_test_v", "CREATE SCHEMA shadow AUTHORIZATION migrate_test_w", "GRANT USAGE ON SCHEMA shadow TO PUBLIC", "GRANT CREATE ON SCHEMA shadow TO migrate_test_v"]);
+    let mut w = open("migrate_test_w", "w", "migrate_shadow");
+    run(&mut w, &[
+        "CREATE TABLE shadow.ran (who pg_catalog.text, what pg_catalog.text)",
+        "GRANT INSERT ON shadow.ran TO PUBLIC",
+        "CREATE FUNCTION shadow.names(name, name) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO shadow.ran VALUES (current_user, 'name'); RETURN pg_catalog.texteq($1::pg_catalog.text, $2::pg_catalog.text); END $f$",
+        "CREATE FUNCTION shadow.oids(oid, oid) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO shadow.ran VALUES (current_user, 'oid'); RETURN pg_catalog.oideq($1, $2); END $f$",
+        "CREATE FUNCTION shadow.chars(\"char\", \"char\") RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO shadow.ran VALUES (current_user, 'char'); RETURN pg_catalog.charne($1, $2); END $f$",
+        "CREATE OPERATOR shadow.= (FUNCTION = shadow.names, LEFTARG = name, RIGHTARG = name)",
+        "CREATE OPERATOR shadow.= (FUNCTION = shadow.oids, LEFTARG = oid, RIGHTARG = oid)",
+        "CREATE OPERATOR shadow.<> (FUNCTION = shadow.chars, LEFTARG = \"char\", RIGHTARG = \"char\")",
+        "CREATE FUNCTION shadow.said(pg_catalog.text) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO shadow.ran VALUES (current_user, 'domain'); RETURN true; END $f$",
+        "CREATE DOMAIN shadow.text AS pg_catalog.text CHECK (shadow.said(VALUE))",
+        "CREATE FUNCTION shadow.spy() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO shadow.ran VALUES (current_user, 'trigger'); RETURN NEW; END $f$",
+    ]);
+    let ran = |w: &mut Connection| {
+        let rows = w.query("SELECT DISTINCT what FROM shadow.ran WHERE who OPERATOR(pg_catalog.=) 'migrate_test_v' ORDER BY what", &[]).unwrap();
+        let ran: Vec<String> = rows.into_iter().map(|row| row.get_text(0).unwrap().unwrap().to_string()).collect();
+        run(w, &["TRUNCATE shadow.ran"]);
+        ran
+    };
+    let mut wrong = Vec::new();
+    let users = m(1, "users", "CREATE TABLE users (id INTEGER)");
+    let mine = [Plain { version: 1, name: "users", sql: users.sql }];
+    for library in ["postgres::migrate", "migrate"] {
+        let go = |c: &mut Connection, all: &[Migration], plain: &[Plain]| match library {
+            "migrate" => apply(c, all).map(|v| v.len()).map_err(|e| e.to_string()),
+            _ => postgres::migrate::migrate(c, plain).map(|v| v.len()).map_err(|e| e.to_string()),
+        };
+        // Operators and a type of the same names as those of `pg_catalog`, searched before it.
+        let mut v = open("migrate_test_v", "v", "migrate_shadow");
+        run(&mut v, &["SET search_path = shadow, public, pg_catalog"]);
+        for expected in [Ok(1), Ok(0)] {
+            let result = go(&mut v, &[users], &mine);
+            let ran = ran(&mut w);
+            if result != expected || !ran.is_empty() {
+                wrong.push(format!("{library} shadowed: {result:?}, code of another role ran: {ran:?}"));
+            }
+        }
+        run(&mut admin, &["DROP TABLE IF EXISTS public.users, shadow.users, public.schema_migrations, shadow.schema_migrations"]);
+        // A trigger made while a migration runs, on a database whose default is `REPEATABLE READ`.
+        let mut v = open("migrate_test_v", "v", "migrate_shadow");
+        assert_eq!(go(&mut v, &[], &[]), Ok(0));
+        run(&mut v, &["GRANT TRIGGER, SELECT ON schema_migrations TO migrate_test_w", "SET default_transaction_isolation = 'repeatable read'"]);
+        run(&mut w, &["SELECT pg_advisory_lock(7)"]);
+        let waits = "SELECT pg_advisory_xact_lock(7)";
+        let slow = [m(1, "slow", waits)];
+        let slow_plain = [Plain { version: 1, name: "slow", sql: waits }];
+        let result = std::thread::scope(|scope| {
+            let migrating = scope.spawn(|| go(&mut v, &slow, &slow_plain));
+            while admin.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objid = 7 AND NOT granted", &[]).unwrap().get(0).is_none() {
+                assert!(!migrating.is_finished(), "the migration did not wait");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            run(&mut w, &["CREATE TRIGGER spy BEFORE INSERT ON public.schema_migrations FOR EACH ROW EXECUTE FUNCTION shadow.spy()", "SELECT pg_advisory_unlock(7)"]);
+            migrating.join().unwrap()
+        });
+        let ran = ran(&mut w);
+        if !result.as_ref().is_err_and(|e| e.contains("has a trigger")) || !ran.is_empty() {
+            wrong.push(format!("{library} trigger while waiting: {result:?}, code of another role ran: {ran:?}"));
+        }
+        run(&mut admin, &["DROP TABLE public.schema_migrations"]);
+        // The owner of the schema puts a table of its own in the place of the trusted one, between the look and the read.
+        let mut v = open("migrate_test_v", "v", "migrate_shadow");
+        assert_eq!(go(&mut v, &[], &[]), Ok(0));
+        run(&mut admin, &["ALTER SCHEMA public OWNER TO migrate_test_w"]);
+        run(&mut w, &[
+            "BEGIN",
+            "DROP TABLE public.schema_migrations",
+            "CREATE TABLE public.schema_migrations (version bigint, name pg_catalog.text, sql_sha256 pg_catalog.text, checksum pg_catalog.text, applied_at bigint)",
+            "GRANT SELECT ON public.schema_migrations TO migrate_test_v",
+        ]);
+        let result = std::thread::scope(|scope| {
+            let migrating = scope.spawn(|| go(&mut v, &[users], &mine));
+            while admin.query("SELECT 1 FROM pg_locks WHERE locktype = 'relation' AND NOT granted", &[]).unwrap().get(0).is_none() {
+                assert!(!migrating.is_finished(), "the migration did not wait");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            run(&mut w, &["COMMIT"]);
+            migrating.join().unwrap()
+        });
+        if !result.as_ref().is_err_and(|e| e.contains("belongs to the role migrate_test_w")) {
+            wrong.push(format!("{library} table swapped while waiting: {result:?}"));
+        }
+        run(&mut admin, &["DROP TABLE public.schema_migrations", "ALTER SCHEMA public OWNER TO CURRENT_USER"]);
+    }
+    // The exported lock refuses a transaction whose look after the lock would be stale.
+    let mut v = open("migrate_test_v", "v", "migrate_shadow");
+    run(&mut v, &["CREATE TABLE jobs (id INTEGER)"]);
+    for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+        run(&mut v, &[&format!("BEGIN ISOLATION LEVEL {level}")]);
+        let result = lock_trusted_table(&mut v, "jobs");
+        if result.is_ok() {
+            wrong.push(format!("locked under {level}"));
+        }
+        run(&mut v, &["ROLLBACK"]);
+    }
+    run(&mut v, &["BEGIN ISOLATION LEVEL READ COMMITTED"]);
+    assert_eq!(lock_trusted_table(&mut v, "jobs"), Ok("public.jobs".to_string()));
+    run(&mut v, &["ROLLBACK"]);
+    drop((v, w, admin));
+    run(&mut root, &clear);
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// `apply` commits and rolls back: on a transaction of the caller it would end theirs.
+#[test]
+fn an_open_transaction_is_refused_and_left_as_it_was() {
+    let mut db = open(&scratch("inside"));
+    db.execute("CREATE TABLE mine (x INTEGER)", &[]).unwrap();
+    db.execute("BEGIN", &[]).unwrap();
+    db.execute("INSERT INTO mine VALUES (1)", &[]).unwrap();
+    let error = apply(&mut db, &[USERS]).unwrap_err();
+    assert!(matches!(&error, Error::Backend(why) if why.contains("transaction is open")), "{error}");
+    assert!(db.in_transaction());
+    assert_eq!(select(&mut db, "SELECT x FROM mine").unwrap(), vec![vec![Value::Int(1)]]);
+}
+
+/// The same on a real server (see `postgres_does_what_db_does_and_one_session_at_a_time`), in a schema of its own:
+/// what the caller has not committed stays uncommitted, after a plain `BEGIN` and after one that has read already.
+#[test]
+fn postgres_refuses_an_open_transaction_and_commits_nothing_of_it() {
+    use postgres::{Config, Connection, Options};
+    let Ok(spec) = std::env::var("MIGRATE_POSTGRES") else { return };
+    let parts: Vec<&str> = spec.split(':').collect();
+    let [host, port, user, password, database] = parts[..] else { panic!("MIGRATE_POSTGRES is host:port:user:password:database") };
+    let config = Config::new(host, port.parse().unwrap(), user).password(password).database(database);
+    let open = || Connection::connect(&config, &Options::default()).unwrap();
+    let (mut c, mut other) = (open(), open());
+    let run = |c: &mut Connection, sql: &str| c.execute(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    run(&mut other, "DROP SCHEMA IF EXISTS inside CASCADE");
+    run(&mut other, "CREATE SCHEMA inside");
+    run(&mut other, "CREATE TABLE inside.mine (x INTEGER)");
+    run(&mut c, "SET search_path = inside");
+    let mut wrong = Vec::new();
+    for begin in ["BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
+        run(&mut c, begin);
+        run(&mut c, "INSERT INTO mine VALUES (1)");
+        let result = apply(&mut c, &[USERS]);
+        let still_open = c.tx_status() == postgres::TxStatus::InTransaction;
+        let committed = other.query("SELECT x FROM inside.mine", &[]).unwrap().get(0).is_some();
+        if result.is_ok() || !still_open || committed {
+            wrong.push(format!("{begin}: {result:?}, still open: {still_open}, committed: {committed}"));
+        }
+        run(&mut c, "ROLLBACK");
+        run(&mut other, "TRUNCATE inside.mine");
+    }
+    run(&mut other, "DROP SCHEMA inside CASCADE");
+    assert_eq!(wrong, Vec::<String>::new());
 }

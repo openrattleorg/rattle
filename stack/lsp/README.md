@@ -267,5 +267,9 @@ Emacs, with Eglot:
 Any other editor needs the same three things: the path, the ending `.rt` and the
 folder.
 
+A file is read with a budget of looking ahead (100 steps for each token, and 100,000 more), so that text
+that is nothing but `let let let ...` costs a pass and not a minute; past the budget, the rest of the file has
+no variables.
+
 Nothing here is proved. Tests: `stack/test.sh lsp`. Negative controls:
 `stack/controls.py lsp`.

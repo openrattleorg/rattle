@@ -3,13 +3,19 @@
 
 //! A crate's modules, and what a path in one of them names.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::parse::{self, Export, Item, Kind, Use};
+use crate::value::Known;
 
 /// The most modules one crate may have.
 const MAX_MODULES: usize = 2000;
+
+/// The most bytes of source that one crate may have in all, a file counted each time a module reads it:
+/// `#[path]` can name one file in many modules, and each of them is kept.
+const MAX_SOURCE: usize = 64 << 20;
 
 /// The most `use`s that one name goes through.
 const MAX_STEPS: usize = 32;
@@ -37,6 +43,8 @@ pub struct Crate {
     /// Each item and the module that it is in.
     pub items: Vec<(Item, usize)>,
     pub exports: Vec<(Export, usize)>,
+    /// What is known of each constant's value, by its index in `items`.
+    pub constants: RefCell<BTreeMap<usize, Known>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +68,8 @@ struct Waiting {
     file_rel: Vec<String>,
     folder_rel: Vec<String>,
     condition: Option<String>,
+    /// The files that this module is inside of, itself included, for a file that names itself.
+    above: Vec<PathBuf>,
 }
 
 /// The file of `mod name;`: one of the places that Rattle looks in, and whether it is a folder's `mod` file.
@@ -131,7 +141,16 @@ fn resolve_module_path(base: &[String], place: &str) -> Result<Vec<String>, &'st
 
 /// Reads the crate whose root is `root`. `read` gives a file's text, or `None` if there is none.
 pub fn read_crate(root: &Path, read: &dyn Fn(&Path) -> Result<Option<String>, String>) -> Result<Crate, String> {
-    let mut all = Crate { modules: Vec::new(), items: Vec::new(), exports: Vec::new() };
+    let total = std::cell::Cell::new(0usize);
+    let read = |file: &Path| -> Result<Option<String>, String> {
+        let text = read(file)?;
+        total.set(total.get() + text.as_ref().map_or(0, String::len));
+        if total.get() > MAX_SOURCE {
+            return Err(format!("{}: with it, the crate has more than {MAX_SOURCE} bytes of source", file.display()));
+        }
+        Ok(text)
+    };
+    let mut all = Crate { modules: Vec::new(), items: Vec::new(), exports: Vec::new(), constants: RefCell::default() };
     let parsed = |file: &Path, text: &str| parse::read(text).map_err(|error| format!("{}: {error}", file.display()));
     let text = read(root)?.ok_or_else(|| format!("{}: no such file", root.display()))?;
     let root_dir = root.parent().unwrap_or(Path::new(""));
@@ -145,6 +164,7 @@ pub fn read_crate(root: &Path, read: &dyn Fn(&Path) -> Result<Option<String>, St
         file_rel: Vec::new(),
         folder_rel: Vec::new(),
         condition: None,
+        above: vec![root.to_path_buf()],
     }];
     while let Some(next) = waiting.pop() {
         if all.modules.len() >= MAX_MODULES {
@@ -174,6 +194,7 @@ pub fn read_crate(root: &Path, read: &dyn Fn(&Path) -> Result<Option<String>, St
             let mut path = next.path.clone();
             path.push(child.name.clone());
             let condition = child.condition.or(next.condition.clone());
+            let from_file = child.inside.is_none();
             let (text, file, folder, file_rel, folder_rel) = match (child.inside, child.path) {
                 (Some(inside), None) => {
                     let mut folder_rel = next.folder_rel.clone();
@@ -209,7 +230,7 @@ pub fn read_crate(root: &Path, read: &dyn Fn(&Path) -> Result<Option<String>, St
                 (None, None) => {
                     let mut folder_rel = next.folder_rel.clone();
                     folder_rel.push(child.name.clone());
-                    match module_file(&next.folder, &child.name, read)? {
+                    match module_file(&next.folder, &child.name, &read)? {
                         Some((file, text, is_dir_mod)) => {
                             let file_rel = if is_dir_mod { folder_rel.clone() } else { next.folder_rel.clone() };
                             (parsed(&file, &text)?, file, next.folder.join(&child.name), file_rel, folder_rel)
@@ -219,7 +240,15 @@ pub fn read_crate(root: &Path, read: &dyn Fn(&Path) -> Result<Option<String>, St
                     }
                 }
             };
-            waiting.push(Waiting { path, parent: here, text, file, folder, file_rel, folder_rel, condition });
+            // A file inside itself would be read again as many times as there are modules left.
+            if from_file && next.above.contains(&file) {
+                return Err(format!("module {}: {} is inside itself", child.name, file.display()));
+            }
+            let mut above = next.above.clone();
+            if from_file {
+                above.push(file.clone());
+            }
+            waiting.push(Waiting { path, parent: here, text, file, folder, file_rel, folder_rel, condition, above });
         }
     }
     Ok(all)

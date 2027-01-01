@@ -63,7 +63,38 @@ impl Write for Pipe {
 
 /// `out` with no time in its `Date` lines: two answers can come a second apart. The lines stay, where they were.
 fn undated(out: &str) -> String {
-    out.split_inclusive("\r\n").map(|line| if line.starts_with("Date: ") { "Date: \r\n" } else { line }).collect()
+    // Only a date in the server's form (0 is any digit, ? any letter): another value stays, to be compared.
+    let form = b"Date: ???, 00 ??? 0000 00:00:00 GMT\r\n";
+    let fits = |(is, form): (u8, &u8)| match form {
+        b'0' => is.is_ascii_digit(),
+        b'?' => is.is_ascii_alphabetic(),
+        _ => is == *form,
+    };
+    let dated = |line: &str| line.len() == form.len() && line.bytes().zip(form).all(fits);
+    out.split_inclusive("\r\n").map(|line| if dated(line) { "Date: \r\n" } else { line }).collect()
+}
+
+#[test]
+fn two_answers_a_second_apart_are_the_same_but_not_with_another_date() {
+    let answer = |date: &str| format!("HTTP/1.1 200 OK\r\n{date}\r\nContent-Length: 0\r\n\r\n");
+    let first = undated(&answer("Date: Wed, 30 Dec 2026 20:56:39 GMT"));
+    assert_eq!(first, undated(&answer("Date: Wed, 30 Dec 2026 20:56:40 GMT")));
+    assert_eq!(first, answer("Date: ")); // the line is still there: an answer that lost it differs
+    for other in [
+        "Date: invalid",
+        "Date: Wed, 30 Dec 2026",
+        "Date: Wed, 30 Dec 2026 20:56:39 GMT, again",
+        "Date: Wed, 30 Dec 2026 20:56:39 EST",
+        "Date: Wed, 3x Dec 2026 20:56:39 GMT",
+        "Date: Wed, 30 12. 2026 20:56:39 GMT",
+        "Date: W3d, 30 Dec 2026 20:56:39 GMT",
+        "date: Wed, 30 Dec 2026 20:56:39 GMT",
+        "Past: Wed, 30 Dec 2026 20:56:39 GMT",
+    ] {
+        assert_eq!(undated(&answer(other)), answer(other));
+    }
+    let cut = "Date: Wed, 30"; // the end of a body
+    assert_eq!(undated(cut), cut);
 }
 
 /// What the server writes for `input`.
@@ -565,6 +596,7 @@ fn no_layer_can_panic_by_construction() {
         ("headers.rt", include_str!("headers.rt")),
         ("lib.rt", include_str!("lib.rt")),
         ("limit.rt", include_str!("limit.rt")),
+        ("security.rt", include_str!("security.rt")),
     ] {
         let found = no_panic::sites(source);
         assert!(found.is_empty(), "{file} can panic here: {found:?}");

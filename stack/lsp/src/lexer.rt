@@ -43,7 +43,7 @@ pub fn lex(text: &str) -> Lexed {
             at += c.len_utf8();
             continue;
         } else if text[at..].starts_with("//") {
-            let line = text[at..].lines().next().unwrap_or("");
+            let line = text[at..].split(['\r', '\n']).next().unwrap_or("");
             at += line.len();
             out.comments.push(start..at);
             if let Some(doc) = line.strip_prefix("///").filter(|d| !d.starts_with('/')) {
@@ -143,7 +143,8 @@ fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
     while at < bytes.len() {
         match bytes[at] {
             b'\\' if !raw => at += 2,
-            b'"' if bytes[at + 1..].iter().take(hashes).filter(|&&b| b == b'#').count() == hashes => {
+            // The first byte that is no `#` ends the look: the whole rest, for each quote, is quadratic.
+            b'"' if bytes.get(at + 1..at + 1 + hashes).is_some_and(|after| after.iter().all(|&b| b == b'#')) => {
                 return Some(at + 1 + hashes);
             }
             _ => at += 1,
@@ -158,7 +159,9 @@ fn quote(text: &str, start: usize) -> (usize, Kind) {
     let mut chars = rest.char_indices();
     match chars.next() {
         Some((_, '\\')) => {
-            let len = rest.char_indices().skip(2).find(|&(_, c)| c == '\'' || c == '\n');
+            // The quote in `\'` is escaped, but a line break immediately
+            // after the backslash still ends an unfinished literal.
+            let len = chars.find(|&(at, c)| matches!(c, '\r' | '\n') || (at != 1 && c == '\''));
             (len.map_or(text.len(), |(len, _)| start + 1 + len + 1), Kind::Literal)
         }
         Some((_, c)) if chars.next().is_some_and(|(_, next)| next == '\'') => {

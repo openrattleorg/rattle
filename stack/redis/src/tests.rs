@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::pool::{Pool, PoolError};
 use crate::resp::{command, Limits, Parser, Value};
 use crate::reuse::{self, PoolOptions, Why};
-use crate::{Config, Connection, Options};
+use crate::{Config, Connection, Options, Ttl};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread::JoinHandle;
@@ -1249,8 +1249,15 @@ fn the_reason_that_a_server_gave_before_it_closed_is_read_after_the_reset() {
     conn.wire.write(b"*", deadline).unwrap();
     std::thread::sleep(Duration::from_millis(50)); // the reset comes back
     assert_eq!(conn.wire.read_value(deadline), Ok(Value::Error("ERR max number of clients reached".to_string())));
-    // A write says that the connection is over, and not that a timeout was refused.
-    let Err(Error::Io(kind)) = conn.wire.write(b"*", deadline) else { panic!("the connection is over") };
+    // A write says that the connection is over, and not that a timeout was refused. On a Mac it can take a few.
+    let kind = loop {
+        match conn.wire.write(b"*", deadline) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            Err(Error::Io(kind)) => break kind,
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    assert!(std::time::Instant::now() < deadline, "the connection is over");
     assert_ne!(kind, std::io::ErrorKind::InvalidInput);
 }
 
@@ -1307,6 +1314,141 @@ fn a_refused_sign_in_keeps_the_code_and_not_the_servers_words() {
             fake.finish();
         }
     });
+}
+
+// ---- hashes, lists, sets and keys ----
+
+/// Reads one command, checks its words and sends the reply.
+fn exchange(p: &mut Peer, words: &[&str], reply: &[u8]) {
+    let expected: Vec<Vec<u8>> = words.iter().map(|w| w.as_bytes().to_vec()).collect();
+    assert_eq!(p.read_command(), expected);
+    p.send(reply);
+}
+
+#[test]
+fn hash_helpers_send_their_commands_and_read_their_replies() {
+    let fake = Fake::start(|p| {
+        exchange(p, &["HSET", "user", "name", "alice"], &integer(1));
+        exchange(p, &["HSET", "user", "name", "bob"], &integer(0));
+        exchange(p, &["HGET", "user", "name"], &bulk(b"bob"));
+        exchange(p, &["HGET", "user", "age"], &null_bulk());
+        exchange(p, &["HGETALL", "user"], &array(&[bulk(b"name"), bulk(b"bob"), bulk(b"city"), bulk(b"Lyon")]));
+        exchange(p, &["HGETALL", "nobody"], &array(&[]));
+        exchange(p, &["HDEL", "user", "name", "city"], &integer(2));
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    assert!(conn.hset("user", "name", b"alice").unwrap());
+    assert!(!conn.hset("user", "name", b"bob").unwrap());
+    assert_eq!(conn.hget("user", "name").unwrap(), Some(b"bob".to_vec()));
+    assert_eq!(conn.hget("user", "age").unwrap(), None);
+    assert_eq!(conn.hgetall("user").unwrap(), vec![
+        (b"name".to_vec(), b"bob".to_vec()),
+        (b"city".to_vec(), b"Lyon".to_vec()),
+    ]);
+    assert_eq!(conn.hgetall("nobody").unwrap(), Vec::new());
+    assert_eq!(conn.hdel("user", &["name", "city"]).unwrap(), 2);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn list_helpers_send_their_commands_and_read_their_replies() {
+    let fake = Fake::start(|p| {
+        exchange(p, &["RPUSH", "queue", "a"], &integer(1));
+        exchange(p, &["RPUSH", "queue", "bc"], &integer(2));
+        exchange(p, &["LPUSH", "queue", "z"], &integer(3));
+        exchange(p, &["LRANGE", "queue", "0", "-1"], &array(&[bulk(b"z"), bulk(b"a"), bulk(b"bc")]));
+        exchange(p, &["LPOP", "queue"], &bulk(b"z"));
+        exchange(p, &["RPOP", "queue"], &bulk(b"bc"));
+        exchange(p, &["LPOP", "empty"], &null_bulk());
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    assert_eq!(conn.rpush("queue", b"a").unwrap(), 1);
+    assert_eq!(conn.rpush("queue", b"bc").unwrap(), 2);
+    assert_eq!(conn.lpush("queue", &[b"z"]).unwrap(), 3);
+    assert_eq!(conn.lrange("queue", 0, -1).unwrap(), vec![b"z".to_vec(), b"a".to_vec(), b"bc".to_vec()]);
+    assert_eq!(conn.lpop("queue").unwrap(), Some(b"z".to_vec()));
+    assert_eq!(conn.rpop("queue").unwrap(), Some(b"bc".to_vec()));
+    assert_eq!(conn.lpop("empty").unwrap(), None);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn set_and_key_helpers_send_their_commands_and_read_their_replies() {
+    let fake = Fake::start(|p| {
+        exchange(p, &["SADD", "tags", "x"], &integer(1));
+        exchange(p, &["SADD", "tags", "y"], &integer(1));
+        exchange(p, &["SISMEMBER", "tags", "x"], &integer(1));
+        exchange(p, &["SMEMBERS", "tags"], &array(&[bulk(b"x"), bulk(b"y")]));
+        exchange(p, &["SREM", "tags", "x"], &integer(1));
+        exchange(p, &["EXISTS", "tags"], &integer(1));
+        exchange(p, &["EXISTS", "none"], &integer(0));
+        exchange(p, &["PTTL", "none"], &integer(-2));
+        exchange(p, &["PTTL", "tags"], &integer(-1));
+        exchange(p, &["PTTL", "session"], &integer(1500));
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    assert!(conn.sadd("tags", b"x").unwrap());
+    assert!(conn.sadd("tags", b"y").unwrap());
+    assert!(conn.sismember("tags", b"x").unwrap());
+    assert_eq!(conn.smembers("tags").unwrap(), vec![b"x".to_vec(), b"y".to_vec()]);
+    assert_eq!(conn.srem("tags", &[b"x"]).unwrap(), 1);
+    assert!(conn.exists("tags").unwrap());
+    assert!(!conn.exists("none").unwrap());
+    assert_eq!(conn.ttl("none").unwrap(), Ttl::Missing);
+    assert_eq!(conn.ttl("tags").unwrap(), Ttl::Persistent);
+    assert_eq!(conn.ttl("session").unwrap(), Ttl::Expires(Duration::from_millis(1500)));
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn resp3_maps_and_sets_are_read_by_the_helpers() {
+    let fake = Fake::start(|p| {
+        exchange(p, &["HELLO", "3"], b"%1\r\n$5\r\nproto\r\n:3\r\n");
+        exchange(p, &["HGETALL", "user"], b"%1\r\n$4\r\nname\r\n$3\r\nbob\r\n");
+        exchange(p, &["SMEMBERS", "tags"], b"~1\r\n$1\r\nx\r\n");
+        exchange(p, &["RPOP", "empty"], b"_\r\n");
+        assert!(p.closed());
+    });
+    let mut conn = Connection::connect(&fake.config().resp3(), &options()).unwrap();
+    assert_eq!(conn.hgetall("user").unwrap(), vec![(b"name".to_vec(), b"bob".to_vec())]);
+    assert_eq!(conn.smembers("tags").unwrap(), vec![b"x".to_vec()]);
+    assert_eq!(conn.rpop("empty").unwrap(), None);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn a_hash_reply_with_a_field_and_no_value_is_a_protocol_error() {
+    let fake = Fake::start(|p| {
+        exchange(p, &["HGETALL", "user"], &array(&[bulk(b"name")]));
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    let result = conn.hgetall("user");
+    assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    assert!(!conn.is_usable());
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn a_list_reply_with_a_null_element_is_a_protocol_error() {
+    let fake = Fake::start(|p| {
+        exchange(p, &["LRANGE", "queue", "0", "1"], &array(&[bulk(b"a"), null_bulk()]));
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    let result = conn.lrange("queue", 0, 1);
+    assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    assert!(!conn.is_usable());
+    drop(conn);
+    fake.finish();
 }
 
 #[test]

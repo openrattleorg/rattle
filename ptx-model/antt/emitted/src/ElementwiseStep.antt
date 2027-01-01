@@ -5,13 +5,14 @@ from PTXEmitted.ElementwiseState use
     Address, Expr, Registers, Word, World, address, eval-address, eval-expr, eval-word, get,
     get-set, in-range, materialize
 from PTXEmitted.ElementwiseState.Address use base, byte-index, element, local-cell, wide-index
-from PTXEmitted.ElementwiseState.Expr use input, sum
+from PTXEmitted.ElementwiseState.Expr use input, param, product, sum
 from PTXEmitted.ElementwiseState.Word use block-offset, length-word, linear-index, special
 from PTXEmitted.Emitted use Act, Instr, Special, Thread, exec, set, word64
 from PTXEmitted.Emitted.Act use load, next, store
 from PTXEmitted.Emitted.Instr use
-    add32, add64, add64Imm, addF32, braUnless, cvtU64U32, cvtaLocal, ld64, ldF32, ldParam32,
-    ldParam64, movSpecial, movValues, mulLo32, mulLo64Imm, ret, setpLt32, st64, stF32
+    add32, add64, add64Imm, addF32, bra, braUnless, cvtU64U32, cvtaLocal, ld64, ldF32, ldParam32,
+    ldParam64, ldParamF32, movSpecial, movValues, mulF32, mulLo32, mulLo64Imm, ret, setpLt32, st64,
+    stF32
 from PTXEmitted.Emitted.Special use ctaid, ntid, tid
 from PTXEmitted.Emitted.Wide use num
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
@@ -22,6 +23,7 @@ from std.Path use ap, refl, sym, ◌≡◌
 
 pub record Abi : Type 0 where
   pub pointer : ℕ → Bool
+  pub float : ℕ → Bool
   pub length-slot : ℕ
   pub private-bytes : ℕ
 
@@ -30,6 +32,7 @@ pub data Effect : Type 0 where
   read-cell : ℕ → Registers → Effect
   write-cell : ℕ → Expr → Effect
   branch : ℕ → Effect
+  jump : ℕ → Effect
   returned : Effect
 
 abbrev pub Concrete :
@@ -46,13 +49,15 @@ Concrete abi w pc s (write-cell slot expr) act =
 Concrete abi w pc s (branch target) act =
     let selected = cond (in-range abi.length-slot w.env) (pc + 1) target in
     act ≡ some (next (materialize abi.length-slot w selected false s))
+Concrete abi w pc s (jump target) act =
+    act ≡ some (next (materialize abi.length-slot w target false s))
 Concrete abi w pc s returned act = act ≡ some (next (materialize abi.length-slot w (pc + 1) true s))
 
 pub record Transfer (abi : Abi) (pc : ℕ) (s : Registers) (instr : Instr) : Type 1 where
   pub effect : Effect
   pub valid : (F : Type 0) (w : World F)
       → Concrete abi w pc s effect
-          (exec w.add abi.private-bytes w.env (materialize abi.length-slot w pc false s) instr)
+          (exec w.floats abi.private-bytes w.env (materialize abi.length-slot w pc false s) instr)
 
 abbrev word-is : (x : Option Word) (y : Word) → Option (x ≡ some y)
 word-is (some (special ctaid)) (special ctaid) = some refl
@@ -302,6 +307,19 @@ transfer abi pc s (addF32 d a b) = pbind (s.floats a) λ left lhs. pbind (s.floa
           rw (float-at w {s = s} {i = a} lhs, float-at w {s = s} {i = b} rhs)
             (ap (λ t. some (next t)) (float-update abi w (pc + 1) s d expr));
     })
+transfer abi pc s (mulF32 d a b) = pbind (s.floats a) λ left lhs. pbind (s.floats b) λ right rhs.
+    let expr = product left right in
+    some (record {
+      effect = plain (write-float s d expr);
+      valid = λ F w.
+          rw (float-at w {s = s} {i = a} lhs, float-at w {s = s} {i = b} rhs)
+            (ap (λ t. some (next t)) (float-update abi w (pc + 1) s d expr));
+    })
+transfer abi pc s (ldParamF32 d k) = bind (require (abi.float k)) λ _. some (record {
+  effect = plain (write-float s d (param k));
+  valid = λ F w. ap (λ t. some (next t)) (float-update abi w (pc + 1) s d (param k));
+})
+transfer abi pc s (bra target) = some (record { effect = jump target; valid = λ F w. refl })
 transfer abi pc s (stF32 a b) = bind (addr-element (s.addresses a)) λ (slot, element-at).
     pbind (s.floats b) λ expr source. some (record {
       effect = write-cell slot expr;

@@ -6,6 +6,7 @@
 //! `docs CRATE [OUT]`: writes the API pages of the crate in the folder
 //! CRATE to OUT (default `doc`) from its doc comments.
 
+use std::io::Write;
 use std::path::Path;
 
 const USAGE: &str = "usage: docs CRATE [OUT]   (OUT defaults to doc)";
@@ -14,24 +15,29 @@ fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let (dir, out) = match words.as_slice() {
         [flag] if flag == "-h" || flag == "--help" => {
-            println!("{USAGE}");
+            if let Err(error) = docs::run::print(&format!("{USAGE}\n"), &mut std::io::stdout().lock()) {
+                let _ = writeln!(std::io::stderr(), "docs: {error}");
+                std::process::exit(1);
+            }
             return;
         }
         [dir] if !dir.starts_with('-') => (dir.as_str(), "doc"),
         [dir, out] if !dir.starts_with('-') && !out.starts_with('-') => (dir.as_str(), out.as_str()),
         _ => {
-            eprintln!("docs: {USAGE}");
+            let _ = writeln!(std::io::stderr(), "docs: {USAGE}");
             std::process::exit(2);
         }
     };
     match docs::run::generate(Path::new(dir), Path::new(out)) {
         Ok(pages) => {
-            for page in pages {
-                println!("{out}/{page}");
+            let names: String = pages.iter().map(|page| format!("{out}/{page}\n")).collect();
+            if let Err(e) = docs::run::print(&names, &mut std::io::stdout().lock()) {
+                let _ = writeln!(std::io::stderr(), "docs: the pages are written, but their names are not: {e}");
+                std::process::exit(1);
             }
         }
         Err(e) => {
-            eprintln!("docs: {e}");
+            let _ = writeln!(std::io::stderr(), "docs: {e}");
             std::process::exit(1);
         }
     }
