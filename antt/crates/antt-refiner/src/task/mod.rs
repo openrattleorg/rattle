@@ -425,14 +425,22 @@ impl<'a> El<'a, '_> {
 }
 
 impl El<'_, '_> {
-    fn refuse_tactic_in_axiom(&self, cx: Cx, e: TmId, call: CallId) -> Res<()> {
-        if self.ambient(cx).in_axiom_statement
-            && self.tactic_of(call).is_some_and(|it| it.form != Form::Cap)
-        {
-            let tactic = Thing::Item(self.tree[call].tactic);
-            return Err(
-                antt_tree::finding::Scope::TacticInAxiomStatement { tactic }.at(self.tree.at(e))
-            );
+    fn refuse_tactic_in_axiom(&mut self, cx: Cx, e: TmId, call: CallId) -> Res<()> {
+        let Some((form, name)) = self.tactic_of(call).map(|it| (it.form, it.name.clone())) else {
+            return Ok(());
+        };
+        if form != Form::Cap {
+            if self.ambient(cx).in_axiom_statement {
+                let tactic = Thing::Item(self.tree[call].tactic);
+                return Err(antt_tree::finding::Scope::TacticInAxiomStatement { tactic }
+                    .at(self.tree.at(e)));
+            }
+            let kind = if form == Form::FirstOf {
+                antt_tree::made::ChoiceKind::HeuristicCutoff(name)
+            } else {
+                antt_tree::made::ChoiceKind::Tactic(name)
+            };
+            self.note_choice_sensitivity(cx, kind, self.tree.at(e));
         }
         Ok(())
     }

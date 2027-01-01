@@ -71,6 +71,10 @@ pub trait Looks {
     fn derived(&self, sort: Sort) -> Option<&Derived>;
     /// Whether this module is the one that declares the row's item, or below it.
     fn at_home(&self, g: Item) -> bool;
+    /// In-memory choice-sensitivity marks for a dependency (C116 Layer 3a, single-crate).
+    fn choice_marks(&self, _g: Item) -> crate::made::ChoiceMarks {
+        crate::made::ChoiceMarks::default()
+    }
     /// A look-up goes through the instances in scope, which the tree lists: at the group, or above its block number k.
     fn instances_are_read(&self, above_block: Option<u32>);
     /// Of each of these instances. It is no read of its own.

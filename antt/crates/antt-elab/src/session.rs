@@ -1517,6 +1517,8 @@ struct FunctionOutcome {
     determined: Vec<Option<crate::elab::determined::How>>,
     /// admitted by its signature under `--allow-holes`: its entry in [`crate::elab::Shared::assumed`]
     assumed: Option<AssumedEntry>,
+    /// In-memory C116 Layer 3a choice-sensitivity marks.
+    choice: antt_tree::made::ChoiceMarks,
 }
 
 /// What a `mutual` function block's task hands over per member: its
@@ -1537,6 +1539,8 @@ struct ElaboratedFunctionGroup<'g> {
     built: Built<Vec<MemberOut>>,
     /// what the kernel has already of each member
     admitted: Vec<KernelRef>,
+    /// In-memory C116 Layer 3a choice-sensitivity marks per member.
+    choices: Vec<antt_tree::made::ChoiceMarks>,
 }
 
 /// Which member of a `mutual` block of functions a thing belongs to.

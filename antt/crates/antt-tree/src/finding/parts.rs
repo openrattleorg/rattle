@@ -32,6 +32,18 @@ super::shapes! {
         Proofs,
     }
 
+    /// What caused a declaration's type or body to be marked choice-sensitive (C116 Layer 3a).
+    copy enum ChoiceCause {
+        /// a tactic call (excluding `cap`)
+        Tactic,
+        /// a heuristic choice (such as `first_of`)
+        HeuristicCutoff,
+        /// an `unfold … in` expression
+        UnfoldIn,
+        /// a synthesized instance lookup
+        InstanceLookup,
+    }
+
     /// A case of an `elim` on a variable.
     struct Case {
         /// the variable that the `elim` matches on

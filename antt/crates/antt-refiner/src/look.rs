@@ -590,6 +590,7 @@ impl El<'_, '_> {
         if self.ambient(cx).in_axiom_statement {
             return Err(ImplicitRequired::InstanceSearchInAxiomStatement { binder, head }.at(at));
         }
+        self.note_choice_sensitivity(cx, antt_tree::made::ChoiceKind::InstanceLookup, at);
         let by_result = false;
         let origin = BlankOrigin::Implicit {
             head,

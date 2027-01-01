@@ -221,6 +221,7 @@ fn probes_round_a_member(tree: &antt_tree::Tree) -> Vec<Span> {
 /// A run that the core has decided.
 struct Ran {
     rows: Vec<(KernelRef, crate::elab::decl::FormerSkeleton)>,
+    choices: Vec<antt_tree::made::ChoiceMarks>,
     derived: Vec<crate::elab::derived::SortDerived>,
     opened: Option<crate::scope::FieldsOpened>,
     /// where a bare hole was refused, since no type is known there
@@ -1527,10 +1528,23 @@ impl Elaborating {
             let former = (rows::old_telescope(it.telescope), determined);
             (rows::old_kernel(it.kernel), former)
         };
+        let mut choices = Vec::with_capacity(made.rows.len());
+        let rows = made
+            .rows
+            .into_iter()
+            .map(|it| {
+                choices.push(it.choice);
+                row(antt_tree::made::Declared {
+                    choice: antt_tree::made::ChoiceMarks::default(),
+                    ..it
+                })
+            })
+            .collect();
         Ran {
             no_type_at,
             hold_calls: probes(true).filter(|at| hold_calls.contains(at)).collect(),
-            rows: made.rows.into_iter().map(row).collect(),
+            rows,
+            choices,
             derived: made.derived.into_iter().map(rows::old_derived).collect(),
             opened: fields_opened(made.opened),
             door,
@@ -1644,6 +1658,12 @@ impl Elaborating {
         let (name, built, mut figs) = (group.declared_names()[0], ran.told, ran.figs);
         let none = (KernelRef::Unadmitted, Default::default());
         let row = ran.rows.into_iter().next().filter(|_| built.result.is_ok());
+        let choice = ran
+            .choices
+            .into_iter()
+            .next()
+            .filter(|_| built.result.is_ok())
+            .unwrap_or_default();
         let (mut kernel, (skeleton, determined)) = row.unwrap_or(none);
         let (text, axiom) = (tk.text(name).to_string(), group.sealing.axiom);
         let whole = built.goals.is_empty() && built.unsolved.is_empty();
@@ -1690,6 +1710,7 @@ impl Elaborating {
             skeleton,
             determined,
             assumed,
+            choice,
         }
     }
 
@@ -1882,6 +1903,7 @@ impl Elaborating {
             ScopedKind::Function { .. } if a_block => {
                 let specs = member_specs(&Vec::from_iter(members));
                 let (admitted, formers): (Vec<_>, Vec<_>) = ran.rows.into_iter().unzip();
+                let choices = ran.choices;
                 let out = |(skeleton, determined)| MemberOut {
                     skeleton,
                     determined,
@@ -1906,6 +1928,7 @@ impl Elaborating {
                     figs: ran.figs,
                     built,
                     admitted,
+                    choices,
                 };
                 self.finish_function_group(tk, scope, e, enter);
                 for (rep, it) in self.decls[from + 1..]

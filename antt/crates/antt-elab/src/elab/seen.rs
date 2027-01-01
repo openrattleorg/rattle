@@ -591,6 +591,17 @@ impl<'a> Seen<'a> {
         Row::of(row)
     }
 
+    /// In-memory C116 Layer 3a choice-sensitivity marks for `g`, guarded by its current kernel identity.
+    pub fn choice_marks(&self, g: GlobalId) -> antt_tree::made::ChoiceMarks {
+        let kernel = self.table.get(g).kernel;
+        self.table
+            .choice_marks
+            .get(&g)
+            .filter(|(k, _)| *k == kernel)
+            .map(|(_, marks)| marks.clone())
+            .unwrap_or_default()
+    }
+
     /// Keep a direct line after leaving anonymous blocks only if none of its
     /// arguments uses a parameter from the blocks just left.
     pub(crate) fn line_after_block(

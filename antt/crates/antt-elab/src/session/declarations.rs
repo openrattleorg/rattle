@@ -114,6 +114,7 @@ impl Elaborating {
             figs,
             mut built,
             admitted: by_the_core,
+            choices,
         } = e;
         let owners = Owners::of(&specs, tk);
         // (A refusal of the kernel's that stands in a limit's place was put there after the task, which had named the first member for the limit.)
@@ -274,9 +275,10 @@ impl Elaborating {
                     rep.note_each(with_what_is_shown(mine, &waiting, (&[], &[], None)));
                     reports.push(rep.settled());
                 }
+                let mut choices = choices.into_iter();
                 for (((name, ..), out), kref) in specs.iter().zip(outs).zip(by_the_core) {
                     let (table, kind) = (&mut self.table, GlobalKind::Def);
-                    enter(
+                    let g = enter(
                         scope,
                         table,
                         *name,
@@ -285,6 +287,14 @@ impl Elaborating {
                         out.skeleton,
                         out.determined,
                     );
+                    let choice = choices.next().unwrap_or_default();
+                    if choice.is_any() && kref != KernelRef::Unadmitted {
+                        #[expect(
+                            clippy::disallowed_fields,
+                            reason = "it writes the group's own entry, as the group is admitted"
+                        )]
+                        self.table.choice_marks.insert(g, (kref, choice));
+                    }
                 }
                 self.decls.extend(reports.into_iter().rev());
             }

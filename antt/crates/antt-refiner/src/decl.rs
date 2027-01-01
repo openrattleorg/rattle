@@ -16,7 +16,10 @@ use antt_tree::finding::{
     ExpectedFunctionType, ExpectedType, LevelOrigin, Mark as Marked, Meets, Meta, Scope, Thing,
     TypeMismatch, Unsolved,
 };
-use antt_tree::made::{Ask, Dead, Declared, Made, NoteKind, Phase, Role, Signature};
+use antt_tree::made::{
+    Ask, ChoiceKind, ChoiceMarks, ChoiceWitness, Dead, Declared, Made, NoteKind, Phase, Role,
+    Signature,
+};
 use antt_tree::rows::{self, How, Kernel};
 use antt_tree::syntax::{
     ArgLabel, ArgPat, Binder as Written, BinderKind, Clause, DeclId, DeclKind, List, Named, Origin,
@@ -45,6 +48,9 @@ pub struct State {
     /// the types of the functions whose bodies are read; whether all are statements, once that is asked
     pub typed: Vec<(Cx, Val)>,
     pub proves: Option<bool>,
+    /// Earliest direct choice-sensitivity trigger in the current signature or body (C116 Layer 3a).
+    pub type_choice: Option<ChoiceWitness>,
+    pub body_choice: Option<ChoiceWitness>,
 }
 
 /// The places of a declared telescope, as they are written.
@@ -185,7 +191,100 @@ impl El<'_, '_> {
             kernel,
             telescope: places.implicit.iter().map(each).collect(),
             determined: determined.to_vec(),
+            choice: ChoiceMarks::default(),
         }
+    }
+
+    /// Record the earliest direct choice-sensitivity trigger for the current declaration section (C116 Layer 3a).
+    pub fn note_choice_sensitivity(&mut self, cx: Cx, kind: ChoiceKind, place: Place) {
+        let in_type = self.ambient(cx).declared_type && !self.ambient(cx).in_where;
+        let slot = if in_type {
+            &mut self.decls.type_choice
+        } else {
+            &mut self.decls.body_choice
+        };
+        if slot.is_none() {
+            *slot = Some(ChoiceWitness {
+                kind,
+                place,
+                through: None,
+                from_body: !in_type,
+            });
+        }
+    }
+
+    fn snapshot_opened(&self) -> antt_values::hash::Map<u32, u64> {
+        self.m.times_opened().collect()
+    }
+
+    fn diff_opened(&self, before: &antt_values::hash::Map<u32, u64>) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (id, count) in self.m.times_opened() {
+            if count > before.get(&id).copied().unwrap_or(0) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    fn collect_term_defs(&self, root: Tm, out: &mut Vec<u32>) {
+        let mut seen = antt_values::hash::Set::default();
+        let mut stack = vec![root];
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if let Node::Def(d, _) = self.m.node(t) {
+                out.push(self.m.outer_id(d.0).1);
+            }
+            stack.extend_from_slice(self.m.terms.children(t));
+        }
+    }
+
+    /// Deterministic lookup of the lowest-id dependency whose `type_choice` mark is set.
+    fn propagate_type_choice_from_term(&self, root: Tm) -> Option<ChoiceWitness> {
+        let mut defs = Vec::new();
+        self.collect_term_defs(root, &mut defs);
+        defs.sort_unstable();
+        defs.dedup();
+        let mut items: Vec<_> = defs
+            .into_iter()
+            .filter_map(|id| self.looks.row_of(Kernel::Def(id)))
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        for item in items {
+            if let Some(mark) = self.looks.choice_marks(item).type_choice {
+                return Some(ChoiceWitness {
+                    kind: mark.kind,
+                    place: mark.place,
+                    through: Some(item),
+                    from_body: false,
+                });
+            }
+        }
+        None
+    }
+
+    /// Deterministic lookup of the lowest-id actually-unfolded dependency whose `body_choice` mark is set (§4.14).
+    fn propagate_body_choice_from_opened(&self, opened: &[u32]) -> Option<ChoiceWitness> {
+        let mut items: Vec<_> = opened
+            .iter()
+            .filter_map(|&id| self.looks.row_of(Kernel::Def(id)))
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        for item in items {
+            if let Some(mark) = self.looks.choice_marks(item).body_choice {
+                return Some(ChoiceWitness {
+                    kind: mark.kind,
+                    place: mark.place,
+                    through: Some(item),
+                    from_body: true,
+                });
+            }
+        }
+        None
     }
 
     /// A function's signature, in the context where it is declared.
@@ -273,7 +372,12 @@ impl El<'_, '_> {
         self.reads_a_statement(Some(&texts));
         self.lifts.for_a_twin = alone && self.may_have_a_twin(group);
         self.lifts.states = self.lifts.for_a_twin;
+        self.decls.type_choice = None;
+        self.decls.body_choice = None;
+        let opened_before_shared = self.snapshot_opened();
         let shared = self.shared()?;
+        let shared_type_choice = self.decls.type_choice.take();
+        let opened_in_shared = self.diff_opened(&opened_before_shared);
         if sealing.unfoldable && !sealing.opaque && sealing.unfolding.is_empty() {
             let (definition, at) = (Thing::Decl(group), self.tree[group].name.at);
             return Err(match alone {
@@ -284,11 +388,16 @@ impl El<'_, '_> {
         let guard = self.guard(sealing.unfolding)?;
         self.decls.line = guard.clone();
         *no_pattern = self.write_out_the_patterns().err();
-        let (own_text, mut read) = (self.mark(), Vec::new());
+        let (own_text, mut read, mut member_choices) = (self.mark(), Vec::new(), Vec::new());
         let shared_levels = own_text.levels;
         for &d in members {
             self.same_levels(shared.cx, d, members[0])?;
+            self.decls.type_choice = shared_type_choice.clone();
+            let opened_before_sig = self.snapshot_opened();
             read.push(self.signature(shared.cx, d)?);
+            let mut opened_in_sig = opened_in_shared.clone();
+            opened_in_sig.extend(self.diff_opened(&opened_before_sig));
+            member_choices.push((self.decls.type_choice.take(), opened_in_sig));
             if !alone {
                 self.horizon(mark, Ends::ForLater)?;
             }
@@ -348,7 +457,42 @@ impl El<'_, '_> {
             self.ask_dropped()?;
             self.check_forms()?;
         }
+        // Resolve Layer 3a type_choice marks (direct + referenced signature marks + actually unfolded body marks).
+        for ((it, row), (direct, opened_in_sig)) in all
+            .iter()
+            .zip(made.rows.iter_mut())
+            .zip(member_choices.iter())
+        {
+            let resolved = direct
+                .clone()
+                .or_else(|| self.propagate_type_choice_from_term(it.ty))
+                .or_else(|| self.propagate_body_choice_from_opened(opened_in_sig));
+            row.choice.type_choice = resolved;
+        }
         if sealing.axiom {
+            for (it, row) in all.iter().zip(made.rows.iter()) {
+                if let Some(witness) = &row.choice.type_choice {
+                    let dep = witness.through.map_or(Thing::Decl(it.d), Thing::Item);
+                    let cause = match &witness.kind {
+                        ChoiceKind::Tactic(_) => antt_tree::finding::parts::ChoiceCause::Tactic,
+                        ChoiceKind::HeuristicCutoff(_) => {
+                            antt_tree::finding::parts::ChoiceCause::HeuristicCutoff
+                        }
+                        ChoiceKind::UnfoldIn => antt_tree::finding::parts::ChoiceCause::UnfoldIn,
+                        ChoiceKind::InstanceLookup => {
+                            antt_tree::finding::parts::ChoiceCause::InstanceLookup
+                        }
+                    };
+                    let found = Scope::ChoiceSensitiveAxiomCone {
+                        axiom: Thing::Decl(it.d),
+                        dep,
+                        cause,
+                        from_body: witness.from_body,
+                    };
+                    made.signature = Signature::Rejected;
+                    return Err(found.at(self.tree[it.d].name.at));
+                }
+            }
             let put = self.by_signatures(Role::Declared, &all, made);
             return put.inspect_err(|_| made.signature = Signature::Rejected);
         }
@@ -358,6 +502,8 @@ impl El<'_, '_> {
         let top = self.unfolding(top, &guard);
         let (stands, cx) = (self.looks.mark(), self.under_guard(&shared, top, all[0].ty));
         let (mut bodies, owed) = (vec![None; all.len()], self.owed_so_far());
+        self.decls.body_choice = None;
+        let opened_before_body = self.snapshot_opened();
         self.phase(Phase::Terms);
         if !bodiless {
             self.m.hold_these_first();
@@ -439,7 +585,7 @@ impl El<'_, '_> {
         }
         let symbol = self.own_symbol(group, members, &guard)?;
         let (mut kernels, mut stand_for) = (Vec::new(), Vec::new());
-        for (it, body) in all.iter().zip(bodies) {
+        for (it, body) in all.iter().zip(bodies.iter().copied()) {
             let (kernel, stands_for) = match body {
                 Some(body) if !sealing.opaque && guard.is_empty() => {
                     self.put_plain(it, body, made.uses.as_deref())?
@@ -457,7 +603,17 @@ impl El<'_, '_> {
             self.in_phase(Phase::Confirmation, |el| el.check_clauses(cx, &stand_for))?;
         }
         self.check_forms()?;
-        (made.rows.iter_mut().zip(kernels)).for_each(|(row, kernel)| row.kernel = kernel);
+        let opened_in_body = self.diff_opened(&opened_before_body);
+        let direct_body_choice = self.decls.body_choice.take();
+        for ((row, body), kernel) in made.rows.iter_mut().zip(&bodies).zip(kernels) {
+            row.kernel = kernel;
+            if !bodiless {
+                row.choice.body_choice = direct_body_choice
+                    .clone()
+                    .or_else(|| body.and_then(|b| self.propagate_type_choice_from_term(b)))
+                    .or_else(|| self.propagate_body_choice_from_opened(&opened_in_body));
+            }
+        }
         Ok(())
     }
 

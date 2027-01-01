@@ -331,6 +331,10 @@ impl Looks for Host<'_> {
         &self.around
     }
 
+    fn choice_marks(&self, g: Item) -> antt_tree::made::ChoiceMarks {
+        self.seen(|seen| seen.choice_marks(GlobalId(g.0)))
+    }
+
     fn row(&self, g: Item) -> &Row {
         #[cfg(test)]
         self.a_tests_fault(&[FaultAt::Signature, FaultAt::Open]);

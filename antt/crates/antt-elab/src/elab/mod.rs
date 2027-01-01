@@ -798,6 +798,9 @@ pub struct Shared {
     /// with holes that stands in by its signature. Written where an axiom is admitted, and where a row that comes from the cache says that it
     /// is one ([`Global::axiom`])
     pub axioms: std::collections::BTreeSet<u32>,
+    /// In-memory choice-sensitivity marks for C116 Layer 3a (single-crate, transitional; Layer 3b moves these into `Global` + artifact envelope).
+    pub choice_marks:
+        std::collections::BTreeMap<GlobalId, (KernelRef, antt_tree::made::ChoiceMarks)>,
     /// §6.7's derived definitions, per SORT of each data declaration that qualified (by
     /// `(DataId.0, sort index)`; a mutual signature has one entry per sort)
     pub derived: std::collections::BTreeMap<(u32, u32), derived::SortDerived>,
@@ -1297,6 +1300,7 @@ impl Table {
                 _ => {}
             }
             all.promised -= usize::from(std::mem::take(&mut all.came[at]).promised);
+            all.choice_marks.remove(&g);
             if at < kept {
                 (all.rows[at], all.memo[at]) = (RowCell::new(), RowMemo::default());
                 emptied.push(Unfilled(g));

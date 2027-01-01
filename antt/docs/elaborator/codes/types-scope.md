@@ -47,6 +47,17 @@ How antt came by a line that imports.
 | `as-data` | `AsData` | it is a `use` line of the module that a host gives as data (`session::entry::UseLine`): it makes a row of the module's table, as a written one does | none |
 | `written` | `Written` | it is a `use` line that stands in a text, or a leaf of a `use` tree that a host gives with a term (`session::entry::GuestUse`) | none |
 
+## `ChoiceCause`
+
+What caused a declaration's type or body to be marked choice-sensitive (C116 Layer 3a).
+
+| Form | Variant | What it says | Fields |
+|---|---|---|---|
+| `heuristic-cutoff` | `HeuristicCutoff` | a heuristic choice (such as `first_of`) | none |
+| `instance-lookup` | `InstanceLookup` | a synthesized instance lookup | none |
+| `tactic` | `Tactic` | a tactic call (excluding `cap`) | none |
+| `unfold-in` | `UnfoldIn` | an `unfold … in` expression | none |
+
 ## `Clash`
 
 Two constructors that cannot be brought in under one name.
