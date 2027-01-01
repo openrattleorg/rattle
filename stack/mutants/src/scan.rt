@@ -104,9 +104,77 @@ struct SkipItem {
     mode: SkipMode,
     saw_brace: bool,
     body_brace: bool,
-    fn_angle: usize,
-    pending_contract_brace: bool,
+    fn_sig: FnSigTracker,
     target_pending: bool,
+}
+
+/// Result of feeding one token into [`FnSigTracker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FnSigEvent {
+    Continue,
+    OpenContract,
+    OpenBody,
+    Ended,
+}
+
+/// Tracks a function signature from `fn` through its name, generics, and contract clauses.
+#[derive(Clone, Copy, Debug)]
+struct FnSigTracker {
+    paren_base: usize,
+    bracket_base: usize,
+    angle_depth: usize,
+    expect_name: bool,
+    pending_contract_brace: bool,
+}
+
+impl FnSigTracker {
+    fn new(paren_base: usize, bracket_base: usize) -> Self {
+        Self {
+            paren_base,
+            bracket_base,
+            angle_depth: 0,
+            expect_name: true,
+            pending_contract_brace: false,
+        }
+    }
+
+    fn step(&mut self, tok: &Token, paren_depth: usize, bracket_depth: usize) -> FnSigEvent {
+        let at_base = paren_depth == self.paren_base && bracket_depth == self.bracket_base;
+        if self.expect_name {
+            self.expect_name = false;
+            return FnSigEvent::Continue;
+        }
+        if let TokKind::Ident(word) = &tok.kind {
+            if at_base && self.angle_depth == 0 && is_contract_keyword(word) {
+                self.pending_contract_brace = true;
+            }
+            return FnSigEvent::Continue;
+        }
+        match tok.kind {
+            TokKind::Lt if at_base => {
+                self.angle_depth += 1;
+                FnSigEvent::Continue
+            }
+            TokKind::Gt if at_base => {
+                self.angle_depth = self.angle_depth.saturating_sub(1);
+                FnSigEvent::Continue
+            }
+            TokKind::Shr if at_base => {
+                self.angle_depth = self.angle_depth.saturating_sub(2);
+                FnSigEvent::Continue
+            }
+            TokKind::LBrace => {
+                if self.pending_contract_brace || self.angle_depth > 0 || !at_base {
+                    self.pending_contract_brace = false;
+                    FnSigEvent::OpenContract
+                } else {
+                    FnSigEvent::OpenBody
+                }
+            }
+            TokKind::Semi if at_base && self.angle_depth == 0 => FnSigEvent::Ended,
+            _ => FnSigEvent::Continue,
+        }
+    }
 }
 
 /// Returns true when `ch` can start a Rust/Rattle identifier (including Unicode letters).
@@ -803,13 +871,8 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
     let mut frames: Vec<BraceFrame> = Vec::new();
     let mut skip_item: Option<SkipItem> = None;
     let mut pending_cfg_test = false;
-    let mut in_fn_sig = false;
-    let mut fn_sig_paren = 0usize;
-    let mut fn_sig_bracket = 0usize;
-    let mut fn_sig_angle = 0usize;
-    let mut pending_contract_brace = false;
+    let mut fn_sig: Option<FnSigTracker> = None;
     let mut pending_fn_name: Option<String> = None;
-    let mut expect_fn_name = false;
     let mut in_decl_header = false;
     let mut in_decl_semi = false;
     let mut decl_brace_base = 0usize;
@@ -854,7 +917,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
         let currently_skipped = skip_item.is_some()
             || top_skipped_mod
             || in_decl_semi
-            || in_fn_sig
+            || fn_sig.is_some()
             || in_decl_header
             || in_where
             || in_let_type
@@ -929,6 +992,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                         item.target_pending = false;
                         if word == "fn" {
                             item.mode = SkipMode::FnItem;
+                            item.fn_sig = FnSigTracker::new(sk.paren_base, sk.bracket_base);
                         } else if word == "let" || word == "use" || word == "type" || word == "static" {
                             item.mode = SkipMode::LetOrSemi;
                         } else if word == "const" {
@@ -945,38 +1009,35 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                     }
                 }
             } else if sk.mode == SkipMode::FnItem && at_base && !sk.body_brace {
-                if let TokKind::Ident(word) = &tok.kind {
-                    if sk.fn_angle == 0 && is_contract_keyword(word) {
-                        if let Some(item) = skip_item.as_mut() {
-                            item.pending_contract_brace = true;
+                let event = if let Some(item) = skip_item.as_mut() {
+                    item.fn_sig.step(tok, paren_depth, bracket_depth)
+                } else {
+                    FnSigEvent::Continue
+                };
+                if tok.kind == TokKind::LBrace {
+                    if let Some(item) = skip_item.as_mut() {
+                        if event == FnSigEvent::OpenBody {
+                            item.body_brace = true;
+                            item.saw_brace = true;
                         }
                     }
-                } else if sk.fn_angle == 0 && tok.kind == TokKind::Lt {
-                    if let Some(item) = skip_item.as_mut() {
-                        item.fn_angle += 1;
-                    }
-                } else if sk.fn_angle > 0 {
-                    if let Some(item) = skip_item.as_mut() {
-                        match tok.kind {
-                            TokKind::Lt => item.fn_angle += 1,
-                            TokKind::Gt => item.fn_angle = item.fn_angle.saturating_sub(1),
-                            TokKind::Shr => item.fn_angle = item.fn_angle.saturating_sub(2),
-                            _ => {}
-                        }
-                    }
+                    frames.push(BraceFrame {
+                        kind: BraceKind::DeclSkip,
+                        enclosing_fn: None,
+                        in_pattern: false,
+                        has_active_token: false,
+                        skipped_inner: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                    idx += 1;
+                    continue;
                 }
             }
             match tok.kind {
                 TokKind::LBrace => {
                     if let Some(item) = skip_item.as_mut() {
-                        if item.mode == SkipMode::FnItem && at_base {
-                            if item.pending_contract_brace || item.fn_angle > 0 {
-                                item.pending_contract_brace = false;
-                            } else {
-                                item.body_brace = true;
-                                item.saw_brace = true;
-                            }
-                        } else if item.mode != SkipMode::LetOrSemi && at_base {
+                        if item.mode != SkipMode::FnItem && item.mode != SkipMode::LetOrSemi && at_base {
                             item.saw_brace = true;
                         }
                     }
@@ -1111,8 +1172,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                         mode: SkipMode::FieldOrArm,
                         saw_brace: false,
                         body_brace: false,
-                        fn_angle: 0,
-                        pending_contract_brace: false,
+                        fn_sig: FnSigTracker::new(paren_depth, bracket_depth),
                         target_pending: false,
                     });
                     idx += 1;
@@ -1171,8 +1231,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                 mode: if is_field_or_arm { SkipMode::FieldOrArm } else { SkipMode::ItemOrStmt },
                 saw_brace: false,
                 body_brace: false,
-                fn_angle: 0,
-                pending_contract_brace: false,
+                fn_sig: FnSigTracker::new(paren_depth, bracket_depth),
                 target_pending: !is_field_or_arm,
             });
             continue;
@@ -1282,78 +1341,52 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
         }
 
         // Track `fn` signatures (including generics, const-generic braces, `where`, and contract clauses).
-        if in_fn_sig {
-            if expect_fn_name {
+        if let Some(sig) = fn_sig.as_mut() {
+            if sig.expect_name {
                 if let TokKind::Ident(name) = &tok.kind {
                     pending_fn_name = Some(name.clone());
                 }
-                expect_fn_name = false;
             }
-            if let TokKind::Ident(word) = &tok.kind {
-                if paren_depth == fn_sig_paren
-                    && bracket_depth == fn_sig_bracket
-                    && fn_sig_angle == 0
-                    && is_contract_keyword(word)
-                {
-                    pending_contract_brace = true;
-                }
-            }
+            let event = sig.step(tok, paren_depth, bracket_depth);
             match tok.kind {
                 TokKind::LParen => paren_depth += 1,
                 TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
                 TokKind::LBracket => bracket_depth += 1,
                 TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
-                TokKind::Lt if paren_depth == fn_sig_paren && bracket_depth == fn_sig_bracket => {
-                    fn_sig_angle += 1;
+                _ => {}
+            }
+            match event {
+                FnSigEvent::OpenContract => {
+                    frames.push(BraceFrame {
+                        kind: BraceKind::ContractSkip,
+                        enclosing_fn: None,
+                        in_pattern: false,
+                        has_active_token: false,
+                        skipped_inner: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
                 }
-                TokKind::Gt if paren_depth == fn_sig_paren && bracket_depth == fn_sig_bracket => {
-                    fn_sig_angle = fn_sig_angle.saturating_sub(1);
+                FnSigEvent::OpenBody => {
+                    fn_sig = None;
+                    at_stmt_or_item_start = true;
+                    let name = pending_fn_name.take();
+                    frames.push(BraceFrame {
+                        kind: BraceKind::FnBody,
+                        enclosing_fn: name,
+                        in_pattern: false,
+                        has_active_token: false,
+                        skipped_inner: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
                 }
-                TokKind::Shr if paren_depth == fn_sig_paren && bracket_depth == fn_sig_bracket => {
-                    fn_sig_angle = fn_sig_angle.saturating_sub(2);
-                }
-                TokKind::LBrace => {
-                    if pending_contract_brace
-                        || fn_sig_angle > 0
-                        || paren_depth != fn_sig_paren
-                        || bracket_depth != fn_sig_bracket
-                    {
-                        pending_contract_brace = false;
-                        frames.push(BraceFrame {
-                            kind: BraceKind::ContractSkip,
-                            enclosing_fn: None,
-                            in_pattern: false,
-                            has_active_token: false,
-                            skipped_inner: false,
-                            paren_base: paren_depth,
-                            bracket_base: bracket_depth,
-                        });
-                    } else {
-                        in_fn_sig = false;
-                        at_stmt_or_item_start = true;
-                        let name = pending_fn_name.take();
-                        frames.push(BraceFrame {
-                            kind: BraceKind::FnBody,
-                            enclosing_fn: name,
-                            in_pattern: false,
-                            has_active_token: false,
-                            skipped_inner: false,
-                            paren_base: paren_depth,
-                            bracket_base: bracket_depth,
-                        });
-                    }
-                }
-                TokKind::Semi
-                    if paren_depth == fn_sig_paren
-                        && bracket_depth == fn_sig_bracket
-                        && fn_sig_angle == 0 =>
-                {
-                    in_fn_sig = false;
-                    pending_contract_brace = false;
+                FnSigEvent::Ended => {
+                    fn_sig = None;
                     pending_fn_name = None;
                     at_stmt_or_item_start = true;
                 }
-                _ => {}
+                FnSigEvent::Continue => {}
             }
             idx += 1;
             continue;
@@ -1502,6 +1535,20 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
             continue;
         }
         if turbofish_depth > 0 {
+            if tok.kind == TokKind::LBrace {
+                // Keep const-generic braces out of angle-bracket tracking and all mutation families.
+                frames.push(BraceFrame {
+                    kind: BraceKind::ContractSkip,
+                    enclosing_fn: None,
+                    in_pattern: false,
+                    has_active_token: false,
+                    skipped_inner: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                });
+                idx += 1;
+                continue;
+            }
             match tok.kind {
                 TokKind::Lt => turbofish_depth += 1,
                 TokKind::Gt => turbofish_depth = turbofish_depth.saturating_sub(1),
@@ -1544,12 +1591,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                 idx += 1;
                 continue;
             } else if word == "fn" && matches!(next.map(|t| &t.kind), Some(TokKind::Ident(_))) {
-                in_fn_sig = true;
-                fn_sig_paren = paren_depth;
-                fn_sig_bracket = bracket_depth;
-                fn_sig_angle = 0;
-                pending_contract_brace = false;
-                expect_fn_name = true;
+                fn_sig = Some(FnSigTracker::new(paren_depth, bracket_depth));
                 at_stmt_or_item_start = false;
                 idx += 1;
                 continue;
@@ -1804,7 +1846,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
     let trailing_skipped = skip_item.is_some()
         || frames.iter().any(|f| f.skipped_inner)
         || in_decl_semi
-        || in_fn_sig
+        || fn_sig.is_some()
         || in_decl_header
         || in_where
         || in_let_type
