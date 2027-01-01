@@ -180,6 +180,11 @@ impl Context<'_> {
 
     // Runs
 
+    /// Returns the expressions stored at the positions covered by `run`, in order.
+    ///
+    /// The run must still be within the tree's expression list. It is a fixed range: if a later
+    /// fill moves its entries to the end, the old run still covers the old positions and does
+    /// not include the new additions.
     pub(crate) fn exprs(&self, run: Run) -> &[Expr]
         requires { HasRun self.now Column.exprs run }
         ensures { All (HasExpr self.now) result.now }
@@ -187,6 +192,10 @@ impl Context<'_> {
         &self.tree.exprs[run.start as usize..run.end as usize]
     }
 
+    /// Returns the types stored at the positions covered by `run`, in order.
+    ///
+    /// The run's `start` and `end` delimit the same positions in the tree's type list, so the
+    /// result always has `run.end - run.start` entries.
     pub(crate) fn types(&self, run: Run) -> &[Ty]
         requires { HasRun self.now Column.types run }
         ensures { HasTys self.now result.now × (run.start + length result.now ≡ run.end) }
@@ -194,6 +203,10 @@ impl Context<'_> {
         &self.tree.types[run.start as usize..run.end as usize]
     }
 
+    /// Returns the type at position `index` of `run`, where `index` is relative to `run.start`.
+    ///
+    /// The caller must pass an index within the run; unlike `types`, this avoids building the
+    /// slice when only one entry is needed.
     #[inline]
     pub(crate) fn type_in(&self, run: Run, index: usize) -> Ty
         requires { HasRun self.now Column.types run × (run.start + index < run.end) }
@@ -202,6 +215,10 @@ impl Context<'_> {
         self.tree.types[run.start as usize + index]
     }
 
+    /// Returns the struct fields stored at the positions covered by `run`, in order.
+    ///
+    /// Each entry pairs the field's index in the struct with the expression that supplies its
+    /// value.
     pub(crate) fn fields(&self, run: Run) -> &[(u32, Expr)]
         requires { HasRun self.now Column.fields run }
         ensures { All (HasField self.now) result.now }
@@ -209,6 +226,10 @@ impl Context<'_> {
         &self.tree.fields[run.start as usize..run.end as usize]
     }
 
+    /// Returns the statements stored at the positions covered by `run`, in order.
+    ///
+    /// The slice is in run order, not always source order: a destructuring assignment can add
+    /// a synthetic binding and assignments. Nested bodies are reached through their own runs.
     pub(crate) fn statements(&self, run: Run) -> &[Statement]
         requires { HasRun self.now Column.statements run }
         ensures { All (HasStatement self.now) result.now }
@@ -216,6 +237,11 @@ impl Context<'_> {
         &self.tree.statements[run.start as usize..run.end as usize]
     }
 
+    /// Returns the match arms stored at the positions covered by `run`, in order.
+    ///
+    /// The slice is in run order, not necessarily written order: the checker also adds
+    /// synthetic arms, for example when lowering a comparison. The patterns and bodies each
+    /// refer to other nodes by index.
     pub(crate) fn arms(&self, run: Run) -> &[Arm]
         requires { HasRun self.now Column.arms run }
         ensures { All (HasArm self.now) result.now }
@@ -223,6 +249,11 @@ impl Context<'_> {
         &self.tree.arms[run.start as usize..run.end as usize]
     }
 
+    /// Returns the named subpatterns stored at the positions covered by `run`, in order.
+    ///
+    /// Each entry pairs an index with a pattern. For a field or tuple pattern the index selects
+    /// a part of the value; for an `Or` pattern it identifies an alternative matching the whole
+    /// value. Closure parameter lists are stored in this column too.
     pub(crate) fn subpatterns(&self, run: Run) -> &[(u32, Pattern)]
         requires { HasRun self.now Column.subpatterns run }
         ensures { All (HasSubpattern self.now) result.now }
@@ -230,6 +261,11 @@ impl Context<'_> {
         &self.tree.subpatterns[run.start as usize..run.end as usize]
     }
 
+    /// Appends a slice of expressions to the tree and returns the run covering them.
+    ///
+    /// Each expression must already be valid in this context, since the run only records
+    /// positions in the tree's expression list. Use a `Filling` instead when expressions are
+    /// produced one at a time.
     pub(crate) fn add_exprs(&mut self, items: &[Expr]) -> Run
         requires { All (HasExpr self.old) items.now }
         ensures { Grows self.old self.new × HasRun self.new Column.exprs result }
@@ -237,6 +273,10 @@ impl Context<'_> {
         extend(&mut self.tree.exprs, items)
     }
 
+    /// Appends a slice of types to the tree and returns the run covering them.
+    ///
+    /// The run's `start` is the list length before appending, so its entries line up with
+    /// `items` by offset. Use a `Filling` instead when types are produced one at a time.
     pub(crate) fn add_types(&mut self, items: &[Ty]) -> Run
         requires { HasTys self.old items.now }
         ensures {
@@ -248,6 +288,10 @@ impl Context<'_> {
         extend(&mut self.tree.types, items)
     }
 
+    /// Appends a slice of struct fields to the tree and returns the run covering them.
+    ///
+    /// Each field pairs a struct field index with its value expression; both must already be
+    /// valid in this context. Use a `Filling` instead when fields are produced one at a time.
     pub(crate) fn add_fields(&mut self, items: &[(u32, Expr)]) -> Run
         requires { All (HasField self.old) items.now }
         ensures { Grows self.old self.new × HasRun self.new Column.fields result }

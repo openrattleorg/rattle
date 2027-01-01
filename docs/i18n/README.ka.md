@@ -1340,8 +1340,6 @@ Rattle ეფუძნება პროგრამირების ენ�
 
 მადლობა [GitHub](https://github.com)-ს, [CodeRabbit](https://www.coderabbit.ai)-სა და [Latchkey](https://latchkey.dev)-ს Open Rattle-ის მხარდაჭერისთვის.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## ლიცენზია
 
 Copyright 2026 Anthropic PBC

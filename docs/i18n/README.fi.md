@@ -1340,8 +1340,6 @@ Täydet luettelot: [Rattlen aiheeseen liittyvät työt](../../rattle/RELATED_WOR
 
 Kiitos [GitHubille](https://github.com), [CodeRabbitille](https://www.coderabbit.ai) ja [Latchkeylle](https://latchkey.dev) Open Rattlen tukemisesta.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Lisenssi
 
 Copyright 2026 Anthropic PBC

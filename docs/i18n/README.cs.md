@@ -1340,8 +1340,6 @@ Rattle staví na desetiletích práce komunity programovacích jazyků. Nejvíce
 
 Děkujeme [GitHubu](https://github.com), [CodeRabbit](https://www.coderabbit.ai) a [Latchkey](https://latchkey.dev) za podporu Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Licence
 
 Copyright 2026 Anthropic PBC

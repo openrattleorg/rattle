@@ -615,6 +615,8 @@ impl Items {
         }
     }
 
+    /// Adds a library to these items: its items stay in it, decoded only when one is
+    /// used. `add_library` calls this before it looks at the library's ids.
     fn list(&mut self, library: Arc<Library>)
         ensures { self.new.added ≡ self.old.added }
     {
@@ -623,6 +625,9 @@ impl Items {
         self.libraries.push(library);
     }
 
+    /// Records that `id` lives in a library at this index, so that it stays there and is
+    /// decoded only when used. The item must not be one of these already. `add_library`
+    /// and `add_again` call this for an id they do not hold yet.
     fn share(&mut self, id: ItemId, library: u32, index: u32)
         requires { item_at self.old id ≡ None }
         ensures { self.new.added ≡ self.old.added }
@@ -633,6 +638,8 @@ impl Items {
         self.shared.push((library, index));
     }
 
+    /// The index of `id` among the items added here, or none when it lives in a library.
+    /// The positions count through the shared items and then the added ones.
     fn index_if_added(&self, id: ItemId) -> Option<usize>
         ensures {
             IfSome result (λ index. position_of self.now id ≡ Some (length self.now.shared + index))
@@ -641,10 +648,14 @@ impl Items {
         self.position(id)?.checked_sub(self.shared.len())
     }
 
+    /// The language tag of the item with this id, or none when it has none or is no item.
+    /// `remove` clears the tag's slot with this.
     fn lang_of(&self, id: ItemId) -> Option<LangItem> {
         self.find(id)?.lang()
     }
 
+    /// The item that is the language item with this tag, or none when no item is.
+    /// `is_member` and the other lang checks ask this of a tag.
     pub fn lang(&self, lang: LangItem) -> Option<ItemId>
         ensures { result ≡ lang_id self.now lang }
     {
@@ -719,6 +730,8 @@ impl Items {
         self.is_member(LangItem::Drop, "drops_nothing", method)
     }
 
+    /// Whether `method` is the member with this name of the language item `of`. The
+    /// supplied-method checks ask this of each member they name.
     fn is_member(&self, of: LangItem, name: &str, method: ItemId) -> bool {
         matches!(self.lang(of), Some(id) if id.child(name) == method)
     }
@@ -810,6 +823,8 @@ impl Items {
     }
 }
 
+/// Whether the item is an impl that implements a trait, rather than an inherent one.
+/// `is_in_table` asks this of an owner.
 fn implements_a_trait(item: &Item) -> bool
     ensures { result ≡ elim item.now.kind [ ItemKind.Impl it ↦ is_some it.implements | _ ↦ false ] }
 {
@@ -819,6 +834,8 @@ fn implements_a_trait(item: &Item) -> bool
     }
 }
 
+/// The item at this index, or none past the end. The change notes read an item this way
+/// before they replace or pop it.
 #[inline]
 fn item_in(items: &[Item], index: usize) -> Option<&Item>
     ensures { option_copied result ≡ slice_get items.now index }

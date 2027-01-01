@@ -1340,8 +1340,6 @@ Ho an'ny lisitra feno, jereo ny [asa mifandraika amin'ny Rattle](../../rattle/RE
 
 Misaotra, [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) ary [Latchkey](https://latchkey.dev), nanohana ny Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Lisansa
 
 Copyright 2026 Anthropic PBC

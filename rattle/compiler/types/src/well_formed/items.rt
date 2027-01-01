@@ -303,6 +303,9 @@ fn implements(view: View<'_>, item: &Item, it: &Impl, header: Ty) -> bool
     false
 }
 
+/// Whether the impl gives every part of the declared trait: a type part passes on its
+/// own, a witness part needs a witness at its index, and a family part needs a hidden
+/// impl that fits, if the impl names one. `implements` asks this first.
 fn gives_parts(view: View<'_>, item: &Item, it: &Impl, declared: &Item) -> bool
     requires { item.now.kind ≡ ItemKind.Impl it.now }
     ensures {
@@ -321,6 +324,10 @@ fn gives_parts(view: View<'_>, item: &Item, it: &Impl, declared: &Item) -> bool
     true
 }
 
+/// Whether the impl gives one part of the trait: a type part passes; a witness part
+/// needs a witness at this index; a family part passes unless the impl's child of the
+/// family's name is an impl of the family, and then it must be a hidden impl of the
+/// impl and the trait.
 fn gives_part(
     view: View<'_>,
     item: &Item,
@@ -349,6 +356,8 @@ fn gives_part(
     }
 }
 
+/// Whether the impl lists a witness for the trait part at this index. `gives_part`
+/// asks this of a witness part.
 fn has_witness_for(witnesses: &[(u32, Ty)], index: usize) -> bool
     ensures { IsTrue result ↔ IsSome (find (λ it. eqb it.0 index) witnesses.now) }
 {
@@ -360,6 +369,10 @@ fn has_witness_for(witnesses: &[(u32, Ty)], index: usize) -> bool
     false
 }
 
+/// Whether the hidden impl has the outer impl's generics, and then the family's own:
+/// its first parameters ask as the outer impl's do, and the rest as the family's do
+/// after the trait's, with the lifetimes and parameters counting out the same on both
+/// sides. `gives_part` asks this of the impl the family part leads to.
 fn is_hidden_impl(
     view: View<'_>,
     outer: &Item,
@@ -406,6 +419,8 @@ fn is_inside_impl(view: View<'_>, hidden: &Item, header: Ty, family: &Item) -> b
     false
 }
 
+/// Whether every witness the impl lists shows the trait that the part at its index
+/// asks for. `implements` asks this after `gives_parts`.
 fn show_parts(view: View<'_>, item: &Item, id: ItemId, witnesses: &[(u32, Ty)]) -> bool
     requires { All (λ it. Has item.now.table it.1) witnesses.now }
     ensures {
@@ -438,6 +453,8 @@ pub fn fits_its_trait(view: View<'_>, item: &Item) -> bool
     true
 }
 
+/// Whether every member of the impl fits the trait it shows: `fits` asks this of each
+/// member. `fits_its_trait` asks this of the impl's members.
 fn all_fit(view: View<'_>, item: &Item, trait_id: ItemId, members: &[ItemId]) -> bool
     ensures {
         IsTrue result
@@ -457,6 +474,9 @@ fn all_fit(view: View<'_>, item: &Item, trait_id: ItemId, members: &[ItemId]) ->
     true
 }
 
+/// Whether one member of the impl fits the trait: when the trait declares a member of
+/// the same name, the member must override it, and a member the trait does not declare
+/// passes. `all_fit` asks this of each member.
 fn fits(view: View<'_>, item: &Item, trait_id: ItemId, own: ItemId) -> bool
     ensures {
         IsTrue result
@@ -475,6 +495,10 @@ fn fits(view: View<'_>, item: &Item, trait_id: ItemId, own: ItemId) -> bool
     }
 }
 
+/// Whether the member overrides the trait's method of its name: the member's generics
+/// start with the impl's, and after each one's inherited parameters the member's ask as
+/// the method's do, the counts matching. `fits` asks this of a member the trait
+/// declares.
 fn overrides(view: View<'_>, item: &Item, member: &Item, declared: &Item) -> bool
     ensures { IsTrue result ↔ Overrides (seen view) item.now member.now declared.now }
 {

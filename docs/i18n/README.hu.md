@@ -1340,8 +1340,6 @@ Teljes listák: [a Rattle kapcsolódó munkái](../../rattle/RELATED_WORK.md), [
 
 Köszönet a [GitHubnak](https://github.com), a [CodeRabbitnek](https://www.coderabbit.ai) és a [Latchkeynek](https://latchkey.dev) az Open Rattle támogatásáért.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Licenc
 
 Copyright 2026 Anthropic PBC

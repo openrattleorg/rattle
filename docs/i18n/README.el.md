@@ -1340,8 +1340,6 @@ pub fn at(&self, index: usize) -> &T
 
 Ευχαριστούμε τις [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) και [Latchkey](https://latchkey.dev) που στηρίζουν το Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Άδεια
 
 Copyright 2026 Anthropic PBC

@@ -688,6 +688,9 @@ fn py_str(s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The code point of a 2- to 4-byte UTF-8 sequence: the payload bits of the bytes, joined.
+/// The caller measures the width from the first byte, and file text is validated UTF-8 as
+/// it is read, so this checks nothing itself.
 fn decode_utf8(s: &[u8]) -> u32 {
     let first = s[0] as u32;
     if first < 0xe0 {
@@ -702,6 +705,8 @@ fn decode_utf8(s: &[u8]) -> u32 {
     }
 }
 
+/// Appends to `out` the escape Python's repr writes for a non-printable code point: `\x`
+/// with 2 hex digits, `\u` with 4, or `\U` with 8, chosen by the size of the code point.
 fn push_escape(out: &mut Vec<u8>, code: u32) {
     if code <= 0xff {
         out.extend_from_slice(b"\\x");
@@ -715,6 +720,9 @@ fn push_escape(out: &mut Vec<u8>, code: u32) {
     }
 }
 
+/// Appends to `out` the value of `code` as exactly `digits` lowercase hex digits, most
+/// significant first and zero-filled. Bits above the low `digits` * 4 are dropped, so the
+/// caller passes a width that fits: 2, 4 or 8 from `push_escape`.
 fn push_hex(out: &mut Vec<u8>, code: u32, digits: u32) {
     let mut shift = digits * 4;
     while shift > 0 {
@@ -723,6 +731,8 @@ fn push_hex(out: &mut Vec<u8>, code: u32, digits: u32) {
     }
 }
 
+/// A nibble as one lowercase hex digit byte: b'0' to b'9' below 10, and b'a' to b'f' for
+/// 10 and above. The caller passes a value below 16; there is no check here.
 fn hex_digit(v: u8) -> u8 {
     if v < 10 {
         b'0' + v
@@ -731,6 +741,9 @@ fn hex_digit(v: u8) -> u8 {
     }
 }
 
+/// Writes the value as Python's %r would: a Str through `py_str`, a Num through `decimal`,
+/// and a Tup in parentheses with `, ` between the items, and a trailing comma when it holds
+/// one item. The first difference message prints values this way.
 fn repr(v: &Value) -> Vec<u8> {
     match v {
         Value::Str(s) => py_str(s),
@@ -753,6 +766,10 @@ fn repr(v: &Value) -> Vec<u8> {
     }
 }
 
+/// The repr of `v` as text. `repr` only writes valid UTF-8: `py_str` ends the tool on text
+/// that is not, and every non-printable code point becomes an ASCII escape, so the error arm
+/// cannot happen. It would say what is wrong and exit, as the script does on a term that is
+/// not text.
 fn repr_text(v: &Value) -> String {
     match String::from_utf8(repr(v)) {
         Ok(s) => s,
@@ -760,8 +777,9 @@ fn repr_text(v: &Value) -> String {
     }
 }
 
-// The first difference as the script writes it: the path, then the two values as %r, or the two
-// lengths. None when the terms are the same.
+/// The first difference as the script writes it: the path, then the two values as %r, or the
+/// two lengths when two tuples differ in length. None when the terms are the same. The path
+/// names the place: `$` at the root, and `/index` at each step into a tuple.
 fn first_difference(a: &Value, b: &Value, path: &str) -> Option<String> {
     match (a, b) {
         (Value::Str(x), Value::Str(y)) => {
@@ -793,10 +811,11 @@ fn first_difference(a: &Value, b: &Value, path: &str) -> Option<String> {
     }
 }
 
+/// The next command-line argument, so that `main` reads its four in order. When there is
+/// none, says the usage and exits 1, where the script's `sys.argv[i]` ends in IndexError.
 fn next_arg(args: &mut env::ArgsOs) -> OsString {
     match args.next() {
         Some(arg) => arg,
-        // The script's sys.argv[i] ends in IndexError.
         None => malformed("usage: compare_terms THEIRS_FILE THEIRS_NAME MINE_FILE MINE_NAME"),
     }
 }

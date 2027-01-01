@@ -1342,8 +1342,6 @@ Rattle נבנית על עשרות שנות עבודה של קהילת שפות �
 
 תודה ל-[GitHub](https://github.com), ל-[CodeRabbit](https://www.coderabbit.ai) ול-[Latchkey](https://latchkey.dev) על התמיכה ב-Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## רישיון
 
 Copyright 2026 Anthropic PBC

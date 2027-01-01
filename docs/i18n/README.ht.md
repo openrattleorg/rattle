@@ -1340,8 +1340,6 @@ Pou lis konplè a, gade [travay Rattle ki gen rapò](../../rattle/RELATED_WORK.m
 
 Mèsi, [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) ak [Latchkey](https://latchkey.dev), dèske nou sipòte Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Lisans
 
 Copyright 2026 Anthropic PBC

@@ -1340,8 +1340,6 @@ Evit rolloù klok sellit ouzh [labourioù nes Rattle](../../rattle/RELATED_WORK.
 
 Trugarez da vezañ harpet Open Rattle, [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) ha [Latchkey](https://latchkey.dev).
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Lañvaz
 
 Copyright 2026 Anthropic PBC

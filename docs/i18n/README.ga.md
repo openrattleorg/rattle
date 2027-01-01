@@ -1340,8 +1340,6 @@ Le haghaidh na liostaí iomlána féach [saothar gaolmhar Rattle](../../rattle/R
 
 Go raibh maith agaibh, [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) agus [Latchkey](https://latchkey.dev), as tacú le Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Ceadúnas
 
 Copyright 2026 Anthropic PBC

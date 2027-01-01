@@ -4,18 +4,20 @@
 -- The functions of `std.List` that count, over the native numbers, with std's names and clauses, and their laws.
 -- Written by hand, after Rattle's lemmas on lists. The section "each function is std's" carries another
 -- lemma of std's across `from_ℕ`, as `carried` shows at the end.
-from Prim.Native.Nat use min, suc, suc-le-suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use max, min, suc, suc-le-suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use ltb
 from native.Bridge use from_ℕ, from_ℕ-to_ℕ, to_ℕ
 from native.Nat use
     add-suc, add-zero, le_of_suc-le-suc, le_refl, min-eq_left, min-zero, not-suc-le-zero, sub-zero,
-    suc-add, suc-min-suc, suc-ne-zero, suc-sub-suc, suc_inj, zero-add, zero-lt-suc, zero-min,
-    zero-sub
+    suc-add, suc-min-suc, suc-mul, suc-ne-zero, suc-sub-suc, suc_inj, zero-add, zero-lt-suc,
+    zero-min, zero-sub
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 use std.List as L
 from std.List use
     IsPrefix, List, Mem, Perm, [], cons≢nil, eq-or-mem_of_mem-cons, map, mem-append_left,
     mem-append_right, mem-cons_of_mem, mem-cons_self, not-mem-nil, reverse, reverse-cons,
     reverse_aux, zip_with, ◌++◌, ◌∷◌
-from std.Logic use ∥∥₁_map, ∥∥₁_prop, ◌↔◌, ◌≢◌
+from std.Logic use inl, inr, ∥∥₁_map, ∥∥₁_prop, ◌↔◌, ◌≢◌, ◌⊎◌
 use std.Logic.Or
 use std.Nat as M
 from std.Option use Option, none, some
@@ -484,6 +486,312 @@ length-zip_with f (x ∷ xs) [] = sym (min-zero (suc (length xs)))
 length-zip_with f (x ∷ xs) (y ∷ ys) =
     ap suc (length-zip_with f xs ys) ∙ sym (suc-min-suc (length xs) (length ys))
 
+-- ---- sums
+
+-- The sum of a list of native numbers, by its two clauses: it computes at `[]` and at `x ∷ xs`, so `omega` reads the sum
+-- of a list that is written out, and of what is left of a list that a loop walks. (`std.List.sum` takes its operation
+-- and unit and is shut.) The names are Lean's: sum_append, sum_replicate_nat, sum_reverse, sum_take_add_sum_drop,
+-- sum_take_succ, sum_eq_foldl, sum_le_card_nsmul.
+abbrev pub sum : List ℕ → ℕ
+sum [] = zero
+sum (x ∷ xs) = x + sum xs
+
+pub sum-append : (s t : List ℕ) → sum (s ++ t) ≡ sum s + sum t
+sum-append [] t = omega
+sum-append (x ∷ xs) t = omega (sum-append xs t)
+
+pub sum-replicate : (n a : ℕ) → sum (replicate n a) ≡ n * a
+unfolding replicate
+sum-replicate zero a = omega
+sum-replicate (suc n) a = omega (sum-replicate n a)
+
+pub sum-reverse : (l : List ℕ) → sum (reverse l) ≡ sum l
+sum-reverse [] = refl
+sum-reverse (x ∷ xs) = rw reverse-cons (omega (sum-append (reverse xs) [ x ], sum-reverse xs))
+
+-- a list's sum, cut in two at any index
+pub sum-take-add-sum-drop : (i : ℕ) (l : List ℕ) → sum (take i l) + sum (drop i l) ≡ sum l
+sum-take-add-sum-drop i l = sym (sum-append (take i l) (drop i l)) ∙ ap sum (take-append-drop i l)
+
+pub sum-take-le : (i : ℕ) (l : List ℕ) → sum (take i l) ≤ sum l
+sum-take-le i l = omega (sum-take-add-sum-drop i l)
+
+-- one more element: the step of a loop that adds up `l` by its index
+pub sum-take-suc :
+    (l : List ℕ) (j d : ℕ) → j < length l → sum (take (suc j) l) ≡ sum (take j l) + get_or l j d
+sum-take-suc l j d h = rw (take-suc l j d h) (omega (sum-append (take j l) [ get_or l j d ]))
+
+pub get_or-le-sum : (l : List ℕ) (i d : ℕ) → i < length l → get_or l i d ≤ sum l
+get_or-le-sum l i d h = omega (sum-take-suc l i d h, sum-take-le (suc i) l)
+
+-- a write: what the list held there goes, and what was written comes
+pub sum-set : (l : List ℕ) (i a d : ℕ) → i < length l → sum (set l i a) + get_or l i d ≡ sum l + a
+sum-set l i a d h = rw (set-eq-take-append-cons-drop l i a h) (
+    omega (sum-append (take i l) (a ∷ drop (suc i) l), sum-take-add-sum-drop i l,
+      ap sum (drop-eq-get_or-cons l i d h)))
+
+-- A bound on each element bounds the sum, which is what an addition that must not overflow asks for.
+pub sum-le-length-mul :
+    (l : List ℕ) (b : ℕ) → ((i : ℕ) → i < length l → get_or l i 0 ≤ b) → sum l ≤ length l * b
+sum-le-length-mul [] b h = omega
+sum-le-length-mul (x ∷ xs) b h = omega (h zero (zero-lt-suc (length xs)), suc-mul (length xs) b,
+    sum-le-length-mul xs b λ i p. h (suc i) (suc-le-suc p))
+
+-- `foldl ◌+◌` from any start, as a loop with a running total counts
+pub foldl-add-eq-add-sum : (start : ℕ) (l : List ℕ) → L.foldl ◌+◌ start l ≡ start + sum l
+foldl-add-eq-add-sum start [] = omega
+foldl-add-eq-add-sum start (x ∷ xs) = omega (foldl-add-eq-add-sum (start + x) xs)
+
+pub sum-eq-foldl : (l : List ℕ) → sum l ≡ L.foldl ◌+◌ 0 l
+sum-eq-foldl l = omega (foldl-add-eq-add-sum 0 l)
+
+-- The sum of what a function gives at each element, as the total size of a list of records. Its laws are `sum`'s,
+-- under the same names, and `sum_by-eq-sum-map` says that it is the `sum` of a `map`.
+mod _ {ℓ} {A : Type ℓ} (weight : A → ℕ) where
+  abbrev pub sum_by : List A → ℕ
+  sum_by [] = zero
+  sum_by (x ∷ xs) = weight x + sum_by xs
+
+  pub sum_by-eq-sum-map : (l : List A) → sum_by l ≡ sum (map weight l)
+  sum_by-eq-sum-map [] = refl
+  sum_by-eq-sum-map (x ∷ xs) = omega (sum_by-eq-sum-map xs)
+
+  pub sum_by-append : (s t : List A) → sum_by (s ++ t) ≡ sum_by s + sum_by t
+  sum_by-append [] t = omega
+  sum_by-append (x ∷ xs) t = omega (sum_by-append xs t)
+
+  pub sum_by-replicate : (n : ℕ) (a : A) → sum_by (replicate n a) ≡ n * weight a
+  unfolding replicate
+  sum_by-replicate zero a = omega
+  sum_by-replicate (suc n) a = omega (sum_by-replicate n a)
+
+  pub sum_by-reverse : (l : List A) → sum_by (reverse l) ≡ sum_by l
+  sum_by-reverse [] = refl
+  sum_by-reverse (x ∷ xs) =
+      rw reverse-cons (omega (sum_by-append (reverse xs) [ x ], sum_by-reverse xs))
+
+  pub sum_by-take-add-sum_by-drop :
+      (i : ℕ) (l : List A) → sum_by (take i l) + sum_by (drop i l) ≡ sum_by l
+  sum_by-take-add-sum_by-drop i l =
+      sym (sum_by-append (take i l) (drop i l)) ∙ ap sum_by (take-append-drop i l)
+
+  pub sum_by-take-le : (i : ℕ) (l : List A) → sum_by (take i l) ≤ sum_by l
+  sum_by-take-le i l = omega (sum_by-take-add-sum_by-drop i l)
+
+  pub sum_by-take-suc : (l : List A) (j : ℕ) (d : A)
+      → j < length l
+      → sum_by (take (suc j) l) ≡ sum_by (take j l) + weight (get_or l j d)
+  sum_by-take-suc l j d h =
+      rw (take-suc l j d h) (omega (sum_by-append (take j l) [ get_or l j d ]))
+
+  pub get_or-le-sum_by :
+      (l : List A) (i : ℕ) (d : A) → i < length l → weight (get_or l i d) ≤ sum_by l
+  get_or-le-sum_by l i d h = omega (sum_by-take-suc l i d h, sum_by-take-le (suc i) l)
+
+  pub sum_by-set : (l : List A) (i : ℕ) (a d : A)
+      → i < length l
+      → sum_by (set l i a) + weight (get_or l i d) ≡ sum_by l + weight a
+  sum_by-set l i a d h = rw (set-eq-take-append-cons-drop l i a h) (
+      omega (sum_by-append (take i l) (a ∷ drop (suc i) l), sum_by-take-add-sum_by-drop i l,
+        ap sum_by (drop-eq-get_or-cons l i d h)))
+
+  pub sum_by-le-length-mul : (l : List A) (d : A) (b : ℕ)
+      → ((i : ℕ) → i < length l → weight (get_or l i d) ≤ b)
+      → sum_by l ≤ length l * b
+  sum_by-le-length-mul [] d b h = omega
+  sum_by-le-length-mul (x ∷ xs) d b h = omega (h zero (zero-lt-suc (length xs)),
+      suc-mul (length xs) b, sum_by-le-length-mul xs d b λ i p. h (suc i) (suc-le-suc p))
+
+-- How many elements pass a test. It is `sum_by` of a weight that is 1 where the test passes, so each law of `sum_by`
+-- is one of `count_by` too, by `count_by-eq-sum_by`. (Lean's countP; its count is `count_by (eqb a)`.)
+mod _ {ℓ} {A : Type ℓ} (test : A → Bool) where
+  abbrev pub count_by : List A → ℕ
+  count_by [] = zero
+  count_by (x ∷ xs) = cond (test x) 1 0 + count_by xs
+
+  pub count_by-eq-sum_by : (l : List A) → count_by l ≡ sum_by (λ a. cond (test a) 1 0) l
+  count_by-eq-sum_by [] = refl
+  count_by-eq-sum_by (x ∷ xs) = omega (count_by-eq-sum_by xs)
+
+  pub count_by-append : (s t : List A) → count_by (s ++ t) ≡ count_by s + count_by t
+  count_by-append [] t = omega
+  count_by-append (x ∷ xs) t = omega (count_by-append xs t)
+
+  pub count_by-le-length : (l : List A) → count_by l ≤ length l
+  count_by-le-length [] = omega
+  count_by-le-length (x ∷ xs) = grind_qf (count_by-le-length xs)
+
+  pub count_by-replicate : (n : ℕ) (a : A) → count_by (replicate n a) ≡ cond (test a) n 0
+  unfolding replicate
+  count_by-replicate zero a = grind_qf
+  count_by-replicate (suc n) a = grind_qf (count_by-replicate n a)
+
+  pub count_by-reverse : (l : List A) → count_by (reverse l) ≡ count_by l
+  count_by-reverse [] = refl
+  count_by-reverse (x ∷ xs) =
+      rw reverse-cons (omega (count_by-append (reverse xs) [ x ], count_by-reverse xs))
+
+  pub count_by-take-add-count_by-drop :
+      (i : ℕ) (l : List A) → count_by (take i l) + count_by (drop i l) ≡ count_by l
+  count_by-take-add-count_by-drop i l =
+      sym (count_by-append (take i l) (drop i l)) ∙ ap count_by (take-append-drop i l)
+
+  pub count_by-take-le : (i : ℕ) (l : List A) → count_by (take i l) ≤ count_by l
+  count_by-take-le i l = omega (count_by-take-add-count_by-drop i l)
+
+  pub count_by-take-suc : (l : List A) (j : ℕ) (d : A)
+      → j < length l
+      → count_by (take (suc j) l) ≡ count_by (take j l) + cond (test (get_or l j d)) 1 0
+  count_by-take-suc l j d h =
+      rw (take-suc l j d h) (omega (count_by-append (take j l) [ get_or l j d ]))
+
+  -- an element that passes is counted
+  pub count_by-pos :
+      (l : List A) (i : ℕ) (d : A) → i < length l → test (get_or l i d) ≡ true → 0 < count_by l
+  count_by-pos l i d h passes =
+      grind_qf (count_by-take-suc l i d h, count_by-take-le (suc i) l, passes)
+
+-- ---- tests of every element
+
+-- Whether every element passes a test, and whether some element does, as booleans that a program computes. Each has
+-- its two clauses, a law for `++`, and its meaning at an index, in both directions. (Lean's all and any.)
+mod _ {ℓ} {A : Type ℓ} (test : A → Bool) where
+  abbrev pub all : List A → Bool
+  all [] = true
+  all (x ∷ xs) = test x && all xs
+
+  abbrev pub any : List A → Bool
+  any [] = false
+  any (x ∷ xs) = test x || any xs
+
+  pub all-append : (s t : List A) → all (s ++ t) ≡ (all s && all t)
+  all-append [] t = refl
+  all-append (x ∷ xs) t = grind_qf (all-append xs t)
+
+  pub any-append : (s t : List A) → any (s ++ t) ≡ (any s || any t)
+  any-append [] t = refl
+  any-append (x ∷ xs) t = grind_qf (any-append xs t)
+
+  -- what `all` says of each element, and what gives it
+  pub get_or_of_all :
+      (l : List A) (i : ℕ) (d : A) → all l ≡ true → i < length l → test (get_or l i d) ≡ true
+  get_or_of_all [] i d every h = absurd (not-suc-le-zero h)
+  get_or_of_all (x ∷ xs) zero d every h = grind_qf every
+  get_or_of_all (x ∷ xs) (suc i) d every h =
+      get_or_of_all xs i d (grind_qf every) (le_of_suc-le-suc h)
+
+  pub all_of_get_or :
+      (l : List A) (d : A) → ((i : ℕ) → i < length l → test (get_or l i d) ≡ true) → all l ≡ true
+  all_of_get_or [] d h = refl
+  all_of_get_or (x ∷ xs) d h =
+      grind_qf
+        (h zero (zero-lt-suc (length xs)), all_of_get_or xs d λ i p. h (suc i) (suc-le-suc p))
+
+  -- what gives `any`, and the element that `any` finds
+  pub any_of_get_or :
+      (l : List A) (i : ℕ) (d : A) → i < length l → test (get_or l i d) ≡ true → any l ≡ true
+  any_of_get_or [] i d h passes = absurd (not-suc-le-zero h)
+  any_of_get_or (x ∷ xs) zero d h passes = grind_qf passes
+  any_of_get_or (x ∷ xs) (suc i) d h passes =
+      grind_qf (any_of_get_or xs i d (le_of_suc-le-suc h) passes)
+
+  pub get_or_of_any :
+      (l : List A) (d : A) → any l ≡ true → (i : ℕ) × (i < length l) × (test (get_or l i d) ≡ true)
+  get_or_of_any [] d found = absurd (grind_qf found)
+  get_or_of_any (x ∷ xs) d found = first (test x) refl (get_or_of_any xs d)
+    where
+      first : (b : Bool)
+          → test x ≡ b
+          → (any xs ≡ true → (i : ℕ) × (i < length xs) × (test (get_or xs i d) ≡ true))
+          → (i : ℕ) × (i < length (x ∷ xs)) × (test (get_or (x ∷ xs) i d) ≡ true)
+      first true e rest = (zero, zero-lt-suc (length xs), e)
+      first false e rest =
+          let later = rest (grind_qf (found, e)) in (suc later.0, suc-le-suc later.1, later.2)
+
+  -- one more element
+  pub all-take-suc : (l : List A) (j : ℕ) (d : A)
+      → j < length l
+      → all (take (suc j) l) ≡ (all (take j l) && test (get_or l j d))
+  all-take-suc l j d h = rw (take-suc l j d h) (grind_qf (all-append (take j l) [ get_or l j d ]))
+
+  pub any-take-suc : (l : List A) (j : ℕ) (d : A)
+      → j < length l
+      → any (take (suc j) l) ≡ (any (take j l) || test (get_or l j d))
+  any-take-suc l j d h = rw (take-suc l j d h) (grind_qf (any-append (take j l) [ get_or l j d ]))
+
+  -- with `count_by`: all pass, or none does
+  pub count_by-eq-length_of_all : (l : List A) → all l ≡ true → count_by test l ≡ length l
+  count_by-eq-length_of_all [] every = refl
+  count_by-eq-length_of_all (x ∷ xs) every =
+      grind_qf (every, count_by-eq-length_of_all xs (grind_qf every))
+
+  pub count_by-eq-zero_of_not-any : (l : List A) → any l ≡ false → count_by test l ≡ 0
+  count_by-eq-zero_of_not-any [] fails = refl
+  count_by-eq-zero_of_not-any (x ∷ xs) fails =
+      grind_qf (fails, count_by-eq-zero_of_not-any xs (grind_qf fails))
+
+-- no element passes exactly when every element fails
+pub not-any-eq-all-not {ℓ} :
+    {A : Type ℓ} (test : A → Bool) (l : List A) → not (any test l) ≡ all (λ a. not (test a)) l
+not-any-eq-all-not test [] = refl
+not-any-eq-all-not test (x ∷ xs) = grind_qf (not-any-eq-all-not test xs)
+
+-- ---- the largest element
+
+-- The largest of a list of native numbers, and 0 of the empty list. No element is above it, it is the least such
+-- bound, and a list that is not empty holds it. (Lean's max?, with 0 for none.)
+abbrev pub max_of : List ℕ → ℕ
+max_of [] = zero
+max_of (x ∷ xs) = max x (max_of xs)
+
+pub max_of-append : (s t : List ℕ) → max_of (s ++ t) ≡ max (max_of s) (max_of t)
+max_of-append [] t = omega
+max_of-append (x ∷ xs) t = omega (max_of-append xs t)
+
+pub max_of-reverse : (l : List ℕ) → max_of (reverse l) ≡ max_of l
+max_of-reverse [] = refl
+max_of-reverse (x ∷ xs) =
+    rw reverse-cons (omega (max_of-append (reverse xs) [ x ], max_of-reverse xs))
+
+pub max_of-take-le : (i : ℕ) (l : List ℕ) → max_of (take i l) ≤ max_of l
+max_of-take-le i l = omega (max_of-append (take i l) (drop i l), ap max_of (take-append-drop i l))
+
+-- one more element: the step of a loop that keeps the largest so far
+pub max_of-take-suc : (l : List ℕ) (j d : ℕ)
+    → j < length l
+    → max_of (take (suc j) l) ≡ max (max_of (take j l)) (get_or l j d)
+max_of-take-suc l j d h = rw (take-suc l j d h) (omega (max_of-append (take j l) [ get_or l j d ]))
+
+pub get_or-le-max_of : (l : List ℕ) (i d : ℕ) → i < length l → get_or l i d ≤ max_of l
+get_or-le-max_of l i d h = omega (max_of-take-suc l i d h, max_of-take-le (suc i) l)
+
+-- it is the least bound
+pub max_of-le : (l : List ℕ) (b : ℕ) → ((i : ℕ) → i < length l → get_or l i 0 ≤ b) → max_of l ≤ b
+max_of-le [] b h = omega
+max_of-le (x ∷ xs) b h =
+    omega (h zero (zero-lt-suc (length xs)), max_of-le xs b λ i p. h (suc i) (suc-le-suc p))
+
+-- a list that is not empty holds its largest element
+pub get_or_of_max_of :
+    (l : List ℕ) (d : ℕ) → 0 < length l → (i : ℕ) × (i < length l) × (get_or l i d ≡ max_of l)
+get_or_of_max_of [] d h = absurd (not-suc-le-zero h)
+get_or_of_max_of [ x ] d h = (zero, h, omega)
+get_or_of_max_of (x ∷ y ∷ ys) d h =
+    let later = get_or_of_max_of (y ∷ ys) d (zero-lt-suc (length ys)) in
+    let cases : (max_of (y ∷ ys) ≤ x) ⊎ (x < max_of (y ∷ ys)) = omega in
+    elim cases [
+      | inl first ↦ (zero, h, omega first)
+      | inr rest ↦ (suc later.0, suc-le-suc later.1, omega (later.2, rest))
+    ]
+
+-- with `sum`
+pub max_of-le-sum : (l : List ℕ) → max_of l ≤ sum l
+max_of-le-sum [] = omega
+max_of-le-sum (x ∷ xs) = omega (max_of-le-sum xs)
+
+pub sum-le-length-mul-max_of : (l : List ℕ) → sum l ≤ length l * max_of l
+sum-le-length-mul-max_of l = sum-le-length-mul l (max_of l) λ i p. get_or-le-max_of l i 0 p
+
 -- for `simp`, `omega` and `grind`: the length of what each function returns
 pub ruleset lengths = (length-append, length-take, length-drop, length-set, length-replicate,
     length-reverse, length-map, length-zip_with)
@@ -494,7 +802,11 @@ pub ruleset elements = (get_or-append, get_or-append_right, get_or-take, get_or-
     get_or-set_same, get_or-set-ne, get_or-replicate, get_or-reverse, get_or-map_same,
     get_or-eq_default, get_elem?-eq-none)
 
--- The two sets in use, and a lemma of std's carried over.
+-- for `simp`, `omega` and `grind`: the sum of what each function returns
+pub ruleset sums = (sum-append, sum-replicate, sum-reverse, sum_by-append, sum_by-replicate,
+    sum_by-reverse, count_by-append, count_by-reverse)
+
+-- The three sets in use, and a lemma of std's carried over.
 
 a_slice : (l : List ℕ) (at n : ℕ) → at + n ≤ length l → length (take n (drop at l)) ≡ n
 a_slice l at n h = omega lengths
@@ -509,6 +821,49 @@ a_slice_of_a_slice : (l : List ℕ) (a n b m : ℕ)
     → b + m ≤ n
     → take m (drop b (take n (drop a l))) ≡ take m (drop (a + b) l)
 a_slice_of_a_slice l a n b m h = ext_get_or 0 _ _ (omega lengths) λ i p. grind (lengths, elements)
+
+a_sum_after_a_push : (l : List ℕ) (x : ℕ) → sum (l ++ [ x ]) ≡ sum l + x
+a_sum_after_a_push l x = omega sums
+
+-- A loop over `l` by index keeps `total ≡ sum (take i l)`, and one step keeps it.
+a_step_of_a_sum : (l : List ℕ) (i total : ℕ)
+    → i < length l
+    → total ≡ sum (take i l)
+    → total + get_or l i 0 ≡ sum (take (suc i) l)
+a_step_of_a_sum l i total inside so_far = omega (sum-take-suc l i 0 inside)
+
+-- With every byte below 256, a sum of fewer than 2 ^ 24 of them fits in 32 bits.
+a_sum_of_bytes_fits : (l : List ℕ)
+    → length l < 2 ^ 24
+    → ((i : ℕ) → i < length l → get_or l i 0 ≤ 255)
+    → sum l < 2 ^ 32
+a_sum_of_bytes_fits l short small = omega (sum-le-length-mul l 255 small)
+
+-- The sizes of some pieces add up as the pieces are pushed.
+a_size_after_a_push : (size : List ℕ → ℕ) (pieces : List (List ℕ)) (piece : List ℕ)
+    → sum_by size (pieces ++ [ piece ]) ≡ sum_by size pieces + size piece
+a_size_after_a_push size pieces piece = omega sums
+
+-- A loop that counts the elements below a limit never counts more than it has seen.
+a_count_is_within : (limit : ℕ) (l : List ℕ) (i : ℕ) → count_by (λ x. ltb x limit) (take i l) ≤ i
+a_count_is_within limit l i =
+    omega (count_by-le-length (λ x. ltb x limit) (take i l), length-take i l)
+
+-- A loop that has found every element so far below a limit, and finds the next one so, keeps that.
+a_step_of_an_all : (limit : ℕ) (l : List ℕ) (i : ℕ)
+    → i < length l
+    → all (λ x. ltb x limit) (take i l) ≡ true
+    → get_or l i 0 < limit
+    → all (λ x. ltb x limit) (take (suc i) l) ≡ true
+a_step_of_an_all limit l i inside so_far small =
+    grind (all-take-suc (λ x. ltb x limit) l i 0 inside, so_far, small)
+
+-- A loop that keeps the largest so far, `best ≡ max_of (take i l)`, and one step of it.
+a_step_of_a_max : (l : List ℕ) (i best : ℕ)
+    → i < length l
+    → best ≡ max_of (take i l)
+    → max best (get_or l i 0) ≡ max_of (take (suc i) l)
+a_step_of_a_max l i best inside so_far = omega (max_of-take-suc l i 0 inside)
 
 carried : (n : ℕ) (l : List ℕ) → IsPrefix (take n l) l
 carried n l = rw (← from_ℕ-to_ℕ n, take-from_ℕ) (L.take-prefix (to_ℕ n) l)

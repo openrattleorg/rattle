@@ -1,0 +1,43 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `Rc::new_cyclic` and `Arc::new_cyclic` build a value that can hold a weak pointer to itself.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+#[derive(Drop)]
+struct RcNode {
+    value: u32,
+    was_none: bool,
+    self_weak: std::rc::Weak<RcNode>,
+}
+
+#[derive(Drop)]
+struct ArcNode {
+    value: u32,
+    was_none: bool,
+    self_weak: std::sync::Weak<ArcNode>,
+}
+
+fn rc_works() -> bool {
+    let rc = Rc::new_cyclic(|weak| {
+        let was_none = weak.upgrade().is_none();
+        RcNode { value: 7, was_none, self_weak: weak.clone() }
+    });
+    let Some(back) = rc.self_weak.upgrade() else { return false; };
+    rc.was_none && rc.value == 7 && back.value == 7 && Rc::ptr_eq(&rc, &back)
+}
+
+fn arc_works() -> bool {
+    let arc = Arc::new_cyclic(|weak| {
+        let was_none = weak.upgrade().is_none();
+        ArcNode { value: 11, was_none, self_weak: weak.clone() }
+    });
+    let Some(back) = arc.self_weak.upgrade() else { return false; };
+    arc.was_none && arc.value == 11 && back.value == 11 && Arc::ptr_eq(&arc, &back)
+}
+
+fn main() -> u8 {
+    if rc_works() && arc_works() { 0 } else { 1 }
+}

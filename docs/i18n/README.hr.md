@@ -1340,8 +1340,6 @@ Pogledajte [srodne radove Rattlea](../../rattle/RELATED_WORK.md), [izvore AnTT-a
 
 Hvala [GitHubu](https://github.com), [CodeRabbitu](https://www.coderabbit.ai) i [Latchkeyu](https://latchkey.dev) na podršci projektu Open Rattle.
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## Licenca
 
 Copyright 2026 Anthropic PBC

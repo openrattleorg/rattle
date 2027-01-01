@@ -1340,8 +1340,6 @@ Rattle ਪ੍ਰੋਗਰਾਮਿੰਗ ਭਾਸ਼ਾ ਭਾਈਚਾਰੇ �
 
 Open Rattle ਦੇ ਸਹਿਯੋਗ ਲਈ [GitHub](https://github.com), [CodeRabbit](https://www.coderabbit.ai) ਅਤੇ [Latchkey](https://latchkey.dev) ਦਾ ਧੰਨਵਾਦ।
 
-<a href="https://latchkey.dev/open-source?utm_source=oss-badge"><img src="https://raw.githubusercontent.com/latchkey-dev/badges/main/latchkey-open-source-badge.png" alt="Latchkey Open Source Program" height="28"></a>
-
 ## ਲਾਇਸੰਸ
 
 Copyright 2026 Anthropic PBC
