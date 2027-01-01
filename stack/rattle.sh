@@ -4,7 +4,7 @@
 #
 # rattle.sh PACKAGE [CRATE...]: builds the crates of stack/ with the Rattle compiler, and runs their tests.
 #
-# test.sh calls it with the compiler of compiler.sh. The stack is written in Rattle's Rust dialect (its .rs files), and
+# test.sh calls it with the compiler of compiler.sh. The stack is written in Rattle's Rust dialect, and
 # no other compiler builds it.
 #
 # PACKAGE is a folder with rattle (the compiler) and std/ (the standard library, built: core.rti,
@@ -41,14 +41,20 @@ cd "$(dirname "$0")"
 # ---- what does not pass yet: "crate|reason" or "crate::path::of::the_test|reason" ----------------------
 
 # Left out, and not in the lists below: a test or module under `#[cfg(panic = "unwind")]` is in no build, since Rattle's
-# `panic` is "abort". The script does not check this list; whoever makes one of them work deletes its attribute and its
-# line here.
+# `panic` is "abort". .github/scripts/source_language.py holds the crates of this list to the attributes in the sources, both
+# ways, and lets no crate get more of them; whoever makes one of these work deletes its attribute and its line here.
+#   client: tests::tls and tests::client_auth, the whole modules
+#       (they start openssl with std::process::Child, which Rattle's std does not have)
 #   server: tests::h2::a_connection_that_waits_for_window_holds_no_more_for_what_the_client_goes_on_to_send
 #       (its counting allocator needs std::alloc::GlobalAlloc, which Rattle's std does not have)
 #   ui-state: tests::mapped, the whole module
 #       (its signals have the type `Mapped<User, str>`, and Rattle refuses `str` as a type argument there)
 #   rpc: form::tests::a_form_with_a_file_reaches_the_function_the_same_with_or_without_a_script
 #       (runs node with std::process::Command, which Rattle's std does not have)
+#   tls: connection_openssl and client_openssl, the whole modules
+#       (they start openssl with std::process::Child, which Rattle's std does not have)
+#   ui: tests::registry, the three tests of a link that leads outside
+#       (they make a folder link, on Windows with std::process::Command, which Rattle's std does not have)
 
 # The library does not build. Its dependents are not built either, and are not listed.
 KNOWN_LIBRARY=(
@@ -58,18 +64,16 @@ KNOWN_LIBRARY=(
 # The library builds, but its tests do not.
 KNOWN_TESTS_DO_NOT_BUILD=(
   "https|they talk to openssl through the pipes of std::process::Child, which Rattle's std does not have"
-  "gpu|it calls the driver's functions, and Rattle links a call of foreign code only into a program with an --image"
 )
 
 # The library builds, but its program does not.
-KNOWN_PROGRAM=(
-  "gpu|it calls the driver's functions, and Rattle links a call of foreign code only into a program with an --image"
-)
+KNOWN_PROGRAM=()
 
 # The test builds and runs, and fails.
 KNOWN_TEST_FAILS=(
   "notes::tests::with_tls_the_same_routes_are_served_over_https_and_without_it_over_http|starts openssl, and Rattle's std starts no program yet"
   "notes::tests::over_tls_the_limits_on_sign_in_attempts_hold_as_they_do_over_http|starts openssl, and Rattle's std starts no program yet"
+  "load::tests::a_worker_that_panics_ends_the_run_and_is_counted|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "jobs::tests::a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "log::tests::a_writer_that_panics_is_a_lost_line_and_the_sink_goes_on|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "log::tests::a_5xx_is_an_error_line_and_a_panic_is_500_and_goes_on_to_the_server|a panic aborts the process under Rattle, so catch_unwind catches nothing"
@@ -81,6 +85,8 @@ KNOWN_TEST_FAILS=(
   "server::tests::a_failure_in_the_first_piece_gives_a_clean_500_not_a_cut_200|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::switch::a_101_hands_the_socket_over_with_the_bytes_read_past_the_request|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "ui_live::tests::a_handler_that_panics_ends_only_its_session|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "ui_state::tests::components::after_a_caught_panic_the_tree_renders_again_with_its_state|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "ui_live::tests::a_state_that_panics_while_it_is_dropped_ends_no_other_connection|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "metrics::tests::a_check_that_panics_fails_alone_and_runs_again_next_time|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "metrics::tests::requests_are_counted_and_timed_by_method_route_pattern_and_status|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "client::pool::tests::a_poisoned_idle_lock_is_recovered|a panic aborts the process under Rattle, so catch_unwind catches nothing"
@@ -97,11 +103,13 @@ KNOWN_TEST_FAILS=(
   "server::tests::asynch::a_head_request_gets_no_body_after_a_panicking_handler|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::asynch::a_101_hands_the_socket_over_and_a_switch_that_cannot_be_served_is_refused|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "server::tests::transport::a_connection_that_fails_to_set_up_is_closed_unanswered_counted_and_leaves_its_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "ui_desktop::tests::an_app_that_panics_leaves_the_previous_window_and_environment_in_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "ui_desktop::tests::tasks::work_that_panics_is_an_answer|a panic aborts the process under Rattle, so catch_unwind catches nothing"
   "app::tests::a_packaged_app_has_the_program_its_icon_and_its_files|it starts a process, which Rattle's std does not do yet"
+  "app::tests::an_edited_sheet_or_page_shows_whatever_its_name_and_however_it_is_loaded|it starts a process, which Rattle's std does not do yet"
   "app::tests::bash_completes_commands_options_folders_and_shells|it starts a process, which Rattle's std does not do yet"
   "app::tests::deb::dpkg_reads_the_package_and_its_program_runs|it starts a process, which Rattle's std does not do yet"
-  "app::tests::rpm::rpm_reads_the_package|it starts a process, which Rattle's std does not do yet"
+  "ui_pwa::tests::a_page_asked_for_by_its_folder_or_with_a_query_is_the_kept_one|it starts a process, which Rattle's std does not do yet"
   "docs::tests::a_search_finds_names_the_best_match_first|it starts a process, which Rattle's std does not do yet"
   "bindgen::tests::the_c_compiler_agrees_with_every_layout_and_constant|it starts a process, which Rattle's std does not do yet"
   "bindgen::tests::an_array_without_a_length_has_its_place_and_its_element_checked|it starts a process, which Rattle's std does not do yet"
@@ -115,6 +123,11 @@ KNOWN_TEST_FAILS=(
   "serverless::tests::edge::the_node_function_starts_the_program_and_never_lets_a_failed_event_go_on|it starts a process, which Rattle's std does not do yet"
   "ui_state::tests::selector::selecting_among_ten_thousand_rows_rerenders_only_the_two_that_change|a component that two functions render has two ids under Rattle, one for each (#1165)"
 )
+# This test returns successfully when rpm is absent, and needs this exception
+# only where it can start rpm and Rattle's std cannot start the process.
+if [ -e /usr/bin/rpm ]; then
+  KNOWN_TEST_FAILS+=("app::tests::rpm::rpm_reads_the_package|it starts a process, which Rattle's std does not do yet")
+fi
 # ---------------------------------------------------------------------------------------------------------
 
 # folder:crate_name:dependencies (comma separated crate names), in build order: the list of test.sh
@@ -224,8 +237,18 @@ link_program() {
   done
   "$rattle" interface "${common[@]}" --output "$into/$name.rti" --codegen-output "$into/$name.rtc" "${opts[@]}" "$root" &&
   "$rattle" bodies "${common[@]}" --output "$into/$name.rtb" --export-output "$into/$name.rtg" "${opts[@]}" "$root" &&
-  "$rattle" object "${common[@]}" --output "$into/$name.rto" "$into/$name.rtb" "${exports[@]}" &&
-  "$rattle" link --unproved "${common[@]}" --output "$into/$name" "${objects[@]}" "$into/$name.rto"
+  "$rattle" object "${common[@]}" --output "$into/$name.rto" "$into/$name.rtb" "${exports[@]}" || return
+  objects+=("$into/$name.rto")
+  # Programs using cpu, gpu, vulkan, foreign_gtk or linux need a host image, for dlopen, dlsym and indirect calls of what
+  # they open, and for the C library's calls that linux makes.
+  local image=()
+  if [[ "$seen " == *" cpu "* || "$seen " == *" gpu "* || "$seen " == *" vulkan "* || "$seen " == *" foreign_gtk "* ||
+        "$seen " == *" linux "* ]]; then
+    "$rattle" imports "${common[@]}" --output "$into/$name.o" "${objects[@]}" || return
+    "${CC:-cc}" "$into/$name.o" -pthread -ldl -o "$into/$name.image" || return
+    image=(--image "$into/$name.image")
+  fi
+  "$rattle" link --unproved "${common[@]}" "${image[@]}" --output "$into/$name" "${objects[@]}"
 }
 
 first_error() { grep -m1 '^error' "$1" | cut -c1-200; }
@@ -305,6 +328,31 @@ run_test() {
   if [ -z "$reason" ]; then echo "ok $test"; else echo "FAILED $test: $reason"; fi > "$log.$id.result"
 }
 
+# Compile Scope::arg's example with and without the early read. Neither run needs a driver.
+check_gpu_borrow() {
+  local dir=$out/tests/borrow
+  local opts=()
+  mkdir -p "$dir" || return
+  mapfile -t opts < <(interfaces gpu "$out/lib")
+  opts+=(--interface "$out/tests/gpu.rti" --codegen-interface "$out/tests/gpu.rtc")
+  local compiler=("$rattle" bodies --library-crates "$libraries" --crate-name borrow "${opts[@]}")
+  sed -n '/^    \/\/\/ ```compile_fail$/,/^    \/\/\/ ```$/ {
+    /```/d
+    s|^    /// # ||
+    s|^    /// ||
+    p
+  }' "$here/gpu/src/stream.rt" > "$dir/early.rt" || return
+  sed '/out\.read(/d' "$dir/early.rt" > "$dir/valid.rt" || return
+  "${compiler[@]}" --output "$dir/valid.rtb" "$dir/valid.rt" || return
+  if "${compiler[@]}" --output "$dir/early.rtb" "$dir/early.rt" > "$dir/error" 2>&1; then
+    echo "the host could read the output before the stream waited"
+    return 1
+  fi
+  # The pinned compiler omits the code that newer compilers print.
+  local message='this is borrowed while it is mutably borrowed'
+  grep -Fxq -e "error: $message" -e "error[borrow-conflict]: $message" "$dir/error" || { cat "$dir/error"; return 1; }
+}
+
 run_crate() {
   local folder=$1 name=$2 deps=$3 id test expected text
   local log=$out/log/$name
@@ -333,6 +381,13 @@ run_crate() {
   while read -r id test expected text; do
     [ "$expected" = ignored ] || cat "$log.$id.result" 2> /dev/null || echo "FAILED $test: no word from it"
   done < "$log.list" >> "$log.results"
+  if [ "$name" = gpu ]; then
+    if check_gpu_borrow > "$log.borrow.log" 2>&1; then
+      echo "ok gpu::scope_borrow" >> "$log.results"
+    else
+      echo "FAILED gpu::scope_borrow: see $log.borrow.log" >> "$log.results"
+    fi
+  fi
   echo ran > "$log.tests"
 }
 
@@ -366,9 +421,10 @@ done
 direct=
 for spec in "${CRATES[@]}"; do
   IFS=: read -r folder name deps <<< "$spec"
+  [ "$(cat "$out/log/$name.lib" 2> /dev/null)" = ok ] || continue
   if [ -n "${want// /}" ]; then
     [[ $want == *" $folder "* ]] && direct+=" $name"
-  elif [ "$(cat "$out/log/$name.lib" 2> /dev/null)" = ok ]; then
+  else
     direct+=" $name"
   fi
 done

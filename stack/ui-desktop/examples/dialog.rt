@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+
+//! The app that `test.py` runs to try the panels for files: `dialog double` answers them itself, `dialog panel`
+//! makes real ones that nobody sees. `dialog --show` puts the window on the screen, for a person to try.
+
+use std::path::PathBuf;
+use ui::element::{Element, Node};
+use ui_desktop::{Config, this};
+use ui_desktop::dialog::{self, OpenFile, SaveFile};
+use ui_desktop::native::call;
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+
+struct Files;
+
+const BUTTONS: [&str; 8] = ["open", "folder", "save", "twice", "misnamed", "window", "close", "leave"];
+
+impl App for Files {
+    type State = String;
+    type Msg = ();
+
+    fn update(_: &mut String, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(said: &mut String, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let open = || OpenFile::new("opened").message("Pictures to add").extensions(&["png", ".jpg"]).many();
+        match (name, event) {
+            ("open", _) => *said = format!("{:?}", call(open())),
+            ("folder", _) => *said = format!("{:?}", call(OpenFile::new("opened").folders())),
+            ("save", _) => *said = format!("{:?}", call(SaveFile::new("saved", "Untitled.txt").extensions(&["txt"]))),
+            ("twice", _) => *said = format!("{:?} {:?}", call(open()), call(open())),
+            ("misnamed", _) => *said = format!("{:?}", call(OpenFile::new("click"))),
+            ("window", _) => {
+                let config = Config::new("Second").visible(false).head(&script(SECOND));
+                *said = format!("{}", ui_desktop::open::<Files>(&config, String::new).is_ok());
+            }
+            // With its panel still there.
+            ("close", _) => {
+                _ = call(open());
+                this().unwrap().close();
+            }
+            ("closed", _) => *said += ", then closed",
+            ("leave", _) => {
+                _ = call(open());
+                ui_desktop::quit();
+            }
+            ("opened" | "saved", event) => *said += &format!(", then {name} {:?}", dialog::paths(&event)),
+            ("report", Event::Input { value }) => println!("{value}"),
+            _ => {}
+        }
+    }
+
+    fn view(said: &String) -> Element {
+        let node = |tag| Node::new(tag).unwrap();
+        let main = node("main").attr("data-on-opened", "opened").unwrap().attr("data-on-saved", "saved").unwrap();
+        let main = main.attr("data-on-window-closed", "closed").unwrap();
+        let main = BUTTONS.iter().fold(main, |main, name| {
+            let button = node("button").attr("id", name).unwrap().attr("data-on-click", name).unwrap();
+            main.child(Element::node(button.child(Element::text(name)).unwrap())).unwrap()
+        });
+        let main = main.child(Element::node(node("output").child(Element::text(said)).unwrap())).unwrap();
+        let report = node("input").attr("id", "report").unwrap().attr("data-on-input", "report").unwrap();
+        Element::node(main.child(Element::node(report.attr("hidden", "").unwrap())).unwrap())
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+fn script(steps: &str) -> String {
+    format!("<script type=\"module\">{TOOLS}{steps}</script>")
+}
+
+/// What both windows' scripts begin with.
+const TOOLS: &str = r#"
+const $ = id => document.getElementById(id);
+const pause = () => new Promise(done => setTimeout(done, 10));
+while (!$("open")) await pause();
+const said = () => document.querySelector("output").textContent;
+// One answer comes for each panel that was shown.
+const missing = () => said().split("Ok(Ok(").length > said().split(", then").length;
+const report = text => {
+    $("report").value = text;
+    $("report").dispatchEvent(new Event("input", {bubbles: true}));
+};
+"#;
+
+/// Presses the buttons, waits for the answer where one comes, and reports what the app said after each. The second
+/// window comes and goes before the last panel.
+const FIRST: &str = r#"
+const lines = [];
+for (const id of ["open", "folder", "save", "twice", "misnamed", "window", "open"]) {
+    $(id).click();
+    if (said().includes(", then")) lines.push("answered before the handler was done");
+    while (missing() || said() === "true") await pause();
+    lines.push(id + ": " + said());
+}
+report(lines.join(" | "));
+$("leave").click();
+"#;
+
+/// The second window's own panel, and one that is there when the window closes.
+const SECOND: &str = r#"
+$("open").click();
+while (missing()) await pause();
+report("second: " + said());
+$("close").click();
+"#;
+
+fn main() {
+    let words: Vec<String> = std::env::args().collect();
+    let show = words.iter().any(|word| word == "--show");
+    if words.iter().any(|word| word == "double") {
+        dialog::answer_with(|event| match event {
+            "opened" => vec![PathBuf::from("/tmp/a \"b\" \\ é\u{2028}.png"), PathBuf::from("/tmp/日本.jpg")],
+            _ => Vec::new(),
+        });
+    }
+    let mut config = Config::new("Files").visible(show);
+    if !show {
+        config = config.head(&script(FIRST));
+    }
+    ui_desktop::run::<Files>(&config, String::new).unwrap();
+}

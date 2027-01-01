@@ -1,5 +1,5 @@
 //! Desktop windows for a `ui-state` app (issue 261): the app runs in the program itself, as native code, and
-//! the system's web view shows it. On macOS and Windows; elsewhere `run` says `Unsupported`.
+//! the system's web view shows it. On macOS, Windows and Linux.
 //!
 //! Owns `Config`, `run`, `picture` and `quit`, in `windows` the list of windows, in `menu` the menus, in `shortcuts`
 //! those for the whole system, in `host` what each window is answered, in `native` the features of the system that a
@@ -16,15 +16,19 @@ pub mod native;
 pub mod offscreen;
 mod picture;
 pub mod shortcuts;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod system;
 pub mod task;
 pub mod windows;
 
 pub use environment::{environment, report};
 pub use picture::Picture;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 use system::Program;
+#[cfg(any(target_os = "macos", windows))]
+use foreign::webview;
+#[cfg(target_os = "linux")]
+use foreign_gtk as webview;
 use ui_state::runtime::App;
 pub use windows::{Window, WindowEvent, open, this};
 
@@ -41,6 +45,7 @@ pub struct Config {
     position: Option<(f64, f64)>,
     head: String,
     assets: Vec<(String, String, Vec<u8>)>,
+    media: Option<native::MediaHandler>,
 }
 
 impl Config {
@@ -57,6 +62,7 @@ impl Config {
             position: None,
             head: String::new(),
             assets: Vec::new(),
+            media: None,
         }
     }
 
@@ -119,6 +125,16 @@ impl Config {
         self.assets.push((path.to_owned(), content_type.to_owned(), bytes.to_vec()));
         self
     }
+
+    /// On Linux, asks `handler` when the window's app document requests its camera or microphone. The handler
+    /// can ask the user before answering. Dropping the request refuses it. Only visible desktop windows ask.
+    pub fn on_media_request(
+        mut self,
+        handler: impl Fn(Window, native::MediaRequest) + Send + Sync + 'static,
+    ) -> Self {
+        self.media = Some(native::MediaHandler(std::sync::Arc::new(handler)));
+        self
+    }
 }
 
 /// A size a window can have.
@@ -129,7 +145,7 @@ fn points(width: f64, height: f64) -> (f64, f64) {
 /// Why no window opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// This system has no desktop renderer yet.
+    /// This system does not implement the requested desktop feature.
     Unsupported,
     /// A window can only be opened from the program's main thread. On Windows, this thread uses COM in another way.
     NotMainThread,
@@ -141,6 +157,10 @@ pub enum Error {
     NoSuchKey,
     /// The system's web view could not be loaded.
     NoWebView,
+    /// Linux only. GTK could not connect to an X11 or Wayland display.
+    NoDisplay,
+    /// Linux only. The startup preflight rejected disabled WebKitGTK sandboxing or an explicit opt-out.
+    NoSandbox,
     /// The page has no picture: it stopped or the app quit first, or a side is over 16,384 points.
     NoPicture,
 }
@@ -148,12 +168,17 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Unsupported => "this system has no desktop renderer yet",
+            Self::Unsupported => "this desktop feature is unavailable on this system",
             Self::NotMainThread => "a window can only be opened from the main thread",
             Self::AlreadyRunning => "the program's first window is already open",
             Self::NotRunning => "a second window can only be opened by an app in the first",
             Self::NoSuchKey => "a shortcut cannot have this key",
+            #[cfg(not(target_os = "linux"))]
             Self::NoWebView => "the system's web view could not be loaded",
+            #[cfg(target_os = "linux")]
+            Self::NoWebView => "install GTK 3 and WebKitGTK 4.1 (2.40 or later): libwebkit2gtk-4.1-0 on Debian/Ubuntu, webkit2gtk4.1 on Fedora, or webkit2gtk-4.1 on Arch",
+            Self::NoDisplay => "GTK could not open an X11 or Wayland display; check DISPLAY or WAYLAND_DISPLAY",
+            Self::NoSandbox => "WebKitGTK startup requires sandboxing to be enabled",
             Self::NoPicture => "no picture of the page could be taken",
         })
     }
@@ -164,10 +189,10 @@ impl std::error::Error for Error {}
 /// Opens the first window, runs `A` in it and returns when it and every window opened since are closed. `state`
 /// makes the first state, again whenever the page is reloaded. Call it from `main`. If the user quits the
 /// program from its menu, macOS ends the process and `run` does not return; the apps' states are dropped first.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn run<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'static) -> Result<(), Error> {
     let windows = windows::Windows::new(config, host::Host::new::<A>(config, state));
-    foreign::webview::run(&app(config), Box::new(Program(windows))).map_err(error)
+    crate::webview::run(&app(config), Box::new(Program(windows))).map_err(error)
 }
 
 /// What `A` looks like in its first state, for a test or a screenshot: the page is loaded with nothing on the
@@ -176,27 +201,28 @@ pub fn run<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'st
 /// while no window is open. A window that the app opens meanwhile stays off the screen too, and closes with it.
 ///
 /// Text is drawn by the system, so its exact pixels can differ between two versions of macOS or two screens.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn picture<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'static) -> Result<Picture, Error> {
-    use foreign::webview;
+    use crate::webview;
     let config = told_when_ready(config);
     let program = Program(windows::Windows::new(&config, host::Host::new::<A>(&config, state)));
+    let first = program.0.first();
     let told = |window, ready| if ready { webview::take(window) } else { webview::quit() };
-    let taken = webview::picture(&app(&config), config.size, Box::new(Told { program, told })).map_err(error)?;
+    let taken = webview::picture(&app(&config), config.size, Box::new(Told { program, first, told })).map_err(error)?;
     Ok(Picture { width: taken.width, height: taken.height, rgba: taken.rgba })
 }
 
 /// With the script that posts to `host::READY` or `host::FAILED`, and of the size of its picture.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn told_when_ready(config: &Config) -> Config {
     let (width, height) = config.size;
     let config = config.clone().size(width.ceil(), height.ceil()).min_size(0.0, 0.0);
     config.head("<script type=\"module\" src=\"/__app/picture.js\"></script>")
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn app(config: &Config) -> foreign::webview::App<'_> {
-    use foreign::webview;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+fn app(config: &Config) -> crate::webview::App<'_> {
+    use crate::webview;
     webview::App {
         title: &config.title,
         visible: config.visible,
@@ -210,37 +236,48 @@ fn app(config: &Config) -> foreign::webview::App<'_> {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn error(from: foreign::webview::Error) -> Error {
-    use foreign::webview;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+fn error(from: crate::webview::Error) -> Error {
+    use crate::webview;
     match from {
         webview::Error::NotMainThread => Error::NotMainThread,
         webview::Error::AlreadyRunning => Error::AlreadyRunning,
         webview::Error::NoFramework => Error::NoWebView,
+        webview::Error::NoDisplay => Error::NoDisplay,
+        webview::Error::NoSandbox => Error::NoSandbox,
         webview::Error::NoPicture => Error::NoPicture,
     }
 }
 
+fn shortcut_unavailable() -> bool {
+    #[cfg(target_os = "linux")]
+    { crate::webview::running() && !crate::webview::supports_shortcuts() }
+    #[cfg(not(target_os = "linux"))]
+    { false }
+}
+
 /// A program whose page says when there is something to see: `told` hears which window, and whether it is ready
 /// or never will be.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Told<T> {
     program: Program,
+    first: u64,
     told: T,
 }
 
-#[cfg(target_os = "macos")]
-impl<T: Fn(u64, bool)> foreign::webview::Program for Told<T> {
-    fn serve(&mut self, window: u64, request: &foreign::webview::Request<'_>) -> foreign::webview::Response {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl<T: Fn(u64, bool)> crate::webview::Program for Told<T> {
+    fn serve(&mut self, window: u64, request: &crate::webview::Request<'_>) -> crate::webview::Response {
         match (request.method, request.url) {
-            ("POST", host::READY) => (self.told)(window, true),
-            ("POST", host::FAILED) => (self.told)(window, false),
+            ("POST", host::READY) if window == self.first => (self.told)(window, true),
+            ("POST", host::FAILED) if window == self.first => (self.told)(window, false),
+            ("POST", host::READY | host::FAILED) => {},
             _ => return self.program.serve(window, request),
         }
-        foreign::webview::Response { status: 200, content_type: "text/plain".to_owned(), body: Vec::new() }
+        crate::webview::Response { status: 200, content_type: "text/plain".to_owned(), body: Vec::new() }
     }
 
-    fn happened(&mut self, window: u64, what: foreign::webview::Happened) {
+    fn happened(&mut self, window: u64, what: crate::webview::Happened) {
         self.program.happened(window, what);
     }
 
@@ -252,23 +289,23 @@ impl<T: Fn(u64, bool)> foreign::webview::Program for Told<T> {
         self.program.pressed(hotkey);
     }
 
-    fn refused(&mut self, hotkey: u64, why: foreign::webview::hotkey::Refusal) {
+    fn refused(&mut self, hotkey: u64, why: crate::webview::hotkey::Refusal) {
         self.program.refused(hotkey, why);
     }
 
-    fn next(&mut self) -> Option<(u64, foreign::webview::Act)> {
+    fn next(&mut self) -> Option<(u64, crate::webview::Act)> {
         self.program.next()
     }
 }
 
 /// No renderer here yet: always `Err(Error::Unsupported)`.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub fn run<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static) -> Result<(), Error> {
     Err(Error::Unsupported)
 }
 
 /// No renderer here yet: always `Err(Error::Unsupported)`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn picture<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static) -> Result<Picture, Error> {
     Err(Error::Unsupported)
 }
@@ -276,8 +313,8 @@ pub fn picture<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static)
 /// Closes every window without asking and makes `run` return, once the event being handled is answered. For an
 /// app's own "Quit" button; does nothing when no window is open.
 pub fn quit() {
-    #[cfg(any(target_os = "macos", windows))]
-    foreign::webview::quit();
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    crate::webview::quit();
 }
 
 #[cfg(test)]

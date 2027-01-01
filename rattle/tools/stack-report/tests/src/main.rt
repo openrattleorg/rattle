@@ -1,0 +1,235 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads small executables, written here byte by byte. Most have an error that the report has to name.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod image;
+
+use finished_stack::elf::Elf;
+use finished_stack::{graph, report};
+use image::Piece::{Address, Call, Code, Jump, Table};
+use image::{Piece, image};
+use std::process::ExitCode;
+
+struct Case<'a> {
+    name: &'a str,
+    /// Each function's code. The first is the program's entry.
+    functions: &'a [&'a [Piece<'a>]],
+    /// A line that the report starts with, or an error that it has.
+    expected: &'a str,
+}
+
+const PUSH: Piece = Code(b"\x53");
+const POP: Piece = Code(b"\x5b");
+const RETURN: Piece = Code(b"\xc3");
+const TAKE_24: Piece = Code(b"\x48\x83\xec\x18");
+const GIVE_24: Piece = Code(b"\x48\x83\xc4\x18");
+const LEAF: &[Piece] = &[TAKE_24, GIVE_24, RETURN];
+
+const CASES: &[Case] = &[
+    // What it has to follow
+    Case {
+        name: "a chain of calls",
+        functions: &[
+            &[PUSH, Call(1), POP, RETURN],
+            &[TAKE_24, Call(2), GIVE_24, RETURN],
+            LEAF,
+        ],
+        expected: "f0: at most 72 bytes\n",
+    },
+    Case {
+        name: "the deeper of two callees",
+        functions: &[&[Call(1), Call(2), RETURN], &[RETURN], LEAF],
+        expected: "f0: at most 32 bytes\n",
+    },
+    Case {
+        name: "a jump to a function that returns for this one",
+        functions: &[&[TAKE_24, GIVE_24, Jump(1)], LEAF],
+        expected: "f0: at most 24 bytes\n",
+    },
+    Case {
+        name: "a jump with a frame to a function that never returns",
+        functions: &[&[TAKE_24, Jump(1)], &[PUSH, Code(b"\x0f\x0b")]],
+        expected: "f0: at most 32 bytes\n",
+    },
+    Case {
+        name: "a frame under `rbp`, left by `leave`",
+        // push rbp; mov rbp, rsp; sub rsp, 256; .. leave
+        functions: &[
+            &[
+                Code(b"\x55\x48\x89\xe5\x48\x81\xec\x00\x01\x00\x00"),
+                Call(1),
+                Code(b"\xc9"),
+                RETURN,
+            ],
+            LEAF,
+        ],
+        expected: "f0: at most 296 bytes\n",
+    },
+    Case {
+        name: "a frame aligned to 64 bytes, which keeps the old `rsp`",
+        // mov rax, rsp; and rsp, -64; sub rsp, 8; mov [rsp], rax; .. mov rsp, [rsp]
+        functions: &[
+            &[
+                Code(b"\x48\x89\xe0\x48\x83\xe4\xc0\x48\x83\xec\x08\x48\x89\x04\x24"),
+                Call(1),
+                Code(b"\x48\x8b\x24\x24"),
+                RETURN,
+            ],
+            LEAF,
+        ],
+        expected: "f0: at most 103 bytes\n",
+    },
+    Case {
+        name: "a jump table, one of whose two cases calls",
+        // cmp rax, 1; ja to `ret`; lea rdi, [rip + table]; movsxd rcx, [rdi + 4 * rax]; add rcx, rdi; jmp rcx
+        functions: &[
+            &[
+                Code(b"\x48\x83\xf8\x01\x77\x10\x48\x8d\x3d\x10\x00\x00\x00"),
+                Code(b"\x48\x63\x0c\x87\x48\x01\xf9\xff\xe1"),
+                RETURN,
+                Call(1),
+                RETURN,
+                Table(&[22, 23]),
+            ],
+            LEAF,
+        ],
+        expected: "f0: at most 32 bytes\n",
+    },
+    Case {
+        name: "a call through a pointer",
+        // lea rax, [rip + f1]; call rax
+        functions: &[&[Address(1), Code(b"\xff\xd0"), RETURN], LEAF],
+        expected: "f0: at most 32 bytes\n",
+    },
+    Case {
+        name: "the same with no comparison, where the table ends with the function",
+        functions: &[
+            &[
+                Code(b"\x48\x8d\x3d\x10\x00\x00\x00"),
+                Code(b"\x48\x63\x0c\x87\x48\x01\xf9\xff\xe1"),
+                RETURN,
+                Call(1),
+                RETURN,
+                Table(&[16, 17]),
+            ],
+            LEAF,
+        ],
+        expected: "f0: at most 32 bytes\n",
+    },
+    // What it has to notice
+    Case {
+        name: "a function that calls itself",
+        functions: &[&[Call(1), RETURN], &[PUSH, Call(1), POP, RETURN]],
+        expected: "no bound: recursion of 1 functions: f1\n",
+    },
+    Case {
+        name: "two functions that call each other, one by a jump",
+        functions: &[
+            &[Call(1), RETURN],
+            &[PUSH, Call(2), POP, RETURN],
+            &[Jump(1)],
+        ],
+        expected: "no bound: recursion of 2 functions: f1, f2\n",
+    },
+    Case {
+        name: "recursion through a pointer",
+        functions: &[&[Address(0), Code(b"\xff\xd0"), RETURN]],
+        expected: "no bound: recursion of 2 functions: (through a pointer), f0\n",
+    },
+    Case {
+        name: "a frame that is given back short",
+        functions: &[&[PUSH, TAKE_24, GIVE_24, RETURN]],
+        expected: "no bound: a return with `rsp` moved, in 1 functions: f0 (such as at 0x1009)\n",
+    },
+    Case {
+        name: "the same before a jump to a function that returns",
+        functions: &[&[PUSH, TAKE_24, GIVE_24, Jump(1)], LEAF],
+        expected: "no bound: a return with `rsp` moved, in 1 functions: f0 (such as at 0x1009)\n",
+    },
+    Case {
+        name: "the same with another jump between",
+        functions: &[&[TAKE_24, Jump(1)], &[Jump(2)], LEAF],
+        expected: "no bound: a return with `rsp` moved, in 1 functions: f0 (such as at 0x1004)\n",
+    },
+    Case {
+        name: "a `leave` after `rbp` has moved",
+        functions: &[&[Code(b"\x55\x48\x89\xe5\x48\x83\xed\x08\xc9"), RETURN]],
+        expected: "no bound: a return with `rsp` moved, in 1 functions: f0 ",
+    },
+    Case {
+        name: "a call to code with no symbol",
+        // An empty function gets no symbol.
+        functions: &[&[Call(1), RETURN], &[]],
+        expected: "no bound: a call to code with no symbol, from f0\n",
+    },
+    Case {
+        name: "an entry with no symbol",
+        functions: &[&[], LEAF],
+        expected: "no bound: the program starts at code with no symbol\n",
+    },
+    Case {
+        name: "a loop that pushes",
+        // jne to the push
+        functions: &[&[PUSH, Code(b"\x75\xfd"), RETURN]],
+        expected: "no bound: a loop that takes more stack each time, in 1 functions: f0 ",
+    },
+    Case {
+        name: "a frame as large as a register says",
+        // sub rsp, rax
+        functions: &[&[Code(b"\x55\x48\x89\xe5\x48\x29\xc4\xc9"), RETURN]],
+        expected: "no bound: a frame whose size only a run knows, in 1 functions: f0 ",
+    },
+    Case {
+        name: "a stack pointer from another register",
+        // mov rsp, rax
+        functions: &[&[Code(b"\x48\x89\xc4"), RETURN]],
+        expected: "no bound: a stack pointer that this can't follow, in 1 functions: f0 ",
+    },
+    Case {
+        name: "a jump through a register, inside a frame",
+        functions: &[&[TAKE_24, Code(b"\xff\xe0")]],
+        expected: "no bound: a jump that this can't follow, in 1 functions: f0 ",
+    },
+    Case {
+        name: "a byte that is no instruction",
+        functions: &[&[Code(b"\x06"), RETURN]],
+        expected: "no bound: an instruction that this can't read, in 1 functions: f0 ",
+    },
+    Case {
+        name: "a jump into the middle of an instruction",
+        // jne to the last byte of the next one's number, which is also `ret`
+        functions: &[&[Code(b"\x75\x09\x48\xb8\0\0\0\0\0\0\0\xc3"), RETURN]],
+        expected: "no bound: an instruction that this can't read, in 1 functions: f0 ",
+    },
+];
+
+fn main() -> ExitCode {
+    let mut is_right = true;
+    for case in CASES {
+        let file = image(case.functions);
+        let (is_bounded, found) = match Elf::read(&file) {
+            Some(elf) => report::report(&graph::build(&elf)),
+            None => (false, String::from("not read")),
+        };
+        let has_error = case.expected.starts_with("no bound");
+        let is_found = if has_error {
+            found.contains(case.expected)
+        } else {
+            found.starts_with(case.expected)
+        };
+        if !is_found || is_bounded == has_error || has_error && found.contains("at most") {
+            is_right = false;
+            println!("{}:\nexpected {}\nfound {found}", case.name, case.expected);
+        }
+    }
+    println!("{} cases", CASES.len());
+    if is_right {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

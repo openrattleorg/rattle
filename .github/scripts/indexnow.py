@@ -11,8 +11,8 @@ import re
 import sys
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
-HOST = "openrattle.org"
 ENDPOINT = "https://api.indexnow.org/indexnow"
 
 
@@ -28,23 +28,26 @@ def urls(site):
     return re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", (Path(site) / "sitemap.xml").read_text())
 
 
-def body(site):
-    k = key(site)
-    return {"host": HOST, "key": k, "keyLocation": f"https://{HOST}/{k}.txt", "urlList": urls(site)}
+def bodies(site):
+    """One request for each host of the sitemap: IndexNow refuses addresses outside the host it names."""
+    k, by_host = key(site), {}
+    for u in urls(site):
+        by_host.setdefault(urlsplit(u).hostname, []).append(u)
+    return [{"host": h, "key": k, "keyLocation": f"https://{h}/{k}.txt", "urlList": us} for h, us in sorted(by_host.items())]
 
 
 def main(argv):
     if len(argv) != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    data = json.dumps(body(argv[0])).encode()
-    req = urllib.request.Request(ENDPOINT, data=data, method="POST",
-                                 headers={"Content-Type": "application/json; charset=utf-8"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            print(f"IndexNow: HTTP {r.status}")
-    except Exception as e:  # a ping is a hint; never fail the publish over it
-        print(f"::warning::IndexNow ping failed: {e}")
+    for b in bodies(argv[0]):
+        req = urllib.request.Request(ENDPOINT, data=json.dumps(b).encode(), method="POST",
+                                     headers={"Content-Type": "application/json; charset=utf-8"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                print(f"IndexNow {b['host']}: HTTP {r.status}")
+        except Exception as e:  # a ping is a hint; never fail the publish over it
+            print(f"::warning::IndexNow ping failed for {b['host']}: {e}")
     return 0
 
 

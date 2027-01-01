@@ -5,7 +5,8 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.flat.specs.Internal.Writing.Effects use Compares, Spares, Symbols, scratch
-from Rattle.flat.specs.Internal.Writing.Emitting use CatchesUp, IsPlaceOf, holding
+from Rattle.flat.specs.Internal.Writing.Emitting use
+    AsksForCarry, CatchesUp, IsPlaceOf, factors_of, holding
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Advancing use shows_next, without_factors
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Narrowing use unknown_is_narrow
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Operands use has_operand
@@ -19,27 +20,33 @@ from Rattle.flat_ir.specs.Lemmas.Equations use
     branch_step, constant_step, end_loop_step, expose_step, frame_step, move_is_step, nothing_step,
     set_step
 from Rattle.flat_ir.specs.Meaning use
-    Move, State, changed, forbidden, goes, is_as, jumping, next, only, onward, perform, step, test,
-    value, word
+    Move, State, changed, compares_floats, forbidden, goes, is_as, jumping, next, number, only,
+    onward, perform, step, test, value, word
+from Rattle.flat_ir.specs.Operators use is_width, width_of, words_test
 from Rattle.flat_ir.specs.Program use is_silent, op_at
 from Rattle.flat_ir.specs.Words use Word, is_marked, unknown
 from Rattle.flat_ir.types use Kind, Op
-from Rattle.flat_machine.specs.Internal.Selected use Does, Settles, Tests, is_straight, run
+from Rattle.flat_machine.specs.Internal.Selected use
+    Does, Settles, Tests, condition_of, is_straight, run
 from Rattle.flat_machine.specs.Internal.Shows use
     IsAtHome, Keeps, Place as Where, Setup, Shows, Spells, Waiting, settled, word_in
 from Rattle.flat_machine.specs.Lines use Line, plain
 from Rattle.flat_machine.specs.Live use defines, goes_on, value as a_value, variable
+from Rattle.mid.specs.Ops use compare
 from Rattle.wide_run.specs.Run use Junk, Mem, go
 from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags, holds
 from Rattle.x64.specs.State use Core
-from Rattle.x64.types use Inst
+from Rattle.x64.types use Cond, Inst
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Options use all, only_if, ◌>>=◌
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLemmas.Processor use IsWellFormed
 from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Widths use Width
 from RattleTables.Table use IsIn
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -307,6 +314,68 @@ mod _ (it : Setup) where
     are_straight = refl;
     runs = λ place _ memory core _ shows _ _.
         (core, runs_pause place core, (forgets_incoming it shows, keeps_all core memory));
+  }
+
+  below_answer : (condition : ℕ) (w : Width) (flags : Flags) (a b : ℕ)
+      → (condition ≡ 2) ⊎ (condition ≡ 3)
+      → holds Cond.B flags ≡ some (ltb a b)
+      → holds (condition_of condition) flags ≡ words_test condition w a b
+  unfolding compare
+  below_answer _ _ flags a b (inl below) says = rw below says
+  below_answer _ _ flags a b (inr above) says =
+      let carry : flags.cf ≡ some (ltb a b) = sym (holds_is Cond.B flags) ∙ says in
+      rw (above, holds_is Cond.Ae flags, carry) refl
+
+  -- The flags have the answer since the addition.
+  pub tests_carry : (position sum : ℕ)
+      → let op = op_at it.program position in
+        op.kind ≡ Kind.Branch
+        → AsksForCarry it.program op sum 0xfffffffe
+        → Tests it position false (holding sum 0xfffffffe) [] op
+  tests_carry position sum kind asks = record {
+    are_straight = refl;
+    runs = λ place now memory core (is_here, _) shown _ (_, _, moves).
+        let op = op_at it.program position in
+        let shows = without_factors it sum 0xfffffffe shown in
+        let is_set : factors_of sum 0xfffffffe ≡ some (sum, 0xfffffffe) =
+          grind_qf only asks.is_marked in
+        let (alu, says) = (shown.has_product sum 0xfffffffe 0 0 is_set).2 refl in
+        let (wide, condition, other) = asks.fields alu in
+        let (_, is_sum) = asks.is_branch in
+        let here : op_at it.program now.position ≡ op = rw is_here refl in
+        let steps = branch_step it.program it.placement now memory.space.symbol op kind in
+        elim (acts_alone it.program it.placement now memory _ shows.goes_on (rw (here, kind) refl)
+          (rw here steps)) [
+            | inl stops ↦ absurd (cc only (stops, moves))
+            | inr done ↦
+                let (answer, found, _) =
+                  bind_found (test it.program it.placement now op)
+                    (λ (holds : Bool). cond holds (jumping it.program it.placement now op.c) (
+                      some (only it.program it.placement now (onward it.program it.placement now))))
+                    done.is_found in
+                let sides = rw kind at (it.is_shaped.sides_are_right position) in
+                let own_sides = rw alu at (it.is_shaped.sides_are_right sum) in
+                let on_words : compares_floats it.program it.placement op ≡ false =
+                  grind_qf only (sides, own_sides, is_sum, asks.is_marked) in
+                let (_, _, rest) =
+                  bind_found (only_if (is_width op.width) tt) _ (rw on_words at found) in
+                let (a, has_a, rest) =
+                  bind_found (number it.program it.placement now op.width op.a) _ rest in
+                let (b, has_b, last) =
+                  bind_found (number it.program it.placement now op.width op.b) _ rest in
+                let has = λ (width index n : ℕ).
+                  number it.program it.placement now width index ≡ some n in
+                let says =
+                  says op.b a b other
+                    (subst (λ index. has (op_at it.program sum).width index a) is_sum
+                        (subst (λ width. has width op.a a) wide has_a),
+                      subst (λ width. has width op.b b) wide has_b) in
+                (core, runs_none place core,
+                  (below_answer op.x (width_of op.width) core.flags a b condition says
+                      ∙ last
+                      ∙ sym found,
+                    forgets_incoming it shows, keeps_all core memory))
+          ];
   }
 
   mod _ {core new : Core} (spares : Spares scratch core new) where

@@ -1,125 +1,298 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The trait solver finds the witnesses inside an impl without their lifetimes. This fills those in, from
-//! the bound that each witness meets. It replaces only what has a [`Region::Unknown`].
+//! The trait solver finds witnesses without their lifetimes. This gives each one those of the bound that it
+//! meets, whatever it has there.
 
+use super::evaluation::{Frame, Gathered, Step, Task};
 use super::{Arguments, Node, Region, Value, Values};
 use crate::Error;
-use types::{BoundRef, Head, HeadRef, ImplRef, Lifetime, ParameterRef, PartRef, TypeRef};
+use crate::generics::lifetimes_taken;
+use std::sync::Arc;
+use types::{
+    BoundRef, Children, DataRef, Head, HeadRef, ImplRef, ItemRef, Lifetime, ParameterRef, PartRef,
+    TypeRef,
+};
 
-/// An impl whose own witnesses are being fitted.
+/// A bound whose arguments are being evaluated, to fit a witness.
 #[derive(Drop)]
-struct Fitting<'a> {
-    it: ImplRef<'a>,
+pub struct Wanted<'a> {
+    gathered: Gathered<'a>,
+    at: Arc<Arguments<'a>>,
+    witness: Unfitted<'a>,
+}
+
+/// A witness whose own arguments aren't fitted yet.
+#[derive(Drop)]
+enum Unfitted<'a> {
+    /// This part of its owner, whose impl the arguments are for. The part has a bound of its own.
+    Part(Value<'a>, Value<'a>, BoundRef<'a>),
+    Impl(ImplRef<'a>, Arguments<'a>),
+}
+
+/// An impl or a future's type, whose own witnesses are being fitted.
+#[derive(Drop)]
+pub struct Fitting<'a> {
+    head: HeadRef<'a>,
+    item: ItemRef<'a>,
     at: Arguments<'a>,
     /// The index of the first parameter that isn't done.
     next: usize,
+}
+
+/// A fitted witness, whose types are being matched with those that its bound fixes.
+#[derive(Drop)]
+pub struct Matching<'a> {
+    fitting: Fitting<'a>,
+    bound: BoundRef<'a>,
+    witness: Value<'a>,
+    rest: Children<'a>,
+}
+
+impl<'a> Wanted<'a> {
+    fn new(
+        ty: TypeRef<'a>,
+        at: &Arguments<'a>,
+        witness: Unfitted<'a>,
+    ) -> Result<Wanted<'a>, Error> {
+        Ok(Wanted {
+            gathered: Gathered::new(ty, None, at)?,
+            at: Arc::new(at.clone()),
+            witness,
+        })
+    }
+
+    /// Adds the value of the bound's next argument.
+    pub(super) fn with_argument(mut self, value: Value<'a>) -> Wanted<'a> {
+        self.gathered.arguments.values.push(value);
+        self
+    }
+}
+
+impl<'a> Matching<'a> {
+    pub(super) fn new(
+        fitting: Fitting<'a>,
+        bound: BoundRef<'a>,
+        witness: Value<'a>,
+    ) -> Matching<'a> {
+        Matching {
+            fitting,
+            bound,
+            witness,
+            rest: bound.ty.children(),
+        }
+    }
 }
 
 impl<'a> Values<'a> {
     /// Like [`Values::part`], but it fits a witness to the bound that the owner's trait declares.
     pub fn fitted_part(&mut self, owner: &Value<'a>, index: usize) -> Result<Value<'a>, Error> {
         let part = self.part(owner, index)?;
+        match self.wanted_for_part(owner, index, &part)? {
+            Some(wanted) => stack::run(self, Task::Fitted(wanted)),
+            None => Ok(part),
+        }
+    }
+
+    /// `part` is what the owner's impl has there. `None` if it stays as it is.
+    pub(super) fn wanted_for_part(
+        &self,
+        owner: &Value<'a>,
+        index: usize,
+        part: &Value<'a>,
+    ) -> Result<Option<Wanted<'a>>, Error> {
         if let Node::Built(HeadRef::Impl(it), at) = owner.as_added()
             && let Some(own) = it.with_trait()
             && let Some(PartRef::Witness(bound)) = own.bound.of.parts().get(index).copied()
-            && !self.is_known(&part)
+            && !self.is_known(part)
         {
-            let mut of_trait = self.arguments_of(own.bound.ty, at)?;
-            of_trait.values.push(owner.clone());
-            if let Some(outermost) = self.start_fitting(&part, bound, &of_trait)? {
-                return self.fit_witnesses(outermost);
+            let witness = Unfitted::Part(part.clone(), owner.clone(), bound);
+            return Ok(Some(Wanted::new(own.bound.ty, at, witness)?));
+        }
+        Ok(None)
+    }
+
+    /// Unlike a struct, a future's type depends on its witnesses' parts, and so on their lifetimes. A header has
+    /// `'static` for those.
+    pub(super) fn fit_future(
+        &mut self,
+        future: DataRef<'a>,
+        at: Arguments<'a>,
+    ) -> Result<Step<'a>, Error> {
+        self.next_witness(Fitting {
+            head: HeadRef::Named(future),
+            item: future.item(),
+            at,
+            next: 0,
+        })
+    }
+
+    /// As in the statement, the witness of a `for<..>` bound that leaves a type open has that type's own lifetimes.
+    /// A later bound may name that type, so it is evaluated with the witnesses that this has already changed.
+    pub fn open_witnesses(
+        &mut self,
+        item: ItemRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Arguments<'a>, Error> {
+        let mut opened = at.clone();
+        for (index, parameter) in item.parameters().into_iter().enumerate() {
+            if let ParameterRef::Witness(bound) = parameter {
+                opened.taken = lifetimes_taken(bound);
+                if !opened.taken.is_empty()
+                    && let Some(witness) = opened.values.get(index)
+                    && let Some(wanted) = self.wanted_for(witness, bound, &opened)?
+                {
+                    let fitted = stack::run(self, Task::Fitted(wanted))?;
+                    *opened.values.get_mut(index).ok_or(Error::NoPlace)? = fitted;
+                }
             }
         }
-        Ok(part)
+        opened.taken = at.taken.clone();
+        Ok(opened)
     }
 
     fn is_known(&self, value: &Value<'a>) -> bool {
         !self.regions_in(value).contains(&Region::Unknown)
     }
 
-    /// Matches an impl's header with its bound. It leaves the witness of a `for<..>` bound as it is.
-    fn start_fitting(
-        &mut self,
+    /// `None` if the witness isn't fitted to this bound, as that of a `for<..>` bound, unless `outer` takes its
+    /// lifetimes.
+    fn wanted_for(
+        &self,
         witness: &Value<'a>,
         bound: BoundRef<'a>,
         outer: &Arguments<'a>,
-    ) -> Result<Option<Fitting<'a>>, Error> {
-        let Node::Built(HeadRef::Impl(it), mut at) = self.node(witness) else {
+    ) -> Result<Option<Wanted<'a>>, Error> {
+        let Node::Built(HeadRef::Impl(it), at) = self.node(witness) else {
             return Ok(None);
         };
-        if bound.binds > 0 || self.is_known(witness) {
+        if bound.binds > 0 && outer.taken.is_empty() {
             return Ok(None);
         }
-
-        let header = it.implements().ok_or(Error::NotDescribedYet)?;
-        let wanted = self.arguments_of(bound.ty, outer)?;
-        self.match_types(match_lifetimes(header, &wanted, &mut at), &mut at);
-        Ok(Some(Fitting { it, at, next: 0 }))
+        Ok(Some(Wanted::new(bound.ty, outer, Unfitted::Impl(it, at))?))
     }
 
-    fn fit_witnesses(&mut self, mut current: Fitting<'a>) -> Result<Value<'a>, Error> {
-        let mut waiting = Vec::new();
-        loop {
-            let Some(argument) = current.at.values.get(current.next) else {
-                let fitted = self.add(Node::Built(HeadRef::Impl(current.it), current.at.clone()));
-                let Some((outer, bound)) = waiting.pop() else {
-                    return Ok(fitted);
-                };
-                current = outer;
-                self.set_witness(&mut current, bound, fitted)?;
-                continue;
-            };
+    /// Evaluates the bound's next argument. After the last one, it matches an impl's header with them.
+    pub(super) fn next_wanted(&mut self, mut wanted: Wanted<'a>) -> Result<Step<'a>, Error> {
+        if let Some(child) = wanted.gathered.next_child() {
+            return Ok(Step::Call(
+                Task::Evaluate(child, wanted.at.clone()),
+                Frame::WantedArgument(wanted),
+            ));
+        }
 
-            let parameters = current.it.item().parameters();
-            if let Some(ParameterRef::Witness(bound)) = parameters.get(current.next).copied()
-                && let Some(inner) = self.start_fitting(argument, bound, &current.at)?
-            {
-                waiting.push((std::mem::replace(&mut current, inner), bound));
-            } else {
-                current.next = current.next.saturating_add(1);
+        let mut found = wanted.gathered.arguments;
+        match wanted.witness {
+            Unfitted::Part(part, owner, bound) => {
+                found.values.push(owner);
+                found.taken = lifetimes_taken(bound);
+                Ok(match self.wanted_for(&part, bound, &found)? {
+                    Some(inner) => Step::Tail(Task::Fitted(inner)),
+                    None if let Node::Given(..) = part.as_added() => Step::Call(
+                        Task::Evaluate(bound.subject, Arc::new(found)),
+                        Frame::Subject(part),
+                    ),
+                    None => Step::Done(Ok(part)),
+                })
+            }
+            Unfitted::Impl(it, mut at) => {
+                let header = it.implements().ok_or(Error::NotDescribedYet)?;
+                let children = match_lifetimes(header, &found, &mut at);
+                self.match_types(children, &mut at);
+                self.next_witness(Fitting {
+                    head: HeadRef::Impl(it),
+                    item: it.item(),
+                    at,
+                    next: 0,
+                })
             }
         }
+    }
+
+    /// An assumed bound on a generic associated type is given that type's lifetimes.
+    pub(super) fn given_as_subject(
+        &mut self,
+        witness: &Value<'a>,
+        subject: &Value<'a>,
+    ) -> Option<Value<'a>> {
+        match (witness.as_added(), subject.as_added()) {
+            (Node::Given(general, _), Node::Given(_, own)) => {
+                Some(self.given(general, own.regions.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Fits the next argument that is a witness. Without one left, the whole is fitted.
+    fn next_witness(&mut self, mut fitting: Fitting<'a>) -> Result<Step<'a>, Error> {
+        let parameters = fitting.item.parameters();
+        while let Some(argument) = fitting.at.values.get(fitting.next) {
+            if let Some(ParameterRef::Witness(bound)) = parameters.get(fitting.next).copied()
+                && let Some(wanted) = self.wanted_for(argument, bound, &fitting.at)?
+            {
+                return Ok(Step::Call(Task::Fitted(wanted), Frame::FittedWitness(fitting, bound)));
+            }
+            fitting.next = fitting.next.saturating_add(1);
+        }
+
+        let fitted = self.add(Node::Built(fitting.head, fitting.at));
+        self.fitted.insert(fitted.id());
+        Ok(Step::Done(Ok(fitted)))
     }
 
     /// Only the witness decides the `T` of `I: Iterator<Item = T>`.
-    fn set_witness(
+    pub(super) fn next_fixed_part(
         &mut self,
-        fitting: &mut Fitting<'a>,
-        bound: BoundRef<'a>,
-        witness: Value<'a>,
-    ) -> Result<(), Error> {
-        for child in bound.ty.children() {
+        mut matching: Matching<'a>,
+    ) -> Result<Step<'a>, Error> {
+        while let Some(child) = matching.rest.next() {
             if let (Head::Binding(index), Some(written)) = (child.head(), child.only_child())
-                && let Some(PartRef::Type(_)) = bound.of.parts().get(index as usize)
+                && let Some(PartRef::Type(_)) = matching.bound.of.parts().get(index as usize)
             {
-                let given = self.part(&witness, index as usize)?;
-                self.match_types(vec![(written, &given)], &mut fitting.at);
+                return Ok(Step::Call(
+                    Task::Part(matching.witness.clone(), index as usize),
+                    Frame::FixedPart(matching, written),
+                ));
             }
         }
 
+        let Matching {
+            mut fitting,
+            witness,
+            ..
+        } = matching;
         let argument = fitting.at.values.get_mut(fitting.next);
         *argument.ok_or(Error::NoPlace)? = witness;
         fitting.next = fitting.next.saturating_add(1);
-        Ok(())
+        self.next_witness(fitting)
+    }
+
+    /// Sets the arguments that the value of a fixed part decides, and goes on with the next one.
+    pub(super) fn after_fixed_part(
+        &mut self,
+        mut matching: Matching<'a>,
+        written: TypeRef<'a>,
+        part: Value<'a>,
+    ) -> Result<Step<'a>, Error> {
+        self.match_types(vec![(written, part)], &mut matching.fitting.at);
+        self.next_fixed_part(matching)
     }
 
     /// Matches types that an impl writes with their values, to set its arguments. It doesn't look into
     /// a witness, a projection, a pointer or a `dyn`.
-    fn match_types(&self, mut pending: Vec<(TypeRef<'a>, &Value<'a>)>, at: &mut Arguments<'a>) {
+    fn match_types(&mut self, mut pending: Vec<(TypeRef<'a>, Value<'a>)>, at: &mut Arguments<'a>) {
         while let Some((written, given)) = pending.pop() {
             match written.head() {
                 Head::Parameter(index) => {
                     if let Some(own) = at.values.get_mut(index as usize)
                         && self.trait_of(own).is_none()
-                        && !self.is_known(own)
-                        && self.is_known(given)
+                        && self.is_known(&given)
                     {
-                        *own = given.clone();
+                        *own = given;
                     }
                 }
                 Head::Array | Head::Named(_) | Head::Reference(_) | Head::Tuple => {
+                    let given = self.given_inside(given);
                     if let Some((head, inner)) = given.as_added().spelled_out()
                         && head == written.head()
                     {
@@ -130,21 +303,51 @@ impl<'a> Values<'a> {
             }
         }
     }
+
+    /// The same type, with any lifetimes that it is given inside its arguments.
+    fn given_inside(&mut self, whole: Value<'a>) -> Value<'a> {
+        let (mut value, mut all) = (&whole, Vec::new());
+        while let Node::Given(inner, given) = value.as_added() {
+            all.push(given.regions.clone());
+            value = inner;
+        }
+        let (Node::Built(head, arguments), false) = (value.as_added(), all.is_empty()) else {
+            return whole;
+        };
+
+        let mut at = arguments.clone();
+        for given in all.iter().rev() {
+            for region in &mut at.regions {
+                if let Region::Argument(index) = region
+                    && let Some(actual) = given.get(*index)
+                {
+                    *region = actual.clone();
+                }
+            }
+            for argument in &mut at.values {
+                *argument = self.given(argument, given.clone());
+            }
+        }
+        self.add(Node::Built(*head, at))
+    }
 }
 
 /// The same for a type's own lifetimes. It gives each of its children, with that one's value.
-fn match_lifetimes<'v, 'a>(
+fn match_lifetimes<'a>(
     written: TypeRef<'a>,
-    given: &'v Arguments<'a>,
+    given: &Arguments<'a>,
     at: &mut Arguments<'a>,
-) -> Vec<(TypeRef<'a>, &'v Value<'a>)> {
+) -> Vec<(TypeRef<'a>, Value<'a>)> {
     for (lifetime, region) in written.lifetimes().iter().zip(given.regions.iter()) {
         if let Lifetime::Declared(index) = *lifetime
             && let Some(own) = at.regions.get_mut(index as usize)
-            && *own == Region::Unknown
+            && *region != Region::Unknown
         {
             *own = region.clone();
         }
     }
-    written.children().zip(given.values.iter()).collect()
+    written
+        .children()
+        .zip(given.values.iter().cloned())
+        .collect()
 }

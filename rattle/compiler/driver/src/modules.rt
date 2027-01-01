@@ -5,7 +5,7 @@
 //! unless a `#[path]` says otherwise.
 //!
 //! For Windows, a file `a/b.windows.rt` stands in for `a/b.rt`, if it is there, and for WebAssembly a file
-//! `a/b.wasm.rt`. See [`file_for`].
+//! `a/b.wasm.rt`. For a program that may survive a panic, a file `a/b.unwind.rt` does. See [`file_for`].
 //!
 //! The files are read before any macro runs. So a `mod name;` in a macro's text is *uncertain*, as is all
 //! below it. Its file is read if it can be, and counts only if an expansion declares it. Where a macro
@@ -85,6 +85,11 @@ impl Module {
 
     pub fn path(&self) -> &str {
         self.place.path.as_str()
+    }
+
+    /// Whether this file uses `.rs` syntax rules (including `#[path]` files without a `.rs` suffix).
+    pub fn is_rs(&self) -> bool {
+        self.contents.extension == Extension::Rs
     }
 
     /// Of the files that it names in an `include_str!` or an `include_bytes!`, each with its
@@ -345,7 +350,7 @@ pub enum LoadError {
     PathOutside,
     /// It is the crate's root, and isn't in the folder that the build gives for the crate's files.
     RootOutside,
-    /// It is a `.rt` file, and a `#[path]` leads to it.
+    /// It is a `.rt` file, and a `#[path]` leads to it, or a macro does and it has no `#![conditional]`.
     PathToContracts,
     /// It is the file of a module inside its own.
     CyclicPath,
@@ -418,7 +423,6 @@ impl Session {
             is_certain: true,
         }];
         let (old, configuration) = (contents_by_id(&self.modules), self.configuration.clone());
-        let platform = configuration.platform;
         let (mut loaded, mut edited, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
         let (mut declared, mut wanted, asked) = (Declared::new(), 1usize, &self.asked_modules);
 
@@ -461,7 +465,7 @@ impl Session {
             next.clear();
             for child in pool.map(
                 &children,
-                |child| excused(child.is_certain, locate(files, child, platform)),
+                |child| excused(child.is_certain, locate(files, child, &configuration)),
             ) {
                 next.extend(child?);
             }
@@ -494,7 +498,11 @@ impl Session {
         let configuration = self.configuration.clone();
         for it in &mut self.modules {
             if it.id() == module {
-                let extension = it.place.extension(source.as_str());
+                let mut extension = it.place.extension(source.as_str());
+                // As [`read`] has it, a module that a macro leads to never has contracts.
+                if !it.is_certain() && extension == Extension::Rt {
+                    extension = Extension::RtWithConditions;
+                }
                 it.contents = Contents::parse(source, extension, &configuration);
                 break;
             }
@@ -551,14 +559,13 @@ fn excused<T>(
 fn locate<F: Files>(
     files: &F,
     child: &Child,
-    platform: Platform,
+    configuration: &Configuration,
 ) -> Result<Place, (String, LoadError)> {
     let path = match &child.file {
         Some(path) => path.clone(),
-        None => file_for(files, child.folder.as_str(), platform)?,
+        None => file_for(files, child.folder.as_str(), configuration)?,
     };
-    // A macro could lose a module's contracts, just as it could those in its arguments.
-    if (child.route != Route::ByName || !child.is_certain) && path.as_str().ends_with(".rt") {
+    if child.route != Route::ByName && path.as_str().ends_with(".rt") {
         return Err((path, LoadError::PathToContracts));
     }
     Ok(Place {
@@ -594,28 +601,37 @@ fn file_in<F: Files>(files: &F, folder: &str) -> Result<String, (String, LoadErr
 }
 
 /// The file of a submodule. It is the platform's twin, such as `NAME.windows.rt`, if that is there, in place of
-/// `NAME.rt`, and otherwise [`file_in`]'s. Nothing else changes: the submodules of either file are in the folder
+/// `NAME.rt`, and otherwise [`file_in`]'s. Where a panic unwinds, `NAME.unwind.rt` is a twin too, and a module
+/// that has both twins has two files. Nothing else changes: the submodules of either file are in the folder
 /// `NAME/`, and a `NAME.rs` or `NAME/mod.rs` beside the twin is a second file, as it is beside `NAME.rt`. A
 /// `#[path]` and the crate's root file never come here. No module's `.rt` file can be spelled like a twin: a
 /// module's name is an identifier, which has no `.`.
 fn file_for<F: Files>(
     files: &F,
     folder: &str,
-    platform: Platform,
+    configuration: &Configuration,
 ) -> Result<String, (String, LoadError)> {
-    let chosen = file_in(files, folder)?;
-    let Some(suffix) = platform.twin_suffix() else {
-        return Ok(chosen);
-    };
-    let twin = format!("{folder}.{suffix}.rt");
-    if !exists(files, &twin)? {
-        return Ok(chosen);
-    }
-    if chosen == names_in(folder).0 {
-        Ok(twin)
+    let plain = names_in(folder).0;
+    let mut chosen = file_in(files, folder)?;
+    let unwinding = if configuration.unwinds {
+        Some("unwind")
     } else {
-        Err((twin, LoadError::TwoFiles))
+        None
+    };
+    for suffix in [configuration.platform.twin_suffix(), unwinding] {
+        let Some(suffix) = suffix else {
+            continue;
+        };
+        let twin = format!("{folder}.{suffix}.rt");
+        if !exists(files, &twin)? {
+            continue;
+        }
+        if chosen != plain {
+            return Err((twin, LoadError::TwoFiles));
+        }
+        chosen = twin;
     }
+    Ok(chosen)
 }
 
 fn exists<F: Files>(files: &F, path: &str) -> Result<bool, (String, LoadError)> {
@@ -648,6 +664,11 @@ fn read<F: Files>(
     };
     let surroundings = included::surroundings(files, top, place.path.as_str(), source.as_str());
     let extension = place.extension(source.as_str());
+    // A macro could lose a module's contracts, just as it could those in its arguments. A file with
+    // `#![conditional]` has none.
+    if !place.is_certain && extension == Extension::Rt {
+        return Err((place.path.clone(), LoadError::PathToContracts));
+    }
     let (contents, is_new) = match old.get(&place.id) {
         Some(old) if old.extension == extension && old.is_from(&source, has_mark) => {
             (old.clone(), false)

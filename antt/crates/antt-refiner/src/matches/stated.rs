@@ -501,7 +501,7 @@ impl<'c> Left<'c> {
             (PatStep::Tuple(_, label), Step::Field(f)) => label == super::pats::label(el, f),
             _ => false,
         };
-        let here = |it: &&(antt_matches::text::PatPlace<K>, _)| {
+        let here = |it: &&(antt_matches::text::PatPlace<K>, _, _)| {
             it.0.column == at.0
                 && it.0.path.len() == at.1.len()
                 && it.0.path.iter().zip(&at.1).all(same)

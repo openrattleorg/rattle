@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use crate::executor::{current, with_current};
+use crate::executor::{current, with_current, yield_now};
 use crate::reactor::{Interest, Raw};
 
 #[cfg(unix)]
@@ -64,7 +64,15 @@ impl Drop for Ready {
 }
 
 /// Runs `op` until it does not block, waiting for `interest` between tries.
+/// With a socket that is always ready, `op` never blocks and the task would
+/// never wait: after some operations it lets the timers and the other tasks go
+/// on, before `op`, so that a `timeout` which ends it there loses no bytes.
 async fn retry<T>(fd: Raw, interest: Interest, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut may_operate = true;
+    with_current(|core| may_operate = core.may_operate());
+    if !may_operate {
+        yield_now().await;
+    }
     loop {
         match op() {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {

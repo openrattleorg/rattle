@@ -1,13 +1,17 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from Rattle.antt.specs.Term use Term, number, ◌·◌
-from Rattle.quote.specs.Basic use constructor, quote_list
+from Rattle.quote.specs.Basic use constructor, item, quote_list
 from Rattle.quote.specs.Operators use quote_bulk_op
 from Rattle.quote.specs.Rvalues use
     quote_function_ref, quote_generic_arg, quote_operand, quote_place, quote_rvalue, quote_vector_op
 from Rattle.quote.specs.Types use quote_term, quote_ty
 use RattleLanguage.Syntax as mir
+from native.Bool use ltb
+from std.Bool use cond
+from std.Option use Option, none, some
 
 abbrev pub quote_abort_kind : mir.AbortKind → Term
 quote_abort_kind mir.user_abort = constructor "user_abort"
@@ -66,12 +70,31 @@ abbrev mutual
       constructor "arm" · quote_list number keys · quote_body body · quote_arms arms
   quote_arms (mir.otherwise body) = constructor "otherwise" · quote_body body
 
+abbrev pub byte_in : mir.Constant → Option ℕ
+byte_in (mir.scalar_constant (mir.int mir.u8) bits) = cond (ltb bits 256) (some bits) none
+byte_in _ = none
+
+-- Takes so many bytes, if there are that many, and adds them to the end of a number. It also gives the
+-- constants after them. The lemma `puts_back` proves that `sixteen_bytes` gives them back.
+abbrev pub taken : (count earlier : ℕ) → mir.Constants → Option (ℕ × mir.Constants)
+taken zero earlier later = some (earlier, later)
+taken (suc _) _ mir.no_constants = none
+taken (suc count) earlier (mir.next_constant first later) = elim (byte_in first) [
+  | some byte ↦ taken count (earlier * 256 + byte) later
+  | none ↦ none
+]
+
+abbrev pub packed_or : Option (ℕ × mir.Constants) → (after_all otherwise : Term) → Term
+packed_or (some it) after_all _ =
+    item "RattleGenerated" "Terms" "sixteen_bytes" · number it.0 · after_all
+packed_or none _ otherwise = otherwise
+
 abbrev mutual
   pub quote_constant : mir.Constant → Term
   quote_constant (mir.scalar_constant ty bits) =
       constructor "scalar_constant" · quote_ty ty · number bits
   quote_constant (mir.aggregate_constant ty variant fields) =
-      constructor "aggregate_constant" · quote_ty ty · number variant · quote_constants fields
+      constructor "aggregate_constant" · quote_ty ty · number variant · quote_after 0 fields
   quote_constant (mir.repeat_constant ty count element) =
       constructor "repeat_constant" · quote_ty ty · number count · quote_constant element
   quote_constant (mir.function_constant id arguments) =
@@ -80,7 +103,13 @@ abbrev mutual
   quote_constant (mir.static_constant id offset) =
       constructor "static_constant" · number id · number offset
 
-  pub quote_constants : mir.Constants → Term
-  quote_constants mir.no_constants = constructor "no_constants"
-  quote_constants (mir.next_constant constant fields) =
-      constructor "next_constant" · quote_constant constant · quote_constants fields
+  -- The first few are in the term already.
+  pub quote_after : (written : ℕ) → mir.Constants → Term
+  quote_after _ mir.no_constants = constructor "no_constants"
+  quote_after (suc written) (mir.next_constant _ later) = quote_after written later
+  quote_after zero (mir.next_constant first later) =
+      packed_or (taken 16 0 (mir.next_constant first later)) (quote_after 15 later) (
+        constructor "next_constant" · quote_constant first · quote_after 0 later)
+
+abbrev pub quote_constants : mir.Constants → Term
+quote_constants = quote_after 0

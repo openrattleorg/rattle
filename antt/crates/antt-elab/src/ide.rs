@@ -403,6 +403,8 @@ impl FrontEnd for Surface {
 /// Everything precomputed from one check of the file, as [`session::try_check_with`] makes it; the answers are plain data, unless the session is kept.
 pub struct SurfaceAnalysis {
     tokens: Vec<Token>,
+    /// At a line break or EOF, typing still extends a line or unfinished block comment.
+    open_comments: Vec<Span>,
     /// the text whose types were recorded, if not all were
     typed: Option<Span>,
     /// then, all the places that have types
@@ -470,6 +472,12 @@ pub struct SurfaceAnalysis {
     goals: Vec<(Span, Vec<crate::report::Goal>)>,
     /// [`smallest_nodes`] of `goals`, made at the first question
     smallest_goal: Stretches,
+    /// goals synthesized from refusals at steps that are no holes (the type each was checked
+    /// against): consulted only by `hover`, never as holes, so hole actions and `goals()`
+    /// see only real holes
+    step_goals: Vec<(Span, Vec<crate::report::Goal>)>,
+    /// [`smallest_nodes`] of `step_goals`, made at the first question
+    smallest_step_goal: Stretches,
     /// the caller's own bound on a type's text, if it set one ([`crate::report::WholeTypes::limit`])
     type_limit: Option<usize>,
     /// the imported modules' sources as read, each with where this file imports it
@@ -948,7 +956,10 @@ fn analyze_in(
     let visible = |s: Span| antt_ide::Span::visible(text, s.start as usize, s.end as usize);
     let (project, found) = located(path, stack, resolver);
     let plugins = (found.as_ref()).map_or_else(|_| Default::default(), |(_, r)| r.plugins());
-    let mended = mended(text, &found, stack);
+    let mut mended = mended(text, &found, stack);
+    for e in mended.iter_mut().flat_map(|it| &mut it.errors) {
+        crate::project::quote_nothing_through_a_link(&mut e.message, Some(path));
+    }
     let written = text;
     let (text, unread, aside) = match &mended {
         Some(it) => (&*it.text, &it.errors[..], &it.aside[..]),
@@ -1273,6 +1284,7 @@ fn analyze_in(
         }
     }
     let mut goal_hovers: Map<Span, Vec<crate::report::Goal>> = Map::default();
+    let mut step_goal_hovers: Map<Span, Vec<crate::report::Goal>> = Map::default();
     let plain = recovery::without_comments(written);
     let lines = recovery::Lines::of(&plain);
     let item_around = |at: u32| {
@@ -1336,6 +1348,43 @@ fn analyze_in(
                 message: worded(e),
                 related: places(&e.related),
             });
+            // (a step that is no hole still stands at a goal: the type it was checked against,
+            // where the refusal recorded it in its sides. Kept apart from the holes' goals, so
+            // hole actions, completion, and `goals()` never see it; `hover` alone consults it,
+            // and only where no name stands. Only the first such refusal at a span.)
+            if matches!(
+                e.kind,
+                crate::elab::error::ElabErrorKind::TypeMismatch
+                    | crate::elab::error::ElabErrorKind::ExpectedRecord
+                    | crate::elab::error::ElabErrorKind::ExpectedType
+                    | crate::elab::error::ElabErrorKind::ExpectedFunctionType
+            ) {
+                use crate::message::Part;
+                let text = e
+                    .sides
+                    .as_ref()
+                    .and_then(|sides| sides.expected.as_ref())
+                    // (no `use` line of the message stands in a hover)
+                    .map(Part::with_whole_paths)
+                    .and_then(|part| match &part {
+                        Part::Term(t) | Part::Clipped(t, _) => {
+                            Some(crate::message::antt_syntax::term(t))
+                        }
+                        _ => None,
+                    })
+                    .filter(|text| !text.is_empty());
+                if let Some(text) = text {
+                    let at = put_aside(e.span.start, e.span.end).unwrap_or(e.span);
+                    let goals_at = step_goal_hovers.entry(at).or_default();
+                    if !goals_at.iter().any(|g| g.span == e.span) {
+                        goals_at.push(crate::report::Goal {
+                            span: e.span,
+                            goal: Some(crate::report::Shown::text(text)),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
         }
         for note in &d.noted {
             diagnostics.push(Diagnostic {
@@ -1829,8 +1878,16 @@ fn analyze_in(
             signatures: Default::default(),
         })
     });
+    // Syntax recovery can replace an unfinished comment with a hole.
+    let open_comments = crate::token::comments(written, 0, written.len())
+        .filter_map(|(span, kind)| match kind {
+            crate::token::Comment::Block { closed: true } => None,
+            _ => Some(span),
+        })
+        .collect();
     SurfaceAnalysis {
         tokens,
+        open_comments,
         typed,
         untyped: untyped.unwrap_or_default(),
         long,
@@ -1865,6 +1922,8 @@ fn analyze_in(
         refused,
         goals: goal_hovers.into_sorted().collect(),
         smallest_goal: Default::default(),
+        step_goals: step_goal_hovers.into_sorted().collect(),
+        smallest_step_goal: Default::default(),
         type_limit: whole_types.and_then(|whole| whole.limit),
         caught,
     }
@@ -1876,6 +1935,7 @@ impl SurfaceAnalysis {
     fn only(text: &str, message: String, project: Option<Located>) -> SurfaceAnalysis {
         SurfaceAnalysis {
             tokens: Vec::new(),
+            open_comments: Vec::new(),
             typed: None,
             untyped: Vec::new(),
             long: [false; 2],
@@ -1916,6 +1976,8 @@ impl SurfaceAnalysis {
             refused: Some(message),
             goals: Vec::new(),
             smallest_goal: Default::default(),
+            step_goals: Vec::new(),
+            smallest_step_goal: Default::default(),
             type_limit: None,
             caught: Vec::new(),
         }
@@ -2639,7 +2701,7 @@ impl SurfaceAnalysis {
     fn blank_at(&self, offset: u32) -> Option<(Span, &Printed)> {
         let span = Span {
             start: offset,
-            end: offset + 1,
+            end: offset.checked_add(1)?,
         };
         let blank = self.blanks.contains(&span);
         Some((span, self.types.get(&span).filter(|_| blank)?))
@@ -2714,6 +2776,48 @@ impl Analysis for SurfaceAnalysis {
     fn caught(&self) -> Vec<antt_ide::Caught> {
         self.caught.clone()
     }
+    fn is_partial(&self) -> bool {
+        self.typed.is_some() && !self.untyped.is_empty()
+    }
+    fn completions(&self, offset: u32) -> Vec<(String, TokenKind)> {
+        let i = self.open_comments.partition_point(|span| span.end < offset);
+        if self
+            .open_comments
+            .get(i)
+            .is_some_and(|span| span.start <= offset)
+        {
+            return Vec::new();
+        }
+        let next = self.tokens.partition_point(|t| t.span.end <= offset);
+        if self.tokens.get(next).is_some_and(|t| {
+            t.span.contains(offset) && matches!(t.kind, TokenKind::Comment | TokenKind::String)
+        }) {
+            return Vec::new();
+        }
+        self.names_at(offset)
+    }
+    fn goal_hints(&self, range: antt_ide::Span) -> Vec<(antt_ide::Span, String)> {
+        self.goals
+            .iter()
+            .filter_map(|(at, goals)| {
+                if at.end <= range.start || at.end > range.end || self.aside.contains(at) {
+                    return None;
+                }
+                let ty = crate::report::goal_type_text_behind(goals.first()?, 2);
+                let mut label = format!(
+                    "⊢ {}",
+                    ty.chars()
+                        .take_while(|c| !matches!(c, '\r' | '\n'))
+                        .take(78)
+                        .collect::<String>()
+                );
+                if label.len() < "⊢ ".len() + ty.len() || goals.len() > 1 {
+                    label.push('…');
+                }
+                Some(((*at).into(), label))
+            })
+            .collect()
+    }
     fn answers_at(&self, offset: u32) -> bool {
         let before = self.tokens.partition_point(|it| it.span.start <= offset);
         let a_comment = |it: &Token| it.kind == TokenKind::Comment && offset < it.span.end;
@@ -2787,7 +2891,38 @@ impl Analysis for SurfaceAnalysis {
             .collect();
         all.into_iter().cloned().collect()
     }
+    fn references(&self, matches: &dyn Fn(&DefSite) -> bool) -> Vec<antt_ide::Span> {
+        // Use the actual occurrences, including the parts of a mixfix name.
+        // Looking up each colored token would also count a caret immediately
+        // after a name, and miss rows that have no token of their own.
+        let mut uses = Vec::new();
+        for rows in self.refs.chunk_by(|a, b| a.occurrence == b.occurrence) {
+            let [r] = rows else { continue };
+            if r.kind == ResKind::Hole || (r.site.file == FILE && r.site.span == r.occurrence) {
+                continue;
+            }
+            if let Some(site) = self.def_site(LeadsTo {
+                site: r.site,
+                item: r.item,
+            }) && matches(&site)
+            {
+                uses.push(r.occurrence.into());
+            }
+        }
+        // A module name on a 'mod' line has no resolution row.
+        for (at, child) in &self.children {
+            if child.as_ref().is_some_and(matches) {
+                uses.push((*at).into());
+            }
+        }
+        uses.sort_unstable();
+        uses.dedup();
+        uses
+    }
     fn definition(&self, offset: u32) -> Vec<DefSite> {
+        if self.comment_at(offset).is_some() {
+            return Vec::new();
+        }
         self.refs_at(offset)
             .iter()
             // a hole's row points at itself: there is nowhere to go
@@ -2935,6 +3070,38 @@ impl Analysis for SurfaceAnalysis {
                 declared_names: Vec::new(),
                 instantiated_names: Vec::new(),
                 declared_cut: None,
+                instantiated_cut: None,
+            });
+        }
+        // a failing step that is no hole: what it was checked against, where no name stands
+        if let Some((span, gs)) = smallest_at(&self.step_goals, &self.smallest_step_goal, offset)
+            && !self
+                .refs_at(offset)
+                .first()
+                .is_some_and(|r| r.occurrence.start <= offset && offset < r.occurrence.end)
+            && !self
+                .node_at(offset)
+                .is_some_and(|(s, _)| s != *span && s.start >= span.start && s.end <= span.end)
+        {
+            let declared = gs
+                .iter()
+                .map(|g| format!("⊢ {}", crate::report::goal_type_text_behind(g, 2)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let shown = self.within_the_limit(Printed {
+                text: declared,
+                names: Vec::new(),
+                cut: None,
+            });
+            return Some(Hover {
+                span: (*span).into(),
+                declared: shown.text,
+                instantiated: None,
+                context: None,
+                doc: None,
+                declared_names: Vec::new(),
+                instantiated_names: Vec::new(),
+                declared_cut: shown.cut,
                 instantiated_cut: None,
             });
         }

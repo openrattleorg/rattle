@@ -3,12 +3,13 @@
 
 -- What the iterators yield that cut a slice where a function says to.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Traits.Cmp use Ordering, is_le
 from Rattle.core.specs.Traits.Iterator use Steps
 from Rattle.core.specs.Sequences.Slice use HasAt, IsKept, LendsHalves
 from RattleOwnership.References use MutValue, RefValue
 from native.List use drop, length, take
 from std.Bool use Bool, cond, false, not, true
-from std.List use List
+from std.List use List, [], ◌∷◌
 from std.Logic use Lift
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -183,3 +184,22 @@ mod _ {ℓ} {A F : Type 0} where
 
     abbrev pub last_break : List A → F → Option ℕ → F → Type ℓ
     last_break list = FindsLast (OfNeighbors post list) false (length list - 1)
+
+-- ---- Asking each element for its key
+
+mod _ {ℓ} {A F K : Type 0} (cmp : K → K → Option Ordering)
+    (post : F → RefValue A → K → F → Type ℓ) where
+  -- The next element is asked for its key, and the answer is whether that is in order after the
+  -- key before it, which the state remembers.
+  abbrev pub OfNextKey : List A → Asks {ℓ} (F × K)
+  OfNextKey list (f, earlier) place answer (after, later) =
+      (x : A) × HasAt list (place + 1) x
+      × post f (record { now = x }) later after
+      × (answer ≡ is_le (cmp earlier later))
+
+  -- The first element whose next one has a key that isn't in order after its own.
+  abbrev pub first_break_by_key : List A → F → Option ℕ → F → Type ℓ
+  first_break_by_key [] f found after = Lift {0, ℓ} ((found ≡ none) × (after ≡ f))
+  first_break_by_key (first ∷ rest) f found after =
+      (key : K) × (next : F) × (last : K) × post f (record { now = first }) key next
+      × FindsFirst (OfNextKey (first ∷ rest)) false (length rest) (next, key) found (after, last)

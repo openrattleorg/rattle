@@ -1,0 +1,172 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- X25519 as RFC 7748 (January 2016) defines it in section 5. Section numbers are RFC 7748's, and the names those
+-- of its pseudo-code.
+--
+-- A scalar and a u-coordinate are lists of 32 bytes, each below 256. Field elements are natural numbers below p,
+-- and the field operations are those of natural numbers, reduced mod p. Nothing here is code: the contracts in
+-- src/x25519.rt say that the code computes `x25519`.
+--
+-- What is not here: that the ladder computes a scalar multiple on the curve. RFC 7748 gives the ladder as the
+-- definition of the function, and this file follows it.
+
+mod specs where
+pub mod Vectors
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_or, set
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+-- 4.1: p = 2^255 - 19.
+abbrev pub P : ℕ
+P = 2 ^ 255 - 19
+
+-- 5: a24 = (486662 - 2) / 4 = 121665 for curve25519.
+abbrev pub a24 : ℕ
+a24 = 121665
+
+-- ---- Encoding and decoding (section 5)
+
+-- decodeLittleEndian: sum of b[i] << 8*i.
+abbrev pub decodeLittleEndian : List ℕ → ℕ
+decodeLittleEndian [] = 0
+decodeLittleEndian (byte ∷ rest) = byte + 256 * decodeLittleEndian rest
+
+-- The `count` low bytes of a number, the least significant first.
+abbrev pub le_bytes : (count n : ℕ) → List ℕ
+le_bytes zero _ = []
+le_bytes (suc count) n = n % 256 ∷ le_bytes count (n / 256)
+
+-- decodeUCoordinate, for bits = 255: "u_list[-1] &= (1<<(bits%8))-1", that is 127, then decodeLittleEndian. The
+-- result is taken mod p: "Implementations MUST accept non-canonical values and process them as if they had been
+-- reduced modulo the field prime."
+abbrev pub decodeUCoordinate : List ℕ → ℕ
+decodeUCoordinate u = decodeLittleEndian (set u 31 (bit_and (get_or u 31 0) 127)) % P
+
+-- encodeUCoordinate: "u = u % p", then the 32 little-endian bytes.
+abbrev pub encodeUCoordinate : ℕ → List ℕ
+encodeUCoordinate u = le_bytes 32 (u % P)
+
+-- decodeScalar25519: "k_list[0] &= 248; k_list[31] &= 127; k_list[31] |= 64".
+abbrev pub clampScalar : List ℕ → List ℕ
+clampScalar k =
+    let k1 = set k 0 (bit_and (get_or k 0 0) 248) in
+    let k2 = set k1 31 (bit_and (get_or k1 31 0) 127) in
+    set k2 31 (bit_or (get_or k2 31 0) 64)
+
+abbrev pub decodeScalar25519 : List ℕ → ℕ
+decodeScalar25519 k = decodeLittleEndian (clampScalar k)
+
+-- ---- The field
+
+abbrev pub fadd : ℕ → ℕ → ℕ
+fadd a b = (a + b) % P
+
+abbrev pub fsub : ℕ → ℕ → ℕ
+fsub a b = (a + (P - b % P)) % P
+
+abbrev pub fmul : ℕ → ℕ → ℕ
+fmul a b = a * b % P
+
+-- ---- The ladder (section 5)
+
+-- "If the constant-time cswap is given 1, it swaps": the function it computes.
+abbrev pub cswap : ℕ → ℕ → ℕ → ℕ × ℕ
+cswap swap a b = cond (eqb swap 1) (b, a) (a, b)
+
+-- The body of the loop between the two conditional swaps: the new (x_2, z_2, x_3, z_3).
+abbrev pub ladderStep : (x_1 x_2 z_2 x_3 z_3 : ℕ) → ℕ × ℕ × ℕ × ℕ
+ladderStep x_1 x_2 z_2 x_3 z_3 =
+    let A = fadd x_2 z_2 in
+    let AA = fmul A A in
+    let B = fsub x_2 z_2 in
+    let BB = fmul B B in
+    let E = fsub AA BB in
+    let C = fadd x_3 z_3 in
+    let D = fsub x_3 z_3 in
+    let DA = fmul D A in
+    let CB = fmul C B in
+    (fmul AA BB,
+      fmul E (fadd AA (fmul a24 E)),
+      fmul (fadd DA CB) (fadd DA CB),
+      fmul x_1 (fmul (fsub DA CB) (fsub DA CB)))
+
+pub record State : Type 0 where
+  pub x_2 : ℕ
+  pub z_2 : ℕ
+  pub x_3 : ℕ
+  pub z_3 : ℕ
+  pub swap : ℕ
+
+-- One turn of "For t = bits-1 down to 0".
+unfoldable pub turn : (x_1 k t : ℕ) → State → State
+turn x_1 k t s =
+    let k_t = k / 2 ^ t % 2 in
+    let swap = bit_xor s.swap k_t in
+    let X = cswap swap s.x_2 s.x_3 in
+    let Z = cswap swap s.z_2 s.z_3 in
+    let new = ladderStep x_1 X.0 Z.0 X.1 Z.1 in
+    record { x_2 = new.0; z_2 = new.1; x_3 = new.2; z_3 = new.3; swap = k_t; }
+
+-- The turns t = count - 1 down to 0.
+unfoldable pub loop : (x_1 k count : ℕ) → State → State
+loop x_1 k zero s = s
+loop x_1 k (suc t) s = loop x_1 k t (turn x_1 k t s)
+
+-- "x_1 = u; x_2 = 1; z_2 = 0; x_3 = u; z_3 = 1; swap = 0"
+abbrev pub start : ℕ → State
+start u = record { x_2 = 1; z_2 = 0; x_3 = u; z_3 = 1; swap = 0; }
+
+-- "Return x_2 * (z_2^(p - 2))", after the last conditional swap, for any function that stands for the power.
+abbrev pub result : (inverse : ℕ → ℕ) → State → ℕ
+result inverse s =
+    let X = cswap s.swap s.x_2 s.x_3 in
+    let Z = cswap s.swap s.z_2 s.z_3 in
+    fmul X.0 (inverse Z.0)
+
+abbrev pub x25519With : (inverse : ℕ → ℕ) (k u : List ℕ) → List ℕ
+x25519With inverse k u =
+    let x_1 = decodeUCoordinate u in
+    encodeUCoordinate (result inverse (loop x_1 (decodeScalar25519 k) 255 (start x_1)))
+
+-- 5: X25519(k, u).
+abbrev pub x25519 : (k u : List ℕ) → List ℕ
+x25519 k u = x25519With (λ z. z ^ (P - 2) % P) k u
+
+-- ---- The limbs of src/x25519.rt, which RFC 7748 does not have.
+
+-- A number in five limbs of 51 bits, the lowest first.
+abbrev pub value : List ℕ → ℕ
+value h =
+    get_or h 0 0 + get_or h 1 0 * 2 ^ 51 + get_or h 2 0 * 2 ^ 102 + get_or h 3 0 * 2 ^ 153 + get_or h 4 0 * 2 ^ 204
+
+-- Every limb below 2^52: what passes between the field operations.
+abbrev pub Fits : List ℕ → Type 0
+Fits h =
+    (get_or h 0 0 < 2 ^ 52) × (get_or h 1 0 < 2 ^ 52) × (get_or h 2 0 < 2 ^ 52) × (get_or h 3 0 < 2 ^ 52)
+    × (get_or h 4 0 < 2 ^ 52)
+
+-- What a carry pass takes.
+abbrev pub Loose : List ℕ → Type 0
+Loose h =
+    (get_or h 0 0 < 2 ^ 54) × (get_or h 1 0 < 2 ^ 54) × (get_or h 2 0 < 2 ^ 54) × (get_or h 3 0 < 2 ^ 54)
+    × (get_or h 4 0 < 2 ^ 54)
+
+-- What a carry pass leaves of limbs below 2^52: limb 1 may be 2^51, and then limb 0 is small.
+abbrev pub Carried : List ℕ → Type 0
+Carried h =
+    (get_or h 0 0 < 2 ^ 51) × (get_or h 1 0 ≤ 2 ^ 51) × (get_or h 2 0 < 2 ^ 51) × (get_or h 3 0 < 2 ^ 51)
+    × (get_or h 4 0 < 2 ^ 51) × (2 ^ 51 ≤ get_or h 1 0 → get_or h 0 0 < 38)
+
+-- Every limb below 2^51.
+abbrev pub Tight : List ℕ → Type 0
+Tight h =
+    (get_or h 0 0 < 2 ^ 51) × (get_or h 1 0 < 2 ^ 51) × (get_or h 2 0 < 2 ^ 51) × (get_or h 3 0 < 2 ^ 51)
+    × (get_or h 4 0 < 2 ^ 51)
+
+-- The five sums of products of a multiplication.
+abbrev pub Wide : (t0 t1 t2 t3 t4 : ℕ) → Type 0
+Wide t0 t1 t2 t3 t4 = (t0 < 2 ^ 115) × (t1 < 2 ^ 115) × (t2 < 2 ^ 115) × (t3 < 2 ^ 115) × (t4 < 2 ^ 115)

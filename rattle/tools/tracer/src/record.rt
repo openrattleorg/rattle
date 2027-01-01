@@ -1,0 +1,29 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Makes a copy of any executable that records its calls.
+
+#![dialect(Rust)]
+
+mod handler;
+mod start;
+
+use crate::format::PAGE_BYTES;
+use crate::instrument::code::Code;
+use crate::instrument::elf::Executable;
+
+/// Changes `file` so that it records calls to `calls`.
+pub fn record(file: &mut Vec<u8>, calls: &str) -> Result<(), String> {
+    let executable = Executable::parse_any(file).map_err(|reason| format!("the program {reason}"))?;
+    // The selector is the first byte of a page of zeros below the code.
+    let selector = executable.end;
+    let mut code = Code::new(executable.code_address(PAGE_BYTES));
+    let handler = handler::emit(&mut code, selector);
+    let start = start::emit(&mut code, calls, &handler, selector, executable.entry);
+    // The start jumps to the program's entry, and a jump reaches 2 GiB.
+    if executable.entry.abs_diff(code.here()) >= 1 << 31 {
+        return Err(String::from("the program is too large: its entry is over 2 GiB from its end"));
+    }
+    executable.extend(file, PAGE_BYTES, code.bytes(), start);
+    Ok(())
+}

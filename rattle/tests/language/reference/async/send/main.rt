@@ -1,0 +1,39 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// A `dyn` of a trait whose method promises a future that is `Send`. `rustc` refuses this program.
+
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+
+fn run<F: Future>(mut future: F) -> F::Output {
+    loop {
+        if let Poll::Ready(output) = future.poll(&mut Context::from_waker(Waker::noop())) {
+            return output;
+        }
+    }
+}
+
+// reference: async.dyn
+trait Sent {
+    fn number(&self) -> impl Future<Output = u32> + Send;
+}
+
+struct Same(u32);
+
+impl Sent for Same {
+    async fn number(&self) -> u32 {
+        self.0
+    }
+}
+
+fn check_send<T: Send>(value: T) -> T {
+    value
+}
+
+fn main() {
+    let sent: Box<dyn Sent + Sync> = Box::new(Same(5));
+    println!("{}", run(check_send(sent.number())));
+}

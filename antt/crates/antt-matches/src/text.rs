@@ -583,6 +583,17 @@ pub struct PatPlace<T: Types> {
 clone_struct!(PatPlace { column, path });
 
 impl<T: Types> PatPlace<T> {
+    /// The place in the matched value, where the columns are the fields of its constructor `c` (12.1).
+    pub fn beneath(&self, c: T::Con) -> PatPlace<T> {
+        let field = PatStep::Con(c, self.column);
+        PatPlace {
+            column: 0,
+            path: std::iter::once(field)
+                .chain(self.path.iter().copied())
+                .collect(),
+        }
+    }
+
     /// A bare column.
     pub fn column(column: usize) -> PatPlace<T> {
         PatPlace {

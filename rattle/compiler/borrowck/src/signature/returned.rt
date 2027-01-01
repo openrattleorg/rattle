@@ -6,6 +6,9 @@
 //! Each is the longest of the function's own that all that flows into it outlives. Of several unrelated
 //! ones, it is one that outlives the type's `+ 'a`. The usual check then runs with that choice, so a wrong
 //! one is only an error. It is left out if the walk that finds the choice shows that it would pass.
+//!
+//! In the logic, no lifetime varies inside a function's type. So a second walk takes those as equal, and a
+//! `fn(&'a u8)` keeps its `'a`, although `'static` is longer. That choice counts only if it would pass.
 
 ghost { from Rattle.body.specs.Ranges use IsInRange };
 ghost { from Rattle.borrowck.specs.Faults use FailsIf, KeepsFault, ListsIf };
@@ -28,6 +31,7 @@ use crate::origins::Holder;
 use crate::regions::{Instance, Relations};
 use crate::signature::promised::find_named;
 use crate::signature::{Unmet, at_home, lifetime_of, open_index, still_unmet};
+use crate::solution::equate_in_code;
 use crate::witnesses::promises::read_promises;
 use crate::{Error, Scratch};
 use base::checked::to_u32;
@@ -58,6 +62,10 @@ struct Limits {
     is_checked: bool,
     /// How many more choices may be tried for that.
     tries_left: u32,
+    /// Whether lifetimes inside a function's type are taken as equal.
+    equates: bool,
+    /// Whether some walk relates any of those.
+    has_code: bool,
 }
 
 /// An open lifetime, and a choice for it.
@@ -84,10 +92,11 @@ impl Scratch {
         ensures own { FailsIf self.new.walk.relations.tables result }
         ensures items { tested.new.items.now ≡ tested.old.items.now }
     {
-        let RealTypes { items, .. } = self.choose_and_check(tested, local, bodies, witnesses)?;
+        let RealTypes { items, .. } = self.choose_and_check(tested, local, bodies, witnesses, &[])?;
         Ok(items)
     }
 
+    /// If there is just one such type, callers rely on it to outlive what is `promised`.
     #[cold]
     pub fn choose_and_check(
         &mut self,
@@ -95,6 +104,7 @@ impl Scratch {
         local: &[Item],
         bodies: &[(ItemId, &Function)],
         witnesses: &[(ItemId, Ty)],
+        promised: &[Lifetime],
     ) -> Result<RealTypes, Error>
         requires { All (λ it. IsInRange it.1.now) bodies.now }
         ensures own { FailsIf self.new.walk.relations.tables result }
@@ -102,19 +112,30 @@ impl Scratch {
     {
         self.forgive();
         let bodies = known::in_range(bodies).ok_or(Error::IllFormed)?;
-        let chosen = self.choose(tested, local, &bodies, witnesses);
+        let mut chosen = self.choose(tested, local, &bodies, witnesses, promised, false);
+        if let Some((_, true)) = chosen
+            && let Some(mut equal) = self.choose(tested, local, &bodies, witnesses, promised, true)
+            && equal.0.is_checked
+        {
+            // So it would pass the usual check. That runs all the same.
+            equal.0.is_checked = false;
+            chosen = Some(equal);
+        }
         self.walk.relations.tables.fault()?;
-        chosen.ok_or(Error::IllFormed)
+        Ok(chosen.ok_or(Error::IllFormed)?.0)
     }
 
-    /// `None` if what elaboration gave is ill formed.
+    /// Also says whether any lifetimes inside a function's type are related, and takes those as equal if
+    /// `equates` is set. `None` if what elaboration gave is ill formed.
     fn choose(
         &mut self,
         tested: &mut Tested<'_>,
         local: &[Item],
         bodies: &[(ItemId, Ranged<'_>)],
         witnesses: &[(ItemId, Ty)],
-    ) -> Option<RealTypes>
+        promised: &[Lifetime],
+        equates: bool,
+    ) -> Option<(RealTypes, bool)>
         ensures own { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
         ensures items { tested.new.items.now ≡ tested.old.items.now }
     {
@@ -133,9 +154,12 @@ impl Scratch {
             refused: Vec::new(),
             is_checked: false,
             tries_left: CHOICES_TO_TRY_FOR_ONE_WALK,
+            equates,
+            has_code: false,
         };
         if count > 0 && inherited > 0 {
-            self.walk.relations.unheld.is_tracked = goes_by_held(tested.items(), open, bodies);
+            self.walk.relations.unheld.is_tracked = !equates
+                && goes_by_held(tested.items(), open, bodies);
             let (mut marks, mut listing) = (tested.marks(), Listing::new());
             let known = Known::of_bodies(
                 tested,
@@ -160,10 +184,11 @@ impl Scratch {
         }
 
         limits.spread();
-        Some(RealTypes {
+        let types = RealTypes {
             items: with_lifetimes(open, Some(&limits))?.0,
-            is_checked: limits.is_checked && limits.suit_all(open.first()?.id(), count),
-        })
+            is_checked: limits.is_checked && limits.suit_all(open.first()?.id(), count, promised),
+        };
+        Some((types, limits.has_code))
     }
 
     /// Checks that each witness shows what its impl says, at the lifetimes that the impl has. No method
@@ -507,6 +532,10 @@ impl Limits {
     fn add(&mut self, relations: &mut Relations, is_own_body: bool) -> bool
         ensures { Grows relations.old.tables relations.new.tables }
     {
+        self.has_code |= relations.tables.has_in_code();
+        if self.equates {
+            equate_in_code(relations);
+        }
         let mut are_open = true;
         for unmet in still_unmet(relations) {
             match (
@@ -573,17 +602,27 @@ impl Limits {
         }
     }
 
-    /// Whether the only type's longest choices meet every bound that was found.
-    fn suit_all(&self, ty: ItemId, count: u32) -> bool {
+    /// Whether the only type's longest choices outlive what is `promised`, and meet every bound that was
+    /// found.
+    fn suit_all(&self, ty: ItemId, count: u32, promised: &[Lifetime]) -> bool {
         let mut chosen = Vec::new();
         for open in 0..count {
             let Some(choice) = self.best(ty, open) else {
                 return false;
             };
+            if !promised.iter().all(|it| self.outlives(choice, *it)) {
+                return false;
+            }
             chosen.push((open, choice));
         }
         let mut refused = self.refused.iter();
         !refused.any(|it| chosen.contains(&it.0) && chosen.contains(&it.1))
+    }
+
+    /// Whether the signature says that the origin `longer` outlives this lifetime.
+    fn outlives(&self, longer: u32, lifetime: Lifetime) -> bool {
+        let mut known = self.known.iter();
+        known.any(|it| it.0 == longer && lifetime_of(OriginId::new(it.1)) == lifetime)
     }
 
     fn spread(&mut self) {

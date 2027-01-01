@@ -1,0 +1,192 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic of five limbs of 51 bits modulo p = 2^255 - 19. Nothing here speaks of the program.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x25519.specs use Carried, Fits, P, Tight, value
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_and-zero, bit_and_comm, bit_xor-lt-two-pow, bit_xor-zero, bit_xor_cancel_left,
+    mul-two-pow-bit_or, bit_or_comm, zero-bit_and, bit_or-zero, zero-bit_or
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from native.Nat use add-mul-mod_self_left, mod-eq_of_lt, mul-le-mul, mul-mod, pow-add, two-pow-succ, mod-mod
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An element that indexing gave.
+pub item : (l : List ℕ) (n x : ℕ) → n < length l → get_elem? l n ≡ some x → get_or l n 0 ≡ x
+item l n x inside is = some-injective (get_or l n 0) x (sym (get_elem?-eq-get_or l 0 inside) ∙ is)
+
+pub value-five : (a b c d e : ℕ) →
+  value [ a, b, c, d, e ] ≡ a + b * 2 ^ 51 + c * 2 ^ 102 + d * 2 ^ 153 + e * 2 ^ 204
+unfolding get_or
+value-five a b c d e = refl
+
+-- A multiple of p changes nothing mod p.
+pub mod-of-multiple : (a b q : ℕ) → a + P * q ≡ b → a % P ≡ b % P
+mod-of-multiple a b q e = sym (add-mul-mod_self_left a P q) ∙ ap (◌% P) e
+
+pub mask51 : (x : ℕ) → bit_and x 2251799813685247 ≡ x % 2 ^ 51
+mask51 x = bit_and-two-pow-sub-one 51 x
+
+-- One carry pass over h0 to h4: what it leaves, and p times what it took off.
+pub carry-sum : (h0 h1 h2 h3 h4 v1 v2 v3 v4 low : ℕ)
+    → v1 ≡ h1 + h0 / 2 ^ 51 → v2 ≡ h2 + v1 / 2 ^ 51 → v3 ≡ h3 + v2 / 2 ^ 51 → v4 ≡ h4 + v3 / 2 ^ 51
+    → low ≡ h0 % 2 ^ 51 + 19 * (v4 / 2 ^ 51)
+    → value [ low % 2 ^ 51, v1 % 2 ^ 51 + low / 2 ^ 51, v2 % 2 ^ 51, v3 % 2 ^ 51, v4 % 2 ^ 51 ] + P * (v4 / 2 ^ 51)
+      ≡ value [ h0, h1, h2, h3, h4 ]
+carry-sum h0 h1 h2 h3 h4 v1 v2 v3 v4 low e1 e2 e3 e4 el =
+    let a = value-five (low % 2 ^ 51) (v1 % 2 ^ 51 + low / 2 ^ 51) (v2 % 2 ^ 51) (v3 % 2 ^ 51) (v4 % 2 ^ 51) in
+    let b = value-five h0 h1 h2 h3 h4 in
+    omega (a, b, e1, e2, e3, e4, el)
+
+-- Limbs below 2^52 are left carried.
+pub carry-first : (h0 h1 h2 h3 h4 v1 v2 v3 v4 low : ℕ)
+    → v1 ≡ h1 + h0 / 2 ^ 51 → v2 ≡ h2 + v1 / 2 ^ 51 → v3 ≡ h3 + v2 / 2 ^ 51 → v4 ≡ h4 + v3 / 2 ^ 51
+    → low ≡ h0 % 2 ^ 51 + 19 * (v4 / 2 ^ 51)
+    → h0 < 2 ^ 52 → h1 < 2 ^ 52 → h2 < 2 ^ 52 → h3 < 2 ^ 52 → h4 < 2 ^ 52
+    → Carried [ low % 2 ^ 51, v1 % 2 ^ 51 + low / 2 ^ 51, v2 % 2 ^ 51, v3 % 2 ^ 51, v4 % 2 ^ 51 ]
+unfolding get_or
+carry-first h0 h1 h2 h3 h4 v1 v2 v3 v4 low e1 e2 e3 e4 el b0 b1 b2 b3 b4 =
+    let c0 : h0 / 2 ^ 51 ≤ 1 = omega b0 in
+    let c1 : v1 / 2 ^ 51 ≤ 2 = omega (e1, b1, c0) in
+    let c2 : v2 / 2 ^ 51 ≤ 2 = omega (e2, b2, c1) in
+    let c3 : v3 / 2 ^ 51 ≤ 2 = omega (e3, b3, c2) in
+    let c4 : v4 / 2 ^ 51 ≤ 2 = omega (e4, b4, c3) in
+    let small : low < 2 ^ 51 + 38 = omega (el, c4) in
+    let cl : low / 2 ^ 51 ≤ 1 = omega small in
+    (omega, omega cl, omega, omega, omega, λ big. omega (big, small, cl))
+
+-- A second pass over them leaves every limb below 2^51.
+pub carry-second : (h0 h1 h2 h3 h4 v1 v2 v3 v4 low : ℕ)
+    → v1 ≡ h1 + h0 / 2 ^ 51 → v2 ≡ h2 + v1 / 2 ^ 51 → v3 ≡ h3 + v2 / 2 ^ 51 → v4 ≡ h4 + v3 / 2 ^ 51
+    → low ≡ h0 % 2 ^ 51 + 19 * (v4 / 2 ^ 51)
+    → Carried [ h0, h1, h2, h3, h4 ]
+    → Tight [ low % 2 ^ 51, v1 % 2 ^ 51 + low / 2 ^ 51, v2 % 2 ^ 51, v3 % 2 ^ 51, v4 % 2 ^ 51 ]
+unfolding get_or
+carry-second h0 h1 h2 h3 h4 v1 v2 v3 v4 low e1 e2 e3 e4 el c =
+    let w0 : v1 ≡ h1 = omega (e1, c.0) in
+    let split : (h1 < 2 ^ 51) ⊎ (h1 ≡ 2 ^ 51) = omega c.1 in
+    elim split [
+      inl small ↦
+        let n1 : v1 / 2 ^ 51 ≡ 0 = omega (w0, small) in
+        let n2 : v2 / 2 ^ 51 ≡ 0 = omega (e2, c.2, n1) in
+        let n3 : v3 / 2 ^ 51 ≡ 0 = omega (e3, c.3, n2) in
+        let n4 : v4 / 2 ^ 51 ≡ 0 = omega (e4, c.4, n3) in
+        let nl : low ≡ h0 = omega (el, n4, c.0) in
+        (omega, omega (w0, small, nl, c.0), omega, omega, omega)
+    | inr full ↦
+        let few : h0 < 38 = c.5 (omega full) in
+        let n1 : v1 / 2 ^ 51 ≡ 1 = omega (w0, full) in
+        let n4 : v4 / 2 ^ 51 ≤ 1 = omega (e4, e3, e2, c.2, c.3, c.4, n1) in
+        let nl : low < 2 ^ 51 = omega (el, n4, few) in
+        (omega, omega (w0, full, nl), omega, omega, omega)
+    ]
+
+-- The product of two numbers in limbs: the products that pass 2^255 come back times 19, since 2^255 = 19 mod p.
+mul-splits : (a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 : ℕ) →
+  (a0 + a1 * 2 ^ 51 + a2 * 2 ^ 102 + a3 * 2 ^ 153 + a4 * 2 ^ 204) * (b0 + b1 * 2 ^ 51 + b2 * 2 ^ 102 + b3 * 2 ^ 153 + b4 * 2 ^ 204)
+  ≡ ((a0 * b0 + a1 * (19 * b4) + a2 * (19 * b3) + a3 * (19 * b2) + a4 * (19 * b1))
+    + (a0 * b1 + a1 * b0 + a2 * (19 * b4) + a3 * (19 * b3) + a4 * (19 * b2)) * 2 ^ 51
+    + (a0 * b2 + a1 * b1 + a2 * b0 + a3 * (19 * b4) + a4 * (19 * b3)) * 2 ^ 102
+    + (a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * (19 * b4)) * 2 ^ 153
+    + (a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0) * 2 ^ 204)
+    + P * (a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1
+        + (a2 * b4 + a3 * b3 + a4 * b2) * 2 ^ 51 + (a3 * b4 + a4 * b3) * 2 ^ 102 + a4 * b4 * 2 ^ 153)
+mul-splits a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 = grind
+
+pub mul-limbs : (a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 t0 t1 t2 t3 t4 : ℕ)
+    → t0 ≡ a0 * b0 + a1 * (19 * b4) + a2 * (19 * b3) + a3 * (19 * b2) + a4 * (19 * b1)
+    → t1 ≡ a0 * b1 + a1 * b0 + a2 * (19 * b4) + a3 * (19 * b3) + a4 * (19 * b2)
+    → t2 ≡ a0 * b2 + a1 * b1 + a2 * b0 + a3 * (19 * b4) + a4 * (19 * b3)
+    → t3 ≡ a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * (19 * b4)
+    → t4 ≡ a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0
+    → (t0 + t1 * 2 ^ 51 + t2 * 2 ^ 102 + t3 * 2 ^ 153 + t4 * 2 ^ 204) % P
+      ≡ (a0 + a1 * 2 ^ 51 + a2 * 2 ^ 102 + a3 * 2 ^ 153 + a4 * 2 ^ 204)
+        * (b0 + b1 * 2 ^ 51 + b2 * 2 ^ 102 + b3 * 2 ^ 153 + b4 * 2 ^ 204) % P
+mul-limbs a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 t0 t1 t2 t3 t4 e0 e1 e2 e3 e4 =
+    mod-of-multiple _ _
+      (a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1
+        + (a2 * b4 + a3 * b3 + a4 * b2) * 2 ^ 51 + (a3 * b4 + a4 * b3) * 2 ^ 102 + a4 * b4 * 2 ^ 153)
+      (rw (e0, e1, e2, e3, e4) (sym (mul-splits a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)))
+
+pub product-below : (x y m n : ℕ) → x < m → y < n → x * y ≤ (m - 1) * (n - 1)
+product-below x y m n a b =
+    let p : x ≤ m - 1 = omega a in
+    let q : y ≤ n - 1 = omega b in
+    mul-le-mul p q
+
+pub same-five : (a b c d e a' b' c' d' e' : ℕ) → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d' → e ≡ e'
+    → [ a, b, c, d, e ] ≡ [ a', b', c', d', e' ]
+same-five a b c d e a' b' c' d' e' p q r s t = rw (p, q, r, s, t) refl
+
+pub value-items : (H : List ℕ) → length H ≡ 5 → (x0 x1 x2 x3 x4 : ℕ)
+    → get_elem? H 0 ≡ some x0 → get_elem? H 1 ≡ some x1 → get_elem? H 2 ≡ some x2 → get_elem? H 3 ≡ some x3
+    → get_elem? H 4 ≡ some x4
+    → value H ≡ x0 + x1 * 2 ^ 51 + x2 * 2 ^ 102 + x3 * 2 ^ 153 + x4 * 2 ^ 204
+value-items H n x0 x1 x2 x3 x4 a b c d e =
+    let i0 = item H 0 x0 (omega n) a in
+    let i1 = item H 1 x1 (omega n) b in
+    let i2 = item H 2 x2 (omega n) c in
+    let i3 = item H 3 x3 (omega n) d in
+    let i4 = item H 4 x4 (omega n) e in
+    rw (i0, i1, i2, i3, i4) refl
+
+-- The carries of `reduce`, over the five sums of products.
+pub reduce-sum : (t0 t1 t2 t3 t4 v1 v2 v3 v4 v : ℕ)
+    → v1 ≡ t1 + t0 / 2 ^ 51 → v2 ≡ t2 + v1 / 2 ^ 51 → v3 ≡ t3 + v2 / 2 ^ 51 → v4 ≡ t4 + v3 / 2 ^ 51
+    → v ≡ t0 % 2 ^ 51 + 19 * (v4 / 2 ^ 51)
+    → value [ v % 2 ^ 51, v1 % 2 ^ 51 + v / 2 ^ 51, v2 % 2 ^ 51, v3 % 2 ^ 51, v4 % 2 ^ 51 ] + P * (v4 / 2 ^ 51)
+      ≡ t0 + t1 * 2 ^ 51 + t2 * 2 ^ 102 + t3 * 2 ^ 153 + t4 * 2 ^ 204
+reduce-sum t0 t1 t2 t3 t4 v1 v2 v3 v4 v e1 e2 e3 e4 ev =
+    carry-sum t0 t1 t2 t3 t4 v1 v2 v3 v4 v e1 e2 e3 e4 ev ∙ value-five t0 t1 t2 t3 t4
+
+-- ---- The last reduction (`freeze`)
+
+-- What one limb of the choice by the mask is, when the mask is 0 and when it is all ones.
+pub keeps : (h v mask : ℕ) → mask ≡ 0 → h < 2 ^ 64
+    → bit_or (bit_and h (2 ^ 64 - 1 - mask)) (bit_and (bit_and v 2251799813685247) mask) ≡ h
+keeps h v mask none small =
+    let all : 2 ^ 64 - 1 - mask ≡ 2 ^ 64 - 1 = omega none in
+    let left : bit_and h (2 ^ 64 - 1 - mask) ≡ h =
+      ap (bit_and h) all ∙ bit_and-two-pow-sub-one 64 h ∙ mod-eq_of_lt small in
+    let right : bit_and (bit_and v 2251799813685247) mask ≡ 0 =
+      ap (bit_and (bit_and v 2251799813685247)) none ∙ bit_and-zero (bit_and v 2251799813685247) in
+    ap (λ a. bit_or a (bit_and (bit_and v 2251799813685247) mask)) left ∙ ap (bit_or h) right ∙ bit_or-zero h
+
+pub takes : (h v mask : ℕ) → mask ≡ 2 ^ 64 - 1
+    → bit_or (bit_and h (2 ^ 64 - 1 - mask)) (bit_and (bit_and v 2251799813685247) mask) ≡ v % 2 ^ 51
+takes h v mask all =
+    let none : 2 ^ 64 - 1 - mask ≡ 0 = omega all in
+    let left : bit_and h (2 ^ 64 - 1 - mask) ≡ 0 = ap (bit_and h) none ∙ bit_and-zero h in
+    let below : v % 2 ^ 51 < 2 ^ 64 = omega in
+    let right : bit_and (bit_and v 2251799813685247) mask ≡ v % 2 ^ 51 =
+      ap (bit_and (bit_and v 2251799813685247)) all ∙ bit_and-two-pow-sub-one 64 (bit_and v 2251799813685247)
+      ∙ ap (λ a. a % 2 ^ 64) (mask51 v) ∙ mod-eq_of_lt below in
+    ap (λ a. bit_or a (bit_and (bit_and v 2251799813685247) mask)) left ∙ ap (bit_or 0) right ∙ zero-bit_or (v % 2 ^ 51)
+
+-- With every limb below 2^51, h + 19 passes 2^255 exactly when h >= p, and then its low 255 bits are h - p.
+pub below-p : (h0 h1 h2 h3 h4 v0 v1 v2 v3 v4 : ℕ)
+    → v0 ≡ h0 + 19 → v1 ≡ h1 + v0 / 2 ^ 51 → v2 ≡ h2 + v1 / 2 ^ 51 → v3 ≡ h3 + v2 / 2 ^ 51 → v4 ≡ h4 + v3 / 2 ^ 51
+    → h0 < 2 ^ 51 → h1 < 2 ^ 51 → h2 < 2 ^ 51 → h3 < 2 ^ 51 → h4 < 2 ^ 51
+    → v4 / 2 ^ 51 ≡ 0
+    → value [ h0, h1, h2, h3, h4 ] % P ≡ value [ h0, h1, h2, h3, h4 ]
+below-p h0 h1 h2 h3 h4 v0 v1 v2 v3 v4 e0 e1 e2 e3 e4 b0 b1 b2 b3 b4 none =
+    let a = value-five h0 h1 h2 h3 h4 in
+    let small : value [ h0, h1, h2, h3, h4 ] < P = omega (a, e0, e1, e2, e3, e4, b0, b1, b2, b3, b4, none) in
+    mod-eq_of_lt small
+
+pub above-p : (h0 h1 h2 h3 h4 v0 v1 v2 v3 v4 : ℕ)
+    → v0 ≡ h0 + 19 → v1 ≡ h1 + v0 / 2 ^ 51 → v2 ≡ h2 + v1 / 2 ^ 51 → v3 ≡ h3 + v2 / 2 ^ 51 → v4 ≡ h4 + v3 / 2 ^ 51
+    → h0 < 2 ^ 51 → h1 < 2 ^ 51 → h2 < 2 ^ 51 → h3 < 2 ^ 51 → h4 < 2 ^ 51
+    → v4 / 2 ^ 51 ≡ 1
+    → value [ h0, h1, h2, h3, h4 ] % P ≡ value [ v0 % 2 ^ 51, v1 % 2 ^ 51, v2 % 2 ^ 51, v3 % 2 ^ 51, v4 % 2 ^ 51 ]
+above-p h0 h1 h2 h3 h4 v0 v1 v2 v3 v4 e0 e1 e2 e3 e4 b0 b1 b2 b3 b4 one =
+    let a = value-five h0 h1 h2 h3 h4 in
+    let b = value-five (v0 % 2 ^ 51) (v1 % 2 ^ 51) (v2 % 2 ^ 51) (v3 % 2 ^ 51) (v4 % 2 ^ 51) in
+    let out = value [ v0 % 2 ^ 51, v1 % 2 ^ 51, v2 % 2 ^ 51, v3 % 2 ^ 51, v4 % 2 ^ 51 ] in
+    let more : value [ h0, h1, h2, h3, h4 ] ≡ out + P * 1 = omega (a, b, e0, e1, e2, e3, e4, one) in
+    let small : out < P = omega (b, more, b0, b1, b2, b3, b4) in
+    ap (λ n. n % P) more ∙ add-mul-mod_self_left out P 1 ∙ mod-eq_of_lt small

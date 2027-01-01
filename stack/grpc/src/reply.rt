@@ -1,0 +1,139 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use http2::frame::ErrorCode;
+use http2::hpack::Header;
+
+use crate::call::{field, is_grpc};
+use crate::status::decode_text;
+use crate::{Code, Metadata, Reader, Status};
+
+/// What came of a call, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The head of the answer with its metadata. It doesn't come if the call failed at once.
+    Head(Metadata),
+    Message(Vec<u8>),
+    /// How the call ended, with the metadata of the trailers. Nothing comes after it.
+    End(Status, Metadata),
+}
+
+/// Reads the answer to one call on the client. Each event of the call's stream goes into the method of its name, and
+/// out come the events of the call.
+///
+/// When `is_done` says so and the stream is still open, the caller resets it.
+#[derive(Debug)]
+pub struct Reply {
+    reader: Reader,
+    head: bool,
+    done: bool,
+}
+
+impl Reply {
+    /// The answer to a new call. `limit` is the largest message it may hold, in bytes.
+    pub fn new(limit: usize) -> Reply {
+        Reply { reader: Reader::new(limit), head: false, done: false }
+    }
+
+    /// Whether the call has ended.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Ends the call on this side, as when its time is up or the connection is gone.
+    pub fn end(&mut self, status: Status) -> Vec<Event> {
+        self.end_with(status, Metadata::new())
+    }
+
+    /// The last event, unless there was one.
+    fn end_with(&mut self, status: Status, metadata: Metadata) -> Vec<Event> {
+        if self.done {
+            return Vec::new();
+        }
+        self.done = true;
+        vec![Event::End(status, metadata)]
+    }
+
+    /// A head came. One with a 1xx status says nothing yet.
+    pub fn response(&mut self, fields: &[Header], end_stream: bool) -> Vec<Event> {
+        let status = field(fields, b":status").unwrap_or(b"");
+        if self.done || self.head {
+            return Vec::new();
+        }
+        if status.first() == Some(&b'1') {
+            let ended = Status::new(Code::Unknown, "a 1xx head ended the answer");
+            return if end_stream { self.end(ended) } else { Vec::new() };
+        }
+        if status == b"200" && !is_grpc(fields) {
+            return self.end(Status::new(Code::Unknown, "the answer isn't gRPC: its content-type is another one"));
+        }
+        // An answer that is a head alone carries its trailers there.
+        if end_stream && field(fields, b"grpc-status").is_some() {
+            return self.trailers(fields);
+        }
+        if status != b"200" {
+            let number = std::str::from_utf8(status).ok().and_then(|text: &str| text.parse().ok()).unwrap_or(0);
+            return self.end(Status::from_http(number));
+        }
+        if end_stream {
+            return self.end(no_status());
+        }
+        self.head = true;
+        match Metadata::read(fields) {
+            Ok(metadata) => vec![Event::Head(metadata)],
+            Err(status) => self.end(status),
+        }
+    }
+
+    /// Bytes of the body came.
+    pub fn data(&mut self, bytes: &[u8], end_stream: bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        if self.done {
+            return events;
+        }
+        self.reader.push(bytes);
+        loop {
+            match self.reader.next() {
+                Ok(Some(message)) => events.push(Event::Message(message)),
+                Ok(None) => break,
+                Err(status) => {
+                    events.extend(self.end(status));
+                    return events;
+                }
+            }
+        }
+        if end_stream {
+            events.extend(self.end(no_status()));
+        }
+        events
+    }
+
+    /// The trailers came, which end the stream.
+    pub fn trailers(&mut self, fields: &[Header]) -> Vec<Event> {
+        let Some(number) = field(fields, b"grpc-status") else { return self.end(no_status()) };
+        // `parse` alone takes a sign.
+        let digits = |text: &&str| text.bytes().all(|b: u8| b.is_ascii_digit());
+        let number = std::str::from_utf8(number).ok().filter(digits).and_then(|text: &str| text.parse().ok());
+        let code = number.map_or(Code::Unknown, Code::from_number);
+        if code == Code::Ok && !self.reader.is_empty() {
+            return self.end(Status::new(Code::Internal, "the last message was cut off"));
+        }
+        let message = decode_text(field(fields, b"grpc-message").unwrap_or(b""));
+        match Metadata::read(fields) {
+            Ok(metadata) => self.end_with(Status { code, message }, metadata),
+            // What the server said of the call counts for more than what is wrong with its metadata.
+            Err(_) if code != Code::Ok => self.end(Status { code, message }),
+            Err(status) => self.end(status),
+        }
+    }
+
+    /// The stream was reset.
+    pub fn reset(&mut self, code: ErrorCode) -> Vec<Event> {
+        self.end(Status::from_reset(code))
+    }
+}
+
+/// For an answer that ended without saying how the call went.
+fn no_status() -> Status {
+    Status::new(Code::Unknown, "the server ended the answer without a grpc-status")
+}

@@ -1,10 +1,12 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The test by which checked arithmetic finds a signed overflow, as one comparison.
+//! The tests by which checked arithmetic finds an overflow, as one comparison.
 
 ghost { from Rattle.flat.specs.Internal.Existing use IsIndexed, ValueExists };
-ghost { from Rattle.flat.specs.Internal.Operating.Overflow use IsAluOf, IsUnder, TellsOverflow };
+ghost {
+  from Rattle.flat.specs.Internal.Operating.Overflow use IsAluOf, IsUnder, TellsCarry, TellsOverflow
+};
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Tests use IsTrue };
 
@@ -18,6 +20,38 @@ pub struct Difference {
     pub from: Value,
     pub by: Value,
     pub width: u8,
+}
+
+/// Two words, and the condition that compares their sum with the second.
+#[derive(Clone, Copy)]
+pub struct Sum {
+    pub from: Value,
+    pub by: Value,
+    pub condition: u8,
+}
+
+/// An unsigned sum overflows if `from` is above `!by`, and then it is below `by`. An operator adds
+/// the same two next, in this order, and `recall` shares the sum.
+pub fn unsigned(b: &Builder, condition: u8, width: u8, left: Value, right: Value) -> Option<Sum>
+    requires { IsIndexed b.now × ValueExists b.now left × ValueExists b.now right }
+    ensures meaning { IfSome result (TellsCarry b.now condition width left right) }
+    ensures exists { IfSome result λ it. ValueExists b.now it.from × ValueExists b.now it.by }
+{
+    let (from, opposite, condition) = match condition {
+        ABOVE => (left, right, BELOW),
+        BELOW_OR_EQUAL => (left, right, ABOVE_OR_EQUAL),
+        BELOW => (right, left, BELOW),
+        ABOVE_OR_EQUAL => (right, left, ABOVE_OR_EQUAL),
+        _ => return None,
+    };
+    let op = b.at(opposite);
+    if !matches!(op.kind, Kind::Alu) || op.x != XOR || op.width != width || width < 4 {
+        return None;
+    } else if fold::bits(b, op.b) != Some(mask(width)) {
+        return None;
+    }
+    let by = op.a;
+    Some(Sum { from, by, condition })
 }
 
 /// A signed sum overflows if it went back while its second operand isn't negative, or the other

@@ -3,7 +3,7 @@
 //
 // The editor's side of the Rattle language server: starts the program that the
 // user's own settings name, and shows its errors, hovers, definitions,
-// references and completions. It has no other parts, downloads nothing and
+// references, completions, renames and the parameters of a call. It has no other parts, downloads nothing and
 // sends nothing.
 "use strict";
 
@@ -12,19 +12,26 @@ const {Client} = require("./client.js");
 
 const FILES = {language: "rattle", scheme: "file"};
 
-let log, problems;
+let log, problems, hints;
 // The server that runs now, and whether it knows the open files.
 let client = null, isReady = false;
 // The end of the last start or stop, so that two never overlap.
 let last = Promise.resolve();
 
+// What the server says, and why it stopped, can quote the project's files and what the
+// compiler wrote. VS Code makes a link, to a command too, of `[words](target)` in a
+// message, so no `](` is left in one.
+const plain = (text) => text.replace(/\s+/g, " ").replaceAll("](", "] (");
+
 function activate(context) {
     log = vscode.window.createOutputChannel("Rattle language server");
     problems = vscode.languages.createDiagnosticCollection("rattle-lsp");
+    hints = new vscode.EventEmitter();
     const {workspace, languages} = vscode;
     context.subscriptions.push(
         log,
         problems,
+        hints,
         vscode.commands.registerCommand("rattle-lsp.restart", restart),
         workspace.onDidChangeConfiguration((change) => change.affectsConfiguration("rattle-lsp") && restart()),
         workspace.onDidChangeWorkspaceFolders(restart),
@@ -37,23 +44,37 @@ function activate(context) {
         workspace.onDidSaveTextDocument((document) => tell("didSave", document)),
         workspace.onDidCloseTextDocument((document) => tell("didClose", document)),
         languages.registerDocumentSymbolProvider(FILES, {provideDocumentSymbols: symbols}),
+        languages.registerWorkspaceSymbolProvider({provideWorkspaceSymbols: workspaceSymbols}),
         languages.registerHoverProvider(FILES, {provideHover: hover}),
+        languages.registerInlayHintsProvider(FILES, {onDidChangeInlayHints: hints.event, provideInlayHints: inlayHints}),
         languages.registerDefinitionProvider(FILES, {provideDefinition: definition}),
         languages.registerReferenceProvider(FILES, {provideReferences: references}),
         languages.registerCompletionItemProvider(FILES, {provideCompletionItems: completion}, ".", ":"),
+        languages.registerRenameProvider(FILES, {prepareRename, provideRenameEdits: rename}),
+        languages.registerSignatureHelpProvider(FILES, {provideSignatureHelp: signature}, "(", ","),
     );
     return restart();
 }
 
 function deactivate() {
+    giveUpWaiting();
     return next(stop);
 }
 
+// A program that has not answered `initialize` yet would hold up each step
+// behind it for good, so a start that waits for it is ended first.
+function giveUpWaiting() {
+    if (!isReady) client?.abort();
+}
+
 function restart() {
-    return next(async () => {
+    giveUpWaiting();
+    const queued = next(async () => {
         await stop();
-        await start();
+        // A later restart or deactivation could not abort a server we hadn't started yet.
+        if (last === queued) await start();
     });
+    return queued;
 }
 
 function next(step) {
@@ -66,6 +87,7 @@ async function stop() {
     client = null;
     isReady = false;
     problems.clear();
+    hints.fire();
     await old?.stop();
 }
 
@@ -96,9 +118,13 @@ async function start() {
         processId: process.pid,
         rootUri: folders[0]?.uri ?? null,
         workspaceFolders: folders,
-        capabilities: {textDocument: {documentSymbol: {hierarchicalDocumentSymbolSupport: true}}},
+        capabilities: {
+            textDocument: {documentSymbol: {hierarchicalDocumentSymbolSupport: true}},
+            workspace: {inlayHint: {refreshSupport: true}},
+        },
     });
     if (!answer || client !== started) return;
+    started.hasHints = !!answer.capabilities?.inlayHintProvider;
     started.tell("initialized", {});
     isReady = true;
     vscode.workspace.textDocuments.forEach(opened);
@@ -109,7 +135,8 @@ function ended(which, why) {
     client = null;
     isReady = false;
     problems.clear();
-    vscode.window.showErrorMessage(`The Rattle language server stopped: ${why}`, "Restart")
+    hints.fire();
+    vscode.window.showErrorMessage(plain(`The Rattle language server stopped: ${why}`), "Restart")
         .then((pressed) => pressed && restart());
 }
 
@@ -147,6 +174,40 @@ async function references(document, position, {includeDeclaration}) {
     return (await ask("references", document, position, {includeDeclaration}))?.map(place);
 }
 
+async function prepareRename(document, {line, character}) {
+    if (!isReady) return null;
+    const found = await client.askResult("textDocument/prepareRename", {
+        textDocument: {uri: document.uri.toString()},
+        position: {line, character},
+    });
+    return found && range(found);
+}
+
+async function rename(document, {line, character}, newName) {
+    if (!isReady) return null;
+    const versions = new Map((vscode.workspace.textDocuments ?? []).map((doc) => [doc.uri.toString(), doc.version]));
+    const found = await client.askResult("textDocument/rename", {
+        textDocument: {uri: document.uri.toString()},
+        position: {line, character},
+        newName,
+    });
+    if (!found) return null;
+    const edit = new vscode.WorkspaceEdit();
+    if (found.changes) {
+        const current = new Map((vscode.workspace.textDocuments ?? []).map((doc) => [doc.uri.toString(), doc.version]));
+        for (const uri of Object.keys(found.changes)) {
+            if ((versions.has(uri) || current.has(uri)) && current.get(uri) !== versions.get(uri)) {
+                throw new Error("The document changed while renaming.");
+            }
+        }
+        for (const [uri, edits] of Object.entries(found.changes)) {
+            const file = vscode.Uri.parse(uri);
+            for (const {range: where, newText} of edits) edit.replace(file, range(where), newText);
+        }
+    }
+    return edit;
+}
+
 async function completion(document, position) {
     const found = await ask("completion", document, position);
     if (!found) return null;
@@ -156,6 +217,26 @@ async function completion(document, position) {
         return Object.assign(item, {sortText, detail});
     });
     return new vscode.CompletionList(items, found.isIncomplete);
+}
+
+async function inlayHints(document, {start, end}, token) {
+    if (!isReady || !client.hasHints || token.isCancellationRequested) return null;
+    const server = client, version = document.version;
+    const position = ({line, character}) => ({line, character});
+    const found = await server.ask("textDocument/inlayHint", {
+        textDocument: {uri: document.uri.toString()}, range: {start: position(start), end: position(end)},
+    }, token);
+    if (server !== client || version !== document.version || token.isCancellationRequested) return null;
+    return found?.map(({position: {line, character}, label}) =>
+        new vscode.InlayHint(new vscode.Position(line, character), label, vscode.InlayHintKind.Type));
+}
+
+async function workspaceSymbols(query, token) {
+    if (!isReady || token.isCancellationRequested) return null;
+    const found = await client.ask("workspace/symbol", {query}, token);
+    if (token.isCancellationRequested) return null;
+    return found?.map(({name, kind, containerName, location}) =>
+        new vscode.SymbolInformation(name, kind - 1, containerName ?? "", place(location)));
 }
 
 async function symbols(document) {
@@ -170,11 +251,24 @@ function symbol({name, kind, range: whole, selectionRange, children = []}) {
     return item;
 }
 
+async function signature(document, position) {
+    const found = await ask("signatureHelp", document, position);
+    if (!found) return null;
+    const signatures = found.signatures.map(({label, documentation, parameters}) => {
+        const one = new vscode.SignatureInformation(label, documentation && new vscode.MarkdownString(documentation.value));
+        return Object.assign(one, {parameters: parameters.map((it) => new vscode.ParameterInformation(it.label))});
+    });
+    const {activeSignature, activeParameter} = found;
+    return Object.assign(new vscode.SignatureHelp(), {signatures, activeSignature, activeParameter});
+}
+
 function notice(method, params) {
     if (method === "textDocument/publishDiagnostics") {
         problems.set(vscode.Uri.parse(params.uri), params.diagnostics.map(problem));
+    } else if (method === "workspace/inlayHint/refresh") {
+        hints.fire();
     } else if (method === "window/showMessage") {
-        vscode.window.showErrorMessage(`Rattle: ${params.message}`);
+        vscode.window.showErrorMessage(plain(`Rattle: ${params.message}`));
     } else if (method === "window/logMessage") {
         log.appendLine(params.message);
     }

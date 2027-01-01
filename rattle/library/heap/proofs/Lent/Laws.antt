@@ -9,10 +9,25 @@ from Rattle.heap.crate.proofs.Laws.Basics {𝓁} use below_lend, below_mono, con
 from Rattle.heap.crate.proofs.Page.Laws {𝓁} use null
 from Rattle.heap.crate.proofs.Recent.Laws {𝓁} use elements, rooms
 use Rattle.heap.mir
-from Rattle.heap.specs.Basics use has_pointer, has_size, room_for
+from Rattle.heap.specs.Basics use below, has_pointer, has_size, room_for
 from Rattle.heap.specs.Lent use
-    LentType, Place, RunType, any_size, blank_at, blanks, header_at, lent, maybe_blank, run,
-    sizes_at, some_blank, waiting
+    LentType,
+    Place,
+    RunSlots,
+    RunType,
+    RunsType,
+    any_size,
+    blank_at,
+    blanks,
+    header_at,
+    lent,
+    maybe_blank,
+    run,
+    run_slot,
+    runs,
+    sizes_at,
+    some_blank,
+    waiting
 from Rattle.heap.specs.Queue {𝓁} use IsFirst, queue, unlinked
 use Rattle.heap.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌-∗◌, ◌∗◌, ◌⊢◌
@@ -265,3 +280,64 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           mono (points_room _ _ _)
             (mono (points_room _ _ _) (mono (points_room _ _ _) (mono (points_room _ _ _) itself)))
           ⨾ rooms_room p (run_variant declared))
+
+  -- ---- A heap's runs
+
+  abbrev pub no_runs : Value
+  no_runs = aggregate RunsType 0 (to_values [ a_usize 0, repeated RunType 32 no_run ])
+
+  abbrev pub IsRuns : Type 0
+  IsRuns = S.declarations.types types.run-Runs-head.id ≡ some mir.run-Runs
+
+  runs_variant : IsRuns → IsVariant RunsType false 0 [ usize_type, RunSlots ]
+  runs_variant declared = the_variant (declared_variants declared no_args refl) 0 refl
+
+  slots_variant : IsVariant RunSlots false 0 (repeat 32 RunType)
+  slots_variant = the_variant (array_variants RunType 32) 0 refl
+
+  abbrev pub runs_parts : List String
+  runs_parts = [ "held", "slots", "after slots", "padding" ]
+
+  mod _ (p : Pointer) where
+    abbrev pub runs_as : ℕ → Assertion
+    runs_as held =
+        mean (has_size whole (field_pointer RunsType 0 0 p) held)
+        ∗ mean (below 32 λ k. run (run_slot p k))
+        ∗ remainder RunSlots whole (field_pointer RunsType 0 1 p) 0
+        ∗ remainder RunsType whole p 0
+
+    pub runs_out : mean (runs p) ⊢ given IsRuns (exists runs_as)
+    unfolding runs
+    runs_out = itself
+
+    pub runs_in : IsRuns → (held : ℕ) → runs_as held ⊢ mean (runs p)
+    unfolding runs
+    runs_in declared held = choosing _ held itself ⨾ give declared
+
+    pub runs_begins : IsRuns → IsRun → points RunsType whole p no_runs ⊢ mean (runs p)
+    unfolding runs
+    runs_begins declared has_run = by do
+      from [ "all" ]
+      have [ "all" ] [ "held", "slots", "padding" ] (
+          points_fields whole p (runs_variant declared) (a_usize 0, (repeated RunType 32 no_run, tt)))
+      have [ "slots" ] [ "slots", "after slots" ] (
+          points_fields whole (field_pointer RunsType 0 1 p) slots_variant (copies RunType 32 no_run)
+          ⨾ elements RunType no_run 32 (run_slot p)
+              (remainder RunSlots whole (field_pointer RunsType 0 1 p) 0))
+      have [ "slots" ] [ "slots" ] (
+          below_mono 32 (λ k. fpoints RunType whole (run_slot p k) no_run) (λ k. run (run_slot p k))
+            λ k _. run_begins (run_slot p k) has_run)
+      exact [ "held", "slots", "after slots", "padding" ] (choosing _ 0 itself ⨾ give declared)
+
+    pub runs_room : mean (runs p) ⊢ room RunsType p
+    unfolding runs
+    runs_room = for_each λ declared. for_each λ held. by do
+      from [ "held", "slots", "after slots", "padding" ]
+      have [ "slots" ] [ "slots" ] (
+          below_mono 32 (λ k. run (run_slot p k)) (λ k. room_for RunType (run_slot p k))
+            λ k _. run_room (run_slot p k))
+      have [ "slots", "after slots" ] [ "slots" ] (
+          rooms RunType 32 (run_slot p) (remainder RunSlots whole (field_pointer RunsType 0 1 p) 0)
+          ⨾ rooms_room (field_pointer RunsType 0 1 p) slots_variant)
+      exact [ "held", "slots", "padding" ] (
+          mono (points_room _ _ _) itself ⨾ rooms_room p (runs_variant declared))

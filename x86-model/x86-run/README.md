@@ -12,7 +12,9 @@ It runs about a quarter of a million instructions a second on a Sapphire Rapids 
 
 The guest may write files only in the box, a folder named by `--box`. There is none by default, and never more than one. For temporary files set `TMPDIR`, or use `--box /tmp` if the guest calls `tmpfile`. The box must not hold the runner, its libraries or links to them.
 
-`sh check.sh` builds, boots a tiny kernel and compares a few runs with native ones.
+`sh check.sh` builds the runner, boots a tiny kernel and compares a few process runs with native ones.
+The process checks require Linux 6.7 or later and Landlock.
+Use `BUILD_ONLY=1 sh check.sh` to build without running checks, or `BOOT_ONLY=1 sh check.sh` to build and run only the boot checks.
 
 `docs/DETAILS.md` says what the runner chooses, what the guest can reach and how a run differs from a native one.
 

@@ -153,6 +153,9 @@ class Gate(Judging):
         self.assertEqual(self.judge({"docs/x.md": "# X\n", "rattle/examples/three.rt": "fn main() {}\n"}),
                          ("auto", []))
 
+    def test_the_landing_workflow_needs_the_gate(self):
+        self.assertTrue(G.untested([{"path": ".github/workflows/landing.yml"}], []))
+
     def test_deleting_an_open_file_merges(self):
         self.assertEqual(self.judge({"rattle/examples/hello.rt": None}), ("auto", []))
 
@@ -281,9 +284,15 @@ class Gate(Judging):
 
     def test_advisory_checks_do_not_gate(self):
         extra = [{"name": n, "status": s, "conclusion": c, "app": "github-actions"}
-                 for n, s, c in (("release build (Windows arm64)", "completed", "failure"),
-                                 ("devloop --landing (Linux x86-64)", "in_progress", None))]
+                 for n, s, c in (("release build (Windows arm64)", "completed", "failure"),)]
         self.assertEqual(self.judge({"docs/a.md": "a\n"}, checks=GOOD_CHECKS + extra), ("auto", []))
+
+    def test_the_landing_check_is_not_advisory(self):
+        running = GOOD_CHECKS[:2] + [{"name": G.LANDING, "status": "in_progress", "conclusion": None,
+                                      "app": "github-actions"}]
+        self.assertEqual(self.judge({"docs/a.md": "a\n"}, checks=running), ("auto", []))
+        self.assertEqual(self.judge({"antt/crates/antt-lsp/src/lib.rs": "pub fn h() {}\n"}, checks=running),
+                         ("hold", ["ci", "untested"]))
 
     def test_non_ascii_in_prose_is_fine(self):
         self.assertEqual(self.judge({"docs/a.md": "caf\u00e9 \u2192 \u2200x\n"}), ("auto", []))
@@ -602,8 +611,8 @@ class Conflicts(unittest.TestCase):
             G.conflicts("main", "no-such-branch", cwd=self.repo.dir)
 
     def test_a_conflict_in_code_is_the_authors_move(self):
-        text = G.conflict_text(["FORK-CHANGES.yaml", "stack/client/src/lib.rs"])
-        self.assertIn("- `FORK-CHANGES.yaml`\n- `stack/client/src/lib.rs`\n", text)
+        text = G.conflict_text(["FORK-CHANGES.yaml", "stack/client/src/lib.rt"])
+        self.assertIn("- `FORK-CHANGES.yaml`\n- `stack/client/src/lib.rt`\n", text)
         self.assertIn("your move", text)
         self.assertNotIn("don't need to do anything", text)
 
@@ -664,6 +673,14 @@ class Owners(unittest.TestCase):
                      "tools/maintainer/land-pr.sh", "site/index.html", "CLAUDE.md", "skills/x/SKILL.md"):
             self.assertTrue(G.owned(path, rules), path)
 
+    def test_the_licence_files_never_count_as_ownerless(self):
+        # The gate read "**/LICENSE*" as a file of that very name, so a new licence below stack/ had no owner for it.
+        rules = G.owner_rules((ROOT / ".github/CODEOWNERS").read_text())
+        for path in ("stack/new/LICENSE.md", "docs/LICENCE", "stack/a/UNLICENSE", "stack/a/COPYING.txt", "stack/a/COPYRIGHT",
+                     ".github/ISSUE_TEMPLATE/LICENSE"):
+            self.assertTrue(G.owner_alone(path, rules), path)
+        self.assertFalse(G.owner_alone("stack/a/src/licence.rt", rules))
+
     def test_trusted_base_refuses_an_ownerless_line_after_an_owned_one(self):
         with self.assertRaises(T.BadPattern):
             T.patterns("* @o\n/antt/kernels/ @o\n/antt/\n")
@@ -674,6 +691,16 @@ class Owners(unittest.TestCase):
     def test_star_must_come_first(self):
         with self.assertRaises(T.BadPattern):
             T.patterns("/antt/kernels/ @o\n* @o\n")
+
+    def test_gate_and_trusted_base_share_one_owners_function(self):
+        self.assertIs(G.owner_rules, T.owner_rules)
+        self.assertIs(G.owners, T.owners_of)
+        co = "/docs/\n"
+        rules = G.owner_rules(co)
+        self.assertEqual(G.owners("other/file.txt", rules), (G.OWNER_ALONE,))
+        self.assertEqual(list(G.owners("other/file.txt", rules)), T.owners("other/file.txt", co))
+        self.assertEqual(G.owners("docs/guide.md", rules), ())
+        self.assertEqual(list(G.owners("docs/guide.md", rules)), T.owners("docs/guide.md", co))
 
 
 class Policy(unittest.TestCase):
@@ -737,7 +764,8 @@ class ApproveCi(unittest.TestCase):
         said = []
         with mock.patch.multiple(
                 B, REPO="o/r", base_context=lambda: {"policy": {}}, open_prs=lambda: prs,
-                gh_pages=lambda path: [{"id": 10 + p["number"], "head_sha": p["head"]["sha"]} for p in prs]
+                gh_pages=lambda path: [{"id": 10 + p["number"], "head_sha": p["head"]["sha"],
+                                        "event": "pull_request"} for p in prs]
                 if "action_required" in path else [],
                 read_files=lambda *a: [], log=lambda msg: None,
                 say=lambda number, body, mark=None: said.append(number)), \
@@ -809,9 +837,11 @@ class MainRed(unittest.TestCase):
         self.assertEqual(G.verdict(self.TIMED_OUT), "red")
 
     def test_an_advisory_job_never_makes_main_red(self):
-        jobs = [{"name": "ci-ok", "conclusion": "success"}, {"name": G.LANDING, "conclusion": "failure"}]
+        jobs = [{"name": "ci-ok", "conclusion": "success"}, {"name": "release build (Windows arm64)",
+                                                              "conclusion": "failure"}]
         self.assertEqual(G.verdict(jobs), "green")
-        self.assertIsNone(G.verdict(self.NO_MAC + [{"name": G.LANDING, "conclusion": "failure"}]))
+        self.assertIsNone(G.verdict(self.NO_MAC + [{"name": "release build (Windows arm64)",
+                                                    "conclusion": "failure"}]))
 
     def test_a_failed_ci_ok_nothing_explains_is_red(self):
         self.assertEqual(G.verdict([{"name": "ci-ok", "conclusion": "failure"}]), "red")
@@ -826,11 +856,54 @@ class MainRed(unittest.TestCase):
         def page_of(n):
             asked.append(n)
             return pages.get(n, [])
-        runs = G.main_runs(page_of, "o/r")
+        jobs = {1: self.JOBS[1], 2: self.JOBS[2], 9: []}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
         self.assertEqual(asked, [1, 2])
         self.assertFalse(self.red(runs))
-        self.assertTrue(self.red(G.main_runs(lambda n: [run(9, "cancelled")] * 100, "o/r")))
-        self.assertEqual(G.main_runs(lambda n: [], "o/r"), [])
+        self.assertTrue(self.red(G.main_runs(lambda n: [run(9, "cancelled")] * 100, "o/r", lambda i: [])))
+        self.assertEqual(G.main_runs(lambda n: [], "o/r", lambda i: []), [])
+
+    def test_a_page_of_runs_without_a_verdict_is_read_past(self):
+        # A failure whose Mac job never got a machine says nothing about the
+        # code. It is not cancelled, but it must not stop the search before
+        # the green run on the next page.
+        pages = {1: [run(9, "cancelled")] * 99 + [run(5, "failure")], 2: [run(1)]}
+        asked = []
+
+        def page_of(n):
+            asked.append(n)
+            return pages.get(n, [])
+        jobs = {1: self.JOBS[1], 5: self.NO_MAC, 9: []}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
+        self.assertEqual(asked, [1, 2])
+        self.assertFalse(G.main_red(runs, "o/r", lambda i: jobs.get(i, [])))
+
+    def test_a_real_failure_after_a_run_without_a_verdict_is_red(self):
+        pages = {1: [run(5, "failure")], 2: [run(2, "failure")], 3: [run(1)]}
+        asked = []
+
+        def page_of(n):
+            asked.append(n)
+            return pages.get(n, [])
+        jobs = {1: self.JOBS[1], 2: self.JOBS[2], 5: self.NO_MAC}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
+        self.assertEqual(asked, [1, 2])
+        self.assertTrue(G.main_red(runs, "o/r", lambda i: jobs.get(i, [])))
+
+    def test_pages_stop_after_the_jobs_read_limit(self):
+        asked, reads = [], []
+
+        def page_of(n):
+            asked.append(n)
+            return [run(2 * n - 1, "failure"), run(2 * n, "failure")]
+
+        def jobs_of(run_id):
+            reads.append(run_id)
+            return self.NO_MAC
+        runs = G.main_runs(page_of, "o/r", jobs_of)
+        self.assertEqual(len(reads), G.VERDICT_READS)
+        self.assertEqual(asked, [1, 2, 3])
+        self.assertTrue(G.main_red(runs, "o/r", lambda i: self.NO_MAC))
 
 
 def criss_cross(dir):

@@ -1,0 +1,174 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure differential outcome verifier for reference vs ported implementations.
+
+/// Observed outcome of one test case.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Int(i64),
+    Bool(bool),
+    F32(f32),
+    F64(f64),
+    Bytes(Vec<u8>),
+    /// Non-zero status code returned by a total RFC 0075 export.
+    ErrorCode(i32),
+}
+
+/// How floating-point outputs are compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatPolicy {
+    /// Treat all NaN payloads as equal.
+    pub canonical_nan: bool,
+    /// Distinguish `-0.0` from `+0.0`.
+    pub distinguish_signed_zero: bool,
+    /// Maximum allowed ULP distance when `canonical_nan` matches finite values.
+    pub max_ulp: u64,
+}
+
+impl FloatPolicy {
+    /// Exact bit comparison except optional NaN canonicalization.
+    pub fn bit_exact() -> FloatPolicy {
+        FloatPolicy {
+            canonical_nan: false,
+            distinguish_signed_zero: true,
+            max_ulp: 0,
+        }
+    }
+}
+
+/// One labeled differential test case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Case {
+    pub label: String,
+    pub reference: Outcome,
+    pub candidate: Outcome,
+}
+
+/// First mismatch recorded by `compare_cases`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    pub index: usize,
+    pub label: String,
+    pub detail: String,
+}
+
+/// Aggregate result of differential verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub total: usize,
+    pub passed: usize,
+    pub mismatches: usize,
+    pub first_mismatch: Option<Mismatch>,
+}
+
+/// Compares two `f64` outcomes under `policy`.
+fn f64_matches(a: f64, b: f64, policy: FloatPolicy) -> bool {
+    if a.is_nan() && b.is_nan() {
+        return policy.canonical_nan || a.to_bits() == b.to_bits();
+    }
+    if a.is_nan() || b.is_nan() {
+        return false;
+    }
+    if a == 0.0 && b == 0.0 {
+        return !policy.distinguish_signed_zero || a.to_bits() == b.to_bits();
+    }
+    if a.is_infinite() || b.is_infinite() {
+        return a.to_bits() == b.to_bits();
+    }
+    let ab = a.to_bits();
+    let bb = b.to_bits();
+    if ab == bb {
+        return true;
+    }
+    if policy.max_ulp == 0 {
+        return false;
+    }
+    if (ab >> 63) != (bb >> 63) {
+        if policy.distinguish_signed_zero {
+            return false;
+        }
+        let a_mag = ab & 0x7FFF_FFFF_FFFF_FFFF;
+        let b_mag = bb & 0x7FFF_FFFF_FFFF_FFFF;
+        return a_mag.saturating_add(b_mag) <= policy.max_ulp;
+    }
+    let diff = if ab > bb { ab - bb } else { bb - ab };
+    diff <= policy.max_ulp
+}
+
+/// Compares two `f32` outcomes under `policy`.
+fn f32_matches(a: f32, b: f32, policy: FloatPolicy) -> bool {
+    if a.is_nan() && b.is_nan() {
+        return policy.canonical_nan || a.to_bits() == b.to_bits();
+    }
+    if a.is_nan() || b.is_nan() {
+        return false;
+    }
+    if a == 0.0 && b == 0.0 {
+        return !policy.distinguish_signed_zero || a.to_bits() == b.to_bits();
+    }
+    if a.is_infinite() || b.is_infinite() {
+        return a.to_bits() == b.to_bits();
+    }
+    let ab = a.to_bits();
+    let bb = b.to_bits();
+    if ab == bb {
+        return true;
+    }
+    if policy.max_ulp == 0 {
+        return false;
+    }
+    if (ab >> 31) != (bb >> 31) {
+        if policy.distinguish_signed_zero {
+            return false;
+        }
+        let a_mag = (ab & 0x7FFF_FFFF) as u64;
+        let b_mag = (bb & 0x7FFF_FFFF) as u64;
+        return a_mag.saturating_add(b_mag) <= policy.max_ulp;
+    }
+    let diff = (if ab > bb { ab - bb } else { bb - ab }) as u64;
+    diff <= policy.max_ulp
+}
+
+/// Returns `Ok(())` when `reference` and `candidate` match under `policy`.
+pub fn outcomes_match(reference: &Outcome, candidate: &Outcome, policy: FloatPolicy) -> Result<(), String> {
+    match (reference, candidate) {
+        (Outcome::Int(a), Outcome::Int(b)) if a == b => Ok(()),
+        (Outcome::Bool(a), Outcome::Bool(b)) if a == b => Ok(()),
+        (Outcome::ErrorCode(a), Outcome::ErrorCode(b)) if a == b => Ok(()),
+        (Outcome::Bytes(a), Outcome::Bytes(b)) if a == b => Ok(()),
+        (Outcome::F32(a), Outcome::F32(b)) if f32_matches(*a, *b, policy) => Ok(()),
+        (Outcome::F64(a), Outcome::F64(b)) if f64_matches(*a, *b, policy) => Ok(()),
+        _ => Err(format!("reference={reference:?}, candidate={candidate:?}")),
+    }
+}
+
+/// Verifies every case and reports counts plus the first mismatch.
+pub fn compare_cases(cases: &[Case], policy: FloatPolicy) -> VerifyReport {
+    let mut passed = 0usize;
+    let mut mismatches = 0usize;
+    let mut first_mismatch = None;
+
+    for (index, case) in cases.iter().enumerate() {
+        match outcomes_match(&case.reference, &case.candidate, policy) {
+            Ok(()) => passed += 1,
+            Err(detail) => {
+                mismatches += 1;
+                if first_mismatch.is_none() {
+                    first_mismatch = Some(Mismatch {
+                        index,
+                        label: case.label.clone(),
+                        detail,
+                    });
+                }
+            }
+        }
+    }
+
+    VerifyReport {
+        total: cases.len(),
+        passed,
+        mismatches,
+        first_mismatch,
+    }
+}

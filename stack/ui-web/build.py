@@ -25,14 +25,14 @@ def build(app, output, *, native=False, server=False, also=(), options=()):
 
 def counter(directory):
     directory.mkdir(parents=True, exist_ok=True)
-    build(HERE / "examples/counter.rs", directory / "counter.wasm")
+    build(HERE / "examples/counter.rt", directory / "counter.wasm")
     shutil.copyfile(HERE / "examples/index.html", directory / "index.html")
     shutil.copyfile(HERE / "src/ui.js", directory / "ui.js")
 
 
 def profile(directory):
     directory.mkdir(parents=True, exist_ok=True)
-    build(HERE / "examples/profile.rs", directory / "profile.wasm")
+    build(HERE / "examples/profile.rt", directory / "profile.wasm")
     shutil.copyfile(HERE / "examples/profile.html", directory / "index.html")
     shutil.copyfile(HERE / "src/ui.js", directory / "ui.js")
 

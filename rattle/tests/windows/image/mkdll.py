@@ -8,7 +8,7 @@ exported under its own name, sorted by bytes as the loader needs. One more name 
 `KERNEL32.GetCurrentProcessId`. There is no entry point (a DLL may have none) and no relocations: the code holds no address, and
 the file is linked for a base address of its own (flag `RELOCS_STRIPPED`), so the loader needs none.
 
-CODE is the machine code of the functions that `dll/image_test.rs` describes, written out so that the test needs no compiler.
+CODE is the machine code of the functions that `dll/image_test.rt` describes, written out so that the test needs no compiler.
 
 The file's name inside the export directory is the file's own name. `mkdll.py --help` prints this text."""
 import os, struct, sys

@@ -104,6 +104,12 @@ def roots():
     return found | {"mathlib": ROOT / "src", "coded": ROOT / "coded/src"}
 
 
+def processors():
+    """The processors that this process may use. macOS can't tell, so there it is all of them."""
+    allowed = getattr(os, "sched_getaffinity", None)
+    return len(allowed(0)) if allowed else os.cpu_count() or 1
+
+
 def sources(below=""):
     """The files of the library under a folder, with those of the library coded."""
     coded = (f for f in (ROOT / "coded/src").rglob("*.antt") if f.stem != "Lib")

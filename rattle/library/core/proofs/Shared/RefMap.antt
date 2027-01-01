@@ -1,4 +1,5 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Open Rattle contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
 -- The guards' `map` and `filter_map`, which lend the value for as long as their atom lives.
@@ -8,7 +9,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
 use Rattle.core.contracts {𝓁} as contracts
 use Rattle.core.crate.contracts {𝓁} as private_contracts
 use Rattle.core.crate.goals {𝓁} as goals
-from Rattle.core.crate.proofs.Shared.RefCell {𝓁} use Meant, err_in, ok_in, one_less, result_type
+from Rattle.core.crate.proofs.Shared.RefCell {𝓁} use Meant, one_less, result_type
 from Rattle.core.crate.proofs.Shared.RefCellFlag {𝓁} use flag_closes, flag_opens, splits_writer
 from Rattle.core.crate.proofs.Shared.RefCellTypes {𝓁} use
     reader_in, reader_out, writer_head, writer_in, writer_meaning, writer_out
@@ -31,7 +32,7 @@ from Rattle.core.specs.Lemmas.Written use fact_of
 use Rattle.core.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
 from RattleAssertions.Derived {𝓁} use ◌or◌
-from RattleAssertions.Quantifiers use given
+from RattleAssertions.Quantifiers use exists, given
 from RattleAssertions.Shares use Share, whole
 from RattleContracts.Steps {𝓁, 𝓁} use leaving
 from RattleContracts.Threads.Cells {𝓁} use thread_cell_twice
@@ -42,11 +43,11 @@ from RattleDescriptions.Mode {𝓁} use is_a_panic
 from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
 from RattleOwnership.Alive {𝓁} use alive
 from RattleOwnership.Atom {𝓁} use is_atom_alive
-from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut, Ref, ffields, name_at, spread
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut, Ref, ffields, name_at, spread, trimmed
 from RattleOwnership.Formula {𝓁} use fatom, fborrow, fincluded
 from RattleOwnership.Lifetime use Lifetime, meet
 from RattleOwnership.Meaning {𝓁} use mean, own
-from RattleOwnership.Model use Model, left_of, right_of
+from RattleOwnership.Model use Model, left_of, number, pair, right_of
 from RattleOwnership.Name {𝓁} use Name, concrete_of
 from RattleOwnership.Proofs.Lifetime use ⊑_parent, ⊑_trans
 from RattleOwnership.References use mut, mut_name, mut_now, variant, variant_number
@@ -70,7 +71,7 @@ from RattleSpecs.Proofs.SepAssertion {𝓁} use
     alone, along, applied, assoc, assoc', choosing₁, first, itself, mono, same, second, ◌⨾◌
 from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right
 from RattleSpecs.Proofs.SepObtaining use obtain
-from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give
 from RattleSpecs.Proofs.SepScript {𝓁} use by, cases, exact, from, have, obtain₁, update, ◌>>=◌, ◌>>◌
 from RattleStatements.Goal {𝓁} use at_height
 from RattleStatements.Proofs.Calls {𝓁} use all_met_above, called, declared_at, known_by
@@ -90,7 +91,7 @@ from std.Bool use Bool, cond, false, true
 from std.List use [], ◌∷◌
 from std.Logic use Lift
 from std.Option use none
-from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 may_panic : {A B : Type 𝓁} (b : Bool) → cond b A B → cond b (Lift {0, 𝓁} (Unit {0})) B
 may_panic true _ = record { lower = tt }
@@ -115,27 +116,57 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
     abbrev Either : Name
     Either = types.result-Result-name A E
 
-    abbrev holds : (k : ℕ) → Name → Model → Value → Assertion
-    holds k T m v =
-        let content = first_value (values_in v) in
-        given (v ≡ aggregate (concrete_of Either) k (to_values [ content ]))
-          (own T (left_of (right_of m)) content)
+    -- Keep the helper's postcondition at the same variant and field model as the returned guard.
+    mod _ (post : Model → Assertion) where
+      abbrev holds : (k : ℕ) → Name → Value → Assertion
+      holds k T v =
+          let content = first_value (values_in v) in
+          given (v ≡ aggregate (concrete_of Either) k (to_values [ content ]))
+            (exists λ y. own T y content ∗ post (variant k [ y ]))
 
-    by_variant : (m : Model) (v : Value) (k : ℕ)
-        → let fields = name_at (fields_in result_type S.declarations (arguments_of Either)) k in
-          ltb k 2 ≡ true
-          → v ≡ aggregate (concrete_of Either) k (spread fields (values_in v))
-          → mean (ffields fields (right_of m) (values_in v)) ⊢ holds 0 A m v or holds 1 E m v
-    by_variant _ _ zero _ e = first _ ⨾ give e ⨾ on_left _
-    by_variant _ _ (suc zero) _ e = first _ ⨾ give e ⨾ on_right _
-    by_variant _ _ (suc (suc _)) few _ = absurd (grind only few)
+      by_variant : (m : Model) (v : Value) (k : ℕ)
+          → let fields = name_at (fields_in result_type S.declarations (arguments_of Either)) k in
+            ltb k 2 ≡ true
+            → v ≡ aggregate (concrete_of Either) k (spread fields (values_in v))
+            → pair (number k) (trimmed fields (right_of m)) ≡ m
+            → mean (ffields fields (right_of m) (values_in v)) ∗ post m
+              ⊢ holds 0 A v or holds 1 E v
+      by_variant m _ zero _ e shape =
+          choosing _ (left_of (right_of m)) (mono (first _) (along post (sym shape)))
+          ⨾ give e ⨾ on_left _
+      by_variant m _ (suc zero) _ e shape =
+          choosing _ (left_of (right_of m)) (mono (first _) (along post (sym shape)))
+          ⨾ give e ⨾ on_right _
+      by_variant _ _ (suc (suc _)) few _ _ = absurd (grind only few)
 
-    by_cases : (m : Model) (v : Value) → own Either m v ⊢ holds 0 A m v or holds 1 E m v
-    by_cases m v =
-        (owns_its_fields result_type results (arguments_of Either)).opens m v
-        ⨾ first _
-        ⨾ data_unpack _ _ _ _
-        ⨾ for_each λ is. by_variant m v (variant_number m) is.in_range (sym is.value_is)
+      by_cases : (v : Value)
+          → (exists λ m. own Either m v ∗ post m) ⊢ holds 0 A v or holds 1 E v
+      by_cases v = for_each λ m.
+          mono ((owns_its_fields result_type results (arguments_of Either)).opens m v
+            ⨾ first _ ⨾ data_unpack _ _ m v) itself
+          ⨾ for_each_beside _ _ λ is.
+            by_variant m v (variant_number m) is.in_range (sym is.value_is)
+              (ap (pair (number (variant_number m))) is.is_trimmed ∙ is.model_is)
+
+    mod _ (m : Model) (v : Value) where
+      abbrev wrapped : ℕ → Value
+      wrapped k = aggregate (concrete_of Either) k (to_values [ v ])
+
+      ok_in : own A m v ⊢ own Either (variant 0 [ m ]) (wrapped 0)
+      ok_in =
+          let a = arguments_of Either in
+          alone
+          ⨾ data_in (structure_in result_type S.declarations a) (variant 0 [ m ]) (wrapped 0) refl
+          ⨾ with_plain (λ _. tt)
+          ⨾ (owns_its_fields result_type results a).closes (variant 0 [ m ]) (wrapped 0)
+
+      err_in : own E m v ⊢ own Either (variant 1 [ m ]) (wrapped 1)
+      err_in =
+          let a = arguments_of Either in
+          alone
+          ⨾ data_in (structure_in result_type S.declarations a) (variant 1 [ m ]) (wrapped 1) refl
+          ⨾ with_plain (λ _. tt)
+          ⨾ (owns_its_fields result_type results a).closes (variant 1 [ m ]) (wrapped 1)
 
   pub cell-ref_cell-impl-Ref-b-T-map-by_hand : goals.cell-ref_cell-impl-Ref-b-T-map
   cell-ref_cell-impl-Ref-b-T-map-by_hand G B g uses met _ =
@@ -206,7 +237,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                         (tt, it.1, it.2, (⊑_trans (meet_right (ν ∷ s.lifetime) κ) it.3.0,
                           (⊑_trans (meet_right (ν ∷ s.lifetime) κ) it.3.1.0, tt)))))
           x ← obtain "part" itself
-          have [ "part" ] [ "part" ] (first _ ⨾ ref_out α g.U.name x part)
+          have [ "part" ] [ "part", "post" ] (mono (ref_out α g.U.name x part) itself)
           have [ "alive" ] [ "atom", "alive" ] (parted ν r σ)
           update [ "back", "alive" ] [ "alive" ] (on_borrows emp (resuming _))
           have [ "atom", "phase", "key" ] [ "piece" ]
@@ -215,11 +246,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           assigning refl
           returning refl
           let moved : Sharing = record s { value = pointer_of part }
-          leaving [ "included", "flag", "piece", "part" ] refl (
-              choosing _ x (
-                choosing _ (moved, ν, γ, refl) itself
-                ⨾ reader_in defines To κ g.U.name x (guard_value To moved)
-                ⨾ with_plain λ _. tt))
+          have [ "included", "flag", "piece", "part" ] [ "guard" ] (
+              choosing _ (moved, ν, γ, refl) itself
+              ⨾ reader_in defines To κ g.U.name x (guard_value To moved))
+          leaving [ "guard", "post" ] refl (choosing _ x itself)
 
   pub cell-ref_cell-impl-Ref-b-T-filter_map-by_hand : goals.cell-ref_cell-impl-Ref-b-T-filter_map
   cell-ref_cell-impl-Ref-b-T-filter_map-by_hand G B g uses met _ =
@@ -290,47 +320,51 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                         (tt, it.1, it.2,
                           (⊑_trans (meet_right (ν ∷ s.lifetime) κ) it.3.0,
                             (⊑_trans (meet_right (ν ∷ s.lifetime) κ) it.3.1.0, tt)))))
-          x ← obtain "part" itself
           have [ "alive" ] [ "atom", "alive" ] (parted ν r σ)
           update [ "back", "alive" ] [ "alive" ] (on_borrows emp (resuming _))
           have [ "atom", "phase", "key" ] [ "piece" ]
               (choosing _ i (assoc' _ _ _) ⨾ same (piece (fphase s ν γ) γ))
           let results = has contracts.result-Result-ownership refl
           let guard = types.cell-ref_cell-Ref-name κ
-          let y = left_of (right_of x)
           let reference = first_value (values_in part)
           let moved : Sharing = record s { value = pointer_of reference }
-          cases "part" (first _ ⨾ by_cases results (Ref α g.U.name) (Ref α g.T.name) x part) do
+          cases "part" (by_cases results (Ref α g.U.name) (Ref α g.T.name) _ part) do
             is ← obtain "part" itself
+            y ← obtain "part" itself
             rewriting_latest refl is
             assigning refl
             switching refl
             assigning refl
             naming_latest_pointer refl as_raw
-            have [ "part" ] [ "part" ] (ref_out α g.U.name y reference)
+            have [ "part" ] [ "part", "post" ] (mono (ref_out α g.U.name y reference) itself)
             past_copies refl
             assigning refl
             assigning refl
             returning refl
-            leaving [ "included", "flag", "piece", "part" ] refl (
+            have [ "included", "flag", "piece", "part" ] [ "guard" ] (
                 choosing _ (moved, ν, γ, refl) itself
-                ⨾ reader_in defines To κ g.U.name y (guard_value To moved)
-                ⨾ ok_in G results (guard g.U.name) (guard g.T.name) _ _)
+                ⨾ reader_in defines To κ g.U.name y (guard_value To moved))
+            leaving [ "guard", "post" ] refl (
+                choosing _ (variant 0 [ y ]) (
+                  mono (ok_in results (guard g.U.name) (guard g.T.name) y (guard_value To moved)) itself))
           is ← obtain "part" itself
+          y ← obtain "part" itself
           rewriting_latest refl is
           assigning refl
           switching refl
           assigning refl
           naming_latest_pointer refl as_raw
-          have [ "part" ] [ "part" ] (ref_out α g.T.name y reference)
+          have [ "part" ] [ "part", "post" ] (mono (ref_out α g.T.name y reference) itself)
           past_copies refl
           assigning refl
           assigning refl
           returning refl
-          leaving [ "included", "flag", "piece", "part" ] refl (
+          have [ "included", "flag", "piece", "part" ] [ "guard" ] (
               choosing _ (moved, ν, γ, refl) itself
-              ⨾ reader_in defines From κ g.T.name y (guard_value From moved)
-              ⨾ err_in G results (guard g.U.name) (guard g.T.name) _ _)
+              ⨾ reader_in defines From κ g.T.name y (guard_value From moved))
+          leaving [ "guard", "post" ] refl (
+              choosing _ (variant 1 [ y ]) (
+                mono (err_in results (guard g.U.name) (guard g.T.name) y (guard_value From moved)) itself))
 
   pub cell-ref_cell-impl-RefMut-b-T-map-by_hand : goals.cell-ref_cell-impl-RefMut-b-T-map
   cell-ref_cell-impl-RefMut-b-T-map-by_hand G B g uses met _ =
@@ -406,10 +440,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                         (tt, it.1, it.2, (⊑_trans (meet_right (ν ∷ s.lifetime) κ) it.3.0,
                           (⊑_trans (meet_right (ν ∷ s.lifetime) κ) it.3.1.0, tt)))))
           x ← obtain "part" itself
-          is_mut ← learn [ "part" ] (first _ ⨾ mut_shape α g.U.name x part)
+          have [ "part" ] [ "part", "post" ] itself
+          is_mut ← learn [ "part" ] (mut_shape α g.U.name x part)
           have [ "part" ] [ "part" ] (
-              first _
-              ⨾ along (λ y. own (Mut α g.U.name) y part) is_mut
+              along (λ y. own (Mut α g.U.name) y part) is_mut
               ⨾ mut_out α g.U.name (mut (mut_name x) (mut_now x)) part)
           have [ "alive" ] [ "atom", "alive" ] (parted ν (share_of k) σ)
           update [ "back", "alive" ] [ "alive" ] (on_borrows emp (resuming _))
@@ -417,11 +451,14 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           assigning refl
           returning refl
           let moved : Sharing = record s { value = pointer_of part }
-          leaving [ "included", "flag", "writer", "atom", "part" ] refl (
+          have [ "included", "flag", "writer", "atom", "part" ] [ "guard" ] (
+              choosing _ (moved, ν, mut_name x, k, refl) itself
+              ⨾ writer_in defines To g.U.name κ (mut_now x) (guard_value To moved))
+          leaving [ "guard", "post" ] refl (
               choosing _ (mut_now x) (
-                choosing _ (moved, ν, mut_name x, k, refl) itself
-                ⨾ writer_in defines To g.U.name κ (mut_now x) (guard_value To moved)
-                ⨾ with_plain λ _. tt))
+                mono itself (observed_mono λ π it. record {
+                  lower = (g.T.decode π (π δ), g.U.decode π (π (mut_name x)), it.lower);
+                })))
 
   flag_twice : (T : Name) (s : Sharing) → mean (fflag T s) ⊢ mean (fflag T s) ∗ mean (fflag T s)
   flag_twice T s = thread_cell_twice S.home 0 (fborrow s.lifetime (fstate T s))
@@ -556,10 +593,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                         (⊑_trans (meet_right (ν ∷ s.lifetime) κ) it.3.1.0,
                         (⊑_trans (meet_right (ν ∷ s.lifetime) κ) it.3.1.1.0, tt))))))
           both ← obtain "part" itself
+          have [ "part" ] [ "part", "post" ] itself
           is_pair ← obtain "part" (
-              first _
-              ⨾ pair_out (Mut α g.U.name) (Mut α g.V.name) _ (has (fields_use (pair_type _)) refl)
-                  both part)
+              pair_out (Mut α g.U.name) (Mut α g.V.name) _ (has (fields_use (pair_type _)) refl)
+                both part)
           rewriting_latest refl is_pair
           have [ "part" ] [ "part", "other part" ] itself
           have [ "alive" ] [ "atom", "alive" ] (parted ν (share_of k) σ)
@@ -593,10 +630,15 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           let v =
               aggregate (concrete_of Result) 0
                 (to_values [ guard g.U.name one, guard g.V.name other ])
-          leaving [ "part", "other part" ] refl (
+          leaving [ "part", "other part", "post" ] refl (
               choosing _ guards (
-                mono itself alone
-                ⨾ data_in (structure_in (as_tuple Result 2) S.declarations (tuple_parts Result).1)
-                    guards v refl
-                ⨾ tuple_in Result 2 (has (fields_use (as_tuple Result 2)) refl) guards v
-                ⨾ with_plain λ _. tt))
+                assoc' _ _ _
+                ⨾ mono (
+                    mono itself alone
+                    ⨾ data_in (structure_in (as_tuple Result 2) S.declarations (tuple_parts Result).1)
+                        guards v refl
+                    ⨾ tuple_in Result 2 (has (fields_use (as_tuple Result 2)) refl) guards v)
+                  (observed_mono λ π it. record {
+                    lower = (g.T.decode π (π δ), g.U.decode π (π (mut_name x)),
+                      g.V.decode π (π (mut_name y)), it.lower);
+                  })))

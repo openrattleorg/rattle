@@ -1,0 +1,524 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds code in a function's body that says something in a longer way than it needs to, or that can't
+//! mean what it says. It goes by the shape of the code alone, so it knows no types.
+
+use super::Finding;
+use super::levels::Lint;
+use super::page::{Page, start_of};
+use super::tokens::{Tokens, is_name, only_reads};
+use base::Span;
+use syntax::{AnyNode, Form};
+
+/// A body, and where it stands in its file.
+#[derive(Clone, Copy)]
+pub struct Code<'a> {
+    pub root: AnyNode<'a>,
+    pub start: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Style<'p, 'a> {
+    text: &'a str,
+    start: u32,
+    tokens: &'p Tokens<'a>,
+}
+
+#[never_panics]
+pub fn add_style(
+    page: &Page<'_>,
+    tokens: &Tokens<'_>,
+    code: Code<'_>,
+    is_test: bool,
+    findings: &mut Vec<Finding>,
+) {
+    let style = Style {
+        text: page.text,
+        start: code.start,
+        tokens,
+    };
+    style.needless_return(code.root, findings);
+    let mut pending = vec![code.root];
+    while let Some(node) = pending.pop() {
+        match node.form() {
+            Form::Block => style.unreachable_code(node, findings),
+            Form::If => {
+                style.needless_bool(node, findings);
+                style.collapsible(node, findings);
+            }
+            Form::Loop => style.never_loop(node, 1, findings),
+            Form::While => style.never_loop(node, 2, findings),
+            Form::For => style.never_loop(node, 3, findings),
+            Form::Binary => style.same_operands(node, is_test, findings),
+            Form::FieldValue => style.redundant_field_name(node, findings),
+            Form::OrPattern => style.wildcard_in_or(node, findings),
+            _ => {}
+        }
+        style.unused_parens(node, findings);
+        let children = node.children();
+        for index in 0..children.len() {
+            pending.extend(children.get(index));
+        }
+    }
+}
+
+impl Style<'_, '_> {
+    #[never_panics]
+    fn span_of(&self, node: AnyNode<'_>) -> Span {
+        Span::new(
+            self.start.saturating_add(node.span().start()),
+            node.span().len(),
+        )
+    }
+
+    #[never_panics]
+    fn first_token(&self, node: AnyNode<'_>) -> usize {
+        self.tokens.index_from(start_of(self.span_of(node)))
+    }
+
+    /// The first token after the node.
+    #[never_panics]
+    fn token_after(&self, node: AnyNode<'_>) -> usize {
+        let span = self.span_of(node);
+        self.tokens
+            .index_from(start_of(span).saturating_add(span.len() as usize))
+    }
+
+    #[never_panics]
+    fn add(&self, lint: Lint, span: Span, message: &str, findings: &mut Vec<Finding>) {
+        findings.push(Finding {
+            lint,
+            span,
+            message: String::from(message),
+        });
+    }
+
+    #[never_panics]
+    fn unreachable_code(&self, block: AnyNode<'_>, findings: &mut Vec<Finding>) {
+        let statements = block.children();
+        let mut after_exit = false;
+        for index in 0..statements.len() {
+            let Some(statement) = statements.get(index) else {
+                continue;
+            };
+            if !after_exit {
+                after_exit = leaves(statement);
+                continue;
+            }
+            // An item is there wherever it stands, a proof never runs, and a lone `;` does nothing.
+            if self.is_no_code(statement) {
+                continue;
+            }
+            let what = if matches!(statement.form(), Form::Statement | Form::LetStatement) {
+                "unreachable statement"
+            } else {
+                "unreachable expression"
+            };
+            self.add(Lint::UnreachableCode, self.span_of(statement), what, findings);
+            return;
+        }
+    }
+
+    /// An item, a proof macro or a lone `;`: what stands after an exit without being code that runs.
+    #[never_panics]
+    fn is_no_code(&self, statement: AnyNode<'_>) -> bool {
+        if matches!(statement.form(), Form::ItemStatement | Form::GhostMacro) {
+            return true;
+        }
+        statement.form() == Form::Statement
+            && statement.children().get(0).is_some_and(|it| {
+                it.form() == Form::GhostMacro
+                    || (it.form() == Form::Tuple
+                        && self.tokens.text(self.first_token(it)) == ";")
+            })
+    }
+
+    /// The `return` at the end of the function's own block.
+    #[never_panics]
+    fn needless_return(&self, body: AnyNode<'_>, findings: &mut Vec<Finding>) {
+        let statements = body.children();
+        let last = statements
+            .len()
+            .checked_sub(1)
+            .and_then(|it| statements.get(it));
+        let Some(last) = last else {
+            return;
+        };
+        let written = inside_statement(last);
+        // An attribute may be about it, and a condition may have left out what follows.
+        if written.form() == Form::Return
+            && matches!(self.tokens.before(self.first_token(last), 1), "{" | "}" | ";")
+            && self.tokens.text(self.token_after(last)) == "}"
+            && written
+                .children()
+                .get(0)
+                .is_none_or(|it| matches!(it.form(), Form::Token | Form::Absent))
+        {
+            self.add(
+                Lint::NeedlessReturn,
+                self.span_of(written),
+                "unneeded `return`",
+                findings,
+            );
+        }
+    }
+
+    /// The parser drops the parentheses around a whole value, so they come before its first token.
+    #[never_panics]
+    fn unused_parens(&self, node: AnyNode<'_>, findings: &mut Vec<Finding>) {
+        let (index, keyword, what) = match node.form() {
+            Form::If => (0, "if", "`if` condition"),
+            Form::While => (1, "while", "`while` condition"),
+            Form::Match => (0, "match", "`match` scrutinee expression"),
+            Form::For => (2, "in", "`for` iterator expression"),
+            Form::Return => (0, "return", "`return` value"),
+            Form::LetStatement => (2, "=", "assigned value"),
+            _ => return,
+        };
+        let children = node.children();
+        // After `let .. else` some values need them.
+        if node.form() == Form::LetStatement
+            && children.get(3).is_some_and(|it| it.form() != Form::Absent)
+        {
+            return;
+        }
+        let Some(value) = children.get(index) else {
+            return;
+        };
+        if matches!(
+            value.form(),
+            Form::Absent | Form::Break | Form::Closure | Form::Let | Form::Return
+        ) {
+            return;
+        }
+        let first = self.first_token(value);
+        let Some(mut open) = first.checked_sub(1) else {
+            return;
+        };
+        while self.tokens.text(open) == "(" && self.tokens.before(open, 1) == "(" {
+            open = open.saturating_sub(1);
+        }
+        if self.tokens.text(open) != "(" || self.tokens.before(open, 1) != keyword {
+            return;
+        }
+        let Some(opened) = self.tokens.get(open) else {
+            return;
+        };
+        let Some(closed) = self.tokens.get(opened.close) else {
+            return;
+        };
+        let written = self
+            .text
+            .get(opened.start..closed.start.saturating_add(1))
+            .unwrap_or("");
+        // A brace may be a struct literal's, which needs them in a condition. An attribute is about it.
+        if (open..opened.close).any(|at| matches!(self.tokens.text(at), "{" | "#")) {
+            return;
+        }
+        // Those around a value of several lines show where it ends.
+        if matches!(node.form(), Form::LetStatement | Form::Return) && written.contains('\n') {
+            return;
+        }
+        let message = format!("unnecessary parentheses around {what}");
+        self.add(
+            Lint::UnusedParens,
+            super::span_of(opened.start, written),
+            &message,
+            findings,
+        );
+    }
+
+    #[never_panics]
+    fn needless_bool(&self, node: AnyNode<'_>, findings: &mut Vec<Finding>) {
+        let children = node.children();
+        let (Some(condition), Some(then), Some(otherwise)) = (
+            children.get(0),
+            children.get(1),
+            children.get(2),
+        ) else {
+            return;
+        };
+        if has_let(condition)
+            || self.tokens.before(self.first_token(node), 1) == "else"
+            || self.may_make_temporary(condition)
+        {
+            return;
+        }
+        let (Some(then), Some(otherwise)) = (self.bool_in(then), self.bool_in(otherwise)) else {
+            return;
+        };
+        if then != otherwise {
+            let message = "this `if` gives its condition's value or the opposite";
+            self.add(Lint::NeedlessBool, self.span_of(node), message, findings);
+        }
+    }
+
+    /// Whether evaluating it may make a temporary whose lifetime the rewrite would change.
+    #[never_panics]
+    fn may_make_temporary(&self, node: AnyNode<'_>) -> bool {
+        let (first, end) = (self.first_token(node), self.token_after(node));
+        (first..end).any(|at| matches!(self.tokens.text(at), "(" | "[" | "{" | "!" | "?"))
+    }
+
+    /// The value of a block that is only `{ true }` or `{ false }`.
+    #[never_panics]
+    fn bool_in(&self, block: AnyNode<'_>) -> Option<bool> {
+        let open = self.first_token(block);
+        let value = open.saturating_add(1);
+        if block.form() != Form::Block
+            || self.tokens.text(open) != "{"
+            || self.tokens.text(value.saturating_add(1)) != "}"
+        {
+            return None;
+        }
+        match self.tokens.text(value) {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    #[never_panics]
+    fn collapsible(&self, node: AnyNode<'_>, findings: &mut Vec<Finding>) {
+        let children = node.children();
+        let (Some(condition), Some(then), Some(otherwise)) = (
+            children.get(0),
+            children.get(1),
+            children.get(2),
+        ) else {
+            return;
+        };
+        if otherwise.form() != Form::Absent {
+            if self.only_if(otherwise).is_some() {
+                let message = "this `else { if .. }` can be written as `else if ..`";
+                self.add(
+                    Lint::CollapsibleElseIf,
+                    self.span_of(otherwise),
+                    message,
+                    findings,
+                );
+            }
+            return;
+        }
+        let Some(inner) = self.only_if(then) else {
+            return;
+        };
+        let inner = inner.children();
+        if inner.get(2).is_some_and(|it| it.form() == Form::Absent)
+            && !has_let(condition)
+            && !inner.get(0).is_some_and(has_let)
+        {
+            let message = "this `if` has only another `if` in it, and `&&` can join them";
+            self.add(Lint::CollapsibleIf, self.span_of(node), message, findings);
+        }
+    }
+
+    /// The `if` that is all that a block has, comments and attributes included.
+    #[never_panics]
+    fn only_if<'b>(&self, block: AnyNode<'b>) -> Option<AnyNode<'b>> {
+        let children = block.children();
+        let inner = children.get(0)?;
+        if block.form() != Form::Block || children.len() != 1 || inner.form() != Form::If {
+            return None;
+        }
+        let (outer_span, inner_span) = (self.span_of(block), self.span_of(inner));
+        let (outer, first) = (start_of(outer_span), start_of(inner_span));
+        let last = first.saturating_add(inner_span.len() as usize);
+        let before = self.text.get(outer..first)?.strip_prefix('{')?;
+        let after = self
+            .text
+            .get(last..outer.saturating_add(outer_span.len() as usize))?;
+        let is_alone = before.trim().is_empty() && after.trim() == "}";
+        is_alone.then_some(inner)
+    }
+
+    #[never_panics]
+    fn never_loop(&self, node: AnyNode<'_>, body: usize, findings: &mut Vec<Finding>) {
+        let Some(body) = node.children().get(body) else {
+            return;
+        };
+        let (first, end) = (self.first_token(body), self.token_after(body));
+        // A macro's call may have one too.
+        if (first..end).any(|at| self.tokens.text(at) == "continue") {
+            return;
+        }
+        // An opaque macro call can also skip a turn, so leave the loop unclassified.
+        if self.has_opaque_macro(body) {
+            return;
+        }
+        let statements = body.children();
+        for index in 0..statements.len() {
+            let Some(statement) = statements.get(index) else {
+                continue;
+            };
+            if matches!(inside_statement(statement).form(), Form::Break | Form::Return)
+                && matches!(self.tokens.before(self.first_token(statement), 1), "{" | "}" | ";")
+            {
+                self.add(
+                    Lint::NeverLoop,
+                    self.span_of(node),
+                    "this loop never gets to a second turn",
+                    findings,
+                );
+                return;
+            }
+        }
+    }
+
+    /// Whether an opaque macro call is anywhere in it. A macro that only reads its arguments cannot skip a turn.
+    #[never_panics]
+    fn has_opaque_macro(&self, root: AnyNode<'_>) -> bool {
+        let (first, end) = (self.first_token(root), self.token_after(root));
+        for at in first..end {
+            let name = self.tokens.text(at);
+            if self.tokens.text(at.saturating_add(1)) == "!"
+                && is_name(name)
+                && !only_reads(name)
+                && !is_before_unary(name)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[never_panics]
+    fn same_operands(&self, node: AnyNode<'_>, is_test: bool, findings: &mut Vec<Finding>) {
+        let children = node.children();
+        let (Some(left), Some(operator), Some(right)) = (
+            children.get(0),
+            children.get(1),
+            children.get(2),
+        ) else {
+            return;
+        };
+        let (first, end) = (self.first_token(left), self.token_after(left));
+        let (other, other_end) = (self.first_token(right), self.token_after(right));
+        let len = end.saturating_sub(first);
+        // Only a variable and its fields: a call may give something else each time.
+        let starts_with_variable = self
+            .tokens
+            .text(first)
+            .starts_with(|it: char| it.is_ascii_lowercase());
+        if !starts_with_variable
+            || !is_place(left)
+            || !is_place(right)
+            || len != other_end.saturating_sub(other)
+        {
+            return;
+        }
+        for by in 0..len {
+            let (at, beside) = (first.saturating_add(by), other.saturating_add(by));
+            let text = self.tokens.text(at);
+            if text != self.tokens.text(beside)
+                || !(text == "." || is_name(text) || is_number(text))
+            {
+                return;
+            }
+        }
+        match self.tokens.text(self.first_token(operator)) {
+            "=" => {
+                let message = "this gives a variable or a field its own value";
+                self.add(Lint::SelfAssignment, self.span_of(node), message, findings);
+            }
+            // `x != x` and `x == x` ask whether a float is a NaN.
+            "<" | "<=" | ">" | ">=" | "&&" | "||" | "-" | "/" | "&" | "|" | "^" if !is_test => {
+                let message = "both sides of this operator are the same";
+                self.add(Lint::EqOp, self.span_of(node), message, findings);
+            }
+            _ => {}
+        }
+    }
+
+    #[never_panics]
+    fn redundant_field_name(&self, node: AnyNode<'_>, findings: &mut Vec<Finding>) {
+        let first = self.first_token(node);
+        let name = self.tokens.text(first);
+        let value = first.saturating_add(2);
+        if is_name(name)
+            && self.tokens.text(first.saturating_add(1)) == ":"
+            && self.tokens.text(value) == name
+            && self.token_after(node) == value.saturating_add(1)
+        {
+            let message = format!("the field's name is enough here: `{name}`");
+            self.add(
+                Lint::RedundantFieldNames,
+                self.span_of(node),
+                &message,
+                findings,
+            );
+        }
+    }
+
+    #[never_panics]
+    fn wildcard_in_or(&self, node: AnyNode<'_>, findings: &mut Vec<Finding>) {
+        let children = node.children();
+        for index in 0..children.len() {
+            if let Some(child) = children.get(index)
+                && self.tokens.text(self.first_token(child)) == "_"
+                && self.token_after(child) == self.first_token(child).saturating_add(1)
+            {
+                let message = "`_` matches whatever the other patterns do";
+                self.add(
+                    Lint::WildcardInOrPatterns,
+                    self.span_of(node),
+                    message,
+                    findings,
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// A keyword that can come before a unary `!`, and so does not name a macro call.
+#[never_panics]
+fn is_before_unary(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else" | "while" | "for" | "match" | "return" | "break" | "continue" | "in" | "let"
+    )
+}
+
+/// The expression that a statement with a `;` is.
+#[never_panics]
+fn inside_statement(node: AnyNode<'_>) -> AnyNode<'_> {
+    if node.form() == Form::Statement {
+        node.children().get(0).unwrap_or(node)
+    } else {
+        node
+    }
+}
+
+/// Whether nothing after it in the same block runs.
+#[never_panics]
+fn leaves(statement: AnyNode<'_>) -> bool {
+    matches!(inside_statement(statement).form(), Form::Break | Form::Continue | Form::Return)
+}
+
+#[never_panics]
+fn is_place(node: AnyNode<'_>) -> bool {
+    matches!(node.form(), Form::FieldAccess | Form::Token)
+}
+
+#[never_panics]
+fn is_number(text: &str) -> bool {
+    text.bytes().all(|it| it.is_ascii_digit())
+}
+
+/// Whether a `let` is anywhere in it.
+#[never_panics]
+fn has_let(root: AnyNode<'_>) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.form() == Form::Let {
+            return true;
+        }
+        let children = node.children();
+        for index in 0..children.len() {
+            pending.extend(children.get(index));
+        }
+    }
+    false
+}

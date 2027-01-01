@@ -1,0 +1,204 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Runs all ways through a program side by side.
+//!
+//! Two ways that are at the same step at the same place in the text go on alike, so only the preferred one is kept.
+//! That bounds the work for each character by the number of steps.
+//! It also ends a way that comes back to a step without having read anything.
+
+use crate::parser::Place;
+use crate::program::{Program, Step};
+
+/// The place of a group that a way hasn't passed.
+pub(crate) const NOWHERE: usize = usize::MAX;
+
+/// Whether the byte `at` of the text is such a place. All that matters here is ASCII, so bytes are enough.
+fn is_at(place: Place, text: &[u8], at: usize) -> bool {
+    let before = if at == 0 { None } else { Some(text[at - 1]) };
+    let after = text.get(at).copied();
+    let word = |byte: Option<u8>| byte.is_some_and(|byte: u8| byte.is_ascii_alphanumeric() || byte == b'_');
+    match place {
+        Place::Start => before.is_none(),
+        Place::End => after.is_none(),
+        Place::LineStart => before.is_none() || before == Some(b'\n'),
+        Place::LineEnd => after.is_none() || after == Some(b'\n'),
+        Place::Border => word(before) != word(after),
+        Place::NoBorder => word(before) == word(after),
+    }
+}
+
+/// The ways that are at one place in the text, the preferred ones first.
+#[derive(Debug)]
+struct Ways {
+    /// The step that each is at.
+    list: Vec<usize>,
+    /// The places that each has kept, one way after the other.
+    places: Vec<usize>,
+    /// For each step, the last round in which a way came by.
+    seen: Vec<usize>,
+    round: usize,
+}
+
+impl Ways {
+    /// No ways through a program of this many steps.
+    fn new(steps: usize) -> Ways {
+        Ways { list: Vec::new(), places: Vec::new(), seen: vec![0; steps], round: 1 }
+    }
+
+    /// Forgets all ways.
+    fn clear(&mut self) {
+        self.list.clear();
+        self.places.clear();
+        self.round += 1;
+    }
+}
+
+/// What is still to do in `Walk::follow`.
+#[derive(Clone, Copy, Debug)]
+enum Task {
+    /// Goes on with this step.
+    Step(usize),
+    /// Gives a place back its earlier value, for the ways that branched off before it was kept.
+    Restore(usize, usize),
+}
+
+/// What it takes to follow one way.
+#[derive(Debug)]
+struct Walk<'a> {
+    program: &'a Program,
+    /// The places that the way has kept so far.
+    places: Vec<usize>,
+    /// The last one is the next.
+    waiting: Vec<Task>,
+    /// How many tasks and ways were looked at.
+    work: usize,
+}
+
+impl Walk<'_> {
+    /// Adds every way from a step on that gets to a character or to the end of the pattern without reading.
+    fn follow(&mut self, ways: &mut Ways, step: usize, text: &str, at: usize) {
+        self.waiting.push(Task::Step(step));
+        while let Some(task) = self.waiting.pop() {
+            self.work += 1;
+            let step = match task {
+                Task::Step(step) => step,
+                Task::Restore(number, place) => {
+                    self.places[number] = place;
+                    continue;
+                }
+            };
+            if ways.seen[step] == ways.round {
+                continue;
+            }
+            ways.seen[step] = ways.round;
+            match self.program.steps[step] {
+                Step::One(_) | Step::Done => {
+                    ways.list.push(step);
+                    ways.places.extend_from_slice(&self.places);
+                }
+                Step::At(place) => {
+                    if is_at(place, text.as_bytes(), at) {
+                        self.waiting.push(Task::Step(step + 1));
+                    }
+                }
+                Step::Keep(number) => {
+                    if number < self.places.len() {
+                        self.waiting.push(Task::Restore(number, self.places[number]));
+                        self.places[number] = at;
+                    }
+                    self.waiting.push(Task::Step(step + 1));
+                }
+                Step::Jump(to) => self.waiting.push(Task::Step(to)),
+                Step::Split(first, second) => {
+                    self.waiting.push(Task::Step(second));
+                    self.waiting.push(Task::Step(first));
+                }
+            }
+        }
+    }
+}
+
+/// Searches with a program, one after the other.
+#[derive(Debug)]
+pub(crate) struct Search<'a> {
+    walk: Walk<'a>,
+    now: Ways,
+    then: Ways,
+}
+
+impl<'a> Search<'a> {
+    /// A search that keeps the places with numbers below `kept`. With 1 that is only the start of the match.
+    pub(crate) fn new(program: &'a Program, kept: usize) -> Search<'a> {
+        let steps = program.steps.len();
+        let walk = Walk { program, places: vec![NOWHERE; kept], waiting: Vec::new(), work: 0 };
+        Search { walk, now: Ways::new(steps), then: Ways::new(steps) }
+    }
+
+    /// The program that it searches with.
+    pub(crate) fn program(&self) -> &'a Program {
+        self.walk.program
+    }
+
+    /// How many tasks and ways were looked at so far.
+    #[cfg(test)]
+    pub(crate) fn work(&self) -> usize {
+        self.walk.work
+    }
+
+    /// The places and the end of the first match that starts at the byte `from` or later. With `any` it is the first
+    /// that is noticed.
+    pub(crate) fn run(&mut self, text: &str, from: usize, any: bool) -> Option<(Vec<usize>, usize)> {
+        let Search { walk, now, then } = self;
+        let program = walk.program;
+        let kept = walk.places.len();
+        now.clear();
+        then.clear();
+        let mut found = None;
+        let mut at = from;
+        let mut rest = text[from..].chars();
+        loop {
+            // Without a way there is nothing to do up to a character that a match can start with.
+            if let Some(first) = program.first && found.is_none() && now.list.is_empty() {
+                let bytes = &text.as_bytes()[at..];
+                at += bytes.iter().position(|&byte: &u8| byte >= 128 || first >> byte & 1 == 1).unwrap_or(bytes.len());
+                rest = text[at..].chars();
+                // What a way didn't get past at the place before, such as a border, says nothing about this one.
+                now.clear();
+            }
+            // A match may start here too, unless there is one that starts earlier.
+            if found.is_none() {
+                walk.places.fill(NOWHERE);
+                walk.places[0] = at;
+                walk.follow(now, 0, text, at);
+            }
+            let next = rest.next();
+            let after = at + next.map_or(0, char::len_utf8);
+            for (way, &step) in now.list.iter().enumerate() {
+                walk.work += 1;
+                let places = &now.places[way * kept..(way + 1) * kept];
+                match program.steps[step] {
+                    Step::One(set) => {
+                        if next.is_some_and(|next: char| program.sets[set].has(next)) {
+                            walk.places.copy_from_slice(places);
+                            walk.follow(then, step + 1, text, after);
+                        }
+                    }
+                    _ => {
+                        found = Some((places.to_vec(), at));
+                        // The ways after this one are less preferred.
+                        break;
+                    }
+                }
+            }
+            if next.is_none() || (found.is_some() && (any || then.list.is_empty())) {
+                return found;
+            }
+            std::mem::swap(now, then);
+            then.clear();
+            at = after;
+        }
+    }
+}

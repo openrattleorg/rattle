@@ -64,6 +64,7 @@ use mir::{Arm, Body, BulkOp, Entry, Function, List, Local, Operand, Statement, T
 use tables::Slots;
 use x64_backend::Signatures;
 
+/// Where a MIR local lives and how its values are represented.
 #[derive(Clone, Copy)]
 pub struct Home {
     variable: Datum,
@@ -80,6 +81,7 @@ pub struct Home {
     is_whole: bool,
 }
 
+/// The main reader for the MIR with state held while reading.
 #[derive(Drop)]
 struct Reader<'r, 'a> {
     l: Lowerer,
@@ -192,6 +194,9 @@ where
 }
 
 impl Reader<'_, '_> {
+    /// Reads the whole function: declares its locals, puts the arguments in their homes, fills the lookup
+    /// table if `wants_table` is set, and lowers the body. A reachable end gets `Unreachable`.
+    /// Expects no open `targets` or `loops`, and `started` to be `None`.
     fn whole<level l>(&mut self, id: ItemId, reached: &mut Reached)
     where
         l >= 1,
@@ -215,6 +220,7 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// fills the lookup table and sets `started` if `wants_table` is set.
     fn find_table<level l>(&mut self, id: ItemId)
     where
         l >= 1,
@@ -235,6 +241,8 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// Clears the lowerer and `homes`, starts `slots`, and declares parameters and locals.
+    /// Leaves `targets`, `loops` and `started` alone.
     fn declare_locals(&mut self)
         ensures declares { DeclaresLocals self.old self.new }
         ensures count { length self.new.l.arguments ≤ length self.new.homes }
@@ -284,6 +292,7 @@ impl Reader<'_, '_> {
         self.l.arguments.clear();
     }
 
+    /// Allocates a variable for each type in `types` and adds its `Home` to `homes`.
     fn declare(&mut self, types: List<'_, Ty>, has_lanes: bool)
         requires { IsBacked self.old.l × HomesExist self.old }
         ensures declares { Declares self.old self.new types }
@@ -317,6 +326,7 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// Converts MIR type into a lowered `Type` using a shape for terms and a scalar type for others.
     #[inline(always)]
     fn ty(&mut self, ty: Ty) -> Type
         ensures reads { ReadsType self.old self.new ty result }
@@ -334,6 +344,7 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// Converts MIR type into a lowered `Type` using its layout shape.
     #[inline(always)]
     fn shaped(&mut self, ty: Ty) -> Type
         ensures reads { ReadsType self.old self.new ty result }
@@ -347,6 +358,7 @@ impl Reader<'_, '_> {
         self.l.shaped_type(self.layouts, self.layouts.shape(ty))
     }
 
+    /// Returns the local home for `local` which must be in `homes`.
     #[inline(always)]
     fn home(&self, local: Local) -> Home
         requires given { local < length self.now.homes }
@@ -358,6 +370,7 @@ impl Reader<'_, '_> {
         self.homes.item(local)
     }
 
+    /// Reads an `Operand` as a `Datum`, or declines and returns `EMPTY.at(NONE)`.
     #[inline]
     fn operand<level l>(&mut self, operand: Operand) -> Datum
     where
@@ -867,6 +880,8 @@ impl Reader<'_, '_> {
         self.l.tested(value)
     }
 
+    /// Reads each operand and adds it to the arguments of the next operation, marked
+    /// with how its type is passed. Calls, bulk operations and most intrinsics begin with it.
     fn list<level l>(&mut self, operands: List<'_, Operand>)
     where
         l >= 1,

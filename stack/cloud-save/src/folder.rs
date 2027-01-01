@@ -17,7 +17,10 @@ use json::Value;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 /// How many people can be served at once; two that share a lock wait for each other.
 const LOCKS: usize = 64;
@@ -190,15 +193,71 @@ impl Own<'_> {
             settle(&self.all.root)?;
         }
         let partial = self.folder.join(format!("{slot}.partial"));
-        let written = fs::File::create(&partial).and_then(|mut file| {
+        if let Ok(meta) = fs::symlink_metadata(&partial) {
+            if !meta.file_type().is_file() {
+                return Err(failed(&partial)(io::Error::new(io::ErrorKind::AlreadyExists, "partial path is not a regular file")));
+            }
+            match fs::remove_file(&partial) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed(&partial)(error)),
+            }
+        }
+        // Reclaim abandoned unique `.partial` files left by earlier processes for this slot.
+        // Because `Folder` is documented as one-process-per-folder, skipping our own PID
+        // preserves any in-flight write from another `Folder` instance in this process.
+        let me = std::process::id();
+        let prefix = format!("{slot}.");
+        if let Ok(entries) = fs::read_dir(&self.folder) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(text) = name.to_str() else { continue };
+                let Some(rest) = text.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".partial")) else { continue };
+                let Some((pid_text, seq_text)) = rest.split_once('.') else { continue };
+                let (Ok(old_pid), Ok(_seq)) = (pid_text.parse::<u32>(), seq_text.parse::<u64>()) else { continue };
+                if old_pid == me {
+                    continue;
+                }
+                let stale = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&stale) {
+                    if meta.file_type().is_file() {
+                        let _ = fs::remove_file(&stale);
+                    }
+                }
+            }
+        }
+        // Stage into a unique sibling file so separate `Folder` instances never unlink or rename each other's write.
+        const MAX_TRIES: usize = 64;
+        let (stage, mut file) = {
+            let mut last = None;
+            let mut opened = None;
+            for _ in 0..MAX_TRIES {
+                let candidate = self.folder.join(format!("{slot}.{me}.{}.partial", NEXT_STAGE.fetch_add(1, Ordering::Relaxed)));
+                match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                    Ok(file) => {
+                        opened = Some((candidate, file));
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last = Some(error),
+                    Err(error) => return Err(failed(&path)(error)),
+                }
+            }
+            match opened {
+                Some(pair) => pair,
+                None => return Err(failed(&path)(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "could not create staging file")))),
+            }
+        };
+        let written = (|| -> io::Result<()> {
             file.write_all(describe(slot, versions).as_bytes())?;
             for kept in versions {
                 file.write_all(&kept.version.bytes)?;
             }
-            file.sync_all()
-        });
-        if let Err(error) = written.and_then(|()| fs::rename(&partial, &path)) {
-            let _ = fs::remove_file(&partial);
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&stage, &path)
+        })();
+        if let Err(error) = written {
+            let _ = fs::remove_file(&stage);
             return Err(failed(&path)(error));
         }
         settle(&self.folder)

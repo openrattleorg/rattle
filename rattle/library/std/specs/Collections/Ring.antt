@@ -5,9 +5,9 @@
 -- An index counts from the head, and a position from the start.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Unsafe.Slot use IsOutside, contents
-from native.Bool use ltb
+from native.Bool use leb, ltb
 from native.List use drop, get_elem?, length, take
-from std.Bool use cond
+from std.Bool use cond, false, true
 from std.List use List, ◌++◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -15,6 +15,14 @@ from std.Path use ◌≡◌
 unfoldable pub position : (capacity head index : ℕ) → ℕ
 position capacity head index =
     cond (ltb (head + index) capacity) (head + index) (head + index - capacity)
+
+-- Where a ring that wrapped at `old` starts, once there is room up to `new`. Either the values at the start went
+-- after the others, or those from the head on went to the end.
+unfoldable pub rejoined : (old new head len : ℕ) → ℕ
+rejoined old new head len =
+    let wrapped = head + len - old in
+    let stays = cond (leb wrapped (old - head)) (leb wrapped (new - old)) false in
+    cond (cond (leb wrapped 0) true stays) head (head + (new - old))
 
 mod _ {A : Type 0} where
   unfoldable pub slot : List (Option A) → (head index : ℕ) → Option (Option A)
@@ -49,6 +57,13 @@ mod _ {A : Type 0} where
       → Type 0
   Gains old old_head new head from to count =
       (i : ℕ) → to ≤ i → i < to + count → slot new head i ≡ slot old old_head (i - to + from)
+
+  -- A longer list has the same elements, from the head that `rejoined` gives.
+  abbrev pub HasGrown : (old new : List (Option A)) (head len : ℕ) → Type 0
+  HasGrown old new head len =
+      let first = rejoined (length old) (length new) head len in
+      length old ≤ length new × Fits new first len × AreFull new first 0 len
+      × (elements new first len ≡ elements old head len)
 
   -- No slot changes but `count` at each of two indices.
   abbrev pub Keeps : (old new : List (Option A)) (head from to count : ℕ) → Type 0

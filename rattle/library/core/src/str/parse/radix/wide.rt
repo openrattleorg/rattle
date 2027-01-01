@@ -11,6 +11,11 @@ impl u128 {
     #[inline]
     pub fn from_str_radix(text: &str, radix: u32) -> Result<u128, ParseIntError>
         ensures parses { specs.radix.ParsesNatural radix (2 ^ 128 - 1) text.now result }
+        ensures rejects {
+            (error : _) → result ≡ Err error
+                → specs.decimal.RejectsNatural radix (2 ^ 128 - 1) text.now types.str-parse-IntErrorKind.Empty
+                types.str-parse-IntErrorKind.InvalidDigit types.str-parse-IntErrorKind.PosOverflow error.kind
+        }
         ensures radix { specs.radix.IsRadix radix }
         panics_only_if { ¬ specs.radix.IsRadix radix }
     {
@@ -23,6 +28,13 @@ impl i128 {
     #[inline]
     pub fn from_str_radix(text: &str, radix: u32) -> Result<i128, ParseIntError>
         ensures parses { specs.radix.ParsesInteger radix (2 ^ 127 - 1) text.now result }
+        ensures rejects {
+            (error : _) → result ≡ Err error
+                → specs.decimal.RejectsInteger radix (2 ^ 127 - 1) text.now types.str-parse-IntErrorKind.Empty
+                types.str-parse-IntErrorKind.InvalidDigit types.str-parse-IntErrorKind.PosOverflow
+                types.str-parse-IntErrorKind.NegOverflow
+                error.kind
+        }
         ensures radix { specs.radix.IsRadix radix }
         panics_only_if { ¬ specs.radix.IsRadix radix }
     {
@@ -34,6 +46,11 @@ impl FromStr for u128 {
     type Err = ParseIntError;
 
     ghost from_str_gives = { specs.decimal.ParsesNatural (2 ^ 128 - 1) };
+    ghost from_str_rejects = {
+        λ text result. (error : _) → result ≡ Err error
+            → specs.decimal.RejectsNatural 10 (2 ^ 128 - 1) text types.str-parse-IntErrorKind.Empty
+            types.str-parse-IntErrorKind.InvalidDigit types.str-parse-IntErrorKind.PosOverflow error.kind
+    };
 
     fn from_str(text: &str) -> Result<u128, ParseIntError> {
         parse_unsigned(text, 10, u128::MAX)
@@ -44,6 +61,13 @@ impl FromStr for i128 {
     type Err = ParseIntError;
 
     ghost from_str_gives = { specs.decimal.ParsesInteger (2 ^ 127 - 1) };
+    ghost from_str_rejects = {
+        λ text result. (error : _) → result ≡ Err error
+            → specs.decimal.RejectsInteger 10 (2 ^ 127 - 1) text types.str-parse-IntErrorKind.Empty
+            types.str-parse-IntErrorKind.InvalidDigit types.str-parse-IntErrorKind.PosOverflow
+            types.str-parse-IntErrorKind.NegOverflow
+            error.kind
+    };
 
     fn from_str(text: &str) -> Result<i128, ParseIntError> {
         parse_signed(text, 10, i128::MAX as u128)
@@ -54,6 +78,11 @@ fn parse_unsigned(text: &str, radix: u64, most: u128) -> Result<u128, ParseIntEr
     requires { specs.radix.IsRadix radix }
     ensures parses { specs.radix.ParsesNatural radix most text.now result }
     ensures fits { (n : ℕ) → result ≡ Ok n → n ≤ most }
+    ensures rejects {
+        (error : _) → result ≡ Err error
+                → specs.decimal.RejectsNatural radix most text.now types.str-parse-IntErrorKind.Empty
+            types.str-parse-IntErrorKind.InvalidDigit types.str-parse-IntErrorKind.PosOverflow error.kind
+    }
 {
     let bytes = text.as_bytes();
     if bytes.len() == 0 {
@@ -75,6 +104,13 @@ fn parse_signed(text: &str, radix: u64, most: u128) -> Result<i128, ParseIntErro
     requires most { most < 2 ^ 127 }
     ensures parses { specs.radix.ParsesInteger radix most text.now result }
     ensures fits { (value : ℤ) → result ≡ Ok value → (pos 0 ≤ℤ value +ℤ pos (most + 1)) × (value ≤ℤ pos most) }
+    ensures rejects {
+        (error : _) → result ≡ Err error
+                → specs.decimal.RejectsInteger radix most text.now types.str-parse-IntErrorKind.Empty
+            types.str-parse-IntErrorKind.InvalidDigit types.str-parse-IntErrorKind.PosOverflow
+            types.str-parse-IntErrorKind.NegOverflow
+            error.kind
+    }
 {
     let bytes = text.as_bytes();
     if bytes.len() == 0 || bytes[0] != b'-' {

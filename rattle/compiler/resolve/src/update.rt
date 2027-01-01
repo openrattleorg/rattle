@@ -25,6 +25,7 @@ use crate::definitions::Home;
 use crate::inferred::with_implied_lifetimes;
 use crate::names::{Binding, Namespace, Target};
 use crate::resolver::interfaces::is_in_doubt;
+use crate::resolver::passing_on::passes_on;
 use crate::{Changes, Definitions, Error, Location, attributes, headers};
 use base::{ItemId, Name, Span};
 use std::collections::{HashMap, HashSet};
@@ -447,6 +448,13 @@ impl<'s> Contents<'s> {
         order
     }
 
+    /// Whether a method of an impl or a trait here only passes its calls on.
+    fn has_passing_on(&self) -> bool {
+        self.others
+            .iter()
+            .any(|it| matches!(it.item.kind(), Written::Function(function) if passes_on(function)))
+    }
+
     /// If the other items are all the same, this gives the index of each by where it starts here.
     fn match_others(&self, after: &Contents<'_>) -> Option<HashMap<u32, usize>> {
         if self.others.len() != after.others.len() {
@@ -459,12 +467,23 @@ impl<'s> Contents<'s> {
                 self.others.get(index).copied().unwrap(),
                 after.others.get(index).copied().unwrap(),
             );
-            if old.header != new.header || old.parent != new.parent {
+            if old.header != new.header
+                || old.parent != new.parent
+                || changes_passing_on(old.item, new.item)
+            {
                 return None;
             }
             by_start.insert(old.item.span().start(), index);
         }
         Some(by_start)
+    }
+}
+
+/// Whether an edit of the body decides if the method passes its calls on, which its callers depend on.
+fn changes_passing_on(old: syntax::Item<'_>, new: syntax::Item<'_>) -> bool {
+    match (old.kind(), new.kind()) {
+        (Written::Function(old), Written::Function(new)) => passes_on(old) != passes_on(new),
+        _ => false,
     }
 }
 

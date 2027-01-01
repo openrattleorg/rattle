@@ -6,12 +6,11 @@
 //! In MIR, one is the address of a constant that has an ordinary pointer to the function. Source can
 //! make no other ordinary pointer to such a function, so that is how those constants are found.
 
-use crate::{adapter_id, definitions};
+use crate::{adapter_id, callee, definitions};
 use base::ItemId;
 use foreign::{Crossing, Role};
 use object::{
     Batch, Code, Contents, Data, Declaration, Definition, Object, Pointer, Relocation, Symbol,
-    foreign_id,
 };
 use std::collections::HashMap;
 
@@ -19,21 +18,30 @@ use std::collections::HashMap;
 pub fn redirect(
     objects: &[Object],
     crossings: &[Crossing],
+    exported: Option<&HashMap<ItemId, ItemId>>,
     imports: &[Declaration],
 ) -> Vec<Object> {
-    let (targets, mut redirected) = (Targets::new(objects, crossings), Vec::new());
+    let (targets, mut redirected) = (Targets::new(objects, crossings, exported), Vec::new());
     for object in objects {
-        redirected.push(targets.object(object, imports));
+        redirected.push(targets.object(object, exported, imports));
     }
     redirected
 }
 
 /// The code that C is to call for a function.
-fn code_of(crossing: &Crossing) -> Option<ItemId> {
+fn code_of(crossing: &Crossing, exported: Option<&HashMap<ItemId, ItemId>>) -> Option<ItemId> {
     match crossing.role() {
         Role::Entry => Some(adapter_id(crossing)),
-        Role::Import => Some(foreign_id(crossing.symbol()?.as_str())),
+        Role::Import => callee(crossing, exported),
         Role::ShimImport | Role::CallOfPointer | Role::ThreadEnd | Role::Address => None,
+    }
+}
+
+/// Whether this is a foreign function's symbol that the program exports itself.
+fn is_ours(symbol: Symbol, exported: Option<&HashMap<ItemId, ItemId>>) -> bool {
+    match (symbol, exported) {
+        (Symbol::Function(id), Some(ours)) => ours.get(&id).is_some(),
+        _ => false,
     }
 }
 
@@ -43,10 +51,14 @@ struct Targets {
 }
 
 impl Targets {
-    fn new(objects: &[Object], crossings: &[Crossing]) -> Targets {
+    fn new(
+        objects: &[Object],
+        crossings: &[Crossing],
+        exported: Option<&HashMap<ItemId, ItemId>>,
+    ) -> Targets {
         let (mut by_function, mut by_constant) = (HashMap::new(), HashMap::new());
         'functions: for crossing in crossings {
-            if let Some(code) = code_of(crossing) {
+            if let Some(code) = code_of(crossing, exported) {
                 by_function.insert(crossing.function(), code);
             }
         }
@@ -70,7 +82,13 @@ impl Targets {
         }
     }
 
-    fn object(&self, object: &Object, added: &[Declaration]) -> Object {
+    /// The object no longer names the imports that the program exports itself.
+    fn object(
+        &self,
+        object: &Object,
+        exported: Option<&HashMap<ItemId, ItemId>>,
+        added: &[Declaration],
+    ) -> Object {
         let mut batches = Vec::new();
         for batch in object.batches() {
             batches.push(if self.changes(batch) {
@@ -79,7 +97,12 @@ impl Targets {
                 batch.clone()
             });
         }
-        let mut imports = object.imports().to_vec();
+        let mut imports = Vec::new();
+        for import in object.imports() {
+            if !is_ours(import.symbol(), exported) {
+                imports.push(import.clone());
+            }
+        }
         imports.append(&mut added.to_vec());
         Object::from_batches(batches, imports)
     }

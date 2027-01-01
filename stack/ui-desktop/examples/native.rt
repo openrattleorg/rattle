@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+//! The app that `native.py` packages and runs: its buttons call features of macOS. `native --show` puts the
+//! window on the screen, where the camera button makes macOS ask.
+
+use ui::element::{Element, Node};
+use ui_desktop::Config;
+use ui_desktop::native::{self, Badge, Permission, Plugin};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+
+/// An app's own plugin. A real one would open the camera; this one only says that it was run.
+struct Scan;
+
+impl Plugin for Scan {
+    type Answer = &'static str;
+    const NEEDS: &'static [Permission] = &[Permission::Camera];
+
+    fn run(self) -> &'static str {
+        "scanning"
+    }
+}
+
+struct Desk;
+
+#[derive(Default)]
+struct State {
+    unread: u32,
+    said: String,
+}
+
+fn button(name: &str, label: &str) -> Element {
+    let node = Node::new("button").unwrap().attr("id", name).unwrap().attr("data-on-click", name).unwrap();
+    Element::node(node.child(Element::text(label)).unwrap())
+}
+
+impl App for Desk {
+    type State = State;
+    type Msg = ();
+
+    fn update(_: &mut State, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(state: &mut State, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        match (name, event) {
+            ("arrive", _) => {
+                state.unread += 1;
+                state.said = format!("{:?}", native::call(Badge(state.unread.to_string())));
+            }
+            ("read", _) => {
+                state.unread = 0;
+                state.said = format!("{:?}", native::call(Badge(String::new())));
+            }
+            ("access", _) => {
+                state.said = format!("{:?} {:?}", native::access(Permission::Camera), native::access(Permission::Microphone));
+            }
+            ("camera", _) => native::ask(Permission::Camera),
+            ("microphone", _) => native::ask(Permission::Microphone),
+            ("scan", _) => state.said = native::call(Scan).map_or_else(|denied| denied.to_string(), str::to_owned),
+            ("report", Event::Input { value }) => {
+                println!("{value}");
+                ui_desktop::quit();
+            }
+            _ => {}
+        }
+    }
+
+    fn view(state: &State) -> Element {
+        let output = Node::new("output").unwrap().child(Element::text(&state.said)).unwrap();
+        let report = Node::new("input").unwrap().attr("id", "report").unwrap().attr("data-on-input", "report").unwrap();
+        let report = report.attr("hidden", "").unwrap();
+        let children = [
+            button("arrive", "A message arrives"), button("read", "Read all"), button("access", "What is allowed?"),
+            button("camera", "Ask for the camera"), button("microphone", "Ask for the microphone"), button("scan", "Scan"),
+            Element::node(output), Element::node(report),
+        ];
+        Element::node(children.into_iter().fold(Node::new("main").unwrap(), |main, child| main.child(child).unwrap()))
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+/// Presses the buttons and reports what each said, one a line. It never asks for the camera, which would put
+/// a question on the screen; the microphone has no reason in the app's metadata, so asking shows nothing.
+const SCRIPT: &str = r#"
+const $ = id => document.getElementById(id);
+while (!$("arrive")) await new Promise(done => setTimeout(done, 10));
+const said = id => ($(id).click(), document.querySelector("output").textContent);
+const lines = ["arrive", "arrive", "read", "access", "microphone", "access", "scan"].map(id => id + ": " + said(id));
+$("report").value = lines.join(" | ");
+$("report").dispatchEvent(new Event("input", {bubbles: true}));
+"#;
+
+fn main() {
+    let show = std::env::args().any(|word| word == "--show");
+    let mut config = Config::new("Desk").visible(show);
+    if !show {
+        config = config.head(&format!("<script type=\"module\">{SCRIPT}</script>"));
+    }
+    ui_desktop::run::<Desk>(&config, State::default).unwrap();
+}

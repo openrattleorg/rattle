@@ -196,9 +196,9 @@ What stays trusted:
   slice 1. The kernel's step limit stops `refl` on the whole file (more than 346,530 steps), although the kernel does
   run the same grammar on the function body inside `agree`. Slice 2 parses with `Grammar.body` inside the proof, or
   takes the parse as an input of the theorem, as `compiler/syntax/specs/Parsing.antt` does (`IsBody`).
-- Extracting the compiler's terms into AnTT source (`tools/kernel_to_antt.py`, `tools/nf_to_antt.py`). This is not
-  trusted in the sense that matters: `tools/compare_terms.py` prints both again and compares them. The comparison tool is
-  a short script that a reviewer can read.
+- Extracting the compiler's terms into AnTT source (`tools/kernel_to_antt/src/main.rt`, `tools/nf_to_antt/src/main.rt`). This is not
+  trusted in the sense that matters: `tools/compare_terms.rt` prints both again and compares them. The comparison tool is
+  a Rattle program that a reviewer can read.
 - The driver that decides which function is passed to the checker and the one that reports "validated".
 - The AnTT kernel, the bootstrap binary and the rest of the current trusted base.
 

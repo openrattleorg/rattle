@@ -925,7 +925,20 @@ impl Worded for Finding {
                 if let SidesThatWaited::Values { .. } = pair.sides {
                     to.words("; the two sides as the solver recorded them");
                 }
-                to.words(")").clause(&waited.shown).clause(&waited.holed);
+                to.words(")");
+                // (a side recorded only as not written out says nothing about the comparison;
+                // name that, and the usual way out, instead of quoting the placeholder)
+                let unwritten = |side: &ShownTerm| {
+                    matches!(side, ShownTerm::NotWritten(super::NotWritten::TooManySteps))
+                };
+                if let SidesThatWaited::Values { left, right } = &pair.sides
+                    && (unwritten(left) || unwritten(right))
+                {
+                    to.words(
+                        " — a side could not be written out within the step limit, so the sides cannot be compared from what is shown; moving a repeated part into a top-level definition may make it small enough",
+                    );
+                }
+                to.clause(&waited.shown).clause(&waited.holed);
             }
             Finding::ConstructorBuildsAnotherType {
                 constructor,
@@ -1146,7 +1159,13 @@ impl Worded for Finding {
                 reason,
                 ..
             } => {
-                to.words("`").term(of).words("` has no field ");
+                // A record type can run to kilobytes; the fields are listed below either way, so
+                // cut only a monster here and let merely long terms take the computed appendix.
+                let shown = match of.print().len() > 1000 {
+                    true => of.clone().clipped(300),
+                    false => of.clone(),
+                };
+                to.words("`").term(&shown).words("` has no field ");
                 ticked(to, label);
                 the_nearest_field(to, fields, label);
                 its_fields_are(to, fields, Some(label));

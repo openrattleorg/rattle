@@ -3,19 +3,20 @@
 
 -- Operations that give a value.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Calculated use AddsUp
 from Rattle.flat.specs.Internal.Writing.Effects use
-    CanKeep, Computes, ComputesWith, Has, IsTarget, LeavesLowHalf, Loads, May, Puts, PutsAway,
-    Reaches, Spares, Symbols, Yields, is_calculated, loaded, room_for, scratch
+    CanKeep, Computes, ComputesWith, Has, IsTarget, KeepsFlags, LeavesLowHalf, Loads, May, Puts,
+    PutsAway, Reaches, Spares, Symbols, Yields, is_calculated, loaded, room_for, scratch, word_at
 from Rattle.flat.specs.Internal.Writing.Emitting use
     IsHomeOf, IsLowHalf, IsPlaceOf, factors_of, holding, holding_if
-from Rattle.flat.specs.Internal.Writing.Forms use IsXmm
+from Rattle.flat.specs.Internal.Writing.Forms use IsSize, IsXmm
 from Rattle.flat.specs.Internal.Writing.Holding use
     IsPointer, LoadsThrough, PointsThrough, YieldsBeside
 from Rattle.flat.specs.Internal.Writing.Vectors use
     AssignsWhole, ComputesWhole, ComputesWholeWith, LoadsWhole, YieldsWhole, gives_vector
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Advancing use
-    HasAbove, HasRoom, IsOwn, has_pointer, holds_pointer, is_that_step, other_is_kept,
+    HasAbove, HasRoom, IsOwn, has_pointer, holds_carry, holds_pointer, is_that_step, other_is_kept,
     put_is_at_home, put_keeps, room_is_low, shows_next, with_factors, without_factors
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Delivering use whole_is_delivered, xmm_word
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Narrowing use
@@ -24,8 +25,9 @@ from Rattle.flat.specs.Lemmas.Writing.Choosing.Operands use has_operand, is_seen
 from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
     AreAmong, gpr_kept, keeps_less, keeps_then, reaches_both, reaches_less, reaches_now,
     reaches_then, spares_now
-from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use has_number
+from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use has_number, spelled_number
 from Rattle.flat.specs.Lemmas.Writing.Words.Results use plain_result
+from Rattle.flat.specs.Lemmas.Writing.Words.Summing use is_below
 from Rattle.flat.types use emit-Place as Place
 from Rattle.flat_emission.specs.Lemmas.Accesses.Steps use is_not_hidden
 from Rattle.flat_emission.specs.Lemmas.Moves use unset_is_at_home
@@ -33,9 +35,10 @@ from Rattle.flat_emission.specs.Lemmas.Onward use acts_alone
 from Rattle.flat_ir.specs.Lemmas.Equations use
     computing_step, load_step, multiply_result, only_computes
 from Rattle.flat_ir.specs.Lemmas.Positions use is_inside
+use Rattle.flat_ir.specs.Meaning
 from Rattle.flat_ir.specs.Meaning use
     State, act, address, computed, extended, fits_vector, giving, goes, has_class, having_loaded,
-    number, on_numbers, onward, or_stuck, perform, reads
+    is_as, number, on_numbers, onward, or_stuck, perform, reads, word as word_in_state
 from Rattle.flat_ir.specs.Operators use is_width, width_of
 from Rattle.flat_ir.specs.Program use gives_value, has_third, op_at
 from Rattle.flat_ir.specs.Words use Word, low_part, plain, unknown
@@ -43,12 +46,13 @@ from Rattle.flat_ir.types use Kind, Op
 from Rattle.flat_machine.specs.Allocated use Occurs, Outlasts, overwrites_rdx, stays
 from Rattle.flat_machine.specs.Internal.Selected use Does, is_straight
 from Rattle.flat_machine.specs.Internal.Shows use
-    Fills, IsNarrow, Keeps, Sees, Setup, Shows, Waiting, register_word, settled
+    Fills, HasCarry, IsNarrow, Keeps, Sees, Setup, Shows, Spells, Waiting, register_word, settled
 from Rattle.flat_machine.specs.Lines use Line
 from Rattle.flat_machine.specs.Live use Item, defines, value
 from Rattle.mid.specs.Ops use bin
 from Rattle.mid.types use BinOp
 from Rattle.wide_run.specs.Run use Junk, Mem, go, load
+from Rattle.x64.specs.Flags use Flags
 from Rattle.x64.specs.State use Core
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Options use all, only_if, ◌>>=◌
@@ -67,6 +71,14 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 low_product : (x y : ℕ) → x * y % 2 ^ 64 ≡ bin BinOp.Mul w64 x y % 2 ^ 64
 unfolding bin
 low_product x y = sym (mod-mod (x * y) (2 ^ 64))
+
+low_fits : (bytes : ℕ) → IsSize bytes → (n : ℕ) → n % 256 ^ bytes < 256 ^ bytes
+low_fits _ (inl four) n = rw four (omega only)
+low_fits _ (inr eight) n = rw eight (omega only)
+
+sum_is_low : (n bytes : ℕ) → IsSize bytes → n % 256 ^ bytes % 256 ^ bytes ≡ n % 256 ^ bytes
+sum_is_low n _ (inl four) = rw four (omega only)
+sum_is_low n _ (inr eight) = rw eight (omega only)
 
 factors_found : (it : Setup) (now : State) (op : Op) (bits : ℕ)
     → op.width ≡ 8
@@ -369,13 +381,53 @@ mod _ (it : Setup) (position : ℕ) (home : ℕ × ℕ) (is_home : IsHomeOf it (
                 gpr_kept puts.keeps 0 (omega only) (grind_qf only (allowed, has)) ∙ has_low)
 
     -- An operand has the number that it had.
-    had_number : (index n : ℕ)
+    had_number : (width index n : ℕ)
         → index < position
-        → number it.program it.placement later 8 index ≡ some n
-        → number it.program it.placement now 8 index ≡ some n
-    had_number index _ early found =
+        → number it.program it.placement later width index ≡ some n
+        → number it.program it.placement now width index ≡ some n
+    had_number _ index _ early found =
         let other : eqb index now.position ≡ false = grind_qf only (early, is_here) in
         rw other at found
+
+    -- The same, and what the flags say of the word stays true.
+    is_put_quietly : (Says : Flags → Type 0) (result : ℕ) (first second : Place)
+        (before rest : List Line)
+        → ¬ (op.kind ≡ Kind.Get) × (now.outgoing ≡ [])
+        → (eqb op.class 16 ≡ true → IsNarrow word)
+        → Reaches place before core (λ middle.
+          Yields it.program op first second target result word core middle × Says middle.flags)
+        → FitsSlot result
+        → PutsAway home result rest × KeepsFlags home result rest
+        → Reaches place (before ++ rest) core λ new.
+          (Shows it settled new later × Keeps it core new memory memory) × Says new.flags
+    is_put_quietly Says result _ _ _ _ plainly narrow ran room (puts_away, keeps) =
+        reaches_then ran λ middle (yields, says).
+          let fits = yields.spares.0.fits in
+          let may = may_put yields.spares _ room in
+          reaches_less
+            (reaches_both (puts_away place middle sees.symbols_are_low fits may)
+              (keeps place middle sees.symbols_are_low fits may))
+            λ new (puts, same).
+              (shows_value new _ (register_word middle result) plainly room
+                  (puts_after yields.spares (λ register is. grind_qf only is) puts)
+                  (yields.spells, yields.fits) λ float. inl (narrow float),
+                rw same says)
+
+    -- The number of the word that the step gives.
+    gives_number : (width n actual : ℕ)
+        → width ≤ 8
+        → 0 < position
+        → Spells actual word
+        → number it.program it.placement later width position ≡ some n
+        → n ≡ actual % 256 ^ width
+    gives_number width n actual short inside spells found =
+        let (own, is_word, is_number) =
+          bind_found (word_in_state it.program it.placement later position) _ found in
+        let (_, _, is_value) =
+          bind_found (only_if (is_as it.program it.placement false position) tt)
+            (λ _. Meaning.value it.program it.placement later position) is_word in
+        let same : own ≡ word = grind_qf only (is_value, gives, is_here, inside) in
+        spelled_number width actual n own short (rw same spells) is_number
 
     is_put_whole : (result : ℕ) (first second : Place) (before rest : List Line)
         → ¬ (op.kind ≡ Kind.Get) × (now.outgoing ≡ [])
@@ -457,9 +509,10 @@ mod _ (it : Setup) (position : ℕ) (home : ℕ × ℕ) (is_home : IsHomeOf it (
       → (left right : ℕ) → PutsAway home 0 lines
       → IsLowHalf op left right
       → Does it position false (holding left right) lines settled
-  takes_low lines straight left right puts_away (is_set, (kind, wide), alike, both) =
+  takes_low lines straight left right puts_away (is_set, (kind, wide), alike, has_two, is_product) =
       by_computing lines straight (λ _ _. without_factors it left right) (rw kind refl)
         λ place now memory core word is_here shown sees quiet found fits.
+          let both : ¬ (right ≡ 0xffffffff) × ¬ (right ≡ 0xfffffffe) = (has_two, is_product) in
           let shows = without_factors it left right shown in
           let symbol = memory.space.symbol in
           let f = λ (a b : ℕ). some (bin BinOp.Mul (width_of op.width) a b) in
@@ -553,14 +606,69 @@ mod _ (it : Setup) (position : ℕ) (home : ℕ × ℕ) (is_home : IsHomeOf it (
               λ new ((shown, keeps), low).
                 (with_factors it (factors_of op.a op.b) shown λ a b x y is.
                     let same : (op.a ≡ a) × (op.b ≡ b) = grind_qf only is in
-                    let had = had_number is_here shows sees word in
+                    let had = had_number is_here shows sees word 8 in
                     (λ alone. absurd (omega only (alone, same.1, right.0, is_near)),
                       λ _ (one, other).
                         rw (has_number has.0 8 x (omega only) (had op.a x left.0 (rw same.0 one)),
                             has_number has.1 8 y (omega only)
                               (had op.b y right.0 (rw same.1 other)))
-                          low),
+                          low,
+                      λ marked. absurd (omega only (marked, same.1, right.0, is_near))),
                   keeps)
+
+    pub calculates_sum :
+        PutsAway home target rest × KeepsFlags home target rest
+        → (op.kind ≡ Kind.Alu) × IsSize op.width
+        → Computes it.program op first second target target before
+          × AddsUp op.width first second (target ∷ [ 0, 11 ]) target before
+        → Does it position false settled (before ++ rest) (holding position 0xfffffffe)
+    calculates_sum puts_away (kind, is_size) ((_, _, computes), sums) =
+        by_computing (before ++ rest) straight (λ _ _ shows. shows) (rw kind refl)
+          λ place now memory core word is_here shows sees quiet found fits.
+            let has = has_operands place now memory core is_here shows sees in
+            let (left, right, _) = it.is_shaped.operands_come_first position inside in
+            let short : op.width ≤ 8 = omega only is_size in
+            let next = later is_here shows sees word in
+            reaches_less
+              (is_put_quietly is_here shows sees word (λ flags. HasCarry it position flags next)
+                target first second before rest (grind_qf only kind, quiet)
+                (calculated_is_narrow it.program it.placement now _ op word (rw kind refl) found
+                  fits)
+                (reaches_less
+                  (reaches_both
+                    (computes memory.space.symbol word it.placement now place core
+                      sees.symbols_are_low shows.fits
+                      (has.0, has.1, (sees.has_symbols, shows.has_thread_pointer, found, fits)))
+                    (sums place core sees.symbols_are_low shows.fits
+                      (has.0.can_read, has.1.can_read)))
+                  λ middle (yields, (_, sum, carry)).
+                    (yields,
+                      (kind,
+                        λ operand m n which (is_m, is_n).
+                          let had = had_number is_here shows sees word op.width in
+                          let is_sum =
+                            gives_number is_here shows sees word op.width m
+                              (register_word middle target) short inside yields.spells is_m
+                            ∙ ap (λ n. n % 256 ^ op.width) sum in
+                          let x = word_at core first % 256 ^ op.width in
+                          let y = word_at core second % 256 ^ op.width in
+                          let small = low_fits op.width is_size in
+                          let below = is_below x y op.width is_size (small _, small _) in
+                          let low = sum_is_low (x + y) op.width is_size in
+                          elim which [
+                            | inl one ↦
+                                let is_x =
+                                  has_number has.0 op.width n short
+                                    (had op.a n left.0 (rw one at is_n)) in
+                                carry ∙ ap some (rw (is_sum, is_x, low) below.0)
+                            | inr other ↦
+                                let is_y =
+                                  has_number has.1 op.width n short
+                                    (had op.b n right.0 (rw other at is_n)) in
+                                carry ∙ ap some (rw (is_sum, is_y, low) below.1)
+                          ])))
+                (fits_slot target refl) puts_away)
+              λ new ((shown, keeps), says). (holds_carry it position shown says, keeps)
 
     pub calculates_with : (third : Place)
         → IsPlaceOf it op.c third

@@ -10,7 +10,7 @@
 //! machines sharing one queue; a database crate is the place for that. No
 //! crates and no `unsafe`.
 //!
-//! The properties, tested in `tests.rs` and `durable_tests.rs`: every job
+//! The properties, tested in `tests.rt` and `durable_tests.rs`: every job
 //! pushed runs once if it succeeds and at most its number of tries if it
 //! fails, with waits that double; a panic counts as a failure and leaves
 //! the worker alive; shutting down lets running jobs finish and gives back

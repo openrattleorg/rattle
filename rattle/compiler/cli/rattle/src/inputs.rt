@@ -9,17 +9,18 @@ use crate::sources::Sources;
 use base::{IdVec, Name};
 use cli::arguments::Arguments;
 use cli::disk::Summed;
-use cli::steps;
+use cli::{disk, paths, steps};
 use driver::Session;
 use encoding::stored_checksum;
 use pool::Pool;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 
 type Checksums = IdVec<(), (Name, u64)>;
 
 type Pair = (Checksums, Checksums);
 
-pub type StoredInputs = ((Pair, Pair), (Pair, IdVec<(), Name>));
+pub type StoredInputs = ((Pair, Pair), (Pair, (IdVec<(), Name>, IdVec<(), Name>)));
 
 /// A step that is `--untracked` records nothing of its own.
 #[derive(Drop)]
@@ -32,6 +33,8 @@ pub struct Inputs {
     beside: Checksums,
     /// The paths at which a file would make the crate fail to load.
     missing: IdVec<(), Name>,
+    /// The absolute path that the step wrote its file at, if it recorded anything.
+    written_at: IdVec<(), Name>,
     /// This and the next two are by crate.
     options: Checksums,
     read_interfaces: Checksums,
@@ -56,6 +59,7 @@ impl Inputs {
             antt_files: Checksums::new(),
             beside: Checksums::new(),
             missing: IdVec::new(),
+            written_at: IdVec::new(),
             options: Checksums::new(),
             read_interfaces: Checksums::new(),
             own_interfaces: Checksums::new(),
@@ -172,11 +176,91 @@ impl Inputs {
         Ok(())
     }
 
+    /// Call this last, with the path of the file that these are about to be stored in. Only its folder is kept,
+    /// so that two files in one folder, written from the same sources, are the same bytes.
+    #[never_panics]
+    #[unconfined]
+    pub fn set_written_at(&mut self, path: &str) -> Result<(), String> {
+        self.written_at = IdVec::new();
+        if !self.files.as_slice().is_empty() || !self.antt_files.as_slice().is_empty() {
+            let whole = disk::absolute(path)?;
+            let mut kept = match whole.rsplit_once('/') {
+                Some((folder, _)) => String::from(folder),
+                None => String::new(),
+            };
+            // `copied_roots` takes the last part of what it is given for a file's name.
+            kept.push_str("/.");
+            self.written_at.push(Name::new(&kept));
+        }
+        Ok(())
+    }
+
+    /// Fails if the proof was copied along with its sources, and those have changed since. A path that was
+    /// recorded as absolute still leads to the original's sources, which say nothing of the copy's.
+    /// The copy's own files join the recorded ones, so that what a step makes from this proof rests on them too.
+    #[never_panics]
+    #[unconfined]
+    fn check_copy(&mut self, proof: &str) -> Result<(), String> {
+        let Some(written_at) = self.written_at.as_slice().first().cloned() else {
+            return Ok(());
+        };
+        let now_at = disk::absolute(proof)?;
+        let Some((old, new)) = paths::copied_roots(written_at.as_str(), &now_at) else {
+            return Ok(());
+        };
+
+        let mut lost = None;
+        let files = copies(proof, &self.files, (old, new), &mut lost)?;
+        let antt_files = copies(proof, &self.antt_files, (old, new), &mut lost)?;
+        let has_copy = !files.is_empty() || !antt_files.is_empty();
+        // Without any of its sources, only the proof was copied, and the original's count.
+        if let Some(copy) = lost
+            && has_copy
+        {
+            return Err(format!(
+                "error: {proof} is out of date, since {copy} can't be read, though others of its files are beside this copy of it"
+            ));
+        }
+        let mut rivals = Vec::new();
+        for path in self.missing.as_slice() {
+            let Some(copy) = paths::copy_of(path.as_str(), &disk::absolute(path.as_str())?, old, new) else {
+                continue;
+            };
+            if std::fs::metadata(&copy).is_ok_and(|it| it.is_file()) {
+                return Err(format!(
+                    "error: {proof} is out of date, since {copy} is a second file for its module"
+                ));
+            }
+            rivals.push(Name::new(&copy));
+        }
+
+        // Only the proof was copied, so nothing beside it counts.
+        if !has_copy {
+            return Ok(());
+        }
+        for (path, sum) in files {
+            if !has(&self.files, &path, sum) {
+                self.files.push((path, sum));
+            }
+        }
+        for (path, sum) in antt_files {
+            if !has(&self.antt_files, &path, sum) {
+                self.antt_files.push((path, sum));
+            }
+        }
+        for path in rivals {
+            if !self.missing.as_slice().contains(&path) {
+                self.missing.push(path);
+            }
+        }
+        Ok(())
+    }
+
     /// Fails if a file has changed, or if this step has other options for the crate. `proof` is the path
     /// of the file that these were stored in.
     #[never_panics]
     #[unconfined]
-    pub fn check(&self, proof: &str, arguments: &Arguments<'_>) -> Result<(), String> {
+    pub fn check(&mut self, proof: &str, arguments: &Arguments<'_>) -> Result<(), String> {
         let (files, antt_files) = (self.files.as_slice(), self.antt_files.as_slice());
         for (path, recorded) in files.iter().chain(antt_files) {
             let path = path.as_str();
@@ -195,6 +279,8 @@ impl Inputs {
                 ));
             }
         }
+
+        self.check_copy(proof)?;
 
         for (krate, recorded) in self.options.as_slice() {
             let krate = krate.as_str();
@@ -231,6 +317,7 @@ impl Inputs {
             antt_files,
             beside,
             missing,
+            written_at,
             options,
             read_interfaces,
             own_interfaces,
@@ -239,25 +326,61 @@ impl Inputs {
         let by_crate = (read_interfaces, own_interfaces);
         (
             ((files, options), by_crate),
-            ((antt_files, beside), missing),
+            ((antt_files, beside), (missing, written_at)),
         )
     }
 
     #[never_panics]
     pub fn from_stored(stored: StoredInputs) -> Self {
-        let (((files, options), by_crate), ((antt_files, beside), missing)) = stored;
+        let (((files, options), by_crate), ((antt_files, beside), at)) = stored;
+        let (missing, written_at) = at;
         let (read_interfaces, own_interfaces) = by_crate;
         Inputs {
             files,
             antt_files,
             beside,
             missing,
+            written_at,
             options,
             read_interfaces,
             own_interfaces,
             by_path: HashMap::new(),
         }
     }
+}
+
+/// The copies of these files in the tree that `proof` was copied to, with their checksums. Fails if one has changed or
+/// can't be read, but `lost` gets the path of one that isn't there.
+#[never_panics]
+#[unconfined]
+fn copies(
+    proof: &str,
+    recorded: &Checksums,
+    (old, new): (&str, &str),
+    lost: &mut Option<String>,
+) -> Result<Vec<(Name, u64)>, String> {
+    let mut found = Vec::new();
+    for (path, sum) in recorded.as_slice() {
+        let whole = disk::absolute(path.as_str())?;
+        let Some(copy) = paths::copy_of(path.as_str(), &whole, old, new) else {
+            continue;
+        };
+        match std::fs::read(&copy) {
+            Ok(bytes) if checksum(&bytes) == *sum => found.push((Name::new(&copy), *sum)),
+            Ok(_) => {
+                return Err(format!(
+                    "error: {proof} is out of date, since it was made from {whole}, and {copy} beside this copy of it differs"
+                ))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => *lost = Some(copy),
+            Err(error) => {
+                return Err(format!(
+                    "error: {proof} is out of date, since {copy} beside this copy of it can't be read: {error}"
+                ))
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[never_panics]

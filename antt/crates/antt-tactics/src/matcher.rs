@@ -141,11 +141,6 @@ impl Binds {
     pub fn of(&self, key: Key) -> Option<Val> {
         Some(self.terms.iter().find(|it| it.0 == key)?.1)
     }
-
-    /// After a no: the match failed at a variable under a projection, so a bundle may have unfolded at the place.
-    pub fn missed_a_projection(&self) -> bool {
-        self.missed.projected
-    }
 }
 
 /// Means that are on a clock: each is available for 1,000,000 steps from its first use in an attempt ([`crate::Tc::is_still_paid`]).

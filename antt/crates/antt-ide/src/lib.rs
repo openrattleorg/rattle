@@ -42,7 +42,7 @@ impl Span {
         self.start <= offset && offset < self.end
     }
     pub fn len(self) -> u32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
     pub fn is_empty(self) -> bool {
         self.end <= self.start
@@ -51,27 +51,19 @@ impl Span {
     /// character wide, starts and ends on character boundaries. Show an end-of-file diagnostic
     /// on the last non-blank character, but keep a range pointing at forbidden whitespace.
     pub fn visible(text: &str, start: usize, end: usize) -> Span {
-        let mut s = start.min(text.len());
-        while s > 0 && !text.is_char_boundary(s) {
-            s -= 1;
-        }
+        let mut s = text.floor_char_boundary(start);
         let mut e = end;
         // A nonempty range on a tab or Unicode whitespace can name the offending character
         // itself. Only spaces and line endings should stand in for EOF in that case.
         let content = text.trim_end().len();
         let blank = matches!(text.as_bytes().get(s), None | Some(b' ' | b'\r' | b'\n'));
         if s >= content && content > 0 && (start >= end || blank) {
-            s = content - 1;
-            while !text.is_char_boundary(s) {
-                s -= 1;
-            }
-            e = s + 1;
+            e = content;
+            s = text.floor_char_boundary(content - 1);
+        } else if s == text.len() && s != 0 {
+            s = text.floor_char_boundary(s - 1);
         }
-        let mut e = e.max(s + 1).min(text.len());
-        while e < text.len() && !text.is_char_boundary(e) {
-            e += 1;
-        }
-        Span::new(s, e.max(s))
+        Span::new(s, text.ceil_char_boundary(e.max(s + 1)))
     }
 }
 
@@ -343,6 +335,48 @@ pub trait Analysis {
     /// unknown, several when the name is not yet disambiguated (an overloaded constructor
     /// before elaboration picks one).
     fn definition(&self, offset: u32) -> Vec<DefSite>;
+    /// Written uses in this analysis, in source order. The caller decides how to
+    /// compare sites across files. An ambiguous name points to no single binding.
+    /// The declaration itself is separate, since it may be in a closed file.
+    fn references(&self, matches: &dyn Fn(&DefSite) -> bool) -> Vec<Span> {
+        self.tokens()
+            .into_iter()
+            .filter_map(|token| {
+                let at = token.span;
+                if at.is_empty()
+                    || matches!(
+                        token.kind,
+                        TokenKind::Comment
+                            | TokenKind::String
+                            | TokenKind::Number
+                            | TokenKind::Hole
+                    )
+                {
+                    return None;
+                }
+                let sites = self.definition(at.start);
+                let [site] = sites.as_slice() else {
+                    return None;
+                };
+                (*site != DefSite::ThisFile(at) && matches(site)).then_some(at)
+            })
+            .collect()
+    }
+    /// Names to offer here, nearest first. Front ends that do not know the scope
+    /// offer nothing. At a goal this can include variables of the goal's context.
+    fn completions(&self, _offset: u32) -> Vec<(String, TokenKind)> {
+        Vec::new()
+    }
+    /// Written holes ending in the requested stretch and a short goal for each.
+    /// Hover at the start gives the full context, including any other branches.
+    fn goal_hints(&self, _range: Span) -> Vec<(Span, String)> {
+        Vec::new()
+    }
+    /// Whether this is a near analysis with some answers missing. A client
+    /// looking for uses throughout a file needs a full analysis in that case.
+    fn is_partial(&self) -> bool {
+        false
+    }
     /// What the declaration whose name contains `offset` was made from, in a text that a host made from something of its own: a
     /// place in what the host's author wrote. It is no binding site, so it is not among [`Analysis::definition`]'s. `None` for any
     /// other position, and everywhere for a front end whose texts are all written by their authors. One that wraps another's
@@ -446,4 +480,28 @@ pub trait FrontEnd {
     fn format(&self, _path: &str, _text: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
+}
+
+#[test]
+fn visible_diagnostic_spans_always_slice_the_source() {
+    for text in ["", "   ", "𝕀λx", "λ𝕀\r\n", " \u{2003}"] {
+        for start in 0..=text.len() + 2 {
+            for end in 0..=text.len() + 2 {
+                let span = Span::visible(text, start, end);
+                assert!(
+                    text.get(span.start as usize..span.end as usize).is_some(),
+                    "{text:?} {start}..{end}: {span:?}"
+                );
+                assert!(text.is_empty() || !span.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn reversed_spans_are_empty() {
+    let span = Span::new(3, 1);
+    assert!(span.is_empty());
+    assert_eq!(span.len(), 0);
+    assert!(!span.contains(2));
 }

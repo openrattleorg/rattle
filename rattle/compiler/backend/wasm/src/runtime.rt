@@ -104,11 +104,27 @@ fn add_zeros(code: &mut Code, count: usize) {
 }
 
 /// Adds text to the report, and gives its size. The parameter `text` has its address, and the one after it its size.
-/// Text that doesn't fit after what is there takes its place, so the last one, which says why a program stopped, is
-/// never missing.
+/// Text that doesn't fit after what is there takes its place, and a single write longer than `REPORT_BYTES` keeps its
+/// last `REPORT_BYTES` bytes, so the tail that says why a program stopped is never missing.
 fn add_report(code: &mut Code, locals: &mut Vec<Kind>, takes: usize, text: u32) {
     let (size, count) = (text + 1, takes as u32);
     locals.push(Kind::I32);
+    // An empty write touches no memory and returns 0.
+    code.get(size);
+    code.test(W, EQZ);
+    let _ = code.open(IF);
+    code.i64(0);
+    code.give();
+    code.close();
+    // Reject `text + size` overflow before computing `text + (size - count)`.
+    code.get(text);
+    code.get(size);
+    code.math(W, ADD);
+    code.get(text);
+    code.test(W, LT_U);
+    let _ = code.open(IF);
+    code.trap();
+    code.close();
     // count = min(size, REPORT_BYTES)
     code.get(size);
     code.i64(REPORT_BYTES as u64);
@@ -117,19 +133,34 @@ fn add_report(code: &mut Code, locals: &mut Vec<Kind>, takes: usize, text: u32) 
     code.test(W, LT_U);
     code.op(SELECT);
     code.op(WRAP);
-    code.tee(count);
-    code.i32(REPORT_BYTES);
+    code.set(count);
+    // Guard against JS setting the exported `report_bytes` global above `REPORT_BYTES`.
     code.with(GET_GLOBAL, REPORTED);
-    code.op(SUB);
-    code.op(GT_U);
+    code.i32(REPORT_BYTES);
+    code.test(Kind::I32, GT_U);
     let _ = code.open(IF);
     code.i32(0);
     code.with(SET_GLOBAL, REPORTED);
     code.close();
+    code.i32(REPORT_BYTES);
+    code.with(GET_GLOBAL, REPORTED);
+    code.op(SUB);
+    code.get(count);
+    code.test(Kind::I32, LT_U);
+    let _ = code.open(IF);
+    code.i32(0);
+    code.with(SET_GLOBAL, REPORTED);
+    code.close();
+    // Copy the last `count` bytes from `text + (size - count)`.
     code.address(Name::Report, 0);
     code.with(GET_GLOBAL, REPORTED);
     code.op(ADD);
     code.get(text);
+    code.get(size);
+    code.get(count);
+    code.op(EXTEND_U);
+    code.math(W, SUB);
+    code.math(W, ADD);
     code.help(Helper::Narrow);
     code.get(count);
     code.with(COPY, 0);

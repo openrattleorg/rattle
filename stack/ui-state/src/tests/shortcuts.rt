@@ -1,0 +1,104 @@
+#![dialect(Rust)]
+
+use crate::events::data::Modifiers;
+use crate::shortcuts::{Error, Shortcut, ShortcutRegistry};
+use std::cell::Cell;
+use std::rc::Rc;
+
+fn key(key: &str, ctrl: bool, shift: bool) -> Shortcut {
+    Shortcut::new(
+        key,
+        Modifiers {
+            shift,
+            ctrl,
+            alt: false,
+            meta: false,
+        },
+    )
+}
+
+#[test]
+fn a_registered_shortcut_can_be_triggered_and_unregistered() {
+    let mut registry = ShortcutRegistry::new();
+    let calls = Rc::new(Cell::new(0));
+    let action_calls = calls.clone();
+    let shortcut = key("k", true, false);
+    registry
+        .register(shortcut.clone(), 10, move || {
+            action_calls.set(action_calls.get() + 1)
+        })
+        .unwrap();
+
+    assert_eq!(registry.priority(&shortcut), Some(10));
+    assert!(registry.trigger(&shortcut));
+    assert_eq!(calls.get(), 1);
+    assert!(!registry.trigger(&key("k", false, false)));
+    assert_eq!(calls.get(), 1);
+
+    assert!(registry.unregister(&shortcut));
+    assert!(!registry.unregister(&shortcut));
+    assert!(!registry.trigger(&shortcut));
+    assert_eq!(registry.priority(&shortcut), None);
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn a_duplicate_is_reported_without_replacing_the_original_action() {
+    let mut registry = ShortcutRegistry::new();
+    let original_calls = Rc::new(Cell::new(0));
+    let replacement_calls = Rc::new(Cell::new(0));
+    let shortcut = key("s", true, false);
+    let original = original_calls.clone();
+    registry
+        .register(shortcut.clone(), 10, move || {
+            original.set(original.get() + 1)
+        })
+        .unwrap();
+    let replacement = replacement_calls.clone();
+
+    let error = registry
+        .register(shortcut.clone(), 20, move || {
+            replacement.set(replacement.get() + 1)
+        })
+        .unwrap_err();
+    assert_eq!(
+        error,
+        Error::Conflict {
+            shortcut: shortcut.clone(),
+            priority: 10
+        }
+    );
+    assert_eq!(registry.priority(&shortcut), Some(10));
+
+    assert!(registry.trigger(&shortcut));
+    assert_eq!(original_calls.get(), 1);
+    assert_eq!(replacement_calls.get(), 0);
+}
+
+#[test]
+fn modifiers_and_unregistering_one_entry_are_independent() {
+    let mut registry = ShortcutRegistry::new();
+    let first_calls = Rc::new(Cell::new(0));
+    let second_calls = Rc::new(Cell::new(0));
+    let first = key("k", true, false);
+    let second = key("k", true, true);
+    let first_action = first_calls.clone();
+    registry
+        .register(first.clone(), 10, move || {
+            first_action.set(first_action.get() + 1)
+        })
+        .unwrap();
+    let second_action = second_calls.clone();
+    registry
+        .register(second.clone(), 20, move || {
+            second_action.set(second_action.get() + 1)
+        })
+        .unwrap();
+
+    assert!(registry.trigger(&second));
+    assert_eq!((first_calls.get(), second_calls.get()), (0, 1));
+    assert!(registry.unregister(&first));
+    assert!(!registry.trigger(&first));
+    assert!(registry.trigger(&second));
+    assert_eq!((first_calls.get(), second_calls.get()), (0, 2));
+}

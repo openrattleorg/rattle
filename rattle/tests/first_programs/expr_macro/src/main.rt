@@ -1,0 +1,143 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Push(i64),
+    Dup,
+    Swap,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+}
+
+macro_rules! program {
+    ($($item:tt)*) => {{
+        let mut ops = Vec::new();
+        push_ops!(ops; $($item)*);
+        ops
+    }};
+}
+
+macro_rules! push_ops {
+    ($ops:ident;) => {};
+    ($ops:ident; push $n:expr, $($rest:tt)*) => {
+        $ops.push(Op::Push($n));
+        push_ops!($ops; $($rest)*);
+    };
+    ($ops:ident; dup, $($rest:tt)*) => {
+        $ops.push(Op::Dup);
+        push_ops!($ops; $($rest)*);
+    };
+    ($ops:ident; swap, $($rest:tt)*) => {
+        $ops.push(Op::Swap);
+        push_ops!($ops; $($rest)*);
+    };
+    ($ops:ident; add, $($rest:tt)*) => {
+        $ops.push(Op::Add);
+        push_ops!($ops; $($rest)*);
+    };
+    ($ops:ident; sub, $($rest:tt)*) => {
+        $ops.push(Op::Sub);
+        push_ops!($ops; $($rest)*);
+    };
+    ($ops:ident; mul, $($rest:tt)*) => {
+        $ops.push(Op::Mul);
+        push_ops!($ops; $($rest)*);
+    };
+    ($ops:ident; div, $($rest:tt)*) => {
+        $ops.push(Op::Div);
+        push_ops!($ops; $($rest)*);
+    };
+    ($ops:ident; neg, $($rest:tt)*) => {
+        $ops.push(Op::Neg);
+        push_ops!($ops; $($rest)*);
+    };
+}
+
+fn pop_one(stack: &mut Vec<i64>, op: &str) -> Result<i64, String> {
+    stack.pop().ok_or_else(|| format!("underflow in {op}"))
+}
+
+fn pop_two(stack: &mut Vec<i64>, op: &str) -> Result<(i64, i64), String> {
+    let b = pop_one(stack, op)?;
+    let a = pop_one(stack, op)?;
+    Ok((a, b))
+}
+
+fn run(name: &str, ops: &[Op]) -> Result<i64, String> {
+    let mut stack = Vec::new();
+    for (step, &op) in ops.iter().enumerate() {
+        match op {
+            Op::Push(n) => stack.push(n),
+            Op::Dup => {
+                let top = pop_one(&mut stack, "dup")?;
+                stack.push(top);
+                stack.push(top);
+            }
+            Op::Swap => {
+                let (a, b) = pop_two(&mut stack, "swap")?;
+                stack.push(b);
+                stack.push(a);
+            }
+            Op::Add => {
+                let (a, b) = pop_two(&mut stack, "add")?;
+                stack.push(a + b);
+            }
+            Op::Sub => {
+                let (a, b) = pop_two(&mut stack, "sub")?;
+                stack.push(a - b);
+            }
+            Op::Mul => {
+                let (a, b) = pop_two(&mut stack, "mul")?;
+                stack.push(a * b);
+            }
+            Op::Div => {
+                let (a, b) = pop_two(&mut stack, "div")?;
+                if b == 0 {
+                    return Err(format!("{name} step {step}: division by zero"));
+                }
+                stack.push(a / b);
+            }
+            Op::Neg => {
+                let a = pop_one(&mut stack, "neg")?;
+                stack.push(-a);
+            }
+        }
+        println!("  {name}[{step}] {op:?} -> {stack:?}");
+    }
+    pop_one(&mut stack, "result")
+}
+
+fn main() {
+    let cases = [
+        (
+            "square_sum",
+            program!(push 3, dup, mul, push 4, dup, mul, add,),
+        ),
+        (
+            "swap_sub",
+            program!(push 10, push 25, swap, sub, neg,),
+        ),
+        (
+            "div_zero",
+            program!(push 8, push 0, div,),
+        ),
+        (
+            "underflow",
+            program!(push 5, add,),
+        ),
+    ];
+
+    for (name, ops) in &cases {
+        println!("run {name}:");
+        match run(name, ops) {
+            Ok(value) => println!("  => ok: {value}"),
+            Err(err) => println!("  => err: {err}"),
+        }
+    }
+}

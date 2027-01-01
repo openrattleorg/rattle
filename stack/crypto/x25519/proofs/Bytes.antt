@@ -1,0 +1,88 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes and numbers: what `to_bytes` and `from_bytes` need.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.x25519.specs use decodeLittleEndian, le_bytes
+from native.Bits use bit_or_comm, mul-two-pow-bit_or
+from native.List use get_elem?, length
+from native.Nat use pow-suc
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The library's bytes of a number are RFC 7748's.
+pub le-same : (count n : ℕ) → little_endian count n ≡ le_bytes count n
+le-same zero n = refl
+le-same (suc count) n = ap (λ l. n % 256 ∷ l) (le-same count (n / 256))
+
+-- What indexing gave, from the index k on.
+abbrev pub Reads : List ℕ → ℕ → List ℕ → Type 0
+Reads A k [] = Unit {0}
+Reads A k (b ∷ B) = (get_elem? A k ≡ some b) × Reads A (suc k) B
+
+shifted : (x : ℕ) (A : List ℕ) (k : ℕ) (B : List ℕ) → Reads (x ∷ A) (suc k) B → Reads A k B
+unfolding get_elem?
+shifted x A k [] r = tt
+shifted x A k (b ∷ B) r = (r.0, shifted x A (suc k) B r.1)
+
+-- A list is the one that indexing read, if both are as long.
+pub listed : (A B : List ℕ) → length A ≡ length B → Reads A 0 B → A ≡ B
+unfolding get_elem? length
+listed [] [] n r = refl
+listed [] (b ∷ B) n r = absurd (omega n)
+listed (a ∷ A) [] n r = absurd (omega n)
+listed (a ∷ A) (b ∷ B) n r =
+    let head : a ≡ b = some-injective a b r.0 in
+    let tail : A ≡ B = listed A B (omega n) (shifted a A 0 B r.1) in
+    rw (head, tail) refl
+
+-- Two runs of bytes are the bytes of one number.
+pub le-append : (m n a b : ℕ) → a < 256 ^ m → le_bytes m a ++ le_bytes n b ≡ le_bytes (m + n) (a + 256 ^ m * b)
+le-append zero n a b small =
+    let same : b ≡ a + 256 ^ 0 * b = omega small in
+    let count : n ≡ 0 + n = omega in
+    ap (le_bytes n) same ∙ ap (λ c. le_bytes c (a + 256 ^ 0 * b)) count
+le-append (suc m) n a b small =
+    let up : 256 ^ suc m ≡ 256 * 256 ^ m = grind in
+    let whole : a + 256 ^ suc m * b ≡ a + 256 * (256 ^ m * b) = grind in
+    let head : (a + 256 ^ suc m * b) % 256 ≡ a % 256 = omega whole in
+    let tail : (a + 256 ^ suc m * b) / 256 ≡ a / 256 + 256 ^ m * b = omega whole in
+    let below : a / 256 < 256 ^ m = omega (small, up) in
+    let count : suc m + n ≡ suc (m + n) = omega in
+    ap (λ l. a % 256 ∷ l) (le-append m n (a / 256) b below)
+    ∙ ap (λ x. x ∷ le_bytes (m + n) (a / 256 + 256 ^ m * b)) (sym head)
+    ∙ ap (λ y. (a + 256 ^ suc m * b) % 256 ∷ le_bytes (m + n) y) (sym tail)
+    ∙ ap (λ c. le_bytes c (a + 256 ^ suc m * b)) (sym count)
+
+pub or-above : (x y k : ℕ) → x < 2 ^ k → bit_or x (y * 2 ^ k) ≡ x + y * 2 ^ k
+or-above x y k small = bit_or_comm x (y * 2 ^ k) ∙ mul-two-pow-bit_or k y x small ∙ omega
+
+-- 32 bytes as four words of 64 bits.
+pub words : (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 : ℕ)
+    → decodeLittleEndian [ c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31 ]
+      ≡ (c0 + 256 * (c1 + 256 * (c2 + 256 * (c3 + 256 * (c4 + 256 * (c5 + 256 * (c6 + 256 * (c7)))))))) + 2 ^ 64 * ((c8 + 256 * (c9 + 256 * (c10 + 256 * (c11 + 256 * (c12 + 256 * (c13 + 256 * (c14 + 256 * (c15)))))))) + 2 ^ 64 * ((c16 + 256 * (c17 + 256 * (c18 + 256 * (c19 + 256 * (c20 + 256 * (c21 + 256 * (c22 + 256 * (c23)))))))) + 2 ^ 64 * (c24 + 256 * (c25 + 256 * (c26 + 256 * (c27 + 256 * (c28 + 256 * (c29 + 256 * (c30 + 256 * (c31))))))))))
+words c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 = omega
+
+-- Four words of 64 bits cut into five limbs of 51 bits lose just bit 255.
+pub limbs-of-words : (w0 w1 w2 w3 l0 l1 l2 l3 l4 : ℕ)
+    → w0 < 2 ^ 64 → w1 < 2 ^ 64 → w2 < 2 ^ 64 → w3 < 2 ^ 64
+    → l0 ≡ w0 % 2 ^ 51
+    → l1 ≡ (w0 / 2 ^ 51 + (w1 % 2 ^ 51) * 2 ^ 13) % 2 ^ 51
+    → l2 ≡ (w1 / 2 ^ 38 + (w2 % 2 ^ 38) * 2 ^ 26) % 2 ^ 51
+    → l3 ≡ (w2 / 2 ^ 25 + (w3 % 2 ^ 25) * 2 ^ 39) % 2 ^ 51
+    → l4 ≡ (w3 / 2 ^ 12) % 2 ^ 51
+    → l0 + l1 * 2 ^ 51 + l2 * 2 ^ 102 + l3 * 2 ^ 153 + l4 * 2 ^ 204
+      ≡ (w0 + 2 ^ 64 * (w1 + 2 ^ 64 * (w2 + 2 ^ 64 * w3))) % 2 ^ 255
+limbs-of-words w0 w1 w2 w3 l0 l1 l2 l3 l4 b0 b1 b2 b3 e0 e1 e2 e3 e4 =
+    let m1 : l1 ≡ w0 / 2 ^ 51 + (w1 % 2 ^ 38) * 2 ^ 13 = omega (e1, b0) in
+    let m2 : l2 ≡ w1 / 2 ^ 38 + (w2 % 2 ^ 25) * 2 ^ 26 = omega (e2, b1) in
+    let m3 : l3 ≡ w2 / 2 ^ 25 + (w3 % 2 ^ 12) * 2 ^ 39 = omega (e3, b2) in
+    let m4 : l4 ≡ (w3 / 2 ^ 12) % 2 ^ 51 = e4 in
+    let low : l0 + l1 * 2 ^ 51 ≡ w0 + 2 ^ 64 * (w1 % 2 ^ 38) = omega (e0, m1) in
+    let mid : l0 + l1 * 2 ^ 51 + l2 * 2 ^ 102 ≡ w0 + 2 ^ 64 * w1 + 2 ^ 128 * (w2 % 2 ^ 25) = omega (low, m2) in
+    let high : l0 + l1 * 2 ^ 51 + l2 * 2 ^ 102 + l3 * 2 ^ 153 ≡ w0 + 2 ^ 64 * w1 + 2 ^ 128 * w2 + 2 ^ 192 * (w3 % 2 ^ 12)
+      = omega (mid, m3) in
+    omega (high, m4, b0, b1, b2, b3)

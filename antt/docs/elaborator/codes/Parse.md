@@ -37,7 +37,7 @@ Declared in `crates/antt-elab/src/matter/parse.rs`. What the columns are: `READM
 | `field-declares-level-parameters` | `FieldDeclaresLevelParameters` | A brace group stands after a field's name. | none |
 | `file-too-large` | `FileTooLarge` | The file is too large for antt's places, which count bytes in 31 bits. | none |
 | `forbidden-character` | `ForbiddenCharacter` | A character that no text of antt's may hold. | `why: Box<NotYet>` |
-| `group-closed-by-another-closer` | `GroupClosedByAnotherCloser` | A closer stands where the innermost open group wants another. The error's place is that closer. | `closer: Token`; `found: Token` |
+| `group-closed-by-another-closer` | `GroupClosedByAnotherCloser` | A closer stands where the innermost open group wants another. The error's place is that closer. | `closer: Token`; `opener: Token`; `opened_at: crate::message::Place`; `found: Token` |
 | `group-never-closed` | `GroupNeverClosed` | A bracket group is open where its block, or the file, ends. The error's place is that end. | `opener: Token`; `opened_at: crate::message::Place`; `reached: Token` |
 | `group-not-closed` | `GroupNotClosed` | A bracket group's contents end, and what comes next is not its closer. The error's place is what comes next. | `closer: Token`; `opener: Token`; `opened_at: crate::message::Place`; `found: Token` |
 | `group-outside-the-header` | `GroupOutsideTheHeader` | A dot with a brace right after it stands below the file's header, outside the list of an `open`. | none |

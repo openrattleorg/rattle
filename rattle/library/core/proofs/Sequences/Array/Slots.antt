@@ -1,4 +1,5 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Rattle Foundation contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Which items an array's `IntoIter` has left.
@@ -26,7 +27,7 @@ mod _ {T : Type 0} where
   elsewhere (_ ∷ _) (suc _) zero _ _ = refl
   elsewhere (_ ∷ rest) (suc at) (suc i) slot differs = elsewhere rest at i slot λ same. differs (ap suc same)
 
-  still_held : (slots : List (Option T)) (at : ℕ) (slot : Option T) (count start : ℕ)
+  pub still_held : (slots : List (Option T)) (at : ℕ) (slot : Option T) (count start : ℕ)
       → at < start ⊎ start + count ≤ at
       → held (set slots at slot) start count ≡ held slots start count
   still_held _ _ _ zero _ _ = refl
@@ -74,6 +75,17 @@ mod _ {T : Type 0} where
       → get_elem? slots i ≡ some slot
       → get_or slots i none ≡ slot
   is_there slots i slot found = cc only (found, get_elem?-eq-get_or slots none (at_bound slots i found))
+
+  -- The next slot extends the window on the right, even if the front was consumed.
+  pub held_through : (slots : List (Option T)) (start i next : ℕ) (x : T)
+      → start ≤ i → next ≡ i + 1 → get_elem? slots i ≡ some (some x)
+      → held slots start (next - start) ≡ held slots start (i - start) ++ [ x ]
+  held_through slots start i next x lower step found =
+      let count = i - start in
+      let more : next - start ≡ suc count = omega only (lower, step) in
+      let last : start + count ≡ i = omega only lower in
+      let here = ap (λ j. get_or slots j none) last ∙ is_there slots i _ found in
+      ap (held slots start) more ∙ one_more slots count start ∙ λ j. held slots start count ++ listed (here j)
 
 pub array-iter-impl-IntoIterator-for-T-N-into_iter-returns :
     needs.array-iter-impl-IntoIterator-for-T-N-into_iter-returns-goal

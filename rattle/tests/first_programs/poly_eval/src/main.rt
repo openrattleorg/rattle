@@ -1,0 +1,130 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::fmt;
+use std::ops::{Add, Mul};
+
+/// Polynomial c[0] + c[1]*x + ... + c[N-1]*x^(N-1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Poly<const N: usize> {
+    coeffs: [i64; N],
+}
+
+impl<const N: usize> Poly<N> {
+    fn new(coeffs: [i64; N]) -> Self {
+        Poly { coeffs }
+    }
+
+    fn eval(&self, x: i64) -> i64 {
+        let mut acc = 0i64;
+        for &c in self.coeffs.iter().rev() {
+            acc = acc * x + c;
+        }
+        acc
+    }
+
+    fn derivative(&self) -> Poly<N> {
+        let mut out = [0i64; N];
+        for i in 1..N {
+            out[i - 1] = self.coeffs[i] * (i as i64);
+        }
+        Poly { coeffs: out }
+    }
+
+    fn scale(&self, factor: i64) -> Poly<N> {
+        let mut out = [0i64; N];
+        for i in 0..N {
+            out[i] = self.coeffs[i] * factor;
+        }
+        Poly { coeffs: out }
+    }
+}
+
+impl<const N: usize> Add for Poly<N> {
+    type Output = Poly<N>;
+
+    fn add(self, rhs: Poly<N>) -> Poly<N> {
+        let mut out = [0i64; N];
+        for i in 0..N {
+            out[i] = self.coeffs[i] + rhs.coeffs[i];
+        }
+        Poly { coeffs: out }
+    }
+}
+
+impl<const N: usize> Mul<i64> for Poly<N> {
+    type Output = Poly<N>;
+
+    fn mul(self, rhs: i64) -> Poly<N> {
+        self.scale(rhs)
+    }
+}
+
+impl<const N: usize> fmt::Display for Poly<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for i in (0..N).rev() {
+            let c = self.coeffs[i];
+            if c == 0 {
+                continue;
+            }
+            if !first {
+                if c > 0 {
+                    write!(f, " + ")?;
+                } else {
+                    write!(f, " - ")?;
+                }
+            } else if c < 0 {
+                write!(f, "-")?;
+            }
+            let mag = c.abs();
+            match i {
+                0 => write!(f, "{mag}")?,
+                1 => {
+                    if mag == 1 {
+                        write!(f, "x")?;
+                    } else {
+                        write!(f, "{mag}x")?;
+                    }
+                }
+                _ => {
+                    if mag == 1 {
+                        write!(f, "x^{i}")?;
+                    } else {
+                        write!(f, "{mag}x^{i}")?;
+                    }
+                }
+            }
+            first = false;
+        }
+        if first {
+            write!(f, "0")?;
+        }
+        Ok(())
+    }
+}
+
+fn find_roots<const N: usize>(p: &Poly<N>, low: i64, high: i64) -> Vec<i64> {
+    (low..=high).filter(|&x| p.eval(x) == 0).collect()
+}
+
+fn main() {
+    let p = Poly::new([-6, 11, -6, 1]); // (x - 1)(x - 2)(x - 3)
+    let q = Poly::new([2, -3, 1, 0]);
+    let sum = p + q * 2;
+    let dp = p.derivative();
+
+    println!("p(x)  = {p}");
+    println!("q(x)  = {q}");
+    println!("p+2q  = {sum}");
+    println!("p'(x) = {dp}");
+
+    println!("values of p:");
+    for x in 0..=4 {
+        println!("  p({x}) = {:>3}, p'({x}) = {:>3}", p.eval(x), dp.eval(x));
+    }
+    println!("integer roots of p in [-5, 5]: {:?}", find_roots(&p, -5, 5));
+    println!("integer roots of q in [-5, 5]: {:?}", find_roots(&q, -5, 5));
+}

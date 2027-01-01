@@ -84,3 +84,64 @@ expect none
 replace top/d.rs 'pub fn get() -> u8 { 8 }'
 expect 8
 ! read -r -t 2 answer <&"${COPROC[0]}" || { echo "it built again with no edit"; exit 1; }
+
+# A report for a tool names the file and the bytes of an error, also through a macro, and the text still goes to
+# standard error. It is one line of JSON.
+# report STATUS EXPECTED: builds one.rt alone. EXPECTED is what the report says, without the messages.
+# The variables `source` and `options` say from what file, and with what other options.
+source=one.rt options=()
+report() {
+    status=0
+    "$rattle" build --unproved --diagnostic-format json "${options[@]}" --crate-name app --output one \
+        "core=$core.rti" "app=$source,core" > report 2> one.errors || status=$?
+    found=$(python3 -B - << 'PYTHON'
+import json
+text = open("report").read()
+assert text.endswith("\n") and text.count("\n") == 1, text
+report = json.loads(text)
+def place(at):
+    return at and [at["file"], open(at["file"], "rb").read()[at["start_byte"]:at["end_byte"]].decode()]
+found = [[it["severity"], it["kind"], it["code"], place(it["location"]), [place(at) for at in it["macro_expansion"]]]
+         for it in report["diagnostics"]]
+assert all(it["message"] for it in report["diagnostics"])
+print(json.dumps([report["version"], report["error_count"], found]))
+PYTHON
+    )
+    [[ $status == "$1" && $found == "$2" ]] || {
+        echo "expected $1 $2, and found $status $found"; cat report one.errors; exit 1
+    }
+    [[ $status == 0 || -s one.errors ]] || { echo "the text of the error is missing"; exit 1; }
+}
+
+echo 'fn main() -> u8 { 3 }' > one.rt
+report 0 '[1, 0, []]'
+# (the bytes are counted in UTF-8)
+echo '// é "\' > one.rt
+echo 'fn main() -> u8 { for 1 in 0..3 {} 0 }' >> one.rt
+report 1 '[1, 1, [["error", "elaboration", "refutable-pattern", ["one.rt", "1"], []]]]'
+echo 'macro_rules! count { () => { for 1 in 0..3 {} }; } fn main() -> u8 { count!(); 0 }' > one.rt
+report 1 '[1, 1, [["error", "elaboration", "refutable-pattern", ["one.rt", "count!()"], [["one.rt", "1"]]]]]'
+# The places are those of the file, also behind a byte order mark, a `#!` line and an attribute that conditions make two of.
+printf '\xef\xbb\xbffn main() -> u8 { for 1 in 0..3 {} 0 }' > one.rt
+report 1 '[1, 1, [["error", "elaboration", "refutable-pattern", ["one.rt", "1"], []]]]'
+source=one.rs
+printf '#!/usr/bin/env run\nfn main() -> u8 { for 1 in 0..3 {} 0 }\n' > one.rs
+report 1 '[1, 1, [["error", "elaboration", "refutable-pattern", ["one.rs", "1"], []]]]'
+echo '#[cfg_attr(all(), inline, cold)] fn zero() {} fn main() -> u8 { for 1 in 0..3 {} 0 }' > one.rs
+report 1 '[1, 1, [["error", "elaboration", "refutable-pattern", ["one.rs", "1"], []]]]'
+source=one.rt
+
+# A report that can't be written doesn't hide the errors.
+"$rattle" build --unproved --diagnostic-format json --crate-name app --output one \
+    "core=$core.rti" app=one.rt,core > /dev/full 2> one.errors && { echo "it built"; exit 1; }
+grep -q refutable-pattern one.errors && grep -q "can't print the diagnostic report" one.errors || {
+    cat one.errors; exit 1
+}
+rm one.rt
+report 1 '[1, 1, [["error", "build", null, null, []]]]'
+
+# A build that needs no program, or can't tell, has a report too.
+options=(--if-io-tests missing.rti)
+report 1 '[1, 1, [["error", "build", null, null, []]]]'
+options=(--if-io-tests "$core.rti")
+report 0 '[1, 0, []]'

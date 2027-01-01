@@ -1,0 +1,198 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Moved here from `Laws.antt` by Open Rattle contributors
+
+-- Lending the elements of a type that owns a buffer, through a `&mut` to it.
+from RattleGenerated.Prelude use ThisTarget
+mod Reborrowing {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from Rattle.alloc.crate.proofs.Vec.Lent {𝓁} use
+    all_bytes, buffered, buffered_in, elements_bytes, elements_kept, elements_of, held, vacated
+from Rattle.alloc.specs.Vec use life_for
+from Rattle.core.specs.Unsafe.Allocator.Trait use Members, life_of
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use
+    end_nest, end_nest_as, follows_one, kept, nest, nest_kept_given, nest_part, start_nest
+from Rattle.core.specs.Lemmas.Unsafe.Memory {𝓁} use values
+from Rattle.core.specs.Unsafe.Memory use element
+from Rattle.core.specs.Sequences.Slice use borrowed_values_at, tracked_values_at
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists, given
+from RattleLanguage.Value use Pointer, ptr
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean, own, place
+from RattleOwnership.Model use Model, listed, model_at, unlisted
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.Observations.Observing use observed
+from RattleOwnership.References use as_long_as, mut
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Slice {𝓁} use HasLength
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token, halved
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, applied, assoc', itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give, picking
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Alive {𝓁} use alive_join
+from RattleTypes.Builtin.Mutable {𝓁} use only_part, opened_mut, suspended
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Rules.Inclusion {𝓁} use included_shorter, included_twice
+from RattleTypes.Slice.Elements {𝓁} use listed_length, one_place, unlisted_listed
+from RattleTypes.Slice.Lengths {𝓁} use is_as_long
+from RattleTypes.Tracking {𝓁} use follows_ends
+from native.List use length, length-set, set
+from std.List use List, [], ◌∷◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌, refl
+
+-- What is left for calls while both the reference and the block are open.
+abbrev pub quarter : Token → Token
+quarter τ = halved (halved τ)
+
+-- `Fields` and `Rest` are what the owner's place has beside the buffer: the fields that a proof reads, and the others.
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ (X : Members {𝓁}) (T A Self : Name)
+    (κ : Lifetime) (τ : Token) (γ : ℕ) (p : Pointer) (z : Pointer × ℕ × Model)
+    (Fields Rest : Assertion) (models : List Model)
+    (together :
+      (new : List Model) → length models ≡ length new
+      → Fields ∗ Rest ∗ held X T A z.2 z.0 z.1 new ⊢ place Self (listed new) p) where
+  abbrev pub opened_owner : Assertion
+  opened_owner =
+      (opened_mut κ Self γ (ptr p) (halved τ) ∗ Rest ∗ vacated X T A z.2 z.0 z.1 (quarter τ))
+      ∗ alive (quarter τ)
+      ∗ buffered T z.0 z.1 models
+      ∗ Fields
+
+  -- A reborrow into the elements. They will be F of what it ends with.
+  nest_elements : (F : Model → List Model)
+      → τ.lifetime ⊑ κ
+      → κ ⊑ life_of A
+      → (opened_mut κ Self γ (ptr p) (halved τ) ∗ Rest ∗ vacated X T A z.2 z.0 z.1 (quarter τ))
+        ∗ buffered T z.0 z.1 models
+        ∗ Fields
+        ⇛ nest κ
+            (λ w.
+              given
+                (length models ≡ length (F w))
+                (buffered T z.0 z.1 (unlisted (listed (F w)))))
+            (λ ε.
+              (follows_one γ ε (λ w. listed (F w))
+                ∗ suspended κ κ Self γ (ptr p)
+                ∗ alive (halved τ))
+              ∗ alive (quarter τ))
+          ∗ buffered T z.0 z.1 models
+  nest_elements F lasts implied = by do
+    begin [ "opened", "contents", "header" ]
+    let life = life_for (X.heap z.2) z.1
+    let Φ = elements_of T z.0 z.1
+    let Fact = λ (w : Model). length models ≡ length (F w)
+    have [ "opened" ] [ "nest", "rest", "opened", "included", "right" ]
+        (mono (start_nest Self γ (ptr p) (halved τ) (λ w. listed (F w)) (⊑_refl {α = κ})) itself)
+    have [ "included" ] [ "included", "copy" ]
+        (included_twice _ _ ⨾ mono itself (included_shorter _ implied))
+    have [ "nest", "header", "rest", "included", "right" ] [ "nest" ] (
+        nest_part κ _ (λ w. given (Fact w) (kept life Φ (all_bytes T z.0 z.1) (listed (F w)))) _
+          _
+          λ w. by do
+            from [ "kept", "header", "rest", "included", "right" ]
+            same_length ← obtain "kept" itself
+            have [ "kept" ] [ "kept" ] (elements_kept life T z.0 z.1 (F w))
+            exact [ "header", "rest", "included", "kept", "right" ]
+                (together (F w) same_length))
+    have [ "contents" ] [ "contents" ]
+        (along (buffered T z.0 z.1) (sym (unlisted_listed models)))
+    update [ "nest", "copy", "opened", "contents" ] [ "nest", "contents" ] (
+        nest_kept_given emp κ life _ Φ (all_bytes T z.0 z.1) (listed models) (quarter τ)
+          (λ w. listed (F w)) Fact lasts (elements_bytes T z.0 z.1))
+    finish [ "nest", "contents" ]
+        (mono itself (along (buffered T z.0 z.1) (unlisted_listed models)))
+
+  -- The reference becomes one to an element.
+  pub lend_element : (index : ℕ)
+      → index < length models
+      → τ.lifetime ⊑ κ
+      → κ ⊑ life_of A
+      → opened_owner
+        ⇛ (exists λ ε.
+            own (Mut κ T) (mut ε (model_at models index)) (ptr (element T z.0 index))
+            ∗ observed λ π. π γ ≡ listed (set models index (π ε)))
+          ∗ alive τ
+  lend_element index inside lasts implied = by do
+    let len = length models
+    let slot = element T z.0 index
+    let with_element = λ (new : Model). listed (set models index new)
+    let same_length = λ (new : Model). sym (length-set models index new)
+    begin [ "opened", "alive", "both" ]
+    update [ "opened", "both" ] [ "nest", "contents" ]
+        (nest_elements (set models index) lasts implied)
+    facts ← obtain "contents" itself
+    have [ "contents" ] [ "values", "rooms" ] itself
+    have [ "values" ] [ "slot", "values" ] (one_place T z.0 models index inside)
+    have [ "nest", "values", "rooms" ] [ "nest" ] (
+        nest_part κ _ (λ new. place T new slot) _ _
+          λ new. by do
+            from [ "slot", "values", "rooms" ]
+            have [ "values", "slot" ] [ "values" ] (mono (picking _ new) itself ⨾ applied _)
+            exact [ "values", "rooms" ] (
+                buffered_in {capacity = z.1} T z.0 (set models index new) len (z.1 - len)
+                  (same_length new) (omega facts.0) facts.1
+                ⨾ along (buffered T z.0 z.1) (sym (unlisted_listed (set models index new)))
+                ⨾ give (same_length new)))
+    update [ "nest", "slot" ] [ "all" ] (end_nest emp κ _ γ T (model_at models index) slot)
+    y ← obtain "all" itself
+    have [ "all" ] [ "result", "outer", "spare" ] itself
+    have [ "outer" ] [ "link", "_", "half" ] itself
+    have [ "link" ] [ "link" ] (
+        follows_ends γ [ y.0 ] (λ xs. with_element (only_part xs))
+          λ _ _ agree. ap with_element (agree y.0 y.1))
+    finish [ "result", "link", "half", "spare", "alive" ] (
+        assoc' _ _ _
+        ⨾ mono (choosing _ y.0 itself) (mono itself (alive_join (halved τ)) ⨾ alive_join τ))
+
+  -- The reference becomes one to all of the elements.
+  pub lend_elements :
+      τ.lifetime ⊑ κ
+      → κ ⊑ life_of A
+      → opened_owner
+        ⇛ (exists λ ε.
+            mean (borrowed_values_at T κ ε z.0 models)
+            ∗ observed λ π. π γ ≡ listed (unlisted (as_long_as (listed models) (π ε))))
+          ∗ alive τ
+  lend_elements lasts implied = by do
+    let len = length models
+    let as_read = λ (w : Model). unlisted (as_long_as (listed models) w)
+    let All = λ (w : Model). given (HasLength len w) (values T z.0 (unlisted w))
+    let all_of = λ (list : List Model) (e : length list ≡ len).
+        along (values T z.0) (sym (unlisted_listed list)) ⨾ give (listed_length list e)
+    begin [ "opened", "alive", "both" ]
+    update [ "opened", "both" ] [ "nest", "contents" ]
+        (nest_elements as_read lasts implied)
+    facts ← obtain "contents" itself
+    have [ "contents" ] [ "values", "rooms" ] (mono (all_of models refl) itself)
+    have [ "nest", "rooms" ] [ "nest" ] (
+        nest_part κ _ All _ _ λ w. for_each_beside _ _ λ is.
+          let same =
+            ap unlisted (sym (is_as_long (listed models) w (listed_length models refl) is)) in
+          let e : len ≡ length (as_read w) = sym is.1 ∙ ap length same in
+          mono (along (values T z.0) same) itself
+          ⨾ buffered_in {capacity = z.1} T z.0 (as_read w) len (z.1 - len) e (omega facts.0)
+              facts.1
+          ⨾ along (buffered T z.0 z.1) (sym (unlisted_listed (as_read w)))
+          ⨾ give e)
+    update [ "nest", "values" ] [ "all" ] (
+        end_nest_as emp κ All _ γ (λ ε. tracked_values_at T ε z.0 len) (listed models)
+          (λ ε.
+            mono (for_each λ _. along (values T z.0) (unlisted_listed models)) itself
+            ⨾ choosing _ (models, refl) itself)
+          λ ε. for_each λ y. choosing _ (listed y.0) (mono (all_of y.0 y.1) itself))
+    y ← obtain "all" itself
+    have [ "all" ] [ "result", "outer", "spare" ] itself
+    have [ "outer" ] [ "link", "_", "half" ] itself
+    have [ "link" ] [ "link" ] (
+        follows_ends γ [ y.0 ] (λ xs. listed (as_read (only_part xs)))
+          λ _ _ agree. ap (λ w. listed (as_read w)) (agree y.0 y.1))
+    finish [ "result", "link", "half", "spare", "alive" ] (
+        assoc' _ _ _
+        ⨾ mono (choosing _ y.0 itself) (mono itself (alive_join (halved τ)) ⨾ alive_join τ))

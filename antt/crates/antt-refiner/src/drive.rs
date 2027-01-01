@@ -702,6 +702,7 @@ impl<'a, 'h> El<'a, 'h> {
                 again: 0,
                 listing: false,
                 opens_a_name: false,
+                in_axiom_statement: false,
                 in_a_value: false,
                 in_where: false,
                 reading: 0,

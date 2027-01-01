@@ -106,7 +106,7 @@ impl Sort {
                 Sort::Data,
             PhantomData | UnsafeCell | MaybeUninit | MaybeNan | NonNull | ExternFn | Win64Fn => Sort::Data,
             ManuallyDrop => Sort::Data,
-            Simd | Letters => Sort::Data,
+            Simd | Letters | Moved => Sort::Data,
             SimdElement | SupportedLaneCount => Sort::Trait,
             RefSlice | MutSlice | RefStr | RefCStr | RefDyn | MutDyn | BoxDyn => Sort::Data,
             PinDyn | PinBoxDyn => Sort::Data,
@@ -121,6 +121,7 @@ impl Sort {
             ShiftAmount | SaturatingCast | RawTag => Sort::Function,
             ExternFnNew | DestroyLocals | EnterMain | LeaveMain => Sort::Function,
             UnsafeCellNew | UnsafeCellRawGet | UnionFrom => Sort::Function,
+            MovedFrom | MovedInto => Sort::Function,
             LoosePartialEq | LooseEq | LoosePartialOrd | LooseOrd | LooseHash => Sort::Trait,
             LooseBorrow | LooseEquivalent | LooseComparable => Sort::Trait,
             Spelled | FmtWrite => Sort::Trait,
@@ -395,6 +396,8 @@ impl Items {
         }
     }
 
+    /// Whether a type's `#[dyn_form]` type is known: none is fine, and otherwise it must name
+    /// a data item with one parameter.
     fn has_form(&self, form: Option<ItemId>) -> bool
         ensures { IsTrue result ↔ IfSome form (IsDynForm self.now) }
     {
@@ -404,6 +407,7 @@ impl Items {
         }
     }
 
+    /// Whether every trait named as a condition in these marker rules is a known trait.
     fn knows_markers(&self, rules: &[MarkerRule]) -> bool
         ensures { IsTrue result ↔ All (λ it. NameTraits self.now it.1) rules.now }
     {
@@ -415,6 +419,7 @@ impl Items {
         true
     }
 
+    /// Whether each `(index, id)` pair names a known trait.
     fn has_traits(&self, pairs: &[(u32, ItemId)]) -> bool
         ensures { IsTrue result ↔ All (λ it. sort_at self.now it.1 ≡ Some Sort.Trait) pairs.now }
     {
@@ -426,6 +431,8 @@ impl Items {
         true
     }
 
+    /// Whether every family part of a trait names a known trait. Other kinds of part are not
+    /// checked here.
     fn has_families(&self, parts: &[Part]) -> bool
         ensures { IsTrue result ↔ All (λ it. KnowsHead self.now (head_of_part it)) parts.now }
     {
@@ -439,6 +446,11 @@ impl Items {
         true
     }
 
+    /// Whether every entry in the table satisfies [`Self::knows_node`]: each `Named`, `Bound`,
+    /// `BuiltIn` or `Impl` head names a known item of the right sort, and each `Named`, `Impl`
+    /// or `Bound` head has at least the parameters it references as children. This checks the
+    /// parameters each head references; the separate `has_all_children` check covers the fixed
+    /// minimum number of children each head kind needs.
     pub fn knows_table(&self, table: &Table) -> bool
         ensures { IsTrue result ↔ Knows self.now table.now }
     {
@@ -450,6 +462,7 @@ impl Items {
         true
     }
 
+    /// Whether the table's entry for `ty` is a known node. `ty` must be in the table.
     fn knows_entry(&self, table: &Table, ty: Ty) -> bool
         requires { Has table.now ty }
         ensures { IsTrue result ↔ KnowsEntry self.now table.now ty }
@@ -457,6 +470,14 @@ impl Items {
         self.knows_node(table.head_at(ty), table.children_at(ty).len())
     }
 
+    /// Whether a node with this head and this many children is accepted: for `Named`, `Bound`,
+    /// `BuiltIn` and `Impl` heads the item is looked up and must be known and of the right sort
+    /// (see [`Self::knows_head`]). A `Named` type or `Impl` needs at least all its parameters as
+    /// children, and a `Bound` needs its trait's parameters less its witness and less `Self`
+    /// when it does not bind `Self`. Other heads are accepted without lookup and need no
+    /// children. This checks the parameters each head references; the separate
+    /// `has_all_children` check covers the fixed minimum number of children each head kind
+    /// needs.
     #[inline(always)]
     fn knows_node(&self, head: Head, children: usize) -> bool
         ensures { IsTrue result ↔ KnowsNode self.now head children }
@@ -490,6 +511,10 @@ impl Items {
         Head::Tuple
     }
 
+    /// Whether the item a head names is known and of the sort the head requires: data for
+    /// `Named`, trait for `Bound` and `BuiltIn`, impl for `Impl`. Only these four variants are
+    /// looked up; every other variant returns true. This does not check how many children the
+    /// head needs; see [`Self::knows_node`].
     #[inline]
     pub fn knows_head(&self, head: Head) -> bool
         ensures { IsTrue result ↔ KnowsHead self.now head }
@@ -502,6 +527,9 @@ impl Items {
         }
     }
 
+    /// Whether the item an owner points at is known and of the right sort: a trait for `Trait`
+    /// and `Final`, an impl for `Impl`. `Owner::Module` is always known. This does not check the
+    /// impl's parameter count; see [`Self::knows_owner_of`].
     pub fn knows_owner(&self, owner: Owner) -> bool
         ensures { IsTrue result ↔ KnowsOwner self.now owner }
     {
@@ -524,6 +552,8 @@ impl Items {
         }
     }
 
+    /// Whether every id names a known item of the given sort. [`Self::has_all`] is the same
+    /// without fixing the sort.
     fn are_all(&self, sort: Sort, ids: &[ItemId]) -> bool
         ensures { IsTrue result ↔ All (λ it. sort_at self.now it ≡ Some sort) ids.now }
     {
@@ -535,6 +565,8 @@ impl Items {
         true
     }
 
+    /// Whether every id names an item the table knows, of any sort. [`Self::are_all`]
+    /// asks the same of each, and also which sort it must be.
     pub(crate) fn has_all(&self, ids: &[ItemId]) -> bool
         ensures { IsTrue result ↔ All (λ it. IsSome (sort_at self.now it)) ids.now }
     {
@@ -546,6 +578,8 @@ impl Items {
         true
     }
 
+    /// Whether the table knows an item with this id, and it is of this sort. An id
+    /// that names nothing gives false, whatever the sort asked for.
     pub fn has(&self, id: ItemId, sort: Sort) -> bool
         ensures { IsTrue result ↔ sort_at self.now id ≡ Some sort }
     {
@@ -582,6 +616,9 @@ impl Items {
         }
     }
 
+    /// The sort and the parameter count of the item with this id, read from the outline
+    /// the table keeps of it, which decodes none of the item. None when the id names
+    /// nothing, or when the position it names holds another item, which an edit can leave.
     #[inline(always)]
     fn outline(&self, id: ItemId) -> Option<(Sort, usize)>
         ensures sort { option_map (λ it. it.0) result ≡ sort_at self.now id }
@@ -595,6 +632,8 @@ impl Items {
         }
     }
 
+    /// The sort of the item with this id, or none when the id names nothing.
+    /// `specs/Closure/Closed.antt` defines the same `sort_at` the contracts refer to.
     fn sort_at(&self, id: ItemId) -> Option<Sort>
         ensures { result ≡ sort_at self.now id }
     {
@@ -602,6 +641,9 @@ impl Items {
     }
 }
 
+/// An item that names a lang item must be of the sort the language expects for it, as
+/// [`Sort::of_lang`] says, or the check refuses it with [`Flaw::WrongKind`]. `check_item`
+/// asks this first, before the item's mentions are checked.
 fn check_lang(item: &Item) -> Result<(), Flaw>
     ensures { SuitsItsLang item.now → IsOk result }
 {
@@ -626,6 +668,8 @@ impl Item {
     }
 }
 
+/// Whether every outcome is true. A parallel check gives one outcome per item, and this
+/// joins them.
 fn are_all_true(outcomes: &[bool]) -> bool
     ensures { IsTrue result → All IsTrue outcomes.now }
 {
@@ -637,6 +681,8 @@ fn are_all_true(outcomes: &[bool]) -> bool
     true
 }
 
+/// How many generic parameters the item registered for this lang item must have, or
+/// none when the language fixes no count. The same table is in `specs/Closure/Mentions.antt`.
 fn parameters_of_lang(lang: LangItem) -> Option<usize>
     ensures { result ≡ parameters_of_lang lang }
 {
@@ -649,6 +695,7 @@ fn parameters_of_lang(lang: LangItem) -> Option<usize>
         | LangItem::BoxPin => Some(1),
         LangItem::OpenRef | LangItem::OpenMut | LangItem::OpenBox | LangItem::PinSlice => Some(2),
         LangItem::UnionFrom => Some(2),
+        LangItem::Moved | LangItem::MovedFrom | LangItem::MovedInto => Some(3),
 
         LangItem::RangeFull | LangItem::RefStr | LangItem::RefCStr => Some(0),
         LangItem::Letters => Some(5),

@@ -1,0 +1,306 @@
+//! What a person has typed or picked in the controls of a page, and the keys
+//! that edit text.
+//!
+//! Owns: `Kind`, `Draft`, `Edit`, and what a control shows. Never absorbs:
+//! drawing (`layout`) or sending events (`session`).
+//! As in a browser, a control keeps what the person did until the app gives
+//! it another value; a `Draft` remembers the app's value it started from, so
+//! `stale` can tell.
+
+use crate::width::{clusters, drives_terminal};
+use std::collections::BTreeMap;
+use ui::diff::Path;
+use ui::element::{Element, Node};
+
+pub type Drafts = BTreeMap<Path, Draft>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// One line of text. Numbers, dates and ranges are typed too.
+    Text,
+    /// A number, typed with digits, a sign and a decimal point.
+    Number,
+    Area,
+    Check,
+    Radio,
+    Select,
+    Button,
+    /// A file cannot be picked here: it is drawn, and does nothing.
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Held {
+    Value(String),
+    Checked(bool),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub now: Held,
+    /// What the app's own view said when the draft began.
+    from: Held,
+}
+
+pub fn attr<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+    node.attrs().iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+}
+
+pub fn kind(node: &Node) -> Option<Kind> {
+    Some(match node.tag() {
+        "button" => Kind::Button,
+        "select" => Kind::Select,
+        "textarea" => Kind::Area,
+        "input" => match attr(node, "type").unwrap_or("text").to_ascii_lowercase().as_str() {
+            "hidden" => return None,
+            "checkbox" => Kind::Check,
+            "radio" => Kind::Radio,
+            "submit" | "reset" | "button" | "image" => Kind::Button,
+            "file" => Kind::File,
+            "number" => Kind::Number,
+            _ => Kind::Text,
+        },
+        _ => return None,
+    })
+}
+
+/// What the app's view says the control holds.
+fn given(node: &Node) -> Held {
+    match kind(node) {
+        Some(Kind::Check | Kind::Radio) => Held::Checked(attr(node, "checked").is_some()),
+        Some(Kind::Area) => Held::Value(text_of(node)),
+        Some(Kind::Select) => {
+            let options = options(node);
+            let chosen = options.iter().rfind(|option| option.selected);
+            let chosen = chosen.or_else(|| options.iter().find(|option| !option.disabled));
+            Held::Value(chosen.map_or(String::new(), |option| option.value.clone()))
+        }
+        _ => Held::Value(attr(node, "value").unwrap_or("").to_string()),
+    }
+}
+
+impl Draft {
+    pub fn new(node: &Node, now: Held) -> Draft {
+        Draft { now, from: given(node) }
+    }
+
+    /// The app has given the control another value since, or it is now
+    /// another control.
+    pub fn stale(&self, node: &Node) -> bool {
+        given(node) != self.from
+    }
+}
+
+pub fn value(node: &Node, draft: Option<&Draft>) -> String {
+    match draft.map_or_else(|| given(node), |draft| draft.now.clone()) {
+        Held::Value(value) => value,
+        Held::Checked(_) => attr(node, "value").unwrap_or("on").to_string(),
+    }
+}
+
+pub fn checked(node: &Node, draft: Option<&Draft>) -> bool {
+    draft.map_or_else(|| given(node), |draft| draft.now.clone()) == Held::Checked(true)
+}
+
+pub struct Choice {
+    pub value: String,
+    pub label: String,
+    pub disabled: bool,
+    selected: bool,
+}
+
+/// The options of a `select`, those in groups too.
+pub fn options(node: &Node) -> Vec<Choice> {
+    fn collect(node: &Node, disabled: bool, out: &mut Vec<Choice>) {
+        for child in node.children() {
+            let Element::Node(child) = child else { continue };
+            let disabled = disabled || attr(child, "disabled").is_some();
+            if child.tag() == "option" {
+                let text = text_of(child).split_whitespace().collect::<Vec<_>>().join(" ");
+                out.push(Choice {
+                    value: attr(child, "value").unwrap_or(&text).to_string(),
+                    label: attr(child, "label").unwrap_or(&text).to_string(),
+                    disabled,
+                    selected: attr(child, "selected").is_some(),
+                });
+            } else {
+                collect(child, disabled, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(node, false, &mut out);
+    out
+}
+
+fn text_of(node: &Node) -> String {
+    let mut out = String::new();
+    for child in node.children() {
+        match child {
+            Element::Text(text) => out.push_str(text),
+            Element::Node(node) => out.push_str(&text_of(node)),
+        }
+    }
+    out
+}
+
+/// Text being edited, with the caret before the byte `caret`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub value: String,
+    pub caret: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edited {
+    /// The key means nothing to a text field.
+    No,
+    Moved,
+    Changed,
+}
+
+impl Edit {
+    /// `caret` is moved back to where a character starts.
+    pub fn new(value: String, mut caret: usize) -> Edit {
+        caret = caret.min(value.len());
+        while !value.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        Edit { value, caret }
+    }
+
+    fn before(&self) -> usize {
+        clusters(&self.value[..self.caret]).last().map_or(0, str::len)
+    }
+
+    fn after(&self) -> usize {
+        clusters(&self.value[self.caret..]).next().map_or(0, str::len)
+    }
+
+    fn line_start(&self) -> usize {
+        self.value[..self.caret].rfind('\n').map_or(0, |at| at + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.value[self.caret..].find('\n').map_or(self.value.len(), |at| self.caret + at)
+    }
+
+    /// Puts `text` at the caret: with no line breaks unless `lines`, without
+    /// what could drive a terminal, and no longer than `limit` UTF-16 units
+    /// in all, which is how `maxlength` counts.
+    pub fn insert(&mut self, text: &str, lines: bool, limit: Option<usize>) -> Edited {
+        let mut room = limit.map_or(usize::MAX, |limit| limit.saturating_sub(self.value.encode_utf16().count()));
+        let mut kept = String::new();
+        for c in text.chars().filter(|&c| !drives_terminal(c) || (lines && matches!(c, '\n' | '\t'))) {
+            let Some(left) = room.checked_sub(c.len_utf16()) else { break };
+            room = left;
+            kept.push(c);
+        }
+        if kept.is_empty() {
+            return Edited::Moved;
+        }
+        self.value.insert_str(self.caret, &kept);
+        self.caret += kept.len();
+        Edited::Changed
+    }
+
+    /// Handles a key other than one that types.
+    pub fn key(&mut self, key: &str, lines: bool, fixed: bool) -> Edited {
+        let end = self.value.len();
+        self.caret = match key {
+            "ArrowLeft" => self.caret - self.before(),
+            "ArrowRight" => self.caret + self.after(),
+            "Home" => self.line_start(),
+            "End" => self.line_end(),
+            "ArrowUp" if lines && self.line_start() > 0 => {
+                let column = self.value[self.line_start()..self.caret].chars().count();
+                self.caret = self.line_start() - 1;
+                self.column(column)
+            }
+            "ArrowDown" if lines && self.line_end() < end => {
+                let column = self.value[self.line_start()..self.caret].chars().count();
+                self.caret = self.line_end() + 1;
+                self.column(column)
+            }
+            "Backspace" | "Delete" if fixed => return Edited::Moved,
+            "Backspace" => {
+                let start = self.caret - self.before();
+                if start == self.caret {
+                    return Edited::Moved;
+                }
+                self.value.drain(start..self.caret);
+                self.caret = start;
+                return Edited::Changed;
+            }
+            "Delete" => {
+                let after = self.after();
+                if after == 0 {
+                    return Edited::Moved;
+                }
+                self.value.drain(self.caret..self.caret + after);
+                return Edited::Changed;
+            }
+            _ => return Edited::No,
+        };
+        Edited::Moved
+    }
+
+    /// Where `column` characters into the caret's line is, or the line's end.
+    fn column(&self, column: usize) -> usize {
+        let line = &self.value[self.line_start()..self.line_end()];
+        self.line_start() + line.char_indices().nth(column).map_or(line.len(), |(at, _)| at)
+    }
+}
+
+/// Whether `c` may be typed in a number field.
+pub fn number_char(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')
+}
+
+pub fn number_min(node: &Node) -> Option<f64> {
+    attr(node, "min")?.trim().parse().ok().filter(|n: &f64| n.is_finite())
+}
+
+pub fn number_max(node: &Node) -> Option<f64> {
+    attr(node, "max")?.trim().parse().ok().filter(|n: &f64| n.is_finite())
+}
+
+pub fn number_step(node: &Node) -> f64 {
+    let parsed = attr(node, "step").and_then(|step| {
+        if step.trim().eq_ignore_ascii_case("any") {
+            None
+        } else {
+            step.trim().parse().ok()
+        }
+    });
+    parsed.filter(|n: &f64| n.is_finite() && *n > 0.0).unwrap_or(1.0)
+}
+
+pub fn step_number(node: &Node, value: &str, up: bool) -> String {
+    let min = number_min(node);
+    let max = number_max(node);
+    let step = number_step(node);
+    let mut current: f64 = value.trim().parse().ok().or(min).unwrap_or(0.0);
+    if up {
+        current += step;
+    } else {
+        current -= step;
+    }
+    if let Some(min) = min {
+        current = current.max(min);
+    }
+    if let Some(max) = max {
+        current = current.min(max);
+    }
+    let rounded = (current * 1e10).round() / 1e10;
+    let mut s = format!("{}", rounded);
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    s
+}

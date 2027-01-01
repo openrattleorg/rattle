@@ -587,6 +587,9 @@ impl El<'_, '_> {
         if self.ambient(cx).opens_a_name {
             return Err(ImplicitRequired::InstanceOfAnOpenedName { binder, head }.at(at));
         }
+        if self.ambient(cx).in_axiom_statement {
+            return Err(ImplicitRequired::InstanceSearchInAxiomStatement { binder, head }.at(at));
+        }
         let by_result = false;
         let origin = BlankOrigin::Implicit {
             head,

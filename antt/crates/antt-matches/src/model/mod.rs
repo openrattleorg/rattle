@@ -3751,6 +3751,7 @@ impl Sem for Model {
             live: reading.lambda,
             left_out: Vec::new(),
             covers: Vec::new(),
+            case_of: None,
         };
         let before = std::mem::replace(&mut self.reading_opaque, true);
         let term = self.body(leaf);

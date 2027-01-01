@@ -964,6 +964,9 @@ impl El<'_, '_> {
         if self.ambient(cx).header != 0 || matches!(root, DeclKind::Open { defines: false, .. }) {
             return Err(NotYetSupported::UnfoldInOutsideADefinition.at(self.tree.at(e)));
         }
+        if self.ambient(cx).in_axiom_statement {
+            return Err(Scope::UnfoldInAxiomStatement.at(self.tree.at(e)));
+        }
         let mut psi = self.guard(names)?;
         psi.retain(|&p| !self.m.symbol_holds(cx.k.held(), p));
         if psi.is_empty() {

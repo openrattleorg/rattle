@@ -36,7 +36,7 @@ use crate::state::{CubeOrigin, Entry, Label, Parts, Slot, State, served_among};
 use crate::statement;
 use crate::stop::{Asking, finish};
 use crate::text::{
-    CallId, Clause, ClauseId, Form, Function, Pat, PatPlace, PatStep, PatVar, Plicity, Unserved,
+    CallId, Clause, ClauseId, Form, Function, Pat, PatPlace, PatVar, Plicity, Unserved,
 };
 use crate::why::{ClauseAt, Ended, FailedOf, Made, Why};
 
@@ -90,8 +90,8 @@ pub struct Alive<T: Types> {
     pub under_a_motive: Option<Orders<T>>,
     /// The slots above at whose split the clause had no pattern, and went to every case (4.6).
     pub copied: Vec<Slot>,
-    /// Under a written motive: the constructor whose fields are the columns, and whether the case writes it.
-    pub case_of: Option<(T::Con, bool)>,
+    /// [`crate::sem::Leaf::case_of`], with the slot of the matched value if the case does not write that constructor.
+    pub case_of: Option<(T::Con, Option<Slot>)>,
     /// One for the clause on all paths. See [`every_clause_has_its_leaf`].
     tally: Rc<Tally>,
 }
@@ -213,20 +213,15 @@ impl<T: Types> Alive<T> {
         let mut covers: Vec<_> = (met.into_iter().enumerate())
             .filter(|(k, _)| wanted.contains(k))
             .map(|(_, (place, slot, _))| match label.row(slot).parts {
-                Parts::Con(c, _) => (place, Some(c)),
-                _ => (place, None),
+                Parts::Con(c, _) => (place, Some(c), slot),
+                _ => (place, None, slot),
             })
             .collect();
-        if let Some((c, written)) = self.case_of {
-            for (place, _) in &mut covers {
-                let field = PatStep::Con(c, place.column);
-                place.path = [field]
-                    .into_iter()
-                    .chain(place.path.iter().copied())
-                    .collect();
-                place.column = 0;
+        if let Some((c, whole)) = self.case_of {
+            for (place, ..) in &mut covers {
+                *place = place.beneath(c);
             }
-            covers.extend((!written).then(|| (PatPlace::column(0), Some(c))));
+            covers.extend(whole.map(|slot| (PatPlace::column(0), Some(c), slot)));
         }
         covers
     }

@@ -19,8 +19,8 @@ These are the numbers the page starts with. In the browser,
 site/live-stats.js replaces them with newer ones (stats.json, which
 tools/site-stats writes about every six minutes, then GitHub itself when that
 file is old), and leaves them alone when it can read neither. The README
-holds no count: it links to the text table the same job writes from stats.json
-(README.md of openrattleorg/stats). No table anywhere is a picture.
+holds a copy of the text table the same job writes from stats.json (README.md of
+openrattleorg/stats), filled by support_matrix.py --forks. No table is a picture.
 
 Usage: fork_table.py [PAGE]   (default site/index.html; needs gh, GH_TOKEN)
 """

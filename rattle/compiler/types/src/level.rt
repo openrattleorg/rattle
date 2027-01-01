@@ -520,6 +520,8 @@ pub struct LevelArguments {
     rows: Option<Boxed<Rows>>,
 }
 
+/// The rows of a [`LevelArguments`]: for each argument, the number of the owner that has
+/// it and the argument beside it, the owners in ascending order.
 #[derive(Clone, Drop, PartialEq)]
 struct Rows {
     /// The number of what has each, in ascending order.
@@ -528,10 +530,12 @@ struct Rows {
 }
 
 impl LevelArguments {
+    /// An empty one, with no rows: `is_empty` is true of it.
     pub fn new() -> Self {
         LevelArguments { rows: None }
     }
 
+    /// Whether no owner has any levels: there are no rows. `Table::has_levels` asks this.
     #[inline]
     pub fn is_empty(&self) -> bool
         ensures { result ≡ is_none self.now.rows }
@@ -539,6 +543,8 @@ impl LevelArguments {
         self.rows.is_none()
     }
 
+    /// The levels of the owner with this number, or none when it has none. `Table::levels`
+    /// asks this of each type's index.
     #[inline]
     pub fn of(&self, owner: u32) -> &[Option<Level>] {
         match &self.rows {
@@ -621,6 +627,7 @@ impl Encode for LevelArguments {
 }
 
 impl Rows {
+    /// Empty rows, made when the first arguments are added.
     fn new() -> Self {
         Rows {
             owners: List::new(),
@@ -628,6 +635,8 @@ impl Rows {
         }
     }
 
+    /// The arguments of this owner, from where its number starts to where it ends; none
+    /// when it has none. `LevelArguments::of` asks this.
     fn of(&self, owner: u32) -> &[Option<Level>] {
         let owners = self.owners.as_slice();
         let start = owners.partition_point(|it| *it < owner);
@@ -635,12 +644,16 @@ impl Rows {
         self.arguments.as_slice().get(start..end).unwrap_or(&[])
     }
 
+    /// Whether the two lists have the same length and the owners never fall, so each
+    /// owner's rows are together. `LevelArguments::is_intact` asks this.
     fn is_intact(&self) -> bool
         ensures { result ≡ rows_are_intact self.now }
     {
         self.owners.len() == self.arguments.len() && never_fall(self.owners.as_slice())
     }
 
+    /// Adds one row for each argument, each with this owner. `LevelArguments::add` calls
+    /// this when it has arguments to add.
     fn add(&mut self, owner: u32, arguments: &[Option<Level>]) {
         for &argument in arguments {
             self.owners.push(owner);
@@ -648,6 +661,7 @@ impl Rows {
         }
     }
 
+    /// Keeps the rows of the first `len` owners. `LevelArguments::truncate` calls this.
     fn truncate(&mut self, len: u32) {
         let kept = to_u32(self.owners.as_slice().partition_point(|it| *it < len));
         self.owners.truncate(kept);
@@ -675,6 +689,8 @@ impl Encode for Rows {
     }
 }
 
+/// Whether the numbers never fall: each is at least the one before it. `Rows::is_intact`
+/// asks this of the owners.
 fn never_fall(all: &[u32]) -> bool
     ensures { result ≡ never_fall_from 0 all.now }
 {

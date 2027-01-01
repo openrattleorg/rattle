@@ -1,0 +1,721 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{MAX, Px, Prepared, size};
+use crate::style::{Binary32, FontSize, Length, SCALE, decimal, space};
+
+// With six fractional digits, the smallest positive factor has exponent -43
+// in Binary32. Use that step as a common denominator for factor arithmetic.
+const ONE: i64 = 1 << 43;
+const MAX_LINE_ITEMS: usize = 256;
+
+/// The input that supplies a flex item’s initial main size.
+#[derive(Clone, Copy)]
+enum Basis { Auto, Content, Length(Length) }
+
+impl Basis {
+    /// Parses a flex basis.
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "content" => Some(Self::Content),
+            _ => Some(Self::Length(Length::parse(text, false)?)),
+        }
+    }
+}
+
+/// The supported positions and distributions of free space.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Align { Start, End, FlexStart, FlexEnd, Center, Stretch, Between, Around, Evenly }
+
+impl Align {
+    /// Parses the alignment values supported in the given axis.
+    pub(super) fn parse(text: &str, justify: bool) -> Option<Self> {
+        match text {
+            "start" => Some(Self::Start),
+            "end" => Some(Self::End),
+            "flex-start" => Some(Self::FlexStart),
+            "flex-end" => Some(Self::FlexEnd),
+            "center" => Some(Self::Center),
+            // Flexible lengths already fill the line, so along it this is the edge where the axis begins.
+            "normal" | "stretch" => Some(Self::Stretch),
+            "space-between" if justify => Some(Self::Between),
+            "space-around" if justify => Some(Self::Around),
+            "space-evenly" if justify => Some(Self::Evenly),
+            _ => None,
+        }
+    }
+
+    /// Says which edge of a possibly reversed axis is meant. `start` is always the left or upper edge, and
+    /// `flex-start` the one where the axis begins. As in Chrome, the distributions with space at both ends
+    /// become `start` if there is none, while `space-between` stays where the axis begins.
+    pub(super) fn along(self, reversed: bool, space: i64) -> Self {
+        let surrounds = matches!(self, Self::Around | Self::Evenly);
+        match if surrounds && space < 0 { Self::Start } else { self } {
+            Self::Start if reversed => Self::FlexEnd,
+            Self::Start => Self::FlexStart,
+            Self::End if reversed => Self::FlexStart,
+            Self::End => Self::FlexEnd,
+            other => other,
+        }
+    }
+
+    /// Computes the offset from the edge where the axis begins, for the result of `along`.
+    pub(super) fn offset(self, space: i64, index: i64, count: i64) -> i64 {
+        match self {
+            Self::FlexEnd => space,
+            Self::Center => space / 2,
+            Self::Between if space > 0 && count > 1 => space * index / (count - 1),
+            Self::Around if space > 0 => space * (2 * index + 1) / (2 * count),
+            Self::Evenly if space > 0 => space * (index + 1) / (count + 1),
+            _ => 0,
+        }
+    }
+}
+
+/// The alignment of wrapped lines in the cross axis.
+#[derive(Clone, Copy)]
+pub(super) struct ContentAlign { align: Align, safe: bool, normal: bool }
+
+impl ContentAlign {
+    /// Parses the line distributions and positional alignments.
+    fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split(space).filter(|word: &&str| !word.is_empty());
+        let first = words.next()?;
+        let qualified = matches!(first, "safe" | "unsafe");
+        let position = if qualified { words.next()? } else { first };
+        if words.next().is_some() { return None; }
+        let align = match position {
+            "space-between" if !qualified => Align::Between,
+            "space-around" if !qualified => Align::Around,
+            "space-evenly" if !qualified => Align::Evenly,
+            "normal" | "stretch" if qualified => return None,
+            _ => Align::parse(position, false)?,
+        };
+        Some(Self { align, safe: first == "safe", normal: first == "normal" })
+    }
+
+    /// Gets the alignment for this free space. A safe one never loses content at the start.
+    pub(super) fn at(self, free: i64) -> Align { if self.safe && free < 0 { Align::Start } else { self.align } }
+}
+
+/// The CSS properties that participate in flex layout.
+#[derive(Clone, Copy)]
+pub(super) enum Key {
+    Direction, Order, Grow, Shrink, Basis, Flex, Wrap, Flow, Gap, GapSide(usize),
+    Align, ItemAlign, Justify, ContentAlign, Min(usize), Max(usize),
+}
+
+/// The typed value of a flex declaration.
+#[derive(Clone, Copy)]
+enum Value {
+    Direction((usize, bool)), Order(i32), Grow(i64), Shrink(i64), Basis(Basis), Flex(i64, i64, Basis),
+    Gap([Length; 2]), GapSide(usize, Length), Align(Align), ItemAlign(Option<Align>),
+    Justify(Align), ContentAlign(ContentAlign), Min(usize, Option<Length>), Max(usize, Option<Length>),
+    Wrap((bool, bool)), Flow((usize, bool), (bool, bool)),
+}
+
+/// A flex declaration ready for the cascade.
+#[derive(Clone, Copy)]
+pub(super) struct Setting(Value);
+
+/// The winning flex declarations and size constraints.
+#[derive(Clone, Copy)]
+pub(super) struct Properties {
+    /// The main axis, 0 for the row and 1 for the column, and whether it runs backwards.
+    direction: (usize, bool),
+    /// Whether there may be several lines, and whether they follow each other backwards.
+    wrap: (bool, bool),
+    pub(super) order: i32,
+    grow: i64,
+    shrink: i64,
+    basis: Basis,
+    pub(super) gap: [Length; 2],
+    pub(super) align: Align,
+    pub(super) item_align: Option<Align>,
+    pub(super) justify: Align,
+    pub(super) content_align: ContentAlign,
+    min: [Option<Length>; 2],
+    pub(super) max: [Option<Length>; 2],
+}
+
+impl Default for Properties {
+    fn default() -> Self {
+        Self { direction: (0, false), wrap: (false, false), order: 0,
+               grow: 0, shrink: ONE, basis: Basis::Auto, gap: [Length::default(); 2],
+               align: Align::Stretch, item_align: None, justify: Align::Stretch,
+               content_align: ContentAlign { align: Align::Stretch, safe: false, normal: true }, min: [None; 2], max: [None; 2] }
+    }
+}
+
+/// Reads a nonnegative flex factor.
+fn factor(value: &str) -> Option<i64> {
+    let value = decimal(value)?;
+    if value > 1_000 * SCALE { return None; }
+    let binary = Binary32::ratio(value as u128, SCALE as u128);
+    Some((binary.significand << (binary.exponent + 43)) as i64)
+}
+
+/// Expands a flex shorthand into grow, shrink and basis.
+fn shorthand(text: &str) -> Option<Value> {
+    match text {
+        "none" => return Some(Value::Flex(0, 0, Basis::Auto)),
+        "auto" => return Some(Value::Flex(ONE, ONE, Basis::Auto)),
+        _ => {}
+    }
+    let mut words = text.split(space).filter(|word: &&str| !word.is_empty());
+    let first = words.next()?;
+    let Some(grow) = factor(first) else {
+        return if words.next().is_none() { Some(Value::Flex(ONE, ONE, Basis::parse(first)?)) } else { None };
+    };
+    let zero = Basis::Length(Length::Percent(0));
+    let (shrink, basis) = match words.next() {
+        None => (ONE, zero),
+        Some(word) => match factor(word) {
+            Some(shrink) => (shrink, match words.next() { Some(word) => Basis::parse(word)?, None => zero }),
+            None => (ONE, Basis::parse(word)?),
+        },
+    };
+    words.next().is_none().then_some(Value::Flex(grow, shrink, basis))
+}
+
+/// Parses a gap length or the initial normal gap.
+fn gap(text: &str) -> Option<Length> {
+    if text == "normal" { Some(Length::default()) } else { Length::parse(text, false) }
+}
+
+/// Reads a flex direction: the axis, and whether it runs backwards.
+fn direction(text: &str) -> Option<(usize, bool)> {
+    match text {
+        "row" => Some((0, false)),
+        "row-reverse" => Some((0, true)),
+        "column" => Some((1, false)),
+        "column-reverse" => Some((1, true)),
+        _ => None,
+    }
+}
+
+/// Reads a flex wrapping mode: whether items wrap, and whether the lines run backwards.
+fn wrapping(text: &str) -> Option<(bool, bool)> {
+    match text {
+        "nowrap" => Some((false, false)),
+        "wrap" => Some((true, false)),
+        "wrap-reverse" => Some((true, true)),
+        _ => None,
+    }
+}
+
+/// Expands flex-flow in either order, resetting omitted longhands.
+fn flow(text: &str) -> Option<Value> {
+    let mut main = None;
+    let mut wrap = None;
+    for word in text.split(space).filter(|word: &&str| !word.is_empty()) {
+        if let Some(axis) = direction(word) {
+            if main.replace(axis).is_some() { return None; }
+        } else if wrap.replace(wrapping(word)?).is_some() { return None; }
+    }
+    if main.is_none() && wrap.is_none() { return None; }
+    Some(Value::Flow(main.unwrap_or((0, false)), wrap.unwrap_or((false, false))))
+}
+
+impl Key {
+    /// Finds the flex property with this CSS name.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "flex-direction" => Self::Direction,
+            "order" => Self::Order,
+            "flex-grow" => Self::Grow,
+            "flex-shrink" => Self::Shrink,
+            "flex-basis" => Self::Basis,
+            "flex" => Self::Flex,
+            "flex-wrap" => Self::Wrap,
+            "flex-flow" => Self::Flow,
+            "gap" => Self::Gap,
+            "column-gap" => Self::GapSide(0),
+            "row-gap" => Self::GapSide(1),
+            "align-items" => Self::Align,
+            "align-self" => Self::ItemAlign,
+            "justify-content" => Self::Justify,
+            "align-content" => Self::ContentAlign,
+            "min-width" => Self::Min(0),
+            "min-height" => Self::Min(1),
+            "max-width" => Self::Max(0),
+            "max-height" => Self::Max(1),
+            _ => return None,
+        })
+    }
+
+    /// Parses the supported values of this flex property.
+    pub(super) fn parse(self, text: &str) -> Option<Setting> {
+        let lower = text.to_ascii_lowercase();
+        let text = lower.as_str();
+        Some(Setting(match self {
+            Self::Direction => Value::Direction(direction(text)?),
+            Self::Order => Value::Order(text.parse::<i32>().ok()?),
+            Self::Grow => Value::Grow(factor(text)?),
+            Self::Shrink => Value::Shrink(factor(text)?),
+            Self::Basis => Value::Basis(Basis::parse(text)?),
+            Self::Flex => shorthand(text)?,
+            Self::Wrap => Value::Wrap(wrapping(text)?),
+            Self::Flow => flow(text)?,
+            Self::Gap => {
+                let mut words = text.split(space).filter(|word: &&str| !word.is_empty());
+                let row = gap(words.next()?)?;
+                let col = match words.next() { Some(word) => gap(word)?, None => row };
+                if words.next().is_some() { return None; }
+                Value::Gap([col, row])
+            }
+            Self::GapSide(axis) => Value::GapSide(axis, gap(text)?),
+            Self::Align => Value::Align(Align::parse(text, false)?),
+            Self::ItemAlign if text == "auto" => Value::ItemAlign(None),
+            Self::ItemAlign => Value::ItemAlign(Some(Align::parse(text, false)?)),
+            Self::Justify => Value::Justify(Align::parse(text, true)?),
+            Self::ContentAlign => Value::ContentAlign(ContentAlign::parse(text)?),
+            Self::Min(axis) if text == "auto" => Value::Min(axis, None),
+            Self::Max(axis) if text == "none" => Value::Max(axis, None),
+            Self::Min(axis) => Value::Min(axis, Some(Length::parse(text, false)?)),
+            Self::Max(axis) => Value::Max(axis, Some(Length::parse(text, false)?)),
+        }))
+    }
+
+    /// Identifies the length slots that this declaration replaces.
+    pub(super) fn length_slots(self) -> std::ops::Range<usize> {
+        match self {
+            Self::Basis | Self::Flex => 0..1,
+            Self::Gap => 1..3,
+            Self::GapSide(axis) => 1 + axis..2 + axis,
+            Self::Min(axis) => 3 + axis..4 + axis,
+            Self::Max(axis) => 5 + axis..6 + axis,
+            _ => 0..0,
+        }
+    }
+
+    /// Reads the computed value for inheritance or a reset.
+    pub(super) fn get(self, props: Properties) -> Setting {
+        Setting(match self {
+            Self::Direction => Value::Direction(props.direction),
+            Self::Grow => Value::Grow(props.grow),
+            Self::Shrink => Value::Shrink(props.shrink),
+            Self::Basis => Value::Basis(props.basis),
+            Self::Flex => Value::Flex(props.grow, props.shrink, props.basis),
+            Self::Wrap => Value::Wrap(props.wrap),
+            Self::Flow => Value::Flow(props.direction, props.wrap),
+            Self::Order => Value::Order(props.order),
+            Self::Gap => Value::Gap(props.gap),
+            Self::GapSide(axis) => Value::GapSide(axis, props.gap[axis]),
+            Self::Align => Value::Align(props.align),
+            Self::ItemAlign => Value::ItemAlign(props.item_align),
+            Self::Justify => Value::Justify(props.justify),
+            Self::ContentAlign => Value::ContentAlign(props.content_align),
+            Self::Min(axis) => Value::Min(axis, props.min[axis]),
+            Self::Max(axis) => Value::Max(axis, props.max[axis]),
+        })
+    }
+}
+
+/// Resolves a size when its percentage basis is definite.
+pub(super) fn length(value: Option<Length>, basis: Option<Px>) -> Option<Option<i64>> {
+    match value {
+        None => Some(None),
+        Some(Length::Percent(_)) if basis.is_none() => Some(None),
+        Some(value) => Some(Some(value.used(basis.unwrap_or_default())?.units() as i64)),
+    }
+}
+
+impl Properties {
+    /// Whether `align-content` has another value than `normal`. On a block that moves the content too.
+    pub(super) fn aligns_content(self) -> bool { !self.content_align.normal }
+
+    /// Applies a declaration to its longhands.
+    pub(super) fn set(&mut self, setting: Setting) {
+        match setting.0 {
+            Value::Direction(direction) => self.direction = direction,
+            Value::Grow(grow) => self.grow = grow,
+            Value::Shrink(shrink) => self.shrink = shrink,
+            Value::Basis(basis) => self.basis = basis,
+            Value::Flex(grow, shrink, basis) => { self.grow = grow; self.shrink = shrink; self.basis = basis; }
+            Value::Gap(gap) => self.gap = gap,
+            Value::GapSide(axis, gap) => self.gap[axis] = gap,
+            Value::Align(align) => self.align = align,
+            Value::ItemAlign(align) => self.item_align = align,
+            Value::Justify(justify) => self.justify = justify,
+            Value::ContentAlign(align) => self.content_align = align,
+            Value::Min(axis, value) => self.min[axis] = value,
+            Value::Max(axis, value) => self.max[axis] = value,
+            Value::Wrap(wrap) => self.wrap = wrap,
+            Value::Flow(direction, wrap) => { self.direction = direction; self.wrap = wrap; }
+            Value::Order(order) => self.order = order,
+        }
+    }
+
+    /// Resolves font-relative lengths, returning the slot of any failed conversion.
+    pub(super) fn computed(&mut self, font: Option<FontSize>, root: Px) -> Result<(), usize> {
+        if let Basis::Length(value) = self.basis {
+            self.basis = Basis::Length(value.computed(font, root).ok_or(0usize)?);
+        }
+        for (axis, value) in self.gap.iter_mut().enumerate() {
+            *value = value.computed(font, root).ok_or(1 + axis)?;
+        }
+        for (index, value) in self.min.iter_mut().chain(self.max.iter_mut()).enumerate() {
+            if let Some(length) = *value { *value = Some(length.computed(font, root).ok_or(3 + index)?); }
+        }
+        Ok(())
+    }
+
+    /// Resolves the minimum and maximum content sizes for an axis.
+    pub(super) fn bounds(self, axis: usize, basis: Option<Px>, auto: Option<i64>) -> Option<[i64; 2]> {
+        let max = length(self.max[axis], basis)?.unwrap_or(MAX as i64);
+        // An unresolved percentage minimum is zero, even when the item's
+        // automatic minimum would have a content-based size. A declared
+        // minimum beats the maximum, and the automatic one stops at it.
+        let min = match self.min[axis] {
+            Some(value) => length(Some(value), basis)?.unwrap_or(0),
+            None => auto?.min(max),
+        };
+        Some([min, max.max(min)])
+    }
+
+    /// Resolves bounds that can be used without a containing size.
+    pub(super) fn intrinsic_bounds(self, axis: usize) -> Option<[i64; 2]> {
+        if matches!(self.min[axis], Some(Length::Percent(_))) || matches!(self.max[axis], Some(Length::Percent(_))) {
+            return None;
+        }
+        self.bounds(axis, None, Some(0))
+    }
+}
+
+/// The content size and border offset of an item that a flex or grid container placed.
+#[derive(Clone, Copy)]
+pub(super) struct Placement {
+    pub(super) pos: [i64; 2],
+    pub(super) size: [i64; 2],
+    /// The width that percentages of its padding and margins refer to.
+    pub(super) within: Px,
+}
+
+/// The placed children and content height of one flex or grid container.
+pub(super) struct Plan {
+    pub(super) children: Vec<Placement>,
+    pub(super) height: i64,
+}
+
+/// The sizes, constraints and temporary targets of a flex item.
+struct Item {
+    basis: i64,
+    min: i64,
+    max: i64,
+    target: i64,
+    inset: [i64; 2],
+    margin: [[Option<i64>; 2]; 2],
+    grow: i64,
+    shrink: i64,
+    align: Align,
+    cross: Option<i64>,
+    auto_cross: bool,
+    natural_cross: Option<i64>,
+    cross_bounds: [i64; 2],
+    frozen: bool,
+    violation: i64,
+}
+
+impl Item {
+    /// Selects the factor for this line’s growth or shrinkage.
+    fn factor(&self, grow: bool) -> i64 { if grow { self.grow } else { self.shrink } }
+
+    /// Measures the padding, borders and fixed margins in this axis.
+    fn outer_extra(&self, axis: usize) -> i64 {
+        let [start, end] = self.margin[axis];
+        self.inset[axis] + start.unwrap_or(0) + end.unwrap_or(0)
+    }
+
+    /// Measures the size used to collect this item into a line.
+    fn hypothetical(&self, main: usize) -> i64 { self.target + self.outer_extra(main) }
+}
+
+/// Resolves positive free space for auto margins in whole layout units.
+fn auto_margin(space: i64, count: i64) -> Option<i64> {
+    if space <= 0 || count == 0 { return Some(0); }
+    if space % count != 0 { return None; }
+    Some(space / count)
+}
+
+/// Rounds a signed share to the nearest layout unit.
+fn round(numerator: i128, denominator: i128) -> i64 {
+    let magnitude = (numerator.abs() + denominator / 2) / denominator;
+    if numerator < 0 { -(magnitude as i64) } else { magnitude as i64 }
+}
+
+/// Resolves target main sizes for the items on the line.
+fn distribute(items: &mut [Item], room: i64) -> Option<()> {
+    // CSS Flexbox 9.7. Choose grow or shrink from outer hypothetical sizes.
+    // Freeze inflexible items, then measure initial free space. On each pass,
+    // limit the available space for a subunit factor sum, distribute, clamp and
+    // freeze the sign of the total violation. Repeat from the original bases.
+    let growing = items.iter().map(|item: &Item| item.target).sum::<i64>() < room;
+    for item in items.iter_mut() {
+        item.frozen = item.factor(growing) == 0
+            || (growing && item.basis > item.target) || (!growing && item.basis < item.target);
+    }
+    let remaining = |items: &[Item]| room - items.iter().map(|item: &Item| {
+        if item.frozen { item.target } else { item.basis }
+    }).sum::<i64>();
+    let initial = remaining(items);
+    while items.iter().any(|item: &Item| !item.frozen) {
+        let mut space = remaining(items);
+        let factors = items.iter().filter(|item: &&Item| !item.frozen)
+            .map(|item: &Item| item.factor(growing)).sum::<i64>();
+        if factors < ONE {
+            let partial = initial as i128 * factors as i128;
+            if partial.abs() < space.abs() as i128 * ONE as i128 {
+                // Refuse a fractional cap before it can change a rounded share.
+                if partial % ONE as i128 != 0 { return None; }
+                space = (partial / ONE as i128) as i64;
+            }
+        }
+        let weight = |item: &Item| item.factor(growing) as i128 * if growing { 1 } else { item.basis as i128 };
+        let mut weights = items.iter().filter(|item: &&Item| !item.frozen).map(weight).sum::<i128>();
+        let mut violation = 0;
+        // Chrome stores the input factors as binary32. Each reverse share is
+        // rounded to a 1/64 px LayoutUnit before subtracting it from the remainder.
+        for item in items.iter_mut().rev().filter(|item: &&mut Item| !item.frozen) {
+            let weight = weight(item);
+            let extra = if weights == 0 { 0 } else { round(space as i128 * weight, weights) };
+            space -= extra;
+            weights -= weight;
+            let proposed = item.basis + extra;
+            item.target = proposed.clamp(item.min, item.max);
+            item.violation = item.target - proposed;
+            violation += item.violation;
+        }
+        for item in items.iter_mut().filter(|item: &&mut Item| !item.frozen) {
+            item.frozen = violation == 0 || item.violation.signum() == violation.signum();
+        }
+    }
+    Some(())
+}
+
+pub(super) type PlanError = (Option<usize>, &'static str);
+
+/// A consecutive run of items and its used cross size.
+struct Line {
+    end: usize,
+    cross_size: i64,
+}
+
+/// Collects by hypothetical outer size, allowing an oversized first item.
+fn collect_lines(items: &[Item], main: usize, gap: i64, limit: i64) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, item) in items.iter().enumerate() {
+        let outer = item.hypothetical(main);
+        if index > start && used + gap + outer > limit {
+            lines.push(Line { end: index, cross_size: 0 });
+            start = index;
+            used = 0;
+        }
+        used += outer;
+        if index > start { used += gap; }
+    }
+    lines.push(Line { end: items.len(), cross_size: 0 });
+    lines
+}
+
+/// Measures a line from the largest outer hypothetical cross size.
+fn measure_cross(items: &[Item], slots: &[(usize, usize)], cross: usize) -> Result<i64, PlanError> {
+    let mut cross_size = 0;
+    for (item, &(slot, _)) in items.iter().zip(slots) {
+        let natural = item.cross.or(item.natural_cross).ok_or((Some(slot), "unresolved automatic cross size"))?;
+        cross_size = cross_size.max(natural.clamp(item.cross_bounds[0], item.cross_bounds[1]) + item.outer_extra(cross));
+    }
+    Ok(cross_size)
+}
+
+/// Stretches the lines or checks the precision of their alignment offsets.
+fn align_lines(lines: &mut [Line], align: Align, free: i64, definite: bool) -> Result<i64, PlanError> {
+    let count = lines.len() as i64;
+    if align == Align::Stretch && free > 0 {
+        if !definite { return Err((None, "align-content stretch with an indefinite cross size")); }
+        if free % count != 0 { return Err((None, "fractional align-content stretch")); }
+        for line in lines { line.cross_size += free / count; }
+        return Ok(0);
+    }
+    let divisor = match align {
+        Align::Center => 2,
+        Align::Between if free > 0 && count > 1 => count - 1,
+        Align::Around if free > 0 => 2 * count,
+        Align::Evenly if free > 0 => count + 1,
+        _ => 1,
+    };
+    if free % divisor != 0 { return Err((None, "fractional align-content offset")); }
+    Ok(free)
+}
+
+/// Resolves flexible lengths and places the items within one line.
+fn place_line(items: &mut [Item], slots: &[(usize, usize)], props: Properties,
+              main_size: i64, gap: i64, cross_size: i64, cross_at: i64,
+              children: &mut Vec<Placement>) -> Result<(), PlanError> {
+    let (main, main_reversed) = props.direction;
+    let (cross, cross_reversed) = (1 - main, props.wrap.1);
+    let gaps = gap * items.len().saturating_sub(1) as i64;
+    let extras = items.iter().map(|item: &Item| item.outer_extra(main)).sum::<i64>();
+    let room = main_size - gaps - extras;
+    distribute(items, room).ok_or((None, "fractional limit on free flex space"))?;
+    let free = room - items.iter().map(|item: &Item| item.target).sum::<i64>();
+    let autos = items.iter().flat_map(|item: &Item| item.margin[main]).filter(|side| side.is_none()).count() as i64;
+    let share = auto_margin(free, autos).ok_or_else(|| {
+        let index = items.iter().position(|item: &Item| item.margin[main].contains(&None)).unwrap();
+        (Some(slots[index].0), "fractional main-axis auto margin")
+    })?;
+    let free = free - share * autos;
+    let justify = props.justify.along(main_reversed, free);
+    let count = items.len() as i64;
+    let mut starts_at = 0;
+    for (index, (item, &(slot, _))) in items.iter().zip(slots).enumerate() {
+        let [cross_start, cross_end] = item.margin[cross];
+        let cross_autos = i64::from(cross_start.is_none()) + i64::from(cross_end.is_none());
+        let stretches = item.align == Align::Stretch && item.auto_cross && cross_autos == 0;
+        let natural = if stretches {
+            (cross_size - item.outer_extra(cross)).max(0)
+        } else {
+            item.cross.or(item.natural_cross).ok_or((Some(slot), "unresolved textless cross size"))?
+        };
+        let cross_content = natural.clamp(item.cross_bounds[0], item.cross_bounds[1]);
+        let cross_free = cross_size - cross_content - item.outer_extra(cross);
+        let cross_offset = if cross_autos == 0 {
+            cross_start.unwrap_or(0) + item.align.along(cross_reversed, cross_free).offset(cross_free, 0, 1)
+        } else {
+            let share = auto_margin(cross_free, cross_autos).ok_or((Some(slot), "fractional cross-axis auto margin"))?;
+            // Lines run backwards only if items wrap. Then no item is larger than its line, and the edge is the same.
+            cross_start.unwrap_or(share)
+        };
+        let [start, end] = item.margin[main].map(|side| side.unwrap_or(share));
+        let mut child = Placement { pos: [0; 2], size: [0; 2], within: Px::default() };
+        child.size[main] = item.target;
+        child.size[cross] = cross_content;
+        child.pos[main] = starts_at + start + justify.offset(free, index as i64, count);
+        child.pos[cross] = cross_at + cross_offset;
+        starts_at += start + item.target + item.inset[main] + end + gap;
+        children.push(child);
+    }
+    Ok(())
+}
+
+impl Plan {
+    /// Sizes and places the visible children of a flex container.
+    pub(super) fn make(node: &Prepared<'_>, tree: &[Prepared<'_>], width: Px, height: Option<Px>,
+                       height_bounds: [i64; 2]) -> Result<Self, PlanError> {
+        let props = node.style.flex;
+        let (main, main_reversed) = props.direction;
+        let (wrap, cross_reversed) = props.wrap;
+        let cross = 1 - main;
+        let available = [Some(width), height];
+        let definite_main = available[main].map(|px| px.units() as i64);
+        let definite_cross = available[cross].map(|px| px.units() as i64);
+        if (!wrap || definite_main.is_none()) && node.children.len() > MAX_LINE_ITEMS {
+            return Err((None, "more than 256 items on a flex line"));
+        }
+        let gap = length(Some(props.gap[main]), available[main]).ok_or((None, "gap outside the layout range"))?.unwrap_or(0);
+        // Everything from here to the last step goes by `order`, and runs from the edges where the axes begin.
+        let mut sequence: Vec<usize> = (0..node.children.len()).collect();
+        sequence.sort_by_key(|&at: &usize| tree[node.children[at].1].style.flex.order);
+        let slots: Vec<(usize, usize)> = sequence.iter().map(|&at: &usize| node.children[at]).collect();
+        let mut items = Vec::new();
+        for &(slot, index) in &slots {
+            let child = &tree[index];
+            let style = child.style;
+            let style_sizes = [style.width, style.height];
+            let inset = style.inset(width).ok_or((Some(slot), "padding outside the layout range"))?;
+            let [top, right, bottom, left] = style.margins_at(width)
+                .ok_or((Some(slot), "margin outside the layout range"))?;
+            let mut margin = [[left, right], [top, bottom]];
+            if main_reversed { margin[main].reverse(); }
+            if cross_reversed { margin[cross].reverse(); }
+            let preferred = length(style_sizes[main], available[main]).ok_or((Some(slot), "main size outside the layout range"))?;
+            let intrinsic = child.intrinsic[main];
+            let preferred_basis = match style.flex.basis {
+                Basis::Auto => preferred,
+                Basis::Content => None,
+                Basis::Length(value) => length(Some(value), available[main]).ok_or((Some(slot), "basis outside the layout range"))?,
+            };
+            let basis = preferred_basis.or(intrinsic).ok_or((Some(slot), "unresolved textless flex basis"))?;
+            if size(basis).is_none() { return Err((Some(slot), "intrinsic flex basis outside the layout range")); }
+            let auto_min = intrinsic.map(|n| preferred.map_or(n, |value| value.min(n)));
+            let [min, max] = style.flex.bounds(main, available[main], auto_min)
+                .ok_or((Some(slot), "unresolved automatic minimum"))?;
+            items.push(Item {
+                basis, min, max, target: basis.clamp(min, max), inset, margin,
+                grow: style.flex.grow, shrink: style.flex.shrink,
+                align: style.flex.item_align.unwrap_or(props.align),
+                cross: length(style_sizes[cross], available[cross]).ok_or((Some(slot), "cross size outside the layout range"))?,
+                auto_cross: style_sizes[cross].is_none(),
+                natural_cross: child.intrinsic[cross],
+                cross_bounds: style.flex.bounds(cross, available[cross], Some(0))
+                    .ok_or((Some(slot), "cross bounds outside the layout range"))?,
+                frozen: false, violation: 0,
+            });
+        }
+        let main_size = if let Some(main_size) = definite_main { main_size } else {
+            let natural_main = items.iter().map(|item: &Item| item.hypothetical(main)).sum::<i64>()
+                + gap * items.len().saturating_sub(1) as i64;
+            if wrap && items.len() > 1 && natural_main > height_bounds[1] {
+                return Err((None, "wrapping a column with auto height limited by max-height"));
+            }
+            natural_main.clamp(height_bounds[0], height_bounds[1])
+        };
+        let mut lines = if wrap && definite_main.is_some() {
+            collect_lines(&items, main, gap, main_size)
+        } else {
+            vec![Line { end: items.len(), cross_size: 0 }]
+        };
+        let count = lines.len() as i64;
+        let cross_gap = if count > 1 {
+            length(Some(props.gap[cross]), available[cross]).ok_or((None, "gap outside the layout range"))?.unwrap_or(0)
+        } else { 0 };
+        let mut start = 0;
+        let mut natural_cross = cross_gap * (count - 1);
+        for line in &mut lines {
+            if line.end - start > MAX_LINE_ITEMS { return Err((None, "more than 256 items on a flex line")); }
+            line.cross_size = match (wrap, definite_cross) {
+                (false, Some(cross_size)) => cross_size,
+                _ => measure_cross(&items[start..line.end], &slots[start..line.end], cross)?,
+            };
+            natural_cross += line.cross_size;
+            start = line.end;
+        }
+        let cross_size = definite_cross.unwrap_or(natural_cross.clamp(height_bounds[0], height_bounds[1]));
+        let mut align = Align::FlexStart;
+        let mut free = 0;
+        if wrap {
+            free = cross_size - natural_cross;
+            align = props.content_align.at(free).along(cross_reversed, free);
+            free = align_lines(&mut lines, align, free, definite_cross.is_some())?;
+        } else {
+            // The lone line fills the definite cross size or the clamped auto cross size.
+            lines[0].cross_size = cross_size;
+        }
+        let mut cross_at = 0;
+        let mut start = 0;
+        let mut placed = Vec::new();
+        for (index, line) in lines.into_iter().enumerate() {
+            let position = cross_at + align.offset(free, index as i64, count);
+            place_line(&mut items[start..line.end], &slots[start..line.end], props,
+                       main_size, gap, line.cross_size, position, &mut placed)?;
+            cross_at += line.cross_size + cross_gap;
+            start = line.end;
+        }
+        // Back to the order of the document, and to distances from the left and upper edges.
+        let mut children = vec![Placement { pos: [0; 2], size: [0; 2], within: width }; placed.len()];
+        for ((mut child, item), at) in placed.into_iter().zip(&items).zip(sequence) {
+            for (axis, whole, reversed) in [(main, main_size, main_reversed), (cross, cross_size, cross_reversed)] {
+                if reversed { child.pos[axis] = whole - child.pos[axis] - child.size[axis] - item.inset[axis]; }
+            }
+            children[at] = Placement { within: width, ..child };
+        }
+        let height = if main == 1 { main_size } else { cross_size };
+        size(height).ok_or((None, "flex height outside the layout range"))?;
+        Ok(Self { children, height })
+    }
+}

@@ -10,7 +10,7 @@
 # These four translate all that they need. The next three use the library in src and coded.
 #   run.sh client  CHECKOUT WORK   as grh, but only what the library lacks is translated
 #   run.sh held    CHECKOUT WORK   compares the library's types and bodies with Lean's (port/README.md says how far); CHECKOUT as for mathlib
-#   run.sh library -        WORK   checks the library and its examples, with no Lean
+#   run.sh library -        WORK   checks the library, its examples, p256 and x25519, with no Lean
 # WORK is a folder for the output. ANTT is antt's folder (default: the one beside this library's folder, or around it); antt and antt-core come from its target/release, else from PATH.
 # JOBS is the number of threads.
 set -euo pipefail

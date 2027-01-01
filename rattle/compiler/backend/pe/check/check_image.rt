@@ -1,0 +1,880 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `check_image FILE.exe`: an independent reader of the image that `pe` writes.
+//!
+//! Written from the PE specification (learn.microsoft.com, "PE Format") using
+//! only `std`, with its own SHA-256 implementation. Exits with 1 and prints
+//! `FAIL: <rule>` when a rule fails.
+
+#![dialect(Rust)]
+
+use std::env;
+use std::fs;
+use std::process;
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Streaming SHA-256 hasher state (FIPS 180-4).
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    /// Starts a fresh SHA-256 hash state with the FIPS 180-4 initial values.
+    fn new() -> Sha256 {
+        Sha256 {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_len: 0,
+        }
+    }
+
+    /// Compresses one 64-byte message block into `state`.
+    fn compress(state: &mut [u32; 8], chunk: &[u8]) {
+        let mut w = [0u32; 64];
+        let mut i = 0;
+        while i < 16 {
+            let o = i * 4;
+            w[i] = u32::from_be_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            i += 1;
+        }
+        while i < 64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+            i += 1;
+        }
+
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut h = state[7];
+
+        let mut r = 0;
+        while r < 64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[r])
+                .wrapping_add(w[r]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+            r += 1;
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    /// Feeds `data` into the running hash.
+    fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        let mut pos = 0;
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            if data.len() < need {
+                let mut i = 0;
+                while i < data.len() {
+                    self.block[self.block_len + i] = data[i];
+                    i += 1;
+                }
+                self.block_len += data.len();
+                return;
+            }
+            let mut i = 0;
+            while i < need {
+                self.block[self.block_len + i] = data[i];
+                i += 1;
+            }
+            Self::compress(&mut self.state, &self.block);
+            self.block_len = 0;
+            pos = need;
+        }
+        while pos + 64 <= data.len() {
+            Self::compress(&mut self.state, &data[pos..pos + 64]);
+            pos += 64;
+        }
+        let rem = data.len() - pos;
+        let mut i = 0;
+        while i < rem {
+            self.block[i] = data[pos + i];
+            i += 1;
+        }
+        self.block_len = rem;
+    }
+
+    /// Pads the message and returns the 32-byte digest.
+    fn finish(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            while self.block_len < 64 {
+                self.block[self.block_len] = 0;
+                self.block_len += 1;
+            }
+            Self::compress(&mut self.state, &self.block);
+            self.block_len = 0;
+        }
+        while self.block_len < 56 {
+            self.block[self.block_len] = 0;
+            self.block_len += 1;
+        }
+        let len_bytes = bit_len.to_be_bytes();
+        let mut i = 0;
+        while i < 8 {
+            self.block[56 + i] = len_bytes[i];
+            i += 1;
+        }
+        Self::compress(&mut self.state, &self.block);
+
+        let mut out = [0u8; 32];
+        let mut j = 0;
+        while j < 8 {
+            let b = self.state[j].to_be_bytes();
+            out[j * 4] = b[0];
+            out[j * 4 + 1] = b[1];
+            out[j * 4 + 2] = b[2];
+            out[j * 4 + 3] = b[3];
+            j += 1;
+        }
+        out
+    }
+}
+
+/// Computes the SHA-256 of `data` with bytes `[zero_start..zero_end]` replaced by zeros.
+fn sha256_with_zeroed_range(data: &[u8], zero_start: usize, zero_end: usize) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(&data[..zero_start]);
+    let zeros = [0u8; 32];
+    let mut left = zero_end - zero_start;
+    while left >= zeros.len() {
+        hasher.update(&zeros);
+        left -= zeros.len();
+    }
+    if left > 0 {
+        hasher.update(&zeros[..left]);
+    }
+    hasher.update(&data[zero_end..]);
+    hasher.finish()
+}
+
+/// Parsed entry from the PE section table.
+struct Section {
+    name: String,
+    vsize: u32,
+    va: u32,
+    rawsize: u32,
+    rawptr: u32,
+    flags: u32,
+}
+
+/// Prints the failing rule in the original reader's format and exits with status 1.
+fn fail(rule: &str) -> ! {
+    println!("FAIL: {}", rule);
+    process::exit(1);
+}
+
+/// Fails with `rule` when `ok` is false.
+fn check(rule: &str, ok: bool) {
+    if !ok {
+        fail(rule);
+    }
+}
+
+/// Reads a little-endian `u16` at byte offset `off`, failing cleanly if out of bounds.
+fn u16_at(d: &[u8], off: usize) -> u16 {
+    let end = match off.checked_add(2) {
+        Some(v) if v <= d.len() => v,
+        _ => fail("unexpected end of file"),
+    };
+    u16::from_le_bytes([d[off], d[end - 1]])
+}
+
+/// Reads a little-endian `u32` at byte offset `off`, failing cleanly if out of bounds.
+fn u32_at(d: &[u8], off: usize) -> u32 {
+    if off.checked_add(4).map_or(true, |end| end > d.len()) {
+        fail("unexpected end of file");
+    }
+    u32::from_le_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]])
+}
+
+/// Reads a little-endian `u64` at byte offset `off`, failing cleanly if out of bounds.
+fn u64_at(d: &[u8], off: usize) -> u64 {
+    if off.checked_add(8).map_or(true, |end| end > d.len()) {
+        fail("unexpected end of file");
+    }
+    u64::from_le_bytes([
+        d[off],
+        d[off + 1],
+        d[off + 2],
+        d[off + 3],
+        d[off + 4],
+        d[off + 5],
+        d[off + 6],
+        d[off + 7],
+    ])
+}
+
+/// Finds the last section named `name`, matching Python's dict comprehension over sections.
+fn find_section<'a>(secs: &'a [Section], name: &str) -> &'a Section {
+    let mut found: Option<&'a Section> = None;
+    let mut i = 0;
+    while i < secs.len() {
+        if secs[i].name == name {
+            found = Some(&secs[i]);
+        }
+        i += 1;
+    }
+    match found {
+        Some(s) => s,
+        None => fail(&format!("missing section {}", name)),
+    }
+}
+
+/// Maps a relative virtual address to a raw file offset inside a section with raw data.
+fn rva_to_off(secs: &[Section], d_len: usize, rva: u64) -> usize {
+    let mut i = 0;
+    while i < secs.len() {
+        let s = &secs[i];
+        let span = if s.vsize > s.rawsize {
+            s.vsize as u64
+        } else {
+            s.rawsize as u64
+        };
+        let va = s.va as u64;
+        if s.rawsize != 0 && va <= rva && rva < va + span {
+            let off = s.rawptr as u64 + (rva - va);
+            if off > d_len as u64 {
+                fail(&format!("RVA {:#x} is outside the file", rva));
+            }
+            return off as usize;
+        }
+        i += 1;
+    }
+    fail(&format!("RVA {:#x} is in no section", rva));
+}
+
+/// Reads a NUL-terminated UTF-8 name, bounding total bytes read across all uses by `d.len()`.
+fn read_name(d: &[u8], at: usize, seen_name_bytes: &mut usize) -> String {
+    if at > d.len() {
+        fail("names end, and together are no longer than the file");
+    }
+    let budget = d.len().saturating_sub(*seen_name_bytes).saturating_add(1);
+    let limit = at.saturating_add(budget).min(d.len());
+    let mut end = at;
+    while end < limit && d[end] != 0 {
+        end += 1;
+    }
+    if end >= limit {
+        fail("names end, and together are no longer than the file");
+    }
+    *seen_name_bytes += end - at;
+    match std::str::from_utf8(&d[at..end]) {
+        Ok(s) => s.to_string(),
+        Err(_) => fail("invalid UTF-8 in name"),
+    }
+}
+
+/// Inserts or replaces a DLL entry while preserving insertion order, matching Python's `dict`.
+fn upsert_import(imports: &mut Vec<(String, Vec<(String, u64)>)>, dll: String, funcs: Vec<(String, u64)>) {
+    let mut i = 0;
+    while i < imports.len() {
+        if imports[i].0 == dll {
+            imports[i].1 = funcs;
+            return;
+        }
+        i += 1;
+    }
+    imports.push((dll, funcs));
+}
+
+/// Formats bytes as lowercase hexadecimal.
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push(HEX[(bytes[i] >> 4) as usize] as char);
+        out.push(HEX[(bytes[i] & 0x0f) as usize] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Formats a string with Python's `repr()` quoting and escaping for ASCII/UTF-8 names.
+fn py_repr(s: &str) -> String {
+    let has_single = s.contains('\'');
+    let has_double = s.contains('"');
+    let quote = if has_single && !has_double { '"' } else { '\'' };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        if ch == '\\' {
+            out.push_str("\\\\");
+        } else if ch == quote {
+            out.push('\\');
+            out.push(quote);
+        } else if ch == '\n' {
+            out.push_str("\\n");
+        } else if ch == '\r' {
+            out.push_str("\\r");
+        } else if ch == '\t' {
+            out.push_str("\\t");
+        } else if (ch as u32) < 0x20 || ch == '\x7f' {
+            out.push_str(&format!("\\x{:02x}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Formats a slice of section names as a Python list literal.
+fn format_sections(secs: &[Section]) -> String {
+    let mut out = String::from("[");
+    let mut i = 0;
+    while i < secs.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&py_repr(&secs[i].name));
+        i += 1;
+    }
+    out.push(']');
+    out
+}
+
+/// Formats the collected imports as a Python dict literal mapping DLL name to function names.
+fn format_imports(imports: &[(String, Vec<(String, u64)>)]) -> String {
+    let mut out = String::from("{");
+    let mut i = 0;
+    while i < imports.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&py_repr(&imports[i].0));
+        out.push_str(": [");
+        let funcs = &imports[i].1;
+        let mut j = 0;
+        while j < funcs.len() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&py_repr(&funcs[j].0));
+            j += 1;
+        }
+        out.push(']');
+        i += 1;
+    }
+    out.push('}');
+    out
+}
+
+/// Formats relocation RVAs as a Python list of quoted lowercase `0x...` strings.
+fn format_places(places: &[u64]) -> String {
+    let mut out = String::from("[");
+    let mut i = 0;
+    while i < places.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('\'');
+        out.push_str(&format!("{:#x}", places[i]));
+        out.push('\'');
+        i += 1;
+    }
+    out.push(']');
+    out
+}
+
+/// Returns whether `places` is strictly ascending (equivalent to `places == sorted(set(places))`).
+fn strictly_ascending(places: &[u64]) -> bool {
+    let mut i = 1;
+    while i < places.len() {
+        if places[i - 1] >= places[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Checks whether a sorted slice contains `target` via binary search.
+fn sorted_contains(places: &[u64], target: u64) -> bool {
+    let mut lo = 0usize;
+    let mut hi = places.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if places[mid] < target {
+            lo = mid + 1;
+        } else if places[mid] > target {
+            hi = mid;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates every header, section, import, relocation, debug directory, and build id rule.
+fn check_image(path: &str) {
+    let d = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("error reading {}: {}", path, err);
+            process::exit(1);
+        }
+    };
+
+    check("MZ", d.len() >= 2 && &d[0..2] == b"MZ");
+    let pe = u32_at(&d, 0x3C) as usize;
+    check(
+        "signature at e_lfanew",
+        pe.checked_add(4)
+            .map_or(false, |end| end <= d.len() && &d[pe..end] == b"PE\0\0"),
+    );
+
+    let c = pe + 4;
+    let machine = u16_at(&d, c);
+    let nsec = u16_at(&d, c + 2) as usize;
+    let stamp = u32_at(&d, c + 4);
+    let symptr = u32_at(&d, c + 8);
+    let nsym = u32_at(&d, c + 12);
+    let optsize = u16_at(&d, c + 16) as usize;
+    let chars = u16_at(&d, c + 18);
+
+    check("at most 96 sections, as the loader takes", nsec <= 96);
+    check("machine is AMD64", machine == 0x8664);
+    check("time stamp is 0 (reproducible)", stamp == 0);
+    check("no symbol table", symptr == 0 && nsym == 0);
+    check("optional header is 240 bytes", optsize == 240);
+    check(
+        "characteristics: executable, large address aware, not a DLL, relocs not stripped",
+        chars == 0x22,
+    );
+
+    let o = c + 20;
+    check("PE32+ magic", u16_at(&d, o) == 0x20B);
+    let entry = u32_at(&d, o + 16);
+    let code_base = u32_at(&d, o + 20);
+    let base = u64_at(&d, o + 24);
+    let salign = u32_at(&d, o + 32);
+    let falign = u32_at(&d, o + 36);
+    check("ImageBase 0x140000000", base == 0x140000000);
+    check(
+        "SectionAlignment 4096, FileAlignment 512",
+        salign == 4096 && falign == 512,
+    );
+    let size_image = u32_at(&d, o + 56);
+    let size_headers = u32_at(&d, o + 60);
+    let checksum = u32_at(&d, o + 64);
+    let subsystem = u16_at(&d, o + 68);
+    let dllchars = u16_at(&d, o + 70);
+    check("checksum 0 (reproducible)", checksum == 0);
+    check("console subsystem", subsystem == 3);
+    check(
+        "DllCharacteristics HIGH_ENTROPY_VA|DYNAMIC_BASE|NX_COMPAT",
+        dllchars == 0x160,
+    );
+    check(
+        "Win32VersionValue and LoaderFlags are 0",
+        u32_at(&d, o + 52) == 0 && u32_at(&d, o + 104) == 0,
+    );
+    let ndir = u32_at(&d, o + 108);
+    check("16 data directories", ndir == 16);
+
+    let mut dirs = [(0u32, 0u32); 16];
+    let mut di = 0;
+    while di < 16 {
+        dirs[di] = (u32_at(&d, o + 112 + 8 * di), u32_at(&d, o + 116 + 8 * di));
+        di += 1;
+    }
+
+    let sh = o + optsize;
+    let mut secs: Vec<Section> = Vec::with_capacity(nsec);
+    let mut si = 0;
+    while si < nsec {
+        let s = sh + 40 * si;
+        if s.checked_add(40).map_or(true, |end| end > d.len()) {
+            fail("unexpected end of file");
+        }
+        let mut name_end = 8;
+        while name_end > 0 && d[s + name_end - 1] == 0 {
+            name_end -= 1;
+        }
+        let name = match std::str::from_utf8(&d[s..s + name_end]) {
+            Ok(text) => text.to_string(),
+            Err(_) => fail("invalid UTF-8 in section name"),
+        };
+        let vsize = u32_at(&d, s + 8);
+        let va = u32_at(&d, s + 12);
+        let rawsize = u32_at(&d, s + 16);
+        let rawptr = u32_at(&d, s + 20);
+        let flags = u32_at(&d, s + 36);
+        secs.push(Section {
+            name,
+            vsize,
+            va,
+            rawsize,
+            rawptr,
+            flags,
+        });
+        si += 1;
+    }
+
+    check(
+        "headers fit in SizeOfHeaders",
+        (sh + 40 * nsec) as u64 <= size_headers as u64,
+    );
+    check(
+        "SizeOfHeaders is a multiple of FileAlignment",
+        size_headers % falign == 0,
+    );
+    check(
+        "SizeOfImage is a multiple of SectionAlignment",
+        size_image % salign == 0,
+    );
+
+    let mut raw_end = size_headers as u64;
+    let mut nxt = salign as u64;
+    let falign_u64 = falign as u64;
+    let salign_u64 = salign as u64;
+    let mut idx = 0;
+    while idx < secs.len() {
+        let sec = &secs[idx];
+        check(
+            &format!("{}: VirtualAddress is the next free page", sec.name),
+            sec.va as u64 == nxt,
+        );
+        check(
+            &format!("{}: raw size multiple of FileAlignment", sec.name),
+            sec.rawsize % falign == 0,
+        );
+        if sec.rawsize != 0 {
+            check(
+                &format!("{}: raw pointer is the next free file offset", sec.name),
+                sec.rawptr as u64 == raw_end && sec.rawptr % falign == 0,
+            );
+            raw_end = match raw_end.checked_add(sec.rawsize as u64) {
+                Some(v) => v,
+                None => fail("section raw size overflow"),
+            };
+        }
+        let vsize_falign = (sec.vsize as u64 + falign_u64 - 1) / falign_u64 * falign_u64;
+        check(
+            &format!("{}: raw size covers the initialized bytes", sec.name),
+            (sec.rawsize as u64) <= vsize_falign,
+        );
+        let vsize_salign = (sec.vsize as u64 + salign_u64 - 1) / salign_u64 * salign_u64;
+        nxt = sec.va as u64 + vsize_salign;
+        check(
+            &format!("{}: not both writable and executable", sec.name),
+            !((sec.flags & 0x80000000 != 0) && (sec.flags & 0x20000000 != 0)),
+        );
+        idx += 1;
+    }
+
+    check(
+        "SizeOfImage is the end of the last section",
+        size_image as u64 == nxt,
+    );
+    check(
+        "file size is the end of the last raw section",
+        d.len() as u64 == raw_end,
+    );
+
+    let text_sec = find_section(&secs, ".text");
+    check(
+        "entry point is in .text and executable",
+        text_sec.va <= entry
+            && (entry as u64) < (text_sec.va as u64) + (text_sec.vsize as u64)
+            && (text_sec.flags & 0x20000000) != 0,
+    );
+    check("BaseOfCode is .text", code_base == text_sec.va);
+
+    // Imports. Many entries may name the same bytes. Each use of a name is counted, so that the work,
+    // and what is printed at the end, are bounded by the file's size, not by what it names.
+    let mut imports: Vec<(String, Vec<(String, u64)>)> = Vec::new();
+    let mut seen_desc = 0usize;
+    let mut seen_thunks = 0usize;
+    let mut seen_name_bytes = 0usize;
+    let (ioff, isz) = dirs[1];
+    check("import directory present", ioff != 0);
+    let mut p = rva_to_off(&secs, d.len(), ioff as u64);
+    let mut iat_lo = 1u64 << 62;
+    let mut iat_hi = 0u64;
+    loop {
+        let lookup = u32_at(&d, p);
+        let stamp_ = u32_at(&d, p + 4);
+        let chain = u32_at(&d, p + 8);
+        let name_rva = u32_at(&d, p + 12);
+        let iat = u32_at(&d, p + 16);
+        if lookup == 0 && name_rva == 0 && iat == 0 && stamp_ == 0 && chain == 0 {
+            break;
+        }
+        check(
+            "import directory entry has zero stamp and chain",
+            stamp_ == 0 && chain == 0,
+        );
+        seen_desc += 1;
+        check(
+            "import descriptors stay inside the directory",
+            seen_desc
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(20))
+                .map_or(false, |bytes| bytes <= isz as usize),
+        );
+        let dll = read_name(&d, rva_to_off(&secs, d.len(), name_rva as u64), &mut seen_name_bytes);
+        let mut funcs: Vec<(String, u64)> = Vec::new();
+        let mut q = rva_to_off(&secs, d.len(), lookup as u64);
+        let mut r = rva_to_off(&secs, d.len(), iat as u64);
+        loop {
+            let e = u64_at(&d, q);
+            let f = u64_at(&d, r);
+            check("IAT starts equal to the lookup table", e == f);
+            if e == 0 {
+                break;
+            }
+            seen_thunks += 1;
+            check(
+                "the file has room for every import (8 bytes in each table)",
+                seen_thunks
+                    .checked_mul(16)
+                    .map_or(false, |bytes| bytes <= d.len()),
+            );
+            check("imports by name (bit 63 clear)", (e >> 63) == 0);
+            let h = rva_to_off(&secs, d.len(), e);
+            check("hint/name entries are 2-aligned", e % 2 == 0);
+            let fname = read_name(&d, h + 2, &mut seen_name_bytes);
+            let slot = iat as u64 + 8 * (funcs.len() as u64);
+            funcs.push((fname, slot));
+            q += 8;
+            r += 8;
+        }
+        let end_iat = iat as u64 + 8 * (funcs.len() as u64 + 1);
+        if (iat as u64) < iat_lo {
+            iat_lo = iat as u64;
+        }
+        if end_iat > iat_hi {
+            iat_hi = end_iat;
+        }
+        upsert_import(&mut imports, dll, funcs);
+        p += 20;
+    }
+    check(
+        "directory table size is 20 bytes per DLL and a terminator",
+        isz as usize == 20 * (imports.len() + 1),
+    );
+    check(
+        "IAT directory covers the address tables",
+        iat_hi >= iat_lo && dirs[12].0 as u64 == iat_lo && dirs[12].1 as u64 == iat_hi - iat_lo,
+    );
+
+    // Relocations.
+    let (roff, rsz) = dirs[5];
+    let mut places: Vec<u64> = Vec::new();
+    if rsz != 0 {
+        let reloc_sec = find_section(&secs, ".reloc");
+        check(
+            ".reloc is where the directory says",
+            reloc_sec.va == roff && reloc_sec.vsize == rsz,
+        );
+        let mut rp = rva_to_off(&secs, d.len(), roff as u64);
+        let rend = match rp.checked_add(rsz as usize) {
+            Some(v) if v <= d.len() => v,
+            _ => fail("reloc directory exceeds file size"),
+        };
+        while rp < rend {
+            let page = u32_at(&d, rp);
+            let size = u32_at(&d, rp + 4);
+            check(
+                "reloc block is 4-aligned and holds whole entries",
+                size % 4 == 0 && size >= 8,
+            );
+            check("reloc page is a page", page % 4096 == 0);
+            if rp.checked_add(size as usize).map_or(true, |end| end > rend) {
+                fail("reloc block exceeds directory size");
+            }
+            let count = (size - 8) / 2;
+            let mut k = 0u32;
+            while k < count {
+                let ent = u16_at(&d, rp + 8 + 2 * k as usize);
+                let t = ent >> 12;
+                let off = ent & 0xFFF;
+                check("reloc type is DIR64 or ABSOLUTE", t == 10 || t == 0);
+                if t == 10 {
+                    places.push(page as u64 + off as u64);
+                }
+                k += 1;
+            }
+            rp += size as usize;
+        }
+        check("reloc places ascend", strictly_ascending(&places));
+    }
+
+    // The debug directory: one entry of type 16 (IMAGE_DEBUG_TYPE_REPRO) whose data is a length and a hash of the file.
+    let (doff, dsz) = dirs[6];
+    check("debug directory: one entry of 28 bytes", dsz == 28);
+    let rd = find_section(&secs, ".rdata");
+    check(
+        "debug directory is in .rdata, with its data (Microsoft's tools fail on one that is in no section)",
+        rd.va <= doff && (doff as u64) + 28 + 36 <= (rd.va as u64) + (rd.rawsize as u64),
+    );
+    let entry_at = rva_to_off(&secs, d.len(), doff as u64);
+    let chars_ = u32_at(&d, entry_at);
+    let stamp_d = u32_at(&d, entry_at + 4);
+    let major = u16_at(&d, entry_at + 8);
+    let minor = u16_at(&d, entry_at + 10);
+    let dtype = u32_at(&d, entry_at + 12);
+    let dsize = u32_at(&d, entry_at + 16);
+    let daddr = u32_at(&d, entry_at + 20);
+    let dptr = u32_at(&d, entry_at + 24);
+    check(
+        "debug entry: Characteristics is reserved (0), the time stamp and versions are 0",
+        chars_ == 0 && stamp_d == 0 && major == 0 && minor == 0,
+    );
+    check("debug entry type is 16 (REPRO)", dtype == 16);
+    check(
+        "debug entry's data is a four-byte length and a 32-byte hash",
+        dsize == 4 + 32,
+    );
+    check(
+        "debug entry's address and pointer name the same bytes",
+        daddr as u64 == doff as u64 + 28
+            && dptr as u64 == rva_to_off(&secs, d.len(), daddr as u64) as u64,
+    );
+    let dptr_usize = dptr as usize;
+    if dptr_usize.checked_add(36).map_or(true, |end| end > d.len()) {
+        fail("unexpected end of file");
+    }
+    check(
+        "debug data length word is the hash length",
+        u32_at(&d, dptr_usize) == 32,
+    );
+    let hash_ = &d[dptr_usize + 4..dptr_usize + 36];
+    let mut nonzero = false;
+    let mut hi = 0;
+    while hi < 32 {
+        if hash_[hi] != 0 {
+            nonzero = true;
+            break;
+        }
+        hi += 1;
+    }
+    check("build id is not all zero", nonzero);
+    let want = sha256_with_zeroed_range(&d, dptr_usize + 4, dptr_usize + 36);
+    check(
+        "build id is the SHA-256 of the file with its own bytes zero",
+        hash_ == &want[..],
+    );
+
+    // Every relocated place holds an address inside the image.
+    let image_end = base + size_image as u64;
+    let mut pi = 0;
+    while pi < places.len() {
+        let pl = places[pi];
+        let v = u64_at(&d, rva_to_off(&secs, d.len(), pl));
+        check(
+            &format!("place {:#x} holds an address inside the image", pl),
+            base <= v && v < image_end,
+        );
+        pi += 1;
+    }
+
+    // A heuristic for a missing relocation: an 8-aligned number in a data section that points into
+    // the image has to be a relocated place, or it would be wrong when the image is not at its preferred address.
+    let mut sidx = 0;
+    while sidx < secs.len() {
+        let sec = &secs[sidx];
+        sidx += 1;
+        if (sec.flags & 0x20) != 0
+            || sec.name == ".idata"
+            || sec.name == ".reloc"
+            || sec.rawsize == 0
+        {
+            continue;
+        }
+        let span = if sec.vsize < sec.rawsize {
+            sec.vsize as usize
+        } else {
+            sec.rawsize as usize
+        };
+        if span < 8 {
+            continue;
+        }
+        let limit = span - 7;
+        let mut k = 0usize;
+        while k < limit {
+            let v = u64_at(&d, sec.rawptr as usize + k);
+            if base <= v && v < image_end {
+                check(
+                    &format!("{}+{:#x} holds an address in the image but is not in .reloc", sec.name, k),
+                    sorted_contains(&places, sec.va as u64 + k as u64),
+                );
+            }
+            k += 8;
+        }
+    }
+
+    println!(
+        "OK {} build id {} sections {} imports {} places {}",
+        path,
+        to_hex(hash_),
+        format_sections(&secs),
+        format_imports(&imports),
+        format_places(&places),
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() != 2 {
+        eprintln!("usage: check_image FILE.exe");
+        process::exit(1);
+    }
+    check_image(&args[1]);
+}

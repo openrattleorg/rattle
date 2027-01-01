@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! For Windows, a file `NAME.windows.rt` stands in for `NAME.rt`, and for WebAssembly a file `NAME.wasm.rt`. For
-//! Linux neither is read.
+//! Linux neither is read. Where a panic unwinds, a file `NAME.unwind.rt` stands in for `NAME.rt`.
 
 use driver::{LoadError, Platform, Session};
 use engine::Mode;
@@ -43,6 +43,40 @@ fn error_of(files: &[(&str, &str)], platform: Platform) -> (String, String) {
         Ok(_) => (String::new(), String::new()),
         Err((path, error)) => (path, format!("{error:?}")),
     }
+}
+
+/// The same as [`paths`], where a panic unwinds.
+fn unwinding_paths(files: &[(&str, &str)], platform: Platform) -> Result<Vec<String>, (String, LoadError)> {
+    let mut session = open(platform);
+    session.set_unwinding(true);
+    session.load(&memory(files), ROOT, &Pool::new(1))?;
+    Ok(session.modules().iter().map(|it| String::from(it.path())).collect())
+}
+
+#[test]
+fn a_build_that_unwinds_reads_its_own_twin() {
+    let files = [
+        (ROOT, "mod a; mod b;"),
+        ("src/a.rt", ""),
+        ("src/a.unwind.rt", ""),
+        ("src/b.rt", ""),
+        ("src/b.windows.rt", ""),
+    ];
+    assert_eq!(paths_of(&files, Platform::Linux), ["src/lib.rt", "src/a.rt", "src/b.rt"]);
+    assert_eq!(
+        unwinding_paths(&files, Platform::Linux).expect("it loads"),
+        ["src/lib.rt", "src/a.unwind.rt", "src/b.rt"]
+    );
+    assert_eq!(
+        unwinding_paths(&files, Platform::Windows).expect("it loads"),
+        ["src/lib.rt", "src/a.unwind.rt", "src/b.windows.rt"]
+    );
+
+    // Neither twin says what the other does, so a module can't have both.
+    let both = [(ROOT, "mod a;"), ("src/a.rt", ""), ("src/a.unwind.rt", ""), ("src/a.windows.rt", "")];
+    assert!(unwinding_paths(&both, Platform::Linux).is_ok());
+    let (path, error) = unwinding_paths(&both, Platform::Windows).expect_err("two files");
+    assert_eq!((path.as_str(), format!("{error:?}").as_str()), ("src/a.unwind.rt", "TwoFiles"));
 }
 
 #[test]

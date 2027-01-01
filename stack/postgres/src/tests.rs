@@ -11,7 +11,7 @@ use crate::error::{Error, ServerError};
 use crate::exchange::{Exchange, Limits, Outcome};
 use crate::frontend;
 use crate::login::{Login, Step};
-use crate::message::{decode_body, Backend, Column, Decoder, TxStatus};
+use crate::message::{decode_body, Backend, Column, Decoder, Format, TxStatus};
 use crate::scram::{pbkdf2_sha256, Scram, MECHANISM};
 use crate::reuse::{self, Next, PoolOptions, Why};
 use crate::{resolve, Config, Connection, Options, Pool, PoolError};
@@ -345,7 +345,7 @@ fn each_message_is_decoded_to_what_the_docs_say() {
         (frame(b't', &parameters), Backend::ParameterDescription(vec![23, 25])),
         (
             row_description(&[("id", 23), ("name", 25)]),
-            Backend::RowDescription(vec![Column { name: "id".into(), type_oid: 23 }, Column { name: "name".into(), type_oid: 25 }]),
+            Backend::RowDescription(vec![Column { name: "id".into(), type_oid: 23, format: Format::Text }, Column { name: "name".into(), type_oid: 25, format: Format::Text }]),
         ),
         (data_row(&[Some(b"1"), None, Some(b"")]), Backend::DataRow(vec![Some(b"1".to_vec()), None, Some(Vec::new())])),
         (frame(b'C', &cstr("INSERT 0 5")), Backend::CommandComplete("INSERT 0 5".into())),
@@ -623,6 +623,47 @@ fn a_clear_text_or_md5_password_request_is_refused_and_says_why() {
     assert!(matches!(login(Some("pw")).on_message(Backend::AuthSasl(vec!["SCRAM-SHA-256-PLUS".into()])), Err(Error::Unsupported(_))));
 }
 
+fn token_login(make: fn() -> Result<String, &'static str>) -> Login {
+    Login::with_token(std::sync::Arc::new(make), fixed_nonce, 10_000)
+}
+
+#[test]
+fn a_token_is_sent_only_when_the_server_asks_for_clear_text() {
+    let mut l = token_login(|| Ok("tok/?en".into()));
+    assert_eq!(l.on_message(Backend::AuthCleartext), Ok(Step::Send(frame(b'p', b"tok/?en\0"))));
+    // Asked twice is a protocol error: the token goes out once.
+    assert!(matches!(l.on_message(Backend::AuthCleartext), Err(Error::Protocol(_))));
+
+    let mut l = token_login(|| Ok("tok".into()));
+    l.on_message(Backend::AuthCleartext).unwrap();
+    assert_eq!(l.on_message(Backend::AuthOk), Ok(Step::Continue));
+
+    let never = || panic!("no token was wanted");
+    assert!(matches!(token_login(never).on_message(sasl_offer()), Err(Error::Auth(why)) if why.contains("not a sign-in token")));
+    assert!(matches!(token_login(never).on_message(Backend::AuthMd5), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn a_token_that_cannot_be_made_or_sent_ends_the_sign_in() {
+    assert_eq!(token_login(|| Err("no keys")).on_message(Backend::AuthCleartext), Err(Error::Auth("no keys")));
+    assert!(matches!(token_login(|| Ok(String::new())).on_message(Backend::AuthCleartext), Err(Error::Auth(_))));
+    assert!(matches!(token_login(|| Ok("a\0b".into())).on_message(Backend::AuthCleartext), Err(Error::BadRequest(_))));
+}
+
+#[test]
+fn a_token_without_tls_next_to_a_password_or_with_a_binding_is_refused_before_connecting() {
+    // Nothing listens on port 1: a refused call must not even try.
+    let config = Config::new("127.0.0.1", 1, "alice").token(|| panic!("no token was wanted"));
+    assert!(matches!(Connection::connect(&config, &options()), Err(Error::BadRequest(why)) if why.contains("TLS")));
+    let mut tls = crate::Tls::new(std::sync::Arc::new(crate::Roots::new()));
+    tls.require_channel_binding = true;
+    let mut bound = config.clone();
+    bound.tls = Some(tls);
+    assert!(matches!(Connection::connect(&bound, &options()), Err(Error::BadRequest(why)) if why.contains("binding")));
+    let both = config.password("pencil").tls(std::sync::Arc::new(crate::Roots::new()));
+    assert!(matches!(Connection::connect(&both, &options()), Err(Error::BadRequest(why)) if why.contains("password")));
+}
+
 #[test]
 fn the_server_must_prove_itself_before_authentication_ok_counts() {
     let mut l = login(Some("pencil"));
@@ -638,6 +679,36 @@ fn the_server_must_prove_itself_before_authentication_ok_counts() {
     assert!(matches!(l.on_message(Backend::AuthOk), Err(Error::Protocol(_))));
     // It stays failed.
     assert!(matches!(l.on_message(Backend::ReadyForQuery(TxStatus::Idle)), Err(Error::Unusable)));
+}
+
+/// The server chooses the salt and the count, and it gets a proof that it can test guesses of the password against.
+/// With a small count each guess costs next to nothing, so a count below what PostgreSQL uses is refused.
+#[test]
+fn an_iteration_count_below_the_minimum_is_refused_before_a_proof_is_sent() {
+    let nonce = base64::encode(&[7u8; 18]);
+    let first = move |count: u32| format!("r={nonce}srv,s=W22ZaJ0SNY7soEsUEjb6gQ==,i={count}").into_bytes();
+    for count in [1, 2, 1000, 4095] {
+        let mut l = login(Some("pencil"));
+        l.on_message(sasl_offer()).unwrap();
+        assert!(matches!(l.on_message(Backend::AuthSaslContinue(first(count))), Err(Error::Auth(_))), "{count}");
+        // It stays failed.
+        assert!(matches!(l.on_message(Backend::AuthSaslContinue(first(4096))), Err(Error::Unusable)), "{count}");
+    }
+    for count in [4096, 4097, 10_000] {
+        let mut l = login(Some("pencil"));
+        l.on_message(sasl_offer()).unwrap();
+        assert!(matches!(l.on_message(Backend::AuthSaslContinue(first(count))), Ok(Step::Send(_))), "{count}");
+    }
+    // The same for a whole connection with the default options: nothing follows the client's first message.
+    let fake = Fake::start(move |p| {
+        p.startup();
+        p.send(&auth(10, b"SCRAM-SHA-256\0\0"));
+        assert_eq!(p.msg().0, b'p');
+        p.send(&auth(11, &first(1)));
+        assert!(p.closed(), "the client answered a count of 1 with a proof");
+    });
+    assert!(matches!(Connection::connect(&fake.config(), &options()), Err(Error::Auth(_))));
+    fake.finish();
 }
 
 #[test]
@@ -673,10 +744,38 @@ fn notices_and_a_server_error_are_taken_at_any_point_of_signing_in() {
     assert_eq!(login(Some("x")).on_message(Backend::Error(e.clone())), Err(Error::Server(e)));
 }
 
+#[test]
+fn the_parameters_of_a_server_are_limited_and_a_later_value_replaces_an_earlier_one() {
+    let parameter = |name: String, value: String| Backend::ParameterStatus { name, value };
+    let mut l = login(None);
+    l.on_message(Backend::AuthOk).unwrap();
+    // One name said again and again is one parameter: its last value.
+    for n in 0..1000 {
+        assert_eq!(l.on_message(parameter("search_path".into(), format!("{n:01000}"))), Ok(Step::Continue));
+    }
+    assert_eq!(l.params, vec![("search_path".to_string(), format!("{:01000}", 999))]);
+    // New names are kept up to the limit, then the server is given up: it could send them until the deadline.
+    let taken = (0..10_000).take_while(|n| l.on_message(parameter(format!("p{n}"), "x".repeat(1000))).is_ok()).count();
+    assert!((200..300).contains(&taken), "{taken} parameters of 1,000 bytes were kept");
+    // Empty ones are not free.
+    let mut l = login(None);
+    l.on_message(Backend::AuthOk).unwrap();
+    let mut n = 0;
+    let end = loop {
+        n += 1;
+        match l.on_message(parameter(format!("{n}"), String::new())) {
+            Ok(_) if n < 100_000 => {}
+            end => break end,
+        }
+    };
+    assert_eq!(end, Err(Error::TooLarge("the parameters that the server reports")));
+}
+
 // ---- one answer ----
 
 fn limits() -> Limits {
-    Limits { max_rows: 3, max_bytes: 100 }
+    // 100 bytes of values, and the cost of the two cells that hold them.
+    Limits { max_rows: 3, max_bytes: 100 + 2 * crate::exchange::CELL_BYTES }
 }
 
 fn feed(exchange: &mut Exchange, messages: Vec<Backend>) -> Result<Outcome, Error> {
@@ -688,7 +787,7 @@ fn feed(exchange: &mut Exchange, messages: Vec<Backend>) -> Result<Outcome, Erro
 }
 
 fn columns(names: &[&str]) -> Backend {
-    Backend::RowDescription(names.iter().map(|n| Column { name: n.to_string(), type_oid: 25 }).collect())
+    Backend::RowDescription(names.iter().map(|n| Column { name: n.to_string(), type_oid: 25, format: Format::Text }).collect())
 }
 
 fn row(values: &[&str]) -> Backend {
@@ -807,6 +906,24 @@ fn rows_and_bytes_over_the_limits_are_refused() {
 }
 
 #[test]
+fn values_that_hold_nothing_still_count() {
+    // A row of NULLs and empty values is a few bytes on the wire and 24 bytes a value in memory.
+    let start = vec![Backend::ParseComplete, Backend::BindComplete, columns(&["a"; 100])];
+    let mut e = Exchange::new(Limits { max_rows: 1000, max_bytes: 10 * crate::exchange::CELL_BYTES * 100 });
+    feed(&mut e, start).unwrap();
+    for _ in 0..10 {
+        e.on_message(Backend::DataRow(vec![None; 100])).unwrap();
+    }
+    assert!(matches!(e.on_message(Backend::DataRow(vec![None; 100])), Err(Error::TooLarge(_))));
+    let mut e = Exchange::new(Limits { max_rows: 1000, max_bytes: 10 * crate::exchange::CELL_BYTES * 100 });
+    feed(&mut e, vec![Backend::ParseComplete, Backend::BindComplete, columns(&["a"; 100])]).unwrap();
+    for _ in 0..10 {
+        e.on_message(Backend::DataRow(vec![Some(vec![]); 100])).unwrap();
+    }
+    assert!(matches!(e.on_message(Backend::DataRow(vec![Some(vec![]); 100])), Err(Error::TooLarge(_))));
+}
+
+#[test]
 fn typed_getters_read_text_and_say_what_is_wrong() {
     let mut e = Exchange::new(Limits { max_rows: 9, max_bytes: 999 });
     let outcome = feed(
@@ -914,7 +1031,7 @@ trait Channel: Read + Write + Send {
 
 impl Channel for TcpStream {
     fn set_timeout(&mut self, timeout: Duration) {
-        self.set_read_timeout(Some(timeout)).unwrap();
+        crate::unless_ended(self.set_read_timeout(Some(timeout))).unwrap();
     }
     fn nodelay(&mut self) {
         self.set_nodelay(true).unwrap();
@@ -955,9 +1072,24 @@ impl Peer {
         matches!(self.stream.read(&mut one), Ok(0) | Err(_))
     }
 
+    /// A sign-in that ends well, for the tests of what happens after it. The configs of these tests carry the
+    /// password `pencil`, and a client with a password and no TLS refuses a server that does not prove it
+    /// knows it, so this is SCRAM with that password.
     fn trust_login(&mut self) -> Vec<u8> {
+        self.login_saying("n,,")
+    }
+
+    /// The same over TLS: the client says that it saw no offer of channel binding.
+    fn trust_login_over_tls(&mut self) -> Vec<u8> {
+        self.login_saying("y,,")
+    }
+
+    /// The sign-in of a client that says `header` about channel binding.
+    fn login_saying(&mut self, header: &str) -> Vec<u8> {
         let start = self.startup();
-        self.send(&auth(0, &[]));
+        self.send(&auth(10, b"SCRAM-SHA-256\0\0"));
+        let end_point: &[u8] = &[];
+        assert!(self.scram_with(MECHANISM, header, end_point, "pencil", false));
         let mut status = cstr("server_version");
         status.extend(cstr("17.2"));
         self.send(&frame(b'S', &status));
@@ -1156,6 +1288,127 @@ fn a_session_signs_in_with_scram_asks_and_ends_in_order() {
 }
 
 #[test]
+fn a_message_is_short_until_the_sign_in_is_done() {
+    // The list of mechanisms is the first thing that a server says: nothing has shown yet who it is. Each name of
+    // one letter is 2 bytes here and a `String` in the client, so the 16 MiB of `max_message` would be hundreds of MB there.
+    let mut names = b"SCRAM-SHA-256\0".to_vec();
+    names.extend(b"x\0".repeat(20_000));
+    names.push(0);
+    let fake = Fake::start(move |p| {
+        p.startup();
+        p.send(&auth(10, &names));
+        assert!(p.closed(), "the client answered an offer of 40 KB");
+    });
+    let result = Connection::connect(&fake.config(), &options());
+    assert!(matches!(result, Err(Error::TooLarge("a message from the server"))), "{:?}", result.err());
+    fake.finish();
+    // A caller's own limit counts too, and after the sign-in a row may be long.
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        p.query();
+        p.answer(&[("t", 25)], &[vec![Some(&[b'x'; 100_000][..])]], "SELECT 1", b'I');
+        assert_eq!(p.msg().0, b'X');
+    });
+    let mut conn = connect(&fake);
+    assert_eq!(conn.query("SELECT t", &[]).unwrap().get(0).unwrap().get_text(0).unwrap().map(|t| t.len()), Some(100_000));
+    conn.close().unwrap();
+    fake.finish();
+    let fake = Fake::start(|p| {
+        p.startup();
+        p.send(&auth(10, b"SCRAM-SHA-256\0\0"));
+    });
+    let result = Connection::connect(&fake.config(), &Options { max_message: 10, ..options() });
+    assert!(matches!(result, Err(Error::TooLarge(_))), "{:?}", result.err());
+    fake.finish();
+}
+
+#[test]
+fn a_binary_query_reads_values_with_max_statements_zero() {
+    let fake = Fake::start(|p| {
+        p.startup();
+        p.send(&auth(10, b"SCRAM-SHA-256\0\0"));
+        assert!(p.scram("pencil", false));
+        p.send(&ready(b'I'));
+        let frames: Vec<(u8, Vec<u8>)> = (0..5).map(|_| p.msg()).collect();
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"PBDES");
+        let bind = &frames[1].1;
+        // Bind asks for binary result format (one result format code = 1).
+        assert_eq!(&bind[bind.len() - 4..], &[0, 1, 0, 1]);
+        // Binary row description (format 1) and binary int4 value.
+        let mut rd = (1i16).to_be_bytes().to_vec();
+        rd.extend(cstr("n"));
+        rd.extend_from_slice(&0i32.to_be_bytes());
+        rd.extend_from_slice(&0i16.to_be_bytes());
+        rd.extend_from_slice(&23u32.to_be_bytes()); // int4
+        rd.extend_from_slice(&4i16.to_be_bytes());
+        rd.extend_from_slice(&(-1i32).to_be_bytes());
+        rd.extend_from_slice(&1i16.to_be_bytes()); // binary
+        let mut out = frame(b'1', &[]);
+        out.extend(frame(b'2', &[]));
+        out.extend(frame(b'T', &rd));
+        out.extend(data_row(&[Some(&7i32.to_be_bytes())]));
+        out.extend(frame(b'C', &cstr("SELECT 1")));
+        out.extend(ready(b'I'));
+        p.send(&out);
+        assert_eq!(p.msg(), (b'X', vec![]));
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    let rows = conn.query_with_format("SELECT $1::int4", &[&7i32], Format::Binary).unwrap();
+    assert_eq!(rows.get(0).unwrap().get_i32(0).unwrap(), Some(7));
+    conn.close().unwrap();
+    fake.finish();
+}
+
+#[test]
+fn a_kept_statement_can_be_read_in_text_then_binary() {
+    let fake = Fake::start(|p| {
+        p.startup();
+        p.send(&auth(10, b"SCRAM-SHA-256\0\0"));
+        assert!(p.scram("pencil", false));
+        p.send(&ready(b'I'));
+
+        // First call (named prepared statement): Parse/Bind/Describe/Execute/Sync, text result.
+        let frames: Vec<(u8, Vec<u8>)> = (0..5).map(|_| p.msg()).collect();
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"PBDES");
+        p.answer(&[("n", 23)], &[vec![Some(&b"7"[..])]], "SELECT 1", b'I');
+
+        // Second call (same SQL, reused): Describe(S) Bind Execute Sync.
+        let frames: Vec<(u8, Vec<u8>)> = (0..4).map(|_| p.msg()).collect();
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"DBES");
+        // Bind asks for binary result format (one result format code = 1).
+        let bind = &frames[1].1;
+        assert_eq!(&bind[bind.len() - 4..], &[0, 1, 0, 1]);
+        // ParameterDescription + RowDescription (text, from statement describe) + BindComplete + DataRow(binary) + CommandComplete + ReadyForQuery
+        let mut rd = (1i16).to_be_bytes().to_vec();
+        rd.extend(cstr("n"));
+        rd.extend_from_slice(&0i32.to_be_bytes());
+        rd.extend_from_slice(&0i16.to_be_bytes());
+        rd.extend_from_slice(&23u32.to_be_bytes()); // int4
+        rd.extend_from_slice(&4i16.to_be_bytes());
+        rd.extend_from_slice(&(-1i32).to_be_bytes());
+        rd.extend_from_slice(&0i16.to_be_bytes()); // statement describe reports text
+        let mut out = frame(b't', &0i16.to_be_bytes()); // ParameterDescription: 0 params
+        out.extend(frame(b'T', &rd));
+        out.extend(frame(b'2', &[]));
+        out.extend(data_row(&[Some(&7i32.to_be_bytes())])); // binary int4 bytes
+        out.extend(frame(b'C', &cstr("SELECT 1")));
+        out.extend(ready(b'I'));
+        p.send(&out);
+
+        assert_eq!(p.msg(), (b'X', vec![]));
+        assert!(p.closed());
+    });
+    let mut conn = Connection::connect(&fake.config(), &Options { nonce: fixed_nonce, connect_timeout: Duration::from_secs(5), timeout: Duration::from_secs(5), max_statements: 2, ..Options::default() }).unwrap();
+    let rows = conn.query("SELECT 7::int4", &[]).unwrap();
+    assert_eq!(rows.get(0).unwrap().get_i32(0).unwrap(), Some(7));
+    let rows = conn.query_with_format("SELECT 7::int4", &[], Format::Binary).unwrap();
+    assert_eq!(rows.get(0).unwrap().get_i32(0).unwrap(), Some(7));
+    conn.close().unwrap();
+    fake.finish();
+}
+
+#[test]
 fn a_wrong_password_is_the_servers_error_with_its_sqlstate() {
     let fake = Fake::start(|p| {
         p.startup();
@@ -1165,6 +1418,28 @@ fn a_wrong_password_is_the_servers_error_with_its_sqlstate() {
     let Err(Error::Server(e)) = Connection::connect(&fake.config(), &options()) else { panic!("signed in") };
     assert_eq!((e.sqlstate.as_str(), e.severity.as_str()), ("28P01", "FATAL"));
     assert!(e.message.contains("password authentication failed"));
+    fake.finish();
+}
+
+#[test]
+fn a_server_that_says_ok_at_once_is_refused_when_a_password_was_given_and_there_is_no_tls() {
+    // Whoever sits on the path can answer `AuthenticationOk` and never ask for the password: nothing then
+    // shows that this is the server that was meant, and every statement would go to it.
+    let fake = Fake::start(|p| {
+        p.startup();
+        p.send(&auth(0, &[]));
+        p.send(&ready(b'I'));
+    });
+    let result = Connection::connect(&Config::new("127.0.0.1", fake.port, "alice").password("pencil"), &options());
+    assert!(matches!(result, Err(Error::Auth(_))));
+    fake.finish();
+    // With no password to protect, the same answer is the way a trust-authenticated server says hello.
+    let fake = Fake::start(|p| {
+        p.startup();
+        p.send(&auth(0, &[]));
+        p.send(&ready(b'I'));
+    });
+    assert!(Connection::connect(&Config::new("127.0.0.1", fake.port, "alice"), &options()).is_ok());
     fake.finish();
 }
 
@@ -1224,6 +1499,55 @@ fn a_fatal_error_ends_the_connection() {
     assert!(!conn.is_usable());
     assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Unusable));
     fake.finish();
+}
+
+// On Windows the reset drops what the client had not read yet.
+#[cfg_attr(windows, ignore = "Windows drops unread data when the peer resets")]
+#[test]
+fn the_reason_that_a_server_gave_before_it_closed_is_read_after_the_reset() {
+    let (signed_in, wait) = std::sync::mpsc::channel();
+    let fake = Fake::start(move |p| {
+        p.trust_login();
+        wait.recv().unwrap(); // so that the reason isn't read with the sign-in
+        p.send(&err_frame("57P01", "terminating connection due to administrator command"));
+        // Closes here. What the client sends next is answered with a reset.
+    });
+    let mut conn = connect(&fake);
+    signed_in.send(()).unwrap();
+    fake.finish();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    conn.wire.write(b"Q", deadline).unwrap();
+    std::thread::sleep(Duration::from_millis(50)); // the reset comes back
+    let Ok(Backend::Error(e)) = conn.wire.read_message(deadline) else { panic!("the reason is lost") };
+    assert_eq!(e.sqlstate, "57P01");
+    // A write says that the connection is over, and not that a timeout was refused. On a Mac it can take a few.
+    let kind = loop {
+        match conn.wire.write(b"Q", deadline) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            Err(Error::Io(kind)) => break kind,
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    assert!(Instant::now() < deadline, "the connection is over");
+    assert_ne!(kind, std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn asking_for_tls_on_a_connection_that_was_reset_says_that_it_is_over() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    drop(listener.accept().unwrap());
+    stream.write_all(b"x").unwrap(); // answered with a reset
+    std::thread::sleep(Duration::from_millis(50));
+    let Err(Error::Io(kind)) = crate::request_tls(&mut stream, Instant::now() + Duration::from_secs(5)) else { panic!("the connection is over") };
+    assert_ne!(kind, std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn only_the_refusal_of_a_connection_that_is_over_is_left_out_of_the_timeouts() {
+    assert!(crate::unless_ended(Err(std::io::ErrorKind::InvalidInput.into())).is_ok());
+    let other = crate::unless_ended(Err(std::io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(other.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
 }
 
 #[test]
@@ -1307,7 +1631,7 @@ fn a_server_that_reads_slowly_cannot_hold_a_write_past_the_deadline() {
         }
     });
     let mut conn = Connection::connect(&fake.config(), &Options { timeout: Duration::from_millis(500), ..options() }).unwrap();
-    let big = "x".repeat(40 * 1024 * 1024);
+    let big = "x".repeat(64 * 1024 * 1024);
     let start = Instant::now();
     let result = conn.query("SELECT length($1::text)", &[&big]);
     assert_eq!(result, Err(Error::Timeout));
@@ -1550,7 +1874,7 @@ fn without_a_system_source_the_default_nonce_fails_with_a_clear_error() {
 // ---- the pool: its decisions on their own ----
 
 fn pool_options() -> PoolOptions {
-    PoolOptions { max_size: 4, checkout_timeout: Duration::from_secs(5), max_lifetime: Some(Duration::from_secs(100)), max_idle_age: Some(Duration::from_secs(10)) }
+    PoolOptions { max_size: 4, checkout_timeout: Duration::from_secs(5), max_lifetime: Some(Duration::from_secs(100)), max_idle_age: Some(Duration::from_secs(10)), check_listening: true }
 }
 
 #[test]
@@ -1745,12 +2069,45 @@ impl Many {
 }
 
 fn pool_of(many: &Many, max_size: usize) -> Pool {
-    Pool::new(&many.config(), &options(), &PoolOptions { max_size, checkout_timeout: Duration::from_secs(5), max_lifetime: None, max_idle_age: None }).unwrap()
+    Pool::new(&many.config(), &options(), &PoolOptions { max_size, checkout_timeout: Duration::from_secs(5), max_lifetime: None, max_idle_age: None, check_listening: true }).unwrap()
 }
 
 fn one_row(db: &mut Connection) {
     let rows = db.query("SELECT 1", &[]).unwrap();
     assert_eq!(rows.get(0).unwrap().get_i32(0).unwrap(), Some(1));
+}
+
+#[test]
+fn a_notification_that_arrives_with_the_reset_does_not_reach_the_next_borrower() {
+    let ended = Arc::new(AtomicUsize::new(0));
+    let many = Many::start(&ended, |_, p| {
+        p.trust_login();
+        while let Some((b'P', body)) = p.try_msg() {
+            for _ in 0..4 {
+                p.msg();
+            }
+            let end = body[1..].iter().position(|&b| b == 0).unwrap() + 1;
+            if &body[1..end] == b"DISCARD ALL" {
+                // NotificationResponse: pid 7, channel "c", payload "of the one before".
+                p.send(&frame(b'A', b"\0\0\0\x07c\0of the one before\0"));
+            }
+            let sql = std::str::from_utf8(&body[1..end]).unwrap();
+            if sql == "SELECT pg_catalog.pg_listening_channels()" {
+                p.answer(&[("pg_listening_channels", 25)], &[], "SELECT 0", b'I');
+                continue;
+            }
+            p.answer(&[("n", 23)], &[vec![Some(&b"1"[..])]], "SELECT 1", b'I');
+        }
+    });
+    let pool = pool_of(&many, 1);
+    one_row(&mut pool.get().unwrap());
+    let mut next = pool.get().unwrap();
+    assert_eq!(many.accepted(), 1, "the same connection");
+    assert_eq!(next.pending_notifications(), 0);
+    assert_eq!(next.next_notification(Duration::from_millis(50)).unwrap(), None);
+    drop(next);
+    pool.close();
+    many.finish();
 }
 
 #[test]
@@ -1780,7 +2137,9 @@ fn a_returned_connection_is_used_again_with_one_sign_in() {
 #[test]
 fn get_waits_at_most_the_checkout_timeout_and_says_so() {
     let many = Many::serving();
-    let pool = Pool::new(&many.config(), &options(), &PoolOptions { max_size: 1, checkout_timeout: Duration::from_millis(250), ..pool_options() }).unwrap();
+    // The first `get` has to sign in within this time too, and a busy machine can take hundreds of milliseconds for that.
+    let checkout_timeout = Duration::from_secs(2);
+    let pool = Pool::new(&many.config(), &options(), &PoolOptions { max_size: 1, checkout_timeout, ..pool_options() }).unwrap();
     let held = pool.get().unwrap();
     let start = Instant::now();
     let error = pool.get().unwrap_err();
@@ -1788,11 +2147,11 @@ fn get_waits_at_most_the_checkout_timeout_and_says_so() {
     match &error {
         PoolError::Timeout { waited, max_size } => {
             assert_eq!(*max_size, 1);
-            assert!(*waited >= Duration::from_millis(200), "waited {waited:?}");
+            assert!(*waited >= Duration::from_millis(1900), "waited {waited:?}");
         }
         other => panic!("wanted a timeout, got {other:?}"),
     }
-    assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(3), "took {took:?}");
+    assert!(took >= Duration::from_millis(1900) && took < Duration::from_secs(10), "took {took:?}");
     let text = error.to_string();
     assert!(text.contains("all 1 are in use") && text.contains("max_size"), "{text}");
     assert_eq!((pool.stats().open, many.accepted()), (1, 1), "a timeout opens nothing");
@@ -1963,15 +2322,18 @@ fn a_connection_past_its_lifetime_is_closed_when_it_is_returned() {
 #[test]
 fn an_idle_connection_past_its_lifetime_is_closed_and_replaced() {
     let many = Many::serving();
-    let life = PoolOptions { max_size: 2, max_lifetime: Some(Duration::from_secs(1)), max_idle_age: None, ..pool_options() };
+    let life = PoolOptions { max_size: 2, max_lifetime: Some(Duration::from_secs(4)), max_idle_age: None, ..pool_options() };
     let pool = Pool::new(&many.config(), &options(), &life).unwrap();
-    let first = pool.get().unwrap(); // opened at 0 ms
-    std::thread::sleep(Duration::from_millis(800));
-    let second = pool.get().unwrap(); // opened at 800 ms
+    // Each step has about 2 s to spare, since a sign-in can take hundreds of milliseconds on a busy machine.
+    let first = pool.get().unwrap();
+    let opened = Instant::now(); // the first is at least this old
+    std::thread::sleep(Duration::from_secs(2));
+    let second = pool.get().unwrap(); // at least 2 s younger
     drop(second);
     drop(first); // the older one is returned last, so it is the next to be handed out
     assert_eq!((pool.stats().idle, many.accepted()), (2, 2));
-    std::thread::sleep(Duration::from_millis(400)); // 1,200 ms: the first is past its lifetime, the second is 400 ms old
+    // At 4.2 s the first is past its lifetime, and the second is at most 2.2 s old.
+    std::thread::sleep((opened + Duration::from_millis(4200)).saturating_duration_since(Instant::now()));
     let mut db = pool.get().unwrap(); // held, so that returning it cannot hide a reuse of the old one
     one_row(&mut db);
     many.wait_ended(1);
@@ -2166,3 +2528,114 @@ mod copy_tests;
 // ---- statements kept between calls: beside the fake server too ----
 
 mod kept;
+
+// ---- cancelling a statement at its deadline: a server that takes a second connection ----
+
+mod cancel;
+
+// ---- transactions that run again ----
+
+mod retry_tests;
+
+#[test]
+fn vectors_check_dimensions_and_keep_finite_f32_values() {
+    use crate::{FromText, ToParam, Vector};
+
+    let vector = Vector::new(3, vec![1.0, -0.5, 2.25]).unwrap();
+    assert_eq!(vector.dimension(), 3);
+    assert_eq!(vector.as_slice(), &[1.0, -0.5, 2.25]);
+    assert_eq!(vector.to_param().as_deref(), Some("[1,-0.5,2.25]"));
+    assert_eq!(Vector::from_text("\t[ 1e0, -0.50, 2.25 ]\n").unwrap(), vector);
+
+    // Check bit-for-bit round trips, including the smallest subnormal and -0.
+    let values = [f32::MAX, f32::MIN, f32::from_bits(1), -0.0, 0.1];
+    let vector = Vector::new(5, values.to_vec()).unwrap();
+    let text = vector.to_param().unwrap();
+    let from_text = Vector::from_text(&text).unwrap();
+    for (&actual, &expected) in from_text.as_slice().iter().zip(values.iter()) {
+        assert_eq!(actual.to_bits(), expected.to_bits(), "{text}");
+    }
+
+    assert!(matches!(Vector::new(2, vec![1.0]), Err(Error::BadValue("vector has the wrong dimension"))));
+    assert!(Vector::new(0, vec![]).is_err());
+    let largest = Vector::new(16_000, vec![0.0; 16_000]).unwrap();
+    assert_eq!(Vector::from_text(&largest.to_param().unwrap()).unwrap().dimension(), 16_000);
+    assert!(Vector::new(16_001, vec![0.0; 16_001]).is_err());
+    let mut too_many = "[".to_string();
+    for _ in 0..16_000 { too_many.push_str("0,"); }
+    too_many.push_str("0]");
+    assert!(Vector::from_text(&too_many).is_err());
+
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(Vector::new(1, vec![value]).is_err());
+    }
+    for text in ["", "[]", "1,2", "[1,]", "[,1]", "[1,,2]", "[1 2]", "[[1]]", "[1] tail",
+                 "[NaN]", "[inf]", "[-Infinity]", "[1e39]", "[1e-9999]", "[1\0]", "[é]"] {
+        assert!(matches!(Vector::from_text(text), Err(Error::BadValue(_))), "{text:?}");
+    }
+}
+
+#[test]
+fn vector_rows_use_text_without_a_fixed_oid() {
+    use crate::{Row, Vector};
+
+    // The extension's OID is allocated per database, not fixed like int4's.
+    let row = Row::with_meta(
+        vec![Some(b"[1,0.25]".to_vec()), None, Some(b"[1,]".to_vec()), Some(vec![0xff]), Some(b"[1,2]".to_vec())],
+        vec![Format::Text, Format::Text, Format::Text, Format::Text, Format::Binary],
+        vec![30101, 30101, 30101, 30101, 30101],
+    );
+    assert_eq!(row.get_vector(0).unwrap(), Some(Vector::new(2, vec![1.0, 0.25]).unwrap()));
+    assert_eq!(row.get_vector(1).unwrap(), None);
+    assert!(matches!(row.get_vector(2), Err(Error::BadValue(_))));
+    assert_eq!(row.get_vector(3), Err(Error::BadValue("not UTF-8 text")));
+    assert_eq!(row.get_vector(4), Err(Error::BadValue("a binary vector is not supported")));
+    assert_eq!(row.get_vector(5), Err(Error::NoColumn(5)));
+}
+
+#[test]
+fn vector_nearest_queries_bind_values_and_read_scripted_answers() {
+    use crate::{ToParam, Vector, VectorDistance};
+
+    // With target [1,0] the three candidates are [2,0], [4,3], [1,0.25].
+    // Their L2 distances are 1, sqrt(18), 0.25; negative products -2, -4, -1;
+    // cosine distances 0, 1/5, and 1 - 4/sqrt(17). Script each top-two answer.
+    let cases = [
+        (VectorDistance::Euclidean, "<->", [("3", "[1,0.25]"), ("1", "[2,0]")]),
+        (VectorDistance::NegativeInnerProduct, "<#>", [("2", "[4,3]"), ("1", "[2,0]")]),
+        (VectorDistance::Cosine, "<=>", [("1", "[2,0]"), ("3", "[1,0.25]")]),
+    ];
+    let target = Vector::new(2, vec![1.0, 0.0]).unwrap();
+    let limit = 2i64;
+    let params: [&dyn ToParam; 2] = [&target, &limit];
+    let values: Vec<Option<String>> = params.iter().map(|value| value.to_param()).collect();
+    for (distance, expected_operator, answer) in cases {
+        let sql = format!("SELECT id, embedding FROM items ORDER BY embedding {} $1::vector LIMIT $2::bigint", distance.operator());
+        let frames = split_frames(&frontend::query(&sql, &values).unwrap());
+        let expected_sql = format!("\0SELECT id, embedding FROM items ORDER BY embedding {expected_operator} $1::vector LIMIT $2::bigint\0\0\0");
+        assert_eq!(frames[0], (b'P', expected_sql.as_bytes().to_vec()));
+        assert_eq!(frames[1], (b'B', b"\0\0\0\0\0\x02\0\0\0\x05[1,0]\0\0\0\x012\0\0".to_vec()));
+
+        let mut bytes = frame(b'1', &[]);
+        bytes.extend(frame(b'2', &[]));
+        bytes.extend(row_description(&[("id", 23), ("embedding", 30101)]));
+        for (id, embedding) in answer {
+            bytes.extend(data_row(&[Some(id.as_bytes()), Some(embedding.as_bytes())]));
+        }
+        bytes.extend(frame(b'C', b"SELECT 2\0"));
+        bytes.extend(ready(b'I'));
+        let mut exchange = Exchange::new(Limits { max_rows: 3, max_bytes: 4096 });
+        let outcome = feed(&mut exchange, decode_all(&bytes).unwrap()).unwrap();
+        let Outcome::Done(Ok(rows), TxStatus::Idle) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(rows.len(), 2);
+        for (row, (id, embedding)) in rows.iter().zip(answer.iter()) {
+            assert_eq!(row.get_i32(0).unwrap(), Some(id.parse::<i32>().unwrap()));
+            let expected = match *id {
+                "1" => [2.0, 0.0],
+                "2" => [4.0, 3.0],
+                _ => [1.0, 0.25],
+            };
+            assert_eq!(row.get_vector(1).unwrap().unwrap().as_slice(), &expected, "{embedding}");
+        }
+    }
+}

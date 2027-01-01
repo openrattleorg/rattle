@@ -395,6 +395,11 @@ fn definition_from_every_part_of_a_mixfix_application() {
     // shows the type, and likewise go to definition — both parts of `[[ k + k ]]`, and the `+` between
     assert_eq!(def("[[ k + k ]]", "[["), Some(brackets));
     assert_eq!(def("[[ k + k ]]", "]]"), Some(brackets));
+    let uses = a.references(&|s| *s == DefSite::ThisFile(brackets));
+    for part in ["[[", "]]"] {
+        assert!(uses.contains(&span(SRC, "[[ k + k ]]", part)));
+    }
+    assert!(!uses.contains(&brackets));
     assert_eq!(def("[[ k + k ]]", "+"), Some(span(SRC, "◌+◌ :", "◌+◌"))); // not the fixity line
     // the caret just past a name still counts as on it: right after the second `k`
     assert_eq!(
@@ -2156,6 +2161,9 @@ fn imports_resolve_across_files_in_the_editor() {
     );
     // the alias-qualified `N.two` leads to Data/Nat.antt; the module name in the import is a module
     let two = off(&src, "N.two))", "N.two");
+    let sites = a.definition(two);
+    let uses = a.references(&|s| sites.contains(s));
+    assert!(uses.contains(&span(&src, "N.two))", "N.two")));
     assert!(
         matches!(a.definition(two).as_slice(), [DefSite::OtherFile { path, .. }] if std::path::Path::new(path).ends_with("Data/Nat.antt"))
     );
@@ -3586,8 +3594,87 @@ fn an_analysis_names_the_imported_files_that_have_changed_on_disk() {
         1,
         "a text of the same size and modification time is named"
     );
+    // the text that was read, under a name with other capitals: where the file system ignores case it is found at the same path, and
+    // a new check would refuse it. So is a folder on the way
+    std::fs::write(&double, &was).unwrap();
+    assert_eq!(a.changed_files(), Vec::new());
+    for (held, other) in [("Nat/Double.antt", "Nat/Double.Antt"), ("Nat", "NAT")] {
+        let [held, other] = [held, other].map(|it| dir.join("src/Data").join(it));
+        std::fs::rename(&held, &other).unwrap();
+        assert_ne!(a.changed_files(), Vec::new(), "{}", other.display());
+        std::fs::rename(&other, &held).unwrap();
+        assert_eq!(a.changed_files(), Vec::new(), "{}", held.display());
+    }
     std::fs::remove_file(&double).unwrap();
     assert_eq!(a.changed_files().len(), 1, "a removed file is named");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The root file of a library is refused for its spelling. An analysis that got this refusal names the file once it is spelled right.
+#[test]
+fn an_analysis_names_a_root_file_whose_refused_spelling_was_mended() {
+    let dir = std::env::temp_dir().join(format!("antt-ide-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("antt-project.json"), r#"{"name": "p"}"#).unwrap();
+    let [other, held, path] = ["lib.antt", "Lib.antt", "A.antt"].map(|it| dir.join("src").join(it));
+    std::fs::write(&other, "mod A\n\nabbrev pub x : Type 1\nx = Type 0\n").unwrap();
+    let src = "from p use x\n\nabbrev y : Type 1\ny = x\n";
+    std::fs::write(&path, src).unwrap();
+    let analyzed = || {
+        let p = path.clone();
+        antt_terms::with_large_stack(move |stack| crate::ide::analyze_path(&p, src, stack, None))
+    };
+    let mut a = analyzed();
+    assert!(!a.diagnostics().is_empty(), "the file has another spelling");
+    assert_eq!(a.changed_files(), Vec::new(), "nothing has changed yet");
+    std::fs::rename(&other, &held).unwrap();
+    assert_ne!(
+        a.changed_files(),
+        Vec::new(),
+        "it has the right spelling now"
+    );
+    let again = analyzed();
+    assert!(again.diagnostics().is_empty(), "{:?}", again.diagnostics());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file whose folder is spelled otherwise on disk is refused. An analysis that got this refusal is out of date once the folder is spelled right.
+/// (Only a file system that ignores case finds the file under both spellings.)
+#[test]
+fn an_analysis_notes_the_spelling_of_the_folders_above_its_file() {
+    let dir = std::env::temp_dir().join(format!("antt-ide-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src/NAT")).unwrap();
+    std::fs::write(dir.join("antt-project.json"), r#"{"name": "p"}"#).unwrap();
+    std::fs::write(dir.join("src/Lib.antt"), "mod Nat\n").unwrap();
+    std::fs::write(dir.join("src/NAT/Lib.antt"), "mod One\n").unwrap();
+    let src = "abbrev x : Type 1\nx = Type 0\n";
+    std::fs::write(dir.join("src/NAT/One.antt"), src).unwrap();
+    let path = dir.join("src/Nat/One.antt");
+    if path.exists() {
+        let analyzed = || {
+            let p = path.clone();
+            antt_terms::with_large_stack(move |stack| {
+                crate::ide::analyze_path(&p, src, stack, None)
+            })
+        };
+        let mut a = analyzed();
+        let said = format!("{:?}", a.diagnostics());
+        assert!(
+            said.contains("is spelled with other capitals on disk"),
+            "the folder has another spelling: {said}"
+        );
+        assert_eq!(a.changed_files(), Vec::new(), "nothing has changed yet");
+        std::fs::rename(dir.join("src/NAT"), dir.join("src/Nat")).unwrap();
+        assert_ne!(
+            a.changed_files(),
+            Vec::new(),
+            "it has the right spelling now"
+        );
+        let again = analyzed();
+        assert!(again.diagnostics().is_empty(), "{:?}", again.diagnostics());
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3943,6 +4030,14 @@ fn what_does_not_parse_is_put_aside() {
         let goals: Vec<_> = a.goals().map(at).collect();
         let expected: Vec<_> = held.into_iter().chain(["?h"]).collect();
         assert_eq!(goals, expected, "{broken}");
+        let hints = a.goal_hints(Span::new(0, src.len()));
+        // A written probe remains a hole even if its contents do not parse.
+        // A placeholder introduced by recovery itself has no inlay.
+        let mut written = vec![(span(&src, "suc ?h", "?h"), "⊢ ℕ".to_owned())];
+        if let Some(probe) = held.filter(|text| text.starts_with("{!")) {
+            written.insert(0, (span(&src, broken, probe), "⊢ ℕ".to_owned()));
+        }
+        assert_eq!(hints, written, "{broken}");
     }
     // two lines that do not parse, each with its error
     let src = format!("{data}e : ℕ\ne = (\n\nf : ℕ\nf = ){later}");
@@ -6468,6 +6563,73 @@ fn a_full_arena_while_an_import_s_cache_file_loads_stops_the_analysis_with_one_d
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Where a step is refused and no name stands, the hover shows the type that the step was checked against. A part of the step keeps its own type, also one that
+/// ends where the step does.
+#[test]
+fn a_hover_at_a_refused_step_leaves_its_parts_their_own_types() {
+    let src = "data ℕ : Type 0 where\n  zero : ℕ\n  suc : ℕ → ℕ\n\ndata Color : Type 0 where\n  red : Color\n\nf : ℕ → ℕ\nf n = n\n\nwrong : Color\nwrong = f  (suc zero)\n";
+    let a = analyze(src);
+    let declared = |ctx, sub| a.hover(off(src, ctx, sub)).map(|h| h.declared);
+    assert_eq!(declared(" (suc zero)", " (").as_deref(), Some("⊢ Color"));
+    let part = declared(" (suc zero)", "(").expect("the part's type");
+    assert!(part.contains('ℕ') && !part.contains("Color"), "{part}");
+}
+
+/// The hover at a refused step is cut at the limit that its caller gives, and says so.
+#[test]
+fn a_hover_at_a_refused_step_keeps_to_the_limit_of_its_caller() {
+    let src = "data Color : Type 0 where\n  red : Color\n\nwrong : Color\nwrong = Type 0\n";
+    let hover = |limit| {
+        antt_terms::with_large_stack(move |stack| {
+            let room = crate::report::DATA_ROOM;
+            crate::ide::analyze_path_in(
+                super::scratch_path(),
+                src,
+                stack,
+                None,
+                antt_terms::syntax::ArenaCapacity::for_this_process(),
+                None,
+                Some(crate::report::WholeTypes { room, limit }),
+                Default::default(),
+            )
+            .hover(off(src, "= Type 0", "Type"))
+            .expect("a goal")
+        })
+    };
+    let (whole, limited) = (hover(None), hover(Some(6)));
+    assert_eq!(
+        (whole.declared.as_str(), whole.declared_cut),
+        ("⊢ Color", None)
+    );
+    // (`⊢` takes three bytes)
+    assert_eq!(limited.declared, "⊢ Co");
+    assert_eq!(limited.declared_cut, Some(antt_ide::Cut::Caller));
+}
+
+/// The hover at a refused step has no room for `use` lines, so it writes a name that is not in scope with its path.
+#[test]
+fn a_hover_at_a_refused_step_writes_whole_paths() {
+    let dir = std::env::temp_dir().join(format!("antt-ide-step-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("antt-project.json"), r#"{"name":"lib"}"#).unwrap();
+    std::fs::write(dir.join("src/Lib.antt"), "mod A\nmod B\n").unwrap();
+    std::fs::write(
+        dir.join("src/A.antt"),
+        "pub data T : Type 0 where\n  t : T\n",
+    )
+    .unwrap();
+    let path = dir.join("src/B.antt");
+    let src = "h : lib.A.T\nh = (λ x. x)  (Type 0)\n\nk : lib.A.T\nk = Type 0\n";
+    std::fs::write(&path, src).unwrap();
+    let a = antt_terms::with_large_stack(move |stack| {
+        crate::ide::analyze_path(&path, src, stack, None)
+    });
+    let shown = a.hover(off(src, "k = Type 0", "Type")).expect("a goal");
+    assert_eq!(shown.declared, "⊢ lib.A.T", "{:?}", a.diagnostics());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A hover shows a field's implicit arguments as a goal does. (A build with debug assertions also holds each
 /// hover's text to a fresh print of the same type.)
 #[test]
@@ -6924,4 +7086,88 @@ fn a_refused_recursion_keeps_its_types_beside_a_large_call() {
     let shut = src.replace("abbrev p :", "p :");
     let form = shut.replace(&format!("rw e ({large})"), "unfold p in e");
     assert_eq!(analyze(&form).caught(), []);
+}
+
+#[test]
+fn references_and_completion_distinguish_equal_names_in_separate_clauses() {
+    let src = "data ℕ : Type 0 where\n  zero : ℕ\n  suc : ℕ → ℕ\n\n\
+               f : ℕ → ℕ\nf α = suc α {- α -}\n\n\
+               g : ℕ → ℕ\ng α = suc ?todo\n\n\
+               h : ℕ → ℕ\nh α = α\n";
+    let a = analyze(src);
+    assert!(syntax_diagnostics(&a).is_empty());
+    let binder = DefSite::ThisFile(span(src, "f α", "α"));
+    assert_eq!(
+        a.references(&|site| site == &binder),
+        [span(src, "suc α", "α")]
+    );
+    let comment = off(src, "{- α", "α");
+    assert!(a.completions(comment).is_empty());
+    assert!(a.definition(comment).is_empty());
+    assert!(a.hover(comment).is_none());
+    assert!(a.hover(u32::MAX).is_none());
+
+    let goal = span(src, "?todo", "?todo");
+    let names = a.completions(goal.start);
+    assert_eq!(names.first(), Some(&("α".to_string(), TokenKind::Variable)));
+    assert_eq!(names.iter().filter(|(n, _)| n == "α").count(), 1);
+    let h = a.hover(goal.start).unwrap();
+    assert!(h.context.unwrap().contains("α : ℕ"));
+    assert_eq!(a.goal_hints(goal), [(goal, "⊢ ℕ".to_owned())]);
+    assert_eq!(h.declared, "⊢ ℕ");
+}
+
+#[test]
+fn completion_follows_the_end_of_a_comment() {
+    for (tail, inside) in [
+        ("-- typing", true),
+        ("-- typing\n", false),
+        ("{- typing -}", false),
+        ("{- unfinished {- nested -}", true),
+    ] {
+        let text = format!("f : Type 1\nf = Type 0 {tail}");
+        let names = analyze(&text).completions(text.len() as u32);
+        assert_eq!(names.is_empty(), inside, "{tail:?}");
+    }
+    let src = "data ℕ : Type 0 where\n  zero : ℕ\n\nf : ℕ → ℕ\nf n = {- n";
+    let a = analyze(src);
+    let end = src.len() as u32;
+    assert!(!a.names_at(end).is_empty());
+    assert!(a.completions(end).is_empty());
+}
+
+#[test]
+fn editing_a_unicode_term_preserves_character_boundaries() {
+    super::with_large_stack(|stack| {
+        let path = super::scratch_path();
+        for text in [
+            "α : (𝕀 → 𝕀)\nα = λ β. β {- 𝕀 {- α -} -}\n",
+            "f : Type 0\nf = {! λ α. ?β !}\n",
+            "data ℕ : Type 0 where\n  α : ℕ\n\nf : ℕ\nf = (α\n",
+        ] {
+            for end in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                let src = &text[..end];
+                let a = crate::ide::analyze_path(path, src, stack, None);
+                assert!(a.caught().is_empty(), "{src:?}");
+                let check = |s: Span| {
+                    assert!(
+                        src.get(s.start as usize..s.end as usize).is_some(),
+                        "{s:?} in {src:?}"
+                    )
+                };
+                for d in a.diagnostics() {
+                    check(d.span);
+                }
+                for t in a.tokens() {
+                    check(t.span);
+                    if let Some(h) = a.hover(t.span.start) {
+                        check(h.span);
+                    }
+                }
+                if let Some(h) = a.hover(end as u32) {
+                    check(h.span);
+                }
+            }
+        }
+    });
 }

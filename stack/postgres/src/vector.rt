@@ -1,0 +1,136 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Text parameters and results for pgvector's dense `vector` type.
+
+use crate::error::Error;
+use crate::message::Format;
+use crate::param::ToParam;
+use crate::row::Row;
+use crate::value::FromText;
+
+/// The limit of pgvector's dense vector type, not the limit of an index.
+const MAX_DIMENSION: usize = 16_000;
+
+/// A nonempty pgvector value with at most 16,000 finite `f32` elements.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vector(Vec<f32>);
+
+impl Vector {
+    /// Checks the elements against the dimension of the destination column.
+    pub fn new(dimension: usize, elements: Vec<f32>) -> Result<Self, Error> {
+        if elements.len() != dimension {
+            return Err(Error::BadValue("vector has the wrong dimension"));
+        }
+        Self::checked(elements)
+    }
+
+    /// Enforces the same element and size limits on both constructors.
+    fn checked(elements: Vec<f32>) -> Result<Self, Error> {
+        if elements.is_empty() || elements.len() > MAX_DIMENSION {
+            return Err(Error::BadValue("vector dimension is outside 1 to 16000"));
+        }
+        if elements.iter().any(|element| !element.is_finite()) {
+            return Err(Error::BadValue("vector elements must be finite"));
+        }
+        Ok(Self(elements))
+    }
+
+    /// The number of elements in the vector.
+    pub fn dimension(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The elements in order.
+    pub fn as_slice(&self) -> &[f32] {
+        &self.0
+    }
+}
+
+impl ToParam for Vector {
+    fn to_param(&self) -> Option<String> {
+        let mut text = "[".to_string();
+        for (index, element) in self.0.iter().enumerate() {
+            if index != 0 {
+                text.push(',');
+            }
+            text.push_str(&element.to_string());
+        }
+        text.push(']');
+        Some(text)
+    }
+}
+
+/// Removes ASCII whitespace from a vector or an individual element.
+fn trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}')
+}
+
+/// Reads one decimal element without silently turning a nonzero value into zero.
+fn element(text: &str) -> Result<f32, Error> {
+    let value = text.parse::<f32>().map_err(|_| Error::BadValue("not a vector element"))?;
+    if value == 0.0
+        && text.bytes().take_while(|byte| !matches!(byte, b'e' | b'E')).any(|byte| matches!(byte, b'1'..=b'9'))
+    {
+        return Err(Error::BadValue("vector element is out of range"));
+    }
+    Ok(value)
+}
+
+impl FromText for Vector {
+    fn from_text(text: &str) -> Result<Self, Error> {
+        let body = trim(text).strip_prefix('[').and_then(|text| text.strip_suffix(']'))
+            .ok_or(Error::BadValue("vector must be enclosed in brackets"))?;
+        let mut elements = Vec::new();
+        for part in body.split(',') {
+            if elements.len() == MAX_DIMENSION {
+                return Err(Error::BadValue("vector dimension is outside 1 to 16000"));
+            }
+            elements.push(element(trim(part))?);
+        }
+        Self::checked(elements)
+    }
+}
+
+impl Row {
+    /// Column `i` as a dense vector. SQL NULL is `None`; binary format is not read.
+    ///
+    /// The extension assigns its own type OID at installation. This getter
+    /// checks the text shape rather than looking for a fixed OID.
+    pub fn get_vector(&self, i: usize) -> Result<Option<Vector>, Error> {
+        match self.get(i)? {
+            None => Ok(None),
+            Some(bytes) => {
+                if self.format(i)? != Format::Text {
+                    return Err(Error::BadValue("a binary vector is not supported"));
+                }
+                let text = std::str::from_utf8(bytes).map_err(|_| Error::BadValue("not UTF-8 text"))?;
+                Vector::from_text(text).map(Some)
+            }
+        }
+    }
+}
+
+/// A pgvector ordering operator for nearest-neighbour SQL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorDistance {
+    /// Euclidean (L2) distance.
+    Euclidean,
+    /// The negative inner product, so the largest inner product sorts first.
+    NegativeInnerProduct,
+    /// One minus the cosine similarity.
+    Cosine,
+}
+
+impl VectorDistance {
+    /// The fixed SQL operator; bind the vector itself separately as a parameter.
+    pub fn operator(self) -> &'static str {
+        match self {
+            VectorDistance::Euclidean => "<->",
+            VectorDistance::NegativeInnerProduct => "<#>",
+            VectorDistance::Cosine => "<=>",
+        }
+    }
+}

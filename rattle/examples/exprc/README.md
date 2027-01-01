@@ -131,4 +131,4 @@ fn push_char(c: u8) -> Vec<u8>
 
 ## What is Trusted
 
-To believe the theorem, a reader needs to read `src/lib.rt`, `src/expr.rt` and `specs/Process.antt` . The command-line driver, which parses the input and writes the output file is proven memory-safe, but has no functional contracts. The [threat model](../../docs/THREAT_MODEL.md) lists what every Rattle proof trusts.
+To believe the theorem, a reader needs to read `src/lib.rt`, `src/expr.rt` and `specs/Process.antt`. The command-line driver, which parses the input and writes the output file, is proven memory-safe, but has no functional contracts. The [threat model](../../docs/THREAT_MODEL.md) lists what every Rattle proof trusts.

@@ -51,7 +51,7 @@ A borrow is passed as its address, with no copy. A struct's fields may be scalar
 
 ## AVX-512
 
-A function for `"x86-64-v4+vbmi2+vnni+vpopcntdq"` has to use `zmm` or `k` registers, or `WideNotation`, as [`avx512`](../../tests/programs/assembly/avx512) does. Its code runs if its crate and the program both name that `processor`. The verdict then holds only on such processors, with VBMI. The file neither checks nor records this, and elsewhere it may die by `SIGILL`, as a panic does. If neither names it, the reference runs, the verdict says so, and the `Claims` have to be `Unit`. If just one does, or the program has foreign code, there is no verdict.
+A function for `"x86-64-v4+vbmi2+vnni+vpopcntdq"` has to use `zmm` or `k` registers, or `WideNotation`, as [`avx512`](../../tests/programs/assembly/avx512) does. Its code runs if its crate and the program both name that `processor`. The verdict then holds only on such processors, with VBMI and IFMA. The file neither checks nor records this, and elsewhere it may die by `SIGILL`, as a panic does. If neither names it, the reference runs, the verdict says so, and the `Claims` have to be `Unit`. If just one does, or the program has foreign code, there is no verdict.
 
 ## The convention
 

@@ -336,3 +336,56 @@ fn entails_looks_at_the_atoms_a_recursion_looks_at() {
         }
     }
 }
+
+/// A chain of connectives whose two sides are the node before is a tree of 2⁶⁰ leaves and a term of 61 nodes: the readers of its
+/// syntax read each node once.
+#[test]
+fn a_shared_chain_is_read_once_a_node() {
+    let g = antt_terms::Globals::on(antt_terms::StackBudget::UNLIMITED);
+    let ts: &Terms = g.terms();
+    let symbol = ts.add(Tm::CofSym(antt_terms::syntax::DefId(7)));
+    let chain = |leaf: TmId| (0..60).fold(leaf, |t, _| ts.add(Tm::CofAnd(t, t)));
+    assert_eq!(
+        ts.symbols_alone(chain(symbol)),
+        Some(vec![antt_terms::syntax::DefId(7)])
+    );
+    assert!(ts.symbols_alone(chain(ts.add(Tm::CofBot))).is_none());
+    assert!(ts.ext_cof_closed(chain(ts.add(Tm::CofTop)), 0));
+    assert!(!ts.ext_cof_closed(chain(symbol), 0));
+}
+
+/// A level is checked once for each walk, however often it is an argument: a check reads each of its summands, so
+/// checking it at each place would take the product of the two counts (here 4·10¹⁰ reads).
+#[test]
+fn a_long_level_at_many_places_is_checked_once() {
+    use antt_terms::level::{Level, LevelParam};
+    use antt_terms::record::RecordSig;
+    use antt_terms::trust::TrustedAdmission;
+    const N: u32 = 200_000;
+    let grant = TrustedAdmission::granted_by_the_user;
+    let mut g = antt_terms::Globals::on(antt_terms::StackBudget::UNLIMITED);
+    let names = Vec::from_iter((0..N).map(|k| format!("u{k}")));
+    let lrefs = Vec::from_iter(names.iter().map(String::as_str));
+    let [ty0, ty1] = [0, 1].map(|n| g.terms().add(Tm::Type(g.terms().level(Level::constant(n)))));
+    let f = g.prepare_definition("f", &lrefs, ty1, ty0);
+    let id = f.id();
+    let ts = g.terms();
+    let summands = Vec::from_iter((0..N).map(|k| (LevelParam(k), 0)));
+    let long = ts.level(Level::from_summands(0, &summands).expect("small"));
+    let args = ts.level_args(&vec![long; N as usize]);
+    let field = ts.add(Tm::Def(id, args));
+    let sig = RecordSig {
+        name: "R".to_string(),
+        level_names: names.clone(),
+        level: Level::constant(1),
+        params: Vec::new(),
+        fields: vec![("x".to_string(), field)],
+    };
+    let record = antt_terms::globals::PreparedItem::Record(g.prepare_record(&sig));
+    let items = [antt_terms::globals::PreparedItem::Def(f), record];
+    let load = g.begin_checking(&[&items[0], &items[1]]);
+    let mut worker = load.worker(antt_terms::StackBudget::UNLIMITED);
+    for item in items {
+        worker.admit_trusted(grant(), item).expect("on trust");
+    }
+}

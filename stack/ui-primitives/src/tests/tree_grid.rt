@@ -1,0 +1,329 @@
+#![dialect(Rust)]
+
+use super::{attr, with_role};
+use crate::tree_grid::{Error, Focus, Reply, Row, TreeGrid};
+use crate::Key;
+use ui::a11y::{focus_order, tree, Role};
+use ui::element::{Element, Node};
+
+fn file(name: &str, size: &str, date: &str, inside: Vec<Row>) -> Row {
+    Row::new(name, vec![Element::text(name), Element::text(size), Element::text(date)], inside)
+}
+
+// Preorder: 0 Docs (1 Drafts (2 Letter), 3 Log), 4 Empty, 5 Licence.
+fn files() -> TreeGrid {
+    let folder = |name: &str, inside: Vec<Row>| file(name, "–", "2026-12-26", inside);
+    TreeGrid::new(&["Name", "Size", "Date modified"], vec![
+        folder("Docs", vec![
+            folder("Drafts", vec![file("Letter", "1 KB", "2026-12-25", Vec::new())]),
+            file("Log", "300 B", "2026-12-24", Vec::new()),
+        ]),
+        folder("Empty", Vec::new()),
+        file("Licence", "4 KB", "2026-12-23", Vec::new()),
+    ]).unwrap()
+}
+
+fn cell(row: usize, column: usize) -> Focus {
+    Focus::Cell { row, column }
+}
+
+fn go(focus: Focus) -> Reply {
+    Reply { focus: Some(focus), chose: None }
+}
+
+fn role(name: &str) -> Role {
+    Role::Other(name.to_string())
+}
+
+fn check_stop(grid: &TreeGrid) {
+    let shown = grid.view("Files").unwrap();
+    let stops = focus_order(&shown);
+    assert_eq!(stops.len(), 1);
+    let path = &stops[0];
+    let (row_path, column) = match grid.focused() {
+        Some(Focus::Cell { column, .. }) => (&path[..path.len() - 1], Some(column.to_string())),
+        Some(Focus::Row(_)) => (path.as_slice(), None),
+        None => {
+            assert!(path.is_empty());
+            return;
+        }
+    };
+    let expected = match grid.focused() {
+        Some(Focus::Row(row) | Focus::Cell { row, .. }) => row.to_string(),
+        None => unreachable!(),
+    };
+    assert_eq!(attr(&shown, &row_path.to_vec(), "data-row"), Some(expected));
+    assert_eq!(attr(&shown, path, "data-column"), column);
+}
+
+#[test]
+fn row_first_navigation_and_typeahead() {
+    let mut grid = files();
+    assert_eq!(grid.focused(), Some(Focus::Row(0)));
+    check_stop(&grid);
+    assert_eq!(grid.key(Key::Left), Reply::default());
+    assert_eq!(grid.key(Key::Down), go(Focus::Row(4)), "skips the closed descendants");
+    assert_eq!(grid.key(Key::Up), go(Focus::Row(0)));
+    assert_eq!(grid.key(Key::Up), go(Focus::Row(0)), "stops at the top");
+    assert_eq!(grid.key(Key::End), go(Focus::Row(5)));
+    assert_eq!(grid.key(Key::Down), go(Focus::Row(5)), "stops at the bottom");
+    assert_eq!(grid.key(Key::Char('L')), go(Focus::Row(5)), "hidden matching names are skipped");
+    assert_eq!(grid.key(Key::Char('z')), Reply::default());
+    assert_eq!(grid.key(Key::Home), go(Focus::Row(0)));
+    assert_eq!(grid.key(Key::Right), Reply::default(), "opens and keeps focus");
+    assert_eq!(grid.visible(), [0, 1, 3, 4, 5]);
+    assert_eq!(grid.key(Key::Right), go(cell(0, 0)), "on an open row it enters its cells");
+    assert_eq!(grid.key(Key::Left), go(Focus::Row(0)));
+    assert_eq!(grid.key(Key::Down), go(Focus::Row(1)));
+    assert_eq!(grid.key(Key::Left), go(Focus::Row(0)), "on a closed child it goes to the parent");
+    grid.toggle(1);
+    grid.key(Key::End);
+    assert_eq!(grid.key(Key::Char('l')), go(Focus::Row(2)), "wraps to the visible letter");
+    assert_eq!(grid.key(Key::Char('l')), go(Focus::Row(3)));
+    assert_eq!(grid.key(Key::Left), go(Focus::Row(0)), "on a leaf it goes to the parent");
+    assert_eq!(grid.key(Key::Left), Reply::default(), "closes and keeps focus");
+    assert_eq!(grid.visible(), [0, 4, 5]);
+    grid.key(Key::Down);
+    assert_eq!(grid.key(Key::Right), go(cell(4, 0)), "the empty folder has no expandable children");
+    check_stop(&grid);
+}
+
+#[test]
+fn cell_navigation_keeps_column_and_tab_returns_to_row() {
+    let mut grid = files();
+    grid.toggle(0);
+    grid.key(Key::Right);
+    assert_eq!(grid.key(Key::Left), go(Focus::Row(0)));
+    assert_eq!(grid.key(Key::Right), go(cell(0, 0)));
+    assert_eq!(grid.key(Key::Right), go(cell(0, 1)));
+    assert_eq!(grid.key(Key::Down), go(cell(1, 1)), "same column below");
+    assert_eq!(grid.key(Key::Down), go(cell(3, 1)), "same column past a hidden row");
+    assert_eq!(grid.key(Key::Up), go(cell(1, 1)), "same column above");
+    assert_eq!(grid.key(Key::End), go(cell(1, 2)));
+    assert_eq!(grid.key(Key::Right), Reply::default(), "stops at the last cell");
+    assert_eq!(grid.key(Key::Left), go(cell(1, 1)));
+    assert_eq!(grid.key(Key::Home), go(cell(1, 0)));
+    assert_eq!(grid.key(Key::Char('l')), Reply::default(), "typeahead belongs to the rows");
+    assert_eq!(grid.key(Key::Tab), Reply::default());
+    assert_eq!(grid.key(Key::BackTab), Reply::default());
+    check_stop(&grid);
+    grid.leave();
+    assert_eq!(grid.focused(), Some(Focus::Row(1)));
+    check_stop(&grid);
+}
+
+#[test]
+fn closing_repairs_focus_and_keeps_selection() {
+    let mut grid = files();
+    assert_eq!(grid.key(Key::Space).chose, Some(0));
+    assert_eq!(grid.key(Key::Enter).chose, Some(0));
+    assert_eq!(grid.click(cell(2, 1)), Reply::default(), "hidden cells cannot take focus");
+    assert_eq!(grid.toggle(1), Reply::default(), "hidden parents cannot be toggled by a pointer");
+    assert!(!grid.is_open(1));
+    grid.toggle(0);
+    grid.toggle(1);
+    grid.click(cell(2, 1));
+    assert_eq!(grid.key(Key::Enter).chose, Some(2));
+    assert_eq!(grid.key(Key::Space).chose, Some(2));
+    assert_eq!(grid.toggle(0), go(Focus::Row(0)), "focus was two levels inside");
+    assert_eq!(grid.chosen(), Some(2));
+    check_stop(&grid);
+    grid.toggle(0);
+    assert!(grid.is_open(1), "the inner folder's state is kept");
+    assert_eq!(grid.key(Key::Right), go(cell(0, 0)));
+    assert_eq!(grid.toggle(0), go(Focus::Row(0)), "focus was in the closing row's own cell");
+    grid.toggle(0);
+    grid.key(Key::End);
+    assert_eq!(grid.toggle(0), Reply::default(), "focus was elsewhere");
+    assert_eq!(grid.focused(), Some(Focus::Row(5)));
+    assert_eq!(grid.click(cell(5, 9)), Reply::default());
+    assert_eq!(grid.toggle(4), Reply::default(), "an empty folder is a leaf");
+    check_stop(&grid);
+}
+
+#[test]
+fn roles_names_states_and_stable_positions() {
+    let mut grid = files();
+    let before = grid.view("Files").unwrap();
+    let accessibility = tree(&before);
+    assert_eq!(accessibility.role, role("treegrid"));
+    assert_eq!(accessibility.name, "Files");
+    assert_eq!(attr(&before, &Vec::new(), "aria-rowcount").as_deref(), Some("7"));
+    let headers = with_role(&before, Role::ColumnHeader);
+    let labels: Vec<&str> = headers.iter().map(|header| header.name.as_str()).collect();
+    assert_eq!(labels, ["Name", "Size", "Date modified"]);
+    let rows = with_role(&before, Role::Row);
+    assert_eq!(rows.len(), 4, "header plus three visible rows");
+    assert_eq!(rows[1].states.expanded, Some(false));
+    assert_eq!(rows[2].states.expanded, None, "empty folder");
+    assert_eq!(rows[3].states.expanded, None, "leaf");
+    assert_eq!(attr(&before, &rows[3].path, "aria-rowindex").as_deref(), Some("7"));
+    grid.toggle(0);
+    grid.toggle(1);
+    grid.click(cell(2, 1));
+    let after = grid.view("Files").unwrap();
+    let rows = with_role(&after, Role::Row);
+    assert_eq!(rows.len(), 7);
+    let names = ["Docs", "Drafts", "Letter", "Log", "Empty", "Licence"];
+    let levels = ["1", "2", "3", "2", "1", "1"];
+    let positions = ["1", "1", "1", "2", "2", "3"];
+    let sizes = ["3", "2", "1", "2", "3", "3"];
+    for (id, row) in rows.iter().skip(1).enumerate() {
+        assert_eq!(row.name, names[id]);
+        assert_eq!(row.states.expanded, (id < 2).then_some(true));
+        assert_eq!(row.states.selected, Some(id == 2));
+        assert_eq!(attr(&after, &row.path, "data-row"), Some(id.to_string()));
+        assert_eq!(attr(&after, &row.path, "aria-rowindex"), Some((id + 2).to_string()));
+        assert_eq!(attr(&after, &row.path, "aria-level").as_deref(), Some(levels[id]));
+        assert_eq!(attr(&after, &row.path, "aria-posinset").as_deref(), Some(positions[id]));
+        assert_eq!(attr(&after, &row.path, "aria-setsize").as_deref(), Some(sizes[id]));
+        assert_eq!(row.children.len(), 3);
+        assert_eq!(row.children[0].role, role("rowheader"));
+        assert_eq!(row.children[0].name, names[id]);
+        assert_eq!(row.children[1].role, role("gridcell"));
+        assert_eq!(row.children[2].role, role("gridcell"));
+    }
+    assert_eq!(rows[3].children[1].name, "1 KB");
+    assert_eq!(rows[3].children[2].name, "2026-12-25");
+    check_stop(&grid);
+}
+
+#[test]
+fn empty_and_mismatched_grids() {
+    for columns in [&["Name"][..], &[][..]] {
+        let mut empty = TreeGrid::new(columns, Vec::new()).unwrap();
+        assert_eq!(empty.key(Key::Right), Reply::default());
+        assert_eq!(empty.click(cell(0, 0)), Reply::default());
+        assert_eq!(empty.toggle(0), Reply::default());
+        assert_eq!(empty.chosen(), None);
+        empty.leave();
+        check_stop(&empty);
+    }
+    let mut one = TreeGrid::new(&["Name"], vec![
+        Row::new("File", vec![Element::text("File")], Vec::new()),
+    ]).unwrap();
+    assert_eq!(one.key(Key::Right), go(cell(0, 0)));
+    assert_eq!(one.key(Key::Right), Reply::default());
+    assert_eq!(one.key(Key::End), go(cell(0, 0)));
+    check_stop(&one);
+    assert_eq!(one.key(Key::Left), go(Focus::Row(0)));
+    check_stop(&one);
+    let empty_row = || Row::new("Broken", Vec::new(), Vec::new());
+    assert_eq!(TreeGrid::new(&[], vec![empty_row()]), Err(Error::NoColumns));
+    assert_eq!(TreeGrid::new(&["Name"], vec![empty_row()]), Err(Error::CellCount { row: 0, expected: 1, actual: 0 }));
+    let too_many = file("Extra", "4 KB", "2026-12-24", Vec::new());
+    let root = Row::new("Folder", vec![Element::text("Folder")], vec![too_many]);
+    assert_eq!(TreeGrid::new(&["Name"], vec![root]), Err(Error::CellCount { row: 1, expected: 1, actual: 3 }));
+}
+
+#[test]
+fn element_content_keeps_names_but_not_extra_stops() {
+    let link = Node::new("a").unwrap().attr("href", "#letter").unwrap().attr("tabindex", "3").unwrap()
+        .child(Element::text("Letter")).unwrap();
+    let button = Node::new("button").unwrap().child(Element::text("Preview")).unwrap();
+    let size = Node::new("span").unwrap().child(Element::text("1 KB")).unwrap()
+        .child(Element::node(button)).unwrap();
+    let mut grid = TreeGrid::new(&["Name", "Size"], vec![
+        Row::new("Letter", vec![Element::node(link), Element::node(size)], Vec::new()),
+    ]).unwrap();
+    let shown = grid.view("Files").unwrap();
+    let links = with_role(&shown, Role::Link);
+    assert_eq!(links[0].name, "Letter");
+    assert_eq!(attr(&shown, &links[0].path, "href").as_deref(), Some("#letter"));
+    assert_eq!(attr(&shown, &links[0].path, "tabindex").as_deref(), Some("-1"));
+    let buttons = with_role(&shown, Role::Button);
+    assert_eq!(buttons[0].name, "Preview");
+    assert_eq!(attr(&shown, &buttons[0].path, "tabindex").as_deref(), Some("-1"));
+    check_stop(&grid);
+    grid.key(Key::Right);
+    check_stop(&grid);
+    grid.key(Key::Right);
+    check_stop(&grid);
+}
+
+#[test]
+fn only_editable_cell_content_gets_an_added_tabindex() {
+    let parts = [("note", "true", true), ("plain", "Plaintext-Only", true), ("bare", "", true),
+        ("fixed", "False", false), ("invalid", "maybe", false)];
+    let mut content = Node::new("span").unwrap();
+    for (id, value, _) in parts {
+        let part = Node::new("i").unwrap().attr("id", id).unwrap().attr("contenteditable", value).unwrap();
+        content = content.child(Element::node(part)).unwrap();
+    }
+    let grid = TreeGrid::new(&["Name"], vec![Row::new("Letter", vec![Element::node(content)], Vec::new())]).unwrap();
+    let html = ui::render::render_to_string(&grid.view("Files").unwrap());
+    for (id, value, editable) in parts {
+        let tab = if editable { " tabindex=\"-1\"" } else { "" };
+        assert!(html.contains(&format!("<i id=\"{id}\" contenteditable=\"{value}\"{tab}>")), "{html}");
+    }
+}
+
+pub(super) fn horizontal_keys_follow_reading_direction(on: Key, back: Key) {
+    let mut grid = files();
+    grid.key(on);
+    assert!(grid.is_open(0));
+    assert_eq!(grid.key(on), go(cell(0, 0)));
+    assert_eq!(grid.key(on), go(cell(0, 1)));
+    assert_eq!(grid.key(back), go(cell(0, 0)));
+    assert_eq!(grid.key(back), go(Focus::Row(0)));
+    grid.key(back);
+    assert!(!grid.is_open(0));
+    check_stop(&grid);
+}
+
+#[test]
+fn random_walk_keeps_the_tab_stop_and_row_metadata() {
+    let mut grid = files();
+    let keys = [
+        Key::Up, Key::Down, Key::Left, Key::Right, Key::Home, Key::End,
+        Key::Char('l'), Key::Char('d'), Key::Enter, Key::Space, Key::Tab, Key::BackTab,
+    ];
+    let mut state = 1748u32;
+    for _ in 0..384 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let action = ((state >> 16) as usize) % (keys.len() + 3);
+        match keys.get(action) {
+            Some(&key) => { grid.key(key); }
+            None if action == keys.len() => grid.leave(),
+            None if action == keys.len() + 1 => { grid.toggle(((state >> 8) as usize) % 6); }
+            None => { grid.click(cell(((state >> 8) as usize) % 6, (state as usize) % 3)); }
+        }
+        check_stop(&grid);
+        let shown = grid.view("Files").unwrap();
+        let rows = with_role(&shown, Role::Row);
+        let ids: Vec<usize> = rows.iter().skip(1).map(|row| {
+            attr(&shown, &row.path, "data-row").unwrap().parse().unwrap()
+        }).collect();
+        let mut expected = vec![0];
+        if grid.is_open(0) {
+            expected.push(1);
+            if grid.is_open(1) { expected.push(2); }
+            expected.push(3);
+        }
+        expected.extend([4, 5]);
+        assert_eq!(ids, expected);
+        let places = [("1", "1", "3"), ("2", "1", "2"), ("3", "1", "1"), ("2", "2", "2"), ("1", "2", "3"), ("1", "3", "3")];
+        for (row, &id) in rows.iter().skip(1).zip(&ids) {
+            let (level, pos, size) = places[id];
+            assert_eq!(attr(&shown, &row.path, "aria-level").as_deref(), Some(level));
+            assert_eq!(attr(&shown, &row.path, "aria-posinset").as_deref(), Some(pos));
+            assert_eq!(attr(&shown, &row.path, "aria-setsize").as_deref(), Some(size));
+            assert_eq!(row.states.selected, Some(grid.chosen() == Some(id)));
+        }
+    }
+}
+
+#[test]
+fn disclosure_cells_need_an_authored_summary_to_preserve_one_tab_stop() {
+    let cell = Element::node(Node::new("details").unwrap());
+    let rows = vec![Row::new("File", vec![cell], Vec::new())];
+    assert_eq!(TreeGrid::new(&["Name"], rows), Err(Error::CellContent { row: 0, column: 0 }));
+
+    let summary = Node::new("summary").unwrap().child(Element::text("File")).unwrap();
+    let details = Node::new("details").unwrap().child(Element::node(summary)).unwrap();
+    let rows = vec![Row::new("File", vec![Element::node(details)], Vec::new())];
+    let grid = TreeGrid::new(&["Name"], rows).unwrap();
+    check_stop(&grid);
+    let html = ui::render::render_to_string(&grid.view("Files").unwrap());
+    assert!(html.contains("<summary tabindex=\"-1\">File</summary>"));
+}

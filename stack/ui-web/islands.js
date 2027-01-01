@@ -42,8 +42,8 @@ function load(url) {
 }
 
 // The page's HTML says which file is fetched and which export is called, so
-// both have a fixed shape. They are the rules of `is_source` in src/lazy.rs and
-// `is_name` in ui/src/island.rs.
+// both have a fixed shape. They are the rules of `is_source` in src/lazy.rt and
+// `is_name` in ui/src/island.rt.
 const isName = name => /^[a-z][a-z0-9_]*$/.test(name);
 const isSource = source => /^[A-Za-z0-9._~\/-]*\.wasm$/.test(source) &&
     source.split("/").every(part => part !== "" && part !== "..");

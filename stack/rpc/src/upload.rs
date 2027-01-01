@@ -199,7 +199,7 @@ pub(crate) fn answer(call: &Call, checks: &[Check], state: &Arc<State>, uploads:
         };
         let started = match (uploads.run)(&args) {
             Ok(started) => started,
-            Err(m) => return Response::text(400, &format!("bad arguments: {}", m.0)),
+            Err(m) => return Response::text(400, &format!("bad arguments: {}", m.why)),
         };
         let id = match uploads.new_id() {
             Ok(id) => id,
@@ -222,7 +222,10 @@ pub(crate) fn answer(call: &Call, checks: &[Check], state: &Arc<State>, uploads:
         }
         let (sender, parts) = sync_channel(1);
         let upload = Upload { parts, held: Vec::new(), at: 0, ended: false, state: state.clone() };
-        let body = std::thread::spawn(move || started(upload));
+        // Not `thread::spawn`: when the system has no thread to give, that ends the server.
+        let Ok(body) = std::thread::Builder::new().spawn(move || started(upload)) else {
+            return Response::text(503, "no thread for the upload");
+        };
         open.insert(id.clone(), Arc::new(Mutex::new(Open { parts: sender, received: 0, body: Some(body), touched: Instant::now(), in_flight: false })));
         return answer_with(cx, "ok", Value::String(id));
     }
@@ -319,7 +322,7 @@ pub fn send<T: Wire, E: Wire>(
         }
         crate::read_answer(Format::Json, &reply.body)
     };
-    let id = String::from_value(&answer(post(json, Format::Json.encode(&Value::Array(args)), &[(FIELD, "start")])?)?).map_err(|m| Error::Malformed(m.0))?;
+    let id = String::from_value(&answer(post(json, Format::Json.encode(&Value::Array(args)), &[(FIELD, "start")])?)?).map_err(|m| Error::Malformed(m.why))?;
     let mut sent = 0u64;
     let mut part = Vec::with_capacity(PART);
     loop {
@@ -334,7 +337,7 @@ pub fn send<T: Wire, E: Wire>(
         if reply.status == 409 && reply.body == b"the upload has ended" {
             break;
         }
-        sent = u64::from_value(&answer(reply)?).map_err(|m| Error::Malformed(m.0))?;
+        sent = u64::from_value(&answer(reply)?).map_err(|m| Error::Malformed(m.why))?;
         progress(sent);
     }
     let reply = post(BYTES, Vec::new(), &[(FIELD, &id), (END, &sent.to_string())])?;

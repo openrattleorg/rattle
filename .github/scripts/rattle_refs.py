@@ -30,6 +30,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import subjects
+
 ROOT = Path(__file__).resolve().parents[2]
 FOLDERS = ("rattle/", "x86-model/", "win-model/", "ptx-model/", "arm64-model/")
 
@@ -246,7 +248,9 @@ def checkout(root=ROOT):
 
 
 def main():
-    found = problems(checkout())
+    tree = checkout()
+    subjects.some("rattle-refs", "tracked BUILD.bazel files below rattle/", [f for f in tree.files if f.startswith("rattle/") and posixpath.basename(f) == "BUILD.bazel"])
+    found = problems(tree)
     for p in found:
         print(p)
     if found:

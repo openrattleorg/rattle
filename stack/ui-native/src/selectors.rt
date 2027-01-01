@@ -1,0 +1,350 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use crate::sheet::boundary;
+use crate::style::space as css_space;
+use std::borrow::Cow;
+use ui::element::Node;
+
+/// A selector's compound steps and cascade specificity.
+pub(super) struct Selector {
+    pub(super) parts: Vec<Compound>,
+    pub(super) specificity: [usize; 3],
+}
+
+/// Tests for one element and its relation to the preceding step.
+pub(super) struct Compound {
+    pub(super) child: bool,
+    tests: Vec<Test>,
+}
+
+/// An individual condition in a compound selector.
+enum Test {
+    Tag(String),
+    Id(String),
+    Class(String),
+    Attr(String, Option<(String, String, bool)>),
+    First,
+    Last,
+    Inactive,
+}
+
+/// The unconsumed part of a selector.
+struct Cursor<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Cursor<'a> {
+    /// Returns the next character without consuming it.
+    fn peek(&self) -> Option<char> {
+        self.rest.chars().next()
+    }
+
+    /// Consumes the next character, if any.
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        Some(c)
+    }
+
+    /// Consumes the prefix if it appears at the cursor.
+    fn eat(&mut self, prefix: &str) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(prefix) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Skips whitespace and comments and reports whether there was whitespace.
+    fn gap(&mut self) -> bool {
+        let mut spaced = false;
+        loop {
+            if self.peek().is_some_and(css_space) {
+                spaced = true;
+                self.next();
+            } else if self.eat("/*") {
+                self.rest = self.rest.split_once("*/").map_or("", |pair: (&str, &str)| pair.1);
+            } else {
+                return spaced;
+            }
+        }
+    }
+
+    /// Reads a CSS escape after the backslash.
+    fn escape(&mut self) -> Option<char> {
+        let mut code = 0;
+        for count in 0..6 {
+            let Some(digit) = self.peek().and_then(|c: char| c.to_digit(16)) else {
+                if count == 0 {
+                    return self.next().filter(|c: &char| !matches!(c, '\n' | '\r' | '\x0c'));
+                }
+                break;
+            };
+            self.next();
+            code = code * 16 + digit;
+        }
+        if self.eat("\r") {
+            self.eat("\n");
+        } else if self.peek().is_some_and(css_space) {
+            self.next();
+        }
+        Some(char::from_u32(code).filter(|c: &char| *c != '\0').unwrap_or('\u{fffd}'))
+    }
+
+    /// Reads a CSS identifier.
+    fn ident(&mut self) -> Option<String> {
+        if self.rest.starts_with("-->") { return None; }
+        let mut name = String::new();
+        if self.eat("-") {
+            name.push('-');
+        }
+        let first = self.peek()?;
+        if !(name_start(first) || first == '\\' || (name == "-" && first == '-')) {
+            return None;
+        }
+        while let Some(c) = self.peek() {
+            if c == '\\' {
+                self.next();
+                name.push(self.escape()?);
+            } else if name_start(c) || c == '-' || c.is_ascii_digit() {
+                name.push(c);
+                self.next();
+            } else {
+                break;
+            }
+        }
+        Some(name)
+    }
+
+    /// Reads an attribute test after its opening bracket.
+    fn attr(&mut self) -> Option<Test> {
+        self.gap();
+        let name = self.ident()?.to_ascii_lowercase();
+        self.gap();
+        if self.eat("]") {
+            return Some(Test::Attr(name, None));
+        }
+        let operator = ["=", "~=", "|=", "^=", "$=", "*="].into_iter()
+            .find(|op: &&str| self.eat(op))?;
+        self.gap();
+        let value = if matches!(self.peek(), Some('\'' | '"')) {
+            let quote = self.next()?;
+            let mut text = String::new();
+            loop {
+                match self.next()? {
+                    c if c == quote => break,
+                    '\n' | '\r' | '\x0c' => return None,
+                    '\\' => text.push(self.escape()?),
+                    c => text.push(c),
+                }
+            }
+            text
+        } else {
+            self.ident()?
+        };
+        self.gap();
+        let insensitive = match self.peek() {
+            Some('i' | 'I') => { self.next(); true }
+            // Pinned Chrome discards a rule with this modifier.
+            Some('s' | 'S') => return None,
+            _ => false,
+        };
+        self.gap();
+        self.eat("]").then_some(Test::Attr(name, Some((operator.into(), value, insensitive))))
+    }
+}
+
+/// Recognizes an unescaped CSS name-start character.
+fn name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+}
+
+impl Selector {
+    /// Reads one supported selector.
+    fn parse(text: &str) -> Option<Self> {
+        // CSS preprocessing replaces literal NUL before tokenization.
+        if text.contains('\0') { return None; }
+        let mut cursor = Cursor { rest: text };
+        cursor.gap();
+        let mut specificity = [0; 3];
+        let mut parts = Vec::new();
+        let mut child = false;
+        loop {
+            let universal = cursor.eat("*");
+            let mut tests = Vec::new();
+            if !universal && !matches!(cursor.peek(), Some('.' | '#' | '[' | ':')) {
+                let tag = cursor.ident()?;
+                if matches!(tag.to_ascii_lowercase().as_str(), "html" | "head" | "body" | "style") { return None; }
+                tests.push(Test::Tag(tag));
+                specificity[2] += 1;
+            }
+            loop {
+                while cursor.eat("/*") {
+                    cursor.rest = cursor.rest.split_once("*/")?.1;
+                }
+                let (test, column) = match cursor.peek() {
+                    Some('#') => { cursor.next(); (Test::Id(cursor.ident()?), 0) }
+                    Some('.') => { cursor.next(); (Test::Class(cursor.ident()?), 1) }
+                    Some('[') => { cursor.next(); (cursor.attr()?, 1) }
+                    Some(':') => {
+                        cursor.next();
+                        let test = match cursor.ident()?.to_ascii_lowercase().as_str() {
+                            "first-child" => Test::First,
+                            "last-child" => Test::Last,
+                            "hover" | "focus" | "active" | "disabled" => Test::Inactive,
+                            _ => return None,
+                        };
+                        (test, 1)
+                    }
+                    _ => break,
+                };
+                specificity[column] += 1;
+                tests.push(test);
+            }
+            if (!universal && tests.is_empty()) || parts.len() == 32 {
+                return None;
+            }
+            // The leftmost compound can address an omitted document wrapper
+            // unless a test anchors it to the supplied tree or never matches.
+            if parts.is_empty() && tests.iter().all(|test: &Test| matches!(test, Test::First | Test::Last)) {
+                return None;
+            }
+            parts.push(Compound { child, tests });
+            let spaced = cursor.gap();
+            if cursor.rest.is_empty() {
+                return Some(Self { parts, specificity });
+            }
+            child = cursor.eat(">");
+            if !spaced && !child {
+                return None;
+            }
+            cursor.gap();
+        }
+    }
+}
+
+/// Reads the comma-separated selectors of a rule.
+pub(super) fn list(mut text: &str) -> Option<Vec<Selector>> {
+    let mut selectors = Vec::new();
+    loop {
+        let end = boundary(text, ",");
+        selectors.push(Selector::parse(&text[..end])?);
+        if end == text.len() {
+            return Some(selectors);
+        }
+        text = &text[end + 1..];
+    }
+}
+
+/// Applies an attribute selector operator to two values.
+fn attr_matches(actual: &str, op: &str, want: &str) -> bool {
+    match op {
+        "=" => actual == want,
+        "~=" => !want.is_empty() && actual.split(css_space).any(|word: &str| word == want),
+        "|=" => actual == want || actual.strip_prefix(want).is_some_and(|tail: &str| tail.starts_with('-')),
+        "^=" => !want.is_empty() && actual.starts_with(want),
+        "$=" => !want.is_empty() && actual.ends_with(want),
+        "*=" => !want.is_empty() && actual.contains(want),
+        _ => false,
+    }
+}
+
+/// Reads the value Chrome sees after parsing the renderer's HTML. The inner option is `None` without the
+/// attribute, the outer one once the budget is spent: 64 bytes to read or compare count as one step.
+fn attr<'a>(node: &'a Node, name: &str, want: usize, budget: &mut usize) -> Option<Option<Cow<'a, str>>> {
+    let mut bytes = want;
+    for (key, value) in node.attrs() {
+        bytes += 1 + name.len();
+        if key.eq_ignore_ascii_case(name) {
+            *budget = budget.checked_sub((bytes + value.len()) / 64)?;
+            // ui::render::escape_attr replaces NUL. Its character references
+            // for other escaped characters decode back to the original value.
+            return Some(Some(if value.contains('\0') {
+                Cow::Owned(value.replace('\0', "\u{fffd}"))
+            } else {
+                Cow::Borrowed(value.as_str())
+            }));
+        }
+    }
+    *budget = budget.checked_sub(bytes / 64)?;
+    Some(None)
+}
+
+impl Compound {
+    /// Checks every test in the compound on the same element.
+    pub(super) fn matches(&self, node: &Node, first: bool, last: bool, budget: &mut usize) -> Option<bool> {
+        *budget = budget.checked_sub(1)?;
+        for test in &self.tests {
+            *budget = budget.checked_sub(1)?;
+            let matched = match test {
+                Test::Tag(tag) => node.tag().eq_ignore_ascii_case(tag),
+                Test::Id(id) => attr(node, "id", id.len(), budget)?.as_deref() == Some(id.as_str()),
+                Test::Class(class) => attr(node, "class", class.len(), budget)?.as_deref().is_some_and(|classes: &str| {
+                    classes.split(css_space).any(|word: &str| word == class)
+                }),
+                Test::Attr(name, condition) => {
+                    let default_insensitive = html_insensitive(name);
+                    let length = condition.as_ref().map_or(0, |(_, want, _)| want.len());
+                    attr(node, name, length, budget)?.as_deref().is_some_and(|value: &str| match condition {
+                        None => true,
+                        Some((op, want, insensitive)) if *insensitive || default_insensitive => {
+                            attr_matches(&value.to_ascii_lowercase(), op, &want.to_ascii_lowercase())
+                        }
+                        Some((op, want, _)) => attr_matches(value, op, want),
+                    })
+                }
+                Test::First => first,
+                Test::Last => last,
+                Test::Inactive => false,
+            };
+            if !matched {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
+// HTML's ASCII-insensitive selector attributes.
+/// Recognizes attributes whose HTML selector values ignore ASCII case by default.
+fn html_insensitive(name: &str) -> bool {
+    matches!(name, "accept" | "accept-charset" | "align" | "alink" | "axis" | "bgcolor" | "charset"
+        | "checked" | "clear" | "codetype" | "color" | "compact" | "declare" | "defer" | "dir"
+        | "direction" | "disabled" | "enctype" | "face" | "frame" | "hreflang" | "http-equiv"
+        | "lang" | "language" | "link" | "media" | "method" | "multiple" | "nohref" | "noresize"
+        | "noshade" | "nowrap" | "readonly" | "rel" | "rev" | "rules" | "scope" | "scrolling"
+        | "selected" | "shape" | "target" | "text" | "type" | "valign" | "valuetype" | "vlink")
+}
+
+/// An element and its positions among its element siblings.
+#[derive(Clone, Copy)]
+pub(crate) struct Visit<'a> {
+    pub(crate) node: &'a Node,
+    pub(crate) first: bool,
+    pub(crate) last: bool,
+}
+
+impl Selector {
+    /// Checks a selector against the element and its ancestors.
+    pub(super) fn matches(&self, ancestors: &[Visit<'_>], node: Visit<'_>, budget: &mut usize) -> Option<bool> {
+        self.at(self.parts.len() - 1, ancestors, node, budget)
+    }
+
+    /// Matches one compound and the required preceding steps.
+    fn at(&self, part: usize, ancestors: &[Visit<'_>], node: Visit<'_>, budget: &mut usize) -> Option<bool> {
+        let test = &self.parts[part];
+        if !test.matches(node.node, node.first, node.last, budget)? {
+            return Some(false);
+        }
+        if part == 0 { return Some(true); }
+        for (index, ancestor) in ancestors.iter().enumerate().rev() {
+            if self.at(part - 1, &ancestors[..index], *ancestor, budget)? { return Some(true); }
+            if test.child { break; }
+        }
+        Some(false)
+    }
+}

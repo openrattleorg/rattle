@@ -5,7 +5,7 @@ Finds the places in a Rust source file where the code can panic: `.unwrap()`, `.
 Why: a program built with Rattle aborts on a panic, since nothing unwinds. `catch_unwind` compiles and catches nothing. So a request handler that panics ends the whole server. A handler that returns `Err(server::Failure)` through `server::fallible` gets a 500, and the server goes on. This crate checks that a file keeps to that.
 
 ```rust
-for site in no_panic::sites(include_str!("lib.rs")) {
+for site in no_panic::sites(include_str!("lib.rt")) {
     println!("line {}: {}", site.line, site.text);
 }
 ```

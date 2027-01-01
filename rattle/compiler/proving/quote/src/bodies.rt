@@ -8,11 +8,12 @@ ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
 ghost { from Rattle.mir.specs.Constants use constant_of, constants_of };
 ghost { use Rattle.mir.specs.Meaning };
 ghost { use Rattle.quote.specs.Bodies as spec };
-ghost { from Rattle.quote.specs.Internal.Parts use outcome, quote_part, quoting };
+ghost { from Rattle.quote.specs.Bodies use taken };
+ghost { from Rattle.quote.specs.Internal.Parts use as_taken, outcome, quote_part, quoting };
 ghost { from Rattle.stack.specs.Machine use lifted };
 
 use crate::basic::{
-    constructor, quote_bits, quote_id, quote_index, quote_indices, quote_keys, quote_wide,
+    cite, constructor, quote_bits, quote_id, quote_index, quote_indices, quote_keys, quote_wide,
 };
 use crate::operators::quote_bulk_op;
 use crate::rvalues::{
@@ -21,7 +22,7 @@ use crate::rvalues::{
 };
 use crate::types::{quote_terms, quote_ty, quote_types};
 use antt::Term;
-use mir::{AbortKind, Arm, Body, Constant, Constants, List, Statement};
+use mir::{AbortKind, Arm, Body, Constant, Constants, IntTy, List, Statement, Ty};
 use stack::Machine;
 
 fn quote_abort_kind(kind: AbortKind) -> Term
@@ -229,6 +230,10 @@ fn open_constant(constant: Constant<'_>) -> Step<'_>
 fn open_constants(mut constants: Constants<'_>) -> Step<'_>
     ensures { outcome result ≡ spec.quote_constants (constants_of constants) }
 {
+    if let Some((number, rest)) = sixteen_bytes(&constants) {
+        let head = cite("RattleGenerated", "Terms", "sixteen_bytes").apply(quote_wide(number));
+        return apply_to(head, Part::Constants(rest));
+    }
     match constants.next() {
         None => Step::Done(constructor("no_constants")),
         Some(first) => {
@@ -236,4 +241,22 @@ fn open_constants(mut constants: Constants<'_>) -> Step<'_>
             apply_to_both(head, Part::Constant(first), Part::Constants(constants))
         }
     }
+}
+
+/// The first sixteen as one number, if they are `u8`s, and the others.
+fn sixteen_bytes<'a>(constants: &Constants<'a>) -> Option<(u128, Constants<'a>)>
+    ensures { taken 16 0 (constants_of constants.now) ≡ as_taken result }
+{
+    let (mut later, mut number, mut left) = (constants.clone(), 0u128, 16u32);
+    while left > 0 {
+        let Constant::Scalar(Ty::Int(IntTy::U8), byte) = later.next()? else {
+            return None;
+        };
+        if byte >= 256 {
+            return None;
+        }
+        number = number * 256 + byte;
+        left -= 1;
+    }
+    Some((number, later))
 }

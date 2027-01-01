@@ -19,7 +19,8 @@
 //! their own), a new connection gets 503 at once; an HTTP/1.1 connection
 //! serves up to `MAX_REQUESTS` requests, one after the other, and answers
 //! pipelined ones in order; it closes, and says `Connection: close`, after
-//! `Connection: close` or HTTP/1.0, after a body that ends with the
+//! `Connection: close` (from the client, or from the handler in its answer)
+//! or HTTP/1.0, after a body that ends with the
 //! connection (`Response::until_close`), after a refused request, a request
 //! whose body was not read in full, a panic, the last allowed request or
 //! `TIMEOUT` of silence, so no body is ever parsed as the next request;
@@ -31,7 +32,8 @@
 //! a client that still sends when it has its last answer gets that answer whole
 //! and then a clean end: the write side is shut down, and what comes is read
 //! and dropped for at most `DRAIN_TIME` and `MAX_DRAIN` bytes (`Drain`,
-//! the tests in `tests/drain.rs`);
+//! the tests in `tests/drain.rt`);
+//! every final answer has one `Date`, the handler's own if it sets one;
 //! `HEAD` is answered as `GET` without the body. An HTTP/1.1 request with
 //! `Expect: 100-continue` gets `100 Continue` before its body is read, unless
 //! it is answered at once with its final status (413, 404, 405) or some of
@@ -58,7 +60,7 @@
 //! last error.
 //!
 //! The same port speaks HTTP/2 with prior knowledge (RFC 9113 section 3.3),
-//! chosen by the first 24 bytes (`h2.rs` has the rules and the tests in
+//! chosen by the first 24 bytes (`h2.rt` has the rules and the tests in
 //! `tests/h2.rs`): the client preface means HTTP/2, anything else is
 //! HTTP/1.1 as above. A handler is the same for both.
 //!
@@ -73,6 +75,7 @@
 //! only when nothing can connect there, and `Report::woken` says so. A full
 //! connection limit does not matter, the stop is checked before the limit.
 //! (The async mode needs no such connection, its tasks are woken.)
+//! `signals::StopSignals` calls it at SIGTERM or Ctrl+C.
 //!
 //! A `Transport` is what `Server<T>` leaves open: how a socket becomes the stream that requests are read from
 //! (`Plain` is the socket itself; the `https` crate has TLS). `Transport::accept` runs on the connection's own
@@ -98,6 +101,8 @@ mod asynch;
 pub use asynch::{serve_async, AsyncConfig, MAX_ASYNC_CONNECTIONS};
 
 mod h2;
+#[cfg(any(unix, windows))]
+pub mod signals;
 mod tunnel;
 
 pub use h2::{answer_of, fields_of, request_of, Bad, MAX_STREAMS, MAX_TUNNELS};
@@ -112,7 +117,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown as How, SocketAddr, TcpListe
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The largest body a request may carry.
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -585,7 +590,7 @@ fn turn_away<T: Transport>(socket: &Arc<TcpStream>, response: Response, shared: 
         return;
     }
     // (This short answer fits in the empty buffer of a new connection, so it cannot wait for a slow reader.)
-    let _ = (&**socket).write_all(&closing(response).to_bytes());
+    let _ = (&**socket).write_all(&closing(dated(response)).to_bytes());
     if shared.stopping() {
         return drain(socket, &shared.stopping);
     }
@@ -1032,8 +1037,10 @@ fn run(stream: &mut (impl Read + Write), router: &Router<Handler>, life: &Life) 
             h2::Sniff::Http1 => {}
         }
     }
+    // The requests on a connection share one read buffer.
+    let mut chunk = [0u8; 4096];
     for served in 1..=MAX_REQUESTS {
-        let Some(mut answer) = answer(stream, router, &mut buffer, life)? else { return Ok(End::Quiet) };
+        let Some(mut answer) = answer(stream, router, &mut buffer, &mut chunk, life)? else { return Ok(End::Quiet) };
         answer.response = final_answer(answer.response);
         // A stop closes the connection after the request in hand; pipelined
         // requests behind it are not answered (RFC 9112 section 9.3.2: the
@@ -1057,13 +1064,17 @@ fn run(stream: &mut (impl Read + Write), router: &Router<Handler>, life: &Life) 
                     return Ok(answer.response.take_over().map_or(End::Answered, |then| End::Switch(then, buffer)));
                 }
             };
-            let refusal = closing(refusal);
+            let refusal = closing(dated(refusal));
             // A refused switch still answers a `HEAD` with no body.
             put(stream, life, &if answer.head { refusal.to_head_bytes() } else { refusal.to_bytes() })?;
             stream.flush()?;
             return Ok(End::Answered);
         }
-        let response = if keep { answer.response } else { closing(answer.response) };
+        // A handler closes the connection by saying so (RFC 9112 section 9.6). (A `101` that hands it over is not
+        // asked: no request is read after it anyway.)
+        let keep = keep && !says_close(&answer.response);
+        let response = dated(answer.response);
+        let response = if keep { response } else { closing(response) };
         if response.is_streamed() {
             match send_streamed(stream, life, &response, answer.head)? {
                 Sent::Whole if keep => continue,
@@ -1096,6 +1107,7 @@ struct Answer {
 /// square of it.
 fn parse_more(buffer: &[u8], seen: &mut usize) -> Result<Parsed, Refused> {
     // The line may have begun in the last three bytes of the part that was looked at.
+    debug_assert!(*seen <= buffer.len());
     let from = seen.saturating_sub(3);
     *seen = buffer.len();
     if buffer.len() < MAX_HEAD && !buffer[from..].windows(4).any(|end| end == b"\r\n\r\n") {
@@ -1104,11 +1116,21 @@ fn parse_more(buffer: &[u8], seen: &mut usize) -> Result<Parsed, Refused> {
     parse(buffer)
 }
 
+/// Keep the bytes after the head in place while they still take up most
+/// of the buffer. A short tail should not hold a large allocation, and
+/// an idle connection with no bytes left should give it all back.
+fn discard_head(buffer: &mut Vec<u8>, used: usize) {
+    if buffer.len() - used > buffer.capacity() / 2 {
+        buffer.drain(..used);
+    } else {
+        *buffer = buffer.split_off(used);
+    }
+}
+
 /// Reads one request, leaving what follows it in `buffer`. None when the
 /// client left, or sat idle, between requests.
-fn answer(stream: &mut (impl Read + Write), router: &Router<Handler>, buffer: &mut Vec<u8>, life: &Life) -> io::Result<Option<Answer>> {
+fn answer(stream: &mut (impl Read + Write), router: &Router<Handler>, buffer: &mut Vec<u8>, chunk: &mut [u8], life: &Life) -> io::Result<Option<Answer>> {
     let end = |response| Ok(Some(Answer { response, head: false, keep: false }));
-    let mut chunk = [0u8; 4096];
     // Waiting for the first byte of a request: look up every `IDLE_TICK`.
     let idle_since = Instant::now();
     let mut ticking = buffer.is_empty() && life.set_timeout.is_some();
@@ -1126,7 +1148,7 @@ fn answer(stream: &mut (impl Read + Write), router: &Router<Handler>, buffer: &m
             Err(refused) => return end(refusal(refused)),
         }
         before_read(life, deadline)?;
-        let n = match stream.read(&mut chunk) {
+        let n = match stream.read(chunk) {
             Ok(n) => n,
             Err(e) if buffer.is_empty() && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                 let again = ticking || e.kind() == ErrorKind::Interrupted;
@@ -1152,7 +1174,7 @@ fn answer(stream: &mut (impl Read + Write), router: &Router<Handler>, buffer: &m
         buffer.extend_from_slice(&chunk[..n]);
         ticking = false;
     };
-    *buffer = buffer.split_off(used);
+    discard_head(buffer, used);
     let framing = request.framing().expect("parse checked it");
     let length = if let Framing::Length(n) = framing { n } else { 0 };
     // Past this line the body counts as unread, so each early answer below
@@ -1187,16 +1209,20 @@ fn answer(stream: &mut (impl Read + Write), router: &Router<Handler>, buffer: &m
         stream.flush()?;
     }
     let body = if framing == Framing::Chunked {
-        match read_chunked(stream, buffer, life, deadline)? {
+        match read_chunked(stream, buffer, chunk, life, deadline)? {
             Ok(body) => body,
             Err(response) => return failed(response),
         }
+    } else if length == 0 {
+        // Everything left in the buffer belongs to what follows this request.
+        Vec::new()
     } else {
         let mut body = std::mem::take(buffer);
         *buffer = if body.len() > length { body.split_off(length) } else { Vec::new() };
         while body.len() < length {
             before_read(life, deadline)?;
-            let n = match stream.read(&mut chunk[..(length - body.len()).min(4096)]) {
+            let want = (length - body.len()).min(chunk.len());
+            let n = match stream.read(&mut chunk[..want]) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 read => read?,
             };
@@ -1220,9 +1246,8 @@ fn answer(stream: &mut (impl Read + Write), router: &Router<Handler>, buffer: &m
 
 /// Reads a chunked body, leaving what follows it in `buffer`. The answer to
 /// send instead when it is refused, too large or ends early.
-fn read_chunked(stream: &mut impl Read, buffer: &mut Vec<u8>, life: &Life, deadline: Option<Instant>) -> io::Result<Result<Vec<u8>, Response>> {
+fn read_chunked(stream: &mut impl Read, buffer: &mut Vec<u8>, chunk: &mut [u8], life: &Life, deadline: Option<Instant>) -> io::Result<Result<Vec<u8>, Response>> {
     let mut decoder = Decoder::new(chunked::Limits::new(MAX_BODY));
-    let mut chunk = [0u8; 4096];
     loop {
         match decoder.feed(buffer) {
             Ok(used) => buffer.drain(..used),
@@ -1234,7 +1259,7 @@ fn read_chunked(stream: &mut impl Read, buffer: &mut Vec<u8>, life: &Life, deadl
             return Ok(Ok(decoder.into_body()));
         }
         before_read(life, deadline)?;
-        let n = match stream.read(&mut chunk) {
+        let n = match stream.read(chunk) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             read => read?,
         };
@@ -1267,7 +1292,7 @@ fn send_streamed(stream: &mut impl Write, life: &Life, response: &Response, head
     let has_body = !head && response.has_body();
     let mut next = if has_body { Some(pull(response)) } else { None };
     if let Some(Some(Err(_))) = next {
-        put(stream, life, &closing(Response::text(500, "internal server error")).to_bytes())?;
+        put(stream, life, &closing(dated(Response::text(500, "internal server error"))).to_bytes())?;
         stream.flush()?;
         return Ok(Sent::Refused);
     }
@@ -1332,8 +1357,42 @@ fn final_answer(response: Response) -> Response {
     response
 }
 
+/// Whether some `Connection` field of `response` lists `close`, read as `Request::wants_close` reads the client's.
+fn says_close(response: &Response) -> bool {
+    response.headers().iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("connection")
+            && value.split(',').any(|item| item.trim_matches(|c| c == ' ' || c == '\t').eq_ignore_ascii_case("close"))
+    })
+}
+
+/// `response` with `Connection: close`, unless its handler has said so already.
 fn closing(response: Response) -> Response {
+    if says_close(&response) {
+        return response;
+    }
     response.header("Connection", "close").expect("valid header")
+}
+
+/// The second that was last written out, and its `Date`.
+static DATE: Mutex<(u64, String)> = Mutex::new((u64::MAX, String::new()));
+
+/// The `Date` of the second `now`, from `cache` if it holds that second.
+fn date_of(cache: &mut (u64, String), now: u64) -> &str {
+    if cache.0 != now {
+        *cache = (now, datetime::http::format(i64::try_from(now).unwrap_or(i64::MAX)));
+    }
+    &cache.1
+}
+
+/// `response` with a `Date` (RFC 9110 section 6.6.1), unless the handler set one, or the answer is interim.
+fn dated(response: Response) -> Response {
+    if response.status < 200 || response.headers().iter().any(|(name, _)| name.eq_ignore_ascii_case("date")) {
+        return response;
+    }
+    let mut cache = DATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Read under the lock: a thread that read the clock before another must not put an older second back.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    response.header("Date", date_of(&mut cache, now)).expect("a date is a valid header value")
 }
 
 #[cfg(test)]

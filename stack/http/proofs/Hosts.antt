@@ -3,15 +3,20 @@ mod Hosts ⦃this_target : ThisTarget⦄ where
 
 from Rattle.head.crate.needs use
     is_host_value-returns-goal, is_host_value-returns-then-is_empty-goal, is_host_value-returns-then-value-eq91-goal,
-    is_host_value-is_port_part-2-requires-goal, is_port_part-returns-goal, is_port_part-returns-then-at-len-goal
+    is_host_value-is_port_part-2-requires-goal, is_port_part-returns-goal, is_port_part-returns-then-at-len-goal,
+    is_port_part-returns-then-not-byte_at-goal
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
-from Rattle.head.specs.HostLemmas use literal_of, port_digits, port_empty, value_literal, value_plain
-from Rattle.head.specs.Scan use count, count_le_length
+from Rattle.head.specs.Grammar use is_digit
+from Rattle.head.specs.HostLemmas use
+    literal_no_end, literal_none, literal_not_port, literal_of, port_digits, port_empty, port_no_colon,
+    port_not_digits, value_literal, value_literal_false, value_plain_eq
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from Rattle.head.specs.Scan use count, count_le_length, left_drop
 from Rattle.head.specs.Host use is_address_byte, is_name_byte
 from Rattle.head.specs.Host use is_host_value as hvalue, is_port_part as hport
 from native.List use drop, drop-drop, drop_of_length-le, length, length-drop, length-eq-zero_iff
 from Rattle.head.specs.After use after_here
-from Rattle.head.specs.Reading use after
+from Rattle.head.specs.Reading use after, left
 from std.Path use ap, subst, sym, ◌∙◌
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -22,26 +27,50 @@ from std.Option use none, some
 -- the imports above
 
 pub is_port_part-returns-then-at-len {𝓁} : is_port_part-returns-then-at-len-goal {𝓁}
-is_port_part-returns-then-at-len known r =
-    port_empty _ (drop_of_length-le known.args.value.now (omega only (known.if-at-len.is, known.len.ensures.value)))
+is_port_part-returns-then-at-len known =
+    sym (port_empty _ (drop_of_length-le known.args.value.now (omega only (known.if-at-len.is, known.len.ensures.value))))
+
+pub is_port_part-returns-then-not-byte_at {𝓁} : is_port_part-returns-then-not-byte_at-goal {𝓁}
+is_port_part-returns-then-not-byte_at known =
+    let V = known.args.value.now in
+    let at = known.args.at in
+    let after : after [ 58 ] (drop at V) ≡ none = rw known.if-not-byte_at.is at known.byte_at.ensures.value in
+    let lt : at < length V =
+        omega only (known.requires, known.if-at-len.is, known.len.ensures.value) in
+    let there : ¬ (drop at V ≡ []) =
+        λ e. absurd (omega only (ap length e, length-drop at V, lt)) in
+    sym (port_no_colon (drop at V) after there)
 
 pub is_port_part-returns {𝓁} : is_port_part-returns-goal {𝓁}
-is_port_part-returns known r =
+is_port_part-returns known =
     let V = known.args.value.now in
     let at = known.args.at in
     let after = rw known.if-not-byte_at.is at known.byte_at.ensures.value in
-    let same : known.digits_end.result ≡ known.len-2.result = grind only (r) in
-    port_digits (drop at V) (drop (at + 1) V) after
-      (omega only (same, known.digits_end.ensures.value, known.len-2.ensures.value, length-drop (at + 1) V))
+    let lt : at < length V = known.byte_at.ensures.unnamed-2 known.if-not-byte_at.is in
+    go (eqb known.digits_end.result known.len-2.result) refl after
+      known.digits_end.ensures.value known.len-2.ensures.value (length-drop (at + 1) V) lt
+  where
+    go : (b : Bool) → eqb known.digits_end.result known.len-2.result ≡ b
+        → after [ 58 ] (drop known.args.at known.args.value.now) ≡ some (drop (known.args.at + 1) known.args.value.now)
+        → known.digits_end.result ≡ known.args.at + 1 + count is_digit (drop (known.args.at + 1) known.args.value.now)
+        → known.len-2.result ≡ length known.args.value.now
+        → length (drop (known.args.at + 1) known.args.value.now) ≡ length known.args.value.now - (known.args.at + 1)
+        → known.args.at < length known.args.value.now
+        → b ≡ hport (drop known.args.at known.args.value.now)
+    go true e aft dig len lendrop lt =
+        sym (port_digits _ _ aft (omega only ((eqb-eq-true_iff _ _).0 e, dig, len, lendrop, lt)))
+    go false e aft dig len lendrop lt =
+        sym (port_not_digits _ _ aft
+          (λ c. ((eqb-eq-false_iff _ _).0 e) (omega only (c, dig, len, lendrop, lt))))
 
 pub is_host_value-returns-then-is_empty {𝓁} : is_host_value-returns-then-is_empty-goal {𝓁}
 unfolding hvalue
-is_host_value-returns-then-is_empty known r =
+is_host_value-returns-then-is_empty known =
     let empty : length known.args.value.now ≡ 0 = grind only (known.is_empty.ensures.value, known.if-is_empty.is) in
     rw ((length-eq-zero_iff known.args.value.now).0 empty) refl
 
 pub is_host_value-returns-then-value-eq91 {𝓁} : is_host_value-returns-then-value-eq91-goal {𝓁}
-is_host_value-returns-then-value-eq91 known r =
+is_host_value-returns-then-value-eq91 known =
     let V = known.args.value.now in
     let end = known.address_end-end.result in
     elim known.after-if-end-gt1.branch [
@@ -53,9 +82,45 @@ is_host_value-returns-then-value-eq91 known r =
         let aft : after [ 93 ] (drop (end - 1) (drop 1 V)) ≡ some (drop (end + 1) V) =
             rw (drop-drop (end - 1) 1 V, sum) (rw way.if-byte_at.is at way.byte_at.ensures.value) in
         let lit = literal_of (drop 1 V) (drop (end + 1) V) (end - 1) c (omega only way.if-end-gt1.is) aft
-            (way.is_port_part.ensures.value way.if-is_port_part.is) in
-        subst (λ L. hvalue L ≡ true) (sym vform) (value_literal (drop 1 V) lit)
-    | inr way ↦ absurd (grind only (r, way.value-is))
+            (sym way.is_port_part.ensures.value ∙ way.if-is_port_part.is) in
+        let hv : hvalue V ≡ true =
+            subst (λ L. hvalue L ≡ true) (sym vform) (value_literal (drop 1 V) lit) in
+        way.value-is ∙ sym hv
+    | inr way ↦
+        let vform : V ≡ 91 ∷ drop 1 V =
+            rw known.if-value-eq91.is at (drop_next V 0 known.element-value.is) in
+        let c : end - 1 ≡ count is_address_byte (drop 1 V) = omega only known.address_end-end.ensures.value in
+        elim way.not-then-end-gt1.branch [
+        | inl sub ↦
+            let zero : count is_address_byte (drop 1 V) ≡ 0 = omega only (c, sub.if-end-gt1.is) in
+            let hv : hvalue V ≡ false =
+                subst (λ L. hvalue L ≡ false) (sym vform)
+                  (value_literal_false (drop 1 V) (literal_none (drop 1 V) zero)) in
+            way.value-is ∙ sym hv
+        | inr sub ↦ elim sub [
+            | inl sub ↦
+                let sum : 1 + (end - 1) ≡ end = omega only sub.if-end-gt1.is in
+                let aft0 : after [ 93 ] (drop (end - 1) (drop 1 V)) ≡ none =
+                    rw (drop-drop (end - 1) 1 V, sum) (rw sub.if-byte_at.is at sub.byte_at.ensures.value) in
+                let aft : after [ 93 ] (left is_address_byte (drop 1 V)) ≡ none =
+                    rw (left_drop is_address_byte (drop 1 V), sym c) aft0 in
+                let hv : hvalue V ≡ false =
+                    subst (λ L. hvalue L ≡ false) (sym vform)
+                      (value_literal_false (drop 1 V) (literal_no_end (drop 1 V) aft)) in
+                way.value-is ∙ sym hv
+            | inr sub ↦
+                let sum : 1 + (end - 1) ≡ end = omega only sub.if-end-gt1.is in
+                let aft : after [ 93 ] (drop (end - 1) (drop 1 V)) ≡ some (drop (end + 1) V) =
+                    rw (drop-drop (end - 1) 1 V, sum) (rw sub.if-byte_at.is at sub.byte_at.ensures.value) in
+                let hv : hvalue V ≡ false =
+                    subst (λ L. hvalue L ≡ false) (sym vform)
+                      (value_literal_false (drop 1 V)
+                        (literal_not_port (drop 1 V) (drop (end + 1) V) (end - 1) c
+                          (omega only sub.if-end-gt1.is) aft
+                          (sym sub.is_port_part.ensures.value ∙ sub.if-is_port_part.is))) in
+                way.value-is ∙ sym hv
+            ]
+        ]
     ]
 
 pub is_host_value-is_port_part-2-requires {𝓁} : is_host_value-is_port_part-2-requires-goal {𝓁}
@@ -63,11 +128,13 @@ is_host_value-is_port_part-2-requires known =
     omega only (count_le_length is_name_byte known.args.value.now, known.name_end.ensures.value)
 
 pub is_host_value-returns {𝓁} : is_host_value-returns-goal {𝓁}
-is_host_value-returns known r =
+is_host_value-returns known =
     let V = known.args.value.now in
     let cnt : known.name_end.result ≡ count is_name_byte V = omega only known.name_end.ensures.value in
     let nonempty : 0 < length V = grind only (known.is_empty.ensures.value, known.if-is_empty.is) in
     let vform : V ≡ known.element-value.value ∷ drop 1 V = drop_next V 0 known.element-value.is in
-    let p0 = rw cnt at (known.is_port_part-2.ensures.value r) in
-    subst (λ L. hvalue L ≡ true) (sym vform)
-      (value_plain known.element-value.value (drop 1 V) known.if-value-eq91.is (rw vform at p0))
+    let p0 = rw cnt at known.is_port_part-2.ensures.value in
+    let pe : hport (drop (count is_name_byte V) V) ≡ hvalue V =
+        subst (λ L. hport (drop (count is_name_byte L) L) ≡ hvalue L) (sym vform)
+          (value_plain_eq known.element-value.value (drop 1 V) known.if-value-eq91.is) in
+    p0 ∙ pe

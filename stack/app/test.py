@@ -30,7 +30,7 @@ from chrome import Chrome  # noqa: E402
 
 
 def build(out):
-    """The `app` command, as `test.sh` builds it: the program of a crate with a src/main.rs."""
+    """The `app` command, as `test.sh` builds it: the program of a crate with a src/main.rt."""
     env = {**os.environ, "STACK_OUT": str(out), "STACK_BUILD_ONLY": "1"}
     subprocess.run([STACK / "test.sh", "app"], check=True, env=env, cwd=STACK)
     return out / "app"

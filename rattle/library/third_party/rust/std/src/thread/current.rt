@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by the Open Rattle contributors, 2026.
 
 //! Naming a thread, and parking it.
 
@@ -50,6 +51,11 @@ impl Thread {
         self.0.token.unpark();
     }
 
+    /// Makes the calling thread the main one. `enter_main` does so before any code of the program runs.
+    pub(crate) fn mark_as_main() {
+        IS_UNNAMED_MAIN.replace(true);
+    }
+
     /// Makes this the current thread. A new thread does so first, so that `CURRENT` is dropped late.
     pub(crate) fn enter(self) {
         CURRENT.replace(Some(self));
@@ -68,12 +74,16 @@ impl Debug for Thread {
 access::thread_local! {
     #[uses(Global)]
     static CURRENT: Option<Thread> = None;
+
+    /// Whether this thread runs `main` and has no handle yet.
+    static IS_UNNAMED_MAIN: bool = false;
 }
 
 /// It reads a thread local, so another one's destructor may come too late to call it.
 pub fn current() -> Thread {
     let thread = match CURRENT.replace(None) {
         Some(thread) => thread,
+        None if IS_UNNAMED_MAIN.replace(false) => Thread::new(Some(String::from("main"))),
         None => Thread::new(None),
     };
     CURRENT.replace(Some(thread.clone()));

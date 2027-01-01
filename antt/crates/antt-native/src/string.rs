@@ -8,10 +8,12 @@
 //!
 //! **The payload** is the text's UTF-8, canonical if it is valid (`str::from_utf8`, which refuses overlong forms,
 //! surrogates and what is past 10FFFF). One byte string for one list of characters; there is no normalization.
-//! A peel copies the rest of the text, so a walk by pattern matching is quadratic: walk by `char_at`.
+//! A peel copies the rest of the text, and every operation validates the whole text first, so a walk by
+//! pattern matching or repeated `char_at` is quadratic in the text's length.
 
-use crate::nat::{encode_u64, ord, small};
+use crate::nat::{Nat, encode_u64, ord, small};
 use antt_terms::native::{Field, NativeExtension, NativeModule, Peeled, Produced, ScalarLiterals};
+use antt_terms::{Error, ErrorKind};
 
 /// The `string` extension.
 #[derive(Debug)]
@@ -83,8 +85,18 @@ fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("string: a payload that is not UTF-8")
 }
 
+fn bad_payload(op: usize, k: usize) -> Error {
+    Error::new(
+        ErrorKind::InvalidLiteral,
+        format!(
+            "string: operation #{op} got a non-canonical payload as argument {}",
+            k + 1
+        ),
+    )
+}
+
 /// Whether a character of the canonical payload `s` begins at byte `i`, or `s` ends there: Rust's `is_char_boundary`.
-/// It looks at one byte. (`text` reads the whole payload, so what is charged for less than that does not call it.)
+/// It looks at one byte.
 fn boundary(s: &[u8], i: usize) -> bool {
     // (a byte `10xxxxxx` goes on with a character)
     i == 0 || i == s.len() || s.get(i).is_some_and(|b| b & 0xC0 != 0x80)
@@ -108,6 +120,18 @@ fn between<'s>(s: &'s [u8], a: &[u8], b: &[u8]) -> &'s [u8] {
         b -= 1;
     }
     s.get(a..b).unwrap_or(&[])
+}
+
+/// How many arguments an operation of [`OPS`] takes, and which of them are strings: the others are numbers.
+/// `None` for a number that is no operation.
+fn signature(op: usize) -> Option<(usize, &'static [usize])> {
+    match op {
+        APPEND | COMPARE | FIND => Some((2, &[0, 1])),
+        LEN | COUNT => Some((1, &[0])),
+        CHAR_AT => Some((2, &[0])),
+        SLICE => Some((3, &[0])),
+        _ => None,
+    }
 }
 
 impl NativeExtension for Text {
@@ -188,8 +212,34 @@ impl ScalarLiterals for Text {
     fn ops(&self) -> &'static [&'static str] {
         &OPS
     }
-    fn reduce(&self, op: usize, args: &[&[u8]]) -> Produced {
-        match (op, args) {
+    fn reduce(&self, op: usize, args: &[&[u8]]) -> Result<Produced, Error> {
+        let Some((arity, strings)) = signature(op) else {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                format!("string: no operation #{op} of {} argument(s)", args.len()),
+            ));
+        };
+        if args.len() != arity {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                format!(
+                    "string: operation #{op} takes {arity} argument(s), got {}",
+                    args.len()
+                ),
+            ));
+        }
+        // (every argument is checked before the operation reads it; the cost charges for the scan)
+        for (k, arg) in args.iter().enumerate() {
+            let canonical = if strings.contains(&k) {
+                self.is_canonical(arg)
+            } else {
+                Nat.is_canonical(arg)
+            };
+            if !canonical {
+                return Err(bad_payload(op, k));
+            }
+        }
+        Ok(match (op, args) {
             (APPEND, [s, t]) => Produced::Lit([*s, *t].concat()),
             (LEN, [s]) => Produced::Lit(encode_u64(s.len() as u64)),
             (COUNT, [s]) => Produced::Lit(encode_u64(text(s).chars().count() as u64)),
@@ -198,31 +248,45 @@ impl ScalarLiterals for Text {
             (COMPARE, [s, t]) => ord(s.cmp(t)),
             (CHAR_AT, [s, i]) => {
                 let from = position(i).filter(|&i| i < s.len() && boundary(s, i));
-                let c = from.map(|i| {
-                    let mut end = i + 1;
-                    while !boundary(s, end) {
-                        end += 1;
+                let c = match from {
+                    Some(i) => {
+                        let mut end = i + 1;
+                        while !boundary(s, end) {
+                            end += 1;
+                        }
+                        s[i..end].to_vec()
                     }
-                    s[i..end].to_vec()
-                });
-                Produced::Lit(c.unwrap_or_else(|| crate::char::encode('\0')))
+                    None => crate::char::encode('\0'),
+                };
+                Produced::Lit(c)
             }
             (SLICE, [s, a, b]) => Produced::Lit(between(s, a, b).to_vec()),
             (FIND, [s, t]) => {
                 let at = text(s).find(text(t)).unwrap_or(s.len() + 1);
                 Produced::Lit(encode_u64(at as u64))
             }
-            _ => panic!("string: no operation #{op} of {} argument(s)", args.len()),
-        }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("string: no operation #{op} of {} argument(s)", args.len()),
+                ));
+            }
+        })
     }
-    /// Steps charged: one, and one more for each 64 bytes that the operation reads or writes. `len` reads none of the
-    /// text, `char_at` one character, and `slice` what it gives back.
+    /// Steps charged: one, and one more for each 64 bytes that the operation validates, reads or writes.
+    /// Every operation first validates all of its string arguments (a full UTF-8 scan), so `len`,
+    /// `char_at` and `slice` are charged for the whole text they validate; `slice` also adds the
+    /// length of its result.
     fn cost(&self, op: usize, args: &[&[u8]]) -> u64 {
+        if signature(op).map(|it| it.0) != Some(args.len()) {
+            return 1;
+        }
         let bytes = match op {
             APPEND => args[0].len() + args[1].len(),
-            COUNT => args[0].len(),
-            COMPARE => args[0].len().min(args[1].len()),
-            SLICE => between(args[0], args[1], args[2]).len(),
+            LEN | COUNT => args[0].len(),
+            COMPARE => args[0].len() + args[1].len(),
+            CHAR_AT => args[0].len(),
+            SLICE => args[0].len() + between(args[0], args[1], args[2]).len(),
             FIND => args[0].len() + args[1].len(),
             _ => 0,
         };
@@ -356,7 +420,9 @@ mod tests {
             let (bytes, chars) = (s.as_bytes(), s.chars().collect::<Vec<_>>());
             for a in 0..=bytes.len() as u64 + 2 {
                 for b in 0..=bytes.len() as u64 + 2 {
-                    let got = Text.reduce(SLICE, &[bytes, &encode_u64(a), &encode_u64(b)]);
+                    let got = Text
+                        .reduce(SLICE, &[bytes, &encode_u64(a), &encode_u64(b)])
+                        .unwrap();
                     let want: String = slice(&chars, a, b).into_iter().collect();
                     assert_eq!(got, lit(&want), "{s:?} from {a} to {b}");
                     if let Some(rusts) = s.get(a as usize..b as usize) {
@@ -366,14 +432,17 @@ mod tests {
             }
             // positions past 2⁶⁴
             let far: &[u8] = &[1; 20];
-            assert_eq!(Text.reduce(SLICE, &[bytes, &encode_u64(0), far]), lit(s));
-            assert_eq!(Text.reduce(SLICE, &[bytes, far, far]), lit(""));
+            assert_eq!(
+                Text.reduce(SLICE, &[bytes, &encode_u64(0), far]).unwrap(),
+                lit(s)
+            );
+            assert_eq!(Text.reduce(SLICE, &[bytes, far, far]).unwrap(), lit(""));
             // what is looked for: every text of the corpus, and every run of up to three characters of `s` itself
             let runs =
                 (0..chars.len()).flat_map(|i| (i..=chars.len().min(i + 3)).map(move |j| (i, j)));
             let own = runs.map(|(i, j)| chars[i..j].iter().collect::<String>());
             for t in texts.iter().cloned().chain(own) {
-                let got = Text.reduce(FIND, &[bytes, t.as_bytes()]);
+                let got = Text.reduce(FIND, &[bytes, t.as_bytes()]).unwrap();
                 let want = find(&chars, &t.chars().collect::<Vec<_>>());
                 assert_eq!(got, Produced::Lit(encode_u64(want)), "{t:?} in {s:?}");
                 let rusts = s.find(&t).map_or(bytes.len() as u64 + 1, |at| at as u64);
@@ -382,25 +451,23 @@ mod tests {
         }
     }
 
-    /// What is charged a step takes no time that grows with the text.
+    /// Validating a text reads all of it and is charged for; `char_at` and `slice` still return
+    /// the character and bytes they always did.
     #[test]
-    fn a_character_or_a_short_slice_of_a_long_text_does_not_read_the_text() {
+    fn a_character_or_a_short_slice_charges_for_validating_the_text() {
         let long = "aλ→𝕀".repeat(400_000).into_bytes();
-        let watch = std::time::Instant::now();
-        for i in 0..20_000u64 {
+        let charged = 1 + long.len() as u64 / 64;
+        for i in 0..20u64 {
             let (a, b) = (encode_u64(i * 200), encode_u64(i * 200 + 10));
-            assert_eq!(Text.cost(CHAR_AT, &[&long, &a]), 1);
-            assert_eq!(Text.cost(SLICE, &[&long, &a, &b]), 1);
+            assert_eq!(Text.cost(CHAR_AT, &[&long, &a]), charged);
+            assert_eq!(Text.cost(SLICE, &[&long, &a, &b]), charged);
             assert_eq!(
-                Text.reduce(CHAR_AT, &[&long, &a]),
+                Text.reduce(CHAR_AT, &[&long, &a]).unwrap(),
                 Produced::Lit(b"a".to_vec())
             );
             let ten = Produced::Lit("aλ→𝕀".as_bytes().to_vec());
-            assert_eq!(Text.reduce(SLICE, &[&long, &a, &b]), ten);
+            assert_eq!(Text.reduce(SLICE, &[&long, &a, &b]).unwrap(), ten);
         }
-        // (some milliseconds; reading the 4,000,000 bytes at each of the 80,000 calls would be 320 GB)
-        let took = watch.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
@@ -410,33 +477,80 @@ mod tests {
         for s in corpus() {
             let (b, chars) = (s.as_bytes(), s.chars().collect::<Vec<_>>());
             assert_eq!(
-                Text.reduce(LEN, &[b]),
+                Text.reduce(LEN, &[b]).unwrap(),
                 num(chars.iter().map(|c| c.len_utf8()).sum())
             );
-            assert_eq!(Text.reduce(COUNT, &[b]), num(chars.len()));
+            assert_eq!(Text.reduce(COUNT, &[b]).unwrap(), num(chars.len()));
             for i in 0..=b.len() as u64 + 2 {
                 let want = lit(char_at(&chars, i).encode_utf8(&mut [0; 4]));
                 assert_eq!(
-                    Text.reduce(CHAR_AT, &[b, &encode_u64(i)]),
+                    Text.reduce(CHAR_AT, &[b, &encode_u64(i)]).unwrap(),
                     want,
                     "{s:?} at {i}"
                 );
             }
             assert_eq!(
-                Text.reduce(CHAR_AT, &[b, &[1; 20]]),
+                Text.reduce(CHAR_AT, &[b, &[1; 20]]).unwrap(),
                 lit("\0"),
                 "a position past 2⁶⁴"
             );
             for t in corpus() {
                 let both: String = chars.iter().copied().chain(t.chars()).collect();
-                assert_eq!(Text.reduce(APPEND, &[b, t.as_bytes()]), lit(&both));
+                assert_eq!(Text.reduce(APPEND, &[b, t.as_bytes()]).unwrap(), lit(&both));
                 // lexicographic by the characters' numbers
                 let by_numbers = chars
                     .iter()
                     .map(|&c| u32::from(c))
                     .cmp(t.chars().map(u32::from));
-                assert_eq!(Text.reduce(COMPARE, &[b, t.as_bytes()]), ord(by_numbers));
+                assert_eq!(
+                    Text.reduce(COMPARE, &[b, t.as_bytes()]).unwrap(),
+                    ord(by_numbers)
+                );
             }
         }
+    }
+
+    #[test]
+    fn wrong_operation_or_arity_and_bad_payload_are_refused() {
+        let s: &[u8] = b"a";
+        let bad: &[u8] = b"\xff";
+        let bad_text: &[u8] = b"a\xff";
+        let zero: &[u8] = &[0];
+        let zero_nat: &[u8] = &[];
+        let one = encode_u64(1);
+        let ten = encode_u64(10);
+        let cases: [(usize, Vec<&[u8]>); 5] = [
+            (OPS.len(), vec![s]),
+            (APPEND, vec![s]),
+            (LEN, vec![]),
+            (SLICE, vec![s, s]),
+            (CHAR_AT, vec![s, s, s]),
+        ];
+        for (op, args) in cases {
+            let err = Text.reduce(op, &args).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Internal, "{op} {args:?}");
+        }
+        let bad_payloads: [(usize, Vec<&[u8]>); 7] = [
+            (APPEND, vec![s, bad]),
+            (LEN, vec![bad]),
+            (COUNT, vec![bad]),
+            (COMPARE, vec![s, bad]),
+            (CHAR_AT, vec![bad_text, &ten]),
+            (SLICE, vec![bad_text, zero_nat, &one]),
+            (FIND, vec![bad, s]),
+        ];
+        for (op, args) in bad_payloads {
+            let err = Text.reduce(op, &args).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidLiteral, "{op} {args:?}");
+            assert!(
+                err.to_string().contains("non-canonical payload"),
+                "{op}: {err}"
+            );
+        }
+        let err = Text.reduce(SLICE, &[s, zero, &one]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidLiteral);
+        assert_eq!(Text.cost(APPEND, &[s]), 1);
+        assert_eq!(Text.cost(OPS.len(), &[]), 1);
+        assert_eq!(Text.cost(SLICE, &[s]), 1);
     }
 }

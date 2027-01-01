@@ -22,6 +22,8 @@ let running = scheduler.spawn(Arc::clone(&queue), system_clock);
 
 A job is a name and a function given its try number (1 for the first). An `Err` or a panic is a failure: with tries left, the job waits `backoff`, then twice that, four times, and so on (at most a day), and runs again; with none left, it goes to `take_failed` with the error of every try. A panic leaves the worker alive and reads `panicked: <message>`, but only once a panic can be caught: today [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts) and the whole program ends, so a job must return `Err`, not panic ([#1162](https://github.com/openrattleorg/rattle/issues/1162)). Ready jobs run in the order they became ready.
 
+`Job::new_async` takes a function that returns a future. The future is run to its end on the worker thread through the runtime, with the same tries, backoff, shutdown and left-behind behaviour as a plain job.
+
 `shutdown` stops taking jobs (a `push` after it gives the job back), lets the running jobs finish, joins the workers and returns the names of the jobs that had not started or were waiting for their next try. Dropping the queue does the same.
 
 ## Cron times
@@ -51,7 +53,7 @@ Only one opener at a time: the system holds a lock on `<path>.lock`, and a secon
 ## What it does not do
 
 - **Share one queue between machines**: `queue` lives in memory and `durable` allows one process at a time. A database is the place for that.
-- **Async jobs**: a job is a plain function on a worker thread.
+- **A waiting async job keeps its worker thread**: while an async job awaits, it still holds that worker, so use as many workers as jobs that wait at once.
 - **Years** in cron times.
 
 ## Tests

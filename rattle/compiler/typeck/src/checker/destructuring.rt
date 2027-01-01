@@ -44,6 +44,7 @@ struct Target<'src> {
 }
 
 impl<'src> Target<'src> {
+    /// Creates a target for a source expression and its type, starting with variant zero.
     fn new(field: u32, source: Source<'src>, ty: Ty) -> Self
         ensures { result.ty ≡ ty }
     {
@@ -56,6 +57,7 @@ impl<'src> Target<'src> {
     }
 }
 
+/// Returns whether an expression represents a destructuring target or a wildcard.
 pub(super) fn is_destructuring(target: Source<'_>) -> bool {
     matches!(
         target.kind(),
@@ -64,6 +66,7 @@ pub(super) fn is_destructuring(target: Source<'_>) -> bool {
 }
 
 impl<'src> Checker<'src> {
+    /// Lowers a destructuring assignment into a pattern binding followed by assignments to its leaves.
     pub(super) fn destructure(&mut self, target: Source<'src>, value: Expr) -> Step
         requires { HasExpr self.old.cx value }
         ensures { Continues self.old.cx self.new.cx result }
@@ -107,6 +110,7 @@ impl<'src> Checker<'src> {
         })
     }
 
+    /// Checks the next pending leaf, or finishes the generated block when no leaves remain.
     fn next_leaf(&mut self, left: Assignments<'src>) -> Step
         requires { HasAssignments self.old.cx left }
         ensures { Continues self.old.cx self.new.cx result }
@@ -118,6 +122,7 @@ impl<'src> Checker<'src> {
         done(self.cx.add(kind, self.cx.unit(), left.span))
     }
 
+    /// Assigns the variable to the checked leaf target and continues with the remaining leaves.
     pub(super) fn after_leaf(
         &mut self,
         left: Assignments<'src>,
@@ -132,8 +137,7 @@ impl<'src> Checker<'src> {
         }
         ensures { Continues self.old.cx self.new.cx result }
     {
-        let place = self.as_place(leaf);
-        self.use_uniquely(place);
+        let place = self.as_target(leaf);
         let value = self.coerce(variable, self.cx.ty(place));
         let assignment = self.assign_after_value(span, place, value);
         let statements = self
@@ -160,6 +164,10 @@ impl<'src> Checker<'src> {
         let mut walk = Postorder::new(whole);
         'walk: loop {
             match walk.step() {
+                walk::Step::Enter(it) if self.is_moved(it.ty) && !is_wildcard(it.source) => {
+                    self.report(self.at(it.source.span()), Error::UnalignedPattern);
+                    return None;
+                }
                 walk::Step::Enter(it) if is_destructuring(it.source) => {
                     let (variant, parts) = self.target_parts(it)?;
                     walk.open(Target { variant, ..it }, parts.as_slice());
@@ -178,6 +186,7 @@ impl<'src> Checker<'src> {
         }
     }
 
+    /// Builds a constructor pattern from the target's fields, using a wildcard for wildcard or unit targets.
     fn match_target(&mut self, it: Target<'src>, fields: &[(u32, Pattern)]) -> Pattern
         requires { HasTy self.old.cx it.ty × All (HasSubpattern self.old.cx) fields.now }
         ensures { Grows self.old.cx self.new.cx × HasPattern self.new.cx result }
@@ -231,6 +240,7 @@ impl<'src> Checker<'src> {
         }
     }
 
+    /// Checks the tuple target's type and returns its field count.
     fn tuple_length(&mut self, span: Span, ty: Ty, written: Arguments<'src>) -> Option<usize>
         requires { HasTy self.old.cx ty }
         ensures { Grows self.old.cx self.new.cx }
@@ -250,6 +260,7 @@ impl<'src> Checker<'src> {
         Some(self.cx.tuple_fields(ty).len())
     }
 
+    /// Checks the array target's type and returns its known length, reporting an error when the length is unknown.
     fn array_length(&mut self, span: Span, ty: Ty, written: Arguments<'src>) -> Option<usize>
         requires { HasTy self.old.cx ty }
         ensures { Grows self.old.cx self.new.cx }
@@ -269,6 +280,7 @@ impl<'src> Checker<'src> {
         None
     }
 
+    /// Returns the field count of a visible tuple variant, reporting an error for unsupported variants.
     fn variant_length(&mut self, span: Span, ty: Ty, index: u32) -> Option<usize>
         requires { HasTy self.old.cx ty }
         ensures { Grows self.old.cx self.new.cx }
@@ -285,6 +297,7 @@ impl<'src> Checker<'src> {
         None
     }
 
+    /// Resolves a constructor path and checks that its type matches the destructuring target.
     fn target_variant(
         &mut self,
         span: Span,
@@ -501,6 +514,10 @@ fn is_wildcard(target: Source<'_>) -> bool {
     matches!(target.kind(), Kind::Path(path) if is_named(path, "_"))
 }
 
+/// The declared fields of `variant` that the written field values name, paired with
+/// each field's index. They come in written order. A name that the variant does not
+/// declare is left out. The missing-fields error uses this to leave out the fields
+/// the pattern already wrote.
 fn fields_among<'a>(
     variant: &'a Variant,
     written: List<'_, syntax::FieldValue<'_>>,

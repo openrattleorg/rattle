@@ -16,6 +16,8 @@ the index, by name (`cargo rattle add http`, rfcs/0157-packages.md, step 5).
   cargo rattle run [-- ARGS]    build the program and run it
   cargo rattle check            check the package and make no program
   cargo rattle clean            remove target/
+  cargo rattle doctor           say whether a build can start here, and what is missing
+  cargo rattle watch            check again after each change (-x "test": another command)
   cargo rattle pack [FOLDER]    make NAME-VERSION.zip from a folder; print its sha256
   cargo rattle add URL          download an archive, check its sha256, read the
                                 manifest inside, and write the dependency entry
@@ -34,6 +36,9 @@ the index, by name (`cargo rattle add http`, rfcs/0157-packages.md, step 5).
   cargo rattle tree [FOLDER]    print the dependency graph, as `cargo tree` does
   cargo rattle lock [FOLDER]    write Rattle.lock.json; --locked checks it is current
                                 (one for a whole workspace, at its root)
+  cargo rattle advisories [FOLDER]
+                                check the lock against the advisory list beside
+                                the tool; exit 1 when a package is affected
   cargo rattle vendor [PATH]    copy the source of every dependency into PATH
                                 (default: vendor), as `cargo vendor` does
   cargo rattle publish [FOLDER|ZIP|URL]
@@ -74,6 +79,7 @@ import posixpath
 import random
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import stat
@@ -125,7 +131,14 @@ def _skip(path, folder):
 def file_url_path(url):
     """The local path of a file:/// URL. Percent escapes are decoded, and on
     Windows `file:///C:/x` becomes `C:\\x`, not `/C:/x` (RFC 8089, appendix E.2)."""
-    return urllib.request.url2pathname(urlsplit(url).path)
+    parsed = urlsplit(url)
+    if parsed.netloc or parsed.path.startswith("//"):
+        die("refused file URL with host or UNC path: %s" % q(url))
+    local = urllib.request.url2pathname(parsed.path)
+    check = local.replace("\\", "/") if os.name == "nt" else local
+    if check.startswith("//"):
+        die("refused file URL with host or UNC path: %s" % q(url))
+    return local
 
 
 def die(msg):
@@ -837,6 +850,15 @@ def _entry_problem(name, version):
             "1.2.3, not %r %r" % (name, version))
 
 
+def _entry_problem(name, version):
+    """Why a build cannot use a package of this name and version, or None. Both go into the
+    name of its folder and its archive."""
+    if type(name) is str and type(version) is str and _NAME_OK.match(name) and _VERS.fullmatch(version):
+        return None
+    return ("a name has only lowercase letters and digits, underscores and dashes, starting with "
+            "a letter, and a version three numbers, as in 1.2.3")
+
+
 def _load_dependency(name, entry, base, archives, problems):
     """One entry of the program's `packages`, with its own manifest if it is here. `archives`:
     folders that may hold NAME-VERSION.zip, the first one that does counts."""
@@ -1407,6 +1429,12 @@ def cmd_tree(args):
 LOCK_FILE = "Rattle.lock.json"
 LOCK_FORMAT_VERSION = 1
 
+# The advisory list ships with the tool: reviewed packages with a known
+# vulnerability, so that a project cannot silence the check by carrying its
+# own copy. `advisories` checks the lock against it.
+ADVISORIES_FILE = "advisories.json"
+ADVISORIES_FORMAT_VERSION = 1
+
 
 def _lock_problems(lock):
     """What is wrong with the choice of versions in LOCK, as the build sees it: a
@@ -1613,6 +1641,78 @@ def cmd_lock(args):
         return
     write_own(path, path.parent, text)
     print("cargo rattle: wrote %s (%d package(s))" % (path.name, len(lock["packages"])))
+
+
+# ---------------------------------------------------------------------------
+# Advisories: `cargo rattle advisories` checks the lock file against the
+# advisory list that ships with the tool, and exits 1 when a locked package
+# has a known vulnerability, as `cargo audit` does against the RustSec
+# database. It reads local files only and never downloads.
+
+def _advisories_path():
+    """The advisory list: advisories.json beside this script, reviewed in the
+    repo, so a project with a vulnerability cannot empty its own copy."""
+    return Path(__file__).resolve().parent / ADVISORIES_FILE
+
+
+def _read_advisories():
+    """(package, affected, fixed, description) per entry of the advisory list,
+    or die. The list is reviewed data: a malformed entry is a refusal naming
+    it, never a package that goes unchecked by accident."""
+    path = _advisories_path()
+    if not path.is_file():
+        die("the advisory list %s is not here; it ships with `cargo rattle`" % path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        die("%s is not valid JSON: %s" % (path, e))
+    if type(data) is not dict or data.get("format_version") != ADVISORIES_FORMAT_VERSION \
+            or type(data.get("advisories")) is not list:
+        die("%s is not an advisory list of format_version %d"
+            % (path, ADVISORIES_FORMAT_VERSION))
+    advisories = []
+    for i, entry in enumerate(data["advisories"]):
+        if type(entry) is not dict or type(entry.get("package")) is not str \
+                or not entry["package"] or type(entry.get("description")) is not str \
+                or not entry["description"]:
+            die("%s: advisory %d is not an object with a `package` and a `description`"
+                % (path, i))
+        affected = entry.get("affected")
+        if type(affected) is not list or not affected or any(
+                type(v) is not str or not _VERS.fullmatch(v) for v in affected):
+            die("%s: advisory %d (%s): `affected` has to be a non-empty list of "
+                "versions like 1.2.3" % (path, i, entry["package"]))
+        fixed = entry.get("fixed")
+        if type(fixed) is not str or not _VERS.fullmatch(fixed):
+            die("%s: advisory %d (%s): `fixed` has to be a version like 1.2.3"
+                % (path, i, entry["package"]))
+        advisories.append((entry["package"], affected, fixed, entry["description"]))
+    return advisories
+
+
+def cmd_advisories(args):
+    """Check every package of the lock against the advisory list: print each
+    match with the version that fixes it and exit 1, or say there are none."""
+    folder = Path(args.folder or ".")
+    path = lock_folder(folder) / LOCK_FILE
+    lock = _read_lock(path)
+    if lock is None:
+        die("no %s in %s; run `cargo rattle lock` first" % (LOCK_FILE, path.parent))
+    advisories = _read_advisories()
+    hits = [(pkg["name"], pkg.get("version"), fixed, description)
+            for pkg in lock["packages"]
+            for name, affected, fixed, description in advisories
+            if pkg["name"] == name and pkg.get("version") in affected]
+    if not hits:
+        print("cargo rattle: no known vulnerabilities in the %d package(s) of %s"
+              % (len(lock["packages"]), path.name))
+        return
+    for name, version, fixed, description in hits:
+        print("  %s %s: %s (fixed in %s)" % (name, version, description, fixed))
+    print("cargo rattle: %d of %d package(s) in %s %s a known vulnerability"
+          % (len(hits), len(lock["packages"]), path.name,
+             "has" if len(hits) == 1 else "have"))
+    sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -2059,8 +2159,8 @@ def cmd_vendor(args):
     # A vendored folder may not be, or hold, a package that is a `path` already.
     for name, _entry in todo:
         dest = out / name
-        if (dest.exists() or dest.is_symlink()) and (
-                dest.is_symlink() or not (dest / CHECKSUM_FILE).is_file()):
+        if (dest.exists() or is_link(dest)) and (
+                is_link(dest) or not (dest / CHECKSUM_FILE).is_file()):
             problems.append((name, "%s exists and was not written by `cargo rattle "
                              "vendor`; move it away" % dest))
         for other, _e, folder in kept:
@@ -2109,7 +2209,7 @@ def cmd_vendor(args):
         keep = set(packages) | {f.relative_to(out).parts[0] for _n, _e, f in kept
                                 if f != out and out in f.parents}
         for child in sorted(out.iterdir()):
-            if child.name not in keep and child.is_dir() and not child.is_symlink() \
+            if child.name not in keep and child.is_dir() and not is_link(child) \
                     and (child / CHECKSUM_FILE).is_file():
                 shutil.rmtree(child)
                 print("cargo rattle: removed %s (no entry names it)" % child.name,
@@ -3141,21 +3241,14 @@ def _must_own(package, name, who, notes, checked):
     checked.append("you (%s) are an owner of %s" % (who[1], name))
 
 
-# Whether crates.bzl takes `requires` and a `deps` entry for a crate of another
-# package. It takes neither today (`_LATER`, and `_dep`, which knows only a crate of
-# the package itself and of Rattle's library), so a package that uses another cannot
-# be built, and the index must not hold one. Step 3 of the RFC for packages makes this
-# True; then the rest of the rules for `requires` (it exists, it is not yanked) apply.
-CRATES_BZL_TAKES_OTHER_PACKAGES = False
 _NOT_LIBRARY = frozenset(["antt", "cargo", "rattle"])  # reserved, but no crate of the library
 
 
 def refuse_other_packages(manifest, reserved):
-    """Refuse a manifest that crates.bzl refuses for naming another package."""
-    if manifest.get("requires"):
-        raise Refusal("requires-unsupported", "the manifest has `requires`, which crates.bzl "
-                      "refuses until step 3 of the RFC for packages lands, so nobody could "
-                      "build this package. Take `requires` out of the manifest")
+    """Refuse a manifest that crates.bzl refuses for a `deps` entry: each names a crate of
+    this package, of Rattle's library, or of a package in `requires`. A crate is named
+    after its package, so the part before the first underscore says which one has it."""
+    requires = manifest.get("requires") or {}
     own = set(manifest["crates"])
     library = set(reserved) - _NOT_LIBRARY
     for crate, settings in manifest["crates"].items():
@@ -3163,11 +3256,13 @@ def refuse_other_packages(manifest, reserved):
             continue
         for key in ("deps", "test_deps"):
             for dep in settings.get(key, []) if type(settings.get(key, [])) is list else []:
-                if dep not in own and dep not in library:
-                    raise Refusal("deps-other-package", "`%s` of the crate %s names %s, which "
-                                  "is neither a crate of this package nor of Rattle's library; "
-                                  "crates.bzl refuses a crate of another package until step 3 "
-                                  "of the RFC for packages lands" % (key, q(crate), q(dep)))
+                if dep in own or dep in library:
+                    continue
+                if type(dep) is str and _CRATE_NAME.fullmatch(dep) and dep.split("_")[0] in requires:
+                    continue
+                raise Refusal("deps-other-package", "`%s` of the crate %s names %s, which "
+                              "is no crate of this package, of Rattle's library or of a "
+                              "package in `requires`" % (key, q(crate), q(dep)))
 
 
 def plan_publish(index, archive, manifest, *, url, license, description, repository, who):
@@ -3180,8 +3275,7 @@ def plan_publish(index, archive, manifest, *, url, license, description, reposit
                "manifest in the archive",
                "the names in the archive follow V5 (one top folder, nothing that Windows "
                "or Bazel reads otherwise)"]
-    if not CRATES_BZL_TAKES_OTHER_PACKAGES:
-        refuse_other_packages(manifest, read_reserved(index))
+    refuse_other_packages(manifest, read_reserved(index))
     hosts = read_hosts(index)
     host = url.split("/")[2]
     if host not in hosts:
@@ -5643,21 +5737,20 @@ def _search_text(value, most=MOST_TEXT):
 
 
 def _listing_entry(item, where):
-    """One entry of search.json, or a Refusal that names it. The file is not trusted:
-    what it holds is shown in a terminal."""
+    """A checked terminal entry, or None for a name this client cannot read."""
     if type(item) is not dict or type(item.get("name")) is not str \
-            or not _INDEX_NAME.fullmatch(item["name"]) or len(item["name"]) > LONGEST_NAME \
             or type(item.get("version")) is not str or not _VERS.fullmatch(item["version"]) \
             or type(item.get("description")) is not str or type(item.get("yanked")) is not bool:
         raise Refusal("search-invalid", "%s has an entry that is not {\"name\", \"version\", "
-                      "\"description\", \"yanked\"} of the right forms: %s" % (where, q(item, 80)))
+                      "\"description\", \"yanked\"} of the right forms" % where)
+    if not _INDEX_NAME.fullmatch(item["name"]) or len(item["name"]) > LONGEST_NAME:
+        return None
     return {"name": item["name"], "version": item["version"], "yanked": item["yanked"],
             "description": _search_text(item["description"])}
 
 
 def read_listing(index):
-    """The list of every package of IndexSource `index`, each as {name, version, yanked,
-    description}: from its folder, or from the search.json of its site."""
+    """The readable entries from the folder or search.json, and the count of skipped names."""
     if index.local:
         listing = []
         for name in index.names():
@@ -5671,7 +5764,7 @@ def read_listing(index):
             listing.append({"name": name, "version": shown, "yanked": not open_,
                             "description": _search_text(description) if type(description) is str
                             else ""})
-        return listing
+        return listing, 0
     address = search_address(index.where)
     data = fetch(address, MOST_SEARCH, missing_ok=True)
     if data is None:
@@ -5684,7 +5777,13 @@ def read_listing(index):
         raise Refusal("search-invalid", "%s is not valid JSON" % q(address, 100)) from None
     if type(items) is not list:
         raise Refusal("search-invalid", "%s is not a list" % q(address, 100))
-    return [_listing_entry(item, q(address, 100)) for item in items]
+    where = q(address, 100)
+    listing = []
+    for item in items:
+        entry = _listing_entry(item, where)
+        if entry is not None:
+            listing.append(entry)
+    return listing, len(items) - len(listing)
 
 
 def search_matches(listing, query):
@@ -5712,7 +5811,11 @@ def _printable(text, encoding):
 
 def cmd_search(args):
     query = " ".join(args.query)
-    found = search_matches(read_listing(IndexSource(args.index)), query)
+    listing, skipped = read_listing(IndexSource(args.index))
+    if skipped:
+        print("cargo rattle: %d %s a newer cargo rattle" %
+              (skipped, "package needs" if skipped == 1 else "packages need"), file=sys.stderr)
+    found = search_matches(listing, query)
     if not found:
         print("cargo rattle: no package matches %s" % (q(query, 60) if query else "anything"),
               file=sys.stderr)
@@ -5894,10 +5997,10 @@ def cmd_install(args):
         if name in record:
             die("%s is already installed (from %s); add --force to replace it"
                 % (name, record[name]["path"]))
-        if dest.exists() or dest.is_symlink():
+        if dest.exists() or is_link(dest):
             die("%s exists and was not installed by `cargo rattle`; add --force to replace it"
                 % dest)
-    if dest.is_dir() and not dest.is_symlink():
+    if dest.is_dir() and (not is_link(dest) or os.name == "nt"):
         die("%s is a folder" % dest)
 
     print("cargo rattle: building %s in %s" % (label, folder))
@@ -5955,7 +6058,7 @@ def cmd_uninstall(args):
             "removed" % (root, ", ".join(q(m) for m in missing)))
     for name in names:
         dest = root / "bin" / name
-        if dest.is_dir() and not dest.is_symlink():
+        if dest.is_dir() and not is_link(dest):
             die("%s is a folder, not a program; it was left alone" % dest)
     for name in names:
         dest = root / "bin" / name
@@ -6427,16 +6530,16 @@ def _holds_archive(folder, data):
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             want = {rel: entry_bytes(z, info) for rel, info in files}
         have = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*")
-                if p.is_symlink() or not p.is_dir()}
-        return not folder.is_symlink() and have.keys() == want.keys() \
-            and all(not p.is_symlink() and p.read_bytes() == want[k] for k, p in have.items())
+                if is_link(p) or not p.is_dir()}
+        return not is_link(folder) and have.keys() == want.keys() \
+            and all(not is_link(p) and p.read_bytes() == want[k] for k, p in have.items())
     except (OSError, Refusal, *_ZIP_ERRORS):
         return False
 
 
 def _put_away(path):
     """Remove what is at `path`, a link itself and not what it leads to."""
-    if path.is_symlink() or path.is_file():
+    if is_link(path) or path.is_file():
         path.unlink()
     elif path.exists():
         shutil.rmtree(path)
@@ -8436,22 +8539,28 @@ def cmd_clean(args):
     root, target = target_root(project, args)
     if args.release:
         target = own_path(target, root) / "release"
-    if not target.exists() and not target.is_symlink():
-        say("Removed", "0 files", False)
+    verb = "Summary" if args.dry_run else "Removed"
+    if not target.exists() and not is_link(target):
+        say(verb, "0 files", False)
         return
     files, size = 0, 0
-    if target.is_symlink() or not target.is_dir():
-        target.unlink()
+    if is_link(target) or not target.is_dir():
+        if not args.dry_run:
+            target.unlink()
     else:
         for path in target.rglob("*"):
-            if path.is_file() and not path.is_symlink():
+            if path.is_file() and not is_link(path):
                 files += 1
                 size += path.stat().st_size
-        if sys.version_info >= (3, 12):
+        if args.dry_run:
+            pass
+        elif sys.version_info >= (3, 12):
             shutil.rmtree(target, onexc=_make_writable)
         else:
             shutil.rmtree(target, onerror=_make_writable)
-    say("Removed", "%d file%s, %s total" % (files, "" if files == 1 else "s", _bytes(size)), False)
+    say(verb, "%d file%s, %s total" % (files, "" if files == 1 else "s", _bytes(size)), False)
+    if args.dry_run:
+        print("warning: no files deleted due to --dry-run", file=sys.stderr)
 
 
 def load_project_for_clean(args):
@@ -8466,6 +8575,9 @@ def load_project_for_clean(args):
 
 def _make_writable(function, path, _error):
     """A read-only file (Windows keeps the flag on what it copies) must not stop `clean`."""
+    if is_link(Path(path)):
+        os.unlink(path)
+        return
     os.chmod(path, 0o700)
     function(path)
 
@@ -8475,6 +8587,164 @@ def _bytes(count):
         if count < 1024 or unit == "GiB":
             return ("%d%s" % (count, unit)) if unit == "B" else "%.1f%s" % (count, unit)
         count /= 1024.0
+
+
+# --- doctor and watch --------------------------------------------------------
+
+def _asked(question, *args):
+    """(answer, None), or (None, why) when the question ends in a refusal: `doctor` reports what
+    would stop another command, and goes on."""
+    try:
+        return question(*args), None
+    except SystemExit as e:
+        return None, re.sub(r"\Acargo rattle: ", "", str(e.code))
+    except OSError as e:
+        return None, str(e)
+
+
+def _doctor_compiler(option):
+    """(ok, text) about the compiler: which one a build takes, and whether it starts."""
+    compiler, why = _asked(compiler_or_die, option)
+    if compiler is None:
+        return False, why
+    answer, why = _asked(run_compiler, [str(compiler.exe), "--print", "compiler-path"], Path.cwd())
+    if answer is None:
+        return False, why
+    status, out, err = answer
+    if status != 0:
+        lines = (err or out).strip().splitlines()
+        return False, "%s does not run here (%s)%s" % (
+            compiler.exe, exit_text(status), ": " + lines[-1] if lines else "")
+    return True, "%s, for %s" % (compiler.exe, compiler.target)
+
+
+def _doctor_project(manifest_path):
+    """(ok, text) about the project here. Reads its manifests, and downloads nothing."""
+    if not manifest_path and package_root(Path.cwd().resolve()) is None:
+        return None, "none here: `cargo rattle new NAME` starts one"
+    file, why = _asked(find_manifest, manifest_path)
+    if file is None:
+        return False, why
+    manifest, why = _asked(_json_object, file)
+    if manifest is None:
+        return False, why
+    found, why = _asked(locate, file.parent)
+    if why is not None:
+        return False, why
+    if found is not None and found[1] is None:
+        return True, "the workspace %s, with %d members" % (file, len(found[0].members))
+    if "crates" in manifest:
+        crates, why = _asked(_crates_table, manifest, file)
+        if crates is None:
+            return False, why
+    return True, str(file)
+
+
+def cmd_doctor(args):
+    """Say what a build needs and what is there. The status is 1 when a build could not start."""
+    _safe_streams()
+    checks = [("compiler",) + _doctor_compiler(args.compiler),
+              ("project",) + _doctor_project(args.manifest_path)]
+    linker = find_c_compiler()
+    checks.append(("C compiler", True, str(linker)) if linker else
+                  ("C compiler", None, "none on PATH: only a program that links C code needs one"))
+    for name, use in (("bazel", "proofs and the `rattle_test` targets need it"),
+                      ("git", "`add --git` needs it"),
+                      ("gh", "`publish --submit` and `yank --submit` need it")):
+        found = program_on_path(name)
+        checks.append((name, True, found) if found else (name, None, "not on PATH: " + use))
+    for name, ok, text in checks:
+        print("%-7s %-10s  %s" % ("ok" if ok else "note" if ok is None else "problem", name, text))
+    problems = sum(ok is False for _, ok, _ in checks)
+    if problems:
+        print("\n%d problem%s" % (problems, "" if problems == 1 else "s"))
+        sys.exit(1)
+    print("\nready to build")
+
+
+_WATCH_SECONDS = 0.5  # between two looks at the files
+
+
+def watched_files(root):
+    """{path: (size, time of the last write)} of the files below `root` that a build can read. The output
+    folder, hidden folders and links are passed over."""
+    found = {}
+    for folder, folders, files in os.walk(root):
+        top = Path(folder) == root
+        folders[:] = [name for name in folders if not name.startswith(".")
+                      and not (name == "target" and (top or MANIFEST in files))
+                      and not is_link(os.path.join(folder, name))]
+        for name in files:
+            if name.startswith("."):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue  # an editor put another file in its place just now
+            if stat.S_ISREG(info.st_mode):
+                found[path] = (info.st_size, info.st_mtime_ns)
+    return found
+
+
+def _watch_commands(texts):
+    """The words of each command that `watch` runs."""
+    commands = []
+    for text in texts or ["check"]:
+        try:
+            words = shlex.split(text)
+        except ValueError as e:
+            die("--exec %s cannot be read: %s" % (q(text), e))
+        if not words:
+            die("--exec needs a command, like `test`")
+        if words[0] == "watch":
+            die("--exec takes another command than `watch` itself")
+        commands.append(words)
+    return commands
+
+
+def _watch_run(command):
+    """Run `cargo rattle COMMAND` and return its status."""
+    plus = [] if _plus_toolchain is None else ["+" + _plus_toolchain]
+    return subprocess.call([sys.executable, os.path.abspath(__file__)] + plus + command)
+
+
+def _watch_wait(root, seen):
+    """Wait until a file differs from `seen`, and then until nothing changes between two looks, so that
+    an editor that saves many files starts one run."""
+    while True:
+        time.sleep(_WATCH_SECONDS)
+        now = watched_files(root)
+        if now != seen:
+            break
+    while True:
+        time.sleep(_WATCH_SECONDS)
+        later = watched_files(root)
+        if later == now:
+            return
+        now = later
+
+
+def cmd_watch(args):
+    """Run the commands, and again after each change, until Ctrl+C."""
+    _safe_streams()
+    commands = _watch_commands(args.exec)
+    here = find_manifest(None).parent
+    found = locate(here)
+    root = here if found is None else found[0].root
+    try:
+        while True:
+            seen = watched_files(root)  # before the run: a file saved during it starts another
+            for command in commands:
+                say("Running", "cargo rattle " + shlex.join(command))
+                status = _watch_run(command)
+                if status != 0:
+                    say("Failed", "cargo rattle %s (%s)" % (shlex.join(command), exit_text(status)))
+                    break
+            say("Watching", "%s for changes (Ctrl+C stops)" % root)
+            _watch_wait(root, seen)
+    except KeyboardInterrupt:
+        sys.exit(_BUILD_INTERRUPTED)
 
 
 # --- new and init ----------------------------------------------------------
@@ -8693,13 +8963,13 @@ def installed_toolchains():
     if not folder.is_dir():
         return []
     return sorted(p.name for p in folder.iterdir()
-                  if _TOOLCHAIN_NAME.fullmatch(p.name) and (p.is_dir() or p.is_symlink()))
+                  if _TOOLCHAIN_NAME.fullmatch(p.name) and (p.is_dir() or is_link(p)))
 
 
 def installed_sha256(folder):
     """The sha256 of the archive that an installed toolchain came from, or None for one that
     was linked."""
-    if folder.is_symlink():
+    if is_link(folder):
         return None
     try:
         data = read_json(folder / TOOLCHAIN_RECORD)
@@ -8912,7 +9182,7 @@ def cmd_toolchain_uninstall(args):
         die("not installed: %s; nothing was removed" % ", ".join(missing))
     for name in names:
         folder = toolchain_folder(name)
-        if folder.is_symlink():
+        if is_link(folder):
             folder.unlink()  # the link; the folder that you built stays
         else:
             # Renamed first, so a removal that is cut short leaves no half toolchain.
@@ -8931,7 +9201,7 @@ def cmd_toolchain_list(_args):
     for name in names:
         folder = toolchain_folder(name)
         print(name + (" (default)" if name == default else "")
-              + (" -> %s" % os.readlink(folder) if folder.is_symlink() else ""))
+              + (" -> %s" % os.readlink(folder) if is_link(folder) else ""))
 
 
 def cmd_toolchain_default(args):
@@ -9058,6 +9328,17 @@ def main():
                    "from a file:/// url or --archives, and what is not there from the "
                    "old lock file")
     p.set_defaults(fn=cmd_lock)
+
+    p = sub.add_parser(
+        "advisories",
+        help="check the lock against the list of known vulnerabilities",
+        description="Check every package of Rattle.lock.json against the advisory list "
+                    "that ships with `cargo rattle` (advisories.json beside the script): "
+                    "print each affected package with the advisory's description and the "
+                    "version that fixes it, and exit 1. With no match it says so and "
+                    "exits 0. Reads local files only and never downloads.")
+    p.add_argument("folder", nargs="?", help="a program folder (default: .)")
+    p.set_defaults(fn=cmd_advisories)
 
     p = sub.add_parser(
         "vendor", help="copy the source of every dependency into the repo",
@@ -9367,7 +9648,26 @@ def main():
     p.add_argument("-r", "--release", action="store_true", help="remove only target/release")
     p.add_argument("--manifest-path", metavar="FILE", help="the Rattle.json to read")
     p.add_argument("--target-dir", metavar="DIR", help="the output folder to remove")
+    p.add_argument("--dry-run", action="store_true", help="print how much would go and remove nothing")
     p.set_defaults(fn=cmd_clean)
+
+    p = sub.add_parser(
+        "doctor", help="say whether a build can start here, and what is missing",
+        description="Look for the compiler that a build takes and start it once, read the manifests of the "
+                    "project here, and look for the programs that some commands need. Changes nothing "
+                    "and downloads nothing. The exit status is 1 when a build could not start.")
+    p.add_argument("--compiler", metavar="DIR", help="the compiler to look at, as `build` takes it")
+    p.add_argument("--manifest-path", metavar="FILE", help="the Rattle.json to read")
+    p.set_defaults(fn=cmd_doctor)
+
+    p = sub.add_parser(
+        "watch", help="run a command again after each change, as cargo-watch does",
+        description="Run `cargo rattle check`, and again each time a file of the package or workspace "
+                    "changes, until Ctrl+C. target, hidden files and links are not looked at.")
+    p.add_argument("-x", "--exec", action="append", metavar="COMMAND",
+                   help="the command to run in place of check, like \"test parser\". Give it again for a "
+                        "second one, which runs when the first succeeds")
+    p.set_defaults(fn=cmd_watch)
 
     p = sub.add_parser(
         "toolchain", help="install, link, list and choose compilers, as rustup does",

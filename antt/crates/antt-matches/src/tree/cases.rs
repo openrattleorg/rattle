@@ -171,7 +171,7 @@ pub(crate) fn held_to_the_declaration<S: Sem>(
                 };
                 return refuse(s, why, pat.at());
             };
-            let Some((nth, _, decl)) = declared.pick(cons) else {
+            let Some((nth, _, decl)) = s.picked(declared, cons) else {
                 let why = Why::WrongConstructor {
                     candidates: cons.clone(),
                     place: *at,

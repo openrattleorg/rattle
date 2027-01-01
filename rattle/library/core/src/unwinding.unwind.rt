@@ -1,0 +1,156 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a panic that unwinds needs.
+//!
+//! A panic sets this thread's word and returns. After each call the compiler reads the word, and if it is set, drops
+//! what the function holds and returns too. So it adds no such test to what is in this file.
+
+use crate::intrinsics;
+use crate::sync::atomic::AtomicUsize;
+
+pub use crate::panicking::ending::{Handler, set_handler};
+
+/// It is 0 unless a panic is unwinding. Then it is a pointer to the panic's payload, whose type `std` knows.
+#[thread_local]
+static WORD: AtomicUsize;
+
+/// How many of this thread's panics wait while a function drops what it holds.
+#[thread_local]
+static WAITING: AtomicUsize;
+
+#[inline]
+fn replace(new: *mut u8) -> *mut u8 {
+    unsafe {
+        let cell = &raw const WORD as *mut *mut u8;
+        let old = *cell;
+        *cell = new;
+        old
+    }
+}
+
+/// A private function, since a public `const fn` may not name a thread local.
+#[inline]
+const fn is_set() -> bool {
+    unsafe { *(&raw const WORD as *const usize) != 0 }
+}
+
+/// A constant runs this too, after the calls in a `const fn`. There the word is always 0.
+#[inline]
+pub const fn is_unwinding() -> bool {
+    is_set()
+}
+
+/// Starts to unwind once its caller returns. The pointer may not be null.
+#[cold]
+#[inline(never)]
+pub fn begin(payload: *mut u8) {
+    replace(payload);
+}
+
+/// Stops the unwinding, and gives the pointer to the payload.
+#[inline]
+pub fn take() -> *mut u8 {
+    replace(0 as *mut u8)
+}
+
+/// A panic that waits while a function drops what it holds. It goes on once this is dropped.
+pub struct Suspended(*mut u8);
+
+#[cold]
+#[inline(never)]
+pub fn suspend() -> Suspended {
+    count(1);
+    Suspended(take())
+}
+
+/// Whether this runs in a destructor because of a panic.
+#[inline]
+pub fn is_panicking() -> bool {
+    waiting() != 0
+}
+
+#[inline]
+fn count(more: usize) {
+    unsafe {
+        let waiting = &raw const WAITING as *mut usize;
+        *waiting = (*waiting).wrapping_add(more);
+    }
+}
+
+impl Drop for Suspended {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        count(!0);
+        replace(self.0);
+    }
+}
+
+/// Stands in a function whose values are in pieces while it calls something that may panic. Such a panic ends the
+/// program, since it would find a value that isn't there or drop one twice.
+#[macro_export]
+macro_rules! unfinished {
+    () => {
+        let _unfinished = $crate::unwinding::Unfinished::new();
+    };
+}
+
+/// It holds how many panics waited when it was made. One more waits if a panic drops it.
+pub struct Unfinished(usize);
+
+impl Unfinished {
+    #[inline]
+    pub fn new() -> Unfinished {
+        Unfinished(waiting())
+    }
+}
+
+impl Drop for Unfinished {
+    #[inline]
+    fn drop(&mut self) {
+        if waiting() != self.0 {
+            end_program();
+        }
+    }
+}
+
+#[inline]
+fn waiting() -> usize {
+    unsafe { *(&raw const WAITING as *const usize) }
+}
+
+/// What a panic calls if it would leave a function that can't unwind.
+#[cold]
+#[inline(never)]
+#[partial]
+pub fn end_program() {
+    take();
+    crate::panicking::ending::end_program("panic in a function that cannot unwind")
+}
+
+/// What a panic calls if it would leave a destructor. The words are the start of its type's name, as bytes from the
+/// lowest up, and then zeros.
+#[cold]
+#[inline(never)]
+#[partial]
+pub fn end_destructor(first: u64, second: u64, third: u64, fourth: u64) {
+    take();
+    crate::panicking::ending::end_destructor([first, second, third, fourth])
+}
+
+/// Gives the pointer to the payload if the function panics.
+#[inline]
+#[partial]
+pub fn attempt<F: FnOnce() -> R, R>(function: F) -> Result<R, *mut u8>
+    requires { F-FnOnce.pre function tt }
+{
+    let value = function();
+    if is_unwinding() {
+        // Nothing has made this value.
+        intrinsics::forget(value);
+        Err(take())
+    } else {
+        Ok(value)
+    }
+}

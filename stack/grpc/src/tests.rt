@@ -1,0 +1,340 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::time::Duration;
+
+use http2::frame::ErrorCode;
+use http2::hpack::Header;
+
+use crate::status::{decode_text, encode_text};
+use crate::{answer_head, answer_only, answer_trailers, put, read_call, timeout};
+use crate::{Call, Code, Event, Metadata, Method, NotSendable, Reader, Refusal, Reply, Status, DEFAULT_LIMIT};
+
+fn fields(pairs: &[(&str, &str)]) -> Vec<Header> {
+    pairs.iter().map(|(name, value): &(&str, &str)| Header::new(name.as_bytes(), value.as_bytes())).collect()
+}
+
+fn metadata(pairs: &[(&str, &[u8])]) -> Metadata {
+    let mut out = Metadata::new();
+    for (name, value) in pairs {
+        out.insert(name, value).unwrap();
+    }
+    out
+}
+
+#[test]
+fn codes_have_grpcs_numbers() {
+    for (number, code) in [(0, Code::Ok), (1, Code::Cancelled), (2, Code::Unknown), (4, Code::DeadlineExceeded),
+        (8, Code::ResourceExhausted), (12, Code::Unimplemented), (13, Code::Internal), (14, Code::Unavailable),
+        (16, Code::Unauthenticated)]
+    {
+        assert_eq!((code.number() as u32, Code::from_number(number)), (number, code));
+    }
+    for number in 0..17 {
+        assert_eq!(Code::from_number(number).number() as u32, number);
+    }
+    assert_eq!([Code::from_number(17), Code::from_number(u32::MAX)], [Code::Unknown, Code::Unknown]);
+}
+
+#[test]
+fn a_status_reads_well() {
+    assert_eq!(Status::new(Code::NotFound, "no such order").to_string(), "NotFound: no such order");
+    assert_eq!(Status::ok().to_string(), "Ok");
+    assert!(Status::ok().is_ok() && !Status::new(Code::Unknown, "").is_ok());
+}
+
+#[test]
+fn http_statuses_and_resets_become_codes_as_grpc_says() {
+    for (status, code) in [(400, Code::Internal), (401, Code::Unauthenticated), (403, Code::PermissionDenied),
+        (404, Code::Unimplemented), (429, Code::Unavailable), (502, Code::Unavailable), (503, Code::Unavailable),
+        (504, Code::Unavailable), (500, Code::Unknown), (200, Code::Unknown), (302, Code::Unknown)]
+    {
+        assert_eq!(Status::from_http(status).code, code, "{status}");
+    }
+    for (number, code) in [(0, Code::Internal), (1, Code::Internal), (2, Code::Internal), (3, Code::Internal),
+        (4, Code::Internal), (5, Code::Unknown), (6, Code::Internal), (7, Code::Unavailable), (8, Code::Cancelled),
+        (9, Code::Internal), (10, Code::Internal), (11, Code::ResourceExhausted), (12, Code::PermissionDenied),
+        (13, Code::Unknown), (14, Code::Unknown)]
+    {
+        assert_eq!(Status::from_reset(ErrorCode(number)).code, code, "{number}");
+    }
+}
+
+#[test]
+fn a_status_text_travels_as_printable_ascii() {
+    for (text, sent) in [("a b~", "a b~"), ("100%", "100%25"), ("é\n", "%C3%A9%0A"), ("\u{7f}", "%7F"), ("", "")] {
+        assert_eq!(encode_text(text), sent.as_bytes());
+        assert_eq!(decode_text(sent.as_bytes()), text);
+    }
+    // What is broken stays as it is, and the rest is still read.
+    for (sent, text) in [("%", "%"), ("%4", "%4"), ("%4g%41", "%4gA"), ("%c3%a9", "é"), ("%FF!", "\u{fffd}!"), ("%%41", "%A")] {
+        assert_eq!(decode_text(sent.as_bytes()), text);
+    }
+}
+
+#[test]
+fn a_timeout_takes_the_smallest_unit_that_fits_and_rounds_up() {
+    for (time, sent) in [
+        (Duration::ZERO, "1n"),
+        (Duration::from_nanos(99_999_999), "99999999n"),
+        (Duration::from_nanos(100_000_000), "100000u"),
+        (Duration::from_nanos(100_000_001), "100001u"),
+        (Duration::from_secs(5), "5000000u"),
+        (Duration::from_secs(100), "100000m"),
+        (Duration::from_secs(100_000), "100000S"),
+        (Duration::from_secs(100_000_000), "1666667M"),
+        (Duration::from_secs(6_000_000_000), "1666667H"),
+        (Duration::MAX, "99999999H"),
+    ] {
+        assert_eq!(timeout::encode(time), sent, "{time:?}");
+    }
+}
+
+#[test]
+fn a_timeout_is_one_to_eight_digits_and_a_unit() {
+    for (sent, time) in [("7n", Duration::from_nanos(7)), ("7u", Duration::from_micros(7)), ("7m", Duration::from_millis(7)),
+        ("7S", Duration::from_secs(7)), ("7M", Duration::from_secs(420)), ("7H", Duration::from_secs(25_200)),
+        ("99999999H", Duration::from_secs(359_999_996_400)), ("0S", Duration::ZERO)]
+    {
+        assert_eq!(timeout::decode(sent.as_bytes()), Some(time), "{sent}");
+    }
+    for sent in ["", "S", "7", "7s", "7h", "123456789n", "-1S", "+1S", "1.5S", "1 S", " 1S"] {
+        assert_eq!(timeout::decode(sent.as_bytes()), None, "{sent}");
+    }
+}
+
+#[test]
+fn messages_come_out_whole_however_the_bytes_are_cut() {
+    let mut bytes = Vec::new();
+    let long = vec![7; 300];
+    for message in [b"hi".as_slice(), b"", &long] {
+        assert!(put(message, &mut bytes));
+    }
+    assert_eq!(&bytes[..12], &[0, 0, 0, 0, 2, b'h', b'i', 0, 0, 0, 0, 0]);
+    assert_eq!(&bytes[12..18], &[0, 0, 0, 1, 44, 7]);
+    for size in [1, 2, 5, 6, 7, 11, bytes.len()] {
+        let mut reader = Reader::new(300);
+        let mut got = Vec::new();
+        for part in bytes.chunks(size) {
+            reader.push(part);
+            while let Some(message) = reader.next().unwrap() {
+                got.push(message);
+            }
+        }
+        assert_eq!(got, vec![b"hi".to_vec(), Vec::new(), long.clone()], "{size}");
+        assert!(reader.is_empty());
+    }
+}
+
+#[test]
+fn a_message_that_breaks_a_rule_is_refused_at_its_prefix() {
+    let code = |bytes: &[u8]| {
+        let mut reader = Reader::new(3);
+        reader.push(bytes);
+        reader.next().map_err(|status: Status| status.code)
+    };
+    assert_eq!(code(&[1]), Err(Code::Internal));
+    assert_eq!(code(&[2]), Err(Code::Internal));
+    assert_eq!(code(&[0, 0, 0, 0, 4]), Err(Code::ResourceExhausted));
+    assert_eq!(code(&[0, 255, 255, 255, 255]), Err(Code::ResourceExhausted));
+    assert_eq!(code(&[0, 0, 0, 0]), Ok(None));
+    assert_eq!(code(&[0, 0, 0, 0, 3, 1, 2]), Ok(None));
+    assert_eq!(code(&[0, 0, 0, 0, 3, 1, 2, 3]), Ok(Some(vec![1, 2, 3])));
+    let mut reader = Reader::new(3);
+    reader.push(&[0, 0]);
+    assert!(reader.next() == Ok(None) && !reader.is_empty());
+}
+
+#[test]
+fn metadata_takes_only_what_can_be_sent() {
+    let mut metadata = Metadata::new();
+    for name in ["", "Name", "a b", "é", ":path"] {
+        assert_eq!(metadata.insert(name, b"x"), Err(NotSendable::Name), "{name}");
+    }
+    for name in ["grpc-status", "grpc-anything", "grpc-trace-bin", "te", "content-type", "user-agent", "connection"] {
+        assert_eq!(metadata.insert(name, b"x"), Err(NotSendable::Reserved), "{name}");
+    }
+    for value in [b" x".as_slice(), b"x ", b"a\nb", b"\x7f", "é".as_bytes()] {
+        assert_eq!(metadata.insert("x", value), Err(NotSendable::Value));
+        assert_eq!(metadata.insert("x-bin", value), Ok(()));
+    }
+    metadata.insert("a.b_c-0", b"one two").unwrap();
+    metadata.insert("a.b_c-0", b"").unwrap();
+    assert_eq!(metadata.get("a.b_c-0"), Some(b"one two".as_slice()));
+    assert_eq!(metadata.get("other"), None);
+    assert_eq!(metadata.iter().count(), 7);
+}
+
+#[test]
+fn binary_metadata_is_base64_with_padding_or_without() {
+    for (value, sent) in [(b"".as_slice(), ""), (b"f", "Zg"), (b"fo", "Zm8"), (b"foo", "Zm9v"), (b"foob", "Zm9vYg"),
+        (&[0xfb, 0xff, 0xfe], "+//+")]
+    {
+        let head = answer_head(&metadata(&[("k-bin", value)]));
+        assert_eq!(head.last(), Some(&Header::new(b"k-bin", sent.as_bytes())));
+        assert_eq!(Metadata::read(&head).unwrap(), metadata(&[("k-bin", value)]));
+    }
+    let read = |sent: &str| Metadata::read(&fields(&[("k-bin", sent)])).map_err(|status: Status| status.code);
+    assert_eq!(read("Zg=="), Ok(metadata(&[("k-bin", b"f")])));
+    assert_eq!(read("Zg, Zm8=,Zm9v"), Ok(metadata(&[("k-bin", b"f"), ("k-bin", b"fo"), ("k-bin", b"foo")])));
+    for broken in ["Z", "Zg=", "Zg===", "Zm9v=", "Zm9v====", "Z-g_", "Zg==Zg==", "====", "Zg=a"] {
+        assert_eq!(read(broken), Err(Code::Internal), "{broken}");
+    }
+}
+
+#[test]
+fn metadata_that_arrives_leaves_out_what_is_not_the_applications() {
+    let got = Metadata::read(&fields(&[(":status", "200"), ("content-type", "application/grpc"), ("grpc-status", "0"),
+        ("grpc-status-details-bin", "!"), ("x", "1"), ("odd", "\u{e9}"), ("x", "2")]));
+    assert_eq!(got.unwrap(), metadata(&[("x", b"1"), ("x", b"2")]));
+}
+
+#[test]
+fn a_printed_call_hides_who_makes_it() {
+    let shown = format!("{:?}", metadata(&[("authorization", b"Bearer secret"), ("x", b"1"), ("k-bin", b"raw")]));
+    assert_eq!(shown, "{\"authorization\": \"(hidden)\", \"x\": \"1\", \"k-bin\": \"raw\"}");
+}
+
+fn call(timeout: Option<Duration>, metadata: Metadata) -> Call {
+    Call { method: Method::new("shop.v1.Orders", "Get").unwrap(), timeout, metadata }
+}
+
+#[test]
+fn a_call_has_grpcs_head_and_the_server_reads_it_back() {
+    let sent = call(Some(Duration::from_millis(50)), metadata(&[("x-id", b"7"), ("authorization", b"Bearer t"), ("k-bin", &[0])]));
+    let head = sent.head("shop.example:8443", true);
+    let mut wanted = fields(&[
+        (":method", "POST"), (":scheme", "https"), (":path", "/shop.v1.Orders/Get"), (":authority", "shop.example:8443"),
+        ("grpc-timeout", "50000000n"), ("te", "trailers"), ("content-type", "application/grpc"),
+        ("user-agent", "grpc-rattle/0.1.0"), ("x-id", "7"), ("authorization", "Bearer t"), ("k-bin", "AA"),
+    ]);
+    wanted[9].sensitive = true;
+    assert_eq!(head, wanted);
+    assert_eq!(read_call(&head), Ok(sent));
+    let plain = call(None, Metadata::new()).head("a", false);
+    assert_eq!(plain[1], Header::new(b":scheme", b"http"));
+    assert_eq!(read_call(&plain), Ok(call(None, Metadata::new())));
+}
+
+#[test]
+fn a_method_is_two_names_without_a_slash() {
+    for (service, name) in [("", "Get"), ("Orders", ""), ("a/b", "Get"), ("Orders", "a/b"), ("a b", "Get"), ("Orders", "é")] {
+        assert_eq!(Method::new(service, name), None, "{service} {name}");
+    }
+    let method = Method::new("shop.v1.Orders", "Get").unwrap();
+    assert_eq!((method.service(), method.name()), ("shop.v1.Orders", "Get"));
+}
+
+#[test]
+fn a_server_says_why_it_takes_no_call() {
+    let with = |name: &str, value: Option<&str>| {
+        let mut head = call(None, Metadata::new()).head("a", true);
+        head.retain(|field: &Header| field.name != name.as_bytes());
+        head.extend(value.map(|value: &str| Header::new(name.as_bytes(), value.as_bytes())));
+        read_call(&head).map_err(|refusal: Refusal| match refusal {
+            Refusal::Http(status) => (status, Code::Ok),
+            Refusal::Grpc(status) => (200, status.code),
+        })
+    };
+    assert_eq!(with(":method", Some("GET")).unwrap_err(), (405, Code::Ok));
+    for kind in [None, Some("text/html"), Some("application/grpc-web"), Some("application/json")] {
+        assert_eq!(with("content-type", kind).unwrap_err(), (415, Code::Ok), "{kind:?}");
+    }
+    for kind in ["application/grpc+proto", "application/grpc;charset=utf-8"] {
+        assert!(with("content-type", Some(kind)).is_ok(), "{kind}");
+    }
+    for path in [None, Some("/"), Some("/Orders"), Some("/Orders/"), Some("//Get"), Some("/a/b/c"), Some("Orders/Get")] {
+        assert_eq!(with(":path", path).unwrap_err(), (200, Code::Unimplemented), "{path:?}");
+    }
+    assert_eq!(with("grpc-encoding", Some("gzip")).unwrap_err(), (200, Code::Unimplemented));
+    assert!(with("grpc-encoding", Some("identity")).is_ok());
+    assert_eq!(with("grpc-timeout", Some("soon")).unwrap_err(), (200, Code::Internal));
+    assert_eq!(with("k-bin", Some("!")).unwrap_err(), (200, Code::Internal));
+}
+
+/// The bytes of these messages.
+fn stream(messages: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for message in messages {
+        assert!(put(message, &mut out));
+    }
+    out
+}
+
+fn ends(events: Vec<Event>) -> Code {
+    match events.as_slice() {
+        [Event::End(status, _)] => status.code,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An answer whose head has come.
+fn begun() -> Reply {
+    let mut reply = Reply::new(DEFAULT_LIMIT);
+    assert_eq!(reply.response(&answer_head(&Metadata::new()), false), vec![Event::Head(Metadata::new())]);
+    reply
+}
+
+#[test]
+fn an_answer_gives_its_head_its_messages_and_its_end() {
+    let mut reply = Reply::new(DEFAULT_LIMIT);
+    assert_eq!(reply.response(&fields(&[(":status", "103")]), false), vec![]);
+    let first = metadata(&[("x", b"first")]);
+    assert_eq!(reply.response(&answer_head(&first), false), vec![Event::Head(first)]);
+    let bytes = stream(&[b"one", b"two", b"three"]);
+    assert_eq!(reply.data(&bytes[..17], false), vec![Event::Message(b"one".to_vec()), Event::Message(b"two".to_vec())]);
+    assert_eq!(reply.data(&bytes[17..], false), vec![Event::Message(b"three".to_vec())]);
+    let (status, last) = (Status::new(Code::NotFound, "no order é"), metadata(&[("x", b"last")]));
+    let trailers = answer_trailers(&status, &last);
+    assert_eq!(trailers, fields(&[("grpc-status", "5"), ("grpc-message", "no order %C3%A9"), ("x", "last")]));
+    assert_eq!(reply.trailers(&trailers), vec![Event::End(status.clone(), last.clone())]);
+    assert!(reply.is_done());
+    // Nothing comes after the end.
+    assert_eq!(reply.data(&stream(&[b"more"]), false), vec![]);
+    assert_eq!(reply.reset(ErrorCode::CANCEL), vec![]);
+    // The same end as a head alone.
+    let mut reply = Reply::new(DEFAULT_LIMIT);
+    assert_eq!(reply.response(&answer_only(&status, &last), true), vec![Event::End(status, last)]);
+}
+
+#[test]
+fn an_answer_without_a_proper_end_gets_a_status_all_the_same() {
+    let new = || Reply::new(DEFAULT_LIMIT);
+    assert_eq!(ends(new().response(&fields(&[(":status", "503"), ("content-type", "text/html")]), false)), Code::Unavailable);
+    assert_eq!(ends(new().response(&fields(&[(":status", "503"), ("grpc-status", "5")]), true)), Code::NotFound);
+    assert_eq!(ends(new().response(&fields(&[(":status", "200"), ("content-type", "text/html")]), false)), Code::Unknown);
+    let page = [(":status", "200"), ("content-type", "text/html"), ("grpc-status", "0")];
+    assert_eq!(ends(new().response(&fields(&page), true)), Code::Unknown);
+    assert_eq!(ends(new().response(&fields(&[(":status", "103")]), true)), Code::Unknown);
+    assert_eq!(ends(new().response(&fields(&[(":status", "103"), ("grpc-status", "0")]), true)), Code::Unknown);
+    assert_eq!(ends(new().response(&answer_head(&Metadata::new()), true)), Code::Unknown);
+    assert_eq!(ends(begun().data(b"", true)), Code::Unknown);
+    assert_eq!(ends(begun().trailers(&[])), Code::Unknown);
+    for number in ["what", "+0", "-0", ""] {
+        assert_eq!(ends(begun().trailers(&fields(&[("grpc-status", number)]))), Code::Unknown, "{number}");
+    }
+    assert_eq!(ends(begun().reset(ErrorCode::REFUSED_STREAM)), Code::Unavailable);
+    assert_eq!(ends(begun().end(Status::new(Code::DeadlineExceeded, ""))), Code::DeadlineExceeded);
+}
+
+#[test]
+fn a_message_that_is_cut_off_or_refused_is_no_success() {
+    let cut = |number: &str| {
+        let mut reply = begun();
+        assert_eq!(reply.data(&[0, 0, 0, 0, 9, 1], false), vec![]);
+        ends(reply.trailers(&fields(&[("grpc-status", number)])))
+    };
+    assert_eq!([cut("0"), cut("14")], [Code::Internal, Code::Unavailable]);
+    // The good message before the bad one still comes, and the trailers after it change nothing.
+    let mut reply = begun();
+    let mut bytes = stream(&[b"good"]);
+    bytes.push(1);
+    let events = reply.data(&bytes, false);
+    assert_eq!(events[0], Event::Message(b"good".to_vec()));
+    assert_eq!(ends(events[1..].to_vec()), Code::Internal);
+    assert_eq!(reply.trailers(&fields(&[("grpc-status", "0")])), vec![]);
+    // Broken metadata ends a good call badly, and leaves a bad one as it was.
+    for (number, code) in [("0", Code::Internal), ("5", Code::NotFound)] {
+        assert_eq!(ends(begun().trailers(&fields(&[("grpc-status", number), ("k-bin", "!")]))), code);
+    }
+}

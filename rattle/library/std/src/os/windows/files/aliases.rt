@@ -21,6 +21,7 @@ use crate::os::windows::paths::AT_FDCWD;
 
 use super::descriptors::fcntl_dupfd_cloexec;
 use super::open::openat;
+use super::positional::is_known;
 use super::query::handle_unless_socket;
 use super::stat::newfstatat;
 
@@ -86,10 +87,14 @@ pub unsafe fn dup(file: u32) -> isize {
 #[partial]
 #[unconfined]
 pub unsafe fn dup2(file: u32, wanted: u32) -> isize {
-    if let Err(errno) = handle_unless_socket(file, EOPNOTSUPP) {
-        return -(errno as isize);
-    }
+    let original = match handle_unless_socket(file, EOPNOTSUPP) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
     if file == wanted {
+        if let Err(errno) = is_known(original) {
+            return -(errno as isize);
+        }
         return wanted as isize;
     }
     let which = match wanted {

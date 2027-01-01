@@ -13,14 +13,23 @@ impl<'a, 't> Scoper<'a, 't> {
         self.lookup_pending(text).is_some() || self.may_be_a_constructor(text)
     }
 
-    /// Refuses a pattern's variable that is spelled like a constructor which a named block hides.
+    /// Whether a glob offers a constructor as `text`, and the name is the file's, which gives it to something further down: [`Self::is_offered_alone`]. A pattern
+    /// can mean neither, and a variable in its place would match what the constructor does not.
+    fn is_a_covered_constructor(&self, text: &str) -> bool {
+        self.is_offered_alone(text)
+            && (self.hidden.offered(text))
+                .is_some_and(|it| self.may_head_a_pattern(&Visible::Ambiguous(it.items.clone())))
+    }
+
+    /// Refuses a pattern's variable that is spelled like a constructor which a named block hides, or which [is covered](Self::is_a_covered_constructor).
     #[inline(never)]
     pub(super) fn no_table_hides_a_constructor(&self, text: &str, at: Span) -> SResult<()> {
         let a_table = |(at, f): (_, &Frame<'_>)| f.block.is_some() && f.has_a_module(at, text);
         let hidden = (self.frames.means_past(text, true))
             .filter(|_| self.frames.outward().any(a_table) && self.lookup_frames(text).is_none());
-        match hidden.is_some_and(|it| self.may_head_a_pattern(&it.it)) {
-            true => self.err(at, self.is_not_in_scope(text)),
+        let hidden = hidden.is_some_and(|it| self.may_head_a_pattern(&it.it));
+        match hidden || self.is_a_covered_constructor(text) {
+            true => self.err(at, self.is_not_in_scope_at(text, at)),
             false => Ok(()),
         }
     }
@@ -63,8 +72,14 @@ impl<'a, 't> Scoper<'a, 't> {
             Some(p) => p.kind == ResKind::Con,
             None => self.may_be_a_constructor(text),
         };
-        if self.lookup_local(text).is_some() || self.the_host_refuses(text) || !con {
+        if self.lookup_local(text).is_some() || self.the_host_refuses(text) {
             return Ok(());
+        }
+        if !con {
+            return match self.is_a_covered_constructor(text) {
+                true => self.err(self.span(t), self.is_not_in_scope_at(text, self.span(t))),
+                false => Ok(()),
+            };
         }
         if matches!(self.lookup_frames(text), Some(Visible::Ambiguous(_))) {
             // (the error of its use)
@@ -93,11 +108,16 @@ impl<'a, 't> Scoper<'a, 't> {
         let hidden_before = self.hidden.len();
         for &name in names {
             if self.lookup_pending(self.text(name)).is_none() {
-                (self.hidden).push(self.text(name).to_string(), Hidden::Own(part));
+                let at = HiddenAt {
+                    declared: Some(self.frames.top()),
+                    hidden: self.frames.top(),
+                };
+                let name = self.text(name).to_string();
+                (self.hidden).hide(name, Hidden::Own(part), at, &mut self.ops);
             }
         }
         let r = read(self);
-        self.hidden.truncate(hidden_before);
+        self.hidden.show_again(hidden_before, &mut self.ops);
         r
     }
 
@@ -138,16 +158,20 @@ impl<'a, 't> Scoper<'a, 't> {
     }
 
     fn is_hidden(&self, name: &str) -> bool {
-        let shared = |why| {
-            why == Hidden::Own(crate::matter::scope::OwnPart::Type)
-                && self.frames.constructors(name).is_some()
-        };
-        self.hidden.why(name).is_some_and(|why| !shared(why))
+        self.hidden.hides(name, &self.frames)
     }
 
-    /// Whether [`Self::refuse_hidden`] refuses `name`.
+    /// Whether a glob offers `name`, which nothing has here, since the file gives it to something of its own further down. It is the file's name, so a use of it is refused here,
+    /// and nothing else is read under it.
+    pub(super) fn is_offered_alone(&self, name: &str) -> bool {
+        self.hidden.offered(name).is_some()
+            && self.lookup_pending(name).is_none()
+            && self.lookup_frames(name).is_none()
+    }
+
+    /// Whether [`Self::refuse_hidden`] refuses `name`, or it [is only offered](Self::is_offered_alone).
     pub(super) fn is_refused_here(&self, name: &str) -> bool {
-        self.is_hidden(name) || self.covered_below(name).is_some()
+        self.is_hidden(name) || self.covered_below(name).is_some() || self.is_offered_alone(name)
     }
 
     /// [`Self::is_refused_here`] of an operator's part. Whatever the file declares further down counts, outside named blocks too: the text could be
@@ -447,6 +471,19 @@ impl<'a, 't> Scoper<'a, 't> {
     #[inline(never)]
     pub(super) fn is_not_in_scope(&self, text: &str) -> crate::message::Message {
         let what = Box::new(self.unbound_if_told(text));
+        crate::message::Message::of(crate::matter::scope::Finding::NotInScope { what })
+    }
+
+    /// [`Self::is_not_in_scope`] of `text` at `at`. If the file declares the name below, that is told: a line that brings the name would be refused beside the declaration.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn is_not_in_scope_at(&self, text: &str, at: Span) -> crate::message::Message {
+        let mut what = Box::new(self.unbound_if_told(text));
+        if !self.refusals_are_untold()
+            && let Some(line) = self.declared_below(text, at)
+        {
+            what.why = crate::matter::scope::Unbound::DeclaredFurtherDown { line: line as u64 };
+        }
         crate::message::Message::of(crate::matter::scope::Finding::NotInScope { what })
     }
 

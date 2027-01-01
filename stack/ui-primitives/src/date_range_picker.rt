@@ -1,0 +1,223 @@
+//! A date range picker: a button showing the chosen range that opens a
+//! calendar. The first choice sets one end, the second the other; choosing an
+//! earlier second day swaps the two. Choosing the second day closes the
+//! calendar and gives focus back to the button, as Escape does after giving
+//! back the old range. Down on the button opens it too.
+
+#![dialect(Rust)]
+
+use crate::calendar::{Calendar, Words};
+use crate::part::{bool_text, open_text, Part};
+use crate::{Key, Reply, Target};
+use datetime::calendar::Date;
+use ui::element::{BuildError, Element};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DateRangePicker {
+    id: String,
+    calendar: Calendar,
+    open: bool,
+    start: Option<Date>,
+    end: Option<Date>,
+    old: (Option<Date>, Option<Date>),
+    pending: Option<Date>,
+    allow_disabled_in_range: bool,
+}
+
+impl DateRangePicker {
+    /// A closed picker over `calendar`, which needs an id of its own.
+    pub fn new(id: &str, calendar: Calendar) -> DateRangePicker {
+        DateRangePicker {
+            id: id.to_string(),
+            calendar,
+            open: false,
+            start: None,
+            end: None,
+            old: (None, None),
+            pending: None,
+            allow_disabled_in_range: true,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn range(&self) -> Option<(Date, Date)> {
+        match (self.start, self.end) {
+            (Some(start), Some(end)) => Some((start, end)),
+            _ => None,
+        }
+    }
+
+    /// The calendar, to turn its month or to change its limits.
+    pub fn calendar(&mut self) -> &mut Calendar {
+        &mut self.calendar
+    }
+
+    /// Whether a range that contains disabled days may be committed.
+    /// Defaults to `true`; set to `false` to refuse such a candidate.
+    pub fn allow_disabled_in_range(&mut self, allow: bool) {
+        self.allow_disabled_in_range = allow;
+    }
+
+    /// The button was pressed: opens or closes.
+    pub fn toggle(&mut self) -> Reply {
+        if self.open {
+            return self.cancel();
+        }
+        self.old = (self.start, self.end);
+        self.pending = None;
+        self.open = true;
+        self.sync_calendar();
+        if let Some(day) = self.start {
+            let _ = self.calendar.choose(day);
+        }
+        Reply::focus(Target::Item(self.calendar.item()))
+    }
+
+    /// A click landed outside the button and the calendar.
+    pub fn click_outside(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.restore();
+        self.open = false;
+    }
+
+    /// The day at `item` of the month shown was clicked.
+    pub fn click(&mut self, item: usize) -> Reply {
+        let Some(day) = self.day_for(item) else {
+            return Reply::default();
+        };
+        // Move focus to the clicked day when possible.
+        let _ = self.calendar.choose(day);
+        self.pick(day, item)
+    }
+
+    /// A key while focus is `at` the button or a day, or `None` for the
+    /// buttons that turn the month, which only Escape leaves.
+    pub fn key(&mut self, at: Option<Target>, key: Key) -> Reply {
+        match (at, key) {
+            (Some(Target::Trigger), Key::Down) if !self.open => self.toggle(),
+            (_, Key::Escape) if self.open => self.cancel(),
+            (Some(Target::Item(_)), key) if self.open => match key {
+                Key::Enter | Key::Space => self.pick(self.calendar.focused(), self.calendar.item()),
+                other => {
+                    let reply = self.calendar.key(other);
+                    Reply { chose: None, ..reply }
+                }
+            },
+            _ => Reply::default(),
+        }
+    }
+
+    fn day_for(&self, item: usize) -> Option<Date> {
+        let shown = self.calendar.focused();
+        let day = u32::try_from(item + 1).ok()?;
+        Date::new(shown.year(), shown.month(), day)
+    }
+
+    fn pick(&mut self, day: Date, item: usize) -> Reply {
+        if self.calendar.is_disabled(day) {
+            return Reply::default();
+        }
+        match self.pending {
+            None => {
+                self.pending = Some(day);
+                self.start = Some(day);
+                self.end = None;
+                self.sync_calendar();
+                Reply::focus(Target::Item(item))
+            }
+            Some(first) => {
+                let (start, end) = if day < first { (day, first) } else { (first, day) };
+                // Recheck both endpoints against the current calendar rules:
+                // the rules may have changed while the first end was pending.
+                if self.calendar.is_disabled(start) || self.calendar.is_disabled(end) {
+                    self.start = self.old.0;
+                    self.end = self.old.1;
+                    self.pending = None;
+                    self.sync_calendar();
+                    return Reply::default();
+                }
+                if !self.allow_disabled_in_range {
+                    let mut d = start;
+                    while d <= end {
+                        if self.calendar.is_disabled(d) {
+                            self.start = self.old.0;
+                            self.end = self.old.1;
+                            self.pending = None;
+                            self.sync_calendar();
+                            return Reply::default();
+                        }
+                        d = d.add_days(1);
+                    }
+                }
+                self.start = Some(start);
+                self.end = Some(end);
+                self.pending = None;
+                self.sync_calendar();
+                self.open = false;
+                Reply { focus: Some(Target::Trigger), chose: Some(item) }
+            }
+        }
+    }
+
+    fn cancel(&mut self) -> Reply {
+        self.restore();
+        self.open = false;
+        Reply::focus(Target::Trigger)
+    }
+
+    fn restore(&mut self) {
+        self.start = self.old.0;
+        self.end = self.old.1;
+        self.pending = None;
+        self.sync_calendar();
+    }
+
+    fn sync_calendar(&mut self) {
+        let range = self.range().or(self.pending.map(|day| (day, day)));
+        self.calendar.set_range(range);
+        self.calendar.clear();
+    }
+
+    /// The button, named by `label` and what it shows (the chosen range, or
+    /// `placeholder`), and the calendar, `hidden` while closed.
+    pub fn view(&self, label: &str, placeholder: &str, today: Date, words: &Words) -> Result<Element, BuildError> {
+        let part = |name: &str| format!("{}-{name}", self.id);
+        let shown = match (self.start, self.end) {
+            (Some(start), Some(end)) => format!("{} – {}", (words.day)(start), (words.day)(end)),
+            (Some(start), None) => (words.day)(start).to_string(),
+            _ => placeholder.to_string(),
+        };
+        let mut calendar = self.calendar.clone();
+        calendar.set_range(self.range().or(self.pending.map(|day| (day, day))));
+        Part::new("div", "root")
+            .child(Part::new("span", "label").attr("id", part("label")).text(label).build())
+            .child(
+                Part::new("button", "trigger")
+                    .attr("type", "button")
+                    .attr("id", part("trigger"))
+                    .attr("aria-labelledby", format!("{} {}", part("label"), part("trigger")))
+                    .attr("aria-haspopup", "dialog")
+                    .attr("aria-expanded", bool_text(self.open))
+                    .attr("aria-controls", &self.id)
+                    .attr("data-state", open_text(self.open))
+                    .text(&shown)
+                    .build(),
+            )
+            .child(
+                Part::new("div", "panel")
+                    .attr("role", "dialog")
+                    .attr("id", &self.id)
+                    .attr("aria-labelledby", part("label"))
+                    .attr("data-state", open_text(self.open))
+                    .attr_if(!self.open, "hidden", "")
+                    .child(calendar.view(today, words))
+                    .build(),
+            )
+            .build()
+    }
+}

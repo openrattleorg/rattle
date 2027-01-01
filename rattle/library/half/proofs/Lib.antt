@@ -1,0 +1,43 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use log2, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_powers
+from Rattle.core.specs.Numbers.Bits use of_f32, to_f32
+from RattleIeee.Float use binary32
+from RattleSep.Proofs.Ieee.Bits use to_bits-of_bits
+from native.Bits use
+    bit_and-two-pow-sub-one, log2_self-le, lt-log2_self, mul-two-pow-lt-two-pow,
+    two-pow-le-two-pow, two-pow-pos
+from native.Nat use div-lt_iff_lt-mul, mul-le-mul_right, pow-add
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub read_back : (b : ℕ) → b < 2 ^ 32 → of_f32 (to_f32 b) ≡ b
+read_back = to_bits-of_bits binary32
+
+pub ruleset default_tactic = (auto, read_back)
+
+-- The shifted significand includes the hidden bit and no higher bit.
+pub normalized_range : (f : ℕ) → 0 < f → f < 1024 →
+    let k = log2 f in
+    (k < 10) × (2 ^ 23 ≤ f * 2 ^ (23 - k)) × (f * 2 ^ (23 - k) < 2 ^ 24)
+normalized_range f positive small =
+    let k = log2 f in
+    let low = log2_self-le f positive in
+    let top : k < 10 = grind_qf (two-pow-le-two-pow 10 k) in
+    let hidden : 2 ^ k * 2 ^ (23 - k) ≡ 2 ^ 23 =
+      sym (pow-add 2 k (23 - k)) ∙ ap (λ n. 2 ^ n) {y = 23} omega in
+    (top, omega (mul-le-mul_right (2 ^ (23 - k)) low),
+      mul-two-pow-lt-two-pow (suc k) (23 - k) 24 f (lt-log2_self f) omega)
+
+pub ruleset normalize-default_tactic = (auto, normalized_range)
+
+-- At most eleven bits remain before rounding. A carry can make 2048.
+pub high_fits : (n shift : ℕ) → n < 2 ^ 24 → 13 ≤ shift → n / 2 ^ shift < 2048
+high_fits n shift small enough =
+    (div-lt_iff_lt-mul (two-pow-pos shift)).1 (omega (two-pow-le-two-pow 13 shift enough))
+
+pub ruleset round_shift-default_tactic = (with_powers, bit_and-two-pow-sub-one, high_fits)

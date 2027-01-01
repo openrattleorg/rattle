@@ -1,0 +1,121 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The code that runs at the copy's entry: it opens the file of calls, and has Linux hand each of
+//! the program's system calls to the handler.
+
+#![dialect(Rust)]
+
+use super::handler::{CALLS_FILE, Handler, take_action};
+use crate::calls::MAGIC;
+use crate::instrument::code::{
+    CMP, Code, EQUAL, LESS, NOT_EQUAL, R8, R10, R11, RAX, RCX, RDI, RDX, RSI, Register,
+};
+
+const SYS_WRITE: i32 = 1;
+const SYS_OPEN: i32 = 2;
+const SYS_CLOSE: i32 = 3;
+const SYS_PRCTL: i32 = 157;
+const SYS_EXIT_GROUP: i32 = 231;
+const SYS_DUP3: i32 = 292;
+
+/// `O_WRONLY`, `O_CREAT`, `O_TRUNC`, `O_APPEND` and `O_CLOEXEC`.
+const OPEN_FLAGS: i32 = 0x8_0641;
+const O_CLOEXEC: i32 = 0x8_0000;
+
+const PR_SET_SYSCALL_USER_DISPATCH: i32 = 59;
+const PR_SYS_DISPATCH_ON: i32 = 1;
+/// What the selector holds for Linux to hand over the calls from outside the range.
+const BLOCK: i32 = 1;
+
+const UNOPENED_STATUS: i32 = 120;
+const NO_DISPATCH_STATUS: i32 = 121;
+
+/// All that the start changes. The loader passes a value in `rdx`, and a system call changes `rcx`
+/// and `r11`.
+const SAVED: [Register; 8] = [RAX, RCX, RDX, RSI, RDI, R8, R10, R11];
+
+/// Gives the copy's new entry. `selector` is the address of a writable zero byte.
+pub fn emit(
+    code: &mut Code,
+    calls: &str,
+    handler: &Handler,
+    selector: usize,
+    entry: usize,
+) -> usize {
+    let unopened = fail(code, UNOPENED_STATUS, &format!("can't create {calls}"));
+    let no_dispatch = fail(code, NO_DISPATCH_STATUS, "can't have Linux hand over system calls");
+    let magic = code.here();
+    code.raw(MAGIC.as_bytes());
+    let path = code.here();
+    code.raw(calls.as_bytes());
+    code.raw(&[0]);
+
+    let start = code.routine();
+    code.push(&SAVED);
+
+    code.set_address(RDI, path);
+    code.set(RSI, OPEN_FLAGS);
+    code.set(RDX, 0o644);
+    code.system_call(SYS_OPEN);
+    code.apply_number(CMP, RAX, 0);
+    code.jump_if(LESS, unopened);
+    // Where every lower number is taken, the file has its place already.
+    code.apply_number(CMP, RAX, CALLS_FILE);
+    let is_there = code.skip_if(EQUAL);
+    // The program may use any low number.
+    code.copy(R8, RAX);
+    code.copy(RDI, RAX);
+    code.set(RSI, CALLS_FILE);
+    code.set(RDX, O_CLOEXEC);
+    code.system_call(SYS_DUP3);
+    code.apply_number(CMP, RAX, 0);
+    code.jump_if(LESS, unopened);
+    code.copy(RDI, R8);
+    code.system_call(SYS_CLOSE);
+    code.land(is_there);
+
+    code.set(RDI, CALLS_FILE);
+    code.set_address(RSI, magic);
+    code.set(RDX, MAGIC.len() as i32);
+    code.system_call(SYS_WRITE);
+    code.apply(CMP, RAX, RDX);
+    code.jump_if(NOT_EQUAL, unopened);
+
+    take_action(code, handler.handler, handler.restorer);
+    code.apply_number(CMP, RAX, 0);
+    code.jump_if(NOT_EQUAL, no_dispatch);
+
+    // The selector's page is zeros, so writing a whole word sets only its first byte.
+    code.set_address(R8, selector);
+    code.set(RAX, BLOCK);
+    code.store(R8, 0, RAX);
+    code.set(RDI, PR_SET_SYSCALL_USER_DISPATCH);
+    code.set(RSI, PR_SYS_DISPATCH_ON);
+    code.set_address(RDX, handler.begin);
+    code.set(R10, (handler.end - handler.begin) as i32);
+    code.system_call(SYS_PRCTL);
+    code.apply_number(CMP, RAX, 0);
+    code.jump_if(NOT_EQUAL, no_dispatch);
+
+    code.pop(&SAVED);
+    // Relative, since a position-independent program's entry is too.
+    code.jump(entry);
+    start
+}
+
+/// Ends the program with a message and this status.
+fn fail(code: &mut Code, status: i32, reason: &str) -> usize {
+    let text = format!("error: the tracer {reason}\n");
+    let message = code.here();
+    code.raw(text.as_bytes());
+
+    let start = code.routine();
+    code.set(RDI, 2);
+    code.set_address(RSI, message);
+    code.set(RDX, text.len() as i32);
+    code.system_call(SYS_WRITE);
+    code.set(RDI, status);
+    code.system_call(SYS_EXIT_GROUP);
+    start
+}

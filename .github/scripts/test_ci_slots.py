@@ -216,6 +216,56 @@ class Pump(unittest.TestCase):
         with mock.patch.object(pr_box, "read", mock.Mock(side_effect=ValueError)), mock.patch.object(S, "log"):
             self.assertFalse(S.box_open("o/r", 7))
 
+    def test_box_open_checks_policy_at_the_runs_frozen_base(self):
+        import base64
+        import pr_box
+        from unittest import mock
+        said = {"body": pr_box.receipt("0123456789ab") + "\n- [x] No LLM was used.",
+                "created_at": "2026-12-24T00:00:00Z", "user": {"type": "User", "login": "newbie"},
+                "commits": ["0123456789ab" + "c" * 28], "files": ["stack/controls.py"], "started_by": []}
+        old_text = "Core maintainers: @alice\n"
+        new_text = "Core maintainers: @alice @newbie\n"
+        protected_owners = "*\n/stack/controls.py @noler-projects @openrattleorg/core-maintainers\n"
+        open_owners = "*\n"
+
+        def b64(text):
+            return {"content": base64.b64encode(text.encode()).decode()}
+
+        def make_api(expected_ref, sha, maintainers, codeowners):
+            def fake_api(path, check=True):
+                if f"commits?sha={expected_ref}&" in path:
+                    return [{"sha": sha}]
+                if f"contents/MAINTAINERS?ref={sha}" in path:
+                    return b64(maintainers)
+                if f"contents/.github/CODEOWNERS?ref={sha}" in path:
+                    return b64(codeowners)
+                return None
+            return fake_api
+
+        orig_maintainers = pr_box.trusted_base.core_maintainers
+
+        def fake_maintainers(text=None):
+            return {"alice", "newbie"} if text is None else orig_maintainers(text)
+
+        with mock.patch.object(pr_box, "read", lambda repo, number: said), \
+                mock.patch.object(pr_box.trusted_base, "core_maintainers", side_effect=fake_maintainers), \
+                mock.patch.object(S, "log"):
+            old_api = make_api("release", "oldbase", old_text, protected_owners)
+            # Base branch policy protects stack/controls.py and does not list @newbie yet: do not loop.
+            self.assertFalse(S.box_open("o/r", 7, since="2026-12-27T13:17:09Z", api=old_api, base_ref="release"))
+            # Coherent historical policy: if stack/controls.py was unprotected at that base, allow rerun.
+            unprotected_api = make_api("release", "oldbase", old_text, open_owners)
+            self.assertTrue(S.box_open("o/r", 7, since="2026-12-27T13:17:09Z", api=unprotected_api, base_ref="release"))
+            # Once someone who was already in the frozen base approves or comments /ci, allow rerun.
+            said_approved = dict(said, started_by=["alice"])
+            with mock.patch.object(pr_box, "read", lambda repo, number: said_approved):
+                self.assertTrue(S.box_open("o/r", 7, since="2026-12-27T13:17:09Z", api=old_api, base_ref="release"))
+            # If the API cannot read the historical policy snapshot, fall back without blocking normal runs.
+            self.assertTrue(S.box_open("o/r", 7, since="2026-12-27T13:17:09Z", api=lambda *a, **k: None))
+            # If the frozen base already listed @newbie, allow rerun.
+            new_api = make_api("main", "newbase", new_text, protected_owners)
+            self.assertTrue(S.box_open("o/r", 7, since="2026-12-27T14:00:00Z", api=new_api))
+
     def test_the_waiting_runs_are_the_newest_at_each_open_head(self):
         runs = [done(1, "failure", sha="a"), done(2, "cancelled", sha="b"), done(3, "success", sha="c"),
                 run(4, sha="d"), done(5, "failure", sha="e"), done(6, "failure", sha="a2"),
@@ -307,7 +357,7 @@ class Pump(unittest.TestCase):
 
             def api(path, *args, check=True):
                 if "/pulls/" in path:
-                    return {"mergeable": True}
+                    return {"mergeable": True, "head": {"sha": "f"}}
                 if "/pulls?" in path:
                     return [pr(9, "f")]
                 if "/jobs?" in path:
@@ -338,7 +388,8 @@ class Pump(unittest.TestCase):
                 asked.append(int(path.split("/")[-2]))
                 return None if asked[-1] in refused else {}
             if "/pulls/" in path:
-                return {"mergeable": int(path.split("/")[-1]) not in conflicting}
+                number = int(path.split("/")[-1])
+                return {"mergeable": number not in conflicting, "head": {"sha": f"s{number}"}}
             if "/pulls?" in path:
                 return prs
             if "/jobs?" in path:
@@ -359,6 +410,38 @@ class Pump(unittest.TestCase):
         # GitHub may answer 201 for it and start nothing, so it would stay first in line for ever.
         self.assertEqual(self.started(conflicting=[1]), [2, 3])
 
+    def test_failed_tests_do_not_hold_back_long_jobs(self):
+        limits = dict(L, long_jobs=2, long_jobs_idle=4, pr_runs=1, contributor_runs=0)
+        prs = [pr(n, f"sha{n}") for n in range(1, 6)]
+        passed = [done(n, "success") for n in range(1, 5)]
+        lanes = [done(n + 10, "skipped", sha=f"sha{n}") for n in range(1, 5)]
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                started.append(int(path.split("/")[-2]))
+                return {}
+            if "/pulls/" in path:
+                number = int(path.rsplit("/", 1)[-1])
+                return {"head": {"sha": f"sha{number}"}}
+            if "/pulls?" in path:
+                return prs
+            if "/jobs?" in path:
+                return {"jobs": jobs}
+            if path.endswith("&page=1") and "branch=main" not in path:
+                if S.TESTS in path:
+                    return {"workflow_runs": passed + tests}
+                if S.LANE in path:
+                    return {"workflow_runs": lanes}
+            return {"workflow_runs": []}
+
+        for tests, jobs, expected in (([done(5, "failure")], FAILED, [11, 12, 13, 14]),
+                                      ([done(5, "failure")], [], [11, 12]),
+                                      ([done(5, "cancelled"), run(6)], [], [11, 12])):
+            started = []
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", return_value=(limits, KINDS)):
+                S.pump("o/r", False, now=NOW, api=api)
+            self.assertEqual(started, expected)
+
     def test_a_landing_run_below_the_first_page_still_starts(self):
         # Every antt push leaves a skipped landing run, so an older pull request's
         # newest one falls below the first page; its gate must still be found.
@@ -369,7 +452,7 @@ class Pump(unittest.TestCase):
                 started.append(int(path.split("/")[-2]))
                 return {}
             if "/pulls/" in path:
-                return {"mergeable": True}
+                return {"mergeable": True, "head": {"sha": head}}
             if "/pulls?" in path:
                 return [pr(1, head)]
             if "/jobs?" in path:
@@ -385,6 +468,31 @@ class Pump(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
             S.pump("o/r", False, now=NOW, api=api)
         self.assertEqual(started, [11])
+
+    def test_a_long_job_for_a_superseded_head_is_not_started(self):
+        head, started = "a", []
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                started.append(int(path.split("/")[-2]))
+                return {}
+            if "/pulls/" in path:
+                return {"mergeable": True, "head": {"sha": "b"}}
+            if "/pulls?" in path:
+                return [pr(1, head)]
+            if "/jobs?" in path:
+                return {"jobs": []}
+            if S.TESTS in path and "branch=main" not in path:
+                return {"workflow_runs": [done(5, "success", sha=head)] if path.endswith("&page=1") else []}
+            if S.LANE in path:
+                page = int(path.rsplit("page=", 1)[1])
+                return {"workflow_runs": ([done(100 + n, "skipped", sha=f"x{n}") for n in range(100)] if page == 1
+                                          else [done(11, "skipped", sha=head)] if page == 2 else [])}
+            return {}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertEqual(started, [])
 
     def again(self, said, now, ended=30, file="rattle-programs.yml", **more):
         """Whether the pump starts trusted-base again: it said `said` 60 minutes ago, and red_runs.py says `now`."""
@@ -406,6 +514,27 @@ class Pump(unittest.TestCase):
         # Not without end.
         self.assertFalse(self.again("failure", 0, run_attempt=L["max_waits"]))
 
+    def test_a_skipped_landing_run_does_not_ask_trusted_base_again(self):
+        gate = dict(done(1, "failure", sha="a"), run_started_at=ago(60))
+        skipped = dict(done(2, "skipped", sha="a"), path=".github/workflows/landing.yml", updated_at=ago(30))
+        self.assertFalse(S.ask_again([pr(1, "a")], [gate], [skipped], lambda sha: 3, L))
+        passed = dict(done(2, "success", sha="a"), path=".github/workflows/landing.yml", updated_at=ago(30))
+        self.assertTrue(S.ask_again([pr(1, "a")], [gate], [passed], lambda sha: 0, L))
+
+    def test_trusted_base_asks_again_for_stale_duplicate_red_runs(self):
+        """Issue #2131: stale duplicate red trusted-base runs must not block merge when the head is free."""
+        other = dict(done(9, "success", sha="a"), path=".github/workflows/rattle-programs.yml", updated_at=ago(30))
+        # A newer green run does not clear an older red duplicate.
+        new_green = dict(done(2, "success", sha="a"), run_started_at=ago(50))
+        old_red = dict(done(1, "failure", sha="a"), run_started_at=ago(60))
+        out = S.ask_again([pr(1, "a")], [new_green, old_red], [other], lambda sha: 0, L)
+        self.assertEqual([run["id"] for run in out], [1])
+        # One retry at a time: parallel reruns share trusted-base concurrency and can cancel each other.
+        new_red = dict(done(2, "failure", sha="a"), run_started_at=ago(50))
+        old_red = dict(done(1, "failure", sha="a"), run_started_at=ago(60))
+        out = S.ask_again([pr(1, "a")], [new_red, old_red], [other], lambda sha: 0, L)
+        self.assertEqual([run["id"] for run in out], [2])
+
     def test_one_pass_of_the_pump_starts_trusted_base_again(self):
         gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")
         other = dict(done(2, "success", sha="a"), path=".github/workflows/x86-run.yml", updated_at="2026-12-20T01:00:00Z",
@@ -416,10 +545,12 @@ class Pump(unittest.TestCase):
             if "-X" in args:
                 asked.append(path)
                 return {}
+            if "/pulls/1/files" in path:
+                return [{"filename": "docs/a.md"}]
             if "/pulls?" in path:
                 return [pr(1, "a")]
             if "/pulls/" in path:
-                return {"mergeable": True}
+                return {"mergeable": True, "head": {"sha": "a"}}
             if "trusted-base.yml" in path:
                 return {"workflow_runs": [gate] if path.endswith("&page=1") else []}
             return {"workflow_runs": [other] if "runs?event=pull_request" in path and path.endswith("&page=1")
@@ -428,6 +559,124 @@ class Pump(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
             S.pump("o/r", False, now=NOW, api=api)
         self.assertEqual(asked, ["repos/o/r/actions/runs/1/rerun"])
+
+    def test_the_pump_does_not_rerun_trusted_base_for_a_superseded_head(self):
+        gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")
+        other = dict(done(2, "success", sha="a"), path=".github/workflows/x86-run.yml",
+                     updated_at="2026-12-20T01:00:00Z", event="pull_request")
+        asked = []
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                asked.append(path)
+                return {}
+            if "/pulls/1/files" in path:
+                return [{"filename": "docs/a.md"}]
+            if "/pulls?" in path:
+                return [pr(1, "a")]
+            if "/pulls/" in path:
+                return {"mergeable": True, "head": {"sha": "b"}}
+            if "trusted-base.yml" in path:
+                return {"workflow_runs": [gate] if path.endswith("&page=1") else []}
+            return {"workflow_runs": [other] if "runs?event=pull_request" in path and path.endswith("&page=1")
+                    or "head_sha=a&" in path else []}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertEqual(asked, [])
+
+    def test_the_pump_leaves_requests_to_the_checks_a_merge_waits_for(self):
+        asked = []
+
+        def left(n):
+            def api(path, check=True):
+                asked.append(path)
+                return {"resources": {"core": {"remaining": n}}} if n is not None else None
+            return api
+
+        limits = {"spare_requests": 500}
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = [S.spares_requests(*case) for case in (
+                ("workflow_run", limits, left(500)), ("workflow_run", limits, left(499)),
+                ("workflow_run", limits, left(None)))]
+            self.assertEqual((got, set(asked)), ([True, False, False], {"rate_limit"}))
+            asked.clear()
+            self.assertTrue(S.spares_requests("schedule", limits, left(0)))
+        self.assertEqual(asked, [])
+
+    def test_the_pump_reads_no_files_of_a_head_that_something_else_holds(self):
+        gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")
+        red = dict(done(2, "failure", sha="a"), path=".github/workflows/x86-run.yml",
+                   updated_at="2026-12-20T01:00:00Z", event="pull_request")
+        read = []
+
+        def api(path, *args, check=True):
+            read.append(path)
+            if "/pulls?" in path:
+                return [pr(1, "a")]
+            if "/pulls/" in path:
+                return {"mergeable": True, "head": {"sha": "a"}}
+            if "/jobs" in path:
+                return {"jobs": [dict(name="run", conclusion="failure", status="completed", runner_name="r", html_url="u")]}
+            if "trusted-base.yml" in path:
+                return {"workflow_runs": [gate] if path.endswith("&page=1") else []}
+            if "head_sha=a&" in path:
+                return {"workflow_runs": [red]}
+            return {"workflow_runs": [red] if "runs?event=pull_request" in path and path.endswith("&page=1") else []}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", True, now=NOW, api=api)
+        self.assertTrue([path for path in read if "head_sha=a&" in path])
+        self.assertEqual([path for path in read if "/files" in path], [])
+
+    def test_the_pump_rechecks_when_the_paths_no_longer_need_landing(self):
+        gate = dict(done(1, "failure", sha="a"), run_started_at="2026-12-20T00:00:00Z")
+        other = dict(done(2, "success", sha="a"), path=".github/workflows/x86-run.yml",
+                     updated_at="2026-12-20T01:00:00Z", event="pull_request")
+        skipped = dict(done(3, "skipped", sha="a"), path=".github/workflows/landing.yml",
+                       updated_at="2026-12-20T02:00:00Z")
+        asked = []
+
+        def api(path, *args, check=True):
+            if "-X" in args:
+                asked.append(path)
+                return {}
+            if "/pulls/1/files" in path:
+                return [{"filename": "antt/docs/a.rs"}]
+            if "/pulls?" in path:
+                return [pr(1, "a")]
+            if "/pulls/" in path:
+                return {"mergeable": True, "head": {"sha": "a"}}
+            if "trusted-base.yml" in path:
+                return {"workflow_runs": [gate] if path.endswith("&page=1") else []}
+            if "head_sha=a&" in path:
+                return {"workflow_runs": [other, skipped]}
+            if "workflows/landing.yml/runs" in path:
+                return {"workflow_runs": []}
+            return {"workflow_runs": [other] if "runs?event=pull_request" in path and path.endswith("&page=1") else []}
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(S, "load_budget", lambda text: (L, KINDS)):
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertEqual(asked, ["repos/o/r/actions/runs/1/rerun"])
+
+    def test_landing_needed_reads_all_pr_files(self):
+        seen = []
+
+        def api(path, *args, check=True):
+            seen.append(path)
+            if path.endswith("&page=1"):
+                return [{"filename": "docs/a.md"} for _ in range(100)]
+            if path.endswith("&page=2"):
+                return [{"filename": "antt/src/a.rs"}]
+            return []
+
+        self.assertTrue(S.landing_needed("o/r", 1, api))
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(S.landing_needed("o/r", 1, lambda path, *a, **k: [{"filename": "docs/a.md"}]))
+        self.assertTrue(S.landing_needed(
+            "o/r", 1, lambda path, *a, **k: [{"filename": "antt/docs/a.rs", "previous_filename": "antt/src/a.rs"}]
+        ))
+        self.assertTrue(S.landing_needed("o/r", 1, lambda path, *a, **k: None))
 
     def lanes(self, prs, tests, long_runs, tests_wait=False):
         return [c["pr"] for c in S.lanes(prs, tests, long_runs, tests_wait, L)]
@@ -485,6 +734,75 @@ class Pump(unittest.TestCase):
         self.assertIsNone(need([dict(self.main_run(5, "failure"), run_attempt=5)]))
         # One run of main at a time.
         self.assertIsNone(need([self.main_run(2, None, status="queued"), self.main_run(1, "cancelled")]))
+
+
+class HeldByTheBox(Quiet):
+    """The runs of the other workflows that stopped at the box, and what one pass of the pump starts of them."""
+
+    BOX = [{"name": "the author ran the checks", "conclusion": "failure", "runner_name": "r",
+            "steps": [{"name": S.BOX_STEP, "conclusion": "failure"}]}]
+    READS = {"mergeable": True, "head": {"sha": "a"}}
+
+    def held(self, id, file="install.yml", **facts):
+        return {**done(id, "failure", sha="a"), "path": f".github/workflows/{file}", **facts}
+
+    def started(self, *runs, jobs=BOX, right=True, fresh=READS, **facts):
+        """The runs at the head of one pull request that the pump starts again. self.asked: all that it asked."""
+        posts, self.asked = [], []
+
+        def api(path, *args, check=True):
+            self.asked.append(path)
+            if "-X" in args:
+                self.assertTrue(path.endswith("/rerun-failed-jobs"), path)
+                return posts.append(int(path.split("/")[-2])) or {}
+            if "/pulls?" in path:
+                return [pr(1, "a", **facts)]
+            if "/pulls/" in path:
+                return fresh
+            if "/jobs?" in path:
+                return {"jobs": jobs}
+            if "/actions/runs?event=pull_request" in path and path.endswith("&page=1"):
+                return {"workflow_runs": [r for r in runs if "status=completed" not in path or r["status"] == "completed"]}
+            return {"workflow_runs": []}
+
+        with mock.patch.object(S, "load_budget", lambda text: (L, KINDS)), \
+                mock.patch.object(S, "box_open", return_value=right) as box_open:
+            S.pump("o/r", False, now=NOW, api=api)
+        self.assertLessEqual(box_open.call_count, 1)  # one question for all the runs of a push
+        return posts
+
+    def test_the_pump_starts_the_runs_of_other_workflows_that_the_box_stopped(self):
+        held, started = self.held, self.started
+        self.assertEqual(started(held(2), held(3, "platforms.yml")), [2, 3])
+        self.assertEqual(started(held(2), held(4)), [4])  # the newest of a workflow
+        self.assertEqual(started(held(2), held(4, conclusion="success")), [])
+        self.assertEqual(started(held(2), jobs=FAILED), [])
+        self.assertEqual(started(held(2), draft=True), [])
+        self.assertEqual(started(held(2, run_attempt=L["max_attempts"])), [])
+        self.assertEqual(started(held(2, "antt.yml"), held(3, "trusted-base.yml")), [])  # started elsewhere
+        many = [held(n, f"w{n}.yml") for n in range(2, 2 + L["max_starts"] + 1)]
+        self.assertEqual(len(started(*many)), L["max_starts"])
+
+    def test_a_held_run_that_has_to_wait_costs_no_request_beyond_its_description(self):
+        self.assertEqual(self.started(), [])
+        idle = self.asked
+        self.assertEqual(self.started(self.held(2), right=False), [])
+        self.assertEqual(self.asked, idle)
+
+    def test_a_skipped_run_does_not_hide_the_one_the_box_stopped(self):
+        # Any label but its own starts a run of platforms.yml whose jobs are all skipped.
+        self.assertEqual(self.started(self.held(2), self.held(4, conclusion="skipped")), [2])
+
+    def test_a_held_run_stays_while_a_newer_one_of_its_workflow_goes(self):
+        # Both are in one concurrency group, so the old run would cancel the new one.
+        for status in ("queued", "in_progress", "waiting"):
+            newer = self.held(4, status=status, conclusion=None)
+            self.assertEqual(self.started(self.held(2), newer), [], status)
+            self.assertEqual(self.started(self.held(2, "platforms.yml"), newer), [2], status)
+
+    def test_no_run_is_started_unless_its_pull_request_is_read_and_still_there(self):
+        self.assertEqual(self.started(self.held(2), fresh=None), [])
+        self.assertEqual(self.started(self.held(2), fresh={"mergeable": True, "head": {"sha": "b"}}), [])
 
 
 class Alarm(Quiet):
@@ -850,8 +1168,8 @@ class Wiring(unittest.TestCase):
         self.assertIn(f"    if: {S.LANE_IF}\n", landing)
         self.assertEqual((KINDS["landing.yml"], S.LANE), ("long", "landing.yml"))
         self.assertNotIn("landing", S.job_blocks((WF / "antt.yml").read_text(encoding="utf-8")))
-        # Still not a job ci-ok waits for, and still what antt code needs to merge.
-        self.assertIn(G.LANDING, G.ADVISORY)
+        # Not a job ci-ok waits for: trusted-base holds it for antt code.
+        self.assertNotIn(G.LANDING, G.ADVISORY)
         self.assertTrue(G.untested([{"path": "antt/src/a.rs"}], [{"name": G.LANDING, "app": "github-actions", "conclusion": "skipped"}]))
 
     def test_the_sweep_pumps_and_watches_from_main(self):

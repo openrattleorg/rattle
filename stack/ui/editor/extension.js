@@ -17,6 +17,9 @@ const vscode = require("vscode");
 
 // A minute, since a busy machine can take long to start a new program.
 const LONGEST_RUN = 60_000; // milliseconds
+// Deep nesting makes the output grow as the square of the input, and what is
+// kept of it here is the memory of every extension in this editor.
+const MOST_OUTPUT = 32 * 1024 * 1024; // bytes, of both streams together
 
 /** Runs `ui` with `args` on `input`; gives what it wrote, and its notes. */
 function run(args, input) {
@@ -26,8 +29,18 @@ function run(args, input) {
     const limit = setTimeout(() => child.kill(), LONGEST_RUN);
     const written = [];
     const notes = [];
-    child.stdout.on("data", (bytes) => written.push(bytes));
-    child.stderr.on("data", (bytes) => notes.push(bytes));
+    let size = 0;
+    const keep = (kept) => (bytes) => {
+      size += bytes.length;
+      if (size > MOST_OUTPUT) {
+        written.length = notes.length = 0;
+        child.kill();
+      } else {
+        kept.push(bytes);
+      }
+    };
+    child.stdout.on("data", keep(written));
+    child.stderr.on("data", keep(notes));
     // (a program that ends early closes its input: how it ended says why)
     child.stdin.on("error", () => {});
     child.on("error", (error) => {
@@ -36,6 +49,10 @@ function run(args, input) {
     });
     child.on("close", (status, signal) => {
       clearTimeout(limit);
+      if (size > MOST_OUTPUT) {
+        reject(new Error(`${program} wrote more than ${MOST_OUTPUT / (1024 * 1024)} MiB, so the file was left alone`));
+        return;
+      }
       const said = Buffer.concat(notes).toString().replace(/^ui: /gm, "").trim();
       if (status === 0) resolve({ text: Buffer.concat(written).toString(), said });
       else reject(new Error(said || `${program} ended with ${signal ?? status}`));
@@ -89,14 +106,19 @@ async function translate(editor) {
   return said;
 }
 
+// What the program says quotes the page it was given, which may come from the
+// clipboard. VS Code makes a link, to a command too, of `[words](target)` in a
+// message, so no `](` is left in one.
+const plain = (text) => `ui: ${text}`.replace(/\s+/g, " ").replaceAll("](", "] (");
+
 function activate(context) {
   for (const [name, command] of Object.entries({ format, translate })) {
     context.subscriptions.push(vscode.commands.registerTextEditorCommand(`rattle-ui.${name}`, async (editor) => {
       try {
         const said = await command(editor);
-        if (said) vscode.window.showWarningMessage(`ui: ${said}`);
+        if (said) vscode.window.showWarningMessage(plain(said));
       } catch (error) {
-        vscode.window.showErrorMessage(`ui: ${error.message}`);
+        vscode.window.showErrorMessage(plain(error.message));
       }
     }));
   }

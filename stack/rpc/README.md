@@ -41,7 +41,7 @@ rpc::server_fn! {
 
 The answer always carries `{"ok"|"err": …}` in the function's format, so a client reads the function's value at any status: a body that sets 401 and returns `Err` gives `Error::Failed`. A body cannot set the content type, length, framing or `Connection`, nor a status that has no body (1xx, 204, 205, 304). A second cookie of one name replaces the first.
 
-`HttpTransport` keeps the cookies its server sets, for one origin, and sends them on each call: `Max-Age` of 0 or less deletes one; `Secure` cookies are never kept, since it speaks plain `http://`; `Domain`, `Path` and expiry times are not read. A browser transport leaves cookies to the browser.
+`HttpTransport` keeps the cookies its server sets, for one origin, and sends them on each call (a request path starts with `/`, the base is fixed once the transport exists, `base()` reads it): `Max-Age` of 0 or less deletes one; `Secure` cookies are never kept, since it speaks plain `http://`; `Domain`, `Path` and expiry times are not read. A browser transport leaves cookies to the browser.
 
 ## Middleware and sign-in
 
@@ -87,7 +87,7 @@ rpc::form_fn! {
 }
 ```
 
-The page posts to `save_profile::action()` (`/rpc/save_profile`) with an ordinary `<form method="post" enctype="multipart/form-data" data-rpc>`, so it works with no script: the browser posts the form and the server answers `303 See Other` back to the page it came from (the `Referer` path when that page is on this host, else `/`; a body that sets `Location` chooses), or `422` with the body's error as JSON text. With a script, [`form.js`](form.js) `enhance(root)` posts every `data-rpc` form with `fetch` and `Accept: application/json` instead, and the form gets an `rpc-answer` event holding `{ok: …}` or `{err: …}` (or `rpc-error`); `send(action, formData)` does the post alone. From Rust, `save_profile::submit(&transport, &form)` posts the same way and gives the typed result. A browser posts forms across sites without asking first, so a form function refuses with 403, before the body runs, a request whose `Origin` names another host or whose `Sec-Fetch-Site` is not `same-origin`. A form holds at most 1000 fields and files; the server's body limit bounds its size.
+The page posts to `save_profile::action()` (`/rpc/save_profile`) with an ordinary `<form method="post" enctype="multipart/form-data" data-rpc>`, so it works with no script: the browser posts the form and the server answers `303 See Other` back to the page it came from (the `Referer` path when that page is on this host, else `/`; a body that sets `Location` chooses), or `422` with the body's error as JSON text. With a script, [`form.js`](form.js) `enhance(root)` posts every `data-rpc` form with `fetch` and `Accept: application/json` instead, and the form gets an `rpc-answer` event holding `{ok: …}` or `{err: …}` (or `rpc-error`); `send(action, formData)` does the post alone. From Rust, `save_profile::submit(&transport, &form)` posts the same way and gives the typed result. A browser posts forms across sites without asking first, so a form function refuses with 403, before the body runs, a request whose `Origin` names another host, or whose `Sec-Fetch-Site`, when sent, is neither `same-origin` nor `none`. A form holds at most 1000 fields and files; the server's body limit bounds its size.
 
 ## Sockets
 
@@ -122,7 +122,7 @@ rpc::upload_fn! {
 // client: store::send(&transport, &mut file, &mut |sent| bar.set(sent), "a.bin".to_string())
 ```
 
-The client sends the bytes in parts of at most 256 KiB (`upload::PART`), each one request to `POST /rpc/NAME`, after a first request with the arguments; `progress` is called with the bytes the server has after each part. The body reads `Upload` as a `Read`, on a thread of its own, so it gets no `Context`: it reads shared state with `upload.state::<T>()`, and `Route::require` checks run on every part. A part waits while the body is still reading the one before, so a few parts at most are held at once. A part at the wrong offset is refused with 409 and changes nothing. A body may return before the end (a file over its limit): the client stops sending and gets its answer. A client that goes quiet for 60 s (`upload::IDLE`) makes the body's read fail with `TimedOut`, so it ends; at most 64 uploads per function are open at once (`upload::MAX_UPLOADS`). The protocol is described at the top of [`src/upload.rs`](src/upload.rs), so a page can speak it with `fetch`.
+The client sends the bytes in parts of at most 256 KiB (`upload::PART`), each one request to `POST /rpc/NAME`, after a first request with the arguments; `progress` is called with the bytes the server has after each part. The body reads `Upload` as a `Read`, on a thread of its own, so it gets no `Context`: it reads shared state with `upload.state::<T>()`, and `Route::require` checks run on every part. A part waits while the body is still reading the one before, so a few parts at most are held at once. A part at the wrong offset is refused with 409 and changes nothing. A body may return before the end (a file over its limit): the client stops sending and gets its answer. A client that goes quiet for 60 s (`upload::IDLE`) makes the body's read fail with `TimedOut`, so it ends; at most 64 uploads per function are open at once (`upload::MAX_UPLOADS`), and one for which the system has no thread is refused with 503 like one too many. The protocol is described at the top of [`src/upload.rs`](src/upload.rs), so a page can speak it with `fetch`.
 
 ## Downloads
 
@@ -139,7 +139,7 @@ rpc::download_fn! {
 // client: std::io::copy(&mut fetch::open(&transport, "a.bin".to_string())?, &mut out)
 ```
 
-The body gives a `Download` over any `Read`; the server reads it 64 KiB at a time (`download::PIECE`) and writes each piece as a frame, then an end frame. On the client `open` gives a `Reader`, a `Read` that hands out the bytes as they arrive. A download cut before its end frame makes a read fail with `UnexpectedEof`, so a short file is never taken for a whole one; a source that fails partway sends its error's text, and the read fails with it after the bytes before. The function's own `Err` comes back from `open` as `Error::Failed`. The framing is described at the top of [`src/download.rs`](src/download.rs), so a page can read it with `fetch`.
+The body gives a `Download` over any `Read`; the server reads it 64 KiB at a time (`download::PIECE`) and writes each piece as a frame, then an end frame. On the client `open` gives a `Reader`, a `Read` that hands out the bytes as they arrive. A download cut before its end frame makes a read fail with `UnexpectedEof`, so a short file is never taken for a whole one; a source that fails partway sends its error's text, and the read fails with it after the bytes before. The function's own `Err` comes back from `open` as `Error::Failed`. The framing is described at the top of [`src/download.rt`](src/download.rt), so a page can read it with `fetch`.
 
 ## Shared state
 

@@ -19,11 +19,16 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
+from typing import Callable
 
 RESULTS = 48
 THREADS = 128
 MASK = 2**64 - 1
+# A launch takes less than a hundredth of a second, and the screen may stand still during one.
+LONGEST_LAUNCH = 1
 
 
 class Gpu:
@@ -71,11 +76,21 @@ class Gpu:
         self.call("cuMemcpyDtoH_v2", out, address, C.c_size_t(size))
         return out.raw
 
+    def free(self, address: C.c_uint64) -> None:
+        self.call("cuMemFree_v2", address)
+
     def launch(self, kernel: str, arguments: list, blocks: int, threads: int, shared: int = 0) -> None:
         function = C.c_void_p()
         self.call("cuModuleGetFunction", C.byref(function), self.module, kernel.encode())
         pointers = (C.c_void_p * len(arguments))(*[C.addressof(argument) for argument in arguments])
         self.call("cuLaunchKernel", function, blocks, 1, 1, threads, 1, 1, shared, None, pointers, None)
+        end = time.monotonic() + LONGEST_LAUNCH
+        # CUDA_ERROR_NOT_READY.
+        while self.driver.cuStreamQuery(None) == 600:
+            if time.monotonic() > end:
+                # The driver would wait for the kernel when this process ends, unless it ends at once.
+                threading.Timer(0.2, os._exit, [1]).start()
+                raise RuntimeError(f"the launch hasn't ended after {LONGEST_LAUNCH} s")
         self.call("cuCtxSynchronize")
 
 
@@ -183,6 +198,69 @@ def block_sums(gpu: Gpu, random_numbers: random.Random, failures: list) -> int:
         expected = [sum(values[at : at + threads]) % 2**32 for at in range(0, len(values), threads)]
         check(f"block_sums of {threads}", struct.pack(f"<{blocks}I", *expected), gpu.read(out, 4 * blocks), failures)
         compared += blocks
+    return compared
+
+
+def joined(values: list, threads: int, nothing: float, join: Callable) -> float:
+    """What a reduction gives with `threads` in a block, joined on the CPU in the same order."""
+    while True:
+        blocks = max(1, (len(values) + threads - 1) // threads)
+        values = values + [nothing] * (blocks * threads - len(values))
+        width = threads // 2
+        while width > 0:
+            # The lower half of what is left of each block takes the upper half.
+            values = [join(values[at + i], values[at + i + width])
+                      for at in range(0, len(values), 2 * width) for i in range(width)]
+            width //= 2
+        if blocks == 1:
+            return values[0]
+
+
+def reductions(gpu: Gpu, random_numbers: random.Random, failures: list) -> int:
+    rounded = lambda x: struct.unpack("<f", f32(x))[0]
+    least = lambda a, b: b if b < a or b != b else a
+    greatest = lambda a, b: b if b > a or b != b else a
+    infinity = float("inf")
+    kinds = [
+        ("sum_u32", "I", 0, lambda a, b: (a + b) % 2**32),
+        ("least_u32", "I", 2**32 - 1, least),
+        ("greatest_u32", "I", 0, greatest),
+        ("least_i32", "i", 2**31 - 1, least),
+        ("greatest_i32", "i", -(2**31), greatest),
+        ("sum_f32", "f", -0.0, lambda a, b: rounded(a + b)),
+        ("least_f32", "f", infinity, least),
+        ("greatest_f32", "f", -infinity, greatest),
+    ]
+    number = {
+        "I": lambda: random_numbers.getrandbits(32),
+        "i": lambda: signed(random_numbers.getrandbits(32), 32),
+        # Of many sizes, so that a sum in another order is another number.
+        "f": lambda: rounded(random_numbers.uniform(-1, 1) * 2.0 ** random_numbers.randrange(-20, 20)),
+    }
+    compared = 0
+    for name, code, nothing, join in kinds:
+        cases = [[number[code]() for _ in range(n)] for n in (0, 1, 2, 3, 127, 128, 129, 999, 16_383, 16_385, 100_003)]
+        if code == "f":
+            cases += [[1.0, float("nan"), 2.0], [infinity, -infinity, 1.0], [-0.0], [0.0, -0.0], [-0.0, 0.0]]
+        for threads in (2, 128, 256):
+            for values in cases if threads > 2 else [case for case in cases if len(case) < 1000]:
+                given = gpu.buffer(4 * max(1, len(values)), struct.pack(f"<{len(values)}{code}", *values) or bytes(4))
+                count, buffers = len(values), [given]
+                while True:
+                    blocks = max(1, (count + threads - 1) // threads)
+                    buffers.append(gpu.buffer(4 * blocks))
+                    gpu.launch(name, [*buffers[-2:], C.c_uint32(count)], blocks, threads, 4 * threads)
+                    if blocks == 1:
+                        break
+                    count = blocks
+                expected = struct.pack(f"<{code}", joined(values, threads, nothing, join))
+                got = gpu.read(buffers[-1], 4)
+                # Any NaN is as good as another.
+                if not (code == "f" and all(is_nan(struct.unpack("<I", x)[0], 32) for x in (expected, got))):
+                    check(f"{name} of {len(values)}, {threads} to a block", expected, got, failures)
+                for buffer in buffers:
+                    gpu.free(buffer)
+                compared += 1
     return compared
 
 
@@ -361,6 +439,7 @@ def main() -> int:
     compared += lossy_casts(gpu, random_numbers, failures)
     compared += fields(gpu, random_numbers, failures)
     compared += block_sums(gpu, random_numbers, failures)
+    compared += reductions(gpu, random_numbers, failures)
     compared += atomics(gpu, random_numbers, failures)
     numbers = integers(random_numbers)
     # Every pair of bytes, as well as conversions from random wider numbers.

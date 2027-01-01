@@ -153,15 +153,19 @@ fn source_of(body: &TypedBody) -> Source<'_>
 pub(super) fn choose_lifetimes(
     scratch: &mut Scratch,
     tested: &mut Tested<'_>,
+    id: ItemId,
+    text: Text<'_>,
     elaborated: &mut Elaborated,
 ) -> Result<(), borrowck::Error>
     ensures items { tested.new.items.now ≡ tested.old.items.now }
 {
+    let promised = promised_lifetimes(tested.items(), id, text, 0);
     let RealTypes { items, is_checked } = scratch.borrowck.choose_and_check(
         tested,
         elaborated.items(),
         &functions_of(elaborated),
         elaborated.real_witnesses(),
+        &promised,
     )?;
     elaborated.replace_first_items(&items);
     elaborated.set_checked_borrows(is_checked);
@@ -177,13 +181,7 @@ pub(super) fn check_promised_lifetimes(
 ) -> Result<(), borrowck::Error> {
     let hidden = tested.items().returned_types(id);
     for position in 0..hidden.len() {
-        let mut all = promised_lifetimes(tested.items(), id, text, position);
-        // What callers rely on may come from a trait that says `Self: 'static`.
-        if let Some(recorded) = tested.items().promised_by(hidden[position])
-            && !all.contains(&recorded)
-        {
-            all.push(recorded);
-        }
+        let all = promised_lifetimes(tested.items(), id, text, position);
         for &promised in &all {
             borrowck::check_returned_outlives(
                 tested,
@@ -197,14 +195,23 @@ pub(super) fn check_promised_lifetimes(
     Ok(())
 }
 
+/// What callers rely on that one of the function's hidden types outlives.
 fn promised_lifetimes(items: &Items, id: ItemId, text: Text<'_>, position: usize) -> Vec<Lifetime> {
+    let mut all = Vec::new();
     if let Text::Function(written, _) = &text
         && let Some(result) = written.result()
         && let Some(function) = items.find(id)
     {
-        return resolve::promised_lifetimes(function, result, position);
+        all = resolve::promised_lifetimes(function, result, position);
     }
-    Vec::new()
+    // It may also come from a trait that says `Self: 'static`.
+    if let Some(&hidden) = items.returned_types(id).get(position)
+        && let Some(recorded) = items.promised_by(hidden)
+        && !all.contains(&recorded)
+    {
+        all.push(recorded);
+    }
+    all
 }
 
 fn functions_of(elaborated: &Elaborated) -> Vec<(ItemId, &body::Function)>

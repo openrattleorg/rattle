@@ -23,7 +23,7 @@ let router = requests.route(Router::new(), "GET", "/users/:id", Box::new(|call: 
 |---|---|
 | `time` is RFC 3339 in UTC with milliseconds, worked out from `SystemTime` with no library | Right on every day from year 0000 to 9999, rounded down before 1970; a time the format cannot write is held at its end |
 | Nothing from a request can end a line, start another or reach a terminal | The encoder escapes controls below U+0020; `log` also escapes DEL, C1 (the one-byte CSI), U+2028/2029 and bidirectional marks (CWE-117). The data is the same after `json::decode` |
-| A key already in the line gets `_` added | A field called `level` or `msg` cannot forge or repeat the real one, so every line is valid for `json::decode`, which refuses a key twice |
+| A key already in the line gets `_` added (after eight of them, `_` and a number) | A field called `level` or `msg` cannot forge or repeat the real one, so every line is valid for `json::decode`, which refuses a key twice |
 | A `Secret` value, and a field named `authorization`, `cookie`, `set-cookie`, `password`, `passwd`, `secret`, `token`, `api_key` or `apikey` (any case), is written as `[hidden]` | This is all it does. It does not find secrets: not in a message, not in a plain field of another name (add names with `hiding`), not in a string that was copied before it was wrapped |
 | A level below the minimum writes nothing and never runs the closure that makes its fields | A debug line costs a comparison when debug is off |
 | A whole number over 2^53 - 1 is written as a string | JSON readers keep numbers as `f64` and would round it |

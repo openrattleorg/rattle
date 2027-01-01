@@ -162,6 +162,17 @@ impl Splicer {
         }
     }
 
+    /// A writer for literal pieces made by `Self::add_plain`, with no repeat history.
+    pub fn for_plain_texts() -> Self
+        ensures { result.bytes ≡ [] }
+    {
+        Splicer {
+            bytes: Vec::new(),
+            places: Vec::new(),
+            phrases: HashMap::new(),
+        }
+    }
+
     /// It starts with the phrases that these repeat most.
     pub fn for_texts(texts: &[Vec<u8>]) -> Self {
         let first = Splicer::with_phrases(&Splicer::new().most_repeated(texts));
@@ -449,6 +460,8 @@ impl Splicer {
         }
     }
 
+    /// Records `place` as the newest position for the 4-byte hash slot `first`,
+    /// shifting older positions down and dropping the oldest one.
     fn note(&mut self, first: usize, place: usize)
         ensures { self.new.bytes ≡ self.old.bytes }
     {
@@ -468,12 +481,14 @@ struct Repeat {
     len: usize,
 }
 
+/// A dictionary phrase, identified by its number and its byte length.
 #[derive(Clone, Copy)]
 struct Phrase {
     number: usize,
     len: usize,
 }
 
+/// One piece of encoded output: either a dictionary phrase or a back-reference.
 #[derive(Clone, Copy)]
 enum Part {
     Phrase(Phrase),
@@ -481,6 +496,7 @@ enum Part {
 }
 
 impl Part {
+    /// Returns how many source bytes this part covers.
     fn len(&self) -> usize
         ensures { result ≡ len_of self.now }
     {
@@ -490,6 +506,7 @@ impl Part {
         }
     }
 
+    /// Returns how many bytes this part saves over writing the same bytes as a literal.
     fn savings(&self) -> usize {
         match self {
             Part::Phrase(it) => it.len.saturating_sub(2),
@@ -524,6 +541,8 @@ fn first_way(text: &[u8]) -> Option<usize>
     Some(hash as usize * WAYS)
 }
 
+/// Returns the number of leading bytes that `these` and `those` share, capped at the
+/// longest copy length.
 fn common_len(these: &[u8], those: &[u8]) -> usize
     ensures size { (result ≤ 99) × (result ≤ length these.now) × (result ≤ length those.now) }
     ensures same { take result those.now ≡ take result these.now }

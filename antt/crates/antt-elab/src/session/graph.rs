@@ -1475,12 +1475,55 @@ impl DepGraph {
     pub(super) fn complete(
         &self,
         reports: &mut [ModuleReport],
+        from: usize,
         refused: &mut crate::hash::TextSet<String>,
         opts: &CheckOptions,
     ) {
-        for m in reports {
+        for m in &mut reports[from..] {
             name_the_refused(refused, &format!("{}.", m.name), &mut m.decls);
             m.asked_for = self.asked_for.contains(&m.name);
+        }
+        self.settle_lists(reports, from, opts);
+    }
+
+    /// The list of axioms of each report from `from` on, and its verdict. The one place that makes a list beyond a module's own items (C104): what a module passes on whole is
+    /// read from the rows that its file's head states or would state ([`DepGraph::nodes`]), the same for a module made now and one loaded, with the public modules below each (a child
+    /// is reached through its parent), and [`rests::close_over_whole_passes`] adds what those rest on. A run settles all its reports again when it ends, since a report that comes after
+    /// another may be a child of what that one passes on.
+    pub(super) fn settle_lists(
+        &self,
+        reports: &mut [ModuleReport],
+        from: usize,
+        opts: &CheckOptions,
+    ) {
+        for at in from..reports.len() {
+            // (a module taken from its file says what its head says; a module made now, what its node has: the rows that its head will state. A module that nothing imports has no node)
+            let name = &reports[at].name;
+            let mut passes = match self.nodes.of(name) {
+                Some(node) => rests::whole_modules_of(node.rows()),
+                None => reports[at].passes_whole.clone(),
+            };
+            let public_below = |whole: &str, report: &ModuleReport| {
+                let own = report
+                    .name
+                    .strip_prefix(whole)
+                    .and_then(|it| it.strip_prefix('.'));
+                // (nameable from outside `whole`: no `mod` line on the way down from it is private)
+                own.is_some()
+                    && (self.tree.private_to(&report.name))
+                        .is_none_or(|p| !(p == whole || p.starts_with(&format!("{whole}."))))
+            };
+            let below: Vec<String> = (passes.iter())
+                .flat_map(|whole| reports.iter().filter(|r| public_below(whole, r)))
+                .map(|r| r.name.clone())
+                .collect();
+            passes.extend(below);
+            passes.sort();
+            passes.dedup();
+            reports[at].passes_whole = passes;
+        }
+        rests::close_over_whole_passes(reports, from);
+        for m in &mut reports[from..] {
             m.hold_to(&opts.axioms);
         }
     }
@@ -4239,7 +4282,13 @@ impl DepGraph {
         }
         if self.mods[k].parsed.is_none() {
             let m = &mut self.mods[k];
-            let parsed = parse(&m.text.src);
+            let mut parsed = parse(&m.text.src);
+            if let Err(e) = &mut parsed {
+                crate::project::quote_nothing_through_a_link(
+                    &mut e.message,
+                    m.text.path.as_deref(),
+                );
+            }
             if let Ok((t, c)) = &parsed {
                 // the graph was built from this same header, read by itself. A graph built from another is wrong
                 // for this module, which is then reported rather than elaborated against missing imports

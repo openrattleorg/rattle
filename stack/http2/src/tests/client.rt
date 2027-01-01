@@ -1,0 +1,296 @@
+//! The client's side: against the server's side of this crate, and against
+//! frames written by hand where no proper server would send them.
+
+use super::{enc, frames_of, head, heads, Client as Peer};
+use crate::client::{Config, Connection, Event};
+use crate::conn;
+use crate::frame::{self, setting, ErrorCode, Frame, DEFAULT_MAX_FRAME_SIZE};
+use crate::stream::{State, Streams, DEFAULT_WINDOW};
+
+const GET: [(&str, &str); 4] = [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "a")];
+const OK: [(&str, &str); 1] = [(":status", "200")];
+
+/// The whole answer `OK` on a stream.
+fn ok(stream: u32) -> Vec<Event> {
+    vec![Event::Response { stream, headers: heads(&OK), end_stream: true }]
+}
+
+/// A client whose server has sent these settings.
+fn ready(params: Vec<(u16, u32)>) -> Connection {
+    let mut client = Connection::new(Config::default()).unwrap();
+    assert_eq!(client.recv(&enc(&[Frame::Settings { ack: false, params }])), vec![]);
+    client.take_output();
+    client
+}
+
+fn ask(client: &mut Connection, end_stream: bool) -> Option<u32> {
+    client.request(&heads(&GET), end_stream)
+}
+
+fn reset(stream: u32, code: ErrorCode) -> Event {
+    Event::Reset { stream, code }
+}
+
+fn goaway(code: ErrorCode) -> Frame {
+    Frame::GoAway { last_stream: 0, code, debug: vec![] }
+}
+
+#[test]
+fn a_client_begins_with_the_preface_and_its_settings() {
+    let mut client = Connection::new(Config::default()).unwrap();
+    // A request need not wait for the server's settings.
+    assert_eq!(ask(&mut client, true), Some(1));
+    let out = client.take_output();
+    assert_eq!(&out[..24], frame::PREFACE);
+    let frames = frames_of(&out[24..]);
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0], Frame::Settings { ack: false, params: vec![
+        (setting::ENABLE_PUSH, 0), (setting::MAX_CONCURRENT_STREAMS, 0), (setting::INITIAL_WINDOW_SIZE, 1 << 20),
+        (setting::MAX_FRAME_SIZE, DEFAULT_MAX_FRAME_SIZE), (setting::MAX_HEADER_LIST_SIZE, 64 << 10),
+    ] });
+    assert_eq!(frames[1], Frame::WindowUpdate { stream: 0, increment: (1 << 20) - DEFAULT_WINDOW });
+    assert!(matches!(frames[2], Frame::Headers { stream: 1, end_stream: true, .. }));
+    assert!(Connection::new(Config { initial_window_size: DEFAULT_WINDOW - 1, ..Config::default() }).is_none());
+}
+
+#[test]
+fn a_client_and_a_server_exchange_bodies_and_trailers_in_both_directions() {
+    let mut client = Connection::new(Config::default()).unwrap();
+    let mut server = conn::Connection::new(conn::Config { initial_window_size: 70_000, ..conn::Config::default() }).unwrap();
+    client.recv(&server.take_output());
+    let body: Vec<u8> = (0..100_000u32).map(|i: u32| i as u8).collect();
+    let stream = ask(&mut client, false).unwrap();
+    let (mut sent, mut got, mut back) = (0, Vec::new(), Vec::new());
+    let (mut asked, mut answered, mut ends) = (false, false, Vec::new());
+    for _ in 0..20 {
+        if client.state(stream) == State::Open {
+            sent += client.send_data(stream, &body[sent..], false).unwrap();
+            if sent == body.len() {
+                client.send_trailers(stream, &heads(&[("x-sum", "up")])).unwrap();
+            }
+        }
+        for event in server.recv(&client.take_output()) {
+            match event {
+                conn::Event::Request { headers, end_stream, .. } => {
+                    assert_eq!((headers, end_stream), (heads(&GET), false));
+                    asked = true;
+                    server.send_headers(stream, &heads(&OK), false).unwrap();
+                }
+                conn::Event::Data { data, .. } => {
+                    server.release(stream, data.len() as u32).unwrap();
+                    assert_eq!(server.send_data(stream, &data, false).unwrap(), data.len());
+                    got.extend(data);
+                }
+                conn::Event::Trailers { headers, .. } => {
+                    ends.push(headers);
+                    server.send_headers(stream, &heads(&[("x-sum", "down")]), true).unwrap();
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        for event in client.recv(&server.take_output()) {
+            match event {
+                Event::Response { headers, end_stream, .. } => {
+                    assert_eq!((headers, end_stream), (heads(&OK), false));
+                    answered = true;
+                }
+                Event::Data { data, .. } => {
+                    client.release(stream, data.len() as u32).unwrap();
+                    back.extend(data);
+                }
+                Event::Trailers { headers, .. } => ends.push(headers),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(asked && answered);
+    assert!(got == body && back == body);
+    assert_eq!(ends, vec![heads(&[("x-sum", "up")]), heads(&[("x-sum", "down")])]);
+    assert_eq!((client.state(stream), server.state(stream)), (State::Closed, State::Closed));
+}
+
+#[test]
+fn requests_take_odd_streams_up_to_the_servers_limit() {
+    let mut client = ready(vec![(setting::MAX_CONCURRENT_STREAMS, 2)]);
+    let mut server = Peer::new();
+    assert_eq!([ask(&mut client, true), ask(&mut client, false), ask(&mut client, true)], [Some(1), Some(3), None]);
+    assert_eq!(frames_of(&client.take_output()).len(), 2);
+    assert!(!client.is_over());
+    assert_eq!((client.state(1), client.state(3), client.state(5)), (State::HalfClosedLocal, State::Open, State::Idle));
+    // An answer that ends gives its place back.
+    let events = client.recv(&enc(&[head(1, true, server.block(&OK))]));
+    assert_eq!(events, vec![Event::Response { stream: 1, headers: heads(&OK), end_stream: true }]);
+    assert_eq!([ask(&mut client, true), ask(&mut client, true)], [Some(5), None]);
+}
+
+#[test]
+fn a_client_opens_no_more_than_a_hundred_streams_before_the_servers_settings() {
+    let mut client = Connection::new(Config::default()).unwrap();
+    for i in 0..100 {
+        assert_eq!(ask(&mut client, true), Some(2 * i + 1));
+    }
+    assert_eq!(ask(&mut client, true), None);
+}
+
+#[test]
+fn identifiers_end_at_the_largest_one() {
+    let mut streams = Streams::new(1, DEFAULT_WINDOW);
+    streams.recv_headers(0x7fff_fffd, true).unwrap();
+    assert_eq!([streams.open(true), streams.open(true)], [Some(0x7fff_ffff), None]);
+}
+
+#[test]
+fn heads_with_a_1xx_status_come_before_the_answer_and_trailers_end_it() {
+    let mut client = ready(vec![]);
+    let mut server = Peer::new();
+    ask(&mut client, true);
+    let early = [(":status", "103"), ("link", "</a.css>")];
+    let events = client.recv(&enc(&[
+        head(1, false, server.block(&[(":status", "100")])),
+        head(1, false, server.block(&early)),
+        head(1, false, server.block(&OK)),
+        Frame::Data { stream: 1, end_stream: false, data: b"hi".to_vec() },
+        head(1, true, server.block(&[("grpc-status", "0")])),
+    ]));
+    assert_eq!(events, vec![
+        Event::Response { stream: 1, headers: heads(&[(":status", "100")]), end_stream: false },
+        Event::Response { stream: 1, headers: heads(&early), end_stream: false },
+        Event::Response { stream: 1, headers: heads(&OK), end_stream: false },
+        Event::Data { stream: 1, data: b"hi".to_vec(), end_stream: false },
+        Event::Trailers { stream: 1, headers: heads(&[("grpc-status", "0")]) },
+    ]);
+    assert_eq!(client.state(1), State::Closed);
+}
+
+#[test]
+fn an_answer_in_the_wrong_shape_resets_its_stream_alone() {
+    let data = Frame::Data { stream: 1, end_stream: false, data: b"early".to_vec() };
+    // Each list: the header blocks that come before, and the one that is refused.
+    let wrong: [(&[&[(&str, &str)]], &[(&str, &str)], bool); 10] = [
+        (&[], &[("x", "no status")], false),
+        (&[], &[(":status", "20")], false),
+        (&[], &[(":status", "2x0")], false),
+        (&[], &[(":status", "099")], false),
+        (&[], &[(":status", "200"), (":status", "100")], false),
+        (&[], &[(":status", "101")], false),
+        (&[], &[(":status", "100")], true), // a 1xx that ends the stream
+        (&[&OK], &[("x", "trailers that go on")], false),
+        (&[&OK], &OK, true), // a second head
+        (&[&[(":status", "100")]], &[("x", "trailers before the answer")], true),
+    ];
+    for (before, refused, end_stream) in wrong {
+        let mut client = ready(vec![]);
+        let mut server = Peer::new();
+        ask(&mut client, true);
+        ask(&mut client, true);
+        client.take_output();
+        for block in before {
+            let headers = heads(block);
+            assert_eq!(client.recv(&enc(&[head(1, false, server.block(block))])), vec![
+                Event::Response { stream: 1, headers, end_stream: false },
+            ]);
+        }
+        let events = client.recv(&enc(&[head(1, end_stream, server.block(refused))]));
+        assert_eq!(events, vec![reset(1, ErrorCode::PROTOCOL_ERROR)], "{refused:?}");
+        assert_eq!(frames_of(&client.take_output()), vec![Frame::RstStream { stream: 1, code: ErrorCode::PROTOCOL_ERROR }]);
+        assert_eq!(client.recv(&enc(&[head(3, true, server.block(&OK))])), ok(3));
+    }
+    // A body before its head. The connection's window gets the bytes back.
+    let mut client = ready(vec![]);
+    ask(&mut client, true);
+    client.take_output();
+    assert_eq!(client.recv(&enc(&[data])), vec![reset(1, ErrorCode::PROTOCOL_ERROR)]);
+    assert_eq!(frames_of(&client.take_output()), vec![
+        Frame::WindowUpdate { stream: 0, increment: 5 },
+        Frame::RstStream { stream: 1, code: ErrorCode::PROTOCOL_ERROR },
+    ]);
+}
+
+#[test]
+fn what_is_still_on_its_way_after_a_reset_is_dropped_and_counted() {
+    let mut client = ready(vec![]);
+    let mut server = Peer::new();
+    ask(&mut client, false);
+    ask(&mut client, true);
+    client.take_output();
+    client.reset(1, ErrorCode::CANCEL);
+    client.reset(1, ErrorCode::CANCEL); // once is enough
+    client.reset(9, ErrorCode::CANCEL); // never opened
+    assert_eq!(frames_of(&client.take_output()), vec![Frame::RstStream { stream: 1, code: ErrorCode::CANCEL }]);
+    let events = client.recv(&enc(&[
+        head(1, false, server.block(&[(":status", "200"), ("x-late", "kept in the table")])),
+        Frame::Data { stream: 1, end_stream: false, data: vec![7; 300] },
+        Frame::WindowUpdate { stream: 1, increment: 5 },
+        Frame::RstStream { stream: 1, code: ErrorCode::NO_ERROR },
+    ]));
+    assert_eq!(events, vec![]);
+    assert_eq!(frames_of(&client.take_output()), vec![Frame::WindowUpdate { stream: 0, increment: 300 }]);
+    // The dropped head still counts for HPACK: this one is two indexes into the table.
+    let answer = [(":status", "200"), ("x-late", "kept in the table")];
+    let block = server.block(&answer);
+    assert_eq!(block.len(), 2);
+    assert_eq!(client.recv(&enc(&[head(3, true, block)])), vec![
+        Event::Response { stream: 3, headers: heads(&answer), end_stream: true },
+    ]);
+}
+
+#[test]
+fn after_a_goaway_no_request_starts_and_the_unread_ones_come_back() {
+    let mut client = ready(vec![]);
+    let mut server = Peer::new();
+    for _ in 0..3 {
+        ask(&mut client, true);
+    }
+    client.take_output();
+    let events = client.recv(&enc(&[Frame::GoAway { last_stream: 1, code: ErrorCode::NO_ERROR, debug: vec![] }]));
+    assert_eq!(events, vec![
+        Event::GoAway { last_stream: 1, code: ErrorCode::NO_ERROR },
+        reset(3, ErrorCode::REFUSED_STREAM), reset(5, ErrorCode::REFUSED_STREAM),
+    ]);
+    assert!(client.is_over() && !client.is_closed());
+    assert_eq!(ask(&mut client, true), None);
+    assert!(client.take_output().is_empty());
+    assert_eq!((client.state(1), client.state(3)), (State::HalfClosedLocal, State::Closed));
+    assert_eq!(client.recv(&enc(&[head(1, true, server.block(&OK))])), ok(1));
+}
+
+#[test]
+fn what_only_a_broken_server_sends_ends_the_connection() {
+    let mut server = Peer::new();
+    let answer = server.block(&OK);
+    let push = Frame::PushPromise { stream: 1, end_headers: true, promised: 2, block: vec![] };
+    for bad in [
+        push,
+        Frame::Settings { ack: false, params: vec![(setting::ENABLE_PUSH, 1)] },
+        head(2, true, answer.clone()),
+        head(3, true, answer.clone()), // never asked
+        Frame::Data { stream: 3, end_stream: true, data: vec![] },
+        Frame::RstStream { stream: 3, code: ErrorCode::CANCEL },
+    ] {
+        let mut client = ready(vec![(setting::ENABLE_PUSH, 0)]);
+        ask(&mut client, true);
+        client.take_output();
+        assert_eq!(client.recv(&enc(&[bad.clone()])), vec![], "{bad:?}");
+        assert!(client.is_closed() && client.is_over());
+        // The server has opened no stream, and the GOAWAY says so.
+        assert_eq!(frames_of(&client.take_output()), vec![goaway(ErrorCode::PROTOCOL_ERROR)], "{bad:?}");
+        assert_eq!(ask(&mut client, true), None);
+    }
+    // The server's first frame is its SETTINGS.
+    let mut client = Connection::new(Config::default()).unwrap();
+    client.take_output();
+    assert_eq!(client.recv(&enc(&[Frame::Ping { ack: false, data: [0; 8] }])), vec![]);
+    assert!(client.is_closed());
+}
+
+#[test]
+fn a_client_that_leaves_says_so_and_names_no_stream() {
+    let mut client = ready(vec![]);
+    let mut server = Peer::new();
+    ask(&mut client, true);
+    client.take_output();
+    client.go_away();
+    assert_eq!(frames_of(&client.take_output()), vec![goaway(ErrorCode::NO_ERROR)]);
+    // The answer to what was asked still comes.
+    assert_eq!(client.recv(&enc(&[head(1, true, server.block(&OK))])), ok(1));
+}

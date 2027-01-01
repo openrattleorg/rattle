@@ -3,19 +3,22 @@
 
 //! Evaluates a type in some item's table, at that item's arguments.
 
+use super::fitting::{Fitting, Matching, Wanted};
 use super::inherited::{fixed_at, open_routes};
 use super::{Arguments, Node, Region, Value, Values, fixed_part, if_described};
 use crate::Error;
+use crate::futures::is_of_future;
 use stack::Machine;
 use std::sync::Arc;
-use types::{Children, Head, HeadRef, Lifetime, PartRef, ShapeRef, TraitRef, TypeRef};
+use types::{BoundRef, Children, Head, HeadRef, Lifetime, PartRef, ShapeRef, TraitRef, TypeRef};
 
-type Step<'a> = stack::Step<Task<'a>, Frame<'a>, Result<Value<'a>, Error>>;
+pub(super) type Step<'a> = stack::Step<Task<'a>, Frame<'a>, Result<Value<'a>, Error>>;
 
 #[derive(Drop)]
 pub enum Task<'a> {
     Evaluate(TypeRef<'a>, Arc<Arguments<'a>>),
     Part(Value<'a>, usize),
+    Fitted(Wanted<'a>),
 }
 
 /// Each is named after the value that it waits for.
@@ -30,6 +33,14 @@ pub enum Frame<'a> {
     FixedType(Building<'a>, usize),
     /// A part of a witness that is given these lifetimes.
     UngivenPart(Vec<Region>),
+    /// A part of this fitted witness, with the part's index.
+    UnfittedPart(Value<'a>, usize),
+    WantedArgument(Wanted<'a>),
+    FittedWitness(Fitting<'a>, BoundRef<'a>),
+    /// With what the bound writes for that part.
+    FixedPart(Matching<'a>, TypeRef<'a>),
+    /// The subject of a bound that this assumed witness meets.
+    Subject(Value<'a>),
 }
 
 /// A type that needs its first child's value apart from its arguments, which start with it too.
@@ -51,14 +62,14 @@ pub struct Building<'a> {
 
 /// A type's arguments so far, and its other children.
 #[derive(Drop)]
-struct Gathered<'a> {
-    arguments: Arguments<'a>,
+pub(super) struct Gathered<'a> {
+    pub(super) arguments: Arguments<'a>,
     rest: Children<'a>,
 }
 
 impl<'a> Gathered<'a> {
     /// `first` is the value of its first child, if that is known.
-    fn new(
+    pub(super) fn new(
         ty: TypeRef<'a>,
         first: Option<&Value<'a>>,
         at: &Arguments<'a>,
@@ -76,7 +87,7 @@ impl<'a> Gathered<'a> {
     }
 
     /// Skips the types that a bound fixes.
-    fn next_child(&mut self) -> Option<TypeRef<'a>> {
+    pub(super) fn next_child(&mut self) -> Option<TypeRef<'a>> {
         self.rest
             .find(|child| !matches!(child.head(), Head::Binding(_)))
     }
@@ -91,6 +102,7 @@ impl<'a> Machine<Task<'a>> for Values<'a> {
         Step::or_error(match task {
             Task::Evaluate(ty, at) => self.start_type(ty, at),
             Task::Part(witness, index) => self.start_part(&witness, index),
+            Task::Fitted(wanted) => self.next_wanted(wanted),
         })
     }
 
@@ -166,6 +178,23 @@ impl<'a> Values<'a> {
                 self.fix_types(building, next)
             }
             Frame::UngivenPart(regions) => Ok(Step::Done(Ok(self.given(&value, regions)))),
+            Frame::UnfittedPart(owner, index) => Ok(
+                match self.wanted_for_part(&owner, index, &value)? {
+                    Some(wanted) => Step::Tail(Task::Fitted(wanted)),
+                    None => Step::Done(Ok(value)),
+                },
+            ),
+            Frame::WantedArgument(wanted) => self.next_wanted(wanted.with_argument(value)),
+            Frame::FittedWitness(fitting, bound) => {
+                self.next_fixed_part(Matching::new(fitting, bound, value))
+            }
+            Frame::FixedPart(matching, written) => {
+                self.after_fixed_part(matching, written, value)
+            }
+            Frame::Subject(witness) => {
+                let given = self.given_as_subject(&witness, &value);
+                Ok(Step::Done(Ok(given.unwrap_or(witness))))
+            }
         }
     }
 
@@ -291,8 +320,11 @@ impl<'a> Values<'a> {
                 ));
             }
         }
-        let built = Node::Built(head, building.gathered.arguments);
-        Ok(Step::Done(Ok(self.add(built))))
+        let arguments = building.gathered.arguments;
+        match head {
+            HeadRef::Named(it) if is_of_future(it.item()) => self.fit_future(it, arguments),
+            _ => Ok(Step::Done(Ok(self.add(Node::Built(head, arguments))))),
+        }
     }
 
     fn left_open(&mut self, index: usize) -> Value<'a> {
@@ -332,8 +364,12 @@ impl<'a> Values<'a> {
         if let Some((family, hidden)) = implementation.hidden_impl(index) {
             let family = if_described(family)?.get();
             let inside = arguments.with_arguments(family.lifetime_count());
-            let built = Node::Built(HeadRef::Impl(hidden.implementation), inside);
-            return Ok(Step::Done(Ok(self.add(built))));
+            let head = HeadRef::Impl(hidden.implementation);
+            let built = self.add(Node::Built(head, inside));
+            if self.fitted.contains(&witness.id()) {
+                self.fitted.insert(built.id());
+            }
+            return Ok(Step::Done(Ok(built)));
         }
 
         let mut found = if index == 0 {
@@ -348,6 +384,10 @@ impl<'a> Values<'a> {
                 found = Some(witness);
             }
         }
-        Ok(Step::Tail(Task::Evaluate(found.ok_or(Error::NotDescribedYet)?, Arc::new(arguments))))
+        let task = Task::Evaluate(found.ok_or(Error::NotDescribedYet)?, Arc::new(arguments));
+        if self.fitted.contains(&witness.id()) {
+            return Ok(Step::Call(task, Frame::UnfittedPart(witness.clone(), index)));
+        }
+        Ok(Step::Tail(task))
     }
 }

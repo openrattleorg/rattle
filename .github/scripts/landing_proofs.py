@@ -12,6 +12,8 @@ No check of a pull request runs these proofs: they take an hour and more. So a c
                    crate that is proved with it stands for all (Tree.shared)
                  - what a crate shows to others, its specs and lemmas: also the crates that name it in their deps, if
                    there are at most MOST_USERS
+  with_code()    the changed files but for sources in which only comments differ. Nothing is asked for those: no theorem
+                 is about a comment. If one moves a line that a proof names after all, due() finds it that night
   Tree.unstated() changed crates whose BUILD.bazel doesn't tell whether they have a theorem. None lands: a crate
                  without one says `proved = False`, and only then nothing is asked for it
   dropped()      crates that had a theorem on the base branch and have none after the merge. One lands only if the
@@ -21,6 +23,8 @@ No check of a pull request runs these proofs: they take an hour and more. So a c
                  so, never their messages. The run must have used the base branch's own scripts, or a branch could
                  say of itself that it passed. If a run proves library/core and library/std on a machine of their own,
                  its crates of the compiler count only with a proof of those two: they rest on it.
+  newest()       how the newest run at a commit ended for each crate, also one that still goes on. The verdict gives
+                 a command only for a crate that no run names, so no second run starts beside one
   due()          what prove-main.yml proves at night: the crates for which anything that their proof reads differs on
                  main from the commit they last passed at. It finds what needs() leaves out: the other users of a
                  crate that very many use, and all the crates that one stood for.
@@ -32,6 +36,10 @@ Usage: landing_proofs.py REPO BRANCH BASE_REV HEAD_REV     (exit 0: free to land
                                                             pull request in $PR_BODY)
        landing_proofs.py due REPO                          (prints crates=... for GITHUB_OUTPUT; HEAD is main's)
 """
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import ast
 import datetime as dt
 import functools
@@ -57,6 +65,11 @@ CRATE_RULES = {"rattle_library", "rattle_binary", "printed_crate"}
 LEMMA_RULES = {"antt_library"}
 RUST_RULES = {"rust_library"}  # built by rustc, for the antt that checks proofs. It has no theorem of Rattle's
 CODE = re.compile(r"src/.*\.(rt|rs)")
+# A source from its start, as far as it takes to tell a comment from what only looks like one: a line with nothing but a
+# comment, or with nothing at all; a string or character; a comment behind code; what the reader below does not follow.
+PIECE = re.compile(r"""(?P<bare>^[ \t]*(?://[^\n]*)?(?:\n|(?<=[^\n])\Z))
+                       |\b[bc]?r(?P<marks>\#*)".*?"(?P=marks)|"(?:[^"\\]|\\.)*"|'(?:[^'\\\n]|\\[^\n][^'\n]*)'
+                       |//[^\n]*|(?P<unsure>/\*|")""", re.M | re.S | re.X)
 STD = "library/std"  # the largest proof with the logic that every crate has
 LIBRARY = {"library/core", STD}  # what every crate of the compiler rests on
 WITH_ALL_LEMMAS = "compiler/backend/passes/statics/executable"  # its logic is //compiler:logic, the largest
@@ -71,7 +84,7 @@ TITLE = re.compile(r"prove (.+) at ([0-9a-f]{40})")  # the run-name of prove-cra
 JOB = re.compile(r"(?:.* / )?prove \((.+)\)")  # the name of its jobs, one for each machine
 DAYS = 30
 MACHINES = 4  # to ask for at once; more would keep other pull requests waiting
-LONGEST = 340  # characters of crates in one run: with the commit they name its concurrency group, and GitHub starts no run whose group has over 400
+LONGEST = 340  # characters of crates in one run: with the commit they name its concurrency group, and GitHub starts no run whose group has 400 or more
 MOST_USERS = 40  # with these a landing waits for up to two hours of proofs, not for a day
 NIGHTLY = 8  # groups for the machines of one night. Fewer crates in each keep the name of its job short
 IN_A_GROUP = 6
@@ -221,6 +234,24 @@ class Tree:
         return 1 if any(map(self.shared, files)) else None
 
 
+def code_of(text):
+    """A source without the lines that are only a comment or empty. All of it when it has a block comment or a string
+    without an end, so that nothing is left out by mistake."""
+    if any(piece["unsure"] for piece in PIECE.finditer(text)):
+        return text
+    return PIECE.sub(lambda piece: "" if piece["bare"] is not None else piece[0], text)
+
+
+def with_code(files, old, new):
+    """These files but for the sources of crates in which only comments differ between the trees old and new."""
+    def same(path):
+        if not (found := new.part(path)) or not CODE.fullmatch(found[1]):
+            return False
+        before, after = old.read(path), new.read(path)
+        return None not in (before, after) and code_of(before) == code_of(after)
+    return [path for path in files if not same(path)]
+
+
 def dropped(old, new, files, moves):
     """The crates with a theorem in the tree `old` that have none in `new`. files: the paths that differ between them.
 
@@ -309,15 +340,49 @@ def commands(needed, head, base, repo, is_fork):
             f"gh api -X DELETE repos/{repo}/git/refs/heads/{branch}    (when every run has ended)"]
 
 
+def newest(asked, head, needed):
+    """{crate: "going", "failed" or "passed"}: how the newest run of prove-crates.yml at this commit that names the crate
+    ended. A needed crate that no run names is not in it. asked: see by_hand, newest first as GitHub lists them.
+
+    The one finder of a proof run. Whoever starts one reads it here first, in the verdict of main(): the landing queue,
+    and a person who copies a command. So no run starts for a crate beside one that still goes on for it, whatever
+    other crates the two runs name.
+    """
+    found = {}
+    for run, commit, crates in sorted(asked, key=lambda it: it[0].get("created_at", ""), reverse=True):
+        if commit == head:
+            for crate in crates & set(needed):
+                found.setdefault(crate, "going" if not run["conclusion"] else
+                                 "passed" if run["conclusion"] == "success" else "failed")
+    return found
+
+
 def missing(repo, branch, needed, head, untouched, ours, ask):
-    """The crates among those needed that have no run that passed. untouched: see review_hold.same_change."""
+    """{each crate among those needed that has no run that passed: what newest() says of it, or None when no run names it}.
+    untouched: see review_hold.same_change."""
     if not needed:
-        return []
+        return {}
     asked = by_hand(repo, ours, ask)
     lacking = needed - passed(repo, asked, [head], ask)
     if any(lacking & crates for *_, crates in asked):
         lacking -= passed(repo, asked, review_hold.same_change(repo, head, branch, ask, PROVED_FOLDERS, untouched), ask)
-    return sorted(lacking)
+    known = newest(asked, head, lacking)
+    return {crate: known.get(crate) for crate in sorted(lacking)}
+
+
+STATES = (("going", "going: {} (a run of prove-crates.yml at this commit has not ended. Please wait for it: a second run "
+                    "would prove the same once more)"),
+          ("failed", "failed: {} (the newest run at this commit did not pass. Please read it before another starts)"),
+          ("passed", "passed, and does not count yet: {} (it rests on a proof of the library that has not passed)"))
+
+
+def verdict(lacking, head, base, repo, is_fork):
+    """The end of the verdict: what becomes of each lacking crate. Only a crate that no run names gets a command."""
+    unstarted = [crate for crate in lacking if lacking[crate] is None]
+    lines = commands(unstarted, head, base, repo, is_fork) if unstarted else []
+    lines += [text.format(", ".join(crates)) for state, text in STATES
+              if (crates := [crate for crate in lacking if lacking[crate] == state])]
+    return (" The commands:" if unstarted else "") + "".join(f"%0A  {it}" for it in lines)
 
 
 def due(tree, proved, changed):
@@ -377,13 +442,13 @@ def main(repo, branch, base, head, merged, files, soundness, ask=review_hold.pag
 
     def untouched(parent, commit):
         changed = differ(parent, commit)
-        return changed is not None and not tree.needs(changed)[0]
+        return changed is not None and not tree.needs(with_code(changed, tree_of(parent), tree_of(commit)))[0]
 
     try:
         unstated = tree.unstated(files)
         unnamed = [crate for crate in dropped(tree_of(base), tree_of(merged), files, lambda: moves(base, merged))
                    if not is_named(crate, soundness)]
-        needed, left_out = tree.needs(files)
+        needed, left_out = tree.needs(with_code(files, tree_of(base), tree_of(merged)))
         lacking = missing(repo, branch, needed, head, untouched, from_base(base), ask)
         is_fork = bool(lacking) and not git("branch", "-r", "--contains", head).stdout.strip()
     except (subprocess.CalledProcessError, SyntaxError, ValueError, KeyError, IndexError, TypeError) as error:
@@ -406,7 +471,7 @@ def main(repo, branch, base, head, merged, files, soundness, ask=review_hold.pag
           f"{head[:9]} (CICD.yaml, a-proof-passes-before-the-landing). Thank you for working on proved code! There is "
           "nothing that the author has to do for this: a maintainer starts the proofs, and runs this check again when "
           "they have passed. Only a crate that has no theorem needs no run, and it says so with `proved = False` in its "
-          "BUILD.bazel. The commands:" + "".join(f"%0A  {it}" for it in commands(lacking, head, base, repo, is_fork)))
+          "BUILD.bazel." + verdict(lacking, head, base, repo, is_fork))
     return 1
 
 

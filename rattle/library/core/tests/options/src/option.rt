@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Rattle Foundation contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
 use core::marker::Unconditional;
@@ -117,6 +118,14 @@ fn is_none_or(item: Option<u8>) -> bool
     )
 }
 
+fn ok_or_returns_error(n: &mut u8)
+    ensures { n.new ≡ 7 }
+{
+    if let Err(error) = None::<()>.ok_or(n) {
+        *error = 7;
+    }
+}
+
 fn ok_or_else(item: Option<u8>) -> Result<u8, u8>
     ensures { result ≡ elim item [ Some n ↦ Ok n | None ↦ Err 7 ] }
 {
@@ -149,6 +158,50 @@ fn or(item: Option<u8>) -> Option<u8>
     item.or(Some(7))
 }
 
+// A discarded loan ends unchanged. Only the loans that the method returns get a write.
+fn insert_loan(item: &mut Option<u8>, other: &mut u8)
+    ensures { item.new ≡ item.old }
+    ensures { other.new ≡ 7 }
+{
+    let mut slot = item.as_mut();
+    **slot.insert(other) = 7;
+}
+
+fn xor_loans(left: &mut Option<u8>, right: &mut Option<u8>)
+    ensures { left.new ≡ elim right.old [ Some _ ↦ left.old | None ↦ elim left.old [ Some _ ↦ Some 7 | None ↦ None ] ] }
+    ensures { right.new ≡ elim left.old [ Some _ ↦ right.old | None ↦ elim right.old [ Some _ ↦ Some 7 | None ↦ None ] ] }
+{
+    if let Some(value) = left.as_mut().xor(right.as_mut()) {
+        *value = 7;
+    }
+}
+
+fn zip_loans(left: &mut Option<u8>, right: &mut Option<u16>)
+    ensures { left.new ≡ elim right.old [ None ↦ left.old | Some _ ↦ elim left.old [ Some _ ↦ Some 7 | None ↦ None ] ] }
+    ensures { right.new ≡ elim left.old [ None ↦ right.old | Some _ ↦ elim right.old [ Some _ ↦ Some 9 | None ↦ None ] ] }
+{
+    if let Some((a, b)) = left.as_mut().zip(right.as_mut()) {
+        *a = 7;
+        *b = 9;
+    }
+}
+
+fn and_loan(item: &mut Option<u8>, other: &mut u16)
+    ensures { item.new ≡ item.old }
+    ensures { other.new ≡ elim item.old [ Some _ ↦ 7 | None ↦ other.old ] }
+{
+    if let Some(n) = item.as_mut().and(Some(other)) {
+        *n = 7;
+    }
+}
+
+fn or_loan(item: &mut Option<u8>, other: &mut u8)
+    ensures { item.new ≡ elim item.old [ Some _ ↦ Some 7 | None ↦ None ] }
+    ensures { other.new ≡ elim item.old [ Some _ ↦ other.old | None ↦ 7 ] }
+{
+    *item.as_mut().or(Some(other)).unwrap() = 7;
+}
+
 fn filter(item: Option<u8>) -> Option<u8>
     ensures { result ≡ elim item [ Some n ↦ cond (ltb n 7) (Some n) None | None ↦ None ] }
 {
@@ -156,6 +209,22 @@ fn filter(item: Option<u8>) -> Option<u8>
         |n: &u8| -> bool
             ensures { result ≡ ltb n.now 7 }
         { *n < 7 },
+    )
+}
+
+fn take_if(item: &mut Option<u8>) -> Option<u8>
+    ensures { result ≡ elim item.old [ Some n ↦ cond (ltb n 7) (Some (n / 2)) None | None ↦ None ] }
+    ensures { item.new ≡ elim item.old [ Some n ↦ cond (ltb n 7) None (Some (n / 2)) | None ↦ None ] }
+{
+    item.take_if(
+        |n: &mut u8| -> bool
+            ensures { n.new ≡ n.old / 2 }
+            ensures { result ≡ ltb n.old 7 }
+        {
+            let takes = *n < 7;
+            *n /= 2;
+            takes
+        },
     )
 }
 
@@ -186,6 +255,13 @@ fn flatten(item: Option<u8>) -> (Option<u8>, Option<u8>)
 
 // ---- A `&mut` that a method drops ends as it is
 
+fn ok_or_drops(value: u8, error: &mut u8) -> Result<u8, &mut u8>
+    ensures { result ≡ Ok value }
+    ensures { error.new ≡ error.old }
+{
+    Some(value).ok_or(error)
+}
+
 fn and_drops(n: &mut u8)
     ensures { n.new ≡ n.old }
 {
@@ -206,6 +282,12 @@ fn map_or_drops<'a>(n: &'a mut u8, other: &'a mut u8)
     ensures { other.new ≡ other.old }
 {
     Some(n).map_or(other, |n| n);
+}
+
+fn take_if_drops<F: FnMut(&mut u8) -> bool + Unconditional>(f: &mut F)
+    ensures { f.new ≡ f.old }
+{
+    None::<u8>.take_if(f);
 }
 
 fn map_drops<F: FnMut(u8) -> u8 + Unconditional>(f: &mut F)

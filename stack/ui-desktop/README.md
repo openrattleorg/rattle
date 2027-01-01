@@ -4,8 +4,7 @@ Desktop windows for [`ui-state`](../ui-state/README.md) apps ([#261](https://git
 The app runs in the program itself as native code, with files, threads and sockets at hand, and the system's own web
 view shows it. No browser is bundled, nothing is compiled to WebAssembly and no port is opened.
 
-**macOS, and part of it on Windows.** Windows opens windows, runs their apps, changes the windows and closes them; what
-it leaves out so far is [listed below](#on-windows). On Linux the crate builds and `run` answers `Err(Error::Unsupported)`.
+**macOS, Windows and Linux.** See the platform details for [Windows](#on-windows) and [Linux](#on-linux).
 
 ```rust
 fn main() -> Result<(), ui_desktop::Error> {
@@ -14,7 +13,7 @@ fn main() -> Result<(), ui_desktop::Error> {
 }
 ```
 
-`Counter` is an ordinary app: the one in [examples/counter.rs](examples/counter.rs) would run in a browser through
+`Counter` is an ordinary app: the one in [examples/counter.rt](examples/counter.rt) would run in a browser through
 [`ui-web`](../ui-web/README.md) with only its `main` changed. It cannot be run yet: Rattle builds no
 programs for macOS or Windows so far.
 
@@ -112,7 +111,7 @@ native::ask(Permission::Camera)      // macOS asks the user; look at `access` in
 
 A feature is a `Plugin`: a value with one method, `run`, and the list of permissions it `NEEDS`. `call` runs it
 only when every one is `Allowed`, and otherwise says which is missing and why. An app adds its own the same way;
-[examples/native.rs](examples/native.rs) has one that needs the camera.
+[examples/native.rt](examples/native.rt) has one that needs the camera.
 
 The app says in its `app.json` why it wants a permission, and `app package` puts that into the app
 ([`camera` and `microphone`](../app/README.md#a-macos-app)). Without it, or outside an app, the permission is
@@ -134,21 +133,23 @@ answer comes later, as an event with the name you give, on the app's root elemen
 | | What |
 |---|---|
 | `OpenFile::new(event)` | One file; `many()` for several, `folders()` for a folder instead |
-| `SaveFile::new(event, name)` | A place for a file, with a name to begin with. macOS asks before a name that is taken |
-| `message`, `extensions` | A line at the top; the endings a name may have |
+| `SaveFile::new(event, name)` | A place for a file, with a name to begin with. macOS and GTK ask before accepting a name that is taken |
+| `message`, `extensions` | A line at the top and file-name endings for the panel |
 | `dialog::paths(&event)` | What the user chose, empty if they cancelled |
-| `Ok(Err(NotShown))` | `NoWindow`, `AlreadyOpen` (one panel at a time in all windows) or `BadEvent`; then no event comes |
+| `Ok(Err(NotShown))` | `NoWindow`, `AlreadyOpen` (one panel at a time in all windows), `BadEvent`, or `Unsupported` where there are no native file panels, including Windows. No event is sent |
 | `dialog::answer_with(user)` | For your tests: `user` gives the paths and no panel is shown |
 
 Nothing is opened, read or written: the app does that with the path. The answer goes to the window
-whose app asked. A panel closes without an answer when that window's page starts again or the window closes. Under
-`visible(false)`, where nobody could answer, it is made, transparent, and cancelled at once.
+whose app asked. A panel closes without an answer when that window's page starts again or the window closes.
+A panel made for a `visible(false)` window is cancelled without appearing.
+GTK's chooser also takes a typed name. If that file isn't there, or has none of the endings of an `OpenFile`, the panel
+counts as cancelled.
 
 | What is there | What is not |
 |---|---|
-| The panels for files | A first folder, files and folders in one panel, a file input in the page |
+| The panels for files | A first folder, files and folders in one panel, a file input in the page on macOS |
 | The Dock label; how the camera and the microphone stand, and asking for them | Taking a picture or a sound, location, Bluetooth, notifications |
-| macOS | iOS and Android, Windows and Linux: every permission is `Unsupported` |
+| macOS authorization and [Linux app-document requests](#on-linux) | iOS, Android and Windows permissions |
 | A plugin's `NEEDS`, checked when it is called | Copying `NEEDS` into `app.json` by itself: you write the reason there |
 
 ## Work that takes a while, and calls to a server
@@ -196,11 +197,10 @@ std::fs::write("counter.png", picture.png())?;
 
 It is taken once the app has drawn itself and its `<img>` images and fonts are there, one pixel for each point of
 `size`, in sRGB and in the light appearance. An image that only a style names is not waited for if the app added the
-element. An image that never finishes loading is waited for without end; an app that can't start or quits first, or a
-side over 16,384 points, is `Err(NoPicture)`. The system draws the text, so its exact pixels can differ
-between two versions of macOS or two screens: compare boxes and colours, or allow a small difference. It pictures an
-app's first state, so give it the state you want to see. It shows no scrollbars,
-whatever the Mac's setting. It was only tried with a user logged in to the Mac's desktop.
+element. On macOS an image that never finishes loading is waited for without end. Linux has the waits listed
+[below](#on-linux). An app that can't start or quits first, or a side over 16,384 points, gives `Err(NoPicture)`.
+System text rendering can vary between systems and displays. Compare boxes and colours with a small tolerance.
+The picture shows the app's first state and hides its scrollbars, including on macOS with scrollbars set to Always.
 
 ## Inside another program
 
@@ -229,11 +229,11 @@ panel took about a millisecond on the Mac it was tried on.
 | `render` answers `Err(NoPicture)` and leaves the memory alone | It has another length, the app quit or can't start, or the page was silent for 10 seconds |
 | `is_open()` is `false` once the app called `quit` | The host's own event loop goes on; drop the `Offscreen` |
 | The host's menu, its delegate and its windows are left as they are | Its run loop does run inside `render`, so a timer of the host can fire there |
-| The hidden window is in `NSApplication`'s list and says that it is visible | WebKit stops the animations of a page that is not. A host that goes through that list will meet it |
+| On macOS the hidden window is in `NSApplication`'s list and says that it is visible | WebKit stops the animations of a page that is not. A host that goes through that list will meet it |
 | The page is opaque and has one pixel for each point | No see-through panels and no Retina sharpness yet |
 | Pixels go through memory | Copying them into a texture of the graphics card is the host's work |
 | Not there yet | The wheel, the other mouse buttons, a double click, keys held with Shift or Command, a new size |
-| In a drag the page reads `event.buttons` as 0 | macOS reports the real mouse there; `pointerdown` and `pointerup` are right |
+| On macOS the page reads `event.buttons` as 0 during a drag | The system reports the real mouse there; `pointerdown` and `pointerup` are right |
 
 ## Menus and a tray icon
 
@@ -287,14 +287,16 @@ shortcuts::register("find", &Shortcut::new("k", COMMAND_SHIFT))?;
 
 | `Refusal` | Why the keys do not work |
 |---|---|
-| `Taken` | macOS uses them, or a program holds them for itself, this one too |
+| `Taken` | The system or another registration has reserved the keys |
 | `NoKey` | The user's keyboard layout has no such key |
-| `Failed` | macOS said no for another reason |
+| `Failed` | The system said no for another reason |
 
-The keys are held for this program alone, so no other gets them while it runs. macOS does not tell when another program
-holds the same keys without asking for them alone: they are then registered here with no word of it. A letter is looked
-up in the keyboard layout in use when it is registered, and stays on that key if the user changes the layout. An app in
-`offscreen` is refused with `Failed`, since the keys are the host program's to give, and one in a `picture` hears nothing.
+The keys are reserved for the program while registered. On macOS the lookup uses the current keyboard layout. A registration can succeed there when another app uses the chord non-exclusively.
+On macOS, an app in `offscreen` receives `Failed`, and one in a `picture` hears nothing.
+Linux supports global shortcuts on the display's default X screen. The lookup uses the base level of the primary X11
+keymap group, and `meta` maps to Super. On a US layout, register `"1"` with Shift for `!`. The registration keeps its
+physical key until released.
+Wayland and Linux offscreen registration return `Unsupported`.
 
 ## How it works
 
@@ -318,8 +320,8 @@ still cancel a submit or a link, and a slow handler holds up the page, as it doe
 If the user quits the program instead (Command-Q, the Dock, logging out), macOS ends the process: the app's state is
 dropped first, no window is asked, and `run` does not return.
 
-The calls to AppKit and WebKit, and on Windows to WebView2, are in [`foreign::webview`](../foreign/README.md); this
-crate has no `unsafe`. Those libraries, the Objective-C runtime and the declarations in that module are trusted. These
+The calls to AppKit and WebKit, and on Windows to WebView2, are in [`foreign::webview`](../foreign/README.md), those to
+GTK and WebKitGTK in [`foreign-gtk`](../foreign-gtk/README.md); this crate has no `unsafe`. Those libraries, the Objective-C runtime and the declarations in that module are trusted. These
 are tests, not proofs.
 
 ## On Windows
@@ -332,7 +334,7 @@ files in `%LOCALAPPDATA%\PROGRAM NAME\WebView2`.
 |---|---|
 | Menus and the tray icon | Nothing is shown |
 | Shortcuts that work in every program | Refused with `Failed` |
-| `picture`, `Offscreen`, panels for files, permissions | An error or `Unsupported`, as on Linux |
+| `picture`, `Offscreen`, panels for files, permissions | An error or `Unsupported` |
 
 Windows chooses where a window opens; without a title bar that is the top left of the main screen. With `position` it
 moves from there at once, which can be seen. `alert` shows WebView2's own dialog, and a file input is left to WebView2
@@ -360,9 +362,128 @@ A `child` window stays in front of the one that opens it and closes with it, but
 that the user asked for a page, not that it was by a click on a link: for a few seconds after a click or a key, a script
 of the page can open the browser too.
 
+## On Linux
+
+Install WebKitGTK 4.1 version 2.40 or later and run from an X11 or Wayland session. The runtime package
+is `libwebkit2gtk-4.1-0` on Ubuntu and Debian, `webkit2gtk4.1` on Fedora, and `webkit2gtk-4.1` on Arch.
+`run` opens the library on the main thread. The app and its assets are served from memory in an
+ephemeral WebKit context with the sandbox enabled. A clicked HTTP, HTTPS or mail link goes to the
+system's handler. The window manager asks the app whether to close that window. Closing the last window
+ends `run` unless the app opens another in response. Calling `quit` closes all windows and ends `run`.
+
+`NoSandbox` reports a refusal during the sandbox configuration check, before WebKit creates a page process.
+A host can still deny that process at launch. Under Docker's default namespace policy on Debian 13, the
+configuration check passed and the user saw an empty window. The app received no error or event for the
+failed launch. A follow-up Linux load-error slice would report WebKitGTK's `web-process-terminated` and
+`load-failed` signals.
+
+Each window has its own app state, assets, viewport and appearance. An opener can create a transient
+window with `Config::child(true)`. Reloading starts a fresh app in that window. The desktop bridge
+handles page events, including cancelable form submissions, and a completed `task::start` wakes its window.
+
+GTK reports size and focus in the usual window events. X11 positions and move events use coordinates relative
+to the primary monitor. When GDK reports no primary monitor, they use the root origin. Placement is a request
+to the window manager. On Wayland, the compositor chooses placement and the position setter has no
+effect. An explicit `Window::set_color_scheme` sets the document's CSS `color-scheme` and the app's reported
+appearance, including after reload. CSS `prefers-color-scheme` media queries read WebKitGTK's system preference.
+
+Open, save and folder panels use the GTK native file chooser and answer asynchronously. A window's
+panel is dismissed when that window closes or its app reloads. GTK filters the file list and adds the first
+extension to a save suggestion that lacks an allowed one, but returns the name the user accepts after its
+overwrite check. A selection with a path outside Unicode is reported as canceled.
+
+GTK displays the shared menu bar in each window and sends its choices to the app that owns the menus.
+When the bar changes height, GTK requests the window size needed to preserve each page's viewport.
+The window manager can constrain the requested size.
+Popup menus open at the pointer. Menu shortcuts use GTK accelerators and the Edit commands use WebKit
+editing actions.
+
+`picture` and `Offscreen` use a GTK window backed by memory. They need a connection to X11 or Wayland.
+A release with unusable coordinates during a press uses the last accepted pointer position.
+A picture gives the page up to 10 seconds to become ready, then up to 10 seconds to return the snapshot.
+While waiting for WebKit, they dispatch events from the main GLib context, including callbacks from the host.
+Their document uses a light CSS color scheme. WebKitGTK still supplies the system value to
+`prefers-color-scheme` media queries.
+
+For a visible GTK window with `Config::on_media_request`, the app's document can call `getUserMedia` for the
+camera, microphone or both. The Rust handler receives the window and one `native::MediaRequest`. Ask the user,
+then consume the request with `allow()` or `refuse()`. Dropping the request, leaving it unanswered for 30 seconds,
+closing or reloading the window, and quitting the app all refuse it. `native::access` reports the latest answer in
+this window's document. A window without a handler refuses document capture. `native::access` returns
+`Unsupported` there and in pictures and offscreen apps.
+
+The Xvfb fixture uses WebKitGTK mock devices. Physical camera and microphone access, device discovery and system
+policy need a machine with the corresponding devices. The tray stays out of the Linux backend. GTK 3's status icon
+API depends on an X11 tray protocol, and Wayland desktops differ in how they host status items. The Dock badge is a
+macOS feature.
+
+The feature report runs the Linux fixtures under Xvfb and Openbox. On Ubuntu or Debian, install
+`libwebkit2gtk-4.1-0 xvfb xauth xdotool x11-utils openbox dbus-daemon gcc gstreamer1.0-plugins-base gstreamer1.0-plugins-good`.
+The test builds the examples with the stack's Rattle compiler and uses `cc` for the hosted image.
+The report goes to stdout and failure details go to stderr.
+
+```sh
+dbus-run-session -- xvfb-run -a sh -c \
+    'python3 -B stack/ui-desktop/test.py --report 2>&3' 3>&2
+```
+
+The following results were measured on Ubuntu 24.04 with WebKitGTK 2.52.6. The file-panel checks open and
+cancel real choosers and accept the corrected save suggestion. The stand-in checks the other selected paths.
+Weston also ran the window startup and close checks and generated the same picture pixels. On Debian 13
+under Docker's default policy, Bubblewrap could not create the namespace needed to start a sandboxed page.
+
+| Feature | X11 result |
+| --- | --- |
+| Window and in-memory page | works |
+| Click, repaint and typing | works |
+| Cancel a form | works |
+| Block page and frame navigation | works |
+| Open a clicked link via the system | works |
+| Window-manager close | works |
+| App quit | works |
+| Quit with a WebKit alert visible | works |
+| Secondary window with independent state and assets | works |
+| Transient child closes with opener | works |
+| Submit a same-origin form | works |
+| Reload the child | works |
+| Focus the opener | works |
+| Worker completion during animation | works |
+| X11 window size and position | works |
+| Light and dark appearance | works |
+| Keep above | works |
+| Enter and leave fullscreen | works |
+| Minimize | works |
+| Page zoom | works |
+| App-requested window close | works |
+| Dock badge | not on this system |
+| Global shortcuts | works |
+| Camera access | works |
+| Microphone access | works |
+| Open file panel | works |
+| Save file panel | works |
+| Choose folder panel | works |
+| Cancel the native chooser | works |
+| Accept the corrected save suggestion | works |
+| Deliver panel paths from the stand-in | works |
+| Release a hidden owner's chooser | works |
+| Menu bar | works |
+| Menu accelerator | works |
+| Popup menu opens and delivers an item | works |
+| Programmatic menu choice | works |
+| Preserve two viewports when the menu bar changes | works |
+| Unshown picture with loaded images and text | works |
+| Offscreen pixels and animation | works |
+| Offscreen click, drag, hover and typing | works |
+| Offscreen release after unusable coordinates | works |
+| Offscreen quit and restart | works |
+| Startup without WebKitGTK | refused |
+| Startup without a display | refused |
+| Startup with an explicit WebKit sandbox opt-out | refused |
+| Tray icon | not on this system |
+
 ## What it doesn't do yet
 
-Linux, and [the rest of Windows](#on-windows); a texture of the graphics card as the target
+The remaining features on [Windows](#on-windows) and [Linux](#on-linux), and a graphics card texture as the target
 ([#346](https://github.com/openrattleorg/rattle/issues/346)). A link with `target="_blank"` to one of the app's own
 pages does nothing, and on macOS neither do a file input and `alert`. Work on another thread tells the app once, when it
 is done: it can't yet report how far it is, and it can't be stopped.
@@ -374,33 +495,33 @@ The scripts for macOS and Windows wait until Rattle builds programs for those sy
 ```sh
 stack/test.sh ui-desktop
 stack/controls.py ui-desktop    # and foreign
-python3 -B stack/ui-desktop/test.py          # macOS
+python3 -B stack/ui-desktop/test.py          # macOS; for Linux see above
 python3 -B stack/ui-desktop/native.py        # macOS
 python -B stack/ui-desktop/click.py          # Windows; shows windows and takes the mouse for a second
 ```
 
 The first tests every answer to the window without one, on any system. `click.py` opens a real window on Windows with
-[examples/click.rs](examples/click.rs), clicks its button twice with the mouse and closes it by its X. Before that the
+[examples/click.rt](examples/click.rt), clicks its button twice with the mouse and closes it by its X. Before that the
 page tries to leave for another site, which must not get a request, and a message from the app must not pass for a click
 of the user. `test.py` opens real windows on macOS, off the screen. In both,
 [examples/window.rs](examples/window.rs) resizes its own and turns it from light to dark or back, and the test checks
-what the app heard. [examples/ticks.rs](examples/ticks.rs) has a timer that ticks by itself, stops with its component
-and starts again. Then comes one (`--show` puts it on the screen) with [examples/check.rs](examples/check.rs), where a script in the page clicks, types and submits,
+what the app heard. [examples/ticks.rt](examples/ticks.rt) has a timer that ticks by itself, stops with its component
+and starts again. Then comes one (`--show` puts it on the screen) with [examples/check.rt](examples/check.rt), where a script in the page clicks, types and submits,
 runs a script of the app, loads assets, chooses items of the menu bar and of the tray icon's menu, registers, presses
 and gives back a shortcut, asks for one that another program holds, opens a second window that is resized, moved, zoomed and refuses to close once, puts itself in a frame, tries to leave for another
 site, goes to another page and back, and then has the app quit. Then it runs
-[examples/dialog.rs](examples/dialog.rs) twice: a stand-in for the user chooses two files and cancels a save, and real
+[examples/dialog.rt](examples/dialog.rt) twice: a stand-in for the user chooses two files and cancels a save, and real
 panels are made, unseen, and cancelled by the program, also in a second window that closes with its panel. A program
 can't press a panel's Open button, so an answer with a file from a real panel is not tested. Then it takes pictures with
-[examples/picture.rs](examples/picture.rs), one of them larger than most screens, and reads the files back with Python's
-zlib and with macOS's own image reader. Then [examples/offscreen.rs](examples/offscreen.rs) is a host program: it draws
+[examples/picture.rt](examples/picture.rt), one of them larger than most screens, and reads the files back with Python's
+zlib and with macOS's own image reader. Then [examples/offscreen.rt](examples/offscreen.rt) is a host program: it draws
 an app into its own memory, moves over a button, clicks it, types in a field and reads the pixels. After that it builds
 [examples/server.rs](examples/server.rs) as a server and as an app, on this Mac and over plain `http://`: the server
 holds its first answer back until the page has called three more times, and then come an answer, the function's own error,
 a server that is not there, work that panics and a task that was dropped. CI does not run `test.py` yet; the unit tests
 of `task`, which it does run, stand in for the page but not for the wake-up of the main thread.
 
-`native.py` packages [examples/native.rs](examples/native.rs) with `app package` and runs it off the screen: a component
+`native.py` packages [examples/native.rt](examples/native.rt) with `app package` and runs it off the screen: a component
 puts a label on the Dock icon and takes it away, and the camera is declared where the microphone is not. It never asks
 for the camera, which would put a question on the screen, so the question itself and the answers `Allowed` and
 `Refused` are not tested on a real Mac.

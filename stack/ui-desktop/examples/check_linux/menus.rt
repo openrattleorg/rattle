@@ -1,0 +1,140 @@
+#![dialect(Rust)]
+
+//! A GTK menu bar, shortcut, context menu and explicit menu choice.
+
+use super::node;
+use ui::element::Element;
+use ui_desktop::{Config, WindowEvent, menu, task, this};
+use ui_state::events::{Control, Event};
+use ui_state::events::data::Modifiers;
+use ui_state::runtime::{App, Outbox};
+use ui_state::shortcuts::Shortcut;
+
+/// Hosts the controls for selecting menus and measuring the web view.
+struct Menus;
+
+/// Tracks the window's role, menu visibility and outstanding popup work.
+struct State {
+    role: &'static str,
+    bar: bool,
+    measurements: u8,
+    popup_work: Option<task::Task<()>>,
+}
+
+/// Installs the fixture menu with an accelerator, a submenu and a disabled item.
+fn show_bar() {
+    let accel = Shortcut::new("k", Modifiers { ctrl: true, ..Modifiers::default() });
+    menu::set_menus(vec![menu::Menu::new("File")
+        .item(menu::Item::new("Bar item", "bar").checked(true))
+        .separator()
+        .item(menu::Item::new("Shortcut item", "shortcut").shortcut(&accel).unwrap())
+        .menu(menu::Menu::new("More").item(menu::Item::new("Choose item", "choose")))
+        .item(menu::Item::new("Disabled", "disabled").enabled(false))]);
+}
+
+impl App for Menus {
+    type State = State;
+    type Msg = ();
+
+    fn update(_: &mut State, _: (), _: &mut Outbox<()>) {}
+    fn message(_: &str) -> Option<()> { None }
+
+    fn on_event(state: &mut State, name: &str, event: Event<'_>, control: &mut Control, _: &mut Outbox<()>) {
+        let this = this().unwrap();
+        match name {
+            "ready" => {
+                if state.role == "primary" {
+                    show_bar();
+                    state.popup_work = Some(task::start("menu-work", || {
+                        let mut input = String::new();
+                        std::io::stdin().read_line(&mut input).unwrap();
+                        assert_eq!(input, "popup\n");
+                    }).unwrap());
+                    this.set_title("Linux menus ready");
+                } else {
+                    this.set_title("Linux menus second ready");
+                }
+            }
+            "menu-work" => {
+                assert_eq!(state.popup_work.take().unwrap().take(), Some(Ok(())));
+                menu::show_menu(menu::Menu::new("Startup").item(menu::Item::new("Startup item", "startup-popup")));
+            }
+            "popup" => {
+                control.prevent_default();
+                menu::show_menu(menu::Menu::new("Context").item(menu::Item::new("Popup item", "popup")));
+            }
+            "choose" => {
+                menu::choose("disabled");
+                menu::choose("choose");
+            }
+            "menu" => {
+                let Some(WindowEvent::Menu { item }) = WindowEvent::read(&event) else { return };
+                println!("{item}");
+                this.set_title(&format!("Linux menus {item}"));
+            }
+            "open" => {
+                this.set_size(360.0, 240.0);
+                let config = Config::new("Linux menus second loading").size(280.0, 190.0).position(550.0, 100.0).head(HEAD);
+                ui_desktop::open::<Menus>(&config, || State { role: "second", bar: true, measurements: 0, popup_work: None }).unwrap();
+            }
+            "toggle" => {
+                state.bar = !state.bar;
+                if state.bar { show_bar(); } else { menu::set_menus(Vec::new()); }
+                this.set_title(if state.bar { "Linux menus restored" } else { "Linux menus cleared" });
+            }
+            "viewport" => {
+                if let Event::Custom { detail, .. } = event {
+                    state.measurements += 1;
+                    this.set_title(&format!("Linux menus {} {} {}", state.role, state.measurements, detail.trim_matches('"')));
+                }
+            }
+            "quit" => ui_desktop::quit(),
+            _ => {}
+        }
+    }
+
+    fn view(state: &State) -> Element {
+        let viewport = if state.role == "primary" { "360x240" } else { "280x190" };
+        node("main", &[
+            ("data-on-menu-ready", "ready"), ("data-on-menu-work", "menu-work"), ("data-on-menu", "menu"),
+            ("data-on-viewport", "viewport"), ("data-viewport", viewport),
+        ], vec![
+            node("button", &[("id", "popup"), ("data-on-contextmenu", "popup")], vec![Element::text("Context menu")]),
+            node("button", &[("id", "choose"), ("data-on-click", "choose")], vec![Element::text("Choose item")]),
+            node("button", &[("id", "quit"), ("data-on-click", "quit")], vec![Element::text("Quit")]),
+            node("button", &[("id", "open"), ("data-on-click", "open")], vec![Element::text("Open another window")]),
+            node("button", &[("id", "toggle"), ("data-on-click", "toggle")], vec![Element::text("Toggle menu bar")]),
+            node("button", &[("id", "measure")], vec![Element::text("Measure viewport")]),
+        ])
+    }
+}
+
+const HEAD: &str = r#"
+      <style>
+        button { position:absolute; left:10px; width:180px; height:24px }
+        #popup { top:10px } #choose { top:45px } #quit { top:80px }
+        #open { top:115px } #toggle { top:150px } #measure { top:10px; left:200px; width:72px }
+      </style>
+      <script>
+        addEventListener("DOMContentLoaded", () => globalThis.__app("menu-ready", {}, false));
+        addEventListener("click", event => {
+            if (event.target.id !== "measure") return;
+            const expected = document.querySelector("main").dataset.viewport;
+            const report = () => {
+                const viewport = `${innerWidth}x${innerHeight}`;
+                if (viewport !== expected) return;
+                removeEventListener("resize", report);
+                globalThis.__app("viewport", viewport, false);
+            };
+            addEventListener("resize", report);
+            report();
+        });
+      </script>
+    "#;
+
+/// Opens the fixture's primary window and waits for the driver to quit it.
+pub(crate) fn run() {
+    let config = Config::new("Linux menus loading").size(360.0, 240.0).position(80.0, 80.0).head(HEAD);
+    ui_desktop::run::<Menus>(&config, || State { role: "primary", bar: true, measurements: 0, popup_work: None }).unwrap();
+    println!("menu run returned");
+}

@@ -1,0 +1,81 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXReduction.Model use
+    Access, Cells, Orders, Phase, RoundOrders, path, run-phase, run-reduction, width
+from PTXReduction.Model.Phase use combine, initialize, publish
+from PTXReduction.Model.RoundOrders use done, more
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, true
+from std.List use List, Memᴰ, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub count-turns : ℕ → List ℕ → ℕ
+count-turns lane [] = zero
+count-turns lane (next ∷ rest) =
+    let tail = count-turns lane rest in cond (eqb next lane) (suc tail) tail
+
+abbrev pub InGrid : ℕ → List ℕ → Type 0
+InGrid lanes [] = Unit
+InGrid lanes (lane ∷ rest) = (lane < lanes) × InGrid lanes rest
+
+abbrev pub Ready : ℕ → Phase → List ℕ → Type 0
+Ready lanes phase order =
+    InGrid lanes order
+    × ((lane : ℕ) → lane < lanes → length (path phase lane) ≤ count-turns lane order)
+
+abbrev pub RoundsReady : ℕ → (depth : ℕ) → RoundOrders depth → Type 0
+RoundsReady lanes zero done = Unit
+RoundsReady lanes (suc depth) (more order rest) =
+    Ready lanes (combine (width depth)) order × RoundsReady lanes depth rest
+
+abbrev pub BarrierSchedule : (depth : ℕ) → Orders depth → Type 0
+BarrierSchedule depth orders =
+    Ready (width depth) initialize orders.init
+    × RoundsReady (width depth) depth orders.rounds
+    × Ready (width depth) publish orders.last
+
+abbrev pub RaceFree : List Access → Type 0
+RaceFree events =
+    (a b : Access)
+    → Memᴰ a events
+    → Memᴰ b events
+    → a.lane ≢ b.lane
+    → a.space ≡ b.space
+    → a.word ≡ b.word
+    → ((a.write ≡ true) ⊎ (b.write ≡ true))
+    → ⊥
+
+abbrev pub TracesSafe : List (List Access) → Type 0
+TracesSafe [] = Unit
+TracesSafe (events ∷ rest) = RaceFree events × TracesSafe rest
+
+-- The expression tree halves the live prefix at each level. Cell values may
+-- be rounded at every addition. The expression is independent of the order.
+abbrev pub tree : {F : Type 0} → (F → F → F) → ℕ → Cells F → F
+tree add zero values = values zero
+tree add (suc depth) values = tree add depth λ i. add (values i) (values (i + width depth))
+
+-- A completed schedule includes an arrival for every lane at each barrier
+-- and for the final return. Its trace is separated at the barriers.
+abbrev pub ReductionTheorem : Type 1
+ReductionTheorem =
+    (F : Type 0) (add : F → F → F) (inputs initial : Cells F) (old-output : F) (depth : ℕ)
+    (orders : Orders depth)
+    → width depth ≤ 1024
+    → BarrierSchedule depth orders
+    → let result = run-reduction add inputs initial old-output depth orders in
+      (result.0 ≡ tree add depth inputs) × TracesSafe result.1
+
+-- Prefixes need only obey the launch grid. This applies to each individual
+-- phase reached with or without a complete schedule for that phase.
+abbrev pub PrefixRaceTheorem : Type 1
+PrefixRaceTheorem =
+    (F : Type 0) (add : F → F → F) (inputs initial : Cells F) (lanes : ℕ) (order : List ℕ)
+    → InGrid lanes order
+    → RaceFree (run-phase add inputs initial initialize order).trace
+      × RaceFree (run-phase add inputs initial publish order).trace
+      × ((stride : ℕ) → RaceFree (run-phase add inputs initial (combine stride) order).trace)

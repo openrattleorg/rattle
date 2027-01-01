@@ -1,3 +1,4 @@
+<!-- Modified by the Rattle Foundation contributors, 2026. -->
 # core
 
 The library that every crate gets: what the language needs, and whatever needs no heap. `Box` and `Vec` are in [`alloc`](../alloc/README.md). `Arc`, IO and threads are in [`std`](../std/README.md), which is above [`os`](../os/README.md) and [`heap`](../heap/README.md).
@@ -84,7 +85,9 @@ A function that limits its effects, as by ruling out the heap's abort, can't cal
 
 Only integers, `NonZero`, `char`, `String` and an array that is made from a slice or a `Vec` say what `try_from` gives. An impl says what its `from` gives only if it sets `from_gives`, as those between integers and those to floats do. `into` and `try_into` say the same as the impls that they rest on.
 
-A contract sees nothing of what a `Cell`, a `RefCell` or a `OnceCell` holds, even while it is owned. A `KeyedCell` keeps a key of its content, and has only `new`, `replace` and `into_inner`. A `KeyedOnce` is the same for threads: a contract sees the key that it was made for, and it holds only a value that suits that key.
+A contract sees no current value in a `Cell`, `RefCell` or `OnceCell`, even while it is owned. A call can still tell you what happened. For example, `RefCell::replace_with` returns the old value **after** the closure has had its `&mut`, not necessarily the value it first saw. `Cell::update` gives the closure's postcondition without claiming that another read will see its result. With exclusive access to an `UnsafeCell`, `get_mut` relates both the initial and final values of the borrow to the cell.
+
+A `KeyedCell` keeps a key of its content, and has only `new`, `replace` and `into_inner`. A `KeyedRefCell` can lend the value to a closure that preserves the key. To prove that `try_with` ends without panicking, consider only inputs with that key. A nested call gets its closure back; `with` panics instead. A `KeyedOnce` is the same idea for threads: a contract sees the key that it was made for, and it holds only a value that suits that key.
 
 A cell has only the loose comparisons of `lang::rust`, since no function of what a contract sees gives the answer.
 
@@ -92,9 +95,9 @@ The closure of a sort or a `select_nth_unstable` may have a `requires`, which ha
 
 Encoding, checking and decoding UTF-8 have contracts, which place an error and say what `utf8_chunks` yields, and so does parsing an integer or a float, though not which error it gives. So do slicing, ASCII's classes and cases, trimming, `lines`, and searching and splitting, unless the pattern is a closure. So do UTF-16 and escapes, though `escape_debug`'s doesn't say which characters past ASCII are printable. Nothing says what Unicode's cases do. A float's fewest digits have a contract, and `proofs/Numbers/Floats/ReadsBack.antt` proves that their text is read as that float. Its digits up to a given place have one too.
 
-Of a slice's methods, `fill_with`, `is_sorted_by_key`, `as_ptr_range` and `Option::as_mut_slice` have no contracts. `element_offset` says only that an index is in range, and may always panic as far as a proof knows, since a plain clause can't name a type's size. For the same reason, a caller of `as_flattened` has to bound the length. A slice's last value is unknown once a part of it is lent as an array, except by `slice::chunk_at_mut`.
+Of a slice's methods, `as_ptr_range` and `Option::as_mut_slice` have no contracts. `element_offset` says only that an index is in range, and may always panic as far as a proof knows, since a plain clause can't name a type's size. For the same reason, a caller of `as_flattened` has to bound the length. A slice's last value is unknown once a part of it is lent as an array, except by `slice::chunk_at_mut`.
 
-`future::pending` and `poll_fn` have no contracts.
+A `future::pending` never gives `Ready`. The contract of `poll_fn` gives its initial closure, not what each poll will do.
 
 Ranges of integers, the iterators of slices, `Vec`, `Option`, `Result`, `bytes`, `chars` and `char_indices`, and `iter`'s adapters and sources say what they yield. So do an array's `into_iter`, a range of `char`s, and a slice's `split` family and `chunk_by`, in terms of each call of their function. A `dyn Iterator` doesn't. A count or an index is exact if the true one fits in a `usize`. An element that an adapter of `iter_mut` passes over or never reaches isn't known to be unchanged.
 
@@ -150,7 +153,7 @@ A crate's `default_tactic` is `auto` or one of the sets that add to it.
 - `call_once` takes its closure by value. A `dyn` lists the private `object::shim::FnOnce` instead, whose only impl moves the closure out of its box.
 - `TryFrom` doesn't follow from `From`, though each integer has it for every other, and each scalar for itself.
 - Slices and trait objects are structs of two words, since there are no unsized types. So a type that acts as a slice or as text has `DerefSlice` or `DerefStr`, and an `Index` can't give either. One that acts as a `dyn` or a path has `DerefUnsized`, whose `lends` may say what it gives, and `DerefUnsizedMut` lends a `&mut dyn`. A pointer coerces to its form for a `dyn` by `FromSized`, and for a slice by `FromArray`.
-- `AsRef<str>`, `AsRef<[T]>` and `AsMut<[T]>` are traits of their own: `AsStr`, `AsSlice` and `AsMutSlice`. Only the first two have contracts.
+- `AsRef<str>`, `AsRef<[T]>` and `AsMut<[T]>` are traits of their own: `AsStr`, `AsSlice` and `AsMutSlice`. An `AsMutSlice` impl's `as_mut_gives` says what the slice holds, and `writes_back` says what the owner gets back when the borrow ends.
 - `as_deref` looks through the library's pointers and guards, by `option::ToTarget`. Any other `Deref` needs an impl of that, or `.as_ref().map(|it| &**it)`.
 - A written `Into` can't overlap the one that a `From` gives.
 - An impl of a comparison or of `Hash` owes the function that it computes, and that function's laws. This crate's functions are in `specs/Impls/` or beside their code, and `proofs/Impls/` has all their laws, from the lemmas in `specs/Lemmas/`. A derive does both, where [statements' README](../../compiler/proving/statements/README.md) says that it can.
@@ -161,6 +164,7 @@ A crate's `default_tactic` is `auto` or one of the sets that add to it.
 
 ### Memory and atomics
 
+- A `RefCell` has at most 2^31 - 1 readers at a time, where Rust on a 64-bit target allows 2^63 - 1. A forgotten `Ref` still counts. At the limit, `try_borrow` gives `Err` and `borrow` panics, with the message that it also has for a writer.
 - A `slot::Slot<T>` is room for a `T`, and only contracts know whether it is full. Taking from one is safe code with a `requires`. Overwriting or dropping a full one leaks its value, and no goal rules that out.
 - A plain `#[thread_local]` can be used only in its own crate, and starts as zeros, so it holds only numbers, `bool`s and raw pointers. Naming one is `unsafe`: the borrow checker keeps a borrow of it inside its function, but lets a future that holds one move to another thread, and only the proof refuses that.
 - An invariant on an atomic passes through `load`, `store`, `swap`, `fetch_add` and `compare_exchange`, in a proof by hand. The other methods have no rows. `library/core/tests/threads/claim` is an example, and in `library/core/tests/marked` it names a type parameter. A protocol that needs the order of the writes, or what a thread has seen, takes `history_row`, as `library/core/tests/threads/ring` does by the step `accessing`. That row says nothing more for `SeqCst`.
@@ -177,7 +181,7 @@ A crate's `default_tactic` is `auto` or one of the sets that add to it.
 ### Numbers
 
 - An operator's trait says what it returns by its member `gives`. `String`'s, `Duration`'s and the numbers' impls give it. Integers' `sub`, `div` and `rem` also say that their check passed, in one form at every width. `Index` and `IndexMut` have `index_gives` and `index_mut_gives`, which only `Simd`'s and `VecDeque`'s impls give, and the maps' `Index`.
-- Integers' arithmetic, division, shifts, powers, logarithms and roots have exact contracts. Those of `usize` and `isize` name the width as `usize_bits`. Every integer says what its bytes are, and how it counts, rotates, swaps and reverses bits, at `usize_bits` for a word. After a wide `count_ones`, a later goal may run the default tactic out of steps, so answer it from what it needs, as in `grind_qf only (it.count_ones.range, it.target-width)` for a cast to `usize`. The target's own order of bytes is stated as the least significant first, on every target. A `NonZero` says how it is made, what it holds and that it isn't 0, and its methods and operators have their integer's contracts. `Wrapping` and `Saturating` say what their methods and their arithmetic by value give, and nothing of their bitwise, assigning or borrowing operators. A float's bytes are those of its bits. Its `is_normal`, `is_subnormal`, `to_degrees`, `to_radians`, `abs_sub`, `to_int_unchecked` and `algebraic_` methods have no contracts, nor do an integer's `min_value` and `max_value`. `specs/Lemmas/Numbers/Floats.antt` gives a cast's range after `floor` or a comparison.
+- Integers' arithmetic, division, shifts, powers, logarithms and roots have exact contracts. Those of `usize` and `isize` name the width as `usize_bits`. Every integer says what its bytes are, and how it counts, rotates, swaps and reverses bits, at `usize_bits` for a word. After a wide `count_ones`, a later goal may run the default tactic out of steps, so answer it from what it needs, as in `grind_qf only (it.count_ones.range, it.target-width)` for a cast to `usize`. The target's own order of bytes is stated as the least significant first, on every target. A `NonZero` says how it is made, what it holds and that it isn't 0, and its methods and operators have their integer's contracts. `Wrapping` and `Saturating` say what their methods and their arithmetic by value give, and nothing of their bitwise, assigning or borrowing operators. A float's bytes are those of its bits. Its `is_normal`, `is_subnormal`, `abs_sub`, `to_int_unchecked` and `algebraic_` methods have no contracts, nor do an integer's `min_value` and `max_value`. `specs/Lemmas/Numbers/Floats.antt` gives a cast's range after `floor` or a comparison.
 - A `MaybeNan` has the arithmetic operators' traits by value, the comparisons and `Default`. `num::casts::FloatCast` casts it to and from any integer, and between the formats, with no precondition.
 - A contract reads a `Duration` as a number of nanoseconds. Its methods on floats say how they round (`specs/Numbers/Int/Duration.antt`).
 - A proof learns an element's range where the code indexes it. `slice::are_bytes` gives it for all of a `&[u8]`.

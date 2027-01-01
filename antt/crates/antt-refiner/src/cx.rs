@@ -105,6 +105,8 @@ pub struct Ambient {
     pub listing: bool,
     /// the name that an `open` line opens, which each use reads again
     pub opens_a_name: bool,
+    /// inside an `axiom` statement (or a `mod _` block parameter leading one): tactics, `unfold … in`, and synthesized instance lookups are forbidden
+    pub in_axiom_statement: bool,
     /// in the value of a `let` or of a `where` function; in a `where` block
     pub in_a_value: bool,
     pub in_where: bool,

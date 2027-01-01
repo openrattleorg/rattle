@@ -90,19 +90,22 @@ def number(n):
     return bytes([*out, n])
 
 
-def odd():
-    """A Wasm file with one function, exported under names that no island may have, and under one that it may."""
-    def section(kind, content):
-        return bytes([kind]) + number(len(content)) + content
+def wasm_section(kind, content):
+    return bytes([kind]) + number(len(content)) + content
 
+
+def odd():
+    """A Wasm file with one function, exported under valid and invalid island names."""
     def export(name, kind):
         text = name.encode()
         return number(len(text)) + text + bytes([kind, 0])
 
     functions = ["", "Upper", "9a", "_a", "a-b", 'a"b', "__proto__", "a\nb", "plain"]
     exports = [export("island_" + name, 0) for name in functions] + [export("island_store", 2), export("memory", 2)]
-    return (b"\0asm\1\0\0\0" + section(1, b"\1\x60\0\1\x7f") + section(3, b"\1\0") + section(5, b"\1\0\1")
-            + section(7, number(len(exports)) + b"".join(exports)) + section(10, b"\1\4\0\x41\0\x0b"))
+    return (b"\0asm\1\0\0\0" + wasm_section(1, b"\1\x60\0\1\x7f")
+            + wasm_section(3, b"\1\0") + wasm_section(5, b"\1\0\1")
+            + wasm_section(7, number(len(exports)) + b"".join(exports))
+            + wasm_section(10, b"\1\4\0\x41\0\x0b"))
 
 
 def sizes(directory):

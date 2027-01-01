@@ -1,0 +1,162 @@
+use super::*;
+
+fn find(bytes: &[u8], needle: &[u8]) -> usize {
+    bytes.windows(needle.len()).position(|window| window == needle).unwrap()
+}
+
+fn number(bytes: &[u8]) -> usize {
+    std::str::from_utf8(bytes).unwrap().parse().unwrap()
+}
+
+fn bounds() -> Rect {
+    Rect { x: 20, y: 30, width: 40, height: 50 }
+}
+
+fn fixture() -> Document {
+    let mut doc = Document::new();
+    let a = doc.add_page(612, 792).unwrap();
+    a.text(12, 700, 14, "Invoice (A) \\").unwrap();
+    a.line(12, 683, 181, 683, 2).unwrap();
+    a.image(bounds(), 2, 1, &[0, 0x80, 0xff, b'\n', b'\r', b'%']).unwrap();
+    a.image(bounds(), 1, 1, &[1, 2, 3]).unwrap();
+    let b = doc.add_page(300, 400).unwrap();
+    b.text(-3, 10, 11, "Don't add `quotes`").unwrap();
+    b.image(bounds(), 1, 1, &[4, 5, 6]).unwrap();
+    doc
+}
+
+#[test]
+fn the_same_pages_and_marks_write_the_same_bytes() {
+    let first = fixture();
+    let initial = first.write().unwrap();
+    assert_eq!(initial, first.write().unwrap());
+    assert_eq!(initial, fixture().write().unwrap());
+}
+
+#[test]
+fn the_page_tree_names_pages_in_order_and_resources_stay_local() {
+    let bytes = fixture().write().unwrap();
+    assert!(find(&bytes, b"/Type /Catalog /Pages 2 0 R") < find(&bytes, b"/Type /Pages"));
+    assert!(find(&bytes, b"/Count 2 /Kids [\n4 0 R\n6 0 R\n]") < find(&bytes, b"4 0 obj"));
+    let first = find(&bytes, b"4 0 obj\n<< /Type /Page");
+    let second = find(&bytes, b"6 0 obj\n<< /Type /Page");
+    let first_page = &bytes[first..find(&bytes, b"5 0 obj")];
+    let second_page = &bytes[second..find(&bytes, b"7 0 obj")];
+    find(first_page, b"/Parent 2 0 R /MediaBox [0 0 612 792]");
+    find(first_page, b"/Font << /F1 3 0 R >> /XObject <<\n/I1 8 0 R\n/I2 9 0 R\n >>");
+    find(first_page, b"/Contents 5 0 R");
+    find(second_page, b"/Parent 2 0 R /MediaBox [0 0 300 400]");
+    find(second_page, b"/Font << /F1 3 0 R >> /XObject <<\n/I1 10 0 R\n >>");
+    find(second_page, b"/Contents 7 0 R");
+}
+
+#[test]
+fn literal_text_is_escaped_and_drawn_in_order_with_the_line_and_images() {
+    let bytes = fixture().write().unwrap();
+    let text = find(&bytes, b"BT /F1 14 Tf 12 700 Td (Invoice \\(A\\) \\\\) Tj ET\n");
+    let line = find(&bytes, b"q 2 w 12 683 m 181 683 l S Q\n");
+    let picture = find(&bytes, b"q 40 0 0 50 20 30 cm /I1 Do Q\n");
+    assert!(text < line && line < picture);
+    find(&bytes, b"BT /F1 11 Tf -3 10 Td (Don't add `quotes`) Tj ET\n");
+    find(&bytes, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+}
+
+#[test]
+fn every_xref_offset_lands_on_its_object_and_the_trailer_names_the_catalog() {
+    let bytes = fixture().write().unwrap();
+    assert!(bytes.starts_with(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"));
+    let start = find(&bytes, b"startxref\n") + b"startxref\n".len();
+    let end = start + find(&bytes[start..], b"\n%%EOF\n");
+    assert_eq!(end + b"\n%%EOF\n".len(), bytes.len());
+    let xref = number(&bytes[start..end]);
+    let xref_header = b"xref\n0 11\n";
+    assert!(bytes[xref..].starts_with(xref_header));
+    let entries = xref + xref_header.len();
+    assert_eq!(&bytes[entries..entries + 20], b"0000000000 65535 f \n");
+    let mut previous = 0;
+    for id in 1..11 {
+        let start = entries + id * 20;
+        let entry = &bytes[start..start + 20];
+        assert_eq!(&entry[10..], b" 00000 n \n");
+        let offset = number(&entry[..10]);
+        assert!(offset > previous && offset < xref);
+        assert!(bytes[offset..].starts_with(format!("{id} 0 obj\n").as_bytes()));
+        previous = offset;
+    }
+    assert!(bytes[entries + 11 * 20..].starts_with(b"trailer\n<< /Size 11 /Root 1 0 R >>\n"));
+}
+
+fn stream_from(bytes: &[u8], id: usize) -> &[u8] {
+    let object = find(bytes, format!("\n{id} 0 obj\n").as_bytes());
+    let field = object + find(&bytes[object..], b"/Length ") + b"/Length ".len();
+    let end_length = field + find(&bytes[field..], b" ");
+    let length = number(&bytes[field..end_length]);
+    let first = field + find(&bytes[field..], b"\nstream\n") + b"\nstream\n".len();
+    assert!(bytes[first + length..].starts_with(b"\nendstream\nendobj\n"));
+    &bytes[first..first + length]
+}
+
+#[test]
+fn each_stream_length_counts_the_exact_bytes_including_rgb_samples() {
+    let bytes = fixture().write().unwrap();
+    let first = stream_from(&bytes, 5);
+    assert!(first.starts_with(b"BT /F1 14 Tf"));
+    assert!(first.ends_with(b"/I2 Do Q\n"));
+    let second = stream_from(&bytes, 7);
+    assert!(second.starts_with(b"BT /F1 11 Tf"));
+    assert!(second.ends_with(b"/I1 Do Q\n"));
+    assert_eq!(stream_from(&bytes, 8), &[0, 0x80, 0xff, b'\n', b'\r', b'%']);
+    assert_eq!(stream_from(&bytes, 9), &[1, 2, 3]);
+    assert_eq!(stream_from(&bytes, 10), &[4, 5, 6]);
+    find(&bytes, b"/Type /XObject /Subtype /Image /Width 2 /Height 1\n/ColorSpace /DeviceRGB /BitsPerComponent 8");
+}
+
+#[test]
+fn a_document_needs_a_page_but_a_page_may_be_blank() {
+    let mut doc = Document::new();
+    assert_eq!(doc.write(), Err(Error::NoPages));
+    doc.add_page(100, 100).unwrap();
+    let bytes = doc.write().unwrap();
+    assert_eq!(stream_from(&bytes, 5), b"");
+    find(&bytes, b"/Count 1 /Kids [\n4 0 R\n]");
+    find(&bytes, b"/Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R");
+}
+
+#[test]
+fn invalid_sizes_and_text_leave_the_page_unchanged() {
+    let mut doc = Document::new();
+    assert!(matches!(doc.add_page(0, 300), Err(Error::ZeroSize)));
+    assert!(matches!(doc.add_page(300, 0), Err(Error::ZeroSize)));
+    let page = doc.add_page(300, 300).unwrap();
+    assert_eq!(page.text(0, 0, 0, "x"), Err(Error::ZeroSize));
+    for text in ["line\nbreak", "a\0b", "caf\u{e9}", "\u{7f}"] {
+        assert_eq!(page.text(0, 0, 12, text), Err(Error::UnsupportedText));
+    }
+    assert_eq!(page.line(0, 0, 10, 10, 0), Err(Error::ZeroSize));
+    assert_eq!(stream_from(&doc.write().unwrap(), 5), b"");
+}
+
+#[test]
+fn images_with_zero_dimensions_or_wrong_length_are_not_saved() {
+    let mut doc = Document::new();
+    let page = doc.add_page(100, 100).unwrap();
+    assert_eq!(page.image(bounds(), 0, 1, &[]), Err(Error::ZeroSize));
+    assert_eq!(page.image(bounds(), 1, 0, &[]), Err(Error::ZeroSize));
+    assert_eq!(page.image(Rect { width: 0, ..bounds() }, 1, 1, &[0; 3]), Err(Error::ZeroSize));
+    assert_eq!(page.image(Rect { height: 0, ..bounds() }, 1, 1, &[0; 3]), Err(Error::ZeroSize));
+    assert_eq!(page.image(bounds(), 1, 1, &[0; 2]), Err(Error::ImageLength));
+    assert_eq!(page.image(bounds(), 1, 1, &[0; 4]), Err(Error::ImageLength));
+    assert_eq!(page.image(bounds(), u32::MAX, u32::MAX, &[]), Err(Error::ImageLength));
+    page.image(bounds(), 1, 1, &[7, 8, 9]).unwrap();
+    let bytes = doc.write().unwrap();
+    assert!(stream_from(&bytes, 5).ends_with(b"/I1 Do Q\n"));
+    assert_eq!(stream_from(&bytes, 6), &[7, 8, 9]);
+}
+
+#[test]
+fn xref_offsets_are_limited_to_ten_digits() {
+    if usize::BITS == 64 {
+        assert!(fits_offset(9_999_999_999u64 as usize));
+        assert!(!fits_offset(10_000_000_000u64 as usize));
+    }
+}

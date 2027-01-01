@@ -1,6 +1,6 @@
 # redis
 
-A blocking Redis client for the Rattle back end, on `std::net`. It connects over plain TCP, TLS 1.3 or a Unix socket, optionally signs in with `AUTH` and picks a database with `SELECT`, sends commands as arrays of bulk strings, and reads the replies with an incremental parser for RESP2 and RESP3 (after `HELLO 3`). Typed helpers cover individual keys, hashes, lists and sets. A `SCAN` iterator reads keys a page at a time. The `pipe` method sends several commands in one write and reads all the replies. A connection can become a `Subscriber`, which subscribes to channels and waits for their messages (Pub/Sub). The `resp` and `subscribe` modules handle parsing and subscription state without I/O. The collection helpers and iterator in `collections.rs` share the socket and deadlines in `lib.rs`.
+A blocking Redis client for the Rattle back end, on `std::net`. It connects over plain TCP, TLS 1.3 or a Unix socket, optionally signs in with `AUTH` and picks a database with `SELECT`, sends commands as arrays of bulk strings, and reads the replies with an incremental parser for RESP2 and RESP3 (after `HELLO 3`). Typed helpers cover individual keys, hashes, lists and sets. A `SCAN` iterator reads keys a page at a time. The `pipe` method sends several commands in one write and reads all the replies. A connection can become a `Subscriber`, which subscribes to channels and waits for their messages (Pub/Sub). The `resp` and `subscribe` modules handle parsing and subscription state without I/O. The collection helpers and iterator in `collections.rt` share the socket and deadlines in `lib.rs`.
 
 **TLS is on only when you ask for it** (`Config::tls`, below). Without it everything, the password included, crosses the network readable, so use that on a private network, never across the internet.
 
@@ -23,6 +23,7 @@ db.expire("visits", 3600)?;
 | Part | What it does |
 |---|---|
 | `Connection::connect` | TCP connect, the TLS handshake (when `config.tls` is set), then `AUTH` (when a password is set), `HELLO 3` (when `config.resp3`) and `SELECT` (when a database is set), in that order. One deadline, `connect_timeout`, covers connecting and all of them |
+| `Pool` | A blocking pool of signed-in connections; `get` waits at most `checkout_timeout` and returns a `PooledConnection` that goes back on drop when still reusable |
 | `Config::tls`, `Tls` | TLS 1.3 with the certificate checked. See "TLS" below |
 | `command` | Sends one command as an array of bulk strings and reads its one reply. A server error reply comes back as `Error::Server` and the connection stays usable |
 | `pipe` | Sends several commands in one write and reads all their replies, in order. All the commands share one deadline. A server error reply stays in its place in the vector; the connection stays in step |
@@ -31,10 +32,14 @@ db.expire("visits", 3600)?;
 | `del` | `DEL key ...`: how many keys were removed |
 | `incr` | `INCR key`: the value after the increment |
 | `expire` | `EXPIRE key seconds`: whether the expiry was set (the key exists) |
+| `exists`, `ttl` | `EXISTS key`, and `PTTL key` as a `Ttl`: `Missing`, `Persistent` or `Expires(Duration)` |
 | `scan` | Iterates over keys as bytes. Redis can return the same key more than once |
 | `hset`, `hget` | Set a hash field and report whether it was new, or read its bytes (`None` if the hash or field is missing) |
+| `hdel`, `hgetall` | Remove several fields of a hash and return how many there were, or read every field with its value |
 | `rpush`, `lpop` | Append one item and return the new list length, or remove and return the first item (`None` if the list is empty) |
+| `lpush`, `rpop`, `lrange` | Put several values at the head of a list, take the last item, or read a range of the list |
 | `sadd`, `smembers` | Add one member and report whether it was new, or read all members in no particular order |
+| `srem`, `sismember` | Remove several members and return how many there were, or tell whether the set has a member |
 | `into_subscriber`, `Subscriber` | Subscribing to channels and waiting for their messages. See "Subscribing" below |
 | `resp::Parser` | The incremental parser for every RESP2 and RESP3 reply type, with limits on depth, element count, bulk size, line length and reply size |
 | `resp::command` | Writes a command as an array of bulk strings; no argument is ever concatenated into another |
@@ -133,7 +138,7 @@ The parser reads every reply type of RESP2 and RESP3:
 | Boolean | `#t\r\n` / `#f\r\n` | `Boolean` (RESP3) |
 | Double | `,3.14\r\n`, `,inf\r\n`, `,-inf\r\n`, `,nan\r\n` | `Double` (RESP3) |
 | Big number | `(3492890...\r\n` | `BigNumber` (RESP3) |
-| Verbatim string | `=15\r\ntxt:Some string\r\n` | `VerbatimString` (RESP3) |
+| Verbatim string | `=15\r\ntxt:Some string\r\n` | `VerbatimString` (RESP3); it holds the format too, and `as_str` gives `Some string` |
 | Map | `%1\r\n<key><value>` | `Map` (RESP3) |
 | Set | `~2\r\n...` | `Set` (RESP3) |
 | Push | `>2\r\n...` | `Push` (RESP3) |
@@ -158,14 +163,14 @@ Commands are written as an array of bulk strings, each argument with its own len
 
 `QueueLimits` (for `into_subscriber`): `max_messages` 1,000 and `max_message_bytes` 64 MiB, for the messages that arrive while a call of the subscriber waits for its confirmation. A single message is bounded by the parser limits, as every reply is.
 
-Looking up a host name has no deadline (`std` cannot bound it); an address needs none.
+Looking up a host name counts toward `connect_timeout` too. `std` cannot give the lookup itself a time limit, so it runs in a thread of its own. If the deadline passes first, `connect` returns `Error::Timeout` and leaves the lookup to finish alone.
 
 ## Not here yet
 
-A client certificate for TLS, the system's root store, addresses written as `redis://` or `rediss://` (the host, the port and TLS are set one by one), the other start-up options of `HELLO` (such as `SETNAME`), push message delivery to a callback on a `Connection` (a push message is read and dropped while the client waits for a reply; it is never taken for the reply), subscribing to patterns (`PSUBSCRIBE`) and to shard channels (`SSUBSCRIBE`), whose messages a `Subscriber` refuses as a protocol error, other commands on a RESP3 connection while it is subscribed, subscribing again by itself after a lost connection, connection pooling (see `postgres` for a pool) and connecting again by itself.
+A client certificate for TLS, the system's root store, addresses written as `redis://` or `rediss://` (the host, the port and TLS are set one by one), the other start-up options of `HELLO` (such as `SETNAME`), push message delivery to a callback on a `Connection` (a push message is read and dropped while the client waits for a reply; it is never taken for the reply), subscribing to patterns (`PSUBSCRIBE`) and to shard channels (`SSUBSCRIBE`), whose messages a `Subscriber` refuses as a protocol error, other commands on a RESP3 connection while it is subscribed, subscribing again by itself after a lost connection, and connecting again by itself.
 
 ```sh
 stack/test.sh redis
 ```
 
-The tests run a scripted fake server over loopback for the order of commands and for servers that misbehave. Every reply type is fed to the parser one byte at a time, the fake server sends its replies one byte at a time over the socket as well, and the limits and the malformed input are checked. For TLS (`src/tests/secure.rs`) the fake server speaks TLS with `tls::ServerConnection`, with certificates that the tests build and sign themselves: a good chain, a wrong name, an unknown root, no roots, a forged signature, an expired certificate, a server that does not do TLS, and a changed record. A cut in the middle of a reply and between two, a silent server, one that sends a byte now and then and one that reads nothing are run over plain TCP and over TLS, with the same result. For subscribing (`src/tests/subscribe.rs`) the fake server plays several channels with a message between two confirmations (as arrays and as RESP3 pushes), unsubscribing and the way back to a `Connection`, a refused `SUBSCRIBE` and a server that confirms after refusing, a full queue, a reader that the server gave up on, a wait that runs out of time, a message and a TLS record cut by the deadline, a server that is gone without a word, and a connection lost in the middle of a message; one test writes out every byte that an ordinary `Connection` sends in a session.
+The tests run a scripted fake server over loopback for the order of commands and for servers that misbehave. Every reply type is fed to the parser one byte at a time, the fake server sends its replies one byte at a time over the socket as well, and the limits and the malformed input are checked. For TLS (`src/tests/secure.rt`) the fake server speaks TLS with `tls::ServerConnection`, with certificates that the tests build and sign themselves: a good chain, a wrong name, an unknown root, no roots, a forged signature, an expired certificate, a server that does not do TLS, and a changed record. A cut in the middle of a reply and between two, a silent server, one that sends a byte now and then and one that reads nothing are run over plain TCP and over TLS, with the same result. For subscribing (`src/tests/subscribe.rs`) the fake server plays several channels with a message between two confirmations (as arrays and as RESP3 pushes), unsubscribing and the way back to a `Connection`, a refused `SUBSCRIBE` and a server that confirms after refusing, a full queue, a reader that the server gave up on, a wait that runs out of time, a message and a TLS record cut by the deadline, a server that is gone without a word, and a connection lost in the middle of a message; one test writes out every byte that an ordinary `Connection` sends in a session.

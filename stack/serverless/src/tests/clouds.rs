@@ -34,8 +34,17 @@ fn exchange(stream: &mut (impl Read + Write), request: &str) -> (u16, Vec<(Strin
     let length = headers.iter().find(|(name, _)| name == "Content-Length").map_or(0, |(_, value)| value.parse().unwrap());
     let mut body = vec![0; length];
     stream.read_exact(&mut body).unwrap();
-    let headers = headers.into_iter().filter(|(name, _)| name != "Content-Length").collect();
+    assert_eq!(headers.iter().filter(|(name, _)| name == "Date").count(), 1, "{head}");
+    let headers = headers.into_iter().filter(|(name, _)| name != "Content-Length" && name != "Date" && name != "Fn-Http-H-Date").collect();
     (head[9..12].parse().unwrap(), headers, String::from_utf8(body).unwrap())
+}
+
+/// The answer in JSON without its one `date` field, which comes after another.
+fn without_date(answer: &str) -> String {
+    let (before, rest) = answer.split_once(",\"date\":\"").expect(answer);
+    let (_, after) = rest.split_once('"').unwrap();
+    assert!(!after.contains("\"date\""), "{answer}");
+    format!("{before}{after}")
 }
 
 fn on_a_port(serve: impl FnOnce(TcpListener) -> std::io::Result<()> + Send + 'static) -> SocketAddr {
@@ -149,7 +158,7 @@ fn azure_sends_each_call_as_json_and_a_bad_event_does_not_end_the_loop() {
     };
     let (response, logs) = call(&trigger("GET", "http://localhost:7071/api/one?x=1", r#""X-Tag":["a","b"],"Host":["fn.example"]"#, "null"));
     let want = r#"{"statusCode":201,"headers":{"content-type":"text/plain; charset=utf-8","vary":"a, b","set-cookie":"a=1"},"body":"a+b"}"#;
-    assert_eq!((json::encode(&response).as_str(), logs), (want, Value::Array(Vec::new())));
+    assert_eq!((without_date(&json::encode(&response)).as_str(), logs), (want, Value::Array(Vec::new())));
     // The length is the body's own, and the client's is dropped.
     let (response, _) = call(&trigger("POST", "https://fn.example/echo", r#""Content-Length":["999"],"Expect":["100-continue"]"#, r#""gr\u00fcn""#));
     assert_eq!(field(&response, "body").as_str(), Some("grün"));

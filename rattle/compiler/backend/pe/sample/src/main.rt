@@ -1,0 +1,58 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes fixed samples of the PE writer's output, which `check/check.sh` compares with the specification in `specs/`:
+//! `write_sample FOLDER`. None of them is a program that can run.
+//!
+//! - `sample.exe`: `pe::write` with two DLLs, names of odd and even length, zeros after the data, and one relocation.
+//! - `mapped.bin`: the headers of `mapped::write_headers`, and then `mapped::tables`.
+//! - `mapped.txt`: numbers that code asks for: the places in the tables, and each import's entry.
+//!
+//! check.sh holds the same inputs.
+
+#![dialect(Rust)]
+
+use pe::mapped::{debug_directory, slot, slots_bytes, tables, write_headers};
+use pe::{Dll, Layout, Part, Section, FLAGS_CODE, FLAGS_CONSTANTS, FLAGS_VARIABLES};
+
+/// A section at the same offset in the file as in memory, with a page of bytes in the file.
+fn section(name: [u8; 8], rva: u64, memory: u64, flags: u32) -> Section {
+    Section { name, rva, memory, offset: rva, raw: 4096, flags }
+}
+
+fn main() -> std::io::Result<()> {
+    let folder = std::env::args().nth(1).expect("usage: write_sample FOLDER");
+    let first = ["GetStdHandle", "WriteFile", "ExitProcess"];
+    let second = ["MessageBoxA", "Beep"];
+    let imports = [Dll { name: "kernel32.dll", functions: &first }, Dll { name: "user32.dll", functions: &second }];
+
+    let text = [0xc3u8, 0xcc, 0xcc];
+    let rodata = [1u8, 2, 3, 4, 5];
+    let data = [9u8; 8];
+    let layout = Layout::new(3, 5, pe::import_bytes(&imports), 8, 5000);
+    let places = [layout.rva(Part::Data)];
+    let file = pe::write(&layout, &imports, 1, &text, &rodata, &data, &places);
+    std::fs::write(format!("{folder}/sample.exe"), file)?;
+
+    let sections = [
+        section(*b".text\0\0\0", 4096, 100, FLAGS_CODE),
+        section(*b".rdata\0\0", 8192, 4096, FLAGS_CONSTANTS),
+        section(*b".data\0\0\0", 12288, 10000, FLAGS_VARIABLES),
+    ];
+    let tables_rva = 24576;
+    let (bytes, relocations) = tables(&imports, tables_rva);
+    let mut mapped = write_headers(&sections, 4112, 28672, &imports, tables_rva, relocations, 3 * 1024 * 1024);
+    mapped.extend_from_slice(&bytes);
+    std::fs::write(format!("{folder}/mapped.bin"), mapped)?;
+
+    let mut numbers = vec![slots_bytes(&imports), relocations, debug_directory(relocations)];
+    for (dll, function) in [(0, 0), (0, 2), (1, 0), (1, 1)] {
+        numbers.push(slot(&imports, dll, function));
+        numbers.push(layout.import(&imports, dll, function));
+    }
+    let mut report = String::new();
+    for number in numbers {
+        report.push_str(&format!("{number} "));
+    }
+    std::fs::write(format!("{folder}/mapped.txt"), report)
+}

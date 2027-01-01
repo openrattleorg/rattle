@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Writes the ICC profiles of src/icc/tests.rs, and the sRGB that LittleCMS
+"""Writes the ICC profiles of src/icc/tests.rt, and the sRGB that LittleCMS
 turns some colours into with each, into that file between its GENERATED
 FIXTURES lines. test.py uses the same profiles on random pictures.
 
@@ -9,7 +9,7 @@ The profiles are made here from the primaries and the white of each colour
 space, as ICC.1:2022 says, so none is another maker's file. LittleCMS comes
 with Pillow (`ImageCms`); NumPy is needed too. Run it again to make them anew:
 
-    python3 stack/image/icc_fixtures.py [path/to/src/icc/tests.rs]
+    python3 stack/image/icc_fixtures.py [path/to/src/icc/tests.rt]
 """
 
 import io
@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageCms, features
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = os.path.join(HERE, "src", "icc", "tests.rs")
+TESTS = os.path.join(HERE, "src", "icc", "tests.rt")
 BEGIN = "// BEGIN GENERATED FIXTURES"
 END = "// END GENERATED FIXTURES"
 

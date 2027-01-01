@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+
+//! The properties that `security` claims: the layer on a handler called
+//! directly, and on a whole router over an in-memory stream.
+
+use crate::security::{Config, Error, Frames};
+use crate::{Layer, Stack};
+use http::request::{parse, Parsed};
+use http::response::Response;
+use http::router::Router;
+use server::{handle, Call, Handler};
+use std::io::{Cursor, Read, Write};
+use std::time::Duration;
+
+/// What `handler`, inside the layer of `config`, answers to `GET /x`.
+fn answer(config: Config, handler: Handler) -> Response {
+    let wrapped = config.build().unwrap().wrap(handler);
+    let Ok(Parsed::Done(request, _)) = parse(b"GET /x HTTP/1.1\r\nHost: a\r\n\r\n") else { panic!("not a request") };
+    wrapped(&Call { request: &request, params: Vec::new(), body: b"", peer: None })
+}
+
+fn ok() -> Handler {
+    Box::new(|_: &Call| Response::text(200, "ok"))
+}
+
+/// Every header but the body's type, as `name: value`.
+fn added(response: &Response) -> Vec<String> {
+    response.headers().iter().filter(|(n, _)| n != "Content-Type").map(|(n, v)| format!("{n}: {v}")).collect()
+}
+
+#[test]
+fn the_defaults_are_three_headers() {
+    let response = answer(Config::new(), ok());
+    assert_eq!((response.status, response.body.as_slice()), (200, &b"ok"[..]));
+    assert_eq!(
+        added(&response),
+        [
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY",
+            "Referrer-Policy: strict-origin-when-cross-origin",
+        ]
+    );
+}
+
+#[test]
+fn frames_and_the_referrer_policy_can_be_changed() {
+    let response = answer(Config::new().frames(Frames::SameOrigin).referrer_policy("no-referrer"), ok());
+    assert_eq!(
+        added(&response),
+        ["X-Content-Type-Options: nosniff", "X-Frame-Options: SAMEORIGIN", "Referrer-Policy: no-referrer"]
+    );
+    let response = answer(Config::new().frames(Frames::Any), ok());
+    assert_eq!(
+        added(&response),
+        ["X-Content-Type-Options: nosniff", "Referrer-Policy: strict-origin-when-cross-origin"]
+    );
+}
+
+#[test]
+fn strict_transport_is_only_there_when_asked_for() {
+    let field = |config: Config| {
+        let response = answer(config, ok());
+        response.headers().iter().find(|(n, _)| n == "Strict-Transport-Security").map(|(_, v)| v.clone())
+    };
+    assert_eq!(field(Config::new()), None);
+    let year = Duration::from_secs(31_536_000);
+    assert_eq!(field(Config::new().strict_transport(year)).as_deref(), Some("max-age=31536000"));
+    assert_eq!(
+        field(Config::new().strict_transport_with_subdomains(year)).as_deref(),
+        Some("max-age=31536000; includeSubDomains")
+    );
+    assert_eq!(field(Config::new().strict_transport(Duration::ZERO)).as_deref(), Some("max-age=0"));
+}
+
+#[test]
+fn a_content_security_policy_is_sent_as_given() {
+    let policy = "default-src 'self'; frame-ancestors 'none'";
+    let response = answer(Config::new().content_security_policy(policy), ok());
+    assert_eq!(added(&response).last(), Some(&format!("Content-Security-Policy: {policy}")));
+}
+
+#[test]
+fn what_the_handler_set_is_kept() {
+    let own: Handler = Box::new(|_: &Call| {
+        Response::text(200, "ok")
+            .header("x-frame-options", "SAMEORIGIN")
+            .unwrap()
+            .header("Content-Security-Policy", "default-src 'none'")
+            .unwrap()
+    });
+    let response = answer(Config::new().content_security_policy("default-src 'self'"), own);
+    assert_eq!(
+        added(&response),
+        [
+            "x-frame-options: SAMEORIGIN",
+            "Content-Security-Policy: default-src 'none'",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: strict-origin-when-cross-origin",
+        ]
+    );
+}
+
+#[test]
+fn bad_values_are_refused_when_built() {
+    for policy in ["", "never", "No-Referrer", "origin, unsafe-url"] {
+        let built = Config::new().referrer_policy(policy).build();
+        assert_eq!(built.err(), Some(Error::BadReferrerPolicy(policy.to_string())));
+    }
+    for policy in ["", " ", " default-src 'self'", "default-src 'self' ", "a\r\nSet-Cookie: x=y", "a\tb", "caf\u{e9}"] {
+        let built = Config::new().content_security_policy(policy).build();
+        assert_eq!(built.err(), Some(Error::BadContentSecurityPolicy(policy.to_string())));
+    }
+    // The first mistake is the one that is told.
+    let built = Config::new().referrer_policy("x").content_security_policy("").build();
+    assert_eq!(built.err(), Some(Error::BadReferrerPolicy("x".to_string())));
+}
+
+/// A connection in memory: reads `input`, collects what is written.
+struct Pipe {
+    input: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+}
+
+impl Read for Pipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.input.read(buf)
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.output.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_whole_router_has_them_on_every_answer() {
+    let routes = Router::new().route("GET", "/x", ok());
+    let router = Stack::new().layer(Config::new().build().unwrap()).router(routes);
+    for (line, status) in [("GET /x", "200"), ("GET /nope", "404"), ("DELETE /x", "405")] {
+        let input = format!("{line} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        let mut pipe = Pipe { input: Cursor::new(input.into_bytes()), output: Vec::new() };
+        handle(&mut pipe, &router).unwrap();
+        let out = String::from_utf8_lossy(&pipe.output).into_owned();
+        assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+        assert!(out.contains("\r\nX-Content-Type-Options: nosniff\r\n"), "{out}");
+        assert!(out.contains("\r\nX-Frame-Options: DENY\r\n"), "{out}");
+    }
+}

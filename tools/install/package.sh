@@ -17,6 +17,8 @@
 #     VERSION         VERSION, the commit, the compiler's SHA-256, the platform
 #     LICENSE, NOTICE, licenses/   this repository's, and every third-party
 #                     license file under rattle/ and antt/, at its path
+#     licenses/linked/   what rattle/bootstrap/notices.sh gathers for all that
+#                     is linked into the compiler (it needs rustup and a network)
 #
 # The tar is the same bytes for the same inputs: sorted names, owner 0, modes
 # that do not depend on the umask, times set to the commit's. Signing
@@ -95,6 +97,11 @@ git -C "$root" ls-files -- rattle antt |
     copy_license "$file" "$dest/licenses/$file"
   done
 
+# The compiler is linked statically: the Rust standard library, musl, LLVM's
+# unwinder and AnTT's outside crates are in it, and their notices go with it.
+"$root/rattle/bootstrap/notices.sh"
+cp -R "$root/rattle/build/notices" "$dest/licenses/linked"
+
 commit=$(git -C "$root" rev-parse HEAD)
 sha=$(sha256sum "$compiler" | cut -d' ' -f1)
 printf '%s\ncommit %s\nrattle sha256 %s\nplatform %s\n' "$version" "$commit" "$sha" "$platform" > "$dest/VERSION"
@@ -120,6 +127,10 @@ done
 [ "$(grep -c "^$package/std/." <<< "$names")" -eq $(( ${#crates[@]} * 6 )) ] ||
   die "the package's std/ holds more than the six files of each crate"
 grep -qE "^$package/licenses/.*/LICEN[CS]E" <<< "$names" || die "the package holds no license under licenses/"
+for file in README.md toolchain/COPYRIGHT-library.html; do
+  has "licenses/linked/$file" || die "the package lacks licenses/linked/$file"
+done
+grep -q "^$package/licenses/linked/crates/." <<< "$names" || die "the package holds no crate's notice"
 modes=$(tar -tzvf "$out/$package.tar.gz" | cut -c1-10 | LC_ALL=C sort -u | tr '\n' ' ')
 [ "$modes" = "-rw-r--r-- -rwxr-xr-x drwxr-xr-x " ] || die "the package's modes are not 644 and 755 only: $modes"
 

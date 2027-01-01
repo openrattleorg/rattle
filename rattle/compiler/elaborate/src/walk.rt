@@ -42,6 +42,7 @@ mod splits;
 mod task;
 mod tasks;
 mod turns;
+mod unwinding;
 mod variants;
 
 use crate::Error;
@@ -56,6 +57,7 @@ use task::Task;
 use tasks::{Tasks, then};
 use typeck::{ClosedTree, Expr, Pattern};
 use types::Ty;
+use unwinding::Leaving;
 
 /// Up to this many operands are each looked for among the cleanups.
 const FEW_OPERANDS: usize = 8;
@@ -97,6 +99,7 @@ pub(crate) struct Open {
     is_async: bool,
     /// Whether an `async` closure's future changes or takes what only one call can give it.
     lends: bool,
+    leaving: Leaving,
 }
 
 impl Open {
@@ -112,6 +115,7 @@ impl Open {
             floor: 0,
             is_async: false,
             lends: false,
+            leaving: Leaving::new(),
         }
     }
 }
@@ -513,6 +517,9 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// A local that the source does not name, for a temporary or a hidden parameter. Its `name` is an
+/// empty span at the start of `span`, so callers can tell it apart from a named local, and its
+/// `span` is the whole `span` given. It is mutable, as temporaries are written before they are read.
 pub(crate) fn unnamed(span: Span) -> Local {
     Local {
         name: Span::new(span.start(), 0),
@@ -521,6 +528,9 @@ pub(crate) fn unnamed(span: Span) -> Local {
     }
 }
 
+/// A one-byte span covering the last byte of `span`, so that a cleanup or a shared write can be
+/// anchored at the end of an expression rather than at its start. An empty `span` gives back an
+/// empty span at its start; the arithmetic saturates, so it never wraps.
 pub(crate) fn end_of(span: Span) -> Span {
     Span::new(
         span.start().saturating_add(span.len().saturating_sub(1)),

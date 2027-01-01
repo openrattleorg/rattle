@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use std::io::ErrorKind;
 
 /// A fresh empty folder under the system's temporary folder.
 fn folder(name: &str) -> PathBuf {
@@ -149,6 +150,11 @@ fn a_reference_to_a_file_that_is_not_there_or_above_the_folder_is_an_error() {
         build(&source, &output),
         Err(AssetError::Missing { sheet: "a.css".into(), reference: "gone.png".into() })
     );
+    // `there.png/` is a folder to a browser, and a last `.` or `..` leaves the `/` that is before it.
+    for (n, reference) in ["there.png/", "there.png/.", "there.png/./", "there.png/x/..", "there.png/%2e?v=1", "x/../there.png/x/%2E.", ".", "x/.."].into_iter().enumerate() {
+        let (source, output) = site(&format!("folder-{n}"), &[("a.css", &format!("a{{background:url({reference})}}")), ("there.png", "x")]);
+        assert_eq!(build(&source, &output), Err(AssetError::Missing { sheet: "a.css".into(), reference: reference.into() }));
+    }
     let (source, output) = site("outside", &[("css/a.css", "a { background: url(../../up.png) }")]);
     assert_eq!(
         build(&source, &output),
@@ -209,6 +215,18 @@ fn dotfiles_are_left_out_and_a_linked_folder_is_refused() {
     assert_eq!(build(&source, &output), Err(AssetError::LinkedFolder { path: "loop".into() }));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_a_link_is_refused_and_nothing_is_written() {
+    for target in ["../outside.txt", ".env", "a.png"] {
+        let (source, output) = site("file-link", &[("a.png", "x"), (".env", "SECRET=1")]);
+        fs::write(source.join("../outside.txt"), "private").unwrap();
+        std::os::unix::fs::symlink(target, source.join("b.txt")).unwrap();
+        assert!(build(&source, &output).is_err(), "{target}");
+        assert!(!output.join(MANIFEST).exists(), "{target}");
+    }
+}
+
 /// Makes `link` a folder that leads to `target`. On Unix a symbolic link; on Windows a junction
 /// (`mklink /J`), because a symbolic link needs a privilege there that a test can't count on, and a
 /// junction needs none.
@@ -245,6 +263,13 @@ fn the_manifest_is_written_and_read_back() {
 
 #[test]
 fn urls_and_the_import_map_name_the_hashed_files_under_the_prefix() {
+    for prefix in ["", "/assets", "/static/v1.2-rc_1~preview"] {
+        assert!(plain_prefix(prefix), "refused {prefix:?}");
+    }
+    for prefix in ["assets", "/", "//assets", "/assets/", "/assets//icons", "/assets/./icons", "/assets/../icons", "/a b"] {
+        assert!(!plain_prefix(prefix), "accepted {prefix:?}");
+    }
+
     let manifest = Manifest::from_json(
         r#"{"app.js":"app.1.js","lib/util.mjs":"lib/util.2.mjs","a.css":"a.3.css","d.json":"d.4.json","bg.png":"bg.5.png"}"#,
     )
@@ -550,6 +575,7 @@ fn picture_file(width: u32, height: u32, format: Format) -> Vec<u8> {
     match format {
         Format::Png => image::png::encode(&picture),
         Format::Jpeg => image::jpeg::encode(&picture, 90).unwrap(),
+        Format::Gif => unreachable!(),
     }
 }
 
@@ -711,4 +737,60 @@ fn srcset_takes_only_names_with_a_plain_width() {
     assert_eq!(manifest.srcset("", "a.jpg").unwrap(), "/a.9w.3.jpg 9w, /a.10w.2.jpg 10w, /a.100w.4.jpg 100w");
     assert_eq!(manifest.srcset("", "LICENSE"), None);
     assert_eq!(width_name("img/a.b.jpg", 5), "img/a.b.5w.jpg");
+}
+
+#[test]
+fn a_very_long_chain_of_imports_is_followed_and_a_circle_at_its_end_is_named() {
+    let chain = 100_000;
+    let mut files: BTreeMap<String, Vec<u8>> =
+        (0..chain).map(|at| (format!("{at}.css"), format!("@import \"{}.css\";", at + 1).into_bytes())).collect();
+    files.insert(format!("{chain}.css"), Vec::new());
+    assert_eq!(crate::hash_all(&files, &Options::default()).unwrap().len(), chain + 1);
+    files.insert(format!("{chain}.css"), format!("@import \"{}.css\";", chain - 1).into_bytes());
+    let Err(AssetError::Circle { sheets }) = crate::hash_all(&files, &Options::default()) else { panic!("no circle") };
+    assert_eq!(sheets, [format!("{}.css", chain - 1), format!("{chain}.css"), format!("{}.css", chain - 1)]);
+}
+
+/// A reader that goes, or a disk that is full, once it has this many bytes. With `late` it only says so at the flush.
+struct Ends {
+    left: usize,
+    kind: ErrorKind,
+    late: bool,
+    got: Vec<u8>,
+    over: bool,
+}
+
+impl Write for Ends {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        assert!(!self.over, "written to after it failed");
+        let n = buf.len().min(self.left - self.got.len());
+        if n == 0 && !self.late {
+            self.over = true;
+            return Err(self.kind.into());
+        }
+        self.got.extend_from_slice(&buf[..n]);
+        Ok(if self.late { buf.len() } else { n })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.late { Err(self.kind.into()) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn the_names_are_printed_a_file_a_line_and_only_a_reader_that_has_gone_is_no_error() {
+    let manifest = Manifest::from_json(r#"{"a.css": "a.1111111111111111.css", "b.js": "b.2222222222222222.js"}"#).unwrap();
+    let whole = b"a.css a.1111111111111111.css\nb.js b.2222222222222222.js\n";
+    let mut out = Vec::new();
+    manifest.print(&mut out).unwrap();
+    assert_eq!(out, whole);
+    for left in 0..whole.len() {
+        for late in [false, true] {
+            let mut gone = Ends { left, kind: ErrorKind::BrokenPipe, late, got: Vec::new(), over: false };
+            assert!(manifest.print(&mut gone).is_ok(), "gone after {left} bytes");
+            assert_eq!(gone.got, whole[..left]);
+            let mut full = Ends { left, kind: ErrorKind::StorageFull, late, got: Vec::new(), over: false };
+            assert_eq!(manifest.print(&mut full).unwrap_err().kind(), ErrorKind::StorageFull, "full after {left} bytes");
+        }
+    }
 }

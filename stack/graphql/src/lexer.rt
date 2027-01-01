@@ -1,0 +1,289 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{Error, ErrorKind, MAX_TOKENS};
+
+/// Lexical tokens, with contextual keywords left as names.
+pub(super) enum Kind<'a> {
+    End,
+    Punct(u8),
+    Spread,
+    Name(&'a str),
+    Int(&'a str),
+    Float(&'a str),
+    String(String),
+}
+
+/// One token and its original byte offset.
+pub(super) struct Token<'a> {
+    pub at: usize,
+    pub kind: Kind<'a>,
+}
+
+/// A cursor through the UTF-8 source. All lexical separators are ASCII, apart from the BOM.
+pub(super) struct Lexer<'a> {
+    source: &'a str,
+    at: usize,
+    count: usize,
+}
+
+impl<'a> Lexer<'a> {
+    /// Starts before the first source character.
+    pub fn new(source: &'a str) -> Self {
+        Self { source, at: 0, count: 0 }
+    }
+
+    /// Reads the next significant token and applies the document token budget.
+    pub fn next(&mut self) -> Result<Token<'a>, Error> {
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | b'\r' | b'\n' | b',') => self.at += 1,
+                Some(b'#') => {
+                    self.at += 1;
+                    while let Some(b) = self.peek() {
+                        if matches!(b, b'\r' | b'\n') {
+                            break;
+                        }
+                        self.at += 1;
+                    }
+                }
+                Some(0xef) if self.eat(b"\xef\xbb\xbf") => {}
+                _ => break,
+            }
+        }
+        let at = self.at;
+        let Some(b) = self.peek() else { return Ok(Token { at, kind: Kind::End }); };
+        if self.count == MAX_TOKENS {
+            return Err(Error { at, kind: ErrorKind::TokenLimit });
+        }
+        self.count += 1;
+        let kind = match b {
+            b'!' | b'$' | b'&' | b'(' | b')' | b':' | b'=' | b'@' |
+            b'[' | b']' | b'{' | b'|' | b'}' => {
+                self.at += 1;
+                Kind::Punct(b)
+            }
+            b'.' if self.eat(b"...") => Kind::Spread,
+            b'"' => Kind::String(self.string()?),
+            b'-' | b'0'..=b'9' => self.number()?,
+            _ if name_start(b) => {
+                self.at += 1;
+                while matches!(self.peek(), Some(c) if name_start(c) || c.is_ascii_digit()) {
+                    self.at += 1;
+                }
+                Kind::Name(&self.source[at..self.at])
+            }
+            _ => return Err(Error { at, kind: ErrorKind::InvalidCharacter }),
+        };
+        Ok(Token { at, kind })
+    }
+
+    /// The byte at the cursor, if any.
+    fn peek(&self) -> Option<u8> {
+        self.source.as_bytes().get(self.at).copied()
+    }
+
+    /// Consumes an exact byte sequence and otherwise does not move.
+    fn eat(&mut self, word: &[u8]) -> bool {
+        if self.source.as_bytes()[self.at..].starts_with(word) {
+            self.at += word.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances across at least one decimal digit, if present.
+    fn digits(&mut self) -> bool {
+        let start = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        self.at != start
+    }
+
+    /// Reads a decimal number, with a fractional part and exponent where present.
+    fn number(&mut self) -> Result<Kind<'a>, Error> {
+        let start = self.at;
+        let err = Error { at: start, kind: ErrorKind::InvalidNumber };
+        self.eat(b"-");
+        if self.eat(b"0") {
+            if matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(err);
+            }
+        } else if !self.digits() {
+            return Err(err);
+        }
+        let mut float = self.eat(b".");
+        if float && !self.digits() {
+            return Err(err);
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            float = true;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            if !self.digits() {
+                return Err(err);
+            }
+        }
+        if matches!(self.peek(), Some(b) if b == b'.' || name_start(b)) {
+            return Err(err);
+        }
+        let spelling = &self.source[start..self.at];
+        Ok(if float { Kind::Float(spelling) } else { Kind::Int(spelling) })
+    }
+
+    /// Decodes a quoted string, or sends a triple-quoted one to the block reader.
+    fn string(&mut self) -> Result<String, Error> {
+        if self.eat(b"\"\"\"") {
+            return self.block();
+        }
+        self.at += 1;
+        let mut value = String::new();
+        loop {
+            let from = self.at;
+            while matches!(self.peek(), Some(b) if !matches!(b, b'"' | b'\\' | b'\r' | b'\n')) {
+                self.at += 1;
+            }
+            value.push_str(&self.source[from..self.at]);
+            if self.eat(b"\"") {
+                return Ok(value);
+            }
+            if self.eat(b"\\") {
+                value.push(self.escape()?);
+            } else {
+                return Err(Error { at: self.at, kind: ErrorKind::InvalidString });
+            }
+        }
+    }
+
+    /// Decodes one non-block string escape.
+    fn escape(&mut self) -> Result<char, Error> {
+        let err = Error { at: self.at - 1, kind: ErrorKind::InvalidString };
+        let Some(b) = self.peek() else { return Err(err); };
+        self.at += 1;
+        let decoded = match b {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => return self.unicode().ok_or(err),
+            _ => return Err(err),
+        };
+        Ok(decoded)
+    }
+
+    /// Reads a braced scalar escape, a four-digit escape, or a legacy surrogate pair.
+    fn unicode(&mut self) -> Option<char> {
+        if self.eat(b"{") {
+            let mut value = 0u32;
+            let mut any = false;
+            while let Some(digit) = self.hex() {
+                any = true;
+                value = value * 16 + digit;
+                if value > 0x10ffff {
+                    return None;
+                }
+            }
+            return if any && self.eat(b"}") { char::from_u32(value) } else { None };
+        }
+        let high = self.hex4()?;
+        if (0xd800..0xdc00).contains(&high) {
+            if !self.eat(b"\\u") {
+                return None;
+            }
+            let low = self.hex4()?;
+            if !(0xdc00..0xe000).contains(&low) {
+                return None;
+            }
+            return char::from_u32(0x10000 + ((high - 0xd800) << 10) + low - 0xdc00);
+        }
+        char::from_u32(high)
+    }
+
+    /// Reads four hexadecimal digits as one value.
+    fn hex4(&mut self) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..4 {
+            value = value * 16 + self.hex()?;
+        }
+        Some(value)
+    }
+
+    /// Consumes one hexadecimal digit if present.
+    fn hex(&mut self) -> Option<u32> {
+        let digit = char::from(self.peek()?).to_digit(16)?;
+        self.at += 1;
+        Some(digit)
+    }
+
+    /// Reads the block's text, taking only an escaped triple quote as special content.
+    fn block(&mut self) -> Result<String, Error> {
+        let mut raw = String::new();
+        let mut from = self.at;
+        while self.peek().is_some() {
+            let at = self.at;
+            if self.eat(b"\\\"\"\"") {
+                raw.push_str(&self.source[from..at]);
+                raw.push_str("\"\"\"");
+                from = self.at;
+            } else if self.eat(b"\"\"\"") {
+                raw.push_str(&self.source[from..at]);
+                return Ok(block_value(&raw));
+            } else {
+                self.at += 1;
+            }
+        }
+        Err(Error { at: self.at, kind: ErrorKind::InvalidString })
+    }
+}
+
+/// A GraphQL name starts with an ASCII letter or underscore.
+fn name_start(b: u8) -> bool {
+    b == b'_' || b.is_ascii_alphabetic()
+}
+
+/// Returns the number of leading spaces and tabs in a block string line.
+fn indent(line: &str) -> usize {
+    let mut count = 0;
+    for b in line.bytes() {
+        if !matches!(b, b' ' | b'\t') {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Normalizes line breaks, removes the common indent except on line one and trims blank edges.
+fn block_value(raw: &str) -> String {
+    let raw = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = raw.split('\n').collect();
+    let mut common = usize::MAX;
+    for line in &lines[1..] {
+        let n = indent(line);
+        if n < line.len() {
+            common = common.min(n);
+        }
+    }
+    if common != usize::MAX {
+        for line in &mut lines[1..] {
+            *line = &line[common.min(line.len())..];
+        }
+    }
+    let mut start = 0;
+    let mut end = lines.len();
+    while start < end && indent(lines[start]) == lines[start].len() {
+        start += 1;
+    }
+    while start < end && indent(lines[end - 1]) == lines[end - 1].len() {
+        end -= 1;
+    }
+    lines[start..end].join("\n")
+}

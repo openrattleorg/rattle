@@ -2,7 +2,7 @@
 # source of the functions that the Rust half exports, Windows builds that half as a
 # DLL, Linux builds rattle.exe with the compiler it has, and Windows runs the two
 # together. The checks are those of rattle/tests/windows/{compiler,build,self-build},
-# which people run by hand otherwise.
+# which people run by hand otherwise, and the tests of std's Windows part.
 #
 # bootstrap.yml calls it once a week, when it has just built the compiler from
 # source. The files that rattle.exe writes are compared with those of the Linux
@@ -141,7 +141,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: rattle/tests/windows
+          sparse-checkout: |
+            rattle/tests/windows
+            rattle/tests/unproved/std_windows
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-compiler
@@ -167,6 +169,19 @@ jobs:
         if: ${{ !cancelled() }}
         shell: cmd
         run: rattle\tests\windows\build\run.cmd -Build built\build -Programs built\reference\progs
+      - name: The tests of std's Windows part
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash rattle/tests/unproved/std_windows.sh --on-windows built/build "$RUNNER_TEMP/std"
+      - name: They see a planted fault
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if bash rattle/tests/unproved/std_windows.sh --on-windows built/build "$RUNNER_TEMP/std-planted" --plant > planted.txt; then
+            echo "::error::the planted fault went unseen"; exit 1
+          fi
+          cat planted.txt
+          grep -q '^FAIL and has the same inode' planted.txt
 
   again:
     needs: exe

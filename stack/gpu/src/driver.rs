@@ -38,13 +38,14 @@ mod platform {
     }
 }
 
-// `target_env` is empty on Linux only under Rattle, whose programs are static and load no library.
-#[cfg(all(target_os = "linux", not(target_env = "")))]
+#[cfg(target_os = "linux")]
 mod platform {
     use std::ffi::{c_char, c_int, c_void};
 
-    #[link(name = "dl")]
+    // Rattle links libdl into the host image. rustc takes the library name here.
+    #[cfg_attr(not(target_env = ""), link(name = "dl"))]
     unsafe extern "C" {
+        pub(super) fn dlclose(library: *mut c_void) -> c_int;
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
     }
@@ -52,14 +53,18 @@ mod platform {
     const RTLD_NOW: c_int = 2;
 
     pub fn open() -> Option<*mut c_void> {
+        open_named(c"libcuda.so.1")
+    }
+
+    pub(super) fn open_named(name: &std::ffi::CStr) -> Option<*mut c_void> {
         // SAFETY: the name ends in 0.
-        let library = unsafe { dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW) };
+        let library = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
         (!library.is_null()).then_some(library)
     }
 
     /// # Safety
     ///
-    /// `library` is from `open`, and `name` ends in 0.
+    /// `library` is from `open` or `open_named`, and `name` ends in 0.
     pub unsafe fn symbol(library: *mut c_void, name: &str) -> *mut c_void {
         // SAFETY: as the caller says.
         unsafe { dlsym(library, name.as_ptr().cast()) }
@@ -67,7 +72,7 @@ mod platform {
 }
 
 /// There is no CUDA driver for the other systems.
-#[cfg(not(any(windows, all(target_os = "linux", not(target_env = "")))))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use std::ffi::c_void;
 
@@ -83,6 +88,75 @@ mod platform {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Vendor {
+    Blas,
+    Dnn,
+}
+
+impl Vendor {
+    pub(super) fn open(self, open: fn(&std::ffi::CStr) -> Option<Handle>) -> Result<Handle, Error> {
+        match self {
+            Self::Blas => open(c"libcublas.so.13").or_else(|| open(c"libcublas.so.12")).ok_or(Error::NoBlas),
+            Self::Dnn => open(c"libcudnn.so.9").ok_or(Error::NoDnn),
+        }
+    }
+}
+
+/// One reference to an optional Linux GPU library.
+pub(crate) struct Library {
+    vendor: Vendor,
+    /// From `open_named`, or null in a stub.
+    library: Handle,
+    find: unsafe fn(Handle, &str) -> Handle,
+}
+
+/// # Safety
+///
+/// `library` is from `open_named`.
+unsafe fn find(library: Handle, name: &str) -> Handle {
+    // SAFETY: as the caller says, and the name ends in 0.
+    unsafe { platform::symbol(library, &format!("{name}\0")) }
+}
+
+impl Library {
+    pub fn open(vendor: Vendor) -> Result<Self, Error> {
+        #[cfg(target_os = "linux")]
+        let library = vendor.open(platform::open_named)?;
+        #[cfg(not(target_os = "linux"))]
+        let library = vendor.open(|_| None)?;
+        Ok(Self { vendor, library, find })
+    }
+
+    #[cfg(test)]
+    /// Each non-null address must point to a function with that vendor export's ABI.
+    pub unsafe fn stub(vendor: Vendor, find: unsafe fn(Handle, &str) -> Handle) -> Self {
+        Self { vendor, library: std::ptr::null_mut(), find }
+    }
+
+    pub fn symbol(&self, name: &'static str) -> Result<Handle, Error> {
+        // SAFETY: the library is live, or null for a stub, which doesn't use it.
+        let address = unsafe { (self.find)(self.library, name) };
+        if address.is_null() {
+            return Err(match self.vendor {
+                Vendor::Blas => Error::BlasSymbol(name),
+                Vendor::Dnn => Error::DnnSymbol(name),
+            });
+        }
+        Ok(address)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Library {
+    fn drop(&mut self) {
+        if !self.library.is_null() {
+            // SAFETY: this is the one reference returned by open_named.
+            unsafe { platform::dlclose(self.library) };
+        }
+    }
+}
+
 macro_rules! api {
     ($($field:ident = $symbol:literal ($($argument:ty),*);)*) => {
         pub struct Api {
@@ -90,6 +164,15 @@ macro_rules! api {
         }
 
         impl Api {
+            // Keep the test driver's signatures in step with the real ones.
+            #[cfg(test)]
+            pub fn stub() -> Api {
+                $(unsafe extern "system" fn $field($(_: $argument),*) -> c_int {
+                    crate::tests::driver_status($symbol)
+                })*
+                Api { $($field,)* }
+            }
+
             /// The driver's functions. The library stays loaded until the process ends, so they stay good.
             pub fn load() -> Result<Api, Error> {
                 let library = platform::open().ok_or(Error::NoDriver)?;

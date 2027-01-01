@@ -32,12 +32,12 @@ Each duty is a sentence that can be kept or broken. After it: what AnTT does abo
 3. **`peel` and `construct` undo each other, stay within `shape` and give canonical payloads, at every constructor and all canonical fields.** Checked on each payload that the kernel meets, in every build, by a panic (read). So a machine word will not do for a type with no largest value.
 4. **`parse` gives canonical payloads only, and `parse(print(b))` is `Some(b)`.** The first half is checked: a written literal that `is_canonical` refuses is refused (`InvalidLiteral`, read). The second is trusted: if it is broken, printed text does not read back.
 5. **At every canonical payload each proof field's type computes, in every file, to a record type with no fields.** So `is_canonical` and the module's predicate are one set. The old kernel checks it where a literal is opened, by a panic; until then the literal is believed, and a verdict can rest on it. The main kernel asserts it of each character that a checked term writes or folds, once a task, and of U+0000 when `char` is bound; literals of items on trust are believed (read).
-6. **The value: where `f` alone is unfolded, `u` at any literals computes to what `reduce` answers.** Trusted. It cannot be checked in general: to check that the native sum is the clauses' sum is to run the clauses. Another value costs consistency (run: section 3).
+6. **The value: where `f` alone is unfolded, `u` at any literals computes to what `reduce` returns as `Ok`.** Trusted. It cannot be checked in general: to check that the native sum is the clauses' sum is to run the clauses. Another value costs consistency (run: section 3).
 7. **Never stuck: `u` computes through no axiom or hole, and through no abstract definition that `f` does not unfold. Another bound operation is allowed: at literals it answers.** It is a part of duty 6, since a stuck term is no value. Warned of (section 4). The cost: section 3.
 8. **Shut outside its module and the module's children: `f` is abstract, not `abbrev`, and neither `f` nor a definition that unfolds `f` is `unfoldable`.** Warned of. A breach of this alone costs nothing (run for `nat`'s sum; argued beyond). With a breach of duty 7 it brings that breach's cost into users' files (run: section 3).
-9. **`reduce` answers at all canonical payloads with a value of the result type, and counts an enumeration's constructors in the module's order.** That the answer is of the type is checked at each call, by a panic (read). The order is trusted: it is a case of duty 6.
+9. **`reduce` answers at all canonical payloads within its resource bounds with `Ok` of the result type, and counts an enumeration's constructors in the module's order.** An implementation returns `Err` — `ErrorKind::Internal` for an operation index or arity it does not handle, `ErrorKind::InvalidLiteral` for a payload that is not canonical, and `ErrorKind::ResourceLimit` for a canonical payload past a bound that `cost` charges past every step limit (so the kernel refuses it before calling `reduce`) — rather than panicking; the default `reduce` returns an `ErrorKind::Internal` error for an operation listed in `ops` without a definition. That an `Ok` answer is of the type is checked at each call, by a panic (read). The order is trusted: it is a case of duty 6.
 10. **`cost` depends on the arguments alone, and is in proportion to the work that `reduce` will do.** Trusted. It is charged before `reduce` runs, and nothing else bounds the time that a call takes (read).
-11. *Of whoever binds:* **the Rust is bound to the module that it was written for.** AnTT's own sessions bind by name, and a registry refuses an extension that names something outside the module that ships with it. A Rust host that calls the kernel's two binding functions itself answers for it: the kernel tests names, types and shapes, and bound to another body an honest extension gives a closed element of an empty type (read: the head of `ScalarLiterals`).
+11. *Of whoever binds:* **the Rust is bound to the module that it was written for.** AnTT's own sessions bind by name, and a registry refuses an extension that names something outside the module that ships with it. A session also refuses an extension with literals that does not come with AnTT (`comes_with_antt`), under AnTT's names too. A Rust host that calls the kernel's two binding functions itself answers for it: the kernel tests names, types and shapes, and bound to another body an honest extension gives a closed element of an empty type (read: the head of `ScalarLiterals`).
 
 ## 3. What a breach of duties 6 to 8 costs
 
@@ -151,6 +151,7 @@ The Rust, `bit.rs`:
 
 ```rust
 use antt_terms::native::{Field, NativeExtension, NativeModule, Peeled, Produced, ScalarLiterals};
+use antt_terms::{Error, ErrorKind};
 
 /// The `bit` extension: a value with no state.
 #[derive(Debug)]
@@ -216,12 +217,25 @@ impl ScalarLiterals for Bit {
     fn ops(&self) -> &'static [&'static str] {
         &["Prim.Native.Bit.xor", "Prim.Native.Bit.same"]
     }
-    fn reduce(&self, op: usize, args: &[&[u8]]) -> Produced {
-        let (a, b) = (args[0][0], args[1][0]);
+    fn reduce(&self, op: usize, args: &[&[u8]]) -> Result<Produced, Error> {
+        if op > 1 || args.len() != 2 {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                format!("bit: no operation #{op} of {} argument(s)", args.len()),
+            ));
+        }
+        let (a, b) = (args[0], args[1]);
+        if !matches!(a, [0 | 1]) || !matches!(b, [0 | 1]) {
+            return Err(Error::new(
+                ErrorKind::InvalidLiteral,
+                "bit: reduce of a non-canonical payload",
+            ));
+        }
+        let (a, b) = (a[0], b[0]);
         match op {
-            0 => Produced::Lit(vec![a ^ b]),
+            0 => Ok(Produced::Lit(vec![a ^ b])),
             // (`differ` is #0, `agree` is #1)
-            _ => Produced::Con(u32::from(a == b)),
+            _ => Ok(Produced::Con(u32::from(a == b))),
         }
     }
 }
@@ -246,7 +260,7 @@ stuck : (b : "Prim.Native.Bit.Bit") → Id "Prim.Native.Bit.Bit" ("Prim.Native.B
 stuck = λ b. idr
 ```
 
-*Which duty is kept where.* 2 to 4: the payloads are `[0]` and `[1]`, and the test goes through both. 6: `^` is `xor`'s two clauses and `==` is `same`'s four, and the test asks the kernel about each at all four inputs. 7: `flip` is an `abbrev`. Were it not, then with `xor` alone unfolded `xor on on` would stop at `flip on`: the kernel finds the term stuck (run: `the_toy_with_an_abstract_helper_is_stuck`). 8: `xor` and `same` have no mark but `pub`. 9: `reduce` answers at all four, and counts `differ`, `agree` as the module declares them. 10: the default, one step.
+*Which duty is kept where.* 2 to 4: the payloads are `[0]` and `[1]`, and the test goes through both. 6: `^` is `xor`'s two clauses and `==` is `same`'s four, and the test asks the kernel about each at all four inputs. 7: `flip` is an `abbrev`. Were it not, then with `xor` alone unfolded `xor on on` would stop at `flip on`: the kernel finds the term stuck (run: `the_toy_with_an_abstract_helper_is_stuck`). 8: `xor` and `same` have no mark but `pub`. 9: `reduce` returns `Ok` at all four, and counts `differ`, `agree` as the module declares them. 10: the default, one step.
 
 ## 7. Writing one, step by step
 
@@ -280,8 +294,8 @@ What holds of an extension's module in particular:
 **Step 4: the operations.**
 - `ops`: the whole names of the definitions that you compute; an operator with its holes, `Prim.Native.Nat.◌+◌`. `reduce` and `cost` know an operation by its place in this list.
 - The definition's type must be WRITTEN `S₁ → … → Sₖ → R`, with at least one argument and no level parameter. Each `Sᵢ` is a type that carries literals, yours or one bound earlier. `R` is such a type, or an *enumeration*: a data type that is in no `mutual` block, has no parameters, and whose constructors have no fields (`nat`'s `Ordering`, the toy's `Same`). It may stand in your module.
-- `reduce`: `Produced::Lit(payload)` where `R` carries literals, `Produced::Con(k)` for constructor number `k` of an enumeration, counted from 0.
-- `cost`: the default is 1. A call too dear for the step limit never runs: `nat` charges `u64::MAX` for a power that may pass 2³⁰ bits.
+- `reduce`: returns `Result<Produced, Error>`: `Ok(Produced::Lit(payload))` where `R` carries literals, `Ok(Produced::Con(k))` for constructor number `k` of an enumeration, counted from 0. An implementation returns `Err` with `ErrorKind::Internal` for an operation index or arity it does not handle, `ErrorKind::InvalidLiteral` for a payload that is not canonical, and `ErrorKind::ResourceLimit` for a canonical payload past a bound that `cost` charges past every step limit. Called directly, the default `reduce` returns an `ErrorKind::Internal` error saying that `ops` lists the operation but `reduce` is not defined. A session never gets that far with operations that no kernel knows: it refuses the extension before it evaluates anything (read: `Chosen::of` in `crates/antt-elab/src/session/kernel.rs`).
+- `cost`: the default is 1. A call too dear for the step limit never runs: `nat` charges `u64::MAX` for a power that may pass 2³⁰ bits (a direct `reduce` call for such a power or shift returns `ErrorKind::ResourceLimit`), and `string` charges for validating the whole text on every operation, including `len`, `char_at` and `slice`.
 
 **Step 5: register it.** In `crates/antt-native`: the Rust as `src/<name>.rs`, the module's text as `modules/<Name>.antt`, and an entry in the list `ALL` of `src/lib.rs`, after what it requires, with `comes_with_antt` returning true. The `antt` command builds its registry from that list. (A host of its own builds one over its own list: `NativeRegistry::new`. Runs under registries whose added extensions state different names, requirements, operations or modules, or stand in another order, share no checked file or record pack. Two that differ only in Rust code do share them, so give each its own cache folder. Give all steps of a build one registry, because what a step hands on doesn't say under which it was made.) One with literals also wants its code in both kernels and in the elaborator's values (`native.rs` of `kernels/judge` and of `crates/antt-values`; in the proved kernel with its proof), and its sort in `session/kernel.rs`. A cached file is good for one build of AnTT alone, so no cache keeps the answers of an older `reduce` (read: `crates/antt-elab/src/artifact.rs`, "VALIDITY").
 
@@ -390,8 +404,11 @@ pub trait ScalarLiterals: Send + Sync {
     fn ops(&self) -> &'static [&'static str] {
         &[]
     }
-    fn reduce(&self, op: usize, _args: &[&[u8]]) -> Produced {
-        unimplemented!("the extension lists operation #{op} in `ops` but does not define `reduce`")
+    fn reduce(&self, op: usize, _args: &[&[u8]]) -> Result<Produced, Error> {
+        Err(Error::new(
+            ErrorKind::Internal,
+            format!("the extension lists operation #{op} in `ops` but does not define `reduce`"),
+        ))
     }
     fn cost(&self, _op: usize, _args: &[&[u8]]) -> u64 {
         1
@@ -419,8 +436,8 @@ pub struct Peeled {
 ```
 
 **What the kernel promises of the arguments that it passes** (read: `crates/antt-terms/src/eval.rs`, `peel_lit`, `fold_con`, `intern_lit`, `native_answer`; `check.rs`, the scope pass).
-- `peel`, `print`, `reduce` and `cost` see canonical payloads only. A written literal has passed `is_canonical`, and so has every payload that your own methods gave back, but for the test of duty 3: what `construct` gives goes to `peel`, and what `peel` gives goes to `construct`, before `is_canonical` is asked of it. Only `is_canonical` and `parse` see arbitrary input.
-- `reduce` and `cost` get an `op` that is a place in `ops`, and one payload for each argument of the bound definition's type, each of that argument's type.
+- `peel`, `print`, `reduce` and `cost` see canonical payloads only. A written literal has passed `is_canonical`, and so has every payload that your own methods gave back, but for the test of duty 3: what `construct` gives goes to `peel`, and what `peel` gives goes to `construct`, before `is_canonical` is asked of it. Only `is_canonical` and `parse` see arbitrary input. Nevertheless, the shipped extensions' `reduce` validates every argument and returns `ErrorKind::InvalidLiteral` for a non-canonical payload, and the kernel refuses a call whose `cost` is past its step limit before calling `reduce` (a direct call past a bound returns `ErrorKind::ResourceLimit`).
+- `reduce` and `cost` get an `op` that is a place in `ops`, and one payload for each argument of the bound definition's type, each of that argument's type. The kernel charges `cost` before it calls `reduce`.
 - `construct` gets a `con` within `shape`, and one canonical payload for each field that is no proof field. It is asked only where each proof field's type has computed to the record type with no fields. Where it has not, the constructor stays a constructor: `λ p. char 55296 p` is honest text and no literal.
 - `con`, in `Peeled`, `construct` and `Produced::Con`, counts the constructors from 0 in the order in which the module declares them. **No check at the binding can see two constructors with the same fields change places.** That is a breach of duty 6.
 - A panic in your code unwinds through the kernel as a failed check of the kernel's own does: where a load is checked in parallel it is caught for the item in hand, and at a call that admits one item it goes on to the caller (read: `peel_lit`'s comment). What the `antt` command then prints has not been tried.

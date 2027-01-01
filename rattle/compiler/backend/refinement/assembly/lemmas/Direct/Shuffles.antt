@@ -43,6 +43,15 @@ all_bits : (size : Size) → 512 ≡ bits size * count_of size
 all_bits size8 = refl
 all_bits _ = refl
 
+pub whole_lanes : (size : Size) (it : Bits 512) (ours : ℕ → ℕ)
+    → ((k : ℕ) → k < count_of size → toNat (Bits.lane it (bits size) k) ≡ ours k)
+    → toNat it ≡ joined size (count_of size) ours
+whole_lanes size it ours each =
+    sym (toNat-mod it)
+    ∙ ap (λ n. toNat it % 2 ^ n) (all_bits size)
+    ∙ sym (joined-own size (count_of size) (toNat it))
+    ∙ joined-cong size _ _ _ λ k is_in. sym (toNat-lane size it k) ∙ each k is_in
+
 -- Each lane of the result is the one that we compute.
 pub by_lanes :
     {it : Instr} (size : Size) (to a : ℕ) (b : V.Source) (theirs : VecFn)
@@ -60,12 +69,7 @@ unfolding Shape-noFaultSuppression
 by_lanes size to a b theirs ours is_valid runs each =
     by_operands to a b (of_size size) (of_size size) Shape-noFaultSuppression theirs
       (λ x y z. joined size (count_of size) (ours x y z)) is_valid runs refl
-      (λ x y z.
-        let it = theirs 512 x y z in
-        sym (toNat-mod it)
-        ∙ ap (λ n. toNat it % 2 ^ n) (all_bits size)
-        ∙ sym (joined-own size (count_of size) (toNat it))
-        ∙ joined-cong size _ _ _ λ k is_in. sym (toNat-lane size it k) ∙ each x y z k is_in)
+      (λ x y z. whole_lanes size (theirs 512 x y z) _ (each x y z))
       λ x y z. fills-lt size V.bits512 (ours x y z)
 
 of_two : (size : Size) (low high : Bits 512) (k : ℕ)

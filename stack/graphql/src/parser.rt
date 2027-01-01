@@ -1,0 +1,278 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::lexer::{Kind, Lexer, Token};
+use crate::{
+    Argument, Definition, Directive, Document, Error, ErrorKind, Field, Fragment, Operation,
+    OperationKind, Selection, Type, Value, Variable, MAX_DEPTH,
+};
+
+/// One-token lookahead for a complete executable document.
+struct Parser<'a> {
+    lexer: Lexer<'a>,
+    token: Token<'a>,
+}
+
+/// Reads the nonempty list of definitions through the end of the source.
+pub(super) fn parse(source: &str) -> Result<Document<'_>, Error> {
+    let mut lexer = Lexer::new(source);
+    let token = lexer.next()?;
+    let mut parser = Parser { lexer, token };
+    let mut definitions = vec![parser.definition()?];
+    while !matches!(parser.token.kind, Kind::End) {
+        definitions.push(parser.definition()?);
+    }
+    Ok(Document { definitions })
+}
+
+impl<'a> Parser<'a> {
+    /// Returns the current token and reads its successor.
+    fn take(&mut self) -> Result<Kind<'a>, Error> {
+        let next = self.lexer.next()?;
+        Ok(std::mem::replace(&mut self.token, next).kind)
+    }
+
+    /// The grammar expected another token at the current position.
+    fn expected(&self, what: &'static str) -> Error {
+        Error { at: self.token.at, kind: ErrorKind::Expected(what) }
+    }
+
+    /// Whether a punctuation byte is currently in lookahead.
+    fn at(&self, punct: u8) -> bool {
+        matches!(self.token.kind, Kind::Punct(b) if b == punct)
+    }
+
+    /// Consumes punctuation, if present.
+    fn eat(&mut self, punct: u8) -> Result<bool, Error> {
+        if self.at(punct) {
+            self.take()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Consumes required punctuation or reports it as missing.
+    fn need(&mut self, punct: u8, what: &'static str) -> Result<(), Error> {
+        if self.eat(punct)? { Ok(()) } else { Err(self.expected(what)) }
+    }
+
+    /// Whether a contextual keyword is currently in lookahead.
+    fn word(&self, word: &str) -> bool {
+        matches!(self.token.kind, Kind::Name(name) if name == word)
+    }
+
+    /// Reads a name; keywords are permitted unless the caller reserves one.
+    fn name(&mut self) -> Result<&'a str, Error> {
+        let Kind::Name(name) = self.token.kind else { return Err(self.expected("a name")); };
+        self.take()?;
+        Ok(name)
+    }
+
+    /// Consumes a description when a string precedes a definition.
+    fn description(&mut self) -> Result<Option<String>, Error> {
+        if matches!(self.token.kind, Kind::String(_)) {
+            if let Kind::String(text) = self.take()? {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Checks the depth before entering another recursive container.
+    fn depth(&self, depth: usize) -> Result<(), Error> {
+        if depth > MAX_DEPTH {
+            return Err(Error { at: self.token.at, kind: ErrorKind::DepthLimit });
+        }
+        Ok(())
+    }
+
+    /// Parses an operation (including shorthand) or named fragment.
+    fn definition(&mut self) -> Result<Definition<'a>, Error> {
+        if self.at(b'{') {
+            return Ok(Definition::Operation(Operation {
+                description: None,
+                kind: OperationKind::Query,
+                name: None,
+                variables: Vec::new(),
+                directives: Vec::new(),
+                selections: self.selections(1)?,
+            }));
+        }
+        let description = self.description()?;
+        if self.word("fragment") {
+            self.take()?;
+            if self.word("on") {
+                return Err(self.expected("a fragment name other than on"));
+            }
+            let name = self.name()?;
+            if !self.word("on") {
+                return Err(self.expected("on"));
+            }
+            self.take()?;
+            return Ok(Definition::Fragment(Fragment {
+                description,
+                name,
+                on: self.name()?,
+                directives: self.directives(0, true)?,
+                selections: self.selections(1)?,
+            }));
+        }
+        let kind = match self.token.kind {
+            Kind::Name("query") => OperationKind::Query,
+            Kind::Name("mutation") => OperationKind::Mutation,
+            Kind::Name("subscription") => OperationKind::Subscription,
+            _ => return Err(self.expected("an executable definition")),
+        };
+        self.take()?;
+        let name = if matches!(self.token.kind, Kind::Name(_)) { Some(self.name()?) } else { None };
+        Ok(Definition::Operation(Operation {
+            description,
+            kind,
+            name,
+            variables: self.variables()?,
+            directives: self.directives(0, true)?,
+            selections: self.selections(1)?,
+        }))
+    }
+
+    /// Reads a nonempty selection set in source order.
+    fn selections(&mut self, depth: usize) -> Result<Vec<Selection<'a>>, Error> {
+        self.depth(depth)?;
+        self.need(b'{', "{")?;
+        let mut selections = vec![self.selection(depth)?];
+        while !self.eat(b'}')? {
+            selections.push(self.selection(depth)?);
+        }
+        Ok(selections)
+    }
+
+    /// Reads a field, fragment spread, or inline fragment.
+    fn selection(&mut self, depth: usize) -> Result<Selection<'a>, Error> {
+        if matches!(self.token.kind, Kind::Spread) {
+            self.take()?;
+            let on = if self.word("on") {
+                self.take()?;
+                Some(self.name()?)
+            } else if matches!(self.token.kind, Kind::Name(_)) {
+                return Ok(Selection::Spread {
+                    name: self.name()?,
+                    directives: self.directives(depth, true)?,
+                });
+            } else {
+                None
+            };
+            let directives = self.directives(depth, true)?;
+            return Ok(Selection::Inline { on, directives, selections: self.selections(depth + 1)? });
+        }
+        let first = self.name()?;
+        let (alias, name) = if self.eat(b':')? { (Some(first), self.name()?) } else { (None, first) };
+        let arguments = self.arguments(depth, true)?;
+        let directives = self.directives(depth, true)?;
+        let selections = if self.at(b'{') { self.selections(depth + 1)? } else { Vec::new() };
+        Ok(Selection::Field(Field { name, alias, arguments, directives, selections }))
+    }
+
+    /// Reads zero or more directives with arguments in the given const or runtime position.
+    fn directives(&mut self, depth: usize, allow_variable: bool) -> Result<Vec<Directive<'a>>, Error> {
+        let mut result = Vec::new();
+        while self.eat(b'@')? {
+            result.push(Directive { name: self.name()?, arguments: self.arguments(depth, allow_variable)? });
+        }
+        Ok(result)
+    }
+
+    /// Reads optional parentheses containing one or more argument pairs.
+    fn arguments(&mut self, depth: usize, allow_variable: bool) -> Result<Vec<Argument<'a>>, Error> {
+        if !self.eat(b'(')? {
+            return Ok(Vec::new());
+        }
+        let mut result = vec![self.argument(depth, allow_variable)?];
+        while !self.eat(b')')? {
+            result.push(self.argument(depth, allow_variable)?);
+        }
+        Ok(result)
+    }
+
+    /// Reads the name and value of one argument or input-object member.
+    fn argument(&mut self, depth: usize, allow_variable: bool) -> Result<Argument<'a>, Error> {
+        let name = self.name()?;
+        self.need(b':', ":")?;
+        Ok(Argument { name, value: self.value(depth, allow_variable)? })
+    }
+
+    /// Reads an input value, passing the const restriction through nested containers.
+    fn value(&mut self, depth: usize, allow_variable: bool) -> Result<Value<'a>, Error> {
+        if self.at(b'[') {
+            self.depth(depth + 1)?;
+            self.take()?;
+            let mut list = Vec::new();
+            while !self.eat(b']')? {
+                list.push(self.value(depth + 1, allow_variable)?);
+            }
+            return Ok(Value::List(list));
+        }
+        if self.at(b'{') {
+            self.depth(depth + 1)?;
+            self.take()?;
+            let mut object = Vec::new();
+            while !self.eat(b'}')? {
+                object.push(self.argument(depth + 1, allow_variable)?);
+            }
+            return Ok(Value::Object(object));
+        }
+        if self.at(b'$') {
+            if !allow_variable {
+                return Err(self.expected("a constant value"));
+            }
+            self.take()?;
+            return Ok(Value::Variable(self.name()?));
+        }
+        let err = self.expected("a value");
+        Ok(match self.take()? {
+            Kind::Int(text) => Value::Int(text),
+            Kind::Float(text) => Value::Float(text),
+            Kind::String(text) => Value::String(text),
+            Kind::Name("true") => Value::Bool(true),
+            Kind::Name("false") => Value::Bool(false),
+            Kind::Name("null") => Value::Null,
+            Kind::Name(text) => Value::Enum(text),
+            _ => return Err(err),
+        })
+    }
+
+    /// Reads optional parentheses containing one or more variable definitions.
+    fn variables(&mut self) -> Result<Vec<Variable<'a>>, Error> {
+        let mut result = Vec::new();
+        if self.eat(b'(')? {
+            loop {
+                let description = self.description()?;
+                self.need(b'$', "$")?;
+                let name = self.name()?;
+                self.need(b':', ":")?;
+                let ty = self.ty(0)?;
+                let default = if self.eat(b'=')? { Some(self.value(0, false)?) } else { None };
+                let directives = self.directives(0, false)?;
+                result.push(Variable { description, name, ty, default, directives });
+                if self.eat(b')')? {
+                    break;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Reads a named type or nested list type, then its nullability mark.
+    fn ty(&mut self, depth: usize) -> Result<Type<'a>, Error> {
+        if self.at(b'[') {
+            self.depth(depth + 1)?;
+            self.take()?;
+            let item = Box::new(self.ty(depth + 1)?);
+            self.need(b']', "]")?;
+            Ok(Type::List { item, non_null: self.eat(b'!')? })
+        } else {
+            let name = self.name()?;
+            Ok(Type::Named { name, non_null: self.eat(b'!')? })
+        }
+    }
+}

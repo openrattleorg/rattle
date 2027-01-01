@@ -1294,10 +1294,10 @@ class WindowsStarters(unittest.TestCase):
         system = os.environ.get("SystemRoot", "C:\\Windows")
         self.path = ";".join([system + "\\System32", system])
 
-    def start(self, program, path=None, cwd=None):
-        env = dict(os.environ, PATH=path if path is not None else self.path)
+    def start(self, program, path=None, cwd=None, argument="--version", **more):
+        env = dict(os.environ, PATH=path if path is not None else self.path, **more)
         env.pop("NoDefaultCurrentDirectoryInExePath", None)
-        return subprocess.run([str(program), "--version"], cwd=cwd or self.project, env=env,
+        return subprocess.run([str(program), argument], cwd=cwd or self.project, env=env,
                               capture_output=True, text=True, timeout=60)
 
     def refused(self, done):
@@ -1320,8 +1320,13 @@ class WindowsStarters(unittest.TestCase):
     def test_the_cmd_takes_the_python_beside_it_first(self):
         shutil.copytree(Path(sys.executable).parent, self.tool / "python",
                         ignore=shutil.ignore_patterns("Lib", "Scripts", "Doc", "include", "libs", "tcl", "Tools"))
-        done = self.start(self.tool / "cargo-rattle.cmd")
-        self.assertEqual(done.returncode, 0, done.stderr)
+        home = {"PYTHONHOME": str(Path(sys.executable).parent)}  # the copy has no library of its own
+        done = self.start(self.tool / "cargo-rattle.cmd", **home)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "cargo rattle " + cargo_rattle.VERSION),
+                         done.stderr)
+        # and its exit code comes through: `%ERRORLEVEL%` inside a block of cmd is read before the program runs
+        done = self.start(self.tool / "cargo-rattle.cmd", argument="no-such-command", **home)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
 
 
 class StartingTheCompiler(unittest.TestCase):

@@ -197,10 +197,38 @@ class SearchTests(unittest.TestCase):
 
     def test_an_entry_of_the_wrong_form_is_refused(self):
         good = listing("http")
-        for bad in (dict(good, name="Http"), dict(good, name="x" * 33), dict(good, version="1.0"),
-                    dict(good, description=1), dict(good, yanked="no"), "http", {"name": "http"}):
-            _, err, _ = self.run_site(json.dumps([good, bad]).encode(), code=1)
+        for bad in (dict(good, name=3), dict(good, version=1), dict(good, description=1),
+                    dict(good, yanked="no"), "http", {"name": "http"}):
+            out, err, _ = self.run_site(json.dumps([good, bad]).encode(), code=1)
+            self.assertEqual(out, "")
             self.assertIn("search-invalid", err)
+
+    def test_an_unsupported_name_does_not_hide_a_malformed_version(self):
+        body = json.dumps([listing("Http_Client", version="1.0")]).encode()
+        out, err, _ = self.run_site(body, code=1)
+        self.assertEqual(out, "")
+        self.assertIn("search-invalid", err)
+        self.assertNotIn("Http_Client", err)
+        self.assertNotIn("newer cargo rattle", err)
+
+    def test_an_unsupported_name_is_skipped_and_other_entries_are_shown(self):
+        body = json.dumps([listing("http"), listing("Http_Client"), listing("ascii")]).encode()
+        out, err, _ = self.run_site(body)
+        self.assertEqual(out, 'ascii = "0.1.0"\nhttp = "0.1.0"\n')
+        self.assertEqual(err, "cargo rattle: 1 package needs a newer cargo rattle\n")
+
+    def test_the_warning_counts_all_skipped_entries_before_filtering(self):
+        body = json.dumps([listing("http"), listing("Http_Client"), listing("x" * 33)]).encode()
+        out, err, _ = self.run_site(body, "http", "--limit", "1")
+        self.assertEqual(out, 'http = "0.1.0"\n')
+        self.assertEqual(err, "cargo rattle: 2 packages need a newer cargo rattle\n")
+
+    def test_only_unsupported_names_counts_them_and_succeeds_with_no_matches(self):
+        body = json.dumps([listing("Http_Client")]).encode()
+        out, err, _ = self.run_site(body)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "cargo rattle: 1 package needs a newer cargo rattle\n"
+                             "cargo rattle: no package matches anything\n")
 
     def test_search_json_text_is_cleaned_and_cut(self):
         body = json.dumps([listing("http", description="a\x1b[31mred" + "z" * 400)]).encode()

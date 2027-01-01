@@ -255,3 +255,88 @@ fn threads_read_nodes_while_their_neighbors_and_links_are_written() {
         }
     });
 }
+
+#[cfg(all(windows, not(miri)))]
+#[test]
+fn windows_munmap_releases_a_reservation_split_by_decommit() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualFree(at: *mut std::ffi::c_void, len: usize, how: u32) -> i32;
+    }
+    const DECOMMIT: u32 = 0x4000;
+    let len = 3 * 65_536;
+    // SAFETY: allocates a fresh 192 KiB reservation owned solely by this test.
+    let at = unsafe { super::windows::mmap(0, len, 0, 0, 0, 0) };
+    assert_ne!(at, usize::MAX);
+    // Split the single reservation into [COMMIT, RESERVE, COMMIT], as a failed recommit in madvise does.
+    // SAFETY: the middle 64 KiB lies inside the reservation allocated above.
+    assert_ne!(
+        unsafe { VirtualFree((at + 65_536) as *mut std::ffi::c_void, 65_536, DECOMMIT) },
+        0
+    );
+    // An interior address still must not release anything.
+    // SAFETY: probes an interior address of the live reservation.
+    assert_eq!(
+        unsafe { super::windows::munmap_seen(at + 65_536, 2 * 65_536) },
+        (-1, vec![])
+    );
+    // A range ending inside a split reservation must not release pages past `at + len`.
+    // SAFETY: probes a prefix ending inside the live reservation.
+    assert_eq!(
+        unsafe { super::windows::munmap_seen(at, 2 * 65_536) },
+        (-1, vec![])
+    );
+    // Releasing from the reservation base must release the whole split reservation.
+    // SAFETY: releases the reservation allocated above.
+    let (done, released) = unsafe { super::windows::munmap_seen(at, len) };
+    assert_eq!(done, 0);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].0, at);
+    assert_ne!(released[0].1, 0);
+    // Free memory (null AllocationBase) must be rejected.
+    // SAFETY: probes the unmapped null region (never owned by any allocation).
+    assert_eq!(
+        unsafe { super::windows::munmap_seen(0, 65_536) },
+        (-1, vec![])
+    );
+}
+
+#[cfg(all(windows, not(miri)))]
+#[test]
+fn windows_munmap_releases_non_page_aligned_mapping() {
+    let page = super::windows::page_size();
+    let len = page + 1;
+    // SAFETY: allocates a fresh mapping owned solely by this test.
+    let at = unsafe { super::windows::mmap(0, len, 0, 0, 0, 0) };
+    assert_ne!(at, usize::MAX);
+    // Asking for only the first page of a two-page allocation must be rejected.
+    // SAFETY: probes a strict page prefix of the live allocation.
+    assert_eq!(
+        unsafe { super::windows::munmap_seen(at, page) },
+        (-1, vec![])
+    );
+    // Asking for the original unaligned length must release the rounded-up allocation.
+    // SAFETY: releases the allocation created above.
+    let (done, released) = unsafe { super::windows::munmap_seen(at, len) };
+    assert_eq!(done, 0);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].0, at);
+    assert_ne!(released[0].1, 0);
+
+    // On a three-page allocation, `page + 1` rounds to two pages and must still be rejected.
+    let three = 3 * page;
+    // SAFETY: allocates a fresh three-page mapping owned solely by this test.
+    let at3 = unsafe { super::windows::mmap(0, three, 0, 0, 0, 0) };
+    assert_ne!(at3, usize::MAX);
+    // SAFETY: probes a range ending before the final page of the live allocation.
+    assert_eq!(
+        unsafe { super::windows::munmap_seen(at3, len) },
+        (-1, vec![])
+    );
+    // SAFETY: releases the allocation created above.
+    let (done, released) = unsafe { super::windows::munmap_seen(at3, three) };
+    assert_eq!(done, 0);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].0, at3);
+    assert_ne!(released[0].1, 0);
+}

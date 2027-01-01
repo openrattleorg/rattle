@@ -19,7 +19,7 @@ assert_eq!(doc.get_integer("server.port"), Some(8080));
 | A date must exist, hours below 24, minutes below 60 and seconds up to 60 (a leap second); as in RFC 3339, `T` and `Z` may be lower case and one space may stand for `T` | The date-time text is validated, then kept exactly as written, space delimiter included |
 | Input beyond `MAX_SIZE` (1 MiB) bytes or `MAX_DEPTH` (128) levels of nesting — arrays, inline tables or table path segments — is refused | A hostile file cannot overflow the stack; the reader never panics |
 | `Document::get` walks a dotted path such as `server.port`; `get_str`, `get_integer`, `get_float`, `get_bool` and `get_datetime` read it typed | Typed getters by dotted path |
-| A key that contains a dot cannot be named by a dotted path | Use `Value::get` on its table |
+| A key that contains a dot is written in double quotes in a path: `servers."a.example.com".port`. Inside the quotes `\"` is a quote and `\\` a backslash; a quoted segment that doesn't read gives `None` | As TOML writes such a key |
 
 ```sh
 stack/test.sh toml

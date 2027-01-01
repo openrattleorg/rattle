@@ -8,8 +8,12 @@
 #
 # Who has write access starts it: gh workflow run check-branch.yml --ref BRANCH
 #
+# It runs the repo checks and what no job behind ci-ok runs, in minutes. With -f check=whole it runs the rest too, which
+# the pull request's CI does anyway: for a change of the compiler that takes longer than this job may (MISTAKES.yaml
+# branch-check-past-its-time-limit).
+#
 # A branch that main has left behind has an old tools/check.py. With
-#   gh workflow run check-branch.yml --ref main -f branch=BRANCH -f commit=FULL_SHA -f check=before-ci
+#   gh workflow run check-branch.yml --ref main -f branch=BRANCH -f commit=FULL_SHA
 # the run merges that branch into main on the runner, as CI does, and checks the
 # merge; nothing is pushed. The run is named "check BRANCH at FULL_SHA", so a
 # script finds the run of a commit by its displayTitle.
@@ -28,10 +32,10 @@ on:
         type: string
         default: ""
       check:
-        description: The whole check, or only what the pull request's CI does not run
+        description: Only what the pull request's CI does not run, or the whole check, which can take hours
         type: choice
-        options: [whole, before-ci]
-        default: whole
+        options: [before-ci, whole]
+        default: before-ci
 
 permissions:
   contents: read
@@ -61,6 +65,18 @@ jobs:
         run: |
           python3 -B .github/scripts/rattle_compiler.py fetch "$RUNNER_TEMP/rattle"
           echo "STACK_RATTLE=$RUNNER_TEMP/rattle/package" >> "$GITHUB_ENV"
+      # tools/check.py fails a step that this runner can't start, so every tool of the repo checks is here.
+      - name: Get actionlint
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          f="actionlint_${VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO --retry 5 --retry-all-errors "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/$f"
+          echo "$SHA256  $f" | sha256sum -c -
+          tar xzf "$f" -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          rm "$f"
       - name: Merge the branch into main
         if: ${{ inputs.branch != '' || inputs.commit != '' }}
         env:
@@ -87,6 +103,7 @@ jobs:
       - name: The check
         id: check
         env:
+          CHECK_HAS_EVERY_TOOL: "true"   # so a step that can't start here fails, instead of being left out
           CHECK: ${{ inputs.check }}
           COMMIT: ${{ inputs.commit }}
         run: |

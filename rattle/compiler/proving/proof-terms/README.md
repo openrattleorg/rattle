@@ -6,7 +6,7 @@ This crate turns a function's derivation into its goals, and a proof of the func
 
 | | |
 |---|---|
-| `NAME-given` | What the author states: each loop's invariant and measure. A `for` needs no measure (`flow/loops/items_left.rt`). |
+| `NAME-given` | What the author states: each loop's invariant and measure. A `for` needs no measure (`flow/loops/items_left.rt`). In a total function a loop given just its measure has invariant `⊤` (`flow/loops/invariants.rt`). |
 | `NAME-LOOP-measure-given` | The measure of a loop under a lock, in a function that needn't end. Giving `NAME-LOOP-measure` is what asks for it. |
 | `NAME-LOOP-bound-given` | A number that a loop's measure starts within, so that it may read a last value. Giving `NAME-LOOP-bound` is what asks for it. |
 | `NAME-needs` | What the author proves. Each goal takes a record of what is known on the way to it. |
@@ -156,7 +156,7 @@ The limits that we expect programs to meet most come first. Each line has a case
 - A static that points to itself, or to a part of another.
 - A constant or a static that holds a string from another crate's `const fn`. The same goes for a constant's pointer to a function of an indirect dependency, so depend on that crate directly.
 - A static whose value has another crate's private field, if that holds a private or generic type with an invariant. It can't hold a reference other than a `&str` either. A static with a cell can hold no private type, but may use the type's `first_value`, in which only scalars vary, and which can't hold one hidden type at two generic arguments. Goals don't know such a value, so no invariant around it can depend on it.
-- A string or a table of over 65,536 scalars, or of over 10,000 other elements. A repeat like `[0; 70_000]` is fine.
+- A string or a table of over 1,048,576 bytes, or a table of over 65,536 other scalars or 10,000 other elements. A repeat like `[0; 70_000]` is fine. A crate with an ordinary text of 1,048,576 bytes was proved in 28 seconds and 2.3 GB (4 cores, December 2026).
 - A static whose type has an invariant and holds a recursive type.
 - A static with a cell, if it holds a type that has an `impl Owns` and no `first_values`. A struct of one integer may have `X-integers` instead.
 - A static that holds an `isize` from 2^31 up to 2^32.
@@ -348,7 +348,10 @@ Most of these apply only to a type that isn't `Unpin`.
 - Calling a `pin self` method that has a result or another argument.
 - A `pin self` method with clauses about IO.
 - Calling a `pin self` method by a triple that changes the thread's account.
-- Overwriting a pinned variable or a `pin` field that is `Copy`.
+- Overwriting a pinned variable that is `Copy`.
+- Overwriting a `pin` field that is `Copy`, beside one that may not be `Unpin`.
+- Overwriting a `pin` field that is `Copy`, beside a field like `T::Item`.
+- Overwriting a pinned `Copy` value through a `&pin mut` parameter that lasts across an `await`. Reborrow it into a variable first.
 - Dropping a pinned struct's fields, if one `pin` field needs a drop and another doesn't.
 - A reborrow of a `&pin mut` that outlasts the field that holds it.
 - Using a `&pin mut dyn` from behind a `&`.

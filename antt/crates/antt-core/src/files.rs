@@ -405,8 +405,13 @@ impl Input<'_> {
             let is_under = |name: &&str| {
                 (name.strip_prefix(&head.module)).is_some_and(|it| it.starts_with('.'))
             };
-            (own.into_iter().filter(is_under))
-                .for_each(|it| declares.entry(it).or_default().push(k));
+            for it in own.into_iter().filter(is_under) {
+                // (once a module, however often its table has the name)
+                let by = declares.entry(it).or_default();
+                if by.last() != Some(&k) {
+                    by.push(k);
+                }
+            }
             uses.push(named);
         }
         let mut below = self.imports();

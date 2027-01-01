@@ -163,5 +163,22 @@ class Reader(unittest.TestCase):
         self.assertEqual(self.load("a: [b, {c: '}'}, [']']]\n"), {"a": ["b", {"c": "}"}, ["]"]]})
 
 
+class Verdict(unittest.TestCase):
+    def ended(self, found):
+        import contextlib, io
+        from unittest import mock
+        listed = mock.Mock(stdout=b"TODO.yaml\0")  # the tracked files, as git lists them
+        with mock.patch.object(R, "problems", lambda root, paths: (found, 3)), mock.patch.object(R.subprocess, "run", return_value=listed), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            return R.main(), said.getvalue()
+
+    def test_a_problem_fails_the_check_and_is_said_as_an_error(self):
+        self.assertEqual(self.ended(["TODO.yaml: it"]), (1, "::error::TODO.yaml: it\n"))
+
+    def test_no_problem_passes_and_says_how_many_documents_were_read(self):
+        code, said = self.ended([])
+        self.assertEqual((code, said.startswith("root-yaml: 3 documents")), (0, True))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ from PTXModel.Syntax use Instr, Reg, Regs, getU32
 from PTXModel.Syntax.Instr use ldGlobalF32, stGlobalF32
 from PTXModel.VectorAdd use initialRegs, runVectorAdd, vectorAddCode
 from PTXModel.VectorAddProof use Covers, FitsAddresses, vector-memory, vector-result
-from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, Memᴰ, [], map, ◌∷◌
@@ -110,6 +110,31 @@ ValidSchedule (j ∷ js) count = (j < count) × ValidSchedule js count
 abbrev pub AllHalted : List Local → Type 0
 AllHalted [] = Unit
 AllHalted (t ∷ ts) = (t.halted ≡ true) × AllHalted ts
+
+abbrev pub turn-credit : ℕ → ℕ → ℕ
+turn-credit zero zero = 1
+turn-credit zero (suc _) = 0
+turn-credit (suc _) zero = 0
+turn-credit (suc i) (suc j) = turn-credit i j
+
+abbrev pub turn-count : ℕ → List ℕ → ℕ
+turn-count i [] = 0
+turn-count i (j ∷ rest) = turn-credit i j + turn-count i rest
+
+-- Positions refer to the thread list, including threads past the array end.
+abbrev pub EnoughTurns : List ℕ → ℕ → Type 0
+EnoughTurns schedule count = (i : ℕ) → i < count → 11 ≤ turn-count i schedule
+
+abbrev pub EveryScheduleFinishes : Type 0
+EveryScheduleFinishes =
+    (a b out pad ids schedule : List ℕ)
+    → length b ≡ length a
+    → length out ≡ length a
+    → ValidSchedule schedule (length ids)
+    → EnoughTurns schedule (length ids)
+    → (final : Launch) × (vector-run ids schedule (length a) (vector-memory a b out pad)
+        ≡ some final)
+      × AllHalted final.locals
 
 -- Distinct thread positions must have distinct kernel indices.
 abbrev pub UniqueIndices : List ℕ → Type 0

@@ -1,0 +1,83 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A desk hands out tickets through a `&`, and each is known to be that desk's. A closure that asks the same desk
+//! again gets no second `&mut`.
+
+use core::cell::{HasKey, KeyedRefCell};
+
+#[derive(Clone, Copy)]
+pub struct Ticket {
+    pub desk: u32,
+    pub serial: u32,
+}
+
+impl HasKey for Ticket {
+    ghost Key = { ℕ };
+
+    ghost key = { λ it. it.desk };
+}
+
+#[derive(Drop)]
+pub struct Desk {
+    pub id: u32,
+    next: KeyedRefCell<Ticket>,
+    ghost is_its_own: { next.first.desk ≡ id },
+}
+
+impl Desk {
+    pub fn new(id: u32) -> Desk
+        ensures { result.id ≡ id }
+    {
+        Desk { id, next: KeyedRefCell::new(Ticket { desk: id, serial: 0 }) }
+    }
+
+    pub fn issue(&self) -> Ticket
+        ensures { result.desk ≡ self.now.id }
+        total_if { ⊤ }
+        panics_only_if { ⊤ }
+    {
+        self.next.with(|ticket|
+            ensures key { ticket.new.desk ≡ ticket.old.desk }
+            ensures gives { result.desk ≡ ticket.old.desk }
+        {
+            let given = *ticket;
+            ticket.serial = ticket.serial.wrapping_add(1);
+            given
+        })
+    }
+
+    // Only a zero desk number could panic in the closure. The cell keeps this desk's key.
+    #[total]
+    pub fn try_batch(&self) -> Option<u32>
+        requires { 0 < self.now.id }
+    {
+        match self.next.try_with(|ticket|
+            ensures { ticket.new.desk ≡ ticket.old.desk }
+            panics_only_if { ticket.old.desk ≡ 0 }
+        {
+            ticket.serial.checked_div(ticket.desk).unwrap()
+        }) {
+            Ok(batch) => Some(batch),
+            Err(_) => None,
+        }
+    }
+
+    /// `None` if a closure of this desk is running.
+    #[total]
+    pub fn try_issue(&self) -> Option<Ticket>
+        ensures { (it : _) → result ≡ Some it → it.desk ≡ self.now.id }
+    {
+        match self.next.try_with(|ticket|
+            ensures key { ticket.new.desk ≡ ticket.old.desk }
+            ensures gives { result.desk ≡ ticket.old.desk }
+        {
+            let given = *ticket;
+            ticket.serial = ticket.serial.wrapping_add(1);
+            given
+        }) {
+            Ok(ticket) => Some(ticket),
+            Err(_) => None,
+        }
+    }
+}

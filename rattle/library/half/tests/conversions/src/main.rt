@@ -1,0 +1,90 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Check every stored value and both sides of every rounding boundary.
+
+use half::{Bf16, F16};
+
+fn check(
+    fractions: u16,
+    min_normal: f64,
+    widen: impl Fn(u16, u32) + Copy,
+    narrow: impl Fn(u32, u16) + Copy,
+) {
+    let both = |wide: u32, short: u16| {
+        narrow(wide, short);
+        narrow(wide | 0x8000_0000, short | 0x8000);
+    };
+    let exact = |short: u16, wide: u32| {
+        widen(short, wide);
+        widen(short | 0x8000, wide | 0x8000_0000);
+        both(wide, short);
+    };
+
+    // Count up in f64 instead of converting the fields of an encoding. Subnormals
+    // and the first group of normals share a spacing, then each group doubles it.
+    // Even the midpoints are exact in f32, including half the least subnormal.
+    let infinity = 0x8000u16 - fractions;
+    let mut spacing = min_normal / fractions as f64;
+    let mut value = 0.0f64;
+    for lower in 0..infinity {
+        if lower > fractions && lower % fractions == 0 {
+            spacing *= 2.0;
+        }
+        exact(lower, (value as f32).to_bits());
+
+        // At the last step, rounding up carries into infinity.
+        let middle = ((value + spacing / 2.0) as f32).to_bits();
+        both(middle - 1, lower);
+        both(middle, if lower % 2 == 0 { lower } else { lower + 1 });
+        both(middle + 1, lower + 1);
+        value += spacing;
+    }
+    both(1, 0);
+    both(f32::MAX.to_bits(), infinity);
+
+    // Infinity starts the last group. The remaining encodings divide the f32
+    // NaN payloads into equal blocks, with no rounding or quieting.
+    let start = f32::INFINITY.to_bits();
+    let block = (1u32 << 23) / fractions as u32;
+    exact(infinity, start);
+    for payload in 1..fractions {
+        let short = infinity + payload;
+        let wide = start + payload as u32 * block;
+        exact(short, wide);
+        both(wide + 1, short);
+        both(wide + block / 2, short);
+        both(wide + block - 1, short);
+    }
+    // Every nonzero payload in the first block would be lost to truncation.
+    for lost in 1..block {
+        both(start + lost, infinity + 1);
+    }
+}
+
+fn main() {
+    check(
+        1024,
+        1.0 / 16384.0,
+        |bits, expected| {
+            let value = F16::from_bits(bits);
+            assert_eq!(value.to_bits(), bits);
+            assert_eq!(value.to_f32().to_bits(), expected, "F16 0x{bits:x}");
+        },
+        |bits, expected| {
+            assert_eq!(F16::from_f32(f32::from_bits(bits)).to_bits(), expected, "f32 0x{bits:x} to F16");
+        },
+    );
+    check(
+        128,
+        f32::MIN_POSITIVE as f64,
+        |bits, expected| {
+            let value = Bf16::from_bits(bits);
+            assert_eq!(value.to_bits(), bits);
+            assert_eq!(value.to_f32().to_bits(), expected, "Bf16 0x{bits:x}");
+        },
+        |bits, expected| {
+            assert_eq!(Bf16::from_f32(f32::from_bits(bits)).to_bits(), expected, "f32 0x{bits:x} to Bf16");
+        },
+    );
+}

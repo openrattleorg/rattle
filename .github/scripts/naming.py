@@ -19,6 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import subjects
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -88,6 +90,9 @@ def check(root, files):
     rules = [(re.compile(re.escape(entry["name"]), re.IGNORECASE), set(entry["kept_only_in"]))
              for entry in retired]
     matches = [[] for _ in rules]
+    # One search of each file for any of the names, and the search for each name only in a file that has one: the
+    # tree has tens of thousands of files, and nearly all of them have none.
+    any_name = re.compile("|".join(re.escape(entry["name"]) for entry in retired), re.IGNORECASE)
     for path in files:
         if path == "NAMING.yaml" or all(path in kept for _, kept in rules):
             continue
@@ -95,6 +100,8 @@ def check(root, files):
             body = (root / path).read_text(encoding="utf-8")
         except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
             body = ""
+        if not (any_name.search(path) or any_name.search(body)):
+            continue
         for (pattern, kept), found in zip(rules, matches):
             if path not in kept and (pattern.search(path) or pattern.search(body)):
                 found.append(path)
@@ -109,7 +116,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--check", action="store_true", help="exit 1 if a name breaks NAMING.yaml")
     ap.parse_args(argv)
-    errors = check(ROOT, tracked(ROOT))
+    files = tracked(ROOT)
+    subjects.some("naming", "names of stack/ folders and rattle/bazel files", names_to_check(files))
+    errors = check(ROOT, files)
     for e in errors:
         print(e, file=sys.stderr)
     if errors:

@@ -93,13 +93,19 @@ impl Checker<'_> {
         ensures { Grows self.old.cx self.new.cx }
     {
         let (sources, blocks) = (self.pointer_sources(), self.blocks_with_pointers());
+        // As in Rust, a pointer to a constant may be made anywhere in the dialect, even by a callee.
+        let keeps_all = promoting.keeps_all()
+            && self.cx.settings().checked_operations
+            && !self.cx.constants().is_empty()
+            && self.may_hold_pointers();
         let mut index = 0;
         while let Some(&expr) = self.cx.constants().get(index) {
             self.settle_constant(expr);
             self.settle_const_block(expr);
             let span = self.cx.span(expr);
             let computing = promoting.computing_at(span);
-            let may_be_kept = sources.contains(&expr.0)
+            let may_be_kept = keeps_all
+                || sources.contains(&expr.0)
                 || blocks.iter().any(|block| is_in(span, *block));
             let computing = if !computing.has_elements() && may_be_kept {
                 Computing::Elements

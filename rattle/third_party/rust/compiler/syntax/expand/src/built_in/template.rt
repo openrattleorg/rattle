@@ -49,11 +49,39 @@ pub(super) struct Hole {
     pub(super) has_zero: bool,
     pub(super) width: Option<Count>,
     pub(super) precision: Option<Count>,
-    /// The methods of `fmt::Arguments` that show the argument.
+    /// For `{:x?}` and `{:X?}`, the method of `fmt::Arguments` that sets it.
+    pub(super) radix: Option<&'static str>,
+    /// The method of `fmt::Arguments` that shows the argument.
     pub(super) method: &'static str,
 }
 
 impl Hole {
+    /// The type in `fmt::pieces` that shows the argument as the method does.
+    pub(super) fn wrapper(&self) -> &'static str {
+        match self.method {
+            "debug" => "ByDebug",
+            "binary" => "ByBinary",
+            "octal" => "ByOctal",
+            "lower_hex" => "ByLowerHex",
+            "upper_hex" => "ByUpperHex",
+            "lower_exp" => "ByLowerExp",
+            "upper_exp" => "ByUpperExp",
+            "pointer" => "ByPointer",
+            _ => "ByDisplay",
+        }
+    }
+
+    /// Whether it asks for more than its argument and the trait that shows it, such as a width or a sign.
+    pub(super) fn has_options(&self) -> bool {
+        self.alignment.is_some()
+            || self.has_plus
+            || self.is_alternate
+            || self.has_zero
+            || self.width.is_some()
+            || self.precision.is_some()
+            || self.radix.is_some()
+    }
+
     /// Whether an argument gives its width or precision.
     pub(super) fn reads_count(&self) -> bool {
         matches!(self.width, Some(Count::From(_))) || matches!(self.precision, Some(Count::From(_)))
@@ -145,7 +173,7 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
-        let method = self.method()?;
+        let (radix, method) = self.method()?;
 
         self.rest = self.rest.trim_start();
         if !self.eat("}") {
@@ -163,6 +191,7 @@ impl<'a> Reader<'a> {
             has_zero,
             width,
             precision,
+            radix,
             method,
         })
     }
@@ -221,22 +250,27 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn method(&mut self) -> Result<&'static str, Error> {
+    fn method(&mut self) -> Result<(Option<&'static str>, &'static str), Error> {
         let word = self.word();
-        Ok(match (word, self.eat("?")) {
+        let radix = match word {
+            "x" => "in_lower_hex",
+            "X" => "in_upper_hex",
+            _ => "",
+        };
+        let is_debug = self.eat("?");
+        let method = match (word, is_debug) {
             ("", false) => "display",
-            ("", true) => "debug",
+            ("" | "x" | "X", true) => "debug",
             ("b", false) => "binary",
             ("o", false) => "octal",
             ("x", false) => "lower_hex",
             ("X", false) => "upper_hex",
-            ("x", true) => "in_lower_hex().debug",
-            ("X", true) => "in_upper_hex().debug",
             ("e", false) => "lower_exp",
             ("E", false) => "upper_exp",
             ("p", false) => "pointer",
             _ => return Err(Error::MalformedFormat),
-        })
+        };
+        Ok(((is_debug && !radix.is_empty()).then_some(radix), method))
     }
 
     fn number(&mut self) -> Result<Option<u16>, Error> {

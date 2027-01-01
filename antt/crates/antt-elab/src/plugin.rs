@@ -1427,13 +1427,22 @@ pub(crate) fn in_a_stretch(stretches: &[Laid], at: Span) -> Option<(Handle, std:
     ))
 }
 
+/// The most spaces that stand before the stretches of one buffer, all together. Stretches can be many and each far to the right
+/// in one long line, so that the spaces are the square of the text.
+const MOST_PADDING: usize = 1 << 28;
+
 /// The buffer of `stretches` ([`Stretch`]), and where each lies in it. The first begins the buffer, after its column's spaces. `None`: the buffer
-/// would be too long for spans to say its places.
+/// would be too long for spans to say its places, or have more than [`MOST_PADDING`] spaces before its stretches.
 fn laid_out(stretches: &[Stretch]) -> Option<(String, Vec<Laid>)> {
     let (mut buffer, mut laid) = (String::new(), Vec::with_capacity(stretches.len()));
+    let mut padding = 0usize;
     for (k, s) in stretches.iter().enumerate() {
         if k > 0 {
             buffer.push('\n');
+        }
+        padding = padding.saturating_add(s.column as usize);
+        if padding > MOST_PADDING {
+            return None;
         }
         let room = buffer.len() + s.column as usize + s.bytes.len();
         if !Span::reaches(room) {
@@ -1664,7 +1673,7 @@ fn supply(
         }) => {
             let Some((buffer, stretches)) = laid_out(&stretches) else {
                 return Err(NotSupplied::NoModule(format!(
-                    "what its plug-in states as written comes to 2 GiB or more, laid out at its columns (a bug in the plug-in: {})",
+                    "what its plug-in states as written comes to 2 GiB or more, or has more than 256 MiB of spaces before its stretches, laid out at its columns (a bug in the plug-in, or a very long line: {})",
                     plugin.describe()
                 )));
             };

@@ -1,0 +1,104 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The `.idata` section that `imports::write` makes, as a function of the DLLs and of the section's address. The parts
+-- are those of "The .idata Section" of Microsoft's "PE Format" specification, and each is named beside it. A name is
+-- a list of its ASCII bytes, without a zero. An address is one in the image (an RVA).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌
+from native.List use length, replicate, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from Rattle.pe.specs use u16, u32, u64
+
+-- A DLL and the functions to import from it.
+pub record Dll : Type 0 where
+  pub name : List ℕ
+  pub functions : List (List ℕ)
+
+-- "Import Directory Table": "Name RVA" points at "an ASCII string that contains the name of the DLL", which ends in a
+-- zero.
+abbrev pub dll_name : Dll → List ℕ
+dll_name dll = dll.name ++ (0 ∷ [])
+
+abbrev pub dll_names : List Dll → List ℕ
+dll_names [] = []
+dll_names (dll ∷ dlls) = dll_name dll ++ dll_names dlls
+
+-- "Hint/Name Table": a hint of two bytes (0 here), the name and its zero, and "a trailing zero-pad byte" if one is
+-- needed "to align the next entry on an even boundary".
+abbrev pub hint_name : List ℕ → List ℕ
+hint_name function = u16 0 ++ function ++ (0 ∷ []) ++ replicate ((length function + 1) % 2) 0
+
+abbrev pub hint_names : List (List ℕ) → List ℕ
+hint_names [] = []
+hint_names (function ∷ functions) = hint_name function ++ hint_names functions
+
+abbrev pub all_hint_names : List Dll → List ℕ
+all_hint_names [] = []
+all_hint_names (dll ∷ dlls) = hint_names dll.functions ++ all_hint_names dlls
+
+-- "Import Lookup Table": for PE32+ an array of 64-bit numbers, one for each function, ended by a zero. Bit 63 is 0
+-- (import by name), and the number is the address of the function's hint/name entry. `at` is that of the first one.
+abbrev pub lookup_table : ℕ → List (List ℕ) → List ℕ
+lookup_table at [] = u64 0
+lookup_table at (function ∷ functions) = u64 at ++ lookup_table (at + length (hint_name function)) functions
+
+-- One table for each DLL, one after the other. The hint/name entries lie in the same order, from `at`.
+abbrev pub lookup_tables : ℕ → List Dll → List ℕ
+lookup_tables at [] = []
+lookup_tables at (dll ∷ dlls) =
+  lookup_table at dll.functions ++ lookup_tables (at + length (hint_names dll.functions)) dlls
+
+-- The bytes of one DLL's lookup table, which its address table has too, and of those of all DLLs.
+abbrev pub table_size : Dll → ℕ
+table_size dll = 8 * (length dll.functions + 1)
+
+abbrev pub thunk_bytes : List Dll → ℕ
+thunk_bytes [] = 0
+thunk_bytes (dll ∷ dlls) = table_size dll + thunk_bytes dlls
+
+-- "Import Directory Table": an entry of 20 bytes for each DLL, and a last one of zeros. An entry has the address of
+-- the lookup table, a time stamp and a forwarder chain (both 0: not bound), the address of the DLL's name, and that
+-- of the address table. The three addresses given are those of the first DLL.
+abbrev pub directory_bytes : List Dll → ℕ
+directory_bytes dlls = 20 * (length dlls + 1)
+
+abbrev pub import_directory : ℕ → ℕ → ℕ → List Dll → List ℕ
+import_directory lookup name address [] = replicate 20 0
+import_directory lookup name address (dll ∷ dlls) =
+  u32 lookup ++ u32 0 ++ u32 0 ++ u32 name ++ u32 address
+  ++ import_directory (lookup + table_size dll) (name + length (dll_name dll)) (address + table_size dll) dlls
+
+-- The section, at address `rva`: directory, lookup tables, address tables, hint/name entries, DLL names. "Import
+-- Address Table": before the image is bound, it is the same as the lookup table. A program that imports nothing has
+-- no section.
+abbrev pub idata : ℕ → List Dll → List ℕ
+idata rva [] = []
+idata rva (dll ∷ dlls) =
+  let all = dll ∷ dlls in
+  let lookups = rva + directory_bytes all in
+  let addresses = lookups + thunk_bytes all in
+  let hints = addresses + thunk_bytes all in
+  let names = hints + length (all_hint_names all) in
+  import_directory lookups names addresses all
+  ++ lookup_tables hints all
+  ++ lookup_tables hints all
+  ++ all_hint_names all
+  ++ dll_names all
+
+-- The size of the section (`imports::table_bytes`), which does not depend on its address.
+abbrev pub table_bytes : List Dll → ℕ
+table_bytes dlls = length (idata 0 dlls)
+
+-- Where the address tables begin in the section (`imports::address_tables`, whose second number is `thunk_bytes`).
+-- "Optional Header Data Directories": they are the IAT directory.
+abbrev pub address_tables_at : List Dll → ℕ
+address_tables_at dlls = directory_bytes dlls + thunk_bytes dlls
+
+-- Where the address table's entry for function number `function` of DLL number `dll` is, from the start of the
+-- address tables, and from the start of the section (`imports::address_offset`).
+abbrev pub slot : List Dll → ℕ → ℕ → ℕ
+slot dlls dll function = thunk_bytes (take dll dlls) + 8 * function
+
+abbrev pub address_offset : List Dll → ℕ → ℕ → ℕ
+address_offset dlls dll function = address_tables_at dlls + slot dlls dll function

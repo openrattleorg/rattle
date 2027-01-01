@@ -1,0 +1,166 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The process at the moment when its first thread is about to run the program's first instruction.
+-- `Documented` has what a page of Microsoft's says, and `Assumed` what no known page says.
+-- `docs/CLAIM.md` names the page for each field. What neither says is unknown.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from WinLoad.Bytes use Among, File, byteOf
+from WinLoad.Image use Image, Section, Slot, inTable, mayExecute, mayRead, mayWrite, sectionByte
+from WinLoad.Parse use Result, parse
+from std.Bool use Bool, false, true
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- Bytes and rights by address. A byte means something only where the memory may be read.
+pub record Memory : Type 0 where
+  pub byte : ℕ → ℕ
+  pub readable : ℕ → Bool
+  pub writable : ℕ → Bool
+  pub executable : ℕ → Bool
+
+pub record Process : Type 0 where
+  -- Where the image starts.
+  pub base : ℕ
+  -- The memory right after Windows has mapped the image, and at the first instruction. Between the
+  -- two, the loader and the start code of DLLs run in the process.
+  pub mapped : Memory
+  pub memory : Memory
+  -- The address of the function for each slot of the import address table.
+  pub target : Slot → ℕ
+  -- The committed part of the first thread's stack: from `stackLow` up to, not including, `stackTop`.
+  pub stackLow : ℕ
+  pub stackTop : ℕ
+  -- The registers of which something is known.
+  pub rip : ℕ
+  pub rsp : ℕ
+  pub direction : Bool
+  pub mxcsr : ℕ
+  pub x87Control : ℕ
+  -- The 64-bit number at gs:[0x10].
+  pub stackLimit : ℕ
+
+pub record Documented (file : File) (image : Image) (p : Process) : Type 0 where
+  -- A section has the file's bytes, and zeros behind them.
+  pub section_bytes : (s : Section)
+      → Among s image.sections
+      → (o : ℕ) → o < s.memory
+      → p.mapped.byte (p.base + (s.rva + o)) ≡ sectionByte file s o
+  -- What a flag allows may be done.
+  pub section_readable : (s : Section)
+      → Among s image.sections
+      → (o : ℕ) → o < s.memory
+      → mayRead s ≡ true
+      → p.mapped.readable (p.base + (s.rva + o)) ≡ true
+  pub section_writable : (s : Section)
+      → Among s image.sections
+      → (o : ℕ) → o < s.memory
+      → mayWrite s ≡ true
+      → p.mapped.writable (p.base + (s.rva + o)) ≡ true
+  pub section_executable : (s : Section)
+      → Among s image.sections
+      → (o : ℕ) → o < s.memory
+      → mayExecute s ≡ true
+      → p.mapped.executable (p.base + (s.rva + o)) ≡ true
+  pub starts_at_entry : p.rip ≡ p.base + image.entry
+  -- At least SizeOfStackCommit bytes of the stack are there.
+  pub stack_committed : p.stackLow + image.stackCommit ≤ p.stackTop
+  -- Bits 6 to 15: no denormals as zeros, all exceptions masked, round to nearest, no flush to zero.
+  pub mxcsr_control : p.mxcsr / 64 % 1024 ≡ 0x7E
+  -- Bits 0 to 12: all exceptions masked, double precision, round to nearest.
+  pub x87_control : p.x87Control % 8192 ≡ 0x27F
+
+-- `room` is how much of the committed stack the loader leaves free below `rsp`. No page has a
+-- number for it, so whoever uses the model has to name one.
+pub record Assumed (room : ℕ) (image : Image) (p : Process) : Type 0 where
+  -- ## Where things are
+  pub base_aligned : p.base % 65536 ≡ 0
+  pub base_positive : 0 < p.base
+  -- User space ends at 128 TiB.
+  pub image_below_top : p.base + image.size ≤ 0x800000000000
+  pub stack_below_top : p.stackTop ≤ 0x800000000000
+  pub stack_apart : (p.stackTop ≤ p.base) ⊎ (p.base + image.size ≤ p.stackLow)
+  -- ## Rights
+  -- What no flag allows may not be done.
+  pub not_writable : (s : Section)
+      → Among s image.sections
+      → (o : ℕ) → o < s.memory
+      → mayWrite s ≡ false
+      → p.mapped.writable (p.base + (s.rva + o)) ≡ false
+  pub not_executable : (s : Section)
+      → Among s image.sections
+      → (o : ℕ) → o < s.memory
+      → mayExecute s ≡ false
+      → p.mapped.executable (p.base + (s.rva + o)) ≡ false
+  pub headers_read_only : (a : ℕ)
+      → a < 4096
+      → (p.mapped.readable (p.base + a) ≡ true)
+        × (p.mapped.writable (p.base + a) ≡ false)
+        × (p.mapped.executable (p.base + a) ≡ false)
+  pub stack_usable : (a : ℕ)
+      → p.stackLow ≤ a
+      → a < p.stackTop
+      → (p.memory.readable a ≡ true) × (p.memory.writable a ≡ true)
+  -- ## What runs before the program: the loader and the start code of DLLs
+  -- It writes to no section but in the import address table.
+  pub sections_kept : (s : Section)
+      → Among s image.sections
+      → (o : ℕ) → o < s.memory
+      → inTable image (s.rva + o) ≡ false
+      → p.memory.byte (p.base + (s.rva + o)) ≡ p.mapped.byte (p.base + (s.rva + o))
+  -- It leaves the image's rights as they were.
+  pub rights_kept : (a : ℕ)
+      → a < image.size
+      → (p.memory.readable (p.base + a) ≡ p.mapped.readable (p.base + a))
+        × (p.memory.writable (p.base + a) ≡ p.mapped.writable (p.base + a))
+        × (p.memory.executable (p.base + a) ≡ p.mapped.executable (p.base + a))
+  -- The import address table is filled before the program starts.
+  pub slots_filled : (slot : Slot)
+      → Among slot image.slots
+      → (k : ℕ) → k < 8
+      → p.memory.byte (p.base + (slot.rva + k)) ≡ byteOf (p.target slot) k
+  -- The functions are not in the image, and their addresses are user addresses.
+  pub targets_outside : (slot : Slot)
+      → Among slot image.slots
+      → (p.target slot < p.base) ⊎ (p.base + image.size ≤ p.target slot)
+  pub targets_below_top : (slot : Slot) → Among slot image.slots → p.target slot < 0x800000000000
+  -- ## Registers
+  pub rsp_in_stack : (p.stackLow + room ≤ p.rsp) × (p.rsp ≤ p.stackTop)
+  -- A larger `room` than the file commits would leave no real start, and `WhenLoaded` empty.
+  pub room_committed : room ≤ image.stackCommit
+  -- gs:[0x10] has the lowest committed address of the stack.
+  pub stack_limit : p.stackLimit ≡ p.stackLow
+  pub direction_clear : p.direction ≡ false
+
+-- One more assumption without a page: `rsp` is as at the first instruction of a function that was
+-- called. It is not in `Assumed`, since our start code aligns `rsp` itself.
+abbrev pub EnteredAsFunction : Process → Type 0
+EnteredAsFunction p = p.rsp % 16 ≡ 8
+
+-- `P` holds of every process that `Documented` and `Assumed` allow for the file. That these cover
+-- the processes that Windows makes is the claim of `docs/CLAIM.md`, not a theorem.
+abbrev pub WhenLoaded : (room : ℕ) → File → (Process → Type 0) → Type 0
+WhenLoaded room file P =
+    (image : Image) (p : Process)
+    → parse file ≡ Result.accepted image
+    → Documented file image p
+    → Assumed room image p
+    → P p
+
+-- What may be done with a byte, besides reading it.
+pub record Rights : Type 0 where
+  pub may_write : Bool
+  pub may_execute : Bool
+
+-- One of the file's sections puts this byte at this address, outside the import address table.
+pub record HasByte (file : File) (image : Image) (p : Process) (address : ℕ) (rights : Rights)
+    (byte : ℕ) : Type 0 where
+  pub part : Section
+  pub offset : ℕ
+  pub is_listed : Among part image.sections
+  pub is_inside : offset < part.memory
+  pub is_outside_table : inTable image (part.rva + offset) ≡ false
+  pub is_at : p.base + (part.rva + offset) ≡ address
+  pub is_byte : sectionByte file part offset ≡ byte
+  pub is_readable : mayRead part ≡ true
+  pub has_rights : (mayWrite part ≡ rights.may_write) × (mayExecute part ≡ rights.may_execute)

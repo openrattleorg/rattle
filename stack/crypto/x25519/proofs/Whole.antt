@@ -1,0 +1,164 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The answers to the goals of `pick` and `x25519`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Whole ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.x25519.crate.needs as needs
+from Rattle.x25519.crate.proofs.Ladder use
+    Small, bit-of, loop-done, loop-turn, one-fits, one-value, result-is, small-clamp, small-of, swapped, top-bit, turn-is,
+    zero-fits, zero-value
+from Rattle.x25519.crate.proofs.Limbs use item
+from Rattle.x25519.crate.proofs.Mod use mul-in
+from Rattle.x25519.crate.proofs.Pow use pow-mod
+from Rattle.x25519.specs use
+    P, State, clampScalar, cswap, decodeLittleEndian, decodeScalar25519, decodeUCoordinate, encodeUCoordinate,
+    fmul, le_bytes, loop, result, start, value
+from native.Bits use
+    bit_and-le_right, bit_and-two-pow-sub-one, bit_and_comm, bit_xor-lt-two-pow, bit_xor-zero, bit_xor_cancel_left,
+    zero-bit_and
+from native.List use get_elem?, get_or, length, length-set, set
+from native.Nat use mod-eq_of_lt, mod-mod
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The mask
+
+pub pick-returns-clause-zero {𝓁} : needs.pick-returns-clause-zero-goal {𝓁}
+pick-returns-clause-zero known none =
+    let x = known.args.x in
+    let y = known.args.y in
+    let off : bit_and known.args.mask (bit_xor x y) ≡ 0 =
+      ap (λ m. bit_and m (bit_xor x y)) none ∙ zero-bit_and (bit_xor x y) in
+    ap (bit_xor x) off ∙ bit_xor-zero x
+
+pub pick-returns-clause-ones {𝓁} : needs.pick-returns-clause-ones-goal {𝓁}
+pick-returns-clause-ones known all =
+    let x = known.args.x in
+    let y = known.args.y in
+    let small : bit_xor x y < 2 ^ 64 =
+      bit_xor-lt-two-pow 64 x y (omega known.ranges.x) (omega known.ranges.y) in
+    let on : bit_and known.args.mask (bit_xor x y) ≡ bit_xor x y =
+      ap (λ m. bit_and m (bit_xor x y)) all ∙ bit_and_comm (2 ^ 64 - 1) (bit_xor x y)
+      ∙ bit_and-two-pow-sub-one 64 (bit_xor x y) ∙ mod-eq_of_lt small in
+    ap (bit_xor x) on ∙ bit_xor_cancel_left x y
+
+-- ---- The ladder
+
+pub x25519-loop-t-init {𝓁} : needs.x25519-loop-t-init-goal {𝓁}
+x25519-loop-t-init known =
+    let k = known.args.k.now in
+    let v0 = known.element-k.value in
+    let v1 = known.element-k-2.value in
+    let v2 = known.element-k-3.value in
+    let k1 = set k 0 (bit_and v0 248) in
+    let k2 = set k1 31 (bit_and v1 127) in
+    let n : length k ≡ 32 = known.ranges.k-length in
+    let n1 : length k1 ≡ 32 = length-set k 0 (bit_and v0 248) ∙ n in
+    let n2 : length k2 ≡ 32 = length-set k1 31 (bit_and v1 127) ∙ n1 in
+    let e0 : get_or k 0 0 ≡ v0 = item k 0 v0 (omega n) known.element-k.is in
+    let e1 : get_or k1 31 0 ≡ v1 = item k1 31 v1 (omega n1) known.element-k-2.is in
+    let e2 : get_or k2 31 0 ≡ v2 = item k2 31 v2 (omega n2) known.element-k-3.is in
+    let clamped : set k2 31 (bit_or v2 64) ≡ clampScalar k = rw (e0, e1, e2) refl in
+    let x1 = value known.from_bytes-x1.result % P in
+    let first : record { x_2 = value [ 1, 0, 0, 0, 0 ] % P; z_2 = value [ 0, 0, 0, 0, 0 ] % P; x_3 = x1;
+          z_3 = value [ 1, 0, 0, 0, 0 ] % P; swap = 0; }
+        ≡ start x1 =
+      λ i. record { x_2 = one-value i; z_2 = zero-value i; x_3 = x1; z_3 = one-value i; swap = 0; } in
+    (omega, clamped, one-fits, zero-fits, known.from_bytes-x1.ensures.fits, one-fits, omega,
+      ap (loop x1 (decodeLittleEndian (set k2 31 (bit_or v2 64))) 255) first)
+
+pub x25519-loop-t-preserved {𝓁} : needs.x25519-loop-t-preserved-goal {𝓁}
+x25519-loop-t-preserved known =
+    let inv = known.loop-t.invariant in
+    let args-k = known.args.k.now in
+    let k = set (set (set args-k 0 (bit_and known.element-k.value 248)) 31 (bit_and known.element-k-2.value 127)) 31
+      (bit_or known.element-k-3.value 64) in
+    let K = decodeLittleEndian k in
+    let x1 = value known.from_bytes-x1.result % P in
+    let t = known.t.result in
+    let v = known.element-k-4.value in
+    let bit = known.bit.result in
+    let sw = known.swap.result in
+    let old : State = record { x_2 = value known.loop-t.x2 % P; z_2 = value known.loop-t.z2 % P;
+      x_3 = value known.loop-t.x3 % P; z_3 = value known.loop-t.z3 % P; swap = known.loop-t.swap; } in
+    let n : length k ≡ 32 =
+      length-set _ 31 _ ∙ length-set _ 31 _ ∙ length-set args-k 0 _ ∙ known.ranges.k-length in
+    let bytes : Small args-k = small-of args-k (λ i x e. omega (known.ranges.k-items i x e)) in
+    let small : Small k = subst Small (sym inv.1) (small-clamp args-k bytes) in
+    let inside : t / 8 < 32 = omega (known.t.is, inv.0, known.loop-t-test.is) in
+    let at : get_or k (t / 8) 0 ≡ v = item k (t / 8) v (omega (n, inside)) known.element-k-4.is in
+    let low : bit ≡ v / 2 ^ (t % 8) % 2 = known.bit.is ∙ bit_and-two-pow-sub-one 1 (v / 2 ^ (t % 8)) in
+    let shift : t % 8 < 8 = omega in
+    let split : t ≡ 8 * (t / 8) + t % 8 = omega in
+    let kt : K / 2 ^ t % 2 ≡ bit =
+      bit-of k (t / 8) (t % 8) t small shift split ∙ ap (λ b. b / 2 ^ (t % 8) % 2) at ∙ sym low in
+    let one : bit < 2 = omega low in
+    let swap-before : known.loop-t.swap < 2 = omega inv.6 in
+    let swap-small : sw ≤ 1 =
+      let below : bit_xor known.loop-t.swap bit < 2 ^ 1 =
+        bit_xor-lt-two-pow 1 known.loop-t.swap bit (omega swap-before) (omega one) in
+      omega (known.swap.is, below) in
+    let a = known.cswap-a in
+    let c = known.cswap-c in
+    let X : cswap sw (value known.loop-t.x2 % P) (value known.loop-t.x3 % P)
+        ≡ (value a.result.0 % P, value a.result.1 % P) =
+      swapped sw _ _ _ _ swap-small
+        (λ z. let q = a.ensures.zero z in (ap (λ l. value l % P) q.0, ap (λ l. value l % P) q.1))
+        (λ o. let q = a.ensures.one o in (ap (λ l. value l % P) q.0, ap (λ l. value l % P) q.1)) in
+    let Z : cswap sw (value known.loop-t.z2 % P) (value known.loop-t.z3 % P)
+        ≡ (value c.result.0 % P, value c.result.1 % P) =
+      swapped sw _ _ _ _ swap-small
+        (λ z. let q = c.ensures.zero z in (ap (λ l. value l % P) q.0, ap (λ l. value l % P) q.1))
+        (λ o. let q = c.ensures.one o in (ap (λ l. value l % P) q.0, ap (λ l. value l % P) q.1)) in
+    let turned = turn-is x1 K t old bit sw _ _ _ kt (sym known.swap.is) X Z known.ladder_step-x2.ensures.values in
+    let count : known.loop-t.t ≡ suc t = omega (known.t.is, known.loop-t-test.is) in
+    let fits = known.ladder_step-x2.ensures.fits in
+    (omega (known.t.is, inv.0), inv.1, fits.0, fits.1, fits.2, fits.3, omega one,
+      ap (loop x1 K t) (sym turned) ∙ sym (loop-turn x1 K known.loop-t.t t old count) ∙ inv.7)
+
+pub x25519-returns {𝓁} : needs.x25519-returns-goal {𝓁}
+x25519-returns known =
+    let inv = known.loop-t.invariant in
+    let args-k = known.args.k.now in
+    let u = known.args.u.now in
+    let k = set (set (set args-k 0 (bit_and known.element-k.value 248)) 31 (bit_and known.element-k-2.value 127)) 31
+      (bit_or known.element-k-3.value 64) in
+    let K = decodeLittleEndian k in
+    let x1 = value known.from_bytes-x1.result % P in
+    let inverse : ℕ → ℕ = λ z. z ^ (P - 2) % P in
+    let old : State = record { x_2 = value known.loop-t.x2 % P; z_2 = value known.loop-t.z2 % P;
+      x_3 = value known.loop-t.x3 % P; z_3 = value known.loop-t.z3 % P; swap = known.loop-t.swap; } in
+    let none : known.loop-t.t ≡ 0 = omega known.loop-t-test.is in
+    let done : old ≡ loop x1 K 255 (start x1) = sym (loop-done x1 K known.loop-t.t old none) ∙ inv.7 in
+    let a = known.cswap-a-2 in
+    let c = known.cswap-c-2 in
+    let X : cswap old.swap old.x_2 old.x_3 ≡ (value a.result.0 % P, value a.result.1 % P) =
+      swapped known.loop-t.swap _ _ _ _ inv.6
+        (λ z. let q = a.ensures.zero z in (ap (λ l. value l % P) q.0, ap (λ l. value l % P) q.1))
+        (λ o. let q = a.ensures.one o in (ap (λ l. value l % P) q.0, ap (λ l. value l % P) q.1)) in
+    let Z : cswap old.swap old.z_2 old.z_3 ≡ (value c.result.0 % P, value c.result.1 % P) =
+      swapped known.loop-t.swap _ _ _ _ inv.6
+        (λ z. let q = c.ensures.zero z in (ap (λ l. value l % P) q.0, ap (λ l. value l % P) q.1))
+        (λ o. let q = c.ensures.one o in (ap (λ l. value l % P) q.0, ap (λ l. value l % P) q.1)) in
+    let za = value c.result.0 in
+    let inverted : value known.invert.result % P ≡ inverse (za % P) =
+      known.invert.ensures.value ∙ sym (pow-mod za P (P - 2)) in
+    let product : value known.mul.result % P ≡ fmul (value a.result.0 % P) (inverse (za % P)) =
+      mul-in (value known.mul.result) _ _ _ _ known.mul.ensures.value refl inverted in
+    let last : value known.mul.result % P ≡ result inverse old % P =
+      product ∙ sym (mod-mod _ P) ∙ ap (λ r. r % P) (sym (result-is inverse old _ _ X Z)) in
+    let n : length u ≡ 32 = known.ranges.u-length in
+    let bytes : Small u = small-of u (λ i x e. omega (known.ranges.u-items i x e)) in
+    let top = top-bit u 31 255 bytes n refl in
+    let point : x1 ≡ decodeUCoordinate u =
+      ap (λ v. v % P) (known.from_bytes-x1.ensures.value ∙ sym top) in
+    let scalar : K ≡ decodeScalar25519 args-k = ap decodeLittleEndian inv.1 in
+    known.to_bytes.ensures.value
+    ∙ ap (le_bytes 32) last
+    ∙ ap (λ s. le_bytes 32 (result inverse s % P)) done
+    ∙ ap (λ x. le_bytes 32 (result inverse (loop x K 255 (start x)) % P)) point
+    ∙ ap (λ e. le_bytes 32 (result inverse (loop (decodeUCoordinate u) e 255 (start (decodeUCoordinate u))) % P)) scalar

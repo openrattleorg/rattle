@@ -273,7 +273,11 @@ impl<'a> Demands<'a, '_, '_> {
         }
     }
 
-    fn promote(&mut self, found: &Found<'a>, out: Output, promoting: Promoting) -> Step<'a> {
+    fn promote(&mut self, found: &Found<'a>, mut out: Output, promoting: Promoting) -> Step<'a> {
+        // The last try may have lowered the function before a static of it failed. The next one gives
+        // the same ids to other statics.
+        self.loaded.forget_statics(&out.lowered);
+        out.lowered = Lowered::new();
         let own = (found.member.id, promoting);
         let frame = Frame::PromotedItem(self.scratch.promoting.replace(own));
         Step::Call(Task::Item(found.member.clone(), out), frame)
@@ -607,6 +611,9 @@ impl<'a> Demands<'a, '_, '_> {
         }
     }
 
+    /// Lowers the bodies of a checked item or value. The `begun` run holds the statics that are
+    /// left; they are computed here, and one whose item is not lowered yet demands it as a task.
+    /// A run that is already done, or a `begun` that failed, ends the bodies at once.
     fn lower_bodies(
         &mut self,
         purpose: Purpose<'a>,
@@ -629,6 +636,10 @@ impl<'a> Demands<'a, '_, '_> {
         self.compute_statics(lowering)
     }
 
+    /// Computes the statics of a lowering with [`Run::go_on`], which adds each to the output as
+    /// it is computed. One whose item must be lowered first gives a site: that item is demanded
+    /// as a task, and the run goes on when it comes back. When the run is done or fails, the
+    /// lowering ends.
     fn compute_statics(&mut self, mut lowering: Lowering<'a>) -> Step<'a> {
         let (scope, run, out) = (self.scope, &mut lowering.run, &mut lowering.out.lowered);
         let outcome = if scope.revealed.is_some() && !run.is_done() {
@@ -649,6 +660,8 @@ impl<'a> Demands<'a, '_, '_> {
         )
     }
 
+    /// Hands the lowering's run the item `id` it asked for, with what it lowered to, and computes
+    /// the rest of the statics. An item that failed ends the lowering.
     fn resume_run(&mut self, mut lowering: Lowering<'a>, id: ItemId, out: Output) -> Step<'a> {
         match lowering.run.end_loading(self.scratch, self.loaded, id, out) {
             Ok(()) => self.compute_statics(lowering),
@@ -656,6 +669,8 @@ impl<'a> Demands<'a, '_, '_> {
         }
     }
 
+    /// Ends a lowering with the run's `outcome`, giving its purpose, elaborated body and output
+    /// back to [`Self::end_bodies`].
     fn end_lowering(&mut self, lowering: Lowering<'a>, outcome: Result<(), Error>) -> Step<'a> {
         let Lowering {
             purpose,
@@ -666,6 +681,9 @@ impl<'a> Demands<'a, '_, '_> {
         self.end_bodies(purpose, elaborated, out, outcome)
     }
 
+    /// Ends the lowering of a body with its `outcome`. A value keeps its elaborated body in the
+    /// output as `valued`, and a failure is recorded at the value's own span; an item goes on to
+    /// [`Self::end_item`], with a failure placed at the item.
     fn end_bodies(
         &mut self,
         purpose: Purpose<'a>,
@@ -714,6 +732,9 @@ fn admit_and_begin(
     ))
 }
 
+/// Lowers the declarations of the items a revealed body's result shows to other functions, into
+/// the output, before the body is admitted. They are not in [`Elaborated::items`], so nothing
+/// else lowers them.
 fn lower_exported(
     scratch: &mut Scratch,
     tested: &mut Tested<'_>,
@@ -726,6 +747,8 @@ fn lower_exported(
     Ok(())
 }
 
+/// Begins lowering a body that needs no revealing. Returns `None` when the body hides types that
+/// must be revealed first, so the caller can reveal them and begin again.
 pub(super) fn begin_if_plain(
     scope: &Scope,
     scratch: &mut Scratch,
@@ -749,6 +772,10 @@ fn is_empty(lowered: &Lowered) -> bool {
         && lowered.generic_calls().is_empty()
 }
 
+/// Lowers the code of an admitted body into `out`, and collects the statics it leaves as the
+/// [`Run`] that computes them. When `computes` is set, a constant's value gets a static even
+/// when the body does no work. `first` and `first_function` mark where this body's declarations
+/// and functions start in `out`, which the run needs to tell them from other items'.
 fn begin(
     scratch: &mut Scratch,
     tested: &mut Tested<'_>,
@@ -777,6 +804,8 @@ fn begin(
     Ok(Run::new(id, statics, first, first_function))
 }
 
+/// Ends an item whose body was expanded and checked as a task. The failures found since `first`
+/// are noted as coming from this expansion, and the expansion is kept with the output.
 fn end_expansion<'a>(
     body: Arc<ExpandedBody>,
     id: ItemId,
@@ -787,6 +816,8 @@ fn end_expansion<'a>(
     Step::Done(note_body(out, first, &body))
 }
 
+/// Ends a member's task with its output. A failure is recorded in the output, with its spans
+/// counted from the member's written start, as a [`Failure`] holds them.
 fn ended<'a>(member: &Member, out: Output, outcome: Result<(), Failure>) -> Step<'a> {
     if let Err(failure) = outcome {
         return failed(out, failure.counted_from(member.span.start()));
@@ -794,6 +825,8 @@ fn ended<'a>(member: &Member, out: Output, outcome: Result<(), Failure>) -> Step
     Step::Done(out)
 }
 
+/// Finishes a value computation for `id`. Records a failure at `span` when
+/// `outcome` is an error, then ends the task with the output.
 fn computed<'a>(id: ItemId, span: Span, out: Output, outcome: Result<(), Error>) -> Step<'a> {
     if let Err(error) = outcome {
         return failed(out, Failure::new(id, span, error));
@@ -801,11 +834,14 @@ fn computed<'a>(id: ItemId, span: Span, out: Output, outcome: Result<(), Error>)
     Step::Done(out)
 }
 
+/// Records `failure` in `out` and ends the task with that output.
 fn failed<'a>(mut out: Output, failure: Failure) -> Step<'a> {
     out.failures.push(failure);
     Step::Done(out)
 }
 
+/// Starts checking an expanded member body as an item task.
+/// `origins` must come from expanding `member`.
 fn check_expanded<'a>(member: Member, origins: expansion::Origins, out: Output) -> Step<'a> {
     let frame = Frame::ExpandedItem(
         ExpandedBody::new(&member, origins),

@@ -1,0 +1,44 @@
+// Copyright 2026 Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A block that `Global` shrinks to no bytes is given back, even to an allocator that would give a block
+//! for an empty request.
+
+use std::alloc::{AllocError, Allocator, Global, Heap};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+fn real(size: usize) -> usize {
+    if size == 0 { 1 } else { size }
+}
+
+unsafe impl Allocator for Counting {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        LIVE.fetch_add(1, Relaxed);
+        Heap.allocate(real(size), align)
+    }
+
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        LIVE.fetch_add(1, Relaxed);
+        Heap.allocate_zeroed(real(size), align)
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        LIVE.fetch_sub(1, Relaxed);
+        unsafe { Heap.deallocate(block, real(size), align) }
+    }
+}
+
+fn main() -> u8 {
+    let start = LIVE.load(Relaxed);
+    let Ok(block) = Global.allocate(8, 8) else { return 1 };
+    let Ok(empty) = (unsafe { Global.reallocate(block, 8, 0, 8) }) else { return 2 };
+    unsafe { Global.deallocate(empty, 0, 8) };
+    if LIVE.load(Relaxed) != start { 3 } else { 42 }
+}

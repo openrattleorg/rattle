@@ -9,7 +9,7 @@
 
 use super::kit::{K, Kit, Numerals};
 use crate::int::Int;
-use crate::linear::{Constraint, Refutation};
+use crate::linear::{Block, Constraint, Refutation};
 use crate::tc::Tc;
 use antt_values::{Binder, ConId, Map, Node as Tn, Set, Tm};
 use std::collections::BTreeMap;
@@ -98,6 +98,22 @@ pub fn equal(tc: &mut Tc, kit: &mut Kit, exs: &Exs, a: Ex, b: Ex) -> Written {
     let says = w.types(&[Says { eq: true, a, b }])[0];
     let proof = w.same([a, b], 0, 1);
     w.written(Vec::new(), &[], says, proof)
+}
+
+/// A proof of ⊥ from facts (whether an equation, the sides, a factor) whose sum with these factors is absurd.
+pub fn added_up(tc: &mut Tc, kit: &mut Kit, exs: &Exs, all: &[(bool, Ex, Ex, i128)]) -> Written {
+    let facts = &Vec::from_iter(all.iter().map(|&(eq, a, b, _)| Says { eq, a, b }));
+    let clash = Vec::from_iter(all.iter().map(|it| Int::from(it.3)).enumerate());
+    let (given, claims, rows) = (all.len(), Vec::new(), &|k| vec![(k, Int::ONE)]);
+    let (vars, goal, blocks) = (&[][..], None, vec![Block { claims, clash }]);
+    let asked = Asked {
+        exs,
+        facts,
+        rows,
+        vars,
+        goal,
+    };
+    refutation(tc, kit, &asked, &Refutation { given, blocks })
 }
 
 /// What a refutation uses.

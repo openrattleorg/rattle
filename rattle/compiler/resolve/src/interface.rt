@@ -451,26 +451,38 @@ impl Interface {
         &self.indexed.names
     }
 
+    /// The library of items that this interface exposes.
     pub(crate) fn library(&self) -> &Arc<Library> {
         &self.indexed.library
     }
 
+    /// The needs of this interface's library, when they were computed.
+    ///
+    /// This is `None` when needs were not computed, such as for an interface read from a file or built without names before rebuilding.
     pub(crate) fn needs(&self) -> Option<&Needs> {
         self.indexed.needs.as_ref()
     }
 
+    /// The item listings used for lookups within this interface.
     pub(crate) fn index(&self) -> &Listings {
         &self.indexed.index
     }
 
+    /// Appends the impl item IDs whose home is `home` to `out`.
+    ///
+    /// Existing entries in `out` are kept.
     pub(crate) fn push_impls_at(&self, home: ItemId, out: &mut Vec<ItemId>) {
         self.indexed.impls_by_home.push_list(home, out);
     }
 
+    /// Whether this interface includes items from the crate named `krate`.
+    ///
+    /// This is `false` for an interface built without names, which keeps no crate list.
     pub(crate) fn has_items_of(&self, krate: &str) -> bool {
         has_name(&self.indexed.crates, krate)
     }
 
+    /// Returns the item for `id` from this interface's library, or `None` if it is not present.
     pub(crate) fn item(&self, id: ItemId) -> Option<&Item> {
         self.library().item(self.library().position_of(id)?)
     }
@@ -493,6 +505,9 @@ impl Interface {
 
 type List<T> = IdVec<(), T>;
 
+/// Returns the file checksum of the interface for `krate` in `interfaces`.
+///
+/// Returns `None` if no matching interface is present or the matching interface has no file checksum.
 fn checksum_among(interfaces: &[Interface], krate: &str) -> Option<u64> {
     for interface in interfaces {
         if interface.krate() == krate {
@@ -502,10 +517,14 @@ fn checksum_among(interfaces: &[Interface], krate: &str) -> Option<u64> {
     None
 }
 
+/// Returns the sort key for a binding, ordered by its name key and then by namespace.
 fn sort_key(binding: &Binding) -> (u64, u64) {
     (binding.key().to_bits(), binding.namespace.rank())
 }
 
+/// Returns the form of `item` that may be shown outside this crate.
+///
+/// It prunes hidden or non-public parts as needed, and for impls keeps only public members.
 pub(crate) fn public_part(items: &Items, item: &Item) -> Option<Item> {
     let mut shown = item.clone();
     match item.kind() {
@@ -587,6 +606,9 @@ fn push_header_mentions(item: &Item, ids: &mut Vec<ItemId>) {
     }
 }
 
+/// Appends item IDs named by `ty` in `table` to `ids`.
+///
+/// The type is walked in preorder, and both named items and bound trait heads are recorded. `ty` must belong to `table`.
 fn push_named(table: &Table, ty: Ty, ids: &mut Vec<ItemId>)
     requires { Has table.now ty }
 {
@@ -599,6 +621,9 @@ fn push_named(table: &Table, ty: Ty, ids: &mut Vec<ItemId>)
     }
 }
 
+/// Adds the item IDs named by heads in `table` to `ids`.
+///
+/// This scans the whole table and appends IDs from `Named`, `Impl`, and `Bound` heads without clearing `ids`.
 fn push_table(table: &Table, ids: &mut Vec<ItemId>) {
     for index in 0..table.len() {
         if let Head::Named(id) | Head::Impl(id) | Head::Bound { trait_id: id, .. } = table.head_at(
@@ -609,6 +634,10 @@ fn push_table(table: &Table, ids: &mut Vec<ItemId>) {
     }
 }
 
+/// Adds the item IDs that `item` mentions to `ids`.
+///
+/// This appends IDs from the item's type table and from kind-specific references such as a type's markers,
+/// a trait's members and parts, or an impl's members and namesakes. It does not clear `ids`.
 pub(crate) fn push_mentions(item: &Item, ids: &mut Vec<ItemId>) {
     push_table(item.own_table(), ids);
     match item.kind() {
@@ -645,6 +674,7 @@ pub(crate) fn push_mentions(item: &Item, ids: &mut Vec<ItemId>) {
     }
 }
 
+/// Reports whether `item` is the built-in shared or mutable slice type.
 fn is_slice(item: &Item) -> bool {
     matches!(
         item.lang(),
@@ -652,6 +682,8 @@ fn is_slice(item: &Item) -> bool {
     )
 }
 
+/// Reports whether two macro lists have the same item IDs in the same order and each macro's saved
+/// token bytes are equal. It ignores each macro's `writes`, `asks`, and `names`.
 fn are_same(these: &[(ItemId, SavedMacro)], those: &[(ItemId, SavedMacro)]) -> bool {
     these.len() == those.len()
         && these

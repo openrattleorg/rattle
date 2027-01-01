@@ -1,0 +1,411 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Follows the word through a body.
+
+use crate::known::{Effect, Known};
+use crate::reads::{Pointers, Reads};
+use base::ItemId;
+use mir::{Arm, ArmBuf, Body, BodyBuf, List, Local, Operand, Rvalue, Statement, Ty, Walk};
+use std::mem::replace;
+
+/// What is known of the word at a point of the body, from the least that can be to the most.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum State {
+    Unreached,
+    Clear,
+    MaybeSet,
+}
+
+fn join(a: State, b: State) -> State {
+    if a < b { b } else { a }
+}
+
+#[derive(Drop)]
+enum Inner<'a> {
+    Storage(Local, Ty),
+    Witness,
+    Block,
+    /// Its number.
+    Loop(usize),
+    /// The false arm, and the state that it starts in.
+    OnTrue(Operand, Body<'a>, State),
+    /// The true arm as written, and the state that it ends in.
+    OnFalse(Operand, BodyBuf, State),
+    Arm(Switch<'a>, List<'a, u128>),
+    Otherwise(Switch<'a>),
+}
+
+#[derive(Drop)]
+struct Switch<'a> {
+    test: Operand,
+    written: ArmBuf,
+    left: List<'a, Arm<'a>>,
+    otherwise: Body<'a>,
+    /// Where it starts, and where its arms so far end.
+    before: State,
+    after: State,
+}
+
+/// What following a body found.
+#[derive(Drop)]
+pub(crate) struct Followed {
+    /// Whether it may return with the word set.
+    pub may_set: bool,
+    /// The functions that this rests on not to set it.
+    pub rests_on: Vec<u32>,
+    /// The body, if it changed.
+    pub body: Option<BodyBuf>,
+}
+
+#[derive(Drop)]
+struct Flow<'a, 'k> {
+    known: &'k Known,
+    witnesses: &'k [Option<ItemId>],
+    pointers: &'k Pointers,
+    writes: bool,
+    walk: Walk<'a, (Inner<'a>, BodyBuf)>,
+    out: BodyBuf,
+    state: State,
+    reads: Reads,
+    /// What the jumps to each open block or loop bring.
+    targets: Vec<State>,
+    /// The state at the top of each loop, in written order.
+    tops: Vec<State>,
+    loops: usize,
+    may_set: bool,
+    rests_on: Vec<u32>,
+    is_changed: bool,
+    /// Whether it has a statement that this can't write.
+    gives_up: bool,
+}
+
+/// Goes through the body until the states at the tops of its loops hold.
+pub(crate) fn follow(
+    body: Body<'_>,
+    known: &Known,
+    witnesses: &[Option<ItemId>],
+    pointers: &Pointers,
+    writes: bool,
+) -> Followed {
+    let mut tops: Vec<State> = Vec::new();
+    'rounds: loop {
+        let before = tops.clone();
+        let mut flow = Flow {
+            known,
+            witnesses,
+            pointers,
+            writes,
+            walk: Walk::new(body.clone()),
+            out: BodyBuf::new(),
+            state: State::Clear,
+            reads: Reads::new(),
+            targets: Vec::new(),
+            tops,
+            loops: 0,
+            may_set: false,
+            rests_on: Vec::new(),
+            is_changed: false,
+            gives_up: false,
+        };
+        flow.run();
+        let Flow { out, tops: after, may_set, rests_on, is_changed, gives_up, .. } = flow;
+        if !is_raised(&before, &after) {
+            let body = if is_changed && !gives_up { Some(out) } else { None };
+            return Followed { may_set, rests_on, body };
+        }
+        tops = after;
+    }
+}
+
+/// A loop that is seen for the first time starts from what comes in from above, and counts if a jump raises it.
+fn is_raised(before: &[State], after: &[State]) -> bool {
+    let mut before = before.iter();
+    for now in after {
+        let old = match before.next() {
+            Some(it) => *it,
+            None => State::Unreached,
+        };
+        if old != *now && *now == State::MaybeSet {
+            return true;
+        }
+    }
+    false
+}
+
+impl<'a, 'k> Flow<'a, 'k> {
+    fn run(&mut self) {
+        'steps: loop {
+            if let Some(statement) = self.walk.next() {
+                self.statement(statement);
+            } else if let Some((inner, outer)) = self.walk.leave() {
+                self.close(inner, outer);
+            } else {
+                break 'steps;
+            }
+        }
+    }
+
+    fn write(&mut self, statement: &Statement<'_>) {
+        if self.writes {
+            self.out.push(statement);
+        }
+    }
+
+    fn statement(&mut self, statement: Statement<'a>) {
+        match statement {
+            Statement::Assign(target, rvalue) => self.assign(target, rvalue),
+            Statement::Call(target, callee, operands) => {
+                let (effect, rests_on) = self.known.effect(&callee, self.witnesses);
+                if effect == Effect::Reads && self.state != State::MaybeSet {
+                    self.give_zero(target, Ty::Bool);
+                    self.reads.is_test(target);
+                    return;
+                }
+                if let Some(position) = rests_on
+                    && self.state != State::Unreached
+                {
+                    self.rests_on.push(position);
+                }
+                self.write(&Statement::Call(target, callee, operands));
+                self.call(target, effect);
+            }
+            Statement::Store(place, value) => {
+                if self.is_pointer(place.pointer) {
+                    let is_zero = matches!(value, Operand::Constant(_, 0));
+                    self.set_state(if is_zero { State::Clear } else { State::MaybeSet });
+                    self.reads.clear();
+                }
+                self.write(&Statement::Store(place, value));
+            }
+            Statement::Cond(test, on_true, on_false) => {
+                let (yes, no) = match self.reads.means_set(test) {
+                    Some(true) => (self.if_set(), self.if_clear()),
+                    Some(false) => (self.if_clear(), self.if_set()),
+                    None => (self.state, self.state),
+                };
+                self.state = yes;
+                self.enter(on_true, Inner::OnTrue(test, on_false, no));
+            }
+            Statement::Switch(test, left, otherwise) => {
+                let switch = Switch {
+                    test,
+                    written: ArmBuf::new(),
+                    left,
+                    otherwise,
+                    before: self.state,
+                    after: State::Unreached,
+                };
+                self.next_arm(switch);
+            }
+            Statement::Block(body) => {
+                self.targets.push(State::Unreached);
+                self.enter(body, Inner::Block);
+            }
+            Statement::Loop(body) => {
+                let number = self.loops;
+                self.loops = number.saturating_add(1);
+                if number == self.tops.len() {
+                    self.tops.push(State::Unreached);
+                }
+                let top = match self.tops.get(number) {
+                    Some(it) => *it,
+                    None => State::MaybeSet,
+                };
+                self.state = join(self.state, top);
+                self.reads.clear();
+                self.targets.push(State::Unreached);
+                self.enter(body, Inner::Loop(number));
+            }
+            Statement::WithStorage(pointer, ty, body) => self.enter(body, Inner::Storage(pointer, ty)),
+            Statement::WithWitness(_, _, _, _, body) => {
+                self.writes = false;
+                self.gives_up = true;
+                self.enter(body, Inner::Witness);
+            }
+            Statement::Exit(depth) => {
+                let state = self.state;
+                if let Some(target) = self.targets.iter_mut().rev().nth(depth as usize) {
+                    *target = join(*target, state);
+                }
+                self.write(&Statement::Exit(depth));
+                self.state = State::Unreached;
+            }
+            Statement::Return(value) => {
+                if self.state == State::MaybeSet {
+                    self.may_set = true;
+                }
+                self.write(&Statement::Return(value));
+                self.state = State::Unreached;
+            }
+            Statement::Abort(kind) => {
+                self.write(&Statement::Abort(kind));
+                self.state = State::Unreached;
+            }
+            Statement::Unreachable => {
+                self.write(&Statement::Unreachable);
+                self.state = State::Unreached;
+            }
+            Statement::Label(number) => {
+                self.write(&Statement::Label(number));
+                self.state = State::MaybeSet;
+                self.reads.clear();
+            }
+            other => {
+                match &other {
+                    Statement::Vector(target, _) => self.reads.forget(*target),
+                    Statement::Bulk(target, _, _) => self.reads.forget(*target),
+                    Statement::ReadConstant(target, _, _, _) => self.reads.forget(*target),
+                    _ => {}
+                }
+                self.write(&other);
+            }
+        }
+    }
+
+    fn assign(&mut self, target: Local, rvalue: Rvalue<'a>) {
+        if let Rvalue::Load(place) = &rvalue
+            && place.projections.len() == 0
+            && self.is_only_pointer(place.pointer)
+        {
+            if self.state != State::MaybeSet && matches!(place.ty, Ty::Usize) {
+                self.give_zero(target, Ty::Usize);
+            } else {
+                self.write(&Statement::Assign(target, rvalue));
+            }
+            self.reads.is_word(target);
+            return;
+        }
+        self.reads.assign(target, &rvalue);
+        self.write(&Statement::Assign(target, rvalue));
+    }
+
+    fn give_zero(&mut self, target: Local, ty: Ty) {
+        self.is_changed = true;
+        self.write(&Statement::Assign(target, Rvalue::Operand(Operand::Constant(ty, 0))));
+    }
+
+    fn call(&mut self, target: Local, effect: Effect) {
+        match effect {
+            Effect::Keeps => self.reads.forget(target),
+            Effect::Reads => self.reads.is_test(target),
+            Effect::Clears => {
+                self.set_state(State::Clear);
+                self.reads.clear();
+            }
+            Effect::MaySet => {
+                self.set_state(State::MaybeSet);
+                self.reads.clear();
+            }
+            Effect::NeverReturns => {
+                self.state = State::Unreached;
+                self.reads.clear();
+            }
+        }
+    }
+
+    /// What can't be reached stays so.
+    fn set_state(&mut self, state: State) {
+        if self.state != State::Unreached {
+            self.state = state;
+        }
+    }
+
+    fn if_set(&self) -> State {
+        if self.state == State::MaybeSet { State::MaybeSet } else { State::Unreached }
+    }
+
+    fn if_clear(&self) -> State {
+        if self.state == State::Unreached { State::Unreached } else { State::Clear }
+    }
+
+    fn is_pointer(&self, operand: Operand) -> bool {
+        match operand {
+            Operand::Copy(local) => self.pointers.contains_key(&local),
+            _ => false,
+        }
+    }
+
+    fn is_only_pointer(&self, operand: Operand) -> bool {
+        match operand {
+            Operand::Copy(local) => matches!(self.pointers.get(&local), Some(true)),
+            _ => false,
+        }
+    }
+
+    fn enter(&mut self, body: Body<'a>, inner: Inner<'a>) {
+        let outer = replace(&mut self.out, BodyBuf::new());
+        self.walk.enter(body, (inner, outer));
+    }
+
+    fn next_arm(&mut self, mut switch: Switch<'a>) {
+        self.state = switch.before;
+        match switch.left.next() {
+            Some(arm) => self.enter(arm.body, Inner::Arm(switch, arm.keys)),
+            None => {
+                let last = switch.otherwise.clone();
+                self.enter(last, Inner::Otherwise(switch));
+            }
+        }
+    }
+
+    /// Writes the statement whose body has ended, or enters its next arm.
+    fn close(&mut self, inner: Inner<'a>, outer: BodyBuf) {
+        let mut written = replace(&mut self.out, outer);
+        let end = self.state;
+        self.reads.clear();
+        match inner {
+            Inner::Storage(pointer, ty) => {
+                if self.writes {
+                    self.out.push_storage(pointer, ty, &mut written);
+                }
+            }
+            Inner::Witness => {}
+            Inner::Block => {
+                self.state = join(end, self.leave_target());
+                if self.writes {
+                    self.out.push_block(&mut written);
+                }
+            }
+            Inner::Loop(number) => {
+                let back = self.leave_target();
+                if let Some(top) = self.tops.get_mut(number) {
+                    *top = join(*top, back);
+                }
+                if self.writes {
+                    self.out.push_loop(&mut written);
+                }
+            }
+            Inner::OnTrue(test, on_false, no) => {
+                self.state = no;
+                self.enter(on_false, Inner::OnFalse(test, written, end));
+            }
+            Inner::OnFalse(test, mut on_true, other) => {
+                self.state = join(end, other);
+                if self.writes {
+                    self.out.push_cond(test, &mut on_true, &mut written);
+                }
+            }
+            Inner::Arm(mut switch, keys) => {
+                switch.after = join(switch.after, end);
+                if self.writes {
+                    switch.written.push_arm(keys, &mut written);
+                }
+                self.next_arm(switch);
+            }
+            Inner::Otherwise(mut switch) => {
+                self.state = join(switch.after, end);
+                if self.writes {
+                    self.out.push_switch(switch.test, &mut switch.written, &mut written);
+                }
+            }
+        }
+    }
+
+    fn leave_target(&mut self) -> State {
+        match self.targets.pop() {
+            Some(state) => state,
+            None => State::MaybeSet,
+        }
+    }
+}

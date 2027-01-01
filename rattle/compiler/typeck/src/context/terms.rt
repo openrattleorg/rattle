@@ -279,6 +279,17 @@ impl Context<'_> {
         false
     }
 
+    /// The structs and enums among the types that have been made. One can be there twice.
+    pub(crate) fn named_types(&self) -> Vec<ItemId> {
+        let (table, mut found) = (self.inference.table(), Vec::new());
+        for index in 0..table.len() {
+            if let Head::Named(id) = table.head_at(Ty::from_index(index)) {
+                found.push(id);
+            }
+        }
+        found
+    }
+
     /// Whether any type that has been made is private to another module.
     pub(crate) fn any_is_private(&self) -> bool {
         // What an unknown stands for is an entry too, and most entries name what a recent one did.
@@ -378,6 +389,12 @@ impl Context<'_> {
 
     // Making
 
+    /// Makes a type with this head, these lifetimes and these children, and returns it. Any
+    /// item that the head names must be among the context's items, with at least the arguments
+    /// the head requires for it, and every child must already be known to the context. Fewer
+    /// children than the head minimally allows, as with `Head::Array` and its two children, is
+    /// a flaw and gives back an `Error` type. An `Error` has to be made with [`Self::leaf`],
+    /// so that `has_error` sees it.
     #[inline]
     pub(crate) fn make(&mut self, head: Head, lifetimes: &[Lifetime], children: &[Ty]) -> Ty
         requires { CanMake self.old head (length children.now) × HasTys self.old children.now }
@@ -413,6 +430,13 @@ impl Context<'_> {
         self.inference.make(counted, &[], arguments)
     }
 
+    /// Like [`Self::make`], but with the levels of the type being made: one for each further
+    /// level of the item `head` names, or the single level of a function pointer, whatever its
+    /// number of parameters. A `Tuple` holding a function's or method's arguments can carry
+    /// those levels too, though its head names no item, so a caller copying one must keep
+    /// them. The slice may be shorter, even empty; a level it leaves out is the bare level,
+    /// which can differ from an explicit `None`. If every level is the bare level, none is
+    /// stored and this is the same as [`Self::make`].
     pub(crate) fn make_with_levels(
         &mut self,
         head: Head,
@@ -427,6 +451,9 @@ impl Context<'_> {
             .make_with_levels(head, lifetimes, levels, children)
     }
 
+    /// Makes the tuple type of these fields, or `()` when there are none. A tuple with more
+    /// fields than one row holds the first row followed by a tuple of the rest, which
+    /// [`Self::tuple_rows`] walks.
     pub(crate) fn tuple(&mut self, fields: &[Ty]) -> Ty
         requires { HasTys self.old fields.now }
         ensures { Makes self.old self.new result }
@@ -434,6 +461,8 @@ impl Context<'_> {
         self.inference.tuple(fields)
     }
 
+    /// Walks the rows of a tuple type: the tuple itself, then the tuple holding its fields past
+    /// the first row, and so on. A tuple that fits in one row has only itself.
     pub(crate) fn tuple_rows(&self, ty: Ty) -> SmallVec<Ty>
         requires { HasTy self.now ty }
         ensures { HasTys self.now result }
@@ -441,6 +470,8 @@ impl Context<'_> {
         self.inference.tuple_rows(ty)
     }
 
+    /// Undoes [`Self::tuple`]: returns the tuple's fields as one flat list, across all of its
+    /// rows.
     pub(crate) fn tuple_fields(&self, ty: Ty) -> SmallVec<Ty>
         requires { HasTy self.now ty }
         ensures { HasTys self.now result }
@@ -448,6 +479,9 @@ impl Context<'_> {
         self.inference.tuple_fields(ty)
     }
 
+    /// Returns the type of a pointer to a function with this signature. A signature too long
+    /// for one row has its later parameters packed into a tuple; a type that is not a function
+    /// is returned unchanged.
     pub(crate) fn pointer_to(&mut self, signature: Ty) -> Ty
         requires { HasTy self.old signature }
         ensures { Makes self.old self.new result }
@@ -455,6 +489,8 @@ impl Context<'_> {
         self.inference.pointer_to(signature)
     }
 
+    /// A function pointer's result followed by its parameters as the source lists them,
+    /// unpacking the rest tuple of a long pointer.
     pub(crate) fn pointer_parts(&self, pointer: Ty) -> SmallVec<Ty>
         requires { HasTy self.now pointer }
         ensures { HasTys self.now result }
@@ -462,6 +498,9 @@ impl Context<'_> {
         self.inference.pointer_parts(pointer)
     }
 
+    /// The tuple that holds a long tuple's fields past its first row, or `None` when the tuple
+    /// fits in one row. In a `#[long_tuples]` impl the rest is a type parameter, which counts as
+    /// one more field; it is not itself a tuple, so this returns `None` for it.
     pub(crate) fn rest_of_tuple(&self, ty: Ty) -> Option<Ty>
         requires { HasTy self.now ty }
         ensures { IfSome result (HasTy self.now) }
@@ -469,6 +508,10 @@ impl Context<'_> {
         self.inference.rest_of_tuple(ty)
     }
 
+    /// Makes the type that is just this head, with no children: a scalar, a parameter, a number,
+    /// `Never` or `Error`. Scalars and `Error` are kept, so the same head gives the same type
+    /// back; a parameter is kept only when its index is the current length of the parameter
+    /// cache.
     #[inline]
     pub(crate) fn leaf(&mut self, head: Head) -> Ty
         requires { CanMake self.old head 0 }
@@ -477,6 +520,8 @@ impl Context<'_> {
         self.inference.leaf(head)
     }
 
+    /// Makes a reference to a value of type `pointee`, with this access and a lifetime left to
+    /// inference.
     #[inline]
     pub(crate) fn reference(&mut self, access: Access, pointee: Ty) -> Ty
         requires { HasTy self.old pointee }
@@ -485,6 +530,7 @@ impl Context<'_> {
         self.inference.reference(access, pointee)
     }
 
+    /// Makes a fresh inference unknown of the given kind.
     #[inline]
     pub(crate) fn fresh(&mut self, kind: UnknownKind) -> Ty
         ensures { Makes self.old self.new result }
@@ -492,6 +538,7 @@ impl Context<'_> {
         self.inference.fresh(kind)
     }
 
+    /// Makes one fresh inference unknown for each generic parameter of `item`.
     #[inline]
     pub(crate) fn fresh_arguments(&mut self, item: &Item) -> SmallVec<Ty>
         ensures {
@@ -503,6 +550,8 @@ impl Context<'_> {
         self.inference.fresh_arguments(item)
     }
 
+    /// Returns a copy of `ty` with its elided lifetimes bound, advancing `count` past the
+    /// lifetime indices it uses.
     #[inline]
     pub(crate) fn bind_elided(&mut self, ty: Ty, count: &mut u32) -> Ty
         requires { HasTy self.old ty }
@@ -513,6 +562,8 @@ impl Context<'_> {
 
     // Instantiating, which may leave new goals
 
+    /// Copies `declared` from `item`'s table, substituting `arguments` for its generic parameters
+    /// and erasing free lifetimes. Any goals the copy needs are added to this context.
     #[inline]
     pub(crate) fn instantiate(&mut self, item: &Item, declared: Ty, arguments: &[Ty]) -> Ty
         requires {
@@ -560,6 +611,10 @@ impl Context<'_> {
             .instantiate_counting(item, declared, arguments, &mut self.goals.added)
     }
 
+    /// Builds a generalized function type from `declared`, binding the function's own lifetimes
+    /// from `first_own` on except those named by trait bounds or those that appear in the result
+    /// but are not determined by parameters (a parameter projection such as `T::Of<'a>` does not
+    /// determine it), which stay inferred. Adds any goals it creates.
     #[inline]
     pub(crate) fn generalize(
         &mut self,
@@ -585,6 +640,7 @@ impl Context<'_> {
         )
     }
 
+    /// Adds goals for each bound required by `item`, instantiated with `arguments`.
     #[inline]
     pub(crate) fn require_bounds(&mut self, item: &Item, arguments: &[Ty])
         requires {
@@ -598,6 +654,8 @@ impl Context<'_> {
             .require_bounds(item, arguments, &mut self.goals.added);
     }
 
+    /// Like `require_bounds`, but only for parameter bounds from index `first` onward. Outlives
+    /// types are still instantiated regardless of `first`, and may add goals.
     #[inline]
     pub(crate) fn require_bounds_from(&mut self, item: &Item, first: usize, arguments: &[Ty])
         requires {
@@ -611,6 +669,8 @@ impl Context<'_> {
             .require_bounds_from(item, first, arguments, &mut self.goals.added);
     }
 
+    /// Instantiates each associated type of `item` that must outlive something so the borrow
+    /// checker can read its value.
     #[inline]
     pub(crate) fn require_outliving_types(&mut self, item: &Item, arguments: &[Ty])
         requires {
@@ -624,6 +684,9 @@ impl Context<'_> {
             .require_outliving_types(item, arguments, &mut self.goals.added);
     }
 
+    /// Reports whether `ty` is too large to infer under the current limits. Marks inference as
+    /// giving up when it is. A `false` result does not guarantee the type is within the limit when
+    /// it still contains unknowns.
     pub(crate) fn is_too_large_to_infer(&mut self, ty: Ty) -> bool
         requires { HasTy self.old ty }
         ensures { self.new ≡ self.old }
@@ -632,6 +695,10 @@ impl Context<'_> {
         self.inference.is_too_large_to_infer(ty, limits)
     }
 
+    /// Reports whether any type in the table is too large to infer under the current limits.
+    /// When `with_witnesses` is true, impl and rule witnesses are included. Marks inference as
+    /// giving up when one is found. A `false` result does not guarantee every type stays within
+    /// the limit when unknowns remain unresolved.
     pub(crate) fn any_is_too_large_to_infer(&mut self, with_witnesses: bool) -> bool
         ensures { self.new ≡ self.old }
     {
@@ -642,6 +709,8 @@ impl Context<'_> {
 
     // Setting unknowns
 
+    /// Makes two types equal by setting their unknowns. Returns whether it could. Some unknowns
+    /// may have been set even when it returns false.
     #[inline]
     pub(crate) fn unify(&mut self, left: Ty, right: Ty) -> bool
         requires { HasTy self.old left × HasTy self.old right }
@@ -650,16 +719,22 @@ impl Context<'_> {
         self.inference.unify(left, right)
     }
 
+    /// How many changes are recorded so far, which `change` accepts as an index.
     #[inline]
     pub(crate) fn change_count(&self) -> usize {
         self.inference.change_count()
     }
 
+    /// The unknown that was set at `index`, and one it may have limited to numbers, if any.
+    /// It may also name unknowns that didn't change. Only a `rewind` takes changes back, and
+    /// then only its own.
     #[inline]
     pub(crate) fn change(&self, index: usize) -> Option<(u32, Option<u32>)> {
         self.inference.change(index)
     }
 
+    /// Points each unknown straight at its type. No checkpoint made before this may be used
+    /// afterwards.
     pub(crate) fn shorten_chains(&mut self)
         ensures { self.new ≡ self.old }
     {

@@ -1,12 +1,18 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(unix)]
 use std::fs;
+use std::io::{ErrorKind, Write};
+#[cfg(unix)]
 use std::path::PathBuf;
 
-use crate::lex;
+use crate::lex::{self, Token};
 use crate::parse;
-use crate::run::{self, Options};
+use crate::run;
+#[cfg(unix)]
+use crate::run::Options;
+use crate::value::Value;
 use crate::write::{self, Written};
 
 /// The module for `header`, whose text needs no preprocessor.
@@ -53,6 +59,25 @@ fn options(folder: &PathBuf, header: &str, compiler: &[&str]) -> Options {
 }
 
 #[test]
+fn line_tokens_preserves_spelling_and_order() {
+    assert_eq!(
+        lex::line_tokens(" \tint count = 12;"),
+        vec![
+            Token::Word("int".to_string()),
+            Token::Word("count".to_string()),
+            Token::Sign("="),
+            Token::Number("12".to_string()),
+            Token::Sign(";"),
+        ],
+    );
+    // The hex exponent sign is part of the number even without spaces.
+    assert_eq!(
+        lex::line_tokens("0x1p-2<=.5"),
+        vec![Token::Number("0x1p-2".to_string()), Token::Sign("<="), Token::Number(".5".to_string())],
+    );
+}
+
+#[test]
 fn numbers_in_any_spelling_get_their_type() {
     has("long unsigned int a(short, signed char, char);", "pub fn a(arg1: c_short, arg2: c_schar, arg3: c_char) -> c_ulong;");
     has("unsigned b(long long int x, unsigned long long);", "pub fn b(x: c_longlong, arg2: c_ulonglong) -> c_uint;");
@@ -77,6 +102,24 @@ fn a_pointer_to_a_function_may_be_null() {
     has(header, "pub fn set(next: Option<extern \"C\" fn(c_int)>, by: compare) -> Option<extern \"C\" fn(c_int)>;");
     // Its arguments can't be said, so it is an address.
     has("void on(int (*print)(const char *, ...));", "pub fn on(print: *const c_void);");
+}
+
+#[test]
+fn a_block_is_an_address() {
+    // As in Apple's glob.h: the block in the struct used to take `find` with it.
+    let header = "typedef struct { int (^on_block)(const char *, int); const int *(^last)(void); } found;
+int find(const char *, found *);
+int find_with(const char *, int (^by)(const char *, ...), found *);
+typedef void (^handler)(int token);
+const char *watch(handler, void (^const *all)(void));";
+    let written = module(header);
+    assert!(written.left_out.is_empty(), "{:?}", written.left_out);
+    has(header, "pub on_block: *mut c_void,");
+    has(header, "pub last: *mut c_void,");
+    has(header, "pub fn find(arg1: *const c_char, arg2: *mut found) -> c_int;");
+    has(header, "pub fn find_with(arg1: *const c_char, by: *mut c_void, arg3: *mut found) -> c_int;");
+    has(header, "pub type handler = *mut c_void;");
+    has(header, "pub fn watch(arg1: handler, all: *const *mut c_void) -> *const c_char;");
 }
 
 #[test]
@@ -164,6 +207,30 @@ fn macros_are_constants_with_cs_type_and_value() {
     has(header, "pub const TENTH: c_double = 1.0e-1;");
     let none = rattle("#define A\n#define B int\n#define C(x) 1\n#define D D\n#define E (1 / 0)\n#define F C(2)\n#define G 1\n#undef G\n#define H 1.0L\nint i(void);");
     assert!(!none.contains("pub const"), "{none}");
+}
+
+#[test]
+fn literal_chooses_a_signed_type_for_decimal_integers() {
+    for (text, number, long) in [
+        ("42", 42, false),
+        ("2147483647", 2147483647, false),
+        ("2147483648", 2147483648, true),
+    ] {
+        assert_eq!(Value::literal(text), Some(Value { number, unsigned: false, long }), "{text}");
+    }
+    assert_eq!(Value::literal("9223372036854775808"), None);
+}
+
+#[test]
+fn negated_keeps_the_type_and_follows_its_bounds() {
+    assert_eq!(
+        Value::int(7).negated(),
+        Some(Value { number: -7, unsigned: false, long: false }),
+    );
+    assert_eq!(Value::int(i128::from(i32::MIN)).negated(), None);
+
+    let one = Value { number: 1, unsigned: true, long: false };
+    assert_eq!(one.negated(), Some(Value { number: i128::from(u32::MAX), ..one }));
 }
 
 #[test]
@@ -260,7 +327,10 @@ enum order last(void);
 #[test]
 fn the_c_compiler_agrees_with_every_layout_and_constant() {
     let folder = folder("agrees");
-    let written = run::generate(&options(&folder, SAMPLE, &[])).unwrap();
+    // What a file that is only included declares is not written. This one would be left out with a
+    // reason, so that writing it shows with any compiler, whatever its own headers declare.
+    fs::write(folder.join("theirs.h"), "int theirs(int, ...);\n").unwrap();
+    let written = run::generate(&options(&folder, &format!("#include \"theirs.h\"\n{SAMPLE}"), &[])).unwrap();
     assert!(written.left_out.is_empty(), "{:?}", written.left_out);
     for needed in ["sizeof(struct shape) == ", "offsetof(struct shape, extra) == ", "(SCALE) == 8", "LAST == 9,", "sizeof(GREETING) == 6"] {
         assert!(written.check.contains(needed), "{needed} in {}", written.check);
@@ -305,4 +375,127 @@ fn a_header_of_includes_alone_asks_for_the_files_that_declare() {
     options.allowlist = vec!["other.h".to_string()];
     assert!(run::generate(&options).is_err());
     fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Runs `work` and fails the test if it takes more than ten seconds, as a loop would.
+fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.recv_timeout(std::time::Duration::from_secs(10)).expect("it went on for ten seconds")
+}
+
+#[test]
+fn a_typedef_written_again_for_the_type_it_is_does_not_loop() {
+    // C11 allows each of these, and each is what `resolve` and `layout` once went round for ever on.
+    for header in [
+        "typedef int A; typedef A A; void f(A x);",
+        "typedef int A; typedef A B; typedef B A; struct s { A x; }; void f(struct s *p, B b);",
+    ] {
+        let text = within(move || rattle(header));
+        assert!(text.contains("pub type A = c_int;"), "{text}");
+    }
+    has("typedef int A; typedef A B; typedef B A; struct s { A x; }; void f(struct s *p, B b);", "pub fn f(p: *mut s, b: B);");
+}
+
+#[test]
+fn a_typedef_written_again_to_name_itself_does_not_loop() {
+    // C refuses each of these, but only when the check runs, after the module is written.
+    for header in [
+        "typedef int A; typedef A *A; void f(void (*p)(A));",
+        "typedef int A; typedef A A[2]; void f(A *p);",
+        "typedef int A; typedef A B; typedef B *A; void f(void (*p)(A));",
+        "typedef int A; struct s { A x; }; typedef struct s A; void f(A x);",
+    ] {
+        let text = within(move || rattle(header));
+        assert!(text.contains("pub fn f("), "{header}: {text}");
+    }
+}
+
+#[test]
+fn a_struct_that_holds_itself_is_opaque() {
+    // The preprocessor does not check this, so the layout used to recurse until the stack was gone.
+    // The tags are looked at first, as no layout is needed to see it.
+    for (header, held) in [
+        ("struct a { struct a x; }; void f(struct a *p);", 0),
+        ("struct a { struct a x[2]; }; void f(struct a *p);", 0),
+        ("struct a { struct b x; }; struct b { struct a y; }; void f(struct a *p);", 1),
+    ] {
+        let parsed = parse::read(&lex::read(&format!("# 1 \"a.h\"\n{header}\n")));
+        assert!(matches!(parsed.tags[held].body, parse::Body::Refused(_)), "{header}: {:?}", parsed.tags[held].body);
+        let text = within(move || rattle(header));
+        assert!(text.contains("_private: [u8; 0]"), "{text}");
+        assert!(text.contains("pub fn f(p: *mut a);"), "{text}");
+    }
+}
+
+#[test]
+fn structs_inside_structs_without_end_are_refused_not_walked() {
+    // A chain of 100000 structs, each holding the one before, is valid C. It is walked by recursion.
+    let mut header = "struct s0 { int x; };\n".to_string();
+    for at in 1..100_000 {
+        header.push_str(&format!("struct s{at} {{ struct s{} x; }};\n", at - 1));
+    }
+    header.push_str("void f(struct s99999 *p);\n");
+    let text = within(move || rattle(&header));
+    assert!(text.contains("pub fn f(p: *mut s99999);"), "{text}");
+}
+
+#[test]
+fn a_type_of_a_million_pointers_is_refused_not_walked() {
+    // The first of each is the smallest that is refused; the others are what a stack could not hold.
+    for header in [
+        format!("void f(char {}p);", "*".repeat(101)),
+        format!("void f(char (*p){});", "[1]".repeat(101)),
+        format!("struct s {{ char x{}; }}; void g(struct s *p);", "[1]".repeat(101)),
+        format!("void f(char {}p);", "*".repeat(300_000)),
+        format!("void f(char (*p){});", "[1]".repeat(300_000)),
+        format!("struct s {{ char x{}; }}; void g(struct s *p);", "[1]".repeat(300_000)),
+    ] {
+        let written = within(move || module(&header));
+        assert!(written.left_out.iter().any(|(_, reason)| reason.contains("more")), "{:?}", written.left_out);
+    }
+}
+
+#[test]
+fn a_hundred_thousand_structs_that_point_to_each_other_are_written() {
+    // Each type needs the next, so writing the first walks all of them.
+    let mut header: String = (0..100_000).map(|at| format!("struct s{at} {{ struct s{} *next; }};\n", at + 1)).collect();
+    header.push_str("struct s100000 { int x; };\nvoid f(struct s0 *p);\n");
+    let text = rattle(&header);
+    assert!(text.contains("pub fn f(p: *mut s0);"), "{}", &text[..200]);
+}
+
+/// A reader that goes, or a disk that is full, once it has `left` more bytes. With `late` it only says so at the flush.
+struct Ends {
+    left: usize,
+    late: bool,
+    kind: ErrorKind,
+}
+
+impl Write for Ends {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let taken = bytes.len().min(self.left);
+        self.left -= taken;
+        if taken > 0 || self.late { Ok(if self.late { bytes.len() } else { taken }) } else { Err(self.kind.into()) }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.late { Err(self.kind.into()) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn only_a_reader_that_has_gone_is_no_error() {
+    let mut out = Vec::new();
+    run::print("two\nlines\n", &mut out).unwrap();
+    assert_eq!(out, b"two\nlines\n");
+    for left in 0..10 {
+        for late in [false, true] {
+            assert_eq!(run::print("two\nlines\n", &mut Ends { left, late, kind: ErrorKind::BrokenPipe }), Ok(()), "gone after {left} bytes");
+            let full = run::print("two\nlines\n", &mut Ends { left, late, kind: ErrorKind::StorageFull }).unwrap_err();
+            assert!(full.starts_with("can't write to standard output: "), "full after {left} bytes: {full}");
+        }
+    }
 }

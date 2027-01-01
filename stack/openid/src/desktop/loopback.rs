@@ -19,11 +19,18 @@ pub(super) fn connection_time() -> Duration {
 }
 
 pub(super) fn open(ipv4: Option<SocketAddr>) -> Result<TcpListener, Error> {
+    #[cfg(windows)]
+    let bound = {
+        use foreign::loopback::listen_exclusive;
+        let address = ipv4.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+        listen_exclusive(address).or_else(|_| listen_exclusive(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0))))
+    };
+    #[cfg(not(windows))]
     let bound = match ipv4 {
         Some(address) => TcpListener::bind(address),
         None => TcpListener::bind("127.0.0.1:0"),
-    };
-    let listener = bound.or_else(|_| TcpListener::bind("[::1]:0")).map_err(loopback_error)?;
+    }.or_else(|_| TcpListener::bind("[::1]:0"));
+    let listener = bound.map_err(loopback_error)?;
     listener.set_nonblocking(true).map_err(loopback_error)?;
     Ok(listener)
 }

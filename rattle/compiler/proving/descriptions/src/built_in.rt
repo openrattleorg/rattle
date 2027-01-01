@@ -1,13 +1,14 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The witnesses that the language gives. A function pointer's members leave out when its call ends.
+//! The witnesses that the language gives. A function pointer's call has the pointer's effects.
 
 use crate::Error;
-use crate::terms::word;
-use crate::traits::{LAST_MEMBER, unsaid_endings};
+use crate::terms::{lambdas, word};
+use crate::traits::LAST_MEMBER;
 use crate::values::{Arguments, Node, Value, Values};
 use crate::writing::{Draft, Wanted, description, descriptions, draft, draft_list, members};
+use antt::Term;
 use base::ItemId;
 use types::{Access, Head, HeadRef, LangItem, TraitRef};
 
@@ -33,9 +34,22 @@ impl<'a> Values<'a> {
                 ));
             }
             Some(lang @ (LangItem::Fn | LangItem::FnMut | LangItem::FnOnce)) => {
-                for (name, ending) in unsaid_endings(of) {
-                    members.push((name, draft(ending)));
-                }
+                // As in statements' draft_pointer_as_closure. Calling through the
+                // trait promises no termination and keeps the pointer's effects.
+                let first = of.methods().first().copied();
+                let method = first.ok_or(Error::NotDescribedYet)?.item().name();
+                let mark = match lang {
+                    LangItem::Fn => Term::project(Term::Innermost(0), "now"),
+                    LangItem::FnMut => Term::project(Term::Innermost(0), "old"),
+                    _ => Term::Innermost(0),
+                };
+                let never = lambdas(&["_", "_", "_"], word("Never"));
+                let allows = self.draft_contract(subject).project("allows").apply(mark);
+                members.push((format!("{method}-total_if"), draft(never)));
+                members.push((
+                    format!("{method}-allows"),
+                    allows.lambda("receiver").lambda("_"),
+                ));
 
                 let post = self.draft_contract(subject).project("post");
                 members.push((
@@ -65,6 +79,18 @@ impl<'a> Values<'a> {
         arguments: &Arguments<'a>,
     ) -> Option<(ItemId, Vec<Value<'a>>)> {
         let ty = self.node(subject);
+        if matches!(of.item().lang(), Some(LangItem::Fn | LangItem::FnMut | LangItem::FnOnce))
+            && let Node::Pointer(_, _, signature) = ty
+        {
+            // lower names the impl by the trait and arity. Its first type
+            // argument is the result, followed by one per parameter.
+            let id = signature
+                .values
+                .iter()
+                .skip(1)
+                .fold(of.id().child("{pointer}"), |id, _| id.child("_"));
+            return Some((id, signature.values));
+        }
         match ty.spelled_out() {
             Some((head, inner)) if !self.is_by_copy(arguments) => of.library_impl(
                 &arguments.values,

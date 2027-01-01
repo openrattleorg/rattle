@@ -1,0 +1,56 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+/// The sizes of one convolution, in the order of `Conv2dShape::new`.
+#[derive(Clone, Copy)]
+pub struct ConvCase {
+    pub input: [usize; 4],
+    pub filter: [usize; 4],
+    pub pad: [usize; 2],
+    pub stride: [usize; 2],
+    pub dilation: [usize; 2],
+}
+
+// Enumerate only origins where the last filter tap fits. This does not use the checked output shape.
+/// Where the filter can start along one axis, counted from the first padded place.
+fn starts(input: usize, filter: usize, pad: usize, stride: usize, dilation: usize) -> Vec<usize> {
+    let end = input + pad + pad;
+    (0..end).step_by(stride).take_while(|&start: &usize| start + (filter - 1) * dilation < end).collect()
+}
+
+/// The convolution by its definition: the output's height and width, and its values.
+pub fn convolve(case: ConvCase, input: &[f32], filter: &[f32]) -> ([usize; 2], Vec<f64>) {
+    let [n, channels, h, w] = case.input;
+    let [filters, _, r, s] = case.filter;
+    let [ph, pw] = case.pad;
+    let [dy, dx] = case.dilation;
+    let ys = starts(h, r, ph, case.stride[0], dy);
+    let xs = starts(w, s, pw, case.stride[1], dx);
+    let mut output = Vec::new();
+    for batch in 0..n {
+        for k in 0..filters {
+            for &y in &ys {
+                for &x in &xs {
+                    let mut sum = 0.0;
+                    for c in 0..channels {
+                        for fy in 0..r {
+                            for fx in 0..s {
+                                let iy = y + dy * fy;
+                                let ix = x + dx * fx;
+                                if iy >= ph && iy - ph < h && ix >= pw && ix - pw < w {
+                                    let image = ((batch * channels + c) * h + iy - ph) * w + ix - pw;
+                                    let weight = ((k * channels + c) * r + fy) * s + fx;
+                                    sum += f64::from(input[image]) * f64::from(filter[weight]);
+                                }
+                            }
+                        }
+                    }
+                    output.push(sum);
+                }
+            }
+        }
+    }
+    ([ys.len(), xs.len()], output)
+}

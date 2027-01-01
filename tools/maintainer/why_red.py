@@ -8,6 +8,10 @@
 land-pr.sh ends a refused landing with this line, and land-queue.py hands it on, so a pull request never waits for a
 reason that only the log of a check holds (MISTAKES: a-landing-was-refused-without-the-reason).
 """
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import json
 import subprocess
 import sys

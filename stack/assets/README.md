@@ -54,7 +54,7 @@ With `--minify-css` (`build_with(.., Options { minify_css: true })`, which `app 
 
 A sheet with a string cut by a newline or a broken `url(` is left as it is: its error recovery is not worth the risk. Values are not rewritten (`0px` stays `0px`, `#ffffff` stays `#ffffff`): that would need to know each property.
 
-`test.py` checks the promise in Chrome: a sheet of awkward cases and the site's own `site/style.css` (8802 to 6954 bytes) read into the same rules, compared by `cssText`, minified or not.
+`test.py` checks the promise in Chrome: a sheet of awkward cases and the one in `ui-web/examples/profile.html` read into the same rules, compared by `cssText`, minified or not.
 
 ## Minifying scripts
 
@@ -70,7 +70,7 @@ Whether a `/` divides or starts a regular expression is read from the token befo
 
 Names are not shortened and nothing is rewritten: that needs scopes, and is a job for a later step.
 
-`test.py` checks the promise with acorn, the parser inside Node: every script of this repository (27) and a script of awkward cases minify to the same syntax trees, and the awkward one prints the same when it runs. The site's modules run minified in Chrome. Once, by hand, the 1,075 scripts that ship with Node's global packages (npm, TypeScript, Prettier, ESLint and others, 6.0 MB) gave the same syntax trees too, at 3.7 MB, and none was left as it was for want of certainty.
+`test.py` checks the promise with acorn, the parser inside Node: every script of this repository outside its `third_party` folders, and a script of awkward cases minify to the same syntax trees, and the awkward one prints the same when it runs. The site's modules run minified in Chrome. Once, by hand, the 1,075 scripts that ship with Node's global packages (npm, TypeScript, Prettier, ESLint and others, 6.0 MB) gave the same syntax trees too, at 3.7 MB, and none was left as it was for want of certainty.
 
 ## Pictures at several widths
 
@@ -102,7 +102,7 @@ Nothing is written when any of these holds:
 
 - A sheet names a file of the folder that is not there (`Missing`), or one above the folder (`Outside`), or has a `%` without two hex digits (`BadReference`). A broken link is found at build time, not by a visitor.
 - Sheets that name each other in a circle, a sheet that names itself included (`Circle`): no order of hashing exists.
-- A name that needs escaping in a URL (`BadPath`: anything but letters, digits and `-._~`), and a folder reached through a link (`LinkedFolder`), which could lead in a circle.
+- A name that needs escaping in a URL (`BadPath`: anything but letters, digits and `-._~`), a folder reached through a link (`LinkedFolder`), which could lead in a circle, and a link to a file (`LinkedFile`), which could put a file of yours on the site.
 - An output folder that is the source folder, or inside it, or holds it (`Overlap`).
 - With `image_widths`, a PNG or JPEG that is damaged (`Image`), and a file whose name a copy would take (`Clash`: `photo.480w.jpg` beside `photo.jpg` when 480 is asked for).
 

@@ -1,6 +1,6 @@
 # middleware
 
-Layers around [`server`](../server/README.md) handlers: CORS, gzip, a rate limit and protection against cross-site request forgery. Issue: [#276](https://github.com/openrattleorg/rattle/issues/276).
+Layers around [`server`](../server/README.md) handlers: CORS, gzip, a rate limit, protection against cross-site request forgery and security headers. Issue: [#276](https://github.com/openrattleorg/rattle/issues/276).
 
 ## What a middleware is
 
@@ -63,7 +63,7 @@ let router = Stack::new().layer(limit).router(router);   // 100 a minute for eac
 | A rate that cannot work | Refused by `build`: no requests, no time, no burst, no table, more than one request a nanosecond, an exempt path without a leading `/` |
 | The sums | Steps of `1 / requests` of a nanosecond in `u128`, so `per / requests` is exact: no floating point, no drift; the largest `Duration` does not overflow |
 
-The count is in memory, in one process: with several copies of the server each has its own, so the limit is `requests` times the copies. Use the layer with `Stack::router`, so that probes of paths that do not exist are counted too. Tests: `src/limit/tests.rs`.
+The count is in memory, in one process: with several copies of the server each has its own, so the limit is `requests` times the copies. Use the layer with `Stack::router`, so that probes of paths that do not exist are counted too. Tests: `src/limit/tests.rt`.
 
 ## Cross-site request forgery
 
@@ -94,7 +94,32 @@ let router = Stack::new().layer(cors).layer(csrf).router(router);   // CORS outs
 
 Where it differs from Go: an `Origin` must be a bare `scheme://host[:port]`; an empty host never matches (in Go, `null` and a missing `Host` are both empty, so equal); names are compared without regard to case; a second `Origin` or `Sec-Fetch-Site` header is refused, where Go reads the first; exempt paths are exact, where Go takes `ServeMux` patterns; there is no deny handler. The module doc has the reasons.
 
-What it does not do: a browser from before 2023 sends no `Sec-Fetch-Site`, and `Origin` has no scheme to compare, so an `http://` page can post to the `https://` app (send `Strict-Transport-Security`). It does not stop a script that runs on the app's own page, where every request is same-origin. CORS does not replace it: an origin that CORS allows to read answers still has to be named in `trust_origin` to post. Tests: `src/csrf/tests.rs`.
+What it does not do: a browser from before 2023 sends no `Sec-Fetch-Site`, and `Origin` has no scheme to compare, so an `http://` page can post to the `https://` app (send `Strict-Transport-Security`). It does not stop a script that runs on the app's own page, where every request is same-origin. CORS does not replace it: an origin that CORS allows to read answers still has to be named in `trust_origin` to post. Tests: `src/csrf/tests.rt`.
+
+## Security headers
+
+`security::Config::new().build()?` is a layer that adds the headers that tell a browser to be stricter with an answer.
+
+```rust
+use middleware::{security, Stack};
+use std::time::Duration;
+
+let security = security::Config::new()
+    .strict_transport(Duration::from_secs(31_536_000))   // only when the host serves HTTPS
+    .content_security_policy("default-src 'self'")
+    .build()?;
+let router = Stack::new().layer(security).router(router);   // first, so every layer's answer has them
+```
+
+| Header | Value |
+|---|---|
+| `X-Content-Type-Options` | `nosniff`, always |
+| `X-Frame-Options` | `DENY`. `frames(Frames::SameOrigin)` sends `SAMEORIGIN`, `frames(Frames::Any)` sends nothing |
+| `Referrer-Policy` | `strict-origin-when-cross-origin`. `referrer_policy(p)` takes another of the standard's policies |
+| `Strict-Transport-Security` | Only with `strict_transport(age)` or `strict_transport_with_subdomains(age)`, because a browser remembers it |
+| `Content-Security-Policy` | Only with `content_security_policy(p)`: what a page may load is the app's to say |
+
+A header that the handler set itself is left as it is, so one route can differ. `build` refuses a value that cannot be sent. The layer does not see what the server answers by itself: a request that it cannot read, or a handler that panics. Tests: `src/security/tests.rt`.
 
 ## A time limit for a handler: left out
 
@@ -125,6 +150,6 @@ Each rule has a test, run on a layer called directly, on whole routers over an i
 let stack = Stack::new().layer(Gzip::new()).layer(cors);   // min_size(n) to change the 256-byte floor
 ```
 
-A body is compressed when it is not streamed, has 256 bytes or more, is text, JSON, JavaScript, XML, SVG or WebAssembly, has no `Content-Encoding` or `Content-Range`, the request's `Accept-Encoding` gives `gzip` (or `x-gzip`, or `*`) a weight above 0, and the result is shorter. Those responses get `Vary: Accept-Encoding` whether compressed or not, so a cache keeps the two apart, and a strong `ETag` becomes weak when the bytes change. Streamed bodies pass as they are. Tests: `src/compress/tests.rs`.
+A body is compressed when it is not streamed, has 256 bytes or more, is text, JSON, JavaScript, XML, SVG or WebAssembly, has no `Content-Encoding` or `Content-Range`, the request's `Accept-Encoding` gives `gzip` (or `x-gzip`, or `*`) a weight above 0, and the result is shorter. Those responses get `Vary: Accept-Encoding` whether compressed or not, so a cache keeps the two apart, and a strong `ETag` becomes weak when the bytes change. Streamed bodies pass as they are. Tests: `src/compress/tests.rt`.
 
 A layer never panics, even when a header value is refused (it answers 500): a program built with Rattle aborts on a panic, so a panic in a layer would end the whole server. `no_layer_can_panic_by_construction` scans `src/` with [`no-panic`](../no-panic/README.md).

@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+//! Nested layouts and outlets. See issue #328.
+//!
+//! Owns: `Layout`, the `outlet` marker, `fill`, which puts a page where its
+//! layout's outlet is, and `Frames`, which keeps each layout's lifecycle
+//! across navigations.
+//! Never absorbs: matching paths or history (`router.rt`), or any platform
+//! call.
+//!
+//! A route names its layouts, outermost first (`Route::layouts`). Routes
+//! that share a prefix such as `/docs/...` name the same layout, and the
+//! router draws each page inside them. Going between two pages that share
+//! a layout keeps it: its view is equal, so a diff only touches what is
+//! inside its outlet, and `Frames` keeps its lifecycle, so it does not
+//! mount again. The properties it keeps, tested in `tests/layouts.rt`.
+
+use crate::lifecycle::Lifecycle;
+use ui::element::{Element, Node};
+
+/// The tag of the place in a layout where the inner page goes.
+pub const OUTLET: &str = "outlet";
+
+/// A frame drawn around a group of pages, such as a header and a sidebar.
+/// The name says which layout it is: two routes with the same name share
+/// it. Its view holds exactly one `outlet()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    pub name: String,
+    pub view: Element,
+}
+
+impl Layout {
+    pub fn new(name: &str, view: Element) -> Self {
+        Self { name: name.to_owned(), view }
+    }
+}
+
+/// Where a layout puts the page inside it.
+pub fn outlet() -> Element {
+    Element::node(Node::new(OUTLET).expect("a fixed tag"))
+}
+
+/// A layout's view has no outlet, or more than one, so there is no one
+/// place for the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutletError {
+    pub layout: String,
+    pub outlets: usize,
+}
+
+/// `inner` in place of the one outlet in `layout`'s view.
+pub fn fill(layout: &Layout, inner: Element) -> Result<Element, OutletError> {
+    let outlets = count(&layout.view);
+    if outlets != 1 {
+        return Err(OutletError { layout: layout.name.clone(), outlets });
+    }
+    Ok(put(&layout.view, &mut Some(inner)))
+}
+
+/// The page inside every layout, outermost first.
+pub fn wrap(layouts: &[Layout], page: Element) -> Result<Element, OutletError> {
+    layouts.iter().rev().try_fold(page, |inner, layout| fill(layout, inner))
+}
+
+fn is_outlet(element: &Element) -> bool {
+    matches!(element, Element::Node(node) if node.tag() == OUTLET)
+}
+
+fn count(element: &Element) -> usize {
+    match element {
+        _ if is_outlet(element) => 1,
+        Element::Node(node) => node.children().iter().map(count).sum(),
+        Element::Text(_) => 0,
+    }
+}
+
+fn put(element: &Element, inner: &mut Option<Element>) -> Element {
+    if is_outlet(element) {
+        return inner.take().expect("one outlet");
+    }
+    let Element::Node(node) = element else { return element.clone() };
+    let mut copy = Node::new(node.tag()).expect("a tag that was valid");
+    if let Some(key) = node.key_of() {
+        copy = copy.key(key);
+    }
+    for (name, value) in node.attrs() {
+        copy = copy.attr(name, value).expect("attributes that were valid");
+    }
+    let children: Vec<Element> = node.children().iter().map(|child| put(child, inner)).collect();
+    Element::node(copy.with_children(children).expect("children that were valid"))
+}
+
+/// The key of a layout among its parent's children. A page's key has no
+/// space, so it never meets a layout's.
+fn key(name: &str) -> String {
+    format!("layout {name}")
+}
+
+const PAGE: &str = "page";
+
+/// The lifecycles of the shown layouts and page. Each layout is a child of
+/// the one around it, and the page is a child of the innermost.
+pub struct Frames {
+    root: Lifecycle,
+    names: Vec<String>,
+}
+
+impl Default for Frames {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Frames {
+    pub fn new() -> Self {
+        Self { root: Lifecycle::new(|| {}, || {}, || {}), names: Vec::new() }
+    }
+
+    /// The names of the layouts shown now, outermost first.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Shows a page inside `layouts`, outermost first. The layouts it
+    /// shares with the shown ones, counted from the outside, stay; the rest
+    /// and the old page are destroyed, innermost first; `build` makes each
+    /// new layout's lifecycle. Then call `mount` and, once the view is in
+    /// place, `after_apply` on `lifecycle()`.
+    pub fn show(&mut self, layouts: &[&str], mut build: impl FnMut(&str) -> Lifecycle, page: Lifecycle) {
+        let kept = self.names.iter().zip(layouts).take_while(|(old, new)| old == *new).count();
+        let mut node = &mut self.root;
+        for name in &self.names[..kept] {
+            node = node.child_mut(&key(name)).expect("a shown layout has a lifecycle");
+        }
+        match self.names.get(kept) {
+            Some(name) => node.remove_child(&key(name)),
+            None => node.remove_child(PAGE),
+        };
+        for name in &layouts[kept..] {
+            node = node.child(&key(name), || build(name));
+        }
+        node.child(PAGE, || page);
+        self.names = layouts.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    /// The root of the tree, to mount and to call after the view is applied.
+    pub fn lifecycle(&mut self) -> &mut Lifecycle {
+        &mut self.root
+    }
+}

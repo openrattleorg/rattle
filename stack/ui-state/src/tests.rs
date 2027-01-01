@@ -4,6 +4,7 @@
 
 mod action;
 mod after_suspense;
+mod app_links;
 mod boundary;
 mod components;
 mod context;

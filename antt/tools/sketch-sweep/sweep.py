@@ -380,6 +380,11 @@ def judge(base, head, words):
     return classes, ends + goals + ["head: " + sign for sign in alone] + both + ran_out
 
 
+def tenth_more(more, fewer):
+    """Whether more is at least a tenth above fewer. Exact, as TENTH is: as a float, 1.1 * 11000 is 12100.000000000002."""
+    return more >= TENTH * fewer
+
+
 class Score:
     """What a run found, as far as it got: the last line and the exit status are made from it."""
 
@@ -413,10 +418,10 @@ class Score:
             b, h = base.elaboration + base.kernel, head.elaboration + head.kernel
             self.base_steps, self.head_steps = self.base_steps + b, self.head_steps + h
             self.compared += 1
-            if h - b >= SMALL and h >= TENTH * b:
+            if h - b >= SMALL and tenth_more(h, b):
                 self.dearer.append((h / max(b, 1), name, b, h))
                 classes = classes + [DEARER]
-            self.cheaper += b - h >= SMALL and b >= TENTH * h
+            self.cheaper += b - h >= SMALL and tenth_more(b, h)
         self.alike += not classes
         return classes
 
@@ -975,7 +980,9 @@ def cases():
         down.add("down", with_steps(high), with_steps(low), [])
         expect(
             f"steps from {low} to {high} and back: both thresholds are inclusive",
-            up.word()[0] == word and down.cheaper == cheaper,
+            up.word()[0] == word
+            and down.cheaper == cheaper
+            and [d[1:] for d in up.dearer] == [("up", low, high)] * cheaper,
         )
 
     many = Score()

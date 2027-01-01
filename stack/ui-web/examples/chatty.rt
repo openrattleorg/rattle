@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+
+//! A counter that logs: each click at `warn`, each view at `debug`. The
+//! browser test checks every record reaches the console.
+
+use ui::element::{Element, Node};
+use ui_state::devtools::{Level, log};
+use ui_state::runtime::{App, Outbox};
+
+struct Chatty;
+
+impl App for Chatty {
+    type State = u32;
+    type Msg = ();
+
+    fn update(count: &mut u32, _: (), _: &mut Outbox<()>) {
+        *count = count.saturating_add(1);
+        log(Level::Warn, "chatty", || format!("count %c{count}"));
+    }
+
+    fn view(count: &u32) -> Element {
+        log(Level::Debug, "view", || format!("shown {count}"));
+        let button = Node::new("button").unwrap().attr("data-on-click", "add").unwrap();
+        Element::node(button.child(Element::text(&count.to_string())).unwrap())
+    }
+
+    fn message(name: &str) -> Option<()> {
+        (name == "add").then_some(())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    ui_web::start::<Chatty>(0)
+}

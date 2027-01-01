@@ -1,0 +1,331 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `--panic unwind` adds to a body.
+//!
+//! A panic sets a word in `core::unwinding` and returns. After each call of a function that may panic, the caller reads
+//! that word. If it is set, the caller drops what it holds, as a `return` does, and returns a value that nobody reads.
+
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    Has, HasCallee, HasOperands, HasTy, IsReady, Keeps, depth_of
+};
+
+use crate::draft::Depth;
+use crate::op::{Callee, List, Name, Op, Rvalue, Value};
+use crate::place::Place;
+use crate::walk::Walk;
+use base::Span;
+use base::checked::to_u32;
+use types::{Head, Implementation, IntTy, ItemKind, LangItem, Scalar, Ty};
+
+/// A new thread calls these, and there is nobody to return to.
+const STARTS_OF_THREADS: [&str; 5] = [
+    "std::thread::run",
+    "std::thread::run_detached",
+    "std::thread::run_owing",
+    "std::thread::scoped::run",
+    "std::thread::scoped::deferred::run",
+];
+
+/// The exit status of a program whose `main` panics.
+const STATUS_OF_PANIC: u64 = 101;
+
+/// How a body is left when a panic unwinds.
+#[derive(Clone, Copy)]
+pub(crate) struct Leaving {
+    /// The places of what it returns then, and of the panic while the rest is dropped. A body that adds no test has none.
+    nothing: u32,
+    held: u32,
+    way: Exit,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Exit {
+    /// Its caller goes on with the panic.
+    Return,
+    /// It is `main`, so the program ends with a status.
+    Status,
+    /// A panic can't leave it, so the program is aborted.
+    Abort,
+    /// Nor a destructor, whose type the message names. Rust lets such a panic out unless another one runs the destructor.
+    Destructor,
+}
+
+impl Leaving {
+    pub fn new() -> Self {
+        Leaving {
+            nothing: u32::MAX,
+            held: u32::MAX,
+            way: Exit::Abort,
+        }
+    }
+}
+
+impl Walk<'_> {
+    /// How a panic leaves the function itself, and not a closure in it.
+    pub(crate) fn exit_of_function(&self) -> Exit
+        requires known { IsReady self.now }
+    {
+        let header = self.cx.types.header();
+        let is_foreign = matches!(header.kind(), ItemKind::Function(it) if it.is_extern_c());
+        if self.cx.is_drop_method() {
+            Exit::Destructor
+        } else if is_foreign || STARTS_OF_THREADS.contains(&header.path().as_str()) {
+            Exit::Abort
+        } else if header.is_entry_point() {
+            Exit::Status
+        } else {
+            Exit::Return
+        }
+    }
+
+    /// Makes room for what the body needs to be left. It comes first, so the panic goes on once all else is dropped.
+    pub(crate) fn prepare_unwinding(&mut self, span: Span, answer: Ty, way: Exit)
+        requires known { IsReady self.old × HasTy self.old answer }
+        ensures { Keeps self.old self.new }
+    {
+        if !self.cx.unwinds || !self.is_run_time || self.open.is_async {
+            return;
+        }
+        let scope = self.open.draft.outermost_scope();
+        let nothing = self.temporary_in(scope, span, answer);
+        self.open.leaving.nothing = to_u32(nothing.index());
+        self.open.leaving.way = way;
+        if way == Exit::Return
+            && let Some(ty) = self.cx.given_by_unwinding("suspend")
+        {
+            let held = self.temporary_in(scope, span, ty);
+            self.release_later(scope, held);
+            self.open.leaving.held = to_u32(held.index());
+        }
+    }
+
+    /// Writes a call, and the test after it.
+    pub(crate) fn call_and_check(
+        &mut self,
+        span: Span,
+        name: Name,
+        place: Place,
+        callee: Callee,
+        operands: List,
+    )
+        requires destination { Has self.old place }
+        requires callee { HasCallee self.old callee }
+        requires operands { HasOperands self.old operands }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if !self.cx.unwinds
+            || !self.is_run_time
+            || !self.open.draft.is_reachable()
+            || !self.can_unwind(callee)
+        {
+            self.open
+                .draft
+                .push_named(span, name, Op::Call(place, callee, operands));
+            return;
+        }
+
+        // What it gives while a panic unwinds may not be dropped, so it is moved to its place only after the test.
+        let ty = self.ty_of(place);
+        let is_kept = self.needs_release(ty);
+        let result = if is_kept {
+            self.temporary(span, ty)
+        } else {
+            place
+        };
+        self.open
+            .draft
+            .push_named(span, name, Op::Call(result, callee, operands));
+        let is_unwinding = self.temporary(span, self.cx.types.boolean());
+        self.call_unwinding(span, is_unwinding, "is_unwinding");
+        self.open
+            .draft
+            .open(span, Name::None, Op::Branch(Value::Move(is_unwinding)));
+        self.leave_in_panic(span);
+        self.open.draft.otherwise(span);
+        if is_kept {
+            self.assign(span, place, Rvalue::Value(Value::Move(result)));
+        }
+        self.open.draft.close(span);
+    }
+
+    fn can_unwind(&self, callee: Callee) -> bool
+        requires known { IsReady self.now × HasCallee self.now callee }
+    {
+        let (Callee::Item(id, _) | Callee::Written(id, _)) = callee else {
+            return true;
+        };
+        let Some(item) = self.cx.types.find(id) else {
+            return false;
+        };
+        let path = item.path().as_str();
+        // These take a value apart for a pattern and never panic. The names that the pattern has bound so far aren't
+        // released by a panic yet.
+        if path.starts_with("core::patterns::") || path.starts_with("core::slice::patterns::") {
+            return false;
+        }
+        matches!(
+            item.kind(),
+            ItemKind::Function(it) if matches!(
+                it.implementation(),
+                Implementation::Written
+                    | Implementation::Required
+                    | Implementation::Derived
+                    | Implementation::Rust(_)
+                    | Implementation::Pointed
+            )
+        )
+    }
+
+    fn leave_in_panic(&mut self, span: Span)
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let (leaving, depth) = (self.open.leaving, self.open.draft.depth());
+        let count = self.open.draft.places().len();
+        let is_stopped = self.open.floor > 0 || self.open.draft.first_finally(0, depth) != depth;
+        if leaving.way == Exit::Destructor {
+            return self.end_in_destructor(span);
+        }
+        if leaving.way == Exit::Abort || leaving.nothing >= count || is_stopped {
+            let result = self.temporary(span, self.cx.types.unit());
+            self.call_unwinding(span, result, "end_program");
+            return self.push(span, Op::Unreachable);
+        }
+
+        let nothing = self.open.draft.places().at(leaving.nothing);
+        if leaving.way == Exit::Status {
+            return self.end_main(span, nothing);
+        }
+
+        if leaving.held < count {
+            let held = self.open.draft.places().at(leaving.held);
+            self.call_unwinding(span, held, "suspend");
+        }
+        let ty = self.ty_of(nothing);
+        if let Some(callee) = self.core_function(span, &["mem", "bytes"], "zeroed", &[ty]) {
+            let operands = self.use_all(&[]);
+            self.push(span, Op::Call(nothing, callee, operands));
+        }
+        if self.cx.openings.is_empty() {
+            self.open.draft.release_before_exit(span, 0, depth);
+        } else {
+            // An opening's scope has to see each release.
+            self.release_each(span, depth);
+        }
+        self.push(span, Op::Return(Value::Move(nothing)));
+    }
+
+    /// Ends the program with a message that names the type whose destructor this is.
+    fn end_in_destructor(&mut self, span: Span)
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let name = self.name_of_dropped();
+        let result = self.temporary(span, self.cx.types.unit());
+        let word = self.cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U64)));
+        if let Some(callee) = self.core_function(span, &["unwinding"], "end_destructor", &[]) {
+            let operands = self.use_all(&[
+                Value::Constant(word, name.0),
+                Value::Constant(word, name.1),
+                Value::Constant(word, name.2),
+                Value::Constant(word, name.3),
+            ]);
+            self.push(span, Op::Call(result, callee, operands));
+        }
+        self.push(span, Op::Unreachable);
+    }
+
+    /// The first 32 bytes of its name, without its path. Unused ones are 0, and the first byte is the lowest.
+    fn name_of_dropped(&self) -> (u64, u64, u64, u64)
+        requires known { IsReady self.now }
+    {
+        let nameless = (0, 0, 0, 0);
+        let Some(&owner) = self.open.draft.parameters().get(0) else {
+            return nameless;
+        };
+        let ty = self.ty_of(owner.place);
+        let ty = match self.cx.types.pointee(ty) {
+            Some(inner) => inner,
+            None => ty,
+        };
+        let Head::Named(id) = self.cx.types.head(ty) else {
+            return nameless;
+        };
+        let Some(item) = self.cx.types.find(id) else {
+            return nameless;
+        };
+
+        let (mut words, mut count) = (nameless, 0u32);
+        for &byte in item.path().as_str().as_bytes() {
+            if byte == b':' {
+                (words, count) = (nameless, 0);
+                continue;
+            }
+            let part = (byte as u64) << (count % 8 * 8);
+            match count / 8 {
+                0 => words.0 |= part,
+                1 => words.1 |= part,
+                2 => words.2 |= part,
+                3 => words.3 |= part,
+                _ => {}
+            }
+            count = count.saturating_add(1);
+        }
+        words
+    }
+
+    /// Drops what `main` holds, and then gives the program's status. `leave_main` writes what is still buffered.
+    fn end_main(&mut self, span: Span, status: Place)
+        requires status { Has self.old status }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(ty) = self.cx.given_by_unwinding("take") {
+            let payload = self.temporary(span, ty);
+            self.call_unwinding(span, payload, "take");
+        }
+        self.release_each(span, self.open.draft.depth());
+
+        let number = Value::Constant(self.ty_of(status), STATUS_OF_PANIC);
+        if self.cx.types.lang(LangItem::LeaveMain).is_some()
+            && let Some(callee) = self.library_function(span, LangItem::LeaveMain, &[])
+        {
+            let operands = self.use_all(&[number]);
+            self.push(span, Op::Call(status, callee, operands));
+        } else {
+            self.assign(span, status, Rvalue::Value(number));
+        }
+        self.push(span, Op::Return(Value::Move(status)));
+    }
+
+    /// Releases what the scopes below this depth hold, from the innermost out. None of them has a `finally` block.
+    fn release_each(&mut self, span: Span, end: Depth)
+        requires end { end ≤ depth_of self.old }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let mut depth = end;
+        while depth > 0 {
+            depth -= 1;
+            if let Some(scope) = self.open.draft.scope_at(depth) {
+                let cleanups = self.open.draft.cleanups_since(scope, None);
+                self.release_until_finally(span, cleanups.as_slice());
+            }
+        }
+    }
+
+    /// Calls a function of `core::unwinding` that takes nothing.
+    fn call_unwinding(&mut self, span: Span, answer: Place, name: &str)
+        requires answer { Has self.old answer }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(callee) = self.core_function(span, &["unwinding"], name, &[]) {
+            let operands = self.use_all(&[]);
+            self.push(span, Op::Call(answer, callee, operands));
+        }
+    }
+}

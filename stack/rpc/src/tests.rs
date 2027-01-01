@@ -108,7 +108,7 @@ fn counted(format: Format) -> (Route, Arc<AtomicUsize>) {
     let runs = Arc::new(AtomicUsize::new(0));
     let seen = runs.clone();
     let route = Route::new("double", format, move |_: &mut Context, args: &[Value]| {
-        let [x] = args else { return Err(Mismatch("wrong number of arguments")) };
+        let [x] = args else { return Err(Mismatch::new("wrong number of arguments")) };
         let x = u32::from_value(x)?;
         seen.fetch_add(1, Ordering::SeqCst);
         Ok(Outcome::of::<u64, ()>(Ok(u64::from(x) * 2)))
@@ -455,7 +455,7 @@ fn wire_types_refuse_values_of_another_shape() {
     assert!(u8::from_value(&n(256.0)).is_err());
     assert!(u32::from_value(&n(-1.0)).is_err());
     assert!(i32::from_value(&n(1.5)).is_err());
-    assert_eq!(i64::from_value(&n(-9_007_199_254_740_992.0)), Err(Mismatch("a whole number beyond 2^53 - 1, which a JSON number may round")));
+    assert_eq!(i64::from_value(&n(-9_007_199_254_740_992.0)), Err(Mismatch::new("a whole number beyond 2^53 - 1, which a JSON number may round")));
     assert!(u64::from_value(&n(9_007_199_254_740_994.0)).is_err());
     assert!(String::from_value(&n(1.0)).is_err());
     assert_eq!(Option::<u8>::from_value(&Value::Null), Ok(None));
@@ -564,4 +564,14 @@ fn a_protected_function_answers_401_until_the_caller_signs_in() {
         assert!(response.headers().iter().any(|(n, v)| n == "x-layer" && v == "balance"));
     }
     assert_eq!(BALANCE_RUNS.load(Ordering::SeqCst), 1);
+}
+
+/// The keys come from whoever wrote the input. A `HashMap` or `HashSet` made with its default hasher starts from a
+/// fixed value in a build with Rattle (rattle/library/std/README.md), so keys that collide can be chosen in advance.
+#[test]
+fn keys_from_the_wire_are_kept_in_no_set_with_a_fixed_hash() {
+    for (n, line) in include_str!("format.rt").lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        assert!(!code.contains("HashMap") && !code.contains("HashSet"), "format.rt:{}: {line}", n + 1);
+    }
 }

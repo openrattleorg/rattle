@@ -30,6 +30,7 @@
 //! as the text writer does) and their tag does not exist.
 
 use crate::bytes::put_uint;
+use std::sync::Arc;
 
 /// The body's first four bytes.
 pub const MAGIC: &[u8; 4] = b"ATB2";
@@ -228,21 +229,23 @@ impl<'a> Reader<'a> {
 /// position (resolved to the id the reader minted when it prepared that item; a data
 /// declaration's boundary terms may also name the declaration's own earlier constructors and
 /// sorts — its own position).
+///
+/// The references to one string of the table share its text.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Ref {
-    Def(String),
-    Sort(String),
+    Def(Arc<str>),
+    Sort(Arc<str>),
     /// (sort name, constructor name): a constructor's stable name (`RefNames::con_key`)
-    Con(String, String),
-    Record(String),
+    Con(Arc<str>, Arc<str>),
+    Record(Arc<str>),
     LocalDef(u32),
     LocalSort(u32, u32),
     LocalCon(u32, u32),
     LocalRecord(u32),
 }
 
-pub fn put_ref(out: &mut Vec<u8>, r: &Ref, string: impl Fn(&String) -> u32) {
-    let s = |n| u64::from(string(n));
+pub fn put_ref(out: &mut Vec<u8>, r: &Ref, string: impl Fn(&str) -> u32) {
+    let s = |n: &str| u64::from(string(n));
     match r {
         Ref::Def(n) => {
             out.push(rtag::EXT_DEF);
@@ -282,10 +285,38 @@ pub fn put_ref(out: &mut Vec<u8>, r: &Ref, string: impl Fn(&String) -> u32) {
     }
 }
 
-fn read_ref(r: &mut Reader<'_>, nstrings: usize, strings: &[&str]) -> Result<Ref, DecodeError> {
-    let s = |r: &mut Reader<'_>| -> Result<String, DecodeError> {
-        let i = r.index(nstrings, "string")?;
-        Ok(strings[i].to_string())
+/// The most bytes of names that a body of `len` bytes may have its readers copy, or look up again. A name stands in the table once and takes a few bytes at each place that uses it.
+pub fn name_allowance(len: usize) -> u64 {
+    (64 << 20) + 16 * len as u64
+}
+
+/// Takes `name` from what is left of the allowance of the body that `r` reads; `used` is what has been taken.
+pub fn charge_name(r: &Reader<'_>, used: &mut u64, name: &str) -> Result<(), DecodeError> {
+    *used = used.saturating_add(name.len() as u64);
+    if *used <= name_allowance(r.bytes.len()) {
+        return Ok(());
+    }
+    Err(DecodeError {
+        at_a_limit: true,
+        ..r.err(format!(
+            "the names that this body uses, counted at each use, come to more than {} bytes",
+            name_allowance(r.bytes.len())
+        ))
+    })
+}
+
+fn read_ref(
+    r: &mut Reader<'_>,
+    strings: &[&str],
+    shared: &mut [Option<Arc<str>>],
+    used: &mut u64,
+) -> Result<Ref, DecodeError> {
+    let mut s = |r: &mut Reader<'_>| -> Result<Arc<str>, DecodeError> {
+        let i = r.index(strings.len(), "string")?;
+        charge_name(r, used, strings[i])?;
+        Ok(Arc::clone(
+            shared[i].get_or_insert_with(|| Arc::from(strings[i])),
+        ))
     };
     Ok(match r.u8()? {
         rtag::EXT_DEF => Ref::Def(s(r)?),
@@ -355,8 +386,9 @@ pub fn read_tables<'a, L>(
         return Err(r.err("more references than bytes"));
     }
     let mut refs = Vec::with_capacity(nr);
+    let (mut shared, mut used) = (vec![None; ns], 0);
     for _ in 0..nr {
-        refs.push(read_ref(r, ns, &strings)?);
+        refs.push(read_ref(r, &strings, &mut shared, &mut used)?);
     }
     Ok(Tables {
         strings,
@@ -443,4 +475,44 @@ pub fn read_pnode(r: &mut Reader<'_>, i: usize) -> Result<PNode, DecodeError> {
         other => return Err(r.err(format!("node {i}: unknown term tag {other}"))),
     };
     Ok(PNode { tag: t, ops })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table of one string of `len` bytes and `n` references to it.
+    fn many_references(len: usize, n: u64) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        put_uint(&mut out, 1);
+        put_uint(&mut out, len as u64);
+        out.extend(std::iter::repeat_n(b'a', len));
+        put_uint(&mut out, 0);
+        put_uint(&mut out, n);
+        for _ in 0..n {
+            out.push(rtag::EXT_DEF);
+            put_uint(&mut out, 0);
+        }
+        out
+    }
+
+    fn read(bytes: &[u8]) -> Result<Vec<Ref>, DecodeError> {
+        read_tables(&mut Reader { bytes, pos: 0 }, &|_, _| Some(())).map(|it| it.refs)
+    }
+
+    #[test]
+    fn the_references_to_one_name_share_it() {
+        let refs = read(&many_references(10, 3)).expect("reads");
+        let [Ref::Def(a), .., Ref::Def(b)] = &refs[..] else {
+            panic!("three definitions: {refs:?}")
+        };
+        assert!(Arc::ptr_eq(a, b));
+    }
+
+    #[test]
+    fn a_long_name_used_at_many_places_is_refused() {
+        let refused = read(&many_references(1 << 20, 100)).expect_err("past the allowance");
+        assert!(refused.at_a_limit, "{refused}");
+        assert!(read(&many_references(1 << 20, 60)).is_ok());
+    }
 }

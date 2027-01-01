@@ -37,6 +37,7 @@ inductive Instr
   | mulF32 (d a b : Nat)
   | bra (target : Nat)
   | movValues (d : Nat)
+  | mov64 (d s : Nat)
   | cvtaLocal (d s : Nat)
   | st64 (addr src : Nat)
   | ld64 (d addr : Nat)
@@ -45,10 +46,16 @@ inductive Instr
   | mulLo64Imm (d a : Nat) (imm : Nat)
   | cvtU64U32 (d s : Nat)
   | movSpecial (d : Nat) (s : Special)
+  | mov32 (d s : Nat)
+  | mov32Imm (d imm : Nat)
   | mulLo32 (d a b : Nat)
   | add32 (d a b : Nat)
+  | add32Imm (d a imm : Nat)
   | setpLt32 (p a b : Nat)
+  | setpGt32Imm (p a imm : Nat)
   | braUnless (p target : Nat)
+  | movF32 (d s : Nat)
+  | movF32Zero (d : Nat)
   | ldF32 (d addr : Nat)
   | addF32 (d a b : Nat)
   | stF32 (addr src : Nat)
@@ -111,6 +118,7 @@ def exec (bytes : Nat) (env : Env) (t : Thread) : Instr → Option Act
   | .ldParam32 d k => some (.next { t with pc := t.pc + 1, r := set t.r d (env.param32 k) })
   -- The address of `values` in local memory, which `cvta.local` makes generic.
   | .movValues d => some (.next { t with pc := t.pc + 1, rd := set t.rd d (.loc 0) })
+  | .mov64 d s => some (.next { t with pc := t.pc + 1, rd := set t.rd d (t.rd s) })
   | .cvtaLocal d s => some (.next { t with pc := t.pc + 1, rd := set t.rd d (t.rd s) })
   | .st64 addr src =>
     match t.rd addr, t.rd src with
@@ -131,10 +139,17 @@ def exec (bytes : Nat) (env : Env) (t : Thread) : Instr → Option Act
     some (.next { t with pc := t.pc + 1, rd := set t.rd d (.num (x * BitVec.ofNat 64 imm)) })
   | .cvtU64U32 d s => some (.next { t with pc := t.pc + 1, rd := set t.rd d (.num ((t.r s).setWidth 64)) })
   | .movSpecial d s => some (.next { t with pc := t.pc + 1, r := set t.r d (env.special s) })
+  | .mov32 d s => some (.next { t with pc := t.pc + 1, r := set t.r d (t.r s) })
+  | .mov32Imm d imm => some (.next { t with pc := t.pc + 1, r := set t.r d (BitVec.ofNat 32 imm) })
   | .mulLo32 d a b => some (.next { t with pc := t.pc + 1, r := set t.r d (t.r a * t.r b) })
   | .add32 d a b => some (.next { t with pc := t.pc + 1, r := set t.r d (t.r a + t.r b) })
+  | .add32Imm d a imm => some (.next { t with pc := t.pc + 1, r := set t.r d (t.r a + BitVec.ofNat 32 imm) })
   | .setpLt32 p a b => some (.next { t with pc := t.pc + 1, p := set t.p p ((t.r a).ult (t.r b)) })
+  | .setpGt32Imm p a imm =>
+    some (.next { t with pc := t.pc + 1, p := set t.p p ((BitVec.ofNat 32 imm).ult (t.r a)) })
   | .braUnless p target => some (.next { t with pc := if t.p p then t.pc + 1 else target })
+  | .movF32 d s => some (.next { t with pc := t.pc + 1, f := set t.f d (t.f s) })
+  | .movF32Zero d => some (.next { t with pc := t.pc + 1, f := set t.f d (Float32.ofBits 0) })
   | .ldF32 d addr => do
     let x ← number (t.rd addr)
     some (.load x fun v => { t with pc := t.pc + 1, f := set t.f d v })
@@ -171,10 +186,16 @@ def special : String → Option Special
   | "%tid.x" => some .tid
   | _ => none
 
+/-- An unsigned 32-bit immediate in the emitter's decimal spelling. -/
+def immediate32 (word : String) : Option Nat := do
+  let n ← word.toNat?
+  if n < 2 ^ 32 && word == toString n then some n else none
+
 def instruction (labels : List (String × Nat)) : List String → Option Instr
   | ["ld.param.u64", d, p] => do some (.ldParam64 (← register "%rd" d) (← parameter p))
   | ["ld.param.u32", d, p] => do some (.ldParam32 (← register "%r" d) (← parameter p))
   | ["mov.u64", d, "values"] => do some (.movValues (← register "%rd" d))
+  | ["mov.u64", d, s] => do some (.mov64 (← register "%rd" d) (← register "%rd" s))
   | ["cvta.local.u64", d, s] => do some (.cvtaLocal (← register "%rd" d) (← register "%rd" s))
   | ["st.u64", a, s] => do some (.st64 (← register "%rd" a) (← register "%rd" s))
   | ["ld.u64", d, a] => do some (.ld64 (← register "%rd" d) (← register "%rd" a))
@@ -186,15 +207,26 @@ def instruction (labels : List (String × Nat)) : List String → Option Instr
     | none => do some (.add64Imm d a (← b.toNat?))
   | ["mul.lo.u64", d, a, imm] => do some (.mulLo64Imm (← register "%rd" d) (← register "%rd" a) (← imm.toNat?))
   | ["cvt.u64.u32", d, s] => do some (.cvtU64U32 (← register "%rd" d) (← register "%r" s))
-  | ["mov.u32", d, s] => do some (.movSpecial (← register "%r" d) (← special s))
+  | ["mov.u32", d, s] => do
+    let d ← register "%r" d
+    if let some s := special s then some (.movSpecial d s)
+    else if let some s := register "%r" s then some (.mov32 d s)
+    else some (.mov32Imm d (← immediate32 s))
   | ["mul.lo.u32", d, a, b] => do some (.mulLo32 (← register "%r" d) (← register "%r" a) (← register "%r" b))
-  | ["add.u32", d, a, b] => do some (.add32 (← register "%r" d) (← register "%r" a) (← register "%r" b))
+  | ["add.u32", d, a, b] => do
+    let d ← register "%r" d
+    let a ← register "%r" a
+    if let some b := register "%r" b then some (.add32 d a b)
+    else some (.add32Imm d a (← immediate32 b))
   | ["setp.lt.u32", p, a, b] => do some (.setpLt32 (← register "%p" p) (← register "%r" a) (← register "%r" b))
+  | ["setp.gt.u32", p, a, b] => do some (.setpGt32Imm (← register "%p" p) (← register "%r" a) (← immediate32 b))
   | [guard, "bra", l] =>
     if guard.startsWith "@!" then do some (.braUnless (← register "%p" (guard.drop 2).toString) (← labels.lookup l))
     else none
   | ["bra", l] => do some (.bra (← labels.lookup l))
   | ["ld.param.f32", d, p] => do some (.ldParamF32 (← register "%f" d) (← parameter p))
+  | ["mov.f32", d, "0f00000000"] => do some (.movF32Zero (← register "%f" d))
+  | ["mov.f32", d, s] => do some (.movF32 (← register "%f" d) (← register "%f" s))
   | ["mul.rn.f32", d, a, b] => do some (.mulF32 (← register "%f" d) (← register "%f" a) (← register "%f" b))
   | ["ld.f32", d, a] => do some (.ldF32 (← register "%f" d) (← register "%rd" a))
   | ["add.rn.f32", d, a, b] => do some (.addF32 (← register "%f" d) (← register "%f" a) (← register "%f" b))
@@ -215,11 +247,16 @@ def labelsOf : List String → Nat → List (String × Nat)
   | l :: rest, n =>
     if l.endsWith ":" then ((l.dropEnd 1).toString, n) :: labelsOf rest n else labelsOf rest (n + 1)
 
-/-- The types of a kernel's parameters, as it declares them: `u64` for `.param .u64 vector_add_param_0,`. -/
+/-- The types of a kernel's parameters, as it declares them: `u64` for `.param .u64 vector_add_param_0,`.
+A launch passes its arguments by position, and the instructions read them by name. So a parameter whose name doesn't
+have its own position is given as its whole line instead, which is no type. -/
 def parameterTypes (text entry : String) : List String :=
   let lines := (text.splitOn "\n").map fun l => l.trimAscii.toString
   let declared := (lines.dropWhile (· != s!".visible .entry {entry}(")).drop 1 |>.takeWhile (· != ")")
-  declared.map fun l => ((l.splitOn " ").getD 1 "").drop 1 |>.toString
+  declared.zipIdx.map fun (line, i) =>
+    let type := ((line.splitOn " ").getD 1 "").drop 1 |>.toString
+    let comma := if i + 1 == declared.length then "" else ","
+    if line == s!".param .{type} {entry}_param_{i}{comma}" then type else line
 
 /-- The bytes of the thread's own memory, as a kernel declares it: `.local .align 8 .b8 values[24];`, or 0 when it
 declares none. `none` for any other declaration of such memory. -/

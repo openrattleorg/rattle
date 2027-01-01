@@ -1,0 +1,299 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- A small file, written by hand from the "PE Format" page, that is accepted, and the same file with
+-- one fault each, which is refused for the right reason.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from WinLoad.Bytes use File, Piece, every, fileOf, inPieces, nth, roundUp, uint
+from WinLoad.Image use Image, inTable, mayExecute, mayRead, mayWrite, sectionAt, sectionByte, within
+from WinLoad.Loading use Assumed, Documented, Process, WhenLoaded
+from WinLoad.Parse use
+    Reason, Result, absent, adjacent, andThen, areAligned, areInOrder, between, check, demand,
+    demandAll, directoryAt, directorySize, endOf, field, fieldHolds, fixed, hasBuildId,
+    hasKnownFlags, imageByte, imageChecks, imageOf, inFileOrder, isAbsent, isCode, isData, isInFile,
+    isInTable, isNumber, isPaged, isStack, isWritableCode, name, namesAt, need, noRelocations,
+    number, parse, placeInFile, readDlls, readImage, readSections, readSlots, text
+from WinLoad.Proofs use example, example_assumed, example_documented, example_below, example_headers
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- `width` bytes of a number, least first.
+unfoldable le : (width n : ℕ) → List ℕ
+le zero _ = []
+le (suc width) n = n % 256 ∷ le width (n / 256)
+
+unfoldable piece : ℕ → List ℕ → Piece
+piece at bytes = record { at = at; bytes = bytes }
+
+-- An entry of the section table, behind the name.
+unfoldable entry : (memory rva raw offset flags : ℕ) → List ℕ
+entry memory rva raw offset flags =
+    le 4 memory ++ le 4 rva ++ le 4 raw ++ le 4 offset ++ le 12 0 ++ le 4 flags
+
+unfoldable kernel32 : List ℕ
+kernel32 = [ 75, 69, 82, 78, 69, 76, 51, 50, 46, 100, 108, 108 ]
+
+unfoldable user32 : List ℕ
+user32 = [ 85, 83, 69, 82, 51, 50, 46, 100, 108, 108 ]
+
+unfoldable exitProcess : List ℕ
+exitProcess = [ 69, 120, 105, 116, 80, 114, 111, 99, 101, 115, 115 ]
+
+unfoldable writeFile : List ℕ
+writeFile = [ 87, 114, 105, 116, 101, 70, 105, 108, 101 ]
+
+unfoldable beep : List ℕ
+beep = [ 66, 101, 101, 112 ]
+
+-- Four pages: the headers, code, variables, and the tables, which lie at 16384 in memory and at
+-- 12288 in the file, since the variables have a page more in memory.
+unfoldable pieces : List Piece
+pieces =
+    piece 0 [ 77, 90 ]
+    ∷ piece 60 (le 4 128)
+    ∷ piece 128 (80 ∷ 69 ∷ 0 ∷ 0 ∷ le 2 0x8664 ++ le 2 3)
+    ∷ piece 148 (le 2 240 ++ le 2 0x22 ++ le 2 0x20B)
+    ∷ piece 168 (le 4 4097 ++ le 4 4096 ++ le 8 0x140000000 ++ le 4 4096 ++ le 4 4096)
+    ∷ piece 192 (le 4 6 ++ le 4 0 ++ le 4 6 ++ le 4 0 ++ le 4 20480 ++ le 4 4096)
+    ∷ piece 220 (le 2 3 ++ le 2 0x160 ++ le 8 0x800000 ++ le 8 0x7FE000)
+    ∷ piece 240 (le 8 0x100000 ++ le 8 4096 ++ le 4 0 ++ le 4 16)
+    ∷ piece 272 (le 4 16424 ++ le 4 60)
+    ∷ piece 304 (le 4 16584 ++ le 4 12 ++ le 4 16596 ++ le 4 28)
+    ∷ piece 360 (le 4 16384 ++ le 4 40)
+    ∷ piece 392 (46 ∷ 116 ∷ 101 ∷ 120 ∷ 116 ∷ 0 ∷ 0 ∷ 0 ∷ entry 16 4096 4096 4096 0x60000020)
+    ∷ piece 432 (46 ∷ 100 ∷ 97 ∷ 116 ∷ 97 ∷ 0 ∷ 0 ∷ 0 ∷ entry 5000 8192 4096 8192 0xC0000040)
+    ∷ piece 472 (46 ∷ 105 ∷ 100 ∷ 97 ∷ 116 ∷ 97 ∷ 0 ∷ 0 ∷ entry 4096 16384 4096 12288 0x40000040)
+    -- The code: `ret`, `ud2`.
+    ∷ piece 4096 [ 195, 15, 11 ]
+    ∷ piece 8192 [ 7 ]
+    -- The import address table.
+    ∷ piece 12288 (le 8 16524 ++ le 8 16538 ++ le 8 0 ++ le 8 16550 ++ le 8 0)
+    -- The import directory table.
+    ∷ piece 12328 (le 4 16484 ++ le 8 0 ++ le 4 16558 ++ le 4 16384)
+    ∷ piece 12348 (le 4 16508 ++ le 8 0 ++ le 4 16571 ++ le 4 16408)
+    -- The lookup tables.
+    ∷ piece 12388 (le 8 16524 ++ le 8 16538 ++ le 8 0 ++ le 8 16550 ++ le 8 0)
+    -- The hints and names, and the names of the DLLs.
+    ∷ piece 12430 exitProcess
+    ∷ piece 12444 writeFile
+    ∷ piece 12456 beep
+    ∷ piece 12462 kernel32
+    ∷ piece 12475 user32
+    -- The relocation block, and the debug directory.
+    ∷ piece 12488 (le 4 0 ++ le 4 12)
+    ∷ piece 12512 (le 4 16 ++ le 4 36 ++ le 4 16624 ++ le 4 12528 ++ le 4 32)
+    ∷ []
+
+unfoldable sample : File
+sample = fileOf 16384 pieces
+
+unfoldable sampleImage : Image
+sampleImage = record {
+  entry = 4097;
+  size = 20480;
+  stackReserve = 0x800000;
+  stackCommit = 0x7FE000;
+  sections = [
+    record { rva = 4096; memory = 16; offset = 4096; raw = 4096; flags = 0x60000020 },
+    record { rva = 8192; memory = 5000; offset = 8192; raw = 4096; flags = 0xC0000040 },
+    record { rva = 16384; memory = 4096; offset = 12288; raw = 4096; flags = 0x40000040 },
+  ];
+  tableAt = 16384;
+  tableSize = 40;
+  slots = [
+    record { rva = 16384; dll = kernel32; function = exitProcess },
+    record { rva = 16392; dll = kernel32; function = writeFile },
+    record { rva = 16408; dll = user32; function = beep },
+  ];
+}
+
+sample_is_accepted : parse sample ≡ Result.accepted sampleImage
+unfolding sample pieces piece entry le kernel32 user32 exitProcess writeFile beep sampleImage fileOf
+    inPieces nth uint roundUp every within inTable mayExecute mayRead mayWrite sectionAt sectionByte
+    absent adjacent andThen demand directoryAt directorySize endOf field fieldHolds fixed hasBuildId
+    hasKnownFlags imageByte imageChecks imageOf isAbsent isCode isInFile isInTable isNumber isPaged
+    isWritableCode name need check demandAll isStack noRelocations number between namesAt areAligned
+    areInOrder isData placeInFile inFileOrder parse readDlls readImage readSections readSlots text
+sample_is_accepted = refl
+
+-- The sample can be loaded: a process meets all assumptions, with 1 MiB of stack free.
+-- That holds whatever the page of headers has, and whether or not there is memory below the stack.
+sample_documented : (headers : ℕ → ℕ) (below : Bool)
+    → Documented sample sampleImage (example headers below sample sampleImage)
+sample_documented headers below =
+    example_documented headers below sample sampleImage sample_is_accepted
+
+sample_assumed : (headers : ℕ → ℕ) (below : Bool)
+    → Assumed 0x100000 sampleImage (example headers below sample sampleImage)
+sample_assumed headers below =
+    example_assumed 0x100000 headers below sample sampleImage sample_is_accepted
+      unfold sampleImage in omega
+
+-- ## Planted claims
+
+-- Claims that the model must not make, since Windows breaks them (`docs/CLAIM.md`, Testing). Each
+-- would follow if a field of `Documented` or `Assumed` said too much.
+abbrev WhenSampleIsLoaded : (Process → Type 0) → Type 0
+WhenSampleIsLoaded = WhenLoaded 0x100000 sample
+
+-- Windows writes the address of the image into ImageBase, which is at 176.
+abbrev HeadersAreTheFile : Process → Type 0
+HeadersAreTheFile p = (a : ℕ) → a < 4096 → p.mapped.byte (p.base + a) ≡ sample.byte a
+
+not_both : (x : ℕ) → x ≡ 1 → x ≡ 0 → ⊥
+not_both x is_one is_zero = omega
+
+headers_are_not_claimed : WhenSampleIsLoaded HeadersAreTheFile → ⊥
+unfolding sample pieces piece entry le kernel32 user32 exitProcess writeFile beep fileOf inPieces
+    nth
+headers_are_not_claimed claim =
+    let ones : ℕ → ℕ = λ a. 1 in
+    not_both _ (example_headers ones true sample sampleImage 178 sample_is_accepted omega)
+      (claim sampleImage (example ones true sample sampleImage) sample_is_accepted
+        (sample_documented ones true) (sample_assumed ones true) 178 omega)
+
+-- The byte below the committed stack: it can't be used if it is in a guard page, or in memory that is
+-- only reserved. The model says neither that it can be used nor that it can't.
+abbrev BelowStackIs : (usable : Bool) → Process → Type 0
+BelowStackIs usable p = p.memory.readable (p.stackLow - 1) ≡ usable
+
+not_both_ways : (x : Bool) → x ≡ true → x ≡ false → ⊥
+not_both_ways x is_true is_false = grind_qf
+
+no_use_is_not_claimed : WhenSampleIsLoaded (BelowStackIs false) → ⊥
+no_use_is_not_claimed claim =
+    not_both_ways _ (example_below sample.byte true sample sampleImage sample_is_accepted)
+      (claim sampleImage (example sample.byte true sample sampleImage) sample_is_accepted
+        (sample_documented sample.byte true) (sample_assumed sample.byte true))
+
+use_is_not_claimed : WhenSampleIsLoaded (BelowStackIs true) → ⊥
+use_is_not_claimed claim =
+    not_both_ways _
+      (claim sampleImage (example sample.byte false sample sampleImage) sample_is_accepted
+        (sample_documented sample.byte false) (sample_assumed sample.byte false))
+      (example_below sample.byte false sample sampleImage sample_is_accepted)
+
+-- ## Planted faults
+
+-- The sample with other bytes at one place.
+unfoldable planted : (at : ℕ) → List ℕ → File
+planted at bytes = fileOf 16384 (piece at bytes ∷ pieces)
+
+unfoldable plantedBoth : (at₁ : ℕ) → List ℕ → (at₂ : ℕ) → List ℕ → File
+plantedBoth at₁ bytes₁ at₂ bytes₂ = fileOf 16384 (piece at₁ bytes₁ ∷ piece at₂ bytes₂ ∷ pieces)
+
+-- A file, and the reason for which it is refused.
+record Fault : Type 0 where
+  file : File
+  why : Reason
+
+unfoldable fault : Reason → File → Fault
+fault why file = record { file = file; why = why }
+
+unfoldable faults : List Fault
+faults =
+    -- The last byte is missing.
+    fault Reason.beyondFile (fileOf 16383 pieces)
+    -- The last section lies behind the end of the file.
+    ∷ fault Reason.beyondFile (planted 492 (le 4 16384))
+    -- The code has a page in the file that it does not have in memory.
+    ∷ fault Reason.sectionSize (planted 408 (le 4 8192))
+    -- The variables have no bytes in the file, but a place.
+    ∷ fault Reason.sectionSize (planted 448 (le 4 0))
+    -- A section is empty.
+    ∷ fault Reason.sectionSize (planted 440 (le 4 0))
+    -- The variables are the bytes of the code.
+    ∷ fault Reason.filePlace (planted 452 (le 4 4096))
+    -- In the file, the variables come before the code.
+    ∷ fault Reason.filePlace (plantedBoth 412 (le 4 8192) 452 (le 4 4096))
+    -- The variables lie on the code.
+    ∷ fault Reason.sectionPlace (planted 444 (le 4 4096))
+    -- The code reaches into the variables.
+    ∷ fault Reason.sectionPlace (planted 400 (le 4 5000))
+    -- A page lies between two sections.
+    ∷ fault Reason.sectionPlace (planted 444 (le 4 12288))
+    -- The code may be written.
+    ∷ fault Reason.writableCode (planted 428 (le 4 0xE0000020))
+    -- The constants are shared.
+    ∷ fault Reason.sectionFlags (planted 508 (le 4 0x50000040))
+    -- The import address table is in a section with code.
+    ∷ fault Reason.tablePlace (planted 508 (le 4 0x60000020))
+    -- The import address table lies over the entry point.
+    ∷ fault Reason.tablePlace (plantedBoth 508 (le 4 0x60000020) 168 (le 4 16384))
+    -- The import directory lies over the import address table.
+    ∷ fault Reason.tablePlace (planted 272 (le 4 16384))
+    -- The debug directory lies over the relocation block.
+    ∷ fault Reason.tablePlace (planted 312 (le 4 16584))
+    -- The relocation block lies over the lookup tables.
+    ∷ fault Reason.tablePlace (planted 304 (le 4 16520 ++ le 4 12 ++ le 4 16532))
+    -- The import address table is not aligned.
+    ∷ fault Reason.tableAlignment (planted 360 (le 4 16388))
+    -- The relocation block is not aligned.
+    ∷ fault Reason.tableAlignment (planted 304 (le 4 16586))
+    -- The lookup table of a DLL is its import address table.
+    ∷ fault Reason.imports (planted 12328 (le 4 16384))
+    -- The name of a DLL lies in the lookup tables.
+    ∷ fault Reason.imports (planted 12360 (le 4 16484))
+    -- The hint of a function has an odd address.
+    ∷ fault Reason.imports (plantedBoth 12312 (le 8 16551) 12412 (le 8 16551))
+    -- The two tables name different functions.
+    ∷ fault Reason.imports (planted 12312 (le 8 16538))
+    -- A function has no name.
+    ∷ fault Reason.noImportName (planted 12430 [ 0 ])
+    -- A DLL has no name.
+    ∷ fault Reason.noImportName (planted 12475 [ 0 ])
+    -- A function is imported by its number.
+    ∷ fault Reason.imports
+        (plantedBoth 12288 (le 8 0x8000000000000001) 12388 (le 8 0x8000000000000001))
+    -- The import directory has no last entry.
+    ∷ fault Reason.imports (planted 12368 [ 1 ])
+    -- The file says that it can't be moved.
+    ∷ fault Reason.header (planted 150 (le 2 0x23))
+    -- The relocation block has an entry that is not skipped.
+    ∷ fault Reason.relocations (planted 12496 (le 2 0xA000))
+    -- The debug entry has a reserved field that is not 0.
+    ∷ fault Reason.buildId (planted 12500 [ 1 ])
+    -- The debug entry is of another type.
+    ∷ fault Reason.buildId (planted 12512 (le 4 2))
+    -- The debug data is larger than the hash.
+    ∷ fault Reason.buildId (planted 12516 (le 4 40))
+    -- The debug data is said to be elsewhere.
+    ∷ fault Reason.buildId (planted 12520 (le 4 16384))
+    -- The place of the debug data was never filled in.
+    ∷ fault Reason.buildId (planted 12524 (le 4 0))
+    -- There is a directory for thread-local storage.
+    ∷ fault Reason.directory (planted 336 (le 4 8192 ++ le 4 40))
+    -- The entry point is not in code.
+    ∷ fault Reason.entryPoint (planted 168 (le 4 8192))
+    -- The image is a page larger than its sections.
+    ∷ fault Reason.imageSize (planted 208 (le 4 24576))
+    -- The whole stack is committed.
+    ∷ fault Reason.stackSize (planted 232 (le 8 0x800000))
+    -- The stack is committed but for one page.
+    ∷ fault Reason.stackSize (planted 232 (le 8 0x7FF000))
+    -- It is no PE file.
+    ∷ fault Reason.header (planted 0 [ 0 ])
+    -- The file has no section.
+    ∷ fault Reason.sectionCount (planted 134 (le 2 0))
+    -- The file is empty.
+    ∷ fault Reason.tooShort (fileOf 0 [])
+    ∷ []
+
+unfoldable verdicts : List Fault → List (Result Image)
+verdicts [] = []
+verdicts (f ∷ rest) = parse f.file ∷ verdicts rest
+
+unfoldable expected : List Fault → List (Result Image)
+expected [] = []
+expected (f ∷ rest) = Result.refused f.why ∷ expected rest
+
+faults_are_refused : verdicts faults ≡ expected faults
+unfolding sample pieces piece entry le kernel32 user32 exitProcess writeFile beep planted
+    plantedBoth fault faults verdicts expected fileOf inPieces nth uint roundUp every within inTable
+    mayExecute mayRead mayWrite sectionAt sectionByte absent adjacent andThen demand directoryAt
+    directorySize endOf field fieldHolds fixed hasBuildId hasKnownFlags imageByte imageChecks
+    imageOf isAbsent isCode isInFile isInTable isNumber isPaged isWritableCode name need check
+    demandAll isStack noRelocations number between namesAt areAligned areInOrder isData placeInFile
+    inFileOrder parse readDlls readImage readSections readSlots text
+faults_are_refused = refl

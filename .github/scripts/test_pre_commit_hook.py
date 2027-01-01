@@ -31,6 +31,8 @@ class Hook(unittest.TestCase):
         tools = self.root / "tools/hooks"
         tools.mkdir(parents=True)
         shutil.copy2(ROOT / "tools/hooks/pre-commit", tools / "pre-commit")
+        (self.root / "tools/maintainer").mkdir()
+        shutil.copy2(ROOT / "tools/maintainer/sandboxed.sh", self.root / "tools/maintainer/sandboxed.sh")
         shutil.copy2(ROOT / "tools/no-core-in-checkout.sh", self.root / "tools/no-core-in-checkout.sh")
         self.git("init", "-q", "-b", "main")
         self.git("config", "core.hooksPath", "tools/hooks")

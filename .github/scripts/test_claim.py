@@ -144,6 +144,19 @@ class ClaimLimit(unittest.TestCase):
         ])
         self.assertEqual(fake.open_claims("ada"), 1)
 
+    def test_documentation_issues_have_a_larger_limit_and_are_counted_apart(self):
+        docs, full = [claim.DOCS, "claimed"], claim.DOCS_LIMIT
+        self.assertGreater(full, claim.LIMIT)
+        fake = FakeGitHub([seed(n, "ada", docs) for n in range(1, full)] + [seed(n, "ada", ["claimed"]) for n in range(101, 110)]
+                          + [seed(201, labels=[claim.DOCS]), seed(202, labels=[claim.DOCS]), seed(203), seed(204)])
+        results = [claim.claim(n, "ada", REPO, call=fake.call, read=fake.read) for n in (201, 202, 203, 204)]
+        self.assertEqual(results, ["claimed", "limit", "claimed", "limit"])
+        self.assertIn("already have %d open" % full, fake.issue(202)["comments"][0])
+        # A second claim at the same moment is given back at the same limit.
+        counts = iter([full - 1, full + 1])
+        self.assertEqual(claim.claim(202, "ada", REPO, call=fake.call, read=fake.read, count=lambda who, repo: next(counts)), "over-limit")
+        self.assertIn("the limit of %d" % full, fake.issue(202)["comments"][-1])
+
     def test_open_claims_propagates_a_read_error(self):
         fake = FakeGitHub([seed(1, "ada", ["claimed"])])
         fake.fail_read = lambda path: True
@@ -427,6 +440,15 @@ class Wired(unittest.TestCase):
         self.assertNotIn("Never checks out code", text)
         self.assertLess(text.index("actions/checkout"), text.index("python3 -B .github/scripts/claim.py"))
         self.assertTrue(SCRIPT.is_file())
+
+
+class Commands(unittest.TestCase):
+    def test_each_command_does_its_own_work_and_other_text_does_none(self):
+        from unittest import mock
+        with mock.patch.object(claim, "claim", lambda *a, **k: "claimed-it"), mock.patch.object(claim, "release", lambda *a, **k: "released-it"):
+            done = [claim.handle({}, "someone", "o/r", body) for body in
+                    ("/claim", "/claim please\nmore", "/release", "C:/Program Files/Git/release", "I would /claim this", "", None)]
+        self.assertEqual(done, ["claimed-it", "claimed-it", "released-it", "released-it", "ignored", "ignored", "ignored"])
 
 
 if __name__ == "__main__":

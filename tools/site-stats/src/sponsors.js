@@ -12,7 +12,6 @@
 // Any failure to read the list stops the run with nothing written, so the
 // last good files stay. A picture that cannot be read is not a failure: the
 // sponsor is shown with their last picture, or with a letter.
-import { THEMES } from "./table.js";
 
 export const ORG = "openrattleorg";
 export const VERSION = 1;
@@ -22,6 +21,11 @@ export const LIMITS = {
   bytes: 40000, // the largest picture taken
   together: 10, // pictures asked for at once
 };
+const THEMES = {
+  light: { page: "#ffffff", head: "#f6f8fa", ours: "#fff1e5", line: "#d0d7de", text: "#1f2328", soft: "#59636e" },
+  dark: { page: "#0d1117", head: "#151b23", ours: "#3d1f0a", line: "#3d444d", text: "#f0f6fc", soft: "#9198a1" },
+};
+
 const API = "https://api.github.com/graphql";
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,99})$/;
 const AVATAR = /^https:\/\/avatars\.githubusercontent\.com\/[A-Za-z0-9/._?=&%-]{1,300}$/;

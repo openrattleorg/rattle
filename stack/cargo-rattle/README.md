@@ -10,6 +10,8 @@ author and a user run outside Bazel:
 $ cargo rattle new NAME         # start a package in a new folder (init: in this one)
 $ cargo rattle run [-- ARGS]    # build the program with its dependencies, and run it
 $ cargo rattle build            # build, with no proofs (also: check, clean)
+$ cargo rattle doctor           # say whether a build can start here, and what is missing
+$ cargo rattle watch            # check again after each change (-x "test": another command)
 $ cargo rattle pack [FOLDER]    # make NAME-VERSION.zip; print its sha256
 $ cargo rattle add URL          # download, check sha256, write the dependency entry
 $ cargo rattle add --git URL    # the same for a package of a git repository, at a commit
@@ -20,6 +22,7 @@ $ cargo rattle proof-status     # render the verdict table: what proved what
 $ cargo rattle metadata [FOLDER] # the package and its dependencies, as JSON
 $ cargo rattle tree [FOLDER]     # print the dependency graph, as cargo tree does
 $ cargo rattle lock [FOLDER]     # write Rattle.lock.json; --locked checks that it is current
+$ cargo rattle advisories [FOLDER] # check the lock against the advisory list; exit 1 on a match
 $ cargo rattle vendor [PATH]     # copy every dependency's source into the repo, as cargo vendor does
 $ cargo rattle tree -p NAME      # in a workspace: one member (also --workspace, --exclude)
 $ cargo rattle bench [FILTER]    # time the programs in benches/, as cargo bench and criterion do
@@ -169,7 +172,7 @@ computer, is built again. Where that key cannot be kept, every build runs. The c
 that ends has no use for it. A library is built by the compiler's steps (`interface`, `bodies`,
 `object`) into `target/debug/NAME.rti` and its companions. `check` runs `interface` and `bodies` only,
 into `target/check`: it reads the code and checks its types, which is what a type error needs, and
-makes no program. A crate may name the same crates there as in `build`. `clean` removes `target` (`--release`: only `target/release`) and says how much; a
+makes no program. A crate may name the same crates there as in `build`. `clean` removes `target` (`--release`: only `target/release`; `--dry-run`: nothing) and says how much; a
 `target` that is a link is unlinked and what it points to is left alone.
 
 **Several programs, examples and tests.** As Cargo does, the commands find these in the package's folders,
@@ -331,8 +334,9 @@ still have the old entry.
 
 The package index ([rfcs/0554-package-index.md](../../rfcs/0554-package-index.md)) is a
 Git repository, `openrattleorg/crates-index`, with one JSON Lines file for each
-package. Publishing is adding one line to one file. `publish` and `yank` make that
-line and check it, on your machine, by the rules that the index's validator
+package. Publishing appends a version record and adds the initial owners record
+for a new package. `publish` and `yank` make their records and check them locally
+by the rules that the index's validator
 (`.github/scripts/crate_index.py`) applies to the pull request, so that a refusal
 comes before the pull request and not after it.
 
@@ -356,9 +360,10 @@ Nothing was sent.
    upload is what `publish` checked.
 3. `cargo rattle publish --submit` (same arguments) asks the URL for the archive,
    refuses if the bytes are not the ones it hashed, and then, with your own `gh`
-   login, forks the index, adds the line on a branch and opens the pull request.
-   It prints those four steps before it takes the first. The bot then validates and
-   merges. By hand, you add the printed line to the printed file yourself.
+   login, forks the index, creates a branch, writes the records and opens the pull request.
+   It prints those four steps before it takes the first. The validation workflow
+   reports its verdict, and a maintainer reviews and merges by hand. You can also add the
+   printed records to the named file and open the pull request yourself.
 
 `publish` takes a folder, a `.zip` that `pack` made, or (as the RFC writes it) the
 `https://` URL of an uploaded archive, which it downloads. `yank NAME VERSION REASON`
@@ -376,9 +381,8 @@ license, repository); the manifest's keys; the names in the archive (V5: one top
 folder, no `..`, no Windows device or Bazel file name, depth and length); the host of
 the URL against `hosts.txt`; the name against `reserved.txt` and, for a folder index,
 against the other names (V2); that the version is new, and that you are an owner of an
-existing package; that each `requires` exists and is not yanked (but a manifest with `requires`, or a
-`deps` entry naming a crate of another package, is refused for now: `crates.bzl` refuses
-both until step 3 of the RFC for packages, so no one could build the package). What only the bot
+existing package; that each `requires` exists and is not yanked, and that a `deps` entry naming a
+crate of another package names one in `requires`. What only the bot
 can check is left to it, and `publish` says so: the contents of the zip beyond its
 names, a name's likeness to others when the index is an address, and what the URL
 serves for the bot.
@@ -575,6 +579,49 @@ cargo rattle: Rattle.lock.json is up to date
   than `lock` and `vendor`; reading the lock file in Bazel, which would change `crates.bzl`.
   Feature flags are not part of this. For a workspace, see "Workspaces" below.
 
+## Advisories
+
+`cargo rattle advisories [FOLDER]` checks every package of `Rattle.lock.json` against the
+advisory list that ships with the tool, `stack/cargo-rattle/advisories.json`, and exits 1
+when a locked package has a known vulnerability, as `cargo audit` does against the RustSec
+database. It reads local files only and never downloads, and in a workspace it reads the
+root's lock, the one `lock --locked` checks.
+
+```console
+$ cargo rattle advisories
+cargo rattle: no known vulnerabilities in the 2 package(s) of Rattle.lock.json
+```
+
+The list is JSON for the same reason the lock file is: the script is the standard library
+alone, and this is package data beside it. Each entry names the `package`, the exact
+`affected` versions, the `fixed` version and a `description`:
+
+```json
+{
+  "format_version": 1,
+  "advisories": [
+    {
+      "package": "core",
+      "affected": ["1.0.0", "1.2.0"],
+      "fixed": "1.2.3",
+      "description": "the parser overflows on long input"
+    }
+  ]
+}
+```
+
+- **Why the list ships with the tool.** A project that carried its own copy would simply
+  empty it. The list is reviewed like the rest of the tool: an entry lands by pull request,
+  and a malformed one (a version that is not `1.2.3`, a missing field) is a refusal naming
+  it, never a package that goes unchecked by accident. It starts empty: an entry names a
+  vulnerability someone has reviewed, so none is invented to fill the file.
+- **What it matches.** The exact versions in `affected`, by name and version, over every
+  entry of the lock's `packages` — the transitive dependencies too, which is the point: a
+  vulnerability one package deep still reaches the program. A version the advisory does not
+  name is not a match, even when it is the `fixed` one.
+- **What it is not.** `audit`, planned in [rfcs/0554-package-index.md](../../rfcs/0554-package-index.md),
+  compares the lock with the index (yanks and hashes); this command never asks the index.
+
 ## Vendor
 
 `cargo rattle vendor [PATH]` copies the source of every package in the `packages` of
@@ -755,8 +802,12 @@ Where it follows `cargo search`: the output, `--limit` (10 by default, at most 1
   package file by package file and needs no network.
 - **The search is by words in the name and the description**, done here, not by a server
   (the RFC has none). There are no keywords or categories in a record.
-- **`search.json` is not trusted**: it is at most 4 MiB, each entry has to have the form that
-  the builder writes, and one that does not ends the command.
+- **`search.json` is limited to 4 MiB.** Each entry must be an object with string
+  `name`, `version` and `description` fields and a boolean `yanked`. An invalid
+  version or a missing field or wrong type refuses the listing. An otherwise valid
+  entry with a name this client cannot read is skipped. The warning on stderr gives
+  only the count of skipped entries. If all entries are skipped, search also reports
+  no matches on stderr and exits 0 with empty stdout.
 - A value of `--limit` outside 1 to 100 is refused.
 
 ## Workspaces
@@ -1068,6 +1119,39 @@ Not there: `--save-baseline`, `--baseline`, throughput, plots, benchmarks that n
 another package (refused, as for the doc tests), `#[bench]` functions inside a library, and
 benchmarks of a package that is not a folder with a `Rattle.json`.
 
+## Doctor
+
+```console
+$ cargo rattle doctor
+ok      compiler    /home/me/.rattle/rattle-x86_64-linux/rattle, for x86_64-linux
+ok      project     /home/me/hello/Rattle.json
+ok      C compiler  /usr/bin/cc
+note    bazel       not on PATH: proofs and the `rattle_test` targets need it
+ok      git         /usr/bin/git
+ok      gh          /usr/bin/gh
+
+ready to build
+```
+
+`doctor` looks for the compiler that `build` takes, starts it once, and reads the manifests of the project
+you are in. A `problem` stops a build, and makes the exit status 1; its line says what to do. A `note` is
+something that only some commands need. It changes nothing, downloads nothing, and starts no compiler that
+`build` refuses. `--compiler` and `--manifest-path` are those of `build`.
+
+## Watch
+
+```console
+$ cargo rattle watch                      # cargo rattle check, and again after each change
+$ cargo rattle watch -x check -x "test parser"
+```
+
+`watch` runs `check`, waits until a file of the package or workspace changes, and runs it again, until
+Ctrl+C. `-x` names another command, with its arguments; give it several times for several commands, which
+run in that order until one fails. Files that are saved together start one run, and a file saved during a
+run starts another. It looks at the files twice a second. It passes over `target`, hidden files and folders,
+and links, so a dependency outside the workspace is not watched. A command that writes files elsewhere in
+the project starts itself again.
+
 ## Coverage
 
 ```console
@@ -1334,6 +1418,7 @@ order of crates, what makes a build fresh, a failed build and Ctrl+C, paths with
 letters, packages by path and by archive, and the status lines. The compiler is a stand-in (`run_compiler`),
 so no test needs the real one; with `RATTLE_COMPILER` set to a Linux compiler package it also builds and runs
 real programs.
+`tests/test_clean.py` covers `clean --dry-run` and the removal of a read-only file.
 `tests/test_package_targets.py` covers `src/bin/`, `examples/` and `tests/`: what is found, each refusal, the
 right program for each name, and passing, failing and unbuildable tests, with and without a Bazel module; with
 `RATTLE_COMPILER` set it also builds and runs a real package.
@@ -1370,6 +1455,8 @@ coverage leads to.
 `tests/test_workspace.py` covers workspaces: the finding of members (paths, globs, `exclude`,
 `default-members`), each refusal, the lock at the root and `--locked` for it, `-p`,
 `--workspace` and `--exclude` for `tree` and `test`, `metadata`, `vendor` and `update`.
+`tests/test_doctor_and_watch.py` covers `doctor` and `watch`: what is a problem and what a note, which files count,
+and which saves start a run, with a stand-in for the clock.
 `tests/test_workspace_build.py` covers `build`, `run`, `check`, `test` and `clean` in one: which members are
 taken, the shared `target`, and the outputs that two members may not both write.
 

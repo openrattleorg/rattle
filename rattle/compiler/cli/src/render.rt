@@ -5,7 +5,7 @@
 
 use crate::messages;
 use base::{ItemId, SourceFile, Span, checked};
-use driver::{Diagnostic, Session};
+use driver::{Diagnostic, Error, Session};
 use syntax::TokenKind;
 
 pub fn errors(session: &Session, errors: &[Diagnostic]) -> String {
@@ -14,6 +14,134 @@ pub fn errors(session: &Session, errors: &[Diagnostic]) -> String {
         report.push_str(&error(session, found));
     }
     with_count(&report, errors.len())
+}
+
+/// The report of `--diagnostic-format json`: how many errors there are, and as many of them as the text prints.
+pub fn json_errors(session: &Session, errors: &[Diagnostic]) -> String {
+    let mut report = format!(
+        "{{\"version\":1,\"error_count\":{},\"diagnostics\":[",
+        errors.len(),
+    );
+    for (index, found) in errors.iter().take(limits::MAX_PRINTED_ERRORS).enumerate() {
+        if index != 0 {
+            report.push(',');
+        }
+        report.push_str("{\"severity\":\"error\",\"kind\":");
+        json_string(&mut report, error_kind(found.error()));
+        report.push_str(",\"code\":");
+        match found.error().code() {
+            Some(code) => json_string(&mut report, code),
+            None => report.push_str("null"),
+        }
+        report.push_str(",\"message\":");
+        json_string(&mut report, &messages::error_about(found.error(), found.name()));
+        report.push_str(",\"location\":");
+        json_location(&mut report, session, found.module(), found.span());
+        report.push_str(",\"macro_expansion\":[");
+        for (index, &(module, span)) in found.in_macros().iter().enumerate() {
+            if index != 0 {
+                report.push(',');
+            }
+            json_location(&mut report, session, module, span);
+        }
+        report.push_str("]}");
+    }
+    report.push_str("]}");
+    report
+}
+
+/// The report on a build that failed for a reason with no place in a source.
+pub fn json_build_error(text: &str) -> String {
+    let mut report = String::from(
+        "{\"version\":1,\"error_count\":1,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"build\",\"code\":null,\"message\":",
+    );
+    json_string(&mut report, text);
+    report.push_str(",\"location\":null,\"macro_expansion\":[]}]}");
+    report
+}
+
+/// The part of the compiler that found it.
+fn error_kind(error: &Error) -> &'static str {
+    match error {
+        Error::Syntax(_) => "syntax",
+        Error::Resolve(_) => "resolve",
+        Error::Types(..) => "type",
+        Error::Traits(..) => "trait",
+        Error::Borrows(_) => "borrow",
+        Error::Elaborate(..) | Error::MissingVariants { .. } => "elaboration",
+        Error::Lower(_) => "lowering",
+        Error::Internal(_) => "internal",
+        _ => "compile",
+    }
+}
+
+/// Appends the file and those of its bytes that `span` stands for, or `null` for a module that has no source here.
+fn json_location(text: &mut String, session: &Session, id: ItemId, span: Span) {
+    let Some(module) = session.modules().iter().find(|it| it.id() == id) else {
+        text.push_str("null");
+        return;
+    };
+    text.push_str("{\"file\":");
+    json_string(text, module.path());
+    let (file, read) = (module.bytes_as_read(), module.source().as_str().as_bytes());
+    let end = span.start().saturating_add(span.len());
+    let start = place_in_file(&file, read, span.start() as usize, false);
+    let end = place_in_file(&file, read, end as usize, true).max(start);
+    text.push_str(&format!(",\"start_byte\":{start},\"end_byte\":{end}}}"));
+}
+
+/// Where the byte `at` of a module's text is in its file. The text lacks a byte order mark and a `#!` line, and what conditions
+/// leave out of a line can change its length, but no line changes its number. A place inside a changed part stands for that whole
+/// part, so this is its start or its end.
+fn place_in_file(file: &[u8], text: &[u8], at: usize, is_end: bool) -> usize {
+    let line = text.iter().take(at).filter(|it| **it == b'\n').count();
+    let (text_start, text_line) = nth_line(text, line);
+    let (start, file_line) = nth_line(file, line);
+    let column = at.saturating_sub(text_start);
+
+    let same_after = text_line.iter().rev().zip(file_line.iter().rev()).take_while(|it| it.0 == it.1).count();
+    let file_end = start.saturating_add(file_line.len());
+    let after = text_line.len().saturating_sub(column);
+    if after <= same_after {
+        return file_end.saturating_sub(after);
+    }
+    let same_before = text_line.iter().zip(file_line.iter()).take_while(|it| it.0 == it.1).count();
+    if is_end && column > same_before {
+        return file_end.saturating_sub(same_after);
+    }
+    start.saturating_add(column.min(same_before))
+}
+
+/// A line without its end, and where it starts.
+fn nth_line(text: &[u8], line: usize) -> (usize, &[u8]) {
+    let mut start = 0usize;
+    for (index, found) in text.split(|it| *it == b'\n').enumerate() {
+        if index == line {
+            return (start, found);
+        }
+        start = start.saturating_add(found.len()).saturating_add(1);
+    }
+    (text.len(), &[])
+}
+
+/// Appends `value` as a JSON string.
+fn json_string(text: &mut String, value: &str) {
+    text.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\n' => text.push_str("\\n"),
+            '\r' => text.push_str("\\r"),
+            '\t' => text.push_str("\\t"),
+            '\u{0000}'..='\u{001f}' => {
+                let code = character as u32;
+                text.push_str(&format!("\\u{code:04x}"));
+            }
+            _ => text.push(character),
+        }
+    }
+    text.push('"');
 }
 
 /// An error in what a macro wrote is shown there, and then at each call that led to it.

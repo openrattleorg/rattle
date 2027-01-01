@@ -37,8 +37,8 @@
 //! | `recordlayer` | the record layer of one connection: sorting records by type before opening, joining messages, cutting output into records |
 //!
 //! The tests are in a `mod tests` at the bottom of each source file, and in
-//! `traces.rs` (the traces of RFC 8448, hellos of real clients, and the
-//! mutation tests that go through every module). `openssl_sessions.rs` opens recorded sessions of
+//! `traces.rt` (the traces of RFC 8448, hellos of real clients, and the
+//! mutation tests that go through every module). `openssl_sessions.rt` opens recorded sessions of
 //! OpenSSL with `record` and checks their Finished messages with `schedule`.
 
 pub mod client;

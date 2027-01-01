@@ -7,9 +7,8 @@ use core::str;
 use core::time::Duration;
 use crate::fs;
 use crate::io::{self, ErrorKind};
-use crate::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, parse};
+use crate::net::{IpAddr, Ipv4Addr, SocketAddr, zone};
 use crate::slice::ToVec;
-use crate::string::String;
 use crate::vec::Vec;
 
 const PORT: u16 = 53;
@@ -99,44 +98,11 @@ impl Resolver {
     }
 }
 
-/// A link-local IPv6 address names its interface after a `%`, as in `fe80::1%eth0`.
 #[partial]
 #[never_panics]
 #[unconfined]
 fn server(word: &[u8]) -> Option<SocketAddr> {
-    let text = str::from_utf8(word).ok()?;
-    match text.split_once('%') {
-        Some((address, zone)) => {
-            let scope = interface_index(zone)?;
-            Some(SocketAddr::V6(SocketAddrV6::new(parse::ipv6(address)?, PORT, 0, scope)))
-        }
-        None => Some(SocketAddr::new(parse::ip(text)?, PORT)),
-    }
-}
-
-/// The index of an interface that is given by its name, or else by the index itself.
-#[partial]
-#[never_panics]
-#[unconfined]
-fn interface_index(zone: &str) -> Option<u32> {
-    if let Some(index) = index_of_name(zone) {
-        return Some(index);
-    }
-    if zone.as_bytes().iter().all(|byte| byte.is_ascii_digit()) { zone.parse::<u32>().ok() } else { None }
-}
-
-#[partial]
-#[never_panics]
-#[unconfined]
-fn index_of_name(name: &str) -> Option<u32> {
-    // It becomes one part of a path, so it can't lead to another folder.
-    if name.as_bytes().contains(&b'/') {
-        return None;
-    }
-    let mut path = String::from("/sys/class/net/");
-    path.push_str(name);
-    path.push_str("/ifindex");
-    fs::read_to_string(path).ok()?.as_str().trim_ascii_end().parse::<u32>().ok()
+    zone::address(str::from_utf8(word).ok()?, PORT)
 }
 
 fn is_comment(word: &[u8]) -> bool {

@@ -750,7 +750,7 @@ impl Cache {
         Self::file_in(self.dir.join("records"), name, ".decls.oantt")
     }
 
-    /// `<folder>/<name><ending>`; for a name of over [`Cache::LONGEST_NAME_SPELLED`] bytes,
+    /// `<folder>/<name><ending>`; for a name of over [`Cache::LONGEST_NAME_SPELLED`] bytes, or one that is no single file name,
     /// `<folder>/long/<the name's sha256, 64 hex digits><ending>`, so that no length of name makes a
     /// file name that the file system refuses. The two forms lie in two
     /// folders, and a module's name holds no `/`, so neither can be taken for the other. Whose file
@@ -761,7 +761,10 @@ impl Cache {
         name: &str,
         ending: &str,
     ) -> std::path::PathBuf {
-        if name.len() <= Self::LONGEST_NAME_SPELLED {
+        // (a name that a caller made up could lead out of the folder, as `/a` and `../a` do)
+        let mut parts = std::path::Path::new(name).components();
+        let one = matches!(parts.next(), Some(std::path::Component::Normal(it)) if it == name);
+        if one && name.len() <= Self::LONGEST_NAME_SPELLED {
             return folder.join(format!("{name}{ending}"));
         }
         let digest = crate::artifact::sha256(name.as_bytes());
@@ -1080,4 +1083,24 @@ pub(super) fn side_by_side<A: Send, B: Send>(
             })
             .collect()
     })
+}
+
+#[cfg(test)]
+mod cache_file_tests {
+    use super::Cache;
+    use std::path::{Path, PathBuf};
+
+    /// The module's name may be a caller's own word: the cached file lies under the cache's folder whatever it says.
+    #[test]
+    fn no_module_name_leads_out_of_the_cache() {
+        let folder = PathBuf::from("cache");
+        for name in ["/etc/passwd", "../up", "a/../../up", "..", ".", "a/", ""] {
+            let at = Cache::file_in(folder.clone(), name, ".oantt");
+            assert_eq!(at.parent(), Some(folder.join("long").as_path()), "{name}");
+        }
+        for name in ["l.M", "Prim", "a b.c", "..x"] {
+            let at = Cache::file_in(folder.clone(), name, ".oantt");
+            assert_eq!(at.parent(), Some(Path::new("cache")), "{name}");
+        }
+    }
 }

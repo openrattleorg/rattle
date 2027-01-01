@@ -1,54 +1,30 @@
-"""pages.yml publishes to Cloudflare Pages only from main."""
+"""pages.yml only builds the web page. It is published from the maintainer's Mac (tools/maintainer/deploy-site.sh)."""
 import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = ROOT / ".github/workflows/pages.yml"
-PUBLISH = "Publish to Cloudflare Pages"
-MAIN_ONLY = "github.ref == 'refs/heads/main'"
+# What a workflow needs to publish: a secret, or a tool that uploads the site.
+PUBLISHES = re.compile(r"\bsecrets\b|wrangler|pages deploy|indexnow|id-token|contents: write", re.I)
 
 
-def publish_step(text: str) -> str:
-    """The Publish step's own lines."""
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
-        if line.strip() == f"- name: {PUBLISH}":
-            out = [line]
-            for nxt in lines[i + 1:]:
-                if re.match(r"^\s*- ", nxt):
-                    break
-                out.append(nxt)
-            return "\n".join(out)
-    raise AssertionError(f"pages.yml has no step named {PUBLISH!r}")
-
-
-def publishes_only_from_main(text: str) -> bool:
-    step = publish_step(text)
-    found = re.search(r"(?m)^\s+if:\s*(.+?)\s*$", step)
-    if found is None:
-        return False
-    cond = found[1]
-    if cond.startswith("${{") and cond.endswith("}}"):
-        cond = cond[3:-2].strip()
-    return cond == MAIN_ONLY
+def publishing_lines(text: str) -> list[str]:
+    """The lines, without comments, that a publish would need."""
+    return [line.strip() for line in text.splitlines() if PUBLISHES.search(line.split("#")[0])]
 
 
 class PagesWorkflow(unittest.TestCase):
-    def test_publish_runs_only_on_main(self):
-        """A manual run on another branch may build, but must never deploy that branch."""
+    def test_the_workflow_only_builds(self):
+        """Whoever can push a branch can start a workflow with the repository's secrets, so no login of the site is one."""
         text = PAGES.read_text(encoding="utf-8")
-        self.assertIn("--branch=main", publish_step(text))
-        self.assertTrue(
-            publishes_only_from_main(text),
-            f"{PUBLISH} must have `if: {MAIN_ONLY}` so another branch cannot publish",
-        )
+        self.assertIn("build_site.sh", text)
+        self.assertEqual(publishing_lines(text), [])
 
-    def test_removing_the_condition_fails_the_check(self):
-        text = PAGES.read_text(encoding="utf-8")
-        removed = re.sub(r"(?m)^\s+if:.*github\.ref.*\n", "", text, count=1)
-        self.assertNotEqual(removed, text, "pages.yml has no github.ref condition to remove")
-        self.assertFalse(publishes_only_from_main(removed))
+    def test_a_publish_step_is_noticed(self):
+        for line in ("          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}", "          npx wrangler pages deploy site",
+                     "          TOKEN: ${{ secrets['ANY'] }}", "  id-token: write"):
+            self.assertEqual(publishing_lines("steps:\n" + line), [line.strip()])
 
 
 if __name__ == "__main__":

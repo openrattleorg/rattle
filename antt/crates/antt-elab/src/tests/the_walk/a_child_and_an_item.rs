@@ -303,13 +303,6 @@ fn a_child_spelled_like_the_library_covers_it_whether_or_not_it_can_be_had() {
                 ],
             )
         };
-        if ignores_case(&tree("lib.D.K.y")) {
-            // where the filesystem ignores case, `src/D/K/lib.antt` is also `src/D/K/Lib.antt`, the
-            // folder's own text: the loader refuses the two files, and the child is no child to cover
-            let why = why_the_module_stops(&tree("lib.D.K.y"), "D.K");
-            assert!(why.contains("it has two files"), "{child}{why}");
-            continue;
-        }
         for cache in [false, true, true] {
             let why = why_t_is_refused(&tree("lib.D.K.y"), "D.K", cache);
             assert!(why.starts_with("`lib.D.K.y`: "), "{child}{why}");
@@ -354,28 +347,4 @@ fn a_name_that_an_open_line_brings_hides_the_files_own_child() {
             assert_eq!(header_lines(&tree, "lib.D", &["paths"]), ["paths "], "{d}");
         }
     }
-}
-
-/// Whether the filesystem under `tree` ignores the case of names, as APFS and NTFS do by default.
-fn ignores_case(tree: &Tree) -> bool {
-    let root = tree.path("src");
-    let upper = root.join("CASE-PROBE");
-    std::fs::write(&upper, "").expect("the probe is written");
-    let ignores = root.join("case-probe").exists();
-    std::fs::remove_file(&upper).expect("the probe is removed");
-    ignores
-}
-
-/// The words that stop the module `lib.{root}` of `tree`, from nothing.
-fn why_the_module_stops(tree: &Tree, root: &str) -> String {
-    let pf = tree.path("antt-project.json");
-    let root = root.to_string();
-    antt_terms::with_large_stack(move |stack| {
-        let p = crate::project::Project::read(&pf).expect("project file");
-        let mut resolve = crate::session::ProjectModules::new(p, 0);
-        let checked = check_modules(std::slice::from_ref(&root), &mut resolve, opts(stack))
-            .expect("the session opens");
-        let m = checked.module(&format!("lib.{root}")).expect("reported");
-        format!("{:?}", m.stopped)
-    })
 }

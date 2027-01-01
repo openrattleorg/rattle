@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 mod account;
 mod apple;
 mod certificates;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod desktop;
 mod known;
 
@@ -49,6 +49,8 @@ struct Behaviour {
     token_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     /// The scope that the app has to ask for.
     scope: &'static str,
+    /// The issuer asserted by this test provider's ID token.
+    token_issuer: Option<&'static str>,
     /// A part of the claims, and what stands there instead, with `{at}` in both.
     claims: (&'static str, &'static str),
     issued_at: u64,
@@ -192,7 +194,7 @@ impl Inside {
         }
         let claims = format!(
             r#"{{"iss":"{}","sub":"24400320","aud":"{CLIENT}","nonce":"{}","exp":{},"iat":{}}}"#,
-            self.issuer, one.nonce, behaviour.issued_at + 3600, behaviour.issued_at
+            behaviour.token_issuer.unwrap_or(&self.issuer), one.nonce, behaviour.issued_at + 3600, behaviour.issued_at
         );
         let (old, new) = behaviour.claims;
         let (old, new) = (old.replace("{at}", &self.issuer), new.replace("{at}", &self.issuer));
@@ -205,13 +207,13 @@ impl Inside {
         json(200, &format!(r#"{{"access_token":"an access token","token_type":"Bearer","expires_in":3600,"refresh_token":"{refresh}","id_token":"{input}.{signature}"}}"#))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn authorize_desktop(&self, request: &Request) -> Response {
         let query = request.query.as_deref().unwrap();
         let ask = |name: &str| field(query, name).unwrap();
         assert_eq!(ask("response_type"), "code");
         assert_eq!(ask("client_id"), CLIENT);
-        assert_eq!(ask("scope"), "openid email");
+        assert_eq!(ask("scope"), lock(&self.behaviour).scope);
         assert_eq!(ask("code_challenge_method"), "S256");
         let redirect_uri = ask("redirect_uri");
         let code = format!("code-{}", self.codes.fetch_add(1, Ordering::SeqCst));
@@ -272,6 +274,7 @@ impl Provider {
                 public: false,
                 token_gate: None,
                 scope: "openid email",
+                token_issuer: None,
                 claims: ("", ""),
                 issued_at: NOW,
                 documents: None,
@@ -313,7 +316,7 @@ impl Provider {
             .route("POST", "/revoke", Box::new(move |call: &Call| {
                 revoke.revoke(call.request.header("Authorization"), std::str::from_utf8(call.body).unwrap())
             }) as Handler);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let router = {
             let provider = Arc::clone(&inside);
             router.route("GET", "/authorize", Box::new(move |call: &Call| provider.authorize_desktop(call.request)) as Handler)

@@ -2,7 +2,7 @@
 //! and #1421.
 //!
 //! Owns: the loop of each cloud. The one at the top of the crate is the AWS
-//! Lambda runtime loop (`run`, `serve`), with the conversion between an HTTP event (a Lambda function URL or an API Gateway HTTP API,
+//! Lambda runtime loop (`run`, `serve`, `run_json`, `serve_json`), with the conversion between an HTTP event (a Lambda function URL or an API Gateway HTTP API,
 //! payload version 2.0) and the app's own `Router<Handler>`. The same router
 //! that `server::serve` puts on a socket answers here unchanged: `invoke`
 //! writes the event as an HTTP/1.1 request, lets `server::handle` answer it
@@ -10,7 +10,11 @@
 //! 404 and 405, the body limit, `HEAD` and a handler that panics (500) behave
 //! exactly as they do behind a socket.
 //!
-//! The properties it keeps, tested in `tests.rs`: a method, path, query,
+//! A function that only computes something needs no router: `run_json` reads
+//! the event itself as the function's input and answers with its output, both
+//! as JSON. The two kinds share one loop.
+//!
+//! The properties it keeps, tested in `tests.rt`: a method, path, query,
 //! header or cookie that could end its line or smuggle a second field is
 //! refused as a bad event, and the app never sees it; the client's own
 //! `Content-Length`, `Transfer-Encoding` and `Connection` are dropped, the
@@ -32,7 +36,7 @@
 //! Cloudflare Workers run wasm, not a native binary, so they are not this
 //! crate's: a stack app goes there once `ui-web`'s wasm build can host it.
 //!
-//! Like `ui`, these files are Rattle's Rust dialect (`.rs`), so Rattle builds
+//! Like `ui`, these files are Rattle's Rust dialect, so Rattle builds
 //! them; contracts come when a file is renamed to `.rt`.
 
 pub mod azure;
@@ -44,9 +48,11 @@ pub mod google;
 pub mod oracle;
 mod request;
 mod runtime;
+mod typed;
 
 pub use event::{invoke, BadEvent};
-pub use runtime::{run, serve, Error};
+pub use runtime::{run, run_json, serve, serve_json, Error};
+pub use typed::HandlerError;
 
 /// The port in the environment variable `name`, None when it is not set.
 fn port(name: &str) -> std::io::Result<Option<u16>> {

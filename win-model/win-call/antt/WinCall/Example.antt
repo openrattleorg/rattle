@@ -1,0 +1,313 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Only in AnTT.
+-- One call of `WriteFile`, from its start to its return: two bytes go to a standard stream. It has
+-- five arguments, so the last one is on the stack, at `rsp + 32` at the call.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from WinCall.After use isKept
+from WinCall.Before use
+    IsLent, areApart, argumentWord, argumentsEnd, compatible, compatibleAll, inSpan, isScratch,
+    mxcsrControl, spanOf, spans, spansFrom, x87Control
+from WinCall.Call use InProcess, Returns, zerosGiven
+from WinCall.During use
+    Allowed, During, Rely, Starts, hits, inRead, inWritten, mayWrite, mustRest, written
+from WinCall.Machine use Assumed, Moment, Program, bytesAt, gpr, returnAddress, seen, wordAt
+from WinCall.Widths use bitsFor, listedBits, narrow, paramBits, resultBits
+from WinUser.Api use Api
+use WinUser.Bytes
+use WinUser.Check
+use WinUser.Rows
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Kind, Reply
+use WinUser.State
+from WinUser.State use State
+use WinUser.Step
+from X86.Base.Address use Bytes-loc
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use eqBits, ◌#◌, ◌==◌
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, MemEvent, Memory, Serve, StoreKind, enqueue, eqAgent, noteWrites
+from X86.Proofs.Basics use and_left, and_right, beq_false_of_ne, by_cases, eq_of_beq, get_set_other
+use X86.Proofs.Unfold
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, UserRegs, eqGpr
+from X86.State.X87 use X87Control-ofBits
+from X86.Std.List use all, contains
+from X86.Std.Nat use eqNat
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The program
+
+-- Its image starts at 0x4000 and its stack at 0x10000.
+abbrev pub program : Program
+program = record {
+  place = λ a. a;
+  own = λ a. leb 0x4000 a && ltb a 0x20000;
+  usable = λ a. leb 0x10000 a && ltb a 0x20000;
+  readable = λ a. leb 0x4000 a && ltb a 0x20000;
+  separate = λ a b _ _ e. e;
+  stackLow = λ _. 0x10000;
+  table = 0x4000;
+  imports = λ n. cond (eqb n 5) (some Api.WriteFile) none;
+}
+
+abbrev pub assumed : Assumed
+assumed = record { stackBytes = λ _. 0x1000; orders = λ _. true }
+
+-- The byte at `a`, if the word at `start` is `value`, and else `other`.
+abbrev pub withWord : (start value a other : ℕ) → ℕ
+withWord start value a other =
+    cond (leb start a && ltb a (start + 8)) (value / 256 ^ (a - start) % 256) other
+
+-- `hi` at 0x5000, slot 5 of the table, the return address, and the fifth argument, a null pointer.
+-- All other bytes are 0xCC. `rsp` is 0x1F000 at the call.
+abbrev pub memory : (fifth : ℕ) → Memory ℕ
+memory fifth = X86.Machine.Memory.initial (
+    Table.ofFn λ a. Bits.ofNat 8 (
+      withWord 0x4028 0x7000 a (
+        withWord 0x1EFF8 0x4500 a
+          (withWord 0x1F020 fifth a (cond (eqb a 0x5000) 104 (cond (eqb a 0x5001) 105 0xCC))))))
+
+-- The third argument, a `DWORD`, has other bits above it.
+abbrev pub registers : UserRegs → (rsp : ℕ) → UserRegs
+registers u rsp = record u {
+  gpr =
+      Table.set
+        (Table.set
+          (Table.set (Table.set (Table.set u.gpr Gpr.rsp (rsp # 64)) Gpr.rcx (0x54 # 64)) Gpr.rdx
+            (0x5000 # 64))
+          Gpr.r8 (0xABCD00000002 # 64))
+        Gpr.r9 (0x1F040 # 64);
+  rip = 0x7000 # 64;
+  flags = record u.flags { df = false };
+  mxcsr = X86.State.Mxcsr.initial;
+  x87 = record u.x87 { control = X87Control-ofBits (0x27F # 16) };
+}
+
+abbrev pub arguments : List Arg
+arguments = [ Arg.num 0x54, Arg.bytes [ 104, 105 ], Arg.num 2, Arg.room 4, Arg.null ]
+
+-- It wrote both bytes and answers 1.
+abbrev pub reply : Reply
+reply = record { result = 1; outputs = [ record { key = 3; value = [ 2, 0, 0, 0 ] } ]; behind = [] }
+
+-- The definitions that the proofs of this example open.
+pub unfolding opened = (isKept, mxcsrControl, x87Control, areApart, argumentWord, argumentsEnd,
+    compatible, compatibleAll, inSpan, isScratch, spanOf, spans, spansFrom, zerosGiven, inWritten,
+    inRead, mayWrite, mustRest, written, hits, bytesAt, gpr, returnAddress, seen, wordAt, bitsFor,
+    listedBits, narrow, paramBits, resultBits, row, WinUser.Bytes.has, WinUser.Bytes.larger,
+    WinUser.Bytes.number, WinUser.Bytes.find, X86.Proofs.Unfold.all)
+
+mod _ (u : UserRegs) where
+  abbrev pub start : Moment
+  start = record { user = registers u 0x1EFF8; memory = memory 0 }
+
+  own_range : (lo hi a : ℕ)
+      → 0x4000 ≤ lo
+      → hi ≤ 0x20000
+      → (leb lo a && ltb a hi) ≡ true
+      → (leb 0x4000 a && ltb a 0x20000) ≡ true
+  own_range lo hi a h k l = grind
+
+  -- The other threads leave the stack below the call and the text alone.
+  pub starts : (rely : Rely)
+      → ((j : Agent ℕ) (e : MemEvent) (a : ℕ)
+          → rely j e
+          → mustRest program 0 start arguments a ≡ true
+          → contains (written e) a ≡ false)
+      → Starts program assumed rely 0 Api.WriteFile arguments start
+  unfolding opened
+  starts rely rest = record {
+    slot = 5;
+    at = refl;
+    named = refl;
+    alone = λ a h. (λ j d. refl, λ j e k. rest j e a k h);
+    before = record {
+      aligned = refl;
+      direction = refl;
+      mxcsr = refl;
+      x87 = refl;
+      low = omega;
+      stack = λ a h k. (grind, grind);
+      arguments = (refl, (refl, (refl, (tt, (refl, tt)))));
+      lent =
+          (record {
+            notNull = λ _. omega;
+            fits = omega;
+            owned = λ a h. own_range _ _ a omega omega h;
+            usable = λ h. absurd (false≢true h);
+            readable = λ _ a h. own_range _ _ a omega omega h;
+            clear = λ a h. grind;
+          },
+            (record {
+              notNull = λ _. omega;
+              fits = omega;
+              owned = λ a h. own_range _ _ a omega omega h;
+              usable = λ _ a h. grind;
+              readable = λ h. absurd (false≢true h);
+              clear = λ a h. grind;
+            },
+            tt));
+      apart = refl;
+    };
+  }
+
+  -- The count, as the four bytes of a store.
+  abbrev pub count : List (ℕ × X86.Base.Bits.Byte)
+  count = [ (0x1F040, 2 # 8), (0x1F041, 0 # 8), (0x1F042, 0 # 8), (0x1F043, 0 # 8) ]
+
+  abbrev pub stored : MemEvent
+  stored = MemEvent.store StoreKind.plain count
+
+  -- The store may still be in the buffer when the call returns: its own thread sees it.
+  abbrev pub end : Moment
+  end = record {
+    user = record start.user {
+      gpr = Table.set (Table.set start.user.gpr Gpr.rsp (0x1F000 # 64)) Gpr.rax (0xFF00000001 # 64);
+      rip = 0x4500 # 64;
+    };
+    memory =
+        noteWrites
+          (enqueue (memory 0) (Agent.processor 0)
+            (X86.Machine.Memory.BufferEntry.write StoreKind.plain count))
+          (Agent.processor 0) StoreKind.plain (Bytes-loc count);
+  }
+
+  -- What holds of each address in a list holds of one that is in it.
+  pub in_list :
+      (l : List ℕ) (f : ℕ → Bool) (a : ℕ) → all l f ≡ true → contains l a ≡ true → f a ≡ true
+  in_list [] f a h k = absurd (false≢true k)
+  in_list (y ∷ l) f a h k =
+      by_cases (a == y) (λ e. subst (λ z. f z ≡ true) (sym (eq_of_beq a y e)) (and_left _ _ h))
+        λ e. in_list l f a (and_right _ _ h) (rw e at k)
+
+  pub store_allowed : Allowed program 0 start arguments (written stored)
+  store_allowed a _ h =
+      in_list (written stored) (mayWrite program 0 start arguments) a (unfold opened in refl) h
+
+  not_same : (r k : Gpr) → isKept r ≡ true → isKept k ≡ false → (r == k) ≡ false
+  not_same r k h l = beq_false_of_ne r k λ e. false≢true (sym l ∙ sym (ap isKept e) ∙ h)
+
+  kept_registers :
+      (r : Gpr) → isKept r ≡ true → Table.get end.user.gpr r ≡ Table.get start.user.gpr r
+  unfolding opened
+  kept_registers r h =
+      get_set_other (Table.set start.user.gpr Gpr.rsp (0x1F000 # 64)) Gpr.rax r _
+        (not_same r Gpr.rax h refl)
+      ∙ get_set_other start.user.gpr Gpr.rsp r _ (not_same r Gpr.rsp h refl)
+
+  -- For any profile, and whatever is known of other threads.
+  pub returns : (p : Profile) (rely : Rely)
+      → Returns program assumed p rely 0 none Api.WriteFile arguments reply start end
+  unfolding opened
+  returns p rely = record {
+    created = λ j e. absurd grind;
+    registers = record {
+      returned = refl;
+      stack = refl;
+      kept = kept_registers;
+      vectors = λ _ _ _. refl;
+      direction = refl;
+      mxcsr = refl;
+      x87 = refl;
+    };
+    result = refl;
+    middle = memory 0;
+    first = During.done;
+    second =
+        During.call (Agent.processor 0) stored store_allowed (Serve.store StoreKind.plain count)
+          During.done;
+    ordered = λ _. refl;
+    outputs = (tt, (tt, (tt, (λ _. refl, (tt, tt)))));
+    behind = λ _. refl;
+    zeros = λ i h _. absurd omega;
+  }
+
+-- An empty buffer may lie inside one that the call writes, and at address 0.
+pub empty_inside :
+    areApart [
+      record { start = 100; size = 0; read = true; written = false },
+      record { start = 50; size = 100; read = false; written = true },
+    ]
+    ≡ true
+unfolding opened
+empty_inside = refl
+
+pub empty_null : (args : List Arg) (x : Moment)
+    → IsLent program 0 x args (record { start = 0; size = 0; read = true; written = false })
+unfolding opened
+empty_null args x = record {
+  notNull = λ h. absurd omega;
+  fits = omega;
+  owned = λ a h. absurd grind;
+  usable = λ h. absurd (false≢true h);
+  readable = λ _ a h. absurd grind;
+  clear = λ a h. absurd grind;
+}
+
+-- ## The same call in WinUser
+
+unfolding process = (WinUser.Bytes.isSome, WinUser.Bytes.getOr, WinUser.Bytes.mapSome,
+    WinUser.Bytes.isEmpty, WinUser.Bytes.holds, WinUser.Bytes.sameBool, WinUser.Bytes.sameList,
+    WinUser.Bytes.erase, WinUser.Bytes.larger, WinUser.Bytes.number, WinUser.Bytes.areBytes,
+    WinUser.Bytes.textLength, WinUser.Bytes.isText, WinUser.Bytes.isEnvironment,
+    WinUser.Bytes.within, WinUser.Bytes.at, WinUser.Bytes.find, WinUser.Bytes.has,
+    WinUser.Bytes.roundUp, WinUser.Check.numberOf, WinUser.Check.pointedOf, WinUser.Check.argNumber,
+    WinUser.Check.argPointed, WinUser.Check.extentBytes, WinUser.Check.isFixed,
+    WinUser.Check.accepts, WinUser.Check.isIo, WinUser.Check.isNoHandle, WinUser.Check.fitsNeed,
+    WinUser.Check.handleFits, WinUser.Check.lacksHandle, WinUser.Check.allSockets,
+    WinUser.Check.paramFits, WinUser.Check.paramsFit, WinUser.Check.countOf, WinUser.Check.reading,
+    WinUser.Check.isBad, WinUser.Check.isCode, WinUser.Check.infoBytes, WinUser.Check.fillFits,
+    WinUser.Check.countedEntry, WinUser.Check.polledFits, WinUser.Check.filled,
+    WinUser.Check.outputFits, WinUser.Check.outputsFit, WinUser.Check.outputsNamed,
+    WinUser.Check.behindFits, WinUser.Check.replyFits, WinUser.Rows.row, WinUser.State.newThread,
+    WinUser.State.initial, WinUser.State.isSocket, WinUser.State.isStandard,
+    WinUser.State.isWinsock, WinUser.State.isHandle, WinUser.State.isUsable,
+    WinUser.State.isClosing, WinUser.State.findOpen, WinUser.State.isOpen, WinUser.State.addHandle,
+    WinUser.State.startClosing, WinUser.State.dropClosing, WinUser.State.findClosing,
+    WinUser.State.setFlags, WinUser.State.noSockets, WinUser.State.apart,
+    WinUser.State.apartFromAll, WinUser.State.isRegion, WinUser.State.addRegion,
+    WinUser.State.regionOf, WinUser.State.startFreeing, WinUser.State.dropFreeing,
+    WinUser.State.isFreeing, WinUser.State.findThread, WinUser.State.setThread,
+    WinUser.State.dropThread, WinUser.State.socketsIn, WinUser.State.handlesIn,
+    WinUser.State.isClose, WinUser.State.uses, WinUser.State.usedBy, WinUser.State.inUse,
+    WinUser.State.isWinsockCall, WinUser.State.inWinsock, WinUser.Step.andThen,
+    WinUser.Step.firstNumber, WinUser.Step.isStandardHandle, WinUser.Step.startClose,
+    WinUser.Step.startFree, WinUser.Step.startFlags, WinUser.Step.startEffect,
+    WinUser.Step.needsNoStartup, WinUser.Step.winsockReady, WinUser.Step.enterCall,
+    WinUser.Step.startCall, WinUser.Step.onStart, WinUser.Step.inheritsOf, WinUser.Step.newHandle,
+    WinUser.Step.withHandles, WinUser.Step.giveHandle, WinUser.Step.written, WinUser.Step.checked,
+    WinUser.Step.addFact, WinUser.Step.giveFactAs, WinUser.Step.giveFact,
+    WinUser.Step.giveStandardAs, WinUser.Step.giveStandard, WinUser.Step.allows,
+    WinUser.Step.agrees, WinUser.Step.giveCopy, WinUser.Step.endClose, WinUser.Step.undoClose,
+    WinUser.Step.tellFlags, WinUser.Step.withRegions, WinUser.Step.giveRegion,
+    WinUser.Step.givePipe, WinUser.Step.successEffect, WinUser.Step.failureEffect,
+    WinUser.Step.leaveCall, WinUser.Step.returned, WinUser.Step.giveThread, WinUser.Step.finishAs,
+    WinUser.Step.finishCall, WinUser.Step.finishOf, WinUser.Step.onFinish, WinUser.Step.makesThread,
+    WinUser.Step.beginFrom, WinUser.Step.beginIn, WinUser.Step.beginBy, WinUser.Step.onBegin,
+    WinUser.Step.leaveAs, WinUser.Step.onLeave, WinUser.Step.step, WinUser.Step.run,
+    WinUser.Step.mayEndWith)
+
+-- A process that got the handle 0x54 from `GetStdHandle`.
+abbrev pub opens : State
+opens = record WinUser.State.initial {
+  handles = [ record (WinUser.Step.newHandle 0x54 Kind.standard none) { keeps = none } ];
+}
+
+pub in_process : InProcess 0 Api.WriteFile arguments reply opens opens
+unfolding process
+in_process = record {
+  entered = _;
+  between = [];
+  reached = _;
+  elsewhere = tt;
+  start = refl;
+  others = refl;
+  finish = refl;
+}

@@ -5,7 +5,8 @@
 mod Pins {𝓁} where
 from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌, ◌⊢◌
 from RattleAssertions.Derived {𝓁} use never
-from RattleDescriptions.DataType {𝓁} use DataType, owning_fields, type_arguments, type_name
+from RattleDescriptions.DataType {𝓁} use
+    DataType, fields_use, is_pin_in, owning_fields, type_arguments, type_name
 from RattleDescriptions.Heads use covariant
 from RattleLanguage.Syntax use Ty, default_repr, u8
 from RattleLanguage.Types use instance_of, no_args
@@ -14,7 +15,7 @@ from RattleOwnership.Builtin {𝓁} use HasBuiltins, Scalar
 from RattleOwnership.Formula {𝓁} use Definition, Formula, fholds, ftrue, pinned_at
 from RattleOwnership.Meaning {𝓁} use holds, mean, place
 from RattleOwnership.Model use Model, nil
-from RattleOwnership.Name {𝓁} use Name, concrete_of, item, nothing, pin_mark
+from RattleOwnership.Name {𝓁} use Name, args, concrete_of, item, nothing, pin_mark
 from RattleOwnership.Observations.Observing use observed
 from RattleOwnership.Place.Pin {𝓁} use Unpin, fbeside_fields
 from RattleOwnership.References use variant
@@ -24,15 +25,18 @@ from RattleOwnership.Stored.Setting {𝓁} use
     Defines, IsEmpty, NeverPinned, pinned_states, states_are_empty, states_at
 from RattleOwnership.Values use field_pointer
 from RattleSpecs.Bounds {𝓁} use Satisfied, unpin_bound
+from RattleSpecs.Markers {𝓁} use CopyLaws
 from RattleSpecs.Proofs.SepAssertion {𝓁} use alone, assoc', itself, mono, ◌⨾◌
 from RattleSpecs.Proofs.SepDerived {𝓁} use on_left
 from RattleSpecs.Proofs.SepQuantifiers use give
-from RattleStatements.Proofs.DataType {𝓁} use elastic_states
-from RattleStatements.Proofs.PinFields {𝓁} use never_pinned_by_fields
+from RattleStatements.Proofs.DataType {𝓁} use MirAgrees, elastic_states, mir_variants
+from RattleStatements.Proofs.PinFields {𝓁} use never_pinned_by_fields, unpin_by_fields
+from RattleTypes.Builtin.Pinned {𝓁} use EveryPin
 from RattleTypes.Name {𝓁} use sub_shortened
 from RattleTypes.Pin {𝓁} use unpin_law
 from RattleTypes.Rules.Ownership {𝓁} use is_empty
-from RattleTyping.Items {𝓁} use not_a_pin, scalar_never_pinned
+from RattleTyping.Givens {𝓁} use Givens, UsesAbout, by_use_about, known_items
+from RattleTyping.Items {𝓁} use arguments_of, datatype_at, not_a_pin, scalar_never_pinned
 from std.Bool use false, true
 from std.List use [], ◌∷◌
 from std.Option use some
@@ -75,6 +79,21 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ (frames : Defi
       let around = λ (F : Name) (it : NeverPinned F).
         never_pinned_by_fields wrapper wrappers (of F) ((λ _. it, (not_a_pin, tt)), tt) in
       unpin_law (around (Wrapper Byte) (around Byte scalar_never_pinned))
+
+  -- A `pin` field that is `Copy` keeps nothing pinned, whatever its type is. This is the proof
+  -- that the compiler gives for such a struct.
+  unpin_by_copies : (G : Givens) (T : DataType) (name : Name)
+      → UsesAbout G name (fields_use T)
+      → MirAgrees T (known_items G) (arguments_of name)
+      → EveryPin Unpin (datatype_at T name).variants (is_pin_in T.pins)
+      → Unpin (datatype_at T name).name
+  unpin_by_copies G T name used agrees =
+      unpin_by_fields T (by_use_about G name (fields_use T) used) (arguments_of name)
+        (mir_variants T (known_items G) (arguments_of name) agrees)
+
+  a_copied_field : (F : Name) → CopyLaws F
+      → EveryPin Unpin (args (args F (args Byte nothing)) nothing) (is_pin_in [ (0, 0) ])
+  a_copied_field _ it = ((λ _. it.is_unpin, (λ is_pin. unpin_law (not_a_pin is_pin), tt)), tt)
 
   its_state : {m : Model} {p : Pointer} (T : Name) (states : Model → Pointer → Formula)
       → pinned_states T ≡ some states

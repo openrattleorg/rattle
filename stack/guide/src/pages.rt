@@ -1,0 +1,114 @@
+//! The two pages, built as `ui` element trees and rendered on the server.
+//! Every text goes through `ui`, which escapes it, so a note or a name can
+//! never add markup or script.
+
+use ui::element::{Element, Node};
+use ui::render::render_to_string;
+
+/// A tag with attributes and children. The names are constants of this
+/// file, so a bad one is a bug here and stops the program.
+fn tag(name: &str, attrs: &[(&str, &str)], children: Vec<Element>) -> Element {
+    let mut node = Node::new(name).expect("a constant tag");
+    for (key, value) in attrs {
+        node = node.attr(key, value).expect("a constant attribute");
+    }
+    Element::node(node.with_children(children).expect("constant children"))
+}
+
+/// A tag with only text in it.
+fn text(tag_name: &str, words: &str) -> Element {
+    tag(tag_name, &[], vec![Element::text(words)])
+}
+
+/// A whole page with `title` and `body`.
+fn document(title: &str, body: Vec<Element>) -> String {
+    let head = tag("head", &[], vec![tag("meta", &[("charset", "utf-8")], vec![]), text("title", title)]);
+    let html = tag("html", &[("lang", "en")], vec![head, tag("body", &[], body)]);
+    format!("<!DOCTYPE html>{}", render_to_string(&html))
+}
+
+/// A form that posts to `action` with one button.
+fn button_form(action: &str, label: &str) -> Element {
+    tag("form", &[("method", "post"), ("action", action)], vec![tag("button", &[("type", "submit")], vec![Element::text(label)])])
+}
+
+/// A labeled input; `id` ties the label to it.
+fn field(id: &str, name: &str, kind: &str, label: &str, autocomplete: &str) -> Element {
+    tag(
+        "p",
+        &[],
+        vec![
+            tag("label", &[("for", id)], vec![Element::text(label)]),
+            tag(
+                "input",
+                &[("id", id), ("name", name), ("type", kind), ("autocomplete", autocomplete), ("required", "")],
+                vec![],
+            ),
+        ],
+    )
+}
+
+/// The home page: the notes, and a form to add one when `user` is signed in.
+pub fn home(notes: &[String], user: Option<&str>) -> String {
+    let mut body = vec![text("h1", "Notes")];
+    match user {
+        Some(name) => {
+            body.push(text("p", &format!("Signed in as {name}.")));
+            body.push(button_form("/logout", "Sign out"));
+            body.push(tag(
+                "form",
+                &[("method", "post"), ("action", "/notes")],
+                vec![
+                    tag(
+                        "p",
+                        &[],
+                        vec![
+                            tag("label", &[("for", "text")], vec![Element::text("New note")]),
+                            tag("input", &[("id", "text"), ("name", "text"), ("maxlength", "500"), ("required", "")], vec![]),
+                        ],
+                    ),
+                    tag("button", &[("type", "submit")], vec![Element::text("Add note")]),
+                ],
+            ));
+        }
+        None => body.push(tag(
+            "p",
+            &[],
+            vec![tag("a", &[("href", "/login")], vec![Element::text("Sign in or create an account")]), Element::text(" to add notes.")],
+        )),
+    }
+    let mut list = Node::new("ul").expect("a constant tag").attr("id", "notes").expect("a constant attribute");
+    for (i, note) in notes.iter().enumerate() {
+        list = list.child(Element::node(Node::new("li").expect("a constant tag").key(&i.to_string()).child(Element::text(note)).expect("a text child"))).expect("keys differ");
+    }
+    body.push(Element::node(list));
+    document("Notes", body)
+}
+
+/// The sign-in and sign-up forms, with a message above them when there is one.
+pub fn login(message: Option<&str>) -> String {
+    let mut body = vec![text("h1", "Sign in")];
+    if let Some(message) = message {
+        body.push(tag("p", &[("role", "alert")], vec![Element::text(message)]));
+    }
+    body.push(tag(
+        "form",
+        &[("method", "post"), ("action", "/login")],
+        vec![
+            field("login-name", "name", "text", "Name", "username"),
+            field("login-password", "password", "password", "Password", "current-password"),
+            tag("button", &[("type", "submit")], vec![Element::text("Sign in")]),
+        ],
+    ));
+    body.push(text("h2", "New here?"));
+    body.push(tag(
+        "form",
+        &[("method", "post"), ("action", "/signup")],
+        vec![
+            field("signup-name", "name", "text", "Name", "username"),
+            field("signup-password", "password", "password", "Password", "new-password"),
+            tag("button", &[("type", "submit")], vec![Element::text("Create account")]),
+        ],
+    ));
+    document("Sign in", body)
+}

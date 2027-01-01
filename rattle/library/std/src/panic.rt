@@ -1,12 +1,14 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! A panic aborts, so nothing here catches one. These items let code that expects unwinding compile,
-//! and it behaves as it would with unwinding turned off.
+//! A panic aborts, so nothing here catches one, unless the build has `--panic unwind`. These items let code that
+//! expects unwinding compile, and it behaves as it would with unwinding turned off.
 
+mod catching;
 mod hook;
 mod location;
 
+pub use catching::catch_unwind;
 pub use hook::{PanicHookInfo, set_hook, take_hook};
 pub use location::Location;
 pub(crate) use hook::report;
@@ -68,21 +70,13 @@ impl<R, F: FnOnce() -> R> FnOnce<()> for AssertUnwindSafe<F> {
     }
 }
 
-/// It returns only if `f` does.
-pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(f: F) -> Result<R, Box<dyn Any + Drop + Send>>
-    requires { F-FnOnce.pre f tt }
-    ensures { (value : R) × (result ≡ Ok value) × F-FnOnce.post f tt value }
-{
-    Ok(f())
-}
-
-/// Ends the program, without the hook or a message.
+/// Goes on with a panic, or ends the program if a panic aborts, without the hook or a message.
 #[partial]
 #[unconfined]
-pub fn resume_unwind(_payload: Box<dyn Any + Drop + Send>) -> !
+pub fn resume_unwind(payload: Box<dyn Any + Drop + Send>) -> !
     ensures { ⊥ }
 {
-    crate::rt::end_in_panic()
+    crate::rt::resume(payload)
 }
 
 #[partial]
@@ -97,5 +91,5 @@ pub fn panic_any<M: Any + Drop + Send>(message: M) -> !
         None => payload.downcast_ref::<String>().map(|text| text.as_str()),
     };
     report(payload, text, Location::caller());
-    crate::rt::end_in_panic()
+    crate::rt::end_with(message)
 }

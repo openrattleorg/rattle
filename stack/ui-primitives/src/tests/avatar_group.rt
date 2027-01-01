@@ -1,0 +1,74 @@
+use super::{at, attr, text, with_role};
+use crate::avatar::Avatar;
+use crate::avatar_group::AvatarGroup;
+use ui::a11y::{focus_order, Role};
+use ui::element::Element;
+
+fn people() -> Vec<Avatar> {
+    vec![
+        Avatar::new("https://example.com/ada.png", "Ada Lovelace"),
+        Avatar::new("https://example.com/grace.png", "Grace Hopper"),
+        Avatar::new("https://example.com/margaret.png", "Margaret Hamilton"),
+        Avatar::new("https://example.com/katherine.png", "Katherine Johnson"),
+    ]
+}
+
+#[test]
+fn a_group_shows_the_first_few_avatars_then_one_item_for_the_rest() {
+    let group = AvatarGroup::new(people(), 2);
+    assert_eq!(group.max(), 2);
+    assert_eq!(group.hidden(), 2);
+    assert_eq!(group.items().len(), 4);
+
+    let view = group.view("Team", "2 more").unwrap();
+    let groups = with_role(&view, Role::Group);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Team");
+    assert_eq!(attr(&view, &groups[0].path, "data-part").as_deref(), Some("avatar-group"));
+
+    let images = with_role(&view, Role::Image);
+    let names: Vec<&str> = images.iter().map(|node| node.name.as_str()).collect();
+    assert_eq!(names, ["Ada Lovelace", "Grace Hopper"], "only the first few avatars");
+
+    let Element::Node(root) = &view else { panic!("a group is an element") };
+    assert_eq!(root.children().len(), 3, "two avatars and one more item");
+    let more = vec![2];
+    assert_eq!(attr(&view, &more, "data-part").as_deref(), Some("more"));
+    assert_eq!(attr(&view, &more, "data-state").as_deref(), Some("overflow"));
+    assert_eq!(at(&view, &more).children(), &[text("2 more")], "the caller gives the words");
+    assert!(
+        with_role(&view, Role::Text).iter().any(|node| node.name == "2 more"),
+        "the overflow count is read"
+    );
+    assert!(focus_order(&view).is_empty(), "a row of pictures is no tab stop");
+}
+
+#[test]
+fn the_more_item_reads_as_the_callers_words_and_is_absent_without_overflow() {
+    let group = AvatarGroup::new(people(), 3);
+    assert_eq!(group.hidden(), 1);
+    let view = group.view("Team", "noch 1").unwrap();
+    let Element::Node(root) = &view else { panic!("a group is an element") };
+    assert_eq!(root.children().len(), 4, "three avatars and one more item");
+    let more = vec![3];
+    assert_eq!(at(&view, &more).children(), &[text("noch 1")], "translated words, not +1");
+    assert!(
+        with_role(&view, Role::Text).iter().any(|node| node.name == "noch 1"),
+        "the overflow count is read"
+    );
+
+    let all = AvatarGroup::new(people(), 4);
+    assert_eq!(all.hidden(), 0);
+    let view = all.view("Team", "0 more").unwrap();
+    let images = with_role(&view, Role::Image);
+    assert_eq!(images.len(), 4);
+    let Element::Node(root) = &view else { panic!("a group is an element") };
+    assert_eq!(root.children().len(), 4, "no more item when nobody is left out");
+    assert!(focus_order(&view).is_empty());
+
+    let empty = AvatarGroup::new(vec![], 3).view("Nobody", "0 more").unwrap();
+    let groups = with_role(&empty, Role::Group);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Nobody");
+    assert!(with_role(&empty, Role::Image).is_empty());
+}

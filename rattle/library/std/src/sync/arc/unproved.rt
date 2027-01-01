@@ -1,0 +1,36 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What an `Arc` does with no contract yet. A program that reaches this gets no verdict.
+
+use crate::alloc::allocate_one;
+use crate::intrinsics;
+use super::{Arc, ArcInner, Weak};
+
+impl<T> Arc<T> {
+    /// A value that can hold a weak pointer to itself.
+    ///
+    /// The closure gets a weak pointer to the allocation. Until this returns and the value is ready,
+    /// upgrading that weak pointer gives `None`.
+    pub fn new_cyclic<F>(data_fn: F) -> Arc<T>
+    where
+        F: FnOnce(&Weak<T>) -> T,
+    {
+        let inner = allocate_one::<ArcInner<T>>();
+        unsafe {
+            let place: *mut ArcInner<T> = intrinsics::retype(inner);
+            (*place).owners = 0;
+            (*place).observers = 1;
+        }
+        let weak = Weak(inner);
+        let value = data_fn(&weak);
+        unsafe {
+            let place: *mut ArcInner<T> = intrinsics::retype(inner);
+            intrinsics::store(&raw mut (*place).value, value);
+            // The weak's observer count becomes the owners' sentinel.
+            intrinsics::swap_seq_cst(&raw mut (*place).owners, 1);
+        }
+        intrinsics::forget(weak);
+        Arc(inner)
+    }
+}

@@ -1,11 +1,12 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Open Rattle contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Which positions a test of the needle's two ends rules out.
 from Prim.Native.Nat use bit_and, log2, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.crate.proofs.Sequences.TwoWay.Cases use cases_lt
 from Rattle.core.specs.Numbers.Bits use LeadingZeros, TrailingZeros
-from Rattle.core.specs.Text.Bytes use MarksMatches
+from Rattle.core.specs.Text.Bytes use MarksMatches, MarksMatchesWide
 from Rattle.core.specs.Text.Str.TwoWay use Nowhere, Occurs
 from native.Bits use
     lt-log2_self, test_bit, test_bit-bit_and, test_bit-mod-two-pow, test_bit_of_lt-two-pow,
@@ -65,3 +66,21 @@ mod _ (text needle : List ℕ) (start : ℕ)
       → Nowhere (Occurs is_back text needle) start (start + count)
   none_before_bit false ahead _ = none_ahead (ahead refl).0 (ahead refl).1
   none_before_bit true _ behind = none_behind (behind refl).0 (behind refl).1
+
+-- The same for 32 positions, read from the front, with the needle's first byte and the one at `gap`.
+mod _ (text needle : List ℕ) (start gap : ℕ)
+    (fits : gap < length needle × start + length needle + 31 ≤ length text)
+    {firsts others count : ℕ} (first : MarksMatchesWide text (get_or needle 0 0) start firsts)
+    (other : MarksMatchesWide text (get_or needle gap 0) (start + gap) others) where
+  found : {i j : ℕ} (i' j' : ℕ) → get_or text i 0 ≡ get_or needle j 0 → i' ≡ i → j ≡ j'
+      → get_or text i' 0 ≡ get_or needle j' 0
+  found _ _ reads here there = ap (λ i. get_or text i 0) here ∙ reads ∙ ap (λ j. get_or needle j 0) there
+
+  pub none_before_bit_wide : TrailingZeros 32 (bit_and firsts others) count
+      → Nowhere (Occurs false text needle) start (start + count)
+  none_before_bit_wide counted position from below occurs =
+      let k = position - start in
+      let lane : k < 32 = grind_qf only (counted.of_zero, counted.below_one, from, below) in
+      grind_qf only (trailing_unset k counted omega, test_bit-bit_and firsts others k,
+        first k lane (found (start + k) 0 (occurs.reads 0 omega) omega omega),
+        other k lane (found (start + gap + k) gap (occurs.reads gap fits.0) omega omega))

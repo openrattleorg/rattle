@@ -1,0 +1,53 @@
+//! Where the app keeps its data. The routes talk to this trait only, so
+//! the same app runs on memory (tests, a first try) and on PostgreSQL.
+
+use crate::MAX_NOTES;
+
+/// A store that failed. The text is for the log, never for the browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreError(pub String);
+
+/// What the app asks of the place where its data is.
+pub trait Store: Send {
+    /// The newest `MAX_NOTES` notes, oldest first.
+    fn notes(&mut self) -> Result<Vec<String>, StoreError>;
+    /// Adds a note. Past `MAX_NOTES`, the oldest is dropped.
+    fn add_note(&mut self, text: &str) -> Result<(), StoreError>;
+    /// Adds a user. `false` when the name is taken.
+    fn add_user(&mut self, name: &str, hash: &str) -> Result<bool, StoreError>;
+    /// The stored password hash of a user.
+    fn hash_of(&mut self, name: &str) -> Result<Option<String>, StoreError>;
+}
+
+/// Everything in memory, gone when the program ends.
+#[derive(Default)]
+pub struct Memory {
+    notes: Vec<String>,
+    users: Vec<(String, String)>,
+}
+
+impl Store for Memory {
+    fn notes(&mut self) -> Result<Vec<String>, StoreError> {
+        Ok(self.notes.clone())
+    }
+
+    fn add_note(&mut self, text: &str) -> Result<(), StoreError> {
+        if self.notes.len() == MAX_NOTES {
+            self.notes.remove(0);
+        }
+        self.notes.push(text.to_string());
+        Ok(())
+    }
+
+    fn add_user(&mut self, name: &str, hash: &str) -> Result<bool, StoreError> {
+        if self.users.iter().any(|(taken, _)| taken == name) {
+            return Ok(false);
+        }
+        self.users.push((name.to_string(), hash.to_string()));
+        Ok(true)
+    }
+
+    fn hash_of(&mut self, name: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.users.iter().find(|(user, _)| user == name).map(|(_, hash)| hash.clone()))
+    }
+}

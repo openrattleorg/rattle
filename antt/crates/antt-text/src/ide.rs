@@ -11,7 +11,7 @@
 //! (`docs/elaborator` §3.3, §7.3) and arrive with its front end.
 
 use crate::hashed::{Map, TextMap};
-use crate::lexer::{Piece, Tok, blocks, lex_with_comments, piece};
+use crate::lexer::{Piece, Tok, blocks, piece, scan};
 use crate::pool::{Pool, Schedule};
 use crate::scope::RefKind;
 use crate::{FrontErrorKind, Session};
@@ -30,6 +30,8 @@ pub struct CoreText {
     /// the stack budget of the thread analyses run on (the pool's helpers take their own)
     stack: antt_terms::StackBudget,
     open: Box<Opens>,
+    /// the most steps that one task may take, where the caller chose it (`--step-limit`)
+    max_steps: Option<u64>,
 }
 
 /// Makes the session of one analysis out of fresh tables, with the kernel that decides behind them.
@@ -40,7 +42,18 @@ impl CoreText {
     /// caller's alone), the caller's checks probing `stack` — its thread's budget, which
     /// `antt_terms::with_large_stack` hands over (`StackBudget::UNLIMITED` to probe nothing).
     pub fn on(pool: Pool, stack: antt_terms::StackBudget, open: Box<Opens>) -> CoreText {
-        CoreText { pool, stack, open }
+        CoreText {
+            pool,
+            stack,
+            open,
+            max_steps: None,
+        }
+    }
+
+    /// The same, with each task held to `most` steps; `None`: the default.
+    pub fn with_step_limit(mut self, most: Option<u64>) -> CoreText {
+        self.max_steps = most;
+        self
     }
 }
 
@@ -53,7 +66,12 @@ impl FrontEnd for CoreText {
         path.ends_with(".core.antt")
     }
     fn analyze(&self, _path: &str, text: &str) -> Box<dyn Analysis> {
-        Box::new(analyze(text, &self.pool, self.stack, &self.open))
+        let arena = antt_terms::syntax::ArenaCapacity::for_this_process();
+        let mut limits = antt_terms::store::Limits::on(self.stack).with_arena(arena);
+        if let Some(most) = self.max_steps {
+            limits = limits.with_max_steps(most);
+        }
+        Box::new(analyze_under(text, &self.pool, limits, arena, &self.open))
     }
 }
 
@@ -109,11 +127,23 @@ pub fn analyze_in(
     arena: antt_terms::syntax::ArenaCapacity,
     open: &Opens,
 ) -> CoreAnalysis {
+    let limits = antt_terms::store::Limits::on(stack).with_arena(arena);
+    analyze_under(text, pool, limits, arena, open)
+}
+
+/// [`analyze_in`], under limits of which `arena` is the term arena's.
+fn analyze_under(
+    text: &str,
+    pool: &Pool,
+    limits: antt_terms::store::Limits,
+    arena: antt_terms::syntax::ArenaCapacity,
+    open: &Opens,
+) -> CoreAnalysis {
+    let stack = limits.stack;
     // Check the file on a fresh session, on `pool` and this thread. The kernel needs its large
     // stack; the language server already runs us on it (antt's `lsp` subcommand), and so does
     // every test through `with_large_stack`; the pool's threads have their own. `stack` is this
     // thread's budget: a definition too deep for it is a diagnostic, not a dead server.
-    let limits = antt_terms::store::Limits::on(stack).with_arena(arena);
     let mut session = match antt_terms::Globals::try_with_limits(limits) {
         Ok(globals) => open(globals),
         // nothing was checked: the one thing to show is why
@@ -202,29 +232,28 @@ pub fn analyze_in(
     for s in session.field_sites() {
         site_kind.insert((s.start as u32, s.end as u32), TokenKind::Field);
     }
-    // tokens, block by block from the lexer, comments included (a block that fails to lex falls
-    // back to a comment-only scan, so that at least its comments stay gray); identifiers
+    // Keep lexical colors before an error and recover comments across
+    // the entire block, even after the error. Identifiers
     // classified by the resolution recorded for their span. Text before the first block is
     // comment or blank, or the load was refused for it.
     let blks = blocks(text);
     let mut tokens = comment_tokens(text, 0, blks.first().map_or(text.len(), |b| b.0));
     for (start, block) in blks {
         let end = start + block.len();
-        let toks = match lex_with_comments(text, start, end) {
-            Ok(lexed) => {
-                tokens.extend(
-                    lexed
-                        .comments
-                        .into_iter()
-                        .map(|c| comment_token(text, c.start, c.end)),
-                );
-                lexed.tokens
-            }
+        let mut toks = Vec::new();
+        match scan(text, start, end, &mut toks) {
+            Ok(comments) => tokens.extend(
+                comments
+                    .into_iter()
+                    .map(|c| comment_token(text, c.start, c.end)),
+            ),
             Err(_) => {
                 tokens.extend(comment_tokens(text, start, end));
-                continue;
+                // No scope information for this block. Do not guess that an
+                // unresolved identifier (including a quoted name) is a variable.
+                toks.retain(|(t, _)| !matches!(t, Tok::Ident(_) | Tok::Marked(..) | Tok::Proj(_)));
             }
-        };
+        }
         for (tok, sp) in toks {
             let span = Span::new(sp.start, sp.end);
             let kind = match tok {
@@ -359,7 +388,19 @@ fn comment_token(text: &str, start: usize, mut end: usize) -> Token {
 }
 
 impl CoreAnalysis {
+    // At the joint in `name{- … -}` the cursor is in the comment,
+    // even though a caret just past a name normally counts as on it.
+    fn in_comment(&self, offset: u32) -> bool {
+        let next = self.tokens.partition_point(|t| t.span.end <= offset);
+        self.tokens
+            .get(next)
+            .is_some_and(|t| t.kind == TokenKind::Comment && t.span.contains(offset))
+    }
+
     fn name_at(&self, offset: u32) -> Option<(Span, &str)> {
+        if self.in_comment(offset) {
+            return None;
+        }
         // The spans are disjoint. A caret just past a name still counts as on it.
         let k = self.names.partition_point(|(s, _)| s.start <= offset);
         let (span, name) = self.names.get(k.checked_sub(1)?)?;
@@ -376,6 +417,17 @@ impl Analysis for CoreAnalysis {
     }
     fn tokens(&self) -> Vec<Token> {
         self.tokens.clone()
+    }
+    fn references(&self, matches: &dyn Fn(&DefSite) -> bool) -> Vec<Span> {
+        // The resolution table already has exactly the uses. In particular
+        // the span of a marked name excludes the shadowing index `@k`.
+        self.names
+            .iter()
+            .filter_map(|(at, name)| {
+                let site = *self.sites.get(name)?;
+                (*at != site && matches(&DefSite::ThisFile(site))).then_some(*at)
+            })
+            .collect()
     }
     fn definition(&self, offset: u32) -> Vec<DefSite> {
         self.name_at(offset)

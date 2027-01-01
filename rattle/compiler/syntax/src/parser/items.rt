@@ -441,6 +441,9 @@ fn function(parser: &mut Parser<'_>, start: Mark)
     parser.close(start, Form::Function);
 }
 
+/// Parses a braced or tuple `struct` item (with generics and `where` clause), closing a
+/// `Struct` or `TupleStruct` node. A braced or unit struct consumes a body (if any) and ends
+/// with a semicolon or closing brace as Rust requires.
 fn struct_item(parser: &mut Parser<'_>)
     ensures { Parses struct_item parser.old parser.new }
 {
@@ -478,6 +481,8 @@ fn union_item(parser: &mut Parser<'_>)
     parser.close(start, Form::Union);
 }
 
+/// Parses an `enum` item with generics, `where` clause and its brace-delimited variants,
+/// closing an `Enum` node.
 fn enum_item(parser: &mut Parser<'_>)
     ensures { Parses enum_item parser.old parser.new }
 {
@@ -490,6 +495,8 @@ fn enum_item(parser: &mut Parser<'_>)
     parser.close(start, Form::Enum);
 }
 
+/// Parses a `trait` header (generics, optional bounds, `where` clause) and pushes its closing
+/// task before parsing the body's items into the shared pending queue.
 fn trait_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
     ensures plans { Opens trait_item 4 parser.old tasks.old parser.new tasks.new }
     ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
@@ -523,6 +530,9 @@ fn at_impl_generics(parser: &Parser<'_>) -> bool
                 && !parser.third_is(Bang)))
 }
 
+/// Parses an `impl` item, including inherent and trait implementations and negative or
+/// `?Trait` impls. The body's items are parsed into the shared pending queue and the
+/// header is closed after them.
 fn impl_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
     ensures plans { Opens impl_item 4 parser.old tasks.old parser.new tasks.new }
     ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
@@ -573,6 +583,8 @@ fn impl_types(parser: &mut Parser<'_>)
     }
 }
 
+/// Parses a `type Name = Type;` alias, with generics, bounds and a `where` clause on both
+/// the declaration and the aliased type; the `= Type` is optional.
 fn type_alias(parser: &mut Parser<'_>)
     ensures { Parses type_alias parser.old parser.new }
 {
@@ -592,6 +604,8 @@ fn type_alias(parser: &mut Parser<'_>)
     parser.close(start, Form::TypeAlias);
 }
 
+/// Parses a `const NAME: Type [= expr];` item, closing a `Const` node. The initializer is
+/// optional, as in a trait's associated constant declaration.
 fn const_item(parser: &mut Parser<'_>)
     ensures { Parses const_item parser.old parser.new }
 {
@@ -601,6 +615,7 @@ fn const_item(parser: &mut Parser<'_>)
     parser.close(start, Form::Const);
 }
 
+/// Parses a `static [mut] NAME: Type [= expr];` item, closing a `Static` node.
 fn static_item(parser: &mut Parser<'_>)
     ensures { Parses static_item parser.old parser.new }
 {
@@ -611,6 +626,8 @@ fn static_item(parser: &mut Parser<'_>)
     parser.close(start, Form::Static);
 }
 
+/// Parses the shared `name: Type [= init];` tail of `const` and `static` items. The name may
+/// be `_` for an unnamed constant.
 fn typed_value(parser: &mut Parser<'_>)
     ensures { Parses typed_value parser.old parser.new }
 {
@@ -625,6 +642,8 @@ fn typed_value(parser: &mut Parser<'_>)
     parser.expect(Semicolon);
 }
 
+/// Parses a `mod name;` declaration or a `mod name { ... }` inline module, pushing the
+/// closing task before the inline items are parsed.
 fn module_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
     ensures plans { Opens module_item 4 parser.old tasks.old parser.new tasks.new }
     ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
@@ -640,12 +659,15 @@ fn module_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'sr
     }
 }
 
+/// Whether the parser is at the start of an `extern crate` item.
 fn at_extern_crate(parser: &Parser<'_>) -> bool
     ensures { result ≡ passes at_extern_crate parser.now }
 {
     parser.at(Extern) && parser.second_is(Crate)
 }
 
+/// Parses `extern crate name;`, with an optional `as alias` (which may be `_`). The caller has
+/// already matched `extern crate`, so the two keywords are skipped, not checked.
 fn extern_crate(parser: &mut Parser<'_>)
     ensures { Parses extern_crate parser.old parser.new }
 {
@@ -664,6 +686,8 @@ fn extern_crate(parser: &mut Parser<'_>)
     parser.close(start, Form::ExternCrate);
 }
 
+/// Parses `extern "ABI" fn ...` or `extern "ABI" { ... }`; the quoted token is the ABI. A
+/// function's node starts at the `extern`, so header and body are part of that one node.
 fn extern_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
     ensures plans { Opens extern_item 4 parser.old tasks.old parser.new tasks.new }
     ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
@@ -678,6 +702,8 @@ fn extern_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'sr
     item_list(parser, tasks);
 }
 
+/// Parses `ghost name: { ... } = { ... };`, a ghost member for proofs. Each braced part is AnTT
+/// and both are optional: the type after `:` and a value after `=`.
 fn ghost_item(parser: &mut Parser<'_>)
     ensures { Parses ghost_item parser.old parser.new }
 {
@@ -698,12 +724,16 @@ fn ghost_item(parser: &mut Parser<'_>)
     parser.close(start, Form::Ghost);
 }
 
+/// Whether `ghost` is followed by `{`, which makes it a `ghost_use` block rather than a
+/// `ghost_item` (where `ghost` is followed by a name).
 fn at_ghost_use(parser: &Parser<'_>) -> bool
     ensures { result ≡ passes at_ghost_use parser.now }
 {
     parser.at(Ghost) && parser.second_is(OpenBrace)
 }
 
+/// Parses `ghost { ... };`, an AnTT block that imports names into the file's scope for its
+/// contracts and proofs. The braces are kept as one token.
 fn ghost_use(parser: &mut Parser<'_>)
     ensures { Parses ghost_use parser.old parser.new }
 {
@@ -714,6 +744,7 @@ fn ghost_use(parser: &mut Parser<'_>)
     parser.close(start, Form::GhostUse);
 }
 
+/// Parses a whole `use ...;` item: the keyword, the path (via `import`, as a task), and the `;`.
 fn use_item(parser: &mut Parser<'_>)
     ensures { Parses use_item parser.old parser.new }
 {
@@ -724,6 +755,8 @@ fn use_item(parser: &mut Parser<'_>)
     parser.close(start, Form::Use);
 }
 
+/// Whether an import path is absolute, starting with `::` rather than with a name. True for a
+/// leading `::`, or for a macro's `$p:path` fragment that begins with `::`.
 fn at_global_import(parser: &Parser<'_>) -> bool
     ensures passes { result ≡ passes at_global_import parser.now }
     ensures text { result ≡ true → 0 < size parser.now.tokens.rest }
@@ -731,6 +764,8 @@ fn at_global_import(parser: &Parser<'_>) -> bool
     parser.at(ColonColon) || (parser.at(OpenPath) && parser.second_is(ColonColon))
 }
 
+/// Parses one import: a glob `*`, a `{ ... }` group, or a path. A path may start with `::` or be
+/// renamed with `as`; a group's elements are parsed by `imports`.
 pub(super) fn import(parser: &mut Parser<'_>)
     ensures { Begins import (rank 0) parser.old parser.new }
 {
@@ -766,6 +801,8 @@ pub(super) fn import(parser: &mut Parser<'_>)
     }
 }
 
+/// Parses a `{ ... }` group's imports, leaving each as a task, up to `limit` of them. At 0 the
+/// parse fails, so a group can't grow without bound.
 pub(super) fn imports(parser: &mut Parser<'_>, limit: u32)
     ensures { Begins (imports_up_to limit) (rounds limit 1 parser.old) parser.old parser.new }
 {

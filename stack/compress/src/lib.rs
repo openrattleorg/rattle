@@ -16,7 +16,7 @@
 //! at a time and holds a 32 KiB window whatever the stream says; `inflate`,
 //! `gunzip` and `unzlib` give it all the bytes at once.
 //!
-//! The properties kept, tested in `tests.rs`:
+//! The properties kept, tested in `tests.rt`:
 //! - `inflate(deflate(x)) == x` for every input tried, of every length up to
 //!   a few blocks, repetitive or not;
 //! - the decoder reads streams that other encoders wrote (zlib's, with
@@ -28,14 +28,14 @@
 //! - `unzlib` refuses a header whose check bits are wrong, another method,
 //!   a preset dictionary, a wrong Adler-32 and bytes after the stream.
 //!
-//! And in `decoder_tests.rs`: every cut of the input, down to one byte, gives
+//! And in `decoder_tests.rt`: every cut of the input, down to one byte, gives
 //! the bytes and the error of the whole, which are those of the decoder as
-//! it was before (`reference.rs`); see `decoder` for the rest.
+//! it was before (`reference.rt`); see `decoder` for the rest.
 //!
 //! `encoder::Encoder` compresses an input that comes a piece at a time, with
 //! the same search and the same three forms of block, cut every 65 535
 //! bytes of input at most, and a flush; see `encoder`. `deflate`, `gzip` and
-//! `zlib` write the bytes they wrote before it (`pin_tests.rs`).
+//! `zlib` write the bytes they wrote before it (`pin_tests.rt`).
 
 pub mod crc32;
 pub mod decoder;

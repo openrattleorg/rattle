@@ -1,0 +1,82 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! A bounded BSON document codec with no I/O. See the README for supported types.
+
+mod decode;
+mod encode;
+#[cfg(test)]
+mod tests;
+
+/// The largest encoded document, in bytes, including length and terminator.
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// The largest number of documents and arrays along a path, root included.
+pub const MAX_DEPTH: usize = 64;
+/// The largest number of elements across the entire document tree.
+pub const MAX_ELEMENTS: usize = 65_536;
+
+/// Named elements in wire order, without sorting or discarding repeated names.
+pub type Document = Vec<(String, Value)>;
+
+/// A value in the supported subset of BSON 1.1.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Double(f64),
+    String(String),
+    Document(Document),
+    Array(Vec<Value>),
+    /// Generic binary data (subtype 0).
+    Binary(Vec<u8>),
+    /// The 12 bytes of an ObjectId, without interpretation.
+    ObjectId([u8; 12]),
+    Bool(bool),
+    /// Signed UTC milliseconds from the Unix epoch.
+    DateTime(i64),
+    Null,
+    Int32(i32),
+    Int64(i64),
+}
+
+/// Why decoding stopped, at a zero-based byte offset in the supplied document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    pub offset: usize,
+    pub kind: DecodeErrorKind,
+}
+
+/// The kind of input rejected by the decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeErrorKind {
+    Truncated,
+    Length,
+    MissingTerminator,
+    TrailingBytes,
+    Utf8,
+    UnsupportedType(u8),
+    UnsupportedBinarySubtype(u8),
+    Boolean,
+    ArrayIndex,
+    Bytes,
+    Depth,
+    Elements,
+}
+
+/// Why an in-memory document could not be encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    NameContainsZero,
+    Bytes,
+    Depth,
+    Elements,
+}
+
+/// Decodes exactly one BSON document, rejecting unsupported values and trailing bytes.
+pub fn decode(bytes: &[u8]) -> Result<Document, DecodeError> {
+    decode::root(bytes)
+}
+
+/// Encodes the elements as one BSON document, preserving their order.
+pub fn encode(document: &[(String, Value)]) -> Result<Vec<u8>, EncodeError> {
+    encode::root(document)
+}

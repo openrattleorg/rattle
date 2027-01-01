@@ -1,7 +1,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 """STACK_PROGRAMS: the programs that a script of stack/ asks rattle.sh to build, and stack/programs.py,
-which asks. The compiler is a stand-in that writes down what it was asked to build.
+which asks. The compiler and host linker are stand-ins that record their arguments.
 """
 import importlib.util
 import os
@@ -29,7 +29,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if [ "$name" = "${FAIL:-}" ]; then echo "error: $name does not build" >&2; exit 1; fi
+if [ -n "$name" ] && [ "$name" = "${FAIL:-}" ]; then echo "error: $name does not build" >&2; exit 1; fi
 printf '#!/bin/sh\\nexit 0\\n' > "$out"
 chmod +x "$out"
 """
@@ -86,6 +86,7 @@ class WhatRattleShBuildsWhenAsked(Asked):
         (self.root / "package" / "std").mkdir(parents=True)
         (self.root / "package" / "std" / "std.rti").write_text("")
         stand_in(self.root / "package" / "rattle")
+        stand_in(self.root / "cc")
         harness = self.root / "rattle" / "bazel" / "harness"
         harness.mkdir(parents=True)
         for name in ("plain.rt", "protocol.rt"):
@@ -93,12 +94,13 @@ class WhatRattleShBuildsWhenAsked(Asked):
 
     def run_rattle_sh(self, *crates, programs, **env):
         return self.run_script(
-            ["bash", str(self.root / "stack" / "rattle.sh"), str(self.root / "package"), *crates], programs, **env)
+            ["bash", str(self.root / "stack" / "rattle.sh"), str(self.root / "package"), *crates],
+            programs, CC=str(self.root / "cc"), **env)
 
     def test_a_program_is_built_on_the_named_crates_and_what_they_use(self):
         result, calls = self.run_rattle_sh("ui-web", programs=self.line("form"))
         self.assertIn("  form: built", result.stdout)
-        steps = [call for call in calls if call[call.index("--crate-name") + 1] == "form"]
+        steps = [call for call in calls if "--crate-name" in call and call[call.index("--crate-name") + 1] == "form"]
         self.assertEqual([call[0] for call in steps], ["interface", "bodies", "object", "link"])
         self.assertEqual(calls[-4:], steps, "after the libraries")
         asked = self.out / "asked"
@@ -111,6 +113,18 @@ class WhatRattleShBuildsWhenAsked(Asked):
                          ["ui.rts", "ui_state.rts", "json.rts", "ui_web.rts"])
         self.assertTrue(os.access(asked / "form", os.X_OK))
         self.assertNotIn("form:", "".join(line for line in result.stdout.splitlines() if line.startswith("ERROR")))
+
+    def test_a_gpu_program_links_the_image_built_from_its_imports(self):
+        result, calls = self.run_rattle_sh("gpu", programs=self.line("add"))
+        self.assertIn("  add: built", result.stdout, result.stderr)
+        imports, cc, link = calls[-3:]
+        self.assertEqual((imports[0], link[0]), ("imports", "link"))
+        self.assertEqual(cc[0], imports[imports.index("--output") + 1])
+        self.assertIn("-pthread", cc)
+        self.assertIn("-ldl", cc)
+        image = cc[cc.index("-o") + 1]
+        self.assertTrue(os.access(image, os.X_OK))
+        self.assertEqual(link[link.index("--image") + 1], image)
 
     def test_options_are_refused_before_anything_is_built(self):
         result, calls = self.run_rattle_sh("ui-web", programs=self.line("form", "--cfg", "rpc_server"))

@@ -9,7 +9,13 @@
 # The roots of a fixture are the dumps it already has: to add one, create an empty dumps/ROOT.dump.
 # Then bless the expected texts: AGDA2ANTT_BLESS_FIXTURES=1 cargo test -p agda2antt
 set -euo pipefail
-WORK=$(realpath -m "${1:-${XDG_CACHE_HOME:-$HOME/.cache}/agda2antt-redump}")
+# Resolve the work directory relative to the caller before changing directories.
+WORK=${1:-${XDG_CACHE_HOME:-$HOME/.cache}/agda2antt-redump}
+if [[ $OSTYPE == darwin* ]]; then
+  WORK=$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$WORK")
+else
+  WORK=$(realpath -m "$WORK")
+fi
 ONLY=" ${*:2} "
 wanted() { [[ "$ONLY" == "  " || "$ONLY" == *" $1 "* ]]; }
 cd "$(dirname "$0")/../../.."
