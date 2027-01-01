@@ -1,0 +1,218 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The saves in a service that only keeps files, such as the folder that a
+//! drive in the cloud has for an app. Each version is a file of its own, and
+//! every `Files` is `Saves` by the rules of this module.
+//!
+//! Such a service has no lock and no change of two files at once, so one step
+//! has to decide: **the new version's file is there, whole, or it is not.** Its
+//! name says which versions it took the place of, and those no longer count from
+//! that moment, whether or not their files are gone yet. Removing them is only
+//! tidying: when it is cut short, the next save does it.
+//!
+//! The name is `SLOT.ID.save`, or `SLOT.ID.R-R.save` with the first letters of
+//! the ids that were replaced. The same save has the same name, so one that is
+//! sent again is found and not made twice, and two files with one name are one
+//! version. The first line of the file is a digest over the name and the bytes.
+
+use crate::{check_slot, hex, id_of, Error, Id, Info, Saved, Saves, Slot, Version, MAX_BYTES, MAX_VERSIONS};
+use crypto::sha256;
+use std::collections::BTreeMap;
+
+/// How often `load` starts again when another device changes the slot between its requests.
+const TRIES: usize = 3;
+/// The digest, in hex, and the end of its line.
+const HEAD: usize = 65;
+/// How many letters of a replaced id are in a name. With them the longest name
+/// has 238 letters; services take 255.
+const SHORT: usize = 12;
+const ENDING: &str = ".save";
+
+/// A file, as the service lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    /// What the service calls it by, for `read` and `remove`.
+    pub key: String,
+    pub name: String,
+    pub size: u64,
+    /// When the service took it, in milliseconds since 1970, by its own clock.
+    pub made: u64,
+}
+
+/// A folder of one person that only this app sees. `Error::Unavailable` means
+/// that the call may or may not have been done.
+pub trait Files: Send + Sync {
+    /// Every file: an error rather than a part of them, since a version that is
+    /// left out would be a conflict that nobody hears of.
+    fn files(&self) -> Result<Vec<File>, Error>;
+    /// The bytes of a file, or `None` when it is gone.
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, Error>;
+    /// Makes a file, whole or not at all. When the name is taken, the service may
+    /// make a second one or leave the first: files with one name have the same bytes.
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<File, Error>;
+    /// Removes a file for good. One that is gone already is no error.
+    fn remove(&self, key: &str) -> Result<(), Error>;
+}
+
+/// A file that is a version of a slot.
+#[derive(Clone)]
+struct Kept {
+    file: File,
+    slot: String,
+    id: Id,
+    /// The first letters of the ids that it took the place of.
+    replaced: Vec<String>,
+}
+
+fn is_hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The first letters of an id that `id_of` made. Any other names no version here.
+fn short(id: &Id) -> Option<&str> {
+    if is_hex(id.as_str(), 64) { id.as_str().get(..SHORT) } else { None }
+}
+
+fn name_of(slot: &str, id: &Id, seen: &[Id]) -> String {
+    let mut replaced: Vec<&str> = seen.iter().filter_map(short).collect();
+    replaced.sort_unstable();
+    replaced.dedup();
+    let replaced = if replaced.is_empty() { String::new() } else { format!(".{}", replaced.join("-")) };
+    format!("{slot}.{id}{replaced}{ENDING}")
+}
+
+/// `None` for a file that is not one of ours: the app may keep others there.
+fn kept(file: File) -> Option<Kept> {
+    let mut parts = file.name.strip_suffix(ENDING)?.split('.');
+    let (slot, id, replaced) = (parts.next()?.to_string(), parts.next()?, parts.next());
+    let replaced: Vec<String> = replaced.map_or(Vec::new(), |ids| ids.split('-').map(String::from).collect());
+    let ours = check_slot(&slot).is_ok() && is_hex(id, 64) && replaced.iter().all(|id| is_hex(id, SHORT)) && parts.next().is_none();
+    let id = Id::parse(id)?;
+    ours.then_some(Kept { file, slot, id, replaced })
+}
+
+fn took_the_place_of(files: &[Kept], id: &Id) -> bool {
+    short(id).is_some_and(|short| files.iter().any(|kept| kept.replaced.iter().any(|replaced| replaced == short)))
+}
+
+/// The versions that count, in the order they were saved, each once.
+fn current(files: &[Kept]) -> Vec<&Kept> {
+    let mut found: Vec<&Kept> = files.iter().filter(|kept| !took_the_place_of(files, &kept.id)).collect();
+    found.sort_by_key(|kept| (kept.file.made, &kept.id, &kept.file.key));
+    let mut versions: Vec<&Kept> = Vec::new();
+    for kept in found {
+        if versions.iter().all(|version| version.id != kept.id) {
+            versions.push(kept);
+        }
+    }
+    versions
+}
+
+fn info(kept: &Kept) -> Info {
+    Info { id: kept.id.clone(), size: kept.file.size.saturating_sub(HEAD as u64), saved: kept.file.made / 1000 }
+}
+
+fn infos(files: &[Kept]) -> Vec<Info> {
+    current(files).into_iter().map(info).collect()
+}
+
+fn digest(name: &str, bytes: &[u8]) -> String {
+    hex(&sha256(&[name.as_bytes(), b"\n", bytes].concat()))
+}
+
+fn pack(name: &str, bytes: &[u8]) -> Vec<u8> {
+    [digest(name, bytes).as_bytes(), b"\n", bytes].concat()
+}
+
+fn unpack(name: &str, content: &[u8]) -> Result<Vec<u8>, Error> {
+    let (head, bytes) = content.split_at_checked(HEAD).ok_or(Error::Damaged)?;
+    if head.strip_suffix(b"\n") == Some(digest(name, bytes).as_bytes()) { Ok(bytes.to_vec()) } else { Err(Error::Damaged) }
+}
+
+fn versions_of<F: Files + ?Sized>(folder: &F, slot: &str) -> Result<Vec<Kept>, Error> {
+    Ok(folder.files()?.into_iter().filter_map(kept).filter(|kept| kept.slot == slot).collect())
+}
+
+/// Removes the files of `files` that no longer count or are of a version in
+/// `seen`, and gives the others. A file goes before the one that took its place:
+/// the other way round, an old version would count again if this were cut short.
+fn tidy<F: Files + ?Sized>(folder: &F, files: Vec<Kept>, seen: &[Id]) -> Result<Vec<Kept>, Error> {
+    let gone = |kept: &Kept| seen.contains(&kept.id) || took_the_place_of(&files, &kept.id);
+    let (mut old, left): (Vec<Kept>, Vec<Kept>) = files.iter().cloned().partition(gone);
+    while !old.is_empty() {
+        let first = |kept: &Kept| !old.iter().any(|other| took_the_place_of(std::slice::from_ref(kept), &other.id));
+        let next = old.iter().position(first).unwrap_or(0);
+        folder.remove(&old.remove(next).file.key)?;
+    }
+    Ok(left)
+}
+
+impl<F: Files> Saves for F {
+    fn list(&self) -> Result<Vec<Slot>, Error> {
+        let mut slots: BTreeMap<String, Vec<Kept>> = BTreeMap::new();
+        for kept in self.files()?.into_iter().filter_map(kept) {
+            slots.entry(kept.slot.clone()).or_default().push(kept);
+        }
+        Ok(slots.into_iter().map(|(name, files)| Slot { name, versions: infos(&files) }).collect())
+    }
+
+    fn load(&self, slot: &str) -> Result<Vec<Version>, Error> {
+        check_slot(slot)?;
+        for _ in 0..TRIES {
+            let files = versions_of(self, slot)?;
+            let wanted = current(&files);
+            let mut versions = Vec::new();
+            for kept in &wanted {
+                let Some(content) = self.read(&kept.file.key)? else { break };
+                versions.push(Version { info: info(kept), bytes: unpack(&kept.file.name, &content)? });
+            }
+            if versions.len() == wanted.len() {
+                return Ok(versions);
+            }
+        }
+        Err(Error::Unavailable("another device keeps changing this slot".into()))
+    }
+
+    fn save(&self, slot: &str, bytes: &[u8], seen: &[Id]) -> Result<Saved, Error> {
+        check_slot(slot)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::TooLarge { max: MAX_BYTES as u64 });
+        }
+        if seen.len() > MAX_VERSIONS {
+            return Err(Error::TooManyVersions);
+        }
+        let id = id_of(bytes, seen);
+        let mut files = versions_of(self, slot)?;
+        // Otherwise it is the same save again: the first answer was lost.
+        if !files.iter().any(|kept| kept.id == id) && !took_the_place_of(&files, &id) {
+            if current(&files).iter().filter(|kept| !seen.contains(&kept.id)).count() >= MAX_VERSIONS {
+                return Err(Error::TooManyVersions);
+            }
+            let name = name_of(slot, &id, seen);
+            let content = pack(&name, bytes);
+            let made = self.write(&name, &content)?;
+            if made.name != name || made.size != content.len() as u64 {
+                self.remove(&made.key)?;
+                return Err(Error::Unavailable("the service kept something else than was sent".into()));
+            }
+            // Read again, so that of two devices that save at once the later one hears of the other.
+            files = versions_of(self, slot)?;
+            if !files.iter().any(|kept| kept.id == id) {
+                files.extend(kept(made));
+            }
+        }
+        let saved = Saved { id, versions: infos(&files) };
+        // The save is made. What can't be removed now no longer counts, and the next save removes it.
+        let _ = tidy(self, files, &[]);
+        Ok(saved)
+    }
+
+    fn delete(&self, slot: &str, seen: &[Id]) -> Result<Vec<Info>, Error> {
+        check_slot(slot)?;
+        let files = versions_of(self, slot)?;
+        Ok(infos(&tidy(self, files, seen)?))
+    }
+}

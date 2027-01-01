@@ -1,0 +1,114 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Requests to a service that knows a person by an access token (RFC 6750): the
+//! token is asked for when it is needed, sent in a header, and replaced once
+//! when the service says that it has ended.
+//!
+//! Owns: `Bearer`, which holds the token, and `in_the_open`.
+//! Never absorbs: where a token comes from (a sign-in, a renewal), and what an
+//! answer means.
+//! The properties it keeps, tested in `bearer/tests.rs`: the token goes over
+//! `https://` only, or to this machine; it is in the header and in no address,
+//! error or `Debug`; after a 401 the request goes once more with a new token,
+//! never twice; many calls at once ask for one token, not for one each, so a
+//! refresh token that works once is used once.
+
+use crate::request::Request;
+use crate::url::Url;
+use crate::{send, Options, Response};
+use std::fmt;
+use std::net::IpAddr;
+use std::sync::{Mutex, MutexGuard};
+
+type Source = Box<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
+
+/// The access token of one person or account, and how to get the next one.
+pub struct Bearer {
+    source: Source,
+    current: Mutex<Option<String>>,
+}
+
+/// Why there is no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Nobody is signed in: the source has no token, or something that is none.
+    NoToken,
+    /// The source could not be asked now; its own words, for a log.
+    Source(String),
+    /// The address is `http://` and not of this machine, so the token would be readable on the way.
+    InTheOpen,
+    /// The service could not be asked.
+    Client(crate::Error),
+}
+
+impl fmt::Debug for Bearer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Bearer(hidden)")
+    }
+}
+
+/// Whether what is sent to `url` can be read on the way.
+pub fn in_the_open(url: &Url) -> bool {
+    let here = url.host == "localhost" || url.host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback());
+    !url.secure && !here
+}
+
+impl Bearer {
+    /// `source` gives an access token that is good now, such as the one of a
+    /// renewal. It is called for the first request and after each 401. `Ok(None)`
+    /// means that nobody is signed in any more; `Err` that it can't be known now,
+    /// such as with no network.
+    pub fn new(source: impl Fn() -> Result<Option<String>, String> + Send + Sync + 'static) -> Bearer {
+        Bearer { source: Box::new(source), current: Mutex::new(None) }
+    }
+
+    fn hold(&self) -> MutexGuard<'_, Option<String>> {
+        self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The current token. `ended` is one that the service refused: when it is
+    /// the current one still, the source is asked for another.
+    fn token(&self, ended: Option<&str>) -> Result<String, Error> {
+        let mut current = self.hold();
+        if let Some(token) = current.as_deref().filter(|token| Some(*token) != ended) {
+            return Ok(token.to_string());
+        }
+        *current = None;
+        let token = (self.source)().map_err(Error::Source)?.ok_or(Error::NoToken)?;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::NoToken);
+        }
+        *current = Some(token.clone());
+        Ok(token)
+    }
+
+    /// Sends `request` with the token and gives the answer, whatever its status.
+    /// A 401 means that the service refused a new token too.
+    pub fn send(&self, request: &Request, options: &Options) -> Result<Response, Error> {
+        if in_the_open(request.url()) {
+            return Err(Error::InTheOpen);
+        }
+        let with = |token: &str| {
+            let signed = request.clone().header("Authorization", &format!("Bearer {token}")).map_err(Error::Client)?;
+            send(&signed, options).map_err(Error::Client)
+        };
+        let token = self.token(None)?;
+        let answer = with(&token)?;
+        if answer.status != 401 {
+            return Ok(answer);
+        }
+        let token = self.token(Some(&token))?;
+        let answer = with(&token)?;
+        if answer.status == 401 {
+            // The next call asks the source again: the person may have signed in by then.
+            self.hold().take_if(|current| *current == token);
+        }
+        Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests;

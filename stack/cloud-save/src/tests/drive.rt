@@ -1,0 +1,353 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Google Drive, played by a server on loopback that was written from Google's
+//! documentation. It keeps files, checks each request, and can lose an answer.
+
+use super::{bytes, two_devices, NOW};
+use crate::google::Drive;
+use crate::{Error, Saves, MAX_BYTES};
+use client::bearer::Bearer;
+use json::Value;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct Kept {
+    id: String,
+    name: String,
+    bytes: Vec<u8>,
+    made: u64,
+}
+
+struct Model {
+    files: Vec<Kept>,
+    count: u64,
+    /// The token that is good now.
+    token: String,
+    /// Files on a page, whatever is asked for.
+    page: usize,
+    /// Said instead of an answer, once: the status and the body.
+    says: Vec<(u16, String)>,
+    /// Loses the answer of the next request with this method, after doing it.
+    loses: Option<&'static str>,
+    /// The method and the address of each request.
+    asked: Vec<String>,
+}
+
+struct Google {
+    address: String,
+    model: Arc<Mutex<Model>>,
+}
+
+struct Asked {
+    method: String,
+    target: String,
+    fields: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Asked {
+    fn read(stream: &mut TcpStream) -> Option<Asked> {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).ok()?;
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).ok()?;
+        let mut lines = head.split("\r\n");
+        let mut first = lines.next()?.split(' ');
+        let (method, target) = (first.next()?.to_string(), first.next()?.to_string());
+        let fields: Vec<(String, String)> =
+            lines.filter_map(|line| line.split_once(": ")).map(|(name, value)| (name.to_lowercase(), value.to_string())).collect();
+        let length = fields.iter().find(|(name, _)| name == "content-length").map_or(0, |(_, value)| value.parse().unwrap());
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).ok()?;
+        Some(Asked { method, target, fields, body })
+    }
+
+    fn field(&self, name: &str) -> &str {
+        self.fields.iter().find(|(field, _)| field == name).map_or("", |(_, value)| value)
+    }
+}
+
+fn error(status: u16, reason: &str) -> (u16, Vec<u8>) {
+    let text = format!("{{\"error\":{{\"errors\":[{{\"domain\":\"global\",\"reason\":\"{reason}\",\"message\":\"x\"}}],\"code\":{status},\"message\":\"x\"}}}}");
+    (status, text.into_bytes())
+}
+
+fn about(file: &Kept) -> String {
+    let time = datetime::DateTime::from_unix(file.made as i64 / 1000, (file.made % 1000) as u32 * 1_000_000, datetime::zone::Offset::UTC).unwrap();
+    format!("{{\"id\":\"{}\",\"name\":\"{}\",\"size\":\"{}\",\"createdTime\":\"{}\"}}", file.id, file.name, file.bytes.len(), time.rfc3339())
+}
+
+/// The name in the first part and the bytes in the second, read as strictly as the documentation writes them.
+fn parts(asked: &Asked) -> (String, Vec<u8>) {
+    let line = asked.field("content-type").strip_prefix("multipart/related; boundary=").unwrap();
+    let start = format!("--{line}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n");
+    let rest = asked.body.strip_prefix(start.as_bytes()).unwrap();
+    let middle = format!("\r\n--{line}\r\nContent-Type: application/octet-stream\r\n\r\n");
+    let at = rest.windows(middle.len()).position(|part| part == middle.as_bytes()).unwrap();
+    let about = json::decode(std::str::from_utf8(&rest[..at]).unwrap()).unwrap();
+    let parents = json::encode(about.get("parents").unwrap());
+    assert_eq!(parents, "[\"appDataFolder\"]");
+    let bytes = rest[at + middle.len()..].strip_suffix(format!("\r\n--{line}--\r\n").as_bytes()).unwrap();
+    let mark = format!("\r\n--{line}");
+    assert!(bytes.windows(mark.len()).all(|part| part != mark.as_bytes()), "the line between the parts is in the bytes");
+    (about.get("name").and_then(Value::as_str).unwrap().to_string(), bytes.to_vec())
+}
+
+impl Model {
+    fn answer(&mut self, asked: &Asked) -> (u16, Vec<u8>) {
+        self.asked.push(format!("{} {}", asked.method, asked.target));
+        assert!(!asked.target.contains(&self.token));
+        if asked.field("authorization") != format!("Bearer {}", self.token) {
+            return error(401, "authError");
+        }
+        if !self.says.is_empty() {
+            let (status, body) = self.says.remove(0);
+            return (status, body.into_bytes());
+        }
+        let (path, query) = asked.target.split_once('?').unwrap_or((&asked.target, ""));
+        let query: Vec<&str> = query.split('&').collect();
+        let file = path.strip_prefix("/drive/v3/files/").and_then(|id| self.files.iter().position(|file| file.id == id));
+        match (asked.method.as_str(), path) {
+            ("GET", "/drive/v3/files") => {
+                assert!(query.contains(&"spaces=appDataFolder"), "{query:?}");
+                assert!(query.contains(&"fields=nextPageToken,incompleteSearch,files(id,name,size,createdTime)"), "{query:?}");
+                let from = query.iter().find_map(|part| part.strip_prefix("pageToken=%2F%2B%26%3D"));
+                let from: usize = from.map_or(0, |from| from.parse().unwrap());
+                let page: Vec<String> = self.files.iter().skip(from).take(self.page).map(about).collect();
+                let next = from + self.page;
+                let next = if next < self.files.len() { format!("\"nextPageToken\":\"/+&={next}\",") } else { String::new() };
+                (200, format!("{{{next}\"incompleteSearch\":false,\"files\":[{}]}}", page.join(",")).into_bytes())
+            }
+            ("POST", "/upload/drive/v3/files") => {
+                assert_eq!(query, ["uploadType=multipart", "fields=id,name,size,createdTime"]);
+                let (name, bytes) = parts(asked);
+                self.count += 1;
+                self.files.push(Kept { id: format!("1a-_{}", self.count), name, bytes, made: NOW * 1000 + self.count });
+                (200, about(self.files.last().unwrap()).into_bytes())
+            }
+            ("GET", _) if query == ["alt=media"] => file.map_or(error(404, "notFound"), |at| (200, self.files[at].bytes.clone())),
+            ("DELETE", _) => match file {
+                Some(at) => {
+                    self.files.remove(at);
+                    (204, Vec::new())
+                }
+                None => error(404, "notFound"),
+            },
+            _ => error(400, "badRequest"),
+        }
+    }
+}
+
+impl Google {
+    fn new() -> Google {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let model = Model { files: Vec::new(), count: 0, token: "good".into(), page: 1000, says: Vec::new(), loses: None, asked: Vec::new() };
+        let model = Arc::new(Mutex::new(model));
+        let served = model.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let Some(asked) = Asked::read(&mut stream) else { continue };
+                let (status, body) = {
+                    let mut model = served.lock().unwrap();
+                    let answer = model.answer(&asked);
+                    if model.loses == Some(asked.method.as_str()) {
+                        model.loses = None;
+                        continue;
+                    }
+                    answer
+                };
+                let length = if status == 204 { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
+                let _ = write!(stream, "HTTP/1.1 {status} x\r\n{length}Connection: close\r\n\r\n").and_then(|()| stream.write_all(&body));
+            }
+        });
+        Google { address, model }
+    }
+
+    /// A device whose sign-in gives the token that is good at that moment.
+    fn device(&self) -> Drive {
+        let model = self.model.clone();
+        self.with(Bearer::new(move || Ok(Some(model.lock().unwrap().token.clone()))))
+    }
+
+    fn with(&self, access: Bearer) -> Drive {
+        Drive::at(&self.address, access, client::Options { timeout: Duration::from_secs(20), ..client::Options::default() })
+    }
+
+    fn says(&self, status: u16, body: &str) {
+        self.model.lock().unwrap().says.push((status, body.to_string()));
+    }
+
+    fn refuses(&self, status: u16, reason: &str) {
+        self.says(status, &String::from_utf8(error(status, reason).1).unwrap());
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.model.lock().unwrap().asked)
+    }
+}
+
+#[test]
+fn two_devices_in_conflict_over_drive() {
+    let google = Google::new();
+    two_devices(&google.device(), &google.device());
+    assert_eq!(google.model.lock().unwrap().files.len(), 1);
+}
+
+#[test]
+fn each_call_to_drive_is_the_documented_one() {
+    let google = Google::new();
+    let ann = google.device();
+    // Bytes that look like the lines between the parts, and every byte there is.
+    let content = [b"\r\n--x--\r\n".as_slice(), &(0..=255).collect::<Vec<u8>>()].concat();
+    let saved = ann.save("main", &content, &[]).unwrap();
+    assert_eq!((saved.versions[0].size, saved.versions[0].saved), (content.len() as u64, NOW));
+    assert_eq!(bytes(&ann.load("main").unwrap()), [content.as_slice()]);
+    assert_eq!(ann.delete("main", &[saved.id]), Ok(vec![]));
+    let list = "GET /drive/v3/files?spaces=appDataFolder&pageSize=1000&fields=nextPageToken,incompleteSearch,files(id,name,size,createdTime)";
+    let upload = "POST /upload/drive/v3/files?uploadType=multipart&fields=id,name,size,createdTime";
+    let expected = [list, upload, list, list, "GET /drive/v3/files/1a-_1?alt=media", list, "DELETE /drive/v3/files/1a-_1"];
+    assert_eq!(google.asked(), expected);
+    // The largest save there is.
+    let large = vec![7; MAX_BYTES];
+    ann.save("large", &large, &[]).unwrap();
+    assert_eq!(bytes(&ann.load("large").unwrap()), [large.as_slice()]);
+}
+
+#[test]
+fn a_save_whose_answer_was_lost_is_in_drive_once() {
+    let google = Google::new();
+    let ann = google.device();
+    let first = ann.save("main", b"1", &[]).unwrap();
+    google.model.lock().unwrap().loses = Some("POST");
+    assert!(matches!(ann.save("main", b"2", std::slice::from_ref(&first.id)), Err(Error::Unavailable(_))));
+    assert!(!ann.save("main", b"2", &[first.id]).unwrap().conflict());
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"2"]);
+    assert_eq!(google.model.lock().unwrap().files.len(), 1);
+    // Offline altogether, and back.
+    let nowhere = {
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", gone.local_addr().unwrap())
+    };
+    let offline = Drive::at(&nowhere, Bearer::new(|| Ok(Some("good".into()))), client::Options::default());
+    assert!(matches!(offline.save("trip", b"3", &[]), Err(Error::Unavailable(_))));
+    assert!(!ann.save("trip", b"3", &[]).unwrap().conflict());
+    assert_eq!(google.model.lock().unwrap().files.len(), 2);
+}
+
+#[test]
+fn an_ended_token_is_renewed_and_an_ended_sign_in_is_told() {
+    let google = Google::new();
+    let ann = google.device();
+    let saved = ann.save("main", b"1", &[]).unwrap();
+    // The token ends, and the sign-in gives the next one.
+    google.model.lock().unwrap().token = "newer".into();
+    google.asked();
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+    assert_eq!(google.asked().len(), 3);
+    // The sign-in has only the old one: nothing changes, and the person has to sign in.
+    let ended = google.with(Bearer::new(|| Ok(Some("good".into()))));
+    assert_eq!(ended.list(), Err(Error::NotSignedIn));
+    assert_eq!(ended.save("main", b"2", std::slice::from_ref(&saved.id)), Err(Error::NotSignedIn));
+    assert_eq!(ended.delete("main", &[saved.id]), Err(Error::NotSignedIn));
+    let nobody = google.with(Bearer::new(|| Ok(None)));
+    assert_eq!(nobody.load("main"), Err(Error::NotSignedIn));
+    let offline = google.with(Bearer::new(|| Err("no network".into())));
+    assert_eq!(offline.load("main"), Err(Error::Unavailable("no network".into())));
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+    let open = Drive::at("http://drive.example", Bearer::new(|| Ok(Some("good".into()))), client::Options::default());
+    assert_eq!(open.list(), Err(Error::Refused("the saves of a person go over https:// only".into())));
+}
+
+#[test]
+fn many_files_are_listed_to_the_end_or_not_at_all() {
+    let google = Google::new();
+    let ann = google.device();
+    for slot in ["a", "b", "c", "d", "e"] {
+        ann.save(slot, b"1", &[]).unwrap();
+    }
+    google.model.lock().unwrap().page = 2;
+    google.asked();
+    assert_eq!(ann.list().unwrap().len(), 5);
+    assert_eq!(google.asked().len(), 3);
+    // The second page fails, or is only a part.
+    google.model.lock().unwrap().page = 1000;
+    google.says(200, "{\"nextPageToken\":\"x\",\"files\":[]}");
+    google.refuses(500, "backendError");
+    assert_eq!(ann.list(), Err(Error::Unavailable("status 500".into())));
+    google.says(200, "{\"incompleteSearch\":true,\"files\":[]}");
+    assert_eq!(ann.list(), Err(Error::Unavailable("Drive listed only a part of the files".into())));
+    // Pages without an end.
+    for _ in 0..10 {
+        google.says(200, "{\"nextPageToken\":\"x\",\"files\":[]}");
+    }
+    assert_eq!(ann.list(), Err(Error::Refused("more than 10000 files in the app's folder".into())));
+}
+
+#[test]
+fn drive_says_why_it_refuses() {
+    let google = Google::new();
+    let ann = google.device();
+    let saved = ann.save("main", b"1", &[]).unwrap();
+    let refused = |status: u16, reason: &str| {
+        google.refuses(status, reason);
+        ann.list().unwrap_err()
+    };
+    assert_eq!(refused(403, "storageQuotaExceeded"), Error::Full);
+    for reason in ["rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded"] {
+        assert_eq!(refused(403, reason), Error::Unavailable(reason.into()));
+    }
+    for status in [408, 429, 500, 503] {
+        assert_eq!(refused(status, "x"), Error::Unavailable(format!("status {status}")));
+    }
+    assert_eq!(refused(403, "insufficientPermissions"), Error::Refused("status 403 insufficientPermissions".into()));
+    // Words that are none are not repeated.
+    assert_eq!(refused(400, "<b>no</b>"), Error::Refused("status 400 ".into()));
+
+    // Each call hears a refusal, after a list that went well.
+    let empty = "{\"files\":[]}";
+    google.says(200, empty);
+    google.refuses(403, "storageQuotaExceeded");
+    assert_eq!(ann.save("main", b"2", &[]), Err(Error::Full));
+    let list = google.model.lock().unwrap().files.iter().map(about).collect::<Vec<_>>().join(",");
+    google.says(200, &format!("{{\"files\":[{list}]}}"));
+    google.refuses(500, "x");
+    assert_eq!(ann.load("main"), Err(Error::Unavailable("status 500".into())));
+    google.says(200, &format!("{{\"files\":[{list}]}}"));
+    google.refuses(500, "x");
+    assert_eq!(ann.delete("main", std::slice::from_ref(&saved.id)), Err(Error::Unavailable("status 500".into())));
+
+    // Answers that are not what Drive sends, and a name that would lead elsewhere.
+    google.says(200, "<html>");
+    assert_eq!(ann.list(), Err(Error::Refused("an answer that is not JSON".into())));
+    let good = "\"id\":\"1\",\"name\":\"x\",\"size\":\"1\",\"createdTime\":\"2026-12-23T10:00:00.123Z\"";
+    google.says(200, &format!("{{\"files\":[{{{good}}}]}}"));
+    assert_eq!(ann.list(), Ok(vec![]));
+    for (from, to) in [("\"1\",\"name", "\"../1\",\"name"), ("\"1\",\"name", "\"\",\"name"), ("\"size\":\"1\"", "\"size\":\"-1\""), ("2026", "x"), ("name", "nome")] {
+        google.says(200, &format!("{{\"files\":[{{{}}}]}}", good.replacen(from, to, 1)));
+        assert_eq!(ann.list(), Err(Error::Refused("an answer that is not about files".into())), "{to}");
+    }
+    google.says(200, "{}");
+    assert_eq!(ann.list(), Err(Error::Refused("an answer that is not about files".into())));
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+}
+
+#[test]
+fn a_file_that_is_gone_already_is_removed() {
+    let google = Google::new();
+    let ann = google.device();
+    let saved = ann.save("main", b"1", &[]).unwrap();
+    let list = google.model.lock().unwrap().files.iter().map(about).collect::<Vec<_>>().join(",");
+    google.model.lock().unwrap().files.clear();
+    google.says(200, &format!("{{\"files\":[{list}]}}"));
+    assert_eq!(ann.delete("main", &[saved.id]), Ok(vec![]));
+}

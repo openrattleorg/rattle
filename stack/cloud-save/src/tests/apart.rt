@@ -1,0 +1,363 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The rules for a service that only keeps files, on a shelf in memory whose
+//! calls can fail before or after they were done.
+
+use super::{bytes, ids, seen, two_devices, NOW};
+use crate::apart::{File, Files};
+use crate::{id_of, Error, Id, Saves, MAX_BYTES, MAX_VERSIONS};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fails {
+    Before,
+    /// It was done, and the answer was lost.
+    After,
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Inside {
+    files: Vec<(File, Vec<u8>)>,
+    made: u64,
+    /// The calls of a kind that go well before one fails, and how it fails.
+    fails: Option<(&'static str, usize, Fails)>,
+    /// Runs once, before a call of this kind.
+    meanwhile: Option<(&'static str, Hook)>,
+    calls: Vec<String>,
+    cuts: bool,
+}
+
+#[derive(Clone, Default)]
+struct Shelf(Arc<Mutex<Inside>>);
+
+impl Shelf {
+    fn call<T>(&self, kind: &'static str, what: &str, work: impl FnOnce(&mut Inside) -> T) -> Result<T, Error> {
+        let hook = {
+            let mut inside = self.0.lock().unwrap();
+            if inside.meanwhile.as_ref().is_some_and(|(wanted, _)| *wanted == kind) { inside.meanwhile.take() } else { None }
+        };
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+        let mut inside = self.0.lock().unwrap();
+        inside.calls.push(format!("{kind} {what}"));
+        let fails = match inside.fails {
+            Some((wanted, 0, how)) if wanted == kind => {
+                inside.fails = None;
+                Some(how)
+            }
+            Some((wanted, left, how)) if wanted == kind => {
+                inside.fails = Some((wanted, left - 1, how));
+                None
+            }
+            _ => None,
+        };
+        let offline = Err(Error::Unavailable("offline".into()));
+        if fails == Some(Fails::Before) {
+            return offline;
+        }
+        let done = work(&mut inside);
+        if fails == Some(Fails::After) { offline } else { Ok(done) }
+    }
+
+    fn fail(&self, kind: &'static str, after: usize, how: Fails) {
+        self.0.lock().unwrap().fails = Some((kind, after, how));
+    }
+
+    fn meanwhile(&self, kind: &'static str, hook: impl FnOnce() + Send + 'static) {
+        self.0.lock().unwrap().meanwhile = Some((kind, Box::new(hook)));
+    }
+
+    fn put(&self, name: &str, content: &[u8]) -> File {
+        let mut inside = self.0.lock().unwrap();
+        inside.put(name, content)
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap().files.iter().map(|(file, _)| file.name.clone()).collect()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap().calls)
+    }
+}
+
+impl Inside {
+    fn put(&mut self, name: &str, content: &[u8]) -> File {
+        self.made += 1;
+        let file = File { key: format!("key{}", self.made), name: name.into(), size: content.len() as u64, made: NOW * 1000 + self.made };
+        self.files.push((file.clone(), content.to_vec()));
+        file
+    }
+}
+
+impl Files for Shelf {
+    fn files(&self) -> Result<Vec<File>, Error> {
+        // The newest first: the order of the service says nothing.
+        self.call("files", "", |inside| inside.files.iter().rev().map(|(file, _)| file.clone()).collect())
+    }
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.call("read", key, |inside| inside.files.iter().find(|(file, _)| file.key == key).map(|(_, content)| content.clone()))
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<File, Error> {
+        self.call("write", name, |inside| {
+            let kept = if inside.cuts { &bytes[..bytes.len() - 1] } else { bytes };
+            inside.put(name, kept)
+        })
+    }
+    fn remove(&self, key: &str) -> Result<(), Error> {
+        self.call("remove", key, |inside| inside.files.retain(|(file, _)| file.key != key))
+    }
+}
+
+const OFFLINE: fn() -> Error = || Error::Unavailable("offline".into());
+
+#[test]
+fn two_devices_in_conflict_over_files() {
+    let shelf = Shelf::default();
+    two_devices(&shelf, &shelf.clone());
+    // What was replaced is gone from the service too.
+    assert_eq!(shelf.names().len(), 1);
+}
+
+#[test]
+fn a_save_made_offline_is_made_once_when_sent_again() {
+    for (kind, after) in [("files", 0), ("write", 0), ("files", 1)] {
+        for how in [Fails::Before, Fails::After] {
+            let shelf = Shelf::default();
+            let first = shelf.save("main", b"1", &[]).unwrap();
+            shelf.fail(kind, after, how);
+            assert_eq!(shelf.save("main", b"2", std::slice::from_ref(&first.id)), Err(OFFLINE()));
+            let again = shelf.save("main", b"2", std::slice::from_ref(&first.id)).unwrap();
+            assert!(!again.conflict(), "{kind} {after}");
+            assert_eq!(bytes(&shelf.load("main").unwrap()), [b"2"], "{kind} {after}");
+            assert_eq!(shelf.names().len(), 1, "{kind} {after}");
+        }
+    }
+}
+
+#[test]
+fn a_late_save_does_not_come_back_over_the_one_that_replaced_it() {
+    let shelf = Shelf::default();
+    let first = shelf.save("main", b"1", &[]).unwrap();
+    let next = shelf.save("main", b"2", std::slice::from_ref(&first.id)).unwrap();
+    shelf.calls();
+    let late = shelf.save("main", b"1", &[]).unwrap();
+    assert!(!shelf.calls().iter().any(|call| call.starts_with("write")));
+    assert!(late.conflict());
+    assert_eq!((late.id, late.versions), (first.id, next.versions));
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"2"]);
+}
+
+#[test]
+fn an_old_version_never_counts_again_when_the_tidying_is_cut_short() {
+    // Three saves in a row, whose tidying all fails; then one more, cut short at each point.
+    for (left, how) in (0..3).flat_map(|left| [(left, Fails::Before), (left, Fails::After)]) {
+        let shelf = Shelf::default();
+        let mut last = Vec::new();
+        for n in 0..3 {
+            shelf.fail("remove", 0, Fails::Before);
+            let saved = shelf.save("main", &[n], &last).unwrap();
+            assert!(!saved.conflict());
+            last = vec![saved.id];
+        }
+        assert_eq!(shelf.names().len(), 3);
+        shelf.fail("remove", left, how);
+        let saved = shelf.save("main", b"last", &last).unwrap();
+        assert_eq!(ids(&saved.versions), std::slice::from_ref(&saved.id));
+        assert_eq!(bytes(&shelf.load("main").unwrap()), [b"last"]);
+        // Deleting what the person sees brings no older one back either, wherever it stops.
+        shelf.fail("remove", left, how);
+        let _ = shelf.delete("main", std::slice::from_ref(&saved.id));
+        for version in shelf.load("main").unwrap() {
+            assert_eq!(version.bytes, b"last", "{left}");
+        }
+        shelf.0.lock().unwrap().fails = None;
+        assert_eq!(shelf.delete("main", std::slice::from_ref(&saved.id)), Ok(vec![]));
+        assert_eq!(shelf.names(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn delete_over_files_leaves_what_the_device_has_not_seen() {
+    let shelf = Shelf::default();
+    let one = shelf.save("main", b"1", &[]).unwrap();
+    let two = shelf.save("main", b"2", &[]).unwrap();
+    shelf.save("other", b"3", &[]).unwrap();
+    shelf.fail("remove", 0, Fails::Before);
+    assert_eq!(shelf.delete("main", std::slice::from_ref(&one.id)), Err(OFFLINE()));
+    assert_eq!(ids(&shelf.delete("main", std::slice::from_ref(&one.id)).unwrap()), [two.id.clone()]);
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"2"]);
+    assert_eq!(shelf.delete("main", &[one.id, two.id]), Ok(vec![]));
+    let slots: Vec<String> = shelf.list().unwrap().into_iter().map(|slot| slot.name).collect();
+    assert_eq!(slots, ["other"]);
+}
+
+#[test]
+fn the_later_of_two_saves_at_once_hears_of_the_other() {
+    let shelf = Shelf::default();
+    let other = shelf.clone();
+    shelf.meanwhile("write", move || assert!(!other.save("main", b"theirs", &[]).unwrap().conflict()));
+    let saved = shelf.save("main", b"ours", &[]).unwrap();
+    assert!(saved.conflict());
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"theirs".as_slice(), b"ours"]);
+
+    // Two devices that join the same versions at once make the same file, whatever order they saw them in.
+    let order = seen(&shelf.load("main").unwrap());
+    let other = shelf.clone();
+    let turned: Vec<Id> = order.iter().rev().cloned().collect();
+    shelf.meanwhile("write", move || drop(other.save("main", b"joined", &turned).unwrap()));
+    assert!(!shelf.save("main", b"joined", &order).unwrap().conflict());
+    let names = shelf.names();
+    assert_eq!((names.len(), &names[0]), (2, &names[1]));
+
+    // One request that the service took twice is one version.
+    let shelf = Shelf::default();
+    let saved = shelf.save("main", b"1", &[]).unwrap();
+    let (file, content) = shelf.0.lock().unwrap().files[0].clone();
+    shelf.put(&file.name, &content);
+    assert_eq!(seen(&shelf.load("main").unwrap()), std::slice::from_ref(&saved.id));
+    assert_eq!(shelf.list().unwrap()[0].versions, saved.versions);
+    assert!(!shelf.save("main", b"2", &[saved.id]).unwrap().conflict());
+    assert_eq!(shelf.names().len(), 1);
+}
+
+#[test]
+fn a_service_that_lists_late_still_tells_of_the_save() {
+    let shelf = Shelf::default();
+    let inside = shelf.0.clone();
+    // The new file is not in the list that follows it.
+    let hidden = Arc::new(Mutex::new(Vec::new()));
+    let kept = hidden.clone();
+    let writing = shelf.clone();
+    shelf.meanwhile("write", move || {
+        writing.meanwhile("files", move || kept.lock().unwrap().append(&mut inside.lock().unwrap().files));
+    });
+    let saved = shelf.save("main", b"1", &[]).unwrap();
+    assert_eq!(ids(&saved.versions), [saved.id]);
+    assert_eq!(hidden.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_slot_of_files_that_changes_while_it_is_read_is_read_again() {
+    let shelf = Shelf::default();
+    let saved = shelf.save("main", b"1", &[]).unwrap();
+    let other = shelf.clone();
+    shelf.meanwhile("read", move || drop(other.save("main", b"2", &[saved.id]).unwrap()));
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"2"]);
+
+    /// The file is listed for ever, and is never there.
+    struct Ghost(Shelf);
+    impl Files for Ghost {
+        fn files(&self) -> Result<Vec<File>, Error> {
+            self.0.files()
+        }
+        fn read(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+            self.0.read(key).map(|_| None)
+        }
+        fn write(&self, name: &str, bytes: &[u8]) -> Result<File, Error> {
+            self.0.write(name, bytes)
+        }
+        fn remove(&self, key: &str) -> Result<(), Error> {
+            self.0.remove(key)
+        }
+    }
+    let restless = Ghost(shelf);
+    restless.0.calls();
+    assert_eq!(restless.load("main"), Err(Error::Unavailable("another device keeps changing this slot".into())));
+    assert_eq!(restless.0.calls().len(), 6);
+}
+
+#[test]
+fn a_damaged_file_at_the_service_is_told_and_can_be_deleted() {
+    let shelf = Shelf::default();
+    let saved = shelf.save("main", b"precious", &[]).unwrap();
+    let good = shelf.0.lock().unwrap().files[0].1.clone();
+    let mut changed = good.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    let no_line = [&good[..64], b" ", &good[65..]].concat();
+    for damaged in [changed.as_slice(), &good[..good.len() - 1], &good[..64], b"", &no_line] {
+        shelf.0.lock().unwrap().files[0].1 = damaged.to_vec();
+        assert_eq!(shelf.load("main"), Err(Error::Damaged));
+    }
+    // A good file under the name of another slot.
+    shelf.0.lock().unwrap().files[0].1 = good;
+    let name = shelf.names()[0].replace("main", "mine");
+    shelf.0.lock().unwrap().files[0].0.name = name;
+    assert_eq!(shelf.load("mine"), Err(Error::Damaged));
+    assert_eq!(shelf.list().unwrap()[0].versions, saved.versions);
+    assert_eq!(shelf.delete("mine", &[saved.id]), Ok(vec![]));
+    assert_eq!(shelf.names(), Vec::<String>::new());
+}
+
+#[test]
+fn an_upload_that_the_service_cut_is_not_a_save() {
+    let shelf = Shelf::default();
+    let first = shelf.save("main", b"whole", &[]).unwrap();
+    shelf.0.lock().unwrap().cuts = true;
+    let cut = shelf.save("main", b"longer", std::slice::from_ref(&first.id));
+    assert_eq!(cut, Err(Error::Unavailable("the service kept something else than was sent".into())));
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"whole"]);
+    shelf.0.lock().unwrap().cuts = false;
+    assert!(!shelf.save("main", b"longer", &[first.id]).unwrap().conflict());
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"longer"]);
+}
+
+#[test]
+fn files_of_the_app_that_are_no_saves_are_left_alone() {
+    let shelf = Shelf::default();
+    let saved = shelf.save("main", b"1", &[]).unwrap();
+    let id = saved.id.as_str();
+    let upper = id.to_uppercase();
+    let others = [
+        "main.save".to_string(),
+        format!("main.{id}"),
+        format!("main.{}.save", &id[1..]),
+        format!("main.{upper}.save"),
+        format!("Main.{id}.save"),
+        format!("main.{id}..save"),
+        format!("main.{id}.0123456789a.save"),
+        format!("main.{id}.0123456789ab.x.save"),
+    ];
+    for name in &others {
+        shelf.put(name, b"x");
+    }
+    assert_eq!(shelf.list().unwrap().len(), 1);
+    assert_eq!(shelf.list().unwrap()[0].versions, saved.versions);
+    assert_eq!(shelf.delete("main", &[saved.id]), Ok(vec![]));
+    assert_eq!(shelf.names(), others);
+}
+
+#[test]
+fn the_limits_hold_for_files_too() {
+    let shelf = Shelf::default();
+    assert_eq!(shelf.save("Main", b"", &[]), Err(Error::BadName));
+    assert_eq!(shelf.load("Main"), Err(Error::BadName));
+    assert_eq!(shelf.delete("Main", &[]), Err(Error::BadName));
+    assert_eq!(shelf.save("main", &vec![0; MAX_BYTES + 1], &[]), Err(Error::TooLarge { max: MAX_BYTES as u64 }));
+    assert_eq!(shelf.calls(), Vec::<String>::new());
+    shelf.save("main", &vec![0; MAX_BYTES], &[]).unwrap();
+    for n in 1..MAX_VERSIONS {
+        shelf.save("main", &[n as u8], &[]).unwrap();
+    }
+    assert_eq!(shelf.save("main", b"more", &[]), Err(Error::TooManyVersions));
+    let mut all = seen(&shelf.load("main").unwrap());
+    assert_eq!(all.len(), MAX_VERSIONS);
+    all.push(Id::parse("another").unwrap());
+    assert_eq!(shelf.save("main", b"all", &all), Err(Error::TooManyVersions));
+    all.pop();
+    // The longest name there is, and an id that no save of ours has.
+    let long = "s".repeat(64);
+    assert_eq!(shelf.save(&long, b"all", &all).unwrap().versions.len(), 1);
+    assert_eq!(shelf.names().iter().map(String::len).max(), Some(238));
+    assert_eq!(shelf.save("main", b"all", &all).unwrap().versions.len(), 1);
+    let odd = [Id::parse("an-id.of_another").unwrap()];
+    let saved = shelf.save("odd", b"1", &odd).unwrap();
+    assert_eq!(saved.id, id_of(b"1", &odd));
+    assert_eq!(bytes(&shelf.load("odd").unwrap()), [b"1"]);
+}

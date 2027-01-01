@@ -1,0 +1,183 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The saves in the person's own Google Drive, in the hidden folder that Drive
+//! has for each app (`appDataFolder`). See issue #1435.
+//!
+//! The access token needs the scope `SCOPE` and nothing more: with it the app
+//! reaches this folder and no other file of the person.
+
+use crate::apart::{File, Files};
+use crate::{wire, Error, MAX_BYTES};
+use client::bearer::{self, Bearer};
+use client::request::Request;
+use client::{Options, Response};
+use crypto::sha256;
+use datetime::DateTime;
+use json::Value;
+
+/// What to ask for at the sign-in, beside what the sign-in itself needs.
+pub const SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+
+const ADDRESS: &str = "https://www.googleapis.com";
+/// The files on a page of the list, and the most pages: more files than that are refused, not left out.
+const PAGE: usize = 1000;
+const MAX_PAGES: usize = 10;
+const FIELDS: &str = "id,name,size,createdTime";
+/// Enough for a page of the list and for a save.
+const MAX_ANSWER: usize = 2 * MAX_BYTES;
+
+/// The app's folder in the Drive of the person whose token it is.
+pub struct Drive {
+    address: String,
+    access: Bearer,
+    options: Options,
+}
+
+impl Drive {
+    /// `options.tls` has to hold the roots that Google's certificates lead to.
+    pub fn new(access: Bearer, options: Options) -> Drive {
+        Drive::at(ADDRESS, access, options)
+    }
+
+    /// The same at another address, such as a stand-in in a test.
+    pub fn at(address: &str, access: Bearer, options: Options) -> Drive {
+        let options = Options { max_body: options.max_body.max(MAX_ANSWER), ..options };
+        Drive { address: address.trim_end_matches('/').to_string(), access, options }
+    }
+
+    fn request(&self, method: &str, path: &str) -> Result<Request, Error> {
+        Request::new(method, &format!("{}{path}", self.address)).map_err(|error| Error::Refused(format!("{error:?}")))
+    }
+
+    /// The answer, whatever its status.
+    fn send(&self, request: &Request) -> Result<Response, Error> {
+        self.access.send(request, &self.options).map_err(not_sent)
+    }
+}
+
+pub(crate) fn not_sent(error: bearer::Error) -> Error {
+    match error {
+        bearer::Error::NoToken => Error::NotSignedIn,
+        bearer::Error::InTheOpen => Error::Refused("the saves of a person go over https:// only".into()),
+        bearer::Error::Source(why) => Error::Unavailable(why),
+        bearer::Error::Client(error) => Error::Unavailable(format!("{error:?}")),
+    }
+}
+
+pub(crate) fn read_json(body: &[u8]) -> Result<Value, Error> {
+    let value = std::str::from_utf8(body).ok().and_then(|body| json::decode(body).ok());
+    value.ok_or_else(|| Error::Refused("an answer that is not JSON".into()))
+}
+
+/// A path holds the name that the service gave: only one that is a plain word.
+pub(crate) fn is_word(key: &str) -> bool {
+    (1..=256).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+pub(crate) fn milliseconds(time: &str) -> Option<u64> {
+    let time = DateTime::parse_rfc3339(time)?;
+    u64::try_from(time.unix()).ok()?.checked_mul(1000)?.checked_add(u64::from(time.nanos() / 1_000_000))
+}
+
+/// Every byte but letters and digits as `%XX`, for a query.
+fn escaped(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// What an answer that is not a 200 says. Drive says no to an app that asks too
+/// often, to a full Drive and to a token without the scope with the same status.
+fn refused(response: &Response) -> Error {
+    let value = read_json(&response.body).unwrap_or(Value::Null);
+    let errors = value.get("error").and_then(|error| wire::array(error.get("errors")));
+    let reason = errors.and_then(|errors| errors.first()?.get("reason")?.as_str()).unwrap_or("");
+    match (response.status, reason) {
+        (401, _) => Error::NotSignedIn,
+        (403, "storageQuotaExceeded") => Error::Full,
+        (403, "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded") => Error::Unavailable(reason.into()),
+        (status @ (408 | 429 | 500..), _) => Error::Unavailable(format!("status {status}")),
+        (status, _) => Error::Refused(format!("status {status} {}", if is_word(reason) { reason } else { "" })),
+    }
+}
+
+fn read_file(value: &Value) -> Option<File> {
+    let text = |name: &str| value.get(name).and_then(Value::as_str);
+    let key = text("id").filter(|key| is_word(key))?.to_string();
+    // A folder has no size, and is not one of our files.
+    let size = text("size").map_or(Some(0), |size| size.parse().ok())?;
+    Some(File { key, name: text("name")?.to_string(), size, made: milliseconds(text("createdTime")?)? })
+}
+
+fn no_sense() -> Error {
+    Error::Refused("an answer that is not about files".into())
+}
+
+/// Two parts, as Drive takes them: what describes the file, and its bytes. The
+/// line between them comes from the digest of the bytes, so it is not in them.
+fn upload(name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    let line = crate::hex(&sha256(bytes));
+    let parents = Value::Array(vec![Value::String("appDataFolder".into())]);
+    let about = wire::body(vec![("name", Value::String(name.to_string())), ("parents", parents)]);
+    let start = format!(
+        "--{line}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{about}\r\n--{line}\r\nContent-Type: application/octet-stream\r\n\r\n"
+    );
+    (line.clone(), [start.as_bytes(), bytes, format!("\r\n--{line}--\r\n").as_bytes()].concat())
+}
+
+impl Files for Drive {
+    fn files(&self) -> Result<Vec<File>, Error> {
+        let mut files = Vec::new();
+        let mut next = String::new();
+        for _ in 0..MAX_PAGES {
+            let path = format!("/drive/v3/files?spaces=appDataFolder&pageSize={PAGE}&fields=nextPageToken,incompleteSearch,files({FIELDS}){next}");
+            let response = self.send(&self.request("GET", &path)?)?;
+            if response.status != 200 {
+                return Err(refused(&response));
+            }
+            let value = read_json(&response.body)?;
+            if value.get("incompleteSearch") == Some(&Value::Bool(true)) {
+                return Err(Error::Unavailable("Drive listed only a part of the files".into()));
+            }
+            for file in wire::array(value.get("files")).ok_or_else(no_sense)? {
+                files.push(read_file(file).ok_or_else(no_sense)?);
+            }
+            match value.get("nextPageToken") {
+                None => return Ok(files),
+                Some(token) => next = format!("&pageToken={}", escaped(token.as_str().ok_or_else(no_sense)?)),
+            }
+        }
+        Err(Error::Refused(format!("more than {} files in the app's folder", PAGE * MAX_PAGES)))
+    }
+
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        let response = self.send(&self.request("GET", &format!("/drive/v3/files/{key}?alt=media"))?)?;
+        match response.status {
+            200 => Ok(Some(response.body)),
+            404 => Ok(None),
+            _ => Err(refused(&response)),
+        }
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<File, Error> {
+        let (line, body) = upload(name, bytes);
+        let request = self
+            .request("POST", &format!("/upload/drive/v3/files?uploadType=multipart&fields={FIELDS}"))?
+            .header("Content-Type", &format!("multipart/related; boundary={line}"))
+            .map_err(|error| Error::Refused(format!("{error:?}")))?;
+        let response = self.send(&request.body(&body))?;
+        if response.status != 200 {
+            return Err(refused(&response));
+        }
+        read_file(&read_json(&response.body)?).ok_or_else(no_sense)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), Error> {
+        let response = self.send(&self.request("DELETE", &format!("/drive/v3/files/{key}"))?)?;
+        match response.status {
+            200 | 204 | 404 => Ok(()),
+            _ => Err(refused(&response)),
+        }
+    }
+}

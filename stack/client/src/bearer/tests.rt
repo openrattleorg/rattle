@@ -1,0 +1,111 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{in_the_open, Bearer, Error};
+use crate::request::Request;
+use crate::url::Url;
+use crate::Options;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// A service that takes only the token `good`, and the heads of what it was sent.
+fn service(good: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/x", listener.local_addr().unwrap());
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let kept = heads.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let status = if head.contains(&format!("Authorization: Bearer {good}\r\n")) { 200 } else { 401 };
+            kept.lock().unwrap().push(head);
+            write!(stream, "HTTP/1.1 {status} x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+    });
+    (address, heads)
+}
+
+/// Gives `t1`, `t2`, ... and counts.
+fn numbered() -> (Bearer, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    (Bearer::new(move || Ok(Some(format!("t{}", count.fetch_add(1, Ordering::SeqCst) + 1)))), asked)
+}
+
+fn get(address: &str) -> Request {
+    Request::new("GET", address).unwrap()
+}
+
+#[test]
+fn a_token_that_ended_is_replaced_once() {
+    let (address, heads) = service("t2");
+    let (bearer, asked) = numbered();
+    assert_eq!(bearer.send(&get(&address), &Options::default()).unwrap().status, 200);
+    assert_eq!((asked.load(Ordering::SeqCst), heads.lock().unwrap().len()), (2, 2));
+    // It is kept for the next request.
+    assert_eq!(bearer.send(&get(&address), &Options::default()).unwrap().status, 200);
+    assert_eq!((asked.load(Ordering::SeqCst), heads.lock().unwrap().len()), (2, 3));
+
+    // A service that takes none is asked twice, not for ever, and the next call begins with a new token.
+    let (address, heads) = service("none");
+    let (bearer, asked) = numbered();
+    assert_eq!(bearer.send(&get(&address), &Options::default()).unwrap().status, 401);
+    assert_eq!((asked.load(Ordering::SeqCst), heads.lock().unwrap().len()), (2, 2));
+    assert_eq!(bearer.send(&get(&address), &Options::default()).unwrap().status, 401);
+    assert!(heads.lock().unwrap()[2].contains("Bearer t3\r\n"));
+}
+
+#[test]
+fn many_calls_at_once_ask_for_one_token() {
+    let (address, _) = service("t2");
+    let (bearer, asked) = numbered();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert_eq!(bearer.send(&get(&address), &Options::default()).unwrap().status, 200));
+        }
+    });
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn no_token_leaves_in_the_clear_or_in_words() {
+    for (url, open) in [
+        ("http://example.com/", true),
+        ("http://localhost.example/", true),
+        ("http://10.0.0.1/", true),
+        ("http://127.0.0.1.example/", true),
+        ("https://example.com/", false),
+        ("http://localhost:1/", false),
+        ("http://127.0.0.1:1/", false),
+        ("http://[::1]:1/", false),
+    ] {
+        assert_eq!(in_the_open(&Url::parse(url).unwrap()), open, "{url}");
+    }
+    let (bearer, asked) = numbered();
+    assert_eq!(bearer.send(&get("http://example.com/"), &Options::default()).err(), Some(Error::InTheOpen));
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(format!("{bearer:?}"), "Bearer(hidden)");
+}
+
+#[test]
+fn without_a_token_nothing_is_sent() {
+    let (address, heads) = service("t1");
+    let send = |bearer: Bearer| bearer.send(&get(&address), &Options::default()).err();
+    assert_eq!(send(Bearer::new(|| Ok(None))), Some(Error::NoToken));
+    assert_eq!(send(Bearer::new(|| Err("offline".into()))), Some(Error::Source("offline".into())));
+    for bad in ["", "a b", "a\r\nX: y", "\u{e9}"] {
+        assert_eq!(send(Bearer::new(move || Ok(Some(bad.into())))), Some(Error::NoToken), "{bad:?}");
+    }
+    assert!(heads.lock().unwrap().is_empty());
+}
