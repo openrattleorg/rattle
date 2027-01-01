@@ -25,8 +25,8 @@ DLLS = {
 }  # fmt: skip
 
 # Functions that the backend lists but the model does not cover, with the reason. The model cannot represent
-# a callback that Windows runs in the process, a thread that Windows itself starts, thread-local storage, or a
-# thread's exit code. See `docs/COVERAGE.md`.
+# a callback that Windows runs in the process, a thread that Windows itself starts, thread-local storage, a
+# thread's exit code, or a view of a file. See `docs/COVERAGE.md`.
 NOT_COVERED = {
     "CopyFileExW": "copies a whole file inside the call and can call the program back; the model has no callback",
     "EnumSystemLocalesEx": "calls a program callback inside the call; the model has no callback",
@@ -40,6 +40,10 @@ NOT_COVERED = {
     "TlsGetValue": "thread-local storage; the model has no TLS",
     "TlsSetValue": "thread-local storage; the model has no TLS",
     "WSADuplicateSocketW": "describes a socket for a second WSASocketW to open; the model does not tie the two calls",
+    "CreateFileMappingW": "makes a section of a file; the model has no kind of handle for it",
+    "GetDiskFreeSpaceExW": "gives the free room of a disk; the model does not say what a path means",
+    "GetVolumeInformationByHandleW": "gives the flags and names of a volume; the model does not say what a volume is",
+    "MapViewOfFile": "gives memory that shows a file, which others can change; the model has no such region",
 }
 
 

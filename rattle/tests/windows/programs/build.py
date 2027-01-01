@@ -239,6 +239,8 @@ def run_in(scratch, p):
         code, stdout, stderr = output_of(["sh", "-c", shell, exe] + args, p["signal"], stdin=stdin, cwd=scratch,
                                          env=dict(os.environ, **p["variables"]))
         code = str(code if code >= 0 else 128 - code)
+        if p["error"] and p["error"].encode() not in stderr:
+            code += "-without-its-error"  # no status that a test can expect
     except sp.TimeoutExpired:
         code, stdout, stderr = "TIMEOUT", b"", b""
     ms = int((time.time() - started) * 1000)

@@ -1,0 +1,198 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The program of docs/language/drop.md. Each `reference:` comment names the statements that the code
+// below it shows. Every `Loud` prints its name as it is dropped, and rustc gives the same output.
+
+struct Loud(&'static str);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+struct Pair {
+    first: Loud,
+    second: Loud,
+}
+
+struct Outer {
+    inner: Loud,
+}
+
+impl Drop for Outer {
+    fn drop(&mut self) {
+        println!("drop outer of {}", self.inner.0);
+    }
+}
+
+fn make(name: &'static str) -> Loud {
+    Loud(name)
+}
+
+fn scopes() {
+    // reference: drop.scope
+    let _a = Loud("a");
+    let _b = Loud("b");
+    {
+        let _c = Loud("c");
+        println!("end of block");
+    }
+    // reference: drop.shadow
+    let name = Loud("old");
+    let name = Loud(if name.0 == "old" { "new" } else { "other" });
+    println!("end of scopes, {}", name.0);
+}
+
+// reference: drop.parameter
+fn takes(_x: Loud, _: Loud, _y: Loud) {
+    let _z = Loud("local");
+    println!("in takes");
+}
+
+fn parts() {
+    // reference: drop.fields
+    let _pair = Pair { second: Loud("second"), first: Loud("first") };
+    let _outer = Outer { inner: Loud("inner") };
+    let _tuple = (Loud("t0"), Loud("t1"));
+    let _items = vec![Loud("v0"), Loud("v1")];
+}
+
+fn moves(give: bool) {
+    // reference: drop.moved
+    let kept = Loud("kept");
+    let given = Loud("given");
+    if give {
+        drop(given);
+        println!("given away");
+    }
+    let pair = Pair { first: Loud("moved field"), second: Loud("left field") };
+    let first = pair.first;
+    println!("end of moves, {} {}", kept.0, first.0);
+}
+
+fn assigns() {
+    // reference: drop.assign
+    let mut slot = Loud("one");
+    println!("before {}", slot.0);
+    slot = make("two");
+    println!("after {}", slot.0);
+}
+
+fn wildcards() {
+    // reference: drop.wildcard
+    let _ = make("wildcard");
+    println!("after `_`");
+    let _named = make("named");
+    make("statement");
+    println!("end of wildcards");
+}
+
+fn temporaries() {
+    // reference: drop.temporary
+    let length = make("temporary").0.len();
+    println!("length {}", length);
+    match make("matched").0.len() {
+        7 => println!("in the arm"),
+        _ => println!("other arm"),
+    }
+    let borrowed = &make("borrowed");
+    println!("still {}", borrowed.0);
+}
+
+fn conditions() {
+    // reference: drop.temporary
+    if make("if").0.len() == 2 {
+        println!("if body");
+    }
+    let mut passes = 0;
+    while make("while").0.len() == 5 && passes < 1 {
+        println!("while body");
+        passes += 1;
+    }
+    match passes {
+        1 if make("guard").0.len() == 5 => println!("arm"),
+        _ => println!("other arm"),
+    }
+    let both = make("left").0.len() == 4 && {
+        println!("right side");
+        true
+    };
+    let pair = (both && make("right").0.len() == 5, println!("same statement"));
+    println!("end of conditions, {}", pair.0);
+}
+
+fn containers() {
+    // reference: drop.borrow
+    let (listed, boxed);
+    let text = String::from("text");
+    listed = vec![&text];
+    boxed = Box::new(&text);
+    println!("{} {}", listed[0], boxed);
+}
+
+fn tail() -> usize {
+    // reference: drop.temporary-2024
+    let _local = Loud("local of tail");
+    make("tail").0.len()
+}
+
+fn if_let() {
+    // reference: drop.temporary-2024
+    if let Some('x') = make("condition").0.chars().next() {
+        println!("then");
+    } else {
+        println!("else");
+    }
+}
+
+fn leaves(stop: bool) -> u8 {
+    // reference: drop.leave
+    let _a = Loud("outer");
+    for i in 0..3 {
+        let _b = Loud("pass");
+        if i == 0 {
+            continue;
+        }
+        if stop {
+            return 1;
+        }
+        break;
+    }
+    2
+}
+
+fn main() {
+    scopes();
+    println!("-- takes");
+    takes(Loud("x"), Loud("ignored"), Loud("y"));
+    println!("-- parts");
+    parts();
+    println!("-- moves");
+    moves(true);
+    println!("-- moves again");
+    moves(false);
+    println!("-- assigns");
+    assigns();
+    println!("-- wildcards");
+    wildcards();
+    println!("-- temporaries");
+    temporaries();
+    println!("-- conditions");
+    conditions();
+    containers();
+    println!("-- tail");
+    println!("{}", tail());
+    if_let();
+    println!("-- leaves");
+    println!("{}", leaves(true));
+    println!("{}", leaves(false));
+    println!("-- forget");
+    // reference: drop.forget
+    std::mem::forget(Loud("forgotten"));
+    let held = std::mem::ManuallyDrop::new(Loud("held"));
+    println!("end of main, {}", held.0);
+}

@@ -22,12 +22,14 @@ kill -{} $!
 wait $!"""
 
 def _run_test_impl(ctx):
-    program = ctx.executable.program
+    program, error = ctx.executable.program, ctx.attr.error
+    if "'" in error or "\n" in error:
+        fail("the error of %s has a ' or a newline" % ctx.label)
     text = """
-{limits}{variables}{program} {arguments} < {input} > $TEST_TMPDIR/output{signal}
+{limits}{variables}{program} {arguments} < {input} > $TEST_TMPDIR/output{errors}{signal}
 status=$?
-echo "exited with $status"
-[ $status = {status} ] && cmp {output} $TEST_TMPDIR/output
+{show}echo "exited with $status"
+[ $status = {status} ] && cmp {output} $TEST_TMPDIR/output{found}
 """.format(
         limits = "".join(["ulimit %s || exit\n" % limit for limit in ctx.attr.ulimits]),
         variables = "".join(["%s='%s' " % it for it in ctx.attr.variables.items()]),
@@ -37,6 +39,9 @@ echo "exited with $status"
         output = ctx.file.output.short_path if ctx.file.output else "/dev/null",
         signal = _SIGNAL.format(ctx.attr.signal) if ctx.attr.signal else "",
         status = ctx.attr.status,
+        errors = " 2> $TEST_TMPDIR/errors" if error else "",
+        show = "cat $TEST_TMPDIR/errors >&2\n" if error else "",
+        found = " && grep -qF -e '%s' $TEST_TMPDIR/errors" % error if error else "",
     )
     return _script(ctx, text, [program] + ctx.files.input + ctx.files.output)
 
@@ -44,6 +49,7 @@ _run_test = rule(
     implementation = _run_test_impl,
     attrs = {
         "arguments": attr.string_list(),
+        "error": attr.string(),
         "input": attr.label(allow_single_file = True),
         "output": attr.label(allow_single_file = True),
         "program": attr.label(executable = True, cfg = "target"),
@@ -117,7 +123,7 @@ def verdict_test(name, program, tags = [], **kwargs):
         fail("%s isn't proved" % program)
     _verdict_test(name = name, program = program, size = "small", tags = tags, **kwargs)
 
-def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):
+def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, error = None, **kwargs):
     """Builds the program NAME. NAME_test runs it on these arguments, or else on a scratch directory, with
     these `ulimit` options and environment variables, and checks its status and output.
 
@@ -131,6 +137,7 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
     With `loopback`, its tests need a network of their own, so they run only when named.
     So do those of a program that names a `processor`, which the machine may lack.
     With a `signal`, they send the program that one once it has printed something.
+    With `error`, one line without `'`, what they write to standard error has to contain it.
     """
     rattle_binary(name = name, **({"fallback": False} | kwargs))
     kwargs.pop("fuel", None)
@@ -155,6 +162,7 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
             arguments = arguments,
             variables = variables,
             signal = signal,
+            error = error,
             size = "small",
             tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") else kwargs.get("tags", []) + ["runs_program"],
         )

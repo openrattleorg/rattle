@@ -6,7 +6,7 @@ example `programs library`), and the crates that it names. RATTLE is the folder 
 `program_test`, `rattle_binary` and `rattle_library` are read, so the files are parsed, not run (as ../std/list.py does).
 
     {"programs": [{"key", "folder", "name", "root", "status", "output", "input", "arguments", "variables", "ulimits", "signal",
-                   "stack_size", "table_space", "tags", "flags", "deps", "targets"}],
+                   "error", "stack_size", "table_space", "tags", "flags", "deps", "targets"}],
      "unlisted": ["tests/config", ...],
      "crates":   {"//library/std": {"name", "folder", "root", "flags", "deps"}, ...}}
 
@@ -134,6 +134,7 @@ for top in folders:
                 "output": output, "input": input_file,
                 "arguments": given.get("arguments"), "variables": given.get("variables") or {},
                 "ulimits": given.get("ulimits", ["-s 8192"]), "signal": given.get("signal"),
+                "error": given.get("error"),
                 "stack_size": given.get("stack_size"), "table_space": given.get("table_space"),
                 "tags": [t for t in ("loopback", "processor", "cc_deps", "rust_deps") if t in given]
                         + ["manual"] * ("manual" in (given.get("tags") or [])),

@@ -38,4 +38,4 @@ r[module.reexport]
 ## Constants and statics
 
 r[module.consts]
-A `const` is a value that is inlined where it is used, and a `static` is one place in memory that every use shares. [The page on `unsafe`](unsafe.md) says what a `static mut` needs.
+A `const` is a value that is inlined where it is used, and a `static` is one place in memory that every use shares. [The page on constants](constants.md) says what each may hold, and [the page on `unsafe`](unsafe.md) says what a `static mut` needs.

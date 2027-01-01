@@ -148,8 +148,19 @@ pub async fn read_closure(x: u32) -> u32 {
     let y = x;
     x + id_fn_mut(move || { let _ = y; }).await + id_fn_once(|| {}).await
 }
+
+// Reader and Writer reach the same associated types. Only the first route binds them.
+pub trait Family { type Value<'a> where Self: 'a; type Plain; }
+pub trait Reader: Family {}
+pub trait Writer: Family {}
+pub async fn keep<T: Reader + Writer>(x: T) { let _ = x; }
 END
 cat > "$work/caller.rs" << 'END'
+// Here Writer is the first route.
+pub async fn use_keep<T: dep::Writer + dep::Reader>(x: T) {
+    dep::keep(x).await
+}
+
 pub fn f() {
     let _made = dep::read(1);
     let _made_closure = dep::read_closure(2);

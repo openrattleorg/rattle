@@ -66,6 +66,14 @@ class Compare(unittest.TestCase):
                         self.assertEqual(run.returncode, int(status != 42), run.stderr)
                         self.assertIn("1 of 1" if status == 42 else "exit 43, wanted 42", run.stdout)
 
+    def test_the_error_output_is_compared(self):
+        manifest = [dict(key="main_error", status=1, output=None, error="Error: TooLong")]
+        for said, passes in [(b"Error: TooLong { most: 3 }\r\n", True), (b"Error: Empty\r\n", False), (b"", False)]:
+            with self.subTest(said=said):
+                run = self.run_compare(manifest, f"RESULT main_error 1 5  {base64.b64encode(said).decode('ascii')}\n")
+                self.assertEqual(run.returncode, int(not passes), run.stdout + run.stderr)
+                self.assertIn("1 of 1" if passes else "its error output lacks 'Error: TooLong'", run.stdout)
+
     def test_legacy_known_rejects_fatal_and_empty_failures(self):
         """Legacy KNOWN tuples must fail on build/link failure, timeout, unexpected crash, or empty output."""
         expected = {"vectored.stdout": b"abcd"}

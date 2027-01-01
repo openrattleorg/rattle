@@ -57,6 +57,16 @@ refuses 'takes `--incremental`' verdict --incremental
 "$rattle" --help 2> errors | grep -q '^usage'
 [[ ! -s errors ]]
 
+# Even --help needs the compiler's first thread. Linux doesn't enforce this limit for root.
+if (( UID != 0 )); then
+    status=0
+    (ulimit -Su 0 && exec "$rattle" --help) > out 2> errors || status=$?
+    [[ $status == 1 && ! -s out ]]
+    grep -qF "error: can't start a thread" errors
+    grep -qF 'ulimit -u' errors
+    grep -qF 'ulimit -v' errors
+fi
+
 # `--print` answers a question about the compiler, and runs no step.
 says() {
     diff - <("$rattle" --print "$@" 2>&1)

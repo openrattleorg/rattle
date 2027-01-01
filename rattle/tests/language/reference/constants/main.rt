@@ -1,0 +1,124 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The program of docs/language/constants.md. Each `reference:` comment names the statements that the
+// code below it shows. rustc gives the same output.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct Loud(u8);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+// reference: const.fn
+const fn factorial(n: u64) -> u64 {
+    let mut product = 1;
+    let mut i = 2;
+    while i <= n {
+        product *= i;
+        i += 1;
+    }
+    product
+}
+
+const fn set(place: &mut u8) {
+    *place = 7;
+}
+
+// reference: const.item
+const TEN: u64 = factorial(10);
+const NAMES: &[&str] = &["a", "b"];
+const DOUBLE: fn(u64) -> u64 = double;
+const SET: u8 = {
+    let mut value = 1;
+    set(&mut value);
+    value
+};
+
+fn double(n: u64) -> u64 {
+    n * 2
+}
+
+// reference: const.static
+static SQUARES: [u32; 4] = {
+    let mut table = [0; 4];
+    let mut i = 0;
+    while i < 4 {
+        table[i] = (i * i) as u32;
+        i += 1;
+    }
+    table
+};
+static CALLS: AtomicU32 = AtomicU32::new(5);
+
+// reference: const.copies
+const FRESH: AtomicU32 = AtomicU32::new(5);
+const LOUD: Loud = Loud(1);
+static KEPT: Loud = Loud(2);
+
+// reference: const.assert
+const _: () = assert!(SQUARES.len() == 4);
+
+// reference: const.length
+fn bytes() -> [u8; factorial(3) as usize] {
+    [1; factorial(3) as usize]
+}
+
+// reference: const.param
+struct Buffer<const N: usize = 4>([u8; N]);
+
+impl<const N: usize> Buffer<N> {
+    fn twice(&self) -> usize {
+        N * 2
+    }
+}
+
+fn show<const B: bool, const I: i8>() {
+    println!("{} {}", B, I);
+}
+
+// reference: const.forward
+trait Sides {
+    const SIDES: usize;
+}
+
+struct Square;
+
+impl Sides for Square {
+    const SIDES: usize = 4;
+}
+
+struct Named<T>(T);
+
+impl<T: Sides> Sides for Named<T> {
+    const SIDES: usize = T::SIDES;
+}
+
+fn main() {
+    println!("{} {:?} {} {}", TEN, NAMES, DOUBLE(4), SET);
+    println!("{}", factorial(5));
+    println!("{:?}", SQUARES);
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    FRESH.fetch_add(1, Ordering::Relaxed);
+    println!("{} {}", CALLS.load(Ordering::Relaxed), FRESH.load(Ordering::Relaxed));
+    {
+        let _first = LOUD;
+        let _second = LOUD;
+        println!("end of block, {}", KEPT.0);
+    }
+    println!("{}", bytes().len());
+    // reference: const.block
+    let cube = const { 3 * 3 * 3 };
+    println!("{}", cube);
+    let small: Buffer = Buffer([0; 4]);
+    println!("{} {}", small.0.len(), Buffer([0; 3]).twice());
+    show::<true, -3>();
+    show::<{ 1 > 2 }, { 2 * 3 }>();
+    println!("{}", <Named<Square> as Sides>::SIDES);
+}

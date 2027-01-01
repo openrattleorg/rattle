@@ -225,6 +225,24 @@ refuses 'which is no crate of its package' 'crate test_deps '\''["compiler"]'\'
 refuses 'has to be named `larger`' 'package crates '\''{"other": {"path": "."}}'\'
 refuses 'has to be named `larger`' 'package crates '\''{"larger2": {"path": "."}}'\'
 refuses 'has to be named `larger`' 'package crates '\''{"larger_/../../x": {"path": "."}}'\'
+refuses 'before `___`' 'package crates '\''{"larger_http___codec": {"path": "."}}'\'
+refuses 'before `___`' 'package crates '\''{"larger___": {"path": "."}}'\'
+refuses 'before `___`' 'package crates '\''{"larger____codec": {"path": "."}}'\'
+refuses 'before `___`' 'package crates '\''{"larger___a___b": {"path": "."}}'\'
+refuses 'before `___`' 'package crates '\''{"larger___a__b": {"path": "."}}'\'
+refuses 'before `___`' 'package crates '\''{"larger___a_": {"path": "."}}'\'
+# A crate may be named after its package and `___`.
+again
+package crates '{"larger": {"path": ".", "deps": ["std"]}, "larger___codec": {"path": "again", "deps": ["std", "larger"]}}'
+takes '@larger//larger___codec:larger___codec' bazel query @larger//...
+# A package whose normalized name contains `___` can still declare its own and qualified crates.
+again
+rename owner---parser
+package name '"owner---parser"'
+package crates '{"owner___parser": {"path": ".", "deps": ["std"]}, "owner___parser___codec": {"path": "again", "deps": ["std", "owner___parser"]}}'
+takes '@owner---parser//owner___parser:owner___parser' bazel query @owner---parser//...
+takes '@owner---parser//owner___parser___codec:owner___parser___codec' bazel query @owner---parser//...
+refuses 'before `___`' 'rename owner---parser; package name '\''"owner---parser"'\''; package crates '\''{"owner___other": {"path": "."}}'\'
 refuses 'asks for larger' 'package name '\''"other"'\'
 refuses 'asks for 0.1.1' 'program version '\''"0.1.1"'\'
 refuses 'a version of three numbers' 'program version '\''"0.1"'\'

@@ -33,3 +33,18 @@ class FileDirectoryCollisions(unittest.TestCase):
     def test_shared_directories_and_partial_prefixes_are_ok(self):
         result = check_paths("Docs/one.rt", "docs/two.rt", "Doc", "DocsExtra/three.rt")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class ReservedDeviceNames(unittest.TestCase):
+    def test_superscript_device_names_are_reserved(self):
+        for digit in ("¹", "²", "³"):
+            for device in ("cOm", "LpT"):
+                for path in (f"{device}{digit}", f"docs/{device}{digit}.rt", f"{device}{digit}.dir/example.rt"):
+                    with self.subTest(path=path):
+                        result = check_paths(path)
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertIn(f"::error file={path}::reserved device name", result.stdout)
+
+    def test_similar_nondevice_names_are_ok(self):
+        result = check_paths("COM⁴.rt", "LPT¹extra.rt", "COM11.rt", "docs/prefixCOM².rt", "COM.¹.rt")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

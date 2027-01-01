@@ -32,6 +32,33 @@ A parameter that is passed by value takes the argument, and unless its type is `
 r[fn.borrow]
 A parameter of the form `&mut T` lends the argument for the call, and the function's changes are the caller's afterwards.
 
+## What `main` returns
+
+A program starts at the `main` of the crate's root. The value that it returns decides the exit status. Four small programs show it: [an `Err`](../../tests/language/reference/functions/main_error/main.rt), [an `ExitCode`](../../tests/language/reference/functions/main_code/main.rt), [a type of its own](../../tests/language/reference/functions/main_own/main.rt) and [a `u8`](../../tests/language/reference/functions/main_byte/main.rt).
+
+r[fn.main-result]
+A `main` that returns `()` or `Ok(())` ends with status 0. When it returns an `Err`, its variables are dropped first. Then the program writes `Error: ` and the error's `Debug` form to standard error, and ends with status 1.
+
+```rattle from=rattle/tests/language/reference/functions/main_error/main.rt
+fn main() -> Result<(), Failure> {
+    let _loud = Loud;
+    check("abc")?;
+```
+
+The last line of what that program writes is `Error: TooLong { most: 3 }`.
+
+r[fn.main-code]
+A `std::process::ExitCode` is the status itself, also inside an `Ok`. `ExitCode::from(9)` gives 9, and `ExitCode::SUCCESS` gives 0.
+
+r[fn.main-type]
+Any other type, but for `!` and `u8` (below), needs `std::process::Termination`, which a type of your own can implement. `i32` is refused: ``` `i32` doesn't implement `Termination` ```. The error of a `Result` needs `Debug`: ``` `Result<(), Failure>` doesn't implement `Termination`, since `Failure` doesn't implement `Debug` ```.
+
+r[fn.main-byte] differs
+`main` may also return a `u8`, which is the status. The `Ok` of a `Result` can't be one: ``` `Result<u8, String>` doesn't implement `Termination`, since `u8` doesn't implement `Termination` ```.
+
+r[fn.main-not-yet] differs
+Two results that Rust takes are refused so far: `impl Termination`, and a `Result` whose `Ok` can't happen, as in `Result<!, String>`.
+
 ## Contracts
 
 A contract is written between the signature and the body. Its text in braces is a statement in AnTT about mathematical values, not code, and it is never run. A `u8` is a natural number in it, and `result` is the returned value.

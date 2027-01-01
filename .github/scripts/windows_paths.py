@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refuse tracked paths that Git for Windows cannot check out.
 
-Windows refuses reserved device names (CON, PRN, AUX, NUL, COM0-9, LPT0-9,
+Windows refuses reserved device names (CON, PRN, AUX, NUL, COM0-9, LPT0-9 and COM/LPT followed by ¹, ² or ³,
 with or without an extension), the characters < > : " \\ | ? * and control
 characters, names that end in a dot or a space, and paths that collide when compared
 without regard to case (including a file needed as a directory). One such path makes the whole checkout fail, so every Windows
@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 KNOWN: set[str] = set()
-RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{d}{i}" for d in ("COM", "LPT") for i in range(10)}
+RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{d}{i}" for d in ("COM", "LPT") for i in "0123456789¹²³"}
 BAD_CHAR = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 
 

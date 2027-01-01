@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Build the same Windows program twice, with and without edits to its inputs."""
+import ast
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,6 +108,36 @@ class ProgramBuild(unittest.TestCase):
         (self.root / "tests/programs/example/BUILD.bazel").write_text(
             'program_test(name="example", deps=["//library/std"], debug_assertions=False)', encoding="utf-8")
         self.assertEqual(self.build(compiler=alt_compiler), ["object example", "link example"])
+
+
+class Keywords(unittest.TestCase):
+    """The scripts that run a `program_test` without Bazel read the keywords they know and pass over the others, so a
+    misspelt or missing one would be no error there, and the package would not load in Bazel."""
+
+    def test_every_keyword_of_a_program_test_is_one_that_its_rules_have(self):
+        rattle = BUILD.parents[3]
+        rules = {path.name: path.read_text(encoding="utf-8") for path in (rattle / "bazel").glob("*.bzl")}
+        # The attributes of a rule that `program_test` never reaches are none of its keywords.
+        reached = ("_binary", "_hosted_binary", "_conditional_binary")
+        rule = re.compile(r"^(\w+) = (?:repository_)?rule\(\n.*?^\)", re.M | re.S)
+        known = {"tags", "visibility"}.union(*(re.findall(r'"(\w+)": attr\.', rule.sub(lambda it: it[0] if it[1] in reached else "", text))
+                                 for text in rules.values()))
+        self.assertNotIn("harness", known)
+        for text, name in (((rattle / "tests/defs.bzl").read_text(encoding="utf-8"), "program_test"),
+                           (rules["rules.bzl"], "rattle_binary")):
+            known.update(arg.arg for node in ast.parse(text).body
+                         if isinstance(node, ast.FunctionDef) and node.name == name for arg in node.args.args)
+        unknown, seen = [], 0
+        for path in sorted(rattle.rglob("BUILD.bazel")):
+            text = path.read_text(encoding="utf-8")
+            if not re.search(r'load\("//tests:defs\.bzl",[^)]*"program_test"', text):
+                continue
+            for node in ast.walk(ast.parse(text)):
+                if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "program_test":
+                    seen += 1
+                    unknown += [f"{path.relative_to(rattle)}: {k.arg}" for k in node.keywords if k.arg and k.arg not in known]
+        self.assertGreater(seen, 500)
+        self.assertEqual(unknown, [])
 
 
 if __name__ == "__main__":

@@ -125,7 +125,7 @@ for line in data.decode(encoding).splitlines():
     if part[0] == "RESULT":
         if part[1] in seen:
             sys.exit(f"duplicate result for {part[1]}")
-        seen[part[1]] = (part[2], int(part[3]), base64.b64decode(part[4] if len(part) > 4 else ""))
+        seen[part[1]] = (part[2], int(part[3]), *(base64.b64decode(it) for it in (part[4:6] + ["", ""])[:2]))
 good = known = skipped = failed = 0
 programs = json.load(open(manifest))
 for p in programs:
@@ -160,12 +160,14 @@ for p in programs:
         failed += 1
         print("FAIL", p["key"], "no result")
         continue
-    status, ms, out = seen[p["key"]]
+    status, ms, out, err = seen[p["key"]]
     problems = []
     if status != str(wanted_status):
         problems.append(f"exit {status}, wanted {wanted_status}")
     if out != wanted:
         problems.append(f"output of {len(out)} bytes, wanted {len(wanted)}")
+    if p.get("error") and p["error"].encode() not in err:
+        problems.append(f"its error output lacks {p['error']!r}")
     spec = KNOWN.get(p["key"])
     if problems and spec:
         accepted, reason = check_known_result(spec, status, out, wanted_status, wanted)
