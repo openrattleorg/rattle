@@ -84,17 +84,18 @@ def pair(repo, number, commit, api=gh, differs=lambda last: True):
         return (run["path"].partition("@")[0] == ".github/workflows/bootstrap.yml"
                 and run["event"] in ("schedule", "workflow_dispatch")
                 and (run["head_repository"] or {}).get("full_name") == repo
-                and run["conclusion"] == "success" and run["run_attempt"] == 1)
+                and run["run_attempt"] == 1)
 
     new = api(f"{actions}/runs/{number}")
-    if not eligible(new) or str(new["id"]) != number or new["head_sha"] != commit:
-        raise ValueError(f"run {number} is not the successful first bootstrap attempt at {commit}")
+    # The package's own build may still be at its later jobs. release.yml signs nothing before all have passed.
+    if not eligible(new) or new["conclusion"] not in (None, "success") or str(new["id"]) != number or new["head_sha"] != commit:
+        raise ValueError(f"run {number} is not a first bootstrap attempt without a fault at {commit}")
 
     candidates = []
     for event in ("schedule", "workflow_dispatch"):
         url = f"{actions}/workflows/bootstrap.yml/runs?event={event}&status=success&"
         candidates.extend(run for run in pages(api, url, "workflow_runs")
-                          if eligible(run) and run["head_sha"] != commit
+                          if eligible(run) and run["conclusion"] == "success" and run["head_sha"] != commit
                           # The build of a tag whose release was held would hide the same fault in the next tag.
                           and not re.match(r"v[0-9]", run["head_branch"] or ""))
 

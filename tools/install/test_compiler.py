@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -27,6 +28,8 @@ esac
 case "$3" in
   *"/workflows/bootstrap.yml/runs?"*"&event=workflow_dispatch&"*) page=manual ;;
   *"/workflows/bootstrap.yml/runs?"*"&event=schedule&"*) page=scheduled ;;
+  *"/workflows/macos-build.yml/runs?"*"&event=workflow_dispatch&"*) page=mac ;;
+  *"/workflows/macos-build.yml/runs?"*"&event=schedule&"*) page=mac-timer ;;
   */runs/*/attempts/1/jobs\?*) page=${3#*/runs/}; page=${page%%/*} ;;
   */runs/42/artifacts\?*) page=recent ;;
   */runs/41/artifacts\?*) page=assets ;;
@@ -65,16 +68,21 @@ class Compiler(unittest.TestCase):
 
     def take(self, *, manual=(42, 41), scheduled=(), fail_after="", change=None):
         for name, event, ids in [("manual", "workflow_dispatch", manual), ("scheduled", "schedule", scheduled)]:
-            runs = [dict(id=i, head_sha=SHA, event=event, conclusion="success", run_attempt=1) for i in ids]
+            runs = [dict(id=i, head_sha=SHA, event=event, status="completed", conclusion="success", run_attempt=1)
+                    for i in ids]
             if runs and change:
                 runs[0].update(change)
             self.page(name, workflow_runs=runs)
-        text = WORKFLOW.read_text().split("      - name: Take the compiler that bootstrap.yml", 1)[1]
-        shell = text.split("        run: |\n", 1)[1].split("\n      - ", 1)[0]
+        return self.step("Take the compiler that bootstrap.yml", FAIL_AFTER=fail_after)
+
+    def step(self, name, **extra):
+        text = WORKFLOW.read_text().split("      - name: " + name, 1)[1]
+        shell = re.split(r"\n      - |\n\n  \w", text.split("        run: |\n", 1)[1])[0]
         env = dict(os.environ, PATH=f"{self.root}:/usr/bin:/bin:/sbin", TAG="v1", GITHUB_SHA=SHA,
-                   GH_REPO="test/repo", RUNNER_TEMP=str(self.temp), FAIL_AFTER=fail_after,
+                   GH_REPO="test/repo", RUNNER_TEMP=str(self.temp), FAIL_AFTER="",
                    GITHUB_OUTPUT=str(self.root / "outputs"),
                    GITHUB_STEP_SUMMARY=str(self.root / "summary"), GITHUB_SERVER_URL="https://example.org")
+        env.update(extra)
         return subprocess.run(["bash", "-e", "-c", textwrap.dedent(shell)], cwd=self.root, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
 
@@ -133,7 +141,8 @@ class Compiler(unittest.TestCase):
                 self.refuses(message, manual=(41,), fail_after=page)
 
     def test_a_second_attempt_and_a_pull_request_do_not_qualify(self):
-        for change in ({"run_attempt": 2}, {"event": "pull_request"}, {"head_sha": "b" * 40}):
+        for change in ({"run_attempt": 2}, {"event": "pull_request"}, {"head_sha": "b" * 40},
+                       {"conclusion": "failure"}, {"conclusion": "cancelled"}):
             with self.subTest(change=change):
                 self.refuses("from=source", manual=(41,), change=change)
                 self.assertNotIn("/runs/41/", (self.root / "calls").read_text())
@@ -147,6 +156,53 @@ class Compiler(unittest.TestCase):
         self.assertIn("/runs/42/artifacts?", calls)
         self.assertNotIn("/runs/41/", calls)
         self.assertEqual((self.root / "outputs").read_text(), "run=42\n")
+
+    def test_a_build_gives_its_compiler_once_its_stages_are_done(self):
+        running = {"status": "in_progress", "conclusion": None}
+        run = self.take(manual=(41,), change=running)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual((self.root / "outputs").read_text(), "run=41\n")
+        # Still at stages 0 and 1, it hides no older build, and alone it is waited for.
+        self.page("42", jobs=[job("stages 0 and 1", conclusion=None)])
+        run = self.take(change=running)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.binary.unlink()
+        (self.root / "calls").unlink()
+        self.refuses("wait for stages 2 to 5", manual=(42,), change=running)
+
+    def test_nothing_is_signed_before_the_whole_source_build_has_passed(self):
+        (self.root / "gh").write_text('#!/bin/sh\n[ "$2" = repos/test/repo/actions/runs/41 ] || exit 2\n'
+                                      'answer=$(sed -n 1p answers)\nsed 1d answers > rest\nmv rest answers\n'
+                                      '[ "$answer" != broken ] || exit 1\necho "$answer"\n')
+        (self.root / "sleep").write_text("#!/bin/sh\n")
+        (self.root / "sleep").chmod(0o755)
+        for answers, passes in ((["1 in_progress null", "broken", "1 queued null", "1 completed success"], True),
+                                (["1 completed failure"], False), (["1 in_progress null", "1 completed cancelled"], False),
+                                (["2 completed success"], False), (["1 in_progress null", "2 queued null"], False)):
+            with self.subTest(answers=answers):
+                (self.root / "answers").write_text("\n".join(answers) + "\n")
+                run = self.step("Wait for the run that made the compiler", RUN="41")
+                self.assertEqual(run.returncode == 0, passes, run.stdout)
+                self.assertEqual((self.root / "answers").read_text(), "", "each answer was asked for")
+
+    def test_a_mac_run_counts_only_if_it_passed_at_this_commit(self):
+        good = {"id": 7, "head_sha": SHA, "event": "workflow_dispatch", "conclusion": "success"}
+        timer = dict(good, id=9, event="schedule")
+        for manual, scheduled, found in (([good], [], 7), ([good], [timer], 9), ([], [timer], 9), ([], [], None),
+                                         ([dict(good, head_sha="b" * 40)], [], None),
+                                         ([dict(good, conclusion="failure")], [], None)):
+            with self.subTest(manual=manual, scheduled=scheduled):
+                self.page("mac", workflow_runs=manual)
+                self.page("mac-timer", workflow_runs=scheduled)
+                (self.root / "summary").unlink(missing_ok=True)
+                run = self.step("Find the run of macos-build.yml")
+                self.assertEqual(run.returncode == 0, found is not None, run.stdout)
+                if found:
+                    self.assertIn(f"/actions/runs/{found})", (self.root / "summary").read_text())
+                else:
+                    self.assertIn("--ref v1", run.stdout)
+        self.page("mac", workflow_runs=[good])
+        self.assertIn("Could not list", self.step("Find the run of macos-build.yml", FAIL_AFTER="mac").stdout)
 
     def test_newer_cached_build_does_not_hide_a_manual_source_build(self):
         self.page("42", jobs=[job(LAST), job(SOURCE, conclusion="skipped")])
