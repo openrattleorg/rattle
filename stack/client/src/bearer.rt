@@ -25,10 +25,18 @@ use std::sync::{Mutex, MutexGuard};
 
 type Source = Box<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 
+/// What is held: the token, and how many were asked for until now.
+#[derive(Default)]
+struct Held {
+    token: Option<String>,
+    /// Goes up with each token, also when the source gives the same words again.
+    turn: u64,
+}
+
 /// The access token of one person or account, and how to get the next one.
 pub struct Bearer {
     source: Source,
-    current: Mutex<Option<String>>,
+    current: Mutex<Held>,
 }
 
 /// Why there is no answer.
@@ -62,28 +70,29 @@ impl Bearer {
     /// means that nobody is signed in any more; `Err` that it can't be known now,
     /// such as with no network.
     pub fn new(source: impl Fn() -> Result<Option<String>, String> + Send + Sync + 'static) -> Bearer {
-        Bearer { source: Box::new(source), current: Mutex::new(None) }
+        Bearer { source: Box::new(source), current: Mutex::new(Held::default()) }
     }
 
     /// The token that is held now, also after another thread panicked while it held the lock.
-    fn hold(&self) -> MutexGuard<'_, Option<String>> {
+    fn hold(&self) -> MutexGuard<'_, Held> {
         self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The current token. `ended` is one that the service refused: when it is
+    /// The current token and its turn. `ended` is the turn of one that the service refused: when it is
     /// the current one still, the source is asked for another.
-    fn token(&self, ended: Option<&str>) -> Result<String, Error> {
+    fn token(&self, ended: Option<u64>) -> Result<(String, u64), Error> {
         let mut current = self.hold();
-        if let Some(token) = current.as_deref().filter(|token| Some(*token) != ended) {
-            return Ok(token.to_string());
+        if let Some(token) = current.token.as_ref().filter(|_| Some(current.turn) != ended) {
+            return Ok((token.clone(), current.turn));
         }
-        *current = None;
+        current.token = None;
         let token = (self.source)().map_err(Error::Source)?.ok_or(Error::NoToken)?;
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::NoToken);
         }
-        *current = Some(token.clone());
-        Ok(token)
+        current.token = Some(token.clone());
+        current.turn += 1;
+        Ok((token, current.turn))
     }
 
     /// Sends `request` with the token and gives the answer, whatever its status.
@@ -101,16 +110,19 @@ impl Bearer {
             let signed = request.clone().header("Authorization", &format!("Bearer {token}")).map_err(Error::Client)?;
             send(&signed, options).map_err(Error::Client)
         };
-        let token = self.token(None)?;
+        let (token, turn) = self.token(None)?;
         let answer = with(&token)?;
         if answer.status != 401 {
             return Ok(answer);
         }
-        let token = self.token(Some(&token))?;
+        let (token, turn) = self.token(Some(turn))?;
         let answer = with(&token)?;
         if answer.status == 401 {
             // The next call asks the source again: the person may have signed in by then.
-            self.hold().take_if(|current| *current == token);
+            let mut current = self.hold();
+            if current.turn == turn {
+                current.token = None;
+            }
         }
         Ok(answer)
     }

@@ -35,6 +35,8 @@ struct State {
     before: Option<(Access, Hook)>,
     sent: BTreeSet<String>,
     refuses_to_send: Option<Trouble>,
+    /// A file that only waits for its turn, whatever becomes of the others.
+    waits: Option<String>,
 }
 
 /// One person's iCloud. A clone is another device, or the app started again.
@@ -62,6 +64,7 @@ impl Apple {
             before: None,
             sent: BTreeSet::new(),
             refuses_to_send: None,
+            waits: None,
         };
         Apple { place: Arc::new(place), state: Arc::new(Mutex::new(state)) }
     }
@@ -135,6 +138,7 @@ impl System for Apple {
 
     fn uploaded(&self, path: &Path) -> Result<bool, Trouble> {
         self.with(|state| match &state.refuses_to_send {
+            _ if state.waits.as_deref() == Some(name(path).as_str()) => Ok(false),
             Some(trouble) => Err(trouble.clone()),
             None => Ok(state.sent.contains(&name(path))),
         })
@@ -353,6 +357,15 @@ fn an_app_can_ask_whether_icloud_has_everything() {
     ] {
         apple.with(|state| state.refuses_to_send = Some(trouble));
         assert_eq!(device.uploaded(), told);
+    }
+    // One that is only waiting does not hide that there is no room for the other, in whatever order they are listed.
+    for name in &names {
+        apple.with(|state| {
+            state.sent.clear();
+            state.waits = Some(name.clone());
+            state.refuses_to_send = Some(Trouble::Full);
+        });
+        assert_eq!(device.uploaded(), Err(Error::Full));
     }
     // The save is there all the same.
     assert_eq!(bytes(&device.load("main").unwrap()), [b"one"]);

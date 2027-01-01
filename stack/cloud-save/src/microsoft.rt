@@ -9,7 +9,7 @@
 //! The access token needs the scope `SCOPE` and nothing more: with it the app
 //! reaches this folder and no other file of the person.
 
-use crate::apart::{something_else, File, Files};
+use crate::apart::{halfway, something_else, File, Files};
 use crate::google::{is_word, milliseconds, not_sent, read_json};
 use crate::{wire, Error, MAX_BYTES};
 use client::bearer::{in_the_open, Bearer};
@@ -181,7 +181,8 @@ impl Files for OneDrive {
             .map_err(|error| Error::Refused(format!("{error:?}")))?;
         let response = self.send(&request.body(bytes))?;
         match response.status {
-            200 | 201 => read_file(&read_json(&response.body)?).ok_or_else(no_sense),
+            // OneDrive has the file by now, so an answer without sense is not a refusal.
+            200 | 201 => read_json(&response.body).and_then(|file| read_file(&file).ok_or_else(no_sense)).map_err(halfway),
             // The same save, sent by a request whose answer was lost or by another device.
             409 if codes(&response.body).iter().any(|code| code == "nameAlreadyExists") => {
                 let file = self.named(name)?;

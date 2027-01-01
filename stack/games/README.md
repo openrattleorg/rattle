@@ -27,7 +27,7 @@ let sent = outbox.send(&games)?;                    // now, and again when the d
 - **What fails offline is sent later, and counts once.** A deed leaves the disk after a clear yes, or after a clear no, which `send` gives back in `refused`. An answer that is neither, a sign-in that has ended and a sign-in without the scope leave it waiting.
 - **Sending twice does no harm.** When an answer was lost, the deed is sent again. That can't count twice: a board keeps the better score, an achievement is unlocked once, and steps are set to "at least". For that reason there is no call that adds steps.
 - **It goes to the player it is of.** `send` asks the service whose sign-in it is before anything else, and sends nothing for another player.
-- **It stays small.** Of one board it keeps the highest and the lowest score, since only the service knows which way round is better; of one achievement the most steps. At most 1,000 deeds wait.
+- **It stays small.** Of one board it keeps the highest and the lowest score, since only the service knows which way round is better, so add only scores that the board takes; of one achievement the most steps. At most 1,000 deeds wait.
 - **A damaged file is told.** `open` says `Damaged` and leaves the file; `Outbox::forget` removes it.
 
 ## Game Center

@@ -238,6 +238,38 @@ fn an_old_version_never_counts_again_when_the_tidying_is_cut_short() {
 }
 
 #[test]
+fn an_old_version_that_a_list_left_out_goes_before_the_one_after_it() {
+    let shelf = Shelf::default();
+    let first = shelf.save("main", b"1", &[]).unwrap();
+    shelf.fail("remove", 0, Fails::Before);
+    let second = shelf.save("main", b"2", &[first.id]).unwrap();
+    assert_eq!(shelf.names().len(), 2);
+    // The list after the next write leaves the first file out, and it is there again when files are removed.
+    let (writing, listing) = (shelf.clone(), shelf.clone());
+    shelf.meanwhile("write", move || {
+        writing.meanwhile("files", move || {
+            let old = listing.0.lock().unwrap().files.remove(0);
+            let back = listing.0.clone();
+            listing.meanwhile("remove", move || back.lock().unwrap().files.push(old));
+        });
+    });
+    let third = shelf.save("main", b"3", &[second.id]).unwrap();
+    assert_eq!(ids(&third.versions), [third.id]);
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"3"]);
+    assert_eq!(shelf.names().len(), 1);
+}
+
+#[test]
+fn files_that_name_each_other_are_tidied_too() {
+    let shelf = Shelf::default();
+    let [one, two] = ["a", "b"].map(|letter| letter.repeat(64));
+    shelf.put(&format!("main.{one}.{}.save", &two[..12]), b"");
+    shelf.put(&format!("main.{two}.{}.save", &one[..12]), b"");
+    shelf.save("main", b"1", &[]).unwrap();
+    assert_eq!(shelf.names().len(), 1);
+}
+
+#[test]
 fn delete_over_files_leaves_what_the_device_has_not_seen() {
     let shelf = Shelf::default();
     let one = shelf.save("main", b"1", &[]).unwrap();

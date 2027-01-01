@@ -494,6 +494,10 @@ pub fn report(player: &str, achievement: &str, percent: f64, patience: Duration)
             if new.is_null() {
                 return told(ticket, Err(refused("not an achievement")));
             }
+            // It belongs to who was signed in when it was made, which can be somebody else by now.
+            if person(send(new, sel(c"player"))).id != player {
+                return told(ticket, Err(refused("another player is signed in")));
+            }
             send_f64(new, sel(c"setPercentComplete:"), percent);
             let all = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), new);
             send_id_ask(class(c"GKAchievement"), method, all, &Ask::new(ticket, on_done as *const c_void));
@@ -502,14 +506,17 @@ pub fn report(player: &str, achievement: &str, percent: f64, patience: Duration)
     if answer? == Told::Done { Ok(()) } else { Err(another()) }
 }
 
-/// A new proof of who is signed in.
-pub fn proof(patience: Duration) -> Result<Proof, Failure> {
+/// A new proof that `player` is signed in.
+pub fn proof(player: &str, patience: Duration) -> Result<Proof, Failure> {
     open()?;
     let answer = asked(patience, |ticket| {
         let method = sel(c"fetchItemsForIdentityVerificationSignature:");
         // SAFETY: as in `submit`.
         unsafe {
             let local = send(class(c"GKLocalPlayer"), sel(c"localPlayer"));
+            if person(local).id != player {
+                return told(ticket, Err(refused("another player is signed in")));
+            }
             send_ask(local, method, &Ask::new(ticket, on_proof as *const c_void));
         }
     });

@@ -48,6 +48,17 @@ fn numbered() -> (Bearer, Arc<AtomicUsize>) {
     (Bearer::new(move || Ok(Some(format!("t{}", count.fetch_add(1, Ordering::SeqCst) + 1)))), asked)
 }
 
+/// A source that gives the same token each time, and counts.
+fn one_word() -> (Bearer, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let source = move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(Some("t1".to_string()))
+    };
+    (Bearer::new(source), asked)
+}
+
 fn get(address: &str) -> Request {
     Request::new("GET", address).unwrap()
 }
@@ -74,29 +85,33 @@ fn a_token_that_ended_is_replaced_once() {
 #[test]
 fn many_calls_at_once_ask_for_one_token() {
     // The service says nothing to any of the eight before it has all of them, so each has the first token.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}/x", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        let all = Arc::new(Barrier::new(8));
-        for stream in listener.incoming() {
-            let (mut stream, all) = (stream.unwrap(), all.clone());
-            std::thread::spawn(move || {
-                let head = head_of(&mut stream);
-                let status = if head.contains("Authorization: Bearer t1\r\n") { 401 } else { 200 };
-                if status == 401 {
-                    all.wait();
-                }
-                write!(stream, "HTTP/1.1 {status} x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            });
-        }
-    });
-    let (bearer, asked) = numbered();
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| assert_eq!(bearer.send(&get(&address), &Options::default()).unwrap().status, 200));
-        }
-    });
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    // The next token may have the same words: it is a new one all the same.
+    for same in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/x", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let all = Arc::new(Barrier::new(8));
+            for (at, stream) in listener.incoming().enumerate() {
+                let (mut stream, all) = (stream.unwrap(), all.clone());
+                std::thread::spawn(move || {
+                    let head = head_of(&mut stream);
+                    let status = if at < 8 { 401 } else { 200 };
+                    if status == 401 {
+                        all.wait();
+                    }
+                    assert_eq!(head.contains("Authorization: Bearer t1\r\n"), same || at < 8);
+                    write!(stream, "HTTP/1.1 {status} x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                });
+            }
+        });
+        let (bearer, asked) = if same { one_word() } else { numbered() };
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert_eq!(bearer.send(&get(&address), &Options::default()).unwrap().status, 200));
+            }
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
 }
 
 #[test]

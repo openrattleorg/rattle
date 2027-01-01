@@ -581,7 +581,7 @@ mod gamekit {
             || achievements(SOON).err(),
             || known_achievements(SOON).err(),
             || report("p", "a", 1.0, SOON).err(),
-            || proof(SOON).err(),
+            || proof("nobody", SOON).err(),
         ];
         for call in calls {
             assert_eq!(call().unwrap().text, "not on the main thread, where Game Center answers");

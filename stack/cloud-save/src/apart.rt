@@ -23,7 +23,7 @@
 
 use crate::{check_slot, hex, id_of, Error, Id, Info, Saved, Saves, Slot, Version, MAX_BYTES, MAX_VERSIONS};
 use crypto::sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How often `load` starts again when another device changes the slot between its requests.
 const TRIES: usize = 3;
@@ -99,14 +99,20 @@ fn kept(file: File) -> Option<Kept> {
     ours.then_some(Kept { file, slot, id, replaced })
 }
 
+/// The first letters of every version that one of `files` took the place of.
+fn replaced_by(files: &[Kept]) -> BTreeSet<&str> {
+    files.iter().flat_map(|kept| &kept.replaced).map(String::as_str).collect()
+}
+
 /// Whether one of `files` was saved in the place of the version `id`.
 fn took_the_place_of(files: &[Kept], id: &Id) -> bool {
-    short(id).is_some_and(|short| files.iter().any(|kept| kept.replaced.iter().any(|replaced| replaced == short)))
+    short(id).is_some_and(|short| replaced_by(files).contains(short))
 }
 
 /// The versions that count, in the order they were saved, each once.
 fn current(files: &[Kept]) -> Vec<&Kept> {
-    let mut found: Vec<&Kept> = files.iter().filter(|kept| !took_the_place_of(files, &kept.id)).collect();
+    let replaced = replaced_by(files);
+    let mut found: Vec<&Kept> = files.iter().filter(|kept| short(&kept.id).is_none_or(|short| !replaced.contains(short))).collect();
     found.sort_by_key(|kept| (kept.file.made, &kept.id, &kept.file.key));
     let mut versions: Vec<&Kept> = Vec::new();
     for kept in found {
@@ -127,7 +133,7 @@ fn infos(files: &[Kept]) -> Vec<Info> {
 }
 
 /// What another error of the service becomes once something has changed: only `Unavailable` leaves that open.
-fn halfway(error: Error) -> Error {
+pub(crate) fn halfway(error: Error) -> Error {
     match error {
         Error::Unavailable(why) => Error::Unavailable(why),
         error => Error::Unavailable(format!("a part is done; then: {error}")),
@@ -159,18 +165,45 @@ fn versions_of<F: Files + ?Sized>(folder: &F, slot: &str) -> Result<Vec<Kept>, E
     Ok(folder.files()?.into_iter().filter_map(kept).filter(|kept| kept.slot == slot).collect())
 }
 
+/// The places in `old` in an order where each file comes after those that it took the place of.
+fn oldest_first(old: &[Kept]) -> Vec<usize> {
+    let mut of: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (at, kept) in old.iter().enumerate() {
+        of.entry(short(&kept.id).unwrap_or("")).or_default().push(at);
+    }
+    // For each file, how many have to go before it, and the files that wait for it.
+    let (mut before, mut after) = (vec![0usize; old.len()], vec![Vec::new(); old.len()]);
+    for (at, kept) in old.iter().enumerate() {
+        for &earlier in kept.replaced.iter().filter_map(|id| of.get(id.as_str())).flatten() {
+            before[at] += 1;
+            after[earlier].push(at);
+        }
+    }
+    let mut next: VecDeque<usize> = (0..old.len()).filter(|&at| before[at] == 0).collect();
+    let mut order = Vec::new();
+    while let Some(at) = next.pop_front() {
+        order.push(at);
+        for &later in &after[at] {
+            before[later] -= 1;
+            if before[later] == 0 {
+                next.push_back(later);
+            }
+        }
+    }
+    // Only files that no save of ours made can wait for each other in a circle.
+    order.extend((0..old.len()).filter(|&at| before[at] > 0));
+    order
+}
+
 /// Removes the files of `files` that no longer count or are of a version in
 /// `seen`, and gives the others. A file goes before the one that took its place:
 /// the other way round, an old version would count again if this were cut short.
 fn tidy<F: Files + ?Sized>(folder: &F, files: Vec<Kept>, seen: &[Id]) -> Result<Vec<Kept>, Error> {
-    let gone = |kept: &Kept| seen.contains(&kept.id) || took_the_place_of(&files, &kept.id);
-    let (mut old, left): (Vec<Kept>, Vec<Kept>) = files.iter().cloned().partition(gone);
-    let mut removed = false;
-    while !old.is_empty() {
-        let first = |kept: &Kept| !old.iter().any(|other| took_the_place_of(std::slice::from_ref(kept), &other.id));
-        let next = old.iter().position(first).unwrap_or(0);
-        folder.remove(&old.remove(next).file.key).map_err(|error| if removed { halfway(error) } else { error })?;
-        removed = true;
+    let replaced = replaced_by(&files);
+    let gone = |kept: &Kept| seen.contains(&kept.id) || short(&kept.id).is_some_and(|short| replaced.contains(short));
+    let (old, left): (Vec<Kept>, Vec<Kept>) = files.iter().cloned().partition(gone);
+    for (removed, at) in oldest_first(&old).into_iter().enumerate() {
+        folder.remove(&old[at].file.key).map_err(|error| if removed > 0 { halfway(error) } else { error })?;
     }
     Ok(left)
 }
@@ -211,6 +244,7 @@ impl<F: Files> Saves for F {
         }
         let id = id_of(bytes, seen);
         let mut files = versions_of(self, slot)?;
+        let mut versions = infos(&files);
         // Otherwise it is the same save again: the first answer was lost.
         if !files.iter().any(|kept| kept.id == id) && !took_the_place_of(&files, &id) {
             if current(&files).iter().filter(|kept| !seen.contains(&kept.id)).count() >= MAX_VERSIONS {
@@ -224,12 +258,17 @@ impl<F: Files> Saves for F {
                 return Err(something_else());
             }
             // Read again, so that of two devices that save at once the later one hears of the other.
-            files = versions_of(self, slot).map_err(halfway)?;
+            let before = std::mem::replace(&mut files, versions_of(self, slot).map_err(halfway)?);
             if !files.iter().any(|kept| kept.id == id) {
                 files.extend(kept(made));
             }
+            versions = infos(&files);
+            // A service can leave a file out of a list while the folder changes. If one that was there before were
+            // forgotten here, the file that took its place would go first, and it would count again.
+            let listed: BTreeSet<String> = files.iter().map(|kept| kept.file.key.clone()).collect();
+            files.extend(before.into_iter().filter(|kept| !listed.contains(&kept.file.key)));
         }
-        let saved = Saved { id, versions: infos(&files) };
+        let saved = Saved { id, versions };
         // The save is made. What can't be removed now no longer counts, and the next save removes it.
         let _ = tidy(self, files, &[]);
         Ok(saved)
