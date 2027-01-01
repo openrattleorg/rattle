@@ -1,0 +1,54 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// `read_at` and `write_at` on a file that the same `File` has locked. A lock of Windows keeps out every other handle, also
+// the one that these two open so that the position stays: `WouldBlock`. To work on the `File`'s own handle and put the
+// position back would lose what another thread writes at that moment, so this counts the records of such a thread.
+#![dialect(Rust)]
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::os::windows::fs::FileExt as _;
+use std::sync::Arc;
+use std::{env, thread};
+
+const RECORDS: u64 = 5000;
+
+fn main() -> io::Result<()> {
+    env::set_current_dir(env::args().nth(1).unwrap())?;
+    let mut file = OpenOptions::new().read(true).write(true).create(true).open("db")?;
+    file.write_all(b"head....")?;
+    file.lock()?;
+    let kind = |result: io::Result<usize>| result.map_err(|error| error.kind());
+    let mut bytes = [0u8; 4];
+    println!("own {:?} {:?}", kind(file.read_at(&mut bytes, 0)), kind(file.write_at(b"HEAD", 0)));
+    println!("position {}", file.stream_position()?);
+    println!("seek_write {:?} position {}", kind(file.seek_write(b"Head", 0)), file.stream_position()?);
+    file.seek(SeekFrom::End(0))?;
+    let other = OpenOptions::new().read(true).write(true).open("db")?;
+    println!("other {:?} {:?}", kind(other.read_at(&mut bytes, 0)), kind(other.write_at(b"HEAD", 0)));
+
+    let file = Arc::new(file);
+    let shared = file.clone();
+    let head = thread::spawn(move || {
+        for _ in 0..RECORDS {
+            let _ = shared.write_at(b"HEAD", 0);
+        }
+    });
+    for number in 0..RECORDS {
+        (&*file).write_all(&number.to_le_bytes())?;
+    }
+    head.join().unwrap();
+    file.unlock()?;
+    let all = fs::read("db")?;
+    let mut lost = 0;
+    for number in 0..RECORDS as usize {
+        if all.get(8 + number * 8..16 + number * 8) != Some(&(number as u64).to_le_bytes()[..]) {
+            lost += 1;
+        }
+    }
+    println!("lost {} of {}", lost, RECORDS);
+    println!("unlocked {:?} {:?}", kind(file.read_at(&mut bytes, 0)), kind(file.write_at(b"HEAD", 0)));
+    Ok(())
+}

@@ -9,6 +9,7 @@ use core::any::Any;
 use core::marker::Unconditional;
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::boxed::Box;
+use crate::env::consts::OS;
 use crate::fmt::{self, Display, Formatter};
 use crate::io::STANDARD_ERROR;
 use crate::io::shared_stream::write_directly;
@@ -70,7 +71,7 @@ static NAMING: AtomicU32 = AtomicU32::new(0);
 
 /// The default hook's line is `thread 'NAME' panicked at FILE:LINE:COL:`, as rustc's is. The name is the one
 /// that the thread was given, and `<unnamed>` for one with no name. The main thread has the name `main`.
-/// A `main` whose contract would not hold if it printed isn't marked, so there the name is a guess: the
+/// A `main` whose contract would not hold if it printed isn't marked, so there the name is a guess on Linux: the
 /// thread that has the first `ThreadId`, which is the main thread unless another one asked for its handle first.
 #[partial]
 #[unconfined]
@@ -79,7 +80,9 @@ fn print(info: &PanicHookInfo<'_>) {
         let thread = crate::thread::current();
         let label = match thread.name() {
             Some(name) => name,
-            None if crate::format!("{:?}", thread.id()).as_str() == "ThreadId(1)" => "main",
+            None
+                if OS == "linux" && crate::format!("{:?}", thread.id()).as_str() == "ThreadId(1)" =>
+                "main",
             None => "<unnamed>",
         };
         let text = crate::format!("thread '{label}' {info}\n");

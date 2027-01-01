@@ -1,0 +1,154 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Frees blocks of one size in no order, either in a heap's own pages or in pages that an ended thread left.
+//!
+//! It reads "phase size count seed" from standard input. With a fifth number that isn't zero, it also prints
+//! `A` and the nanoseconds that the frees took; `A` comes first. It always prints `B` and the bytes that it
+//! allocated, which is the same for both phases: that is what makes the two times comparable.
+//!
+//! `bench.sh` times it, and `input.txt` and `ended_input.txt` with `output.txt` check it.
+
+use core::operations;
+use std::time::Instant;
+use std::{io, thread};
+
+/// Where the addresses of the blocks that are out are kept.
+#[derive(Clone, Copy)]
+struct Table(*mut usize);
+
+unsafe impl Send for Table {}
+unsafe impl Sync for Table {}
+
+fn print(letter: u8, mut number: u64) {
+    let mut text = [32u8; 24];
+    text[0] = letter;
+    text[23] = 10;
+    let mut index = 22;
+    loop {
+        text[index] = 48 + (number % 10) as u8;
+        number = number / 10;
+        index -= 1;
+        if number == 0 {
+            break;
+        }
+    }
+    let _ = io::write(1, &text);
+}
+
+fn fail(index: usize) -> ! {
+    print(78, index as u64);
+    abort()
+}
+
+fn read_number() -> u64 {
+    let mut number = 0;
+    let mut byte = [0u8; 1];
+    while let Ok(1) = io::read(0, &mut byte) && byte[0] >= 48 {
+        number = number * 10 + (byte[0] - 48) as u64;
+    }
+    number
+}
+
+/// The same generator as the stress test's, so that a permutation here can be repeated there.
+fn next(state: &mut u64) -> u64 {
+    let mut random = *state;
+    random = random.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let a = (random ^ (random >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b = (a ^ (a >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    *state = random;
+    b ^ (b >> 31)
+}
+
+fn below(state: &mut u64, limit: u64) -> usize {
+    (next(state) % limit) as usize
+}
+
+/// Makes `count` blocks of this thread's heap, writes a byte of each so that the host has given the pages, and
+/// gives the bytes that it allocated.
+fn fill(table: Table, count: usize, size: usize) -> u64 {
+    let mut index = 0;
+    while index < count {
+        let block = heap::allocate(size, 8);
+        if block.is_null() {
+            fail(index);
+        }
+        unsafe {
+            *block = index as u8;
+            *table.0.add(index) = block as usize;
+        }
+        index += 1;
+    }
+    count as u64 * size as u64
+}
+
+/// Puts the addresses in an order that the seed sets, so that two frees in a row are in different pages.
+fn shuffle(table: Table, count: usize, seed: u64) {
+    let mut state = seed;
+    let mut index = count;
+    while index > 1 {
+        index -= 1;
+        let other = below(&mut state, index as u64 + 1);
+        unsafe {
+            let here = table.0.add(index);
+            let there = table.0.add(other);
+            let moved = *here;
+            *here = *there;
+            *there = moved;
+        }
+    }
+}
+
+fn release(table: Table, count: usize, size: usize) {
+    let mut index = 0;
+    while index < count {
+        let block = unsafe { *table.0.add(index) } as *mut u8;
+        unsafe { heap::deallocate(block, size, 8) }
+        index += 1;
+    }
+}
+
+fn main() -> u8 {
+    let phase = read_number();
+    let size = read_number() as usize;
+    let count = read_number() as usize;
+    let seed = read_number();
+    let is_timed = read_number() != 0;
+    // A thread's heap takes no more than 256 KiB for a size and its alignment.
+    if size > 262136 {
+        fail(0);
+    }
+    let table = Table(unsafe { operations::map_pages(count * operations::size_of::<usize>()) } as *mut usize);
+    if table.0.is_null() {
+        fail(0);
+    }
+
+    let allocated = if phase == 0 {
+        // This thread's own pages.
+        fill(table, count, size)
+    } else {
+        // This thread needs a heap of its own first, or a free would take the path for a thread with none.
+        // It takes it before the other thread's pages are left, so that it cannot borrow one of those.
+        let own = heap::allocate(16, 8);
+        if own.is_null() {
+            fail(0);
+        }
+        unsafe { heap::deallocate(own, 16, 8) };
+        // A new thread makes the blocks and ends, so the pages that hold them have no heap.
+        let makes = || fill(table, count, size);
+        let (bytes, _) = thread::join(makes, || ());
+        bytes
+    };
+
+    shuffle(table, count, seed ^ 0x5deece66d);
+    if is_timed {
+        let start = Instant::now();
+        release(table, count, size);
+        let spent = start.elapsed();
+        print(65, spent.as_secs() * 1000000000 + spent.subsec_nanos() as u64);
+    } else {
+        release(table, count, size);
+    }
+    print(66, allocated);
+    0
+}

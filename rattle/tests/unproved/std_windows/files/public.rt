@@ -3,13 +3,15 @@
 
 //! `std::fs::File` and `OpenOptions` on the calls of `std::os::windows::files`, through the public interface of `std`
 //! only: `File::open`, `File::create`, `read`, `read_to_end`, `read_to_string`, `write_all`, `seek`, `OpenOptions`, and
-//! `Drop`. Run on Windows only (it needs `std` built for `--target x86_64-windows` and a compiler that links for it).
-//! It writes `public.txt` (one line for each check that fails, or `public ok`), and exits with the number of the first
-//! check that failed, 0 if none. It makes its files in the folder that it runs in, which can be empty and needs nothing
-//! else: `public.exe` there, then `type public.txt`.
+//! `Drop`, and `canonicalize` and `read_link`. Run on Windows only (it needs `std` built for `--target x86_64-windows`
+//! and a compiler that links for it). It writes `public.txt` (one line for each check that fails, or `public ok`), and
+//! exits with the number of the first check that failed, 0 if none. It makes its files in the folder that it runs in,
+//! which can be empty and needs nothing else: `public.exe` there, then `type public.txt`.
 
-use std::fs::{File, OpenOptions};
+use std::env;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::kernel32::CreateSymbolicLinkW;
 
 #[derive(Drop)]
 struct Report {
@@ -35,6 +37,20 @@ fn code_of<T: Drop>(result: Result<T, std::io::Error>) -> Option<i32> {
         Ok(_) => None,
         Err(error) => error.raw_os_error(),
     }
+}
+
+fn canonical(path: &str) -> String {
+    fs::canonicalize(path).map_or(String::new(), |path| path.display().to_string())
+}
+
+fn whole_of(here: &str) -> String {
+    format!("{here}\\Work\\notes.txt")
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    units.push(0);
+    units
 }
 
 fn main() -> u8 {
@@ -140,6 +156,61 @@ fn main() -> u8 {
 
     // `sync_all` is `fsync`, which has a body from the part that has the control calls.
     r.check(5, "sync_all works", File::open("p2.txt").unwrap().sync_all().is_ok());
+
+    // canonicalize: the file that Windows opens by the path, in the case that the folder has it in, whatever is
+    // written.
+    fs::create_dir_all("Work\\Dir").unwrap();
+    fs::create_dir_all("other\\in").unwrap();
+    fs::write("Work\\Dir\\Mixed.TXT", "mixed").unwrap();
+    fs::write("Work\\notes.txt", "work").unwrap();
+    fs::write("other\\notes.txt", "other").unwrap();
+    let start = env::current_dir().unwrap();
+    let here = fs::canonicalize(".").unwrap().display().to_string();
+    r.check(7, "the working directory has a drive and no prefix", here.as_bytes()[1] == b':' && here.eq_ignore_ascii_case(&start.display().to_string()));
+    let names = [("work\\DIR\\mixed.txt", "\\Work\\Dir\\Mixed.TXT"), ("Work/./Dir/../notes.txt", "\\Work\\notes.txt"), ("Work\\Dir", "\\Work\\Dir")];
+    for (path, end) in names {
+        let whole = format!("{here}\\{path}");
+        for path in [path, &whole, &whole.to_uppercase(), &format!("\\\\?\\{here}{end}")] {
+            r.check(7, path, canonical(path) == format!("{here}{end}"));
+        }
+    }
+    env::set_current_dir("Work").unwrap();
+    r.check(7, "a path with a drive and no root", canonical("C:notes.txt") == format!("{here}\\Work\\notes.txt") || &here[..2] != "C:");
+    env::set_current_dir(&start).unwrap();
+    r.check(7, "a root", canonical(&here[..3]) == here[..3]);
+    r.check(7, "what is not there is ENOENT", code_of(fs::canonicalize("missing")) == Some(2) && code_of(fs::canonicalize("")) == Some(2));
+    r.check(7, "a file is no folder", fs::canonicalize("Work\\notes.txt\\").is_err());
+    // A name that Windows reads as another one without the prefix keeps it: `end` and `end.` are two files.
+    let dotted = format!("\\\\?\\{here}\\end.");
+    fs::write(&dotted, "dot").unwrap();
+    fs::write("end", "no dot").unwrap();
+    r.check(7, "a name that ends in a dot", canonical(&dotted) == dotted && canonical("end.") == format!("{here}\\end"));
+    fs::remove_file(&dotted).unwrap();
+    // A folder link, for which the same right is needed as below.
+    if unsafe { CreateSymbolicLinkW(wide("Work\\link").as_ptr(), wide("..\\other\\in").as_ptr(), 3) } != 0 {
+        r.check(7, "a link is followed", canonical("Work\\link") == format!("{here}\\other\\in"));
+        let up = "Work\\link\\..\\notes.txt";
+        r.check(7, "`..` after a link is the folder of the link", fs::read(up).unwrap() == b"work" && canonical(up) == format!("{here}\\Work\\notes.txt"));
+        env::set_current_dir("Work\\link").unwrap();
+        r.check(7, "a working directory that is a link", canonical(".") == format!("{here}\\other\\in") && canonical(&whole_of(&here)) == whole_of(&here));
+        env::set_current_dir(&start).unwrap();
+    }
+
+    // A link whose target is longer than a path of Linux may be: 1,800 units that are three bytes each in UTF-8.
+    // (Windows lets an administrator make a link, and anybody with Developer Mode on: without either there is nothing
+    // to check.)
+    let mut target = String::from("\\\\?\\C:");
+    for _ in 0..9 {
+        target.push('\\');
+        for _ in 0..200 {
+            target.push('\u{20ac}');
+        }
+    }
+    if unsafe { CreateSymbolicLinkW(wide("long.lnk").as_ptr(), wide(&target).as_ptr(), 2) } != 0 {
+        r.check(8, "read_link gives the whole target", fs::read_link("long.lnk").is_ok_and(|link| link.display().to_string() == target[4..]));
+    } else {
+        r.text.push_str("note no link could be made, so read_link was not checked\n");
+    }
 
     if report.first == 0 {
         report.text.push_str("public ok\n");

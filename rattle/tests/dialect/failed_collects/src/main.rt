@@ -1,0 +1,52 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! What is dropped first when a `None` ends a `collect` or a `sum`: the rest of the source, as in Rust, or what was
+//! made before the `None`. Where rustc 1.97.1 prints another line, it is in a comment.
+
+use std::collections::BTreeSet;
+use std::iter::Sum;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Traced(u32);
+
+impl Drop for Traced {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+struct Total(Traced);
+
+impl Sum<u32> for Total {
+    fn sum<I: Iterator<Item = u32>>(terms: I) -> Total {
+        Total(Traced(100 + terms.fold(0, |total, term| total + term)))
+    }
+}
+
+/// 1, 2, `None` and 4. The closure owns 9.
+fn source() -> impl Iterator<Item = Option<u32>> {
+    let owned = Traced(9);
+    (1..5).map(move |n| {
+        let _ = &owned;
+        if n == 3 { None } else { Some(n) }
+    })
+}
+
+fn main() {
+    println!("set");
+    let set: Option<BTreeSet<Traced>> = source().map(|n| n.map(Traced)).collect();
+    println!("{}", set.is_none());
+
+    println!("sum");
+    let total: Option<Total> = source().sum();
+    println!("{}", total.is_none());
+
+    // A `Vec` takes the items one at a time, and drops them at the `None`.
+    // rustc: drop 9, drop 1, drop 2
+    println!("vec");
+    let vec: Option<Vec<Traced>> = source().map(|n| n.map(Traced)).collect();
+    println!("{}", vec.is_none());
+}

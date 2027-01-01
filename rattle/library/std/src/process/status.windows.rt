@@ -1,0 +1,99 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The twin of `status.rt` for `--target x86_64-windows`: how a child ended on Windows is the 32-bit code that it
+//! gave to `ExitProcess` (or that `TerminateProcess` gave it). There are no signals, no core dumps and no stops, so
+//! the functions that `os/unix/process.rt` reads say none of them.
+//!
+//! The code that `wait4` makes of an exit on Linux is not here. `from_wait` and `wait_word` keep their names
+//! and take the code as it is, since `os/unix/process.rt` is compiled for Windows too.
+
+use crate::fmt::{self, Debug, Display, Formatter};
+
+/// The code of the program that ended.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExitStatus(u32);
+
+impl ExitStatus {
+    /// A status with this code.
+    pub(crate) fn from_code(code: u32) -> ExitStatus {
+        ExitStatus(code)
+    }
+
+    /// The status for the word that waiting for a child gave.
+    pub(crate) fn from_wait(raw: i32) -> ExitStatus {
+        ExitStatus(raw.cast_unsigned())
+    }
+
+    /// The word that `from_wait` makes this status of.
+    pub(crate) fn wait_word(self) -> i32 {
+        self.0.cast_signed()
+    }
+
+    /// True only for the code 0.
+    pub fn success(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// The code, as `i32`: a code with the highest bit set (a crash) is negative. A program that Windows ended always
+    /// has one.
+    pub fn code(&self) -> Option<i32> {
+        Some(self.0.cast_signed())
+    }
+
+    /// None: Windows has no signals.
+    pub(crate) fn terminating_signal(self) -> Option<i32> {
+        None
+    }
+
+    /// No: Windows has no signals.
+    pub(crate) fn dumped_core(self) -> bool {
+        false
+    }
+
+    /// None: Windows has no signals.
+    pub(crate) fn stopping_signal(self) -> Option<i32> {
+        None
+    }
+
+    /// No: Windows has no signals.
+    pub(crate) fn did_continue(self) -> bool {
+        false
+    }
+}
+
+impl Default for ExitStatus {
+    /// A child that gave 0.
+    fn default() -> ExitStatus {
+        ExitStatus(0)
+    }
+}
+
+/// Rust prints the status inside another one that has the same name.
+impl Debug for ExitStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ExitStatus").field(&Inner(self.0)).finish()
+    }
+}
+
+/// The exit code, which `Debug` prints as Rust does.
+#[derive(Drop)]
+struct Inner(u32);
+
+impl Debug for Inner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ExitStatus").field(&self.0).finish()
+    }
+}
+
+impl Display for ExitStatus {
+    /// A code with the highest bit set usually means a crash or another failure of the system, and is easier to look
+    /// up in hexadecimal.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.0 & 0x8000_0000 != 0 {
+            crate::write!(f, "exit code: {:#x}", self.0)
+        } else {
+            crate::write!(f, "exit code: {}", self.0)
+        }
+    }
+}

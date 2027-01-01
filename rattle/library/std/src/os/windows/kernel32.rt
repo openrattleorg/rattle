@@ -13,7 +13,7 @@
 //! `usize`: pass 0 (or the address of an `extern "win64"` function of the program, as `CreateThread` takes). `std` never
 //! starts a thread or maps pages itself: the runtime does; the thread functions at the end are for a program's own callbacks.
 
-use crate::os::windows::types::{Bool, ByHandleFileInformation, FileTime, Handle, Overlapped};
+use crate::os::windows::types::{Bool, ByHandleFileInformation, FileTime, Handle, Overlapped, ProcessInformation};
 
 unsafe extern "win64" {
     // ---- Process, errors, arguments, environment
@@ -382,4 +382,69 @@ unsafe extern "win64" {
     /// win32/api/libloaderapi/nf-libloaderapi-getprocaddress. The address of a function of the library, and 0 if it has
     /// none of this name (zero-ended, not UTF-16). Nothing says what the function takes: the caller has to know.
     pub fn GetProcAddress(library: Handle, name: *const u8) -> usize;
+}
+
+// ---- Starting another program (a block of its own, for `std::process`)
+
+unsafe extern "win64" {
+    /// win32/api/processthreadsapi/nf-processthreadsapi-createprocessw. `application` is the file to run (zero-ended),
+    /// `command_line` the whole command line, which Windows may write to (a `Vec<u16>` that ends with a zero, never a
+    /// literal). `inherit` says whether the child gets the handles that are inheritable (with an attribute list that
+    /// has `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, only those that it names). `environment` is a block of `NAME=value`
+    /// strings ended by a second zero, in UTF-16 if `CREATE_UNICODE_ENVIRONMENT` is in `flags`, or null for a copy of
+    /// this program's. `startup` is a `StartupInfoEx` when `flags` has `EXTENDED_STARTUPINFO_PRESENT`. 0 on failure.
+    pub fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut u8,
+        thread_attributes: *mut u8,
+        inherit: Bool,
+        flags: u32,
+        environment: *mut u8,
+        current_directory: *const u16,
+        startup: *mut u8,
+        information: *mut ProcessInformation,
+    ) -> Bool;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess. `STILL_ACTIVE` (259) while it runs.
+    pub fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> Bool;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess. Ends it at once, with `exit_code`. On a process
+    /// that has ended already it fails with `ERROR_ACCESS_DENIED`.
+    pub fn TerminateProcess(process: Handle, exit_code: u32) -> Bool;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-initializeprocthreadattributelist. With a null `list` it
+    /// writes the size that the list needs to `size` and fails with `ERROR_INSUFFICIENT_BUFFER`, which is the answer
+    /// to expect. The list has to be 8-byte aligned.
+    pub fn InitializeProcThreadAttributeList(list: *mut u8, count: u32, flags: u32, size: *mut usize) -> Bool;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute. `value` has to stay where it is
+    /// until `CreateProcessW` has run. `previous` and `return_size` are null.
+    pub fn UpdateProcThreadAttribute(
+        list: *mut u8,
+        flags: u32,
+        attribute: usize,
+        value: *mut u8,
+        size: usize,
+        previous: *mut u8,
+        return_size: *mut usize,
+    ) -> Bool;
+
+    /// win32/api/processthreadsapi/nf-processthreadsapi-deleteprocthreadattributelist.
+    pub fn DeleteProcThreadAttributeList(list: *mut u8);
+
+    /// win32/api/namedpipeapi/nf-namedpipeapi-peeknamedpipe. With `buffer` null and `size` 0 it only counts: `available`
+    /// is the bytes that a read would give at once. It fails with `ERROR_BROKEN_PIPE` when the writers are gone and
+    /// nothing is left. `read` and `left` are null.
+    pub fn PeekNamedPipe(
+        pipe: Handle,
+        buffer: *mut u8,
+        size: u32,
+        read: *mut u32,
+        available: *mut u32,
+        left: *mut u32,
+    ) -> Bool;
+
+    /// win32/api/sysinfoapi/nf-sysinfoapi-getwindowsdirectoryw. Like `GetSystemDirectoryW`.
+    pub fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
 }

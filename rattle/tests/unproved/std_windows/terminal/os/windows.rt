@@ -1,0 +1,145 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The modules of `std::os::windows` that the program runs (copied here by the test script, as they are in `std`), and
+//! a `kernel32` of its own, since the real one imports from Windows. It has one handle, which is what `OPENED` says.
+
+pub mod consts;
+pub mod error;
+pub mod handle;
+pub mod streams;
+pub mod types;
+
+pub mod files {
+    pub fn handle_for(file: u32) -> Result<usize, u16> {
+        Ok(file as usize)
+    }
+}
+
+pub mod net {
+    use super::kernel32::{Kind, OPENED};
+
+    pub fn is_socket(_file: u32) -> bool {
+        OPENED.lock().unwrap().0 == Kind::Socket
+    }
+}
+
+pub mod bcryptprimitives {
+    pub unsafe fn ProcessPrng(_data: *mut u8, _size: usize) -> i32 {
+        0
+    }
+}
+
+pub mod kernel32 {
+    use super::consts::FileNameInfo;
+    use super::types::{FileTime, Handle, Overlapped};
+    use std::string::String;
+    use std::sync::Mutex;
+    use std::vec::Vec;
+
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_MORE_DATA: u32 = 234;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Kind {
+        Console { read: bool },
+        File,
+        Null,
+        Pipe,
+        Socket,
+        Closed,
+    }
+
+    /// What the handle is, and its name.
+    pub static OPENED: Mutex<(Kind, String)> = Mutex::new((Kind::Closed, String::new()));
+    static LAST_ERROR: Mutex<u32> = Mutex::new(0);
+
+    fn fail(code: u32) -> i32 {
+        SetLastError(code);
+        0
+    }
+
+    pub fn GetLastError() -> u32 {
+        *LAST_ERROR.lock().unwrap()
+    }
+    pub fn SetLastError(code: u32) {
+        *LAST_ERROR.lock().unwrap() = code;
+    }
+
+    /// win32/console/getconsolemode: the handle "must have the GENERIC_READ access right".
+    pub unsafe fn GetConsoleMode(_console: Handle, mode: *mut u32) -> i32 {
+        match OPENED.lock().unwrap().0 {
+            Kind::Console { read: true } => {
+                unsafe { *mode = 7 };
+                1
+            }
+            Kind::Console { read: false } => fail(ERROR_ACCESS_DENIED),
+            _ => fail(ERROR_INVALID_HANDLE),
+        }
+    }
+
+    /// win32/api/fileapi/nf-fileapi-getfiletype: 0 is an unknown type, or a failure.
+    pub unsafe fn GetFileType(_file: Handle) -> u32 {
+        SetLastError(0);
+        match OPENED.lock().unwrap().0 {
+            Kind::File => 1,
+            Kind::Console { .. } | Kind::Null => 2,
+            Kind::Pipe | Kind::Socket => 3,
+            Kind::Closed => fail(ERROR_INVALID_HANDLE) as u32,
+        }
+    }
+
+    /// win32/api/winbase/nf-winbase-getfileinformationbyhandleex with `FILE_NAME_INFO`: the length of the name in
+    /// bytes, and then the name, or as much of it as fits.
+    pub unsafe fn GetFileInformationByHandleEx(_file: Handle, class: u32, information: *mut u8, size: u32) -> i32 {
+        let name: Vec<u16> = OPENED.lock().unwrap().1.encode_utf16().collect();
+        if class != FileNameInfo || name.is_empty() {
+            return fail(ERROR_INVALID_HANDLE);
+        }
+        unsafe { *(information as *mut u32) = 2 * name.len() as u32 };
+        let room = (size as usize - 4) / 2;
+        let mut at = 0;
+        while at < name.len() && at < room {
+            unsafe { *(information.add(4) as *mut u16).add(at) = name[at] };
+            at += 1;
+        }
+        if at < name.len() { fail(ERROR_MORE_DATA) } else { 1 }
+    }
+
+    // ---- What the other streams need, which nothing here calls
+
+    pub fn GetStdHandle(_which: u32) -> Handle {
+        0
+    }
+    pub fn ExitProcess(code: u32) -> ! {
+        std::process::exit(code as i32)
+    }
+    pub unsafe fn GetSystemTimePreciseAsFileTime(_time: *mut FileTime) {}
+    pub unsafe fn QueryPerformanceCounter(_count: *mut i64) -> i32 {
+        0
+    }
+    pub unsafe fn QueryPerformanceFrequency(_frequency: *mut i64) -> i32 {
+        0
+    }
+    pub unsafe fn ReadConsoleW(
+        _console: Handle, _buffer: *mut u16, _count: u32, _read: *mut u32, _control: *mut u8,
+    ) -> i32 {
+        0
+    }
+    pub unsafe fn WriteConsoleW(
+        _console: Handle, _buffer: *const u16, _count: u32, _written: *mut u32, _reserved: *mut u8,
+    ) -> i32 {
+        0
+    }
+    pub unsafe fn ReadFile(
+        _file: Handle, _buffer: *mut u8, _count: u32, _read: *mut u32, _overlapped: *mut Overlapped,
+    ) -> i32 {
+        0
+    }
+    pub unsafe fn WriteFile(
+        _file: Handle, _buffer: *const u8, _count: u32, _written: *mut u32, _overlapped: *mut Overlapped,
+    ) -> i32 {
+        0
+    }
+}

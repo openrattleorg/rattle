@@ -1,0 +1,88 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `os/windows/process/search.rt` of `std`, run on Linux over a `kernel32` of the program's own (`os/windows.rt`): the
+//! text that `CreateProcessW` gets for the child's folder, and which file the name of a program means. The program
+//! returns the number of the first check that fails, and 0 if all pass.
+
+#![dialect(Rust)]
+
+mod os;
+
+pub use std::vec;
+
+use os::windows::kernel32::FILES;
+use os::windows::process::search::{NOT_FOUND, directory_for, resolve};
+use std::string::String;
+use std::vec::Vec;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+/// The text of `units`, which end with their zero.
+fn text(units: Vec<u16>) -> String {
+    String::from_utf16(units.strip_suffix(&[0]).unwrap()).unwrap()
+}
+
+/// The folder that a command names, and what Windows gets, or nothing if it is refused.
+static FOLDERS: [(&str, Option<&str>); 14] = [
+    (r"C:\work\x", Some(r"C:\work\x")),
+    (r"..\x", Some(r"..\x")),
+    (r"C:\work\x.", Some(r"C:\work\x.")),
+    (r"\\?\C:\work\x", Some(r"C:\work\x")),
+    (r"\\?\C:\", Some(r"C:\")),
+    (r"\\?\UNC\server\share\x", Some(r"\\server\share\x")),
+    (r"\\?\Volume{1}\x", Some(r"\\?\Volume{1}\x")),
+    // Without the prefix, `C:\work\x ` means the folder `x`.
+    (r"\\?\C:\work\x ", Some(r"\\?\C:\work\x \")),
+    (r"\\?\C:\work\x \", Some(r"\\?\C:\work\x \")),
+    (r"\\?\C:\work\x \in", Some(r"\\?\C:\work\x \in")),
+    (r"\\?\UNC\server\share\x ", Some(r"\\?\UNC\server\share\x \")),
+    // Nothing keeps a dot at the end of a name if `CreateProcessW` makes a full name of the path.
+    (r"\\?\C:\work\x.", None),
+    (r"\\?\C:\work\x.\in", None),
+    (r"\\?\C:\work\in\..\x", None),
+];
+
+/// The places that have `tool.exe`, in the order that they are looked at.
+static PLACES: [&str; 5] = [
+    r"C:\child\tool.exe",
+    r"C:\app\tool.exe",
+    r"C:\Windows\System32\tool.exe",
+    r"C:\Windows\tool.exe",
+    r"C:\parent\tool.exe",
+];
+
+fn main() -> u8 {
+    let mut number = 0;
+    for (folder, expected) in FOLDERS {
+        number += 1;
+        let given = directory_for(wide(folder)).map(text);
+        if given.as_deref() != expected {
+            println!("check {number}: {folder:?} gives {given:?}, not {expected:?}");
+            return number;
+        }
+    }
+
+    // The working directory has the program too, and is not one of the places.
+    *FILES.lock().unwrap() = PLACES.iter().copied().chain([r"C:\work\tool.exe"]).collect();
+    let (child, parent) = (wide(r"C:\empty;C:\child"), wide(r"C:\none;;C:\parent"));
+    let find = || resolve(&wide("tool"), Some(&child), Some(&parent)).map(text);
+    for place in PLACES {
+        number += 1;
+        let found = find();
+        if found.as_deref() != Ok(place) {
+            println!("check {number}: found {found:?}, not {place:?}");
+            return number;
+        }
+        FILES.lock().unwrap().remove(0);
+    }
+    number += 1;
+    if find() != Err(NOT_FOUND) {
+        println!("check {number}: found {:?} in the working directory", find());
+        return number;
+    }
+    println!("process_helpers: {number} checks passed");
+    0
+}

@@ -13,15 +13,15 @@
 //!
 //! Names are case-insensitive on Windows (`Path` and `PATH` are one variable). `names_equal` compares them the
 //! way the system does, with `CompareStringOrdinal`, which uses the system's table of upper-case letters.
-//! A name or value that is not valid UTF-16 (a lone surrogate) becomes U+FFFD in the UTF-8 that `std` keeps, so
-//! that `vars()`, which panics on a name or value that is not UTF-8, cannot panic on Windows.
+//! A lone surrogate in a name or value is kept (`wide.rt`): `var_os` and `vars_os` give it, a child that is started gets
+//! it, `var` says that it is no text, and `vars()` panics, as they all do on Linux for bytes that are not UTF-8.
 
 use crate::vec::Vec;
 use crate::os::windows::kernel32::{CompareStringOrdinal, FreeEnvironmentStringsW, GetEnvironmentStringsW};
-use crate::os::windows::wide::{from_wide_lossy, length_of, to_wide};
+use crate::os::windows::wide::{from_wide, length_of, to_wide};
 
 /// The entries of a block that is `units` (zero-ended entries, an empty entry or the end of `units` at the end),
-/// each as UTF-8 without its zero.
+/// each as bytes (`wide.rt`) without its zero.
 #[partial]
 #[unconfined]
 pub fn entries_of(units: &[u16]) -> Vec<Vec<u8>> {
@@ -35,18 +35,18 @@ pub fn entries_of(units: &[u16]) -> Vec<Vec<u8>> {
         if end == start {
             break;
         }
-        entries.push(from_wide_lossy(units.split_at(end).0.split_at(start).1));
+        entries.push(from_wide(units.split_at(end).0.split_at(start).1));
         start = end + 1;
     }
     entries
 }
 
-/// Every entry of the process's environment, as UTF-8, in the system's order. `GetEnvironmentStringsW` is
-/// called once; the copy is what `std::env` reads, so a later change to the environment is not seen. If the call gives
-/// a null pointer, the environment is taken to be empty (no entries); the call does not fail in practice.
+/// A copy of the process's environment as Windows has it now: the UTF-16 units of the entries, each ended by a zero,
+/// without the zero that ends the list. Nothing is converted, so a lone surrogate is still there. If the call gives a
+/// null pointer, the environment is taken to be empty (no entries); the call does not fail in practice.
 #[partial]
 #[unconfined]
-pub fn entries() -> Vec<Vec<u8>> {
+pub fn block() -> Vec<u16> {
     let block = unsafe { GetEnvironmentStringsW() };
     if block.is_null() {
         return Vec::new();
@@ -61,11 +61,24 @@ pub fn entries() -> Vec<Vec<u8>> {
         length += size + 1;
     }
     let all: &[u16] = unsafe { core::slice::from_raw_parts(block as *const u16, length) };
-    let entries = entries_of(all);
+    let mut units: Vec<u16> = Vec::with_capacity(length);
+    let mut at = 0;
+    while at < length {
+        units.push(all[at]);
+        at += 1;
+    }
     unsafe {
         FreeEnvironmentStringsW(block);
     }
-    entries
+    units
+}
+
+/// Every entry of the process's environment, as bytes (`wide.rt`), in the system's order. `std::env` calls this once and reads the
+/// copy, so a later change to the environment is not seen there.
+#[partial]
+#[unconfined]
+pub fn entries() -> Vec<Vec<u8>> {
+    entries_of(block().as_slice())
 }
 
 fn is_ascii_only(bytes: &[u8]) -> bool {

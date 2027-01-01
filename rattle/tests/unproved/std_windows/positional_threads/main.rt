@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `pread64` and `pwrite64` of `std::os::windows::files` while another thread uses the same descriptor with a plain
+//! `read` or `write`, run on Linux over a `kernel32` of the program's own (`os/windows.rt`). After every call of
+//! Windows that a positional call makes, the other thread has a turn, so any order that could lose its bytes does.
+//! `fn main` returns the number of the first check that fails, and prints how many ran.
+
+mod os;
+
+use os::windows::error::{EACCES, EAGAIN, EBUSY};
+use os::windows::files::{lseek, pread64, pwrite64, read, seek_read, seek_write, write};
+use os::windows::kernel32::{Lock, OTHER, contents, finish_later, lock, open_again, refuse_reopening, start};
+use std::string::String;
+use std::sync::Mutex;
+use std::vec::Vec;
+
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: u32 = 32;
+
+/// The descriptor that both threads use, one of another program, and what the other thread has written or read.
+static SHARED: Mutex<(u32, u32)> = Mutex::new((0, 0));
+static DONE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// The other thread writes the next record: one letter, twice.
+fn append() {
+    let mut done = DONE.lock().unwrap();
+    let letter = b'a' + (done.len() / 2) as u8;
+    let record = [letter, letter];
+    if unsafe { write(SHARED.lock().unwrap().0, record.as_ptr(), 2) } == 2 {
+        done.extend_from_slice(&record);
+    }
+}
+
+/// The other thread reads the next record, and the other program lets go of its lock before that.
+fn take() {
+    let (file, stranger) = *SHARED.lock().unwrap();
+    lock(stranger, Lock::No);
+    let mut record = [0u8; 2];
+    let got = unsafe { read(file, record.as_mut_ptr(), 2) };
+    if got > 0 {
+        DONE.lock().unwrap().extend_from_slice(&record[..got as usize]);
+    }
+}
+
+/// `body` beside `turn` of the other thread, on a new file of these bytes: its answer.
+fn beside(bytes: &[u8], turn: fn(), prepare: fn(u32, u32), body: fn(u32) -> isize) -> isize {
+    let file = start(bytes);
+    let stranger = open_again();
+    *SHARED.lock().unwrap() = (file, stranger);
+    DONE.lock().unwrap().clear();
+    prepare(file, stranger);
+    *OTHER.lock().unwrap() = Some(turn);
+    let answer = body(file);
+    *OTHER.lock().unwrap() = None;
+    turn();
+    answer
+}
+
+/// Whether the file is `head` and then all that the other thread wrote.
+fn holds(head: &[u8]) -> bool {
+    let mut wanted = head.to_vec();
+    wanted.extend_from_slice(&DONE.lock().unwrap());
+    contents() == wanted
+}
+
+fn write_head(file: u32) -> isize {
+    unsafe { pwrite64(file, b"HEAD".as_ptr(), 4, 0) }
+}
+fn read_far(file: u32) -> isize {
+    let mut bytes = [0u8; 4];
+    unsafe { pread64(file, bytes.as_mut_ptr(), 4, 20) }
+}
+fn to_end(file: u32) {
+    unsafe { lseek(file, 4, 0) };
+}
+
+fn checks() -> u8 {
+    // Nobody has a lock.
+    if beside(b"head", append, |file, _| to_end(file), write_head) != 4 || !holds(b"HEAD") {
+        return 1;
+    }
+    let text = b"aabbccddeeffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz";
+    if beside(text, take, |_, _| {}, read_far) != 4 || !text.starts_with(&DONE.lock().unwrap()) {
+        return 2;
+    }
+    // The descriptor has locked the file: it is kept out itself, and the other thread's records are all there.
+    let own = |file: u32, _: u32| {
+        to_end(file);
+        lock(file, Lock::Exclusive);
+    };
+    if beside(b"head", append, own, write_head) != -(EAGAIN as isize) || !holds(b"head") {
+        return 3;
+    }
+    if DONE.lock().unwrap().len() < 6 {
+        return 4;
+    }
+    let own_reading = |file: u32, _: u32| lock(file, Lock::Exclusive);
+    if beside(text, take, own_reading, read_far) != -(EAGAIN as isize) || !text.starts_with(&DONE.lock().unwrap()) {
+        return 5;
+    }
+    // Another program has it for a moment, and this one locks nothing: no record is read twice or left out.
+    let foreign = |_: u32, stranger: u32| lock(stranger, Lock::Exclusive);
+    beside(text, take, foreign, read_far);
+    if !text.starts_with(&DONE.lock().unwrap()) || DONE.lock().unwrap().len() < 6 {
+        return 6;
+    }
+    // The file has become read-only, or was opened without sharing.
+    let read_only = |file: u32, _: u32| {
+        to_end(file);
+        refuse_reopening(ERROR_ACCESS_DENIED);
+    };
+    if beside(b"head", append, read_only, write_head) != -(EACCES as isize) || !holds(b"head") {
+        return 7;
+    }
+    let unshared = |file: u32, _: u32| {
+        to_end(file);
+        refuse_reopening(ERROR_SHARING_VIOLATION);
+    };
+    if beside(b"head", append, unshared, write_head) != -(EBUSY as isize) || !holds(b"head") {
+        return 8;
+    }
+    // `seek_write` and `seek_read` work on the locked file, and move the position.
+    let file = start(b"0123456789");
+    lock(file, Lock::Exclusive);
+    let mut two = [0u8; 2];
+    if unsafe { seek_write(file, b"xy".as_ptr(), 2, 3) } != 2 || unsafe { lseek(file, 0, 1) } != 5 {
+        return 9;
+    }
+    if unsafe { seek_read(file, two.as_mut_ptr(), 2, 2) } != 2 || &two != b"2x" || unsafe { lseek(file, 0, 1) } != 4 {
+        return 10;
+    }
+    // A handle for asynchronous calls: the answer comes after the call, and at the end of the file it is 0.
+    let file = start(b"0123456789");
+    finish_later();
+    if unsafe { seek_write(file, b"xy".as_ptr(), 2, 3) } != 2 || contents() != b"012xy56789" {
+        return 11;
+    }
+    if unsafe { seek_read(file, two.as_mut_ptr(), 2, 4) } != 2 || &two != b"y5" {
+        return 12;
+    }
+    if unsafe { seek_read(file, two.as_mut_ptr(), 2, 10) } != 0 {
+        return 13;
+    }
+    0
+}
+
+fn main() -> u8 {
+    let failed = checks();
+    if failed == 0 {
+        println!("positional_threads: 13 checks passed");
+    } else {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let (file, done) = (text(&contents()), text(&DONE.lock().unwrap()));
+        println!("check {}: the file is {:?}, the other thread did {:?}", failed, file, done);
+    }
+    failed
+}

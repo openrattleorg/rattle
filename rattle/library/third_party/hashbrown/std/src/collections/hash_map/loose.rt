@@ -250,6 +250,9 @@ impl<'a, K, V> Entry<'a, K, V> {
     pub fn or_insert(self, value: V) -> &'a mut V
     where
         V: Drop,
+        ensures { specs.raw.LendsValue self result }
+        ensures vacant { (it : _) → self ≡ inr it → result.old ≡ value }
+        ensures unused { (it : _) → self ≡ inl it → V-Drop.dropped value }
     {
         match self {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -257,7 +260,11 @@ impl<'a, K, V> Entry<'a, K, V> {
         }
     }
 
-    pub fn or_insert_with<F: FnOnce() -> V + Unconditional + Drop>(self, make: F) -> &'a mut V {
+    pub fn or_insert_with<F: FnOnce() -> V + Unconditional + Drop>(self, make: F) -> &'a mut V
+        ensures { specs.raw.LendsValue self result }
+        ensures vacant { (it : _) → self ≡ inr it → F-FnOnce.post make tt result.old }
+        ensures unused { (it : _) → self ≡ inl it → F-Drop.dropped make }
+    {
         match self {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(make()),
@@ -267,6 +274,8 @@ impl<'a, K, V> Entry<'a, K, V> {
     pub fn or_default(self) -> &'a mut V
     where
         V: Default,
+        ensures { specs.raw.LendsValue self result }
+        ensures vacant { (it : _) → self ≡ inr it → V-Default.is_default result.old }
     {
         match self {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -274,7 +283,15 @@ impl<'a, K, V> Entry<'a, K, V> {
         }
     }
 
-    pub fn and_modify<F: FnOnce(&mut V) + Unconditional + Drop>(mut self, modify: F) -> Self {
+    pub fn and_modify<F: FnOnce(&mut V) + Unconditional + Drop>(mut self, modify: F) -> Self
+        ensures occupied {
+            (it : _) → self ≡ inl it →
+            (now : _) × (result ≡ inl now) × (now.1 ≡ it.1) × (now.0.new ≡ it.0.new)
+            × (key : K) × (value : _) × F-FnOnce.post modify value tt
+            × specs.raw.Writes it.1 (key, value.old) (key, value.new) it.0.old now.0.old
+        }
+        ensures vacant { (it : _) → self ≡ inr it → (result ≡ self) × F-Drop.dropped modify }
+    {
         if let Entry::Occupied(entry) = &mut self {
             modify(entry.get_mut());
         }

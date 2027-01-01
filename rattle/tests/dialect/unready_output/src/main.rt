@@ -1,0 +1,82 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A line that standard output couldn't take stays in its buffer. So a `flush` fails too, or writes it later.
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+use std::{env, thread};
+
+const LINES: u32 = 20_000;
+
+fn main() {
+    match env::args().nth(1).as_deref() {
+        Some("closed") => return write_to_closed(),
+        Some("slow") => return write_to_slow(),
+        _ => {}
+    }
+
+    let mut child = start("closed");
+    drop(child.stdout.take());
+    drop(child.stdin.take());
+    let told = child.wait_with_output().unwrap().stderr;
+    print!("{}", String::from_utf8(told).unwrap());
+
+    let mut child = start("slow");
+    let mut out = child.stdout.take().unwrap();
+    // By then the pipe is full.
+    thread::sleep(Duration::from_millis(50));
+    let mut text = String::new();
+    out.read_to_string(&mut text).unwrap();
+    println!("{}", child.wait().unwrap());
+
+    let mut wanted = String::new();
+    for k in 0..LINES {
+        wanted.push_str(&format!("line {k}\n"));
+    }
+    println!("{} lines, all in order: {}", text.lines().count(), text == wanted);
+}
+
+fn start(name: &str) -> Child {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.arg(name).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.spawn().unwrap()
+}
+
+fn write_to_closed() {
+    // It ends once the parent has closed the other end of the output.
+    io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    let mut out = io::stdout();
+    for k in 0..2 {
+        let is_written = writeln!(out, "line {k}").is_ok();
+        eprintln!("line {k}: {is_written}, flushed: {}", out.flush().is_ok());
+    }
+    eprintln!("a start: {}", write!(out, "start").is_ok());
+    eprintln!("in one piece: {}", out.write_all(b"last\n").is_ok());
+}
+
+fn write_to_slow() {
+    // Any descriptor can be told not to wait.
+    let itself = ManuallyDrop::new(unsafe { UnixStream::from_raw_fd(1) });
+    itself.set_nonblocking(true).unwrap();
+    let mut out = io::stdout();
+    for k in 0..LINES {
+        if let Err(error) = writeln!(out, "line {k}") {
+            assert_eq!(error.kind(), ErrorKind::WouldBlock);
+            flush(&mut out);
+        }
+    }
+    flush(&mut out);
+}
+
+fn flush(out: &mut io::Stdout) {
+    while out.flush().is_err() {
+        thread::sleep(Duration::from_micros(100));
+    }
+}

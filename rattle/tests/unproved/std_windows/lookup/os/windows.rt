@@ -1,0 +1,113 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The modules of `std::os::windows` that the program runs (copied here by the test script, as they are in `std`), and
+//! the Windows functions that they call.
+
+pub mod consts;
+pub mod error;
+pub mod types;
+pub mod wide;
+
+pub mod net {
+    pub mod names;
+    pub mod resolve;
+    pub mod start {
+        pub fn start() -> Result<(), u16> {
+            Ok(())
+        }
+    }
+}
+
+pub mod kernel32 {
+    pub fn GetLastError() -> u32 {
+        0
+    }
+    pub unsafe fn GetSystemDirectoryW(_buffer: *mut u16, _size: u32) -> u32 {
+        0
+    }
+}
+
+pub mod iphlpapi {
+    pub unsafe fn GetAdaptersAddresses(_: u32, _: u32, _: *mut u8, _: *mut u8, _: *mut u32) -> u32 {
+        232
+    }
+}
+
+pub mod ws2_32 {
+    use super::consts::{AF_INET, AF_INET6};
+    use super::types::{AddrInfo, SockAddrIn, SockAddrIn6};
+    use std::boxed::Box;
+    use std::net::Ipv6Addr;
+    use std::string::String;
+    use std::sync::Mutex;
+    use std::vec::Vec;
+
+    /// The names that were looked up, and how many lists are not freed yet.
+    pub static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    pub static LISTS: Mutex<i32> = Mutex::new(0);
+
+    const AI_NUMERICHOST: i32 = 4;
+
+    fn entry(family: i32, address_length: usize, address: *mut u8, next: *mut AddrInfo) -> *mut AddrInfo {
+        Box::into_raw(Box::new(AddrInfo {
+            flags: 0,
+            family,
+            kind: 1,
+            protocol: 0,
+            address_length,
+            canonical_name: 0 as *mut u16,
+            address,
+            next,
+        }))
+    }
+
+    /// By the page of `GetAddrInfoW`: "If the pNodeName parameter contains an empty string, all registered addresses on
+    /// the local computer are returned", also for "..localmachine"; and for `AI_NUMERICHOST`, "the pNodeName parameter
+    /// must contain a non-NULL numeric host address string, otherwise the EAI_NONAME error is returned". The page does
+    /// not say which texts are such a string. Here each text is that has a `:` or that starts with `127.`.
+    pub unsafe fn GetAddrInfoW(
+        node: *const u16,
+        _service: *const u16,
+        hints: *const AddrInfo,
+        result: *mut *mut AddrInfo,
+    ) -> i32 {
+        let mut units = Vec::new();
+        while unsafe { *node.add(units.len()) } != 0 {
+            units.push(unsafe { *node.add(units.len()) });
+        }
+        let name = String::from_utf16(&units).unwrap();
+        let is_address = name.contains(':') || name.starts_with("127.");
+        if unsafe { (*hints).flags } & AI_NUMERICHOST != 0 {
+            if !is_address {
+                return 11001;
+            }
+        } else {
+            ASKED.lock().unwrap().push(name.clone());
+        }
+        match name.as_str() {
+            "nobody.example" => return 11001,
+            "silent.example" => return 11002,
+            "no-address.example" => return 11004,
+            "refused.example" => return 10022,
+            _ => {}
+        }
+        let fourth = SockAddrIn { family: 2, port: 0, address: u32::from_le_bytes([192, 168, 1, 7]), zero: [0; 8] };
+        let sixth = SockAddrIn6 {
+            family: 23,
+            port: 0,
+            flow_info: 0,
+            address: "fe80::7".parse::<Ipv6Addr>().unwrap().octets(),
+            scope_id: 5,
+        };
+        let sixth = entry(AF_INET6, 28, Box::into_raw(Box::new(sixth)) as *mut u8, 0 as *mut AddrInfo);
+        let list = entry(AF_INET, 16, Box::into_raw(Box::new(fourth)) as *mut u8, sixth);
+        *LISTS.lock().unwrap() += 1;
+        unsafe { *result = list };
+        0
+    }
+
+    pub unsafe fn FreeAddrInfoW(_list: *mut AddrInfo) {
+        *LISTS.lock().unwrap() -= 1;
+    }
+}

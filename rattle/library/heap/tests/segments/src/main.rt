@@ -1,0 +1,63 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Frees blocks that an ended thread left in several segments, in the order of their addresses and in no order, so
+//! that a heap uses both its runs for the pages of one segment and the run that the other segments share. Then it
+//! makes blocks again while some are still out, and checks that none was handed out twice.
+
+use std::hint::black_box;
+use std::thread;
+
+/// Blocks of 448 bytes.
+type Block = Box<[u64; 56]>;
+
+/// About 9 MB of them, so more than four segments.
+const COUNT: usize = 20000;
+
+fn made(first: usize, count: usize) -> Vec<Block> {
+    let mut blocks = Vec::with_capacity(count);
+    for index in 0..count {
+        blocks.push(Box::new([(first + index) as u64; 56]));
+    }
+    blocks
+}
+
+fn check(block: &Block, number: usize) {
+    assert!(block[0] == number as u64);
+    assert!(block[55] == number as u64);
+}
+
+fn left() -> Vec<Block> {
+    let (blocks, _) = thread::join(|| made(0, COUNT), || ());
+    blocks
+}
+
+fn main() {
+    // In the order of their addresses, over every segment.
+    let blocks = left();
+    for index in 0..COUNT {
+        check(&blocks[index], index);
+    }
+    drop(blocks);
+
+    // In no order, with a free of a larger block now and then: 7919 doesn't divide `COUNT`, so this takes each once.
+    let mut places: Vec<Option<Block>> = left().into_iter().map(Some).collect();
+    let mut at = 0;
+    for turn in 0..COUNT {
+        at = (at + 7919) % COUNT;
+        if at % 2 == 0 {
+            check(&places[at].take().unwrap(), at);
+        }
+        if turn % 1000 == 0 {
+            drop(black_box(Vec::<u8>::with_capacity(16384)));
+        }
+    }
+    // Half are still out. The new ones must not be among them.
+    let again = made(COUNT, COUNT);
+    for index in 0..COUNT {
+        check(&again[index], COUNT + index);
+        if index % 2 == 1 {
+            check(places[index].as_ref().unwrap(), index);
+        }
+    }
+}

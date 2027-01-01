@@ -54,13 +54,26 @@ pub fn is_anchored(name: &[u16]) -> bool {
     name.len() >= 3 && name[1] == COLON
 }
 
-/// Whether `name` has the `\\?\` or `\\.\` prefix (either separator). Such a name is used as it is.
-pub fn is_prefixed(name: &[u16]) -> bool {
+/// Whether `name` (zero-ended) is absolute: two separators first, or a drive letter, a colon and a separator. Windows
+/// puts the working directory of the drive in front of `C:name`, and a drive or a share in front of `\name`.
+pub fn is_absolute(name: &[u16]) -> bool {
+    if name.len() < 4 {
+        return false;
+    }
+    if name[0] == SLASH || name[0] == BACKSLASH {
+        return name[1] == SLASH || name[1] == BACKSLASH;
+    }
+    name[1] == COLON && (name[2] == SLASH || name[2] == BACKSLASH)
+}
+
+/// Whether `name` starts with `\\?\`, in backslashes. Windows takes only such a name as it is written, and of any
+/// length. `//?/C:/x` and `\\.\C:\x` are cleaned like any other, and have the same limit.
+pub fn is_verbatim(name: &[u16]) -> bool {
     name.len() >= 5
-        && (name[0] == BACKSLASH || name[0] == SLASH)
-        && (name[1] == BACKSLASH || name[1] == SLASH)
-        && (name[2] == QUESTION || name[2] == DOT)
-        && (name[3] == BACKSLASH || name[3] == SLASH)
+        && name[0] == BACKSLASH
+        && name[1] == BACKSLASH
+        && name[2] == QUESTION
+        && name[3] == BACKSLASH
 }
 
 /// `GetFinalPathNameByHandleW`'s answer (`\\?\C:\x`, `\\?\UNC\server\share\x`) as a name without the prefix
@@ -100,20 +113,24 @@ pub fn strip_verbatim(units: &[u16]) -> Vec<u16> {
 }
 
 /// A full name (`GetFullPathNameW`'s answer, no zero) as a verbatim name with its zero: `C:\x` is `\\?\C:\x`,
-/// `\\server\share\x` is `\\?\UNC\server\share\x`.
+/// `\\server\share\x` is `\\?\UNC\server\share\x`. A name that has the prefix already (`\\?\C:\x`, which is what a
+/// relative name becomes in a working directory that was set with one) stays as it is. `\\.\C:\x`, which is the same
+/// file but has the limit, is `\\?\C:\x`.
 pub fn verbatim_of(full: &[u16]) -> Vec<u16> {
     let mut out: Vec<u16> = Vec::with_capacity(full.len() + 9);
-    let unc = full.len() >= 2 && full[0] == BACKSLASH && full[1] == BACKSLASH;
+    let two = full.len() >= 2 && full[0] == BACKSLASH && full[1] == BACKSLASH;
+    let has_prefix = two && full.len() >= 4 && (full[2] == QUESTION || full[2] == DOT) && full[3] == BACKSLASH;
     let mut at = 0;
-    if unc {
-        for unit in [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH, 0x55, 0x4E, 0x43, BACKSLASH] {
+    for unit in [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH] {
+        out.push(unit);
+    }
+    if has_prefix {
+        at = 4;
+    } else if two {
+        for unit in [0x55u16, 0x4E, 0x43, BACKSLASH] {
             out.push(unit);
         }
         at = 2;
-    } else {
-        for unit in [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH] {
-            out.push(unit);
-        }
     }
     while at < full.len() {
         out.push(full[at]);
@@ -121,6 +138,33 @@ pub fn verbatim_of(full: &[u16]) -> Vec<u16> {
     }
     out.push(0);
     out
+}
+
+/// The length of the folder that `name` lies in, without the backslash at its end: 6 for `C:\dir\file`. `name` is a
+/// full name with no `\\?\` and no zero. `None` if that folder is the root of a drive or a share (`C:\`,
+/// `\\server\share`), or if `name` is one.
+#[partial]
+#[unconfined]
+pub fn folder_length(name: &[u16]) -> Option<usize> {
+    let mut length = name.len();
+    while length > 0 && name[length - 1] != BACKSLASH {
+        length -= 1;
+    }
+    if length == 0 {
+        return None;
+    }
+    length -= 1;
+    // The backslashes that the shortest folder below a root has: `C:\dir`, `\\server\share\dir`.
+    let least = if name.len() >= 2 && name[0] == BACKSLASH && name[1] == BACKSLASH { 4 } else { 1 };
+    let mut found = 0;
+    let mut at = 0;
+    while at < length {
+        if name[at] == BACKSLASH {
+            found += 1;
+        }
+        at += 1;
+    }
+    if found >= least { Some(length) } else { None }
 }
 
 // ---- The shape of a relative name

@@ -1,0 +1,202 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs `std`'s `canonicalize` for Windows (`os/windows/files/canonical.rt`, and the real `files/names.rt` and
+//! `paths.rt` below it) on a disk of a few names, with a `kernel32` that is in this program (`os/windows/kernel32.rt`
+//! says which rules it follows). `std`'s `chdir` (`os/windows/dirs/cwd.rt`) sets each working directory. The answers
+//! below are written by hand from the same rules. The program returns the number of the first check that fails, and 0
+//! if all pass. The test script copies the real files to `os/windows/`.
+
+mod os;
+
+pub use std::vec;
+
+use os::windows::dirs::cwd::{chdir, working_directory};
+use os::windows::error::{EACCES, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR};
+use os::windows::files::canonical::canonical as canonicalize;
+use os::windows::kernel32::{long, open_handles};
+use std::string::String;
+use std::vec::Vec;
+
+/// The working directories: the third is a junction to a folder of the same drive, the fourth one to a folder of drive
+/// D:, and the last is a share. `*` stands for a name of 122 units, here and below.
+const DIR: &str = r"C:\work\dir";
+const WORK: &str = r"C:\work";
+const CURRENT: &str = r"C:\apps\tool\current";
+const MOVED: &str = r"C:\moved";
+const DEEP: &str = r"C:\*\*";
+const DEEP_VERBATIM: &str = r"\\?\C:\*\*";
+const DEEP_DEVICE: &str = r"\\.\C:\*\*";
+const SHARE: &str = r"\\server\share";
+
+/// The working directory, the name that is asked for, and the answer.
+static CHECKS: [(&str, &str, Result<&str, u16>); 57] = [
+    (DIR, "a.txt", Ok(r"C:\work\dir\a.txt")),
+    (DIR, r"C:\data\in.txt", Ok(r"C:\data\in.txt")),
+    // The letters are the disk's.
+    (DIR, "c:/DATA/In.TXT", Ok(r"C:\data\in.txt")),
+    (DIR, "C:/Data/Ä€𝄞", Ok(r"C:\data\Ä€𝄞")),
+    // A drive and no root: the working directory, and the folder that the process has for another drive.
+    (DIR, "C:a.txt", Ok(r"C:\work\dir\a.txt")),
+    (DIR, "C:", Ok(r"C:\work\dir")),
+    (DIR, "D:in.txt", Ok(r"D:\data\in.txt")),
+    (DIR, r"\data\in.txt", Ok(r"C:\data\in.txt")),
+    (DIR, r"..\.\dir\\a.txt", Ok(r"C:\work\dir\a.txt")),
+    (DIR, ".", Ok(r"C:\work\dir")),
+    (DIR, r"C:\", Ok(r"C:\")),
+    (DIR, "C:/work/dir/", Ok(r"C:\work\dir")),
+    // Short names.
+    (DIR, r"C:\PROGRA~1\TOOL", Ok(r"C:\Program Files\Tool")),
+    (DIR, r"C:\users\me\longna~1.txt", Ok(r"C:\Users\Me\Long name.txt")),
+    // The working directory is a junction.
+    (CURRENT, "conf.toml", Ok(r"C:\apps\tool\1.2\conf.toml")),
+    (CURRENT, r"C:\data\in.txt", Ok(r"C:\data\in.txt")),
+    (MOVED, r"C:\data\in.txt", Ok(r"C:\data\in.txt")),
+    (MOVED, "x.txt", Ok(r"D:\moved\x.txt")),
+    // A link. `..` goes before the link is followed, so the third is not the file beside its target.
+    (WORK, "link", Ok(r"D:\real\dir")),
+    (WORK, "link/../notes.txt", Ok(r"C:\work\notes.txt")),
+    (WORK, r"link\..\link\..\link", Ok(r"D:\real\dir")),
+    (WORK, r"none\..\notes.txt", Ok(r"C:\work\notes.txt")),
+    // A share, and names that have the prefix.
+    (DIR, "//server/share/dir", Ok(r"\\server\share\Dir")),
+    (DIR, r"\\server\share", Ok(r"\\server\share\")),
+    (DIR, r"\\?\UNC\server\share\dir", Ok(r"\\server\share\Dir")),
+    (DIR, r"\\?\C:\data\in.txt", Ok(r"C:\data\in.txt")),
+    // A name that means another file without the prefix, or lies in a folder that does.
+    (WORK, "dot.", Ok(r"C:\work\dot")),
+    (WORK, r"\\?\C:\work\dot.", Ok(r"\\?\C:\work\dot.")),
+    (WORK, r"\\?\C:\work\dot.\x", Ok(r"\\?\C:\work\dot.\x")),
+    (WORK, r"\\?\C:\work\two..\x", Ok(r"\\?\C:\work\two..\x")),
+    (WORK, r"\\?\C:\work\space ", Ok(r"\\?\C:\work\space ")),
+    (WORK, r"\\?\C:\work\space \x", Ok(r"\\?\C:\work\space \x")),
+    (WORK, r"\\?\C:\work\nul", Ok(r"\\?\C:\work\nul")),
+    (WORK, r"\\?\C:\work\nul\x", Ok(r"\\?\C:\work\nul\x")),
+    (WORK, r"\\?\Volume{2}\x", Ok(r"\\?\Volume{2}\x")),
+    // Windows can't say whether it is the same file.
+    (WORK, r"Q:\x", Ok(r"\\?\Q:\x")),
+    // Plain names lead to such files too.
+    (WORK, "DOT~1", Ok(r"\\?\C:\work\dot.")),
+    (WORK, "to-dot", Ok(r"\\?\C:\work\dot.")),
+    // The file of a Unix socket, which Windows opens only as what it is.
+    (WORK, "socket", Ok(r"C:\work\socket")),
+    // Over 259 units once they are full names, though most of them are shorter as they are given.
+    (DEEP, "*", Ok(r"C:\*\*\*")),
+    (DEEP, "C:*", Ok(r"C:\*\*\*")),
+    (DEEP, "C:", Ok(r"C:\*\*")),
+    (DEEP_VERBATIM, "*", Ok(r"C:\*\*\*")),
+    (DEEP_DEVICE, "*", Ok(r"C:\*\*\*")),
+    (SHARE, r"\*\*", Ok(r"\\server\share\*\*")),
+    (SHARE, r"*\*\*", Ok(r"\\server\share\*\*\*")),
+    (DIR, "C:/*/./*/*/", Ok(r"C:\*\*\*")),
+    (DIR, "//?/C:/*/./*/*/", Ok(r"C:\*\*\*")),
+    (DIR, r"\\.\C:\*\*\*", Ok(r"C:\*\*\*")),
+    // Errors: no file, no name, no right, and a file that has no final path.
+    (DIR, "none.txt", Err(ENOENT)),
+    (DIR, r"none\a.txt", Err(ENOENT)),
+    (DIR, "", Err(ENOENT)),
+    (WORK, "closed", Err(EACCES)),
+    (DIR, "NUL", Err(EINVAL)),
+    (DIR, "/dev/null", Err(EINVAL)),
+    (DIR, r"R:\x", Err(EINVAL)),
+    (DIR, r"\\?\Volume{1}\x", Err(ENOENT)),
+];
+
+/// `canonicalize(name)`, given as `std` gives it: the bytes and a zero.
+fn ask(name: &str) -> Result<Vec<u8>, u16> {
+    let mut bytes = Vec::from(name.as_bytes());
+    bytes.push(0);
+    unsafe { canonicalize(bytes.as_ptr(), bytes.len()) }
+}
+
+/// Whether `name` gives `wanted`, and no handle stays open.
+fn passes(name: &str, wanted: Result<&str, u16>) -> bool {
+    let given = ask(name);
+    let same = match (&given, wanted) {
+        (Ok(path), Ok(wanted)) => path.as_slice() == wanted.as_bytes(),
+        (Err(errno), Err(wanted)) => *errno == wanted,
+        _ => false,
+    };
+    if !same {
+        match given {
+            Ok(path) => println!("{name:?} gives {:?}, not {wanted:?}", String::from_utf8(path)),
+            Err(errno) => println!("{name:?} gives the error {errno}, not {wanted:?}"),
+        }
+    }
+    if open_handles() != 0 {
+        println!("{name:?} leaves a handle open");
+        return false;
+    }
+    same
+}
+
+/// Whether `chdir(name)` answers `wanted`, and the working directory is `then` after it.
+fn enters(name: &str, wanted: isize, then: &str) -> bool {
+    let mut bytes = Vec::from(name.as_bytes());
+    bytes.push(0);
+    let given = unsafe { chdir(bytes.as_ptr(), bytes.len()) };
+    let now = String::from_utf8(working_directory().ok().unwrap()).unwrap();
+    if given != wanted || now != then {
+        println!("chdir({name:?}) gives {given}, and the working directory is {now:?}, not {wanted} and {then:?}");
+        return false;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let mut number: u8 = 0;
+    for (directory, name, wanted) in CHECKS.iter() {
+        number += 1;
+        let directory = long(directory);
+        if !enters(&directory, 0, &directory) {
+            return number;
+        }
+        let longer = match wanted {
+            Ok(path) => long(path),
+            Err(_) => String::new(),
+        };
+        let wanted = match wanted {
+            Ok(_) => Ok(longer.as_str()),
+            Err(errno) => Err(*errno),
+        };
+        if !passes(&long(name), wanted) {
+            return number;
+        }
+    }
+
+    // Long names, on a drive that has every name. They have no prefix either: over 260 units, over the first buffer of
+    // 512, and near the longest that Windows has. A folder in the middle that ends in a dot keeps it.
+    let folder = "d".repeat(99);
+    for count in [3, 9, 320] {
+        number += 1;
+        let mut long = String::from("L:");
+        for _ in 0..count {
+            long.push('\\');
+            long.push_str(&folder);
+        }
+        let odd = format!(r"\\?\{long}.\x");
+        if !passes(&long, Ok(long.as_str())) || !passes(&odd, Ok(odd.as_str())) {
+            return number;
+        }
+    }
+
+    // `chdir` takes the 258 units that Windows takes, and puts no `\\?\` in the working directory. The last two are no
+    // folder and too long, and change nothing.
+    let start = format!(r"L:\{folder}");
+    let most = format!(r"{start}\{}", "e".repeat(155));
+    let checks = [
+        (start.clone(), 0, start.clone()),
+        ("e".repeat(150), 0, format!(r"{start}\{}", "e".repeat(150))),
+        (format!("{start}/./{}/", "e".repeat(155)), 0, most.clone()),
+        (String::from(r"C:\data\in.txt"), -(ENOTDIR as isize), most.clone()),
+        (format!("{most}e"), -(ENAMETOOLONG as isize), most.clone()),
+    ];
+    for (name, wanted, then) in checks.iter() {
+        number += 1;
+        if !enters(name, *wanted, then) {
+            return number;
+        }
+    }
+    println!("canonicalize: {number} checks passed");
+    0
+}

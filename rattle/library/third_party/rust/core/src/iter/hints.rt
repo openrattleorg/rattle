@@ -5,17 +5,23 @@
 type Hint = (usize, Option<usize>);
 
 #[inline]
-pub(crate) fn exactly(count: usize) -> Hint {
+pub(crate) fn exactly(count: usize) -> Hint
+    ensures { result ≡ (count, Some count) }
+{
     (count, Some(count))
 }
 
 #[inline]
-pub(super) fn endless() -> Hint {
+pub(super) fn endless() -> Hint
+    ensures { result ≡ (2 ^ usize_bits - 1, None) }
+{
     (!0, None)
 }
 
 /// Of an iterator that is dropped once it has ended.
-pub(super) fn of_slot<I: Iterator>(slot: &Option<I>) -> Hint {
+pub(super) fn of_slot<I: Iterator>(slot: &Option<I>) -> Hint
+    ensures { specs.hints.Bounds (specs.hints.in_slot I-Iterator.has_left slot.now) result }
+{
     match slot {
         Some(iter) => I::size_hint(iter),
         None => exactly(0),
@@ -23,7 +29,9 @@ pub(super) fn of_slot<I: Iterator>(slot: &Option<I>) -> Hint {
 }
 
 #[inline]
-pub(super) fn sum(left: Hint, right: Hint) -> Hint {
+pub(super) fn sum(left: Hint, right: Hint) -> Hint
+    ensures { (m n : ℕ) → specs.hints.Within m left → specs.hints.Within n right → specs.hints.Within (m + n) result }
+{
     let upper = match (left.1, right.1) {
         (Some(one), Some(other)) => one.checked_add(other),
         _ => None,
@@ -32,7 +40,11 @@ pub(super) fn sum(left: Hint, right: Hint) -> Hint {
 }
 
 #[inline]
-pub(super) fn lesser(left: Hint, right: Hint) -> Hint {
+pub(super) fn lesser(left: Hint, right: Hint) -> Hint
+    ensures {
+        (m n : ℕ) → specs.hints.Within m left → specs.hints.Within n right → specs.hints.Within (min m n) result
+    }
+{
     let upper = match (left.1, right.1) {
         (Some(one), Some(other)) => Some(one.min(other)),
         (one, other) => one.or(other),
@@ -41,7 +53,9 @@ pub(super) fn lesser(left: Hint, right: Hint) -> Hint {
 }
 
 /// Of the items that are left by skipping `first` of them, and then `gap` after each.
-pub(super) fn thinned(hint: Hint, first: usize, gap: usize) -> Hint {
+pub(super) fn thinned(hint: Hint, first: usize, gap: usize) -> Hint
+    ensures { (n : ℕ) → specs.hints.Within n hint → specs.hints.Within (specs.hints.kept first gap n) result }
+{
     let upper = match hint.1 {
         Some(count) => Some(kept(count, first, gap)),
         None => None,
@@ -49,7 +63,9 @@ pub(super) fn thinned(hint: Hint, first: usize, gap: usize) -> Hint {
     (kept(hint.0, first, gap), upper)
 }
 
-fn kept(count: usize, first: usize, gap: usize) -> usize {
+fn kept(count: usize, first: usize, gap: usize) -> usize
+    ensures { result ≡ specs.hints.kept first gap count }
+{
     if count <= first {
         return 0;
     }

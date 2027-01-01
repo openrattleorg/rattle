@@ -1,0 +1,36 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The file of a Unix socket is there: Windows opens it for nobody (`ERROR_CANT_ACCESS_FILE`), and it still exists, has
+// a status and can be made read-only. A server that removes the file of its last run before it binds again relies on
+// that.
+#![dialect(Rust)]
+
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::{env, fs, io};
+
+fn main() -> io::Result<()> {
+    env::set_current_dir(env::args().nth(1).unwrap())?;
+    let path = Path::new("s.sock");
+    println!("before {} {:?}", path.exists(), path.try_exists().is_ok_and(|there| !there));
+    drop(UnixListener::bind(path)?);
+    println!("after {} {:?} {}", path.exists(), path.try_exists()?, path.is_file());
+    let status = fs::metadata(path)?;
+    println!("status {} {} {}", status.len(), status.is_dir(), status.permissions().readonly());
+    println!("again {:?}", UnixListener::bind(path).map(|_| ()).map_err(|error| error.kind()));
+
+    let mut permissions = status.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions.clone())?;
+    println!("read-only {}", fs::metadata(path)?.permissions().readonly());
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)?;
+
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    println!("removed {}", UnixListener::bind(path).is_ok());
+    println!("open {:?}", fs::File::open(path).map(|_| ()).map_err(|error| error.kind()));
+    Ok(())
+}

@@ -20,6 +20,7 @@ import re
 import sys
 
 PAIRS = {
+    "links": ("fs/links.rt", "fs/links.windows.rt"),
     "env": ("env.rt", "env.windows.rt"),
     "strings": ("env/strings.rt", "env/strings.windows.rt"),
     "lookup": ("net/lookup.rt", "net/lookup.windows.rt"),
@@ -31,6 +32,17 @@ PAIRS = {
 # What the interfaces of a pair may differ in: (pair, a line of the original, its line in the twin, the reason).
 # An empty twin line means the line is gone. Lines that are only comments are not part of an interface.
 INTERFACE_DIFFERENCES = {
+    "links": [
+        ("use crate::fs::system::{PATH_BYTES, USUAL_PATH_BYTES, start_of, to_string, to_unit};",
+         "use crate::fs::system::{to_string, to_unit};", "read_link has no buffer of its own"),
+        ("use crate::ffi::{OsString, RefOsStr};", "use crate::ffi::OsString;", "read_link makes its answer of a vector"),
+        ("use crate::os::fd::checked;", "", "read_link's answer is no count"),
+        ("", "use crate::os::windows::{dirs, files};", "read_link asks for the whole target, and canonicalize for the file's name"),
+        ("use crate::env;", "", "canonicalize no longer starts from the working directory"),
+        ("use crate::path::{PathBuf, RefPath};\nuse crate::vec::Vec;", "use crate::path::PathBuf;", "canonicalize no longer walks the path"),
+        ("const MAX_LINKS: u32 = 40;\nconst TOO_MANY_LINKS: i32 = 40;", "", "Windows counts the links"),
+        ("#[partial]\n#[never_panics]\nfn push_reversed(pending: &mut Vec<OsString>, path: RefPath<'_>)", "", "canonicalize no longer walks the path"),
+    ],
     "control": [
         ("use crate::fs::{AsPath, File, Metadata, OpenOptions, Permissions};",
          "use crate::fs::{AsPath, File, Metadata, OpenOptions, Permissions, metadata};", "copy asks the size of the target"),
@@ -53,10 +65,12 @@ INTERFACE_DIFFERENCES = {
         ("    pub const EXE_SUFFIX: &str = \"\";", "    pub const EXE_SUFFIX: &str = \".exe\";", "the constants of the target"),
         ("const NAMES_HAVE_SIGNS: bool = true;", "const NAMES_HAVE_SIGNS: bool = false;", "a name ends at the first `=` after its first byte"),
         ("", "use crate::os::windows::env::{environment, inputs};", "the twin reads `inputs::ensure` and compares names"),
+        ("", "pub(crate) use changes::since_start;", "`Command` makes the block of a child from it"),
         ("fn after_name(mut name: &[u8], mut entry: &'static [u8]) -> Option<&'static [u8]>", "fn after_name(name: &[u8], entry: &'static [u8]) -> Option<&'static [u8]>", "private; the twin does not walk `name` and `entry` away"),
     ],
     "lookup": [
-        ("", "use crate::os::windows::net::{names, resolve};", "the hosts file's place, and which names are `localhost`"),
+        ("", "use crate::os::windows::net::{names, resolve};", "the hosts file's place, which names are `localhost`, and the lookup"),
+        ("use crate::net::dns::Resolver;", "", "Windows looks up a name, and not the resolver"),
     ],
     "settings": [
         ("use crate::fs;", "", "of_system no longer reads /etc/resolv.conf"),
@@ -66,7 +80,7 @@ INTERFACE_DIFFERENCES = {
     "strings": [
         ("", "use crate::os::windows::env::buffers::next_size;", "temp_dir's buffer grows by `next_size`, which ends"),
         ("", "use crate::os::windows::kernel32::GetTempPathW;", "temp_dir calls GetTempPathW"),
-        ("", "use crate::os::windows::wide::from_wide_lossy;", "temp_dir turns UTF-16 into UTF-8"),
+        ("", "use crate::os::windows::wide::from_wide;", "temp_dir turns UTF-16 into UTF-8"),
         ("use crate::fs;", "", "home_dir no longer reads /etc/passwd"),
         ("use crate::os::linux;", "", "home_dir no longer asks getuid"),
         ("#[partial]", "", "listed_home is gone with /etc/passwd"),
@@ -75,6 +89,9 @@ INTERFACE_DIFFERENCES = {
         ("    rest: Option<&'a [u8]>,", "    rest: &'a [u8],\n    owes: bool,", "private fields of SplitPaths: a list with an empty piece is not the same as an ended one"),
         ("    ghost SplitPaths = { λ rest. specs.env.bytes_of rest };",
          "    ghost SplitPaths = { λ rest owes. specs.env.bytes_of (Some rest) };", "the model of the private fields"),
+        ("    ghost next_gives = { specs.iter.Lifted (specs.env.SplitsPaths λ it. it.bytes) };\n"
+         "    ghost remaining = { specs.env.splitting_paths λ it. it.bytes };", "",
+         "the clauses say that a colon splits a list of paths, which is false on Windows"),
     ],
 }
 KEYWORD = re.compile(r"^\s*(pub\s+)?(const\s+)?(unsafe\s+)?(extern\s+\"[^\"]*\"\s+)?fn\b")

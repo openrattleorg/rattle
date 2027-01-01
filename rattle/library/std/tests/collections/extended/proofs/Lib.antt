@@ -1,0 +1,77 @@
+-- Copyright 2026 The Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.alloc.specs.Lemmas.Collecting {𝓁} use with_iterators
+from Rattle.alloc.specs.Lists use KeepsFront
+from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total
+from Rattle.core.specs.Lemmas.Traits.Draining use from_first
+from Rattle.core.specs.Lemmas.Traits.Hash use default_hasher
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.extended.crate.needs use joined-returns-goal, spelled-returns-goal
+use Rattle.extended.crate.needs as needs
+from Rattle.std.specs.Lemmas.Extending use adds_texts, hash_map_extended, hash_set_extended, map_extended, set_extended, texts_of_characters
+
+from native.List use length, take, take_left
+from std.List use List, Perm, [], append_assoc, map, ◌++◌, ◌∷◌
+use std.List.Perm
+from std.Path use subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_iterators)
+
+front : {old middle new : List ℕ} → KeepsFront old middle → KeepsFront middle new
+    → take (length old) new ≡ old
+front {old} (xs, first) (ys, second) =
+    grind only (first, second, append_assoc old xs ys, take_left old (xs ++ ys))
+
+pub vector_front-returns : needs.vector_front-returns-goal {𝓁}
+vector_front-returns it = front it.extend.ensures.value it.extend-2.ensures.value
+
+pub queue_front-returns : needs.queue_front-returns-goal {𝓁}
+queue_front-returns it = front it.extend.ensures.value it.extend-2.ensures.value
+
+pub list_front-returns : needs.list_front-returns-goal {𝓁}
+list_front-returns it = front it.extend.ensures.value it.extend-2.ensures.value
+
+pub heap_contents-returns : needs.heap_contents-returns-goal {𝓁}
+heap_contents-returns it =
+    let (xs, first) = it.extend.ensures.value in
+    let (ys, second) = it.extend-2.ensures.value in
+    (xs ++ ys, subst (Perm _) (append_assoc it.args.heap.old xs ys)
+      (Perm.trans second (Perm.append_right ys first)))
+
+pub spelled-returns : spelled-returns-goal {𝓁}
+spelled-returns known = grind (with_iterators, adds_texts encode, texts_of_characters)
+
+pub joined-returns : joined-returns-goal {𝓁}
+joined-returns known = grind (with_iterators, adds_texts λ (word : List ℕ). word)
+
+pub repriced-returns : needs.repriced-returns-goal {𝓁}
+repriced-returns known =
+    let (_, is_made, (xs, drains, adds)) = known.extend.ensures.adds in
+    let found = map_extended nat_total 1 known.args.prices.old _ known.borrow-extend.new adds in
+    let is_all : map (λ it. it) xs ≡ (1, 5) ∷ (2, 9) ∷ (1, 7) ∷ [] = sym (from_first (λ it. it) _ xs drains).0 ∙ is_made in
+    grind_qf only (rw is_all at found, known.get.ensures.value, known.copied.ensures.value)
+
+pub hashed_prices-returns : needs.hashed_prices-returns-goal {𝓁}
+hashed_prices-returns known =
+    let (_, is_made, start, _, (xs, drains, adds)) = known.extend.ensures.adds in
+    let found = hash_map_extended _ _ default_hasher 1 start _ known.borrow-extend.new adds in
+    let is_all : map (λ it. it) xs ≡ (1, 5) ∷ (2, 9) ∷ (1, 7) ∷ [] = sym (from_first (λ it. it) _ xs drains).0 ∙ is_made in
+    grind_qf only (rw is_all at found, known.get.ensures.value default_hasher, known.copied.ensures.value)
+
+pub invited-returns : needs.invited-returns-goal {𝓁}
+invited-returns known =
+    let (_, is_made, (xs, drains, adds)) = known.extend.ensures.adds in
+    let found = set_extended nat_total 3 known.args.guests.old _ known.borrow-extend.new adds in
+    let is_all : map (λ it. it) xs ≡ 3 ∷ 1 ∷ [] = sym (from_first (λ it. it) _ xs drains).0 ∙ is_made in
+    grind_qf only (rw is_all at found, known.contains.ensures.value)
+
+pub hashed_guests-returns : needs.hashed_guests-returns-goal {𝓁}
+hashed_guests-returns known =
+    let (_, is_made, start, _, (xs, drains, adds)) = known.extend.ensures.adds in
+    let found = hash_set_extended _ _ default_hasher 3 start _ known.borrow-extend.new adds in
+    let is_all : map (λ it. it) xs ≡ 3 ∷ 1 ∷ [] = sym (from_first (λ it. it) _ xs drains).0 ∙ is_made in
+    grind_qf only (rw is_all at found, known.contains.ensures.value default_hasher)

@@ -12,7 +12,7 @@ use crate::error::Error;
 use crate::ffi::{AsOsStr, IntoOsStr, OsString, RefOsStr};
 use crate::os::windows::env::buffers::next_size;
 use crate::os::windows::kernel32::GetTempPathW;
-use crate::os::windows::wide::from_wide_lossy;
+use crate::os::windows::wide::from_wide;
 use crate::fmt::{self, Debug, Display, Formatter};
 use crate::path::{PathBuf, split_at_first};
 use crate::string::String;
@@ -37,6 +37,7 @@ impl Iterator for ArgsOs {
 
     ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
     ghost remaining = { specs.remaining.from_first λ it. it };
+    ghost has_left = { λ it. specs.hints.exactly (length it) };
 
     fn next(&mut self) -> Option<OsString> {
         Some(owned(self.0.next_bytes()?))
@@ -213,7 +214,7 @@ pub fn temp_dir() -> PathBuf {
         }
         if length < size {
             buffer.truncate(length);
-            return PathBuf::from(owned(from_wide_lossy(buffer.as_slice()).as_slice()));
+            return PathBuf::from(owned(from_wide(buffer.as_slice()).as_slice()));
         }
         // Too small: `length` is the size that it needs, with the zero (measured: a path of 250 characters and a buffer
         // of 100 gives 252, the path, its backslash and the zero). Rust loops without an end here and panics only if
@@ -257,16 +258,15 @@ pub struct SplitPaths<'a> {
 
 impl<'a> Model for SplitPaths<'a> {
     ghost Value = { Option (List ℕ) };
-    // `owes` is not in the model: the clauses are Linux's (a colon splits), and nothing proves them for Windows.
+    // `owes` is not in the model, and no clause says what `next` gives.
     ghost SplitPaths = { λ rest owes. specs.env.bytes_of (Some rest) };
 }
 
 impl Iterator for SplitPaths<'_> {
     type Item = PathBuf;
 
-    ghost next_gives = { specs.iter.Lifted (specs.env.SplitsPaths λ it. it.bytes) };
-    ghost remaining = { specs.env.splitting_paths λ it. it.bytes };
-
+    // `next_gives` and `remaining` of `strings.rt` are not here: they say that a colon splits the list, which is false
+    // on Windows. Nothing would prove clauses about semicolons and quotes, so there are none.
     fn next(&mut self) -> Option<PathBuf> {
         let owed = self.owes;
         self.owes = false;

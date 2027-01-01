@@ -1,0 +1,62 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! System calls that only a build with no theorem may make.
+//!
+//! `calls.rt` lists the calls that the theorem covers, and the proofs check it against the logic's `allowed`.
+//! A call here is in no proof: the model of x86 and Linux does not say what it does to the program, so nothing
+//! says that the program's claims survive it. A build with `--unproved` links these routines, and a build with a
+//! theorem has none, so a program that reaches one fails to link there, with a message that names the call.
+
+use crate::{Calls, system_call};
+use base::ItemId;
+use object::{Definition, Object};
+
+/// Each has a name, a number, and a bit for each argument that is a `u32`, as in `CALLS`.
+///
+/// The first three start another program and wait for it. Most of the others can take memory away from this one, end it
+/// from outside or change what a signal does to it. The theorem covers none of these uses. Of `rt_sigprocmask`, it has
+/// only the use that blocks signals, as `rt_sigprocmask_block`. `fork` returns twice, and `execve` replaces the program,
+/// so the theorem's idea of one process that runs one program is false for any program that calls them.
+/// `std::process` is the only user of those two.
+///
+/// `exit_group_at_once` has the number of `exit_group`, which the theorem covers, and is for a child of `fork`. A
+/// program that links C has C's `exit` in place of the routine of `exit_group`, and keeps this one.
+pub const UNPROVED_CALLS: &[(&str, u16, u8)] = &[
+    ("fork", 57, 0),
+    ("execve", 59, 0),
+    ("wait4", 61, 5),
+    ("mmap", 9, 28),
+    ("mprotect", 10, 4),
+    ("munmap", 11, 0),
+    ("rt_sigaction", 13, 1),
+    ("rt_sigprocmask", 14, 1),
+    ("ioctl_tiocgpgrp", 16, 3),
+    ("madvise", 28, 4),
+    ("kill", 62, 3),
+    ("sysinfo", 99, 0),
+    ("prctl", 157, 1),
+    ("tgkill", 234, 7),
+    ("exit_group_at_once", 231, 0),
+];
+
+/// The routines of the calls in `wanted`.
+pub fn unproved_routines(wanted: &Calls) -> Object {
+    let mut definitions: Vec<Definition> = Vec::new();
+    for call in UNPROVED_CALLS {
+        if wanted.has(ItemId::root(call.0)) {
+            definitions.push(system_call(call.0, call.1, call.2));
+        }
+    }
+    Object::new(definitions, Vec::new())
+}
+
+/// The name of the call whose routine has this id, if it is one of these.
+pub fn unproved_call_named(id: u64) -> Option<&'static str> {
+    for call in UNPROVED_CALLS {
+        if ItemId::root(call.0).to_bits() == id {
+            return Some(call.0);
+        }
+    }
+    None
+}

@@ -1,0 +1,79 @@
+-- Copyright 2026 The Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `size_hint` promises: bounds on how many items are left. An iterator may not know that number, or know only
+-- which numbers it can be. So it is a predicate, or none if nothing is known.
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use encode_all
+from Rattle.core.specs.Traits.Iterator use Peeking
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Within : (left : ℕ) → ℕ × Option ℕ → Type 0
+Within left hint = hint.0 ≤ left × elim hint.1 [ some most ↦ left ≤ most | none ↦ Unit {0} ]
+
+abbrev pub AreBounds : (has : ℕ → Type 0) → ℕ × Option ℕ → Type 0
+AreBounds has hint = (left : ℕ) → has left → Within left hint
+
+abbrev pub Bounds : Option (ℕ → Type 0) → ℕ × Option ℕ → Type 0
+Bounds known hint = elim known [ some has ↦ AreBounds has hint | none ↦ Unit {0} ]
+
+abbrev pub exactly : ℕ → Option (ℕ → Type 0)
+exactly count = some λ left. left ≡ count
+
+-- An adapter drops its source when that ends, and has nothing left then.
+abbrev pub in_slot : {S : Type 0} (has_left : S → Option (ℕ → Type 0)) → Option S → Option (ℕ → Type 0)
+in_slot has_left slot = elim slot [ some source ↦ has_left source | none ↦ exactly 0 ]
+
+-- ---- From what a source has left to what its adapter has
+
+abbrev pub mapped : (function : ℕ → ℕ) → Option (ℕ → Type 0) → Option (ℕ → Type 0)
+mapped function known = elim known [
+  | some has ↦ some λ left. (all : ℕ) × has all × (left ≡ function all)
+  | none ↦ none
+]
+
+-- It passes over some items of its source, and nothing says how many.
+abbrev pub at_most : Option (ℕ → Type 0) → Option (ℕ → Type 0)
+at_most known = elim known [ some has ↦ some λ left. (all : ℕ) × has all × left ≤ all | none ↦ none ]
+
+abbrev pub joined : (function : ℕ → ℕ → ℕ) (one other : Option (ℕ → Type 0)) → Option (ℕ → Type 0)
+joined function one other = elim one [
+  | some first ↦ elim other [
+    | some second ↦ some λ left. (m n : ℕ) × first m × second n × (left ≡ function m n)
+    | none ↦ none
+    ]
+  | none ↦ none
+]
+
+-- What is left of `count` items after `first` are skipped, and then `gap` after each.
+abbrev pub kept : (first gap count : ℕ) → ℕ
+kept first gap count = cond (leb count first) 0 ((count - first - 1) / (gap + 1) + 1)
+
+-- An item was peeked at, and is left beside the source's. If `None` was, nothing is.
+abbrev pub peeked_left : {S A : Type 0} (has_left : S → Option (ℕ → Type 0)) → Peeking S A → Option (ℕ → Type 0)
+peeked_left has_left it = elim it.peeked [
+  | none ↦ has_left it.source
+  | some none ↦ exactly 0
+  | some (some _) ↦ mapped (λ all. all + 1) (has_left it.source)
+]
+
+-- A text in UTF-8, with this many characters.
+abbrev pub HasCharacters : (text : List ℕ) (left : ℕ) → Type 0
+HasCharacters text left = (characters : List ℕ) × (text ≡ encode_all characters) × (left ≡ length characters)
+
+mod _ {T : Type 0} (rises : (far value : T) (count : ℕ) (last : T) → Type 0) (is_before : T → T → Bool → Type 0) where
+  -- No jump from `start` that stops at `end` is longer than `left`, and one that gets there is as long.
+  abbrev pub Between : (start end : T) (left : ℕ) → Type 0
+  Between start end left =
+      (count : ℕ) (last : T) → rises end start count last → count ≤ left × (is_before last end false → left ≡ count)
+
+  -- An inclusive range has one item more, unless it is exhausted or its ends are in the wrong order.
+  abbrev pub Through : (start end : T) (is_exhausted : Bool) (left : ℕ) → Type 0
+  Through start end is_exhausted left = cond is_exhausted (left ≡ 0)
+    ((is_before end start true → left ≡ 0)
+      × (is_before end start false → (between : ℕ) × Between start end between × (left ≡ between + 1)))

@@ -7,11 +7,15 @@
 //!
 //! The table follows Rust's `decode_error_kind` for Windows where that has a kind, and Microsoft's words for the
 //! code where it does not ("System Error Codes", `win32/debug/system-error-codes--0-499-` and the pages after it).
+//! Three codes differ from Rust. `ERROR_OPERATION_ABORTED` is `ECANCELED`, since nothing ran out of time.
+//! `ERROR_INVALID_NAME` and `ERROR_BAD_PATHNAME` are `EINVAL`, since the only number of Linux that has Rust's kind for
+//! them, `ENAMETOOLONG`, says that a name is too long.
+//!
 //! A code that is not here is `EIO` (5). The numbers of the `E` constants are Linux's (`asm-generic/errno-base.h`
 //! and `errno.h`), and `check.py` in `windows-sdk/` compares them with a Linux host's. It also compares each code of the
 //! table with the number of the name that the comment above its arm gives, in the Windows SDK's `winerror.h`.
-//! Winsock's codes (10000 and up, `WSAE...`, from `WSAGetLastError`) are in the same table, since they do not clash
-//! with Win32's (below 10000). Each has the page of Microsoft's list of them:
+//! Winsock's codes (`WSAE...`, 10004 to 10112, from `WSAGetLastError`) are in the same table, since they are numbers
+//! that Win32 leaves to them. Microsoft's list of them has a page of its own:
 //! `win32/winsock/windows-sockets-error-codes-2`.
 
 use crate::os::windows::kernel32::GetLastError;
@@ -38,9 +42,11 @@ pub const EFBIG: u16 = 27;
 pub const ENOSPC: u16 = 28;
 pub const ESPIPE: u16 = 29;
 pub const EROFS: u16 = 30;
+pub const EMLINK: u16 = 31;
 pub const EPIPE: u16 = 32;
 pub const EDOM: u16 = 33;
 pub const ERANGE: u16 = 34;
+pub const EDEADLK: u16 = 35;
 pub const ENAMETOOLONG: u16 = 36;
 pub const ENOSYS: u16 = 38;
 pub const ENOTEMPTY: u16 = 39;
@@ -71,6 +77,7 @@ pub const EHOSTDOWN: u16 = 112;
 pub const EHOSTUNREACH: u16 = 113;
 pub const EALREADY: u16 = 114;
 pub const EINPROGRESS: u16 = 115;
+pub const EDQUOT: u16 = 122;
 pub const ECANCELED: u16 = 125;
 
 /// The Linux errno for a Win32 or Winsock error code. Above each arm, the names in `winerror.h` and `winsock2.h` of its
@@ -120,13 +127,18 @@ pub fn errno_of(code: u32) -> u16 {
         132 => ESPIPE,
         // ERROR_CALL_NOT_IMPLEMENTED
         120 => ENOSYS,
-        // ERROR_SEM_TIMEOUT, ERROR_TIMEOUT
-        121 | 1460 => ETIMEDOUT,
-        // What `DuplicateHandle`, `CreateFileW` and `CreatePipe` answer when the process has all the handles that
-        // Windows gives one (about 16.7 million; measured on Windows Server 2025). Linux's word for that is `EMFILE`,
-        // which `std`'s callers (`try_clone_to_owned`, `File::open`, `pipe`) already expect. The code also names other
-        // shortages of the system's own resources, but a program meets it in this one.
-        // ERROR_NO_SYSTEM_RESOURCES
+        // ERROR_SEM_TIMEOUT, WAIT_TIMEOUT, ERROR_DRIVER_CANCEL_TIMEOUT, ERROR_SERVICE_REQUEST_TIMEOUT,
+        // ERROR_COUNTER_TIMEOUT, ERROR_TIMEOUT
+        121 | 258 | 594 | 1053 | 1121 | 1460 => ETIMEDOUT,
+        // ERROR_RESOURCE_CALL_TIMED_OUT, ERROR_CTX_MODEM_RESPONSE_TIMEOUT, ERROR_CTX_CLIENT_QUERY_TIMEOUT,
+        // FRS_ERR_SYSVOL_POPULATE_TIMEOUT, ERROR_DS_TIMELIMIT_EXCEEDED, DNS_ERROR_RECORD_TIMED_OUT
+        5910 | 7012 | 7040 | 8014 | 8226 | 9705 => ETIMEDOUT,
+        // ERROR_IPSEC_IKE_TIMED_OUT, ERROR_RUNLEVEL_SWITCH_TIMEOUT, ERROR_RUNLEVEL_SWITCH_AGENT_TIMEOUT
+        13805 | 15402 | 15403 => ETIMEDOUT,
+        // ERROR_NO_SYSTEM_RESOURCES: what `DuplicateHandle`, `CreateFileW` and `CreatePipe` answer when the process has
+        // all the handles that Windows gives one (about 16.7 million; measured on Windows Server 2025). Linux's word for
+        // that is `EMFILE`, which `std`'s callers (`try_clone_to_owned`, `File::open`, `pipe`) already expect. The code
+        // also names other shortages of the system's own resources, but a program meets it in this one.
         1450 => EMFILE,
         // ERROR_INSUFFICIENT_BUFFER, ERROR_ARITHMETIC_OVERFLOW
         122 | 534 => ERANGE,
@@ -148,6 +160,12 @@ pub fn errno_of(code: u32) -> u16 {
         681 | 1921 => ELOOP,
         // ERROR_OPERATION_ABORTED
         995 => ECANCELED,
+        // ERROR_POSSIBLE_DEADLOCK
+        1131 => EDEADLK,
+        // ERROR_TOO_MANY_LINKS
+        1142 => EMLINK,
+        // ERROR_DISK_QUOTA_EXCEEDED
+        1295 => EDQUOT,
         // ERROR_IO_PENDING
         997 => EINPROGRESS,
         // ERROR_NETWORK_UNREACHABLE
@@ -224,6 +242,8 @@ pub fn errno_of(code: u32) -> u16 {
         10064 => EHOSTDOWN,
         // WSAEHOSTUNREACH
         10065 => EHOSTUNREACH,
+        // WSAEDQUOT
+        10069 => EDQUOT,
         _ => EIO,
     }
 }

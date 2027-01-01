@@ -40,18 +40,17 @@
 use crate::os::windows::consts::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_TYPE_CHAR, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FileBasicInfo as BASIC_CLASS, FileStandardInfo as STANDARD_CLASS,
-    OPEN_EXISTING,
 };
 use crate::os::windows::error::{EACCES, EFAULT, EINVAL, ENOENT, errno_of};
-use crate::os::windows::handle::is_invalid;
 use crate::os::windows::kernel32::{
-    CloseHandle, CreateFileW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetLastError,
+    CloseHandle, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetLastError,
 };
 use crate::os::windows::types::{
     ByHandleFileInformation, FileBasicInfo, FileStandardInfo, FileTime, Handle,
 };
 
 use crate::os::windows::paths::{AT_FDCWD, c_string, confirm, resolve};
+use super::names::open_name;
 use super::query::{base_of, handle_for, open_socket, reopen, tag_of};
 use crate::os::windows::net;
 use super::status::{
@@ -171,7 +170,8 @@ fn read_status(handle: Handle) -> Result<Status, u16> {
 }
 
 /// The status of what `path` names (`size` bytes, ending with its zero), looked up from `directory`. With
-/// `AT_EMPTY_PATH` and an empty path it is `directory` itself. Without `AT_SYMLINK_NOFOLLOW` a link is followed.
+/// `AT_EMPTY_PATH` and an empty path it is `directory` itself. Without `AT_SYMLINK_NOFOLLOW` a link is followed. The
+/// file of a Unix socket, which nobody can open, has a status too (`open_name`): a file of 0 bytes.
 #[partial]
 #[unconfined]
 fn status_at(directory: u32, path: *const u8, size: usize, flags: u32, allowed: u32) -> Result<Status, u16> {
@@ -196,11 +196,7 @@ fn status_at(directory: u32, path: *const u8, size: usize, flags: u32, allowed: 
     // Only the attributes are wanted: `FILE_READ_ATTRIBUTES` does not conflict with any sharing mode (the page of
     // `CreateFileW`).
     let attributes = FILE_FLAG_BACKUP_SEMANTICS | reparse;
-    let handle =
-        unsafe { CreateFileW(name.as_ptr(), FILE_READ_ATTRIBUTES, 7, 0 as *mut u8, OPEN_EXISTING, attributes, 0) };
-    if is_invalid(handle) {
-        return Err(errno_of(unsafe { GetLastError() }));
-    }
+    let handle = open_name(name, FILE_READ_ATTRIBUTES, attributes)?;
     // The file has to be where the directory descriptor puts it (`paths.rt`): else the handle is closed, `ENOENT`.
     let handle = confirm(&target, handle)?;
     let answer = status_of(handle);

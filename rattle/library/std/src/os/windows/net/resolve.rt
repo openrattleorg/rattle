@@ -1,8 +1,15 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the Windows twins of `net/lookup.rt` and `net/dns/settings.rt` ask of Windows: the machine's name servers and
-//! DNS suffixes, and the place of the hosts file. The reading of the answer is `names.rt` (which Linux runs in a test).
+//! What the Windows twins of `net/lookup.rt` and `net/dns/settings.rt` ask of Windows: the addresses of a name, the
+//! machine's name servers and DNS suffixes, and the place of the hosts file. The reading of the answer is `names.rt`
+//! (which Linux runs in a test).
+//!
+//! **A name: `GetAddrInfoW`** (win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfow), which Rust's `std` asks too. It knows what
+//! no name server does: this machine's own name, the names of the home network (`printer.local` by mDNS, others by
+//! LLMNR and NetBIOS), and which server to ask for which name (the policies that a VPN sets). It asks for IPv6
+//! addresses only if the machine has one. An unknown name without a dot takes about 3 seconds, since the whole network
+//! is asked.
 //!
 //! **Name servers: `GetAdaptersAddresses`** (win32/api/iphlpapi/nf-iphlpapi-getadaptersaddresses), not
 //! `GetNetworkParams` (win32/api/iphlpapi/nf-iphlpapi-getnetworkparams). `GetNetworkParams` gives one list for the
@@ -15,24 +22,127 @@
 //! says that it can change between two calls (an adapter appears), so the call is made at most `TRIES` (3) times, each
 //! time with the size that was asked for, and never above `MOST_BYTES` (4 MiB). Any other answer (`ERROR_NO_DATA`, no
 //! network) is a list with nothing in it. Not asked for: Windows' per-name policies (NRPT), DNS over HTTPS, the primary
-//! DNS suffix of the machine (only each adapter's own).
+//! DNS suffix of the machine (only each adapter's own). `ToSocketAddrs` does not go by this list, but
+//! `Resolver::of_system`, which a program can use to ask a name server itself.
 //!
 //! **The hosts file** is `drivers\etc\hosts` under the system directory that `GetSystemDirectoryW`
 //! (win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw) gives, not what an environment variable says, since a
 //! program's caller may set `SystemRoot` to anything. (The registry's `DataBasePath` can move the file; it is not
 //! read.)
 
-use super::names::{Found, Server, read_adapters};
+use super::names::{Found, Server, ends_in_number, has_empty_part, read_adapters};
+use super::start::start;
+use crate::io::{self, Error, message};
 use crate::os::windows::consts::{
-    AF_UNSPEC, ERROR_BUFFER_OVERFLOW, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
-    GAA_FLAG_SKIP_UNICAST,
+    AF_INET, AF_INET6, AF_UNSPEC, AI_NUMERICHOST, ERROR_BUFFER_OVERFLOW, GAA_FLAG_SKIP_ANYCAST,
+    GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, SOCK_STREAM, WSAHOST_NOT_FOUND,
+    WSANO_DATA, WSATRY_AGAIN,
 };
+use crate::os::windows::error::errno_of;
 use crate::os::windows::iphlpapi::GetAdaptersAddresses;
 use crate::os::windows::kernel32::GetSystemDirectoryW;
-use crate::os::windows::wide::from_wide_lossy;
+use crate::os::windows::types::{AddrInfo, SockAddrIn, SockAddrIn6};
+use crate::os::windows::wide::{from_wide, to_wide};
+use crate::os::windows::ws2_32::{FreeAddrInfoW, GetAddrInfoW};
 use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use crate::string::String;
 use crate::vec::Vec;
+
+/// The addresses that Windows finds for `host`, in the order in which it says to try them, with `port`.
+///
+/// Some texts mean something other than a name to it. They are unknown names here, as on Linux: those that mean this
+/// machine (`names::has_empty_part`), and those that it reads as an address, though `IpAddr` did not.
+/// `names::ends_in_number` knows the old ways to write an IPv4 address. Whether there is another way (`fe80::1%5`, say)
+/// Windows says itself: with `AI_NUMERICHOST` it takes addresses only, and asks nobody.
+#[partial]
+#[unconfined]
+pub fn addresses_of(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if has_empty_part(host.as_bytes()) || ends_in_number(host.as_bytes()) {
+        return Err(unknown());
+    }
+    if let Err(errno) = start() {
+        return Err(Error::from_raw_os_error(errno as i32));
+    }
+    let name = match to_wide(host.as_bytes()) {
+        Ok(name) => name,
+        Err(errno) => return Err(Error::from_raw_os_error(errno as i32)),
+    };
+    if let Ok(list) = unsafe { ask(name.as_slice(), AI_NUMERICHOST) } {
+        unsafe { FreeAddrInfoW(list) };
+        return Err(unknown());
+    }
+    let list = match unsafe { ask(name.as_slice(), 0) } {
+        Ok(list) => list,
+        Err(code) => return Err(match code {
+            WSAHOST_NOT_FOUND | WSANO_DATA => unknown(),
+            WSATRY_AGAIN => Error::with_message(message!(
+                Uncategorized,
+                "failed to lookup address information: no name server answered"
+            )),
+            other => Error::from_raw_os_error(errno_of(other as u32) as i32),
+        }),
+    };
+    let mut found = Vec::new();
+    let mut node = list;
+    while !node.is_null() {
+        let entry = unsafe { *node };
+        if let Some(address) = unsafe { address_of(&entry, port) } {
+            found.push(address);
+        }
+        node = entry.next;
+    }
+    unsafe { FreeAddrInfoW(list) };
+    if found.is_empty() {
+        return Err(unknown());
+    }
+    Ok(found)
+}
+
+/// `GetAddrInfoW` for `name`, which ends with a zero: the list, which the caller frees, or the error's code.
+#[partial]
+#[unconfined]
+unsafe fn ask(name: &[u16], flags: i32) -> Result<*mut AddrInfo, i32> {
+    // One entry for each address, not one for each kind of socket.
+    let hints = AddrInfo {
+        flags,
+        family: AF_UNSPEC,
+        kind: SOCK_STREAM,
+        protocol: 0,
+        address_length: 0,
+        canonical_name: core::ptr::null_mut(),
+        address: core::ptr::null_mut(),
+        next: core::ptr::null_mut(),
+    };
+    let mut list: *mut AddrInfo = core::ptr::null_mut();
+    let code = unsafe {
+        GetAddrInfoW(name.as_ptr(), core::ptr::null(), &hints as *const AddrInfo, &mut list as *mut *mut AddrInfo)
+    };
+    if code == 0 { Ok(list) } else { Err(code) }
+}
+
+/// The error for a name that no address belongs to.
+fn unknown() -> Error {
+    Error::with_message(message!(Uncategorized, "failed to lookup address information: the name isn't known"))
+}
+
+/// The address of one entry, or `None` if it is of another family. A link-local IPv6 address keeps its scope.
+#[partial]
+#[unconfined]
+unsafe fn address_of(entry: &AddrInfo, port: u16) -> Option<SocketAddr> {
+    if entry.address.is_null() {
+        return None;
+    }
+    if entry.family == AF_INET && entry.address_length >= core::mem::size_of::<SockAddrIn>() {
+        let from = unsafe { *(entry.address as *const SockAddrIn) };
+        let bytes = from.address.to_le_bytes();
+        return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(bytes)), port));
+    }
+    if entry.family == AF_INET6 && entry.address_length >= core::mem::size_of::<SockAddrIn6>() {
+        let from = unsafe { *(entry.address as *const SockAddrIn6) };
+        return Some(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(from.address), port, 0, from.scope_id)));
+    }
+    None
+}
 
 /// The buffer of the first call, 16 KB: the page recommends 15 KB.
 pub const FIRST_BYTES: usize = 16384;
@@ -112,7 +222,7 @@ pub fn hosts_path_with(first_units: usize) -> Option<String> {
         }
         // A result below the size is the length without the zero; otherwise it is the size that is needed, with it.
         if got < units.len() {
-            let mut text = from_wide_lossy(&units[..got]);
+            let mut text = from_wide(&units[..got]);
             while text.last() == Some(&b'\\') {
                 text.pop();
             }

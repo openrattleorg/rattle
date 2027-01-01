@@ -57,9 +57,11 @@ pub trait CountedStep: Step {
         ensures { steps_between_gives start end result };
 }
 
-fn hint_between<T: Step>(start: T, end: T) -> (usize, Option<usize>) {
+fn hint_between<T: Step>(start: T, end: T) -> (usize, Option<usize>)
+    ensures { specs.hints.AreBounds (specs.hints.Between T-Step.rises T-Step.is_before_gives start end) result }
+{
     let (reached, count) = T::forward(start, end, !0);
-    if T::is_before(reached, end) { hints::endless() } else { hints::exactly(count) }
+    if count == !0 && T::is_before(reached, end) { hints::endless() } else { hints::exactly(count) }
 }
 
 fn has_none<T: Step>(range: &RangeInclusive<T>) -> bool
@@ -84,6 +86,7 @@ impl<T: Step> Iterator for Range<T> {
     ghost remaining = {
         specs.remaining.counting_up T-Step.distance (λ it. it.start) (λ it. it.end)
     };
+    ghost has_left = { λ it. Some (specs.hints.Between T-Step.rises T-Step.is_before_gives it.start it.end) };
 
     fn next(&mut self) -> Option<T> {
         let value = self.start;
@@ -166,6 +169,9 @@ impl<T: Step> Iterator for RangeInclusive<T> {
     ghost remaining = {
         specs.remaining.counting_through T-Step.distance
             (λ it. it.start) (λ it. it.end) (λ it. it.is_exhausted)
+    };
+    ghost has_left = {
+        λ it. Some (specs.hints.Through T-Step.rises T-Step.is_before_gives it.start it.end it.is_exhausted)
     };
 
     #[inline]

@@ -4,8 +4,10 @@
 //! What the other parts of `files` ask of a descriptor: its handle, and what kind of file it is.
 
 use crate::os::windows::consts::{
-    ERROR_ACCESS_DENIED, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN,
-    FileAttributeTagInfo as CLASS, OPEN_EXISTING, SOL_SOCKET, SO_TYPE,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_TYPE_DISK,
+    FILE_TYPE_UNKNOWN, FileAttributeTagInfo as CLASS,
+    FileBasicInfo as BASIC_CLASS, OPEN_EXISTING, SOL_SOCKET, SO_TYPE,
 };
 use crate::os::windows::error::{EBADF, EINVAL, ENOENT, ENOTDIR, errno_of};
 use crate::os::windows::handle::{handle_of, is_invalid};
@@ -16,7 +18,7 @@ use crate::os::windows::kernel32::{
     ReOpenFile,
 };
 use crate::os::windows::paths::{AT_FDCWD, final_path_of};
-use crate::os::windows::types::{ByHandleFileInformation, FileAttributeTagInfo, FileTime, Handle};
+use crate::os::windows::types::{ByHandleFileInformation, FileAttributeTagInfo, FileBasicInfo, FileTime, Handle};
 
 /// The handle of a directory descriptor for `paths::resolve`: `None` for `AT_FDCWD`, else the handle that `file` stands
 /// for, or `EBADF`. A socket is a descriptor that is not a directory: `ENOTDIR`, as Linux has it for a name looked up
@@ -93,18 +95,39 @@ pub fn handle_for(file: u32) -> Result<Handle, u16> {
     Ok(handle)
 }
 
+/// Whether `GetFileInformationByHandleEx` failed with the answer of a file system that does not know the class of
+/// information: `ERROR_INVALID_PARAMETER` (measured for the folder of the named pipes), and `ERROR_INVALID_FUNCTION`
+/// and `ERROR_NOT_SUPPORTED`, which drivers give for a request that they do not have. Some network and virtual drives
+/// do not know the newer classes.
+pub fn is_unknown_class(code: u32) -> bool {
+    code == ERROR_INVALID_PARAMETER || code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED
+}
+
 /// The attributes and the reparse tag of the file that `handle` is open on.
 #[partial]
 #[unconfined]
-pub(super) fn tag_of(handle: Handle) -> Result<FileAttributeTagInfo, u16> {
+pub fn tag_of(handle: Handle) -> Result<FileAttributeTagInfo, u16> {
     let mut tag = FileAttributeTagInfo { attributes: 0, reparse_tag: 0 };
     let size = core::mem::size_of::<FileAttributeTagInfo>() as u32;
     let at = &mut tag as *mut FileAttributeTagInfo as *mut u8;
-    let ok = unsafe { GetFileInformationByHandleEx(handle, CLASS, at, size) };
-    if ok == 0 {
-        return Err(errno_of(unsafe { GetLastError() }));
+    if unsafe { GetFileInformationByHandleEx(handle, CLASS, at, size) } != 0 {
+        return Ok(tag);
     }
-    Ok(tag)
+    let code = unsafe { GetLastError() };
+    // `FileBasicInfo` has the attributes on each file system, and without `FILE_ATTRIBUTE_REPARSE_POINT` there is no
+    // tag to ask for.
+    if is_unknown_class(code) {
+        let mut basic =
+            FileBasicInfo { creation_time: 0, last_access_time: 0, last_write_time: 0, change_time: 0, attributes: 0 };
+        let size = core::mem::size_of::<FileBasicInfo>() as u32;
+        let at = &mut basic as *mut FileBasicInfo as *mut u8;
+        if unsafe { GetFileInformationByHandleEx(handle, BASIC_CLASS, at, size) } != 0
+            && basic.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        {
+            return Ok(FileAttributeTagInfo { attributes: basic.attributes, reparse_tag: 0 });
+        }
+    }
+    Err(errno_of(code))
 }
 
 /// Whether `handle` is open on a directory.

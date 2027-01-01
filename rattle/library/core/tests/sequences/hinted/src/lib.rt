@@ -1,0 +1,70 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a proof can learn from `size_hint`: how many items are left is within its bounds.
+
+ghost { from Rattle.core.specs.Traits.Iterator.Hints use exactly };
+
+pub fn least(items: &[u8]) -> usize
+    ensures { result ≤ length items.now }
+{
+    items.iter().size_hint().0
+}
+
+/// `with_capacity(most)` has room for all of them.
+pub fn most(items: &[u8]) -> usize
+    ensures { length items.now ≤ result }
+{
+    items.iter().size_hint().1.unwrap_or(usize::MAX)
+}
+
+pub fn after_two(items: &[u8]) -> usize
+    ensures { result ≤ length items.now - 2 }
+{
+    items.iter().skip(2).copied().size_hint().0
+}
+
+pub fn of_both(near: &[u8], far: &[u8]) -> usize
+    ensures { result ≤ length near.now + length far.now }
+{
+    near.iter().chain(far).size_hint().0
+}
+
+pub fn below(count: u32) -> usize
+    ensures { result ≤ count }
+{
+    (0..count).size_hint().0
+}
+
+/// It counts down, and says how far it is.
+pub struct Countdown {
+    pub left: usize,
+}
+
+impl Iterator for Countdown {
+    type Item = usize;
+
+    ghost has_left = { λ it. exactly it.left };
+
+    fn next(&mut self) -> Option<usize> {
+        self.left = self.left.checked_sub(1)?;
+        Some(self.left)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+pub fn least_of<I: Iterator>(items: &I, count: usize) -> usize
+    requires { elim (I-Iterator.has_left items.now) [ Some has ↦ has count | None ↦ ⊥ ] }
+    ensures { result ≤ count }
+{
+    items.size_hint().0
+}
+
+pub fn least_of_ten() -> usize
+    ensures { result ≤ 10 }
+{
+    least_of(&Countdown { left: 10 }, 10)
+}

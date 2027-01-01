@@ -7,10 +7,32 @@ use super::VecDeque;
 use super::capacity::make_room;
 use super::ring::{self, position};
 use crate::alloc::Allocator;
+use crate::collections::extending::ItemFor;
 use crate::slot::Slot;
 use core::slot::{copy_from, fill};
 
 impl<T, A: Allocator> VecDeque<T, A> {
+    /// Adds what the iterator gives at the back. This hides `Extend`'s, which is generic and so can't say what it adds.
+    #[inline]
+    #[partial]
+    #[never_panics]
+    pub fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator + Drop,
+        I::IntoIter: Drop,
+        I::Item: ItemFor<T>,
+        ensures {
+            (made : I-IntoIter) × I-IntoIterator.into_iter_gives items made
+            × specs.lists.Extends I-IntoIter-Iterator.next_gives I-Item-ItemFor.element made self.old self.new
+        }
+    {
+        self.push_all(items.into_iter().map(
+            |item: I::Item| -> T
+                ensures { result ≡ I-Item-ItemFor.element item }
+            { item.into_element() },
+        ));
+    }
+
     #[inline]
     #[partial]
     #[never_panics]

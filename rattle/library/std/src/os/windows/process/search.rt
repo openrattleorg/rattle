@@ -1,0 +1,439 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which file `Command::new(name)` runs, found as Rust's `std` finds it on Windows
+//! (`library/std/src/sys/process/windows.rs`, `resolve_exe`; MIT or Apache 2.0).
+//!
+//! `CreateProcessW` searches the current directory first, which would run a program that someone left in the
+//! working folder, so the search is made here and the full name is given to Windows:
+//!
+//! * A name with no separator is looked for, in this order, in the directories of the child's `PATH` if the command
+//!   changed it, in the folder of the running program, in the system folder (`System32`), in the Windows folder,
+//!   and in the directories of this program's `PATH`. The current directory is not one of them. A name with no `.`
+//!   gets `.exe`.
+//! * Such a name that begins with a drive (`C:tool`) replaces the directory that it is put to, as in Rust's `Path::join`.
+//!   So it is the file of that name in the current folder of the drive, which the caller asked for by naming the drive.
+//! * A name with a separator is used as given, and gets `.exe` if a file by that name with it exists (Rust prefers
+//!   the program to a file that has no ending).
+//! * An empty name, or one that ends in a separator, has no file name.
+//!
+//! Not done: Rust's change of a long relative path to the `\\?\` form. A program path of more than 259 units is
+//! refused by Windows as it stands.
+
+use crate::os::windows::consts::INVALID_FILE_ATTRIBUTES;
+use crate::os::windows::env::buffers::next_size;
+use crate::os::windows::env::command_line::program_path;
+use crate::os::windows::kernel32::{GetFileAttributesW, GetFullPathNameW, GetSystemDirectoryW, GetWindowsDirectoryW};
+use crate::os::windows::paths;
+use crate::vec::Vec;
+
+/// The name is empty or ends in a separator.
+pub const NO_FILE_NAME: u8 = 1;
+/// No directory of the search has a file by the name.
+pub const NOT_FOUND: u8 = 2;
+
+const BACKSLASH: u16 = 0x5C;
+const SLASH: u16 = 0x2F;
+const DOT: u16 = 0x2E;
+const COLON: u16 = 0x3A;
+const SEMICOLON: u16 = 0x3B;
+const QUOTE: u16 = 0x22;
+
+/// Whether the unit is a backslash or a slash.
+fn is_separator(unit: u16) -> bool {
+    unit == BACKSLASH || unit == SLASH
+}
+
+/// A copy of `units` with room for `.exe` and a zero.
+#[partial]
+fn copy_of(units: &[u16]) -> Vec<u16> {
+    let mut copy: Vec<u16> = Vec::with_capacity(units.len() + 5);
+    let mut at = 0;
+    while at < units.len() {
+        copy.push(units[at]);
+        at += 1;
+    }
+    copy
+}
+
+/// A copy of `units` with `.exe` behind it.
+#[partial]
+fn with_exe(units: &[u16]) -> Vec<u16> {
+    let mut copy = copy_of(units);
+    copy.push(DOT);
+    copy.push(0x65);
+    copy.push(0x78);
+    copy.push(0x65);
+    copy
+}
+
+/// The units with a zero behind them, as Windows reads a text.
+#[partial]
+fn terminated(mut units: Vec<u16>) -> Vec<u16> {
+    units.push(0);
+    units
+}
+
+/// Whether the name ends with `.exe`, in any case.
+#[partial]
+fn ends_with_exe(name: &[u16]) -> bool {
+    if name.len() < 4 {
+        return false;
+    }
+    let tail = name.split_at(name.len() - 4).1;
+    let mut lower = [0u16; 4];
+    let mut at = 0;
+    while at < 4 {
+        lower[at] = if tail[at] >= 0x41 && tail[at] <= 0x5A { tail[at] + 0x20 } else { tail[at] };
+        at += 1;
+    }
+    lower[0] == DOT && lower[1] == 0x65 && lower[2] == 0x78 && lower[3] == 0x65
+}
+
+/// Whether the name has no separator, so that it names no folder.
+#[partial]
+fn is_file_name(name: &[u16]) -> bool {
+    let mut at = 0;
+    while at < name.len() {
+        if is_separator(name[at]) {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether a dot is in the name.
+#[partial]
+fn has_dot(name: &[u16]) -> bool {
+    let mut at = 0;
+    while at < name.len() {
+        if name[at] == DOT {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether `name` begins with a drive: a letter and a `:`.
+fn has_drive(name: &[u16]) -> bool {
+    name.len() >= 2
+        && ((name[0] >= 0x41 && name[0] <= 0x5A) || (name[0] >= 0x61 && name[0] <= 0x7A))
+        && name[1] == COLON
+}
+
+/// `directory`, a separator unless it ends in one, and `name`. A `name` with a drive stands alone.
+#[partial]
+fn joined(directory: &[u16], name: &[u16]) -> Vec<u16> {
+    if has_drive(name) {
+        return copy_of(name);
+    }
+    let mut path = copy_of(directory);
+    if path.len() > 0 && !is_separator(path[path.len() - 1]) {
+        path.push(BACKSLASH);
+    }
+    let mut at = 0;
+    while at < name.len() {
+        path.push(name[at]);
+        at += 1;
+    }
+    path
+}
+
+/// Whether a file or folder has this name. Links are not followed: `GetFileAttributesW` asks about the link itself.
+#[partial]
+#[unconfined]
+fn exists(path: &[u16]) -> bool {
+    let text = terminated(copy_of(path));
+    // (address: `text` ends with its zero and lives over the call)
+    unsafe { GetFileAttributesW(text.as_ptr()) != INVALID_FILE_ATTRIBUTES }
+}
+
+/// The entries of a list like `PATH`, split at `;` outside quotes, with the quotes taken out and no empty entry.
+#[partial]
+pub fn split_paths(list: &[u16]) -> Vec<Vec<u16>> {
+    let mut entries: Vec<Vec<u16>> = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+    let mut quoted = false;
+    let mut at = 0;
+    while at < list.len() {
+        let unit = list[at];
+        if unit == QUOTE {
+            quoted = !quoted;
+        } else if unit == SEMICOLON && !quoted {
+            if current.len() > 0 {
+                entries.push(current);
+                current = Vec::new();
+            }
+        } else {
+            current.push(unit);
+        }
+        at += 1;
+    }
+    if current.len() > 0 {
+        entries.push(current);
+    }
+    entries
+}
+
+/// The folder of the running program.
+#[partial]
+#[unconfined]
+fn program_folder() -> Option<Vec<u16>> {
+    let path = program_path();
+    let mut at = path.len();
+    while at > 0 {
+        if is_separator(path[at - 1]) {
+            return Some(copy_of(path.split_at(at - 1).0));
+        }
+        at -= 1;
+    }
+    None
+}
+
+/// The system folder (`which` 0) or the Windows folder (`which` 1), without a zero.
+#[partial]
+#[unconfined]
+fn system_folder(which: u32) -> Option<Vec<u16>> {
+    let mut size: usize = 260;
+    loop {
+        let mut buffer: Vec<u16> = Vec::with_capacity(size);
+        let mut at = 0;
+        while at < size {
+            buffer.push(0);
+            at += 1;
+        }
+        // (address: the buffer holds `size` units)
+        let length = unsafe {
+            if which == 0 {
+                GetSystemDirectoryW(buffer.as_mut_slice().as_mut_ptr(), size as u32)
+            } else {
+                GetWindowsDirectoryW(buffer.as_mut_slice().as_mut_ptr(), size as u32)
+            }
+        } as usize;
+        if length == 0 {
+            return None;
+        }
+        if length < size {
+            buffer.truncate(length);
+            return Some(buffer);
+        }
+        match next_size(size, length) {
+            Some(bigger) => size = bigger,
+            None => return None,
+        }
+    }
+}
+
+/// The path that `name` makes with `directory`, ended by a zero, if a file by that name is there.
+#[partial]
+#[unconfined]
+fn try_directory(directory: &[u16], name: &[u16], has_extension: bool) -> Option<Vec<u16>> {
+    let mut path = joined(directory, name);
+    // (a drive alone has no file name that could get an ending)
+    if !has_extension && !(has_drive(name) && name.len() == 2) {
+        path = with_exe(path.as_slice());
+    }
+    if exists(path.as_slice()) { Some(terminated(path)) } else { None }
+}
+
+/// The first program with this name in the folders of `list`, which is written as `PATH` is.
+#[partial]
+#[unconfined]
+fn try_list(list: &[u16], name: &[u16], has_extension: bool) -> Option<Vec<u16>> {
+    let entries = split_paths(list);
+    let mut at = 0;
+    while at < entries.len() {
+        if let Some(found) = try_directory(entries[at].as_slice(), name, has_extension) {
+            return Some(found);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The file to run for `program` (UTF-16, without a zero), ended by a zero. `child_paths` is the `PATH` that the
+/// command gives the child, if it changed it, and `parent_paths` is this program's own.
+#[partial]
+#[unconfined]
+pub fn resolve(program: &[u16], child_paths: Option<&[u16]>, parent_paths: Option<&[u16]>) -> Result<Vec<u16>, u8> {
+    if program.len() == 0 || is_separator(program[program.len() - 1]) {
+        return Err(NO_FILE_NAME);
+    }
+    if !is_file_name(program) {
+        if ends_with_exe(program) {
+            return Ok(terminated(copy_of(program)));
+        }
+        let with = with_exe(program);
+        if exists(with.as_slice()) {
+            return Ok(terminated(with));
+        }
+        return Ok(terminated(copy_of(program)));
+    }
+    let has_extension = has_dot(program);
+    if let Some(list) = child_paths {
+        if let Some(found) = try_list(list, program, has_extension) {
+            return Ok(found);
+        }
+    }
+    if let Some(folder) = program_folder() {
+        if let Some(found) = try_directory(folder.as_slice(), program, has_extension) {
+            return Ok(found);
+        }
+    }
+    let mut which = 0;
+    while which < 2 {
+        if let Some(folder) = system_folder(which) {
+            if let Some(found) = try_directory(folder.as_slice(), program, has_extension) {
+                return Ok(found);
+            }
+        }
+        which += 1;
+    }
+    if let Some(list) = parent_paths {
+        if let Some(found) = try_list(list, program, has_extension) {
+            return Ok(found);
+        }
+    }
+    Err(NOT_FOUND)
+}
+
+/// The absolute form of `path` (UTF-16, without a zero), without a zero. `None` if Windows can't make it.
+#[partial]
+#[unconfined]
+pub fn full_path(path: &[u16]) -> Option<Vec<u16>> {
+    let text = terminated(copy_of(path));
+    let mut size: usize = 260;
+    loop {
+        let mut buffer: Vec<u16> = Vec::with_capacity(size);
+        let mut at = 0;
+        while at < size {
+            buffer.push(0);
+            at += 1;
+        }
+        // (address: `text` ends with its zero, the buffer holds `size` units, and the file part is not wanted)
+        let length = unsafe {
+            GetFullPathNameW(text.as_ptr(), size as u32, buffer.as_mut_slice().as_mut_ptr(), 0 as *mut *mut u16)
+        } as usize;
+        if length == 0 {
+            return None;
+        }
+        if length < size {
+            buffer.truncate(length);
+            return Some(buffer);
+        }
+        match next_size(size, length) {
+            Some(bigger) => size = bigger,
+            None => return None,
+        }
+    }
+}
+
+/// The longest path, with its zero, that every program takes without the `\\?\` form.
+const PLAIN_PATH: usize = 260;
+
+/// `path` (UTF-16, without a zero) without the `\\?\` in front, as Rust gives it to Windows: `C:\...` for
+/// `\\?\C:\...` and `\\server\...` for `\\?\UNC\server\...`, if Windows reads that as the same path and it is not too
+/// long. Any other path is given back as it is. `canonicalize` gives such paths, `cmd.exe` finds no script by one, and
+/// a program that is started by one sees it as its own path.
+#[partial]
+#[unconfined]
+pub fn without_prefix(path: &[u16]) -> Vec<u16> {
+    if !is_verbatim(path) {
+        return copy_of(path);
+    }
+    let rest = path.split_at(4).1;
+    let is_drive = rest.len() >= 3 && rest[1] == 0x3A && rest[2] == BACKSLASH;
+    let is_server =
+        rest.len() >= 4 && rest[0] == 0x55 && rest[1] == 0x4E && rest[2] == 0x43 && rest[3] == BACKSLASH;
+    let mut plain: Vec<u16> = Vec::with_capacity(path.len());
+    let mut at = if is_drive {
+        0
+    } else if is_server {
+        plain.push(BACKSLASH);
+        3
+    } else {
+        return copy_of(path);
+    };
+    while at < rest.len() {
+        plain.push(rest[at]);
+        at += 1;
+    }
+    if plain.len() >= PLAIN_PATH {
+        return copy_of(path);
+    }
+    // A name such as `x.` or `NUL` means another file without the prefix, and then the full form differs.
+    if is_full(plain.as_slice()) { plain } else { copy_of(path) }
+}
+
+/// Whether both have the same units.
+#[partial]
+fn is_same(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The folder `path` (UTF-16, without a zero) for `CreateProcessW`, with a zero. Many programs don't expect `\\?\` in
+/// their current directory, so it goes if the path means the same folder without it, and else it stays, as in Rust's
+/// `std`: without it, `C:\work\x ` is `C:\work\x` for Windows.
+///
+/// `CreateProcessW` may still pass the path to `GetFullPathNameW` (its page doesn't say), and that takes the dots and
+/// spaces from the end of a path with `\\?\` too. A `\` after them keeps the spaces, and Windows ends every current
+/// directory with one. A path that would change all the same (`x.`) gives `None`, since the child could start in
+/// another folder.
+#[partial]
+#[unconfined]
+pub fn directory_for(path: Vec<u16>) -> Option<Vec<u16>> {
+    let mut path = paths::without_prefix(path);
+    if is_verbatim(path.as_slice()) && !is_full(path.as_slice()) {
+        path.push(BACKSLASH);
+        if !is_full(path.as_slice()) {
+            return None;
+        }
+    }
+    Some(terminated(path))
+}
+
+/// Whether `path` (UTF-16, without a zero) is its own absolute form.
+#[partial]
+#[unconfined]
+fn is_full(path: &[u16]) -> bool {
+    match full_path(path) {
+        Some(full) => is_same(full.as_slice(), path),
+        None => false,
+    }
+}
+
+/// The path of `cmd.exe`, with a zero: the system folder and `\cmd.exe`. It runs the batch files.
+#[partial]
+#[unconfined]
+pub fn command_prompt() -> Option<Vec<u16>> {
+    let mut path = match system_folder(0) {
+        Some(folder) => folder,
+        None => return None,
+    };
+    let tail = b"\\cmd.exe";
+    let mut at = 0;
+    while at < tail.len() {
+        path.push(tail[at] as u16);
+        at += 1;
+    }
+    path.push(0);
+    Some(path)
+}
+
+/// Whether the path starts with `\\?\`, the form that Windows reads as it stands.
+#[partial]
+pub fn is_verbatim(path: &[u16]) -> bool {
+    path.len() >= 4 && path[0] == BACKSLASH && path[1] == BACKSLASH && path[2] == 0x3F && path[3] == BACKSLASH
+}

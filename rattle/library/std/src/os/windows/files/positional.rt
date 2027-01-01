@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `pread64` and `pwrite64`: reading and writing a file at an offset, without moving the descriptor's file position, as
-//! Linux and `std::os::unix::fs::FileExt` promise.
+//! Linux and `std::os::unix::fs::FileExt` promise. `seek_read` and `seek_write` are the same for
+//! `std::os::windows::fs::FileExt`, which lets Windows move the position: they work on the descriptor's own handle.
 //!
 //! Pages: `win32/api/fileapi/nf-fileapi-reopenfile`, `-readfile` and `-writefile` (section "Synchronization and File
 //! Position"), `win32/api/handleapi/nf-handleapi-duplicatehandle`, `win32/api/minwinbase/ns-minwinbase-overlapped`.
@@ -18,6 +19,27 @@
 //! is one open and one close of the file for each call, which is about ten times the time of a plain read or write of 4
 //! KiB that is in the cache, and little against a read or write of a megabyte. A loop of small positional calls is
 //! slower than one of `read` and `write`; the vector calls (`vectored.rt`) take one second handle for a whole list.
+//!
+//! ## What the second handle cannot do
+//!
+//! Three things that the descriptor may do are refused to a second handle, though Linux allows them. The call answers
+//! the error, and nothing is read or written:
+//!
+//! - **The descriptor has locked the file** (`flock`, which is `File::lock`). A lock of Windows belongs to one handle.
+//!   An exclusive one keeps out every other, the second one too, and a shared one lets it read and not write: `EAGAIN`
+//!   (`ERROR_LOCK_VIOLATION`), as if somebody else held it.
+//! - **The file has become read-only** since the descriptor was opened for writing: `EACCES` (`ERROR_ACCESS_DENIED` of
+//!   `ReOpenFile`).
+//! - **The descriptor was opened without sharing** (not by `openat`, which shares everything): `EBUSY`
+//!   (`ERROR_SHARING_VIOLATION`).
+//!
+//! `seek_read` and `seek_write` can do them, since they work on the descriptor's own handle and may move its position
+//! (but Windows refuses a write under a shared lock to every handle). The other calls must not do that and put the
+//! position back: that is one more call of Windows, and another thread's `read` or `write` between the two starts at
+//! the moved position. A record written then lies on top of other data, the next one is written over it, and no call
+//! fails. The page of `SetFilePointerEx` says that threads that "share a file handle, update the file pointer, and read
+//! from the file must protect this sequence". Nothing here can: a plain `read` or `write` takes no lock, and a copy of
+//! the handle may be in use in another process.
 //!
 //! ## What the descriptor allows
 //!
@@ -37,8 +59,7 @@
 //!   has it; not tested here, since `ntdll` is not a library that a program may import). Nothing in a handle says
 //!   afterwards whether it was opened so. So a `pwrite64` of such a descriptor is not written through; `fsync` is the
 //!   way to be sure. This is the one promise of Linux that this does not keep.
-//! - **Sharing.** The second handle shares read, write and delete, as every handle of `openat` does. A descriptor that
-//!   another part opened without sharing (not by `openat`) cannot be reopened: `EBUSY` (`ERROR_SHARING_VIOLATION`).
+//! - **Sharing.** The second handle shares read, write and delete, as every handle of `openat` does.
 //!
 //! ## The other answers
 //!
@@ -60,15 +81,17 @@
 
 pub mod pure;
 
+use core::ptr::read_volatile;
+
 use crate::os::windows::consts::{
-    ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, FILE_APPEND_DATA, FILE_READ_DATA, FILE_TYPE_CHAR, FILE_TYPE_DISK,
-    FILE_TYPE_UNKNOWN, FILE_WRITE_DATA,
+    ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_LOCK_VIOLATION, FILE_APPEND_DATA, FILE_READ_DATA, FILE_TYPE_CHAR,
+    FILE_TYPE_DISK, FILE_TYPE_UNKNOWN, FILE_WRITE_DATA, INFINITE,
 };
 use crate::os::windows::error::{EBADF, EISDIR, ESPIPE, errno_of};
 use crate::os::windows::handle::is_invalid;
 use crate::os::windows::kernel32::{
     CloseHandle, DuplicateHandle, GetConsoleMode, GetCurrentProcess, GetFileType, GetLastError, ReOpenFile, ReadFile,
-    WriteFile,
+    WaitForSingleObject, WriteFile,
 };
 use crate::os::windows::net;
 use crate::os::windows::types::{Handle, Overlapped};
@@ -76,6 +99,14 @@ use crate::os::windows::types::{Handle, Overlapped};
 use super::query::{handle_for, is_directory};
 use super::{read, write};
 use pure::{Place, Way, SHARE_ALL, access_for, check_size, count_of, halves_of};
+
+const ERROR_IO_PENDING: u32 = 997;
+const ERROR_IO_DEVICE: u32 = 1117;
+
+// `win32/api/minwinbase/ns-minwinbase-overlapped`: while a call runs, `Internal` is `STATUS_PENDING`, and then its status.
+const STATUS_PENDING: u32 = 0x103;
+const STATUS_END_OF_FILE: u32 = 0xC0000011;
+const STATUS_FILE_LOCK_CONFLICT: u32 = 0xC0000054;
 
 /// What a file is to a positional call.
 #[derive(Clone, Copy, PartialEq)]
@@ -158,30 +189,84 @@ fn way_of_write(handle: Handle) -> Result<Way, u16> {
     Err(EBADF)
 }
 
+/// One `ReadFile` or `WriteFile` of `handle` at `offset`: the bytes, or the code of `GetLastError`.
+#[partial]
+#[unconfined]
+unsafe fn transfer(handle: Handle, reading: bool, at: *mut u8, size: usize, offset: usize) -> Result<u32, u32> {
+    let (low, high) = halves_of(offset);
+    let mut place = Overlapped { internal: 0, internal_high: 0, offset: low, offset_high: high, event: 0 };
+    let mut count: u32 = 0;
+    let ok = if reading {
+        unsafe { ReadFile(handle, at, count_of(size), &mut count as *mut u32, &mut place as *mut Overlapped) }
+    } else {
+        unsafe {
+            WriteFile(handle, at as *const u8, count_of(size), &mut count as *mut u32, &mut place as *mut Overlapped)
+        }
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_PENDING {
+            return unsafe { finish(handle, &mut place as *mut Overlapped) };
+        }
+        return Err(code);
+    }
+    Ok(count)
+}
+
+/// The answer of a call that Windows has only begun, as it may on a handle that somebody opened for asynchronous calls,
+/// such as an inherited one. Until it is done Windows writes to `place` and uses the caller's bytes, so this waits. The
+/// handle also wakes for other calls on it, so `place` says when this one is done.
+#[partial]
+#[unconfined]
+unsafe fn finish(handle: Handle, place: *mut Overlapped) -> Result<u32, u32> {
+    loop {
+        unsafe { WaitForSingleObject(handle, INFINITE) };
+        if unsafe { read_volatile(place) }.internal as u32 != STATUS_PENDING {
+            break;
+        }
+    }
+    let done = unsafe { read_volatile(place) };
+    match done.internal as u32 {
+        0 => Ok(done.internal_high as u32),
+        STATUS_END_OF_FILE => Err(ERROR_HANDLE_EOF),
+        STATUS_FILE_LOCK_CONFLICT => Err(ERROR_LOCK_VIOLATION),
+        _ => Err(ERROR_IO_DEVICE),
+    }
+}
+
 /// The file that one positional call, or one vector call, works on: the second handle of the descriptor's file, or none
 /// if there is nothing to send to Windows, or `NUL`, which is answered by `read` and `write`. Every path out of the
-/// call closes it with `close`.
+/// call closes it with `close`. For a call that may move the position it is the descriptor's own handle, which `close`
+/// leaves open.
 #[derive(Clone, Copy)]
 pub(super) struct Second {
     file: u32,
     /// 0 if there is none.
     handle: Handle,
+    is_own: bool,
     null: bool,
 }
 
 impl Second {
-    /// The descriptor's checks, in Linux's order, and then the second handle. `reading` says what the call does, and
-    /// `total` how many bytes it will ask for (all of a vector call's buffers): a call for none gets no second handle.
-    /// `Err` holds the errno itself, not negated.
+    /// The second handle, after the checks of `prepare`.
     #[partial]
     #[unconfined]
     pub(super) fn open(file: u32, reading: bool, place: Place, total: usize) -> Result<Second, u16> {
+        Second::prepare(file, reading, place, total, false)
+    }
+
+    /// The descriptor's checks, in Linux's order, and then the second handle, or the descriptor's own if `is_own`.
+    /// `reading` says what the call does, and `total` how many bytes it will ask for (all of a vector call's buffers): a
+    /// call for none gets no handle. `Err` holds the errno itself, not negated.
+    #[partial]
+    #[unconfined]
+    fn prepare(file: u32, reading: bool, place: Place, total: usize, is_own: bool) -> Result<Second, u16> {
         let handle = handle_for(file)?;
         let way = match kind_of(handle)? {
             Kind::Stream => return Err(ESPIPE),
             Kind::Null => {
                 check_size(place, total)?;
-                return Ok(Second { file, handle: 0, null: true });
+                return Ok(Second { file, handle: 0, is_own, null: true });
             }
             Kind::Disk => {
                 if reading {
@@ -199,7 +284,13 @@ impl Second {
             if reading && is_directory(handle)? {
                 return Err(EISDIR);
             }
-            return Ok(Second { file, handle: 0, null: false });
+            return Ok(Second { file, handle: 0, is_own, null: false });
+        }
+        if is_own {
+            if reading && is_directory(handle)? {
+                return Err(EISDIR);
+            }
+            return Ok(Second { file, handle, is_own, null: false });
         }
         let second = unsafe { ReOpenFile(handle, access_for(way), SHARE_ALL, 0) };
         if is_invalid(second) {
@@ -211,7 +302,7 @@ impl Second {
             }
             return Err(errno_of(code));
         }
-        Ok(Second { file, handle: second, null: false })
+        Ok(Second { file, handle: second, is_own, null: false })
     }
 
     /// `ReadFile` at `offset`, which is at most the largest offset (the caller took it through `pure::at`).
@@ -224,24 +315,15 @@ impl Second {
         if self.handle == 0 || size == 0 {
             return 0;
         }
-        let (low, high) = halves_of(offset);
-        let mut place = Overlapped { internal: 0, internal_high: 0, offset: low, offset_high: high, event: 0 };
-        let mut got: u32 = 0;
-        let ok = unsafe {
-            ReadFile(self.handle, buffer, count_of(size), &mut got as *mut u32, &mut place as *mut Overlapped)
-        };
-        if ok == 0 {
-            let code = unsafe { GetLastError() };
+        match unsafe { transfer(self.handle, true, buffer, size, offset) } {
+            Ok(got) => got as isize,
             // The end of the file: Linux reads nothing there.
-            if code == ERROR_HANDLE_EOF {
-                return 0;
-            }
-            return -(errno_of(code) as isize);
+            Err(ERROR_HANDLE_EOF) => 0,
+            Err(code) => -(errno_of(code) as isize),
         }
-        got as isize
     }
 
-    /// `WriteFile` at `offset` (ignored by Windows if this is an appending handle).
+    /// `WriteFile` at `offset` (ignored by Windows if the descriptor can only append).
     #[partial]
     #[unconfined]
     pub(super) unsafe fn write(&self, bytes: *const u8, size: usize, offset: usize) -> isize {
@@ -251,24 +333,18 @@ impl Second {
         if self.handle == 0 || size == 0 {
             return 0;
         }
-        let (low, high) = halves_of(offset);
-        let mut place = Overlapped { internal: 0, internal_high: 0, offset: low, offset_high: high, event: 0 };
-        let mut put: u32 = 0;
-        let ok = unsafe {
-            WriteFile(self.handle, bytes, count_of(size), &mut put as *mut u32, &mut place as *mut Overlapped)
-        };
-        if ok == 0 {
-            return -(errno_of(unsafe { GetLastError() }) as isize);
+        match unsafe { transfer(self.handle, false, bytes as *mut u8, size, offset) } {
+            Ok(put) => put as isize,
+            Err(code) => -(errno_of(code) as isize),
         }
-        put as isize
     }
 
-    /// Closes the second handle. A failure of `CloseHandle` of a handle that this made a moment ago has no meaning for
-    /// the caller (the data is already given to the file system), so it is not an answer.
+    /// Closes the second handle, and not the descriptor's own. A failure of `CloseHandle` of a handle that this made a
+    /// moment ago has no meaning for the caller (the data is already given to the file system), so it is not an answer.
     #[partial]
     #[unconfined]
     pub(super) fn close(self) {
-        if self.handle != 0 {
+        if self.handle != 0 && !self.is_own {
             unsafe { CloseHandle(self.handle) };
         }
     }
@@ -279,6 +355,20 @@ impl Second {
 #[partial]
 #[unconfined]
 pub unsafe fn pread64(file: u32, buffer: *mut u8, size: usize, offset: usize) -> isize {
+    unsafe { read_at(file, buffer, size, offset, false) }
+}
+
+/// `pread64`, but the descriptor's position is then behind the bytes that were read, or where it was if there were none.
+#[partial]
+#[unconfined]
+pub unsafe fn seek_read(file: u32, buffer: *mut u8, size: usize, offset: usize) -> isize {
+    unsafe { read_at(file, buffer, size, offset, true) }
+}
+
+/// Reads at `offset` into `buffer`. The answer is the count, or minus the error number.
+#[partial]
+#[unconfined]
+unsafe fn read_at(file: u32, buffer: *mut u8, size: usize, offset: usize, is_own: bool) -> isize {
     let place = match pure::at(offset) {
         Ok(place) => place,
         Err(errno) => return -(errno as isize),
@@ -287,7 +377,7 @@ pub unsafe fn pread64(file: u32, buffer: *mut u8, size: usize, offset: usize) ->
     if net::is_socket(file) {
         return -(ESPIPE as isize);
     }
-    let second = match Second::open(file, true, place, size) {
+    let second = match Second::prepare(file, true, place, size, is_own) {
         Ok(second) => second,
         Err(errno) => return -(errno as isize),
     };
@@ -301,6 +391,20 @@ pub unsafe fn pread64(file: u32, buffer: *mut u8, size: usize, offset: usize) ->
 #[partial]
 #[unconfined]
 pub unsafe fn pwrite64(file: u32, bytes: *const u8, size: usize, offset: usize) -> isize {
+    unsafe { write_at(file, bytes, size, offset, false) }
+}
+
+/// `pwrite64`, but the descriptor's position is then behind the bytes that were written, also if they were appended.
+#[partial]
+#[unconfined]
+pub unsafe fn seek_write(file: u32, bytes: *const u8, size: usize, offset: usize) -> isize {
+    unsafe { write_at(file, bytes, size, offset, true) }
+}
+
+/// Writes `bytes` at `offset`. The answer is the count, or minus the error number.
+#[partial]
+#[unconfined]
+unsafe fn write_at(file: u32, bytes: *const u8, size: usize, offset: usize, is_own: bool) -> isize {
     let place = match pure::at(offset) {
         Ok(place) => place,
         Err(errno) => return -(errno as isize),
@@ -308,7 +412,7 @@ pub unsafe fn pwrite64(file: u32, bytes: *const u8, size: usize, offset: usize) 
     if net::is_socket(file) {
         return -(ESPIPE as isize);
     }
-    let second = match Second::open(file, false, place, size) {
+    let second = match Second::prepare(file, false, place, size, is_own) {
         Ok(second) => second,
         Err(errno) => return -(errno as isize),
     };

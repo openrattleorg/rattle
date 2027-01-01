@@ -1,0 +1,116 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a collection's own `extend` adds, and what stays when called through the trait.
+
+#![targets("x86_64-linux")]
+
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, LinkedList, VecDeque};
+
+ghost { from Rattle.core.specs.Text.Utf8 use encode_all };
+ghost { from Rattle.std.specs.Lemmas.Extending use all_texts };
+ghost { from std.List use Perm };
+
+pub fn queued(queue: &mut VecDeque<u32>, more: Vec<u32>)
+    ensures { queue.new ≡ queue.old ++ more }
+{
+    queue.extend(more);
+}
+
+pub fn queued_copies(queue: &mut VecDeque<u32>, more: &[u32])
+    ensures { queue.new ≡ queue.old ++ more.now }
+{
+    queue.extend(more);
+}
+
+pub fn listed(list: &mut LinkedList<u8>, more: &[u8])
+    ensures { list.new ≡ list.old ++ more.now }
+{
+    list.extend(more);
+}
+
+pub fn heaped(heap: &mut BinaryHeap<u16>, more: Vec<u16>)
+    ensures { Perm heap.new (heap.old ++ more) }
+{
+    heap.extend(more);
+}
+
+// The trait doesn't say which elements were added. The old ones stay, even across two calls.
+pub fn vector_front(items: &mut Vec<u32>, more: Vec<u32>, extra: &[u32])
+    ensures { take (length items.old) items.new ≡ items.old }
+{
+    Extend::extend(items, more);
+    Extend::extend(items, extra);
+}
+
+pub fn queue_front(queue: &mut VecDeque<u32>, more: Vec<u32>, extra: &[u32])
+    ensures { take (length queue.old) queue.new ≡ queue.old }
+{
+    Extend::extend(queue, more);
+    Extend::extend(queue, extra);
+}
+
+pub fn list_front(list: &mut LinkedList<u32>, more: Vec<u32>, extra: &[u32])
+    ensures { take (length list.old) list.new ≡ list.old }
+{
+    Extend::extend(list, more);
+    Extend::extend(list, extra);
+}
+
+// The heap may move the old elements, but must keep every occurrence.
+pub fn heap_contents(heap: &mut BinaryHeap<u32>, more: Vec<u32>, extra: &[u32])
+    ensures { (added : List ℕ) × Perm heap.new (heap.old ++ added) }
+{
+    Extend::extend(heap, more);
+    Extend::extend(heap, extra);
+}
+
+pub fn spelled(text: &mut String, letters: Vec<char>)
+    ensures { text.new ≡ text.old ++ encode_all letters }
+{
+    text.extend(letters);
+}
+
+pub fn joined(text: &mut String, words: Vec<String>)
+    ensures { text.new ≡ text.old ++ all_texts (λ word. word) words }
+{
+    text.extend(words);
+}
+
+/// The later price holds.
+pub fn repriced(prices: &mut BTreeMap<u8, u32>) -> Option<u32>
+    ensures { result ≡ Some 7 }
+{
+    prices.extend([(1, 5), (2, 9), (1, 7)]);
+    prices.get(&1).copied()
+}
+
+pub fn hashed_prices(prices: &mut HashMap<u8, u32>) -> Option<u32>
+    ensures { result ≡ Some 7 }
+{
+    prices.extend([(1, 5), (2, 9), (1, 7)]);
+    prices.get(&1).copied()
+}
+
+pub fn invited(guests: &mut BTreeSet<u8>) -> bool
+    ensures { result ≡ true }
+{
+    guests.extend([3, 1]);
+    guests.contains(&3)
+}
+
+pub fn hashed_guests(guests: &mut HashSet<u8>) -> bool
+    ensures { result ≡ true }
+{
+    guests.extend([3, 1]);
+    guests.contains(&3)
+}
+
+/// Whatever comes in, by reference too, the keys that are stored stay.
+pub fn still_stored(guests: &mut BTreeSet<u8>, more: &[u8]) -> bool
+    ensures { result ≡ true }
+{
+    guests.replace(7);
+    guests.extend(more);
+    guests.get(&7).is_some()
+}

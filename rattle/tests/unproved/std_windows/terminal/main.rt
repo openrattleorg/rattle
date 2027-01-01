@@ -1,0 +1,55 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `ioctl_tcgets` of `std` (`os/windows/streams.rt`), which `is_terminal` asks, run on Linux over a `kernel32` of the
+//! program's own (`os/windows.rt`): what is a terminal and what is not. The program returns the number of the first
+//! check that fails, and 0 if all pass.
+
+#![dialect(Rust)]
+
+mod os;
+
+use os::windows::kernel32::{Kind, OPENED};
+use os::windows::streams::ioctl_tcgets;
+
+const ENOTTY: isize = -25;
+const EBADF: isize = -9;
+
+/// What is opened, the name that Windows has for it, and the answer.
+static CASES: [(Kind, &str, isize); 15] = [
+    (Kind::Console { read: true }, "", 0),
+    // `GetConsoleMode` needs the right to read.
+    (Kind::Console { read: false }, "", ENOTTY),
+    (Kind::File, r"\work\notes.txt", ENOTTY),
+    (Kind::Null, r"\Device\Null", ENOTTY),
+    (Kind::Socket, "", ENOTTY),
+    (Kind::Closed, "", EBADF),
+    // The window of a terminal of MSYS2, and of Cygwin.
+    (Kind::Pipe, r"\msys-1888ae32e00d56aa-pty0-to-master", 0),
+    (Kind::Pipe, r"\cygwin-e022582115c10879-pty4-from-master-nat", 0),
+    // Their other pipes, as the one between the two programs of `a | b`, and those of other programs.
+    (Kind::Pipe, r"\msys-1888ae32e00d56aa-2196-pipe-nt-0x1", ENOTTY),
+    (Kind::Pipe, r"\Win32Pipes.00002a04.00000001", ENOTTY),
+    (Kind::Pipe, r"\my-msys-0-pty0-to-master", ENOTTY),
+    (Kind::Pipe, r"\msys-", ENOTTY),
+    // Windows has no name for it.
+    (Kind::Pipe, "", ENOTTY),
+    (Kind::File, r"\msys-1888ae32e00d56aa-pty0-to-master", ENOTTY),
+    (Kind::Pipe, r"\msys-1888ae32e00d56aa-pty0-LONG", ENOTTY),
+];
+
+fn main() -> u8 {
+    let mut number = 0;
+    for (kind, name, expected) in CASES {
+        number += 1;
+        *OPENED.lock().unwrap() = (kind, name.replace("LONG", &"x".repeat(300)));
+        let mut settings = [7u8; 36];
+        let answer = unsafe { ioctl_tcgets(100, 0x5401, settings.as_mut_ptr()) };
+        if answer != expected || (answer == 0 && settings != [0; 36]) {
+            println!("check {number}: {kind:?} {name:?} gives {answer}, not {expected}");
+            return number;
+        }
+    }
+    println!("terminal: {number} checks passed");
+    0
+}

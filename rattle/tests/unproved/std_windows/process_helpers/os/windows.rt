@@ -1,0 +1,129 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The modules of `std::os::windows` that the program runs (copied here by the test script, as they are in `std`), and
+//! a `kernel32` of its own, since the real one imports from Windows.
+
+pub mod consts;
+pub mod error;
+pub mod handle;
+pub mod paths;
+pub mod types;
+pub mod wide;
+
+pub mod env {
+    pub mod buffers;
+    pub mod command_line {
+        use std::vec::Vec;
+
+        pub fn program_path() -> Vec<u16> {
+            "C:\\app\\main.exe".encode_utf16().collect()
+        }
+    }
+}
+
+pub mod process {
+    pub mod search;
+}
+
+pub mod files {
+    use super::types::{FileAttributeTagInfo, Handle};
+
+    pub fn tag_of(_handle: Handle) -> Result<FileAttributeTagInfo, u16> {
+        Err(9)
+    }
+}
+
+pub mod kernel32 {
+    use super::types::Handle;
+    use std::string::String;
+    use std::sync::Mutex;
+    use std::vec::Vec;
+
+    /// The files that there are, by their full names.
+    pub static FILES: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+    /// What `GetFullPathNameW` makes of a name in the working directory `C:\work`, by the rules of
+    /// <https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats>: "If a segment ends in a single period,
+    /// that period is removed"; "If the path doesn't end in a separator, all trailing periods and spaces (U+0020) are
+    /// removed"; "Paths that start with `\\?\` are still normalized if you explicitly pass them" to it.
+    fn full_name(name: &str) -> String {
+        let name = name.replace("/", "\\");
+        let absolute = name.starts_with("\\\\") || name.as_bytes().get(1..3) == Some(&b":\\"[..]);
+        let name = if absolute { name } else { format!("C:\\work\\{name}") };
+        let root = match name.strip_prefix("\\\\") {
+            None => 1,
+            Some(rest) if rest.starts_with("?\\UNC\\") => 6,
+            Some(rest) if rest.starts_with("?\\") => 4,
+            Some(_) => 4,
+        };
+        let parts: Vec<&str> = name.split('\\').collect();
+        let mut kept: Vec<&str> = Vec::new();
+        for (at, part) in parts.iter().copied().enumerate() {
+            let part = if at < root || part == "." || part == ".." {
+                part
+            } else if at + 1 == parts.len() {
+                part.trim_end_matches(|letter: char| letter == '.' || letter == ' ')
+            } else if part.ends_with('.') && !part.ends_with("..") {
+                &part[..part.len() - 1]
+            } else {
+                part
+            };
+            if at < root {
+                kept.push(part);
+            } else if part == ".." {
+                kept.truncate(if kept.len() > root { kept.len() - 1 } else { root });
+            } else if part != "." && (part != "" || at + 1 == parts.len()) {
+                kept.push(part);
+            }
+        }
+        kept.join("\\")
+    }
+
+    fn text_of(name: *const u16) -> String {
+        let mut units = Vec::new();
+        while unsafe { *name.add(units.len()) } != 0 {
+            units.push(unsafe { *name.add(units.len()) });
+        }
+        String::from_utf16(&units).unwrap()
+    }
+
+    /// As the pages of the calls that fill a buffer say: the length without the zero, or the size that is needed.
+    fn answer(text: &str, buffer: *mut u16, size: u32) -> u32 {
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        if units.len() > size as usize {
+            return units.len() as u32;
+        }
+        for (at, unit) in units.iter().enumerate() {
+            unsafe { *buffer.add(at) = *unit };
+        }
+        units.len() as u32 - 1
+    }
+
+    pub unsafe fn GetFullPathNameW(name: *const u16, size: u32, buffer: *mut u16, _file: *mut *mut u16) -> u32 {
+        let name = text_of(name);
+        if name.is_empty() { 0 } else { answer(&full_name(&name), buffer, size) }
+    }
+    pub unsafe fn GetFileAttributesW(name: *const u16) -> u32 {
+        let name = full_name(&text_of(name));
+        if FILES.lock().unwrap().iter().any(|file| file.eq_ignore_ascii_case(&name)) { 0x20 } else { 0xFFFF_FFFF }
+    }
+    pub unsafe fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32 {
+        answer("C:\\Windows\\System32", buffer, size)
+    }
+    pub unsafe fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32 {
+        answer("C:\\Windows", buffer, size)
+    }
+    pub fn GetLastError() -> u32 {
+        0
+    }
+    pub fn GetStdHandle(_which: u32) -> Handle {
+        0
+    }
+    pub unsafe fn CloseHandle(_handle: Handle) -> i32 {
+        1
+    }
+    pub unsafe fn GetFinalPathNameByHandleW(_handle: Handle, _buffer: *mut u16, _size: u32, _flags: u32) -> u32 {
+        0
+    }
+}

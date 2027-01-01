@@ -21,6 +21,7 @@ impl<T, I: Iterator<Item = T> + DoubleEndedIterator> Iterator for Rev<I> {
 
     ghost next_gives = { I-DoubleEndedIterator.next_back_gives };
     ghost remaining = { I-DoubleEndedIterator.remaining_back };
+    ghost has_left = { I-Iterator.has_left };
 
     #[inline]
     fn next(&mut self) -> Option<T> {
@@ -138,7 +139,13 @@ impl<T: Drop, I: Iterator<Item = T>> Peeking<I, T> {
     }
 
     /// An item that `f` gives back is the next one again.
-    pub fn next_if_map<R, F: FnOnce(T) -> Result<R, T> + Unconditional + Drop>(&mut self, f: F) -> Option<R> {
+    pub fn next_if_map<R, F: FnOnce(T) -> Result<R, T> + Unconditional + Drop>(&mut self, f: F) -> Option<R>
+        ensures {
+            specs.peeked.TakesMapped I-Iterator.next_gives
+                (λ x taken. F-FnOnce.post f x (Ok taken)) (λ x left. F-FnOnce.post f x (Err left))
+                self.old result self.new
+        }
+    {
         let kept = match Self::next(self) {
             Some(item) => match f(item) {
                 Ok(value) => return Some(value),
@@ -151,7 +158,14 @@ impl<T: Drop, I: Iterator<Item = T>> Peeking<I, T> {
     }
 
     /// The item stays the next one, with what `f` wrote to it, if `f` gives `None`.
-    pub fn next_if_map_mut<R, F: FnOnce(&mut T) -> Option<R> + Unconditional + Drop>(&mut self, f: F) -> Option<R> {
+    pub fn next_if_map_mut<R, F: FnOnce(&mut T) -> Option<R> + Unconditional + Drop>(&mut self, f: F) -> Option<R>
+        ensures {
+            specs.peeked.TakesMapped I-Iterator.next_gives
+                (λ x taken. (left : T) × F-FnOnce.post f (record { old = x; new = left }) (Some taken))
+                (λ x left. F-FnOnce.post f (record { old = x; new = left }) None)
+                self.old result self.new
+        }
+    {
         let kept = match Self::next(self) {
             Some(mut item) => match f(&mut item) {
                 Some(value) => return Some(value),
@@ -169,6 +183,7 @@ impl<T, I: Iterator<Item = T>> Iterator for Peeking<I, T> {
 
     ghost next_gives = { specs.iter.Peeks I-Iterator.next_gives };
     ghost remaining = { specs.remaining.peeking I-Iterator.remaining };
+    ghost has_left = { specs.hints.peeked_left I-Iterator.has_left };
 
     #[inline]
     fn next(&mut self) -> Option<T> {

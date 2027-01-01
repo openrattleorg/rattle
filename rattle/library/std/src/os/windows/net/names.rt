@@ -1,10 +1,10 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The plain code behind the Windows twins of `net/lookup.rt` and `net/dns/settings.rt`: which names are `localhost`,
-//! the byte-order mark of a hosts file, and the reading of what `GetAdaptersAddresses` gives (the machine's name
-//! servers and DNS suffixes). It calls no Windows function, so `tests/unproved/std_windows.sh` runs it on Linux, on
-//! lists that the test builds in memory in the layout of the SDK (`helpers/net.rt`); `resolve.rt` makes the call.
+//! The plain code behind the Windows twins of `net/lookup.rt` and `net/dns/settings.rt`: which names are `localhost` or
+//! a number, the byte-order mark of a hosts file, and the reading of what `GetAdaptersAddresses` gives (the machine's
+//! name servers and DNS suffixes). It calls no Windows function, so `tests/unproved/std_windows.sh` runs it on Linux,
+//! on lists that the test builds in memory in the layout of the SDK (`helpers/net.rt`); `resolve.rt` makes the call.
 //!
 //! **A list that Windows gives is untrusted memory.** `read_adapters` is given the start and the length of the buffer
 //! that it was filled in, and every pointer that it follows (the next adapter, the next name server, a `sockaddr`, a
@@ -75,6 +75,54 @@ pub fn is_local_name(host: &[u8]) -> bool {
         return true;
     }
     name.len() >= 10 && name[name.len() - 10..].eq_ignore_ascii_case(b".localhost")
+}
+
+/// Whether a part between the dots of a name is empty (one dot may end the name). No name has such a part, but Windows'
+/// `GetAddrInfoW` takes an empty text, and `..localmachine`, for every address of this machine.
+pub fn has_empty_part(host: &[u8]) -> bool {
+    let name = match host.strip_suffix(b".") {
+        Some(name) => name,
+        None => host,
+    };
+    let mut was_dot = true;
+    let mut index = 0;
+    while index < name.len() {
+        if name[index] == b'.' && was_dot {
+            return true;
+        }
+        was_dot = name[index] == b'.';
+        index += 1;
+    }
+    was_dot
+}
+
+/// Whether the last part of a name is a number (`127.1`, `2130706433`, `0x7f.1.`). No name of the network ends so, but
+/// Windows' `GetAddrInfoW` reads such a text as an IPv4 address in one of the old ways to write one. It is not asked
+/// for them, so that a text that `IpAddr` does not parse is not an address by another door: on Linux it is an unknown
+/// name.
+pub fn ends_in_number(host: &[u8]) -> bool {
+    let name = match host.strip_suffix(b".") {
+        Some(name) => name,
+        None => host,
+    };
+    let mut start = name.len();
+    while start > 0 && name[start - 1] != b'.' {
+        start -= 1;
+    }
+    let last = &name[start..];
+    let hex = last.len() >= 2 && last[0] == b'0' && (last[1] == b'x' || last[1] == b'X');
+    let digits = if hex { &last[2..] } else { last };
+    if digits.is_empty() {
+        return hex;
+    }
+    let mut index = 0;
+    while index < digits.len() {
+        if !(if hex { digits[index].is_ascii_hexdigit() } else { digits[index].is_ascii_digit() }) {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 /// A hosts file that was saved as UTF-8 with a signature starts with the bytes EF BB BF, which are not part of the

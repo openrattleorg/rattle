@@ -15,7 +15,9 @@
 use std::io::{IoSlice, IoSliceMut};
 use std::os::linux;
 use std::os::windows::consts::{FILE_ATTRIBUTE_NORMAL, GENERIC_READ, GENERIC_WRITE, OPEN_EXISTING};
-use std::os::windows::files::{pread64, preadv, preadv2, pwrite64, pwritev, pwritev2, readv, writev};
+use std::os::windows::files::{
+    pread64, preadv, preadv2, pwrite64, pwritev, pwritev2, readv, seek_read, seek_write, writev,
+};
 use std::os::windows::kernel32::{
     CloseHandle, CreateFileW, CreatePipe, DuplicateHandle, GetCurrentProcess, MoveFileExW, ReOpenFile,
 };
@@ -29,6 +31,8 @@ const O_APPEND: u32 = 0o2000;
 const O_DIRECTORY: u32 = 0o200000;
 
 const EBADF: isize = 9;
+const EAGAIN: isize = 11;
+const EACCES: isize = 13;
 const EBUSY: isize = 16;
 const EISDIR: isize = 21;
 const EINVAL: isize = 22;
@@ -188,6 +192,8 @@ fn main() -> u8 {
     ok_vectors(r);
     // 6. The `2` calls, and the orders of the checks.
     ok_orders(r);
+    // 7. What the second handle is refused: a lock, and a file that has become read-only.
+    ok_refusals(r);
 
     if r.first == 0 {
         r.text.extend_from_slice(b"positional ok\n");
@@ -495,10 +501,46 @@ fn ok_handles(r: &mut Report) {
     };
     r.check(4, "open e2.bin with no sharing", exclusive != INVALID_HANDLE);
     let x = exclusive as isize;
-    r.check(4, "pread on a handle opened without sharing is EBUSY", linux::pread64(x as u32, &mut one, 0) == -EBUSY);
-    r.check(4, "pwrite on a handle opened without sharing is EBUSY", pwrite(x, b"x", 0) == -EBUSY);
+    r.check(4, "pread on a handle opened without sharing is EBUSY", pread(x, 2, 3).0 == -EBUSY);
+    r.check(4, "pwrite on a handle opened without sharing is EBUSY", pwrite(x, b"X", 9) == -EBUSY);
     r.check(4, "a plain read of the same handle works", take(x, 2) == b"ab");
     unsafe { CloseHandle(exclusive) };
+}
+
+/// What a second handle is refused: a file that the descriptor has locked, and one that has become read-only. The calls
+/// say so and change nothing, and `read`, `write`, `seek_read` and `seek_write` of the descriptor work.
+fn ok_refusals(r: &mut Report) {
+    r.check(7, "make o.bin", make("o.bin", b"0123456789"));
+    let f = open("o.bin", O_RDWR);
+    let g = open("o.bin", O_RDWR);
+    r.check(7, "seek to 3", linux::lseek(f as u32, 3, 0) == 3);
+    r.check(7, "LOCK_EX", linux::flock(f as u32, 2) == 0);
+    r.check(7, "pwrite of a file that the descriptor has locked", pwrite(f, b"ab", 0) == -EAGAIN);
+    r.check(7, "pread of it", pread(f, 3, 0).0 == -EAGAIN);
+    let mut two = [0u8; 2];
+    let mut lists = [Forged { start: two.as_mut_ptr(), size: 2 }];
+    let got = unsafe { preadv(f as u32, lists.as_mut_ptr() as *mut IoSliceMut, 1, 6) };
+    r.check(7, "preadv of it", got == -EAGAIN);
+    r.check(7, "another descriptor is kept out", pread(g, 1, 0).0 == -EAGAIN && pwrite(g, b"x", 0) == -EAGAIN);
+    r.check(7, "the positions stay", position(f) == 3 && position(g) == 0);
+    r.check(7, "a plain write goes to the position", linux::write(f as u32, b"Z") == 1 && position(f) == 4);
+    r.check(7, "seek_write", unsafe { seek_write(f as u32, b"ab".as_ptr(), 2, 0) } == 2 && position(f) == 2);
+    r.check(7, "seek_read", unsafe { seek_read(f as u32, two.as_mut_ptr(), 2, 1) } == 2 && two == *b"b2");
+    r.check(7, "LOCK_SH", linux::flock(f as u32, 1) == 0);
+    let ab = (2, b"ab".to_vec());
+    r.check(7, "pread with a shared lock", pread(f, 2, 0) == ab && pread(g, 2, 0) == ab);
+    r.check(7, "a shared lock denies writes, to its holder too", pwrite(f, b"x", 0) == -EAGAIN);
+    r.check(7, "LOCK_UN", linux::flock(f as u32, 8) == 0);
+    shut(g);
+
+    r.check(7, "seek to 4", linux::lseek(f as u32, 4, 0) == 4);
+    r.check(7, "make the file read-only", linux::fchmod(f as u32, 0o444) == 0);
+    r.check(7, "a new descriptor cannot write it", open("o.bin", O_RDWR) == -EACCES);
+    r.check(7, "nor can pwrite of the one that was there before", pwrite(f, b"cd", 4) == -EACCES);
+    r.check(7, "a plain write of that one can", linux::write(f as u32, b"Y") == 1);
+    r.check(7, "make it writable", linux::fchmod(f as u32, 0o644) == 0);
+    shut(f);
+    r.check(7, "the bytes are there", contents("o.bin") == Some(b"ab2ZY56789".to_vec()));
 }
 
 fn ok_vectors(r: &mut Report) {

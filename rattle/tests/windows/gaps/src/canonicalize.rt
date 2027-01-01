@@ -1,0 +1,78 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// `fs::canonicalize` answers with the file that Windows opens by the same name: written in other letters, as `C:name`,
+// through a junction, in a working directory that is a junction, and with a `..` behind a junction, which Windows takes
+// away before it follows any. A file in a folder whose name ends in a dot or a space is that file, and not one of the
+// folder without them. A program that rustc builds from this prints the same.
+#![dialect(Rust)]
+
+use std::path::Path;
+use std::process::Command;
+use std::{env, fs, io};
+
+/// Prints the answer for `name` from the scratch folder on.
+fn show(root: &Path, what: &str, name: &str) {
+    match fs::canonicalize(name) {
+        Ok(path) => match path.strip_prefix(root) {
+            Ok(rest) => println!("{what}: {}", rest.display()),
+            Err(_) => println!("{what}: elsewhere, {}", path.display()),
+        },
+        Err(error) => println!("{what}: {:?}", error.kind()),
+    }
+}
+
+fn main() -> io::Result<()> {
+    let root = fs::canonicalize(env::args().nth(1).unwrap())?;
+    // Windows takes a name with `\\?\` as it is written. Rust's answer has it already.
+    let text = root.to_str().unwrap();
+    let exact = if text.starts_with("\\\\?\\") { text.to_string() } else { format!("\\\\?\\{text}") };
+    let (plain, drive) = (&exact[4..], &exact[4..6]);
+    env::set_current_dir(plain)?;
+
+    fs::create_dir_all("Real/Inner")?;
+    fs::write("notes.txt", "")?;
+    fs::write("Real/notes.txt", "")?;
+    fs::write("Real/Inner/In.txt", "")?;
+    // A junction needs no right that a symbolic link would need.
+    let made = Command::new("cmd").args(["/c", "mklink", "/J", "link", "Real\\Inner"]).output()?;
+    println!("junction made: {}", made.status.success());
+
+    show(&root, "relative", "notes.txt");
+    show(&root, "other letters", "REAL/inner/IN.TXT");
+    show(&root, "a drive and no root", &format!("{drive}notes.txt"));
+    show(&root, "dots and a slash at the end", "./Real/./Inner/");
+    show(&root, "a junction", "link");
+    show(&root, "below a junction", "link/in.txt");
+    show(&root, "a junction and `..`", "link/../notes.txt");
+    show(&root, "missing", "none");
+    println!("NUL: {}", if fs::canonicalize("NUL").is_err() { "an error" } else { "a path" });
+    env::set_current_dir("link")?;
+    show(&root, "relative, in a junction", "in.txt");
+    show(&root, "absolute, in a junction", &format!("{plain}\\notes.txt"));
+    env::set_current_dir(plain)?;
+
+    // Without `\\?\`, Windows takes the dot and the space from the end of these two, and finds an empty folder.
+    for (name, other) in [("dot.", "dot"), ("space ", "space")] {
+        fs::create_dir(other)?;
+        let folder = format!("{exact}\\{name}");
+        fs::create_dir(&folder)?;
+        fs::write(format!("{folder}\\in.txt"), name)?;
+        let found = fs::canonicalize(format!("{folder}\\in.txt"))?;
+        let beside = fs::read_dir(found.parent().unwrap())?.count();
+        println!("{:?}: {:?}, {beside} in its folder", name, fs::read_to_string(&found)?);
+        fs::remove_dir_all(&folder)?;
+    }
+
+    // Longer than the 260 units that Windows takes without `\\?\`.
+    let mut deep = exact.clone();
+    for letter in ["d", "e", "f"] {
+        deep.push('\\');
+        deep.push_str(&letter.repeat(100));
+        fs::create_dir(&deep)?;
+    }
+    fs::write(format!("{deep}\\in.txt"), "deep")?;
+    let found = fs::canonicalize(format!("{deep}\\IN.TXT"))?;
+    println!("deep: {}, {:?}", found.starts_with(&root), fs::read_to_string(&found)?);
+    fs::remove_dir_all(format!("{exact}\\{}", "d".repeat(100)))
+}

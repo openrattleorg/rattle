@@ -13,9 +13,9 @@ or, if the machine has no Python, anywhere with Python 3, and then on Windows:
     python check.py cpp sdk_check.cpp
     cl /nologo /EHsc /std:c++17 /utf-8 sdk_check.cpp && sdk_check.exe
 
-It prints the compiler and SDK versions, one `FAIL` line for each thing that differs, then `N checks, M failed`, and exits with 1 if `M` is not 0. `VCVARS` names the `vcvars64.bat` that `run` uses.
+`run` leaves `sdk_check.cpp`, `.obj` and `.exe` in the folder that it is started in, so start it in one of your own. It prints the compiler and SDK versions, one `FAIL` line for each thing that differs, then `N checks, M failed`, and exits with 1 if `M` is not 0. `VCVARS` names the `vcvars64.bat` that `run` uses.
 
-On Linux, `python3 check.py errno` compares the `E...` numbers of `error.rt` with the host's.
+On Linux, `rattle/tests/unproved/std_windows.sh` writes the program without building it, so a declaration that `check.py` can't read, or a struct that it has no SDK name for, fails in CI. `python3 check.py errno` compares the `E...` numbers of `error.rt` with the host's.
 
 ## What it checks
 

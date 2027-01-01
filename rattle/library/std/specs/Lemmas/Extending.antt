@@ -1,0 +1,109 @@
+-- Copyright 2026 The Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a caller learns from a collection's own `extend`, whose contract says `AddsEach`.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Utf8 use encode, encode_all
+from Rattle.core.specs.Traits.Cmp use IsTotalOrder, Ordering, is_eq
+from Rattle.core.specs.Traits.Hash use IsFunction
+from Rattle.core.specs.Traits.Iterator use Takes
+from Rattle.core.specs.Traits.Iterator.Accumulate use AlwaysTakes
+from Rattle.std.specs.Collections.BTree use Alters, BTreeMap, entries, has, is_some, lookup
+use Rattle.std.specs.Collections.Hashed as hashed
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Where the items lead, one after the other.
+abbrev pub led_by : {A R : Type 0} (next : R → A → R) → R → List A → R
+led_by _ seen [] = seen
+led_by next seen (x ∷ xs) = led_by next (next seen x) xs
+
+mod _ {C A R : Type 0} (adds : C → A → C → Type 0) (seen : C → R) (next : R → A → R) where
+  -- If adding an item changes what is seen only by that item, the items alone say what is seen at the end.
+  pub sees_each : ((before : C) (x : A) (after : C) → adds before x after → seen after ≡ next (seen before) x)
+      → (before : C) (xs : List A) (after : C)
+      → Takes (AlwaysTakes adds) before xs after
+      → seen after ≡ led_by next (seen before) xs
+  sees_each _ _ [] _ same = ap seen (sym same)
+  sees_each steps before (x ∷ xs) after (middle, step, others) =
+      sees_each steps middle xs after others ∙ ap (λ it. led_by next it xs) (steps before x middle step.0)
+
+-- ---- Text
+
+-- The text of each item in turn.
+abbrev pub all_texts : {A : Type 0} → (A → List ℕ) → List A → List ℕ
+all_texts _ [] = []
+all_texts text (x ∷ xs) = text x ++ all_texts text xs
+
+pub adds_texts : {A : Type 0} (text : A → List ℕ) (before : List ℕ) (xs : List A) (after : List ℕ)
+    → Takes (AlwaysTakes λ start (x : A) end. end ≡ start ++ text x) before xs after
+    → after ≡ before ++ all_texts text xs
+adds_texts _ before [] _ same = sym same ∙ sym (append-nil before)
+adds_texts text before (x ∷ xs) after (middle, (step, _), others) =
+    adds_texts text middle xs after others
+    ∙ ap (λ it. it ++ all_texts text xs) step
+    ∙ append_assoc before (text x) (all_texts text xs)
+
+pub texts_of_characters : (xs : List ℕ) → all_texts encode xs ≡ encode_all xs
+texts_of_characters [] = refl
+texts_of_characters (x ∷ xs) = ap (λ it. encode x ++ it) (texts_of_characters xs)
+
+-- ---- Ordered maps and sets
+
+-- Of the entries whose key ties with `sought`, the last one's value, or else what was found before.
+abbrev pub last_value : {K V : Type 0} (is_sought : K → Bool) (found : Option V) → List (K × V) → Option V
+last_value is_sought = led_by λ found item. cond (is_sought item.0) (some item.1) found
+
+pub map_extended : {K V : Type 0} {cmp : K → K → Ordering} → IsTotalOrder cmp
+    → (sought : K) (before : BTreeMap K V) (xs : List (K × V)) (after : BTreeMap K V)
+    → Takes (AlwaysTakes λ start (item : K × V) end. Alters cmp start end (cmp item.0) (some item) (some item.1))
+        before xs after
+    → lookup (cmp sought) (entries after)
+      ≡ last_value (λ key. is_eq (cmp sought key)) (lookup (cmp sought) (entries before)) xs
+map_extended {cmp = cmp} order sought =
+    sees_each _ (λ map. lookup (cmp sought) (entries map)) _
+      λ start item end ((valid, _), is).
+        ap (lookup (cmp sought)) is ∙ lookup-inserted order item.0 item.1 sought (entries start) valid.ascends
+
+-- Whether one of the keys is sought, or was there before.
+abbrev pub is_one : {K : Type 0} (is_sought : K → Bool) (found : Bool) → List K → Bool
+is_one is_sought = led_by λ found key. is_sought key || found
+
+still_there : (is_sought : Bool) (found : Option (Unit {0}))
+    → is_some (cond is_sought (some tt) found) ≡ (is_sought || is_some found)
+still_there true _ = refl
+still_there false _ = refl
+
+pub set_extended : {K : Type 0} {cmp : K → K → Ordering} → IsTotalOrder cmp
+    → (sought : K) (before : BTreeMap K (Unit {0})) (xs : List K) (after : BTreeMap K (Unit {0}))
+    → Takes (AlwaysTakes λ start (key : K) end. Alters cmp start end (cmp key) (some (key, tt)) (some tt))
+        before xs after
+    → has (cmp sought) after ≡ is_one (λ key. is_eq (cmp sought key)) (has (cmp sought) before) xs
+set_extended {cmp = cmp} order sought =
+    sees_each _ (has (cmp sought)) _
+      λ start key end ((valid, _), is).
+        ap (λ it. is_some (lookup (cmp sought) it)) is
+        ∙ ap is_some (lookup-inserted order key tt sought (entries start) valid.ascends)
+        ∙ still_there (is_eq (cmp sought key)) (lookup (cmp sought) (entries start))
+
+-- ---- Hashed maps and sets
+
+mod _ {K : Type 0} (eq : K → K → Bool) (hash : K → ℕ → Type 0) where
+  pub hash_map_extended : {V : Type 0} → IsFunction hash
+      → (sought : K) (before : hashed.Map K V) (xs : List (K × V)) (after : hashed.Map K V)
+      → Takes (AlwaysTakes λ start item end. IsFunction hash → hashed.Inserts eq hash item start end) before xs after
+      → hashed.lookup after (eq sought)
+        ≡ last_value (λ key. eq key sought) (hashed.lookup before (eq sought)) xs
+  hash_map_extended fixed sought =
+      sees_each _ (λ map. hashed.lookup map (eq sought)) _
+        λ _ _ _ inserts. (inserts fixed).0.lookups sought
+
+  pub hash_set_extended : IsFunction hash
+      → (sought : K) (before : hashed.Set K) (xs : List K) (after : hashed.Set K)
+      → Takes (AlwaysTakes λ start key end. IsFunction hash → hashed.Adds eq hash key start end) before xs after
+      → hashed.has after (eq sought) ≡ is_one (eq sought) (hashed.has before (eq sought)) xs
+  hash_set_extended fixed sought =
+      sees_each _ (λ set. hashed.has set (eq sought)) _ λ _ _ _ adds. (adds fixed).members sought

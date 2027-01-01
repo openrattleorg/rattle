@@ -48,18 +48,16 @@
 pub mod pure;
 
 use crate::os::windows::consts::FILE_ATTRIBUTE_DIRECTORY;
-use crate::os::windows::consts::FileAttributeTagInfo as TAG_CLASS;
 use crate::os::windows::error::{EBADF, ENAMETOOLONG, ENOENT, ENOTDIR, errno_of};
-use crate::os::windows::kernel32::{
-    CloseHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW, GetLastError,
-};
-use crate::os::windows::types::{FileAttributeTagInfo, Handle};
+use crate::os::windows::files::tag_of;
+use crate::os::windows::kernel32::{CloseHandle, GetFinalPathNameByHandleW, GetFullPathNameW, GetLastError};
+use crate::os::windows::types::Handle;
 use crate::os::windows::wide::to_wide;
 use crate::vec::Vec;
 
 use self::pure::{
-    MOST_UNITS, SHAPE_DOT, SHAPE_ESCAPES, SHAPE_ONE, is_anchored, is_prefixed, is_where_expected, join_below, join_one,
-    shape_of, strip_verbatim, units_from, verbatim_of,
+    MOST_UNITS, SHAPE_DOT, SHAPE_ESCAPES, SHAPE_ONE, folder_length, is_absolute, is_anchored, is_verbatim,
+    is_where_expected, join_below, join_one, shape_of, strip_verbatim, units_from, verbatim_of,
 };
 
 /// `AT_FDCWD` as a `u32`: -100.
@@ -148,19 +146,53 @@ fn full_name(name: &[u16]) -> Result<Vec<u16>, u16> {
     }
 }
 
+/// `name` (`final_path_of`'s answer) without its `\\?\`, if it means the same file then, and else as it is.
+///
+/// Windows takes a name with the prefix as it is written, and changes any other first (`GetFullPathNameW`): the dots
+/// and spaces at its end go, and a last component such as `NUL` can be a device. So the prefix goes only if
+/// `GetFullPathNameW` changes nothing. It is asked for each folder above too, since a program takes the `parent()` of a
+/// path, and Windows leaves `C:\dir \file` alone but makes `C:\dir` of `C:\dir `. If it fails, the prefix stays.
+///
+/// The length does not count: `lengthen` puts the prefix on again where a name needs it.
+#[partial]
+#[unconfined]
+pub fn without_prefix(name: Vec<u16>) -> Vec<u16> {
+    let plain = strip_verbatim(&name);
+    if is_verbatim(&plain) {
+        return name;
+    }
+    let mut part = plain.clone();
+    loop {
+        part.push(0);
+        let full = match full_name(&part) {
+            Ok(full) => full,
+            Err(_) => return name,
+        };
+        part.pop();
+        if full != part {
+            return name;
+        }
+        match folder_length(&part) {
+            Some(length) => part.truncate(length),
+            None => return plain,
+        }
+    }
+}
+
 /// `name` (zero-ended) as a name that Windows takes whatever its length.
 ///
 /// What counts is the length of the name once it is absolute, not of the name that was given. Microsoft's pages for
 /// `CreateFileW` ("Maximum Path Length Limitation") and `CreateDirectoryW` give 260 units for a path with its zero, and
 /// 248 for a directory's, and a short relative name in a deep working directory is over that. So a name that is not
 /// absolute is made so with `GetFullPathNameW`, and the `\\?\` prefix goes on when the result, with its zero, has 248
-/// units or more. A name that is absolute and short, and one that has the prefix already, are left alone. If
-/// `GetFullPathNameW` fails for a short name, the name is passed as it is, and `CreateFileW` gives the error; there is
-/// no second try after an error.
+/// units or more. A name that is absolute and short, and one that has the prefix already, are left alone. `C:name` and
+/// `\name` are not absolute, and `//?/C:/name` and `\\.\C:\name` do not have the prefix. If `GetFullPathNameW` fails
+/// for a short name, the name is passed as it is, and `CreateFileW` gives the error; there is no second try after an
+/// error.
 #[partial]
 #[unconfined]
 fn lengthen(name: Vec<u16>) -> Result<Vec<u16>, u16> {
-    if is_prefixed(&name) || (name.len() < 248 && is_anchored(&name)) {
+    if is_verbatim(&name) || (name.len() < 248 && is_absolute(&name)) {
         return Ok(name);
     }
     let full = match full_name(&name) {
@@ -182,13 +214,7 @@ fn lengthen(name: Vec<u16>) -> Result<Vec<u16>, u16> {
 #[partial]
 #[unconfined]
 fn is_directory_handle(handle: Handle) -> Result<bool, u16> {
-    let mut tag = FileAttributeTagInfo { attributes: 0, reparse_tag: 0 };
-    let size = core::mem::size_of::<FileAttributeTagInfo>() as u32;
-    let at = &mut tag as *mut FileAttributeTagInfo as *mut u8;
-    if unsafe { GetFileInformationByHandleEx(handle, TAG_CLASS, at, size) } == 0 {
-        return Err(errno_of(unsafe { GetLastError() }));
-    }
-    Ok(tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+    Ok(tag_of(handle)?.attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
 }
 
 /// `path` (bytes, no zero) as a name for Windows. `base` is the handle of the directory descriptor that a relative name

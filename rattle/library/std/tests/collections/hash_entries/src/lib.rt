@@ -61,3 +61,55 @@ pub fn only_looks(map: &mut HashMap<u32, u8>, key: u32) -> bool
     let is_occupied = matches!(map.entry(key), Entry::Occupied(_));
     is_occupied == map.contains_key(&key)
 }
+
+// The dialect's entries have no laws about equality or hashing. These callers take the entry
+// itself: they need no assumption about a second lookup finding the key.
+use std::lang::rust::collections::{Entry as Loose, VacantEntry};
+
+pub fn fill(entry: VacantEntry<'_, u32, u8>) -> u8
+    ensures { result ≡ 7 }
+{
+    *Loose::Vacant(entry).or_insert(7)
+}
+
+pub fn from_key(entry: VacantEntry<'_, u32, u32>) -> u32
+    ensures { result ≡ entry.1 }
+{
+    *Loose::Vacant(entry).or_insert_with_key(
+        |key: &u32| ensures { result ≡ key.now } { *key },
+    )
+}
+
+pub fn starts_at_zero(entry: VacantEntry<'_, u32, u8>) -> u8
+    ensures { result ≡ 0 }
+{
+    *Loose::Vacant(entry).or_default()
+}
+
+pub fn keep_key(entry: VacantEntry<'_, u32, u8>) -> u32
+    ensures { result ≡ entry.1 }
+    ensures { entry.0.new ≡ entry.0.old }
+{
+    entry.into_key()
+}
+
+pub fn borrow_key(entry: &Loose<'_, u32, u8>) -> u32
+    ensures { (it : _) → entry.now ≡ inr it → result ≡ it.1 }
+{
+    *entry.key()
+}
+
+pub fn insert_and_read(entry: Loose<'_, u32, u8>) -> u8
+    ensures { result ≡ 9 }
+{
+    *entry.insert_entry(9).get()
+}
+
+pub fn change_or_fill(entry: Loose<'_, u32, u8>) -> u8
+    ensures { result ≡ 3 }
+{
+    let entry = entry.and_modify(
+        |value: &mut u8| ensures { value.new ≡ 3 } { *value = 3 },
+    );
+    *entry.or_insert_with(|| ensures { result ≡ 3 } { 3 })
+}

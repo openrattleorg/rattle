@@ -54,14 +54,25 @@ impl<K, V, F: FnMut(&K, &mut V) -> bool + Unconditional> Iterator for ExtractIf<
 }
 
 impl<'a, K, V> Entry<'a, K, V> {
-    pub fn key(&self) -> &K {
+    pub fn key(&self) -> &K
+        ensures {
+            elim self.now [
+              | inl it ↦ (value : V) × specs.raw.HasEntry it.0.old it.1 (result.now, value)
+              | inr it ↦ result.now ≡ it.1
+            ]
+        }
+    {
         match self {
             Entry::Occupied(entry) => entry.key(),
             Entry::Vacant(entry) => entry.key(),
         }
     }
 
-    pub fn or_insert_with_key<F: FnOnce(&K) -> V + Unconditional + Drop>(self, make: F) -> &'a mut V {
+    pub fn or_insert_with_key<F: FnOnce(&K) -> V + Unconditional + Drop>(self, make: F) -> &'a mut V
+        ensures { specs.raw.LendsValue self result }
+        ensures vacant { (it : _) → self ≡ inr it → F-FnOnce.post make (record { now = it.1 }) result.old }
+        ensures unused { (it : _) → self ≡ inl it → F-Drop.dropped make }
+    {
         match self {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -74,6 +85,15 @@ impl<'a, K, V> Entry<'a, K, V> {
     pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V>
     where
         V: Drop,
+        ensures occupied {
+            (it : _) → self ≡ inl it → (result.1 ≡ it.1) × (result.0.new ≡ it.0.new)
+            × (key : K) × (old : V) × V-Drop.dropped old
+            × specs.raw.Writes it.1 (key, old) (key, value) it.0.old result.0.old
+        }
+        ensures vacant {
+            (it : _) → self ≡ inr it → (result.0.new ≡ it.0.new)
+            × specs.raw.Puts it.2 (it.1, value) result.1 it.0.old result.0.old
+        }
     {
         match self {
             Entry::Occupied(mut entry) => {
@@ -86,7 +106,9 @@ impl<'a, K, V> Entry<'a, K, V> {
 }
 
 impl<'a, K, V> VacantEntry<'a, K, V> {
-    pub fn into_key(self) -> K {
+    pub fn into_key(self) -> K
+        ensures { (result ≡ self.1) × (self.0.new ≡ self.0.old) }
+    {
         self.key
     }
 

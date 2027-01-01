@@ -13,11 +13,11 @@ use std::os::linux;
 use std::os::windows::consts::{
     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileDispositionInfo, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, STD_OUTPUT_HANDLE,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, STD_OUTPUT_HANDLE,
 };
 use std::os::windows::kernel32::{
     CloseHandle, CreateFileW, DeviceIoControl, GetFileAttributesW, GetStdHandle, ReadFile, SetFileAttributesW,
-    SetFileInformationByHandle, WriteFile,
+    WriteFile,
 };
 use std::os::windows::dirs::cwd::current_exe_bytes;
 use std::os::windows::paths::{confirm, resolve};
@@ -30,7 +30,6 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_LIST_DIRECTORY: u32 = 1;
 const SHARE_ALL: u32 = FILE_SHARE_READ + FILE_SHARE_WRITE + FILE_SHARE_DELETE;
-const DELETE: u32 = 0x10000;
 const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
 const INVALID: usize = 0xFFFF_FFFF_FFFF_FFFF;
 
@@ -343,19 +342,6 @@ fn make_odd_reparse(path: &str) -> bool {
     made != 0
 }
 
-/// Deletes a file by its UTF-16 name (with a zero), which no path of `std` can spell if it holds an unpaired surrogate.
-fn delete_units(name: &Vec<u16>) -> bool {
-    let none: *mut u8 = 0 as *mut u8;
-    let handle = unsafe {
-        CreateFileW(name.as_ptr(), DELETE, SHARE_ALL, none, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0)
-    };
-    if handle == INVALID { return false; }
-    let mut information: u8 = 1;
-    let done = unsafe { SetFileInformationByHandle(handle, FileDispositionInfo, &mut information as *mut u8, 1) };
-    unsafe { CloseHandle(handle) };
-    done != 0
-}
-
 fn contains(all: &Vec<String>, wanted: &str) -> bool {
     for name in all.iter() { if name == wanted { return true; } }
     false
@@ -616,7 +602,7 @@ fn main() -> u8 {
         None => c.is(false, "list with buffers of 1024 bytes"),
     }
     drop_handle(handle);
-    // a name that is no UTF-16 (an unpaired surrogate) comes back as U+FFFD
+    // a name that is no UTF-16 (an unpaired surrogate) comes back with three bytes for it, and they name the file
     let mut odd = units(&format!("{}/odd-", listing));
     odd.pop();
     odd.push(0xD800);
@@ -627,8 +613,11 @@ fn main() -> u8 {
     c.is(odd_handle != INVALID, "a file whose name has an unpaired surrogate");
     drop_handle(odd_handle);
     let got = names(&listing);
-    c.is(contains(&got, "odd-\u{fffd}x"), "the unpaired surrogate comes back as U+FFFD");
-    c.is(delete_units(&odd), "the file with the unpaired surrogate is deleted by its UTF-16 name");
+    // (`names` shows each of the three bytes, which are no UTF-8, as U+FFFD)
+    c.is(contains(&got, "odd-\u{fffd}\u{fffd}\u{fffd}x"), "the unpaired surrogate comes back as three bytes");
+    let mut by_bytes = format!("{}/odd-", listing).into_bytes();
+    by_bytes.extend([0xED, 0xA0, 0x80, 0x78, 0]);
+    c.works(linux::unlinkat(AT_FDCWD, by_bytes.as_slice(), 0), "the file with the unpaired surrogate is deleted by those bytes");
 
     // a big directory: more entries than one buffer holds
     let big = format!("{}/big", base);

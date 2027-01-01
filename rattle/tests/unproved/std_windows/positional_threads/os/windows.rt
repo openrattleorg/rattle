@@ -1,0 +1,352 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The modules of `std::os::windows` that the program runs (copied here by the test script, as they are in `std`), and
+//! a `kernel32` of its own, since the real one imports from Windows. It has one file, whose file objects have a
+//! position and a lock, and handles, of which several can be of one object. Its rules are those of Microsoft's pages:
+//!
+//! - `WriteFile` and `ReadFile`: with an offset they start there, and "the file pointer" is updated all the same;
+//! - `DuplicateHandle`: "the current file position is always the same for both handles";
+//! - `LockFileEx`: a lock keeps out every other object, and a shared one keeps writes out of its own object too.
+//!
+//! A file that `finish_later` was called for finishes its placed calls only in the second wait for its handle.
+//!
+//! After each of its calls `OTHER` runs, if it is set: what another thread does at that moment.
+
+pub mod consts;
+pub mod error;
+pub mod files;
+pub mod handle;
+pub mod types;
+
+pub mod net {
+    pub fn is_socket(_file: u32) -> bool {
+        false
+    }
+    pub fn close_socket(_file: u32) -> isize {
+        -9
+    }
+    pub fn read_socket(_file: u32, _buffer: *mut u8, _size: usize) -> isize {
+        -9
+    }
+    pub fn write_socket(_file: u32, _bytes: *const u8, _size: usize) -> isize {
+        -9
+    }
+}
+
+pub mod kernel32 {
+    use super::consts::{
+        ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_LOCK_VIOLATION, FILE_APPEND_DATA, FILE_CURRENT, FILE_READ_DATA,
+        FILE_TYPE_DISK, FILE_WRITE_DATA, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use super::types::{Handle, Overlapped};
+    use std::sync::Mutex;
+    use std::vec::Vec;
+
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const EVERYTHING: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Lock {
+        No,
+        Shared,
+        Exclusive,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Object {
+        position: usize,
+        lock: Lock,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Opened {
+        object: usize,
+        rights: u32,
+        closed: bool,
+    }
+
+    pub struct State {
+        bytes: Vec<u8>,
+        objects: Vec<Object>,
+        handles: Vec<Opened>,
+        last_error: u32,
+        /// What `ReOpenFile` fails with, or 0.
+        refusal: u32,
+        /// Whether a placed call is only begun, and then how many waits it has seen and what it was asked.
+        is_later: bool,
+        waits: u32,
+        begun: Option<Begun>,
+    }
+
+    /// A call that is not done: its file, buffer, size and place, and whether it writes.
+    #[derive(Clone, Copy)]
+    struct Begun {
+        file: Handle,
+        at: usize,
+        size: usize,
+        place: usize,
+        writing: bool,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        bytes: Vec::new(),
+        objects: Vec::new(),
+        handles: Vec::new(),
+        last_error: 0,
+        refusal: 0,
+        is_later: false,
+        waits: 0,
+        begun: None,
+    });
+    pub static OTHER: Mutex<Option<fn()>> = Mutex::new(None);
+
+    impl State {
+        fn add(&mut self, object: Option<usize>, rights: u32) -> Handle {
+            let object = match object {
+                Some(object) => object,
+                None => {
+                    self.objects.push(Object { position: 0, lock: Lock::No });
+                    self.objects.len() - 1
+                }
+            };
+            self.handles.push(Opened { object, rights, closed: false });
+            self.handles.len() * 4
+        }
+
+        fn find(&mut self, handle: Handle) -> Option<Opened> {
+            let found = (handle / 4).checked_sub(1).and_then(|at| self.handles.get(at).copied());
+            match found {
+                Some(opened) if !opened.closed => Some(opened),
+                _ => {
+                    self.last_error = ERROR_INVALID_HANDLE;
+                    None
+                }
+            }
+        }
+
+        fn is_locked(&self, object: usize, writing: bool) -> bool {
+            let mut at = 0;
+            while at < self.objects.len() {
+                match self.objects[at].lock {
+                    Lock::No => {}
+                    Lock::Shared if !writing => {}
+                    Lock::Exclusive if at == object => {}
+                    _ => return true,
+                }
+                at += 1;
+            }
+            false
+        }
+    }
+
+    /// `body`, and then the other thread's turn, which has a last error of its own.
+    fn call<T>(body: impl FnOnce(&mut State) -> T) -> T {
+        let answer = body(&mut *STATE.lock().unwrap());
+        let other = OTHER.lock().unwrap().take();
+        if let Some(turn) = other {
+            let last_error = STATE.lock().unwrap().last_error;
+            turn();
+            STATE.lock().unwrap().last_error = last_error;
+            *OTHER.lock().unwrap() = Some(turn);
+        }
+        answer
+    }
+
+    // ---- What the program sets up and looks at
+
+    /// Starts again with a file of these bytes, and gives a descriptor of it that may read and write.
+    pub fn start(bytes: &[u8]) -> u32 {
+        let mut state = STATE.lock().unwrap();
+        state.bytes = bytes.to_vec();
+        state.objects.clear();
+        state.handles.clear();
+        state.refusal = 0;
+        state.is_later = false;
+        state.begun = None;
+        state.add(None, EVERYTHING) as u32
+    }
+
+    /// One more descriptor of the file, with a position of its own, as another program has it.
+    pub fn open_again() -> u32 {
+        STATE.lock().unwrap().add(None, EVERYTHING) as u32
+    }
+
+    pub fn lock(file: u32, lock: Lock) {
+        let mut state = STATE.lock().unwrap();
+        let object = state.find(file as usize).unwrap().object;
+        state.objects[object].lock = lock;
+    }
+
+    pub fn refuse_reopening(code: u32) {
+        STATE.lock().unwrap().refusal = code;
+    }
+
+    /// From now on a placed call answers `ERROR_IO_PENDING`.
+    pub fn finish_later() {
+        STATE.lock().unwrap().is_later = true;
+    }
+
+    pub fn contents() -> Vec<u8> {
+        STATE.lock().unwrap().bytes.clone()
+    }
+
+    // ---- The functions of Windows
+
+    pub fn GetCurrentProcess() -> Handle {
+        usize::MAX
+    }
+    pub fn GetStdHandle(_which: u32) -> Handle {
+        0
+    }
+    pub fn GetLastError() -> u32 {
+        STATE.lock().unwrap().last_error
+    }
+    pub fn GetConsoleMode(_console: Handle, _mode: *mut u32) -> i32 {
+        0
+    }
+    pub fn GetFileType(file: Handle) -> u32 {
+        call(|state| if state.find(file).is_some() { FILE_TYPE_DISK } else { 0 })
+    }
+    pub fn GetFileSizeEx(_file: Handle, size: *mut i64) -> i32 {
+        call(|state| {
+            unsafe { *size = state.bytes.len() as i64 };
+            1
+        })
+    }
+    pub fn CloseHandle(object: Handle) -> i32 {
+        call(|state| {
+            if state.find(object).is_none() {
+                return 0;
+            }
+            state.handles[object / 4 - 1].closed = true;
+            1
+        })
+    }
+
+    pub fn DuplicateHandle(
+        _source_process: Handle, source: Handle, _target_process: Handle, target: *mut Handle, access: u32,
+        _inherit: i32, _options: u32,
+    ) -> i32 {
+        call(|state| {
+            let Some(opened) = state.find(source) else { return 0 };
+            if access & !opened.rights != 0 {
+                state.last_error = ERROR_ACCESS_DENIED;
+                return 0;
+            }
+            unsafe { *target = state.add(Some(opened.object), access) };
+            1
+        })
+    }
+
+    pub fn ReOpenFile(original: Handle, access: u32, _share: u32, _flags: u32) -> Handle {
+        call(|state| {
+            if state.find(original).is_none() {
+                return INVALID_HANDLE_VALUE;
+            }
+            if state.refusal != 0 {
+                state.last_error = state.refusal;
+                return INVALID_HANDLE_VALUE;
+            }
+            let read = if access & GENERIC_READ != 0 { FILE_READ_DATA } else { 0 };
+            let write = if access & GENERIC_WRITE != 0 { FILE_WRITE_DATA | FILE_APPEND_DATA } else { 0 };
+            state.add(None, read | write)
+        })
+    }
+
+    pub fn SetFilePointerEx(file: Handle, distance: i64, placed: *mut i64, method: u32) -> i32 {
+        call(|state| {
+            let Some(opened) = state.find(file) else { return 0 };
+            let from = if method == FILE_CURRENT { state.objects[opened.object].position } else { 0 };
+            let to = from as i64 + distance;
+            state.objects[opened.object].position = to as usize;
+            if placed as usize != 0 {
+                unsafe { *placed = to };
+            }
+            1
+        })
+    }
+
+    pub fn ReadFile(file: Handle, buffer: *mut u8, size: u32, done: *mut u32, place: *mut Overlapped) -> i32 {
+        call(|state| begin(state, file, buffer, size as usize, done, place, false))
+    }
+    pub fn WriteFile(file: Handle, bytes: *const u8, size: u32, done: *mut u32, place: *mut Overlapped) -> i32 {
+        call(|state| begin(state, file, bytes as *mut u8, size as usize, done, place, true))
+    }
+
+    /// The first wait ends for another call on the handle, and the second when the begun one is done.
+    pub fn WaitForSingleObject(handle: Handle, _milliseconds: u32) -> u32 {
+        call(|state| {
+            let Some(begun) = state.begun else { return u32::MAX };
+            state.waits += 1;
+            if begun.file != handle || state.waits < 2 {
+                return 0;
+            }
+            state.begun = None;
+            let place = begun.place as *mut Overlapped;
+            let mut count = 0u32;
+            let ok = transfer(state, handle, begun.at as *mut u8, begun.size, &mut count as *mut u32, place, begun.writing);
+            let status = match state.last_error {
+                _ if ok != 0 => 0,
+                ERROR_HANDLE_EOF => 0xC0000011,
+                ERROR_LOCK_VIOLATION => 0xC0000054,
+                _ => 0xC0000001,
+            };
+            unsafe {
+                (*place).internal_high = count as usize;
+                (*place).internal = status;
+            }
+            0
+        })
+    }
+
+    fn begin(
+        state: &mut State, file: Handle, at: *mut u8, size: usize, done: *mut u32, place: *mut Overlapped,
+        writing: bool,
+    ) -> i32 {
+        if !state.is_later || place as usize == 0 {
+            return transfer(state, file, at, size, done, place, writing);
+        }
+        unsafe { (*place).internal = 0x103 };
+        state.begun = Some(Begun { file, at: at as usize, size, place: place as usize, writing });
+        state.waits = 0;
+        state.last_error = 997;
+        0
+    }
+
+    fn transfer(
+        state: &mut State, file: Handle, at: *mut u8, size: usize, done: *mut u32, place: *mut Overlapped,
+        writing: bool,
+    ) -> i32 {
+        let Some(opened) = state.find(file) else { return 0 };
+        if opened.rights & (if writing { FILE_WRITE_DATA } else { FILE_READ_DATA }) == 0 {
+            state.last_error = ERROR_ACCESS_DENIED;
+            return 0;
+        }
+        if state.is_locked(opened.object, writing) {
+            state.last_error = ERROR_LOCK_VIOLATION;
+            return 0;
+        }
+        let is_placed = place as usize != 0;
+        let from = if is_placed { unsafe { (*place).offset as usize } } else { state.objects[opened.object].position };
+        if is_placed && !writing && from >= state.bytes.len() {
+            state.last_error = ERROR_HANDLE_EOF;
+            return 0;
+        }
+        if writing && state.bytes.len() < from + size {
+            state.bytes.resize(from + size, 0);
+        }
+        let mut count = 0;
+        while count < size && from + count < state.bytes.len() {
+            if writing {
+                state.bytes[from + count] = unsafe { *at.add(count) };
+            } else {
+                unsafe { *at.add(count) = state.bytes[from + count] };
+            }
+            count += 1;
+        }
+        unsafe { *done = count as u32 };
+        state.objects[opened.object].position = from + count;
+        1
+    }
+}

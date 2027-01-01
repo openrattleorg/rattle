@@ -1,0 +1,45 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The main thread is the one that runs `main`, and not the first one that asks for its name: a thread that Windows made and
+// one of `std::lang::rust::native` ask before it does, and have none.
+#![dialect(Rust)]
+
+use std::lang::rust::native::thread;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+unsafe extern "win64" {
+    fn CreateThread(
+        attributes: *mut u8,
+        stack_size: usize,
+        start: extern "win64" fn(*mut u8) -> u32,
+        parameter: *mut u8,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> usize;
+    fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: usize) -> i32;
+}
+
+/// 1 if the thread that Windows made has no name, and 2 if it has one.
+static ANSWER: AtomicU32 = AtomicU32::new(0);
+
+extern "win64" fn worker(_argument: *mut u8) -> u32 {
+    let answer = if thread::current().name().is_none() { 1 } else { 2 };
+    ANSWER.store(answer, Ordering::SeqCst);
+    0
+}
+
+fn name() -> Option<String> {
+    thread::current().name().map(|name| name.to_string())
+}
+
+fn main() {
+    let handle = unsafe { CreateThread(core::ptr::null_mut(), 0, worker, core::ptr::null_mut(), 0, core::ptr::null_mut()) };
+    unsafe { WaitForSingleObject(handle, 0xFFFF_FFFF) };
+    unsafe { CloseHandle(handle) };
+    println!("windows {}", ANSWER.load(Ordering::SeqCst));
+    println!("child {:?}", thread::spawn(|| name()).join());
+    println!("main {:?}", name());
+    println!("again {:?}", name());
+}

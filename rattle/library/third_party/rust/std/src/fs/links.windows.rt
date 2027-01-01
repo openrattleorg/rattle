@@ -1,0 +1,100 @@
+//===----------------------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Modified by Anthropic, 2026-12-14
+// Modified by the Open Rattle contributors, 2026.
+
+//! Hard and symbolic links.
+//!
+//! This is the twin of `links.rt` for `--target x86_64-windows`. Two things change. `canonicalize` asks Windows for the
+//! file's own name (`os::windows::files::canonical`), where the Linux file walks the parts of the path: Windows reads a
+//! path by other rules (`link\..` is taken out of the text before a link is followed, and `C:x` starts from the working
+//! directory of `C:`). `read_link` takes the whole target (`os::windows::dirs::text_of_link`), which can be longer than
+//! Linux allows a path to be.
+
+use crate::fs::extended::{self, AT_SYMLINK_NOFOLLOW};
+use crate::fs::file::AT_FDCWD;
+use crate::fs::status::STATUS_BYTES;
+use crate::fs::system::{to_string, to_unit};
+use crate::fs::{AsPath, Metadata, metadata};
+use crate::ffi::OsString;
+use crate::io::{self, Error, ErrorKind};
+use crate::os::linux;
+use crate::os::windows::{dirs, files};
+use crate::path::PathBuf;
+
+/// Gives the file `original` a second name, `link`.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn hard_link<P: AsPath + Drop, Q: AsPath + Drop>(original: P, link: Q) -> io::Result<()> {
+    let (original, link) = (to_string(original)?, to_string(link)?);
+    to_unit(linux::linkat(AT_FDCWD, original.as_slice(), AT_FDCWD, link.as_slice(), 0))
+}
+
+/// Makes a symbolic link `link` to `original`.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn symlink<P: AsPath + Drop, Q: AsPath + Drop>(original: P, link: Q) -> io::Result<()> {
+    let (original, link) = (to_string(original)?, to_string(link)?);
+    to_unit(linux::symlink(original.as_slice(), link.as_slice()))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn read_link<P: AsPath + Drop>(path: P) -> io::Result<PathBuf> {
+    let path = to_string(path)?;
+    match unsafe { dirs::text_of_link(AT_FDCWD, path.as_ptr(), path.len()) } {
+        Ok(target) => Ok(PathBuf::from(OsString::from_vec(target))),
+        Err(answer) => Err(Error::from_raw_os_error(-answer as i32)),
+    }
+}
+
+/// Like `metadata`, but it describes a symbolic link itself.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn symlink_metadata<P: AsPath + Drop>(path: P) -> io::Result<Metadata> {
+    let path = to_string(path)?;
+    if let Some(answer) = extended::status(AT_FDCWD, path.as_slice(), AT_SYMLINK_NOFOLLOW) {
+        return extended::described(answer);
+    }
+    let mut status = [0; STATUS_BYTES];
+    to_unit(linux::lstat(path.as_slice(), &mut status))?;
+    Ok(Metadata::of(&status))
+}
+
+/// A broken symbolic link doesn't exist.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn exists<P: AsPath + Drop>(path: P) -> io::Result<bool> {
+    match metadata(path.as_ref()) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The absolute path of the file, with no `.`, `..` or symbolic link, and each name in the case that its folder has it
+/// in.
+///
+/// It begins with a drive (`C:\dir\file`) or a share (`\\server\share\file`), where Rust's begins with `\\?\`. That
+/// prefix stays only on a name that Windows would read as another one without it, such as `C:\dir.`. A drive that
+/// stands for a share or for another folder (`net use`, `subst`) is named by what it stands for.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn canonicalize<P: AsPath + Drop>(path: P) -> io::Result<PathBuf> {
+    let path = to_string(path)?;
+    match unsafe { files::canonical(path.as_ptr(), path.len()) } {
+        Ok(name) => Ok(PathBuf::from(OsString::from_vec(name))),
+        Err(errno) => Err(Error::from_raw_os_error(errno as i32)),
+    }
+}

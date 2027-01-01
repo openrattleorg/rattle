@@ -1,0 +1,53 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `extend`, which adds many items and mends the order once.
+
+use super::{BinaryHeap, mend_from};
+use crate::collections::extending::ItemFor;
+use crate::vec::Vec;
+
+ghost { from std.List use map };
+
+impl<T: Ord> BinaryHeap<T> {
+    /// Adds what the iterator gives. This hides `Extend`'s, which is generic and so can't say what it adds.
+    #[inline]
+    #[partial]
+    #[never_panics]
+    pub fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator + Drop,
+        I::IntoIter: Drop,
+        I::Item: ItemFor<T>,
+        ensures {
+            (made : I-IntoIter) × I-IntoIterator.into_iter_gives items made
+            × (xs : List I-Item) × specs.iter.Drains I-IntoIter-Iterator.next_gives made xs
+            × specs.cmp.Perm self.new (self.old ++ map I-Item-ItemFor.element xs)
+        }
+    {
+        let start = self.len();
+        add_items(&mut self.elements, items.into_iter());
+        mend_from(self.elements.as_mut_slice(), start);
+    }
+}
+
+/// Pushes the element of each item behind `elements`. The heap order is the caller's work.
+#[inline]
+#[partial]
+#[never_panics]
+fn add_items<T, X: ItemFor<T>, I: Iterator<Item = X> + Drop>(elements: &mut Vec<T>, items: I)
+    ensures { specs.lists.Extends I-Iterator.next_gives X-ItemFor.element items elements.old elements.new }
+    ensures front { take (length elements.old) elements.new ≡ elements.old }
+    total_if {
+        specs.running.RunsOut I-Iterator.remaining (I-Iterator.next-total_if this-call) items
+        × ((x : _) → I-Iterator.size_hint-total_if this-call x)
+        × ((x : _) → I-Drop.drop-total_if this-call x)
+        × ((x : _) → X-ItemFor.into_element-total_if this-call x)
+    }
+{
+    elements.reserve(items.size_hint().0);
+    let mut rest = items;
+    while let Some(item) = rest.next() {
+        elements.push(item.into_element());
+    }
+}

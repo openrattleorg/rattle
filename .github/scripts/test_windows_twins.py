@@ -1,4 +1,5 @@
-"""twins/check.py: a file of the standard library that changes without its Windows twin is found."""
+"""twins/check.py: a file of the standard library that changes without its Windows twin is found. And the Windows files,
+which no check of a pull request compiles, can be read by the comparison with the Windows SDK."""
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,21 @@ class Twins(unittest.TestCase):
         run = self.check("pub fn parse(text: &[u8])", "pub fn parse(text: &[u8], more: bool)")
         self.assertEqual(run.returncode, 1)
         self.assertIn("the interface differs", run.stdout)
+
+
+class WindowsFiles(unittest.TestCase):
+    def test_the_sdk_comparison_reads_all_that_it_compares(self):
+        with tempfile.TemporaryDirectory() as folder:
+            made = Path(folder, "sdk_check.cpp")
+            script = RATTLE / "library/std/windows-sdk/check.py"
+            run = subprocess.run([sys.executable, "-B", str(script), "cpp", str(made)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertTrue(made.is_file())
+
+    def test_every_block_is_closed_once(self):
+        for file in sorted((RATTLE / "library/std/src/os/windows").rglob("*.rt")):
+            text = file.read_text(encoding="utf-8")
+            self.assertEqual(text.count("{"), text.count("}"), f"{file.name}: a join of two sides left a brace out, or one too many")
 
 
 if __name__ == "__main__":

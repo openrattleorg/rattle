@@ -1,0 +1,95 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `addresses_of` of `std` (`os/windows/net/resolve.rt`), run on Linux over a `GetAddrInfoW` of the program's own
+//! (`os/windows.rt`): which texts are sent to it, what its answers become, and that each list is freed. The program
+//! returns the number of the first check that fails, and 0 if all pass.
+
+#![dialect(Rust)]
+
+mod os;
+
+pub use std::{net, string, vec};
+
+/// The errors, which outside `std` can't be made of a message.
+pub mod io {
+    #[derive(Debug, PartialEq)]
+    pub enum Error {
+        Code(i32),
+        Message(&'static str),
+    }
+
+    pub type Result<T> = std::result::Result<T, Error>;
+
+    impl Error {
+        pub fn from_raw_os_error(code: i32) -> Error {
+            Error::Code(code)
+        }
+
+        pub fn with_message(text: &'static str) -> Error {
+            Error::Message(text)
+        }
+    }
+
+    macro_rules! message {
+        ($kind:ident, $text:expr) => {
+            $text
+        };
+    }
+    pub(crate) use message;
+}
+
+use io::Error::{Code, Message};
+use os::windows::net::resolve::addresses_of;
+use os::windows::ws2_32::{ASKED, LISTS};
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const UNKNOWN: &str = "failed to lookup address information: the name isn't known";
+const NO_ANSWER: &str = "failed to lookup address information: no name server answered";
+
+/// The text, whether it is looked up as a name, and what comes of it.
+static CHECKS: [(&str, bool, Result<&[&str], io::Error>); 18] = [
+    ("printer.local", true, Ok(&["192.168.1.7:80", "[fe80::7%5]:80"])),
+    ("printer.local.", true, Ok(&["192.168.1.7:80", "[fe80::7%5]:80"])),
+    ("nobody.example", true, Err(Message(UNKNOWN))),
+    ("no-address.example", true, Err(Message(UNKNOWN))),
+    ("silent.example", true, Err(Message(NO_ANSWER))),
+    ("refused.example", true, Err(Code(22))),
+    // These two mean every address of the machine to Windows.
+    ("", false, Err(Message(UNKNOWN))),
+    ("..localmachine", false, Err(Message(UNKNOWN))),
+    (".", false, Err(Message(UNKNOWN))),
+    ("a..b", false, Err(Message(UNKNOWN))),
+    ("a..", false, Err(Message(UNKNOWN))),
+    (".a", false, Err(Message(UNKNOWN))),
+    // These are addresses to it.
+    ("127.1", false, Err(Message(UNKNOWN))),
+    ("0x7f.1.", false, Err(Message(UNKNOWN))),
+    ("fe80::1%5", false, Err(Message(UNKNOWN))),
+    ("127.0.0.1 ", false, Err(Message(UNKNOWN))),
+    ("[::1]", false, Err(Message(UNKNOWN))),
+    ("x\0.example", false, Err(Code(22))),
+];
+
+fn main() -> u8 {
+    let mut number = 0;
+    for (host, is_asked, expected) in &CHECKS {
+        number += 1;
+        let answer = addresses_of(host, 80);
+        let answer: io::Result<Vec<String>> = answer.map(|all| all.iter().map(|one| one.to_string()).collect());
+        let is_right = match (&answer, expected) {
+            (Ok(found), Ok(wanted)) => found.iter().map(String::as_str).eq(wanted.iter().copied()),
+            (Err(error), Err(wanted)) => error == wanted,
+            _ => false,
+        };
+        let asked = ASKED.lock().unwrap().drain(..).any(|name| name == *host);
+        let lists = *LISTS.lock().unwrap();
+        if !is_right || asked != *is_asked || lists != 0 {
+            println!("check {number}: {host:?} gives {answer:?}, asked: {asked}, lists left: {lists}");
+            return number;
+        }
+    }
+    println!("lookup: {number} checks passed");
+    0
+}

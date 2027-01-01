@@ -34,11 +34,11 @@ fn main() -> u8 {
     {
         return 1;
     }
-    if wide::from_wide_lossy(&expected[..4]).as_slice() != text.as_bytes() {
+    if wide::from_wide(&expected[..4]).as_slice() != text.as_bytes() {
         return 2;
     }
-    // Not UTF-8: a lone continuation byte, a cut sequence, an overlong 'A', an encoded surrogate, and U+110000.
-    let bad: [&[u8]; 5] = [&[0xFF], &[0xE2, 0x82], &[0xC1, 0x81], &[0xED, 0xA0, 0x80], &[0xF4, 0x90, 0x80, 0x80]];
+    // No name: a lone continuation byte, a cut sequence, a cut surrogate, an overlong 'A', and U+110000.
+    let bad: [&[u8]; 5] = [&[0xFF], &[0xE2, 0x82], &[0xED, 0xA0], &[0xC1, 0x81], &[0xF4, 0x90, 0x80, 0x80]];
     let mut at = 0;
     while at < bad.len() {
         if wide::to_wide(bad[at]).is_ok() {
@@ -54,11 +54,11 @@ fn main() -> u8 {
         Ok(units) if units.as_slice() == [0u16].as_slice() => {}
         _ => return 5,
     }
-    // A lone surrogate, either half, is U+FFFD (EF BF BD), and a pair that is cut does not eat the next unit.
-    if wide::from_wide_lossy(&[0xD834, 0x61]).as_slice() != [0xEF, 0xBF, 0xBD, 0x61].as_slice() {
+    // A lone surrogate, either half, is three bytes, and a pair that is cut does not eat the next unit.
+    if wide::from_wide(&[0xD834, 0x61]).as_slice() != [0xED, 0xA0, 0xB4, 0x61].as_slice() {
         return 6;
     }
-    if wide::from_wide_lossy(&[0xDD1E]).as_slice() != [0xEF, 0xBF, 0xBD].as_slice() {
+    if wide::from_wide(&[0xDD1E]).as_slice() != [0xED, 0xB4, 0x9E].as_slice() || !wide_round_trips() {
         return 7;
     }
     let zero_ended = [0x61u16, 0x62, 0, 0x63];
@@ -69,6 +69,21 @@ fn main() -> u8 {
     // error.
     if error::errno_of(2) != error::ENOENT || error::errno_of(183) != error::EEXIST || error::errno_of(5) != error::EACCES {
         return 9;
+    }
+    // What has a kind in Rust, and no row until it was missed: `ERROR_DISK_QUOTA_EXCEEDED`, `WSAEDQUOT`,
+    // `ERROR_TOO_MANY_LINKS`, `ERROR_POSSIBLE_DEADLOCK`, and the codes of Windows' own parts that ran out of time (the
+    // names are above the rows of the table).
+    let missed = [
+        (1295, error::EDQUOT), (10069, error::EDQUOT), (1142, error::EMLINK), (1131, error::EDEADLK),
+        (258, error::ETIMEDOUT), (594, error::ETIMEDOUT), (1053, error::ETIMEDOUT), (1121, error::ETIMEDOUT),
+        (5910, error::ETIMEDOUT), (7012, error::ETIMEDOUT), (7040, error::ETIMEDOUT), (8014, error::ETIMEDOUT),
+        (8226, error::ETIMEDOUT), (9705, error::ETIMEDOUT), (13805, error::ETIMEDOUT), (15402, error::ETIMEDOUT),
+        (15403, error::ETIMEDOUT),
+    ];
+    for (code, errno) in missed {
+        if error::errno_of(code) != errno {
+            return 9;
+        }
     }
     if error::errno_of(123456) != error::EIO || error::errno_of(0) != error::EIO {
         return 10;
@@ -89,6 +104,22 @@ fn main() -> u8 {
     // check that is added and not counted, or a program that does not run its checks, shows.
     println!("helpers: {} checks passed", 11 + LAST_FILES_CHECK + LAST_STATUS_CHECK);
     0
+}
+
+/// Whether `to_wide` gives back what `from_wide` was given: each unit but zero, before and after a letter, a high surrogate
+/// and a low one.
+fn wide_round_trips() -> bool {
+    for unit in 1..=0xFFFFu16 {
+        for other in [0x61u16, 0xD834, 0xDD1E] {
+            for units in [[unit, other], [other, unit]] {
+                let back = wide::to_wide(wide::from_wide(&units).as_slice());
+                if !matches!(back, Ok(back) if back.as_slice() == [units[0], units[1], 0].as_slice()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The number of the last check of `files_checks`, which main adds to its own 11.
@@ -255,8 +286,20 @@ fn files_checks() -> u8 {
     }
     let verbatim: [u16; 8] = [0x5C, 0x5C, 0x3F, 0x5C, 0x43, 0x3A, 0x5C, 0];
     let device: [u16; 6] = [0x2F, 0x2F, 0x2E, 0x2F, 0x61, 0];
-    if !paths::pure::is_prefixed(&verbatim) || paths::pure::is_prefixed(&drive) || !paths::pure::is_prefixed(&device) {
+    if !paths::pure::is_verbatim(&verbatim) || paths::pure::is_verbatim(&drive) || paths::pure::is_verbatim(&device) {
         return 47;
+    }
+    // Windows cleans these two, and refuses them if they are too long. Only `\\?\` in backslashes switches that off.
+    if paths::pure::is_verbatim(&units(b"//?/C:/x")) || paths::pure::is_verbatim(&units(b"\\\\.\\C:\\x")) {
+        return 47;
+    }
+    // The current folder of a drive comes in front of `C:x`, and a drive or a share in front of `\x`.
+    let names = [("C:\\", true), ("c:/x", true), ("//s/h", true), ("\\\\.\\C:\\x", true), ("C:", false), ("C:x", false),
+        ("\\x", false), ("/", false), ("\\:\\x", false), ("x\\y", false), ("x", false), ("", false)];
+    for (name, absolute) in names {
+        if paths::pure::is_absolute(&units(name.as_bytes())) != absolute {
+            return 47;
+        }
     }
     // `\\?\C:\x` is `C:\x`, `\\?\UNC\s\h` is `\\s\h`, and back.
     let local: [u16; 8] = [0x5C, 0x5C, 0x3F, 0x5C, 0x43, 0x3A, 0x5C, 0x78];
@@ -275,6 +318,12 @@ fn files_checks() -> u8 {
     let c_path: [u16; 4] = [0x43, 0x3A, 0x5C, 0x78];
     let verbatim_c: [u16; 9] = [0x5C, 0x5C, 0x3F, 0x5C, 0x43, 0x3A, 0x5C, 0x78, 0];
     if paths::pure::verbatim_of(&c_path).as_slice() != verbatim_c.as_slice() {
+        return 50;
+    }
+    // A name that has the prefix already gets no second one. `\\.\` says the same, but does not lift the limit.
+    if paths::pure::verbatim_of(&bare(b"\\\\?\\C:\\x")).as_slice() != verbatim_c.as_slice()
+        || paths::pure::verbatim_of(&bare(b"\\\\.\\COM1")) != units(b"\\\\?\\COM1")
+    {
         return 50;
     }
     let share: [u16; 5] = [0x5C, 0x5C, 0x73, 0x5C, 0x68];

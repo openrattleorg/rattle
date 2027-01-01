@@ -1,0 +1,134 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The system calls that start and watch another program: `fork`, `execve`, `wait4`, `kill`, `rt_sigaction` and
+//! `rt_sigprocmask`, and `exit_group_at_once`, by which a child ends that couldn't start one. `std::process` is their
+//! only user in `std`.
+//!
+//! No proof covers any of this. The compiler's theorem is about one process that runs one program, and the model of
+//! x86 and Linux does not say what these calls do to it, so `logic/linux/calls` leaves them out on purpose
+//! (`left_out`), but for two: it has `exit_group`, whose number `exit_group_at_once` shares, and `rt_sigprocmask` where
+//! it only blocks signals (`rt_sigprocmask_block`). A build with a theorem has routines for those two names, and for no
+//! name in this file. The compiler links these only for a build with `--unproved`, and this module is one of the
+//! `unproved` modules of `std`, so a program that reaches it gets no verdict, and `rattle build` without `--unproved`
+//! refuses it. Each function has the clause `panics_only_if { ⊥ }` and no other.
+//!
+//! Each function makes one call, with Linux's arguments, and gives its answer: -4095 to -1 is minus an error's
+//! number. A function promises only that it made that call with those arguments. It does not promise what the call
+//! did, since that is up to Linux, and for `execve` and `fork` it is outside the program: what another program
+//! does is not the theorem's business, and a child that returns from `fork` runs a copy of this program that no
+//! claim about this process covers.
+//!
+//! The buffers that Linux writes to or reads from have the sizes it uses, as array types (`wait4`'s status, the
+//! signal mask), so that safe code can't pass a shorter one. `set_signal_action` and `execve` read what addresses
+//! name, so they are `unsafe`.
+//!
+//! A string ends with its only zero. A table of addresses is a byte slice of 8-byte little-endian addresses that
+//! ends with a zero address. The caller has to keep what the addresses name alive and unmoved over the call.
+//!
+//! On Windows, `os/unproved.windows.rt` takes the place of this file, and every function answers -38 (`ENOSYS`).
+
+/// Copies the process.
+#[system_call = "fork"]
+unsafe fn raw_fork() -> isize;
+
+/// Runs another program in this process.
+#[system_call = "execve"]
+unsafe fn raw_execve(path: *const u8, argv: *const u8, envp: *const u8) -> isize;
+
+/// Waits for a child.
+#[system_call = "wait4"]
+unsafe fn raw_wait4(pid: i32, status: *mut u8, options: u32, usage: *mut u8) -> isize;
+
+/// Sends a signal to a process.
+#[system_call = "kill"]
+unsafe fn raw_kill(pid: i32, signal: u32) -> isize;
+
+/// Sets what a signal does.
+#[system_call = "rt_sigaction"]
+unsafe fn raw_rt_sigaction(signal: u32, action: *const u8, old: *mut u8, size: usize) -> isize;
+
+/// Sets which signals wait.
+#[system_call = "rt_sigprocmask"]
+unsafe fn raw_rt_sigprocmask(how: u32, set: *const u8, old: *mut u8, size: usize) -> isize;
+
+/// Ends the process with no output flushed.
+#[system_call = "exit_group_at_once"]
+unsafe fn raw_exit_group_at_once(status: u8) -> isize;
+
+/// Makes a copy of this process. The answer is the child's number in the parent and 0 in the child. Of the
+/// child's threads only the caller's exists, so it may take no lock that another thread of the parent could hold,
+/// and may not allocate, until it calls `execve` or ends.
+///
+/// In a program that links C, a return from `main` and `process::exit` end the child as they end any program, by C's
+/// `exit`. That takes locks, runs the handlers that the parent registered, and writes what the parent had left in C's
+/// buffers. `exit_group_at_once` does none of it.
+#[partial]
+#[unconfined]
+pub unsafe fn fork() -> isize
+    panics_only_if { ⊥ }
+{
+    unsafe { raw_fork() }
+}
+
+/// Replaces this program with the one at `path`. It gives no answer when it works, and the answer of an error
+/// when it doesn't. `path` is a string, and `argv` and `environment` are tables of addresses of strings.
+#[partial]
+#[unconfined]
+pub unsafe fn execve(path: &[u8], argv: &[u8], environment: &[u8]) -> isize
+    panics_only_if { ⊥ }
+{
+    unsafe { raw_execve(path.as_ptr(), argv.as_ptr(), environment.as_ptr()) }
+}
+
+/// Waits for a child (`pid` above 0), or for any (-1). With `options` 1 (`WNOHANG`) it gives 0 at once if no child
+/// has changed. `status` is 4 bytes, which Linux fills with the child's word when the answer is a child's number.
+#[partial]
+#[unconfined]
+pub fn wait4(pid: i32, status: &mut [u8; 4], options: u32) -> isize
+    panics_only_if { ⊥ }
+{
+    unsafe { raw_wait4(pid, status.as_mut_slice().as_mut_ptr(), options, 0 as *mut u8) }
+}
+
+/// Sends `signal` to the process `pid`. A `signal` of 0 sends nothing and only says whether it could. A pid of 0
+/// or below names a group, so a caller that means one process passes a number above 0.
+#[partial]
+#[unconfined]
+pub fn kill(pid: i32, signal: u32) -> isize
+    panics_only_if { ⊥ }
+{
+    unsafe { raw_kill(pid, signal) }
+}
+
+/// Sets the action of `signal` to the 32 bytes at `action`, which are Linux's `struct sigaction` for x86-64
+/// (the handler, the flags, the restorer, the mask), and does not ask for the old one.
+#[partial]
+#[unconfined]
+pub unsafe fn set_signal_action(signal: u32, action: &[u8]) -> isize
+    panics_only_if { ⊥ }
+{
+    unsafe { raw_rt_sigaction(signal, action.as_ptr(), 0 as *mut u8, 8) }
+}
+
+/// Makes the thread's mask of blocked signals the 8 bytes at `set` (`how` is 2, `SIG_SETMASK`), or asks for it
+/// (`how` is 0 with `old` 8 bytes long, and `set` all zeros).
+#[partial]
+#[unconfined]
+pub fn set_signal_mask(how: u32, set: &[u8; 8], old: Option<&mut [u8; 8]>) -> isize
+    panics_only_if { ⊥ }
+{
+    let old_start = match old { Some(it) => it.as_mut_slice().as_mut_ptr(), None => 0 as *mut u8 };
+    unsafe { raw_rt_sigprocmask(how, set.as_slice().as_ptr(), old_start, 8) }
+}
+
+/// Ends the process and all its threads, and runs no code of C's for it, neither the handlers of `atexit` nor the
+/// flush of its streams, also where `linux::exit_group` is C's `exit`. So a child of `fork` can end by it even if
+/// another thread of the parent held a lock. It gives an answer only if it fails.
+#[partial]
+#[unconfined]
+pub fn exit_group_at_once(status: u8) -> isize
+    panics_only_if { ⊥ }
+{
+    unsafe { raw_exit_group_at_once(status) }
+}

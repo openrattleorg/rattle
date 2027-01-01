@@ -11,7 +11,11 @@ use Rattle.hash_entries.crate.needs {𝓁} as needs
 from Rattle.std.specs.Collections.Hashed use IsFor, is_occupied
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from std.Bool use Bool
-from std.Path use subst, ◌∙◌
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
+from Rattle.std.specs.Collections.RawMap use HasEntry, LendsValue, Raw, Writes, entries, index_of
+from native.List use get_elem?
 
 abbrev eq : ℕ → ℕ → Bool
 eq x y = is_eq (nat_cmp x y)
@@ -37,6 +41,40 @@ modified-returns it =
         gives.if_present value.new (grind only (assigns.lookups key)) ∙ grind only is_three)
       λ e. gives.if_absent (grind only (e, modifies.if_vacant e, it.entry.ensures.is_occupied default_hasher,
         (it.entry.ensures.same default_hasher).lookups key))
+
+by_entry : {A B : Type 0} (e : A ⊎ B) → ((x : A) × (e ≡ inl x)) ⊎ ((y : B) × (e ≡ inr y))
+by_entry (inl x) = inl (x, refl)
+by_entry (inr y) = inr (y, refl)
+
+stored : {slot : ℕ} {old new : Raw ℕ ℕ} {before after : ℕ × ℕ}
+    → Writes slot before after old new → HasEntry new slot after
+stored {slot} {old} writes =
+    (λ i. get_elem? (writes.sets i) (writes.stays i))
+    ∙ at_set_same (entries old) (index_of old slot) _ (at_bound (entries old) _ writes.was_at)
+
+pub insert_and_read-returns : needs.insert_and_read-returns-goal
+insert_and_read-returns it =
+    let made = it.insert_entry.ensures in
+    let (_, reads) = it.get.ensures.value in
+    elim (by_entry it.args.entry) [
+      | inr (e, is) ↦ grind only ((made.vacant e is).1.is_at, reads)
+      | inl (e, is) ↦
+          let (slot, _, _, _, _, writes) = made.occupied e is in
+          grind only (slot, stored writes, reads)
+    ]
+
+-- No hash or comparison laws: the write and the loan are at the same slot.
+pub change_or_fill-returns : needs.change_or_fill-returns-goal
+change_or_fill-returns it =
+    let changed = it.and_modify-entry.ensures in
+    let lent = it.or_insert_with.ensures in
+    elim (by_entry it.args.entry) [
+      | inr (e, is) ↦ grind only (lent.vacant e ((changed.vacant e is).0 ∙ is))
+      | inl (e, is) ↦
+          let (_, there, slot, _, _, _, three, writes) = changed.occupied e is in
+          let (_, reads) = subst (λ entry. LendsValue entry it.or_insert_with.result) there lent.value in
+          grind only (slot, stored writes, reads.was_at, three)
+    ]
 
 pub is_removed-returns : needs.is_removed-returns-goal
 is_removed-returns it =

@@ -1,0 +1,318 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The twin of `child.rt` for `--target x86_64-windows`: a program that was started, and the ends of its pipes. No
+//! proof covers this module: it is an `unproved` module of `std` (see `spawn.windows.rt`), so a program that uses a
+//! `Child` gets no verdict, and `rattle build` without `--unproved` refuses it. What the other program does,
+//! and when it ends, is outside every contract here.
+//!
+//! As in Rust, dropping a `Child` does nothing to the program: it is not waited for and not killed. Dropping it closes
+//! this program's handle on it and its pipe ends. What differs from Linux:
+//!
+//! * A child is a handle, not a number that stays until it is waited for, so there is no zombie.
+//! * `kill` ends the program with the code 1: Windows has no signals.
+//! * Two pipes can't be waited on together. `wait_with_output` asks each how much it holds (`PeekNamedPipe`), reads
+//!   what is there, and sleeps a millisecond only when both are empty, so neither fills up while the other is read.
+
+use crate::fmt::{self, Debug, Formatter};
+use crate::io::{self, PipeReader, PipeWriter, Read, Write};
+use crate::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use crate::os::windows::error::{EPIPE, errno_of};
+use crate::os::windows::kernel32::Sleep;
+use crate::os::windows::process::{ACCESS_DENIED, FOREVER, available, terminate, wait as wait_for};
+use crate::process::command::Output;
+use crate::process::status::ExitStatus;
+use crate::vec::Vec;
+
+/// What `drain` found in a pipe.
+const NOTHING: u8 = 0;
+const SOME: u8 = 1;
+const END: u8 = 2;
+
+/// The write end of a pipe to the child's input.
+#[derive(Drop)]
+pub struct ChildStdin(PipeWriter);
+
+/// The read end of a pipe from the child's output.
+#[derive(Drop)]
+pub struct ChildStdout(PipeReader);
+
+/// The read end of a pipe from the child's error output.
+#[derive(Drop)]
+pub struct ChildStderr(PipeReader);
+
+impl ChildStdin {
+    /// The pipe end with this descriptor, which it now owns.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn from_raw(descriptor: i32) -> ChildStdin {
+        ChildStdin(unsafe { PipeWriter::from_raw_fd(descriptor) })
+    }
+}
+
+impl ChildStdout {
+    /// The pipe end with this descriptor, which it now owns.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn from_raw(descriptor: i32) -> ChildStdout {
+        ChildStdout(unsafe { PipeReader::from_raw_fd(descriptor) })
+    }
+}
+
+impl ChildStderr {
+    /// The pipe end with this descriptor, which it now owns.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn from_raw(descriptor: i32) -> ChildStderr {
+        ChildStderr(unsafe { PipeReader::from_raw_fd(descriptor) })
+    }
+}
+
+impl Write for ChildStdin {
+    #[partial]
+    #[unconfined]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Read for ChildStdout {
+    #[partial]
+    #[unconfined]
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Read for ChildStderr {
+    #[partial]
+    #[unconfined]
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Debug for ChildStdin {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("ChildStdin { .. }")
+    }
+}
+
+impl Debug for ChildStdout {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("ChildStdout { .. }")
+    }
+}
+
+impl Debug for ChildStderr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("ChildStderr { .. }")
+    }
+}
+
+/// A program that was started. Dropping it neither waits for the program nor ends it.
+#[derive(Drop)]
+pub struct Child {
+    process: OwnedFd,
+    id: u32,
+    status: Option<ExitStatus>,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+}
+
+impl Child {
+    /// `process` is the descriptor of the handle that `CreateProcessW` gave, and `id` the process's number.
+    pub(crate) fn new(
+        process: OwnedFd,
+        id: u32,
+        stdin: Option<ChildStdin>,
+        stdout: Option<ChildStdout>,
+        stderr: Option<ChildStderr>,
+    ) -> Child {
+        Child { process, id, status: None, stdin, stdout, stderr }
+    }
+
+    /// The child's process number.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Ends the child with the code 1 (`TerminateProcess`). It is `Ok` for a child that has ended already, as in Rust:
+    /// Windows then says `ERROR_ACCESS_DENIED`, and that is taken for success if the child has ended. It does not
+    /// wait. No proof covers it.
+    #[partial]
+    #[unconfined]
+    pub fn kill(&mut self) -> io::Result<()> {
+        if self.status.is_some() {
+            return Ok(());
+        }
+        match terminate(self.process.descriptor) {
+            Ok(()) => Ok(()),
+            Err(code) => {
+                if code == ACCESS_DENIED && self.try_wait().is_ok() {
+                    return Ok(());
+                }
+                Err(io::Error::from_raw_os_error(errno_of(code) as i32))
+            }
+        }
+    }
+
+    /// Waits until the child ends, after closing its input so that a child that reads it to the end can. A second
+    /// call gives the same status again. It waits for as long as the child runs, and no proof covers it.
+    #[partial]
+    #[unconfined]
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        drop(self.stdin.take());
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        match wait_for(self.process.descriptor, FOREVER) {
+            Ok(Some(code)) => {
+                let status = ExitStatus::from_code(code);
+                self.status = Some(status);
+                Ok(status)
+            }
+            // `INFINITE` does not time out: this is a failed call that did not say why. 10 is `ECHILD`, as on Linux.
+            Ok(None) => Err(io::Error::from_raw_os_error(10)),
+            Err(errno) => Err(io::Error::from_raw_os_error(errno as i32)),
+        }
+    }
+
+    /// The status if the child has ended, and `None` if it runs; it does not wait.
+    #[partial]
+    #[unconfined]
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        match wait_for(self.process.descriptor, 0) {
+            Ok(Some(code)) => {
+                let status = ExitStatus::from_code(code);
+                self.status = Some(status);
+                Ok(Some(status))
+            }
+            Ok(None) => Ok(None),
+            Err(errno) => Err(io::Error::from_raw_os_error(errno as i32)),
+        }
+    }
+
+    /// Closes the input, reads the output and the error output to their ends (both as they fill, so a child that
+    /// writes a megabyte to each does not block), and then waits. It waits as long as the child keeps a pipe open.
+    #[partial]
+    #[unconfined]
+    pub fn wait_with_output(mut self) -> io::Result<Output> {
+        drop(self.stdin.take());
+        let (stdout, stderr) = read_both(self.stdout.take(), self.stderr.take())?;
+        let status = self.wait()?;
+        Ok(Output { status, stdout, stderr })
+    }
+}
+
+/// Reads two pipes to their ends in one loop, so that neither fills while the other is waited on.
+#[partial]
+#[unconfined]
+fn read_both(
+    mut out: Option<ChildStdout>,
+    mut err: Option<ChildStderr>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let mut err_bytes: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if out.is_none() && err.is_none() {
+            return Ok((out_bytes, err_bytes));
+        }
+        let mut found = NOTHING;
+        let mut ended_out = false;
+        let mut ended_err = false;
+        if let Some(stream) = out.as_mut() {
+            let number = stream.0.as_raw_fd().cast_unsigned();
+            let seen = drain(number, &mut stream.0, &mut chunk, &mut out_bytes)?;
+            if seen == END {
+                ended_out = true;
+            } else if seen == SOME {
+                found = SOME;
+            }
+        }
+        if let Some(stream) = err.as_mut() {
+            let number = stream.0.as_raw_fd().cast_unsigned();
+            let seen = drain(number, &mut stream.0, &mut chunk, &mut err_bytes)?;
+            if seen == END {
+                ended_err = true;
+            } else if seen == SOME {
+                found = SOME;
+            }
+        }
+        // A pipe that ended is closed, so that the other is the only one that is waited for.
+        if ended_out {
+            out = None;
+        }
+        if ended_err {
+            err = None;
+        }
+        // Both were empty: give the child the time to write.
+        if found == NOTHING && !ended_out && !ended_err && (out.is_some() || err.is_some()) {
+            Sleep(1);
+        }
+    }
+}
+
+/// Reads what the pipe holds now, up to the size of `chunk`, and appends it to `bytes`. `END` when every writer is
+/// gone and nothing is left, `SOME` if it read, and `NOTHING` if the pipe is empty.
+#[partial]
+#[unconfined]
+fn drain(number: u32, stream: &mut PipeReader, chunk: &mut [u8], bytes: &mut Vec<u8>) -> io::Result<u8> {
+    match available(number) {
+        Err(errno) => {
+            if errno == EPIPE {
+                return Ok(END);
+            }
+            Err(io::Error::from_raw_os_error(errno as i32))
+        }
+        Ok(0) => Ok(NOTHING),
+        Ok(held) => {
+            let wanted = if held as usize > chunk.len() { chunk.len() } else { held as usize };
+            let count = read_some(stream, chunk.split_at_mut(wanted).0)?;
+            if count == 0 {
+                return Ok(END);
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            Ok(SOME)
+        }
+    }
+}
+
+/// Reads into `chunk` once, and again when the read was interrupted.
+#[partial]
+#[unconfined]
+fn read_some(stream: &mut PipeReader, chunk: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match stream.read(chunk) {
+            Ok(count) => return Ok(count),
+            Err(error) => {
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+impl Debug for Child {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Child")
+            .field("id", &self.id)
+            .field("stdin", &self.stdin)
+            .field("stdout", &self.stdout)
+            .field("stderr", &self.stderr)
+            .finish()
+    }
+}

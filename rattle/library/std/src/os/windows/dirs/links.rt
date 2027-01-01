@@ -50,7 +50,7 @@ use crate::os::windows::error::{EEXIST, EINVAL, EOPNOTSUPP, EPERM, errno_of, fai
 use crate::os::windows::handle::is_invalid;
 use crate::os::windows::kernel32::{CloseHandle, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, GetFileAttributesW, GetLastError};
 use crate::os::windows::paths::{AT_FDCWD, c_string, confirm, pure::{is_anchored, strip_verbatim}, resolve};
-use crate::os::windows::wide::from_wide_lossy;
+use crate::os::windows::wide::from_wide;
 use crate::vec::Vec;
 
 /// `linkat`'s flags (`linux/fcntl.h`): follow a link that is the old name, and use the descriptor itself as the old name.
@@ -186,7 +186,7 @@ fn names_directory(units: &[u16], name: &[u16]) -> bool {
         full.extend_from_slice(parent.as_slice());
     }
     full.extend_from_slice(units.split_at(units.len() - 1).0);
-    let text = from_wide_lossy(full.as_slice());
+    let text = from_wide(full.as_slice());
     // The same spelling that every other call uses (a long name gets the prefix).
     let found = match resolve(None, text.as_slice()) {
         Ok(found) => found,
@@ -221,10 +221,21 @@ pub unsafe fn readlinkat(directory: u32, path: *const u8, buffer: *mut u8, size:
     if size == 0 {
         return -(EINVAL as isize);
     }
-    let target = match unsafe { target_of(directory, path, path_size) } {
-        Ok(target) => target,
-        Err(error) => return error,
-    };
+    match unsafe { text_of_link(directory, path, path_size) } {
+        Ok(text) => {
+            let into = unsafe { core::slice::from_raw_parts_mut(buffer, size as usize) };
+            put_text(text.as_slice(), into) as isize
+        }
+        Err(error) => error,
+    }
+}
+
+/// The whole text of the link, for `std::fs::read_link`: a target can have about 4,090 units, which are up to three
+/// bytes each in UTF-8. `Err` is minus an errno.
+#[partial]
+#[unconfined]
+pub unsafe fn text_of_link(directory: u32, path: *const u8, path_size: usize) -> Result<Vec<u8>, isize> {
+    let target = unsafe { target_of(directory, path, path_size) }?;
     // The name itself, not what it points to; a directory needs backup semantics. Reading the attributes is all the
     // access that `FSCTL_GET_REPARSE_POINT` needs.
     let flags = FILE_FLAG_BACKUP_SEMANTICS + FILE_FLAG_OPEN_REPARSE_POINT;
@@ -232,25 +243,19 @@ pub unsafe fn readlinkat(directory: u32, path: *const u8, buffer: *mut u8, size:
     let opened =
         unsafe { CreateFileW(target.name.as_slice().as_ptr(), FILE_READ_ATTRIBUTES, SHARE_ALL, none, OPEN_EXISTING, flags, 0) };
     if opened == 0 || is_invalid(opened) {
-        return fail();
+        return Err(fail());
     }
     // `confirm` closes the handle and answers `ENOENT` when the file that was opened is not where the descriptor puts it.
     let handle = match confirm(&target, opened) {
         Ok(handle) => handle,
-        Err(errno) => return -(errno as isize),
+        Err(errno) => return Err(-(errno as isize)),
     };
     let data = reparse_data(handle);
     unsafe { CloseHandle(handle) };
-    let (words, filled) = match data {
-        Ok(found) => found,
-        Err(error) => return error,
-    };
+    let (words, filled) = data?;
     let bytes = unsafe { core::slice::from_raw_parts(words.as_slice().as_ptr() as *const u8, filled) };
-    let units = match link_target(bytes, filled) {
-        Ok(units) => units,
-        Err(errno) => return -(errno as isize),
-    };
-    let text = from_wide_lossy(units.as_slice());
-    let into = unsafe { core::slice::from_raw_parts_mut(buffer, size as usize) };
-    put_text(text.as_slice(), into) as isize
+    match link_target(bytes, filled) {
+        Ok(units) => Ok(from_wide(units.as_slice())),
+        Err(errno) => Err(-(errno as isize)),
+    }
 }

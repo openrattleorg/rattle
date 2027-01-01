@@ -1,0 +1,67 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Callers that rely on what `is_sorted_by`, `next_if_map` and an array's iterator say of what they give.
+
+use core::iter;
+
+ghost { from Rattle.core.specs.Sequences.Search use AllNeighbors };
+
+#[partial]
+pub fn never_falls(prices: &[u32]) -> bool
+    ensures { (result ≡ true) ↔ AllNeighbors leb prices.now (length prices.now) }
+{
+    prices.is_sorted_by(
+        |earlier: &u32, later: &u32| -> bool
+            ensures { result ≡ leb earlier.now later.now }
+        { *earlier <= *later },
+    )
+}
+
+/// What the function takes is gone, and what it gives back is the next item again.
+pub fn halved_if_small(n: u8) -> (Option<u8>, Option<u8>)
+    ensures { result ≡ cond (ltb n 7) (Some (n / 2), None) (None, Some n) }
+{
+    let mut items = iter::once(n).peekable();
+    let taken = items.next_if_map(
+        |n: u8| -> Result<u8, u8>
+            ensures { result ≡ cond (ltb n 7) (Ok (n / 2)) (Err n) }
+        { if n < 7 { Ok(n / 2) } else { Err(n) } },
+    );
+    let left = items.next();
+    (taken, left)
+}
+
+/// What the function writes to an item that it leaves stays.
+pub fn doubled(n: u8) -> (Option<u8>, Option<u8>)
+    requires { n < 100 }
+    ensures { result ≡ (None, Some (2 * n)) }
+{
+    let mut items = iter::once(n).peekable();
+    let taken = items.next_if_map_mut(
+        |n: &mut u8| -> Option<u8>
+            ensures { (result ≡ None) × (n.old < 100 → n.new ≡ 2 * n.old) }
+        {
+            *n = n.wrapping_mul(2);
+            None
+        },
+    );
+    let left = items.next();
+    (taken, left)
+}
+
+pub fn without_first(items: [u8; 3]) -> usize
+    ensures { result ≡ 2 }
+{
+    let mut rest = items.into_iter();
+    let _first = rest.next();
+    rest.as_slice().len()
+}
+
+pub fn first_overwritten(items: [u8; 2]) -> Option<u8>
+    ensures { result ≡ Some 9 }
+{
+    let mut rest = items.into_iter();
+    rest.as_mut_slice()[0] = 9;
+    rest.next()
+}

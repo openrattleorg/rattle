@@ -1,0 +1,390 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The twin of `spawn.rt` for `--target x86_64-windows`: starting a process with `CreateProcessW`. The parts that
+//! make text and ask Windows are in `os/windows/process`; this file joins them to `Command` and to the pipes, in the
+//! order that Rust's own `std` has (`library/std/src/sys/process/windows.rs`, MIT or Apache 2.0):
+//!
+//! 1. The program's file is found (`search`): a name with no separator is looked for in the places that Rust
+//!    looks in, and the current directory is not one of them. A `.bat` or `.cmd` file is run through `cmd.exe`, with
+//!    the arguments quoted for it, or refused if they can't be quoted safely (CVE-2024-24576).
+//! 2. The command line is made from the name as it was given and the arguments (`commandline`), and the environment
+//!    is made if the command or this program changed it (`std::env::set_var`). Both are UTF-16. A text that is neither UTF-8 nor the three bytes of a
+//!    lone surrogate (see `os/windows/wide.rt`), or that holds a zero, is refused. The variables that the command
+//!    doesn't name are copied from this program's as they are, also if they are not valid UTF-16.
+//! 3. The three streams are made: a copy of this program's own stream, the null device, or a pipe of which the child
+//!    gets one end. Only the child's ends can be inherited, and only they go into the child, whatever else
+//!    this program has open (see `os/windows/process.rt`).
+//! 4. The child's ends are closed here, or a pipe would not end when the child does.
+//!
+//! No proof covers this file, and it is an `unproved` module of `std` (see `os/unproved.rt`). A program that reaches
+//! it gets no verdict, and a build with a theorem refuses it.
+//!
+//! Not done, and different from Rust: environment names that differ only in case, set twice in one command, are
+//! applied in the order of their bytes, not of the calls; a program path longer than 259 units is not given the `\\?\`
+//! form; an empty or blank `current_dir` is `InvalidInput` (Rust: `InvalidFilename`); a current directory with a name
+//! that ends in a dot is refused, since the child might start in another one; a program name with a drive and no
+//! separator (`C:`, `C:tool`) is `NotFound`, where Rust takes it from that drive's current folder; and `env_clear`
+//! passes nothing at all (as Rust does: a child may then lack `SystemRoot`).
+
+use crate::env;
+use crate::io::{self, Error, message};
+use crate::os::fd::{IntoRawFd, OwnedFd};
+use crate::os::windows::process::commandline::{
+    has_batch_extension, make_batch_command_line, make_command_line,
+};
+use crate::os::windows::process::environment::{self, Variable};
+use crate::os::windows::process::search::{self, NO_FILE_NAME};
+use crate::os::windows::process::{
+    BAD_NAME, create, inheritable_copy, inheritable_standard, open_null, pipe,
+};
+use crate::os::windows::wide::to_wide;
+use crate::process::child::{Child, ChildStderr, ChildStdin, ChildStdout};
+use crate::process::command::{Command, Joined};
+use crate::slice::ToVec;
+use crate::vec::Vec;
+
+/// What one of the child's streams is joined to: the descriptor that the child gets (none if the parent has no such
+/// stream), and the parent's end of a pipe.
+#[derive(Drop)]
+struct Stream {
+    child: Option<OwnedFd>,
+    parent: Option<OwnedFd>,
+}
+
+/// The error with this number.
+#[partial]
+fn error_of(errno: u16) -> Error {
+    Error::from_raw_os_error(errno as i32)
+}
+
+/// UTF-16 for `bytes`, with no zero. A text that is neither UTF-8 nor the three bytes of a lone surrogate, or
+/// that holds a zero, is `InvalidInput`.
+#[partial]
+#[unconfined]
+fn wide(bytes: &[u8]) -> io::Result<Vec<u16>> {
+    match to_wide(bytes) {
+        Ok(mut units) => {
+            units.pop();
+            Ok(units)
+        }
+        Err(errno) => Err(error_of(errno)),
+    }
+}
+
+/// The end of a stream that the child gets, and the one that this program keeps.
+#[partial]
+#[unconfined]
+fn stream_for(joined: Joined, which: u32) -> io::Result<Stream> {
+    let reads = which == 0;
+    match joined {
+        Joined::Inherit => match inheritable_standard(which) {
+            Ok(Some(descriptor)) => Ok(Stream { child: Some(OwnedFd { descriptor }), parent: None }),
+            Ok(None) => Ok(Stream { child: None, parent: None }),
+            Err(errno) => Err(error_of(errno)),
+        },
+        Joined::Null => match open_null(reads) {
+            Ok(descriptor) => Ok(Stream { child: Some(OwnedFd { descriptor }), parent: None }),
+            Err(errno) => Err(error_of(errno)),
+        },
+        Joined::Piped => {
+            let (reading, writing) = match pipe() {
+                Ok(both) => both,
+                Err(errno) => return Err(error_of(errno)),
+            };
+            let reading = OwnedFd { descriptor: reading };
+            let writing = OwnedFd { descriptor: writing };
+            // The child reads the input and writes the output. Its end is copied so that it can be inherited, and
+            // the original, which can't, is closed.
+            let (theirs, ours) = if reads { (reading, writing) } else { (writing, reading) };
+            let inheritable = match inheritable_copy(theirs.descriptor) {
+                Ok(descriptor) => OwnedFd { descriptor },
+                Err(errno) => return Err(error_of(errno)),
+            };
+            drop(theirs);
+            Ok(Stream { child: Some(inheritable), parent: Some(ours) })
+        }
+    }
+}
+
+/// Whether `name` is `PATH`, in any case.
+#[partial]
+fn is_path(name: &[u8]) -> bool {
+    let path = b"PATH";
+    if name.len() != 4 {
+        return false;
+    }
+    let mut at = 0;
+    while at < 4 {
+        let letter = if name[at] >= 0x61 && name[at] <= 0x7A { name[at] - 0x20 } else { name[at] };
+        if letter != path[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// This program's variables as they are now, and whether `set_var` or `remove_var` made them so. Those two only add to a
+/// list of `std::env`, so Windows still has the block that the program started with.
+#[partial]
+#[unconfined]
+fn own_variables() -> io::Result<(Vec<Variable>, bool)> {
+    let started = environment::own();
+    let changes = env::since_start();
+    if changes.len() == 0 {
+        return Ok((started, false));
+    }
+    let mut variables: Vec<Variable> = Vec::new();
+    let mut at = 0;
+    while at < started.len() {
+        environment::set(&mut variables, started[at].name.as_slice(), Some(started[at].value.as_slice()));
+        at += 1;
+    }
+    at = 0;
+    while at < changes.len() {
+        let (name, value) = changes[at];
+        let name = wide(name)?;
+        match value {
+            Some(bytes) => {
+                let value = wide(bytes)?;
+                environment::set(&mut variables, name.as_slice(), Some(value.as_slice()));
+            }
+            None => environment::set(&mut variables, name.as_slice(), None),
+        }
+        at += 1;
+    }
+    Ok((variables, true))
+}
+
+/// The variables that the child gets, or `None` if nothing changed them since this program started: Windows then gives
+/// the child a copy. `own` are this program's, and `is_changed` says whether it changed them.
+#[partial]
+#[unconfined]
+fn child_variables(command: &Command, own: &[Variable], is_changed: bool) -> io::Result<Option<Vec<Variable>>> {
+    if !is_changed && !command.clear && command.changes.len() == 0 {
+        return Ok(None);
+    }
+    let mut variables: Vec<Variable> = Vec::new();
+    if !command.clear {
+        let mut at = 0;
+        while at < own.len() {
+            environment::set(&mut variables, own[at].name.as_slice(), Some(own[at].value.as_slice()));
+            at += 1;
+        }
+    }
+    let mut at = 0;
+    while at < command.changes.len() {
+        let change = &command.changes[at];
+        let name = wide(change.name.as_slice())?;
+        match &change.value {
+            Some(bytes) => {
+                let value = wide(bytes.as_slice())?;
+                environment::set(&mut variables, name.as_slice(), Some(value.as_slice()));
+            }
+            None => environment::set(&mut variables, name.as_slice(), None),
+        }
+        at += 1;
+    }
+    Ok(Some(variables))
+}
+
+/// Windows can't take the name of the program or of the directory.
+#[partial]
+#[unconfined]
+fn invalid_name() -> Error {
+    Error::with_message(message!(InvalidFilename, "program path or current directory is not a valid name"))
+}
+
+/// Starts `command`. A stream that the command doesn't set is the parent's, or, with `capture`, as `Command::output`
+/// wants it: the input is the null device, and the output and the error are pipes.
+#[partial]
+#[unconfined]
+pub(crate) fn start(command: &Command, capture: bool) -> io::Result<Child> {
+    let input = match command.input {
+        Some(it) => it,
+        None => if capture { Joined::Null } else { Joined::Inherit },
+    };
+    let output = match command.output {
+        Some(it) => it,
+        None => if capture { Joined::Piped } else { Joined::Inherit },
+    };
+    let errors = match command.errors {
+        Some(it) => it,
+        None => if capture { Joined::Piped } else { Joined::Inherit },
+    };
+
+    let program = wide(command.program.as_slice())?;
+    let mut arguments: Vec<Vec<u16>> = Vec::new();
+    let mut at = 0;
+    while at < command.arguments.len() {
+        arguments.push(wide(command.arguments[at].as_slice())?);
+        at += 1;
+    }
+    let (own, is_changed) = own_variables()?;
+    let variables = child_variables(command, own.as_slice(), is_changed)?;
+
+    // The `PATH` of the child comes first if the command set or removed it, then this program's.
+    let mut saw_path = false;
+    at = 0;
+    while at < command.changes.len() {
+        if is_path(command.changes[at].name.as_slice()) {
+            saw_path = true;
+        }
+        at += 1;
+    }
+    let path_name = [0x50u16, 0x41, 0x54, 0x48];
+    let mut child_paths: Option<Vec<u16>> = None;
+    if saw_path {
+        if let Some(list) = &variables {
+            if let Some(units) = environment::get(list.as_slice(), &path_name) {
+                child_paths = Some(units.to_vec());
+            }
+        }
+    }
+    let child_slice: Option<&[u16]> = match &child_paths {
+        Some(units) => Some(units.as_slice()),
+        None => None,
+    };
+    let parent_slice = environment::get(own.as_slice(), &path_name);
+    let mut found = match search::resolve(program.as_slice(), child_slice, parent_slice) {
+        Ok(path) => path,
+        Err(why) => {
+            if why == NO_FILE_NAME {
+                return Err(Error::with_message(message!(InvalidInput, "program path has no file name")));
+            }
+            return Err(Error::with_message(message!(NotFound, "program not found")));
+        }
+    };
+
+    // A batch file runs through `cmd.exe`. The test is on the full name, since Windows cuts the dots and spaces at the
+    // end of a name, and `x.bat ` is a batch file too. `cmd.exe` gets the full name as well: it starts in the folder of
+    // the child, and would look for a relative one there. A name that Windows can't make full is refused, since nobody
+    // knows then whether it is a batch file.
+    let name: Vec<u16> = found.as_slice().split_at(found.len() - 1).0.to_vec();
+    let script = if search::is_verbatim(name.as_slice()) {
+        let plain = search::without_prefix(name.as_slice());
+        found = plain.as_slice().to_vec();
+        found.push(0);
+        plain
+    } else {
+        match search::full_path(name.as_slice()) {
+            Some(full) => full,
+            None => return Err(Error::with_message(message!(InvalidInput, "program path is not a path"))),
+        }
+    };
+    let mut line: Vec<u16>;
+    if has_batch_extension(script.as_slice()) {
+        line = match make_batch_command_line(script.as_slice(), arguments.as_slice(), false) {
+            Some(line) => line,
+            None => {
+                return Err(Error::with_message(message!(InvalidInput, "batch file arguments are invalid")));
+            }
+        };
+        found = match search::command_prompt() {
+            Some(path) => path,
+            None => return Err(Error::with_message(message!(NotFound, "program not found"))),
+        };
+    } else {
+        line = make_command_line(program.as_slice(), arguments.as_slice(), false);
+    }
+    line.push(0);
+
+    let mut block: Option<Vec<u16>> = match &variables {
+        Some(list) => Some(environment::block_of(list.as_slice())),
+        None => None,
+    };
+    let directory: Option<Vec<u16>> = match &command.directory {
+        Some(bytes) => match search::directory_for(wide(bytes.as_slice())?) {
+            Some(units) => Some(units),
+            None => return Err(invalid_name()),
+        },
+        None => None,
+    };
+
+    let stdin = stream_for(input, 0)?;
+    let stdout = stream_for(output, 1)?;
+    let stderr = stream_for(errors, 2)?;
+    let given_in = match &stdin.child {
+        Some(it) => Some(it.descriptor),
+        None => None,
+    };
+    let given_out = match &stdout.child {
+        Some(it) => Some(it.descriptor),
+        None => None,
+    };
+    let given_err = match &stderr.child {
+        Some(it) => Some(it.descriptor),
+        None => None,
+    };
+    let directory_slice: Option<&[u16]> = match &directory {
+        Some(units) => Some(units.as_slice()),
+        None => None,
+    };
+    let block_slice: Option<&mut Vec<u16>> = match &mut block {
+        Some(units) => Some(units),
+        None => None,
+    };
+    let started = create(
+        found.as_slice(),
+        &mut line,
+        block_slice,
+        directory_slice,
+        given_in,
+        given_out,
+        given_err,
+    );
+
+    // The child's ends have to go, or a read of a pipe would never see the end of the file.
+    let Stream { child: child_in, parent: parent_in } = stdin;
+    let Stream { child: child_out, parent: parent_out } = stdout;
+    let Stream { child: child_err, parent: parent_err } = stderr;
+    drop(child_in);
+    drop(child_out);
+    drop(child_err);
+
+    match started {
+        Ok((process, id)) => Ok(Child::new(
+            OwnedFd { descriptor: process },
+            id,
+            take_writer(parent_in),
+            take_output(parent_out),
+            take_errors(parent_err),
+        )),
+        Err(errno) => if errno == BAD_NAME {
+            Err(invalid_name())
+        } else {
+            Err(error_of(errno))
+        },
+    }
+}
+
+/// The kept end of the child's standard input, if there is one.
+#[partial]
+#[unconfined]
+fn take_writer(end: Option<OwnedFd>) -> Option<ChildStdin> {
+    match end {
+        Some(fd) => Some(ChildStdin::from_raw(fd.into_raw_fd())),
+        None => None,
+    }
+}
+
+/// The kept end of the child's standard output, if there is one.
+#[partial]
+#[unconfined]
+fn take_output(end: Option<OwnedFd>) -> Option<ChildStdout> {
+    match end {
+        Some(fd) => Some(ChildStdout::from_raw(fd.into_raw_fd())),
+        None => None,
+    }
+}
+
+/// The kept end of the child's standard error, if there is one.
+#[partial]
+#[unconfined]
+fn take_errors(end: Option<OwnedFd>) -> Option<ChildStderr> {
+    match end {
+        Some(fd) => Some(ChildStderr::from_raw(fd.into_raw_fd())),
+        None => None,
+    }
+}

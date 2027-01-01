@@ -4,22 +4,566 @@
 //! Starting a process: the one part of `process` that depends on the operating system, and so the file that a
 //! Windows twin, `spawn.windows.rt`, replaces.
 //!
-//! Linux can't start one yet. `fork`, `vfork`, `execve` and `wait4` are not among the system calls that a program
-//! may make (`logic/linux/calls`), since the compiler's theorem is about one process that runs one program. Until
-//! that changes, every start is refused, as Rust's own `std` does on a platform that has no processes.
+//! No proof covers this file, and it is an `unproved` module of `std` (see `os/unproved.rt`). A program that
+//! reaches it gets no verdict, and a build with a theorem refuses it. It makes `fork`, `execve` and `wait4`.
+//!
+//! How a program starts, as Rust's `std` does it without `posix_spawn`, except for the descriptors: the child here
+//! marks every descriptor above 2 to close on `execve`, also one that has no `CLOEXEC` (Rust's `std` leaves those
+//! open), so a program never inherits a descriptor that the parent opened for itself:
+//!
+//! 1. Before `fork`, the parent builds everything that the child needs: the candidates for the program's file, the
+//!    arguments and the environment as the tables that `execve` takes, the descriptors for the three streams, and a
+//!    pipe, closed on `execve`, that reports a failure.
+//! 2. The child runs `run_child`. It allocates nothing and takes no lock, since the parent's other threads are gone
+//!    from the copy and one of them may have held the allocator's lock at the moment of the `fork`. It resets
+//!    `SIGPIPE` and the mask of blocked signals, joins the streams (`dup2`), changes the directory, marks every other
+//!    descriptor to close on `execve`, and tries each candidate. If any step fails, it writes the error number to the
+//!    pipe and ends.
+//! 3. The parent closes the child's ends and reads the pipe. End of file means that `execve` worked, since the pipe
+//!    closes with it. Four bytes are the child's error number, and the parent waits for the child so that none is
+//!    left, and gives that error: `NotFound` for a program that is not there.
+//!
+//! Not done, and different from `execvp`: a file that is not a program and has no `#!` line (`ENOEXEC`) is an
+//! error here, where `execvp` gives it to `/bin/sh`.
 
+use crate::env;
+use crate::ffi::AsOsStr;
 use crate::io::{self, Error, message};
-use crate::process::child::Child;
-use crate::process::command::Command;
+use crate::os::fd::{IntoRawFd, OwnedFd, checked};
+use crate::os::linux;
+use crate::os::unproved;
+use crate::process::child::{Child, ChildStderr, ChildStdin, ChildStdout};
+use crate::process::command::{Command, Joined};
+use crate::vec::Vec;
+
+const O_WRONLY: u32 = 1;
+const O_NOCTTY: u32 = 0x100;
+const O_CLOEXEC: u32 = 0x8_0000;
+const NO_STREAM: u32 = 0xffff_ffff;
+const F_SETFD: u32 = 2;
+const F_DUPFD_CLOEXEC: u32 = 1030;
+const CLOSE_RANGE_CLOEXEC: u32 = 4;
+const SIGPIPE: u32 = 13;
+const EINTR: isize = -4;
+
+/// The `PATH` that `execvp` uses when the child has none.
+const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin";
+
+#[partial]
+fn push_all(to: &mut Vec<u8>, bytes: &[u8]) {
+    let mut at = 0;
+    while at < bytes.len() {
+        to.push(bytes[at]);
+        at += 1;
+    }
+}
+
+/// Everything that the child needs, built before the `fork` so that the child need not allocate.
+#[derive(Drop)]
+struct Plan {
+    /// The candidates for the program's file, each ending with a zero.
+    paths: Vec<u8>,
+    /// Where each candidate begins.
+    starts: Vec<usize>,
+    /// The program and its arguments, each ending with a zero. `argv` holds their addresses.
+    words: Vec<u8>,
+    argv: Vec<u8>,
+    /// The environment as `NAME=value` strings, each ending with a zero, and the table of their addresses.
+    variables: Vec<u8>,
+    envp: Vec<u8>,
+    /// The directory, as a string, if there is one.
+    directory: Vec<u8>,
+    /// The descriptor that becomes 0, 1 and 2, or `NO_STREAM` to leave it.
+    streams: [u32; 3],
+    /// Where the child writes why it could not start.
+    errors: u32,
+}
+
+/// A name and a value of the child's environment.
+#[derive(Drop)]
+struct Pair {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
+/// Whether `a` comes before `b` in the order of their bytes.
+#[partial]
+fn precedes(a: &[u8], b: &[u8]) -> bool {
+    let mut at = 0;
+    while at < a.len() && at < b.len() {
+        if a[at] != b[at] {
+            return a[at] < b[at];
+        }
+        at += 1;
+    }
+    a.len() < b.len()
+}
+
+/// Sets `name`, or removes it when there is no value, keeping the pairs in order of their names.
+#[partial]
+fn set(pairs: &mut Vec<Pair>, name: &[u8], value: Option<&[u8]>) {
+    let mut at = 0;
+    while at < pairs.len() && precedes(pairs[at].name.as_slice(), name) {
+        at += 1;
+    }
+    let found = at < pairs.len() && pairs[at].name.as_slice() == name;
+    match value {
+        Some(bytes) => {
+            let mut copy = Vec::new();
+            push_all(&mut copy, bytes);
+            if found {
+                pairs[at].value = copy;
+            } else {
+                let mut own = Vec::new();
+                push_all(&mut own, name);
+                pairs.insert(at, Pair { name: own, value: copy });
+            }
+        }
+        None => {
+            if found {
+                pairs.remove(at);
+            }
+        }
+    }
+}
+
+/// The variables that the child gets, in the order that Rust gives them: the parent's own order when nothing
+/// changed, and the order of the names otherwise.
+#[partial]
+fn environment_of(command: &Command) -> Vec<Pair> {
+    let changed = command.clear || command.changes.len() > 0;
+    let mut pairs = Vec::new();
+    if !command.clear {
+        for (name, value) in env::vars_os() {
+            let name = AsOsStr::as_ref(&name).bytes;
+            let value = AsOsStr::as_ref(&value).bytes;
+            if changed {
+                set(&mut pairs, name, Some(value));
+            } else {
+                let mut own = Vec::new();
+                push_all(&mut own, name);
+                let mut copy = Vec::new();
+                push_all(&mut copy, value);
+                pairs.push(Pair { name: own, value: copy });
+            }
+        }
+    }
+    let mut at = 0;
+    while at < command.changes.len() {
+        let change = &command.changes[at];
+        match &change.value {
+            Some(value) => set(&mut pairs, change.name.as_slice(), Some(value.as_slice())),
+            None => set(&mut pairs, change.name.as_slice(), None),
+        }
+        at += 1;
+    }
+    pairs
+}
+
+/// The value of `PATH` among `pairs`.
+#[partial]
+fn path_of(pairs: &[Pair]) -> Option<&[u8]> {
+    let mut at = 0;
+    while at < pairs.len() {
+        if pairs[at].name.as_slice() == b"PATH" {
+            return Some(pairs[at].value.as_slice());
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Adds the candidates for a program: the name itself if it has a slash, and otherwise the name in each directory of
+/// `path`, where an empty directory is the current one.
+#[partial]
+fn add_candidates(plan: &mut Plan, program: &[u8], path: &[u8]) {
+    let mut has_slash = false;
+    let mut at = 0;
+    while at < program.len() {
+        if program[at] == b'/' {
+            has_slash = true;
+        }
+        at += 1;
+    }
+    if has_slash || program.len() == 0 {
+        add_candidate(plan, &[], program);
+        return;
+    }
+    let mut start = 0;
+    at = 0;
+    while at <= path.len() {
+        if at == path.len() || path[at] == b':' {
+            add_candidate(plan, path.split_at(start).1.split_at(at - start).0, program);
+            start = at + 1;
+        }
+        at += 1;
+    }
+}
+
+/// Adds the path of `program` in `directory` to those that the child tries.
+#[partial]
+fn add_candidate(plan: &mut Plan, directory: &[u8], program: &[u8]) {
+    plan.starts.push(plan.paths.len());
+    if directory.len() > 0 {
+        push_all(&mut plan.paths, directory);
+        plan.paths.push(b'/');
+    }
+    push_all(&mut plan.paths, program);
+    plan.paths.push(0);
+}
+
+/// Adds `string` and its zero to `strings`, and notes where it began.
+#[partial]
+fn add_string(strings: &mut Vec<u8>, starts: &mut Vec<usize>, string: &[u8]) {
+    starts.push(strings.len());
+    push_all(strings, string);
+    strings.push(0);
+}
+
+/// The table of the addresses of the strings that begin at `starts`, ending with a zero. `strings` may not move
+/// afterwards.
+#[partial]
+fn table_of(strings: &Vec<u8>, starts: &[usize]) -> Vec<u8> {
+    let base = strings.as_ptr() as usize;
+    let mut table = Vec::new();
+    let mut at = 0;
+    while at < starts.len() {
+        push_all(&mut table, &(base + starts[at]).to_le_bytes());
+        at += 1;
+    }
+    push_all(&mut table, &[0u8; 8]);
+    table
+}
+
+/// A pipe, closed on `execve`, as its two descriptors.
+#[partial]
+#[unconfined]
+fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut both = [0u8; 8];
+    checked(linux::pipe2(&mut both, O_CLOEXEC))?;
+    let [a, b, c, d, e, f, g, h] = both;
+    let reader = OwnedFd { descriptor: u32::from_le_bytes([a, b, c, d]) };
+    let writer = OwnedFd { descriptor: u32::from_le_bytes([e, f, g, h]) };
+    Ok((reader, writer))
+}
+
+/// A copy of `fd` that is above 2, since the child's `dup2` onto 0, 1 and 2 would otherwise overwrite one that is
+/// still to be copied.
+#[partial]
+#[unconfined]
+fn above_two(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.descriptor > 2 {
+        return Ok(fd);
+    }
+    OwnedFd::from_answer(linux::fcntl_dupfd_cloexec(fd.descriptor, F_DUPFD_CLOEXEC, 3))
+}
+
+/// What one of the child's streams is joined to: the descriptor that the child gets (if it is not the parent's own),
+/// and the parent's end of a pipe.
+#[derive(Drop)]
+struct Stream {
+    child: Option<OwnedFd>,
+    parent: Option<OwnedFd>,
+}
+
+/// The end of a stream that the child gets, and the one that this program keeps.
+#[partial]
+#[unconfined]
+fn stream_for(joined: Joined, reads: bool) -> io::Result<Stream> {
+    match joined {
+        Joined::Inherit => Ok(Stream { child: None, parent: None }),
+        Joined::Null => {
+            let flags = (if reads { 0 } else { O_WRONLY }) | O_NOCTTY | O_CLOEXEC;
+            let file = OwnedFd::from_answer(linux::open(b"/dev/null\0", flags, 0))?;
+            Ok(Stream { child: Some(above_two(file)?), parent: None })
+        }
+        Joined::Piped => {
+            let (reader, writer) = make_pipe()?;
+            if reads {
+                Ok(Stream { child: Some(above_two(reader)?), parent: Some(writer) })
+            } else {
+                Ok(Stream { child: Some(above_two(writer)?), parent: Some(reader) })
+            }
+        }
+    }
+}
 
 /// Starts `command`. A stream that the command doesn't set is the parent's, or, with `capture`, as `Command::output`
 /// wants it: the input is `/dev/null`, and the output and the error are pipes.
 #[partial]
-pub(crate) fn start(_command: &Command, _capture: bool) -> io::Result<Child> {
-    Err(unsupported())
+#[unconfined]
+pub(crate) fn start(command: &Command, capture: bool) -> io::Result<Child> {
+    let input = match command.input {
+        Some(it) => it,
+        None => if capture { Joined::Null } else { Joined::Inherit },
+    };
+    let output = match command.output {
+        Some(it) => it,
+        None => if capture { Joined::Piped } else { Joined::Inherit },
+    };
+    let errors = match command.errors {
+        Some(it) => it,
+        None => if capture { Joined::Piped } else { Joined::Inherit },
+    };
+
+    let pairs = environment_of(command);
+    let mut plan = Plan {
+        paths: Vec::new(),
+        starts: Vec::new(),
+        words: Vec::new(),
+        argv: Vec::new(),
+        variables: Vec::new(),
+        envp: Vec::new(),
+        directory: Vec::new(),
+        streams: [NO_STREAM; 3],
+        errors: 0,
+    };
+
+    let mut found_path = None;
+    if command.clear || command.changes.len() > 0 {
+        found_path = path_of(pairs.as_slice());
+    } else if let Some(bytes) = env::var_bytes(b"PATH") {
+        found_path = Some(bytes);
+    }
+    let path = match found_path {
+        Some(bytes) => bytes,
+        None => DEFAULT_PATH,
+    };
+    add_candidates(&mut plan, command.program.as_slice(), path);
+
+    let mut word_starts = Vec::new();
+    add_string(&mut plan.words, &mut word_starts, command.program.as_slice());
+    let mut at = 0;
+    while at < command.arguments.len() {
+        add_string(&mut plan.words, &mut word_starts, command.arguments[at].as_slice());
+        at += 1;
+    }
+    plan.argv = table_of(&plan.words, word_starts.as_slice());
+
+    let mut variable_starts = Vec::new();
+    at = 0;
+    while at < pairs.len() {
+        variable_starts.push(plan.variables.len());
+        push_all(&mut plan.variables, pairs[at].name.as_slice());
+        plan.variables.push(b'=');
+        push_all(&mut plan.variables, pairs[at].value.as_slice());
+        plan.variables.push(0);
+        at += 1;
+    }
+    plan.envp = table_of(&plan.variables, variable_starts.as_slice());
+
+    if let Some(directory) = &command.directory {
+        push_all(&mut plan.directory, directory.as_slice());
+        plan.directory.push(0);
+    }
+
+    let stdin = stream_for(input, true)?;
+    let stdout = stream_for(output, false)?;
+    let stderr = stream_for(errors, false)?;
+    let (report, failure) = make_pipe()?;
+    let failure = above_two(failure)?;
+    if let Some(it) = &stdin.child {
+        plan.streams[0] = it.descriptor;
+    }
+    if let Some(it) = &stdout.child {
+        plan.streams[1] = it.descriptor;
+    }
+    if let Some(it) = &stderr.child {
+        plan.streams[2] = it.descriptor;
+    }
+    plan.errors = failure.descriptor;
+
+    let pid = unsafe { unproved::fork() };
+    if pid < 0 {
+        return Err(Error::from_raw_os_error(-pid as i32));
+    }
+    if pid == 0 {
+        run_child(&plan);
+    }
+
+    // The parent. The child's ends have to go, or a read of a pipe would never see the end of the file.
+    let Stream { child: child_in, parent: parent_in } = stdin;
+    let Stream { child: child_out, parent: parent_out } = stdout;
+    let Stream { child: child_err, parent: parent_err } = stderr;
+    drop(child_in);
+    drop(child_out);
+    drop(child_err);
+    drop(failure);
+
+    let reported = read_failure(&report);
+    drop(report);
+    if let Some(number) = reported {
+        // The child ended by itself, and it has to be waited for, or it stays as a zombie.
+        let _ = wait_for(pid as i32, 0);
+        return Err(Error::from_raw_os_error(number));
+    }
+
+    Ok(Child::new(
+        pid as u32,
+        take_writer(parent_in),
+        take_output(parent_out),
+        take_errors(parent_err),
+    ))
 }
 
+/// The kept end of the child's standard input, if there is one.
 #[partial]
-pub(crate) fn unsupported() -> Error {
-    Error::with_message(message!(Unsupported, "starting a process is not supported yet"))
+#[unconfined]
+fn take_writer(end: Option<OwnedFd>) -> Option<ChildStdin> {
+    match end {
+        Some(fd) => Some(ChildStdin::from_raw(fd.into_raw_fd())),
+        None => None,
+    }
+}
+
+/// The kept end of the child's standard output, if there is one.
+#[partial]
+#[unconfined]
+fn take_output(end: Option<OwnedFd>) -> Option<ChildStdout> {
+    match end {
+        Some(fd) => Some(ChildStdout::from_raw(fd.into_raw_fd())),
+        None => None,
+    }
+}
+
+/// The kept end of the child's standard error, if there is one.
+#[partial]
+#[unconfined]
+fn take_errors(end: Option<OwnedFd>) -> Option<ChildStderr> {
+    match end {
+        Some(fd) => Some(ChildStderr::from_raw(fd.into_raw_fd())),
+        None => None,
+    }
+}
+
+/// The error number that the child wrote, if it wrote one.
+#[partial]
+#[unconfined]
+fn read_failure(report: &OwnedFd) -> Option<i32> {
+    let mut bytes = [0u8; 4];
+    let mut got = 0;
+    while got < 4 {
+        let answer = linux::read(report.descriptor, bytes.split_at_mut(got).1);
+        if answer == EINTR {
+            continue;
+        }
+        if answer < 0 {
+            return Some(-answer as i32);
+        }
+        if answer == 0 {
+            break;
+        }
+        got += answer as usize;
+    }
+    if got == 0 {
+        return None;
+    }
+    if got < 4 {
+        // `EIO`: a child writes four bytes at once, so this is a damaged pipe.
+        return Some(5);
+    }
+    Some(i32::from_le_bytes(bytes))
+}
+
+/// Waits for the child `pid`. With `WNOHANG` in `options` it gives `None` if the child has not ended.
+#[partial]
+#[unconfined]
+pub(crate) fn wait_for(pid: i32, options: u32) -> io::Result<Option<i32>> {
+    loop {
+        let mut status = [0u8; 4];
+        let answer = unproved::wait4(pid, &mut status, options);
+        if answer == EINTR {
+            continue;
+        }
+        if answer < 0 {
+            return Err(Error::from_raw_os_error(-answer as i32));
+        }
+        if answer == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(i32::from_le_bytes(status)));
+    }
+}
+
+/// Ends the child, after writing why to the pipe. C's `exit` would write the parent's buffers and run its handlers.
+#[partial]
+#[unconfined]
+fn fail(plan: &Plan, number: isize) -> ! {
+    let bytes = (-number as u32).to_le_bytes();
+    linux::write(plan.errors, &bytes);
+    unproved::exit_group_at_once(127);
+    crate::intrinsics::abort()
+}
+
+/// What the child does between the `fork` and the `execve`. It allocates nothing and takes no lock, and it never
+/// returns: it ends in `execve`, or writes why not and ends.
+#[partial]
+#[unconfined]
+fn run_child(plan: &Plan) -> ! {
+    // The runtime ignores `SIGPIPE` and blocks no signal that a program started by a shell wouldn't. Rust's `std`
+    // sets the first back and clears the mask, so a program does not inherit what only this one needed.
+    let default_action = [0u8; 32];
+    unsafe { unproved::set_signal_action(SIGPIPE, &default_action) };
+    let no_signals = [0u8; 8];
+    let answer = unproved::set_signal_mask(2, &no_signals, None);
+    if answer < 0 {
+        fail(plan, answer);
+    }
+
+    let mut which = 0;
+    while which < 3 {
+        let from = plan.streams[which];
+        if from != NO_STREAM {
+            let answer = if from == which as u32 {
+                // It is the stream already: only keep it over the `execve`.
+                linux::fcntl_setfd(from, F_SETFD, 0)
+            } else {
+                unsafe { linux::dup2(from, which as u32) }
+            };
+            if answer < 0 {
+                fail(plan, answer);
+            }
+        }
+        which += 1;
+    }
+
+    if plan.directory.len() > 0 {
+        let answer = linux::chdir(plan.directory.as_slice());
+        if answer < 0 {
+            fail(plan, answer);
+        }
+    }
+
+    // Every descriptor above 2 closes on `execve`: the ends of the pipes that the parent made, and any that another
+    // thread of the parent had open without `O_CLOEXEC`.
+    if linux::close_range_cloexec(3, 0xffff_ffff, CLOSE_RANGE_CLOEXEC) < 0 {
+        let mut fd = 3;
+        while fd < 4096 {
+            linux::fcntl_setfd(fd, F_SETFD, 1);
+            fd += 1;
+        }
+    }
+
+    // The files that `execvp` would try, in its order. It goes on after a missing file, a path that is not a
+    // folder, and a refusal (which it remembers, and gives only if the list ends without a hit), and stops at any
+    // other error. The one difference is `ENOEXEC`: `execvp` then runs the file with `/bin/sh`, and this stops with it.
+    let mut refused = false;
+    let mut stopped = false;
+    let mut last: isize = -2;
+    let mut at = 0;
+    while at < plan.starts.len() {
+        let path = plan.paths.as_slice().split_at(plan.starts[at]).1;
+        last = unsafe { unproved::execve(path, plan.argv.as_slice(), plan.envp.as_slice()) };
+        if last == -13 {
+            refused = true;
+        } else if last != -2 && last != -20 && last != -19 && last != -110 && last != -116 {
+            stopped = true;
+            break;
+        }
+        at += 1;
+    }
+    if refused && !stopped {
+        last = -13;
+    }
+    fail(plan, last)
 }

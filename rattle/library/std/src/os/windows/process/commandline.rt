@@ -1,0 +1,250 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The command line of a program that `std::process::Command` starts. Windows takes one string, and the program cuts
+//! it into arguments itself (`env/command_line.rt` is the other direction). Nothing here calls Windows: the functions
+//! work on UTF-16 text and are tested on any machine.
+//!
+//! The quoting follows Rust's standard library (`library/std/src/sys/args/windows.rs`, `append_arg`,
+//! `append_bat_arg` and `make_bat_command_line`; Rust is licensed MIT or Apache 2.0, and the rules and the
+//! `%%cd:~,%` device are taken over from it), so that an argument arrives as it was given, the way the C runtime
+//! reads it (`env/parse.rt`):
+//!
+//! * The program's name is always put in quotes. A name cannot hold a quote, since no file name does.
+//! * An argument is put in quotes if it is empty or has a space or a tab. A run of `n` backslashes in front of a
+//!   quote, or at the end of a quoted argument, is doubled, and a quote gets one more backslash.
+//! * A `.bat` or `.cmd` file is run by `cmd.exe`, which reads the line by other rules than the C runtime. Anything that
+//!   `cmd.exe` would take for its own syntax would let an argument start another command (CVE-2024-24576, "BatBadBut").
+//!   So an argument of such a file is quoted by `cmd`'s rules, a `%` is hidden from the expansion of variables, and
+//!   a line break, which cuts the line, is refused. The script's name is always in quotes, where `^` and `&` mean
+//!   nothing to `cmd.exe`, and its `%` is hidden too (Rust leaves that one as it is). A name with a quote or a control
+//!   character, which no file has, or with a backslash at its end is refused. A caller that gets `None` says
+//!   `InvalidInput`.
+
+use crate::vec::Vec;
+
+const QUOTE: u16 = 0x22;
+const BACKSLASH: u16 = 0x5C;
+const SPACE: u16 = 0x20;
+const TAB: u16 = 0x09;
+
+/// `cmd.exe /e:ON /v:OFF /d /c "` (extensions are needed for the `%` device, and the rest switches off the delayed
+/// expansion and the AutoRun commands of the registry).
+const BATCH_PREFIX: &[u8] = b"cmd.exe /e:ON /v:OFF /d /c \"";
+
+/// The ASCII signs that an argument of a batch file may hold without quotes, besides letters and digits.
+const BATCH_PLAIN: &[u8] = b"#$*+-./:?@\\_";
+
+/// The device that keeps `cmd.exe` from expanding `%NAME%`: `%` becomes `%%cd:~,%`, and the expansion of `cd:~,`
+/// (the current directory, from the first character, none of them) is empty.
+const PERCENT_DEVICE: &[u8] = b"%%cd:~,";
+
+/// Puts each byte of `text`, which is ASCII, behind `to` as a unit.
+#[partial]
+fn push_ascii(to: &mut Vec<u16>, text: &[u8]) {
+    let mut at = 0;
+    while at < text.len() {
+        to.push(text[at] as u16);
+        at += 1;
+    }
+}
+
+/// Puts `count` backslashes behind `to`.
+#[partial]
+fn push_backslashes(to: &mut Vec<u16>, count: usize) {
+    let mut at = 0;
+    while at < count {
+        to.push(BACKSLASH);
+        at += 1;
+    }
+}
+
+/// Adds one argument, with a space before it by the caller. `force_quotes` puts it in quotes always.
+#[partial]
+pub fn append_arg(cmd: &mut Vec<u16>, arg: &[u16], force_quotes: bool) {
+    let mut quote = force_quotes || arg.len() == 0;
+    let mut at = 0;
+    while at < arg.len() {
+        if arg[at] == SPACE || arg[at] == TAB {
+            quote = true;
+        }
+        at += 1;
+    }
+    if quote {
+        cmd.push(QUOTE);
+    }
+    let mut backslashes: usize = 0;
+    at = 0;
+    while at < arg.len() {
+        let unit = arg[at];
+        if unit == BACKSLASH {
+            backslashes += 1;
+        } else {
+            if unit == QUOTE {
+                // n backslashes become 2n, and one more makes the quote literal.
+                push_backslashes(cmd, backslashes + 1);
+            }
+            backslashes = 0;
+        }
+        cmd.push(unit);
+        at += 1;
+    }
+    if quote {
+        push_backslashes(cmd, backslashes);
+        cmd.push(QUOTE);
+    }
+}
+
+/// The command line `"program" arg arg ...`, without a zero at the end.
+#[partial]
+pub fn make_command_line(program: &[u16], args: &[Vec<u16>], force_quotes: bool) -> Vec<u16> {
+    let mut cmd: Vec<u16> = Vec::new();
+    cmd.push(QUOTE);
+    let mut at = 0;
+    while at < program.len() {
+        cmd.push(program[at]);
+        at += 1;
+    }
+    cmd.push(QUOTE);
+    at = 0;
+    while at < args.len() {
+        cmd.push(SPACE);
+        append_arg(&mut cmd, args[at].as_slice(), force_quotes);
+        at += 1;
+    }
+    cmd
+}
+
+/// Whether `unit` is in `list`, a list of ASCII.
+#[partial]
+fn is_in(unit: u16, list: &[u8]) -> bool {
+    let mut at = 0;
+    while at < list.len() {
+        if list[at] as u16 == unit {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether `unit` is a letter or a digit of ASCII.
+fn is_alphanumeric(unit: u16) -> bool {
+    (unit >= 0x30 && unit <= 0x39) || (unit >= 0x41 && unit <= 0x5A) || (unit >= 0x61 && unit <= 0x7A)
+}
+
+/// Whether `unit` is a control character of Unicode (`Cc`).
+fn is_control(unit: u16) -> bool {
+    unit < 0x20 || (unit >= 0x7F && unit <= 0x9F)
+}
+
+/// Adds one argument of a batch file, by the rules of `cmd.exe`.
+#[partial]
+fn append_batch_arg(cmd: &mut Vec<u16>, arg: &[u16], force_quotes: bool) {
+    // An empty argument has to be quoted, or it is gone. One that ends in a backslash too, or `"%~2"` in the script
+    // would have that backslash escape its closing quote.
+    let mut quote = force_quotes || arg.len() == 0 || arg[arg.len() - 1] == BACKSLASH;
+    let mut at = 0;
+    while at < arg.len() {
+        let unit = arg[at];
+        // Every sign of ASCII is taken to need quotes unless it is known to be harmless, and so is a control character.
+        if unit < 0x80 && !(is_alphanumeric(unit) || is_in(unit, BATCH_PLAIN)) {
+            quote = true;
+        }
+        if is_control(unit) {
+            quote = true;
+        }
+        at += 1;
+    }
+    if quote {
+        cmd.push(QUOTE);
+    }
+    let mut backslashes: usize = 0;
+    at = 0;
+    while at < arg.len() {
+        let unit = arg[at];
+        if unit == BACKSLASH {
+            backslashes += 1;
+        } else {
+            if unit == QUOTE {
+                // 2n backslashes, and a second quote that escapes the first.
+                push_backslashes(cmd, backslashes);
+                cmd.push(QUOTE);
+            } else if unit == 0x25 {
+                push_ascii(cmd, PERCENT_DEVICE);
+            }
+            backslashes = 0;
+        }
+        cmd.push(unit);
+        at += 1;
+    }
+    if quote {
+        push_backslashes(cmd, backslashes);
+        cmd.push(QUOTE);
+    }
+}
+
+/// The command line that runs the batch file `script` (its full path, without a zero) through `cmd.exe`, or `None` if
+/// the script's name or an argument can't be passed safely. `args` are the arguments as given. The path has to be full
+/// because `cmd.exe` starts in the folder of the child: it would take a relative one from there, and could run another
+/// script than the one that was found.
+#[partial]
+pub fn make_batch_command_line(script: &[u16], args: &[Vec<u16>], force_quotes: bool) -> Option<Vec<u16>> {
+    let mut cmd: Vec<u16> = Vec::new();
+    push_ascii(&mut cmd, BATCH_PREFIX);
+    cmd.push(QUOTE);
+    // A file name holds no quote and no control character, and does not end in a backslash. Without a quote the
+    // name stays inside the pair around it.
+    if script.len() > 0 && script[script.len() - 1] == BACKSLASH {
+        return None;
+    }
+    let mut at = 0;
+    while at < script.len() {
+        let unit = script[at];
+        if unit == QUOTE || unit < 0x20 {
+            return None;
+        }
+        if unit == 0x25 {
+            push_ascii(&mut cmd, PERCENT_DEVICE);
+        }
+        cmd.push(unit);
+        at += 1;
+    }
+    cmd.push(QUOTE);
+    at = 0;
+    while at < args.len() {
+        let arg = args[at].as_slice();
+        // A line break ends the line for `cmd.exe`, and what follows it would be another command.
+        let mut i = 0;
+        while i < arg.len() {
+            if arg[i] == 0x0A || arg[i] == 0x0D {
+                return None;
+            }
+            i += 1;
+        }
+        cmd.push(SPACE);
+        append_batch_arg(&mut cmd, arg, force_quotes);
+        at += 1;
+    }
+    cmd.push(QUOTE);
+    Some(cmd)
+}
+
+/// The lower-case form of a letter of ASCII, and any other unit as it is.
+fn lower(unit: u16) -> u16 {
+    if unit >= 0x41 && unit <= 0x5A { unit + 0x20 } else { unit }
+}
+
+/// Whether `path` ends with `.bat` or `.cmd`, in any case.
+#[partial]
+pub fn has_batch_extension(path: &[u16]) -> bool {
+    if path.len() < 4 {
+        return false;
+    }
+    let tail = path.split_at(path.len() - 4).1;
+    if tail[0] != 0x2E {
+        return false;
+    }
+    let (a, b, c) = (lower(tail[1]), lower(tail[2]), lower(tail[3]));
+    (a == 0x62 && b == 0x61 && c == 0x74) || (a == 0x63 && b == 0x6D && c == 0x64)
+}

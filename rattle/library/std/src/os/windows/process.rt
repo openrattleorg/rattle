@@ -1,0 +1,329 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Starting and watching another program: the Windows side of `std::process` (`process/spawn.windows.rt` and
+//! `process/child.windows.rt` call it). A handle goes in and out as the `u32` descriptor of `handle.rt`, so that
+//! `OwnedFd` closes it and `PipeReader` reads it.
+//!
+//! * `commandline`, `environment` and `search` are the parts that make text and ask the file system: the command
+//!   line and its quoting, the environment block, and which file a name means.
+//! * `create` runs `CreateProcessW`. The child gets exactly the handles that are named for its three streams, and no
+//!   other, though they are inheritable: they go into a `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. Without that list, a
+//!   handle that is inheritable for the moment (the child's end of a pipe, between its making and the call) would be
+//!   inherited by any program that another thread starts at that moment, and a pipe would then never end. The
+//!   parent's own ends of the pipes are never inheritable.
+//!
+//! Pages: win32/procthread/process-creation-flags, win32/api/processthreadsapi/nf-processthreadsapi-createprocessw,
+//! win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute.
+//!
+//! No proof covers any of this (see `os/unproved.rt`), and nothing here is a trusted claim.
+
+pub mod commandline;
+pub mod environment;
+pub mod search;
+
+use crate::os::windows::consts::{
+    CREATE_UNICODE_ENVIRONMENT, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED, ERROR_INVALID_NAME,
+    EXTENDED_STARTUPINFO_PRESENT, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GENERIC_READ, GENERIC_WRITE, INFINITE, INVALID_HANDLE_VALUE, OPEN_EXISTING, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    STARTF_USESTDHANDLES, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use crate::os::windows::error::errno_of;
+use crate::os::windows::handle::{descriptor_of, handle_of};
+use crate::os::windows::kernel32::{
+    CloseHandle, CreateFileW, CreatePipe, CreateProcessW, DeleteProcThreadAttributeList, DuplicateHandle,
+    GetCurrentProcess, GetExitCodeProcess, GetLastError, InitializeProcThreadAttributeList, PeekNamedPipe,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+use crate::os::windows::types::{Handle, ProcessInformation, SecurityAttributes, StartupInfoEx};
+use crate::os::windows::wide::to_wide;
+use crate::vec::Vec;
+
+/// The pipe's buffer, as Linux's.
+const PIPE_SIZE: u32 = 65536;
+
+/// What `create` gives in place of an errno if Windows says that the program's or the directory's name is no name
+/// (`ERROR_INVALID_NAME`). `errno_of` makes `EINVAL` of it, as it does of a wrong parameter, and Rust tells the two apart.
+pub const BAD_NAME: u16 = 0xFFFF;
+
+/// The errno for the last error of Windows.
+#[partial]
+#[unconfined]
+fn last_errno() -> u16 {
+    errno_of(unsafe { GetLastError() })
+}
+
+/// A second handle for the standard stream `which` (0, 1 or 2) of this program that the child can inherit, as a
+/// descriptor. `None` if the program has no such stream (no console, and no redirection): the child is then given
+/// none either, as Rust does.
+#[partial]
+#[unconfined]
+pub fn inheritable_standard(which: u32) -> Result<Option<u32>, u16> {
+    let handle = handle_of(which);
+    if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        return Ok(None);
+    }
+    match duplicate(handle) {
+        Ok(copy) => Ok(Some(descriptor_of(copy))),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// A copy of `handle` that a child can inherit.
+#[partial]
+#[unconfined]
+fn duplicate(handle: Handle) -> Result<Handle, u16> {
+    let process = GetCurrentProcess();
+    let mut copy: Handle = 0;
+    // (address: `copy` is where Windows writes the new handle)
+    let into = &mut copy as *mut Handle;
+    if unsafe { DuplicateHandle(process, handle, process, into, 0, 1, DUPLICATE_SAME_ACCESS) } == 0 {
+        return Err(last_errno());
+    }
+    Ok(copy)
+}
+
+/// A copy of the descriptor that a child can inherit. The caller closes the original.
+#[partial]
+#[unconfined]
+pub fn inheritable_copy(descriptor: u32) -> Result<u32, u16> {
+    match duplicate(handle_of(descriptor)) {
+        Ok(copy) => Ok(descriptor_of(copy)),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// The null device, open for reading (an input) or for writing, inheritable.
+#[partial]
+#[unconfined]
+pub fn open_null(for_input: bool) -> Result<u32, u16> {
+    let name = match to_wide(b"\\\\.\\NUL") {
+        Ok(units) => units,
+        Err(errno) => return Err(errno),
+    };
+    let mut security = SecurityAttributes {
+        length: core::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: 0 as *mut u8,
+        inherit: 1,
+    };
+    // (address: `security` and the name live over the call)
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            if for_input { GENERIC_READ } else { GENERIC_WRITE },
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &mut security as *mut SecurityAttributes as *mut u8,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(last_errno());
+    }
+    Ok(descriptor_of(handle))
+}
+
+/// A pipe with no name: the descriptors of its read end and its write end. Neither can be inherited.
+#[partial]
+#[unconfined]
+pub fn pipe() -> Result<(u32, u32), u16> {
+    let mut reading: Handle = 0;
+    let mut writing: Handle = 0;
+    // (address: the two handles are where Windows writes the ends, and there are no attributes)
+    let ok = unsafe { CreatePipe(&mut reading as *mut Handle, &mut writing as *mut Handle, 0 as *mut u8, PIPE_SIZE) };
+    if ok == 0 {
+        return Err(last_errno());
+    }
+    Ok((descriptor_of(reading), descriptor_of(writing)))
+}
+
+/// How many bytes can be read from the pipe at once. `Err(EPIPE)` is the end: every writer is gone and nothing is
+/// left.
+#[partial]
+#[unconfined]
+pub fn available(descriptor: u32) -> Result<u32, u16> {
+    let mut count: u32 = 0;
+    // (address: `count` is where Windows writes the number; no buffer, so nothing is read)
+    let ok = unsafe {
+        PeekNamedPipe(handle_of(descriptor), 0 as *mut u8, 0, 0 as *mut u32, &mut count as *mut u32, 0 as *mut u32)
+    };
+    if ok == 0 {
+        return Err(last_errno());
+    }
+    Ok(count)
+}
+
+/// Starts the program `application` (a path, with a zero) with `command_line` (with a zero). `environment` is the
+/// block of `environment::block_of`, or none for a copy of this program's. The streams are descriptors of handles
+/// that can be inherited, or none. Gives the descriptor of the process handle and the process number, or an errno or
+/// `BAD_NAME`.
+#[partial]
+#[unconfined]
+pub fn create(
+    application: &[u16],
+    command_line: &mut Vec<u16>,
+    environment: Option<&mut Vec<u16>>,
+    directory: Option<&[u16]>,
+    input: Option<u32>,
+    output: Option<u32>,
+    errors: Option<u32>,
+) -> Result<(u32, u32), u16> {
+    // The handles that the child may have: those of its streams.
+    let mut listed: Vec<usize> = Vec::new();
+    let mut streams: [Handle; 3] = [0; 3];
+    let wanted = [input, output, errors];
+    let mut which = 0;
+    while which < 3 {
+        if let Some(descriptor) = wanted[which] {
+            streams[which] = handle_of(descriptor);
+            listed.push(streams[which]);
+        }
+        which += 1;
+    }
+
+    let mut info = StartupInfoEx {
+        size: 104,
+        reserved: 0 as *mut u16,
+        desktop: 0 as *mut u16,
+        title: 0 as *mut u16,
+        x: 0,
+        y: 0,
+        x_size: 0,
+        y_size: 0,
+        x_count_chars: 0,
+        y_count_chars: 0,
+        fill_attribute: 0,
+        flags: 0,
+        show_window: 0,
+        reserved2_size: 0,
+        reserved2: 0 as *mut u8,
+        std_input: streams[0],
+        std_output: streams[1],
+        std_error: streams[2],
+        attribute_list: 0 as *mut u8,
+    };
+    let mut flags = CREATE_UNICODE_ENVIRONMENT;
+    if listed.len() > 0 {
+        info.flags = STARTF_USESTDHANDLES;
+    }
+
+    // The attribute list: 8-byte aligned, so it is made of `u64`.
+    let mut list_memory: Vec<u64> = Vec::new();
+    let mut list: *mut u8 = 0 as *mut u8;
+    if listed.len() > 0 {
+        let mut size: usize = 0;
+        // The first call fails on purpose and says how much room the list takes.
+        // (address: `size` is where Windows writes the number, and the list is null)
+        unsafe { InitializeProcThreadAttributeList(0 as *mut u8, 1, 0, &mut size as *mut usize) };
+        if size == 0 {
+            return Err(last_errno());
+        }
+        let mut at = 0;
+        while at < size / 8 + 1 {
+            list_memory.push(0);
+            at += 1;
+        }
+        list = list_memory.as_mut_slice().as_mut_ptr() as *mut u8;
+        // (address: `list` is the room that Windows asked for, and lives until `DeleteProcThreadAttributeList`)
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size as *mut usize) } == 0 {
+            return Err(last_errno());
+        }
+        // (address: `listed` stays where it is until the process is created)
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                listed.as_mut_slice().as_mut_ptr() as *mut u8,
+                listed.len() * 8,
+                0 as *mut u8,
+                0 as *mut usize,
+            )
+        };
+        if updated == 0 {
+            let errno = last_errno();
+            unsafe { DeleteProcThreadAttributeList(list) };
+            return Err(errno);
+        }
+        info.attribute_list = list;
+        info.size = core::mem::size_of::<StartupInfoEx>() as u32;
+        flags = flags | EXTENDED_STARTUPINFO_PRESENT;
+    }
+
+    let environment_pointer: *mut u8 = match environment {
+        Some(block) => block.as_mut_slice().as_mut_ptr() as *mut u8,
+        None => 0 as *mut u8,
+    };
+    let directory_pointer: *const u16 = match directory {
+        Some(units) => units.as_ptr(),
+        None => 0 as *const u16,
+    };
+    let mut process = ProcessInformation { process: 0, thread: 0, process_id: 0, thread_id: 0 };
+    // Only the listed handles are inherited. With none listed nothing is: the child gets no stream of its own.
+    let inherit = if listed.len() > 0 { 1 } else { 0 };
+    // (address: every buffer lives over the call, the command line is ours to be written to, and `info` has the size
+    // that it says)
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_slice().as_mut_ptr(),
+            0 as *mut u8,
+            0 as *mut u8,
+            inherit,
+            flags,
+            environment_pointer,
+            directory_pointer,
+            &mut info as *mut StartupInfoEx as *mut u8,
+            &mut process as *mut ProcessInformation,
+        )
+    };
+    let code = if created == 0 { unsafe { GetLastError() } } else { 0 };
+    if listed.len() > 0 {
+        unsafe { DeleteProcThreadAttributeList(list) };
+    }
+    if created == 0 {
+        return Err(if code == ERROR_INVALID_NAME { BAD_NAME } else { errno_of(code) });
+    }
+    // The first thread is not wanted.
+    unsafe { CloseHandle(process.thread) };
+    Ok((descriptor_of(process.process), process.process_id))
+}
+
+/// Waits `milliseconds` for the process (`INFINITE` for as long as it takes) and gives its exit code, or `None` if it
+/// still runs.
+#[partial]
+#[unconfined]
+pub fn wait(descriptor: u32, milliseconds: u32) -> Result<Option<u32>, u16> {
+    let handle = handle_of(descriptor);
+    let answer = unsafe { WaitForSingleObject(handle, milliseconds) };
+    if answer == WAIT_TIMEOUT {
+        return Ok(None);
+    }
+    if answer != WAIT_OBJECT_0 {
+        return Err(last_errno());
+    }
+    let mut code: u32 = 0;
+    // (address: `code` is where Windows writes the number)
+    if unsafe { GetExitCodeProcess(handle, &mut code as *mut u32) } == 0 {
+        return Err(last_errno());
+    }
+    Ok(Some(code))
+}
+
+/// Waits for as long as the process runs.
+pub const FOREVER: u32 = INFINITE;
+
+/// Ends the process with code 1, as Rust's `kill` does. If it has ended already, Windows says `ERROR_ACCESS_DENIED`
+/// and the caller asks whether it did.
+#[partial]
+#[unconfined]
+pub fn terminate(descriptor: u32) -> Result<(), u32> {
+    if unsafe { TerminateProcess(handle_of(descriptor), 1) } == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(())
+}
+
+/// The code of `GetLastError` for a failed `terminate` of a process that was already over.
+pub const ACCESS_DENIED: u32 = ERROR_ACCESS_DENIED;

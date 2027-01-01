@@ -1,0 +1,33 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// `Command::current_dir` with a folder whose name ends in a dot or a space. Without `\\?\` such a path means the folder
+// that has the name without them, and the child must not start there: it starts in the folder that was named, or not at
+// all.
+#![dialect(Rust)]
+
+use std::process::Command;
+use std::{env, fs, io};
+
+fn main() -> io::Result<()> {
+    let root = env::args().nth(1).unwrap();
+    if root == "--show" {
+        print!("{}", fs::read_to_string("name.txt")?);
+        return Ok(());
+    }
+    for (name, other) in [("dot.", "dot"), ("space ", "space"), ("deeper", "deep")] {
+        for folder in [name, other] {
+            fs::create_dir(format!("\\\\?\\{root}\\{folder}"))?;
+            fs::write(format!("\\\\?\\{root}\\{folder}\\name.txt"), folder)?;
+        }
+        let folder = format!("\\\\?\\{root}\\{name}");
+        let shown = match Command::new(env::current_exe()?).arg("--show").current_dir(&folder).output() {
+            Ok(output) => format!("{:?}", String::from_utf8_lossy(&output.stdout)),
+            Err(error) => format!("{:?}", error.kind()),
+        };
+        println!("{name:?}: {shown}");
+        // `rmdir` of `run.cmd` could not remove it.
+        fs::remove_dir_all(&folder)?;
+    }
+    Ok(())
+}

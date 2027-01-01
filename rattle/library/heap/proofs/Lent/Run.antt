@@ -25,6 +25,7 @@ from Rattle.heap.crate.proofs.Page.Chains {𝓁} use chain_push, one_block
 from Rattle.heap.crate.proofs.Page.Laws {𝓁} use permit_block
 from Rattle.heap.crate.proofs.Page.Lease {𝓁} use block_freed
 use Rattle.heap.mir
+use Rattle.heap.specs.Lent
 from Rattle.heap.specs.Basics use has_pointer
 from Rattle.heap.specs.Layout use IsPage, Page, block_at, page_at
 from Rattle.heap.specs.Basics use below, has_size
@@ -271,6 +272,12 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
     have [ "pre" ] runs_parts itself
     past_copies refl
     assigning refl
+    _ ← branching refl λ _. do
+      have runs_parts [ "runs" ] (runs_in runs declared held)
+      returning refl
+      leave _ [ "runs", "known", "block" ] refl false refl itself
+    past_copies refl
+    assigning refl
     has_address ← typing_latest refl
     computing refl (usize_quotient (page_at P).address 2097152 (typed_usize has_address).1 omega)
     loading _ _ "held" refl itself
@@ -280,41 +287,51 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
     assigning refl
     past_copies refl
     assigning refl
-    _ ← branching refl λ _. do
-      have runs_parts [ "runs" ] (runs_in runs declared held)
-      returning refl
-      leave _ [ "runs", "known", "block" ] refl false refl itself
-    storing "held" refl (points_room _ _ _)
-    past_copies refl
-    computing refl (usize_quotient (page_at P).address 128 (typed_usize has_address).1 omega)
-    has_quotient ← typing_latest refl
-    computing refl (usize_remainder ((page_at P).address / 128) 32 (typed_usize has_quotient).1 omega)
-    assigning refl
-    let at = (page_at P).address / 128 % 32
-    let less : at < 32 = omega
-    have [ "slots" ] [ "slot", "back" ] (below_lend 32 at (λ k. run (run_slot runs k)) less)
-    slot_place ← learn [ "slot" ] (run_room (run_slot runs at) ⨾ room_place _ _)
-    declared_run ← obtain "slot" (run_out (run_slot runs at))
+    let chosen : Invariant = record {
+      Ghost = (at : ℕ) × at < 33;
+      locals = λ g. [ (8, a_usize g.0) ];
+      holds = λ _. mean (Rattle.heap.specs.Lent.runs runs);
+      size = λ _. 0;
+    }
+    at ← joining chosen runs_parts "runs" do
+      _ ← branching refl λ _. do
+        assigning refl
+        let less_last : 32 < 33 = omega
+        arriving (32, less_last) runs_parts refl (runs_in runs declared held) itself tt
+      storing "held" refl (points_room _ _ _)
+      computing refl (usize_quotient (page_at P).address 128 (typed_usize has_address).1 omega)
+      has_quotient ← typing_latest refl
+      computing refl (usize_remainder ((page_at P).address / 128) 32 (typed_usize has_quotient).1 omega)
+      let less : (page_at P).address / 128 % 32 < 33 = omega
+      arriving ((page_at P).address / 128 % 32, less) runs_parts refl
+          (runs_in runs declared ((page_at P).address / 2097152)) itself tt
+    again ← obtain "runs" (runs_out runs)
+    later ← obtain "runs" itself
+    have [ "runs" ] runs_parts itself
+    have [ "slots" ] [ "slot", "back" ] (below_lend 33 at.0 (λ k. run (run_slot runs k)) at.1)
+    slot_place ← learn [ "slot" ] (run_room (run_slot runs at.0) ⨾ room_place _ _)
+    declared_run ← obtain "slot" (run_out (run_slot runs at.0))
     (page, count, first, last) ← obtain "slot" itself
     have [ "slot" ] run_parts itself
     have run_parts [ "slot" ]
-        (run_in (run_slot runs at) declared_run (page, count, first, last))
-    addressing_part refl (in_bounds at 32 less) (place_non_null slot_place)
+        (run_in (run_slot runs at.0) declared_run (page, count, first, last))
+    past_copies refl
+    addressing_part refl (in_bounds at.0 33 at.1) (place_non_null slot_place)
     past_copies refl
     addressing refl slot_place
     joined ←
-        call (to_run_join here refl P i (run_slot runs at) is_small) [ "known", "block", "slot" ]
+        call (to_run_join here refl P i (run_slot runs at.0) is_small) [ "known", "block", "slot" ]
           "slot" refl itself
     have [ "slot" ] [ "slot", "block" ] itself
     have [ "back", "slot" ] [ "slots" ] (applied _)
     apart ← branching refl λ _. do
       returning refl
       leave _ runs_parts refl true refl
-        (runs_in runs declared ((page_at P).address / 2097152) ⨾ alone)
+        (runs_in runs again later ⨾ alone)
     have [ "block" ] [ "known", "block" ] (cond_out false _ _ apart)
     assigning refl
     returning refl
-    have runs_parts [ "runs" ] (runs_in runs declared ((page_at P).address / 2097152))
+    have runs_parts [ "runs" ] (runs_in runs again later)
     leave _ [ "runs", "known", "block" ] refl false refl itself
 
   pub run-end_all-by_hand : goals.run-end_all
@@ -332,20 +349,20 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
     storing "held" refl (points_room _ _ _)
     past_copies refl
     let ending : Invariant = record {
-      Ghost = (at : ℕ) × at ≤ 32;
+      Ghost = (at : ℕ) × at ≤ 33;
       locals = λ g. [ (1, a_usize g.0) ];
-      holds = λ _. mean (below 32 λ k. run (run_slot runs k));
-      size = λ g. 32 - g.0;
+      holds = λ _. mean (below 33 λ k. run (run_slot runs k));
+      size = λ g. 33 - g.0;
     }
     (at, at_most) ← looping ending (0, omega) [ "slots" ] "slots" refl itself
     past_copies refl
     assigning refl
     _ ← branching refl λ is_less. do
-      let less : at < 32 = grind
-      have [ "slots" ] [ "slot", "back" ] (below_lend 32 at (λ k. run (run_slot runs k)) less)
+      let less : at < 33 = grind
+      have [ "slots" ] [ "slot", "back" ] (below_lend 33 at (λ k. run (run_slot runs k)) less)
       slot_place ← learn [ "slot" ] (run_room (run_slot runs at) ⨾ room_place _ _)
       past_copies refl
-      addressing_part refl (in_bounds at 32 less) (place_non_null slot_place)
+      addressing_part refl (in_bounds at 33 less) (place_non_null slot_place)
       past_copies refl
       addressing refl slot_place
       _ ← call (to_run_end here refl (run_slot runs at)) [ "slot" ] "slot" refl itself

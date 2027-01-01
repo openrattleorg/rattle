@@ -1,0 +1,123 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Random argument lists through `Command` on Windows. The program starts itself as the child, which prints each argument
+//! that it received; the lists are made of the letters that the C runtime or `cmd.exe` reads as syntax. Each is given to
+//! a program (1000 lists) and to a `.cmd` file that passes `%*` on (22 written by hand, 690 random). An argument that
+//! got out of its quotes there would run a command that writes a file `canary...`: the last lines count those files.
+//!
+//! The lists come from fixed seeds, so Rust's own `std` prints the same lines.
+
+use std::process::Command;
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Up to 8 letters.
+    fn word(&mut self) -> String {
+        let mut word = String::new();
+        for _ in 0..self.next() % 9 {
+            word.push(LETTERS[(self.next() % LETTERS.len() as u64) as usize]);
+        }
+        word
+    }
+
+    /// 1 to `most` words.
+    fn list(&mut self, most: u64) -> Vec<String> {
+        let count = 1 + self.next() % most;
+        (0..count).map(|_| self.word()).collect()
+    }
+}
+
+const LETTERS: [char; 34] = [
+    'q', 'z', '7', ' ', '\t', '"', '"', '\\', '\\', '%', '%', '^', '&', '|', '<', '>', '(', ')', '!', '=', ';', ',', '\'', '`', '~',
+    '*', '?', '$', ':', '/', '@', '\u{e9}', '\u{65e5}', '\u{1f600}',
+];
+
+/// What somebody would try who wants `cmd.exe` to run a command of theirs.
+const BY_HAND: [&str; 22] = [
+    "\"&echo x>canary1&\"", "&echo x>canary2", "\" & echo x>canary3 & rem \"", "|echo x>canary4", "%CMDCMDLINE:~-1%&echo x>canary5",
+    "%=\"&echo x>canary6&\"%", "^\"&echo x>canary7", "\\\"&echo x>canary8", "%PATHEXT:~0,1%", "%OS%", "%%OS%%", "!OS!", "x\ry", "x\ny",
+    "\u{85}", "\u{2028}&echo x>canary9", "\u{ff02}&echo x>canary10", "\u{1a}", "/?", "%1", "%*", "%~dp0",
+];
+
+fn shown(command: &mut Command) -> String {
+    match command.output() {
+        Ok(it) => format!(
+            "{} {} {:?}",
+            String::from_utf8_lossy(&it.stdout).replace("\r\n", "<crlf>").replace('\n', "<lf>"),
+            it.stderr.len(),
+            it.status.code()
+        ),
+        Err(error) => format!("{:?}", error.kind()),
+    }
+}
+
+fn main() {
+    let words: Vec<String> = std::env::args().collect();
+    if words.get(1).map(String::as_str) == Some("--echo") {
+        println!("{:?}", &words[2..]);
+        return;
+    }
+    let me = std::env::current_exe().unwrap().to_string_lossy().to_string();
+    let work = std::env::temp_dir().join(format!("rattle-command-lists-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let script = work.join("pass.cmd");
+    std::fs::write(&script, format!("@\"{me}\" --echo %*\r\n")).unwrap();
+
+    // Four threads for each kind, each with its own seed, printed in order.
+    let mut threads = Vec::new();
+    for seed in 1..5u64 {
+        let me = me.clone();
+        threads.push(std::thread::spawn(move || {
+            let (mut random, mut lines, mut arrived) = (Random(seed), String::new(), 0);
+            for _ in 0..250 {
+                let list = random.list(4);
+                let answer = shown(Command::new(&me).arg("--echo").args(&list));
+                if answer == format!("{list:?}<lf> 0 Some(0)") {
+                    arrived += 1;
+                } else {
+                    lines.push_str(&format!("program {list:?} -> {answer}\n"));
+                }
+            }
+            format!("{lines}program, seed {seed}: {arrived} of 250 lists arrived as they were\n")
+        }));
+    }
+    for (seed, count) in [(5u64, 173), (6, 173), (7, 172), (8, 172)] {
+        let (script, work) = (script.clone(), work.clone());
+        threads.push(std::thread::spawn(move || {
+            let (mut random, mut lines) = (Random(seed), String::new());
+            for _ in 0..count {
+                let list = random.list(3);
+                let answer = shown(Command::new(&script).args(&list).current_dir(&work));
+                lines.push_str(&format!("script {list:?} -> {answer}\n"));
+            }
+            lines
+        }));
+    }
+    for thread in threads {
+        print!("{}", thread.join().unwrap());
+    }
+    for word in BY_HAND {
+        println!("script, by hand {word:?} -> {}", shown(Command::new(&script).arg(word).current_dir(&work)));
+    }
+
+    let mut canaries = 0;
+    for entry in std::fs::read_dir(&work).unwrap() {
+        if entry.unwrap().file_name().to_string_lossy().starts_with("canary") {
+            canaries += 1;
+        }
+    }
+    println!("commands that an argument ran: {canaries}");
+    let _ = std::fs::remove_dir_all(&work);
+}

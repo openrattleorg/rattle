@@ -1,0 +1,32 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The calls of `std::os::unproved` that need no child: `kill` of this process with signal 0, `kill` of a process
+//! that does not exist, `wait4` with no children, and the signal mask read back. Only a build with no theorem links
+//! these calls.
+
+use std::os::unproved::{kill, set_signal_mask, wait4};
+
+const ECHILD: isize = -10;
+const ESRCH: isize = -3;
+
+#[unconfined]
+fn main() -> u8 {
+    let mut status = [0u8; 4];
+    if wait4(-1, &mut status, 1) != ECHILD {
+        return 1;
+    }
+    let me = std::process::id() as i32;
+    if kill(me, 0) != 0 {
+        return 2;
+    }
+    if kill(0x7fff_fffe, 0) != ESRCH {
+        return 3;
+    }
+    let zero = [0u8; 8];
+    let mut old = [0u8; 8];
+    if set_signal_mask(0, &zero, Some(&mut old)) != 0 {
+        return 4;
+    }
+    0
+}

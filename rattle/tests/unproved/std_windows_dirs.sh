@@ -10,7 +10,8 @@
 #  * for `--target x86_64-windows`, std compiles with the part;
 #  * `dirs/pure.rt` is plain code (the conversion of a directory listing, the spelling of a path
 #    for Windows, the errno of each refusal), so it runs here, with the real bytes that Windows gave, as a module of a
-#    program. The calls themselves need Windows: `std_windows_dirs/windows/dirs.rt` is run on a Windows machine.
+#    program. The calls themselves need Windows: `std_windows_dirs/windows/dirs.rt` is run on a Windows machine;
+#  * `dirs/dirents.rt` itself runs here too, in `std_windows_dirs/listing/`, over folders of the program's own.
 set -euo pipefail
 
 rattle=$(realpath -s "$RATTLE")
@@ -124,4 +125,23 @@ status=0
 cat pure.out
 [[ $status == 0 ]] || { echo "pure.exe exits with $status: some checks failed"; exit 1; }
 grep -qx 'dirs ok' pure.out || { echo "pure.exe did not print dirs ok"; exit 1; }
+
+# `getdents64` runs here over folders of the program's own.
+rm -rf listing
+cp -r "$here/std_windows_dirs/listing" listing
+mkdir -p listing/os/windows/dirs listing/os/windows/paths
+for module in consts error wide paths/pure dirs/pure dirs/dirents; do
+    cp "$library/std/src/os/windows/$module.rt" "listing/os/windows/$module.rt"
+done
+(
+    cd listing
+    "$rattle" object --baseline --library-crates "$list" --crate-name app --output "$work/app.listing" "${deps[@]}" \
+        --interface "$work/full.linux.interface" --codegen-interface "$work/full.linux.codegen-interface" main.rt
+)
+"$rattle" link --unproved --library-crates "$list" --crate-name app --output listing.exe app.listing "${objects[@]}"
+chmod +x listing.exe
+status=0
+./listing.exe > listing.out || status=$?
+[[ $status == 0 ]] || { echo "listing.exe exits with $status, the number of the check that failed"; cat listing.out; exit 1; }
+grep -qx 'listing: 19 checks passed' listing.out || { echo "listing.exe did not run 19 checks"; cat listing.out; exit 1; }
 echo "std: Linux is unchanged, the directory calls are bound, Windows compiles, the plain code runs"

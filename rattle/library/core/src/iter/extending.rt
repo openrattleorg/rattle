@@ -1,0 +1,27 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adding items to a collection one by one, with a contract that says which.
+
+use crate::iter::{Extend, Iterator};
+
+/// Adds each item in turn. `Extend::extend` is generic, so its contract can't say what an iterator gives. A
+/// collection's own `extend` calls this, hides the trait's, and says it.
+#[inline]
+#[partial]
+#[never_panics]
+pub fn extend_each<A: Drop, C: Extend<A>, I: Iterator<Item = A> + Drop>(collection: &mut C, items: I)
+    ensures {
+        specs.extending.AddsEach C-Extend.extend_one_gives I-Iterator.next_gives items collection.old collection.new
+    }
+    total_if {
+        specs.ending.RunsOut I-Iterator.remaining (I-Iterator.next-total_if this-call) items
+        × ((c : _) (x : _) → C-Extend.extend_one-total_if this-call c x)
+        × ((x : _) → I-Drop.drop-total_if this-call x)
+    }
+{
+    let mut rest = items;
+    while let Some(item) = rest.next() {
+        C::extend_one(collection, item);
+    }
+}

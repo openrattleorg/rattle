@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `std::os::windows::ffi`, as Rust has it: an `OsStr` in the UTF-16 that Windows' functions take. The conversion
-//! itself is `wide.rt`'s.
+//! itself is `wide.rt`'s. An `OsString` holds what `wide::from_wide` makes, so units that are no text (a surrogate with no
+//! partner) come back as they were.
 
-use crate::ffi::OsStr;
-use crate::os::windows::wide::Units;
+use crate::ffi::{OsStr, OsString};
+use crate::fmt::{self, Debug, Formatter};
+use crate::os::windows::wide::{Units, from_wide};
 
 /// The UTF-16 units of an `OsStr`, with no zero at the end.
 pub type EncodeWide<'a> = Units<'a>;
@@ -19,5 +21,26 @@ pub trait OsStrExt<'a> {
 impl<'a> OsStrExt<'a> for &'a OsStr {
     fn encode_wide(self) -> EncodeWide<'a> {
         Units::new(self.as_encoded_bytes())
+    }
+}
+
+/// Makes an `OsString` out of the UTF-16 units that Windows gives.
+pub trait OsStringExt {
+    /// All of `wide`: a zero in it is a unit as any other, and doesn't end the text.
+    fn from_wide(wide: &[u16]) -> Self;
+}
+
+impl OsStringExt for OsString {
+    #[partial]
+    #[unconfined]
+    fn from_wide(wide: &[u16]) -> OsString {
+        OsString::from_vec(from_wide(wide))
+    }
+}
+
+impl Debug for EncodeWide<'_> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("EncodeWide { .. }")
     }
 }

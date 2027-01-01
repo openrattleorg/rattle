@@ -14,12 +14,12 @@
  use crate::ffi::{AsOsStr, IntoOsStr, OsString, RefOsStr};
 +use crate::os::windows::env::buffers::next_size;
 +use crate::os::windows::kernel32::GetTempPathW;
-+use crate::os::windows::wide::from_wide_lossy;
++use crate::os::windows::wide::from_wide;
  use crate::fmt::{self, Debug, Display, Formatter};
 -use crate::fs;
 -use crate::os::linux;
  use crate::path::{PathBuf, split_at_first};
-@@ -189,10 +193,39 @@
+@@ -190,10 +194,39 @@
 
 +/// Where `GetTempPathW` says: the first of `TMP`, `TEMP`, `USERPROFILE` and the Windows directory (page:
 +/// win32/api/fileapi/nf-fileapi-gettemppathw). It ends with a backslash, as the system gives it. Rust uses
@@ -50,7 +50,7 @@
 +        }
 +        if length < size {
 +            buffer.truncate(length);
-+            return PathBuf::from(owned(from_wide_lossy(buffer.as_slice()).as_slice()));
++            return PathBuf::from(owned(from_wide(buffer.as_slice()).as_slice()));
 +        }
 +        // Too small: `length` is the size that it needs, with the zero (measured: a path of 250 characters and a buffer
 +        // of 100 gives 252, the path, its backslash and the zero). Rust loops without an end here and panics only if
@@ -66,7 +66,7 @@
 +/// (`GetUserProfileDirectoryW`, `userenv.dll`, with `OpenProcessToken` from `advapi32.dll`): neither is in the
 +/// interface yet, so that fallback is `None` here.
  #[partial]
-@@ -200,12 +233,5 @@
+@@ -201,12 +234,5 @@
  pub fn home_dir() -> Option<PathBuf> {
 -    if let Some(path) = var_os("HOME") && !path.is_empty() {
 +    if let Some(path) = var_os("USERPROFILE") && !path.is_empty() {
@@ -80,7 +80,7 @@
 -        }
 -    }
      None
-@@ -213,12 +239,7 @@
+@@ -214,12 +240,7 @@
 
 -/// A line of `/etc/passwd` is `name:password:user:group:comment:home:shell`.
 -#[partial]
@@ -98,25 +98,31 @@
 +/// `library/std/src/sys/pal/windows/os.rs`; the same code is in `library/std/src/sys/paths/windows.rs` of later
 +/// versions), which Rust found by trying Windows' own splitting.
  pub fn split_paths<'a, S: IntoOsStr<'a>>(list: S) -> SplitPaths<'a>
-@@ -226,3 +247,3 @@
+@@ -227,3 +248,3 @@
  {
 -    SplitPaths { rest: Some(list.into_os_str().as_bytes()) }
 +    SplitPaths { rest: list.into_os_str().as_bytes(), owes: true }
  }
-@@ -231,3 +252,5 @@
+@@ -232,3 +253,5 @@
  pub struct SplitPaths<'a> {
 -    rest: Option<&'a [u8]>,
 +    rest: &'a [u8],
 +    /// A separator was taken by the last call, so this call gives a piece even if it is empty.
 +    owes: bool,
  }
-@@ -236,3 +259,4 @@
+@@ -237,3 +260,4 @@
      ghost Value = { Option (List ℕ) };
 -    ghost SplitPaths = { λ rest. specs.env.bytes_of rest };
-+    // `owes` is not in the model: the clauses are Linux's (a colon splits), and nothing proves them for Windows.
++    // `owes` is not in the model, and no clause says what `next` gives.
 +    ghost SplitPaths = { λ rest owes. specs.env.bytes_of (Some rest) };
  }
-@@ -246,12 +270,30 @@
+@@ -243,16 +267,33 @@
+
+-    ghost next_gives = { specs.iter.Lifted (specs.env.SplitsPaths λ it. it.bytes) };
+-    ghost remaining = { specs.env.splitting_paths λ it. it.bytes };
+-
++    // `next_gives` and `remaining` of `strings.rt` are not here: they say that a colon splits the list, which is false
++    // on Windows. Nothing would prove clauses about semicolons and quotes, so there are none.
      fn next(&mut self) -> Option<PathBuf> {
 -        let mut path = self.rest.take()?;
 -        if let Some((first, later)) = split_at_first(path, b':') {
@@ -157,12 +163,12 @@
 +/// Fails if a path has a double quote, which cannot be written in the list. A path with a semicolon is put in
 +/// quotes.
  #[partial]
-@@ -267,3 +309,3 @@
+@@ -268,3 +309,3 @@
          let text = path.as_ref();
 -        if text.as_bytes().contains(&b':') {
 +        if text.as_bytes().contains(&b'"') {
              return Err(JoinPathsError(()));
-@@ -271,4 +313,10 @@
+@@ -272,4 +313,10 @@
          list.push(separator);
 -        list.push(text);
 -        separator = ":";
@@ -175,7 +181,7 @@
 +        }
 +        separator = ";";
      }
-@@ -284,3 +332,3 @@
+@@ -285,3 +332,3 @@
      fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
 -        f.write_message("path segment contains separator `:`")
 +        f.write_message("path segment contains `\"`")

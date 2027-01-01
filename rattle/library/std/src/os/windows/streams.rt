@@ -8,7 +8,7 @@
 //! | Linux call | What this does | In |
 //! |---|---|---|
 //! | `read`/`write` on 0 to 2 | `ReadConsoleW`/`WriteConsoleW` for a console, else `ReadFile`/`WriteFile` | `console` |
-//! | `ioctl_tcgets` | `GetConsoleMode`: is this descriptor a console | here |
+//! | `ioctl_tcgets` | `GetConsoleMode`: is this descriptor a console; if not, is it a pipe that is a terminal | here |
 //! | `clock_gettime` | `QueryPerformanceCounter` (monotonic), `GetSystemTimePreciseAsFileTime` (real time) | `clock` |
 //! | `getrandom` | `ProcessPrng` | `random` |
 //! | `exit_group` | `ExitProcess` | `exit` |
@@ -24,21 +24,40 @@ pub use console::{stream_read, stream_write};
 pub use exit::exit_group;
 pub use random::getrandom;
 
-use crate::os::windows::consts::INVALID_HANDLE_VALUE;
+use crate::os::windows::consts::{FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FileNameInfo};
 use crate::os::windows::error::EBADF;
-use crate::os::windows::handle::handle_of;
-use crate::os::windows::kernel32::GetConsoleMode;
+use crate::os::windows::files::handle_for;
+use crate::os::windows::kernel32::{GetConsoleMode, GetFileInformationByHandleEx, GetFileType, GetLastError};
+use crate::os::windows::net;
+use crate::os::windows::types::Handle;
 
 /// "Not a terminal". It is not a Windows error, so `error.rt` has no row for it. Linux's number
 /// (`asm-generic/errno.h`).
 pub(super) const ENOTTY: u16 = 25;
 
+/// Whether `handle`, a pipe, is the window of a terminal, by its name (`pure::is_terminal_pipe`). A name that does not
+/// fit is not one of those, and a pipe that Windows gives no name for is no terminal.
+#[partial]
+#[unconfined]
+fn is_terminal(handle: Handle) -> bool {
+    // `FILE_NAME_INFO` (win32/api/winbase/ns-winbase-file_name_info): the length of the name in bytes, then the name.
+    let mut answer = [0u32; 129];
+    let start = answer.as_mut_ptr();
+    if unsafe { GetFileInformationByHandleEx(handle, FileNameInfo, start as *mut u8, 516) } == 0 {
+        return false;
+    }
+    let units = (answer[0] / 2) as usize;
+    units <= 256 && pure::is_terminal_pipe(unsafe { core::slice::from_raw_parts(start.add(1) as *const u16, units) })
+}
+
 /// `ioctl(file, TCGETS, settings)` as `isatty` asks it: 0 for a terminal, minus `ENOTTY` otherwise. On Windows a
 /// terminal is a console, and the question is `GetConsoleMode`, which fails for anything that is not one (Microsoft:
 /// `win32/console/getconsolemode`; it needs a handle with `GENERIC_READ`, which the standard handles have). The 36
 /// bytes of the Linux `termios` are zeroed: `std` only looks at the answer. A descriptor without a handle (no standard
-/// stream, or a closed one) is `EBADF`, as for Linux's `ioctl` on a closed descriptor, and so is a number above 2: no
-/// descriptor exists there (the files part decides about them once it brings `openat`).
+/// stream, or a closed one) is `EBADF`, as for Linux's `ioctl` on a closed descriptor. A descriptor above 2 is asked
+/// the same way: a program can open the console by its names, `CONIN$` and `CONOUT$`. A socket is no terminal. The
+/// window of Git Bash (and of any other terminal of MSYS2 or Cygwin) is a pipe for a program of Windows. It is a
+/// terminal here, as in Rust's `std`.
 ///
 /// Microsoft's page now advises against `GetConsoleMode` for this question and names `NtQueryVolumeInformationFile`
 /// (in `ntdll`, which the interface does not declare). So this keeps `GetConsoleMode`, as Rust's `std` does. Its limit:
@@ -47,17 +66,24 @@ pub(super) const ENOTTY: u16 = 25;
 #[partial]
 #[unconfined]
 pub unsafe fn ioctl_tcgets(file: u32, request: u32, settings: *mut u8) -> isize {
-    if file > 2 {
-        return -(EBADF as isize);
+    if net::is_socket(file) {
+        return -(ENOTTY as isize);
     }
-    let handle = handle_of(file);
-    if handle == 0 || handle == INVALID_HANDLE_VALUE {
-        return -(EBADF as isize);
-    }
+    let handle = match handle_for(file) {
+        Ok(handle) => handle,
+        Err(errno) => return -(errno as isize),
+    };
     let mut mode: u32 = 0;
     let ok = unsafe { GetConsoleMode(handle, &mut mode as *mut u32) };
     if ok == 0 {
-        return -(ENOTTY as isize);
+        // The answer is the same for a file and for a closed descriptor, which only has no type.
+        let kind = unsafe { GetFileType(handle) };
+        if kind == FILE_TYPE_UNKNOWN && unsafe { GetLastError() } != 0 {
+            return -(EBADF as isize);
+        }
+        if kind != FILE_TYPE_PIPE || !is_terminal(handle) {
+            return -(ENOTTY as isize);
+        }
     }
     let mut at = 0;
     while at < 36 {

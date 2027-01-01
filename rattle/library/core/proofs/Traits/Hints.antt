@@ -1,0 +1,91 @@
+-- Copyright 2026 The Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each `size_hint` bounds, where a tactic doesn't find it.
+from RattleGenerated.Prelude use ThisTarget
+mod Hints {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌
+use Rattle.core.crate.needs {𝓁} as needs
+from Rattle.core.specs.Lemmas.Text.Characters use length-encode_all, length-encode_all_most
+from Rattle.core.specs.Lemmas.Traits.Hints use bounds_joined, bounds_mapped
+from Rattle.core.specs.Traits.Iterator use Chaining, Peeking
+from Rattle.core.specs.Traits.Iterator.Hints use Bounds, Within, exactly, in_slot, joined, peeked_left
+from Rattle.core.specs.Sequences.Slice.Chunks use CuttingExactlyMut, HasLeft
+from Rattle.core.specs.Text.Utf8 use encode_all
+from native.List use length
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+pub iter-joining-impl-Iterator-for-Chain-A-B-size_hint-returns :
+    needs.iter-joining-impl-Iterator-for-Chain-A-B-size_hint-returns-goal
+iter-joining-impl-Iterator-for-Chain-A-B-size_hint-returns g known =
+    let left : Chaining g.A.Value g.B.Value → Option (ℕ → Type 0) =
+      λ it. joined ◌+◌ (in_slot g.A-Iterator.has_left it.first) (in_slot g.B-Iterator.has_left it.second) in
+    subst (λ it. Bounds (left it) known.sum.result) (sym known.fields_of-self.is)
+      (bounds_joined ◌+◌ (in_slot g.A-Iterator.has_left known.fields_of-self.first)
+        (in_slot g.B-Iterator.has_left known.fields_of-self.second) known.of_slot.result known.of_slot-2.result
+        known.sum.result known.of_slot.ensures.value known.of_slot-2.ensures.value known.sum.ensures.value)
+
+pub iter-order-impl-Iterator-for-Peeking-I-T-size_hint-returns :
+    needs.iter-order-impl-Iterator-for-Peeking-I-T-size_hint-returns-goal
+iter-order-impl-Iterator-for-Peeking-I-T-size_hint-returns g known =
+    let left = g.I-Iterator.has_left in
+    let source = known.fields_of-self.iter in
+    subst (λ it. Bounds (peeked_left left it) known.match-peeked.value) (sym known.fields_of-self.is)
+      (elim known.match-peeked.branch [
+        | inl w ↦ seen left source none _ w.in-None.is w.value-is w.size_hint.ensures.value
+        | inr w ↦ elim w.match-peeked-in-Some.branch [
+          | inl v ↦
+              seen left source (some none) (0, some 0) (rw v.in-None-peeked.is at w.in-Some.is)
+                (w.value-is ∙ v.value-is ∙ v.exactly.ensures.value) (λ _ is. (omega only is, omega only is))
+          | inr v ↦
+              seen left source (some (some v.in-Some-peeked.field-0)) v.sum.result
+                (rw v.in-Some-peeked.is at w.in-Some.is) (w.value-is ∙ v.value-is)
+                (bounds_mapped (λ all. all + 1) (left source) v.size_hint-in-Some.result v.sum.result
+                  v.size_hint-in-Some.ensures.value
+                  λ all within.
+                    v.sum.ensures.value all 1 within (subst (Within 1) (sym v.exactly-in-Some.ensures.value) (omega, omega)))
+          ]
+      ])
+  where
+    seen : {S A : Type 0} (left : S → Option (ℕ → Type 0)) (source : S) {peeked : Option (Option A)}
+          (is : Option (Option A)) (hint : ℕ × Option ℕ) {given : ℕ × Option ℕ}
+        → peeked ≡ is
+        → given ≡ hint
+        → Bounds (peeked_left left (record { source = source; peeked = is })) hint
+        → Bounds (peeked_left left (record { source = source; peeked = peeked })) given
+    seen left source is hint same gives bounds =
+        transport (λ i. Bounds (peeked_left left (record { source = source; peeked = sym same i })) (sym gives i)) bounds
+
+pub iter-step-impl-Iterator-for-RangeInclusive-T-size_hint-returns :
+    needs.iter-step-impl-Iterator-for-RangeInclusive-T-size_hint-returns-goal
+iter-step-impl-Iterator-for-RangeInclusive-T-size_hint-returns g known _ has =
+    let (_, goes) = rw known.if-is_exhausted.is at has in
+    let (between, is_between, is) = goes (rw known.if-is_before.is at known.is_before.ensures.value) in
+    subst (λ left. Within left known.sum.result) (sym is)
+      (known.sum.ensures.value between 1 (known.hint_between.ensures.value between is_between)
+        (subst (Within 1) (sym known.exactly-2.ensures.value) (omega, omega)))
+
+pub slice-parts-impl-Iterator-for-ChunksExactMut-a-T-size_hint-returns :
+    needs.slice-parts-impl-Iterator-for-ChunksExactMut-a-T-size_hint-returns-goal
+slice-parts-impl-Iterator-for-ChunksExactMut-a-T-size_hint-returns g known =
+    let own = known.fields_of-self in
+    let old = own.whole.rest.old in
+    let size = own.whole.size in
+    let (sized, fits) = known.ranges-fields_of-self.self-whole-invariant.is_whole in
+    let count = known.len-2.result in
+    let same : count ≡ (length old + size - 1) / size =
+      grind only (sized, fits, known.len.ensures.value, known.len-2.is) in
+    let left : CuttingExactlyMut g.T.Value → Option (ℕ → Type 0) =
+      λ it. some (HasLeft (length it.chunks.rest.old) it.chunks.size) in
+    subst (λ it. Bounds (left it) (count, some count)) (sym own.is) (λ _ (_, counts).
+      (omega only (same, counts sized), omega only (same, counts sized)))
+
+pub str-chars-impl-Iterator-for-Chars-size_hint-returns :
+    needs.str-chars-impl-Iterator-for-Chars-size_hint-returns-goal
+str-chars-impl-Iterator-for-Chars-size_hint-returns known _ (characters, spells, is) =
+    let bytes : known.len-bytes.result ≡ length (encode_all characters) =
+      known.len-bytes.ensures.value ∙ ap length (known.as_str.ensures.value ∙ spells) in
+    let sum = known.saturating_add.ensures.bounds in
+    (omega (bytes, sum, is, length-encode_all_most characters), omega only (bytes, is, length-encode_all characters))

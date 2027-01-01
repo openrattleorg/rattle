@@ -1,0 +1,97 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `std::os::windows::ffi` and `fs`, run on Windows. rustc compiles this file too, and there it passes as well, so each
+//! check asks for what Rust's `std` does. Run it in an empty folder. It prints `extensions ok`, or exits with the number of
+//! the first check that failed.
+
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Seek};
+use std::os::windows::fs::{symlink_dir, symlink_file};
+use std::os::windows::prelude::*;
+
+fn check(number: i32, is_right: bool) {
+    if !is_right {
+        println!("check {number} failed");
+        std::process::exit(number);
+    }
+}
+
+fn main() {
+    text();
+    offsets();
+    links();
+    println!("extensions ok");
+}
+
+fn text() {
+    // One, two, three and four bytes; the last is a pair of units.
+    let units: Vec<u16> = OsStr::new("aé€𝄞").encode_wide().collect();
+    check(1, units == [0x61, 0xE9, 0x20AC, 0xD834, 0xDD1E]);
+    check(2, OsString::from_wide(&units) == "aé€𝄞");
+    check(3, OsStr::new("").encode_wide().next().is_none());
+    // Each unit comes back, before and after a letter, a high surrogate and a low one. A zero is a unit too.
+    for unit in 0..=0xFFFFu16 {
+        for other in [0x61u16, 0xD834, 0xDD1E] {
+            let (first, second) = ([unit, other], [other, unit]);
+            check(4, OsString::from_wide(&first).encode_wide().eq(first));
+            check(5, OsString::from_wide(&second).encode_wide().eq(second));
+        }
+    }
+    // A surrogate with no partner is no text, and a pair is.
+    check(6, OsString::from_wide(&[0x61, 0xD800]).to_str().is_none());
+    check(7, OsString::from_wide(&[0xD83D, 0xDE00]).to_str() == Some("\u{1F600}"));
+    // The hint holds in the middle of a pair, and a clone goes on from there.
+    let mut left = OsStr::new("𝄞ab").encode_wide();
+    check(8, left.next() == Some(0xD834));
+    let (least, most) = left.size_hint();
+    check(9, least <= 3 && most.map_or(false, |most| most >= 3));
+    check(10, left.clone().collect::<Vec<u16>>() == [0xDD1E, 0x61, 0x62] && left.count() == 3);
+    check(11, format!("{:?}", OsStr::new("a").encode_wide()) == "EncodeWide { .. }");
+}
+
+fn offsets() {
+    std::fs::write("digits", b"0123456789").unwrap();
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open("digits").unwrap();
+    let mut buffer = [0u8; 4];
+    check(20, file.seek_read(&mut buffer, 3).unwrap() == 4 && &buffer == b"3456");
+    check(21, file.stream_position().unwrap() == 7);
+    check(22, file.seek_read(&mut buffer, 8).unwrap() == 2 && file.stream_position().unwrap() == 10);
+    // Behind the end nothing is read, and the position stays.
+    check(23, file.seek_read(&mut buffer, 50).unwrap() == 0 && file.stream_position().unwrap() == 10);
+    check(24, file.seek_write(b"xy", 1).unwrap() == 2 && file.stream_position().unwrap() == 3);
+    check(25, file.seek_write(b"end", 12).unwrap() == 3 && file.stream_position().unwrap() == 15);
+    check(26, std::fs::read("digits").unwrap() == b"0xy3456789\0\0end");
+    check(27, std::fs::File::open("digits").unwrap().seek_write(b"x", 0).is_err());
+    // What is appended goes to the end, and so does the position.
+    let mut appending = std::fs::OpenOptions::new().append(true).open("digits").unwrap();
+    check(28, appending.seek_write(b"+", 0).unwrap() == 1 && appending.stream_position().unwrap() == 16);
+    drop((file, appending));
+    std::fs::remove_file("digits").unwrap();
+}
+
+fn links() {
+    check(30, symlink_file("a\0b", "link").map_err(|error| error.kind()) == Err(ErrorKind::InvalidInput));
+    check(31, symlink_file("", "link").is_err() && symlink_dir("folder", "").is_err());
+    std::fs::create_dir("folder").unwrap();
+    std::fs::write("folder/file", b"abc").unwrap();
+    if symlink_dir("folder", "to-folder").is_err() {
+        println!("note: no symbolic links here (they need Developer Mode), so checks 32 to 37 did not run");
+        std::fs::remove_dir_all("folder").unwrap();
+        return;
+    }
+    check(32, std::fs::read("to-folder/file").unwrap() == b"abc");
+    symlink_file("folder\\file", "to-file").unwrap();
+    check(33, std::fs::read("to-file").unwrap() == b"abc");
+    check(34, symlink_file("folder\\file", "to-file").map_err(|error| error.kind()) == Err(ErrorKind::AlreadyExists));
+    // The kind is the caller's, also when nothing is there yet.
+    symlink_dir("later", "to-later").unwrap();
+    std::fs::create_dir("later").unwrap();
+    check(35, std::fs::read_dir("to-later").unwrap().count() == 0);
+    // Rust takes such a link away with `remove_dir` only, and Rattle, as on Linux, with `remove_file` only.
+    let remove = |link: &str| std::fs::remove_dir(link).or_else(|_| std::fs::remove_file(link));
+    check(36, remove("to-later").is_ok() && std::fs::read_dir("later").is_ok());
+    check(37, std::fs::remove_file("to-file").is_ok() && remove("to-folder").is_ok());
+    std::fs::remove_dir("later").unwrap();
+    std::fs::remove_dir_all("folder").unwrap();
+}

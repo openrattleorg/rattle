@@ -46,6 +46,11 @@ const SHARE_ALL: u32 = 7;
 /// `IsReparseTagNameSurrogate` of `winnt.h`: the tag's bit 29. A symbolic link and a junction have it.
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
+/// Whether a reparse point with this tag is a link: it stands for another name.
+pub(super) fn is_name_surrogate(tag: u32) -> bool {
+    tag & REPARSE_TAG_NAME_SURROGATE != 0
+}
+
 /// `openat(directory, path, flags, mode, path_size)`: the descriptor, or minus an errno.
 #[partial]
 #[unconfined]
@@ -96,7 +101,7 @@ pub unsafe fn openat(directory: u32, path: *const u8, flags: u32, mode: u32, pat
                     let directory = tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
                     if nofollow && tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                         unsafe { CloseHandle(handle) };
-                        if tag.reparse_tag & REPARSE_TAG_NAME_SURROGATE != 0 {
+                        if is_name_surrogate(tag.reparse_tag) {
                             // Linux checks `O_DIRECTORY` first: a link is not a directory, so `ENOTDIR` (measured).
                             let errno = if plan.directory { ENOTDIR } else { ELOOP };
                             return -(errno as isize);

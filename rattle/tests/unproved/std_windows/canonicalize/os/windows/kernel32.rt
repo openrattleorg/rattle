@@ -1,0 +1,437 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Windows, for this program: a disk of a few names, and the functions that `canonicalize` and `chdir` call, with the
+//! signatures of the real ones. They follow these rules of Microsoft's pages, and nothing checks here that Windows does
+//! too (`canonicalize.rt` and `deep_name.rt` in `tests/windows/gaps/src` ask a real one).
+//!
+//! - A name that starts with `\\?\` is taken as it is written. Any other is made a full name first, by text alone: `/`
+//!   is `\`, `.` and `..` go, the dots and spaces at its end go, as does one dot at the end of a component before it, a
+//!   last component `NUL` is the device, `X:name` starts in the folder that the process has for drive X, and `\name` at
+//!   the root of the drive or the share of the working directory (dotnet/standard/io/file-path-formats, and
+//!   win32/fileio/naming-a-file).
+//! - A full name has 259 units at most, if the name was not given with `\\?\`
+//!   (win32/fileio/maximum-file-path-limitation). `//?/` and `\\.\` lead to the same files, and do not lift the limit
+//!   (dotnet/standard/io/file-path-formats).
+//! - The working directory is the full name of the one that was given, and has 258 units at most
+//!   (win32/api/winbase/nf-winbase-setcurrentdirectory).
+//! - Upper and lower case are the same, and a file can have a short name besides (win32/fileio/naming-a-file).
+//! - A link is followed, at the end of a name too, unless `FILE_FLAG_OPEN_REPARSE_POINT` is given, and a folder needs
+//!   `FILE_FLAG_BACKUP_SEMANTICS` (win32/api/fileapi/nf-fileapi-createfilew).
+//! - The final path has the long names, in the case that the disk has, behind `\\?\` (the page of
+//!   `GetFinalPathNameByHandleW`, and openspecs/windows_protocols/ms-fscc, `FileNormalizedNameInformation`). A device
+//!   and a drive that the Mount Manager does not know have none.
+
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+use super::types::{FileAttributeTagInfo, Handle};
+use super::wide::from_wide;
+
+/// What a name on the disk is.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    File,
+    Folder,
+    /// A symbolic link or a junction, and where it leads.
+    Link(&'static str),
+    /// The file of a Unix socket: a reparse point that is no link, which Windows opens only as what it is.
+    Socket,
+    /// Nobody may open it.
+    Closed,
+}
+
+/// The names on the disk, each with its short name if it has one. Besides these, all names exist as they are written on
+/// drive L:, on R:, which the Mount Manager does not know, and on Q:, where `GetFullPathNameW` fails, and the name that
+/// `long` makes of `*` exists in every folder of C: and of the share.
+static DISK: [(&str, &str, Kind); 39] = [
+    (r"C:\Program Files", "PROGRA~1", Kind::Folder),
+    (r"C:\Program Files\Tool", "", Kind::Folder),
+    (r"C:\Users", "", Kind::Folder),
+    (r"C:\Users\Me", "", Kind::Folder),
+    (r"C:\Users\Me\Long name.txt", "LONGNA~1.TXT", Kind::File),
+    (r"C:\work", "", Kind::Folder),
+    (r"C:\work\dir", "", Kind::Folder),
+    (r"C:\work\dir\a.txt", "", Kind::File),
+    (r"C:\work\notes.txt", "", Kind::File),
+    (r"C:\work\link", "", Kind::Link(r"D:\real\dir")),
+    (r"C:\work\socket", "", Kind::Socket),
+    (r"C:\work\closed", "", Kind::Closed),
+    (r"C:\work\dot", "", Kind::Folder),
+    (r"C:\work\dot.", "DOT~1", Kind::Folder),
+    (r"C:\work\dot.\x", "", Kind::File),
+    (r"C:\work\two..", "TWO~1", Kind::Folder),
+    (r"C:\work\two..\x", "", Kind::File),
+    (r"C:\work\space ", "SPACE~1", Kind::Folder),
+    (r"C:\work\space \x", "", Kind::File),
+    (r"C:\work\nul", "", Kind::Folder),
+    (r"C:\work\nul\x", "", Kind::File),
+    (r"C:\work\to-dot", "", Kind::Link(r"\\?\C:\work\dot.")),
+    (r"C:\apps", "", Kind::Folder),
+    (r"C:\apps\tool", "", Kind::Folder),
+    (r"C:\apps\tool\1.2", "", Kind::Folder),
+    (r"C:\apps\tool\1.2\conf.toml", "", Kind::File),
+    (r"C:\apps\tool\current", "", Kind::Link(r"C:\apps\tool\1.2")),
+    (r"C:\moved", "", Kind::Link(r"D:\moved")),
+    (r"C:\data", "", Kind::Folder),
+    (r"C:\data\in.txt", "", Kind::File),
+    (r"C:\data\Ä€𝄞", "", Kind::File),
+    (r"D:\data", "", Kind::Folder),
+    (r"D:\data\in.txt", "", Kind::File),
+    (r"D:\moved", "", Kind::Folder),
+    (r"D:\moved\x.txt", "", Kind::File),
+    (r"D:\real", "", Kind::Folder),
+    (r"D:\real\dir", "", Kind::Folder),
+    (r"D:\real\notes.txt", "", Kind::File),
+    (r"\\server\share\Dir", "", Kind::Folder),
+];
+
+/// The address of the working directory's name, a `String` that is never freed.
+static DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+/// The folder that the process has for drive D:, whatever the working directory is.
+const DIRECTORY_OF_D: &str = r"D:\data";
+
+/// `text` with a name of 122 units in the place of each `*`. On a drive, Windows takes two of them one below the other
+/// without `\\?\`, and three are too long.
+pub fn long(text: &str) -> String {
+    text.replace("*", "d".repeat(122).as_str())
+}
+
+fn directory() -> String {
+    let at = DIRECTORY.load(Ordering::Relaxed);
+    if at == 0 { String::from(r"C:\") } else { unsafe { (*(at as *const String)).clone() } }
+}
+
+/// How many handles are open.
+static OPEN: AtomicU32 = AtomicU32::new(0);
+static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
+
+pub fn open_handles() -> u32 {
+    OPEN.load(Ordering::Relaxed)
+}
+
+const ERROR_INVALID_FUNCTION: u32 = 1;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+const ERROR_DIRECTORY: u32 = 267;
+const ERROR_CANT_ACCESS_FILE: u32 = 1920;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x20_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x200_0000;
+/// What `winnt.h` has for a Unix socket and a symbolic link. The second has the bit of a name surrogate.
+const IO_REPARSE_TAG_AF_UNIX: u32 = 0x8000_0023;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+/// The file that a handle stands for: its name as the disk has it, without `\\?\`, and what it is.
+#[derive(Drop)]
+struct Opened {
+    name: String,
+    kind: Kind,
+}
+
+/// The zero-ended name at `name`. The checks give text only.
+fn text_of(name: *const u16) -> String {
+    let length = unsafe { super::wide::length_of(name) };
+    let units = unsafe { core::slice::from_raw_parts(name, length) };
+    String::from_utf8(from_wide(units)).unwrap()
+}
+
+/// How long the root of a full name is, with its backslash: 3 for `C:\`, all of `\\server\share\` and `\\.\C:\`.
+fn root_length(name: &str) -> usize {
+    if !name.starts_with(r"\\") {
+        return name.len().min(3);
+    }
+    let mut found = 0;
+    for (at, byte) in name.bytes().enumerate() {
+        if byte == b'\\' {
+            found += 1;
+        }
+        if found == 4 {
+            return at + 1;
+        }
+    }
+    name.len()
+}
+
+fn is_device(component: &str) -> bool {
+    component.eq_ignore_ascii_case("NUL")
+}
+
+/// The full name of `name`, by text alone.
+fn full_name(name: &str) -> String {
+    let mut name = name.replace("/", "\\");
+    let directory = directory();
+    let has_drive = name.len() >= 2 && name.as_bytes()[1] == b':';
+    if !has_drive && !name.starts_with(r"\\") && directory.starts_with(r"\\") {
+        // No check asks for `\name` in a directory with a prefix, and no page says what it is there.
+        let start = if name.starts_with("\\") { "" } else { "\\" };
+        name = format!("{directory}{start}{name}");
+    } else if name.starts_with(r"\\") {
+        // A share alone gets no backslash.
+        if root_length(&name) == name.len() {
+            return name;
+        }
+    } else {
+        let drive = String::from(if has_drive { name.split_at(2).0 } else { directory.split_at(2).0 });
+        let rest = String::from(if has_drive { name.split_at(2).1 } else { name.as_str() });
+        let start = if rest.starts_with("\\") {
+            drive.clone()
+        } else if drive.eq_ignore_ascii_case("D:") {
+            String::from(DIRECTORY_OF_D)
+        } else if drive.eq_ignore_ascii_case(directory.split_at(2).0) {
+            directory.clone()
+        } else {
+            drive.clone()
+        };
+        name = format!("{start}\\{rest}");
+    }
+    let (root, rest) = name.split_at(root_length(&name));
+    let mut components: Vec<&str> = Vec::new();
+    let count = rest.split('\\').count();
+    for (at, component) in rest.split('\\').enumerate() {
+        if component == ".." {
+            components.pop();
+            continue;
+        }
+        let kept = if at + 1 == count {
+            component.trim_end_matches(|it: char| it == '.' || it == ' ')
+        } else if component.ends_with(".") && !component.ends_with("..") {
+            component.split_at(component.len() - 1).0
+        } else {
+            component
+        };
+        if !kept.is_empty() {
+            components.push(kept);
+        }
+    }
+    if let Some(last) = components.last() {
+        if is_device(last) {
+            return String::from(r"\\.\NUL");
+        }
+    }
+    let mut full = String::from(root);
+    for (at, component) in components.iter().enumerate() {
+        if at > 0 {
+            full.push('\\');
+        }
+        full.push_str(component);
+    }
+    full
+}
+
+/// The name `component` in `folder` (which has its backslash at the end), as the disk has it.
+fn find(folder: &str, component: &str) -> Option<(String, Kind)> {
+    let has_long = folder.starts_with(r"C:\") || folder.starts_with(r"\\server\share\");
+    if folder.starts_with("L:")
+        || folder.starts_with("R:")
+        || folder.starts_with("Q:")
+        || has_long && component == long("*")
+    {
+        return Some((format!("{folder}{component}"), Kind::Folder));
+    }
+    for (name, short, kind) in DISK.iter() {
+        let cut = name.rfind('\\').unwrap() + 1;
+        let (parent, long) = name.split_at(cut);
+        if parent == folder && (long.eq_ignore_ascii_case(component) || short.eq_ignore_ascii_case(component)) {
+            return Some((String::from(*name), *kind));
+        }
+    }
+    None
+}
+
+/// The file that `name` leads to.
+fn open(name: &str, flags: u32) -> Result<Opened, u32> {
+    let mut name = String::from(name);
+    loop {
+        // A volume that has no letter and no folder.
+        if name.starts_with(r"\\?\Volume{") {
+            return Ok(Opened { name, kind: Kind::File });
+        }
+        let full = if let Some(share) = name.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{share}")
+        } else if let Some(rest) = name.strip_prefix(r"\\?\") {
+            String::from(rest)
+        } else {
+            let full = full_name(&name);
+            if full.len() > 259 {
+                return Err(ERROR_PATH_NOT_FOUND);
+            }
+            if full == r"\\.\NUL" {
+                return Ok(Opened { name: full, kind: Kind::File });
+            }
+            let has_prefix = full.starts_with(r"\\.\") || full.starts_with(r"\\?\");
+            if has_prefix { String::from(full.split_at(4).1) } else { full }
+        };
+        let (root, rest) = full.split_at(root_length(&full));
+        // A disk writes the letter of a drive in upper case.
+        let mut folder = if root.starts_with(r"\\") { String::from(root) } else { root.to_ascii_uppercase() };
+        if !folder.ends_with("\\") {
+            folder.push('\\');
+        }
+        let mut found = (folder.clone(), Kind::Folder);
+        let mut next: Option<String> = None;
+        let count = rest.split('\\').count();
+        for (at, component) in rest.split('\\').enumerate() {
+            if component.is_empty() {
+                continue;
+            }
+            let is_last = at + 1 == count;
+            found = match find(&folder, component) {
+                Some(found) => found,
+                None => return Err(if is_last { ERROR_FILE_NOT_FOUND } else { ERROR_PATH_NOT_FOUND }),
+            };
+            match found.1 {
+                Kind::Closed => return Err(ERROR_ACCESS_DENIED),
+                Kind::Link(target) if !is_last || flags & FILE_FLAG_OPEN_REPARSE_POINT == 0 => {
+                    let mut longer = String::from(target);
+                    for more in rest.split('\\').skip(at + 1) {
+                        longer.push('\\');
+                        longer.push_str(more);
+                    }
+                    next = Some(longer);
+                    break;
+                }
+                Kind::Socket if flags & FILE_FLAG_OPEN_REPARSE_POINT == 0 => return Err(ERROR_CANT_ACCESS_FILE),
+                _ => {}
+            }
+            folder = format!("{}\\", found.0);
+        }
+        match next {
+            Some(longer) => name = longer,
+            None => return Ok(Opened { name: found.0, kind: found.1 }),
+        }
+    }
+}
+
+/// Puts `text` and a zero in the buffer and answers its length, or how many units it needs if they are too few.
+fn answer(text: &str, buffer: *mut u16, size: u32) -> u32 {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() + 1 > size as usize {
+        return units.len() as u32 + 1;
+    }
+    for (at, unit) in units.iter().enumerate() {
+        unsafe { *buffer.add(at) = *unit };
+    }
+    unsafe { *buffer.add(units.len()) = 0 };
+    units.len() as u32
+}
+
+fn fail(code: u32) {
+    LAST_ERROR.store(code, Ordering::Relaxed);
+}
+
+pub fn GetLastError() -> u32 {
+    LAST_ERROR.load(Ordering::Relaxed)
+}
+
+/// `handle.rt` names it, and no check calls it.
+pub fn GetStdHandle(_which: u32) -> Handle {
+    0
+}
+
+/// `cwd.rt` names it, and no check calls it.
+pub unsafe fn GetModuleFileNameW(_module: Handle, _buffer: *mut u16, _size: u32) -> u32 {
+    0
+}
+
+pub unsafe fn SetCurrentDirectoryW(name: *const u16) -> i32 {
+    let name = text_of(name);
+    let full = if name.starts_with(r"\\?\") { name.clone() } else { full_name(&name) };
+    let error = if full.len() > 258 {
+        ERROR_FILENAME_EXCED_RANGE
+    } else {
+        match open(&name, 0) {
+            Ok(opened) => if opened.kind == Kind::Folder { 0 } else { ERROR_DIRECTORY },
+            Err(code) => code,
+        }
+    };
+    if error != 0 {
+        fail(error);
+        return 0;
+    }
+    DIRECTORY.store(Box::into_raw(Box::new(full)) as usize, Ordering::Relaxed);
+    1
+}
+
+pub unsafe fn GetCurrentDirectoryW(size: u32, buffer: *mut u16) -> u32 {
+    answer(&directory(), buffer, size)
+}
+
+/// A handle is the address of an `Opened`.
+pub unsafe fn CreateFileW(
+    name: *const u16, access: u32, _share: u32, _security: *mut u8, disposition: u32, flags: u32, _template: Handle,
+) -> Handle {
+    let opened = match open(&text_of(name), flags) {
+        Ok(opened) => opened,
+        Err(code) => {
+            fail(code);
+            return usize::MAX;
+        }
+    };
+    if disposition != OPEN_EXISTING || access != FILE_READ_ATTRIBUTES {
+        fail(ERROR_INVALID_PARAMETER);
+        return usize::MAX;
+    }
+    if opened.kind == Kind::Folder && flags & FILE_FLAG_BACKUP_SEMANTICS == 0 {
+        fail(ERROR_ACCESS_DENIED);
+        return usize::MAX;
+    }
+    OPEN.fetch_add(1, Ordering::Relaxed);
+    Box::into_raw(Box::new(opened)) as usize
+}
+
+pub unsafe fn CloseHandle(handle: Handle) -> i32 {
+    OPEN.fetch_sub(1, Ordering::Relaxed);
+    drop(unsafe { Box::from_raw(handle as *mut Opened) });
+    1
+}
+
+pub unsafe fn GetFinalPathNameByHandleW(handle: Handle, buffer: *mut u16, size: u32, flags: u32) -> u32 {
+    let name = unsafe { (*(handle as *const Opened)).name.clone() };
+    if flags != 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if name.starts_with(r"\\.\") || name.starts_with("R:") {
+        fail(ERROR_INVALID_FUNCTION);
+        return 0;
+    }
+    // Of the volumes that have no letter, the second has a name all the same.
+    if name.starts_with(r"\\?\Volume{1}") {
+        fail(ERROR_PATH_NOT_FOUND);
+        return 0;
+    }
+    if name.starts_with(r"\\?\") {
+        return answer(&name, buffer, size);
+    }
+    match name.strip_prefix(r"\\") {
+        Some(share) => answer(&format!(r"\\?\UNC\{share}"), buffer, size),
+        None => answer(&format!(r"\\?\{name}"), buffer, size),
+    }
+}
+
+pub unsafe fn GetFullPathNameW(name: *const u16, size: u32, buffer: *mut u16, _file_part: *mut *mut u16) -> u32 {
+    let name = text_of(name);
+    if name.starts_with("Q:") {
+        fail(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    answer(&full_name(&name), buffer, size)
+}
+
+/// `files::tag_of` for a file of this disk.
+pub fn tag_of(handle: Handle) -> Result<FileAttributeTagInfo, u16> {
+    let reparse_tag = match unsafe { (*(handle as *const Opened)).kind } {
+        Kind::Link(_) => IO_REPARSE_TAG_SYMLINK,
+        Kind::Socket => IO_REPARSE_TAG_AF_UNIX,
+        _ => 0,
+    };
+    Ok(FileAttributeTagInfo { attributes: 0, reparse_tag })
+}

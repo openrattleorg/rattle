@@ -13,21 +13,29 @@
 //! handle call has no such table, and gives the file id for `d_ino` (64 bits: on ReFS, whose ids have 128, it is the
 //! low half, so not unique there).
 //!
+//! Not every file system knows that class (it asks the driver for file ids): some network and virtual drives, and the
+//! folder of the named pipes, refuse it (`files::is_unknown_class`). They are asked for `FileFullDirectoryInfo`, which
+//! every one has: the same entries with no file id, so `d_ino` is 0.
+//!
 //! The handle must have been opened with `FILE_LIST_DIRECTORY` (`FILE_READ_DATA`) access, which `openat` of the
 //! files part gives a directory it opens for reading.
 //!
 //! What Windows gives and Linux does not: the entries are in the file system's order (NTFS: sorted, case folded),
 //! `.` and `..` are listed for a directory but not for a volume's root, and a name may have unpaired surrogates,
-//! which become U+FFFD here. `std` drops `.` and `..` itself (`fs/directory.rt`, `is_dots`).
+//! which are kept (`wide.rt`), so that the name still opens its file. `std` drops `.` and `..` itself
+//! (`fs/directory.rt`, `is_dots`). So an empty root has no entry at all, and then the first call says
+//! `ERROR_FILE_NOT_FOUND` (2): no file was found, though the directory is there ([MS-FSA], "Directory Information
+//! Queries": `STATUS_NO_SUCH_FILE`).
 
 use crate::vec::Vec;
 use crate::os::windows::consts::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, FILE_ATTRIBUTE_DIRECTORY,
-    FileIdBothDirectoryInfo,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
+    FILE_ATTRIBUTE_DIRECTORY, FileFullDirectoryInfo, FileIdBothDirectoryInfo,
 };
 use crate::os::windows::dirs::pathconv::{attributes_of, directory_handle};
-use crate::os::windows::dirs::pure::{SMALLEST_REQUEST, convert_records, window_for};
+use crate::os::windows::dirs::pure::{Entry, SMALLEST_REQUEST, convert_entries, window_for};
 use crate::os::windows::error::{EINVAL, ENOTDIR, fail};
+use crate::os::windows::files::is_unknown_class;
 use crate::os::windows::kernel32::{GetFileInformationByHandleEx, GetLastError};
 
 /// `getdents64(file, buffer, size)`: the bytes written to `buffer`, 0 at the end of the directory, or minus an
@@ -47,9 +55,17 @@ pub unsafe fn getdents64(file: u32, buffer: *mut u8, size: u32) -> isize {
     let window = window_for(size);
     let mut words: Vec<u64> = Vec::zeroed(window / 8);
     let at = words.as_mut_slice().as_mut_ptr() as *mut u8;
-    if unsafe { GetFileInformationByHandleEx(handle, FileIdBothDirectoryInfo, at, (window & 0xFFFF_FFFF) as u32) } == 0 {
+    let asked = (window & 0xFFFF_FFFF) as u32;
+    let mut entry = Entry::WithId;
+    let mut given = unsafe { GetFileInformationByHandleEx(handle, FileIdBothDirectoryInfo, at, asked) } != 0;
+    if !given && is_unknown_class(GetLastError()) {
+        entry = Entry::Full;
+        given = unsafe { GetFileInformationByHandleEx(handle, FileFullDirectoryInfo, at, asked) } != 0;
+    }
+    if !given {
         let code = GetLastError();
-        if code == ERROR_NO_MORE_FILES {
+        // The second is what the first question about an empty root of a drive ends with.
+        if code == ERROR_NO_MORE_FILES || code == ERROR_FILE_NOT_FOUND {
             return 0;
         }
         if code == ERROR_MORE_DATA || code == ERROR_INSUFFICIENT_BUFFER {
@@ -65,7 +81,7 @@ pub unsafe fn getdents64(file: u32, buffer: *mut u8, size: u32) -> isize {
     }
     let source = unsafe { core::slice::from_raw_parts(at as *const u8, window) };
     let target = unsafe { core::slice::from_raw_parts_mut(buffer, size as usize) };
-    match convert_records(source, target) {
+    match convert_entries(source, target, entry) {
         Ok(count) => count as isize,
         Err(errno) => -(errno as isize),
     }

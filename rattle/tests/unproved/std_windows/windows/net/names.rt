@@ -6,8 +6,9 @@
 //! names `localhost` and under it never go to the network and are 127.0.0.1 and then ::1 unless the hosts file lists
 //! them, the place of the hosts file, the machine's name servers and DNS suffixes from `GetAdaptersAddresses` (the
 //! structure of the answer, and that a buffer that is too small is asked again, at most as often as allowed), and
-//! optionally the hosts file itself. Run on Windows only. It prints one line for each check that fails (and `names ok`
-//! if none), and exits with the number of the first check that failed, 0 if none. No check needs the internet.
+//! optionally the hosts file itself, and that Windows finds this machine by its own name. Run on Windows only. It
+//! prints one line for each check that fails (and `names ok` if none), and exits with the number of the first check
+//! that failed, 0 if none. No check needs the internet.
 //!
 //! Two things are off unless the environment asks, because they change the machine or need a network:
 //!  * `RATTLE_TEST_EDIT_HOSTS=1`: group 4 writes lines to the hosts file (`drivers\etc\hosts`) and puts the file back as
@@ -237,6 +238,34 @@ fn main() -> u8 {
     }
     // A name that is not an address and not local, with no server that answers, fails and does not hang: not run here
     // (it would wait for the servers). The structure of the exchange is the same Rust code that Linux runs.
+
+    // Group 6: what no name server knows. Windows gives an address to this machine's own name, whatever the case it is
+    // written in; and a text that is no name is not looked up, though Windows would read an address in it.
+    match std::env::var("COMPUTERNAME") {
+        Ok(name) => {
+            for name in [name.clone(), name.to_lowercase()] {
+                match (name.as_str(), 81u16).to_socket_addrs() {
+                    Ok(mut found) => r.check(6, "this machine's name has an address, with the port", found.next().is_some_and(|first| first.port() == 81)),
+                    Err(_) => r.check(6, "this machine's name is known", false),
+                }
+            }
+        }
+        Err(_) => r.check(6, "COMPUTERNAME is set", false),
+    }
+    // It gives this machine's addresses for `..localmachine`. The page doesn't say whether it reads the others as addresses.
+    for text in ["..localmachine", "[::1]", "127.0.0.1 "] {
+        r.check(6, "a text that is an address to Windows alone", (text, 81u16).to_socket_addrs().is_err());
+    }
+    // `std` reads this one itself: a zone that is a number is the interface's index.
+    match ("fe80::1%1", 81u16).to_socket_addrs() {
+        Ok(mut found) => r.check(6, "an address with a zone is one", found.next().is_some_and(|first| first.to_string() == "[fe80::1%1]:81")),
+        Err(_) => r.check(6, "an address with a zone is read", false),
+    }
+    for text in ["", "127.1", "2130706433", "0x7f.1", "0177.0.0.1", "1.2.3.4."] {
+        let started = std::time::Instant::now();
+        r.check(6, "no name, and no address either", (text, 81u16).to_socket_addrs().is_err());
+        r.check(6, "which nobody is asked for", started.elapsed().as_millis() < 100);
+    }
 
     // Group 4: the hosts file, written and put back.
     if std::env::var("RATTLE_TEST_EDIT_HOSTS").map(|value| value == "1").unwrap_or(false) {

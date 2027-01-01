@@ -1,9 +1,9 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The parts of the streams that use no Windows function: UTF-8 and UTF-16 for the console, and the arithmetic of the
-//! two clocks. They are in a file of their own so that a test can run them on Linux, where there is no console and
-//! no counter. Everything here is a plain function of its arguments.
+//! The parts of the streams that use no Windows function: UTF-8 and UTF-16 for the console, which pipe is a terminal,
+//! and the arithmetic of the two clocks. They are in a file of their own so that a test can run them on Linux, where
+//! there is no console and no counter. Everything here is a plain function of its arguments.
 
 /// One conversion takes at most this many bytes of text. Microsoft says only that a write that is too large for the
 /// heap fails with `ERROR_NOT_ENOUGH_MEMORY`; Rust cuts at 8,192 units because Windows 7's console failed above
@@ -34,6 +34,52 @@ pub const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 
 /// The most that `remainder * 1e9` may be without overflowing 64 bits, as a frequency.
 const MOST_FREQUENCY: u64 = 18_000_000_000;
+
+// ---- Terminals
+
+/// Whether `letters` are in `units` from `at` on.
+#[partial]
+#[unconfined]
+fn has_at(units: &[u16], at: usize, letters: &[u8]) -> bool {
+    if units.len() - at < letters.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < letters.len() {
+        if units[at + index] != letters[index] as u16 {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether a pipe of this name is the window of a terminal of MSYS2 (Git Bash is one) or Cygwin: they give a program of
+/// Windows a pipe such as `\msys-1888ae32e00d56aa-pty0-to-master`. The names of their other pipes have no `-pty`.
+#[partial]
+#[unconfined]
+pub fn is_terminal_pipe(name: &[u16]) -> bool {
+    // The name after the last `\`.
+    let mut start = 0;
+    let mut at = 0;
+    while at < name.len() {
+        if name[at] == 0x5C {
+            start = at + 1;
+        }
+        at += 1;
+    }
+    if !has_at(name, start, b"msys-") && !has_at(name, start, b"cygwin-") {
+        return false;
+    }
+    at = start;
+    while at < name.len() {
+        if has_at(name, at, b"-pty") {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
 
 // ---- Text
 

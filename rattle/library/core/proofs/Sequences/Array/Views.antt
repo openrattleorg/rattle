@@ -1,0 +1,108 @@
+-- Copyright 2026 The Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an array's iterator has left, seen as a slice.
+from RattleGenerated.Prelude use ThisTarget
+mod Views {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+use Rattle.core.crate.needs {𝓁} as needs
+from Rattle.core.specs.Sequences.Slice.Slots use held
+from Rattle.core.specs.Unsafe.Slot use filled
+from native.List use
+    drop, drop-drop, drop-take, drop_left, get_or, get_or-drop, length, length-drop, length-map, length-take_of_le,
+    take, take_left
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {T : Type 0} where
+  first_of : (count : ℕ) (x : T) (rest : List (Option T)) (slots : List (Option T))
+      → take (suc count) slots ≡ some x ∷ rest
+      → (later : List (Option T)) × (slots ≡ some x ∷ later) × (take count later ≡ rest)
+  first_of _ _ _ [] never = absurd (grind only never)
+  first_of _ _ _ (slot ∷ later) same = (later, grind_qf only same, grind_qf only same)
+
+  -- Slots that are full of these values hold them.
+  holds : (slots : List (Option T)) (start : ℕ) (values : List T)
+      → take (length values) (drop start slots) ≡ filled values
+      → held slots start (length values) ≡ values
+  holds _ _ [] _ = refl
+  holds slots start (x ∷ values) full =
+      let (later, first, others) = first_of (length values) x (filled values) (drop start slots) full in
+      let is_first : get_or slots start none ≡ some x =
+        grind_qf only (get_or-drop start slots 0 none, first) in
+      let is_later : drop (start + 1) slots ≡ later = sym (drop-drop 1 start slots) ∙ ap (drop 1) first in
+      grind_qf only (is_first, holds slots (start + 1) values (ap (take (length values)) is_later ∙ others))
+
+  -- What was cut out of the slots is what the iterator holds.
+  cut_out : (slots : List (Option T)) (start end : ℕ) (values : List T)
+      → start ≤ end × end ≤ length slots
+      → filled values ≡ drop start (take end slots)
+      → values ≡ held slots start (end - start)
+  cut_out slots start end values inside cut =
+      let same : filled values ≡ take (end - start) (drop start slots) = cut ∙ drop-take start end slots in
+      let count : length values ≡ end - start =
+        omega only (inside, sym (length-map values some) ∙ ap length cut, length-drop start (take end slots),
+          length-take_of_le end slots inside.1) in
+      sym (holds slots start values (ap (λ n. take n (drop start slots)) count ∙ sym same))
+      ∙ ap (held slots start) count
+
+  -- After a write, the same slots hold the new values.
+  put_back : (front rear : List (Option T)) (values : List T) (start count : ℕ)
+      → length front ≡ start
+      → length values ≡ count
+      → held ((front ++ filled values) ++ rear) start count ≡ values
+  put_back front rear values start count before same =
+      let skipped : drop start ((front ++ filled values) ++ rear) ≡ filled values ++ rear =
+        ap (drop start) (append_assoc front (filled values) rear)
+        ∙ ap (λ n. drop n (front ++ (filled values ++ rear))) (sym before)
+        ∙ drop_left front (filled values ++ rear) in
+      let taken : take (length values) (filled values ++ rear) ≡ filled values =
+        ap (λ n. take n (filled values ++ rear)) (sym (length-map values some)) ∙ take_left (filled values) rear in
+      ap (held ((front ++ filled values) ++ rear) start) (sym same)
+      ∙ holds _ start values (ap (take (length values)) skipped ∙ taken)
+
+pub array-iter-impl-IntoIter-T-N-as_slice-returns :
+    needs.array-iter-impl-IntoIter-T-N-as_slice-returns-goal
+array-iter-impl-IntoIter-T-N-as_slice-returns _ it =
+    let left = it.fields_of-self.left in
+    let known = it.ranges-fields_of-self.self-left-invariant in
+    cut_out left.items left.start left.end it.values.result.now
+      (known.inside.0, omega only (known.inside.1, it.ranges-fields_of-self.self-left-items-length))
+      (sym it.values.ensures.value ∙ it.split_at-2.ensures.rest ∙ ap (drop left.start) it.split_at.ensures.front)
+    ∙ sym it.fields_of-self.is
+
+pub array-iter-impl-IntoIter-T-N-as_mut_slice-returns :
+    needs.array-iter-impl-IntoIter-T-N-as_mut_slice-returns-goal
+array-iter-impl-IntoIter-T-N-as_mut_slice-returns _ it =
+    let left = it.fields_of-self.left in
+    let known = it.ranges-fields_of-self.self-left-invariant in
+    let inside : left.start ≤ left.end × left.end ≤ length left.items =
+      (known.inside.0, omega only (known.inside.1, it.ranges-fields_of-self.self-left-items-length)) in
+    let was =
+      cut_out left.items left.start left.end it.values_mut.result.old inside
+        (sym it.values_mut.ensures.before ∙ it.split_at_mut-2.ensures.rest
+          ∙ ap (drop left.start) it.split_at_mut.ensures.front) in
+    let front = it.split_at_mut-2.result.0.new in
+    let rear = it.split_at_mut.result.1.new in
+    let new = it.values_mut.result.new in
+    let is_lent : it.borrow-split_at_mut-2.new ≡ front ++ filled new =
+      it.split_at_mut-2.ensures.writes_back
+      ∙ ap (λ list. front ++ list) (it.end-value-field-1-2 ∙ it.values_mut.ensures.after) in
+    let is_all : it.borrow-items.new ≡ (front ++ filled new) ++ rear =
+      it.end-items ∙ it.split_at_mut.ensures.writes_back
+      ∙ ap (λ list. list ++ rear) (it.end-value-field-0 ∙ is_lent) in
+    let before : length front ≡ left.start =
+      ap length (it.end-value-field-0-2 ∙ it.split_at_mut-2.ensures.front ∙ ap (take left.start) it.split_at_mut.ensures.front)
+      ∙ length-take_of_le left.start (take left.end left.items)
+          (omega only (inside, length-take_of_le left.end left.items inside.1)) in
+    let as_many : length new ≡ left.end - left.start =
+      omega only (it.values_mut.range-last_length, inside, sym (length-map it.values_mut.result.old some),
+        ap length (sym it.values_mut.ensures.before ∙ it.split_at_mut-2.ensures.rest
+          ∙ ap (drop left.start) it.split_at_mut.ensures.front),
+        length-drop left.start (take left.end left.items), length-take_of_le left.end left.items inside.1) in
+    (was ∙ sym it.fields_of-self.is,
+      it.end-self
+      ∙ ap (λ list. held list left.start (left.end - left.start)) is_all
+      ∙ put_back front rear new left.start (left.end - left.start) before as_many
+      ∙ it.end-value ∙ it.end-value-2)

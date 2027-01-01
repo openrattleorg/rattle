@@ -1,0 +1,50 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Opening a file that is there by its name, for the calls that ask or set what Windows keeps of it (`stat.rt` and
+//! `control.rt`).
+
+use crate::os::windows::consts::{
+    ERROR_CANT_ACCESS_FILE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, OPEN_EXISTING,
+};
+use crate::os::windows::error::errno_of;
+use crate::os::windows::handle::is_invalid;
+use crate::os::windows::kernel32::{CloseHandle, CreateFileW, GetLastError};
+use crate::os::windows::types::Handle;
+
+use super::open::is_name_surrogate;
+use super::query::tag_of;
+
+/// A handle with `access` on the file or directory that `name` (zero-ended) leads to. `attributes` are the flags of
+/// `CreateFileW`, with `FILE_FLAG_OPEN_REPARSE_POINT` for a link itself. The caller closes it.
+///
+/// Some files are a reparse point that is no link and that Windows opens for nobody (`ERROR_CANT_ACCESS_FILE`): the
+/// file of a Unix socket, and the names of the store's programs (`WindowsApps\python.exe`). They are files with
+/// attributes, times and a size all the same, so they are opened as what they are. A link that leads to such a file
+/// stays an error, since Windows does not say where it ends.
+#[partial]
+#[unconfined]
+pub(super) fn open_name(name: &[u16], access: u32, attributes: u32) -> Result<Handle, u16> {
+    let handle = unsafe { CreateFileW(name.as_ptr(), access, 7, 0 as *mut u8, OPEN_EXISTING, attributes, 0) };
+    if !is_invalid(handle) {
+        return Ok(handle);
+    }
+    let code = unsafe { GetLastError() };
+    if code != ERROR_CANT_ACCESS_FILE {
+        return Err(errno_of(code));
+    }
+    // Its tag is asked for below, which needs the right to read the attributes.
+    let flags = attributes | FILE_FLAG_OPEN_REPARSE_POINT;
+    let access = access | FILE_READ_ATTRIBUTES;
+    let itself = unsafe { CreateFileW(name.as_ptr(), access, 7, 0 as *mut u8, OPEN_EXISTING, flags, 0) };
+    if is_invalid(itself) {
+        return Err(errno_of(code));
+    }
+    match tag_of(itself) {
+        Ok(tag) if !is_name_surrogate(tag.reparse_tag) => Ok(itself),
+        _ => {
+            unsafe { CloseHandle(itself) };
+            Err(errno_of(code))
+        }
+    }
+}

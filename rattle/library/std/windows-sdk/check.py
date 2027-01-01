@@ -44,6 +44,16 @@ STRUCTS = {
         "FILE_STANDARD_INFO",
         ["AllocationSize", "EndOfFile", "NumberOfLinks", "DeletePending", "Directory"],
     ),
+    "ProcessInformation": ("PROCESS_INFORMATION", ["hProcess", "hThread", "dwProcessId", "dwThreadId"]),
+    # The SDK nests a STARTUPINFOW in it.
+    "StartupInfoEx": (
+        "STARTUPINFOEXW",
+        ["StartupInfo.cb", "StartupInfo.lpReserved", "StartupInfo.lpDesktop", "StartupInfo.lpTitle", "StartupInfo.dwX",
+         "StartupInfo.dwY", "StartupInfo.dwXSize", "StartupInfo.dwYSize", "StartupInfo.dwXCountChars",
+         "StartupInfo.dwYCountChars", "StartupInfo.dwFillAttribute", "StartupInfo.dwFlags", "StartupInfo.wShowWindow",
+         "StartupInfo.cbReserved2", "StartupInfo.lpReserved2", "StartupInfo.hStdInput", "StartupInfo.hStdOutput",
+         "StartupInfo.hStdError", "lpAttributeList"],
+    ),
     "SecurityAttributes": ("SECURITY_ATTRIBUTES", ["nLength", "lpSecurityDescriptor", "bInheritHandle"]),
     "FileDispositionInfo": ("FILE_DISPOSITION_INFO", ["DeleteFile"]),
     "FileDispositionInfoEx": ("FILE_DISPOSITION_INFO_EX", ["Flags"]),
@@ -66,6 +76,10 @@ STRUCTS = {
     "IpMreq": ("IP_MREQ", ["imr_multiaddr", "imr_interface"]),
     "Ipv6Mreq": ("IPV6_MREQ", ["ipv6mr_multiaddr", "ipv6mr_interface"]),
     "IpAddrString": ("IP_ADDR_STRING", ["Next", "IpAddress", "IpMask", "Context"]),
+    "AddrInfo": (
+        "ADDRINFOW",
+        ["ai_flags", "ai_family", "ai_socktype", "ai_protocol", "ai_addrlen", "ai_canonname", "ai_addr", "ai_next"],
+    ),
     "SocketAddress": ("SOCKET_ADDRESS", ["lpSockaddr", "iSockaddrLength"]),
     "IpAdapterDnsServerAddress": ("IP_ADAPTER_DNS_SERVER_ADDRESS", ["Length", "Reserved", "Next", "Address"]),
     "IpAdapterAddresses": (
@@ -96,6 +110,7 @@ def read(name):
 
 
 def split_top(text):
+    """The parts of `text` between the commas that stand in no bracket. The `>` of a `->` is no bracket."""
     parts, depth, current = [], 0, ""
     for ch in text:
         if ch in "([<":
@@ -158,11 +173,15 @@ def parse_consts():
 
 
 def parse_rows():
-    """[(name, number)] of the arms of `errno_of`: the comment lines above an arm name its codes, in order."""
+    """[(name, number)] of the arms of `errno_of`: the comment lines above an arm name its codes, in order. What
+    follows a colon there explains them."""
     text = read("error.rt")
     rows, named = [], 0
-    for m in re.finditer(r"((?:^ +// (?:ERROR_|WSAE)[^\n]*\n)+) +([0-9 |]+) => E[A-Z]+,", text, re.M):
-        names = [n.strip() for n in re.sub(r"^ +// ", "", m.group(1), flags=re.M).replace("\n", " ").split(",") if n.strip()]
+    for m in re.finditer(r"((?:^ +// [^\n]*\n)+) +([0-9 |]+) => E[A-Z]+,", text, re.M):
+        comment = re.sub(r"^ +// ", "", m.group(1), flags=re.M).replace("\n", " ").split(":")[0]
+        names = [n.strip() for n in comment.split(",") if n.strip()]
+        if not all(re.fullmatch(r"(ERROR_|WSAE|WAIT_|FRS_ERR_|DNS_ERROR_)\w+", n) for n in names):
+            raise SystemExit(f"check.py: error.rt has no names above the arm {m.group(2).strip()}")
         numbers = [int(n) for n in m.group(2).split("|")]
         if len(names) != len(numbers):
             raise SystemExit(f"check.py: error.rt names {len(names)} codes above the arm {m.group(2).strip()}")
@@ -194,8 +213,8 @@ def rust_class(kind, structs, cache):
     raise SystemExit("check.py: a type that it does not know: " + kind)
 
 
-# A function's name, its parameters (the type of one may be a function, with parentheses of its own) and its result.
-FUNCTION = r"pub (?:safe )?fn (\w+)\(((?:[^()]|\([^()]*\))*)\)\s*(?:->\s*([^;]+))?;"
+# A function of an extern block. A parameter may be a function itself, with brackets of its own.
+DECLARATION = re.compile(r"pub (?:safe )?fn (\w+)\(((?:[^()]|\([^()]*\))*)\)\s*(?:->\s*([^;]+))?;")
 
 
 def parse_functions(structs, cache):
@@ -206,7 +225,10 @@ def parse_functions(structs, cache):
         for block in re.finditer(r'unsafe extern "win64" \{(.*?)\n\}', text, re.S):
             body = re.sub(r"^\s*//.*$", "", block.group(1), flags=re.M)
             body = re.sub(r"#\[[^\]]*\]", "", body)
-            for m in re.finditer(FUNCTION, body, re.S):
+            declared = list(DECLARATION.finditer(body))
+            if len(declared) != len(re.findall(r"\bfn\s+\w+", body)):
+                raise SystemExit(f"check.py: {module} has a function that it can't read")
+            for m in declared:
                 parameters = [rust_class(p.split(":", 1)[1], structs, cache) for p in split_top(m.group(2))]
                 found.append((module[:-3] + ".dll", m.group(1), parameters, rust_class(m.group(3) or "", structs, cache)))
     return found
@@ -238,13 +260,17 @@ static void report(bool ok, const std::string& what) {
 }
 
 // The notation of check.py: v (void), u4 or i8 (unsigned or signed integer of that many bytes), e4 (an enum), o8 (a
-// struct or union by value), p:SIZE (a pointer to what is SIZE bytes), p:v (to void), p:f (to a function).
+// struct or union by value), p:SIZE (a pointer to what is SIZE bytes), p:v (to void), p:f (to a function), p:? (to a
+// struct that the header only names).
+template <class T, class = void> struct is_whole : std::false_type {};
+template <class T> struct is_whole<T, std::void_t<decltype(sizeof(T))>> : std::true_type {};
 template <class T> std::string cls() {
     if constexpr (std::is_void_v<T>) return "v";
     else if constexpr (std::is_pointer_v<T>) {
         using P = std::remove_cv_t<std::remove_pointer_t<T>>;
         if constexpr (std::is_void_v<P>) return "p:v";
         else if constexpr (std::is_function_v<P>) return "p:f";
+        else if constexpr (!is_whole<P>::value) return "p:?";
         else return "p:" + std::to_string(sizeof(P));
     }
     else if constexpr (std::is_enum_v<T>) return "e" + std::to_string(sizeof(T));
@@ -438,10 +464,9 @@ def main():
             "VCVARS", r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat")
         with open("sdk_check.cpp", "w", encoding="utf-8", newline="\n") as f:
             f.write(generate())
-        build = f'call "{vcvars}" >nul && cl /nologo /EHsc /std:c++17 /utf-8 sdk_check.cpp /Fe:sdk_check.exe && sdk_check.exe'
-        # One string and not a list: a list would write the quotes inside as \", which cmd does not know. With /s, cmd
-        # takes off the outer pair of quotes and leaves the rest as it is.
-        sys.exit(subprocess.run(f'cmd /s /c "{build}"').returncode)
+        build = f'call "{vcvars}" >nul && cl /nologo /EHsc /std:c++17 /utf-8 sdk_check.cpp /Fe:sdk_check.exe && .\\sdk_check.exe'
+        # One string: from a list Python would write the quotes of the path as `\"`, which `cmd` doesn't know.
+        sys.exit(subprocess.run(f'cmd /d /s /c "{build}"').returncode)
     elif command == "errno":
         sys.exit(check_errno())
     elif command == "list":

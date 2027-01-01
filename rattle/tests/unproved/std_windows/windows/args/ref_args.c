@@ -2,7 +2,7 @@
 // argprint.rt does. Built twice on the Windows machine:
 //   cl /nologo /utf-8 /O1 ref_args.c /Fe:ref_c.exe                  (the C runtime's own parser: wmain's argv)
 //   cl /nologo /utf-8 /O1 /DSHELL ref_args.c shell32.lib /Fe:ref_shell.exe   (CommandLineToArgvW on GetCommandLineW)
-// A lone surrogate prints as FFFD, which is what Rattle's std makes of it.
+// A lone surrogate prints as FFFD, as in argprint.rt.
 #include <stdio.h>
 #include <stdlib.h>
 #include <windows.h>

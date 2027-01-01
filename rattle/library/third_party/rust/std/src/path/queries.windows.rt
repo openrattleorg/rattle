@@ -42,14 +42,15 @@ pub fn absolute<P: AsPath + Drop>(path: P) -> io::Result<PathBuf> {
         // `C:a`: the drive is the path's, and so is the working directory if it is on that drive.
         let (drive, rest) = path.bytes().split_at(prefix_len);
         let on_drive = base.as_path().components().next() == path.components().next();
-        let mut start = if on_drive { base } else { PathBuf::from(RefOsStr::from_bytes(drive)) };
-        if !on_drive {
-            start.push("\\");
+        // The rest is put behind the folder as text: `PathBuf::push` would read `a:b` as the path of a drive `a:`.
+        let folder = if on_drive { base.as_path().bytes() } else { drive };
+        let mut start: Vec<u8> = Vec::new();
+        Vec::extend_from_bytes(&mut start, folder);
+        if !on_drive || !rest.is_empty() {
+            start.push(b'\\');
         }
-        if !rest.is_empty() {
-            start.push(RefOsStr::from_bytes(rest));
-        }
-        start
+        Vec::extend_from_bytes(&mut start, rest);
+        PathBuf::from(OsString::from_vec(start))
     };
     Ok(tidy(whole.as_path()))
 }
@@ -179,6 +180,7 @@ impl RefPath<'_> {
         fs::read_dir(self)
     }
 
+    /// The path that this symbolic link leads to.
     #[partial]
     #[never_panics]
     #[unconfined]

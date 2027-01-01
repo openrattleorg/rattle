@@ -1,0 +1,84 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `getdents64` of `std` for Windows (`os/windows/dirs/dirents.rt`), run on Linux over folders of the program's own
+//! (`os/windows.rt`): it gives each entry once, on a drive that knows file ids and on one that doesn't, and nothing for
+//! an empty root of a drive. The program returns the number of the first check that fails, and 0 if all pass.
+
+#![dialect(Rust)]
+
+mod os;
+
+pub use std::vec;
+
+use os::windows::dirs::dirents::getdents64;
+use os::windows::kernel32::{FOLDER, Folder};
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+/// What is left of the folder, read with a buffer of `size` bytes: the inode, the kind and the name of each entry, or
+/// an errno.
+fn list(size: u32) -> Result<Vec<(u64, u8, String)>, isize> {
+    let mut found = Vec::new();
+    let mut buffer = vec![0xEEu8; size as usize];
+    loop {
+        let count = unsafe { getdents64(3, buffer.as_mut_ptr(), size) };
+        if count <= 0 {
+            return if count == 0 { Ok(found) } else { Err(-count) };
+        }
+        let mut rest = &buffer[..count as usize];
+        while !rest.is_empty() {
+            let inode = u64::from_le_bytes(rest[..8].try_into().unwrap());
+            let length = u16::from_le_bytes(rest[16..18].try_into().unwrap()) as usize;
+            let name = rest[19..length].split(|byte| *byte == 0).next().unwrap();
+            found.push((inode, rest[18], String::from_utf8(name.to_vec()).unwrap()));
+            rest = &rest[length..];
+        }
+    }
+}
+
+/// `.`, `..`, and names of 1 to 255 units.
+fn names() -> Vec<String> {
+    let mut names = vec![".".to_string(), "..".to_string()];
+    names.extend((1..=255).map(|length| if length % 2 == 0 { "\u{20AC}".repeat(length) } else { "a".repeat(length) }));
+    names
+}
+
+fn main() -> u8 {
+    let mut number = 0;
+    // The error of a drive for the class of information that it doesn't know (0: it knows both).
+    for refusal in [0, 87, 1, 50] {
+        for size in [1024, 4096, 65536] {
+            number += 1;
+            *FOLDER.lock().unwrap() = Folder { names: names(), refusal, ..Folder::EMPTY };
+            let entry = |(at, name)| (if refusal == 0 { at as u64 + 1 } else { 0 }, if at < 2 { 4 } else { 8 }, name);
+            let wanted = names().into_iter().enumerate().map(entry).collect();
+            if list(size) != Ok(wanted) || list(size) != Ok(Vec::new()) {
+                println!("check {number}: another listing with a buffer of {size} bytes, refusal {refusal}");
+                return number;
+            }
+        }
+        number += 1;
+        *FOLDER.lock().unwrap() = Folder { refusal, ..Folder::EMPTY };
+        let (first, second) = (list(4096), list(4096));
+        if first != Ok(Vec::new()) || second != Ok(Vec::new()) {
+            println!("check {number}: the empty root of a drive gives {first:?}, then {second:?}, refusal {refusal}");
+            return number;
+        }
+    }
+    for (folder, errno) in [
+        (Folder { is_file: true, ..Folder::EMPTY }, 20),
+        (Folder { error: 5, ..Folder::EMPTY }, 13),
+        (Folder { error: 1, ..Folder::EMPTY }, 22),
+    ] {
+        number += 1;
+        *FOLDER.lock().unwrap() = folder;
+        let answer = list(4096);
+        if answer != Err(errno) {
+            println!("check {number}: {answer:?}, not {errno}");
+            return number;
+        }
+    }
+    println!("listing: {number} checks passed");
+    0
+}

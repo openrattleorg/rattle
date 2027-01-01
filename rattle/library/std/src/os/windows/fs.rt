@@ -1,13 +1,53 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `std::os::windows::fs`, with Rust's names: the two kinds of symbolic link that Windows has. What they do beyond the
-//! kind is `dirs/links.rt`'s, as for `std::os::unix::fs::symlink`, which looks at the target for the kind.
+//! `std::os::windows::fs`, with Rust's names: a read or a write that moves the position, and the two kinds of symbolic
+//! link that Windows has. What the links do beyond the kind is `dirs/links.rt`'s, as for `std::os::unix::fs::symlink`,
+//! which looks at the target for the kind. `MetadataExt`, `OpenOptionsExt` and `FileTypeExt` are not here yet.
 
-use crate::fs::AsPath;
-use crate::io;
-use crate::os::fd::checked;
+use crate::fs::{AsPath, File};
+use crate::io::{self, Error};
+use crate::os::fd::{AsRawFd, checked};
 use crate::os::windows::dirs::links::symlink_of_kind;
+use crate::os::windows::files;
+
+/// A read or a write at an offset. Unlike `read_at` and `write_at` of Unix, these move the file's position, to the end of
+/// what was read or written. A file that was opened to append is written at its end, whatever the offset.
+pub trait FileExt {
+    /// Reads at `offset` into `buffer`, and moves the place of the file behind what it read.
+    #[unconfined]
+    fn seek_read(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize>;
+
+    /// Writes `bytes` at `offset`, and moves the place of the file behind what it wrote.
+    #[unconfined]
+    fn seek_write(&self, bytes: &[u8], offset: u64) -> io::Result<usize>;
+}
+
+impl FileExt for File {
+    /// Reads at `offset` into `buffer`, and moves the place of the file behind what it read.
+    #[partial]
+    #[unconfined]
+    fn seek_read(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        let file = self.as_raw_fd() as u32;
+        count_of(unsafe { files::seek_read(file, buffer.as_mut_ptr(), buffer.len(), offset as usize) })
+    }
+
+    /// Writes `bytes` at `offset`, and moves the place of the file behind what it wrote.
+    #[partial]
+    #[unconfined]
+    fn seek_write(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
+        let file = self.as_raw_fd() as u32;
+        count_of(unsafe { files::seek_write(file, bytes.as_ptr(), bytes.len(), offset as usize) })
+    }
+}
+
+/// The count in `answer`, or the error whose number it holds with a minus.
+fn count_of(answer: isize) -> io::Result<usize> {
+    if answer < 0 {
+        return Err(Error::from_raw_os_error(-answer as i32));
+    }
+    Ok(answer as usize)
+}
 
 /// A link to a file. Windows does not follow it to a directory.
 #[partial]

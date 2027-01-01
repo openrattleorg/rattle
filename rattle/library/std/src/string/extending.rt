@@ -1,0 +1,34 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `extend`, with a contract that says what it adds.
+
+use super::String;
+use core::iter_extending::extend_each;
+
+impl String {
+    /// Adds the text of each item in turn. This hides `Extend`'s, which is generic and so can't say what it adds.
+    #[inline]
+    #[partial]
+    #[never_panics]
+    pub fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator + Drop,
+        I::IntoIter: Drop,
+        I::Item: Drop,
+        String: Extend<I::Item>,
+        ensures {
+            (made : I-IntoIter) × I-IntoIterator.into_iter_gives items made
+            × specs.extending.AddsEach String-Extend.extend_one_gives I-IntoIter-Iterator.next_gives made self.old self.new
+        }
+        total_if {
+            I-IntoIterator.into_iter-total_if this-call items
+            × ((made : I-IntoIter) → I-IntoIterator.into_iter_gives items made
+              → specs.running.RunsOut I-IntoIter-Iterator.remaining (I-IntoIter-Iterator.next-total_if this-call) made)
+            × ((x : _) → I-IntoIter-Drop.drop-total_if this-call x)
+            × ((c : _) (x : _) → String-Extend.extend_one-total_if this-call c x)
+        }
+    {
+        extend_each(self, items.into_iter());
+    }
+}

@@ -1,0 +1,37 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A long relative name in a working directory that was set with the `\\?\` prefix: the absolute name has the prefix
+// already. Then the plain name of that folder is the working directory, and three more names are over 260 units: one
+// that starts at a drive and no root, and two with a prefix that does not lift the limit. Last, a folder of 256 units
+// is the working directory (Windows takes 258), and has no prefix that the program did not give it.
+#![dialect(Rust)]
+
+use std::{env, fs, io};
+
+fn main() -> io::Result<()> {
+    let root = env::args().nth(1).unwrap();
+    let plain = format!("{root}\\{}", "d".repeat(100));
+    let folder = format!("\\\\?\\{plain}");
+    fs::create_dir(&folder)?;
+    env::set_current_dir(&folder)?;
+    let name = "e".repeat(200);
+    fs::write(&name, "deep")?;
+    println!("{} {}", fs::read_to_string(&name)?, fs::metadata(format!("{folder}\\{name}"))?.len());
+    fs::remove_file(&name)?;
+    println!("{}", fs::read_dir(".")?.count());
+
+    env::set_current_dir(&plain)?;
+    fs::write(&name, "again")?;
+    println!("{:?}", fs::read_to_string(format!("{}{name}", &plain[..2])));
+    println!("{:?}", fs::read_to_string(format!("//?/{}/{name}", plain.replace("\\", "/"))));
+    println!("{:?}", fs::read_to_string(format!("\\\\.\\{plain}\\{name}")));
+    fs::remove_file(&name)?;
+
+    let most = format!("{root}\\{}", "f".repeat(255 - root.len()));
+    fs::create_dir(&most)?;
+    env::set_current_dir(&most)?;
+    println!("{}", env::current_dir()?.to_str() == Some(most.as_str()));
+    env::set_current_dir("..")?;
+    fs::remove_dir(&most)
+}

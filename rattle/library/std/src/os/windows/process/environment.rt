@@ -1,0 +1,152 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The environment of a program that `std::process::Command` starts, as Windows takes it: one block of
+//! `NAME=value` strings in UTF-16, each ended by a zero, and one more zero at the end. The names of variables are
+//! compared without regard to case (`CompareStringOrdinal`, the system's own upper-case table, as Rust's `std` does),
+//! so `env("path", ..)` replaces `Path`, and the block is kept in the order of the names, which Microsoft asks for
+//! (win32/procthread/changing-environment-variables). A name keeps the case that it was first given.
+//!
+//! This program's own variables are read here as UTF-16 (`own`) and not through `std::env`, whose UTF-8 has U+FFFD for
+//! a lone surrogate: a child has to get a variable that the command doesn't name exactly as this program has it.
+
+use crate::os::windows::env::environment::block;
+use crate::os::windows::kernel32::CompareStringOrdinal;
+use crate::vec::Vec;
+
+/// A variable: its name and its value, without a zero.
+#[derive(Drop)]
+pub struct Variable {
+    pub name: Vec<u16>,
+    pub value: Vec<u16>,
+}
+
+/// -1, 0 or 1 as `a` comes before, is, or comes after `b`, case ignored.
+#[partial]
+#[unconfined]
+pub fn compare(a: &[u16], b: &[u16]) -> i32 {
+    if a.len() == 0 || b.len() == 0 {
+        if a.len() == b.len() {
+            return 0;
+        }
+        return if a.len() == 0 { -1 } else { 1 };
+    }
+    // (address: both slices are not empty and CompareStringOrdinal reads only the lengths that are given)
+    let answer = unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) };
+    match answer {
+        1 => -1,
+        3 => 1,
+        _ => 0,
+    }
+}
+
+#[partial]
+fn copy_of(units: &[u16]) -> Vec<u16> {
+    let mut copy: Vec<u16> = Vec::with_capacity(units.len());
+    let mut at = 0;
+    while at < units.len() {
+        copy.push(units[at]);
+        at += 1;
+    }
+    copy
+}
+
+/// The variables of a block that is `units` (`NAME=value` entries, each ended by a zero), in its order. The name ends at
+/// the first `=` after its first unit, so `=C:=C:\x` is the variable `=C:`. An entry with no such `=` is skipped, as
+/// Rust's `std::env::vars_os` does.
+#[partial]
+pub fn variables_of(units: &[u16]) -> Vec<Variable> {
+    let mut variables: Vec<Variable> = Vec::new();
+    let mut start = 0;
+    while start < units.len() {
+        let mut end = start;
+        let mut equals = 0;
+        while end < units.len() && units[end] != 0 {
+            if equals == 0 && end > start && units[end] == 0x3D {
+                equals = end;
+            }
+            end += 1;
+        }
+        if equals != 0 {
+            let name = copy_of(units.split_at(equals).0.split_at(start).1);
+            let value = copy_of(units.split_at(end).0.split_at(equals + 1).1);
+            variables.push(Variable { name, value });
+        }
+        start = end + 1;
+    }
+    variables
+}
+
+/// This program's own variables as Windows has them now, in the system's order.
+#[partial]
+#[unconfined]
+pub fn own() -> Vec<Variable> {
+    variables_of(block().as_slice())
+}
+
+/// Sets `name` to `value`, or takes it away when there is none, keeping the variables in order of their names.
+#[partial]
+#[unconfined]
+pub fn set(variables: &mut Vec<Variable>, name: &[u16], value: Option<&[u16]>) {
+    let mut at = 0;
+    while at < variables.len() && compare(variables[at].name.as_slice(), name) < 0 {
+        at += 1;
+    }
+    let found = at < variables.len() && compare(variables[at].name.as_slice(), name) == 0;
+    match value {
+        Some(units) => {
+            if found {
+                variables[at].value = copy_of(units);
+            } else {
+                variables.insert(at, Variable { name: copy_of(name), value: copy_of(units) });
+            }
+        }
+        None => {
+            if found {
+                variables.remove(at);
+            }
+        }
+    }
+}
+
+/// The value of `name`, if it is set.
+#[partial]
+#[unconfined]
+pub fn get<'a>(variables: &'a [Variable], name: &[u16]) -> Option<&'a [u16]> {
+    let mut at = 0;
+    while at < variables.len() {
+        if compare(variables[at].name.as_slice(), name) == 0 {
+            return Some(variables[at].value.as_slice());
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The block for `CreateProcessW`. With no variable it is two zeros: a block of one zero would be read as the end
+/// of a list that has not begun.
+#[partial]
+pub fn block_of(variables: &[Variable]) -> Vec<u16> {
+    let mut block: Vec<u16> = Vec::new();
+    if variables.len() == 0 {
+        block.push(0);
+    }
+    let mut at = 0;
+    while at < variables.len() {
+        let mut i = 0;
+        while i < variables[at].name.len() {
+            block.push(variables[at].name[i]);
+            i += 1;
+        }
+        block.push(0x3D);
+        i = 0;
+        while i < variables[at].value.len() {
+            block.push(variables[at].value[i]);
+            i += 1;
+        }
+        block.push(0);
+        at += 1;
+    }
+    block.push(0);
+    block
+}

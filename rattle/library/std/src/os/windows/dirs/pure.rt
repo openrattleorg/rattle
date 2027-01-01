@@ -18,7 +18,7 @@ use crate::os::windows::consts::{
 };
 use crate::os::windows::error::{EINVAL, EIO, EISDIR, ENOTDIR, errno_of};
 use crate::os::windows::paths::pure::{strip_verbatim, units_from};
-use crate::os::windows::wide::from_wide_lossy;
+use crate::os::windows::wide::from_wide;
 
 // ---- Listing a directory
 
@@ -35,6 +35,18 @@ const NAME_LENGTH_OFFSET: usize = 60;
 const EA_SIZE_OFFSET: usize = 64;
 const FILE_ID_OFFSET: usize = 96;
 const NAME_OFFSET: usize = 104;
+/// Where the name of a `FILE_FULL_DIR_INFO` starts (`win32/api/winbase/ns-winbase-file_full_dir_info`). The fields
+/// before it are the same, and it has no file id.
+const FULL_NAME_OFFSET: usize = 68;
+
+/// Which of the two records Windows gave.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Entry {
+    /// `FILE_ID_BOTH_DIR_INFO`.
+    WithId,
+    /// `FILE_FULL_DIR_INFO`.
+    Full,
+}
 
 /// The fixed part of a `linux_dirent64`: `d_ino`, `d_off`, `d_reclen`, `d_type`.
 const HEAD: usize = 19;
@@ -79,8 +91,8 @@ pub fn kind_of(attributes: u32, tag: u32) -> u8 {
 }
 
 /// How many bytes Windows is asked for when the caller's buffer has `size`: two thirds, a multiple of 8. A record
-/// grows by less than half when it is converted (it loses 104 bytes of header and gains 19, and a name grows by at
-/// most half from UTF-16 to UTF-8), so what Windows gives always fits, and no entry has to be held back between two
+/// grows by less than half when it is converted (it loses 104 or 68 bytes of header and gains 19, and a name grows by
+/// at most half from UTF-16 to UTF-8), so what Windows gives always fits, and no entry has to be held back between two
 /// calls (Windows moves the handle's position when it gives an entry, and there is no way to put one back).
 pub fn window_for(size: u32) -> usize {
     (size as usize) * 2 / 3 / 8 * 8
@@ -93,28 +105,36 @@ pub fn window_for(size: u32) -> usize {
 #[partial]
 #[unconfined]
 pub fn convert_records(source: &[u8], target: &mut [u8]) -> Result<usize, u16> {
+    convert_entries(source, target, Entry::WithId)
+}
+
+/// `convert_records` for a chain of either kind.
+#[partial]
+#[unconfined]
+pub fn convert_entries(source: &[u8], target: &mut [u8], entry: Entry) -> Result<usize, u16> {
+    let name_at = if entry == Entry::Full { FULL_NAME_OFFSET } else { NAME_OFFSET };
     let mut at = 0;
     let mut written = 0;
     loop {
-        if at + NAME_OFFSET > source.len() {
+        if at + name_at > source.len() {
             return Err(EIO);
         }
         let next = le32(source, at + NEXT_OFFSET) as usize;
         let attributes = le32(source, at + ATTRIBUTES_OFFSET);
         let name_bytes = le32(source, at + NAME_LENGTH_OFFSET) as usize;
         let tag = le32(source, at + EA_SIZE_OFFSET);
-        let id = le64(source, at + FILE_ID_OFFSET);
-        if at + NAME_OFFSET + name_bytes > source.len() || name_bytes % 2 != 0 {
+        let id = if entry == Entry::Full { 0 } else { le64(source, at + FILE_ID_OFFSET) };
+        if at + name_at + name_bytes > source.len() || name_bytes % 2 != 0 {
             return Err(EIO);
         }
 
         let mut units: Vec<u16> = Vec::with_capacity(name_bytes / 2);
         let mut index = 0;
         while index < name_bytes / 2 {
-            units.push(le16(source, at + NAME_OFFSET + index * 2));
+            units.push(le16(source, at + name_at + index * 2));
             index += 1;
         }
-        let name = from_wide_lossy(units.as_slice());
+        let name = from_wide(units.as_slice());
 
         let length = (HEAD + name.len() + 1 + 7) / 8 * 8;
         if written + length > target.len() || length > 0xFFFF {

@@ -1,20 +1,23 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! UTF-8 and UTF-16, for paths, names and the command line. `std`'s paths are bytes that its contracts say end with
-//! their only zero; Windows' are UTF-16 units. A path that is not UTF-8 cannot be a Windows path here: it is
-//! refused with `EINVAL` (Microsoft's own names can hold unpaired surrogates, and a name like that is shown with
-//! U+FFFD, `from_wide_lossy`. That is the cheap choice: such a name cannot be opened by the byte path that `std` has).
+//! UTF-8 and UTF-16, for paths, names, the environment and the command line. `std`'s paths are bytes that its contracts
+//! say end with their only zero; Windows' are UTF-16 units. Windows doesn't check its units, so a name can hold a
+//! surrogate that has no partner, which UTF-8 has no bytes for. Such a unit is three bytes here, those that UTF-8 would
+//! give a code point of that number (WTF-8, as Rust's `OsStr` on Windows). So what Windows gives goes back to it unit for
+//! unit, and `str::from_utf8` refuses the bytes, as it should: they are no text. Bytes that are not this can't be a
+//! Windows path, and are refused with `EINVAL`.
 //!
 //! Not an import: the two conversions are plain code, so they need no DLL, and each can be tested without Windows.
 
 use crate::vec::Vec;
 use crate::os::windows::error::EINVAL;
 
+/// What stands for a byte that starts no code point.
 const REPLACEMENT: u16 = 0xFFFD;
 
-/// The code point that starts at `index`, and how many bytes it takes. `None` for text that is not UTF-8:
-/// a bad lead byte, a missing continuation byte, an overlong form, a surrogate, or a value above U+10FFFF.
+/// The code point or lone surrogate that starts at `index`, and how many bytes it takes. `None` for anything else: a bad
+/// lead byte, a missing continuation byte, an overlong form, or a value above U+10FFFF.
 fn decode_one(bytes: &[u8], index: usize) -> Option<(u32, usize)> {
     let first = bytes[index] as u32;
     if first < 0x80 {
@@ -42,7 +45,7 @@ fn decode_one(bytes: &[u8], index: usize) -> Option<(u32, usize)> {
         value = (value << 6) | (next & 0x3F);
         at += 1;
     }
-    if value < minimum || value > 0x10FFFF || (value >= 0xD800 && value < 0xE000) {
+    if value < minimum || value > 0x10FFFF {
         return None;
     }
     Some((value, length))
@@ -91,10 +94,19 @@ impl Iterator for Units<'_> {
         self.second = second;
         Some(first)
     }
+
+    /// Three bytes are one unit, and so is one byte.
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (second, bytes) = (self.second.is_some() as usize, self.bytes.len() - self.at);
+        (second + bytes / 3 + (bytes % 3 != 0) as usize, Some(second + bytes))
+    }
 }
 
-/// UTF-8 bytes to UTF-16 units, with one zero unit at the end for Windows' functions. An embedded zero byte is
-/// refused (`EINVAL`), since Windows would stop at it. At most `bytes.len() + 1` units.
+impl core::iter::FusedIterator for Units<'_> {}
+
+/// The UTF-16 units of `bytes`, with one zero unit at the end for Windows' functions. An embedded zero byte is
+/// refused (`EINVAL`), since Windows would stop at it. At most `bytes.len() + 1` units. Two halves of a pair that were
+/// put together from two texts are a pair again, as in Rust.
 #[partial]
 #[unconfined]
 pub fn to_wide(bytes: &[u8]) -> Result<Vec<u16>, u16> {
@@ -119,26 +131,22 @@ pub fn to_wide(bytes: &[u8]) -> Result<Vec<u16>, u16> {
     Ok(units)
 }
 
-/// UTF-16 units to UTF-8 bytes (no zero at the end). An unpaired surrogate becomes U+FFFD, as Rust's lossy
-/// conversion does.
+/// UTF-16 units to bytes (no zero at the end): UTF-8, but for a surrogate with no partner (see the top of this file).
+/// `to_wide` gives the same units back. At most three bytes for each unit.
 #[partial]
 #[unconfined]
-pub fn from_wide_lossy(units: &[u16]) -> Vec<u8> {
+pub fn from_wide(units: &[u16]) -> Vec<u8> {
     let mut bytes: Vec<u8> = Vec::with_capacity(units.len() * 3);
     let mut index = 0;
     while index < units.len() {
         let unit = units[index] as u32;
         index += 1;
-        let value = if unit >= 0xD800 && unit < 0xDC00 {
-            if index < units.len() && units[index] >= 0xDC00 && units[index] < 0xE000 {
-                let low = units[index] as u32;
-                index += 1;
-                0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
-            } else {
-                REPLACEMENT as u32
-            }
-        } else if unit >= 0xDC00 && unit < 0xE000 {
-            REPLACEMENT as u32
+        let is_pair =
+            unit >= 0xD800 && unit < 0xDC00 && index < units.len() && units[index] >= 0xDC00 && units[index] < 0xE000;
+        let value = if is_pair {
+            let low = units[index] as u32;
+            index += 1;
+            0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
         } else {
             unit
         };

@@ -6,6 +6,7 @@
 #  * for Linux, std's interface, codegen interface and object are the same as with those files and `os.windows.rt`
 #    deleted, so a Linux program or proof cannot see them;
 #  * `os.windows.rt` is `os.rt` and one more line;
+#  * `core/src/ffi.windows.rt` is `ffi.rt` with 32 bits for a C `long`, and a program for Windows gets it;
 #  * the twins of the system calls (`os/linux.windows.rt`, `intrinsics.windows.rt`) are what `std_windows/seam/gen.py` writes
 #    from `os/linux.rt` and `intrinsics.rt`, and are those files but for the bodies of the calls;
 #  * the hand-written twins have the interface of their originals, and differ in the lines of
@@ -25,6 +26,9 @@
 #    for, in ticks, milliseconds and counts);
 #  * `files/positional/pure.rt` (which offsets and lengths Linux refuses, what a vector loop does after a short or failed step)
 #    runs here too, in a program of its own, `std_windows/positional_helpers/`;
+#  * `files/positional.rt` and `files/io.rt` themselves run here in `std_windows/positional_threads/`, over a `kernel32` of
+#    that program's own that gives another thread a turn after each call of Windows: what that thread reads or writes with
+#    the same descriptor is not lost;
 #  * the same for the plain code of `os/windows/env/` (the command line's rules against the C runtime's answers for 54
 #    command lines, the environment block, names, the mask of `sched_getaffinity`), and the table of command lines
 #    is what `windows/args/gen_table.py` writes;
@@ -34,9 +38,19 @@
 #    originals by `twins/check.py`;
 #  * the calls of the part `net` (`socket` to `poll`, and the 56 socket options) are bound in the twin of
 #    `os/linux.rt`, so that none of the area answers -38;
+#  * `canonicalize` (`files/canonical.rt`, with the real `files/names.rt` and `paths.rt`) and `chdir` (`dirs/cwd.rt`)
+#    run here on a disk of a few names, with a `kernel32` of the program's own that follows Windows' rules for names;
+#  * `net/resolve.rt` (which texts are looked up as names, and what Windows' answers become) runs here in
+#    `std_windows/lookup/`, over a `GetAddrInfoW` of the program's own;
+#  * `process/search.rt` (where a program is looked for, and the current directory that a child gets) runs here in
+#    `std_windows/process_helpers/`, with a `kernel32` of the program's own too;
+#  * `streams.rt` (what `is_terminal` asks: a console, or a pipe that is the window of a terminal) runs here in
+#    `std_windows/terminal/`, with a `kernel32` of the program's own too;
 #  * the programs of `std_windows/windows/` (which need a Windows machine to run) compile for Windows;
 #  * the closed list of Windows functions that a program may import (`compiler/backend/windows`) is what the
-#    `extern "win64"` blocks of `os/windows/` declare, so a new declaration without its row in the list fails here.
+#    `extern "win64"` blocks of `os/windows/` declare, so a new declaration without its row in the list fails here;
+#  * `library/std/windows-sdk/check.py` can read all of `os/windows/` that it compares with the Windows SDK, and has the
+#    SDK's names for every struct (the comparison itself needs a Windows machine with MSVC).
 set -euo pipefail
 
 # std_windows.sh --on-windows BUILD WORK [--plant] is another use: it runs on a Windows machine, in the bash that comes
@@ -67,7 +81,8 @@ if [[ ${1:-} == --on-windows ]]; then
 
     programs=(files/calls files/public files/positional files/offsets files/stream_vectored files/metadata files/sockets
         files/status files/control files/socketcalls files/descriptors
-        windows/net/calls windows/net/inherit windows/net/join windows/net/options windows/net/tcp windows/os_names)
+        windows/net/calls windows/net/inherit windows/net/join windows/net/options windows/net/tcp windows/os_names
+        windows/env/children)
     [[ $# == 2 ]] || programs=(files/descriptors)
 
     failed=()
@@ -117,6 +132,7 @@ mkdir -p "$work"
 cd "$work"
 
 "$checker" --check "$here/../.."
+python3 -B "$library/std/windows-sdk/check.py" cpp sdk_check.cpp
 
 crates=(core global os access heap alloc std)
 list=$(IFS=,; echo "${crates[*]}")
@@ -132,7 +148,7 @@ step() {
     "$rattle" "$1" --library-crates "$list" --crate-name "$2" --output "$4" "${@:5}" "${options[@]}" "$3"
 }
 
-# The crates below std, once. Nothing of them is read differently for Windows.
+# The crates below std, once. Nothing of them is read differently for Windows, but for a C `long`, which nothing here uses.
 mkdir -p below
 for crate in "${crates[@]}"; do
     [[ $crate == std ]] && break
@@ -140,6 +156,26 @@ for crate in "${crates[@]}"; do
     step codegen-interface "$crate" "$library/$crate/src/lib.rt" "below/$crate.codegen-interface"
     step object "$crate" "$library/$crate/src/lib.rt" "below/$crate.object" --baseline
 done
+
+# `core/src/ffi.windows.rt` is `ffi.rt`, but a C `long` has 32 bits there. A crate that says so compiles for Windows alone.
+mkdir -p long
+cat > long/app.rt <<'END'
+use core::ffi::{c_long, c_ulong};
+
+const _: () = assert!(c_long::BITS == 32 && c_ulong::MAX == 0xFFFF_FFFF);
+END
+# takes_long TARGET compiles it over a `core` for that target.
+takes_long() {
+    step interface core "$library/core/src/lib.rt" "long/$1.interface" --target "$1" &&
+        step codegen-interface core "$library/core/src/lib.rt" "long/$1.codegen-interface" --target "$1" &&
+        "$rattle" object --baseline --library-crates core --crate-name app --output "long/$1.object" --target "$1" \
+            --interface "long/$1.interface" --codegen-interface "long/$1.codegen-interface" long/app.rt
+}
+takes_long x86_64-windows || { echo "a C long doesn't have 32 bits for Windows"; exit 1; }
+if takes_long x86_64-linux 2> long/errors; then echo "a C long has 32 bits for Linux"; exit 1; fi
+grep -q 'computing this constant aborts' long/errors || { echo "Linux refused it for another reason"; cat long/errors; exit 1; }
+diff <(sed 's/^pub type c_long = i64;/pub type c_long = i32;/; s/^pub type c_ulong = u64;/pub type c_ulong = u32;/' "$library/core/src/ffi.rt" |
+    grep -v '^//') <(grep -v '^//' "$library/core/src/ffi.windows.rt") || { echo "ffi.windows.rt differs from ffi.rt in more than long"; exit 1; }
 
 # Two copies of std. The files are read in a folder of the same name, so that each output holds the same paths.
 rm -rf full pruned
@@ -391,6 +427,24 @@ positional_last=$(grep -o 'return [0-9]*;' "$here/std_windows/positional_helpers
 [[ -n $positional_checks && $positional_checks == "$positional_last" ]] ||
     { echo "positional_helpers.exe ran '${positional_checks:-no}' checks, the source has $positional_last"; cat positional_helpers.out; exit 1; }
 
+# `pread64` and `pwrite64` themselves, over a `kernel32` of the program's own that gives another thread a turn after each
+# call of Windows. The program counts its checks as the one above does.
+rm -rf positional_threads
+cp -r "$here/std_windows/positional_threads" positional_threads
+mkdir -p positional_threads/os/windows/files/positional
+for module in error consts handle types files/io files/positional files/positional/pure; do
+    cp "$library/std/src/os/windows/$module.rt" "positional_threads/os/windows/$module.rt"
+done
+app linux positional_threads main.rt
+"$rattle" link --unproved --library-crates "$list" --crate-name app --output positional_threads.exe app.linux "${objects[@]}"
+chmod +x positional_threads.exe
+status=0
+./positional_threads.exe > positional_threads.out || status=$?
+[[ $status == 0 ]] || { echo "positional_threads.exe exits with $status, the number of the check that failed"; cat positional_threads.out; exit 1; }
+threads_last=$(grep -o 'return [0-9]*;' "$here/std_windows/positional_threads/main.rt" | grep -o '[0-9]*' | sort -n | tail -1)
+grep -qx "positional_threads: $threads_last checks passed" positional_threads.out ||
+    { echo "positional_threads.exe did not run $threads_last checks"; cat positional_threads.out; exit 1; }
+
 # The plain code of `os/windows/env/` runs here as well, with a `kernel32` of the program's own. Its table of command
 # lines is what the generator writes from the C runtime's answers.
 python3 "$here/std_windows/windows/args/gen_table.py" "$here/std_windows/windows/args/cases.txt" \
@@ -410,6 +464,66 @@ chmod +x env_helpers.exe
 status=0
 ./env_helpers.exe || status=$?
 [[ $status == 0 ]] || { echo "env_helpers.exe exits with $status, the number of the check that failed"; exit 1; }
+
+# `canonicalize` and `chdir` run here on a disk of a few names, with a `kernel32` of the program's own.
+rm -rf canonicalize
+cp -r "$here/std_windows/canonicalize" canonicalize
+mkdir -p canonicalize/os/windows/dirs canonicalize/os/windows/files canonicalize/os/windows/paths
+for module in consts dirs/cwd dirs/pure error handle paths paths/pure files/canonical files/names types wide; do
+    cp "$library/std/src/os/windows/$module.rt" "canonicalize/os/windows/$module.rt"
+done
+app linux canonicalize main.rt
+"$rattle" link --unproved --library-crates "$list" --crate-name app --output canonicalize.exe app.linux "${objects[@]}"
+chmod +x canonicalize.exe
+status=0
+./canonicalize.exe || status=$?
+[[ $status == 0 ]] || { echo "canonicalize.exe exits with $status, the number of the check that failed"; exit 1; }
+
+# `net/resolve.rt` runs here too, over a `GetAddrInfoW` of the program's own.
+rm -rf lookup
+cp -r "$here/std_windows/lookup" lookup
+mkdir -p lookup/os/windows/net
+for module in consts error types wide net/names net/resolve; do
+    cp "$library/std/src/os/windows/$module.rt" "lookup/os/windows/$module.rt"
+done
+app linux lookup main.rt
+"$rattle" link --unproved --library-crates "$list" --crate-name app --output lookup.exe app.linux "${objects[@]}"
+chmod +x lookup.exe
+status=0
+./lookup.exe > lookup.out || status=$?
+[[ $status == 0 ]] || { echo "lookup.exe exits with $status, the number of the check that failed"; cat lookup.out; exit 1; }
+grep -qx 'lookup: 18 checks passed' lookup.out || { echo "lookup.exe did not run 18 checks"; cat lookup.out; exit 1; }
+
+# So does the search for a program, and the choice of a child's current directory.
+rm -rf process_helpers
+cp -r "$here/std_windows/process_helpers" process_helpers
+mkdir -p process_helpers/os/windows/env process_helpers/os/windows/paths process_helpers/os/windows/process
+for module in consts error handle paths paths/pure types wide env/buffers process/search; do
+    cp "$library/std/src/os/windows/$module.rt" "process_helpers/os/windows/$module.rt"
+done
+app linux process_helpers main.rt
+"$rattle" link --unproved --library-crates "$list" --crate-name app --output process_helpers.exe app.linux "${objects[@]}"
+chmod +x process_helpers.exe
+status=0
+./process_helpers.exe > process_helpers.out || status=$?
+[[ $status == 0 ]] || { echo "process_helpers.exe exits with $status, the number of the check that failed"; cat process_helpers.out; exit 1; }
+grep -qx 'process_helpers: 20 checks passed' process_helpers.out || { echo "process_helpers.exe did not run 20 checks"; cat process_helpers.out; exit 1; }
+
+# So does the question whether a descriptor is a terminal.
+rm -rf terminal
+cp -r "$here/std_windows/terminal" terminal
+mkdir -p terminal/os/windows/streams
+for module in consts error handle types streams streams/clock streams/console streams/exit streams/pure \
+    streams/random; do
+    cp "$library/std/src/os/windows/$module.rt" "terminal/os/windows/$module.rt"
+done
+app linux terminal main.rt
+"$rattle" link --unproved --library-crates "$list" --crate-name app --output terminal.exe app.linux "${objects[@]}"
+chmod +x terminal.exe
+status=0
+./terminal.exe > terminal.out || status=$?
+[[ $status == 0 ]] || { echo "terminal.exe exits with $status, the number of the check that failed"; cat terminal.out; exit 1; }
+grep -qx 'terminal: 15 checks passed' terminal.out || { echo "terminal.exe did not run 15 checks"; cat terminal.out; exit 1; }
 
 # The conversions of the standard streams and the clock arithmetic (`streams/pure.rt`) are plain code, so they run
 # here too.
@@ -438,8 +552,8 @@ status=0
 [[ $status == 0 ]] || { echo "sleep.exe exits with $status, the number of the check that failed"; exit 1; }
 
 # The programs that run on a Windows machine (`std_windows/windows/`) compile for Windows.
-for program in args/argprint env/environment env/exitcode env/paths net/calls net/inherit net/join net/names net/options net/tcp \
-    streams/stdin os_names; do
+for program in args/argprint env/children env/environment env/exitcode env/paths extensions net/calls net/inherit net/join net/names \
+    net/options net/tcp streams/stdin os_names; do
     rm -rf program
     mkdir -p program
     cp "$here/std_windows/windows/$program.rt" program/app.rt

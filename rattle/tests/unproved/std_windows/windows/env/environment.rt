@@ -49,9 +49,10 @@ fn main() -> u8 {
         say(&format!("unicode, other case: {:?}\n", env::var("äöü_ÜNÏ")));
         return 7;
     }
-    // A lone surrogate in a value is U+FFFD, so that `vars()` cannot panic.
-    if env::var("RATTLE_LONE") != Ok("x\u{FFFD}y".to_string()) {
-        say(&format!("RATTLE_LONE: {:?}\n", env::var("RATTLE_LONE")));
+    // A lone surrogate in a value is kept, and is no text.
+    let lone = env::var_os("RATTLE_LONE");
+    if lone.as_ref().map(|it| it.as_encoded_bytes()) != Some(b"x\xED\xA0\x80y".as_slice()) || env::var("RATTLE_LONE").is_ok() {
+        say(&format!("RATTLE_LONE: {:?}\n", lone));
         return 22;
     }
     if env::var("RATTLE_NOT_SET").is_ok() {
@@ -61,10 +62,12 @@ fn main() -> u8 {
     if env::var("").is_ok() || env::var("RATTLE_TEXT=a").is_ok() {
         return 9;
     }
-    // vars(): the entry for the working directory of a drive starts with `=`, and is listed as Rust lists it.
+    // vars_os(): the entry for the working directory of a drive starts with `=`, and is listed as Rust lists it.
+    // (`vars()` panics at `RATTLE_LONE`, as Rust's does.)
     let mut drive_entries = 0;
     let mut text_entries = 0;
-    for (name, value) in env::vars() {
+    for (name, value) in env::vars_os() {
+        let (name, value) = (name.to_string_lossy().to_string(), value.to_string_lossy().to_string());
         // `=C:` is a drive's working directory; cmd also keeps `=ExitCode`, which is a number.
         if name.starts_with('=') && name.ends_with(':') {
             drive_entries += 1;
@@ -89,7 +92,7 @@ fn main() -> u8 {
     }
     // The rule for an empty command line, which Windows never gives (it makes a line from the program's path), reads
     // the path of the program's file with `GetModuleFileNameW`: here it is called by itself.
-    let path = std::os::windows::wide::from_wide_lossy(std::os::windows::env::command_line::program_path().as_slice());
+    let path = std::os::windows::wide::from_wide(std::os::windows::env::command_line::program_path().as_slice());
     if !(path.len() > 15 && path[1] == b':' && path[2] == b'\\' && path.ends_with(b"\\environment.exe")) {
         say(&format!("program_path: {:?}\n", String::from_utf8_lossy(path.as_slice())));
         return 23;
@@ -139,8 +142,8 @@ fn main() -> u8 {
     if env::var("RATTLE_TEXT") != Ok("new".to_string()) || env::var("Rattle_Text") != Ok("new".to_string()) {
         return 26;
     }
-    if env::vars().filter(|it| it.0 == "RATTLE_TEXT" && it.1 == "new").count() != 1
-        || env::vars().any(|it| it.0 == "rattle_text")
+    if env::vars_os().filter(|it| it.0 == "RATTLE_TEXT" && it.1 == "new").count() != 1
+        || env::vars_os().any(|it| it.0 == "rattle_text")
     {
         return 27;
     }
@@ -149,7 +152,7 @@ fn main() -> u8 {
         return 28;
     }
     unsafe { env::remove_var("Rattle_TEXT") };
-    if env::var("RATTLE_TEXT").is_ok() || env::vars().any(|it| it.0 == "RATTLE_TEXT") {
+    if env::var("RATTLE_TEXT").is_ok() || env::vars_os().any(|it| it.0 == "RATTLE_TEXT") {
         return 29;
     }
     say(&format!("pid={} cpus={}\n", id, cpus));
