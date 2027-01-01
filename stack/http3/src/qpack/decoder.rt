@@ -69,15 +69,37 @@ impl Decoder {
         let mut reader = Reader { bytes: &pending };
         while !reader.bytes.is_empty() {
             let start = reader.bytes;
-            match self.instruction(&mut reader) {
+            // An instruction is read only once all of it is here: reading the start of one again for each
+            // piece that arrives would decode its name each time.
+            match self.whole(Reader { bytes: start }).and_then(|()| self.instruction(&mut reader)) {
                 Ok(true) => {}
                 Err(Error::Truncated) => {
                     // No string is longer than the table, so this stays small.
-                    self.partial = start.to_vec();
+                    let used = pending.len() - start.len();
+                    // Without what was read, and without its room: a large piece would else stay allocated
+                    // until the peer ends the last instruction of it.
+                    self.partial = if used > 0 { pending[used..].to_vec() } else { pending };
                     return Ok(());
                 }
                 Ok(false) | Err(_) => return Err(ErrorCode::QPACK_ENCODER_STREAM_ERROR),
             }
+        }
+        Ok(())
+    }
+
+    /// Whether the instruction at the front has arrived whole, by the lengths it gives, with nothing decoded.
+    fn whole(&self, mut reader: Reader<'_>) -> Result<(), Error> {
+        let first = reader.peek()?;
+        let limit = usize::try_from(self.table.capacity()).unwrap_or(usize::MAX);
+        if first & 0x80 != 0 {
+            reader.integer(6)?;
+            reader.string_bytes(7, limit)?;
+        } else if first & 0x40 != 0 {
+            reader.string_bytes(5, limit)?;
+            reader.string_bytes(7, limit)?;
+        } else {
+            // A new capacity, or a copy of an entry: one integer of 5 bits.
+            reader.integer(5)?;
         }
         Ok(())
     }
@@ -253,4 +275,20 @@ fn push(fields: &mut Vec<Header>, left: &mut u64, name: &[u8], value: &[u8], sen
     *left = left.checked_sub(size).ok_or(Error::HeaderListTooLarge)?;
     fields.push(Header { name: name.to_vec(), value: value.to_vec(), sensitive });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Decoder;
+
+    #[test]
+    fn an_unfinished_instruction_keeps_no_room_of_the_piece_it_came_in() {
+        let mut decoder = Decoder::new(4096, 0, 4096);
+        // Set Dynamic Table Capacity 0, many times over, then the first byte of a longer one.
+        let mut piece = vec![0x20; 100_000];
+        piece.push(0x3f);
+        decoder.read_encoder_stream(&piece).unwrap();
+        assert_eq!(decoder.partial, [0x3f]);
+        assert!(decoder.partial.capacity() < 1000, "{}", decoder.partial.capacity());
+    }
 }

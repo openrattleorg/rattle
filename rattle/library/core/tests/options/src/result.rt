@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Open Rattle contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
 fn as_ref(item: &Result<u8, u8>) -> u8
@@ -20,6 +21,29 @@ fn unwrap_or_else(item: Result<u8, u8>) -> u8
     ensures { result ≡ elim item [ Ok n ↦ n | Err n ↦ n / 2 ] }
 {
     item.unwrap_or_else(
+        |n: u8| -> u8
+            ensures { result ≡ n / 2 }
+        { n / 2 },
+    )
+}
+
+fn or_else(item: Result<u8, u8>) -> Result<u8, u8>
+    ensures { result ≡ elim item [ Ok n ↦ Ok n | Err n ↦ Ok (n / 2) ] }
+{
+    item.or_else(
+        |n: u8| -> Result<u8, u8>
+            ensures { result ≡ Ok (n / 2) }
+        { Ok(n / 2) },
+    )
+}
+
+fn map_or_else(item: Result<u8, u8>) -> u8
+    ensures { result ≡ elim item [ Ok n ↦ n / 2 | Err n ↦ n / 4 ] }
+{
+    item.map_or_else(
+        |n: u8| -> u8
+            ensures { result ≡ n / 4 }
+        { n / 4 },
         |n: u8| -> u8
             ensures { result ≡ n / 2 }
         { n / 2 },
@@ -105,7 +129,45 @@ fn or(item: Result<u8, u8>, other: Result<u8, bool>) -> Result<u8, bool>
     item.or(other)
 }
 
+// A failed check discards even a successful item. Neither error escapes.
+fn checked_value<T: Drop, E: Drop>(check: Result<(), E>, item: Result<T, E>) -> Option<T>
+    ensures {
+        result ≡ elim check [
+            | Ok _ ↦ elim item [ Ok value ↦ Some value | Err _ ↦ None ]
+            | Err _ ↦ None
+        ]
+    }
+    ensures { (error : E) → check ≡ Err error → E-Drop.dropped error }
+    ensures { (error : E) → item ≡ Err error → E-Drop.dropped error }
+    ensures { (error : E) (value : T) → check ≡ Err error → item ≡ Ok value → T-Drop.dropped value }
+{
+    check.and(item).ok()
+}
+
+// The first success wins. The other success, both errors and any unused default are dropped.
+fn first_ok<T: Drop, E: Drop, F: Drop>(first: Result<T, E>, second: Result<T, F>, default: T) -> T
+    ensures {
+        result ≡ elim first [
+            | Ok value ↦ value
+            | Err _ ↦ elim second [ Ok value ↦ value | Err _ ↦ default ]
+        ]
+    }
+    ensures { (error : E) → first ≡ Err error → E-Drop.dropped error }
+    ensures { (error : F) → second ≡ Err error → F-Drop.dropped error }
+    ensures { (value unused : T) → first ≡ Ok value → second ≡ Ok unused → T-Drop.dropped unused }
+    ensures { (value : T) → first ≡ Ok value → T-Drop.dropped default }
+    ensures { (value : T) → second ≡ Ok value → T-Drop.dropped default }
+{
+    first.or(second).unwrap_or(default)
+}
+
 // ---- A `&mut` that a method drops ends as it is
+
+fn ok_drops<T>(n: &mut T)
+    ensures { n.new ≡ n.old }
+{
+    Err::<(), &mut T>(n).ok();
+}
 
 fn err_drops(n: &mut u8)
     ensures { n.new ≡ n.old }

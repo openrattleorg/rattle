@@ -62,6 +62,7 @@ CHECKS = (
     Check("reference copy of the compiler's types", ("bash", "rattle/reference/mounts/generate.sh", "--check")),
     Check("names in Rattle's build files", script("rattle_refs.py")),
     Check("the Windows model's functions", (*PY, "win-model/win-user/docs/check_lists.py")),
+    Check("every statement of the language reference has a test", script("language_reference.py")),
     Check("the standard library's Windows twins",
           (*PY, "rattle/tests/unproved/std_windows/twins/check.py", "rattle/library/std/src")),
     Check("CODEOWNERS matches MAINTAINERS", script("codeowners.py", "--check")),
@@ -86,6 +87,7 @@ CHECKS = (
     Check("language of each source file", script("source_language.py"), ("--base", "{base}", "--upstream={upstream}")),
     Check("calls of rustc and cargo", script("rustc_uses.py")),
     Check("shipped text of the proved files", script("proved_text.py")),
+    Check("planted bugs of the stack", script("ci_controls.py", "--stack")),  # MISTAKES.yaml planted-bug-named-no-test
     Check("REDTEST-CHECKLIST.yaml", script("redtest_checklist.py", "--check"), warns=True),
 )
 

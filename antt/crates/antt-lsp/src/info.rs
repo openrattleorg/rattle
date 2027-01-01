@@ -259,7 +259,7 @@ struct Placer<'t> {
     line_col: LineCol<'t>,
     here: InText<'t>,
     /// by path, for each other file that could be read
-    there: std::collections::BTreeMap<&'t str, InText<'t>>,
+    there: std::collections::BTreeMap<&'t str, (&'t str, InText<'t>)>,
     /// by name, for each text compiled into the front end that a site has been in so far
     built_in: std::cell::RefCell<std::collections::BTreeMap<&'static str, InText<'static>>>,
 }
@@ -278,7 +278,10 @@ impl<'t> Placer<'t> {
             line_col,
             here: line_col(text),
             there: (others.iter())
-                .filter_map(|(path, text)| Some((path.as_str(), line_col(text.as_ref()?))))
+                .filter_map(|(path, text)| {
+                    let text = text.as_deref()?;
+                    Some((path.as_str(), (text, line_col(text))))
+                })
                 .collect(),
             built_in: Default::default(),
         }
@@ -313,7 +316,10 @@ impl<'t> Placer<'t> {
         match d {
             DefSite::ThisFile(s) => Some(within(&*self.here, s)),
             DefSite::OtherFile { path, span } => {
-                self.there.get(path.as_str()).map(|lc| within(&**lc, span))
+                // A dependency may have changed between analysis and this read.
+                let (text, lc) = self.there.get(path.as_str())?;
+                text.get(span.start as usize..span.end as usize)?;
+                Some(within(&**lc, span))
             }
             DefSite::BuiltIn { name, text, span } => {
                 let mut built_in = self.built_in.borrow_mut();

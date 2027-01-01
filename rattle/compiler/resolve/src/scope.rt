@@ -659,6 +659,10 @@ impl<'a> Scope<'a> {
         types.leaf(Head::Parameter(index))
     }
 
+    /// Records `bound` as known to hold in this scope and stores a fact with its witness.
+    ///
+    /// Inside an open trait this uses a trait part as the witness; otherwise it adds a fresh
+    /// witness parameter. The bound must belong to the current scope's items and type table.
     pub(crate) fn assume(&mut self, types: &mut Inference, bound: TraitBound)
         requires ready { IsReady self.old types.old }
         requires bound { IsBound (items_of self.old) types.old.table bound }
@@ -681,6 +685,10 @@ impl<'a> Scope<'a> {
         self.push_fact(types, Fact::new(bound, witness));
     }
 
+    /// Records that `key` was read, for dependency tracking.
+    ///
+    /// While read recording is active, adds `key` once to the current read list. Otherwise notes
+    /// the read in the definitions' header-read set.
     #[inline(always)]
     pub(crate) fn note_read(&mut self, key: ItemId)
         ensures { Stays self.old self.new }
@@ -716,6 +724,10 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// Starts recording item reads into `list`, treating its existing contents as a baseline.
+    ///
+    /// Reads seen after this point are appended after that baseline. Call [`Self::take_reads`]
+    /// to stop recording and get the list back.
     pub(crate) fn record_reads(&mut self, list: Vec<ItemId>)
         ensures { Stays self.old self.new }
     {
@@ -723,6 +735,7 @@ impl<'a> Scope<'a> {
         self.reads = Some((list, start));
     }
 
+    /// Stops read recording and returns the list given to [`Self::record_reads`], if any.
     pub(crate) fn take_reads(&mut self) -> Option<Vec<ItemId>>
         ensures { Stays self.old self.new }
     {
@@ -730,6 +743,11 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// Builds identity generic arguments: declared lifetimes and levels, plus one parameter term per
+/// generic parameter, in order.
+///
+/// This creates the parameter leaf terms in `types`. `parameter_count` must match the number of
+/// generic parameters the resulting arguments stand for.
 pub(crate) fn identity(
     types: &mut Inference,
     lifetime_count: usize,
@@ -751,6 +769,7 @@ pub(crate) fn identity(
     own
 }
 
+/// Reports whether `key` appears in `list` at index `start` or later.
 fn is_listed_from(list: &[ItemId], start: usize, key: ItemId) -> bool {
     for index in start..list.len() {
         if list[index] == key {

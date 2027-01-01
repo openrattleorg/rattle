@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! A computed value has `usize` where its type is written with one.
 //!
@@ -15,8 +16,12 @@
 
 use crate::build::*;
 use crate::generics::declare_impl;
-use interpreter::{Options, Program};
-use mir::{Constant, Declaration, List, PackedDeclaration, Term, TermIndex, Ty};
+use interpreter::{Fault, Options, Outcome, Program};
+use limits::Limit;
+use mir::{
+    Constant, ConstantBuf, Constants, Declaration, List, PackedDeclaration, Rvalue, Static, Term,
+    TermIndex, Ty,
+};
 
 /// Its `Of<T>` is the last of these terms, and `T` comes after the impl's own parameters.
 fn declare_family(program: &mut Program, name: &str, own: &[TermIndex], terms: &[Term<'_>]) {
@@ -104,4 +109,105 @@ fn a_word_comes_from_an_impl_or_an_argument() {
 #[test]
 fn a_type_of_exponentially_many_parts_is_not_followed_to_its_end() {
     holder("Marked", "Doubled", 40);
+}
+
+/// Reading a real static element in compute, not eager whole-program initialization.
+fn lazy_byte_array(bytes: &[u8], index: u64, options: &Options) -> Result<PackedDeclaration, Outcome> {
+    let mut f = Code::new("main", U8);
+    let array = f.ty(Term::FixedArray(U8, bytes.len() as u64));
+    let pointer = f.bind(Ty::NonNull, Rvalue::StaticPointer(id("BYTE_ARRAY")));
+    let element = f.element(pointer, array, index);
+    let result = f.load(element, U8);
+    f.returns(result);
+    let mut program = link(vec![f]);
+    let terms = [Term::FixedArray(U8, bytes.len() as u64)];
+    declare(&mut program, "BYTE_ARRAY", Declaration::Static(Static {
+        id: id("BYTE_ARRAY"),
+        terms: List::new(&terms),
+        ty: Ty::Term(0),
+        initial: Constant::Aggregate(Ty::Term(0), 0, Constants::from_bytes(bytes)),
+        writable: false,
+    }));
+    program.compute(id("main"), id("VALUE"), false, options).value
+}
+
+#[test]
+fn packed_bytes_fill_a_lazy_static_without_changing_its_values_or_limit() {
+    let bytes = [0, 1, 128, 255, 17];
+    for (i, expected) in bytes.iter().enumerate() {
+        let value = lazy_byte_array(&bytes, i as u64, &Options::new())
+            .ok().expect("the lazy byte is available");
+        let Declaration::Static(result) = value.get() else {
+            panic!("a computed value is a static")
+        };
+        assert!(matches!(result.initial, Constant::Scalar(ty, bits)
+            if ty == U8 && bits == *expected as u128));
+    }
+
+    let mut limited = Options::new();
+    limited.limits.max_interpreted_elements = 128;
+    assert!(lazy_byte_array(&[7; 129], 1, &limited).err()
+        == Some(Outcome::Reached(Limit::InterpretedElements)));
+}
+
+
+/// Read a byte before any attempted store, so the static has already been filled.
+fn repeated_static_reader(name: &str, write: bool) -> Code {
+    let mut code = Code::new(name, U8);
+    let array = code.ty(Term::FixedArray(U8, 5));
+    let pointer = code.bind(Ty::NonNull, Rvalue::StaticPointer(id("REPEATED_BYTES")));
+    let byte = code.element(pointer, array, 4);
+    let read = code.load(byte, U8);
+    if write {
+        code.store(byte, U8, constant(U8, 1));
+    }
+    code.returns(read);
+    code
+}
+
+fn check_repeated_byte(program: &mut Program) {
+    let result = program.compute(id("read"), id("VALUE"), false, &Options::new());
+    let declaration = result.value.ok().expect("the general initializer filled the byte");
+    let Declaration::Static(item) = declaration.get() else {
+        panic!("a computed value is a static");
+    };
+    assert!(matches!(item.initial, Constant::Scalar(ty, 231) if ty == U8));
+}
+
+fn is_repeat(declaration: &PackedDeclaration) -> bool {
+    match declaration.get() {
+        Declaration::Static(item) => matches!(item.initial, Constant::Repeat(_, 5, _)),
+        _ => false,
+    }
+}
+
+#[test]
+fn repeated_bytes_fall_through_and_fill_a_read_only_lazy_static() {
+    let mut program = link(vec![
+        repeated_static_reader("read", false),
+        repeated_static_reader("write_after_read", true),
+    ]);
+    let terms = [Term::FixedArray(U8, 5)];
+    let mut element = ConstantBuf::new();
+    element.push(&Constant::Scalar(U8, 231));
+    let mut initializer = ConstantBuf::new();
+    initializer.push_repeat(Ty::Term(0), 5, &mut element);
+    let initial = initializer.as_constants().next().expect("one repeat");
+    let declaration = PackedDeclaration::new(&Declaration::Static(Static {
+        id: id("REPEATED_BYTES"),
+        terms: List::new(&terms),
+        ty: Ty::Term(0),
+        initial,
+        writable: false,
+    }));
+
+    // A Repeat still has its own MIR variant after packing. It cannot hit the packed
+    // Aggregate shortcut, even though its element type is u8.
+    assert!(is_repeat(&declaration));
+    program.add_declaration(id("REPEATED_BYTES"), declaration);
+
+    check_repeated_byte(&mut program);
+    let write = program.compute(id("write_after_read"), id("AFTER_WRITE"), false, &Options::new());
+    assert!(write.value.err() == Some(Outcome::Faulted(Fault::ReadOnly)));
+    check_repeated_byte(&mut program);
 }

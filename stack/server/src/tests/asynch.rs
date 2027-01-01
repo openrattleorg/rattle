@@ -206,6 +206,10 @@ fn a_request_gets_the_answer_of_the_thread_mode_for_every_kind_of_request_and_re
     ] {
         requests.push(format!("{head}{te}\r\n{body}{next}").into_bytes());
     }
+    // The client stops before the end: in a size, in the data, and before the last line feed.
+    for body in ["", "5", "5\r\nhel", "5\r\nhello\r\n", "5\r\nhello\r\n0\r\n\r"] {
+        requests.push(format!("{head}{te}\r\n{body}").into_bytes());
+    }
     requests.push(format!("{head}{te}Content-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n{next}").into_bytes());
     requests.push(format!("{head}Transfer-Encoding: chunked, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n{next}").into_bytes());
     // Exactly the limit is taken, in two chunks.
@@ -585,7 +589,7 @@ fn a_101_hands_the_socket_over_and_a_switch_that_cannot_be_served_is_refused() {
     let server = up(switching(), config(LONG));
     let mut stream = connect(server.address);
     stream.write_all(b"GET /up HTTP/1.1\r\nHost: h\r\n\r\nearly ").unwrap();
-    assert_eq!(read_head(&mut stream), "HTTP/1.1 101 \r\nUpgrade: upper\r\n\r\n");
+    assert_eq!(read_head(&mut stream), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: upper\r\n\r\n");
     let mut early = [0u8; 6];
     stream.read_exact(&mut early).unwrap();
     assert_eq!(&early, b"EARLY ");

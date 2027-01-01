@@ -1,10 +1,11 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Open Rattle contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
 -- What the tactic leaves of a path's parts.
 from RattleGenerated.Prelude use ThisTarget
 mod Components {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, ◌-◌, ◌<◌
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌<◌
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
@@ -14,9 +15,10 @@ from Rattle.std.specs.System.Path.Lemmas use
     has_last, is_name, lacks_after, lacks_all, lacks_before, last_after_lead, last_of_both,
     last_of_names, one_further, only_after_lead, only_name, same_after, same_before, same_last
 from Rattle.std.specs.System.Path.Parts use
-    IsStripped, IsTight, Lacks, StartsWith, Text, WalksBack, components, has_lead, left
+    IsStripped, IsTight, Lacks, StartsWith, Text, WalksBack, before_dot, components, has_lead, left
 from Rattle.std.specs.System.Path.Pieces use IsLast, left_in
 from RattleGenerated.Prelude use Err, Ok
+from native.Bool use eqb
 from native.List use drop, get_elem?-eq-get_or, length, take, take-append-drop, take_left
 from std.Bool use false, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
@@ -57,6 +59,33 @@ path-is_same-returns it = elim it.match-found.branch [
       (same_bytes way.in-Some.field-0.bytes.now it.args.expected.bytes.now)
   | inr way ↦ rw way.in-None.is way.value-is
 ]
+
+-- The first byte stays even when it is a dot. Everything up to the next dot stays too.
+until_dot : (part more : Text) → Lacks 46 part → before_dot more ≡ []
+    → before_dot (part ++ more) ≡ part
+until_dot [] more _ ends = ends
+until_dot (x ∷ xs) more lacks ends =
+    let other : eqb x 46 ≡ false = grind only lacks in
+    rw (other, until_dot xs more lacks.1 ends) refl
+
+pub path-name-prefix-returns-else-split_at_first : needs.path-name-prefix-returns-else-split_at_first-goal
+path-name-prefix-returns-else-split_at_first it =
+    let (_, parts) = rw it.in-Some.is at it.split_first-rest.ensures.value in
+    let lacks = rw it.in-None-split_at_first.is at it.split_at_first-before.ensures.value in
+    let rest = it.in-Some.field-0.1.now in
+    let kept = sym (ap before_dot (append-nil rest)) ∙ until_dot rest [] lacks refl in
+    rw (parts, kept) refl
+
+pub path-name-prefix-returns : needs.path-name-prefix-returns-goal
+path-name-prefix-returns it =
+    let (_, parts) = rw it.in-Some.is at it.split_first-rest.ensures.value in
+    let (is, lacks) = rw it.in-Some-split_at_first.is at it.split_at_first-before.ensures.value in
+    let before = it.in-Some-split_at_first.field-0.0.now in
+    let more = 46 ∷ it.in-Some-split_at_first.field-0.1.now in
+    let part = it.in-Some.field-0.0.now ∷ before in
+    let size : 1 + length before ≡ length part = grind in
+    rw (it.split_at.ensures.front, it.len.ensures.value, size, parts, is, until_dot before more lacks refl)
+      (take_left part more)
 
 -- ---- Pieces
 

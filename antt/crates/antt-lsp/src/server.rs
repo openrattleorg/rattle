@@ -4,11 +4,12 @@
 
 //! The request loop and the open-document store.
 
-use crate::framing::{read_message, write_message};
+use crate::framing::{MAX_MESSAGE, read_message, write_message};
 use crate::position::LineIndex;
+use crate::symbols::Symbols;
 use antt_ide::{Analysis, DefSite, FrontEnd, ReadFile, Severity, TokenKind};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 /// JSON-RPC error codes the server uses.
@@ -18,6 +19,7 @@ const INVALID_PARAMS: i64 = -32602;
 const SERVER_NOT_INITIALIZED: i64 = -32002;
 const INTERNAL_ERROR: i64 = -32603;
 const REQUEST_FAILED: i64 = -32803;
+const CONTENT_MODIFIED: i64 = -32801;
 
 /// A request's failure: the JSON-RPC error code and message.
 type RpcError = (i64, String);
@@ -34,6 +36,12 @@ enum Cause {
 struct Document {
     /// Own the text and positions together so replacing a document invalidates its index.
     index: LineIndex<'static>,
+    symbols: Symbols,
+    /// Highest version received, including rejected edits. Only publish positions for
+    /// this version when the buffer is in sync.
+    version: i32,
+    /// A rejected edit means the next range may refer to a different text.
+    needs_full_text: bool,
     analysis: Option<Box<dyn Analysis>>,
     /// The analysis that was made for the last hover or jump which `analysis` could not answer.
     asked: Option<Box<dyn Analysis>>,
@@ -48,10 +56,11 @@ struct Document {
 
 pub struct Server<'f> {
     front_ends: &'f [&'f dyn FrontEnd],
-    docs: HashMap<String, Document>,
+    docs: BTreeMap<String, Document>,
     initialized: bool,
     plain_hover: bool,
     shutdown: bool,
+    exited: bool,
     /// When the files the open documents' analyses read were last checked for changes on disk.
     looked: Option<std::time::Instant>,
     /// The least time between two such checks ([`Server::stale_imports`]): an editor sends a
@@ -68,21 +77,29 @@ fn log(line: std::fmt::Arguments<'_>) {
         .write_all(format!("{line}\n").as_bytes());
 }
 
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("(no message)")
+}
+
 /// [`FrontEnd::analyze_near`], unless the `last` analysis was long. A panic (a bug in a front end) must not end the session or leave the document unregistered: it becomes the document's one diagnostic.
 fn analyzed(
     f: &dyn FrontEnd,
     (path, text): (&str, &str),
-    near: (u32, bool),
+    near: Option<(u32, bool)>,
     last: Option<&dyn Analysis>,
 ) -> Box<dyn Analysis> {
-    let analyze = || match last.is_some_and(|it| it.is_long_again(near.1)) {
-        true => f.analyze(path, text),
-        false => f.analyze_near(path, text, near.0, near.1),
+    let analyze = || match near {
+        Some((at, asked)) if !last.is_some_and(|it| it.is_long_again(asked)) => {
+            f.analyze_near(path, text, at, asked)
+        }
+        _ => f.analyze(path, text),
     };
     let failed = |payload: Box<dyn std::any::Any + Send>| {
-        let what = (payload.downcast_ref::<String>().map(String::as_str))
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("(no message)");
+        let what = panic_message(payload.as_ref());
         let name = f.name();
         log(format_args!(
             "antt lsp: {path}: the {name} front end panicked: {what}"
@@ -111,9 +128,7 @@ pub fn run(
                 continue;
             }
         };
-        if msg.get("method").and_then(Value::as_str) == Some("exit") {
-            return Ok(server.shutdown);
-        }
+        drop(body);
         // one message's failure — a panic anywhere below, the checker included — costs that
         // message, not the editor session: a request gets InternalError; a notification has nothing to
         // answer, so the editor is asked to show the words
@@ -123,11 +138,7 @@ pub fn run(
         })) {
             Ok(outs) => outs,
             Err(p) => {
-                let what = p
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| p.downcast_ref::<&str>().copied())
-                    .unwrap_or("(no message)");
+                let what = panic_message(p.as_ref());
                 log(format_args!("antt lsp: internal error (panic): {what}"));
                 match id {
                     Some(id) => vec![error_response(
@@ -144,18 +155,70 @@ pub fn run(
         for out in outs {
             write_message(output, &out)?;
         }
+        if server.exited {
+            return Ok(server.shutdown);
+        }
     }
-    Ok(server.shutdown)
+    Ok(false)
+}
+
+fn integer(value: &Value) -> Option<i32> {
+    i32::try_from(value.as_i64()?).ok()
+}
+
+// Some clients serialize the empty parameters of shutdown and exit as {}.
+fn no_params(params: &Value) -> bool {
+    params.is_null() || params.as_object().is_some_and(|obj| obj.is_empty())
+}
+
+/// Each range refers to the result of all earlier edits in this notification.
+/// Apply to a private copy, analyze and publish only once for the entire version.
+fn apply_changes(original: &LineIndex<'_>, changes: &[Value]) -> Option<String> {
+    // Even an empty batch advances the version of an in-sync document.
+    if changes.is_empty() {
+        return Some(original.text().to_owned());
+    }
+    let mut text: Option<String> = None;
+    for change in changes {
+        let replacement = change["text"].as_str()?;
+        let Some(range) = change.get("range") else {
+            if change.get("rangeLength").is_some() || replacement.len() > MAX_MESSAGE {
+                return None;
+            }
+            text = Some(replacement.to_owned());
+            continue;
+        };
+        let updated;
+        let index = match text.as_deref() {
+            None => original,
+            Some(t) => {
+                updated = LineIndex::new(t);
+                &updated
+            }
+        };
+        let start = index.edit_offset(&range["start"])?;
+        let end = index.edit_offset(&range["end"])?;
+        // LSP deprecates rangeLength. Some clients count Unicode characters
+        // there even though the range uses UTF-16. Only the range selects text.
+        let removed = index.text().get(start..end)?;
+        if index.text().len() - removed.len() > MAX_MESSAGE.checked_sub(replacement.len())? {
+            return None;
+        }
+        text.get_or_insert_with(|| original.text().to_owned())
+            .replace_range(start..end, replacement);
+    }
+    text
 }
 
 impl<'f> Server<'f> {
     pub fn new(front_ends: &'f [&'f dyn FrontEnd]) -> Server<'f> {
         Server {
             front_ends,
-            docs: HashMap::new(),
+            docs: BTreeMap::new(),
             initialized: false,
             plain_hover: false,
             shutdown: false,
+            exited: false,
             looked: None,
             look_every: std::time::Duration::from_secs(1),
         }
@@ -171,25 +234,54 @@ impl<'f> Server<'f> {
     /// One incoming message; the messages to send in reply (a response, notifications, both or
     /// neither).
     pub fn handle(&mut self, msg: Value) -> Vec<Value> {
-        let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
-        // a save has just written a file, so the check below does not wait out its interval
-        let saved = method.as_deref() == Some("textDocument/didSave");
-        let id = msg.get("id").cloned();
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let mut out = match (method, id) {
-            (Some(m), Some(id)) => self.request(&m, id, params),
-            (Some(m), None) => self.notification(&m, params),
-            // a response to something we sent (we send no requests) or junk: ignore
-            (None, _) => Vec::new(),
+        let invalid = || {
+            vec![error_response(
+                Value::Null,
+                INVALID_REQUEST,
+                "invalid JSON-RPC request",
+            )]
         };
-        // no file is watched, so every message is a chance to check the files the documents read
+        if self.exited {
+            return Vec::new();
+        }
+        if msg["jsonrpc"] != "2.0" {
+            return invalid();
+        }
+        let Some(method) = msg["method"].as_str() else {
+            // We send no requests. Never answer a response with another response.
+            if msg.get("method").is_none()
+                && msg.get("id").is_some()
+                && (msg.get("result").is_some() ^ msg.get("error").is_some())
+            {
+                return Vec::new();
+            }
+            return invalid();
+        };
+        if msg.get("result").is_some() || msg.get("error").is_some() {
+            return invalid();
+        }
+        let params = &msg["params"];
+        let id = msg.get("id");
+        if id.is_none() && method == "exit" && no_params(params) {
+            self.exited = true;
+            return Vec::new();
+        }
+        let mut out = match id {
+            Some(id) if id.is_string() || integer(id).is_some() => {
+                self.request(method, id.clone(), params)
+            }
+            Some(_) => return invalid(),
+            None if !self.initialized || self.shutdown => return Vec::new(),
+            None => self.notification(method, params),
+        };
+        // A save has just written a file, so the check does not wait out its interval.
         if self.initialized && !self.shutdown {
-            out.extend(self.stale_imports(saved));
+            out.extend(self.stale_imports(id.is_none() && method == "textDocument/didSave"));
         }
         out
     }
 
-    fn request(&mut self, method: &str, id: Value, params: Value) -> Vec<Value> {
+    fn request(&mut self, method: &str, id: Value, params: &Value) -> Vec<Value> {
         if !self.initialized && method != "initialize" {
             return vec![error_response(
                 id,
@@ -201,6 +293,13 @@ impl<'f> Server<'f> {
             return vec![error_response(id, INVALID_REQUEST, "shut down")];
         }
         let result = match method {
+            "exit" => Err((INVALID_REQUEST, "exit is a notification".to_owned())),
+            "shutdown" if !no_params(params) => {
+                Err((INVALID_PARAMS, "shutdown takes no parameters".to_owned()))
+            }
+            _ if !params.is_null() && !params.is_object() => {
+                Err((INVALID_PARAMS, "expected an object for params".to_owned()))
+            }
             "initialize" if self.initialized => Err((
                 INVALID_REQUEST,
                 "initialize was already received".to_owned(),
@@ -225,10 +324,15 @@ impl<'f> Server<'f> {
                 self.shutdown = true;
                 Ok(Value::Null)
             }
-            "textDocument/semanticTokens/full" => self.semantic_tokens(&params),
-            "textDocument/hover" => self.hover(&params),
-            "textDocument/definition" => self.definition(&params),
-            "textDocument/formatting" => self.formatting(&params),
+            "textDocument/semanticTokens/full" => self.semantic_tokens(params),
+            "textDocument/references" => self.references(params),
+            "textDocument/completion" => self.completion(params),
+            "textDocument/inlayHint" => self.inlay_hints(params),
+            "textDocument/hover" => self.hover(params),
+            "textDocument/definition" => self.definition(params),
+            "textDocument/formatting" => self.formatting(params),
+            "textDocument/documentSymbol" => self.symbols(params, false),
+            "workspace/symbol" => self.symbols(params, true),
             _ => Err((METHOD_NOT_FOUND, format!("no such method: {method}"))),
         };
         vec![match result {
@@ -237,51 +341,85 @@ impl<'f> Server<'f> {
         }]
     }
 
-    fn notification(&mut self, method: &str, params: Value) -> Vec<Value> {
-        // Ignore notifications outside the session. The run loop handles `exit` separately.
-        if !self.initialized || self.shutdown {
+    fn notification(&mut self, method: &str, params: &Value) -> Vec<Value> {
+        let item = &params["textDocument"];
+        let Some(uri) = item["uri"].as_str().filter(|u| !u.is_empty()) else {
+            return Vec::new();
+        };
+        if method == "textDocument/didOpen" {
+            if let (Some(text), Some(version)) = (item["text"].as_str(), integer(&item["version"]))
+                && !self.docs.contains_key(uri)
+            {
+                return self.update(uri, text.to_owned(), version, Cause::Opened);
+            }
             return Vec::new();
         }
+        let Some(doc) = self.docs.get_mut(uri) else {
+            return Vec::new();
+        };
         match method {
-            "textDocument/didOpen" => {
-                let doc = &params["textDocument"];
-                match (doc["uri"].as_str(), doc["text"].as_str()) {
-                    (Some(uri), Some(text)) => self.update(uri, text.to_owned(), Cause::Opened),
-                    _ => Vec::new(),
-                }
-            }
-            // full-document sync: the last change carries the whole text
             "textDocument/didChange" => {
-                let uri = params["textDocument"]["uri"].as_str();
-                let text = params["contentChanges"]
-                    .as_array()
-                    .and_then(|cs| cs.last())
-                    .and_then(|c| c["text"].as_str());
-                match (uri, text) {
-                    (Some(uri), Some(text)) => self.update(uri, text.to_owned(), Cause::Changed),
-                    _ => Vec::new(),
+                let version = integer(&item["version"]);
+                if version.is_some_and(|v| v <= doc.version) {
+                    return Vec::new();
                 }
+                // Block positions until the whole update succeeds, even if it panics.
+                let needs_full_text = std::mem::replace(&mut doc.needs_full_text, true);
+                let rejected = |reason: &str| {
+                    if needs_full_text {
+                        return Vec::new();
+                    }
+                    // Clear stale positions and warn once, not on every keystroke.
+                    vec![
+                        publish_diagnostics(uri, version, Vec::new()),
+                        show_error(&format!(
+                            "{reason} Save your changes, then close and reopen the document to restore diagnostics and navigation."
+                        )),
+                    ]
+                };
+                let invalid = || rejected("AnTT could not apply an edit.");
+                let Some(version) = version else {
+                    return invalid();
+                };
+                // A delayed full replacement must not resurrect an older version.
+                doc.version = version;
+                let Some(changes) = params["contentChanges"].as_array() else {
+                    return invalid();
+                };
+                if needs_full_text && changes.first().is_none_or(|c| c.get("range").is_some()) {
+                    return Vec::new();
+                }
+                let Some(text) = apply_changes(&doc.index, changes) else {
+                    return invalid();
+                };
+                // If diagnostics panic before the new document is installed,
+                // another ranged edit cannot recover it. Give the same recovery steps.
+                let update = || self.update(uri, text, version, Cause::Changed);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(update)).unwrap_or_else(|p| {
+                    log(format_args!(
+                        "antt lsp: internal error applying an edit: {}",
+                        panic_message(p.as_ref())
+                    ));
+                    rejected("AnTT had an internal error applying an edit.")
+                })
             }
-            "textDocument/didSave" => {
-                let uri = params["textDocument"]["uri"].as_str();
-                // with includeText the editor sends the saved text; otherwise re-run on ours
-                let text = params["text"].as_str().map(str::to_owned).or_else(|| {
-                    uri.and_then(|u| self.docs.get(u))
-                        .map(|d| d.index.text().to_owned())
-                });
-                match (uri, text) {
-                    (Some(uri), Some(text)) => self.update(uri, text, Cause::Saved),
-                    _ => Vec::new(),
+            // A save carries no version. It cannot restore sync or replace a
+            // newer buffer with an earlier snapshot of the same file.
+            "textDocument/didSave" if !doc.needs_full_text => {
+                if params
+                    .get("text")
+                    .is_some_and(|t| t.as_str() != Some(doc.index.text()))
+                {
+                    return Vec::new();
                 }
+                let text = doc.index.text().to_owned();
+                let version = doc.version;
+                self.update(uri, text, version, Cause::Saved)
             }
-            "textDocument/didClose" => match params["textDocument"]["uri"].as_str() {
-                Some(uri) => {
-                    self.docs.remove(uri);
-                    vec![publish_diagnostics(uri, Vec::new())]
-                }
-                None => Vec::new(),
-            },
-            // initialized, $/cancelRequest, $/setTrace, workspace/didChangeConfiguration, …
+            "textDocument/didClose" => {
+                self.docs.remove(uri);
+                vec![publish_diagnostics(uri, None, Vec::new())]
+            }
             _ => Vec::new(),
         }
     }
@@ -292,9 +430,14 @@ impl<'f> Server<'f> {
             "capabilities": {
                 "positionEncoding": "utf-16",
                 // `save` is what makes an editor send didSave at all
-                "textDocumentSync": {"openClose": true, "change": 1, "save": true},
+                "textDocumentSync": {"openClose": true, "change": 2, "save": true},
                 "hoverProvider": true,
+                "referencesProvider": true,
+                "completionProvider": {},
+                "inlayHintProvider": true,
                 "definitionProvider": true,
+                "documentSymbolProvider": true,
+                "workspaceSymbolProvider": true,
                 "documentFormattingProvider": true,
                 "semanticTokensProvider": {
                     "legend": {"tokenTypes": legend, "tokenModifiers": []},
@@ -308,7 +451,10 @@ impl<'f> Server<'f> {
     /// Store the text, analyze it with the front end that handles this path, publish what it
     /// found. A file no front end handles is stored (so later requests do not fail) but not
     /// analyzed.
-    fn update(&mut self, uri: &str, text: String, cause: Cause) -> Vec<Value> {
+    fn update(&mut self, uri: &str, text: String, version: i32, cause: Cause) -> Vec<Value> {
+        if text.len() > MAX_MESSAGE {
+            return Vec::new();
+        }
         // the same text as last analyzed: nothing to do, unless this is a save that reloads (of an
         // unedited document, or of one that read a file which has changed on disk since)
         let reuse = if let Some(d) = self.docs.get_mut(uri)
@@ -321,7 +467,23 @@ impl<'f> Server<'f> {
                 d.edited = false;
             }
             if !reload {
-                return Vec::new();
+                // An editor may discard diagnostics for an older version even
+                // when a batch of edits left the text unchanged.
+                let mut out = Vec::new();
+                if cause == Cause::Changed
+                    && let Some(a) = d.analysis.as_mut()
+                {
+                    let changed = a.changed_files();
+                    out.push(publish_diagnostics(
+                        uri,
+                        Some(version),
+                        diagnostics_json(uri, &d.index, a.as_ref(), &changed),
+                    ));
+                    d.said_changed = changed.iter().map(describe).collect();
+                }
+                d.needs_full_text = false;
+                d.version = version;
+                return out;
             }
             true
         } else {
@@ -343,18 +505,21 @@ impl<'f> Server<'f> {
             text.len()
         } else {
             let before = self.docs.get(uri).map_or("", |it| it.index.text());
-            before
+            let common = before
                 .bytes()
                 .zip(text.bytes())
                 .take_while(|(a, b)| a == b)
-                .count()
+                .count();
+            text.floor_char_boundary(common)
         };
         let last = self.docs.get(uri).and_then(|it| it.analysis.as_deref());
-        let analysis = front_end.map(|f| analyzed(*f, (&path, &text), (at as u32, false), last));
+        let analysis =
+            front_end.map(|f| analyzed(*f, (&path, &text), Some((at as u32, false)), last));
         // Prepare diagnostics before replacing the document: the front end can panic here.
         let publish = |index: &LineIndex<'_>| match &analysis {
             Some(a) => vec![publish_diagnostics(
                 uri,
+                Some(version),
                 diagnostics_json(uri, index, a.as_ref(), &[]),
             )],
             None => Vec::new(),
@@ -362,6 +527,8 @@ impl<'f> Server<'f> {
         if reuse {
             let doc = self.docs.get_mut(uri).expect("reloading an open document");
             let out = publish(&doc.index);
+            doc.needs_full_text = false;
+            doc.symbols = Symbols::default();
             doc.analysis = analysis;
             doc.asked = None;
             doc.said_changed.clear();
@@ -373,6 +540,9 @@ impl<'f> Server<'f> {
             uri.to_owned(),
             Document {
                 index,
+                symbols: Symbols::default(),
+                version,
+                needs_full_text: false,
                 analysis,
                 asked: None,
                 said_changed: Vec::new(),
@@ -396,6 +566,9 @@ impl<'f> Server<'f> {
         let mut out = Vec::new();
         let mut poll = antt_ide::FilePoll::default();
         for (uri, doc) in &mut self.docs {
+            if doc.needs_full_text {
+                continue;
+            }
             doc.asked
                 .take_if(|it| !it.changed_files_in(&mut poll).is_empty());
             let Some(a) = &mut doc.analysis else { continue };
@@ -406,6 +579,7 @@ impl<'f> Server<'f> {
             if paths != doc.said_changed {
                 out.push(publish_diagnostics(
                     uri,
+                    Some(doc.version),
                     diagnostics_json(uri, &doc.index, a.as_ref(), &changed),
                 ));
                 doc.said_changed = paths;
@@ -416,15 +590,43 @@ impl<'f> Server<'f> {
         out
     }
 
-    /// A document that is open and merely not analyzed (no front end reads it) is `None` —
-    /// "no answer" — rather than a failed request the editor would report.
+    /// The workspace is exactly the open documents, in URI order. Use the
+    /// same declaration index for a file's outline and a workspace search.
+    fn symbols(&self, params: &Value, workspace: bool) -> Result<Value, RpcError> {
+        let mut out = Vec::new();
+        if workspace {
+            let query = params["query"]
+                .as_str()
+                .ok_or_else(|| (INVALID_PARAMS, "expected a string query".to_owned()))?
+                .to_lowercase();
+            for (uri, doc) in &self.docs {
+                if !doc.needs_full_text
+                    && let Some(analysis) = doc.analysis.as_deref()
+                {
+                    doc.symbols
+                        .append(uri, &doc.index, analysis, &query, &mut out);
+                }
+            }
+        } else if let Some((doc, analysis)) = self.doc_or_none(params)? {
+            let uri = params["textDocument"]["uri"]
+                .as_str()
+                .expect("open document");
+            doc.symbols.append(uri, &doc.index, analysis, "", &mut out);
+        }
+        Ok(Value::Array(out))
+    }
+
+    /// An open document with no front end has no answer. A closed one is a request error.
     fn doc_or_none(&self, params: &Value) -> Result<Option<(&Document, &dyn Analysis)>, RpcError> {
         let uri = params["textDocument"]["uri"]
             .as_str()
             .ok_or((INVALID_PARAMS, "missing textDocument.uri".to_owned()))?;
         match self.docs.get(uri) {
             None => Err((INVALID_REQUEST, format!("{uri} is not open"))),
-            Some(doc) => Ok(doc.analysis.as_ref().map(|a| (doc, a.as_ref()))),
+            Some(doc) => {
+                doc.synced()?;
+                Ok(doc.analysis.as_ref().map(|a| (doc, a.as_ref())))
+            }
         }
     }
 
@@ -433,21 +635,26 @@ impl<'f> Server<'f> {
     fn doc_at(
         &mut self,
         params: &Value,
+        for_jump: bool,
     ) -> Result<Option<(&Document, &dyn Analysis, u32)>, RpcError> {
-        let Some((doc, analysis)) = self.doc_or_none(params)? else {
+        let Some((doc, _)) = self.doc_or_none(params)? else {
             return Ok(None);
         };
-        let Some(at) = Self::offset(doc, params)? else {
+        let Some(at) = Self::offset(doc, &params["position"])? else {
             return Ok(None);
         };
-        let far = !analysis.answers_at(at);
         let uri = params["textDocument"]["uri"].as_str().expect("it is open");
         let doc = self.docs.get_mut(uri).expect("it is open");
-        if far && !doc.asked.as_ref().is_some_and(|it| it.answers_at(at)) {
+        // A jump will apply an imported byte offset to today's file. Refresh
+        // stale answers even when the usual import poll has not run yet.
+        let answers =
+            |a: &mut dyn Analysis| a.answers_at(at) && (!for_jump || a.changed_files().is_empty());
+        let far = !answers(doc.analysis.as_deref_mut().expect("checked by doc_or_none"));
+        if far && !doc.asked.as_mut().is_some_and(|a| answers(a.as_mut())) {
             let path = uri_to_path(uri);
             let f = (self.front_ends.iter()).find(|f| f.handles(&path, doc.index.text()));
             let last = doc.analysis.as_deref();
-            doc.asked = f.map(|f| analyzed(*f, (&path, doc.index.text()), (at, true), last));
+            doc.asked = f.map(|f| analyzed(*f, (&path, doc.index.text()), Some((at, true)), last));
         }
         let analysis = if far { &doc.asked } else { &doc.analysis };
         Ok(analysis.as_deref().map(|it| (&*doc, it, at)))
@@ -455,17 +662,17 @@ impl<'f> Server<'f> {
 
     /// The byte offset of the request's position. `None` if the text has no such line, or a number does not fit in 32 bits,
     /// which the protocol never sends. A character past the line's end is that end, as the protocol has it.
-    fn offset(doc: &Document, params: &Value) -> Result<Option<u32>, RpcError> {
-        let p = &params["position"];
+    fn offset(doc: &Document, p: &Value) -> Result<Option<u32>, RpcError> {
         let (Some(line), Some(character)) = (p["line"].as_u64(), p["character"].as_u64()) else {
             return Err((INVALID_PARAMS, "missing position".to_owned()));
         };
         let (Ok(line), Ok(character)) = (u32::try_from(line), u32::try_from(character)) else {
             return Ok(None);
         };
-        let idx = &doc.index;
-        let last = idx.line_of(idx.text().len());
-        Ok((line as usize <= last).then(|| idx.offset(line, character) as u32))
+        Ok(doc
+            .index
+            .protocol_offset(line, character)
+            .map(|at| at as u32))
     }
 
     /// The tokens, in the protocol's relative encoding: five integers per token (line delta,
@@ -503,7 +710,12 @@ impl<'f> Server<'f> {
             // the front end promises disjoint tokens; one that breaks the promise is dropped
             // rather than encoded into a negative delta
             debug_assert!(t.span.start >= prev_end, "overlapping token {t:?}");
-            if t.span.is_empty() || t.span.start < prev_end {
+            if t.span.is_empty()
+                || t.span.start < prev_end
+                || text
+                    .get(t.span.start as usize..t.span.end as usize)
+                    .is_none()
+            {
                 continue;
             }
             prev_end = t.span.end;
@@ -533,38 +745,30 @@ impl<'f> Server<'f> {
         Ok(json!({"data": data}))
     }
 
-    fn hover(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let (kind, open, close) = if self.plain_hover {
-            ("plaintext", "", "")
-        } else {
-            ("markdown", "```antt\n", "\n```")
-        };
-        let Some((doc, analysis, offset)) = self.doc_at(params)? else {
-            return Ok(Value::Null);
-        };
-        let Some(h) = analysis.hover(offset) else {
-            return Ok(Value::Null);
-        };
-        let idx = &doc.index;
-        let (declared, instantiated) = h.shown();
-        let mut value = format!("{open}{declared}{close}");
-        if let Some(inst) = &instantiated {
-            value += &format!("\n\nat this use:\n{open}{inst}{close}");
+    /// An imported span refers to the saved source. A single, synced and
+    /// unedited buffer can represent it. Multiple spellings of a URI can
+    /// hold different texts, so none of them is safe to choose in that case.
+    fn saved_document(&self, target: &str, path: &str) -> Result<Option<(&str, &Document)>, ()> {
+        let mut opened = None;
+        for (uri, doc) in &self.docs {
+            if navigation::source(uri) == target {
+                if opened.is_some() || doc.edited || doc.needs_full_text {
+                    return Err(());
+                }
+                opened = Some((uri.as_str(), doc));
+            }
         }
-        if let Some(cx) = &h.context {
-            value += &format!("\n\ncontext:\n{open}{cx}{close}");
+        // didOpen can contain unsaved text, for example after an editor restart.
+        if let Some((_, doc)) = opened
+            && !navigation::matches_saved(path, doc.index.text())
+        {
+            return Err(());
         }
-        if let Some(doc) = &h.doc {
-            value += &format!("\n\n{doc}");
-        }
-        Ok(json!({
-            "contents": {"kind": kind, "value": value},
-            "range": idx.range_json(h.span.start as usize, h.span.end as usize),
-        }))
+        Ok(opened)
     }
 
     fn definition(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let Some((doc, analysis, offset)) = self.doc_at(params)? else {
+        let Some((_, analysis, offset)) = self.doc_at(params, true)? else {
             return Ok(Value::Null);
         };
         let uri = params["textDocument"]["uri"]
@@ -572,26 +776,25 @@ impl<'f> Server<'f> {
             .expect("checked by doc_at()");
         // Location[]: one per candidate site (an overloaded constructor has several until the
         // elaborator picks one); null when there is none
-        let idx = &doc.index;
-        let locations: Vec<Value> = (analysis.definition(offset).into_iter())
-            .filter_map(|site| match site {
-                DefSite::ThisFile(span) => Some(
-                    json!({"uri": uri, "range": idx.range_json(span.start as usize, span.end as usize)}),
-                ),
-                DefSite::OtherFile { path, span } => {
-                    // another file's positions need its text: read it, best effort
-                    let range = match std::fs::read_to_string(&path) {
-                        Ok(text) => {
-                            LineIndex::new(&text).range_json(span.start as usize, span.end as usize)
-                        }
-                        Err(_) => {
-                            json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})
-                        }
-                    };
-                    Some(json!({"uri": path_to_uri(&path), "range": range}))
+        let sites = analysis.definition(offset);
+        let locations: Vec<Value> = sites
+            .into_iter()
+            .filter_map(|site| {
+                let (path, span) = match site {
+                    DefSite::ThisFile(span) => {
+                        return navigation::location(uri, &self.docs.get(uri)?.index, span);
+                    }
+                    DefSite::OtherFile { path, span } => (path, span),
+                    DefSite::BuiltIn { .. } | DefSite::Built { .. } => return None,
+                };
+                // The import resolves a position in the saved text. Even a span
+                // of the same length can name a different declaration after an edit.
+                let target = path_to_uri(&path);
+                if let Some((key, doc)) = self.saved_document(&target, &path).ok()? {
+                    return navigation::location(key, &doc.index, span);
                 }
-                // (there is no file for an editor to open)
-                DefSite::BuiltIn { .. } | DefSite::Built { .. } => None,
+                let text = navigation::saved_text(&path)?;
+                navigation::location(&target, &LineIndex::new(&text), span)
             })
             .collect();
         if locations.is_empty() {
@@ -613,6 +816,7 @@ impl<'f> Server<'f> {
             .docs
             .get(uri)
             .ok_or((INVALID_REQUEST, format!("{uri} is not open")))?;
+        doc.synced()?;
         let path = uri_to_path(uri);
         let text = doc.index.text();
         let Some(front_end) = self.front_ends.iter().find(|f| f.handles(&path, text)) else {
@@ -777,7 +981,7 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// Asks the editor to show `message` as an error: for what has no request to answer and no document to mark.
+/// Ask the editor to show an error when there is no request to answer.
 fn show_error(message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -786,12 +990,12 @@ fn show_error(message: &str) -> Value {
     })
 }
 
-fn publish_diagnostics(uri: &str, diagnostics: Vec<Value>) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/publishDiagnostics",
-        "params": {"uri": uri, "diagnostics": diagnostics}
-    })
+fn publish_diagnostics(uri: &str, version: Option<i32>, diagnostics: Vec<Value>) -> Value {
+    let mut params = json!({"uri": uri, "diagnostics": diagnostics});
+    if let Some(version) = version {
+        params["version"] = version.into();
+    }
+    json!({"jsonrpc":"2.0", "method":"textDocument/publishDiagnostics", "params":params})
 }
 
 /// The LSP semantic-token type each kind is shown as: standard types where one fits (so every
@@ -966,5 +1170,328 @@ impl Analysis for Failed {
             message: self.0.clone(),
             related: Vec::new(),
         }]
+    }
+}
+
+mod navigation {
+    //! Semantic queries over the editor's current snapshots.
+
+    use super::{
+        CONTENT_MODIFIED, Document, INVALID_PARAMS, MAX_MESSAGE, RpcError, Server, analyzed,
+        path_to_uri, uri_to_path,
+    };
+    use crate::LineIndex;
+    use antt_ide::{Analysis, DefSite, FrontEnd, Hover, Span, TokenKind};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    /// Only inspect regular source files. Bound the actual read too, in case
+    /// the file grows between checking its length and reading its contents.
+    fn saved_file(path: &str) -> Option<std::fs::File> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_MESSAGE as u64 {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+
+    pub(super) fn matches_saved(path: &str, text: &str) -> bool {
+        let Some(mut file) = saved_file(path) else {
+            return false;
+        };
+        let mut buf = [0; 8192];
+        for chunk in text.as_bytes().chunks(buf.len()) {
+            let part = &mut buf[..chunk.len()];
+            if file.read_exact(part).is_err() || part != chunk {
+                return false;
+            }
+        }
+        matches!(file.read(&mut buf[..1]), Ok(0))
+    }
+
+    pub(super) fn saved_text(path: &str) -> Option<String> {
+        let mut text = String::new();
+        saved_file(path)?
+            .take(MAX_MESSAGE as u64 + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        (text.len() <= MAX_MESSAGE).then_some(text)
+    }
+
+    pub(super) fn source(uri: &str) -> String {
+        let path = uri_to_path(uri);
+        if path.starts_with('/') || std::path::Path::new(&path).is_absolute() {
+            path_to_uri(&path)
+        } else {
+            uri.to_owned()
+        }
+    }
+
+    impl Document {
+        /// Keep the published analysis and its import watch intact. A partial
+        /// analysis can list imports, but only a full one can list every use.
+        /// Both lists can change when a project redirects an import.
+        fn for_references(
+            &mut self,
+            uri: &str,
+            fronts: &[&dyn FrontEnd],
+            poll: &mut antt_ide::FilePoll,
+            whole: bool,
+        ) -> Option<&dyn Analysis> {
+            let a = self.analysis.as_deref_mut()?;
+            if (!whole || !a.is_partial()) && a.changed_files_in(poll).is_empty() {
+                return Some(a);
+            }
+            if self
+                .asked
+                .as_mut()
+                .is_none_or(|a| (whole && a.is_partial()) || !a.changed_files_in(poll).is_empty())
+            {
+                let path = uri_to_path(uri);
+                let text = self.index.text();
+                let front = fronts.iter().find(|f| f.handles(&path, text))?;
+                self.asked = Some(analyzed(*front, (&path, text), None, None));
+            }
+            self.asked.as_deref()
+        }
+
+        pub(super) fn synced(&self) -> Result<(), RpcError> {
+            if self.needs_full_text {
+                Err((
+                    CONTENT_MODIFIED,
+                    "send the full document or reopen it".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Server<'_> {
+        pub(super) fn references(&mut self, params: &Value) -> Result<Value, RpcError> {
+            let include = params["context"]["includeDeclaration"]
+                .as_bool()
+                .ok_or_else(|| {
+                    (
+                        INVALID_PARAMS,
+                        "expected a boolean context.includeDeclaration".into(),
+                    )
+                })?;
+            let Some((doc, _)) = self.doc_or_none(params)? else {
+                return Ok(json!([]));
+            };
+            let Some(offset) = Self::offset(doc, &params["position"])? else {
+                return Ok(json!([]));
+            };
+            let here = params["textDocument"]["uri"]
+                .as_str()
+                .expect("open document");
+            let mut poll = antt_ide::FilePoll::default();
+            let doc = self.docs.get_mut(here).expect("open document");
+            let Some(analysis) = doc.for_references(here, self.front_ends, &mut poll, true) else {
+                return Ok(json!([]));
+            };
+            let sites = analysis.definition(offset);
+            let [site] = sites.as_slice() else {
+                return Ok(json!([]));
+            };
+            let declaration = match site {
+                DefSite::ThisFile(span) => Some((source(here), *span)),
+                DefSite::OtherFile { path, span } => Some((path_to_uri(path), *span)),
+                DefSite::BuiltIn { .. } | DefSite::Built { .. } => None,
+            };
+            // Imports read the saved file. An offset from that file cannot identify a
+            // binding in an edited buffer (even when both offsets slice valid text).
+            let local_only = declaration.as_ref().is_some_and(|(target, _)| {
+                match site {
+                    DefSite::OtherFile { path, .. } => self.saved_document(target, path).is_err(),
+                    DefSite::ThisFile(_) => {
+                        // Only inspect a file that an analysis actually imported.
+                        let imported = self
+                            .docs
+                            .iter_mut()
+                            .filter(|(uri, d)| *uri != here && !d.needs_full_text)
+                            .filter_map(|(uri, d)| {
+                                d.for_references(uri, self.front_ends, &mut poll, false)
+                            })
+                            .flat_map(|a| a.other_files())
+                            .find(|p| path_to_uri(p) == *target);
+                        imported.is_none_or(|p| self.saved_document(target, &p).is_err())
+                    }
+                    _ => false,
+                }
+            });
+            let mut locations = BTreeMap::new();
+            let mut opened = false;
+            for (uri, doc) in &mut self.docs {
+                if doc.needs_full_text || (local_only && uri != here) {
+                    continue;
+                }
+                let own = source(uri);
+                let local = declaration
+                    .as_ref()
+                    .filter(|(file, _)| {
+                        file == &own && (!local_only || matches!(site, DefSite::ThisFile(_)))
+                    })
+                    .map(|(_, s)| *s);
+                opened |= local.is_some();
+                // Do not elaborate unrelated buffers just to look up a local variable.
+                if local.is_none()
+                    && uri != here
+                    && let Some((file, _)) = &declaration
+                    && let Some(a) = doc.for_references(uri, self.front_ends, &mut poll, false)
+                    && !a.other_files().iter().any(|p| path_to_uri(p) == *file)
+                {
+                    continue;
+                }
+                let is_target = |candidate: &DefSite| match candidate {
+                    DefSite::ThisFile(span) => local == Some(*span),
+                    DefSite::OtherFile { path, span } => declaration
+                        .as_ref()
+                        .is_some_and(|(file, s)| s == span && *file == path_to_uri(path)),
+                    _ => candidate == site,
+                };
+                let uses = doc
+                    .for_references(uri, self.front_ends, &mut poll, true)
+                    .map_or_else(Vec::new, |a| a.references(&is_target));
+                for span in uses.into_iter().chain(local.filter(|_| include)) {
+                    if let Some(location) = location(uri, &doc.index, span) {
+                        locations.insert((uri.clone(), span), location);
+                    }
+                }
+            }
+            if include
+                && !local_only
+                && !opened
+                && let DefSite::OtherFile { path, span } = site
+                && let Some(text) = saved_text(path)
+            {
+                let uri = path_to_uri(path);
+                if let Some(location) = location(&uri, &LineIndex::new(&text), *span) {
+                    locations.insert((uri, *span), location);
+                }
+            }
+            Ok(Value::Array(locations.into_values().collect()))
+        }
+
+        pub(super) fn completion(&mut self, params: &Value) -> Result<Value, RpcError> {
+            let Some((_, analysis, offset)) = self.doc_at(params, false)? else {
+                return Ok(json!([]));
+            };
+            let items =
+                analysis
+                    .completions(offset)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, kind))| {
+                        // CompletionItemKind. Keep the front end's scope order when clients sort.
+                        let kind = match kind {
+                            TokenKind::Definition | TokenKind::OperatorPart => 3,
+                            TokenKind::Constructor => 4,
+                            TokenKind::Field | TokenKind::Projection => 5,
+                            TokenKind::Module => 9,
+                            TokenKind::DataType => 13,
+                            TokenKind::Keyword => 14,
+                            TokenKind::Record => 22,
+                            _ => 6,
+                        };
+                        json!({"label":name, "kind":kind, "sortText":format!("{i:010}")})
+                    });
+            Ok(Value::Array(items.collect()))
+        }
+
+        pub(super) fn hover(&mut self, params: &Value) -> Result<Value, RpcError> {
+            let plain = self.plain_hover;
+            let Some((doc, analysis, offset)) = self.doc_at(params, false)? else {
+                return Ok(Value::Null);
+            };
+            let Some(h) = analysis.hover(offset) else {
+                return Ok(Value::Null);
+            };
+            let (start, end) = (h.span.start as usize, h.span.end as usize);
+            if doc.index.text().get(start..end).is_none() {
+                return Ok(Value::Null);
+            }
+            Ok(json!({"contents": contents(&h, plain), "range":doc.index.range_json(start,end)}))
+        }
+
+        pub(super) fn inlay_hints(&self, params: &Value) -> Result<Value, RpcError> {
+            let Some((doc, analysis)) = self.doc_or_none(params)? else {
+                return Ok(json!([]));
+            };
+            let index = &doc.index;
+            let range = &params["range"];
+            let (Some(from), Some(to)) = (
+                Self::offset(doc, &range["start"])?,
+                Self::offset(doc, &range["end"])?,
+            ) else {
+                return Err((INVALID_PARAMS, "expected a valid text range".into()));
+            };
+            if from > to {
+                return Err((INVALID_PARAMS, "range ends before it starts".into()));
+            }
+            let mut hints = BTreeMap::new();
+            for (span, label) in analysis.goal_hints(Span {
+                start: from,
+                end: to,
+            }) {
+                let end = span.end;
+                if end <= from
+                    || end > to
+                    || span.is_empty()
+                    || index
+                        .text()
+                        .get(span.start as usize..end as usize)
+                        .is_none()
+                {
+                    continue;
+                }
+                let Some(h) = analysis.hover(span.start).filter(|h| h.span == span) else {
+                    continue;
+                };
+                hints.insert(
+                    span,
+                    json!({"position":index.position_json(end as usize), "kind":1,
+                "label":label,"paddingLeft":true,"tooltip":contents(&h,self.plain_hover)}),
+                );
+            }
+            Ok(Value::Array(hints.into_values().collect()))
+        }
+    }
+
+    pub(super) fn location(uri: &str, index: &LineIndex<'_>, span: Span) -> Option<Value> {
+        let (start, end) = (span.start as usize, span.end as usize);
+        index.text().get(start..end)?;
+        Some(json!({"uri":uri,"range":index.range_json(start,end)}))
+    }
+
+    fn contents(hover: &Hover, plain: bool) -> Value {
+        let block = |text: &str| {
+            if plain {
+                return text.to_owned();
+            }
+            // Names and comments can themselves contain runs of backticks.
+            let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(3.max(longest + 1));
+            format!("{fence}antt\n{text}\n{fence}")
+        };
+        let (declared, instantiated) = hover.shown();
+        let mut sections = Vec::new();
+        if !declared.is_empty() {
+            sections.push(block(&declared))
+        }
+        if let Some(inst) = instantiated.filter(|s| !s.is_empty() && *s != declared) {
+            sections.push(format!("at this use:\n{}", block(&inst)));
+        }
+        if let Some(cx) = hover.context.as_deref().filter(|s| !s.is_empty()) {
+            sections.push(format!("context:\n{}", block(cx)));
+        }
+        if let Some(doc) = &hover.doc {
+            sections.push(doc.clone())
+        }
+        let kind = if plain { "plaintext" } else { "markdown" };
+        json!({"kind":kind,"value":sections.join("\n\n")})
     }
 }

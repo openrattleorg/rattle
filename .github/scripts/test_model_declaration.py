@@ -23,6 +23,13 @@ class Declarations(unittest.TestCase):
                      "OpenCode (beam-contributor)", "OpenCode Go (beam contributor)"):
             self.assertIsNone(M.declaration_problem(good), good)
 
+    def test_the_same_tool_written_twice_is_one_declaration(self):
+        for good in ("OpenCode (OpenCode (DeepSeek V4.1 Flash 1214))", "Claude Code (claude code (claude-opus-5-5))"):
+            self.assertIsNone(M.declaration_problem(good), good)
+        for bad in ("OpenCode (Cursor (gpt-5.2))", "OpenCode (OpenCode (deepseek))", "OpenCode (OpenCode)",
+                    "OpenCode (OpenCode (OpenCode (gpt-5.2)))"):
+            self.assertIsNotNone(M.declaration_problem(bad), bad)
+
     def test_a_bare_tool_or_a_bare_model_fails(self):
         for bad in ("Antigravity", "anti gravity", "Claude", "Claude Opus 5.5", "ChatGPT", "an LLM",
                     "Antigravity (gemini)", "Cursor (auto)", "Claude Code (opus)", "Antigravity (4.0)",
@@ -41,8 +48,16 @@ class Body(unittest.TestCase):
         self.assertEqual(M.body_problems(TICKED.format("Claude Code (claude-opus-5-5)")), [])
         self.assertEqual(M.body_problems(TICKED.format("Claude Code (claude-opus-5-5), Antigravity (gemini-4-neon)")), [])
         self.assertTrue(M.body_problems(TICKED.format("Antigravity")))
+        self.assertTrue(M.body_problems(TICKED.format("Claude Code (claude-opus-5-5) with Antigravity")))
         self.assertTrue(M.body_problems(TICKED.format("Claude Code (claude-opus-5-5) and Antigravity")))
         self.assertTrue(M.body_problems(TICKED.format("<!-- e.g. Claude Opus 5.5 -->")))
+
+
+    def test_what_it_did_may_follow_without_the_words_between(self):
+        line = "- [x] An LLM helped. Model(s): {} wrote the text, read the code and ran the checks. Each commit says so.\n"
+        self.assertEqual(M.body_problems(line.format("ChatGPT Dot (gpt-6.2-sol)")), [])
+        self.assertTrue(M.body_problems(line.format("ChatGPT Dot (gpt)")))
+        self.assertTrue(M.body_problems(line.format("ChatGPT")))
 
 
 class Commits(unittest.TestCase):

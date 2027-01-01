@@ -294,7 +294,11 @@ class Pin(unittest.TestCase):
         self.assertEqual(text.count(f"    name: {R.load()['built_twice']}\n"), 1)
         job = text.split("\n  pin:\n")[1]
         self.assertIn("    needs: [same, programs]\n", job)
-        self.assertIn("    if: github.ref == 'refs/heads/main' && github.repository == 'openrattleorg/rattle'\n", job)
+        conditions = re.findall(r'(?m)^    if: "?(.*?)"?$', job.split("\n    steps:\n")[0])
+        self.assertEqual([sorted(it.split(" && ")) for it in conditions], [sorted([
+            # Without `!cancelled()` the job never runs: each build skips `last` or `second`, which are before `programs`.
+            "!cancelled()", "needs.same.result == 'success'", "needs.programs.result == 'success'",
+            "github.ref == 'refs/heads/main'", "github.repository == 'openrattleorg/rattle'"])])
         self.assertIn('        run: python3 -B .github/scripts/rattle_compiler.py offer "$RUN"\n', job)
         # Only this job may write, and what it writes is one branch and its pull request.
         self.assertEqual(re.findall(r"^ +(\w[\w-]*): write", text, re.M), ["contents", "pull-requests", "actions"])

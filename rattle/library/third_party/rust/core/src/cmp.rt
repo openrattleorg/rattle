@@ -17,6 +17,7 @@ mod extremes;
 mod pointers;
 mod unique;
 
+ghost { from native.List use get_elem? };
 use crate::hash::{Hash, Hasher};
 use crate::marker::{Model, Unconditional};
 pub use extremes::{max_by, max_by_key, min_by, min_by_key};
@@ -392,6 +393,11 @@ impl<A: Ord> Ord for &A {
 #[inline(always)]
 pub(crate) fn are_equal<A: PartialEq>(left: &[A], right: &[A]) -> bool
     ensures { result ≡ specs.cmp.list_eq A-PartialEq.eq left.now right.now }
+    total_if {
+        length left.now ≡ length right.now →
+        (i : ℕ) (x y : A) → get_elem? left.now i ≡ Some x → get_elem? right.now i ≡ Some y →
+        A-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y })
+    }
 {
     if let Ok(answer) = A::eq_in_bulk(left, right) {
         return answer;
@@ -451,13 +457,37 @@ fn order<A: Ord>(left: &[A], right: &[A]) -> Ordering
 }
 
 impl<A: PartialEq> PartialEq for &[A] {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(&self, other: &Self) -> bool
+        total_if {
+            length self.now.now ≡ length other.now.now →
+            (i : ℕ) (x y : A) → get_elem? self.now.now i ≡ Some x → get_elem? other.now.now i ≡ Some y →
+            A-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y })
+        }
+        spec defaults {
+            record {
+                ends = λ bounds _ _ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y });
+                panics = λ cause. cause;
+            }
+        }
+    {
         are_equal::<A>(self, other)
     }
 }
 
 impl<A: PartialEq, const N: usize> PartialEq for [A; N] {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(&self, other: &Self) -> bool
+        total_if {
+            length self.now ≡ length other.now →
+            (i : ℕ) (x y : A) → get_elem? self.now i ≡ Some x → get_elem? other.now i ≡ Some y →
+            A-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y })
+        }
+        spec defaults {
+            record {
+                ends = λ bounds _ _ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y });
+                panics = λ cause. cause;
+            }
+        }
+    {
         are_equal::<A>(self, other)
     }
 }

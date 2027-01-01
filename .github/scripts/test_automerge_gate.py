@@ -153,6 +153,9 @@ class Gate(Judging):
         self.assertEqual(self.judge({"docs/x.md": "# X\n", "rattle/examples/three.rt": "fn main() {}\n"}),
                          ("auto", []))
 
+    def test_the_landing_workflow_needs_the_gate(self):
+        self.assertTrue(G.untested([{"path": ".github/workflows/landing.yml"}], []))
+
     def test_deleting_an_open_file_merges(self):
         self.assertEqual(self.judge({"rattle/examples/hello.rt": None}), ("auto", []))
 
@@ -281,9 +284,15 @@ class Gate(Judging):
 
     def test_advisory_checks_do_not_gate(self):
         extra = [{"name": n, "status": s, "conclusion": c, "app": "github-actions"}
-                 for n, s, c in (("release build (Windows arm64)", "completed", "failure"),
-                                 ("devloop --landing (Linux x86-64)", "in_progress", None))]
+                 for n, s, c in (("release build (Windows arm64)", "completed", "failure"),)]
         self.assertEqual(self.judge({"docs/a.md": "a\n"}, checks=GOOD_CHECKS + extra), ("auto", []))
+
+    def test_the_landing_check_is_not_advisory(self):
+        running = GOOD_CHECKS[:2] + [{"name": G.LANDING, "status": "in_progress", "conclusion": None,
+                                      "app": "github-actions"}]
+        self.assertEqual(self.judge({"docs/a.md": "a\n"}, checks=running), ("auto", []))
+        self.assertEqual(self.judge({"antt/crates/antt-lsp/src/lib.rs": "pub fn h() {}\n"}, checks=running),
+                         ("hold", ["ci", "untested"]))
 
     def test_non_ascii_in_prose_is_fine(self):
         self.assertEqual(self.judge({"docs/a.md": "caf\u00e9 \u2192 \u2200x\n"}), ("auto", []))
@@ -683,6 +692,16 @@ class Owners(unittest.TestCase):
         with self.assertRaises(T.BadPattern):
             T.patterns("/antt/kernels/ @o\n* @o\n")
 
+    def test_gate_and_trusted_base_share_one_owners_function(self):
+        self.assertIs(G.owner_rules, T.owner_rules)
+        self.assertIs(G.owners, T.owners_of)
+        co = "/docs/\n"
+        rules = G.owner_rules(co)
+        self.assertEqual(G.owners("other/file.txt", rules), (G.OWNER_ALONE,))
+        self.assertEqual(list(G.owners("other/file.txt", rules)), T.owners("other/file.txt", co))
+        self.assertEqual(G.owners("docs/guide.md", rules), ())
+        self.assertEqual(list(G.owners("docs/guide.md", rules)), T.owners("docs/guide.md", co))
+
 
 class Policy(unittest.TestCase):
     def test_bad_values_are_refused(self):
@@ -818,9 +837,11 @@ class MainRed(unittest.TestCase):
         self.assertEqual(G.verdict(self.TIMED_OUT), "red")
 
     def test_an_advisory_job_never_makes_main_red(self):
-        jobs = [{"name": "ci-ok", "conclusion": "success"}, {"name": G.LANDING, "conclusion": "failure"}]
+        jobs = [{"name": "ci-ok", "conclusion": "success"}, {"name": "release build (Windows arm64)",
+                                                              "conclusion": "failure"}]
         self.assertEqual(G.verdict(jobs), "green")
-        self.assertIsNone(G.verdict(self.NO_MAC + [{"name": G.LANDING, "conclusion": "failure"}]))
+        self.assertIsNone(G.verdict(self.NO_MAC + [{"name": "release build (Windows arm64)",
+                                                    "conclusion": "failure"}]))
 
     def test_a_failed_ci_ok_nothing_explains_is_red(self):
         self.assertEqual(G.verdict([{"name": "ci-ok", "conclusion": "failure"}]), "red")

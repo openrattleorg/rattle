@@ -739,7 +739,12 @@ impl ClientConnection {
     /// Up to `max` bytes of application data that have come.
     pub fn read(&mut self, max: usize) -> Vec<u8> {
         let n = max.min(self.queue.len());
-        self.queue.drain(..n).collect()
+        // Copied a slice at a time: draining into a Vec goes byte by byte, about 20 us for a whole record.
+        let (front, back) = self.queue.as_slices();
+        let first = n.min(front.len());
+        let data = [&front[..first], &back[..n - first]].concat();
+        self.queue.drain(..n);
+        data
     }
 
     /// Sends application data; takes what fits (see `ServerConnection::write`), none before `Connected`.

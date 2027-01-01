@@ -7,10 +7,11 @@
 //! Never absorbs: reading an event, which is `event`'s.
 
 use crate::event::{invoke, BadEvent};
+use crate::typed::{call, HandlerError};
 use client::request::Request;
 use client::Options;
 use http::router::Router;
-use json::Value;
+use json::{Value, Wire};
 use server::Handler;
 use std::time::Duration;
 
@@ -41,13 +42,44 @@ impl From<client::Error> for Error {
 /// Serves `router` as a Lambda function, at the runtime API that
 /// `AWS_LAMBDA_RUNTIME_API` names, until the runtime API fails.
 pub fn run(router: &Router<Handler>) -> Result<(), Error> {
-    let api = std::env::var("AWS_LAMBDA_RUNTIME_API").map_err(|_| Error::BadApi)?;
-    serve(&api, router, None).map(drop)
+    serve(&address()?, router, None).map(drop)
 }
 
 /// Serves `router` at the runtime API at `api` (`host:port`), for at most
 /// `limit` events, and says how many it took.
 pub fn serve(api: &str, router: &Router<Handler>, limit: Option<usize>) -> Result<usize, Error> {
+    answer_each(api, limit, |event| invoke(event, router).map_err(|bad| bad_event(&bad)))
+}
+
+/// Runs `handler` as a Lambda function, with no router: the event itself is
+/// its input as JSON, and its output is the answer. An event that does not
+/// read as an `I`, or an `Err`, is reported on the invocation's `error` path.
+/// It runs until the runtime API fails.
+///
+/// A number in the output that is not finite is written as `null`, as
+/// `json::encode` does everywhere. A panic ends the process, so return `Err`.
+pub fn run_json<I: Wire, O: Wire>(handler: impl Fn(I) -> Result<O, HandlerError>) -> Result<(), Error> {
+    serve_json(&address()?, handler, None).map(drop)
+}
+
+/// `run_json` at the runtime API at `api` (`host:port`), for at most `limit`
+/// events. Says how many it took.
+pub fn serve_json<I: Wire, O: Wire>(
+    api: &str,
+    handler: impl Fn(I) -> Result<O, HandlerError>,
+    limit: Option<usize>,
+) -> Result<usize, Error> {
+    answer_each(api, limit, |event| call(event, &handler))
+}
+
+/// The runtime API's address, as Lambda names it.
+fn address() -> Result<String, Error> {
+    std::env::var("AWS_LAMBDA_RUNTIME_API").map_err(|_| Error::BadApi)
+}
+
+/// The loop. `answer` turns an event into the text for the `response` path, or
+/// into the text for the `error` path.
+fn answer_each(api: &str, limit: Option<usize>, answer: impl Fn(&str) -> Result<String, String>) -> Result<usize, Error> {
     if api.is_empty() || !api.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {
         return Err(Error::BadApi);
     }
@@ -63,10 +95,10 @@ pub fn serve(api: &str, router: &Router<Handler>, limit: Option<usize>) -> Resul
         // The id goes into the path we post to: one that could change the
         // path gets nothing posted, and the runtime times the event out.
         let Some(id) = next.header("Lambda-Runtime-Aws-Request-Id").filter(|id| is_id(id)) else { continue };
-        let answer = std::str::from_utf8(&next.body).map_err(|_| BadEvent::NotJson).and_then(|event| invoke(event, router));
-        let (path, body) = match answer {
+        let event = std::str::from_utf8(&next.body).map_err(|_| bad_event(&BadEvent::NotJson));
+        let (path, body) = match event.and_then(&answer) {
             Ok(answer) => ("response", answer),
-            Err(bad) => ("error", failure(&bad)),
+            Err(error) => ("error", error),
         };
         let post = Request::new("POST", &format!("{base}/{id}/{path}"))?.header("Content-Type", "application/json")?.body(body.as_bytes());
         let posted = client::send(&post, &Options::default())?;
@@ -83,10 +115,15 @@ fn is_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// A bad event, as text for the `error` path.
+fn bad_event(bad: &BadEvent) -> String {
+    failure("BadEvent", &format!("{bad:?}"))
+}
+
 /// What the runtime API's `error` path takes.
-fn failure(bad: &BadEvent) -> String {
+pub(crate) fn failure(kind: &str, message: &str) -> String {
     json::encode(&Value::Object(vec![
-        ("errorMessage".into(), Value::String(format!("{bad:?}"))),
-        ("errorType".into(), Value::String("BadEvent".into())),
+        ("errorMessage".into(), Value::String(message.into())),
+        ("errorType".into(), Value::String(kind.into())),
     ].into()))
 }

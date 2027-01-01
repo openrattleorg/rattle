@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+
+//! A second window, isolated page state and assets, work, geometry and appearance.
+
+use super::node;
+use std::cell::Cell;
+use ui::element::Element;
+use ui_desktop::{Config, Window, WindowEvent, environment, open, quit, task, this};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+use ui_state::window::ColorScheme;
+
+/// The page that both windows show.
+struct Check;
+
+/// What one window's page knows and has seen.
+struct State {
+    role: &'static str,
+    load: u32,
+    opener: Option<Window>,
+    wayland: bool,
+    /// It closes itself, the only window, before it asks for another.
+    replaced: bool,
+    work: Option<task::Task<u32>>,
+    wants_geometry: bool,
+    resized: bool,
+    moved: bool,
+    wants_scheme: Option<ColorScheme>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        println!("{} {} dropped", self.role, self.load);
+    }
+}
+
+/// A page's state before its first event.
+fn state(role: &'static str, load: u32, opener: Option<Window>, wayland: bool) -> State {
+    State {
+        role, load, opener, wayland, replaced: false, work: None, wants_geometry: false, resized: false, moved: false,
+        wants_scheme: None,
+    }
+}
+
+/// Opens the second window, which may close together with its parent.
+fn child(parent: Window, wayland: bool, closes_with_parent: bool) {
+    let config = Config::new("Linux child loading").size(320.0, 220.0).min_size(240.0, 160.0)
+        .position(510.0, 70.0).child(closes_with_parent).head(HEAD).asset("/role", "text/plain", b"child");
+    let load = Cell::new(0);
+    let window = open::<Check>(&config, move || {
+        load.set(load.get() + 1);
+        state("child", load.get(), Some(parent), wayland)
+    }).unwrap();
+    window.set_color_scheme(Some(ColorScheme::Dark));
+}
+
+impl App for Check {
+    type State = State;
+    type Msg = ();
+
+    fn update(_: &mut State, _: (), _: &mut Outbox<()>) {}
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+
+    fn on_event(state: &mut State, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let window = this().unwrap();
+        match (name, event) {
+            ("ready", _) => {
+                let scheme = environment().unwrap().color_scheme;
+                if state.role == "child" {
+                    assert_eq!(scheme, ColorScheme::Dark);
+                } else {
+                    assert_eq!(scheme, ColorScheme::Light);
+                }
+                println!("{} {} ready {scheme:?}", state.role, state.load);
+                window.set_title(&format!("Linux {} ready {}", state.role, state.load));
+                if state.replaced {
+                    window.close();
+                }
+                if state.wayland {
+                    if state.role == "parent" { child(window, true, !state.replaced); } else { quit(); }
+                }
+            }
+            ("open", _) => child(window, false, true),
+            ("work", _) => {
+                window.set_title("Linux parent waiting for worker");
+                state.work = Some(task::start("fixture-work", || {
+                    let mut input = String::new();
+                    std::io::stdin().read_line(&mut input).unwrap();
+                    assert_eq!(input, "finish\n");
+                    42
+                }).unwrap());
+            }
+            ("done", _) => {
+                let work = state.work.take().unwrap();
+                assert_eq!(work.take(), Some(Ok(42)));
+                println!("parent work 42");
+                window.set_title("Linux parent work");
+            }
+            ("resize", _) => {
+                state.wants_geometry = true;
+                window.set_size(420.0, 300.0);
+                window.set_position(75.0, 80.0);
+            }
+            ("geometry", _) => {
+                match WindowEvent::read(&event) {
+                    Some(WindowEvent::Resized { width, height }) => {
+                        state.resized |= (width, height) == (420.0, 300.0);
+                    }
+                    Some(WindowEvent::Moved { x, y }) => {
+                        assert!(!state.wayland);
+                        state.moved |= (x, y) == (75.0, 80.0);
+                    }
+                    _ => {}
+                }
+                if state.wants_geometry && state.resized && state.moved {
+                    state.wants_geometry = false;
+                    println!("parent geometry 420 300 at 75 80");
+                    window.set_title("Linux parent geometry");
+                }
+            }
+            ("theme", _) => {
+                let dark = environment().unwrap().color_scheme == ColorScheme::Dark;
+                state.wants_scheme = Some(if dark { ColorScheme::Light } else { ColorScheme::Dark });
+                window.set_color_scheme(if dark { None } else { Some(ColorScheme::Dark) });
+            }
+            ("appearance", _) => {
+                let scheme = environment().unwrap().color_scheme;
+                if state.wants_scheme == Some(scheme) {
+                    state.wants_scheme = None;
+                    println!("parent changed to {scheme:?}");
+                    window.set_title(&format!("Linux parent {scheme:?}"));
+                }
+            }
+            ("focus", _) => state.opener.unwrap().focus(),
+            ("entry-focus", Event::Focus(_)) => window.set_title("Linux child entry focused"),
+            ("type", Event::Input { value: "cat" }) => {
+                println!("child typed cat");
+                window.set_title("Linux child typed");
+            }
+            ("submit", Event::Submit) => println!("child submitted"),
+            ("closed", _) => {
+                assert!(matches!(WindowEvent::read(&event), Some(WindowEvent::Closed { .. })));
+                println!("parent heard closed");
+                window.set_title("Linux parent heard closed");
+            }
+            ("quit", _) => quit(),
+            _ => {}
+        }
+    }
+
+    fn view(state: &State) -> Element {
+        let control = |id: &str, label: &str| {
+            node("button", &[("id", id), ("data-on-click", id)], vec![Element::text(label)])
+        };
+        let children = if state.role == "parent" {
+            vec![
+                control("open", "Open"), control("work", "Work"), control("resize", "Resize"),
+                control("quit", "Quit"), control("theme", "Change color scheme"),
+            ]
+        } else {
+            vec![
+                node("form", &[("method", "get"), ("action", "/"), ("data-on-submit", "submit")], vec![
+                    node("input", &[
+                        ("id", "entry"), ("name", "word"), ("data-on-input", "type"), ("data-on-focusin", "entry-focus"),
+                    ], vec![]),
+                    node("button", &[("id", "submit")], vec![Element::text("Submit")]),
+                ]),
+                node("button", &[("id", "reload"), ("type", "button")], vec![Element::text("Reload")]),
+                control("focus", "Focus parent"),
+            ]
+        };
+        node("main", &[
+            ("data-role", state.role), ("data-load", &state.load.to_string()),
+            ("data-on-fixture-ready", "ready"), ("data-on-fixture-work", "done"),
+            ("data-on-window-resize", "geometry"), ("data-on-window-move", "geometry"),
+            ("data-on-window-change", "appearance"),
+            ("data-on-window-closed", "closed"),
+        ], children)
+    }
+}
+
+const HEAD: &str = r##"
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  body.animating { animation: repaint .2s linear infinite alternate; }
+  @keyframes repaint { from { background: #fff2dd; } to { background: #ddeeff; } }
+  button, input { position: absolute; left: 10px; width: 180px; height: 24px; box-sizing: border-box; }
+  #open, #entry { top: 10px; } #work, #submit { top: 45px; }
+  #resize, #reload { top: 80px; } #quit, #focus { top: 115px; } #theme { top: 150px; }
+</style>
+<script>
+addEventListener("DOMContentLoaded", async () => {
+    const state = document.querySelector("main").dataset;
+    const reply = await fetch("/role");
+    if (!reply.ok || await reply.text() !== state.role) return;
+    if (state.role === "child") {
+        if (getComputedStyle(document.documentElement).colorScheme !== "dark") return;
+        if (state.load !== "1" && location.search !== "?word=cat") return;
+        document.querySelector("#reload").addEventListener("click", () => location.reload());
+    }
+    if (state.role === "parent") {
+        await new Promise(resolve => {
+            document.body.addEventListener("animationstart", resolve, {once: true});
+            document.body.classList.add("animating");
+        });
+    }
+    globalThis.__app("fixture-ready", {}, false);
+}, {once: true});
+</script>
+"##;
+
+/// Runs the check of several windows until the program ends.
+pub(crate) fn run(wayland: bool, replaced: bool) {
+    let config = Config::new("Linux parent loading").size(340.0, 240.0).head(HEAD)
+        .asset("/role", "text/plain", b"parent");
+    ui_desktop::run::<Check>(&config, move || {
+        let mut state = state("parent", 1, None, wayland);
+        state.replaced = replaced;
+        state
+    }).unwrap();
+    println!("windows returned");
+}

@@ -7,6 +7,7 @@ in `test.sh`, uses no other crate, and has no dependency.
 
 | Module | What | Notes |
 |---|---|---|
+| `path` (macOS and Windows) | `of_file(file) -> Option<PathBuf>` | The current path of an open file from `F_GETPATH` or `GetFinalPathNameByHandleW`. It can change again immediately. |
 | `prng` (Windows only) | `process_prng(buf) -> bool` | `ProcessPrng` of `bcryptprimitives.dll`: one call fills the whole buffer; `true` unless the system says 0. An empty buffer is `true` with no call. Windows 8 or later, by the page |
 | `browser` (Windows only) | `open_https(address) -> bool` | Opens an HTTPS URL through `ShellExecuteW` on a worker that can enter a COM single-threaded apartment. The launcher loads `shell32.dll` and `ole32.dll` when called. The webview uses the same launcher and loads its webview libraries when needed |
 | `loopback` (Windows only) | `listen_exclusive(address) -> io::Result<TcpListener>` | A TCP listener on IPv4 or IPv6 loopback with `SO_EXCLUSIVEADDRUSE` set before binding |

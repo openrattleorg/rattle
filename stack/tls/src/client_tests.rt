@@ -606,6 +606,26 @@ mod tests {
     }
 
     #[test]
+    fn data_read_in_pieces_while_more_comes_is_given_in_order_on_both_ends() {
+        let mut c = client();
+        let mut s = ServerConnection::new(server_config(), Box::new(Scripted::new(40)));
+        pump(&mut c, &mut s, 1 << 20);
+        let (mut sent, mut got_up, mut got_down) = (Vec::new(), Vec::new(), Vec::new());
+        // Most rounds take less than they bring, every fiftieth takes all, and the queue wraps its buffer many times.
+        for round in 0..200u32 {
+            let data: Vec<u8> = (0..1000 + round % 7).map(|i| (round * 31 + i) as u8).collect();
+            assert_eq!(c.write(&data), Ok(data.len()));
+            assert_eq!(s.write(&data), Ok(data.len()));
+            sent.extend(data);
+            pump(&mut c, &mut s, 1 << 20);
+            let max = if round % 50 == 49 { 1 << 20 } else { 900 };
+            got_up.extend(s.read(max));
+            got_down.extend(c.read(max));
+        }
+        assert_eq!((&got_up, &got_down), (&sent, &sent));
+    }
+
+    #[test]
     fn a_hello_without_a_share_gets_a_retry_request_from_the_server_and_the_second_hello_finishes() {
         let mut config = harness::config(pinned());
         config.ask_for_retry = true;

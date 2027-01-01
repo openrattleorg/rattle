@@ -7,7 +7,7 @@ from Prim.Native.Nat use ℕ
 from Rattle.assembly_theory.specs.Translation use
     to_mem, to_reg, to_rm, to_shift, to_size, to_width, to_xm
 from Rattle.x64.specs.Floats use across, ints_to, to_ints, to_whole
-from Rattle.x64.specs.Operand use addr, byte, gpr, lanes, lz, rm, sl, sw, sz, xm
+from Rattle.x64.specs.Operand use addr, byte, gpr, lanes, lz, rm, sl, su, sw, sz, xm
 from Rattle.x64.specs.Packed use lane_shift, sign
 use RattleAssembly.Floats as F
 from RattleAssembly.Forms use place_of
@@ -22,7 +22,7 @@ from X86.Base.Bits use ofNat
 use X86.Base.Size as Z
 from X86.State.Mxcsr use RoundMode
 from X86.State.Regs use KReg, VReg
-from X86.Syntax.General use BitOps, Direction, FlagEffect, Move, Sign
+from X86.Syntax.General use BitOps, Direction, FlagEffect, Move, ShiftOp, Sign
 from X86.Syntax.Instr use Instr
 use X86.Syntax.Operand as O
 use X86.Syntax.Simd as S
@@ -248,6 +248,12 @@ on_blocks (V.pack is_signed size8) to a b =
 on_blocks (V.pack is_signed _) to a b =
     S.SimdShuffle.pack (sign is_signed) S.PackSize.dw (O.OrMmx.vec (two to a (source b)))
 
+abbrev pub turning : (is_left : Bool) → ShiftOp
+turning is_left = cond is_left ShiftOp.rol ShiftOp.ror
+
+abbrev pub toward : (is_left : Bool) → Direction
+toward is_left = cond is_left Direction.left Direction.right
+
 abbrev pub wide_instr : W.Wide → Instr
 wide_instr (W.copy to (V.vreg from)) =
     Instr.simdMove
@@ -283,6 +289,22 @@ wide_instr (W.look_up size to indices table) = permuting size to indices table S
 wide_instr (W.look_up_in_two size to indices high) =
     permuting size to indices high S.VpermOp.vpermt2
 wide_instr (W.look_up_in_place size to low high) = permuting size to low high S.VpermOp.vpermi2
+wide_instr (W.rotate is_left w to from count) = Instr.simdInt (
+    S.SimdInt.shiftImm (turning is_left) (su (to_size w))
+      (S.Shifted.evex O.Length.v512 O.Masking.none (zmm to) (O.VecSource.reg (zmm from)))
+      (byte count))
+wide_instr (W.rotate_by is_left w to a b) = Instr.simdInt (
+    S.SimdInt.binary (S.PackedOp.shiftv (turning is_left)) (of_size (size_of w))
+      (O.OrMmx.vec (two to a (source b))))
+wide_instr (W.funnel_shift is_left w to a b count) =
+    Instr.simdInt (
+      S.SimdInt.doubleShiftImm (toward is_left) (su (to_size w)) (two to a (source b)) (byte count))
+wide_instr (W.funnel_shift_by is_left w to a b) =
+    Instr.simdInt (S.SimdInt.doubleShift (toward is_left) (su (to_size w)) (two to a (source b)))
+wide_instr (W.add_product_52 is_high to a b) =
+    Instr.simdInt (S.SimdInt.vpmadd52 (cond is_high O.Half.high O.Half.low) (two to a (source b)))
+wide_instr (W.pick_bytes to a b) =
+    Instr.simdShuffle (S.SimdShuffle.vpmultishiftqb (two to a (source b)))
 wide_instr (W.count_bits o w to from) =
     Instr.simdInt
       (S.SimdInt.unary (count_op o) (of_size (size_of w)) (O.OrMmx.vec (one to (source from))))

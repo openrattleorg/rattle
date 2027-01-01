@@ -9,6 +9,17 @@ fn page(root: &Element, width: usize) -> Page {
     layout(root, width, &Look { drafts: &Drafts::new(), focus: None, caret: 0, scrolls: &std::collections::BTreeMap::new(), reveal: false })
 }
 
+/// Whether a page takes about as long as a similar one, whatever the speed of
+/// the machine. Of three tries one may be good, for a machine with other work.
+fn as_fast_as(like: &Element, root: &Element, width: usize) -> bool {
+    let time = |root: &Element| {
+        let started = std::time::Instant::now();
+        page(root, width);
+        started.elapsed()
+    };
+    (0..3).any(|_| time(root) < 20 * time(like))
+}
+
 fn text(root: &Element, width: usize) -> String {
     Frame { rows: page(root, width).rows, cursor: None }.text()
 }
@@ -212,4 +223,16 @@ fn deeply_nested_flex_rows_finish_in_linear_time() {
     }
     let rows = page(&node, 80).rows;
     assert!(!rows.is_empty());
+}
+
+#[test]
+fn columns_past_the_page_cost_nothing_for_each_line() {
+    let row = |more: usize| {
+        let mut parts = vec![el("pre", &[], vec![t(&"x\n".repeat(5000))])];
+        parts.extend((0..more).map(|_| el("span", &[], vec![t("y")])));
+        el("div", &[("style", "display: flex")], parts)
+    };
+    let (few, many) = (row(80), row(5000));
+    assert!(page(&many, 80).rows.iter().all(|row| row.len() <= 80));
+    assert!(as_fast_as(&few, &many, 80));
 }

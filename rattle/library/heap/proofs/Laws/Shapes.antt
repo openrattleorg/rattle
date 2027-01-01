@@ -6,7 +6,7 @@ mod Shapes {𝓁} where
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌≤◌
 use Rattle.heap.mir
 from Rattle.heap.specs.Layout use HasTypes, Padding, PageType, SegmentType
-from Rattle.heap.specs.Lent use LentType, RunType
+from Rattle.heap.specs.Lent use LentType, RunType, RunsType
 from Rattle.heap.specs.Queue {𝓁} use Link
 from Rattle.heap.specs.Recent use RecentType
 from Rattle.heap.specs.Sizes use header, segment_size
@@ -39,7 +39,10 @@ abbrev ordered : List (List ℕ) → Repr
 ordered orders = record default_repr { orders = orders }
 
 abbrev local_order : List (List ℕ)
-local_order = [ [ 9, 0, 5, 1, 2, 3, 4, 6, 7, 8 ] ]
+local_order = [ [ 0, 5, 1, 2, 3, 4, 6, 7, 8, 9 ] ]
+
+abbrev runs_order : List (List ℕ)
+runs_order = [ [ 1, 0 ] ]
 
 abbrev lent_order : List (List ℕ)
 lent_order = [ [ 6, 7, 0, 1, 2, 3, 4, 5, 8, 9, 10 ] ]
@@ -75,7 +78,7 @@ mod _ ⦃D : Declarations⦄ where
 
   abbrev local_fields : List Concrete
   local_fields = [ array_of raw_pointer_type 98, raw_pointer_type, raw_pointer_type,
-      raw_pointer_type, usize_type, RecentType, usize_type, usize_type, LentType, RunType ]
+      raw_pointer_type, usize_type, RecentType, usize_type, usize_type, LentType, RunsType ]
 
   abbrev lent_fields : List Concrete
   lent_fields = [ raw_pointer_type, usize_type, usize_type, usize_type, usize_type,
@@ -84,6 +87,9 @@ mod _ ⦃D : Declarations⦄ where
 
   abbrev run_fields : List Concrete
   run_fields = [ raw_pointer_type, usize_type, raw_pointer_type, raw_pointer_type ]
+
+  abbrev runs_fields : List Concrete
+  runs_fields = [ usize_type, array_of RunType 32 ]
 
   abbrev recent_fields : List Concrete
   recent_fields = [ array_of raw_pointer_type 65, array_of usize_type 65 ]
@@ -184,11 +190,17 @@ mod _ ⦃D : Declarations⦄ where
     abbrev run_layouts : List Layout
     run_layouts = [ pointer, usize, pointer, pointer ]
 
+    abbrev slots_shape : Shape
+    slots_shape = array_shape (aggregate_layout D.target RunType (struct_shape run_layouts)) 32
+
+    abbrev runs_layouts : List Layout
+    runs_layouts = [ usize, aggregate_layout D.target (array_of RunType 32) slots_shape ]
+
     abbrev local_layouts : List Layout
     local_layouts = [ aggregate_layout D.target (array_of raw_pointer_type 98) heads_shape, pointer,
         pointer, pointer, usize, aggregate_layout D.target RecentType (struct_shape recent_layouts),
         usize, usize, aggregate_layout D.target LentType (shape_in lent_order lent_layouts),
-        aggregate_layout D.target RunType (struct_shape run_layouts) ]
+        aggregate_layout D.target RunsType (shape_in runs_order runs_layouts) ]
 
     abbrev Checks : Type 0
     Checks =
@@ -209,6 +221,8 @@ mod _ ⦃D : Declarations⦄ where
         × (leb (array_shape usize 8).size size_limit ≡ true)
         × IsSoundIn lent_order lent_fields lent_layouts
         × IsSound run_fields run_layouts
+        × (leb slots_shape.size size_limit ≡ true)
+        × IsSoundIn runs_order runs_fields runs_layouts
 
   abbrev alignments : ℕ × ℕ
   alignments = (D.target.pointer_align, int_align D.target (width (unsigned_word D.target) / 8))
@@ -223,13 +237,13 @@ checks D bits32 most e =
     subst (Checks ⦃D = record D { target = record D.target { pointer_size = bits32 } }⦄)
       (λ i. (sym e i, four i))
       (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
-        refl, refl)
+        refl, refl, refl, refl)
 checks D bits64 most e =
     let eight : 8 ≡ min 8 D.target.int_max_align = omega in
     subst (Checks ⦃D = record D { target = record D.target { pointer_size = bits64 } }⦄)
       (λ i. (sym e i, eight i))
       (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
-        refl, refl)
+        refl, refl, refl, refl)
 
 one_more : {A B : Type 0} (f : A → Option B) (x : A) {y : B} (xs : List A) {ys : List B}
     → f x ≡ some y
@@ -365,13 +379,14 @@ mod _ ⦃D : Declarations⦄ where
       → D.types types.recent-Recent-head.id ≡ some mir.recent-Recent
       → D.types types.lent-Lent-head.id ≡ some mir.lent-Lent
       → D.types types.run-Run-head.id ≡ some mir.run-Run
-      → 3 ≤ D.limits.max_type_depth
+      → D.types types.run-Runs-head.id ≡ some mir.run-Runs
+      → 4 ≤ D.limits.max_type_depth
       → word_bytes D.target ≤ D.target.int_max_align
       → D.target.pointer_align ≡ word_bytes D.target
       → 4096 % type_align LocalType ≡ 0
-  local_aligned declared has_recent has_lent has_run deep most e =
+  local_aligned declared has_recent has_lent has_run has_runs deep most e =
       let good : Checks alignments = checks D D.target.pointer_size most e in
-      let spare = D.limits.max_type_depth - 3 in
+      let spare = suc (D.limits.max_type_depth - 4) in
       let depth = suc (suc (suc spare)) in
       let is_deep : D.limits.max_type_depth ≡ depth = omega only deep in
       let it : IsStruct local_order types.local-Local-head.id local_fields = struct declared refl refl in
@@ -398,7 +413,15 @@ mod _ ⦃D : Declarations⦄ where
                         (one_more inner (array_of usize_type 8) (past 8) eight_laid refl))))))))
           good.15 in
       let run : IsStruct [] types.run-Run-head.id run_fields = struct has_run refl refl in
-      let run_laid = laid run (suc (suc spare)) (run_layouts alignments) refl good.16 in
+      let runs : IsStruct runs_order types.run-Runs-head.id runs_fields = struct has_runs refl refl in
+      let slots_laid =
+        array_laid (suc spare) 32 RunType _
+          (laid run spare (run_layouts alignments) refl good.16) good.17 in
+      let runs_laid =
+        laid runs (suc (suc spare)) (runs_layouts alignments)
+          (one_more inner usize_type (drop 1 runs_fields) refl
+            (one_more inner (array_of RunType 32) [] slots_laid refl))
+          good.18 in
       let f = layout_within D depth in
       let after = λ (n : ℕ). drop n local_fields in
       let found =
@@ -414,6 +437,6 @@ mod _ ⦃D : Declarations⦄ where
                         one_more f usize_type (after 7) refl (
                           one_more f usize_type (after 8) refl (
                             one_more f LentType (after 9) lent_laid
-                              (one_more f RunType (after 10) run_laid refl))))))))))
+                              (one_more f RunsType (after 10) runs_laid refl))))))))))
             good.7 in
       subst (λ (l : Layout). 4096 % l.align ≡ 0) (sym (layout_is LocalType _ found)) good.9

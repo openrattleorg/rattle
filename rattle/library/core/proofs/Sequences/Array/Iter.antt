@@ -1,4 +1,5 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Rattle Foundation contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Which slots of an array's `IntoIter` are full.
@@ -6,12 +7,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod Iter {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.core.crate.needs {𝓁} as needs
+from Rattle.core.crate.proofs.Sequences.Array.Slots {𝓁} use held_through, still_held
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Clone use append-clones
 from Rattle.core.specs.Lemmas.Unsafe.Elements use
-    at_back, at_bound, at_front, at_set, at_set_other, at_take
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take
 from Rattle.core.specs.Unsafe.Slot use AreFull, AreFullIn, filled
 from RattleIeee.Float use low
-from native.List use drop, get_elem?, length, length-drop, length-take_of_le, take, take-append-drop
+from native.List use drop, get_elem?, length, length-drop, length-take_of_le, set, take, take-append-drop
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -143,9 +146,21 @@ array-iter-clear-loop-index-preserved _ it =
 
 pub array-iter-impl-Clone-for-Window-T-N-clone-loop-index-preserved :
     needs.array-iter-impl-Clone-for-Window-T-N-clone-loop-index-preserved-goal
-array-iter-impl-Clone-for-Window-T-N-clone-loop-index-preserved _ it =
+array-iter-impl-Clone-for-Window-T-N-clone-loop-index-preserved g it =
     let now = it.loop-index in
-    (grind, grind, λ i low high e. elim (at_set now.items now.index i it.borrow-put.new e) [
+    let left = it.args.self.now in
+    let slot = it.borrow-put.new in
+    let original = held_through left.items left.start now.index _ it.get.result.now
+      now.invariant.0 it.index.is (it.element-self-items.is ∙ ap some it.get.ensures.value) in
+    let written = at_set_same now.items now.index slot (at_bound now.items now.index it.element-items.is) in
+    let earlier = still_held now.items now.index slot (now.index - left.start) left.start (inr omega) in
+    let item = it.clone-item.result in
+    let copy = held_through (set now.items now.index slot) left.start now.index _ item
+      now.invariant.0 it.index.is (written ∙ ap some it.put.ensures.value)
+      ∙ ap (λ items. items ++ [ item ]) earlier in
+    (grind, grind, λ i low high e. elim (at_set now.items now.index i slot e) [
       | inl new ↦ none-ne-some _ (new.1 ∙ it.put.ensures.value)
       | inr other ↦ now.invariant.2 i low (grind only (other.0, high, it.index.is)) other.1
-    ])
+    ], rw (original, copy)
+      (append-clones g.T-Clone.is_clone _ _ [ it.get.result.now ] [ item ]
+        now.invariant.3 (it.clone-item.ensures.value, tt)))

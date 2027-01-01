@@ -4,8 +4,7 @@ Desktop windows for [`ui-state`](../ui-state/README.md) apps ([#261](https://git
 The app runs in the program itself as native code, with files, threads and sockets at hand, and the system's own web
 view shows it. No browser is bundled, nothing is compiled to WebAssembly and no port is opened.
 
-**macOS, Windows and Linux.** Windows supports [part of the API](#on-windows).
-Linux supports [one window](#on-linux).
+**macOS, Windows and Linux.** See the platform details for [Windows](#on-windows) and [Linux](#on-linux).
 
 ```rust
 fn main() -> Result<(), ui_desktop::Error> {
@@ -366,7 +365,8 @@ Install WebKitGTK 4.1 version 2.40 or later and run from an X11 or Wayland sessi
 is `libwebkit2gtk-4.1-0` on Ubuntu and Debian, `webkit2gtk4.1` on Fedora, and `webkit2gtk-4.1` on Arch.
 `run` opens the library on the main thread. The app and its assets are served from memory in an
 ephemeral WebKit context with the sandbox enabled. A clicked HTTP, HTTPS or mail link goes to the
-system's handler. The window manager's close command and `quit` both end the window and drop the app.
+system's handler. The window manager asks the app whether to close that window. Closing the last window
+ends `run` unless the app opens another in response. Calling `quit` closes all windows and ends `run`.
 
 `NoSandbox` reports a refusal during the sandbox configuration check, before WebKit creates a page process.
 A host can still deny that process at launch. Under Docker's default namespace policy on Debian 13, the
@@ -374,18 +374,22 @@ configuration check passed and the user saw an empty window. The app received no
 failed launch. A follow-up Linux load-error slice would report WebKitGTK's `web-process-terminated` and
 `load-failed` signals.
 
-The first window honors its initial size, title, visibility, title bar and whether it can be resized.
-The desktop bridge handles the page's events, including cancelable form submissions.
+Each window has its own app state, assets, viewport and appearance. An opener can create a transient
+window with `Config::child(true)`. Reloading starts a fresh app in that window. The desktop bridge
+handles page events, including cancelable form submissions, and a completed `task::start` wakes its window.
+
+GTK reports size and focus in the usual window events. X11 positions and move events use coordinates relative
+to the primary monitor. When GDK reports no primary monitor, they use the root origin. Placement is a request
+to the window manager. On Wayland, the compositor chooses placement and the position setter has no
+effect. An explicit `Window::set_color_scheme` sets the document's CSS `color-scheme` and the app's reported
+appearance, including after reload. CSS `prefers-color-scheme` media queries read WebKitGTK's system preference.
+
 These desktop features are still pending on Linux:
 
-- `open`, background work through `task::start`, and global shortcut registration return `Unsupported`.
+- Global shortcut registration returns `Unsupported`.
 - Native open and save panels, camera and microphone permissions, `picture` and `offscreen::open` report
   `Unsupported`.
 - Menu bars, popup menus, the tray and the Dock badge have no Linux implementation.
-- Window size and position commands, minimum size and initial position, zoom, forced appearance, keeping a
-  window on top, fullscreen, minimizing, focus commands, and native move, resize and focus events are pending.
-  Window commands with no return value have no effect until implemented. The page still receives its viewport
-  and system preferences through the bridge.
 
 To test real input and close under X11, install `xvfb xauth xdotool openbox x11-utils dbus-daemon` on Ubuntu or Debian.
 The test builds the examples with the stack's Rattle compiler and uses `cc` for the hosted image. Run:

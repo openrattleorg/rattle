@@ -182,7 +182,7 @@ def event(name, ref="refs/heads/main", number=None, action=None, sha="a" * 40, p
     payload = {"action": action}
     if number is not None:
         payload["pull_request"] = {"number": number}
-    return {"github": {"event_name": name, "ref": ref, "sha": sha, "event": payload},
+    return {"github": {"event_name": name, "ref": ref, "ref_name": ref.rsplit("/", 1)[-1], "sha": sha, "event": payload},
             "inputs": {"pr": pr_input} if pr_input else {}}
 
 
@@ -543,9 +543,9 @@ class Fetches(unittest.TestCase):
 
 
 class PassedBase(unittest.TestCase):
-    # The landing gate is advisory and red on main, so a run whose ci-ok
-    # passed still ends `failure`: the job decides, not the run.
-    JOBS = {1: [{"name": "ci-ok", "conclusion": "success"}, {"name": "landing", "conclusion": "failure"}],
+    # An advisory job can be red on main while ci-ok passed: the job decides, not the run.
+    JOBS = {1: [{"name": "ci-ok", "conclusion": "success"},
+                {"name": "release build (Windows arm64)", "conclusion": "failure"}],
             2: [{"name": "ci-ok", "conclusion": "failure"}]}
 
     def base(self, runs):
@@ -630,6 +630,9 @@ STUB = "import os, sys\nb = os.environ.get('STUB_BASE')\n" \
        "if sys.argv[1:] != ['passed-base', 'antt.yml'] or not b: sys.exit(1)\nprint(b)\n"
 
 
+# Stands for repo_tests.py: says which changed files it was given, or that the run is whole.
+REPO_TESTS = "import sys\nfound = 'all' if sys.argv[1:] == ['scope', '--all'] else ','.join(sys.stdin.read().split())\n" \
+             "assert sys.argv[1:] in (['scope'], ['scope', '--all']), sys.argv\nprint('repo_tests=' + found)\nprint('repo_controls=' + found)\n"
 STACK_TEST_SH = 'CRATES=(\n  "a:rattle_a:"\n  "b:rattle_b:rattle_a"\n  "c:rattle_c:"\n)\n'
 STACK_CONTROLS = 'CONTROLS = [("a", "a/x.rs"), ("b", "b/x.rs"), ("b", "a/x.rs"), ("c", "c/x.rs")] + [("c", "c/y.rs")] * 900\n'
 
@@ -676,6 +679,7 @@ class WhatAPushToMainStarts(unittest.TestCase):
         self.first = self.commit({"antt/a.rs": "1", "stack/s.rs": "1", "docs/d.md": "1",
                                   ".github/scripts/ci_queue.py": STUB, ".gitignore": "run.sh\nout\n",
                                   ".github/scripts/stack_scope.py": (HERE / "stack_scope.py").read_text(),
+                                  ".github/scripts/repo_tests.py": REPO_TESTS,
                                   "stack/test.sh": STACK_TEST_SH, "stack/controls.py": STACK_CONTROLS,
                                   ".github/rattle-compiler.json": '{"targets": [{"name": "browser-wasm32", "state": "required"}]}'})
 
@@ -707,6 +711,17 @@ class WhatAPushToMainStarts(unittest.TestCase):
 
     def scope(self):
         return self.all["stack_planted"], self.all["stack_controls"], self.all["stack_parts"]
+
+    def test_the_unit_tests_of_the_repo_checks_are_scoped_by_the_files_of_the_change(self):
+        docs = self.commit({"docs/d.md": "2", "docs/new.md": "1"})
+        self.outputs("pull_request", "7/merge", base=self.first, head=docs)
+        self.assertEqual((self.all["repo_tests"], self.all["repo_controls"]), ("docs/d.md,docs/new.md",) * 2)
+        self.outputs(passed=self.first)
+        self.assertEqual(self.all["repo_tests"], "docs/d.md,docs/new.md")
+        # A run that is whole, or that cannot tell what changed, asks for everything.
+        for how in ({"whole": "true"}, {}):
+            self.outputs(**how)
+            self.assertEqual((self.all.get("repo_tests"), self.all.get("repo_controls")), ("all", "all"), how)
 
     def test_a_pull_request_runs_only_the_controls_its_crates_can_break(self):
         self.git("checkout", "-q", "-b", "topic")
@@ -938,6 +953,30 @@ class Workflows(unittest.TestCase):
             self.assertEqual(first[0], second[0], name)
             self.assertFalse(first[1], name)
 
+    def test_a_branch_dispatch_does_not_share_main_landing_group(self):
+        text = self.texts["landing.yml"]
+        main = group_of(text, event("push"))[0]
+        branch = group_of(text, event("workflow_dispatch", ref="refs/heads/upstream-sync"))[0]
+        self.assertNotEqual(main, branch)
+
+    def test_a_branch_named_like_a_pull_request_does_not_share_its_landing_group(self):
+        text = self.texts["landing.yml"]
+        pr = group_of(text, pull(7))[0]
+        branch = group_of(text, event("workflow_dispatch", ref="refs/heads/pr-7"))[0]
+        self.assertNotEqual(pr, branch)
+
+    def test_landing_groups_a_pull_request_by_head(self):
+        text = self.texts["landing.yml"]
+        old = group_of(text, event("pull_request", ref="refs/pull/7/merge", number=7, sha="a" * 40))[0]
+        new = group_of(text, event("pull_request", ref="refs/pull/7/merge", number=7, sha="b" * 40))[0]
+        self.assertNotEqual(old, new)
+
+    def test_trusted_base_groups_runs_by_head(self):
+        text = self.texts["trusted-base.yml"]
+        old = group_of(text, event("pull_request", ref="refs/pull/7/merge", number=7, sha="a" * 40))[0]
+        new = group_of(text, event("pull_request", ref="refs/pull/7/merge", number=7, sha="b" * 40))[0]
+        self.assertNotEqual(old, new)
+
     def test_only_main_starts_runs_on_a_push(self):
         for name, on in self.on.items():
             if "push" in on:
@@ -999,7 +1038,7 @@ class Workflows(unittest.TestCase):
 
     def test_the_repo_checks_job_runs_these_tests(self):
         repo = jobs(self.texts["antt.yml"])["repo"]
-        self.assertIn("python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'", repo)
+        self.assertIn("python3 -B .github/scripts/repo_tests.py run $MODULES\n", repo)
         # It runs on everything but a pull request that `changes` sent back, where ci-ok is red already.
         self.assertEqual(re.findall(r"(?m)^    if: (.+)$", repo), [
             "${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'success') }}"])

@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by the Open Rattle contributors, 2026.
 
 mod object;
 
@@ -102,8 +103,12 @@ impl<T> RefCell<T> {
         mem::replace(&mut *self.borrow_mut(), value)
     }
 
-    #[partial]
-    pub fn replace_with<F: FnOnce(&mut T) -> T + Unconditional>(&self, f: F) -> T {
+    /// Returns the old value as `f` left it, not necessarily as `f` found it.
+    pub fn replace_with<F: FnOnce(&mut T) -> T + Unconditional>(&self, f: F) -> T
+        ensures { (value : specs.MutValue T) × (next : T) × F-FnOnce.post f value next × (result ≡ value.new) }
+        total_if { (value : specs.MutValue T) → F-FnOnce.call_once-total_if this-call f value }
+        panics_only_if { ⊤ }
+    {
         let mut guard = self.borrow_mut();
         let value = f(&mut *guard);
         mem::replace(&mut *guard, value)
@@ -151,7 +156,9 @@ unsafe impl<'b, T> Owns for Ref<'b, T> {
 
 impl<'b, T> Ref<'b, T> {
     /// The same borrow, of a part of the value.
-    pub fn map<U, F: FnOnce(&T) -> &U + Unconditional>(this: Ref<'b, T>, f: F) -> Ref<'b, U> {
+    pub fn map<U, F: FnOnce(&T) -> &U + Unconditional>(this: Ref<'b, T>, f: F) -> Ref<'b, U>
+        ensures { F-FnOnce.post f (record { now = this }) (record { now = result }) }
+    {
         let borrow = this.borrow;
         let value = this.value;
         intrinsics::forget(this);
@@ -162,7 +169,14 @@ impl<'b, T> Ref<'b, T> {
     pub fn filter_map<U, F: FnOnce(&T) -> Option<&U> + Unconditional>(
         this: Ref<'b, T>,
         f: F,
-    ) -> Result<Ref<'b, U>, Ref<'b, T>> {
+    ) -> Result<Ref<'b, U>, Ref<'b, T>>
+        ensures {
+            elim result [
+                | Ok part ↦ F-FnOnce.post f (record { now = this }) (Some (record { now = part }))
+                | Err whole ↦ (whole ≡ this) × F-FnOnce.post f (record { now = this }) None
+            ]
+        }
+    {
         let borrow = this.borrow;
         let value = this.value;
         intrinsics::forget(this);
@@ -173,12 +187,21 @@ impl<'b, T> Ref<'b, T> {
     }
 }
 
-fn part_or_whole<T, U, F: FnOnce(&T) -> Option<&U> + Unconditional>(value: &T, f: F) -> Result<&U, &T> {
+fn part_or_whole<T, U, F: FnOnce(&T) -> Option<&U> + Unconditional>(value: &T, f: F) -> Result<&U, &T>
+    ensures {
+        elim result [
+            | Ok part ↦ F-FnOnce.post f value (Some part)
+            | Err whole ↦ (whole.now ≡ value.now) × F-FnOnce.post f value None
+        ]
+    }
+{
     f(value).ok_or(value)
 }
 
 /// This keeps the call of a closure out of the proof by hand.
-fn project<T, U, F: FnOnce(&T) -> &U + Unconditional>(value: &T, f: F) -> &U {
+fn project<T, U, F: FnOnce(&T) -> &U + Unconditional>(value: &T, f: F) -> &U
+    ensures { F-FnOnce.post f value result }
+{
     f(value)
 }
 
@@ -216,7 +239,12 @@ impl<'b, T> RefMut<'b, T> {
     pub fn map<U, F: FnOnce(&mut T) -> &mut U + Unconditional>(
         this: RefMut<'b, T>,
         f: F,
-    ) -> RefMut<'b, U> {
+    ) -> RefMut<'b, U>
+        ensures {
+            (after : T) × (written : U) ×
+            F-FnOnce.post f (record { old = this; new = after }) (record { old = result; new = written })
+        }
+    {
         let borrow = this.borrow;
         let value = &raw mut *this.value;
         intrinsics::forget(this);
@@ -228,6 +256,11 @@ impl<'b, T> RefMut<'b, T> {
         this: RefMut<'b, T>,
         f: F,
     ) -> (RefMut<'b, U>, RefMut<'b, V>)
+        ensures {
+            (after : T) × (one : U) × (other : V) ×
+            F-FnOnce.post f (record { old = this; new = after })
+                (record { old = result.0; new = one }, record { old = result.1; new = other })
+        }
         panics_only_if { ⊤ }
     {
         let borrow = this.borrow;
@@ -245,14 +278,18 @@ impl<'b, T> RefMut<'b, T> {
     }
 }
 
-fn project_mut<T, U, F: FnOnce(&mut T) -> &mut U + Unconditional>(value: &mut T, f: F) -> &mut U {
+fn project_mut<T, U, F: FnOnce(&mut T) -> &mut U + Unconditional>(value: &mut T, f: F) -> &mut U
+    ensures { F-FnOnce.post f value result }
+{
     f(value)
 }
 
 fn project_two<T, U, V, F: FnOnce(&mut T) -> (&mut U, &mut V) + Unconditional>(
     value: &mut T,
     f: F,
-) -> (&mut U, &mut V) {
+) -> (&mut U, &mut V)
+    ensures { F-FnOnce.post f value result }
+{
     f(value)
 }
 

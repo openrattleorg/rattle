@@ -99,7 +99,7 @@ Certificate (`certificate`, `extensions`, `name`, `algorithm`, `time`):
 | ECDSA or Ed25519 parameters present, RSA PKCS#1 parameters other than NULL | `BadAlgorithm` |
 | A point that is not `04 X Y` of the curve's length, an even RSA modulus, one under 512 or over 16384 bits, an exponent that is even, under 3 or over 2^33 - 1 | `BadPublicKey` |
 | An extension twice | `DuplicateExtension` |
-| A critical extension that is not one of the six it reads | `UnknownCriticalExtension` |
+| A critical extension that is not one of the seven it reads | `UnknownCriticalExtension` |
 | A written-out default (`cA FALSE`, `critical FALSE`) | `BadBoolean` |
 | A path length without `cA`, a `keyUsage` with trailing zero bits or none set, an empty list, a name constraint with a minimum or a maximum, a critical key identifier | `BadExtension` |
 | A host name with a bad label, over 253 bytes, a wildcard that is not the whole first label with two labels after it, an address of the wrong length, a mask that is not ones then zeros, a control character in an e-mail name or a URI | `BadGeneralName` |

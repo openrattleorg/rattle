@@ -1,18 +1,31 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
-//! Frees that follow each other in a small page that no heap has. They go to it together.
+//! Frees in small pages that no heap has. Those of one page go to it together.
 
 use crate::abandoned;
 use crate::hints;
 use crate::page::{self, Page};
 use crate::segment;
-use crate::size::SEGMENT_SHIFT;
+use crate::size::{SEGMENT, SEGMENT_SHIFT};
 use crate::stack::Block;
 use core::operations;
 
 const LONGEST: usize = 64;
 
+/// The small pages of a segment. A heap holds a run for each, so that frees in no order still reach their pages together.
+pub const RUNS: usize = 32;
+
+/// A heap's runs, for pages of one segment, so that the blocks they hold keep no more than that segment mapped.
+pub struct Runs {
+    /// The address of the segment of the runs, divided by `SEGMENT`. 0 while no run holds a block.
+    pub held: usize,
+
+    pub slots: [Run; RUNS],
+}
+
+#[derive(Clone, Copy)]
 pub struct Run {
     /// The page of the last free.
     pub page: *mut Page,
@@ -20,6 +33,55 @@ pub struct Run {
     pub count: usize,
     pub first: *mut Block,
     pub last: *mut Block,
+}
+
+/// `join`, with the run that the page's address picks, if the page is in the segment of the runs.
+#[inline]
+pub unsafe fn join_at(runs: *mut Runs, page: *mut Page, block: *mut Block, is_small: bool) -> bool
+    ghost p: { specs.Page }
+    ghost i: { ℕ }
+    requires* { specs.fact ((page ≡ specs.page_at p) × (block ≡ specs.block_at p i)) }
+    requires* { specs.known p }
+    requires* { specs.whole_block p i }
+    requires* { specs.runs runs }
+    ensures* { specs.runs runs }
+    ensures* { specs.unless_kept result p i }
+{
+    unsafe {
+        // A page's record is in its segment and 128 bytes long, so pages that follow each other take runs that follow
+        // each other.
+        let record = operations::addr(page);
+        let segment = record / SEGMENT;
+        let held = (*runs).held;
+        if (held != segment) & (held != 0) {
+            return false;
+        }
+        (*runs).held = segment;
+        let at = record / 128 % RUNS;
+        if join(&raw mut (*runs).slots[at], page, block, is_small) {
+            return true;
+        }
+        false
+    }
+}
+
+/// Ends every run that holds blocks.
+#[inline]
+pub unsafe fn end_all(runs: *mut Runs)
+    requires* { specs.runs runs }
+    ensures* { specs.runs runs }
+{
+    unsafe {
+        if (*runs).held == 0 {
+            return;
+        }
+        (*runs).held = 0;
+        let mut at = 0;
+        while at < RUNS {
+            end(&raw mut (*runs).slots[at]);
+            at += 1;
+        }
+    }
 }
 
 /// Whether the block joined the run. If not, the run has ended, and the caller still has the block.

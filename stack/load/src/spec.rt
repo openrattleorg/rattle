@@ -1,0 +1,157 @@
+//! The request to send, as bytes, and which addresses it may be sent to.
+//!
+//! Owns: `Spec`, `is_private` and `check_target`. Never absorbs: resolving a
+//! host or opening a socket, which is `exchange.rt`.
+//!
+//! The properties it keeps, tested in `tests.rt`: the request line, `Host`,
+//! the fields in the order given and the body are written as RFC 9112
+//! sections 3 and 6 say, with a `Content-Length` that is the body's real length
+//! (also `0` for POST and PUT, RFC 9110 section 8.6); nothing the caller gives can
+//! split or add a request: a method or field name that is not a token or a
+//! value with a control byte is refused, and `Host`, `Content-Length`,
+//! `Transfer-Encoding` and `Connection` are written here, never taken;
+//! `Connection: close` is written only when a connection is not kept (HTTP/1.1
+//! keeps it by default, RFC 9112 section 9.3); a method is idempotent as RFC 9110
+//! section 9.2.2 says (GET, HEAD, OPTIONS, TRACE, PUT, DELETE); a load is aimed at
+//! this machine or a private network and nowhere else unless the caller says so
+//! (`check_target`): loopback, RFC 1918, link-local and unique-local
+//! addresses (RFC 4193) are private, everything else is public.
+
+use client::url::Url;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+/// The request that every connection sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spec {
+    pub url: Url,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Spec {
+    /// `url` is `http://host:port/path?query`, read as the client crate reads it; `https://` is refused.
+    pub fn new(method: &str, url: &str) -> Result<Spec, String> {
+        if !is_token(method) || method == "CONNECT" {
+            return Err("the method is not a token, or is CONNECT".to_string());
+        }
+        let url = Url::parse(url).map_err(|e| format!("{e:?}"))?;
+        if url.secure {
+            return Err("this tool sends plain http:// only".to_string());
+        }
+        Ok(Spec { url, method: method.to_string(), headers: Vec::new(), body: Vec::new() })
+    }
+
+    /// The same request with one more header field, or why the field is refused.
+    pub fn header(mut self, name: &str, value: &str) -> Result<Spec, String> {
+        let ours = ["host", "content-length", "transfer-encoding", "connection"];
+        if !is_token(name) || ours.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+            return Err(format!("{name:?} is not a field name that can be set (not a token, or written by this tool)"));
+        }
+        if value.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
+            return Err(format!("the value of {name:?} has a control byte"));
+        }
+        self.headers.push((name.to_string(), value.to_string()));
+        Ok(self)
+    }
+
+    /// The same request with this body.
+    pub fn body(mut self, body: Vec<u8>) -> Spec {
+        self.body = body;
+        self
+    }
+
+    /// Whether the request has a body that is not empty.
+    pub fn has_body(&self) -> bool {
+        !self.body.is_empty()
+    }
+
+    /// The method of the request.
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    /// Whether a request may be sent again when the connection failed before any of the
+    /// answer came (RFC 9110 section 9.2.2).
+    pub fn is_idempotent(&self) -> bool {
+        matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE" | "PUT" | "DELETE")
+    }
+
+    /// The request as it goes over the wire.
+    pub fn to_bytes(&self, keep_alive: bool) -> Vec<u8> {
+        // `url` is public, so what `new` checked may have been changed since.
+        let (target, authority) = (visible(&self.url.target), visible(&self.url.authority()));
+        let mut out = format!("{} {target} HTTP/1.1\r\nHost: {authority}\r\n", self.method);
+        for (name, value) in &self.headers {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if !self.body.is_empty() || self.method == "POST" || self.method == "PUT" {
+            out.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        }
+        if !keep_alive {
+            out.push_str("Connection: close\r\n");
+        }
+        out.push_str("\r\n");
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(&self.body);
+        bytes
+    }
+}
+
+/// `text` with every byte that is not visible ASCII percent-encoded, so that it can't end or split a
+/// line of the request. What `Url::parse` gives stays as it is.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_graphic() {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// RFC 9110 `token` characters, used by methods and field names.
+fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Whether `ip` is this machine or on a private network.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_private(IpAddr::V4(v4)),
+            None => v6.is_loopback() || unique_local(v6) || link_local(v6),
+        },
+    }
+}
+
+/// fc00::/7 (RFC 4193).
+fn unique_local(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xfe00 == 0xfc00
+}
+
+/// fe80::/10.
+fn link_local(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xffc0 == 0xfe80
+}
+
+/// Refuses a target that has a public address, unless `allow_public`. Every address counts:
+/// a name that resolves to a private and a public address is public.
+pub fn check_target(addresses: &[SocketAddr], allow_public: bool) -> Result<(), String> {
+    if addresses.is_empty() {
+        return Err("the host has no address".to_string());
+    }
+    if !allow_public {
+        if let Some(address) = addresses.iter().find(|a| !is_private(a.ip())) {
+            return Err(format!(
+                "{} is not on this machine or a private network; a load test of someone else's server is an attack on it. \
+                 Pass --public only for a server that is yours",
+                address.ip()
+            ));
+        }
+    }
+    Ok(())
+}

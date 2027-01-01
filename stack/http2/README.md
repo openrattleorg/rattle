@@ -54,7 +54,7 @@ This crate has the transport's half of a WebSocket over HTTP/2 ([RFC 8441](https
 
 **What one connection can make its caller hold.** Without tunnels, the connection's window bounds all unreleased bytes: `initial_window_size`. A tunnel is outside that window, so the bound is `initial_window_size` for each tunnel plus `initial_window_size` for all other streams together: less than `(max_concurrent_streams + 1) * initial_window_size` when every stream is a tunnel whose window is shut. A caller that marks tunnels has to be able to hold that. The bound holds when tunnels end, too: a tunnel that ends while the caller still holds bytes of it keeps its place among the `max_concurrent_streams` until `release` has been told of them all (no frame is sent for them). So a caller releases every byte of every `Data` event, as for any stream, also after the tunnel's `Reset` or end; one that only drops them leaves the place taken for good.
 
-The `server` crate runs `conn` on its sockets, with prior knowledge on the port of HTTP/1.1 ([server](../server/README.md#http2)). HTTP/2 over TLS follows with the TLS transport.
+The `server` crate runs `conn` on its sockets, with prior knowledge on the port of HTTP/1.1 ([server](../server/README.md#http2)). [`https`](../https/README.md) serves HTTP/2 over TLS: when ALPN chooses `h2`, `server` runs `conn` on the TLS stream ([server](../server/README.md#http2-over-tls)).
 
 ## Tests
 

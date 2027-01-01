@@ -35,6 +35,7 @@ pub fn format(source: &str) -> Formatted {
     let mut text = String::new();
     let mut skipped = Vec::new();
     let mut copied = 0;
+    let (mut scanned, mut line_start, mut line) = (0, 0, 1);
     let mut i = 0;
     while i < tokens.len() {
         // `$crate::markup!` inside the macro's own rules is not a page.
@@ -51,20 +52,26 @@ pub fn format(source: &str) -> Formatted {
         let Some(close) = matching(&tokens, source, open) else {
             break;
         };
-        let line_start = source[..tokens[i].start].rfind('\n').map_or(0, |n| n + 1);
-        let indent: String = source[line_start..].chars().take_while(|c| *c == ' ').collect();
-        let column = tokens[i].start - line_start;
+        // The layout and the skipped lines both refer to the original source.
+        let start = tokens[i].start;
+        for (offset, _) in source[scanned..start].match_indices('\n') {
+            line_start = scanned + offset + 1;
+            line += 1;
+        }
+        scanned = start;
         let mut reader = Markup { source, tokens: &tokens[open + 1..close] };
         match reader.root() {
             Some(root) => {
                 let mut out = String::new();
-                let printer = Printer { source, base: indent.len() };
+                let base = source[line_start..start].chars().take_while(|c| *c == ' ').count();
+                let column = start - line_start;
+                let printer = Printer { source, base };
                 printer.item(&root, 0, column + "markup!(".len(), &mut out);
                 text.push_str(&source[copied..tokens[open].end]);
                 text.push_str(&out);
                 copied = tokens[close].start;
             }
-            None => skipped.push(source[..tokens[i].start].matches('\n').count() + 1),
+            None => skipped.push(line),
         }
         i = close + 1;
     }
@@ -213,7 +220,9 @@ fn raw_string(source: &str, at: usize) -> Option<usize> {
 /// The index of the token that closes the group opened at `open`.
 fn matching(tokens: &[Token], source: &str, open: usize) -> Option<usize> {
     let mut depth = 0;
-    for (i, token) in tokens.iter().enumerate().skip(open) {
+    // On Rattle, skipping after enumerate walks the whole prefix for each group.
+    for i in open..tokens.len() {
+        let token = &tokens[i];
         if token.kind != Kind::Punct {
             continue;
         }

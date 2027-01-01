@@ -17,6 +17,9 @@ pub struct Refused {
     pub why: &'static str,
 }
 
+/// Reads one JSON value with optional surrounding whitespace.
+/// Rejects repeated object keys, numbers that overflow `f64`, and nesting
+/// beyond `MAX_DEPTH`. On error, `Refused.at` gives a byte offset in `text`.
 pub fn decode(text: &str) -> Result<Value, Refused> {
     let mut reader = Reader { bytes: text.as_bytes(), at: 0 };
     let value = reader.value(0)?;
@@ -27,26 +30,31 @@ pub fn decode(text: &str) -> Result<Value, Refused> {
     Ok(value)
 }
 
+/// Tracks the next unread byte of the original UTF-8 text.
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl Reader<'_> {
+    /// Reports an error at the current byte offset without advancing.
     fn refuse<T>(&self, why: &'static str) -> Result<T, Refused> {
         Err(Refused { at: self.at, why })
     }
 
+    /// Returns the next byte without consuming it, or `None` at the end.
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
     }
 
+    /// Skips JSON whitespace (space, tab, line feed and carriage return).
     fn space(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.at += 1;
         }
     }
 
+    /// Consumes `word` only if it matches in full, leaving the cursor in place on failure.
     fn eat(&mut self, word: &[u8]) -> bool {
         if self.bytes[self.at..].starts_with(word) {
             self.at += word.len();
@@ -56,6 +64,8 @@ impl Reader<'_> {
         }
     }
 
+    /// Skips leading whitespace and reads one value. `depth` counts the enclosing
+    /// arrays and objects, so a scalar is still allowed at `MAX_DEPTH`.
     fn value(&mut self, depth: usize) -> Result<Value, Refused> {
         self.space();
         match self.peek() {
@@ -72,6 +82,8 @@ impl Reader<'_> {
         }
     }
 
+    /// Reads from the opening `[` through the closing `]`. The caller has already
+    /// counted this array in `depth`.
     fn array(&mut self, depth: usize) -> Result<Value, Refused> {
         self.at += 1;
         let mut items = Vec::new();
@@ -91,6 +103,8 @@ impl Reader<'_> {
         }
     }
 
+    /// Reads an object from its opening brace, preserving key order. A repeated
+    /// decoded key is reported at the opening quote of its second occurrence.
     fn object(&mut self, depth: usize) -> Result<Value, Refused> {
         self.at += 1;
         let mut entries: Vec<(String, Value)> = Vec::new();
@@ -129,6 +143,8 @@ impl Reader<'_> {
         }
     }
 
+    /// Checks JSON number syntax before converting to a finite `f64`.
+    /// Leaves the first byte after the number for the caller.
     fn number(&mut self) -> Result<Value, Refused> {
         let start = self.at;
         self.eat(b"-");

@@ -1093,6 +1093,8 @@ impl Ws {
             tactic_calls: None,
             handles: Vec::new(),
             rests_on: checked.rests_on,
+            rests_on_as_written: None,
+            passes_whole: Vec::new(),
             asked_for: true,
             not_accepted: checked.not_accepted,
         });

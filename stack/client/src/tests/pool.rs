@@ -175,7 +175,7 @@ fn scripted(responses: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<(usize, Vec<Stri
             let (mut stream, _) = listener.accept().unwrap();
             connections += 1;
             stream.set_nodelay(true).unwrap();
-            stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            stream.set_read_timeout(Some(options().timeout)).unwrap();
             while let Some(response) = queue.pop_front() {
                 let Some(request) = read_request(&mut stream) else {
                     queue.push_front(response);
@@ -749,8 +749,7 @@ fn a_mixed_case_connection_close_is_not_pooled() {
 }
 
 #[test]
-// On macOS and Windows the reset that the close sends drops the answer the client had not read yet.
-#[cfg_attr(target_os = "macos", ignore = "macOS drops unread data when the peer resets")]
+// On Windows the reset that the close sends drops the answer the client had not read yet.
 #[cfg_attr(windows, ignore = "Windows drops unread data when the peer resets")]
 fn an_answer_sent_before_the_body_was_read_still_counts_in_the_pool() {
     let (listener, address) = bind();
@@ -1048,22 +1047,23 @@ fn a_full_host_keeps_the_new_connection_and_drops_its_oldest() {
     let limits = Limits { per_host: 1, total: 1, idle: Duration::from_secs(60) };
     let pool = Arc::new(Pool::new(limits));
 
+    let (returned, first) = std::sync::mpsc::channel();
     let (listener, address) = bind();
     let server = std::thread::spawn(move || {
         // Two connections, because the two sends are in flight at the same
         // time: the server reads both requests before answering either. It
-        // answers the first connection, then — after a pause, so the
-        // returns happen in a known order — the second one.
+        // waits for the first connection to return to the pool before
+        // answering the second, so the first really is the oldest.
         let (mut stream1, _) = listener.accept().unwrap();
         let (mut stream2, _) = listener.accept().unwrap();
         stream1.set_nodelay(true).unwrap();
         stream2.set_nodelay(true).unwrap();
-        stream1.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-        stream2.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        stream1.set_read_timeout(Some(options().timeout)).unwrap();
+        stream2.set_read_timeout(Some(options().timeout)).unwrap();
         let _ = read_request(&mut stream1).unwrap();
         let _ = read_request(&mut stream2).unwrap();
         stream1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none").unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        first.recv_timeout(options().timeout).unwrap();
         stream2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo").unwrap();
         // The third request reuses whichever connection the pool kept: the
         // newer one, if the oldest was dropped for it.
@@ -1081,12 +1081,20 @@ fn a_full_host_keeps_the_new_connection_and_drops_its_oldest() {
     let url = format!("http://{address}/");
 
     // Two sends in flight at the same time, on two fresh connections.
-    let pool_a = Arc::clone(&pool);
-    let url_a = url.clone();
-    let a = std::thread::spawn(move || pool_a.send(&get(&url_a), &options()).unwrap());
-    let pool_b = Arc::clone(&pool);
-    let url_b = url.clone();
-    let b = std::thread::spawn(move || pool_b.send(&get(&url_b), &options()).unwrap());
+    let send = || {
+        let pool = Arc::clone(&pool);
+        let url = url.clone();
+        let returned = returned.clone();
+        std::thread::spawn(move || {
+            let response = pool.send(&get(&url), &options()).unwrap();
+            if response.body == b"one" {
+                returned.send(()).unwrap();
+            }
+            response
+        })
+    };
+    let a = send();
+    let b = send();
 
     let ra = a.join().unwrap();
     let rb = b.join().unwrap();

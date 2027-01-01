@@ -5,12 +5,13 @@ from X86.Base.Bits use Bits
 from X86.Base.Size use Size, Size16Up, Size32Up
 from X86.Proofs.Unfold use all
 from X86.State.Regs use KReg, Seg, VReg
+from X86.Syntax.General use Direction
 from X86.Syntax.Instr use Instr
 from X86.Syntax.Operand use
-    Address, Alignment, Encoding, FloatSource, Length, Masking, Packed, VecForm, VecMem, VecSource,
-    VexLength, Vsib, Writemask
+    Address, Alignment, Encoding, FloatSource, Half, Length, Masking, Packed, VecForm, VecMem,
+    VecSource, VexLength, Vsib, Writemask
 from X86.Syntax.Simd use
-    FloatOp, Lane, Lane32Up, MaskMove, Opmask, Precision, SimdFloat, SimdInt, SimdMove
+    FloatOp, Lane, Lane32Up, MaskMove, Opmask, Precision, SimdFloat, SimdInt, SimdMove, SimdShuffle
 from std.Bool use Bool, false, false≢true, true
 from std.Logic use inl, inr
 from std.Option use Option, none, some
@@ -80,6 +81,39 @@ has_no_broadcast : (lane : Size32Up) (to left : VReg) (from : Address) (table : 
 unfolding all
 has_no_broadcast _ _ _ _ _ (inl ordinary) = false≢true ordinary.1
 has_no_broadcast _ _ _ _ _ (inr wide) = false≢true wide.1
+
+-- The shifts across two lanes, the products of 52 bits and the choice of bytes.
+mod _ (direction : Direction) (lane : Size16Up) (half : Half) (count : Bits 8) (to left : VReg)
+    (from : Address) where
+  abbrev OnEach : (Instr → Type 0) → Packed VecSource → Type 0
+  OnEach Holds it =
+      Holds (Instr.simdInt (SimdInt.doubleShift direction lane it))
+      × Holds (Instr.simdInt (SimdInt.doubleShiftImm direction lane it count))
+      × Holds (Instr.simdInt (SimdInt.vpmadd52 half it))
+      × Holds (Instr.simdShuffle (SimdShuffle.vpmultishiftqb it))
+
+  abbrev operands : Masking → VecSource → Packed VecSource
+  operands masking = Packed.evex Length.v512 masking to left
+
+  are_in : OnEach (IsInSubset true) (operands Masking.none (VecSource.mem from))
+  are_in = (inr (refl, refl), inr (refl, refl), inr (refl, refl), inr (refl, refl))
+
+  take_no_broadcast :
+      OnEach (λ it. ¬ (IsInSubset true it)) (operands Masking.none (VecSource.broadcast from))
+  unfolding all
+  take_no_broadcast = (elim [ inl ordinary ↦ false≢true ordinary.1 | inr wide ↦ false≢true wide.1 ],
+      elim [ inl ordinary ↦ false≢true ordinary.1 | inr wide ↦ false≢true wide.1 ],
+      elim [ inl ordinary ↦ false≢true ordinary.1 | inr wide ↦ false≢true wide.1 ],
+      elim [ inl ordinary ↦ false≢true ordinary.1 | inr wide ↦ false≢true wide.1 ])
+
+  work_under_no_mask : (mask : Writemask)
+      → OnEach (λ it. ¬ (IsInSubset true it)) (operands (Masking.zero mask) (VecSource.mem from))
+  unfolding all
+  work_under_no_mask _ =
+      (elim [ inl ordinary ↦ false≢true ordinary.1 | inr wide ↦ false≢true wide.1 ],
+        elim [ inl ordinary ↦ false≢true ordinary.1 | inr wide ↦ false≢true wide.1 ],
+        elim [ inl ordinary ↦ false≢true ordinary.1 | inr wide ↦ false≢true wide.1 ],
+        elim [ inl ordinary ↦ false≢true ordinary.1 | inr wide ↦ false≢true wide.1 ])
 
 stores_no_mask : (size : Size) (to : Address) (from : KReg)
     → ¬ (IsInSubset true (Instr.opmask (Opmask.kmov size (MaskMove.toMem to from))))

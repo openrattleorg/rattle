@@ -1,0 +1,70 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut, UnsafeCell};
+
+struct Mark<'a>(u32, &'a Cell<u32>);
+
+impl Drop for Mark<'_> {
+    fn drop(&mut self) {
+        self.1.set(self.1.get() * 10 + self.0);
+    }
+}
+
+fn insertion() {
+    let drops = Cell::new(0);
+    let mut slot = OnceCell::new();
+    let Ok(held) = slot.try_insert(Mark(1, &drops)) else { panic!() };
+    assert_eq!(held.0, 1);
+    let Err((held, refused)) = slot.try_insert(Mark(2, &drops)) else { panic!() };
+    assert_eq!((held.0, refused.0, drops.get()), (1, 2, 0));
+    drop(refused);
+    assert_eq!(slot.get_or_insert(Mark(3, &drops)).0, 1);
+    assert_eq!(drops.get(), 23);
+    let spare = Mark(4, &drops);
+    assert_eq!(slot.get_or_init(move || spare).0, 1);
+    assert_eq!(drops.get(), 234);
+    drop(slot.take());
+    assert_eq!(slot.get_or_init(|| Mark(5, &drops)).0, 5);
+    drop(slot);
+    assert_eq!(drops.get(), 23415);
+}
+
+fn projections() {
+    let pair = RefCell::new((2u32, 3u32));
+    let old = pair.replace_with(|both| {
+        assert!(pair.try_borrow().is_err());
+        both.1 += 1;
+        (both.1, both.0)
+    });
+    assert_eq!(old, (2, 4));
+    let Err(whole) = Ref::filter_map(pair.borrow(), |p| if p.0 == 0 { Some(&p.1) } else { None }) else { panic!() };
+    let second = Ref::map(whole, |p| &p.1);
+    assert_eq!(*second, 2);
+    assert!(pair.try_borrow_mut().is_err());
+    drop(second);
+    let (mut left, right) = RefMut::map_split(pair.borrow_mut(), |p| (&mut p.0, &mut p.1));
+    *left += 1;
+    drop(left);
+    assert!(pair.try_borrow().is_err());
+    drop(right);
+    assert_eq!(pair.into_inner(), (5, 2));
+}
+
+fn main() {
+    let mut owned = UnsafeCell::new(String::from("old"));
+    let old = std::mem::replace(owned.get_mut(), String::from("new"));
+    assert_eq!(old, "old");
+    assert_eq!(owned.into_inner(), "new");
+
+    let count = Cell::new(3u32);
+    count.update(|n| {
+        count.set(99);
+        n + 1
+    });
+    assert_eq!(count.get(), 4);
+    insertion();
+    projections();
+}

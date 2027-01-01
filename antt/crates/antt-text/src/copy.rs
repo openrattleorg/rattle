@@ -734,8 +734,6 @@ pub struct Copier<'g> {
     no_value: Option<ItemsNamed<'g>>,
     /// [`Copier::knowing_what_begins_a_path`]
     begins_a_path: Option<ItemsNamed<'g>>,
-    /// [`Copier::telling_what_it_writes`]
-    writes: Option<&'g Cell<usize>>,
     /// [`Copier::asking`]
     reader: Option<&'g dyn Reader>,
     /// [`Copier::asking_of_instances`]
@@ -747,31 +745,6 @@ pub struct Copier<'g> {
     braces_are_settled: bool,
     /// the copy in hand is one that `reader` has a say in
     notes_sites: Cell<bool>,
-}
-
-/// Adds to a count the nodes that are written into the arena while it lives. Of two that nest, the outer one counts.
-pub struct NodesWritten<'g> {
-    terms: &'g Terms,
-    count: &'g Cell<usize>,
-    began: [usize; 2],
-}
-
-impl<'g> NodesWritten<'g> {
-    pub fn from_now(terms: &'g Terms, count: &'g Cell<usize>) -> NodesWritten<'g> {
-        let began = [count.get(), terms.nodes_written()];
-        NodesWritten {
-            terms,
-            count,
-            began,
-        }
-    }
-}
-
-impl Drop for NodesWritten<'_> {
-    fn drop(&mut self) {
-        let [count, nodes] = self.began;
-        (self.count).set(count + self.terms.nodes_written().saturating_sub(nodes));
-    }
 }
 
 impl<'g> Copier<'g> {
@@ -857,7 +830,6 @@ impl<'g> Copier<'g> {
             hides_a_library: None,
             no_value: None,
             begins_a_path: None,
-            writes: None,
             reader: None,
             of_instances: false,
             unread: Cell::new(false),
@@ -893,13 +865,6 @@ impl<'g> Copier<'g> {
     /// Under it: a copy that writes an instance was not read back.
     pub fn left_one_unread(&self) -> bool {
         self.unread.get()
-    }
-
-    /// The nodes that a copy writes into the arena, as where it unfolds a name, are added to `count`.
-    #[must_use]
-    pub fn telling_what_it_writes(mut self, count: &'g Cell<usize>) -> Copier<'g> {
-        self.writes = Some(count);
-        self
     }
 
     /// `named` says of a bare name whether a pattern, where the terms are shown, reads it as an item: one of the module's own, one that a `use`
@@ -1900,7 +1865,6 @@ impl<'g> Copier<'g> {
         t: TmId,
         referents: Option<Vec<(NodeId, Referent)>>,
     ) -> (Term, Noted) {
-        let _written = (self.writes).map(|count| NodesWritten::from_now(self.terms, count));
         let held = self.held.iter().find(|held| held.term == t).copied();
         let under_a_face = scope.1.stands_under_a_face(t);
         let t = match &self.in_place_of {

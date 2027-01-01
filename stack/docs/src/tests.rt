@@ -95,6 +95,34 @@ fn public_items_are_listed_with_their_docs_and_declarations() {
 }
 
 #[test]
+fn an_attribute_may_take_several_lines_or_share_one_with_its_item() {
+    let text = r##"/// Over several lines.
+#[derive(
+    Clone,
+    /// Inside.
+    Debug,
+)]
+pub struct Wide;
+
+/// On one line.
+#[inline] #[must_use = "a ] in a string"] pub fn near(a: [u8; 2]) -> u8 { a[0] }
+
+/// Not for the next one.
+#[cfg(test)] use std::fmt;
+pub fn bare() {}
+
+#[cfg_attr(any(), custom(cr#"a" ] pub mod absent; "b"#))]
+pub fn last() {}
+"##;
+    let module = source::parse(text);
+    assert_eq!(names(&module.items), ["struct Wide", "fn near", "fn bare", "fn last"]);
+    assert_eq!(module.items[0].doc, "Over several lines.");
+    assert_eq!(module.items[1].doc, "On one line.");
+    assert_eq!(module.items[1].signature, "pub fn near(a: [u8; 2]) -> u8");
+    assert_eq!(module.items[2].doc, "");
+}
+
+#[test]
 fn braces_in_comments_strings_and_chars_are_not_code() {
     let text = r##"pub fn tricky() {
     let a = "}{ \" }";
@@ -102,6 +130,7 @@ fn braces_in_comments_strings_and_chars_are_not_code() {
     let c = '\'';
     let d = r#"} " }"#;
     let e = br"}\";
+    let g = cr#"} " }"#;
     /* } /* } */ } */
     // }
     let f: &'static str = "x";
@@ -123,6 +152,47 @@ pub fn last() {}
 }
 
 #[test]
+fn the_header_of_an_impl_may_take_several_lines() {
+    let text = r#"impl<T> Shelf<T>
+where
+    T: Clone, // { not a body
+{
+    /// Takes one.
+    pub fn take(&self) {}
+}
+
+impl<
+    F: Fn(u8) -> bool,
+> Filter<F> {
+    pub fn keep(&self) {}
+}
+
+impl<T> From<T> for Shelf<T>
+where
+    T: Clone,
+{
+    fn from(_: T) -> Self { Shelf }
+}
+
+impl self::Thing
+{
+    pub fn make() {}
+}
+
+impl r#type {
+    pub fn new() {}
+}
+
+impl Empty {}
+
+pub fn after() {}
+"#;
+    let module = source::parse(text);
+    assert_eq!(names(&module.items), ["fn Shelf::take", "fn Filter::keep", "fn Thing::make", "fn type::new", "fn after"]);
+    assert_eq!(module.items[0].doc, "Takes one.");
+}
+
+#[test]
 fn every_word_from_the_source_is_escaped() {
     let doc = "Uses `Vec<u8>` & <b>bold</b>.\n\n- one `a`\n  more\n- two\n\n```\nlet x = \"<script>\";\n```\nA ` lone tick.";
     let html = page::doc_html(doc, &Place { links: &Links::default(), krate: "k", module: &[], owner: None });
@@ -135,6 +205,10 @@ fn every_word_from_the_source_is_escaped() {
     let text = page::render("k", &[], &module, &Links::default());
     assert!(text.contains("&lt;img onerror=x&gt;") && text.contains("pub fn f&lt;T: Into&lt;u8&gt;&gt;(x: T)"), "{text}");
     assert!(!text.contains("<img") && !text.contains("<T"), "{text}");
+
+    assert_eq!(page::escape("Café guide"), "Café guide");
+    assert_eq!(page::escape(""), "");
+    assert_eq!(page::escape("A & B: \"x < y > z's\""), "A &amp; B: &quot;x &lt; y &gt; z&#39;s&quot;");
 }
 
 #[test]
@@ -155,6 +229,23 @@ fn each_public_module_gets_a_page_linked_from_its_parent() {
     let a = fs::read_to_string(out.join("my_crate.a.html")).unwrap();
     assert!(a.contains("<a href=\"my_crate.a.b.html\">b</a>") && a.contains("<section id=\"fn.f\">") && a.contains("<p>F.</p>"), "{a}");
     assert!(fs::read_to_string(out.join("my_crate.a.b.html")).unwrap().contains("<p>B.</p>"));
+}
+
+#[test]
+fn the_name_of_an_item_is_none_of_the_words_before_it() {
+    let text = r##"pub const unsafe fn both() {}
+pub const extern "C" fn c() {}
+pub async unsafe fn waits() {}
+pub const FN: u8 = 1;
+pub static mut COUNT: u32 = 0;
+pub static PLAIN: u32 = 0;
+pub fn r#type() {}
+pub mod r#match;
+"##;
+    let module = source::parse(text);
+    let all = ["fn both", "fn c", "fn waits", "const FN", "static COUNT", "static PLAIN", "fn type", "mod match"];
+    assert_eq!(names(&module.items), all);
+    assert_eq!(module.items[4].signature, "pub static mut COUNT: u32");
 }
 
 #[test]
@@ -348,6 +439,25 @@ fn a_search_finds_names_the_best_match_first() {
 }
 
 #[test]
+fn use_href_reads_a_target_from_its_module() {
+    let links = Links::new("k", &modules());
+    let module = path("a::b");
+    let place = Place { links: &links, krate: "k", module: &module, owner: None };
+    assert_eq!(place.use_href("super::Top").as_deref(), Some("k.a.html#struct.Top"));
+    assert_eq!(place.use_href("super::super::super::Top"), None);
+}
+
+#[test]
+fn resolve_use_follows_an_alias_to_its_definition() {
+    let values = source::parse(
+        "pub struct Entry {}\npub use self::Entry as Item;\npub use self::Missing as Unresolved;\n",
+    );
+    let links = Links::new("k", &[(path("values"), values)]);
+    assert_eq!(links.resolve_use("k", &[], "values::Item").as_deref(), Some("k.values.html#struct.Entry"));
+    assert_eq!(links.resolve_use("k", &[], "values::Unresolved"), None);
+}
+
+#[test]
 fn a_renamed_reexport_is_shown_where_it_is_passed_on_with_a_link() {
     let dir = folder("rename").join("mylib");
     fs::create_dir_all(dir.join("src/inner")).unwrap();
@@ -431,6 +541,19 @@ fn a_circular_reexport_does_not_loop() {
     // Shown, but no link (it is a circle).
     assert!(a.contains("pub use crate::b::Thing;"), "{a}");
     assert!(a.contains("<code>use</code> Thing</h3>"), "{a}");
+}
+
+#[test]
+fn member_anchors_name_the_kind_and_owning_type() {
+    let module = source::parse(
+        "pub struct Width { pub value: u8 }\npub struct Height { pub value: u8 }\npub enum Flag { Set }",
+    );
+    let width = &module.items[0];
+    let height = &module.items[1];
+    let flag = &module.items[2];
+    assert_eq!(page::member_anchor(width, &width.members[0]), "field.Width.value");
+    assert_eq!(page::member_anchor(height, &height.members[0]), "field.Height.value");
+    assert_eq!(page::member_anchor(flag, &flag.members[0]), "variant.Flag.Set");
 }
 
 #[test]

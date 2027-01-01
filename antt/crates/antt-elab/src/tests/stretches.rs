@@ -518,6 +518,23 @@ fn stretches_that_are_too_long_for_spans_are_refused() {
     });
 }
 
+/// Spaces before the stretches take memory that no text does: many stretches far to the right of one long line.
+#[test]
+fn stretches_with_too_much_room_before_them_are_refused() {
+    antt_terms::with_large_stack(|stack| {
+        let plugin = Stretches {
+            third: ((1 << 28) + 1, 72),
+            ..Default::default()
+        };
+        let c = checked(plugin, stack, None);
+        let said = format!(
+            "{:?}",
+            c.modules.iter().map(|m| &m.stopped).collect::<Vec<_>>()
+        );
+        assert!(said.contains("256 MiB of spaces"), "{said}");
+    });
+}
+
 /// An editor is led from a use of a name that the plug-in generated to where the plug-in says, which it is asked by its own handle.
 #[test]
 fn an_editor_is_led_by_a_handle() {

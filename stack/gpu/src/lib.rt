@@ -25,15 +25,21 @@
 //! ```
 
 mod blas;
+mod dnn;
 mod driver;
 mod memory;
+mod reduction;
 mod stream;
 
+#[cfg(test)]
+mod dnn_tests;
 #[cfg(test)]
 mod tests;
 
 pub use blas::Blas;
+pub use dnn::Dnn;
 pub use memory::{Buffer, Element, Pinned};
+pub use reduction::{ReductionElement, Reductions};
 pub use stream::{Event, Scope, Stream};
 
 use driver::{Api, Handle};
@@ -48,6 +54,11 @@ pub enum Error {
     NoBlas,
     BlasSymbol(&'static str),
     Blas { call: &'static str, code: i32 },
+    /// The optional cuDNN library could not be loaded.
+    NoDnn,
+    DnnSymbol(&'static str),
+    Dnn { call: &'static str, code: i32 },
+    DnnOutputDimensions { expected: [i32; 4], actual: [i32; 4] },
     WrongContext,
     /// The driver lacks this function.
     OldDriver(&'static str),
@@ -59,7 +70,7 @@ pub enum Error {
     NoKernel(String),
     Arguments(ArgError),
     Launch(LaunchError),
-    /// More bytes than the machine can name.
+    /// More bytes or elements than the operation can address.
     TooLarge,
     /// A copy between a buffer and a slice of other lengths.
     Lengths { buffer: usize, slice: usize },
@@ -71,7 +82,13 @@ impl std::fmt::Display for Error {
             Error::NoBlas => f.write_str("could not load cuBLAS 13 or 12 on Linux"),
             Error::BlasSymbol(name) => write!(f, "cuBLAS lacks `{name}`"),
             Error::Blas { call, code } => write!(f, "{call} failed with cuBLAS status {code}"),
-            Error::WrongContext => f.write_str("the matrix belongs to a different CUDA context"),
+            Error::NoDnn => f.write_str("could not load cuDNN 9 on Linux"),
+            Error::DnnSymbol(name) => write!(f, "cuDNN lacks `{name}`"),
+            Error::Dnn { call, code } => write!(f, "{call} failed with cuDNN status {code}"),
+            Error::DnnOutputDimensions { expected, actual } => {
+                write!(f, "cuDNN output dimensions {actual:?}, expected {expected:?}")
+            }
+            Error::WrongContext => f.write_str("the buffer belongs to a different CUDA context"),
             Error::NoDriver => f.write_str("no CUDA driver on this machine"),
             Error::OldDriver(name) => write!(f, "the CUDA driver lacks `{name}`"),
             Error::Driver { call, code } => write!(f, "{call} failed with CUDA error {code}"),
@@ -79,7 +96,7 @@ impl std::fmt::Display for Error {
             Error::NoKernel(name) => write!(f, "the module has no kernel `{name}` that takes only numbers"),
             Error::Arguments(error) => error.fmt(f),
             Error::Launch(error) => error.fmt(f),
-            Error::TooLarge => f.write_str("too many bytes"),
+            Error::TooLarge => f.write_str("too many bytes or elements"),
             Error::Lengths { buffer, slice } => write!(f, "a buffer of {buffer} and a slice of {slice}"),
         }
     }

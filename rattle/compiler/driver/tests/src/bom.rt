@@ -4,6 +4,7 @@
 //! A source that starts with U+FEFF (a byte order mark, which Notepad writes) is the same source without it, as in
 //! rustc and the Rust Reference (input format, "Byte order mark removal"). Anywhere else it is an error.
 
+use base::SourceFile;
 use driver::{Change, Session};
 use engine::Mode;
 use files::Memory;
@@ -183,4 +184,70 @@ fn an_included_text_keeps_its_mark() {
     assert!(session.load(&files, ROOT, &Pool::new(1)).is_ok());
     let expected = marked("a");
     assert_eq!(session.modules()[0].included_files(), vec![("src/a.txt", expected.as_slice())]);
+}
+
+/// An editor sets a text, in which a mark is an error, and then the file is saved with other marks before the same
+/// code. What the session kept of the text must not stand for the file.
+#[test]
+fn a_file_saved_after_a_direct_edit_is_read_as_in_a_new_session() {
+    let (code, shebang) = (
+        "pub fn f() -> u8 { 2 }",
+        "#!/usr/bin/env run\npub fn f() -> u8 { 2 }",
+    );
+    for (root, path, code) in [
+        (ROOT, ROOT, code),
+        (RS_ROOT, RS_ROOT, code),
+        (RS_ROOT, RS_ROOT, shebang),
+        (RS_ROOT, "src/m.in", code),
+        (RS_ROOT, "src/m.in", shebang),
+    ] {
+        let once = marked(code);
+        let mut twice = marked("");
+        twice.extend_from_slice(&once);
+        let texts = [code.as_bytes().to_vec(), once, twice];
+
+        for loads in [true, false] {
+            let (mut session, mut files) = (open(Mode::Incremental), Memory::new());
+            files.insert(root, "#[path = \"m.in\"] mod m;".as_bytes().to_vec());
+            files.insert(path, "pub fn f() -> u8 { 1 }".as_bytes().to_vec());
+            assert!(session.load(&files, root, &Pool::new(1)).is_ok(), "{path}");
+            assert_eq!(answer(&mut session), "", "{path}");
+            let position = if path == root { 0 } else { 1 };
+
+            for (set, text) in texts.iter().enumerate() {
+                for (saved, bytes) in texts.iter().enumerate() {
+                    let case =
+                        format!("{path}: {set} marks set, {saved} saved, loads: {loads}, {code:?}");
+                    let id = session.modules()[position].id();
+                    let edit = String::from_utf8(text.clone()).ok().expect("it is text");
+                    session.set_source(id, SourceFile::new(edit).ok().expect("it is small"));
+                    let direct = answer(&mut session);
+                    assert_eq!(direct.is_empty(), set == 0, "{case}: {direct}");
+                    assert_eq!(direct.contains("NonAsciiCharacter"), set > 0, "{case}: {direct}");
+
+                    files.insert(path, bytes.clone());
+                    if loads {
+                        assert!(session.load(&files, root, &Pool::new(1)).is_ok(), "{case}");
+                    } else {
+                        let change = session.read_again(&files, root, position);
+                        assert!(change != Change::Structure, "{case}");
+                    }
+                    let mut new = open(Mode::OneShot);
+                    assert!(new.load(&files, root, &Pool::new(1)).is_ok(), "{case}");
+                    assert_eq!(answer(&mut session), answer(&mut new), "{case}");
+                    let (kept, read) = (&session.modules()[position], &new.modules()[position]);
+                    assert_eq!(kept.bytes_as_read(), read.bytes_as_read(), "{case}");
+                    assert_eq!(kept.bytes_as_read(), *bytes, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// What a check says of the crate: nothing if it is right, and else its errors with their places.
+fn answer(session: &mut Session) -> String {
+    match session.check(&Pool::new(1)) {
+        Ok(_) => String::new(),
+        Err(errors) => format!("{errors:?}"),
+    }
 }

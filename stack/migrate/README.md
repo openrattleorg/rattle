@@ -31,7 +31,7 @@ The same calls take a `postgres::Connection`.
 
 Each point has a test in `src/tests.rt`, and the guards have controls in `stack/controls.py`.
 
-- **The list is checked before anything runs.** Versions must rise strictly (no repeat, no step back), start at 1, and each migration needs a name and at least one statement. A quote or comment that never closes, a `BEGIN` or `COMMIT` and the other cases below are found in every migration of the list first, so a typo in migration 9 stops a run that would have applied 3 to 5.
+- **The list is checked before anything runs.** A version is 1 or more, and versions must rise strictly (no repeat, no step back). The first need not be 1, and numbers may be skipped. Each migration needs a name and at least one statement. A quote or comment that never closes, a `BEGIN` or `COMMIT` and the other cases below are found in every migration of the list first, so a typo in migration 9 stops a run that would have applied 3 to 5.
 - **The table** `schema_migrations` holds `version`, `name`, `checksum` and `applied_at` (seconds since 1970). It is made when it is missing.
 - **One migration, one transaction.** Its statements and its row in the table commit together. When a statement fails, everything of that migration is undone, the earlier ones stay, `apply` stops and says `migration N failed: ...`. A migration must not start or end a transaction itself.
 - **An edit after the fact is refused.** When a migration that ran has other SQL now, `apply` says `migration N was changed after it ran` and runs nothing. Renaming it is fine; only the SQL counts. The checksum ignores a Windows checkout's `\r\n`, so the same file on two systems is the same migration.
@@ -40,7 +40,7 @@ Each point has a test in `src/tests.rt`, and the guards have controls in `stack/
 
 ## Several statements, and what the splitter refuses
 
-Both databases run one statement at a time, so `statements` cuts the SQL at each `;` that is not inside `'...'` or `"..."` (a doubled quote stays inside) or a comment. `-- ...` and `/* ... */` (which nest, as in PostgreSQL) are cut out and work on both databases, even though `db` has no comments. It refuses what it cannot cut safely: `$` outside a quote (dollar quoting), `E'...'` strings, and a quote or `/*` that never closes. Put such SQL in a function that the migration calls, or write it as plain SQL.
+Both databases run one statement at a time, so `statements` cuts the SQL at each `;` that is not inside `'...'` or `"..."` (a doubled quote stays inside) or a comment. Comments are taken out: `/* ... */` (which nest, as in PostgreSQL) becomes a space, and of `-- ...` only the line feed or carriage return that ends it stays, or a space at the end of the input. So both can be used in a migration for either database. PostgreSQL joins two strings as it would in the file itself: over a line end, but not with a `/* ... */` between them. It refuses what it cannot cut safely: `$` outside a quote (dollar quoting), `E'...'` strings, and a quote or `/*` that never closes. Put such SQL in a function that the migration calls, or write it as plain SQL.
 
 ## One process at a time
 

@@ -312,6 +312,26 @@ fn two_requests_share_one_connection_until_one_asks_to_close() {
 }
 
 #[test]
+fn a_pipeline_keeps_the_space_for_a_long_tail_and_gives_it_back_for_a_short_one() {
+    let short = b"GET /hi HTTP/1.1\r\nHost: a\r\n\r\n";
+    let long = b"GET /there HTTP/1.1\r\nHost: b\r\nAccept: text/plain\r\nUser-Agent: test\r\n\r\n";
+    let mut buffer = Vec::with_capacity(2 * short.len() + long.len());
+    buffer.extend_from_slice(short);
+    buffer.extend_from_slice(long);
+    buffer.extend_from_slice(short);
+    let capacity = buffer.capacity();
+    crate::discard_head(&mut buffer, short.len());
+    assert_eq!(buffer.capacity(), capacity);
+    assert!(buffer.starts_with(long));
+    crate::discard_head(&mut buffer, long.len());
+    assert_eq!(buffer.as_slice(), short);
+    assert!(buffer.capacity() < capacity);
+    crate::discard_head(&mut buffer, short.len());
+    assert!(buffer.is_empty());
+    assert_eq!(buffer.capacity(), 0);
+}
+
+#[test]
 fn pipelined_requests_are_answered_in_order() {
     let router = router(Arc::new(AtomicUsize::new(0)));
     let out = exchange(
@@ -687,6 +707,13 @@ fn a_head_that_arrives_in_pieces_is_looked_at_once() {
         assert_eq!(seen, cut);
         assert_eq!(parse_more(head, &mut seen), parse(head), "{cut}");
     }
+    // Across successive reads, even one byte at a time, seen never runs ahead.
+    let mut seen = 0;
+    for end in 0..head.len() {
+        assert_eq!(parse_more(&head[..end], &mut seen), Ok(Parsed::Incomplete));
+        assert_eq!(seen, end);
+    }
+    assert_eq!(parse_more(head, &mut seen), parse(head));
     // The part that was looked at is not looked at again: a blank line there is not found.
     let more = [&head[..], b"more"].concat();
     assert_eq!(parse_more(&more, &mut head.len()), Ok(Parsed::Incomplete));
@@ -730,13 +757,17 @@ fn a_chunked_body_reaches_the_handler_decoded_and_the_next_request_is_answered()
     let inner = "3\r\nGET\r\n0\r\n\r\n";
     let out = exchange(&router, format!("{post}{inner}POST /echo/d HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nz").as_bytes());
     assert_eq!((answers(&out), out.contains("c GET"), out.ends_with("d z")), (2, true, true), "{out}");
+    // The same however the bytes are divided.
+    for step in [2, 3, 7, 64] {
+        assert_eq!(exchange_in_steps(&router, format!("{post}{inner}POST /echo/d HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nz").as_bytes(), step), out, "by {step}");
+    }
     // Exactly the limit is accepted, as one chunk or many.
     let half = MAX_BODY / 2;
     let body = "x".repeat(half);
     let big = format!("{post}{half:x}\r\n{body}\r\n{half:x}\r\n{body}\r\n0\r\n\r\n");
     let out = exchange(&router, big.as_bytes());
     assert_eq!((status(&out), out.len() > MAX_BODY), ("200", true));
-    assert_eq!(calls.load(Ordering::SeqCst), 2 + 4 + 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2 + 4 + 2 * 4 + 2);
 }
 
 #[test]
@@ -778,7 +809,44 @@ fn a_chunked_body_that_is_refused_closes_the_connection_and_never_reaches_a_hand
         let out = exchange(&router, format!("{head}{te}\r\n{cut}").as_bytes());
         assert_eq!(status(&out), "400", "{cut:?}: {out}");
     }
+    // One byte past the limit, in the second chunk, is seen from its size however the bytes arrive.
+    let over = format!("{head}{te}\r\n5\r\nhello\r\n{:x}\r\n{lookalike}", MAX_BODY - 4);
+    for step in [1, 2, 3, 7, 64, usize::MAX] {
+        let out = exchange_in_steps(&router, over.as_bytes(), step);
+        assert_eq!((answers(&out), status(&out)), (1, "413"), "by {step}: {out}");
+        assert!(out.contains("Connection: close\r\n") && out.ends_with("body too large"), "by {step}: {out}");
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_chunked_body_is_refused_or_ends_early_the_same_however_it_arrives() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = router(Arc::clone(&calls));
+    let head = "POST /echo/c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let next = "GET /hi HTTP/1.1\r\nHost: a\r\n\r\n";
+    let trailers = format!("0\r\n{}\r\n", "T: 1\r\n".repeat(33));
+    let refused = [
+        ("5\r\nhelloX\r\n0\r\n\r\n", "400", "bad chunked body"),
+        ("5\r\nhello\r\n0\r\n\n", "400", "bad chunked body"),
+        (trailers.as_str(), "431", "chunk line or trailers too large"),
+    ];
+    let body = "5;x=y\r\nhello\r\n0\r\nT: 1\r\n\r\n";
+    for step in [1, 2, 3, 7, 64, usize::MAX] {
+        // The first error is the answer, and the last one: what follows it is no request.
+        for (bad, want, why) in refused {
+            let out = exchange_in_steps(&router, format!("{head}{bad}{next}").as_bytes(), step);
+            assert_eq!((answers(&out), status(&out)), (1, want), "{bad:?} by {step}: {out}");
+            assert!(out.contains("Connection: close\r\n") && out.ends_with(why), "{bad:?} by {step}: {out}");
+        }
+        // The client stops before the end, wherever that is.
+        for cut in 0..body.len() {
+            let out = exchange_in_steps(&router, format!("{head}{}", &body[..cut]).as_bytes(), step);
+            assert_eq!((answers(&out), status(&out)), (1, "400"), "{cut} by {step}: {out}");
+            assert!(out.ends_with("the body ended early"), "{cut} by {step}: {out}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a handler saw a body that did not end");
 }
 
 #[test]

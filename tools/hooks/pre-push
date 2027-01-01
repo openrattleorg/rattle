@@ -2,9 +2,11 @@
 # fork-changes-row-missing: FORK-CHANGES.yaml must list every upstream file we change.
 set -uo pipefail
 top=$(git rev-parse --show-toplevel) || exit 1
+# Repo code runs boxed: no network, keychain or login (tools/maintainer/sandboxed.sh).
+sb="$top/tools/maintainer/sandboxed.sh"; [ "$(uname)" = Darwin ] || { sb=; echo "pre-push: no sandbox on this system; the repo checks run with your login in reach" >&2; }
 [ -f "$top/.github/scripts/fork_changes.py" ] || exit 0
 if git -C "$top" fetch -q https://github.com/anthropics/rattle.git main:refs/upstream/main 2>/dev/null; then
-  python3 -B "$top/.github/scripts/fork_changes.py" refs/upstream/main || { echo "pre-push: add the missing entries to FORK-CHANGES.yaml" >&2; exit 1; }
+  $sb python3 -B "$top/.github/scripts/fork_changes.py" refs/upstream/main || { echo "pre-push: add the missing entries to FORK-CHANGES.yaml" >&2; exit 1; }
 else
   echo "pre-push: could not fetch upstream; fork-changes check NOT RUN" >&2
 fi
@@ -12,7 +14,7 @@ fi
 # with no lesson gets a TODO stub written for you to fill in before pushing.
 if [ -f "$top/.github/scripts/mistakes.py" ]; then
   up=$(git -C "$top" rev-parse -q --verify origin/main) || up=
-  python3 -B "$top/.github/scripts/mistakes.py" ${up:+--commits "$up..HEAD"} --add-stubs || { echo "pre-push: fix MISTAKES.yaml (fill any TODO stub)" >&2; exit 1; }
+  $sb python3 -B "$top/.github/scripts/mistakes.py" ${up:+--commits "$up..HEAD"} --add-stubs || { echo "pre-push: fix MISTAKES.yaml (fill any TODO stub)" >&2; exit 1; }
 fi
 # What this push changes, compared with main.
 base=$(git -C "$top" merge-base HEAD origin/main 2>/dev/null) || base=
@@ -20,7 +22,7 @@ changed=$(git -C "$top" diff --name-only ${base:-HEAD~1} HEAD)
 # fmt-checked-one-crate: a format check on one crate misses the others, and
 # devloop's fmt step then turns main red. Check the whole AnTT workspace.
 if grep -q '^antt/.*\.rs$' <<< "$changed"; then
-  (cd "$top/antt" && cargo fmt --all --check > /dev/null) || { echo "pre-push: run (cd antt && cargo fmt --all)" >&2; exit 1; }
+  (cd "$top/antt" && $sb cargo fmt --all --check > /dev/null) || { echo "pre-push: run (cd antt && cargo fmt --all)" >&2; exit 1; }
 fi
 # The unit tests of the scripts and their planted bugs do not run here: tools/check.py runs them once,
 # no pull request starts its CI without that, and the repo checks job runs them again

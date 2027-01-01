@@ -865,15 +865,6 @@ impl Tree {
             .truncate(self.name_ends.last().map_or(0, |it| *it as usize));
         (self.blocks, self.instances) = (to.blocks, to.instances);
     }
-    /// One more block, inside those that it has.
-    pub fn add_block(&mut self, block: Block) {
-        self.arrays.of_blocks.push(block);
-        self.blocks = List {
-            start: 0,
-            len: self.arrays.of_blocks.len() as u32,
-            of: PhantomData,
-        };
-    }
     /// The group itself: the first declaration.
     pub fn root(&self) -> DeclId {
         DeclId::new(0)
@@ -959,17 +950,8 @@ impl Tree {
     pub fn pats(&self) -> usize {
         self.arrays.pats.len()
     }
-    pub fn pat_mut(&mut self, p: PatId) -> &mut Pat {
-        &mut self.arrays.pats[p.ix()]
-    }
-    pub fn var_mut(&mut self, x: Var) -> &mut VarInfo {
-        &mut self.arrays.vars[x.ix()]
-    }
     pub fn call_mut(&mut self, c: CallId) -> &mut Call {
         &mut self.arrays.calls[c.ix()]
-    }
-    pub fn list_mut<T: Listed>(&mut self, list: List<T>) -> &mut [T] {
-        &mut T::array(self)[list.start as usize..][..list.len as usize]
     }
     /// The caller gives each string once.
     pub fn add_name(&mut self, name: &str) -> Name {

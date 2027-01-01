@@ -1,13 +1,13 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Uses again what a run has loaded, stored or tested on its only way to an operation.
+//! Uses again what a run has loaded, stored, added or tested on its only way to an operation.
 
 ghost { from Prim.Native.Nat use suc };
 ghost { from Rattle.flat.specs.Deciding use Betters, IsReady };
 ghost {
   from Rattle.flat.specs.Passes.Recalling use
-    IsBefore, IsDecided, as_load, decided, is_renamed, may_forward, spares_memory
+    IsBefore, IsDecided, as_load, decided, is_renamed, is_repeatable, may_forward, spares_memory
 };
 ghost {
   from Rattle.flat.specs.Recalling use
@@ -36,7 +36,7 @@ const MANY: u32 = NONE - 1;
 
 #[derive(Drop)]
 pub struct Recaller {
-    /// The earlier value that stands for each load, or the value itself.
+    /// The earlier value that stands for each load or sum, or the value itself.
     twins: Table<Value>,
     /// The only jump to each label.
     jumps: Table<u32>,
@@ -217,8 +217,8 @@ fn twin_of(b: &Builder, twins: &Table<Value>, jumps: &Table<u32>, op: Op, positi
     }
     ensures { IsTwin (program_of b.now) twins.now op position result }
 {
-    if matches!(op.kind, Kind::Load)
-        && let Some(from) = look_for_load(b, jumps, op, position)
+    if is_repeatable(op)
+        && let Some(from) = look_for_same(b, jumps, op, position)
     {
         let first = b.op(from);
         return if matches!(first.kind, Kind::Store) {
@@ -230,27 +230,35 @@ fn twin_of(b: &Builder, twins: &Table<Value>, jumps: &Table<u32>, op: Op, positi
     position
 }
 
-/// An earlier load that gave the same, or the store that put it there.
-fn look_for_load(b: &Builder, jumps: &Table<u32>, load: Op, position: u32) -> Option<Value>
+/// A checked sum is computed for its test, and then again for its value.
+#[inline(always)]
+fn is_repeatable(op: Op) -> bool
+    ensures { result ≡ is_repeatable op }
+{
+    matches!(op.kind, Kind::Load) || matches!(op.kind, Kind::Alu) && op.x == ADD
+}
+
+/// An earlier load or sum that gave the same, or the store that put it there.
+fn look_for_same(b: &Builder, jumps: &Table<u32>, op: Op, position: u32) -> Option<Value>
     requires {
         (position < length b.now.ops)
         × (position < 2 ^ 31)
         × AreAimed (program_of b.now) jumps.now position
-        × (load.kind ≡ Kind.Load)
+        × (is_repeatable op ≡ true)
     }
-    ensures { IfSome result (Repeats (program_of b.now) load position) }
+    ensures { IfSome result (Repeats (program_of b.now) op position) }
 {
-    let (mut at, floor) = (position, load.a.max(load.b));
+    let (mut at, floor) = (position, op.a.max(op.b));
     'way: for _ in 0..MAX_RECALLED_STEPS {
         if at <= floor {
             return None;
         }
         let from = before(b, jumps, at)?;
-        let op = b.op(from);
-        if is_same(op, load) {
+        let earlier = b.op(from);
+        if is_same(earlier, op) {
             return Some(from);
-        } else if !spares_memory(op.kind) {
-            return if is_same(as_load(op), load) && may_forward(b, op) {
+        } else if !spares_memory(earlier.kind) {
+            return if is_same(as_load(earlier), op) && may_forward(b, earlier) {
                 Some(from)
             } else {
                 None

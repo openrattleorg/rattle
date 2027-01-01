@@ -151,7 +151,8 @@ fn forward_1d(d: [i64; 8], shift: u32, plain: impl Fn(i64) -> i64) -> [i64; 8] {
 /// A coefficient scaled up by 8 divided by its table entry, rounded to the
 /// nearest with halves away from zero, as libjpeg's `quantize` does.
 fn quantise(x: i64, q: u16) -> i16 {
-    let divisor = (q as i64) << 3;
-    let magnitude = (x.abs() + (divisor >> 1)) / divisor;
-    (if x < 0 { -magnitude } else { magnitude }) as i16
+    // In 32 bits, which any 64 samples from -128 to 127 leave far from full: a processor divides these much faster.
+    let divisor = (q as u32) << 3;
+    let magnitude = ((x.unsigned_abs() as u32 + (divisor >> 1)) / divisor) as i16;
+    if x < 0 { -magnitude } else { magnitude }
 }

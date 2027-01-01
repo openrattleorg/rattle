@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import ci_controls as C
+import repo_tests
 
 
 def ended(code, stderr):
@@ -30,27 +31,47 @@ class Verdict(unittest.TestCase):
         self.assertEqual(fails, set())
         self.assertIn("SyntaxError", errors.pop())
 
-    def test_a_push_runs_the_controls_of_what_it_changes_and_the_new_rows(self):
+    def test_the_named_modules_get_their_controls_no_name_gets_all_and_the_word_none_gets_none(self):
         rows = [("scripts/a.py", "x", "y", "test_a", "test_one"), ("../tools/check.py", "x", "y", "test_b.Case", "test_two"),
-                ("scripts/c.py", "x", "y", "test_c", "test_three"), ("scripts/d.py", "x", "y", "test_d", "test_four")]
-        self.assertEqual(C.touched(rows, {".github/scripts/a.py"}, rows), rows[:1])
-        self.assertEqual(C.touched(rows, {"tools/check.py"}, rows), rows[1:2])
-        self.assertEqual(C.touched(rows, {".github/scripts/test_b.py"}, rows), rows[1:2])
-        self.assertEqual(C.touched(rows, {".github/scripts/ci_controls.py"}, rows[:3]), rows[3:])
-        self.assertEqual(C.touched(rows, set(), []), rows)
+                ("scripts/c.py", "x", "y", "test_c", "test_three"), ("scripts/a.py", "v", "w", "test_a", "test_four")]
+        self.assertEqual(C.asked(rows, []), rows)
+        self.assertEqual(C.asked(rows, ["test_a"]), [rows[0], rows[3]])
+        self.assertEqual(C.asked(rows, ["test_b", "test_c"]), rows[1:3])
+        self.assertEqual(C.asked(rows, ["none"]), [])
+        # A test module that has no planted bug is a name like any other; a word that names nothing is an error.
+        self.assertEqual(C.asked(rows, ["test_ci_controls"]), [])
+        for words in (["test_nowhere"], ["none", "test_a"], ["--changed", "HEAD"]):
+            with self.assertRaises(SystemExit, msg=words):
+                C.asked(rows, words)
 
-    def test_a_renamed_file_counts_under_its_old_name_too(self):
+    def test_a_run_for_no_module_plants_nothing_and_passes(self):
+        ran = []
+        rows = [("scripts/a.py", "x", "y", "test_a", "test_one")]
+        said = io.StringIO()
+        with mock.patch.object(C, "CONTROLS", rows), mock.patch.object(C, "run", ran.append), contextlib.redirect_stdout(said):
+            self.assertEqual(C.main(["none"]), 0)
+        self.assertEqual(ran, [])
+        self.assertIn("none run", said.getvalue())
+
+    def test_the_copy_of_a_control_holds_no_file_that_the_scope_does_not_know(self):
+        # repo_tests.py runs the planted bugs of a module only for a change that in_world names. A file that
+        # the copy held beside those could change what a control finds, and no run would follow.
         with tempfile.TemporaryDirectory() as folder:
-            def git(*args):
-                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.hooksPath=/dev/null",
-                                *args], cwd=folder, check=True, capture_output=True)
-            git("init", "-q")
-            (pathlib.Path(folder) / "before").write_text("x = 1\n" * 20, encoding="utf-8")
-            git("add", "before")
-            git("commit", "-qm", "one")
-            git("mv", "before", "after")
-            git("commit", "-qm", "two")
-            self.assertEqual(C.changed("HEAD~1", folder), {"before", "after"})
+            base = pathlib.Path(folder)
+            C.world(base)
+            copied = sorted(path.relative_to(base).as_posix() for path in base.rglob("*") if path.is_file())
+        self.assertGreater(len(copied), 100)
+        self.assertEqual([path for path in copied if not C.in_world(path)], [])
+        for path in ("GC.yaml", "tools/check.py", ".github/scripts/ci_controls.py", "stack/controls.py"):
+            self.assertIn(path, copied)
+        for path in ("stack/json/src/lib.rt", "README.md", "tools/check.py.orig", "rattle/tests/programs.py", "stack/x.pyc"):
+            self.assertFalse(C.in_world(path), path)
+
+    def test_every_planted_bug_is_in_a_file_of_the_copy_and_names_a_module_that_is_there(self):
+        modules = set(repo_tests.modules())
+        for rel, _, _, module, _ in C.CONTROLS:
+            self.assertIn(C.module_of((rel, "", "", module, "")), modules, module)
+            self.assertTrue(C.in_world(C.posixpath.normpath(f".github/{rel}")), rel)
 
     def test_controls_run_beside_each_other_and_are_told_in_order(self):
         both = threading.Barrier(2)
@@ -65,6 +86,20 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.said_by(rows, run),
                          ["caught  test_a.test_one", "caught  test_b.test_two", "ci-controls: 2 of 2 caught"])
 
+    def test_apply_requires_the_text_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            target = base / ".github" / "scripts" / "a.py"
+            target.parent.mkdir(parents=True)
+            for text in ("x = 0\n", "x = 1\nx = 1\n"):
+                target.write_text(text, encoding="utf-8")
+                with self.subTest(text=text), self.assertRaises(SystemExit) as ended:
+                    C.apply(base, "scripts/a.py", "x = 1", "x = 2")
+                self.assertIn("ci-controls:", str(ended.exception))
+            target.write_text("x = 1\n", encoding="utf-8")
+            C.apply(base, "scripts/a.py", "x = 1", "x = 2")
+            self.assertEqual(target.read_text(encoding="utf-8"), "x = 2\n")
+
     def test_a_table_with_no_planted_fault_fails(self):
         with self.assertRaises(SystemExit) as ended:
             self.said_by([], lambda control: (set(), set()))
@@ -75,6 +110,35 @@ class Verdict(unittest.TestCase):
         with mock.patch.object(C, "CONTROLS", rows), mock.patch.object(C, "run", run), contextlib.redirect_stdout(said):
             C.main([])
         return said.getvalue().splitlines()
+
+
+class OfTheStack(unittest.TestCase):
+    def slips(self, row, code="fn add() { one }\n#[test]\nfn adds() {}\n"):
+        with tempfile.TemporaryDirectory() as tmp:
+            crate = pathlib.Path(tmp, "stack/sum/src")
+            crate.mkdir(parents=True)
+            (crate / "lib.rt").write_text(code, "utf-8")
+            (crate.parents[1] / "controls.py").write_text(f'ALL = ("adds",)\nCONTROLS = [\n    {row},\n]\n', "utf-8")
+            return C.stack_slips(pathlib.Path(tmp))
+
+    def test_a_planted_bug_of_the_stack_names_a_test_of_its_crate(self):
+        self.assertEqual(self.slips('("sum", "sum/src/lib.rt", "one", "two", ("small::adds", "?adds", *ALL) + ALL)'), [])
+        self.assertEqual(self.slips('("sum", "sum/src/lib.rt", "one", "two", ("adds", "?small::adds_twice"))'),
+                         ["stack/sum has no test small::adds_twice, which a planted bug of sum/src/lib.rt names"])
+
+    def test_a_planted_bug_of_the_stack_names_a_test_as_its_failure_is_told(self):
+        self.assertIn("without its module of tests",
+                      str(self.slips('("sum", "sum/src/lib.rt", "one", "two", "small_tests::adds")')))
+
+    def test_a_planted_bug_of_the_stack_changes_a_text_that_is_there_once(self):
+        row = '("sum", "sum/src/lib.rt", "one", "two", "adds")'
+        self.assertIn("2 times", str(self.slips(row, "fn adds() { one + one }")))
+        self.assertIn("0 times", str(self.slips(row, "fn adds() {}")))
+        self.assertIn("0 times", str(self.slips('("sum", "sum/src/gone.rt", "one", "two", "adds")')))
+
+    def test_a_row_that_runs_something_is_not_read(self):
+        with self.assertRaises(ValueError):
+            self.slips('("sum", "sum/src/lib.rt", "one", "two", print("adds"))')
 
 
 if __name__ == "__main__":

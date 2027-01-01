@@ -331,7 +331,9 @@ fn refine_known(
         let coef = &mut block[ZIGZAG[k]];
         if *coef != 0 {
             if bits.bit()? && *coef & bit == 0 {
-                *coef += if *coef >= 0 { bit } else { -bit };
+                let more = if *coef >= 0 { bit } else { -bit };
+                // Only bits sent in an order that no writer uses add up to more than an i16.
+                *coef = coef.checked_add(more).ok_or(Error::Invalid("coefficient out of range"))?;
             }
         } else if let Some(left) = zeros.as_mut() {
             if *left == 0 {

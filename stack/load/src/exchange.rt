@@ -1,0 +1,248 @@
+//! One request and its answer on a connection that may be kept, and what a failure is called.
+//!
+//! Owns: `Failure`, `Link` and `classify`. This is the trusted I/O of the crate. The answer is
+//! read by `client::receive`, so what counts as a well-formed answer is the client's.
+//!
+//! The properties it keeps, tested in `tests.rt`: a failure is one of `Refused` (nothing
+//! accepted the connection), `Timeout` (the deadline for connecting, sending and the whole
+//! answer passed), `Reset` (the connection was reset or broken), `Closed` (the server closed
+//! before it sent any byte of an answer), `Malformed` (bytes came that are not an answer, or
+//! the answer was cut short), `TooLarge` or `Other`; a timeout is never an answer; a
+//! connection is kept for the next request while the server allows it (not after
+//! `Connection: close`, nor after an answer with no length, which ends with the connection,
+//! nor after an HTTP/1.0 answer that doesn't say `keep-alive`); an answer that came before the
+//! server had read the whole request counts, also if sending the rest failed, and after a
+//! refusal (400 and above) of a request with a body the connection isn't used again, since the
+//! server may close it without reading the rest;
+//! a kept connection that the server closed in the meantime is not an error for a request
+//! that may be repeated (RFC 9110 section 9.2.2): it is sent again once on a new connection,
+//! and counted as a retry; a request that may not be repeated (POST) is counted as failed.
+
+use crate::spec::Spec;
+use client::{receive, Error, Options};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+/// Why a request got no answer that counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Failure {
+    Refused,
+    Timeout,
+    Reset,
+    Closed,
+    Malformed,
+    TooLarge,
+    Other,
+}
+
+impl Failure {
+    pub const ALL: [Failure; 7] =
+        [Failure::Refused, Failure::Timeout, Failure::Reset, Failure::Closed, Failure::Malformed, Failure::TooLarge, Failure::Other];
+
+    /// What a report calls this failure.
+    pub fn name(self) -> &'static str {
+        match self {
+            Failure::Refused => "connect refused",
+            Failure::Timeout => "timeout",
+            Failure::Reset => "reset",
+            Failure::Closed => "closed without an answer",
+            Failure::Malformed => "malformed answer",
+            Failure::TooLarge => "answer too large",
+            Failure::Other => "other",
+        }
+    }
+}
+
+/// The failure that an I/O error of this kind is.
+pub fn classify_io(kind: io::ErrorKind) -> Failure {
+    match kind {
+        io::ErrorKind::ConnectionRefused => Failure::Refused,
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Failure::Timeout,
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe => Failure::Reset,
+        io::ErrorKind::UnexpectedEof => Failure::Closed,
+        _ => Failure::Other,
+    }
+}
+
+/// The failure of the client's `error`, given whether any byte of an answer came.
+pub fn classify(error: Error, got_bytes: bool) -> Failure {
+    match error {
+        Error::Timeout => Failure::Timeout,
+        Error::Connect(kind) | Error::Io(kind) => classify_io(kind),
+        Error::Malformed(_) if !got_bytes => Failure::Closed,
+        Error::Malformed(_) => Failure::Malformed,
+        Error::TooLarge(_) => Failure::TooLarge,
+        Error::BadUrl(_) | Error::BadRequest(_) | Error::Tls(_) => Failure::Other,
+    }
+}
+
+/// What came of one request.
+pub struct Outcome {
+    pub result: Result<Answered, Failure>,
+    /// A connection was opened for it (also for the retry).
+    pub connects: u64,
+    /// It was sent again on a new connection, because the kept one had been closed.
+    pub retried: bool,
+}
+
+/// An answer that was read whole.
+pub struct Answered {
+    pub status: u16,
+    /// The bytes of the body.
+    pub body: usize,
+}
+
+/// A worker's way to the server: one connection at a time, kept or not.
+pub struct Link {
+    addresses: Vec<SocketAddr>,
+    keep_alive: bool,
+    timeout: Duration,
+    method: String,
+    idempotent: bool,
+    has_body: bool,
+    bytes: Vec<u8>,
+    limits: Options,
+    stream: Option<TcpStream>,
+}
+
+impl Link {
+    /// A link to `addresses` with no connection open yet.
+    pub fn new(spec: &Spec, addresses: Vec<SocketAddr>, keep_alive: bool, timeout: Duration) -> Link {
+        Link {
+            addresses,
+            keep_alive,
+            timeout,
+            method: spec.method().to_string(),
+            idempotent: spec.is_idempotent(),
+            has_body: spec.has_body(),
+            bytes: spec.to_bytes(keep_alive),
+            limits: Options { timeout, ..Options::default() },
+            stream: None,
+        }
+    }
+
+    /// Sends the request and reads the answer, all within the timeout.
+    pub fn request(&mut self) -> Outcome {
+        let deadline = Instant::now() + self.timeout;
+        let mut outcome = Outcome { result: Err(Failure::Other), connects: 0, retried: false };
+        loop {
+            let reused = self.stream.is_some();
+            let mut stream = match self.stream.take() {
+                Some(stream) => stream,
+                None => match connect(&self.addresses, deadline) {
+                    Ok(stream) => {
+                        outcome.connects += 1;
+                        stream
+                    }
+                    Err(failure) => {
+                        outcome.result = Err(failure);
+                        return outcome;
+                    }
+                },
+            };
+            let mut within = Within { stream: &mut stream, deadline, got_bytes: false, start: Vec::new() };
+            let sent = within.write_all(&self.bytes).map_err(|e| classify_io(e.kind()));
+            // The server may answer before it has read all of a body and close; read what is there.
+            let answer = receive(&mut within, &self.method, &self.limits);
+            let got_bytes = within.got_bytes;
+            let answer = answer.map_err(|e| sent.err().unwrap_or(classify(e, got_bytes)));
+            let is_1_0 = within.start == b"HTTP/1.0";
+            match answer {
+                Ok(answer) => {
+                    let connection = |word: &str| answer.header("connection").is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(word)));
+                    let refused_early = sent.is_err() || (self.has_body && answer.status >= 400);
+                    let ends_with_close = connection("close") || (is_1_0 && !connection("keep-alive")) || refused_early;
+                    let no_length = answer.header("content-length").is_none()
+                        && answer.header("transfer-encoding").is_none()
+                        && !matches!(answer.status, 204 | 304)
+                        && self.method != "HEAD";
+                    if self.keep_alive && !ends_with_close && !no_length {
+                        self.stream = Some(stream);
+                    }
+                    outcome.result = Ok(Answered { status: answer.status, body: answer.body.len() });
+                    return outcome;
+                }
+                Err(Failure::Closed | Failure::Reset) if reused && !got_bytes && self.idempotent && !outcome.retried => {
+                    outcome.retried = true;
+                }
+                Err(failure) => {
+                    outcome.result = Err(failure);
+                    return outcome;
+                }
+            }
+        }
+    }
+}
+
+/// Connects to the first address that takes the connection, by `deadline`.
+fn connect(addresses: &[SocketAddr], deadline: Instant) -> Result<TcpStream, Failure> {
+    let mut failed = Failure::Other;
+    for address in addresses {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Failure::Timeout);
+        }
+        match TcpStream::connect_timeout(address, left) {
+            Ok(stream) => {
+                // A request is one write: it must not wait for the next one (Nagle).
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => failed = classify_io(e.kind()),
+        }
+    }
+    Err(failed)
+}
+
+/// The most that one `write` is given: on macOS the timeout of a socket counts each wait for room, not the
+/// whole call, so one large `write` to a slow reader would never time out.
+const WRITE_SLICE: usize = 64 * 1024;
+
+/// A connection whose every read and write waits only until the deadline, and which notes
+/// whether any byte has come, and the first eight, which name the version of HTTP.
+pub(crate) struct Within<'a> {
+    pub(crate) stream: &'a mut TcpStream,
+    pub(crate) deadline: Instant,
+    pub(crate) got_bytes: bool,
+    pub(crate) start: Vec<u8>,
+}
+
+impl Within<'_> {
+    /// The time until the deadline, or `TimedOut` when none is left.
+    fn left(&self) -> io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(left) }
+    }
+}
+
+/// What setting a timeout came to. macOS refuses it with `InvalidInput` on a connection that has
+/// ended both ways, as a reset leaves it. A read or a write there returns at once, and only it says
+/// what happened, so the refusal is left out. (`left` never gives the other invalid input, zero.)
+pub(crate) fn unless_ended(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
+impl Read for Within<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        unless_ended(self.stream.set_read_timeout(Some(self.left()?)))?;
+        let n = self.stream.read(buf)?;
+        self.got_bytes |= n > 0;
+        let missing = 8 - self.start.len();
+        self.start.extend_from_slice(&buf[..n.min(missing)]);
+        Ok(n)
+    }
+}
+
+impl Write for Within<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        unless_ended(self.stream.set_write_timeout(Some(self.left()?)))?;
+        self.stream.write(&buf[..buf.len().min(WRITE_SLICE)])
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

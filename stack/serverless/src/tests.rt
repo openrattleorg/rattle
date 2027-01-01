@@ -1,15 +1,16 @@
 #![dialect(Rust)]
 
-use crate::{invoke, serve, BadEvent, Error};
+use crate::{invoke, serve, serve_json, BadEvent, Error, HandlerError};
 use http::response::Response;
 use http::router::Router;
 use json::Value;
 use server::{Call, Handler};
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 mod clouds;
 mod edge;
@@ -108,6 +109,34 @@ fn a_binary_body_goes_both_ways_in_base64_with_its_real_length() {
     assert_eq!(invoke(&event("POST", "/echo", broken), &router), Err(BadEvent::BadBody));
 }
 
+/// Lambda takes 6 MiB for the whole answer, so what base64, escapes and headers add counts too.
+#[test]
+fn an_answer_is_measured_as_the_json_that_lambda_gets() {
+    const LIMIT: usize = 6 * 1024 * 1024;
+    let answer = |byte: u8, length: usize, note: usize| {
+        let large = handler(move |_| {
+            let mut response = Response::new(200).header("X-Note", &"n".repeat(note)).unwrap();
+            response.body = vec![byte; length];
+            response
+        });
+        invoke(&event("GET", "/large", ""), &Router::new().route("GET", "/large", large)).map(|json| json.len())
+    };
+    // The JSON around a body: `isBase64Encoded` is one byte shorter as `true` than as `false`.
+    let text = answer(b'a', 0, 0).unwrap();
+    let binary = text - 1;
+    let fits = LIMIT - text;
+    assert_eq!(answer(b'a', fits, 0), Ok(LIMIT));
+    assert_eq!(answer(b'a', fits + 1, 0), Err(BadEvent::NoAnswer));
+    assert_eq!(answer(b'a', fits, 1), Err(BadEvent::NoAnswer), "a header counts");
+    // JSON writes a quote as two bytes.
+    assert_eq!(answer(b'"', fits / 2, 0), Ok(text + fits / 2 * 2));
+    assert_eq!(answer(b'"', fits / 2 + 1, 0), Err(BadEvent::NoAnswer));
+    // Base64 writes three bytes as four.
+    let bytes = (LIMIT - binary) / 4 * 3;
+    assert_eq!(answer(0xff, bytes, 0), Ok(binary + bytes / 3 * 4));
+    assert_eq!(answer(0xff, bytes + 1, 0), Err(BadEvent::NoAnswer));
+}
+
 #[test]
 fn fields_that_could_smuggle_a_line_are_refused_before_the_app() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -130,6 +159,29 @@ fn fields_that_could_smuggle_a_line_are_refused_before_the_app() {
     assert_eq!(invoke(r#"{"rawPath":"/"}"#, &router), Err(BadEvent::Missing("requestContext.http.method")));
 }
 
+/// The next connection. Panics if none comes in ten seconds, so that a loop
+/// which skips a post fails its test instead of hanging it.
+fn accept(listener: &TcpListener) -> TcpStream {
+    let limit = Duration::from_secs(10);
+    let deadline = Instant::now() + limit;
+    listener.set_nonblocking(true).unwrap();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // On some systems the stream is nonblocking like its listener.
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(limit)).unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "a connection is missing: the loop made fewer than expected");
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    }
+}
+
 /// A stand-in for the Lambda runtime API: hands out `events` in order (each
 /// a request id and a body), then records each post as (path, body).
 fn runtime_api(events: Vec<(&'static str, String)>, connections: usize) -> (String, thread::JoinHandle<Vec<(String, String)>>) {
@@ -139,11 +191,12 @@ fn runtime_api(events: Vec<(&'static str, String)>, connections: usize) -> (Stri
         let mut events = events.into_iter();
         let mut posts = Vec::new();
         for _ in 0..connections {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept(&listener);
             let mut bytes = Vec::new();
             let mut buf = [0u8; 4096];
             let (head_end, length) = loop {
                 let n = stream.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "the request was cut");
                 bytes.extend_from_slice(&buf[..n]);
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 if let Some(end) = text.find("\r\n\r\n") {
@@ -156,6 +209,7 @@ fn runtime_api(events: Vec<(&'static str, String)>, connections: usize) -> (Stri
             };
             while bytes.len() < head_end + length {
                 let n = stream.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "the request was cut");
                 bytes.extend_from_slice(&buf[..n]);
             }
             let text = String::from_utf8(bytes).unwrap();
@@ -212,4 +266,93 @@ fn a_runtime_address_that_could_change_the_url_is_refused() {
     for api in ["", "evil.example/x?", "user@host:9001", "host:9001/../"] {
         assert_eq!(serve(api, &router, Some(1)), Err(Error::BadApi), "{api}");
     }
+}
+
+json::record! {
+    struct Division {
+        dividend: f64,
+        divisor: f64,
+    }
+}
+
+json::record! {
+    struct Quotient {
+        quotient: f64,
+    }
+}
+
+fn divide(d: Division) -> Result<Quotient, HandlerError> {
+    if d.divisor < 0.0 {
+        return Err(HandlerError("the divisor must not be negative"));
+    }
+    Ok(Quotient { quotient: d.dividend / d.divisor })
+}
+
+#[test]
+fn a_typed_handler_answers_and_goes_on_after_each_bad_event() {
+    let calls = AtomicUsize::new(0);
+    let handler = |d: Division| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        divide(d)
+    };
+    let events = [
+        ("id-1", r#"{"dividend":1,"divisor":4}"#),
+        ("id-2", "not json"),
+        ("id-3", r#"{"dividend":1}"#),
+        ("id-4", r#"{"dividend":1,"divisor":"4"}"#),
+        ("id-5", r#"{"dividend":1,"divisor":-4}"#),
+        ("../../2015-03-31/functions", r#"{"dividend":1,"divisor":2}"#),
+        ("id-7", r#"{"dividend":0,"divisor":0}"#),
+        ("id-8", r#"{"dividend":3,"divisor":2}"#),
+    ];
+    let events = events.map(|(id, event)| (id, event.to_owned())).to_vec();
+    // Eight events, and seven posts: none for the id that would change the path.
+    let (api, fake) = runtime_api(events, 15);
+    assert_eq!(serve_json(&api, handler, Some(8)), Ok(8));
+    let posts = fake.join().unwrap();
+    let posts: Vec<(&str, &str)> =
+        posts.iter().map(|(path, body)| (path.strip_prefix("/2018-06-01/runtime/invocation/").unwrap(), body.as_str())).collect();
+    assert_eq!(
+        posts,
+        [
+            ("id-1/response", r#"{"quotient":0.25}"#),
+            ("id-2/error", r#"{"errorMessage":"Text(Refused { at: 0, why: \"not a value\" })","errorType":"BadEvent"}"#),
+            ("id-3/error", r#"{"errorMessage":"Shape(Mismatch { why: \"missing field\", field: Some(\"divisor\") })","errorType":"BadEvent"}"#),
+            ("id-4/error", r#"{"errorMessage":"Shape(Mismatch { why: \"expected a number\", field: Some(\"divisor\") })","errorType":"BadEvent"}"#),
+            ("id-5/error", r#"{"errorMessage":"the divisor must not be negative","errorType":"HandlerError"}"#),
+            // 0 / 0 is NaN, which JSON does not have.
+            ("id-7/response", r#"{"quotient":null}"#),
+            ("id-8/response", r#"{"quotient":1.5}"#),
+        ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "the handler ran for an event that it cannot read, or for a bad id");
+}
+
+#[test]
+fn a_typed_handler_ends_when_the_runtime_api_refuses() {
+    // This one answers `next` with an event, and the post with 500.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = listener.local_addr().unwrap().to_string();
+    let fake = thread::spawn(move || {
+        let event = r#"{"dividend":1,"divisor":4}"#;
+        let next = format!("HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: id-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{event}", event.len());
+        for reply in [next.as_str(), "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"] {
+            let mut stream = accept(&listener);
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            // The post ends with the answer's `}`, and `next` with an empty line.
+            while !request.ends_with(b"\r\n\r\n") && !request.ends_with(b"}") {
+                let n = stream.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "the request was cut");
+                request.extend_from_slice(&buf[..n]);
+            }
+            if request.starts_with(b"POST") && !request.ends_with(b"}") {
+                assert_ne!(stream.read(&mut buf).unwrap(), 0, "the post has no body");
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    assert_eq!(serve_json(&api, divide, None), Err(Error::Status(500)));
+    fake.join().unwrap();
+    assert_eq!(serve_json("evil.example/x?", divide, Some(1)), Err(Error::BadApi));
 }

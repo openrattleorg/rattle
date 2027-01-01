@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::ir::{ConstantValue, Error, Module, Op, ValueId, validate_module};
+
+/// The name of a value in the text: `%arg0` for a parameter, `%0` for a result.
+fn val_name(param_count: usize, id: ValueId) -> String {
+    if id.0 < param_count {
+        format!("%arg{}", id.0)
+    } else {
+        format!("%{}", id.0 - param_count)
+    }
+}
+
+/// The number as MLIR reads it; a NaN or an infinity is an error.
+fn format_float(v: f64) -> Result<String, Error> {
+    if !v.is_finite() {
+        return Err(Error::new(
+            "non-finite float literal is not supported in MLIR text emission",
+        ));
+    }
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        Ok(s)
+    } else {
+        Ok(format!("{s}.0"))
+    }
+}
+
+/// The values from `offset` on as nested lists of this shape; `offset` moves behind them.
+fn format_dense_nested(vals: &[f64], shape: &[usize], offset: &mut usize) -> Result<String, Error> {
+    if shape.is_empty() {
+        let s = format_float(vals[*offset])?;
+        *offset += 1;
+        return Ok(s);
+    }
+    let mut out = String::from("[");
+    for i in 0..shape[0] {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format_dense_nested(vals, &shape[1..], offset)?);
+    }
+    out.push(']');
+    Ok(out)
+}
+
+/// The numbers with commas between them.
+fn format_usize_list(items: &[usize]) -> String {
+    items
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Emit validated StableHLO v1.0 MLIR assembly text for `module`.
+pub fn emit_module(module: &Module) -> Result<String, Error> {
+    let types = validate_module(module)?;
+    let n_params = module.params.len();
+    let result_ty = &types[module.result.0];
+
+    let mut out = String::new();
+    out.push_str(&format!("module @{} {{\n", module.name));
+
+    let params_sig = module
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| format!("%arg{i}: {}", ty.mlir_type()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push_str(&format!(
+        "  func.func public @{}({}) -> {} {{\n",
+        module.fn_name,
+        params_sig,
+        result_ty.mlir_type()
+    ));
+
+    for (op_idx, op) in module.ops.iter().enumerate() {
+        let out_id = ValueId(n_params + op_idx);
+        let lhs_name = val_name(n_params, out_id);
+        let out_ty = &types[out_id.0];
+        let out_ty_str = out_ty.mlir_type();
+
+        let line = match op {
+            Op::Constant { value, ty } => {
+                let lit = match value {
+                    ConstantValue::SplatF64(v) => format_float(*v)?,
+                    ConstantValue::DenseF64(vals) => {
+                        if vals.is_empty() {
+                            String::new()
+                        } else {
+                            let mut offset = 0usize;
+                            format_dense_nested(vals, &ty.shape, &mut offset)?
+                        }
+                    }
+                    ConstantValue::SplatI64(v) => v.to_string(),
+                    ConstantValue::SplatBool(v) => {
+                        if *v { "true" } else { "false" }.to_string()
+                    }
+                };
+                format!("stablehlo.constant dense<{lit}> : {out_ty_str}")
+            }
+            Op::Add { lhs, rhs } => format!(
+                "stablehlo.add {}, {} : {out_ty_str}",
+                val_name(n_params, *lhs),
+                val_name(n_params, *rhs)
+            ),
+            Op::Subtract { lhs, rhs } => format!(
+                "stablehlo.subtract {}, {} : {out_ty_str}",
+                val_name(n_params, *lhs),
+                val_name(n_params, *rhs)
+            ),
+            Op::Multiply { lhs, rhs } => format!(
+                "stablehlo.multiply {}, {} : {out_ty_str}",
+                val_name(n_params, *lhs),
+                val_name(n_params, *rhs)
+            ),
+            Op::Divide { lhs, rhs } => format!(
+                "stablehlo.divide {}, {} : {out_ty_str}",
+                val_name(n_params, *lhs),
+                val_name(n_params, *rhs)
+            ),
+            Op::Maximum { lhs, rhs } => format!(
+                "stablehlo.maximum {}, {} : {out_ty_str}",
+                val_name(n_params, *lhs),
+                val_name(n_params, *rhs)
+            ),
+            Op::Minimum { lhs, rhs } => format!(
+                "stablehlo.minimum {}, {} : {out_ty_str}",
+                val_name(n_params, *lhs),
+                val_name(n_params, *rhs)
+            ),
+            Op::Negate { input } => format!(
+                "stablehlo.negate {} : {out_ty_str}",
+                val_name(n_params, *input)
+            ),
+            Op::Exponential { input } => format!(
+                "stablehlo.exponential {} : {out_ty_str}",
+                val_name(n_params, *input)
+            ),
+            Op::Log { input } => format!(
+                "stablehlo.log {} : {out_ty_str}",
+                val_name(n_params, *input)
+            ),
+            Op::Tanh { input } => format!(
+                "stablehlo.tanh {} : {out_ty_str}",
+                val_name(n_params, *input)
+            ),
+            Op::Compare {
+                lhs,
+                rhs,
+                dir,
+                kind,
+            } => format!(
+                "stablehlo.compare {}, {}, {}, {} : ({}, {}) -> {out_ty_str}",
+                dir.mlir_name(),
+                val_name(n_params, *lhs),
+                val_name(n_params, *rhs),
+                kind.mlir_name(),
+                types[lhs.0].mlir_type(),
+                types[rhs.0].mlir_type()
+            ),
+            Op::Select {
+                pred,
+                on_true,
+                on_false,
+            } => format!(
+                "stablehlo.select {}, {}, {} : {}, {out_ty_str}",
+                val_name(n_params, *pred),
+                val_name(n_params, *on_true),
+                val_name(n_params, *on_false),
+                types[pred.0].mlir_type()
+            ),
+            Op::Reshape {
+                input,
+                target_shape: _,
+            } => format!(
+                "stablehlo.reshape {} : ({}) -> {out_ty_str}",
+                val_name(n_params, *input),
+                types[input.0].mlir_type()
+            ),
+            Op::Transpose { input, permutation } => format!(
+                "stablehlo.transpose {}, dims = [{}] : ({}) -> {out_ty_str}",
+                val_name(n_params, *input),
+                format_usize_list(permutation),
+                types[input.0].mlir_type()
+            ),
+            Op::BroadcastInDim {
+                input,
+                target_shape: _,
+                broadcast_dims,
+            } => format!(
+                "stablehlo.broadcast_in_dim {}, dims = [{}] : ({}) -> {out_ty_str}",
+                val_name(n_params, *input),
+                format_usize_list(broadcast_dims),
+                types[input.0].mlir_type()
+            ),
+            Op::Slice {
+                input,
+                starts,
+                limits,
+                strides,
+            } => {
+                let triples = starts
+                    .iter()
+                    .zip(limits.iter())
+                    .zip(strides.iter())
+                    .map(|((s, l), st)| format!("{s}:{l}:{st}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "stablehlo.slice {} [{triples}] : ({}) -> {out_ty_str}",
+                    val_name(n_params, *input),
+                    types[input.0].mlir_type()
+                )
+            }
+            Op::Concatenate { inputs, dim } => {
+                let names = inputs
+                    .iter()
+                    .map(|&id| val_name(n_params, id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let in_tys = inputs
+                    .iter()
+                    .map(|&id| types[id.0].mlir_type())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("stablehlo.concatenate {names}, dim = {dim} : ({in_tys}) -> {out_ty_str}")
+            }
+            Op::DotGeneral {
+                lhs,
+                rhs,
+                dims,
+                precision,
+            } => {
+                let mut parts = Vec::new();
+                if !dims.lhs_batching.is_empty() {
+                    parts.push(format!(
+                        "batching_dims = [{}] x [{}]",
+                        format_usize_list(&dims.lhs_batching),
+                        format_usize_list(&dims.rhs_batching)
+                    ));
+                }
+                parts.push(format!(
+                    "contracting_dims = [{}] x [{}]",
+                    format_usize_list(&dims.lhs_contracting),
+                    format_usize_list(&dims.rhs_contracting)
+                ));
+                let dot_nums = parts.join(", ");
+                format!(
+                    "stablehlo.dot_general {}, {}, {dot_nums}, precision = [{}, {}] : ({}, {}) -> {out_ty_str}",
+                    val_name(n_params, *lhs),
+                    val_name(n_params, *rhs),
+                    precision[0].mlir_name(),
+                    precision[1].mlir_name(),
+                    types[lhs.0].mlir_type(),
+                    types[rhs.0].mlir_type()
+                )
+            }
+            Op::Reduce {
+                input,
+                init,
+                dims,
+                op: reduce_op,
+            } => format!(
+                "stablehlo.reduce({} init: {}) applies {} across dimensions = [{}] : ({}, {}) -> {out_ty_str}",
+                val_name(n_params, *input),
+                val_name(n_params, *init),
+                reduce_op.mlir_name(),
+                format_usize_list(dims),
+                types[input.0].mlir_type(),
+                types[init.0].mlir_type()
+            ),
+            Op::Convert {
+                input,
+                target_elem: _,
+            } => format!(
+                "stablehlo.convert {} : ({}) -> {out_ty_str}",
+                val_name(n_params, *input),
+                types[input.0].mlir_type()
+            ),
+        };
+
+        out.push_str(&format!("    {lhs_name} = {line}\n"));
+    }
+
+    out.push_str(&format!(
+        "    return {} : {}\n",
+        val_name(n_params, module.result),
+        result_ty.mlir_type()
+    ));
+    out.push_str("  }\n");
+    out.push_str("}\n");
+    Ok(out)
+}

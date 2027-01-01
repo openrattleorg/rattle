@@ -3,7 +3,7 @@
 
 -- Arithmetic and logic on 512 bits.
 
-from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembly_theory.specs.Direct use binary, of_size, source, wide_instr, zmm
 from Rattle.assembly_theory.specs.Lemmas.Direct.Performs use
     IsRight, Wide, by_operands, toNat-lane, toNat-ofLanes
@@ -36,12 +36,14 @@ from RattleX86Instructions.Vectors use unmasked_operands
 from RattleX86Words.Conversions use from_Size
 from RattleX86Words.Proofs.Signed use ofInt-add, ofInt-mul, ofInt-ofNat, sext-eq-ofInt
 from RattleX86Words.Proofs.Widths use toNat-sext_at_width
-from RattleX86Words.Proofs.Words use ofNat-toNat, toNat-add, toNat-mul, toNat-ofNat_of_lt
+from RattleX86Words.Proofs.Words use
+    ofNat-toNat, toNat-add, toNat-lane as toNat_lane, toNat-mul, toNat-ofNat_of_lt, toNat-zext
 from X86.Arith.Lanes use mapLanes, zipLanes, zipLanes3
-from X86.Arith.Packed use LogicOp-packedOp, Overflow-add, PackedOp-apply, dotProduct, sumLanes
-from X86.Arith.Scalar use ShiftOp-apply, Sign-toInt
+from X86.Arith.Packed use
+    LogicOp-packedOp, Overflow-add, PackedOp-apply, dotProduct, product52, sumLanes
+from X86.Arith.Scalar use ShiftOp-apply, Sign-extend, Sign-product, Sign-toInt
 use X86.Base.Bits
-from X86.Base.Bits use Bits, ofInt, toInt, toNat
+from X86.Base.Bits use Bits, ofInt, toInt, toNat, zext
 use X86.Base.Size as Z
 from X86.Init use id
 use X86.Insn.Instr as Model
@@ -56,14 +58,15 @@ use X86.Std.Int as I
 from X86.Syntax.General use ShiftOp, Sign
 from X86.Syntax.Instr use Instr
 from X86.Syntax.LaneSize use PmaddOp-lane
-from X86.Syntax.Operand use Encoding, Length
+from X86.Syntax.Operand use Encoding, Half, Length
 from X86.Syntax.Simd use PackedOp, PmaddOp
 from X86.Syntax.VecShape use
-    Packed-operands, Shape, Shape-whole, Shifted-embed, Unary-operands, Unmasked-operands
+    Half-index, Packed-operands, Shape, Shape-whole, Shifted-embed, Unary-operands,
+    Unmasked-operands
 from native.Bits use two-pow-le-two-pow
 from native.Bool use ltb
-from native.Nat use div-eq_of_lt
-from std.Bool use false, true
+from native.Nat use div-eq_of_lt, mul-le-mul
+from std.Bool use Bool, cond, false, true
 from std.List use [], ◌∷◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -134,7 +137,7 @@ lane_counts : (size : Size) → 512 / bits size ≡ 64 / bytes size
 lane_counts size8 = refl
 lane_counts _ = refl
 
-by_lanes :
+pub by_lanes :
     {it : Instr} (size : Size) (to a : ℕ) (b : V.Source)
     (theirs : (x y z : Bits (bits size)) → Bits (bits size)) (ours : (old a b : ℕ) → ℕ)
     → are_far to a b ≡ true
@@ -292,6 +295,39 @@ add_byte_products to a b is_valid =
     by_lanes size32 to a b (λ x y z. add x (ofInt 32 (dotProduct 8 Sign.unsigned Sign.signed y z)))
       (λ old x y. old + W.byte_products x y) is_valid refl
       λ _ y z. toNat-add _ _ ∙ omega (products y z)
+
+whole_product : (x y : Bits 64) → toNat (product52 x y) ≡ toNat x % 2 ^ 52 * (toNat y % 2 ^ 52)
+unfolding product52 Sign-product Sign-extend
+whole_product x y =
+    let a = toNat x % 2 ^ 52 in
+    let b = toNat y % 2 ^ 52 in
+    let fits : a * b ≤ (2 ^ 52 - 1) * (2 ^ 52 - 1) =
+      mul-le-mul {n₂ = 2 ^ 52 - 1} {m₂ = 2 ^ 52 - 1} omega omega in
+    let same_x : a % 2 ^ 104 ≡ a = omega in
+    let same_y : b % 2 ^ 104 ≡ b = omega in
+    rw (toNat-mul, toNat-zext, toNat-zext, toNat-zext, toNat-zext, same_x, same_y) (omega fits)
+
+half_product : (is_high : Bool) (x y : Bits 64)
+    → let product = toNat x % 2 ^ 52 * (toNat y % 2 ^ 52) in
+      toNat (zext 64 (Bits.lane (product52 x y) 52 (Half-index (cond is_high Half.high Half.low))))
+      ≡ cond is_high (product / 2 ^ 52) (product % 2 ^ 52)
+unfolding Half-index
+half_product true x y =
+    let few =
+      mul-le-mul {n₁ = toNat x % 2 ^ 52} {m₁ = toNat y % 2 ^ 52} {n₂ = 2 ^ 52 - 1} {m₂ = 2 ^ 52 - 1}
+        omega omega in
+    rw (toNat-zext, toNat_lane (product52 x y) 52 1, whole_product x y) (omega few)
+half_product false x y = rw (toNat-zext, toNat_lane (product52 x y) 52 0, whole_product x y) omega
+
+pub add_product_52 :
+    (is_high : Bool) (to a : ℕ) (b : V.Source) → IsRight (W.add_product_52 is_high to a b)
+unfolding runs
+add_product_52 is_high to a b is_valid =
+    let half = cond is_high Half.high Half.low in
+    by_lanes size64 to a b
+      (λ x y z. add x (zext 64 (Bits.lane (product52 y z) 52 (Half-index half))))
+      (W.with_product_52 is_high) is_valid refl
+      λ x y z. as_truncated _ _ (toNat-add _ _ ∙ rw (half_product is_high y z) refl)
 
 pub ternary : (w : Width) (to a : ℕ) (b : V.Source) (table : ℕ) → IsRight (W.ternary w to a b table)
 unfolding runs

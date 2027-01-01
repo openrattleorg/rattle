@@ -463,6 +463,8 @@ impl Packed {
         self.or_stand_in(self.read_at::<R>(position, id), id, &like)
     }
 
+    /// The item at `position`, read from the file's bytes with reader `R`, or none when
+    /// the position has no entry. `decode` asks this before `or_stand_in`.
     fn read_at<R: Reader>(&self, position: usize, id: ItemId) -> Option<Item>
         ensures {
             result ≡ spec.read_at R-Reader.meaning self.now position id
@@ -471,6 +473,9 @@ impl Packed {
         read::<R>(self.bytes.as_slice(), self.entry(position)?, id)
     }
 
+    /// The item the bytes held, when it is like the directory's like and the outlines
+    /// admit it; otherwise the like with this id, so even a forged file has only items
+    /// that keep to its directory. `decode` ends with this.
     fn or_stand_in(&self, found: Option<Item>, id: ItemId, like: &Like<'_>) -> Option<Item>
         ensures { result ≡ Some (spec.or_stand_in self.now.outlines found id like.now) }
     {
@@ -491,6 +496,8 @@ impl Packed {
         self.outlines.traits_are_met(items) && all_have_traits(items, self.outlines.kept())
     }
 
+    /// Whether every item this file holds is known to `items`: the outlines are all met,
+    /// and each kept item checks. `Shelf::are_known_to` asks this of a file.
     pub(super) fn is_known_to<R: Reader>(&self, items: &Items) -> bool
         ensures {
             IsTrue result
@@ -516,6 +523,9 @@ impl Packed {
     }
 }
 
+/// One item from the file's bytes: each entry starts with a form byte that says how it
+/// is written, a plain one is read as it lies, and a spliced one is unspliced against
+/// its id first. `read_at` asks this.
 fn read<R: Reader>(bytes: &[u8], entry: Entry, id: ItemId) -> Option<Item>
     ensures {
         result
@@ -534,6 +544,8 @@ fn read<R: Reader>(bytes: &[u8], entry: Entry, id: ItemId) -> Option<Item>
     read_whole::<R>(whole.as_slice(), path_len as usize)
 }
 
+/// The item whose bytes hold the rest and then the path: the last `path_len` bytes are
+/// the path and the bytes before them the rest. `read` asks this of a spliced item.
 fn read_whole<R: Reader>(whole: &[u8], path_len: usize) -> Option<Item>
     ensures {
         let it = spec.split_whole whole.now path_len in result ≡ R-Reader.meaning it.0 it.1
@@ -543,6 +555,8 @@ fn read_whole<R: Reader>(whole: &[u8], path_len: usize) -> Option<Item>
     R::read(path, rest)
 }
 
+/// Whether two byte lists are equal. `packs_like` compares the paths and rests of two
+/// items with this, to see that both files pack them the same way.
 #[inline]
 fn are_same(one: &[u8], other: &[u8]) -> bool
     ensures { IsTrue result → one.now ≡ other.now }
@@ -550,6 +564,8 @@ fn are_same(one: &[u8], other: &[u8]) -> bool
     one == other
 }
 
+/// The bytes from `start` to `end`, or none when `start` is past `end` or `end` is past
+/// the bytes. An entry's fields are offsets into these bytes.
 #[inline]
 fn between(bytes: &[u8], start: u32, end: u32) -> Option<&[u8]>
     ensures { option_copied result ≡ spec.between bytes.now start end }
@@ -560,6 +576,8 @@ fn between(bytes: &[u8], start: u32, end: u32) -> Option<&[u8]>
     Some(bytes.split_at(end as usize).0.split_at(start as usize).1)
 }
 
+/// Whether every item in `all` checks in `items`. A file's known-item checks and a
+/// library's needs ask this of the items they hold.
 pub(crate) fn knows_all(items: &Items, all: &[Item]) -> bool
     ensures { IsTrue result → All (KnowsItem items.now) all.now }
 {
@@ -571,6 +589,8 @@ pub(crate) fn knows_all(items: &Items, all: &[Item]) -> bool
     true
 }
 
+/// Whether every item in `all` has its traits. `has_traits_in` asks this of the kept
+/// items.
 fn all_have_traits(items: &Items, all: &[Item]) -> bool
     ensures { IsTrue result → All (HasItsTraits items.now) all.now }
 {

@@ -123,6 +123,8 @@ impl TreeGrid {
         self.items.get(row).is_some_and(|item| item.open)
     }
 
+    /// Returns the stable row numbers of the visible rows in preorder.
+    /// A row is visible only when every ancestor is open.
     pub fn visible(&self) -> Vec<usize> {
         let mut shows = Vec::with_capacity(self.items.len());
         for item in &self.items {
@@ -164,6 +166,8 @@ impl TreeGrid {
         Reply { chose: Some(row), ..self.go(focus) }
     }
 
+    /// Sets focus to a visible row or cell and returns the target for the
+    /// renderer to focus, without changing the chosen row.
     fn go(&mut self, focus: Focus) -> Reply {
         self.focus = Some(focus);
         Reply { focus: Some(focus), chose: None }
@@ -196,6 +200,8 @@ impl TreeGrid {
         }
     }
 
+    /// Moves among visible rows and keeps the column when starting in a
+    /// cell. Up and Down stop at the ends, but typeahead can wrap.
     fn move_row(&mut self, focus: Focus, key: Key) -> Reply {
         let visible = self.visible();
         let disabled = vec![false; visible.len()];
@@ -215,6 +221,8 @@ impl TreeGrid {
         })
     }
 
+    /// Builds a tree grid with `label` as its accessible name. Only visible
+    /// rows are drawn, but the count includes hidden rows and any header.
     pub fn view(&self, label: &str) -> Result<Element, BuildError> {
         let header = Part::new("tr", "header")
             .attr("role", "row")
@@ -239,6 +247,8 @@ impl TreeGrid {
         table.child(Ok(Element::node(body))).build()
     }
 
+    /// Builds a row from its preorder index, including its place in the
+    /// tree, its selection state, and the Tab index of the row and its cells.
     fn view_row(&self, row: usize) -> Result<Element, BuildError> {
         let item = &self.items[row];
         let number = row.to_string();
@@ -270,6 +280,8 @@ impl TreeGrid {
     }
 }
 
+/// Returns `0` for the focused row or cell and `-1` for the others, so
+/// only the focus target is in the Tab order.
 fn tab_index(focused: bool) -> &'static str {
     if focused { "0" } else { "-1" }
 }
@@ -277,6 +289,9 @@ fn tab_index(focused: bool) -> &'static str {
 // Cells represent one keyboard stop even if the supplied content includes
 // native controls or an explicit tabindex. Keep their markup and pointer
 // behavior. The renderer moves focus only to the cell wrapper.
+/// Queues patches that set `tabindex` to `-1` in the supplied content.
+/// Returns `false` on a `details` without a `summary` child; discard the
+/// queued patches in that case.
 fn remove_tab_stops(element: &Element, path: &mut Path, patches: &mut Vec<Patch>) -> bool {
     let Element::Node(node) = element else { return true };
     if node.tag() == "details" && !node.children().iter().any(|child: &Element| {

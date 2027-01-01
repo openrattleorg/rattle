@@ -28,7 +28,7 @@ To try the task list: `STACK_OUT=/tmp/ui stack/test.sh ui-terminal && /tmp/ui/ui
 
 ## Keys
 
-Tab and Shift+Tab move focus, Enter and Space press a button, Space checks a box, arrows pick a radio button or an option and move the caret, and Enter in a field submits its form. Keys that the focused element has no use for scroll. Ctrl+C closes the session. An app can prevent each of these in `keydown`, as in a browser. `session::SUPPORTED` lists the events that are sent.
+Tab and Shift+Tab move focus, Enter and Space press a button, Space checks a box, arrows pick a radio button or an option and move the caret, and Enter in a field submits its form. Keys that the focused element has no use for scroll. Ctrl+C closes the session, and Ctrl+Z suspends it. An app can prevent each of these in `keydown`, as in a browser. `session::SUPPORTED` lists the events that are sent.
 
 ## What it does not do
 
@@ -38,7 +38,7 @@ Tab and Shift+Tab move focus, Enter and Space press a button, Space checks a box
 - Follow links or send forms to a server: the app handles the click or the submit.
 - Send key releases, mouse moves, or a `keydown` that says Shift was held with a plain key.
 - Speak to a screen reader, other than by the text on the screen.
-- Run on Windows, or without the `stty` program: `run` returns an error. Ctrl+Z does not suspend it. A process that is killed leaves the terminal as it was during the session; `reset` repairs it.
+- Run on Windows, or without the `stty` program: `run` returns an error. Ctrl+Z gives the terminal back, stops the process, and draws everything again when it goes on. A process that is killed leaves the terminal as it was during the session; `reset` repairs it.
 
 ## Tests
 

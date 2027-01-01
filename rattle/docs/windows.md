@@ -60,7 +60,7 @@ The compiler is written in Rattle, so a Windows build starts from a Linux one. T
 
 To compare it with the Linux compiler, run [`tests/windows/compiler`](../tests/windows/compiler/README.md): it prints one line for each of six steps, and the exit code is the number of the first one that failed. It needs the reference that `tests/windows/compiler/reference.sh` writes on Linux.
 
-On GitHub, [`windows-compiler.yml`](../../.github/workflows/windows-compiler.yml) goes through these steps on machines of both systems, once a week and by hand.
+On GitHub, [`windows-compiler.yml`](../../.github/workflows/windows-compiler.yml) goes through these steps on machines of both systems, once a week and by hand. It also runs the tests of the Windows part of `std` there, with [`std_windows.sh --on-windows`](../tests/unproved/std_windows.sh).
 
 ## Build and run a first program
 

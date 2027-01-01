@@ -77,7 +77,8 @@ pub struct Connection {
     config: Config,
     input: Vec<u8>,
     output: Vec<u8>,
-    preface_seen: bool,
+    /// How much of the fixed client preface has matched so far.
+    preface: usize,
     settings_seen: bool,
     pending: Option<Pending>,
     decoder: Decoder,
@@ -104,7 +105,7 @@ impl Connection {
             config,
             input: Vec::new(),
             output: Vec::new(),
-            preface_seen: false,
+            preface: 0,
             settings_seen: false,
             pending: None,
             decoder: Decoder::new(DEFAULT_TABLE_SIZE, config.max_header_list_size as usize),
@@ -161,22 +162,29 @@ impl Connection {
         if self.closed {
             return events;
         }
-        self.input.extend_from_slice(bytes);
-        if !self.preface_seen {
-            let n = self.input.len().min(frame::PREFACE.len());
-            if self.input[..n] != frame::PREFACE[..n] {
+        let mut bytes = bytes;
+        if self.preface < frame::PREFACE.len() {
+            let want = &frame::PREFACE[self.preface..];
+            let n = want.len().min(bytes.len());
+            if bytes[..n] != want[..n] {
                 self.fail_connection(ErrorCode::PROTOCOL_ERROR);
                 return events;
             }
-            if n < frame::PREFACE.len() {
-                return events;
-            }
-            self.input.drain(..n);
-            self.preface_seen = true;
+            self.preface += n;
+            bytes = &bytes[n..];
         }
+
+        // A frame split over reads needs contiguous bytes. Otherwise decode
+        // straight from the caller's slice and keep only an unfinished tail.
+        let buffered = !self.input.is_empty();
+        if buffered {
+            self.input.extend_from_slice(bytes);
+        }
+        let len = if buffered { self.input.len() } else { bytes.len() };
         let mut at = 0;
-        while !self.closed {
-            let (f, used) = match frame::decode(&self.input[at..], self.config.max_frame_size) {
+        while !self.closed && at < len {
+            let input = if buffered { &self.input[at..] } else { &bytes[at..] };
+            let (f, used) = match frame::decode(input, self.config.max_frame_size) {
                 Ok(Some(found)) => found,
                 Ok(None) => break,
                 Err(mut e) => {
@@ -184,8 +192,8 @@ impl Connection {
                     // length, so skip just that frame. A HEADERS frame's block was
                     // not decoded, so the HPACK tables are out of step: end the
                     // connection instead (section 5.4.1 allows it).
-                    let length = frame_length(&self.input[at..]);
-                    if matches!(e, FrameError::Stream(..)) && self.input[at + 3] == 0x1 {
+                    let length = frame_length(input);
+                    if matches!(e, FrameError::Stream(..)) && input[3] == 0x1 {
                         e = FrameError::Connection(ErrorCode::PROTOCOL_ERROR);
                     }
                     // (A frame of a stream that a GOAWAY left out is dropped,
@@ -193,7 +201,7 @@ impl Connection {
                     if !matches!(e, FrameError::Stream(stream, _) if self.drops(stream)) {
                         self.error(e, &mut events);
                     }
-                    if self.closed || self.input.len() - at < frame::HEADER_LEN + length {
+                    if self.closed || len - at < frame::HEADER_LEN + length {
                         break;
                     }
                     at += frame::HEADER_LEN + length;
@@ -206,7 +214,13 @@ impl Connection {
                 self.error(e, &mut events);
             }
         }
-        self.input.drain(..at);
+        if buffered {
+            if at != 0 {
+                self.input.drain(..at);
+            }
+        } else if !self.closed && at < len {
+            self.input.extend_from_slice(&bytes[at..]);
+        }
         events
     }
 

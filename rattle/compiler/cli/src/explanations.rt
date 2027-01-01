@@ -338,4 +338,257 @@ This doesn't:
     }
 ",
     ),
+    (
+        "private-field",
+        "\
+A struct field with no `pub` can be named only in the module that declares the struct and
+in the modules inside that one. This holds for reading it, for writing the struct's value
+with its fields, and for a pattern. Give the struct a method for what others need, or
+write `pub` before the field if any code may change it.
+
+A tuple variant marked `#[non_exhaustive]` gives this error too, where another crate writes
+it with parentheses, as in `Leaking(1)` or the pattern `Leaking(_)`. Match it with
+`Leaking { .. }` instead, and let a function of its own crate make the value.
+
+This gives the error:
+
+    mod account {
+        /// What somebody has.
+        pub struct Account {
+            balance: u32,
+        }
+    }
+
+    /// How much this account has.
+    fn balance_of(it: &account::Account) -> u32 {
+        it.balance
+    }
+
+This doesn't:
+
+    mod account {
+        /// What somebody has.
+        pub struct Account {
+            balance: u32,
+        }
+
+        impl Account {
+            /// How much there is.
+            pub fn balance(&self) -> u32 {
+                self.balance
+            }
+        }
+    }
+
+    /// How much this account has.
+    fn balance_of(it: &account::Account) -> u32 {
+        it.balance()
+    }
+",
+    ),
+    (
+        "missing-unsafe",
+        "\
+The compiler can't check that some operations are safe: a call of an `unsafe fn`, a
+dereference of a raw pointer, and a use of a `static mut` or of a `#[thread_local]` static.
+Each needs an `unsafe` block around it, or the body of an `unsafe fn`. Only `&raw const X`
+and `&raw mut X` of a whole `static mut` need none, while those of a part of it, as
+`&raw const X.0`, do.
+
+The block changes nothing in what the operation does. It says that you have made sure of
+what the compiler can't check, so first find out what that is.
+
+This gives the error:
+
+    /// What the pointer points to.
+    unsafe fn read(it: *const u8) -> u8 {
+        unsafe { *it }
+    }
+
+    /// What it points to.
+    fn copy(it: &u8) -> u8 {
+        read(it)
+    }
+
+This doesn't:
+
+    /// What the pointer points to.
+    unsafe fn read(it: *const u8) -> u8 {
+        unsafe { *it }
+    }
+
+    /// What it points to.
+    fn copy(it: &u8) -> u8 {
+        // SAFETY: a reference points to a value that can be read.
+        unsafe { read(it) }
+    }
+",
+    ),
+    (
+        "missing-method",
+        "\
+No method of this name can be called on this value here. If the name is right, look for one
+of these causes. The method is a trait's, and the trait isn't in scope: import it with `use`.
+The trait has no impl for this type, or the type is a parameter without that bound. The
+`impl` with the method is for other type arguments, as `impl Own<u8>` is no help to an
+`Own<u16>`. The method has no `pub`, and is another module's.
+
+Two things that look like a method are none. A function without `self` is called through its
+type, as `Meter::new()`. A function that a field holds is called as `(button.press)()`.
+
+This gives the error:
+
+    mod units {
+        /// A number that can be doubled.
+        pub trait Double {
+            /// Two times the number.
+            fn double(&self) -> u32;
+        }
+
+        impl Double for u8 {
+            fn double(&self) -> u32 {
+                *self as u32 * 2
+            }
+        }
+    }
+
+    /// Two times the number.
+    fn twice(it: u8) -> u32 {
+        it.double()
+    }
+
+This doesn't:
+
+    mod units {
+        /// A number that can be doubled.
+        pub trait Double {
+            /// Two times the number.
+            fn double(&self) -> u32;
+        }
+
+        impl Double for u8 {
+            fn double(&self) -> u32 {
+                *self as u32 * 2
+            }
+        }
+    }
+
+    use units::Double;
+
+    /// Two times the number.
+    fn twice(it: u8) -> u32 {
+        it.double()
+    }
+",
+    ),
+    (
+        "chained-comparison",
+        "\
+Comparison operators such as `<`, `<=`, `==`, `!=`, `>=` and `>` don't chain. Combine
+two comparisons with `&&` instead, or add parentheses when comparing a comparison's result,
+such as `(a < b) == c`.
+
+This gives the error:
+
+    /// Whether the three are in order.
+    fn between(a: u8, b: u8, c: u8) -> bool {
+        a < b < c
+    }
+
+This doesn't:
+
+    /// Whether the three are in order.
+    fn between(a: u8, b: u8, c: u8) -> bool {
+        a < b && b < c
+    }
+",
+    ),
+    (
+        "missing-arm",
+        "\
+A `match` has to have an arm for each value that it may get, so that it always has a result.
+Add the arms that are missing, or a last arm `_` for all the other values. An arm with a guard,
+such as `n if n > 0`, doesn't count, since the guard may be false.
+
+This gives the error:
+
+    /// What a traffic light shows.
+    enum Light {
+        Red,
+        Yellow,
+        Green,
+    }
+
+    /// Whether a car may go.
+    fn may_go(light: Light) -> bool {
+        match light {
+            Light::Red => false,
+            Light::Green => true,
+        }
+    }
+
+This doesn't:
+
+    /// What a traffic light shows.
+    enum Light {
+        Red,
+        Yellow,
+        Green,
+    }
+
+    /// Whether a car may go.
+    fn may_go(light: Light) -> bool {
+        match light {
+            Light::Red | Light::Yellow => false,
+            Light::Green => true,
+        }
+    }
+",
+    ),
+    (
+        "refutable-pattern",
+        "\
+The pattern in a plain `let`, an assignment, a function parameter or a `for` loop has to
+match every value of its type. `Some(n)` can't bind `n` when the value is `None`.
+
+Give the `let` an `else` block that leaves, for example with `return`. In a `for` loop,
+bind each item to a name and use `if let` in the body to skip the ones that don't match.
+
+This gives the error:
+
+    /// The number, or 0 if there is none.
+    fn or_zero(value: Option<u8>) -> u8 {
+        let Some(n) = value;
+        n
+    }
+
+This doesn't:
+
+    /// The number, or 0 if there is none.
+    fn or_zero(value: Option<u8>) -> u8 {
+        let Some(n) = value else {
+            return 0;
+        };
+        n
+    }
+",
+    ),
+    (
+        "malformed-attribute",
+        "\
+The compiler knows the attribute, but its arguments or value have the wrong form.
+Check which arguments the attribute takes and how they are spelled. For example,
+the crate attribute `#![total(derives)]` takes the word `derives`, with a final `s`.
+
+This gives the error:
+
+    #![total(derive)]
+    fn main() {}
+
+This doesn't:
+
+    #![total(derives)]
+    fn main() {}
+",
+    ),
 ];

@@ -66,6 +66,44 @@ impl ByFields {
     }
 }
 
+/// Whether the field is a mutable borrow that ends, so not a `'static` one.
+fn ends_a_loan(field: TypeRef<'_>) -> bool {
+    field.head() == Head::Reference(Access::Unique)
+        && !matches!(field.lifetimes(), [types::Lifetime::Static])
+}
+
+/// A closure's fields are type parameters. Its impl gives the actual type of each capture.
+/// Show the end of each direct mutable borrow, as a derived drop on a written struct does.
+pub(crate) fn show_captures(item: ItemRef<'_>, summaries: &mut Summaries) {
+    let Some((it, ty)) = as_drop(item) else {
+        return;
+    };
+    if it.implementation.get().origin() != Origin::Derived
+        || !matches!(ty.get().origin(), Origin::Closure(_))
+    {
+        return;
+    }
+    let captures = it.bound.subject.children_list();
+    let mut shown = Vec::new();
+    for &(at, field) in &fields_of(ty) {
+        if let Head::Parameter(index) = field.head()
+            && let Some(&capture) = captures.as_slice().get(index as usize)
+            && ends_a_loan(capture)
+        {
+            shown.push(at);
+        }
+    }
+    if !shown.is_empty()
+        && !claims::may_skip_a_drop(it, summaries)
+        && claims::can_state(it, ty, &shown, summaries)
+    {
+        let id = it.implementation.id();
+        let mut by_fields = summaries.by_fields(id);
+        by_fields.shown = shown;
+        summaries.set_by_fields(id, by_fields);
+    }
+}
+
 impl<'a> Drops<'a> {
     pub(crate) fn find(items: ClosedItems<'a>, all: &[Located<'a>]) -> Self {
         let (mut derived, mut by_type) = (Vec::new(), BTreeMap::new());
@@ -199,9 +237,7 @@ impl<'a> Drops<'a> {
         );
         for &(at, field) in &fields_of(derived.ty) {
             let by_bound = self.shows_a_bound(field, summaries);
-            let ends_a_loan = field.head() == Head::Reference(Access::Unique)
-                && !matches!(field.lifetimes(), [types::Lifetime::Static]);
-            if by_bound || ends_a_loan {
+            if by_bound || ends_a_loan(field) {
                 shown.push(at);
             }
             passes_on = passes_on || by_bound;

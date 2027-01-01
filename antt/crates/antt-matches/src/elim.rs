@@ -447,7 +447,7 @@ fn with_a_motive<S: Sem>(
         };
         let (mut before, mut picked) = (0, None::<(_, _, &ConDecl<S::T>)>);
         for (_, declared) in &computing {
-            if let Some((nth, position, decl)) = declared.pick(candidates) {
+            if let Some((nth, position, decl)) = s.picked(declared, candidates) {
                 // No type says which of the two is meant.
                 if let Some((_, _, first)) = picked {
                     let (candidates, place) = ([first.con, decl.con], pattern.at());
@@ -1375,7 +1375,7 @@ fn names_stand_on_recursive_fields<S: Sem>(
             continue;
         };
         // A constructor that is none of X's is the split's to refuse (18.7).
-        let Some((nth, _, decl)) = declared.pick(cons) else {
+        let Some((nth, _, decl)) = s.picked(declared, cons) else {
             continue;
         };
         let of_xs_own_sort = |k: usize| {

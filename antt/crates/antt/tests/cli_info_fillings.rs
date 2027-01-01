@@ -1457,3 +1457,21 @@ fn a_colon_in_a_folder_name_is_part_of_the_file() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn the_step_limit_holds_for_the_check_of_a_core_text() {
+    let dir = fresh("core_limit");
+    let church = include_str!("../../../fixtures/accept/core/Church.core.antt");
+    common::write(dir.join("C.core.antt"), church).expect("written");
+    let said = |args: &[&str]| {
+        let out = antt(&dir, args);
+        String::from_utf8_lossy(&out.stdout).contains("ResourceLimit")
+    };
+    assert!(said(&["tokens", "--step-limit", "1", "C.core.antt"]));
+    assert!(said(&["info", "--step-limit", "1", "C.core.antt:1:1"]));
+    let whole = antt(&dir, &["tokens", "C.core.antt"]);
+    assert_eq!(whole.status.code(), Some(0), "{whole:?}");
+    assert!(!String::from_utf8_lossy(&whole.stdout).contains("ResourceLimit"));
+    json_of(&whole);
+    std::fs::remove_dir_all(&dir).ok();
+}

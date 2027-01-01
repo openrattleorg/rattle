@@ -1,0 +1,150 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A build after edits must check the same program as a first build for that target.
+
+use base::{ItemId, Span};
+use driver::{Change, LoadError, Platform, Session};
+use engine::Mode;
+use files::Memory;
+use limits::{CompilationConfig, EffortConfig};
+use pool::Pool;
+
+const ROOT: &str = "src/lib.rs";
+
+fn open(mode: Mode, platform: Platform) -> Session {
+    let (limits, effort) = (CompilationConfig::default(), EffortConfig::default());
+    let mut session = Session::new(mode, "app", limits, effort, Vec::new(), &[]);
+    session.set_platform(platform);
+    session
+}
+
+/// As in an incremental build, but suspect every file and folder. Don't let a full load
+/// hide a stale answer from the path that only replaces a module's text.
+pub(crate) fn reload(session: &mut Session, files: &Memory, root: &str) -> Result<(), (String, LoadError)> {
+    let pool = Pool::new(1);
+    let count = session.modules().len();
+    if count == 0
+        || !session.has_every_file()
+        || (0..count).any(|i| !session.is_in_place(files, i))
+        || (0..count).any(|i| session.read_again(files, root, i) == Change::Structure)
+    {
+        session.load(files, root, &pool)?;
+    }
+    session.load_asked(files, root, &pool)
+}
+
+fn declared(session: &Session) -> Vec<(ItemId, &str)> {
+    let mut modules = Vec::new();
+    for (i, file) in session.modules().iter().enumerate() {
+        if session.is_declared(i) {
+            modules.push((file.id(), file.path()));
+        }
+    }
+    modules
+}
+
+/// Two cfg arms can have the same name and type. Compare which definition supplied it.
+fn definitions(session: &Session) -> Vec<(ItemId, ItemId, Span)> {
+    let mut found = Vec::new();
+    for item in session.items().added() {
+        if let Some((module, written)) = session.written(item.id()) {
+            found.push((item.id(), module, written.span()));
+        }
+    }
+    found.sort_by_key(|it| it.0);
+    found
+}
+
+pub(crate) fn compare(warm: &mut Session, fresh: &mut Session) -> Result<Vec<u8>, String> {
+    let pool = Pool::new(1);
+    let got = crate::edits::checked(warm, &pool);
+    let expected = crate::edits::checked(fresh, &pool);
+    assert_eq!(got, expected);
+    // A failed resolution need not have installed any of the new definitions.
+    if got.is_ok() {
+        assert_eq!(declared(warm), declared(fresh));
+        assert_eq!(definitions(warm), definitions(fresh));
+    }
+    got
+}
+
+fn step(warm: &mut Session, files: &Memory, platform: Platform) -> Result<Vec<u8>, String> {
+    let (mut fresh, pool) = (open(Mode::OneShot, platform), Pool::new(1));
+    let loaded = reload(warm, files, ROOT).map_err(|error| format!("{error:?}"));
+    let clean = fresh
+        .load(files, ROOT, &pool)
+        .and_then(|_| fresh.load_asked(files, ROOT, &pool));
+    assert_eq!(loaded, clean.map_err(|error| format!("{error:?}")));
+    loaded?;
+    compare(warm, &mut fresh)
+}
+
+#[test]
+fn a_twin_arrives_changes_and_leaves() {
+    let (mut windows, mut linux) = (
+        open(Mode::Incremental, Platform::Windows),
+        open(Mode::Incremental, Platform::Linux),
+    );
+    let mut files = Memory::new();
+    files.insert(ROOT, b"mod a; pub fn result() -> u8 { a::value() }".to_vec());
+    files.insert("src/a.rt", b"pub fn value() -> u8 { 1 }".to_vec());
+    let plain = step(&mut linux, &files, Platform::Linux).unwrap();
+    assert_eq!(step(&mut windows, &files, Platform::Windows).unwrap(), plain);
+
+    let twin = "src/a.windows.rt";
+    files.insert(twin, b"pub fn value() -> u8 { 2 }".to_vec());
+    let first = step(&mut windows, &files, Platform::Windows).unwrap();
+    assert!(first != plain);
+    assert_eq!(windows.modules()[1].path(), twin);
+    assert_eq!(step(&mut linux, &files, Platform::Linux).unwrap(), plain);
+
+    files.insert(twin, b"pub fn value() -> u8 { 3 }".to_vec());
+    // Stop after reading the new text, before checking it. On retry no file has changed again.
+    assert!(windows.read_again(&files, ROOT, 1) == Change::Text);
+    let second = step(&mut windows, &files, Platform::Windows).unwrap();
+    assert!(second != first && second != plain);
+    files.insert(twin, b"pub fn value() -> u8 { false }".to_vec());
+    assert!(step(&mut windows, &files, Platform::Windows).is_err());
+    assert_eq!(step(&mut linux, &files, Platform::Linux).unwrap(), plain);
+
+    files.insert(twin, b"mod child; pub fn value() -> u8 { child::get() }".to_vec());
+    let missing = step(&mut windows, &files, Platform::Windows).unwrap_err();
+    assert!(missing.contains("src/a/child.rt"), "{missing}");
+    files.insert("src/a/child.rt", b"pub fn get() -> u8 { 4 }".to_vec());
+    let nested = step(&mut windows, &files, Platform::Windows).unwrap();
+    assert!(nested != second);
+    files.remove("src/a/child.rt");
+    assert_eq!(step(&mut windows, &files, Platform::Windows).unwrap_err(), missing);
+    files.remove(twin);
+    assert_eq!(step(&mut windows, &files, Platform::Windows).unwrap(), plain);
+    assert_eq!(windows.modules()[1].path(), "src/a.rt");
+}
+
+#[test]
+fn the_same_public_name_selects_different_bodies_in_one_file() {
+    let (mut windows, mut linux) = (
+        open(Mode::Incremental, Platform::Windows),
+        open(Mode::Incremental, Platform::Linux),
+    );
+    let mut files = Memory::new();
+    let text = "#[cfg(windows)] pub fn value() -> u8 { 2 }\n#[cfg(unix)] pub fn value() -> u8 { 1 }";
+    files.insert(ROOT, text.as_bytes().to_vec());
+    let win = step(&mut windows, &files, Platform::Windows).unwrap();
+    let unix = step(&mut linux, &files, Platform::Linux).unwrap();
+    assert!(win != unix);
+    assert!(definitions(&windows) != definitions(&linux));
+    let pool = Pool::new(1);
+    let interface = windows.interface(&pool).unwrap();
+    assert!(interface.is_same(&linux.interface(&pool).unwrap()));
+
+    files.insert(ROOT, text.replace("2", "3").into_bytes());
+    assert!(step(&mut windows, &files, Platform::Windows).unwrap() != win);
+    assert!(interface.is_same(&windows.interface(&pool).unwrap()));
+    assert_eq!(step(&mut linux, &files, Platform::Linux).unwrap(), unix);
+    files.insert(ROOT, text.replace("1", "false").into_bytes());
+    assert_eq!(step(&mut windows, &files, Platform::Windows).unwrap(), win);
+    assert!(step(&mut linux, &files, Platform::Linux).is_err());
+    files.insert(ROOT, text.as_bytes().to_vec());
+    assert_eq!(step(&mut linux, &files, Platform::Linux).unwrap(), unix);
+}

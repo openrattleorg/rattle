@@ -1,0 +1,83 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The statements of docs/language/threads.md where Rust does otherwise. `rustc` refuses this program.
+
+use std::convert::Infallible;
+use std::error::Error;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::thread;
+
+// reference: thread.join-error
+fn next() -> Result<i32, Box<dyn Error>> {
+    Ok(thread::spawn(|| 1).join()? + 1)
+}
+
+fn joining() {
+    let result: Result<i32, Infallible> = thread::spawn(|| 1).join();
+    let same: thread::Result<i32> = result;
+    let Ok(one) = same;
+    println!("{} {:?}", one, next().ok());
+}
+
+// reference: lock.unsized
+trait Shape {
+    fn area(&self) -> i32;
+}
+
+struct Square(i32);
+
+impl Shape for Square {
+    fn area(&self) -> i32 {
+        self.0 * self.0
+    }
+}
+
+fn unsized_locks() {
+    let shapes: Vec<Arc<Mutex<dyn Shape + Send>>> = vec![Arc::new(Mutex::new(Square(2)))];
+    let counted: Rc<RwLock<dyn Shape>> = Rc::new(RwLock::new(Square(1)));
+    let square = RwLock::new(Square(3));
+    let shape: &RwLock<dyn Shape> = &square;
+    print!("{} ", counted.read().unwrap().area());
+    println!("{} {}", shapes[0].lock().unwrap().area(), shape.read().unwrap().area());
+}
+
+// reference: lock.poison
+fn get(count: &Mutex<i32>) -> i32 {
+    *count.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// reference: lock.unused
+fn unused_guard() {
+    let count = Mutex::new(1);
+    print!("{} {} ", get(&count), count.is_poisoned());
+    let _ = count.lock().unwrap();
+    println!("{}", count.try_lock().is_ok());
+}
+
+struct Loud(&'static str);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("dropping {}", self.0);
+    }
+}
+
+// reference: local.main, scope.locals
+thread_local! {
+    static HELD: Loud = Loud("a value");
+}
+
+fn main() {
+    joining();
+    unsized_locks();
+    unused_guard();
+    thread::scope(|scope| {
+        scope.spawn(|| HELD.with(|held| println!("the thread has {}", held.0)));
+    });
+    println!("the scope has ended");
+    HELD.with(|held| println!("main has {}", held.0));
+}

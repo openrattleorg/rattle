@@ -3,7 +3,8 @@
 
 //! Modules whose `mod name;` a macro writes.
 
-use driver::{Change, Session};
+use crate::selection::{compare, reload};
+use driver::{Platform, Session};
 use engine::Mode;
 use files::Memory;
 use limits::{CompilationConfig, EffortConfig};
@@ -223,24 +224,67 @@ fn a_module_that_a_macro_writes_has_no_files() {
     }
 }
 
-/// Reads each file again, as a build does after an edit, and compares with a clean build.
-fn rebuilds(session: &mut Session, files: &Memory) -> bool {
-    let mut is_moved = !session.has_every_file() || session.modules().is_empty();
-    for position in 0..session.modules().len() {
-        is_moved = is_moved
-            || !session.is_in_place(files, position)
-            || session.read_again(files, ROOT, position) == Change::Structure;
-    }
-    if is_moved {
-        assert!(session.load(files, ROOT, &Pool::new(1)).is_ok());
-    }
-    assert!(session.load_asked(files, ROOT, &Pool::new(1)).is_ok());
-
+/// Applies the edits and returns a clean build for comparison.
+fn rebuilds(session: &mut Session, files: &Memory, platform: Platform) -> Session {
+    assert!(reload(session, files, ROOT).is_ok());
     let mut fresh = open(Mode::OneShot);
+    fresh.set_platform(platform);
     load(&mut fresh, files);
-    let clean = checked(&mut fresh);
-    assert_eq!(checked(session), clean);
-    clean.is_ok()
+    fresh
+}
+
+#[test]
+fn a_file_read_for_a_macro_counts_only_while_declared() {
+    let kept = "mod os; low::first!({ mod extra; });";
+    let dropped = "mod os; low::first!({} mod extra;);";
+    let child = "src/extra/child.rs";
+    let good = "pub fn f() -> u8 { crate::os::f() }";
+    let mut files = memory(&[
+        (ROOT, kept),
+        ("src/os.rt", "pub fn f() -> bool { true }"),
+        ("src/os.windows.rt", "pub fn f() -> u8 { 1 }"),
+        ("src/extra.rs", "low::named!(child); pub fn f() -> u8 { child::f() }"),
+        (child, good),
+    ]);
+    let mut session = open(Mode::Incremental);
+    session.set_platform(Platform::Windows);
+    let build = |session: &mut Session, files: &Memory| {
+        let mut fresh = rebuilds(session, files, Platform::Windows);
+        compare(session, &mut fresh)
+    };
+    let check_paths = |session: &Session, extra: bool| {
+        let read = paths(session);
+        assert!(read.contains(&"src/extra.rs"));
+        assert!(read.contains(&"src/os.windows.rt"));
+        if extra {
+            assert!(read.contains(&child));
+        }
+        for (i, module) in session.modules().iter().enumerate() {
+            let path = module.path();
+            let declared = extra || path == ROOT || path == "src/os.windows.rt";
+            assert_eq!(session.is_declared(i), declared, "{path}");
+        }
+    };
+
+    let active = build(&mut session, &files).expect("the macro asks for the child");
+    check_paths(&session, true);
+
+    // Reading `extra.rs` speculatively must not make it or its child part of the crate.
+    files.insert(ROOT, dropped.as_bytes().to_vec());
+    let inactive = build(&mut session, &files).expect("neither file is declared");
+    check_paths(&session, false);
+    files.insert(child, b"pub fn f() -> u8 { false }".to_vec());
+    assert_eq!(build(&mut session, &files), Ok(inactive));
+
+    files.insert(ROOT, kept.as_bytes().to_vec());
+    assert!(build(&mut session, &files).is_err());
+    files.remove(child);
+    let error = build(&mut session, &files).expect_err("the declared child is missing");
+    assert!(error.contains("MissingModuleFile"), "{error}");
+
+    files.insert(child, good.as_bytes().to_vec());
+    assert_eq!(build(&mut session, &files), Ok(active));
+    check_paths(&session, true);
 }
 
 #[test]
@@ -295,6 +339,9 @@ fn edits_are_seen() {
         ),
     ] {
         files.insert(path, text.as_bytes().to_vec());
-        assert_eq!(rebuilds(&mut session, &files), compiles, "{path}: {text}");
+        let mut fresh = rebuilds(&mut session, &files, Platform::Linux);
+        let clean = checked(&mut fresh);
+        assert_eq!(checked(&mut session), clean);
+        assert_eq!(clean.is_ok(), compiles, "{path}: {text}");
     }
 }

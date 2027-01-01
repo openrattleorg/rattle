@@ -345,6 +345,10 @@ fn collect_text(element: &Element, out: &mut String, include_hidden: bool) {
     }
 }
 
+/// Takes the first nonempty name from `aria-labelledby`, `aria-label`,
+/// host markup, eligible content, `title`, and `placeholder`, in that order.
+/// For form fields, a nonempty indexed label comes before the wrapping label.
+/// Returns an empty string if no source names the node.
 fn name(node: &Node, role: &Role, index: &Index<'_>, label: Option<&str>) -> String {
     if let Some(ids) = attr(node, "aria-labelledby") {
         let mut name = String::new();
@@ -398,6 +402,8 @@ fn name(node: &Node, role: &Role, index: &Index<'_>, label: Option<&str>) -> Str
     host
 }
 
+/// Reads native and ARIA states. The role decides whether `checked`
+/// applies and how `checked` and `selected` fall back to native flags.
 fn states(node: &Node, role: &Role) -> States {
     let checked = match role {
         Role::CheckBox | Role::Radio | Role::Switch => Some(match attr(node, "aria-checked") {
@@ -436,6 +442,8 @@ pub fn tree(root: &Element) -> A11yNode {
     A11yNode { role: Role::Group, name: String::new(), states: States::default(), path: Vec::new(), children: top }
 }
 
+/// Appends accessible nodes, skipping hidden subtrees and lifting children
+/// of elements with no role without changing their element paths.
 fn build(element: &Element, index: &Index<'_>, path: &mut Path, label: Option<&str>, out: &mut Vec<A11yNode>) {
     let node = match element {
         Element::Text(text) if !text.trim().is_empty() => {
@@ -513,6 +521,8 @@ pub fn focus_order(root: &Element) -> Vec<Path> {
     stops.into_iter().map(|(_, path)| path).collect()
 }
 
+/// Appends the Tab index and element path of each stop in document order,
+/// skipping hidden subtrees. `focus_order` sorts the stops afterward.
 fn collect_stops(element: &Element, path: &mut Path, out: &mut Vec<(i32, Path)>) {
     let Element::Node(node) = element else {
         return;
@@ -559,6 +569,7 @@ pub enum Problem {
     InputWithoutLabel,
 }
 
+/// An accessibility problem and the path to its original element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Warning {
     pub path: Path,
@@ -573,6 +584,7 @@ pub fn check(root: &Element) -> Vec<Warning> {
     warnings
 }
 
+/// Appends warnings for unnamed images and controls throughout the subtree.
 fn visit_check(node: &A11yNode, out: &mut Vec<Warning>) {
     if node.name.is_empty() {
         let problem = match &node.role {

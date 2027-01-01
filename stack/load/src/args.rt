@@ -1,0 +1,233 @@
+//! The command line: `load URL [options]` and `load soak URL --pid PID --duration TIME [options]`.
+//!
+//! Owns: `Args`, `parse`, `parse_duration` and `parse_size`. Never absorbs: running anything,
+//! which is `main.rt`.
+//!
+//! The properties it keeps, tested in `tests.rt`: an option is read as `--name value` or
+//! `--name=value`, and the short forms `-c -d -n -r -X -H` as `-c 8`; a duration is a number
+//! and `ms`, `s`, `m` or `h`; a size is a number and an optional `K`, `M` or `G` (powers of
+//! 1024); a value that is not a number, is zero where zero means nothing, or is missing, an
+//! unknown option, a second URL, and options of `soak` on a plain run are refused with a
+//! message that names them; with neither `--duration` nor `--requests` a run lasts 10 s; a
+//! soak needs `--pid` and `--duration`; a run is aimed at private addresses unless `--public`.
+
+use std::time::Duration;
+
+pub const USAGE: &str = "\
+usage: load URL [options]                      send requests to an http:// server and report
+       load soak URL --pid PID --duration TIME [options]
+                                               the same, long, and fail if the server (process PID, Linux)
+                                               grows past a bound or if requests fail
+
+  -c, --connections N     connections, one thread each (default 8)
+  -d, --duration TIME     how long to send: 10s, 500ms, 2m, 1h (default 10s unless -n is given)
+  -n, --requests N        how many requests to send in all
+  -r, --rate N            requests a second in all, at fixed times (latency counts from when each was due)
+                          without it each connection sends when its last answer has come
+  -X, --method METHOD     default GET
+  -H, --header 'Name: value'    a request field; may be repeated
+      --body FILE         the file is the request body
+      --timeout TIME      for each request (default 10s)
+      --new-connections   a new connection for each request (default: keep them)
+      --public            allow a server that is not on this machine or a private network (yours only)
+
+soak only:
+      --pid PID           the server's process id
+      --interval TIME     time between looks at the process (default 10s)
+      --warmup TIME       the baseline is taken after this (default 30s)
+      --max-memory-growth SIZE   the most memory may grow past the baseline (default 64M)
+      --max-open-files-growth N  the most files and sockets may be added (default 16)
+      --max-failures N    the most requests that may fail after the baseline (default 0)";
+
+/// What the command line asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Args {
+    pub soak: bool,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body_file: Option<String>,
+    pub connections: usize,
+    pub keep_alive: bool,
+    pub duration: Option<Duration>,
+    pub requests: Option<u64>,
+    pub rate: Option<u64>,
+    pub timeout: Duration,
+    pub public: bool,
+    pub pid: Option<u32>,
+    pub interval: Duration,
+    pub warmup: Duration,
+    pub max_memory_growth: u64,
+    pub max_open_files_growth: u64,
+    pub max_failures: u64,
+}
+
+/// A duration like `10s`, `500ms`, `1.5m` or `2h`.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let bad = || format!("{text:?} is not a time: write a number and ms, s, m or h, as 500ms or 10s");
+    let (number, unit) = if let Some(n) = text.strip_suffix("ms") {
+        (n, 0.001)
+    } else if let Some(n) = text.strip_suffix('s') {
+        (n, 1.0)
+    } else if let Some(n) = text.strip_suffix('m') {
+        (n, 60.0)
+    } else if let Some(n) = text.strip_suffix('h') {
+        (n, 3600.0)
+    } else {
+        return Err(bad());
+    };
+    let value: f64 = number.parse().map_err(|_| bad())?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(bad());
+    }
+    Duration::try_from_secs_f64(value * unit).map_err(|_| bad())
+}
+
+/// A size like `4096`, `512K`, `64M` or `1G`, in bytes.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let bad = || format!("{text:?} is not a size: write a number and an optional K, M or G, as 64M");
+    let (number, unit) = match text.chars().last() {
+        Some('K') => (&text[..text.len() - 1], 1u64 << 10),
+        Some('M') => (&text[..text.len() - 1], 1 << 20),
+        Some('G') => (&text[..text.len() - 1], 1 << 30),
+        _ => (text, 1),
+    };
+    number.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)).ok_or_else(bad)
+}
+
+/// Reads the number of the option `name`; zero is an error unless `zero_ok`.
+fn number<T: std::str::FromStr + PartialEq + Default>(name: &str, text: &str, zero_ok: bool) -> Result<T, String> {
+    let n: T = text.parse().map_err(|_| format!("{name}: {text:?} is not a whole number"))?;
+    if !zero_ok && n == T::default() {
+        return Err(format!("{name}: must not be zero"));
+    }
+    Ok(n)
+}
+
+/// Reads the words behind `load`, or says which of them is wrong.
+pub fn parse(words: &[String]) -> Result<Args, String> {
+    let mut words = words.iter().cloned().peekable();
+    let soak = words.peek().is_some_and(|w| w == "soak");
+    if soak {
+        words.next();
+    }
+    let mut a = Args {
+        soak,
+        url: String::new(),
+        method: "GET".to_string(),
+        headers: Vec::new(),
+        body_file: None,
+        connections: 8,
+        keep_alive: true,
+        duration: None,
+        requests: None,
+        rate: None,
+        timeout: Duration::from_secs(10),
+        public: false,
+        pid: None,
+        interval: Duration::from_secs(10),
+        warmup: Duration::from_secs(30),
+        max_memory_growth: 64 << 20,
+        max_open_files_growth: 16,
+        max_failures: 0,
+    };
+    let mut soak_only = Vec::new();
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            if !a.url.is_empty() {
+                return Err(format!("a second URL, {word:?}: one server at a time"));
+            }
+            a.url = word;
+            continue;
+        }
+        let (name, inline) = match word.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n.to_string(), Some(v.to_string())),
+            _ => (word.clone(), None),
+        };
+        let flag = !matches!(
+            name.as_str(),
+            "--new-connections" | "--public"
+        );
+        let value = if flag {
+            match inline {
+                Some(v) => v,
+                None => words.next().ok_or_else(|| format!("{name} needs a value"))?,
+            }
+        } else if inline.is_some() {
+            return Err(format!("{name} takes no value"));
+        } else {
+            String::new()
+        };
+        match name.as_str() {
+            "-c" | "--connections" => a.connections = number(&name, &value, false)?,
+            "-d" | "--duration" => {
+                let d = parse_duration(&value)?;
+                if d.is_zero() {
+                    return Err("--duration must not be zero".to_string());
+                }
+                a.duration = Some(d);
+            }
+            "-n" | "--requests" => a.requests = Some(number(&name, &value, false)?),
+            "-r" | "--rate" => a.rate = Some(number(&name, &value, false)?),
+            "-X" | "--method" => a.method = value,
+            "-H" | "--header" => {
+                let (n, v) = value.split_once(':').ok_or_else(|| format!("{name}: {value:?} is not 'Name: value'"))?;
+                a.headers.push((n.trim().to_string(), v.trim().to_string()));
+            }
+            "--body" => a.body_file = Some(value),
+            "--timeout" => {
+                a.timeout = parse_duration(&value)?;
+                if a.timeout.is_zero() {
+                    return Err("--timeout must not be zero".to_string());
+                }
+            }
+            "--new-connections" => a.keep_alive = false,
+            "--public" => a.public = true,
+            "--pid" => {
+                soak_only.push(name.clone());
+                a.pid = Some(number(&name, &value, false)?);
+            }
+            "--interval" => {
+                soak_only.push(name.clone());
+                a.interval = parse_duration(&value)?;
+                if a.interval.is_zero() {
+                    return Err("--interval must not be zero".to_string());
+                }
+            }
+            "--warmup" => {
+                soak_only.push(name.clone());
+                a.warmup = parse_duration(&value)?;
+            }
+            "--max-memory-growth" => {
+                soak_only.push(name.clone());
+                a.max_memory_growth = parse_size(&value)?;
+            }
+            "--max-open-files-growth" => {
+                soak_only.push(name.clone());
+                a.max_open_files_growth = number(&name, &value, true)?;
+            }
+            "--max-failures" => {
+                soak_only.push(name.clone());
+                a.max_failures = number(&name, &value, true)?;
+            }
+            _ => return Err(format!("unknown option {name:?}")),
+        }
+    }
+    if a.url.is_empty() {
+        return Err("no URL".to_string());
+    }
+    if a.soak {
+        if a.pid.is_none() {
+            return Err("soak needs --pid, the process id of the server".to_string());
+        }
+        if a.duration.is_none() {
+            return Err("soak needs --duration".to_string());
+        }
+    } else if let Some(name) = soak_only.first() {
+        return Err(format!("{name} is an option of `load soak`"));
+    }
+    if a.duration.is_none() && a.requests.is_none() {
+        a.duration = Some(Duration::from_secs(10));
+    }
+    Ok(a)
+}

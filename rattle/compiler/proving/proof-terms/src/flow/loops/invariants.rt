@@ -45,7 +45,26 @@ impl<'a> Builder<'a> {
         found
     }
 
-    pub(super) fn declare_invariant(&mut self, name: &str, outside: &State<'a>) -> Clause<'a> {
+    /// The clause for the loop's invariant, or `None` if it is trivial or the author gives just a measure.
+    pub(super) fn loop_invariant(&mut self, name: &str, outside: &State<'a>) -> Option<Clause<'a>> {
+        // The converse of leaving out a `for` loop's measure. A missing field alone
+        // says nothing: the author may have given the whole record by another name.
+        if self.is_total() && self.has_given() {
+            let field = format!("{}.{name}", self.name);
+            if self.is_declared(&format!("{field}-measure")) && !self.is_declared(&field) {
+                return None;
+            }
+        }
+        // Even a loop with no `given` needs its fields in the suggested record.
+        let clause = self.declare_invariant(name, outside);
+        if self.has_trivial_invariants() {
+            None
+        } else {
+            Some(clause)
+        }
+    }
+
+    fn declare_invariant(&mut self, name: &str, outside: &State<'a>) -> Clause<'a> {
         let (x, variables) = (self.exprs, self.named_variables(true));
         let mut initial = Vec::new();
         let arguments = self.asked.parts.ty(x, self.state.arguments);

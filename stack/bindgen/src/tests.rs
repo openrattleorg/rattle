@@ -6,11 +6,12 @@ use std::fs;
 #[cfg(unix)]
 use std::path::PathBuf;
 
-use crate::lex;
+use crate::lex::{self, Token};
 use crate::parse;
 use crate::run;
 #[cfg(unix)]
 use crate::run::Options;
+use crate::value::Value;
 use crate::write::{self, Written};
 
 /// The module for `header`, whose text needs no preprocessor.
@@ -57,6 +58,25 @@ fn options(folder: &PathBuf, header: &str, compiler: &[&str]) -> Options {
 }
 
 #[test]
+fn line_tokens_preserves_spelling_and_order() {
+    assert_eq!(
+        lex::line_tokens(" \tint count = 12;"),
+        vec![
+            Token::Word("int".to_string()),
+            Token::Word("count".to_string()),
+            Token::Sign("="),
+            Token::Number("12".to_string()),
+            Token::Sign(";"),
+        ],
+    );
+    // The hex exponent sign is part of the number even without spaces.
+    assert_eq!(
+        lex::line_tokens("0x1p-2<=.5"),
+        vec![Token::Number("0x1p-2".to_string()), Token::Sign("<="), Token::Number(".5".to_string())],
+    );
+}
+
+#[test]
 fn numbers_in_any_spelling_get_their_type() {
     has("long unsigned int a(short, signed char, char);", "pub fn a(arg1: c_short, arg2: c_schar, arg3: c_char) -> c_ulong;");
     has("unsigned b(long long int x, unsigned long long);", "pub fn b(x: c_longlong, arg2: c_ulonglong) -> c_uint;");
@@ -81,6 +101,24 @@ fn a_pointer_to_a_function_may_be_null() {
     has(header, "pub fn set(next: Option<extern \"C\" fn(c_int)>, by: compare) -> Option<extern \"C\" fn(c_int)>;");
     // Its arguments can't be said, so it is an address.
     has("void on(int (*print)(const char *, ...));", "pub fn on(print: *const c_void);");
+}
+
+#[test]
+fn a_block_is_an_address() {
+    // As in Apple's glob.h: the block in the struct used to take `find` with it.
+    let header = "typedef struct { int (^on_block)(const char *, int); const int *(^last)(void); } found;
+int find(const char *, found *);
+int find_with(const char *, int (^by)(const char *, ...), found *);
+typedef void (^handler)(int token);
+const char *watch(handler, void (^const *all)(void));";
+    let written = module(header);
+    assert!(written.left_out.is_empty(), "{:?}", written.left_out);
+    has(header, "pub on_block: *mut c_void,");
+    has(header, "pub last: *mut c_void,");
+    has(header, "pub fn find(arg1: *const c_char, arg2: *mut found) -> c_int;");
+    has(header, "pub fn find_with(arg1: *const c_char, by: *mut c_void, arg3: *mut found) -> c_int;");
+    has(header, "pub type handler = *mut c_void;");
+    has(header, "pub fn watch(arg1: handler, all: *const *mut c_void) -> *const c_char;");
 }
 
 #[test]
@@ -168,6 +206,30 @@ fn macros_are_constants_with_cs_type_and_value() {
     has(header, "pub const TENTH: c_double = 1.0e-1;");
     let none = rattle("#define A\n#define B int\n#define C(x) 1\n#define D D\n#define E (1 / 0)\n#define F C(2)\n#define G 1\n#undef G\n#define H 1.0L\nint i(void);");
     assert!(!none.contains("pub const"), "{none}");
+}
+
+#[test]
+fn literal_chooses_a_signed_type_for_decimal_integers() {
+    for (text, number, long) in [
+        ("42", 42, false),
+        ("2147483647", 2147483647, false),
+        ("2147483648", 2147483648, true),
+    ] {
+        assert_eq!(Value::literal(text), Some(Value { number, unsigned: false, long }), "{text}");
+    }
+    assert_eq!(Value::literal("9223372036854775808"), None);
+}
+
+#[test]
+fn negated_keeps_the_type_and_follows_its_bounds() {
+    assert_eq!(
+        Value::int(7).negated(),
+        Some(Value { number: -7, unsigned: false, long: false }),
+    );
+    assert_eq!(Value::int(i128::from(i32::MIN)).negated(), None);
+
+    let one = Value { number: 1, unsigned: true, long: false };
+    assert_eq!(one.negated(), Some(Value { number: i128::from(u32::MAX), ..one }));
 }
 
 #[test]

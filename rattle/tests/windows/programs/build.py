@@ -84,26 +84,50 @@ crate_keys = {}
 
 @cache
 def file_hash(path):
+    """Return the SHA-256 digest of a file's contents."""
     return hashlib.sha256(Path(path).read_bytes()).digest()
+
+
+def tool_digest(path):
+    """Return a deterministic fingerprint covering a tool's path, size, mtime, and contents (handling missing files)."""
+    digest = hashlib.sha256()
+    digest.update(os.path.normcase(os.path.abspath(path)).encode("utf-8") + b"\0")
+    try:
+        info = os.stat(path)
+        digest.update(f"{info.st_size}:{info.st_mtime_ns}\0".encode("ascii"))
+        digest.update(file_hash(path))
+    except OSError:
+        digest.update(b"missing\0")
+    return digest.digest()
+
+
+def force_rebuild():
+    """True when `REBUILD` asks to ignore cached outputs (`1`, `true`, etc.; not unset, empty, or `0`)."""
+    return os.environ.get("REBUILD", "") not in ("", "0")
 
 
 def build_key(info, *tools):
     """Crates are built in dependency order, so each key already covers the crates below it."""
-    digest = hashlib.sha256(json.dumps([target, info]).encode())
+    digest = hashlib.sha256(json.dumps([target, info], sort_keys=True, separators=(",", ":")).encode("utf-8"))
     for tool in tools:
-        digest.update(file_hash(tool))
+        digest.update(b"tool\0" + tool_digest(tool))
     for dep in info["deps"]:
-        digest.update(crate_keys[dep])
+        digest.update(b"dep\0" + dep.encode("utf-8") + b"\0" + crate_keys[dep])
     # As in tests/checks/builder.py, include modules and files read by include_bytes! and include_str!.
     folder = (Path(rattle) / info["root"]).parent
-    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
-        digest.update(str(path.relative_to(folder)).encode() + b"\0" + file_hash(path))
+    if folder.is_dir():
+        for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+            digest.update(b"src\0" + path.relative_to(folder).as_posix().encode("utf-8") + b"\0" + file_hash(path))
     return digest.digest()
 
 
 def can_reuse(stamp, key, outputs):
-    if (not os.environ.get("REBUILD") and stamp.exists() and stamp.read_bytes() == key
-            and all(os.path.isfile(path) for path in outputs)):
+    """True when cached outputs exist, `REBUILD` is not set, and the recorded key matches `key`."""
+    try:
+        matches = stamp.is_file() and stamp.read_bytes() == key
+    except OSError:
+        matches = False
+    if not force_rebuild() and matches and all(os.path.isfile(path) for path in outputs):
         return True
     # A failed rebuild can leave some of the old outputs in place.
     stamp.unlink(missing_ok=True)

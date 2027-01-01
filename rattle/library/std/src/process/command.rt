@@ -33,17 +33,23 @@ pub struct Stdio(pub(crate) Joined);
 
 impl Stdio {
     /// The parent gets one end of a new pipe.
-    pub fn piped() -> Stdio {
+    pub fn piped() -> Stdio
+        ensures { result.field-0 ≡ types.Piped }
+    {
         Stdio(Joined::Piped)
     }
 
     /// The child uses the parent's stream.
-    pub fn inherit() -> Stdio {
+    pub fn inherit() -> Stdio
+        ensures { result.field-0 ≡ types.Inherit }
+    {
         Stdio(Joined::Inherit)
     }
 
     /// The child reads nothing from this, or its writes go nowhere.
-    pub fn null() -> Stdio {
+    pub fn null() -> Stdio
+        ensures { result.field-0 ≡ types.Null }
+    {
         Stdio(Joined::Null)
     }
 }
@@ -167,7 +173,9 @@ impl Command {
 
     /// The child gets only the variables that `env` sets after this.
     #[partial]
-    pub fn env_clear(&mut self) -> &mut Command {
+    pub fn env_clear(&mut self) -> &mut Command
+        ensures { (result.old ≡ record self.old { changes = []; clear = true }) × (self.new ≡ result.new) }
+    {
         self.changes.clear();
         self.clear = true;
         self
@@ -188,25 +196,33 @@ impl Command {
 
     /// The directory that the child starts in. A relative path is the parent's, not the new program's.
     #[partial]
-    pub fn current_dir<P: AsPath + Drop>(&mut self, directory: P) -> &mut Command {
+    pub fn current_dir<P: AsPath + Drop>(&mut self, directory: P) -> &mut Command
+        ensures { (result.old ≡ record self.old { directory = Some (P-AsPath.text directory) }) × (self.new ≡ result.new) }
+    {
         self.directory = Some(directory.to_path());
         self
     }
 
     #[partial]
-    pub fn stdin(&mut self, stream: Stdio) -> &mut Command {
+    pub fn stdin(&mut self, stream: Stdio) -> &mut Command
+        ensures { (result.old ≡ record self.old { input = Some stream.field-0 }) × (self.new ≡ result.new) }
+    {
         self.input = Some(stream.0);
         self
     }
 
     #[partial]
-    pub fn stdout(&mut self, stream: Stdio) -> &mut Command {
+    pub fn stdout(&mut self, stream: Stdio) -> &mut Command
+        ensures { (result.old ≡ record self.old { output = Some stream.field-0 }) × (self.new ≡ result.new) }
+    {
         self.output = Some(stream.0);
         self
     }
 
     #[partial]
-    pub fn stderr(&mut self, stream: Stdio) -> &mut Command {
+    pub fn stderr(&mut self, stream: Stdio) -> &mut Command
+        ensures { (result.old ≡ record self.old { errors = Some stream.field-0 }) × (self.new ≡ result.new) }
+    {
         self.errors = Some(stream.0);
         self
     }
@@ -224,12 +240,21 @@ impl Command {
     /// The changes that were made, by name. A variable that was taken away has `None`. It says nothing of the
     /// variables that the child inherits.
     #[partial]
-    pub fn get_envs(&self) -> CommandEnvs<'_> {
+    pub fn get_envs(&self) -> CommandEnvs<'_>
+        ensures { result.rest.now ≡ self.now.changes }
+    {
         CommandEnvs { rest: self.changes.as_slice() }
     }
 
     #[partial]
-    pub fn get_current_dir(&self) -> Option<RefPath<'_>> {
+    pub fn get_current_dir(&self) -> Option<RefPath<'_>>
+        ensures {
+            elim self.now.directory [
+              | Some directory ↦ (path : _) × (result ≡ Some path) × (path.bytes.now ≡ directory)
+              | None ↦ result ≡ None
+            ]
+        }
+    {
         match &self.directory {
             Some(directory) => Some(RefPath::of(directory.as_slice())),
             None => None,
@@ -315,6 +340,19 @@ pub struct CommandEnvs<'a> {
 
 impl<'a> Iterator for CommandEnvs<'a> {
     type Item = (RefOsStr<'a>, Option<RefOsStr<'a>>);
+
+    ghost next_gives = {
+        specs.iter.Lifted λ before item after.
+            elim item [
+              | Some pair ↦
+                  (change : _) × (before.rest.now ≡ change ∷ after.rest.now) × (pair.0.bytes.now ≡ change.name)
+                  × elim change.value [
+                      | Some value ↦ (text : _) × (pair.1 ≡ Some text) × (text.bytes.now ≡ value)
+                      | None ↦ pair.1 ≡ None
+                    ]
+              | None ↦ (before.rest.now ≡ []) × (after.rest.now ≡ [])
+            ]
+    };
 
     #[partial]
     fn next(&mut self) -> Option<(RefOsStr<'a>, Option<RefOsStr<'a>>)> {

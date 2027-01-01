@@ -57,6 +57,8 @@ pub struct Session<A: App> {
     /// Of the tree and state as they are now, or `None`.
     page: Option<Page>,
     closed: bool,
+    /// The person pressed Ctrl+Z and the terminal should be given back.
+    suspend: bool,
     /// Open dialogs focus is inside, each with where focus was before it
     /// entered, innermost last.
     dialog_openers: Vec<(Path, Option<Path>)>,
@@ -161,6 +163,7 @@ impl<A: App> Session<A> {
             reveal: true,
             page: None,
             closed: false,
+            suspend: false,
             dialog_openers: Vec::new(),
         };
         session.caret = session.value().len();
@@ -186,6 +189,16 @@ impl<A: App> Session<A> {
 
     pub fn close(&mut self) {
         self.closed = true;
+    }
+
+    /// The person pressed Ctrl+Z, asking to suspend the session.
+    pub fn wants_suspend(&self) -> bool {
+        self.suspend
+    }
+
+    /// Clears the suspend request after the terminal has been handed back.
+    pub fn took_suspend(&mut self) {
+        self.suspend = false;
     }
 
     pub fn resize(&mut self, columns: usize, lines: usize) {
@@ -484,6 +497,7 @@ impl<A: App> Session<A> {
         }
         if command {
             self.closed |= key == "c" && modifiers.ctrl;
+            self.suspend |= key == "z" && modifiers.ctrl;
             return Ok(());
         }
         if key == "Tab" {

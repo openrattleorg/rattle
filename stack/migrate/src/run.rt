@@ -135,10 +135,16 @@ fn check_list(list: &[Migration]) -> Result<(), Error> {
 }
 
 /// Checks what ran against the list and returns the migrations still to run.
-fn pending(list: &[Migration], applied: &mut [Applied]) -> Result<(Option<u64>, Vec<Migration>), Error> {
+fn pending<'a>(list: &'a [Migration], applied: &mut [Applied]) -> Result<(Option<u64>, &'a [Migration]), Error> {
     applied.sort_by_key(|a| a.version);
+    // Both sides are ordered. Keep the last match for a repeated row, and
+    // check every recorded checksum before reporting a gap, as before.
+    let mut rest = list;
     for a in applied.iter() {
-        let Some(m) = list.iter().find(|m| m.version == a.version) else {
+        while rest.first().is_some_and(|m| m.version < a.version) {
+            rest = &rest[1..];
+        }
+        let Some(m) = rest.first().filter(|m| m.version == a.version) else {
             return Err(Error::Unknown { version: a.version });
         };
         if a.checksum != checksum(m.sql) {
@@ -146,15 +152,16 @@ fn pending(list: &[Migration], applied: &mut [Applied]) -> Result<(Option<u64>, 
         }
     }
     let current = applied.last().map(|a| a.version);
-    let mut todo = Vec::new();
-    for m in list {
-        if applied.iter().any(|a| a.version == m.version) {
-            continue;
+    let mut todo = list;
+    for a in applied.iter() {
+        if todo.first().is_some_and(|m| m.version == a.version) {
+            todo = &todo[1..];
         }
+    }
+    if let Some(m) = todo.first() {
         if current.is_some_and(|newest| m.version < newest) {
             return Err(Error::Missing { version: m.version });
         }
-        todo.push(*m);
     }
     Ok((current, todo))
 }
@@ -163,17 +170,28 @@ fn backend_error(message: String) -> Error {
     Error::Backend(message)
 }
 
-fn load<B: Backend>(b: &mut B, list: &[Migration]) -> Result<(Option<u64>, Vec<Migration>), Error> {
+fn load<'a, B: Backend>(b: &mut B, list: &'a [Migration]) -> Result<(Option<u64>, &'a [Migration]), Error> {
     let mut applied = b.applied().map_err(backend_error)?;
     pending(list, &mut applied)
 }
 
+#[test]
+fn a_gap_does_not_hide_a_later_bad_record() {
+    let list: Vec<_> = [1, 3, 7, 8].iter().map(|&version| Migration { version, name: "v", sql: "SELECT 1" }).collect();
+    let row = |version| Applied { version, name: "v".into(), checksum: checksum("SELECT 1"), applied_at: 0 };
+    let mut rows = [row(7), row(1)];
+    assert_eq!(pending(&list, &mut rows), Err(Error::Missing { version: 3 }));
+    rows[1].checksum.clear();
+    assert_eq!(pending(&list, &mut rows), Err(Error::Changed { version: 7 }));
+    assert_eq!(pending(&list, &mut [row(1), row(7), row(9)]), Err(Error::Unknown { version: 9 }));
+    assert_eq!(pending(&list, &mut [row(3), row(1), row(3)]), Ok((Some(3), &list[2..])));
+}
 /// What has run and what is left, without writing anything. It says what
 /// `apply` would refuse.
 pub fn status<B: Backend>(b: &mut B, list: &[Migration]) -> Result<Status, Error> {
     check_list(list)?;
     let (current, pending) = load(b, list)?;
-    Ok(Status { current, pending })
+    Ok(Status { current, pending: pending.to_vec() })
 }
 
 /// Brings the database up to the newest version of `list` and returns the

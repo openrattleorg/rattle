@@ -16,7 +16,8 @@
 //!   change to any one of them gives a new worker, which the browser installs
 //!   beside the old one and `pwa.js` offers as an update;
 //! - the worker caches every listed file when it installs, answers them from
-//!   that cache, falls back to the shell page for a navigation it cannot
+//!   that cache, also a page asked for by its folder (`/` is `index.html`) or
+//!   with a query, falls back to the shell page for a navigation it cannot
 //!   fetch, and on activation deletes only the caches of its own older
 //!   versions;
 //! - a listed path that could reach outside the site's folder, or that would
@@ -181,7 +182,9 @@ pub fn version(files: &[(String, Vec<u8>)]) -> String {
 }
 
 /// The worker's text for `version`, caching `files` (paths relative to the
-/// worker) and answering a navigation it cannot fetch with `shell`.
+/// worker) and answering a navigation it cannot fetch with `shell`. A
+/// navigation to a folder gets the `index.html` of that folder, if it is one
+/// of `files`, and a query in its address changes nothing.
 pub fn worker(version: &str, files: &[String], shell: &str) -> String {
     let quoted = |s: &str| json::encode(&Value::String(s.to_owned()));
     let list = json::encode(&Value::Array(files.iter().map(|f| Value::String(format!("./{f}"))).collect()));
@@ -193,6 +196,12 @@ const PREFIX = BASE + SCOPE.length + \":\" + SCOPE + \"-\";\n\
 const CACHE = PREFIX + {version};\n\
 const FILES = {list};\n\
 const SHELL = {shell};\n\
+// The file of a page: `/docs/` is `/docs/index.html`, as a host reads it, and a query names no other file.\n\
+const page = (url) => url.replace(/[?#].*/, \"\").replace(/\\/$/, \"/index.html\");\n\
+// Some hosts send `/index.html` on to `/`, and a browser refuses such an answer for a page: a copy has no redirect.\n\
+const plain = (kept) => kept?.redirected ? new Response(kept.body, kept) : kept;\n\
+// A host may say `Vary: Origin`: a page and its script send other headers than the install did, for the same file.\n\
+const ANY = {{ ignoreVary: true }};\n\
 self.addEventListener(\"install\", (event) => {{\n\
   event.waitUntil(caches.open(CACHE).then((cache) =>\n\
     cache.addAll(FILES.map((file) => new Request(file, {{ cache: \"reload\" }})))));\n\
@@ -209,12 +218,12 @@ self.addEventListener(\"fetch\", (event) => {{\n\
   const request = event.request;\n\
   if (request.method !== \"GET\" || new URL(request.url).origin !== self.location.origin) return;\n\
   event.respondWith(caches.open(CACHE).then(async (cache) => {{\n\
-    const kept = await cache.match(request);\n\
-    if (kept) return kept;\n\
+    const kept = await cache.match(request.mode === \"navigate\" ? page(request.url) : request, ANY);\n\
+    if (kept) return request.mode === \"navigate\" ? plain(kept) : kept;\n\
     try {{\n\
       return await fetch(request);\n\
     }} catch (error) {{\n\
-      const shell = request.mode === \"navigate\" && await cache.match(SHELL);\n\
+      const shell = request.mode === \"navigate\" && plain(await cache.match(SHELL, ANY));\n\
       if (shell) return shell;\n\
       throw error;\n\
     }}\n\

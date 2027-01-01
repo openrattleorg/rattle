@@ -297,7 +297,7 @@ The function is stated as if its header wrote the real type. So a clause or a ca
 - **`result-Trait`** in an `ensures` is the members of the real impl, for each trait of the first `impl Trait`. It is refused if several have that name, supertraits included.
 - **A closure in the real type** is stated with the headers, and has only its written clauses. Those can't name its function's ghost parameters, and its function pointers have the default contract.
 - **No proof:** a trait's method that returns a generic `async fn`'s future at a type that borrows for the call; and a real type that takes another's associated type, if its lifetime comes only through a binding on an adapter or a closure, as `Map`'s `Item` does.
-- **AnTT refuses two forms of `impl Future`.** One is a generic `async fn`'s future, if that has a dialect `Fn` bound or a bound whose trait has an `async` method. The other is an `async` block that captures the future of an `async fn` or of another block. For both, make that future inside a block, as in `async move { inner(f).await }`.
+- **AnTT refuses two forms of `impl Future`.** One is a generic `async fn`'s future, if that has a bound whose trait has an `async` method. The other is an `async` block that captures the future of an `async fn` or of another block. For both, make that future inside a block, as in `async move { inner(f).await }`.
 
 ## A method that returns `impl Trait` or is `async`
 

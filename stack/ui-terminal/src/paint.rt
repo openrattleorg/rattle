@@ -9,6 +9,7 @@
 
 use crate::layout::{Cell, Row, TAIL};
 use crate::style::{Color, Style};
+use crate::width::drives_terminal;
 use std::fmt::Write as _;
 
 /// What a terminal of this size shows: `rows` has one row for each line, all
@@ -83,8 +84,10 @@ fn paint_row(y: usize, row: &Row, colors: Colors, out: &mut String) {
             style = cell.style;
             set_style(style, colors, out);
         }
-        out.push(cell.lead);
-        out.push_str(&cell.marks);
+        // A `Frame` can be made or changed by hand, so what `layout` keeps out of a cell is
+        // checked again where the bytes are written.
+        out.push(if drives_terminal(cell.lead) { char::REPLACEMENT_CHARACTER } else { cell.lead });
+        out.extend(cell.marks.chars().filter(|&c| !drives_terminal(c)));
     }
     if style != Style::default() {
         out.push_str("\x1b[0m");

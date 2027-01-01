@@ -13,7 +13,8 @@ for everyone; this asks first, so a landing waits instead of being refused.
 owner's paths until the owner's approval is on the commit, and nothing starts
 it again when that approval arrives. Then it does the same for each older run of
 the check that is still red: GitHub refuses the merge while one is, though a newer
-run passed. One goes at a time, for trusted-base.yml cancels the run before it.
+run passed. One goes at a time, for trusted-base.yml cancels the run before it. A run that
+this asked for is short, so it is asked about every 15 seconds, any other once a minute.
 A run that GitHub fails to start leaves no check to wait for, so after ten minutes
 without one the run is started again, twice at most.
 
@@ -30,6 +31,8 @@ REPO = "openrattleorg/rattle"
 CHECK = "ci-ok"
 ACTIONS = 15368  # the GitHub Actions app; a check of this name from another app counts for nothing
 EVERY = int(os.environ.get("CI_OK_EVERY", "60"))  # seconds between two questions
+SOON = min(EVERY, 15)  # the same about a run that this landing started itself: trusted-base ends within a minute
+SOON_FOR = 180  # so long after its start; a run that takes longer is asked about as any other
 LONGEST = 6 * 3600
 NO_START = 600  # seconds without a new check after which a started run counts as not started
 REFUSALS = 5  # so often in a row GitHub may refuse to start an old red run again
@@ -57,6 +60,12 @@ def old_red(runs, check=CHECK):
             last[(run.get("check_suite") or {}).get("id")] = run
     return [r for r in sorted(last.values(), key=lambda r: r["id"])[:-1]
             if r["status"] == "completed" and r["conclusion"] not in ("success", "neutral", "skipped")]
+
+
+def pause(started, waited):
+    """Seconds until the next question. A landing starts trusted-base again once or twice, half a minute
+    each, and asked once a minute it waited two minutes for that one minute of work (30 Dec 2026)."""
+    return SOON if started is not None and waited < SOON_FOR else EVERY
 
 
 def gh(*args):
@@ -124,7 +133,7 @@ def main(argv, ask=ask, sleep=time.sleep, clock=time.monotonic, rerun=rerun, rer
         if now != "pending" or not wait or clock() - start > LONGEST:
             print(f"{check}: {now} on {sha[:9]}")
             return {"passed": 0, "failed": 1, "pending": 2}[now]
-        sleep(EVERY)
+        sleep(pause(started, clock() - since))
 
 
 if __name__ == "__main__":

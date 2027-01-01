@@ -46,13 +46,14 @@
 //! Use it with `Stack::router`, so that a client that probes paths that do
 //! not exist is counted too. The table is one `Mutex` held for a lookup and
 //! never while a handler runs; when it is full, finding a client to forget
-//! costs one pass over it (at most `max_keys`).
+//! costs a pass over it (at most `max_keys`), and no other pass is made
+//! before the time the last one found for a bucket to be full again.
 
 use crate::headers::with_field;
 use crate::Layer;
 use http::response::Response;
 use server::{Call, Handler};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -168,7 +169,7 @@ impl Config {
             key: self.key,
             exempt: self.exempt,
             clock,
-            table: Mutex::new(HashMap::new()),
+            table: Mutex::new(Table::default()),
         })))
     }
 }
@@ -186,8 +187,18 @@ struct Shared {
     key: Option<Key>,
     exempt: Vec<String>,
     clock: Clock,
-    /// For each client, when its bucket is full again, in steps of the clock.
-    table: Mutex<HashMap<String, u128>>,
+    table: Mutex<Table>,
+}
+
+/// The buckets of all clients, by client and by the time each is full again.
+#[derive(Default)]
+struct Table {
+    /// For each client, when its bucket is full again, in steps of the clock. A tree and not a hash table: a
+    /// `Config::key` may read what the client wrote, and Rattle's hash table has a fixed seed.
+    clients: BTreeMap<String, u128>,
+    /// The same buckets by the time they are full again, so that a full table need not be gone over to find
+    /// what it can forget: every client that is new to it costs a few steps, however many it tracks.
+    by_full_at: BTreeSet<(u128, String)>,
 }
 
 /// The layer. Use it with `Stack::router`.
@@ -197,10 +208,10 @@ pub struct Limit(Arc<Shared>);
 impl Limit {
     /// How many clients are tracked now.
     pub fn tracked(&self) -> usize {
-        self.table().len()
+        self.table().clients.len()
     }
 
-    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, u128>> {
+    fn table(&self) -> std::sync::MutexGuard<'_, Table> {
         // The lock is never held across a handler, but a poisoned table is still a usable one.
         self.0.table.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -218,25 +229,36 @@ impl Limit {
         let shared = &*self.0;
         let now = (shared.clock)().as_nanos() * shared.steps;
         let mut table = self.table();
-        if let Some(full_at) = table.get_mut(key) {
+        let Table { clients, by_full_at } = &mut *table;
+        if let Some(full_at) = clients.get_mut(key) {
             let next = (*full_at).max(now) + shared.interval;
             // The earliest time at which this request fits in the bucket.
             let allowed_at = next.saturating_sub(shared.tolerance);
             if allowed_at > now {
                 return Err(allowed_at - now);
             }
+            by_full_at.remove(&(*full_at, key.to_string()));
+            by_full_at.insert((next, key.to_string()));
             *full_at = next;
             return Ok(());
         }
-        if table.len() >= shared.max_keys {
+        if clients.len() >= shared.max_keys {
             // A bucket that is full again says what no bucket says: forget it.
-            table.retain(|_, full_at| *full_at > now);
-            if table.len() >= shared.max_keys {
-                let first = table.values().copied().min().unwrap_or(now);
+            while let Some((first, _)) = by_full_at.first() {
+                if *first > now {
+                    break;
+                }
+                if let Some((_, client)) = by_full_at.pop_first() {
+                    clients.remove(&client);
+                }
+            }
+            if clients.len() >= shared.max_keys {
+                let first = by_full_at.first().map_or(now, |(first, _)| *first);
                 return Err(first.saturating_sub(now));
             }
         }
-        table.insert(key.to_string(), now + shared.interval);
+        clients.insert(key.to_string(), now + shared.interval);
+        by_full_at.insert((now + shared.interval, key.to_string()));
         Ok(())
     }
 

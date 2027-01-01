@@ -1,0 +1,57 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Files, numbers in them, and answers with a reason. A byte is a number below 256.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+pub record File : Type 0 where
+  pub size : ℕ
+  pub byte : ℕ → ℕ
+
+-- A run of bytes at a place in a file.
+pub record Piece : Type 0 where
+  pub at : ℕ
+  pub bytes : List ℕ
+
+unfoldable pub nth : List ℕ → ℕ → ℕ
+nth [] _ = 0
+nth (x ∷ _) zero = x
+nth (_ ∷ rest) (suc n) = nth rest n
+
+unfoldable pub inPieces : List Piece → ℕ → ℕ
+inPieces [] _ = 0
+inPieces (p ∷ rest) i =
+    cond (ltb i p.at) (inPieces rest i)
+      (cond (ltb i (p.at + length p.bytes)) (nth p.bytes (i - p.at)) (inPieces rest i))
+
+-- A file that is zero but for these runs. The first run that has a place counts.
+unfoldable pub fileOf : (size : ℕ) → List Piece → File
+fileOf size pieces = record { size = size; byte = inPieces pieces }
+
+-- The little-endian number in `width` bytes from `at`.
+unfoldable pub uint : (ℕ → ℕ) → (width at : ℕ) → ℕ
+uint byte zero _ = 0
+uint byte (suc width) at = byte at + 256 * uint byte width (at + 1)
+
+-- Byte `k` of a number, least first.
+unfoldable pub byteOf : ℕ → (k : ℕ) → ℕ
+byteOf n zero = n % 256
+byteOf n (suc k) = byteOf (n / 256) k
+
+unfoldable pub roundUp : (unit n : ℕ) → ℕ
+roundUp unit n = (n + (unit - 1)) / unit * unit
+
+unfoldable pub every : {A : Type 0} → (A → Bool) → List A → Bool
+every _ [] = true
+every test (x ∷ rest) = test x && every test rest
+
+-- `x` is in the list.
+abbrev pub Among : {A : Type 0} → A → List A → Type 0
+Among _ [] = ⊥
+Among x (y ∷ rest) = (x ≡ y) ⊎ Among x rest

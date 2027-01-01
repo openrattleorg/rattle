@@ -47,8 +47,6 @@ impl std::error::Error for Panicked {}
 /// Why the work did not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotStarted {
-    /// Linux only. This system does not deliver completed desktop tasks yet.
-    Unsupported,
     /// Not called from an app in a window.
     NoWindow,
     /// Not a name that an app can give an event of its own: `click` is the browser's, and `Added` has a capital.
@@ -60,7 +58,6 @@ pub enum NotStarted {
 impl std::fmt::Display for NotStarted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Unsupported => "this desktop does not deliver completed tasks yet",
             Self::NoWindow => "no app in a window asked for this",
             Self::BadEvent => "this is not a name for an event of the app",
             Self::NoThread => "the system has no thread to spare",
@@ -78,10 +75,6 @@ pub fn start<T: std::any::Any + Send>(event: &str, work: impl FnOnce() -> T + Se
         return Err(NotStarted::BadEvent);
     }
     let window = this().ok_or(NotStarted::NoWindow)?.0;
-    #[cfg(target_os = "linux")]
-    if crate::webview::running() {
-        return Err(NotStarted::Unsupported);
-    }
     let task = Arc::new(Mutex::new(None));
     let (event, answer, done) = (event.to_owned(), task.clone(), DONE.with_borrow(Arc::clone));
     let run = move || {
@@ -91,7 +84,7 @@ pub fn start<T: std::any::Any + Send>(event: &str, work: impl FnOnce() -> T + Se
         let kept = Arc::downgrade(&answer);
         drop(answer);
         lock(&done).push((window, event, kept));
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         crate::webview::wake();
     };
     std::thread::Builder::new().spawn(run).map_err(|_| NotStarted::NoThread)?;

@@ -5,8 +5,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::lex;
 use crate::names::{self, Crate};
+use crate::parse::Type;
 use crate::run;
+use crate::value;
 use crate::write::{self, Written};
 
 /// The crate whose files are these, the root first.
@@ -82,6 +85,53 @@ pub struct Hidden { list: Vec<u8> }
 #[repr(transparent)] pub struct Handle<'a>(NonNull<Hidden>, PhantomData<&'a Hidden>);
 type Call = extern \"C\" fn(c_int) -> *const c_char;
 ";
+
+#[test]
+fn a_word_starts_with_a_letter_or_underscore_and_keeps_digits() {
+    for (letter, starts, continues) in [
+        ('a', true, true),
+        ('Z', true, true),
+        ('_', true, true),
+        ('0', false, true),
+        ('9', false, true),
+        ('é', true, true),
+        ('٣', false, true),
+        ('-', false, false),
+        (' ', false, false),
+        ('🦀', false, false),
+    ] {
+        assert_eq!(lex::starts_word(letter), starts, "starts_word({letter:?})");
+        assert_eq!(lex::in_word(letter), continues, "in_word({letter:?})");
+    }
+}
+
+#[test]
+fn pairs_match_nested_brackets_and_keep_other_positions() {
+    use crate::lex::Token::{Sign, Text, Word};
+
+    let tokens = [
+        Sign('('),
+        Word("item".to_string()),
+        Sign('['),
+        Sign('{'),
+        Text(Some("]".to_string())),
+        Sign('}'),
+        Sign(']'),
+        Sign(')'),
+        Sign(','),
+    ];
+    assert_eq!(lex::pairs(&tokens).unwrap(), [7, 1, 6, 5, 4, 5, 6, 7, 8]);
+    assert!(lex::pairs(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn pairs_reject_unbalanced_brackets() {
+    use crate::lex::Token::Sign;
+
+    assert!(lex::pairs(&[Sign(']')]).is_err());
+    assert!(lex::pairs(&[Sign('('), Sign(']')]).is_err());
+    assert!(lex::pairs(&[Sign('{')]).is_err());
+}
 
 #[test]
 fn numbers_and_pointers_have_their_types_in_c() {
@@ -198,11 +248,61 @@ fn a_contract_is_no_part_of_the_signature() {
             requires* { n ≡ n }
             ensures { result ≡ n }
         { if n > 1 { n / 2 } else { 0 } }
+        #[unsafe(no_mangle)]
+        pub extern \"C\" fn named(n: u32) -> u32
+            requires small { n ≡ n }
+            ghost count: { ℕ }
+            requires* owned { n ≡ n }
+            ensures low { result ≡ n }
+            ensures high { result ≡ n }
+        { if n > 1 { n / 2 } else { 0 } }
+        asm fn sum(n: u32) -> u32 for \"x86-64-v3\" { specs.sum } ghost most: { ℕ } { n }
         #[unsafe(no_mangle)] pub extern \"C\" fn after<'a>(n: &'a u32) -> &'a u32 where 'a: 'a { n }
         ",
     );
     has(&text, "uint32_t half(uint32_t n);");
+    has(&text, "uint32_t named(uint32_t n);");
     has(&text, "const uint32_t *after(const uint32_t *n);");
+}
+
+#[test]
+fn an_item_ends_where_the_next_one_starts() {
+    for item in [
+        "asm fn sum(x: &[u32]) -> u32 requires few { x } ensures { y } for \"x86-64-v3\" { specs.sum } { 1 }",
+        "final fn last() {}",
+        "access::thread_local! { static COUNT: u32 = 5; }",
+        "::access::thread_local! { static COUNT: u32 = 5; }",
+        "crate::made!(COUNT);",
+        "macro_rules! made { () => { fn inner() {} }; }",
+        "static COUNT: Count = Count { now: 5 };",
+        "ghost Sized: { Type } = { Nat };",
+        "ghost { from Sums use Sized };",
+        "fn lanes() -> Lanes<{ 4 }> { new() }",
+        "fn lanes<F>(f: F) where F: Fn() -> Lanes<{ 4 }> { f() }",
+        "fn stop(f: fn() -> !) -> ! { f() }",
+        "impl Lanes<{ 4 }> { fn new() {} }",
+        "impl<T> Has<{ 4 }> for Many<T> where T: Fn(u8) -> Lanes<{ 4 }> { fn new() {} }",
+        "impl !Send for Lanes<{ 4 }> {}",
+        "trait Four: Has<{ 4 }> { fn new(); }",
+        "struct Held<T> where T: Has<{ 4 }> { it: T }",
+        "enum Kept<T> where T: Has<{ 4 }> { It(T) }",
+    ] {
+        let source = format!("#[unsafe(no_mangle)] extern \"C\" fn before() {{}} {item} #[unsafe(no_mangle)] extern \"C\" fn after() {{}}");
+        let text = header(&source);
+        let calls: Vec<&str> = text.lines().filter(|line| line.ends_with(");")).collect();
+        assert_eq!(calls, ["void before(void);", "void after(void);"], "{item}");
+    }
+    let written = header_of(&[(
+        "src/lib.rt",
+        "
+        #[unsafe(no_mangle)] asm fn sum() -> u32 for \"x86-64-v3\" { specs.sum } { 1 }
+        impl Lanes<{ 4 }> { #[unsafe(no_mangle)] extern \"C\" fn method() {} }
+        #[repr(C)] pub struct Held where u8: Has<{ 4 }> { it: u8 }
+        #[unsafe(no_mangle)] extern \"C\" fn hold(held: Held) {}
+        ",
+    )]);
+    assert_eq!(written.left_out.iter().map(|(name, _)| name.as_str()).collect::<Vec<&str>>(), ["sum", "method"]);
+    has(&written.header, "uint8_t it;");
 }
 
 #[test]
@@ -315,6 +415,26 @@ fn each_module_has_one_file() {
         let error = read(&files).err().unwrap_or_default();
         assert!(error.contains(reason), "{error}");
     }
+}
+
+#[test]
+fn integer_ranges_include_both_endpoints() {
+    assert_eq!(value::range("i8"), Some((-128, 127)));
+    assert_eq!(value::range("u64"), Some((0, 18_446_744_073_709_551_615)));
+    assert_eq!(value::range("f64"), None);
+}
+
+#[test]
+fn integer_ranges_follow_aliases_in_their_own_module() {
+    let source = "
+        type Width = u8;
+        mod widths { pub type Width = i16; pub type Size = Width; }
+        type Size = widths::Size;
+    ";
+    let all = read(&[("src/lib.rt", source)]).unwrap();
+    let size = Type::Path(vec!["Size".to_string()], Vec::new());
+    assert_eq!(value::range_of(&all, 0, &size, 0), Some((-32_768, 32_767)));
+    assert_eq!(value::range_of(&all, 0, &Type::Unit, 0), None);
 }
 
 #[test]

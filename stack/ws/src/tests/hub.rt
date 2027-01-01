@@ -1,5 +1,6 @@
 use crate::decode::Message;
 use crate::hub::{Error, Hub, Limits, Subscriber};
+use std::collections::BTreeSet;
 use std::thread;
 
 fn text(s: &str) -> Message {
@@ -464,4 +465,66 @@ fn a_handle_dropped_between_two_publishes_is_not_sent_the_second() {
     hub.publish("room", text("two")).unwrap();
     assert_eq!(keep.queued(), 2);
     assert_eq!(hub.subscribers_in("room"), 1);
+}
+
+#[test]
+fn a_duplicate_join_in_a_full_room_keeps_the_drop_notice() {
+    let hub = Hub::new(Limits::new(2, 1, 1, 100));
+    let sub = hub.join("a").unwrap();
+    sub.join("b").unwrap();
+    hub.publish("a", text("one")).unwrap();
+    hub.publish("a", text("two")).unwrap();
+    assert!(sub.is_dropped());
+    sub.join("b").unwrap(); // Already in b, even though it's full.
+    assert!(sub.is_dropped());
+    assert_eq!(hub.subscribers_in("b"), 1);
+    assert_eq!(sub.take(), Some(text("one")));
+    sub.join("a").unwrap();
+    assert!(!sub.is_dropped());
+}
+
+#[test]
+fn a_subscriber_and_its_rooms_agree_after_every_join_drop_and_leave() {
+    const ROOMS: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let hub = Hub::new(Limits::new(5, 8, 2, 100));
+    // Each subscriber beside the rooms it is in and the messages in its queue.
+    let mut subs: Vec<(Subscriber, BTreeSet<&str>, usize)> = Vec::new();
+    for step in 0..600 {
+        let room = ROOMS[step * 7 % 5];
+        let at = step * 5 % 7;
+        match step * 11 % 13 {
+            0 | 1 if subs.len() < 7 => subs.push((hub.join(room).unwrap(), BTreeSet::from([room]), 0)),
+            2..=5 if at < subs.len() => {
+                subs[at].0.join(room).unwrap();
+                subs[at].1.insert(room);
+            }
+            6 if at < subs.len() => {
+                subs[at].0.leave();
+                subs[at].1.clear();
+            }
+            7 if at < subs.len() => drop(subs.remove(at)),
+            8 if at < subs.len() => {
+                hub.remove(&subs[at].0);
+                subs[at].1.clear();
+                subs[at].2 = 0;
+            }
+            _ => {
+                let sent = hub.publish(room, text("hi")).is_ok();
+                assert_eq!(sent, subs.iter().any(|(_, rooms, _)| rooms.contains(room)), "step {step}");
+                for (_, rooms, queued) in subs.iter_mut().filter(|(_, rooms, _)| rooms.contains(room)) {
+                    // A full queue: out of this room, and still in the others.
+                    if *queued == 2 { rooms.remove(room); } else { *queued += 1; }
+                }
+            }
+        }
+        for (sub, rooms, queued) in &subs {
+            assert_eq!(sub.rooms(), rooms.iter().copied().collect::<Vec<_>>(), "step {step}");
+            assert_eq!(sub.queued(), *queued, "step {step}");
+        }
+        for room in ROOMS {
+            let inside = subs.iter().filter(|(_, rooms, _)| rooms.contains(room)).count();
+            assert_eq!(hub.subscribers_in(room), inside, "step {step}");
+            assert_eq!(hub.rooms().iter().any(|name| name == room), inside > 0, "step {step}");
+        }
+    }
 }

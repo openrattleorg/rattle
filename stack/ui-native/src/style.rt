@@ -1,0 +1,458 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{At, Kind, Px, Refused, css_pixels, size};
+use crate::sheet::{Candidate, Cascade, Rank, Visit};
+
+/// The display values needed to handle block boxes and omitted nodes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Display { Inline, Block, None }
+
+/// Style values saved for later painting.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Paint<'a> {
+    color: Option<&'a str>,
+    background: Option<&'a str>,
+    border: [Option<&'a str>; 4],
+    radius: Option<&'a str>,
+    opacity: Option<&'a str>,
+    cursor: Option<&'a str>,
+}
+
+/// Identifies a saved paint value.
+#[derive(Clone, Copy)]
+enum PaintField { Color, Background, Border(usize), Radius, Opacity, Cursor }
+
+impl PaintField {
+    /// Gets the storage for this paint value.
+    fn field<'a, 'b>(self, paint: &'b mut Paint<'a>) -> &'b mut Option<&'a str> {
+        match self {
+            Self::Color => &mut paint.color,
+            Self::Background => &mut paint.background,
+            Self::Border(side) => &mut paint.border[side],
+            Self::Radius => &mut paint.radius,
+            Self::Opacity => &mut paint.opacity,
+            Self::Cursor => &mut paint.cursor,
+        }
+    }
+}
+
+/// The CSS properties understood by the cascade.
+#[derive(Clone, Copy)]
+enum Property { Display, Width, Height, Padding, Side(usize), Font, Paint(PaintField) }
+
+impl Property {
+    /// Identifies the width, height or padding slots that a declaration replaces.
+    fn box_slots(self) -> std::ops::Range<usize> {
+        match self {
+            Self::Width => 0..1,
+            Self::Height => 1..2,
+            Self::Padding => 2..6,
+            Self::Side(side) => side + 2..side + 3,
+            _ => 0..0,
+        }
+    }
+}
+
+/// A length in pixels or relative to a font or containing box.
+#[derive(Clone, Copy)]
+pub(crate) enum Length { Pixels(Px), Em(i64), Rem(i64), Percent(i64) }
+
+impl Default for Length {
+    fn default() -> Self { Self::Pixels(Px::default()) }
+}
+
+// Relative factors use up to six decimal places in the typed style.
+const SCALE: i64 = 1_000_000;
+const BASE_FONT: Px = Px::whole(16);
+const MAX_FONT: Px = Px::whole(10_000);
+
+/// The known size and whether it survives a change of generic font family.
+#[derive(Clone, Copy)]
+struct FontSize { pixels: Px, absolute: bool }
+
+/// Reads a nonnegative relative factor up to six fractional places.
+fn decimal(value: &str) -> Option<i64> {
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let (whole, part) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty() && part.is_empty() || value.ends_with('.') { return None; }
+    let mut units = 0i64;
+    for digit in whole.bytes() {
+        if !digit.is_ascii_digit() { return None; }
+        units = units * 10 + i64::from(digit - b'0');
+        if units > 1_000_000 { return None; }
+    }
+    units *= SCALE;
+    let mut place = SCALE;
+    for digit in part.bytes() {
+        if !digit.is_ascii_digit() { return None; }
+        place /= 10;
+        if place == 0 && digit != b'0' { return None; }
+        units += i64::from(digit - b'0') * place;
+    }
+    Some(units)
+}
+
+// Binary32 rounding for the nonnegative, normal ratios used by CSS lengths.
+// The significand and exponent keep the arithmetic in integers.
+/// A binary32 value represented as an integer significand and exponent.
+struct Binary32 { significand: u128, exponent: i32 }
+
+impl Binary32 {
+    /// Rounds a nonnegative rational value to binary32.
+    fn ratio(n: u128, d: u128) -> Self {
+        if n == 0 { return Self { significand: 0, exponent: 0 }; }
+        let estimate = d.leading_zeros() as i32 - n.leading_zeros() as i32;
+        let below = if estimate < 0 { (n << -estimate) < d } else { n < (d << estimate) };
+        let exponent = estimate - i32::from(below) - 23;
+        let (n, d) = if exponent < 0 { (n << -exponent, d) } else { (n, d << exponent) };
+        let whole = n / d;
+        let rest = n % d;
+        let significand = whole + u128::from(rest * 2 > d || (rest * 2 == d && whole % 2 != 0));
+        Self { significand, exponent }
+    }
+
+    /// Snaps this binary32 value down to whole layout units.
+    fn pixels(self) -> Option<Px> {
+        let units = if self.exponent < 0 {
+            self.significand >> -self.exponent
+        } else {
+            self.significand << self.exponent
+        };
+        size(i64::try_from(units).ok()?)
+    }
+}
+
+impl Length {
+    /// Reads a nonnegative CSS length and can require exact layout units.
+    pub(crate) fn parse(value: &str, exact_pixels: bool) -> Option<Self> {
+        let lower = value.to_ascii_lowercase();
+        for (suffix, make) in [("rem", Self::Rem as fn(i64) -> Self), ("em", Self::Em), ("%", Self::Percent)] {
+            if let Some(number) = lower.strip_suffix(suffix) { return Some(make(decimal(number)?)); }
+        }
+        let number = lower.strip_suffix("px").unwrap_or(&lower);
+        if !lower.ends_with("px") && number.bytes().any(|b| matches!(b, b'1'..=b'9')) { return None; }
+        if exact_pixels {
+            if decimal(number)? * 64 % SCALE != 0 { return None; }
+            return size(Px::parse(number)?.units() as i64).map(Self::Pixels);
+        }
+        Some(Self::Pixels(css_pixels(number)?))
+    }
+
+    /// Scales a length if the result fits in whole layout units.
+    fn exact_scale(factor: i64, basis: Px, denominator: i64) -> Option<Px> {
+        let units = factor.checked_mul(basis.units() as i64)?;
+        if units % denominator != 0 { return None; }
+        size(units / denominator)
+    }
+
+    /// Converts a font-relative factor using binary32 rounding.
+    fn relative_pixels(factor: i64, basis: Px) -> Option<Px> {
+        Binary32::ratio(factor as u128 * basis.units() as u128, SCALE as u128).pixels()
+    }
+
+    /// Resolves a percentage of the containing size using browser rounding.
+    fn percent_pixels(factor: i64, basis: Px) -> Option<Px> {
+        // The browser stores the percentage in binary32. Its used value
+        // rounds the basis, the multiplication and then the division by 100.
+        let factor = Binary32::ratio(factor as u128, SCALE as u128);
+        let basis = Binary32::ratio(basis.units() as u128, 1);
+        let product = Binary32::ratio(factor.significand * basis.significand, 1);
+        let mut used = Binary32::ratio(product.significand, 100);
+        used.exponent += factor.exponent + basis.exponent + product.exponent;
+        used.pixels()
+    }
+
+    /// Resolves font-relative units and preserves percentages for layout.
+    fn computed(self, font: Option<FontSize>, root: Px) -> Option<Self> {
+        match self {
+            Self::Em(factor) => Some(Self::Pixels(Self::relative_pixels(factor, font?.pixels)?)),
+            Self::Rem(factor) => Some(Self::Pixels(Self::relative_pixels(factor, root)?)),
+            other => Some(other),
+        }
+    }
+
+    /// Resolves a font size, distinguishing an unknown basis from an out-of-range or inexact size.
+    fn font(self, parent: Option<FontSize>, root: Px, changes_family: bool) -> Result<Option<FontSize>, ()> {
+        let inherited_absolute = parent.is_some_and(|font: FontSize| font.absolute);
+        let (pixels, absolute) = match self {
+            Self::Pixels(px) => (Some(px), true),
+            Self::Rem(factor) if !changes_family || inherited_absolute =>
+                (Self::exact_scale(factor, root, SCALE), inherited_absolute),
+            Self::Rem(_) => return Ok(None),
+            Self::Em(factor) | Self::Percent(factor) => {
+                let Some(parent) = parent else { return Ok(None); };
+                let denominator = if matches!(self, Self::Percent(_)) { SCALE * 100 } else { SCALE };
+                (Self::exact_scale(factor, parent.pixels, denominator), inherited_absolute)
+            }
+        };
+        let pixels = pixels.ok_or(())?;
+        if pixels > MAX_FONT { return Err(()); }
+        Ok(Some(FontSize { pixels, absolute }))
+    }
+
+    /// Resolves a computed length against the containing size.
+    pub(crate) fn used(self, basis: Px) -> Option<Px> {
+        match self {
+            Self::Pixels(px) => Some(px),
+            Self::Percent(factor) => Self::percent_pixels(factor, basis),
+            _ => None,
+        }
+    }
+}
+
+/// The specified value of a supported declaration.
+#[derive(Clone, Copy)]
+enum Spec { Display(Display), Length(Option<Length>), Padding([Length; 4]), Paint, Inherit, Initial }
+
+/// A supported property paired with its specified value.
+#[derive(Clone, Copy)]
+pub(crate) struct Value(Property, Spec);
+
+impl Value {
+    /// Reads a declaration and its value as supported by layout.
+    pub(crate) fn parse(name: &str, text: &str) -> Option<Self> {
+        if text.is_empty() || text.contains('!') || text.to_ascii_lowercase().contains("var(") { return None; }
+        let property = match name.to_ascii_lowercase().as_str() {
+            "display" => Property::Display,
+            "width" => Property::Width,
+            "height" => Property::Height,
+            "font-size" => Property::Font,
+            "padding" => Property::Padding,
+            "padding-top" => Property::Side(0),
+            "padding-right" => Property::Side(1),
+            "padding-bottom" => Property::Side(2),
+            "padding-left" => Property::Side(3),
+            "color" => Property::Paint(PaintField::Color),
+            "background-color" => Property::Paint(PaintField::Background),
+            "border-top-color" => Property::Paint(PaintField::Border(0)),
+            "border-right-color" => Property::Paint(PaintField::Border(1)),
+            "border-bottom-color" => Property::Paint(PaintField::Border(2)),
+            "border-left-color" => Property::Paint(PaintField::Border(3)),
+            "border-radius" => Property::Paint(PaintField::Radius),
+            "opacity" => Property::Paint(PaintField::Opacity),
+            "cursor" => Property::Paint(PaintField::Cursor),
+            _ => return None,
+        };
+        let spec = if text.eq_ignore_ascii_case("inherit") { Spec::Inherit }
+        else if text.eq_ignore_ascii_case("initial") { Spec::Initial }
+        else if text.eq_ignore_ascii_case("unset") {
+            if matches!(property, Property::Font | Property::Paint(PaintField::Color | PaintField::Cursor)) {
+                Spec::Inherit
+            } else { Spec::Initial }
+        } else {
+            match property {
+                Property::Display if text.eq_ignore_ascii_case("block") => Spec::Display(Display::Block),
+                Property::Display if text.eq_ignore_ascii_case("none") => Spec::Display(Display::None),
+                Property::Display if text.eq_ignore_ascii_case("inline") => Spec::Display(Display::Inline),
+                Property::Display => return None,
+                Property::Width | Property::Height if text.eq_ignore_ascii_case("auto") => Spec::Length(None),
+                Property::Width | Property::Height | Property::Side(_) => Spec::Length(Some(Length::parse(text, false)?)),
+                Property::Font => Spec::Length(Some(Length::parse(text, true)?)),
+                Property::Padding => Spec::Padding(padding(text)?),
+                Property::Paint(_) => Spec::Paint,
+            }
+        };
+        Some(Self(property, spec))
+    }
+}
+
+/// Expands one to four CSS padding values into four sides.
+fn padding(text: &str) -> Option<[Length; 4]> {
+    let mut sides = [Length::default(); 4];
+    let mut count = 0;
+    for word in text.split(space).filter(|word: &&str| !word.is_empty()) {
+        *sides.get_mut(count)? = Length::parse(word, false)?;
+        count += 1;
+    }
+    Some(match count {
+        1 => [sides[0]; 4],
+        2 => [sides[0], sides[1], sides[0], sides[1]],
+        3 => [sides[0], sides[1], sides[2], sides[1]],
+        4 => sides,
+        _ => return None,
+    })
+}
+
+/// The layout and paint values for one element.
+#[derive(Clone, Copy)]
+pub(super) struct Style<'a> {
+    display: Display,
+    pub(super) width: Option<Length>,
+    pub(super) height: Option<Length>,
+    pub(super) padding: [Length; 4],
+    pub(super) paint: Paint<'a>,
+    font_size: Option<FontSize>,
+    monospace: bool,
+}
+
+impl Default for Style<'_> {
+    fn default() -> Self {
+        Self { display: Display::Inline, width: None, height: None, padding: [Length::default(); 4],
+               paint: Paint::default(), font_size: Some(FontSize { pixels: BASE_FONT, absolute: false }), monospace: false }
+    }
+}
+
+/// Recognizes the whitespace that separates CSS tokens.
+pub(super) fn space(c: char) -> bool { matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c') }
+
+/// Recognizes attributes this layout can accept as metadata.
+fn metadata(name: &str) -> bool {
+    matches!(name, "style" | "id" | "role" | "title" | "lang" | "type" | "tabindex" | "href" | "for" | "alt" | "name" | "value")
+        || (name.starts_with("data-") && name != "data-scope") || name.starts_with("aria-")
+}
+
+/// Recognizes supported tags that start with block display.
+fn default_block(tag: &str) -> bool {
+    matches!(tag, "address" | "article" | "aside" | "div" | "footer" | "header" | "main" | "nav" | "section")
+}
+
+/// Recognizes supported tags that need explicit block display.
+fn plain_inline(tag: &str) -> bool {
+    matches!(tag, "a" | "b" | "cite" | "code" | "em" | "i" | "small" | "span" | "strong") || tag.contains('-')
+}
+
+/// Checks whether a tag can occur in the input HTML tree.
+pub(super) fn supported_tag(tag: &str) -> bool { default_block(tag) || plain_inline(tag) }
+
+/// Reports an unsupported declaration at its sheet or element location.
+fn refuse_declaration(candidate: &Candidate<'_>, path: &[usize], refused: &mut Refused) {
+    if let Some((sheet, offset)) = candidate.at {
+        refused.report(Kind::Declaration, At::Sheet { sheet, offset }, candidate.name, candidate.text);
+    } else {
+        let name = if candidate.name.is_empty() { "style" } else { candidate.name };
+        refused.add(Kind::Declaration, Some(path), name, candidate.text);
+    }
+}
+
+impl<'a> Style<'a> {
+    /// Copies a single property from the initial or inherited style.
+    fn reset(&mut self, property: Property, mut from: Self) {
+        match property {
+            Property::Display => self.display = from.display,
+            Property::Width => self.width = from.width,
+            Property::Height => self.height = from.height,
+            Property::Font => self.font_size = from.font_size,
+            Property::Padding => self.padding = from.padding,
+            Property::Side(side) => self.padding[side] = from.padding[side],
+            Property::Paint(field) => *field.field(&mut self.paint) = *field.field(&mut from.paint),
+        }
+    }
+
+    /// Resolves the element's supported style and skips an omitted box.
+    pub(super) fn read(node: Visit<'a>, path: &[usize], parent: Option<Self>, cascade: &mut Cascade<'a>,
+                       refused: &mut Refused) -> Option<Self> {
+        let base = Self::default();
+        let mut inherited = parent.unwrap_or(Self { display: Display::Block, ..base });
+        let tag = node.node.tag();
+        let monospace = inherited.monospace || tag == "code";
+        let changes_family = monospace && !inherited.monospace;
+        if changes_family {
+            // Chrome can adjust a non-absolute inherited size for the monospace default.
+            inherited.font_size = inherited.font_size.filter(|font: &FontSize| font.absolute);
+        }
+        let base = Self { monospace, font_size: if monospace { None } else { base.font_size }, ..base };
+        let mut style = Self { display: if default_block(tag) { Display::Block } else { Display::Inline },
+                               font_size: if tag == "small" { None } else { inherited.font_size }, ..base };
+        style.paint.color = inherited.paint.color;
+        style.paint.cursor = inherited.paint.cursor;
+        let mut candidates = Vec::new();
+        if cascade.matching(node, &mut candidates).is_none() {
+            refused.add(Kind::Limit, Some(path), "selectors", "matching budget exhausted");
+            return None;
+        }
+
+        let mut hidden = false;
+        for (name, value) in node.node.attrs() {
+            match name.as_str() {
+                "hidden" if value.eq_ignore_ascii_case("until-found") =>
+                    refused.add(Kind::Attribute, Some(path), name, value),
+                "hidden" => hidden = true,
+                "style" => {
+                    if crate::sheet::declarations(value, 0, false, |name, value, important, order| {
+                        candidates.push(Candidate { rank: Rank(important, true, [0; 3], 0, 0, order),
+                            name, text: value, value: Value::parse(name, value), at: None });
+                    }).is_err() {
+                        refused.add(Kind::Declaration, Some(path), name, value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        candidates.sort_by(|a, b| a.rank.cmp(&b.rank));
+        let mut display_set = false;
+        let mut sources = [None; 6];
+        let mut uncertain_font = None;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if let Some(Value(property, _)) = candidate.value {
+                if matches!(property, Property::Display) { display_set = true; }
+                if matches!(property, Property::Font) { uncertain_font = None; }
+                for slot in property.box_slots() { sources[slot] = Some(index); }
+            }
+            match candidate.value {
+                Some(Value(property, Spec::Inherit)) => style.reset(property, inherited),
+                Some(Value(property, Spec::Initial)) => style.reset(property, base),
+                Some(Value(_, Spec::Display(display))) => style.display = display,
+                Some(Value(Property::Width, Spec::Length(length))) => style.width = length,
+                Some(Value(Property::Height, Spec::Length(length))) => style.height = length,
+                Some(Value(Property::Side(side), Spec::Length(Some(length)))) => style.padding[side] = length,
+                Some(Value(_, Spec::Padding(padding))) => style.padding = padding,
+                Some(Value(Property::Font, Spec::Length(Some(length)))) => {
+                    match length.font(inherited.font_size, BASE_FONT, changes_family) {
+                        Ok(font) => {
+                            style.font_size = font;
+                            if font.is_none() { uncertain_font = Some(candidate); }
+                        }
+                        Err(()) => refuse_declaration(candidate, path, refused),
+                    }
+                }
+                Some(Value(Property::Paint(field), Spec::Paint)) => *field.field(&mut style.paint) = Some(candidate.text),
+                _ => refuse_declaration(candidate, path, refused),
+            }
+            if refused.more() { return None; }
+        }
+        if let Some(candidate) = uncertain_font {
+            refuse_declaration(candidate, path, refused);
+        }
+        if hidden && display_set && style.display != Display::None {
+            refused.add(Kind::Declaration, Some(path), "display", "display override on an element with hidden");
+        }
+        let omitted = hidden || style.display == Display::None;
+        for (name, value) in node.node.attrs() {
+            let selector = matches!(name.as_str(), "class" | "data-scope" | "valign" | "draggable");
+            if !metadata(name) && name != "hidden" && (!selector || cascade.sheets.is_empty()) && (!omitted || selector) {
+                refused.add(Kind::Attribute, Some(path), name, value);
+                if refused.more() { return None; }
+            }
+        }
+        if omitted { return None; }
+        if style.display != Display::Block {
+            refused.add(Kind::Tag, Some(path), "tag", node.node.tag());
+        }
+        if style.font_size.is_none() {
+            let [top, right, bottom, left] = style.padding;
+            let lengths = [style.width, style.height, Some(top), Some(right), Some(bottom), Some(left)];
+            for (length, source) in lengths.into_iter().zip(sources) {
+                if let (Some(Length::Em(_)), Some(index)) = (length, source) {
+                    refuse_declaration(&candidates[index], path, refused);
+                    return None;
+                }
+            }
+        }
+        if style.resolve().is_none() {
+            refused.add(Kind::Geometry, Some(path), "length", "relative length exceeds the layout range");
+            return None;
+        }
+        Some(style)
+    }
+
+    /// Converts the font-relative box lengths to pixels.
+    fn resolve(&mut self) -> Option<()> {
+        if let Some(width) = self.width { self.width = Some(width.computed(self.font_size, BASE_FONT)?); }
+        if let Some(height) = self.height { self.height = Some(height.computed(self.font_size, BASE_FONT)?); }
+        for side in &mut self.padding { *side = side.computed(self.font_size, BASE_FONT)?; }
+        Some(())
+    }
+}

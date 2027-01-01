@@ -306,6 +306,72 @@ fn a_line_comment_ends_at_any_line_end() {
     }
 }
 
+/// What may stand between `'a'` and `'b'`, and whether PostgreSQL then reads one string. Otherwise it is a syntax error.
+const BETWEEN_STRINGS: [(&str, bool); 30] = [
+    ("\n", true),
+    ("\r", true),
+    ("\r\n", true),
+    (" \t\n\x0c ", true),
+    ("--x\n", true),
+    ("--x\r", true),
+    ("--x\r\n", true),
+    (" --x\n --y\n ", true),
+    ("\n--x\n", true),
+    ("\n--x\n\n--y\r--z\r\n\t", true),
+    ("--/*x*/\n", true),
+    ("--x /*\n--*/\n", true),
+    (" ", false),
+    ("\t", false),
+    ("/*x*/", false),
+    ("\n/*y*/", false),
+    ("/*y*/\n", false),
+    ("\n/*y*/\n", false),
+    ("/*x\ny*/", false),
+    ("\n/*x\ny*/\n", false),
+    ("--x\n/*y*/", false),
+    ("--x\r/*y*/", false),
+    ("--x\r\n/*y*/\r\n", false),
+    ("/*x*/--y\n", false),
+    ("/*x*/ --y\n\n", false),
+    ("--x\n/*y*/--z\n", false),
+    ("--x\n--y\n/*z*//*z*/\n--x\n", false),
+    ("/*x /*y*/\n*/\n", false),
+    ("/*--x\n*/\n", false),
+    ("\n\t\x0b\x0c/*x*/", false),
+];
+
+#[test]
+fn strings_are_joined_over_a_line_end_only_without_a_block_comment() {
+    for (between, joined) in BETWEEN_STRINGS {
+        let all = statements(&format!("SELECT 'a'{between}'b' -- x\n, /*y*/ 'c'\n'd'; SELECT 'e'\n'f'")).unwrap();
+        let [first, second] = &all[..] else { panic!("{between:?}: {all:?}") };
+        let left = first.strip_prefix("SELECT 'a'").unwrap().strip_suffix("'d'").unwrap();
+        let (left, rest) = left.split_once("'b'").unwrap();
+        // Only white space is left. With a line end in it PostgreSQL joins the two.
+        assert_eq!(left.trim(), "", "{between:?}");
+        assert_eq!(left.contains(['\n', '\r']), joined, "{between:?}: {left:?}");
+        // The comment counts for its own place alone.
+        assert_eq!((rest.trim_start(), second.as_str()), (",   'c'\n", "SELECT 'e'\n'f'"), "{between:?}");
+    }
+    // Only a line end goes. PostgreSQL 16 takes no vertical tab, so that has to stay for it to refuse.
+    assert_eq!(statements("SELECT 'a'/*x*/\x0b\r\"b\"").unwrap(), ["SELECT 'a' \x0b \"b\""]);
+}
+
+#[test]
+fn a_block_comment_counts_only_in_its_own_statement() {
+    assert_eq!(statements("SELECT 1/*x*/;SELECT\n'a'").unwrap(), ["SELECT 1", "SELECT\n'a'"]);
+    assert_eq!(statements("/*x*/;SELECT\n'a'\n'b';").unwrap(), ["SELECT\n'a'\n'b'"]);
+}
+
+#[test]
+fn a_block_comment_counts_only_up_to_the_next_token() {
+    // To PostgreSQL U+00A0 and U+0085 are letters of a name, no white space.
+    for token in ["+", "x", "-", "/", "\u{a0}", "\u{85}"] {
+        let all = statements(&format!("SELECT 1/*x*/{token}\n'a'\n'b'")).unwrap();
+        assert_eq!(all, [format!("SELECT 1 {token}\n'a'\n'b'")]);
+    }
+}
+
 #[test]
 fn what_cannot_be_split_safely_is_refused() {
     for sql in ["SELECT 'open", "SELECT \"open", "SELECT 1 /* open", "SELECT 1 /* a /* b */", "SELECT $$a;b$$", "SELECT E'a\\';b'", "select e'x'"] {

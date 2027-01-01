@@ -1,0 +1,74 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What the statement needs to know of the program, and how it reads registers and memory.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from WinUser.Api use Api
+from WinUser.Bytes use number
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Machine.Memory use Agent, Memory, view
+from X86.State.Regs use Gpr, UserRegs
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+pub record Program : Type 0 where
+  -- Where the byte at an address of the process lies in the memory of the x86 model. It stays there
+  -- for the whole call. For memory that the call gives, this is the storage that comes with it, so
+  -- what others did there before, under the same address, was elsewhere.
+  pub place : (address : ℕ) → PAddr
+  -- The memory that is the program's from the start of the call to its return: its image, its stacks
+  -- and its mappings, but not what the call itself frees or gives.
+  pub own : (address : ℕ) → Bool
+  -- No two of its bytes are the same byte of memory.
+  pub separate : (a b : ℕ) → own a ≡ true → own b ≡ true → place a ≡ place b → a ≡ b
+  -- Of its memory, what is committed and may be read and written.
+  pub usable : (address : ℕ) → Bool
+  -- Of its memory, what is committed and may be read, constants among it.
+  pub readable : (address : ℕ) → Bool
+  -- The lowest address that belongs to a thread's stack, reserved pages included: the call may use
+  -- all from there up. It is not `stackLow` of the loading model, which is the lowest committed one.
+  pub stackLow : (thread : ℕ) → ℕ
+  -- The import address table, and which function each of its slots is for.
+  pub table : ℕ
+  pub imports : (slot : ℕ) → Option Api
+
+-- What no page of Microsoft's says, and a proof has to assume.
+pub record Assumed : Type 0 where
+  -- With this much committed stack below its return address, the function does not run out of it.
+  pub stackBytes : Api → ℕ
+  -- At some moment of the call, all that the thread stored before it has reached memory, and the
+  -- thread that `CreateThread` makes has not taken a step yet. For a wake this says less than one may
+  -- expect: a waiter may have gone on before that moment.
+  pub orders : Api → Bool
+
+-- A thread between two instructions, with the memory of all threads.
+pub record Moment : Type 0 where
+  pub user : UserRegs
+  pub memory : Memory ℕ
+
+-- The byte that the thread sees at an address, through its own store buffer.
+unfoldable pub seen : Program → (thread : ℕ) → Memory ℕ → (address : ℕ) → ℕ
+seen P t m a = Bits.toNat (Table.get (view m (Agent.processor t)) (P.place a))
+
+unfoldable pub bytesAt : (see : ℕ → ℕ) (address count : ℕ) → List ℕ
+bytesAt _ _ zero = []
+bytesAt see a (suc n) = see a ∷ bytesAt see (suc a) n
+
+unfoldable pub wordAt : (see : ℕ → ℕ) (address : ℕ) → ℕ
+wordAt see a = number (bytesAt see a 8)
+
+unfoldable pub gpr : UserRegs → Gpr → ℕ
+gpr u r = Bits.toNat (Table.get u.gpr r)
+
+-- The thread is about to run the first instruction of the function that slot `n` holds. A call or
+-- jump through the slot leads here, and so does one through a register that was loaded from it.
+abbrev pub AtImport : Program → (thread n : ℕ) → Moment → Type 0
+AtImport P t n x = Bits.toNat x.user.rip ≡ wordAt (seen P t x.memory) (P.table + 8 * n)
+
+-- Where the call returns to: the word that `rsp` points to at that moment.
+unfoldable pub returnAddress : Program → (thread : ℕ) → Moment → ℕ
+returnAddress P t x = wordAt (seen P t x.memory) (gpr x.user Gpr.rsp)

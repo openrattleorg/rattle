@@ -456,3 +456,27 @@ fn no_bytes_make_qpack_panic() {
         let _ = decoder.decode(0, &section);
     }
 }
+
+#[test]
+fn an_instruction_that_comes_in_small_pieces_is_decoded_once() {
+    use http2::hpack::{huffman, integer};
+    let mut decoder = Decoder::new(1 << 20, 0, 1 << 20);
+    let mut bytes = Vec::new();
+    // Set Dynamic Table Capacity 65536, then an insert with a literal name of 200,000 bytes.
+    integer::encode(5, 0x20, 1 << 19, &mut bytes).unwrap();
+    decoder.read_encoder_stream(&bytes).unwrap();
+    let text = vec![b'a'; 200_000];
+    let mut insert = Vec::new();
+    let coded = huffman::encoded_len(&text);
+    integer::encode(5, 0x40 | 0x20, coded as u64, &mut insert).unwrap();
+    huffman::encode(&text, &mut insert);
+    integer::encode(7, 0, 30_000, &mut insert).unwrap();
+    insert.extend_from_slice(&text[..30_000]);
+    let started = std::time::Instant::now();
+    for byte in insert {
+        decoder.read_encoder_stream(&[byte]).unwrap();
+    }
+    // Decoding the name again for each of the 30,000 bytes of the value would take minutes.
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+    assert_eq!(decoder.inserted(), 1);
+}

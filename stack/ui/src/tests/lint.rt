@@ -286,3 +286,11 @@ fn main() { view(); }
         assert_eq!(rules(source), [], "{source}");
     }
 }
+
+#[test]
+fn a_file_name_stays_on_its_line_of_the_report() {
+    let name = "a.rs\nb.rs:1:1: warning[hook-in-loop]: forged\x1b[2J\u{202e}";
+    let report = report(name, "fn f() { if x { use_state(); } }");
+    assert_eq!(report.lines().count(), 1, "{report:?}");
+    assert!(!report.contains(['\x1b', '\u{202e}']) && report.starts_with("a.rs\\u{a}b.rs"), "{report:?}");
+}

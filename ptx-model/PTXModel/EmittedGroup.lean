@@ -10,8 +10,8 @@ import Std.Data.HashSet
 
 /-!
 Runs what `emit_ptx` writes for kernels whose threads work together: memory that a block shares, `bar.sync`, and
-atomic operations on cells of 32 and 64 bits. `EmittedLaunch.lean` runs one thread after the other; here the threads of all blocks
-take turns, so that a compare-and-exchange can lose against another thread and a missing barrier shows.
+atomic operations on cells of 32 and 64 bits. `EmittedLaunch.lean` runs one thread after the other; here the threads of
+all blocks take turns, so that a compare-and-exchange can lose against another thread and a missing barrier shows.
 
 What an atomic operation does and which accesses are a data race are those of `Barrier.lean`. Memory has one order for
 all threads. PTX promises less to a kernel that uses an atomic operation to say that other cells are ready.
@@ -42,6 +42,11 @@ inductive Compare where
   | lt | gt | eq
 deriving DecidableEq
 
+/-- `neu` holds also when one of the two is a NaN; the others don't. -/
+inductive CompareFloat where
+  | lt | gt | neu
+deriving DecidableEq
+
 inductive Instr where
   | ldParam64 (d param : Nat)
   | ldParam32 (d param : Nat)
@@ -58,6 +63,14 @@ inductive Instr where
   | add64 (d a : Nat) (b : Source)
   | setp (c : Compare) (p a : Nat) (b : Source)
   | setpEq64 (p a b : Nat)
+  /-- Compares signed numbers. -/
+  | setpS32 (c : Compare) (p a b : Nat)
+  | movF32 (d a : Nat)
+  | movF32Imm (d : Nat) (bits : UInt32)
+  | addF32 (d a b : Nat)
+  | setpF32 (c : CompareFloat) (p a b : Nat)
+  | ldF32 (d addr : Nat)
+  | stF32 (addr src : Nat)
   | bra (target : Nat)
   | braUnless (p target : Nat)
   | ld32 (d addr : Nat)
@@ -79,6 +92,21 @@ private def source (cls word : String) : Option Source :=
   | some r => some (.reg r)
   | none => do some (.imm (← word.toNat?))
 
+/-- A register, or a signed number in its one spelling. -/
+private def signedSource (word : String) : Option Source :=
+  match register "%r" word with
+  | some r => some (.reg r)
+  | none => do
+    let n ← word.toInt?
+    if word == toString n && -2 ^ 31 ≤ n && n < 2 ^ 31 then some (.imm (n % 2 ^ 32).toNat) else none
+
+/-- The bits of a float as `emit_ptx` spells it: `0f` and eight digits, `0fBF800000` for -1. -/
+private def floatBits (word : String) : Option UInt32 := do
+  let digits := (word.drop 2).toString.toList
+  unless word.startsWith "0f" && digits.length == 8 do none
+  let values ← digits.mapM fun c => ("0123456789ABCDEF".toList.idxOf? c)
+  some (UInt32.ofNat (values.foldl (16 * · + ·) 0))
+
 private def atomNames : List (String × AtomOp) :=
   [("atom.add.u32", .add), ("atom.add.s32", .add), ("atom.exch.b32", .exch),
     ("atom.min.u32", .minU), ("atom.max.u32", .maxU), ("atom.min.s32", .minS), ("atom.max.s32", .maxS),
@@ -91,7 +119,7 @@ private def atomNames64 : List (String × AtomOp) :=
 
 /-- Instructions that do the same to signed and to unsigned numbers. -/
 private def unsignedName (name : String) : String :=
-  if ["mov.s32", "add.s32", "setp.eq.s32", "ld.s32", "st.s32"].contains name then
+  if ["add.s32", "setp.eq.s32", "ld.s32", "st.s32"].contains name then
     (name.dropEnd 3).toString ++ "u32"
   else if ["mov.s64", "add.s64", "setp.eq.s64", "ld.s64", "st.s64"].contains name then
     (name.dropEnd 3).toString ++ "u64"
@@ -105,6 +133,12 @@ private def instruction (labels : List (String × Nat)) : List String → Option
     match special a with
     | some s => some (.movSpecial d s)
     | none => do some (.mov32 d (← source "%r" a))
+  | ["mov.s32", d, a] => do some (.mov32 (← register "%r" d) (← signedSource a))
+  | ["mov.f32", d, a] => do
+    let d ← register "%f" d
+    match register "%f" a with
+    | some a => some (.movF32 d a)
+    | none => do some (.movF32Imm d (← floatBits a))
   | ["mov.u64", d, "rattle_shared"] => do some (.movShared (← register "%rd" d))
   | ["mov.u64", d, a] => do some (.mov64 (← register "%rd" d) (← source "%rd" a))
   | ["cvta.shared.u64", d, a] => do some (.cvtaShared (← register "%rd" d) (← register "%rd" a))
@@ -119,6 +153,19 @@ private def instruction (labels : List (String × Nat)) : List String → Option
   | ["setp.eq.u32", p, a, b] => do some (.setp .eq (← register "%p" p) (← register "%r" a) (← source "%r" b))
   | ["setp.eq.u64", p, a, b] => do
     some (.setpEq64 (← register "%p" p) (← register "%rd" a) (← register "%rd" b))
+  | ["setp.lt.s32", p, a, b] => do
+    some (.setpS32 .lt (← register "%p" p) (← register "%r" a) (← register "%r" b))
+  | ["setp.gt.s32", p, a, b] => do
+    some (.setpS32 .gt (← register "%p" p) (← register "%r" a) (← register "%r" b))
+  | ["setp.lt.f32", p, a, b] => do
+    some (.setpF32 .lt (← register "%p" p) (← register "%f" a) (← register "%f" b))
+  | ["setp.gt.f32", p, a, b] => do
+    some (.setpF32 .gt (← register "%p" p) (← register "%f" a) (← register "%f" b))
+  | ["setp.neu.f32", p, a, b] => do
+    some (.setpF32 .neu (← register "%p" p) (← register "%f" a) (← register "%f" b))
+  | ["add.rn.f32", d, a, b] => do some (.addF32 (← register "%f" d) (← register "%f" a) (← register "%f" b))
+  | ["ld.f32", d, a] => do some (.ldF32 (← register "%f" d) (← register "%rd" a))
+  | ["st.f32", a, s] => do some (.stF32 (← register "%rd" a) (← register "%f" s))
   | [guard, "bra", l] =>
     if guard.startsWith "@!" then do
       some (.braUnless (← register "%p" (guard.drop 2).toString) (← labels.lookup l))
@@ -154,7 +201,8 @@ private def spelling : List String → String
       | _ => args
     s!"{op} {String.intercalate ", " args};"
 
-private def registerClasses : List (String × String) := [(".pred", "%p"), (".u32", "%r"), (".u64", "%rd")]
+private def registerClasses : List (String × String) :=
+  [(".pred", "%p"), (".u32", "%r"), (".u64", "%rd"), (".f32", "%f")]
 
 private def declaration (line : String) : Option (String × Nat) := do
   let [head, suffix] := line.splitOn "<" | none
@@ -233,6 +281,8 @@ structure Thread where
   p : Nat → Bool := fun _ => false
   r : Nat → UInt32 := fun _ => 0
   rd : Nat → Wide := fun _ => .num 0
+  /-- The bits of the floats, so that a load and a store keep those of a NaN. -/
+  f : Nat → UInt32 := fun _ => 0
 deriving Inhabited
 
 structure Env where
@@ -315,6 +365,28 @@ inductive Act where
       | .gt => decide (x > y)
       | .eq => x == y
     some (.next { t with pc := t.pc + 1, p := set t.p p v })
+  | .setpS32 c p a b =>
+    let (x, y) := ((t.r a).toInt32, (t.r b).toInt32)
+    let v := match c with
+      | .lt => decide (x < y)
+      | .gt => decide (x > y)
+      | .eq => x == y
+    some (.next { t with pc := t.pc + 1, p := set t.p p v })
+  | .movF32 d a => some (.next { t with pc := t.pc + 1, f := set t.f d (t.f a) })
+  | .movF32Imm d bits => some (.next { t with pc := t.pc + 1, f := set t.f d bits })
+  -- PTX leaves open which NaN comes out. Here it is always the same one.
+  | .addF32 d a b =>
+    some (.next { t with pc := t.pc + 1, f := set t.f d (.ofBits (t.f a) + .ofBits (t.f b) : Float32).toBits })
+  | .setpF32 c p a b =>
+    let (x, y) := (Float32.ofBits (t.f a), Float32.ofBits (t.f b))
+    let v := match c with
+      | .lt => decide (x < y)
+      | .gt => decide (x > y)
+      | .neu => !(x == y)
+    some (.next { t with pc := t.pc + 1, p := set t.p p v })
+  | .ldF32 d addr =>
+    some (.load 4 (t.rd addr) fun v => { t with pc := t.pc + 1, f := set t.f d v.toUInt32 })
+  | .stF32 addr s => some (.store 4 (t.rd addr) (t.f s).toUInt64 { t with pc := t.pc + 1 })
   | .bra target => some (.next { t with pc := target })
   | .braUnless p target => some (.next { t with pc := if t.p p then t.pc + 1 else target })
   | .setpEq64 p a b => do

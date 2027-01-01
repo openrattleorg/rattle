@@ -1,0 +1,50 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A call to C whose arguments together don't fit the stack stops like any other full stack.
+//!
+//! Each level of an endless recursion makes the call, which passes eight values of 64 KiB, so the
+//! room shrinks a few KiB at a time. The call has to stop at the stack's limit. Were it to copy the
+//! values past the limit, the copies would reach beyond the room below it before Rattle's own checks
+//! stopped the recursion.
+//!
+//! In the case "fits" the recursion ends after 42 levels, which shows that the same call works while
+//! there is room.
+
+#[repr(C)]
+struct Part {
+    bytes: [u8; 65536],
+}
+
+unsafe extern "C" {
+    safe fn sum_ends(a: Part, b: Part, c: Part, d: Part, e: Part, f: Part, g: Part, h: Part) -> u32;
+}
+
+#[inline(never)]
+fn call() -> u32 {
+    sum_ends(
+        Part { bytes: [1; 65536] },
+        Part { bytes: [2; 65536] },
+        Part { bytes: [3; 65536] },
+        Part { bytes: [4; 65536] },
+        Part { bytes: [5; 65536] },
+        Part { bytes: [6; 65536] },
+        Part { bytes: [7; 65536] },
+        Part { bytes: [8; 65536] },
+    )
+}
+
+fn descend(depth: usize, end: usize) -> u32 {
+    if depth == end {
+        return 0;
+    }
+    let pad = [1u8; 4096];
+    assert!(call() == 72);
+    descend(depth + 1, end) + pad[depth % 4096] as u32
+}
+
+fn main() -> u8 {
+    let fits = std::env::args().nth(1).as_deref() == Some("fits");
+    let end = if fits { 42 } else { usize::MAX };
+    std::thread::spawn_with_stack(4 << 20, move || descend(0, end)).join() as u8
+}

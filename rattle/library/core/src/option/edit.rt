@@ -37,7 +37,17 @@ impl<T: Drop> Option<T> {
 }
 
 impl<T> Option<T> {
-    pub fn take_if<F: FnOnce(&mut T) -> bool + Unconditional + Drop>(&mut self, takes: F) -> Option<T> {
+    pub fn take_if<F: FnOnce(&mut T) -> bool + Unconditional + Drop>(&mut self, takes: F) -> Option<T>
+        ensures {
+            elim self.old [
+                | Some value ↦ (updated : T) × (is_taken : Bool)
+                    × F-FnOnce.post takes (record { old = value; new = updated }) is_taken
+                    × (result ≡ cond is_taken (Some updated) None)
+                    × (self.new ≡ cond is_taken None (Some updated))
+                | None ↦ (result ≡ None) × (self.new ≡ None) × F-Drop.dropped takes
+            ]
+        }
+    {
         if takes(self.as_mut()?) { self.take() } else { None }
     }
 }

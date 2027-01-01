@@ -5,7 +5,8 @@
 //!
 //! Under those settings, none has a precondition. `emit::arithmetic` writes an operator's check in
 //! place. One on 128 bits and a float's `%` call their trait's method, since an optimizing backend
-//! would decline a function that held them.
+//! would decline a function that held them. On 128 bits, one that has a location calls the function in
+//! `core::wide_operators` that the method would, since a method can't take the location.
 //!
 //! | Source | On | Becomes |
 //! |---|---|---|
@@ -184,7 +185,7 @@ impl<'a> Walk<'a> {
                         ]
                     );
                 }
-                let callee = self.library_method(span, LangItem::Neg, ty, None, ty);
+                let callee = self.operator_callee(span, LangItem::Neg, ty, None);
                 self.call_on(todo, to, callee, operand);
             }
             ExprKind::Cast(operand) if self.tree.settings().lossy_casts => {
@@ -252,8 +253,46 @@ impl<'a> Walk<'a> {
         if matches!(lang, LangItem::Shl | LangItem::Shr) {
             right = self.shift_amount(span, right.0, right.1)?;
         }
-        let callee = self.library_method(span, lang, left.0, Some(right.0), left.0)?;
+        let callee = self.operator_callee(span, lang, left.0, Some(right.0))?;
         Some((callee, SmallVec::from_slice(&[left.1, right.1])))
+    }
+
+    /// The operator's result has the type of its first operand.
+    fn operator_callee(
+        &mut self,
+        span: Span,
+        lang: LangItem,
+        self_ty: Ty,
+        other: Option<Ty>,
+    ) -> Option<Callee>
+        requires known {
+            IsReady self.old × HasTy self.old self_ty × HasAnyTy self.old other
+        }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (HasCallee self.new) }
+    {
+        // This also refuses an imported impl, whichever of the two is called.
+        let method = self.library_method(span, lang, self_ty, other, self_ty)?;
+        match self.located_operator(span, lang, self_ty) {
+            Some(id) => Some(Callee::Item(id, self.type_list(&[]))),
+            None => Some(method),
+        }
+    }
+
+    /// The function that says where the operator failed, for one on 128 bits. A crate that prints no
+    /// locations has none to pass, so its code and its proofs keep the trait's method.
+    fn located_operator(&self, span: Span, lang: LangItem, ty: Ty) -> Option<ItemId>
+        requires known { IsReady self.now × HasTy self.now ty }
+    {
+        let Head::Scalar(Scalar::Int(int)) = self.cx.types.head(ty) else {
+            return None;
+        };
+        if !int.is_wide() || !self.cx.memory.locations.has(span) {
+            return None;
+        }
+        let id = types::location::located_operator(lang, int.is_signed());
+        self.cx.types.find(id)?;
+        Some(id)
     }
 
     /// As a `u64`, a negative amount is too large, so it still panics.

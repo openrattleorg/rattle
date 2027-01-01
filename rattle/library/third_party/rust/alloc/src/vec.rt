@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by the Rattle Foundation contributors, 2026.
 
 //! A growable array. A contract sees it as the list of its elements.
 
@@ -32,6 +33,7 @@ pub use zeroed::Zeroable;
 use buffer::{
     allocate_in, dangling_address, deallocate_in, doubled, grow_to, make_room, reallocate_at,
 };
+ghost { from native.List use get_elem? };
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::marker::Owns;
@@ -82,16 +84,7 @@ impl<T> Vec<T> {
     pub const fn new() -> Vec<T>
         ensures { result ≡ [] }
     {
-        let address = dangling_address::<T>();
-        let buffer = unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, address)) };
-        Vec {
-            header: Header {
-                buffer,
-                capacity: 0,
-                len: 0,
-            },
-            alloc: Global,
-        }
+        Vec::new_in(Global)
     }
 
     #[inline]
@@ -140,11 +133,25 @@ impl<T> Vec<T> {
 }
 
 impl<T, A: Allocator> Vec<T, A> {
+    /// The empty buffer needs no call to the allocator, even for its alignment.
     #[inline]
-    pub fn new_in(alloc: A) -> Vec<T, A>
+    pub const fn new_in(alloc: A) -> Vec<T, A>
         ensures { result ≡ [] }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. absurd cause } }
     {
-        Vec::with_capacity_in(0, alloc)
+        let address = dangling_address::<T>();
+        let buffer = unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, address)) };
+        Vec {
+            header: Header {
+                buffer,
+                capacity: 0,
+                len: 0,
+            },
+            alloc,
+        }
     }
 
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Vec<T, A>
@@ -191,6 +198,8 @@ impl<T, A: Allocator> Vec<T, A> {
     where
         A: 'a,
         ensures { result.now ≡ self.now }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
         spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
     {
         self.deref()
@@ -431,6 +440,8 @@ impl<#[may_dangle] T, A: Allocator> Vec<T, A> {
         A: 'a,
         ensures before { result.old ≡ self.old }
         ensures after { self.new ≡ result.new }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
         spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
     {
         self.deref_mut()
@@ -444,7 +455,9 @@ impl<T, A: Allocator> DerefSlice for Vec<T, A> {
 
     #[inline]
     fn deref(&self) -> &[T]
+        total_if { ⊤ }
         spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         let header = self as *const Vec<T, A> as *const Header<T>;
         unsafe { slice::from_raw_parts(intrinsics::retype((*header).buffer), (*header).len) }
@@ -454,7 +467,9 @@ impl<T, A: Allocator> DerefSlice for Vec<T, A> {
 unsafe impl<#[may_dangle] T, A: Allocator> DerefSliceMut for Vec<T, A> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T]
+        total_if { ⊤ }
         spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         let header = self as *mut Vec<T, A> as *mut Header<T>;
         unsafe { slice::from_raw_parts_mut(intrinsics::retype((*header).buffer), (*header).len) }
@@ -609,7 +624,7 @@ impl<'a, T: Clone, const N: usize> From<&'a mut [T; N]> for Vec<T> {
     }
 }
 
-impl<T> AsSlice<T> for Vec<T> {
+impl<T, A: Allocator> AsSlice<T> for Vec<T, A> {
     ghost as_ref_gives = { λ it items. items ≡ it };
 
     fn as_ref(&self) -> &[T] {
@@ -617,7 +632,10 @@ impl<T> AsSlice<T> for Vec<T> {
     }
 }
 
-impl<T> AsMutSlice<T> for Vec<T> {
+impl<T, A: Allocator> AsMutSlice<T> for Vec<T, A> {
+    ghost as_mut_gives = { λ it items. items ≡ it };
+    ghost writes_back = { λ _ items after. after ≡ items };
+
     fn as_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
@@ -656,7 +674,19 @@ impl<T: Drop, const N: usize> TryFrom<Vec<T>> for [T; N] {
 }
 
 impl<T: PartialEq, A: Allocator> PartialEq for Vec<T, A> {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(&self, other: &Self) -> bool
+        total_if {
+            (length self.now ≡ length other.now →
+                (i : ℕ) (x y : T) → get_elem? self.now i ≡ Some x → get_elem? other.now i ≡ Some y →
+                T-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y }))
+        }
+        spec defaults {
+            record {
+                ends = λ bounds _ _ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y });
+                panics = λ cause. cause;
+            }
+        }
+    {
         self.deref() == other.deref()
     }
 }
@@ -698,7 +728,7 @@ impl<T, A: Allocator> IntoIterator for Vec<T, A> {
     }
 }
 
-impl<'a, T> IntoIterator for &'a Vec<T> {
+impl<'a, T, A: Allocator> IntoIterator for &'a Vec<T, A> {
     type Item = &'a T;
     type IntoIter = slice::Iter<'a, T>;
 
@@ -711,7 +741,7 @@ impl<'a, T> IntoIterator for &'a Vec<T> {
     }
 }
 
-impl<'a, T> IntoIterator for &'a mut Vec<T> {
+impl<'a, T, A: Allocator> IntoIterator for &'a mut Vec<T, A> {
     type Item = &'a mut T;
     type IntoIter = slice::IterMut<'a, T>;
 

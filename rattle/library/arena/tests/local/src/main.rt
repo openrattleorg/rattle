@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Rattle Foundation contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Two threads each fill an arena of their own with a box and a vector, with no atomics.
@@ -11,9 +12,31 @@ use std::thread;
 
 fn push_twice<A: Allocator>(numbers: &mut Vec<u8, A>, number: u8)
     ensures { length numbers.new ≡ length numbers.old + 2 }
+    ensures { numbers.new ≡ (numbers.old ++ [ number ]) ++ [ number ] }
 {
     numbers.push(number);
     numbers.push(number);
+}
+
+fn fill_pair<A: Allocator>(numbers: &mut Vec<u8, A>, number: u8)
+    requires { numbers.old ≡ [] }
+    ensures { numbers.new ≡ [ 0, number ] }
+{
+    push_twice(numbers, number);
+    AsMutSlice::<u8>::as_mut(numbers)[1] = 0;
+    let mut items = IntoIterator::into_iter(numbers);
+    let first = items.next().unwrap();
+    let second = items.next().unwrap();
+    std::mem::swap(first, second);
+}
+
+fn first_and_rest<T, A: Allocator>(items: &Vec<T, A>) -> (&T, &[T])
+    requires { 0 < length items.now }
+    ensures { items.now ≡ result.0.now ∷ result.1.now }
+{
+    let first = IntoIterator::into_iter(items).next().unwrap();
+    let (_, rest) = AsSlice::<T>::as_ref(items).split_first().unwrap();
+    (first, rest)
 }
 
 fn round_trip(number: u8) -> u8
@@ -21,13 +44,17 @@ fn round_trip(number: u8) -> u8
 {
     let Ok(mut arena) = Arena::new_in(64, Global) else { return 1 };
     let mut numbers = Vec::new_in(&*arena);
-    push_twice(&mut numbers, number);
-    numbers[1] = 0;
+    fill_pair(&mut numbers, number);
+    let (first, rest) = first_and_rest(&numbers);
+    if *first != 0 {
+        return 1;
+    }
+    let second = rest[0];
     drop(numbers);
 
     arena.reset();
     let Ok(inner) = Arena::new_in(8, &*arena) else { return 1 };
-    let boxed = Box::new_in(number, &*inner);
+    let boxed = Box::new_in(second, &*inner);
     *boxed
 }
 

@@ -16,6 +16,7 @@
 //! `parse(format(t)) == t`. Moved here from `files`, which uses it.
 
 use crate::calendar::{civil_from_days as civil, days_from_civil as days, days_in_month};
+use crate::push_digits;
 
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const LONG_DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -30,14 +31,23 @@ pub fn format(t: i64) -> String {
     let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
     let (y, m, d) = civil(days);
     let weekday = (days + 4).rem_euclid(7) as usize; // 1970-01-01 was a Thursday
-    format!(
-        "{}, {d:02} {} {y:04} {:02}:{:02}:{:02} GMT",
-        DAYS[weekday],
-        MONTHS[m as usize - 1],
-        secs / 3600,
-        secs % 3600 / 60,
-        secs % 60
-    )
+    let secs = secs as u32; // below 86 400
+    let mut out = String::with_capacity(29);
+    out.push_str(DAYS[weekday]);
+    out.push_str(", ");
+    push_digits(&mut out, d, 10);
+    out.push(' ');
+    out.push_str(MONTHS[m as usize - 1]);
+    out.push(' ');
+    push_digits(&mut out, y as u32, 1000);
+    out.push(' ');
+    push_digits(&mut out, secs / 3600, 10);
+    out.push(':');
+    push_digits(&mut out, secs % 3600 / 60, 10);
+    out.push(':');
+    push_digits(&mut out, secs % 60, 10);
+    out.push_str(" GMT");
+    out
 }
 
 /// The seconds since the epoch that `s` says, in any of the three formats.

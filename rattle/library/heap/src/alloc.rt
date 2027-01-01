@@ -14,6 +14,7 @@ pub use kept::{has as has_kept, release as release_kept};
 use core::alloc::{AllocError, Allocator, write_zeros};
 use core::marker::Owns;
 use core::operations::{addr, copy_nonoverlapping, map_pages, store, with_addr};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::size::{MAPPING_UNIT, MAX_SMALL, SEGMENT};
 
 /// These add up to the heap's largest block, since it aligns by taking more.
@@ -84,6 +85,14 @@ const LEAST_DECLINING: usize = 3 * MAPPING_UNIT - DECLINING;
 
 /// How much of a huge page a new block may leave unused.
 const MOST_UNFILLED: usize = 65536;
+
+/// Linux can't merge neighboring mappings with different huge page advice. Stop giving either
+/// kind of advice well before the usual 65,530 area limit, leaving room for holes and other users.
+const ADVICE_LIMIT: usize = 4096;
+
+/// Counts mappings of large blocks, not allocations. A kept block still counts, and moving a
+/// mapping with remap_pages doesn't change the count. No other state is published through it.
+static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 
 /// Where there is no memory, a method returns null.
 impl Heaps {
@@ -270,16 +279,17 @@ fn map_aligned(size: usize, align: usize, extra: usize) -> *mut u8
     requires { specs.IsAlignment align × extra ≤ 4096 }
     ensures* { specs.alloc.mapped result size align }
 {
-    let most = !0 - HEADER - SEGMENT - DECLINING;
+    let most = !0 - HEADER - SEGMENT;
     if align > most || size > most - align {
         return 0 as *mut u8;
     }
 
     unsafe {
         let needed = size + align + HEADER;
-        let total = needed + padding(needed) + extra;
+        let total = needed + reserve_padding(needed, extra);
         let start = map_pages(total);
         if addr(start) == 0 {
+            end_mapping();
             return start;
         }
 
@@ -293,17 +303,27 @@ fn map_aligned(size: usize, align: usize, extra: usize) -> *mut u8
     }
 }
 
-/// Whole units leave room to grow, and gaps that fit other blocks. The size of a huge page asks for one, so only
-/// a block that nearly fills it gets that.
-fn padding(needed: usize) -> usize
+/// Reserve one mapping. The runtime asks for huge pages at exactly a segment, declines them
+/// for a partial unit, and leaves other lengths alone. Under pressure skip both special lengths.
+fn reserve_padding(needed: usize, extra: usize) -> usize
+    requires { extra ≤ 4096 }
     ensures { result < specs.segment_size }
 {
+    let crowded = MAPPINGS.fetch_add(1, Ordering::Relaxed) >= ADVICE_LIMIT;
     let to_unit = (MAPPING_UNIT - needed % MAPPING_UNIT) % MAPPING_UNIT;
-    if SEGMENT - MAPPING_UNIT < needed && needed < SEGMENT - MOST_UNFILLED {
-        to_unit + MAPPING_UNIT
+    let tail = if crowded { to_unit } else { to_unit + extra };
+    if SEGMENT - MAPPING_UNIT < needed && needed <= SEGMENT
+        && (crowded || needed < SEGMENT - MOST_UNFILLED)
+    {
+        tail + MAPPING_UNIT
     } else {
-        to_unit
+        tail
     }
+}
+
+/// Counts one mapping less: it is gone, or was never made.
+fn end_mapping() {
+    MAPPINGS.fetch_add(usize::MAX, Ordering::Relaxed);
 }
 
 fn header_of(address: usize) -> usize

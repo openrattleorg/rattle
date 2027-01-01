@@ -2,13 +2,17 @@
 //! and #1421.
 //!
 //! Owns: the loop of each cloud. The one at the top of the crate is the AWS
-//! Lambda runtime loop (`run`, `serve`), with the conversion between an HTTP event (a Lambda function URL or an API Gateway HTTP API,
+//! Lambda runtime loop (`run`, `serve`, `run_json`, `serve_json`), with the conversion between an HTTP event (a Lambda function URL or an API Gateway HTTP API,
 //! payload version 2.0) and the app's own `Router<Handler>`. The same router
 //! that `server::serve` puts on a socket answers here unchanged: `invoke`
 //! writes the event as an HTTP/1.1 request, lets `server::handle` answer it
 //! in memory, and reads the answer back with `client::receive`. So routing,
 //! 404 and 405, the body limit, `HEAD` and a handler that panics (500) behave
 //! exactly as they do behind a socket.
+//!
+//! A function that only computes something needs no router: `run_json` reads
+//! the event itself as the function's input and answers with its output, both
+//! as JSON. The two kinds share one loop.
 //!
 //! The properties it keeps, tested in `tests.rt`: a method, path, query,
 //! header or cookie that could end its line or smuggle a second field is
@@ -44,9 +48,11 @@ pub mod google;
 pub mod oracle;
 mod request;
 mod runtime;
+mod typed;
 
 pub use event::{invoke, BadEvent};
-pub use runtime::{run, serve, Error};
+pub use runtime::{run, run_json, serve, serve_json, Error};
+pub use typed::HandlerError;
 
 /// The port in the environment variable `name`, None when it is not set.
 fn port(name: &str) -> std::io::Result<Option<u16>> {

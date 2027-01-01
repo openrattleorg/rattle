@@ -114,11 +114,54 @@ fn contains_word_dot(line: &str, word: &str) -> bool {
     false
 }
 
-/// Reports whether `trimmed` imports or accesses the `time` module rather than a plain `time` variable.
+/// Reports whether `word(` appears as a call whose callee starts on a word boundary.
+fn contains_word_call(line: &str, word: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = line.get(start..).and_then(|rest| rest.find(word)) {
+        let at = start + offset;
+        let end = at + word.len();
+        let before_ok = line.get(..at).and_then(|p| p.chars().next_back()).map_or(true, |c| !is_ident_char(c));
+        let after_ok = line
+            .get(end..)
+            .and_then(|s| s.trim_start().chars().next())
+            .is_some_and(|c| c == '(');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
+}
+
+/// Reports whether `trimmed` imports, accesses, or calls `time` rather than using a plain variable.
 fn has_time_module_ref(trimmed: &str) -> bool {
     contains_word_dot(trimmed, "time")
+        || contains_word_call(trimmed, "time")
         || (trimmed.starts_with("import ") && contains_word(trimmed, "time"))
         || trimmed.starts_with("from time ")
+}
+
+/// Reports whether `trimmed` begins a Python `for`, `async for`, or `while` loop statement.
+fn starts_with_loop_keyword(trimmed: &str) -> bool {
+    let has_loop_delim = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_some_and(|ch| !ch.is_alphanumeric() && ch != '_')
+    };
+    if let Some(rest) = trimmed.strip_prefix("async ") {
+        let inner = rest.trim_start();
+        if let Some(after) = inner.strip_prefix("for") {
+            return has_loop_delim(after);
+        }
+        return false;
+    }
+    if let Some(after) = trimmed.strip_prefix("for") {
+        return has_loop_delim(after);
+    }
+    if let Some(after) = trimmed.strip_prefix("while") {
+        return has_loop_delim(after);
+    }
+    false
 }
 
 /// Advances quote state across ordinary or triple-quoted Python literals.
@@ -128,7 +171,11 @@ fn advance_quote(bytes: &[u8], i: usize, quote: &mut Option<(u8, usize)>) -> Opt
     let b = bytes[i];
     if let Some((q, qlen)) = *quote {
         if b == b'\\' && i + 1 < bytes.len() {
-            return Some(i + 2);
+            let mut next = i + 2;
+            while next < bytes.len() && (bytes[next] & 0xC0) == 0x80 {
+                next += 1;
+            }
+            return Some(next);
         }
         if qlen == 3 && i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
             *quote = None;
@@ -168,11 +215,12 @@ fn strip_python_comment(line: &str) -> &str {
     line
 }
 
-/// Active string or f-string replacement-field frame tracked across Python lines.
+/// Active string, f-string expression, or format-spec frame tracked across Python lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MaskFrame {
     Text { quote: u8, triple: bool, is_fstring: bool },
-    Expr { brace_depth: usize },
+    Expr { brace_depth: usize, paren_depth: usize },
+    FormatSpec,
 }
 
 /// Stack of active string and f-string expression frames during lexical masking.
@@ -221,9 +269,11 @@ fn mask_python_strings_and_comments(line: &str, state: &mut MaskState) -> String
         if let Some(MaskFrame::Text { quote, triple, is_fstring }) = state.frames.last().copied() {
             if b == b'\\' {
                 if i + 1 < bytes.len() {
-                    out.push_str("  ");
-                    i += 2;
-                    continue;
+                    if let Some(ch) = line.get(i + 1..).and_then(|rest| rest.chars().next()) {
+                        out.push_str("  ");
+                        i += 1 + ch.len_utf8();
+                        continue;
+                    }
                 }
                 out.push(' ');
                 continued = true;
@@ -237,7 +287,7 @@ fn mask_python_strings_and_comments(line: &str, state: &mut MaskState) -> String
                     continue;
                 }
                 out.push(' ');
-                state.frames.push(MaskFrame::Expr { brace_depth: 0 });
+                state.frames.push(MaskFrame::Expr { brace_depth: 0, paren_depth: 0 });
                 i += 1;
                 continue;
             }
@@ -266,10 +316,50 @@ fn mask_python_strings_and_comments(line: &str, state: &mut MaskState) -> String
             }
             continue;
         }
-        if let Some(MaskFrame::Expr { brace_depth }) = state.frames.last_mut() {
+        if matches!(state.frames.last(), Some(MaskFrame::FormatSpec)) {
+            if b == b'{' {
+                out.push(' ');
+                state.frames.push(MaskFrame::Expr { brace_depth: 0, paren_depth: 0 });
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                out.push(' ');
+                state.frames.pop();
+                i += 1;
+                continue;
+            }
+            if let Some(ch) = line.get(i..).and_then(|rest| rest.chars().next()) {
+                out.push(' ');
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if let Some(MaskFrame::Expr { brace_depth, paren_depth }) = state.frames.last_mut() {
+            if b == b'(' || b == b'[' {
+                *paren_depth += 1;
+                out.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b')' || b == b']' {
+                *paren_depth = paren_depth.saturating_sub(1);
+                out.push(b as char);
+                i += 1;
+                continue;
+            }
             if b == b'{' {
                 *brace_depth += 1;
                 out.push('{');
+                i += 1;
+                continue;
+            }
+            if b == b':' && *brace_depth == 0 && *paren_depth == 0 {
+                state.frames.pop();
+                state.frames.push(MaskFrame::FormatSpec);
+                out.push(' ');
                 i += 1;
                 continue;
             }
@@ -418,26 +508,48 @@ fn split_params(raw_params: &str) -> Vec<String> {
     params
 }
 
-/// Finds the header `:` outside brackets and quotes in the tail after `)`.
-fn find_header_colon(tail: &str) -> Option<usize> {
+/// Finds the first header `:` at bracket depth 0 starting from `start_depth`, outside quotes,
+/// skipping walrus (`:=`) and unparenthesized `lambda` parameter-list colons.
+fn find_header_colon_from(tail: &str, start_depth: usize) -> Option<usize> {
     let bytes = tail.as_bytes();
-    let mut depth = 0usize;
+    let mut depth = start_depth;
     let mut quote: Option<(u8, usize)> = None;
+    let mut lambda_pending = 0usize;
     let mut i = 0;
     while i < bytes.len() {
         if let Some(next_i) = advance_quote(bytes, i, &mut quote) {
             i = next_i;
             continue;
         }
+        if depth == 0 && bytes.get(i..i + 6) == Some(b"lambda") {
+            let before_ok = tail.get(..i).and_then(|p| p.chars().next_back()).map_or(true, |c| !is_ident_char(c));
+            let after_ok = tail.get(i + 6..).and_then(|s| s.chars().next()).map_or(true, |c| !is_ident_char(c));
+            if before_ok && after_ok {
+                lambda_pending += 1;
+                i += 6;
+                continue;
+            }
+        }
         match bytes[i] {
             b'[' | b'(' | b'{' => depth += 1,
             b']' | b')' | b'}' => depth = depth.saturating_sub(1),
-            b':' if depth == 0 => return Some(i),
+            b':' if depth == 0 && bytes.get(i + 1) != Some(&b'=') => {
+                if lambda_pending > 0 {
+                    lambda_pending -= 1;
+                } else {
+                    return Some(i);
+                }
+            }
             _ => {}
         }
         i += 1;
     }
     None
+}
+
+/// Finds the header `:` outside brackets and quotes in the tail after `)`.
+fn find_header_colon(tail: &str) -> Option<usize> {
+    find_header_colon_from(tail, 0)
 }
 
 /// Parses a single-line Python `def` header into name, params, return type, untyped flag, and optional inline body.
@@ -501,6 +613,7 @@ fn scan_body_line(
     bracket_depth_after: usize,
     loop_indents: &mut Vec<usize>,
     pending_loop_indent: &mut Option<usize>,
+    inline_loop_active: &mut bool,
     risks: &mut Vec<Risk>,
 ) {
     let trimmed = code.trim();
@@ -538,21 +651,35 @@ fn scan_body_line(
         push_unique(risks, Risk::Raises);
     }
     let is_loop_header =
-        bracket_depth_before == 0 && pending_loop_indent.is_none() && (contains_word(trimmed, "for") || contains_word(trimmed, "while"));
-    if is_loop_header && (trimmed.contains('+') || trimmed.contains('*') || trimmed.contains("range")) {
+        bracket_depth_before == 0 && pending_loop_indent.is_none() && starts_with_loop_keyword(trimmed);
+    let in_loop_header = is_loop_header || pending_loop_indent.is_some();
+    if in_loop_header && (trimmed.contains('+') || trimmed.contains('*') || contains_word(trimmed, "range")) {
         push_unique(risks, Risk::NumericLoop);
     }
-    if (!loop_indents.is_empty() || pending_loop_indent.is_some()) && (trimmed.contains('+') || trimmed.contains('*')) {
+    if (!loop_indents.is_empty() || *inline_loop_active) && (trimmed.contains('+') || trimmed.contains('*')) {
         push_unique(risks, Risk::NumericLoop);
+    }
+    if *inline_loop_active && bracket_depth_after == 0 {
+        *inline_loop_active = false;
     }
     if let Some(loop_ind) = *pending_loop_indent {
-        if bracket_depth_after == 0 && trimmed.ends_with(':') {
-            loop_indents.push(loop_ind);
+        if let Some(colon) = find_header_colon_from(trimmed, bracket_depth_before) {
+            let after_colon = trimmed.get(colon + 1..).unwrap_or("").trim();
+            if after_colon.is_empty() {
+                loop_indents.push(loop_ind);
+            } else if bracket_depth_after > 0 {
+                *inline_loop_active = true;
+            }
             *pending_loop_indent = None;
         }
     } else if is_loop_header {
-        if bracket_depth_after == 0 && trimmed.ends_with(':') {
-            loop_indents.push(indent);
+        if let Some(colon) = find_header_colon_from(trimmed, bracket_depth_before) {
+            let after_colon = trimmed.get(colon + 1..).unwrap_or("").trim();
+            if after_colon.is_empty() {
+                loop_indents.push(indent);
+            } else if bracket_depth_after > 0 {
+                *inline_loop_active = true;
+            }
         } else {
             *pending_loop_indent = Some(indent);
         }
@@ -583,6 +710,7 @@ pub fn scan_python(source: &str) -> Vec<Candidate> {
                 }
                 let mut loop_indents = Vec::new();
                 let mut pending_loop_indent: Option<usize> = None;
+                let mut inline_loop_active = false;
                 let mut body_mask = MaskState::new();
                 let mut bracket_depth = 0usize;
                 if let Some(body) = inline_body {
@@ -596,6 +724,7 @@ pub fn scan_python(source: &str) -> Vec<Candidate> {
                         bracket_depth,
                         &mut loop_indents,
                         &mut pending_loop_indent,
+                        &mut inline_loop_active,
                         &mut risks,
                     );
                 }
@@ -624,6 +753,7 @@ pub fn scan_python(source: &str) -> Vec<Candidate> {
                         bracket_depth,
                         &mut loop_indents,
                         &mut pending_loop_indent,
+                        &mut inline_loop_active,
                         &mut risks,
                     );
                     last_non_blank = j;

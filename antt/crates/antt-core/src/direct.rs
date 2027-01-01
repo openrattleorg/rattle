@@ -17,7 +17,7 @@ use antt_terms::syntax::Tm;
 use antt_terms::{Globals, StackBudget};
 use antt_text::door::parts::{self, Part as Came};
 use antt_text::door::{Bytes, Kernel, as_held, client::answer, number, numbered, part, put};
-use antt_text::items::{itag, rtag};
+use antt_text::items::{itag, name_allowance, rtag};
 use antt_text::lexer::{Tok, lex};
 use antt_text::names::symbol_parts;
 use antt_text::session::MOST_NODES_AS_A_TREE;
@@ -215,6 +215,19 @@ impl<'a> All<'a> {
         let read = on_threads(threads, all, |(under, items, count, _)| {
             let file = File::read(items).filter(|file| file.items.len() == *count)?;
             let fits = |name: &str| name.starts_with(under) && is_under_prim(name) == is_built_in;
+            // each use of a name hashes it, or compares it, at its whole length (past the allowance, the reader in order refuses the file)
+            let string = |k: u32| file.strings.get(k as usize).map_or(0, |it| it.len() as u64);
+            let declared = file.names.iter().map(|it| it.0.len() as u64);
+            let levels = (0..*count).flat_map(|k| file.level_names(k).into_iter().flatten());
+            let referred = file.refs.iter().map(|&(tag, a, b)| match tag {
+                rtag::EXT_CON => string(a) + string(b),
+                tag if tag < rtag::LOCAL_DEF => string(a),
+                _ => 0,
+            });
+            let used = declared
+                .chain(levels.map(|it| it.len() as u64))
+                .chain(referred);
+            (used.fold(0, u64::saturating_add) <= name_allowance(items.len())).then_some(())?;
             let apart = |k| {
                 let all = file.level_names(k)?;
                 (BTreeSet::from_iter(&all).len() == all.len()).then_some(())

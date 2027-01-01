@@ -587,11 +587,15 @@ impl Outside {
     }
 }
 
+/// Whether a later crate defines the item's body, as it does for an `extern "Rattle"` function.
+/// A linked type does not count: a later crate defines only what it owns of that.
 fn has_linked_body(context: &Passes, id: ItemId) -> bool {
     let found = context.scope.definitions.items().find(id);
     matches!(found, Some(item) if item.is_linked() && !item.is_linked_type())
 }
 
+/// Puts each item's symbols next to each other, as [`declare_all`] needs them, and drops the
+/// pairs that are the same.
 fn sort_symbols(symbols: &mut Vec<(ItemId, Symbol)>) {
     symbols.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key().cmp(&b.1.key())));
     symbols.dedup();
@@ -648,6 +652,11 @@ pub fn more_imports(
     declare_foreign(session, symbols, &made_up, pool)
 }
 
+/// Declares the symbols that code refers to from outside as imports for the link, leaving out
+/// the items whose parts a generator of this crate makes and the items of a partner crate. In
+/// an incremental build it also records what it declared, so a later build can tell whether the
+/// crate's outputs use an item of another crate that has changed. Each item without a
+/// declaration of its own has its header built and checked first.
 fn declare_foreign(
     session: &mut Session,
     mut symbols: Vec<(ItemId, Symbol)>,
@@ -666,6 +675,8 @@ fn declare_foreign(
     Ok(declare_all(session, &symbols))
 }
 
+/// Adds each declaration of another crate that this one reads as a recipe symbol, which is how
+/// its tables are built at run time, and what defines a type or an impl.
 fn add_recipes(used: &Used, symbols: &mut Vec<(ItemId, Symbol)>) {
     for id in &used.declarations {
         symbols.push((*id, Symbol::Recipe(*id)));
@@ -706,6 +717,8 @@ fn foreign_symbols(
     symbols
 }
 
+/// The header of each item among `symbols` that has no declaration of its own, counted once per
+/// item, as an item's symbols sit next to each other.
 fn header_keys(session: &Session, symbols: &[(ItemId, Symbol)]) -> Vec<Key>
     ensures { All IsOfAnItem result }
 {

@@ -50,6 +50,7 @@ tool failed on a file, or a file is no longer the one that a slip of 'again' was
 import argparse
 import bisect
 import collections
+import collections.abc
 import concurrent.futures
 import contextlib
 import hashlib
@@ -113,7 +114,10 @@ def operator_parts(sources):
     A token that is one of them is taken for an operator wherever it stands, and ends a call."""
     found = set()
     for source in sources:
-        for word in re.findall(f'[^\\s{ALONE}"]*◌[^\\s{ALONE}"]*', source):
+        # (split into tokens first: a pattern with ◌ in it would read a long token anew from each of its characters)
+        for word in re.findall(f'[^\\s{ALONE}"]+', source):
+            if "◌" not in word:
+                continue
             word = word.split(".")[-1]
             # (only names that begin or end with a place count)
             if "«" not in word and (word.startswith("◌") or word.endswith("◌")):
@@ -268,6 +272,23 @@ def positions(text, lo, hi):
     return found, ""
 
 
+class Others(collections.abc.Set):
+    """A name's fellows: the members of its groups, without it. A group is kept once and shared by its members, since a set for each member would grow
+    with the square of the group."""
+
+    def __init__(self, name, groups):
+        self.name, self.groups = name, groups
+
+    def __contains__(self, other):
+        return other != self.name and any(other in group for group in self.groups)
+
+    def __iter__(self):
+        return iter(set().union(*self.groups) - {self.name})
+
+    def __len__(self):
+        return len(set().union(*self.groups) - {self.name})
+
+
 class Index:
     """By a name's last part: the shapes that definitions of that name have, and its fellows, if it is a constructor or a field."""
 
@@ -279,8 +300,11 @@ class Index:
             list
         )  # name -> [the explicit arguments' types as written]
         self.fellows = collections.defaultdict(
-            set
-        )  # ("constructor" | "field", name) -> the other constructors of its data type with as many explicit arguments, or the other fields of its record
+            list
+        )  # ("constructor" | "field", name) -> the groups that it is in: a data type's constructors with as many explicit arguments, or a record's fields
+
+    def others(self, what, name):
+        return Others(name, self.fellows.get((what, name), []))
 
     def add(self, source):
         text = pb.Text(source)
@@ -331,8 +355,9 @@ class Index:
                         self.types[name].append(types)
                 what = "constructor" if word == "data" else "field"
                 for names in members.values():
+                    group = frozenset(names)
                     for name in names:
-                        self.fellows[what, name] |= set(names) - {name}
+                        self.fellows[what, name].append(group)
 
 
 def in_scope(text):
@@ -362,7 +387,7 @@ def other_fields(field, index):
     """The labels that a slip may put for the label 'field'."""
     if field.isdigit():
         return [str(int(field) + 1)] + ([str(int(field) - 1)] if int(field) else [])
-    return close_to(field, index.fellows.get(("field", field), ()))[:2]
+    return close_to(field, index.others("field", field))[:2]
 
 
 class Slip(typing.NamedTuple):
@@ -585,7 +610,7 @@ class Maker:
                         fellows = [
                             w
                             for w, r in names.items()
-                            if r in index.fellows.get(("constructor", real), ())
+                            if r in index.others("constructor", real)
                         ]
                         for other in close_to(word, fellows)[:3]:
                             found["constructor", where].append(
@@ -1004,8 +1029,7 @@ def work(job):
     options = FARM.options
     rows = []
     try:
-        with open(os.path.join(options.tree, path), encoding="utf8") as f:
-            source = f.read()
+        source = pb.read_text(os.path.join(options.tree, path))
         FARM.begin(path)
         if BESIDE:
             BESIDE.begin(path)
@@ -1085,8 +1109,7 @@ def sources_of(options):
                     if n.endswith(".antt"):
                         p = os.path.join(at, n)
                         if p not in found:
-                            with open(p, encoding="utf8") as f:
-                                found[p] = f.read()
+                            found[p] = pb.read_text(p)
     return found
 
 
@@ -1221,8 +1244,7 @@ def write_rows(path, rows):
 
 
 def read_rows(path):
-    with open(path, encoding="utf8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+    return pb.read_rows(path)
 
 
 # The measure: does the refusal show the place where its two sides differ? It reads a row's texts alone, so it can be run again.
@@ -1352,7 +1374,8 @@ def operators_in(*texts):
     """The parts of an operator's name which some text writes in front: ∷ of ◌∷◌."""
     found = set()
     for text in texts:
-        for word in re.findall(f"[^\\s{ALONE}]*◌[^\\s{ALONE}]*", text or ""):
+        # (split into tokens first, as in operator_parts)
+        for word in re.findall(f"[^\\s{ALONE}]+", text or ""):
             word = word.split(".")[-1]
             if word.startswith("◌") or word.endswith("◌"):
                 found.update(p for p in word.split("◌") if p)
@@ -1777,6 +1800,10 @@ def middle(values):
     return int(statistics.median(values)) if values else "-"
 
 
+# Far above the characters of any table of a run.
+MOST_TABLE = 16 << 20
+
+
 def grid(title, rows, down, across, columns=None, cell=len):
     """A table: one line for each value of 'down', one column for each of 'across'; a cell is cell(its rows), by default how many."""
     cells = collections.defaultdict(list)
@@ -1793,6 +1820,12 @@ def grid(title, rows, down, across, columns=None, cell=len):
         key=lambda d: (order.index(d), "") if d in order else (99, str(d)),
     )
     wide = max([len(str(d)) for d in lines] + [len(title)])
+    # (a cell for each pair of a line's label and a column's, the empty ones too: labels from a file could ask for any number of them)
+    across_all = wide + sum(max(9, len(str(c)) + 2) for c in columns) + 9
+    if (len(lines) + 2) * across_all > MOST_TABLE:
+        raise ValueError(
+            f"{title}: a table of {len(lines)} lines and {len(columns)} columns is too large to write"
+        )
     out = [
         title.ljust(wide)
         + "".join(str(c).rjust(max(9, len(str(c)) + 2)) for c in columns)
@@ -2239,8 +2272,8 @@ def cases():
     index.add(CASE)
     expect("a shape", index.shapes["add3"], {(3, "ℕ")})
     expect("the arguments' types", index.types["twice"], [["Pair", "ℕ", "ℕ"]])
-    expect("fellow constructors", index.fellows["constructor", "red"], {"green"})
-    expect("fellow fields", index.fellows["field", "one"], {"two"})
+    expect("fellow constructors", set(index.others("constructor", "red")), {"green"})
+    expect("fellow fields", set(index.others("field", "one")), {"two"})
     for lines in (
         "use a.B.{x, C.{y as z}, D.w}\nunfoldable pub use (a.E t).{v}\nuse (a.F t) as G\nuse a.H.*\nuse a.I\n",
         "from a.B use\n    x, C.y as z, D.w\nunfoldable pub from a.E t use v\nuse a.F t as G\nfrom a.H use *\nuse a.I\n",
@@ -2253,7 +2286,9 @@ def cases():
     for word in ("module", "mod"):
         inner = Index()
         inner.add(word + " _ (x : A) where\n  data T : Type 0 where\n    a b : T\n")
-        expect(f"a {word} _ block is read", inner.fellows["constructor", "a"], {"b"})
+        expect(
+            f"a {word} _ block is read", set(inner.others("constructor", "a")), {"b"}
+        )
     maker = Maker(CASE, index, ops)
     expect(
         "the definitions",
@@ -3157,6 +3192,18 @@ else:
             },
             {("L ≟ R", "L of whole", "R")},
         )
+    # inputs that no run writes: each has to be read, or refused, in time and memory that grow with its size
+    group = index.fellows["field", "one"][0]
+    expect("a group is kept once", index.fellows["field", "two"][0] is group, True)
+    long = "a" * 400_000
+    expect("a long word with no ◌", operators_in(long), set())
+    expect("a long token of a text with no ◌", operator_parts([long]), set())
+    try:
+        many = [{"d": n, "a": n} for n in range(3000)]
+        grid("LABELS", many, lambda r: r["d"], lambda r: r["a"])
+        expect("a table of 3000 by 3000 is refused", "written", "refused")
+    except ValueError:
+        pass
     for line in failed:
         print("FAILED " + line)
     print(f"long-mismatches: {'a case fails' if failed else 'the cases pass'}")

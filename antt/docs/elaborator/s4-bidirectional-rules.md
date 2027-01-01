@@ -506,7 +506,7 @@ A plug-in's tactic has `steps` if it lists `tactic::STEPS`, and is then handed t
   A call is made once for each place where its text is read: each branch of a face, each leaf.
   Inside that one call a tactic may go over its goal again; where `simp` begins anew (below), the steps before are given back, so it may take two fifths more than its ceiling, at worst a whole ceiling more.
   In a type, a call gives one term each time it is read, unless each reading went by a closed goal alone ✗ `call-in-a-type-gives-two-terms` (not held yet in a constructor's target and faces, nor of a choice at what is no plain data).
-  A variable that the text does not name is one with another if both stand at one place in the patterns: the match, the column, and each constructor with its field on the way.
+  A variable that the text does not name is one with another if both stand at one place in the patterns: the match, the column, and each constructor with its field on the way (under a written motive the column is the matched value).
   Where the copies of a clause split an argument, named or not, the readings are one term if one term over the names and those places gives each of them.
   A no may be asked again for advice, and beside a hole with the `let`s that hold it hidden or shown.
   The check of clauses takes the term that was made; one of 128 nodes or more becomes `f.@call-k`, but in a type.

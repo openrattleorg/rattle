@@ -646,6 +646,8 @@ fn at_extern_crate(parser: &Parser<'_>) -> bool
     parser.at(Extern) && parser.second_is(Crate)
 }
 
+/// Parses `extern crate name;`, with an optional `as alias` (which may be `_`). The caller has
+/// already matched `extern crate`, so the two keywords are skipped, not checked.
 fn extern_crate(parser: &mut Parser<'_>)
     ensures { Parses extern_crate parser.old parser.new }
 {
@@ -664,6 +666,8 @@ fn extern_crate(parser: &mut Parser<'_>)
     parser.close(start, Form::ExternCrate);
 }
 
+/// Parses `extern "ABI" fn ...` or `extern "ABI" { ... }`; the quoted token is the ABI. A
+/// function's node starts at the `extern`, so header and body are part of that one node.
 fn extern_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'src>>)
     ensures plans { Opens extern_item 4 parser.old tasks.old parser.new tasks.new }
     ensures order { KeepsNested parser.old tasks.old parser.new tasks.new }
@@ -678,6 +682,8 @@ fn extern_item<'src>(parser: &mut Parser<'src>, tasks: &mut Pending<ItemTask<'sr
     item_list(parser, tasks);
 }
 
+/// Parses `ghost name: { ... } = { ... };`, a ghost member for proofs. Each braced part is AnTT
+/// and both are optional: the type after `:` and a value after `=`.
 fn ghost_item(parser: &mut Parser<'_>)
     ensures { Parses ghost_item parser.old parser.new }
 {
@@ -698,12 +704,16 @@ fn ghost_item(parser: &mut Parser<'_>)
     parser.close(start, Form::Ghost);
 }
 
+/// Whether `ghost` is followed by `{`, which makes it a `ghost_use` block rather than a
+/// `ghost_item` (where `ghost` is followed by a name).
 fn at_ghost_use(parser: &Parser<'_>) -> bool
     ensures { result ≡ passes at_ghost_use parser.now }
 {
     parser.at(Ghost) && parser.second_is(OpenBrace)
 }
 
+/// Parses `ghost { ... };`, an AnTT block that imports names into the file's scope for its
+/// contracts and proofs. The braces are kept as one token.
 fn ghost_use(parser: &mut Parser<'_>)
     ensures { Parses ghost_use parser.old parser.new }
 {
@@ -714,6 +724,7 @@ fn ghost_use(parser: &mut Parser<'_>)
     parser.close(start, Form::GhostUse);
 }
 
+/// Parses a whole `use ...;` item: the keyword, the path (via `import`, as a task), and the `;`.
 fn use_item(parser: &mut Parser<'_>)
     ensures { Parses use_item parser.old parser.new }
 {
@@ -724,6 +735,8 @@ fn use_item(parser: &mut Parser<'_>)
     parser.close(start, Form::Use);
 }
 
+/// Whether an import path is absolute, starting with `::` rather than with a name. True for a
+/// leading `::`, or for a macro's `$p:path` fragment that begins with `::`.
 fn at_global_import(parser: &Parser<'_>) -> bool
     ensures passes { result ≡ passes at_global_import parser.now }
     ensures text { result ≡ true → 0 < size parser.now.tokens.rest }
@@ -731,6 +744,8 @@ fn at_global_import(parser: &Parser<'_>) -> bool
     parser.at(ColonColon) || (parser.at(OpenPath) && parser.second_is(ColonColon))
 }
 
+/// Parses one import: a glob `*`, a `{ ... }` group, or a path. A path may start with `::` or be
+/// renamed with `as`; a group's elements are parsed by `imports`.
 pub(super) fn import(parser: &mut Parser<'_>)
     ensures { Begins import (rank 0) parser.old parser.new }
 {
@@ -766,6 +781,8 @@ pub(super) fn import(parser: &mut Parser<'_>)
     }
 }
 
+/// Parses a `{ ... }` group's imports, leaving each as a task, up to `limit` of them. At 0 the
+/// parse fails, so a group can't grow without bound.
 pub(super) fn imports(parser: &mut Parser<'_>, limit: u32)
     ensures { Begins (imports_up_to limit) (rounds limit 1 parser.old) parser.old parser.new }
 {

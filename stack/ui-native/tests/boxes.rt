@@ -1,0 +1,183 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use ui::element::{Element, Node};
+use ui::render::render_to_string;
+use ui_native::{Kind, Layout, Page, Px, Rect, Sheet, layout};
+
+fn node(tag: &str, id: &str, css: &str, children: Vec<Element>) -> Element {
+    Element::node(Node::new(tag).unwrap().attr("id", id).unwrap().attr("style", css)
+        .unwrap().with_children(children).unwrap())
+}
+
+fn edges(rect: Rect) -> [i32; 4] {
+    let (x, y) = (rect.x.units(), rect.y.units());
+    [x, y, x + rect.width.units(), y + rect.height.units()]
+}
+
+fn show(root: Element, picks: &[(&str, &[usize])], css: &str, width: i32) {
+    let parsed = Sheet::parse(css).unwrap();
+    let page = Page::new(&root, Px::whole(width), Px::whole(600));
+    let found = layout(&if css.is_empty() { page } else { page.sheet(&parsed) }).unwrap();
+    trace(&root, picks, css, &found);
+}
+
+/// Writes the browser inputs and the native coordinates for the comparison.
+fn trace(root: &Element, picks: &[(&str, &[usize])], browser_css: &str, found: &Layout<'_>) {
+    println!("{browser_css}");
+    println!("{}", render_to_string(root));
+    println!("\x1e");
+    for (name, path) in picks {
+        let id = found.find(path).unwrap();
+        println!("{name}\t{:?}\t{:?}", edges(found.border_box(id)), edges(found.content_box(id)));
+    }
+}
+
+/// Measures Chrome's recovery against the supported CSS that gives the same boxes.
+fn show_refused_sheet(root: Element, picks: &[(&str, &[usize])], css: &str, equivalent: &str) {
+    let page = || Page::new(&root, Px::whole(400), Px::whole(600));
+    if let Ok(sheet) = Sheet::parse(css) {
+        assert!(layout(&page().sheet(&sheet)).is_err(), "{css}");
+    }
+    let sheet = Sheet::parse(equivalent).unwrap();
+    let found = layout(&page().sheet(&sheet)).unwrap();
+    trace(&root, picks, css, &found);
+}
+
+fn main() {
+    let mode = std::env::args().nth(1);
+    match mode.as_deref() {
+        Some("tiny") => {
+            let root = node("main", "page", "", vec![
+                node("div", "first", "height:0.99999999px", vec![]),
+                node("div", "second", "height:0.99999999px", vec![]),
+            ]);
+            show(root, &[("page", &[]), ("first", &[0]), ("second", &[1])], "", 400);
+        }
+        Some("large") => {
+            show(node("main", "page", "height:524288.03125px", vec![]), &[("page", &[])], "", 400);
+        }
+        Some("sheet-semicolon") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{height:10px} main{color:rgb(1,2,3;height:30px);width:80px}",
+            "main{height:10px;width:80px}"),
+        Some("sheet-block-tokens") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{height:10px} main{color:rgb(1,[2],{3});width:80px}",
+            "main{height:10px;width:80px}"),
+        Some("sheet-quotes") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            r#"main{height:10px} main{color:rgb(");height:30px");width:80px}"#,
+            "main{height:10px;width:80px}"),
+        Some("sheet-comment") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{color:rgb(1, /* comment */ 2, 3);height:10px}", "main{height:10px}"),
+        Some("sheet-unclosed-comment") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{height:30px} /* unclosed", "main{height:30px}"),
+        Some("sheet-comment-after-escape") => {
+            let root = Element::node(Node::new("main").unwrap().attr("id", "page").unwrap().attr("class", "a")
+                .unwrap().child(node("span", "child", "", vec![])).unwrap());
+            show_refused_sheet(root, &[("page", &[]), ("child", &[0])],
+                r"span{display:block;height:10px} main.\61 /**/span{height:30px}",
+                "span{display:block;height:10px}");
+        }
+        Some("sheet-escaped-property") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            r"main{he\69 ght:30px}", "main{height:30px}"),
+        Some("sheet-html-comment") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "<!-- main{height:30px} -->", "main{height:30px}"),
+        Some("sheet-comment-token-selector") => {
+            let root = Element::node(Node::new("main").unwrap().attr("id", "page").unwrap().attr("class", "--")
+                .unwrap().child(node("div", "child", "", vec![])).unwrap());
+            show_refused_sheet(root, &[("page", &[]), ("child", &[0])],
+                "div{height:10px} main.-->div{height:30px}", "div{height:10px}");
+        }
+        Some("sheet-unclosed") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{height:30px", "main{height:30px}"),
+        Some("sheet-important") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{height:10px ! ImPoRtAnT; height:40px; color:red !important !important}", "main{height:10px}"),
+        Some("sheet-after-broken-rule") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{height:10px} . {height:30px} main{width:80px}", "main{height:10px;width:80px}"),
+        Some("sheet-nested-media") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "@media (min-width:0px){@media (min-width:0px){main{height:30px}}}", "main{height:30px}"),
+        Some("sheet-unclosed-media") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "@media (min-width:0px){main{height:30px}", "main{height:30px}"),
+        Some("sheet-at-rule-in-style") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{height:10px;@media (min-width:0px){height:30px}}", "main{height:30px}"),
+        Some("sheet-long-fraction") => show_refused_sheet(node("main", "page", "", vec![]), &[("page", &[])],
+            "main{height:524288.03125000000001px}", "main{height:524288px}"),
+        Some("font-default-small") => {
+            let root = node("main", "page", "font-size:24px", vec![node("small", "child", "", vec![])]);
+            show_refused_sheet(root, &[("page", &[]), ("child", &[0])],
+                "small{display:block;height:1em}", "small{display:block;height:20px}");
+        }
+        Some("font-default-code") => {
+            let root = node("main", "page", "", vec![
+                node("code", "default", "", vec![]),
+                node("code", "fixed", "font-size:20px", vec![node("div", "reset", "font-size:initial", vec![])]),
+            ]);
+            show_refused_sheet(root, &[("page", &[]), ("default", &[0]), ("fixed", &[1]), ("reset", &[1, 0])],
+                "code{display:block} #default,#reset{height:1em}", "code{display:block} #default,#reset{height:13px}");
+        }
+        Some("font-author-size") => {
+            let root = node("main", "page", "font-size:20px", vec![
+                node("small", "small", "", vec![node("div", "child", "", vec![])]),
+                node("code", "code", "", vec![]),
+                node("strong", "strong", "", vec![]),
+                node("layout-box", "custom", "", vec![]),
+            ]);
+            show(root, &[("page", &[]), ("small", &[0]), ("child", &[0, 0]), ("code", &[1]), ("strong", &[2]), ("custom", &[3])],
+                "main > *{display:block} code,strong{height:1em} small > div{font-size:1em;font-size:24px;height:1em} layout-box{height:1rem}", 400);
+        }
+        Some("media-precision") => {
+            let css = "main {height:10px} @media (min-width:400.015625px){main{height:30px}} @media (max-width:399.984375px){main{width:150px}}";
+            show(node("main", "page", "", vec![]), &[("page", &[])], css, 400);
+        }
+        Some("percent-rounding") => {
+            let root = node("main", "page", "height:100px", vec![
+                node("div", "first", "height:99.999999%", vec![]),
+                node("div", "second", "height:99.999999%", vec![]),
+            ]);
+            show(root, &[("page", &[]), ("first", &[0]), ("second", &[1])], "", 400);
+        }
+        Some("em-rounding") => {
+            let root = node("main", "page", "font-size:10000px; height:99.999999em", vec![]);
+            show(root, &[("page", &[])], "", 400);
+        }
+        Some("s-flag") => {
+            let root = Element::node(Node::new("main").unwrap().attr("id", "page").unwrap()
+                .attr("data-mode", "on").unwrap());
+            let fallback = "main {height:10px}";
+            let css = format!(r#"{fallback} main[data-mode="on" s] {{height:30px}}"#);
+            let refused = Sheet::parse(&css).err().expect("native layout must refuse the s flag");
+            assert_eq!(refused.diagnostics()[0].kind, Kind::Selector);
+            // Chrome receives both rules. Its box must equal the fallback on its own.
+            let sheet = Sheet::parse(fallback).unwrap();
+            let found = layout(&Page::new(&root, Px::whole(400), Px::whole(600)).sheet(&sheet)).unwrap();
+            trace(&root, &[("page", &[])], &css, &found);
+        }
+        Some("attribute-replacement") => {
+            let root = Element::node(Node::new("main").unwrap().attr("id", "page").unwrap()
+                .attr("data-mode", "\0").unwrap());
+            let css = r#"main {height:10px} main[data-mode="\fffd"] {height:30px}"#;
+            show(root, &[("page", &[])], css, 400);
+        }
+        _ => {
+            let hidden = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap());
+            let root = node("main", "page", "padding: 4.5px 10.375px 6.125px 8.25px", vec![
+                hidden, Element::text(" "), Element::text("\n"),
+                node("section", "panel", "width:100.01px; padding:2.25px 5.25px 3.25px", vec![
+                    node("div", "block", "height:18.375px; padding:2.125px 1.25px", vec![]),
+                    node("span", "short", "display:block; height:.1px", vec![]),
+                ]),
+                node("div", "footer", "height:8.25px; padding-left:2.5px; background-color:red", vec![]),
+            ]);
+            let picks: &[(&str, &[usize])] = &[
+                ("page", &[]), ("panel", &[3]), ("block", &[3, 0]), ("short", &[3, 1]), ("footer", &[4]),
+            ];
+            if mode.as_deref() == Some("sheet") {
+                let css = "section > span {padding-left: 1rem} @media (min-width:768px) {section > span:first-child {padding-left:4px} section > span:last-child {padding-right:8px}} section:hover {display:none}";
+                show(root, picks, css, 768);
+            } else {
+                show(root, picks, "", 400);
+            }
+        }
+    }
+}

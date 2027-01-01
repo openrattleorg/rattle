@@ -482,7 +482,7 @@ fn the_browsers_languages_are_there_before_the_app_starts_and_go_with_it() {
 #[test]
 fn the_host_script_is_the_text_that_a_server_can_send() {
     assert!(UI.contains("export function mount(host, app,"));
-    assert!(UI.contains("export {apply, build, childSpace, inputValue, syncField};"));
+    assert!(UI.contains("export {apply, build, childSpace, encodeEvent, inputValue, syncField};"));
 }
 
 #[test]

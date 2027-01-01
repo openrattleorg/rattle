@@ -8,6 +8,7 @@ use crate::sem::{At, Sem, Types};
 use crate::state::Label;
 use crate::text::{Form, Function, Pat, PatVar};
 use crate::why::{FailedOf, Why};
+use std::collections::BTreeMap;
 
 /// 4.1: "A variable occurs at most once on a left-hand side. A clause names no hypothesis." The
 /// second is asked of a function's clauses alone: a case of a local `elim` may name one (12.4).
@@ -30,15 +31,16 @@ pub fn held_to_the_grammar<S: Sem>(
             return refuse(s, Why::Scope { named, place }, place);
         }
         names.extend(hypotheses.iter().filter_map(|&(h, at)| Some((h?, at))));
+        // (counted once, so that the time goes by the number of names and not by its square)
+        let mut times = BTreeMap::<PatVar, u32>::new();
         for &(variable, _) in &names {
-            let same = names
-                .iter()
-                .filter(|(other, _)| *other == variable)
-                .map(|(_, at)| *at);
-            if let Some(second) = same.clone().nth(1) {
-                let places: Vec<At<S>> = same.collect();
-                return refuse(s, Why::NonLinear { variable, places }, second);
-            }
+            *times.entry(variable).or_default() += 1;
+        }
+        if let Some(&(variable, _)) = names.iter().find(|(name, _)| times[name] > 1) {
+            let same = names.iter().filter(|(other, _)| *other == variable);
+            let places: Vec<At<S>> = same.map(|(_, at)| *at).collect();
+            let second = places[1];
+            return refuse(s, Why::NonLinear { variable, places }, second);
         }
     }
     Ok(())

@@ -1,0 +1,23 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::cell::OnceCell;
+use std::marker::Unconditional;
+
+// If neither cell took the offer, the second dropped it. The cells may alias.
+fn offer<'a, T: Drop>(first: &'a OnceCell<T>, second: &'a OnceCell<T>, value: T) -> &'a T
+    ensures { result.now ≢ value → T-Drop.dropped value }
+{
+    match first.try_insert(value) {
+        Ok(held) => held,
+        Err((_, spare)) => second.get_or_insert(spare),
+    }
+}
+
+fn read_or_init<T: Copy, F: FnOnce() -> T + Unconditional + Drop>(cell: &OnceCell<T>, init: F) -> T
+    ensures { ¬ (F-Drop.dropped init) → F-FnOnce.post init tt result }
+    ensures { ¬ (F-FnOnce.post init tt result) → F-Drop.dropped init }
+    panics_only_if { ⊤ }
+{
+    *cell.get_or_init(init)
+}

@@ -34,6 +34,10 @@ The file is read with a small parser for the one shape it uses (block rows of
 
 from __future__ import annotations
 
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import argparse
 import re
 import subprocess

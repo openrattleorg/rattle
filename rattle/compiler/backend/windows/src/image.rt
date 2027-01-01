@@ -41,19 +41,21 @@ fn widen(length: usize) -> u64 {
 
 /// Makes a Windows executable that starts at `Runtime::Start`. `imports` are the functions that the program
 /// calls through the import address table, which code finds at `Marker::LocalsEnd`: the slot of function
-/// number `i` of the first DLL is at 8 times `i`, and the next DLL's follow its list and a zero.
+/// number `i` of the first DLL is at 8 times `i`, and the next DLL's follow its list and a zero. `stack_bytes` is the
+/// size of the first thread's stack (`pe::mapped::write_headers`).
 pub fn link_pe(
     objects: &[Object],
     imports: &[Dll],
+    stack_bytes: u64,
     pool: &Pool,
 ) -> Result<Rope, Error> {
     let layout = Layout::new_in(objects, pool)?;
     if reach::is_small(&layout) {
-        return write_pe(objects, &layout, imports, pool);
+        return write_pe(objects, &layout, imports, stack_bytes, pool);
     }
 
     let larger = stubs::added(objects, pool);
-    write_pe(&larger, &Layout::new_in(&larger, pool)?, imports, pool)
+    write_pe(&larger, &Layout::new_in(&larger, pool)?, imports, stack_bytes, pool)
 }
 
 /// A section on pages of its own. `memory` is its virtual size, which Windows rounds up to a page and takes as the
@@ -75,6 +77,7 @@ fn write_pe(
     objects: &[Object],
     layout: &Layout<'_>,
     imports: &[Dll],
+    stack_bytes: u64,
     pool: &Pool,
 ) -> Result<Rope, Error> {
     if !layout.defines(Symbol::Runtime(Runtime::Start)) {
@@ -125,7 +128,7 @@ fn write_pe(
     if image_size >= MAX_IMAGE_BYTES {
         return Err(Error::TooLarge);
     }
-    let headers = pe::mapped::write_headers(&sections, entry, image_size, imports, tables_at, relocations);
+    let headers = pe::mapped::write_headers(&sections, entry, image_size, imports, tables_at, relocations, stack_bytes);
 
     let mut file = Rope::new();
     file.push(headers);

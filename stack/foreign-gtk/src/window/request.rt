@@ -3,7 +3,7 @@
 //! WebKitGTK's custom-scheme request and navigation callbacks.
 
 use super::gtk::{self, Api, Callback, Ptr};
-use super::{Follow, Object, Request, Response, Running, active, callback};
+use super::{Follow, Object, Request, Response, Running, active, callback, wake};
 use std::ffi::{CStr, CString, c_int};
 use std::mem::transmute;
 use std::ptr::{null, null_mut};
@@ -16,17 +16,19 @@ pub(super) unsafe extern "C" fn serve(request: Ptr, _: Ptr) {
     if let Some(run) = active() {
         // SAFETY: WebKit lends request for the callback; the returned view is borrowed.
         let view = unsafe { (api.request_view)(request) };
-        if !view.is_null() && view == run.view.get() && !run.stopping.get() {
-            let response = callback(&run, empty(500), || answer(&run, request));
-            finish(api, request, &response);
-            run.queue();
-            return;
+        if !run.stopping.get() {
+            if let Some(number) = run.number_for_view(view) {
+                let response = callback(&run, empty(500), || answer(&run, request, number));
+                finish(api, request, &response);
+                wake();
+                return;
+            }
         }
     }
     finish(api, request, &empty(404));
 }
 
-fn answer(run: &Running, request: Ptr) -> Response {
+fn answer(run: &Running, request: Ptr, number: u64) -> Response {
     // SAFETY: the request is live during dispatch. Its method and URI are borrowed NUL-terminated
     // strings for this call. Check NULL and UTF-8 before passing either string to the program.
     let (method, url) = unsafe {
@@ -43,7 +45,7 @@ fn answer(run: &Running, request: Ptr) -> Response {
         Err(status) => return empty(status),
     };
     let Ok(mut program) = run.program.try_borrow_mut() else { return empty(503) };
-    program.serve(run.number.get(), &Request { method, url, body: &body })
+    program.serve(number, &Request { method, url, body: &body })
 }
 
 fn body(api: &'static Api, request: Ptr) -> Result<Vec<u8>, u16> {
@@ -116,7 +118,7 @@ unsafe extern "C" fn decide_policy(view: Ptr, decision: Ptr, kind: c_int, _: Ptr
     let Some(api) = gtk::loaded() else { return 0 };
     let mut use_decision = false;
     if let Some(run) = active() {
-        if view == run.view.get() && !run.stopping.get() {
+        if run.number_for_view(view).is_some() && !run.stopping.get() {
             use_decision = callback(&run, false, || navigation(&run, decision, kind));
         }
     }

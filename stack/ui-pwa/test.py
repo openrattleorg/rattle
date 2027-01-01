@@ -4,12 +4,16 @@
 
 Drives Chrome over --remote-debugging-pipe with the standard library alone:
 1. serve a site whose worker the ui_pwa program wrote, and wait until the
-   worker controls the page;
+   worker controls the page, which also opens by its folder, `/`;
 2. stop the server: a reload still shows the app, and a navigation to a page
    that was never cached gets the shell;
-3. change app.js, write the worker again and serve it: the page is offered
-   the update without reloading, and only applying it shows the new text and
-   leaves one cache.
+3. change the page and app.js, write the worker again and serve it: `/` still
+   shows the page and the script of the first version, the update is offered
+   without reloading, and only applying it shows the new text and leaves one
+   cache;
+4. publish once more on a host that sends `/index.html` on to `/`: the site
+   still opens by both, and once the server stops, a page that was never cached
+   gets the shell.
 """
 
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -59,6 +63,25 @@ class Site:
 
 
 class Quiet(SimpleHTTPRequestHandler):
+    moves = False  # whether `/index.html` is sent on to `/`
+
+    def do_GET(self):
+        # Chrome can have a connection accepted before Site.stop(), but no request on it yet.
+        if self.server.fileno() == -1:
+            self.close_connection = True
+            return
+        if not (Quiet.moves and self.path == "/index.html"):
+            return super().do_GET()
+        self.send_response(308)
+        self.send_header("Location", "/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def end_headers(self):
+        # As a host with CORS does: the worker, the page and its script send different headers.
+        self.send_header("Vary", "Origin")
+        super().end_headers()
+
     def log_message(self, *args):
         pass
 
@@ -232,23 +255,52 @@ def main():
             server.stop()
             chrome.page("Page.reload")
             chrome.wait("document.getElementById('out')?.textContent", "v1", "offline reload")
+            chrome.page("Page.navigate", {"url": f"{origin}/?from=mail"})
+            chrome.wait("document.getElementById('out')?.textContent", "v1", "offline page by its folder")
             chrome.page("Page.navigate", {"url": f"{origin}/never-cached"})
             chrome.wait("document.getElementById('out')?.textContent", "v1", "offline shell fallback")
             print("ok offline reload and shell fallback")
 
+            (site / "index.html").write_text(INDEX.replace("<main ", '<main class="v2" '))
             (site / "app.js").write_text('export const text = "v2";\n')
             write_worker(program, site)
             server.start()
-            chrome.page("Page.navigate", {"url": f"{origin}/index.html"})
+            chrome.page("Page.navigate", {"url": f"{origin}/"})
             chrome.wait("document.getElementById('out')?.textContent", "v1", "cached until applied")
+            chrome.wait("document.getElementById('out').className", "", "the page of the same version as its script")
             chrome.evaluate("window.stay = true")
             chrome.evaluate("navigator.serviceWorker.getRegistration().then((r) => r.update()).then(() => true)")
             chrome.wait("typeof window.apply", "function", "update offered")
             chrome.wait("window.stay === true", True, "no reload before apply")
             chrome.evaluate("window.apply(), true")
             chrome.wait("document.getElementById('out')?.textContent", "v2", "applied update")
+            chrome.wait("document.getElementById('out').className", "v2", "the new page with it")
             chrome.wait("caches.keys().then((k) => k.length)", 1, "old cache deleted")
             print("ok update offered, applied, old cache deleted")
+
+            Quiet.moves = True
+            (site / "app.js").write_text('export const text = "v3";\n')
+            write_worker(program, site)
+            chrome.evaluate("navigator.serviceWorker.getRegistration().then((r) => r.update()).then(() => true)")
+            chrome.wait("typeof window.apply", "function", "the next update offered")
+            chrome.evaluate("window.apply(), true")
+            chrome.wait("document.getElementById('out')?.textContent", "v3", "the next update applied")
+            for address in ("/", "/index.html"):
+                chrome.page("Page.navigate", {"url": "about:blank"})
+                chrome.page("Page.navigate", {"url": origin + address})
+                chrome.wait("document.getElementById('out')?.textContent", "v3", f"{address} of a host that redirects")
+            print("ok a host that redirects the page")
+
+            server.stop()
+            chrome.page("Page.navigate", {"url": "about:blank"})
+            nav = chrome.page("Page.navigate", {"url": f"{origin}/offline-after-redirect"})
+            if "errorText" in nav:
+                raise SystemExit(f"FAIL redirected shell offline: {nav['errorText']}")
+            chrome.wait("document.getElementById('out')?.textContent", "v3", "redirected shell offline")
+            print("ok offline fallback to a redirected shell")
+            # Let Chrome finish its profile writes before TemporaryDirectory removes it.
+            chrome.send("Browser.close")
+            chrome.process.wait(timeout=5)
         finally:
             chrome.close()
             server.stop()

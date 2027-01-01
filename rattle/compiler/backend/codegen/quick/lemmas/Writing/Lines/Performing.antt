@@ -287,6 +287,17 @@ mod _ (place : Symbols) (core : Core) (fits : IsWellFormed core) where
       performs op _ (SetsQuietly to word) ran
         λ still. (is_set to word core.flags core.high small still, refl)
 
+  abbrev pub SetsWith : (to word : ℕ) → Flags → Core → Type 0
+  SetsWith to word flags new = Sets to word core new × (new.flags ≡ flags)
+
+  sets_with : (op : Op) (to word : ℕ) (flags : Flags)
+      → to < 16
+      → exec_op op core ≡ some (set_gpr (set_flags core flags) to word)
+      → Reaches place [ instruction op ] core (SetsWith to word flags)
+  sets_with op to word flags small ran =
+      performs op _ (SetsWith to word flags) ran
+        λ still. (is_set to word flags core.high small still, refl)
+
   pub sets_flags : (op : Op) (flags : Flags)
       → exec_op op core ≡ some (set_flags core flags)
       → Reaches place [ instruction op ] core (Flagged flags core)
@@ -438,6 +449,28 @@ mod _ (place : Symbols) (core : Core) (fits : IsWellFormed core) where
         sets_word _ to _
           (alu_flags op 0 w (low_part w (core.gpr to)) (low_part w (imm_val constant))) is_word
           (rw (plain_writes op is_plain, plain_carry op is_plain core.flags))
+
+    pub adds : (w : Width) (from : Rm) {word : ℕ}
+        → Finds core (width w) (rm (width w) from) word
+        → let left = low_part (width w) (core.gpr to) in
+          let right = low_part (width w) word in
+          Reaches place [ instruction (Op.Alu AluOp.Add w (register to) from) ] core (
+            SetsWith to
+              (put (width w) (core.gpr to) (alu_val AluOp.Add 0 (width w) left right))
+              (alu_flags AluOp.Add 0 (width w) left right))
+    unfolding perform meaning
+    adds w _ finds = sets_with _ to _ _ is_word (rw (finds.reads, finds.same_low))
+
+    pub adds_constant : (constant : Imm)
+        → let w = imm_width constant in
+          let left = low_part w (core.gpr to) in
+          let right = low_part w (imm_val constant) in
+          Reaches place [ instruction (Op.AluImm AluOp.Add (Rm.Reg (register to)) constant) ] core (
+            SetsWith to
+              (put w (core.gpr to) (alu_val AluOp.Add 0 w left right))
+              (alu_flags AluOp.Add 0 w left right))
+    unfolding perform meaning
+    adds_constant _ = sets_with _ to _ _ is_word refl
 
     pub adds_carry : (answer : Bool)
         → core.flags.cf ≡ some answer
@@ -664,6 +697,20 @@ mod _ (place : Symbols) (core : Core) (fits : IsWellFormed core) where
           (Stored (bytes (width w)) (address core.gpr to) (low_part (width w) (core.gpr from)) core)
   unfolding perform meaning
   stores _ _ _ may = sets_memory _ _ _ _ (rw may)
+
+  pub stores_quietly : (w : Width) (to : Mem) (from : ℕ)
+      → allowed can_write core.perm (bytes (width w)) (address core.gpr to) ≡ true
+      → Reaches place
+          [ instruction (Op.Store w to (register from)) ]
+          core
+          (λ new. new.flags ≡ core.flags)
+  unfolding perform meaning
+  stores_quietly w to from may =
+      let count = bytes (width w) in
+      let word = low_part (width w) (core.gpr from) in
+      performs (Op.Store w to (register from))
+        (set_mem core (store_bytes core.mem count (address core.gpr to) word))
+        (λ new. new.flags ≡ core.flags) (rw may) λ _. refl
 
   pub stores_constant : (to : Mem) (constant : Imm)
       → allowed can_write core.perm (bytes (imm_width constant)) (address core.gpr to) ≡ true

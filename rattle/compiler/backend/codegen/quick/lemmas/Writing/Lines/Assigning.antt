@@ -5,17 +5,21 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.flat.specs.Internal.Writing.Effects use
-    CanMove, Fetches, PutsAway, Runs, Spares, operand_for, room_for, word_at
+    CanMove, Fetches, KeepsFlags, PutsAway, Runs, Spares, operand_for, room_for, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use instruction, mem_of, width_of
 from Rattle.flat.specs.Internal.Writing.Moving use
     Assigns, CanStore, IsStorable, Receives, Spills, StoresTo, is_stored, room_from
-from Rattle.flat.specs.Lemmas.Writing.Lines.Fetching use slot_is_memory
+from Rattle.flat.specs.Lemmas.Writing.Lines.Fetching use slot_is_memory, then_stores_word
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use stores_quietly
 from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
     gpr_kept, keeps_less, keeps_now, keeps_then, reaches_less, reaches_now, reaches_then,
     register_fits, slot_address, spares_now, spent_is_scratch
 from Rattle.flat.specs.Lemmas.Writing.Lines.Wholes use SpillsWhole
 from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_machine.specs.Internal.Selected use register
 from Rattle.flat_machine.specs.Internal.Shows use register_word
 from Rattle.flat_machine.specs.Lines use Line
+from Rattle.x64.types use Op-Type as Op
 from Rattle.x64_layout_theory.specs.Lemmas.Reading use load_low
 from RattleLemmas.Memory use load_bytes
 from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, store_bytes_outside
@@ -169,6 +173,33 @@ mod _ (to slot from : ℕ) where
                   ∙ has is_there;
               in_slot = λ _. rw bytes (load_bytes-store_bytes core.mem 8 _ _ small);
             }
+
+  -- The result was computed where it is to be.
+  pub keeps_in_slot :
+      (to ≡ 255) ⊎ (to ≡ from)
+      → ¬ (slot ≡ 0xffffffff) × (from < 16) × ¬ (from ≡ 4)
+      → let lines =
+          [ instruction
+              (Op.Store (width_of 8) (mem_of (operand_for (Place.Slot slot))) (register from)) ] in
+        PutsAway (to, slot) from lines × KeepsFlags (to, slot) from lines
+  keeps_in_slot here (there, is_word, apart) =
+      let can = can_spill slot (Place.Register from) (inl is_word) in
+      let room : room_for from ≡ 8 = grind_qf only is_word in
+      (keeps_in_both [] _ (there, grind_qf only (here, apart), grind_qf only (here, is_word))
+          is_word (copies_nothing here)
+          (then_stores_word (operand_for (Place.Slot slot)) 8 (Place.Register from) 0 [] can is_word
+            λ _ _ _ still _. reaches_now (spares_now [] still, λ _. refl)),
+        λ place core _ fits may.
+          let (near, (inside, allowed)) = rw room at (may there) in
+          stores_quietly place core fits _ (mem_of (operand_for (Place.Slot slot))) from
+            (rw (slot_address core slot near (omega only inside)) allowed))
+
+  pub keeps_nowhere :
+      (to ≡ 255) ⊎ (to ≡ from)
+      → slot ≡ 0xffffffff
+      → PutsAway (to, slot) from [] × KeepsFlags (to, slot) from []
+  keeps_nowhere here missing =
+      (keeps_in_register [] missing (copies_nothing here), λ _ _ _ _ _. reaches_now refl)
 
   pub keeps_whole : (first second : List Line)
       → ¬ (slot ≡ 0xffffffff) × ¬ (to ≡ 4) × ((to ≡ 255) ⊎ (to < 32))

@@ -1063,7 +1063,12 @@ impl Look {
         }
         let header = match Header::scanned(&text.src, stack) {
             Ok(header) => Ok(std::sync::Arc::new(header)),
-            Err(Unread::Said(why)) => Err(why),
+            Err(Unread::Said(why)) => {
+                match crate::project::may_lead_anywhere(text.path.as_deref()) {
+                    true => Err(crate::project::NOTHING_IS_QUOTED.into()),
+                    false => Err(why),
+                }
+            }
             Err(Unread::NoStack) => return Err(NoStack),
         };
         let look = Look {

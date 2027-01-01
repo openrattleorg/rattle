@@ -19,6 +19,7 @@ called in `unsafe` as any other foreign ones
   needs from the headers that it includes. `--allowlist-file FILE` adds the
   declarations of an included file, by the end of its path.
 - A C pointer to a function can be null, so it is an `Option`.
+- A block, which Apple's headers use, is a `*mut c_void`: it can be passed on, but not called or made.
 - An enum is an integer type and a constant for each name, since C may put
   any number in one.
 - A macro is a constant if its text is an integer, a float or a string.

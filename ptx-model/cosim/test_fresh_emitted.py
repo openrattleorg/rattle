@@ -4,11 +4,13 @@
 import json
 from contextlib import redirect_stderr
 from io import StringIO
+from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from fresh_emitted import EXPECTED, RACE, expected_result, main
+from fresh_emitted import EXPECTED, RACE, SENTINEL, MatrixFixture, expected_result, main, run_matrix
 
 
 class FreshEmittedTest(unittest.TestCase):
@@ -47,6 +49,56 @@ class FreshEmittedTest(unittest.TestCase):
             with patch("fresh_emitted.simulate", side_effect=[outcome(0, success), outcome(0, success)]):
                 self.assertEqual(main(), 1)
             self.assertIn("race: unexpected verdict", errors.getvalue())
+
+    def test_matmul_checks_products_and_planted_failures(self):
+        left = ["3f800000", "40000000"]
+        right = ["3f800000", "40000000", "40400000"]
+        product = ["3f800000", "40000000", "40400000", "40000000", "40800000", "40c00000"]
+        fixtures = (
+            f"2 3 1 {','.join(left)} {','.join(right)} {','.join(product)}\n"
+            "1 1 1 40000000 40400000 40c00000\n"
+        )
+        swapped = [product[index] for index in (0, 3, 1, 4, 2, 5)]
+        verdicts = [
+            outcome(0, {"ok": True, "events": 18, "buffers": [left, right, [*product, SENTINEL]]}),
+            outcome(0, {"ok": True, "events": 3, "buffers": [["40000000"], ["40400000"], ["40c00000", SENTINEL]]}),
+            outcome(0, {"ok": True, "events": 18, "buffers": [left, right, [*swapped, SENTINEL]]}),
+            outcome(1, {"ok": False, "error": RACE}),
+            outcome(1, {"ok": False, "error": "unmapped global address 788"}),
+        ]
+        argv = ["fresh_emitted.py", "matmul", "--rattle", "rattle", "--emit-ptx", "emit",
+                "--model", "model", "--reference", "reference"]
+        with (patch("sys.argv", argv), patch("fresh_emitted.compile_core"),
+              patch("fresh_emitted.emit", side_effect=["clean.ptx", "swapped.ptx", "racy.ptx"]) as emit,
+              patch("fresh_emitted.subprocess.check_output", return_value=fixtures) as reference,
+              patch("fresh_emitted.subprocess.run", side_effect=verdicts) as model,
+              patch("sys.stdout", new_callable=StringIO)):
+            self.assertEqual(main(), 0)
+
+        self.assertEqual(reference.call_args.args, ([Path("reference").resolve()],))
+        self.assertGreater(reference.call_args.kwargs["timeout"], 0)
+        self.assertEqual([call.args[2] for call in emit.call_args_list], ["clean", "swapped", "racy"])
+        commands = [call.args[0] for call in model.call_args_list]
+        self.assertEqual([command[2:4] for command in commands],
+                         [[ptx, "matmul"] for ptx in ("clean.ptx", "clean.ptx", "swapped.ptx", "racy.ptx", "clean.ptx")])
+        self.assertEqual(commands[0][4:], [
+            "3", "4", "2048", "u64:256,u64:512,u64:768,u32:2,u32:3",
+            "256:" + ",".join(left), "512:" + ",".join(right), "768:" + ",".join([SENTINEL] * 7),
+        ])
+        self.assertEqual(commands[-1][-1], "768:" + ",".join([SENTINEL] * 5))
+        for call in model.call_args_list:
+            self.assertGreater(call.kwargs["timeout"], 0)
+
+    def test_matmul_refuses_malformed_json_and_non_objects(self):
+        args = SimpleNamespace(model="model")
+        fixture = MatrixFixture(1, 1, 1, ["3f800000"], ["3f800000"], ["3f800000"])
+        for text, message in (("not JSON", "model output is not valid JSON"),
+                              ("[]", "expected a JSON object from the model"),
+                              ("null", "expected a JSON object from the model")):
+            with (self.subTest(text=text), patch("sys.stdout", new_callable=StringIO),
+                  patch("fresh_emitted.subprocess.run", return_value=subprocess.CompletedProcess([], 0, text, "")),
+                  self.assertRaisesRegex(SystemExit, f"product: {message}")):
+                run_matrix(args, Path("work"), "clean.ptx", fixture, 2, "product")
 
 
 def outcome(status, response):

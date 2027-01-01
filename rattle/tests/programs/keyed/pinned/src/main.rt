@@ -1,0 +1,77 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A task that only one worker thread touches keeps its lifecycle in a `KeyedRefCell`, with no lock. A wake that
+//! comes from inside the poll finds the cell lent and is refused, instead of getting a second `&mut`.
+
+use std::cell::{HasKey, KeyedRefCell};
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Idle,
+    Polling,
+}
+
+#[derive(Clone, Copy)]
+struct Lifecycle {
+    task: u32,
+    phase: Phase,
+    polls: u8,
+}
+
+/// The key is the task's number, which no transition may change.
+impl HasKey for Lifecycle {
+    ghost Key = { ℕ };
+
+    ghost key = { λ it. it.task };
+}
+
+#[derive(Drop)]
+struct Task {
+    id: u32,
+    state: KeyedRefCell<Lifecycle>,
+    ghost is_its_own: { state.first.task ≡ id },
+}
+
+impl Task {
+    fn new(id: u32) -> Task
+        ensures { result.id ≡ id }
+    {
+        Task { id, state: KeyedRefCell::new(Lifecycle { task: id, phase: Phase::Idle, polls: 0 }) }
+    }
+
+    /// Whether the wake was taken. Nothing is, while the task is being polled.
+    #[total]
+    fn wake(&self) -> bool {
+        match self.state.try_with(|it|
+            ensures key { it.new.task ≡ it.old.task }
+        {
+            it.phase = Phase::Idle;
+        }) {
+            Ok(()) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Whether a wake from inside the poll was taken.
+    #[partial]
+    fn poll(&self) -> bool {
+        self.state.with(|it|
+            ensures key { it.new.task ≡ it.old.task }
+        {
+            it.phase = Phase::Polling;
+            it.polls = it.polls.wrapping_add(1);
+            let taken = self.wake();
+            it.phase = Phase::Idle;
+            taken
+        })
+    }
+}
+
+#[partial]
+fn main() -> u8 {
+    let task = Task::new(7);
+    let inside = task.poll();
+    let outside = task.wake();
+    (if inside { 10 } else { 0 }) + (if outside { 1 } else { 0 })
+}

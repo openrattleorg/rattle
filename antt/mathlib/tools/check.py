@@ -8,7 +8,7 @@
   check.py --library WORK ANTT
 
 WORK/out/draft holds the drafts. ANTT is antt's folder, for its libraries; the programs antt and antt-core come from PATH.
-With --over, the drafts import the library in ../src, which mounts ../coded, and the modules that they need are checked first. --library checks the whole library and ../examples, and reads no drafts.
+With --over, the drafts import the library in ../src, which mounts ../coded, and the modules that they need are checked first. --library checks the whole library, ../examples and ../p256, and reads no drafts.
 With names, only what they need is checked, and each must be proved. With none, all is checked; with --all, all must pass.
 If Final.grh is among them, grh/src is checked too, and its theorem grh is shown. With --over, its Facts and Riemann are those of grh/over, and of the names only Final.grh is shown.
 A declaration that was not translated, or that antt refuses, is left out with all that uses it (WORK/left-out.tsv).
@@ -45,8 +45,14 @@ EPS = f'axiom "{CHOICE}.eps" {{ℓ}} : "{CHOICE}.Eps" {{ℓ}}\n'
 EPS_EXISTS = f' : "Prim.∥◌∥₁" {{ℓ + 1}} ("{CHOICE}.Eps" {{ℓ}})\n'
 GRH = '"bridge.Riemann.grh" : "bridge.Statement.GeneralizedRiemannHypothesis"\n'
 TOP = Path(__file__).resolve().parent.parent
+def processors():
+    """The processors that this process may use. macOS can't tell, so there it is all of them."""
+    allowed = getattr(os, "sched_getaffinity", None)
+    return len(allowed(0)) if allowed else os.cpu_count() or 1
+
+
 try:
-    JOBS = int(os.environ.get("JOBS") or len(os.sched_getaffinity(0)))
+    JOBS = int(os.environ.get("JOBS") or processors())
     BATCH = int(os.environ.get("BATCH_MB") or 400) * 10**6
 except ValueError:
     print("JOBS and BATCH_MB must be whole numbers", file=sys.stderr)
@@ -139,6 +145,12 @@ def named(path):
     text = path.read_text("utf-8")
     paths = re.findall(rf"(?<![\w.'-]){BASE}\.([^\s(){{}}⦃⦄,;]+)", text)
     return set(paths), re.findall(r"^mod (\S+)$", text, re.M)
+
+
+def use_names(lib, base):
+    """A worker imports this file anew, on some CPythons without the arguments (gh-143706): it is told the names."""
+    global LIB, BASE
+    LIB, BASE = lib, base
 
 
 class Module:
@@ -297,11 +309,11 @@ class Run:
         self.project(folder, "bridge", mounts)
         return folder
 
-    def examples(self):
-        folder = self.work / "examples"
+    def on_top(self, name):
+        folder = self.work / name
         clear(folder)
-        shutil.copytree(TOP / "examples/src", folder / "src")
-        self.project(folder, "examples", self.mounts)
+        shutil.copytree(TOP / name / "src", folder / "src")
+        self.project(folder, name, self.mounts)
         return folder
 
     def library(self):
@@ -486,12 +498,17 @@ class Run:
         yield group
 
 
+def file_name(label):
+    """The label as the name of one file: a name in Lean may hold any character between « and », a path's parts too."""
+    return label.replace("%", "%25").replace("/", "%2F").replace("\0", "%00") + ".txt"
+
+
 def recheck(call, folder, labels):
     """Runs antt-core, and files its output: the axioms, then one file for each label.
     Gives the exit status, the last line, the number of items, and for each label the theorem with the definition that its type names."""
     folder.mkdir()
     files = (
-        open(folder / f"{x}.txt", "w", encoding="utf-8") for x in ["axioms", *labels]
+        open(folder / file_name(x), "w", encoding="utf-8") for x in ["axioms", *labels]
     )
     f, found, recent, line, items = next(files), [], deque(maxlen=40), "", ""
     with subprocess.Popen(call, stdout=subprocess.PIPE, encoding="utf-8") as p:
@@ -525,7 +542,7 @@ def main(args):
     held = (work / "held.txt").read_text("utf-8") if OVER and whole else ""
     clear(work / "statements")
     (work / "left-out.tsv").unlink(missing_ok=True)
-    with ProcessPoolExecutor(JOBS) as pool:
+    with ProcessPoolExecutor(JOBS, initializer=use_names, initargs=(LIB, BASE)) as pool:
         run = Run(work, antt, pool)
         run.load([] if ALONE else sorted((work / "out/draft").glob("*.jsonl")))
         if not (run.name or ALONE):
@@ -548,7 +565,8 @@ def main(args):
             run.batch(group)
     if ALONE:
         admitted = run.last(work / "coded") | run.last(work / "library")
-        run.last(run.examples())
+        for name in ("examples", "p256"):
+            run.last(run.on_top(name))
         counts = [n for m, n in admitted.items() if m.split(".")[0] in (BASE, "coded")]
         passed = f"{sum(counts)} declarations in {len(counts)} modules of the library"
     else:

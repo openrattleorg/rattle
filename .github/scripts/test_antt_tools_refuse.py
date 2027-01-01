@@ -82,5 +82,13 @@ class WhatIsSeen(unittest.TestCase):
         self.assertEqual(without_tests(kept)[0], kept)
 
 
+class MathlibWorkers(unittest.TestCase):
+    def test_a_worker_knows_the_names_of_the_library(self):
+        # The tests stand beside the checker of antt/mathlib, and no other check starts them.
+        got = subprocess.run([sys.executable, "-B", "-m", "unittest", "test_workers"], cwd=ANTT / "mathlib/tools/port",
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual(got.returncode, 0, got.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

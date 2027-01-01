@@ -32,6 +32,8 @@ class OneList(unittest.TestCase):
         own = programs()
         # What a caller runs for another reason: the bot and the landing regenerate this file.
         own.remove(".github/scripts/redtest_checklist.py")
+        # The list only asks it whether the stack's planted bugs fit; planting those of CI is a step of its own.
+        own.remove(".github/scripts/ci_controls.py")
         repo = jobs(workflow_texts()["antt.yml"])["repo"]
         self.assertRegex(repo, r'(?m)^ +python3 -B \.github/scripts/tree_checks\.py --all --base "\$BASE" --upstream refs/upstream/main$')
         self.assertIn("PR_BODY: ${{ github.event.pull_request.body }}", repo)

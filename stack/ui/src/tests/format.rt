@@ -59,6 +59,22 @@ fn markup_it_cannot_read_is_left_as_written() {
 }
 
 #[test]
+fn skipped_lines_refer_to_the_input_even_when_formatting_adds_lines() {
+    let input = concat!(
+        "markup!(div { else }); markup!(div { else });\n",
+        "    markup!(ul { li{\"α\"} li{\"β\"} });\n",
+        "    markup!(div {\n        else\n    });\n",
+        "    markup!(p{\"end\"});\n",
+    );
+    let formatted = format(input);
+    assert_eq!(formatted.skipped, vec![1, 1, 3]);
+    let expected = input
+        .replace("ul { li{\"α\"} li{\"β\"} }", "ul {\n        li { \"α\" }\n        li { \"β\" }\n    }")
+        .replace("p{\"end\"}", "p { \"end\" }");
+    assert_eq!(formatted.text, expected);
+}
+
+#[test]
 fn text_beyond_ascii_is_read_whole_in_comments_strings_and_names() {
     let source = "/* λ → ✓ */ fn é() { markup!(p{ \"día ✓\" }) } // ü\n";
     let texts: Vec<&str> = tokenize(source).iter().map(|t| t.text(source)).collect();

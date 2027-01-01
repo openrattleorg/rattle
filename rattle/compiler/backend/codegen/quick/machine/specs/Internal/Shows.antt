@@ -10,11 +10,14 @@ from Rattle.flat_ir.specs.Program use
     IsShaped, Placement, Program, gives_value, is_among, is_loop, op_at, parameter_keys,
     result_keys, symbol_at
 from Rattle.flat_ir.specs.Words use Word, digit, is_marked, unknown
+from Rattle.flat_ir.types use Kind
 from Rattle.flat_machine.specs.Allocated use Homes, IsAllocated, Layout, is_kept
 from Rattle.flat_machine.specs.Live use Item, is_float, value, variable
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.wide_run.specs.Run use Mem, perm_of
+from Rattle.x64.specs.Flags use Flags, holds
 from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Cond
 from RattleLemmas.Memory use can_read, can_write, load_bytes
 from RattleLemmas.Processor use IsWellFormed
 from RattleTables.Table use IsIn
@@ -43,7 +46,8 @@ pub record Waiting : Type 0 where
   pub arrivals : List (ℕ × Place)  -- to their homes
   pub departures : List (ℕ × Place)  -- to where a call or a return wants them
   pub call : Option ℕ  -- its reloads are due
-  pub factors : Option (ℕ × ℕ)  -- `rax` has the low half of their product, or the first alone
+  -- `rax` has the low half of their product, or the first alone, or the flags have its carry.
+  pub factors : Option (ℕ × ℕ)
 
 abbrev pub settled : Waiting
 settled = record { arrivals = []; departures = []; call = none; factors = none }
@@ -99,15 +103,27 @@ mod _ (it : Setup) where
       → Meaning.value it.program it.placement now index ≡ some word
       → Spells actual word
 
+  -- The flags are as after this addition: whether the sum is below either operand.
+  abbrev pub HasCarry : (sum : ℕ) → Flags → State → Type 0
+  HasCarry sum flags now =
+      let op = op_at it.program sum in
+      let has = λ (index n : ℕ). number it.program it.placement now op.width index ≡ some n in
+      (op.kind ≡ Kind.Alu)
+      × ((operand m n : ℕ)
+          → (operand ≡ op.a) ⊎ (operand ≡ op.b)
+          → has sum m × has operand n
+          → holds Cond.B flags ≡ some (ltb m n))
+
   abbrev pub HasProduct : (factors : Option (ℕ × ℕ)) → Core → State → Type 0
   HasProduct factors core now =
       (left right x y : ℕ)
       → factors ≡ some (left, right)
       → (right ≡ 0xffffffff → IsSpelled left (core.gpr 0) now)
-        × (¬ (right ≡ 0xffffffff)
+        × (¬ (right ≡ 0xffffffff) × ¬ (right ≡ 0xfffffffe)
             → (number it.program it.placement now 8 left ≡ some x)
               × (number it.program it.placement now 8 right ≡ some y)
             → core.gpr 0 ≡ x * y % 2 ^ 64)
+        × (right ≡ 0xfffffffe → HasCarry left core.flags now)
 
   mod _ (waiting : Waiting) (core : Core) where
     abbrev pub IsDue : (life : ℕ) → Type 0

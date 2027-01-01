@@ -1,0 +1,112 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXEmitted.Emitted use Env, Special, Thread, Wide, set, word32, word64
+from PTXEmitted.Emitted.Special use ctaid, ntid, tid
+from PTXEmitted.Emitted.Wide use loc, num
+from PTXEmitted.EmittedVectorAdd use Mem
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use fun_ext, refl, ◌≡◌
+
+pub data Word : Type 0 where
+  special : Special → Word
+  block-offset : Word
+  linear-index : Word
+  length-word : Word
+
+pub data Address : Type 0 where
+  local-cell : ℕ → Address
+  base : ℕ → Address
+  wide-index : Address
+  byte-index : Address
+  element : ℕ → Address
+
+pub data Expr : Type 0 where
+  input : ℕ → Expr
+  sum : Expr → Expr → Expr
+
+pub record Registers : Type 0 where
+  -- `some true` marks a predicate computed from the index and length.
+  -- Its concrete truth value is evaluated from the particular launch.
+  pub flags : ℕ → Option Bool
+  pub words : ℕ → Option Word
+  pub addresses : ℕ → Option Address
+  pub floats : ℕ → Option Expr
+  pub spills : ℕ → Option ℕ
+
+abbrev pub empty : Registers
+empty = record {
+  flags = λ _. none;
+  words = λ _. none;
+  addresses = λ _. none;
+  floats = λ _. none;
+  spills = λ _. none;
+}
+
+pub record World (F : Type 0) : Type 0 where
+  pub env : Env
+  pub initial : F
+  pub memory : Mem F
+  pub add : F → F → F
+
+abbrev pub block-index : Env → ℕ
+block-index env = word32 (word32 env.block-x * word32 env.width-x)
+
+abbrev pub gpu-index : Env → ℕ
+gpu-index env = word32 (block-index env + word32 env.thread-x)
+
+abbrev pub gpu-offset : Env → ℕ
+gpu-offset env = word64 (gpu-index env * word64 4)
+
+abbrev pub address : Env → ℕ → ℕ
+address env slot = word64 (word64 (env.param64 slot) + gpu-offset env)
+
+abbrev pub in-range : ℕ → Env → Bool
+in-range length-slot env = ltb (gpu-index env) (word32 (env.param32 length-slot))
+
+abbrev pub eval-word : ℕ → Env → Word → ℕ
+eval-word _ env (special ctaid) = word32 env.block-x
+eval-word _ env (special ntid) = word32 env.width-x
+eval-word _ env (special tid) = word32 env.thread-x
+eval-word _ env block-offset = block-index env
+eval-word _ env linear-index = gpu-index env
+eval-word length-slot env length-word = word32 (env.param32 length-slot)
+
+abbrev pub eval-address : Env → Address → Wide
+eval-address _ (local-cell offset) = loc offset
+eval-address env (base slot) = num (word64 (env.param64 slot))
+eval-address env wide-index = num (gpu-index env)
+eval-address env byte-index = num (gpu-offset env)
+eval-address env (element slot) = num (address env slot)
+
+abbrev pub eval-expr : {F : Type 0} → World F → Expr → F
+eval-expr w (input slot) = w.memory (address w.env slot)
+eval-expr w (sum left right) = w.add (eval-expr w left) (eval-expr w right)
+
+abbrev pub get : {A B : Type 0} → B → (A → B) → Option A → B
+get fallback f none = fallback
+get fallback f (some x) = f x
+
+abbrev pub materialize : {F : Type 0} → ℕ → World F → ℕ → Bool → Registers → Thread F
+materialize length-slot w pc halted s = record {
+  pc = pc;
+  halted = halted;
+  p = λ k. get false (λ _. in-range length-slot w.env) (s.flags k);
+  r = λ k. get 0 (eval-word length-slot w.env) (s.words k);
+  rd = λ k. get (num 0) (eval-address w.env) (s.addresses k);
+  f = λ k. get w.initial (eval-expr w) (s.floats k);
+  values = λ k. get 0 (λ slot. word64 (w.env.param64 slot)) (s.spills k);
+}
+
+pub get-set : {A B : Type 0} (fallback : B) (f : A → B) (file : ℕ → Option A) (dest : ℕ) (value : A)
+    → (λ k. get fallback f (set file dest (some value) k))
+      ≡ set (λ k. get fallback f (file k)) dest (f value)
+get-set fallback f file dest value = fun_ext λ k. commute fallback f (file k) value (eqb k dest)
+  where
+    commute : {A B : Type 0} (fallback : B) (f : A → B) (prev : Option A) (value : A) (same : Bool)
+        → get fallback f (cond same (some value) prev) ≡ cond same (f value) (get fallback f prev)
+    commute fallback f prev value false = refl
+    commute fallback f prev value true = refl

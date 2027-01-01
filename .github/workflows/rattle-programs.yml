@@ -34,6 +34,7 @@ on:
       - "rattle/tests/windows/programs/**"
       - "rattle/tests/windows/std/compare.py"
       - "rattle/tests/unproved/*.sh"
+      - "rattle/tests/debug_info/**"
       - "stack/cargo-rattle/tests/real_compiler.py"
       - "stack/rattle-std.sh"
   workflow_dispatch:
@@ -160,6 +161,17 @@ jobs:
           set -o pipefail
           bash rattle/tests/unproved/run.sh rattle/build/rattle "$RUNNER_TEMP/unproved" | tee unproved.txt
           { echo; echo "rattle/tests/unproved: $(tail -n 1 unproved.txt)."; } >> "$GITHUB_STEP_SUMMARY"
+      # `core` is the one that the step above built. gdb_planted.sh runs gdb.sh twice: as it is, and on a program without
+      # its frame table, which has to fail.
+      - name: Read the tables of -g, and unwind with gdb
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        env:
+          RATTLE: rattle/build/rattle
+          RATTLE_STD: ${{ runner.temp }}/unproved/library/core
+        run: |
+          command -v gdb > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq gdb > /dev/null; }
+          bash rattle/tests/debug_info/lines.sh "$RUNNER_TEMP/lines"
+          bash rattle/tests/debug_info/gdb_planted.sh "$RUNNER_TEMP/gdb"
       # The program that writes a module reads what the compiler wrote, so both have to be of the same sources, as here.
       # antt, which writes some of them, is built for a target that the pinned toolchain does not come with.
       - name: Run the WebAssembly cases

@@ -134,7 +134,7 @@ impl Analysis for StubAnalysis {
             .map(|(span, w)| Token {
                 span,
                 kind: match w {
-                    "def" => TokenKind::Definition,
+                    "def" | "woven" => TokenKind::Definition,
                     "lemmas" => TokenKind::Ruleset,
                     _ => TokenKind::Variable,
                 },
@@ -170,10 +170,17 @@ impl Analysis for StubAnalysis {
                 text: "-- the stub's\ndef given\n",
                 span: Span::new(3, 23),
             }],
-            Some((_, "far")) => vec![DefSite::OtherFile {
-                path: FAR.into(),
-                span: Span::new(8, 11),
-            }],
+            // In a file with a `reads` line, the declaration is the final
+            // three bytes of that import as it was when this analysis ran.
+            Some((_, "far")) => {
+                let (path, end) = self.read.first().map_or((FAR, 11), |(path, _, size)| {
+                    (path.as_str(), size.unwrap_or(11) as usize)
+                });
+                vec![DefSite::OtherFile {
+                    path: path.into(),
+                    span: Span::new(end.saturating_sub(3), end),
+                }]
+            }
             Some((_, "odd")) => vec![DefSite::OtherFile {
                 path: ODD.into(),
                 span: Span::new(0, 0),
@@ -254,7 +261,9 @@ impl Analysis for StubAnalysis {
     }
     /// (One path is listed twice, as an analysis may.)
     fn other_files(&self) -> Vec<String> {
-        vec![FAR.into(), ODD.into(), FAR.into()]
+        let mut paths = vec![FAR.into(), ODD.into(), FAR.into()];
+        paths.extend(self.read.iter().map(|(path, _, _)| path.clone()));
+        paths
     }
     fn hover(&self, offset: u32) -> Option<Hover> {
         let words = self.words();
@@ -469,19 +478,19 @@ fn long_lines_match_a_utf16_walk_in_both_directions() {
 fn positions_follow_the_replacement_text() {
     let mut server = Server::new(&[&Stub]);
     let uri = "file:///t.antt";
-    server.handle(json!({"method":"initialize","id":1}));
+    server.handle(json!({"jsonrpc":"2.0","method":"initialize","id":1}));
     let first = format!("{}use", " ".repeat(3000));
-    server.handle(json!({"method":"textDocument/didOpen",
-        "params":{"textDocument":{"uri":uri,"text":first}}}));
+    server.handle(json!({"jsonrpc":"2.0","method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"version":1,"text":first}}}));
     let hover = |line, character| {
-        json!({"method":"textDocument/hover","id":2,
+        json!({"jsonrpc":"2.0","method":"textDocument/hover","id":2,
         "params":{"textDocument":{"uri":uri},"position":{"line":line,"character":character}}})
     };
     let first = server.handle(hover(0, 3001));
     assert_eq!(first[0]["result"]["range"]["start"]["character"], 3000);
     let next = format!("a\n{} use", "𝕀".repeat(600));
-    server.handle(json!({"method":"textDocument/didChange",
-        "params":{"textDocument":{"uri":uri},"contentChanges":[{"text":next}]}}));
+    server.handle(json!({"jsonrpc":"2.0","method":"textDocument/didChange",
+        "params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":next}]}}));
     let changed = server.handle(hover(1, 1202));
     assert_eq!(
         changed[0]["result"]["range"]["start"],
@@ -665,7 +674,7 @@ fn a_scripted_session() {
     let caps = &by_id(1)["result"]["capabilities"];
     assert_eq!(caps["hoverProvider"], true);
     assert_eq!(caps["definitionProvider"], true);
-    assert_eq!(caps["textDocumentSync"]["change"], 1);
+    assert_eq!(caps["textDocumentSync"]["change"], 2);
     assert_eq!(caps["textDocumentSync"]["save"], true);
     let legend = caps["semanticTokensProvider"]["legend"]["tokenTypes"]
         .as_array()
@@ -2045,5 +2054,1594 @@ fn leading_double_slash_is_kept() {
         }
         assert_eq!(uri_to_path(&path_to_uri("//x/b c.antt")), "//x/b c.antt");
         assert_eq!(uri_to_path(&path_to_uri("//x")), "//x");
+    }
+}
+
+mod protocol {
+    use super::*;
+    use std::io::{BufReader, ErrorKind};
+
+    fn init() -> Value {
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})
+    }
+
+    fn open(uri: &str, text: &str) -> Value {
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"version":1,"text":text}}})
+    }
+
+    fn change(uri: &str, version: i32, edits: Value) -> Value {
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange",
+        "params":{"textDocument":{"uri":uri,"version":version},"contentChanges":edits}})
+    }
+
+    /// An actual saved import, including a surrogate pair and a CRLF.
+    struct Target {
+        path: String,
+        uri: String,
+        alias: String,
+    }
+
+    impl Target {
+        fn new(name: &str) -> Self {
+            use std::io::Write;
+            let path =
+                std::env::temp_dir().join(format!("antt-lsp-{name}-{}.rt", std::process::id()));
+            let mut file = std::fs::File::create_new(&path).unwrap();
+            file.write_all("🌊\r\nλdef".as_bytes()).unwrap();
+            let path = path.display().to_string();
+            let uri = crate::server::path_to_uri(&path);
+            let alias = uri.replacen("file://", "file://localhost", 1);
+            Self { path, uri, alias }
+        }
+
+        fn importer(&self, uses: &str) -> String {
+            format!("{uses}\nreads {}", self.path)
+        }
+    }
+
+    impl Drop for Target {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn edit(from: (u32, u32), to: (u32, u32), text: &str) -> Value {
+        json!({"range":{"start":{"line":from.0,"character":from.1},
+        "end":{"line":to.0,"character":to.1}},"text":text})
+    }
+
+    fn ask(uri: &str, method: &str, id: i32, line: u32, character: u32) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":format!("textDocument/{method}"),
+        "params":{"textDocument":{"uri":uri},"position":{"line":line,"character":character}}})
+    }
+
+    #[test]
+    fn conflicting_lengths_never_choose_a_body() {
+        for second in [2, 3] {
+            let raw = format!("Content-Length: 2\r\ncOnTeNt-LeNgTh: {second}\r\n\r\nabc");
+            let mut input = raw.as_bytes();
+            let result = read_message(&mut input);
+            assert!(
+                matches!(result, Err(ref e) if e.kind() == ErrorKind::InvalidData),
+                "{result:?}"
+            );
+            assert!(input.ends_with(b"abc"));
+        }
+    }
+
+    #[test]
+    fn only_eof_between_frames_is_clean() {
+        let wire = b"Content-Length: 4\r\nX-Note: yes\r\n\r\nnull";
+        for len in 1..wire.len() {
+            let result = read_message(&mut &wire[..len]);
+            assert!(
+                matches!(result, Err(ref e) if e.kind() == ErrorKind::UnexpectedEof),
+                "{len} bytes: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_and_oversized_headers_are_bounded() {
+        for field in [
+            "",
+            "X-Other: 0",
+            "Content-Length:",
+            "Content-Length: +0",
+            "Content-Length: -1",
+            "Content-Length: 0x00",
+            "Content-Length: 1 2",
+            "Content-Length: 268435457",
+            "Content-Length: 18446744073709551616",
+            "Content-Length : 0",
+            " Content-Length: 0",
+            "Content-Length: 0\r",
+            "Content-Length: 0\n",
+            "Content-Length: 0\r\nBad Header: ok",
+            "Content-Length: 0\r\nX: \0",
+            "Content-Length: 0\r\nX: λ",
+        ] {
+            let wire = format!("{field}\r\n\r\n");
+            assert_eq!(
+                read_message(&mut wire.as_bytes()).unwrap_err().kind(),
+                ErrorKind::InvalidData,
+                "{field:?}"
+            );
+        }
+        for wire in ["X".repeat(100_000), "X: x\r\n".repeat(20_000)] {
+            let mut input = wire.as_bytes();
+            assert_eq!(
+                read_message(&mut input).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(wire.len() - input.len() <= 16 * 1024);
+        }
+    }
+
+    #[test]
+    fn fragmented_frames_keep_the_next_header_intact() {
+        let a = json!({"body":"𝕀λ\r\nContent-Length: 7"});
+        let b = json!({"other":"☃"});
+        let wire = frame(&[a.clone(), b.clone()]);
+        for n in 1..=wire.len() {
+            let mut input = BufReader::with_capacity(n, wire.as_slice());
+            for expected in [&a, &b] {
+                let body = read_message(&mut input).unwrap().unwrap();
+                assert_eq!(&serde_json::from_slice::<Value>(&body).unwrap(), expected);
+            }
+            assert!(read_message(&mut input).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn incremental_changes_are_sequential_and_versions_follow_the_text() {
+        let edits = json!([
+            edit((0, 2), (0, 3), "def\n"),
+            edit((1, 0), (1, 0), "use bad")
+        ]);
+        let (out, _) = session(&[
+            init(),
+            open(URI, "🌊x\r\n"),
+            change(URI, 3, edits),
+            ask(URI, "definition", 2, 1, 1),
+            ask(URI, "hover", 3, 1, 1),
+        ]);
+        assert_eq!(
+            out[2]["params"]["diagnostics"][0]["range"]["start"],
+            json!({"line":1,"character":4})
+        );
+        assert_eq!(out[2]["params"]["version"], 3);
+        assert_eq!(
+            out[3]["result"][0]["range"]["start"],
+            json!({"line":0,"character":2})
+        );
+        assert_eq!(out[4]["result"]["range"]["start"]["line"], 1);
+    }
+
+    #[test]
+    fn only_exit_notifications_end_a_session() {
+        let (out, clean) = session(&[
+            init(),
+            json!({"jsonrpc":"2.0","id":"early","method":"exit"}),
+            json!({"jsonrpc":"2.0","id":1,"method":"shutdown"}),
+            open(URI, "bad"),
+            ask(URI, "hover", 2, 0, 1),
+            json!({"jsonrpc":"2.0","method":"exit"}),
+            init(),
+        ]);
+        assert!(clean);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[1]["id"], "early");
+        assert!(out[1].get("error").is_some());
+        assert_eq!(out[3]["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn a_protocol_line_ends_before_its_entire_separator() {
+        let idx = LineIndex::new("𝕀\r\na\rb\n");
+        assert_eq!(idx.offset(0, 99), 4);
+        assert_eq!(idx.position(5), (0, 2));
+        assert_eq!(idx.position(8), (2, 0));
+        assert_eq!(idx.offset(2, 1), 9);
+        assert_eq!(idx.position(10), (3, 0));
+    }
+
+    #[test]
+    fn stale_foreign_spans_have_no_cli_position() {
+        let a = Stub.analyze("/t.antt", "far");
+        for text in ["short", "1234567𝕀xyz"] {
+            let mut bytes = Vec::new();
+            crate::info::write_tokens_reading(
+                &*a,
+                "/t.antt",
+                "far",
+                &lines_and_columns,
+                &|_| Some(text.to_owned()),
+                &mut bytes,
+            )
+            .unwrap();
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(answer["tokens"][0]["definitions"][0]["line"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn malformed_bodies_and_envelopes_do_not_poison_the_next_request() {
+        let mut input = Vec::new();
+        for bad in [b"{".as_slice(), b"", b"\xff", b"null true"] {
+            input.extend(format!("Content-Length: {}\r\n\r\n", bad.len()).as_bytes());
+            input.extend(bad);
+        }
+        let invalid = [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({"method":"exit"}),
+            json!({"jsonrpc":"1.0","method":"exit"}),
+            json!({"jsonrpc":"2.0","method":1,"id":0}),
+            json!({"jsonrpc":"2.0","method":"exit","id":null}),
+            json!({"jsonrpc":"2.0","method":"initialize","id":true}),
+            json!({"jsonrpc":"2.0","method":"initialize","id":1.2}),
+            json!({"jsonrpc":"2.0","method":"initialize","id":{}}),
+            json!({"jsonrpc":"2.0","method":"initialize","id":2147483648_i64}),
+            json!({"jsonrpc":"2.0","method":"initialize","result":0,"id":1}),
+        ];
+        input.extend(frame(&invalid));
+        input.extend(frame(&[
+            json!({"jsonrpc":"2.0","id":1,"result":1}),
+            json!({"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"oops"}}),
+            json!({"jsonrpc":"2.0","id":"start","method":"initialize","params":123}),
+            init(),
+            json!({"jsonrpc":"2.0","id":3,"method":"shutdown","params":{"extra":true}}),
+            json!({"jsonrpc":"2.0","method":"exit","params":"no"}),
+            json!({"jsonrpc":"2.0","method":"shutdown"}),
+            json!({"jsonrpc":"2.0","id":-4,"method":"shutdown","params":null}),
+            json!({"jsonrpc":"2.0","method":"exit","params":null}),
+        ]));
+        let mut output = Vec::new();
+        assert!(
+            run(
+                &mut BufReader::with_capacity(1, input.as_slice()),
+                &mut output,
+                &[&Stub]
+            )
+            .unwrap()
+        );
+        let out = unframe(&output);
+        let errors = 4 + invalid.len();
+        assert_eq!(out.len(), errors + 4);
+        for (i, m) in out.iter().take(errors).enumerate() {
+            assert_eq!(m["id"], Value::Null);
+            assert_eq!(m["error"]["code"], if i < 4 { -32700 } else { -32600 });
+        }
+        assert_eq!(out[errors]["id"], "start");
+        assert_eq!(out[errors]["error"]["code"], -32602);
+        assert_eq!(
+            out[errors + 1]["result"]["capabilities"]["positionEncoding"],
+            "utf-16"
+        );
+        assert_eq!(out[errors + 2]["error"]["code"], -32602);
+        assert_eq!(
+            out[errors + 3],
+            json!({"jsonrpc":"2.0","id":-4,"result":null})
+        );
+    }
+
+    #[test]
+    fn empty_parameter_objects_can_end_a_session() {
+        let shutdown = json!({"jsonrpc":"2.0","id":"stop","method":"shutdown","params":{}});
+        let exit = json!({"jsonrpc":"2.0","method":"exit","params":{}});
+        let mut bytes = frame(&[
+            init(),
+            json!({"jsonrpc":"2.0","id":1,"method":"shutdown","params":[]}),
+            shutdown,
+            json!({"jsonrpc":"2.0","method":"exit","params":{"extra":true}}),
+            exit,
+        ]);
+        let trailing = frame(&[init()]);
+        bytes.extend(&trailing);
+        let mut input = bytes.as_slice();
+        let mut output = Vec::new();
+        assert!(run(&mut input, &mut output, &[]).unwrap());
+        assert_eq!(input, trailing);
+        let out = unframe(&output);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1]["error"]["code"], -32602);
+        assert_eq!(out[2], json!({"jsonrpc":"2.0","id":"stop","result":null}));
+    }
+
+    #[test]
+    fn shutdown_requires_exit_and_exit_does_not_read_ahead() {
+        let shutdown = json!({"jsonrpc":"2.0","id":"done","method":"shutdown"});
+        let exit = json!({"jsonrpc":"2.0","method":"exit"});
+        assert!(!session(&[init(), shutdown.clone()]).1);
+        assert!(!session(&[exit.clone(), init()]).1);
+        let mut bytes = frame(&[init(), shutdown, exit]);
+        bytes.extend(b"not a frame");
+        let mut input = bytes.as_slice();
+        assert!(run(&mut input, &mut Vec::new(), &[]).unwrap());
+        assert_eq!(input, b"not a frame");
+    }
+
+    fn assert_sync_loss(out: &[Value], version: Option<i32>) {
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0]["method"], "textDocument/publishDiagnostics");
+        assert_eq!(out[0]["params"]["uri"], URI);
+        assert_eq!(out[0]["params"]["diagnostics"], json!([]));
+        assert_eq!(
+            out[0]["params"].get("version"),
+            version.map(Value::from).as_ref()
+        );
+        assert_eq!(out[1]["method"], "window/showMessage");
+        assert_eq!(out[1]["params"]["type"], 1);
+        assert!(
+            out[1]["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("reopen")
+        );
+    }
+
+    #[test]
+    fn warn_once_per_loss_of_sync_and_clear_stale_diagnostics() {
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        let opened = server.handle(open(URI, "bad"));
+        assert_eq!(opened[0]["params"]["diagnostics"][0]["code"], "Stub");
+        let invalid = json!([edit((1, 0), (1, 0), "bad")]);
+        for version in [2, 6] {
+            assert_sync_loss(
+                &server.handle(change(URI, version, invalid.clone())),
+                Some(version),
+            );
+            assert!(
+                server
+                    .handle(change(URI, version + 1, invalid.clone()))
+                    .is_empty()
+            );
+            assert!(
+                server
+                    .handle(change(URI, version + 2, Value::Null))
+                    .is_empty()
+            );
+            let restored = server.handle(change(URI, version + 3, json!([{"text":"bad"}])));
+            assert_eq!(
+                restored[0]["params"]["diagnostics"],
+                opened[0]["params"]["diagnostics"]
+            );
+            assert_eq!(restored[0]["params"]["version"], version + 3);
+        }
+    }
+
+    #[test]
+    fn empty_changes_advance_the_version_without_changing_sync() {
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        let opened = server.handle(open(URI, "bad"));
+        let same = server.handle(change(URI, 2, json!([])));
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0]["params"]["version"], 2);
+        assert_eq!(
+            same[0]["params"]["diagnostics"],
+            opened[0]["params"]["diagnostics"]
+        );
+        assert!(
+            server
+                .handle(change(URI, 2, json!([{"text":"use"}])))
+                .is_empty()
+        );
+        let good = server.handle(change(URI, 3, json!([edit((0, 0), (0, 3), "def")])));
+        assert_eq!(good[0]["params"]["diagnostics"], json!([]));
+
+        let mut missing = change(URI, 4, json!([]));
+        missing["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("contentChanges");
+        assert_sync_loss(&server.handle(missing), Some(4));
+        assert!(server.handle(change(URI, 5, json!([]))).is_empty());
+        assert!(
+            server
+                .handle(change(URI, 5, json!([{"text":"use"}])))
+                .is_empty()
+        );
+        assert_eq!(
+            server.handle(ask(URI, "hover", 1, 0, 1))[0]["error"]["code"],
+            -32801
+        );
+        let restored = server.handle(change(URI, 6, json!([{"text":"use"}])));
+        assert_eq!(restored[0]["params"]["version"], 6);
+    }
+
+    #[test]
+    fn edit_columns_past_the_line_end_clamp_before_crlf() {
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        server.handle(open(URI, "🌊bad\r\nuse"));
+        let mut replace = edit((0, 2), (0, 99), "def");
+        replace["rangeLength"] = json!(3);
+        let insert = edit((0, 99), (0, i32::MAX as u32), "!");
+        let reply = server.handle(change(URI, 2, json!([replace, insert])));
+        assert_eq!(reply.len(), 1);
+        let formatted = server.handle(ask(URI, "formatting", 1, 0, 0));
+        assert_eq!(formatted[0]["result"][0]["newText"], "🌊def!\nuse\n");
+    }
+
+    #[test]
+    fn edit_ranges_take_precedence_over_deprecated_lengths() {
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        server.handle(open(URI, "🌊bad"));
+        // The first client counted a single character instead of two UTF-16 units.
+        let mut remove = edit((0, 0), (0, 2), "");
+        remove["rangeLength"] = json!(1);
+        let first = server.handle(change(URI, 2, json!([remove])));
+        assert_eq!(first[0]["params"]["diagnostics"][0]["code"], "Stub");
+        assert_eq!(
+            first[0]["params"]["diagnostics"][0]["range"]["start"]["character"],
+            0
+        );
+        let mut past_end = edit((0, 0), (0, 99), "def");
+        past_end["rangeLength"] = json!(99);
+        let second = server.handle(change(URI, 3, json!([past_end])));
+        assert_eq!(second[0]["params"]["diagnostics"], json!([]));
+        assert_eq!(
+            server.handle(ask(URI, "formatting", 1, 0, 0))[0]["result"][0]["newText"],
+            "def\n"
+        );
+    }
+
+    #[test]
+    fn a_panic_preparing_diagnostics_also_requires_full_text() {
+        let (out, _) = session(&[
+            init(),
+            open(URI, "bad"),
+            change(URI, 2, json!([{"text":"explode"}])),
+            change(URI, 3, json!([edit((0, 0), (0, 3), "def")])),
+            ask(URI, "hover", 1, 0, 1),
+            change(URI, 4, json!([{"text":"def"}])),
+        ]);
+        assert_eq!(out[1]["params"]["diagnostics"][0]["code"], "Stub");
+        assert_sync_loss(&out[2..4], Some(2));
+        assert!(
+            out[3]["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("internal error")
+        );
+        assert_eq!(out[4]["error"]["code"], -32801);
+        assert_eq!(out[5]["params"]["version"], 4);
+        assert_eq!(out[5]["params"]["diagnostics"], json!([]));
+    }
+
+    #[test]
+    fn invalid_edit_batches_are_atomic_and_require_resync() {
+        for bad in [
+            edit((0, 1), (0, 2), "bad"),
+            edit((0, 0), (0, 1), "bad"),
+            edit((0, 7), (0, 1 << 31), "bad"),
+            edit((1, 0), (1, 0), "bad"),
+            edit((0, 5), (0, 2), "bad"),
+            edit((0, 0), (u32::MAX, 0), "bad"),
+            json!({"text":"bad","range":null}),
+            json!({"text":"bad","range":{}}),
+            json!({"text":null}),
+            json!({"text":"bad","rangeLength":0}),
+        ] {
+            let (out, _) = session(&[
+                init(),
+                open(URI, "use"),
+                change(URI, 2, json!([{"text":"🌊def"},bad])),
+                change(URI, 3, json!([edit((0, 0), (0, 3), "bad")])),
+                ask(URI, "hover", 1, 0, 1),
+                change(URI, 4, json!([{"text":"bad"}])),
+                change(URI, 5, json!([edit((0, 0), (0, 3), "def")])),
+            ]);
+            assert_eq!(out.len(), 7, "{bad}: {out:?}");
+            assert_sync_loss(&out[2..4], Some(2));
+            assert_eq!(out[4]["error"]["code"], -32801);
+            assert_eq!(out[5]["params"]["version"], 4);
+            assert_eq!(out[5]["params"]["diagnostics"][0]["code"], "Stub");
+            assert_eq!(out[6]["params"]["diagnostics"], json!([]));
+        }
+    }
+
+    #[test]
+    fn resync_requires_a_full_text_newer_than_every_received_edit() {
+        for rejected in [json!([edit((0, 7), (1, 9), "")]), json!({}), Value::Null] {
+            let mut server = Server::new(&[&Stub]);
+            server.handle(init());
+            server.handle(open(URI, "use"));
+            let edit_use = json!([edit((0, 0), (0, 3), "bad")]);
+            let save = json!({"jsonrpc":"2.0","method":"textDocument/didSave",
+                "params":{"textDocument":{"uri":URI},"text":"def"}});
+            assert_sync_loss(&server.handle(change(URI, 5, rejected)), Some(5));
+            for msg in [
+                change(URI, 3, json!([{"text":"def"}])),
+                change(URI, 5, json!([{"text":"def"}])),
+                save,
+                change(URI, 6, edit_use.clone()),
+                change(URI, 6, json!([{"text":"def"}])),
+            ] {
+                let out = server.handle(msg.clone());
+                assert!(out.is_empty(), "accepted {msg}: {out:?}");
+            }
+            assert_eq!(
+                server.handle(ask(URI, "hover", 1, 0, 1))[0]["error"]["code"],
+                -32801
+            );
+            let restored = server.handle(change(URI, 7, json!([{"text":"use"}])));
+            assert_eq!(restored[0]["params"]["version"], 7);
+            let edited = server.handle(change(URI, 8, edit_use));
+            assert_eq!(edited[0]["params"]["diagnostics"][0]["code"], "Stub");
+        }
+    }
+
+    #[test]
+    fn malformed_change_versions_require_a_newer_full_text() {
+        for version in [
+            None,
+            Some(json!(null)),
+            Some(json!("2")),
+            Some(json!(2.5)),
+            Some(json!(2147483648_i64)),
+        ] {
+            let mut server = Server::new(&[&Stub]);
+            server.handle(init());
+            server.handle(open(URI, "def use"));
+            let mut unknown = change(URI, 2, json!([{"text":"bad"}]));
+            let item = &mut unknown["params"]["textDocument"];
+            if let Some(version) = version {
+                item["version"] = version;
+            } else {
+                item.as_object_mut().unwrap().remove("version");
+            }
+            assert_sync_loss(&server.handle(unknown), None);
+            let hover = || ask(URI, "hover", 1, 0, 1);
+            assert_eq!(server.handle(hover())[0]["error"]["code"], -32801);
+            assert!(
+                server
+                    .handle(change(URI, 3, json!([edit((0, 0), (0, 3), "bad")])))
+                    .is_empty()
+            );
+            assert!(
+                server
+                    .handle(change(URI, 3, json!([{"text":"bad"}])))
+                    .is_empty()
+            );
+            assert_eq!(server.handle(hover())[0]["error"]["code"], -32801);
+            let restored = server.handle(change(URI, 4, json!([{"text":"bad"}])));
+            assert_eq!(restored[0]["params"]["version"], 4);
+            assert_eq!(restored[0]["params"]["diagnostics"][0]["code"], "Stub");
+        }
+    }
+
+    #[test]
+    fn a_delayed_save_cannot_overwrite_a_newer_edit() {
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        server.handle(open(URI, "bad"));
+        server.handle(change(URI, 2, json!([{"text":"def use"}])));
+        let mut late = save_notification();
+        late["params"]["text"] = json!("bad");
+        assert!(server.handle(late).is_empty());
+        let jump = server.handle(ask(URI, "definition", 1, 0, 5));
+        assert_eq!(jump[0]["result"][0]["range"]["end"]["character"], 3);
+        let next = server.handle(change(URI, 3, json!([edit((0, 4), (0, 7), "bad")])));
+        assert_eq!(next[0]["params"]["version"], 3);
+        assert_eq!(
+            next[0]["params"]["diagnostics"][0]["range"]["start"]["character"],
+            4
+        );
+    }
+
+    #[test]
+    fn resync_never_labels_the_last_complete_diagnostics_with_a_rejected_version() {
+        let (mut server, dir, text) = importing_session("resync", std::time::Duration::ZERO);
+        std::fs::write(dir.join("A.antt"), "two lines").unwrap();
+        let rejected = change(URI, 5, json!([{"text":"use"}, edit((0, 10), (1, 11), "")]));
+        assert_sync_loss(&server.handle(rejected), Some(5));
+        let waiting = server.handle(hover_request());
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0]["error"]["code"], -32801);
+        // Restoring the same text reuses its analysis, so the import change is
+        // still visible. Applying only the first edit would lose that analysis.
+        let restored = server.handle(change(URI, 6, json!([{"text":text}])));
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0]["params"]["version"], 6);
+        assert_eq!(import_changed(&restored).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resync_hides_stale_positions_and_keeps_other_buffers_available() {
+        let other = "file:///tmp/other.antt";
+        let search = || {
+            json!({"jsonrpc":"2.0","id":1,"method":"workspace/symbol",
+            "params":{"query":"woven"}})
+        };
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        server.handle(open(URI, "woven"));
+        server.handle(open(other, "woven"));
+        assert_eq!(
+            server.handle(search())[0]["result"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        server.handle(change(URI, 5, json!([edit((1, 0), (1, 0), "")])));
+        let good = server.handle(search());
+        let found = good[0]["result"].as_array().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["location"]["uri"], other);
+        for method in [
+            "hover",
+            "definition",
+            "documentSymbol",
+            "semanticTokens/full",
+            "formatting",
+            "completion",
+            "inlayHint",
+        ] {
+            let out = server.handle(ask(URI, method, 2, 0, 1));
+            assert_eq!(out[0]["error"]["code"], -32801, "{method}: {out:?}");
+        }
+        server.handle(close(URI));
+        server.handle(open(URI, "woven"));
+        assert_eq!(
+            server.handle(search())[0]["result"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    fn close(uri: &str) -> Value {
+        json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}})
+    }
+
+    #[test]
+    fn interleaved_documents_ignore_late_changes_saves_and_duplicate_opens() {
+        let other = "file:///tmp/second.antt";
+        let mut across = edit((0, 0), (1, 0), "def ");
+        across["rangeLength"] = json!(4);
+        let (out, _) = session(&[
+            init(),
+            change(URI, 1, json!([{"text":"bad"}])),
+            open(URI, "🌊\r\nuse"),
+            open(other, "use bad"),
+            open(URI, "bad"),
+            change(URI, 4, json!([across])),
+            change(other, 2, json!([{"text":"def use"}])),
+            change(URI, 3, json!([{"text":"bad"}])),
+            change(URI, 4, json!([{"text":"bad"}])),
+            change(URI, 5, json!([{"text":"def use"}])),
+            change(URI, 5, json!([{"text":"bad"}])),
+            ask(URI, "definition", 1, 0, 5),
+            close(URI),
+            change(URI, 6, json!([{"text":"bad"}])),
+            json!({"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":URI},"text":"bad"}}),
+            ask(URI, "hover", 2, 0, 0),
+            ask(other, "definition", 3, 0, 5),
+            open(URI, "bad"),
+            ask(URI, "hover", 4, 0, 0),
+        ]);
+        let by_id = |id: i32| out.iter().find(|m| m["id"] == id).unwrap();
+        for (id, uri) in [(1, URI), (3, other)] {
+            assert_eq!(by_id(id)["result"][0]["uri"], uri);
+            assert_eq!(by_id(id)["result"][0]["range"]["end"]["character"], 3);
+        }
+        assert_eq!(by_id(2)["error"]["code"], -32600);
+        assert!(
+            by_id(4)["result"]["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("bad : Word")
+        );
+        assert_eq!(
+            out.iter()
+                .filter(|m| m["params"]["diagnostics"][0]["code"] == "Stub")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn definition_uses_an_open_targets_utf16_index() {
+        let file = Target::new("utf16");
+        let target = file.uri.as_str();
+        let (out, _) = session(&[
+            init(),
+            open(URI, &file.importer("far")),
+            open(target, "🌊\r\nλdef"),
+            ask(URI, "definition", 1, 0, 0),
+        ]);
+        let location = &out.iter().find(|m| m["id"] == 1).unwrap()["result"][0];
+        assert_eq!(location["uri"], target);
+        assert_eq!(
+            location["range"],
+            json!({"start":{"line":1,"character":1},"end":{"line":1,"character":4}})
+        );
+    }
+
+    #[test]
+    fn split_surrogates_never_select_the_word_after_them() {
+        let (out, _) = session(&[
+            init(),
+            open(URI, "🌊use"),
+            ask(URI, "hover", 1, 0, 1),
+            ask(URI, "hover", 2, 0, 2),
+        ]);
+        assert_eq!(out[2]["result"], Value::Null);
+        assert_eq!(out[3]["result"]["range"]["start"]["character"], 2);
+    }
+
+    #[test]
+    fn symbol_search_indexes_only_declarations_and_tracks_each_buffer() {
+        let other = "file:///a.antt";
+        let search = |id: i32, query: &str| {
+            json!({"jsonrpc":"2.0","id":id,
+        "method":"workspace/symbol","params":{"query":query}})
+        };
+        let (out, _) = session(&[
+            init(),
+            open(URI, "def woven use"),
+            open(other, "🌊woven"),
+            search(1, "WoV"),
+            ask(URI, "documentSymbol", 2, 0, 0),
+            search(3, "def"),
+            change(other, 2, json!([edit((0, 2), (0, 7), "use")])),
+            search(4, ""),
+            change(URI, 2, json!([{"text":"🌊\r\nwoven"}])),
+            search(5, ""),
+            close(URI),
+            search(6, ""),
+            ask(URI, "documentSymbol", 7, 0, 0),
+        ]);
+        let response = |id: i32| out.iter().find(|m| m["id"] == id).unwrap();
+        assert_eq!(
+            response(0)["result"]["capabilities"]["workspaceSymbolProvider"],
+            true
+        );
+        assert_eq!(
+            response(0)["result"]["capabilities"]["documentSymbolProvider"],
+            true
+        );
+        let first = response(1)["result"].as_array().unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0]["location"]["uri"], other);
+        assert_eq!(first[0]["location"]["range"]["start"]["character"], 2);
+        assert_eq!(first[1]["kind"], 12);
+        assert_eq!(first[1]["name"], "woven");
+        assert_eq!(response(2)["result"], json!([first[1]]));
+        assert_eq!(response(3)["result"], json!([]));
+        assert_eq!(response(4)["result"], response(2)["result"]);
+        assert_eq!(
+            response(5)["result"][0]["location"]["range"]["start"]["line"],
+            1
+        );
+        assert_eq!(response(6)["result"], json!([]));
+        assert_eq!(response(7)["error"]["code"], -32600);
+    }
+
+    /// A reproducible stream of cases, with no clock or external fuzzing dependency.
+    fn random(seed: &mut u64, limit: usize) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (*seed >> 32) as usize % limit
+    }
+
+    #[test]
+    fn generated_binary_frames_respect_byte_counts_and_fragmentation() {
+        let mut seed = 42;
+        for case in 0..4096 {
+            let len = random(&mut seed, 256);
+            let body: Vec<_> = (0..len).map(|_| random(&mut seed, 256) as u8).collect();
+            let mut wire =
+                format!("X-Seq: {case}\r\nCOnTent-Length:\t{len:03} \r\n\r\n").into_bytes();
+            wire.extend(&body);
+            wire.extend(b"Content-Length: 1\r\n\r\nx");
+            let mut reader = BufReader::with_capacity(1 + random(&mut seed, 32), wire.as_slice());
+            assert_eq!(read_message(&mut reader).unwrap(), Some(body), "{case}");
+            assert_eq!(read_message(&mut reader).unwrap().unwrap(), b"x");
+            assert!(read_message(&mut reader).unwrap().is_none());
+
+            let idx = random(&mut seed, wire.len());
+            wire[idx] ^= 1 << random(&mut seed, 8);
+            // A mutated header can be malformed, or describe a different length.
+            // A successful read must consume exactly its own bytes.
+            let mut cursor = wire.as_slice();
+            if let Ok(Some(decoded)) = read_message(&mut cursor) {
+                let consumed = wire.len() - cursor.len();
+                assert!(consumed >= decoded.len() + 4);
+                let at = consumed - decoded.len();
+                assert_eq!(&wire[at - 4..at], b"\r\n\r\n");
+                assert_eq!(&wire[at..consumed], decoded);
+            }
+        }
+    }
+
+    #[test]
+    fn header_and_body_limits_are_inclusive() {
+        // Stay within the per-line limit, even one byte over the total limit.
+        let first = format!("X: {}\r\n", "x".repeat(8192 - 5));
+        let end = "\r\nContent-Length: 1\r\n\r\n";
+        for extra in 0..=1 {
+            let field = "x".repeat(16 * 1024 - first.len() - 3 - end.len() + extra);
+            let wire = format!("{first}Y: {field}{end}a");
+            let read = read_message(&mut wire.as_bytes());
+            if extra == 0 {
+                assert_eq!(read.unwrap().unwrap(), b"a");
+            } else {
+                assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidData);
+            }
+        }
+        // No need to provide or allocate the 256 MiB body.
+        assert_eq!(
+            read_message(&mut &b"Content-Length: 268435456\r\n\r\n"[..])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn generated_utf16_batches_match_a_character_editor() {
+        // The reference editor edits whole characters and line endings, never bytes.
+        let alphabet = ["a", "🌊", "λ", "𝕀", "\u{301}", "\n", "\r\n", "字"];
+        let pos = |prefix: &[&str]| {
+            let text = prefix.concat();
+            let (line, col) = (
+                text.matches('\n').count(),
+                text.rsplit('\n').next().unwrap().encode_utf16().count(),
+            );
+            (line as u32, col as u32)
+        };
+        let mut seed = 123456;
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        server.handle(open(URI, "."));
+        let mut chars = Vec::new();
+        for version in 2..=1025 {
+            let mut edits = Vec::new();
+            for _ in 0..4 {
+                let from = random(&mut seed, chars.len() + 1);
+                let to = from + random(&mut seed, chars.len() - from + 1);
+                let insert: Vec<_> = (0..random(&mut seed, 10))
+                    .map(|_| alphabet[random(&mut seed, alphabet.len())])
+                    .collect();
+                let mut e = edit(pos(&chars[..from]), pos(&chars[..to]), &insert.concat());
+                e["rangeLength"] = json!(chars[from..to].concat().encode_utf16().count());
+                edits.push(e);
+                chars.splice(from..to, insert);
+            }
+            server.handle(change(URI, version, Value::Array(edits)));
+            // The stub formatter normalizes CRLF and adds a final newline.
+            let result = server.handle(ask(URI, "formatting", version, 0, 0));
+            let expected = chars.concat().replace("\r\n", "\n") + ".\n";
+            assert_eq!(
+                result[0]["result"][0]["newText"], expected,
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_positions_match_a_utf16_walk_across_mixed_newlines() {
+        let mut seed = 99;
+        let alphabet = ["\r", "\n", "\r\n", "a", "λ", "🌊", "\u{301}", "字"];
+        for case in 0..256 {
+            let text: String = (0..128)
+                .map(|_| alphabet[random(&mut seed, alphabet.len())])
+                .collect();
+            let idx = LineIndex::new(&text);
+            let (mut line, mut column) = (0, 0);
+            let mut iter = text.char_indices().peekable();
+            while let Some((at, c)) = iter.next() {
+                for byte in at..at + c.len_utf8() {
+                    assert_eq!(
+                        idx.position(byte),
+                        (line, column),
+                        "case {case} byte {byte}"
+                    );
+                }
+                assert_eq!(idx.offset(line, column), at);
+                if matches!(c, '\r' | '\n') {
+                    if c == '\r' && iter.next_if(|&(_, n)| n == '\n').is_some() {
+                        assert_eq!(idx.position(at + 1), (line, column));
+                    }
+                    assert_eq!(idx.offset(line, u32::MAX), at);
+                    line += 1;
+                    column = 0;
+                } else {
+                    column += c.len_utf16() as u32;
+                }
+            }
+            assert_eq!(idx.position(text.len()), (line, column));
+            assert_eq!(idx.offset(line, column), text.len());
+        }
+    }
+
+    #[test]
+    fn ambiguous_framing_is_fatal_even_when_body_looks_like_a_request() {
+        let mut bytes = b"Content-Length: 0\r\nContent-Length: 4\r\n\r\nnull".to_vec();
+        bytes.extend(frame(&[init()]));
+        let mut out = Vec::new();
+        let err = run(&mut bytes.as_slice(), &mut out, &[&Stub]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_change_cannot_format_the_previous_buffer_over_newer_text() {
+        let (out, _) = session(&[
+            init(),
+            open(URI, "def  "),
+            change(URI, 2, json!([edit((1, 0), (1, 0), "bad")])),
+            ask(URI, "formatting", 1, 0, 0),
+            change(URI, 3, json!([{"text":"use  "}])),
+            ask(URI, "formatting", 2, 0, 0),
+        ]);
+        let get = |id: i32| out.iter().find(|m| m["id"] == id).unwrap();
+        assert_eq!(get(1)["error"]["code"], -32801);
+        assert_eq!(get(2)["result"][0]["newText"], "use\n");
+    }
+
+    #[test]
+    fn unchanged_text_still_advances_the_diagnostic_version() {
+        let (out, _) = session(&[
+            init(),
+            open(URI, "bad"),
+            change(URI, 3, json!([{"text":"bad"}])),
+            change(URI, 2, json!([{"text":"def"}])),
+        ]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2]["params"]["version"], 3);
+        assert_eq!(
+            out[2]["params"]["diagnostics"],
+            out[1]["params"]["diagnostics"]
+        );
+    }
+
+    #[test]
+    fn uri_decoding_accepts_only_hex_pairs() {
+        for path in ["/a%+a.antt", "/a%+0.antt", "/a%💡.antt", "/a%2.antt"] {
+            assert_eq!(crate::server::uri_to_path(&format!("file://{path}")), path);
+        }
+    }
+
+    #[test]
+    fn analysis_starts_at_a_character_boundary_even_after_a_shared_utf8_prefix() {
+        struct Checking;
+        impl FrontEnd for Checking {
+            fn name(&self) -> &str {
+                "checking"
+            }
+            fn handles(&self, _: &str, _: &str) -> bool {
+                true
+            }
+            fn analyze(&self, path: &str, text: &str) -> Box<dyn Analysis> {
+                Stub.analyze(path, text)
+            }
+            fn analyze_near(&self, path: &str, text: &str, at: u32, _: bool) -> Box<dyn Analysis> {
+                assert!(text.is_char_boundary(at as usize));
+                self.analyze(path, text)
+            }
+        }
+        let mut server = Server::new(&[&Checking]);
+        server.handle(init());
+        server.handle(open(URI, "xλ"));
+        let out = server.handle(change(URI, 2, json!([{"text":"xμ bad"}])));
+        assert_eq!(out[0]["params"]["diagnostics"][0]["code"], "Stub");
+    }
+
+    #[test]
+    fn semantic_diagnostic_and_related_ranges_agree_on_utf16_columns() {
+        let (out, _) = session(&[
+            init(),
+            open(URI, "🌊def\r\nλ 🌊bad"),
+            ask(URI, "semanticTokens/full", 1, 0, 0),
+        ]);
+        let d = &out[1]["params"]["diagnostics"][0];
+        assert_eq!(
+            d["range"],
+            json!({"start":{"line":1,"character":4},"end":{"line":1,"character":7}})
+        );
+        assert_eq!(
+            d["relatedInformation"][0]["location"]["range"],
+            json!({"start":{"line":0,"character":2},"end":{"line":0,"character":5}})
+        );
+        let v = TokenKind::Variable.index();
+        assert_eq!(
+            out[2]["result"]["data"],
+            json!([
+                0,
+                2,
+                3,
+                TokenKind::Definition.index(),
+                0,
+                1,
+                0,
+                1,
+                v,
+                0,
+                0,
+                4,
+                3,
+                v,
+                0
+            ])
+        );
+    }
+
+    #[test]
+    fn content_type_accepts_utf8_and_rejects_other_encodings() {
+        for (charset, ok) in [
+            ("utf-8", true),
+            ("UTF8", true),
+            ("\"UTF-8\"", true),
+            ("utf-16", false),
+            ("", false),
+        ] {
+            let bytes = format!(
+                "Content-Type: application/vscode-jsonrpc; Charset = {charset}\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            let result = read_message(&mut bytes.as_bytes());
+            if ok {
+                assert_eq!(result.unwrap().unwrap(), b"{}");
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_io_and_short_writes_preserve_the_wire_bytes() {
+        use std::io::{self, Read, Write};
+        #[derive(Default)]
+        struct Pipe {
+            bytes: Vec<u8>,
+            offset: usize,
+            interrupted: bool,
+            flushed: bool,
+        }
+        impl Pipe {
+            fn interrupt(&mut self) -> io::Result<()> {
+                self.interrupted = !self.interrupted;
+                if self.interrupted {
+                    Err(ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl Read for Pipe {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.interrupt()?;
+                let len = dst.len().min(2);
+                let n = (&self.bytes[self.offset..]).read(&mut dst[..len])?;
+                self.offset += n;
+                Ok(n)
+            }
+        }
+        impl Write for Pipe {
+            fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+                self.interrupt()?;
+                self.bytes.write(&src[..src.len().min(3)])
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = true;
+                Ok(())
+            }
+        }
+        let mut pipe = Pipe::default();
+        let message = json!({"text":"λ🌊"});
+        write_message(&mut pipe, &message).unwrap();
+        assert!(pipe.flushed);
+        assert_eq!(pipe.bytes, frame(std::slice::from_ref(&message)));
+        let mut input = BufReader::new(pipe);
+        let body = read_message(&mut input).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), message);
+        assert!(read_message(&mut input).unwrap().is_none());
+
+        let mut too_short = [0u8; 8];
+        assert_eq!(
+            write_message(&mut too_short.as_mut_slice(), &message)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
+    fn missing_line_spans_clamp_to_the_end() {
+        let idx = LineIndex::new("λ\n");
+        assert_eq!(idx.line_span(usize::MAX), (3, 3));
+    }
+
+    fn refs(uri: &str, column: u32, include: bool) -> Value {
+        let mut request = ask(uri, "references", 77, 0, column);
+        request["params"]["context"] = json!({"includeDeclaration":include});
+        request
+    }
+
+    #[test]
+    fn references_follow_bindings_not_spelling_or_columns() {
+        let other = "file:///tmp/unrelated.antt";
+        let (out, _) = session(&[
+            init(),
+            open(URI, "🌊def use use"),
+            open(other, "🌊def use"),
+            refs(URI, 6, true),
+            refs(URI, 10, false),
+            refs(URI, 1, true),
+            change(URI, 2, json!([{"text":"def def use"}])),
+            refs(URI, 9, true),
+            ask(URI, "references", 78, 0, 9),
+        ]);
+        let caps = &out[0]["result"]["capabilities"];
+        assert_eq!(caps["referencesProvider"], true);
+        assert!(caps["completionProvider"].is_object());
+        assert_eq!(caps["inlayHintProvider"], true);
+        let at = |start: u32| {
+            json!({"uri":URI,"range":{
+        "start":{"line":0,"character":start},"end":{"line":0,"character":start+3}}})
+        };
+        assert_eq!(out[3]["result"], json!([at(2), at(6), at(10)]));
+        assert_eq!(out[4]["result"], json!([at(6), at(10)]));
+        assert_eq!(out[5]["result"], json!([]));
+        assert_eq!(out[7]["result"], json!([]), "ambiguous");
+        assert_eq!(out[8]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn ambiguous_aliases_never_relocate_or_duplicate_local_bindings() {
+        let alias = "file://localhost/tmp/test.antt";
+        let own = "file:///tmp/test.antt";
+        for text in ["bad use", "def use"] {
+            let mut server = Server::new(&[&Stub]);
+            server.handle(init());
+            server.handle(open(own, "def use"));
+            server.handle(open(alias, text));
+            for (uri, include, expected) in [
+                (own, true, 2),
+                (own, false, 1),
+                (alias, true, if text == "def use" { 2 } else { 0 }),
+            ] {
+                let reply = server.handle(refs(uri, 4, include));
+                let hits = reply[0]["result"].as_array().unwrap();
+                assert_eq!(hits.len(), expected, "{text}: {hits:?}");
+                assert!(hits.iter().all(|v| v["uri"] == uri));
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_aliases_do_not_offer_an_imported_declaration_until_closed() {
+        let file = Target::new("aliases");
+        let (target, alias) = (file.uri.as_str(), file.alias.as_str());
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        server.handle(open(URI, &file.importer("far")));
+        server.handle(open(target, "🌊\r\nλdef"));
+        server.handle(open(alias, "🌊\r\nλbad"));
+        let reply = server.handle(refs(URI, 0, true));
+        let hits = reply[0]["result"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["uri"], URI);
+        assert_eq!(
+            server.handle(ask(URI, "definition", 1, 0, 1))[0]["result"],
+            Value::Null
+        );
+        server.handle(close(alias));
+        assert_eq!(
+            server.handle(ask(URI, "definition", 2, 0, 1))[0]["result"][0]["uri"],
+            target
+        );
+        assert_eq!(
+            server.handle(refs(URI, 0, true))[0]["result"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn jumps_do_not_relocate_a_declaration_after_an_unsaved_edit() {
+        let file = Target::new("unsaved");
+        for target in [file.uri.as_str(), file.alias.as_str()] {
+            let (out, _) = session(&[
+                init(),
+                open(URI, &file.importer("far")),
+                open(target, "🌊\r\nλdef"),
+                ask(URI, "definition", 1, 0, 1),
+                change(target, 2, json!([{"text":"🌊\r\nλbad"}])),
+                ask(URI, "definition", 2, 0, 1),
+            ]);
+            let by_id = |id: i32| &out.iter().find(|m| m["id"] == id).unwrap()["result"];
+            assert_eq!(by_id(1)[0]["uri"], target);
+            assert_eq!(
+                by_id(1)[0]["range"]["start"],
+                json!({"line":1,"character":1})
+            );
+            assert_eq!(by_id(2), &Value::Null, "{target} has unsaved edits");
+        }
+    }
+
+    #[test]
+    fn references_share_imports_but_never_relocate_a_dirty_declaration() {
+        let file = Target::new("share");
+        let target = file.alias.as_str();
+        let other = "file:///tmp/A.antt";
+        let (out, _) = session(&[
+            init(),
+            open(URI, &file.importer("far")),
+            open(other, &file.importer("far\nfar")),
+            open(target, "🌊\r\nλdef"),
+            refs(URI, 1, true),
+            change(target, 2, json!([{"text":"🌊\r\nλbad"}])),
+            refs(URI, 1, true),
+            close(target),
+            refs(URI, 1, false),
+            refs(URI, 1, true),
+        ]);
+        // The imported .rt buffer has no front end and publishes no diagnostics.
+        let replies: Vec<_> = out.iter().filter(|msg| msg["id"] == 77).collect();
+        assert_eq!(replies.len(), 4);
+        let locations = replies[0]["result"].as_array().unwrap();
+        assert_eq!(locations.len(), 4);
+        assert_eq!(locations[0]["uri"], other);
+        assert_eq!(locations[1]["range"]["start"]["line"], 1);
+        assert_eq!(locations[2]["uri"], URI);
+        assert_eq!(locations[3]["uri"], target);
+        assert_eq!(
+            locations[3]["range"]["start"],
+            json!({"line":1,"character":1})
+        );
+        assert_eq!(replies[1]["result"], json!([locations[2]]));
+        assert_eq!(replies[2]["result"], json!(locations[..3]));
+        let closed = replies[3]["result"].as_array().unwrap();
+        assert_eq!(closed.len(), 4);
+        assert!(
+            closed
+                .iter()
+                .any(|l| l["uri"] == file.uri && l["range"] == locations[3]["range"])
+        );
+    }
+
+    #[test]
+    fn a_freshly_opened_import_can_already_differ_from_disk() {
+        let file = Target::new("restored");
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        server.handle(open(URI, &file.importer("far")));
+        let jump = || ask(URI, "definition", 1, 0, 1);
+        for text in ["🌊\r\nλbad", "🌊\r\nλdef extra", "🌊\r\nλ"] {
+            server.handle(open(&file.alias, text));
+            assert_eq!(server.handle(jump())[0]["result"], Value::Null, "{text}");
+            let reply = server.handle(refs(URI, 0, true));
+            let hits = reply[0]["result"].as_array().unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["uri"], URI);
+            server.handle(close(&file.alias));
+        }
+        server.handle(open(&file.alias, "🌊\r\nλdef"));
+        assert_eq!(server.handle(jump())[0]["result"][0]["uri"], file.alias);
+        std::fs::write(&file.path, "🌊\r\nλbad").unwrap();
+        assert_eq!(server.handle(jump())[0]["result"], Value::Null);
+    }
+
+    #[test]
+    fn jumps_refresh_imports_before_using_their_offsets() {
+        let file = Target::new("moved");
+        let mut server = Server::new(&[&Stub]).looking_every(std::time::Duration::MAX);
+        server.handle(init());
+        server.handle(open(URI, &file.importer("far")));
+        let jump = || ask(URI, "definition", 1, 0, 1);
+        // Each change moves the declaration while keeping its old span in bounds.
+        // Exercise both the original analysis and the cached answer to the last jump.
+        for (text, column) in [
+            ("🌊\r\nλdef", 1),
+            ("🌊\r\nλbad def", 5),
+            ("🌊\r\nλbad more def", 10),
+        ] {
+            std::fs::write(&file.path, text).unwrap();
+            let response = server.handle(jump());
+            assert_eq!(
+                response[0]["result"][0]["range"]["start"],
+                json!({"line":1,"character":column})
+            );
+        }
+    }
+
+    #[test]
+    fn references_follow_a_retargeted_import() {
+        // The resolver falls back to another file once the first disappears.
+        struct Redirect {
+            first: Target,
+            fallback: Target,
+        }
+        impl FrontEnd for Redirect {
+            fn name(&self) -> &str {
+                "redirect"
+            }
+            fn handles(&self, _: &str, _: &str) -> bool {
+                true
+            }
+            fn analyze(&self, path: &str, text: &str) -> Box<dyn Analysis> {
+                if text != "far" {
+                    return Stub.analyze(path, text);
+                }
+                let target = if std::path::Path::new(&self.first.path).is_file() {
+                    &self.first
+                } else {
+                    &self.fallback
+                };
+                Stub.analyze(path, &target.importer(text))
+            }
+        }
+
+        let front = Redirect {
+            first: Target::new("first"),
+            fallback: Target::new("fallback"),
+        };
+        let fronts: [&dyn FrontEnd; 1] = [&front];
+        let mut server = Server::new(&fronts).looking_every(std::time::Duration::MAX);
+        let target = &front.fallback.uri;
+        std::fs::write(&front.fallback.path, "use def").unwrap();
+        server.handle(init());
+        server.handle(open(URI, "far"));
+        server.handle(open(target, "use def"));
+        let jump = || ask(URI, "definition", 1, 0, 1);
+        assert_eq!(
+            server.handle(jump())[0]["result"][0]["uri"],
+            front.first.uri
+        );
+        std::fs::remove_file(&front.first.path).unwrap();
+        assert_eq!(server.handle(jump())[0]["result"][0]["uri"], *target);
+        let reply = server.handle(refs(target, 1, false));
+        let hits = reply[0]["result"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().any(|hit| hit["uri"] == URI));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn navigation_does_not_follow_a_link_for_an_imported_position() {
+        let file = Target::new("link");
+        let link = format!("{}.link", file.path);
+        std::os::unix::fs::symlink(&file.path, &link).unwrap();
+        let alias = crate::server::path_to_uri(&link);
+        let mut server = Server::new(&[&Stub]);
+        server.handle(init());
+        let other = "file:///tmp/second.antt";
+        for importer in [URI, other] {
+            server.handle(open(importer, &format!("far\nreads {link}")));
+        }
+        for opened in [false, true] {
+            if opened {
+                server.handle(open(&alias, "🌊\r\nλdef"));
+            }
+            let jump = server.handle(ask(URI, "definition", 1, 0, 1));
+            assert_eq!(jump[0]["result"], Value::Null);
+            let reply = server.handle(refs(URI, 0, true));
+            let hits = reply[0]["result"].as_array().unwrap();
+            assert_eq!(hits.len(), if opened { 1 } else { 2 });
+            assert!(hits.iter().any(|hit| hit["uri"] == URI));
+            assert_eq!(hits.iter().any(|hit| hit["uri"] == other), !opened);
+            assert!(!hits.iter().any(|hit| hit["uri"] == alias));
+        }
+        std::fs::remove_file(link).unwrap();
+    }
+
+    #[test]
+    fn builtins_and_host_items_do_not_alias_each_other() {
+        let (out, _) = session(&[
+            init(),
+            open(URI, "given given made maker made"),
+            refs(URI, 0, true),
+            refs(URI, 12, true),
+            refs(URI, 17, true),
+        ]);
+        for (response, columns) in [(2, vec![0, 6]), (3, vec![12, 23]), (4, vec![17])] {
+            let got = out[response]["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["range"]["start"]["character"].as_u64().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(got, columns);
+        }
+    }
+
+    #[test]
+    fn semantic_requests_do_not_use_positions_after_a_rejected_edit() {
+        let (out, _) = session(&[
+            init(),
+            open(URI, "def use"),
+            change(URI, 2, json!([edit((0, 3), (1, 30), "")])),
+            refs(URI, 4, true),
+            ask(URI, "completion", 5, 0, 4),
+            ask(URI, "inlayHint", 6, 0, 0),
+            change(URI, 3, json!([{"text":"def use"}])),
+            refs(URI, 4, true),
+        ]);
+        assert_sync_loss(&out[2..4], Some(2));
+        for response in &out[4..7] {
+            assert_eq!(response["error"]["code"], -32801);
+        }
+        assert_eq!(out[8]["result"].as_array().unwrap().len(), 2);
+    }
+
+    /// A near analysis has only the first use. Whole-file requests must ask for
+    /// the rest once per version. The last token is a hole, never a use.
+    struct Proof(std::cell::Cell<usize>);
+    struct Answer {
+        partial: bool,
+    }
+
+    impl FrontEnd for Proof {
+        fn name(&self) -> &str {
+            "proof"
+        }
+        fn handles(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn analyze(&self, _: &str, _: &str) -> Box<dyn Analysis> {
+            self.0.set(self.0.get() + 1);
+            Box::new(Answer { partial: false })
+        }
+        fn analyze_near(&self, _: &str, _: &str, _: u32, _: bool) -> Box<dyn Analysis> {
+            Box::new(Answer { partial: true })
+        }
+    }
+
+    impl Analysis for Answer {
+        fn is_partial(&self) -> bool {
+            self.partial
+        }
+        fn answers_at(&self, offset: u32) -> bool {
+            !self.partial || offset != 4
+        }
+        fn tokens(&self) -> Vec<Token> {
+            [
+                TokenKind::Binder,
+                TokenKind::Variable,
+                TokenKind::Variable,
+                TokenKind::Hole,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| Token {
+                span: Span::new(2 * i, 2 * i + 2),
+                kind,
+            })
+            .collect()
+        }
+        fn definition(&self, at: u32) -> Vec<DefSite> {
+            if self.answers_at(at) && at < 6 {
+                vec![DefSite::ThisFile(Span::new(0, 2))]
+            } else {
+                vec![]
+            }
+        }
+        fn completions(&self, _: u32) -> Vec<(String, TokenKind)> {
+            vec![
+                ("α".into(), TokenKind::Variable),
+                ("zero".into(), TokenKind::Constructor),
+            ]
+        }
+        fn hover(&self, at: u32) -> Option<Hover> {
+            let mut h = Stub.analyze("", "use").hover(0)?;
+            h.span = self
+                .tokens()
+                .into_iter()
+                .find(|t| t.span.contains(at))?
+                .span;
+            if at >= 6 {
+                h.declared = "given φ\n⊢ ℕ".into();
+                h.context = Some("α : ℕ".into());
+            } else {
+                h.declared = "f : A → A\n```".into();
+                h.instantiated = Some("ℕ → ℕ".into());
+            }
+            Some(h)
+        }
+        fn diagnostics(&self) -> Vec<Diagnostic> {
+            Vec::new()
+        }
+        fn goal_hints(&self, _: Span) -> Vec<(Span, String)> {
+            vec![(Span::new(6, 8), "⊢ ℕ".to_owned())]
+        }
+    }
+
+    #[test]
+    fn whole_file_queries_reuse_full_answers_until_the_next_edit() {
+        let front = Proof(std::cell::Cell::new(0));
+        let fronts: [&dyn FrontEnd; 1] = [&front];
+        let mut server = Server::new(&fronts);
+        server.handle(init());
+        server.handle(open(URI, "ααα?h"));
+        for (i, version) in [1, 1, 2].into_iter().enumerate() {
+            if i == 2 {
+                server.handle(change(URI, 2, json!([{"text":"ααα?g"}])));
+            }
+            let result = &server.handle(refs(URI, 0, false))[0]["result"];
+            assert_eq!(result.as_array().unwrap().len(), 2);
+            assert_eq!(front.0.get(), version);
+        }
+    }
+
+    #[test]
+    fn inlay_ranges_and_edits_clamp_past_eol_and_reject_split_surrogates() {
+        let front = Proof(std::cell::Cell::new(0));
+        let fronts: [&dyn FrontEnd; 1] = [&front];
+        let mut server = Server::new(&fronts);
+        server.handle(init());
+        server.handle(open(URI, "🌊α?h"));
+        let hints = |start| {
+            let mut request = ask(URI, "inlayHint", 1, 0, 0);
+            request["params"]["range"] = json!({
+                "start":{"line":0,"character":start},"end":{"line":0,"character":99}
+            });
+            request
+        };
+        let reply = server.handle(hints(3));
+        assert_eq!(
+            reply[0]["result"][0]["position"],
+            json!({"line":0,"character":5})
+        );
+        assert_eq!(
+            server.handle(hints(1))[0]["error"]["code"],
+            -32602,
+            "split surrogate"
+        );
+        let reply = server.handle(change(URI, 2, json!([edit((0, 3), (0, 99), "")])));
+        assert_eq!(reply[0]["params"]["version"], 2);
+        assert!(server.handle(hints(3))[0]["result"].is_array());
+        server.handle(change(URI, 3, json!([edit((0, 1), (0, 2), "")])));
+        assert_eq!(server.handle(hints(3))[0]["error"]["code"], -32801);
+    }
+
+    #[test]
+    fn hover_completion_and_goal_inlays_share_the_same_positions() {
+        let front = Proof(std::cell::Cell::new(0));
+        let fronts: [&dyn FrontEnd; 1] = [&front];
+        for format in ["markdown", "plaintext"] {
+            let mut server = Server::new(&fronts);
+            let mut start = init();
+            start["params"]["capabilities"] =
+                json!({"textDocument":{"hover":{"contentFormat":[format]}}});
+            server.handle(start);
+            server.handle(open(URI, "ααα?h"));
+            let hover = &server.handle(ask(URI, "hover", 1, 0, 1))[0]["result"]["contents"];
+            assert_eq!(hover["kind"], format);
+            let text = hover["value"].as_str().unwrap();
+            assert!(text.contains("f : A → A") && text.contains("ℕ → ℕ"));
+            assert_eq!(text.starts_with("````antt"), format == "markdown");
+            let items = &server.handle(ask(URI, "completion", 2, 0, 4))[0]["result"];
+            assert_eq!(items[0]["label"], "α");
+            assert_eq!(items[1]["kind"], 4);
+            assert!(items[0]["sortText"].as_str() < items[1]["sortText"].as_str());
+            let goal = &server.handle(ask(URI, "hover", 3, 0, 4))[0]["result"]["contents"];
+            let text = goal["value"].as_str().unwrap();
+            assert!(text.contains("α : ℕ") && text.contains("given φ\n⊢ ℕ"));
+            let hints = |start, end| {
+                let mut ask = ask(URI, "inlayHint", 4, 0, 0);
+                ask["params"]["range"] =
+                    json!({"start":{"line":0,"character":start},"end":{"line":0,"character":end}});
+                ask
+            };
+            let hint = &server.handle(hints(3, 5))[0]["result"][0];
+            assert_eq!(hint["position"], json!({"line":0,"character":5}));
+            assert_eq!(hint["label"], "⊢ ℕ");
+            assert_eq!(&hint["tooltip"], goal);
+            assert_eq!(server.handle(hints(0, 3))[0]["result"], json!([]));
+            assert_eq!(server.handle(hints(4, 3))[0]["error"]["code"], -32602);
+        }
     }
 }

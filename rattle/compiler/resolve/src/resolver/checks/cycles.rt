@@ -24,6 +24,8 @@ enum Part<'a> {
     Type(Type<'a>),
     /// A trait's path, which likewise names no constant, though its arguments may.
     Trait(Path<'a>),
+    /// The block of a `let .. else`. The walk holds how deep they nest, not the call stack.
+    Block(Block<'a>),
 }
 
 /// The constants that a constant's value names, outside its closures.
@@ -53,6 +55,11 @@ pub(crate) fn named_constants<'a>(
             Part::Trait(path) => {
                 let mut children = SmallVec::new();
                 push_path(path, &mut children);
+                walk.enter(children.as_slice());
+            }
+            Part::Block(block) => {
+                let mut children = SmallVec::new();
+                push_block(block, &mut children);
                 walk.enter(children.as_slice());
             }
         }
@@ -244,7 +251,7 @@ fn push_block<'a>(block: Block<'a>, inner: &mut Inner<'a>) {
                 push_optional_type(ty, inner);
                 push_optional(value, inner);
                 if let Some(diverging) = otherwise {
-                    push_block(diverging, inner);
+                    inner.push(Part::Block(diverging));
                 }
             }
             StatementKind::Item(_) => {}

@@ -421,8 +421,8 @@ It is a crate of its own, `aead/`, with two modules, `ct` and `aead`. It uses th
 | `ct::eq(a, b)` | `true` exactly when `a` and `b` are the same list |
 | `poly1305_key(key, nonce)` | The first 32 bytes of `specs.block key 0 nonce` |
 | `tag(key, nonce, aad, ciphertext)` (private) | `specs.mac key nonce aad ciphertext`: Poly1305 of the string of 2.8 under the one-time key, for any lengths |
-| `seal_in_place(key, nonce, aad, buf)` | Above 2^38 − 64 bytes, an error and `buf` as it was. Otherwise `Ok`, and `buf` is `specs.sealed key nonce aad buf.old`: the ciphertext and then the tag |
-| `seal(key, nonce, aad, plaintext)` | The same, as a new vector |
+| `seal_in_place(key, nonce, aad, buf)` | Above 2^38 − 64 bytes, `TooLong` and `buf` as it was. Otherwise `Ok`, and `buf` is `specs.sealed key nonce aad buf.old`: the ciphertext and then the tag |
+| `seal(key, nonce, aad, plaintext)` | Above 2^38 − 64 bytes, `TooLong`. Otherwise the ciphertext and tag in a new vector |
 | `open_in_place(key, nonce, aad, buf)` | Fewer than 16 bytes, or a text above the limit, or a tag that is not `specs.mac` of the ciphertext: an error and `buf` as it was. Otherwise `Ok`, and `buf` is the plaintext, `specs.crypt` of the ciphertext |
 | `open(key, nonce, aad, sealed)` | The same, as a new vector |
 

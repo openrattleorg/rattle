@@ -17,11 +17,18 @@ const read = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, name), "u
 
 // An event of the editor: `on` adds a listener, `fire` calls each.
 function event() {
-    const listeners = [];
-    return {on: (listener) => (listeners.push(listener), {dispose() {}}), fire: (what) => listeners.map((it) => it(what))};
+    const listeners = new Set();
+    return {
+        on(listener) {
+            listeners.add(listener);
+            return {dispose: () => listeners.delete(listener)};
+        },
+        fire: (what) => [...listeners].map((it) => it(what)),
+    };
 }
 
 async function session(port) {
+    assert(read("package.json").activationEvents.includes("workspaceContains:**/*.rt"));
     const seen = {errors: [], problems: new Map(), log: "", providers: {}, commands: {}};
     const events = Object.fromEntries(["ChangeConfiguration", "ChangeWorkspaceFolders", "GrantWorkspaceTrust",
         "OpenTextDocument", "ChangeTextDocument", "SaveTextDocument", "CloseTextDocument"].map((name) => [name, event()]));
@@ -47,6 +54,10 @@ async function session(port) {
                 clear: () => seen.problems.clear(),
             }),
             registerDocumentSymbolProvider: record("symbols"),
+            registerWorkspaceSymbolProvider(provider) {
+                seen.providers.workspace = provider;
+                return {dispose() {}};
+            },
             registerHoverProvider: record("hover"),
             registerDefinitionProvider: record("definition"),
             registerReferenceProvider: record("references"),
@@ -74,6 +85,7 @@ async function session(port) {
         Range: plain("line", "character", "endLine", "endCharacter"),
         Location: plain("uri", "range"),
         DocumentSymbol: plain("name", "detail", "kind", "range", "selectionRange"),
+        SymbolInformation: plain("name", "kind", "containerName", "location"),
         Hover: plain("contents"),
         MarkdownString: plain("value"),
         CompletionItem: plain("label", "kind"),
@@ -120,6 +132,9 @@ async function session(port) {
     assert.equal(await hover(), null);
     assert.equal(await prepareRename(), null);
     assert.equal(await rename("run"), null);
+    const token = {isCancellationRequested: false, onCancellationRequested: event().on};
+    const search = (query) => seen.providers.workspace.provideWorkspaceSymbols(query, token);
+    assert.equal(await search("go"), null);
     // The program is not started in a workspace that is not trusted.
     fs.writeFileSync("bridge", `#!/usr/bin/env node
         const it = require("node:net").connect(${port}, "127.0.0.1");
@@ -188,8 +203,34 @@ async function session(port) {
     assert.deepEqual(outline.map(tree), [["P", 22, [["x", 7, []]]], ["impl P", 18, [["f", 5, []]]]]);
     assert.deepEqual(Object.values(outline[0].range), [0, 0, 0, 18]);
     assert.deepEqual(Object.values(outline[0].selectionRange), [0, 7, 0, 8]);
+    const [method] = await search("F");
+    assert.deepEqual([method.name, method.kind, method.containerName], ["f", 5, "impl P"]);
+    assert.deepEqual(plainly(method.location), {...place, range: [1, 12, 1, 13]});
+    const [onDisk] = await search("g");
+    assert.equal(onDisk.name, "g");
+    assert.deepEqual(plainly(onDisk.location), {uri: pathToFileURL(more).href, range: [0, 3, 0, 4]});
+    // The result may already be on the way when the editor cancels.
+    const pending = search("g");
+    token.isCancellationRequested = true;
+    assert.equal(await pending, null);
+    token.isCancellationRequested = false;
+    // Forward cancellation with the request's id, and stop listening once it ends.
+    const {Client} = require("./client.js");
+    const send = Client.prototype.send, sent = [], cancel = event();
+    Client.prototype.send = function(message) {
+        sent.push(message);
+        send.call(this, message);
+    };
+    const request = seen.providers.workspace.provideWorkspaceSymbols("g", {onCancellationRequested: cancel.on});
+    cancel.fire();
+    assert.deepEqual(sent[1], {method: "$/cancelRequest", params: {id: sent[0].id}});
+    await request;
+    cancel.fire();
+    assert.equal(sent.length, 2);
+    Client.prototype.send = send;
     type("");
     assert.deepEqual(await symbols(), []);
+    assert.deepEqual(await search("F"), []);
 
     // A restart gives the new server the text in the editor, not the one on the disk.
     type("\n\nfn new() { new(); }");
@@ -209,6 +250,54 @@ async function session(port) {
     await seen.commands["rattle-lsp.restart"]();
     assert.match(seen.errors[1], /must be a text/);
     await extension.deactivate();
+
+    // A program that never answers is not waited for: a new setting takes
+    // effect, and so does closing the editor.
+    // Read but never reply. EOF ends the program even when the test itself fails.
+    fs.writeFileSync("silent", `#!/usr/bin/env node
+        process.stdin.once("data", () => process.stderr.write("waiting for initialize\\n"));
+        process.stdin.resume();`, {mode: 0o700});
+    Object.assign(user, {path: path.resolve("silent"), check: []});
+    const within = (promise, what) => Promise.race([promise, new Promise((_, no) => setTimeout(no, 5000, new Error(what)).unref())]);
+    // Closing before the queued start gets a turn must not leave it waiting for initialize.
+    const queued = seen.commands["rattle-lsp.restart"]();
+    await within(Promise.all([queued, extension.deactivate()]), "closing the editor started a queued server");
+
+    const started = (n) => until(() => seen.log.split("waiting for initialize").length === n + 1, "a server waiting for initialize");
+    const silent = seen.commands["rattle-lsp.restart"]();
+    await started(1);
+    user.path = "";
+    await within(seen.commands["rattle-lsp.restart"](), "a restart waited for a program that never answers");
+    await within(silent, "the start of the program that never answers did not end");
+    // The first time it was said was at the start of this session.
+    assert.equal(seen.log.split("rattle-lsp.path is empty").length, 3);
+    Object.assign(user, {path: path.resolve("silent")});
+    const again = seen.commands["rattle-lsp.restart"]();
+    await started(2);
+    await within(extension.deactivate(), "closing the editor waited for a program that never answers");
+    await within(again, "the start of the program that never answers did not end");
+    assert.equal(seen.errors.length, 2);
+
+    // Neither why a server stopped nor what one says makes a link in a message. This is the
+    // pattern by which VS Code finds one (src/vs/base/common/linkedText.ts).
+    const LINK = /\[([^\]]+)\]\(((?:https?:\/\/|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)/i;
+    user.path = "/no/such/[Run](command:y)";
+    await seen.commands["rattle-lsp.restart"]();
+    await until(() => seen.errors.length === 3, "a message");
+    assert.match(seen.errors[2], /stopped: .*command:y/);
+    assert.doesNotMatch(seen.errors[2], LINK);
+    fs.writeFileSync("loud", `#!/usr/bin/env node
+        const said = JSON.stringify({jsonrpc: "2.0", method: "window/showMessage",
+            params: {type: 1, message: "[Run](command:y) [See](https://e.example)"}});
+        process.stdout.write("Content-Length: " + Buffer.byteLength(said) + String.fromCharCode(13, 10, 13, 10) + said);
+        setInterval(() => {}, 1000);`, {mode: 0o700});
+    user.path = path.resolve("loud");
+    const loud = seen.commands["rattle-lsp.restart"]();
+    await until(() => seen.errors.length === 4, "what the server says");
+    assert.match(seen.errors[3], /^Rattle: .*command:y/);
+    assert.doesNotMatch(seen.errors[3], LINK);
+    await extension.deactivate();
+    await loud;
 }
 
 // The scopes that a TextMate grammar gives each part of a text, innermost last.

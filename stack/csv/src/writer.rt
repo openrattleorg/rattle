@@ -48,7 +48,7 @@ impl Writer {
     /// written `""` so that no reader takes the line for a blank one.
     pub fn record(&self, fields: &[&str]) -> String {
         assert!(!fields.is_empty(), "a record has at least one field");
-        let mut out = String::new();
+        let mut out = String::with_capacity(fields.iter().map(|f| f.len() + 1).sum::<usize>() + 2);
         for (i, field) in fields.iter().enumerate() {
             if i > 0 {
                 out.push(self.delimiter as char);
@@ -70,18 +70,17 @@ impl Writer {
         } else {
             field
         };
-        let delimiter = self.delimiter as char;
         // A leading U+FEFF unquoted at the start of a file would be read as
         // a byte order mark and dropped.
-        let needs_quotes = field.starts_with('\u{feff}') ||
-            field.contains(delimiter) || field.contains('"') || field.contains('\r') || field.contains('\n');
+        let needs_quotes = field.starts_with('\u{feff}')
+            || field.bytes().any(|b| b == self.delimiter || matches!(b, b'"' | b'\r' | b'\n'));
         if needs_quotes {
             out.push('"');
-            for c in field.chars() {
-                if c == '"' {
-                    out.push('"');
+            for (i, part) in field.split('"').enumerate() {
+                if i > 0 {
+                    out.push_str("\"\"");
                 }
-                out.push(c);
+                out.push_str(part);
             }
             out.push('"');
         } else {

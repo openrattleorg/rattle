@@ -12,6 +12,7 @@ mod tests {
     use crate::cookie::Cookies;
     use crate::signed::{self, Keys, Policy};
     use crate::store::{Error, Memory, Session, Store, DEFAULT_MAX, ID_BYTES};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     const NOW: u64 = 1_000_000;
@@ -96,6 +97,36 @@ mod tests {
         let c = store.create_with("u3", &random(3), NOW + 11, 10).unwrap();
         assert!(store.get(&c, NOW + 11).is_some());
         assert_eq!(store.get(&a, NOW + 11), None);
+    }
+
+    #[test]
+    fn a_new_session_drops_the_expired_ones_and_no_other() {
+        // The store beside a plain map that is looked through whole for each new session.
+        let store = memory();
+        let mut plain: BTreeMap<String, u64> = BTreeMap::new();
+        let mut now = NOW;
+        for step in 0..=255u8 {
+            let n = u64::from(step);
+            now += [0, 0, 1, 0, 3, 0, 0, 9][step as usize % 8];
+            let some = plain.keys().nth(step as usize % 5).cloned();
+            match (step % 3, some) {
+                (0, Some(id)) => assert_eq!(store.delete(&id), plain.remove(&id).is_some()),
+                (1, Some(id)) => {
+                    let live = plain[&id] >= now;
+                    assert_eq!(store.renew(&id, now, 12), live, "step {step}");
+                    if live { plain.insert(id.clone(), plain[&id].max(now + 12)) } else { plain.remove(&id) };
+                }
+                _ => {}
+            }
+            plain.retain(|_, expires| now <= *expires);
+            let ttl = n * 7 % 20;
+            match store.create_with("ada", &random(step), now, ttl) {
+                Ok(id) => assert_eq!(plain.insert(id, now + ttl), None),
+                Err(why) => assert_eq!((why, plain.len()), (Error::Full, 10), "step {step}"),
+            }
+            assert_eq!(store.len(), plain.len(), "step {step}");
+            assert!(plain.iter().all(|(id, expires)| store.get(id, now).is_some_and(|it| it.expires == *expires)), "step {step}");
+        }
     }
 
     #[test]

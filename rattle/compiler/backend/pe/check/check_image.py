@@ -1,44 +1,15 @@
 #!/usr/bin/env python3
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""check_image.py FILE.exe: an independent reader of the image that pe writes. It uses only `struct`, and the
+"""check_image.py FILE.exe: an independent reader of the image that pe writes. It uses only Python's own modules, and the
 PE specification (learn.microsoft.com, "PE Format"). It exits with 1 and says which rule fails."""
-import struct, sys
+import hashlib, struct, sys
 
 def fail(rule):
     print("FAIL:", rule); sys.exit(1)
 
 def check(rule, ok):
     if not ok: fail(rule)
-
-M64 = (1 << 64) - 1
-MULTIPLIER = 0x9E3779B97F4A7C15
-
-def folded(a, b):
-    product = (a & M64) * (b & M64)
-    return (product & M64) ^ (product >> 64)
-
-def fold_hash(words, data):
-    """The hash of Rattle's `FoldHasher` (library/core/src/hash/fold.rt), written again here: fixed seed, `write_u64`
-    for each of `words`, then `write(data)`. Only what the build id uses."""
-    def read(end, n):
-        return int.from_bytes(data[end - n:end], "little")
-    state = 0x243F6A8885A308D3
-    for w in words:
-        state = folded(state ^ w, MULTIPLIER ^ (8 << 1))
-    n = len(data)
-    if n <= 8:
-        if n >= 4: short = read(4, 4) | read(n, 4) << (8 * (n - 4))
-        elif n > 0: short = data[0] | data[n >> 1] << 8 | data[n - 1] << 16
-        else: short = 0
-        return folded(state ^ short, MULTIPLIER ^ (n << 1))
-    state = (state + n) & M64
-    at = 0
-    while n - at > 16:
-        at += 16
-        state = folded(read(at - 8, 8) ^ state, read(at, 8) ^ MULTIPLIER)
-    first = 8 if n < 16 else n - 8
-    return folded(read(first, 8) ^ state, read(n, 8) ^ MULTIPLIER)
 
 def main(path):
     d = open(path, "rb").read()
@@ -50,6 +21,7 @@ def main(path):
     check("signature at e_lfanew", d[pe:pe+4] == b"PE\0\0")
     c = pe + 4
     machine, nsec, stamp, symptr, nsym, optsize, chars = struct.unpack_from("<HHIIIHH", d, c)
+    check("at most 96 sections, as the loader takes", nsec <= 96)
     check("machine is AMD64", machine == 0x8664)
     check("time stamp is 0 (reproducible)", stamp == 0)
     check("no symbol table", symptr == 0 and nsym == 0)
@@ -103,8 +75,15 @@ def main(path):
     text = by[".text"]
     check("entry point is in .text and executable", text[2] <= entry < text[2] + text[1] and text[5] & 0x20000000)
     check("BaseOfCode is .text", code_base == text[2])
-    # Imports.
+    # Imports. Many entries may name the same bytes. Each use of a name is counted, so that the work, and what is printed
+    # at the end, are bounded by the file's size, not by what it names.
     imports = {}
+    seen = [0, 0, 0]   # descriptors, thunks, bytes of names
+    def text(at):
+        end = d.find(b"\0", at, at + len(d) - seen[2] + 1)
+        check("names end, and together are no longer than the file", end >= 0)
+        seen[2] += end - at
+        return d[at:end].decode()
     ioff, isz = dirs[1]
     check("import directory present", ioff != 0)
     p = rva_to_off(ioff); iat_lo, iat_hi = 1 << 62, 0
@@ -112,17 +91,21 @@ def main(path):
         lookup, stamp_, chain, name_rva, iat = struct.unpack_from("<IIIII", d, p)
         if lookup == 0 and name_rva == 0 and iat == 0 and stamp_ == 0 and chain == 0: break
         check("import directory entry has zero stamp and chain", stamp_ == 0 and chain == 0)
-        dll = d[rva_to_off(name_rva):].split(b"\0")[0].decode()
+        seen[0] += 1
+        check("import descriptors stay inside the directory", 20*(seen[0]+1) <= isz)
+        dll = text(rva_to_off(name_rva))
         funcs = []
         q, r = rva_to_off(lookup), rva_to_off(iat)
         while True:
             e, f = u64(q), u64(r)
             check("IAT starts equal to the lookup table", e == f)
             if e == 0: break
+            seen[1] += 1
+            check("the file has room for every import (8 bytes in each table)", 16*seen[1] <= len(d))
             check("imports by name (bit 63 clear)", e >> 63 == 0)
             h = rva_to_off(e)
             check("hint/name entries are 2-aligned", e % 2 == 0)
-            funcs.append((d[h+2:].split(b"\0")[0].decode(), iat + 8*len(funcs)))
+            funcs.append((text(h+2), iat + 8*len(funcs)))
             q += 8; r += 8
         iat_lo, iat_hi = min(iat_lo, iat), max(iat_hi, iat + 8*(len(funcs)+1))
         imports[dll] = funcs
@@ -163,20 +146,21 @@ def main(path):
     hash_ = d[dptr + 4:dptr + 36]
     check("build id is not all zero", any(hash_))
     zeroed = d[:dptr + 4] + bytes(32) + d[dptr + 36:]
-    want = b"".join(struct.pack("<Q", fold_hash([w], zeroed)) for w in range(4))
-    check("build id is the hash of the file with its own bytes zero", hash_ == want)
+    want = hashlib.sha256(zeroed).digest()
+    check("build id is the SHA-256 of the file with its own bytes zero", hash_ == want)
     # Every relocated place holds an address inside the image.
     for pl in places:
         v = u64(rva_to_off(pl))
         check(f"place {pl:#x} holds an address inside the image", base <= v < base + size_image)
     # A heuristic for a missing relocation: an 8-aligned number in a data section that points into the image has to
     # be a relocated place, or it would be wrong when the image is not at its preferred address.
+    relocated = set(places)
     for (name, vsize, va, rawsize, rawptr, flags) in secs:
         if flags & 0x20 or name in (".idata", ".reloc") or not rawsize: continue
         for k in range(0, min(vsize, rawsize) - 7, 8):
             v = u64(rawptr + k)
             if base <= v < base + size_image:
-                check(f"{name}+{k:#x} holds an address in the image but is not in .reloc", va + k in places)
+                check(f"{name}+{k:#x} holds an address in the image but is not in .reloc", va + k in relocated)
     print("OK", path, "build id", hash_.hex(), "sections", [s[0] for s in secs],
           "imports", {k: [f for f, _ in v] for k, v in imports.items()}, "places", [hex(x) for x in places])
 

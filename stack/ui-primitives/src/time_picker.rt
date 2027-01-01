@@ -489,22 +489,29 @@ impl TimePicker {
         self.typed_minute()
     }
 
+    /// Read a second from 0 to 59, or return `None` for blank or invalid text.
     fn second_value(&self) -> Option<u8> {
         self.typed_second()
     }
 
+    /// Read the hour in 24-hour form, using `fallback` if the text is blank or invalid.
     fn hour_or(&self, fallback: u8) -> u8 {
         self.hour_value().unwrap_or(fallback)
     }
 
+    /// Read the minute, using `fallback` if the text is blank or invalid.
     fn minute_or(&self, fallback: u8) -> u8 {
         self.minute_value().unwrap_or(fallback)
     }
 
+    /// Read the second or use `fallback` for blank or invalid text.
+    /// When seconds are hidden, return zero instead.
     fn second_or(&self, fallback: u8) -> u8 {
         if self.seconds { self.second_value().unwrap_or(fallback) } else { 0 }
     }
 
+    /// Clamp a parsed hour to the clock's range. In 12-hour mode, use the
+    /// current AM/PM setting to return the hour on a 24-hour clock.
     fn hour_24_from_parsed(&self, hour: u8) -> u8 {
         match self.clock {
             Clock::TwentyFour => hour.min(23),
@@ -519,6 +526,8 @@ impl TimePicker {
         }
     }
 
+    /// Keep the time within the inclusive limits. If seconds are hidden,
+    /// compare both the time and its limits at minute precision.
     fn clamp(&self, time: Time) -> Time {
         let t = self.without_seconds(time);
         let min = self.without_seconds(self.min);
@@ -530,10 +539,13 @@ impl TimePicker {
         if self.seconds { clamped } else { Time::new(clamped.hour, clamped.minute, 0) }
     }
 
+    /// Keep the time as given when seconds are shown, or clear its seconds otherwise.
     fn without_seconds(&self, time: Time) -> Time {
         if self.seconds { time } else { Time::new(time.hour, time.minute, 0) }
     }
 
+    /// Bring the time within the limits and update the displayed parts and AM/PM.
+    /// The seconds field is updated only when it is shown.
     fn apply_time(&mut self, time: Time) {
         let time = self.clamp(time);
         self.meridiem = Meridiem::from_hour(time.hour);
@@ -564,10 +576,13 @@ impl TimePicker {
         root.build()
     }
 
+    /// Show a separator between fields without exposing it to assistive technology.
     fn separator(&self, text: &str) -> Result<Element, BuildError> {
         Part::new("span", "separator").attr("aria-hidden", "true").text(text).build()
     }
 
+    /// Build the named spin button for one part. AM/PM uses the caller's words.
+    /// Blank or invalid numeric text leaves `aria-valuenow` unset.
     fn segment_view(&self, segment: Segment, name: &str, words: &Words<'_>) -> Result<Element, BuildError> {
         let id = self.segment_id(segment);
         let (min, max, now, text, label) = match segment {
@@ -628,6 +643,7 @@ impl TimePicker {
         node.build()
     }
 
+    /// The spin button's ID: the picker ID, a hyphen, and the segment name.
     fn segment_id(&self, segment: Segment) -> String {
         let suffix = match segment {
             Segment::Hour => "hour",
@@ -638,6 +654,7 @@ impl TimePicker {
         format!("{}-{suffix}", self.id)
     }
 
+    /// The fixed `data-part` name for styling, not the localized label.
     fn part_name(&self, segment: Segment) -> &'static str {
         match segment {
             Segment::Hour => "hour",
@@ -648,10 +665,12 @@ impl TimePicker {
     }
 }
 
+/// Cap the hour at 23 and the minute and second at 59 without carrying.
 fn clamp_time(time: Time) -> Time {
     Time::new(time.hour, time.minute, time.second)
 }
 
+/// Read nonempty ASCII digits as 0 to 255; return `None` otherwise.
 fn parse_u8(text: &str) -> Option<u8> {
     if text.is_empty() {
         return None;
@@ -663,6 +682,7 @@ fn parse_u8(text: &str) -> Option<u8> {
     if n > 255 { None } else { Some(n as u8) }
 }
 
+/// Format the decimal value, adding a leading zero to single digits.
 fn two(value: u8) -> String {
     if value < 10 {
         format!("0{value}")

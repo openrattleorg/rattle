@@ -100,12 +100,14 @@ impl Plane {
 fn across(values: impl Iterator<Item = u32>, out: &mut [u8], shift: u32, bias: [u32; 2]) {
     let values: Vec<u32> = values.collect();
     let last = values.len() - 1;
-    for (i, &this) in values.iter().enumerate() {
-        let before = values[i.saturating_sub(1)];
-        let after = values[(i + 1).min(last)];
-        out[2 * i] = ((3 * this + before + bias[0]) >> shift) as u8;
-        out[2 * i + 1] = ((3 * this + after + bias[1]) >> shift) as u8;
+    let pair = |before: u32, this: u32, after: u32| {
+        [((3 * this + before + bias[0]) >> shift) as u8, ((3 * this + after + bias[1]) >> shift) as u8]
+    };
+    for (two, near) in out[2..].chunks_exact_mut(2).zip(values.windows(3)) {
+        two.copy_from_slice(&pair(near[0], near[1], near[2]));
     }
+    out[..2].copy_from_slice(&pair(values[0], values[0], values[1.min(last)]));
+    out[2 * last..2 * last + 2].copy_from_slice(&pair(values[last.saturating_sub(1)], values[last], values[last]));
 }
 
 /// The RGBA pixels of a `width` × `height` picture from its planes: one
@@ -118,14 +120,20 @@ pub(super) fn to_rgba(planes: &[Plane], width: usize, height: usize, rgb: bool) 
         for ((plane, &method), row) in planes.iter().zip(&methods).zip(rows.iter_mut()) {
             plane.upsample_row(method, y, row);
         }
-        for (x, px) in line.chunks_exact_mut(4).enumerate() {
-            let [r, g, b] = match rows.as_slice() {
-                [grey] => [grey[x]; 3],
-                [a, b, c] if rgb => [a[x], b[x], c[x]],
-                [a, b, c] => ycc_to_rgb(a[x], b[x], c[x]),
-                _ => [0; 3],
-            };
-            px.copy_from_slice(&[r, g, b, 255]);
+        let line = line.chunks_exact_mut(4);
+        match rows.as_slice() {
+            [grey] => {
+                for (px, &v) in line.zip(grey) {
+                    px.copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+            [a, b, c] => {
+                for (((px, &a), &b), &c) in line.zip(a).zip(b).zip(c) {
+                    let [r, g, b] = if rgb { [a, b, c] } else { ycc_to_rgb(a, b, c) };
+                    px.copy_from_slice(&[r, g, b, 255]);
+                }
+            }
+            _ => {}
         }
     }
     pixels

@@ -1,0 +1,374 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Reads the `.exe` files that our linker writes, and refuses all others. The numbers and the names
+-- in quotes are those of Microsoft's "PE Format" page. Every field that could make the loader do
+-- something that the model does not describe has to hold the one value that is expected.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from WinLoad.Bytes use File, every, roundUp, uint
+from WinLoad.Image use Image, Section, Slot, inTable, mayExecute, mayWrite, sectionAt, sectionByte
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Reason : Type 0 where
+  tooShort : Reason
+  -- A header field has a value that our linker never writes.
+  header : Reason
+  sectionCount : Reason
+  -- A section may be written and executed.
+  writableCode : Reason
+  -- The flags are none of the three kinds that our linker writes.
+  sectionFlags : Reason
+  sectionSize : Reason
+  beyondFile : Reason
+  -- A section starts below or above the end of the one before it.
+  sectionPlace : Reason
+  -- The sections do not lie one after the other in the file.
+  filePlace : Reason
+  imageSize : Reason
+  entryPoint : Reason
+  stackSize : Reason
+  -- A data directory that is not one of the four expected.
+  directory : Reason
+  tableAlignment : Reason
+  -- The tables are not in one section without code, or not in the order that our linker writes.
+  tablePlace : Reason
+  relocations : Reason
+  buildId : Reason
+  imports : Reason
+  noImportName : Reason
+
+pub data Result (A : Type 0) : Type 0 where
+  accepted : A → Result A
+  refused : Reason → Result A
+
+unfoldable pub demand : {A : Type 0} → Bool → Reason → Result A → Result A
+demand true _ next = next
+demand false why _ = refused why
+
+unfoldable pub andThen : {A B : Type 0} → Result A → (A → Result B) → Result B
+andThen (accepted x) next = next x
+andThen (refused why) _ = refused why
+
+-- A condition, and the reason to give if it does not hold.
+pub record Check : Type 0 where
+  pub why : Reason
+  pub holds : Bool
+
+unfoldable pub check : Reason → Bool → Check
+check why holds = record { why = why; holds = holds }
+
+-- The first condition that does not hold decides.
+unfoldable pub demandAll : {A : Type 0} → List Check → Result A → Result A
+demandAll [] next = next
+demandAll (c ∷ rest) next = demand c.holds c.why (demandAll rest next)
+
+-- ## Headers
+
+-- `width` bytes at `at` hold `value`.
+pub record Field : Type 0 where
+  pub at : ℕ
+  pub width : ℕ
+  pub value : ℕ
+
+unfoldable pub field : (at width value : ℕ) → Field
+field at width value = record { at = at; width = width; value = value }
+
+-- The fields with one value. The PE signature is at 0x80, so the COFF header is at 132, the
+-- optional header at 152, its data directories at 264, and the section table at 392.
+unfoldable pub fixed : List Field
+fixed =
+    field 0 2 0x5A4D  -- "MZ"
+    ∷ field 60 4 128  -- where the PE signature is
+    ∷ field 128 4 0x4550  -- "PE\0\0"
+    ∷ field 132 2 0x8664  -- Machine: AMD64
+    ∷ field 148 2 240  -- SizeOfOptionalHeader
+    ∷ field 150 2 0x22  -- EXECUTABLE_IMAGE, LARGE_ADDRESS_AWARE; not RELOCS_STRIPPED
+    ∷ field 152 2 0x20B  -- PE32+
+    ∷ field 176 8 0x140000000  -- ImageBase
+    ∷ field 184 4 4096  -- SectionAlignment
+    ∷ field 188 4 4096  -- FileAlignment
+    ∷ field 192 4 6  -- operating system 6.0
+    ∷ field 200 4 6  -- subsystem 6.0
+    ∷ field 204 4 0  -- Win32VersionValue
+    ∷ field 212 4 4096  -- SizeOfHeaders
+    ∷ field 220 2 3  -- Subsystem: console
+    ∷ field 222 2 0x160  -- HIGH_ENTROPY_VA, DYNAMIC_BASE, NX_COMPAT
+    ∷ field 256 4 0  -- LoaderFlags
+    ∷ field 260 4 16  -- NumberOfRvaAndSizes
+    ∷ []
+
+unfoldable pub fieldHolds : File → Field → Bool
+fieldHolds file f = eqb (uint file.byte f.width f.at) f.value
+
+-- "Optional Header Data Directories": address and size of number `i`.
+unfoldable pub directoryAt : File → ℕ → ℕ
+directoryAt file i = uint file.byte 4 (264 + 8 * i)
+
+unfoldable pub directorySize : File → ℕ → ℕ
+directorySize file i = uint file.byte 4 (268 + 8 * i)
+
+-- All directories but the import table (1), the relocations (5), the debug directory (6) and the
+-- import address table (12). So there is no thread-local storage with callbacks, no load
+-- configuration, no bound or delayed import, and no CLR.
+unfoldable pub absent : List ℕ
+absent = [ 0, 2, 3, 4, 7, 8, 9, 10, 11, 13, 14, 15 ]
+
+unfoldable pub isAbsent : File → ℕ → Bool
+isAbsent file i = eqb (uint file.byte 8 (264 + 8 * i)) 0
+
+-- ## Sections
+
+-- "Section Table (Section Headers)": 40 bytes for each.
+unfoldable pub readSections : File → (count at : ℕ) → List Section
+readSections file zero _ = []
+readSections file (suc count) at =
+    record {
+      rva = uint file.byte 4 (at + 12);
+      memory = uint file.byte 4 (at + 8);
+      offset = uint file.byte 4 (at + 20);
+      raw = uint file.byte 4 (at + 16);
+      flags = uint file.byte 4 (at + 36);
+    }
+    ∷ readSections file count (at + 40)
+
+unfoldable pub isWritableCode : Section → Bool
+isWritableCode s = mayWrite s && mayExecute s
+
+-- Code (0x60000020), constants (0x40000040) and variables (0xC0000040).
+unfoldable pub hasKnownFlags : Section → Bool
+hasKnownFlags s =
+    cond (eqb s.flags 0x60000020) true (cond (eqb s.flags 0x40000040) true (eqb s.flags 0xC0000040))
+
+-- The section has bytes in the file, and no more pages of them than in memory.
+unfoldable pub isPaged : Section → Bool
+isPaged s =
+    ltb 0 s.memory
+    && eqb (s.offset % 4096) 0
+    && eqb (s.raw % 4096) 0
+    && ltb 0 s.raw
+    && leb s.raw (roundUp 4096 s.memory)
+
+-- The file holds the section's bytes, behind the page of headers.
+unfoldable pub isInFile : File → Section → Bool
+isInFile file s = leb 4096 s.offset && leb (s.offset + s.raw) file.size
+
+-- "The VAs for sections must be ... in ascending order and adjacent": each starts where the one
+-- before it ends, rounded up to a page.
+unfoldable pub adjacent : (at : ℕ) → List Section → Bool
+adjacent _ [] = true
+adjacent at (s ∷ rest) = eqb s.rva at && adjacent (at + roundUp 4096 s.memory) rest
+
+-- In the file, too, each section starts where the one before it ends.
+unfoldable pub inFileOrder : (at : ℕ) → List Section → Bool
+inFileOrder _ [] = true
+inFileOrder at (s ∷ rest) = eqb s.offset at && inFileOrder (at + s.raw) rest
+
+unfoldable pub endOf : (at : ℕ) → List Section → ℕ
+endOf at [] = at
+endOf at (s ∷ rest) = endOf (at + roundUp 4096 s.memory) rest
+
+-- The address is in the part of a section with code that the file holds.
+unfoldable pub isCode : List Section → ℕ → Bool
+isCode sections a = elim (sectionAt sections a) [
+  | none ↦ false
+  | some s ↦ mayExecute s && ltb (a - s.rva) s.raw
+]
+
+-- ## Imports
+
+-- The byte at an address, if a section has it.
+unfoldable pub imageByte : File → List Section → ℕ → Option ℕ
+imageByte file sections a = elim (sectionAt sections a) [
+  | none ↦ none
+  | some s ↦ some (sectionByte file s (a - s.rva))
+]
+
+-- As `byte`, but only from `low` up to `high`.
+unfoldable pub between : (low high : ℕ) → (ℕ → Option ℕ) → ℕ → Option ℕ
+between low high byte a = cond (leb low a && ltb a high) (byte a) none
+
+-- The number in `width` bytes, if all of them are there.
+unfoldable pub number : (ℕ → Option ℕ) → (width at : ℕ) → Option ℕ
+number byte zero _ = some 0
+number byte (suc width) at = elim (byte at) [
+  | none ↦ none
+  | some b ↦ elim (number byte width (at + 1)) [ none ↦ none | some rest ↦ some (b + 256 * rest) ]
+]
+
+unfoldable pub isNumber : (ℕ → Option ℕ) → (width at value : ℕ) → Bool
+isNumber byte width at value = elim (number byte width at) [ none ↦ false | some n ↦ eqb n value ]
+
+unfoldable pub need : Option ℕ → Result ℕ
+need none = refused Reason.imports
+need (some n) = accepted n
+
+-- The bytes up to the first zero, of which there must be one after at most `fuel` others.
+unfoldable pub text : (ℕ → Option ℕ) → (fuel at : ℕ) → Result (List ℕ)
+text byte zero _ = refused Reason.imports
+text byte (suc fuel) at = elim (byte at) [
+  | none ↦ refused Reason.imports
+  | some zero ↦ accepted []
+  | some (suc b) ↦ andThen (text byte fuel (at + 1)) λ rest. accepted (suc b ∷ rest)
+]
+
+unfoldable pub name : (ℕ → Option ℕ) → (at : ℕ) → Result (List ℕ)
+name byte at =
+    andThen (text byte 1024 at)
+      λ found. demand (ltb 0 (length found)) Reason.noImportName (accepted found)
+
+-- "Import Lookup Table" and "Import Address Table": 64-bit entries, equal in both before the image
+-- is loaded, up to a zero. The lookup table is `shift` bytes behind the address table. Bit 63 is 0
+-- (import by name), and the entry is the even address of a hint of two bytes and the name. `all`
+-- reads the image, and `names` only the part of it that is for names.
+unfoldable pub readSlots :
+    (all names : ℕ → Option ℕ) (dll : List ℕ) (shift fuel slot : ℕ) → Result (List Slot)
+readSlots all names dll shift zero slot = refused Reason.imports
+readSlots all names dll shift (suc fuel) slot = andThen (need (number all 8 slot)) λ entry.
+    demand (isNumber all 8 (slot + shift) entry) Reason.imports (
+      cond (eqb entry 0) (accepted []) (
+        demand (ltb entry 0x80000000 && eqb (entry % 2) 0) Reason.imports (
+          andThen (name names (entry + 2)) λ function.
+            andThen (readSlots all names dll shift fuel (slot + 8))
+              λ rest. accepted (record { rva = slot; dll = dll; function = function } ∷ rest))))
+
+-- "Import Directory Table": 20 bytes for each DLL, and a last entry of zeros. The parts of the
+-- address table lie one after the other, from `slot` to `stop`, and so do those of the lookup table.
+unfoldable pub readDlls :
+    (all names : ℕ → Option ℕ) (shift count at slot stop : ℕ) → Result (List Slot)
+readDlls all names shift zero at slot stop =
+    demand (isNumber all 20 at 0 && eqb slot stop) Reason.imports (accepted [])
+readDlls all names shift (suc count) at slot stop =
+    demand
+      (isNumber all 4 at (slot + shift)
+        && isNumber all 8 (at + 4) 0
+        && isNumber all 4 (at + 16) slot)
+      Reason.imports
+      (andThen (need (number all 4 (at + 12))) λ nameAt. andThen (name names nameAt) λ dll.
+        andThen (readSlots all names dll shift ((stop - slot) / 8) slot) λ slots.
+          andThen (readDlls all names shift count (at + 20) (slot + 8 * (length slots + 1)) stop)
+            λ rest. accepted (slots ++ rest))
+
+-- ## The file
+
+-- Our linker writes the tables without a gap, but for alignment: the import address table, the
+-- import directory table, the lookup tables, the names, the relocation block of 12 bytes, and the
+-- debug directory, an entry of 28 bytes with its 36 bytes of data.
+unfoldable pub namesAt : File → ℕ
+namesAt file = directoryAt file 1 + directorySize file 1 + directorySize file 12
+
+-- "Each block must start on a 32-bit boundary" is about relocations. The 8 is the size of an entry.
+unfoldable pub areAligned : File → Bool
+areAligned file = eqb (directoryAt file 12 % 8) 0 && eqb (directoryAt file 5 % 4) 0
+
+unfoldable pub areInOrder : File → Bool
+areInOrder file =
+    eqb (directoryAt file 1) (directoryAt file 12 + directorySize file 12)
+    && leb (namesAt file) (directoryAt file 5)
+    && eqb (directoryAt file 6) (directoryAt file 5 + 12)
+
+-- One section that can't be executed has all addresses from `start` up to `stop`.
+unfoldable pub isData : List Section → (start stop : ℕ) → Bool
+isData sections start stop = elim (sectionAt sections start) [
+  | none ↦ false
+  | some s ↦ not (mayExecute s) && leb stop (s.rva + s.memory)
+]
+
+-- The block that says that nothing has to be relocated: page 0, size 12, and two entries of type
+-- IMAGE_REL_BASED_ABSOLUTE, which "is skipped".
+unfoldable pub noRelocations : (ℕ → Option ℕ) → File → Bool
+noRelocations all file =
+    eqb (directorySize file 5) 12 && isNumber all 12 (directoryAt file 5) 0xC00000000
+
+-- Where the file has the byte at an address.
+unfoldable pub placeInFile : List Section → ℕ → ℕ
+placeInFile sections a = elim (sectionAt sections a) [ none ↦ 0 | some s ↦ s.offset + (a - s.rva) ]
+
+-- "Debug Directory": Characteristics, TimeDateStamp and the versions are 0, the type is
+-- IMAGE_DEBUG_TYPE_REPRO (16), and then come the size of the data, its address and its place in the
+-- file. The data is the length of the hash and the hash, which may be anything.
+unfoldable pub hasBuildId : (ℕ → Option ℕ) → File → List Section → Bool
+hasBuildId all file sections =
+    let entry = directoryAt file 6 in
+    eqb (directorySize file 6) 28
+    && isNumber all 12 entry 0
+    && isNumber all 4 (entry + 12) 16
+    && isNumber all 4 (entry + 16) 36
+    && isNumber all 4 (entry + 20) (entry + 28)
+    && isNumber all 4 (entry + 24) (placeInFile sections (entry + 28))
+    && isNumber all 4 (entry + 28) 32
+
+-- SizeOfStackReserve in steps of 64 KiB, so that Windows need not round it, and SizeOfStackCommit.
+-- Our linker commits all but two pages. A larger commit is refused, for no fault that is known. Two
+-- pages are too few for guard pages (`docs/CLAIM.md`), so the model promises none.
+unfoldable pub isStack : (reserve commit : ℕ) → Bool
+isStack reserve commit =
+    eqb (reserve % 65536) 0
+    && eqb (commit % 4096) 0
+    && ltb 0 commit
+    && leb (commit + 8192) reserve
+    && ltb reserve 0x80000000
+
+unfoldable pub isInTable : Image → Slot → Bool
+isInTable image slot = inTable image slot.rva && inTable image (slot.rva + 7)
+
+-- The image that the headers describe.
+unfoldable pub imageOf : File → List Section → List Slot → Image
+imageOf file sections slots = record {
+  entry = uint file.byte 4 168;
+  size = uint file.byte 4 208;
+  stackReserve = uint file.byte 8 224;
+  stackCommit = uint file.byte 8 232;
+  sections = sections;
+  tableAt = directoryAt file 12;
+  tableSize = directorySize file 12;
+  slots = slots;
+}
+
+-- What has to hold before the imports are read.
+unfoldable pub imageChecks : File → List Section → List Check
+imageChecks file sections =
+    let size = uint file.byte 4 208 in
+    let all = imageByte file sections in
+    [ check Reason.writableCode (every (λ s. not (isWritableCode s)) sections),
+      check Reason.sectionFlags (every hasKnownFlags sections),
+      check Reason.sectionSize (every isPaged sections),
+      check Reason.beyondFile (every (isInFile file) sections),
+      check Reason.filePlace (inFileOrder 4096 sections),
+      check Reason.sectionPlace (adjacent 4096 sections),
+      check Reason.imageSize (eqb size (endOf 4096 sections) && ltb size 0x80000000),
+      check Reason.entryPoint (isCode sections (uint file.byte 4 168)),
+      check Reason.stackSize (isStack (uint file.byte 8 224) (uint file.byte 8 232)),
+      check Reason.directory (every (isAbsent file) absent),
+      check Reason.tableAlignment (areAligned file),
+      check Reason.tablePlace
+        (areInOrder file && isData sections (directoryAt file 12) (directoryAt file 6 + 64)),
+      check Reason.relocations (noRelocations all file),
+      check Reason.buildId (hasBuildId all file sections),
+      check Reason.imports (eqb (directorySize file 1) (20 * (directorySize file 1 / 20 - 1 + 1))) ]
+
+unfoldable pub readImage : File → List Section → Result Image
+readImage file sections =
+    let table = directoryAt file 12 in
+    let tableSize = directorySize file 12 in
+    let all = imageByte file sections in
+    let count = directorySize file 1 / 20 - 1 in
+    demandAll (imageChecks file sections) (
+      andThen
+        (readDlls all (between (namesAt file) (directoryAt file 5) all)
+          (tableSize + directorySize file 1) count (directoryAt file 1) table (table + tableSize))
+        λ slots.
+          demand (every (isInTable (imageOf file sections slots)) slots) Reason.imports
+            (accepted (imageOf file sections slots)))
+
+-- The section table fits in the page of headers.
+unfoldable pub parse : File → Result Image
+parse file =
+    let count = uint file.byte 2 134 in
+    let checks : List Check = [ check Reason.tooShort (leb 4096 file.size),
+      check Reason.header (every (fieldHolds file) fixed),
+      check Reason.sectionCount (ltb 0 count && leb count 92) ] in
+    demandAll checks (readImage file (readSections file count 392))

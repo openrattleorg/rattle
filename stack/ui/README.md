@@ -249,6 +249,10 @@ let list = markup!(ul { class: "todo",
   with rustc's "a constant with a similar name exists" suggestion. A value
   that is not an attribute value or a child fails there too.
 - Text is escaped when rendered, as all text is: no value becomes markup.
+- The text of a `<script>` is code, so it goes in as written. One that holds
+  `</script` or `<!--` is escaped, and then fails or runs with a changed text:
+  in a string, write that `<` as `\u003c`. A visitor's text has a place there
+  only as encoded JSON, with each `<` of it written as `\u003c`.
 - `island: ...` makes the tag an island, the one part of a static page that
   has code in the browser. See
   [Islands](../ui-web/README.md#islands-a-static-page-with-a-few-live-parts).

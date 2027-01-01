@@ -128,10 +128,12 @@ def waits_for_ci(runs):
     """What the checks of a commit still lack, or None. The newest check of a name counts.
 
     trusted-base is left to land-pr.sh: it can be red until the owner's approval is on the commit.
+    The landing check is left to land-pr.sh too: only the changed paths decide whether it applies.
     """
     newest = {}
+    ignored = {"trusted-base", red_runs.LANDING, *red_runs.ADVISORY}
     for run in sorted(runs, key=lambda run: run["id"]):
-        if run["app"]["id"] == ACTIONS and run["name"] not in {"trusted-base", *red_runs.ADVISORY}:
+        if run["app"]["id"] == ACTIONS and run["name"] not in ignored:
             newest[run["name"]] = run
     red = sorted(name for name, run in newest.items() 
                  if run["status"] == "completed" and run["conclusion"] not in red_runs.PASSING)
@@ -148,6 +150,26 @@ def waits_for_ci(runs):
 def checks(head, ask=gh):
     pages = json.loads(ask("api", "--paginate", "--slurp", f"repos/{REPO}/commits/{head}/check-runs?per_page=100"))
     return [run for page in pages for run in page["check_runs"]]
+
+
+def changed_files(number, ask=gh):
+    pages = json.loads(ask("api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{number}/files?per_page=100"))
+    return [file for page in pages for file in page]
+
+
+def waits_for_landing(runs, files):
+    """The landing hold, or None. Only a change that needs the gate is held, and it does not wait."""
+    needs = red_runs.needs_landing(
+        path for file in files for path in (file.get("filename"), file.get("previous_filename")) if path
+    )
+    if not needs:
+        return None
+    landing = [run for run in runs
+               if (run.get("app") or {}).get("id") == ACTIONS and run.get("name") == red_runs.LANDING]
+    newest = max(landing, key=lambda run: run["id"], default=None)
+    if newest and newest.get("status") == "completed" and newest.get("conclusion") == "success":
+        return None
+    return "landing: the gate has not passed"
 
 
 class Clone:
@@ -259,12 +281,15 @@ class Clone:
             return failed
 
 
-def one_pass(pulls, clone, checks=checks, land=False):
+def one_pass(pulls, clone, checks=checks, land=False, file_list=changed_files):
     """[(number, title, what came of it)]. No pull request keeps the next one waiting."""
     rows = []
     for pull in pulls:
         try:
-            state = waits_for_a_person(pull) or waits_for_ci(checks(pull["headRefOid"]))
+            runs = checks(pull["headRefOid"])
+            state = waits_for_a_person(pull) or waits_for_ci(runs)
+            if state is None and land:
+                state = waits_for_landing(runs, file_list(pull["number"]))
             if state is None:
                 state = clone.proofs(pull, start=land) or ((clone.land(pull) or "LANDED") if land else "ready")
         except subprocess.TimeoutExpired as late:

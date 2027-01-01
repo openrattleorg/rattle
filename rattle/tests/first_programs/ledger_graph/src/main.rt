@@ -1,0 +1,148 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Unvisited,
+    Visiting,
+    Done,
+}
+
+struct TaskNode {
+    id: usize,
+    name: &'static str,
+    hours: u32,
+    state: VisitState,
+    earliest_start: u32,
+    deps: Vec<Rc<RefCell<TaskNode>>>,
+}
+
+impl TaskNode {
+    fn new(id: usize, name: &'static str, hours: u32) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(TaskNode {
+            id,
+            name,
+            hours,
+            state: VisitState::Unvisited,
+            earliest_start: 0,
+            deps: Vec::new(),
+        }))
+    }
+
+    fn earliest_finish(&self) -> u32 {
+        self.earliest_start + self.hours
+    }
+}
+
+fn connect(task: &Rc<RefCell<TaskNode>>, depends_on: &Rc<RefCell<TaskNode>>) {
+    task.borrow_mut().deps.push(Rc::clone(depends_on));
+}
+
+fn reset_states(nodes: &[Rc<RefCell<TaskNode>>]) {
+    for node in nodes {
+        let mut inner = node.borrow_mut();
+        inner.state = VisitState::Unvisited;
+        inner.earliest_start = 0;
+    }
+}
+
+fn visit(node: &Rc<RefCell<TaskNode>>, order: &mut Vec<usize>) -> Result<u32, &'static str> {
+    let (state, id, name, hours) = {
+        let inner = node.borrow();
+        (inner.state, inner.id, inner.name, inner.hours)
+    };
+    match state {
+        VisitState::Done => return Ok(node.borrow().earliest_finish()),
+        VisitState::Visiting => return Err(name),
+        VisitState::Unvisited => {}
+    }
+
+    node.borrow_mut().state = VisitState::Visiting;
+    let deps: Vec<Rc<RefCell<TaskNode>>> = node.borrow().deps.iter().map(Rc::clone).collect();
+    let mut start = 0;
+    for dep in &deps {
+        let finish = visit(dep, order)?;
+        if finish > start {
+            start = finish;
+        }
+    }
+
+    {
+        let mut inner = node.borrow_mut();
+        inner.state = VisitState::Done;
+        inner.earliest_start = start;
+    }
+    order.push(id);
+    Ok(start + hours)
+}
+
+fn run_schedule(title: &str, nodes: &[Rc<RefCell<TaskNode>>]) {
+    reset_states(nodes);
+    let mut order = Vec::new();
+    let mut total = 0;
+    for node in nodes {
+        match visit(node, &mut order) {
+            Ok(finish) => {
+                if finish > total {
+                    total = finish;
+                }
+            }
+            Err(name) => {
+                println!("{title}: cycle detected at {name}");
+                return;
+            }
+        }
+    }
+
+    println!("{title}: total {total}h");
+    for id in order {
+        let inner = nodes[id].borrow();
+        let dep_names: Vec<&str> = inner.deps.iter().map(|d| d.borrow().name).collect();
+        let deps_text = if dep_names.is_empty() {
+            String::from("-")
+        } else {
+            dep_names.join(", ")
+        };
+        println!(
+            "  #{:<2} {:<12} {:>2}..{:<2} ({}h) deps: {}",
+            inner.id,
+            inner.name,
+            inner.earliest_start,
+            inner.earliest_finish(),
+            inner.hours,
+            deps_text
+        );
+    }
+}
+
+fn main() {
+    let spec = TaskNode::new(0, "spec", 4);
+    let schema = TaskNode::new(1, "schema", 6);
+    let api = TaskNode::new(2, "api", 8);
+    let ui = TaskNode::new(3, "ui", 7);
+    let tests = TaskNode::new(4, "tests", 5);
+    let deploy = TaskNode::new(5, "deploy", 3);
+
+    connect(&schema, &spec);
+    connect(&api, &schema);
+    connect(&ui, &spec);
+    connect(&tests, &api);
+    connect(&tests, &ui);
+    connect(&deploy, &tests);
+
+    let nodes = vec![spec, schema, api, ui, tests, deploy];
+    run_schedule("initial", &nodes);
+
+    // Updating a shared node propagates to every dependent task automatically.
+    nodes[1].borrow_mut().hours = 10;
+    run_schedule("revised schema", &nodes);
+
+    // Adding a back-edge creates a cycle that visit() detects and reports.
+    connect(&nodes[1], &nodes[4]);
+    run_schedule("cyclic", &nodes);
+}

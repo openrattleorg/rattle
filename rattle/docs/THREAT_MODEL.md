@@ -6,7 +6,7 @@ You still need to review the contracts and specifications, including any `lemmas
 
 ## What a verified build guarantees
 
-Assuming that the trusted base is correct, every run of a verified executable:
+[What "proved" means](WHAT-IS-PROVED.md) goes from this summary to the formal statement. Assuming that the trusted base is correct, every run of a verified executable:
 
 - Has no undefined behavior, for any input and any thread schedule.
 - Meets `main`'s contract, including never panicking if the contract says so.

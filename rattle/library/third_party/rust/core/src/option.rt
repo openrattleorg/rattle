@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by the Rattle Foundation contributors, 2026.
 
 mod combine;
 mod defaulting;
@@ -287,6 +288,7 @@ impl<T> Option<T> {
     #[inline]
     pub fn ok_or<E: Drop>(self, error: E) -> Result<T, E>
         ensures { result ≡ elim self [ Some value ↦ Ok value | None ↦ Err error ] }
+        ensures drops_unused { (value : T) → self ≡ Some value → E-Drop.dropped error }
     {
         match self {
             Some(value) => Ok(value),
@@ -329,10 +331,12 @@ impl<T: Drop> Option<T> {
         self.as_mut().unwrap()
     }
 
+    /// Returns `other` on `Some`, dropping the left value. On `None`, drops `other`.
     #[inline]
     pub fn and<U: Drop>(self, other: Option<U>) -> Option<U>
         ensures { result ≡ elim self [ Some _ ↦ other | None ↦ None ] }
         ensures { (value : T) → self ≡ Some value → T-Drop.dropped value }
+        ensures drops_unused { (value : U) → self ≡ None → other ≡ Some value → U-Drop.dropped value }
     {
         match self {
             Some(_value) => other,
@@ -340,9 +344,13 @@ impl<T: Drop> Option<T> {
         }
     }
 
+    /// Returns `other` on `None`. On `Some`, keeps the left value and drops `other`.
     #[inline]
     pub fn or(self, other: Option<T>) -> Option<T>
         ensures { result ≡ elim self [ Some value ↦ Some value | None ↦ other ] }
+        ensures drops_unused {
+            (left right : T) → self ≡ Some left → other ≡ Some right → T-Drop.dropped right
+        }
     {
         match self {
             Some(value) => Some(value),

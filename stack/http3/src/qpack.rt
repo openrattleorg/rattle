@@ -59,6 +59,18 @@ impl Reader<'_> {
     /// A string of at most `limit` bytes. It is refused by its length alone, so
     /// nobody has to keep a longer one while it arrives.
     fn string(&mut self, prefix_bits: u8, limit: usize) -> Result<Vec<u8>, Error> {
+        let (is_coded, text) = self.string_bytes(prefix_bits, limit)?;
+        let text = if is_coded { huffman::decode(text)? } else { text.to_vec() };
+        if text.len() > limit {
+            return Err(Error::HeaderListTooLarge);
+        }
+        Ok(text)
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// The bytes of a string as they were sent, and whether they are Huffman coded.
+    fn string_bytes(&mut self, prefix_bits: u8, limit: usize) -> Result<(bool, &'a [u8]), Error> {
         let is_coded = self.peek()? >> prefix_bits & 1 == 1;
         let len = self.integer(prefix_bits)?;
         // The longest Huffman code has 30 bits, so 4 bytes hold at least 1.
@@ -68,10 +80,6 @@ impl Reader<'_> {
         }
         let (text, rest) = self.bytes.split_at_checked(len as usize).ok_or(Error::Truncated)?;
         self.bytes = rest;
-        let text = if is_coded { huffman::decode(text)? } else { text.to_vec() };
-        if text.len() > limit {
-            return Err(Error::HeaderListTooLarge);
-        }
-        Ok(text)
+        Ok((is_coded, text))
     }
 }

@@ -1,6 +1,6 @@
 //! Dates, zones and RFC 3339 text against instants worked out by hand.
 
-use crate::calendar::{is_leap, Date, Weekday};
+use crate::calendar::{civil_from_days, is_leap, Date, Weekday};
 use crate::zone::{Offset, Zone, ZoneError};
 use crate::DateTime;
 
@@ -16,6 +16,14 @@ fn offset_east_accepts_only_less_than_a_day_without_overflow() {
     for seconds in [-86_399, -1, 0, 1, 86_399] {
         assert_eq!(Offset::east(seconds).unwrap().seconds(), seconds, "{seconds}");
     }
+}
+
+#[test]
+fn civil_from_days_accepts_ordinary_and_extreme_day_counts() {
+    assert_eq!(civil_from_days(19_908), (2024, 7, 4));
+    // Reduce each limit by whole Gregorian cycles of 146,097 days (400 years).
+    assert_eq!(civil_from_days(i64::MIN), (-25_252_734_927_764_585, 6, 7));
+    assert_eq!(civil_from_days(i64::MAX), (25_252_734_927_768_524, 7, 27));
 }
 
 #[test]
@@ -534,4 +542,16 @@ fn extreme_dates_keep_exact_day_count_for_weekday_and_add_days() {
         Date::new(25_252_734_927_768_524, 12, 31).unwrap().add_days(-366),
         Date::new(25_252_734_927_768_523, 12, 31).unwrap()
     );
+}
+
+/// Every type may point at the same bytes of the abbreviations, so their number and length are bounded: a small
+/// file makes no large zone.
+#[test]
+fn a_zone_file_with_too_many_types_or_too_long_an_abbreviation_is_refused() {
+    let chars = |length: usize| [vec![b'A'; length], vec![0]].concat();
+    let zone = |types: usize, length: usize| Zone::tzif(&tzif(&[], &vec![(0, 0, 0); types], &chars(length), 0, ""));
+    assert!(zone(256, 255).is_ok());
+    assert_eq!(zone(257, 3).unwrap_err(), ZoneError::Malformed);
+    assert_eq!(zone(1, 256).unwrap_err(), ZoneError::Malformed);
+    assert_eq!(zone(100_000, 100_000).unwrap_err(), ZoneError::Malformed);
 }

@@ -1073,11 +1073,9 @@ impl Judge<'_, '_, '_> {
     /// What stands at each place at which a copied clause takes one case of several.
     fn covered(&mut self, leaf: &Leaf<K>) -> Ask<Vec<(Tm, PatPlace<K>)>> {
         let mut all = Vec::new();
-        for (place, _) in &leaf.covers {
-            if let Some(slot) = leaf.slot_at(place) {
-                let (now, _) = leaf.nodes.label.read(self, slot)?;
-                all.push((self.el.quote(self.cx, now.val), place.clone()));
-            }
+        for (place, _, slot) in &leaf.covers {
+            let (now, _) = leaf.nodes.label.read(self, *slot)?;
+            all.push((self.el.quote(self.cx, now.val), place.clone()));
         }
         Ok(all)
     }
@@ -1298,8 +1296,7 @@ impl Judge<'_, '_, '_> {
         cx = self.el.in_a_copy(cx);
         cx = self.el.a_new_leaf(cx);
         let level = |el: &El, x: X| el.matches.store.binders[x.0 as usize].level;
-        let its_con = leaf.case_of.map(|it| it.0);
-        (self.el).note_the_places(cx, &leaf.nodes.label, its_con, level);
+        (self.el).note_the_places(cx, &leaf.nodes.label, leaf.case_of, level);
         if self.el.tree.calls() > 0 && !leaf.covers.is_empty() {
             let covered = self.covered(&leaf)?;
             self.el.note_the_covered(cx, self.cx.depth(), covered);
@@ -1478,7 +1475,7 @@ pub fn case_of(covers: &Covers<K>) -> Vec<u32> {
         PatStep::Tuple(k, _) => [u32::MAX, k as u32],
     };
     let (mut all, mut from) = (Vec::new(), 0);
-    for (k, (at, con)) in covers.iter().enumerate() {
+    for (k, (at, con, _)) in covers.iter().enumerate() {
         let is_above = |&j: &usize| {
             let it = &covers[j].0;
             (it.column, it.path.len() + 1) == (at.column, at.path.len())

@@ -6,15 +6,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use json::Value;
 
 use crate::lookup::Found;
+pub(crate) use crate::shadow::{open_for_search, opened_path};
 use crate::source::{Decl, Source};
+use crate::symbols::{symbols, Symbol};
 
 /// The most source files that are looked for, and the longest that is read.
 const MAX_FILES: usize = 20_000;
@@ -24,12 +28,13 @@ const MAX_FILE: u64 = 8 << 20;
 const ROOTS: [&str; 4] = ["lib.rt", "lib.rt", "main.rt", "main.rt"];
 
 /// An open file.
+#[derive(Clone)]
 pub struct Open {
     /// As the editor wrote it, which can differ from ours.
     pub uri: String,
     /// The editor's number for this text, or null if it gave none.
     pub version: Value,
-    pub source: Rc<Source>,
+    pub source: Arc<Source>,
 }
 
 /// A file or folder that could not be looked at, and why.
@@ -47,28 +52,147 @@ struct Below {
 /// When a file was last changed, and its length then.
 type Stamp = (Option<SystemTime>, u64);
 
+// Reuse an outline only where we can also detect replacement with the same mtime.
+type OutlineStamp = (Option<(u64, i64, i64)>, Stamp);
+
+/// The modification time and size of a regular file small enough to read.
+fn stamp(about: &fs::Metadata) -> Option<Stamp> {
+    (about.is_file() && about.len() <= MAX_FILE).then(|| (about.modified().ok(), about.len()))
+}
+
+/// Check the file we will read, even if a folder changed since the walk.
+fn open_source(path: &Path, expected: &Path) -> Option<(fs::File, OutlineStamp)> {
+    let before = path.symlink_metadata().ok()?;
+    stamp(&before)?;
+    let file = open_for_search(path).ok()?;
+    let about = file.metadata().ok()?;
+    let opened = opened_path(&file)?;
+    if opened != expected {
+        return None;
+    }
+    if crate::shadow::replaced(&before, &about) {
+        return None;
+    }
+    Some((file, (crate::shadow::change(&about), stamp(&about)?)))
+}
+
+/// Whether name search leaves out this path component.
+fn skipped(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with('.') || name == "target" || name == "node_modules"
+}
+
 #[derive(Default)]
 pub struct Workspace {
     pub root: PathBuf,
     pub open: HashMap<PathBuf, Open>,
-    read: HashMap<PathBuf, (Stamp, Rc<Source>)>,
+    read: HashMap<PathBuf, (Stamp, Arc<Source>)>,
+    /// Only the search worker has a cancellation flag.
+    pub cancel: Option<Arc<AtomicBool>>,
+    symbol_root: Option<PathBuf>,
+    outlines: HashMap<PathBuf, (OutlineStamp, Rc<Vec<Symbol>>)>,
 }
 
 impl Workspace {
-    pub fn source(&mut self, path: &Path) -> Option<Rc<Source>> {
+    pub fn source(&mut self, path: &Path) -> Option<Arc<Source>> {
         if let Some(open) = self.open.get(path) {
-            return Some(Rc::clone(&open.source));
+            return Some(Arc::clone(&open.source));
         }
-        let about = fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= MAX_FILE)?;
-        let stamp = (about.modified().ok(), about.len());
+        let stamp = stamp(&fs::metadata(path).ok()?)?;
         if let Some((read, source)) = self.read.get(path)
             && *read == stamp
         {
-            return Some(Rc::clone(source));
+            return Some(Arc::clone(source));
         }
-        let source = Rc::new(Source::new(fs::read_to_string(path).ok()?));
-        self.read.insert(path.to_owned(), (stamp, Rc::clone(&source)));
+        let source = Arc::new(Source::new(fs::read_to_string(path).ok()?));
+        self.read.insert(path.to_owned(), (stamp, Arc::clone(&source)));
         Some(source)
+    }
+
+    /// A workspace search keeps only the outline of each file it reads.
+    /// An open document always supplies its own text.
+    pub fn outline(&mut self, path: &Path) -> Option<Rc<Vec<Symbol>>> {
+        if let Some(open) = self.open.get(path) {
+            return Some(Rc::new(symbols(&open.source)));
+        }
+        let expected = self.symbol_root.as_ref()?.join(path.strip_prefix(&self.root).ok()?);
+        let (file, stamp) = open_source(path, &expected)?;
+        if let Some((old, outline)) = self.outlines.get(path)
+            && stamp.0.is_some() && *old == stamp
+        {
+            return Some(Rc::clone(outline));
+        }
+        self.outlines.remove(path);
+        let mut text = String::new();
+        file.take(MAX_FILE + 1).read_to_string(&mut text).ok()?;
+        let (_, length) = stamp.1;
+        if text.len() as u64 != length {
+            return None;
+        }
+        let source = Source::new(text);
+        let outline = Rc::new(symbols(&source));
+        // Keep at most 512 small files. A larger file still contributes results.
+        if stamp.0.is_some() && length <= 64 << 10 && self.outlines.len() < 512 {
+            self.outlines.insert(path.to_owned(), (stamp, Rc::clone(&outline)));
+        }
+        Some(outline)
+    }
+
+    /// Whether the editor has stopped the current search.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Open documents can also be behind a link or in a folder the walk skips.
+    pub fn symbol_files(&mut self) -> Vec<PathBuf> {
+        if self.symbol_root.is_none() {
+            self.symbol_root = real(&self.root);
+        }
+        let mut files = self.files();
+        if self.cancelled() {
+            return Vec::new();
+        }
+        files.retain(|p| {
+            let Ok(inside) = p.strip_prefix(&self.root) else { return false };
+            if inside.iter().any(skipped) {
+                return false;
+            }
+            !self.open.contains_key(p) || self.symbol_root.as_ref().is_some_and(|root| real(p) == Some(root.join(inside)))
+        });
+        let current: HashSet<_> = files.iter().collect();
+        self.outlines.retain(|p, _| current.contains(p));
+        // The worker owns this request's copy of the buffers. An internal link
+        // can supply text for a direct candidate, never add a path to the walk.
+        if let Some(root) = &self.symbol_root {
+            let mut aliases = Vec::new();
+            for (path, open) in &self.open {
+                if current.contains(path) || !self.search_alias(path, root) {
+                    continue;
+                }
+                let Ok(real) = path.canonicalize() else { continue };
+                let Ok(inside) = real.strip_prefix(root) else { continue };
+                let target = self.root.join(inside);
+                if current.contains(&target) {
+                    aliases.push((target, open.clone()));
+                }
+            }
+            aliases.sort_by(|a, b| a.1.uri.cmp(&b.1.uri));
+            for (target, open) in aliases {
+                self.open.entry(target).or_insert(open);
+            }
+        }
+        files
+    }
+
+    /// The editor can spell the workspace folder with different case. Check
+    /// that both spellings reach the same folder before following a link in it.
+    fn search_alias(&self, path: &Path, root: &Path) -> bool {
+        let mut inside = path.iter();
+        let folder: PathBuf = inside.by_ref().take(self.root.iter().count()).collect();
+        if inside.any(skipped) {
+            return false;
+        }
+        folder == self.root || (folder.to_string_lossy().to_uppercase() == self.root.to_string_lossy().to_uppercase()
+            && folder.canonicalize().is_ok_and(|actual| actual == root))
     }
 
     /// Whether a file is below the workspace's folder, wherever links lead.
@@ -239,6 +363,9 @@ impl Workspace {
         below.files.extend(self.open.keys().filter(|p| p.starts_with(folder) && is_wanted(p)).cloned());
         let mut folders = vec![folder.to_owned()];
         'all: while let Some(folder) = folders.pop() {
+            if self.cancelled() {
+                return Below::default();
+            }
             let entries = match fs::read_dir(&folder) {
                 Ok(entries) => entries,
                 // Only the editor may have it yet.
@@ -254,6 +381,9 @@ impl Workspace {
                     below.missed = Some((folder, format!("there are more than {MAX_FILES} files")));
                     break 'all;
                 }
+                if self.cancelled() {
+                    return Below::default();
+                }
                 let (entry, kind) = match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
                     Ok(both) => both,
                     Err(e) => {
@@ -262,7 +392,7 @@ impl Workspace {
                     }
                 };
                 let (name, path) = (entry.file_name(), entry.path());
-                let is_skipped = !for_check && (name.to_string_lossy().starts_with('.') || name == "target" || name == "node_modules");
+                let is_skipped = !for_check && skipped(&name);
                 if kind.is_dir() && !is_skipped {
                     folders.push(path);
                 } else if kind.is_file() && is_wanted(&path) {

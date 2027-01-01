@@ -1,0 +1,327 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use crate::selectors::{self, Selector};
+pub(crate) use crate::selectors::Visit;
+
+use super::{At, Kind, Px, Refused};
+use crate::style::{Length, Value, space};
+
+/// Parsed style rules that can be attached to a page.
+pub struct Sheet {
+    rules: Vec<Rule>,
+}
+
+/// A group of declarations with selectors and an optional viewport condition.
+struct Rule {
+    selectors: Vec<Selector>,
+    width: Width,
+    declarations: Vec<Declaration>,
+}
+
+/// The viewport width bounds of a rule.
+#[derive(Clone, Copy, Default)]
+struct Width {
+    min: Option<Px>,
+    max: Option<Px>,
+}
+
+impl Width {
+    /// Reads a supported min-width or max-width condition.
+    fn parse(text: &str) -> Option<Self> {
+        let (name, value) = text.trim_matches(space).strip_prefix('(')?.strip_suffix(')')?.split_once(':')?;
+        let Length::Pixels(width) = Length::parse(value.trim_matches(space), true)? else { return None; };
+        match name.trim_matches(space).to_ascii_lowercase().as_str() {
+            "min-width" => Some(Self { min: Some(width), max: None }),
+            "max-width" => Some(Self { min: None, max: Some(width) }),
+            _ => None,
+        }
+    }
+
+    /// Checks whether a rule is active at this viewport width.
+    fn includes(self, width: Px) -> bool {
+        // Chrome includes one layout unit on either side of the bound.
+        let width = width.units();
+        self.min.map_or(true, |min| min.units() <= width + 1)
+            && self.max.map_or(true, |max| width <= max.units() + 1)
+    }
+}
+
+/// A parsed property with its value, priority and source offset.
+struct Declaration {
+    name: String,
+    text: String,
+    value: Option<Value>,
+    important: bool,
+    offset: usize,
+}
+
+/// The ordering of competing declarations in the cascade.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Rank(pub bool, pub bool, pub [usize; 3], pub usize, pub usize, pub usize);
+
+/// A declaration that can apply to the current element.
+pub(crate) struct Candidate<'a> {
+    pub(crate) rank: Rank,
+    pub(crate) name: &'a str,
+    pub(crate) text: &'a str,
+    pub(crate) value: Option<Value>,
+    pub(crate) at: Option<(usize, usize)>,
+}
+
+/// Finds a delimiter outside strings, escapes and bracketed values.
+pub(crate) fn boundary(text: &str, delimiters: &str) -> usize {
+    let mut quote = None;
+    let mut escape = false;
+    let mut bracket = 0usize;
+    for (offset, ch) in text.char_indices() {
+        if escape { escape = false; continue; }
+        if ch == '\\' { escape = true; continue; }
+        if let Some(end) = quote {
+            if end == ch { quote = None; }
+            continue;
+        }
+        if bracket == 0 && delimiters.contains(ch) { return offset; }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' | '[' => bracket += 1,
+            ')' | ']' => bracket = bracket.saturating_sub(1),
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Finds the next declaration boundary or the byte where the subset ends.
+fn declaration_end(text: &str, in_rule: bool) -> Result<usize, usize> {
+    let mut open = 0i32;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' => open += 1,
+            b')' => {
+                open -= 1;
+                if open < 0 { return Err(index); }
+            }
+            b';' | b'}' if in_rule || byte == b';' => {
+                if open != 0 { return Err(index); }
+                return Ok(index);
+            }
+            b'{' | b'}' | b'[' | b']' | b'"' | b'\'' | b'\\' | b'@' | b'\0' => return Err(index),
+            b'/' if text[index..].starts_with("/*") => return Err(index),
+            _ => {}
+        }
+    }
+    if open != 0 { return Err(text.len()); }
+    Ok(text.len())
+}
+
+/// Reads declarations and returns the remainder starting at the rule's closing brace, or EOF.
+pub(crate) fn declarations<'a>(mut text: &'a str, mut offset: usize, in_rule: bool,
+                               mut append: impl FnMut(&'a str, &'a str, bool, usize)) -> Result<&'a str, usize> {
+    loop {
+        let end = declaration_end(text, in_rule).map_err(|index| offset + index)?;
+        let raw = &text[..end];
+        let declaration = raw.trim_matches(space);
+        if !declaration.is_empty() {
+            let (name, value) = declaration.split_once(':').unwrap_or(("", declaration));
+            let value = value.trim_matches(space);
+            let (value, important) = match value.rsplit_once('!') {
+                Some((value, word)) if word.trim_matches(space).eq_ignore_ascii_case("important") =>
+                    (value.trim_end_matches(space), true),
+                _ => (value, false),
+            };
+            append(name.trim_matches(space), value, important,
+                   offset + raw.len() - raw.trim_start_matches(space).len());
+        }
+        if text.as_bytes().get(end) != Some(&b';') { return Ok(&text[end..]); }
+        text = &text[end + 1..];
+        offset += end + 1;
+    }
+}
+
+/// Blanks out separated comments to preserve byte offsets.
+fn without_comments(css: &str) -> Result<String, usize> {
+    let bytes = css.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut index = 0;
+    let mut quote = None;
+    let mut open = 0usize;
+    let mut escaped = false;
+    let separated = |edge: Option<u8>| edge.map_or(true, |byte| space(char::from(byte)) || matches!(byte, b'{' | b'}' | b';'));
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            // CSS hex escapes also consume one trailing whitespace character.
+            index += 1;
+            let start = index;
+            while index - start < 6 && bytes.get(index).is_some_and(|byte: &u8| byte.is_ascii_hexdigit()) {
+                index += 1;
+            }
+            if index == start {
+                index += usize::from(index < bytes.len());
+            } else if bytes.get(index).is_some_and(|byte: &u8| space(char::from(*byte))) {
+                index += if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') { 2 } else { 1 };
+            }
+            escaped = true;
+            continue;
+        }
+        if let Some(end) = quote {
+            if end == byte { quote = None; }
+        } else {
+            match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'(' => open += 1,
+                b')' => open = open.saturating_sub(1),
+                b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    let end = css[index + 2..].find("*/").ok_or(index)? + index + 4;
+                    let left = if escaped { Some(b'\\') } else { index.checked_sub(1).map(|i| bytes[i]) };
+                    let right = bytes.get(end).copied();
+                    if open != 0 { return Err(index); }
+                    if !separated(left) && !separated(right) { return Err(index); }
+                    out.push_str(&css[copied..index]);
+                    for _ in index..end { out.push(' '); }
+                    copied = end;
+                    index = end;
+                    escaped = false;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        escaped = false;
+        index += 1;
+    }
+    out.push_str(&css[copied..]);
+    Ok(out)
+}
+
+impl Sheet {
+    /// Reads a stylesheet and reports an unsupported rule at its byte offset.
+    pub fn parse(css: &str) -> Result<Self, Refused> {
+        let mut refused = Refused::default();
+        if css.len() > 256_000 {
+            refused.report(Kind::Limit, At::Input, "sheet", "more than 256000 bytes");
+            return Err(refused);
+        }
+        let clean = match without_comments(css) {
+            Ok(clean) => clean,
+            Err(offset) => {
+                refused.report(Kind::Rule, At::Sheet { sheet: 0, offset }, "comment",
+                               "unclosed comment, comment between adjacent tokens or comment inside parentheses");
+                return Err(refused);
+            }
+        };
+        let mut sheet = Self { rules: Vec::new() };
+        let _ = sheet.read(&clean, 0, Width::default(), false, &mut refused);
+        if refused.diagnostics().is_empty() { Ok(sheet) } else { Err(refused) }
+    }
+
+    /// Reads rules up to EOF or the end of a media block, returning the unconsumed text.
+    fn read<'a>(&mut self, mut rest: &'a str, mut offset: usize, width: Width, in_media: bool,
+                refused: &mut Refused) -> Option<&'a str> {
+        while !refused.stop() {
+            let trimmed = rest.trim_start_matches(space);
+            offset += rest.len() - trimmed.len();
+            rest = trimmed;
+            if rest.is_empty() { return Some(rest); }
+            if in_media && rest.starts_with('}') { return Some(rest); }
+            let at = At::Sheet { sheet: 0, offset };
+            if rest.starts_with("<!--") || rest.starts_with("-->") {
+                refused.report(Kind::Rule, at, "rule", "HTML comment token");
+                return None;
+            }
+            let start = boundary(rest, "{};");
+            if rest.as_bytes().get(start) != Some(&b'{') {
+                refused.report(Kind::Rule, at, "rule", rest);
+                return None;
+            }
+            let body = &rest[start + 1..];
+            let body_offset = offset + start + 1;
+            let head = rest[..start].trim_end_matches(space);
+            let tail = if head.starts_with('@') {
+                let Some(query) = head.strip_prefix("@media").and_then(Width::parse).filter(|_| !in_media) else {
+                    refused.report(Kind::Rule, at, "media", head);
+                    return None;
+                };
+                self.read(body, body_offset, query, true, refused)?
+            } else {
+                let selectors = selectors::list(head);
+                let mut list = Vec::new();
+                let tail = match declarations(body, body_offset, true, |name, text, important, offset| {
+                    list.push(Declaration { name: name.into(), text: text.into(),
+                                            value: Value::parse(name, text), important, offset });
+                }) {
+                    Ok(tail) => tail,
+                    Err(offset) => {
+                        let token = &body[offset - body_offset..];
+                        refused.report(Kind::Declaration, At::Sheet { sheet: 0, offset }, "declaration",
+                                       token.get(..1).unwrap_or("end of sheet"));
+                        return None;
+                    }
+                };
+                if let Some(selectors) = selectors {
+                    self.rules.push(Rule { selectors, width, declarations: list });
+                } else {
+                    refused.report(Kind::Selector, at.clone(), "selector", head);
+                }
+                tail
+            };
+            let Some(next) = tail.strip_prefix('}') else {
+                refused.report(Kind::Rule, at, "rule", "unclosed");
+                return None;
+            };
+            offset += rest.len() - next.len();
+            rest = next;
+        }
+        None
+    }
+
+    /// Collects declarations from this sheet that apply to the element.
+    fn matching<'a>(&'a self, cascade: &mut Cascade<'a>, index: usize, node: Visit<'_>,
+                    out: &mut Vec<Candidate<'a>>) -> Option<()> {
+        for (number, rule) in self.rules.iter().enumerate() {
+            cascade.budget = cascade.budget.checked_sub(1)?;
+            if !rule.width.includes(cascade.width) { continue; }
+            let mut best = None;
+            for selector in &rule.selectors {
+                if selector.matches(&cascade.ancestors, node, &mut cascade.budget)? {
+                    best = best.max(Some(selector.specificity));
+                }
+            }
+            let Some(specificity) = best else { continue; };
+            cascade.budget = cascade.budget.checked_sub(rule.declarations.len())?;
+            for (order, entry) in rule.declarations.iter().enumerate() {
+                out.push(Candidate { rank: Rank(entry.important, false, specificity, index, number, order),
+                    name: &entry.name, text: &entry.text, value: entry.value, at: Some((index, entry.offset)) });
+            }
+        }
+        Some(())
+    }
+}
+
+/// The attached sheets, ancestor path and matching budget for a layout.
+pub(crate) struct Cascade<'a> {
+    pub(crate) sheets: Vec<&'a Sheet>,
+    pub(crate) ancestors: Vec<Visit<'a>>,
+    width: Px,
+    budget: usize,
+}
+
+impl<'a> Cascade<'a> {
+    /// Starts selector matching for these sheets and viewport.
+    pub(crate) fn new(sheets: &[&'a Sheet], width: Px) -> Self {
+        Self { sheets: sheets.to_vec(), ancestors: Vec::new(), width, budget: 1_000_000 }
+    }
+
+    /// Collects matching declarations from all attached sheets.
+    pub(crate) fn matching(&mut self, node: Visit<'_>, out: &mut Vec<Candidate<'a>>) -> Option<()> {
+        for index in 0..self.sheets.len() {
+            let sheet = self.sheets[index];
+            sheet.matching(self, index, node, out)?;
+        }
+        Some(())
+    }
+}

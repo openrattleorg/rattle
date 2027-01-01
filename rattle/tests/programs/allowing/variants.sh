@@ -33,10 +33,13 @@ check_allowing() {
     edit $source 'if small.is_full {' 'if !small.is_full {'
     fails allowing 'a push that allocates when it has room' push-allowed
 
-    local logs=allowing/logs frugal=allowing/frugal
+    local logs=allowing/logs frugal=allowing/frugal input=allowing/input
 
     edit $logs/src/main.rt 'io::write(2,' 'io::write(1,'
     fails $logs 'writing to another descriptor' IsCallOn
+
+    edit $input/src/main.rt 'io::read(0,' 'io::read(3,'
+    fails $input 'reading from another descriptor' IsCallOn
 
     edit $logs/src/main.rt 'io::write(2,' 'io::write(1,'
     edit $logs/src/main.rt 'call_on "write" 2' 'call_on "write" 1'

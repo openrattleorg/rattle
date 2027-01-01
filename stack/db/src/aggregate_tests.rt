@@ -135,6 +135,9 @@ fn group_by_with_min_max_avg_and_a_null_key() {
     );
 }
 
+/// Checks `HAVING` on aggregate results and grouping keys, including
+/// when an aggregate makes the whole table one group. A query with neither
+/// `GROUP BY` nor an aggregate rejects `HAVING`.
 #[test]
 fn having_keeps_only_the_groups_whose_condition_is_true() {
     let mut t = sale();
@@ -158,6 +161,8 @@ fn having_keeps_only_the_groups_whose_condition_is_true() {
     assert!(run(&mut t, "SELECT region FROM sale HAVING region = 'east'").unwrap_err().contains("HAVING"));
 }
 
+/// Checks that an aggregate can sort groups and that `LIMIT` and
+/// `OFFSET` count sorted groups, not input rows.
 #[test]
 fn grouped_queries_order_limit_and_offset_the_groups() {
     let mut t = sale();
@@ -171,6 +176,8 @@ fn grouped_queries_order_limit_and_offset_the_groups() {
     );
 }
 
+/// Rejects ungrouped columns and `SELECT *` in grouped queries, but
+/// accepts expressions over a grouping key.
 #[test]
 fn a_column_outside_an_aggregate_must_be_grouped() {
     let mut t = sale();
@@ -187,6 +194,8 @@ fn a_column_outside_an_aggregate_must_be_grouped() {
 
 // ---- where aggregates may not appear ------------------------------------
 
+/// Checks parse errors for aggregates in row filters, grouping keys,
+/// limits, and write statements.
 #[test]
 fn an_aggregate_is_refused_outside_the_select_list_having_and_order_by() {
     for sql in [
@@ -201,6 +210,8 @@ fn an_aggregate_is_refused_outside_the_select_list_having_and_order_by() {
     }
 }
 
+/// Rejects calls with missing or extra arguments or parentheses,
+/// but accepts an uppercase function name.
 #[test]
 fn malformed_aggregate_calls_are_refused() {
     for sql in [
@@ -219,6 +230,8 @@ fn malformed_aggregate_calls_are_refused() {
 
 // ---- names that are also aggregate functions ----------------------------
 
+/// Uses aggregate names as identifiers as well as in function calls;
+/// `group` and `having` stay reserved.
 #[test]
 fn sum_avg_min_max_stay_usable_as_column_and_table_names() {
     let mut t = Tables::new();
@@ -236,6 +249,8 @@ fn sum_avg_min_max_stay_usable_as_column_and_table_names() {
 
 // ---- count(expr) ---------------------------------------------------------
 
+/// Compares counts of nullable columns and constants, including
+/// counts per group and zero on an empty table.
 #[test]
 fn count_expr_counts_the_rows_where_it_is_not_null() {
     let mut t = sale();
@@ -274,6 +289,8 @@ fn count_expr_counts_the_rows_where_it_is_not_null() {
 
 // ---- the sum is order-independent ----------------------------------------
 
+/// Permutes rows that would overflow an i64 running sum, then checks
+/// that a truly out-of-range sum errors while its average still fits.
 #[test]
 fn sum_and_avg_add_in_i128_so_the_row_order_does_not_matter() {
     let mut t = Tables::new();
@@ -301,6 +318,8 @@ fn sum_and_avg_add_in_i128_so_the_row_order_does_not_matter() {
 
 // ---- the parser's limits still hold -------------------------------------
 
+/// Checks the parser's nesting limit with a shallow nested call as
+/// the accepted case.
 #[test]
 fn an_aggregate_nested_too_deep_is_refused() {
     let deep = format!("SELECT {}x{} FROM sale", "sum(".repeat(MAX_DEPTH + 1), ")".repeat(MAX_DEPTH + 1));
@@ -311,6 +330,9 @@ fn an_aggregate_nested_too_deep_is_refused() {
 
 // ---- the folding and the grouping rule itself ---------------------------
 
+/// Checks that the fold skips NULLs and returns NULL on empty or all-NULL input.
+/// Also checks text ordering, integer average truncation, and errors for text
+/// input to `SUM` or integer overflow.
 #[test]
 fn fold_skips_nulls_and_gives_null_over_nothing() {
     assert_eq!(aggregate::fold(Agg::Sum, [int(1), Value::Null, int(2)].into_iter().map(Ok)).unwrap(), int(3));
@@ -321,6 +343,39 @@ fn fold_skips_nulls_and_gives_null_over_nothing() {
     assert_eq!(aggregate::fold(Agg::Avg, [int(-1), int(2)].into_iter().map(Ok)).unwrap(), int(0));
     assert!(aggregate::fold(Agg::Sum, [text("a")].into_iter().map(Ok)).is_err());
     assert!(aggregate::fold(Agg::Sum, [int(i64::MAX), int(1)].into_iter().map(Ok)).is_err());
+}
+
+#[test]
+fn fold_passes_through_an_input_error() {
+    for agg in [Agg::Sum, Agg::Avg, Agg::Min, Agg::Max] {
+        let values = [Ok(int(12)), Err("could not read value".to_string()), Ok(int(3))];
+        assert_eq!(aggregate::fold(agg, values.into_iter()).unwrap_err(), "could not read value", "{agg:?}");
+    }
+}
+
+#[test]
+fn fold_column_reads_the_requested_column() {
+    let first = [text("east"), int(-9)];
+    let missing = [text("west"), Value::Null];
+    let last = [text("north"), int(4)];
+    let rows: [&[Value]; 3] = [&first, &missing, &last];
+    // The second column has two numbers: -9 + 4 = -5, and -5 / 2 truncates to -2.
+    assert_eq!(aggregate::fold_column(Agg::Sum, &rows, 1).unwrap(), int(-5));
+    assert_eq!(aggregate::fold_column(Agg::Avg, &rows, 1).unwrap(), int(-2));
+    assert_eq!(aggregate::fold_column(Agg::Min, &rows, 1).unwrap(), int(-9));
+    assert_eq!(aggregate::fold_column(Agg::Max, &rows, 1).unwrap(), int(4));
+    assert_eq!(aggregate::fold_column(Agg::Sum, &rows, 0).unwrap_err(), "sum can't take text");
+    assert_eq!(aggregate::fold_column(Agg::Avg, &rows, 0).unwrap_err(), "avg can't take text");
+}
+
+#[test]
+fn fold_column_without_values_gives_null() {
+    let missing = [int(42), Value::Null];
+    let rows: [&[Value]; 1] = [&missing];
+    for agg in [Agg::Sum, Agg::Avg, Agg::Min, Agg::Max] {
+        assert_eq!(aggregate::fold_column(agg, &rows, 1).unwrap(), Value::Null, "{agg:?}");
+        assert_eq!(aggregate::fold_column(agg, &[], 1).unwrap(), Value::Null, "{agg:?}");
+    }
 }
 
 #[test]

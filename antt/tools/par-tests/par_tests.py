@@ -215,7 +215,7 @@ def run_one(p):
 
 
 def sections(path):
-    """The tests that the file names under each line '[PROGRAM]'."""
+    """For each '[PROGRAM]', the names in file order and the lines that gave them."""
     found, tests = {}, None
     try:
         lines = pathlib.Path(path).read_text().splitlines()
@@ -226,11 +226,17 @@ def sections(path):
         if not line or line.startswith("#"):
             continue
         if line.startswith("[") and line.endswith("]"):
-            tests = found.setdefault(line[1:-1], [])
+            program = line[1:-1]
+            tests = found.setdefault(program, {})
         elif tests is None:
             stop("%s:%d: a test's name stands before any line '[PROGRAM]'" % (path, n))
+        elif line in tests:
+            stop(
+                "%s:%d: '%s' is named twice for [%s] (first on line %d)"
+                % (path, n, line, program, tests[line])
+            )
         else:
-            tests.append(line)
+            tests[line] = n
     return found
 
 
@@ -539,6 +545,20 @@ def cases():
                 flag + " with an empty path stops before running tests",
                 s == 2 and "Running " not in o,
             )
+        # Replacing m::ab with m::a leaves the line count unchanged but runs only m::a.
+        for flag in ("--ignored", "--without"):
+            names_tests.write_text("[p:some]\nm::a\n[p:some]\nm::a\n")
+            s, o = outcome([some], flag, str(names_tests))
+            expect(
+                flag + " refuses a repeated test before running the programs",
+                s == 2 and "m::a" in o and "Running " not in o,
+            )
+        names_tests.write_text("[p:some]\nm::a\n[p:other]\nm::a\n")
+        s, o = outcome([some, dict(some, name="p:other")], "--ignored", str(names_tests))
+        expect(
+            "two programs can have tests of the same name",
+            s == 0 and o.count("given: --ignored --exact m::a\n") == 2,
+        )
         names_tests.write_text("[p:unwell]\nm::a\n")
         s, o = outcome(
             [stand_in("unwell", 'echo "m::a: test"; exit 3')],

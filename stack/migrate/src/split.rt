@@ -6,23 +6,36 @@
 //! Both databases run one statement at a time, and a migration is easier
 //! to read as a file with several. A `;` ends a statement unless it sits in
 //! `'...'` or `"..."` (a doubled quote stays inside) or in a comment.
-//! Comments (`-- ...` to the line end, `/* ... */`, which nest as in
-//! PostgreSQL) are replaced by a space, so they work on both databases; the
-//! line end after a `--` comment stays.
-//! Empty statements are dropped.
+//! Comments are taken out, so they work on both databases. A `-- ...` comment
+//! ends at a line feed or a carriage return, and that character stays; at the
+//! end of the input a space is put for it. A `/* ... */` comment, which nests
+//! as in PostgreSQL, becomes a space. PostgreSQL joins two strings with a line
+//! end between them, but not when a `/* ... */` comment stands there too. So
+//! when white space before a quote had such a comment in it, its line ends
+//! become spaces. Empty statements are dropped.
 //!
 //! What it refuses, because it cannot see the end of the statement there:
 //! `$` (dollar quoting) outside a quote or comment, `E'...'` strings (they
 //! escape with a backslash), and a quote or `/*` that never closes.
 
+/// What may stand beside a comment between two strings. PostgreSQL 16 refuses the vertical tab, 17 takes it as a blank.
+const BLANKS: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
+
 /// The statements of `sql`, trimmed, without their `;`.
 pub fn statements(sql: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut current = String::new();
+    // Whether the blanks and comments just before this character have a `/*` comment in them.
+    let mut block_comment = false;
     let mut chars = sql.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\'' | '"' => {
+                if std::mem::take(&mut block_comment) {
+                    let word_end = current.trim_end_matches(BLANKS).len();
+                    let space = current.split_off(word_end).replace(['\n', '\r'], " ");
+                    current.push_str(&space);
+                }
                 current.push(c);
                 loop {
                     match chars.next() {
@@ -64,13 +77,20 @@ pub fn statements(sql: &str) -> Result<Vec<String>, String> {
                     }
                 }
                 current.push(' ');
+                block_comment = true;
             }
-            ';' => finish(&mut current, &mut out),
+            ';' => {
+                block_comment = false;
+                finish(&mut current, &mut out);
+            }
             '$' => return Err("dollar quoting ($) is not supported".into()),
             'e' | 'E' if chars.peek() == Some(&'\'') && !current.chars().next_back().is_some_and(is_word) => {
                 return Err("E'...' strings are not supported".into());
             }
-            other => current.push(other),
+            other => {
+                block_comment &= BLANKS.contains(&other);
+                current.push(other);
+            }
         }
     }
     finish(&mut current, &mut out);
@@ -81,6 +101,7 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Ends a statement: keeps it, trimmed, unless it is empty.
 fn finish(current: &mut String, out: &mut Vec<String>) {
     let statement = current.trim();
     if !statement.is_empty() {

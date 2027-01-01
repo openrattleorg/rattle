@@ -1,0 +1,64 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- All four conversions are functions of bit patterns. In particular the sign
+-- field is independent of the magnitude, even for zeros and NaNs.
+
+from Prim.Native.Nat use log2, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+pub from Rattle.core.specs.Numbers.Bits use of_f32
+from RattleIeee.Arithmetic use closest
+from native.Bool use eqb, ltb
+from std.Bool use cond
+
+-- A nonzero subnormal is f times 2^-24. Its leading bit becomes implicit
+-- and its exponent is log2 f - 24, with bias 127 in the destination.
+abbrev pub normalized : ℕ → ℕ
+normalized f =
+    let k = log2 f in (k + 103) * 2 ^ 23 + (f * 2 ^ (23 - k) - 2 ^ 23)
+
+abbrev pub widened : ℕ → ℕ
+widened m =
+    let e = m / 2 ^ 10 in
+    let f = m % 2 ^ 10 in
+    cond (eqb e 0) (cond (eqb f 0) 0 (normalized f))
+      (cond (eqb e 31) 255 (e + 112) * 2 ^ 23 + f * 2 ^ 13)
+
+abbrev pub f16_to_f32 : ℕ → ℕ
+f16_to_f32 b = b / 2 ^ 15 * 2 ^ 31 + widened (b % 2 ^ 15)
+
+abbrev pub bf16_to_f32 : ℕ → ℕ
+bf16_to_f32 b = b * 2 ^ 16
+
+-- Keep the top fraction bits of an infinity or NaN, including the quiet
+-- bit. A nonzero fraction must not become zero when truncated.
+abbrev pub payload : (f shift : ℕ) → ℕ
+payload f shift = cond (eqb f 0) 0 (cond (eqb (f / 2 ^ shift) 0) 1 (f / 2 ^ shift))
+
+-- The same nearest-integer operation (ties to even) as IEEE arithmetic.
+abbrev pub rounded : (n shift : ℕ) → ℕ
+rounded n shift = closest n (2 ^ shift)
+
+-- Below the first normal exponent, round in units of 2^-24. A binary32
+-- significand at biased exponent e has units of 2^(e-150). Exponents
+-- below 102 cannot reach half a unit. A carry from the fraction adds one
+-- to the exponent field, including at both ends of the normal range.
+abbrev pub to_binary16 : ℕ → ℕ
+to_binary16 m =
+    let e = m / 2 ^ 23 in
+    let f = m % 2 ^ 23 in
+    cond (eqb e 255) (31 * 2 ^ 10 + payload f 13)
+      (cond (ltb e 102) 0
+        (cond (ltb e 113) (rounded (2 ^ 23 + f) (126 - e))
+          (cond (ltb e 143) ((e - 112) * 2 ^ 10 + rounded f 13) (31 * 2 ^ 10))))
+
+abbrev pub to_bfloat16 : ℕ → ℕ
+to_bfloat16 m =
+    let e = m / 2 ^ 23 in
+    let f = m % 2 ^ 23 in
+    e * 2 ^ 7 + cond (eqb e 255) (payload f 16) (rounded f 16)
+
+abbrev pub f16_from_f32 : ℕ → ℕ
+f16_from_f32 b = b / 2 ^ 31 * 2 ^ 15 + to_binary16 (b % 2 ^ 31)
+
+abbrev pub bf16_from_f32 : ℕ → ℕ
+bf16_from_f32 b = b / 2 ^ 31 * 2 ^ 15 + to_bfloat16 (b % 2 ^ 31)

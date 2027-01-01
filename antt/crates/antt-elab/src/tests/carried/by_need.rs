@@ -1798,6 +1798,10 @@ impl antt_terms::native::NativeExtension for Nat {
     fn name(&self) -> &'static str {
         "nat"
     }
+    // (it stands in for antt's own: no other extension has literals)
+    fn comes_with_antt(&self) -> bool {
+        true
+    }
     fn summary(&self) -> &'static str {
         "small literals"
     }

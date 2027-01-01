@@ -1,0 +1,119 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::fmt;
+use std::ops::Sub;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Minute(u32);
+
+impl Sub for Minute {
+    type Output = u32;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        self.0 - rhs.0
+    }
+}
+
+impl fmt::Display for Minute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:02}:{:02}", self.0 / 60, self.0 % 60)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Interval {
+    start: Minute,
+    end: Minute,
+}
+
+impl Interval {
+    fn new(sh: u32, sm: u32, eh: u32, em: u32) -> Self {
+        let start = Minute(sh * 60 + sm);
+        let end = Minute(eh * 60 + em);
+        assert!(start < end, "interval must have positive length");
+        Interval { start, end }
+    }
+
+    fn len(self) -> u32 {
+        self.end - self.start
+    }
+
+    fn touches(self, other: Interval) -> bool {
+        other.start <= self.end
+    }
+}
+
+impl fmt::Display for Interval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{} ({}m)", self.start, self.end, self.len())
+    }
+}
+
+fn merge_all(mut raw: Vec<Interval>) -> Vec<Interval> {
+    raw.sort();
+    let mut merged: Vec<Interval> = Vec::new();
+    for item in raw {
+        match merged.last_mut() {
+            Some(prev) if prev.touches(item) => {
+                if item.end > prev.end {
+                    prev.end = item.end;
+                }
+            }
+            _ => merged.push(item),
+        }
+    }
+    merged
+}
+
+fn find_gaps(busy: &[Interval], day: Interval) -> Vec<Interval> {
+    let mut cursor = day.start;
+    let mut gaps = Vec::new();
+    for &slot in busy {
+        if slot.end <= day.start || slot.start >= day.end {
+            continue;
+        }
+        if slot.start > cursor {
+            gaps.push(Interval { start: cursor, end: slot.start });
+        }
+        if slot.end > cursor {
+            cursor = slot.end;
+        }
+    }
+    if cursor < day.end {
+        gaps.push(Interval { start: cursor, end: day.end });
+    }
+    gaps
+}
+
+fn print_list(heading: &str, items: &[Interval]) {
+    let total: u32 = items.iter().map(|i| i.len()).sum();
+    println!("{heading} ({total}m):");
+    for item in items {
+        println!("  {item}");
+    }
+}
+
+fn main() {
+    let day = Interval::new(8, 0, 18, 0);
+    let bookings = vec![
+        Interval::new(10, 30, 12, 0),
+        Interval::new(9, 0, 10, 0),
+        Interval::new(10, 0, 10, 45),
+        Interval::new(14, 0, 15, 30),
+        Interval::new(14, 30, 16, 0),
+        Interval::new(17, 15, 18, 0),
+    ];
+
+    let merged = merge_all(bookings);
+    let free = find_gaps(&merged, day);
+
+    print_list("busy", &merged);
+    print_list("free", &free);
+
+    if let Some(longest) = free.iter().max_by_key(|slot| slot.len()) {
+        println!("longest free slot: {longest}");
+    }
+}

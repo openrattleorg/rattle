@@ -44,6 +44,36 @@ pub fn only_mod_lines(text: &str) -> bool {
     lines.peek().is_some() && lines.all(|l| mod_line(l).is_some())
 }
 
+/// Refuses a tree with a symbolic link in it, or that is one: a file written or removed through
+/// one could be outside the tree. Asked before the first file of a run is written or removed, so
+/// that a link does not stop a run half way. A tree that is not there yet has none.
+pub fn refuse_links(root: &Path) -> std::io::Result<()> {
+    // (a `/` or `/.` at the end would have the system look at what a link leads to)
+    let mut paths = vec![root.components().collect::<std::path::PathBuf>()];
+    while let Some(path) = paths.pop() {
+        let kind = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m.file_type(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if kind.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a symbolic link: agda2antt writes and removes nothing through one",
+                    path.display()
+                ),
+            ));
+        }
+        if kind.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                paths.push(entry?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn files_under(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let p = entry?.path();
@@ -115,6 +145,7 @@ fn with_children(module: &str, text: &str, children: &BTreeSet<String>) -> Strin
 /// where they are missing, up to the root, and every file gets exactly the lines of the
 /// children that it has.
 pub fn lay(src: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    refuse_links(src)?;
     let mut files = Vec::new();
     files_under(src, &mut files)?;
     files.sort();
@@ -247,6 +278,38 @@ mod tests {
         lay(&dir).unwrap();
         let kept = "-- Copyright X\n\npub mod D\n";
         assert_eq!(read("Lib.antt").as_deref(), Some(kept));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_tree_is_not_left_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("agda2antt-tree-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (src, outside) = (dir.join("src"), dir.join("outside"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("A.antt"), "pub mod Gone\n").unwrap();
+        symlink(&outside, src.join("Dir")).unwrap();
+        assert!(lay(&src).is_err());
+        // a linked module that would be written is refused, and its target stays as it was
+        std::fs::remove_file(src.join("Dir")).unwrap();
+        std::fs::write(outside.join("P.antt"), "pub p : T\n").unwrap();
+        symlink(outside.join("P.antt"), src.join("P.antt")).unwrap();
+        std::fs::create_dir_all(src.join("P")).unwrap();
+        std::fs::write(src.join("P").join("C.antt"), "pub c : T\n").unwrap();
+        assert!(lay(&src).is_err());
+        // nor is a root that is a link itself, which alone would refuse here
+        std::fs::remove_file(src.join("P.antt")).unwrap();
+        symlink(&src, dir.join("linked")).unwrap();
+        for end in ["", "/", "/."] {
+            assert!(lay(Path::new(&format!("{}{end}", dir.join("linked").display()))).is_err());
+        }
+        assert!(!src.join("P.antt").exists());
+        let read = |at: &str| std::fs::read_to_string(outside.join(at)).unwrap();
+        assert_eq!(read("A.antt"), "pub mod Gone\n");
+        assert_eq!(read("P.antt"), "pub p : T\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

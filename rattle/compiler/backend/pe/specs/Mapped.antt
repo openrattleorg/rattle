@@ -1,0 +1,141 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `mapped::tables` and `mapped::write_headers` make, for an image whose sections lie at the same offsets in the
+-- file as in memory, on pages. Each number is one in Microsoft's "PE Format" specification, whose section is named
+-- beside it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb
+from native.List use length, replicate
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from Rattle.pe.specs use align_up, debug_block, directory, dos_stub, u16, u32, u64
+from Rattle.pe.specs.Imports use
+    Dll, all_hint_names, directory_bytes, dll_names, import_directory, lookup_tables, thunk_bytes
+
+-- Zeros up to the next multiple of `alignment`.
+abbrev pub pad : ℕ → List ℕ → List ℕ
+pad alignment bytes = bytes ++ replicate (align_up (length bytes) alignment - length bytes) 0
+
+-- The tables that follow the last section, from the start of them: the import address table (`slots_bytes`, and
+-- `Imports.slot` in it), the import directory table, the lookup tables, the hint/name entries, the DLL names, zeros to
+-- a multiple of 4, the base relocation table and the debug directory.
+abbrev pub slots_bytes : List Dll → ℕ
+slots_bytes dlls = thunk_bytes dlls
+
+abbrev pub hint_names_at : List Dll → ℕ
+hint_names_at dlls = slots_bytes dlls + directory_bytes dlls + slots_bytes dlls
+
+abbrev pub dll_names_at : List Dll → ℕ
+dll_names_at dlls = hint_names_at dlls + length (all_hint_names dlls)
+
+-- "The .reloc Section": a block starts on a multiple of 4.
+abbrev pub relocations_at : List Dll → ℕ
+relocations_at dlls = align_up (dll_names_at dlls + length (dll_names dlls)) 4
+
+-- One block: page 0, size 12, and two entries of type 0, IMAGE_REL_BASED_ABSOLUTE ("Base Relocation Types": "The base
+-- relocation is skipped").
+abbrev pub no_relocations : List ℕ
+no_relocations = u32 0 ++ u32 12 ++ u16 0 ++ u16 0
+
+abbrev pub debug_at : List Dll → ℕ
+debug_at dlls = relocations_at dlls + length no_relocations
+
+-- "The .idata Section", with the parts in the order above, at address `rva`.
+abbrev pub import_tables : ℕ → List Dll → List ℕ
+import_tables rva dlls =
+  let hints = rva + hint_names_at dlls in
+  lookup_tables hints dlls
+  ++ import_directory
+      (rva + slots_bytes dlls + directory_bytes dlls) (rva + dll_names_at dlls) rva dlls
+  ++ lookup_tables hints dlls
+  ++ all_hint_names dlls
+  ++ dll_names dlls
+
+-- All of it, filled with zeros to a page. "Debug Directory (Image Only)": `debug_block`, whose data is right after the
+-- entry of 28 bytes. Its file pointer and its hash are 0 here: `build_id::seal` fills them in.
+abbrev pub tables : ℕ → List Dll → List ℕ
+tables rva dlls =
+  pad 4096
+    (pad 4 (import_tables rva dlls)
+      ++ no_relocations
+      ++ debug_block (rva + debug_at dlls + 28) 0 (replicate 32 0))
+
+-- A section of the image: `name` is its eight bytes.
+pub record Section : Type 0 where
+  pub name : List ℕ
+  pub rva : ℕ
+  pub memory : ℕ
+  pub offset : ℕ
+  pub raw : ℕ
+  pub flags : ℕ
+
+-- "Section Flags": IMAGE_SCN_MEM_EXECUTE is bit 29 (0x20000000).
+abbrev pub executes : Section → ℕ
+executes section = section.flags / 536870912 % 2
+
+-- "Optional Header Standard Fields": SizeOfCode and SizeOfInitializedData are the sums over the sections with and
+-- without code, SizeOfUninitializedData the zeros that the file does not hold, and BaseOfCode the address of the
+-- section with code (the last one, if there are more; 0 if there is none).
+abbrev pub code_size : List Section → ℕ
+code_size [] = 0
+code_size (s ∷ ss) = cond (eqb (executes s) 1) s.raw 0 + code_size ss
+
+abbrev pub initialized_size : List Section → ℕ
+initialized_size [] = 0
+initialized_size (s ∷ ss) = cond (eqb (executes s) 1) 0 s.raw + initialized_size ss
+
+abbrev pub uninitialized_size : List Section → ℕ
+uninitialized_size [] = 0
+uninitialized_size (s ∷ ss) = (s.memory - s.raw) + uninitialized_size ss
+
+abbrev pub base_of_code : ℕ → List Section → ℕ
+base_of_code found [] = found
+base_of_code found (s ∷ ss) = base_of_code (cond (eqb (executes s) 1) s.rva found) ss
+
+-- "Section Table (Section Headers)": 40 bytes, with no relocations and no line numbers.
+abbrev pub section_entry : Section → List ℕ
+section_entry s =
+  s.name ++ u32 s.memory ++ u32 s.rva ++ u32 s.raw ++ u32 s.offset ++ replicate 12 0 ++ u32 s.flags
+
+abbrev pub section_entries : List Section → List ℕ
+section_entries [] = []
+section_entries (s ∷ ss) = section_entry s ++ section_entries ss
+
+-- "Optional Header Data Directories": 1 the import table, 5 the base relocation table, 6 the debug directory, 12 the
+-- IAT. `at` is the address of `tables`, and `relocations` the relocation table's place in them.
+abbrev pub directories : List Dll → ℕ → ℕ → List ℕ
+directories dlls at relocations =
+  directory 0 0
+  ++ directory (at + slots_bytes dlls) (directory_bytes dlls)
+  ++ replicate 24 0
+  ++ directory (at + relocations) 12
+  ++ directory (at + relocations + 12) 28
+  ++ replicate 40 0
+  ++ directory at (slots_bytes dlls)
+  ++ replicate 24 0
+
+-- "MS-DOS Stub", "COFF File Header", "Optional Header Windows-Specific Fields": the headers, in one page. SectionAlignment,
+-- FileAlignment and SizeOfHeaders are 4096. `stack` is the size of the first thread's stack, all committed but two pages.
+--
+-- The section table fits in the page for at most 92 sections. For more, this is longer than a page, and
+-- `write_headers` cuts it off there: it is equal to this only for up to 92.
+abbrev pub headers : List Section → ℕ → ℕ → List Dll → ℕ → ℕ → ℕ → List ℕ
+headers sections entry image_size dlls at relocations stack =
+  pad 4096
+    (dos_stub
+      ++ (80 ∷ 69 ∷ 0 ∷ 0 ∷ [])                                    -- "PE\0\0"
+      ++ u16 34404 ++ u16 (length sections) ++ u32 0 ++ u32 0 ++ u32 0 -- AMD64; stamp 0; no symbols
+      ++ u16 240 ++ u16 34                                         -- EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+      ++ u16 523 ++ u16 0                                          -- PE32+, linker version 0.0
+      ++ u32 (code_size sections) ++ u32 (initialized_size sections) ++ u32 (uninitialized_size sections)
+      ++ u32 entry ++ u32 (base_of_code 0 sections)
+      ++ u64 5368709120 ++ u32 4096 ++ u32 4096                    -- ImageBase 0x140000000
+      ++ u16 6 ++ u16 0 ++ u16 0 ++ u16 0 ++ u16 6 ++ u16 0        -- versions
+      ++ u32 0 ++ u32 image_size ++ u32 4096 ++ u32 0
+      ++ u16 3 ++ u16 352                                          -- console; HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+      ++ u64 stack ++ u64 (stack - 8192) ++ u64 1048576 ++ u64 4096
+      ++ u32 0 ++ u32 16
+      ++ directories dlls at relocations
+      ++ section_entries sections)

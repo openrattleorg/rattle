@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Rattle Foundation contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
 fn listed() -> Vec<u8>
@@ -82,6 +83,36 @@ fn grown() -> Vec<u8>
     items
 }
 
+// Keep, match, keep, match. Compare with the value left by the previous call,
+// both before the first gap and after it.
+fn comparing_neighbors() -> Vec<u8>
+    ensures { result ≡ [ 1, 3, 4 ] }
+{
+    let mut items = vec![2u8, 1, 10, 3, 11];
+    items.dedup_by(|later: &mut u8, earlier: &mut u8| -> bool
+        ensures {
+            (result ≡ ltb earlier.old later.old) × (later.new ≡ 9)
+            × (earlier.new ≡ cond result 4 later.old)
+        }
+    {
+        let same = *later > *earlier;
+        *earlier = if same { 4 } else { *later };
+        *later = 9;
+        same
+    });
+    items
+}
+
+fn no_pair<T: Drop, F>(mut items: Vec<T>, compare: F) -> Vec<T>
+where
+    F: FnMut(&mut T, &mut T) -> bool + Unconditional + Drop,
+    requires { length items ≤ 1 }
+    ensures { result ≡ items }
+{
+    items.dedup_by(compare);
+    items
+}
+
 fn without_repeats() -> Vec<u8>
     ensures { result ≡ [ 1, 2, 1 ] }
 {
@@ -95,6 +126,39 @@ fn pops_zero(items: &mut Vec<u8>) -> Option<u8>
     ensures { (result ≡ Some 0) × (items.new ≡ [ 1 ]) }
 {
     items.pop_if(|last: &mut u8| -> bool ensures { (result ≡ eqb last.old 0) × (last.new ≡ last.old) } { *last == 0 })
+}
+
+fn keeps_changed(first: u8, last: u8) -> (Option<u8>, Vec<u8>)
+    ensures { result ≡ (None, [ first, last / 2 ]) }
+{
+    let mut items = vec![first, last];
+    let removed = items.pop_if(|n: &mut u8| -> bool
+        ensures { (result ≡ false) × (n.new ≡ n.old / 2) }
+    {
+        *n /= 2;
+        false
+    });
+    (removed, items)
+}
+
+fn takes_changed(first: u8, last: u8) -> (Option<u8>, Vec<u8>)
+    ensures { result ≡ (Some (last / 2), [ first ]) }
+{
+    let mut items = vec![first, last];
+    let removed = items.pop_if(|n: &mut u8| -> bool
+        ensures { (result ≡ true) × (n.new ≡ n.old / 2) }
+    {
+        *n /= 2;
+        true
+    });
+    (removed, items)
+}
+
+fn no_last<F: FnOnce(&mut u8) -> bool + Unconditional + Drop>(test: F) -> Option<u8>
+    ensures { (result ≡ None) × F-Drop.dropped test }
+{
+    let mut items = Vec::<u8>::new();
+    items.pop_if(test)
 }
 
 #[partial]

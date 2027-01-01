@@ -36,16 +36,29 @@ pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 /// The length of a SHA-256 digest in bytes.
 pub const DIGEST_LEN: usize = 32;
 
-/// Access key ID and secret access key. The secret is kept out of `Debug`.
+/// Access key ID, secret access key, and optional STS/OIDC session token.
+/// The secret key and session token are kept out of `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub access_key: String,
     secret_key: String,
+    pub session_token: Option<String>,
 }
 
 impl Credentials {
+    /// Keys that last, with no session token.
     pub fn new(access_key: &str, secret_key: &str) -> Credentials {
-        Credentials { access_key: access_key.to_string(), secret_key: secret_key.to_string() }
+        Credentials {
+            access_key: access_key.to_string(),
+            secret_key: secret_key.to_string(),
+            session_token: None,
+        }
+    }
+
+    /// Attaches a temporary STS / OIDC session token (`x-amz-security-token`).
+    pub fn with_session_token(mut self, token: impl Into<String>) -> Self {
+        self.session_token = Some(token.into());
+        self
     }
 
     /// The secret key, for signing. Not exposed through `Debug`.
@@ -56,11 +69,14 @@ impl Credentials {
 
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The secret key is never printed.
-        f.debug_struct("Credentials")
-            .field("access_key", &self.access_key)
-            .field("secret_key", &"[redacted]")
-            .finish()
+        // The secret key and session token are never printed.
+        let mut s = f.debug_struct("Credentials");
+        s.field("access_key", &self.access_key)
+            .field("secret_key", &"[redacted]");
+        if self.session_token.is_some() {
+            s.field("session_token", &"[redacted]");
+        }
+        s.finish()
     }
 }
 
@@ -218,8 +234,9 @@ pub fn signing_key_for_test(secret: &str, date_stamp: &str, region: &str, servic
 /// `uri` is the encoded path (from `encode_path`).
 /// `query` is the encoded and sorted query string (from `encode_query`), or empty.
 /// `headers` are the extra headers to sign (e.g. `content-type`). The
-/// `host`, `x-amz-date` and `x-amz-content-sha256` headers are added
-/// automatically.
+/// `host`, `x-amz-date`, `x-amz-content-sha256` and (when
+/// `credentials.session_token` is `Some` and `headers` has none)
+/// `x-amz-security-token` headers are added automatically.
 /// `payload` is the request body; its SHA-256 is signed.
 /// `date` is the signing date and time, given by the caller.
 /// `region` and `service` name the AWS region and service (e.g. `"us-east-1"`, `"s3"`).
@@ -243,6 +260,10 @@ pub fn sign(
     all_headers.push(Header::new("host", host));
     all_headers.push(Header::new("x-amz-date", &amz_date));
     all_headers.push(Header::new("x-amz-content-sha256", &payload_hash));
+    let given = headers.iter().any(|header| header.name.eq_ignore_ascii_case("x-amz-security-token"));
+    if let Some(token) = credentials.session_token.as_ref().filter(|_| !given) {
+        all_headers.push(Header::new("x-amz-security-token", token));
+    }
 
     let (canonical, signed_headers) = canonical_request(method, uri, query, &all_headers, &payload_hash);
     let scope = format!("{}/{region}/{service}/{TERMINATOR}", date.date_stamp());
@@ -266,6 +287,10 @@ pub fn sign(
 ///
 /// The payload hash is `UNSIGNED-PAYLOAD`: the body is not signed, so this
 /// is for GET and HEAD requests where there is no body to protect.
+///
+/// With `credentials.session_token` the parameters hold it, as
+/// `X-Amz-Security-Token`, and the signature covers it, as Amazon S3 asks.
+/// Whoever has the URL can read the token. It is no use without the secret key.
 #[allow(clippy::too_many_arguments)]
 pub fn presign(
     credentials: &Credentials,
@@ -294,6 +319,9 @@ pub fn presign(
         Param { key: "X-Amz-Expires".into(), value: expires.to_string() },
         Param { key: "X-Amz-SignedHeaders".into(), value: "host".into() },
     ];
+    if let Some(token) = &credentials.session_token {
+        result.push(Param { key: "X-Amz-Security-Token".into(), value: token.clone() });
+    }
 
     // The caller's own parameters are signed too, but not returned: they are in the URL already.
     let mut all_params: Vec<Param> = query
@@ -301,7 +329,6 @@ pub fn presign(
         .map(|(k, v)| Param { key: k.clone(), value: v.clone() })
         .collect();
     all_params.extend(result.iter().cloned());
-
     let query_string = encode_query(&all_params);
     let (canonical, _signed) = canonical_request(method, uri, &query_string, &[host_header], UNSIGNED_PAYLOAD);
     let to_sign = string_to_sign(date, &scope, &canonical);

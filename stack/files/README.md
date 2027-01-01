@@ -70,7 +70,7 @@ The tag is made from the length and the modification time in nanoseconds: `"2710
 
 A file is never read whole. The head comes from the open handle (length and time are those of the file that is sent, not of another one put in its place after a `stat`), and the body goes out in pieces of at most 64 KiB.
 
-`Response::streaming` is chunked and has no length. A file has a known length, so `stack/http` has a second constructor, `Response::streaming_sized(status, length, pieces)`: the head has `Content-Length: length`, the pieces are written as they are, also for HTTP/1.0 and for `HEAD`, and `server` checks that the pieces add up to exactly `length`. That is the whole change to `http` and `server`, with their tests and controls.
+`Response::streaming` is chunked and has no length. A file has a known length, so `stack/http` has a second constructor, `Response::streaming_sized(status, length, pieces)`: the head has `Content-Length: length`, also for HTTP/1.0 and for `HEAD`. When there is a body, the pieces are written as they are, with no chunks, and `server` checks that they add up to exactly `length`. For `HEAD`, no piece is read or written. That is the whole change to `http` and `server`, with their tests and controls.
 
 What if the file changes while it is sent? The 200 and its head are out by then, so nothing can be said in words. Instead the body is cut and the connection closed:
 

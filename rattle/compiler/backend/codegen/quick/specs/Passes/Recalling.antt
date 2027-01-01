@@ -1,7 +1,7 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- When a load or a test that a run has made still holds.
+-- When a load, a sum or a test that a run has made still holds.
 
 from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌
 from Rattle.flat_ir.specs.Meaning use State, test
@@ -43,6 +43,13 @@ is_renamed _ = false
 
 abbrev pub renamed : (twin : ℕ → ℕ) → Op → Op
 renamed twin op = cond (is_renamed op.kind) (record op { a = twin op.a; b = twin op.b }) op
+
+abbrev pub is_repeatable : Op → Bool
+is_repeatable op = elim op.kind [
+  | Kind.Load ↦ true
+  | Kind.Alu ↦ eqb op.x 0
+  | _ ↦ false
+]
 
 abbrev pub as_load : Op → Op
 as_load store = record store { kind = Kind.Load; class = store.width; c = 0 }
@@ -87,19 +94,19 @@ mod _ (program : Program) where
         → passes (kind_at program from) ≡ true
         → Leads passes start at
 
-  -- ## Loads
+  -- ## Loads and sums
 
-  abbrev pub IsSameLoad : (twin : ℕ → ℕ) (first second : ℕ) → Type 0
-  IsSameLoad twin first second =
-      (kind_at program first ≡ Kind.Load)
+  abbrev pub IsSameWord : (twin : ℕ → ℕ) (first second : ℕ) → Type 0
+  IsSameWord twin first second =
+      ((kind_at program first ≡ Kind.Load) ⊎ (kind_at program first ≡ Kind.Alu))
       × (renamed twin (op_at program first) ≡ renamed twin (op_at program second))
 
-  pub record IsLoadedAgain (twin : ℕ → ℕ) (position : ℕ) : Type 0 where
+  pub record IsGivenAgain (twin : ℕ → ℕ) (position : ℕ) : Type 0 where
     pub from : ℕ
     pub at : ℕ
     pub is_before : IsBefore from at
     pub leads : Leads spares_memory at position
-    pub is_same : IsSameLoad twin from position
+    pub is_same : IsSameWord twin from position
     pub is_twin : twin position ≡ twin from
 
   abbrev pub may_forward : (store : Op) → Bool
@@ -124,7 +131,7 @@ mod _ (program : Program) where
     pub is_twin : twin position ≡ (op_at program from).c
 
   abbrev pub IsKnown : (twin : ℕ → ℕ) (position : ℕ) → Type 0
-  IsKnown twin position = IsLoadedAgain twin position ⊎ IsStoredBefore twin position
+  IsKnown twin position = IsGivenAgain twin position ⊎ IsStoredBefore twin position
 
   -- ## Tests
 

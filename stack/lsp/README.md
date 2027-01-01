@@ -13,9 +13,10 @@ with it over standard input and output. AnTT files have
 | Go to definition | Names and scopes, with the compiler's choice of method when available |
 | Hover: the declaration and its doc comment | The same |
 | Completion: variables, items, fields, methods, variants, keywords | Names and scopes |
-| Find references | Names and scopes, over the workspace if the name is public |
+| Find references | Names and scopes, over the workspace if the name is public, with the compiler's choice of method when available |
 | Document symbols: fields in their type, methods in their `impl` | The text of the file |
-| Rename | The same as references, and only where no place is in doubt |
+| Workspace symbols: search for a declaration by name | The outlines of the files in the workspace |
+| Rename | Names and scopes, and only where no place is in doubt |
 
 ## Errors
 
@@ -41,8 +42,8 @@ Without a command, navigation uses names and scopes alone.
 ## Go to a method
 
 When two types have a method called `len`, the compiler can tell which one
-`x.len()` calls. To use its answer for go to definition and hover, run
-`analysis` as the check command.
+`x.len()` calls. To use its answer for go to definition, hover and find
+references, run `analysis` as the check command.
 
 ```
 lsp -- rattle analysis src/lib.rt --crate-name hello --output {analysis} --interface /path/to/core.interface
@@ -72,8 +73,14 @@ not search them for declarations.
 This covers ordinary calls to methods in the same crate. If a function calls a macro,
 the compiler reports no method targets for that function, even for calls
 outside the expansion. Those calls, calls through traits and calls with
-explicit type arguments can still give several answers. References and
-rename keep their usual rules.
+explicit type arguments can still give several answers.
+
+Find references works from either a method declaration or a call. For
+example, a search for `A::len` leaves out calls known to use `B::len`.
+Calls that the compiler could not distinguish remain possible references.
+The compiler checks one configuration at a time, so a call can refer to a
+different method under another `#[cfg]`.
+Rename still needs to establish every use by name and scope.
 
 ## What it reads
 
@@ -143,6 +150,38 @@ References show each place that has the name and could mean it, which can be
 too many. Better answers need the declaration of each name, the type of each
 expression, and which name of AnTT each name in a contract or proof stands for.
 
+## Find a symbol in the workspace
+
+`workspace/symbol` searches the first folder the editor opened, including
+unsaved text. Without a folder it returns an empty list. Type the letters
+of a name in order, in either case. For example, `fb` finds `find_book`.
+Exact names come first. The answer has at most 500 entries, even for an
+empty query. Each entry leads to the name. The enclosing symbol helps
+tell methods apart. The server omits that label if it exceeds 1 KiB.
+Exact and partial matches each have a 4 MiB budget for names, URIs and
+labels before JSON encoding.
+
+Search runs in the background on the open documents as they were when
+you asked. The server still handles edits and other requests while it reads
+the folder. Send `$/cancelRequest` to stop a search between files.
+The server accepts up to 16 outstanding searches. Further requests get
+`RequestFailed` (−32803). Cancellation and shutdown answer outstanding
+searches with `RequestCancelled` (−32800).
+
+An unsaved buffer opened through a link inside the folder can supply
+the text of a file found directly by the search. If both are open, the
+direct path wins. Links never add files to the search.
+
+On Unix, the worker caches outlines for up to 512 files of at most
+64 KiB each. It compares inode, change time, modification time and size.
+On other platforms it reads closed files again for each search.
+
+Before reading a closed file or using its cached symbols, the server asks
+the OS for the path of the open file. It skips the file if the path is
+unavailable or differs from the one expected in the folder. On Linux this
+needs `/proc/self/fd`. On Unix the server opens the file in nonblocking
+mode so a named pipe cannot leave it waiting for a writer.
+
 ## Use it in an editor
 
 Build it: `STACK_OUT=DIR stack/test.sh lsp` leaves the program at `DIR/lsp`. Open
@@ -153,7 +192,9 @@ program, so they belong in your own settings and not in a project's.
 
 [editor/](editor) is an extension without dependencies. It gives `.rt` files
 highlighting, and starts the program for errors, hover, go to definition,
-find references, completion and rename. To try the unpublished extension, run:
+find references, completion, rename and workspace symbol search (Go to Symbol
+in Workspace). Open a folder containing a `.rt` file to search before opening
+the file itself. To try the unpublished extension, run:
 
 ```
 code --extensionDevelopmentPath=/path/to/rattle/stack/lsp/editor /path/to/project

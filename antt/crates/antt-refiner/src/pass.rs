@@ -99,6 +99,12 @@ impl El<'_, '_> {
         }
     }
 
+    /// The innermost `missing` binders left scope. Check the entire application,
+    /// including compound arguments, before keeping any part of a direct line.
+    fn uses_only_shared_terms(&self, value: Tm, missing: u32) -> bool {
+        self.free_in(value).iter().all(|&ix| ix >= missing)
+    }
+
     /// None: the lines come to nothing.
     fn composed(&mut self, cx: Cx, (g, passes): (Item, Passes), at: Place) -> Res<Option<Passed>> {
         let mut so_far: Option<Passed> = None;
@@ -167,23 +173,21 @@ impl El<'_, '_> {
                     }
                     // (it may stand in a block further out than the one that was applied)
                     let takes = (row.level_names.len(), row.block_params() as usize);
-                    // The set keeps a direct line only when its missing slots are unused.
-                    // Preserve the indices of outer parameters, never fill a live slot.
-                    if terms.len() < takes.1 && matches!(self.tree[passes.steps], [Step::Terms(_)])
-                    {
-                        let (under, value) = self.m.terms.lams(body);
-                        if under == row.block_params() && levels.len() >= takes.0 {
-                            let missing = under - terms.len() as u32;
-                            if self.free_in(value).iter().all(|&ix| ix >= missing) {
-                                terms.resize(takes.1, Val::STAR);
-                            }
-                        }
-                    }
-                    let (Some(levels), Some(terms)) = (levels.get(..takes.0), terms.get(..takes.1))
-                    else {
+                    let Some(levels) = levels.get(..takes.0) else {
                         return Ok(None);
                     };
                     let (under, value) = self.m.terms.lams(body);
+                    if terms.len() < takes.1 {
+                        if under != row.block_params()
+                            || !matches!(self.tree[passes.steps], [Step::Terms(_)])
+                            || !self.uses_only_shared_terms(value, under - terms.len() as u32)
+                        {
+                            return Ok(None);
+                        }
+                        // Preserve outer indices. No argument reads the added slots.
+                        terms.resize(takes.1, Val::STAR);
+                    }
+                    let terms = &terms[..takes.1];
                     let (head, args) = spine(self.m.terms, value);
                     if self.m.terms.def(head).is_none() || under != row.block_params() {
                         let item = Thing::Item(line);

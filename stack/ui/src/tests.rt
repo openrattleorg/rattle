@@ -400,6 +400,78 @@ fn text_cannot_open_a_tag() {
     assert_eq!(html, "<p title=\"&quot;&gt;&lt;script&gt;\">&lt;script&gt;alert(1)&lt;/script&gt;</p>");
 }
 
+/// A `<script>` with these texts, inside `around` if it isn't empty.
+fn script_in(around: &str, texts: &[&str]) -> String {
+    let texts = texts.iter().map(|text| Element::text(text));
+    let mut script = Element::node(Node::new("script").unwrap().with_children(texts).unwrap());
+    if !around.is_empty() {
+        // One element between the two: the rule holds at any depth.
+        let g = Node::new("g").unwrap().child(script).unwrap();
+        script = Element::node(Node::new(around).unwrap().child(Element::node(g)).unwrap());
+    }
+    render_to_string(&script)
+}
+
+#[test]
+fn a_script_goes_in_as_written() {
+    let html = script_in("", &["if (a < b && c) ", "{ [1].forEach(x => go('<b>')); }"]);
+    assert_eq!(html, "<script>if (a < b && c) { [1].forEach(x => go('<b>')); }</script>");
+    assert_eq!(script_in("div", &["a && b"]), "<div><g><script>a && b</script></g></div>");
+    assert_eq!(script_in("", &["</scr", " x </"]), "<script></scr x </</script>");
+}
+
+#[test]
+fn a_script_that_could_end_early_or_hide_its_end_stays_escaped() {
+    let hostile: [&[&str]; 6] =
+        [&["x</script><b>"], &["x</ScRiPt >"], &["x</scr", "ipt><b>"], &["<!-- <script>"], &["<!", "--"], &["<", "/script/"]];
+    for texts in hostile {
+        let html = script_in("", texts);
+        assert_eq!(html.matches('<').count(), 2, "{html}");
+    }
+    // An element among the texts: none of it is raw.
+    let b = Element::node(Node::new("b").unwrap());
+    let script = Node::new("script").unwrap().with_children([Element::text("a < 1"), b]).unwrap();
+    assert_eq!(render_to_string(&Element::node(script)), "<script>a &lt; 1<b></b></script>");
+}
+
+#[test]
+fn a_script_stays_escaped_where_a_parser_reads_its_text_as_markup() {
+    // In `<svg>` a script's text is markup, and `<noscript>` ends at the first `</noscript>` in it.
+    let around = ["svg", "math", "title", "textarea", "style", "noscript", "iframe", "noembed", "noframes", "xmp", "frameset"];
+    for around in around {
+        let html = script_in(around, &["</", around, "><img>"]);
+        assert_eq!(html, format!("<{around}><g><script>&lt;/{around}&gt;&lt;img&gt;</script></g></{around}>"));
+    }
+    // What comes after such an element is not in it, except after a `<frameset>`: a parser takes no script there.
+    for around in ["div", "svg"] {
+        let inner = Node::new("div").unwrap().child(Element::node(Node::new("frameset").unwrap())).unwrap();
+        let frames = Node::new(around).unwrap().child(Element::node(inner)).unwrap();
+        let page = Node::new("html").unwrap().child(Element::node(frames)).unwrap();
+        let script = Element::node(Node::new("script").unwrap().child(Element::text("<html onclick>")).unwrap());
+        let html = render_to_string(&Element::node(page.child(script).unwrap()));
+        assert!(html.ends_with("<script>&lt;html onclick&gt;</script></html>"), "{html}");
+    }
+    let script = Element::node(Node::new("script").unwrap().child(Element::text("a && b")).unwrap());
+    let div = Node::new("div").unwrap().with_children([Element::node(Node::new("svg").unwrap()), script]).unwrap();
+    assert_eq!(render_to_string(&Element::node(div)), "<div><svg></svg><script>a && b</script></div>");
+}
+
+#[test]
+fn a_script_stays_escaped_in_a_template_that_has_a_col() {
+    let node = |tag: &str, children: Vec<Element>| Element::node(Node::new(tag).unwrap().with_children(children).unwrap());
+    let script = || node("script", vec![Element::text("</template><img>")]);
+    let escaped = "<script>&lt;/template&gt;&lt;img&gt;</script>";
+    let page = node("p", vec![node("template", vec![node("col", vec![]), script()])]);
+    assert_eq!(render_to_string(&page), format!("<p><template><col>{escaped}</template></p>"));
+    // At any depth, on either side of the script, and with a template in between.
+    let page = node("template", vec![script(), node("html", vec![node("col", vec![])]), node("template", vec![script()])]);
+    assert_eq!(render_to_string(&page), format!("<template>{escaped}<html><col></html><template>{escaped}</template></template>"));
+    // A `<col>` in a table with no template around it, or beside the template, changes nothing.
+    let page = node("div", vec![node("table", vec![node("col", vec![])]), node("template", vec![script()]), script()]);
+    let raw = "<script></template><img></script>";
+    assert_eq!(render_to_string(&page), format!("<div><table><col></table><template>{raw}</template>{raw}</div>"));
+}
+
 #[test]
 fn terminal_rendering_concatenates_text_in_tree_order() {
     let span = Node::new("span").unwrap().child(Element::text("world")).unwrap();
@@ -591,4 +663,34 @@ fn svg_integration_points_and_prefixed_names_follow_the_parser() {
     for name in ["xml:lang", "xlink:href", "xmlns"] {
         assert_eq!(attr_namespace(name, HTML_NS), None, "{name}");
     }
+}
+
+#[test]
+fn a_patch_sets_only_attributes_that_the_builder_would_take() {
+    let built = Element::node(Node::new("a").unwrap().attr("href", "/here").unwrap());
+    let bad: [&[(&str, &str)]; 2] = [
+        &[("x><script>alert(1)</script", "")],
+        &[("id", "1"), ("ID", "2")],
+    ];
+    for list in bad {
+        let mut tree = built.clone();
+        let attrs = list.iter().map(|&(n, v)| (n.to_string(), v.to_string())).collect();
+        assert!(apply(&mut tree, &[Patch::SetAttrs { path: vec![], attrs }]).is_err(), "{list:?}");
+        assert_eq!(tree, built, "{list:?}");
+    }
+}
+
+#[test]
+fn children_namespace_keeps_svg_inside_an_ordinary_svg_element() {
+    use crate::svg::{SVG_NS, children_namespace};
+    let circle = Node::new("circle").unwrap();
+    assert_eq!(children_namespace(&circle, SVG_NS), SVG_NS);
+}
+
+#[test]
+fn children_namespace_keeps_a_non_svg_namespace_at_a_title() {
+    use crate::svg::children_namespace;
+    let title = Node::new("title").unwrap();
+    let parent_space = "urn:example:parent";
+    assert_eq!(children_namespace(&title, parent_space), parent_space);
 }

@@ -1,0 +1,38 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A function that C calls back checks its frame against the stack's real limit.
+//!
+//! Each level of an endless recursion has C call a function whose frame is 300 KiB, so the room
+//! shrinks about a KiB at a time. The callback has to stop at the stack's limit. Were its limit
+//! guessed from where its stack stands, its frame would reach beyond the room below the limit before
+//! Rattle's own checks stopped the recursion.
+//!
+//! In the case "fits" the recursion ends after 42 levels, which shows that the same callback works
+//! while there is room. The buffer is zeroed: left uninitialised, the baseline generator's frame for
+//! it is too large to slip past a guess.
+
+unsafe extern "C" {
+    safe fn call_back(function: extern "C" fn(u32) -> u32, argument: u32) -> u32;
+    fn mark(buffer: *mut u8) -> u32;
+}
+
+extern "C" fn back(argument: u32) -> u32 {
+    let mut buffer = [0u8; 307200];
+    argument + unsafe { mark(buffer.as_mut_ptr()) }
+}
+
+fn descend(depth: usize, end: usize) -> u32 {
+    if depth == end {
+        return 0;
+    }
+    let pad = [1u8; 1024];
+    assert!(call_back(back, depth as u32) == depth as u32 + 1);
+    descend(depth + 1, end) + pad[depth % 1024] as u32
+}
+
+fn main() -> u8 {
+    let fits = std::env::args().nth(1).as_deref() == Some("fits");
+    let end = if fits { 42 } else { usize::MAX };
+    std::thread::spawn_with_stack(1 << 20, move || descend(0, end)).join() as u8
+}

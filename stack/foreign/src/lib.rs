@@ -5,7 +5,8 @@
 //! `webview` (on macOS and Windows, windows with the system's web view), `program` (what a program and such a window say to
 //! each other, also for `foreign_gtk`, the window on Linux), `platform` (on macOS, the permission
 //! for the camera and the microphone, and the Dock icon's label) and `panel` (on macOS, the panels for
-//! choosing files). On Windows, `browser` opens links and `loopback` binds exclusive TCP listeners.
+//! choosing files). On both systems, `path` asks the OS for the path of an open file.
+//! On Windows, `browser` opens links and `loopback` binds exclusive TCP listeners.
 //! Never absorbs: any logic. A module here is one declaration, one `unsafe` block with its `SAFETY`
 //! comment, and a safe function that says what it does and does not promise; what to do with the
 //! answer belongs to the caller (`crypto::random` decides what a failure means). No crates.
@@ -15,6 +16,8 @@
 //! On Linux there is only `program`, which calls nothing: a call to another library here would make every program that
 //! uses `crypto` need the system's C library. On any other system the crate is empty.
 
+#[cfg(any(windows, target_os = "macos"))]
+pub mod path;
 #[cfg(windows)]
 pub mod browser;
 #[cfg(windows)]

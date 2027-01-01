@@ -14,12 +14,13 @@ A browser test that no longer clicks anything would pass for good. So when
 PLANTED's test passed, it runs once more on a copy of stack/ whose example app
 lost its click handler, and has to fail there for that reason.
 """
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+import subjects
 
 ROOT = Path(__file__).resolve().parents[2]
 # The longest takes about a minute; a page that never answers must not hold the runner.
@@ -45,11 +46,13 @@ def planted(stack, plant=PLANTED):
     test, file, old, new, reason = plant
     with tempfile.TemporaryDirectory(prefix="stack-browser-") as tmp:
         copy = Path(tmp) / "stack"
-        shutil.copytree(stack, copy, ignore=shutil.ignore_patterns("__pycache__", "target"))
+        subjects.copy_tree(stack, copy, ignore=("__pycache__", "target"))
         text = (copy / file).read_text(encoding="utf-8")
-        if text.count(old) != 1:
-            return f"the text of the planted bug occurs {text.count(old)} times in {file}, not once"
-        (copy / file).write_text(text.replace(old, new), encoding="utf-8")
+        try:
+            changed = subjects.replace_once(text, old, new, file)
+        except ValueError as err:
+            return str(err)
+        (copy / file).write_text(changed, encoding="utf-8")
         passed, said = run(copy, test)
     if passed:
         return f"{test} passes although {file} lost its click handler"

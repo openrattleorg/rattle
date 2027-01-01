@@ -438,6 +438,8 @@ impl<'a> ImplRef<'a> {
         methods
     }
 
+    /// Trait default methods this impl inherits, as this impl's synthesized child function items.
+    /// Used by [`Self::methods`] after the impl's own members.
     fn inherited_methods(self) -> Vec<FunctionRef<'a>> {
         let (items, mut methods) = (self.item.items, Vec::new());
         for id in items.get().inherited_methods(self.item.id()) {
@@ -451,6 +453,7 @@ impl<'a> ImplRef<'a> {
     }
 }
 
+/// Handle to a function or method item, paired with its signature.
 #[derive(Clone, Copy)]
 pub struct FunctionRef<'a> {
     item: ItemRef<'a>,
@@ -471,18 +474,21 @@ impl<'a> FunctionRef<'a> {
         self.item.items().get().is_supplied(self.item.id())
     }
 
+    /// The item handle for this function.
     pub fn item(self) -> ItemRef<'a>
         ensures { result ≡ self.item }
     {
         self.item
     }
 
+    /// This function's item id.
     pub fn id(self) -> ItemId
         ensures { result ≡ id_of self.item }
     {
         self.item.id()
     }
 
+    /// The underlying signature record for this function.
     pub fn get(self) -> &'a Signature
         ensures value { result.now ≡ self.signature.now }
         ensures kind { self.item.item.now.kind ≡ types.item-ItemKind.Function result.now }
@@ -490,6 +496,7 @@ impl<'a> FunctionRef<'a> {
         self.signature
     }
 
+    /// This function's type, as a `TypeRef` in the same item context.
     pub fn ty(self) -> TypeRef<'a>
         ensures item { IsOf self.item result }
         ensures ty { result.ty ≡ self.signature.now.ty }
@@ -498,6 +505,7 @@ impl<'a> FunctionRef<'a> {
         self.item.ty(self.signature.ty())
     }
 
+    /// This function's type viewed as a signature handle.
     pub fn signature(self) -> SignatureRef<'a>
         ensures item { IsOf self.item result.ty }
         ensures ty { result.ty.ty ≡ self.signature.now.ty }
@@ -516,6 +524,9 @@ impl<'a> FunctionRef<'a> {
         }
     }
 
+    /// This function's ownership classification (module, trait method, impl method, or trait final function).
+    /// For synthesized readers this can differ from source location; some impl-constant readers are classified as module-owned.
+    /// `OwnerRef::Final` means the trait owns a `final fn` or a synthesized trait-constant reader; no impl can override it.
     pub fn owner(self) -> OwnerRef<'a>
         ensures { ReadsOwner self.item self.signature.now.owner result }
     {
@@ -528,11 +539,13 @@ impl<'a> FunctionRef<'a> {
     }
 }
 
+/// Ownership classification for a function or method.
 #[derive(Clone, Copy)]
 pub enum OwnerRef<'a> {
     Module,
-    /// With the method's index.
+    /// A trait method, with its index in the trait.
     Trait(TraitRef<'a>, u32),
     Impl(ImplRef<'a>),
+    /// The trait that owns a `final fn` or a synthesized trait-constant reader.
     Final(TraitRef<'a>),
 }

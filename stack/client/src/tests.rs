@@ -3,14 +3,14 @@
 //! loopback sockets, against `server` and against a hand-written peer.
 
 use crate::request::Request;
-use crate::response::{chunk_error, chunk_limits, framing, parse_head, Framing, Head, Parsed};
+use crate::response::{chunk_error, chunk_limits, framing, parse_head, parse_more, Framing, Head, Parsed};
 use http::chunked::Decoder;
 use crate::url::Url;
-use crate::{open, receive, resolve, send, Error, Options, Response, Within, MAX_INTERIM, WRITE_SLICE};
+use crate::{open, receive, resolve, send, unless_ended, Error, Options, Response, Within, MAX_INTERIM, WRITE_SLICE};
 use http::response::Response as Served;
 use http::router::Router;
 use server::{serve, Call, Handler};
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -230,6 +230,22 @@ fn every_prefix_of_a_head_is_incomplete_never_refused() {
     for cut in 0..input.len() {
         assert_eq!(parse_head(&input.as_bytes()[..cut], &options()), Ok(Parsed::Incomplete), "cut at {cut}");
     }
+}
+
+#[test]
+fn the_search_for_a_blank_line_resumes_and_starts_over_after_an_interim_answer() {
+    let first = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+    let next = b"HTTP/1.1 200 OK\r\n\r\nbody";
+    let mut seen = 0;
+    for cut in 0..first.len() {
+        assert_eq!(parse_more(&first[..cut], &options(), &mut seen), Ok(Parsed::Incomplete));
+        assert_eq!(seen, cut);
+    }
+    let Ok(Parsed::Done(head, used)) = parse_more(first, &options(), &mut seen) else { panic!() };
+    assert_eq!((head.status, used), (103, first.len()));
+    assert_eq!(seen, 0);
+    let Ok(Parsed::Done(head, used)) = parse_more(next, &options(), &mut seen) else { panic!() };
+    assert_eq!((head.status, &next[used..]), (200, &b"body"[..]));
 }
 
 #[test]
@@ -708,6 +724,43 @@ fn an_opened_chunked_body_may_be_longer_than_a_body_that_is_held_and_a_broken_on
 }
 
 #[test]
+fn an_opened_answer_keeps_its_head_when_the_first_chunk_is_broken() {
+    let head = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let bad_chunk = b"zz\r\n";
+
+    // One write: head and bad first chunk arrive together.
+    let mut together = head.to_vec();
+    together.extend_from_slice(bad_chunk);
+    let (address, thread) = peer(together, usize::MAX);
+    let mut opened = open(&get(&format!("http://{address}/s")), &options()).unwrap();
+    assert_eq!(opened.head.status, 503);
+    assert_eq!(opened.head.header("retry-after"), Some("7"));
+    let mut buf = [0u8; 8];
+    assert_eq!(opened.body.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    drop(opened);
+    thread.join().unwrap();
+
+    // Two writes: head arrives first, bad first chunk follows after `open` returns.
+    let (listener, address) = bind();
+    let (go, wait) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream.write_all(head).unwrap();
+        wait.recv().unwrap();
+        let _ = stream.write_all(bad_chunk);
+    });
+    let mut opened = open(&get(&format!("http://{address}/s")), &options()).unwrap();
+    assert_eq!(opened.head.status, 503);
+    assert_eq!(opened.head.header("retry-after"), Some("7"));
+    go.send(()).unwrap();
+    assert_eq!(opened.body.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    drop(opened);
+    thread.join().unwrap();
+}
+
+#[test]
 fn a_peer_that_trickles_a_size_line_cannot_hold_a_read_of_an_opened_body() {
     let (listener, address) = bind();
     let thread = std::thread::spawn(move || {
@@ -752,8 +805,7 @@ fn a_peer_that_sends_a_broken_answer_gets_an_error() {
 }
 
 #[test]
-// On macOS and Windows the reset that the close sends drops the answer the client had not read yet.
-#[cfg_attr(target_os = "macos", ignore = "macOS drops unread data when the peer resets")]
+// On Windows the reset that the close sends drops the answer the client had not read yet.
 #[cfg_attr(windows, ignore = "Windows drops unread data when the peer resets")]
 fn an_answer_sent_before_the_body_was_read_still_counts() {
     let (listener, address) = bind();
@@ -845,6 +897,28 @@ fn refusals_timeouts_and_a_trickling_peer_are_told_apart() {
     });
     assert_eq!(send(&get(&format!("http://{address}/")), &quick), Err(Error::Timeout));
     slow_body.join().unwrap();
+}
+
+#[test]
+fn a_connection_that_was_reset_says_so_and_not_that_its_timeout_was_refused() {
+    let (listener, address) = bind();
+    for write in [true, false] {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.write_all(b"unread").unwrap();
+        let theirs = listener.accept().unwrap().0;
+        theirs.peek(&mut [0]).unwrap();
+        // Closed with bytes still unread: that is a reset.
+        drop(theirs);
+        std::thread::sleep(Duration::from_millis(150));
+        let mut within = Within { stream, deadline: Instant::now() + Duration::from_secs(5) };
+        let error = if write { within.write(b"x") } else { within.read(&mut [0]) }.unwrap_err();
+        let ended = [io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionAborted, io::ErrorKind::BrokenPipe];
+        assert!(ended.contains(&error.kind()), "write: {write}, {error}");
+    }
+    // The same refusal on every system, and nothing else is left out.
+    assert!(unless_ended(Err(io::ErrorKind::InvalidInput.into())).is_ok());
+    let other = unless_ended(Err(io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(other.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 }
 
 #[test]

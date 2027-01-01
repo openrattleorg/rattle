@@ -234,11 +234,137 @@ fn only_the_src_and_href_that_name_an_asset_are_rewritten() {
 }
 
 #[test]
+fn each_picture_of_a_srcset_and_a_poster_is_rewritten() {
+    // Each `logo.png` below is one that a browser would load from `assets/`.
+    for html in [
+        "<img src=\"assets/img/logo.png\" srcset=\"assets/img/logo.png 1x, /assets/img/logo.png?v=2 2x\">",
+        "<source SRCSET='\n  ./assets/img/logo.png 640w,assets/img/logo.png\t1280w ,\r\n  assets/img/logo.png\r\n2x,assets/img/logo.png\x0c3x'>",
+        "<img srcset=\"assets/img/logo.png, assets/img/logo.png,, assets/img/logo.png 2x,\">",
+        "<source srcset=assets/img/logo.png><video poster=\"assets/img/logo.png\"></video><video poster=assets/img/logo.png>",
+        "<link rel=preload as=image imagesrcset=\"assets/img/logo.png 1x\" href=\"assets/img/logo.png\">",
+        "<img srcset=\"data:image/png;base64,AAAA 1x, assets/img/logo.png 2x\">",
+        "<video poster='  assets/img/logo.png?v=2\t'></video>",
+        "<video poster='assets/img/logo.png '></video>",
+    ] {
+        assert_eq!(page::rewrite(html, hashes, None).unwrap(), html.replace("logo.png", "logo.333.png"));
+    }
+    // A comma with no blank after it is part of the URL, and other sites' files and other attributes stay.
+    for html in [
+        "<img srcset=\"data:image/svg+xml,assets/img/logo.png 1x\"><img srcset=\"https://example.com/w_2,assets/img/logo.png 2x\">",
+        "<img srcset=\"\"><img srcset=\" , \"><img srcset><video poster=\"\"></video><video poster=\" \"></video>",
+        "<img data-srcset=\"assets/img/logo.png 2x\" alt=\"assets/img/logo.png 1x, assets/img/logo.png 2x\">",
+    ] {
+        assert_eq!(page::rewrite(html, hashes, None).unwrap(), html);
+    }
+}
+
+#[test]
+fn each_file_that_a_style_of_the_page_names_is_rewritten() {
+    // Each `logo.png` and `style.css` below is one that a browser would load from `assets/`.
+    for html in [
+        "<p style=\"color:red;background:url(assets/img/logo.png)\">x</p>",
+        "<p STYLE='background:url( \"/assets/img/logo.png?v=2\" ), url(./assets/img/logo.png#a)'>x</p>",
+        "<p style=background:url(assets/img/logo.png)>x</p>",
+        "<p style=\"background:url(&quot;assets/img/logo.png&quot;),url(&#39;assets/img/logo.png&#39;)\">x</p>",
+        "<p style='background:url(&#34;assets/img/logo.png&#34;),url(&apos;assets/img/logo.png&apos;)'>x</p>",
+        "<p style=\"background:url(&#x22;assets/img/logo.png&#x22;),url(&#x27;assets/img/logo.png&#x27;)\">x</p>",
+        "<style>@import \"assets/style.css\";\n@font-face { src: url('/assets/img/logo.png') }</style><p>\u{e9}</p>",
+        "<Style media=print>/* \u{e9} */ p { background: image-set(\"assets/img/logo.png\" 1x, url(assets/img/logo.png) 2x) }</STYLE>",
+        "<style>p { background: url(assets/img/logo.png) }",
+    ] {
+        let want = html.replace("logo.png", "logo.333.png").replace("style.css", "style.222.css");
+        assert_eq!(page::rewrite(html, hashes, None).unwrap(), want);
+    }
+    // Names in a comment, a string or other attributes, files of other places, and a script's text stay.
+    for html in [
+        "<style>/* url(assets/gone.png) */ p::before { content: \"url(assets/gone.png)\" }</style>",
+        "<p style=\"background:url(img/assets/gone.png),url(https://example.com/assets/gone.png),url(#a)\" data-style=\"background:url(assets/gone.png)\">",
+        "<p style>x</p><p style=\"\">y</p><style>p { background: url(img/a\\ b.png) }</style><p>url(assets/gone.png)</p><style/>",
+        "<script>const s = 'url(assets/gone.png)';</script>",
+    ] {
+        assert_eq!(page::rewrite(html, hashes, None).unwrap(), html);
+    }
+    let escaped = page::rewrite("<style>p { background: url(assets/img/l\\6fgo.png) }</style>", hashes, None).unwrap_err();
+    assert!(escaped.contains("assets/img/logo.png in a style with an escape"), "{escaped}");
+}
+
+#[test]
+fn an_address_names_the_file_that_a_browser_asks_for() {
+    // Each address, and what it is in the bundled page.
+    for (address, want) in [
+        ("assets/img/../img/logo.png", "assets/img/logo.333.png"),
+        ("/assets/./img/logo.png?v=../2#a%20b", "/assets/img/logo.333.png?v=../2#a%20b"),
+        ("./assets/img/%6cogo.png", "./assets/img/logo.333.png"),
+        ("assets/js/%2E%2e/img/logo.png", "assets/img/logo.333.png"),
+        ("././assets/../%61ssets/img/logo.png", "./assets/img/logo.333.png"),
+        ("img/../assets/style.css", "assets/style.222.css"),
+        ("%61ssets/style.css", "assets/style.222.css"),
+        (" \n/assets/style.css ", " \n/assets/style.222.css "),
+        // Not files of `assets/`.
+        ("../assets.png", "../assets.png"),
+        ("img/%zz.png", "img/%zz.png"),
+        ("//assets/style.css", "//assets/style.css"),
+        ("https://example.com/assets/../assets/style.css", "https://example.com/assets/../assets/style.css"),
+    ] {
+        for around in [("<img src=\"", "\">"), ("<p style=\"background:url('", "')\">x</p>"), ("<style>p { background: url(\"", "\") }</style>")] {
+            let page = |address: &str| format!("{}{address}{}", around.0, around.1);
+            // A string of CSS has no line break.
+            let line = |text: &str| if around.0.starts_with("<img") { text.to_owned() } else { text.replace('\n', " ") };
+            assert_eq!(page::rewrite(&page(&line(address)), hashes, None).unwrap(), page(&line(want)), "{address}");
+        }
+    }
+}
+
+#[test]
 fn a_page_that_names_a_missing_asset_is_an_error() {
     let error = page::rewrite("<script src=\"assets/gone.js\"></script>", hashes, None).unwrap_err();
     assert!(error.contains("assets/gone.js"), "{error}");
     assert!(page::rewrite("<img src=/assets/gone.png>", hashes, None).is_err());
-    assert!(page::rewrite("<a href=\"assets/\">folder</a>", hashes, None).is_ok());
+    assert!(page::rewrite("<img srcset=\"assets/img/logo.png 1x, assets/gone.png 2x\">", hashes, None).is_err());
+    assert!(page::rewrite("<video poster=assets/gone.png>", hashes, None).is_err());
+    assert!(page::rewrite("<p style=\"background:url(assets/gone.png)\">", hashes, None).is_err());
+    let error = page::rewrite("<p style=\"background:url('assets/&quot;\u{e9}\u{e9}\u{e9}\u{e9}.png')\">", hashes, None).unwrap_err();
+    assert!(error.contains("assets/&quot;\u{e9}\u{e9}\u{e9}\u{e9}.png, which"), "{error}");
+    assert!(page::rewrite("<style>@import url(assets/gone.css);</style>", hashes, None).is_err());
+    for folder in ["assets/", "assets/.", "assets/img/..", "/assets/img/%2e%2E#a"] {
+        let page = format!("<a href=\"{folder}\">folder</a>");
+        assert_eq!(page::rewrite(&page, hashes, None).unwrap(), page);
+    }
+    // What the error names is the file that a browser would ask for.
+    for (address, named) in [
+        ("assets/img/../gone.png", "assets/gone.png"),
+        ("assets/img/%67one.png", "assets/img/gone.png"),
+        ("assets//style.css", "assets//style.css"),
+        ("assets/style.css/", "assets/style.css/"),
+        ("assets/style.css/.", "assets/style.css/"),
+        ("assets/style.css/x/..", "assets/style.css/"),
+        ("assets/style.css/x/%2e.?a", "assets/style.css/"),
+        ("assets/js/../style.css/%2e", "assets/style.css/"),
+        ("assets/%zz.png", "assets/%zz.png"),
+        ("assets/../logo.png?a", "assets/../logo.png"),
+        ("assets/../../logo.png", "assets/../../logo.png"),
+        ("assets/caf\u{e9}.png", "assets/caf\u{e9}.png"),
+        ("assets/caf%C3%A9.png", "assets/caf\u{e9}.png"),
+    ] {
+        for page in [format!("<img src={address}>"), format!("<style>p {{ background: url({address}) }}</style>")] {
+            let error = page::rewrite(&page, hashes, None).unwrap_err();
+            assert_eq!(error, format!("the page names {named}, which is not in assets/"), "{address}");
+        }
+    }
+}
+
+#[test]
+fn serve_names_the_address_that_is_taken_and_the_folder_that_is_not_there() {
+    let dir = folder("serve-names");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let error = run::serve(&dir, port).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    assert!(error.to_string().starts_with(&format!("cannot listen on 127.0.0.1:{port}: ")), "{error}");
+    let gone = dir.join("gone");
+    let error = run::serve(&gone, port).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(error.to_string().starts_with(&format!("{}: ", gone.display())), "{error}");
 }
 
 #[test]
@@ -395,6 +521,31 @@ const SHOP: &str = r#"{"name": "Shop & <Co>", "id": "com.example.shop", "version
 
 #[test]
 fn an_apps_settings_are_taken_whole_or_refused_with_the_key_at_fault() {
+    assert!(package::valid_app_name("Café Shop"));
+    assert!(package::valid_app_name(&"é".repeat(64)));
+    assert!(!package::valid_app_name(&"é".repeat(65)));
+    assert!(!package::valid_app_name("Shop "));
+
+    assert!(package::valid_id("com.Ex-1.shop2"));
+    assert!(!package::valid_id("com..shop"));
+    let at_limit = format!("com.{}", "a".repeat(151));
+    assert!(package::valid_id(&at_limit));
+    assert!(!package::valid_id(&format!("{at_limit}a")));
+
+    for good in ["1.4.2", "0", "1.0.9999"] {
+        assert!(package::valid_version(good), "{good:?} was refused");
+    }
+    for bad in ["1.2.3.4", "1.01", "1.0.10000"] {
+        assert!(!package::valid_version(bad), "{bad:?} was taken");
+    }
+
+    for good in ["Example <shop@example.com>", "Café Shop <team+app@example.org>"] {
+        assert!(package::valid_maintainer(good), "{good:?} was refused");
+    }
+    for bad in ["Example <@example.com>", "Example <shop@>", " Example <shop@example.com>"] {
+        assert!(!package::valid_maintainer(bad), "{bad:?} was taken");
+    }
+
     let config = package::config(SHOP).unwrap();
     assert_eq!((config.name.as_str(), config.id.as_str(), config.version.as_str()), ("Shop & <Co>", "com.example.shop", "1.4.2"));
     assert_eq!((config.icon, config.resources, config.macos, config.copyright), (None, None, None, None));
@@ -414,7 +565,7 @@ fn an_apps_settings_are_taken_whole_or_refused_with_the_key_at_fault() {
         assert!(with(key, good).is_ok(), "{key} {good:?} was refused");
     }
     let longer = "a".repeat(package::MAX_NAME + 1);
-    for (key, bad) in [("name", ""), ("name", ".Shop"), ("name", "Shop."), ("name", " Shop"), ("name", "a/b"), ("name", "a:b"), ("name", "a\nb"),
+    for (key, bad) in [("name", ""), ("name", ".Shop"), ("name", "Shop."), ("name", " Shop"), ("name", "a/b"), ("name", "a:b"), ("name", "..\\\\x"), ("name", "\\\\b"), ("name", "a\nb"),
                        ("name", ".."), ("name", &longer), ("id", "shop"), ("id", ""), ("id", "com..shop"), ("id", "com.shop."), ("id", "com.my_shop"),
                        ("id", "com.é"), ("version", ""), ("version", "1.2.3.4"), ("version", "1."), ("version", "v1"), ("version", "01"),
                        ("version", "1-beta"), ("macos", "11.x"), ("copyright", "a\0"), ("nmae", "Shop"),
@@ -534,6 +685,51 @@ fn a_packaged_app_has_the_program_its_icon_and_its_files() {
     }
     let plist = fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
     assert!(plist.contains(&format!("<string>{}</string>", inside.file_name().unwrap().to_str().unwrap())));
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "only a Mac has these marks")]
+fn the_marks_and_the_lock_that_finder_puts_on_a_file_stay_out_of_the_app() {
+    let dir = settings("package-marks");
+    let prices = dir.join("files/deep/prices.txt");
+    let program_file = dir.join("shop");
+    fs::copy(program(), &program_file).unwrap();
+    let run_tool = |tool: &str, args: &[&str], path: &std::path::Path| {
+        assert!(std::process::Command::new(tool).args(args).arg(path).status().unwrap().success(), "{tool} {args:?}");
+    };
+    let marks = |path: &std::path::Path| String::from_utf8(std::process::Command::new("/usr/bin/xattr").arg(path).output().unwrap().stdout).unwrap();
+    // "Hide extension" in Finder's window about a file: the byte 0x10 of its flags.
+    let hidden = format!("{}10{}", "00".repeat(8), "00".repeat(23));
+    for path in [&prices, &program_file] {
+        run_tool("/usr/bin/xattr", &["-wx", "com.apple.FinderInfo", &hidden], path);
+        assert!(marks(path).contains("com.apple.FinderInfo"));
+    }
+    run_tool("/usr/bin/chflags", &["uchg"], &prices);
+    let (config, out) = (dir.join("app.json"), dir.join("out"));
+    let ask = run::Package { program: &program_file, config: &config, out: &out, sign: None, dmg: false };
+    let packaged = run::package(&ask).and_then(|_| run::package(&ask)); // the second one replaces the first
+    run_tool("/usr/bin/chflags", &["-R", "nouchg"], &dir); // so that the folder can go
+    let app = packaged.unwrap().app;
+    assert_eq!(names(&out), ["My Shop.app"], "something was left beside the app");
+    for copy in ["Contents/Resources/deep/prices.txt", "Contents/MacOS/shop"] {
+        assert!(!marks(&app.join(copy)).contains("com.apple.FinderInfo"), "{copy}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_resource_that_can_be_run_can_be_run_in_the_app() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = settings("package-modes");
+    for (name, mode) in [("tool.sh", 0o755), ("read-only.txt", 0o444)] {
+        fs::write(dir.join("files").join(name), "x").unwrap();
+        fs::set_permissions(dir.join("files").join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let ask = run::Package { program: &program(), config: &dir.join("app.json"), out: &dir.join("out"), sign: None, dmg: false };
+    let resources = run::package(&ask).unwrap().app.join("Contents/Resources");
+    for (name, mode) in [("tool.sh", 0o755), ("read-only.txt", 0o444)] {
+        assert_eq!(fs::metadata(resources.join(name)).unwrap().permissions().mode() & 0o777, mode, "{name}");
+    }
 }
 
 #[test]

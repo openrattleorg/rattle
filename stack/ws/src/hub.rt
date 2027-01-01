@@ -28,7 +28,7 @@
 //! No I/O: the caller takes messages from a subscriber and writes them to
 //! its socket.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -83,7 +83,17 @@ struct Inner {
     /// Room name to the queues of its subscribers, in join order. A
     /// subscriber in several rooms appears in each of them with the same
     /// queue: one queue serves every room the subscriber is in.
-    rooms: HashMap<String, Vec<Arc<Mutex<Queue>>>>,
+    /// A tree and not a hash table: clients may pick the names, and Rattle's hash table has a fixed seed.
+    rooms: BTreeMap<String, Vec<Arc<Mutex<Queue>>>>,
+    /// The same the other way round: the rooms each queue is in, by `place`, so that a subscriber that leaves need
+    /// not be looked for in every room. A queue that is in no room has no entry.
+    joined: BTreeMap<usize, BTreeSet<String>>,
+}
+
+/// The key of a queue in `Inner::joined`: where it is in memory. No other queue is there while the entry lives, as
+/// the rooms it names hold the queue.
+fn place(queue: &Arc<Mutex<Queue>>) -> usize {
+    Arc::as_ptr(queue) as usize
 }
 
 #[derive(Debug)]
@@ -135,7 +145,7 @@ impl Drop for LeavesOnDrop {
 impl Hub {
     pub fn new(limits: Limits) -> Hub {
         Hub {
-            inner: Arc::new(Mutex::new(Inner { limits, rooms: HashMap::new() })),
+            inner: Arc::new(Mutex::new(Inner { limits, rooms: BTreeMap::new(), joined: BTreeMap::new() })),
         }
     }
 
@@ -146,7 +156,7 @@ impl Hub {
         let mut inner = self.lock();
         check_join(&inner, room)?;
         let queue = Arc::new(Mutex::new(Queue { messages: VecDeque::new(), dropped: false, changed: Arc::default() }));
-        inner.rooms.entry(room.to_string()).or_default().push(Arc::clone(&queue));
+        add_to_room(&mut inner, room, &queue);
         let leaves = Arc::new(LeavesOnDrop { inner: Arc::clone(&self.inner), queue: Arc::clone(&queue) });
         Ok(Subscriber { inner: Arc::clone(&self.inner), queue, _leaves: leaves })
     }
@@ -181,7 +191,9 @@ impl Hub {
                     false
                 }
             };
-            if !full {
+            if full {
+                forget_room(&mut inner, room, &queue);
+            } else {
                 kept.push(queue);
             }
         }
@@ -234,13 +246,11 @@ impl Subscriber {
     /// so a dropped subscriber can rejoin.
     pub fn join(&self, room: &str) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(subscribers) = inner.rooms.get(room) {
-            if subscribers.iter().any(|sub| Arc::ptr_eq(sub, &self.queue)) {
-                return Ok(());
-            }
+        if inner.joined.get(&place(&self.queue)).is_some_and(|rooms| rooms.contains(room)) {
+            return Ok(());
         }
         check_join(&inner, room)?;
-        inner.rooms.entry(room.to_string()).or_default().push(Arc::clone(&self.queue));
+        add_to_room(&mut inner, room, &self.queue);
         self.queue.lock().unwrap_or_else(PoisonError::into_inner).dropped = false;
         Ok(())
     }
@@ -290,14 +300,7 @@ impl Subscriber {
     /// inspection.
     pub fn rooms(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut rooms: Vec<String> = inner
-            .rooms
-            .iter()
-            .filter(|(_, subscribers)| subscribers.iter().any(|sub| Arc::ptr_eq(sub, &self.queue)))
-            .map(|(name, _)| name.clone())
-            .collect();
-        rooms.sort();
-        rooms
+        inner.joined.get(&place(&self.queue)).into_iter().flatten().cloned().collect()
     }
 }
 
@@ -314,20 +317,33 @@ fn check_join(inner: &Inner, room: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Removes the subscriber's queue from every room and frees the rooms that
-/// become empty. The queue itself belongs to the subscriber's handle:
-/// leaving keeps it.
+/// Puts the subscriber's queue in `room`, which it is not in yet.
+fn add_to_room(inner: &mut Inner, room: &str, queue: &Arc<Mutex<Queue>>) {
+    inner.rooms.entry(room.to_string()).or_default().push(Arc::clone(queue));
+    inner.joined.entry(place(queue)).or_default().insert(room.to_string());
+}
+
+/// Notes that the subscriber's queue is no longer in `room`.
+fn forget_room(inner: &mut Inner, room: &str, queue: &Arc<Mutex<Queue>>) {
+    if let Some(names) = inner.joined.get_mut(&place(queue)) {
+        names.remove(room);
+        if names.is_empty() {
+            inner.joined.remove(&place(queue));
+        }
+    }
+}
+
+/// Removes the subscriber's queue from every room it is in and frees the
+/// rooms that become empty. The queue itself belongs to the subscriber's
+/// handle: leaving keeps it.
 fn remove_from_all_rooms(inner: &mut Inner, queue: &Arc<Mutex<Queue>>) {
-    let empty: Vec<String> = inner
-        .rooms
-        .iter_mut()
-        .filter_map(|(name, subscribers)| {
+    for name in inner.joined.remove(&place(queue)).unwrap_or_default() {
+        if let Some(subscribers) = inner.rooms.get_mut(&name) {
             subscribers.retain(|sub| !Arc::ptr_eq(sub, queue));
-            if subscribers.is_empty() { Some(name.clone()) } else { None }
-        })
-        .collect();
-    for name in empty {
-        inner.rooms.remove(&name);
+            if subscribers.is_empty() {
+                inner.rooms.remove(&name);
+            }
+        }
     }
 }
 

@@ -12,6 +12,8 @@ No check of a pull request runs these proofs: they take an hour and more. So a c
                    crate that is proved with it stands for all (Tree.shared)
                  - what a crate shows to others, its specs and lemmas: also the crates that name it in their deps, if
                    there are at most MOST_USERS
+  with_code()    the changed files but for sources in which only comments differ. Nothing is asked for those: no theorem
+                 is about a comment. If one moves a line that a proof names after all, due() finds it that night
   Tree.unstated() changed crates whose BUILD.bazel doesn't tell whether they have a theorem. None lands: a crate
                  without one says `proved = False`, and only then nothing is asked for it
   dropped()      crates that had a theorem on the base branch and have none after the merge. One lands only if the
@@ -34,6 +36,10 @@ Usage: landing_proofs.py REPO BRANCH BASE_REV HEAD_REV     (exit 0: free to land
                                                             pull request in $PR_BODY)
        landing_proofs.py due REPO                          (prints crates=... for GITHUB_OUTPUT; HEAD is main's)
 """
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import ast
 import datetime as dt
 import functools
@@ -59,6 +65,11 @@ CRATE_RULES = {"rattle_library", "rattle_binary", "printed_crate"}
 LEMMA_RULES = {"antt_library"}
 RUST_RULES = {"rust_library"}  # built by rustc, for the antt that checks proofs. It has no theorem of Rattle's
 CODE = re.compile(r"src/.*\.(rt|rs)")
+# A source from its start, as far as it takes to tell a comment from what only looks like one: a line with nothing but a
+# comment, or with nothing at all; a string or character; a comment behind code; what the reader below does not follow.
+PIECE = re.compile(r"""(?P<bare>^[ \t]*(?://[^\n]*)?(?:\n|(?<=[^\n])\Z))
+                       |\b[bc]?r(?P<marks>\#*)".*?"(?P=marks)|"(?:[^"\\]|\\.)*"|'(?:[^'\\\n]|\\[^\n][^'\n]*)'
+                       |//[^\n]*|(?P<unsure>/\*|")""", re.M | re.S | re.X)
 STD = "library/std"  # the largest proof with the logic that every crate has
 LIBRARY = {"library/core", STD}  # what every crate of the compiler rests on
 WITH_ALL_LEMMAS = "compiler/backend/passes/statics/executable"  # its logic is //compiler:logic, the largest
@@ -221,6 +232,24 @@ class Tree:
         if crate in self.users(files) or any((found := self.owner(path)) and found[0] == crate for path in files):
             return 0
         return 1 if any(map(self.shared, files)) else None
+
+
+def code_of(text):
+    """A source without the lines that are only a comment or empty. All of it when it has a block comment or a string
+    without an end, so that nothing is left out by mistake."""
+    if any(piece["unsure"] for piece in PIECE.finditer(text)):
+        return text
+    return PIECE.sub(lambda piece: "" if piece["bare"] is not None else piece[0], text)
+
+
+def with_code(files, old, new):
+    """These files but for the sources of crates in which only comments differ between the trees old and new."""
+    def same(path):
+        if not (found := new.part(path)) or not CODE.fullmatch(found[1]):
+            return False
+        before, after = old.read(path), new.read(path)
+        return None not in (before, after) and code_of(before) == code_of(after)
+    return [path for path in files if not same(path)]
 
 
 def dropped(old, new, files, moves):
@@ -413,13 +442,13 @@ def main(repo, branch, base, head, merged, files, soundness, ask=review_hold.pag
 
     def untouched(parent, commit):
         changed = differ(parent, commit)
-        return changed is not None and not tree.needs(changed)[0]
+        return changed is not None and not tree.needs(with_code(changed, tree_of(parent), tree_of(commit)))[0]
 
     try:
         unstated = tree.unstated(files)
         unnamed = [crate for crate in dropped(tree_of(base), tree_of(merged), files, lambda: moves(base, merged))
                    if not is_named(crate, soundness)]
-        needed, left_out = tree.needs(files)
+        needed, left_out = tree.needs(with_code(files, tree_of(base), tree_of(merged)))
         lacking = missing(repo, branch, needed, head, untouched, from_base(base), ask)
         is_fork = bool(lacking) and not git("branch", "-r", "--contains", head).stdout.strip()
     except (subprocess.CalledProcessError, SyntaxError, ValueError, KeyError, IndexError, TypeError) as error:

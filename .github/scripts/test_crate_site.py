@@ -49,7 +49,7 @@ from pathlib import Path
 
 import crate_index as B
 import crate_site as SITE
-from test_crate_site_markup import BIDI, Scan, check_headers_file, check_markup, html_files, policy_of, scan
+from crate_site_markup import BIDI, Scan, check_headers_file, check_markup, html_files, policy_of, scan
 
 HERE = Path(__file__).resolve().parent
 VECTORS = HERE / "crate_index_vectors"

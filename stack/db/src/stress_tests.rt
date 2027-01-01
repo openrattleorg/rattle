@@ -156,6 +156,7 @@ fn index_survives_failed_statements_and_multi_row_deletes() {
     assert_eq!(rows(&mut t, "SELECT id, v FROM item WHERE id = 12"), vec![vec![int(12), int(i64::MAX)]]);
     assert_eq!(rows(&mut t, "SELECT id, v FROM item WHERE id = 14"), vec![vec![int(14), int(40)]]);
     assert_eq!(rows(&mut t, "SELECT id FROM item ORDER BY id"), vec![vec![int(11)], vec![int(12)], vec![int(14)]]);
+    range_mutations_keep_the_index_true();
 }
 
 #[test]
@@ -313,11 +314,141 @@ fn random_operations_match_a_plain_model() {
                 let reversed = run_with(&mut t, "SELECT v, s FROM t WHERE ? = id", &[int(id)]).unwrap().rows;
                 assert_eq!(reversed, expected_point(&model, id), "{context}: reversed lookup {id}");
             }
+            if step % 5 == 0 {
+                let op = ["=", "<", "<=", ">", ">="][rng.below(5) as usize];
+                let bound = rng.below(201) as i64 - 100;
+                let by_index = run_with(&mut t, &format!("SELECT id, v, s FROM t WHERE id {op} ?"), &[int(bound)]).unwrap().rows;
+                // AND 1 is not a shape the index plans, so this reads the same
+                // filter by the ordinary scan: a reference for row set and order.
+                let by_scan = run_with(&mut t, &format!("SELECT id, v, s FROM t WHERE id {op} ? AND 1"), &[int(bound)]).unwrap().rows;
+                assert_eq!(by_index, by_scan, "{context}: range {op} {bound}");
+            }
         }
         for id in 0..72 {
             assert_eq!(point(&mut t, id), expected_point(&model, id), "seed {seed:#x}: final point lookup {id}");
         }
     }
+}
+
+// ---- primary-key ranges use the ordered index, in table order ----
+
+/// Whether `id` satisfies the comparison `op` against `bound`.
+fn id_matches(id: i64, op: &str, bound: i64) -> bool {
+    match op {
+        "=" => id == bound,
+        "<" => id < bound,
+        "<=" => id <= bound,
+        ">" => id > bound,
+        ">=" => id >= bound,
+        _ => unreachable!(),
+    }
+}
+
+/// The comparison `op` with its operands swapped, as SQL text.
+fn flipped(op: &str) -> &'static str {
+    match op {
+        "=" => "=",
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn primary_key_range_lookups_match_the_scan_in_insertion_order() {
+    let mut t = Tables::new();
+    run(&mut t, "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT)").unwrap();
+    let entries: [(i64, &str); 8] = [
+        (10, "ten"), (-1, "neg"), (5, "five"), (0, "zero"),
+        (i64::MAX, "max"), (i64::MIN, "min"), (2, "two"), (7, "seven"),
+    ];
+    for (id, label) in entries {
+        run_with(&mut t, "INSERT INTO t VALUES (?, ?)", &[int(id), text(label)]).unwrap();
+    }
+    let expected = |op: &str, bound: i64| -> Vec<Vec<Value>> {
+        entries
+            .iter()
+            .copied()
+            .filter(|(id, _)| id_matches(*id, op, bound))
+            .map(|(id, label)| vec![int(id), text(label)])
+            .collect()
+    };
+    for op in ["=", "<", "<=", ">", ">="] {
+        for bound in [i64::MIN, -1, 0, 2, 5, 7, 10, i64::MAX] {
+            let sql = format!("SELECT id, label FROM t WHERE id {op} ?");
+            assert_eq!(run_with(&mut t, &sql, &[int(bound)]).unwrap().rows, expected(op, bound), "{sql}, {bound}");
+            let reversed = format!("SELECT id, label FROM t WHERE ? {op} id");
+            assert_eq!(run_with(&mut t, &reversed, &[int(bound)]).unwrap().rows, expected(flipped(op), bound), "{reversed}, {bound}");
+        }
+        let literal = format!("SELECT id, label FROM t WHERE id {op} 5");
+        assert_eq!(rows(&mut t, &literal), expected(op, 5), "{literal}");
+    }
+    // Qualified names resolve to the same indexed column.
+    assert_eq!(rows(&mut t, "SELECT id, label FROM t AS x WHERE x.id >= 7"), expected(">=", 7));
+    // Every comparison with NULL is unknown and keeps no row.
+    for op in ["=", "<", "<=", ">", ">="] {
+        assert!(rows(&mut t, &format!("SELECT id FROM t WHERE id {op} NULL")).is_empty());
+    }
+    // Expressions and boolean shapes the index does not plan still scan correctly.
+    assert_eq!(rows(&mut t, "SELECT id, label FROM t WHERE id < 1 + 4"), expected("<", 5));
+    let both = entries.iter().copied().filter(|(id, _)| *id < 5 && *id > 0).map(|(id, label)| vec![int(id), text(label)]).collect::<Vec<_>>();
+    assert_eq!(rows(&mut t, "SELECT id, label FROM t WHERE id < 5 AND id > 0"), both);
+    let either = entries.iter().copied().filter(|(id, _)| *id < 2 || *id == 10).map(|(id, label)| vec![int(id), text(label)]).collect::<Vec<_>>();
+    assert_eq!(rows(&mut t, "SELECT id, label FROM t WHERE id < 2 OR id = 10"), either);
+    // A value of the wrong type still gets the comparison's own error.
+    assert!(run_with(&mut t, "SELECT id FROM t WHERE id < ?", &[text("5")]).unwrap_err().contains("can't take"));
+    assert!(run(&mut t, "SELECT id FROM t WHERE id >= '5'").unwrap_err().contains("can't take"));
+    // The index plan composes with count, aggregates, ORDER BY and LIMIT/OFFSET.
+    assert_eq!(run_with(&mut t, "SELECT count(*) FROM t WHERE id < ?", &[int(5)]).unwrap().rows, vec![vec![int(4)]]);
+    assert_eq!(run_with(&mut t, "SELECT sum(id), count(*) FROM t WHERE id < ?", &[int(5)]).unwrap().rows, vec![vec![int(i64::MIN + 1), int(4)]]);
+    assert_eq!(rows(&mut t, "SELECT id FROM t WHERE id < 5 ORDER BY id DESC LIMIT 3"), vec![vec![int(2)], vec![int(0)], vec![int(-1)]]);
+    let first_two = entries.iter().copied().filter(|(id, _)| id_matches(*id, "<", 5)).map(|(id, _)| vec![int(id)]).take(2).collect::<Vec<_>>();
+    assert_eq!(run_with(&mut t, "SELECT id FROM t WHERE id < ? LIMIT 2", &[int(5)]).unwrap().rows, first_two);
+    let skipped = entries.iter().copied().filter(|(id, _)| id_matches(*id, "<", 5)).map(|(id, _)| vec![int(id)]).skip(1).take(2).collect::<Vec<_>>();
+    assert_eq!(run_with(&mut t, "SELECT id FROM t WHERE id < ? LIMIT 2 OFFSET 1", &[int(5)]).unwrap().rows, skipped);
+}
+
+#[test]
+fn text_primary_key_range_keeps_row_order() {
+    let mut t = Tables::new();
+    run(&mut t, "CREATE TABLE word (word TEXT PRIMARY KEY, n INTEGER)").unwrap();
+    let entries = [("pear", 1), ("apple", 2), ("zoo", 3), ("", 4), ("mango", 5)];
+    for (word, n) in entries {
+        run_with(&mut t, "INSERT INTO word VALUES (?, ?)", &[text(word), int(n)]).unwrap();
+    }
+    assert_eq!(run_with(&mut t, "SELECT n FROM word WHERE word < ?", &[text("m")]).unwrap().rows, vec![vec![int(2)], vec![int(4)]]);
+    assert_eq!(run_with(&mut t, "SELECT n FROM word WHERE word >= ?", &[text("pear")]).unwrap().rows, vec![vec![int(1)], vec![int(3)]]);
+    assert_eq!(run_with(&mut t, "SELECT n FROM word WHERE ? <= word", &[text("zoo")]).unwrap().rows, vec![vec![int(3)]]);
+    assert!(run_with(&mut t, "SELECT n FROM word WHERE word < ?", &[int(1)]).unwrap_err().contains("can't take"));
+}
+
+/// Range-driven UPDATE and DELETE keep the ordered index in step: the later point
+/// lookups, range scans, ORDER BY and one refused statement all see the right rows.
+fn range_mutations_keep_the_index_true() {
+    let mut t = Tables::new();
+    run(&mut t, "CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    run(&mut t, "INSERT INTO u VALUES (4, 40), (1, 10), (3, 30), (2, 20), (5, 50)").unwrap();
+    assert_eq!(run(&mut t, "UPDATE u SET v = v + 1 WHERE id >= 3").unwrap().changed, 3);
+    assert_eq!(rows(&mut t, "SELECT id, v FROM u WHERE id >= 3"), vec![vec![int(4), int(41)], vec![int(3), int(31)], vec![int(5), int(51)]]);
+    assert_eq!(run(&mut t, "UPDATE u SET id = id + 10 WHERE id < 3").unwrap().changed, 2);
+    assert!(rows(&mut t, "SELECT id FROM u WHERE id = 1").is_empty());
+    assert_eq!(rows(&mut t, "SELECT id FROM u WHERE id = 11"), vec![vec![int(11)]]);
+    assert_eq!(rows(&mut t, "SELECT id FROM u ORDER BY id"), vec![vec![int(3)], vec![int(4)], vec![int(5)], vec![int(11)], vec![int(12)]]);
+    assert_eq!(run(&mut t, "DELETE FROM u WHERE id >= 10").unwrap().changed, 2);
+    assert!(rows(&mut t, "SELECT id FROM u WHERE id = 11").is_empty());
+    assert_eq!(rows(&mut t, "SELECT id FROM u"), vec![vec![int(4)], vec![int(3)], vec![int(5)]]);
+    run(&mut t, "INSERT INTO u VALUES (2, 20), (1, 10)").unwrap();
+    // Two updated rows would both become id 0: the statement is refused whole,
+    // and the old keys still find their rows afterwards.
+    assert!(run(&mut t, "UPDATE u SET id = id / 3 WHERE id < 4").is_err());
+    assert_eq!(rows(&mut t, "SELECT id, v FROM u WHERE id < 4"), vec![vec![int(3), int(31)], vec![int(2), int(20)], vec![int(1), int(10)]]);
+    assert_eq!(rows(&mut t, "SELECT v FROM u WHERE id = 3"), vec![vec![int(31)]]);
+    assert_eq!(run(&mut t, "UPDATE u SET id = id + 10 WHERE id >= 3").unwrap().changed, 3);
+    assert!(rows(&mut t, "SELECT id FROM u WHERE id = 3").is_empty());
+    assert_eq!(rows(&mut t, "SELECT id FROM u ORDER BY id"), vec![vec![int(1)], vec![int(2)], vec![int(13)], vec![int(14)], vec![int(15)]]);
+    assert_eq!(rows(&mut t, "SELECT v FROM u WHERE id = 15"), vec![vec![int(51)]]);
 }
 
 // ---- top-N ORDER BY keeps the stable order of the full sort ----
@@ -433,4 +564,73 @@ fn grouped_queries_match_a_map_model() {
             vec![int(3), int(1), int(1), int(12), int(12), int(12), int(12)],
         ]
     );
+}
+
+#[test]
+fn repeated_insert_delete_does_not_grow_indexes() {
+    let mut t = Tables::new();
+    run(&mut t, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    for cycle in 0..200 {
+        for i in 0..50 {
+            let id = i64::from(i);
+            run_with(&mut t, "INSERT INTO t VALUES (?, ?)", &[int(id), int(i64::from(cycle))]).unwrap();
+        }
+        let table = t.get("t").unwrap();
+        let (rows, key_index, key_order) = table.index_sizes();
+        assert_eq!(rows, 50, "cycle {cycle}: rows");
+        assert_eq!(key_index, 50, "cycle {cycle}: key_index");
+        assert_eq!(key_order, 50, "cycle {cycle}: key_order");
+        run(&mut t, "DELETE FROM t WHERE id >= 0").unwrap();
+        let table = t.get("t").unwrap();
+        let (rows, key_index, key_order) = table.index_sizes();
+        assert_eq!(rows, 0, "cycle {cycle}: rows after delete");
+        assert_eq!(key_index, 0, "cycle {cycle}: key_index after delete");
+        assert_eq!(key_order, 0, "cycle {cycle}: key_order after delete");
+    }
+}
+
+#[test]
+#[ignore]
+fn range_benchmark_narrow_and_wide() {
+    use std::time::Instant;
+
+    let mut t = Tables::new();
+    run(&mut t, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    for i in 0..100_000i64 {
+        run_with(&mut t, "INSERT INTO t VALUES (?, ?)", &[int(i), int(i)]).unwrap();
+    }
+
+    // Narrow range: about 100 rows (single comparison, index-planned).
+    let start = Instant::now();
+    let mut narrow = 0usize;
+    for _ in 0..200 {
+        let out = run_with(&mut t, "SELECT id, v FROM t WHERE id < ?", &[int(100)]).unwrap();
+        narrow = out.rows.len();
+    }
+    let narrow_elapsed = start.elapsed();
+
+    // Wide range: about 95,000 of 100,000 rows (single comparison, index-planned).
+    let start = Instant::now();
+    let mut wide = 0usize;
+    for _ in 0..20 {
+        let out = run_with(&mut t, "SELECT id, v FROM t WHERE id >= ?", &[int(5_000)]).unwrap();
+        wide = out.rows.len();
+    }
+    let wide_elapsed = start.elapsed();
+
+    // Ten range updates (single comparison, index-planned).
+    let start = Instant::now();
+    let mut changed = 0usize;
+    for k in 0..10i64 {
+        let out = run(&mut t, &format!("UPDATE t SET v = {} WHERE id >= 90000", k)).unwrap();
+        changed += out.changed;
+    }
+    let update_elapsed = start.elapsed();
+
+    eprintln!("narrow range rows={narrow} 200x took {:?}", narrow_elapsed);
+    eprintln!("wide range rows={wide} 20x took {:?}", wide_elapsed);
+    eprintln!("ten range updates changed={changed} took {:?}", update_elapsed);
+    assert_eq!(narrow, 100);
+    assert_eq!(wide, 95_000);
+    assert_eq!(changed, 100_000);
 }

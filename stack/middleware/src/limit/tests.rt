@@ -404,3 +404,24 @@ fn the_stack_limits_a_client_over_a_real_socket_and_not_a_health_check() {
     assert!(out.contains("Retry-After: ") && out.ends_with("\r\n\r\ntoo many requests"), "{out}");
     assert!(get("/health").starts_with("HTTP/1.1 200 OK\r\n"));
 }
+
+#[test]
+fn a_full_table_is_not_gone_over_again_for_each_refused_client() {
+    let clock = Moved::default();
+    let limit = limited(1, 10, &clock).max_keys(100_000).build().unwrap();
+    let handler = limit.wrap(counting(&Arc::default()));
+    let from = |n: u32| status(&handler, &format!("10.{}.{}.{}:1", n >> 16, (n >> 8) & 255, n & 255));
+    for n in 0..100_000 {
+        assert_eq!(from(n), 200);
+    }
+    let started = std::time::Instant::now();
+    for n in 100_000..120_000 {
+        assert_eq!(from(n), 429);
+    }
+    // Two passes over 100,000 buckets for each of 20,000 newcomers would take minutes.
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    // At the time the pass found, the full buckets are forgotten and a newcomer gets in.
+    clock.0.store(10 * SECOND, Ordering::SeqCst);
+    assert_eq!(from(100_000), 200);
+    assert_eq!(limit.tracked(), 1);
+}

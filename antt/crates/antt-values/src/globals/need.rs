@@ -745,6 +745,7 @@ impl<'h> Machine<'h> {
             tag::RECORDTY => self.record_id(id).0,
             _ => self.data_id(id).0,
         });
+        all.ask(roots)?;
         all.build(self.g, &mut self.out(), None);
         let made = terms(&mut all, &mut self.out(), roots).into_vec();
         self.need.spare.push(all);

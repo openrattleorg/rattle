@@ -203,6 +203,18 @@ size_bytes_count{path=\"/b\"} 1
 }
 
 #[test]
+fn bucket_labels_keep_escapes_but_only_buckets_have_le() {
+    let r = Registry::new();
+    let h = r.histogram_vec("delay", HELP, &["path", "op"], &[1.0]).unwrap();
+    h.with(&["\\\"}\n", "read"]).unwrap().observe(2.0);
+    let text = r.render();
+    let labels = r#"path="\\\"}\n",op="read""#;
+    assert!(text.contains(&format!("delay_bucket{{{labels},le=\"1\"}} 0\n")), "{text}");
+    assert!(text.contains(&format!("delay_bucket{{{labels},le=\"+Inf\"}} 1\n")), "{text}");
+    assert!(text.contains(&format!("delay_sum{{{labels}}} 2\ndelay_count{{{labels}}} 1\n")), "{text}");
+}
+
+#[test]
 fn help_texts_and_label_values_are_escaped_as_the_format_says() {
     let r = Registry::new();
     let v = r.counter_vec("x_total", "back\\slash and\nline", &["v"]).unwrap();
@@ -453,6 +465,75 @@ fn requests_are_counted_and_timed_by_method_route_pattern_and_status() {
         assert!(text.contains(line), "{line}\n{text}");
     }
     assert!(!text.contains("/users/1") && !text.contains("nope"), "paths are not labels:\n{text}");
+}
+
+#[test]
+fn wrap_counts_times_and_handles_edge_case_route_patterns() {
+    let r = Registry::new();
+    let instrument = Instrument::new(&r).unwrap();
+
+    let parse_req = |raw: &[u8]| match parse(raw) {
+        Ok(Parsed::Done(request, _)) => request,
+        _ => panic!("expected a parsed test request"),
+    };
+
+    // Ordinary input: forwards the response and records method, route pattern and status.
+    let wrapped = instrument.wrap(
+        "/items/:id",
+        Box::new(|call: &Call| {
+            if call.param("id") == Some("42") {
+                Response::text(201, "created")
+            } else {
+                Response::text(404, "missing")
+            }
+        }) as Handler,
+    );
+    let post = parse_req(b"POST /items/42 HTTP/1.1\r\nHost: x\r\n\r\n");
+    let created = wrapped(&Call {
+        request: &post,
+        params: vec![("id".to_string(), "42".to_string())],
+        body: b"",
+        peer: None,
+    });
+    assert_eq!(created.status, 201);
+    assert_eq!(created.body, b"created");
+
+    let missing = wrapped(&Call {
+        request: &post,
+        params: vec![("id".to_string(), "99".to_string())],
+        body: b"",
+        peer: None,
+    });
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.body, b"missing");
+
+    // Edge case 1: an empty route pattern is recorded cleanly under route="".
+    let empty_route = instrument.wrap("", Box::new(|_: &Call| Response::text(204, "")) as Handler);
+    let delete = parse_req(b"DELETE / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let no_content = empty_route(&Call { request: &delete, params: vec![], body: b"", peer: None });
+    assert_eq!(no_content.status, 204);
+    assert!(no_content.body.is_empty());
+
+    // Edge case 2: an overlong route pattern is refused by the registry without panicking.
+    let long_route = "/".repeat(MAX_LABEL_VALUE + 1);
+    let overlong = instrument.wrap(&long_route, Box::new(|_: &Call| Response::text(200, "ok")) as Handler);
+    let get_req = parse_req(b"GET /long HTTP/1.1\r\nHost: x\r\n\r\n");
+    let ok = overlong(&Call { request: &get_req, params: vec![], body: b"", peer: None });
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body, b"ok");
+
+    let text = r.render();
+    for line in [
+        "http_requests_total{method=\"POST\",route=\"/items/:id\",status=\"201\"} 1\n",
+        "http_requests_total{method=\"POST\",route=\"/items/:id\",status=\"404\"} 1\n",
+        "http_request_duration_seconds_count{method=\"POST\",route=\"/items/:id\",status=\"201\"} 1\n",
+        "http_requests_total{method=\"DELETE\",route=\"\",status=\"204\"} 1\n",
+        "http_request_duration_seconds_count{method=\"DELETE\",route=\"\",status=\"204\"} 1\n",
+        "metrics_refused_series_total 2\n",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+    assert!(!text.contains("/items/42"), "concrete path must not appear as a label:\n{text}");
 }
 
 #[test]

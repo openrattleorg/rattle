@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by the Rattle Foundation contributors, 2026.
 
 //! Removing the elements that a function chooses.
 
@@ -9,10 +10,21 @@ use core::alloc::Allocator;
 use core::ops::DerefSliceMut;
 
 impl<T, A: Allocator> Vec<T, A> {
+    /// The predicate may change the last element. Its new value is returned on `true`
+    /// and stays in the vector on `false`. An empty vector never calls the predicate.
     pub fn pop_if<F>(&mut self, is_chosen: F) -> Option<T>
     where
         F: FnOnce(&mut T) -> bool + Unconditional + Drop,
         ensures empty { length self.old ≡ 0 → (result ≡ None) × (self.new ≡ self.old) }
+        ensures unused { length self.old ≡ 0 → F-Drop.dropped is_chosen }
+        ensures changes {
+            let end = length self.old - 1 in
+            (last : T) → specs.vec.HasAt self.old end last →
+                (left : T) × (chosen : Bool)
+                × F-FnOnce.post is_chosen (record { old = last; new = left }) chosen
+                × (result ≡ cond chosen (Some left) None)
+                × (self.new ≡ cond chosen (take end self.old) (specs.vec.set self.old end left))
+        }
         ensures last {
             (test : T → Bool)
             → specs.vec.Tests (F-FnOnce.post is_chosen) test
@@ -68,14 +80,17 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     /// `is_same` takes an element, and then the latest that was kept.
+    /// A match drops the former. Changes to the latter survive either answer.
     pub fn dedup_by<F>(&mut self, is_same: F)
     where
         T: Drop,
         F: FnMut(&mut T, &mut T) -> bool + Unconditional + Drop,
         ensures { length self.new ≤ length self.old }
+        ensures compares { specs.retaining.Dedups F-FnMut.post is_same self.old self.new }
     {
         replace_with(self, |elements: Vec<T, A>| -> Vec<T, A>
             ensures { length result ≤ length elements }
+            ensures compares { specs.retaining.Dedups F-FnMut.post is_same elements result }
         {
             deduped_by(elements, is_same)
         });
@@ -160,6 +175,7 @@ fn deduped_by<T: Drop, A: Allocator, F>(elements: Vec<T, A>, mut is_same: F) -> 
 where
     F: FnMut(&mut T, &mut T) -> bool + Unconditional + Drop,
     ensures { length result ≤ length elements }
+    ensures compares { specs.retaining.Dedups F-FnMut.post is_same elements result }
 {
     if elements.is_empty() {
         return elements;

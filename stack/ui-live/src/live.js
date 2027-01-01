@@ -9,7 +9,7 @@
 // on the server. An input sends what ui-web's own would (a Form's checkbox
 // its state), and after its answer the field shows the server's view, as
 // in ui-web, unless a newer edit of it is still to be sent.
-import {apply, build, childSpace, inputValue, syncField} from "./ui.js";
+import {apply, build, childSpace, encodeEvent, inputValue, syncField} from "./ui.js";
 
 const KINDS = ["click", "input", "submit", "keydown"];
 
@@ -48,13 +48,22 @@ export function connect(host, url, {retry = 1000} = {}) {
     function receive(frame) {
         if (frame.session) session = frame.session;
         seq = frame.seq;
+        // A field with an edit still to be sent keeps its draft: the answer's view of it is
+        // older than what the user has typed since.
+        const pending = new Set(queue.filter(queued => queued.type === "input").map(queued => queued.target));
         if (frame.tree !== undefined) host.replaceChildren(build(host.ownerDocument, frame.tree, childSpace(host)));
-        else for (const change of frame.patches) apply(host, change);
+        else for (const change of frame.patches) apply(host, change, pending);
         // A refused edit can leave the model unchanged with no patches, so restore
         // the field unless a newer input for it is still waiting to be sent.
-        if (edited && host.contains(edited) && !queue.some(queued => queued.type === "input" && queued.target === edited)) syncField(edited);
+        if (edited && host.contains(edited) && !pending.has(edited)) syncField(edited);
         edited = null;
         waiting = false;
+        if (frame.patches) {
+            // `apply` took a field out of `pending` if a patch made another field of it, as for another record
+            // of a list. The edit was for the old one, so it isn't sent.
+            const kept = queue.filter(({type, target}) => type !== "input" || pending.has(target));
+            queue.splice(0, queue.length, ...kept);
+        }
         next();
     }
 
@@ -76,23 +85,8 @@ export function connect(host, url, {retry = 1000} = {}) {
         const {type, target, text, x, y} = queue.shift();
         const steps = path(target, type);
         if (!steps) return next();
-        // seq, kind, child count, child indices, then coordinates or text,
-        // as `ui_web::event` reads them, all little-endian.
-        const payload = encoder.encode(text);
-        const offset = 12 + 4 * steps.length;
-        const bytes = new Uint8Array(offset + (type === "click" ? 8 : payload.length));
-        const words = new DataView(bytes.buffer);
-        words.setUint32(0, seq, true);
-        words.setUint32(4, KINDS.indexOf(type), true);
-        words.setUint32(8, steps.length, true);
-        steps.forEach((step, i) => words.setUint32(12 + 4 * i, step, true));
-        if (type === "click") {
-            words.setInt32(offset, x, true);
-            words.setInt32(offset + 4, y, true);
-        } else {
-            bytes.set(payload, offset);
-        }
-        socket.send(bytes);
+        // seq followed by the event frame `ui_web::event` reads, all little-endian.
+        socket.send(encodeEvent(type, steps, {clientX: x, clientY: y, key: text}, {encoder, draft: text ?? "", seq}));
         edited = type === "input" ? target : null;
         waiting = true;
     }

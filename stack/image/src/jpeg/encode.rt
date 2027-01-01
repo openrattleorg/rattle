@@ -1,10 +1,13 @@
 //! Writing a JPEG file: baseline, JFIF, 4:2:0 for a colour picture and one
 //! component for a grey one, with Huffman tables made for the picture.
 //!
-//! The blocks are transformed twice: once to count how often each Huffman
-//! symbol comes up, so that the tables can give the frequent ones the
-//! shortest codes (Annex K.2), and once to write them. Doing the arithmetic
-//! twice costs less than keeping every block of a large picture in memory.
+//! The tables give the most frequent symbols the shortest codes (Annex K.2),
+//! so every symbol has to be known before the first one is written. The symbols
+//! are kept in four bytes each, with the bits that follow them: most blocks have
+//! few, so this takes far less memory than keeping the blocks would. At most
+//! `KEEP_AT_MOST` of them are kept, 64 MB whatever the picture: past that the
+//! blocks are transformed a second time to write them, as the first versions
+//! did, so that no picture, however noisy, can take more.
 
 use super::meta::ICC_TAG;
 use super::{ZIGZAG, dct};
@@ -49,6 +52,14 @@ fn scaled(base: &[u16; 64], quality: u8) -> [u16; 64] {
 /// cannot hold: a picture wider or taller than 65535 pixels, or a profile
 /// that needs more than 255 segments (about 16 MB).
 pub(super) fn encode(image: &Image, quality: u8) -> Option<Vec<u8>> {
+    encode_keeping(image, quality, KEEP_AT_MOST)
+}
+
+/// How many symbols `encode` keeps for the second look: 2^24, four bytes each.
+const KEEP_AT_MOST: usize = 1 << 24;
+
+/// `encode`, keeping at most `keep` symbols: the same bytes for any `keep`.
+pub(super) fn encode_keeping(image: &Image, quality: u8, keep: usize) -> Option<Vec<u8>> {
     let (width, height) = (image.width() as usize, image.height() as usize);
     if width > 65_535 || height > 65_535 || image.depth() != 8 || image.icc().is_some_and(|icc| icc.len() > 255 * ICC_CHUNK) {
         return None;
@@ -57,14 +68,38 @@ pub(super) fn encode(image: &Image, quality: u8) -> Option<Vec<u8>> {
     let quant = [scaled(&LUMA, quality), scaled(&CHROMA, quality)];
     let planes = Planes::new(image, grey);
     let mut counts = [[0u32; 256]; 4];
-    planes.symbols(&quant, |table, symbol, _, _| counts[table][symbol as usize] += 1);
+    // Each symbol, from the low end: the bits after it (at most 11), its table and itself. How
+    // many bits come after it is the low half of the symbol (F.1.2).
+    let mut kept: Vec<u32> = Vec::new();
+    let mut keeping = true;
+    planes.symbols(&quant, |table, symbol, extra| {
+        counts[table][symbol as usize] += 1;
+        if keeping {
+            if kept.len() < keep {
+                kept.push(extra | (table as u32) << 16 | (symbol as u32) << 24);
+            } else {
+                // Too many to keep: free them, and write from a second transform.
+                keeping = false;
+                kept = Vec::new();
+            }
+        }
+    });
     let codes: Vec<Code> = counts.iter().map(Code::optimal).collect();
     let mut bits = BitWriter { out: header(image, grey, &quant, &codes), acc: 0, count: 0 };
-    planes.symbols(&quant, |table, symbol, extra, size| {
-        let (code, len) = codes[table].codes[symbol as usize];
-        bits.put(code as u32, len as u32);
-        bits.put(extra, size);
-    });
+    if keeping {
+        for it in kept {
+            let symbol = it >> 24;
+            let (code, len) = codes[(it >> 16 & 3) as usize].codes[symbol as usize];
+            bits.put(code as u32, len as u32);
+            bits.put(it & 0xFFFF, symbol & 15);
+        }
+    } else {
+        planes.symbols(&quant, |table, symbol, extra| {
+            let (code, len) = codes[table].codes[symbol as usize];
+            bits.put(code as u32, len as u32);
+            bits.put(extra, symbol as u32 & 15);
+        });
+    }
     let mut out = bits.finish();
     out.extend_from_slice(&[0xFF, 0xD9]);
     Some(out)
@@ -127,8 +162,8 @@ impl Planes {
 
     /// Passes each Huffman symbol of the scan, in order, to `emit`: the
     /// table (0 and 1 for luma DC and AC, 2 and 3 for chroma), the symbol,
-    /// and the extra bits after it with how many there are.
-    fn symbols(&self, quant: &[[u16; 64]; 2], mut emit: impl FnMut(usize, u8, u32, u32)) {
+    /// and the extra bits after it.
+    fn symbols(&self, quant: &[[u16; 64]; 2], mut emit: impl FnMut(usize, u8, u32)) {
         let mut preds = [0i32; 3];
         for my in 0..self.mcus_down {
             for mx in 0..self.mcus_across {
@@ -144,7 +179,7 @@ impl Planes {
                                 dummy[0] = preds[c] as i16;
                                 dummy
                             };
-                            block_symbols(&coefs, &mut preds[c], |t, s, e, n| emit(2 * table + t, s, e, n));
+                            block_symbols(&coefs, &mut preds[c], |t, s, e| emit(2 * table + t, s, e));
                         }
                     }
                 }
@@ -209,11 +244,11 @@ fn category(value: i32) -> (u32, u32) {
 /// each run of zeros and the coefficient after it, with ZRL for sixteen
 /// zeros and EOB for the zeros at the end. Each goes to `emit` with 0 for
 /// the DC table or 1 for the AC table.
-fn block_symbols(coefs: &[i16; 64], pred: &mut i32, mut emit: impl FnMut(usize, u8, u32, u32)) {
+fn block_symbols(coefs: &[i16; 64], pred: &mut i32, mut emit: impl FnMut(usize, u8, u32)) {
     let dc = coefs[0] as i32;
     let (size, bits) = category(dc - *pred);
     *pred = dc;
-    emit(0, size as u8, bits, size);
+    emit(0, size as u8, bits);
     let mut run = 0;
     for &coef in &coefs[1..] {
         if coef == 0 {
@@ -221,15 +256,15 @@ fn block_symbols(coefs: &[i16; 64], pred: &mut i32, mut emit: impl FnMut(usize, 
             continue;
         }
         while run > 15 {
-            emit(1, 0xF0, 0, 0);
+            emit(1, 0xF0, 0);
             run -= 16;
         }
         let (size, bits) = category(coef as i32);
-        emit(1, (run << 4 | size) as u8, bits, size);
+        emit(1, (run << 4 | size) as u8, bits);
         run = 0;
     }
     if run > 0 {
-        emit(1, 0, 0, 0);
+        emit(1, 0, 0);
     }
 }
 

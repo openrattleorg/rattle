@@ -1,0 +1,393 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- About the model alone, not about Windows: what an accepted file is sure to have, that the
+-- assumptions about its process do not contradict each other, and that a byte of the file is still
+-- there when the program starts.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from WinLoad.Bytes use Among, File, byteOf, every, roundUp
+from WinLoad.Image use
+    Image, Section, Slot, inTable, mayExecute, mayWrite, sectionAt, sectionByte, within
+from WinLoad.Loading use Assumed, Documented, HasByte, Memory, Process, Rights
+from WinLoad.Parse use
+    Reason, Result, adjacent, andThen, check, demand, demandAll, endOf, imageByte, imageChecks,
+    imageOf, inFileOrder, isCode, isInFile, isInTable, isStack, isWritableCode, parse, readImage
+from native.Bool use ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What an accepted file is sure to have
+
+pub record Checked (file : File) (image : Image) : Type 0 where
+  pub no_writable_code : every (λ s. not (isWritableCode s)) image.sections ≡ true
+  pub in_file : every (isInFile file) image.sections ≡ true
+  -- No two sections have a byte of the file in common.
+  pub in_file_order : inFileOrder 4096 image.sections ≡ true
+  -- No two sections overlap, and the first is behind the page of headers.
+  pub in_order : adjacent 4096 image.sections ≡ true
+  pub size_is : image.size ≡ endOf 4096 image.sections
+  pub is_small : image.size < 0x80000000
+  pub starts_in_code : isCode image.sections image.entry ≡ true
+  pub stack_fits :
+      (image.stackCommit + 8192 ≤ image.stackReserve) × (image.stackReserve < 0x80000000)
+  pub slots_in_table : every (isInTable image) image.slots ≡ true
+
+demand_is : {A : Type 0} (b : Bool) (why : Reason) (next : Result A) (x : A)
+    → demand b why next ≡ Result.accepted x
+    → (b ≡ true) × (next ≡ Result.accepted x)
+unfolding demand
+demand_is true why next x e = (refl, e)
+demand_is false why next x e = cc
+
+andThen_is : {A B : Type 0} (r : Result A) (next : A → Result B) (y : B)
+    → andThen r next ≡ Result.accepted y
+    → (x : A) × (next x ≡ Result.accepted y)
+unfolding andThen
+andThen_is (Result.accepted x) next y e = (x, e)
+andThen_is (Result.refused why) next y e = cc
+
+accepted_is : {A : Type 0} (x y : A) → Result.accepted x ≡ Result.accepted y → x ≡ y
+accepted_is x y e = cc
+
+readImage_checked : (file : File) (sections : List Section) (image : Image)
+    → readImage file sections ≡ Result.accepted image
+    → Checked file image
+unfolding readImage imageOf imageChecks demandAll check isStack
+readImage_checked file sections image e0 =
+    let e1 = demand_is _ _ _ _ e0 in
+    let e2 = demand_is _ _ _ _ e1.1 in
+    let e3 = demand_is _ _ _ _ e2.1 in
+    let e4 = demand_is _ _ _ _ e3.1 in
+    let e5 = demand_is _ _ _ _ e4.1 in
+    let e6 = demand_is _ _ _ _ e5.1 in
+    let e7 = demand_is _ _ _ _ e6.1 in
+    let e8 = demand_is _ _ _ _ e7.1 in
+    let e9 = demand_is _ _ _ _ e8.1 in
+    let e10 = demand_is _ _ _ _ e9.1 in
+    let e11 = demand_is _ _ _ _ e10.1 in
+    let e12 = demand_is _ _ _ _ e11.1 in
+    let e13 = demand_is _ _ _ _ e12.1 in
+    let e14 = demand_is _ _ _ _ e13.1 in
+    let e15 = demand_is _ _ _ _ e14.1 in
+    let e16 = andThen_is _ _ _ e15.1 in
+    let e17 = demand_is _ _ _ _ e16.1 in
+    subst (λ i. Checked file i) (accepted_is _ _ e17.1)
+      (record {
+        no_writable_code = e1.0;
+        in_file = e4.0;
+        in_file_order = e5.0;
+        in_order = e6.0;
+        size_is = grind_qf only e7.0;
+        is_small = grind_qf only e7.0;
+        starts_in_code = e8.0;
+        stack_fits = (grind_qf only e9.0, grind_qf only e9.0);
+        slots_in_table = e17.0;
+      })
+
+pub parse_checked :
+    (file : File) (image : Image) → parse file ≡ Result.accepted image → Checked file image
+unfolding parse demandAll check
+parse_checked file image e0 =
+    let e1 = demand_is _ _ _ _ e0 in
+    let e2 = demand_is _ _ _ _ e1.1 in
+    let e3 = demand_is _ _ _ _ e2.1 in readImage_checked file _ image e3.1
+
+-- ## Each address is in one section
+
+pages_reach : (n : ℕ) → n ≤ roundUp 4096 n
+unfolding roundUp
+pages_reach n = omega
+
+at_below : (sections : List Section) (at a : ℕ)
+    → adjacent at sections ≡ true
+    → a < at
+    → sectionAt sections a ≡ none
+unfolding adjacent sectionAt
+at_below [] at a e h = refl
+at_below (s ∷ rest) at a e h = grind_qf (at_below rest (at + roundUp 4096 s.memory) a)
+
+starts_from : (sections : List Section) (at : ℕ) (s : Section)
+    → adjacent at sections ≡ true
+    → Among s sections
+    → at ≤ s.rva
+unfolding adjacent
+starts_from [] at s e m = absurd m
+starts_from (t ∷ rest) at s e (inl p) = rw p (grind_qf e)
+starts_from (t ∷ rest) at s e (inr m) =
+    let later = starts_from rest (at + roundUp 4096 t.memory) s (grind_qf e) m in omega later
+
+at_inside : (sections : List Section) (at : ℕ) (s : Section) (o : ℕ)
+    → adjacent at sections ≡ true
+    → Among s sections
+    → o < s.memory
+    → sectionAt sections (s.rva + o) ≡ some s
+unfolding adjacent sectionAt
+at_inside [] at s o e m h = absurd m
+at_inside (t ∷ rest) at s o e (inl p) h = rw p (grind_qf (subst (λ x. o < x.memory) p h))
+at_inside (t ∷ rest) at s o e (inr m) h =
+    let after = starts_from rest (at + roundUp 4096 t.memory) s (grind_qf e) m in
+    let found = at_inside rest (at + roundUp 4096 t.memory) s o (grind_qf e) m h in
+    grind_qf (after, found, pages_reach t.memory)
+
+-- ## The assumptions do not contradict each other
+
+-- A process that meets all of them, for any accepted file. The stack ends where the image starts,
+-- and the addresses of the functions are 0: the model does not say where the functions are.
+--
+-- It does not say either what the page of headers holds, or whether the memory below the committed
+-- stack can be used. So both are free here: `headers` has the bytes of that page, and `below` says
+-- whether that memory can be read and written.
+preferred : ℕ
+preferred = 0x140000000
+
+flagAt : (Section → Bool) → List Section → ℕ → Bool
+flagAt test sections a = elim (sectionAt sections a) [ none ↦ false | some s ↦ test s ]
+
+orElse : (otherwise : ℕ) → Option ℕ → ℕ
+orElse otherwise none = otherwise
+orElse otherwise (some n) = n
+
+afterMapping : (headers : ℕ → ℕ) (below : Bool) → File → Image → Memory
+afterMapping headers below file image = record {
+  byte = λ x. orElse (headers (x - preferred)) (imageByte file image.sections (x - preferred));
+  readable = λ x. cond (ltb x (preferred - image.stackCommit)) below true;
+  writable = λ x.
+      cond (ltb x preferred) (cond (ltb x (preferred - image.stackCommit)) below true)
+        (flagAt mayWrite image.sections (x - preferred));
+  executable = λ x. flagAt mayExecute image.sections (x - preferred);
+}
+
+pub example : (headers : ℕ → ℕ) (below : Bool) → File → Image → Process
+example headers below file image = record {
+  base = preferred;
+  mapped = afterMapping headers below file image;
+  memory = record (afterMapping headers below file image) {
+    byte = λ x.
+        cond (inTable image (x - preferred)) 0
+          (orElse (headers (x - preferred)) (imageByte file image.sections (x - preferred)));
+  };
+  target = λ slot. 0;
+  stackLow = preferred - image.stackCommit;
+  stackTop = preferred;
+  rip = preferred + image.entry;
+  rsp = preferred;
+  direction = false;
+  mxcsr = 0x1F80;
+  x87Control = 0x27F;
+  stackLimit = preferred - image.stackCommit;
+}
+
+back : (a : ℕ) → preferred + a - preferred ≡ a
+back a = omega
+
+flag_is : (test : Section → Bool) (sections : List Section) (s : Section) (o : ℕ)
+    → adjacent 4096 sections ≡ true
+    → Among s sections
+    → o < s.memory
+    → flagAt test sections (preferred + (s.rva + o) - preferred) ≡ test s
+unfolding flagAt
+flag_is test sections s o e m h = rw (back (s.rva + o), at_inside sections 4096 s o e m h) refl
+
+flag_below : (test : Section → Bool) (sections : List Section) (a : ℕ)
+    → adjacent 4096 sections ≡ true
+    → a < 4096
+    → flagAt test sections (preferred + a - preferred) ≡ false
+unfolding flagAt
+flag_below test sections a e h = rw (back a, at_below sections 4096 a e h) refl
+
+not_below : (a : ℕ) → ltb (preferred + a) preferred ≡ false
+unfolding preferred
+not_below a = grind_qf
+
+not_low : (a commit : ℕ) → ltb (preferred + a) (preferred - commit) ≡ false
+unfolding preferred
+not_low a commit = grind_qf
+
+in_stack : (a commit : ℕ) → preferred - commit ≤ a → ltb a (preferred - commit) ≡ false
+in_stack a commit h = grind_qf
+
+byte_is : (otherwise : ℕ) (file : File) (sections : List Section) (s : Section) (o : ℕ)
+    → adjacent 4096 sections ≡ true
+    → Among s sections
+    → o < s.memory
+    → orElse otherwise (imageByte file sections (preferred + (s.rva + o) - preferred))
+      ≡ sectionByte file s o
+unfolding orElse imageByte
+byte_is otherwise file sections s o e m h =
+    rw (back (s.rva + o), at_inside sections 4096 s o e m h) (ap (sectionByte file s) omega)
+
+of_every : {A : Type 0} (test : A → Bool) (xs : List A) (x : A)
+    → every test xs ≡ true
+    → Among x xs
+    → test x ≡ true
+unfolding every
+of_every test [] x e m = absurd m
+of_every test (y ∷ rest) x e (inl p) = rw p (grind_qf e)
+of_every test (y ∷ rest) x e (inr m) = of_every test rest x (grind_qf e) m
+
+zero_byte : (k : ℕ) → byteOf 0 k ≡ 0
+unfolding byteOf
+zero_byte zero = refl
+zero_byte (suc k) = zero_byte k
+
+in_table : (image : Image) (slot : Slot) (k : ℕ)
+    → isInTable image slot ≡ true
+    → k < 8
+    → inTable image (slot.rva + k) ≡ true
+unfolding isInTable inTable within
+in_table image slot k e h = grind_qf
+
+pub example_documented : (headers : ℕ → ℕ) (below : Bool) (file : File) (image : Image)
+    → parse file ≡ Result.accepted image
+    → Documented file image (example headers below file image)
+unfolding example afterMapping preferred
+example_documented headers below file image e =
+    let c = parse_checked file image e in
+    record {
+      section_bytes = λ s m o h. byte_is _ file image.sections s o c.in_order m h;
+      section_readable = λ s m o h f. rw (not_low (s.rva + o) image.stackCommit) refl;
+      section_writable = λ s m o h f.
+          rw (not_below (s.rva + o)) (flag_is mayWrite image.sections s o c.in_order m h ∙ f);
+      section_executable = λ s m o h f. flag_is mayExecute image.sections s o c.in_order m h ∙ f;
+      starts_at_entry = refl;
+      stack_committed = omega (c.stack_fits.0, c.stack_fits.1);
+      mxcsr_control = refl;
+      x87_control = refl;
+    }
+
+-- `room` may be as large as the committed stack.
+pub example_assumed :
+    (room : ℕ) (headers : ℕ → ℕ) (below : Bool) (file : File) (image : Image)
+    → parse file ≡ Result.accepted image
+    → room ≤ image.stackCommit
+    → Assumed room image (example headers below file image)
+unfolding example afterMapping preferred
+example_assumed room headers below file image e fits =
+    let c = parse_checked file image e in
+    record {
+      base_aligned = refl;
+      base_positive = omega;
+      image_below_top = omega c.is_small;
+      stack_below_top = omega;
+      stack_apart = inl omega;
+      not_writable = λ s m o h f.
+          rw (not_below (s.rva + o)) (flag_is mayWrite image.sections s o c.in_order m h ∙ f);
+      not_executable = λ s m o h f. flag_is mayExecute image.sections s o c.in_order m h ∙ f;
+      headers_read_only = λ a h. (rw (not_low a image.stackCommit) refl,
+          rw (not_below a) (flag_below mayWrite image.sections a c.in_order h),
+          flag_below mayExecute image.sections a c.in_order h);
+      stack_usable = λ a low high.
+          let there = in_stack a image.stackCommit low in
+          (rw there refl, rw ((ltb-eq-true_iff a preferred).1 high, there) refl);
+      sections_kept = λ s m o h f. rw (back (s.rva + o), f) refl;
+      rights_kept = λ a h. (refl, refl, refl);
+      slots_filled = λ slot m k h.
+          rw (back (slot.rva + k),
+              in_table image slot k (of_every (isInTable image) image.slots slot c.slots_in_table m)
+                h)
+            (sym (zero_byte k));
+      targets_outside = λ slot m. inl omega;
+      targets_below_top = λ slot m. omega;
+      rsp_in_stack = (omega (fits, c.stack_fits.0, c.stack_fits.1), omega);
+      stack_limit = refl;
+      direction_clear = refl;
+      room_committed = fits;
+    }
+
+-- The page of headers may hold anything: Windows changes ImageBase there.
+pub example_headers :
+    (headers : ℕ → ℕ) (below : Bool) (file : File) (image : Image) (a : ℕ)
+    → parse file ≡ Result.accepted image
+    → a < 4096
+    → let p = example headers below file image in p.mapped.byte (p.base + a) ≡ headers a
+unfolding example afterMapping orElse imageByte
+example_headers headers below file image a e h =
+    let c = parse_checked file image e in
+    rw (back a, at_below image.sections 4096 a c.in_order h) refl
+
+-- So may the memory below the committed stack: usable, or a guard page, or only reserved.
+under_low : (commit : ℕ)
+    → commit < preferred
+    → ltb (preferred - commit - 1) (preferred - commit) ≡ true
+under_low commit h = grind_qf
+
+pub example_below : (headers : ℕ → ℕ) (below : Bool) (file : File) (image : Image)
+    → parse file ≡ Result.accepted image
+    → let p = example headers below file image in p.memory.readable (p.stackLow - 1) ≡ below
+unfolding example afterMapping
+example_below headers below file image e =
+    let c = parse_checked file image e in
+    let small : image.stackCommit < preferred =
+      unfold preferred in omega (c.stack_fits.0, c.stack_fits.1) in
+    rw (under_low image.stackCommit small) refl
+
+-- ## A byte of the file is there when the program starts
+
+ends_below : (sections : List Section) (at : ℕ) → at ≤ endOf at sections
+unfolding endOf
+ends_below [] at = omega
+ends_below (s ∷ rest) at = omega (ends_below rest (at + roundUp 4096 s.memory))
+
+inside_image : (sections : List Section) (at : ℕ) (s : Section) (o : ℕ)
+    → adjacent at sections ≡ true
+    → Among s sections
+    → o < s.memory
+    → s.rva + o < endOf at sections
+unfolding adjacent endOf
+inside_image [] at s o e m h = absurd m
+inside_image (t ∷ rest) at s o e (inl p) h =
+    let small = subst (λ x. o < x.memory) p h in
+    let start : t.rva ≡ at = grind_qf e in
+    rw p (omega (small, start, pages_reach t.memory, ends_below rest (at + roundUp 4096 t.memory)))
+inside_image (t ∷ rest) at s o e (inr m) h =
+    inside_image rest (at + roundUp 4096 t.memory) s o (grind_qf e) m h
+
+-- The right that the flag gives or withholds.
+right_is : (flag wanted right : Bool)
+    → (flag ≡ true → right ≡ true)
+    → (flag ≡ false → right ≡ false)
+    → flag ≡ wanted
+    → right ≡ wanted
+right_is flag true right allows forbids e = allows e
+right_is flag false right allows forbids e = forbids e
+
+-- `HasByte` speaks of the file. This is what it means for the memory.
+pub byte_at_start :
+    (room : ℕ) (file : File) (image : Image) (p : Process) (address : ℕ) (rights : Rights)
+    (byte : ℕ)
+    → parse file ≡ Result.accepted image
+    → Documented file image p
+    → Assumed room image p
+    → HasByte file image p address rights byte
+    → (p.memory.byte address ≡ byte)
+      × (p.memory.readable address ≡ true)
+      × (p.memory.writable address ≡ rights.may_write)
+      × (p.memory.executable address ≡ rights.may_execute)
+byte_at_start room file image p address rights byte e d a h =
+    let c = parse_checked file image e in
+    let s = h.part in
+    let o = h.offset in
+    let inside = inside_image image.sections 4096 s o c.in_order h.is_listed h.is_inside in
+    let kept = a.rights_kept (s.rva + o) (rw c.size_is inside) in
+    let writes =
+      right_is (mayWrite s) rights.may_write _ (d.section_writable s h.is_listed o h.is_inside)
+        (a.not_writable s h.is_listed o h.is_inside) h.has_rights.0 in
+    let executes =
+      right_is (mayExecute s) rights.may_execute _
+        (d.section_executable s h.is_listed o h.is_inside)
+        (a.not_executable s h.is_listed o h.is_inside) h.has_rights.1 in
+    subst
+      (λ x.
+        (p.memory.byte x ≡ byte)
+        × (p.memory.readable x ≡ true)
+        × (p.memory.writable x ≡ rights.may_write)
+        × (p.memory.executable x ≡ rights.may_execute))
+      h.is_at
+      (a.sections_kept s h.is_listed o h.is_inside h.is_outside_table
+          ∙ d.section_bytes s h.is_listed o h.is_inside
+          ∙ h.is_byte,
+        kept.0 ∙ d.section_readable s h.is_listed o h.is_inside h.is_readable, kept.1 ∙ writes,
+        kept.2 ∙ executes)

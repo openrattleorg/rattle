@@ -22,7 +22,7 @@
 //! request's handler to finish needs more workers than it has waiting.
 
 use crate::{
-    closing, ends_at_close, final_answer, parse_more, pull, refusal, says_close, sweep, Call, Conn, Drain, DrainPlace, End, Handle, Handler,
+    closing, ends_at_close, discard_head, final_answer, parse_more, pull, refusal, says_close, sweep, Call, Conn, Drain, DrainPlace, End, Handle, Handler,
     Patience, Plain, Sent, Server, Shared, CONTINUE, DRAIN_TIME, MAX_BODY, MAX_DRAIN, MAX_REQUESTS, MAX_UPGRADED, TIMEOUT, WRITE_SLICE,
 };
 use http::chunked::{self, Decoder};
@@ -810,7 +810,7 @@ async fn answer(io: &Io, buffer: &mut Vec<u8>) -> io::Result<Option<Answer>> {
         }
         buffer.extend_from_slice(&chunk[..n]);
     };
-    *buffer = buffer.split_off(used);
+    discard_head(buffer, used);
     let framing = request.framing().expect("parse checked it");
     let length = if let Framing::Length(n) = framing { n } else { 0 };
     let keep = framing == Framing::Length(0) && !request.wants_close();
@@ -841,6 +841,8 @@ async fn answer(io: &Io, buffer: &mut Vec<u8>) -> io::Result<Option<Answer>> {
             Ok(body) => body,
             Err(response) => return failed(response),
         }
+    } else if length == 0 {
+        Vec::new()
     } else {
         let mut body = std::mem::take(buffer);
         *buffer = if body.len() > length { body.split_off(length) } else { Vec::new() };

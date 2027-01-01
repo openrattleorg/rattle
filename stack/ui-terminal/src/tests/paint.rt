@@ -135,3 +135,15 @@ fn the_cursor_is_shown_only_at_a_caret() {
     terminal.show(&paint(None, &line, Colors::None));
     assert_eq!((terminal.cursor, terminal.at), (true, (3, 1)));
 }
+
+#[test]
+fn a_cell_changed_by_hand_writes_no_control_sequence() {
+    let mut frame = frame(&el("p", &[], vec![t("ab")]), 8, 1);
+    frame.rows[0][0].lead = '\x1b';
+    frame.rows[0][1].marks = "\x1b]52;c;aGk=\x07\u{9b}2J\u{202e}".into();
+    let bytes = paint(None, &frame, Colors::Full);
+    assert!(!bytes.contains("\x1b]") && !bytes.contains(['\x07', '\u{9b}', '\u{202e}']), "{bytes:?}");
+    // Every sequence left is one of the painter's own, or the terminal of these tests fails.
+    // (the printable rest of the marks takes columns of its own here)
+    Terminal::new(40, 1).show(&bytes);
+}

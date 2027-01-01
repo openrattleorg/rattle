@@ -226,6 +226,39 @@ fn components(file: &[u8]) -> u8 {
 }
 
 #[test]
+fn blocks_of_black_and_white_come_back_at_quality_100() {
+    // From one block to the next the mean jumps by the whole range: numbers of 11 bits, the largest that are written.
+    let pixels: Vec<u8> = (0..64 * 24u32)
+        .flat_map(|i| {
+            let level = if (i % 64 / 8 + i / 64 / 8).is_multiple_of(2) { 0 } else { 255 };
+            [level, level, level, 255]
+        })
+        .collect();
+    let image = Image::new(64, 24, pixels).unwrap();
+    let back = decode(&encode(&image, 100).unwrap()).unwrap();
+    let off = image.pixels().iter().zip(back.pixels()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(off <= 2, "off by {off}");
+}
+
+#[test]
+fn the_symbols_kept_for_the_second_look_are_bounded_and_the_file_is_the_same() {
+    // Noise has as many symbols as it has coefficients.
+    let mut x = 12345u32;
+    let pixels = (0..48 * 40)
+        .flat_map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            [(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8, 255]
+        })
+        .collect();
+    let image = Image::new(48, 40, pixels).unwrap();
+    let all = super::encode::encode_keeping(&image, 90, usize::MAX).unwrap();
+    for keep in [0, 1, 100, 1000, 3000, 4000] {
+        assert_eq!(super::encode::encode_keeping(&image, 90, keep).unwrap(), all, "keep {keep}");
+    }
+    assert_eq!(encode(&image, 90).unwrap(), all);
+}
+
+#[test]
 fn a_grey_picture_is_written_with_one_component() {
     let pixels = (0..20 * 10).flat_map(|i| [i as u8, i as u8, i as u8, 255]).collect();
     let grey = Image::new(20, 10, pixels).unwrap();
@@ -775,3 +808,31 @@ const SMALL_ORIENTED: [(u32, u32, &str); 8] = [
     (3, 4, "b400c3b56473b3c8237800d679638779c8373c00eb3c659b3cc84b0100fe0064af00c85e"),
 ];
 // END GENERATED FIXTURES
+
+/// A grey progressive file of `width` by `height` pixels: a quantization table of ones, an AC table with two
+/// codes (`00` for one new coefficient, `01` for the end of a run of blocks `run` long), and then `scans`, each
+/// a band, its bit positions and its data.
+fn progressive(width: u16, height: u16, run: u8, scans: &[(u8, u8, u8, &[u8])]) -> Vec<u8> {
+    let mut file = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+    file.extend([1; 64]);
+    file.extend([0xFF, 0xC4, 0, 21, 0x10, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, run << 4]);
+    let ([h1, h0], [w1, w0]) = (height.to_be_bytes(), width.to_be_bytes());
+    file.extend([0xFF, 0xC2, 0, 11, 8, h1, h0, w1, w0, 1, 1, 0x11, 0]);
+    for (start, end, bits, data) in scans {
+        file.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, *start, *end, *bits]);
+        file.extend(*data);
+    }
+    file.extend([0xFF, 0xD9]);
+    file
+}
+
+#[test]
+fn a_coefficient_refined_past_what_a_block_may_hold_is_invalid() {
+    // One coefficient of -2^13, then one more bit of it at a time, in an order that no writer uses. The scan that
+    // sends a bit again is refused before its data is read, so the sum never leaves an i16.
+    let new: &[u8] = &[0b0001_1111];
+    let more: &[u8] = &[0b0111_1111];
+    let scan = |shift: u8, data| (1, 1, (shift + 1) << 4 | shift, data);
+    let file = progressive(8, 8, 0, &[scan(13, new), scan(12, more), scan(13, more), scan(11, more), scan(12, more), scan(13, more)]);
+    assert_eq!(decode(&file).map(drop), Err(Error::Invalid("repeated or overlapping progressive scan")));
+}

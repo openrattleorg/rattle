@@ -112,6 +112,51 @@ fn responses_carry_the_real_length_and_refuse_split_headers() {
     assert!(Response::new(200).header("X", "a\tb").is_ok());
 }
 
+/// The status line and the framing line carry numbers, written out digit by digit and in decimal:
+/// the code, the length of the body, and the length that a stream promises.
+#[test]
+fn the_head_writes_its_numbers_in_decimal_at_every_width() {
+    // A code with no phrase of its own keeps its space, and every code keeps its digits.
+    assert_eq!(String::from_utf8(Response::new(418).to_bytes()).unwrap(), "HTTP/1.1 418 \r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(String::from_utf8(Response::new(599).to_bytes()).unwrap(), "HTTP/1.1 599 \r\nContent-Length: 0\r\n\r\n");
+    // `Content-Length` is the body's length in decimal at every width, and what follows the blank
+    // line is the body itself, once.
+    for length in [0, 1, 9, 10, 99, 100, 1000, 12345] {
+        let body = "x".repeat(length);
+        let response = Response::text(200, &body);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {length}\r\n\r\n");
+        assert_eq!(response.to_bytes(), [head.clone().into_bytes(), body.into_bytes()].concat(), "{length}");
+    }
+    // A promised length is written the same way, the longest of them whole.
+    assert_eq!(
+        String::from_utf8(Response::streaming_sized(200, u64::MAX, std::iter::empty()).to_bytes()).unwrap(),
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", u64::MAX)
+    );
+    for length in [1u64, 10, 4096] {
+        assert_eq!(
+            String::from_utf8(Response::streaming_sized(200, length, std::iter::empty()).to_bytes()).unwrap(),
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n"),
+            "{length}"
+        );
+    }
+    // A value is written as the bytes that it is, not as its characters.
+    let text = String::from_utf8(Response::new(200).header("X-A", "héllo").unwrap().to_bytes()).unwrap();
+    assert_eq!(text, "HTTP/1.1 200 OK\r\nX-A: héllo\r\nContent-Length: 0\r\n\r\n");
+}
+
+/// A chunk's size is its length in lower case hexadecimal, as RFC 9112 section 7.1 writes it, at
+/// every width, and the bytes are that size, the piece and the two CRLFs.
+#[test]
+fn a_chunk_writes_its_size_in_lower_case_hex_at_every_width() {
+    for length in [1, 2, 15, 16, 17, 255, 256, 4095, 4096, 65535, 65536, 1 << 20] {
+        let piece = vec![b'z'; length];
+        let want = [format!("{length:x}\r\n").into_bytes(), piece.clone(), b"\r\n".to_vec()].concat();
+        assert_eq!(chunk(&piece), want, "{length}");
+    }
+    assert_eq!(chunk(&[b'x'; 15]), [b"f\r\n".to_vec(), vec![b'x'; 15], b"\r\n".to_vec()].concat());
+    assert_eq!(chunk(&[b'x'; 256]).len(), 3 + 2 + 256 + 2, "the size, its CRLF, the piece and its CRLF");
+}
+
 #[test]
 fn routes_match_whole_segments_first_route_wins() {
     let router = Router::new()
@@ -163,8 +208,36 @@ fn a_fallback_gets_what_no_route_takes_and_never_what_a_route_takes() {
 }
 
 #[test]
+fn a_route_with_a_space_or_a_letter_beyond_ascii_matches_what_a_browser_sends() {
+    let router = Router::new()
+        .route("GET", "/café", 1)
+        .route("GET", "/our team/:id", 2)
+        .route("GET", "/admin", 4)
+        .route("GET", "/50%C3%A8", 5);
+    let find = |path: &str| router.find("GET", path);
+    assert_eq!(find("/caf%C3%A9"), Found::Route(&1, vec![]));
+    assert_eq!(find("/caf%C3%A9/"), Found::Route(&1, vec![]));
+    assert_eq!(find("/our%20team/7"), Found::Route(&2, vec![("id".into(), "7".into())]));
+    assert_eq!(find("/admin"), Found::Route(&4, vec![]));
+    assert_eq!(find("/50%C3%A8"), Found::Route(&5, vec![]));
+    assert_eq!(router.find("GET", "/café"), Found::Route(&1, vec![]));
+    assert_eq!(router.find("POST", "/caf%C3%A9"), Found::NotAllowed(vec!["GET".into()]));
+    // What can be sent as it is has no second spelling, and nothing is decoded twice.
+    for path in ["/%61dmin", "/bdmin", "/%63af%C3%A9", "/%6Fur%20team/7", "/our+team/7", "/our%20team%2F7", "/caf%25C3%25A9"] {
+        assert_eq!(find(path), Found::NotFound, "{path}");
+    }
+    for path in ["/caf", "/caf%", "/caf%C3", "/caf%C3%A9%A9", "/caf%C3%A9s", "/caf%c3%a9", "/50%25C3%25A8"] {
+        assert_eq!(find(path), Found::NotFound, "{path}");
+    }
+}
+
+#[test]
 fn percent_decoding_refuses_broken_escapes() {
     assert_eq!(percent_decode("a%2Fb%c3%A9").as_deref(), Some("a/bé"));
+    // With nothing to decode, the text comes back as it is.
+    for plain in ["", "a/b+c", "bé ☃"] {
+        assert_eq!(percent_decode(plain).as_deref(), Some(plain));
+    }
     for bad in ["%", "%4", "%g1", "%ff", "a%+1"] {
         assert_eq!(percent_decode(bad), None, "{bad:?}");
     }
@@ -464,7 +537,8 @@ fn a_chunked_body_is_the_chunks_joined_and_stops_where_it_ends() {
         for b in whole.bytes() {
             used += decoder.feed(&[b]).unwrap();
         }
-        assert_eq!((used, decoder.into_body()), (input.len(), want.as_bytes().to_vec()), "{input:?}");
+        assert_eq!((used, decoder.feed(next.as_bytes())), (input.len(), Ok(0)), "{input:?}: nothing is taken after the end");
+        assert_eq!(decoder.into_body(), want.as_bytes(), "{input:?}");
     }
 }
 
@@ -478,6 +552,9 @@ fn a_body_that_is_not_chunked_the_way_the_standard_says_is_refused() {
         " 5\r\nhello\r\n0\r\n\r\n",         // blank before the size
         "5 x\r\nhello\r\n0\r\n\r\n",        // blank, then not `;`
         "5\nhello\r\n0\r\n\r\n",            // bare LF in the size line
+        "0\n\r\n",
+        " \r\n\r\n",                        // a blank and no size
+        "1\r\nx\r\n\r\n\r\n",               // no size after a chunk
         "5\rx",                             // bare CR
         "5;a\nb\r\nhello\r\n0\r\n\r\n",     // bare LF in an extension
         "5;a\u{1}\r\nhello\r\n0\r\n\r\n",   // control byte in an extension
@@ -501,6 +578,11 @@ fn a_body_that_is_not_chunked_the_way_the_standard_says_is_refused() {
     for input in trailers {
         let mut decoder = Decoder::new(limits());
         assert_eq!(decoder.feed(input.as_bytes()), Err(Error::Malformed), "{input:?}");
+    }
+    // Of all the bytes, an extension takes HTAB and those that are no control byte. (A CR ends the line, and then no LF follows.)
+    for b in 0..=255u8 {
+        let want = if b == b'\t' || (b >= b' ' && b != 0x7f) { Ok(6) } else { Err(Error::Malformed) };
+        assert_eq!(Decoder::new(limits()).feed(&[b'0', b';', b, b'.', b'\r', b'\n']), want, "{b:#x} in an extension");
     }
 }
 
@@ -535,6 +617,23 @@ fn chunked_sizes_and_lines_past_the_limits_are_refused_before_their_data() {
     let mut decoder = Decoder::new(small);
     assert_eq!(decoder.feed(format!("0\r\nA: {}\r\n\r\n", "x".repeat(24)).as_bytes()), Err(Error::LineTooLong));
     assert!(decode(format!("0\r\nA: {}\r\n\r\n", "x".repeat(23)).as_bytes(), small).is_ok());
+    // Each limit is the same at every division of the input: what is exactly at it, and one past it.
+    let small = Limits { max_body: 40, ..small };
+    for (input, want) in [
+        (format!("28\r\n{}\r\n0\r\n\r\n", "y".repeat(40)), None),
+        (format!("20\r\n{}\r\n8\r\n{}\r\n0\r\n\r\n", "y".repeat(32), "z".repeat(8)), None),
+        (format!("20\r\n{}\r\n9\r\n", "y".repeat(32)), Some(Error::BodyTooLarge)),
+        ("29\r\n".to_string(), Some(Error::BodyTooLarge)),
+        (format!("1;{}\r\nx\r\n0\r\n\r\n", "e".repeat(16)), None),
+        (format!("1;{}\r\nx\r\n0\r\n\r\n", "e".repeat(17)), Some(Error::LineTooLong)),
+        (format!("0\r\nA: {}\r\n\r\n", "t".repeat(23)), None),
+        (format!("0\r\nA: {}\r\n\r\n", "t".repeat(24)), Some(Error::LineTooLong)),
+        ("0\r\nA: 1\r\nB: 2\r\n\r\n".to_string(), None),
+        ("0\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n".to_string(), Some(Error::LineTooLong)),
+    ] {
+        let got = at_every_division(small, &input).map(|(_, used, ended)| (used, ended));
+        assert_eq!(got, want.map_or(Ok((input.len(), true)), Err), "{input:?}");
+    }
 }
 
 #[test]
@@ -553,6 +652,99 @@ fn tiny_chunks_in_long_lines_are_refused_and_tiny_chunks_alone_are_not() {
     // One long line before much data is fair too.
     let body = format!("{:x};{}\r\n{}\r\n", 1000, "x".repeat(1000), "y".repeat(1000)).repeat(50) + "0\r\n\r\n";
     assert_eq!(decode(body.as_bytes(), room).map(|r| r.0.len()), Ok(50_000));
+    // And much data makes up for the long lines before it.
+    let body = format!("{}7d0\r\n{}\r\n", long(1000), "y".repeat(2000)).repeat(50) + "0\r\n\r\n";
+    assert_eq!(decode(body.as_bytes(), room).map(|r| r.0.len()), Ok(50 * 2001));
+    // Lines of 1020 bytes for a byte of data each have 1002 more than 18. After 16 of them, one with exactly what is left is read, and one byte more is not.
+    for (over, want) in [(0, Ok(17)), (1, Err(Error::LineTooLong))] {
+        let input = long(1016).repeat(16) + &long(14 + MAX_EXCESS - 16 * 1002 + over) + "0\r\n\r\n";
+        assert_eq!(at_every_division(room, &input).map(|r| r.0.len()), want, "{over} past the limit");
+    }
+}
+
+/// Feeds `pieces` in turn, as the server does: up to the end of the body or the first error. What was read, how much
+/// of it was taken and whether the body ended; or the error, with the data read before it.
+fn feed_pieces<'a>(limits: Limits, pieces: impl Iterator<Item = &'a [u8]>) -> Result<(Vec<u8>, usize, bool), (Error, Vec<u8>)> {
+    let mut decoder = Decoder::new(limits);
+    let mut used = 0;
+    for piece in pieces {
+        match decoder.feed(piece) {
+            Ok(n) => {
+                assert!(n == piece.len() || decoder.is_done(), "a piece is left before the end");
+                used += n;
+            }
+            Err(e) => return Err((e, decoder.into_body())),
+        }
+    }
+    let ended = decoder.is_done();
+    Ok((decoder.into_body(), used, ended))
+}
+
+#[test]
+fn any_division_of_the_bytes_gives_the_same_body_end_and_first_error() {
+    // Parts of bodies, right and wrong, so that many of the inputs end, wait, or pass each limit below.
+    let parts: [&[u8]; 28] = [
+        b"1\r\nx\r\n", b"3\r\nabc\r\n", b"4\r\n\r\n\r\n\r\n", b"0;e\r\n", b"0\r\n", b"\r\n", b"A: 1\r\n", b"0\r\n\r\n", b"2\r\nhi",
+        b"2;name=value\r\nhi\r\n", b"1 \t;x\r\nx\r\n", b"a", b"5", b"00", b" ", b";", b"\t", b"\r", b"\n", b":", b"~", b"\x7f", b"\x00", b"\xff",
+        b"GET / HTTP/1.1\r\n\r\n", b"fffffffffffffffff", b"0\r\nB:\r\n\r\n", b"6\r\nabcdef\r\n",
+    ];
+    let small = Limits { max_body: 7, max_line: 12, max_trailer_bytes: 12, max_trailers: 1 };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |most: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % most as u64) as usize
+    };
+    let (mut ends, mut waits, mut errors) = (0, 0, [0; 3]);
+    for _ in 0..5_000 {
+        let input: Vec<u8> = (0..1 + below(6)).flat_map(|_| parts[below(parts.len())]).copied().collect();
+        let once = feed_pieces(small, [&input[..]].into_iter());
+        match &once {
+            Ok((_, _, true)) => ends += 1,
+            Ok(_) => waits += 1,
+            Err((e, _)) => errors[*e as usize] += 1,
+        }
+        assert_eq!(once, feed_pieces(small, input.chunks(1)), "{input:?} a byte at a time");
+        for at in 0..=input.len() {
+            let two = [&input[..at], &input[at..]];
+            assert_eq!(once, feed_pieces(small, two.into_iter()), "{input:?} at {at}");
+        }
+        let size = 1 + below(5);
+        assert_eq!(once, feed_pieces(small, input.chunks(size)), "{input:?} by {size}");
+    }
+    // The inputs did reach every way to end.
+    assert!(ends > 30 && waits > 30 && errors.iter().all(|&n| n > 30), "{ends} {waits} {errors:?}");
+}
+
+/// What all of `input` at once does to a decoder, which has to be what it does in two pieces and a byte at a time.
+fn at_every_division(limits: Limits, input: &str) -> Result<(Vec<u8>, usize, bool), Error> {
+    let input = input.as_bytes();
+    let once = feed_pieces(limits, [input].into_iter());
+    // Split at every position, or for a long input at some and at all of those near its end.
+    for at in (0..=input.len()).filter(|at| input.len() < 200 || at % 97 == 0 || at + 60 > input.len()) {
+        assert_eq!(once, feed_pieces(limits, [&input[..at], &input[at..]].into_iter()), "at {at}");
+    }
+    assert_eq!(once, feed_pieces(limits, input.chunks(1)));
+    once.map_err(|(e, _)| e)
+}
+
+#[test]
+fn each_byte_is_taken_or_refused_in_a_trailer_name_and_in_its_value() {
+    for b in 0..=255u8 {
+        let read = |before: &[u8], after: &[u8]| {
+            let body = [before, &[b], after].concat();
+            Decoder::new(limits()).feed(&body).map(|used| used == body.len())
+        };
+        let want = |is_taken: bool| if is_taken { Ok(true) } else { Err(Error::Malformed) };
+        // RFC 9110 section 5.6.2, a `tchar`.
+        let is_token = b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        assert_eq!(read(b"0\r\nA", b":\r\n\r\n"), want(is_token || b == b':'), "{b:#x} in a name");
+        assert_eq!(read(b"0\r\n", b"A:\r\n\r\n"), want(is_token), "{b:#x} first in a name");
+        // No control byte but HTAB. (A CR ends the line, and then no LF follows.)
+        let is_text = b == b'\t' || (b >= b' ' && b != 0x7f);
+        assert_eq!(read(b"0\r\nA:", b".\r\n\r\n"), want(is_text), "{b:#x} in a value");
+    }
 }
 
 #[test]
@@ -653,4 +845,35 @@ fn a_response_built_again_can_carry_the_takeover_of_another_101() {
     // Only a 101 carries one, and a source without one gives none.
     assert!(!Response::new(200).with_takeover_of(&Response::new(101).switching(|_, _| {})).is_switching());
     assert!(!Response::new(101).with_takeover_of(&Response::new(101)).is_switching());
+}
+
+#[test]
+fn an_origin_is_this_site_by_its_host_and_over_tls_by_its_scheme_too() {
+    use crate::origin::is_this_site;
+    assert!(is_this_site("http://a.example", "a.example", false));
+    assert!(is_this_site("https://A.example:8443", "a.example:8443", false));
+    assert!(is_this_site("https://a.example", "a.example", true));
+    assert!(!is_this_site("http://a.example", "a.example", true));
+    for over_tls in [false, true] {
+        for origin in ["null", "", "https://", "a.example", "https://b.example", "https://a.example.b", "https://a.example/x", "ws://a.example"] {
+            assert!(!is_this_site(origin, "a.example", over_tls), "{origin}");
+        }
+    }
+}
+
+#[test]
+fn a_redirect_and_a_refusal_say_their_phrase_on_the_first_line() {
+    let phrases = [
+        (302, "Found"),
+        (303, "See Other"),
+        (401, "Unauthorized"),
+        (409, "Conflict"),
+        (415, "Unsupported Media Type"),
+        (422, "Unprocessable Content"),
+        (426, "Upgrade Required"),
+    ];
+    for (status, phrase) in phrases {
+        let head = String::from_utf8(Response::new(status).to_bytes()).unwrap();
+        assert_eq!(head, format!("HTTP/1.1 {status} {phrase}\r\nContent-Length: 0\r\n\r\n"));
+    }
 }

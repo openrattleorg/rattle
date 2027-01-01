@@ -26,6 +26,7 @@ import pr_box
 import review_hold
 import tree_checks
 import trusted_base
+from red_runs import needs_landing
 
 ROOT = G.ROOT
 REPO = os.environ.get("GH_REPO", "")
@@ -459,11 +460,17 @@ def boxes():
                 say(number, "Thanks for this PR! CI has not started and the PR can't merge yet.\n\n" + why[number],
                     mark=BOX_MARK)
         # Editing the description starts trusted-base by itself, and the pump
-        # starts the tests once a slot is free (ci_slots.py).
+        # starts the tests once a slot is free (ci_slots.py). It starts the
+        # others too, minutes after the edit; this pass may come hours later,
+        # but its list of failed runs goes back further.
         if why[number] is None and run["name"] not in ("trusted-base", "antt"):
             log(f"boxes: #{number} run {run['id']} ({run['name']}) started again")
             if acting():
-                gh(f"repos/{REPO}/actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
+                try:
+                    gh(f"repos/{REPO}/actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
+                except subprocess.CalledProcessError as e:  # the pump or a person was first
+                    why_not = " ".join((e.stderr or e.stdout or str(e)).split())[:300]
+                    log(f"boxes: #{number} run {run['id']} refused by GitHub: {why_not}")
     log(f"boxes: {len(why)} PR(s) had runs that waited")
     return 0
 
@@ -568,7 +575,9 @@ def dispatch_main_gates(paths):
     """A merge by GITHUB_TOKEN starts no push runs; start main's gates by hand."""
     wanted = ["antt.yml"]
     if any(p.startswith("antt/") for p in paths):
-        wanted += ["platforms.yml", "landing.yml"]
+        wanted.append("platforms.yml")
+    if needs_landing(paths):
+        wanted.append("landing.yml")
     if any(p.startswith("stack/") for p in paths):
         wanted.append("stack-cloud.yml")
     for wf in wanted:
@@ -627,8 +636,9 @@ def finish(owed):
     be started is tried again on the next run.
     """
     if owed:
-        dispatch_main_gates([f["filename"] for item in owed
-                             for f in gh_pages(f"repos/{REPO}/pulls/{item['number']}/files?per_page=100")])
+        dispatch_main_gates([path for item in owed
+                             for f in gh_pages(f"repos/{REPO}/pulls/{item['number']}/files?per_page=100")
+                             for path in (f.get("filename"), f.get("previous_filename")) if path])
     for item in owed:
         number = item["number"]
         thank(number, gh(f"repos/{REPO}/pulls/{number}")["head"]["sha"], item["user"]["login"])

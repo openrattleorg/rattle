@@ -15,7 +15,8 @@ Openbox, Xvfb, xauth, xdotool, xprop, D-Bus, the Rattle compiler package and cc:
     dbus-run-session -- xvfb-run -a python3 -B stack/ui-desktop/test.py
 
 There, --wayland starts it under a Wayland compositor, with WAYLAND_DISPLAY set, and --counter PATH clicks the Quit
-button of a build of examples/counter.rt.
+button of a build of examples/counter.rt. On a multi-monitor X11 display, --primary-origin X Y
+runs the two-window case with the primary monitor's origin in root coordinates.
 """
 
 from contextlib import contextmanager
@@ -251,12 +252,14 @@ def openbox():
 
 @contextmanager
 def linux_app(args, env):
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True) as process:
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=env, text=True) as process:
         try:
             yield process
         finally:
             if process.poll() is None:
                 process.kill()
+            if not process.stdout.closed:
                 stdout, stderr = process.communicate(timeout=TIMEOUT)
                 if stdout or stderr:
                     print(stdout + stderr, end="")
@@ -310,13 +313,13 @@ def opener(work, env):
     return logfile
 
 
-def opened(logfile, url):
+def eventually(check, message):
     deadline = time.monotonic() + TIMEOUT
     while time.monotonic() < deadline:
-        if logfile.exists() and logfile.read_text() == url + "\n":
+        if check():
             return
         time.sleep(0.05)
-    assert False, f"the system opener did not receive {url}"
+    raise AssertionError(message)
 
 
 def x11(work, env):
@@ -335,7 +338,9 @@ def x11(work, env):
             x11_click(wid, 70, 127)
             assert x11_window("Linux desktop checked navigation") == wid
             x11_click(wid, 70, 162)
-            opened(logfile, origin + "/clicked")
+            url = origin + "/clicked"
+            eventually(lambda: logfile.exists() and logfile.read_text() == url + "\n",
+                       f"the system opener did not receive {url}")
             xdo("key", "Alt+F4")
             finished(process, ["ready", "count 1", "canceled", "typed hello", "window manager close", "dropped", "returned"])
         assert requests == [], requests
@@ -345,6 +350,97 @@ def x11(work, env):
             x11_click(wid, 70, 197)
             finished(process, ["ready", "quit", "dropped", "returned"])
     print("X11 click, rendered count, canceled form, typing, denied navigation, external link, WM close and quit")
+
+
+def check_x11_position(wid, origin, position):
+    expected = tuple(offset + coordinate for offset, coordinate in zip(origin, position))
+    actual = None
+
+    def positioned():
+        nonlocal actual
+        geometry = dict(line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wid).splitlines())
+        actual = (int(geometry["X"]), int(geometry["Y"]))
+        # Openbox decorates the client. Allow space for the frame and title bar in xdotool's result.
+        return all(abs(got - wanted) <= 64 for got, wanted in zip(actual, expected))
+
+    try:
+        eventually(positioned, f"window {wid} did not reach root position {expected}")
+    except AssertionError as error:
+        raise AssertionError(f"{error}, last position was {actual}") from error
+
+
+def windows(work, env, primary_origin=None):
+    env = {**env, "GTK_THEME": "Adwaita"}
+    with openbox(), linux_app([work / "check_linux", "--windows"], env) as process:
+        parent = x11_window("Linux parent ready 1")
+        xdo("windowactivate", "--sync", parent)
+        x11_click(parent, 70, 22)
+        child = x11_window("Linux child ready 1")
+        assert parent != child
+        origin = primary_origin if primary_origin is not None else (0, 0)
+        check_x11_position(child, origin, (510, 70))
+        xdo("windowmove", "--sync", child, 540, 80)
+        xdo("windowactivate", "--sync", child)
+
+        def focus_entry():
+            if xdo("getwindowname", child) == "Linux child entry focused":
+                return True
+            x11_click(child, 70, 22)
+            return False
+
+        eventually(focus_entry, "the child input did not receive focus")
+        xdo("type", "cat")
+        assert x11_window("Linux child typed") == child
+        x11_click(child, 70, 57)
+        assert x11_window("Linux child ready 2") == child
+        x11_click(child, 70, 92)
+        assert x11_window("Linux child ready 3") == child
+        x11_click(child, 70, 127)
+        eventually(lambda: xdo("getactivewindow") == parent, "the parent did not regain focus")
+        x11_click(parent, 70, 57)
+        assert x11_window("Linux parent waiting for worker") == parent
+        process.stdin.write("finish\n")
+        process.stdin.flush()
+        assert x11_window("Linux parent work") == parent
+        x11_click(parent, 70, 92)
+        assert x11_window("Linux parent geometry") == parent
+        if primary_origin is not None:
+            check_x11_position(parent, primary_origin, (75, 80))
+        x11_click(parent, 70, 162)
+        assert x11_window("Linux parent Dark") == parent
+        x11_click(parent, 70, 162)
+        assert x11_window("Linux parent Light") == parent
+        xdo("windowactivate", "--sync", child)
+        xdo("key", "Alt+F4")
+        assert x11_window("Linux parent heard closed") == parent
+        x11_click(parent, 70, 22)
+        assert x11_window("Linux child ready 1") != parent
+        xdo("windowactivate", "--sync", parent)
+        xdo("key", "Alt+F4")
+        finished(process, [
+            "parent 1 ready Light", "child 1 ready Dark", "child typed cat", "child submitted",
+            "child 1 dropped", "child 2 ready Dark", "child 2 dropped", "child 3 ready Dark",
+            "parent work 42", "parent geometry 420 300 at 75 80",
+            "parent changed to Dark", "parent changed to Light", "child 3 dropped",
+            "parent heard closed", "child 1 ready Dark", "parent 1 dropped", "child 1 dropped", "windows returned",
+        ])
+    print("X11 two windows, separate assets and appearance, form navigation, reload, focus, worker wake and geometry")
+
+
+def wayland(work, env):
+    with linux_app([work / "check_linux", "", "--auto-quit"], env) as process:
+        finished(process, ["ready", "dropped", "returned"])
+    with linux_app([work / "check_linux", "--wayland-windows"], {**env, "GTK_THEME": "Adwaita"}) as process:
+        stdout, stderr = process.communicate(timeout=TIMEOUT)
+        lines = stdout.splitlines()
+        assert process.returncode == 0, (process.returncode, stdout, stderr)
+        assert lines[:2] == ["parent 1 ready Light", "child 1 ready Dark"], (stdout, stderr)
+        assert sorted(lines[2:-1]) == ["child 1 dropped", "parent 1 dropped"], (stdout, stderr)
+        assert lines[-1] == "windows returned", (stdout, stderr)
+    with linux_app([work / "check_linux", "--wayland-replaced-window"], {**env, "GTK_THEME": "Adwaita"}) as process:
+        finished(process, ["parent 1 ready Light", "parent 1 dropped", "child 1 ready Dark", "child 1 dropped",
+                           "windows returned"])
+    print("Wayland windows and pages started with separate appearances, then quit; the last window made way for another")
 
 
 @contextmanager
@@ -406,6 +502,7 @@ def linux():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--wayland", action="store_true")
     mode.add_argument("--counter", type=Path)
+    mode.add_argument("--primary-origin", type=int, nargs=2, metavar=("X", "Y"))
     args = parser.parse_args()
     env = {**os.environ, "GDK_BACKEND": "wayland" if args.wayland else "x11"}
     if args.counter:
@@ -425,13 +522,19 @@ def linux():
     with tempfile.TemporaryDirectory(prefix="desktop-linux-") as directory:
         work = Path(directory)
         build_linux(work)
+        if args.wayland or args.primary_origin is not None:
+            # The user's own GTK settings could ask for a dark theme. `opener` gives the other tests a folder.
+            config = work / "config"
+            config.mkdir()
+            env["XDG_CONFIG_HOME"] = str(config)
         if args.wayland:
-            with linux_app([work / "check_linux", "", "--auto-quit"], env) as process:
-                finished(process, ["ready", "dropped", "returned"])
-            print("Wayland window and page started, then the app quit")
+            wayland(work, env)
+        elif args.primary_origin is not None:
+            windows(work, env, args.primary_origin)
         else:
             x11(work, env)
             script_alert(work, env)
+            windows(work, env)
             startup_errors(work, env)
 
 

@@ -15,7 +15,9 @@ holds every number and lists every workflow with the way it takes machines.
            always let in: the pump did the counting.
   pump     run from main by ci-sweep.yml. It starts the waiting runs again in
            a fair order (people who are not maintainers first, then whoever
-           has the fewest runs going, then the longest wait), starts the long
+           has the fewest runs going, then the longest wait), starts the runs
+           of other workflows that pr_box.py stopped once the description is
+           right, starts the long
            landing gate only for a pull request whose ci-ok passed, starts
            trusted-base again when the runs of the other workflows have ended
            and it has to say something else now (red_runs.py), starts a
@@ -97,7 +99,7 @@ def load_budget(text: str) -> tuple[dict[str, int], dict[str, str]]:
             raise ValueError(f"ci-budget.yaml line {n}: not `key: number` or `  file.yml: kind`")
     need = {"slots", "pr_runs", "contributor_runs", "author_runs", "matrix_parallel", "long_jobs",
             "long_jobs_idle", "long_minutes", "light_minutes", "max_attempts", "max_waits", "max_starts",
-            "max_job_reads", "enforce_after_minutes", "stall_hours", "report_job_reads", "broken_after_failures",
+            "max_job_reads", "spare_requests", "enforce_after_minutes", "stall_hours", "report_job_reads", "broken_after_failures",
             "near_limit_percent"}
     if need - limits.keys():
         raise ValueError(f"ci-budget.yaml lacks {sorted(need - limits.keys())}")
@@ -354,6 +356,24 @@ def waiting(prs: list[dict], runs: list[dict], limits: dict) -> list[dict]:
     return out
 
 
+def boxed(prs: list[dict], runs: list[dict], limits: dict) -> list[dict]:
+    """The runs of other workflows that pr_box.py may have stopped: at the head of each open pull request that is not
+    a draft, the newest run of each workflow, if it failed. While that one still goes there is none: an older run
+    would cancel it. A skipped run, such as one for a label, says nothing. The tests have a line of their own
+    (waiting), and an edited description starts trusted-base by itself. What failed is read from the jobs later
+    (why_stopped)."""
+    newest: dict[tuple[str, str], dict] = {}
+    for run in runs:
+        key = run["head_sha"], red_runs.file_of(run)
+        if run["conclusion"] != "skipped" and key[1] not in REQUIRED \
+                and (key not in newest or run["id"] > newest[key]["id"]):
+            newest[key] = run
+    number_of = {pr["head"]["sha"]: pr["number"] for pr in prs if not parked(pr)}
+    return [{"run": run, "pr": number_of[sha], "who": pusher(run), "what": name}
+            for (sha, name), run in newest.items()
+            if sha in number_of and run["conclusion"] == "failure" and run.get("run_attempt", 1) < limits["max_attempts"]]
+
+
 def turned(cands: list[dict], now: dt.datetime, reads: int) -> list[dict]:
     """The line, begun `reads` further on at every ten minutes, when more wait than can be read."""
     if len(cands) <= reads:
@@ -435,6 +455,24 @@ def lanes(prs: list[dict], tests: list[dict], long_runs: list[dict], tests_wait:
     return cands[:max(0, free)]
 
 
+def landing_needed(repo: str, number: int, api) -> bool:
+    """Whether this pull request's files need the landing gate; unreadable files need it."""
+    for page in range(1, 31):
+        files = api(f"repos/{repo}/pulls/{number}/files?per_page=100&page={page}", check=False)
+        if not isinstance(files, list):
+            return True
+        if red_runs.needs_landing(
+            path
+            for f in files
+            for path in (f.get("filename"), f.get("previous_filename"))
+            if path
+        ):
+            return True
+        if len(files) < 100:
+            return False
+    return True
+
+
 def ask_again(prs: list[dict], gates: list[dict], others: list[dict], holds, limits: dict) -> list[dict]:
     """The runs of trusted-base to start again: another run at the pull request's head ended after it began, and what
     red_runs.py says now does not go with its verdict.
@@ -491,6 +529,22 @@ def main_needs_run(main_runs: list[dict], tip: str, repo: str, jobs_of,
     return "the run of main's newest commit was cancelled", None
 
 
+def spares_requests(event: str, limits: dict, api) -> bool:
+    """Whether this pass of the pump leaves enough of the hour's API requests to the checks that every merge waits for.
+
+    One pass reads up to a hundred times. Only the passes that another run's end sets off are left out: the timer's
+    pass, every ten minutes, always goes on. GitHub does not count this question.
+    """
+    if event != "workflow_run":
+        return True
+    core = ((api("rate_limit", check=False) or {}).get("resources") or {}).get("core") or {}
+    if core.get("remaining", 0) >= limits["spare_requests"]:
+        return True
+    log(f"pump: {core.get('remaining', 'an unknown number')} of the hour's API requests are left, and "
+        f"{limits['spare_requests']} are kept for the checks: the timer's pass does this work")
+    return False
+
+
 def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> int:
     api = api or gh
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -523,10 +577,15 @@ def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> 
 
     def start(c):
         """False when the run cannot be started again. For a pull request with conflicts GitHub answers 403, or
-        201 and starts nothing, so that is asked first."""
-        name = f"the tests of #{c['pr']} ({c['who']}), run {c['run']['id']}"
-        if (api(f"repos/{repo}/pulls/{c['pr']}", check=False) or {}).get("mergeable") is False:
+        201 and starts nothing, so that is asked first. No answer, no start."""
+        name = f"{c.get('what', 'the tests')} of #{c['pr']} ({c['who']}), run {c['run']['id']}"
+        fresh = api(f"repos/{repo}/pulls/{c['pr']}", check=False) or {}
+        if fresh.get("mergeable") is False:
             log(f"pump: skipping {name}: it has conflicts with main")
+            return False
+        # A run of the old head would cancel the one of the new head, which waits in the same group.
+        if (fresh.get("head") or {}).get("sha") != c["run"]["head_sha"]:
+            log(f"pump: skipping {name}: the pull request moved, or cannot be read")
             return False
         path = f"repos/{repo}/actions/runs/{c['run']['id']}/rerun-failed-jobs"
         if not dry_run and api(path, "-X", "POST", check=False) is None:
@@ -540,6 +599,11 @@ def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> 
 
     pending = set(number_of)
 
+    @functools.cache
+    def box_is_right(number, since):
+        """Asked once for all the runs of one push."""
+        return box_open(repo, number, since, api, base_ref_of.get(number, "main"))
+
     def may_start(run):
         jobs = jobs_of(run["id"])
         why = why_stopped(jobs)
@@ -549,8 +613,7 @@ def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> 
             return False
         if why != "box":
             return True
-        num = number_of[run["id"]]
-        return box_open(repo, num, run.get("created_at"), api, base_ref_of.get(num, "main"))
+        return box_is_right(number_of[run["id"]], run.get("created_at"))
 
     going = in_the_way(tests, jobs_of)
 
@@ -578,6 +641,10 @@ def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> 
         f"{len(cands)} ended without a verdict or failed, started {len(starts)}")
     pending.difference_update(c["run"]["id"] for c in starts)
     for c in lanes(prs, tests, long_runs, bool(pending), limits):
+        fresh = api(f"repos/{repo}/pulls/{c['pr']}", check=False)
+        if ((fresh or {}).get("head") or {}).get("sha") != c["run"]["head_sha"]:
+            log(f"pump: not starting the long job of #{c['pr']}: the pull request moved")
+            continue
         log(f"pump: starting the long job of #{c['pr']} ({c['who']}), run {c['run']['id']}")
         post(f"repos/{repo}/actions/runs/{c['run']['id']}/rerun")
 
@@ -586,8 +653,39 @@ def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> 
                                                   or {}).get("workflow_runs", [])]
 
     gates = listed("workflows/trusted-base.yml/runs?status=completed")
-    others = listed("runs?event=pull_request&status=completed") + listed("runs?event=workflow_dispatch&status=completed", (1,))
-    for run in ask_again(prs, gates, others, lambda sha: red_runs.main([repo, sha], lambda path: [api(path)]), limits):
+    runs = listed("runs?event=pull_request")
+    others = [run for run in runs if run["status"] == "completed"] \
+        + listed("runs?event=workflow_dispatch&status=completed", (1,))
+
+    # The runs come from the list that is read for trusted-base anyway: all our workflows share GitHub's requests.
+    stopped = boxed(prs, runs, limits)
+    started = 0
+    for c in turned(stopped, now, limits["max_job_reads"])[:limits["max_job_reads"]]:
+        if started < limits["max_starts"] and box_is_right(c["pr"], c["run"].get("created_at")) \
+                and why_stopped(jobs_of(c["run"]["id"])) == "box" and start(c):
+            started += 1
+
+    needed = {}
+    by_head = {pr["head"]["sha"]: pr["number"] for pr in prs}
+
+    def holds(sha):
+        number = by_head.get(sha)
+        if number is None:
+            return red_runs.main([repo, sha], lambda path: [api(path)])
+        # The files are read only when nothing else holds the head.
+        code = red_runs.main([repo, sha], lambda path: [api(path)], require_landing=False)
+        if code:
+            return code
+        if number not in needed:
+            needed[number] = landing_needed(repo, number, api)
+        return red_runs.main([repo, sha], lambda path: [api(path)], require_landing=True) if needed[number] else 0
+
+    for run in ask_again(prs, gates, others, holds, limits):
+        number = by_head.get(run["head_sha"])
+        fresh = api(f"repos/{repo}/pulls/{number}", check=False) if number is not None else None
+        if number is None or ((fresh or {}).get("head") or {}).get("sha") != run["head_sha"]:
+            log(f"pump: not starting trusted-base again for {run['head_sha'][:9]}: the pull request moved")
+            continue
         log(f"pump: starting trusted-base again at {run['head_sha'][:9]}, run {run['id']}: the other runs there have ended")
         post(f"repos/{repo}/actions/runs/{run['id']}/rerun")
     main_runs = (api(f"repos/{repo}/actions/workflows/{TESTS}/runs?branch=main&per_page=30", check=False)
@@ -1013,6 +1111,9 @@ def main(argv: list[str]) -> int:
     if cmd in ("pump", "watch", "report"):
         if not repo:
             sys.exit("GH_REPO is not set")
+        limits, _ = load_budget(BUDGET.read_text(encoding="utf-8"))
+        if cmd == "pump" and not spares_requests(os.environ.get("GITHUB_EVENT_NAME", ""), limits, gh):
+            return 0
         return {"pump": pump, "watch": watch, "report": report}[cmd](repo, dry)
     sys.exit(__doc__)
 

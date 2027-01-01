@@ -193,6 +193,7 @@ pub(crate) struct Family {
 }
 
 impl Family {
+    /// Make a zeroed series of this family's kind, using its bounds for a histogram.
     fn make(&self) -> Cell {
         match &self.kind {
             Kind::Counter => Cell::Counter(Counter(Arc::new(AtomicU64::new(0)))),
@@ -201,6 +202,8 @@ impl Family {
         }
     }
 
+    /// Look up or create the series for values in the family's label order.
+    /// An existing series remains available when the family reaches its cap.
     fn cell(&self, values: &[&str]) -> Result<Cell, Error> {
         if values.len() != self.labels.len() {
             return Err(Error::LabelCount { want: self.labels.len(), got: values.len() });
@@ -229,10 +232,13 @@ impl Family {
     }
 }
 
+/// A family of counters with fixed label names. Clones share the series.
 #[derive(Clone)]
 pub struct CounterVec(Arc<Family>);
+/// A family of gauges with fixed label names. Clones share the series.
 #[derive(Clone)]
 pub struct GaugeVec(Arc<Family>);
+/// A family of histograms with fixed label names and shared bucket bounds.
 #[derive(Clone)]
 pub struct HistogramVec(Arc<Family>);
 
@@ -247,6 +253,8 @@ impl CounterVec {
 }
 
 impl GaugeVec {
+    /// Get the gauge for these values, in the order the labels were declared.
+    /// Create it on first use if the values and the series count fit the limits.
     pub fn with(&self, values: &[&str]) -> Result<Gauge, Error> {
         match self.0.cell(values)? {
             Cell::Gauge(g) => Ok(g),
@@ -256,6 +264,8 @@ impl GaugeVec {
 }
 
 impl HistogramVec {
+    /// Get the histogram for these values, in the order the labels were declared.
+    /// A new series starts with empty buckets using the family's bounds.
     pub fn with(&self, values: &[&str]) -> Result<Histogram, Error> {
         match self.0.cell(values)? {
             Cell::Histogram(h) => Ok(h),
@@ -264,6 +274,7 @@ impl HistogramVec {
     }
 }
 
+/// The families and reserved sample names, updated together under the registry lock.
 struct State {
     families: BTreeMap<String, Arc<Family>>,
     /// Every name a sample may carry, so that two metrics never write the same one.
@@ -284,6 +295,8 @@ impl Default for Registry {
     }
 }
 
+/// Check the ASCII name syntax. The name must not be empty or start
+/// with a digit; colons are accepted only when `colon` is true.
 fn name_ok(s: &str, colon: bool) -> bool {
     let mut bytes = s.bytes();
     let first = |b: u8| b.is_ascii_alphabetic() || b == b'_' || (colon && b == b':');
@@ -291,6 +304,8 @@ fn name_ok(s: &str, colon: bool) -> bool {
 }
 
 impl Registry {
+    /// Start a registry with the default `MAX_SERIES` limit per family
+    /// and the built-in counter for refused series.
     pub fn new() -> Registry {
         Registry::with_max_series(MAX_SERIES)
     }
@@ -308,6 +323,8 @@ impl Registry {
         registry
     }
 
+    /// Validate the definition and register an empty family, reserving
+    /// its name and, for histograms, its bucket, sum and count names.
     fn family(&self, name: &str, help: &str, labels: &[&str], kind: Kind) -> Result<Arc<Family>, Error> {
         if !name_ok(name, true) {
             return Err(Error::BadName(name.to_string()));
@@ -359,14 +376,19 @@ impl Registry {
         self.counter_vec(name, help, &[])?.with(&[])
     }
 
+    /// Register a counter family with fixed labels. Call `with` with
+    /// values in label order to get or create a series.
     pub fn counter_vec(&self, name: &str, help: &str, labels: &[&str]) -> Result<CounterVec, Error> {
         self.family(name, help, labels, Kind::Counter).map(CounterVec)
     }
 
+    /// Register a gauge without labels. The returned gauge starts at zero.
     pub fn gauge(&self, name: &str, help: &str) -> Result<Gauge, Error> {
         self.gauge_vec(name, help, &[])?.with(&[])
     }
 
+    /// Register a gauge family. Call `with` with one value per label,
+    /// in the order given here, to get its gauge.
     pub fn gauge_vec(&self, name: &str, help: &str, labels: &[&str]) -> Result<GaugeVec, Error> {
         self.family(name, help, labels, Kind::Gauge).map(GaugeVec)
     }
@@ -377,6 +399,9 @@ impl Registry {
         self.histogram_vec(name, help, &[], bounds)?.with(&[])
     }
 
+    /// Register a histogram family with shared bucket bounds. Bounds must
+    /// be finite and strictly increasing; the `+Inf` bucket is added.
+    /// Label names are fixed, and `le` is reserved for bucket samples.
     pub fn histogram_vec(&self, name: &str, help: &str, labels: &[&str], bounds: &[f64]) -> Result<HistogramVec, Error> {
         self.family(name, help, labels, Kind::Histogram(Arc::new(bounds.to_vec()))).map(HistogramVec)
     }

@@ -1,0 +1,313 @@
+//! AWS CloudWatch Metrics and CloudWatch Logs client.
+//!
+//! Owns: `AwsConfig`, `AwsClient::put_metric_data`, `AwsClient::put_log_events`
+//! (both signed with SigV4 via `object_store::sigv4::sign`), and `format_emf`
+//! for AWS Embedded Metric Format JSON lines.
+
+use crate::error::{map_client_error, parse_server_error, Error};
+use crate::point::{
+    build_endpoint_url, validate_cloudwatch_unit, validate_logs, validate_name, validate_points,
+    validate_segment, LogEntry, MetricPoint, MAX_BODY,
+};
+use client::request::Request;
+use client::url::Url;
+use client::Options;
+use json::Value;
+use object_store::encode::{encode_query, Param};
+use object_store::sigv4::{self, Credentials, Date, Header};
+
+/// Maximum number of metric definitions in a single CloudWatch EMF log event.
+pub const MAX_EMF_METRICS: usize = 100;
+
+/// Maximum span (in milliseconds) between the first and last event in a single
+/// CloudWatch Logs `PutLogEvents` batch (24 hours).
+pub const MAX_LOG_SPAN_MS: i64 = 86_400_000;
+
+/// Configuration for AWS CloudWatch.
+#[derive(Clone)]
+pub struct AwsConfig {
+    /// Endpoint URL, e.g. `"https://monitoring.us-east-1.amazonaws.com"` or `"http://127.0.0.1:8080"`.
+    pub endpoint: String,
+    /// AWS region, e.g. `"us-east-1"`.
+    pub region: String,
+    /// CloudWatch metric namespace, e.g. `"Rattle/App"`.
+    pub namespace: String,
+    /// Access key ID and secret access key (secret redacted in `Debug`).
+    pub credentials: Credentials,
+}
+
+impl std::fmt::Debug for AwsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AwsConfig")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("namespace", &self.namespace)
+            .field("credentials", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Client for AWS CloudWatch Metrics and CloudWatch Logs.
+pub struct AwsClient {
+    config: AwsConfig,
+    options: Options,
+}
+
+impl AwsClient {
+    /// A client with the default options.
+    pub fn new(config: AwsConfig) -> AwsClient {
+        AwsClient { config, options: Options::default() }
+    }
+
+    /// A client with these options for its requests.
+    pub fn with_options(config: AwsConfig, options: Options) -> AwsClient {
+        AwsClient { config, options }
+    }
+
+    /// Publishes metrics via CloudWatch `PutMetricData` signed with SigV4 (`monitoring`).
+    pub fn put_metric_data(&self, points: &[MetricPoint], date: &Date) -> Result<(), Error> {
+        if !date.is_valid() {
+            return Err(Error::BadDate("not a date and time that exist"));
+        }
+        validate_name(&self.config.namespace)?;
+        validate_points(points)?;
+        for p in points {
+            validate_cloudwatch_unit(&p.unit)?;
+        }
+        let url_text = build_endpoint_url(&self.config.endpoint, "/")?;
+
+        let mut params = vec![
+            Param { key: "Action".to_string(), value: "PutMetricData".to_string() },
+            Param { key: "Version".to_string(), value: "2010-08-01".to_string() },
+            Param { key: "Namespace".to_string(), value: self.config.namespace.clone() },
+        ];
+        for (idx, p) in points.iter().enumerate() {
+            let n = idx + 1;
+            params.push(Param {
+                key: format!("MetricData.member.{n}.MetricName"),
+                value: p.name.clone(),
+            });
+            params.push(Param {
+                key: format!("MetricData.member.{n}.Value"),
+                value: format!("{}", p.value),
+            });
+            params.push(Param {
+                key: format!("MetricData.member.{n}.Timestamp"),
+                value: p.timestamp.rfc3339(),
+            });
+            if !p.unit.is_empty() {
+                params.push(Param {
+                    key: format!("MetricData.member.{n}.Unit"),
+                    value: p.unit.clone(),
+                });
+            }
+        }
+        let body = encode_query(&params);
+        if body.len() > MAX_BODY {
+            return Err(Error::TooLarge("request body"));
+        }
+
+        let content_type = "application/x-www-form-urlencoded; charset=utf-8";
+        let url = Url::parse(&url_text).map_err(|_| Error::BadHeader("the URL could not be parsed"))?;
+        let authority = url.authority();
+        let extra = [Header::new("content-type", content_type)];
+        let signed = sigv4::sign(
+            &self.config.credentials,
+            "POST",
+            "/",
+            "",
+            &extra,
+            body.as_bytes(),
+            date,
+            &self.config.region,
+            "monitoring",
+            &authority,
+        );
+
+        let mut request = Request::new("POST", &url_text)
+            .map_err(|_| Error::BadHeader("the URL could not be built"))?
+            .header("Content-Type", content_type)
+            .map_err(|_| Error::BadHeader("Content-Type"))?
+            .header("x-amz-date", &signed.amz_date)
+            .map_err(|_| Error::BadHeader("x-amz-date"))?
+            .header("x-amz-content-sha256", &signed.content_sha256)
+            .map_err(|_| Error::BadHeader("x-amz-content-sha256"))?
+            .header("Authorization", &signed.authorization)
+            .map_err(|_| Error::BadHeader("Authorization"))?;
+        if let Some(token) = &self.config.credentials.session_token {
+            request = request
+                .header("X-Amz-Security-Token", token)
+                .map_err(|_| Error::BadHeader("X-Amz-Security-Token"))?;
+        }
+        let request = request.body(body.as_bytes());
+        let response = client::send(&request, &self.options).map_err(map_client_error)?;
+        if (200..300).contains(&response.status) {
+            Ok(())
+        } else {
+            Err(parse_server_error(&response))
+        }
+    }
+
+    /// Publishes log events via CloudWatch Logs `PutLogEvents` signed with SigV4 (`logs`).
+    ///
+    /// Events must be in non-decreasing chronological order and the batch must
+    /// span at most 24 hours (`MAX_LOG_SPAN_MS`). The log group and stream must
+    /// already exist.
+    ///
+    /// CloudWatch drops an event that is older than 14 days or than the log
+    /// group's retention, or more than 2 hours in the future, and stores the
+    /// rest. That is `Error::Rejected`, which says how many it dropped.
+    pub fn put_log_events(
+        &self,
+        log_group: &str,
+        log_stream: &str,
+        entries: &[LogEntry],
+        date: &Date,
+    ) -> Result<(), Error> {
+        if !date.is_valid() {
+            return Err(Error::BadDate("not a date and time that exist"));
+        }
+        validate_name(log_group)?;
+        validate_segment(log_stream)?;
+        validate_logs(entries)?;
+        let url_text = build_endpoint_url(&self.config.endpoint, "/")?;
+
+        let mut events = Vec::with_capacity(entries.len());
+        let mut first_ts: Option<i128> = None;
+        let mut prev_ts: Option<i128> = None;
+        for e in entries {
+            let ts_ms = i128::from(e.timestamp.unix()) * 1000
+                + i128::from(e.timestamp.nanos() / 1_000_000);
+            if let Some(prev) = prev_ts
+                && ts_ms < prev
+            {
+                return Err(Error::BadInput("log events must be in chronological order"));
+            }
+            if let Some(first) = first_ts {
+                if ts_ms - first > i128::from(MAX_LOG_SPAN_MS) {
+                    return Err(Error::BadInput("log batch spans more than 24 hours"));
+                }
+            } else {
+                first_ts = Some(ts_ms);
+            }
+            prev_ts = Some(ts_ms);
+            events.push(Value::Object(vec![
+                ("timestamp".to_string(), Value::Number(ts_ms as f64)),
+                ("message".to_string(), Value::String(e.message.clone())),
+            ].into()));
+        }
+        let payload = Value::Object(vec![
+            ("logGroupName".to_string(), Value::String(log_group.to_string())),
+            ("logStreamName".to_string(), Value::String(log_stream.to_string())),
+            ("logEvents".to_string(), Value::Array(events)),
+        ].into());
+        let body = json::encode(&payload);
+        if body.len() > MAX_BODY {
+            return Err(Error::TooLarge("request body"));
+        }
+
+        let content_type = "application/x-amz-json-1.1";
+        let target = "Logs_20140328.PutLogEvents";
+        let url = Url::parse(&url_text).map_err(|_| Error::BadHeader("the URL could not be parsed"))?;
+        let authority = url.authority();
+        let extra = [
+            Header::new("content-type", content_type),
+            Header::new("x-amz-target", target),
+        ];
+        let signed = sigv4::sign(
+            &self.config.credentials,
+            "POST",
+            "/",
+            "",
+            &extra,
+            body.as_bytes(),
+            date,
+            &self.config.region,
+            "logs",
+            &authority,
+        );
+
+        let mut request = Request::new("POST", &url_text)
+            .map_err(|_| Error::BadHeader("the URL could not be built"))?
+            .header("Content-Type", content_type)
+            .map_err(|_| Error::BadHeader("Content-Type"))?
+            .header("X-Amz-Target", target)
+            .map_err(|_| Error::BadHeader("X-Amz-Target"))?
+            .header("x-amz-date", &signed.amz_date)
+            .map_err(|_| Error::BadHeader("x-amz-date"))?
+            .header("x-amz-content-sha256", &signed.content_sha256)
+            .map_err(|_| Error::BadHeader("x-amz-content-sha256"))?
+            .header("Authorization", &signed.authorization)
+            .map_err(|_| Error::BadHeader("Authorization"))?;
+        if let Some(token) = &self.config.credentials.session_token {
+            request = request
+                .header("X-Amz-Security-Token", token)
+                .map_err(|_| Error::BadHeader("X-Amz-Security-Token"))?;
+        }
+        let request = request.body(body.as_bytes());
+        let response = client::send(&request, &self.options).map_err(map_client_error)?;
+        if (200..300).contains(&response.status) {
+            check_rejected(&response.body, entries.len())
+        } else {
+            Err(parse_server_error(&response))
+        }
+    }
+}
+
+/// Reads `rejectedLogEventsInfo` in the answer to a batch of `sent` events:
+/// CloudWatch says 200 also when it stored only some of them, or none.
+fn check_rejected(body: &[u8], sent: usize) -> Result<(), Error> {
+    let answer = std::str::from_utf8(body).ok().and_then(|text| json::decode(text).ok());
+    let Some(info) = answer.as_ref().and_then(|answer| answer.get("rejectedLogEventsInfo")) else {
+        return Ok(());
+    };
+    let index = |name: &str| info.get(name).and_then(Value::as_f64).map(|n| (n as usize).min(sent));
+    // The two ends are the index after the last event dropped, and the start that of the first.
+    let too_old = index("tooOldLogEventEndIndex").max(index("expiredLogEventEndIndex")).unwrap_or(0);
+    let too_new = sent - index("tooNewLogEventStartIndex").unwrap_or(sent);
+    if too_old > sent - too_new {
+        return Err(Error::Client("overlapping CloudWatch rejection ranges"));
+    }
+    if too_old == 0 && too_new == 0 { Ok(()) } else { Err(Error::Rejected { too_old, too_new }) }
+}
+
+/// Formats metric points as a CloudWatch Embedded Metric Format (EMF) JSON line.
+///
+/// CloudWatch EMF extracts at most `MAX_EMF_METRICS` (100) metric definitions
+/// per log event; larger slices are refused.
+pub fn format_emf(namespace: &str, points: &[MetricPoint], timestamp_ms: i64) -> Result<String, Error> {
+    validate_name(namespace)?;
+    if points.len() > MAX_EMF_METRICS {
+        return Err(Error::TooLarge("EMF metric batch"));
+    }
+    validate_points(points)?;
+    for p in points {
+        validate_cloudwatch_unit(&p.unit)?;
+    }
+    let metric_defs: Vec<Value> = points
+        .iter()
+        .map(|p| {
+            let unit = if p.unit.is_empty() { "None" } else { p.unit.as_str() };
+            Value::Object(vec![
+                ("Name".to_string(), Value::String(p.name.clone())),
+                ("Unit".to_string(), Value::String(unit.to_string())),
+            ].into())
+        })
+        .collect();
+    let aws_meta = Value::Object(vec![
+        ("Timestamp".to_string(), Value::Number(timestamp_ms as f64)),
+        (
+            "CloudWatchMetrics".to_string(),
+            Value::Array(vec![Value::Object(vec![
+                ("Namespace".to_string(), Value::String(namespace.to_string())),
+                ("Dimensions".to_string(), Value::Array(vec![Value::Array(vec![])])),
+                ("Metrics".to_string(), Value::Array(metric_defs)),
+            ].into())]),
+        ),
+    ].into());
+    let mut fields = vec![("_aws".to_string(), aws_meta)];
+    for p in points {
+        fields.push((p.name.clone(), Value::Number(p.value)));
+    }
+    Ok(json::encode(&Value::Object(fields.into())))
+}

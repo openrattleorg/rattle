@@ -17,6 +17,10 @@ Building an unproved one proves nothing, and nor does building a library with `-
 
 A crate is identified by its target's name alone, so two crates in one program can't share one.
 TODO(crate-ids): give each crate an id apart from its name.
+
+A program and its twins (`twin_of`) are one crate at several levels. They share its interface, MIR, bodies and theorem,
+which no level reaches. Each twin gets a verdict or a build of its own and an executable of its own; an unproved twin at
+the baseline or dev level links the first program's objects instead of building its own.
 """
 
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
@@ -41,6 +45,14 @@ CrateInfo = provider(
         "o3_objects": "Like objects, at O3.",
         "whole_program_object": "The File of one object at O3, for it and all the crates below it.",
         "test_list": "The File that lists its tests.",
+    },
+)
+
+ProgramInfo = provider(
+    doc = "What a program's twins take from it, beside its CrateInfo.",
+    fields = {
+        "proof": "Its ProofInfo, or None if it isn't proved.",
+        "source": "What its MIR and its theorem are made of, as `_source` gives it.",
     },
 )
 
@@ -198,9 +210,9 @@ def _prove(ctx, is_program):
     is_shared = not (is_program or ctx.attr.keeps_tests)
     return prove_crate(ctx, [dep[CrateInfo].interface for dep in ctx.attr.deps], _for_constants(ctx), is_shared)
 
-def _verdict(ctx, options, bodies, listed):
+def _verdict(ctx, proof, options, bodies, listed):
     interfaces = [dep[CrateInfo].interface for dep in ctx.attr.deps] if is_io_harness(ctx) else []
-    return prove_and_compile(ctx, _prove(ctx, is_program = True), options + if_io_tests(ctx, interfaces), bodies, interfaces + _profile(ctx), listed)
+    return prove_and_compile(ctx, proof, options + if_io_tests(ctx, interfaces), bodies, interfaces + _profile(ctx), listed)
 
 def _publish(ctx, linked, name = None):
     executable = ctx.actions.declare_file(name or ctx.label.name)
@@ -233,24 +245,53 @@ def _build_whole(ctx, crate):
     inputs = depset([interface for _, interface in crates] + _profile(ctx), transitive = [crate.bodies])
     return _run_step(ctx, "build", "unproved", ctx.actions.args().add_all(words), inputs)
 
+def _source(ctx):
+    """The crate's name and every attribute that isn't in `_OF_ONE_LEVEL`, with labels for targets."""
+    source = {"crate_name": (ctx.label.package, crate_name(ctx))}
+    for name in _ATTRIBUTES:
+        if name not in _OF_ONE_LEVEL and not name.startswith("_"):
+            value = getattr(ctx.attr, name)
+            source[name] = [_label(it) for it in value] if type(value) == "list" else _label(value)
+    return source
+
+def _label(value):
+    return value.label if type(value) == "Target" else value
+
+def _check_twin(ctx, first):
+    """A verdict is about the theorem's MIR, so a twin that states another source would hide what it runs."""
+    source = _source(ctx)
+    for name in source:
+        if source[name] != first.source[name]:
+            fail("%s is a twin of %s, so it needs the same `%s`" % (ctx.label, ctx.attr.twin_of.label, name))
+
 def _binary_impl(ctx):
     if foreign_info(ctx).shims:
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
 
-    crate, listed, checks = _compile(ctx), [], []
+    first = ctx.attr.twin_of
+    if first:
+        _check_twin(ctx, first[ProgramInfo])
+        if not ctx.attr.proved and not ctx.attr.o3 and not ctx.attr.baseline and ctx.attr.fuel != _DEFAULT_FUEL:
+            fail("%s is a twin of %s without `o3` or `baseline`, so it links that program's dev objects, and its own `fuel` has no effect" % (ctx.label, ctx.attr.twin_of.label))
+        crate, proof = first[CrateInfo], first[ProgramInfo].proof
+    else:
+        crate, proof = _compile(ctx), _prove(ctx, is_program = True) if ctx.attr.proved else None
+
+    listed, checks = [], []
     if ctx.attr.proved:
         checks = ctx.attr.with_tests[ProofInfo].checks
 
         # An IO harness with no test writes no list, so only the plain harness declares one. The two would be equal.
         if ctx.attr.axioms and not is_io_harness(ctx):
             listed.append(ctx.actions.declare_file(ctx.label.name + ".verdict.axioms"))
-        executable = _verdict(ctx, _level_options(ctx) + _runtime_options(ctx), _hints(ctx, crate), listed)
+        executable = _verdict(ctx, proof, _level_options(ctx) + _runtime_options(ctx), _hints(ctx, crate), listed)
     elif ctx.attr.o3:
         executable = _build_whole(ctx, crate)
     else:
         executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate))
     published = _publish(ctx, executable)
-    return [crate, DefaultInfo(executable = published, files = depset([published] + listed)), OutputGroupInfo(_validation = checks)]
+    program = ProgramInfo(proof = proof, source = _source(ctx))
+    return [crate, program, DefaultInfo(executable = published, files = depset([published] + listed)), OutputGroupInfo(_validation = checks)]
 
 def _test_impl(ctx):
     files = [ctx.file._runner, ctx.executable.harness, ctx.executable.io_harness, ctx.attr.crate[CrateInfo].test_list]
@@ -339,6 +380,9 @@ _ATTRIBUTES = _STEP_ATTRIBUTES | _FUEL | FOREIGN_ATTRIBUTES | PROOF_ATTRIBUTES |
     "with_tests": attr.label(doc = "Its NAME.tests, which is proved with it."),
 }
 
+# No step up to the theorem writes anything else because of these.
+_OF_ONE_LEVEL = ["fuel", "large", "proof_megabytes", "threads"]
+
 # The executable's default sizes in bytes. They are strings, since Bazel's integer attributes have 32 bits.
 _RUNTIME_CONFIG = {
     "foreign_stack": attr.string(doc = "How much stack foreign code can count on."),
@@ -349,7 +393,9 @@ _RUNTIME_CONFIG = {
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
 _binary = rule(
     implementation = _binary_impl,
-    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK,
+    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | {
+        "twin_of": attr.label(doc = "The same program at another level, whose crate and theorem it takes.", providers = [CrateInfo, ProgramInfo]),
+    },
     executable = True,
 )
 _crate_test = rule(
@@ -467,7 +513,7 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
     _add_dev(name, attributes)
     _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
 
-def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], twin_of = None, **kwargs):
     """A crate with a `main`, linked into a Linux executable.
 
     The sizes are in bytes, and 0 means the compiler's default.
@@ -475,6 +521,11 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     With `cc_deps` or `rust_deps`, libc starts it, and its verdict is conditional. `axioms` has the crates, functions or
     modules, as `app::ffi::*`, whose foreign contracts that may assume, and NAME.verdict.axioms lists each one.
     Any program's `axioms` may also have the logic's, like `Prim.Axiom.lem`, which that file lists too.
+
+    With `twin_of`, it is that program at another level, as with `baseline` or `o3`. Its other attributes have to be the same.
+    It is compiled up to MIR and proved once for both. Each twin gets an executable of its own, and a verdict or a build of its
+    own; an unproved twin at the baseline or dev level links the first program's objects. A twin's tests are the first program's,
+    so it has no `test_deps` or `unproved_tests` of its own.
     """
     _export_files(name)
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]
@@ -484,9 +535,17 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     if cc_deps == None and rust_deps == None:
         if foreign_stack or foreign:
             fail("%s calls no foreign code, so it has no use for `foreign_stack` or foreign `axioms`" % name)
+        if twin_of:
+            if test_deps or unproved_tests:
+                fail("%s is a twin, which takes %s's tests, so it has no use for `test_deps` or `unproved_tests`" % (name, twin_of))
+            shared = {"keeps_tests": False, "twin_of": twin_of, "with_tests": twin_of + ".tests"}
+            _binary(name = name, **(attributes | shared | config))
+            return
         _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes) | config))
         return
 
+    if twin_of:
+        fail("%s calls foreign code, and only a program without any can be a twin" % name)
     if attributes.get("proved", True) != bool(foreign):
         fail("%s calls foreign code, so it needs either foreign `axioms` or `proved = False`" % name)
 

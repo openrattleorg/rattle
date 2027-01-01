@@ -9,7 +9,7 @@ use crate::error::{Error, ErrorKind};
 use crate::eval::Ev;
 use crate::level::Level;
 use crate::store::Tables;
-use crate::syntax::{ConRef, SortRef, Terms, Tm, TmId};
+use crate::syntax::{ConRef, LevelId, SortRef, Terms, Tm, TmId};
 use crate::value::Store;
 
 mod met;
@@ -101,6 +101,8 @@ struct Scope<'a, 'v> {
     binder: u32,
     /// How many level parameters are in scope.
     nlevels: u32,
+    /// Level arguments of this walk that are in scope and small: a check reads every summand of its level.
+    levels_seen: LevelsSeen,
 }
 
 impl<'a, 'v> Scope<'a, 'v> {
@@ -121,6 +123,7 @@ impl<'a, 'v> Scope<'a, 'v> {
             root,
             binder: root,
             nlevels,
+            levels_seen: Default::default(),
         }
     }
 
@@ -166,6 +169,11 @@ impl<'a, 'v> Scope<'a, 'v> {
         (self.near, self.terms, self.binder) = (near, terms, binder);
     }
 }
+
+type LevelsSeen = std::collections::HashSet<LevelId, crate::store::FixedState>;
+
+/// Level arguments of one reference that cost no step of their own.
+const FREE_LEVEL_ARGS: usize = 16;
 
 /// An index has fourteen bits in [`Seen::Others`], and a class two: `Class::Term`, the last, is never listed.
 const FAR: u32 = (1 << 14) - 1;
@@ -485,12 +493,24 @@ fn scope_check<'v>(
     let nlevels = sc.nlevels;
     let level_ok = |l: &Level| level_scoped(t, l, nlevels);
     // as many level arguments as `name` takes, each in scope and small
-    let levels_ok = |name: &str, want: u32, ls: crate::syntax::LevelArgs| {
+    let levels_ok = |st: &mut Store<'v>,
+                     seen: &mut LevelsSeen,
+                     name: &str,
+                     want: u32,
+                     ls: crate::syntax::LevelArgs| {
         if ls.len() != want as usize {
             return level_arity(ts, t, name, want, ls.len());
         }
         for k in 0..ls.len() {
-            ts.with_level(ts.level_arg_id(ls, k), level_ok)?;
+            // (a step for each argument past the few that any definition written by hand takes)
+            if k >= FREE_LEVEL_ARGS {
+                st.step();
+            }
+            let id = ts.level_arg_id(ls, k);
+            if !seen.contains(&id) {
+                ts.with_level(id, level_ok)?;
+                seen.insert(id);
+            }
         }
         Ok(Reach::NONE)
     };
@@ -594,7 +614,7 @@ fn scope_check<'v>(
                 ),
             ),
             Some(_) if !place.takes_terms() => ill_sorted(t, what, place),
-            Some(def) => levels_ok(def.name, def.level_params, args),
+            Some(def) => levels_ok(st, &mut sc.levels_seen, def.name, def.level_params, args),
             None => refused_at(
                 t,
                 ErrorKind::UnknownDefinition,
@@ -630,16 +650,16 @@ fn scope_check<'v>(
         Tm::PathCon(c, ls) => {
             let (decl, con) = con_of(ev, st, t, c)?;
             path_form(t, con)?;
-            levels_ok(&con.name, decl.level_params, ls)
+            levels_ok(st, &mut sc.levels_seen, &con.name, decl.level_params, ls)
         }
         Tm::DataTy(s, ls) | Tm::Elim(s, ls) => {
             let (decl, is_elim) = (sort_of(ev, st, t, s)?, matches!(ts.get(t), Tm::Elim(..)));
             let want = decl.level_params + u32::from(is_elim);
-            levels_ok(&decl.sort(s).name, want, ls)
+            levels_ok(st, &mut sc.levels_seen, &decl.sort(s).name, want, ls)
         }
         Tm::Type(l) => ts.with_level(l, level_ok).and(Ok(Reach::NONE)),
         Tm::RecordTy(r, ls) => match ev.has_record(r).then(|| ev.record_iface(st, r)) {
-            Some(decl) => levels_ok(&decl.name, decl.level_params, ls),
+            Some(decl) => levels_ok(st, &mut sc.levels_seen, &decl.name, decl.level_params, ls),
             None => refused_at(
                 t,
                 ErrorKind::UnknownData,

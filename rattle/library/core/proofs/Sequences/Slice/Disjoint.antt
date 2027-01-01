@@ -1,15 +1,18 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- The safe functions of `slice/disjoint.rt`.
+-- The functions of `slice/disjoint.rt`, safe and unchecked alike.
 from RattleGenerated.Prelude use ThisTarget
 mod Disjoint {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 use Rattle.core.crate.needs {𝓁} as needs
 from Rattle.core.crate.proofs.Sequences.Slice.Spans use found_below, has_lent, may_lend, whole_piece
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Sequences.Slice.Disjoint use GoesOn, IsInside, KeepOthers, Show
+from Rattle.core.specs.Sequences.Slice.Disjoint use
+    AreDisjoint, FirstIsOutside, FirstOverlaps, GoesOn, IsInside, KeepOthers, Show, Span
+from Rattle.core.types use IndexOutOfBounds, OverlappingIndices, slice-disjoint-GetDisjointMutError as Fault
 from native.List use length, length-replicate
+from std.List use List
 from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 pub slice-disjoint-first_fault-returns-clause-inside :
@@ -52,3 +55,25 @@ pub slice-disjoint-first_fault-returns-then-start-other-clause-checks :
     needs.slice-disjoint-first_fault-returns-then-start-other-clause-checks-goal
 slice-disjoint-first_fault-returns-then-start-other-clause-checks g it =
     grind auto
+
+-- Indices with no fault have neither of those that `get_disjoint_mut` reports.
+no_fault : {Index : Type 0} (fits : Index → Type 0) (span : Index → Span) (indices : List Index) (count : ℕ)
+    → length indices ≡ count → AreDisjoint fits span indices count → (fault : Fault)
+    → elim fault [
+      | IndexOutOfBounds ↦ FirstIsOutside fits span indices
+      | OverlappingIndices ↦ FirstOverlaps fits span indices
+    ]
+    → ⊥
+no_fault fits _ indices _ long all IndexOutOfBounds (place, index, at, _, outside) =
+    let below = found_below indices place index at in
+    outside (all place index (omega only (below, long)) at).0
+no_fault _ _ indices _ long all OverlappingIndices (place, index, at, _, _, overlaps) =
+    let below = found_below indices place index at in
+    (all place index (omega only (below, long)) at).1 overlaps
+
+pub slice-disjoint-impl-MutSlice-a-T-get_disjoint_unchecked_mut-abort-allowed :
+    needs.slice-disjoint-impl-MutSlice-a-T-get_disjoint_unchecked_mut-abort-allowed-goal
+slice-disjoint-impl-MutSlice-a-T-get_disjoint_unchecked_mut-abort-allowed g it _ =
+    absurd (no_fault (λ index. g.I-GetDisjointMutIndex.fits index (length it.args.self.old))
+      g.I-GetDisjointMutIndex.span it.args.indices g.N it.ranges.indices-length it.requires it.in-Err.field-0
+      (rw it.in-Err.is at it.get_disjoint_mut.ensures.checks))

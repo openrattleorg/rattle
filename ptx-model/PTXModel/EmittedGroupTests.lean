@@ -185,7 +185,133 @@ private def cellsOf (count : Nat) (threadIdx : UInt32) (kind : CtaAccessKind) : 
 #guard (race (cellsOf 50000 0 .read)).isNone
 #guard ((race (cellsOf 50000 0 .read ++ (cellsOf 50000 1 .write).extract 700 900)).map (·.1.address)) == some 2800
 
+/-! ## Reductions: `block_sums` with other numbers, launched again on the blocks' results until one is left -/
+
+private def reductions := include_str "../emitted/reductions.ptx"
+
+/-- The numbers of a launch, with `nothing` for the threads that have none, joined as the threads of each block do. -/
+private def halve (join : UInt32 → UInt32 → UInt32) : Nat → Array UInt32 → UInt32
+  | 0, block => block[0]!
+  | k + 1, block =>
+    let half := 2 ^ k
+    halve join k ((Array.range half).map fun i => join block[i]! block[i + half]!)
+
+/-- Launches a reduction in blocks of `2 ^ k` threads until one number is left, and checks each launch. -/
+private def reduce (text entry : String) (nothing : UInt32) (join : UInt32 → UInt32 → UInt32) (k : Nat)
+    (turn : Nat × Bool) : Nat → Array UInt32 → Except String UInt32
+  | 0, _ => throw "too many launches"
+  | launches + 1, values => do
+    let threads := 2 ^ k
+    let blocks := max 1 ((values.size + threads - 1) / threads)
+    let result ← run text entry
+      { blocks, threads, shared := 4 * threads, turn := turn.1, backwards := turn.2
+        args := #[.u64 4096, .u64 65536, .u32 (UInt32.ofNat values.size)]
+        buffers := #[⟨4096, values⟩, ⟨65536, Array.replicate blocks 7⟩] }
+    let full := values ++ Array.replicate (blocks * threads - values.size) nothing
+    let expected := (Array.range blocks).map fun b => halve join k (full.extract (b * threads) ((b + 1) * threads))
+    unless result.buffers == #[values, expected] do throw "a wrong result"
+    if blocks == 1 then return expected[0]! else reduce text entry nothing join k turn launches expected
+
+private def gives (result : Except String UInt32) (bits : UInt32) : Bool :=
+  match result with
+  | .ok v => v == bits
+  | .error _ => false
+
+private def f32 (op : Float32 → Float32 → Float32) (a b : UInt32) : UInt32 :=
+  (op (.ofBits a) (.ofBits b)).toBits
+
+/-- The least float, taking the right operand if it is a NaN and keeping the selected bits. -/
+private def leastF32 (a b : UInt32) : UInt32 :=
+  let (x, y) := (Float32.ofBits a, Float32.ofBits b)
+  if y.isNaN || y < x then b else a
+
+private def greatestF32 (a b : UInt32) : UInt32 :=
+  let (x, y) := (Float32.ofBits a, Float32.ofBits b)
+  if y.isNaN || x < y then b else a
+
+/-- Floats of many sizes and both signs, none of them a NaN or infinite. -/
+private def floats (count : Nat) : Array UInt32 :=
+  (numbers count).map fun (x : UInt32) =>
+    let exponent := UInt32.ofNat (110 + x.toNat / 256 % 32)
+    (x &&& (0x807FFFFF : UInt32)) ||| (exponent <<< (23 : UInt32))
+
+-- The integers: the same as one number after the other, for lengths that fill no block and for none.
+#guard turns.all fun turn => [0, 1, 3, 4, 5, 17, 40].all fun count =>
+  [("sum_u32", (0 : UInt32), AtomOp.add), ("least_u32", 0xFFFFFFFF, .minU), ("greatest_u32", 0, .maxU),
+    ("least_i32", 0x7FFFFFFF, .minS), ("greatest_i32", 0x80000000, .maxS)].all fun (entry, nothing, op) =>
+      gives (reduce reductions entry nothing op.apply 2 turn 9 (numbers count)) ((numbers count).foldl op.apply nothing)
+
+-- The least i32 has the bits of 2147483648, so a lost sign shows only with another number.
+#guard match run (reductions.replace "mov.s32 %r7, -2147483648;" "mov.s32 %r7, -1;") "greatest_i32"
+    { blocks := 1, threads := 1, shared := 4, args := #[.u64 4096, .u64 65536, .u32 0]
+      buffers := #[⟨4096, #[]⟩, ⟨65536, #[7]⟩] } with
+  | .ok r => r.buffers[1]? == some #[0xFFFFFFFF]
+  | .error _ => false
+
+private def sumF32 (values : Array UInt32) (k : Nat) (turn : Nat × Bool := (1, false)) : Except String UInt32 :=
+  reduce reductions "sum_f32" 0x80000000 (f32 (· + ·)) k turn 9 values
+
+-- A sum of floats doesn't depend on the turns, though it may differ from the one from left to right.
+#guard turns.all fun turn => [0, 1, 3, 4, 5, 17, 40].all fun count =>
+  match sumF32 (floats count) 2 turn, sumF32 (floats count) 2 with
+  | .ok a, .ok b => a == b
+  | _, _ => false
+#guard !gives (sumF32 (floats 40) 2) ((floats 40).foldl (f32 (· + ·)) 0x80000000)
+-- Of no numbers and of -0.0 alone it is -0.0. A 0.0 among them makes it 0.0.
+#guard gives (sumF32 #[] 2) 0x80000000 && gives (sumF32 #[0x80000000] 2) 0x80000000 &&
+  gives (sumF32 #[0x80000000, 0] 2) 0
+-- 2^24 + 1 is no float: the sum rounds to the even one.
+#guard gives (sumF32 #[0x4B800000, 0x3F800000] 1) 0x4B800000 &&
+  gives (sumF32 #[0x4B800001, 0x3F800000] 1) 0x4B800002
+
+private def leastOf (values : Array UInt32) (turn : Nat × Bool := (1, false)) : Except String UInt32 :=
+  reduce reductions "least_f32" 0x7F800000 leastF32 2 turn 9 values
+private def greatestOf (values : Array UInt32) (turn : Nat × Bool := (1, false)) : Except String UInt32 :=
+  reduce reductions "greatest_f32" 0xFF800000 greatestF32 2 turn 9 values
+
+#guard turns.all fun turn => [0, 1, 3, 4, 5, 17, 40].all fun count =>
+  gives (leastOf (floats count) turn) ((floats count).foldl leastF32 0x7F800000) &&
+  gives (greatestOf (floats count) turn) ((floats count).foldl greatestF32 0xFF800000)
+-- A NaN comes through from every place, with its bits.
+#guard (List.range 17).all fun at_ =>
+  let values := (floats 17).set! at_ 0xFFC12345
+  gives (leastOf values) 0xFFC12345 && gives (greatestOf values) 0xFFC12345
+-- In a pair of NaNs the right operand wins. A signaling NaN keeps its bits in either position.
+#guard turns.all fun turn =>
+  [(#[0xFFC12345, 0x7FC54321], (0x7FC54321 : UInt32)), (#[0x7FC54321, 0xFFC12345], 0xFFC12345),
+    (#[0x7F800001, 0x3F800000], 0x7F800001), (#[0x3F800000, 0x7F800001], 0x7F800001)].all fun (values, bits) =>
+      gives (leastOf values turn) bits && gives (greatestOf values turn) bits
+-- The comparisons preserve subnormals, and equal signed zeros keep the first operand's bits.
+#guard turns.all fun turn =>
+  gives (leastOf #[2, 1] turn) 1 && gives (greatestOf #[0x80000002, 0x80000001] turn) 0x80000001 &&
+  gives (leastOf #[0x80000000, 0] turn) 0x80000000 && gives (greatestOf #[0x80000000, 0] turn) 0x80000000 &&
+  gives (leastOf #[0, 0x80000000] turn) 0 && gives (greatestOf #[0, 0x80000000] turn) 0
+#guard gives (leastOf #[0x3F800000, 0xFF800000, 0x7F800000]) 0xFF800000 &&
+  gives (greatestOf #[0x3F800000, 0xFF800000, 0x7F800000]) 0x7F800000
+
+#guard failsWith (run (reductions.replace "    bar.sync 0;\n" "") "sum_f32"
+  { blocks := 1, threads := 4, shared := 16, args := #[.u64 4096, .u64 65536, .u32 4]
+    buffers := #[⟨4096, floats 4⟩, ⟨65536, #[7]⟩] }) "race at shared offset"
+
 /-! ## What the reader refuses -/
+
+private def refusesFloat (old new : String) : Bool :=
+  reductions.contains old && ["sum_f32", "least_f32", "least_i32"].any fun entry =>
+    let launch : Config :=
+      { blocks := 1, threads := 1, shared := 4, args := #[.u64 4096, .u64 65536, .u32 1]
+        buffers := #[⟨4096, #[1]⟩, ⟨65536, #[7]⟩] }
+    failsWith (run (reductions.replace old new) entry launch) "unsupported instruction"
+
+#guard refusesFloat "0f7F800000" "0f7f800000"
+#guard refusesFloat "0f7F800000" "0f7F80000"
+#guard refusesFloat "0f7F800000" "2139095040"
+#guard refusesFloat "add.rn.f32" "add.f32"
+#guard refusesFloat "setp.lt.f32" "setp.lt.ftz.f32"
+#guard refusesFloat "setp.neu.f32" "setp.ne.f32"
+#guard refusesFloat "ld.f32 %f0," "ld.f32 %r0,"
+#guard refusesFloat "mov.s32 %r7, 2147483647;" "mov.s32 %r7, 2147483648;"
+#guard refusesFloat "mov.s32 %r7, 2147483647;" "mov.s32 %r7, -0;"
+#guard refusesFloat "mov.s32 %r7, 2147483647;" "mov.u32 %r7, -1;"
 
 private def refuses (old new start : String) : Bool :=
   saved.contains old && failsWith (run (saved.replace old new) "block_sums" (sums 1 4)) start

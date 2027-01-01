@@ -7,7 +7,6 @@
 
 use std::sync::LazyLock;
 
-pub mod consumer;
 pub mod edited;
 mod tree;
 #[allow(unused_imports)] // (each test crate uses some of these)

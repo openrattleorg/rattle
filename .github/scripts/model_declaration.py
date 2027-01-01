@@ -30,6 +30,10 @@ ROOT = Path(__file__).resolve().parents[2]
 # Commits before the rule landed keep their trailers; no one rewrites history for it.
 CUTOFF = "2026-12-22"
 DECL = re.compile(r"^(?P<harness>[A-Za-z][\w .+/-]*?)\s*\((?P<model>[^()]+)\)$")
+# The same tool written twice, as a form that adds the tool to a full declaration does.
+TWICE = re.compile(r"^(?P<harness>[A-Za-z][\w .+/-]*?)\s*\(\s*(?P<inner>(?P=harness)\s*\([^()]+\))\s*\)$", re.I)
+# A declaration and then what it did, without the words "and what it did".
+SAID = re.compile(r"^(?P<named>[A-Za-z][\w .+/-]*?\s*\([^()]+\)):?\s+(?!(?:and|with|plus|or)\b)[a-z]")
 VAGUE = {"auto", "latest", "default", "unknown", "any", "best", "max", "fast", "thinking", "pro", "mini"}
 # Words that name no exact model by themselves, so a versionless model made only
 # of them is a placeholder, a family or a bare tool name rather than a model id.
@@ -47,8 +51,14 @@ EXAMPLE = "Claude Code (claude-opus-5-5) or Antigravity (gemini-4-neon)"
 
 
 def declaration_problem(text):
-    """None if text is one `Harness (model)` declaration, else why not."""
+    """None if text is one `Harness (model)` declaration, else why not.
+
+    `Harness (Harness (model))` says the same with the tool written twice, and is read as one.
+    """
     text = text.strip().rstrip(".;,")
+    twice = TWICE.match(text)
+    if twice:
+        text = twice.group("inner")
     m = DECL.match(text)
     if not m:
         return f"'{text}' is not `Harness (model)`, e.g. {EXAMPLE}"
@@ -77,6 +87,9 @@ def body_problems(body):
     if not m:
         return None  # The box is not ticked.
     field = re.split(r"\band what it did\b", m.group(1), maxsplit=1, flags=re.I)[0].strip()
+    said = SAID.match(field)
+    if said:
+        field = said.group("named")
     if not field:
         return [f"the PR ticks 'An LLM helped' but names no model: write Harness (model), e.g. {EXAMPLE}"]
     return [f"PR description: {p}" for d in split_declarations(field) if (p := declaration_problem(d))]

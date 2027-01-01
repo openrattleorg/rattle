@@ -1,12 +1,13 @@
 # foreign-gtk
 
-One window with the system's web view on Linux, through GTK 3 and WebKitGTK 4.1. [`ui-desktop`](../ui-desktop/README.md) is
+Windows with the system's web view on Linux, through GTK 3 and WebKitGTK 4.1. [`ui-desktop`](../ui-desktop/README.md) is
 its only user and decides what the page is answered. Issue: [#1464](https://github.com/openrattleorg/rattle/issues/1464).
 
 | Call | What it does |
 |---|---|
-| `run(app, program) -> Result<(), Error>` | Opens the window and returns when it is closed. On the main thread only |
-| `quit()` | Closes the window and ends `run`, also while a script's alert is open |
+| `run(app, program) -> Result<(), Error>` | Opens the first window and returns after the last closes. On the main thread only |
+| `quit()` | Closes every window and ends `run`, also while a script's alert is open |
+| `wake()` | Wakes the GTK thread to deliver completed work |
 | `running()` | Whether `run` runs on this thread |
 
 What `program` hears and answers is in `foreign::program`, the same on every system. This crate is apart from `foreign`
@@ -15,7 +16,8 @@ because `crypto` uses that one: a program with this crate needs the system's C l
 The first call to `run` loads WebKitGTK and GTK with `dlopen`. It returns `NoFramework` if they are not installed or older than
 2.40, `NoDisplay` if GTK cannot open a display, and `NoSandbox` if WebKitGTK's sandbox is switched off. The view keeps
 nothing after the program ends. A shortcut for the whole system is refused with `Refusal::Failed`: there are none on
-Linux yet. A second window, menus and most commands of `Act` do nothing yet.
+Linux yet. Child windows share the run's WebKit context and have their own app state, assets and appearance.
+Menus, file panels and offscreen rendering are pending.
 
 The unit tests cover the limit of a request's body and what counts as a clicked link. `stack/ui-desktop/test.py` tests a
 real window, with its start, input and end. Nothing here is proved. The crate is for Linux only: a build

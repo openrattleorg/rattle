@@ -2,7 +2,10 @@
 
 Makes a site an installable app that keeps working offline: a web app manifest and a service worker written from the list of the site's files, and `pwa.js`, which registers the worker and offers each new version. Issue: [#352](https://github.com/openrattleorg/rattle/issues/352).
 
+Set `STACK_OUT` first. Without it, `test.sh` builds into a new temporary folder, and `$STACK_OUT/ui_pwa` is not found.
+
 ```sh
+export STACK_OUT="$PWD/out"
 stack/test.sh ui-pwa                            # builds $STACK_OUT/ui_pwa too
 cp stack/ui-pwa/pwa.js site/
 $STACK_OUT/ui_pwa site "Notes" index.html index.html app.js pwa.js app.wasm
@@ -32,6 +35,9 @@ write(Path::new("site"), &app, "index.html", &["index.html", "app.js", "pwa.js",
 |---|---|
 | Caches every listed file and the manifest when it installs, bypassing the HTTP cache | An install never keeps a stale copy |
 | Answers same-origin `GET`s from its cache first, everything else from the network | Other origins and writes never come from a cache |
+| Answers a page asked for by its folder (`/` for `index.html`) or with a query (`/?from=mail`) from its cache too | The address people use shows the page and the scripts of one version, and works offline |
+| Gives a page without the redirect it came by, where the host sends `/index.html` on to `/` | A browser refuses a redirected answer from a worker for a page |
+| Finds a kept file also where the host sends `Vary: Origin` or the like | A file is the same whichever headers ask for it |
 | Gives a navigation it cannot fetch the shell page | A link opened offline still shows the app |
 | Is named by a digest of every file's name and bytes, each with its length | Any change, and only a change, makes a new version |
 | Deletes only older `ui-pwa2-` caches for its own scope when it takes over | Other apps' caches (including legacy `ui-pwa-` ones) are left alone, and legacy activators cannot delete this worker's cache |
@@ -39,12 +45,14 @@ write(Path::new("site"), &app, "index.html", &["index.html", "app.js", "pwa.js",
 
 `write` makes `manifest.webmanifest` itself, so it need not be among the files. If it is, the one that is written counts, not one that lies there already.
 
+A kept page is shown until the update is applied, also at `/` and with any query. So don't list a page that your server makes anew for each visit.
+
 A path that is empty, absolute, climbs with `..`, or needs escaping in a URL is refused, and nothing is written. Each file is written beside its place and then moved there, so a host never serves half a worker.
 
 ## Run the tests
 
 ```sh
-stack/test.sh ui-pwa
+stack/test.sh ui-pwa             # one test runs the worker in Node.js, and fails without it
 python3 stack/ui-pwa/test.py     # installs it in headless Chrome, goes offline, updates it
 stack/controls.py ui-pwa
 ```

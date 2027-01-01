@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! A GTK 3 window and its WebKitGTK 4.1 view. GTK and the Rust program stay on the main thread.
+//! GTK 3 windows with WebKitGTK 4.1 views. GTK objects and the Rust program stay on the main thread.
 
 mod gtk;
 mod request;
@@ -8,19 +8,23 @@ mod request;
 mod tests;
 pub use foreign::program::*;
 
-use self::gtk::{Api, Callback, Ptr};
+use self::gtk::{Api, Callback, Ptr, Rectangle};
 use std::cell::{Cell, RefCell};
-use std::ffi::{CString, c_int, c_uint};
+use std::ffi::{CStr, CString, c_int, c_uint};
 use std::mem::transmute;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 type Panic = Box<dyn std::any::Any + Send>;
 
 thread_local! {
     static ACTIVE: RefCell<Option<Rc<Running>>> = const { RefCell::new(None) };
 }
+
+/// None between runs, Some(0) with no wake pending, or a source ID on the default context.
+static SOURCE: Mutex<Option<c_uint>> = Mutex::new(None);
 
 struct Running {
     api: &'static Api,
@@ -29,12 +33,22 @@ struct Running {
     url: CString,
     follow: fn(&str, bool) -> Follow,
     program: RefCell<Box<dyn Program>>,
-    window: Cell<Ptr>,
-    view: Cell<Ptr>,
-    number: Cell<u64>,
-    source: Cell<c_uint>,
+    windows: RefCell<Vec<Shown>>,
+    x11: bool,
     stopping: Cell<bool>,
     panic: Cell<Option<Panic>>,
+}
+
+/// A live window with its web view, and what it has told the program so far.
+#[derive(Clone, Copy)]
+struct Shown {
+    number: u64,
+    window: Ptr,
+    view: Ptr,
+    visible: bool,
+    loaded: bool,
+    size: Option<(c_int, c_int)>,
+    position: Option<(c_int, c_int)>,
 }
 
 /// One owned GObject reference, kept and released on the main thread.
@@ -96,11 +110,14 @@ impl Drop for Active {
     fn drop(&mut self) {
         if let Some(run) = active() {
             run.stopping.set(true);
-            run.close();
-            let source = run.source.replace(0);
+            let source = source().take().unwrap_or(0);
             if source != 0 {
                 // SAFETY: this source was installed on the default context and has not yet dispatched.
                 unsafe { (run.api.source_remove)(source) };
+            }
+            let windows = run.windows.borrow().clone();
+            for shown in windows {
+                run.close(shown.window);
             }
             ACTIVE.set(None);
         }
@@ -133,15 +150,15 @@ pub fn run(app: &App<'_>, program: Box<dyn Program>) -> Result<(), Error> {
     }
     let run = Rc::new(Running {
         api, context, main_loop: MainLoop::new(api), url, follow: app.follow, program: RefCell::new(program),
-        window: Cell::new(null_mut()), view: Cell::new(null_mut()), number: Cell::new(0),
-        source: Cell::new(0), stopping: Cell::new(false), panic: Cell::new(None),
+        windows: RefCell::new(Vec::new()), x11: is_x11(api), stopping: Cell::new(false), panic: Cell::new(None),
     });
     ACTIVE.set(Some(run.clone()));
     let guard = Active;
+    *source() = Some(0);
     // SAFETY: the context is live, WebKit copies the scheme, and the callback uses no user data.
     unsafe { (api.register_scheme)(ptr, scheme.as_ptr(), request::serve, null_mut(), None) };
     run.apply();
-    if !run.window.get().is_null() && !run.stopping.get() {
+    if !run.windows.borrow().is_empty() && !run.stopping.get() {
         run.main_loop.run();
     }
     drop(guard);
@@ -151,6 +168,72 @@ pub fn run(app: &App<'_>, program: Box<dyn Program>) -> Result<(), Error> {
         std::panic::resume_unwind(payload);
     }
     Ok(())
+}
+
+/// Whether GTK shows its windows through X11, where a window can be placed.
+fn is_x11(api: &Api) -> bool {
+    // SAFETY: GTK is initialized. GDK's default display is a borrowed GTypeInstance.
+    unsafe {
+        let display = (api.display)();
+        let x11 = (api.type_from_name)(c"GdkX11Display".as_ptr());
+        !display.is_null() && x11 != 0 && (api.instance_is_a)(display, x11) != 0
+    }
+}
+
+/// GTK moves and reports frames in root coordinates. The app uses the primary monitor's origin.
+fn primary_origin(api: &Api) -> (c_int, c_int) {
+    // SAFETY: GTK is initialized on this thread. GDK lends the display and primary monitor, and
+    // writes four C ints into a GdkRectangle. We use both borrowed objects only in these calls.
+    unsafe {
+        let display = (api.display)();
+        if display.is_null() {
+            return (0, 0);
+        }
+        let monitor = (api.primary_monitor)(display);
+        if monitor.is_null() {
+            return (0, 0);
+        }
+        let mut geometry = Rectangle::default();
+        (api.monitor_geometry)(monitor, &mut geometry);
+        (geometry.x, geometry.y)
+    }
+}
+
+/// A side in whole pixels, at least 1 and at most what GTK takes.
+fn side(value: f64) -> c_int {
+    value.max(1.0).min(MAX_SIDE as f64) as c_int
+}
+
+/// A finite place on the screen, no further from the origin than the program promises.
+fn place(value: f64) -> c_int {
+    value.clamp(-(MAX_SIDE as f64), MAX_SIDE as f64) as c_int
+}
+
+/// A least side for GTK, where -1 means none.
+fn minimum(value: f64) -> c_int {
+    if value > 0.0 { side(value) } else { -1 }
+}
+
+/// Checks whether a zoom factor can be passed to WebKitGTK.
+fn valid_zoom(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+/// The GLib source that waits to look for the program's work, if there is one.
+fn source() -> MutexGuard<'static, Option<c_uint>> {
+    SOURCE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Asks GTK to check for program work on its main thread. May be called by any thread.
+pub fn wake() {
+    let Some(api) = gtk::loaded() else { return };
+    let mut pending = source();
+    if *pending == Some(0) {
+        const DEFAULT_PRIORITY: c_int = 0; // G_PRIORITY_DEFAULT, before GTK's redraw priority (120).
+        // SAFETY: adding a GLib source is thread-safe. The default context belongs to GTK.
+        // The callback carries no pointers to the run and is removed when the run ends.
+        *pending = Some(unsafe { (api.idle_add)(DEFAULT_PRIORITY, act, null_mut(), None) });
+    }
 }
 
 pub fn quit() {
@@ -174,15 +257,28 @@ fn callback<T>(run: &Running, otherwise: T, work: impl FnOnce() -> T) -> T {
 impl Running {
     fn stop(&self) {
         self.stopping.set(true);
-        self.queue();
+        wake();
     }
 
-    fn queue(&self) {
-        if self.source.get() == 0 {
-            // SAFETY: the default context is dispatched by GTK on this thread. There is no user data.
-            // G_PRIORITY_DEFAULT_IDLE is 200. Dispatch happens after the current callback returns.
-            self.source.set(unsafe { (self.api.idle_add)(200, act, null_mut(), None) });
-        }
+    /// The window with this number, unless it is closed.
+    fn shown(&self, number: u64) -> Option<Shown> {
+        self.windows.borrow().iter().find(|shown| shown.number == number).copied()
+    }
+
+    /// The program's number for the window with this web view.
+    fn number_for_view(&self, view: Ptr) -> Option<u64> {
+        self.windows.borrow().iter().find(|shown| shown.view == view).map(|shown| shown.number)
+    }
+
+    /// The program's number for this window.
+    fn number_for_window(&self, window: Ptr) -> Option<u64> {
+        self.windows.borrow().iter().find(|shown| shown.window == window).map(|shown| shown.number)
+    }
+
+    /// Reports an event to the program, then looks for what it asks in return.
+    fn tell(&self, number: u64, what: Happened) {
+        callback(self, (), || self.program.borrow_mut().happened(number, what));
+        wake();
     }
 
     fn apply(&self) {
@@ -194,17 +290,14 @@ impl Running {
                 self.program.borrow_mut().refused(hotkey.number, hotkey::Refusal::Failed);
                 continue;
             }
-            let window = self.window.get();
-            let view = self.view.get();
-            if window.is_null() {
-                if let Act::Open(config) = action {
+            if let Act::Open(config) = action {
+                if self.shown(number).is_none() {
                     self.open(number, &config);
                 }
                 continue;
             }
-            if number != self.number.get() {
-                continue;
-            }
+            let Some(shown) = self.shown(number) else { continue };
+            let (window, view) = (shown.window, shown.view);
             match action {
                 Act::Title(title) => {
                     if let Ok(title) = CString::new(title) {
@@ -212,56 +305,139 @@ impl Running {
                         unsafe { (self.api.window_title)(window, title.as_ptr()) };
                     }
                 }
-                Act::AskToClose => self.program.borrow_mut().happened(number, Happened::CloseAsked),
-                Act::Close => self.close(),
-                Act::Script(code) => {
-                    if let Ok(code) = CString::new(code) {
-                        // SAFETY: view is the window's live child. WebKit consumes the string before returning.
-                        // A length of -1 selects the NUL terminator. The optional context and callback are NULL.
-                        unsafe { (self.api.evaluate)(view, code.as_ptr(), -1, null(), null(), null_mut(), None, null_mut()) };
-                    }
-                }
-                _ => {}
+                Act::AskToClose => self.tell(number, Happened::CloseAsked),
+                Act::Close => self.close(window),
+                Act::Script(code) => if let Ok(code) = CString::new(code) { self.script(view, code.as_c_str()); },
+                Act::Dark(dark) => self.appearance(shown, dark),
+                _ => self.change(shown, &action),
             }
         }
+        self.start_pages();
+        // Not before the program has had its say: it may open another window when it hears that the last one closed.
+        if self.windows.borrow().is_empty() {
+            self.stop();
+        }
+    }
+
+    /// Runs JavaScript in a page without waiting for its result.
+    fn script(&self, view: Ptr, code: &CStr) {
+        // SAFETY: view is a live child of a listed window. WebKit copies the NUL-terminated code
+        // and the optional cancellable, origin, world and completion callback are NULL.
+        unsafe { (self.api.evaluate)(view, code.as_ptr(), -1, null(), null(), null_mut(), None, null_mut()) };
     }
 
     fn open(&self, number: u64, config: &Window) {
         let api = self.api;
-        let width = config.size.0.clamp(1.0, MAX_SIDE as f64) as c_int;
-        let height = config.size.1.clamp(1.0, MAX_SIDE as f64) as c_int;
         let title = CString::new(config.title.as_str()).unwrap_or_default();
         // SAFETY: GTK is initialized on this thread and context is live. GTK owns the toplevel
         // reference, and the view's floating widget reference is sunk by gtk_container_add.
         unsafe {
             let window = (api.window_new)(0); // GTK_WINDOW_TOPLEVEL.
             let view = (api.view_new)(self.context.ptr);
-            self.window.set(window);
-            self.view.set(view);
-            self.number.set(number);
-            (api.window_size)(window, width, height);
+            self.windows.borrow_mut().push(Shown {
+                number, window, view, visible: config.visible, loaded: false, size: None, position: None,
+            });
+            (api.window_size)(window, side(config.size.0), side(config.size.1));
+            (api.widget_minimum)(view, minimum(config.min_size.0), minimum(config.min_size.1));
             (api.window_title)(window, title.as_ptr());
             (api.window_resizable)(window, config.resizable as c_int);
             (api.window_decorated)(window, config.title_bar as c_int);
+            if let Some(parent) = config.parent.and_then(|parent| self.shown(parent)) {
+                (api.window_transient)(window, parent.window);
+            }
             // The erased handlers have the GTK signatures of Widget::destroy and Widget::delete-event.
             (api.connect)(window, c"destroy".as_ptr(),
                 transmute::<unsafe extern "C" fn(Ptr, Ptr), Callback>(closed), null_mut(), None, 0);
             (api.connect)(window, c"delete-event".as_ptr(),
                 transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, Callback>(close_asked), null_mut(), None, 0);
+            // The allocation and GParamSpec arguments are borrowed from GTK. These handlers need only the widget.
+            (api.connect)(view, c"size-allocate".as_ptr(),
+                transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr), Callback>(resized), null_mut(), None, 0);
+            (api.connect)(window, c"notify::has-toplevel-focus".as_ptr(),
+                transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr), Callback>(focus_changed), null_mut(), None, 0);
+            if self.x11 {
+                (api.connect)(window, c"configure-event".as_ptr(),
+                    transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, Callback>(moved), null_mut(), None, 0);
+            }
             request::connect_policy(api, view);
             (api.add)(window, view);
             (api.show)(view);
             if config.visible {
                 (api.show)(window);
             }
-            (api.load_uri)(view, self.url.as_ptr());
         }
     }
 
-    fn close(&self) {
-        let window = self.window.get();
-        if !window.is_null() {
-            // SAFETY: GtkWindow lives until destroy, whose signal clears window and view synchronously.
+    /// Set up all the new window's commands before its first document starts.
+    fn start_pages(&self) {
+        while !self.stopping.get() {
+            let view = {
+                let mut windows = self.windows.borrow_mut();
+                let Some(shown) = windows.iter_mut().find(|shown| !shown.loaded) else { return };
+                shown.loaded = true;
+                shown.view
+            };
+            // SAFETY: view is a live child of its window and WebKit copies the NUL-terminated URL.
+            unsafe { (self.api.load_uri)(view, self.url.as_ptr()) };
+        }
+    }
+
+    /// Tells a page which color scheme the program chose, or that the system's counts again.
+    fn appearance(&self, shown: Shown, dark: Option<bool>) {
+        // A change also stores the value, for a page that loads now and has yet to read it.
+        let (startup, change) = match dark {
+            Some(true) => (Some(c"globalThis.__appAppearance = 'dark'"),
+                c"globalThis.__appAppearance = 'dark'; globalThis.__appSetColorScheme?.('dark')"),
+            Some(false) => (Some(c"globalThis.__appAppearance = 'light'"),
+                c"globalThis.__appAppearance = 'light'; globalThis.__appSetColorScheme?.('light')"),
+            None => (None, c"globalThis.__appAppearance = null; globalThis.__appSetColorScheme?.(null)"),
+        };
+        let api = self.api;
+        // SAFETY: the live view owns its content manager. These are the only user scripts added to this
+        // manager. WebKit copies source, refs the injected script, and accepts NULL allow and block lists.
+        unsafe {
+            let manager = (api.user_content)(shown.view);
+            (api.user_scripts_clear)(manager);
+            if let Some(startup) = startup {
+                // WEBKIT_USER_CONTENT_INJECT_TOP_FRAME and WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START.
+                let script = (api.user_script_new)(startup.as_ptr(), 1, 0, null(), null());
+                (api.user_script_add)(manager, script);
+                (api.user_script_unref)(script);
+            }
+        }
+        if shown.loaded {
+            self.script(shown.view, change);
+        }
+    }
+
+    /// Carries out what the program asks of one window.
+    fn change(&self, shown: Shown, action: &Act) {
+        let api = self.api;
+        let (window, view) = (shown.window, shown.view);
+        // SAFETY: shown identifies a live GtkWindow and its child WebKitWebView. The calls copy their
+        // numeric arguments, and the GTK event handlers may run without a borrow of the window list.
+        unsafe {
+            match action {
+                Act::Size(width, height) => (api.window_resize)(window, side(*width), side(*height)),
+                Act::Position(x, y) if self.x11 && x.is_finite() && y.is_finite() => {
+                    let (left, top) = primary_origin(api);
+                    (api.window_move)(window, place(*x).saturating_add(left), place(*y).saturating_add(top));
+                }
+                Act::Zoom(zoom) if valid_zoom(*zoom) => (api.zoom)(view, *zoom),
+                Act::OnTop(on) => (api.window_on_top)(window, *on as c_int),
+                Act::FullScreen(true) if shown.visible => (api.window_fullscreen)(window),
+                Act::FullScreen(false) if shown.visible => (api.window_unfullscreen)(window),
+                Act::Minimized(true) if shown.visible => (api.window_iconify)(window),
+                Act::Minimized(false) if shown.visible => (api.window_deiconify)(window),
+                Act::Focus if shown.visible => (api.window_present)(window),
+                _ => {}
+            }
+        }
+    }
+
+    fn close(&self, window: Ptr) {
+        if self.number_for_window(window).is_some() {
+            // SAFETY: the window has a live record. GTK's destroy signal removes that record.
             unsafe { (self.api.destroy)(window) };
         }
     }
@@ -269,7 +445,7 @@ impl Running {
 
 unsafe extern "C" fn act(_: Ptr) -> c_int {
     if let Some(run) = active() {
-        run.source.set(0);
+        *source() = Some(0);
         callback(&run, (), || run.apply());
         if run.stopping.get() {
             run.main_loop.quit();
@@ -280,11 +456,10 @@ unsafe extern "C" fn act(_: Ptr) -> c_int {
 
 unsafe extern "C" fn close_asked(window: Ptr, _: Ptr, _: Ptr) -> c_int {
     if let Some(run) = active() {
-        if run.window.get() == window && !run.stopping.get() {
-            callback(&run, (), || {
-                run.program.borrow_mut().happened(run.number.get(), Happened::CloseAsked);
-                run.queue();
-            });
+        if !run.stopping.get() {
+            if let Some(number) = run.number_for_window(window) {
+                run.tell(number, Happened::CloseAsked);
+            }
         }
     }
     1 // The program completes the close by asking for Act::Close.
@@ -292,13 +467,63 @@ unsafe extern "C" fn close_asked(window: Ptr, _: Ptr, _: Ptr) -> c_int {
 
 unsafe extern "C" fn closed(window: Ptr, _: Ptr) {
     if let Some(run) = active() {
-        if run.window.get() == window {
-            run.window.set(null_mut());
-            run.view.set(null_mut());
+        if let Some(number) = run.number_for_window(window) {
+            run.windows.borrow_mut().retain(|shown| shown.window != window);
             if !run.stopping.get() {
-                run.stop();
-                callback(&run, (), || run.program.borrow_mut().happened(run.number.get(), Happened::Closed));
+                run.tell(number, Happened::Closed);
             }
+        }
+    }
+}
+
+/// GTK's signal that a web view has a new size.
+unsafe extern "C" fn resized(view: Ptr, _: Ptr, _: Ptr) {
+    let Some(run) = active() else { return };
+    if run.stopping.get() {
+        return;
+    }
+    // SAFETY: GTK lends this live widget during its size-allocate signal, after its default handler runs.
+    let size = unsafe { ((run.api.widget_width)(view), (run.api.widget_height)(view)) };
+    let changed = {
+        let mut windows = run.windows.borrow_mut();
+        let Some(shown) = windows.iter_mut().find(|shown| shown.view == view) else { return };
+        (shown.size.replace(size) != Some(size)).then_some((shown.number, size))
+    };
+    if let Some((number, (width, height))) = changed {
+        run.tell(number, Happened::Resized(width as f64, height as f64));
+    }
+}
+
+/// GTK's signal that a window has a new place or size.
+unsafe extern "C" fn moved(window: Ptr, _: Ptr, _: Ptr) -> c_int {
+    let Some(run) = active() else { return 0 };
+    if run.stopping.get() {
+        return 0;
+    }
+    let (mut x, mut y) = (0, 0);
+    // SAFETY: GTK lends this live X11 GtkWindow during its configure signal. The out arguments are writable.
+    unsafe { (run.api.window_position)(window, &mut x, &mut y) };
+    let (left, top) = primary_origin(run.api);
+    let (x, y) = (x.saturating_sub(left), y.saturating_sub(top));
+    let changed = {
+        let mut windows = run.windows.borrow_mut();
+        let Some(shown) = windows.iter_mut().find(|shown| shown.window == window) else { return 0 };
+        (shown.position.replace((x, y)) != Some((x, y))).then_some((shown.number, x, y))
+    };
+    if let Some((number, x, y)) = changed {
+        run.tell(number, Happened::Moved(x as f64, y as f64));
+    }
+    0
+}
+
+/// GTK's signal that a window got or lost the focus.
+unsafe extern "C" fn focus_changed(window: Ptr, _: Ptr, _: Ptr) {
+    let Some(run) = active() else { return };
+    if !run.stopping.get() {
+        if let Some(number) = run.number_for_window(window) {
+            // SAFETY: GTK lends this live GtkWindow during its focus property notification.
+            let focused = unsafe { (run.api.window_has_focus)(window) } != 0;
+            run.tell(number, if focused { Happened::Focused } else { Happened::Blurred });
         }
     }
 }

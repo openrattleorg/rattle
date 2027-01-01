@@ -1,6 +1,6 @@
 //! The rules of the event stream format, on bytes, whatever the split.
 
-use super::{Event, Parser, TooLarge, MAX_DATA, MAX_LINE};
+use super::{Event, Parser, TooLarge, MAX_DATA, MAX_IDS, MAX_LINE};
 
 /// The events `bytes` give, fed `step` bytes at a time.
 fn parse(bytes: &[u8], step: usize) -> Result<Vec<Event>, TooLarge> {
@@ -102,4 +102,17 @@ fn a_line_or_data_over_its_limit_is_refused() {
         }
     }
     assert_eq!(refused, Some(TooLarge::Data));
+}
+
+#[test]
+fn the_ids_that_small_events_inherit_are_bounded_for_each_feed() {
+    let id = "i".repeat(60 * 1024);
+    let fit = MAX_IDS / id.len();
+    let mut parser = Parser::new();
+    assert_eq!(parser.feed(format!("id: {id}\n").as_bytes()), Ok(vec![]));
+    // As many as fit, and again in the next call: the bound is for what one call gives.
+    for _ in 0..2 {
+        assert_eq!(parser.feed("data\n\n".repeat(fit).as_bytes()).map(|events| events.len()), Ok(fit));
+    }
+    assert_eq!(parser.feed("data\n\n".repeat(fit + 1).as_bytes()), Err(TooLarge::Ids));
 }

@@ -229,8 +229,9 @@ fn adjust(sizes: &mut [usize], mut i: usize, update: impl Fn(&mut usize)) {
     }
 }
 
-/// Applies patches in order. A patch that names a missing path is refused,
-/// and the tree is left as the patches before it made it.
+/// Applies patches in order. A patch that names a missing path, or sets
+/// attributes that [`Node::attr`] would refuse, is refused, and the tree is
+/// left as the patches before it made it.
 pub fn apply(tree: &mut Element, patches: &[Patch]) -> Result<(), BadPath> {
     for patch in patches {
         apply_one(tree, patch)?;
@@ -245,7 +246,11 @@ fn apply_one(tree: &mut Element, patch: &Patch) -> Result<(), BadPath> {
             Element::Text(old) => *old = text.clone(),
             Element::Node(_) => return Err(BadPath(path.clone())),
         },
-        Patch::SetAttrs { path, attrs } => node_at(tree, path)?.set_attrs(attrs.clone()),
+        Patch::SetAttrs { path, attrs } => {
+            if !node_at(tree, path)?.set_attrs(attrs) {
+                return Err(BadPath(path.clone()));
+            }
+        }
         Patch::Insert { path, index, child } => {
             let children = node_at(tree, path)?.children_mut();
             if *index > children.len() {

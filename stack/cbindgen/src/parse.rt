@@ -294,6 +294,8 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// Consume the rest of this token range and keep up to 60 characters
+    /// to describe the unsupported type.
     fn unread(&mut self) -> Type {
         let text = text_of(self.rest());
         self.at = self.end;
@@ -301,6 +303,8 @@ impl<'a> Reader<'a> {
         Type::Other(format!("`{short}`"))
     }
 
+    /// Read a type once `ty` has checked the nesting limit. Read nested
+    /// types through `ty` so they count against that limit too.
     fn ty_inside(&mut self) -> Type {
         if self.eat_sign('*') {
             let mutable = self.is_word(0, "mut");
@@ -379,6 +383,8 @@ impl<'a> Reader<'a> {
         Type::Path(words, arguments)
     }
 
+    /// Read a function signature. Only the C calling convention yields a
+    /// `Type::Function`; other conventions get a reason for leaving it out.
     fn function_pointer(&mut self) -> Type {
         self.eat_word("unsafe");
         let abi = self.abi();
@@ -448,6 +454,22 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// Goes past one part of an item's header. The braces in `Lanes<{ N }>` aren't the item's own.
+    fn step_header(&mut self) {
+        if self.is_sign(0, '<') {
+            self.parameters_of_type();
+        } else {
+            self.step();
+        }
+    }
+
+    /// Goes up to the `{` or `;` that ends an item's header.
+    fn header(&mut self) {
+        while self.at < self.end && !self.is_sign(0, '{') && !self.is_sign(0, ';') {
+            self.step_header();
+        }
+    }
+
     /// Goes past a function's header from its parameters on, and its body or `;`.
     fn past_body(&mut self) {
         while self.at < self.end {
@@ -455,24 +477,32 @@ impl<'a> Reader<'a> {
                 return;
             }
             let brace = self.is_sign(0, '{');
-            let starred = self.at > 0 && self.tokens[self.at - 1] == Token::Sign('*');
-            let before = self.at.checked_sub(if starred { 2 } else { 1 }).map(|at| &self.tokens[at]);
-            let clause = matches!(before, Some(Token::Word(word)) if CLAUSES.contains(&word.as_str()));
-            self.step();
+            let starts_clause = |end: usize| {
+                let starred = end > 0 && self.tokens[end - 1] == Token::Sign('*');
+                let before = end.checked_sub(if starred { 2 } else { 1 }).map(|at| &self.tokens[at]);
+                matches!(before, Some(Token::Word(word)) if CLAUSES.contains(&word.as_str()))
+            };
+            // It may have a name, as in `ensures sorted { .. }` and `ghost count: { .. }`.
+            let end = if self.at > 0 && self.tokens[self.at - 1] == Token::Sign(':') { self.at - 1 } else { self.at };
+            let named = end > 0 && matches!(self.tokens[end - 1], Token::Word(_)) && starts_clause(end - 1);
+            // The code of an `asm fn`, as in `for "x86-64-v3" { .. }`. No type or bound ends with a string.
+            let code = self.at > 0 && matches!(self.tokens[self.at - 1], Token::Text(_));
+            let clause = starts_clause(self.at) || named || code;
+            self.step_header();
             if brace && !clause {
                 return;
             }
         }
     }
 
+    /// Read past a function and return it only if it has an export attribute.
+    /// Keep the reason for refusing a conditional, generic, method, or non-C export.
     fn function(&mut self, attributes: Attributes, abi: Option<String>, method: bool) -> Option<Export> {
         let name = self.word();
         let generic = self.parameters_of_type();
         let inside = self.group('(');
         let mut result = *self;
-        while result.at < result.end && !result.is_sign(0, '{') && !result.is_sign(0, ';') {
-            result.step();
-        }
+        result.header();
         result = Reader { at: self.at, end: result.at, ..result };
         self.past_body();
         let symbol = attributes.export?;
@@ -501,6 +531,8 @@ impl<'a> Reader<'a> {
         Some(Export { symbol, docs: attributes.docs, parameters, result, refused })
     }
 
+    /// Read named or tuple fields, keeping their docs and conditions.
+    /// Skip fields that are present only in tests.
     fn fields(mut self, named: bool) -> Vec<Field> {
         let mut found = Vec::new();
         while self.at < self.end {
@@ -532,6 +564,8 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// Read non-test enum variants and their explicit values, if any.
+    /// Note whether each variant has fields without reading those fields.
     fn variants(mut self) -> Vec<Variant> {
         let mut found = Vec::new();
         while self.at < self.end {
@@ -567,6 +601,8 @@ impl<'a> Reader<'a> {
         !limited
     }
 
+    /// Expand a `use` tree, carrying `before` into each nested group.
+    /// A glob has no local name, and `as _` adds nothing.
     fn uses(&mut self, before: &[String], found: &mut Vec<Use>) {
         self.depth += 1;
         let mut path = before.to_vec();
@@ -607,6 +643,8 @@ impl<'a> Reader<'a> {
         self.depth -= 1;
     }
 
+    /// Collect the items in this token range. If reading an item makes no
+    /// progress, move past one token or a whole bracketed group.
     fn module(mut self, method: bool) -> Module {
         let mut found = Module { items: Vec::new(), exports: Vec::new(), uses: Vec::new(), children: Vec::new() };
         while self.at < self.end {
@@ -623,10 +661,12 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// Read one item after its attributes. Skip test-only items and keep
+    /// exported methods so the header can say why they were left out.
     fn item(&mut self, attributes: Attributes, method: bool, found: &mut Module) {
         let public = self.visibility();
         let mut ahead = *self;
-        while ["default", "const", "async", "unsafe", "safe"].iter().any(|word| ahead.is_word(0, word)) {
+        while ["final", "default", "const", "async", "unsafe", "safe", "asm"].iter().any(|word| ahead.is_word(0, word)) {
             ahead.at += 1;
         }
         let abi = ahead.abi();
@@ -641,9 +681,7 @@ impl<'a> Reader<'a> {
         }
         if ["unsafe", "extern", "impl", "trait", "auto", "default"].iter().any(|word| self.is_word(0, word)) {
             let block = self.is_word(0, "impl") || self.is_word(1, "impl");
-            while self.at < self.end && !self.is_sign(0, '{') && !self.is_sign(0, ';') {
-                self.step();
-            }
+            self.header();
             if let Some(inside) = self.group('{') {
                 if block && !attributes.test {
                     // Only a method that is exported matters, since it is left out by name.
@@ -687,16 +725,16 @@ impl<'a> Reader<'a> {
                 let Attributes { docs, repr, condition, .. } = attributes;
                 found.items.push(Item { name, kind, docs, repr, generic, public, condition });
             }
-        } else if self.is_sign(1, '!') {
-            // A macro's call or definition, whose tokens aren't items yet.
+        } else if keyword == "static" || keyword == "ghost" {
+            self.until(';');
+            self.eat_sign(';');
+        } else {
+            // A macro's call or definition, whose tokens aren't items yet, or what isn't an item.
+            // Either ends with a `{ .. }` or a `;`, and the next item comes after it.
             while self.at < self.end && !self.is_sign(0, '{') && !self.is_sign(0, ';') {
                 self.step();
             }
             self.step();
-        } else {
-            // A static, or what isn't an item.
-            self.until(';');
-            self.eat_sign(';');
         }
     }
 
@@ -706,6 +744,8 @@ impl<'a> Reader<'a> {
         Reader { depth: self.depth + 1, end, ..self }
     }
 
+    /// Read the rest of a type, constant, struct, enum, or union after its
+    /// name and generic parameters. Leave a constant's value as tokens.
     fn definition(&mut self, keyword: &str) -> Option<Kind> {
         match keyword {
             "type" => {
@@ -730,9 +770,7 @@ impl<'a> Reader<'a> {
                 Some(Kind::Struct(fields))
             }
             _ => {
-                while self.at < self.end && !self.is_sign(0, '{') && !self.is_sign(0, ';') {
-                    self.step();
-                }
+                self.header();
                 let Some(inside) = self.group('{') else {
                     self.eat_sign(';');
                     return Some(Kind::Struct(Vec::new()));
@@ -748,10 +786,14 @@ impl<'a> Reader<'a> {
 }
 
 impl Attributes {
+    /// Records settings from the tokens inside one `#[...]`, starting at
+    /// depth zero.
     fn add(&mut self, inside: Reader<'_>) -> Result<(), String> {
         self.add_depth(inside, 0)
     }
 
+    /// Reads recognized attributes, tracking nesting through `unsafe(...)`
+    /// and `cfg_attr(...)`. Returns an error at the nesting limit.
     fn add_depth(&mut self, mut inside: Reader<'_>, depth: usize) -> Result<(), String> {
         if depth >= MAX_DEPTH {
             return Err("attributes are nested too deeply".to_string());
@@ -819,6 +861,9 @@ impl Attributes {
     }
 }
 
+/// Collects one source file's items for a C header without compiling it.
+/// Reports tokenizing errors, unmatched brackets, or attributes nested
+/// too deeply.
 pub fn read(source: &str) -> Result<Module, String> {
     let tokens = lex::read(source)?;
     let ends = lex::pairs(&tokens)?;

@@ -983,6 +983,12 @@ impl PackHeader {
     }
 }
 
+/// The most that the names of a listing of a cached file may take, when the file has `file` bytes. A file states a name once and
+/// refers to it by number, so what is written out can be the square of the file's size. A file that antt wrote stays far below this.
+pub(crate) fn most_written_out(file: usize) -> usize {
+    file.saturating_mul(64).saturating_add(1 << 26)
+}
+
 /// `antt print X.decls.oantt`: the header as written, then a line per record and per read — for
 /// a pack of this format from any build.
 pub fn print(bytes: &[u8]) -> Result<String, String> {
@@ -1020,6 +1026,12 @@ pub fn print(bytes: &[u8]) -> Result<String, String> {
                 antt_text::names::stated(&rd.name),
                 &rd.hash.to_hex()[..12]
             ));
+            if out.len() > most_written_out(bytes.len()) {
+                return Err(format!(
+                    "its listing has more than {} bytes, the most for a file of this size",
+                    most_written_out(bytes.len())
+                ));
+            }
         }
     }
     Ok(out)
@@ -1053,6 +1065,34 @@ mod tests {
             "antt-records-{}-{name}.decls.oantt",
             std::process::id()
         ))
+    }
+
+    /// A record refers to a read by number, so the listing of a small pack can be far longer than the pack.
+    #[test]
+    fn a_listing_far_longer_than_its_pack_is_refused() {
+        let listed = |times: usize| {
+            let path = tmp(&format!("long-{times}"));
+            let one = record(1, 1).reads[0].clone();
+            let one = Read {
+                name: "n".repeat(100_000).into(),
+                ..one
+            };
+            let mut p = Pack::empty("M", "lib");
+            p.put(Record {
+                reads: vec![one; times].into(),
+                ..record(1, 0)
+            });
+            p.save(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            print(&bytes)
+        };
+        listed(2).expect("a pack that states a name twice");
+        let refused = listed(1000).expect_err("far longer than the pack");
+        assert!(
+            refused.starts_with("its listing has more than"),
+            "{refused}"
+        );
     }
 
     #[test]

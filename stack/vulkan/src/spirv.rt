@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rust SPIR-V 1.0 binary emitter for compute shaders.
+
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+pub const SPIRV_VERSION_1_0: u32 = 0x0001_0000;
+
+const OP_CAPABILITY: u16 = 17;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_ENTRY_POINT: u16 = 15;
+const OP_EXECUTION_MODE: u16 = 16;
+const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT: u16 = 43;
+const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_END: u16 = 56;
+const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_DECORATE: u16 = 71;
+const OP_MEMBER_DECORATE: u16 = 72;
+const OP_F_ADD: u16 = 129;
+const OP_F_MUL: u16 = 133;
+const OP_SELECT: u16 = 169;
+const OP_U_LESS_THAN: u16 = 176;
+const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_SELECTION_MERGE: u16 = 247;
+const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_RETURN: u16 = 253;
+
+const CAPABILITY_SHADER: u32 = 1;
+const ADDRESSING_MODEL_LOGICAL: u32 = 0;
+const MEMORY_MODEL_GLSL450: u32 = 1;
+const EXECUTION_MODEL_GL_COMPUTE: u32 = 5;
+const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
+
+const SC_INPUT: u32 = 1;
+const SC_UNIFORM: u32 = 2;
+const SC_PUSH_CONSTANT: u32 = 9;
+
+const DEC_BLOCK: u32 = 2;
+const DEC_BUFFER_BLOCK: u32 = 3;
+const DEC_ARRAY_STRIDE: u32 = 6;
+const DEC_BUILT_IN: u32 = 11;
+const DEC_BINDING: u32 = 33;
+const DEC_DESCRIPTOR_SET: u32 = 34;
+const DEC_OFFSET: u32 = 35;
+
+const BUILT_IN_GLOBAL_INVOCATION_ID: u32 = 28;
+
+/// The parts of a SPIR-V module, in the order that the format wants.
+struct Emitter {
+    next_id: u32,
+    caps: Vec<u32>,
+    mem_model: Vec<u32>,
+    entry_points: Vec<u32>,
+    exec_modes: Vec<u32>,
+    annotations: Vec<u32>,
+    types_globals: Vec<u32>,
+    functions: Vec<u32>,
+}
+
+impl Emitter {
+    /// An empty module.
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            caps: Vec::new(),
+            mem_model: Vec::new(),
+            entry_points: Vec::new(),
+            exec_modes: Vec::new(),
+            annotations: Vec::new(),
+            types_globals: Vec::new(),
+            functions: Vec::new(),
+        }
+    }
+
+    /// A new id.
+    fn fresh(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Appends an instruction with its length in front.
+    fn emit_inst(dst: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+        let word_count = (operands.len() + 1) as u32;
+        dst.push((word_count << 16) | (opcode as u32));
+        dst.extend_from_slice(operands);
+    }
+
+    /// The text as words, with a zero byte at its end.
+    fn encode_string(s: &str) -> Vec<u32> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// The whole module as words.
+    fn finish(self) -> Vec<u32> {
+        let mut words = Vec::new();
+        words.push(SPIRV_MAGIC);
+        words.push(SPIRV_VERSION_1_0);
+        words.push(0); // generator magic
+        words.push(self.next_id);
+        words.push(0); // schema
+        words.extend_from_slice(&self.caps);
+        words.extend_from_slice(&self.mem_model);
+        words.extend_from_slice(&self.entry_points);
+        words.extend_from_slice(&self.exec_modes);
+        words.extend_from_slice(&self.annotations);
+        words.extend_from_slice(&self.types_globals);
+        words.extend_from_slice(&self.functions);
+        words
+    }
+}
+
+/// Which of the three shaders to write.
+enum KernelKind {
+    VectorAdd,
+    Saxpy,
+    SquaredRelu,
+}
+
+/// Writes this shader with workgroups of `local_size_x`.
+fn emit_compute_kernel(kind: KernelKind, local_size_x: u32) -> Vec<u32> {
+    assert!(local_size_x >= 1, "local_size_x must be >= 1");
+    let mut e = Emitter::new();
+
+    let (num_bufs, has_alpha) = match kind {
+        KernelKind::VectorAdd => (3usize, false),
+        KernelKind::Saxpy => (3usize, true),
+        KernelKind::SquaredRelu => (2usize, false),
+    };
+
+    // Allocate core IDs.
+    let main_id = e.fresh();
+    let gl_gid_var = e.fresh();
+
+    let void_ty = e.fresh();
+    let fn_ty = e.fresh();
+    let bool_ty = e.fresh();
+    let u32_ty = e.fresh();
+    let i32_ty = e.fresh();
+    let f32_ty = e.fresh();
+    let v3u32_ty = e.fresh();
+    let ptr_in_v3u32 = e.fresh();
+    let ptr_in_u32 = e.fresh();
+
+    let rt_arr_f32 = e.fresh();
+    let buf_struct_ty = e.fresh();
+    let ptr_unif_buf = e.fresh();
+    let ptr_unif_f32 = e.fresh();
+
+    let pc_struct_ty = e.fresh();
+    let ptr_pc_struct = e.fresh();
+    let ptr_pc_u32 = e.fresh();
+    let ptr_pc_f32 = if has_alpha { e.fresh() } else { 0 };
+
+    let c_i32_0 = e.fresh();
+    let c_i32_1 = if has_alpha { e.fresh() } else { 0 };
+    let c_u32_0 = e.fresh();
+    let c_f32_0 = match kind {
+        KernelKind::SquaredRelu => e.fresh(),
+        _ => 0,
+    };
+
+    let mut buf_vars = Vec::with_capacity(num_bufs);
+    for _ in 0..num_bufs {
+        buf_vars.push(e.fresh());
+    }
+    let pc_var = e.fresh();
+
+    // Capabilities & memory model.
+    Emitter::emit_inst(&mut e.caps, OP_CAPABILITY, &[CAPABILITY_SHADER]);
+    Emitter::emit_inst(
+        &mut e.mem_model,
+        OP_MEMORY_MODEL,
+        &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450],
+    );
+
+    // Entry point & execution mode.
+    let mut ep = vec![EXECUTION_MODEL_GL_COMPUTE, main_id];
+    ep.extend_from_slice(&Emitter::encode_string("main"));
+    ep.push(gl_gid_var);
+    Emitter::emit_inst(&mut e.entry_points, OP_ENTRY_POINT, &ep);
+    Emitter::emit_inst(
+        &mut e.exec_modes,
+        OP_EXECUTION_MODE,
+        &[main_id, EXECUTION_MODE_LOCAL_SIZE, local_size_x, 1, 1],
+    );
+
+    // Decorations (SPIR-V 1.0 BufferBlock + Uniform storage class for storage buffers).
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_DECORATE,
+        &[gl_gid_var, DEC_BUILT_IN, BUILT_IN_GLOBAL_INVOCATION_ID],
+    );
+    Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[rt_arr_f32, DEC_ARRAY_STRIDE, 4]);
+    Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[buf_struct_ty, DEC_BUFFER_BLOCK]);
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_MEMBER_DECORATE,
+        &[buf_struct_ty, 0, DEC_OFFSET, 0],
+    );
+    for (binding, &var_id) in buf_vars.iter().enumerate() {
+        Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[var_id, DEC_DESCRIPTOR_SET, 0]);
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_BINDING, binding as u32],
+        );
+    }
+    Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[pc_struct_ty, DEC_BLOCK]);
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_MEMBER_DECORATE,
+        &[pc_struct_ty, 0, DEC_OFFSET, 0],
+    );
+    if has_alpha {
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_MEMBER_DECORATE,
+            &[pc_struct_ty, 1, DEC_OFFSET, 4],
+        );
+    }
+
+    // Types, constants, globals.
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_VOID, &[void_ty]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_BOOL, &[bool_ty]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_INT, &[u32_ty, 32, 0]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_INT, &[i32_ty, 32, 1]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_FLOAT, &[f32_ty, 32]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_VECTOR, &[v3u32_ty, u32_ty, 3]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_POINTER, &[ptr_in_v3u32, SC_INPUT, v3u32_ty]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_POINTER, &[ptr_in_u32, SC_INPUT, u32_ty]);
+
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_RUNTIME_ARRAY, &[rt_arr_f32, f32_ty]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_STRUCT, &[buf_struct_ty, rt_arr_f32]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_POINTER, &[ptr_unif_buf, SC_UNIFORM, buf_struct_ty]);
+    Emitter::emit_inst(&mut e.types_globals, OP_TYPE_POINTER, &[ptr_unif_f32, SC_UNIFORM, f32_ty]);
+
+    if has_alpha {
+        Emitter::emit_inst(&mut e.types_globals, OP_TYPE_STRUCT, &[pc_struct_ty, u32_ty, f32_ty]);
+    } else {
+        Emitter::emit_inst(&mut e.types_globals, OP_TYPE_STRUCT, &[pc_struct_ty, u32_ty]);
+    }
+    Emitter::emit_inst(
+        &mut e.types_globals,
+        OP_TYPE_POINTER,
+        &[ptr_pc_struct, SC_PUSH_CONSTANT, pc_struct_ty],
+    );
+    Emitter::emit_inst(
+        &mut e.types_globals,
+        OP_TYPE_POINTER,
+        &[ptr_pc_u32, SC_PUSH_CONSTANT, u32_ty],
+    );
+    if has_alpha {
+        Emitter::emit_inst(
+            &mut e.types_globals,
+            OP_TYPE_POINTER,
+            &[ptr_pc_f32, SC_PUSH_CONSTANT, f32_ty],
+        );
+    }
+
+    Emitter::emit_inst(&mut e.types_globals, OP_CONSTANT, &[i32_ty, c_i32_0, 0]);
+    if has_alpha {
+        Emitter::emit_inst(&mut e.types_globals, OP_CONSTANT, &[i32_ty, c_i32_1, 1]);
+    }
+    Emitter::emit_inst(&mut e.types_globals, OP_CONSTANT, &[u32_ty, c_u32_0, 0]);
+    if matches!(kind, KernelKind::SquaredRelu) {
+        Emitter::emit_inst(
+            &mut e.types_globals,
+            OP_CONSTANT,
+            &[f32_ty, c_f32_0, 0.0_f32.to_bits()],
+        );
+    }
+
+    Emitter::emit_inst(&mut e.types_globals, OP_VARIABLE, &[ptr_in_v3u32, gl_gid_var, SC_INPUT]);
+    for &var_id in &buf_vars {
+        Emitter::emit_inst(&mut e.types_globals, OP_VARIABLE, &[ptr_unif_buf, var_id, SC_UNIFORM]);
+    }
+    Emitter::emit_inst(
+        &mut e.types_globals,
+        OP_VARIABLE,
+        &[ptr_pc_struct, pc_var, SC_PUSH_CONSTANT],
+    );
+
+    // Function body: if gid < n { ... }
+    let entry_lbl = e.fresh();
+    let then_lbl = e.fresh();
+    let merge_lbl = e.fresh();
+    let gid_ptr = e.fresh();
+    let gid = e.fresh();
+    let n_ptr = e.fresh();
+    let n = e.fresh();
+    let cond = e.fresh();
+
+    Emitter::emit_inst(&mut e.functions, OP_FUNCTION, &[void_ty, main_id, 0, fn_ty]);
+    Emitter::emit_inst(&mut e.functions, OP_LABEL, &[entry_lbl]);
+    Emitter::emit_inst(&mut e.functions, OP_ACCESS_CHAIN, &[ptr_in_u32, gid_ptr, gl_gid_var, c_u32_0]);
+    Emitter::emit_inst(&mut e.functions, OP_LOAD, &[u32_ty, gid, gid_ptr]);
+    Emitter::emit_inst(&mut e.functions, OP_ACCESS_CHAIN, &[ptr_pc_u32, n_ptr, pc_var, c_i32_0]);
+    Emitter::emit_inst(&mut e.functions, OP_LOAD, &[u32_ty, n, n_ptr]);
+    Emitter::emit_inst(&mut e.functions, OP_U_LESS_THAN, &[bool_ty, cond, gid, n]);
+    Emitter::emit_inst(&mut e.functions, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+    Emitter::emit_inst(&mut e.functions, OP_BRANCH_CONDITIONAL, &[cond, then_lbl, merge_lbl]);
+
+    Emitter::emit_inst(&mut e.functions, OP_LABEL, &[then_lbl]);
+    match kind {
+        KernelKind::VectorAdd => {
+            let a_ptr = e.fresh();
+            let a_val = e.fresh();
+            let b_ptr = e.fresh();
+            let b_val = e.fresh();
+            let sum = e.fresh();
+            let out_ptr = e.fresh();
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_unif_f32, a_ptr, buf_vars[0], c_i32_0, gid],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_LOAD, &[f32_ty, a_val, a_ptr]);
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_unif_f32, b_ptr, buf_vars[1], c_i32_0, gid],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_LOAD, &[f32_ty, b_val, b_ptr]);
+            Emitter::emit_inst(&mut e.functions, OP_F_ADD, &[f32_ty, sum, a_val, b_val]);
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_unif_f32, out_ptr, buf_vars[2], c_i32_0, gid],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_STORE, &[out_ptr, sum]);
+        }
+        KernelKind::Saxpy => {
+            let alpha_ptr = e.fresh();
+            let alpha_val = e.fresh();
+            let x_ptr = e.fresh();
+            let x_val = e.fresh();
+            let y_ptr = e.fresh();
+            let y_val = e.fresh();
+            let prod = e.fresh();
+            let res = e.fresh();
+            let out_ptr = e.fresh();
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_pc_f32, alpha_ptr, pc_var, c_i32_1],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_LOAD, &[f32_ty, alpha_val, alpha_ptr]);
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_unif_f32, x_ptr, buf_vars[0], c_i32_0, gid],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_LOAD, &[f32_ty, x_val, x_ptr]);
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_unif_f32, y_ptr, buf_vars[1], c_i32_0, gid],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_LOAD, &[f32_ty, y_val, y_ptr]);
+            Emitter::emit_inst(&mut e.functions, OP_F_MUL, &[f32_ty, prod, alpha_val, x_val]);
+            Emitter::emit_inst(&mut e.functions, OP_F_ADD, &[f32_ty, res, prod, y_val]);
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_unif_f32, out_ptr, buf_vars[2], c_i32_0, gid],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_STORE, &[out_ptr, res]);
+        }
+        KernelKind::SquaredRelu => {
+            let x_ptr = e.fresh();
+            let x_val = e.fresh();
+            let sq = e.fresh();
+            let le_zero = e.fresh();
+            let res = e.fresh();
+            let out_ptr = e.fresh();
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_unif_f32, x_ptr, buf_vars[0], c_i32_0, gid],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_LOAD, &[f32_ty, x_val, x_ptr]);
+            Emitter::emit_inst(&mut e.functions, OP_F_MUL, &[f32_ty, sq, x_val, x_val]);
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_F_ORD_LESS_THAN_EQUAL,
+                &[bool_ty, le_zero, x_val, c_f32_0],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_SELECT, &[f32_ty, res, le_zero, c_f32_0, sq]);
+            Emitter::emit_inst(
+                &mut e.functions,
+                OP_ACCESS_CHAIN,
+                &[ptr_unif_f32, out_ptr, buf_vars[1], c_i32_0, gid],
+            );
+            Emitter::emit_inst(&mut e.functions, OP_STORE, &[out_ptr, res]);
+        }
+    }
+    Emitter::emit_inst(&mut e.functions, OP_BRANCH, &[merge_lbl]);
+    Emitter::emit_inst(&mut e.functions, OP_LABEL, &[merge_lbl]);
+    Emitter::emit_inst(&mut e.functions, OP_RETURN, &[]);
+    Emitter::emit_inst(&mut e.functions, OP_FUNCTION_END, &[]);
+
+    e.finish()
+}
+
+/// Emit SPIR-V 1.0 words for `out[i] = a[i] + b[i]` (`i < n`).
+pub fn emit_vector_add(local_size_x: u32) -> Vec<u32> {
+    emit_compute_kernel(KernelKind::VectorAdd, local_size_x)
+}
+
+/// Emit SPIR-V 1.0 words for `out[i] = alpha * x[i] + y[i]` (`i < n`).
+pub fn emit_saxpy(local_size_x: u32) -> Vec<u32> {
+    emit_compute_kernel(KernelKind::Saxpy, local_size_x)
+}
+
+/// Emit SPIR-V 1.0 words for `out[i] = if x[i] <= 0.0 { 0.0 } else { x[i] * x[i] }` (`i < n`).
+pub fn emit_squared_relu(local_size_x: u32) -> Vec<u32> {
+    emit_compute_kernel(KernelKind::SquaredRelu, local_size_x)
+}
+
+/// Convert SPIR-V words to little-endian bytes.
+pub fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    bytes
+}

@@ -1990,6 +1990,83 @@ fn a_false_goal_is_refuted_at_values_that_the_kernel_has_checked() {
     }
 }
 
+/// The type of what a call gives may be told by a name. Its values are found all the same.
+#[test]
+fn a_list_is_found_from_elements_of_a_named_type() {
+    let text = "abbrev Found : Type 0
+Found = Option ℕ
+
+abbrev Read : Type 0 → Type 0
+Read A = Option A
+
+abbrev find : List ℕ → ℕ → Found
+find [] _ = none
+find (a ∷ _) zero = some a
+find (_ ∷ l) (suc i) = find l i
+
+abbrev read : List ℕ → ℕ → Read ℕ
+read [] _ = none
+read (a ∷ _) zero = some a
+read (_ ∷ l) (suc i) = read l i
+
+t : (l : List ℕ) (a : ℕ) → len l ≡ 2 → find l 1 ≡ some a → find l 0 ≡ some a
+t l a two one = grind_qf
+
+u : (l : List ℕ) (a : ℕ) → len l ≡ 2 → read l 1 ≡ some a → read l 0 ≡ some a
+u l a two one = grind_qf
+";
+    let said = report("named-elements", text);
+    for name in ["t", "u"] {
+        let (_, code, words) = &said[name];
+        assert_eq!(code, "grind-goal-fails", "{name}: {words}");
+    }
+}
+
+/// A list is made of what reads of it give. The facts lie in a field of their own, as one that no term in sight takes.
+#[test]
+fn a_list_is_found_from_optional_elements() {
+    let at = "abbrev at : List ℕ → ℕ → Option ℕ
+at [] _ = none
+at (a ∷ _) zero = some a
+at (_ ∷ l) (suc i) = at l i
+
+";
+    let known = "l : List ℕ; facts : record {two : len l ≡ 2}; it : record {value : ℕ; is : at l 1 ≡ some value}";
+    let text = format!(
+        "{at}t : (known : record {{{known}}}) → at known.l 0 ≡ some known.it.value
+t known = grind_qf
+
+u : (known : record {{{known}; below : (i a : ℕ) → at l i ≡ some a → a < 256}}) → at known.l 0 ≡ some known.it.value
+u known = grind_qf
+
+v : (l : List ℕ) (a : ℕ) → len l ≡ 3 → at l 0 ≡ some 7 → at l 2 ≡ some a → a ≡ 7
+v l a three first last = grind_qf
+
+w : (l : List ℕ) (a : ℕ) → len l ≡ 2 → at l 0 ≡ some a → (i y : ℕ) → at l i ≡ some y → y ≤ a
+w l a two first i y here = grind_qf
+
+x : (known : record {{l : List ℕ; bits : ℕ; two : 1 < len l; below : (i a : ℕ) → at l i ≡ some a → a < 2 ^ bits; it : record {{value : ℕ; is : at l 0 ≡ some value}}}}) → (i y : ℕ) → at known.l i ≡ some y → y ≤ known.it.value
+x known = grind_qf
+
+y : (l : List ℕ) (i j u v : ℕ) → at l i ≡ some u → at l j ≡ some v → i ≡ j
+y l i j u v one other = grind_qf
+"
+    );
+    let said = report("optional-elements", &text);
+    for (name, row) in [
+        ("t", "`known.l` = `"),
+        ("u", "`known.l` = `"),
+        ("v", "`a` = `"),
+        ("w", "`at l i` = `some 1`"),
+        ("x", "`at known.l i` = `some 1`"),
+        ("y", "`i` = `1`, `j` = `0`"),
+    ] {
+        let (_, code, words) = &said[name];
+        assert_eq!(code, "grind-goal-fails", "{name}: {words}");
+        assert!(words.contains(row), "{name}: {words}");
+    }
+}
+
 /// The proof comes of a search that follows `grind`'s turn, and larger factors would make the check of values run on.
 #[test]
 fn other_values_take_nothing_from_a_later_search() {

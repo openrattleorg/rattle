@@ -1,6 +1,6 @@
 # A Verified zlib in Rattle
 
-This example performs the [lean-zip experiment](https://leodemoura.github.io/static/etaps2026/#/1) in Rattle, implementing a compressor and decompressor for the `zlib` format (RFC 1950 and 1951) in Rattle and proven correct down to the x86 executable. The goal is not to release a better `zlib`, but to show that Rattle can enable verification of an implementation against a small specification, as well as that the implementation can be aggressively optimized to achieve high performance. We provide three implementations of the compressor and decompressor that all prove the same theorem: a translation of lean-zip's algorithm, a faster algorithm, and the faster algorithm with hand-written, inline AVX-512 assembly.
+This example performs the [lean-zip experiment](https://leodemoura.github.io/static/etaps2026/#/1) in Rattle, implementing a compressor and decompressor for the `zlib` format (RFC 1950 and 1951) and proving them correct down to the x86 executable. The goal is not to release a better `zlib`, but to show that Rattle can enable verification of an implementation against a small specification, as well as that the implementation can be aggressively optimized to achieve high performance. We provide three implementations of the compressor and decompressor that all prove the same theorem: a translation of lean-zip's algorithm, a faster algorithm, and the faster algorithm with hand-written, inline AVX-512 assembly.
 
 ```sh
 bazel build //examples/zlib:programs --define=variant=faster  # or lean-zip, or assembly
@@ -142,7 +142,7 @@ pub fn inflate(input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Error>
 }
 ```
 
-**3. Inline assembly.** [`variants/assembly`](variants/assembly/src/lib.rt) calls the same two, but uses inline assembly for certain components of the implementation, which yields moderate speedup in some cases. Importantly, the inline x86 assembly is *still verified against the specification*!
+**3. Inline assembly.** [`variants/assembly`](variants/assembly/src/lib.rt) calls the same two, but uses inline assembly for certain components of the implementation, which yields a moderate speedup in some cases. Importantly, the inline x86 assembly is *still verified against the specification*!
 
 ```rattle
 pub fn deflate(data: &[u8], level: u8, out: &mut [u8]) -> usize

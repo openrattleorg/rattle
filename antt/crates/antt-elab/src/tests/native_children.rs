@@ -421,3 +421,72 @@ fn a_session_does_not_start_on_a_child_that_cannot_be() {
         assert!(said.contains(words), "{said}");
     }
 }
+
+/// The names of the threads on which the built-in modules were opened in [`the_built_in_modules_come_beside_the_rest`]: a session asks
+/// its host about `Prim` on the thread that opens them.
+static OPENED_ON: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
+
+fn noted_where_opened(module: &str, _: bool) -> bool {
+    if module == "Prim" {
+        let name = std::thread::current().name().map(String::from);
+        OPENED_ON.lock().expect("no panic holds it").push(name);
+    }
+    true
+}
+
+/// With threads to spare the built-in modules come beside what is read before the first group. The session is the one that a check on one thread has, and so is what is said if it cannot open.
+#[test]
+fn the_built_in_modules_come_beside_the_rest() {
+    let dir = std::env::temp_dir().join(format!("antt-beside-{}", std::process::id()));
+    let run = |natives: NativeSet, jobs: usize| {
+        let dir = dir.join(jobs.to_string());
+        super::with_large_stack(move |stack| {
+            let text = format!("{ITEMS}use Prim.Native.Bit.flip\n\n{STATED}t = flip.off\n");
+            let texts = [
+                ("Top".to_string(), format!("use Below\n{text}")),
+                ("Below".to_string(), text),
+            ];
+            let threads = jobs - 1;
+            let places = crate::session::Threads::new(jobs, || None);
+            let options = CheckOptions {
+                cache: Some(Cache { dir, threads }),
+                places: Some(std::sync::Arc::new(places)),
+                keeps_records: noted_where_opened,
+                ..options(natives, stack)
+            };
+            let mut modules = MemoryModules(texts.into_iter().collect());
+            let c = check_modules(&["Top".to_string()], &mut modules, options).expect("opens");
+            let reports = c.modules.iter().map(|m| {
+                let said = m.stopped.as_ref().map(|e| e.words().to_string());
+                let steps = Vec::from_iter(m.decls.iter().map(|d| (d.status, d.steps)));
+                (m.name.clone(), said, format!("{steps:?}"))
+            });
+            let names = c.globals.defs().iter().flatten().map(|d| &d.name);
+            let names = Vec::from_iter(names.map(|it| it.to_string()));
+            let from_cache = c.elaboration_from_cache().join(" ");
+            (Vec::from_iter(reports), names, from_cache, c.accepted())
+        })
+    };
+    // (the second time over what the first has written)
+    for warm in [false, true] {
+        OPENED_ON.lock().expect("no panic holds it").clear();
+        let alone = run(on(), 1);
+        assert!(alone.3, "{alone:?}");
+        assert_eq!(alone.2.contains("Below"), warm);
+        assert_eq!(run(on(), 4), alone);
+        let on_one_of_its_own = |it: &Option<String>| it.as_deref() == Some("antt-prelude");
+        let opened = OPENED_ON.lock().expect("no panic holds it").clone();
+        let opened = Vec::from_iter(opened.iter().map(on_one_of_its_own));
+        // (no thread is started under a limit on address space or data)
+        if antt_text::pool::limit_on_stacks().is_none() {
+            assert_eq!(opened, [false, true]);
+        }
+    }
+    let twice = [module("Prim.Native.Bit.a", "pub one : Type 1\none = Type 0\n"); 2];
+    let natives = registry(Some(BIT), &twice).select("bit").expect("the one");
+    let alone = run(natives, 1);
+    let said = alone.0[0].1.clone().unwrap_or_default();
+    assert!(said.contains("has a module so named already"), "{said}");
+    assert_eq!(run(natives, 4), alone);
+    _ = std::fs::remove_dir_all(&dir);
+}

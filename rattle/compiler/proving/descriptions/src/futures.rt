@@ -20,12 +20,12 @@ use crate::terms::{
     call, fields, generated, lambdas, lets, library, list, name_of, record, variable, word,
 };
 use crate::values::{Arguments, Node, Region, Value, Values};
-use crate::writing::{Draft, description, draft};
+use crate::writing::{Draft, description, draft, members};
 use antt::Term;
 use base::{ItemPath, Name, checked};
 use types::{
-    DataRef, FAMILY_TYPE, FamilyRef, FunctionRef, FutureRef, HeadRef, ImplRef, ItemRef, KindRef,
-    OpaqueRef, Origin, OwnerRef, ParameterRef, PartRef, TraitImplRef,
+    Access, DataRef, FAMILY_TYPE, FamilyRef, FunctionRef, FutureRef, Head, HeadRef, ImplRef,
+    ItemRef, KindRef, LangItem, OpaqueRef, Origin, OwnerRef, ParameterRef, PartRef, TraitImplRef,
 };
 use walk::Preorder;
 
@@ -611,9 +611,154 @@ impl<'a> Values<'a> {
         }
         let pick = pick.apply(list(self.each_life()));
         let mut picked = self.pass_with_choices(pick, item, arguments);
-        for law in self.laws.iter().filter(|_| has_same_generics) {
-            picked = picked.apply(variable(law));
+        if has_same_generics {
+            for (law, _) in &self.laws {
+                picked = picked.apply(variable(law));
+            }
+            return picked;
+        }
+
+        // Use the callee's laws in binder order. Two bounds may share a law,
+        // or two distinct bounds may be passed the same witness. Only the
+        // former share a law in the pick, so find each path before substitution.
+        let generics = match Generics::new(item, &[]) {
+            Ok(it) => it,
+            Err(error) => return Draft::Written(Err(error)),
+        };
+        for (_, bound) in &generics.values.laws {
+            let Some(witness) = generics
+                .law_path(bound)
+                .and_then(|path| self.at_path(&path, arguments))
+            else {
+                return Draft::Written(Err(Error::NotDescribedYet));
+            };
+            let argument = if generics.values.is_witness_of(bound, LangItem::Clone) {
+                self.clone_law(&witness)
+            } else {
+                draft(self.call_law(&witness))
+            };
+            picked = picked.apply(argument);
         }
         picked
+    }
+
+    /// The caller's law for this bound, if any.
+    fn own_law(&self, witness: &Value<'a>) -> Option<Term> {
+        let first = self.first_route(witness);
+        self.laws
+            .iter()
+            .find(|(_, bound)| bound.is(&first))
+            .map(|(name, _)| variable(name))
+    }
+
+    /// As in `statements`: a concrete impl's `exact` must compute to a proof of equality.
+    fn clone_law(&self, witness: &Value<'a>) -> Draft<'a> {
+        if let Some(law) = self.own_law(witness) {
+            return draft(law);
+        }
+        let path = ItemPath::root("Rattle")
+            .child("core")
+            .child("specs")
+            .child("Derive")
+            .child("Clones");
+        let mut proof = draft(Term::global(&path, "law_from"))
+            .apply(members(witness).project("exact"))
+            .apply(record(Vec::new()));
+        // A derived impl takes its evidence from the fields' Clone members.
+        // Make the caller's laws available there, just in this proof.
+        for (law, bound) in &self.laws {
+            if self.is_witness_of(bound, LangItem::Clone)
+                && let Node::Bound(name, ..) = bound.ungiven()
+            {
+                let kept = |field: &str| Term::project(variable(name), field);
+                let exact = Term::global(&path, "from_law").apply(variable(law));
+                let fields = record(vec![
+                    ("is_clone", kept("is_clone")),
+                    ("clone-total_if", kept("clone-total_if")),
+                    ("clone-allows", kept("clone-allows")),
+                    ("is-large", kept("is-large")),
+                    ("exact", exact),
+                ]);
+                let members = call(word("instead_of"), vec![variable(name), fields]);
+                proof = draft(members).let_in(name, proof);
+            }
+        }
+        proof
+    }
+
+    /// The law that the call's `pre` always holds. See `unconditional_laws` in `generics.rt`.
+    fn call_law(&self, witness: &Value<'a>) -> Term {
+        // As in `forwards_to` in statements, a wrapper such as Box passes the
+        // receiver unchanged. References need a projection for each layer.
+        let (mut called, mut receiver) = (witness, Term::Innermost(1));
+        while let Node::Built(HeadRef::Impl(implementation), at) = called.ungiven() {
+            let in_core = implementation.trait_of().is_some_and(|of| {
+                implementation.item().krate() == of.item().krate()
+            });
+            match implementation.self_ty().head() {
+                Head::Named(_) if implementation.get().origin() == Origin::Written => {}
+                Head::Parameter(_) if in_core => {}
+                Head::Reference(Access::Shared) if in_core => receiver = Term::project(
+                    receiver, "now",
+                ),
+                Head::Reference(Access::Unique) if in_core => receiver = Term::project(
+                    receiver, "old",
+                ),
+                _ => break,
+            }
+            let mut calls = at.values.iter().filter(|it| {
+                self.trait_of(it).is_some_and(|of| of.is_for_calls())
+            });
+            let Some(inner) = calls.next() else {
+                break;
+            };
+            if calls.next().is_some()
+                || at
+                    .values
+                    .iter()
+                    .any(|it| self.is_witness_of(it, LangItem::Unconditional))
+            {
+                break;
+            }
+            called = inner;
+        }
+        // Without a law to cite, the empty record works only if the witness's
+        // precondition reduces to Trivial. AnTT checks it in either case.
+        let proof = match self.own_law(called) {
+            Some(law) => call(law, vec![Term::Innermost(2), receiver, Term::Innermost(0)]),
+            None => record(Vec::new()),
+        };
+        lambdas(&["_", "_", "_"], proof)
+    }
+}
+
+impl<'a> Generics<'a> {
+    /// The parameter, then the parts of it, that name the law's witness.
+    fn law_path(&self, witness: &Value<'a>) -> Option<Vec<u32>> {
+        let mut pending = Vec::new();
+        for (index, value) in self.own.values.iter().enumerate() {
+            if value.is(witness) {
+                return Some(vec![checked::to_u32(index)]);
+            }
+            if self.values.trait_of(value).is_some() {
+                pending.push((vec![checked::to_u32(index)], value.clone()));
+            }
+        }
+        while let Some((path, value)) = pending.pop() {
+            let Node::Bound(_, _, parts) = self.values.node(&value) else {
+                continue;
+            };
+            for (index, part) in parts.iter().enumerate().skip(1) {
+                if self.values.trait_of(part).is_some() {
+                    let mut next = path.clone();
+                    next.push(checked::to_u32(index));
+                    if part.is(witness) {
+                        return Some(next);
+                    }
+                    pending.push((next, part.clone()));
+                }
+            }
+        }
+        None
     }
 }

@@ -138,7 +138,7 @@ impl Transport {
         loop {
             let result = match self {
                 Transport::Plain(stream) => {
-                    stream.set_read_timeout(Some(left(deadline)?)).map_err(failure)?;
+                    unless_ended(stream.set_read_timeout(Some(left(deadline)?))).map_err(failure)?;
                     stream.read(buf)
                 }
                 Transport::Tls(stream) => {
@@ -158,7 +158,7 @@ impl Transport {
             let slice = &bytes[..bytes.len().min(64 * 1024)];
             let result = match self {
                 Transport::Plain(stream) => {
-                    stream.set_write_timeout(Some(left(deadline)?)).map_err(failure)?;
+                    unless_ended(stream.set_write_timeout(Some(left(deadline)?))).map_err(failure)?;
                     stream.write(slice)
                 }
                 Transport::Tls(stream) => {
@@ -214,6 +214,16 @@ impl Transport {
 fn left(deadline: Instant) -> Result<Duration, Error> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() { Err(Error::Timeout) } else { Ok(left) }
+}
+
+/// What setting a timeout came to. macOS refuses it with `InvalidInput` on a connection that has
+/// ended both ways, as a reset leaves it. A read or a write there returns at once, and only it says
+/// what happened, so the refusal is left out. (`left` never gives the other invalid input, zero.)
+pub(crate) fn unless_ended(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
 }
 
 fn failure(e: io::Error) -> Error {

@@ -252,6 +252,8 @@ impl Context<'_> {
         self.solver.fails_impl(&mut self.inference, id, ty)
     }
 
+    /// Reports whether a guess at a bound of inherent impl `id` for `ty` could make method
+    /// lookup pass over its methods.
     #[inline]
     pub(crate) fn is_contested_impl(&self, id: ItemId, ty: Ty) -> bool
         requires { HasTy self.now ty × HasImpl self.now id }
@@ -259,6 +261,9 @@ impl Context<'_> {
         self.solver.is_contested_impl(&self.inference, id, ty)
     }
 
+    /// Reports whether `witness` is still undecided or contains an impl that a guess might have
+    /// chosen in place of an assumption. Returns `false` only when no part is undecided or could
+    /// conflict with such a guess.
     #[inline]
     pub(crate) fn may_contradict_guess(&self, witness: Ty) -> bool
         requires { HasTy self.now witness }
@@ -266,11 +271,15 @@ impl Context<'_> {
         self.solver.may_contradict_guess(&self.inference, witness)
     }
 
+    /// Reports whether an assumption for `trait_id` invites a guess at a type argument other than
+    /// `Self`.
     #[inline]
     pub(crate) fn assumes_two_types(&self, trait_id: ItemId) -> bool {
         self.solver.assumes_two_types(&self.inference, trait_id)
     }
 
+    /// Reports whether an assumption for `trait_id` applies to `left` together with some other type,
+    /// even when no impl contests it.
     pub(crate) fn assumes_two_types_of(&self, trait_id: ItemId, left: Ty) -> bool
         requires { HasTy self.now left }
     {
@@ -278,6 +287,8 @@ impl Context<'_> {
             .assumes_two_types_of(&self.inference, trait_id, left)
     }
 
+    /// Reports whether an assumption for `trait_id` covers `left` (or a type around it) with some
+    /// other type, but not a pair whose subject and argument can unify with `left` and `right`.
     pub(crate) fn assumes_other_pair(&self, trait_id: ItemId, left: Ty, right: Ty) -> bool
         requires { HasTy self.now left × HasTy self.now right }
     {
@@ -285,11 +296,15 @@ impl Context<'_> {
             .assumes_other_pair(&self.inference, trait_id, left, right)
     }
 
+    /// Reports whether any non-unconditional assumption is about a type that contains another type
+    /// and a number other than `i32` or `f64`, so uses of such a type may invite a guess.
     #[inline]
     pub(crate) fn assumes_around_number(&self) -> bool {
         self.solver.assumes_around_number(&self.inference)
     }
 
+    /// Reports whether a guess might determine a number's type, including through goals the solver
+    /// does not raise directly.
     #[inline]
     pub(crate) fn may_guess_number(&self) -> bool {
         self.solver.may_guess_number(&self.inference)
@@ -297,11 +312,15 @@ impl Context<'_> {
 
     // Bounds with several witnesses
 
+    /// Reports whether any impls have been imported into this context.
     #[inline]
     pub(crate) fn has_imports(&self) -> bool {
         !self.solver.imported().is_empty()
     }
 
+    /// Returns how many imported impls fit `bound`, counting projection-dependent matches but not
+    /// matches that need unknown numbers or other unknowns resolved. More than one means the bound
+    /// cannot be resolved to a single imported impl.
     #[inline]
     pub(crate) fn imports_fitting(&self, bound: Ty) -> u32
         requires { HasTy self.now bound }
@@ -309,6 +328,7 @@ impl Context<'_> {
         self.solver.imports_fitting(&self.inference, bound)
     }
 
+    /// Reports whether an imported impl may override the default for trait `id` on `ty`.
     #[inline]
     pub(crate) fn is_overridden(&self, id: ItemId, ty: Ty) -> bool
         requires { HasTy self.now ty }
@@ -316,6 +336,8 @@ impl Context<'_> {
         self.solver.is_overridden(&self.inference, id, ty)
     }
 
+    /// Reports a mixing conflict for using item `id` at `arguments`, or for an impl inside those
+    /// arguments. Returns `None` when no named impl is involved or no conflict is found.
     #[inline]
     pub(crate) fn find_mixing(&mut self, id: ItemId, arguments: &[Ty]) -> Option<Mixing>
         requires { HasTys self.old arguments.now }
@@ -324,6 +346,8 @@ impl Context<'_> {
         self.solver.find_mixing(&mut self.inference, id, arguments)
     }
 
+    /// Looks through `witnesses` for an impl witness whose bounds mix incompatible impls, and
+    /// returns the first conflict found.
     #[inline]
     pub(crate) fn mixing_within(&mut self, witnesses: &[Ty]) -> Option<Mixing>
         requires { HasTys self.old witnesses.now }
@@ -332,6 +356,8 @@ impl Context<'_> {
         self.solver.mixing_within(&mut self.inference, witnesses)
     }
 
+    /// Checks an impl witness for a part whose chosen impl would be replaced by another on a
+    /// search from that witness. Only the witness itself is checked, not witnesses it is built on.
     #[inline]
     pub(crate) fn replaced_part(&mut self, witness: Ty) -> Option<Mixing>
         requires { HasTy self.old witness }
@@ -340,6 +366,8 @@ impl Context<'_> {
         self.solver.replaced_part(&mut self.inference, witness)
     }
 
+    /// Reports whether `ty` contains an associated-type projection whose value is already known by
+    /// another route, so the projection would hide that known value.
     #[inline]
     pub(crate) fn hides_a_value(&mut self, ty: Ty) -> bool
         requires { HasTy self.old ty }
@@ -350,6 +378,8 @@ impl Context<'_> {
 
     // The causes of errors
 
+    /// Returns the bound that `ty` implements `trait_id` at any arguments, if the solver finds a
+    /// cause for its failure, so that an error can name it. Returns `None` if it finds none.
     pub(crate) fn near_miss(&mut self, trait_id: ItemId, ty: Ty) -> Option<Ty>
         requires { HasTrait self.old trait_id × HasTy self.old ty }
         ensures { Grows self.old self.new × HasAnyTy self.new result }
@@ -357,6 +387,8 @@ impl Context<'_> {
         self.solver.near_miss(&mut self.inference, trait_id, ty)
     }
 
+    /// Reports whether `ty` is a witness whose trait can be determined from the current
+    /// assumptions.
     #[inline]
     pub(crate) fn is_assumed_witness(&self, ty: Ty) -> bool
         requires { HasTy self.now ty }
@@ -364,6 +396,8 @@ impl Context<'_> {
         self.solver.trait_shown_by(&self.inference, ty).is_some()
     }
 
+    /// Reports whether `a` and `b` can differ only by unnamed impl witnesses they hold. Returns
+    /// `false` when they may already unify, are too large, or either side contains a named impl.
     #[inline]
     pub(crate) fn differ_only_by_held_impl(&mut self, a: Ty, b: Ty) -> bool
         requires { HasTy self.old a × HasTy self.old b }
@@ -373,6 +407,8 @@ impl Context<'_> {
             .differ_only_by_held_impl(&mut self.inference, a, b)
     }
 
+    /// Reports whether `a` and `b` could become equal if each trait bound used only one witness.
+    /// Returns `false` when they may already unify or are too large.
     #[inline]
     pub(crate) fn differ_only_by_witness(&mut self, a: Ty, b: Ty) -> bool
         requires { HasTy self.old a × HasTy self.old b }
@@ -382,6 +418,8 @@ impl Context<'_> {
             .differ_only_by_witness(&mut self.inference, a, b)
     }
 
+    /// Reports whether `bound` might hold for some assignment to its unknowns. Returns `true` when
+    /// the solver gives up because the bound is too large.
     #[inline]
     pub(crate) fn may_hold(&mut self, bound: Ty) -> bool
         requires { HasTy self.old bound }
@@ -390,6 +428,8 @@ impl Context<'_> {
         self.solver.may_hold(&mut self.inference, bound)
     }
 
+    /// Reports whether `bound` fails now but would stop failing if the given `pretense` were
+    /// allowed. Returns `false` for bounds that are too large.
     #[inline]
     pub(crate) fn needs(&mut self, pretense: Pretense, bound: Ty) -> bool
         requires { HasTy self.old bound }

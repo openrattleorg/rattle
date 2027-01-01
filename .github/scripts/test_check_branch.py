@@ -35,6 +35,10 @@ class CheckBranch(unittest.TestCase):
         # Without it the step passes whatever the check answered: tee is the last command.
         self.assertIn("set -o pipefail", CODE)
 
+    def test_a_branch_check_ends_within_its_time_unless_the_whole_is_asked_for(self):
+        asked = CODE.split("      check:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertRegex(asked, r"(?m)^ +default: before-ci$")
+
     def test_the_compiler_is_fetched_before_the_branch_is_there(self):
         # The one step with the token runs main's own script; check.py finds the compiler in STACK_RATTLE.
         fetch = step("The Rattle compiler that builds stack/")

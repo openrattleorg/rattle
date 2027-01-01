@@ -113,13 +113,14 @@ pub fn contracts(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
         )?;
     }
 
+    let closures = closure_types(session.items(), &bodies);
     let (contracts, interface, passed, layouts) = prover
         .check_contracts(
             sources.krate(),
             session.take_definitions(),
             &from_bodies,
             &bodies,
-            &closure_types(&bodies),
+            &closures,
             &whole_crate(&all),
             &below,
             &interfaces,
@@ -184,16 +185,18 @@ fn bodies_of(
     Ok((found, expansions))
 }
 
-/// A returned one is among the crate's items already.
+/// Closure and async-block types and their body-local impls. A returned one is among the crate's items already.
 #[never_panics]
-fn closure_types(functions: &[Elaborated]) -> Vec<types::Item> {
+fn closure_types(items: &types::Items, functions: &[Elaborated]) -> Vec<types::Item> {
     let mut found = Vec::new();
     for bodies in functions {
         for item in bodies.items() {
             let is_future = statements::block_of(item.path()).is_some()
                 && matches!(item.kind(), types::ItemKind::Type(_));
-            if (is_future || bodies.closures().iter().any(|it| it.0 == item.id()))
+            let is_impl = matches!(item.kind(), types::ItemKind::Impl(_));
+            if (is_future || is_impl || bodies.closures().iter().any(|it| it.0 == item.id()))
                 && !bodies.exported().iter().any(|it| it.id() == item.id())
+                && items.find(item.id()).is_none()
             {
                 found.push(item.clone());
             }
@@ -642,7 +645,7 @@ fn note_processor(verdict: &prover::Verdict) -> Result<(), String> {
         return Ok(());
     }
     disk::note(
-        "this verdict is for `--processor x86-64-v4+vbmi2+vnni+vpopcntdq`, which needs VBMI too, and says nothing of others",
+        "this verdict is for `--processor x86-64-v4+vbmi2+vnni+vpopcntdq`, which needs VBMI and IFMA too, and says nothing of others",
     )
 }
 

@@ -25,9 +25,9 @@
 //! needs (RFC 6455 section 10.3: a peer must not predict the next one).
 
 use http::response::Wire;
-use crate::response::{parse_head, Parsed};
+use crate::response::{parse_more, Parsed};
 use crate::url::Url;
-use crate::{connect as dial_tcp, connect_failure, failure, read_more, secure_config, Error, Explain, Options, Within};
+use crate::{connect as dial_tcp, connect_failure, failure, read_more, secure_config, unless_ended, Error, Explain, Options, Within};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io::{Read, Write};
@@ -84,8 +84,8 @@ pub fn connect_with(url: &str, protocols: &[&str], headers: &[(&str, &str)], opt
     let mut within = Within { stream, deadline };
     let (protocol, early) = handshake(&mut within, &opening, &request, options)?;
     let stream = within.stream;
-    stream.set_read_timeout(None).map_err(failure)?;
-    stream.set_write_timeout(Some(options.timeout)).map_err(failure)?;
+    unless_ended(stream.set_read_timeout(None)).map_err(failure)?;
+    unless_ended(stream.set_write_timeout(Some(options.timeout))).map_err(failure)?;
     Ok(Connected { socket: socket(Box::new(stream) as Box<dyn Wire>, early, options, next), protocol })
 }
 
@@ -117,8 +117,8 @@ pub fn connect_secure_with(
     let (protocol, early) = handshake(&mut stream, &opening, &request, options)?;
     // From here on the stream touches no timeout: a read waits as long as the caller's timeout on the socket.
     stream.set_deadline(None);
-    stream.get_ref().set_read_timeout(None).map_err(failure)?;
-    stream.get_ref().set_write_timeout(Some(options.timeout)).map_err(failure)?;
+    unless_ended(stream.get_ref().set_read_timeout(None)).map_err(failure)?;
+    unless_ended(stream.get_ref().set_write_timeout(Some(options.timeout))).map_err(failure)?;
     Ok(Connected { socket: socket(stream, early, options, next), protocol })
 }
 
@@ -147,8 +147,9 @@ fn handshake(
 ) -> Result<(Option<String>, Vec<u8>), Error> {
     stream.write_all(request).map_err(|e| stream.explain(e))?;
     let mut buf = Vec::new();
+    let mut seen = 0;
     let (head, used) = loop {
-        match parse_head(&buf, options)? {
+        match parse_more(&buf, options, &mut seen)? {
             Parsed::Done(head, used) => break (head, used),
             Parsed::Incomplete => {
                 if read_more(stream, &mut buf)? == 0 {

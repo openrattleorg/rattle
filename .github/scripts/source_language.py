@@ -130,7 +130,25 @@ OPEN_BEFORE_THE_REFUSAL = (
 )
 # Where another language is, for the long term, the better make than Rattle (the owner, 29 Dec 2026): path, or folder ending
 # in "/", and the reason. A pull request that adds a line says what Rattle cannot do there, and why that will stay so.
-KEPT = {}
+KEPT = {
+    "rattle/compiler/backend/pe/check/test_check_image.py": "tests of check_image.py beside it, which reads a Windows executable with no compiler there",
+    "tools/maintainer/landing_guard.py": "part of land-pr.sh, run on a machine with the owner's login before any compiler is built",
+    "tools/maintainer/sandboxed.sh": "starts macOS sandbox-exec around repo scripts, the Rattle compiler's build included",
+    "antt/mathlib/tools/port/test_workers.py": "tests of check.py and find.py beside it, which are Python of the original project",
+    "win-model/win-load/trace/check_image.py": "writes an .exe as an AnTT project, on any machine and with no compiler there, like win-user/trace",
+    "win-model/win-load/trace/record_entry.py": "stops a program under a debugger on a Windows machine that has no compiler, like win-user/trace",
+    "rattle/tests/debug_info/gdb.sh": "drives gdb, a program of the system, as lines.sh beside it drives addr2line",
+    "rattle/tests/debug_info/gdb_planted.sh": "runs gdb.sh on a damaged program and reads how it fails",
+    ".github/scripts/language_reference.py": "a check of tree_checks.py, which runs on any machine and in the merge bot, with no compiler there",
+    ".github/scripts/test_language_reference.py": "tests of that check",
+    ".github/scripts/test_landing_guard.py": "tests of the shell and Python landing tools",
+    ".github/scripts/repo_tests.py": "picks and runs the Python tests of .github/scripts, in the first job of a pull request, with no compiler there",
+    ".github/scripts/test_repo_tests.py": "tests of that runner",
+    ".github/scripts/crate_site_markup.py": "a helper of test_crate_site.py, renamed because it holds no tests",
+    ".github/scripts/test_sandboxed.py": "tests of the shell sandbox and of who calls it",
+    ".github/scripts/test_build_site.py": "tests of the shell script that builds the page",
+    "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",
+}
 HIDDEN = '#[cfg(panic = "unwind")]'
 # The same mark in each spelling, also with more conditions. stack/controls.py (Waiting.left_out) looks for it too, and
 # test_source_language.py holds the two together.

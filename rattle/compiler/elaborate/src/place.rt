@@ -460,6 +460,8 @@ impl Places {
         self.entries[child.index()].earlier_sibling
     }
 
+    /// Whether any part within it, such as a field or an element, has a place of its own. The type's
+    /// fields are no children until the draft gives them places.
     #[inline]
     pub fn has_children(&self, parent: Place) -> bool
         requires { Holds self.now parent }
@@ -467,6 +469,7 @@ impl Places {
         self.entries[parent.index()].last_child.is_some()
     }
 
+    /// The direct parts within it that have places of their own, most recently attached first.
     pub fn children(&self, parent: Place) -> SmallVec<Place>
         requires { Holds self.now parent }
         ensures { HoldsAll self.now result }
@@ -502,6 +505,8 @@ impl Places {
         None
     }
 
+    /// Records that `it` is done to this place somewhere in the draft. This only records: it checks
+    /// nothing, and the passes that read the marks decide what the draft may do.
     #[inline]
     pub fn mark(&mut self, place: Place, it: Use)
         requires { Holds self.old place }
@@ -511,6 +516,8 @@ impl Places {
         entry.uses |= bit(it);
     }
 
+    /// Whether `it` was marked on this place, that is, whether the draft does it to the place
+    /// somewhere.
     #[inline]
     pub fn is(&self, place: Place, it: Use) -> bool
         requires { Holds self.now place }
@@ -518,12 +525,16 @@ impl Places {
         self.entries[place.index()].uses & bit(it) != 0
     }
 
+    /// Whether its value is read, or a shared reference is made to it, so that what is in it is
+    /// passed on rather than only written over, moved or dropped.
     pub fn is_passed_on(&self, place: Place) -> bool
         requires { Holds self.now place }
     {
         self.is(place, Use::Read) || self.is(place, Use::Shared)
     }
 
+    /// Whether anything was done to this place itself. A `HoldsEmptied` mark alone does not count:
+    /// it says a box within was emptied, which is not a use of this place.
     pub fn is_used(&self, place: Place) -> bool
         requires { Holds self.now place }
     {
@@ -545,6 +556,9 @@ impl Places {
         false
     }
 
+    /// Adds a fresh place of `ty` with this origin, and returns it. The origin may name only places
+    /// that already exist. It gives the place no uses and no children, and does not link it under a
+    /// parent: that is `attach`'s work, which `add_child` does.
     fn add(&mut self, origin: Origin, ty: Ty) -> Place
         requires { origin_end origin ≤ self.old.count }
         ensures has { Holds self.new result }

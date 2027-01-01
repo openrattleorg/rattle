@@ -720,3 +720,80 @@ fn a_row_that_is_passed_on_is_read_where_it_lies() {
         assert!(laid.checked("out", true).0.contains("two instances fit"));
     }
 }
+
+/// For each module of the library `library` that a check of its `src` reports: its name, the axioms that it lists, and its verdict.
+fn listed_in(laid: &Laid, library: &str) -> Vec<(String, Vec<String>, crate::session::Verdict)> {
+    let file = laid.0.join(library).join(PROJECT_FILE);
+    let project = Project::read(&file).expect("read");
+    let at = laid
+        .0
+        .join(library)
+        .join("src")
+        .canonicalize()
+        .expect("there");
+    let dir = laid.0.join("cache");
+    antt_terms::with_large_stack(move |stack| {
+        let opts = CheckOptions {
+            cache: Some(Cache { dir, threads: 0 }),
+            session_wanted: false,
+            ..CheckOptions::on(stack)
+        };
+        let c = check_project_below(&project, &[0], Some(&at), opts).expect("opened");
+        let own = c.libraries.iter().flat_map(|l| l.modules.iter().copied());
+        let all = own.map(|k| &c.session.modules[k]).map(|m| {
+            let rests = m.rests_on.iter().map(|a| a.whole_name()).collect();
+            (m.name.clone(), rests, m.verdict())
+        });
+        all.collect()
+    })
+}
+
+/// A module that passes another on whole lists that module's axioms, and is refused where they are not accepted.
+#[test]
+fn a_module_that_passes_another_on_lists_its_axioms() {
+    let laid = Laid::new("passes-on");
+    laid.write("q/antt-project.json", r#"{"name": "q"}"#);
+    laid.write(
+        "r/antt-project.json",
+        r#"{"name": "r", "mounts": {"q": "../q"}}"#,
+    );
+    laid.text("q/Lib", "pub mod Bad\n");
+    laid.text("q/Bad", "axiom pub a : ⊥\n");
+    laid.text("r/Lib", "pub mod Face\npub mod Back\n");
+    laid.text("r/Face", "pub use q.Bad as Bad\n");
+    laid.text("r/Back", "pub use r.Face as Front\n");
+    let listed = listed_in(&laid, "r");
+    let of = |name: &str| listed.iter().find(|it| it.0 == name).expect("reported");
+    for module in ["r.Face", "r.Back"] {
+        let (_, rests, verdict) = of(module);
+        assert_eq!(rests, &["q.Bad.a".to_string()], "{module}: {listed:?}");
+        assert_eq!(*verdict, crate::session::Verdict::RejectedUser, "{module}");
+    }
+    // (the root passes on its own children, which are checked in their own right: nothing is added to it)
+    assert!(of("r").1.is_empty(), "{listed:?}");
+}
+
+/// The same over two libraries: `s` passes on what `r` passes on of `q`.
+#[test]
+fn a_facade_over_two_libraries_lists_the_axioms_of_the_third() {
+    let laid = Laid::new("passes-on-two");
+    laid.write("q/antt-project.json", r#"{"name": "q"}"#);
+    laid.write(
+        "r/antt-project.json",
+        r#"{"name": "r", "mounts": {"q": "../q"}}"#,
+    );
+    laid.write(
+        "s/antt-project.json",
+        r#"{"name": "s", "mounts": {"r": "../r"}}"#,
+    );
+    laid.text("q/Lib", "pub mod Bad\n");
+    laid.text("q/Bad", "axiom pub a : ⊥\n");
+    laid.text("r/Lib", "pub mod Face\n");
+    laid.text("r/Face", "pub use q.Bad as Bad\n");
+    laid.text("s/Lib", "pub mod Top\n");
+    laid.text("s/Top", "pub use r.Face as F\n");
+    let listed = listed_in(&laid, "s");
+    let top = listed.iter().find(|it| it.0 == "s.Top").expect("reported");
+    assert_eq!(top.1, ["q.Bad.a".to_string()], "{listed:?}");
+    assert_eq!(top.2, crate::session::Verdict::RejectedUser, "{listed:?}");
+}

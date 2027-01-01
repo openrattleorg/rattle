@@ -914,7 +914,7 @@ trait Channel: Read + Write + Send {
 
 impl Channel for TcpStream {
     fn set_timeout(&mut self, timeout: Duration) {
-        self.set_read_timeout(Some(timeout)).unwrap();
+        crate::unless_ended(self.set_read_timeout(Some(timeout))).unwrap();
     }
     fn nodelay(&mut self) {
         self.set_nodelay(true).unwrap();
@@ -1312,6 +1312,48 @@ fn a_fatal_error_ends_the_connection() {
     fake.finish();
 }
 
+// On Windows the reset drops what the client had not read yet.
+#[cfg_attr(windows, ignore = "Windows drops unread data when the peer resets")]
+#[test]
+fn the_reason_that_a_server_gave_before_it_closed_is_read_after_the_reset() {
+    let (signed_in, wait) = std::sync::mpsc::channel();
+    let fake = Fake::start(move |p| {
+        p.trust_login();
+        wait.recv().unwrap(); // so that the reason isn't read with the sign-in
+        p.send(&err_frame("57P01", "terminating connection due to administrator command"));
+        // Closes here. What the client sends next is answered with a reset.
+    });
+    let mut conn = connect(&fake);
+    signed_in.send(()).unwrap();
+    fake.finish();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    conn.wire.write(b"Q", deadline).unwrap();
+    std::thread::sleep(Duration::from_millis(50)); // the reset comes back
+    let Ok(Backend::Error(e)) = conn.wire.read_message(deadline) else { panic!("the reason is lost") };
+    assert_eq!(e.sqlstate, "57P01");
+    // A write says that the connection is over, and not that a timeout was refused.
+    let Err(Error::Io(kind)) = conn.wire.write(b"Q", deadline) else { panic!("the connection is over") };
+    assert_ne!(kind, std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn asking_for_tls_on_a_connection_that_was_reset_says_that_it_is_over() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    drop(listener.accept().unwrap());
+    stream.write_all(b"x").unwrap(); // answered with a reset
+    std::thread::sleep(Duration::from_millis(50));
+    let Err(Error::Io(kind)) = crate::request_tls(&mut stream, Instant::now() + Duration::from_secs(5)) else { panic!("the connection is over") };
+    assert_ne!(kind, std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn only_the_refusal_of_a_connection_that_is_over_is_left_out_of_the_timeouts() {
+    assert!(crate::unless_ended(Err(std::io::ErrorKind::InvalidInput.into())).is_ok());
+    let other = crate::unless_ended(Err(std::io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(other.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+}
+
 #[test]
 fn a_connection_whose_reading_broke_off_cannot_be_used_again() {
     let fake = Fake::start(|p| {
@@ -1393,7 +1435,7 @@ fn a_server_that_reads_slowly_cannot_hold_a_write_past_the_deadline() {
         }
     });
     let mut conn = Connection::connect(&fake.config(), &Options { timeout: Duration::from_millis(500), ..options() }).unwrap();
-    let big = "x".repeat(40 * 1024 * 1024);
+    let big = "x".repeat(64 * 1024 * 1024);
     let start = Instant::now();
     let result = conn.query("SELECT length($1::text)", &[&big]);
     assert_eq!(result, Err(Error::Timeout));
@@ -1866,7 +1908,9 @@ fn a_returned_connection_is_used_again_with_one_sign_in() {
 #[test]
 fn get_waits_at_most_the_checkout_timeout_and_says_so() {
     let many = Many::serving();
-    let pool = Pool::new(&many.config(), &options(), &PoolOptions { max_size: 1, checkout_timeout: Duration::from_millis(250), ..pool_options() }).unwrap();
+    // The first `get` has to sign in within this time too, and a busy machine can take hundreds of milliseconds for that.
+    let checkout_timeout = Duration::from_secs(2);
+    let pool = Pool::new(&many.config(), &options(), &PoolOptions { max_size: 1, checkout_timeout, ..pool_options() }).unwrap();
     let held = pool.get().unwrap();
     let start = Instant::now();
     let error = pool.get().unwrap_err();
@@ -1874,11 +1918,11 @@ fn get_waits_at_most_the_checkout_timeout_and_says_so() {
     match &error {
         PoolError::Timeout { waited, max_size } => {
             assert_eq!(*max_size, 1);
-            assert!(*waited >= Duration::from_millis(200), "waited {waited:?}");
+            assert!(*waited >= Duration::from_millis(1900), "waited {waited:?}");
         }
         other => panic!("wanted a timeout, got {other:?}"),
     }
-    assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(3), "took {took:?}");
+    assert!(took >= Duration::from_millis(1900) && took < Duration::from_secs(10), "took {took:?}");
     let text = error.to_string();
     assert!(text.contains("all 1 are in use") && text.contains("max_size"), "{text}");
     assert_eq!((pool.stats().open, many.accepted()), (1, 1), "a timeout opens nothing");
@@ -2049,15 +2093,18 @@ fn a_connection_past_its_lifetime_is_closed_when_it_is_returned() {
 #[test]
 fn an_idle_connection_past_its_lifetime_is_closed_and_replaced() {
     let many = Many::serving();
-    let life = PoolOptions { max_size: 2, max_lifetime: Some(Duration::from_secs(1)), max_idle_age: None, ..pool_options() };
+    let life = PoolOptions { max_size: 2, max_lifetime: Some(Duration::from_secs(4)), max_idle_age: None, ..pool_options() };
     let pool = Pool::new(&many.config(), &options(), &life).unwrap();
-    let first = pool.get().unwrap(); // opened at 0 ms
-    std::thread::sleep(Duration::from_millis(800));
-    let second = pool.get().unwrap(); // opened at 800 ms
+    // Each step has about 2 s to spare, since a sign-in can take hundreds of milliseconds on a busy machine.
+    let first = pool.get().unwrap();
+    let opened = Instant::now(); // the first is at least this old
+    std::thread::sleep(Duration::from_secs(2));
+    let second = pool.get().unwrap(); // at least 2 s younger
     drop(second);
     drop(first); // the older one is returned last, so it is the next to be handed out
     assert_eq!((pool.stats().idle, many.accepted()), (2, 2));
-    std::thread::sleep(Duration::from_millis(400)); // 1,200 ms: the first is past its lifetime, the second is 400 ms old
+    // At 4.2 s the first is past its lifetime, and the second is at most 2.2 s old.
+    std::thread::sleep((opened + Duration::from_millis(4200)).saturating_duration_since(Instant::now()));
     let mut db = pool.get().unwrap(); // held, so that returning it cannot hide a reuse of the old one
     one_row(&mut db);
     many.wait_ended(1);

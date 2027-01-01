@@ -4,6 +4,8 @@
 import re
 import unittest
 from pathlib import Path
+from subprocess import CalledProcessError, CompletedProcess
+from unittest import mock
 
 import source_build as S
 
@@ -37,6 +39,25 @@ class Held(unittest.TestCase):
         self.assertEqual(self.held([]), {})
         self.assertEqual(self.held(files("compiler", f"rattle-{COMMIT}", expired=True)), {})
         self.assertEqual(self.held(files("rattle-" + "2" * 40, "stage1")), {})
+
+
+class Ask(unittest.TestCase):
+    LIMIT = CompletedProcess([], 1, "", "gh: API rate limit exceeded for installation. (HTTP 403)")
+
+    def ask(self, *answers):
+        waits = []
+        with mock.patch.object(S.subprocess, "run", side_effect=answers) as asked:
+            try:
+                return S.gh("a", wait=waits.append), asked.call_count, sum(waits)
+            except CalledProcessError:
+                return None, asked.call_count, sum(waits)
+
+    def test_a_repository_that_asked_too_much_waits_and_asks_again(self):
+        self.assertEqual(self.ask(self.LIMIT, CompletedProcess([], 0, '{"b": 1}', "")), ({"b": 1}, 2, 1200))
+
+    def test_another_refusal_is_not_waited_out_and_the_wait_ends(self):
+        self.assertEqual(self.ask(CompletedProcess([], 1, "", "gh: Not Found (HTTP 404)")), (None, 1, 0))
+        self.assertEqual(self.ask(*[self.LIMIT] * 4), (None, 4, 3600))
 
 
 class Find(unittest.TestCase):

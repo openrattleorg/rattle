@@ -44,7 +44,7 @@ pub(crate) struct Loop<'a> {
     built: Vec<IsBuilt<'a>>,
     kept: Vec<KeptLength<'a>>,
     counter: Option<Counter<'a>>,
-    invariant: Clause<'a>,
+    invariant: Option<Clause<'a>>,
     measure: Option<Clause<'a>>,
 }
 
@@ -115,17 +115,16 @@ impl<'a> Builder<'a> {
         let ways = [outside.copy()];
         let built = self.name_lost_fields(entry, &ways);
         let kept = self.keep_lengths(entry, &slices, &ways);
-        let invariant = self.declare_invariant(name, &outside);
+        let invariant = self.loop_invariant(name, &outside);
         let measure = match self.measure_by_items(name, body) {
             None if is_measured => Some(self.declare_measure(name, join)),
             by_items => by_items,
         };
         self.keep_finite(entry, &measure);
         let counter = self.keep_between(entry, body, &outside);
-        let claim = if self.has_trivial_invariants() {
-            x.library("Trivial")
-        } else {
-            self.invariant_now(&invariant)
+        let claim = match &invariant {
+            Some(clause) => self.invariant_now(clause),
+            None => x.library("Trivial"),
         };
         self.add_part(entry, "invariant", claim, x.unit());
         let at_head = self.measure_now(&measure);
@@ -261,13 +260,12 @@ impl<'a> Builder<'a> {
         for place in &it.changed {
             self.rebuild_around(*place);
         }
-        let holds = if self.has_trivial_invariants() {
-            self.exprs.unit()
-        } else {
-            self.answer(
+        let holds = match &it.invariant {
+            Some(clause) => self.answer(
                 &format!("{}-{goal}", it.name),
-                self.invariant_now(&it.invariant),
-            )
+                self.invariant_now(clause),
+            ),
+            None => self.exprs.unit(),
         };
         let mut facts = self.show_built(&it.built)?;
         facts.extend_from_slice(&self.show_lengths(&it.kept)?);

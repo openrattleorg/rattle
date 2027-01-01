@@ -462,6 +462,8 @@ pub trait View<'a>: Copy + HasRole {
 
     ghost denotes: { Self → Of shape };
 
+    /// Build a view from a node. The node must play this view's role; the
+    /// result then denotes what the node reads as in the abstract syntax.
     fn of(node: Subtree<'a>) -> Self
         requires { Plays node Self-HasRole.role }
         ensures { denotes result ≡ read (tree_at node) shape };
@@ -502,6 +504,9 @@ impl<'a, T: View<'a>> View<'a> for Option<T> {
     }
 }
 
+/// A run of sibling nodes, each read as a `T`. It keeps only the first
+/// node and how many there are, so it borrows the tree instead of
+/// copying the elements; use `element` or `get` to read one.
 #[keyed_by(HasRole)]
 pub struct List<'a, T: HasRole> {
     first: Subtree<'a>,
@@ -541,6 +546,9 @@ impl<'a, T: View<'a>> View<'a> for List<'a, T> {
 impl<'a, T: View<'a>> List<'a, T> {
     ghost { from Rattle.syntax.specs.Views use IsElement, elements };
 
+    /// Build a list from its first node and how many nodes there are
+    /// starting at `first`. Every one of those `len` nodes must play
+    /// `T`'s role.
     fn new(first: Subtree<'a>, len: usize) -> Self
         requires { AllPlay first len T-HasRole.role }
         ensures { elements T-View.shape result ≡ read_all (subtrees first len) T-View.shape }
@@ -552,6 +560,7 @@ impl<'a, T: View<'a>> List<'a, T> {
         }
     }
 
+    /// How many elements the list has.
     #[inline]
     pub fn len(self) -> usize
         ensures { result ≡ length (elements T-View.shape self) }
@@ -559,6 +568,7 @@ impl<'a, T: View<'a>> List<'a, T> {
         self.len
     }
 
+    /// Whether the list has no elements.
     #[inline]
     pub fn is_empty(self) -> bool
         ensures { result ≡ (length (elements T-View.shape self) == 0) }
@@ -566,6 +576,8 @@ impl<'a, T: View<'a>> List<'a, T> {
         self.len() == 0
     }
 
+    /// The element at `index`, read as a `T`. The caller must give an
+    /// index below `len`; use `get` for an index that may be out of range.
     #[inline(always)]
     pub fn element(self, index: usize) -> T
         requires { index < length (elements T-View.shape self) }
@@ -574,6 +586,8 @@ impl<'a, T: View<'a>> List<'a, T> {
         T::of(self.first.sibling(index))
     }
 
+    /// The element at `index` if there is one, and `None` if `index` is
+    /// out of range. It takes any index, so it needs no check first.
     #[inline(always)]
     pub fn get(self, index: usize) -> Option<T>
         ensures found { is_some result ≡ nat_lt index (length (elements T-View.shape self)) }
@@ -616,6 +630,8 @@ impl<'a> View<'a> for Ident<'a> {
 impl<'a> Ident<'a> {
     ghost { from Rattle.syntax.specs.Views use ident_of };
 
+    /// The node this identifier was built from, which still plays the
+    /// word role.
     #[inline(always)]
     fn node(self) -> Subtree<'a>
         ensures { (result ≡ self.node) × Plays result Role.word }
@@ -623,11 +639,15 @@ impl<'a> Ident<'a> {
         self.node
     }
 
+    /// Where the identifier was written, counted from the start of the
+    /// parsed text.
     #[inline]
     pub fn span(self) -> Span {
         self.node().span()
     }
 
+    /// The text as written, including any `r#` prefix. Use `bare` for
+    /// the same text without the prefix.
     #[inline]
     pub fn as_str(self) -> &'a str
         ensures { result.now ≡ ident_of self }
@@ -641,7 +661,8 @@ impl<'a> Ident<'a> {
     }
 }
 
-/// A piece of antt text, without its braces.
+/// A piece of antt text, or a macro's arguments, without the surrounding delimiters
+/// (parentheses, brackets, or braces).
 #[derive(Clone, Copy)]
 pub struct Term<'a> {
     node: Subtree<'a>,
@@ -668,6 +689,7 @@ impl<'a> View<'a> for Term<'a> {
 impl<'a> Term<'a> {
     ghost { from Rattle.syntax.specs.Views use between_braces, term_of };
 
+    /// Returns the underlying bracketed subtree (parentheses, brackets, or braces) that this term view wraps.
     #[inline(always)]
     fn node(self) -> Subtree<'a>
         ensures { (result ≡ self.node) × Plays result Role.braces }
@@ -675,6 +697,7 @@ impl<'a> Term<'a> {
         self.node
     }
 
+    /// Returns the source span covering the term's contents, excluding the surrounding delimiters.
     #[inline]
     pub fn span(self) -> Span {
         let braced = self.node().span();
@@ -684,6 +707,7 @@ impl<'a> Term<'a> {
         )
     }
 
+    /// Returns the term's contents as source text, excluding the surrounding delimiters.
     #[inline]
     pub fn as_str(self) -> &'a str
         ensures { result.now ≡ between_braces (term_of self) }

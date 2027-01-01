@@ -7,13 +7,13 @@ use crate::advise::Advice;
 use crate::bench::Comparison;
 use crate::verify::VerifyReport;
 
-/// Single shared owner of the RFC 0075 A1 hypotheses (H1-H8), reused by `bridge` and `disclosure_card`.
+/// Single shared owner of the RFC 0075 A1 hypotheses (H1-H8) for `disclosure_card`.
 pub const HYPOTHESES: [&str; 8] = [
     "H1: Target matches Linux x86-64-v3 and binary matches build output.",
     "H2: Generated binding is correct.",
     "H3: No signal handler, atexit hook, or other thread calls into Rattle, or unwinds or jumps past a Rattle frame.",
     "H4: No concurrent writer mutates borrowed buffers; no free-threaded Python.",
-    "H5: Floating-point environment is default (FE_DFL_ENV) at entry to the Rattle export; the bridge saves the caller's environment after argument conversion, resets to FE_DFL_ENV before float narrowing and again before the call, and restores the caller's environment on every exit path.",
+    "H5: Floating-point environment is default (FE_DFL_ENV) at entry to the Rattle export; caller environment is saved before reset and restored on every exit path.",
     "H6: Process has sufficient stack and syscall access.",
     "H7: One Rattle runtime per process (no duplicate allocator or state).",
     "H8: Extension stays loaded for process lifetime (-z nodelete).",
@@ -22,7 +22,7 @@ pub const HYPOTHESES: [&str; 8] = [
 /// Renders the RFC 0075 A1 guarantee disclosure card (H1-H8).
 pub fn disclosure_card(module_name: &str) -> String {
     let mut out = format!(
-        "Guarantee level: A1 for `{module_name}` (proved MIR only; C binding T1, CPython T2, CC/linker T3, H1-H8 T4)\n\
+        "Guarantee level: A1 for `{module_name}` only if its exported Rattle MIR is proved and H1-H8 hold (C binding T1, CPython T2, CC/linker T3, H1-H8 T4)\n\
          Hypotheses:\n"
     );
     for line in HYPOTHESES {
@@ -59,9 +59,13 @@ pub fn summary(module_name: &str, advice: &[Advice], verify: Option<&VerifyRepor
         }
     }
     if let Some(cmp) = bench {
+        let ratio = if cmp.baseline.median_ns == 0 || cmp.candidate.median_ns == 0 {
+            "unavailable".to_string()
+        } else {
+            format!("{:.2}x", cmp.speedup)
+        };
         out.push_str(&format!(
-            "\n## Benchmark\n- speedup: {:.2}x ({:?}; {})\n- baseline: median={}ns p95={}ns cv={:.1}%\n- candidate: median={}ns p95={}ns cv={:.1}%\n",
-            cmp.speedup,
+            "\n## Benchmark\n- speedup: {ratio} ({:?}; {})\n- baseline: median={}ns p95={}ns cv={:.1}%\n- candidate: median={}ns p95={}ns cv={:.1}%\n",
             cmp.verdict,
             cmp.reason,
             cmp.baseline.median_ns,

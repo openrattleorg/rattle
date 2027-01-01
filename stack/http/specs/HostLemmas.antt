@@ -11,10 +11,10 @@ from Rattle.head.specs.Reading use after, left, taken
 from Rattle.head.specs.Runs use after_sound
 from Rattle.head.specs.Scan use count, left_drop, taken_take
 from native.List use drop, get_elem?, length, take
-from native.Bool use eqb
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use some
+from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- A text of digits alone.
@@ -38,6 +38,79 @@ pub port_digits : (text rest : List ℕ) → after [ 58 ] text ≡ some rest →
 unfolding is_port_part
 port_digits text rest e digits =
     rw (after_sound [ 58 ] text rest e, all_digits_of_count rest digits) refl
+
+-- Not digits alone: not all digits.
+pub all_digits_false : (text : List ℕ) → ¬ (count is_digit text ≡ length text) → all_digits text ≡ false
+unfolding all_digits
+all_digits_false [] ne = absurd (ne refl)
+all_digits_false (x ∷ xs) ne = go (is_digit x) refl ne (all_digits_false xs)
+  where
+    go : (b : Bool) → is_digit x ≡ b → ¬ (cond b (suc (count is_digit xs)) 0 ≡ suc (length xs))
+        → (¬ (count is_digit xs ≡ length xs) → all_digits xs ≡ false) → b && all_digits xs ≡ false
+    go false e ne ih = refl
+    go true e ne ih = ih (λ c. ne (ap suc c))
+
+-- A colon, then what is not digits alone: no port part.
+pub port_not_digits : (text rest : List ℕ) → after [ 58 ] text ≡ some rest
+    → ¬ (count is_digit rest ≡ length rest) → is_port_part text ≡ false
+unfolding is_port_part
+port_not_digits text rest e ne =
+    rw (after_sound [ 58 ] text rest e, all_digits_false rest ne) refl
+
+-- A first byte that is no colon: no port part.
+pub port_other : (x : ℕ) (xs : List ℕ) → ¬ (x ≡ 58) → is_port_part (x ∷ xs) ≡ false
+unfolding is_port_part
+port_other x xs ne = go (eqb x 58) refl
+  where
+    go : (b : Bool) → eqb x 58 ≡ b → b && all_digits xs ≡ false
+    go false e = refl
+    go true e = absurd (ne ((eqb-eq-true_iff x 58).0 e))
+
+-- No colon at the front of a text that is there: no port part.
+pub port_no_colon : (text : List ℕ) → after [ 58 ] text ≡ none → ¬ (text ≡ []) → is_port_part text ≡ false
+unfolding after
+port_no_colon [] e ne = absurd (ne refl)
+port_no_colon (x ∷ xs) e ne = go (eqb 58 x) refl e
+  where
+    go : (b : Bool) → eqb 58 x ≡ b → cond b (some xs) none ≡ none → is_port_part (x ∷ xs) ≡ false
+    go true e e2 = absurd (cc only e2)
+    go false e e2 = port_other x xs (λ same. ((eqb-eq-false_iff 58 x).0 e) (sym same))
+
+-- No address byte at the front of a literal: it is no literal.
+pub literal_none : (xs : List ℕ) → count is_address_byte xs ≡ 0 → is_literal xs ≡ false
+unfolding is_literal
+literal_none xs c = rw (taken_take is_address_byte xs, c) refl
+
+-- The byte is no `]`: no literal end, and so no port after it.
+pub port93_false : (z : ℕ) (zs : List ℕ) → after [ 93 ] (z ∷ zs) ≡ none → eqb z 93 && is_port_part zs ≡ false
+unfolding after
+port93_false z zs aft = go (eqb 93 z) refl aft
+  where
+    go : (b : Bool) → eqb 93 z ≡ b → cond b (some zs) none ≡ none → eqb z 93 && is_port_part zs ≡ false
+    go true e aft = absurd (cc only aft)
+    go false e aft =
+        rw ((eqb-eq-false_iff z 93).1 (λ same. ((eqb-eq-false_iff 93 z).0 e) (sym same))) refl
+
+-- No `]` after the address bytes: it is no literal.
+pub literal_no_end : (xs : List ℕ) → after [ 93 ] (left is_address_byte xs) ≡ none → is_literal xs ≡ false
+unfolding is_literal
+literal_no_end xs aft = go (taken is_address_byte xs) (left is_address_byte xs) refl refl aft
+  where
+    go : (front rest : List ℕ) → taken is_address_byte xs ≡ front → left is_address_byte xs ≡ rest
+        → after [ 93 ] rest ≡ none
+        → elim front [ [] ↦ false | y ∷ ys ↦ elim rest [ [] ↦ false | z ∷ zs ↦ eqb z 93 && is_port_part zs ] ] ≡ false
+    go [] rest tf lf aft = refl
+    go (y ∷ ys) [] tf lf aft = refl
+    go (y ∷ ys) (z ∷ zs) tf lf aft = port93_false z zs aft
+
+-- `]` read, but what follows it is no port part: it is no literal.
+pub literal_not_port : (xs R : List ℕ) (c : ℕ) → c ≡ count is_address_byte xs → 0 < c
+    → after [ 93 ] (drop c xs) ≡ some R → is_port_part R ≡ false → is_literal xs ≡ false
+unfolding is_literal
+literal_not_port xs R zero e pos aft port = absurd (omega only pos)
+literal_not_port [] R (suc c) e pos aft port = absurd (omega only e)
+literal_not_port (x ∷ xs) R (suc c) e pos aft port =
+    rw (taken_take is_address_byte (x ∷ xs), left_drop is_address_byte (x ∷ xs), sym e, after_sound [ 93 ] (drop c xs) R aft) port
 
 -- The four bytes of a name.
 pub take_four : (T : List ℕ) (s a b c d : ℕ)
@@ -70,3 +143,19 @@ value_plain x xs ne p = go (eqb x 91) refl
 pub value_literal : (xs : List ℕ) → is_literal xs ≡ true → is_host_value (91 ∷ xs) ≡ true
 unfolding is_host_value
 value_literal xs lit = lit
+
+pub value_literal_false : (xs : List ℕ) → is_literal xs ≡ false → is_host_value (91 ∷ xs) ≡ false
+unfolding is_host_value
+value_literal_false xs lit = lit
+
+-- A value that does not start with a bracket: a name, and perhaps a port, exactly.
+pub value_plain_eq : (x : ℕ) (xs : List ℕ) → ¬ (x ≡ 91)
+    → is_port_part (drop (count is_name_byte (x ∷ xs)) (x ∷ xs)) ≡ is_host_value (x ∷ xs)
+unfolding is_host_value
+value_plain_eq x xs ne = go (eqb x 91) refl
+  where
+    go : (b : Bool) → eqb x 91 ≡ b
+        → is_port_part (drop (count is_name_byte (x ∷ xs)) (x ∷ xs))
+          ≡ cond b (is_literal xs) (is_port_part (left is_name_byte (x ∷ xs)))
+    go true e = absurd (ne (grind only (e)))
+    go false e = rw (left_drop is_name_byte (x ∷ xs)) refl

@@ -1,0 +1,103 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The statements of docs/language/unsafe.md that a program can show.
+
+// reference: unsafe.fn
+unsafe fn read_at(p: *const i32, offset: usize) -> i32 {
+    // reference: unsafe.deref
+    *p.add(offset)
+}
+
+unsafe fn bump() -> u32 {
+    // reference: unsafe.static-mut
+    COUNTER += 10;
+    COUNTER
+}
+
+// reference: unsafe.trait
+unsafe trait Zeroable {}
+
+unsafe impl Zeroable for u32 {}
+
+fn zero_of<T: Zeroable + Default>() -> T {
+    T::default()
+}
+
+static mut COUNTER: u32 = 0;
+
+fn main() {
+    // reference: unsafe.raw-create
+    let mut x = 5;
+    let p: *const i32 = &x;
+    let q: *mut i32 = &mut x;
+    let null: *const i32 = std::ptr::null();
+    println!("{} {} {}", p.is_null(), q.is_null(), null.is_null());
+
+    // reference: unsafe.deref
+    unsafe {
+        *q += 1;
+        println!("{} {}", *p, *q);
+    }
+
+    // reference: unsafe.fn
+    let items = [10, 20, 30];
+    let third = unsafe { read_at(items.as_ptr(), 2) };
+    println!("{}", third);
+
+    // reference: unsafe.ptr-ops
+    let mut buf = [0u8; 4];
+    let b = buf.as_mut_ptr();
+    unsafe {
+        b.write(1);
+        b.add(1).write(2);
+        *b.add(3) = 9;
+        println!("{} {}", b.read(), b.add(1).read());
+    }
+    println!("{:?}", buf);
+
+    // reference: unsafe.ptr-eq
+    let a = 1;
+    let r1 = &a as *const i32;
+    let r2 = &a as *const i32;
+    println!("{}", r1 == r2);
+
+    // reference: unsafe.cast
+    let word: u32 = 0x01020304;
+    let bytes = &word as *const u32 as *const u8;
+    let first = unsafe { *bytes };
+    println!("{}", first);
+
+    // reference: unsafe.static-mut
+    unsafe {
+        COUNTER += 1;
+        COUNTER += 2;
+        let seen = COUNTER;
+        println!("{}", seen);
+    }
+    println!("{}", unsafe { bump() });
+
+    // reference: unsafe.trait
+    let z: u32 = zero_of();
+    println!("{}", z);
+
+    // reference: unsafe.from-raw-parts
+    let data = [1u16, 2, 3, 4];
+    let part = unsafe { std::slice::from_raw_parts(data.as_ptr().add(1), 2) };
+    println!("{:?}", part);
+
+    // reference: unsafe.box-raw
+    let boxed = Box::new(41);
+    let raw = Box::into_raw(boxed);
+    let back = unsafe {
+        *raw += 1;
+        Box::from_raw(raw)
+    };
+    println!("{}", back);
+
+    // reference: unsafe.transmute
+    let bits: u32 = unsafe { std::mem::transmute(1.0f32) };
+    println!("{:#x}", bits);
+}

@@ -84,6 +84,29 @@ class Top(unittest.TestCase):
         self.assertIn("a-check: not started inside a git repository", str(stop.exception.code))
 
 
+class CopyAndReplace(unittest.TestCase):
+    def test_replace_once_replaces_a_single_match(self):
+        self.assertEqual(subjects.replace_once("a = 1\n", "a = 1", "a = 2"), "a = 2\n")
+
+    def test_replace_once_refuses_zero_and_two_matches(self):
+        for text, count in (("a = 0\n", 0), ("a = 1\na = 1\n", 2)):
+            with self.subTest(count=count):
+                with self.assertRaises(ValueError) as raised:
+                    subjects.replace_once(text, "a = 1", "a = 2", where="f.rt")
+                self.assertIn(f"occurs {count} times in f.rt", str(raised.exception))
+
+    def test_copy_tree_copies_files_and_skips_ignored_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src", Path(tmp) / "dst"
+            (src / "sub").mkdir(parents=True)
+            (src / "__pycache__").mkdir()
+            (src / "sub" / "a.txt").write_text("ok", encoding="utf-8")
+            (src / "__pycache__" / "a.pyc").write_text("skip", encoding="utf-8")
+            subjects.copy_tree(src, dst, ("__pycache__",))
+            self.assertEqual((dst / "sub" / "a.txt").read_text(encoding="utf-8"), "ok")
+            self.assertFalse((dst / "__pycache__").exists())
+
+
 class Checks(unittest.TestCase):
     """Each check that lists its own subjects, run where there are none. Its `main` is what the workflows run."""
 
@@ -144,7 +167,8 @@ class Checks(unittest.TestCase):
 
     def test_md_links_with_no_document(self):
         with mock.patch.object(md_links, "tracked_markdown", return_value=[]), \
-                mock.patch.object(md_links, "tracked_pages", return_value=[]):
+                mock.patch.object(md_links, "tracked_pages", return_value=[]), \
+                mock.patch.object(md_links, "tracked_files", return_value=set()):
             self.ends("md-links: found 0 tracked .md files", md_links.main, [])
 
     def test_site_assets_with_no_page(self):

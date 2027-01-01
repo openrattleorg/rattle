@@ -59,6 +59,9 @@ jobs:
       stack_controls: ${{ steps.diff.outputs.stack_controls }}
       stack_parts: ${{ steps.diff.outputs.stack_parts }}
       stack_browser: ${{ steps.diff.outputs.stack_browser }}
+      # Which unit tests of the repo checks run, and whose planted bugs (repo_tests.py); "none" for none.
+      repo_tests: ${{ steps.diff.outputs.repo_tests }}
+      repo_controls: ${{ steps.diff.outputs.repo_controls }}
       # The systems that stack/ is built and tested for with Rattle (.github/rattle-compiler.json).
       stack_rattle: ${{ steps.rattle.outputs.stack_rattle }}
     steps:
@@ -109,7 +112,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           everything() {
-            { echo antt=true; echo stack=true; } >> "$GITHUB_OUTPUT"
+            { echo antt=true; echo stack=true; python3 -B .github/scripts/repo_tests.py scope --all; } >> "$GITHUB_OUTPUT"
             python3 -B .github/scripts/stack_scope.py --all < /dev/null >> "$GITHUB_OUTPUT"
             exit 0
           }
@@ -151,7 +154,10 @@ jobs:
           fi
           {
             echo "antt=$(touches '^(antt/|\.github/workflows/antt\.yml$|\.github/scripts/(antt_std_check|first_proof)\.py$)')"
-            echo "stack=$(touches '^(stack/|\.github/workflows/antt\.yml$|\.github/scripts/(stack_(scope|browser)|rattle_compiler)\.py$|\.github/rattle-compiler\.json$|rattle/bazel/harness/)')"
+            echo "stack=$(touches '^(stack/|\.github/workflows/antt\.yml$|\.github/scripts/(stack_(scope|browser)|rattle_compiler|subjects)\.py$|\.github/rattle-compiler\.json$|rattle/bazel/harness/)')"
+            # The unit tests of the repo checks and their planted bugs: only the modules that read one of these
+            # files. All of them ran on every pull request, 13 to 18 minutes before any other job began.
+            printf '%s\n' "$files" | python3 -B .github/scripts/repo_tests.py scope
           } >> "$GITHUB_OUTPUT"
           # shellcheck disable=SC2086 # each word of passed is one green run
           # Only the controls that these files can break: for a pull request its own
@@ -163,8 +169,8 @@ jobs:
         name: The systems that stack/ is built for with Rattle (.github/rattle-compiler.json)
         run: python3 -B .github/scripts/rattle_compiler.py matrix >> "$GITHUB_OUTPUT"
 
-  # The landing gate (devloop --landing, over an hour) is landing.yml: here
-  # it kept main's one run, and the bot's verdict on main, open for hours.
+  # The landing gate (devloop --landing, over an hour) is landing.yml: required
+  # for AnTT code through trusted-base, so it keeps the long job out of this run.
 
   # The macOS build is macos-build.yml, on a timer: here every merge waited
   # for a Mac that GitHub often did not have.
@@ -225,6 +231,9 @@ jobs:
       - name: The tests of cargo rattle
         if: strategy.job-index == 0
         run: python3 -B -m unittest discover -s stack/cargo-rattle/tests
+      - name: The Node.js tests of stack
+        if: strategy.job-index == 0
+        run: node --test "stack/*/test_*.mjs"
       # The pinned one, as in the job stack-rattle. With none the step fails.
       - name: The Rattle compiler that builds the planted bugs
         if: needs.changes.outputs.stack_controls == 'true'
@@ -340,10 +349,20 @@ jobs:
           # that the bot started there has no other word of it.
           case "$REF" in gh-readonly-queue/*) BASE=${REF: -40} ;; esac
           python3 -B .github/scripts/tree_checks.py --all --base "$BASE" --upstream refs/upstream/main
+      # Only the modules that read a file of the change (the job `changes` asks repo_tests.py), side by side.
+      # Without a word of them, every module runs: a scope that got lost never reads as "nothing to test".
       - name: Unit tests for the repo-check scripts
-        run: python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
+        env:
+          MODULES: ${{ needs.changes.outputs.repo_tests }}
+        run: |
+          # shellcheck disable=SC2086 # MODULES is split into words on purpose
+          python3 -B .github/scripts/repo_tests.py run $MODULES
       - name: Each planted CI-automation bug fails exactly its named tests
-        run: python3 -B .github/scripts/ci_controls.py
+        env:
+          MODULES: ${{ needs.changes.outputs.repo_controls }}
+        run: |
+          # shellcheck disable=SC2086 # MODULES is split into words on purpose
+          python3 -B .github/scripts/ci_controls.py $MODULES
 
   # The merge queue ignores the checks of a run that the bot started and takes a
   # commit status with the check's name (merge_queue.py). No code of a pull request
@@ -380,8 +399,8 @@ jobs:
   # job here makes it required without touching the protection settings.
   # Never require the jobs one by one again: a required job that skips itself
   # reads as passed, and one that is renamed stops being required.
-  # The landing gate (landing.yml) reports beside it and cannot block a merge
-  # (#5); the merge bot still merges antt code only after it passed.
+  # The landing gate (landing.yml) blocks every merge of AnTT code through
+  # trusted-base, not through a job of this workflow.
   ci-ok:
     name: ci-ok
     if: always()

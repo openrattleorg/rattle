@@ -269,12 +269,18 @@ impl TlsStream {
 
     /// Reads once from the socket into `unread`. With a `deadline`, waits at most what is left of it.
     fn fill(&mut self, deadline: Option<Instant>) -> io::Result<()> {
-        if let Some(deadline) = deadline {
-            let _ = self.socket.set_read_timeout(Some(time_left(deadline)?));
-        }
+        self.fill_with(deadline, |mut socket, buf| socket.read(buf))
+    }
+
+    /// The loop of `fill` with the read itself given, so that a test can interrupt it.
+    fn fill_with(&mut self, deadline: Option<Instant>, mut read: impl FnMut(&TcpStream, &mut [u8]) -> io::Result<usize>) -> io::Result<()> {
         let mut chunk = [0u8; READ_SIZE];
         loop {
-            match (&*self.socket).read(&mut chunk) {
+            // An interrupted read used part of the handshake budget. Set the remaining time on every attempt.
+            if let Some(deadline) = deadline {
+                let _ = self.socket.set_read_timeout(Some(time_left(deadline)?));
+            }
+            match read(&self.socket, &mut chunk) {
                 Ok(0) => self.eof = true,
                 Ok(n) => self.unread.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,

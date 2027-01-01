@@ -8,8 +8,8 @@ use crate::matcher::{Key, Var};
 use crate::tc::Tc;
 use antt_values::kept::{PREMISES, of_item};
 use antt_values::{
-    Binder, Cx, DefId, Entry, Kind, Lenv, Level, Levels, Machine, Name, Node, Ren, Scope, Set, Tag,
-    Tm, Val, View,
+    Binder, Cx, DefId, Entry, Kind, Lenv, Level, Levels, Machine, Name, Node, Scope, Set, Tag, Tm,
+    Val, View,
 };
 
 /// The head of a lemma, before its levels are chosen.
@@ -93,14 +93,6 @@ fn mentions_its_variable(m: &Machine, pi: Val) -> bool {
         unreachable!("a function type")
     };
     m.terms.rooted(cod) || m.terms.mentions(cod, 0, 1)
-}
-
-/// Whether the codomain at a variable, read back, names it or has no reading.
-fn is_read_with_it(m: &mut Machine, cx: Cx, pi: Val) -> bool {
-    let dom = m.pi_dom(pi);
-    let (inner, x) = m.assume(cx, dom);
-    let rest = m.pi_cod(pi, x);
-    (m.read(&Ren::own(inner), rest)).map_or(true, |it| m.terms.mentions(it, 0, 1))
 }
 
 fn nothing_depends_on_it(m: &mut Machine, cx: Cx, pi: Val) -> bool {
@@ -399,16 +391,6 @@ impl Tc<'_, '_> {
         let bare = settled.iter().all(Option::is_none);
         let kept = bare.then(|| self.kept_premises(lemma)).flatten();
         kept.unwrap_or_else(|| self.premises(self.cx, ty, settled))
-    }
-
-    /// For each argument: it is `asked`, and the rest of the type does not mention it, as written or as read back at a variable.
-    pub fn named_by_nothing_after(&mut self, cx: Cx, ty: Val, asked: &[bool]) -> Vec<bool> {
-        let mut all = Vec::new();
-        each_argument(self.m, (cx, ty), &[], |m, cx, pi| {
-            let asked = asked.get(all.len()).is_some_and(|&it| it);
-            all.push(asked && !(mentions_its_variable(m, pi) && is_read_with_it(m, cx, pi)));
-        });
-        all
     }
 
     /// Whether the text of the codomain names the bound variable, or may (`Terms::rooted`). `pi` is a head form.

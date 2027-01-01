@@ -58,7 +58,10 @@ options:
   -g, --debug-info          make build write tables for addr2line, gdb and perf, which map each
                             function's first instruction to the line of its `fn`, and say which
                             types it takes and gives; the lines inside a function and its variables
-                            have none yet, and no segment loads the tables
+                            have none yet. With no level it uses `--baseline` and says so. The
+                            baseline generator's code gets tables to unwind by; other code gets
+                            none, so with `-O3` or `--fuel` a backtrace may stop early. No segment
+                            loads the tables
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
   --watch                   the same, but each time that one of its files changes
@@ -193,12 +196,13 @@ mir, analysis, bodies, expand, test-list, and object with --baseline or -O3), an
 
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
-                    too. A theorem has the code of each `asm fn` that runs on it, and a verdict
+                    and IFMA too. A theorem has the code of each `asm fn` that runs on it, and a verdict
                     with such code holds only on it
 
 `ulimit -s` sets the size of the main thread's stack, and of each thread that names no size. If it
 exceeds memory and swap, the main thread may use all of those, and the others get --stack-size. If
-Linux refuses a size, all get --stack-size or less. An executable that runs out of stack, even as it
+Linux refuses a size, all get --stack-size or less. On Windows, which has no `ulimit`, all get
+--stack-size, at least 256 KiB, and Windows commits that much memory for each. An executable that runs out of stack, even as it
 starts, or of table space stops with SIGTRAP and no message, unless memory runs out first. If
 `ulimit -v` or `ulimit -d` is less than the table space, Linux kills it with SIGSEGV.";
 
@@ -268,6 +272,8 @@ pub struct Arguments<'a> {
     pub watches: bool,
     /// `-g`: tables for debuggers, of the functions of the crates that build compiles from source.
     pub has_debug_info: bool,
+    /// `-g` with no level chose the baseline generator, whose frames the tables can describe.
+    pub debug_picks_baseline: bool,
     pub is_untracked: bool,
     pub is_sliced: bool,
     pub is_trial: bool,
@@ -336,6 +342,7 @@ impl<'a> Arguments<'a> {
             logic_hashes: None,
             is_incremental: false,
             has_debug_info: false,
+            debug_picks_baseline: false,
             watches: false,
             is_untracked: false,
             is_sliced: false,
@@ -439,6 +446,14 @@ impl<'a> Arguments<'a> {
             ));
         }
         arguments.check_incremental()?;
+        if arguments.has_debug_info
+            && arguments.level.is_none()
+            && arguments.fuel.is_none()
+            && matches!(arguments.step, Step::Build)
+        {
+            arguments.level = Some(Level::Baseline);
+            arguments.debug_picks_baseline = true;
+        }
         arguments.check_debug_info()?;
         arguments.check_level()?;
         if arguments.export_output.is_some() && !matches!(arguments.step, Step::Bodies) {
@@ -797,6 +812,11 @@ impl<'a> Arguments<'a> {
         self.level.unwrap_or(Level::Dev)
     }
 
+    /// Whether `-g` may build code whose frames no unwind table describes.
+    pub fn debugs_without_frames(&self) -> bool {
+        self.has_debug_info && !matches!(self.level(), Level::Baseline)
+    }
+
     /// Whether to tell of each function that a pass gave up on. A default build doesn't, and nor
     /// does the library's, which every user's first build runs.
     pub fn wants_notes(&self) -> bool {
@@ -1103,6 +1123,8 @@ fn parse_folder(word: &str) -> Result<(&str, &str), String> {
     }
 }
 
+/// Reads an `--env` argument as `CRATE/NAME=VALUE`, and returns the crate's name and the
+/// `NAME=VALUE` part of it.
 fn parse_variable(word: &str) -> Result<(&str, &str), String> {
     match word.split_once('/') {
         Some((krate, setting)) if setting.contains('=') => Ok((parse_name(krate)?, setting)),
@@ -1112,6 +1134,8 @@ fn parse_variable(word: &str) -> Result<(&str, &str), String> {
     }
 }
 
+/// Reads the optimization level: `-O3`, which runs every pass, or `--baseline`, which uses only
+/// the baseline generator.
 fn parse_level(word: &str) -> Result<Level, String> {
     match word {
         "-O3" => Ok(Level::O3),
@@ -1122,6 +1146,7 @@ fn parse_level(word: &str) -> Result<Level, String> {
     }
 }
 
+/// Reads `--fuel`: how many times its size a dev build's function may have specialized.
 fn parse_fuel(word: &str) -> Result<u32, String> {
     match word.parse::<u32>() {
         Ok(fuel) => Ok(fuel),
@@ -1129,6 +1154,7 @@ fn parse_fuel(word: &str) -> Result<u32, String> {
     }
 }
 
+/// Reads a count that has to be positive, as `--threads` does.
 fn parse_count(word: &str) -> Result<usize, String> {
     match word.parse::<usize>() {
         Ok(count) if count > 0 => Ok(count),
@@ -1136,6 +1162,7 @@ fn parse_count(word: &str) -> Result<usize, String> {
     }
 }
 
+/// Reads an effort limit, as `--max-type-depth` and the others do, which has to be below 2^32.
 fn parse_limit(word: &str) -> Result<u32, String> {
     match word.parse::<u32>() {
         Ok(limit) => Ok(limit),
@@ -1143,6 +1170,7 @@ fn parse_limit(word: &str) -> Result<u32, String> {
     }
 }
 
+/// Reads an amount, as `--seed` and the effort's maxima do, which has to be below 2^64.
 fn parse_amount(word: &str) -> Result<u64, String> {
     match word.parse::<u64>() {
         Ok(amount) => Ok(amount),
@@ -1150,6 +1178,7 @@ fn parse_amount(word: &str) -> Result<u64, String> {
     }
 }
 
+/// Reads `--stack-size`'s bytes, and refuses one above [`runtime::MAX_STACK_BYTES`].
 fn parse_stack_size(word: &str) -> Result<u64, String> {
     let (size, most) = (parse_size(word)?, runtime::MAX_STACK_BYTES);
     if size > most {
@@ -1174,6 +1203,7 @@ pub(crate) const TARGETS: &[(&str, Platform)] = &[
     ("wasm32-unknown-unknown", Platform::Web),
 ];
 
+/// Reads `--target`'s name, one of [`TARGETS`], as the [`Platform`] it names.
 pub(crate) fn parse_target(word: &str) -> Result<Platform, String> {
     for &(name, platform) in TARGETS {
         if name == word {
@@ -1183,6 +1213,7 @@ pub(crate) fn parse_target(word: &str) -> Result<Platform, String> {
     Err(format!("error: unknown target `{word}`"))
 }
 
+/// Reads a number of bytes, as `--table-space` and `--foreign-stack` do.
 fn parse_size(word: &str) -> Result<u64, String> {
     match word.parse::<u64>() {
         Ok(size) => Ok(size),

@@ -79,10 +79,8 @@ pub struct State {
     pub apart: Set<u32>,
     /// by leaf: the leaf around it; where the body was read, and against what
     read_in: Vec<(u32, Option<(Cx, Goal)>)>,
-    /// by leaf: the levels of its match's variables, each with its column and the path from there
+    /// by leaf: the levels of its match's variables, each with its place in the patterns
     stands: Map<u32, Vec<(u32, PatPlace<K>)>>,
-    /// by leaf under a written motive: the constructor whose fields those columns are
-    case_of: Map<u32, ConId>,
     /// by leaf of a copied clause: what stands at each place that the copies tell apart, over so many entries
     covered: Map<u32, Vec<(Tm, u32, PatPlace<K>)>>,
     /// what a call, a form or a constant became at a leaf
@@ -261,8 +259,7 @@ impl El<'_, '_> {
 
     /// The term with a number for each variable that all readings give it: as it stands (0), with the values of `let`s for their names
     /// (1), or with names for such values (2). A variable that the text does not name goes by its place (`unnamed`: those met so far).
-    /// `stands`: is given what each name and each place has here, in the same numbers; then a place is one in the matched value, also
-    /// under a written motive.
+    /// `stands`: is given what each name and each place has here, in the same numbers.
     fn by_names(
         &mut self,
         (cx, tm): (Cx, Tm),
@@ -299,7 +296,7 @@ impl El<'_, '_> {
         let places = match self.m.moved_off(bare, cx.depth(), &plain) {
             Some(it) if how < 2 && stands.is_none() => return Some(it),
             Some(_) if stands.is_none() => Vec::new(),
-            _ => self.places_of_the_unnamed(cx, unnamed, stands.is_some()),
+            _ => self.places_of_the_unnamed(cx, unnamed),
         };
         let put = |m: &mut Machine, l| match name(l) {
             Some(x) => Some(m.out().var(x)),
@@ -407,20 +404,12 @@ impl El<'_, '_> {
         true
     }
 
-    /// The variables of the matches around, each with the number in `unnamed` of its place in their patterns. `in_the_value`: under a
-    /// written motive that is a place in the matched value, and not the field's column.
-    fn places_of_the_unnamed(
-        &self,
-        cx: Cx,
-        unnamed: &mut Vec<InPatterns>,
-        in_the_value: bool,
-    ) -> Vec<(u32, u32)> {
+    /// The variables of the matches around, each with the number in `unnamed` of its place in their patterns.
+    fn places_of_the_unnamed(&self, cx: Cx, unnamed: &mut Vec<InPatterns>) -> Vec<(u32, u32)> {
         let (state, mut places) = (&self.matches.again, Vec::new());
         for (around, leaf) in self.leaves_around(cx).into_iter().enumerate() {
-            let case_of = state.case_of.get(&leaf).filter(|_| in_the_value);
             for (l, place) in state.stands.get(&leaf).into_iter().flatten() {
-                let place = case_of.map_or_else(|| place.clone(), |&c| place.beneath(c));
-                places.push((*l, number_of(unnamed, around, &place)));
+                places.push((*l, number_of(unnamed, around, place)));
             }
         }
         places
@@ -448,7 +437,7 @@ impl El<'_, '_> {
     }
 
     /// Notes where the variables of a match stand in its patterns at this leaf. `case_of`: under a written motive, the constructor whose
-    /// fields the columns are.
+    /// fields the columns are; there a place is one in the matched value, so fields of two constructors stand at two places.
     pub fn note_the_places(
         &mut self,
         cx: Cx,
@@ -458,9 +447,10 @@ impl El<'_, '_> {
     ) {
         let mut stands = Vec::new();
         let columns = label.columns.iter().enumerate();
-        let mut todo = Vec::<(PatPlace<K>, Slot)>::from_iter(
-            columns.map(|(k, &slot)| (PatPlace::column(k), slot)),
-        );
+        let mut todo = Vec::<(PatPlace<K>, Slot)>::from_iter(columns.map(|(k, &slot)| {
+            let place = PatPlace::column(k);
+            (case_of.map_or(place.clone(), |c| place.beneath(c)), slot)
+        }));
         while let Some((place, slot)) = todo.pop() {
             let row = label.row(slot);
             if let Some(x) = row.own {
@@ -474,10 +464,6 @@ impl El<'_, '_> {
         }
         let leaf = self.ambient(cx).leaf;
         self.matches.again.stands.insert(leaf, stands);
-        self.matches
-            .again
-            .case_of
-            .extend(case_of.map(|c| (leaf, c)));
     }
 
     /// Notes what this copy of a clause has at the places that tell it from the others, over `depth` entries.

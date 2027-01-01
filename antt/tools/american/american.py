@@ -71,6 +71,10 @@ RULES = [
     ("^whilst$", "while"),
     ("^amongst$", "among"),
 ]
+# What each rule looks for, wherever it stands: no word without it is turned.
+MAY_TURN = re.compile(
+    "|".join(british.replace(END, "").strip("^$") for british, _ in RULES)
+)
 RULES = [(re.compile(british), american) for british, american in RULES]
 # What must match something outside: a link, a name of mathlib's or Agda's, a word that a test measures, a quotation.
 STAYS = (
@@ -107,7 +111,14 @@ def word(it):
     )
 
 
+@functools.cache
+def may_turn(letters):
+    return bool(MAY_TURN.search(letters.lower()))
+
+
 def turn(text):
+    if not any(map(may_turn, set(re.findall("[A-Za-z]+", text)))):
+        return text
     return WORD.sub(lambda m: m.group() if m.group(1) else word(m.group()), text)
 
 
@@ -115,11 +126,14 @@ def files(paths):
     for path in paths:
         if not os.path.exists(path):
             sys.exit(f"{path}: no such file or folder")
-        found = (
-            [path]
-            if os.path.isfile(path)
-            else [os.path.join(at, f) for at, _, fs in os.walk(path) for f in fs]
-        )
+        found = [path] if os.path.isfile(path) else []
+        for at, folders, fs in os.walk(path):
+            folders[:] = [
+                f
+                for f in folders
+                if not LEFT.match(os.path.relpath(os.path.join(at, f), ROOT) + "/")
+            ]
+            found += [os.path.join(at, f) for f in fs]
         for it in sorted(found):
             if not LEFT.match(os.path.relpath(it, ROOT)) and os.path.isfile(it):
                 yield it

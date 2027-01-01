@@ -215,6 +215,16 @@ fn refused_sign_in(error: Error) -> Error {
     Error::Server(format!("{} the server refused AUTH", code.unwrap_or("ERR")))
 }
 
+/// What setting a timeout came to. macOS refuses it with `InvalidInput` on a connection that has
+/// ended both ways, as a reset leaves it. A read or a write there returns at once, and only it says
+/// what happened, so the refusal is left out. (`left` never gives the other invalid input, zero.)
+fn unless_ended(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
 /// Waits for a blocking system call, such as address lookup, until the
 /// deadline. If it takes longer, the thread finishes on its own.
 fn connect_before<T: Send + 'static>(
@@ -361,7 +371,7 @@ impl Wire {
             let left = Self::left(deadline)?;
             let slice = &bytes[..bytes.len().min(WRITE_SLICE)];
             let result = match &mut self.transport {
-                Transport::Plain(stream) => stream.set_write_timeout(Some(left)).and_then(|()| stream.write(slice)),
+                Transport::Plain(stream) => unless_ended(stream.set_write_timeout(Some(left))).and_then(|()| stream.write(slice)),
                 #[cfg(unix)]
                 Transport::Unix(stream) => unless_closed(stream.set_write_timeout(Some(left))).and_then(|()| stream.write(slice)),
                 Transport::Tls(stream) => stream.write(slice),
@@ -386,14 +396,15 @@ impl Wire {
 
     /// Reads one whole reply value, stopping at the deadline.
     fn read_value(&mut self, deadline: Instant) -> Result<Value, Error> {
-        let mut chunk = [0u8; 32 * 1024];
         loop {
             if let Some(value) = self.parser.next_value()? {
                 return Ok(value);
             }
+            // Zeroed only when a read is needed: most of a long answer is already decoded from the last one.
+            let mut chunk = [0u8; 32 * 1024];
             let left = Self::left(deadline)?;
             let result = match &mut self.transport {
-                Transport::Plain(stream) => stream.set_read_timeout(Some(left)).and_then(|()| stream.read(&mut chunk)),
+                Transport::Plain(stream) => unless_ended(stream.set_read_timeout(Some(left))).and_then(|()| stream.read(&mut chunk)),
                 #[cfg(unix)]
                 Transport::Unix(stream) => unless_closed(stream.set_read_timeout(Some(left))).and_then(|()| stream.read(&mut chunk)),
                 Transport::Tls(stream) => {

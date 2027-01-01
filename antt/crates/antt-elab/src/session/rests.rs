@@ -119,6 +119,101 @@ pub(super) fn declared_or_rested_on<'m>(
     declared.chain(rests_on.iter().cloned())
 }
 
+/// The modules that the public rows `rows` of a module's table denote, by their whole names, sorted, each once (C104). The rows of a checked file's head and the rows of the scope of a check say the same.
+pub(super) fn whole_modules_of<'r>(
+    rows: impl IntoIterator<Item = &'r crate::elab::around::Row>,
+) -> Vec<String> {
+    let modules = rows.into_iter().filter(|row| row.public);
+    let mut all: Vec<String> = modules
+        .filter_map(|row| match row.whole()? {
+            (whole, true) => Some(whole.to_string()),
+            _ => None,
+        })
+        .collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// The report of the module `name`. A name that is no report's is a block's (`mod X where`), whose items are its module's: the report of the longest name above it.
+fn report_of<'r>(reports: &'r [ModuleReport], name: &str) -> Option<&'r ModuleReport> {
+    let mut name = name;
+    loop {
+        if let Some(found) = reports.iter().rev().find(|m| m.name == name) {
+            return Some(found);
+        }
+        name = name.rsplit_once('.')?.0;
+    }
+}
+
+/// The axioms that a user of the module `module` meets by what it passes on whole (C104): for each module in `passes` that is not below `module`, the axioms that it declares and rests on, and those of the modules that it passes on whole in
+/// turn, public children included. (A module below `module` has a report of its own in the same check, so it is left out here.) A module with no report in `reports` adds nothing, as before.
+/// This is the one place that makes the list; no walk over the kernel's items can see a row that denotes a whole module.
+pub(super) fn what_is_passed_on_whole(
+    reports: &[ModuleReport],
+    module: &str,
+    passes: &[String],
+) -> Vec<RestedOn> {
+    let below = format!("{module}.");
+    let mut work: Vec<&str> = (passes.iter().map(String::as_str))
+        .filter(|it| *it != module && !it.starts_with(&below))
+        .collect();
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::from([module]);
+    let mut all = Vec::new();
+    while let Some(name) = work.pop() {
+        let Some(m) = report_of(reports, name) else {
+            continue;
+        };
+        if m.name == module || !seen.insert(&m.name) {
+            continue;
+        }
+        all.extend(declared_or_rested_on(&m.name, &m.decls, &m.rests_on));
+        work.extend(m.passes_whole.iter().map(String::as_str));
+    }
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// `own`, the list of `module`, with what it passes on whole.
+pub(super) fn with_what_is_passed_on_whole(
+    reports: &[ModuleReport],
+    module: &str,
+    mut own: Vec<RestedOn>,
+    passes: &[String],
+) -> Vec<RestedOn> {
+    own.extend(what_is_passed_on_whole(reports, module, passes));
+    own.sort();
+    own.dedup();
+    own
+}
+
+/// For each report from `from` on: its [`ModuleReport::rests_on`] with what it passes on whole. Run where a report is completed, before the verdict is worked out; it only adds, and
+/// a second run adds nothing.
+pub(super) fn close_over_whole_passes(reports: &mut [ModuleReport], from: usize) {
+    for at in from..reports.len() {
+        if reports[at].passes_whole.is_empty() {
+            continue;
+        }
+        let m = &reports[at];
+        let more = what_is_passed_on_whole(reports, &m.name, &m.passes_whole);
+        if more.is_empty() {
+            continue;
+        }
+        let own = std::mem::take(&mut reports[at].rests_on);
+        reports[at]
+            .rests_on_as_written
+            .get_or_insert_with(|| own.clone());
+        reports[at].rests_on = {
+            let mut all = own;
+            all.extend(more);
+            all.sort();
+            all.dedup();
+            all
+        };
+    }
+}
+
 /// Every axiom that `modules` declare, in their order and in each module's own, whether or not anything rests on it. Given
 /// all the modules that a run reports, it has every axiom that the run's imports reach.
 ///

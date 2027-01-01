@@ -61,3 +61,12 @@ fn a_module_value_that_could_break_out_is_refused() {
     assert_eq!(sheet("m", &[("t", &[("co lor", "red")])]), Err(StyleError::BadProperty("co lor".to_string())));
     assert_eq!(sheet("m", &[]), Ok(String::new()));
 }
+
+#[test]
+fn a_name_that_could_break_out_of_a_selector_is_refused() {
+    for (module, class) in [("m", "a {} body"), ("m", "a,p"), ("m} body {x", "a"), ("m", "a\\"), ("m", "a</style>")] {
+        let got = sheet(module, &[(class, &[("color", "red")])]);
+        assert!(matches!(got, Err(StyleError::BadClass(_))), "{module:?} {class:?}: {got:?}");
+    }
+    assert!(sheet("app::m\u{e9}", &[("gr\u{fc}n", &[("color", "green")])]).is_ok());
+}

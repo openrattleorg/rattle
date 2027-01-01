@@ -78,7 +78,7 @@ loop {
             let Some(part) = part else { break };             // all of `input` is used, and nothing waits
             if let Some(frame) = conn.answer_part(&part) { write(frame) }     // pong, or our close
             match part {
-                Part::Piece(Piece::Binary { data, last }) => { file.write_all(&data)?; if last { keep(file) } }
+                Part::Piece(Piece::Binary { data, last }) => { file, or if the answer can't be written (the peer is gone, say).write_all(&data)?; if last { keep(file) } }
                 Part::Piece(Piece::Text { text, last }) => { /* always valid UTF-8 */ }
                 Part::Cut(_) => discard(file),                // closed inside the message: it never ends
                 Part::Ping(_) | Part::Pong(_) | Part::Close(_) => {}

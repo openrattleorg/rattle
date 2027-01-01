@@ -5,7 +5,7 @@
 //! bits for the code length code. The encoder builds these codes from the
 //! symbol frequencies of the tokens and writes one dynamic block.
 
-use crate::deflate::{bucket, is_match, literal, match_distance, match_len, Bits, Frequencies, NUM_DIST, NUM_LITLEN};
+use crate::deflate::{distance_code, is_match, length_code, literal, match_distance, match_len, Bits, Frequencies, NUM_DIST, NUM_LITLEN};
 use crate::{DIST_BASE, DIST_EXTRA, LENGTH_BASE, LENGTH_EXTRA};
 
 /// The order code length codes are sent in (RFC 1951 section 3.2.7).
@@ -44,35 +44,42 @@ pub(crate) fn huffman_lengths(freq: &[u64], max_len: usize) -> Vec<u8> {
     leaves.sort_by_key(|&i| freq[i]);
 
     // One list per length, lightest first: the symbols, merged with packages
-    // of two neighbours of the list before. `levels` keeps, for each item,
-    // whether it is a symbol.
-    let mut weights: Vec<u64> = leaves.iter().map(|&i| freq[i]).collect();
-    let mut levels: Vec<Vec<bool>> = vec![vec![true; used]];
-    for _ in 1..max_len {
-        let mut packages = weights.chunks_exact(2).map(|pair| pair[0] + pair[1]).peekable();
-        let mut symbols = leaves.iter().map(|&i| freq[i]).peekable();
-        let mut merged = Vec::with_capacity(2 * used);
-        let mut is_symbol = Vec::with_capacity(2 * used);
-        loop {
-            let take_symbol = match (symbols.peek(), packages.peek()) {
-                (Some(symbol), Some(package)) => symbol <= package,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            let next = if take_symbol { symbols.next() } else { packages.next() };
-            merged.extend(next);
-            is_symbol.push(take_symbol);
+    // of two neighbours of the list before. A list has fewer than `width` items,
+    // and `is_symbol` keeps, for each item of each list, whether it is a symbol.
+    // The first list is the symbols alone. Every list is made in the same few
+    // buffers, because this runs three times for each block that is written.
+    let symbol_weights: Vec<u64> = leaves.iter().map(|&i| freq[i]).collect();
+    let width = 2 * used;
+    let mut is_symbol = vec![true; max_len * width];
+    let mut weights = vec![0u64; width];
+    let mut merged = vec![0u64; width];
+    weights[..used].copy_from_slice(&symbol_weights);
+    let mut length = used;
+    for row in is_symbol.chunks_exact_mut(width).skip(1) {
+        let pairs = length / 2;
+        let (mut symbol, mut pair, mut at) = (0, 0, 0);
+        while symbol < used || pair < pairs {
+            let package = if pair < pairs { weights[2 * pair] + weights[2 * pair + 1] } else { u64::MAX };
+            let take_symbol = symbol < used && symbol_weights[symbol] <= package;
+            if take_symbol {
+                merged[at] = symbol_weights[symbol];
+                symbol += 1;
+            } else {
+                merged[at] = package;
+                pair += 1;
+            }
+            row[at] = take_symbol;
+            at += 1;
         }
-        weights = merged;
-        levels.push(is_symbol);
+        std::mem::swap(&mut weights, &mut merged);
+        length = at;
     }
 
     // The first 2n-2 items of the last list are the code. Each time a symbol
     // is taken, as itself or inside a package, its code gets one bit longer.
     let mut take = 2 * used - 2;
-    for is_symbol in levels.iter().rev() {
-        let symbols = is_symbol[..take].iter().filter(|&&it| it).count();
+    for row in is_symbol.chunks_exact(width).rev() {
+        let symbols = row[..take].iter().filter(|&&it| it).count();
         for &symbol in &leaves[..symbols] {
             lengths[symbol] += 1;
         }
@@ -312,11 +319,11 @@ pub(crate) fn dynamic_into(bits: &mut Bits, tokens: &[u32], tables: &Tables, las
         if is_match(token) {
             let len = match_len(token);
             let distance = match_distance(token);
-            let l = bucket(&LENGTH_BASE, len);
+            let l = length_code(len);
             let lit_symbol = 257 + l;
             bits.code(litlen_codes[lit_symbol], tables.litlen[lit_symbol] as u32);
             bits.put((len - LENGTH_BASE[l] as usize) as u32, LENGTH_EXTRA[l] as u32);
-            let d = bucket(&DIST_BASE, distance);
+            let d = distance_code(distance);
             bits.code(dist_codes[d], tables.dist[d] as u32);
             bits.put((distance - DIST_BASE[d] as usize) as u32, DIST_EXTRA[d] as u32);
         } else {

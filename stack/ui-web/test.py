@@ -1,18 +1,24 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Run the Wasm counter in Chrome and check the total gzip size."""
+"""Check browser rendering and the Wasm size, or compare native layout with Chrome."""
 
 import base64
 import gzip
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from build import HERE, build, counter
+from chrome import Chrome, browser as chrome_browser
+from programs import build as build_programs
 
 LIMIT = 50_000
+BOX_CHROME = "159.0.8154.112"
+BOX_BOUND = 1 / 64
 
 
 def browser():
@@ -189,7 +195,73 @@ try {{
     print("counter, forms, patches, SVG, SVG integration points, nested dispatch, hydration, text boundaries, early edits, custom elements, scripts, replaced snippets, console logs, JavaScript interop, every standard event, touch gestures, notifications, geolocation, the browser's languages, the window's size and preferences, timers and waiting handlers passed")
 
 
+def compare_native_boxes(chrome, css, html, rows, width):
+    """Compare every content and border edge against Chrome in CSS pixels."""
+    chrome.page("Emulation.setDeviceMetricsOverride", {
+        "width": width, "height": 600, "deviceScaleFactor": 1, "mobile": False,
+    })
+    frame = chrome.page("Page.getFrameTree")["frameTree"]["frame"]["id"]
+    chrome.page("Page.setDocumentContent", {
+        "frameId": frame,
+        "html": '<!doctype html><head><style>body{margin:0;overflow:hidden}</style><style>'
+        + css + '</style></head><body>' + html + "</body>",
+    })
+    visible = chrome.evaluate("[...document.body.querySelectorAll('*')].filter(n => n.getClientRects().length).length")
+    if visible != len(rows):
+        raise SystemExit(f"Chrome returned {visible} boxes, Rattle returned {len(rows)}")
+    worst = 0
+    for row in rows:
+        name, border, content = row.split("\t")
+        expression = f"document.getElementById({json.dumps(name)})"
+        remote = chrome.page("Runtime.evaluate", {"expression": expression})["result"]["objectId"]
+        model = chrome.page("DOM.getBoxModel", {"objectId": remote})["model"]
+        for key, units in (("border", border), ("content", content)):
+            quad = model[key]
+            measured = [quad[0], quad[1], quad[4], quad[5]]
+            error = max(abs(edge - native / 64) for edge, native in zip(measured, json.loads(units), strict=True))
+            if error > BOX_BOUND:
+                raise SystemExit(f"{name} {key}: Chrome {measured}, native {units} units, error {error:g} CSS px")
+            worst = max(worst, error)
+    print(f"{len(rows)} boxes, maximum edge difference {worst:g} CSS px (bound {BOX_BOUND:g})")
+
+
+def run_native_boxes(directory):
+    """Build the native layout fixture and compare it with pinned Chrome."""
+    version = subprocess.check_output([chrome_browser(), "--version"], text=True)
+    if BOX_CHROME not in version:
+        raise SystemExit(f"Expected Chrome {BOX_CHROME}, found {version.strip()}")
+    tests = HERE.parent / "ui-native/tests"
+    programs = build_programs(directory / "out", ["ui", "ui-native", "ui-primitives"], {
+        "boxes": tests / "boxes.rt",
+        "corpus": tests / "corpus.rt",
+    })
+    subprocess.run([programs["corpus"]], check=True)
+    chrome = Chrome(directory / "profile")
+    try:
+        cases = [(400, []), (768, ["sheet"]), (400, ["tiny"]), (400, ["large"]),
+                 (400, ["media-precision"]), (400, ["percent-rounding"]), (400, ["em-rounding"]),
+                 (400, ["s-flag"]), (400, ["attribute-replacement"])]
+        cases.extend((400, [mode]) for mode in (
+            "sheet-semicolon", "sheet-block-tokens", "sheet-quotes", "sheet-comment",
+            "sheet-unclosed-comment", "sheet-comment-after-escape", "sheet-escaped-property",
+            "sheet-html-comment", "sheet-comment-token-selector", "sheet-unclosed",
+            "sheet-important", "sheet-after-broken-rule", "sheet-nested-media",
+            "sheet-unclosed-media", "sheet-at-rule-in-style",
+            "sheet-long-fraction", "font-default-small", "font-default-code", "font-author-size",
+        ))
+        for width, args in cases:
+            output = subprocess.check_output([programs["boxes"], *args], text=True, encoding="utf-8")
+            page, rows = output.split("\n\x1e\n", 1)
+            css, html = page.split("\n", 1)
+            compare_native_boxes(chrome, css, html, rows.splitlines(), width)
+    finally:
+        chrome.close()
+
+
 if __name__ == "__main__":
     # Chrome's children may still write to its profile for a moment after it was killed.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
-        run(Path(work))
+        if sys.argv[1:] == ["--native-boxes"]:
+            run_native_boxes(Path(work))
+        else:
+            run(Path(work))

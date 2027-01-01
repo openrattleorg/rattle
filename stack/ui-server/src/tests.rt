@@ -135,6 +135,7 @@ fn an_unknown_path_is_404_with_the_not_found_page() {
         let (status, post) = get(base, "GET", "/post/7");
         assert_eq!(status, 200);
         assert!(post.ends_with("<body><div><main><h1>Page</h1><p>Post(7)</p></main></div></body></html>"), "{post}");
+        assert_eq!(get(base, "GET", "/post/7/"), (200, post));
     });
 }
 

@@ -17,7 +17,7 @@
 #            key, installs and runs hello world. Both jobs can only read.
 #   macos    runs AnTT's release checks on a Mac.
 #   outside  compares this compiler with an earlier one on public projects.
-#   sign     waits for all four checks and the owner's approval, then downloads the same upload
+#   sign     waits for all four checks and a reviewer's approval, then downloads the same upload
 #            by ID. It checks the tested archive's hash, the compiler
 #            against the original build and cargo-rattle against the tag.
 #            It signs SHA256SUMS, installs the signed files with the tag's
@@ -27,7 +27,7 @@
 # What the owner sets up once, in this order (tools/install/README.md, "Making
 # a release", names each setting):
 #   - the environment `release`, which MUST be limited to tags v* and MUST
-#     require the owner's approval before it holds the secret;
+#     require a reviewer's approval before it holds the secret;
 #   - an ed25519 key with no passphrase, which this workflow could not type,
 #     made in a folder outside any checkout:
 #     `ssh-keygen -t ed25519 -N "" -C openrattle-release -f release`;
@@ -45,7 +45,7 @@
 # it. GitHub applies the environment's limits before a job that names it
 # starts, and no workflow file can change them. The tag limit refuses every
 # such job on a branch. On a tag it refuses nothing, and a tag v* can sit on
-# any commit, so the approval decides each run: the owner approves only after
+# any commit, so the approval decides each run: a reviewer approves only after
 # seeing that the run is on the tag they pushed and at the commit they tagged,
 # and that package, trial, macos and outside passed. Approval comes before the first
 # step of the sign job. A secret stored before both limits are set can be
@@ -485,6 +485,8 @@ jobs:
             echo
             echo "The compiler was bootstrapped from source by bootstrap.yml and is unverified: tools/install/README.md says what that means."
             echo
+            echo 'Versions below 1.0 make no compatibility promise: any release may change things.'
+            echo
             echo '```'
             echo "$version"
             cat "$release/SHA256SUMS"
@@ -495,10 +497,12 @@ jobs:
           # is the one install.sh takes when no --version is given.
           kind=()
           case $TAG in *-*) kind=(--prerelease) ;; esac
-          # --repo, so that gh asks no git in the folder it runs in. --target,
-          # so that a tag deleted before the draft is published comes back at
-          # this commit: with no target GitHub makes it at the tip of main.
-          gh release create "$TAG" --repo "$GH_REPO" --draft --verify-tag --target "$GITHUB_SHA" "${kind[@]}" \
+          # --repo, so that gh asks no git in the folder it runs in. No
+          # --target: GitHub refuses this job's token a release whose target
+          # commit has other workflow files than main, and main moves while
+          # the run waits for its approval (31 Dec 2026, HTTP 403 after the
+          # signing). The tag is there, so a target would say nothing anyway.
+          gh release create "$TAG" --repo "$GH_REPO" --draft --verify-tag "${kind[@]}" \
             --title "Rattle $TAG" --notes-file "$RUNNER_TEMP/notes.md" \
             "$release/rattle-x86_64-linux.tar.gz" "$release/SHA256SUMS" "$release/SHA256SUMS.sig"
           echo "Drafted $TAG; publishing it is the owner's decision." >> "$GITHUB_STEP_SUMMARY"

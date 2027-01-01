@@ -17,8 +17,7 @@
 # back to back and quote ranges; peak RSS barely moves.
 #
 # To compare a change: build base and change into two binaries (separate CARGO_TARGET_DIRs,
-# same flags — the repo's .cargo/config.toml sets -Ctarget-cpu for x86-64, so build both from
-# inside the checkout) and run this on each. Paths must not contain spaces or quotes. If the base
+# same flags) and run this on each. Paths must not contain spaces or quotes. If the base
 # tree comes from `git archive`, touch its sources before building into a target directory that
 # has built anything before: archive stamps every file with the commit time, and cargo then takes
 # an older build for fresh — the "base" binary silently stays whatever was built there last.

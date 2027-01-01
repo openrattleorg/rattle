@@ -1,0 +1,963 @@
+//! The properties the module docs claim: the pure parts on values, and the whole tool over
+//! real loopback sockets against `server` and against hand-written peers that close, say
+//! nothing, answer garbage or reset.
+
+use crate::args::{parse, parse_duration, parse_size};
+use crate::exchange::{classify, classify_io, unless_ended, Failure, Within};
+use crate::histogram::{bucket, Histogram};
+use crate::report::Report;
+use crate::run::{run, start, Config, Schedule};
+use crate::soak::{judge, parse_vm_rss, soak, Bounds, Meter, Point, ProcessMeter, Sample};
+use crate::spec::{check_target, is_private, Spec};
+use client::Error;
+use http::response::Response as Served;
+use http::router::Router;
+use server::{Call, Handler, Server, Stopper};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const MS: Duration = Duration::from_millis(1);
+
+// ---- the histogram ----
+
+#[test]
+fn a_known_set_of_latencies_has_the_right_percentiles() {
+    let mut h = Histogram::new();
+    for v in 1..=1000 {
+        h.record(v);
+    }
+    assert_eq!((h.count(), h.min(), h.max()), (1000, 1, 1000));
+    assert_eq!(h.mean(), 500.5);
+    // The rank of 99.9 of 1000 values is the 999th, however the float rounds.
+    let at = |p| h.value_at_percentile(p);
+    assert_eq!((at(0.0), at(50.0), at(90.0), at(99.0), at(99.9), at(100.0)), (1, 500, 900, 990, 999, 1000));
+    // A tail: 99% are 1000, 1% are 2000.
+    let mut t = Histogram::new();
+    for _ in 0..990 {
+        t.record(1000);
+    }
+    for _ in 0..10 {
+        t.record(2000);
+    }
+    assert_eq!((t.value_at_percentile(50.0), t.value_at_percentile(99.0)), (1000, 1000));
+    assert_eq!((t.value_at_percentile(99.1), t.value_at_percentile(100.0)), (2000, 2000));
+    // Whole ranks pick their own value and not the next.
+    let mut ten = Histogram::new();
+    for v in 1..=10 {
+        ten.record(v);
+    }
+    assert_eq!((ten.value_at_percentile(50.0), ten.value_at_percentile(90.0), ten.value_at_percentile(91.0)), (5, 9, 10));
+}
+
+#[test]
+fn a_percentile_of_large_values_is_within_a_tenth_of_a_percent_and_never_past_the_max() {
+    for value in [2048u64, 2049, 4095, 4096, 99_999, 1_000_000, 123_456_789, 10_000_000_000, 1 << 50, u64::MAX / 2] {
+        let (index, low, high) = bucket(value);
+        assert!(low <= value && value <= high, "{value} is in [{low}, {high}]");
+        assert!((high - low) as f64 / low as f64 <= 1.0 / 1024.0, "the bucket of {value} is too wide");
+        // The buckets touch: the value after this one's top is in the next bucket.
+        assert_eq!(bucket(high + 1).0, index + 1, "after the bucket of {value}");
+        // Two of them and a larger one: the median is this value's bucket top, not more than 0.1% over.
+        let mut h = Histogram::new();
+        h.record(value);
+        h.record(value);
+        h.record(u64::MAX);
+        let p50 = h.value_at_percentile(50.0);
+        assert!(p50 >= value && (p50 - value) as f64 / value as f64 <= 0.001, "{value} gave {p50}");
+        // One value alone: every percentile is that value, because the answer never passes the max.
+        let mut one = Histogram::new();
+        one.record(value);
+        assert_eq!((one.value_at_percentile(50.0), one.value_at_percentile(100.0)), (value, value));
+    }
+    // The values under 2048 have a bucket each, so are exact.
+    for value in [0, 1, 1000, 2047] {
+        assert_eq!(bucket(value).1, bucket(value).2);
+    }
+}
+
+#[test]
+fn merging_histograms_gives_the_histogram_of_all_the_values() {
+    let (mut a, mut b, mut both) = (Histogram::new(), Histogram::new(), Histogram::new());
+    for v in [5u64, 70_000, 9] {
+        a.record(v);
+        both.record(v);
+    }
+    for v in [3u64, 2_000_000_000] {
+        b.record(v);
+        both.record(v);
+    }
+    a.merge(&b);
+    a.merge(&Histogram::new());
+    assert_eq!((a.count(), a.min(), a.max(), a.mean()), (both.count(), both.min(), both.max(), both.mean()));
+    for p in [0.0, 20.0, 50.0, 80.0, 99.9, 100.0] {
+        assert_eq!(a.value_at_percentile(p), both.value_at_percentile(p), "p{p}");
+    }
+    let mut empty = Histogram::new();
+    assert_eq!((empty.count(), empty.min(), empty.max(), empty.mean(), empty.value_at_percentile(99.0)), (0, 0, 0, 0.0, 0));
+    empty.merge(&b);
+    assert_eq!((empty.min(), empty.max()), (3, 2_000_000_000));
+}
+
+// ---- the request ----
+
+fn spec(method: &str, url: &str) -> Spec {
+    Spec::new(method, url).unwrap()
+}
+
+#[test]
+fn a_request_is_written_as_the_rfcs_say() {
+    let get = spec("GET", "http://127.0.0.1:8080/health?x=1").header("Accept", "*/*").unwrap();
+    assert_eq!(get.to_bytes(true), b"GET /health?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAccept: */*\r\n\r\n");
+    // No `Connection` field says keep the connection; a new one for each request says close.
+    assert_eq!(get.to_bytes(false), b"GET /health?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+    let post = spec("POST", "http://h/n").body(b"abc".to_vec());
+    assert_eq!(post.to_bytes(true), b"POST /n HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc");
+    // POST and PUT say so even with no body (RFC 9110 section 8.6); GET does not.
+    assert_eq!(spec("POST", "http://h/").to_bytes(true), b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(spec("PUT", "http://h/").to_bytes(true), b"PUT / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(spec("GET", "http://h/").to_bytes(true), b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+}
+
+#[test]
+fn nothing_the_caller_gives_can_split_or_add_a_request() {
+    assert!(Spec::new("GET /x HTTP/1.1\r\nHost: evil\r\n\r\nGET", "http://h/").is_err());
+    assert!(Spec::new("", "http://h/").is_err());
+    assert!(Spec::new("CONNECT", "http://h/").is_err());
+    assert!(Spec::new("GET", "https://h/").is_err());
+    // The URL can be changed after `new`: what is written still can't end a line.
+    let mut changed = spec("GET", "http://h/");
+    changed.url.target = "/a HTTP/1.1\r\nX: 1\r\n\r\nGET /b".to_string();
+    changed.url.host = "h\r\nX: 2".to_string();
+    assert_eq!(
+        String::from_utf8(changed.to_bytes(true)).unwrap(),
+        "GET /a%20HTTP/1.1%0D%0AX:%201%0D%0A%0D%0AGET%20/b HTTP/1.1\r\nHost: [h%0D%0AX:%202]\r\n\r\n"
+    );
+    let s = spec("GET", "http://h/");
+    for name in ["Host", "host", "Content-Length", "TRANSFER-ENCODING", "Connection", "", "A B", "A:B", "A\r\nB"] {
+        assert!(s.clone().header(name, "x").is_err(), "{name:?}");
+    }
+    for value in ["a\r\nB: c", "a\nb", "a\0b", "a\x7fb"] {
+        assert!(s.clone().header("X", value).is_err(), "{value:?}");
+    }
+    assert!(s.clone().header("X", "a\tb").is_ok());
+}
+
+#[test]
+fn only_the_methods_that_may_be_repeated_are_idempotent() {
+    for m in ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"] {
+        assert!(spec(m, "http://h/").is_idempotent(), "{m}");
+    }
+    for m in ["POST", "PATCH", "LOCK"] {
+        assert!(!spec(m, "http://h/").is_idempotent(), "{m}");
+    }
+}
+
+fn ip(text: &str) -> IpAddr {
+    text.parse().unwrap()
+}
+
+#[test]
+fn a_load_is_aimed_at_this_machine_or_a_private_network_unless_the_caller_says_so() {
+    for private in [
+        "127.0.0.1", "127.9.9.9", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "::1", "fc00::1",
+        "fdff::1", "fe80::1", "febf::1", "::ffff:10.1.2.3", "::ffff:127.0.0.1",
+    ] {
+        assert!(is_private(ip(private)), "{private}");
+    }
+    for public in [
+        "8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "11.0.0.1", "100.64.0.1", "2001:db8::1", "fe00::1", "fec0::1", "::ffff:8.8.8.8", "fb00::1",
+    ] {
+        assert!(!is_private(ip(public)), "{public}");
+    }
+    let at = |text: &str| SocketAddr::new(ip(text), 80);
+    assert!(check_target(&[at("127.0.0.1"), at("::1")], false).is_ok());
+    assert!(check_target(&[at("127.0.0.1"), at("8.8.8.8")], false).is_err(), "one public address is enough to refuse");
+    assert!(check_target(&[at("8.8.8.8")], true).is_ok());
+    assert!(check_target(&[], true).is_err());
+}
+
+// ---- the schedule ----
+
+fn sched(rate: Option<u64>, duration: Option<Duration>, requests: Option<u64>) -> Schedule {
+    Schedule { rate, duration, requests }
+}
+
+#[test]
+fn at_a_rate_the_requests_are_due_at_fixed_times_with_no_drift() {
+    let s = sched(Some(3), Some(Duration::from_secs(10_000_000_000)), None);
+    for i in [1u64, 1000, 10_000_000, 3_000_000_000] {
+        assert_eq!(s.due(3 * i, Duration::ZERO), Some(Duration::from_secs(i)), "request {}", 3 * i);
+    }
+    // The time now does not matter at a rate.
+    assert_eq!(s.due(1, Duration::from_secs(99)), s.due(1, Duration::ZERO));
+    // Rate times duration, rounded up: 200/s for 1 s is 200; 3/s for 1.5 s is 5 (0, 1/3, 2/3, 1, 4/3).
+    let count = |s: Schedule| (0..).take_while(|&i| s.due(i, Duration::ZERO).is_some()).count();
+    assert_eq!(count(sched(Some(200), Some(Duration::from_secs(1)), None)), 200);
+    assert_eq!(count(sched(Some(3), Some(Duration::from_millis(1500)), None)), 5);
+    // Whichever limit comes first.
+    assert_eq!(count(sched(Some(200), Some(Duration::from_secs(1)), Some(7))), 7);
+    assert_eq!(count(sched(Some(1), Some(Duration::from_secs(100)), Some(500))), 100);
+}
+
+#[test]
+fn without_a_rate_a_request_is_due_when_it_is_asked_for() {
+    let s = sched(None, Some(Duration::from_secs(2)), None);
+    assert_eq!(s.due(0, Duration::from_millis(5)), Some(Duration::from_millis(5)));
+    assert_eq!(s.due(1_000_000, Duration::from_millis(1999)), Some(Duration::from_millis(1999)));
+    assert_eq!(s.due(0, Duration::from_secs(2)), None);
+    let n = sched(None, None, Some(3));
+    assert_eq!((n.due(2, Duration::ZERO).is_some(), n.due(3, Duration::ZERO)), (true, None));
+}
+
+#[test]
+fn a_config_that_would_never_end_or_send_nothing_is_refused() {
+    let address: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let config = |connections, schedule, timeout| Config {
+        spec: spec("GET", "http://127.0.0.1:9/"),
+        addresses: vec![address],
+        connections,
+        keep_alive: true,
+        schedule,
+        timeout,
+    };
+    let ok = sched(None, None, Some(1));
+    assert!(config(1, ok, MS).check().is_ok());
+    assert!(config(0, ok, MS).check().is_err());
+    assert!(config(1, sched(None, None, None), MS).check().is_err());
+    assert!(config(1, sched(Some(0), None, Some(1)), MS).check().is_err());
+    assert!(config(1, sched(None, Some(Duration::ZERO), None), MS).check().is_err());
+    assert!(config(1, sched(None, None, Some(0)), MS).check().is_err());
+    assert!(config(1, ok, Duration::ZERO).check().is_err());
+}
+
+// ---- failures ----
+
+#[test]
+fn each_failure_has_its_kind() {
+    use io::ErrorKind as K;
+    let table = [
+        (K::ConnectionRefused, Failure::Refused),
+        (K::TimedOut, Failure::Timeout),
+        (K::WouldBlock, Failure::Timeout),
+        (K::ConnectionReset, Failure::Reset),
+        (K::ConnectionAborted, Failure::Reset),
+        (K::BrokenPipe, Failure::Reset),
+        (K::UnexpectedEof, Failure::Closed),
+        (K::PermissionDenied, Failure::Other),
+    ];
+    for (kind, failure) in table {
+        assert_eq!(classify_io(kind), failure, "{kind:?}");
+    }
+    assert_eq!(classify(Error::Timeout, true), Failure::Timeout);
+    assert_eq!(classify(Error::Connect(K::ConnectionRefused), false), Failure::Refused);
+    assert_eq!(classify(Error::Io(K::ConnectionReset), true), Failure::Reset);
+    // An answer cut short is `Malformed`; if no byte of it came, the server just closed.
+    assert_eq!(classify(Error::Malformed("x"), false), Failure::Closed);
+    assert_eq!(classify(Error::Malformed("x"), true), Failure::Malformed);
+    assert_eq!(classify(Error::TooLarge("x"), true), Failure::TooLarge);
+    let mut names: Vec<_> = Failure::ALL.iter().map(|f| f.name()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), Failure::ALL.len(), "each kind has a name of its own");
+}
+
+// ---- peers ----
+
+/// An in-process `server` with a few routes. `stall` is how long the first `GET /ok` takes.
+struct Live {
+    address: SocketAddr,
+    hits: Arc<AtomicU64>,
+    posted: Arc<AtomicU64>,
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    stopper: Stopper,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stopper.stop(Duration::from_millis(200));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn live(stall: Duration) -> Live {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (hits, posted, arrivals) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(Vec::new())));
+    let (h, a) = (Arc::clone(&hits), Arc::clone(&arrivals));
+    let p = Arc::clone(&posted);
+    let router = Router::new()
+        .route("GET", "/ok", Box::new(move |_: &Call| {
+            a.lock().unwrap().push(Instant::now());
+            if h.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(stall);
+            }
+            Served::text(200, "hello")
+        }) as Handler)
+        .route("GET", "/boom", Box::new(|_: &Call| Served::text(503, "no")) as Handler)
+        .route("POST", "/in", Box::new(move |call: &Call| {
+            p.fetch_add(call.body.len() as u64, Ordering::SeqCst);
+            Served::text(200, "ok")
+        }) as Handler);
+    let server = Server::new(listener).unwrap();
+    let stopper = server.stopper();
+    let thread = std::thread::spawn(move || drop(server.serve(router)));
+    Live { address, hits, posted, arrivals, stopper, thread: Some(thread) }
+}
+
+/// Serves each connection with `behave`, in a thread of its own. Lives until the process ends.
+fn peer(behave: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let behave = Arc::new(behave);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let behave = Arc::clone(&behave);
+            std::thread::spawn(move || behave(stream));
+        }
+    });
+    address
+}
+
+/// Reads one request, head and body.
+fn read_request(stream: &mut TcpStream) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+    let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    while buf.len() < end + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+fn config(address: SocketAddr, method: &str, path: &str, connections: usize, schedule: Schedule) -> Config {
+    Config {
+        spec: spec(method, &format!("http://{address}{path}")),
+        addresses: vec![address],
+        connections,
+        keep_alive: true,
+        schedule,
+        timeout: Duration::from_secs(5),
+    }
+}
+
+fn requests(n: u64) -> Schedule {
+    sched(None, None, Some(n))
+}
+
+// ---- the load against the server of the stack ----
+
+#[test]
+fn the_counts_add_up_and_a_kept_connection_is_used_again() {
+    let server = live(Duration::ZERO);
+    let report = run(config(server.address, "GET", "/ok", 4, requests(40))).unwrap();
+    assert_eq!((report.sent, report.answered, report.failed()), (40, 40, 0));
+    assert_eq!(server.hits.load(Ordering::SeqCst), 40, "the server saw each request once");
+    assert_eq!(report.statuses.iter().map(|(s, n)| (*s, *n)).collect::<Vec<_>>(), vec![(200, 40)]);
+    assert_eq!(report.latency.count(), 40);
+    assert_eq!(report.service.count(), 40);
+    assert_eq!(report.bytes, 40 * 5);
+    assert!(report.connects >= 1 && report.connects <= 4, "{} connections for 4 workers", report.connects);
+    assert_eq!(report.retries, 0);
+    assert!(report.elapsed > Duration::ZERO && report.rate() > 0.0);
+    assert!(report.latency.max() >= report.latency.value_at_percentile(50.0));
+}
+
+#[test]
+fn a_new_connection_for_each_request_when_asked() {
+    let server = live(Duration::ZERO);
+    let mut c = config(server.address, "GET", "/ok", 3, requests(30));
+    c.keep_alive = false;
+    let report = run(c).unwrap();
+    assert_eq!((report.sent, report.answered), (30, 30));
+    assert_eq!(report.connects, 30);
+}
+
+#[test]
+fn a_body_arrives_whole_and_each_status_is_counted() {
+    let server = live(Duration::ZERO);
+    let body = vec![b'x'; 5000];
+    let mut c = config(server.address, "POST", "/in", 2, requests(10));
+    c.spec = c.spec.body(body);
+    let report = run(c).unwrap();
+    assert_eq!((report.answered, report.failed()), (10, 0));
+    assert_eq!(server.posted.load(Ordering::SeqCst), 50_000);
+    // A 404 and a 503 are answers, counted by status; a soak counts the 503 as a failure.
+    let missing = run(config(server.address, "GET", "/nothing", 1, requests(3))).unwrap();
+    assert_eq!(missing.statuses.get(&404), Some(&3));
+    let boom = run(config(server.address, "GET", "/boom", 1, requests(4))).unwrap();
+    assert_eq!((boom.statuses.get(&503), boom.answered, boom.failed(), boom.server_errors()), (Some(&4), 4, 0, 4));
+}
+
+#[test]
+fn a_run_ends_at_its_duration_in_a_closed_loop() {
+    let server = live(Duration::ZERO);
+    let started = Instant::now();
+    let report = run(config(server.address, "GET", "/ok", 2, sched(None, Some(300 * MS), None))).unwrap();
+    assert!(started.elapsed() >= 300 * MS && started.elapsed() < Duration::from_secs(5));
+    assert!(report.answered > 10, "a closed loop sends as fast as it is answered: {}", report.answered);
+    assert_eq!(report.sent, report.answered);
+    assert_eq!(server.hits.load(Ordering::SeqCst), report.sent);
+}
+
+#[test]
+fn at_a_fixed_rate_the_requests_are_sent_at_that_rate() {
+    let server = live(Duration::ZERO);
+    let report = run(config(server.address, "GET", "/ok", 4, sched(Some(100), Some(Duration::from_secs(1)), None))).unwrap();
+    assert_eq!((report.sent, report.answered), (100, 100));
+    assert_eq!(server.hits.load(Ordering::SeqCst), 100);
+    assert!(report.elapsed >= Duration::from_millis(950), "a second of sending took {:?}", report.elapsed);
+    // They came spread over the second and not in one burst. A busy machine sends some of them late.
+    let arrivals = server.arrivals.lock().unwrap();
+    let first = arrivals[0];
+    let early = arrivals.iter().filter(|t| t.duration_since(first) < Duration::from_millis(500)).count();
+    assert!((10..=90).contains(&early), "{early} of 100 arrived in the first half second");
+}
+
+#[test]
+fn a_slow_answer_shows_in_the_latency_of_the_requests_due_behind_it() {
+    // One connection, 100 requests due 10 ms apart, and the first answer takes 600 ms. The 59
+    // requests due in that time are late by what they waited. A closed loop would send them one
+    // after the other when the answer came, time each from its own sending, and call the server
+    // fast: this is coordinated omission.
+    let server = live(600 * MS);
+    let report = run(config(server.address, "GET", "/ok", 1, sched(Some(100), Some(Duration::from_secs(1)), None))).unwrap();
+    assert_eq!((report.sent, report.answered), (100, 100));
+    let late = report.latency.value_at_percentile(75.0);
+    assert!(late >= 200_000_000, "p75 of the latency from when each was due is only {late} ns");
+    assert!(report.latency.max() >= 590_000_000);
+    // The time from sending is short for all but the first.
+    let service = report.service.value_at_percentile(99.0);
+    assert!(service < 100_000_000, "p99 of the service time is {service} ns");
+    assert!(report.service.max() >= 590_000_000);
+}
+
+#[test]
+fn stopping_a_run_ends_it_before_its_requests_are_sent() {
+    let server = live(Duration::ZERO);
+    let running = start(config(server.address, "GET", "/ok", 2, sched(Some(10), Some(Duration::from_secs(60)), None))).unwrap();
+    std::thread::sleep(250 * MS);
+    running.stop();
+    let report = running.finish();
+    assert!(report.sent >= 1 && report.sent < 20, "{}", report.sent);
+}
+
+#[test]
+fn a_worker_that_panics_ends_the_run_and_is_counted() {
+    // A deadline further away than any clock can hold overflows, so each worker panics before
+    // it sends anything: the run must end, and each lost request must be counted as failed in
+    // the report too, and not only in the counters a soak run reads while it waits.
+    let server = live(Duration::ZERO);
+    let mut c = config(server.address, "GET", "/ok", 2, requests(4));
+    c.timeout = Duration::MAX;
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let running = start(c).unwrap();
+    let began = Instant::now();
+    while !running.is_finished() && began.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(MS);
+    }
+    std::panic::set_hook(hook);
+    assert!(running.is_finished(), "a worker that panicked left the run waiting");
+    assert_eq!(running.failed(), 2, "each worker that panicked is one failed request");
+    let report = running.finish();
+    assert_eq!(report.failed(), 2, "the report dropped what the panic took: {:?}", report.failures);
+    assert_eq!((report.sent, report.answered), (2, 0), "each panicking worker started one request and answered none");
+    assert_eq!(report.failures.get(&Failure::Other), Some(&2), "a lost request is counted: {:?}", report.failures);
+    assert_eq!(report.latency.count(), 0, "a lost request has no latency");
+}
+
+// ---- the failures, each from a server that behaves that way ----
+
+fn failing(address: SocketAddr, n: u64, timeout: Duration) -> Report {
+    let mut c = config(address, "GET", "/ok", 2, requests(n));
+    c.timeout = timeout;
+    run(c).unwrap()
+}
+
+fn only(report: &Report, failure: Failure, n: u64) {
+    assert_eq!((report.sent, report.answered, report.statuses.len()), (n, 0, 0), "{report:?}");
+    assert_eq!(report.failures.iter().map(|(f, n)| (*f, *n)).collect::<Vec<_>>(), vec![(failure, n)]);
+    assert_eq!(report.latency.count(), 0, "a failure has no latency");
+}
+
+#[test]
+fn a_server_that_closes_without_an_answer_is_counted_as_closed() {
+    let address = peer(|mut s| read_request(&mut s));
+    only(&failing(address, 6, Duration::from_secs(5)), Failure::Closed, 6);
+}
+
+#[test]
+fn a_server_that_never_answers_is_a_timeout_and_never_a_success() {
+    let address = peer(|mut s| {
+        read_request(&mut s);
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let started = Instant::now();
+    let report = failing(address, 4, 200 * MS);
+    only(&report, Failure::Timeout, 4);
+    assert!(started.elapsed() < Duration::from_secs(3), "the timeout did not cut the wait");
+    assert_eq!(report.rate(), 0.0);
+}
+
+#[test]
+fn a_server_that_answers_garbage_is_a_malformed_answer() {
+    let address = peer(|mut s| {
+        read_request(&mut s);
+        let _ = s.write_all(b"this is not http\r\n\r\n");
+        std::thread::sleep(200 * MS);
+    });
+    only(&failing(address, 4, Duration::from_secs(5)), Failure::Malformed, 4);
+}
+
+#[test]
+fn a_server_that_cuts_its_answer_short_is_a_malformed_answer() {
+    let address = peer(|mut s| {
+        read_request(&mut s);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+    });
+    only(&failing(address, 4, Duration::from_secs(5)), Failure::Malformed, 4);
+}
+
+#[test]
+fn a_server_that_resets_the_connection_is_a_reset() {
+    // Closing a socket with a request still unread makes the system send a reset.
+    let address = peer(|s| {
+        std::thread::sleep(150 * MS);
+        drop(s);
+    });
+    let report = failing(address, 4, Duration::from_secs(5));
+    assert_eq!((report.sent, report.answered), (4, 0));
+    if std::env::consts::OS == "linux" {
+        only(&report, Failure::Reset, 4);
+    } else {
+        assert!(report.failures.keys().all(|f| matches!(f, Failure::Reset | Failure::Closed)), "{:?}", report.failures);
+    }
+}
+
+#[test]
+fn a_connection_that_was_reset_says_so_and_not_that_its_timeout_was_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for write in [true, false] {
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream.write_all(b"unread").unwrap();
+        let theirs = listener.accept().unwrap().0;
+        theirs.peek(&mut [0]).unwrap();
+        // Closed with bytes still unread: that is a reset.
+        drop(theirs);
+        std::thread::sleep(150 * MS);
+        let mut within = Within { stream: &mut stream, deadline: Instant::now() + Duration::from_secs(5), got_bytes: false, start: Vec::new() };
+        let error = if write { within.write(b"x") } else { within.read(&mut [0]) }.unwrap_err();
+        let ended = [io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionAborted, io::ErrorKind::BrokenPipe];
+        assert!(ended.contains(&error.kind()), "write: {write}, {error}");
+    }
+    // Only that refusal is left out.
+    let other = unless_ended(Err(io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(other.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn a_port_with_nothing_behind_it_is_refused() {
+    // Port 1 is never given out for a bind of port 0, so no other test listens there.
+    let address = "127.0.0.1:1".parse().unwrap();
+    let mut c = config(address, "GET", "/ok", 1, requests(2));
+    c.timeout = Duration::from_secs(10);
+    only(&run(c).unwrap(), Failure::Refused, 2);
+}
+
+/// A server that answers one request on a connection and closes it without saying so.
+fn forgetful() -> SocketAddr {
+    peer(|mut s| {
+        read_request(&mut s);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    })
+}
+
+#[test]
+fn a_kept_connection_that_the_server_closed_is_sent_again_if_the_request_may_be_repeated() {
+    let report = run(config(forgetful(), "GET", "/", 1, requests(6))).unwrap();
+    assert_eq!((report.sent, report.answered, report.failed()), (6, 6, 0), "{report:?}");
+    assert_eq!(report.retries, 5, "each reuse found the connection closed");
+    assert_eq!(report.connects, 6, "one new connection for the first and one for each retry");
+}
+
+#[test]
+fn a_request_that_may_not_be_repeated_is_not_sent_again() {
+    let mut c = config(forgetful(), "POST", "/", 1, requests(6));
+    c.spec = c.spec.body(b"data".to_vec());
+    let report = run(c).unwrap();
+    // The first of each pair is sent on a new connection and answered; the second finds it closed.
+    assert_eq!((report.sent, report.answered, report.failed(), report.retries), (6, 3, 3, 0), "{report:?}");
+    assert!(report.failures.keys().all(|f| matches!(f, Failure::Reset | Failure::Closed)), "{:?}", report.failures);
+}
+
+#[test]
+fn an_answer_that_ends_with_the_connection_is_not_kept() {
+    // No length and no chunks: the body is whatever comes before the close.
+    let address = peer(|mut s| {
+        read_request(&mut s);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\nuntil the end");
+    });
+    let report = run(config(address, "GET", "/", 1, requests(5))).unwrap();
+    assert_eq!((report.answered, report.failed(), report.retries, report.connects), (5, 0, 0, 5));
+    // `Connection: close` in the answer, too.
+    let address = peer(|mut s| {
+        read_request(&mut s);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+        std::thread::sleep(100 * MS);
+    });
+    let report = run(config(address, "GET", "/", 1, requests(5))).unwrap();
+    assert_eq!((report.answered, report.failed(), report.retries, report.connects), (5, 0, 0, 5));
+}
+
+#[test]
+fn an_http_1_0_answer_ends_its_connection_unless_it_says_that_it_does_not() {
+    // The version comes in two pieces: it's looked for in what came, not in one read.
+    let old = |answer: &'static [u8], times: usize| {
+        peer(move |mut s| {
+            for _ in 0..times {
+                read_request(&mut s);
+                let _ = s.write_all(b"HTTP/");
+                std::thread::sleep(20 * MS);
+                let _ = s.write_all(answer);
+            }
+        })
+    };
+    let post = |address: SocketAddr| {
+        let mut c = config(address, "POST", "/", 1, requests(6));
+        c.spec = c.spec.body(b"data".to_vec());
+        run(c).unwrap()
+    };
+    let report = post(old(b"1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", 1));
+    assert_eq!((report.answered, report.failed(), report.retries, report.connects), (6, 0, 0, 6), "{report:?}");
+    let report = post(old(b"1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: 2\r\n\r\nok", 6));
+    assert_eq!((report.answered, report.failed(), report.retries, report.connects), (6, 0, 0, 1), "{report:?}");
+}
+
+#[test]
+fn an_answer_before_the_whole_body_was_read_is_an_answer() {
+    // Windows drops unread data when the peer resets.
+    if std::env::consts::OS == "windows" {
+        return;
+    }
+    let address = peer(|mut s| {
+        s.read_exact(&mut [0; 1024]).unwrap();
+        s.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n").unwrap();
+        // Closed with the rest unread, so the client can't send it.
+        std::thread::sleep(100 * MS);
+    });
+    let mut c = config(address, "POST", "/", 1, requests(4));
+    c.spec = c.spec.body(vec![b'x'; 32 << 20]);
+    let report = run(c).unwrap();
+    assert_eq!(report.statuses.iter().map(|(s, n)| (*s, *n)).collect::<Vec<_>>(), vec![(413, 4)], "{report:?}");
+    assert_eq!((report.failed(), report.connects), (0, 4), "a connection on which sending failed was used again");
+}
+
+#[test]
+fn a_connection_is_not_used_again_after_a_refused_body() {
+    // Windows drops unread data when the peer resets.
+    if std::env::consts::OS == "windows" {
+        return;
+    }
+    // The body fits into the buffers of the system, so sending it works, and then the server closes.
+    let address = peer(|mut s| {
+        s.read_exact(&mut [0; 512]).unwrap();
+        s.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n").unwrap();
+        std::thread::sleep(50 * MS);
+    });
+    let mut c = config(address, "POST", "/", 1, requests(6));
+    c.spec = c.spec.body(vec![b'x'; 8 << 10]);
+    let report = run(c).unwrap();
+    assert_eq!((report.statuses.get(&413), report.failed(), report.connects), (Some(&6), 0, 6), "{report:?}");
+}
+
+#[test]
+fn one_write_is_given_at_most_64_kib() {
+    // Nobody reads, so without the limit the system takes what it has room for.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let _theirs = listener.accept().unwrap().0;
+    let mut within = Within { stream: &mut stream, deadline: Instant::now() + Duration::from_secs(5), got_bytes: false, start: Vec::new() };
+    let n = within.write(&[0; 256 * 1024]).unwrap();
+    assert!(n <= 64 * 1024, "{n}");
+}
+
+// ---- the report and the command line ----
+
+#[test]
+fn the_report_names_every_status_and_every_failure() {
+    let mut r = Report { elapsed: Duration::from_secs(2), sent: 10, answered: 8, open_loop: true, ..Report::default() };
+    r.statuses.insert(200, 7);
+    r.statuses.insert(404, 1);
+    r.failures.insert(Failure::Timeout, 2);
+    for v in 1..=8 {
+        r.latency.record(v * 1_000_000);
+        r.service.record(v * 100_000);
+    }
+    assert_eq!((r.rate(), r.failed(), r.server_errors()), (4.0, 2, 0));
+    let text = r.render();
+    for want in [
+        "10 sent, 8 answered, 2 failed in 2.00 s", "4.0 requests/s", "from when each request was due", "service time", "p50", "p90", "p99 ", "p99.9", "max",
+        "  200  7", "  404  1", "  timeout  2",
+    ] {
+        assert!(text.contains(want), "{want:?} is not in\n{text}");
+    }
+    let empty = Report::default().render();
+    assert!(empty.contains("no answers") && empty.matches("none").count() == 2, "{empty}");
+    assert!(!empty.contains("service time"), "the service time is a second set of numbers only at a fixed rate");
+}
+
+fn words(line: &str) -> Vec<String> {
+    line.split_whitespace().map(String::from).collect()
+}
+
+#[test]
+fn a_duration_and_a_size_are_a_number_and_a_unit() {
+    for (text, want) in [("10s", 10.0), ("500ms", 0.5), ("2m", 120.0), ("1h", 3600.0), ("1.5s", 1.5), ("0s", 0.0)] {
+        assert_eq!(parse_duration(text).unwrap().as_secs_f64(), want, "{text}");
+    }
+    for text in ["", "10", "s", "-1s", "1x", "1 s", "nans", "infs", "1e999s", "ms"] {
+        assert!(parse_duration(text).is_err(), "{text:?}");
+    }
+    for (text, want) in [("4096", 4096), ("512K", 512 << 10), ("64M", 64 << 20), ("1G", 1 << 30), ("0", 0)] {
+        assert_eq!(parse_size(text).unwrap(), want, "{text}");
+    }
+    for text in ["", "M", "1.5M", "-1", "1T", "99999999999G"] {
+        assert!(parse_size(text).is_err(), "{text:?}");
+    }
+}
+
+#[test]
+fn the_command_line_is_read_strictly() {
+    let a = parse(&words("http://127.0.0.1:8080/health")).unwrap();
+    assert_eq!((a.connections, a.keep_alive, a.rate, a.requests, a.soak, a.public), (8, true, None, None, false, false));
+    assert_eq!(a.duration, Some(Duration::from_secs(10)), "10 s if neither a duration nor a number of requests is given");
+    let a = parse(&words("-c 4 -n 100 -r 50 -X POST -H Accept:x/y --body=b.json --timeout 2s --new-connections --public http://h/")).unwrap();
+    assert_eq!((a.connections, a.requests, a.rate, a.method.as_str(), a.duration), (4, Some(100), Some(50), "POST", None));
+    assert_eq!(
+        (a.headers.clone(), a.body_file.as_deref(), a.timeout, a.keep_alive, a.public),
+        (vec![("Accept".to_string(), "x/y".to_string())], Some("b.json"), 2 * Duration::from_secs(1), false, true)
+    );
+    let a = parse(&words("--duration=1500ms http://h/")).unwrap();
+    assert_eq!(a.duration, Some(Duration::from_millis(1500)));
+    for bad in [
+        "", "-c 0 http://h/", "-c x http://h/", "-c", "-r 0 http://h/", "-n 0 http://h/", "-d 0s http://h/", "-d 5 http://h/",
+        "--nope http://h/", "http://a/ http://b/", "-H nocolon http://h/", "--public=1 http://h/", "--timeout 0s http://h/",
+        "--pid 5 http://h/", "--warmup 1s http://h/", "--max-failures 3 http://h/",
+    ] {
+        assert!(parse(&words(bad)).is_err(), "{bad:?}");
+    }
+    let soak = parse(&words("soak http://h/ --pid 42 -d 1h --interval 5s --warmup 1m --max-memory-growth 8M --max-open-files-growth 2 --max-failures 3")).unwrap();
+    assert_eq!((soak.soak, soak.pid, soak.duration), (true, Some(42), Some(Duration::from_secs(3600))));
+    assert_eq!(
+        (soak.interval, soak.warmup, soak.max_memory_growth, soak.max_open_files_growth, soak.max_failures),
+        (Duration::from_secs(5), Duration::from_secs(60), 8 << 20, 2, 3)
+    );
+    assert!(parse(&words("soak http://h/ -d 1h")).is_err(), "a soak needs a pid");
+    assert!(parse(&words("soak http://h/ --pid 1")).is_err(), "a soak needs a duration");
+    let defaults = parse(&words("soak http://h/ --pid 1 -d 1m")).unwrap();
+    assert_eq!(
+        (defaults.max_memory_growth, defaults.max_open_files_growth, defaults.max_failures, defaults.warmup),
+        (64 << 20, 16, 0, Duration::from_secs(30))
+    );
+}
+
+// ---- the soak run ----
+
+const MIB: u64 = 1 << 20;
+
+fn point(at: u64, rss: Option<u64>, fds: Option<u64>, failed: u64) -> Point {
+    Point { at: Duration::from_secs(at), sample: Sample { rss, fds }, failed }
+}
+
+fn bounds() -> Bounds {
+    Bounds { warmup: Duration::from_secs(10), rss_growth: 10 * MIB, fd_growth: 4, failures: 0 }
+}
+
+#[test]
+fn the_baseline_is_the_first_look_after_the_warmup() {
+    // 100 MiB at the start is the server filling up; 500 MiB at the baseline is where it is judged from.
+    let ok = [point(0, Some(100 * MIB), Some(5), 0), point(10, Some(500 * MIB), Some(20), 0), point(20, Some(505 * MIB), Some(21), 0)];
+    let verdict = judge(&ok, 1000, &bounds());
+    assert!(verdict.passed(), "{verdict:?}");
+    // The same numbers with no warm-up: growth from 100 to 505 MiB.
+    let none = Bounds { warmup: Duration::ZERO, ..bounds() };
+    let verdict = judge(&ok, 1000, &none);
+    assert_eq!(verdict.problems.len(), 2, "{verdict:?}");
+    assert!(verdict.problems[0].contains("memory") && verdict.problems[1].contains("open files"), "{verdict:?}");
+    // A run shorter than the warm-up is judged from its first look, and says so.
+    let short = judge(&ok[..1], 1000, &bounds());
+    assert!(short.notes.iter().any(|n| n.contains("warm-up")), "{short:?}");
+}
+
+#[test]
+fn the_last_look_cannot_be_its_own_baseline() {
+    // The interval is longer than the run. Only the last look is past the warm-up.
+    let first = point(0, Some(MIB), Some(4), 0);
+    let last = point(12, Some(12 * MIB), Some(9), 16);
+    let verdict = judge(&[first, last], 16, &bounds());
+    assert_eq!(verdict.problems.len(), 3, "{verdict:?}");
+    assert!(verdict.problems.iter().any(|p| p.contains("16 requests failed")), "{verdict:?}");
+    assert!(verdict.notes.iter().any(|n| n.contains("first sample")), "{verdict:?}");
+    assert!(judge(&[first, point(12, Some(MIB), Some(4), 0)], 16, &bounds()).passed());
+}
+
+#[test]
+fn memory_and_open_files_may_grow_up_to_their_bounds_and_no_more() {
+    let run = |rss: u64, fds: u64| judge(&[point(10, Some(100 * MIB), Some(10), 0), point(20, Some(rss), Some(fds), 0)], 5, &bounds());
+    assert!(run(110 * MIB, 14).passed(), "exactly at the bounds passes");
+    let over_memory = run(110 * MIB + 1, 14);
+    assert_eq!(over_memory.problems.len(), 1);
+    assert!(over_memory.problems[0].contains("memory grew by 10485761 bytes"), "{over_memory:?}");
+    let over_files = run(100 * MIB, 15);
+    assert_eq!(over_files.problems.len(), 1);
+    assert!(over_files.problems[0].contains("open files grew by 5"), "{over_files:?}");
+    // It is the most seen that counts, not the last: a leak that was then freed still showed.
+    let peak = judge(
+        &[point(10, Some(100 * MIB), Some(10), 0), point(15, Some(300 * MIB), Some(10), 0), point(20, Some(100 * MIB), Some(10), 0)],
+        5,
+        &bounds(),
+    );
+    assert_eq!(peak.problems.len(), 1, "{peak:?}");
+    // Shrinking is not growth.
+    assert!(run(10 * MIB, 1).passed());
+}
+
+#[test]
+fn failures_after_the_baseline_fail_the_run_and_those_before_do_not() {
+    let steady = |failed_at_end: u64| {
+        judge(&[point(0, Some(MIB), Some(3), 7), point(10, Some(MIB), Some(3), 9), point(20, Some(MIB), Some(3), failed_at_end)], 5, &bounds())
+    };
+    assert!(steady(9).passed(), "two failures in the warm-up are not counted");
+    let rose = steady(10);
+    assert_eq!(rose.problems.len(), 1);
+    assert!(rose.problems[0].contains("1 requests failed after the baseline"), "{rose:?}");
+    let allowed = Bounds { failures: 1, ..bounds() };
+    assert!(judge(&[point(10, Some(MIB), Some(3), 0), point(20, Some(MIB), Some(3), 1)], 5, &allowed).passed());
+}
+
+#[test]
+fn a_soak_run_that_answered_nothing_or_cannot_see_the_server_fails() {
+    let good = [point(10, Some(MIB), Some(3), 0), point(20, Some(MIB), Some(3), 0)];
+    assert!(judge(&good, 0, &bounds()).problems.iter().any(|p| p.contains("no request was answered")));
+    assert!(judge(&[], 5, &bounds()).problems.iter().any(|p| p.contains("no sample")));
+    // The numbers were there at the baseline and then were not: the server went away.
+    let gone = [point(10, Some(MIB), Some(3), 0), point(20, None, None, 0)];
+    let verdict = judge(&gone, 5, &bounds());
+    assert!(verdict.problems.iter().filter(|p| p.contains("could not be read after the baseline")).count() == 2, "{verdict:?}");
+    // A system that cannot be read is said to be not measured; one that can has no excuse.
+    let blind = judge(&[point(10, None, None, 0), point(20, None, None, 0)], 5, &bounds());
+    if ProcessMeter::supported() {
+        assert_eq!(blind.problems.len(), 2, "{blind:?}");
+    } else {
+        assert!(blind.passed() && blind.notes.len() == 2 && blind.notes[0].contains("not measured"), "{blind:?}");
+    }
+}
+
+#[test]
+fn the_memory_of_a_linux_process_is_read_in_bytes() {
+    assert_eq!(parse_vm_rss("Name:\tx\nVmPeak:\t 9999 kB\nVmRSS:\t   1234 kB\nThreads:\t3\n"), Some(1234 * 1024));
+    assert_eq!(parse_vm_rss("VmRSS: 1 kB"), Some(1024));
+    assert_eq!(parse_vm_rss("VmHWM: 5 kB\n"), None);
+    assert_eq!(parse_vm_rss("VmRSS: 5 MB\n"), None);
+    assert_eq!(parse_vm_rss("VmRSS: lots kB\n"), None);
+    assert_eq!(parse_vm_rss(""), None);
+    let me = ProcessMeter::new(std::process::id()).sample();
+    if ProcessMeter::supported() {
+        assert!(me.rss.is_some_and(|b| b > 100 * 1024) && me.fds.is_some_and(|n| n >= 3), "{me:?}");
+    } else {
+        assert_eq!(me, Sample::default());
+    }
+}
+
+struct Growing(u64);
+
+impl Meter for Growing {
+    fn sample(&mut self) -> Sample {
+        self.0 += 5 * MIB;
+        Sample { rss: Some(self.0), fds: Some(10) }
+    }
+}
+
+fn short_soak(config: Config, bounds: Bounds, meter: &mut dyn Meter) -> (Report, Vec<Point>, crate::soak::Verdict) {
+    soak(config, &bounds, 150 * MS, meter).unwrap()
+}
+
+#[test]
+fn a_short_soak_run_against_a_healthy_server_passes() {
+    let server = live(Duration::ZERO);
+    let bounds = Bounds { warmup: 150 * MS, rss_growth: 1 << 30, fd_growth: 10_000, failures: 0 };
+    let config = config(server.address, "GET", "/ok", 2, sched(Some(200), Some(Duration::from_millis(900)), None));
+    // This very process runs the server, so its own memory and files are the ones looked at.
+    let (report, points, verdict) = short_soak(config, bounds, &mut ProcessMeter::new(std::process::id()));
+    assert_eq!((report.sent, report.failed()), (180, 0));
+    assert!(points.len() >= 4, "{} looks in 0.9 s at 150 ms", points.len());
+    assert!(points.windows(2).all(|w| w[0].at < w[1].at));
+    assert_eq!(points.last().unwrap().failed, 0);
+    if ProcessMeter::supported() {
+        assert!(points.iter().all(|p| p.sample.rss.is_some() && p.sample.fds.is_some()));
+        assert!(verdict.passed(), "{verdict:?}");
+    } else {
+        assert!(verdict.passed() && !verdict.notes.is_empty(), "{verdict:?}");
+    }
+}
+
+#[test]
+fn a_soak_run_fails_when_the_memory_it_is_given_keeps_growing() {
+    let server = live(Duration::ZERO);
+    let bounds = Bounds { warmup: 150 * MS, rss_growth: 12 * MIB, fd_growth: 10, failures: 0 };
+    let config = config(server.address, "GET", "/ok", 1, sched(Some(100), Some(Duration::from_millis(900)), None));
+    let (_, _, verdict) = short_soak(config, bounds, &mut Growing(0));
+    assert_eq!(verdict.problems.len(), 1, "{verdict:?}");
+    assert!(verdict.problems[0].contains("memory grew"), "{verdict:?}");
+}
+
+#[test]
+fn a_soak_run_fails_when_requests_fail() {
+    // Every other connection is dropped: half the requests fail, from the first. No rate: it is the failures that are judged.
+    let count = Arc::new(AtomicU64::new(0));
+    let address = peer(move |mut s| {
+        read_request(&mut s);
+        if count.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    // A warm-up longer than the run, so the baseline is the first look and the failures are counted from the start.
+    let bounds = Bounds { warmup: Duration::from_secs(60), rss_growth: 1 << 30, fd_growth: 10_000, failures: 0 };
+    let mut c = config(address, "GET", "/", 1, sched(None, Some(300 * MS), None));
+    c.keep_alive = false;
+    let (report, _, verdict) = short_soak(c, bounds, &mut Growing(0));
+    assert!(report.failed() > 10 && report.answered > 10, "{report:?}");
+    assert!(verdict.problems.iter().any(|p| p.contains("requests failed after the baseline")), "{verdict:?}");
+    // A server that answers 5xx is failing, too, though the report calls a 503 an answer.
+    let server = live(Duration::ZERO);
+    let c = config(server.address, "GET", "/boom", 1, sched(None, Some(300 * MS), None));
+    let (report, _, verdict) = short_soak(c, bounds, &mut Growing(0));
+    assert_eq!(report.failed(), 0);
+    assert!(verdict.problems.iter().any(|p| p.contains("requests failed after the baseline")), "{verdict:?}");
+
+    // Even a single request must have a sample before it and one after it.
+    let c = config(server.address, "GET", "/boom", 1, requests(1));
+    let (_, points, verdict) = short_soak(c, bounds, &mut Growing(0));
+    assert_eq!((points[0].at, points[0].failed), (Duration::ZERO, 0));
+    assert_eq!(points.last().unwrap().failed, 1);
+    assert!(!verdict.passed(), "{verdict:?}");
+}

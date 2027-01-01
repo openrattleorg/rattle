@@ -192,6 +192,29 @@ fn timestamptz_reads_the_servers_output_and_refuses_the_rest() {
 }
 
 #[test]
+fn timestamptz_hour_and_minute_keep_the_civil_time() {
+    let ts = TimestampTz::new(2024, 1, 15, 7, 42, 13, 345_678, 19_800).unwrap();
+    assert_eq!(ts.hour(), Some(7));
+    assert_eq!(ts.minute(), Some(42));
+}
+
+#[test]
+fn timestamptz_hour_and_minute_at_the_limits() {
+    let midnight = TimestampTz::new(2024, 1, 15, 0, 0, 0, 0, 0).unwrap();
+    assert_eq!(midnight.hour(), Some(0));
+    assert_eq!(midnight.minute(), Some(0));
+
+    let end_of_day = TimestampTz::new(2024, 1, 15, 23, 59, 59, 999_999, 0).unwrap();
+    assert_eq!(end_of_day.hour(), Some(23));
+    assert_eq!(end_of_day.minute(), Some(59));
+
+    for ts in [TimestampTz::Infinity, TimestampTz::NegInfinity] {
+        assert_eq!(ts.hour(), None, "{ts:?}");
+        assert_eq!(ts.minute(), None, "{ts:?}");
+    }
+}
+
+#[test]
 fn a_short_fraction_is_read_from_a_row_and_from_an_array() {
     // What the server writes for a round fraction: 500000 microseconds as `.5`.
     let row = Row::new(vec![Some(b"2024-01-15 08:30:00.5+00".to_vec())]);
@@ -500,6 +523,16 @@ fn f64_reading_accepts_rusts_own_spellings_too() {
     assert_eq!(f64::from_text(".5").unwrap(), 0.5);
     assert_eq!(f64::from_text("5.").unwrap(), 5.0);
     assert_eq!(f64::from_text("+1.5").unwrap(), 1.5);
+}
+
+#[test]
+fn escaped_array_text_is_neither_a_null_nor_padding() {
+    let row = Row::new(vec![Some(br"{\NULL,N\ull,NULL,\ ,a\   ,b  ,c\,d}".to_vec())]);
+    let values = row.get_array::<String>(0).unwrap().unwrap();
+    assert_eq!(values, vec![Some("NULL".into()), Some("Null".into()), None, Some(" ".into()),
+                            Some("a ".into()), Some("b".into()), Some("c,d".into())]);
+    let text = Row::new(vec![Some(br"{NUL\L}".to_vec())]);
+    assert!(refused(text.get_array::<i32>(0)));
 }
 
 #[test]

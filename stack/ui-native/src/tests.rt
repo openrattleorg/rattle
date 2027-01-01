@@ -1,0 +1,658 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::*;
+
+fn node(tag: &str, css: &str, children: Vec<Element>) -> Element {
+    Element::node(Node::new(tag).unwrap().attr("style", css).unwrap().with_children(children).unwrap())
+}
+
+fn page(root: &Element) -> Page<'_> { Page::new(root, Px::whole(100), Px::whole(200)) }
+
+fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect { x: Px::whole(x), y: Px::whole(y), width: Px::whole(width), height: Px::whole(height) }
+}
+
+#[test]
+fn decimals_use_integer_units_and_refuse_exponents() {
+    for (value, units) in [
+        ("100.01", 6400), ("+1.015625", 65), (".015624999", 0), (".015625000", 1),
+        ("-1.03125", -66), ("-.0156250001", -2), ("-0.0000000001", -1),
+        ("33554431.984375", i32::MAX), ("-33554432", i32::MIN),
+    ] {
+        assert_eq!(Px::parse(value), Some(Px::from_units(units)), "{value}");
+    }
+    for value in ["", ".", "1.", "1.e1", "1e1", "1.2.3", " 1", "33554432", "-33554432.1"] {
+        assert_eq!(Px::parse(value), None, "{value}");
+    }
+    assert_eq!(Px::whole(i32::MAX).units(), i32::MAX);
+    let root = node("div", "width:1.e1px", vec![]);
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].value, "1.e1px");
+}
+
+#[test]
+fn the_viewport_keeps_subpixels() {
+    let root = node("div", "", vec![]);
+    let size = Px::from_units(6401);
+    let boxes = layout(&Page::new(&root, size, Px::whole(120))).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).width, size);
+}
+
+#[test]
+fn three_padding_values_reuse_the_right_on_the_left() {
+    let root = node("div", "padding:1px 2px 3px", vec![node("div", "", vec![])]);
+    let boxes = layout(&page(&root)).unwrap();
+    let outer = boxes.find(&[]).unwrap();
+    assert_eq!(boxes.border_box(outer), rect(0, 0, 100, 4));
+    assert_eq!(boxes.content_box(outer), rect(2, 1, 96, 0));
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(2, 1, 96, 0));
+}
+
+#[test]
+fn paths_keep_hidden_and_text_slots_and_follow_explicit_height() {
+    let hidden = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap()
+        .child(Element::text("this subtree contributes no boxes")).unwrap());
+    let root = node("div", "", vec![
+        hidden, Element::text(" \t\n"), node("div", "height: 2px", vec![node("div", "height:10px", vec![])]),
+        node("div", "height:3px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    let outer = boxes.find(&[]).unwrap();
+    let inner = boxes.find(&[2, 0]).unwrap();
+    assert_eq!(boxes.len(), 4);
+    assert_eq!(boxes.parent(outer), None);
+    assert_eq!(boxes.parent(inner), boxes.find(&[2]));
+    assert_eq!(boxes.path(inner), vec![2, 0]);
+    assert_eq!(boxes.border_box(boxes.find(&[3]).unwrap()), rect(0, 2, 100, 3));
+    assert_eq!(boxes.border_box(outer), rect(0, 0, 100, 5));
+    assert_eq!(boxes.find(&[0]), None);
+    assert_eq!(boxes.find(&[1]), None);
+    let hidden_root = node("div", "display:none", vec![Element::text("hidden")]);
+    assert_eq!(layout(&page(&hidden_root)).unwrap().len(), 0);
+}
+
+#[test]
+fn both_edges_are_checked_and_only_the_first_geometry_failure_is_reported() {
+    let right = node("div", "width:1000000px; padding-right:1px", vec![]);
+    let error = layout(&page(&right)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Geometry);
+    assert!(error.diagnostics()[0].value.contains("right="));
+    let bottom = node("div", "", vec![node("div", "", vec![
+        node("div", "height:1000000px", vec![]), node("div", "height:1px", vec![]),
+    ])]);
+    let error = layout(&page(&bottom)).unwrap_err();
+    assert_eq!(error.diagnostics().len(), 1);
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0, 1]));
+    assert_eq!(error.diagnostics()[0].name, "bottom");
+}
+
+#[test]
+fn harmless_metadata_is_accepted_but_class_and_scope_need_a_sheet() {
+    let mut root = Node::new("div").unwrap();
+    for name in ["id", "role", "title", "lang", "type", "tabindex", "href", "for", "alt",
+                 "name", "value", "data-id", "aria-label"] {
+        root = root.attr(name, "example").unwrap();
+    }
+    assert!(layout(&page(&Element::node(root.clone()))).is_ok());
+    let root = Element::node(root.attr("class", "p-4").unwrap().attr("data-scope", "frame").unwrap());
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics().len(), 2);
+    assert_eq!(error.diagnostics()[0].name, "class");
+    assert_eq!(error.diagnostics()[1].name, "data-scope");
+
+    let concealed = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap()
+        .attr("class", "p-4").unwrap().attr("data-scope", "frame").unwrap());
+    assert_eq!(layout(&page(&concealed)).unwrap_err().diagnostics(), error.diagnostics());
+}
+
+#[test]
+fn only_known_block_tags_and_explicit_plain_boxes_are_accepted() {
+    for tag in ["address", "article", "aside", "div", "footer", "header", "main", "nav", "section"] {
+        assert!(layout(&page(&node(tag, "", vec![]))).is_ok(), "{tag}");
+    }
+    for tag in ["a", "span", "test-card"] {
+        assert!(layout(&page(&node(tag, "display:block", vec![]))).is_ok(), "{tag}");
+    }
+    let error = layout(&page(&node("img", "display:block", vec![]))).unwrap_err();
+    assert_eq!(error.diagnostics()[0].value, "img");
+}
+
+#[test]
+fn diagnostics_distinguish_declarations_tags_text_and_viewports() {
+    let root = node("div", "tag:span", vec![node("span", "", vec![]), Element::text("hello")]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics().iter().map(|d: &Diagnostic| d.kind).collect::<Vec<_>>(),
+               vec![Kind::Declaration, Kind::Tag, Kind::Text]);
+    assert_eq!(error.diagnostics()[1].at, At::Node(vec![0]));
+    let error = layout(&Page::new(&root, Px::whole(10), Px::whole(-1))).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Viewport);
+    assert_eq!(error.diagnostics()[0].at, At::Input);
+    assert_eq!(error.diagnostics()[0].name, "height");
+}
+
+#[test]
+fn deep_refusals_keep_only_one_hundred_paths() {
+    let mut root = node("div", "width:2vw", vec![]);
+    for _ in 0..25_000 { root = node("div", "width:2vw", vec![root]); }
+    let errors = layout(&page(&root)).unwrap_err();
+    // The isolated test measures layout, independently of Element's recursive drop.
+    std::mem::forget(root);
+    assert_eq!(errors.diagnostics().len(), 100);
+    assert_eq!(errors.diagnostics()[99].at, At::Node(vec![0; 99]));
+    assert!(errors.more());
+}
+
+#[test]
+fn nested_anchors_are_refused_even_under_hidden() {
+    let root = node("a", "display:block", vec![node("div", "display:none", vec![
+        node("a", "display:block", vec![]),
+    ])]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Tag);
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0, 0]));
+}
+
+#[test]
+fn paint_declarations_leave_geometry_alone() {
+    let root = node("div", "height: 7px; color: currentcolor; background-color: rgb(25, 35, 45); \
+                            border-top-color: red; border-right-color: lime; border-bottom-color: blue; \
+                            border-left-color: transparent; border-radius: 9px; opacity: .6; cursor: pointer",
+                    vec![]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 7));
+}
+
+fn class(tag: &str, name: &str, children: Vec<Element>) -> Element {
+    Element::node(Node::new(tag).unwrap().attr("class", name).unwrap().with_children(children).unwrap())
+}
+
+#[test]
+fn equal_specificity_uses_source_order_then_sheet_order() {
+    let root = class("div", "a b", vec![]);
+    let first = Sheet::parse(".a { width: 43px } .b { width: 31px }").unwrap();
+    let next = Sheet::parse(".a { width: 17px }").unwrap();
+    let one = layout(&page(&root).sheet(&first)).unwrap();
+    let two = layout(&page(&root).sheet(&first).sheet(&next)).unwrap();
+    assert_eq!(one.border_box(one.find(&[]).unwrap()).width, Px::whole(31));
+    assert_eq!(two.border_box(two.find(&[]).unwrap()).width, Px::whole(17));
+}
+
+#[test]
+fn cascade_uses_matching_specificity_inline_priority_and_importance() {
+    let element = Node::new("div").unwrap().attr("id", "hero").unwrap().attr("class", "card").unwrap();
+    let css = Sheet::parse("#unused, .card {width:11px;padding:7px} div.card {width:23px} #hero {padding:2px !important}").unwrap();
+    let root = Element::node(element.clone());
+    let first = layout(&page(&root).sheet(&css)).unwrap();
+    assert_eq!(first.content_box(first.find(&[]).unwrap()).width, Px::whole(23));
+    let root = Element::node(element.attr("style", "width:19px; padding: 10px").unwrap());
+    let inline = layout(&page(&root).sheet(&css)).unwrap();
+    assert_eq!(inline.content_box(inline.find(&[]).unwrap()), rect(2, 2, 19, 0));
+}
+
+#[test]
+fn child_selectors_stop_at_the_parent_and_positions_ignore_text() {
+    let root = class("main", "a", vec![Element::text("\n"), class("div", "b", vec![class("div", "c", vec![])])]);
+    let css = Sheet::parse(".a > .c { padding-left: 5px } .a .c:last-child { padding-right: 3px } .a > .b:first-child { height: 2px }").unwrap();
+    let found = layout(&page(&root).sheet(&css)).unwrap();
+    assert_eq!(found.content_box(found.find(&[1, 0]).unwrap()), rect(0, 0, 97, 0));
+    assert_eq!(found.border_box(found.find(&[1]).unwrap()).height, Px::whole(2));
+}
+
+#[test]
+fn html_attributes_use_html_case_rules_and_explicit_flags() {
+    let root = Element::node(Node::new("div").unwrap().attr("valign", "TOP").unwrap().attr("draggable", "TRUE").unwrap());
+    let css = Sheet::parse("[valign=top]{padding-left:9px}[draggable=true]{padding-top:1px}[draggable=true i]{padding-right:2px}").unwrap();
+    let found = layout(&page(&root).sheet(&css)).unwrap();
+    assert_eq!(found.content_box(found.find(&[]).unwrap()), rect(9, 0, 89, 0));
+}
+
+#[test]
+fn case_sensitive_selector_flags_report_the_rule_location() {
+    let fallback = "main {height:10px} ";
+    for flag in ["s", "S"] {
+        let selector = format!("main[data-mode=\"on\" {flag}]");
+        let css = format!("{fallback}{selector} {{height:30px}}");
+        let refused = Sheet::parse(&css).err().expect("Chrome drops this rule");
+        assert_eq!(refused.diagnostics().len(), 1);
+        let diagnostic = &refused.diagnostics()[0];
+        assert_eq!(diagnostic.kind, Kind::Selector);
+        assert_eq!(diagnostic.at, At::Sheet { sheet: 0, offset: fallback.len() });
+        assert_eq!(diagnostic.value, selector);
+    }
+}
+
+#[test]
+fn selectors_match_rendered_attribute_values() {
+    let root = Element::node(Node::new("main").unwrap().attr("data-mode", "\0").unwrap()
+        .attr("id", "pa\0ge").unwrap().attr("class", "flag\0 other").unwrap());
+    let css = Sheet::parse(r#"main {height:10px} main[data-mode="\fffd"] {height:30px}
+        #pa\fffd ge {width:40px} .flag\fffd {padding-left:2px}"#).unwrap();
+    let found = layout(&page(&root).sheet(&css)).unwrap();
+    assert_eq!(found.content_box(found.find(&[]).unwrap()), rect(2, 0, 40, 30));
+
+    let raw_nul = Sheet::parse("main[data-mode=\"\0\"] {height:30px}").err().unwrap();
+    assert_eq!(raw_nul.diagnostics()[0].kind, Kind::Selector);
+}
+
+#[test]
+fn media_includes_its_bound_and_interactive_states_never_match() {
+    let root = class("div", "md:p-2", vec![]);
+    let css = Sheet::parse("@media (min-width:100px){.md\\:p-2{padding-left:8px}} @media (max-width:100px){div{padding-top:3px}} div:hover, div:focus, div:active, div:disabled {padding:20px}").unwrap();
+    let found = layout(&page(&root).sheet(&css)).unwrap();
+    assert_eq!(found.content_box(found.find(&[]).unwrap()), rect(8, 3, 92, 0));
+    let wide = layout(&Page::new(&root, Px::whole(101), Px::whole(200)).sheet(&css)).unwrap();
+    assert_eq!(wide.content_box(wide.find(&[]).unwrap()), rect(8, 0, 93, 0));
+}
+
+#[test]
+fn inherited_font_and_explicit_inherit_resolve_typed_lengths() {
+    let root = class("main", "outer", vec![class("div", "child", vec![])]);
+    let css = Sheet::parse(".outer {display:inherit; font-size: 10px; height:80px; padding-top:4px} .child {width:50%;height:50%;padding-top:inherit;padding-left:2rem;padding-right:1em}").unwrap();
+    let found = layout(&page(&root).sheet(&css)).unwrap();
+    assert_eq!(found.content_box(found.find(&[0]).unwrap()), rect(32, 8, 50, 40));
+    assert_eq!(found.border_box(found.find(&[0]).unwrap()).width, Px::whole(92));
+}
+
+#[test]
+fn media_precision_matches_both_sides_of_the_viewport() {
+    let root = node("main", "", vec![]);
+    for (side, inside, outside) in [
+        ("min", "100.015625", "100.03125"), ("max", "99.984375", "99.96875"),
+    ] {
+        let sheet = Sheet::parse(&format!("main {{height:10px}} @media ({side}-width:{inside}px) {{main {{height:30px}}}} @media ({side}-width:{outside}px) {{main {{height:50px}}}}")).unwrap();
+        let found = layout(&page(&root).sheet(&sheet)).unwrap();
+        assert_eq!(found.border_box(found.find(&[]).unwrap()).height, Px::whole(30), "{side}");
+    }
+}
+
+#[test]
+fn media_boundaries_must_be_exact_layout_units() {
+    let bad = Sheet::parse("@media (min-width:400.001px){main{height:3px}}").err().unwrap();
+    assert_eq!(bad.diagnostics()[0].kind, Kind::Rule);
+}
+
+#[test]
+fn selectors_cannot_address_the_omitted_document() {
+    for css in ["* {font-size:20px} main {height:2rem}", "* > main {height:20px}", ":last-child {height:20px}"] {
+        let error = Sheet::parse(css).err().unwrap();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Selector);
+    }
+    let root = node("main", "", vec![node("div", "", vec![])]);
+    let sheet = Sheet::parse("main > * {height:2px}").unwrap();
+    let found = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(found.border_box(found.find(&[0]).unwrap()).height, Px::whole(2));
+}
+
+#[test]
+fn nonbreaking_space_is_not_css_whitespace() {
+    let media = Sheet::parse("@media (min-width:\u{a0}100px){ main {height:30px} }").err().unwrap();
+    assert_eq!(media.diagnostics()[0].kind, Kind::Rule);
+    let root = node("main", "", vec![]);
+    let sheet = Sheet::parse("main {width:20px; width:40px !\u{a0}important}").unwrap();
+    let error = layout(&page(&root).sheet(&sheet)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: 18 });
+    assert_eq!(error.diagnostics()[0].value, "40px !\u{a0}important");
+}
+
+#[test]
+fn relative_lengths_round_like_browser_before_snapping() {
+    let root = node("main", "height:100px", vec![
+        node("div", "height:99.999999%", vec![]), node("div", "height:99.999999%", vec![]),
+    ]);
+    let found = layout(&page(&root)).unwrap();
+    assert_eq!(found.border_box(found.find(&[1]).unwrap()), rect(0, 100, 100, 100));
+    let root = node("main", "font-size:10000px; height:99.999999em", vec![]);
+    let found = layout(&page(&root)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()).height, Px::whole(1_000_000));
+}
+
+#[test]
+fn font_sizes_stop_at_the_browser_limit() {
+    let root = node("main", "font-size:10000px; height:1em", vec![]);
+    let found = layout(&page(&root)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()).height, Px::whole(10_000));
+    let root = node("main", "font-size:20000px; height:1em", vec![]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].name, "font-size");
+}
+
+#[test]
+fn inexact_font_size_points_to_its_sheet_declaration() {
+    let root = Element::node(Node::new("main").unwrap().attr("id", "r").unwrap());
+    let first = Sheet::parse("main {height:10px}").unwrap();
+    let bad = Sheet::parse("#r {font-size:101%;}").unwrap();
+    let error = layout(&page(&root).sheet(&first).sheet(&bad)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Declaration);
+    assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 1, offset: 4 });
+    assert_eq!(error.diagnostics()[0].name, "font-size");
+}
+
+#[test]
+fn a_selector_list_uses_the_strongest_match() {
+    let root = Element::node(Node::new("main").unwrap().attr("id", "r").unwrap().attr("class", "sample").unwrap());
+    let sheet = Sheet::parse("main, #r {width:21px} .sample {width:43px}").unwrap();
+    let found = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()).width, Px::whole(21));
+}
+
+#[test]
+fn important_inline_declarations_keep_inline_priority() {
+    let root = node("main", "width:14px !important", vec![]);
+    let sheet = Sheet::parse("main {width:30px !important}").unwrap();
+    let found = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()).width, Px::whole(14));
+}
+
+#[test]
+fn initial_resets_sizes_and_fonts() {
+    let root = node("main", "width:80px; font-size:20px", vec![node("div", "", vec![])]);
+    let sheet = Sheet::parse("div {width:initial; padding-right:2px; font-size:initial; height:1em}").unwrap();
+    let found = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(found.content_box(found.find(&[0]).unwrap()), rect(0, 0, 78, 16));
+}
+
+#[test]
+fn unset_keeps_the_inherited_font_size() {
+    let root = node("main", "font-size:20px", vec![node("div", "", vec![])]);
+    let sheet = Sheet::parse("div {font-size:unset; height:1em}").unwrap();
+    let found = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(found.border_box(found.find(&[0]).unwrap()).height, Px::whole(20));
+}
+
+#[test]
+fn later_declarations_in_the_same_rule_win() {
+    let root = class("main", "sample", vec![]);
+    let sheet = Sheet::parse(".sample {width:21px; width:43px}").unwrap();
+    let found = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()).width, Px::whole(43));
+}
+
+#[test]
+fn sheet_errors_preserve_rule_and_declaration_positions() {
+    for text in [":has(div) { width: 3px }", "html {display:block}", ":root {font-size: 16px}"] {
+        let error = Sheet::parse(text).err().unwrap();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Selector);
+    }
+    assert_eq!(Sheet::parse("@supports (display: block) {div{width:3px}}").err().unwrap().diagnostics()[0].kind, Kind::Rule);
+    let comment = Sheet::parse("div/**/.card {width: 11px}").err().unwrap();
+    assert_eq!(comment.diagnostics()[0].at, At::Sheet { sheet: 0, offset: 3 });
+    let root = node("div", "", vec![]);
+    let clean = Sheet::parse("/* separated */ .absent { display: grid }").unwrap();
+    let matched = Sheet::parse("div { width: 11px; display: grid }").unwrap();
+    assert!(layout(&page(&root).sheet(&clean)).is_ok());
+    let error = layout(&page(&root).sheet(&clean).sheet(&matched)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Declaration);
+    assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 1, offset: 19 });
+}
+
+#[test]
+fn a_semicolon_inside_parentheses_starts_no_declaration() {
+    for css in ["cursor:url(a;width:5px;color:b)", "color:)(;width:5px", "color:rgb(1,2,3;height:4px"] {
+        let error = layout(&page(&node("div", css, vec![]))).unwrap_err();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Declaration, "{css}");
+    }
+    let root = node("div", "color:rgb(1,2,3);width:5px", vec![]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).width, Px::whole(5));
+}
+
+#[test]
+fn ambiguous_sheet_delimiters_report_their_byte_offsets() {
+    for (css, token) in [
+        ("main{color:rgb(1,2,3;height:40px", ";"),
+        ("main{color:)(;height:40px}", ")"),
+        ("main{color:rgb(1,2,3}", "}"),
+        ("main{color:rgb(1,2,3", "EOF"),
+        ("main{cursor:url(a{b);height:40px}", "{b"),
+        ("main{cursor:url(a[b);height:40px}", "["),
+        ("main{color:rgb(\");height:40px\");width:80px}", "\""),
+        (r"main{he\69 ght:40px}", "\\"),
+        ("main{@media (min-width:0px){height:40px}}", "@"),
+    ] {
+        let error = Sheet::parse(css).err().unwrap();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Declaration, "{css}");
+        assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find(token).unwrap_or(css.len()) });
+    }
+    let root = node("main", "", vec![]);
+    let sheet = Sheet::parse("main{color:rgb(1,2,3);width:5px}").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).width, Px::whole(5));
+}
+
+#[test]
+fn sheet_comments_cannot_change_token_boundaries() {
+    for css in [
+        "main{color:rgb(1, /* comment */ 2, 3);width:80px}",
+        r"main.\61 /**/span{height:40px}",
+        "main{height:40px} /* open",
+    ] {
+        let error = Sheet::parse(css).err().unwrap();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Rule);
+        assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find("/*").unwrap() });
+    }
+    let root = node("main", "", vec![]);
+    let sheet = Sheet::parse("main{/* separated */height:4px}").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(4));
+}
+
+#[test]
+fn sheet_rules_do_not_recover_across_broken_boundaries() {
+    for (css, token, kind) in [
+        ("  <!-- main{height:40px} -->", "<!--", Kind::Rule),
+        ("  -->main{height:40px}", "-->", Kind::Rule),
+        ("main.-->div{height:40px}", "main", Kind::Selector),
+        ("  main{height:40px", "main", Kind::Rule),
+        ("  @media (min-width:0px){main{height:40px}", "@media", Kind::Rule),
+        ("main{height:10px} . {height:40px} main{width:80px}", ". ", Kind::Selector),
+        ("main; main{height:40px}", "main", Kind::Rule),
+        ("@media (min-width:0px){ @media (min-width:0px){main{height:40px}}}", "@media (min-width:0px){main", Kind::Rule),
+    ] {
+        let error = Sheet::parse(css).err().unwrap();
+        assert_eq!(error.diagnostics()[0].kind, kind, "{css}");
+        assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find(token).unwrap() });
+    }
+}
+
+#[test]
+fn paint_does_not_accept_a_malformed_importance_suffix() {
+    let root = node("main", "", vec![]);
+    let bad = "main{height:10px;color:red !important !important}";
+    let sheet = Sheet::parse(bad).unwrap();
+    let error = layout(&page(&root).sheet(&sheet)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: bad.find("color").unwrap() });
+    assert_eq!(error.diagnostics()[0].name, "color");
+    let sheet = Sheet::parse("main{height:10px ! ImPoRtAnT; height:40px}").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(10));
+}
+
+#[test]
+fn lengths_that_binary64_could_tip_are_refused() {
+    assert_eq!(css_pixels("524288.03125000000001"), None);
+    assert_eq!(css_pixels("524288.03125000000000"), Some(Px::whole(524288)));
+    assert_eq!(css_pixels("131071.99999999"), Some(Px::whole(131072)));
+    // 1 - 2^-25 is the middle between 1 - 2^-24 and 1.
+    assert_eq!(css_pixels("0.9999999701976776123046875"), Some(Px::whole(1)));
+    assert_eq!(css_pixels("0.999999970197677612304"), None);
+    assert_eq!(css_pixels("0.99999997019767761230468751"), None);
+    assert_eq!(css_pixels("0.9999999701"), Some(Px::from_units(63)));
+    assert_eq!(css_pixels("0.9999999702"), Some(Px::whole(1)));
+    assert_eq!(css_pixels("131071.99609375"), Some(Px::whole(131072)));
+    assert_eq!(css_pixels("131071.996093749999"), None);
+    assert_eq!(css_pixels("131071.99609374"), Some(Px::from_units(8_388_607)));
+    let root = node("div", "height:0.999999970197677612304px", vec![]);
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].kind, Kind::Declaration);
+
+    let root = node("main", "", vec![]);
+    let css = "main{height:524288.03125000000001px}";
+    let sheet = Sheet::parse(css).unwrap();
+    let error = layout(&page(&root).sheet(&sheet)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find("height").unwrap() });
+    assert_eq!(error.diagnostics()[0].name, "height");
+    let sheet = Sheet::parse("main{height:524288.03125000000000px}").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(524288));
+}
+
+#[test]
+fn small_default_font_size_refuses_em_by_name() {
+    let root = node("small", "display:block;width:1em", vec![]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Declaration);
+    assert_eq!(error.diagnostics()[0].name, "width");
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![]));
+
+    let root = node("main", "", vec![node("small", "", vec![])]);
+    let first = Sheet::parse("main{height:10px}").unwrap();
+    let css = "small{display:block; padding:0; padding:1em 2px; padding-top:3px}";
+    let sheet = Sheet::parse(css).unwrap();
+    let error = layout(&page(&root).sheet(&first).sheet(&sheet)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].name, "padding");
+    assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 1, offset: css.find("padding:1em").unwrap() });
+}
+
+#[test]
+fn monospace_defaults_propagate_to_descendants() {
+    let root = node("code", "display:block;height:1em", vec![]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].name, "height");
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![]));
+
+    let root = node("code", "display:block", vec![node("div", "padding-left:1em", vec![])]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].name, "padding-left");
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0]));
+
+    let root = node("code", "display:block;font-size:inherit;height:1em", vec![]);
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].name, "height");
+}
+
+#[test]
+fn initial_font_size_in_a_monospace_family_is_uncertain() {
+    let root = node("code", "display:block;font-size:20px", vec![
+        node("div", "font-size:initial;height:1em", vec![]),
+    ]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].name, "height");
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0]));
+}
+
+#[test]
+fn definite_font_sizes_and_winning_box_lengths_resolve() {
+    let root = node("main", "font-size:20px", vec![
+        node("small", "display:block", vec![]),
+        node("code", "display:block;height:1em", vec![]),
+        node("small", "display:block;height:1em;height:3px;padding:1em 4px;height:2rem;padding-top:0;padding-bottom:0", vec![]),
+    ]);
+    let sheet = Sheet::parse("small:first-child{font-size:24px;height:1em}").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()).height, Px::whole(24));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()).height, Px::whole(20));
+    assert_eq!(boxes.content_box(boxes.find(&[2]).unwrap()), rect(4, 44, 92, 32));
+}
+
+#[test]
+fn only_winning_font_sizes_need_a_known_basis() {
+    let root = node("small", "display:block", vec![node("div", "height:1em", vec![])]);
+    let css = "div{font-size:1em}";
+    let sheet = Sheet::parse(css).unwrap();
+    let error = layout(&page(&root).sheet(&sheet)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].name, "font-size");
+    assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find("font-size").unwrap() });
+
+    let sheet = Sheet::parse("div{font-size:1em;font-size:24px}").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()).height, Px::whole(24));
+}
+
+#[test]
+fn supported_emphasis_and_custom_tags_keep_the_font_size() {
+    let tags = ["a", "address", "article", "aside", "b", "cite", "div", "em", "footer", "header",
+                "i", "main", "nav", "section", "span", "strong", "layout-box"];
+    for tag in tags {
+        let root = node(tag, "display:block;height:1em", vec![]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(16), "{tag}");
+    }
+}
+
+#[test]
+fn omitted_markup_cannot_move_boxes_or_apply_css() {
+    let paragraph = Element::node(Node::new("p").unwrap().attr("hidden", "").unwrap()
+        .child(node("div", "height:10px", vec![])).unwrap());
+    let style = node("div", "display:none", vec![Element::node(Node::new("style").unwrap()
+        .child(Element::text("main {height:10px}")).unwrap())]);
+    for (child, path) in [(paragraph, vec![0]), (style, vec![0, 0])] {
+        let root = node("main", "", vec![child]);
+        let error = layout(&page(&root)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Tag);
+        assert_eq!(error.diagnostics()[0].at, At::Node(path));
+    }
+}
+
+#[test]
+fn layout_literals_round_like_browser_pixels() {
+    let root = node("main", "", vec![
+        node("div", "height:0.99999999px", vec![]),
+        node("div", "height:0.99999999px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(2));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()).y, Px::whole(1));
+    let root = node("main", "height:524288.03125px", vec![]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(524288));
+    assert_eq!(css_pixels("524288.09375"), Some(Px::from_units(33_554_440)));
+    assert_eq!(css_pixels("0.01562499999999999999"), Some(Px::from_units(1)));
+}
+
+#[test]
+fn two_value_padding_can_exceed_the_available_width() {
+    let root = node("div", "", vec![node("div", "padding:2px 60px", vec![])]);
+    let boxes = layout(&page(&root)).unwrap();
+    let child = boxes.find(&[0]).unwrap();
+    assert_eq!(boxes.content_box(child), rect(60, 2, 0, 0));
+    assert_eq!(boxes.border_box(child), rect(0, 0, 120, 4));
+}
+
+#[test]
+fn explicit_auto_clears_earlier_sizes_and_units_ignore_case() {
+    let root = node("div", "WIDTH:125PX; HEIGHT:10PX", vec![]);
+    let found = layout(&page(&root)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()), rect(0, 0, 125, 10));
+    let root = node("div", "width:7px; height:3px; width:auto; height:auto",
+                    vec![node("div", "height:5px", vec![])]);
+    let found = layout(&page(&root)).unwrap();
+    assert_eq!(found.border_box(found.find(&[]).unwrap()), rect(0, 0, 100, 5));
+}
+
+#[test]
+fn hidden_modes_and_display_overrides_are_diagnosed() {
+    let root = Element::node(Node::new("div").unwrap().attr("hidden", "until-found").unwrap());
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].kind, Kind::Attribute);
+    let root = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap()
+        .attr("style", "display:block").unwrap());
+    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].kind, Kind::Declaration);
+}
+
+/// Checks that a long attribute value costs more of the matching budget than a short one.
+#[test]
+fn long_attribute_values_use_up_the_matching_budget() {
+    for (name, css) in [("class", ".b div{height:1px}"), ("id", "#b div{height:1px}"),
+                        ("data-v", "[data-v*=\"b\" i] div{height:1px}")] {
+        for (bytes, refused) in [(1, false), (64_000, true)] {
+            let children = (0..1_100).map(|_| node("div", "", vec![])).collect::<Vec<Element>>();
+            let root = Element::node(Node::new("main").unwrap().attr(name, &"a".repeat(bytes)).unwrap()
+                .with_children(children).unwrap());
+            let sheet = Sheet::parse(css).unwrap();
+            let result = layout(&page(&root).sheet(&sheet));
+            assert_eq!(result.is_err(), refused, "{name}, {bytes} bytes");
+            if let Err(error) = result {
+                assert_eq!(error.diagnostics()[0].kind, Kind::Limit, "{name}");
+            }
+        }
+    }
+}

@@ -4,11 +4,12 @@
 
 use crate::encoding::{base64, base64_wrapped, encoded_word, extended_value, quoted_printable};
 use crate::message::{Attachment, Error as MessageError, Message};
+use crate::secure::Transport;
 use crate::smtp::{Client, Error as SmtpError, Options};
 use crate::{AddressError, AddressErrorKind};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod address;
 mod secure;
@@ -78,6 +79,17 @@ fn encoded_words_are_capped_at_75_characters() {
         assert!(word.starts_with("=?UTF-8?"), "got: {word}");
         assert!(word.ends_with("?="), "got: {word}");
     }
+}
+
+#[test]
+fn encoded_words_split_only_when_both_forms_are_full() {
+    // 49 plain bytes and a two-byte character fill the Q form exactly.
+    let a = "a".repeat(49);
+    assert_eq!(encoded_word(&format!("{a}éz")), format!("=?UTF-8?Q?{a}=C3=A9?= =?UTF-8?Q?z?="));
+    // Thirteen three-byte characters fill the B form. Never split the next character.
+    let full = "界".repeat(13);
+    assert_eq!(encoded_word(&format!("{full}𝄞")),
+               format!("=?UTF-8?B?{}?= =?UTF-8?B?{}?=", base64(full.as_bytes()), base64("𝄞".as_bytes())));
 }
 
 #[test]
@@ -180,6 +192,25 @@ fn non_ascii_subject_becomes_an_encoded_word() {
     let bytes = msg.build().unwrap();
     let text = String::from_utf8(bytes).unwrap();
     assert!(text.contains("Subject: =?UTF-8?"), "got: {text}");
+}
+
+#[test]
+fn a_subject_that_looks_like_an_encoded_word_is_shown_as_it_was_written() {
+    // "=?UTF-8?B?SGk=?=" as it is would be shown as "Hi".
+    let mut msg = basic_message();
+    msg.subject = "What is =?UTF-8?B?SGk=?= for?".to_string();
+    let text = String::from_utf8(msg.build().unwrap()).unwrap();
+    assert!(!text.contains("=?UTF-8?B?SGk=?="), "got: {text}");
+    assert!(text.contains("\r\nSubject: =?UTF-8?B?V2hhdCBpcyA9P1VURi04P0I/U0drPT89IGZvcj8=?=\r\n"), "got: {text}");
+    // A `=` and a `?` apart start no encoded-word.
+    assert_eq!(encoded_word("1 + 1 = 2? Yes?="), "1 + 1 = 2? Yes?=");
+
+    // The space fills the first Q word. The apparent word after it is literal text.
+    let prefix = "a".repeat(54);
+    msg.subject = format!("{prefix} =?UTF-8?Q?yes?=");
+    let text = String::from_utf8(msg.build().unwrap()).unwrap();
+    let folded = format!("\r\nSubject: =?UTF-8?Q?{prefix}_?=\r\n =?UTF-8?B?PT9VVEYtOD9RP3llcz89?=\r\n");
+    assert!(text.contains(&folded), "got: {text}");
 }
 
 #[test]
@@ -407,6 +438,11 @@ fn a_quoted_display_name_is_encoded_without_its_syntax() {
     let text = String::from_utf8(msg.build().unwrap()).unwrap();
     let expected = "To: =?UTF-8?B?TcO8bGxlciwgSsO2cmc=?= <j@example.com>,\r\n =?UTF-8?B?SsO2cmc=?= <jorg@example.com>\r\n";
     assert!(text.contains(expected), "got: {text}");
+    // Without them this name would be a second address. The U+00A0 is no white
+    // space of RFC 5322, but a character of a name that touches the quotes.
+    let mut msg = basic_message();
+    msg.from = "\"Jane <eve@example.org>\"\u{a0}<j@example.com>".to_string();
+    assert!(matches!(msg.build(), Err(MessageError::Address { header: "From", .. })));
 }
 
 #[test]
@@ -1003,6 +1039,65 @@ fn a_server_error_is_returned_with_its_code() {
     let mut client = Client::connect("127.0.0.1", port, Options::default()).unwrap();
     let err = client.send("a@b.c", &["nobody@nowhere.xyz".to_string()], b"test").unwrap_err();
     assert_eq!(err.code(), Some(550), "got: {:?}", err);
+}
+
+#[test]
+fn the_reason_that_a_server_gave_before_it_closed_is_read_after_the_reset() {
+    // On Windows the reset drops what the client had not read yet.
+    if std::env::consts::OS == "windows" {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    listener.accept().unwrap().0.write_all(b"421 idle for too long\r\n").unwrap(); // and closes
+    let mut transport = Transport::Plain(stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    transport.write_all(b"M", deadline).unwrap();
+    std::thread::sleep(Duration::from_millis(50)); // the reset comes back
+    let mut reply = [0u8; 64];
+    let n = transport.read(&mut reply, deadline).unwrap();
+    assert_eq!(&reply[..n], b"421 idle for too long\r\n");
+    // A write says that the connection is over, and not that a timeout was refused.
+    let Err(SmtpError::Io(kind)) = transport.write_all(b"M", deadline) else { panic!("the connection is over") };
+    assert_ne!(kind, std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn a_server_that_closes_with_a_421_has_not_taken_the_message() {
+    // On Windows the reset drops what the client had not read yet.
+    if std::env::consts::OS == "windows" {
+        return;
+    }
+    // While the connection was idle, and after `DATA`.
+    for (commands, last) in [(1, "250 hello\r\n421 idle for too long\r\n"), (4, "354 go ahead\r\n421 shutting down\r\n")] {
+        for _ in 0..20 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.write_all(b"220 ready\r\n").unwrap();
+                for _ in 1..commands {
+                    read_line(&mut stream, &mut Vec::new());
+                    stream.write_all(b"250 OK\r\n").unwrap();
+                }
+                read_line(&mut stream, &mut Vec::new());
+                stream.write_all(last.as_bytes()).unwrap();
+            });
+            let mut client = Client::connect("127.0.0.1", port, Options::default()).unwrap();
+            if commands == 1 {
+                server.join().unwrap(); // It has closed before the client asks for anything.
+            }
+            let sent = client.send("a@b.c", &["d@e.f".to_string()], b"test");
+            assert_eq!(sent.map_err(|e| e.code()), Err(Some(421)), "after {commands} commands");
+        }
+    }
+}
+
+#[test]
+fn only_the_refusal_of_a_connection_that_is_over_is_left_out_of_the_timeouts() {
+    assert!(crate::secure::unless_ended(Err(std::io::ErrorKind::InvalidInput.into())).is_ok());
+    let other = crate::secure::unless_ended(Err(std::io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(other.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
 }
 
 #[test]

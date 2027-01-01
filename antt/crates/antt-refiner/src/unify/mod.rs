@@ -236,7 +236,10 @@ impl<'h> Host<'h> for El<'_, 'h> {
     }
 
     fn catch_up(&mut self) -> bool {
-        self.unifier.failed = self.run_woken().err();
+        // (an error that is already there stays: it is what ends the comparison)
+        if self.unifier.failed.is_none() {
+            self.unifier.failed = self.run_woken().err();
+        }
         self.unifier.failed.is_none()
     }
 

@@ -1,0 +1,202 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXEmitted.ElementwiseState use
+    Expr, Registers, World, address, empty, eval-expr, in-range, materialize
+from PTXEmitted.ElementwiseStep use Abi, Concrete, Effect, Transfer, transfer
+from PTXEmitted.ElementwiseStep.Effect use branch, plain, read-cell, returned, write-cell
+from PTXEmitted.Emitted use Act, Instr, Thread, action, initial-thread
+from PTXEmitted.Emitted.Act use load, next, store
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, ◌∷◌
+from std.Option use Option, bind, none, none-ne-some, pbind, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data Event : Type 0 where
+  quiet : Event
+  guard : Event
+  read : ℕ → Event
+  write : ℕ → ℕ → Expr → Event
+  stop : Event
+
+abbrev instruction : {F : Type 0} → Abi → List Instr → World F → Thread F → Option (Act F)
+instruction abi code w = action w.add code abi.private-bytes w.env
+
+-- The existing model supplies each action. A load takes its value from
+-- the snapshot. The shape check puts every load before the sole write.
+pub data Replay (F : Type 0) (abi : Abi) (code : List Instr) (w : World F)
+    : List Event → Thread F → Type 0 where
+  finished : {s t : Thread F}
+      → s.halted ≡ false
+      → t.halted ≡ true
+      → instruction abi code w s ≡ some (next t)
+      → Replay F abi code w [ stop ] s
+  silent : {s t : Thread F} {events : List Event}
+      → s.halted ≡ false
+      → instruction abi code w s ≡ some (next t)
+      → Replay F abi code w events t
+      → Replay F abi code w (quiet ∷ events) s
+  guarded : {s t : Thread F} {events : List Event}
+      → s.halted ≡ false
+      → instruction abi code w s ≡ some (next t)
+      → Replay F abi code w events t
+      → Replay F abi code w (guard ∷ events) s
+  loaded : {s : Thread F} {events : List Event} {slot : ℕ} {k : F → Thread F}
+      → s.halted ≡ false
+      → instruction abi code w s ≡ some (load (address w.env slot) k)
+      → Replay F abi code w events (k (w.memory (address w.env slot)))
+      → Replay F abi code w (read slot ∷ events) s
+  stored : {s t : Thread F} {events : List Event} {slot : ℕ} {expr : Expr}
+      → s.halted ≡ false
+      → instruction abi code w s ≡ some (store (address w.env slot) (eval-expr w expr) t)
+      → Replay F abi code w events t
+      → Replay F abi code w (write s.pc slot expr ∷ events) s
+
+pub record Walk (abi : Abi) (code : List Instr) (inside : Bool) (pc : ℕ) (s : Registers)
+    : Type 1 where
+  events : List Event
+  replay : (F : Type 0) (w : World F)
+      → in-range abi.length-slot w.env ≡ inside
+      → Replay F abi code w events (materialize abi.length-slot w pc false s)
+
+abbrev StepAt : (abi : Abi) → List Instr → ℕ → Registers → Effect → Type 1
+StepAt abi code pc s effect =
+    (F : Type 0) (w : World F)
+    → Concrete abi w pc s effect (instruction abi code w (materialize abi.length-slot w pc false s))
+
+abbrev at-instruction : (abi : Abi) (code : List Instr) (pc : ℕ) (s : Registers) (insn : Instr)
+    → get_elem? code pc ≡ some insn
+    → (step : Transfer abi pc s insn) → StepAt abi code pc s step.effect
+at-instruction abi code pc s instr found step F w = rw found (step.valid F w)
+
+abbrev walk : (fuel : ℕ) (abi : Abi) (code : List Instr) (inside : Bool) (pc : ℕ) (s : Registers)
+    → Option (Walk abi code inside pc s)
+walk zero abi code inside pc s = none
+walk (suc fuel) abi code inside pc s = pbind (get_elem? code pc) λ instr found.
+    bind (transfer abi pc s instr) λ step.
+      let witnessed = at-instruction abi code pc s instr found step in
+      (elim step.effect
+          as (λ effect. StepAt abi code pc s effect → Option (Walk abi code inside pc s)) [
+            | plain t ↦ λ here. bind (walk fuel abi code inside (pc + 1) t) λ tail. some (record {
+              events = quiet ∷ tail.events;
+              replay = λ F w test. silent refl (here F w) (tail.replay F w test);
+            })
+            | read-cell slot t ↦ λ here. bind (walk fuel abi code inside (pc + 1) t) λ tail.
+                some (record {
+                  events = read slot ∷ tail.events;
+                  replay = λ F w test.
+                      let (resume, act, matched) = here F w in
+                      loaded refl act (rw matched (tail.replay F w test));
+                })
+            | write-cell slot expr ↦ λ here. bind (walk fuel abi code inside (pc + 1) s) λ tail.
+                some (record {
+                  events = write pc slot expr ∷ tail.events;
+                  replay = λ F w test. stored refl (here F w) (tail.replay F w test);
+                })
+            | branch target ↦ λ here.
+                cond (ltb pc target)
+                  (let selected = cond inside (pc + 1) target in
+                    bind (walk fuel abi code inside selected s) λ tail. some (record {
+                      events = guard ∷ tail.events;
+                      replay = λ F w test.
+                          let choose : Bool → Option (Act F) = λ bit. some (next
+                              (materialize abi.length-slot w (cond bit (pc + 1) target) false s)) in
+                          guarded refl (here F w ∙ ap choose test) (tail.replay F w test);
+                    }))
+                  none
+            | returned ↦ λ here.
+                some (record { events = [ stop ]; replay = λ F w _. finished refl refl (here F w) })
+          ])
+        witnessed
+
+pub record Store : Type 0 where
+  pub pc : ℕ
+  pub slot : ℕ
+  pub expr : Expr
+
+pub record Certificate : Type 0 where
+  pub inputs : List ℕ
+  pub output : Store
+  pub active-turns : ℕ
+  pub inactive-turns : ℕ
+
+abbrev before-guard : List Event → Option (List Event)
+before-guard (quiet ∷ rest) = before-guard rest
+before-guard (guard ∷ rest) = some rest
+before-guard _ = none
+
+abbrev returns : List Event → Bool
+returns (quiet ∷ rest) = returns rest
+returns [ stop ] = true
+returns _ = false
+
+abbrev includes : ℕ → List ℕ → Bool
+includes slot [] = false
+includes slot (k ∷ rest) = cond (eqb slot k) true (includes slot rest)
+
+abbrev active-body : List Event → List ℕ → Option (List ℕ × Store)
+active-body (quiet ∷ rest) slots = active-body rest slots
+active-body (read slot ∷ rest) slots = active-body rest (slot ∷ slots)
+active-body (write pc slot expr ∷ rest) slots =
+    cond (includes slot slots) none (
+      cond (returns rest) (some (reverse slots, record { pc = pc; slot = slot; expr = expr })) none)
+active-body _ _ = none
+
+abbrev pub summarize : List Event → List Event → Option Certificate
+summarize active inactive = bind (before-guard inactive) λ inactive-body.
+    cond (returns inactive-body)
+      (bind (before-guard active) λ body. bind (active-body body []) λ (slots, output).
+        some (record {
+          inputs = slots;
+          output = output;
+          active-turns = length active;
+          inactive-turns = length inactive;
+        }))
+      none
+
+pub record Checked (abi : Abi) (code : List Instr) : Type 1 where
+  active : Walk abi code true 0 empty
+  inactive : Walk abi code false 0 empty
+  details : Certificate
+  shape : summarize active.events inactive.events ≡ some details
+
+abbrev checked : (abi : Abi) (code : List Instr) → Option (Checked abi code)
+checked abi code = bind (walk (length code) abi code true 0 empty) λ active.
+    bind (walk (length code) abi code false 0 empty) λ inactive.
+      pbind (summarize active.events inactive.events) λ details shape.
+        some (record { active = active; inactive = inactive; details = details; shape = shape })
+
+abbrev pub check : Abi → List Instr → Option Certificate
+check abi code = bind (checked abi code) λ proof. some proof.details
+
+pub record Accepted (abi : Abi) (code : List Instr) (cert : Certificate) : Type 1 where
+  pub active-events : List Event
+  pub inactive-events : List Event
+  pub shape : summarize active-events inactive-events ≡ some cert
+  pub active-replay : (F : Type 0) (w : World F)
+      → in-range abi.length-slot w.env ≡ true
+      → Replay F abi code w active-events (initial-thread w.initial)
+  pub inactive-replay : (F : Type 0) (w : World F)
+      → in-range abi.length-slot w.env ≡ false
+      → Replay F abi code w inactive-events (initial-thread w.initial)
+
+pub check-sound : (abi : Abi) (code : List Instr) (cert : Certificate)
+    → check abi code ≡ some cert
+    → Accepted abi code cert
+unfolding bind
+check-sound abi code cert successful = finish (checked abi code) successful
+  where
+    finish : (result : Option (Checked abi code))
+        → bind result (λ accepted. some accepted.details) ≡ some cert
+        → Accepted abi code cert
+    finish none p = absurd (none-ne-some cert p)
+    finish (some answer) p = record {
+      active-events = answer.active.events;
+      inactive-events = answer.inactive.events;
+      shape = answer.shape ∙ p;
+      active-replay = answer.active.replay;
+      inactive-replay = answer.inactive.replay;
+    }

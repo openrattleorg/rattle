@@ -44,9 +44,29 @@ pub fn prim_tactics()
 /// `entry`: the module whose text the session has in hand, or `""` for a host's entry. `None`: neither, and the caller asks [`crate::interface::Met::have_stayed`] at its end.
 pub(super) fn prelude_over(
     scope: &mut GlobalTable,
-    (opts, entry): (&CheckOptions, Option<&str>),
+    asked: (&CheckOptions, Option<&str>),
     resolve: &mut Resolve<'_>,
 ) -> Result<(CheckOptions, Prelude), PreludeError> {
+    let settled = settled(asked, resolve)?;
+    let opts = settled.opts.clone();
+    let prelude;
+    (*scope, prelude) = settled.opens()?;
+    Ok((opts, prelude))
+}
+
+/// What a session is opened under, once all is asked that its resolver is asked first.
+pub(super) struct Settled {
+    pub opts: CheckOptions,
+    /// what the check takes over interfaces, if it does
+    pub met: Option<crate::interface::Met>,
+    project_file: Option<std::path::PathBuf>,
+}
+
+/// The first half of [`prelude_over`].
+pub(super) fn settled(
+    (opts, entry): (&CheckOptions, Option<&str>),
+    resolve: &mut Resolve<'_>,
+) -> Result<Settled, PreludeError> {
     let (mut opts, plugins, looks_again) = (opts.clone(), resolve.plugins(), entry.is_none());
     if opts.cache.is_some() && !resolve.names_are_fixed() {
         let why = "this check has a cache, and a name may mean another module than when the cache was filled: give each library a name of its own, have a resolver of your own say `names_are_fixed`, or run without the cache";
@@ -159,7 +179,55 @@ pub(super) fn prelude_over(
     }
     let project = resolve.project().map(|(project, _)| project);
     let opts = opts.over(project).map_err(PreludeError::Project)?;
-    let file = project.map(|project| project.file.as_path());
+    Ok(Settled {
+        opts,
+        met: over_interfaces.then_some(met),
+        project_file: project.map(|project| project.file.clone()),
+    })
+}
+
+impl Settled {
+    /// The second half of [`prelude_over`], with the rows of the built-in modules. It asks no resolver.
+    pub(super) fn opens(self) -> Result<(GlobalTable, Prelude), PreludeError> {
+        let mut scope = GlobalTable::default();
+        let prelude = opened(&mut scope, self)?;
+        Ok((scope, prelude))
+    }
+
+    /// [`Settled::opens`] on a thread of `threads`, for a check over no interfaces: then nothing that comes before the first group is elaborated asks what it gives. `None`: no
+    /// thread can be had, or a limit on address space or data could leave its stack no room beside the session's arena.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn opens_beside<'s>(
+        &self,
+        threads: &'s std::thread::Scope<'s, '_>,
+    ) -> Option<std::thread::ScopedJoinHandle<'s, Result<(GlobalTable, Prelude), PreludeError>>>
+    {
+        let has_room = antt_text::pool::limit_on_stacks().is_none();
+        (self.met.is_none() && has_room).then_some(())?;
+        let (opts, project_file) = (self.opts.clone(), self.project_file.clone());
+        let bytes = antt_terms::STACK_BYTES;
+        let opens = move || {
+            let stack = antt_terms::StackBudget::at_thread_entry(bytes);
+            let limits = opts.limits.with_stack(stack);
+            let its = Settled {
+                opts: CheckOptions { limits, ..opts },
+                met: None,
+                project_file,
+            };
+            its.opens()
+        };
+        let thread = std::thread::Builder::new().name("antt-prelude".into());
+        thread.stack_size(bytes).spawn_scoped(threads, opens).ok()
+    }
+}
+
+fn opened(scope: &mut GlobalTable, settled: Settled) -> Result<Prelude, PreludeError> {
+    let Settled {
+        opts,
+        met,
+        project_file,
+    } = settled;
+    let file = project_file.as_deref();
     // (the files of a cache hold the prelude's hashes)
     #[cfg(antt_second_reading)]
     let _as_ever = crate::second_reading::off();
@@ -192,10 +260,10 @@ pub(super) fn prelude_over(
     prelude.table.heads = opts.heads;
     prelude.table.parts_of_the_goal = opts.parts_of_the_goal.clone();
     prelude.table.is_asked_under(&opts);
-    if over_interfaces {
+    if let Some(met) = met {
         prelude.table.rests().will_be_over(met);
     }
-    Ok((opts, prelude))
+    Ok(prelude)
 }
 
 /// Elaborate the built-in prelude into fresh kernel and elaborator tables whose scope entries

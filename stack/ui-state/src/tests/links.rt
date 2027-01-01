@@ -14,6 +14,8 @@ enum Page {
     Spin(u32),
     /// A chain of `n` redirects down to `Home`.
     Chain(u32),
+    BrokenRedirect,
+    EmptySegment,
 }
 
 impl Route for Page {
@@ -24,6 +26,7 @@ impl Route for Page {
             ["old"] => Some(Page::Old),
             ["spin", n] => n.parse().ok().map(Page::Spin),
             ["chain", n] => n.parse().ok().map(Page::Chain),
+            ["broken"] => Some(Page::BrokenRedirect),
             _ => None,
         }
     }
@@ -34,6 +37,8 @@ impl Route for Page {
             Page::Old => vec!["old".into()],
             Page::Spin(n) => vec!["spin".into(), n.to_string()],
             Page::Chain(n) => vec!["chain".into(), n.to_string()],
+            Page::BrokenRedirect => vec!["broken".into()],
+            Page::EmptySegment => vec![String::new()],
         }
     }
     fn view(&self) -> Element {
@@ -48,6 +53,7 @@ impl Route for Page {
             Page::Spin(n) => Some(Page::Spin(n + 1)),
             Page::Chain(0) => Some(Page::Home),
             Page::Chain(n) => Some(Page::Chain(n - 1)),
+            Page::BrokenRedirect => Some(Page::EmptySegment),
             _ => None,
         }
     }
@@ -137,6 +143,16 @@ fn a_link_is_read_as_the_browser_reads_it() {
     assert!(history.follow(&anchor("/po\tst/2", &[]), Click::plain()).unwrap());
     assert!(!history.follow(&anchor("/\t/example.org/", &[]), Click::plain()).unwrap());
     assert_eq!(urls(&history), (vec!["/", "/post/2"], 1));
+}
+
+#[test]
+fn redirected_returns_the_end_of_a_short_chain() {
+    assert_eq!(Location::Page(Page::Chain(1)).redirected(), Ok(Location::Page(Page::Home)));
+}
+
+#[test]
+fn redirected_rejects_a_target_with_an_empty_segment() {
+    assert_eq!(Location::Page(Page::BrokenRedirect).redirected(), Err(BadLink));
 }
 
 #[test]

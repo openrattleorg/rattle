@@ -212,6 +212,66 @@ pub unsafe extern "C" fn block_sums(values: *const u32, sums: *mut u32) {
     }
 }
 
+/// Kernels that join each block's numbers into one, halving in the memory that its threads share. A thread past the end
+/// brings the number that changes nothing, so any `n` will do, 0 too.
+///
+/// The host launches the kernel again on the results until one is left. Which numbers are joined with which depends
+/// only on `n` and the number of threads in a block, not on the order in which threads or blocks run. So a sum of
+/// floats is the same on every run, though it may differ from a sum from left to right.
+macro_rules! reductions {
+    ($($(#[$doc:meta])* $name:ident: $number:ty, $nothing:expr, |$a:ident, $b:ident| $join:expr;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// `values` leads to `n` numbers and `results` to one for each block, in the device's memory. A block has a
+        /// power of two threads and 4 bytes of shared memory for each. The launch has fewer than 2^32 threads.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(values: *const $number, results: *mut $number, n: u32) {
+            let thread = rattle_gpu_thread_index_x();
+            let shared = rattle_gpu_shared_memory().cast::<$number>();
+            let index = index();
+            let own = if index < n { unsafe { *values.add(index as usize) } } else { $nothing };
+            unsafe { *shared.add(thread as usize) = own };
+            let mut width = rattle_gpu_block_dim_x() / 2;
+            while width > 0 {
+                rattle_gpu_sync_threads();
+                if thread < width {
+                    unsafe {
+                        let to = shared.add(thread as usize);
+                        let $a = *to;
+                        let $b = *shared.add(thread.wrapping_add(width) as usize);
+                        *to = $join;
+                    }
+                }
+                width /= 2;
+            }
+            if thread == 0 {
+                unsafe { *results.add(rattle_gpu_block_index_x() as usize) = *shared };
+            }
+        }
+    )*};
+}
+
+reductions! {
+    /// Adds, wrapping.
+    sum_u32: u32, 0, |a, b| a.wrapping_add(b);
+    /// The least number, or `u32::MAX` of none.
+    least_u32: u32, u32::MAX, |a, b| if b < a { b } else { a };
+    /// The greatest number, or 0 of none.
+    greatest_u32: u32, 0, |a, b| if b > a { b } else { a };
+    /// The least number, or `i32::MAX` of none.
+    least_i32: i32, i32::MAX, |a, b| if b < a { b } else { a };
+    /// The greatest number, or `i32::MIN` of none.
+    greatest_i32: i32, i32::MIN, |a, b| if b > a { b } else { a };
+    /// Adds floats, rounding at each step. The sum of none is -0.0, which changes no float it is added to.
+    sum_f32: f32, -0.0, |a, b| a + b;
+    /// The least float, or infinity of none. A NaN among them makes the result a NaN.
+    least_f32: f32, f32::INFINITY, |a, b| if b < a || b != b { b } else { a };
+    /// The greatest float, or minus infinity of none. A NaN among them makes the result a NaN.
+    greatest_f32: f32, f32::NEG_INFINITY, |a, b| if b > a || b != b { b } else { a };
+}
+
 /// Every thread combines its number into the same six cells.
 ///
 /// # Safety

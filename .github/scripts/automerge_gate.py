@@ -35,10 +35,10 @@ from pathlib import Path
 import landing_proofs
 import review_hold
 import trusted_base
-from red_runs import ADVISORY, PASSING, had_a_machine
+from red_runs import ADVISORY, LANDING, PASSING, had_a_machine, needs_landing
 
 ROOT = Path(__file__).resolve().parents[2]
-OWNER_ALONE = "@" + review_hold.OWNER
+OWNER_ALONE = trusted_base.OWNER_ALONE
 
 # Plain words for each reason, as the bot's comment says them.
 REASONS = {
@@ -154,30 +154,8 @@ def load_policy(text):
     return out
 
 
-def owner_rules(text):
-    """CODEOWNERS as (pattern, owners) pairs, in file order."""
-    rules = []
-    for raw in text.splitlines():
-        parts = raw.split("#", 1)[0].split()
-        if parts:
-            rules.append((parts[0], tuple(parts[1:])))
-    return rules
-
-
-def _matches(path, pat):
-    """One reading of CODEOWNERS: trusted_base.py's. A form that it refuses never matches, so it never clears an owner."""
-    if pat == "*":
-        return True
-    return any(form.match(pat) for form in trusted_base.FORMS) and trusted_base.trusted(path, [pat])
-
-
-def owners(path, rules):
-    """GitHub's rule: the last matching line decides; a line with no owner clears it."""
-    found = (OWNER_ALONE,)  # fail closed: a path no line matches is treated as the owner's
-    for pat, names in rules:
-        if _matches(path, pat):
-            found = names
-    return found
+owner_rules = trusted_base.owner_rules
+owners = trusted_base.owners_of
 
 
 def owned(path, rules):
@@ -601,12 +579,13 @@ def file_reasons(f, ctx):
     return out
 
 
-def checks_reasons(checks):
+def checks_reasons(checks, files=None):
     """Every check on the head finished and passed, and the required ones ran in Actions."""
     if not checks:
         return {"ci"}
+    landing = files is None or needs_landing(f["path"] for f in files)
     for c in checks:
-        if c.get("name") in ADVISORY:
+        if c.get("name") in ADVISORY or (c.get("name") == LANDING and not landing):
             continue
         if c.get("status") != "completed" or c.get("conclusion") not in PASSING:
             return {"ci"}
@@ -617,17 +596,13 @@ def checks_reasons(checks):
     return set()
 
 
-LANDING = "devloop --landing (Linux x86-64)"
-
-
 def untested(files, checks):
     """True when a change to antt code lacks a passed landing gate.
 
-    ci-ok only builds antt and checks std; the tests run in the landing gate, which
-    is advisory (#5). So the bot merges antt code only after that gate passed.
+    ci-ok only builds antt and checks std. The landing gate is required through
+    trusted-base, and this direct check closes the gap before its run appears.
     """
-    code = any(f["path"].startswith("antt/") and not f["path"].startswith("antt/docs/")
-               and not f["path"].endswith(".md") for f in files)
+    code = needs_landing(f["path"] for f in files)
     return code and not any(c.get("name") == LANDING and c.get("app") == "github-actions"
                             and c.get("conclusion") == "success" for c in checks or [])
 
@@ -697,7 +672,7 @@ def judge(pr, files, checks, ctx):
         reasons.add("threads")
     if pr.get("moved"):
         reasons.add("moved")
-    reasons |= checks_reasons(checks)
+    reasons |= checks_reasons(checks, files)
 
     if files is None:
         if not pr.get("moved"):

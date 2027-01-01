@@ -3,7 +3,8 @@
 
 //! A copy of the workspace for the check command, in which each open file has
 //! the editor's text. Only the open files and the folders that hold them are
-//! made anew: all else is a link to the workspace.
+//! made anew: all else is a link to the workspace. Also owns the platform
+//! operations for identifying and opening workspace files.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -125,4 +126,57 @@ fn create(folder: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn link(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "the check needs symbolic links as macOS and Linux have them"))
+}
+
+/// A pipe can replace a regular file between the metadata check and open.
+#[cfg(unix)]
+pub fn open_for_search(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = fs::OpenOptions::new();
+    // O_NONBLOCK differs between the Unix ABIs.
+    let nonblock = if !cfg!(any(target_os = "linux", target_os = "android")) {
+        4 // macOS and the BSDs
+    } else if cfg!(any(target_arch = "mips", target_arch = "mips64",
+                       target_arch = "mips32r6", target_arch = "mips64r6")) {
+        0x80
+    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        0x4000
+    } else {
+        0x800
+    };
+    options.custom_flags(nonblock);
+    options.read(true).open(path)
+}
+
+#[cfg(not(unix))]
+pub fn open_for_search(path: &Path) -> io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+/// Ask about the handle. The path used to open it may already point elsewhere.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn opened_path(file: &fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn opened_path(file: &fs::File) -> Option<PathBuf> {
+    foreign::path::of_file(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn opened_path(_: &fs::File) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
+pub fn replaced(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (before.dev(), before.ino()) != (after.dev(), after.ino())
+}
+
+#[cfg(not(unix))]
+pub fn replaced(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    false
 }

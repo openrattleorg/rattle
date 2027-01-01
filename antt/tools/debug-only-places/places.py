@@ -28,8 +28,11 @@ HEADER = re.compile(
     r"(fn\b|mod\b|struct\b|enum\b|union\b|trait\b|impl\b|macro_rules!)\s*((?:<[^{;]*?>\s*)?[^{;(]*)",
     re.M,
 )
-RAW_STRING = re.compile(r'[bc]?r(#*)"')
-CHAR = re.compile(r"'(?:\\.[^']*|[^\\'])'")
+# A line comment, a string or a char literal, or the start of a block comment or of a raw string, whose #s are group 1.
+NOT_CODE = re.compile(
+    r"""//[^\n]*|/\*|[bc]?r(#*)"|"[^"\\]*(?:\\[\s\S][^"\\]*)*\\?"?|'(?:\\.[^']*|[^\\'])'"""
+)
+BLOCK_COMMENT_MARK = re.compile(r"/\*|\*/")
 TEST_MODULE = re.compile(
     r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;"
 )
@@ -43,45 +46,25 @@ def blanked(src):
     """src with comments, strings and char literals, delimiters included, turned to spaces (newlines
     kept). Raises Unreadable if the brackets of what is left do not pair up: then some code may have
     been taken for a string or a comment, and a place in it would be missed."""
-    out, i, n = list(src), 0, len(src)
-    while i < n:
-        c, two = src[i], src[i : i + 2]
-        if two == "//":
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-        elif two == "/*":
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if src[j : j + 2] == "/*":
-                    depth, j = depth + 1, j + 2
-                elif src[j : j + 2] == "*/":
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-        elif m := RAW_STRING.match(src, i):
-            j = src.find('"' + m.group(1), m.end())
-            j = n if j < 0 else j + 1 + len(m.group(1))
-        elif c == '"':
-            j = i + 1
-            while j < n and src[j] != '"':
-                j += 2 if src[j] == "\\" else 1
-            j += 1
-        elif c == "'" and (m := CHAR.match(src, i)):
-            j = m.end()
-        else:
-            i += 1
-            continue
-        for k in range(i, min(j, n)):
-            if out[k] != "\n":
-                out[k] = " "
+    out, i, n = [], 0, len(src)
+    while m := NOT_CODE.search(src, i):
+        j = m.end()
+        if m[0] == "/*":
+            depth = 1
+            while depth and (mark := BLOCK_COMMENT_MARK.search(src, j)):
+                depth, j = depth + (1 if mark[0] == "/*" else -1), mark.end()
+            j = n if depth else j
+        elif m[1] is not None:
+            j = src.find('"' + m[1], j)
+            j = n if j < 0 else j + 1 + len(m[1])
+        out += src[i : m.start()], re.sub(r"[^\n]", " ", src[m.start() : j])
         i = j
-    code, open_ = "".join(out), []
-    for c in code:
+    code, open_ = "".join(out) + src[i:], []
+    for c in re.findall(r"[][(){}]", code):
         if c in "([{":
             open_.append(c)
-        elif c in ")]}":
-            if not open_ or open_.pop() + c not in ("()", "[]", "{}"):
-                raise Unreadable
+        elif not open_ or open_.pop() + c not in ("()", "[]", "{}"):
+            raise Unreadable
     if open_:
         raise Unreadable
     return code
@@ -111,8 +94,10 @@ def groups_in(code):
     """{item: number of places} for one file's blanked code. The item is the innermost fn around the
     place, with the type or trait whose block it stands in; outside any fn, the innermost named item."""
     found, stack, pending, round_, line, seen = {}, [], None, 0, 1, set()
-    headers = {m.start(1): m for m in HEADER.finditer(code)}
     places = {m.start() for m in PLACE.finditer(code)}
+    if not places:
+        return found
+    headers = {m.start(1): m for m in HEADER.finditer(code)}
     for i, c in enumerate(code):
         if i in headers:
             m = headers[i]

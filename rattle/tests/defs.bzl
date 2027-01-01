@@ -125,6 +125,8 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
     NAME.baseline is the same program from the baseline generator, and it has a test too.
     A program with `o3` or `baseline` has no such twin.
     With `optimize_too`, NAME.o3 and NAME.o3_crates are built at O3, as one program and crate by crate.
+    These are twins of NAME: they take NAME's MIR and theorem, unless NAME calls foreign code. Each gets an executable of its
+    own, and a verdict or a build of its own; an unproved NAME's .baseline twin links NAME's objects.
     A verdict, or a build at O3, fails if its first try does.
     With `loopback`, its tests need a network of their own, so they run only when named.
     So do those of a program that names a `processor`, which the machine may lack.
@@ -132,6 +134,8 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
     """
     rattle_binary(name = name, **({"fallback": False} | kwargs))
     kwargs.pop("fuel", None)
+    if kwargs.get("cc_deps") == None and kwargs.get("rust_deps") == None:
+        kwargs["twin_of"] = name
     programs = [name]
     if not kwargs.get("o3") and not kwargs.get("baseline"):
         rattle_binary(name = name + ".baseline", **(kwargs | {"baseline": True}))
@@ -155,7 +159,7 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
             tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") else kwargs.get("tags", []) + ["runs_program"],
         )
     if interpret and not input:
-        interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output)
+        interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output, tags = kwargs.get("tags", []))
 
 def joined_test(name, status = 0, **kwargs):
     """Joins a library to an image that has a foreign `main`. NAME_test runs that, as for a program."""

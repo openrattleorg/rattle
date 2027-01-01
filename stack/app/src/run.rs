@@ -9,7 +9,7 @@
 //! and disk image tools, and starting the programs `doctor` asks about.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -191,9 +191,12 @@ pub fn changes(dir: PathBuf, poll: Duration, page: Option<&str>) -> Response {
 }
 
 /// Serves `dir` at http://127.0.0.1:`port`/ until the process is stopped.
+/// The error names the folder that can't be read, or the address that can't be
+/// listened on.
 pub fn serve(dir: &Path, port: u16) -> io::Result<()> {
-    let router = router(dir)?;
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let router = router(dir).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot listen on 127.0.0.1:{port}: {e}")))?;
     eprintln!("app: serving {} at http://{}/", dir.display(), listener.local_addr()?);
     server::serve(listener, router)
 }
@@ -327,7 +330,7 @@ pub fn package(ask: &Package) -> Result<Packaged, String> {
         put(resources.join(package::ICON), &package::icns(&png).map_err(|e| format!("{}: {e}", path.display()))?)?;
     }
     let inside = contents.join("MacOS").join(program);
-    fs::copy(ask.program, &inside).map_err(|e| shown(ask.program, e))?;
+    copy_file(ask.program, &inside).map_err(|e| shown(ask.program, e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -465,6 +468,20 @@ impl Drop for Work {
     }
 }
 
+/// Copies what is in a file, and its permissions. On a Mac `fs::copy` would also take Finder's marks on the
+/// file, which `codesign` refuses, and a lock, with which the copy could not be deleted again.
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    // Nobody else can open it before it has its permissions, and it has them before the content.
+    let mut new = File::options();
+    new.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    let mut target = new.open(to)?;
+    target.set_permissions(source.metadata()?.permissions())?;
+    io::copy(&mut source, &mut target).map(|_| ())
+}
+
 /// Copies the files and folders of `from` into `to`, which is there. A link is
 /// refused: outside this machine it would point at nothing, or at the wrong file.
 fn copy_folder(from: &Path, to: &Path) -> Result<(), String> {
@@ -479,7 +496,7 @@ fn copy_folder(from: &Path, to: &Path) -> Result<(), String> {
         } else if kind.is_file() {
             // Finder's own notes about a folder.
             if entry.file_name() != ".DS_Store" {
-                fs::copy(&path, &target).map_err(|e| shown(&path, e))?;
+                copy_file(&path, &target).map_err(|e| shown(&path, e))?;
             }
         } else {
             return Err(format!("{}: only files and folders can go into an app", path.display()));

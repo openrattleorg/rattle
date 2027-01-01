@@ -61,6 +61,11 @@ impl Write for Pipe {
     }
 }
 
+/// `out` with no time in its `Date` lines: two answers can come a second apart. The lines stay, where they were.
+fn undated(out: &str) -> String {
+    out.split_inclusive("\r\n").map(|line| if line.starts_with("Date: ") { "Date: \r\n" } else { line }).collect()
+}
+
 /// What the server writes for `input`.
 fn exchange(router: &Router<Handler>, input: &str) -> String {
     let mut pipe = Pipe { input: Cursor::new(input.as_bytes().to_vec()), output: Vec::new() };
@@ -135,7 +140,7 @@ fn a_wrapped_router_answers_as_the_bare_router_does() {
         "GET /u/%zz HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
         "GET /hi HTTP/1.0\r\n\r\n",
     ] {
-        let (bare, through) = (exchange(&routes(), input), exchange(&wrapped, input));
+        let (bare, through) = (undated(&exchange(&routes(), input)), undated(&exchange(&wrapped, input)));
         assert_eq!(bare, through, "{input}");
         assert!(bare.starts_with("HTTP/1.1 "));
     }

@@ -145,6 +145,21 @@ for the saved vector-add instructions when each grid thread gets at least
 45 turns. Inactive threads return after 23 turns. The proof uses interleaved
 instructions with immediate store visibility. [Emitted vector add](EMITTED.md)
 
+## Checking an elementwise listing
+
+`ElementwiseCheck.check` takes decoded instructions and an ABI declaring the
+pointer slots, the length slot and the size of the private frame. It follows
+the two forward paths from the unsigned index guard. It recognizes the flat
+grid index and addresses of the form base plus four times that index. The
+certificate records the input slots in load order, the output slot, its
+stored expression and program counter, and both path lengths including `ret`.
+
+`check-sound` gives a one-thread replay for either outcome of the guard. Each
+step is an action of the existing interpreter. The replay evaluates loads and
+the stored expression against a supplied snapshot of memory.
+`ElementwiseVectorAdd.vector-add-accepted` computes the certificate for the
+saved vector-add listing, with 45 active turns and 23 inactive turns.
+
 ## Native computation and semantic limits
 
 The project enables the `nat` native extension. Arithmetic in the `refl`

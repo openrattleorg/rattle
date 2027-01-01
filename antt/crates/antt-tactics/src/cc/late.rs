@@ -22,6 +22,9 @@ const FOR_LAMBDAS: u64 = 250_000;
 const FOR_A_PAIR: [u64; 2] = [50_000, 100_000];
 /// The steps in which to see that a type has one element.
 const AT_A_GLANCE: u64 = 1_000;
+/// The calls of λs that one round holds at once: there is one for each application and each λ that its function equals, so
+/// their number can be the square of the graph's. Those beyond it are taken in the next round.
+const CALLS_AT_ONCE: usize = 1 << 16;
 
 #[derive(Clone, Default)]
 pub struct Late {
@@ -282,7 +285,7 @@ impl Cc<'_, '_, '_> {
     /// A call of what equals a λ computes.
     pub fn by_lambdas(&mut self) -> Result<(), Came> {
         let now = Some((self.s.graph.len(), self.s.classes.unions));
-        if self.s.late.in_vain == now || self.calls_of_lambdas().is_empty() {
+        if self.s.late.in_vain == now || self.calls_of_lambdas(1).is_empty() {
             return Ok(());
         }
         self.tries_aside(FOR_LAMBDAS.min(self.tc.room() / 2), |cc| {
@@ -301,7 +304,8 @@ impl Cc<'_, '_, '_> {
     }
 
     /// Each application whose function equals a λ, by that and its argument, if it is new.
-    fn calls_of_lambdas(&self) -> Vec<[Id; 2]> {
+    /// At most `most` of them, so that the memory they take goes by the graph.
+    fn calls_of_lambdas(&self, most: usize) -> Vec<[Id; 2]> {
         let (s, mut lambdas) = (&self.s, Map::<Id, Vec<Id>>::default());
         for n in s.graph.ids() {
             if let Node::Lam(Binder::Term, _) = self.tc.m.node(s.graph[n].term)
@@ -323,13 +327,17 @@ impl Cc<'_, '_, '_> {
             all.map(move |&it| [it, x])
                 .filter(|it| !s.late.called.contains(it))
         };
-        calls.flat_map(each).collect()
+        calls.flat_map(each).take(most).collect()
     }
 
     /// Whether there was such a call. It ends where the sides are joined.
     fn calls_lambdas(&mut self) -> bool {
-        let all = self.calls_of_lambdas();
+        let all = self.calls_of_lambdas(CALLS_AT_ONCE);
         self.tc.spend(self.s.graph.len() as u64 / 8);
+        // (with more than one round holds, each further round first passes over those that were taken)
+        if all.len() == CALLS_AT_ONCE {
+            self.tc.spend(self.s.late.called.len() as u64 / 8);
+        }
         for &[f, x] in &all {
             let new = self.s.late.called.insert([f, x]);
             let Some(of) = self.type_of(f).filter(|_| new) else {

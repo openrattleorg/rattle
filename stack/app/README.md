@@ -36,11 +36,12 @@ An app's folder has its pages at the top (`index.html` and any other
   files and `dist/` are not watched.
 - `bundle` writes `assets/` under hashed names, its style sheets and scripts
   minified (`assets --minify-css --minify-js`), then each page with its
-  `src` and `href` to `assets/...` pointed at the hashed files, and an import
-  map before its first script so a module's own imports find them too. A
-  page that names a missing asset stops the bundle before any page is
-  written. The bundle expects the site at the root of its host, as the
-  import map names `/assets/`.
+  `src`, `href`, `srcset`, `imagesrcset`, `poster` and `url(...)` in a `style`
+  to `assets/...` pointed at the hashed files, and an import map before its
+  first script so a module's own imports find them too. `.`, `..` and `%XX`
+  in such a name are followed, as a browser does. A page that names a missing
+  asset stops the bundle before any page is written. The bundle expects the
+  site at the root of its host, as the import map names `/assets/`.
 - `completions bash|zsh|fish` prints a script (issue #1161) that completes the
   commands, their options, folders and the shells' names. For bash, add
   `eval "$(app completions bash)"` to `~/.bashrc`. For zsh, add

@@ -395,6 +395,11 @@ fn definition_from_every_part_of_a_mixfix_application() {
     // shows the type, and likewise go to definition — both parts of `[[ k + k ]]`, and the `+` between
     assert_eq!(def("[[ k + k ]]", "[["), Some(brackets));
     assert_eq!(def("[[ k + k ]]", "]]"), Some(brackets));
+    let uses = a.references(&|s| *s == DefSite::ThisFile(brackets));
+    for part in ["[[", "]]"] {
+        assert!(uses.contains(&span(SRC, "[[ k + k ]]", part)));
+    }
+    assert!(!uses.contains(&brackets));
     assert_eq!(def("[[ k + k ]]", "+"), Some(span(SRC, "◌+◌ :", "◌+◌"))); // not the fixity line
     // the caret just past a name still counts as on it: right after the second `k`
     assert_eq!(
@@ -2156,6 +2161,9 @@ fn imports_resolve_across_files_in_the_editor() {
     );
     // the alias-qualified `N.two` leads to Data/Nat.antt; the module name in the import is a module
     let two = off(&src, "N.two))", "N.two");
+    let sites = a.definition(two);
+    let uses = a.references(&|s| sites.contains(s));
+    assert!(uses.contains(&span(&src, "N.two))", "N.two")));
     assert!(
         matches!(a.definition(two).as_slice(), [DefSite::OtherFile { path, .. }] if std::path::Path::new(path).ends_with("Data/Nat.antt"))
     );
@@ -3943,6 +3951,14 @@ fn what_does_not_parse_is_put_aside() {
         let goals: Vec<_> = a.goals().map(at).collect();
         let expected: Vec<_> = held.into_iter().chain(["?h"]).collect();
         assert_eq!(goals, expected, "{broken}");
+        let hints = a.goal_hints(Span::new(0, src.len()));
+        // A written probe remains a hole even if its contents do not parse.
+        // A placeholder introduced by recovery itself has no inlay.
+        let mut written = vec![(span(&src, "suc ?h", "?h"), "⊢ ℕ".to_owned())];
+        if let Some(probe) = held.filter(|text| text.starts_with("{!")) {
+            written.insert(0, (span(&src, broken, probe), "⊢ ℕ".to_owned()));
+        }
+        assert_eq!(hints, written, "{broken}");
     }
     // two lines that do not parse, each with its error
     let src = format!("{data}e : ℕ\ne = (\n\nf : ℕ\nf = ){later}");
@@ -6924,4 +6940,88 @@ fn a_refused_recursion_keeps_its_types_beside_a_large_call() {
     let shut = src.replace("abbrev p :", "p :");
     let form = shut.replace(&format!("rw e ({large})"), "unfold p in e");
     assert_eq!(analyze(&form).caught(), []);
+}
+
+#[test]
+fn references_and_completion_distinguish_equal_names_in_separate_clauses() {
+    let src = "data ℕ : Type 0 where\n  zero : ℕ\n  suc : ℕ → ℕ\n\n\
+               f : ℕ → ℕ\nf α = suc α {- α -}\n\n\
+               g : ℕ → ℕ\ng α = suc ?todo\n\n\
+               h : ℕ → ℕ\nh α = α\n";
+    let a = analyze(src);
+    assert!(syntax_diagnostics(&a).is_empty());
+    let binder = DefSite::ThisFile(span(src, "f α", "α"));
+    assert_eq!(
+        a.references(&|site| site == &binder),
+        [span(src, "suc α", "α")]
+    );
+    let comment = off(src, "{- α", "α");
+    assert!(a.completions(comment).is_empty());
+    assert!(a.definition(comment).is_empty());
+    assert!(a.hover(comment).is_none());
+    assert!(a.hover(u32::MAX).is_none());
+
+    let goal = span(src, "?todo", "?todo");
+    let names = a.completions(goal.start);
+    assert_eq!(names.first(), Some(&("α".to_string(), TokenKind::Variable)));
+    assert_eq!(names.iter().filter(|(n, _)| n == "α").count(), 1);
+    let h = a.hover(goal.start).unwrap();
+    assert!(h.context.unwrap().contains("α : ℕ"));
+    assert_eq!(a.goal_hints(goal), [(goal, "⊢ ℕ".to_owned())]);
+    assert_eq!(h.declared, "⊢ ℕ");
+}
+
+#[test]
+fn completion_follows_the_end_of_a_comment() {
+    for (tail, inside) in [
+        ("-- typing", true),
+        ("-- typing\n", false),
+        ("{- typing -}", false),
+        ("{- unfinished {- nested -}", true),
+    ] {
+        let text = format!("f : Type 1\nf = Type 0 {tail}");
+        let names = analyze(&text).completions(text.len() as u32);
+        assert_eq!(names.is_empty(), inside, "{tail:?}");
+    }
+    let src = "data ℕ : Type 0 where\n  zero : ℕ\n\nf : ℕ → ℕ\nf n = {- n";
+    let a = analyze(src);
+    let end = src.len() as u32;
+    assert!(!a.names_at(end).is_empty());
+    assert!(a.completions(end).is_empty());
+}
+
+#[test]
+fn editing_a_unicode_term_preserves_character_boundaries() {
+    super::with_large_stack(|stack| {
+        let path = super::scratch_path();
+        for text in [
+            "α : (𝕀 → 𝕀)\nα = λ β. β {- 𝕀 {- α -} -}\n",
+            "f : Type 0\nf = {! λ α. ?β !}\n",
+            "data ℕ : Type 0 where\n  α : ℕ\n\nf : ℕ\nf = (α\n",
+        ] {
+            for end in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                let src = &text[..end];
+                let a = crate::ide::analyze_path(path, src, stack, None);
+                assert!(a.caught().is_empty(), "{src:?}");
+                let check = |s: Span| {
+                    assert!(
+                        src.get(s.start as usize..s.end as usize).is_some(),
+                        "{s:?} in {src:?}"
+                    )
+                };
+                for d in a.diagnostics() {
+                    check(d.span);
+                }
+                for t in a.tokens() {
+                    check(t.span);
+                    if let Some(h) = a.hover(t.span.start) {
+                        check(h.span);
+                    }
+                }
+                if let Some(h) = a.hover(end as u32) {
+                    check(h.span);
+                }
+            }
+        }
+    });
 }

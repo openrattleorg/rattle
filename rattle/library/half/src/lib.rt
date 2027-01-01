@@ -1,0 +1,204 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sixteen-bit storage formats. Conversions use only integer operations on
+//! the encoding. Narrowing a NaN keeps its sign, quiet bit and high payload
+//! bits, setting the low bit only if truncation would give an infinity.
+
+#![total]
+
+use core::marker::Model;
+
+/// IEEE binary16: one sign bit, five exponent bits and ten fraction bits.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct F16(u16);
+
+/// Bfloat16: one sign bit, eight exponent bits and seven fraction bits.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Bf16(u16);
+
+impl Model for F16 {
+    ghost Value = { ℕ };
+    ghost F16 = { λ bits. bits };
+}
+
+impl Model for Bf16 {
+    ghost Value = { ℕ };
+    ghost Bf16 = { λ bits. bits };
+}
+
+impl F16 {
+    /// The value with this encoding.
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self
+        ensures { result ≡ bits }
+    {
+        F16(bits)
+    }
+
+    /// The encoding.
+    #[inline]
+    pub const fn to_bits(self) -> u16
+        ensures { result ≡ self }
+    {
+        self.0
+    }
+
+    /// Round to nearest, ties to even. On overflow the result is a signed infinity.
+    #[inline]
+    pub const fn from_f32(value: f32) -> Self
+        ensures { result ≡ specs.f16_from_f32 (specs.of_f32 value) }
+    {
+        let bits = value.to_bits();
+        let sign = (bits >> 31) * 0x8000;
+        F16((sign + narrow_f16(bits % 0x8000_0000)) as u16)
+    }
+
+    /// Widen exactly, preserving the sign and every NaN payload bit.
+    #[inline]
+    pub const fn to_f32(self) -> f32
+        ensures { specs.of_f32 result ≡ specs.f16_to_f32 self }
+    {
+        let bits = self.0 as u32;
+        let sign = (bits >> 15) * 0x8000_0000;
+        f32::from_bits(sign + widen_f16(bits % 0x8000))
+    }
+}
+
+impl Bf16 {
+    /// The value with this encoding.
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self
+        ensures { result ≡ bits }
+    {
+        Bf16(bits)
+    }
+
+    /// The encoding.
+    #[inline]
+    pub const fn to_bits(self) -> u16
+        ensures { result ≡ self }
+    {
+        self.0
+    }
+
+    /// Round to nearest, ties to even. On overflow the result is a signed infinity.
+    #[inline]
+    pub const fn from_f32(value: f32) -> Self
+        ensures { result ≡ specs.bf16_from_f32 (specs.of_f32 value) }
+    {
+        let bits = value.to_bits();
+        let sign = (bits >> 31) * 0x8000;
+        Bf16((sign + narrow_bf16(bits % 0x8000_0000)) as u16)
+    }
+
+    /// Widen exactly, preserving the sign and every NaN payload bit.
+    #[inline]
+    pub const fn to_f32(self) -> f32
+        ensures { specs.of_f32 result ≡ specs.bf16_to_f32 self }
+    {
+        f32::from_bits((self.0 as u32) << 16)
+    }
+}
+
+/// `to_f32` without the sign.
+#[inline]
+const fn widen_f16(magnitude: u32) -> u32
+    requires { magnitude < 2 ^ 15 }
+    ensures { result ≡ specs.widened magnitude }
+    ensures bound { result < 2 ^ 31 }
+{
+    if magnitude == 0 {
+        return 0;
+    }
+    if magnitude < 0x400 {
+        return normalize(magnitude);
+    }
+    if magnitude >= 0x7c00 {
+        return 0x7f80_0000 + (magnitude % 0x400) * 0x2000;
+    }
+    (magnitude + 112 * 0x400) * 0x2000
+}
+
+/// Shift the leading one to bit 23. Adding it supplies the last unit of the exponent.
+#[inline]
+const fn normalize(fraction: u32) -> u32
+    requires { (0 < fraction) × (fraction < 1024) }
+    ensures { result ≡ specs.normalized fraction }
+    ensures bound { result < 2 ^ 31 }
+{
+    let top = fraction.bit_width() - 1;
+    (top + 102) * 0x80_0000 + (fraction << (23 - top))
+}
+
+/// `F16::from_f32` without the sign.
+#[inline]
+const fn narrow_f16(magnitude: u32) -> u32
+    requires { magnitude < 2 ^ 31 }
+    ensures { result ≡ specs.to_binary16 magnitude }
+    ensures bound { result < 2 ^ 15 }
+{
+    let exponent = magnitude >> 23;
+    let fraction = magnitude % 0x80_0000;
+    if exponent == 255 {
+        return 0x7c00 + payload(fraction, 13);
+    }
+    if exponent >= 143 {
+        return 0x7c00;
+    }
+    if exponent >= 113 {
+        return (exponent - 112) * 0x400 + round_shift(fraction, 13);
+    }
+    if exponent < 102 {
+        return 0;
+    }
+    // Include the hidden one before rounding into the subnormal range.
+    round_shift(0x80_0000 + fraction, 126 - exponent)
+}
+
+/// `Bf16::from_f32` without the sign.
+#[inline]
+const fn narrow_bf16(magnitude: u32) -> u32
+    requires { magnitude < 2 ^ 31 }
+    ensures { result ≡ specs.to_bfloat16 magnitude }
+    ensures bound { result < 2 ^ 15 }
+{
+    let exponent = magnitude >> 23;
+    let fraction = magnitude % 0x80_0000;
+    if exponent == 255 {
+        return 0x7f80 + payload(fraction, 16);
+    }
+    exponent * 128 + round_shift(fraction, 16)
+}
+
+/// Infinity stays infinity. Set the lowest bit only if discarding the low
+/// fraction bits would otherwise turn a NaN into an infinity.
+#[inline]
+const fn payload(fraction: u32, shift: u32) -> u32
+    requires { shift < 32 }
+    ensures { result ≡ specs.payload fraction shift }
+{
+    let high = fraction >> shift;
+    if high == 0 && fraction != 0 { 1 } else { high }
+}
+
+/// `value / 2^shift`, rounded to nearest, ties to even.
+#[inline]
+const fn round_shift(value: u32, shift: u32) -> u32
+    requires { (value < 2 ^ 24) × (13 ≤ shift) × (shift ≤ 24) }
+    ensures { result ≡ specs.rounded value shift }
+    ensures bound { (result ≤ value / 2 ^ shift + 1) × (result ≤ 2048) }
+{
+    let high = value >> shift;
+    let unit: u32 = 1 << shift;
+    let twice = (value & (unit - 1)) * 2;
+    if twice > unit {
+        return high + 1;
+    }
+    if twice == unit {
+        return high + high % 2;
+    }
+    high
+}

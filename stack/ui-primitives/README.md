@@ -22,6 +22,7 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/tooltip.rt`](src/tooltip.rt) | A tip shown on focus or hover that describes its trigger; Escape hides it |
 | [`src/hover_card.rt`](src/hover_card.rt) | A link with a panel about where it leads: opens on hover after a rest or on focus at once, stays while the pointer or focus is on it, Escape closes it |
 | [`src/select.rt`](src/select.rt) | A combobox over a listbox: opens on the choice, Up/Down, typeahead, Enter chooses, Escape cancels |
+| [`src/listbox.rt`](src/listbox.rt) | A multi-select list box: Up/Down and typeahead move focus, Space and Shift+arrows toggle choices, Control+A selects all enabled options |
 | [`src/combobox.rt`](src/combobox.rt) | A text box that filters a list: matches any part of a label, arrows go round the matches, Enter chooses, Escape or leaving puts the choice back |
 | [`src/number_field.rt`](src/number_field.rt) | A whole number typed or stepped by arrows and buttons: kept within its limits, half-typed text left alone until the user is done |
 | [`src/search_field.rt`](src/search_field.rt) | A search box with a clear button that appears once there is text: Escape clears it, and clearing returns focus to the box |
@@ -77,6 +78,20 @@ let mut wifi = Switch::new(false);
 wifi.key(Key::Space);               // on
 let view = wifi.view("Wi-Fi")?;     // <button role="switch" aria-checked="true" data-state="on">Wi-Fi</button>
 ```
+
+## Multi-select list boxes
+
+`ListBox::new("fruit", &[("Apple", false), ("Banana", false)])` uses a
+unique ID and pairs of the label and whether the option is disabled.
+Call `view("Fruit")` with the accessible name. The list itself takes Tab;
+move focus to that list on a `Target::Trigger` reply, and render again to
+announce its active option. `click` takes the zero-based option index and
+`selected` returns all selected indices. Pass `Key` and the Shift and Control
+flags to `key`: cancel the default on a nonempty reply; leave other chords
+(including Alt and Meta combinations) and Tab to the platform. Call `leave`
+when focus exits the list so the next entry starts at the first selected or
+first enabled option. Control+A selects all enabled choices without moving
+focus; use `selected` rather than the single `Reply::chose` to read the result.
 
 ## Tree grids
 
@@ -153,6 +168,7 @@ The components hold state and markup; the app passes them what happened. For tho
 | Tree grid | Pass keys and clicked rows or cells to the grid, render again, and move focus to the target in its reply. Call `leave` when focus exits the whole table |
 | Data table | A click on a column name (`press`), and the text of a filter after each edit (`filter`); `shown` says which of its rows are shown |
 | Stepper | A click on a step (`press`), and `finish` when the current page is filled in: it returns the page to show, or none after the last when all are done. Move focus to the current step, as the reply of `press` says, or into the new page. When `finish` returns none, no step is current: move focus to what the app shows next. When a done step has to be filled in again, build the stepper anew with that step not done, and with `skippable` again if it was set |
+| Pagination | A click on a page number (`press`), on Previous (`previous`) and on Next (`next`). When the reply has a focus, render again and move it to the current page, the one with `aria-current` |
 | Virtual list | How far it is scrolled (`scroll`), the height of the visible part (`set_view`) and of each row built (`measured`); after each change, scroll to `top` |
 | Feed | Which post received focus (`focus_post`), the last visible post when the page scrolls and after each render (`visible_through`), and each load's result |
 | Sortable list | Keys, handle focus and button activation, measured row heights and pointer positions, and cancellation on focus loss or pointer cancel. Apply a returned move to the app's rows after the drop. |

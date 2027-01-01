@@ -45,7 +45,7 @@
 //!   manifest last, so a host never serves half a file or a manifest that
 //!   names a file not yet written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -328,20 +328,22 @@ fn percent_decoded(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// What a reference in a sheet points at.
+/// What a reference in a sheet or a page points at.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Target {
+pub enum Target {
     /// Not a file of the folder: empty, a fragment (`#id`), a path from the
     /// root of the site (`/x`), a network path (`//host/x`), or a URL with a
     /// scheme (`data:`, `https:`). Left as it is.
     Elsewhere,
-    /// The file at `path` in the folder, with the `?query` or `#fragment`
+    /// What is at `path` in the folder, a folder if it ends in `/`, with the `?query` or `#fragment`
     /// that followed it.
     File { path: String, rest: String },
 }
 
-/// What `reference`, found in the sheet at `sheet`, points at.
-fn target(sheet: &str, reference: &str) -> Result<Target, AssetError> {
+/// What `reference`, found in the sheet at `sheet`, points at: `.` and `..`
+/// are followed and each `%XX` is decoded, as a browser and a server do. A
+/// page has the same rules, with its own path for `sheet`.
+pub fn target(sheet: &str, reference: &str) -> Result<Target, AssetError> {
     if reference.is_empty() || reference.starts_with(['#', '/']) || has_scheme(reference) {
         return Ok(Target::Elsewhere);
     }
@@ -365,6 +367,10 @@ fn target(sheet: &str, reference: &str) -> Result<Target, AssetError> {
             }
             name => names.push(name),
         }
+    }
+    // A last `.` or `..` names a folder, and a browser asks for it with a `/` at its end.
+    if matches!(path.rsplit('/').next(), Some("." | "..")) {
+        names.push("");
     }
     Ok(Target::File { path: names.join("/"), rest: rest.to_owned() })
 }
@@ -518,58 +524,64 @@ fn hash_all(files: &BTreeMap<String, Vec<u8>>, options: &Options) -> Result<BTre
         let bytes = minified.unwrap_or_else(|| bytes.clone());
         done.insert(path.clone(), (hashed_name(path, &digest(&bytes)), bytes));
     }
-    // Depth first, with the sheets on the way down kept to name a circle.
     for start in targets.keys() {
-        let mut way: Vec<String> = Vec::new();
-        visit(start, files, &targets, options, &mut done, &mut way)?;
+        visit(start, files, &targets, options, &mut done)?;
     }
     Ok(done)
 }
 
+/// Hashes `start`, after each sheet that it names. Depth first, on a list of its own: a chain of `@import`s
+/// can be longer than any stack holds.
 fn visit(
-    sheet: &str,
+    start: &str,
     files: &BTreeMap<String, Vec<u8>>,
     targets: &BTreeMap<String, Vec<(css::Reference, String, String)>>,
     options: &Options,
     done: &mut BTreeMap<String, (String, Vec<u8>)>,
-    way: &mut Vec<String>,
 ) -> Result<(), AssetError> {
-    if done.contains_key(sheet) {
+    if done.contains_key(start) {
         return Ok(());
     }
-    if let Some(at) = way.iter().position(|seen| seen == sheet) {
-        let mut sheets = way[at..].to_vec();
-        sheets.push(sheet.to_owned());
-        return Err(AssetError::Circle { sheets });
-    }
-    way.push(sheet.to_owned());
-    let references = &targets[sheet];
-    for (_, path, _) in references {
-        if is_sheet(path) {
-            visit(path, files, targets, options, done, way)?;
+    // The sheets on the way down, each with the reference to look at next, and their names once more to find a circle.
+    let mut way: Vec<(&str, usize)> = vec![(start, 0)];
+    let mut on_way = BTreeSet::from([start]);
+    while let Some(&(sheet, next)) = way.last() {
+        if let Some((_, path, _)) = targets[sheet].get(next) {
+            let last = way.len() - 1;
+            way[last].1 += 1;
+            if is_sheet(path) && !done.contains_key(path.as_str()) {
+                if !on_way.insert(path) {
+                    let mut sheets: Vec<String> = way.iter().skip_while(|(seen, _)| *seen != path).map(|(seen, _)| seen.to_string()).collect();
+                    sheets.push(path.clone());
+                    return Err(AssetError::Circle { sheets });
+                }
+                way.push((path, 0));
+            }
+            continue;
         }
-    }
-    way.pop();
-    let bytes = &files[sheet];
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    for (reference, path, rest) in references {
-        out.extend_from_slice(&bytes[at..reference.start]);
-        let url = css::quoted(&format!("{}{rest}", relative(sheet, &done[path].0)));
-        if reference.unquoted {
-            out.extend_from_slice(format!("url({url})").as_bytes());
-        } else {
-            out.extend_from_slice(url.as_bytes());
+        let bytes = &files[sheet];
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        for (reference, path, rest) in &targets[sheet] {
+            out.extend_from_slice(&bytes[at..reference.start]);
+            let url = css::quoted(&format!("{}{rest}", relative(sheet, &done[path].0)));
+            if reference.unquoted {
+                out.extend_from_slice(format!("url({url})").as_bytes());
+            } else {
+                out.extend_from_slice(url.as_bytes());
+            }
+            at = reference.end;
         }
-        at = reference.end;
+        out.extend_from_slice(&bytes[at..]);
+        if options.minify_css
+            && let Some(minified) = css::minify(&out)
+        {
+            out = minified;
+        }
+        done.insert(sheet.to_owned(), (hashed_name(sheet, &digest(&out)), out));
+        on_way.remove(sheet);
+        way.pop();
     }
-    out.extend_from_slice(&bytes[at..]);
-    if options.minify_css
-        && let Some(minified) = css::minify(&out)
-    {
-        out = minified;
-    }
-    done.insert(sheet.to_owned(), (hashed_name(sheet, &digest(&out)), out));
     Ok(())
 }
 

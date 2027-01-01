@@ -573,6 +573,7 @@ impl Tables {
         self.positions.next_id()
     }
 
+    /// The positions from `start` up to the last one.
     #[inline]
     pub fn positions_since(&self, start: PositionId) -> IdRange<key::Position>
         requires { start ≤ self.now.positions }
@@ -581,6 +582,8 @@ impl Tables {
         self.positions.since(start)
     }
 
+    /// The bound at `offset` among `shape`'s implied rows, with its positions counted from
+    /// `shape`'s own start, as the table keeps them from the type's end.
     #[inline]
     pub fn implied(&self, shape: Shape, offset: u32) -> Implied
         requires shape { IsShape self.now shape }
@@ -592,6 +595,8 @@ impl Tables {
             .from_other_end(shape.len())
     }
 
+    /// Stores `row`, whose positions are among `whole` and counted from its start, in the table
+    /// counting from `whole`'s end, so that a type can share these rows for its last part.
     #[inline]
     pub fn push_implied(&mut self, row: Implied, whole: IdRange<key::Position>)
         requires { IsAmong (len whole) row }
@@ -601,6 +606,8 @@ impl Tables {
         self.implied.push(row.from_other_end(whole.len()));
     }
 
+    /// The id the next implied row pushed to the table will get. No row has it yet, so when it
+    /// equals the end of a shape's implied rows, nothing was pushed after them.
     #[inline]
     pub fn next_implied(&self) -> ImpliedId
         ensures value { result ≡ length self.now.implied }
@@ -609,6 +616,7 @@ impl Tables {
         self.implied.next_id()
     }
 
+    /// The implied rows from `start` up to the last one.
     #[inline]
     pub fn implied_since(&self, start: ImpliedId) -> IdRange<key::Implied>
         requires { start ≤ length self.now.implied }
@@ -619,6 +627,7 @@ impl Tables {
 
     // Single values
 
+    /// The `'static` origin, which the tables hold as their first origin.
     #[inline]
     pub fn static_origin(&self) -> OriginId
         ensures { HasOrigin self.now result }
@@ -626,6 +635,7 @@ impl Tables {
         self.origins.since(static_origin()).start()
     }
 
+    /// The function being checked's own parameters, as an instance of its generics.
     #[inline]
     pub fn own(&self) -> Instance
         ensures ids { IsInstance self.now result }
@@ -635,6 +645,7 @@ impl Tables {
         self.own
     }
 
+    /// Records `value` as the function's own parameters, an instance of its generics.
     #[inline]
     pub fn set_own(&mut self, value: Instance)
         requires ids { IsInstance self.old value }
@@ -649,6 +660,8 @@ impl Tables {
         self.own = value;
     }
 
+    /// The instance of the last callee, whose lifetimes and arguments are its generic parameters
+    /// at the call the walk has come to.
     #[inline]
     pub fn last_callee(&self) -> Instance
         ensures { IsInstance self.now result }
@@ -656,6 +669,7 @@ impl Tables {
         self.last_callee
     }
 
+    /// Records `value` as the instance of the last callee, as [`last_callee`] returns it.
     #[inline]
     pub fn set_last_callee(&mut self, value: Instance)
         requires { IsInstance self.old value }
@@ -664,6 +678,8 @@ impl Tables {
         self.last_callee = value;
     }
 
+    /// The origin most recently yielded by `next_found`. `new` and `clear` initialize it to the
+    /// first origin; before the first `next_found` in a new search it keeps its previous value.
     #[inline]
     pub fn found(&self) -> OriginId
         ensures { HasOrigin self.now result }
@@ -671,6 +687,7 @@ impl Tables {
         self.found
     }
 
+    /// Records `value` as the origin most recently yielded by the current origin search.
     #[inline]
     pub fn set_found(&mut self, value: OriginId)
         requires { HasOrigin self.old value }
@@ -679,6 +696,7 @@ impl Tables {
         self.found = value;
     }
 
+    /// The step at which new flows and relations are recorded.
     #[inline]
     pub fn step(&self) -> StepId
         ensures { IsReached self.now result }
@@ -686,6 +704,7 @@ impl Tables {
         self.step
     }
 
+    /// Sets the step at which new flows and relations are recorded.
     #[inline]
     pub fn set_step(&mut self, value: StepId)
         requires { IsReached self.old value }
@@ -694,11 +713,13 @@ impl Tables {
         self.step = value;
     }
 
+    /// The search generation counter used to mark which origins the current origin search has visited.
     #[inline]
     pub fn search(&self) -> u32 {
         self.search
     }
 
+    /// Sets the search generation counter used to mark visited origins during an origin search.
     #[inline]
     pub fn set_search(&mut self, value: u32)
         ensures { KeepsOrigins self.old self.new }
@@ -706,6 +727,8 @@ impl Tables {
         self.search = value;
     }
 
+    /// The range of named origins, covering `'static` and the function signature's lifetimes once
+    /// `end_named_origins` has set the boundary. Empty after `new` or `clear`.
     #[inline]
     pub fn named_origins(&self) -> IdRange<key::Origin>
         ensures { result.end ≤ self.now.origins }
@@ -713,6 +736,7 @@ impl Tables {
         IdRange::new(Id::new(0), self.named)
     }
 
+    /// Sets the named-origin boundary to the current end of the origin table and records how many trailing named origins remain open.
     #[inline]
     pub fn end_named_origins(&mut self, open_count: u32)
         requires { open_count ≤ self.old.origins }
@@ -737,6 +761,7 @@ impl Tables {
 
     // By type and by statement
 
+    /// Returns the recorded entry for `ty`, or `Entry::Unknown` if no entry is stored for it.
     #[inline]
     pub fn entry(&self, ty: Ty) -> Entry
         ensures valid { IsEntry self.now result }
@@ -750,6 +775,7 @@ impl Tables {
         }
     }
 
+    /// Stores `entry` for `ty`, padding any missing slots before it with `Entry::Unknown`.
     #[inline]
     pub fn set_entry(&mut self, ty: Ty, entry: Entry)
         requires valid { IsEntry self.old entry }
@@ -763,6 +789,8 @@ impl Tables {
         self.entries.set(Id::new(index), entry);
     }
 
+    /// Whether the walk keeps a trace row for each statement, which it does only when a solution
+    /// is wanted.
     #[inline]
     pub fn is_traced(&self) -> bool
         ensures { IsTrue result → 0 < self.now.traces }
@@ -770,6 +798,9 @@ impl Tables {
         self.traces.len() > 0
     }
 
+    /// Replaces the trace rows with `count` copies of `unreached`, one per statement point. Later
+    /// `set_trace` calls fill the rows of statements control can reach; the rest keep the sentinel.
+    /// Pass 0 when no solution is wanted.
     #[inline]
     pub fn start_traces(&mut self, count: u32, unreached: Trace)
         requires { IsInstance self.old unreached.callee }
@@ -778,12 +809,14 @@ impl Tables {
         self.traces.refill(count, unreached);
     }
 
+    /// How many statements have a trace row; 0 when no solution is wanted.
     pub fn trace_count(&self) -> u32
         ensures { result ≡ self.now.traces }
     {
         self.traces.len()
     }
 
+    /// The trace of the statement at `index`, which must be below `trace_count()`.
     #[inline]
     pub fn trace(&self, index: u32) -> Trace
         requires { index < self.now.traces }
@@ -792,6 +825,8 @@ impl Tables {
         self.traces.get(Id::new(index))
     }
 
+    /// Records the trace of the statement at `point`, which must be below `trace_count()`. Only
+    /// called while `is_traced()` holds.
     #[inline]
     pub fn set_trace(&mut self, point: Point, trace: Trace)
         requires point { point.field-0 < self.old.traces }

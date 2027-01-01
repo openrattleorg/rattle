@@ -3,7 +3,7 @@
 
 //! Runs the check command beside the server, once the typing pauses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::ops::Range;
@@ -29,6 +29,32 @@ pub struct Method {
     pub call_start: usize,
     pub file: PathBuf,
     pub name: Range<usize>,
+}
+
+/// One editor request can look up many calls in the same crate. Check its
+/// files once, and never carry that decision over to the next request.
+#[derive(Default)]
+pub struct Methods<'a> {
+    check: Option<&'a mut Check>,
+    current: HashSet<PathBuf>,
+}
+
+impl Methods<'_> {
+    /// The compiler's answer at a call, if the files it read are still current.
+    pub fn method(&mut self, workspace: &mut Workspace, path: &Path, end: usize) -> Option<&Method> {
+        let check = self.check.as_deref_mut()?;
+        check.calls.get(path)?.get(&end)?.as_ref()?;
+        let folder = workspace.crate_folder(path);
+        if !self.current.contains(&folder) {
+            let checked = check.snapshots.get(&folder)?.as_ref()?;
+            if !workspace.unchanged(&folder, checked) {
+                check.change(Instant::now());
+                return None;
+            }
+            self.current.insert(folder);
+        }
+        check.calls.get(path)?.get(&end)?.as_ref()
+    }
 }
 
 pub struct Check {
@@ -102,17 +128,9 @@ impl Check {
         Ok(())
     }
 
-    /// An edit on disk alone sends no notification. Check for one only
-    /// when there is a method answer we could use.
-    pub fn method(&mut self, workspace: &mut Workspace, path: &Path, end: usize) -> Option<&Method> {
-        self.calls.get(path)?.get(&end)?.as_ref()?;
-        let folder = workspace.crate_folder(path);
-        let checked = self.snapshots.get(&folder)?.as_ref()?;
-        if !workspace.unchanged(&folder, checked) {
-            self.change(Instant::now());
-            return None;
-        }
-        self.calls.get(path)?.get(&end)?.as_ref()
+    /// Start looking up methods for one request.
+    pub fn methods(&mut self) -> Methods<'_> {
+        Methods { check: Some(self), current: HashSet::new() }
     }
 
     /// The check that ended, once.
