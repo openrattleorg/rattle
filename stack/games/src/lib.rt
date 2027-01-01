@@ -1,0 +1,126 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! `games`: the scores and achievements of a player, whatever service keeps
+//! them. See issue #1435.
+//!
+//! Owns: `Games`, the interface that a game is written against; `google`,
+//! Google Play Games over its web API; `outbox`, which keeps what the player did
+//! while the service could not be reached, and sends it later.
+//! Never absorbs: who is signed in (the caller gives a `client::bearer::Bearer`),
+//! how the scores are shown, and whether a score was honestly won: a service
+//! believes the game that posts it.
+//!
+//! **Everything that is written can be written twice.** A board keeps the better
+//! score, an achievement is unlocked once, and steps are set to "at least". So a
+//! call whose answer was lost is sent again without harm, and nothing here adds
+//! to a number.
+//!
+//! The properties it keeps, tested in `tests/`: only a clear yes of the service
+//! counts, anything else is an error; an id of the game's own that would change
+//! the address is refused before anything is sent; what the outbox took is on
+//! the disk before `add` returns and leaves it only after a clear yes or a clear
+//! no; it goes to the player it was made for and to no other.
+//!
+//! Like `ui`, these files are Rattle's Rust dialect (`.rs`), so rustc builds
+//! them today; contracts come when a file is renamed to `.rt`.
+
+pub mod google;
+pub mod outbox;
+
+/// The most entries that `scores` gives.
+pub const MAX_SCORES: usize = 25;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Nobody is signed in, or the sign-in has ended.
+    NotSignedIn,
+    /// This app may not do it for this player: the sign-in or the app's own settings lack something.
+    NotAllowed(String),
+    /// The service says no to this call, and would again.
+    Refused(String),
+    /// It can't be known now whether it was done: call again later.
+    Unavailable(String),
+    /// The outbox is full, or its folder can't be read or written.
+    Storage(String),
+    /// The outbox on the disk is not what was written there. It is left as it is.
+    Damaged,
+}
+
+/// Who plays, as the service knows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Player {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Achievement {
+    pub id: String,
+    pub unlocked: bool,
+    /// Not shown to the player before it is unlocked or revealed.
+    pub hidden: bool,
+    /// Of an achievement that takes several steps; otherwise 0.
+    pub steps: u32,
+}
+
+/// What a change of an achievement did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    /// This call unlocked it: the moment to tell the player.
+    pub unlocked_now: bool,
+    /// The steps that the service has now, where it says them.
+    pub steps: Option<u32>,
+}
+
+/// The time that a board looks back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Span {
+    Ever,
+    Week,
+    Day,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Places {
+    /// From the first place.
+    Top,
+    /// Around the player; empty when the player is not on the board.
+    Around,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Among {
+    Everyone,
+    Friends,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Score {
+    pub player: Player,
+    /// Counted from 1. A service leaves it out for a player who doesn't share it.
+    pub rank: Option<u64>,
+    pub score: i64,
+    /// The score as the service writes it for a person, such as a time.
+    pub text: String,
+}
+
+/// The player's scores and achievements in one service.
+pub trait Games: Send + Sync {
+    /// The player whose sign-in it is, as the service itself says it.
+    fn player(&self) -> Result<Player, Error>;
+    /// Whether it is the player's best ever on this board. The board keeps the better of
+    /// the old and the new one; which way round is better is a setting of the board.
+    fn post_score(&self, board: &str, score: i64) -> Result<bool, Error>;
+    fn unlock(&self, achievement: &str) -> Result<Progress, Error>;
+    /// Brings an achievement that takes several steps to at least `steps`; fewer change nothing.
+    fn reach(&self, achievement: &str, steps: u32) -> Result<Progress, Error>;
+    fn achievements(&self) -> Result<Vec<Achievement>, Error>;
+    /// At most `limit` entries, and never more than `MAX_SCORES`.
+    fn scores(&self, board: &str, span: Span, among: Among, places: Places, limit: usize) -> Result<Vec<Score>, Error>;
+}
+
+#[cfg(test)]
+mod tests;

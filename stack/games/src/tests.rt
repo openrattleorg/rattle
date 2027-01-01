@@ -1,0 +1,173 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A stand-in for Google Play Games on this machine, written from Google's
+//! pages, with one player who is signed in; the tests of the calls and of the
+//! outbox run against it.
+
+mod google;
+mod outbox;
+
+use crate::google::PlayGames;
+use client::bearer::Bearer;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct Model {
+    token: String,
+    player: String,
+    best: BTreeMap<String, i64>,
+    /// Steps of each achievement; `true` when it is unlocked. Three steps unlock one.
+    achievements: BTreeMap<String, (u32, bool)>,
+    /// Answers to give instead of the real ones.
+    says: Vec<(u16, String)>,
+    /// The end of the path of a call that is done, but whose answer is lost.
+    loses: Option<&'static str>,
+    asked: Vec<String>,
+}
+
+struct Google {
+    address: String,
+    model: Arc<Mutex<Model>>,
+}
+
+fn error(status: u16, reason: &str) -> (u16, String) {
+    (status, format!("{{\"error\":{{\"code\":{status},\"message\":\"m\",\"errors\":[{{\"domain\":\"games\",\"reason\":{}}}]}}}}", json::encode(&json::Value::String(reason.into()))))
+}
+
+/// The first line and the token of a request, whose body has to be empty.
+fn request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut lines = BufReader::new(stream);
+    let mut first = String::new();
+    lines.read_line(&mut first).ok()?;
+    let mut token = String::new();
+    loop {
+        let mut line = String::new();
+        lines.read_line(&mut line).ok()?;
+        if line.trim().is_empty() {
+            break;
+        }
+        let (name, value) = line.trim().split_once(':')?;
+        match name.to_ascii_lowercase().as_str() {
+            "authorization" => token = value.trim().strip_prefix("Bearer ")?.to_string(),
+            "content-length" => assert_eq!(value.trim(), "0"),
+            _ => {}
+        }
+    }
+    Some((first.strip_suffix(" HTTP/1.1\r\n")?.to_string(), token))
+}
+
+impl Model {
+    fn answer(&mut self, asked: &str, token: &str) -> (u16, String) {
+        self.asked.push(asked.to_string());
+        assert!(!asked.contains(&self.token));
+        if token != self.token {
+            return error(401, "authError");
+        }
+        if !self.says.is_empty() {
+            return self.says.remove(0);
+        }
+        let (method, target) = asked.split_once(' ').unwrap();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let parts: Vec<&str> = path.strip_prefix("/games/v1/").unwrap().split('/').collect();
+        let body = match (method, parts.as_slice()) {
+            ("GET", ["players", "me"]) => format!("\"kind\":\"games#player\",\"playerId\":\"{}\",\"displayName\":\"Ann\"", self.player),
+            ("POST", ["leaderboards", board, "scores"]) => {
+                let score: i64 = query.strip_prefix("score=").unwrap().parse().unwrap();
+                let beaten = self.best.get(*board).is_none_or(|best| score > *best);
+                if beaten {
+                    self.best.insert(board.to_string(), score);
+                }
+                let spans = if beaten { "\"beatenScoreTimeSpans\":[\"DAILY\",\"WEEKLY\",\"ALL_TIME\"]" } else { "\"beatenScoreTimeSpans\":[\"DAILY\"]" };
+                format!("\"kind\":\"games#playerScoreResponse\",{spans}")
+            }
+            ("POST", ["achievements", id, change]) => {
+                let (steps, unlocked) = self.achievements.entry(id.to_string()).or_default();
+                let before = *unlocked;
+                let kind = if *change == "unlock" {
+                    assert_eq!(query, "");
+                    *unlocked = true;
+                    "games#achievementUnlockResponse"
+                } else {
+                    assert_eq!(*change, "setStepsAtLeast");
+                    *steps = (*steps).max(query.strip_prefix("steps=").unwrap().parse().unwrap());
+                    *unlocked |= *steps >= 3;
+                    "games#achievementSetStepsAtLeastResponse"
+                };
+                let steps = if *change == "unlock" { String::new() } else { format!(",\"currentSteps\":{steps}") };
+                format!("\"kind\":\"{kind}\",\"newlyUnlocked\":{}{steps}", *unlocked && !before)
+            }
+            _ => return error(404, "notFound"),
+        };
+        (200, format!("{{{body}}}"))
+    }
+}
+
+impl Google {
+    fn new() -> Google {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let model = Model {
+            token: "good".into(),
+            player: "a_1".into(),
+            best: BTreeMap::new(),
+            achievements: BTreeMap::new(),
+            says: Vec::new(),
+            loses: None,
+            asked: Vec::new(),
+        };
+        let model = Arc::new(Mutex::new(model));
+        let served = model.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let Some((asked, token)) = request(&mut stream) else { continue };
+                let (status, body) = {
+                    let mut model = served.lock().unwrap();
+                    let answer = model.answer(&asked, &token);
+                    if model.loses.is_some_and(|end| asked.contains(end)) {
+                        model.loses = None;
+                        continue;
+                    }
+                    answer
+                };
+                let _ = write!(stream, "HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        Google { address, model }
+    }
+
+    /// The game of a player whose sign-in gives the token that is good at that moment.
+    fn game(&self) -> PlayGames {
+        let model = self.model.clone();
+        self.with(Bearer::new(move || Ok(Some(model.lock().unwrap().token.clone()))))
+    }
+
+    fn with(&self, access: Bearer) -> PlayGames {
+        PlayGames::at(&self.address, access, client::Options { timeout: Duration::from_secs(20), ..client::Options::default() })
+    }
+
+    fn says(&self, body: &str) {
+        self.model.lock().unwrap().says.push((200, body.to_string()));
+    }
+
+    fn refuses(&self, status: u16, reason: &str) {
+        self.model.lock().unwrap().says.push(error(status, reason));
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.model.lock().unwrap().asked)
+    }
+}
+
+/// A game on a device without a network.
+fn offline() -> PlayGames {
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", gone.local_addr().unwrap());
+    PlayGames::at(&address, Bearer::new(|| Ok(Some("good".into()))), client::Options::default())
+}

@@ -1,0 +1,235 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{offline, Google};
+use crate::outbox::{Deed, Outbox, Sent, MAX_WAITING};
+use crate::Error;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+/// A folder of its own for each test, removed at the end.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Temp {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("games-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        Temp(std::env::temp_dir().join(name))
+    }
+
+    fn open(&self) -> Outbox {
+        Outbox::open(&self.0, "a_1").unwrap()
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn score(board: &str, score: i64) -> Deed {
+    Deed::Score { board: board.into(), score }
+}
+
+fn unlock(id: &str) -> Deed {
+    Deed::Unlock { achievement: id.into() }
+}
+
+fn reach(id: &str, steps: u32) -> Deed {
+    Deed::Reach { achievement: id.into(), steps }
+}
+
+#[test]
+fn what_was_done_offline_is_sent_later_once() {
+    let google = Google::new();
+    let folder = Temp::new();
+    let deeds = [score("b", i64::MIN), unlock("first"), reach("walk", 3)];
+    let outbox = folder.open();
+    for deed in &deeds {
+        outbox.add(deed.clone()).unwrap();
+    }
+    assert!(matches!(outbox.send(&offline()), Err(Error::Unavailable(_))));
+    assert_eq!(outbox.waiting(), deeds);
+    // The device is switched off and on again.
+    let outbox = folder.open();
+    assert_eq!(outbox.waiting(), deeds);
+    assert_eq!(outbox.send(&google.game()), Ok(Sent { done: deeds.to_vec(), ..Sent::default() }));
+    assert_eq!(google.asked().len(), 4);
+    assert_eq!(outbox.waiting(), []);
+    assert_eq!(outbox.send(&google.game()), Ok(Sent::default()));
+    assert_eq!(folder.open().send(&google.game()), Ok(Sent::default()));
+    assert_eq!(google.asked(), Vec::<String>::new());
+    assert_eq!(google.model.lock().unwrap().best["b"], i64::MIN);
+}
+
+#[test]
+fn a_deed_whose_answer_was_lost_is_sent_again_and_counts_once() {
+    let google = Google::new();
+    let folder = Temp::new();
+    let outbox = folder.open();
+    for deed in [reach("walk", 2), score("b", 5), unlock("first")] {
+        outbox.add(deed).unwrap();
+    }
+    google.model.lock().unwrap().loses = Some("/scores");
+    let sent = outbox.send(&google.game()).unwrap();
+    assert_eq!(sent.done, [reach("walk", 2)]);
+    assert!(matches!(sent.stopped, Some(Error::Unavailable(_))));
+    // It waits behind the others now, so that it can't hold them up.
+    assert_eq!(folder.open().waiting(), [unlock("first"), score("b", 5)]);
+    assert_eq!(outbox.waiting(), [unlock("first"), score("b", 5)]);
+    let sent = outbox.send(&google.game()).unwrap();
+    assert_eq!((sent.done.len(), sent.stopped), (2, None));
+    let model = google.model.lock().unwrap();
+    assert_eq!((model.best["b"], model.achievements["walk"], model.achievements["first"]), (5, (2, false), (0, true)));
+}
+
+#[test]
+fn a_clear_no_is_given_back_and_everything_else_waits() {
+    let google = Google::new();
+    let folder = Temp::new();
+    let outbox = folder.open();
+    let fill = || {
+        let _ = Outbox::forget(&folder.0, "a_1");
+        let outbox = folder.open();
+        outbox.add(unlock("gone")).unwrap();
+        outbox.add(unlock("next")).unwrap();
+        outbox
+    };
+    drop(outbox);
+    let player = "{\"kind\":\"games#player\",\"playerId\":\"a_1\"}";
+    let outbox = fill();
+    google.says(player);
+    google.refuses(404, "notFound");
+    let sent = outbox.send(&google.game()).unwrap();
+    assert_eq!(sent, Sent { done: vec![unlock("next")], refused: vec![(unlock("gone"), "status 404 notFound".into())], stopped: None });
+    assert_eq!(folder.open().waiting(), []);
+    for (status, reason, why) in [
+        (403, "insufficientPermissions", Error::NotAllowed("insufficientPermissions".into())),
+        (503, "x", Error::Unavailable("status 503".into())),
+        (200, "x", Error::Unavailable("an answer that Google does not document".into())),
+    ] {
+        let outbox = fill();
+        google.says(player);
+        google.refuses(status, reason);
+        google.asked();
+        let sent = outbox.send(&google.game()).unwrap();
+        assert_eq!(sent, Sent { stopped: Some(why), ..Sent::default() });
+        assert_eq!(google.asked().len(), 2);
+        assert_eq!(folder.open().waiting(), [unlock("next"), unlock("gone")]);
+    }
+}
+
+#[test]
+fn deeds_go_to_the_player_they_are_of() {
+    let google = Google::new();
+    let folder = Temp::new();
+    let outbox = folder.open();
+    outbox.add(unlock("first")).unwrap();
+    // Another player signs in on the same device.
+    google.model.lock().unwrap().player = "b_2".into();
+    assert_eq!(outbox.send(&google.game()), Err(Error::NotAllowed("another player is signed in".into())));
+    assert_eq!(google.asked(), ["GET /games/v1/players/me"]);
+    let other = Outbox::open(&folder.0, "b_2").unwrap();
+    assert_eq!((other.waiting(), outbox.waiting()), (vec![], vec![unlock("first")]));
+    // The file of one player in the place of another's is not read either.
+    other.add(unlock("theirs")).unwrap();
+    let files: Vec<PathBuf> = std::fs::read_dir(&folder.0).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(files.len(), 2);
+    std::fs::copy(&files[0], &files[1]).unwrap();
+    let opened = [Outbox::open(&folder.0, "a_1").map(drop), Outbox::open(&folder.0, "b_2").map(drop)];
+    assert_eq!(opened.iter().filter(|opened| **opened == Err(Error::Damaged)).count(), 1);
+}
+
+#[test]
+fn deeds_that_say_less_are_not_kept_twice() {
+    let folder = Temp::new();
+    let outbox = folder.open();
+    for deed in [reach("walk", 5), reach("walk", 3), reach("jump", 1), reach("walk", 7), unlock("a"), unlock("a"), reach("walk", 7), reach("walk", 6)] {
+        outbox.add(deed).unwrap();
+    }
+    assert_eq!(outbox.waiting(), [reach("jump", 1), unlock("a"), reach("walk", 7)]);
+    // Whether more or less is better is known to the service alone.
+    let folder = Temp::new();
+    let outbox = folder.open();
+    for points in [50, 70, 60, 40, 45, 70] {
+        outbox.add(score("b", points)).unwrap();
+    }
+    outbox.add(score("c", 60)).unwrap();
+    assert_eq!(outbox.waiting(), [score("b", 40), score("b", 70), score("c", 60)]);
+}
+
+#[test]
+fn the_outbox_has_limits_and_tells_of_damage() {
+    let folder = Temp::new();
+    let outbox = folder.open();
+    let plain = Err(Error::Refused("an id that is empty, too long or not plain".into()));
+    for id in ["", "a b", "\u{e9}", &"a".repeat(257)] {
+        assert_eq!(outbox.add(unlock(id)), plain);
+        assert_eq!(Outbox::open(&folder.0, id).map(drop), plain);
+    }
+    // The largest file there is can be read again.
+    let long = |n: usize| unlock(&format!("{n:04}{}", "\\".repeat(252)));
+    let content = {
+        let all: Vec<Deed> = (0..MAX_WAITING).map(long).collect();
+        for deed in &all[MAX_WAITING - 3..] {
+            outbox.add(deed.clone()).unwrap();
+        }
+        crate::outbox::pack("a_1", &all)
+    };
+    let path = std::fs::read_dir(&folder.0).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(&path, &content).unwrap();
+    let outbox = folder.open();
+    assert_eq!(outbox.waiting().len(), MAX_WAITING);
+    assert_eq!(outbox.add(unlock("more")), Err(Error::Storage("1000 deeds wait already".into())));
+    assert_eq!(outbox.waiting().len(), MAX_WAITING);
+    // One letter is another, the end is missing, or it is far too large.
+    let huge = crate::outbox::pack("a_1", &(0..2100).map(long).collect::<Vec<Deed>>());
+    assert!(huge.len() > 1 << 20);
+    for wrong in [content.replacen("0007", "0008", 1), content[..content.len() - 1].to_string(), String::new(), huge] {
+        std::fs::write(&path, &wrong).unwrap();
+        assert_eq!(Outbox::open(&folder.0, "a_1").map(drop), Err(Error::Damaged));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), wrong);
+    }
+    Outbox::forget(&folder.0, "a_1").unwrap();
+    Outbox::forget(&folder.0, "a_1").unwrap();
+    assert_eq!(folder.open().waiting(), []);
+}
+
+#[test]
+fn what_can_not_be_written_is_told_and_does_not_wait() {
+    let google = Google::new();
+    let folder = Temp::new();
+    let outbox = folder.open();
+    outbox.add(unlock("a")).unwrap();
+    std::fs::remove_dir_all(&folder.0).unwrap();
+    assert!(matches!(outbox.add(unlock("b")), Err(Error::Storage(_))));
+    assert_eq!(outbox.waiting(), [unlock("a")]);
+    // Sent, but not taken off the disk: the game hears both, and it goes once more.
+    let sent = outbox.send(&google.game()).unwrap();
+    assert_eq!(sent.done, [unlock("a")]);
+    assert!(matches!(sent.stopped, Some(Error::Storage(_))));
+    assert_eq!(outbox.waiting(), [unlock("a")]);
+}
+
+#[test]
+fn two_threads_send_each_deed_once() {
+    let google = Google::new();
+    let folder = Temp::new();
+    let outbox = Arc::new(folder.open());
+    for n in 0..20 {
+        outbox.add(unlock(&format!("a{n}"))).unwrap();
+    }
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let (outbox, game) = (outbox.clone(), google.game());
+            std::thread::spawn(move || outbox.send(&game).unwrap().done.len())
+        })
+        .collect();
+    let done: usize = threads.into_iter().map(|thread| thread.join().unwrap()).sum();
+    assert_eq!(done, 20);
+    assert_eq!(google.asked().iter().filter(|asked| asked.starts_with("POST")).count(), 20);
+}

@@ -1,0 +1,184 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::{offline, Google};
+use crate::google::PlayGames;
+use crate::{Achievement, Among, Error, Games, Places, Player, Progress, Score, Span};
+use client::bearer::Bearer;
+
+fn no_sense() -> Error {
+    Error::Unavailable("an answer that Google does not document".into())
+}
+
+#[test]
+fn scores_and_achievements_are_written_as_documented() {
+    let google = Google::new();
+    let game = google.game();
+    assert_eq!(game.player(), Ok(Player { id: "a_1".into(), name: "Ann".into() }));
+    assert_eq!(game.post_score("Cg-k_1", 50), Ok(true));
+    assert_eq!(game.post_score("Cg-k_1", -7), Ok(false));
+    assert_eq!(game.post_score("big", i64::MAX), Ok(true));
+    assert_eq!(game.unlock("first"), Ok(Progress { unlocked_now: true, steps: None }));
+    assert_eq!(game.unlock("first"), Ok(Progress { unlocked_now: false, steps: None }));
+    assert_eq!(game.reach("walk", 2), Ok(Progress { unlocked_now: false, steps: Some(2) }));
+    assert_eq!(game.reach("walk", 3), Ok(Progress { unlocked_now: true, steps: Some(3) }));
+    assert_eq!(game.reach("walk", 1), Ok(Progress { unlocked_now: false, steps: Some(3) }));
+    let expected = [
+        "GET /games/v1/players/me",
+        "POST /games/v1/leaderboards/Cg-k_1/scores?score=50",
+        "POST /games/v1/leaderboards/Cg-k_1/scores?score=-7",
+        "POST /games/v1/leaderboards/big/scores?score=9223372036854775807",
+        "POST /games/v1/achievements/first/unlock",
+        "POST /games/v1/achievements/first/unlock",
+        "POST /games/v1/achievements/walk/setStepsAtLeast?steps=2",
+        "POST /games/v1/achievements/walk/setStepsAtLeast?steps=3",
+        "POST /games/v1/achievements/walk/setStepsAtLeast?steps=1",
+    ];
+    assert_eq!(google.asked(), expected);
+    assert_eq!(google.model.lock().unwrap().best["Cg-k_1"], 50);
+}
+
+#[test]
+fn a_board_is_read_as_documented() {
+    let google = Google::new();
+    let game = google.game();
+    let entry = |rank: &str, score: &str| {
+        format!("{{\"kind\":\"games#leaderboardEntry\",\"player\":{{\"playerId\":\"b\",\"displayName\":\"Bo\"}},{rank}\"scoreValue\":{score},\"formattedScore\":\"0:07\"}}")
+    };
+    let board = |entries: &[String]| format!("{{\"kind\":\"games#leaderboardScores\",\"items\":[{}]}}", entries.join(","));
+    let read = |limit| game.scores("b1", Span::Ever, Among::Everyone, Places::Top, limit);
+
+    google.says(&board(&[entry("\"scoreRank\":\"3\",", "\"9223372036854775807\""), entry("", "\"-7\"")]));
+    let bo = Player { id: "b".into(), name: "Bo".into() };
+    let first = Score { player: bo.clone(), rank: Some(3), score: i64::MAX, text: "0:07".into() };
+    assert_eq!(read(10), Ok(vec![first, Score { player: bo, rank: None, score: -7, text: "0:07".into() }]));
+    // An empty board has no list. The limit holds for the question and for the answer.
+    google.says("{\"kind\":\"games#leaderboardScores\"}");
+    assert_eq!(game.scores("b1", Span::Week, Among::Friends, Places::Around, 9), Ok(vec![]));
+    google.says(&board(&vec![entry("", "\"1\""); 40]));
+    assert_eq!(game.scores("b1", Span::Day, Among::Everyone, Places::Top, 1000).unwrap().len(), 25);
+    google.says(&board(&[]));
+    assert_eq!(read(0), Ok(vec![]));
+    let expected = [
+        "GET /games/v1/leaderboards/b1/scores/PUBLIC?timeSpan=ALL_TIME&maxResults=10",
+        "GET /games/v1/leaderboards/b1/window/FRIENDS?timeSpan=WEEKLY&maxResults=9&resultsAbove=4&returnTopIfAbsent=false",
+        "GET /games/v1/leaderboards/b1/scores/PUBLIC?timeSpan=DAILY&maxResults=25",
+        "GET /games/v1/leaderboards/b1/scores/PUBLIC?timeSpan=ALL_TIME&maxResults=1",
+    ];
+    assert_eq!(google.asked(), expected);
+    for (rank, score) in [("\"scoreRank\":\"-1\",", "\"1\""), ("\"scoreRank\":1,", "\"1\""), ("", "1"), ("", "\"9223372036854775808\"")] {
+        google.says(&board(&[entry(rank, score)]));
+        assert_eq!(read(1), Err(no_sense()), "{rank} {score}");
+    }
+    google.says("{\"kind\":\"games#leaderboardScores\",\"items\":7}");
+    assert_eq!(read(1), Err(no_sense()));
+}
+
+#[test]
+fn achievements_are_read_to_the_end() {
+    let google = Google::new();
+    let game = google.game();
+    let list = |next: &str, id: &str, state: &str, steps: &str| {
+        google.says(&format!(
+            "{{\"kind\":\"games#playerAchievementListResponse\",{next}\"items\":[{{\"id\":\"{id}\",\"achievementState\":\"{state}\"{steps}}}]}}"
+        ));
+    };
+    list("\"nextPageToken\":\"/+&\",", "a", "UNLOCKED", "");
+    list("\"nextPageToken\":\"y\",", "b", "REVEALED", ",\"currentSteps\":2");
+    list("", "c", "HIDDEN", "");
+    let one = |id: &str, unlocked, hidden, steps| Achievement { id: id.into(), unlocked, hidden, steps };
+    assert_eq!(game.achievements(), Ok(vec![one("a", true, false, 0), one("b", false, false, 2), one("c", false, true, 0)]));
+    let expected = [
+        "GET /games/v1/players/me/achievements?state=ALL",
+        "GET /games/v1/players/me/achievements?state=ALL&pageToken=%2F%2B%26",
+        "GET /games/v1/players/me/achievements?state=ALL&pageToken=y",
+    ];
+    assert_eq!(google.asked(), expected);
+    // A part is no answer, a state nobody knows is no achievement, and pages end.
+    list("\"nextPageToken\":\"y\",", "a", "UNLOCKED", "");
+    google.refuses(500, "backendError");
+    assert_eq!(game.achievements(), Err(Error::Unavailable("status 500".into())));
+    for (state, steps) in [("WON", ""), ("REVEALED", ",\"currentSteps\":-1"), ("REVEALED", ",\"currentSteps\":1.5"), ("REVEALED", ",\"currentSteps\":\"2\"")] {
+        list("", "a", state, steps);
+        assert_eq!(game.achievements(), Err(no_sense()), "{state} {steps}");
+    }
+    for _ in 0..20 {
+        list("\"nextPageToken\":\"y\",", "a", "UNLOCKED", "");
+    }
+    assert_eq!(game.achievements(), Err(Error::Unavailable("a list of achievements that has no end".into())));
+}
+
+#[test]
+fn only_a_clear_yes_counts() {
+    let google = Google::new();
+    let game = google.game();
+    for body in ["", "<html>", "{}", "[]", "{\"kind\":\"games#player\"}", "{\"kind\":7}"] {
+        google.says(body);
+        assert_eq!(game.unlock("a"), Err(no_sense()), "{body}");
+        google.says(body);
+        assert_eq!(game.reach("a", 1), Err(no_sense()), "{body}");
+        google.says(body);
+        assert_eq!(game.post_score("a", 1), Err(no_sense()), "{body}");
+        google.says(body);
+        assert_eq!(game.player(), Err(no_sense()), "{body}");
+    }
+    google.says("{\"kind\":\"games#player\",\"playerId\":\"\"}");
+    assert_eq!(game.player(), Err(no_sense()));
+    // "Newly unlocked" and "the best ever" are said, not guessed.
+    for word in ["", ",\"newlyUnlocked\":\"true\"", ",\"newlyUnlocked\":1"] {
+        google.says(&format!("{{\"kind\":\"games#achievementUnlockResponse\"{word}}}"));
+        assert_eq!(game.unlock("a"), Ok(Progress { unlocked_now: false, steps: None }));
+    }
+    google.says("{\"kind\":\"games#playerScoreResponse\"}");
+    assert_eq!(game.post_score("a", 1), Ok(false));
+    google.says("{\"kind\":\"games#playerScoreResponse\",\"beatenScoreTimeSpans\":\"ALL_TIME\"}");
+    assert_eq!(game.post_score("a", 1), Err(no_sense()));
+}
+
+#[test]
+fn google_says_why_it_refuses() {
+    let google = Google::new();
+    let game = google.game();
+    let refused = |status, reason: &str| {
+        google.refuses(status, reason);
+        game.unlock("a").unwrap_err()
+    };
+    for reason in ["rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded"] {
+        assert_eq!(refused(403, reason), Error::Unavailable(reason.into()));
+    }
+    assert_eq!(refused(403, "insufficientPermissions"), Error::NotAllowed("insufficientPermissions".into()));
+    for status in [408, 429, 500, 503, 302] {
+        assert_eq!(refused(status, "x"), Error::Unavailable(format!("status {status}")));
+    }
+    assert_eq!(refused(404, "notFound"), Error::Refused("status 404 notFound".into()));
+    // Words that are none are not repeated.
+    assert_eq!(refused(400, "<b>no</b>"), Error::Refused("status 400 ".into()));
+    google.asked();
+    // An id that would lead elsewhere is not sent.
+    for id in ["", "../x", "a/b", "a?b", "a b", "a%2F", &"a".repeat(257)] {
+        let wrong = Err(Error::Refused("an id that is not one of Play Games".into()));
+        assert_eq!(game.unlock(id), wrong);
+        assert_eq!(game.reach(id, 1), wrong);
+        assert_eq!(game.post_score(id, 1).map(drop), wrong.clone().map(drop));
+        assert_eq!(game.scores(id, Span::Ever, Among::Everyone, Places::Top, 1).map(drop), wrong.map(drop));
+    }
+    assert_eq!(google.asked(), Vec::<String>::new());
+}
+
+#[test]
+fn an_ended_token_is_renewed_and_an_ended_sign_in_is_told() {
+    let google = Google::new();
+    let game = google.game();
+    game.unlock("a").unwrap();
+    google.model.lock().unwrap().token = "newer".into();
+    assert_eq!(game.post_score("b", 1), Ok(true));
+    let ended = google.with(Bearer::new(|| Ok(Some("good".into()))));
+    assert_eq!(ended.unlock("a"), Err(Error::NotSignedIn));
+    assert_eq!(google.with(Bearer::new(|| Ok(None))).achievements(), Err(Error::NotSignedIn));
+    assert_eq!(google.with(Bearer::new(|| Err("later".into()))).player(), Err(Error::Unavailable("later".into())));
+    assert!(matches!(offline().player(), Err(Error::Unavailable(_))));
+    let open = PlayGames::at("http://games.example", Bearer::new(|| Ok(Some("good".into()))), client::Options::default());
+    assert_eq!(open.unlock("a"), Err(Error::Refused("the scores of a player go over https:// only".into())));
+}

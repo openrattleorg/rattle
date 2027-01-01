@@ -1,0 +1,210 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Google Play Games over its web API, for the player whose access token it is.
+//! See issue #1435.
+
+use crate::{Achievement, Among, Error, Games, Places, Player, Progress, Score, Span, MAX_SCORES};
+use client::bearer::{self, Bearer};
+use client::request::Request;
+use client::{Options, Response};
+use json::Value;
+
+/// What to ask for at the sign-in, beside what the sign-in itself needs.
+pub const SCOPE: &str = "https://www.googleapis.com/auth/games";
+
+const ADDRESS: &str = "https://games.googleapis.com";
+/// The most pages of achievements that are read: more are an error, not left out.
+const MAX_PAGES: usize = 20;
+
+pub struct PlayGames {
+    address: String,
+    access: Bearer,
+    options: Options,
+}
+
+impl PlayGames {
+    /// `options.tls` has to hold the roots that Google's certificates lead to.
+    pub fn new(access: Bearer, options: Options) -> PlayGames {
+        PlayGames::at(ADDRESS, access, options)
+    }
+
+    /// The same at another address, such as a stand-in in a test.
+    pub fn at(address: &str, access: Bearer, options: Options) -> PlayGames {
+        PlayGames { address: address.trim_end_matches('/').to_string(), access, options }
+    }
+
+    /// The answer to one call, when it is of the `kind` that Google documents for it.
+    fn call(&self, method: &str, path: &str, kind: &str) -> Result<Value, Error> {
+        let request = Request::new(method, &format!("{}/games/v1/{path}", self.address)).map_err(|error| Error::Refused(format!("{error:?}")))?;
+        let response = self.access.send(&request, &self.options).map_err(not_sent)?;
+        if response.status != 200 {
+            return Err(refused(&response));
+        }
+        let value = read(&response.body).ok_or_else(no_sense)?;
+        if text(&value, "kind") == Some(kind) { Ok(value) } else { Err(no_sense()) }
+    }
+}
+
+fn not_sent(error: bearer::Error) -> Error {
+    match error {
+        bearer::Error::NoToken => Error::NotSignedIn,
+        bearer::Error::InTheOpen => Error::Refused("the scores of a player go over https:// only".into()),
+        bearer::Error::Source(why) => Error::Unavailable(why),
+        bearer::Error::Client(error) => Error::Unavailable(format!("{error:?}")),
+    }
+}
+
+/// Not a clear yes, and not a clear no either.
+fn no_sense() -> Error {
+    Error::Unavailable("an answer that Google does not document".into())
+}
+
+fn read(body: &[u8]) -> Option<Value> {
+    json::decode(std::str::from_utf8(body).ok()?).ok()
+}
+
+fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    value.get(name)?.as_str()
+}
+
+/// The entries of a list. One that is not there is empty.
+fn items(value: &Value) -> Result<&[Value], Error> {
+    match value.get("items") {
+        None => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(no_sense()),
+    }
+}
+
+fn is_word(id: &str) -> bool {
+    (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+/// An id of a board or an achievement goes into the address: only a plain word does.
+fn checked(id: &str) -> Result<&str, Error> {
+    if is_word(id) { Ok(id) } else { Err(Error::Refused("an id that is not one of Play Games".into())) }
+}
+
+/// What an answer that is not a 200 says.
+fn refused(response: &Response) -> Error {
+    let value = read(&response.body).unwrap_or(Value::Null);
+    let first = match value.get("error").and_then(|error| error.get("errors")) {
+        Some(Value::Array(errors)) => errors.first(),
+        _ => None,
+    };
+    let reason = first.and_then(|error| text(error, "reason")).filter(|reason| is_word(reason)).unwrap_or("");
+    match (response.status, reason) {
+        (401, _) => Error::NotSignedIn,
+        (403, "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded" | "quotaExceeded") => Error::Unavailable(reason.into()),
+        (403, _) => Error::NotAllowed(reason.into()),
+        (status @ (400 | 404), _) => Error::Refused(format!("status {status} {reason}")),
+        (status, _) => Error::Unavailable(format!("status {status}")),
+    }
+}
+
+fn newly(value: &Value) -> bool {
+    value.get("newlyUnlocked") == Some(&Value::Bool(true))
+}
+
+/// Google writes 64-bit numbers as text, and small ones as numbers.
+fn steps(value: &Value) -> Result<Option<u32>, Error> {
+    match value.get("currentSteps") {
+        None => Ok(None),
+        Some(Value::Number(steps)) if (0.0..=f64::from(u32::MAX)).contains(steps) && steps.fract() == 0.0 => Ok(Some(*steps as u32)),
+        Some(_) => Err(no_sense()),
+    }
+}
+
+fn read_player(value: &Value) -> Option<Player> {
+    Some(Player { id: text(value, "playerId").filter(|id| !id.is_empty())?.to_string(), name: text(value, "displayName").unwrap_or("").to_string() })
+}
+
+fn read_score(value: &Value) -> Option<Score> {
+    let rank = match value.get("scoreRank") {
+        None => None,
+        Some(rank) => Some(rank.as_str()?.parse().ok()?),
+    };
+    let score = text(value, "scoreValue")?.parse().ok()?;
+    Some(Score { player: read_player(value.get("player")?)?, rank, score, text: text(value, "formattedScore").unwrap_or("").to_string() })
+}
+
+fn read_achievement(value: &Value) -> Option<Achievement> {
+    let (unlocked, hidden) = match text(value, "achievementState")? {
+        "UNLOCKED" => (true, false),
+        "REVEALED" => (false, false),
+        "HIDDEN" => (false, true),
+        _ => return None,
+    };
+    Some(Achievement { id: text(value, "id")?.to_string(), unlocked, hidden, steps: steps(value).ok()?.unwrap_or(0) })
+}
+
+/// Every byte but letters and digits as `%XX`, for a query.
+fn escaped(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+impl Games for PlayGames {
+    fn player(&self) -> Result<Player, Error> {
+        read_player(&self.call("GET", "players/me", "games#player")?).ok_or_else(no_sense)
+    }
+
+    fn post_score(&self, board: &str, score: i64) -> Result<bool, Error> {
+        let value = self.call("POST", &format!("leaderboards/{}/scores?score={score}", checked(board)?), "games#playerScoreResponse")?;
+        match value.get("beatenScoreTimeSpans") {
+            None => Ok(false),
+            Some(Value::Array(spans)) => Ok(spans.iter().any(|span| span.as_str() == Some("ALL_TIME"))),
+            Some(_) => Err(no_sense()),
+        }
+    }
+
+    fn unlock(&self, achievement: &str) -> Result<Progress, Error> {
+        let value = self.call("POST", &format!("achievements/{}/unlock", checked(achievement)?), "games#achievementUnlockResponse")?;
+        Ok(Progress { unlocked_now: newly(&value), steps: None })
+    }
+
+    fn reach(&self, achievement: &str, wanted: u32) -> Result<Progress, Error> {
+        let path = format!("achievements/{}/setStepsAtLeast?steps={wanted}", checked(achievement)?);
+        let value = self.call("POST", &path, "games#achievementSetStepsAtLeastResponse")?;
+        Ok(Progress { unlocked_now: newly(&value), steps: steps(&value)? })
+    }
+
+    fn achievements(&self) -> Result<Vec<Achievement>, Error> {
+        let mut found = Vec::new();
+        let mut next = String::new();
+        for _ in 0..MAX_PAGES {
+            let value = self.call("GET", &format!("players/me/achievements?state=ALL{next}"), "games#playerAchievementListResponse")?;
+            for item in items(&value)? {
+                found.push(read_achievement(item).ok_or_else(no_sense)?);
+            }
+            match value.get("nextPageToken") {
+                None => return Ok(found),
+                Some(token) => next = format!("&pageToken={}", escaped(token.as_str().ok_or_else(no_sense)?)),
+            }
+        }
+        Err(Error::Unavailable("a list of achievements that has no end".into()))
+    }
+
+    fn scores(&self, board: &str, span: Span, among: Among, places: Places, limit: usize) -> Result<Vec<Score>, Error> {
+        let limit = limit.clamp(1, MAX_SCORES);
+        let (list, more) = match places {
+            Places::Top => ("scores", String::new()),
+            Places::Around => ("window", format!("&resultsAbove={}&returnTopIfAbsent=false", limit / 2)),
+        };
+        let among = match among {
+            Among::Everyone => "PUBLIC",
+            Among::Friends => "FRIENDS",
+        };
+        let span = match span {
+            Span::Ever => "ALL_TIME",
+            Span::Week => "WEEKLY",
+            Span::Day => "DAILY",
+        };
+        let path = format!("leaderboards/{}/{list}/{among}?timeSpan={span}&maxResults={limit}{more}", checked(board)?);
+        let value = self.call("GET", &path, "games#leaderboardScores")?;
+        let scores: Option<Vec<Score>> = items(&value)?.iter().take(limit).map(read_score).collect();
+        scores.ok_or_else(no_sense)
+    }
+}

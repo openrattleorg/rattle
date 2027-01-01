@@ -1,0 +1,254 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![conditional]
+
+//! What a player did while the service could not be reached, in a file on the
+//! device, to be sent later. See issue #1435.
+//!
+//! A deed is on the disk before `add` returns, and it leaves the disk only after
+//! a clear yes, or a clear no that is given back to the game. When the device
+//! stops between the yes and the disk, the deed is sent once more, and that
+//! changes nothing at the service (see `Games`).
+//!
+//! An outbox belongs to one player: `send` asks the service whose sign-in it is
+//! and sends nothing for anybody else. One process may use a folder at a time.
+
+use crate::{Error, Games};
+use crypto::sha256;
+use json::Value;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+/// The most deeds that wait. Deeds that say the same or less than another are not kept twice.
+pub const MAX_WAITING: usize = 1000;
+/// The longest id of a player, a board or an achievement.
+const MAX_ID: usize = 256;
+/// The most bytes that are read of the file: more than a full outbox has.
+const MAX_FILE: u64 = 1 << 20;
+
+/// Something that the player did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deed {
+    Score { board: String, score: i64 },
+    Unlock { achievement: String },
+    Reach { achievement: String, steps: u32 },
+}
+
+/// What became of the deeds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub done: Vec<Deed>,
+    /// The service said a clear no, and why. They wait no longer.
+    pub refused: Vec<(Deed, String)>,
+    /// Why the others still wait, when it stopped early.
+    pub stopped: Option<Error>,
+}
+
+pub struct Outbox {
+    path: PathBuf,
+    player: String,
+    waiting: Mutex<Vec<Deed>>,
+    /// Held while deeds are sent, so that two threads don't send the same ones.
+    sending: Mutex<()>,
+}
+
+fn failed(error: io::Error) -> Error {
+    Error::Storage(error.to_string())
+}
+
+/// Ids that fit the file, whatever they hold: a full outbox stays under `MAX_FILE`.
+fn check(id: &str) -> Result<(), Error> {
+    let fits = (1..=MAX_ID).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic());
+    if fits { Ok(()) } else { Err(Error::Refused("an id that is empty, too long or not plain".into())) }
+}
+
+fn path_of(folder: &Path, player: &str) -> PathBuf {
+    folder.join(format!("{}.outbox", hex(player.as_bytes())))
+}
+
+fn string(text: &str) -> Value {
+    Value::String(text.to_string())
+}
+
+/// The kind, the id and the number, all as text: a JSON number doesn't hold every `i64`.
+fn write(deed: &Deed) -> Value {
+    let (kind, id, number) = match deed {
+        Deed::Score { board, score } => ("score", board, score.to_string()),
+        Deed::Unlock { achievement } => ("unlock", achievement, String::new()),
+        Deed::Reach { achievement, steps } => ("reach", achievement, steps.to_string()),
+    };
+    Value::Array(vec![string(kind), string(id), string(&number)])
+}
+
+fn read(value: &Value) -> Option<Deed> {
+    let Value::Array(parts) = value else { return None };
+    let [kind, id, number] = parts.as_slice() else { return None };
+    let (id, number) = (id.as_str()?.to_string(), number.as_str()?);
+    match kind.as_str()? {
+        "score" => Some(Deed::Score { board: id, score: number.parse().ok()? }),
+        "unlock" => Some(Deed::Unlock { achievement: id }),
+        "reach" => Some(Deed::Reach { achievement: id, steps: number.parse().ok()? }),
+        _ => None,
+    }
+}
+
+/// The digest of the rest, a line end, the player and the deeds.
+pub(crate) fn pack(player: &str, deeds: &[Deed]) -> String {
+    let rest = json::encode(&Value::Array(vec![string(player), Value::Array(deeds.iter().map(write).collect())]));
+    format!("{}\n{rest}", hex(rest.as_bytes()))
+}
+
+fn unpack(player: &str, content: &str) -> Option<Vec<Deed>> {
+    let (digest, rest) = content.split_once('\n')?;
+    if digest != hex(rest.as_bytes()) {
+        return None;
+    }
+    let Value::Array(parts) = json::decode(rest).ok()? else { return None };
+    match parts.as_slice() {
+        [Value::String(of), Value::Array(deeds)] if of == player => deeds.iter().map(read).collect(),
+        _ => None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    sha256(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether `one` is about the same thing as `other` and says no more than it.
+fn says_no_more(one: &Deed, other: &Deed) -> bool {
+    match (one, other) {
+        (Deed::Reach { achievement: a, steps: less }, Deed::Reach { achievement: b, steps: more }) => a == b && less <= more,
+        _ => one == other,
+    }
+}
+
+/// `waiting` with one deed more. Which way round a score is better is known to
+/// the service alone, so the highest and the lowest one of a board are kept.
+fn joined(waiting: &[Deed], deed: Deed) -> Vec<Deed> {
+    let mut all: Vec<Deed> = waiting.iter().filter(|old| !says_no_more(old, &deed)).cloned().collect();
+    if !waiting.iter().any(|old| old != &deed && says_no_more(&deed, old)) {
+        all.push(deed.clone());
+    }
+    let Deed::Score { board: new, .. } = &deed else { return all };
+    let score = |deed: &Deed| match deed {
+        Deed::Score { board, score } if board == new => Some(*score),
+        _ => None,
+    };
+    let (low, high) = (all.iter().filter_map(score).min(), all.iter().filter_map(score).max());
+    all.retain(|deed| score(deed).is_none_or(|score| Some(score) == low || Some(score) == high));
+    all
+}
+
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    // What a panic left is still what is on the disk: it is changed there first.
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Makes a rename in `folder` last. Windows can't open a folder to flush it.
+fn settle(folder: &Path) -> io::Result<()> {
+    if cfg!(windows) { Ok(()) } else { fs::File::open(folder)?.sync_all() }
+}
+
+impl Outbox {
+    /// The outbox of `player` in `folder`, which is made when it is not there.
+    /// `player` is the id that `Games::player` gave when the player was signed
+    /// in; keep it, so that the outbox opens when the service can't be reached.
+    pub fn open(folder: &Path, player: &str) -> Result<Outbox, Error> {
+        check(player)?;
+        fs::create_dir_all(folder).map_err(failed)?;
+        let path = path_of(folder, player);
+        let waiting = match fs::metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(failed(error)),
+            Ok(about) if about.len() > MAX_FILE => return Err(Error::Damaged),
+            Ok(_) => {
+                let content = String::from_utf8(fs::read(&path).map_err(failed)?).map_err(|_| Error::Damaged)?;
+                unpack(player, &content).ok_or(Error::Damaged)?
+            }
+        };
+        Ok(Outbox { path, player: player.to_string(), waiting: Mutex::new(waiting), sending: Mutex::new(()) })
+    }
+
+    /// Removes what waits for `player`, also when it is damaged. Nothing of it is sent.
+    pub fn forget(folder: &Path, player: &str) -> Result<(), Error> {
+        match fs::remove_file(path_of(folder, player)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(error)),
+            _ => settle(folder).map_err(failed),
+        }
+    }
+
+    /// What waits, for the game to show or to count.
+    pub fn waiting(&self) -> Vec<Deed> {
+        held(&self.waiting).clone()
+    }
+
+    /// Keeps a deed until it is sent. Call `send` now, and again when the device is back online.
+    pub fn add(&self, deed: Deed) -> Result<(), Error> {
+        let id = match &deed {
+            Deed::Score { board: id, .. } | Deed::Unlock { achievement: id } | Deed::Reach { achievement: id, .. } => id,
+        };
+        check(id)?;
+        let mut waiting = held(&self.waiting);
+        let next = joined(&waiting, deed);
+        if next.len() > MAX_WAITING {
+            return Err(Error::Storage(format!("{MAX_WAITING} deeds wait already")));
+        }
+        self.keep(&mut waiting, next)
+    }
+
+    /// Sends what waits, one after the other, and stops when the service can't be reached.
+    pub fn send(&self, games: &dyn Games) -> Result<Sent, Error> {
+        let _one = held(&self.sending);
+        let mut sent = Sent::default();
+        let deeds = self.waiting();
+        if deeds.is_empty() {
+            return Ok(sent);
+        }
+        if games.player()?.id != self.player {
+            return Err(Error::NotAllowed("another player is signed in".into()));
+        }
+        for deed in deeds {
+            let answer = match &deed {
+                Deed::Score { board, score } => games.post_score(board, *score).map(drop),
+                Deed::Unlock { achievement } => games.unlock(achievement).map(drop),
+                Deed::Reach { achievement, steps } => games.reach(achievement, *steps).map(drop),
+            };
+            let mut waiting = held(&self.waiting);
+            let mut next: Vec<Deed> = waiting.iter().filter(|old| **old != deed).cloned().collect();
+            match answer {
+                Ok(()) => sent.done.push(deed),
+                Err(Error::Refused(why)) => sent.refused.push((deed, why)),
+                Err(error) => {
+                    // Last in the row, so that one the service stumbles over doesn't hold up the others for ever.
+                    if next.len() < waiting.len() {
+                        next.push(deed);
+                    }
+                    sent.stopped = Some(error);
+                }
+            }
+            if let Err(error) = self.keep(&mut waiting, next) {
+                sent.stopped = Some(error);
+            }
+            if sent.stopped.is_some() {
+                break;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Writes the whole file beside the old one and puts it in its place, then changes `waiting`.
+    fn keep(&self, waiting: &mut Vec<Deed>, next: Vec<Deed>) -> Result<(), Error> {
+        let partial = self.path.with_extension("partial");
+        let written = fs::File::create(&partial).and_then(|mut file| {
+            file.write_all(pack(&self.player, &next).as_bytes())?;
+            file.sync_all()
+        });
+        written.and_then(|()| fs::rename(&partial, &self.path)).map_err(failed)?;
+        *waiting = next;
+        self.path.parent().map_or(Ok(()), settle).map_err(failed)
+    }
+}
