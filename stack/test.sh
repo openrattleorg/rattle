@@ -15,7 +15,6 @@ cd "$(dirname "$0")"
 # folder:crate_name:dependencies (comma separated crate names), in build order
 CRATES=(
   "no-panic:no_panic:"
-  "mutants:mutants:"
   "foreign:foreign:"
   "foreign-gtk:foreign_gtk:foreign"
   "ui:ui:"
@@ -30,6 +29,7 @@ CRATES=(
   "compress:compress:"
   "ws:ws:http,compress"
   "json:json:"
+  "mutants:mutants:json"
   "csv:csv:"
   "toml:toml:"
   "ui-web:ui_web:ui,ui_state,json"

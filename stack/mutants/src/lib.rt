@@ -118,6 +118,8 @@ pub struct ScanReport {
     pub errors: Vec<SuppressionError>,
     /// Number of candidate mutations suppressed by valid inline directives.
     pub suppressed: usize,
+    /// Number of scanned function bodies that had zero active tokens.
+    pub empty_fn_bodies: usize,
     /// True when scanning halted early because nesting exceeded `options.max_depth`.
     pub truncated_depth: bool,
 }
@@ -148,6 +150,7 @@ pub fn scan_file(path: &str, source: &str, options: &ScanOptions) -> ScanReport 
             sites: Vec::new(),
             errors: Vec::new(),
             suppressed: 0,
+            empty_fn_bodies: 0,
             truncated_depth: false,
         };
     }
@@ -173,31 +176,13 @@ pub fn apply_patch(source: &str, site: &MutantSite) -> Result<String, String> {
     Ok(patched)
 }
 
-/// Appends `value` as a properly escaped JSON string literal.
-fn push_json_string(out: &mut String, value: &str) {
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let code = c as u32;
-                out.push_str(&format!("\\u{code:04x}"));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// Formats `report` as deterministic JSON (`schema_version: 1`).
+/// Formats `report` as deterministic JSON (`schema_version: 1`), reusing `json::quote`.
 pub fn to_json(report: &ScanReport) -> String {
     let mut out = String::new();
     out.push_str("{\"schema_version\":1,\"suppressed\":");
     out.push_str(&report.suppressed.to_string());
+    out.push_str(",\"empty_fn_bodies\":");
+    out.push_str(&report.empty_fn_bodies.to_string());
     out.push_str(",\"truncated_depth\":");
     out.push_str(if report.truncated_depth { "true" } else { "false" });
     out.push_str(",\"sites\":[");
@@ -206,9 +191,9 @@ pub fn to_json(report: &ScanReport) -> String {
             out.push(',');
         }
         out.push_str("{\"id\":");
-        push_json_string(&mut out, &site.id);
+        json::quote(&site.id, &mut out);
         out.push_str(",\"family\":");
-        push_json_string(&mut out, site.family.as_str());
+        json::quote(site.family.as_str(), &mut out);
         out.push_str(",\"line\":");
         out.push_str(&site.line.to_string());
         out.push_str(",\"col\":");
@@ -218,12 +203,12 @@ pub fn to_json(report: &ScanReport) -> String {
         out.push_str(",\"end\":");
         out.push_str(&site.end.to_string());
         out.push_str(",\"original\":");
-        push_json_string(&mut out, &site.original);
+        json::quote(&site.original, &mut out);
         out.push_str(",\"replacement\":");
-        push_json_string(&mut out, &site.replacement);
+        json::quote(&site.replacement, &mut out);
         out.push_str(",\"enclosing_fn\":");
         match &site.enclosing_fn {
-            Some(name) => push_json_string(&mut out, name),
+            Some(name) => json::quote(name, &mut out),
             None => out.push_str("null"),
         }
         out.push('}');
@@ -236,9 +221,9 @@ pub fn to_json(report: &ScanReport) -> String {
         out.push_str("{\"line\":");
         out.push_str(&err.line.to_string());
         out.push_str(",\"raw\":");
-        push_json_string(&mut out, &err.raw);
+        json::quote(&err.raw, &mut out);
         out.push_str(",\"reason\":");
-        push_json_string(&mut out, &err.reason);
+        json::quote(&err.reason, &mut out);
         out.push('}');
     }
     out.push_str("]}");

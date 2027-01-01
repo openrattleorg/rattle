@@ -1,7 +1,7 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unit tests for `stack/mutants` Phase 1 discovery, skip zones, suppressions, patching, and JSON.
+//! Unit and real-file regression tests for `stack/mutants` Phase 1.
 
 use crate::{apply_patch, scan, scan_file, should_skip_path, to_json, Family, ScanOptions};
 
@@ -16,6 +16,7 @@ fn check(a: usize, b: usize) -> bool {
     let report = scan(src, &ScanOptions::default());
     assert!(report.errors.is_empty());
     assert!(!report.truncated_depth);
+    assert_eq!(report.empty_fn_bodies, 0);
     assert_eq!(report.suppressed, 0);
     assert_eq!(report.sites.len(), 5);
 
@@ -55,6 +56,7 @@ fn safe_literals(x: usize) -> bool {
 "##;
     let report = scan(src, &ScanOptions::default());
     assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 0);
     assert_eq!(report.sites.len(), 1);
     assert_eq!(report.sites[0].family, Family::EqNeg);
     assert_eq!(report.sites[0].original, "!=");
@@ -69,8 +71,11 @@ fn tricky<'a>(x: &'a usize, items: Vec<usize>) -> bool {
     let _s = items.len() << 1;
     let _r = items.len() >> 1;
     let _f = || 1 == 2;
+    let _a = async || true;
     let _d = &&x;
     let _t = x.to_string().parse::<usize>();
+    let _g = identity::< u32 > (1);
+    let _n = foo::<Vec < u8 >>();
     *x > 0
 }
 ";
@@ -88,6 +93,7 @@ use core::cmp::Ordering;
 const LIMIT: bool = 1 < 2;
 static FLAG: bool = 3 == 4;
 struct Pair { a: usize, b: usize }
+struct Constrained<T> where T: Clone { val: T }
 extern \"C\" {
     fn ext_check(x: usize) -> bool;
 }
@@ -123,6 +129,7 @@ fn live(x: usize) -> bool {
 ";
     let report = scan(src, &ScanOptions::default());
     assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 0);
     let found: Vec<(&str, Option<&str>)> = report
         .sites
         .iter()
@@ -136,6 +143,223 @@ fn live(x: usize) -> bool {
             (">=", Some("live")),
         ]
     );
+}
+
+#[test]
+fn handles_contracts_ghost_escaped_quotes_and_raw_unicode_idents() {
+    let src = "\
+fn pad(len: usize, block_len: usize) -> bool
+    requires { 0 < block_len }
+    ensures ok { result == true }
+{
+    ghost { from std.List use [] };
+    len != block_len
+}
+
+fn r#match(λ: u32, c: char) -> bool {
+    let r#type = 1u32;
+    let _ = c == '\\'' || c == 'x';
+    λ == r#type
+}
+
+fn after_raw(s: &S, p: *const u8, a: bool, opt: Option<u8>) -> bool {
+    let _ = s.union(s).count() == 0;
+    let _ = unsafe { *(p as *const u8) };
+    let S { x: y } = s;
+    let _ = y;
+    if a && let Some(v) = opt {
+        return v > 0;
+    }
+    match { a == true } {
+        true => true,
+        false => false,
+    }
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 0);
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("!=", Some("pad")),
+            ("==", Some("r#match")),
+            ("||", Some("r#match")),
+            ("==", Some("r#match")),
+            ("==", Some("r#match")),
+            ("==", Some("after_raw")),
+            (">", Some("after_raw")),
+            ("==", Some("after_raw")),
+        ]
+    );
+}
+
+#[test]
+fn handles_attr_edge_cases_scoped_inner_cfg_test_and_first_line_directive() {
+    let src = r##"
+mod inner_tests {
+    #![cfg(test)]
+    fn t() -> bool { 1 < 2 }
+}
+
+#[doc = "cfg(test)"]
+fn doc_mentions_cfg(x: usize) -> bool {
+    x == 1
+}
+
+#[cfg_attr(any(), cfg(test))]
+fn inactive_cfg_attr(x: usize) -> bool {
+    x == 2
+}
+
+struct WithPubField {
+    #[cfg(test)]
+    pub(crate) count: usize,
+}
+
+fn after_struct(x: usize) -> bool {
+    #[cfg(test)] let _dbg = 1 < 2;
+    #[cfg(test)] record();
+    #[doc = r#"a " ] x == 9"#]
+    fn inner() {}
+    x < 5
+}
+
+fn first_line_bad_directive(x: usize) -> bool {
+    // mutants: ignore boundary:
+    x == 1
+}
+"##;
+    let report = scan(src, &ScanOptions::default());
+    assert_eq!(report.empty_fn_bodies, 0);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].reason, "empty suppression reason");
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("==", Some("doc_mentions_cfg")),
+            ("==", Some("inactive_cfg_attr")),
+            ("<", Some("after_struct")),
+            ("==", Some("first_line_bad_directive")),
+        ]
+    );
+}
+
+#[test]
+fn scans_real_repo_files_without_losing_named_sites() {
+    // Excerpt from stack/crypto/src/sha256.rt:32-50
+    let sha = r#"
+fn pad(msg: &[u8], block_len: usize, bitlen: u128, len_bytes: usize) -> Vec<u8>
+    requires { (0 < block_len) × (len_bytes ≤ block_len) × (len_bytes ≤ 16) }
+    ensures {
+        let zeros = length result - length msg.now - 1 - len_bytes in
+        (result ≡ msg.now ++ [ 128 ] ++ replicate zeros 0 ++ drop (16 - len_bytes) (big_endian 16 bitlen))
+        × ((j : ℕ) → j < zeros → ¬ ((length msg.now + 1 + j) % block_len ≡ block_len - len_bytes))
+    }
+{
+    let mut out = msg.to_vec();
+    out.push(0x80);
+    while out.len() % block_len != block_len - len_bytes {
+        out.push(0);
+    }
+    out.extend_from_slice(&bitlen.to_be_bytes()[16 - len_bytes..]);
+    out
+}
+"#;
+    let sha_report = scan(sha, &ScanOptions::default());
+    assert_eq!(sha_report.empty_fn_bodies, 0);
+    assert!(sha_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("pad") && s.original == "!="));
+    assert!(!sha_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("pad") && s.original == "<"));
+
+    // Excerpt from stack/crypto/aead/src/ct.rt:13-26
+    let ct = r#"
+pub fn eq(a: &[u8], b: &[u8]) -> bool
+    ensures same { a.now ≡ b.now → result ≡ true }
+    ensures different { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+"#;
+    let ct_report = scan(ct, &ScanOptions::default());
+    assert_eq!(ct_report.empty_fn_bodies, 0);
+    assert!(ct_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("eq") && s.original == "!="));
+    assert!(ct_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("eq") && s.original == "=="));
+
+    // Excerpt from stack/compress/src/inflate.rs:230-255 plus live impl method
+    let inflate = r#"
+struct Inflate {
+    fixed: bool,
+    #[cfg(test)]
+    pub(crate) made_fixed: usize,
+    history: usize,
+}
+impl Inflate {
+    fn check(&self, head: usize) -> bool {
+        head & 1 == 1
+    }
+}
+"#;
+    let inflate_report = scan(inflate, &ScanOptions::default());
+    assert_eq!(inflate_report.empty_fn_bodies, 0);
+    assert!(inflate_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("check") && s.original == "=="));
+
+    // Excerpt from stack/lsp/src/lexer.rt:55-68
+    let lexer = r#"
+fn lex_one(c: char, byte_next: u8) -> bool {
+    if c == '\'' || (c == 'b' && byte_next == b'\'') {
+        true
+    } else {
+        false
+    }
+}
+"#;
+    let lexer_report = scan(lexer, &ScanOptions::default());
+    assert_eq!(lexer_report.empty_fn_bodies, 0);
+    assert!(lexer_report.sites.iter().any(|s| s.original == "||"));
+    assert!(lexer_report.sites.iter().any(|s| s.original == "&&"));
+
+    // Excerpt from stack/foreign/src/webview2.rt:1000-1007
+    let webview = r#"
+fn on_scale(second: usize, w: i32, h: i32) -> bool {
+    let Rect { left, top, right, bottom } = unsafe { *(second as *const Rect) };
+    right - left == w && bottom - top == h
+}
+"#;
+    let webview_report = scan(webview, &ScanOptions::default());
+    assert_eq!(webview_report.empty_fn_bodies, 0);
+    assert_eq!(webview_report.sites.len(), 3);
 }
 
 #[test]
@@ -170,7 +394,6 @@ fn f(a: usize, b: usize) -> bool {
     assert_eq!(report.errors[0].reason, "empty suppression reason");
     assert_eq!(report.errors[1].line, 4);
     assert!(report.errors[1].reason.contains("unknown mutator family"));
-    // Line 2 keeps `&&` and `==`; line 3 keeps `>` (empty reason); line 4 keeps `<=` (unknown family); line 5 suppressed.
     let kept: Vec<(usize, &str)> = report.sites.iter().map(|s| (s.line, s.original.as_str())).collect();
     assert_eq!(
         kept,
@@ -224,7 +447,9 @@ fn apply_patch_and_json_roundtrip() {
     assert!(apply_patch("fn f(x: usize) -> bool {\n    let _s = \"a\\tb\";\n    x > 10\n}\n", &report.sites[0]).is_err());
 
     let json = to_json(&report);
-    assert!(json.starts_with("{\"schema_version\":1,\"suppressed\":0,\"truncated_depth\":false,\"sites\":["));
+    assert!(json.starts_with(
+        "{\"schema_version\":1,\"suppressed\":0,\"empty_fn_bodies\":0,\"truncated_depth\":false,\"sites\":["
+    ));
     assert!(json.contains("\"family\":\"boundary\""));
     assert!(json.contains("\"original\":\"<\""));
     assert!(json.contains("\"replacement\":\"<=\""));

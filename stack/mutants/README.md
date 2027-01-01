@@ -2,7 +2,7 @@
 
 Pure, zero-I/O mutation discovery library for `.rt` and `.rs` source files (RFC 5954, Phase 1).
 
-No unsafe code, no filesystem calls, no network calls, no child processes, and no external crate dependencies.
+No unsafe code, no filesystem calls, no network calls, no child processes, and depends only on `stack/json` (`json::quote`) for JSON string escaping.
 
 ## Phase 1 Scope
 
@@ -11,19 +11,21 @@ No unsafe code, no filesystem calls, no network calls, no child processes, and n
   - `cond_neg`: `&&` ↔ `||`
   - `eq_neg`: `==` ↔ `!=`
 - **Syntax-aware skip zones:**
-  - line comments (`//`), nested block comments (`/* /* */ */`), strings (`"..."`, `b"..."`, `c"..."`), raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`), char/byte literals (distinguished from lifetimes `'a`),
-  - `#![cfg(test)]` (skips the whole file) and `#[cfg(test)]` items/arms/fields,
-  - `#[...]` / `#![...]` attributes, `include_str!` / `include_bytes!`,
-  - `use`, `mod name;`, `extern { ... }`, `type`, `const` (not `const fn`), `static`, `struct`/`enum`/`union` definitions, `trait`/`impl` headers, `fn` signatures (including generics/lifetimes/`where`), `let` type annotations, and `match`-arm patterns before `=>`,
+  - line comments (`//`), nested block comments (`/* /* */ */`), strings (`"..."`, `b"..."`, `c"..."`), raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`), char/byte literals including escaped quotes (`'\''`, distinguished from lifetimes `'a`), raw identifiers (`r#type`, `r#match`), and Unicode identifiers,
+  - crate-level `#![cfg(test)]` (skips the whole file) and module-level `#![cfg(test)]` (skips only that module), plus outer `#[cfg(test)]` items, statements (`let`, expressions), struct/enum fields (including `pub`/`pub(crate)`), and match arms; attribute matching parses the top-level `cfg(test)` form instead of substring matching so `#[doc = "cfg(test)"]` and `#[cfg_attr(..., cfg(test))]` are never skipped,
+  - `#[...]` / `#![...]` attributes (including raw strings and char literals inside attributes), `include_str!` / `include_bytes!`,
+  - `use`, `mod name;`, `extern { ... }`, `type`, `const` (not `const fn`, `*const`, `&raw const`, or `<const N: usize>`), `static`, `struct`/`enum`/`union` definitions (not `.union(...)` method calls), `trait`/`impl` headers, `fn` signatures (including generics, lifetimes, const-generic braces, `where`, and Rattle `requires`/`ensures`/`decreases`/`reads`/`writes`/`modifies` contract clauses), `ghost { ... }` blocks, `let` type annotations (not struct-pattern fields `let S { a: b } = s;`), and `match`-arm patterns before `=>` (match guards before `=>` are also skipped in Phase 1),
+  - generic argument lists after `::` (including nested `foo::<Vec < u8 >>()`), prefix `&&x` double borrows, `&& let` chains, zero-arg `||` / `move ||` / `async ||` closures, unspaced `<`/`>` generics,
   - contract directories (`specs/`, `lemmas/`, `proofs/`) via `should_skip_path` / `scan_file` unless `include_contracts` is true,
   - explicit nesting cap (`ScanOptions::max_depth`, default `128`) failing safely with `truncated_depth = true`.
-- **Inline suppressions:** `// mutants: ignore FAMILY: REASON` (or `all` as `FAMILY`). Missing colon, unknown family, or empty reason records a `SuppressionError` and does **not** suppress the site.
-- **Exact patching & JSON output:** `apply_patch` verifies byte span boundaries and original text equality before replacing; `to_json` produces deterministic, escaped JSON (`schema_version: 1`).
+- **Inline suppressions:** `// mutants: ignore FAMILY: REASON` (or `all` as `FAMILY`) placed **on the same line** as the site it suppresses. Missing colon, unknown family, or empty reason records a `SuppressionError` outside skipped zones and does **not** suppress the site.
+- **Exact patching, empty-body counter & JSON output:** `apply_patch` verifies byte span boundaries and original text equality before replacing; `ScanReport::empty_fn_bodies` counts function bodies that produced zero active tokens so unexpected skips stand out; `to_json` reuses `json::quote` to produce deterministic JSON (`schema_version: 1`).
 
-Bare `<` and `>` require ASCII whitespace on both sides and a value-producing preceding token (and no `::` turbofish or lifetime) so generics like `Vec<u32>` and `x<T>` are never mis-mutated. Prefix `&&x` double borrows and zero-argument closures `|| expr` are skipped by the same preceding-token check.
+Bare `<` and `>` require ASCII whitespace on both sides and a value-producing preceding token (outside turbofish generic lists and not before a lifetime) so generics like `Vec<u32>` and `x<T>` are never mis-mutated. `stack/mutants` keeps its own token-level skip-zone tracker (rather than reusing `stack/no-panic`'s private line-blanking helpers) because mutation discovery needs exact byte spans, contract-clause boundaries, turbofish tracking, and `fn` body scoping without changing `stack/no-panic` in Phase 1.
 
 ## Deferred to Later Phases
 
+- Diff filtering (`--diff` / `--lines` / `--fn`), outcome scorer (`score_bps`, fail-closed thresholds, ratchets), and Markdown reporting (follow-up Phase 1 PRs).
 - Mutant schemata (Phase 2, after measuring speedup on pure crates).
 - Child-process execution / CLI runner (waits for `std::process::Command` from RFC 1604).
 - Remaining Tier 1–3 families and proof-oracle runner wiring (Phases 2–3).
