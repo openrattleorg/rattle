@@ -65,6 +65,7 @@ pub(crate) struct TargetMap {
 const ABSENT: u64 = u64::MAX;
 
 impl TargetMap {
+    /// Starts an empty map of image offsets keyed by canonical targets.
     pub(crate) fn new() -> Self {
         TargetMap {
             functions: Vec::new(),
@@ -96,6 +97,7 @@ impl TargetMap {
         is_new
     }
 
+    /// Looks up an assigned image offset, treating an unfilled vector slot as absent.
     pub(crate) fn get(&self, target: CanonTarget) -> Option<u64> {
         let (numbers, id) = match target {
             CanonTarget::Function(id) => (&self.functions, id),
@@ -116,10 +118,12 @@ pub(crate) struct Section {
 }
 
 impl Section {
+    /// Starts section placement at offset zero with no items.
     pub(crate) fn new() -> Self {
         Section { items: Vec::new(), size: 0 }
     }
 
+    /// Reserves an aligned item range and advances the next free section offset.
     pub(crate) fn push(&mut self, target: CanonTarget, size: u64, align: u64) {
         let start = align_up(self.size, align);
         self.items.push((target, start));
@@ -143,10 +147,12 @@ pub(crate) struct SectionBytes {
 }
 
 impl SectionBytes {
+    /// Allocates capacity for a section located at the given image offset.
     pub(crate) fn new(start: u64, size: u64) -> Self {
         SectionBytes { start, bytes: Vec::with_capacity(size as usize) }
     }
 
+    /// Appends a routine and patches direct branches and 32-bit item offsets against the final layout.
     #[partial]
     pub(crate) fn push_code(&mut self, code: &Code, places: &TargetMap) -> Result<(), String> {
         let first = self.bytes.len();
@@ -178,6 +184,7 @@ impl SectionBytes {
         Ok(())
     }
 
+    /// Overwrites a reserved little-endian instruction word at a byte offset within the section.
     fn set_word(&mut self, at: usize, word: u32) {
         if let Some(slot) = self.bytes.get_mut(at..at.wrapping_add(4)) {
             slot.copy_from_slice(&word.to_le_bytes());
@@ -206,6 +213,7 @@ impl SectionBytes {
     }
 }
 
+/// Reports an unresolved reference if the layout assigned no offset to the target.
 fn place_of(places: &TargetMap, target: CanonTarget) -> Result<u64, String> {
     places.get(target).ok_or_else(|| String::from("arm64: a reference to an item without a place"))
 }
