@@ -468,6 +468,7 @@ impl El<'_, '_> {
                 });
             }
             let (ty, kept) = (self.m.type_text(twin), self.m.mk_tuple(values));
+            self.decls.twin_owners.insert(self.m.outer_id(twin.0).1, g);
             head = Head::Const(Const::Def(twin), ty, levels, Leading::Passed(kept));
         }
         Ok(Prefix {

@@ -1552,4 +1552,20 @@ fn choice_sensitive_axiom_cone_enforces_layer3a_guard_rule() {
         "words: {}",
         err.words()
     );
+
+    // 8. Short `abbrev` inside a `mod _` block with an unused parameter is rewritten to a generated twin;
+    //    its choice marks must still reach axioms in the same block (CodeRabbit #9410).
+    let twin_tainted = check(
+        "mod _ (unused : Type 0) where\n  abbrev helper_sig : (n : ℕ) → Id ℕ (assumption) n\n  helper_sig n = refl\n\n  axiom bad_twin_cone : (n : ℕ) → Id (Id ℕ n n) (helper_sig n) (helper_sig n)\n",
+    );
+    let err = decl(&twin_tainted, "bad_twin_cone")
+        .errors
+        .first()
+        .expect("bad_twin_cone must be rejected");
+    assert_eq!(
+        err.message.matter().map(|it| it.code()),
+        Some("choice-sensitive-axiom-cone"),
+        "words: {}",
+        err.words()
+    );
 }

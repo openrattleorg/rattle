@@ -75,6 +75,10 @@ pub trait Looks {
     fn choice_marks(&self, _g: Item) -> crate::made::ChoiceMarks {
         crate::made::ChoiceMarks::default()
     }
+    /// Look up in-memory C116 Layer 3a choice-sensitivity marks by kernel item without recording a cache read.
+    fn choice_marks_of(&self, _it: Kernel) -> Option<(Item, crate::made::ChoiceMarks)> {
+        None
+    }
     /// A look-up goes through the instances in scope, which the tree lists: at the group, or above its block number k.
     fn instances_are_read(&self, above_block: Option<u32>);
     /// Of each of these instances. It is no read of its own.

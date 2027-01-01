@@ -405,6 +405,7 @@ impl El<'_, '_> {
         }
         let wire = self.looks.new_item(Table::Data, &self.decls.first).0;
         self.decls.type_choice = None;
+        self.decls.twin_owners.clear();
         let opened_before_data = self.snapshot_opened();
         let own = self
             .m

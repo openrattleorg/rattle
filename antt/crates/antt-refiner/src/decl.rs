@@ -11,6 +11,7 @@ use crate::skeleton::Implicit;
 use crate::text::{HOLE, Holds, ITSELF};
 use crate::wait::{Ends, Mark, On};
 use crate::{Called, Cx, El, Goal, Out, Res, Sort};
+use antt_tree::Item;
 use antt_tree::finding::parts::BinderSort;
 use antt_tree::finding::{
     ExpectedFunctionType, ExpectedType, LevelOrigin, Mark as Marked, Meets, Meta, Scope, Thing,
@@ -51,6 +52,8 @@ pub struct State {
     /// Earliest direct choice-sensitivity trigger in the current signature or body (C116 Layer 3a).
     pub type_choice: Option<ChoiceWitness>,
     pub body_choice: Option<ChoiceWitness>,
+    /// Maps generated abbreviation twin wire IDs used during this declaration back to their owning `Item`.
+    pub twin_owners: antt_values::hash::Map<u32, Item>,
 }
 
 /// The places of a declared telescope, as they are written.
@@ -254,20 +257,37 @@ impl El<'_, '_> {
         }
     }
 
+    /// Resolve a kernel item to `(owning_item, marks)` without calling `row_of` (no cache read)
+    /// and mapping abbreviation twins back to their owning item (CodeRabbit #9410).
+    fn choice_marks_for(&self, kernel: Kernel) -> Option<(Item, ChoiceMarks)> {
+        if let Some(hit) = self.looks.choice_marks_of(kernel) {
+            return Some(hit);
+        }
+        if let Kernel::Def(id) = kernel
+            && let Some(&owner) = self.decls.twin_owners.get(&id)
+        {
+            let marks = self.looks.choice_marks(owner);
+            if marks.is_any() {
+                return Some((owner, marks));
+            }
+        }
+        None
+    }
+
     /// Deterministic lookup of the lowest-id dependency whose `type_choice` mark is set.
     fn propagate_type_choice_from_terms(&self, roots: &[Tm]) -> Option<ChoiceWitness> {
         let mut kernels = Vec::new();
         for &root in roots {
             self.collect_term_items(root, &mut kernels);
         }
-        let mut items: Vec<_> = kernels
+        let mut candidates: Vec<_> = kernels
             .into_iter()
-            .filter_map(|kernel| self.looks.row_of(kernel))
+            .filter_map(|kernel| self.choice_marks_for(kernel))
             .collect();
-        items.sort_unstable();
-        items.dedup();
-        for item in items {
-            if let Some(mark) = self.looks.choice_marks(item).type_choice {
+        candidates.sort_by_key(|(item, _)| *item);
+        candidates.dedup_by_key(|(item, _)| *item);
+        for (item, marks) in candidates {
+            if let Some(mark) = marks.type_choice {
                 return Some(ChoiceWitness {
                     kind: mark.kind,
                     place: mark.place,
@@ -281,14 +301,14 @@ impl El<'_, '_> {
 
     /// Deterministic lookup of the lowest-id actually-unfolded dependency whose `body_choice` mark is set (§4.14).
     fn propagate_body_choice_from_opened(&self, opened: &[u32]) -> Option<ChoiceWitness> {
-        let mut items: Vec<_> = opened
+        let mut candidates: Vec<_> = opened
             .iter()
-            .filter_map(|&id| self.looks.row_of(Kernel::Def(id)))
+            .filter_map(|&id| self.choice_marks_for(Kernel::Def(id)))
             .collect();
-        items.sort_unstable();
-        items.dedup();
-        for item in items {
-            if let Some(mark) = self.looks.choice_marks(item).body_choice {
+        candidates.sort_by_key(|(item, _)| *item);
+        candidates.dedup_by_key(|(item, _)| *item);
+        for (item, marks) in candidates {
+            if let Some(mark) = marks.body_choice {
                 return Some(ChoiceWitness {
                     kind: mark.kind,
                     place: mark.place,
@@ -398,6 +418,7 @@ impl El<'_, '_> {
         self.lifts.states = self.lifts.for_a_twin;
         self.decls.type_choice = None;
         self.decls.body_choice = None;
+        self.decls.twin_owners.clear();
         let opened_before_shared = self.snapshot_opened();
         let shared = self.shared()?;
         let shared_type_choice = self.decls.type_choice.take();

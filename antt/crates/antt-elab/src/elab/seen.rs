@@ -604,6 +604,25 @@ impl<'a> Seen<'a> {
             .unwrap_or_default()
     }
 
+    /// Look up in-memory C116 Layer 3a choice-sensitivity marks by kernel identity via raw `table.row_that_is`
+    /// (recording no cache read, so Layer 3a does not perturb incremental reuse before Layer 3b).
+    pub fn choice_marks_of(
+        &self,
+        wanted: &[KernelRef],
+    ) -> Option<(GlobalId, antt_tree::made::ChoiceMarks)> {
+        let (g, _) = self.table.row_that_is(wanted)?;
+        let kernel = self.table.get(g).kernel;
+        let marks = self
+            .table
+            .part(g)
+            .0
+            .choice_marks
+            .get(&g)
+            .filter(|(k, _)| *k == kernel)
+            .map(|(_, marks)| marks.clone())?;
+        Some((g, marks))
+    }
+
     /// Keep a direct line after leaving anonymous blocks only if none of its
     /// arguments uses a parameter from the blocks just left.
     pub(crate) fn line_after_block(

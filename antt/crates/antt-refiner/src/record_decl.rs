@@ -41,6 +41,7 @@ impl El<'_, '_> {
         };
         let (mark, at) = (self.mark(), self.tree[d].name.at);
         self.decls.type_choice = None;
+        self.decls.twin_owners.clear();
         let opened_before_record = self.snapshot_opened();
         let shared = self.shared()?;
         let params = self.params(&shared, d, params, None)?;

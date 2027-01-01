@@ -290,6 +290,10 @@ impl Elaborating {
             determined,
         );
         if choice.is_any() && kernel != KernelRef::Unadmitted {
+            #[expect(
+                clippy::disallowed_fields,
+                reason = "it writes the group's own entry, as the group is admitted"
+            )]
             self.table.choice_marks.insert(g, (kernel, choice));
         }
     }
