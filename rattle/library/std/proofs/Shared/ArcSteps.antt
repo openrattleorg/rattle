@@ -7,15 +7,19 @@ from Prim.Native.Nat use suc, ℕ, ◌-◌
 from Rattle.core.specs.Cells.Counting {𝓁} use fnone_out, fnumbered, fpool, halved_times
 from Rattle.core.specs.Lemmas.Threads.Counting {𝓁} use
     all_back_with_keys, counted, no_key_is_out, piece
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use included_in_both
+from Rattle.core.specs.Unsafe.Memory use bytes_at
 from Rattle.std.crate.proofs.Shared.ArcCount {𝓁} use
     claims_all, handing_in, if_found, removes_one, restores_one, unclaimed, unlocked
 from Rattle.std.crate.proofs.Shared.Words {𝓁} use Added, Exchanged, about_words, word_range
 from Rattle.std.specs.Owners.Arc {𝓁} use
-    count_of, counting, fclaimed, ffor_observer, ffor_owner, fheld, flasts, fowning, fpermit,
-    fshell, fticket, fvacated, fzero, observers_cargo, owners_cargo, value_in, with_count
+    count_of, counting, fclaimed, fcount_for, fcount_within, ffor_observer, ffor_owner, fheld,
+    fkept_value, flasts, fowning, fpermit, fshell, fticket, fvacated, fzero, observers_cargo,
+    owners_cargo, value_in, with_count
+from Rattle.std.specs.Owners.Handles {𝓁} use Origin
 from Rattle.std.specs.Owners.Lives use Life, Sharing, life
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
-from RattleAssertions.Derived {𝓁} use Update, never
+from RattleAssertions.Derived {𝓁} use Update, never, step_to
 from RattleAssertions.Quantifiers use exists
 from RattleAssertions.Shares use Share, half, whole
 from RattleAssertions.Views use ◌⊆◌
@@ -25,27 +29,25 @@ from RattleLanguage.Value use Pointer, Value
 from RattleMachine.History use View
 from RattleOwnership.Alive {𝓁} use alive
 from RattleOwnership.Formula {𝓁} use Formula, feither, ftrue, ◌⋆◌
-from RattleOwnership.Formula.Forms {𝓁} use flent_place
 from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
-from RattleOwnership.Meaning {𝓁} use mean, place
+from RattleOwnership.Meaning {𝓁} use mean
 from RattleOwnership.Model use Model
 from RattleOwnership.Name {𝓁} use Name
-from RattleOwnership.Place {𝓁} use room
 from RattleOwnership.Proofs.Lifetime use ⊑_parent, ⊑_trans
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
-from RattleOwnership.Stored.Meaning {𝓁} use is_below
 from RattleOwnership.Stored.Setting {𝓁} use included
-from RattleOwnership.Stored.World {𝓁} use world, ◌⇛◌
-from RattleOwnership.Tokens use Token
-from RattleOwnership.Values use a_usize
+from RattleOwnership.Stored.World {𝓁} use borrow_world, world, ◌⇛◌
+from RattleOwnership.Tokens use Portion, Token, with_atom
+from RattleOwnership.Values use a_usize, type_size
+from RattleOwnership.Word {𝓁} use Cargo
 from RattleSep.Assertion {𝓁} use at_upd
 from RattleSep.Derived {𝓁} use anything
-from RattleSep.Script {𝓁} use refute
+from RattleSep.Script {𝓁} use refute, ◌▸◌
 from RattleSpecs.Ambient {𝓁} use fkey
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
-    alone, along, assoc, assoc', at_join, at_later, at_mono, at_objective, at_split, comm,
-    emp_objective, first, from_view, itself, mono, same, second, to_view, under, ◌⨾◌
+    alone, along, applied, assoc, assoc', assuming, at_join, at_later, at_mono, at_objective,
+    at_split, comm, emp_objective, first, from_view, itself, mono, same, second, to_view, under, ◌⨾◌
 from RattleSpecs.Proofs.SepDerived {𝓁} use on_right, release
 from RattleSpecs.Proofs.SepGhost {𝓁} use named_objective
 from RattleSpecs.Proofs.SepObtaining use obtain
@@ -56,15 +58,14 @@ from RattleTypes.Alive {𝓁} use
     alive_or_dead, alive_or_dead_at, atom_ends, atom_join, atom_split, dead_by_atom
 from RattleTypes.Builtin.Mutable {𝓁} use included_both
 from RattleTypes.Builtin.Owned {𝓁} use interchange
-from RattleTypes.Builtin.Shared {𝓁} use lent_place
-from RattleTypes.Lifetime use meet_left, meet_right, ⊑_refl
+from RattleTypes.Lifetime use meet_left, meet_right, ⊑_meet, ⊑_refl
 from RattleTypes.Rules.Borrows {𝓁} use borrow_split, ghost, outlives, take_back
 from RattleTypes.Rules.Inclusion {𝓁} use
-    Fractional, included_meet, included_shorter, included_statically, included_trans
+    Fractional, extend, included_meet, included_shorter, included_statically, included_trans
 from RattleTypes.Rules.Loans {𝓁} use new_atom
-from RattleTypes.Rules.Ownership {𝓁} use place_below
 from RattleTypes.Rules.Words {𝓁} use Handles, step_world
 from RattleTypes.Setting {𝓁} use borrow, lender
+from RattleTypes.World {𝓁} use on_borrows
 from native.Bool use eqb
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, cond, false, true
@@ -72,8 +73,11 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, some
 from std.Path use refl, ◌≡◌
 
+abbrev pub life_token : Life → Share → Token
+life_token l r = record { lifetime = life l; portions = λ _ _. r }
+
 abbrev pub block_token : Sharing → Share → Token
-block_token s r = record { lifetime = life s.block; portions = λ _ _. r }
+block_token s = life_token s.block
 
 abbrev pub observer_token : Sharing → (i : ℕ) → Token
 observer_token s i = block_token s (halved_times (suc i))
@@ -158,6 +162,14 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
         join = λ r. interchange _ _ _ _ ⨾ mono (outer.join (half r)) (inner.join r);
       }
 
+  pub as_life : (l : Life) (r : Share) → mean (flasts l r) ⊢ alive (life_token l r)
+  unfolding alive
+  as_life l r = mono itself alone
+
+  pub from_life : (l : Life) (r : Share) → alive (life_token l r) ⊢ mean (flasts l r)
+  unfolding alive
+  from_life l r = mono itself (first _)
+
   pub as_token : (s : Sharing) (r : Share) → mean (flasts s.block r) ⊢ alive (block_token s r)
   unfolding alive
   as_token s r = mono itself alone
@@ -165,6 +177,69 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   pub from_token : (s : Sharing) (r : Share) → alive (block_token s r) ⊢ mean (flasts s.block r)
   unfolding alive
   from_token s r = mono itself (first _)
+
+  -- ---- A count's own lifetime starts with that of the block, so its token does too
+
+  abbrev pub joint : Sharing → Share → Token → Token
+  joint s r ρ =
+      let q : Portion = λ _. r in with_atom s.block.atom q (with_atom s.block.witness q ρ)
+
+  pub joint_lasts : {β : Lifetime} (s : Sharing) (r : Share) (ρ : Token)
+      → ρ.lifetime ⊑ β
+      → (joint s r ρ).lifetime ⊑ meet (life s.block) β
+  unfolding meet
+  joint_lasts s r ρ lasts =
+      ⊑_meet (meet_left (life s.block) ρ.lifetime)
+        (⊑_trans (meet_right (life s.block) ρ.lifetime) lasts)
+
+  pub joint_apart : (s : Sharing) (r : Share) (ρ : Token)
+      → alive (joint s r ρ) ⊢ alive (block_token s r) ∗ alive ρ
+  unfolding alive
+  joint_apart s r ρ = assoc' _ _ _ ⨾ mono (mono itself alone) itself
+
+  pub joint_whole : (s : Sharing) (r : Share) (ρ : Token)
+      → alive (block_token s r) ∗ alive ρ ⊢ alive (joint s r ρ)
+  unfolding alive
+  joint_whole s r ρ = mono (mono itself (first _)) itself ⨾ assoc _ _ _
+
+  -- A step that uses up a token leaves the other one.
+  pub beside : (C : Cargo) (s : Sharing) (r : Share) (ρ : Token) (reading : Bool) (v : Value)
+      (w : Option Value) (P Q : Assertion)
+      → Handles C (block_token s r) reading v w P Q
+      → Handles C (joint s r ρ) reading v w P (Q ∗ alive ρ)
+  beside C s r ρ reading v w P Q step W =
+      step W
+      ▸ entailed (
+          mono itself (
+            assuming _ _ _
+              (mono itself (joint_apart s r ρ) ⨾ assoc' _ _ _ ⨾ mono (applied _) itself ⨾ assoc _ _ _)))
+
+  pub beside_load : (s : Sharing) (r : Share) (ρ : Token) (K P Q : Assertion) (N : View)
+      → K ∗ (P ∗ alive (block_token s r)) at N ⊢ K ∗ Q at N
+      → K ∗ (P ∗ alive (joint s r ρ)) at N ⊢ K ∗ (Q ∗ alive ρ) at N
+  beside_load s r ρ K P Q N step =
+      mono itself (at_mono N (mono itself (joint_apart s r ρ) ⨾ assoc' _ _ _) ⨾ at_split _ _ _)
+      ⨾ assoc' _ _ _
+      ⨾ mono step itself
+      ⨾ assoc _ _ _
+      ⨾ mono itself (at_join _ _ _)
+
+  -- For whoever has a handle: the count, and a token for the bytes that it lies in.
+  pub count_opens : {ν : Lifetime} (its life : Lifetime) (p : Pointer) (C : Cargo) (τ : Token)
+      → τ.lifetime ⊑ ν
+      → included ν life ∗ mean (fcount_within its life p C) ∗ alive τ
+        ⇛ exists λ (z : (β : Lifetime) × (ρ : Token) × ρ.lifetime ⊑ β).
+          mean (fcount_for (meet its z.0) p C)
+          ∗ alive z.1
+          ∗ step_to borrow_world (alive z.1) (alive τ)
+  count_opens its life p C τ lasts = by do
+    begin [ "within", "count", "alive" ]
+    β ← obtain "count" itself
+    have [ "count" ] [ "longer", "count" ] itself
+    have [ "within", "longer" ] [ "within" ] (included_trans _ _ _)
+    update [ "within", "alive" ] [ "alive" ] (on_borrows emp (extend β τ lasts))
+    ρ ← obtain "alive" itself
+    finish [ "count", "alive" ] (choosing _ (β, ρ.0, ρ.1) itself)
 
   mod _ {Φ : Share → Formula} (laws : Fractional Φ) (γ : ℕ) where
     with_shares : (out : List Bool) (i : ℕ)
@@ -182,11 +257,11 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
 
 -- ---- Owners
 
-mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (T : Name) (m : Model) (p : Pointer)
-    (s : Sharing) where
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (o : Origin) (T : Name) (m : Model)
+    (p : Pointer) (s : Sharing) where
   abbrev pub last_owner : Assertion
   last_owner =
-      alive (observer_token s 0) ∗ mean (fheld s.value.atom whole) ∗ mean (ffor_owner c T m p s)
+      alive (observer_token s 0) ∗ mean (fheld s.value.atom whole) ∗ mean (ffor_owner c o T m p s)
 
   -- All of an owner's piece but its token.
   abbrev pub own_part : (i : ℕ) → Assertion
@@ -201,16 +276,16 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (T : Name) (m : Model
       choosing _ i (mono (from_token s (half (halved_times (suc i)))) itself ⨾ assoc' _ _ _)
 
   is_owner : (i : ℕ)
-      → (mean (ffor_owner c T m p s) ∗ own_part i) ∗ alive (owner_token s i)
-        ⊢ piece (fowning s) s.owners ∗ mean (ffor_owner c T m p s)
+      → (mean (ffor_owner c o T m p s) ∗ own_part i) ∗ alive (owner_token s i)
+        ⊢ piece (fowning s) s.owners ∗ mean (ffor_owner c o T m p s)
   is_owner i = assoc _ _ _ ⨾ comm _ _ ⨾ mono (comm _ _ ⨾ piece_whole i) itself
 
   only_owner : (i : ℕ)
-      → ((counted (fowning s) s.owners 1 ∗ mean (ffor_owner c T m p s)) ∗ own_part i)
+      → ((counted (fowning s) s.owners 1 ∗ mean (ffor_owner c o T m p s)) ∗ own_part i)
           ∗ alive (owner_token s i)
         ⊢ mean (fzero s.value s.owners) ∗ last_owner
   only_owner i =
-      handing_in (owning_laws s) s.owners ftrue (ffor_owner c T m p s) _ _ _ (is_owner i) 0
+      handing_in (owning_laws s) s.owners ftrue (ffor_owner c o T m p s) _ _ _ (is_owner i) 0
       ⨾ by do
         from [ "counted", "rest" ]
         have [ "counted" ] [ "all", "none" ] (all_back_with_keys (owning_laws s) s.owners)
@@ -220,13 +295,13 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (T : Name) (m : Model
   pub removes_owner : (i : ℕ) (v : Value) (w : Option Value)
       → Added (word_range - 1) v w
       → Handles
-          (owners_cargo c T m p s)
+          (owners_cargo c o T m p s)
           (owner_token s i)
           true v w
           (own_part i)
           (if_found 1 last_owner emp v)
   removes_owner i =
-      removes_one (owning_laws s) s.owners (fzero s.value s.owners) (ffor_owner c T m p s)
+      removes_one (owning_laws s) s.owners (fzero s.value s.owners) (ffor_owner c o T m p s)
         (owner_token s i) (own_part i) last_owner (only_owner i) (is_owner i)
         (mono (first _) (second _) ⨾ no_key_is_out s.owners i)
 
@@ -234,26 +309,26 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (T : Name) (m : Model
       → 0 ≡ count_of new
       → (v : Value) (w : Option Value) → Exchanged 1 new v w
       → Handles
-          (owners_cargo c T m p s)
+          (owners_cargo c o T m p s)
           (owner_token s i)
           true v w
           (own_part i)
           (if_found 1 last_owner (alive (owner_token s i) ∗ own_part i) v)
   claims_owners i =
-      claims_all (owning_laws s) s.owners (fzero s.value s.owners) (ffor_owner c T m p s)
+      claims_all (owning_laws s) s.owners (fzero s.value s.owners) (ffor_owner c o T m p s)
         (owner_token s i) (own_part i) last_owner (only_owner i)
 
   pub restores_owner : (v : Value) (w : Option Value)
       → some (a_usize 1) ≡ w
       → Handles
-          (owners_cargo c T m p s)
+          (owners_cargo c o T m p s)
           (observer_token s 0)
           true v w
-          (mean (fheld s.value.atom whole) ∗ mean (ffor_owner c T m p s))
+          (mean (fheld s.value.atom whole) ∗ mean (ffor_owner c o T m p s))
           (piece (fowning s) s.owners)
   restores_owner =
-      restores_one (owning_laws s) s.owners (fzero s.value s.owners) (ffor_owner c T m p s)
-        (observer_token s 0) (mean (fheld s.value.atom whole) ∗ mean (ffor_owner c T m p s))
+      restores_one (owning_laws s) s.owners (fzero s.value s.owners) (ffor_owner c o T m p s)
+        (observer_token s 0) (mean (fheld s.value.atom whole) ∗ mean (ffor_owner c o T m p s))
         (mono (second _) (second _ ⨾ second _) ⨾ keys_differ s.permit 0 0)
         (assoc _ _ _
           ⨾ by do
@@ -265,34 +340,36 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (T : Name) (m : Model
                 ⨾ refilled (owning_laws s) s.owners)
             exact [ "counted", "rest" ] itself)
 
-  pub inherits_value : (U : Name)
-      → is_below T U
-          ∗ mean (fheld s.value.atom whole)
-          ∗ lender 0 (life s.value) (flent_place T whole m (value_in c p))
-        ⇛ place U m (value_in c p)
-  inherits_value U = by do
-    begin [ "below", "atom", "lender" ]
+  pub inherits_value :
+      mean (fheld s.value.atom whole) ∗ lender 0 (life s.value) (fkept_value c o T m p)
+      ⇛ mean (fkept_value c o T m p)
+  inherits_value = by do
+    begin [ "atom", "lender" ]
     update [ "atom" ] [ "dead" ]
         (basic (atom_ends _ ⨾ under (dead_by_atom s.value.atom [ s.value.witness ])))
     update [ "lender", "dead" ] [ "value", "_" ]
-        (take_back emp 0 (life s.value) (flent_place T whole m (value_in c p)))
-    finish [ "below", "value" ]
-        (mono itself (lent_place m (value_in c p) T) ⨾ place_below T U m (value_in c p))
+        (take_back emp 0 (life s.value) (fkept_value c o T m p))
+    finish [ "value" ] itself
 
 -- ---- Observers
 
-mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sharing) where
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (o : Origin) (p : Pointer)
+    (s : Sharing) where
   abbrev Φ : Share → Formula
   Φ = flasts s.block
 
   abbrev Zero : Formula
   Zero = fzero s.block s.observers ⋆ fpermit s
 
+  -- The value's bytes, once it has gone.
+  abbrev pub vacant : Assertion
+  vacant = borrow o.heap.life (bytes_at (value_in c p) (type_size c))
+
   abbrev pub last_observer : Assertion
-  last_observer = mean (fheld s.block.atom whole) ∗ lender 0 (life s.block) (fshell c p)
+  last_observer = mean (fheld s.block.atom whole) ∗ lender 0 (life s.block) (fshell c o p)
 
   abbrev first_key : Assertion
-  first_key = mean (feither (fkey s.observers 0 0) (fvacated c p s))
+  first_key = mean (feither (fkey s.observers 0 0) (fvacated c o p s))
 
   key_by_permit : first_key ∗ mean (fpermit s) ⊢ key s.observers 0 0 ∗ mean (fpermit s)
   key_by_permit = by do
@@ -300,7 +377,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
     cases "kept" itself (exact [ "kept", "permit" ] itself)
     exact [ "kept", "permit" ] (mono (second _) itself ⨾ keys_differ s.permit 0 0 ⨾ anything)
 
-  key_by_ticket : (i : ℕ) → first_key ∗ mean (fticket c p s i) ⊢ key s.observers 0 i ∗ first_key
+  key_by_ticket : (i : ℕ) → first_key ∗ mean (fticket c o p s i) ⊢ key s.observers 0 i ∗ first_key
   key_by_ticket i = by do
     from [ "kept", "ticket" ]
     cases "ticket" itself (exact [ "ticket", "kept" ] itself)
@@ -310,8 +387,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
     exact [ "key", "room", "permit" ] (mono (along (key s.observers 0) is_first) (on_right _))
 
   is_observer : (i : ℕ)
-      → (mean (ffor_observer c p s) ∗ mean (fticket c p s i)) ∗ alive (observer_token s i)
-        ⊢ piece Φ s.observers ∗ mean (ffor_observer c p s)
+      → (mean (ffor_observer c o p s) ∗ mean (fticket c o p s i)) ∗ alive (observer_token s i)
+        ⊢ piece Φ s.observers ∗ mean (ffor_observer c o p s)
   is_observer i =
       assoc _ _ _
       ⨾ assoc _ _ _
@@ -324,11 +401,11 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
         exact [ "piece", "lender", "kept" ] itself
 
   only_observer : (i : ℕ)
-      → ((counted Φ s.observers 1 ∗ mean (ffor_observer c p s)) ∗ mean (fticket c p s i))
+      → ((counted Φ s.observers 1 ∗ mean (ffor_observer c o p s)) ∗ mean (fticket c o p s i))
           ∗ alive (observer_token s i)
-        ⊢ mean Zero ∗ room c (value_in c p) ∗ last_observer
+        ⊢ mean Zero ∗ vacant ∗ last_observer
   only_observer i =
-      handing_in (lasts_laws s.block) s.observers Zero (ffor_observer c p s) _ _ _ (is_observer i) 0
+      handing_in (lasts_laws s.block) s.observers Zero (ffor_observer c o p s) _ _ _ (is_observer i) 0
       ⨾ by do
         from [ "counted", "lender", "kept" ]
         have [ "counted" ] [ "atom", "none" ] (all_back_with_keys (lasts_laws s.block) s.observers)
@@ -339,12 +416,12 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
         exact [ "none", "permit", "room", "atom", "lender" ] (assoc' _ _ _)
 
   no_observer :
-      ((counted Φ s.observers 1 ∗ mean (ffor_observer c p s)) ∗ mean (fpermit s))
+      ((counted Φ s.observers 1 ∗ mean (ffor_observer c o p s)) ∗ mean (fpermit s))
         ∗ alive (observer_token s 0)
       ⊢ mean Zero ∗ last_observer
   no_observer =
-      handing_in (lasts_laws s.block) s.observers Zero (ffor_observer c p s) (mean (fpermit s))
-        (alive (observer_token s 0)) (mean (fpermit s) ∗ lender 0 (life s.block) (fshell c p))
+      handing_in (lasts_laws s.block) s.observers Zero (ffor_observer c o p s) (mean (fpermit s))
+        (alive (observer_token s 0)) (mean (fpermit s) ∗ lender 0 (life s.block) (fshell c o p))
         (assoc _ _ _
           ⨾ assoc _ _ _
           ⨾ by do
@@ -361,7 +438,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
         have [ "none", "witness" ] [ "none" ] itself
         exact [ "none", "permit", "atom", "lender" ] (assoc' _ _ _)
 
-  no_ticket : (i : ℕ) → mean (fclaimed s) ∗ mean (fticket c p s i) ⊢ never
+  no_ticket : (i : ℕ) → mean (fclaimed s) ∗ mean (fticket c o p s i) ⊢ never
   no_ticket i =
       assoc _ _ _
       ⨾ by do
@@ -379,16 +456,16 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
   pub removes_observer : (i : ℕ) (v : Value) (w : Option Value)
       → Added (word_range - 1) v w
       → Handles
-          (observers_cargo c p s)
+          (observers_cargo c o p s)
           (observer_token s i)
           true v w
-          (mean (fticket c p s i))
-          (if_found 1 (room c (value_in c p) ∗ last_observer) emp v)
+          (mean (fticket c o p s i))
+          (if_found 1 (vacant ∗ last_observer) emp v)
   removes_observer i v w wrote =
-      unclaimed (counting Φ s.observers Zero (ffor_observer c p s)) (fclaimed s)
+      unclaimed (counting Φ s.observers Zero (ffor_observer c o p s)) (fclaimed s)
         (entailed (no_ticket i)) v w
-        (removes_one (lasts_laws s.block) s.observers Zero (ffor_observer c p s)
-          (observer_token s i) (mean (fticket c p s i)) (room c (value_in c p) ∗ last_observer)
+        (removes_one (lasts_laws s.block) s.observers Zero (ffor_observer c o p s)
+          (observer_token s i) (mean (fticket c o p s i)) (vacant ∗ last_observer)
           (only_observer i) (is_observer i)
           (assoc _ _ _
             ⨾ mono (first _) itself
@@ -402,14 +479,14 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
   abbrev Ours : Assertion
   Ours = mean (fpermit s) ∗ alive (observer_token s 0)
 
-  takes_all : mean ((observers_cargo c p s).passed (a_usize 1)) ∗ Ours ⊢ mean Zero ∗ last_observer
+  takes_all : mean ((observers_cargo c o p s).passed (a_usize 1)) ∗ Ours ⊢ mean Zero ∗ last_observer
   takes_all = by do
     from [ "cargo", "permit", "alive" ]
     cases "cargo" itself (
         exact [ "cargo", "permit", "alive" ] (
           mono
             (first _
-              ⨾ along (λ n. mean (with_count Φ s.observers Zero (ffor_observer c p s) n))
+              ⨾ along (λ n. mean (with_count Φ s.observers Zero (ffor_observer c o p s) n))
                   (unlocked 1 (omega about_words.0)))
             itself
           ⨾ assoc' _ _ _
@@ -418,7 +495,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
 
   pub claims_observers : (n : ℕ) (W N : View)
       → W ⊆ N
-      → let cargo = mean ((observers_cargo c p s).passed (a_usize n)) at W in
+      → let cargo = mean ((observers_cargo c o p s).passed (a_usize n)) at W in
         cargo ∗ (mean (fpermit s) ∗ alive (observer_token s 0)) at N
         ⊢ cargo
           ∗ if_found 1 last_observer (alive (observer_token s 0) ∗ mean (fpermit s)) (a_usize n)
@@ -434,7 +511,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
             mono (at_later _ reaches) itself
             ⨾ at_join _ _ _
             ⨾ at_mono _ (
-                mono (along (λ k. mean ((observers_cargo c p s).passed (a_usize k))) e) itself
+                mono (along (λ k. mean ((observers_cargo c o p s).passed (a_usize k))) e) itself
                 ⨾ takes_all)
             ⨾ at_split _ _ _
             ⨾ mono
@@ -449,17 +526,17 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
       ]
 
   takes_last : (i : ℕ)
-      → mean ((observers_cargo c p s).passed (a_usize 1))
-          ∗ mean (fticket c p s i)
+      → mean ((observers_cargo c o p s).passed (a_usize 1))
+          ∗ mean (fticket c o p s i)
           ∗ alive (observer_token s i)
-        ⊢ mean Zero ∗ room c (value_in c p) ∗ last_observer
+        ⊢ mean Zero ∗ vacant ∗ last_observer
   takes_last i = by do
     from [ "cargo", "ticket", "alive" ]
     cases "cargo" itself (
         exact [ "cargo", "ticket", "alive" ] (
           mono
             (first _
-              ⨾ along (λ n. mean (with_count Φ s.observers Zero (ffor_observer c p s) n))
+              ⨾ along (λ n. mean (with_count Φ s.observers Zero (ffor_observer c o p s) n))
                   (unlocked 1 (omega about_words.0)))
             itself
           ⨾ assoc' _ _ _
@@ -468,16 +545,16 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
 
   pub claims_last : (i n : ℕ) (W N : View)
       → W ⊆ N
-      → let cargo = mean ((observers_cargo c p s).passed (a_usize n)) at W in
-        cargo ∗ (mean (fticket c p s i) ∗ alive (observer_token s i)) at N
+      → let cargo = mean ((observers_cargo c o p s).passed (a_usize n)) at W in
+        cargo ∗ (mean (fticket c o p s i) ∗ alive (observer_token s i)) at N
         ⊢ cargo
-          ∗ if_found 1 (room c (value_in c p) ∗ last_observer)
-              (alive (observer_token s i) ∗ mean (fticket c p s i)) (a_usize n)
+          ∗ if_found 1 (vacant ∗ last_observer)
+              (alive (observer_token s i) ∗ mean (fticket c o p s i)) (a_usize n)
             at N
   claims_last i n W N reaches =
       let Got =
-        λ (b : Bool). cond b (room c (value_in c p) ∗ last_observer)
-          (alive (observer_token s i) ∗ mean (fticket c p s i)) in
+        λ (b : Bool). cond b (vacant ∗ last_observer)
+          (alive (observer_token s i) ∗ mean (fticket c o p s i)) in
       elim (ℕ_discrete n 1) [
         | no e ↦ mono itself (
             at_mono _ (
@@ -486,7 +563,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
             mono (at_later _ reaches) itself
             ⨾ at_join _ _ _
             ⨾ at_mono _ (
-                mono (along (λ k. mean ((observers_cargo c p s).passed (a_usize k))) e) itself
+                mono (along (λ k. mean ((observers_cargo c o p s).passed (a_usize k))) e) itself
                 ⨾ takes_last i)
             ⨾ at_split _ _ _
             ⨾ mono
@@ -500,10 +577,23 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (s : Sh
                   (choosing _ (n, refl) (along {x = true} {y = eqb n 1} Got (grind only e))))
       ]
 
-  pub inherits_shell : last_observer ⇛ mean (fshell c p)
+  pub inherits_shell : last_observer ⇛ mean (fshell c o p)
   inherits_shell = by do
     begin [ "atom", "lender" ]
     update [ "atom" ] [ "dead" ]
         (basic (atom_ends _ ⨾ under (dead_by_atom s.block.atom [ s.block.witness ])))
-    update [ "lender", "dead" ] [ "shell", "_" ] (take_back emp 0 (life s.block) (fshell c p))
+    update [ "lender", "dead" ] [ "shell", "_" ] (take_back emp 0 (life s.block) (fshell c o p))
     finish [ "shell" ] itself
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- The bytes last as long as κ, and so does the block.
+  pub lasts_both : (κ its life : Lifetime) (p : Pointer) (C : Cargo)
+      → mean (fcount_within its life p C) ∗ included κ life ∗ included κ its
+        ⊢ exists λ β. mean (fcount_for β p C) ∗ included κ β
+  lasts_both κ its life p C = by do
+    from [ "count", "within", "its" ]
+    β ← obtain "count" itself
+    have [ "count" ] [ "longer", "count" ] itself
+    have [ "within", "longer" ] [ "within" ] (included_trans _ _ _)
+    have [ "its", "within" ] [ "within" ] (included_in_both κ its β)
+    exact [ "count", "within" ] (choosing _ (meet its β) itself)

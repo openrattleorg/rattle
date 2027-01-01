@@ -88,26 +88,38 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
         (known_by G B.callees listed uses) refl refl
         λ (a, _) _ _ _ _. do
           let T = x.T.name
+          let A = alloc_types.alloc-Global-name
+          let X : Members {𝓁} = record { heap = λ _. the_heap; Extra = Rest }
           let m = left_of a.models
-          z ← obtain "pre" (first _ ⨾ first _ ⨾ arc_out owners T m (first_value a.values))
-          rewriting 0 refl (sym z.2)
+          z ← obtain "pre" (first _ ⨾ first _ ⨾ arc_out owners _ X T A m (first_value a.values))
+          have [ "pre" ] [ "_", "pre" ] itself
+          is_place ← obtain "pre" itself
+          rewriting 0 refl (sym z.3)
           assigning refl
           past_copies refl
           converting refl as_raw refl
-          addressing refl z.1
+          addressing refl is_place
           past_copies refl
           returning refl
           leaving [ "pre" ] refl (
               starred_result G _ _ _ (ptr (value_in (concrete_of T) z.0)) (λ _. tt)
-                (choosing _ (z.0, z.1, refl) (arc_in owners T m z.0 z.1)))
+                (choosing _ (z.0, is_place, refl) itself))
 
   pub sync-arc-raw-impl-Arc-T-from_raw-by_hand : goals.sync-arc-raw-impl-Arc-T-from_raw
   sync-arc-raw-impl-Arc-T-from_raw-by_hand G B x uses _ _ =
-      let K = known_by G B.callees goals.sync-arc-raw-impl-Arc-T-from_raw-uses uses in
+      let listed = goals.sync-arc-raw-impl-Arc-T-from_raw-uses in
+      let K = known_by G B.callees listed uses in
+      let has = use_among G B.callees listed uses in
       implementing src.sync-arc-raw-impl-Arc-T-from_raw [ concrete_of x.T.name ]
         (goal_contract contracts.sync-arc-raw-impl-Arc-T-from_raw-contract none B x) K refl refl
         λ (a, _) _ _ _ _. do
-          let c = concrete_of x.T.name
+          let T = x.T.name
+          let c = concrete_of T
+          let A = alloc_types.alloc-Global-name
+          let X : Members {𝓁} = record { heap = λ _. the_heap; Extra = Rest }
+          let instance builtins = G.runtime.builtins
+          let handle = aggregate (concrete_of A) 0 (to_values [])
+          let m = (ghost_of a).model
           have [ "pre" ] [ "_", "_", "owner" ] itself
           z ← obtain "owner" itself
           naming_pointer 0 refl λ h. h
@@ -124,7 +136,15 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           rewriting_latest refl λ i. ptr (same_block c z.0 i)
           converting refl (λ _. place_non_null z.1) refl
           assigning refl
+          assigning refl
           returning refl
+          have [ "owner" ] [ "owner" ] (
+              add_emp
+              ⨾ mono
+                  (from_fields global_type (has (fields_use global_type) refl) (arguments_of A) 0 [] [] refl
+                    λ _. tt)
+                  itself
+              ⨾ arc_in (has contracts.sync-arc-Arc-ownership refl) _ X T A m (variant 0 []) z.0 handle z.1)
           leaving [ "owner" ] refl (
               choosing _ ((ghost_of a).model, _)
                 (alone ⨾ mono (give refl) (alone ⨾ mono (observed_always λ _. tt) (give refl))))

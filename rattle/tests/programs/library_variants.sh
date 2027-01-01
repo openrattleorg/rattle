@@ -203,8 +203,8 @@ check_vectors() {
 
 # Two threads could then share a cell. The answer is adapted, so that only the missing `T: Sync` fails.
 check_sending() {
-    edit std/src/sync/arc.rt '<T: Send + Sync> Send for Arc' '<T: Send> Send for Arc'
-    edit std/proofs/Concurrency/Threads.antt '(λ is_send is_sync. arc_owns is_send is_sync' '(λ is_send. arc_owns is_send (hlevel by_shape)'
+    edit std/src/sync/arc.rt '<T: Send + Sync, A: Allocator + Send> Send for Arc' '<T: Send, A: Allocator + Send> Send for Arc'
+    edit std/proofs/Concurrency/Threads.antt '(λ is_send is_sync handle. arc_owns is_send is_sync' '(λ is_send handle. arc_owns is_send (hlevel by_shape)'
     if build_crate std 2> "$work/errors"; then
         echo "std proves, and shouldn't"
         return 1

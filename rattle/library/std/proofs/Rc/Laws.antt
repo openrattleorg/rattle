@@ -21,11 +21,12 @@ from Rattle.std.crate.proofs.Rc.Counting {𝓁} use
 from Rattle.std.crate.proofs.Shared.Handles {𝓁} use
     Laws, OwnOf, ViewOf, as_pointer, handle_arguments, handle_in, handle_out, look_handle
 from Rattle.std.specs.Owners.Arc {𝓁} use Address, arc_to, inner_type, unless_empty
-from Rattle.std.specs.Owners.Handles {𝓁} use Parts, handle_to, pointer_meaning
+from Rattle.std.specs.Owners.Handles {𝓁} use
+    Parts, global_origin, handle_to, origin_of, pointer_meaning
 from Rattle.std.specs.Owners.Rc {𝓁} use
     CountsParts, Sharing, counts_definition, counts_meaning, fan_owner, fhandle, flasts,
-    fone_observer, fview, global_origin, lent_owner, lent_weak, observer_definition,
-    observer_meaning, origin_of, owner_in, weak_in
+    fone_observer, fview, lent_owner, lent_weak, observer_definition, observer_meaning, owner_in,
+    weak_in
 from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌∗◌, ◌⊢◌
 from RattleAssertions.Quantifiers use exists, given
 from RattleDescriptions.DataType {𝓁} use fixed_in, parameter_in, parameters_in
@@ -55,10 +56,10 @@ from RattleSep.Places.Typing use declared_variants, the_variant
 from RattleSep.Script {𝓁} use both_twice
 from RattleSpecs.Accounts use Thread
 from RattleSpecs.Ambient {𝓁} use HasGlobals, fkey
-from RattleSpecs.Proofs.SepAssertion {𝓁} use alone, along, assoc', comm, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepAssertion {𝓁} use alone, along, itself, mono, second, ◌⨾◌
 from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right
 from RattleSpecs.Proofs.SepObtaining use obtain
-from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
 from RattleSpecs.Proofs.SepScript {𝓁} use
     begin, by, cases, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
 from RattleSpecs.Thread {𝓁} use fthread
@@ -70,7 +71,7 @@ from RattleTypes.Rules.Borrows {𝓁} use outlives
 from RattleTypes.Rules.Inclusion {𝓁} use
     included_shorter, included_trans, included_twice, nothing_ends
 from RattleTypes.Rules.Ownership {𝓁} use pack, shared_shorter, shared_subtype, unpack
-from std.Bool use Bool, false
+from std.Bool use false
 from std.List use [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
@@ -210,6 +211,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                       (life_below B A t))
                     itself))
                 ⨾ on_right _));
+    Needs = Unit {0};
     Choice = Sharing × ℕ;
     Lent = λ (s, i). flasts s.value_atom (halved_times (suc i));
     Kept = λ X T A a m p (s, i).
@@ -219,7 +221,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
     Seen = λ X T A a m p (s, _).
         let c = concrete_of T in
         given (IsPlace (inner_type c) p) (mean (fhandle c (origin_of X a) (life_of A) T m p s));
-    apart = λ G X T A a m p σ inside. by do
+    apart = λ _ G X T A a m p σ inside. by do
         let c = concrete_of T
         let o = origin_of X a
         begin [ "own", "alive" ]
@@ -240,11 +242,12 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           have [ "kept" ] [ "key", "handle" ] itself
           exact [ "handle", "atom", "key" ]
               (choosing _ is (choosing _ s (mono itself (choosing _ i itself)) ⨾ on_right _));
-    seen = λ G β X T A a m p (s, i). by do
-        begin [ "borrow", "handle" ]
+    seen = λ G β X T A a m p (s, i) σ lasts. by do
+        begin [ "borrow", "handle", "alive" ]
         update [ "borrow" ] [ "included" ] (outlives _ _ _ _)
         is ← obtain "handle" itself
-        finish [ "handle", "included" ] (choosing _ (is, s) itself);
+        have [ "handle", "included" ] [ "view" ] (choosing _ (is, s) itself)
+        finish [ "view", "alive" ] itself;
     twice = λ β X T A a m p. some_twice λ (_, s).
         both_twice (handle_twice (concrete_of T) (origin_of X a) (life_of A) T m p s)
           (included_twice _ _);
@@ -287,6 +290,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                       (life_below B A t))
                     itself)))
             ⨾ on_right _);
+    Needs = Unit {0};
     Choice = Option (Model × Sharing × ℕ);
     Lent = elim [
       | none ↦ ftrue
@@ -305,7 +309,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           let c = concrete_of T in
           given (IsPlace (inner_type c) p) (mean (fhandle c (origin_of X a) (life_of A) T n p s))
     ];
-    apart = λ G X T A a m p σ inside. by do
+    apart = λ _ G X T A a m p σ inside. by do
         let c = concrete_of T
         let o = origin_of X a
         begin [ "own", "alive" ]
@@ -336,13 +340,15 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 ⨾ on_right _)
     ];
     seen = λ G β X T A a m p. elim [
-      | none ↦ entailed (second _ ⨾ for_each λ last. give last ⨾ on_left _)
-      | some (n, s, i) ↦ by do
-          begin [ "borrow", "handle" ]
+      | none ↦ λ σ lasts.
+          entailed (second _ ⨾ mono (for_each λ last. give last ⨾ on_left _) itself)
+      | some (n, s, i) ↦ λ σ lasts. by do
+          begin [ "borrow", "handle", "alive" ]
           update [ "borrow" ] [ "included" ] (outlives _ _ _ _)
           is ← obtain "handle" itself
-          finish [ "handle", "included" ]
+          have [ "handle", "included" ] [ "view" ]
               (choosing _ is (choosing _ (n, s, false) itself) ⨾ on_right _)
+          finish [ "view", "alive" ] itself
     ];
     twice = λ β X T A a m p.
         either ((some_twice λ _. alone) ⨾ mono (on_left _) (on_left _)) (
@@ -392,7 +398,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (it : Defines rc_head.id (as_rc S.de
       → τ.lifetime ⊑ life_of A
       → shared (Rc Self X T A) κ m l ∗ alive τ
         ⇛ mean ((pointer_meaning Self A (owner_in X T A) (lent_owner X T A)).lent κ m l) ∗ alive τ
-  look_rc τ l = look_handle owner_laws it Self X T A τ m l
+  unfolding owner_laws
+  look_rc τ l = look_handle owner_laws it Self X tt T A τ m l
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (it : Defines weak_head.id (as_weak S.declarations))
     (Self : Concrete) (X : Members {𝓁}) (T A : Name) (m : Model) where
@@ -412,7 +419,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (it : Defines weak_head.id (as_weak 
       → τ.lifetime ⊑ life_of A
       → shared (Weak Self X T A) κ m l ∗ alive τ
         ⇛ mean ((pointer_meaning Self A (weak_in X T A) (lent_weak X T A)).lent κ m l) ∗ alive τ
-  look_weak τ l = look_handle weak_laws it Self X T A τ m l
+  unfolding weak_laws
+  look_weak τ l = look_handle weak_laws it Self X tt T A τ m l
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄
     (it : Defines observer_head.id (as_observer S.declarations)) (T : Name) where

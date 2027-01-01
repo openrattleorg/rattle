@@ -2,20 +2,23 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Making each pointer to a hidden type's block, taking one apart, and looking through a `&` to one.
-mod ObjectLaws {𝓁} where
+from RattleGenerated.Prelude use ThisTarget
+mod ObjectLaws {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, ◌+◌
-from Rattle.alloc.specs.Lemmas.Blocks {𝓁} use block_defining
 from Rattle.core.specs.Cells.Counting {𝓁} use halved_times
 from Rattle.core.specs.Lemmas.Objects.Tails.References {𝓁} use table_weaker, tail_twice
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use kept_defining
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Receipt {𝓁} use may_free_defining
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use value_defining
 from Rattle.core.specs.Objects.Tail {𝓁} use ftail
 from Rattle.std.crate.proofs.Shared.ArcLaws {𝓁} use as_shared, handle_twice
 from Rattle.std.crate.proofs.Shared.ArcSteps {𝓁} use outlasts
 from Rattle.std.crate.proofs.Shared.Words {𝓁} use HasAtomicWords
 from Rattle.std.specs.Owners.Arc {𝓁} use flasts, fowning
+from Rattle.std.specs.Owners.Handles {𝓁} use global_origin
 from Rattle.std.specs.Owners.SharedObject {𝓁} use
-    Shown, Form, Holding, IsBlock, a_lent_owner, a_view, an_observer, an_owner, fcell_table,
+    Form, Holding, IsBlock, Shown, a_lent_owner, a_view, an_observer, an_owner, fcell_table,
     fhidden, hidden_counts, wide
-use Rattle.std.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
 from RattleAssertions.Quantifiers use given
 from RattleAssertions.Shares use half
@@ -29,16 +32,17 @@ from RattleOwnership.Builtin {𝓁} use HasBuiltins, Ref, field_names, name_at, 
 from RattleOwnership.Formula {𝓁} use Definition, fown, fsome_name, ◌⋆◌
 from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
 from RattleOwnership.Meaning {𝓁} use defining, mean, own
-from RattleOwnership.Model use Model, listed
+from RattleOwnership.Model use Model, listed, nil
 from RattleOwnership.Name {𝓁} use
     Name, Subtype, a_witness, arg_1, args, concrete_of, datum, fixed, item, nothing, region,
     sub_args, sub_fixed, sub_nothing, sub_region
+from RattleOwnership.Proofs.Lifetime use ⊑_static
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Shift {𝓁} use IsAsFree
 from RattleOwnership.Stored.Setting {𝓁} use Defines, included
 from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
-from RattleOwnership.Tokens use Token
+from RattleOwnership.Tokens use Token, halved
 from RattleOwnership.Values use pointer_of
 from RattleSep.Obtaining use learn
 from RattleSep.Script {𝓁} use both_twice, ◌▸◌
@@ -51,6 +55,7 @@ from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give
 from RattleSpecs.Proofs.SepScript {𝓁} use
     begin, by, entailed, exact, finish, from, have, obtain₁, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Alive {𝓁} use alive_join, alive_split
 from RattleTypes.Builtin.Shared {𝓁} use
     both_included, freeze_bytes, readable, ref_out, some_twice, some_twice₁
 from RattleTypes.Lifetime use ⊑_refl
@@ -61,6 +66,7 @@ from RattleTypes.Rules.Inclusion {𝓁} use included_statically, included_trans,
 from RattleTypes.Rules.Ownership {𝓁} use Converts, Shares, look, pack, unpack
 from std.List use List, [], ◌∷◌
 from std.Path use refl, subst, sym
+use Rattle.std.types {𝓁} as types
 
 abbrev pub OwnerDyn : Form → Name
 OwnerDyn K = types.sync-arc-object-counts-Owner-name K.0 K.1 K.2
@@ -153,18 +159,24 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
 
   pub owner_laws : ⦃A : HasAtomicWords⦄ → WideLaws an_owner a_lent_owner
   owner_laws = record {
-    ownable = λ _ _ _. for_each λ m. choosing _ m (
+    ownable = λ _ T _. for_each λ m. choosing _ m (
         either
-          (mono itself (mono itself (mono itself (mono itself (block_defining _ _ _)))) ⨾ on_left _)
+          (mono itself
+              (mono (value_defining _ T _ _)
+                (mono (kept_defining _ _ _ nil itself) (may_free_defining _ _ _ _ _)))
+            ⨾ on_left _)
           (on_right _));
     begins = λ _ β shown T p G σ lasts _. by do
       begin [ "borrow", "alive" ]
-      update [ "borrow", "alive" ] [ "opened", "arc" ] (borrow_open G σ (an_owner shown T p) lasts)
+      have [ "alive" ] [ "alive", "spare" ] (alive_split σ)
+      update [ "borrow", "alive" ] [ "opened", "arc" ]
+          (borrow_open G (halved σ) (an_owner shown T p) lasts)
       (m, is) ← obtain "arc" itself
-      update [ "arc" ] [ "arc" ] (as_shared (concrete_of T) T m p G)
+      update [ "arc", "spare" ] [ "arc", "spare" ]
+          (as_shared (concrete_of T) global_origin [] T m p G (halved σ) ⊑_static)
       s ← obtain "arc" itself
       have [ "arc" ] [ "handle", "mine", "piece" ]
-          (mono (handle_twice (concrete_of T) T m p s) itself ⨾ assoc _ _ _)
+          (mono (handle_twice (concrete_of T) global_origin [] T m p s) itself ⨾ assoc _ _ _)
       i ← obtain "piece" itself
       let r = halved_times (suc i)
       have [ "piece" ] [ "atom", "key" ] itself
@@ -173,13 +185,14 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             assoc' _ _ _
             ⨾ comm _ _
             ⨾ choosing _ (m, is) (choosing _ s (mono itself (choosing _ i itself)) ⨾ on_right _)))
+      have [ "alive", "spare" ] [ "alive" ] (alive_join σ)
       update [ "atom", "alive" ] [ "outer", "inner", "alive" ] (borrow_split G σ _ _ lasts)
       update [ "outer", "alive" ] [ "outer", "alive" ] (outlasts β s.block (half r) G σ lasts)
       update [ "inner", "alive" ] [ "inner", "alive" ] (outlasts β s.value r G σ lasts)
       have [ "mine", "outer", "inner" ] [ "all" ] itself
       finish [ "all", "alive" ] (mono (choosing _ ((m, is), s) itself) itself);
     twice = λ _ _ T p. some_twice λ ((m, _), s).
-        both_twice (handle_twice (concrete_of T) T m p s)
+        both_twice (handle_twice (concrete_of T) global_origin [] T m p s)
           (both_twice (included_twice _ _) (included_twice _ _));
     shortens = λ _ _ _ _ _.
         comm _ _
@@ -198,7 +211,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
       update [ "borrow", "alive" ] [ "opened", "all" ] (borrow_open G σ (an_observer shown T p) lasts)
       (m, s, i) ← obtain "all" itself
       have [ "all" ] [ "handle", "mine", "atom", "ticket" ]
-          (mono (handle_twice (concrete_of T) T m p s) itself ⨾ assoc _ _ _)
+          (mono (handle_twice (concrete_of T) global_origin [] T m p s) itself ⨾ assoc _ _ _)
       update [ "opened", "atom", "ticket", "handle" ] [ "atom", "_", "alive" ] (
           lend_one _ _ _ (an_observer shown T p) (flasts s.block (halved_times (suc i))) (⊑_refl {α = β})
             (assoc' _ _ _ ⨾ comm _ _ ⨾ choosing _ (m, s, i) itself))
@@ -208,7 +221,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
       finish [ "all", "alive" ] (mono (choosing _ (m, s) itself) itself);
     twice = λ _ _ T p.
         some_twice
-          λ (m, s). both_twice (handle_twice (concrete_of T) T m p s) (included_twice _ _);
+          λ (m, s). both_twice (handle_twice (concrete_of T) global_origin [] T m p s) (included_twice _ _);
     shortens = λ _ _ _ _ _.
         comm _ _
         ⨾ for_each_beside _ _

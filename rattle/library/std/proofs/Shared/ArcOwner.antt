@@ -1,0 +1,156 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an `Arc`'s owners and observers do before and after a step on a count. The step needs a token for
+-- the bytes too, which the pointer's handle gives.
+from RattleGenerated.Prelude use ThisTarget
+mod ArcOwner {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ
+from Rattle.core.specs.Cells.Counting {𝓁} use halved_times
+from Rattle.core.specs.Lemmas.Threads.Counting {𝓁} use piece
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use take_out
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use below_concrete
+from Rattle.core.specs.Unsafe.Allocator.Trait use place_at
+from Rattle.core.specs.Unsafe.Memory use bytes_at, size_of
+from Rattle.std.crate.proofs.Shared.ArcLaws {𝓁} use handle_twice
+from Rattle.std.crate.proofs.Shared.ArcSteps {𝓁} use
+    block_token, count_opens, from_token, inherits_value, joint, joint_whole, observer_token,
+    own_part, piece_apart
+from Rattle.std.specs.Owners.Arc {𝓁} use
+    fcount_for, fhandle, fheld, fkept_value, fone_observer, fowning, fpermit, fvacated,
+    observers_cargo, observers_in, owners_cargo, owners_in, value_in
+from Rattle.std.specs.Owners.Handles {𝓁} use Origin
+from Rattle.std.specs.Owners.Lives use Sharing, life
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, exists₁, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use step_to
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use Share, half, whole
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean, place
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.Place {𝓁} use room
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Meaning {𝓁} use is_below
+from RattleOwnership.Stored.World {𝓁} use borrow_world, ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use type_size
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Laws {𝓁} use room_raw
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, choosing₁, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_right
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, obtain₁, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Rules.Borrows {𝓁} use borrow_close, opened
+from RattleTypes.Rules.Ownership {𝓁} use place_below
+from RattleTypes.Setting {𝓁} use lender
+from std.List use [], ◌∷◌
+from std.Path use refl
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (o : Origin) (ν : Lifetime) (T : Name) (m : Model)
+    (p : Pointer) (s : Sharing) where
+  -- U is the type at which the value was shared.
+  abbrev pub ready_owner : (U : Name) (i : ℕ) (β : Lifetime) (ρ τ : Token) → Assertion
+  ready_owner U i β ρ τ =
+      mean (fcount_for (meet (life s.block) β) (owners_in c p) (owners_cargo c o U m p s))
+      ∗ is_below U T
+      ∗ mean (fhandle c o ν T m p s)
+      ∗ own_part c o U m p s i
+      ∗ alive (joint s (half (halved_times (suc i))) ρ)
+      ∗ step_to borrow_world (alive ρ) (alive τ)
+
+  pub owner_ready : (τ : Token)
+      → τ.lifetime ⊑ ν
+      → mean (fhandle c o ν T m p s) ∗ piece (fowning s) s.owners ∗ alive τ
+        ⇛ exists₁ λ (U : Name). exists λ (z : (i : ℕ) × (β : Lifetime) × (ρ : Token) × ρ.lifetime ⊑ β).
+          ready_owner U z.0 z.1 z.2 τ
+  owner_ready τ lasts = by do
+    begin [ "handle", "piece", "alive" ]
+    have [ "handle" ] [ "handle", "copy" ] (handle_twice c o ν T m p s)
+    have [ "copy" ] [ "counts", "_", "within" ] itself
+    have [ "counts" ] [ "count", "_" ] itself
+    (U, _) ← obtain₁ "count" itself
+    _ ← obtain "count" itself
+    have [ "count" ] [ "below", "count" ] itself
+    update [ "within", "count", "alive" ] [ "count" ] (
+        count_opens (life s.block) o.heap.life (owners_in c p) (owners_cargo c o U m p s) τ lasts)
+    (β, ρ, reaches) ← obtain "count" itself
+    have [ "count" ] [ "count", "alive", "resumes" ] itself
+    i ← obtain "piece" itself
+    have [ "piece" ] [ "mine", "part" ] (piece_apart c o U m p s i)
+    have [ "mine", "alive" ] [ "alive" ] (joint_whole s (half (halved_times (suc i))) ρ)
+    finish [ "count", "below", "handle", "part", "alive", "resumes" ]
+        (choosing₁ _ U (choosing _ (i, β, ρ, reaches) itself))
+
+  abbrev pub ready_observer : (r : Share) (β : Lifetime) (ρ τ : Token) → Assertion
+  ready_observer r β ρ τ =
+      mean (fcount_for (meet (life s.block) β) (observers_in c p) (observers_cargo c o p s))
+      ∗ mean (fhandle c o ν T m p s)
+      ∗ alive (joint s r ρ)
+      ∗ step_to borrow_world (alive ρ) (alive τ)
+
+  pub observer_ready : (r : Share) (τ : Token)
+      → τ.lifetime ⊑ ν
+      → mean (fhandle c o ν T m p s) ∗ alive (block_token s r) ∗ alive τ
+        ⇛ exists λ (z : (β : Lifetime) × (ρ : Token) × ρ.lifetime ⊑ β). ready_observer r z.0 z.1 τ
+  observer_ready r τ lasts = by do
+    begin [ "handle", "mine", "alive" ]
+    have [ "handle" ] [ "handle", "copy" ] (handle_twice c o ν T m p s)
+    have [ "copy" ] [ "counts", "_", "within" ] itself
+    have [ "counts" ] [ "_", "count" ] itself
+    update [ "within", "count", "alive" ] [ "count" ] (
+        count_opens (life s.block) o.heap.life (observers_in c p) (observers_cargo c o p s) τ lasts)
+    (β, ρ, reaches) ← obtain "count" itself
+    have [ "count" ] [ "count", "alive", "resumes" ] itself
+    have [ "mine", "alive" ] [ "alive" ] (joint_whole s r ρ)
+    finish [ "count", "handle", "alive", "resumes" ] (choosing _ (β, ρ, reaches) itself)
+
+  -- The last owner takes the value out. The token is held until the bytes are back.
+  pub takes_value : (U : Name) (ρ : Token)
+      → ρ.lifetime ⊑ ν
+      → mean (fhandle c o ν T m p s)
+          ∗ is_below U T
+          ∗ mean (fheld s.value.atom whole)
+          ∗ lender 0 (life s.value) (fkept_value c o U m p)
+          ∗ alive ρ
+        ⇛ mean (fhandle c o ν T m p s)
+          ∗ place T m (value_in c p)
+          ∗ opened o.heap.life (bytes_at (value_in c p) (size_of T)) ρ
+  takes_value U ρ lasts = by do
+    begin [ "handle", "below", "atom", "lender", "alive" ]
+    let at = value_in c p
+    let life = o.heap.life
+    have [ "handle" ] [ "handle", "copy" ] (handle_twice c o ν T m p s)
+    have [ "copy" ] [ "_", "_", "within" ] itself
+    update [ "atom", "lender" ] [ "value" ] (inherits_value c o U m p s)
+    update [ "within", "value", "alive" ] [ "opened", "value" ]
+        (take_out emp life (place_at U at) (bytes_at at (size_of U)) m ρ lasts)
+    e ← learn [ "below" ] (below_concrete U T)
+    have [ "opened" ] [ "opened" ] (along (λ d. opened life (bytes_at at (type_size d)) ρ) e)
+    have [ "below", "value" ] [ "value" ] (place_below U T m at)
+    finish [ "handle", "value", "opened" ] itself
+
+  pub vacate : (ρ : Token)
+      → room c (value_in c p)
+          ∗ opened o.heap.life (bytes_at (value_in c p) (type_size c)) ρ
+          ∗ mean (fpermit s)
+        ⇛ mean (fvacated c o p s) ∗ alive ρ
+  vacate ρ = by do
+    begin [ "room", "opened", "permit" ]
+    have [ "room" ] [ "room" ] (room_raw _ _)
+    update [ "opened", "room" ] [ "bytes", "alive" ] (borrow_close emp _ ρ _)
+    have [ "bytes", "permit" ] [ "vacated" ] itself
+    finish [ "vacated", "alive" ] itself
+
+  -- The owners' piece of the block's token passes to the last of them.
+  pub becomes_observer :
+      mean (fhandle c o ν T m p s) ∗ alive (observer_token s 0) ∗ mean (fvacated c o p s)
+      ⊢ mean (fone_observer c o ν T p)
+  becomes_observer =
+      mono itself (mono (from_token s (half whole)) (give refl ⨾ on_right _))
+      ⨾ choosing _ (m, s, 0) itself

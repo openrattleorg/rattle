@@ -3,14 +3,15 @@
 
 //! The unsafe steps that `Weak` is made of.
 
-use core::marker::{Owns, PhantomData};
+use core::marker::Owns;
 use core::ptr::NonNull;
-use crate::alloc::deallocate_one;
+use crate::alloc::{Allocator, deallocate_one_in};
 use crate::intrinsics;
 use super::adding::{add_one, try_add_one};
-use super::{Arc, ArcInner};
+use super::{Arc, ArcInner, Weak};
 
-/// It keeps an `Arc`'s block, but not its value. A contract sees the value that the block has, or had.
+/// It keeps the block of an `Arc` in `Global`, but not its value. It can only become that of a `dyn`.
+/// A contract sees the value that the block has, or had.
 pub(super) struct Observer<T>(pub(super) NonNull<ArcInner<T>>);
 
 unsafe impl<T> Owns for Observer<T> {
@@ -22,91 +23,110 @@ unsafe impl<T> Owns for Observer<T> {
 unsafe impl<T: Send + Sync> Send for Observer<T> {}
 unsafe impl<T: Send + Sync> Sync for Observer<T> {}
 
-impl<#[may_dangle] T> Observer<T> {
-    #[inline(never)]
-    pub(super) fn release(self) {
-        let inner = self.0;
-        intrinsics::forget(self);
-        let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
+/// Gives up a weak pointer, or the one that all the owners are together. The last frees the block.
+#[inline(never)]
+pub(super) unsafe fn release<#[may_dangle] T, A: Allocator>(inner: NonNull<ArcInner<T>>, alloc: &A)
+    requires* { specs.arc.observer_at A-Allocator.heap A-Allocator.Extra T-name A-name alloc-model inner }
+    total_if { specs.boxed.EachFreeEnds (A-Allocator.deallocate-total_if this-call) }
+    panics_only_if { specs.boxed.SomeFreePanics (A-Allocator.deallocate-allows this-call) }
+{
+    let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
 
-        // Nothing can make another from the last one, so it needn't write the count.
-        if unsafe { intrinsics::atomic_load_seq_cst(&raw const (*place).observers) } == 1 {
-            unsafe { deallocate_one(inner) };
-            return;
-        }
-
-        // This subtracts 1.
-        if unsafe { intrinsics::fetch_add_seq_cst(&raw mut (*place).observers, !0) } == 1 {
-            unsafe { deallocate_one(inner) };
-        }
+    // Nothing can make another from the last one, so it needn't write the count.
+    if unsafe { intrinsics::atomic_load_seq_cst(&raw const (*place).observers) } == 1 {
+        unsafe { deallocate_one_in(inner, alloc) };
+        return;
     }
-}
 
-unsafe impl<#[may_dangle] T> Drop for Observer<T> {
-    fn drop(&mut self) {
-        Observer(self.0).release();
+    // This subtracts 1.
+    if unsafe { intrinsics::fetch_add_seq_cst(&raw mut (*place).observers, !0) } == 1 {
+        unsafe { deallocate_one_in(inner, alloc) };
     }
 }
 
 /// The right to take one step on a block's counts, which an owner or an observer lends.
 /// A contract sees the value that the block has, or had.
-pub(super) struct Counts<'a, T>(pub(super) NonNull<ArcInner<T>>, pub(super) PhantomData<&'a ()>);
+pub(super) struct Counts<'a, T, A: Allocator>(pub(super) NonNull<ArcInner<T>>, pub(super) &'a A);
 
-unsafe impl<'a, T> Owns for Counts<'a, T> {
+unsafe impl<'a, T, A: Allocator> Owns for Counts<'a, T, A> {
     ghost Value = { T };
     ghost decode = { T-decode };
-    ghost definition = { specs.arc.counts_definition Self-mir T-name lifetime-a };
+    ghost definition = {
+        specs.arc.counts_definition Self-mir A-Allocator.heap A-Allocator.Extra T-name A-name lifetime-a
+    };
 }
 
-impl<'a, T> Counts<'a, T> {
-    pub(super) fn of_owner(owner: &'a Arc<T>) -> Counts<'a, T>
+impl<'a, T, A: Allocator> Counts<'a, T, A> {
+    pub(super) fn of_owner(owner: &'a Arc<T, A>) -> Counts<'a, T, A>
         ensures { result ≡ owner.now }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
-        Counts(owner.0, PhantomData)
+        Counts(owner.0, &owner.1)
     }
 
-    pub(super) fn as_ptr(self) -> *const T {
+    pub(super) fn as_ptr(self) -> *const T
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let Counts(inner, _) = self;
         let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
         unsafe { &raw const (*place).value }
     }
 
-    pub(super) fn address(self) -> usize {
+    pub(super) fn address(self) -> usize
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let Counts(inner, _) = self;
         let place: *const ArcInner<T> = unsafe { intrinsics::retype(inner) };
         intrinsics::addr(place)
     }
 
-    pub(super) fn owners(self) -> usize {
+    pub(super) fn owners(self) -> usize
+        panics_only_if { ⊥ }
+        total_if { ⊤ }
+    {
         let Counts(inner, _) = self;
         let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
         unsafe { intrinsics::atomic_load_seq_cst(&raw const (*place).owners) }
     }
 
-    pub(super) fn observers(self) -> usize {
+    pub(super) fn observers(self) -> usize
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let Counts(inner, _) = self;
         let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
         unsafe { intrinsics::atomic_load_seq_cst(&raw const (*place).observers) }
     }
 
     /// It fails if the count is 0, full or locked, or changes meanwhile.
-    pub(super) fn try_own(self) -> Option<Arc<T>>
+    pub(super) fn try_own(self) -> Option<Arc<T, A>>
+    where
+        A: Copy,
         ensures { elim result [ Some owner ↦ owner ≡ self | None ↦ ⊤ ] }
+        panics_only_if { ⊥ }
+        total_if { ⊤ }
     {
-        let Counts(inner, _) = self;
+        let Counts(inner, alloc) = self;
         let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
         if unsafe { try_add_one(&raw mut (*place).owners) } {
-            return Some(Arc(inner));
+            return Some(Arc(inner, *alloc));
         }
         None
     }
 
-    pub(super) fn observe(self) -> Observer<T>
-        ensures { result ≡ self }
+    pub(super) fn observe(self) -> Weak<T, A>
+    where
+        A: Copy,
+        ensures { result ≡ Some self }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
-        let Counts(inner, _) = self;
+        let Counts(inner, alloc) = self;
         let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
         unsafe { add_one(&raw mut (*place).observers) };
-        Observer(inner)
+        Weak(inner, *alloc)
     }
 }

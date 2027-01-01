@@ -6,8 +6,7 @@
 mod Kept {𝓁} where
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
 from Rattle.core.specs.Unsafe.Allocator.Kept {𝓁} use fkept, fslot, fstored
-from RattleAssertions.Assertion {𝓁} use ◌at◌
-from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌-∗◌, ◌at◌, ◌∗◌, ◌⊢◌
 from RattleAssertions.Derived {𝓁} use Update, step_to
 from RattleAssertions.Quantifiers use exists, for_any, given
 from RattleAssertions.Shares use whole
@@ -15,7 +14,7 @@ from RattleLanguage.Value use Pointer, Value, ptr
 from RattleMachine.History use View, join
 from RattleOwnership.Alive {𝓁} use alive, dead
 from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut, freferent
-from RattleOwnership.Formula {𝓁} use Formula, fatom
+from RattleOwnership.Formula {𝓁} use Formula
 from RattleOwnership.Formula.Binders use fobservation, fsome
 from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
 from RattleOwnership.Meaning {𝓁} use defining, mean, own, place
@@ -57,7 +56,7 @@ from RattleTypes.Rules.Loans {𝓁} use
     eventually_longer, eventually_mono, eventually_then, eventually_younger, lender_waits,
     loan_close_late, loan_open, make_loan, new_tracker, new_tracker_after, new_variable,
     promise_first, split_promise
-from RattleTypes.Setting {𝓁} use borrow, ghost_variable
+from RattleTypes.Setting {𝓁} use borrow, ghost_variable, loan, owed
 from RattleTypes.Tracking {𝓁} use
     ended_with, tracks_agree, tracks_ends, tracks_follow_ended, tracks_link
 from RattleTypes.World {𝓁} use eventually, on_borrows, on_loans
@@ -293,6 +292,31 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
         update [ "alive" ] [ "debt", "_" ] (on_loans (promise_first u.0 0 Q u.1))
         have [] [ "included" ] (included_statically (⊑_refl {α = life}))
         finish [ "included", "debt", "step" ] (choosing _ (life, u.0, 0) itself))
+
+  -- What an opened borrow owes, at the lifetime β of its loan. It can be paid with what a loan for a part
+  -- of β gives back, before that has ended.
+  abbrev pub owing : (β : Lifetime) (age : ℕ) (P : Formula) (τ : Token) → Assertion
+  owing β age P τ = exists λ σ. owed age β P σ ∗ step_to borrow_world (alive σ) (alive τ)
+
+  pub opened_owes : (life : Lifetime) (P : Formula) (τ : Token)
+      → opened life P τ ⊢ exists λ (z : Lifetime × ℕ). included life z.0 ∗ owing z.0 z.1 P τ
+  unfolding RattleTypes.Stored.Borrows.opened
+  opened_owes life P τ =
+      for_each λ t. choosing _ (t.0, t.2) (mono itself (choosing _ t.1 itself))
+
+  pub owing_ends : {α β : Lifetime} (G : Assertion) (age : ℕ) (P : Formula) (τ : Token)
+      → α ⊑ β
+      → Update
+          (world G)
+          (owing β age P τ ∗ eventually (suc age) α (mean P))
+          ((dead α -∗ loan β P) ∗ alive τ)
+  owing_ends G age P τ h = on_borrows _ (by do
+    begin [ "owing", "later" ]
+    σ ← obtain "owing" itself
+    have [ "owing" ] [ "owed", "step" ] itself
+    update [ "owed", "later" ] [ "back", "alive" ] (on_loans (loan_close_late age P σ h))
+    update [ "step", "alive" ] [ "alive" ] (resuming _)
+    finish [ "back", "alive" ] itself)
 
   -- Two debts become one, if whoever pays it pays both.
   pub owe_two :

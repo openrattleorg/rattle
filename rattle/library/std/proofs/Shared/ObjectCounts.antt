@@ -12,13 +12,10 @@ from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
 from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
 from Rattle.core.specs.Lemmas.Steps.Listed {𝓁} use implementing_listed, may_allocate
 from Rattle.core.specs.Lemmas.Written use fact_among, fact_of
-use Rattle.std.contracts {𝓁} as contracts
-use Rattle.std.crate.contracts {𝓁} as private_contracts
-use Rattle.std.crate.goals {𝓁} as goals
 from Rattle.std.crate.proofs.Shared.Adding {𝓁} use
     add_one, for_count, may_add_one, may_try, try_add_one
 from Rattle.std.crate.proofs.Shared.ArcCount {𝓁} use looks
-from Rattle.std.crate.proofs.Shared.ArcLaws {𝓁} use handle_twice
+from Rattle.std.crate.proofs.Shared.ArcLaws {𝓁} use handle_twice, view_opens
 from Rattle.std.crate.proofs.Shared.ArcParts {𝓁} use atomics_of, none_in, option_type, some_in
 from Rattle.std.crate.proofs.Shared.InOrder {𝓁} use on_count
 from Rattle.std.crate.proofs.Shared.ObjectLaws {𝓁} use
@@ -26,12 +23,11 @@ from Rattle.std.crate.proofs.Shared.ObjectLaws {𝓁} use
     hidden_map, look_wide, wide_of
 from Rattle.std.crate.proofs.Shared.ObjectLayout {𝓁} use block_bounds
 from Rattle.std.crate.proofs.Shared.Words {𝓁} use word_load
-use Rattle.std.crate.src
 from Rattle.std.specs.Owners.Arc {𝓁} use
-    fcount_for, fone_more, observers_cargo, observers_in, owners_cargo
+    fcount_within, fone_more, observers_cargo, observers_in, owners_cargo
+from Rattle.std.specs.Owners.Handles {𝓁} use global_origin
 from Rattle.std.specs.Owners.Lives use life, of_observers, of_owners
 from Rattle.std.specs.Owners.SharedObject {𝓁} use Form, a_lent_owner, a_view, count_size
-use Rattle.std.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌∗◌
 from RattleContracts.Steps use implementing
 from RattleContracts.Steps {𝓁, 𝓁} use leaving
@@ -69,15 +65,19 @@ from RattleSpecs.Proofs.SepScript {𝓁} use have, obtain₁, update, ◌>>=◌,
 from RattleStatements.Proofs.Calls {𝓁} use goal_contract, known_by
 from RattleStatements.Use {𝓁} use calls_function
 from RattleTypes.Builtin.Shared {𝓁} use read_close, read_open
-from RattleTypes.Lifetime use ⊑_meet
+from RattleTypes.Lifetime use ⊑_meet, ⊑_refl
 from RattleTypes.Name {𝓁} use sub_refl
-from RattleTypes.Rules.Inclusion {𝓁} use extend, included_twice
+from RattleTypes.Rules.Inclusion {𝓁} use included_shorter, included_twice
 from RattleTypes.World {𝓁} use on_borrows
 from RattleTyping.Givens use use_among
 from std.Bool use cond
 from std.List use [], ◌∷◌
 from std.Option use none
 from std.Path use ap, refl, sym
+use Rattle.std.contracts {𝓁} as contracts
+use Rattle.std.crate.contracts {𝓁} as private_contracts
+use Rattle.std.crate.goals {𝓁} as goals
+use Rattle.std.crate.src
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   pub sync-arc-object-counts-impl-Counts-a-D-C-O-of_owner-by_hand :
@@ -235,20 +235,23 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           (m, s) ← obtain "object" itself
           have [ "object" ] [ "handle", "included" ] itself
           converting refl as_raw refl
-          update [ "included", "alive" ] [ "alive" ]
-              (on_borrows emp (extend (life s.block) τ is_alive))
-          σ ← obtain "alive" itself
-          have [ "alive" ] [ "alive", "back" ] itself
-          have [ "handle" ] [ "word" ] (first _ ⨾ first _)
-          origin ← obtain₁ "word" itself
+          have [ "handle" ] [ "counts", "_", "within" ] itself
+          have [ "counts" ] [ "word", "_" ] itself
+          (U, _) ← obtain₁ "word" itself
           _ ← obtain "word" itself
-          have [ "word" ] [ "word" ] (second _)
-          let C = owners_cargo c origin.0 m p s
+          have [ "word" ] [ "_", "word" ] itself
+          let C = owners_cargo c global_origin U m p s
           have [ "word" ] [ "word" ]
-              (along (λ a. mean (fcount_for (life s.block) a C)) (sym it.owners))
+              (along (λ a. mean (fcount_within (life s.block) global_origin.heap.life a C)) (sym it.owners))
+          have [ "within" ] [ "within" ] (included_shorter _ ⊑_static)
+          have [ "included" ] [ "included" ] (included_shorter _ is_alive)
+          update [ "within", "included", "word", "alive" ] [ "word" ]
+              (view_opens (life s.block) global_origin.heap.life p C τ ⊑_refl)
+          (λ', σ, reaches) ← obtain "word" itself
+          have [ "word" ] [ "word", "alive", "back" ] itself
           seen ←
-              on_count C σ.0 (λ _. alive σ.0 ∗ emp) "word" [] "alive" refl word_load refl σ.1 itself
-                λ v w _. looks C σ.0 v w
+              on_count C σ (λ _. alive σ ∗ emp) "word" [] "alive" refl word_load refl reaches itself
+                λ v w _. looks C σ v w
           have [ "alive" ] [ "alive" ] (first _)
           update [ "back", "alive" ] [ "alive" ] (on_borrows emp (resuming _))
           returning refl
@@ -292,15 +295,18 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           assigning refl
           past_copies refl
           rewriting_latest refl (ap ptr it.observers)
-          update [ "included", "alive" ] [ "alive" ]
-              (on_borrows emp (extend (life s.block) τ is_alive))
-          σ ← obtain "alive" itself
-          have [ "alive" ] [ "alive", "back" ] itself
-          have [ "handle" ] [ "word" ] (first _ ⨾ second _)
-          let C = observers_cargo c p s
+          have [ "handle" ] [ "counts", "_", "within" ] itself
+          have [ "counts" ] [ "_", "word" ] itself
+          let C = observers_cargo c global_origin p s
+          have [ "within" ] [ "within" ] (included_shorter _ ⊑_static)
+          have [ "included" ] [ "included" ] (included_shorter _ is_alive)
+          update [ "within", "included", "word", "alive" ] [ "word" ]
+              (view_opens (life s.block) global_origin.heap.life (observers_in c p) C τ ⊑_refl)
+          (λ', σ, reaches) ← obtain "word" itself
+          have [ "word" ] [ "word", "alive", "back" ] itself
           seen ←
-              on_count C σ.0 (λ _. alive σ.0 ∗ emp) "word" [] "alive" refl word_load refl σ.1 itself
-                λ v w _. looks C σ.0 v w
+              on_count C σ (λ _. alive σ ∗ emp) "word" [] "alive" refl word_load refl reaches itself
+                λ v w _. looks C σ v w
           have [ "alive" ] [ "alive" ] (first _)
           update [ "back", "alive" ] [ "alive" ] (on_borrows emp (resuming _))
           returning refl
@@ -340,7 +346,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           have [ "object" ] [ "table", "object" ] (mono itself (for_each λ _. itself))
           (m, s) ← obtain "object" itself
           have [ "object" ] [ "handle", "included" ] itself
-          have [ "handle" ] [ "handle", "copy" ] (handle_twice c T m p s)
+          have [ "handle" ] [ "handle", "copy" ] (handle_twice c global_origin [] T m p s)
           converting refl as_raw refl
           _ ←
               invoking τ t
@@ -348,7 +354,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                   (used (calls_function try_add_one) refl) (tt, tt))
                 (for_count (record { sharing = s }) κ p) [ "copy", "included" ] "new" refl
                 (⊑_meet is_alive ⊑_static) (passed_on B t _ suits) (calls_down B 1)
-                (may_try G B.wanted T m p of_owners s κ (sym it.owners))
+                (may_try G B.wanted global_origin [] T m p of_owners s κ ⊑_static (sym it.owners))
           o ← obtain "new" itself
           have [ "new" ] [ "result", "_", "new" ] itself
           is_result ← obtain "result" itself
@@ -408,7 +414,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           have [ "object" ] [ "table", "object" ] (mono itself (for_each λ _. itself))
           (m, s) ← obtain "object" itself
           have [ "object" ] [ "handle", "included" ] itself
-          have [ "handle" ] [ "handle", "copy" ] (handle_twice c T m p s)
+          have [ "handle" ] [ "handle", "copy" ] (handle_twice c global_origin [] T m p s)
           have [ "included" ] [ "included", "positive" ] (included_twice _ _)
           let (small, in_space, _) = block_bounds it
           _ ← sizing refl
@@ -425,7 +431,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 (for_count (record { it = (of_observers, s) }) κ (observers_in c p))
                 [ "copy", "included", "positive" ] "new" refl (⊑_meet is_alive ⊑_static)
                 (passed_on B t _ suits) (calls_down B 1)
-                (may_add_one G B.wanted T m p of_observers s κ refl)
+                (may_add_one G B.wanted global_origin [] T m p of_observers s κ ⊑_static refl)
           _ ← obtain "new" itself
           i ← obtain "new" (second _ ⨾ second _)
           assigning refl
