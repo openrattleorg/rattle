@@ -128,6 +128,7 @@ struct FnSigTracker {
 }
 
 impl FnSigTracker {
+    /// Starts tracking a function signature right after the `fn` keyword.
     fn new(paren_base: usize, bracket_base: usize) -> Self {
         Self {
             paren_base,
@@ -138,6 +139,7 @@ impl FnSigTracker {
         }
     }
 
+    /// Advances signature tracking by one token and reports contract, body, or semicolon boundaries.
     fn step(&mut self, tok: &Token, paren_depth: usize, bracket_depth: usize) -> FnSigEvent {
         let at_base = paren_depth == self.paren_base && bracket_depth == self.bracket_base;
         if self.expect_name {
@@ -768,6 +770,20 @@ fn can_end_expr(kind: &TokKind) -> bool {
     }
 }
 
+/// Returns true when tokens after `const` introduce a function (`const [unsafe] [extern ["ABI"]] fn`).
+fn const_starts_fn(tokens: &[Token], mut i: usize) -> bool {
+    if matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "unsafe") {
+        i += 1;
+    }
+    if matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "extern") {
+        i += 1;
+        if matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Literal)) {
+            i += 1;
+        }
+    }
+    matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "fn")
+}
+
 /// Returns true for Rattle contract clause keywords that precede `{ ... }` in an `fn` signature.
 fn is_contract_keyword(word: &str) -> bool {
     matches!(
@@ -996,11 +1012,12 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                         } else if word == "let" || word == "use" || word == "type" || word == "static" {
                             item.mode = SkipMode::LetOrSemi;
                         } else if word == "const" {
-                            let next_is_fn = matches!(
-                                tokens.get(idx + 1).map(|t| &t.kind),
-                                Some(TokKind::Ident(n)) if n == "fn" || n == "unsafe"
-                            );
-                            item.mode = if next_is_fn { SkipMode::FnItem } else { SkipMode::LetOrSemi };
+                            if const_starts_fn(&tokens, idx + 1) {
+                                // Keep `target_pending` so `unsafe` / `extern "ABI"` are skipped until `fn`.
+                                item.target_pending = true;
+                            } else {
+                                item.mode = SkipMode::LetOrSemi;
+                            }
                         }
                     }
                 } else if !matches!(tok.kind, TokKind::Attr { .. } | TokKind::Literal) {
@@ -1604,7 +1621,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                 idx += 1;
                 continue;
             } else if at_stmt_or_item_start && word == "const" {
-                let next_is_fn = matches!(next.map(|t| &t.kind), Some(TokKind::Ident(n)) if n == "fn" || n == "unsafe");
+                let next_is_fn = const_starts_fn(&tokens, idx + 1);
                 if !next_is_fn {
                     in_decl_semi = true;
                     decl_brace_base = frames.len();
@@ -1811,13 +1828,11 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
 
         // Only emit mutations inside an `fn` body and outside `match`-arm patterns.
         let enclosing_fn = frames.last().and_then(|f| f.enclosing_fn.clone());
-        let in_match_pattern = matches!(
-            frames.last(),
-            Some(f) if f.kind == BraceKind::Match
-                && f.in_pattern
-                && paren_depth == f.paren_base
-                && bracket_depth == f.bracket_base
-        );
+        let in_match_pattern = frames
+            .iter()
+            .rev()
+            .take_while(|f| f.kind != BraceKind::FnBody)
+            .any(|f| f.kind == BraceKind::Match && f.in_pattern);
         if enclosing_fn.is_some() && !in_match_pattern && !pending_type_def {
             let in_let_chain = let_chain_cond == Some((frames.len(), paren_depth, bracket_depth));
             if let Some((family, original, replacement)) =

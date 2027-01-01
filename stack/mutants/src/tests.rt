@@ -533,3 +533,36 @@ fn live(x: u8) -> bool { x == 1 }
         .collect();
     assert_eq!(found, vec![("==", Some("f")), ("==", Some("live"))]);
 }
+
+#[test]
+fn handles_const_extern_fn_and_nested_match_guards() {
+    let src = "\
+const extern \"C\" fn f(x: u8) -> bool { x == 0 }
+#[cfg(test)]
+const extern \"C\" fn writes() -> bool { true }
+fn guards(x: u8) -> bool {
+    match x {
+        v if (v < 3) => v == 2,
+        v if { v > 5 } => v == 6,
+        _ => false,
+    }
+}
+fn live(x: u8) -> bool { x == 1 }
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("==", Some("f")),
+            ("==", Some("guards")),
+            ("==", Some("guards")),
+            ("==", Some("live")),
+        ]
+    );
+}
