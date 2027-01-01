@@ -288,6 +288,18 @@ fn urls_and_the_import_map_name_the_hashed_files_under_the_prefix() {
 }
 
 #[test]
+fn the_import_map_keeps_the_case_of_module_paths() {
+    let manifest = Manifest::from_json(
+        r#"{"lib/Util.JS":"lib/Util.1.JS","data.Json":"data.2.Json","icon.PNG":"icon.3.PNG"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.import_map("/assets").unwrap(),
+        r#"{"imports":{"/assets/data.Json":"/assets/data.2.Json","/assets/lib/Util.JS":"/assets/lib/Util.1.JS"}}"#
+    );
+}
+
+#[test]
 fn a_rewritten_reference_is_quoted_and_escaped() {
     assert_eq!(css::quoted("a.png?x=\"1\"\\"), r#""a.png?x=\"1\"\\""#);
     assert_eq!(css::quoted("a\nb"), "\"a\\a b\"");

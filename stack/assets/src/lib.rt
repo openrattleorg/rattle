@@ -217,7 +217,11 @@ impl Manifest {
         if !plain_prefix(prefix) {
             return None;
         }
-        let module = |name: &str| [".js", ".mjs", ".css", ".json"].iter().any(|ext| name.ends_with(ext));
+        let module = |name: &str| {
+            name.rfind('.').is_some_and(|dot| {
+                [".js", ".mjs", ".css", ".json"].iter().any(|ext| name[dot..].eq_ignore_ascii_case(ext))
+            })
+        };
         let imports = self
             .iter()
             .filter(|(name, _)| module(name))
