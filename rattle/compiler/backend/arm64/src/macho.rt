@@ -12,6 +12,7 @@ use crate::target::Import;
 pub const PAGE_SIZE: u64 = 16384;
 pub const IMAGE_BASE: u64 = 0x1_0000_0000;
 
+/// Rounds a layout size up to a 16 KiB page with a one-page minimum.
 pub fn align_page(n: u64) -> u64 {
     if n == 0 {
         PAGE_SIZE
@@ -20,10 +21,12 @@ pub fn align_page(n: u64) -> u64 {
     }
 }
 
+/// Rounds a link-edit payload offset up to a 16-byte boundary.
 pub fn align16(n: u64) -> u64 {
     n.wrapping_add(15) & !15u64
 }
 
+/// Writes a Mach-O name field by truncating or zero-padding the input to 16 bytes.
 #[partial]
 fn push_fixed16(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
@@ -118,6 +121,7 @@ fn build_fixups(imports: &[Import], data_seg_off: u64) -> Vec<u8> {
     out
 }
 
+/// Builds a segment command followed by the caller's already encoded section records.
 fn lc_segment64(
     name: &str,
     vmaddr: u64,
@@ -145,6 +149,7 @@ fn lc_segment64(
     out
 }
 
+/// Encodes a section record whose alignment is a base-two exponent and whose relocation fields are empty.
 fn section64(
     sectname: &str,
     segname: &str,
@@ -170,6 +175,7 @@ fn section64(
     out
 }
 
+/// Encodes the common 16-byte command header for a link-edit payload at a file offset.
 fn lc_linkedit_data(cmd: u32, dataoff: u32, datasize: u32) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, cmd);
@@ -179,6 +185,7 @@ fn lc_linkedit_data(cmd: u32, dataoff: u32, datasize: u32) -> Vec<u8> {
     out
 }
 
+/// Describes an empty symbol table and locates its string table.
 fn lc_symtab(symoff: u32, stroff: u32, strsize: u32) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x02); // LC_SYMTAB
@@ -190,6 +197,7 @@ fn lc_symtab(symoff: u32, stroff: u32, strsize: u32) -> Vec<u8> {
     out
 }
 
+/// Emits the empty dynamic symbol table command used by these images.
 fn lc_dysymtab() -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x0B); // LC_DYSYMTAB
@@ -198,6 +206,7 @@ fn lc_dysymtab() -> Vec<u8> {
     out
 }
 
+/// Names the image's dynamic loader using a NUL-terminated path and eight-byte command alignment.
 #[partial]
 fn lc_dylinker(path: &str) -> Vec<u8> {
     let bytes = path.as_bytes();
@@ -214,6 +223,7 @@ fn lc_dylinker(path: &str) -> Vec<u8> {
     out
 }
 
+/// Stores the supplied 16-byte image identifier in an LC_UUID command.
 fn lc_uuid(uuid: &[u8; 16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(24);
     push_u32(&mut out, 0x1B); // LC_UUID
@@ -222,6 +232,7 @@ fn lc_uuid(uuid: &[u8; 16]) -> Vec<u8> {
     out
 }
 
+/// Derives a repeatable Mach-O image identifier from the emitted regions and entry offset.
 #[partial]
 fn compute_uuid(
     entry_offset: u64,
@@ -257,6 +268,7 @@ fn compute_uuid(
     uuid
 }
 
+/// Records macOS 15 as both the minimum deployment version and SDK version.
 fn lc_build_version() -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x32); // LC_BUILD_VERSION
@@ -268,6 +280,7 @@ fn lc_build_version() -> Vec<u8> {
     out
 }
 
+/// Records the entry's file offset and requests a 32 MiB main-thread stack.
 fn lc_main(entryoff: u64) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x8000_0028); // LC_MAIN
@@ -277,6 +290,7 @@ fn lc_main(entryoff: u64) -> Vec<u8> {
     out
 }
 
+/// Names a dependent library with a NUL-terminated path and fixed version fields.
 #[partial]
 fn lc_load_dylib(path: &str) -> Vec<u8> {
     let bytes = path.as_bytes();
