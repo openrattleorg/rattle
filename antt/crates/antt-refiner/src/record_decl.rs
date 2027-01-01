@@ -40,6 +40,8 @@ impl El<'_, '_> {
             unreachable!("only a record declaration comes here")
         };
         let (mark, at) = (self.mark(), self.tree[d].name.at);
+        self.decls.type_choice = None;
+        let opened_before_record = self.snapshot_opened();
         let shared = self.shared()?;
         let params = self.params(&shared, d, params, None)?;
         let Text::Type(l) = self.tree[ty] else {
@@ -114,6 +116,14 @@ impl El<'_, '_> {
             self.named_params(&params.tele, &tele),
             self.all_settled(&tele),
         );
+        let direct_choice = self.decls.type_choice.take();
+        let opened_in_record = self.diff_opened(&opened_before_record);
+        let sig_terms: Vec<_> = params.iter().chain(&fields).map(|it| it.1).collect();
+        let type_choice =
+            self.resolve_type_choice_from_terms(direct_choice, &sig_terms, &opened_in_record);
+        for row in &mut made.rows {
+            row.choice.type_choice = type_choice.clone();
+        }
         let marked = |public| {
             let these = (fields.iter().zip(&self.tree[lines])).filter(|it| it.1.public == public);
             Vec::from_iter(these.map(|it| it.0.1))

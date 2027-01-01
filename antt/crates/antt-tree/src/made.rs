@@ -18,6 +18,8 @@ pub struct Mode {
     pub ask: Ask,
     /// a declaration with holes stands by its signature
     pub allow_holes: bool,
+    /// internal `--allow-holes` signature-only recovery (`signature_by_the_core`), distinct from a user-written `axiom`
+    pub signature_recovery: bool,
     /// [`Made::hovers`] are wanted
     pub hovers: bool,
     /// a tactic that refuses may try more, to add advice to its words

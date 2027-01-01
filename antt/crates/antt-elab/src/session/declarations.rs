@@ -178,8 +178,12 @@ impl Elaborating {
                         .find_map(|((n, ..), w)| w.then(|| crate::names::shown(tk.text(*n))))
                 };
                 let mut outs = outs.into_iter();
+                let mut choices = choices.into_iter();
                 for (j, (name, ..)) in specs.iter().enumerate() {
                     let out = outs.next();
+                    let mut choice = choices.next().unwrap_or_default();
+                    // Only the signatures stand when bodies have holes; discard body marks.
+                    choice.body_choice = None;
                     let (gs, us) = (
                         std::mem::take(&mut goals_by[j]),
                         std::mem::take(&mut unsolved_by[j]),
@@ -246,7 +250,7 @@ impl Elaborating {
                     };
                     let (skeleton, determined) =
                         out.map_or((Vec::new(), Vec::new()), |o| (o.skeleton, o.determined));
-                    enter(
+                    let g = enter(
                         scope,
                         &mut self.table,
                         *name,
@@ -255,6 +259,9 @@ impl Elaborating {
                         skeleton,
                         determined,
                     );
+                    if choice.is_any() && kref != KernelRef::Unadmitted {
+                        self.table.choice_marks.insert(g, (kref, choice));
+                    }
                 }
             }
             Ok(outs) => {

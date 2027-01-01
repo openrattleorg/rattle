@@ -404,6 +404,8 @@ impl El<'_, '_> {
             return Ok(());
         }
         let wire = self.looks.new_item(Table::Data, &self.decls.first).0;
+        self.decls.type_choice = None;
+        let opened_before_data = self.snapshot_opened();
         let own = self
             .m
             .reserve_data(wire, sorts.iter().map(|&d| cons_of(self, d).len()).sum());
@@ -525,6 +527,37 @@ impl El<'_, '_> {
         }
         self.ask_dropped()?;
         self.check_forms()?;
+        let direct_choice = self.decls.type_choice.take();
+        let opened_in_data = self.diff_opened(&opened_before_data);
+        let mut sig_terms = Vec::new();
+        for it in &sig.sorts {
+            for &(_, a) in it.params.tele.iter().chain(&it.indices) {
+                sig_terms.push(self.settled(a));
+            }
+        }
+        for con in &sig.cons {
+            for (_, field) in &con.fields {
+                match field {
+                    Field::Ext(a) => sig_terms.push(self.settled(*a)),
+                    Field::Rec { doms, indices, .. } => {
+                        for &(_, a) in doms {
+                            sig_terms.push(self.settled(a));
+                        }
+                        for &a in indices {
+                            sig_terms.push(self.settled(a));
+                        }
+                    }
+                }
+            }
+            for &a in con.indices.iter().chain(con.boundary.as_flattened()) {
+                sig_terms.push(self.settled(a));
+            }
+        }
+        let type_choice =
+            self.resolve_type_choice_from_terms(direct_choice, &sig_terms, &opened_in_data);
+        for row in &mut made.rows {
+            row.choice.type_choice = type_choice.clone();
+        }
         self.put_data(&sig, universe)?;
         (0..sig.cons.len()).try_for_each(|k| self.fields_determined(&sig, k))?;
         made.signature = Signature::Admitted;

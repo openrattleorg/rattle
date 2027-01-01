@@ -4562,7 +4562,7 @@ impl Worded for Finding {
                     .words(if *from_body {
                         "replace the choice-sensitive construct with an explicit term, make a plain `abbrev` abstract, or remove the `unfolding` entry or `unfold … in` that opens its body"
                     } else {
-                        "clean the choice-sensitive construct in the dependency's signature; sealing it does not clear a type mark"
+                        "clean the choice-sensitive construct in the dependency's signature; sealing a declaration does not clear a mark from its own signature"
                     });
             }
             Finding::ModuleCouldNotBeLoaded { module, why } => {

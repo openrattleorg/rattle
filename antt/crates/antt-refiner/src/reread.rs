@@ -54,6 +54,7 @@ pub fn reread(m: &mut Machine, tree: &Tree, looks: &dyn Looks, there: &There) ->
     let mode = Mode {
         ask: Ask::Whole,
         allow_holes: false,
+        signature_recovery: false,
         hovers: true,
         asked: Default::default(),
         advice: true,

@@ -1423,15 +1423,21 @@ fn choice_sensitive_axiom_cone_enforces_layer3a_guard_rule() {
         decl(&sealed_ok, "ok_sealed").errors
     );
 
-    // 2. Plain `abbrev` whose body uses a tactic and IS unfolded while checking the axiom's type -> rejected (from_body = true).
+    // 2. Plain `abbrev` whose body uses a tactic: if nothing opens it, it stays accepted; when unfolded while checking the axiom's type, it is rejected (from_body = true).
     let abbrev_unfolded = check(
-        "abbrev ty_tac : ℕ → Type 0\nty_tac n = let x : ℕ = assumption in ℕ\n\naxiom bad_abbrev_cone : Id (ty_tac zero) zero zero\n",
+        "abbrev ty_tac : ℕ → Type 0\nty_tac n = let x : ℕ = assumption in ℕ\n\naxiom ok_folded_abbrev : ty_tac zero\n\naxiom bad_abbrev_cone : Id (ty_tac zero) zero zero\n",
     );
     assert_eq!(
         decl(&abbrev_unfolded, "ty_tac").status,
         Status::Admitted,
         "{:?}",
         decl(&abbrev_unfolded, "ty_tac").errors
+    );
+    assert_eq!(
+        decl(&abbrev_unfolded, "ok_folded_abbrev").status,
+        Status::Axiom,
+        "{:?}",
+        decl(&abbrev_unfolded, "ok_folded_abbrev").errors
     );
     let err = decl(&abbrev_unfolded, "bad_abbrev_cone")
         .errors
@@ -1484,5 +1490,66 @@ fn choice_sensitive_axiom_cone_enforces_layer3a_guard_rule() {
         Status::Axiom,
         "{:?}",
         decl(&clean, "ok_clean").errors
+    );
+
+    // 5. Record and data declarations whose signatures use a tactic -> rejected when referenced by an axiom.
+    let rec_tainted = check(
+        "record R (n : ℕ) : Type 0 where\n  p : Id ℕ (assumption) n\n\naxiom bad_rec_cone : (n : ℕ) → R n\n",
+    );
+    let err = decl(&rec_tainted, "bad_rec_cone")
+        .errors
+        .first()
+        .expect("bad_rec_cone must be rejected");
+    assert_eq!(
+        err.message.matter().map(|it| it.code()),
+        Some("choice-sensitive-axiom-cone"),
+        "words: {}",
+        err.words()
+    );
+    let data_tainted = check(
+        "data D (n : ℕ) : Type 0 where\n  mkD : Id ℕ (assumption) n → D n\n\naxiom bad_data_cone : (n : ℕ) → D n\n",
+    );
+    let err = decl(&data_tainted, "bad_data_cone")
+        .errors
+        .first()
+        .expect("bad_data_cone must be rejected");
+    assert_eq!(
+        err.message.matter().map(|it| it.code()),
+        Some("choice-sensitive-axiom-cone"),
+        "words: {}",
+        err.words()
+    );
+
+    // 6. `--allow-holes` signature-only recovery for an ordinary definition whose body is rejected
+    //    and whose signature references a choice-marked definition must remain distinct from a user-written axiom.
+    let sig_recovery = check_under(
+        "helper_sig : (n : ℕ) → Id ℕ (assumption) n\nhelper_sig n = refl\n\nuser_refused : (n : ℕ) → Id (Id ℕ n n) (helper_sig n) (helper_sig n)\nuser_refused n = zero\n",
+        true,
+    );
+    assert_eq!(
+        decl(&sig_recovery, "user_refused").status,
+        Status::Rejected,
+        "{:?}",
+        decl(&sig_recovery, "user_refused").errors
+    );
+    assert!(
+        decl(&sig_recovery, "user_refused").assumed,
+        "expected user_refused to stand by its signature under --allow-holes"
+    );
+
+    // 7. `--allow-holes` mutual block preserves signature choice marks for later axioms.
+    let mutual_holed = check_under(
+        "mutual\n  mut_sig : (n : ℕ) → Id ℕ (assumption) n\n  mut_sig n = {! !}\n\n  mut_peer : ℕ → ℕ\n  mut_peer n = n\n\naxiom bad_mutual_sig_cone : (n : ℕ) → Id (Id ℕ n n) (mut_sig n) (mut_sig n)\n",
+        true,
+    );
+    let err = decl(&mutual_holed, "bad_mutual_sig_cone")
+        .errors
+        .first()
+        .expect("bad_mutual_sig_cone must be rejected");
+    assert_eq!(
+        err.message.matter().map(|it| it.code()),
+        Some("choice-sensitive-axiom-cone"),
+        "words: {}",
+        err.words()
     );
 }

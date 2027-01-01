@@ -967,11 +967,16 @@ impl El<'_, '_> {
         if self.ambient(cx).in_axiom_statement {
             return Err(Scope::UnfoldInAxiomStatement.at(self.tree.at(e)));
         }
-        self.note_choice_sensitivity(cx, antt_tree::made::ChoiceKind::UnfoldIn, self.tree.at(e));
         let mut psi = self.guard(names)?;
         psi.retain(|&p| !self.m.symbol_holds(cx.k.held(), p));
         if psi.is_empty() {
             self.lifts.forms.idle.push(e);
+        } else {
+            self.note_choice_sensitivity(
+                cx,
+                antt_tree::made::ChoiceKind::UnfoldIn,
+                self.tree.at(e),
+            );
         }
         Ok(psi)
     }

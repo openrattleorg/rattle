@@ -213,11 +213,11 @@ impl El<'_, '_> {
         }
     }
 
-    fn snapshot_opened(&self) -> antt_values::hash::Map<u32, u64> {
+    pub(crate) fn snapshot_opened(&self) -> antt_values::hash::Map<u32, u64> {
         self.m.times_opened().collect()
     }
 
-    fn diff_opened(&self, before: &antt_values::hash::Map<u32, u64>) -> Vec<u32> {
+    pub(crate) fn diff_opened(&self, before: &antt_values::hash::Map<u32, u64>) -> Vec<u32> {
         let mut out = Vec::new();
         for (id, count) in self.m.times_opened() {
             if count > before.get(&id).copied().unwrap_or(0) {
@@ -227,29 +227,42 @@ impl El<'_, '_> {
         out
     }
 
-    fn collect_term_defs(&self, root: Tm, out: &mut Vec<u32>) {
+    fn collect_term_items(&self, root: Tm, out: &mut Vec<Kernel>) {
         let mut seen = antt_values::hash::Set::default();
         let mut stack = vec![root];
         while let Some(t) = stack.pop() {
             if !seen.insert(t) {
                 continue;
             }
-            if let Node::Def(d, _) = self.m.node(t) {
-                out.push(self.m.outer_id(d.0).1);
+            match self.m.node(t) {
+                Node::Def(d, _) => out.push(Kernel::Def(self.m.outer_id(d.0).1)),
+                Node::Data(d, sort, _) => out.push(Kernel::Sort(antt_tree::ids::Sort {
+                    data: self.m.outer_id(d.0).1,
+                    sort,
+                })),
+                Node::Record(r, _) => out.push(Kernel::Record(self.m.outer_id(r.0).1)),
+                Node::Con(c, _) | Node::PathCon(c, _) => {
+                    let c = self.m.con_ref(c);
+                    out.push(Kernel::Con(antt_tree::ids::Con {
+                        data: self.m.outer_id(c.data.0).1,
+                        con: c.at,
+                    }));
+                }
+                _ => {}
             }
             stack.extend_from_slice(self.m.terms.children(t));
         }
     }
 
     /// Deterministic lookup of the lowest-id dependency whose `type_choice` mark is set.
-    fn propagate_type_choice_from_term(&self, root: Tm) -> Option<ChoiceWitness> {
-        let mut defs = Vec::new();
-        self.collect_term_defs(root, &mut defs);
-        defs.sort_unstable();
-        defs.dedup();
-        let mut items: Vec<_> = defs
+    fn propagate_type_choice_from_terms(&self, roots: &[Tm]) -> Option<ChoiceWitness> {
+        let mut kernels = Vec::new();
+        for &root in roots {
+            self.collect_term_items(root, &mut kernels);
+        }
+        let mut items: Vec<_> = kernels
             .into_iter()
-            .filter_map(|id| self.looks.row_of(Kernel::Def(id)))
+            .filter_map(|kernel| self.looks.row_of(kernel))
             .collect();
         items.sort_unstable();
         items.dedup();
@@ -285,6 +298,17 @@ impl El<'_, '_> {
             }
         }
         None
+    }
+
+    pub(crate) fn resolve_type_choice_from_terms(
+        &self,
+        direct: Option<ChoiceWitness>,
+        roots: &[Tm],
+        opened: &[u32],
+    ) -> Option<ChoiceWitness> {
+        direct
+            .or_else(|| self.propagate_type_choice_from_terms(roots))
+            .or_else(|| self.propagate_body_choice_from_opened(opened))
     }
 
     /// A function's signature, in the context where it is declared.
@@ -402,6 +426,7 @@ impl El<'_, '_> {
                 self.horizon(mark, Ends::ForLater)?;
             }
         }
+        let opened_before_tail = self.snapshot_opened();
         self.text_ends(mark)?;
         self.sketch = sketch;
         self.reads_a_statement(None);
@@ -457,40 +482,46 @@ impl El<'_, '_> {
             self.ask_dropped()?;
             self.check_forms()?;
         }
+        // Include any bodies opened after `signature()` (by `text_ends`, `stated`, `ask_dropped`, or `check_forms`).
+        let opened_in_sig_tail = self.diff_opened(&opened_before_tail);
+        for (_, opened_in_sig) in member_choices.iter_mut() {
+            opened_in_sig.extend_from_slice(&opened_in_sig_tail);
+        }
         // Resolve Layer 3a type_choice marks (direct + referenced signature marks + actually unfolded body marks).
         for ((it, row), (direct, opened_in_sig)) in all
             .iter()
             .zip(made.rows.iter_mut())
             .zip(member_choices.iter())
         {
-            let resolved = direct
-                .clone()
-                .or_else(|| self.propagate_type_choice_from_term(it.ty))
-                .or_else(|| self.propagate_body_choice_from_opened(opened_in_sig));
-            row.choice.type_choice = resolved;
+            row.choice.type_choice =
+                self.resolve_type_choice_from_terms(direct.clone(), &[it.ty], opened_in_sig);
         }
         if sealing.axiom {
-            for (it, row) in all.iter().zip(made.rows.iter()) {
-                if let Some(witness) = &row.choice.type_choice {
-                    let dep = witness.through.map_or(Thing::Decl(it.d), Thing::Item);
-                    let cause = match &witness.kind {
-                        ChoiceKind::Tactic(_) => antt_tree::finding::parts::ChoiceCause::Tactic,
-                        ChoiceKind::HeuristicCutoff(_) => {
-                            antt_tree::finding::parts::ChoiceCause::HeuristicCutoff
-                        }
-                        ChoiceKind::UnfoldIn => antt_tree::finding::parts::ChoiceCause::UnfoldIn,
-                        ChoiceKind::InstanceLookup => {
-                            antt_tree::finding::parts::ChoiceCause::InstanceLookup
-                        }
-                    };
-                    let found = Scope::ChoiceSensitiveAxiomCone {
-                        axiom: Thing::Decl(it.d),
-                        dep,
-                        cause,
-                        from_body: witness.from_body,
-                    };
-                    made.signature = Signature::Rejected;
-                    return Err(found.at(self.tree[it.d].name.at));
+            if !self.mode.signature_recovery {
+                for (it, row) in all.iter().zip(made.rows.iter()) {
+                    if let Some(witness) = &row.choice.type_choice {
+                        let dep = witness.through.map_or(Thing::Decl(it.d), Thing::Item);
+                        let cause = match &witness.kind {
+                            ChoiceKind::Tactic(_) => antt_tree::finding::parts::ChoiceCause::Tactic,
+                            ChoiceKind::HeuristicCutoff(_) => {
+                                antt_tree::finding::parts::ChoiceCause::HeuristicCutoff
+                            }
+                            ChoiceKind::UnfoldIn => {
+                                antt_tree::finding::parts::ChoiceCause::UnfoldIn
+                            }
+                            ChoiceKind::InstanceLookup => {
+                                antt_tree::finding::parts::ChoiceCause::InstanceLookup
+                            }
+                        };
+                        let found = Scope::ChoiceSensitiveAxiomCone {
+                            axiom: Thing::Decl(it.d),
+                            dep,
+                            cause,
+                            from_body: witness.from_body,
+                        };
+                        made.signature = Signature::Rejected;
+                        return Err(found.at(self.tree[it.d].name.at));
+                    }
                 }
             }
             let put = self.by_signatures(Role::Declared, &all, made);
@@ -610,7 +641,7 @@ impl El<'_, '_> {
             if !bodiless {
                 row.choice.body_choice = direct_body_choice
                     .clone()
-                    .or_else(|| body.and_then(|b| self.propagate_type_choice_from_term(b)))
+                    .or_else(|| body.and_then(|b| self.propagate_type_choice_from_terms(&[b])))
                     .or_else(|| self.propagate_body_choice_from_opened(&opened_in_body));
             }
         }
