@@ -67,6 +67,9 @@ pub trait System: Send + Sync {
     /// Calls `work` once with the place to use for `path`, while nobody else
     /// uses it. `work` was not called when this fails.
     fn coordinate(&self, path: &Path, access: Access, work: &mut dyn FnMut(&Path)) -> Result<(), Trouble>;
+    /// The size of a file and the date of its last change, in milliseconds since
+    /// 1970, also when its bytes are only in iCloud. Nothing is fetched.
+    fn known(&self, path: &Path) -> Result<(u64, u64), Trouble>;
     /// Whether the file is in iCloud as it is here.
     fn uploaded(&self, path: &Path) -> Result<bool, Trouble>;
 }
@@ -220,10 +223,12 @@ impl<S: System> Files for ICloud<S> {
         for _ in 0..TRIES {
             let Some(mut listed) = self.within(&folder, Access::Look, list)? else { return Ok(Vec::new()) };
             for name in &listed.away {
-                let path = place(&folder, name)?;
-                let found = self.within(&path, Access::Read, |path| about(name, &fs::metadata(path)?))?;
-                listed.changed |= found.is_none();
-                listed.files.extend(found);
+                // Not fetched here: one save that can't come now would stop all the others.
+                match self.system.known(&place(&folder, name)?) {
+                    Ok((size, made)) => listed.files.push(File { key: name.clone(), name: name.clone(), size, made }),
+                    Err(Trouble::Gone) => listed.changed = true,
+                    Err(trouble) => return Err(unavailable(trouble)),
+                }
             }
             if !listed.changed {
                 return Ok(listed.files);
@@ -299,6 +304,14 @@ impl System for Mac {
             Access::Delete => To::Delete,
         };
         foreign::icloud::coordinated(path, access, work).map_err(|failure| trouble(&failure.domain, failure.code, &failure.text))
+    }
+
+    fn known(&self, path: &Path) -> Result<(u64, u64), Trouble> {
+        let mut known = Err(Trouble::Gone);
+        self.coordinate(path, Access::Look, &mut |path| {
+            known = foreign::icloud::known(path).map_err(|failure| trouble(&failure.domain, failure.code, &failure.text));
+        })?;
+        known
     }
 
     fn uploaded(&self, path: &Path) -> Result<bool, Trouble> {

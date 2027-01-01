@@ -202,7 +202,7 @@ let stats = steam.stats(app_id, player.id)?;                        // name and 
 ## What it keeps
 
 - **Only https, only to who it should be.** The provider's certificate has to lead to `roots`. An answer that redirects is an error, never followed.
-- **Each sign-in is used once.** The PKCE verifier (all but LinkedIn), the state and the nonce come from the OS random source, stay on the server, and are forgotten the moment that browser comes back with the state, whether or not the sign-in works.
+- **Each sign-in is used once.** The state, and what the provider knows of the PKCE verifier (not LinkedIn) and the nonce, come from the OS random source, are kept on the server, and are forgotten the moment that browser comes back with the state, whether or not the sign-in works. Steam has neither verifier nor nonce of ours: its state is part of the address to come back to, which Steam confirms with the rest of its answer.
 - **Only the browser that started can finish.** A link that carries somebody else's code and state does nothing. The cookie, `__Host-openid`, holds a random name for the browser and no secret of the sign-in.
 - **It cannot be filled up.** A sign-in waits ten minutes at most, and 10,000 wait at most; past that the oldest is dropped.
 - **A new key of the provider just works.** When a token names an unknown key, the keys are fetched again once, and not more often than once a minute. Keys older than a day are fetched again before they are used.

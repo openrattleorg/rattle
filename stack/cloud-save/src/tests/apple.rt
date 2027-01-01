@@ -37,6 +37,8 @@ struct State {
     refuses_to_send: Option<Trouble>,
     /// A file that only waits for its turn, whatever becomes of the others.
     waits: Option<String>,
+    /// What becomes of the next file whose size is asked for: it is taken away, or the system says no.
+    unknown: Option<Trouble>,
 }
 
 /// One person's iCloud. A clone is another device, or the app started again.
@@ -65,6 +67,7 @@ impl Apple {
             sent: BTreeSet::new(),
             refuses_to_send: None,
             waits: None,
+            unknown: None,
         };
         Apple { place: Arc::new(place), state: Arc::new(Mutex::new(state)) }
     }
@@ -134,6 +137,16 @@ impl System for Apple {
             fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
         }
         Ok(())
+    }
+
+    fn known(&self, path: &Path) -> Result<(u64, u64), Trouble> {
+        let away = path.with_file_name(format!(".{}.icloud", name(path)));
+        match self.with(|state| state.unknown.take()) {
+            Some(Trouble::Gone) => fs::remove_file(&away).unwrap(),
+            Some(trouble) => return Err(trouble),
+            None => {}
+        }
+        Ok((fs::metadata(away).map_err(|_| Trouble::Gone)?.len(), NOW * 1000))
     }
 
     fn uploaded(&self, path: &Path) -> Result<bool, Trouble> {
@@ -209,11 +222,21 @@ fn a_save_that_is_only_in_icloud_is_fetched() {
     fs::rename(apple.folder().join(&file), &away).unwrap();
     fs::write(apple.folder().join(".DS_Store"), b"x").unwrap();
 
-    // Without a network it can't be fetched, and leaving it out would be a conflict that nobody hears of.
+    // Without a network it can't be fetched. It is in the list all the same, so a conflict is heard of, and the
+    // other slots can be saved.
+    let offline = Error::Unavailable("offline".into());
     apple.with(|state| state.fails = Some((Access::Read, Trouble::Other("offline".into()))));
-    assert_eq!(device.list(), Err(Error::Unavailable("offline".into())));
     let listed = device.list().unwrap();
     assert_eq!((listed[0].name.as_str(), listed[0].versions[0].size), ("main", 3));
+    device.save("other", b"two", &[]).unwrap();
+    assert!(device.save("main", b"here", &[]).unwrap().conflict());
+    assert!(away.exists());
+    assert_eq!(device.load("main").map(|_| ()), Err(offline.clone()));
+    let here = device.list().unwrap()[0].versions[1].id.clone();
+    device.delete("main", &[here]).unwrap();
+    // What the system can't even name the size of is no list with a hole.
+    apple.with(|state| state.unknown = Some(Trouble::Other("offline".into())));
+    assert_eq!(device.list(), Err(offline));
     assert_eq!(bytes(&device.load("main").unwrap()), [b"one"]);
     assert!(!away.exists());
 }
@@ -228,8 +251,7 @@ fn a_folder_that_changes_while_it_is_listed_is_listed_again() {
     let away = folder.join(format!(".{file}.icloud"));
     fs::rename(folder.join(&file), &away).unwrap();
     // Another device removes it after it was listed.
-    let gone = away.clone();
-    apple.before(Access::Read, move |_| fs::remove_file(gone).unwrap());
+    apple.with(|state| state.unknown = Some(Trouble::Gone));
     assert_eq!(device.list(), Ok(vec![]));
 
     // Something that comes and goes each time is an answer to nobody.
@@ -252,7 +274,10 @@ impl System for Never {
         self.0.container(id)
     }
     fn coordinate(&self, path: &Path, access: Access, work: &mut dyn FnMut(&Path)) -> Result<(), Trouble> {
-        if access == Access::Read { Err(Trouble::Gone) } else { self.0.coordinate(path, access, work) }
+        self.0.coordinate(path, access, work)
+    }
+    fn known(&self, _: &Path) -> Result<(u64, u64), Trouble> {
+        Err(Trouble::Gone)
     }
     fn uploaded(&self, path: &Path) -> Result<bool, Trouble> {
         self.0.uploaded(path)
@@ -409,6 +434,9 @@ fn two_devices_save_with_the_systems_own_coordination() {
         }
         fn coordinate(&self, path: &Path, access: Access, work: &mut dyn FnMut(&Path)) -> Result<(), Trouble> {
             Mac.coordinate(path, access, work)
+        }
+        fn known(&self, path: &Path) -> Result<(u64, u64), Trouble> {
+            Mac.known(path)
         }
         fn uploaded(&self, path: &Path) -> Result<bool, Trouble> {
             Mac.uploaded(path)

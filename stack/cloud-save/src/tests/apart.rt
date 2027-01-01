@@ -145,6 +145,32 @@ fn a_save_made_offline_is_made_once_when_sent_again() {
     }
 }
 
+/// A file of the right name is no save: its bytes are, and the version before goes only for those.
+#[test]
+fn a_save_sent_again_over_a_damaged_file_is_made_again() {
+    let shelf = Shelf::default();
+    let first = shelf.save("main", b"1", &[]).unwrap();
+    // The service cuts the file, and it can't be taken away.
+    shelf.0.lock().unwrap().cuts = true;
+    shelf.fail("remove", 0, Fails::Before);
+    let second = |shelf: &Shelf| shelf.save("main", b"2", std::slice::from_ref(&first.id));
+    assert!(second(&shelf).is_err());
+    assert_eq!(shelf.names().len(), 2);
+    shelf.0.lock().unwrap().cuts = false;
+    // What can't be read now is neither good nor bad.
+    shelf.fail("read", 0, Fails::Before);
+    assert_eq!(second(&shelf), Err(OFFLINE()));
+    assert_eq!(shelf.names().len(), 2);
+    let again = second(&shelf).unwrap();
+    assert!(!again.conflict());
+    assert_eq!(bytes(&shelf.load("main").unwrap()), [b"2"]);
+    assert_eq!(shelf.names().len(), 1);
+    // A good one is not sent a second time.
+    shelf.calls();
+    second(&shelf).unwrap();
+    assert!(shelf.calls().iter().all(|call| !call.starts_with("write")));
+}
+
 /// An error that says "nothing was changed" has to be true.
 #[test]
 fn what_is_refused_after_a_part_was_done_says_so() {

@@ -62,7 +62,7 @@ An app takes `&dyn Saves`, so where the saves are kept is one line of it. `Folde
 ## In Google Drive
 
 - **One file for each version, and one step that decides.** Drive has no lock and no change of two files at once. A new version is one upload, and the name of its file says which versions it took the place of: from the moment that it is there, those no longer count. Removing their files comes after, and what is cut short the next save does.
-- **Sent again, made once.** The same save has the same name, so it is found when the first answer was lost. When Drive takes one upload twice, both files are one version.
+- **Sent again, made once.** The same save has the same name, so it is found when the first answer was lost, and its bytes are read and compared. A file that holds something else is made again. When Drive takes one upload twice, both files are one version.
 - **The later of two hears of it.** The folder is listed again after the upload, so of two devices that save at once the later one gets `conflict()`, and both versions stay. Google's pages don't say that a new file is in the list at once; if it is late there, the other device hears of the conflict at its next `load`, and nothing is lost.
 - **Offline is `Unavailable`.** Keep the bytes and `seen`, and call `save` again later. So are too many requests and a service that is down; a full Drive is `Full`, and an ended sign-in `NotSignedIn`.
 - **An ended token is renewed once.** `client::bearer` asks your function for the next token after a 401 and sends that call again, once. The token goes in one header field, over `https://` only.
@@ -91,7 +91,8 @@ The rules are those of Google Drive above; this is what differs. `examples/iclou
 - **Not signed in is an answer.** When nobody is signed in to iCloud, or iCloud Drive is off, every call is `NotSignedIn`. When the container is closed to the app, it is `Refused` with the container's id.
 - **A save is made when it is on this Mac.** It works without a network, and the system sends it later. `uploaded()` says whether iCloud has everything, and is `Full` when the person's iCloud has no room left.
 - **A conflict can be heard later.** A device sees what has arrived there. Two devices that saved without a network both answer without `conflict()`; once the files have arrived, both find both versions, and nothing is lost.
-- **A save that is only in iCloud is fetched** when it is loaded. Without a network that is `Unavailable`.
+- **A save that is only in iCloud is fetched** when it is loaded, and when the same save is sent again. Without a network that is `Unavailable`, and every other save works: a list fetches nothing.
+- **No limit on the number of files** in the folder. `MAX_BYTES` and the 8 versions hold.
 - **Files are read and written in turn with the system**, through its file coordination, and a new one is written beside its place and renamed.
 - **The person doesn't see the folder**: it is `saves` in the container, outside `Documents`. They can delete the app's data in the settings of iCloud, and then the saves are gone.
 - **The date is that of the file**, by the clock of the device that wrote it. It only orders the versions.

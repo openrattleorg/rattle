@@ -15,8 +15,15 @@ struct Temp(PathBuf);
 impl Temp {
     fn new() -> Temp {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!("games-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        Temp(std::env::temp_dir().join(name))
+        // One that an earlier run left behind is passed over.
+        loop {
+            let name = format!("games-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let folder = std::env::temp_dir().join(name);
+            match std::fs::create_dir(&folder) {
+                Ok(()) => return Temp(folder),
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}"),
+            }
+        }
     }
 
     fn open(&self) -> Outbox {

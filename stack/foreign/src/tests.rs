@@ -114,7 +114,7 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod icloud {
     use crate::entitlement::has;
-    use crate::icloud::{Access, container, coordinated, signed_in, uploaded};
+    use crate::icloud::{Access, container, coordinated, known, signed_in, uploaded};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::mpsc::channel;
@@ -192,6 +192,10 @@ mod icloud {
         coordinated(&place.0, Access::Look, &mut |path| names = fs::read_dir(path).unwrap().count()).unwrap();
         assert_eq!(names, 1);
         assert_eq!(uploaded(&file), Ok(false)); // it isn't kept in iCloud
+        let changed = fs::metadata(&file).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let (size, date) = known(&file).unwrap();
+        assert!(size == 3 && date.abs_diff(changed.as_millis() as u64) <= 1, "{size} {date} {changed:?}");
+        assert!(known(&place.0.join("none.save")).is_err());
         coordinated(&file, Access::Delete, &mut |path| fs::remove_file(path).unwrap()).unwrap();
         assert!(!file.exists());
     }
@@ -203,7 +207,7 @@ mod icloud {
             let refused = coordinated(Path::new(path), Access::Read, &mut |_| called = true).unwrap_err();
             assert_eq!((refused.domain.as_str(), refused.code, called), ("", 0, false), "{path:?}");
             assert_eq!(refused.text, "not a whole path in UTF-8", "{path:?}");
-            assert!(uploaded(Path::new(path)).is_err());
+            assert!(uploaded(Path::new(path)).is_err() && known(Path::new(path)).is_err());
         }
     }
 

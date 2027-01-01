@@ -19,13 +19,13 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use crate::platform::pooled;
-use crate::webview::{Id, RTLD_LAZY, Sel, class, dlopen, sel, send, send_for_int, send_id, string, text};
+use crate::webview::{Id, RTLD_LAZY, Sel, class, dlopen, sel, send, send_for_bool, send_for_int, send_id, string, text};
 
 #[allow(clashing_extern_declarations)]
 unsafe extern "C" {
-    /// Calls a method that takes nothing and gives yes or no.
+    /// Calls a method that takes nothing and gives a `double`.
     #[link_name = "objc_msgSend"]
-    fn send_for_bool(to: Id, sel: Sel) -> bool;
+    fn send_for_double(to: Id, sel: Sel) -> f64;
     /// Calls a method that takes nothing and gives a C string.
     #[link_name = "objc_msgSend"]
     fn send_for_chars(to: Id, sel: Sel) -> *const c_char;
@@ -220,6 +220,44 @@ pub fn coordinated(at: &Path, access_for: Access, mut work: &mut dyn FnMut(&Path
     done
 }
 
+/// What the `NSURL` `url` answers for the name `key` of Foundation, by `method`: null or an object that the pool keeps.
+///
+/// # Safety
+/// `library` is Foundation, which is never closed, `url` an `NSURL`, `method` one of its two methods that take a
+/// place for a value, a key and a place for an error, and `key` a constant `NSString *` of Foundation.
+unsafe fn value(library: *mut c_void, url: Id, method: &CStr, key: &CStr) -> Result<Id, Failure> {
+    // SAFETY: by the contract; the symbol is checked, and `error` is null or an `NSError`.
+    unsafe {
+        let key = dlsym(library, key.as_ptr()).cast::<Id>();
+        if key.is_null() {
+            return Err(refused("this macOS does not say it"));
+        }
+        let (mut value, mut error) = (null_mut(), null_mut());
+        if send_out_id_out(url, sel(method), &mut value, *key, &mut error) { Ok(value) } else { Err(failure(error)) }
+    }
+}
+
+/// The size in bytes and the date of the last change, in milliseconds since 1970, of the file at `path`, also when its
+/// bytes are only in iCloud. Nothing is fetched. To be asked inside `coordinated` with `Access::Look`.
+pub fn known(path: &Path) -> Result<(u64, u64), Failure> {
+    let library = foundation();
+    if library.is_null() {
+        return Err(refused("Foundation could not be opened"));
+    }
+    // SAFETY: both are constants of Foundation; the value of the first is null or an `NSNumber`, and that of the
+    // second null or an `NSDate`.
+    pooled(|| unsafe {
+        let url = url(path)?;
+        let ask = |key: &CStr| match value(library, url, c"getPromisedItemResourceValue:forKey:error:", key)? {
+            none if none.is_null() => Err(refused("the system does not know this file's size or date")),
+            value => Ok(value),
+        };
+        let size = send_for_int(ask(c"NSURLFileSizeKey")?, sel(c"integerValue"));
+        let changed = send_for_double(ask(c"NSURLContentModificationDateKey")?, sel(c"timeIntervalSince1970"));
+        Ok((size.max(0) as u64, (changed * 1000.0) as u64))
+    })
+}
+
 /// Whether the file at `path` is in iCloud as it is here. `false` for one that is not kept there. A failure is why
 /// the system could not send it: in `NSCocoaErrorDomain`, 4354 is that the person's storage is full.
 pub fn uploaded(path: &Path) -> Result<bool, Failure> {
@@ -227,20 +265,11 @@ pub fn uploaded(path: &Path) -> Result<bool, Failure> {
     if library.is_null() {
         return Err(refused("Foundation could not be opened"));
     }
-    // SAFETY: each symbol is checked, and is a constant `NSString *` that is there as long as Foundation, which is
-    // never closed. `value` is null or the object that the key promises, an `NSError` for the first and an
-    // `NSNumber` for the second; so is `error`, an `NSError`.
+    // SAFETY: both are constants of Foundation; the value of the first is null or an `NSError`, and that of the second
+    // null or an `NSNumber`.
     pooled(|| unsafe {
         let url = url(path)?;
-        let ask = |key: &CStr| {
-            let key = dlsym(library, key.as_ptr()).cast::<Id>();
-            if key.is_null() {
-                return Err(refused("this macOS does not say it"));
-            }
-            let (mut value, mut error) = (null_mut(), null_mut());
-            let method = sel(c"getResourceValue:forKey:error:");
-            if send_out_id_out(url, method, &mut value, *key, &mut error) { Ok(value) } else { Err(failure(error)) }
-        };
+        let ask = |key: &CStr| value(library, url, c"getResourceValue:forKey:error:", key);
         let error = ask(c"NSURLUbiquitousItemUploadingErrorKey")?;
         if !error.is_null() {
             return Err(failure(error));

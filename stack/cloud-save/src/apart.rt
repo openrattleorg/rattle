@@ -244,14 +244,27 @@ impl<F: Files> Saves for F {
         }
         let id = id_of(bytes, seen);
         let mut files = versions_of(self, slot)?;
+        let name = name_of(slot, &id, seen);
+        let content = pack(&name, bytes);
+        if !took_the_place_of(&files, &id) {
+            // The same save again, since the first answer was lost. What holds something else is made again, or the
+            // versions it took the place of would go for nothing.
+            let (same, others): (Vec<Kept>, Vec<Kept>) = files.into_iter().partition(|kept| kept.id == id);
+            files = others;
+            for kept in same {
+                match self.read(&kept.file.key) {
+                    Ok(Some(found)) if found == content => files.push(kept),
+                    Ok(None) => {}
+                    Ok(Some(_)) | Err(Error::Damaged) => self.remove(&kept.file.key).map_err(halfway)?,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         let mut versions = infos(&files);
-        // Otherwise it is the same save again: the first answer was lost.
         if !files.iter().any(|kept| kept.id == id) && !took_the_place_of(&files, &id) {
             if current(&files).iter().filter(|kept| !seen.contains(&kept.id)).count() >= MAX_VERSIONS {
                 return Err(Error::TooManyVersions);
             }
-            let name = name_of(slot, &id, seen);
-            let content = pack(&name, bytes);
             let made = self.write(&name, &content)?;
             if made.name != name || made.size != content.len() as u64 {
                 self.remove(&made.key).map_err(halfway)?;
