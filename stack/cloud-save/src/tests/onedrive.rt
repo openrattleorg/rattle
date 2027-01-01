@@ -1,0 +1,423 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! OneDrive, played by a server on loopback that was written from Microsoft's
+//! documentation. It keeps files, checks each request, and can lose an answer.
+
+use super::drive::{Asked, Kept};
+use super::{bytes, two_devices, NOW};
+use crate::microsoft::OneDrive;
+use crate::{Error, Saves, MAX_BYTES};
+use client::bearer::Bearer;
+use std::io::Write;
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const LIST: &str = "/v1.0/me/drive/special/approot/children?$select=id,name,size,createdDateTime,file&$top=200";
+const FOLDER: &str = "/v1.0/me/drive/special/approot:/";
+
+struct Model {
+    address: String,
+    files: Vec<Kept>,
+    count: u64,
+    /// The token that is good now.
+    token: String,
+    /// Items on a page, whatever is asked for.
+    page: usize,
+    /// Said instead of an answer, once: the status, the body and where to go.
+    says: Vec<(u16, String, String)>,
+    /// Loses the answer of the next request with this method, after doing it.
+    loses: Option<&'static str>,
+    /// The method and the address of each request.
+    asked: Vec<String>,
+}
+
+struct Microsoft {
+    address: String,
+    model: Arc<Mutex<Model>>,
+}
+
+type Answer = (u16, Vec<u8>, String);
+
+fn error(status: u16, code: &str) -> Answer {
+    let text = format!("{{\"error\":{{\"code\":\"{code}\",\"message\":\"x\",\"innererror\":{{\"request-id\":\"x\"}}}}}}");
+    (status, text.into_bytes(), String::new())
+}
+
+fn about(file: &Kept) -> String {
+    let time = datetime::DateTime::from_unix(file.made as i64 / 1000, (file.made % 1000) as u32 * 1_000_000, datetime::zone::Offset::UTC).unwrap();
+    let (id, name, size) = (&file.id, &file.name, file.bytes.len());
+    format!("{{\"id\":\"{id}\",\"name\":\"{name}\",\"size\":{size},\"createdDateTime\":\"{}\",\"file\":{{}}}}", time.rfc3339())
+}
+
+impl Model {
+    fn answer(&mut self, asked: &Asked) -> Answer {
+        self.asked.push(format!("{} {}", asked.method, asked.target));
+        assert!(!asked.target.contains(&self.token));
+        if let Some(id) = asked.target.strip_prefix("/download?secret=") {
+            // The address alone is enough, and the token has no place here.
+            assert_eq!((asked.method.as_str(), asked.field("authorization")), ("GET", ""));
+            if !self.says.is_empty() {
+                let (status, body, to) = self.says.remove(0);
+                return (status, body.into_bytes(), to);
+            }
+            let file = self.files.iter().find(|file| file.id == id).unwrap();
+            return (200, file.bytes.clone(), String::new());
+        }
+        if asked.field("authorization") != format!("Bearer {}", self.token) {
+            return error(401, "InvalidAuthenticationToken");
+        }
+        if !self.says.is_empty() {
+            let (status, body, to) = self.says.remove(0);
+            return (status, body.into_bytes(), to);
+        }
+        let json = |status: u16, text: String| (status, text.into_bytes(), String::new());
+        let (path, query) = asked.target.split_once('?').unwrap_or((&asked.target, ""));
+        if let Some(rest) = path.strip_prefix(FOLDER) {
+            let name = rest.strip_suffix(":/content").unwrap_or(rest);
+            // OneDrive takes capital and small letters for the same.
+            let there = self.files.iter().find(|file| file.name.eq_ignore_ascii_case(name));
+            return match (asked.method.as_str(), there) {
+                ("GET", Some(file)) if name == rest => json(200, about(file)),
+                ("GET", None) => error(404, "itemNotFound"),
+                ("PUT", there) => {
+                    assert_eq!((name.len() + 9, query), (rest.len(), "@microsoft.graph.conflictBehavior=fail"));
+                    assert_eq!(asked.field("content-type"), "application/octet-stream");
+                    if there.is_some() {
+                        return error(409, "nameAlreadyExists");
+                    }
+                    self.count += 1;
+                    let file = Kept { id: format!("1A!s-_{}", self.count), name: name.into(), bytes: asked.body.clone(), made: NOW * 1000 + self.count };
+                    self.files.push(file);
+                    json(201, about(self.files.last().unwrap()))
+                }
+                _ => error(400, "invalidRequest"),
+            };
+        }
+        if let Some(rest) = path.strip_prefix("/v1.0/me/drive/items/") {
+            let id = rest.strip_suffix("/content").unwrap_or(rest);
+            let Some(at) = self.files.iter().position(|file| file.id == id) else { return error(404, "itemNotFound") };
+            return match (asked.method.as_str(), id == rest) {
+                ("GET", false) => (302, Vec::new(), format!("{}/download?secret={id}", self.address)),
+                ("DELETE", true) => {
+                    self.files.remove(at);
+                    (204, Vec::new(), String::new())
+                }
+                _ => error(400, "invalidRequest"),
+            };
+        }
+        let from: usize = match asked.target.strip_prefix(LIST) {
+            Some("") => 0,
+            Some(rest) => rest.strip_prefix("&$skiptoken=").unwrap().parse().unwrap(),
+            None => return error(400, "invalidRequest"),
+        };
+        // The person made a folder in the app's folder, even with the name of a save.
+        let folder = format!("{{\"id\":\"1A!s9\",\"name\":\"mine.{}.save\",\"size\":50,\"createdDateTime\":\"2026-12-23T10:00:00Z\",\"folder\":{{\"childCount\":1}}}}", "a".repeat(64));
+        let all: Vec<String> = std::iter::once(folder).chain(self.files.iter().map(about)).collect();
+        let page: Vec<String> = all.iter().skip(from).take(self.page).cloned().collect();
+        let next = from + self.page;
+        let next = if next < all.len() { format!(",\"@odata.nextLink\":\"{}{LIST}&$skiptoken={next}\"", self.address) } else { String::new() };
+        json(200, format!("{{\"value\":[{}]{next}}}", page.join(",")))
+    }
+}
+
+impl Microsoft {
+    fn new() -> Microsoft {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let model = Model {
+            address: address.clone(),
+            files: Vec::new(),
+            count: 0,
+            token: "good".into(),
+            page: 200,
+            says: Vec::new(),
+            loses: None,
+            asked: Vec::new(),
+        };
+        let model = Arc::new(Mutex::new(model));
+        let served = model.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let Some(asked) = Asked::read(&mut stream) else { continue };
+                let (status, body, to) = {
+                    let mut model = served.lock().unwrap();
+                    let answer = model.answer(&asked);
+                    if model.loses == Some(asked.method.as_str()) {
+                        model.loses = None;
+                        continue;
+                    }
+                    answer
+                };
+                let length = if status == 204 { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
+                let to = if to.is_empty() { to } else { format!("Location: {to}\r\n") };
+                let _ = write!(stream, "HTTP/1.1 {status} x\r\n{length}{to}Connection: close\r\n\r\n").and_then(|()| stream.write_all(&body));
+            }
+        });
+        Microsoft { address, model }
+    }
+
+    /// A device whose sign-in gives the token that is good at that moment.
+    fn device(&self) -> OneDrive {
+        let model = self.model.clone();
+        self.with(Bearer::new(move || Ok(Some(model.lock().unwrap().token.clone()))))
+    }
+
+    fn with(&self, access: Bearer) -> OneDrive {
+        OneDrive::at(&self.address, access, client::Options { timeout: Duration::from_secs(20), ..client::Options::default() })
+    }
+
+    fn says(&self, status: u16, body: &str) {
+        self.sends_to(status, body, "");
+    }
+
+    fn sends_to(&self, status: u16, body: &str, to: &str) {
+        self.model.lock().unwrap().says.push((status, body.to_string(), to.to_string()));
+    }
+
+    fn refuses(&self, status: u16, code: &str) {
+        self.says(status, &String::from_utf8(error(status, code).1).unwrap());
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.model.lock().unwrap().asked)
+    }
+
+    /// The list as it is now, to be said once before another answer.
+    fn says_the_list(&self) {
+        let files: Vec<String> = self.model.lock().unwrap().files.iter().map(about).collect();
+        self.says(200, &format!("{{\"value\":[{}]}}", files.join(",")));
+    }
+}
+
+#[test]
+fn two_devices_in_conflict_over_onedrive() {
+    let microsoft = Microsoft::new();
+    two_devices(&microsoft.device(), &microsoft.device());
+    assert_eq!(microsoft.model.lock().unwrap().files.len(), 1);
+}
+
+#[test]
+fn each_call_to_onedrive_is_the_documented_one() {
+    let microsoft = Microsoft::new();
+    let ann = microsoft.device();
+    let content: Vec<u8> = (0..=255).collect();
+    let saved = ann.save("main", &content, &[]).unwrap();
+    assert_eq!((saved.versions[0].size, saved.versions[0].saved), (content.len() as u64, NOW));
+    assert_eq!(bytes(&ann.load("main").unwrap()), [content.as_slice()]);
+    assert_eq!(ann.delete("main", std::slice::from_ref(&saved.id)), Ok(vec![]));
+    let list = format!("GET {LIST}");
+    let asked = microsoft.asked();
+    let upload = asked[1].clone();
+    assert!(upload.starts_with(&format!("PUT {FOLDER}main.")) && upload.ends_with(".save:/content?@microsoft.graph.conflictBehavior=fail"), "{upload}");
+    let (download, remove) = ("GET /v1.0/me/drive/items/1A!s-_1/content", "DELETE /v1.0/me/drive/items/1A!s-_1");
+    assert_eq!(asked, [&list, &upload, &list, &list, download, "GET /download?secret=1A!s-_1", &list, remove]);
+    // The largest save there is.
+    let large = vec![7; MAX_BYTES];
+    ann.save("large", &large, &[]).unwrap();
+    assert_eq!(bytes(&ann.load("large").unwrap()), [large.as_slice()]);
+}
+
+#[test]
+fn a_save_whose_answer_was_lost_is_in_onedrive_once() {
+    let microsoft = Microsoft::new();
+    let ann = microsoft.device();
+    let first = ann.save("main", b"1", &[]).unwrap();
+    microsoft.model.lock().unwrap().loses = Some("PUT");
+    assert!(matches!(ann.save("main", b"2", std::slice::from_ref(&first.id)), Err(Error::Unavailable(_))));
+    assert!(!ann.save("main", b"2", &[first.id]).unwrap().conflict());
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"2"]);
+    assert_eq!(microsoft.model.lock().unwrap().files.len(), 1);
+    // Offline altogether, and back.
+    let nowhere = {
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", gone.local_addr().unwrap())
+    };
+    let offline = OneDrive::at(&nowhere, Bearer::new(|| Ok(Some("good".into()))), client::Options::default());
+    assert!(matches!(offline.save("trip", b"3", &[]), Err(Error::Unavailable(_))));
+    assert!(!ann.save("trip", b"3", &[]).unwrap().conflict());
+    assert_eq!(microsoft.model.lock().unwrap().files.len(), 2);
+}
+
+#[test]
+fn the_same_save_of_two_requests_at_once_is_one_file() {
+    let microsoft = Microsoft::new();
+    let (ann, again) = (microsoft.device(), microsoft.device());
+    let saved = ann.save("main", b"1", &[]).unwrap();
+    let nothing = "{\"value\":[]}";
+    // The other request has listed the folder before the file was there.
+    microsoft.says(200, nothing);
+    assert_eq!(again.save("main", b"1", &[]).unwrap(), saved);
+    assert_eq!(microsoft.model.lock().unwrap().files.len(), 1);
+    // Something else has that name: it goes, and the save is told as not made.
+    microsoft.model.lock().unwrap().files[0].bytes.pop();
+    microsoft.says(200, nothing);
+    assert_eq!(again.save("main", b"1", &[]), Err(Error::Unavailable("the service kept something else than was sent".into())));
+    assert_eq!(again.save("main", b"1", &[]).unwrap().id, saved.id);
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+    // It is gone again when its name is asked for, or the question fails.
+    for (status, code, said) in [(404, "itemNotFound", "the file was there and is gone"), (503, "serviceNotAvailable", "status 503")] {
+        microsoft.says(200, nothing);
+        microsoft.refuses(409, "nameAlreadyExists");
+        microsoft.refuses(status, code);
+        assert_eq!(again.save("main", b"1", &[]), Err(Error::Unavailable(said.into())));
+    }
+    // Another conflict is not about the name.
+    microsoft.says(200, nothing);
+    microsoft.refuses(409, "resourceModified");
+    assert_eq!(again.save("main", b"1", &[]), Err(Error::Unavailable("status 409".into())));
+}
+
+#[test]
+fn an_ended_token_is_renewed_and_an_ended_sign_in_is_told() {
+    let microsoft = Microsoft::new();
+    let ann = microsoft.device();
+    let saved = ann.save("main", b"1", &[]).unwrap();
+    // The token ends, and the sign-in gives the next one.
+    microsoft.model.lock().unwrap().token = "newer".into();
+    microsoft.asked();
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+    assert_eq!(microsoft.asked().len(), 4);
+    // The sign-in has only the old one: nothing changes, and the person has to sign in.
+    let ended = microsoft.with(Bearer::new(|| Ok(Some("good".into()))));
+    assert_eq!(ended.list(), Err(Error::NotSignedIn));
+    assert_eq!(ended.save("main", b"2", std::slice::from_ref(&saved.id)), Err(Error::NotSignedIn));
+    assert_eq!(ended.delete("main", &[saved.id]), Err(Error::NotSignedIn));
+    let nobody = microsoft.with(Bearer::new(|| Ok(None)));
+    assert_eq!(nobody.load("main"), Err(Error::NotSignedIn));
+    let offline = microsoft.with(Bearer::new(|| Err("no network".into())));
+    assert_eq!(offline.load("main"), Err(Error::Unavailable("no network".into())));
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+    let open = OneDrive::at("http://graph.example", Bearer::new(|| Ok(Some("good".into()))), client::Options::default());
+    assert_eq!(open.list(), Err(Error::Refused("the saves of a person go over https:// only".into())));
+}
+
+#[test]
+fn many_files_are_listed_to_the_end_or_not_at_all() {
+    let microsoft = Microsoft::new();
+    let ann = microsoft.device();
+    for slot in ["a", "b", "c", "d", "e"] {
+        ann.save(slot, b"1", &[]).unwrap();
+    }
+    microsoft.model.lock().unwrap().page = 2;
+    microsoft.asked();
+    assert_eq!(ann.list().unwrap().len(), 5);
+    assert_eq!(microsoft.asked().len(), 3);
+    // The second page fails.
+    let next = |link: &str| format!("{{\"@odata.nextLink\":\"{link}\",\"value\":[]}}");
+    microsoft.says(200, &next(&format!("{}/more", microsoft.address)));
+    microsoft.refuses(500, "generalException");
+    assert_eq!(ann.list(), Err(Error::Unavailable("status 500".into())));
+    // The token goes to no other address, whatever the answer says.
+    microsoft.asked();
+    let elsewhere = ["http://127.0.0.1:1/x".to_string(), format!("{}0/x", microsoft.address), format!("{}@127.0.0.1:1/x", microsoft.address), "/x".into()];
+    for link in &elsewhere {
+        microsoft.says(200, &next(link));
+        assert_eq!(ann.list(), Err(Error::Refused("an answer that is not about files".into())), "{link}");
+    }
+    assert_eq!(microsoft.asked().len(), elsewhere.len());
+    // Pages without an end.
+    for _ in 0..50 {
+        microsoft.says(200, &next(&format!("{}/more", microsoft.address)));
+    }
+    assert_eq!(ann.list(), Err(Error::Refused("more than 50 pages of files in the app's folder".into())));
+}
+
+#[test]
+fn a_download_goes_without_the_token_and_only_where_nobody_reads_along() {
+    let microsoft = Microsoft::new();
+    let ann = microsoft.device();
+    ann.save("main", b"1", &[]).unwrap();
+    let load = |status: u16, to: &str| {
+        microsoft.says_the_list();
+        microsoft.sends_to(status, "", to);
+        ann.load("main")
+    };
+    let no_sense = Err(Error::Refused("an answer that is not about files".into()));
+    for to in ["", "http://files.example/secret", "/download?secret=1", "ftp://files.example/secret"] {
+        assert_eq!(load(302, to), no_sense, "{to}");
+    }
+    // The address has ended, which says nothing of the sign-in, or leads on.
+    let here = format!("{}/download?secret=1A!s-_1", microsoft.address);
+    for status in [302, 401, 404] {
+        microsoft.says_the_list();
+        microsoft.sends_to(302, "", &here);
+        microsoft.sends_to(status, "", &here);
+        assert_eq!(ann.load("main"), Err(Error::Unavailable(format!("the download says status {status}"))));
+    }
+    // Nobody is there, and the address, which is a secret, is not told.
+    let Err(Error::Unavailable(said)) = load(302, "http://127.0.0.1:1/download?secret=1") else { panic!() };
+    assert!(!said.contains("secret"), "{said}");
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+}
+
+#[test]
+fn onedrive_says_why_it_refuses() {
+    let microsoft = Microsoft::new();
+    let ann = microsoft.device();
+    let saved = ann.save("main", b"1", &[]).unwrap();
+    let refused = |status: u16, code: &str| {
+        microsoft.refuses(status, code);
+        ann.list().unwrap_err()
+    };
+    assert_eq!(refused(507, "x"), Error::Full);
+    assert_eq!(refused(403, "quotaLimitReached"), Error::Full);
+    for code in ["activityLimitReached", "serviceNotAvailable"] {
+        assert_eq!(refused(403, code), Error::Unavailable(code.into()));
+    }
+    for status in [408, 409, 423, 429, 500, 503, 509] {
+        assert_eq!(refused(status, "x"), Error::Unavailable(format!("status {status}")));
+    }
+    assert_eq!(refused(403, "accessDenied"), Error::Refused("status 403 accessDenied".into()));
+    // Words that are none are not repeated.
+    assert_eq!(refused(400, "<b>no</b>"), Error::Refused("status 400 ".into()));
+    // The code that says it may be deeper, under either name.
+    for inner in ["innererror", "innerError"] {
+        microsoft.says(403, &format!("{{\"error\":{{\"code\":\"notAllowed\",\"{inner}\":{{\"{inner}\":{{\"code\":\"quotaLimitReached\"}}}}}}}}"));
+        assert_eq!(ann.list(), Err(Error::Full));
+    }
+
+    // Each call hears a refusal, after a list that went well.
+    microsoft.says_the_list();
+    microsoft.refuses(507, "quotaLimitReached");
+    assert_eq!(ann.save("main", b"2", &[]), Err(Error::Full));
+    microsoft.says_the_list();
+    microsoft.refuses(500, "x");
+    assert_eq!(ann.load("main"), Err(Error::Unavailable("status 500".into())));
+    microsoft.says_the_list();
+    microsoft.refuses(423, "x");
+    assert_eq!(ann.delete("main", std::slice::from_ref(&saved.id)), Err(Error::Unavailable("status 423".into())));
+
+    // Answers that are not what OneDrive sends, and an id that would lead elsewhere.
+    microsoft.says(200, "<html>");
+    assert_eq!(ann.list(), Err(Error::Refused("an answer that is not JSON".into())));
+    let good = "\"id\":\"1\",\"name\":\"x\",\"size\":1,\"createdDateTime\":\"2026-12-23T10:00:00Z\",\"file\":{}";
+    microsoft.says(200, &format!("{{\"value\":[{{{good}}}]}}"));
+    assert_eq!(ann.list(), Ok(vec![]));
+    for (from, to) in [("\"1\"", "\"../1\""), ("\"1\"", "\"\""), ("\"size\":1", "\"size\":-1"), ("2026", "x"), ("name", "nome")] {
+        microsoft.says(200, &format!("{{\"value\":[{{{}}}]}}", good.replacen(from, to, 1)));
+        assert_eq!(ann.list(), Err(Error::Refused("an answer that is not about files".into())), "{to}");
+    }
+    microsoft.says(200, "{}");
+    assert_eq!(ann.list(), Err(Error::Refused("an answer that is not about files".into())));
+    assert_eq!(bytes(&ann.load("main").unwrap()), [b"1"]);
+}
+
+#[test]
+fn a_file_that_is_gone_already_is_removed() {
+    let microsoft = Microsoft::new();
+    let ann = microsoft.device();
+    let saved = ann.save("main", b"1", &[]).unwrap();
+    microsoft.says_the_list();
+    let list = microsoft.model.lock().unwrap().says.remove(0);
+    microsoft.model.lock().unwrap().files.clear();
+    // Gone between the list and the download: the slot is read again.
+    microsoft.model.lock().unwrap().says.push(list.clone());
+    assert_eq!(ann.load("main"), Ok(vec![]));
+    microsoft.model.lock().unwrap().says.push(list);
+    assert_eq!(ann.delete("main", &[saved.id]), Ok(vec![]));
+}

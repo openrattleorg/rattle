@@ -1,0 +1,185 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The saves in the person's own OneDrive, in the folder that OneDrive has for
+//! each app (`approot`), over Microsoft Graph. See issue #1437.
+//!
+//! The access token needs the scope `SCOPE` and nothing more: with it the app
+//! reaches this folder and no other file of the person.
+
+use crate::apart::{File, Files};
+use crate::google::{is_word, milliseconds, not_sent, read_json};
+use crate::{wire, Error, MAX_BYTES};
+use client::bearer::{in_the_open, Bearer};
+use client::request::Request;
+use client::{Options, Response};
+use json::Value;
+
+/// What to ask for at the sign-in, beside what the sign-in itself needs.
+pub const SCOPE: &str = "https://graph.microsoft.com/Files.ReadWrite.AppFolder";
+
+const ADDRESS: &str = "https://graph.microsoft.com";
+const FOLDER: &str = "/v1.0/me/drive/special/approot";
+const ITEMS: &str = "/v1.0/me/drive/items";
+/// The files on a page of the list, and the most pages: more than that are refused, not left out.
+const PAGE: usize = 200;
+const MAX_PAGES: usize = 50;
+/// Enough for a page of the list and for a save.
+const MAX_ANSWER: usize = 2 * MAX_BYTES;
+
+/// The app's folder in the OneDrive of the person whose token it is.
+pub struct OneDrive {
+    address: String,
+    access: Bearer,
+    options: Options,
+}
+
+impl OneDrive {
+    /// `options.tls` has to hold the roots that Microsoft's certificates lead
+    /// to, also those of the addresses that OneDrive gives for a download.
+    pub fn new(access: Bearer, options: Options) -> OneDrive {
+        OneDrive::at(ADDRESS, access, options)
+    }
+
+    /// The same at another address, such as a stand-in in a test.
+    pub fn at(address: &str, access: Bearer, options: Options) -> OneDrive {
+        let options = Options { max_body: options.max_body.max(MAX_ANSWER), ..options };
+        OneDrive { address: address.trim_end_matches('/').to_string(), access, options }
+    }
+
+    fn request(&self, method: &str, path: &str) -> Result<Request, Error> {
+        Request::new(method, &format!("{}{path}", self.address)).map_err(|error| Error::Refused(format!("{error:?}")))
+    }
+
+    /// The answer, whatever its status.
+    fn send(&self, request: &Request) -> Result<Response, Error> {
+        self.access.send(request, &self.options).map_err(not_sent)
+    }
+
+    /// The file with this name, which another request made.
+    fn named(&self, name: &str) -> Result<File, Error> {
+        let response = self.send(&self.request("GET", &format!("{FOLDER}:/{name}"))?)?;
+        match response.status {
+            200 => read_file(&read_json(&response.body)?).ok_or_else(no_sense),
+            404 => Err(Error::Unavailable("the file was there and is gone".into())),
+            _ => Err(refused(&response)),
+        }
+    }
+
+    /// The bytes behind an address that OneDrive gave. Whoever has the address
+    /// may read them, so it goes without the token, over `https://` only, and
+    /// into no error.
+    fn download(&self, address: &str) -> Result<Vec<u8>, Error> {
+        let request = Request::new("GET", address).ok().filter(|request| !in_the_open(request.url())).ok_or_else(no_sense)?;
+        let response = client::send(&request, &self.options).map_err(|error| Error::Unavailable(format!("{error:?}")))?;
+        match response.status {
+            200 => Ok(response.body),
+            // Also a 401 or a 403: the address has ended, not the sign-in.
+            status => Err(Error::Unavailable(format!("the download says status {status}"))),
+        }
+    }
+}
+
+/// Every code of an error, from the general one to the most detailed.
+fn codes(body: &[u8]) -> Vec<String> {
+    let value = read_json(body).unwrap_or(Value::Null);
+    let mut next = value.get("error");
+    let mut codes = Vec::new();
+    while let Some(error) = next {
+        codes.extend(error.get("code").and_then(Value::as_str).filter(|code| is_word(code)).map(str::to_string));
+        next = error.get("innererror").or_else(|| error.get("innerError"));
+    }
+    codes
+}
+
+/// What an answer that is no yes says.
+fn refused(response: &Response) -> Error {
+    let codes = codes(&response.body);
+    let says = |code: &str| codes.iter().any(|said| said == code);
+    match response.status {
+        401 => Error::NotSignedIn,
+        507 => Error::Full,
+        _ if says("quotaLimitReached") => Error::Full,
+        status @ (408 | 409 | 423 | 429 | 500..) => Error::Unavailable(format!("status {status}")),
+        _ if says("activityLimitReached") || says("serviceNotAvailable") => Error::Unavailable(codes.join(" ")),
+        status => Error::Refused(format!("status {status} {}", codes.join(" "))),
+    }
+}
+
+/// The id is a part of an address: letters, digits and what OneDrive has in one.
+fn is_id(id: &str) -> bool {
+    is_word(&id.replace('!', "-"))
+}
+
+fn read_file(value: &Value) -> Option<File> {
+    let text = |name: &str| value.get(name).and_then(Value::as_str);
+    let key = text("id").filter(|id| is_id(id))?.to_string();
+    let size = wire::whole(value.get("size"))?;
+    Some(File { key, name: text("name")?.to_string(), size, made: milliseconds(text("createdDateTime")?)? })
+}
+
+fn no_sense() -> Error {
+    Error::Refused("an answer that is not about files".into())
+}
+
+impl Files for OneDrive {
+    fn files(&self) -> Result<Vec<File>, Error> {
+        let mut files = Vec::new();
+        let mut next = format!("{FOLDER}/children?$select=id,name,size,createdDateTime,file&$top={PAGE}");
+        for _ in 0..MAX_PAGES {
+            let response = self.send(&self.request("GET", &next)?)?;
+            if response.status != 200 {
+                return Err(refused(&response));
+            }
+            let value = read_json(&response.body)?;
+            for item in wire::array(value.get("value")).ok_or_else(no_sense)? {
+                // The person sees this folder and may keep folders in it, which are none of ours.
+                if item.get("file").is_some() {
+                    files.push(read_file(item).ok_or_else(no_sense)?);
+                }
+            }
+            match value.get("@odata.nextLink") {
+                None => return Ok(files),
+                // The token goes along, so the next page has to be at the same address.
+                Some(link) => {
+                    let path = link.as_str().and_then(|link| link.strip_prefix(&self.address)).filter(|path| path.starts_with('/'));
+                    next = path.ok_or_else(no_sense)?.to_string();
+                }
+            }
+        }
+        Err(Error::Refused(format!("more than {MAX_PAGES} pages of files in the app's folder")))
+    }
+
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        let response = self.send(&self.request("GET", &format!("{ITEMS}/{key}/content"))?)?;
+        match response.status {
+            302 => self.download(response.header("location").ok_or_else(no_sense)?).map(Some),
+            404 => Ok(None),
+            _ => Err(refused(&response)),
+        }
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<File, Error> {
+        let request = self
+            .request("PUT", &format!("{FOLDER}:/{name}:/content?@microsoft.graph.conflictBehavior=fail"))?
+            .header("Content-Type", "application/octet-stream")
+            .map_err(|error| Error::Refused(format!("{error:?}")))?;
+        let response = self.send(&request.body(bytes))?;
+        match response.status {
+            200 | 201 => read_file(&read_json(&response.body)?).ok_or_else(no_sense),
+            // The same save, sent by a request whose answer was lost or by another device.
+            409 if codes(&response.body).iter().any(|code| code == "nameAlreadyExists") => self.named(name),
+            _ => Err(refused(&response)),
+        }
+    }
+
+    fn remove(&self, key: &str) -> Result<(), Error> {
+        let response = self.send(&self.request("DELETE", &format!("{ITEMS}/{key}"))?)?;
+        match response.status {
+            204 | 404 => Ok(()),
+            _ => Err(refused(&response)),
+        }
+    }
+}

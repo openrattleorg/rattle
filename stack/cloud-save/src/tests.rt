@@ -6,6 +6,7 @@
 
 mod apart;
 mod drive;
+mod onedrive;
 
 use crate::{by_session, id_of, routes, wire, Error, Folder, Id, Info, Limits, Remote, Saved, Saves, Version, MAX_BYTES, MAX_VERSIONS};
 use http::router::Router;

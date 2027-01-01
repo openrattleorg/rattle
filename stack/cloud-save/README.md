@@ -1,6 +1,6 @@
 # cloud-save
 
-Saves that follow a person from one device to the next: a game's progress, an app's settings, a document. Issue: [#1434](https://github.com/openrattleorg/rattle/issues/1434). It is the shared interface that an app is written against, and two services behind it: your own server, with the people who sign in there through [`session`](../session/README.md), and the person's own Google Drive ([#1435](https://github.com/openrattleorg/rattle/issues/1435)), with no server of yours.
+Saves that follow a person from one device to the next: a game's progress, an app's settings, a document. Issue: [#1434](https://github.com/openrattleorg/rattle/issues/1434). It is the shared interface that an app is written against, and three services behind it: your own server, with the people who sign in there through [`session`](../session/README.md), and, with no server of yours, the person's own Google Drive ([#1435](https://github.com/openrattleorg/rattle/issues/1435)) or OneDrive ([#1437](https://github.com/openrattleorg/rattle/issues/1437)).
 
 On the server:
 
@@ -38,6 +38,8 @@ let saves = google::Drive::new(access, options);
 
 The sign-in is the app's: ask it for the scope `google::SCOPE` (with [`openid`](../openid/README.md), whose `renew` gives the next access token; keep the refresh token that comes with it). With that scope the app reaches its own folder and no other file of the person.
 
+The person's OneDrive takes the same, with `microsoft::SCOPE` and `microsoft::OneDrive::new(access, options)`.
+
 An app takes `&dyn Saves`, so where the saves are kept is one line of it. `Folder::of(person)` is the same interface on the server itself. A service that only keeps files needs the four calls of `apart::Files` and gets the rules below from `apart`.
 
 ## What it keeps
@@ -63,6 +65,18 @@ An app takes `&dyn Saves`, so where the saves are kept is one line of it. `Folde
 - **What Google decides.** The person can't see the files in Drive, but can delete the app's data there, and then the saves are gone. They count in the person's storage.
 - **Never run against the real Google.** The tests use a stand-in that was written from Google's pages.
 
+## In OneDrive
+
+The rules are those of Google Drive above; this is what differs.
+
+- **A name is there once.** OneDrive is told to refuse a second file with the same name. When two requests bring the same save, the second is told that it is there, and its file is taken as the answer.
+- **The person sees the folder**, in `Apps` in their OneDrive. They can rename, change and delete files there. What was changed is `Damaged`, a file with another name is not ours, and folders are left alone.
+- **Deleted means the recycle bin.** What `delete` removes and what a save replaces goes there first.
+- **A download has an address of its own.** OneDrive answers with an address that opens the file for whoever has it. It is asked at once, over `https://` only, without the token, and is in no error. `options.tls` needs the roots for that host too.
+- **The list stays at one address.** Each page names the next one, and a page at another address is refused, since the token would go there.
+- **Limits.** 50 pages of files in the folder, of 200 each when OneDrive fills them.
+- **Never run against the real OneDrive.** The tests use a stand-in that was written from Microsoft's pages.
+
 ## What it is not
 
 - **Not a merge.** A save is bytes to this crate. Only the app or the person can join two of them.
@@ -70,5 +84,5 @@ An app takes `&dyn Saves`, so where the saves are kept is one line of it. `Folde
 - **Not encrypted on the disk, and not a backup.** Whoever reads the folder reads the saves. A damaged slot needs you: put back its file from a backup, or remove it.
 - **No limit on how often.** Put [`middleware`](../middleware/README.md)'s limit in front of the routes.
 - **Not the saves of Play Games.** Google's web API only reads those, so an app without Google's Android library can't make one.
-- **No other service yet.** Apple, Microsoft and Steam are tracked in [#1436](https://github.com/openrattleorg/rattle/issues/1436), [#1437](https://github.com/openrattleorg/rattle/issues/1437) and [#1438](https://github.com/openrattleorg/rattle/issues/1438).
-- **Tested, not proved, and with no outside review.** `stack/test.sh cloud-save` runs two devices against a real server with real sessions and files, and against a stand-in for Drive on this machine. `stack/controls.py cloud-save` plants a bug in each guard and requires that its test fails.
+- **No other service yet.** Apple and Steam are tracked in [#1436](https://github.com/openrattleorg/rattle/issues/1436) and [#1438](https://github.com/openrattleorg/rattle/issues/1438).
+- **Tested, not proved, and with no outside review.** `stack/test.sh cloud-save` runs two devices against a real server with real sessions and files, and against stand-ins for Drive and OneDrive on this machine. `stack/controls.py cloud-save` plants a bug in each guard and requires that its test fails.
