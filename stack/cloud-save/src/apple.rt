@@ -1,0 +1,301 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![conditional]
+
+//! The saves of a person in their own iCloud, for a Mac app (#1436). Needs no
+//! server of yours and no sign-in in the app: the person is the one who is
+//! signed in to iCloud on the Mac.
+//!
+//! The system gives an app a folder, its container, and copies what is in it to
+//! the person's other devices. `ICloud` keeps files there by the rules of
+//! `apart`. So a save is made when it is on this Mac, also without a network, and
+//! the system sends it when it can: `uploaded` says whether it has. The other
+//! device finds a conflict once both files have arrived there, which is later
+//! than with a service that is asked over the network, and nothing is lost.
+//!
+//! The container is only open to an app that is signed with its entitlements.
+//! For any other, each call is `Refused` with a text that says so.
+
+use crate::apart::{File, Files};
+use crate::{Error, MAX_BYTES};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// The folder in the container. Only what is in `Documents` is shown to the person.
+const FOLDER: &str = "saves";
+/// The most bytes that are read of a file: a save and what `apart` puts before it.
+const MAX_FILE: u64 = MAX_BYTES as u64 + 1024;
+/// How often the folder is listed again when files go while it is listed.
+const TRIES: usize = 3;
+/// The end of a file that is still being written. When a crash leaves one, it is no save.
+const PARTIAL: &str = ".part";
+
+/// What a file or the folder is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// To read the bytes; the system fetches them first when they are not here.
+    Read,
+    /// To see names, sizes and dates, as far as they are known here.
+    Look,
+    Write,
+    Delete,
+}
+
+/// Why the system did not give access to a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trouble {
+    /// There is no such file.
+    Gone,
+    /// The person's iCloud has no room left.
+    Full,
+    /// Anything else, with a text for a log.
+    Other(String),
+}
+
+/// What the system does for `ICloud`. `Mac` is the real one; a test has its own.
+pub trait System: Send + Sync {
+    /// Whether the program's signature opens iCloud's containers to it.
+    fn entitled(&self) -> bool;
+    /// Whether somebody is signed in to iCloud and keeps documents there.
+    fn signed_in(&self) -> bool;
+    /// The folder of the container `id`, or of the first one of the program.
+    fn container(&self, id: Option<&str>) -> Option<PathBuf>;
+    /// Calls `work` once with the place to use for `path`, while nobody else
+    /// uses it. `work` was not called when this fails.
+    fn coordinate(&self, path: &Path, access: Access, work: &mut dyn FnMut(&Path)) -> Result<(), Trouble>;
+    /// Whether the file is in iCloud as it is here.
+    fn uploaded(&self, path: &Path) -> Result<bool, Trouble>;
+}
+
+/// The saves of whoever is signed in to iCloud on this Mac.
+///
+/// The container is asked for again in each call, since the person can sign out
+/// or become another one. The first time can take a while: like every `Saves`,
+/// not for the thread that draws.
+pub struct ICloud<S> {
+    system: S,
+    container: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl ICloud<Mac> {
+    /// `container` is the id of the app's container, such as
+    /// `iCloud.com.example.game`, or `None` for the first one in its entitlements.
+    pub fn new(container: Option<&str>) -> ICloud<Mac> {
+        ICloud::over(Mac, container)
+    }
+}
+
+fn unavailable(trouble: Trouble) -> Error {
+    match trouble {
+        Trouble::Full => Error::Full,
+        Trouble::Gone => Error::Unavailable("the file is gone".into()),
+        Trouble::Other(why) => Error::Unavailable(why),
+    }
+}
+
+/// A file in `folder`. The name comes from `apart` or from a list, and never leads out of the folder.
+fn place(folder: &Path, name: &str) -> Result<PathBuf, Error> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) {
+        return Err(Error::Refused("not the name of a file of ours".into()));
+    }
+    Ok(folder.join(name))
+}
+
+fn about(name: &str, found: &fs::Metadata) -> io::Result<File> {
+    let made = found.modified()?.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+    Ok(File { key: name.into(), name: name.into(), size: found.len(), made })
+}
+
+/// What is in the folder.
+#[derive(Default)]
+struct Listed {
+    files: Vec<File>,
+    /// Names of files whose bytes, size and date are only in iCloud. Until macOS 14
+    /// the system keeps `.NAME.icloud` in the place of such a file.
+    away: Vec<String>,
+    /// A file went while the folder was listed, so another may have come unseen.
+    changed: bool,
+}
+
+fn list(folder: &Path) -> io::Result<Listed> {
+    let mut listed = Listed::default();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(hidden) = name.strip_prefix('.') {
+            listed.away.extend(hidden.strip_suffix(".icloud").map(String::from));
+            continue;
+        }
+        match entry.metadata() {
+            Ok(found) if found.is_file() && !name.ends_with(PARTIAL) => listed.files.push(about(name, &found)?),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => listed.changed = true,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(listed)
+}
+
+/// Puts a whole file at `path`: written beside it, flushed and renamed.
+fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(PARTIAL);
+    let written = fs::File::create(&partial).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let done = written.and_then(|()| fs::rename(&partial, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    done
+}
+
+impl<S: System> ICloud<S> {
+    /// The same over a `System` of your own, for a test of your app.
+    pub fn over(system: S, container: Option<&str>) -> ICloud<S> {
+        ICloud { system, container: container.map(String::from) }
+    }
+
+    fn folder(&self) -> Result<PathBuf, Error> {
+        if !self.system.entitled() {
+            return Err(Error::Refused("this program is not signed with the entitlements for iCloud".into()));
+        }
+        if !self.system.signed_in() {
+            return Err(Error::NotSignedIn);
+        }
+        let container = self.system.container(self.container.as_deref()).ok_or_else(|| {
+            let id = self.container.as_deref().unwrap_or("the first one");
+            Error::Refused(format!("no iCloud container ({id}): it is not in the entitlements, or the person closed iCloud to this app"))
+        })?;
+        Ok(container.join(FOLDER))
+    }
+
+    /// Does `work` when it is this program's turn. `None` when there is no such file.
+    fn within<T>(&self, path: &Path, access: Access, work: impl Fn(&Path) -> io::Result<T>) -> Result<Option<T>, Error> {
+        let mut done = None;
+        match self.system.coordinate(path, access, &mut |path| done = Some(work(path))) {
+            Err(Trouble::Gone) => return Ok(None),
+            other => other.map_err(unavailable)?,
+        }
+        match done {
+            Some(Ok(done)) => Ok(Some(done)),
+            Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Some(Err(error)) => Err(Error::Unavailable(format!("{}: {error}", path.display()))),
+            None => Err(Error::Unavailable("the system did not give access to the file".into())),
+        }
+    }
+
+    /// Whether iCloud has every save as it is on this Mac. `Full` when the system
+    /// could not send one because the person's iCloud has no room left: the save is
+    /// on this Mac all the same, and is sent when there is room.
+    pub fn uploaded(&self) -> Result<bool, Error> {
+        let folder = self.folder()?;
+        for file in self.files()? {
+            match self.system.uploaded(&place(&folder, &file.name)?) {
+                Ok(true) | Err(Trouble::Gone) => {}
+                Ok(false) => return Ok(false),
+                Err(trouble) => return Err(unavailable(trouble)),
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl<S: System> Files for ICloud<S> {
+    fn files(&self) -> Result<Vec<File>, Error> {
+        let folder = self.folder()?;
+        for _ in 0..TRIES {
+            let Some(mut listed) = self.within(&folder, Access::Look, list)? else { return Ok(Vec::new()) };
+            for name in &listed.away {
+                let path = place(&folder, name)?;
+                let found = self.within(&path, Access::Read, |path| about(name, &fs::metadata(path)?))?;
+                listed.changed |= found.is_none();
+                listed.files.extend(found);
+            }
+            if !listed.changed {
+                return Ok(listed.files);
+            }
+        }
+        Err(Error::Unavailable("the folder keeps changing".into()))
+    }
+
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        let path = place(&self.folder()?, key)?;
+        let bytes = self.within(&path, Access::Read, |path| {
+            let mut bytes = Vec::new();
+            fs::File::open(path)?.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?;
+        if bytes.as_ref().is_some_and(|bytes| bytes.len() as u64 > MAX_FILE) { Err(Error::Damaged) } else { Ok(bytes) }
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<File, Error> {
+        let folder = self.folder()?;
+        let path = place(&folder, name)?;
+        if !folder.is_dir() {
+            self.within(&folder, Access::Write, |folder| fs::create_dir_all(folder))?;
+        }
+        let made = self.within(&path, Access::Write, |path| {
+            put(path, bytes)?;
+            about(name, &fs::metadata(path)?)
+        })?;
+        made.ok_or_else(|| unavailable(Trouble::Gone))
+    }
+
+    fn remove(&self, key: &str) -> Result<(), Error> {
+        let path = place(&self.folder()?, key)?;
+        self.within(&path, Access::Delete, |path| fs::remove_file(path)).map(|_| ())
+    }
+}
+
+/// What a number of the system's means.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn trouble(domain: &str, code: isize, text: &str) -> Trouble {
+    match (domain, code) {
+        // No such file, for a change and for reading.
+        ("NSCocoaErrorDomain", 4 | 260) => Trouble::Gone,
+        ("NSCocoaErrorDomain", 4354) => Trouble::Full,
+        _ => Trouble::Other(format!("{text} ({domain} {code})")),
+    }
+}
+
+/// iCloud on this Mac.
+#[cfg(target_os = "macos")]
+pub struct Mac;
+
+#[cfg(target_os = "macos")]
+impl System for Mac {
+    fn entitled(&self) -> bool {
+        foreign::entitlement::has("com.apple.developer.ubiquity-container-identifiers")
+    }
+
+    fn signed_in(&self) -> bool {
+        foreign::icloud::signed_in()
+    }
+
+    fn container(&self, id: Option<&str>) -> Option<PathBuf> {
+        foreign::icloud::container(id)
+    }
+
+    fn coordinate(&self, path: &Path, access: Access, work: &mut dyn FnMut(&Path)) -> Result<(), Trouble> {
+        use foreign::icloud::Access as To;
+        let access = match access {
+            Access::Read => To::Read,
+            Access::Look => To::Look,
+            Access::Write => To::Write,
+            Access::Delete => To::Delete,
+        };
+        foreign::icloud::coordinated(path, access, work).map_err(|failure| trouble(&failure.domain, failure.code, &failure.text))
+    }
+
+    fn uploaded(&self, path: &Path) -> Result<bool, Trouble> {
+        foreign::icloud::uploaded(path).map_err(|failure| trouble(&failure.domain, failure.code, &failure.text))
+    }
+}

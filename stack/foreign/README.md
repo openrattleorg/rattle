@@ -16,6 +16,8 @@ in `test.sh`, uses no other crate, and has no dependency.
 | `program` | `App`, `Window`, `Act`, `Program` and the types they are made of | What a program and its windows say to each other, on macOS, Windows and Linux. No calls |
 | `platform` (macOS only) | `badge(label)`, `declared(key)`, `media_status(media)`, `ask_media(media)` | The Dock icon's label, whether `Info.plist` has a reason, and the permission for the camera and the microphone. `ask_media` is refused without that reason |
 | `panel` (macOS only) | `show(window, panel, answer) -> Result<(), NotShown>`, `dismiss(window)` | A panel for opening or saving a file, over a window of `webview`. `answer` is called once with the paths, none if the user cancelled, or dropped by `dismiss` |
+| `entitlement` (macOS only) | `has(key) -> bool` | Whether the program's signature has an entitlement, which opens a service of Apple's to it |
+| `icloud` (macOS only) | `signed_in()`, `container(id)`, `coordinated(path, access, work)`, `uploaded(path)` | The files that a program keeps in iCloud: whether somebody is signed in, where the folder is, reading and writing in turn with the system, and whether it has sent a file. Without the entitlement there is no container |
 
 On Linux only `program` is there. The window itself is in [`foreign-gtk`](../foreign-gtk/README.md): Rattle links every
 function of a crate, so a `dlopen` here would make each program that uses `crypto` need the system's C library.
@@ -30,6 +32,7 @@ On macOS, `webview` opens the frameworks (CoreGraphics too, for a picture) with 
 `platform` also loads its frameworks when called. Every program that uses `crypto` links this crate too.
 The web view and platform functions are used by
 [`ui-desktop`](../ui-desktop/README.md), which decides what to answer.
+The same holds for `entitlement` and `icloud`, which [`cloud-save`](../cloud-save/README.md) uses.
 
 On Windows `webview` loads its window and webview libraries with `LoadLibraryExW` when needed and finds the installed
 WebView2 through the registry key that Edge's updater keeps. It then calls the library of that WebView2 itself, without
@@ -51,4 +54,8 @@ about a second screen and check nothing without one. All leave WebView2's files 
 `stack/test.sh foreign`: a window off the main thread is refused, and what it was given is dropped, and a picture of an
 impossible size is refused; the window itself is tested by `stack/ui-desktop/test.py`. Outside an app `platform` finds no
 reason and asks nothing, and leaves the Dock icon alone without a window; `stack/ui-desktop/native.py` uses it in an app.
+`icloud` reads, writes and removes files of the temporary folder through the system's own coordination: a reader waits
+until the writer is done, and a call inside another is refused. A program without the entitlement gets no container,
+and a copy of the test program, signed for this Mac alone with three entitlements that anyone may use, finds them.
+iCloud itself was never used: that needs an app of a developer account.
 On Linux the crate has no function, so its test binary has no tests. Nothing here is proved.

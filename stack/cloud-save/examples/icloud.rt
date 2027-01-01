@@ -1,0 +1,54 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![conditional]
+
+// Keeps a few notes in the person's own iCloud, from a terminal on a Mac:
+//
+//     icloud list | load SLOT | save SLOT TEXT
+//
+// cloud-save/README.md says how to build it and what its signature needs. Without that it prints what is
+// missing and ends. `answer` is all that an app does with its saves, whatever service keeps them.
+
+use cloud_save::{Error, Saves};
+
+pub fn answer(saves: &dyn Saves, asked: &[&str]) -> Result<String, Error> {
+    match asked {
+        ["list"] => {
+            let slots = saves.list()?;
+            Ok(slots.iter().map(|slot| format!("{}: {} version(s)\n", slot.name, slot.versions.len())).collect())
+        }
+        ["load", slot] => {
+            let versions = saves.load(slot)?;
+            Ok(versions.iter().map(|version| format!("{}\n", String::from_utf8_lossy(&version.bytes))).collect())
+        }
+        ["save", slot, text] => {
+            // It has seen what is there now. A real app keeps the ids of what the person looked at.
+            let seen: Vec<_> = saves.load(slot)?.into_iter().map(|version| version.info.id).collect();
+            let saved = saves.save(slot, text.as_bytes(), &seen)?;
+            Ok(if saved.conflict() { "saved, beside a version of another device\n" } else { "saved\n" }.into())
+        }
+        _ => Ok("icloud list | load SLOT | save SLOT TEXT\n".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    let icloud = cloud_save::apple::ICloud::new(None);
+    let asked: Vec<String> = std::env::args().skip(1).collect();
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    match answer(&icloud, &asked) {
+        Ok(text) => print!("{text}"),
+        Err(Error::NotSignedIn) => println!("Sign in to iCloud in System Settings, and turn iCloud Drive on."),
+        Err(error) => println!("{error}"),
+    }
+    if let Ok(uploaded) = icloud.uploaded() {
+        println!("{}", if uploaded { "iCloud has all of it." } else { "It is on this Mac, and not all in iCloud yet." });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    println!("This example needs macOS.");
+}

@@ -1,0 +1,241 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The files that a program keeps in iCloud, on macOS: where they are, reading and writing them in turn with the
+//! part of the system that sends them, and whether it has sent one.
+//!
+//! The files are ordinary ones, in a folder that the system copies to the person's other devices. Reading and
+//! writing them is for the caller, inside `coordinated`. What is in the folder, and what a failure means, is for the
+//! caller too (`cloud_save::apple`).
+//!
+//! Foundation is opened with `dlopen`, for the reason `webview` gives.
+
+use std::cell::Cell;
+use std::ffi::{CStr, OsStr, c_char, c_int, c_ulong, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+
+use crate::platform::pooled;
+use crate::webview::{Id, RTLD_LAZY, Sel, class, dlopen, sel, send, send_for_int, send_id, string, text};
+
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn send_for_bool(to: Id, sel: Sel) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn send_for_chars(to: Id, sel: Sel) -> *const c_char;
+    #[link_name = "objc_msgSend"]
+    fn send_out_id_out(to: Id, sel: Sel, value: *mut Id, key: Id, error: *mut Id) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn send_accessor(to: Id, sel: Sel, url: Id, options: usize, error: *mut Id, accessor: *const Accessor);
+    fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    static _NSConcreteStackBlock: [*const c_void; 32];
+}
+
+/// Why the system said no: its own domain and number for it, and its text for a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub domain: String,
+    pub code: isize,
+    pub text: String,
+}
+
+/// What a file or a folder is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Its bytes. The system fetches them first when they are only in iCloud.
+    Read,
+    /// Names, sizes and dates, as far as this Mac knows them. Nothing is fetched.
+    Look,
+    /// To put a file there, in place of the one that may be there.
+    Write,
+    Delete,
+}
+
+/// The block that a coordinator calls with the place to use, by the published block ABI.
+#[repr(C)]
+struct Accessor {
+    class: *const c_void,
+    flags: c_int,
+    reserved: c_int,
+    invoke: unsafe extern "C" fn(*mut Accessor, Id),
+    about: *const About,
+    /// The caller's work, a `&mut dyn FnMut(&Path)` on the stack of `coordinated`.
+    work: *mut c_void,
+    /// Where to write down that it was called, also there.
+    called: *const Cell<bool>,
+}
+
+#[repr(C)]
+struct About {
+    reserved: c_ulong,
+    size: c_ulong,
+}
+static ABOUT: About = About { reserved: 0, size: size_of::<Accessor>() as c_ulong };
+
+thread_local! {
+    /// Whether this thread is inside `coordinated`.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn foundation() -> *mut c_void {
+    const FOUNDATION: &CStr = c"/System/Library/Frameworks/Foundation.framework/Foundation";
+    // SAFETY: a C string; the callers check for null.
+    unsafe { dlopen(FOUNDATION.as_ptr(), RTLD_LAZY) }
+}
+
+fn refused(why: &str) -> Failure {
+    Failure { domain: String::new(), code: 0, text: why.into() }
+}
+
+/// # Safety
+/// `error` is null or an `NSError`.
+unsafe fn failure(error: Id) -> Failure {
+    if error.is_null() {
+        return refused("the system gave no reason");
+    }
+    // SAFETY: by the contract; each method takes nothing, and gives an `NSString` or an `NSInteger`.
+    unsafe {
+        Failure {
+            domain: text(send(error, sel(c"domain"))),
+            code: send_for_int(error, sel(c"code")),
+            text: text(send(error, sel(c"localizedDescription"))),
+        }
+    }
+}
+
+/// The path of a file `NSURL`.
+///
+/// # Safety
+/// `url` is null or an `NSURL`.
+unsafe fn path(url: Id) -> Option<PathBuf> {
+    // SAFETY: by the contract. The answer is null or a C string that lives as long as the pool, and is copied here.
+    unsafe {
+        let start = send_for_chars(url, sel(c"fileSystemRepresentation"));
+        if start.is_null() { None } else { Some(OsStr::from_bytes(CStr::from_ptr(start).to_bytes()).into()) }
+    }
+}
+
+/// The `NSURL` of a whole path, released with the current pool. Foundation must be open.
+fn url(path: &Path) -> Result<Id, Failure> {
+    let text = path.to_str().filter(|text| path.is_absolute() && !text.contains('\0'));
+    let text = text.ok_or_else(|| refused("not a whole path in UTF-8"))?;
+    // SAFETY: a class method that takes an `NSString` which is not empty.
+    let url = unsafe { send_id(class(c"NSURL"), sel(c"fileURLWithPath:"), string(text)) };
+    if url.is_null() { Err(refused("not a path")) } else { Ok(url) }
+}
+
+fn manager() -> Id {
+    // SAFETY: a class method without arguments; with Foundation not open the class is null and so is the answer.
+    unsafe { send(class(c"NSFileManager"), sel(c"defaultManager")) }
+}
+
+/// Whether somebody is signed in to iCloud on this Mac and keeps documents there. A program without an entitlement
+/// hears it too. Quick, and shows nothing.
+pub fn signed_in() -> bool {
+    if foundation().is_null() {
+        return false;
+    }
+    // SAFETY: a property that is null or an object.
+    pooled(|| unsafe { !send(manager(), sel(c"ubiquityIdentityToken")).is_null() })
+}
+
+/// The folder of the container `id`, or of the first one that the program is entitled to. `None` when the program is
+/// not entitled to it, or nobody is signed in. It can take a while, so not for the main thread.
+pub fn container(id: Option<&str>) -> Option<PathBuf> {
+    if foundation().is_null() {
+        return None;
+    }
+    // SAFETY: a method that takes an `NSString` or null and gives an `NSURL` or null.
+    pooled(|| unsafe {
+        let id = id.map_or(null_mut(), string);
+        path(send_id(manager(), sel(c"URLForUbiquityContainerIdentifier:"), id))
+    })
+}
+
+unsafe extern "C" fn access(accessor: *mut Accessor, url: Id) {
+    // SAFETY: the coordinator passes the block of `coordinated`, or a copy of it, while `coordinated` waits; so
+    // `work` and `called` are there, and nothing else uses them. The `NSURL` lives through this call.
+    unsafe {
+        if let Some(path) = path(url).filter(|_| !(*(*accessor).called).replace(true)) {
+            (*(*accessor).work.cast::<&mut dyn FnMut(&Path)>())(&path);
+        }
+    }
+}
+
+/// Calls `work` once with the place to use for `path`, when no other program that asks in this way, and no part of
+/// the system that sends or fetches it, is using it. It waits for its turn, and for `Read` until the file is here.
+/// `work` was not called when this fails. A panic in `work` ends the program, since the system's code is under it.
+///
+/// Inside `work` another call fails at once: the system would end the program.
+pub fn coordinated(at: &Path, access_for: Access, mut work: &mut dyn FnMut(&Path)) -> Result<(), Failure> {
+    if foundation().is_null() {
+        return Err(refused("Foundation could not be opened"));
+    }
+    if INSIDE.replace(true) {
+        return Err(refused("one file at a time"));
+    }
+    let done = pooled(|| {
+        let url = url(at)?;
+        let called = Cell::new(false);
+        let accessor = Accessor {
+            class: (&raw const _NSConcreteStackBlock).cast(),
+            flags: 0,
+            reserved: 0,
+            invoke: access,
+            about: &ABOUT,
+            work: (&raw mut work).cast(),
+            called: &called,
+        };
+        let (method, options) = match access_for {
+            Access::Read => (c"coordinateReadingItemAtURL:options:error:byAccessor:", 0),
+            Access::Look => (c"coordinateReadingItemAtURL:options:error:byAccessor:", 1 << 2),
+            Access::Write => (c"coordinateWritingItemAtURL:options:error:byAccessor:", 1 << 3),
+            Access::Delete => (c"coordinateWritingItemAtURL:options:error:byAccessor:", 1 << 0),
+        };
+        let mut error = null_mut();
+        // SAFETY: the coordinator is ours until the `autorelease`. Both methods have this type, wait until the block
+        // has returned and don't keep it, so what it points at outlives it. `error` is null or an `NSError` after.
+        unsafe {
+            let coordinator = send(send(class(c"NSFileCoordinator"), sel(c"alloc")), sel(c"init"));
+            send(coordinator, sel(c"autorelease"));
+            send_accessor(coordinator, sel(method), url, options, &mut error, &accessor);
+            if called.get() { Ok(()) } else { Err(failure(error)) }
+        }
+    });
+    INSIDE.set(false);
+    done
+}
+
+/// Whether the file at `path` is in iCloud as it is here. `false` for one that is not kept there. A failure is why
+/// the system could not send it: in `NSCocoaErrorDomain`, 4354 is that the person's storage is full.
+pub fn uploaded(path: &Path) -> Result<bool, Failure> {
+    let library = foundation();
+    if library.is_null() {
+        return Err(refused("Foundation could not be opened"));
+    }
+    // SAFETY: each symbol is checked, and is a constant `NSString *` that is there as long as Foundation, which is
+    // never closed. `value` is null or the object that the key promises, an `NSError` for the first and an
+    // `NSNumber` for the second; so is `error`, an `NSError`.
+    pooled(|| unsafe {
+        let url = url(path)?;
+        let ask = |key: &CStr| {
+            let key = dlsym(library, key.as_ptr()).cast::<Id>();
+            if key.is_null() {
+                return Err(refused("this macOS does not say it"));
+            }
+            let (mut value, mut error) = (null_mut(), null_mut());
+            let method = sel(c"getResourceValue:forKey:error:");
+            if send_out_id_out(url, method, &mut value, *key, &mut error) { Ok(value) } else { Err(failure(error)) }
+        };
+        let error = ask(c"NSURLUbiquitousItemUploadingErrorKey")?;
+        if !error.is_null() {
+            return Err(failure(error));
+        }
+        let uploaded = ask(c"NSURLUbiquitousItemIsUploadedKey")?;
+        Ok(!uploaded.is_null() && send_for_bool(uploaded, sel(c"boolValue")))
+    })
+}

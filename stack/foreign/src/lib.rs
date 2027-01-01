@@ -4,8 +4,9 @@
 //! Owns: `prng` (on Windows, `ProcessPrng` of `bcryptprimitives.dll`, the system's random bytes),
 //! `webview` (on macOS and Windows, windows with the system's web view), `program` (what a program and such a window say to
 //! each other, also for `foreign_gtk`, the window on Linux), `platform` (on macOS, the permission
-//! for the camera and the microphone, and the Dock icon's label) and `panel` (on macOS, the panels for
-//! choosing files). On both systems, `path` asks the OS for the path of an open file.
+//! for the camera and the microphone, and the Dock icon's label), `panel` (on macOS, the panels for
+//! choosing files), `entitlement` (on macOS, what the program's signature opens to it) and `icloud` (on macOS,
+//! the files that a program keeps in iCloud). On both systems, `path` asks the OS for the path of an open file.
 //! On Windows, `browser` opens links and `loopback` binds exclusive TCP listeners.
 //! Never absorbs: any logic. A module here is one declaration, one `unsafe` block with its `SAFETY`
 //! comment, and a safe function that says what it does and does not promise; what to do with the
@@ -22,6 +23,10 @@ pub mod path;
 pub mod browser;
 #[cfg(windows)]
 pub mod loopback;
+#[cfg(target_os = "macos")]
+pub mod entitlement;
+#[cfg(target_os = "macos")]
+pub mod icloud;
 #[cfg(windows)]
 pub mod prng;
 #[cfg(target_os = "macos")]

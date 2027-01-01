@@ -5,6 +5,7 @@
 //! server and the real client.
 
 mod apart;
+mod apple;
 mod drive;
 mod onedrive;
 

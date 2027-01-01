@@ -1,0 +1,75 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Whether the running program was signed with an entitlement: the lines in a program's signature that open a
+//! service of Apple's to it. Without its line a service gives nothing or a general error, so a program that
+//! asks here first can say what is really missing.
+//!
+//! The frameworks are opened with `dlopen`, for the reason `webview` gives.
+
+use std::ffi::{CStr, c_void};
+use std::mem::transmute;
+use std::ptr::{null, null_mut};
+
+use crate::platform::pooled;
+use crate::webview::{Id, RTLD_LAZY, Sel, class, dlopen, sel, string};
+
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    fn send_id_for_bool(to: Id, sel: Sel, a: Id) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn send_for_bool(to: Id, sel: Sel) -> bool;
+    fn dlsym(library: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
+}
+
+type FromSelf = unsafe extern "C" fn(*const c_void) -> Id;
+type CopyValue = unsafe extern "C" fn(Id, Id, *mut Id) -> Id;
+type Release = unsafe extern "C" fn(Id);
+
+/// The function `name` of the framework at `path`, or `None` when there is none.
+fn found(path: &CStr, name: &CStr) -> Option<*mut c_void> {
+    // SAFETY: both are C strings, and each answer is checked. A framework is never closed.
+    let function = unsafe {
+        let library = dlopen(path.as_ptr(), RTLD_LAZY);
+        if library.is_null() { null_mut() } else { dlsym(library, name.as_ptr()) }
+    };
+    if function.is_null() { None } else { Some(function) }
+}
+
+/// Whether the program's signature has `key` with a value other than `false`. A program without a signature, or
+/// with one that names no developer, has none of Apple's services.
+pub fn has(key: &str) -> bool {
+    const FOUNDATION: &CStr = c"/System/Library/Frameworks/Foundation.framework/Foundation";
+    const CORE: &CStr = c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    const SECURITY: &CStr = c"/System/Library/Frameworks/Security.framework/Security";
+    let from_self = found(SECURITY, c"SecTaskCreateFromSelf");
+    let copy_value = found(SECURITY, c"SecTaskCopyValueForEntitlement");
+    let release = found(CORE, c"CFRelease");
+    let (Some(from_self), Some(copy_value), Some(release)) = (from_self, copy_value, release) else { return false };
+    // SAFETY: each function has the type that its header gives. An `NSString` is a `CFStringRef`, and Foundation,
+    // which has its class, is there. The task and the value are null or ours to release, once and after their last
+    // use. A value is a number, a string or a list, all of them Objective-C objects; only a number is asked for
+    // its `boolValue`.
+    pooled(|| unsafe {
+        if dlopen(FOUNDATION.as_ptr(), RTLD_LAZY).is_null() {
+            return false;
+        }
+        let release = transmute::<*mut c_void, Release>(release);
+        let task = transmute::<*mut c_void, FromSelf>(from_self)(null());
+        if task.is_null() {
+            return false;
+        }
+        let value = transmute::<*mut c_void, CopyValue>(copy_value)(task, string(key), null_mut());
+        release(task);
+        if value.is_null() {
+            return false;
+        }
+        let number = send_id_for_bool(value, sel(c"isKindOfClass:"), class(c"NSNumber"));
+        let has = !number || send_for_bool(value, sel(c"boolValue"));
+        release(value);
+        has
+    })
+}

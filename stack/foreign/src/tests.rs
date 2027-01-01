@@ -1,5 +1,5 @@
 //! Tests of `foreign`. Each module is for one system, so its tests run only there: `prng` and the second `webview` on
-//! Windows (once Rattle builds for it), the first `webview` and `platform` on macOS. On any other system the crate is
+//! Windows (once Rattle builds for it), the first `webview`, `platform` and `icloud` on macOS. On any other system the crate is
 //! empty.
 
 #[cfg(target_os = "macos")]
@@ -106,6 +106,141 @@ mod platform {
     #[test]
     fn the_dock_icon_is_left_alone_without_a_window() {
         assert_eq!(badge("3"), None);
+    }
+}
+
+/// The system's own calls on this program and on files in the temporary folder. The program names no developer, so
+/// iCloud itself is closed to it.
+#[cfg(target_os = "macos")]
+mod icloud {
+    use crate::entitlement::has;
+    use crate::icloud::{Access, container, coordinated, signed_in, uploaded};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    use std::{env, fs, thread};
+
+    /// A folder for one test, by its whole name, without a link on the way.
+    struct Place(PathBuf);
+
+    impl Place {
+        fn new(name: &str) -> Place {
+            let path = env::temp_dir().canonicalize().unwrap().join(format!("foreign-{}-{name}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Place(path)
+        }
+    }
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Keys that any program may have. macOS ends one whose signature has another key and no developer's leave for it.
+    const YES: &str = "com.apple.security.cs.allow-jit";
+    const NO: &str = "com.apple.security.cs.disable-library-validation";
+    const LIST: &str = "com.apple.security.cs.allow-unsigned-executable-memory";
+
+    #[test]
+    fn a_program_has_the_entitlements_of_its_signature() {
+        const AGAIN: &str = "FOREIGN_TESTS_SIGNED";
+        if env::var_os(AGAIN).is_some() {
+            assert_eq!([YES, NO, LIST, "com.apple.security.cs.other"].map(has), [true, false, true, false]);
+            return;
+        }
+        assert_eq!([YES, "com.apple.developer.icloud-services"].map(has), [false, false]);
+
+        // The same test in a copy of this program with a signature that has them.
+        let place = Place::new("signed");
+        let (copy, list) = (place.0.join("copy"), place.0.join("list.plist"));
+        fs::copy(env::current_exe().unwrap(), &copy).unwrap();
+        let text = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>{YES}</key><true/>\
+             <key>{NO}</key><false/><key>{LIST}</key><array><string>x</string></array></dict></plist>"
+        );
+        fs::write(&list, text).unwrap();
+        let signed = Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "--entitlements"]).arg(&list).arg(&copy).output();
+        let signed = signed.unwrap();
+        assert!(signed.status.success(), "{signed:?}");
+        let test = "tests::icloud::a_program_has_the_entitlements_of_its_signature";
+        let ran = Command::new(&copy).args(["--exact", test]).env(AGAIN, "1").output().unwrap();
+        assert!(ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("1 passed"), "{ran:?}");
+    }
+
+    #[test]
+    fn without_an_entitlement_there_is_no_container_whoever_is_signed_in() {
+        assert_eq!(signed_in(), signed_in()); // either: it is about this Mac
+        assert_eq!([None, Some("iCloud.org.openrattle.none"), Some("")].map(container), [None, None, None]);
+    }
+
+    #[test]
+    fn a_file_is_read_written_and_removed_at_the_place_that_the_system_gives() {
+        let place = Place::new("files");
+        let file = place.0.join("a b\u{e9}.save");
+        let mut calls = 0;
+        coordinated(&file, Access::Write, &mut |path| {
+            calls += 1;
+            fs::write(path, b"one").unwrap();
+        }).unwrap();
+        assert_eq!((calls, fs::read(&file).unwrap()), (1, b"one".to_vec()));
+        let mut found = Vec::new();
+        coordinated(&file, Access::Read, &mut |path| found = fs::read(path).unwrap()).unwrap();
+        assert_eq!(found, b"one");
+        let mut names = 0;
+        coordinated(&place.0, Access::Look, &mut |path| names = fs::read_dir(path).unwrap().count()).unwrap();
+        assert_eq!(names, 1);
+        assert_eq!(uploaded(&file), Ok(false)); // it isn't kept in iCloud
+        coordinated(&file, Access::Delete, &mut |path| fs::remove_file(path).unwrap()).unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_path_that_is_not_whole_is_refused() {
+        for path in ["a.save", "", "/a\0b"] {
+            let mut called = false;
+            let refused = coordinated(Path::new(path), Access::Read, &mut |_| called = true).unwrap_err();
+            assert_eq!((refused.domain.as_str(), refused.code, called), ("", 0, false), "{path:?}");
+            assert_eq!(refused.text, "not a whole path in UTF-8", "{path:?}");
+            assert!(uploaded(Path::new(path)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_call_inside_another_is_refused_and_the_next_one_is_not() {
+        let place = Place::new("inside");
+        let (file, other) = (place.0.join("a.save"), place.0.join("b.save"));
+        let (mut inner, mut called) = (None, false);
+        coordinated(&file, Access::Write, &mut |_| {
+            inner = Some(coordinated(&other, Access::Read, &mut |_| called = true));
+        }).unwrap();
+        assert!(!called);
+        assert_eq!(inner.unwrap().unwrap_err().text, "one file at a time");
+        coordinated(&file, Access::Write, &mut |_| ()).unwrap();
+    }
+
+    #[test]
+    fn a_reader_waits_until_the_writer_is_done() {
+        let place = Place::new("turn");
+        let file = place.0.join("a.save");
+        let (began, writing) = channel();
+        let writer = thread::spawn({
+            let file = file.clone();
+            move || {
+                coordinated(&file, Access::Write, &mut |path| {
+                    fs::write(path, b"half").unwrap();
+                    began.send(()).unwrap();
+                    thread::sleep(Duration::from_millis(300));
+                    fs::write(path, b"whole").unwrap();
+                })
+            }
+        });
+        writing.recv().unwrap();
+        let mut found = Vec::new();
+        coordinated(&file, Access::Read, &mut |path| found = fs::read(path).unwrap()).unwrap();
+        assert_eq!(found, b"whole");
+        writer.join().unwrap().unwrap();
     }
 }
 
