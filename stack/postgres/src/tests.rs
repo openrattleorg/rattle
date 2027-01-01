@@ -2536,3 +2536,106 @@ mod cancel;
 // ---- transactions that run again ----
 
 mod retry_tests;
+
+#[test]
+fn vectors_check_dimensions_and_keep_finite_f32_values() {
+    use crate::{FromText, ToParam, Vector};
+
+    let vector = Vector::new(3, vec![1.0, -0.5, 2.25]).unwrap();
+    assert_eq!(vector.dimension(), 3);
+    assert_eq!(vector.as_slice(), &[1.0, -0.5, 2.25]);
+    assert_eq!(vector.to_param().as_deref(), Some("[1,-0.5,2.25]"));
+    assert_eq!(Vector::from_text("\t[ 1e0, -0.50, 2.25 ]\n").unwrap(), vector);
+
+    // Check bit-for-bit round trips, including the smallest subnormal and -0.
+    let values = [f32::MAX, f32::MIN, f32::from_bits(1), -0.0, 0.1];
+    let vector = Vector::new(5, values.to_vec()).unwrap();
+    let text = vector.to_param().unwrap();
+    let from_text = Vector::from_text(&text).unwrap();
+    for (&actual, &expected) in from_text.as_slice().iter().zip(values.iter()) {
+        assert_eq!(actual.to_bits(), expected.to_bits(), "{text}");
+    }
+
+    assert!(matches!(Vector::new(2, vec![1.0]), Err(Error::BadValue("vector has the wrong dimension"))));
+    assert!(Vector::new(0, vec![]).is_err());
+    let largest = Vector::new(16_000, vec![0.0; 16_000]).unwrap();
+    assert_eq!(Vector::from_text(&largest.to_param().unwrap()).unwrap().dimension(), 16_000);
+    assert!(Vector::new(16_001, vec![0.0; 16_001]).is_err());
+    let mut too_many = "[".to_string();
+    for _ in 0..16_000 { too_many.push_str("0,"); }
+    too_many.push_str("0]");
+    assert!(Vector::from_text(&too_many).is_err());
+
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(Vector::new(1, vec![value]).is_err());
+    }
+    for text in ["", "[]", "1,2", "[1,]", "[,1]", "[1,,2]", "[1 2]", "[[1]]", "[1] tail",
+                 "[NaN]", "[inf]", "[-Infinity]", "[1e39]", "[1e-9999]", "[1\0]", "[é]"] {
+        assert!(matches!(Vector::from_text(text), Err(Error::BadValue(_))), "{text:?}");
+    }
+}
+
+#[test]
+fn vector_rows_use_text_without_a_fixed_oid() {
+    use crate::{Row, Vector};
+
+    // The extension's OID is allocated per database, not fixed like int4's.
+    let row = Row::with_meta(
+        vec![Some(b"[1,0.25]".to_vec()), None, Some(b"[1,]".to_vec()), Some(vec![0xff]), Some(b"[1,2]".to_vec())],
+        vec![Format::Text, Format::Text, Format::Text, Format::Text, Format::Binary],
+        vec![30101, 30101, 30101, 30101, 30101],
+    );
+    assert_eq!(row.get_vector(0).unwrap(), Some(Vector::new(2, vec![1.0, 0.25]).unwrap()));
+    assert_eq!(row.get_vector(1).unwrap(), None);
+    assert!(matches!(row.get_vector(2), Err(Error::BadValue(_))));
+    assert_eq!(row.get_vector(3), Err(Error::BadValue("not UTF-8 text")));
+    assert_eq!(row.get_vector(4), Err(Error::BadValue("a binary vector is not supported")));
+    assert_eq!(row.get_vector(5), Err(Error::NoColumn(5)));
+}
+
+#[test]
+fn vector_nearest_queries_bind_values_and_read_scripted_answers() {
+    use crate::{ToParam, Vector, VectorDistance};
+
+    // With target [1,0] the three candidates are [2,0], [4,3], [1,0.25].
+    // Their L2 distances are 1, sqrt(18), 0.25; negative products -2, -4, -1;
+    // cosine distances 0, 1/5, and 1 - 4/sqrt(17). Script each top-two answer.
+    let cases = [
+        (VectorDistance::Euclidean, "<->", [("3", "[1,0.25]"), ("1", "[2,0]")]),
+        (VectorDistance::NegativeInnerProduct, "<#>", [("2", "[4,3]"), ("1", "[2,0]")]),
+        (VectorDistance::Cosine, "<=>", [("1", "[2,0]"), ("3", "[1,0.25]")]),
+    ];
+    let target = Vector::new(2, vec![1.0, 0.0]).unwrap();
+    let limit = 2i64;
+    let params: [&dyn ToParam; 2] = [&target, &limit];
+    let values: Vec<Option<String>> = params.iter().map(|value| value.to_param()).collect();
+    for (distance, expected_operator, answer) in cases {
+        let sql = format!("SELECT id, embedding FROM items ORDER BY embedding {} $1::vector LIMIT $2::bigint", distance.operator());
+        let frames = split_frames(&frontend::query(&sql, &values).unwrap());
+        let expected_sql = format!("\0SELECT id, embedding FROM items ORDER BY embedding {expected_operator} $1::vector LIMIT $2::bigint\0\0\0");
+        assert_eq!(frames[0], (b'P', expected_sql.as_bytes().to_vec()));
+        assert_eq!(frames[1], (b'B', b"\0\0\0\0\0\x02\0\0\0\x05[1,0]\0\0\0\x012\0\0".to_vec()));
+
+        let mut bytes = frame(b'1', &[]);
+        bytes.extend(frame(b'2', &[]));
+        bytes.extend(row_description(&[("id", 23), ("embedding", 30101)]));
+        for (id, embedding) in answer {
+            bytes.extend(data_row(&[Some(id.as_bytes()), Some(embedding.as_bytes())]));
+        }
+        bytes.extend(frame(b'C', b"SELECT 2\0"));
+        bytes.extend(ready(b'I'));
+        let mut exchange = Exchange::new(Limits { max_rows: 3, max_bytes: 4096 });
+        let outcome = feed(&mut exchange, decode_all(&bytes).unwrap()).unwrap();
+        let Outcome::Done(Ok(rows), TxStatus::Idle) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(rows.len(), 2);
+        for (row, (id, embedding)) in rows.iter().zip(answer.iter()) {
+            assert_eq!(row.get_i32(0).unwrap(), Some(id.parse::<i32>().unwrap()));
+            let expected = match *id {
+                "1" => [2.0, 0.0],
+                "2" => [4.0, 3.0],
+                _ => [1.0, 0.25],
+            };
+            assert_eq!(row.get_vector(1).unwrap().unwrap().as_slice(), &expected, "{embedding}");
+        }
+    }
+}

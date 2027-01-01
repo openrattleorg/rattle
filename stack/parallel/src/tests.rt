@@ -116,3 +116,91 @@ fn a_panicking_filter_worker_does_not_return_a_result() {
     });
     assert_eq!(kept.len(), 2);
 }
+
+#[test]
+fn sort_matches_serial_for_several_chunk_and_worker_counts() {
+    let input: Vec<u32> = (0..37).map(|i| (13 * i) % 29).collect();
+    let mut expected = input.clone();
+    expected.sort();
+    for (workers, size) in [(1, 1), (2, 1), (2, 2), (3, 5), (9, 8), (2, usize::MAX)] {
+        assert_eq!(Parallel::new(workers, size).unwrap().sort(&input), expected);
+    }
+    assert_eq!(input, (0..37).map(|i| (13 * i) % 29).collect::<Vec<_>>());
+}
+
+#[test]
+fn sort_by_keeps_equal_items_in_input_order() {
+    let input = [
+        (2, "a".to_string()), (1, "b".to_string()), (2, "c".to_string()),
+        (2, "d".to_string()), (1, "e".to_string()), (2, "f".to_string()),
+        (1, "g".to_string()),
+    ];
+    let mut expected = input.to_vec();
+    expected.sort_by(|a, b| b.0.cmp(&a.0));
+    let sorted = Parallel::new(3, 3).unwrap().sort_by(&input, |a, b| b.0.cmp(&a.0));
+    assert_eq!(sorted, expected);
+    assert_eq!(
+        sorted.iter().map(|item| item.1.as_str()).collect::<Vec<_>>(),
+        ["a", "c", "d", "f", "b", "e", "g"],
+    );
+}
+
+#[test]
+fn empty_and_singleton_sort_do_not_compare() {
+    let plan = Parallel::new(4, 1).unwrap();
+    let empty: Vec<u32> = plan.sort_by(&[], |_, _| panic!("compared an empty slice"));
+    assert!(empty.is_empty());
+    assert_eq!(plan.sort_by(&[7], |_, _| panic!("compared a singleton")), [7]);
+}
+
+#[test]
+fn sort_compares_on_workers_then_merges_on_the_caller() {
+    let input = [4, 1, 3, 2];
+    let caller = thread::current().id();
+    let worker_compared = Mutex::new(false);
+    let caller_compared = Mutex::new(false);
+    let sorted = Parallel::new(2, 2).unwrap().sort_by(&input, |a, b| {
+        if thread::current().id() == caller {
+            *caller_compared.lock().unwrap() = true;
+        } else {
+            *worker_compared.lock().unwrap() = true;
+        }
+        a.cmp(b)
+    });
+    assert_eq!(sorted, [1, 2, 3, 4]);
+    assert!(*worker_compared.lock().unwrap());
+    assert!(*caller_compared.lock().unwrap());
+
+    assert_eq!(Parallel::new(1, 1).unwrap().sort_by(&input, |a, b| {
+        assert_eq!(thread::current().id(), caller);
+        a.cmp(b)
+    }), [1, 2, 3, 4]);
+}
+
+#[test]
+#[should_panic(expected = "parallel sort comparison panicked")]
+fn a_panicking_sort_worker_does_not_return_a_result() {
+    let caller = thread::current().id();
+    let sorted = Parallel::new(2, 2).unwrap().sort_by(&[4, 3, 2, 1], |a, b| {
+        if *a == 2 || *b == 2 {
+            assert_ne!(thread::current().id(), caller);
+            panic!("parallel sort comparison panicked");
+        }
+        a.cmp(b)
+    });
+    assert_eq!(sorted.len(), 4);
+}
+
+#[test]
+#[should_panic(expected = "parallel merge comparison panicked")]
+fn a_panicking_sort_merge_does_not_return_a_result() {
+    let caller = thread::current().id();
+    let sorted = Parallel::new(2, 2).unwrap().sort_by(&[3, 1, 4, 2], |a, b| {
+        if a % 2 != b % 2 {
+            assert_eq!(thread::current().id(), caller);
+            panic!("parallel merge comparison panicked");
+        }
+        a.cmp(b)
+    });
+    assert_eq!(sorted.len(), 4);
+}

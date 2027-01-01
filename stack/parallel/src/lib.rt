@@ -5,6 +5,7 @@
 
 //! Ordered parallel operations on a borrowed slice.
 
+use std::cmp::Ordering;
 use std::lang::rust::native::sync::Mutex;
 use std::ops::Range;
 use std::thread;
@@ -35,8 +36,44 @@ impl Parallel {
         self.collect(items, &|chunk: &[T]| chunk.iter().filter(|item: &&T| keep(*item)).cloned().collect())
     }
 
+    /// Return a stably sorted copy, leaving the input slice unchanged.
+    pub fn sort<T: Clone + Ord + Send + Sync>(&self, items: &[T]) -> Vec<T> {
+        self.sort_by(items, |left, right| left.cmp(right))
+    }
+
+    /// Return a sorted copy using a total ordering. Equal items keep their input order.
+    /// Comparisons within chunks may overlap; the caller merges the sorted chunks.
+    pub fn sort_by<T, F>(&self, items: &[T], compare: F) -> Vec<T>
+    where
+        T: Clone + Send + Sync,
+        F: Fn(&T, &T) -> Ordering + Sync,
+    {
+        self.collect_with(items, &|chunk: &[T]| {
+            let mut sorted = chunk.to_vec();
+            sorted.sort_by(&compare);
+            sorted
+        }, |parts| merge_parts(parts, &compare))
+    }
+
     /// Run `work` on the chunks and collect its results in slice order.
     fn collect<T: Sync, U: Send, F: Fn(&[T]) -> Vec<U> + Sync>(&self, items: &[T], work: &F) -> Vec<U> {
+        self.collect_with(items, work, |ordered| {
+            let mut output = Vec::new();
+            for part in ordered {
+                output.extend(part);
+            }
+            output
+        })
+    }
+
+    /// Combine the worker results in slice order. The single-worker case needs no join.
+    fn collect_with<T, U, F, G>(&self, items: &[T], work: &F, combine: G) -> Vec<U>
+    where
+        T: Sync,
+        U: Send,
+        F: Fn(&[T]) -> Vec<U> + Sync,
+        G: FnOnce(Vec<Vec<U>>) -> Vec<U>,
+    {
         let count = items.len().div_ceil(self.chunk_size);
         if count == 0 {
             return Vec::new();
@@ -55,7 +92,7 @@ impl Parallel {
             Mutex::new(start..end)
         }).collect();
         let chunk_size = self.chunk_size;
-        thread::scope(|scope| {
+        let ordered = thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             let queues = &queues;
             for worker in 0..workers {
@@ -76,13 +113,45 @@ impl Parallel {
                     ordered[index] = Some(part);
                 }
             }
-            let mut output = Vec::new();
-            for part in ordered {
-                output.extend(part.expect("each chunk was taken once"));
-            }
-            output
-        })
+            ordered.into_iter().map(|part| part.expect("each chunk was taken once")).collect()
+        });
+        combine(ordered)
     }
+}
+
+/// Merge adjacent runs in rounds so each item moves at most once per round.
+fn merge_parts<T, F: Fn(&T, &T) -> Ordering>(mut parts: Vec<Vec<T>>, compare: &F) -> Vec<T> {
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+        let mut pairs = parts.into_iter();
+        while let Some(left) = pairs.next() {
+            if let Some(right) = pairs.next() {
+                next.push(merge_sorted(left, right, compare));
+            } else {
+                next.push(left);
+            }
+        }
+        parts = next;
+    }
+    parts.pop().unwrap_or_default()
+}
+
+/// Move two sorted runs into one, keeping the left run first on equal keys.
+fn merge_sorted<T, F: Fn(&T, &T) -> Ordering>(left: Vec<T>, right: Vec<T>, compare: &F) -> Vec<T> {
+    let mut output = Vec::with_capacity(left.len() + right.len());
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        // Equal keys in the left run came from earlier in the input.
+        if compare(a, b) == Ordering::Greater {
+            output.push(right.next().unwrap());
+        } else {
+            output.push(left.next().unwrap());
+        }
+    }
+    output.extend(left);
+    output.extend(right);
+    output
 }
 
 /// Take the next index from this worker's range, or the last from a peer's range.

@@ -12,6 +12,10 @@ pub const fn valid_numbers(numbers: &[u32]) -> bool {
         if number == 0 || number > MAX_FIELD {
             return false;
         }
+        // proto3 keeps these for its implementations, and protoc refuses them. On the wire they are fields like any.
+        if number >= 19_000 && number <= 19_999 {
+            return false;
+        }
         let mut before = 0;
         while before < i {
             if numbers[before] == number {
@@ -42,7 +46,7 @@ macro_rules! message {
     ) => {
         const _: () = assert!(
             $crate::valid_numbers(&[$($number,)* $($($case_number,)*)*]),
-            "field numbers must be unique and in 1..=536870911"
+            "field numbers must be unique, in 1..=536870911 and outside 19000..=19999"
         );
 
         $(#[$attr])*
@@ -68,12 +72,12 @@ macro_rules! message {
             }
 
             /// Decode with the default limits.
-            pub fn decode(bytes: &[u8]) -> Result<Self, $crate::Error> {
+            pub fn decode(bytes: &[u8]) -> ::std::result::Result<Self, $crate::Error> {
                 Self::decode_with(bytes, &$crate::Limits::default())
             }
 
             /// Decode with limits shared by the entire message.
-            pub fn decode_with(bytes: &[u8], limits: &$crate::Limits) -> Result<Self, $crate::Error> {
+            pub fn decode_with(bytes: &[u8], limits: &$crate::Limits) -> ::std::result::Result<Self, $crate::Error> {
                 let mut input = $crate::wire::Reader::new(bytes);
                 let mut budget = $crate::wire::Budget::new(limits);
                 let mut value = Self::default();
@@ -107,23 +111,22 @@ macro_rules! message {
                 tag: $crate::wire::Tag,
                 input: &mut $crate::wire::Reader<'_>,
                 budget: &mut $crate::wire::Budget,
-            ) -> Result<bool, $crate::Error> {
+            ) -> ::std::result::Result<bool, $crate::Error> {
                 match tag.number {
                     $($number => $crate::message!(@read &mut self.$field, tag, input, budget;
                         $kind $($inner)? $(($key, $value))?),)*
                     $($($case_number => {
-                        type Coding = $crate::field::kinds::$case_kind;
-                        if !$crate::field::accepts::<Coding, $case_ty>(tag) {
+                        if !$crate::field::accepts::<$crate::field::kinds::$case_kind, $case_ty>(tag) {
                             return Ok(false);
                         }
                         budget.item(tag.offset)?;
                         if let Some($choice::$case(value)) = &mut self.$one {
-                            <Coding as $crate::field::Codec<$case_ty>>::merge(
+                            <$crate::field::kinds::$case_kind as $crate::field::Codec<$case_ty>>::merge(
                                 value, input, budget, tag.offset,
                             )?;
                         } else {
                             let mut value = <$case_ty>::default();
-                            <Coding as $crate::field::Codec<$case_ty>>::merge(
+                            <$crate::field::kinds::$case_kind as $crate::field::Codec<$case_ty>>::merge(
                                 &mut value, input, budget, tag.offset,
                             )?;
                             self.$one = Some($choice::$case(value));

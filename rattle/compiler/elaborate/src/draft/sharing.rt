@@ -387,6 +387,9 @@ impl Sharing {
         }
     }
 
+    /// Writes one shared tail, once at the end of its scope: clears its block, releases its
+    /// chain up to the next shared tail, then jumps to its target (or the detour) when it has
+    /// one, and returns the kept variable otherwise. Does nothing when the draft has no such tail.
     fn write_shared(&mut self, out: &mut Rewrite<'_>, span: Span, id: TailId)
         ensures { out.new ≡ out.old }
     {
@@ -402,6 +405,8 @@ impl Sharing {
         }
     }
 
+    /// Pops the innermost open statement and writes its `Op::Close`, with `NO_TARGET` for a
+    /// scope and its level in `around` for anything else. `None` when nothing is open.
     fn close(&mut self, out: &mut Rewrite<'_>, span: Span) -> Option<Role>
         ensures { out.new ≡ out.old }
     {
@@ -416,6 +421,9 @@ impl Sharing {
 
     // Open statements
 
+    /// Pushes an open statement of `role`, recording its place in `drafted` for the draft's own
+    /// statements. Scopes, choices and cancels do not count as exit targets; other statements
+    /// add one to the target count.
     fn enter(&mut self, role: Role) {
         let mut targets = self.targets();
         if let Role::Drafted(_) = role {
@@ -434,6 +442,9 @@ impl Sharing {
         });
     }
 
+    /// Pops the innermost open statement and restores reachability: a loop leaves the code
+    /// after it unreachable, a cancel makes it reachable, and anything else keeps what was
+    /// reachable, or was left by an earlier arm or an exit. `None` when nothing is open.
     fn end(&mut self) -> Option<Role> {
         let it = self.around.pop()?;
         if let Role::Drafted(_) = it.role {
@@ -456,6 +467,8 @@ impl Sharing {
         it.targets
     }
 
+    /// How many exit targets are open, up to and including the innermost open statement.
+    /// Zero when nothing is open.
     fn targets(&self) -> u32 {
         match self.around.last() {
             Some(it) => it.targets,
@@ -463,11 +476,15 @@ impl Sharing {
         }
     }
 
+    /// The next shared tail to open, which is the last one in `shared`, when its scope is
+    /// `scope`. `None` when there is none, or when the next one belongs to another scope.
     fn next_shared_in(&self, scope: ScopeId) -> Option<TailId> {
         let (its_scope, id) = *self.shared.last()?;
         if its_scope == scope { Some(id) } else { None }
     }
 
+    /// Records, for tail `id`, the block it is written after while that block is open, or
+    /// `None` when it is no longer inside one. Does nothing for an unknown `id`.
     fn set_block(&mut self, id: TailId, block: Option<usize>) {
         if let Some(it) = self.usages.get_mut(id) {
             it.block = block;
@@ -487,6 +504,8 @@ fn first_result(draft: &Draft) -> Option<(Span, Ty)>
     None
 }
 
+/// The type of a `Value`: its place's type for `Copy` and `Move`, and the constant's own type
+/// for a `Constant`.
 fn type_of(draft: &Draft, value: Value) -> Ty
     requires { HasValue draft.now value × (value_terms value ≤ draft.now.terms) }
     ensures { ty_end result ≤ draft.now.terms }

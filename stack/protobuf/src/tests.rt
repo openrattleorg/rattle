@@ -402,6 +402,42 @@ fn schema_numbers_must_be_unique_and_in_range() {
     assert!(!valid_numbers(&[0]));
     assert!(!valid_numbers(&[536870912]));
     assert!(!valid_numbers(&[1, 2, 1]));
+    assert!(valid_numbers(&[18_999, 20_000]));
+    assert!(!valid_numbers(&[19_000]));
+    assert!(!valid_numbers(&[1, 19_999]));
+}
+
+/// Messages in a module that gives the macro's own words another meaning.
+mod borrowed_names {
+    use std::io::Result;
+
+    crate::message! {
+        pub struct Coding {
+            1 => x: u32 as uint32,
+        }
+    }
+
+    crate::message! {
+        pub struct Holder {
+            2 => tail: Option<Coding> as message,
+            oneof item: Option<Item> {
+                1 => One(Coding) as message,
+            },
+        }
+    }
+
+    pub fn first(bytes: &[u8]) -> Result<u32> {
+        match Holder::decode(bytes) {
+            Ok(Holder { item: Some(Item::One(part)), .. }) => Ok(part.x),
+            _ => Err(std::io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+#[test]
+fn a_module_may_use_the_names_result_and_coding_for_itself() {
+    assert_eq!(borrowed_names::first(&[0x0a, 2, 0x08, 7]).unwrap(), 7);
+    assert!(borrowed_names::first(&[0x0a, 2, 0x08]).is_err());
 }
 
 fn refused(bytes: &[u8], kind: ErrorKind, offset: usize) {

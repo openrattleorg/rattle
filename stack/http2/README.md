@@ -1,6 +1,6 @@
 # http2
 
-HTTP/2 for the Rattle back end, so far HPACK header compression (RFC 7541) the binary frames, stream states with flow control, and one server connection driven from bytes to events (RFC 9113). Issue: [#272](https://github.com/openrattleorg/rattle/issues/272).
+HTTP/2 for the Rattle back end, so far HPACK header compression (RFC 7541) the binary frames, stream states with flow control, and both sides of one connection, driven from bytes to events (RFC 9113). Issue: [#272](https://github.com/openrattleorg/rattle/issues/272).
 
 All code here is pure (no sockets, no clocks, no threads, no `unsafe`, standard library only) so it can be verified in AnTT when moved from `.rs` to `.rt`.
 
@@ -40,6 +40,23 @@ assert_eq!(decoder.decode(&block).unwrap(), vec![header]);
 | Module | What it does |
 |---|---|
 | `conn` | One server connection, bytes in and bytes out. Checks the client preface and that SETTINGS comes first, answers SETTINGS and PING, joins HEADERS with their CONTINUATIONs (nothing may interleave, and a block that never ends is cut off), decodes them even for a refused stream so the HPACK tables stay in step, gives padding back at once, and turns each error into RST_STREAM or GOAWAY. Responses are split to the client's frame size and sent within its windows; END_STREAM waits for the last byte. After `go_away`, open streams go on and frames on a stream the client opens later are dropped: no event and no answer, but their header blocks are decoded and their DATA is counted and given back, so the tables and the connection's window stay in step (RFC 9113 section 6.8) |
+
+### The client's side
+
+| Module | What it does |
+|---|---|
+| `client` | Opens streams with `request` and gives back what the server answers. It runs on `conn`, so frames, tables and windows are the same code. It keeps to the number of streams that the server allows. Heads with a 1xx status come as events of their own before the answer, and trailers end it. After its own `reset`, what was still on its way is dropped and counted. A GOAWAY hands back the requests that the server didn't read as `REFUSED_STREAM`, so they can be sent again on another connection. The server may not push |
+
+```rust
+let mut client = http2::client::Connection::new(http2::client::Config::default()).unwrap();
+let stream = client.request(&head, true).unwrap();
+socket.write_all(&client.take_output())?;
+for event in client.recv(&bytes_from_the_socket) { /* Response, Data, Trailers, … */ }
+// Answers to SETTINGS and PING wait here too. Call `release` for the bytes of a body once they are used, before this.
+socket.write_all(&client.take_output())?;
+```
+
+No crate here runs it on a socket yet. The `client` crate speaks HTTP/1.1.
 
 ### Tunnels and the setting of RFC 8441
 

@@ -1,0 +1,221 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+
+fn field<'a, 'b>(selection: &'b Selection<'a>) -> &'b Field<'a> {
+    let Selection::Field(field) = selection else { panic!("expected a field"); };
+    field
+}
+
+fn operation<'a, 'b>(definition: &'b Definition<'a>) -> &'b Operation<'a> {
+    let Definition::Operation(operation) = definition else { panic!("expected an operation"); };
+    operation
+}
+
+#[test]
+fn shorthand_ignores_comments_commas_and_byte_order_marks() {
+    let doc = parse("\u{feff},#a comment\r\n{ first, \u{feff} chosen: second {third} }").unwrap();
+    let op = operation(&doc.definitions[0]);
+    assert_eq!(doc.definitions.len(), 1);
+    assert_eq!(op.kind, OperationKind::Query);
+    assert_eq!(op.name, None);
+    assert_eq!(field(&op.selections[0]).name, "first");
+    let second = field(&op.selections[1]);
+    assert_eq!((second.alias, second.name), (Some("chosen"), "second"));
+    assert_eq!(field(&second.selections[0]).name, "third");
+}
+
+#[test]
+fn operations_keep_descriptions_variables_defaults_and_exact_types() {
+    let doc = parse(r#"
+        "Search a collection"
+        query Search("Count" $count: [[Int!]!]! = [[3]] @metadata(tag: HOT), $flag: Boolean) @log {
+            result(limit: $count) @include(if: $flag) { id }
+        }
+        mutation Add { add }
+        subscription Events { events }
+    "#).unwrap();
+    let op = operation(&doc.definitions[0]);
+    assert_eq!(op.description.as_deref(), Some("Search a collection"));
+    assert_eq!(op.name, Some("Search"));
+    assert_eq!(op.variables.len(), 2);
+    let count = &op.variables[0];
+    assert_eq!(count.description.as_deref(), Some("Count"));
+    assert_eq!(count.name, "count");
+    assert_eq!(count.ty, Type::List {
+        item: Box::new(Type::List { item: Box::new(Type::Named { name: "Int", non_null: true }), non_null: true }),
+        non_null: true,
+    });
+    assert_eq!(count.default, Some(Value::List(vec![Value::List(vec![Value::Int("3")])])));
+    assert_eq!(count.directives[0].arguments[0].value, Value::Enum("HOT"));
+    assert_eq!(op.variables[1].ty, Type::Named { name: "Boolean", non_null: false });
+    assert_eq!(op.variables[1].default, None);
+    assert_eq!(op.directives[0].name, "log");
+    let result = field(&op.selections[0]);
+    assert_eq!(result.arguments[0], Argument { name: "limit", value: Value::Variable("count") });
+    assert_eq!(result.directives[0].arguments[0].value, Value::Variable("flag"));
+    assert_eq!(operation(&doc.definitions[1]).kind, OperationKind::Mutation);
+    assert_eq!(operation(&doc.definitions[2]).kind, OperationKind::Subscription);
+}
+
+#[test]
+fn fragment_forms_have_distinct_ordered_nodes() {
+    let doc = parse(r#"
+        query { ...Details @show ... on Item { id } ... @other { name } }
+        "The fragment" fragment Details on Item @mark { title ...Details }
+    "#).unwrap();
+    let op = operation(&doc.definitions[0]);
+    let Selection::Spread { name, directives } = &op.selections[0] else { panic!("spread"); };
+    assert_eq!(*name, "Details");
+    assert_eq!(directives[0].name, "show");
+    let Selection::Inline { on, selections, .. } = &op.selections[1] else { panic!("typed inline"); };
+    assert_eq!(*on, Some("Item"));
+    assert_eq!(field(&selections[0]).name, "id");
+    let Selection::Inline { on, directives, selections } = &op.selections[2] else { panic!("untyped inline"); };
+    assert_eq!(*on, None);
+    assert_eq!(directives[0].name, "other");
+    assert_eq!(field(&selections[0]).name, "name");
+    let Definition::Fragment(fragment) = &doc.definitions[1] else { panic!("fragment"); };
+    assert_eq!((fragment.name, fragment.on), ("Details", "Item"));
+    assert_eq!(fragment.description.as_deref(), Some("The fragment"));
+    assert_eq!(fragment.directives[0].name, "mark");
+    // A spread can be represented even if validation would reject its cycle.
+    assert_eq!(fragment.selections[1], Selection::Spread { name: "Details", directives: vec![] });
+}
+
+#[test]
+fn values_preserve_numeric_spelling_and_input_member_order() {
+    let doc = parse("{ a(options:{b: [], a:{}, c:[-0 42 1e+999 1.25E-2 null true false ENUM $v]}) }").unwrap();
+    let value = &field(&operation(&doc.definitions[0]).selections[0]).arguments[0].value;
+    assert_eq!(*value, Value::Object(vec![
+        Argument { name: "b", value: Value::List(vec![]) },
+        Argument { name: "a", value: Value::Object(vec![]) },
+        Argument { name: "c", value: Value::List(vec![
+            Value::Int("-0"), Value::Int("42"), Value::Float("1e+999"), Value::Float("1.25E-2"),
+            Value::Null, Value::Bool(true), Value::Bool(false), Value::Enum("ENUM"), Value::Variable("v"),
+        ]) },
+    ]));
+}
+
+#[test]
+fn quoted_and_block_strings_use_distinct_escape_and_whitespace_rules() {
+    let doc = parse(
+        r#"{ a(quoted: "ø\t\n\r\b\f\"\\\/\u0041\uD83D\uDE00\u{1F600}\u{00000000041}" block: """first
+              a
+                b
+              \""" \n
+            """) }"#,
+    ).unwrap();
+    let args = &field(&operation(&doc.definitions[0]).selections[0]).arguments;
+    assert_eq!(args[0].value, Value::String("ø\t\n\r\u{8}\u{c}\"\\/A😀😀A".to_owned()));
+    assert_eq!(args[1].value, Value::String("first\na\n  b\n\"\"\" \\n".to_owned()));
+    let source = "{ a(s: \"\"\"\r\n\t x\r\n\r\n\t   y\r\n\t \"\"\") }";
+    let doc = parse(source).unwrap();
+    let args = &field(&operation(&doc.definitions[0]).selections[0]).arguments;
+    assert_eq!(args[0].value, Value::String("x\n\n  y".to_owned()));
+}
+
+#[test]
+fn refuses_non_graphql_numeric_tokens_at_their_start() {
+    for number in ["00", "-01", "-", "+1", ".9", "1.", "2e", "2e+", "1.2.3", "7x", "0e1_name"] {
+        let source = format!("{{ a(n: {number}) }}");
+        let err = parse(&source).unwrap_err();
+        let kind = if matches!(number, "+1" | ".9") {
+            ErrorKind::InvalidCharacter
+        } else {
+            ErrorKind::InvalidNumber
+        };
+        assert_eq!(err, Error { at: 7, kind }, "{number}");
+    }
+}
+
+#[test]
+fn refuses_truncated_strings_and_invalid_unicode_escapes() {
+    for value in [
+        "\"open", "\"bad\\", "\"a\na\"", "\"b\rb\"", r#""\q""#, r#""\u12""#, r#""\u12Z4""#,
+        r#""\u{}""#, r#""\u{110000}""#, r#""\u{D800}""#, r#""\uD800""#, r#""\uDC00""#,
+        r#""\uD800\u0000""#, r#""""open"#,
+    ] {
+        let source = format!("{{ a(s: {value}");
+        let err = parse(&source).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidString, "{value}");
+        assert!(err.at >= 7 && err.at <= source.len());
+    }
+}
+
+#[test]
+fn refuses_empty_incomplete_and_non_executable_syntax() {
+    for source in [
+        "", "# comment", "{}", "{a{}}", "{a()}", "query Q(){a}", "query {", "{ a(n:[1 }",
+        "{ alias: }", "{ a @ }", "{ ... }", "fragment on on Item { a }",
+        "fragment F Item { a }", "fragment F on Item {}", "query Q($x: X!!) { a }",
+        "query Q($x: [X) { a }", "type Item { id: ID }", "{a} unexpected",
+        "\"description\" {a}", "{ a(s:\"é\") ; }",
+    ] {
+        let err = parse(source).unwrap_err();
+        assert!(err.at <= source.len(), "{source}");
+    }
+    let source = "{ a(s: \"é\") ; }";
+    let err = parse(source).unwrap_err();
+    assert_eq!(err, Error { at: source.find(';').unwrap(), kind: ErrorKind::InvalidCharacter });
+}
+
+#[test]
+fn variables_are_refused_in_nested_constants_but_allowed_in_runtime_arguments() {
+    let value = "[$other {name: $other}]";
+    let source = format!("query Q($v: X = {value}) {{a}}");
+    let err = parse(&source).unwrap_err();
+    assert_eq!(err, Error { at: source.find("$other").unwrap(), kind: ErrorKind::Expected("a constant value") });
+    let source = format!("query Q($v: X @meta(v: {{nested: {value}}})) {{a}}");
+    assert_eq!(parse(&source).unwrap_err().kind, ErrorKind::Expected("a constant value"));
+    let source = format!("query Q @meta(v: {{nested: {value}}}) {{a}}");
+    assert!(parse(&source).is_ok());
+}
+
+#[test]
+fn limits_nested_selections_input_values_and_types() {
+    for depth in [MAX_DEPTH, MAX_DEPTH + 1] {
+        let selections = format!("{}{}", "{a".repeat(depth), "}".repeat(depth));
+        // The root selection container consumes one level.
+        let values = format!("{{a(v:{}0{})}}", "[".repeat(depth - 1), "]".repeat(depth - 1));
+        let objects = format!("{{a(v:{}0{})}}", "{b:".repeat(depth - 1), "}".repeat(depth - 1));
+        let types = format!("query Q($v:{}X{}){{a}}", "[".repeat(depth), "]".repeat(depth));
+        for source in [selections, values, objects, types] {
+            if depth == MAX_DEPTH {
+                assert!(parse(&source).is_ok(), "{source}");
+            } else {
+                assert_eq!(parse(&source).unwrap_err().kind, ErrorKind::DepthLimit, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn limits_source_bytes_before_scanning_ignored_text() {
+    let prefix = " ".repeat(MAX_BYTES - 3);
+    assert!(parse(&format!("{prefix}{{a}}")).is_ok());
+    let source = format!("{prefix}{{ab}}");
+    assert_eq!(parse(&source).unwrap_err(), Error { at: MAX_BYTES, kind: ErrorKind::ByteLimit });
+}
+
+#[test]
+fn limits_significant_tokens_without_counting_ignored_commas() {
+    let fields = " a,".repeat(MAX_TOKENS - 2);
+    let at_limit = format!("{{{fields}}}");
+    let doc = parse(&at_limit).unwrap();
+    assert_eq!(operation(&doc.definitions[0]).selections.len(), MAX_TOKENS - 2);
+    let too_many = format!("{{{fields}a}}");
+    let err = parse(&too_many).unwrap_err();
+    assert_eq!(err, Error { at: too_many.len() - 1, kind: ErrorKind::TokenLimit });
+}
+
+#[test]
+fn every_character_prefix_of_one_complete_query_is_an_error_not_a_panic() {
+    let source = "query Q($v: [ID!] = [\"ø\"]) { result: node(id: $v) { ... on Book { title } } }";
+    for (end, _) in source.char_indices() {
+        let err = parse(&source[..end]).unwrap_err();
+        assert!(err.at <= end, "prefix ends at {end}");
+    }
+    assert!(parse(source).is_ok());
+}

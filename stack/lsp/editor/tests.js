@@ -71,6 +71,7 @@ async function session(port) {
             registerReferenceProvider: record("references"),
             registerCompletionItemProvider: record("completion"),
             registerRenameProvider: record("rename"),
+            registerSignatureHelpProvider: record("signature"),
         },
         workspace: {
             isTrusted: false,
@@ -98,6 +99,9 @@ async function session(port) {
         MarkdownString: plain("value"),
         CompletionItem: plain("label", "kind"),
         CompletionList: plain("items", "isIncomplete"),
+        SignatureHelp: plain(),
+        SignatureInformation: plain("label", "documentation"),
+        ParameterInformation: plain("label"),
         Diagnostic: plain("range", "message", "severity"),
         DiagnosticRelatedInformation: plain("location", "message"),
         WorkspaceEdit: class {
@@ -256,6 +260,16 @@ async function session(port) {
     await seen.commands["rattle-lsp.restart"]();
     assert.deepEqual((await seen.providers.definition.provideDefinition(document, {line: 2, character: 12})).map(plainly),
         [{...place, range: [2, 3, 2, 6]}]);
+
+    // The parameters of a call, and nothing for one that is not known.
+    type("/// Dœc.\nfn go(a: u8, b: u8) {}\nfn f() { go(1, 2); no(1); }");
+    const signature = (character) => seen.providers.signature.provideSignatureHelp(document, {line: 2, character});
+    assert.deepEqual(seen.signature, ["(", ","]);
+    const {signatures: [call], ...active} = await signature(15);
+    assert.deepEqual(active, {activeSignature: 0, activeParameter: 1});
+    assert.deepEqual([call.label, call.documentation.value, call.parameters.map(({label}) => label)],
+        ["fn go(a: u8, b: u8)", "Dœc.", ["a: u8", "b: u8"]]);
+    assert.equal(await signature(22), null);
     assert.deepEqual(seen.errors, []);
 
     // A program that can't start is reported, and nothing waits for it.

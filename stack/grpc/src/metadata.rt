@@ -1,0 +1,175 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fmt;
+
+use http2::hpack::Header;
+
+use crate::{Code, Status};
+
+/// Names and values that go with a call or its answer, in order. A name may come more than once.
+///
+/// A value whose name ends in `-bin` is any bytes, and travels as Base64. Every other value is printable ASCII.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Metadata {
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+/// Every pair but the value of `authorization`, so that a password or a token doesn't end up in a log.
+impl fmt::Debug for Metadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (name, value) in &self.entries {
+            let shown = if name == "authorization" { "(hidden)".into() } else { String::from_utf8_lossy(value) };
+            map.entry(name, &shown);
+        }
+        map.finish()
+    }
+}
+
+/// Why `Metadata::insert` refused a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotSendable {
+    /// Names are made of `0-9`, `a-z`, `_`, `-` and `.`.
+    Name,
+    /// The name begins with `grpc-`, or HTTP or gRPC itself gives it a meaning.
+    Reserved,
+    /// A value that isn't binary is printable ASCII, with no space at either end.
+    Value,
+}
+
+impl fmt::Display for NotSendable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NotSendable::Name => "a name may hold 0-9, a-z, _, - and . only",
+            NotSendable::Reserved => "the name belongs to gRPC or HTTP",
+            NotSendable::Value => "the value isn't printable ASCII, or a space stands at one end",
+        })
+    }
+}
+
+impl std::error::Error for NotSendable {}
+
+impl Metadata {
+    /// No metadata.
+    pub fn new() -> Metadata {
+        Metadata::default()
+    }
+
+    /// Adds a pair after the others.
+    pub fn insert(&mut self, name: &str, value: &[u8]) -> Result<(), NotSendable> {
+        if name.is_empty() || !name.bytes().all(|b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-' | b'.')) {
+            return Err(NotSendable::Name);
+        }
+        if reserved(name) {
+            return Err(NotSendable::Reserved);
+        }
+        if !name.ends_with("-bin") && !printable(value) {
+            return Err(NotSendable::Value);
+        }
+        self.entries.push((name.to_string(), value.to_vec()));
+        Ok(())
+    }
+
+    /// The first value with this name.
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        self.entries.iter().find(|entry: &&(String, Vec<u8>)| entry.0 == name).map(|entry| entry.1.as_slice())
+    }
+
+    /// Every pair, in order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.entries.iter().map(|entry: &(String, Vec<u8>)| (entry.0.as_str(), entry.1.as_slice()))
+    }
+
+    /// Appends every pair as a field.
+    pub(crate) fn write(&self, out: &mut Vec<Header>) {
+        for (name, value) in &self.entries {
+            let sent = if name.ends_with("-bin") { encode_base64(value) } else { value.clone() };
+            let mut field = Header::new(name.as_bytes(), &sent);
+            // No table on the way keeps a password or a token.
+            field.sensitive = name == "authorization";
+            out.push(field);
+        }
+    }
+
+    /// The metadata among the fields of a head or of trailers. gRPC's own fields are left out, and so is a value that
+    /// this side couldn't send on, as the protocol allows. Broken Base64 is an error.
+    pub(crate) fn read(fields: &[Header]) -> Result<Metadata, Status> {
+        let mut metadata = Metadata::new();
+        for field in fields {
+            let Ok(name) = std::str::from_utf8(&field.name) else { continue };
+            if !name.ends_with("-bin") {
+                let _ = metadata.insert(name, &field.value);
+                continue;
+            }
+            if reserved(name) {
+                continue;
+            }
+            // Several values with one name may have been joined on the way.
+            for part in field.value.split(|b: &u8| *b == b',') {
+                let Some(value) = decode_base64(part.trim_ascii()) else {
+                    return Err(Status { code: Code::Internal, message: format!("{name} isn't Base64") });
+                };
+                let _ = metadata.insert(name, &value);
+            }
+        }
+        Ok(metadata)
+    }
+}
+
+/// Whether a name is gRPC's or HTTP's own, so that it is no metadata.
+fn reserved(name: &str) -> bool {
+    name.starts_with("grpc-")
+        || matches!(name, "te" | "content-type" | "content-length" | "user-agent" | "host" | "connection" | "keep-alive"
+            | "proxy-connection" | "transfer-encoding" | "upgrade")
+}
+
+/// Whether a value may travel as it is.
+fn printable(value: &[u8]) -> bool {
+    value.iter().all(|b: &u8| (b' '..=b'~').contains(b)) && value.first() != Some(&b' ') && value.last() != Some(&b' ')
+}
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Base64 without padding, as gRPC wants it sent.
+fn encode_base64(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for three in bytes.chunks(3) {
+        let mut word = 0u32;
+        for i in 0..3 {
+            word = word << 8 | three.get(i).copied().unwrap_or(0) as u32;
+        }
+        for i in 0..=three.len() {
+            out.push(ALPHABET[(word >> (18 - 6 * i) & 63) as usize]);
+        }
+    }
+    out
+}
+
+/// Reads Base64 with its padding or without.
+fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+    let end = text.iter().position(|b: &u8| *b == b'=').unwrap_or(text.len());
+    let (letters, padding) = text.split_at(end);
+    let whole = text.len() % 4 == 0 && padding.len() <= 2 && padding.iter().all(|b: &u8| *b == b'=');
+    if letters.len() % 4 == 1 || !(padding.is_empty() || whole) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for four in letters.chunks(4) {
+        let mut word = 0u32;
+        for i in 0..4 {
+            let six = match four.get(i) {
+                None => 0,
+                Some(&b @ b'A'..=b'Z') => b - b'A',
+                Some(&b @ b'a'..=b'z') => b - b'a' + 26,
+                Some(&b @ b'0'..=b'9') => b - b'0' + 52,
+                Some(b'+') => 62,
+                Some(b'/') => 63,
+                Some(_) => return None,
+            };
+            word = word << 6 | six as u32;
+        }
+        out.extend_from_slice(&word.to_be_bytes()[1..four.len()]);
+    }
+    Some(out)
+}

@@ -1,6 +1,6 @@
 # postgres
 
-A blocking PostgreSQL client for the Rattle back end, on `std::net`. It connects, signs in with SCRAM-SHA-256, runs statements through the extended query protocol, copies data in and out in text format, listens on channels and delivers their notifications (`LISTEN`/`NOTIFY`), and ends the session in order. Every decision lives in pure modules with no I/O (`message`, `frontend`, `scram`, `binding`, `login`, `exchange`, `copy`, `row`, `param`, `value`, `reuse`, `upgrade`, `notify`, `statements`), so they can be proved; what remains in `lib.rt` is a small amount of trusted I/O (the socket, the deadlines, the system's random bytes on Unix). Issue: [#282](https://github.com/openrattleorg/rattle/issues/282).
+A blocking PostgreSQL client for the Rattle back end, on `std::net`. It connects, signs in with SCRAM-SHA-256, runs statements through the extended query protocol, copies data in and out in text format, listens on channels and delivers their notifications (`LISTEN`/`NOTIFY`), and ends the session in order. Every decision lives in pure modules with no I/O (`message`, `frontend`, `scram`, `binding`, `login`, `exchange`, `copy`, `row`, `param`, `value`, `vector`, `reuse`, `upgrade`, `notify`, `statements`), so they can be proved; what remains in `lib.rt` is a small amount of trusted I/O (the socket, the deadlines, the system's random bytes on Unix). Issue: [#282](https://github.com/openrattleorg/rattle/issues/282).
 
 **TLS is on only when you ask for it** (`Config::tls`, below). Without it everything, the password proof included, crosses the network readable, so use that on a private network, never across the internet. A server that asks for a clear-text or an MD5 password is refused with an error that says why, and the password is never sent. The one thing sent as it is is a short-lived [sign-in token](#sign-in-tokens) of a managed database, inside TLS.
 
@@ -27,8 +27,8 @@ db.close()?;
 |---|---|
 | `Connection::connect` | Start-up (protocol 3.0, `client_encoding=UTF8`), then sign in. One deadline, `connect_timeout`, covers connecting and signing in |
 | `query`, `execute` | `Parse`, `Bind`, `Describe`, `Execute`, `Sync` in one write. The SQL is one statement with `$1`, `$2`, ...; the values are sent in `Bind`, each with its own length, in text format. A raw `LISTEN` or `UNLISTEN` at the start is refused here — use `listen` and `unlisten`; a listener started from nested SQL is found by the pool's server check. There is no function that builds SQL from values, and a NUL byte in the SQL is refused. `execute` returns the count from the command tag |
-| `ToParam` | Strings, `bool`, the integer types, `f64`, `Bytea`, `Date`, `TimestampTz`, `Vec<T>` (a one-dimensional array), `&T` and `Option<T>` (`None` is NULL). A bare NULL has no type for the server to guess: write `$1::int` |
-| `Rows`, `Row` | Columns (name and type OID), rows, the command tag. `Row::get` gives `Option<&[u8]>` (`None` is NULL); `get_i32`, `get_i64` and `get_bool` read it in text or binary form and say `BadValue` when it does not fit; `get_text` reads text-typed columns in either form; `get_date` and `get_array` are text-only; `value` adds `get_f64`, `get_bytea`, `get_timestamptz` and `get_uuid` (also in text or binary form) |
+| `ToParam` | Strings, `bool`, the integer types, `f64`, `Bytea`, `Date`, `TimestampTz`, `Vec<T>` (a one-dimensional array), pgvector `Vector`, `&T` and `Option<T>` (`None` is NULL). A bare NULL has no type for the server to guess: write `$1::int` |
+| `Rows`, `Row` | Columns (name and type OID), rows, the command tag. `Row::get` gives `Option<&[u8]>` (`None` is NULL); `get_i32`, `get_i64` and `get_bool` read it in text or binary form and say `BadValue` when it does not fit; `get_text` reads text-typed columns in either form; `get_date`, `get_array` and `get_vector` are text-only; `value` adds `get_f64`, `get_bytea`, `get_timestamptz` and `get_uuid` (also in text or binary form) |
 | `transaction` | `BEGIN`, and a guard that `ROLLBACK`s when dropped. `commit` says `RolledBack` when the transaction had failed and the server rolled it back instead. One inside another is refused |
 | `Options::max_statements` | Off at 0, the default. Above 0, a connection keeps that many statements prepared on the server, so the SQL of a repeated call is parsed once. See [Statements kept between calls](#statements-kept-between-calls) |
 | `Options::cancel_timeout` | Off at 0, the default. Above 0, a statement that is still running at its deadline is cancelled on the server. See [Cancelling at the deadline](#cancelling-at-the-deadline) |
@@ -142,6 +142,41 @@ constructor (`Date::new`, `TimestampTz::new`), and reads the fields through
 getters (`year()`, `month()`, `day()`, and for `TimestampTz` also `hour()`,
 `minute()`, `second()`, `microsecond()`, `offset_seconds()`), so a day that
 does not exist or a year the server refuses cannot be constructed.
+
+## Vector search
+
+In a database with the [pgvector extension](https://github.com/pgvector/pgvector#vector-type)
+installed, use `Vector` for the text-format `vector` type. The constructor checks
+the application's expected column dimension, a count of 1 to 16,000 elements,
+and that every `f32` element is finite. Results are read by `Row::get_vector`;
+`None` is SQL NULL. The type OID is assigned by each database installation,
+so the getter checks the text rather than requiring a fixed OID.
+
+For a table `items` with an `embedding vector(3)` column:
+
+```rust
+use postgres::{Vector, VectorDistance};
+
+let target = Vector::new(3, vec![1.0, 0.0, 0.5])?;
+let limit = 5i64;
+let distance = VectorDistance::Euclidean;
+let sql = format!(
+    "SELECT id, embedding FROM items ORDER BY embedding {} $1::vector LIMIT $2::bigint",
+    distance.operator(),
+);
+let rows = db.query(&sql, &[&target, &limit])?;
+for row in &rows {
+    println!("{:?} {:?}", row.get_i64(0)?, row.get_vector(1)?);
+}
+```
+
+Only the fixed enum operator goes into the statement: `Euclidean` uses `<->`,
+`NegativeInnerProduct` uses `<#>`, and `Cosine` uses `<=>`. The vector, the
+limit and any additional filter values go in Bind parameters. The application
+supplies the SQL and the expected dimension; the client does not inspect the
+table schema. The extension ranks the results. This does not add binary
+vectors, index management, ORM helpers, or a proof of the server's ranking.
+Tests use scripted protocol answers rather than a live pgvector server.
 
 ## A pool of connections
 

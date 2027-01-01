@@ -64,6 +64,8 @@ pub struct Impl {
     pub head: Range<usize>,
     pub whole: Range<usize>,
     pub is_of_trait: bool,
+    /// The token of its first brace.
+    pub open: usize,
 }
 
 #[derive(Debug)]
@@ -332,12 +334,22 @@ impl Source {
         None
     }
 
+    /// The token after this one, or after its group if it opens one.
+    pub fn after(&self, token: usize) -> usize {
+        self.pairs.get(token).map_or(token, |&pair| pair.max(token)) + 1
+    }
+
     pub fn word(&self, token: usize) -> Option<&str> {
         word(&self.text, &self.tokens, token)
     }
 
     pub fn is(&self, token: usize, marks: &str) -> bool {
         is(&self.tokens, token, marks)
+    }
+
+    /// Whether the `|` at a token starts a closure.
+    pub fn starts_closure(&self, token: usize) -> bool {
+        starts_closure(&self.text, &self.tokens, token)
     }
 
     /// The compiler strips one leading byte order mark before counting bytes.
@@ -369,6 +381,20 @@ fn is(tokens: &[Token], at: usize, marks: &str) -> bool {
         Some(token) => token.kind == Kind::Mark(mark) && (i == 0 || tokens[at + i - 1].end == token.start),
         None => false,
     })
+}
+
+/// Whether the `|` at a token starts a closure, by what stands before it.
+fn starts_closure(text: &str, tokens: &[Token], at: usize) -> bool {
+    let Some(before) = at.checked_sub(1) else {
+        return false;
+    };
+    match tokens[before].kind {
+        // Not the `>` of a type, as in `|x: Vec<u8>|`.
+        Kind::Mark(b'>') => before > 0 && is(tokens, before - 1, "=>"),
+        Kind::Mark(mark) => b"(,={;[}:&".contains(&mark),
+        Kind::Word => matches!(word(text, tokens, before), Some("move" | "mut" | "return" | "async" | "static" | "else")),
+        _ => false,
+    }
 }
 
 /// For each bracket, the other one of its pair. An opening bracket without one
@@ -750,6 +776,7 @@ impl<'a> Reader<'a> {
             head: self.start(start)..self.end(open - 1),
             whole: self.start(first)..self.end(close),
             is_of_trait,
+            open,
         });
         let of = of.and_then(|i| self.word(i));
         if let Some(of) = of {
@@ -843,7 +870,7 @@ impl<'a> Reader<'a> {
                 Some("fn") => functions.push((at + 1, block)),
                 Some(_) => {}
                 None if self.is(at, "=>") => self.arm(at, open.last().map_or(0, |&o| o + 1), block),
-                None if self.is(at, "|") && self.starts_closure(at) => {
+                None if self.is(at, "|") && starts_closure(self.text, self.tokens, at) => {
                     let close = self.find(at + 1, block, &["|"]);
                     if close < block {
                         self.closure_params.push(at + 1..close);
@@ -861,19 +888,6 @@ impl<'a> Reader<'a> {
         // A parameter can share an alias declared later in the file.
         for (at, block) in functions {
             self.parameters(at, block);
-        }
-    }
-
-    fn starts_closure(&self, at: usize) -> bool {
-        let Some(before) = at.checked_sub(1) else {
-            return false;
-        };
-        match self.tokens[before].kind {
-            // Not the `>` of a type, as in `|x: Vec<u8>|`.
-            Kind::Mark(b'>') => before > 0 && self.is(before - 1, "=>"),
-            Kind::Mark(mark) => b"(,={;[}:".contains(&mark),
-            Kind::Word => matches!(self.word(before), Some("move" | "return" | "async" | "static" | "else")),
-            _ => false,
         }
     }
 

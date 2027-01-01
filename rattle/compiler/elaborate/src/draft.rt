@@ -527,6 +527,8 @@ impl Draft {
         false
     }
 
+    /// Opens an opener statement `op` in the innermost scope, with no label and no destination
+    /// for a `break` value. Returns the depth the statement opens at, before it is opened.
     #[inline(always)]
     pub fn open(&mut self, span: Span, name: Name, op: Op) -> Depth
         requires { HasOp self.old op × IsOpener op }
@@ -537,6 +539,8 @@ impl Draft {
         self.open_in(self.innermost_scope(), None, None, span, name, op)
     }
 
+    /// Opens an opener statement `op` in the innermost scope, recording its `label` so an exit
+    /// can find it, and the `destination` a `break` value goes to, if any.
     pub fn open_labeled(
         &mut self,
         label: Target,
@@ -560,6 +564,9 @@ impl Draft {
         );
     }
 
+    /// Creates a fresh, empty scope and opens it at `span`, returning the new scope. The new
+    /// scope is its own keeper at first; `set_keeper` can replace that keeper. An extended
+    /// temporary goes in the scope recorded for it instead.
     pub fn open_scope(&mut self, span: Span) -> ScopeId
         ensures has { result < self.new.scopes }
         ensures opens { Opens self.old self.new }
@@ -571,6 +578,9 @@ impl Draft {
         scope
     }
 
+    /// The shared opener behind `open`, `open_labeled` and `open_scope`: marks the op's uses,
+    /// writes it unless it is skipped as unreachable, and pushes its frame, returning the depth
+    /// it opened at. A switch makes what follows unreachable until an arm begins.
     #[inline(always)]
     fn open_in(
         &mut self,
@@ -620,6 +630,8 @@ impl Draft {
         self.write_arm(span, none);
     }
 
+    /// Begins the next arm of the open switch, matching the non-empty `keys`, and writes it at
+    /// `span`. Use `otherwise` for the last arm, which has no keys and takes every other value.
     pub fn arm(&mut self, span: Span, keys: &[u64])
         requires { IsInSwitch self.old × (0 < length keys.now) }
         ensures keeps { Keeps self.old self.new }
@@ -629,6 +641,10 @@ impl Draft {
         self.write_arm(span, list);
     }
 
+    /// Prepares the next arm of the innermost statement: forgets what it emptied, marks the
+    /// statement left if the code here can be reached, and resets reachability to that of the
+    /// statement's start. Appends `keys` to the key table and returns their range; `write_arm`
+    /// then writes the arm itself.
     fn next_arm(&mut self, keys: &[u64]) -> List
         ensures keeps { Keeps self.old self.new }
         ensures has { (run_end result ≤ self.new.keys) × (result.len ≡ length keys.now) }
@@ -644,6 +660,8 @@ impl Draft {
         List { start, len }
     }
 
+    /// Writes an `Op::Arm` for the key range `next_arm` prepared, at `span`, unless it is skipped
+    /// as unreachable, without opening or closing a statement.
     fn write_arm(&mut self, span: Span, keys: List)
         requires { (run_end keys ≤ self.old.keys) × Allows (Mark.Arm keys.len) self.old.opened }
         ensures grows {
@@ -681,6 +699,8 @@ impl Draft {
         };
     }
 
+    /// Pops the innermost frame and writes its `Close` statement at `span`, unless it is skipped
+    /// as unreachable. `close` computes the level for it first.
     #[inline(always)]
     fn write_close(&mut self, span: Span, op: Op)
         requires {
@@ -707,6 +727,8 @@ impl Draft {
         self.push(span, Op::Exit(Level(to_u32(target)), to_u32(targets)));
     }
 
+    /// Marks the frame at `target` as left when the code here can be reached, so closing it
+    /// knows an earlier arm or exit reaches its end.
     fn leave(&mut self, target: Depth)
         requires { target < self.old.depth }
         ensures keeps { Keeps self.old self.new }
@@ -717,6 +739,8 @@ impl Draft {
     }
 }
 
+/// The place an operation assigns: the place of an `Assign` or a `Store`, and nothing for
+/// any other operation.
 fn target_of(op: Op) -> Option<Place>
     ensures { any_end result ≤ op_end op }
 {

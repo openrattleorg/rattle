@@ -17,6 +17,7 @@ use crate::place::{path_of, uri_of, Lines};
 use crate::report::{problems, Place};
 #[cfg(unix)]
 use crate::shadow::Shadow;
+use crate::signature::{signature, Signature};
 use crate::source::Source;
 use crate::symbols::{symbols, Symbol};
 use crate::uses::{references, rename};
@@ -1001,6 +1002,203 @@ fn completion_offers_what_can_be_named_there() {
     }
 }
 
+/// The label at the cursor, with the parameter that it is in between `[ ]`.
+fn call_at(files: &[(&str, &str)]) -> Option<String> {
+    let Signature { label, parameters, active, .. } = at_cursor(files, signature)?;
+    let Some(active) = parameters.get(active) else {
+        return Some(label);
+    };
+    assert_eq!(label.matches(active.as_str()).count(), 1, "{label}");
+    Some(label.replace(active.as_str(), &format!("[{active}]")))
+}
+
+#[test]
+fn a_call_shows_its_parameters() {
+    let text = "/// Adds.\nfn add(\n    a: Map<u8, u8>, // one\n    r#b: fn(u8, u8) -> u8,\n) -> u8\nrequires { a }\n{}\nfn none() {}\n";
+    for (code, shown) in [
+        ("add(<|>)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(1<|>, 2)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(1,<|> 2)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add::<u8, u8>(1, <|>", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        // Which commas are the call's own.
+        ("add((1, 2), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add((1, <|>2), 3)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(|x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(&mut |x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(|x, <|>y| x)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(x | y, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x || y, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(M::<A, B>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x < y, <|>z > 1)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x<y, <|>z>(1))", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(M:: <A, B>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(make::<A, <|>B>(), 2)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(make::<A, <|>", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(<A as Tr<B, C>>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(<Map<A, B>>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x as m::Map<A, B>, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(|x| -> Map<A, B> { x }, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(1 << 2, <|>3 >> 1)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add::<u8, Map<u8, u8>>(<|>)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(&|x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(\", <|>\", 1)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(none(<|>), 2)", "fn none()"),
+        ("add(none(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("println!(\"{}\", add(<|>))", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+    ] {
+        let text = format!("{text}fn main() {{ {code}; }}");
+        assert_eq!(call_at(&[("src/lib.rt", &text)]).as_deref(), Some(shown), "{code}");
+    }
+    let text = format!("{text}fn main() {{ add(<|>) }}");
+    assert_eq!(at_cursor(&[("src/lib.rt", &text)], signature).unwrap().docs, "Adds.");
+    for code in [
+        "add<|>(1)", "add(1)<|>", "add(1, 2, <|>)", "add(1\nlet x = <|>1", "add(make::<A, 1\nlet x = <|>1", "add({ <|> }, 1)", "(<|>1, 2)", "add(1)(<|>)", "other(<|>)",
+        "add(other(<|>))", "if (<|>add) {}", "println!(<|>)", "add(println!(<|>), 1)", "mine!(add(<|>))", "macro_rules! m { () => { add(<|>) } }",
+        "let add = 1; add(<|>)", "fn inner(<|>) {}", "fn inner<T>() -> (<|>T, T) {}", "match x { _ if add::<u8, u8>(1, 2) => (<|>1, 2) }", "std::add(<|>)", "x.add(<|>)", "#[add(<|>)] let x = 1", "prove! { add(<|>) }",
+    ] {
+        let text = text.replace("add(<|>) }", &format!("{code}; }}"));
+        assert_eq!(call_at(&[("src/lib.rt", &text)]), None, "{code}");
+    }
+    // A macro of the crate's own can have the name of one that is known.
+    for own in ["macro_rules! println { ($($t:tt)*) => {} }", "use other::{a, b as println};"] {
+        let text = text.replace("add(<|>) }", "println!(add(<|>)) }");
+        assert!(call_at(&[("src/lib.rt", &text)]).is_some());
+        assert_eq!(call_at(&[("src/lib.rt", &text), ("src/own.rt", own)]), None, "{own}");
+    }
+}
+
+#[test]
+fn a_call_means_the_function_that_is_in_scope() {
+    let other = ("src/geo.rt", "pub fn go(geo: u8) {} fn hidden(geo: u8) {} pub mod deep { pub fn go(deep: u8) {} pub fn up() { super::go(1) } }\n\
+                                pub use self::deep::go as down;");
+    for (text, shown) in [
+        // The closest one, and none that a module hides.
+        ("fn go(a: u8) {} fn f() { fn go(b: u8) {} go(<|>) }", Some("fn go([b: u8])")),
+        ("fn go(a: u8) {} fn f() { fn go(b: u8) {} } fn g() { go(<|>) }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { fn f() { go(<|>) } }", None),
+        ("fn go(a: u8) {} mod m { fn go(b: u8) {} } fn f() { m::go(<|>) }", Some("fn go([b: u8])")),
+        ("fn go(a: u8) {} mod m { fn f() { super::go(<|>) } }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { use super::*; fn f() { go(<|>) } }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { mod n { use crate::*; fn f() { go(<|>) } } }", Some("fn go([a: u8])")),
+        ("extern \"C\" { pub fn go(c: u8); } fn f() { go(<|>) }", Some("pub fn go([c: u8])")),
+        // An import, also in a block, comes before what is around it.
+        ("mod geo; use geo::go; fn f() { go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; use crate::geo::{deep::{self, go as gone}, go}; fn f() { gone(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; use crate::geo::{deep::{self}, go}; fn f() { deep::go(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; fn go(a: u8) {} fn f() { use geo::go; go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; fn go(a: u8) {} fn f() { use geo::*; go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; fn f() { geo::deep::go(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; fn f() { geo::down(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; use geo::*; fn f() { hidden(<|>) }", None),
+        ("mod geo; fn f() { go(<|>) }", None),
+        // What is not read here could be another one.
+        ("fn go(a: u8) {} fn f() { use std::fs::go; go(<|>) }", None),
+        ("fn go(a: u8) {} fn f() { use std::fs::*; go(<|>) }", None),
+        ("fn go(a: u8) {} fn f() { if x { fn go(b: u8) {} go(<|>) } }", None),
+        ("mod geo; use geo::*; cfg_if! { if a { fn go(b: u8) {} } } fn f() { go(<|>) }", None),
+        ("mod geo; use geo::*; cfg_if! { if a { use b::go; } } fn f() { go(<|>) }", None),
+        ("fn go(a: u8) {} macro_rules! m { () => { use geo::*; } } fn f() { m!(); go(<|>) }", None),
+        ("#[path = \"other.rt\"] mod geo; fn f() { geo::go(<|>) }", None),
+        ("#[a] fn go(a: u8) {} #[b] fn go(b: u8) {} fn f() { go(<|>) }", None),
+        ("#[a] fn go(a: u8) {} #[b] fn go(a: u8) {} fn f() { go(<|>) }", Some("fn go([a: u8])")),
+        ("use go::go; fn f() { go(<|>) }", None),
+        ("const go: fn(u8) = a; fn f() { go(<|>) }", None),
+        ("struct go(u8); fn f() { go(<|>) }", None),
+    ] {
+        assert_eq!(call_at(&[("src/lib.rt", text), other]).as_deref(), shown, "{text}");
+    }
+    let sides = "enum Side { go(u8) } use Side::*; mod m { pub fn go(a: u8) {} } use m::*; fn f() { go(<|>) }";
+    assert_eq!(call_at(&[("src/lib.rt", sides)]).as_deref(), Some("pub fn go([a: u8])"));
+
+    // From a module's own file up, if it has one place in the crate.
+    let part = ("src/part.rt", "fn f() { super::go(crate::go(<|>)) }");
+    let lib = ("src/lib.rt", "mod part; fn go(lib: u8) {}");
+    assert_eq!(call_at(&[part, lib]).as_deref(), Some("fn go([lib: u8])"));
+    assert_eq!(call_at(&[part, lib, ("src/main.rt", "mod part; fn go(main: u8) {}")]), None);
+    assert_eq!(call_at(&[part, ("src/lib.rt", "fn go(lib: u8) {}")]), None);
+    // Beside a file outside the workspace, nothing is read.
+    let files = [("a/lib.rt", "mod geo; fn f() { geo::go(<|>) }"), ("a/geo.rt", "pub fn go(a: u8) {}")];
+    assert!(at_cursor(&files, signature).is_some());
+    let outside = at_cursor(&files, |workspace, path, offset| {
+        workspace.root.push("b");
+        signature(workspace, path, offset)
+    });
+    assert_eq!(outside, None);
+    assert_eq!(call_at(&[("src/part.rt", "fn go(a: u8) {} fn f() { crate::go(<|>) }"), ("src/lib.rt", "")]), None);
+}
+
+#[test]
+fn a_method_is_the_one_of_the_type_that_is_written() {
+    let types = "struct P; impl P { fn new(p: u8) {} fn len(&self, p: u8) { } fn own(self: Rc<Self>, p: u8) {} }\n\
+                 struct Q<T>(T); impl<T> Q<T> { fn new(q: u8) {} fn len(&self, q: u8) {} }\n\
+                 trait Tr { fn area(&self, tr: u8); fn twice(&self) { self.area(1) } }\n\
+                 impl Tr for P { fn area(&self, p: u8) {} fn new(tr: u8) {} }\nimpl Tr for &P { fn odd(self, p: u8) {} }\n\
+                 enum E { new(u8) } impl E { fn new(e: u8) {} }\ntype Alias = P;\n";
+    for (code, shown) in [
+        ("fn f() { P::new(<|>) }", Some("fn new([p: u8])")),
+        ("fn f() { Q::new(<|>) }", Some("fn new([q: u8])")),
+        ("fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("fn f(x: &'a mut Q<Map<u8, P>>) { x.len(<|>) }", Some("fn len(&self, [q: u8])")),
+        ("fn f() { let x: crate::Q<u8> = y; x.len(<|>) }", Some("fn len(&self, [q: u8])")),
+        ("fn f() { g(|x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { g(&mut |x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { g(&|x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { P::len(<|>) }", Some("fn len([&self], p: u8)")),
+        ("fn f(x: P) { x.area(<|>) }", Some("fn area(&self, [p: u8])")),
+        ("fn f() { Tr::area(x, <|>) }", Some("fn area(&self, [tr: u8])")),
+        ("impl P { fn f(&self) { self.len(<|>) } }", Some("fn len(&self, [p: u8])")),
+        ("impl P { fn f() { Self::new(<|>) } }", Some("fn new([p: u8])")),
+        ("mod m { struct P; impl P { fn new(m: u8) {} } fn f() { P::new(<|>) } }", Some("fn new([m: u8])")),
+        ("mod m { struct P; impl P { fn new(m: u8) {} } fn f() { super::P::new(<|>) } }", Some("fn new([p: u8])")),
+        // Its type is not written, or not one whose methods are all known.
+        ("fn f() { let x = P; x.len(<|>) }", None),
+        ("fn f(x: P) { x.y.len(<|>) }", None),
+        ("fn f(x: P) { y().len(<|>) }", None),
+        ("fn f(x: Rc<P>) { x.len(<|>) }", None),
+        ("fn f(x: [P]) { x.len(<|>) }", None),
+        ("fn f(x: P + Q) { x.len(<|>) }", None),
+        ("fn f(x: Alias) { x.len(<|>) }", None),
+        ("fn f(x: &P) { x.odd(<|>) }", None),
+        ("fn f(x: P) { x.new(<|>) }", None),
+        ("fn f() { E::new(<|>) }", None),
+        ("fn f() { P::area::new(<|>) }", None),
+        ("fn f<P: Tr>(x: P) { x.len(<|>) }", None),
+        ("impl<P> Tr for Vec<P> { fn f(x: P) { x.len(<|>) } }", None),
+        ("impl P { fn f(self: Rc<Self>) { self.len(<|>) } }", None),
+        ("fn f(x: P) { use std::fs::P; let x: P = y; x.len(<|>) }", None),
+        ("impl<T> Other for T { fn len(&self, t: u8) {} } fn f(x: P) { x.len(<|>) }", None),
+        ("impl<T> Other for T { fn new(t: u8) {} } fn f() { P::new(<|>) }", Some("fn new([p: u8])")),
+        ("impl Other for Alias { fn len(&self, o: bool) {} } fn f(mut x: P) { x.len(<|>) }", None),
+        ("impl Q<u8> { fn len(&self, b: u8) {} } fn f(x: Q<u8>) { x.len(<|>) }", None),
+        // A method that the trait brings can come first, as with `&self` before the type's own `&mut self`.
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for P {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool) {} } impl<T> Len for T {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool) {} } use Len as L; impl L for P {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool); } impl Len for P {} fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for Q<u8> {} fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for P {} fn f() { P::len(<|>) }", Some("fn len([&self], p: u8)")),
+        // The type's own constant can hold another function than the trait's.
+        ("trait Go { fn go(b: bool); } impl Go for P { fn go(b: bool) {} } fn f() { P::go(<|>) }", Some("fn go([b: bool])")),
+        ("fn t(a: u8) {} trait Go { fn go(b: bool); } impl Go for P { fn go(b: bool) {} } impl P { const go: fn(u8) = t; } fn f() { P::go(<|>) }", None),
+    ] {
+        assert_eq!(call_at(&[("src/lib.rt", &format!("{types}{code}"))]).as_deref(), shown, "{code}");
+    }
+    // The type and its methods can each have a file.
+    let files = [
+        ("src/lib.rt", "mod a; mod b; use a::P as R; fn f(x: &R) { x.len(<|>) }"),
+        ("src/a.rt", "pub struct P;"),
+        ("src/b.rt", "struct P; impl P { fn len(&self, b: u8) {} } impl super::a::P { pub fn len(&self, a: u8) {} }"),
+    ];
+    assert_eq!(call_at(&files).as_deref(), Some("pub fn len(&self, [a: u8])"));
+    // So can the trait and its empty impl.
+    let files = [
+        ("src/lib.rt", "mod a; mod b; struct P; impl P { fn len(&mut self, p: u8) {} } fn f(mut x: P) { x.len(<|>) }"),
+        ("src/a.rt", "pub trait Len { fn len(&self, a: bool) {} }"),
+        ("src/b.rt", "impl super::a::Len for super::P {}"),
+    ];
+    assert_eq!(call_at(&files), None);
+}
+
 #[test]
 fn any_text_can_be_read() {
     let text = include_str!("source.rt");
@@ -1013,6 +1211,19 @@ fn any_text_can_be_read() {
                 let source = crate::source::Source::new(part.to_owned());
                 assert!(source.binds.iter().all(|b| b.live.start <= b.live.end && b.live.end <= part.len()));
                 assert!(source.decls.iter().all(|d| part[d.shown.clone()].contains(&d.name)), "{part}");
+            }
+        }
+    }
+    let calls = "use a::{b, c::*}; impl<T> P<T> { fn go(&self, x: P) { x.go(Self::go(|a, b| <c>::go::<T>(1, ), !m!(go(";
+    let mut workspace = Workspace::default();
+    workspace.root = PathBuf::from("/no such folder");
+    let path = workspace.root.join("lib.rt");
+    for (at, _) in calls.char_indices() {
+        for part in [&calls[..at], &calls[at..]] {
+            let open = crate::workspace::Open { uri: String::new(), version: Value::Null, source: Source::new(part.to_owned()).into() };
+            workspace.open.insert(path.clone(), open);
+            for offset in 0..=part.len() {
+                signature(&mut workspace, &path, offset);
             }
         }
     }
@@ -1768,6 +1979,12 @@ fn a_session_answers_each_request() {
     assert!(answer.contains("```rust\\nfn go()\\n```\\n\\nDoc."), "{answer}");
     let answer = editor.ask("textDocument/completion", &place);
     assert!(answer.contains(r#"{"label":"go","kind":3,"sortText":"1go","detail":"fn go()"}"#), "{answer}");
+
+    let call = |character: usize| place.replace(r#""character":10"#, &format!(r#""character":{character}"#));
+    assert!(editor.ask("textDocument/signatureHelp", &call(12)).contains(
+        r##""result":{"signatures":[{"label":"fn go()","parameters":[],"documentation":{"kind":"markdown","value":"Doc."}}],"activeSignature":0,"activeParameter":0}"##
+    ));
+    assert!(editor.ask("textDocument/signatureHelp", &call(8)).contains(r#""result":null"#));
 
     assert!(editor.ask("textDocument/hover", "{}").contains(r#""result":null"#));
     let asked = |more: &str| format!("{},{more}}}", place.strip_suffix('}').unwrap());

@@ -4,8 +4,9 @@
 use crate::{Access, Done, Mapping, Ring, Share, page_size};
 use std::ffi::{c_int, c_long};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::os::fd::FromRawFd;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ unsafe extern "C" {
     fn _exit(status: c_int) -> !;
     fn pipe(ends: *mut c_int) -> c_int;
     fn prctl(option: c_int, ...) -> c_int;
+    fn fcntl(descriptor: c_int, command: c_int, ...) -> c_int;
 }
 
 const SIGBUS: c_int = 7;
@@ -312,7 +314,7 @@ fn a_request_that_linux_cannot_read_holds_up_none_behind_it() {
     let scratch = Scratch::new("ring-nonsense", b"12345");
     let file = Arc::new(scratch.open());
     let mut ring = Ring::new(4).unwrap();
-    let nonsense = ring.nonsense(&file);
+    let nonsense = ring.nonsense();
     let good = ring.read(&file, 0, vec![0; 5]).unwrap();
     ring.submit().unwrap();
     // `take` hands over nothing, so both are with Linux already.
@@ -382,6 +384,172 @@ fn a_dropped_ring_does_not_carry_out_what_was_never_submitted() {
     assert_eq!(Arc::strong_count(&writer), 1);
     drop(writer);
     assert_eq!(rest(&reader), b"");
+}
+
+#[test]
+fn an_answer_that_finds_the_queue_full_is_taken_later() {
+    let (empty, mut writer) = pipe_ends();
+    let mut ring = Ring::new(1).unwrap();
+    writer.write_all(b"1").unwrap();
+    let old = ring.read(&empty, 0, vec![0; 1]).unwrap();
+    assert_eq!(ring.wait().unwrap().buffer, b"1");
+    // The queue has room for two answers, and these two say that there was nothing to cancel.
+    ring.cancel(old).unwrap();
+    ring.cancel(old).unwrap();
+    writer.write_all(b"2").unwrap();
+    ring.read(&empty, 0, vec![0; 1]).unwrap();
+    ring.submit().unwrap();
+    let start = Instant::now();
+    let done = loop {
+        if let Some(done) = ring.take() {
+            break done;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "the answer never came");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(done.buffer, b"2");
+}
+
+/// A listener on this machine and a number of connections to it that nobody has accepted.
+fn connections(count: usize) -> (Arc<TcpListener>, Vec<TcpStream>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    (Arc::new(listener), (0..count).map(|_| TcpStream::connect(address).unwrap()).collect())
+}
+
+/// The number of Linux's error.
+fn code(done: Done) -> Option<i32> {
+    done.result.unwrap_err().raw_os_error()
+}
+
+const CANCELED: i32 = 125;
+/// What a cancelled `receive` can say on Linux 5.6.
+const INTERRUPTED: i32 = 4;
+
+#[test]
+fn a_ring_serves_connections_in_the_order_in_which_they_speak() {
+    let (listener, mut clients) = connections(2);
+    let mut ring = Ring::new(4).unwrap();
+    let mut servers = Vec::new();
+    for client in &clients {
+        let asked = ring.accept(&listener).unwrap();
+        let done = ring.wait().unwrap();
+        assert_eq!((done.ticket, done.result.unwrap(), done.buffer.len()), (asked, 0, 0));
+        let server = done.accepted.unwrap();
+        assert_eq!(server.peer_addr().unwrap(), client.local_addr().unwrap());
+        // SAFETY: it only reads the descriptor's flags.
+        assert_eq!(unsafe { fcntl(server.as_raw_fd(), 1) }, 1, "a program that this one starts would get it");
+        servers.push(Arc::new(server));
+    }
+    let first = ring.receive(&servers[0], vec![0; 100]).unwrap();
+    let second = ring.receive(&servers[1], vec![0; 100]).unwrap();
+    ring.submit().unwrap();
+    for (ticket, index, text) in [(second, 1, "from two"), (first, 0, "from one")] {
+        clients[index].write_all(text.as_bytes()).unwrap();
+        let done = ring.wait().unwrap();
+        assert_eq!((done.ticket, done.accepted.is_none()), (ticket, true));
+        let count = done.result.unwrap();
+        assert_eq!((&done.buffer[..count], done.buffer.len()), (text.as_bytes(), 100));
+        let sent = ring.send(&servers[index], text.to_uppercase().into_bytes()).unwrap();
+        let done = ring.wait().unwrap();
+        assert_eq!((done.ticket, done.result.unwrap()), (sent, text.len()));
+        let mut answer = vec![0; text.len()];
+        clients[index].read_exact(&mut answer).unwrap();
+        assert_eq!(answer, text.to_uppercase().into_bytes());
+    }
+}
+
+#[test]
+fn the_end_of_a_connection_is_0_bytes_and_then_an_error() {
+    let (listener, clients) = connections(1);
+    let server = Arc::new(listener.accept().unwrap().0);
+    let mut ring = Ring::new(4).unwrap();
+    // With an empty buffer 0 bytes would come while the other side is still there.
+    assert!(ring.receive(&server, Vec::new()).is_err());
+    drop(clients);
+    ring.receive(&server, vec![0; 10]).unwrap();
+    assert_eq!(ring.wait().unwrap().result.unwrap(), 0);
+    // The first bytes still go out, and the other side answers that it is gone.
+    let mut last = Ok(0);
+    for _ in 0..100 {
+        ring.send(&server, b"anyone?".to_vec()).unwrap();
+        last = ring.wait().unwrap().result;
+        if last.is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(last.unwrap_err().kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset));
+}
+
+#[test]
+fn a_timer_ends_a_wait_and_the_request_can_be_cancelled() {
+    let (listener, mut clients) = connections(1);
+    let server = Arc::new(listener.accept().unwrap().0);
+    let mut ring = Ring::new(4).unwrap();
+    let asked = ring.receive(&server, vec![7; 10]).unwrap();
+    let hour = ring.timer(Duration::from_secs(3600)).unwrap();
+    let start = Instant::now();
+    let soon = ring.timer(Duration::from_millis(30)).unwrap();
+    let done = ring.wait().unwrap();
+    assert_eq!((done.ticket, done.result.unwrap(), done.buffer.len()), (soon, 0, 0));
+    assert!(start.elapsed() >= Duration::from_millis(30));
+
+    ring.cancel(asked).unwrap();
+    let done = ring.wait().unwrap();
+    assert_eq!((done.ticket, &done.buffer), (asked, &vec![7; 10]));
+    assert!(matches!(code(done), Some(CANCELED | INTERRUPTED)));
+    ring.cancel(hour).unwrap();
+    let done = ring.wait().unwrap();
+    assert_eq!((done.ticket, done.buffer.len()), (hour, 0));
+    assert_eq!(code(done), Some(CANCELED));
+    // What was cancelled took nothing.
+    clients[0].write_all(b"later").unwrap();
+    let mut text = [0; 5];
+    (&*server).read_exact(&mut text).unwrap();
+    assert_eq!(&text, b"later");
+}
+
+#[test]
+fn cancelling_what_has_its_answer_changes_nothing() {
+    let (empty, mut writer) = pipe_ends();
+    let mut ring = Ring::new(1).unwrap();
+    writer.write_all(b"1").unwrap();
+    let old = ring.read(&empty, 0, vec![0; 1]).unwrap();
+    assert_eq!(ring.wait().unwrap().buffer, b"1");
+    // The new request has the old one's place.
+    let new = ring.read(&empty, 0, vec![0; 1]).unwrap();
+    ring.cancel(old).unwrap();
+    writer.write_all(b"2").unwrap();
+    let done = ring.wait().unwrap();
+    assert_eq!((done.ticket, done.buffer), (new, b"2".to_vec()));
+
+    // Before Linux has seen the request, and again while the first queue is full.
+    let asked = ring.read(&empty, 0, vec![0; 1]).unwrap();
+    ring.cancel(asked).unwrap();
+    ring.cancel(asked).unwrap();
+    assert_eq!(code(ring.wait().unwrap()), Some(CANCELED));
+}
+
+#[test]
+fn a_dropped_ring_closes_the_connection_that_nobody_took() {
+    let (listener, mut clients) = connections(1);
+    let mut ring = Ring::new(4).unwrap();
+    ring.accept(&listener).unwrap();
+    ring.submit().unwrap();
+    // This one waits, and the next two are never submitted.
+    ring.accept(&listener).unwrap();
+    let hour = ring.timer(Duration::from_secs(3600)).unwrap();
+    ring.submit().unwrap();
+    ring.accept(&listener).unwrap();
+    ring.cancel(hour).unwrap();
+    ring.close().unwrap();
+    assert_eq!((ring.under_way(), Arc::strong_count(&listener)), (0, 1));
+    clients[0].set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(clients[0].read(&mut [0; 1]).unwrap(), 0);
+    // And none of the cancelled requests takes the next connection.
+    let next = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    assert_eq!(listener.accept().unwrap().1, next.local_addr().unwrap());
 }
 
 /// Makes `io_uring_setup` fail with this error in this process from now on, as a container does.

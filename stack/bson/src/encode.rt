@@ -1,0 +1,126 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A writer that bounds every append and patches lengths in one output buffer.
+
+use crate::{EncodeError as Error, MAX_BYTES, MAX_DEPTH, MAX_ELEMENTS, Value};
+
+/// The frame under construction and its remaining element budget.
+struct Writer {
+    bytes: Vec<u8>,
+    left: usize,
+}
+
+impl Writer {
+    /// Appends a span only if it fits within the output limit.
+    fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > MAX_BYTES - self.bytes.len() {
+            return Err(Error::Bytes);
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Starts a document or array with four bytes reserved for its length.
+    fn start(&mut self, depth: usize) -> Result<usize, Error> {
+        if depth >= MAX_DEPTH {
+            return Err(Error::Depth);
+        }
+        let start = self.bytes.len();
+        self.append(&[0; 4])?;
+        Ok(start)
+    }
+
+    /// Writes the closing zero and includes it in the patched length.
+    fn finish(&mut self, start: usize) -> Result<(), Error> {
+        self.append(&[0])?;
+        let length = (self.bytes.len() - start) as i32;
+        self.bytes[start..start + 4].copy_from_slice(&length.to_le_bytes());
+        Ok(())
+    }
+
+    /// Writes a document in the order of its named elements.
+    fn document(&mut self, values: &[(String, Value)], depth: usize) -> Result<(), Error> {
+        let start = self.start(depth)?;
+        for (name, value) in values {
+            self.element(name, value, depth)?;
+        }
+        self.finish(start)
+    }
+
+    /// Writes an array with successive decimal indices in place of its names.
+    fn array(&mut self, values: &[Value], depth: usize) -> Result<(), Error> {
+        let start = self.start(depth)?;
+        for (index, value) in values.iter().enumerate() {
+            self.element(&index.to_string(), value, depth)?;
+        }
+        self.finish(start)
+    }
+
+    /// Writes one tagged value and accounts for its name and payload.
+    fn element(&mut self, name: &str, value: &Value, depth: usize) -> Result<(), Error> {
+        if self.left == 0 {
+            return Err(Error::Elements);
+        }
+        self.left -= 1;
+        if name.len() > MAX_BYTES - self.bytes.len() {
+            return Err(Error::Bytes);
+        }
+        if name.as_bytes().contains(&0) {
+            return Err(Error::NameContainsZero);
+        }
+        self.append(&[tag(value)])?;
+        self.append(name.as_bytes())?;
+        self.append(&[0])?;
+        match value {
+            Value::Double(n) => self.append(&n.to_le_bytes()),
+            Value::String(text) => {
+                if text.len() >= MAX_BYTES {
+                    return Err(Error::Bytes);
+                }
+                self.append(&((text.len() + 1) as i32).to_le_bytes())?;
+                self.append(text.as_bytes())?;
+                self.append(&[0])
+            }
+            Value::Document(values) => self.document(values, depth + 1),
+            Value::Array(values) => self.array(values, depth + 1),
+            Value::Binary(bytes) => {
+                if bytes.len() > MAX_BYTES {
+                    return Err(Error::Bytes);
+                }
+                self.append(&(bytes.len() as i32).to_le_bytes())?;
+                self.append(&[0])?;
+                self.append(bytes)
+            }
+            Value::ObjectId(bytes) => self.append(bytes),
+            Value::Bool(flag) => self.append(&[*flag as u8]),
+            Value::DateTime(n) | Value::Int64(n) => self.append(&n.to_le_bytes()),
+            Value::Null => Ok(()),
+            Value::Int32(n) => self.append(&n.to_le_bytes()),
+        }
+    }
+}
+
+/// Selects the BSON tag of a value, including its integer width.
+fn tag(value: &Value) -> u8 {
+    match value {
+        Value::Double(_) => 0x01,
+        Value::String(_) => 0x02,
+        Value::Document(_) => 0x03,
+        Value::Array(_) => 0x04,
+        Value::Binary(_) => 0x05,
+        Value::ObjectId(_) => 0x07,
+        Value::Bool(_) => 0x08,
+        Value::DateTime(_) => 0x09,
+        Value::Null => 0x0a,
+        Value::Int32(_) => 0x10,
+        Value::Int64(_) => 0x12,
+    }
+}
+
+/// Encodes a document and returns bytes only when every element fits.
+pub(super) fn root(document: &[(String, Value)]) -> Result<Vec<u8>, Error> {
+    let mut writer = Writer { bytes: Vec::new(), left: MAX_ELEMENTS };
+    writer.document(document, 0)?;
+    Ok(writer.bytes)
+}

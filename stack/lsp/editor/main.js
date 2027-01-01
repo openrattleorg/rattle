@@ -3,7 +3,7 @@
 //
 // The editor's side of the Rattle language server: starts the program that the
 // user's own settings name, and shows its errors, hovers, definitions,
-// references, completions and renames. It has no other parts, downloads nothing and
+// references, completions, renames and the parameters of a call. It has no other parts, downloads nothing and
 // sends nothing.
 "use strict";
 
@@ -51,6 +51,7 @@ function activate(context) {
         languages.registerReferenceProvider(FILES, {provideReferences: references}),
         languages.registerCompletionItemProvider(FILES, {provideCompletionItems: completion}, ".", ":"),
         languages.registerRenameProvider(FILES, {prepareRename, provideRenameEdits: rename}),
+        languages.registerSignatureHelpProvider(FILES, {provideSignatureHelp: signature}, "(", ","),
     );
     return restart();
 }
@@ -248,6 +249,17 @@ function symbol({name, kind, range: whole, selectionRange, children = []}) {
     const item = new vscode.DocumentSymbol(name, "", kind - 1, range(whole), range(selectionRange));
     item.children = children.map(symbol);
     return item;
+}
+
+async function signature(document, position) {
+    const found = await ask("signatureHelp", document, position);
+    if (!found) return null;
+    const signatures = found.signatures.map(({label, documentation, parameters}) => {
+        const one = new vscode.SignatureInformation(label, documentation && new vscode.MarkdownString(documentation.value));
+        return Object.assign(one, {parameters: parameters.map((it) => new vscode.ParameterInformation(it.label))});
+    });
+    const {activeSignature, activeParameter} = found;
+    return Object.assign(new vscode.SignatureHelp(), {signatures, activeSignature, activeParameter});
 }
 
 function notice(method, params) {

@@ -29,6 +29,8 @@ use encoding::Keys;
 use memo::{Memo, Suits};
 use std::marker::Model;
 
+/// The items of one library, either made here or packed in a file. Those of a file are decoded one by
+/// one, when they are first used, and then kept.
 #[derive(Drop)]
 pub struct Shelf {
     /// It is empty if there is a file.
@@ -67,6 +69,7 @@ struct Place {
 }
 
 impl Place {
+    /// The place at `position` in `file`. It doesn't check that the file has an item there.
     #[inline]
     fn of(file: &Packed, position: usize) -> Self
         ensures { IsPlace file.now position result }
@@ -87,6 +90,8 @@ impl Suits<Place> for Item {
 
 const CHUNK: usize = 16;
 
+/// The cells of `CHUNK` items in a row. They are made together when one of them is first used, so a
+/// shelf starts with few memos. The cells of the last chunk may go past the file's end.
 #[derive(Drop)]
 struct Chunk {
     cells: Vec<Cell>,
@@ -100,6 +105,7 @@ impl Suits<Place> for Chunk {
     };
 }
 
+/// All the items of a file, decoded, as [`Shelf::all`] keeps them.
 #[derive(Drop)]
 struct Unpacked {
     items: List<Item>,
@@ -112,6 +118,7 @@ impl Suits<Option<Packed>> for Unpacked {
 }
 
 impl Shelf {
+    /// A shelf of items that need no decoding. It has no file, so `packed_len` and the like give `None`.
     pub(super) fn made(items: List<Item>) -> Self {
         let file = None;
         let all = Memo::new(&file);
@@ -124,6 +131,8 @@ impl Shelf {
         }
     }
 
+    /// A shelf of the items in `file`, none of which this decodes. It is `None` if the file
+    /// names a stand-in that it doesn't have, or has no stand-in for some row.
     pub(super) fn packed(file: Packed) -> Option<Self> {
         let count = whole_rows::<Item>(&file)?;
         let chunks = memos(&file, 0, CHUNK, count / CHUNK + 1);
@@ -138,6 +147,8 @@ impl Shelf {
         })
     }
 
+    /// The items that take no decoding: all of them if they were made here, or else the few that the file
+    /// keeps whole. Those have an order of their own, so an index into them isn't an item's position.
     pub(super) fn unpacked(&self) -> &[Item] {
         match &self.file {
             Some(file) => file.kept(),
@@ -145,6 +156,7 @@ impl Shelf {
         }
     }
 
+    /// How many items the file has, or `None` if the items were made here.
     pub(crate) fn packed_len(&self) -> Option<usize> {
         Some(self.file.as_ref()?.len())
     }
@@ -155,6 +167,8 @@ impl Shelf {
         Some(self.file.as_ref()?.position_of(id))
     }
 
+    /// The ids of the file's items, with the index to search them by. This copies none of them. It is
+    /// `None` if the items were made here.
     pub(crate) fn stored_ids(&self) -> Option<Keys>
         ensures { IfSome result (λ it. AreIdsOf self.now it.keys) }
     {
@@ -164,6 +178,8 @@ impl Shelf {
         }
     }
 
+    /// The same ids as a slice, which the first call copies out of the file. It is `None` if the items
+    /// were made here.
     pub(crate) fn packed_ids(&self) -> Option<&[ItemId]>
         ensures { IfSome result (λ it. AreIdsOf self.now it.now) }
     {
@@ -173,6 +189,8 @@ impl Shelf {
         }
     }
 
+    /// The item at `position`, which is `None` only past the end. The first call for a packed item
+    /// decodes it and keeps it. Bytes that don't decode give the item's stand-in, and not `None`.
     #[inline]
     pub(crate) fn get(&self, position: usize) -> Option<&Item>
         ensures { option_copied result ≡ slice_get self.now position }
@@ -217,6 +235,10 @@ impl Shelf {
         }
     }
 
+    /// Whether the item at `position` has this path, or `None` if there is no item. This decodes the item
+    /// only if the file's bytes for it can't be read. It compares the path that the file has, also if the rest
+    /// of the item doesn't decode, while [`Self::path`] may then give a stand-in's. A file with more rows than
+    /// ids can give `Some` past the last item.
     pub(crate) fn has_path(&self, position: usize, path: &[u8]) -> Option<bool> {
         match &self.file {
             Some(file) if let Some(has) = file.has_path(position, path) => Some(has),
@@ -224,6 +246,9 @@ impl Shelf {
         }
     }
 
+    /// Whether the files of both shelves have the same bytes for these two items, once unspliced. `false`
+    /// doesn't say that the items differ: one that is made here, or that its file keeps whole, has
+    /// no such bytes.
     pub(super) fn packs_like(&self, position: usize, other: &Shelf, in_other: usize) -> bool {
         matches!(
             (&self.file, &other.file),
@@ -231,6 +256,7 @@ impl Shelf {
         )
     }
 
+    /// All the items, in the order of their positions. The first call decodes those of a file.
     pub(super) fn all(&self) -> &[Item]
         ensures { result.now ≡ self.now }
     {
@@ -246,6 +272,8 @@ impl Shelf {
         all.items.as_slice()
     }
 
+    /// Clones of the first `count` items, which decodes them. `count` has to be the number of all of
+    /// them: this is what [`Self::all`] keeps.
     fn first(&self, count: usize) -> List<Item>
         requires { count ≡ length self.now }
         ensures { result ≡ self.now }
@@ -269,6 +297,9 @@ impl Shelf {
         }
     }
 
+    /// Whether `items` have all that these items mention. It tests what the file lists and the items
+    /// that it keeps whole, and decodes nothing. `false` can also mean that this can't tell, so the caller
+    /// then tries another check.
     pub(crate) fn are_known_to(&self, items: &Items) -> bool
         ensures { IsTrue result → All (KnowsItem items.now) self.now }
     {
@@ -301,6 +332,8 @@ fn whole_rows<R: Reader>(file: &Packed) -> Option<usize>
     Some(count)
 }
 
+/// `count` empty memos, for the positions `first`, `first + step` and so on. It doesn't check that the
+/// file has an item at each: the last ones may be past its end.
 fn memos<T: Suits<Place> + Drop + Sync>(
     file: &Packed,
     first: usize,
@@ -319,6 +352,8 @@ fn memos<T: Suits<Place> + Drop + Sync>(
     memos
 }
 
+/// The cell of the item at `position`, which may still be empty. `chunk` has to be the one that this
+/// position falls in. If it has no cells yet, this makes them.
 #[inline(always)]
 fn cell_at<'a>(chunk: &'a Memo<Place, Chunk>, file: &Packed, position: usize) -> &'a Cell
     requires { IsPlace file.now (position / 16 * 16) chunk.now × (position < 2 ^ 63) }
@@ -331,6 +366,8 @@ fn cell_at<'a>(chunk: &'a Memo<Place, Chunk>, file: &Packed, position: usize) ->
     &chunk.cells[position % CHUNK]
 }
 
+/// Gives `chunk` its cells, all empty, where `first` is the position of its first item. This is apart
+/// from [`cell_at`], which is inlined, because it runs only when a chunk is first used.
 #[inline(never)]
 fn first_in<'a>(chunk: &'a Memo<Place, Chunk>, file: &Packed, first: usize) -> &'a Chunk
     requires { IsPlace file.now first chunk.now × (first < 2 ^ 63) }
@@ -343,6 +380,8 @@ fn first_in<'a>(chunk: &'a Memo<Place, Chunk>, file: &Packed, first: usize) -> &
     })
 }
 
+/// Decodes the item at `position` and keeps it in `cell`, which has to be the cell of that position.
+/// It is `None` if the file has no item there.
 #[inline(never)]
 fn first_use<'a>(cell: &'a Cell, file: &Packed, position: usize) -> Option<&'a Item>
     requires { IsPlace file.now position cell.now }

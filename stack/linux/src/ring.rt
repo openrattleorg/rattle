@@ -1,7 +1,7 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `io_uring`: reads and writes that Linux carries out while the program goes on.
+//! `io_uring`: operations on files and sockets that Linux carries out while the program goes on.
 //!
 //! The program and Linux share two queues. Requests go into one, and their answers come back in the other, in any
 //! order. Linux uses a request's buffer until its answer is there, so the ring owns the buffer for that time, and
@@ -12,9 +12,11 @@ use std::ffi::c_long;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::mem;
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 unsafe extern "C" {
     /// Makes the system call with this number, or gives -1.
@@ -27,19 +29,30 @@ const ENTER: c_long = 426;
 const OFFSET_RINGS: u64 = 0;
 const OFFSET_REQUESTS: u64 = 0x1000_0000;
 /// Both queues are in one mapping, no answer is ever dropped, and Linux is done with a request's own record once
-/// it has been submitted. Linux has all three since 5.5.
-const FEATURES: u32 = 1 | 2 | 4;
+/// it has been submitted. Linux has all three since 5.5. The fourth came with 5.6, as reading, writing, sending and
+/// receiving did, and the ring doesn't use it.
+const FEATURES: u32 = 1 | 2 | 4 | 8;
 const GET_ANSWERS: c_long = 1;
 
 const FSYNC: u8 = 3;
+const TIMER: u8 = 11;
+const ACCEPT: u8 = 13;
 const CANCEL: u8 = 14;
 const READ: u8 = 22;
 const WRITE: u8 = 23;
+const SEND: u8 = 26;
+const RECEIVE: u8 = 27;
+
+/// A program that this one starts doesn't get the accepted connection.
+const CLOSE_ON_EXEC: u32 = 0x8_0000;
+/// Sending to a connection that the other side has closed is an error and no `SIGPIPE`.
+const NO_SIGNAL: u32 = 0x4000;
 
 const EPERM: i32 = 1;
 const EINTR: i32 = 4;
 const EBUSY: i32 = 16;
 const ENOSYS: i32 = 38;
+const ETIME: i32 = 62;
 
 /// The bytes of a request and of an answer.
 const REQUEST: usize = 64;
@@ -49,7 +62,7 @@ const MOST: usize = 0x7fff_f000;
 /// The name of a request to cancel another, which has no ticket.
 const NO_TICKET: u64 = u64::MAX;
 
-/// Names one request of a ring.
+/// Names one request of a ring. After 4,294,967,295 further requests the same name can come again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ticket(u64);
 
@@ -57,18 +70,53 @@ pub struct Ticket(u64);
 #[derive(Debug)]
 pub struct Done {
     pub ticket: Ticket,
-    /// The buffer that the request was given, with its old length. An `fsync` has an empty one.
+    /// The buffer that the request was given, with its old length. A request without one gives an empty one.
     pub buffer: Vec<u8>,
-    /// How many bytes were moved, which can be fewer than the buffer has.
+    /// How many bytes were moved, which can be fewer than the buffer has. 0 for what moves none.
     pub result: io::Result<usize>,
+    /// The connection that `accept` took.
+    pub accepted: Option<TcpStream>,
+}
+
+/// What a request works on. It stays open until the answer is there.
+enum Target {
+    File(Arc<File>),
+    Stream(Arc<TcpStream>),
+    Listener(Arc<TcpListener>),
+    Nothing,
+}
+
+impl Target {
+    /// The descriptor for Linux, or -1.
+    fn descriptor(&self) -> i32 {
+        match self {
+            Target::File(file) => file.as_raw_fd(),
+            Target::Stream(stream) => stream.as_raw_fd(),
+            Target::Listener(listener) => listener.as_raw_fd(),
+            Target::Nothing => -1,
+        }
+    }
 }
 
 /// What Linux may use until the answer is there.
 struct Request {
     ticket: u64,
+    kind: u8,
+    /// For a timer it is the time, as Linux reads it.
     buffer: Vec<u8>,
     /// Keeps the descriptor open.
-    _file: Arc<File>,
+    _target: Target,
+}
+
+/// A record of the first queue. What is 0 means nothing to Linux.
+struct Record {
+    kind: u8,
+    descriptor: i32,
+    offset: u64,
+    address: u64,
+    len: u32,
+    flags: u32,
+    name: u64,
 }
 
 /// Where a queue's numbers are in the mapping of both queues.
@@ -99,6 +147,11 @@ pub struct Ring {
     free: Vec<usize>,
     /// The high half of the next ticket.
     round: u32,
+    /// How many requests to cancel another have no answer.
+    cancels: usize,
+    /// Answers may be waiting in Linux because the second queue had no room. It has room for every request in `open`,
+    /// so this takes requests to cancel.
+    crowded: bool,
 }
 
 impl Ring {
@@ -106,7 +159,7 @@ impl Ring {
     /// as many under way. Linux takes a size from 1 to 32768.
     ///
     /// The error is `Unsupported` where the system doesn't let the program use `io_uring`, as in many containers, or
-    /// is older than Linux 5.5.
+    /// is older than Linux 5.6.
     pub fn new(size: u32) -> io::Result<Ring> {
         // Linux's `io_uring_params`, whose numbers all have 32 bits but for two addresses that stay 0.
         let mut settings = [0u32; 30];
@@ -122,7 +175,7 @@ impl Ring {
         // SAFETY: Linux has just opened this descriptor, and nothing else has it.
         let file = unsafe { File::from_raw_fd(answer as i32) };
         if settings[5] & FEATURES != FEATURES {
-            return Err(io::Error::new(ErrorKind::Unsupported, "this io_uring is older than Linux 5.5"));
+            return Err(io::Error::new(ErrorKind::Unsupported, "this io_uring is older than Linux 5.6"));
         }
         let at = |index: usize| settings[index] as usize;
         let (size, most) = (settings[0], settings[1]);
@@ -137,7 +190,7 @@ impl Ring {
         let answers = Queue { head: at(20), tail: at(21), mask: most - 1, items: at(25) };
         let open = (0..most).map(|_| None).collect();
         let free = (0..most as usize).rev().collect();
-        Ok(Ring { file, queues, records, requests, answers, size, queued: 0, open, free, round: 0 })
+        Ok(Ring { file, queues, records, requests, answers, size, queued: 0, open, free, round: 0, cancels: 0, crowded: false })
     }
 
     /// One of the numbers that Linux and the program both read and write.
@@ -155,22 +208,69 @@ impl Ring {
     /// Asks for bytes of `file` from `offset` on, as many as `buffer` is long. `Err` gives the buffer back: the ring
     /// holds no more requests without an answer, or Linux takes none just now. Take an answer and ask again.
     pub fn read(&mut self, file: &Arc<File>, offset: u64, buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
-        self.request(READ, file, offset, buffer)
+        self.request(READ, Target::File(file.clone()), offset, buffer)
     }
 
     /// Asks to write all of `buffer` to `file` at `offset`. `Err` gives the buffer back, as in `read`.
     pub fn write(&mut self, file: &Arc<File>, offset: u64, buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
-        self.request(WRITE, file, offset, buffer)
+        self.request(WRITE, Target::File(file.clone()), offset, buffer)
     }
 
     /// Asks that what was written to `file` is on the disk. It doesn't wait for writes that have no answer yet, so
     /// take their answers first. `None` if the ring is full, as in `read`.
     pub fn fsync(&mut self, file: &Arc<File>) -> Option<Ticket> {
-        self.request(FSYNC, file, 0, Vec::new()).ok()
+        self.request(FSYNC, Target::File(file.clone()), 0, Vec::new()).ok()
+    }
+
+    /// Asks for the next connection of `listener`, which is in `Done::accepted`. `None` if the ring is full, as in
+    /// `read`.
+    pub fn accept(&mut self, listener: &Arc<TcpListener>) -> Option<Ticket> {
+        self.request(ACCEPT, Target::Listener(listener.clone()), 0, Vec::new()).ok()
+    }
+
+    /// Asks for the next bytes of a connection, at least one and at most as many as `buffer` is long. 0 bytes mean that
+    /// the other side sends no more. `Err` gives the buffer back, as in `read`, and also if it is empty: the answer
+    /// would be 0 bytes then, whatever the other side does.
+    pub fn receive(&mut self, stream: &Arc<TcpStream>, buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
+        if buffer.is_empty() {
+            return Err(buffer);
+        }
+        self.request(RECEIVE, Target::Stream(stream.clone()), 0, buffer)
+    }
+
+    /// Asks to send `buffer`. The answer says how many bytes Linux took, which can be fewer. Two requests on the same
+    /// connection can be carried out in any order, so send the next one after this answer. `Err` gives the buffer
+    /// back, as in `read`.
+    pub fn send(&mut self, stream: &Arc<TcpStream>, buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
+        self.request(SEND, Target::Stream(stream.clone()), 0, buffer)
+    }
+
+    /// Asks for an answer after this time, counted from when Linux takes the request. `None` if the ring is full, as
+    /// in `read`. A request that has to end by then is cancelled when this answer comes first.
+    pub fn timer(&mut self, time: Duration) -> Option<Ticket> {
+        // Linux reads two numbers of 64 bits with a sign: seconds and nanoseconds.
+        let seconds = time.as_secs().min(i64::MAX as u64);
+        let mut wanted = seconds.to_ne_bytes().to_vec();
+        wanted.extend((time.subsec_nanos() as u64).to_ne_bytes());
+        self.request(TIMER, Target::Nothing, 0, wanted).ok()
+    }
+
+    /// Asks Linux to give up a request. Its answer still comes: the error `ECANCELED`, or what it had done by then.
+    /// On Linux 5.6 the error of `accept` and `receive` can be `Interrupted` instead. Nothing happens if its answer was
+    /// taken already. An error means that Linux takes no more requests just now.
+    pub fn cancel(&mut self, ticket: Ticket) -> io::Result<()> {
+        if self.queued == self.size {
+            self.submit()?;
+        }
+        if self.queued == self.size {
+            return Err(io::Error::from(ErrorKind::WouldBlock));
+        }
+        self.queue_cancel(ticket.0);
+        Ok(())
     }
 
     /// Queues a request and takes over what Linux needs for it.
-    fn request(&mut self, kind: u8, file: &Arc<File>, offset: u64, mut buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
+    fn request(&mut self, kind: u8, target: Target, offset: u64, mut buffer: Vec<u8>) -> Result<Ticket, Vec<u8>> {
         if self.queued == self.size && self.submit().is_err() || self.queued == self.size {
             return Err(buffer);
         }
@@ -178,25 +278,41 @@ impl Ring {
         let ticket = (self.round as u64) << 32 | place as u64;
         self.round = (self.round + 1) % u32::MAX;
         let (address, len) = match kind {
-            FSYNC => (0, 0),
+            FSYNC | ACCEPT => (0, 0),
+            // One time.
+            TIMER => (buffer.as_mut_ptr() as u64, 1),
             _ => (buffer.as_mut_ptr() as u64, buffer.len().min(MOST) as u32),
         };
         // To Linux, -1 is the file's own position. No file is that long, so the answer has to be an error.
         let offset = if offset == u64::MAX { 1 << 63 } else { offset };
-        self.open[place] = Some(Request { ticket, buffer, _file: file.clone() });
-        self.queue(kind, file.as_raw_fd(), offset, address, len, ticket);
+        let flags = match kind {
+            ACCEPT => CLOSE_ON_EXEC,
+            SEND => NO_SIGNAL,
+            _ => 0,
+        };
+        let descriptor = target.descriptor();
+        self.open[place] = Some(Request { ticket, kind, buffer, _target: target });
+        self.queue(Record { kind, descriptor, offset, address, len, flags, name: ticket });
         Ok(Ticket(ticket))
     }
 
+    /// Queues a request to cancel the one with this name. The first queue has room for it.
+    fn queue_cancel(&mut self, name: u64) {
+        self.cancels += 1;
+        self.crowded = true;
+        self.queue(Record { kind: CANCEL, descriptor: -1, offset: 0, address: name, len: 0, flags: 0, name: NO_TICKET });
+    }
+
     /// Writes a record into the first queue, which has room for it.
-    fn queue(&mut self, kind: u8, file: i32, offset: u64, address: u64, len: u32, name: u64) {
+    fn queue(&mut self, wanted: Record) {
         let mut record = [0; REQUEST];
-        record[0] = kind;
-        record[4..8].copy_from_slice(&file.to_ne_bytes());
-        record[8..16].copy_from_slice(&offset.to_ne_bytes());
-        record[16..24].copy_from_slice(&address.to_ne_bytes());
-        record[24..28].copy_from_slice(&len.to_ne_bytes());
-        record[32..40].copy_from_slice(&name.to_ne_bytes());
+        record[0] = wanted.kind;
+        record[4..8].copy_from_slice(&wanted.descriptor.to_ne_bytes());
+        record[8..16].copy_from_slice(&wanted.offset.to_ne_bytes());
+        record[16..24].copy_from_slice(&wanted.address.to_ne_bytes());
+        record[24..28].copy_from_slice(&wanted.len.to_ne_bytes());
+        record[28..32].copy_from_slice(&wanted.flags.to_ne_bytes());
+        record[32..40].copy_from_slice(&wanted.name.to_ne_bytes());
         let tail = self.number(self.requests.tail).load(Ordering::Relaxed);
         let index = (tail & self.requests.mask) as usize;
         self.records.write(index * REQUEST, &record).expect("the record is in the mapping");
@@ -249,8 +365,8 @@ impl Ring {
 
     /// Queues a request that Linux doesn't know.
     #[cfg(test)]
-    pub(crate) fn nonsense(&mut self, file: &Arc<File>) -> Ticket {
-        self.request(255, file, 0, Vec::new()).expect("there is room")
+    pub(crate) fn nonsense(&mut self) -> Ticket {
+        self.request(255, Target::Nothing, 0, Vec::new()).expect("there is room")
     }
 
     /// An answer that is there already, if there is one.
@@ -259,7 +375,15 @@ impl Ring {
             let head = self.number(self.answers.head).load(Ordering::Relaxed);
             // What Linux wrote before this number is there once it has been read.
             if head == self.number(self.answers.tail).load(Ordering::Acquire) {
-                return None;
+                if !self.crowded {
+                    return None;
+                }
+                // SAFETY: it hands over no request and only lets Linux move answers into the queue.
+                unsafe { syscall(ENTER, self.file.as_raw_fd() as c_long, 0 as c_long, 0 as c_long, GET_ANSWERS, 0 as c_long, 0 as c_long) };
+                if head == self.number(self.answers.tail).load(Ordering::Acquire) {
+                    self.crowded = self.cancels > 0;
+                    return None;
+                }
             }
             let mut answer = [0; ANSWER];
             let at = self.answers.items + (head & self.answers.mask) as usize * ANSWER;
@@ -269,14 +393,31 @@ impl Ring {
             let name = u64::from_ne_bytes(answer[..8].try_into().expect("8 bytes"));
             let result = i32::from_ne_bytes(answer[8..12].try_into().expect("4 bytes"));
             if name == NO_TICKET {
+                self.cancels -= 1;
                 continue;
             }
             let place = name as u32 as usize;
-            let request = self.open[place].take().expect("Linux answers each request once");
+            let mut request = self.open[place].take().expect("Linux answers each request once");
             assert_eq!(request.ticket, name, "Linux answers each request once");
             self.free.push(place);
-            let result = if result < 0 { Err(io::Error::from_raw_os_error(-result)) } else { Ok(result as usize) };
-            return Some(Done { ticket: Ticket(name), buffer: request.buffer, result });
+            let (mut number, mut accepted) = (result, None);
+            match request.kind {
+                // SAFETY: Linux has just opened this descriptor for the request, and nothing else has it.
+                ACCEPT if result >= 0 => {
+                    accepted = Some(unsafe { TcpStream::from_raw_fd(result) });
+                    number = 0;
+                }
+                TIMER => {
+                    request.buffer = Vec::new();
+                    // The time has passed, which is what was asked for.
+                    if result == -ETIME {
+                        number = 0;
+                    }
+                }
+                _ => {}
+            }
+            let result = if number < 0 { Err(io::Error::from_raw_os_error(-number)) } else { Ok(number as usize) };
+            return Some(Done { ticket: Ticket(name), buffer: request.buffer, result, accepted });
         }
     }
 
@@ -304,7 +445,12 @@ impl Ring {
             let mut name = [0; 8];
             let record = (tail.wrapping_sub(index) & self.requests.mask) as usize;
             self.records.read(record * REQUEST + 32, &mut name)?;
-            let place = u64::from_ne_bytes(name) as u32 as usize;
+            let name = u64::from_ne_bytes(name);
+            if name == NO_TICKET {
+                self.cancels -= 1;
+                continue;
+            }
+            let place = name as u32 as usize;
             self.open[place] = None;
             self.free.push(place);
         }
@@ -317,7 +463,7 @@ impl Ring {
                 // The answers so far make room for the next ones.
                 while self.take().is_some() {}
             }
-            self.queue(CANCEL, -1, 0, name, 0, NO_TICKET);
+            self.queue_cancel(name);
         }
         while self.under_way() > 0 {
             self.wait()?;

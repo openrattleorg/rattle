@@ -18,6 +18,7 @@ with it over standard input and output. AnTT files have
 | Document symbols: fields in their type, methods in their `impl` | The text of the file |
 | Workspace symbols: search for a declaration by name | The outlines of the files in the workspace |
 | Rename | Names and scopes, and only where no place is in doubt |
+| Signature help: the parameters of the call that you type | The text of the crate, and only where one function is certain |
 
 ## Errors
 
@@ -145,6 +146,24 @@ you have typed since. An editor that can't take versions gets the changes alone.
 Expect a refusal for most fields and for many methods. A name that only a macro's output has is not seen, so build the
 crate after a rename.
 
+## Signature help
+
+A wrong list of parameters is worse than none, so there is an answer only if
+the text of the crate says which one function is called:
+
+- a function, by the rules of scope: blocks, modules, `use` with `as`, `{}` and
+  `*`, `crate::`, `self::` and `super::`;
+- `Type::name`, `Trait::name` and `Self::name`;
+- a method of `self`, or of a variable whose type is written out, as in
+  `x: &Point`.
+
+There is none for a function of another crate, a method of any other value,
+such as `a().b` or `let x = Point::new()`, a type alias or a generic parameter,
+two declarations that differ (one for each system, say), a tuple struct or
+variant, or a call in a macro other than the likes of `println!` and
+`assert_eq!`. Items that a macro writes are not seen, so a method that a macro
+adds to a type is not either.
+
 ## What it does not know
 
 Without a compiler answer, `x.len` leads to every field and method `len` of the
@@ -200,8 +219,8 @@ program, so they belong in your own settings and not in a project's.
 
 [editor/](editor) is an extension without dependencies. It gives `.rt` files
 highlighting, and starts the program for errors, hover, go to definition,
-find references, completion, rename and workspace symbol search (Go to Symbol
-in Workspace). Open a folder containing a `.rt` file to search before opening
+find references, completion, signature help, rename and workspace symbol
+search (Go to Symbol in Workspace). Open a folder containing a `.rt` file to search before opening
 the file itself. To try the unpublished extension, run:
 
 ```
