@@ -55,6 +55,7 @@ pub const MARKER_LOCALS_START: u64 = 103;
 pub const MARKER_LOCALS_SIZE: u64 = 104;
 pub const MARKER_START_OFF: u64 = 105;
 
+/// Chooses the instruction fields the linker fills once the target has an image offset.
 #[derive(Clone, Copy)]
 pub enum FixupKind {
     /// Signed PC-relative B or BL to another text item.
@@ -63,6 +64,7 @@ pub enum FixupKind {
     U32Offset { rd: u32, addend: u64 },
 }
 
+/// Records an unresolved reference at a word index relative to its code buffer.
 #[derive(Clone, Copy)]
 pub struct Fixup {
     pub word_idx: usize,
@@ -70,6 +72,7 @@ pub struct Fixup {
     pub kind: FixupKind,
 }
 
+/// Selects the local PC-relative encoding and any register or flags it reads.
 #[derive(Clone, Copy)]
 enum BranchKind {
     B,
@@ -82,6 +85,7 @@ enum BranchKind {
     Adr(u32),
 }
 
+/// Ties a reserved instruction word to a label in the same buffer.
 #[derive(Clone, Copy)]
 struct BranchPatch {
     word_idx: usize,
@@ -99,6 +103,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// Formats a diagnostic that distinguishes unsupported generation from malformed checked input.
     pub fn message(self) -> String {
         match self {
             Refusal::NotYet(what) => format!(
@@ -163,6 +168,7 @@ impl CodeBuf {
         }
     }
 
+    /// Returns the first generation failure so the caller can discard the function's code.
     pub fn refused(&self) -> Option<Refusal> {
         self.refused
     }
@@ -180,10 +186,12 @@ impl CodeBuf {
         self.after_label = start;
     }
 
+    /// Appends one already encoded instruction word without resolving pending references.
     pub fn emit(&mut self, insn: u32) {
         self.words.push(insn);
     }
 
+    /// Reserves an unbound label for a later call to bind.
     pub fn new_label(&mut self) -> usize {
         let id = self.labels.len();
         self.labels.push(None);
@@ -197,6 +205,7 @@ impl CodeBuf {
         }
     }
 
+    /// Reserves an unconditional branch to be patched once the local label has an offset.
     pub fn b(&mut self, label: usize) {
         let word_idx = self.words.len();
         self.words.push(NOP);
@@ -207,6 +216,7 @@ impl CodeBuf {
         });
     }
 
+    /// Reserves a branch on the current NZCV condition to a local label.
     pub fn b_cond(&mut self, cond: Cond, label: usize) {
         let word_idx = self.words.len();
         self.words.push(NOP);
@@ -217,6 +227,7 @@ impl CodeBuf {
         });
     }
 
+    /// Reserves a local branch that tests the full 64 bits of the given register for zero.
     pub fn cbz(&mut self, rt: u32, label: usize) {
         let word_idx = self.words.len();
         self.words.push(NOP);
@@ -227,12 +238,14 @@ impl CodeBuf {
         });
     }
 
+    /// Reserves a MIR branch on X0 whose successors can discard X0, allowing a direct flags branch.
     pub fn test(&mut self, nonzero: bool, label: usize) {
         let word_idx = self.words.len();
         self.words.push(NOP);
         self.patches.push(BranchPatch { word_idx, label, kind: BranchKind::Test(nonzero) });
     }
 
+    /// Reserves a local branch that tests the full 64 bits of the given register for a nonzero value.
     pub fn cbnz(&mut self, rt: u32, label: usize) {
         let word_idx = self.words.len();
         self.words.push(NOP);
@@ -243,6 +256,7 @@ impl CodeBuf {
         });
     }
 
+    /// Reserves an ADR into rd for a local label whose byte displacement must fit 21 signed bits.
     pub fn adr_label(&mut self, rd: u32, label: usize) {
         let word_idx = self.words.len();
         self.words.push(NOP);
@@ -326,6 +340,7 @@ impl CodeBuf {
         self.emit(add_reg(rd, BASE_REG, rd));
     }
 
+    /// Reserves a direct linker relocation or emits an indirect branch through X16 using BASE_REG.
     fn branch_to(&mut self, target: ItemKey, link: bool) {
         if self.short_branches {
             let word_idx = self.words.len();
@@ -337,10 +352,12 @@ impl CodeBuf {
         }
     }
 
+    /// Transfers control to a linked item without setting LR, using X16 for the indirect form.
     pub fn jump_item(&mut self, target: ItemKey) {
         self.branch_to(target, false);
     }
 
+    /// Calls a linked item and sets LR, using X16 for the indirect form.
     pub fn call_item(&mut self, target: ItemKey) {
         self.branch_to(target, true);
     }

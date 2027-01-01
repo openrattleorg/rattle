@@ -5,6 +5,7 @@
 use crate::arm64::*;
 use super::CodeBuf;
 
+/// Tracks the owner and live interval of an eight-byte frame lane considered for register promotion.
 #[derive(Clone, Copy)]
 struct Slot {
     owner: usize,
@@ -18,6 +19,7 @@ struct Slot {
     reg: u32,
 }
 
+/// Initializes a frame lane with no owner, recorded accesses, or assigned register.
 fn empty() -> Slot {
     Slot { owner: 0, escapes: false, ineligible: false, width: 0,
            first: usize::MAX, last: 0, reads: 0, local: true, reg: 0 }
@@ -39,10 +41,12 @@ fn access(word: u32, frame: u64) -> Option<(u64, bool, u32)> {
     Some((depth, (word & 0x0040_0000) != 0, width))
 }
 
+/// Maps a depth below FP to its eight-byte lane, rounding upward.
 fn index(depth: u64) -> usize {
     (depth.wrapping_add(7) >> 3) as usize
 }
 
+/// Builds lane ownership for directly accessed frame homes and marks homes whose addresses escaped.
 #[partial]
 fn slots_of(frame: u64, ranges: &[(u64, u64)], escaped: &[u64]) -> Vec<Slot> {
     let mut slots = vec![empty(); index(frame).wrapping_add(1)];
@@ -81,6 +85,7 @@ fn reenters(s: Slot, incoming: &[(usize, usize)]) -> bool {
     false
 }
 
+/// Chooses volatile registers for eligible local lanes and X19..X25 for longer intervals, returning the callee-save extent.
 #[partial]
 fn assign(
     slots: &mut [Slot],
@@ -166,6 +171,7 @@ fn assign(
     used
 }
 
+/// Emits saves or restores for the allocated X19..X25 extent in the reserved space below FP.
 fn preserve(words: &mut Vec<u32>, count: u32, restore: bool) {
     // The 56 bytes below the return buffer pointer are free after assigning
     // arguments directly from X0..X5. The last single register lives at -64.
@@ -187,6 +193,7 @@ fn preserve(words: &mut Vec<u32>, count: u32, restore: bool) {
 }
 
 impl CodeBuf {
+    /// Replaces eligible nonescaping frame accesses with register moves and inserts callee saves before reindexing the buffer.
     #[partial]
     pub fn promote(&mut self, entry: usize, ranges: &[(u64, u64)]) {
         if self.variable_sp || self.frame > 32768 || ranges.is_empty() { return; }
