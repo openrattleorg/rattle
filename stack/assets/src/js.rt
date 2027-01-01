@@ -203,6 +203,10 @@ impl Reader<'_> {
     fn word(&self, mut j: usize) -> Result<usize, Unsure> {
         let s = self.s;
         while j < s.len() && word_part(s[j]) {
+            // Leave non-ASCII whitespace to gap so a keyword still ends here.
+            if s[j] >= 0x80 && (blank(s, j) > 0 || line_end(s, j)) {
+                break;
+            }
             if s[j] == b'\\' {
                 // `\uXXXX` or `\u{X...}`.
                 if s.get(j + 1) != Some(&b'u') {

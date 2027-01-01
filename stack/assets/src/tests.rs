@@ -495,6 +495,7 @@ fn a_slash_is_read_as_the_grammar_reads_it() {
     assert_eq!(js_minified("x = [ /a b/g , / c/ ]"), "x=[/a b/g,/ c/]");
     assert_eq!(js_minified("if ( a ) / b /.test( c )"), "if(a)/ b /.test(c)");
     assert_eq!(js_minified("return / [/] x /"), "return/ [/] x /");
+    assert_eq!(js_minified("return\u{a0}/a +b/.test(s)"), "return/a +b/.test(s)");
     assert_eq!(js_minified("x = `${ a }` / 2"), "x=`${a}`/2");
     assert_eq!(js_minified("x = a.if ( b ) / 2"), "x=a.if(b)/2");
     assert_eq!(js_minified("x = a.return / 2 / b.of / 3"), "x=a.return/2/b.of/3");
