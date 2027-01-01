@@ -25,6 +25,7 @@ enum Stop {
     Failed(String),
 }
 
+/// Converts invalid checked MIR or layout input into a hard generation error.
 fn malformed(what: &'static str) -> Stop {
     Stop::Failed(Refusal::Malformed(what).message())
 }
@@ -62,10 +63,12 @@ struct Home {
     is_word: bool,
 }
 
+/// Converts a positive frame depth to the signed displacement used for FP-relative access.
 fn neg_off(d: u64) -> i64 {
     0i64.wrapping_sub(d as i64)
 }
 
+/// Decides whether the internal ABI can pass a value in one GPR, including wrappers of 1, 2, 4, or 8 bytes.
 pub fn is_word_type(types: &mut Types<'_>, c: Concrete) -> bool {
     match types.view(c) {
         View::Scalar(Ty::Int(IntTy::U128 | IntTy::I128)) => false,
@@ -177,6 +180,7 @@ struct FnCtx<'a, 'b> {
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
+    /// Emits a witness-table address into rd from a link-time reference, an operand, or an enclosing table.
     fn load_generic_table(&mut self, arg: GenericArg, rd: u32) -> Result<(), Stop> {
         match arg {
             GenericArg::Known(idx) => {
@@ -250,10 +254,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         self.env.lookup(index).map_err(no_value)
     }
 
+    /// Gets a concrete type's layout and maps layout failures to the emitter's stop reasons.
     fn layout(&mut self, c: Concrete) -> Result<Layout, Stop> {
         self.types.layout(c).map_err(no_value)
     }
 
+    /// Gets the byte size needed for copies and frame homes, propagating layout errors.
     fn size_of(&mut self, c: Concrete) -> Result<u64, Stop> {
         Ok(self.layout(c)?.size())
     }
@@ -266,10 +272,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             .ok_or_else(|| malformed("a field that its type doesn't have"))
     }
 
+    /// Resolves a MIR type in the current function's generic environment.
     fn resolve_ty(&self, ty: Ty) -> Result<Concrete, Stop> {
         self.env.resolve(ty).map_err(no_value)
     }
 
+    /// Extracts a scalar type for opcode selection, treating other layouts as Usize.
     fn scalar_ty_of(&self, c: Concrete) -> Ty {
         match self.types.view(c) {
             View::Scalar(t) => t,
@@ -277,6 +285,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
     }
 
+    /// Gets a local's instantiated type or resolves the type carried by a constant.
     fn operand_ty(&mut self, op: Operand) -> Result<Concrete, Stop> {
         match op {
             Operand::Copy(l) => Ok(self.home(l).ty),
@@ -741,6 +750,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
     }
 
+    /// Lowers a MIR rvalue into its local's frame home, selecting register or memory paths by layout.
     #[partial]
     fn emit_assign(&mut self, to: Local, rvalue: &Rvalue<'_>) -> Result<(), Stop> {
         let h = self.home(to);
@@ -1046,6 +1056,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// Lowers an intrinsic to inline instructions or a runtime call using the destination's result layout.
     #[partial]
     fn emit_intrinsic(
         &mut self,
@@ -1623,6 +1634,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// Lowers vector values and operations through lane accesses and scalar instructions.
     #[partial]
     fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), Stop> {
         let h = self.home(to);
@@ -2111,6 +2123,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// Loads a lane from a vector's frame home into dst or broadcasts a scalar operand into dst.
     fn load_lane(&mut self, op: Operand, lane: u64, dst: u32) -> Result<(), Stop> {
         let ty = self.operand_ty(op)?;
         if let (Operand::Copy(l), View::Simd(lane_ty, _)) = (op, self.types.view(ty)) {
@@ -2125,6 +2138,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// Leaves a lane's selection test in X0 for a zero branch, using X9 for bit and count tests.
     fn emit_mask_lane_cond(&mut self, mask: &Mask, lane: u64) -> Result<(), Stop> {
         match *mask {
             Mask::TrueLanes(op) => {
@@ -2155,6 +2169,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// Lowers byte operations with operands in X10..X12 and stores the compare result from X0.
     #[partial]
     #[inline(never)]
     fn emit_bulk(&mut self, to: Local, bop: BulkOp, args: &List<'_, Operand>) -> Result<(), Stop> {
@@ -2208,6 +2223,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// Marshals the first six arguments into X0..X5 and the rest onto the stack, using X16 for indirect calls.
     #[partial]
     #[inline(never)]
     fn emit_call(
@@ -2361,6 +2377,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(arm_labels)
     }
 
+    /// Returns a word in X0 or copies into the saved caller result buffer loaded into X14, then restores FP and LR.
     #[partial]
     #[inline(never)]
     fn emit_return(&mut self, op: Operand) -> Result<(), Stop> {
@@ -2376,6 +2393,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// Computes the destination address in X10 and writes the operand there using its layout.
     #[partial]
     #[inline(never)]
     fn emit_store(&mut self, place: &Place<'_>, op: Operand) -> Result<(), Stop> {
@@ -2383,6 +2401,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         self.write_operand_to(op, X10, 0)
     }
 
+    /// Resolves the witness and reads its associated constant into the destination local.
     #[partial]
     #[inline(never)]
     fn emit_constant_of(&mut self, to: Local, witness: TermIndex, index: u32) -> Result<(), Stop> {
@@ -2556,6 +2575,7 @@ pub fn compile_function(
     }
 }
 
+/// Instantiates the function, lays out frame homes, emits MIR, and applies local rewrites before resolving labels.
 #[partial]
 fn generate(
     types: &mut Types<'_>,
