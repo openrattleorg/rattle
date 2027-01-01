@@ -200,7 +200,7 @@ class Compiler(unittest.TestCase):
                 if found:
                     self.assertIn(f"/actions/runs/{found})", (self.root / "summary").read_text())
                 else:
-                    self.assertIn("--ref v1", run.stdout)
+                    self.assertIn("Start macos-build.yml on v1 by hand", run.stdout)
         self.page("mac", workflow_runs=[good])
         self.assertIn("Could not list", self.step("Find the run of macos-build.yml", FAIL_AFTER="mac").stdout)
 
