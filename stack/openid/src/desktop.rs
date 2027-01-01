@@ -183,7 +183,7 @@ pub(crate) fn run<B: FnMut() -> Result<(), Error>>(
     let nonce = Nonce::new(&crate::random().map_err(|_| Error::Random)?).map_err(Error::Request)?;
     let request = AuthorizationRequest {
         client_id: &app.client_id, redirect_uri: &redirect_uri, scope: Some(&app.scope),
-        state: &state, verifier: &verifier, resource: None, nonce: Some(&nonce), extra: &[],
+        state: &state, verifier: Some(&verifier), resource: None, nonce: Some(&nonce), extra: &[],
     };
     let address = oauth::authorization_url(&app.provider.authorization_endpoint, &request).map_err(Error::Request)?;
     cancel.check()?;
@@ -220,7 +220,7 @@ pub(crate) fn run<B: FnMut() -> Result<(), Error>>(
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn exchange(app: &App, uri: &str, code: &str, verifier: &Verifier, options: &Options) -> Result<Token, Error> {
-    let body = oauth::code_request_body(code, &app.client_id, uri, verifier, None).map_err(Error::Request)?;
+    let body = oauth::code_request_body(code, &app.client_id, uri, Some(verifier), None).map_err(Error::Request)?;
     let request = crate::form_request(&app.provider.token_endpoint).map_err(Error::TokenEndpoint)?.body(body.as_bytes());
     let answer = client::send(&request, options).map_err(Error::TokenEndpoint)?;
     if answer.status != 200 {

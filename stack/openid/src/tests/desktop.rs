@@ -410,7 +410,7 @@ fn the_provider_rejects_a_bad_verifier_and_the_app_rejects_bad_id_tokens() {
         let attempt = start(app(&provider, true), Limits::default(), Ok(()));
         let back = agree(&attempt.opened.recv_timeout(WAIT).unwrap());
         if fault == "verifier" {
-            lock(&provider.inside.given).last_mut().unwrap().challenge = "wrong challenge".to_string();
+            lock(&provider.inside.given).last_mut().unwrap().challenge = Some("wrong challenge".to_string());
         }
         assert_eq!(send(&back).unwrap().status, 200);
         assert_eq!(attempt.worker.join().unwrap().unwrap_err(), match fault {

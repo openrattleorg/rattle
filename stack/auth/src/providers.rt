@@ -285,7 +285,10 @@ pub const DISCORD: Provider = Provider {
 };
 
 /// LinkedIn. Its guide names one issuer and its discovery document another, so
-/// both are taken.
+/// both are taken. Neither says that the ID token repeats the nonce, and PKCE is
+/// only for native apps that LinkedIn enabled it for, so `openid` asks
+/// `LINKEDIN_PERSON` who signed in. The token answer in its guide has no
+/// `token_type`: `oauth::parse_bearer_response`.
 /// <https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2>
 /// <https://www.linkedin.com/oauth/.well-known/openid-configuration>
 pub const LINKEDIN: Provider = Provider {
@@ -302,6 +305,11 @@ pub const LINKEDIN: Provider = Provider {
         jwks_uri: "https://www.linkedin.com/oauth/openid/jwks",
     },
 };
+
+/// Where LinkedIn tells who holds an access token, with the same id as in its ID
+/// token. Read on 24 December 2026.
+/// <https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2>
+pub const LINKEDIN_PERSON: Profile = Profile { url: "https://api.linkedin.com/v2/userinfo", id: &["sub"] };
 
 /// GitLab.com. For GitLab on your own server use `discovery` with its address.
 /// <https://docs.gitlab.com/integration/openid_connect_provider/>

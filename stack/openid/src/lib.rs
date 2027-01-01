@@ -3,7 +3,8 @@
 
 //! `openid`: signs people in at any OpenID Connect provider, from the button to a checked ID token
 //! (OpenID Connect Core 1.0, section 3.1: the authorization code flow, always with PKCE). See issue #1408.
-//! `AccountSignIn` does the same at GitHub and Discord, which have no ID token and tell who it is themselves (#1411).
+//! `AccountSignIn` does the same at GitHub, Discord, X, Amazon, Facebook and LinkedIn, where the provider is asked who it
+//! is (#1411, #1409). LinkedIn alone takes no PKCE from a website.
 //!
 //! Owns: the requests to the provider over `https` (its discovery document, its keys, the change of the code for
 //! tokens, a person's profile, the renewal and the return of a token), the sign-ins that wait for the person to come back, and the cookie that ties each to one browser.
@@ -44,7 +45,7 @@ use auth::discovery::{self, Document};
 use auth::id_token::{self, Expected, IdToken, Issuer};
 use auth::jwk::{KeySet, SetError};
 use auth::oauth::{self, AuthorizationRequest, Nonce, RedirectResult, State, Token, Verifier};
-use auth::providers::ClientAuth;
+use auth::providers::{ClientAuth, TokenRequest};
 use client::{Options, Roots};
 use session::base64url;
 use session::cookie::{Cookies, SameSite, SetCookie};
@@ -187,6 +188,23 @@ struct Keys {
     asked: u64,
 }
 
+/// What a provider's own pages want otherwise than RFC 6749, RFC 7636 and OpenID Connect Core 1.0.
+#[derive(Clone, Copy)]
+struct Ways {
+    /// How the code goes to the token endpoint.
+    token_request: TokenRequest,
+    /// Whether to send the PKCE challenge and its verifier.
+    pkce: bool,
+    /// Whether the nonce goes along with the scope `openid`: not where nobody would look for it in the answer.
+    nonce: bool,
+    /// Whether a token answer may leave out `token_type`.
+    typeless: bool,
+}
+
+impl Ways {
+    const STANDARD: Ways = Ways { token_request: TokenRequest::PostForm, pkce: true, nonce: true, typeless: false };
+}
+
 /// What every sign-in with a code does, whatever then says who the person is.
 struct Flow {
     app: App,
@@ -194,6 +212,7 @@ struct Flow {
     options: Options,
     /// The `User-Agent` field, for a provider that wants one.
     agent: Option<&'static str>,
+    ways: Ways,
     waiting: Waiting,
 }
 
@@ -231,7 +250,7 @@ impl SignIn {
         let document = discovery::read(&get(&url, &options)?, &names.in_document(&app)).map_err(Error::Discovery)?;
         let set = Arc::new(fetch_keys(&document, &options)?);
         let keys = Mutex::new(Keys { set, fetched: now, asked: now });
-        let flow = Flow { app, document, options, agent: None, waiting: Waiting::new(MAX_WAITING) };
+        let flow = Flow { app, document, options, agent: None, ways: Ways::STANDARD, waiting: Waiting::new(MAX_WAITING) };
         Ok(SignIn { flow, names, keys, fetching: Mutex::new(()) })
     }
 
@@ -354,9 +373,9 @@ impl Flow {
             redirect_uri: &self.app.redirect_uri,
             scope: Some(&self.app.scope),
             state: &state,
-            verifier: &verifier,
+            verifier: self.ways.pkce.then_some(&verifier),
             resource: None,
-            nonce: self.app.asks_for_an_id_token().then_some(&nonce),
+            nonce: (self.ways.nonce && self.app.asks_for_an_id_token()).then_some(&nonce),
             extra: self.app.extra,
         };
         let address = oauth::authorization_url(&self.document.authorization_endpoint, &asked).map_err(Error::Request)?;
@@ -390,10 +409,15 @@ impl Flow {
 
     /// Changes the code for tokens at the token endpoint.
     fn change(&self, code: &str, verifier: &Verifier, now: u64) -> Result<Token, Error> {
+        let verifier = self.ways.pkce.then_some(verifier);
         self.tokens(now, |secret| oauth::code_request_body(code, &self.app.client_id, &self.app.redirect_uri, verifier, secret))
     }
 
     fn renew(&self, refresh_token: &str, now: u64) -> Result<Token, Error> {
+        // Facebook, which has no refresh tokens.
+        if self.ways.token_request == TokenRequest::GetQuery {
+            return Err(Error::NotOffered);
+        }
         let mut token = self.tokens(now, |secret| oauth::refresh_request_body(refresh_token, &self.app.client_id, secret))?;
         token.refresh_token.get_or_insert_with(|| refresh_token.to_string());
         token.id_token = None;
@@ -412,13 +436,14 @@ impl Flow {
     fn tokens(&self, now: u64, body: impl FnOnce(Option<&str>) -> Result<String, oauth::Refused>) -> Result<Token, Error> {
         let (status, text) = self.post(&self.document.token_endpoint, now, body)?;
         // GitHub says no with a 200 as well.
-        if status == 200 && oauth::parse_error_response(&text).is_err() {
-            return oauth::parse_token_response(&text).map_err(Error::Token);
+        if status == 200 && refusal(&text).is_none() {
+            let read = if self.ways.typeless { oauth::parse_bearer_response } else { oauth::parse_token_response };
+            return read(&text).map_err(Error::Token);
         }
         Err(denied(status, &text))
     }
 
-    /// Posts a form as this app. `body` gets the secret when it goes in the form.
+    /// Sends a form as this app, in the way the provider takes it. `body` gets the secret when it goes in the form.
     fn post(&self, url: &str, now: u64, body: impl FnOnce(Option<&str>) -> Result<String, oauth::Refused>) -> Result<(u16, String), Error> {
         let secret = match &self.app.client_secret {
             Secret::None => None,
@@ -427,6 +452,13 @@ impl Flow {
         };
         let secret = secret.as_deref();
         let body = body(secret.filter(|_| self.document.client_auth == ClientAuth::Parameters)).map_err(Error::Request)?;
+        if self.ways.token_request == TokenRequest::GetQuery {
+            // The secret is in this address. It is in no error of `client`, and nothing here keeps it.
+            let request = client::request::Request::new("GET", &format!("{url}?{body}"))
+                .and_then(|r| r.header("Accept", "application/json"))
+                .map_err(Error::Http)?;
+            return self.send(request);
+        }
         let mut request = form_request(url).map_err(Error::Http)?;
         if let (Some(secret), ClientAuth::Basic) = (secret, self.document.client_auth) {
             let basic = oauth::basic_authorization(&self.app.client_id, secret).map_err(Error::Request)?;
@@ -453,10 +485,26 @@ impl Flow {
     }
 }
 
-/// Why the provider said no. RFC 6749 section 5.2: the reason is in the body. Something in front of the provider may
-/// answer otherwise.
+/// Why the provider said no. Something in front of the provider may answer without a reason.
 fn denied(status: u16, text: &str) -> Error {
-    oauth::parse_error_response(text).map_or(Error::Status(status), |refused| Error::TokenDenied(refused.error))
+    refusal(text).map_or(Error::Status(status), Error::TokenDenied)
+}
+
+/// The reason in a body that says no: the `error` code of RFC 6749, section 5.2, or the type and the number in the
+/// object that Facebook's Graph API puts there, such as `OAuthException 100`. Its message is not taken: nothing says
+/// what may be in it.
+fn refusal(text: &str) -> Option<String> {
+    if let Ok(refused) = oauth::parse_error_response(text) {
+        return Some(refused.error);
+    }
+    let answer = json::decode(text).ok()?;
+    let error = answer.get("error").filter(|error| !matches!(error, json::Value::Null))?;
+    let kind = error.get("type").and_then(json::Value::as_str).unwrap_or("error");
+    let kind = if kind.len() <= 64 && kind.bytes().all(|b| b.is_ascii_alphanumeric()) { kind } else { "error" };
+    Some(match error.get("code") {
+        Some(json::Value::Number(code)) => format!("{kind} {code}"),
+        _ => kind.to_string(),
+    })
 }
 
 /// 256 bits from the OS.

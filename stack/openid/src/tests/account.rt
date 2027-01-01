@@ -20,11 +20,12 @@ const DISCORD_TOKENS: &str = r#"{"access_token":"an access token","token_type":"
 /// <https://docs.discord.com/developers/resources/user>
 const DISCORD_PERSON: &str = r#"{"id":"80351110224678912","username":"nelly","global_name":"Nelly B.","discriminator":"0","avatar":null,"verified":true,"email":"nelly@example.com","flags":64,"premium_type":0,"public_flags":64}"#;
 
-fn on_loopback(provider: &Provider, mut sign_in: AccountSignIn) -> AccountSignIn {
+pub(super) fn on_loopback(provider: &Provider, mut sign_in: AccountSignIn) -> AccountSignIn {
     let at = &provider.inside.issuer;
     sign_in.flow.document.authorization_endpoint = format!("{at}/authorize");
     sign_in.flow.document.token_endpoint = format!("{at}/token");
-    sign_in.url = format!("{at}/userinfo");
+    let query = sign_in.url.find('?').map(|at| sign_in.url.split_off(at)).unwrap_or_default();
+    sign_in.url = format!("{at}/userinfo{query}");
     sign_in.emails = sign_in.emails.map(|_| format!("{at}/emails"));
     sign_in.flow.document.revocation_endpoint = sign_in.flow.document.revocation_endpoint.map(|_| format!("{at}/revoke"));
     sign_in
@@ -45,19 +46,19 @@ fn discord() -> (Provider, AccountSignIn) {
 }
 
 /// Starts a sign-in: the query that a person who agrees brings back, and the browser's cookie.
-fn agreed(provider: &Provider, sign_in: &AccountSignIn) -> (String, String) {
+pub(super) fn agreed(provider: &Provider, sign_in: &AccountSignIn) -> (String, String) {
     let answer = sign_in.start(&request(None, &[]), NOW).unwrap();
     let cookie = header(&answer, "Set-Cookie").split(';').next().unwrap().to_string();
     let named = if sign_in.provider == "Discord" { "&iss=https%3A%2F%2Fdiscord.com" } else { "" };
     (provider.agree(header(&answer, "Location")) + named, cookie)
 }
 
-fn signed_in(provider: &Provider, sign_in: &AccountSignIn) -> Result<Account, Error> {
+pub(super) fn signed_in(provider: &Provider, sign_in: &AccountSignIn) -> Result<Account, Error> {
     let (back, cookie) = agreed(provider, sign_in);
     sign_in.finish(&request(Some(&back), &[&cookie]), NOW + 60)
 }
 
-fn no(result: Result<Account, Error>) -> Error {
+pub(super) fn no(result: Result<Account, Error>) -> Error {
     result.expect_err("signed in")
 }
 

@@ -1,0 +1,294 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Sign-ins with the settings of X, Amazon, Facebook and LinkedIn, whose addresses are changed to the provider on
+//! loopback. The answers are made up in the form that each provider's pages showed on 24 December 2026. None was
+//! recorded: nobody signed in at the real ones.
+
+use super::account::{agreed, no, on_loopback, signed_in};
+use super::*;
+
+/// <https://docs.x.com/fundamentals/authentication/oauth-2-0/user-access-token>
+const X_TOKENS: &str = r#"{"token_type":"bearer","expires_in":7200,"access_token":"an access token","scope":"tweet.read users.read"}"#;
+/// <https://docs.x.com/x-api/users/get-my-user>
+const X_PERSON: &str = r#"{"data":{"id":"2244994945","name":"Ada L.","username":"ada"}}"#;
+/// <https://developer.amazon.com/docs/login-with-amazon/authorization-code-grant.html>
+const AMAZON_TOKENS: &str = r#"{"access_token":"an access token","token_type":"bearer","expires_in":3600,"refresh_token":"refresh & 0"}"#;
+/// <https://developer.amazon.com/docs/login-with-amazon/obtain-customer-profile.html>
+const AMAZON_PERSON: &str = r#"{"user_id":"amzn1.account.K2LI23KL2LK2","email":"ada@example.com","name":"Ada L."}"#;
+/// <https://developers.facebook.com/docs/facebook-login/guides/advanced/manual-flow>
+const FACEBOOK_TOKENS: &str = r#"{"access_token":"an access token","token_type":"bearer","expires_in":5183944}"#;
+const FACEBOOK_PERSON: &str = r#"{"id":"10158000000000001","name":"Ada L.","email":"ada@example.com"}"#;
+/// <https://learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow>, which shows no
+/// `token_type`. The ID token is one that no check would let through.
+const LINKEDIN_TOKENS: &str = r#"{"access_token":"an access token","expires_in":5184000,"scope":"email,openid,profile","id_token":"not.a.token"}"#;
+/// <https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2>
+const LINKEDIN_PERSON: &str = r#"{"sub":"782bbtaQ","name":"Ada L.","given_name":"Ada","family_name":"L.","locale":"en-US","email":"ada@example.com","email_verified":true}"#;
+
+type Make = fn(&str, &str, &str, Arc<client::Roots>) -> AccountSignIn;
+
+fn at(make: Make, behave: impl FnOnce(&mut Behaviour)) -> (Provider, AccountSignIn) {
+    let provider = Provider::new();
+    provider.set(behave);
+    let sign_in = on_loopback(&provider, make(CLIENT, SECRET, BACK, certificates::roots(1)));
+    (provider, sign_in)
+}
+
+fn x() -> (Provider, AccountSignIn) {
+    at(AccountSignIn::x, |b| (b.scope, b.tokens, b.person) = ("tweet.read users.read", Some(X_TOKENS), (200, X_PERSON)))
+}
+
+fn amazon() -> (Provider, AccountSignIn) {
+    at(AccountSignIn::amazon, |b| (b.scope, b.tokens, b.person) = ("profile", Some(AMAZON_TOKENS), (200, AMAZON_PERSON)))
+}
+
+fn facebook() -> (Provider, AccountSignIn) {
+    at(AccountSignIn::facebook, |b| {
+        (b.scope, b.tokens, b.person, b.by_get) = ("public_profile email", Some(FACEBOOK_TOKENS), (200, FACEBOOK_PERSON), true);
+    })
+}
+
+fn linkedin() -> (Provider, AccountSignIn) {
+    at(AccountSignIn::linkedin, |b| {
+        (b.scope, b.tokens, b.person, b.bare) = ("openid profile email", Some(LINKEDIN_TOKENS), (200, LINKEDIN_PERSON), true);
+    })
+}
+
+fn all() -> [(Provider, AccountSignIn); 4] {
+    [x(), amazon(), facebook(), linkedin()]
+}
+
+/// The one token request: its `Authorization` field, and the secret in its form or address.
+fn shown(provider: &Provider) -> (Option<String>, Option<String>) {
+    let requests = lock(&provider.inside.token_requests);
+    assert_eq!(requests.len(), 1);
+    (requests[0].0.clone(), field(&requests[0].1, "client_secret"))
+}
+
+#[test]
+fn a_person_signs_in_with_x() {
+    let (provider, sign_in) = x();
+    let person = signed_in(&provider, &sign_in).unwrap();
+    assert_eq!((person.provider, person.id.as_str()), ("X", "2244994945"));
+    assert_eq!(sign_in.profile(&person), Ok(told(Some("Ada L."), None, None)));
+    assert_eq!(shown(&provider), (Some(BASIC.to_string()), None));
+    assert_eq!(*lock(&provider.inside.asked), [""]);
+    assert_eq!(*lock(&provider.inside.agents), vec![Some("rattle-openid".to_string()); 2]);
+}
+
+#[test]
+fn x_tells_the_address_only_when_it_is_asked_for() {
+    let person = r#"{"data":{"id":"2244994945","name":"","username":"ada","confirmed_email":"ada@example.com"}}"#;
+    let (provider, sign_in) = at(AccountSignIn::x_with_email, |b| {
+        (b.scope, b.tokens, b.person) = ("tweet.read users.read users.email", Some(X_TOKENS), (200, person));
+    });
+    let person = signed_in(&provider, &sign_in).unwrap();
+    assert_eq!(sign_in.profile(&person), Ok(told(Some("ada"), Some("ada@example.com"), None)));
+    assert_eq!(*lock(&provider.inside.asked), ["user.fields=confirmed_email"]);
+}
+
+#[test]
+fn a_person_signs_in_with_amazon() {
+    let (provider, sign_in) = amazon();
+    let person = signed_in(&provider, &sign_in).unwrap();
+    assert_eq!((person.provider, person.id.as_str()), ("Amazon", "amzn1.account.K2LI23KL2LK2"));
+    assert_eq!(sign_in.profile(&person), Ok(told(Some("Ada L."), Some("ada@example.com"), None)));
+    assert_eq!(shown(&provider), (None, Some(SECRET.to_string())));
+}
+
+#[test]
+fn a_person_signs_in_with_facebook() {
+    let (provider, sign_in) = facebook();
+    let person = signed_in(&provider, &sign_in).unwrap();
+    assert_eq!((person.provider, person.id.as_str()), ("Facebook", "10158000000000001"));
+    assert_eq!(sign_in.profile(&person), Ok(told(Some("Ada L."), Some("ada@example.com"), None)));
+    assert_eq!(shown(&provider), (None, Some(SECRET.to_string())));
+    // HMAC-SHA256 of the access token under the secret, as another program computed it.
+    let proof = "d69ed1efaee61598d76461760a20eb5aee821140378fe88d17629e7f79e9007c";
+    assert_eq!(*lock(&provider.inside.asked), [format!("fields=id,name,email&appsecret_proof={proof}")]);
+    // Whoever kept the address to themselves is signed in all the same.
+    provider.set(|b| b.person = (200, r#"{"id":"10158000000000001","name":"Ada L."}"#));
+    let person = signed_in(&provider, &sign_in).unwrap();
+    assert_eq!(sign_in.profile(&person), Ok(told(Some("Ada L."), None, None)));
+}
+
+/// The provider on loopback refuses a challenge, a verifier and a nonce here, as `bare` says.
+#[test]
+fn a_person_signs_in_with_linkedin() {
+    let (provider, sign_in) = linkedin();
+    let person = signed_in(&provider, &sign_in).unwrap();
+    assert_eq!((person.provider, person.id.as_str()), ("LinkedIn", "782bbtaQ"));
+    assert_eq!(sign_in.profile(&person), Ok(told(Some("Ada L."), Some("ada@example.com"), Some(true))));
+    assert_eq!(shown(&provider), (None, Some(SECRET.to_string())));
+    // Nobody checked the ID token that came along.
+    assert_eq!((person.token.id_token, person.token.token_type.as_str()), (None, "Bearer"));
+    provider.set(|b| b.person = (200, r#"{"sub":"782bbtaQ","name":"Ada L.","email":"ada@example.com"}"#));
+    let person = signed_in(&provider, &sign_in).unwrap();
+    assert_eq!(sign_in.profile(&person), Ok(told(Some("Ada L."), Some("ada@example.com"), None)));
+}
+
+#[test]
+fn the_settings_of_the_four_are_those_of_their_pages() {
+    let settings = |make: Make| {
+        let AccountSignIn { flow, url, .. } = make(CLIENT, SECRET, BACK, certificates::roots(1));
+        (flow.document.authorization_endpoint, flow.document.token_endpoint, url, flow.app.scope, flow.document.revocation_endpoint)
+    };
+    let are = |a: &str, t: &str, p: &str, s: &str, r: Option<&str>| (a.to_string(), t.to_string(), p.to_string(), s.to_string(), r.map(str::to_string));
+    let (authorize, token, me) = ("https://x.com/i/oauth2/authorize", "https://api.x.com/2/oauth2/token", "https://api.x.com/2/users/me");
+    let revoke = Some("https://api.x.com/2/oauth2/revoke");
+    assert_eq!(settings(AccountSignIn::x), are(authorize, token, me, "tweet.read users.read", revoke));
+    let me = format!("{me}?user.fields=confirmed_email");
+    assert_eq!(settings(AccountSignIn::x_with_email), are(authorize, token, &me, "tweet.read users.read users.email", revoke));
+    assert_eq!(
+        settings(AccountSignIn::amazon),
+        are("https://www.amazon.com/ap/oa", "https://api.amazon.com/auth/o2/token", "https://api.amazon.com/user/profile", "profile", None)
+    );
+    assert_eq!(
+        settings(AccountSignIn::facebook),
+        are(
+            "https://www.facebook.com/v27.0/dialog/oauth", "https://graph.facebook.com/v27.0/oauth/access_token",
+            "https://graph.facebook.com/v27.0/me?fields=id,name,email", "public_profile email", None,
+        )
+    );
+    assert_eq!(
+        settings(AccountSignIn::linkedin),
+        are(
+            "https://www.linkedin.com/oauth/v2/authorization", "https://www.linkedin.com/oauth/v2/accessToken",
+            "https://api.linkedin.com/v2/userinfo", "openid profile email", None,
+        )
+    );
+}
+
+#[test]
+fn a_wrong_state_another_browser_and_a_second_use_are_refused_by_all_four() {
+    for (provider, sign_in) in all() {
+        let (back, cookie) = agreed(&provider, &sign_in);
+        let (_, other) = agreed(&provider, &sign_in);
+        let finish = |query: &str, cookie: &str| sign_in.finish(&request(Some(query), &[cookie]), NOW);
+        assert_eq!(no(finish(&back.replace("state=", "state=x"), &cookie)), Error::NotStarted);
+        assert_eq!(no(finish(&back, &other)), Error::NotStarted);
+        assert_eq!(provider.token_requests(), 0, "{}", sign_in.provider);
+        finish(&back, &cookie).unwrap();
+        assert_eq!(no(finish(&back, &cookie)), Error::NotStarted);
+        assert_eq!(provider.token_requests(), 1, "{}", sign_in.provider);
+    }
+}
+
+#[test]
+fn a_person_who_says_no_is_told_apart_at_all_four() {
+    let words = [
+        ("error=access_denied", "access_denied"),
+        ("error=access_denied&error_description=Access+not+permitted.", "access_denied"),
+        ("error_reason=user_denied&error=access_denied&error_description=Permissions+error.", "access_denied"),
+        ("error=user_cancelled_login&error_description=The+user+cancelled+LinkedIn+login", "user_cancelled_login"),
+    ];
+    for ((provider, sign_in), (words, reason)) in all().into_iter().zip(words) {
+        let (back, cookie) = agreed(&provider, &sign_in);
+        let state = &back[back.find("state=").unwrap()..];
+        let denied = sign_in.finish(&request(Some(&format!("{words}&{state}")), &[&cookie]), NOW);
+        assert_eq!(no(denied), Error::Denied(reason.into()));
+        assert_eq!(provider.token_requests(), 0, "{}", sign_in.provider);
+    }
+}
+
+#[test]
+fn a_changed_answer_of_the_four_signs_nobody_in() {
+    // Each is an answer of another provider, or its own with the id gone, empty or in another place.
+    let people = [
+        [AMAZON_PERSON, r#"{"id":"2244994945","username":"ada"}"#, r#"{"data":{"name":"Ada L."}}"#, r#"{"data":{"id":""}}"#, r#"{"data":[]}"#],
+        [FACEBOOK_PERSON, X_PERSON, r#"{"name":"Ada L."}"#, r#"{"user_id":""}"#, r#"{"user_id":null}"#],
+        [LINKEDIN_PERSON, X_PERSON, r#"{"name":"Ada L."}"#, r#"{"id":""}"#, r#"{"error":{"type":"OAuthException","code":190}}"#],
+        [FACEBOOK_PERSON, X_PERSON, r#"{"name":"Ada L."}"#, r#"{"sub":""}"#, r#"{"sub":["782bbtaQ"]}"#],
+    ];
+    for ((provider, sign_in), people) in all().into_iter().zip(people) {
+        for text in people.into_iter().chain(["", "[]"]) {
+            provider.set(|b| b.person = (200, text));
+            assert_eq!(no(signed_in(&provider, &sign_in)), Error::Profile, "{} {text}", sign_in.provider);
+        }
+        provider.set(|b| b.person = (401, X_PERSON));
+        assert_eq!(no(signed_in(&provider, &sign_in)), Error::Status(401));
+        let asked = provider.inside.profile_requests.load(Ordering::SeqCst);
+        for text in ["", "{}", r#"{"token_type":"bearer","expires_in":3600}"#, r#"{"access_token":1,"token_type":"bearer"}"#] {
+            provider.set(|b| b.token = Some((200, text)));
+            assert!(matches!(no(signed_in(&provider, &sign_in)), Error::Token(_)), "{} {text}", sign_in.provider);
+        }
+        assert_eq!(provider.inside.profile_requests.load(Ordering::SeqCst), asked);
+    }
+}
+
+/// Only LinkedIn's pages show a token answer without its type.
+#[test]
+fn a_token_without_a_type_is_taken_from_linkedin_only() {
+    for (provider, sign_in) in all() {
+        provider.set(|b| b.tokens = Some(r#"{"access_token":"an access token"}"#));
+        assert_eq!(signed_in(&provider, &sign_in).is_ok(), sign_in.provider == "LinkedIn", "{}", sign_in.provider);
+    }
+}
+
+/// What each says about the account is not what it says about the address.
+#[test]
+fn a_checked_account_is_not_a_checked_address() {
+    let people = [
+        r#"{"verified":true,"email_verified":true,"data":{"id":"1","verified":true,"email_verified":true,"confirmed_email":"ada@example.com"}}"#,
+        r#"{"user_id":"1","verified":true,"email_verified":true,"email":"ada@example.com"}"#,
+        r#"{"id":"1","verified":true,"email_verified":true,"email":"ada@example.com"}"#,
+        r#"{"sub":"1","verified":true,"email_verified":false,"email":"ada@example.com"}"#,
+    ];
+    for ((provider, sign_in), text) in all().into_iter().zip(people) {
+        provider.set(|b| b.person = (200, text));
+        let person = signed_in(&provider, &sign_in).unwrap();
+        let word = (sign_in.provider == "LinkedIn").then_some(false);
+        assert_eq!(sign_in.profile(&person), Ok(told(None, Some("ada@example.com"), word)), "{}", sign_in.provider);
+    }
+}
+
+/// <https://developers.facebook.com/docs/graph-api/guides/error-handling>
+#[test]
+fn facebook_says_no_in_a_form_of_its_own() {
+    let (provider, sign_in) = facebook();
+    for (status, text, reason) in [
+        (400, r#"{"error":{"message":"Invalid verification code format.","type":"OAuthException","code":100,"fbtrace_id":"A1"}}"#, "OAuthException 100"),
+        // An access token beside it changes nothing, and neither does a 200.
+        (200, r#"{"error":{"type":"OAuthException","code":190},"access_token":"an access token","token_type":"bearer"}"#, "OAuthException 190"),
+        (200, r#"{"error":true,"access_token":"an access token","token_type":"bearer"}"#, "error"),
+        (400, r#"{"error":{"message":"the code was abc"}}"#, "error"),
+        (400, r#"{"error":{"type":"a type\nof two lines","code":"1"}}"#, "error"),
+        (400, r#"{"error":"invalid_request","error_description":"in the usual form"}"#, "invalid_request"),
+    ] {
+        provider.set(|b| b.token = Some((status, text)));
+        assert_eq!(no(signed_in(&provider, &sign_in)), Error::TokenDenied(reason.into()), "{text}");
+    }
+    let long = format!(r#"{{"error":{{"type":"{}","code":1}}}}"#, "a".repeat(65));
+    assert_eq!(refusal(&long).as_deref(), Some("error 1"));
+    provider.set(|b| b.token = Some((502, "<html>")));
+    assert_eq!(no(signed_in(&provider, &sign_in)), Error::Status(502));
+}
+
+/// The secret is in an address at Facebook, so in whatever tells of that address.
+#[test]
+fn an_error_does_not_show_the_address_with_the_secret() {
+    let (provider, mut sign_in) = facebook();
+    provider.set(|b| b.token = Some((500, "")));
+    let mut errors = vec![no(signed_in(&provider, &sign_in))];
+    // Nobody listens there.
+    sign_in.flow.document.token_endpoint = "https://127.0.0.1:1/token".to_string();
+    errors.push(no(signed_in(&provider, &sign_in)));
+    assert!(matches!(errors[1], Error::Http(_)));
+    for error in errors {
+        assert!(!format!("{error:?}").contains("s3cret"), "{error:?}");
+    }
+}
+
+#[test]
+fn the_four_renew_and_give_back_what_their_pages_offer() {
+    for ((provider, sign_in), (renews, revokes)) in all().into_iter().zip([(true, true), (true, false), (false, false), (true, false)]) {
+        let stored = provider.inside.new_refresh_token();
+        let renewed = sign_in.renew(&stored, NOW).map(|token| token.access_token);
+        assert_eq!(renewed, if renews { Ok("a newer one".to_string()) } else { Err(Error::NotOffered) }, "{}", sign_in.provider);
+        assert_eq!(provider.token_requests(), usize::from(renews));
+        assert_eq!(sign_in.revoke(&stored, NOW), if revokes { Ok(()) } else { Err(Error::NotOffered) }, "{}", sign_in.provider);
+        assert_eq!(lock(&provider.inside.refresh).1.is_none(), revokes);
+    }
+}

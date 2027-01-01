@@ -3,7 +3,8 @@
 
 #![dialect(Rust)]
 
-//! Sign-in at a provider that gives no ID token: GitHub and Discord. The provider is asked who holds the access token.
+//! Sign-in without an ID token: at GitHub, Discord, X, Amazon and Facebook, and at LinkedIn, whose ID token is not said
+//! to repeat the nonce. The provider is asked who holds the access token.
 //!
 //! Owns: what these providers want in a request and where their answers keep the id, the name and the address.
 //! Never absorbs: the steps up to the access token, which are `Flow`'s and the same for every provider.
@@ -11,17 +12,24 @@
 //! Nothing here takes an access token from outside. One that a browser or a phone hands in may have been given to
 //! another app, whose owner could then sign in here as that person.
 
-use crate::{App, Back, Error, Flow, Profile, Secret, TokenIssuer, MAX_WAITING, TIMEOUT};
+use crate::{App, Back, Error, Flow, Profile, Secret, TokenIssuer, Ways, MAX_WAITING, TIMEOUT};
 use crate::waiting::Waiting;
 use auth::discovery::Document;
 use auth::oauth::Token;
-use auth::providers::{self, Identity, Provider, DISCORD, GITHUB};
+use auth::providers::{self, Identity, Provider, AMAZON, DISCORD, FACEBOOK, GITHUB, LINKEDIN, X};
 use client::{Options, Roots};
+use crypto::hmac::hmac_sha256;
 use json::Value;
 use std::sync::Arc;
 
 const GITHUB_PERSON: providers::Profile = person(&GITHUB);
 const DISCORD_PERSON: providers::Profile = person(&DISCORD);
+const X_PERSON: providers::Profile = person(&X);
+const AMAZON_PERSON: providers::Profile = person(&AMAZON);
+const FACEBOOK_PERSON: providers::Profile = person(&FACEBOOK);
+
+/// The `User-Agent` field, where the provider asks for no special form.
+const AGENT: &str = "rattle-openid";
 
 /// Where this provider tells who holds a token. For constants only: a wrong provider does not build.
 const fn person(provider: &Provider) -> providers::Profile {
@@ -31,7 +39,7 @@ const fn person(provider: &Provider) -> providers::Profile {
     }
 }
 
-/// Somebody who signed in at a provider without ID tokens.
+/// Somebody who signed in with `AccountSignIn`.
 #[derive(Clone, Debug)]
 pub struct Account {
     /// The provider's name, such as "GitHub".
@@ -45,7 +53,7 @@ pub struct Account {
     told: Profile,
 }
 
-/// Sign-in at GitHub or Discord. Make one at start and share it between the threads.
+/// Sign-in at GitHub, Discord, X, Amazon, Facebook or LinkedIn. Make one at start and share it between the threads.
 pub struct AccountSignIn {
     pub(crate) flow: Flow,
     pub(crate) provider: &'static str,
@@ -54,8 +62,14 @@ pub struct AccountSignIn {
     person: providers::Profile,
     /// The members that may hold the name, the best first.
     names: [&'static str; 2],
+    /// The member that holds the email address, and the one that says whether the provider checked it. `None` when its
+    /// pages do not say that it did.
+    email: &'static str,
+    verified: Option<&'static str>,
     /// Where the addresses are, when they do not come along with the id.
     pub(crate) emails: Option<String>,
+    /// Whether each question carries a proof that the app's server asks it.
+    proves: bool,
 }
 
 impl AccountSignIn {
@@ -65,7 +79,7 @@ impl AccountSignIn {
             names: ["name", "login"],
             // The profile shows an address only when it is public, and does not say whether it was checked.
             emails: Some("https://api.github.com/user/emails?per_page=100".to_string()),
-            ..account(&GITHUB, GITHUB_PERSON, "rattle-openid", client_id, client_secret, redirect_uri, roots)
+            ..account(&GITHUB, GITHUB_PERSON, AGENT, client_id, client_secret, redirect_uri, roots)
         }
     }
 
@@ -75,10 +89,52 @@ impl AccountSignIn {
         let agent = "DiscordBot (https://github.com/openrattleorg/rattle, 1)";
         let mut sign_in = account(&DISCORD, DISCORD_PERSON, agent, client_id, client_secret, redirect_uri, roots);
         sign_in.names = ["global_name", "username"];
+        sign_in.verified = Some("verified");
         // Its page on OAuth2: it names itself in the redirect (RFC 9207), and takes tokens back at this address.
         sign_in.flow.document.issuer = "https://discord.com".to_string();
         sign_in.flow.document.iss_parameter = true;
         sign_in.flow.document.revocation_endpoint = Some("https://discord.com/api/oauth2/token/revoke".to_string());
+        sign_in
+    }
+
+    /// Sign in with X, without the email address. `roots` are the certificates to trust for `https`.
+    pub fn x(client_id: &str, client_secret: &str, redirect_uri: &str, roots: Arc<Roots>) -> AccountSignIn {
+        let mut sign_in = account(&X, X_PERSON, AGENT, client_id, client_secret, redirect_uri, roots);
+        sign_in.names = ["name", "username"];
+        sign_in.email = "confirmed_email";
+        sign_in.flow.document.revocation_endpoint = Some("https://api.x.com/2/oauth2/revoke".to_string());
+        sign_in
+    }
+
+    /// Sign in with X, and ask for the email address too, which the app has to be allowed to at X.
+    pub fn x_with_email(client_id: &str, client_secret: &str, redirect_uri: &str, roots: Arc<Roots>) -> AccountSignIn {
+        let mut sign_in = AccountSignIn::x(client_id, client_secret, redirect_uri, roots);
+        sign_in.flow.app.scope.push_str(" users.email");
+        sign_in.url.push_str("?user.fields=confirmed_email");
+        sign_in
+    }
+
+    /// Sign in with Amazon. `roots` are the certificates to trust for `https`.
+    pub fn amazon(client_id: &str, client_secret: &str, redirect_uri: &str, roots: Arc<Roots>) -> AccountSignIn {
+        account(&AMAZON, AMAZON_PERSON, AGENT, client_id, client_secret, redirect_uri, roots)
+    }
+
+    /// Sign in with Facebook. `roots` are the certificates to trust for `https`.
+    ///
+    /// Facebook takes the app's secret in the address of a request from this server. It goes over `https` and into no
+    /// error, but a proxy of your own that opens `https` must not log that address.
+    pub fn facebook(client_id: &str, client_secret: &str, redirect_uri: &str, roots: Arc<Roots>) -> AccountSignIn {
+        AccountSignIn { proves: true, ..account(&FACEBOOK, FACEBOOK_PERSON, AGENT, client_id, client_secret, redirect_uri, roots) }
+    }
+
+    /// Sign in with LinkedIn. `roots` are the certificates to trust for `https`.
+    ///
+    /// LinkedIn's pages offer a website neither PKCE nor a nonce in the ID token, so a code that leaked cannot be told
+    /// from the person's own: keep the address that the person comes back to out of every log.
+    pub fn linkedin(client_id: &str, client_secret: &str, redirect_uri: &str, roots: Arc<Roots>) -> AccountSignIn {
+        let mut sign_in = account(&LINKEDIN, providers::LINKEDIN_PERSON, AGENT, client_id, client_secret, redirect_uri, roots);
+        sign_in.verified = Some("email_verified");
+        sign_in.flow.ways = Ways { pkce: false, nonce: false, typeless: true, ..Ways::STANDARD };
         sign_in
     }
 
@@ -93,22 +149,28 @@ impl AccountSignIn {
     /// Start the app's own session for the account of `provider` and `id`, with a new session id, and send the
     /// browser on.
     pub fn finish(&self, request: &http::request::Request, now: u64) -> Result<Account, Error> {
-        let Back { token, .. } = self.flow.finish(request, b"", now)?;
+        let Back { mut token, .. } = self.flow.finish(request, b"", now)?;
+        // LinkedIn sends one along. Nobody checked it, so nobody gets it.
+        token.id_token = None;
         let text = self.told(&self.url, &token)?;
         let id = self.person.subject(&text).ok_or(Error::Profile)?;
         let answer = json::decode(&text).map_err(|_| Error::Profile)?;
-        let name = self.names.iter().find_map(|name| answer.get(name).filter(|name| name.as_str().is_some_and(|n| !n.is_empty())));
+        // What is told stands beside the id: X puts it one level down.
+        let beside = self.person.id.split_last().map_or(&[][..], |(_, path)| path);
+        let about = beside.iter().try_fold(&answer, |value, name| value.get(name)).ok_or(Error::Profile)?;
+        let name = self.names.iter().find_map(|name| about.get(name).filter(|name| name.as_str().is_some_and(|n| !n.is_empty())));
         let told = Profile::read(|claim| match claim {
             "name" => name,
             _ if self.emails.is_some() => None,
-            "email_verified" => answer.get("verified"),
-            _ => answer.get(claim),
+            "email_verified" => about.get(self.verified?),
+            _ => about.get(self.email),
         });
         Ok(Account { provider: self.provider, id, token, told })
     }
 
     /// The person's name, or their user name when they set none, and their email address. For GitHub this asks for the
-    /// addresses and takes the primary one; for Discord everything came with the id.
+    /// addresses and takes the primary one; for the others everything came with the id. X, Amazon and Facebook do not
+    /// say whether they checked the address, so `email_verified` is `None`.
     ///
     /// Call it right after `finish`. If it fails, the person is still signed in.
     pub fn profile(&self, person: &Account) -> Result<Profile, Error> {
@@ -131,20 +193,30 @@ impl AccountSignIn {
     }
 
     /// Gets a new access token with a refresh token, as `SignIn::renew` does. GitHub gives a refresh token only to an
-    /// app whose tokens expire.
+    /// app whose tokens expire, LinkedIn only to some partners, and X only for a scope that is not asked for here.
+    /// Facebook has none: `Error::NotOffered`.
     pub fn renew(&self, refresh_token: &str, now: u64) -> Result<Token, Error> {
         self.flow.renew(refresh_token, now)
     }
 
-    /// Gives a token back, as `SignIn::revoke` does. GitHub does that in a way of its own, which is not here:
-    /// `Error::NotOffered`.
+    /// Gives a token back, as `SignIn::revoke` does. Discord and X offer that. The others do it in a way of their
+    /// own or not at all: `Error::NotOffered`.
     pub fn revoke(&self, token: &str, now: u64) -> Result<(), Error> {
         self.flow.revoke(token, now)
     }
 
     /// The text at `url`, for the holder of `token`.
     fn told(&self, url: &str, token: &Token) -> Result<String, Error> {
-        match self.flow.ask(url, token)? {
+        let proven = match &self.flow.app.client_secret {
+            // <https://developers.facebook.com/docs/graph-api/guides/secure-requests>: an app may be set to need it.
+            Secret::Text(secret) if self.proves => {
+                let proof = hmac_sha256(secret.as_bytes(), token.access_token.as_bytes());
+                let proof: String = proof.iter().map(|byte| format!("{byte:02x}")).collect();
+                Some(format!("{url}&appsecret_proof={proof}"))
+            }
+            _ => None,
+        };
+        match self.flow.ask(proven.as_deref().unwrap_or(url), token)? {
             (200, text) => Ok(text),
             (status, _) => Err(Error::Status(status)),
         }
@@ -177,6 +249,9 @@ fn account(
         revocation_endpoint: None,
     };
     let options = Options { timeout: TIMEOUT, max_body: providers::MAX_PROFILE, tls: Some(roots), ..Options::default() };
-    let flow = Flow { app, document, options, agent: Some(agent), waiting: Waiting::new(MAX_WAITING) };
-    AccountSignIn { flow, provider: provider.name, url: person.url.to_string(), person, names: ["name", "name"], emails: None }
+    let flow = Flow { app, document, options, agent: Some(agent), ways: Ways { token_request: provider.token_request, ..Ways::STANDARD }, waiting: Waiting::new(MAX_WAITING) };
+    AccountSignIn {
+        flow, provider: provider.name, url: person.url.to_string(), person,
+        names: ["name", "name"], email: "email", verified: None, emails: None, proves: false,
+    }
 }

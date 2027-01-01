@@ -68,6 +68,8 @@ fn the_id_is_read_from_each_profile() {
     ] {
         assert_eq!(profile(&provider).subject(body).as_deref(), Some(id), "{}", provider.name);
     }
+    let linkedin = r#"{"sub":"782bbtaQ","name":"John Doe","email":"doe@example.com","email_verified":true}"#;
+    assert_eq!(LINKEDIN_PERSON.subject(linkedin).as_deref(), Some("782bbtaQ"));
 }
 
 #[test]

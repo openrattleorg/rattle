@@ -1,6 +1,6 @@
 # openid
 
-Sign in with any OpenID Connect provider, from the button to a checked ID token (OpenID Connect Core 1.0, the authorization code flow with PKCE), and with GitHub and Discord. Issue: [#1408](https://github.com/openrattleorg/rattle/issues/1408). The checks are [`auth`](../auth/README.md)'s; this crate makes the requests over https with [`client`](../client/README.md), keeps what a sign-in needs until the person comes back, and ties it to their browser.
+Sign in with any OpenID Connect provider, from the button to a checked ID token (OpenID Connect Core 1.0, the authorization code flow with PKCE), and with GitHub, Discord, X, Amazon, Facebook and LinkedIn. Issue: [#1408](https://github.com/openrattleorg/rattle/issues/1408). The checks are [`auth`](../auth/README.md)'s; this crate makes the requests over https with [`client`](../client/README.md), keeps what a sign-in needs until the person comes back, and ties it to their browser.
 
 ```rust
 let sign_in = openid::SignIn::connect(app, roots, now)?;  // once, at start: reads the provider's document and keys
@@ -118,12 +118,13 @@ In Apple's developer account, under Certificates, Identifiers & Profiles, regist
 - **The person comes back in a POST** from Apple's page. Give `finish` a `POST` route, and let its path through a guard against requests from other sites: `middleware::csrf::Config::exempt_path`. `finish` itself checks that this browser started the sign-in. Its cookie, `__Host-openid-form`, is `SameSite=None`, or the browser would not send it.
 - **The name comes once**, at the person's first sign-in: call `profile` then, and store it. It comes through the browser and nobody signed it, so take it as what the person calls themselves. The email address is only ever the one that Apple signed, and may be a relay address of Apple's.
 
-## GitHub and Discord
+## GitHub, Discord, X, Amazon, Facebook and LinkedIn
 
-These two give no ID token. The server asks them who holds the access token that it just got for its own code:
+The first five give no ID token, and LinkedIn's does not serve here, as told below. The server asks them who holds the access token that it just got for its own code:
 
 ```rust
-let sign_in = AccountSignIn::github(client_id, client_secret, back, roots);   // or ::discord; reads nothing yet
+let sign_in = AccountSignIn::github(client_id, client_secret, back, roots);   // reads nothing yet; the others are
+// ::discord, ::x, ::x_with_email, ::amazon, ::facebook and ::linkedin
 
 let answer = sign_in.start(call.request, now)?;            // GET /sign-in
 let person = sign_in.finish(call.request, now)?;           // GET /sign-in/back
@@ -135,16 +136,23 @@ let profile = sign_in.profile(&person)?;                   // name, email, email
 |---|---|---|
 | GitHub | Settings, Developer settings, OAuth Apps | An app with `back` as its authorization callback URL |
 | Discord | Developer Portal, your application, OAuth2 | `back` as a redirect |
+| X | Developer Console, your app, User authentication settings | An app of the type "Web App" with `back` as a callback URL; for an address at home `127.0.0.1`, not `localhost` |
+| Amazon | Login with Amazon, a Security Profile, Web Settings | `back` as an Allowed Return URL |
+| Facebook | App Dashboard, Facebook Login, Settings | `back` as a Valid OAuth Redirect URI, with Strict Mode on |
+| LinkedIn | Developer Portal, your app | `back` as a redirect URL on the Auth tab, and the product "Sign In with LinkedIn using OpenID Connect" on the Products tab |
 
 - **The account is the id**, never the user name or the address: both can change hands.
-- **The name** is the one the person set, or else their user name. **The address** at GitHub is the primary one, asked for in a request of its own; the one on a public profile is not used. Discord sends it along with the id. Look at `email_verified` before you write to it.
+- **The name** is the one the person set, or else their user name. **The address** at GitHub is the primary one, asked for in a request of its own; the one on a public profile is not used. The others send it along with the id; X only to `::x_with_email`, for an app that X lets ask for it. Look at `email_verified` before you write to it: X, Amazon and Facebook do not say whether they checked it, so there it is `None`. What they say about a checked account is never taken for it.
 - **An access token from elsewhere is never taken.** One that a browser or a phone hands in may have been given to another app, whose owner could then sign in as that person. So there is no call for it.
-- Discord gives a refresh token and takes tokens back. GitHub's OAuth apps get tokens that do not expire; `revoke` answers `Error::NotOffered`, because GitHub has a way of its own for that, which is not here.
+- **LinkedIn is the weakest of the six: keep the address that the person comes back to out of every log.** Its pages tell of no nonce in the ID token, and offer PKCE only to native apps that LinkedIn enabled it for. So this crate sends neither, does not use the ID token, and asks LinkedIn who holds the access token. The state, the cookie and the single use are as everywhere, so nobody can end a sign-in that another browser began. What is missing is the guard of a stolen code: whoever gets one that was not used yet could put it into a sign-in of their own at your app, and be taken for that person. A code lives for 30 minutes.
+- **Facebook takes the app's secret in the address** of the request for the token, from your server over https. This crate puts it in no error; a proxy of yours that opens https must not log it. Each question about a person carries `appsecret_proof`, so you can turn on "Require App Secret". Facebook calls its PKCE a test, so it is sent, but do not count on it.
+- **X** ends a code after 30 seconds. A person who waits longer on the way back has to start again.
+- **Renewing and giving back**: Discord and X take tokens back. For the others `revoke` answers `Error::NotOffered`: GitHub and Facebook have ways of their own, which are not here, and Amazon's and LinkedIn's pages name none. Discord and Amazon give a refresh token, LinkedIn only to some partners. X gives one only for the scope `offline.access`, which is not asked for. GitHub's OAuth apps get tokens that do not expire. Facebook has no refresh tokens, so `renew` answers `Error::NotOffered` too.
 
 ## What it keeps
 
 - **Only https, only to who it should be.** The provider's certificate has to lead to `roots`. An answer that redirects is an error, never followed.
-- **Each sign-in is used once.** The verifier, the state and the nonce come from the OS random source, stay on the server, and are forgotten the moment that browser comes back with the state, whether or not the sign-in works.
+- **Each sign-in is used once.** The PKCE verifier (all but LinkedIn), the state and the nonce come from the OS random source, stay on the server, and are forgotten the moment that browser comes back with the state, whether or not the sign-in works.
 - **Only the browser that started can finish.** A link that carries somebody else's code and state does nothing. The cookie, `__Host-openid`, holds a random name for the browser and no secret of the sign-in.
 - **It cannot be filled up.** A sign-in waits ten minutes at most, and 10,000 wait at most; past that the oldest is dropped.
 - **A new key of the provider just works.** When a token names an unknown key, the keys are fetched again once, and not more often than once a minute. Keys older than a day are fetched again before they are used.
@@ -158,4 +166,4 @@ let profile = sign_in.profile(&person)?;                   // name, email, email
 - **Not a store for tokens.** Keep the refresh token yourself, and renew once at a time for each person: a provider that sees an old one again may end them all.
 - **One server's memory.** The sign-ins that wait are kept in memory: with several servers, send a browser back to the one it started at. A restart ends the sign-ins that were under way; the person tries again.
 - **Not a way to reach an account by e-mail address.** Find it by issuer and subject together. An address can change hands.
-- **Tested, not proved, and with no outside review.** `stack/test.sh openid` runs whole sign-ins against a provider on loopback that speaks TLS and checks what it is sent. The documents of Google, GitLab.com, Microsoft and Apple were read from the real addresses on 23 December 2026, and GitHub's and Discord's answers in the tests follow the examples on their pages, but nobody has signed in with a real account yet. `stack/controls.py openid` plants a bug in each guard and requires that its test fails.
+- **Tested, not proved, and with no outside review.** `stack/test.sh openid` runs whole sign-ins against a provider on loopback that speaks TLS and checks what it is sent. The documents of Google, GitLab.com, Microsoft and Apple were read from the real addresses on 23 December 2026, and the answers of GitHub, Discord, X, Amazon, Facebook and LinkedIn in the tests are made up after their pages, not recorded, but nobody has signed in with a real account yet. `stack/controls.py openid` plants a bug in each guard and requires that its test fails.
