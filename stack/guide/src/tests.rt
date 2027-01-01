@@ -395,9 +395,9 @@ fn a_form_is_read_as_a_browser_writes_it() {
     assert_eq!(form::parse(b"a=1&b=x+y%21&c&&d=%2B").unwrap(), [field("a", "1"), field("b", "x y!"), field("c", ""), field("d", "+")]);
     assert_eq!(form::parse(b"").unwrap(), []);
     assert_eq!(form::get(&form::parse(b"a=1&a=2").unwrap(), "a"), Some("1"));
-    assert!(form::parse(b"a=%zz").is_err());
-    assert!(form::parse(b"a=%ff").is_err());
-    assert!(form::parse(&[b'a', b'=', 0xff]).is_err());
+    assert_eq!(form::parse(b"a=%zz"), Err("the form has a bad %-escape"));
+    assert_eq!(form::parse(b"a=%ff"), Err("the form is not UTF-8"));
+    assert_eq!(form::parse(&[b'a', b'=', 0xff]), Err("the form is not UTF-8"));
     let many = vec!["a=1"; form::MAX_FIELDS + 1].join("&");
     assert!(form::parse(many.as_bytes()).is_err());
     assert_eq!(form::parse(many[..many.len() - 4].as_bytes()).unwrap().len(), form::MAX_FIELDS);
