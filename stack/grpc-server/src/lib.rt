@@ -1,0 +1,315 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Unary gRPC calls on the HTTP/2 connections of `server`.
+
+use grpc::{Metadata, Reader, Refusal, DEFAULT_LIMIT};
+use http::request::Request;
+use http::response::Response;
+use http::router::Router;
+use http2::hpack::Header;
+use server::{Call, Handler};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub use grpc::{Code, Method, Status};
+
+/// One request message and its metadata. The handler may add trailing
+/// metadata before returning either a reply or a status.
+pub struct Incoming {
+    pub message: Vec<u8>,
+    pub metadata: Metadata,
+    pub trailers: Metadata,
+    deadline: Option<Deadline>,
+}
+
+impl Incoming {
+    /// The remaining budget, including time spent receiving the request body.
+    /// `None` means the client gave no deadline and zero means it has passed.
+    pub fn time_left(&self) -> Option<Duration> {
+        self.deadline.map(|deadline: Deadline| deadline.left())
+    }
+}
+
+/// One response message and the initial metadata that precedes it.
+pub struct Reply {
+    pub message: Vec<u8>,
+    pub metadata: Metadata,
+}
+
+impl Reply {
+    /// Makes a reply with one message and empty initial metadata.
+    pub fn new(message: Vec<u8>) -> Reply {
+        Reply { message, metadata: Metadata::new() }
+    }
+}
+
+type Unary = Box<dyn Fn(&mut Incoming) -> Result<Reply, Status> + Send + Sync>;
+type Elapsed = fn(&Instant) -> Duration;
+
+/// A budget measured from receipt of the HTTP/2 request head.
+#[derive(Clone, Copy)]
+struct Deadline {
+    received: Instant,
+    budget: Duration,
+    elapsed: Elapsed,
+}
+
+impl Deadline {
+    /// The time remaining, clamped to zero after expiry.
+    fn left(&self) -> Duration {
+        self.budget.saturating_sub((self.elapsed)(&self.received))
+    }
+}
+
+/// Timed handlers that have not finished, including those whose calls ended.
+const MAX_TIMED_HANDLERS: usize = 64;
+
+/// The methods to serve together on an existing router.
+pub struct Service {
+    methods: Vec<(Method, Unary)>,
+    limit: usize,
+    running: Mutex<usize>,
+}
+
+impl Default for Service {
+    fn default() -> Service {
+        Service { methods: Vec::new(), limit: DEFAULT_LIMIT, running: Mutex::new(0) }
+    }
+}
+
+impl Service {
+    /// Makes a service with no registered methods.
+    pub fn new() -> Service {
+        Service::default()
+    }
+
+    /// The largest request message this service takes, excluding its prefix.
+    /// The server also applies its own limit to the complete HTTP body.
+    pub fn message_limit(mut self, bytes: usize) -> Service {
+        self.limit = bytes;
+        self
+    }
+
+    /// Adds one method. If registered twice, the first handler is used.
+    pub fn unary(mut self, method: Method, handler: impl Fn(&mut Incoming) -> Result<Reply, Status> + Send + Sync + 'static) -> Service {
+        let handler: Unary = Box::new(handler);
+        self.methods.push((method, handler));
+        self
+    }
+
+    /// Installs the service before path routes. It takes gRPC media types
+    /// and its registered paths. Collect all methods for this router here.
+    pub fn onto(self, router: Router<Handler>) -> Router<Handler> {
+        self.attach(router, Instant::elapsed)
+    }
+
+    /// Installs one handler for the service and gives it the deadline clock.
+    fn attach(self, router: Router<Handler>, elapsed: Elapsed) -> Router<Handler> {
+        let service = Arc::new(self);
+        let select = Arc::clone(&service);
+        let handler: Handler = Box::new(move |call: &Call| dispatch(&service, call, elapsed));
+        router.route_when(move |request: &Request| select.selects(request), handler)
+    }
+
+    /// Selects gRPC media types and the exact paths registered by this service.
+    fn selects(&self, request: &Request) -> bool {
+        // Use the same media types as grpc::read_call, including parameters
+        // and message formats. Ordinary HTTP routes still get other requests.
+        let kind = request.header("content-type").and_then(|kind: &str| kind.strip_prefix("application/grpc"));
+        if kind.is_some_and(|rest: &str| matches!(rest.as_bytes().first(), None | Some(b'+' | b';'))) {
+            return true;
+        }
+        let parts = request.path.strip_prefix('/').and_then(|path: &str| path.split_once('/'));
+        let Some((service, name)) = parts else { return false };
+        self.methods.iter().any(|(method, _): &(Method, Unary)| method.service() == service && method.name() == name)
+    }
+}
+
+/// Reads the call, finds its method and invokes the unary handler.
+fn dispatch(service: &Arc<Service>, call: &Call, elapsed: Elapsed) -> Response {
+    let request = call.request;
+    let mut fields = vec![Header::new(b":method", request.method.as_bytes()), Header::new(b":path", request.path.as_bytes())];
+    fields.extend(request.headers.iter().map(|(name, value): &(String, String)| {
+        Header::new(name.to_ascii_lowercase().as_bytes(), value.as_bytes())
+    }));
+    let parsed = match grpc::read_call(&fields) {
+        Err(Refusal::Http(405)) => return Response::new(405).header("allow", "POST").expect("valid Allow"),
+        Err(Refusal::Http(status)) => return Response::new(status),
+        _ if request.version != (2, 0) => return Response::text(505, "gRPC requires HTTP/2"),
+        Ok(parsed) => parsed,
+        Err(Refusal::Grpc(status)) => return failed(status.code),
+    };
+    let deadline = parsed.timeout.map(|budget: Duration| Deadline {
+        received: call.received_at().unwrap_or_else(Instant::now), budget, elapsed,
+    });
+    if deadline.is_some_and(|deadline: Deadline| deadline.left().is_zero()) {
+        return failed(Code::DeadlineExceeded);
+    }
+    let found = service.methods.iter().position(|(method, _): &(Method, Unary)| method == &parsed.method);
+    let Some(index) = found.filter(|_: &usize| request.query.is_none()) else { return failed(Code::Unimplemented) };
+    let message = match read_message(call.body, service.limit) {
+        Ok(message) => message,
+        Err(code) => return failed(code),
+    };
+    let incoming = Incoming { message, metadata: parsed.metadata, trailers: Metadata::new(), deadline };
+    let Some(deadline) = deadline else { return invoke(&service.methods[index].1, incoming).response() };
+    timed(service, index, incoming, deadline)
+}
+
+/// Reads the one message that a unary call has. None, a second one and a
+/// compressed one are `Unimplemented`, as gRPC's table of status codes says.
+fn read_message(body: &[u8], limit: usize) -> Result<Vec<u8>, Code> {
+    if body.first().is_none_or(|&flag: &u8| flag == 1) {
+        return Err(Code::Unimplemented);
+    }
+    let mut reader = Reader::new(limit);
+    reader.push(body);
+    let message = match reader.next() {
+        Ok(Some(message)) => message,
+        Ok(None) => return Err(Code::Internal), // cut off
+        Err(status) => return Err(status.code),
+    };
+    match reader.next() {
+        Ok(None) if reader.is_empty() => Ok(message),
+        Ok(Some(_)) => Err(Code::Unimplemented),
+        _ => Err(Code::Internal),
+    }
+}
+
+/// A spot held until a timed handler's work finishes.
+struct Place(Arc<Service>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        *self.0.running.lock().expect("handler count") -= 1;
+    }
+}
+
+/// Waits for a handler's result within the call's remaining budget.
+fn timed(service: &Arc<Service>, index: usize, incoming: Incoming, deadline: Deadline) -> Response {
+    let mut running = service.running.lock().expect("handler count");
+    if *running >= MAX_TIMED_HANDLERS {
+        return failed(Code::Unavailable);
+    }
+    *running += 1;
+    drop(running);
+    let place = Place(Arc::clone(service));
+    let (send, receive) = channel();
+    let waiting = Instant::now();
+    let wait = deadline.left();
+    if wait.is_zero() {
+        return failed(Code::DeadlineExceeded);
+    }
+    let work = thread::Builder::new().spawn(move || {
+        let outcome = invoke(&place.0.methods[index].1, incoming);
+        let _ = send.send(outcome);
+        drop(place);
+    });
+    if work.is_err() {
+        return failed(Code::Unavailable);
+    }
+    let outcome = loop {
+        let outcome = receive.recv_timeout(wait.saturating_sub(waiting.elapsed()));
+        // The wait can be interrupted before its timeout elapsed.
+        if !matches!(&outcome, Err(RecvTimeoutError::Timeout)) || waiting.elapsed() >= wait {
+            break outcome;
+        }
+    };
+    if deadline.left().is_zero() || matches!(&outcome, Err(RecvTimeoutError::Timeout)) {
+        return failed(Code::DeadlineExceeded);
+    }
+    match outcome {
+        Ok(outcome) => outcome.response(),
+        Err(_) => failed(Code::Unknown),
+    }
+}
+
+/// The handler's result, or `None` if the handler panicked.
+struct Outcome {
+    result: Option<Result<Reply, Status>>,
+    trailers: Metadata,
+}
+
+/// Calls the handler only while its budget allows and catches unwinding.
+fn invoke(handler: &Unary, mut call: Incoming) -> Outcome {
+    if call.time_left() == Some(Duration::ZERO) {
+        return Outcome { result: Some(Err(Status::new(Code::DeadlineExceeded, ""))), trailers: Metadata::new() };
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| handler(&mut call))).ok();
+    Outcome { result, trailers: call.trailers }
+}
+
+impl Outcome {
+    /// Writes the status in trailers after a reply, or in an ending head.
+    fn response(self) -> Response {
+        let trailers = custom(self.trailers);
+        match self.result {
+            Some(Ok(reply)) => {
+                let mut body = Vec::new();
+                if !grpc::put(&reply.message, &mut body) {
+                    return failed(Code::ResourceExhausted);
+                }
+                let mut response = head(grpc::answer_head(&custom(reply.metadata)));
+                response.body = body;
+                let fields = http_fields(grpc::answer_trailers(&Status::ok(), &trailers));
+                response.with_trailers(move || fields)
+            }
+            Some(Err(mut status)) => {
+                if status.is_ok() {
+                    status.code = Code::Internal;
+                }
+                head(grpc::answer_only(&status, &trailers))
+            }
+            None => failed(Code::Unknown),
+        }
+    }
+}
+
+/// A server-generated failure, with an empty status message.
+fn failed(code: Code) -> Response {
+    head(grpc::answer_only(&Status::new(code, ""), &Metadata::new()))
+}
+
+/// Turns gRPC's HTTP 200 fields into a response with an empty body.
+fn head(fields: Vec<Header>) -> Response {
+    Response::new(200).with_headers(http_fields(fields)).expect("gRPC response fields")
+}
+
+/// Converts gRPC fields into HTTP fields. `Response` supplies `:status`.
+fn http_fields(fields: Vec<Header>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for field in fields {
+        if field.name == b":status" {
+            continue;
+        }
+        let name = String::from_utf8(field.name).expect("gRPC field name");
+        let mut value = String::from_utf8(field.value).expect("gRPC field value");
+        // HTTP/2 fields cannot start or end with a space. Percent encoding
+        // preserves the handler's text when the client decodes grpc-message.
+        if name == "grpc-message" && (value.starts_with(' ') || value.ends_with(' ')) {
+            value = value.replace(' ', "%20");
+        }
+        out.push((name, value));
+    }
+    out
+}
+
+/// Keeps application metadata whose names can travel in response trailers.
+fn custom(metadata: Metadata) -> Metadata {
+    let mut kept = Metadata::new();
+    for (name, value) in metadata.iter() {
+        if server::allows_trailer_name(name) {
+            let _ = kept.insert(name, value);
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests;

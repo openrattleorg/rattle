@@ -106,7 +106,7 @@ mod h2;
 pub mod signals;
 mod tunnel;
 
-pub use h2::{answer_of, fields_of, request_of, Bad, MAX_STREAMS, MAX_TUNNELS};
+pub use h2::{allows_trailer_name, answer_of, fields_of, request_of, Bad, MAX_STREAMS, MAX_TUNNELS};
 
 use http::chunked::{self, Decoder};
 use http::request::{parse, Framing, Parsed, Refused, Request, MAX_HEAD};
@@ -175,6 +175,12 @@ pub struct Call<'a> {
 impl Call<'_> {
     pub fn param(&self, name: &str) -> Option<&str> {
         self.params.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    /// When the server received this HTTP/2 request's head, before the body.
+    /// Available on the connection's thread during the handler call.
+    pub fn received_at(&self) -> Option<Instant> {
+        if self.request.version == (2, 0) { h2::received_at() } else { None }
     }
 }
 
@@ -1192,7 +1198,7 @@ fn answer(stream: &mut (impl Read + Write), router: &Router<Handler>, buffer: &m
         return Ok(Some(Answer { response: Response::text(413, "body too large"), head, keep: false }));
     }
     let method = if head { "GET" } else { request.method.as_str() };
-    let (found, params) = match router.find(method, &request.path) {
+    let (found, params) = match router.find_request(method, &request) {
         Found::Route(handler, params) => (handler, params),
         Found::NotFound => return answer(Response::text(404, "not found")),
         Found::NotAllowed(methods) => {

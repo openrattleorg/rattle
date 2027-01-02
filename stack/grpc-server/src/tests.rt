@@ -1,0 +1,455 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use grpc::{Call as GrpcCall, Event, Reply as GrpcReply};
+use http2::client::{Config, Connection, Event as WireEvent};
+use http2::frame::ErrorCode;
+use server::{Server, Stopper, MAX_BODY};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+
+struct Listening {
+    addr: SocketAddr,
+    stop: Stopper,
+    thread: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Listening {
+    fn new(router: Router<Handler>) -> Listening {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Server::new(listener).unwrap();
+        let stop = server.stopper();
+        let thread = thread::spawn(move || server.serve(router));
+        Listening { addr, stop, thread: Some(thread) }
+    }
+
+    fn connect(&self) -> Client {
+        let socket = TcpStream::connect(self.addr).unwrap();
+        let conn = Connection::new(Config::default()).unwrap();
+        Client { socket, conn }
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.stop.stop(Duration::ZERO);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Client {
+    socket: TcpStream,
+    conn: Connection,
+}
+
+impl Client {
+    fn flush(&mut self) {
+        self.socket.write_all(&self.conn.take_output()).unwrap();
+    }
+
+    fn start(&mut self, head: &[Header], end: bool) -> u32 {
+        let stream = self.conn.request(head, end).unwrap();
+        self.flush();
+        stream
+    }
+
+    fn write(&mut self, stream: u32, data: &[u8], end: bool) {
+        assert_eq!(self.conn.send_data(stream, data, end).unwrap(), data.len());
+        self.flush();
+    }
+
+    fn call(&mut self, head: &[Header], body: &[u8]) -> Answer {
+        let stream = self.start(head, body.is_empty());
+        if !body.is_empty() {
+            self.write(stream, body, true);
+        }
+        self.answer(stream)
+    }
+
+    fn answer(&mut self, wanted: u32) -> Answer {
+        let mut reader = GrpcReply::new(DEFAULT_LIMIT);
+        let mut out = Answer::default();
+        let mut done = false;
+        let mut bytes = [0u8; 8192];
+        while !done {
+            let n = self.socket.read(&mut bytes).unwrap();
+            assert_ne!(n, 0, "server closed before ending the stream");
+            for event in self.conn.recv(&bytes[..n]) {
+                match event {
+                    WireEvent::Response { stream, headers, end_stream } if stream == wanted => {
+                        assert!(!done && out.head.is_empty());
+                        out.events.extend(reader.response(&headers, end_stream));
+                        out.head = headers;
+                        out.head_ended = end_stream;
+                        done = end_stream;
+                    }
+                    WireEvent::Data { stream, data, end_stream } if stream == wanted => {
+                        assert!(!done && !out.head.is_empty());
+                        out.events.extend(reader.data(&data, end_stream));
+                        out.body.extend_from_slice(&data);
+                        self.conn.release(stream, data.len() as u32).unwrap();
+                        done = end_stream;
+                    }
+                    WireEvent::Trailers { stream, headers } if stream == wanted => {
+                        assert!(!done && !out.head.is_empty());
+                        out.events.extend(reader.trailers(&headers));
+                        out.trailers = headers;
+                        done = true;
+                    }
+                    WireEvent::Reset { stream, code } if stream == wanted => {
+                        assert!(done && code == ErrorCode::NO_ERROR, "unexpected reset: {code:?}");
+                    }
+                    _ => {}
+                }
+            }
+            self.flush();
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct Answer {
+    head: Vec<Header>,
+    head_ended: bool,
+    body: Vec<u8>,
+    trailers: Vec<Header>,
+    events: Vec<Event>,
+}
+
+impl Answer {
+    fn http(&self, status: &[u8]) {
+        assert_eq!(field(&self.head, b":status"), Some(status));
+        assert_eq!(status_fields(&self.head), 0);
+        assert_eq!(status_fields(&self.trailers), 0);
+    }
+
+    fn only(&self, code: Code, text: &str) -> Metadata {
+        self.grpc_head();
+        assert!(self.head_ended && self.body.is_empty() && self.trailers.is_empty());
+        assert_eq!(status_fields(&self.head), 1);
+        let [Event::End(status, metadata)] = self.events.as_slice() else { panic!("events: {:?}", self.events) };
+        assert_eq!(status, &Status::new(code, text));
+        application_metadata(metadata)
+    }
+
+    fn grpc_head(&self) {
+        assert_eq!(field(&self.head, b":status"), Some(b"200".as_slice()));
+        assert_eq!(field(&self.head, b"content-type"), Some(b"application/grpc".as_slice()));
+    }
+
+    fn success(&self, expected: &[u8]) -> (Metadata, Metadata) {
+        self.grpc_head();
+        assert!(!self.head_ended);
+        assert_eq!(status_fields(&self.head), 0);
+        assert_eq!(status_fields(&self.trailers), 1);
+        let [Event::Head(head), Event::Message(bytes), Event::End(status, trailers)] = self.events.as_slice() else {
+            panic!("events: {:?}", self.events);
+        };
+        assert_eq!(bytes.as_slice(), expected);
+        assert_eq!(status, &Status::ok());
+        (application_metadata(head), application_metadata(trailers))
+    }
+}
+
+fn application_metadata(wire: &Metadata) -> Metadata {
+    let mut metadata = Metadata::new();
+    for (name, value) in wire.iter() {
+        // The HTTP server adds Date to each response head.
+        if name != "date" {
+            metadata.insert(name, value).unwrap();
+        }
+    }
+    metadata
+}
+
+fn field<'a>(fields: &'a [Header], name: &[u8]) -> Option<&'a [u8]> {
+    fields.iter().find(|field: &&Header| field.name == name).map(|field: &Header| field.value.as_slice())
+}
+
+fn status_fields(fields: &[Header]) -> usize {
+    fields.iter().filter(|field: &&Header| field.name == b"grpc-status").count()
+}
+
+fn method(name: &str) -> Method {
+    Method::new("shop.v1.Orders", name).unwrap()
+}
+
+fn head_for(method: Method) -> Vec<Header> {
+    GrpcCall { method, timeout: None, metadata: Metadata::new() }.head("orders.example", false)
+}
+
+fn replace(fields: &mut [Header], name: &[u8], value: &[u8]) {
+    let field = fields.iter_mut().find(|field: &&mut Header| field.name == name).unwrap();
+    field.value = value.to_vec();
+}
+
+fn message(bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    assert!(grpc::put(bytes, &mut body));
+    body
+}
+
+fn echo() -> Service {
+    Service::new().unary(method("Get"), |call: &mut Incoming| Ok(Reply::new(call.message.clone())))
+}
+
+#[test]
+fn one_message_and_one_status_in_final_trailers() {
+    let server = Listening::new(echo().onto(Router::new()));
+    let mut client = server.connect();
+    let mut fields = head_for(method("Get"));
+    // A pseudo-field can come in any order among its peers. Move the media
+    // type ahead of the other regular fields as well.
+    fields.swap(0, 3);
+    fields.swap(4, 5);
+    replace(&mut fields, b"content-type", b"application/grpc+proto; charset=utf-8");
+    let stream = client.start(&fields, false);
+    let body = message(b"order");
+    client.write(stream, &body[..3], false);
+    client.write(stream, &body[3..], true);
+    client.answer(stream).success(b"order");
+    client.call(&fields, &message(b"")).success(b"");
+}
+
+#[test]
+fn ordinary_routes_share_the_port() {
+    let router = Router::new()
+        .route("GET", "/health", Box::new(|_: &Call| Response::text(200, "healthy")) as Handler)
+        .fallback(Box::new(|_: &Call| Response::text(404, "application fallback")) as Handler);
+    let server = Listening::new(echo().onto(router));
+    let mut client = server.connect();
+    let mut health = head_for(method("Get"));
+    health.truncate(4);
+    replace(&mut health, b":method", b"GET");
+    replace(&mut health, b":path", b"/health");
+    let answer = client.call(&health, b"");
+    answer.http(b"200");
+    assert_eq!(answer.body, b"healthy");
+    replace(&mut health, b":path", b"/unknown");
+    let answer = client.call(&health, b"");
+    answer.http(b"404");
+    assert_eq!(answer.body, b"application fallback");
+    client.call(&head_for(method("Get")), &message(b"same connection")).success(b"same connection");
+}
+
+#[test]
+fn unknown_methods_and_paths_end_in_the_head() {
+    let router = Router::new().route("POST", "/other.Service/Missing", Box::new(|_: &Call| Response::text(200, "plain HTTP")) as Handler);
+    let server = Listening::new(echo().onto(router));
+    let mut client = server.connect();
+    let mut fields = head_for(method("Get"));
+    for path in ["/shop.v1.Orders/Missing", "/other.Service/Missing", "/", "/shop.v1.Orders/Get?x=y"] {
+        replace(&mut fields, b":path", path.as_bytes());
+        client.call(&fields, &message(b"order")).only(Code::Unimplemented, "");
+    }
+}
+
+#[test]
+fn non_grpc_requests_keep_the_http_refusal() {
+    let server = Listening::new(echo().onto(Router::new()));
+    let mut client = server.connect();
+    let mut fields = head_for(method("Get"));
+    replace(&mut fields, b":method", b"GET");
+    let answer = client.call(&fields, b"");
+    answer.http(b"405");
+    assert_eq!(field(&answer.head, b"allow"), Some(b"POST".as_slice()));
+    replace(&mut fields, b":method", b"POST");
+    replace(&mut fields, b"content-type", b"application/grpc-web");
+    client.call(&fields, &message(b"order")).http(b"415");
+}
+
+#[test]
+fn unary_requires_one_complete_message() {
+    let server = Listening::new(echo().onto(Router::new()));
+    let mut client = server.connect();
+    let head = head_for(method("Get"));
+    let mut two = message(b"first");
+    two.extend(message(b"second"));
+    let mut extra = message(b"whole");
+    extra.push(0);
+    for body in [b"".as_slice(), two.as_slice()] {
+        client.call(&head, body).only(Code::Unimplemented, "");
+    }
+    for body in [b"\0\0\0\0\x02a".as_slice(), extra.as_slice(), b"\x02\0\0\0\0".as_slice()] {
+        client.call(&head, body).only(Code::Internal, "");
+    }
+}
+
+#[test]
+fn compression_is_unimplemented() {
+    let server = Listening::new(echo().onto(Router::new()));
+    let mut client = server.connect();
+    let mut head = head_for(method("Get"));
+    let mut compressed = message(b"data");
+    compressed[0] = 1;
+    let answer = client.call(&head, &compressed);
+    answer.only(Code::Unimplemented, "");
+    assert_eq!(field(&answer.head, b"grpc-accept-encoding"), Some(b"identity".as_slice()));
+    head.push(Header::new(b"grpc-encoding", b"gzip"));
+    client.call(&head, &message(b"uncompressed flag")).only(Code::Unimplemented, "");
+}
+
+#[test]
+fn message_limit_and_http_body_limit_are_distinct() {
+    let server = Listening::new(echo().message_limit(3).onto(Router::new()));
+    let mut client = server.connect();
+    let mut head = head_for(method("Get"));
+    client.call(&head, &message(b"abc")).success(b"abc");
+    client.call(&head, b"\0\0\0\0\x04").only(Code::ResourceExhausted, "");
+    head.push(Header::new(b"content-length", (MAX_BODY + 1).to_string().as_bytes()));
+    let stream = client.start(&head, true);
+    let answer = client.answer(stream);
+    answer.http(b"413");
+    assert_eq!(answer.events, vec![Event::End(Status::from_http(413), Metadata::new())]);
+    assert_eq!(Status::from_http(413).code, Code::Unknown);
+}
+
+#[test]
+fn metadata_round_trips_without_reserved_fields() {
+    let service = Service::new().unary(method("Get"), |call: &mut Incoming| {
+        for name in ["host", "te", "content-type", "content-length", "user-agent", "grpc-status", "grpc-timeout"] {
+            assert_eq!(call.metadata.get(name), None, "{name}");
+        }
+        let mut reply = Reply::new(call.message.clone());
+        for (name, value) in call.metadata.iter() {
+            reply.metadata.insert(name, value).unwrap();
+            call.trailers.insert(name, value).unwrap();
+        }
+        assert!(reply.metadata.insert("grpc-status", b"7").is_err());
+        assert!(call.trailers.insert("content-length", b"7").is_err());
+        reply.metadata.insert("trailer", b"fake").unwrap();
+        call.trailers.insert("trailer", b"fake").unwrap();
+        Ok(reply)
+    });
+    let server = Listening::new(service.onto(Router::new()));
+    let mut client = server.connect();
+    let body = message(b"order");
+    let mut metadata = Metadata::new();
+    metadata.insert("x-order", b"first").unwrap();
+    metadata.insert("x-order", b"second").unwrap();
+    metadata.insert("x-raw-bin", b"\0\xff\x80").unwrap();
+    let mut fields = GrpcCall { method: method("Get"), timeout: None, metadata: metadata.clone() }.head("orders.example", false);
+    fields.push(Header::new(b"content-length", body.len().to_string().as_bytes()));
+    fields.push(Header::new(b"grpc-status", b"7"));
+    let answer = client.call(&fields, &body);
+    let (first, last) = answer.success(b"order");
+    assert_eq!(first, metadata);
+    assert_eq!(last, metadata);
+}
+
+#[test]
+fn failure_preserves_handler_text_and_trailing_metadata() {
+    const TEXT: &str = " missing 50%\n café ";
+    let service = Service::new().unary(method("Get"), |call: &mut Incoming| -> Result<Reply, Status> {
+        call.trailers.insert("x-error", b"missing").unwrap();
+        call.trailers.insert("x-error-bin", b"\xff\0").unwrap();
+        Err(Status::new(Code::NotFound, TEXT))
+    });
+    let server = Listening::new(service.onto(Router::new()));
+    let answer = server.connect().call(&head_for(method("Get")), &message(b"order"));
+    let mut metadata = Metadata::new();
+    metadata.insert("x-error", b"missing").unwrap();
+    metadata.insert("x-error-bin", b"\xff\0").unwrap();
+    assert_eq!(answer.only(Code::NotFound, TEXT), metadata);
+    let wire = field(&answer.head, b"grpc-message").unwrap();
+    assert!(wire.starts_with(b"%20") && wire.ends_with(b"%20"));
+}
+
+#[test]
+fn expired_calls_skip_the_handler() {
+    let called = Arc::new(AtomicBool::new(false));
+    let count = Arc::clone(&called);
+    let service = Service::new().unary(method("Get"), move |_: &mut Incoming| {
+        count.store(true, Ordering::SeqCst);
+        Ok(Reply::new(Vec::new()))
+    });
+    let server = Listening::new(service.onto(Router::new()));
+    let mut fields = head_for(method("Get"));
+    fields.push(Header::new(b"grpc-timeout", b"0n"));
+    server.connect().call(&fields, &message(b"order")).only(Code::DeadlineExceeded, "");
+    assert!(!called.load(Ordering::SeqCst));
+}
+
+#[test]
+fn handler_gets_budget_and_late_results_are_dropped() {
+    static FINISHED: AtomicBool = AtomicBool::new(false);
+    fn elapsed(_: &Instant) -> Duration {
+        Duration::from_secs(if FINISHED.load(Ordering::SeqCst) { 7200 } else { 3600 })
+    }
+    let service = echo().unary(method("Late"), |call: &mut Incoming| {
+        assert_eq!(call.time_left(), Some(Duration::from_secs(3600)));
+        call.trailers.insert("x-late", b"drop").unwrap();
+        FINISHED.store(true, Ordering::SeqCst);
+        Ok(Reply::new(b"late".to_vec()))
+    });
+    let server = Listening::new(service.attach(Router::new(), elapsed));
+    let mut client = server.connect();
+    let mut fields = head_for(method("Late"));
+    fields.push(Header::new(b"grpc-timeout", b"2H"));
+    let answer = client.call(&fields, &message(b"order"));
+    assert_eq!(answer.only(Code::DeadlineExceeded, ""), Metadata::new());
+    assert!(FINISHED.load(Ordering::SeqCst));
+    client.call(&head_for(method("Get")), &message(b"after")).success(b"after");
+}
+
+#[test]
+fn timed_out_handler_can_finish_after_the_answer() {
+    let (release, wait) = channel::<()>();
+    let (finished, ran) = channel::<()>();
+    let wait = Mutex::new(wait);
+    let service = echo().unary(method("Wait"), move |_: &mut Incoming| {
+        wait.lock().unwrap().recv().unwrap();
+        finished.send(()).unwrap();
+        Ok(Reply::new(b"late".to_vec()))
+    });
+    // Keep the handler's clock fixed so the worker runs even if the receiver
+    // has already timed out by the time the scheduler starts the worker.
+    let server = Listening::new(service.attach(Router::new(), |_: &Instant| Duration::ZERO));
+    let mut client = server.connect();
+    let mut fields = head_for(method("Wait"));
+    fields.push(Header::new(b"grpc-timeout", b"1n"));
+    client.call(&fields, &message(b"order")).only(Code::DeadlineExceeded, "");
+    release.send(()).unwrap();
+    ran.recv().unwrap();
+    client.call(&head_for(method("Get")), &message(b"after")).success(b"after");
+}
+
+#[test]
+fn a_panicked_outcome_gives_unknown_without_text_or_metadata() {
+    let mut trailers = Metadata::new();
+    trailers.insert("x-partial", b"drop").unwrap();
+    let response = Outcome { result: None, trailers }.response();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.headers().iter().find(|(name, _): &&(String, String)| name == "grpc-status").unwrap().1, "2");
+    assert_eq!(response.headers().len(), 3);
+    assert!(response.body.is_empty());
+}
+
+#[test]
+fn panicking_handler_leaves_the_connection_open() {
+    let service = echo().unary(method("Panic"), |_: &mut Incoming| -> Result<Reply, Status> { panic!("private panic text") });
+    let server = Listening::new(service.onto(Router::new()));
+    let mut client = server.connect();
+    client.call(&head_for(method("Panic")), &message(b"order")).only(Code::Unknown, "");
+    client.call(&head_for(method("Get")), &message(b"after")).success(b"after");
+}
+
+#[test]
+fn http_one_refuses_grpc_with_an_http_error() {
+    let server = Listening::new(echo().onto(Router::new()));
+    let mut wire = TcpStream::connect(server.addr).unwrap();
+    wire.write_all(b"POST /shop.v1.Orders/Get HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/grpc\r\nContent-Length: 5\r\nConnection: close\r\n\r\n\0\0\0\0\0").unwrap();
+    let mut bytes = Vec::new();
+    wire.read_to_end(&mut bytes).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.starts_with("HTTP/1.1 505 "), "{text}");
+    assert!(text.ends_with("gRPC requires HTTP/2"), "{text}");
+    assert!(!text.contains("grpc-status"), "{text}");
+}

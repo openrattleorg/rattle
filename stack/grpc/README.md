@@ -26,8 +26,9 @@ assert!(grpc::put(&order.encode(), &mut body), "a message of 4 GiB");
 
 `http2` carries the head and the body, and gives back what goes into `Reply`.
 
+[`grpc-client`](../grpc-client/README.md) and [`grpc-server`](../grpc-server/README.md) run unary calls on a connection.
+
 ## Not here yet
 
-- A server that runs calls on a connection. [`grpc-client`](../grpc-client/README.md) runs unary calls on the client.
 - Compressed messages. This side says that it takes none.
 - `grpc-status-details-bin`, reading `.proto` files, gRPC-Web, and retries.
