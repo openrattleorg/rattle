@@ -445,11 +445,8 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The flag for `custom_flags` that refuses a symlink. Rattle's ARM64 programs pass x86-64 Linux's numbers on every
-/// system, and rustc's pass the system's own. Where that can't be told apart, both are set: the other one is
-/// `O_NOCTTY` on macOS and `O_LARGEFILE` on ARM64 Linux, which change nothing for a regular file.
 #[cfg(unix)]
-pub(crate) fn no_follow_flag() -> i32 {
+fn no_follow_flag() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -459,14 +456,14 @@ pub(crate) fn no_follow_flag() -> i32 {
         target_os = "dragonfly"
     ))]
     {
-        0x0100 | if cfg!(target_os = "macos") { 0x20000 } else { 0 }
+        0x0100
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
     ))]
     {
-        0x8000 | if cfg!(target_arch = "aarch64") { 0x20000 } else { 0 }
+        0x8000
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),

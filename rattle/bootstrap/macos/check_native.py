@@ -2,6 +2,7 @@
 """Run ARM64 engine regressions through the installed Rattle driver, without a network."""
 from pathlib import Path
 import argparse
+import ctypes
 import os
 import signal
 import subprocess as sp
@@ -157,6 +158,35 @@ def check_extremes(compiler, folder, args):
     print(f'extremes {args[0]} OK', flush=True)
 
 
+def closes_on_exec(process, descriptor):
+    """What macOS says about another process's pipe (6) or socket (3), or None. `lsof` doesn't show it for a pipe."""
+    system, info = ctypes.CDLL('/usr/lib/libproc.dylib'), (ctypes.c_uint32 * 512)()
+    for kind in (6, 3):
+        if system.proc_pidfdinfo(process, descriptor, kind, info, ctypes.sizeof(info)) > 0:
+            return bool(info[1] & 2)  # fi_status, PROC_FP_CLEXEC
+    return None
+
+
+def check_descriptors(compiler, folder, args):
+    """Whether pipes and accepted sockets are closed in a program that the process starts."""
+    source = 'descriptors/src/main.rt'
+    built, binary = build(compiler, folder, source, '--target', 'arm64-macos', *args)
+    if built.returncode != 0:
+        raise SystemExit(f'{source} {args} is not built: {built.stderr}')
+    with sp.Popen([binary], cwd=folder, stdin=sp.PIPE, stdout=sp.PIPE) as run:
+        closed, kept = ([closes_on_exec(run.pid, int(number)) for number in run.stdout.readline().split()]
+                        for _ in range(2))
+        run.stdin.close()
+        try:
+            status = run.wait(timeout=10)
+        except sp.TimeoutExpired:
+            run.kill()
+            status = 'a read of an empty pipe waits'
+    if (status, closed, kept) != (0, [True] * 5, [False] * 2):
+        raise SystemExit(f'{source} {args}: status {status}, closed {closed}, kept {kept}')
+    print(f'{source} {args[0]} OK', flush=True)
+
+
 def check_many_threads(compiler, folder, args):
     """The system frees a thread's stack when the thread ends. What is left of one is at least a page of 16 KiB."""
     source = 'many_threads/src/main.rt'
@@ -189,17 +219,15 @@ def check_system_calls(compiler, folder, args):
         print(f'refused calls {target} {args[0]} OK', flush=True)
 
 
-def check_no_follow(compiler, folder, args, durable=TESTS.parents[3] / 'stack/jobs/src/durable.rs'):
-    """`stack/jobs` picks a flag of `open` by the target, and Rattle passes Linux's numbers on macOS too."""
-    text = durable.read_text()
-    start = text.index('fn no_follow_flag() -> i32 {')
+def check_no_follow(compiler, folder, args):
+    """Rattle passes x86-64 Linux's numbers on macOS too: O_NOFOLLOW (0x20000) opens a file and refuses a symlink."""
     source, file, link = (folder / name for name in ('no_follow.rt', 'no_follow.file', 'no_follow.link'))
-    source.write_text('#![dialect(Rust)]\n#![conditional]\nuse std::os::unix::fs::OpenOptionsExt;\n'
-                      + text[start:text.index('\n}\n', start) + 3] + '''
+    source.write_text('''#![dialect(Rust)]
+use std::os::unix::fs::OpenOptionsExt;
 fn main() -> std::process::ExitCode {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).custom_flags(no_follow_flag());
+    options.write(true).custom_flags(0x20000);
     let opened = |path: &String| options.open(path).is_ok();
     std::process::ExitCode::from(if opened(&paths[0]) { 1 } else { 0 } + if opened(&paths[1]) { 2 } else { 0 })
 }
@@ -261,6 +289,7 @@ def main():
             for source, expected in PROGRAMS.items():
                 check_program(compiler, Path(temp), args, source, expected)
             check_extremes(compiler, Path(temp), args)
+            check_descriptors(compiler, Path(temp), args)
             check_many_threads(compiler, Path(temp), args)
             check_system_calls(compiler, Path(temp), args)
             check_no_follow(compiler, Path(temp), args)
