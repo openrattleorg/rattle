@@ -17,6 +17,8 @@
 //!
 //! Pure: bytes in, bytes out.
 
+/// The token categories used to decide which gaps can be removed and
+/// to compare the tokens before and after minification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     /// A name or a keyword, with `\u` escapes, or a private name (`#x`).
@@ -30,6 +32,8 @@ enum Kind {
     Punct,
 }
 
+/// A token's kind and original byte range, with `end` excluded. Its
+/// preceding gap is recorded separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Token {
     kind: Kind,
@@ -50,15 +54,22 @@ struct Gap {
 #[derive(Debug, PartialEq, Eq)]
 struct Unsure;
 
+/// Whether the in-bounds byte at `i` starts a line end: LF, CR, or the
+/// UTF-8 bytes for U+2028 or U+2029.
 fn line_end(s: &[u8], i: usize) -> bool {
     // LF, CR, and U+2028 and U+2029 (E2 80 A8, E2 80 A9).
     matches!(s[i], b'\n' | b'\r') || (s[i..].starts_with(b"\xe2\x80") && matches!(s.get(i + 2), Some(0xa8 | 0xa9)))
 }
 
+/// A possible first byte of a word. ASCII letters, dollar signs,
+/// underscores, backslashes and non-ASCII bytes qualify; the reader
+/// handles whitespace and escapes separately.
 fn word_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || matches!(b, b'$' | b'_' | b'\\') || b >= 0x80
 }
 
+/// A possible continuation of a word: any starting byte or ASCII
+/// digit. `in_word` rules out whitespace and line ends.
 fn word_part(b: u8) -> bool {
     word_start(b) || b.is_ascii_digit()
 }
@@ -120,6 +131,8 @@ enum Open {
     Substitution,
 }
 
+/// Keeps the current offset, tokens and gaps while scanning a script.
+/// Delimiter context helps distinguish division from a regular expression.
 struct Reader<'a> {
     s: &'a [u8],
     i: usize,
@@ -131,10 +144,13 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// Borrows the original bytes of a token from this script.
     fn text(&self, t: &Token) -> &[u8] {
         &self.s[t.start..t.end]
     }
 
+    /// The most recent token before the current offset, or `None` if no
+    /// token has been read. Gaps are not tokens.
     fn last(&self) -> Option<&Token> {
         self.tokens.last()
     }
@@ -171,6 +187,8 @@ impl Reader<'_> {
         }
     }
 
+    /// Records a token from the current offset to `end` and its preceding
+    /// gap, then advances the offset to `end`.
     fn push(&mut self, kind: Kind, end: usize, gap: Gap) {
         self.tokens.push(Token { kind, start: self.i, end });
         self.gaps.push(gap);
@@ -214,6 +232,8 @@ impl Reader<'_> {
         }
     }
 
+    /// Scans a word, skipping `\u` escapes as units. Returns the byte
+    /// after the word, or `Unsure` if an escape cannot be consumed.
     fn word(&self, mut j: usize) -> Result<usize, Unsure> {
         let s = self.s;
         while in_word(s, j) {
