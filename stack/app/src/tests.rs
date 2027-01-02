@@ -421,6 +421,10 @@ fn a_tag_in_a_title_is_text() {
         // Outside of a drawing the slash means nothing.
         ("<svg><title/></svg><title/> <script src=assets/none.js></title>", "<title>x</title>"),
         ("<svg/><title/> <script src=assets/none.js></title>", ""),
+        // Nor in the HTML inside of a drawing.
+        ("<svg><foreignObject><title/> <script src=assets/none.js></title></foreignObject><title/></svg>", "<title>x</title>"),
+        ("<svg><desc><title/> <script src=assets/none.js></title></desc></svg>", "<title>x</title>"),
+        ("<svg><foreignObject><svg><title/></svg></foreignObject></svg>", "<title>x</title>"),
     ] {
         let html = format!(r#"{sample}<script type=module src="assets/app.js"></script>{after}"#);
         let map = r#"{"imports":{}}"#;

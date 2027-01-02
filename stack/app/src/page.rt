@@ -49,8 +49,8 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
     let mut out = String::with_capacity(html.len() + 256);
     let mut copied = 0;
     let mut map = import_map;
-    // How many `<svg>` are open here, and whether a `</title>` may still follow.
-    let (mut drawings, mut titles_end) = (0usize, true);
+    // The open `<svg>` and, inside one, the elements that hold HTML again. And whether a `</title>` may still follow.
+    let (mut inside, mut titles_end) = (Vec::new(), true);
     let mut at = 0;
     while let Some(offset) = html[at..].find('<') {
         let start = at + offset;
@@ -60,9 +60,9 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
             continue;
         }
         if rest.starts_with("<!") || rest.starts_with("<?") || rest.starts_with("</") {
-            let name = &html[start + 1..tag_name_end(bytes, start + 2).max(start + 2)];
-            if name.eq_ignore_ascii_case("/svg") {
-                drawings = drawings.saturating_sub(1);
+            let name = html[start + 2..tag_name_end(bytes, start + 2).max(start + 2)].to_ascii_lowercase();
+            if let Some(begun) = inside.iter().rposition(|open| *open == name) {
+                inside.truncate(begun);
             }
             at = rest.find('>').map_or(html.len(), |end| start + end + 1);
             continue;
@@ -106,7 +106,7 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
         }
         if tag == "title" {
             // So is a page's title. In an SVG, `<title/>` has no text and no end tag.
-            let closed = drawings > 0 && html[..at].ends_with("/>");
+            let closed = inside.last().is_some_and(|open| open == "svg") && html[..at].ends_with("/>");
             if titles_end && !closed {
                 match find_raw_text_end(html, at, &tag) {
                     Some(end) => at = end,
@@ -116,8 +116,9 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
             }
             continue;
         }
-        if tag == "svg" && !html[..at].ends_with("/>") {
-            drawings += 1;
+        let holds_html = !inside.is_empty() && matches!(&*tag, "foreignobject" | "desc");
+        if (tag == "svg" || holds_html) && !html[..at].ends_with("/>") {
+            inside.push(tag.clone());
         }
         if tag == "style" {
             let end = find_raw_text_end(html, at, &tag).unwrap_or(html.len());
