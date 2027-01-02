@@ -46,6 +46,11 @@ for name in core os access heap global alloc std; do
     refuses 'only a crate in `--library-crates`' interface --library-crates other --crate-name $name app.rt
 done
 
+# The objects that unwind are x86-64 code.
+for target in arm64-macos aarch64-linux; do
+    refuses 'no panic unwinds on ARM64 yet' build --unproved --panic unwind --target "$target" "core=$core" app=app.rt,core
+done
+
 # The flag can't skip a verdict.
 refuses 'takes `--unproved`' verdict --unproved
 
